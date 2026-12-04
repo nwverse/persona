@@ -496,6 +496,10 @@ func LocalizeErrorJSON(l i18n.Lang, body []byte) []byte {
 			key = "rpc-errors.dialog_open"
 		case "engine_missing":
 			key, args = engineMissingWords(m)
+		case proto.MachineUnhealthy:
+			if p, ok := machineProblemOf(m); ok {
+				key, args = machineProblemWords(p)
+			}
 		case "node_reconnecting":
 			key = "rpc-errors.reconnecting"
 		case "delivery_unknown":
@@ -752,12 +756,14 @@ var reasonKeys = map[string]map[string]string{
 		"resume_timeout": "rpc-errors.not_running_resume_timeout",
 		"agent_exited":   "rpc-errors.not_running_agent_exited",
 	},
-	"pane_foreground_unknown": {"unreadable": "rpc-errors.pane_foreground_unreadable"},
-	"unsupported":             {"engine_unsupported": "rpc-errors.engine_unsupported"},
+	"pane_foreground_unknown":  {"unreadable": "rpc-errors.pane_foreground_unreadable"},
+	"unsupported":              {"engine_unsupported": "rpc-errors.engine_unsupported"},
+	proto.CodeModesUnsupported: {"session_modes_unavailable": "rpc-errors.session_modes_unavailable"},
 	proto.CodeLauncherIncompatible: {
-		"inbox_launcher_unsupported": "rpc-errors.inbox_launcher_unsupported",
-		"traex_inbox_only":           "rpc-errors.traex_inbox_only",
-		"traex_assistant_origin":     "rpc-errors.traex_assistant_origin",
+		"inbox_launcher_unsupported":          "rpc-errors.inbox_launcher_unsupported",
+		"runtime_launcher_switch_unsupported": "rpc-errors.runtime_launcher_switch_unsupported",
+		"traex_inbox_only":                    "rpc-errors.traex_inbox_only",
+		"traex_assistant_origin":              "rpc-errors.traex_assistant_origin",
 	},
 }
 
@@ -891,6 +897,12 @@ func localizeFailure(body map[string]any, status int, err error, l i18n.Lang) {
 		return
 	}
 	code, _ := body["code"].(string)
+	if code == proto.MachineUnhealthy { // a start the node refused for a machine problem (#20496): its numbers, in l
+		if p, ok := machineProblemOf(body); ok {
+			body["error"] = MachineProblemText(l, p)
+			return
+		}
+	}
 	key := rpcFailureKeys[code]
 	args := i18n.Args{"reason": original}
 	for k, v := range reasonArgs(body) { // what a refusal's words name: the engine's words, the engine, a program (#17057)

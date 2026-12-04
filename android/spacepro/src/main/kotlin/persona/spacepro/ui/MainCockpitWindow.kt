@@ -116,6 +116,13 @@ private fun CockpitContent(
 ) {
     val context = LocalContext.current
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val photoActions = remember(controller, context) {
+        PhotoComposerActions(
+            onAttach = { key -> controller.attachPhoto(context, key) },
+            onRemove = controller::removePendingPhoto,
+            onRetry = { key, id -> controller.retryPendingPhoto(context, key, id) },
+        )
+    }
     val followPoints = remember(isRtl) {
         setOf(ViewPoint.Front, if (isRtl) ViewPoint.Right else ViewPoint.Left)
     }
@@ -150,11 +157,19 @@ private fun CockpitContent(
                     onCloseSettings = controller::closeSettings,
                     onCloseWebDestination = { controller.openHubWebDestination(null) },
                     onExitDemo = controller::exitDemo,
+                    onOverview = {
+                        if (state.overviewWindowOpen) PicoOsHooks.recallOverviewWindow(context)
+                        else PicoOsHooks.openOverviewWindow(context)
+                    },
                 )
 
-                AnimatedVisibility(visible = state.bannerNotice != null) {
-                    state.bannerNotice?.let { notice ->
-                        NoticeStrip(notice = localizedNotice(notice), onDismiss = controller::dismissBannerNotice)
+                // Hub notices first; a photo problem (#21529) or permission receipt shows in the same strip.
+                val photoNoticeText = state.photoNotice?.let { stringResource(photoFailureTextRes(it)) }
+                val receiptNoticeText = state.approvalReceipt?.let { formatApprovalReceipt(it) }
+                val notice = state.bannerNotice?.let { localizedNotice(it) } ?: photoNoticeText ?: receiptNoticeText
+                AnimatedVisibility(visible = notice != null) {
+                    notice?.let {
+                        NoticeStrip(notice = it, onDismiss = controller::dismissBannerNotice)
                     }
                 }
 
@@ -167,7 +182,7 @@ private fun CockpitContent(
                         when (slot) {
                             MainContentSlot.Session -> {
                                 val mode = state.subwindowMode as? SubwindowMode.AgentInspector
-                                if (mode != null) CockpitDetail(state, controller, mode, onClose = controller::closeSubwindow)
+                                if (mode != null) CockpitDetail(state, controller, mode, photoActions, onClose = controller::closeSubwindow)
                             }
                             MainContentSlot.Connect -> ConnectionWelcome(
                                 state = state,
@@ -217,6 +232,8 @@ private fun CockpitContent(
                                 onUpdateDraft = controller::updateDraft,
                                 onSendMessage = controller::sendMessage,
                                 onToggleToolGroup = controller::toggleToolGroupExpanded,
+                                onRetryItems = controller::retrySessionItems,
+                                photoActions = photoActions,
                             )
 
                             MainContentSlot.Agents -> AgentsPane(
@@ -288,7 +305,7 @@ private fun CockpitContent(
                 followViewpoints = setOf(ViewPoint.Front, ViewPoint.Right),
                 placement = SubwindowPlacement.Right,
             ) {
-                CockpitDetail(state, controller, state.subwindowMode, onClose = controller::closeSubwindow)
+                CockpitDetail(state, controller, state.subwindowMode, photoActions, onClose = controller::closeSubwindow)
             }
         }
 
@@ -306,6 +323,7 @@ private fun CockpitDetail(
     state: SpatialUiState,
     controller: SpatialAppController,
     mode: SubwindowMode,
+    photoActions: PhotoComposerActions,
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -322,8 +340,10 @@ private fun CockpitDetail(
         onUpdateDraft = controller::updateDraft,
         onSendMessage = controller::sendMessage,
         onToggleToolGroup = controller::toggleToolGroupExpanded,
+        photoActions = photoActions,
         onMarkPlanRead = controller::markPlanReviewed,
         onResolveInteraction = controller::resolveInteraction,
+        onRetryItems = controller::retrySessionItems,
         onLaunchSystemQr = {
             if (!PicoOsHooks.launchPicoSystemQrCenter(context)) {
                 QrPairingScanActivity.launch(context)
@@ -672,6 +692,7 @@ private fun CockpitTitleBar(
     onCloseSettings: () -> Unit,
     onCloseWebDestination: () -> Unit,
     onExitDemo: () -> Unit,
+    onOverview: () -> Unit,
 ) {
     val titleText = when (activeSlot) {
         MainContentSlot.Settings -> stringResource(R.string.spacepro_nav_settings)
@@ -724,9 +745,13 @@ private fun CockpitTitleBar(
             }
             else -> null
         },
-        trailingActions = when {
-            state.workspaceMode == WorkspaceMode.Demo -> {
-                {
+        trailingActions = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+            ) {
+                OverviewWindowButton(open = state.overviewWindowOpen, onClick = onOverview)
+                if (state.workspaceMode == WorkspaceMode.Demo) {
                     Button(
                         onClick = onExitDemo,
                         size = ButtonDefaults.Regular,
@@ -736,13 +761,32 @@ private fun CockpitTitleBar(
                     }
                 }
             }
-            else -> null
         },
     )
 }
 
+/**
+ * Opens the Overview glance window, or, while it is open, brings it back in front of the user (#21529): PICO OS 6 has
+ * no head-locked window, so a recall reopens it where the user is looking.
+ */
 @Composable
-private fun NoticeStrip(notice: String, onDismiss: () -> Unit) {
+private fun OverviewWindowButton(open: Boolean, onClick: () -> Unit) {
+    Button(
+        onClick = onClick,
+        size = ButtonDefaults.Regular,
+        modifier = Modifier.spatialHitTarget(),
+        leadingIcon = { SpatialLeadingIcon(R.drawable.ic_spacepro_usage) },
+    ) {
+        Text(
+            text = stringResource(if (open) R.string.spacepro_overview_recall else R.string.spacepro_overview_open),
+            style = spatialBodyStyle(),
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+internal fun NoticeStrip(notice: String, onDismiss: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()

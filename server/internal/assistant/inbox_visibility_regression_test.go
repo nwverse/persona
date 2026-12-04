@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type visibilityPreflightExtensions struct {
@@ -68,7 +71,12 @@ func TestInboxVisibilityDirectToolsRequireProviderPreflight(t *testing.T) {
 	for _, capable := range []bool{false, true} {
 		t.Run(map[bool]string{false: "older provider fails closed", true: "declared preflight allows provider check"}[capable], func(t *testing.T) {
 			h, _, it := handledHub(t)
-			base := &policyExtensions{read: map[string]bool{"lark_messages": true, "lark_chats": true}}
+			base := &policyExtensions{
+				read: map[string]bool{"lark_messages": true, "lark_chats": true},
+				results: map[string]proto.ToolResult{
+					"lark_chats": proto.TextResult(`{"chats":[],"total":0}`, false),
+				},
+			}
 			ext := &visibilityPreflightExtensions{policyExtensions: base, tools: map[string]bool{
 				"lark_messages": capable,
 				"lark_chats":    capable,
@@ -101,8 +109,13 @@ func TestInboxVisibilityDirectToolsRequireProviderPreflight(t *testing.T) {
 			}
 
 			res := h.mcpCallWithOrigin(t.Context(), "server", "s1", "lark_chats", json.RawMessage(`{"filter":"at_me"}`), true, OriginInbox)
-			if !res.IsError || len(base.calls) != wantCalls {
-				t.Fatalf("capable=%v: at_me bypassed the body-search veto: %+v, calls=%v", capable, res, base.calls)
+			if capable {
+				wantCalls++
+				if res.IsError || len(base.calls) != wantCalls {
+					t.Fatalf("capable at_me result was not filtered: %+v, calls=%v", res, base.calls)
+				}
+			} else if !res.IsError || len(base.calls) != wantCalls {
+				t.Fatalf("older provider bypassed the at_me veto: %+v, calls=%v", res, base.calls)
 			}
 			h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = nil })
 			res = h.mcpCallWithOrigin(t.Context(), "server", "s1", "lark_chats", json.RawMessage(`{"filter":"at_me"}`), true, OriginInbox)

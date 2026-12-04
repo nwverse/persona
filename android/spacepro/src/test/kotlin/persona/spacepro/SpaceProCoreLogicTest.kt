@@ -21,17 +21,19 @@ import persona.core.contracts.Machine
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.TerminalEvent
+import persona.spacepro.hooks.AppFunctionDispatcher
+import persona.spacepro.hooks.PicoOsHooks
+import persona.spacepro.i18n.SpatialLocale
+import persona.spacepro.pairing.PairingInputParser
+import persona.spacepro.remote.HubScreenPage
+import persona.spacepro.remote.HubTlsPin
 import persona.core.contracts.api.UsageDay
 import persona.core.hub.HubError
 import persona.core.hub.HubFailure
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import persona.core.contracts.JsonCodec
-import persona.spacepro.hooks.PicoOsHooks
-import persona.spacepro.i18n.SpatialLocale
-import persona.spacepro.pairing.PairingInputParser
 import persona.spacepro.pairing.SpaceProPasswordLogin
-import persona.spacepro.remote.RfbProtocol
 import persona.spacepro.state.HubWebAccess
 import persona.spacepro.state.HubWebDestination
 import persona.spacepro.state.SubwindowMode
@@ -128,8 +130,8 @@ class SpaceProCoreLogicTest {
     }
 
     @Test
-    fun rfbProtocolBuildsHubUrlAndParsesHandshakeAndPackets() {
-        val url = RfbProtocol.buildHubScreenUrl(
+    fun hubScreenPageKeepsTheTokenOnTheHubsOwnTransport() {
+        val url = HubScreenPage.url(
             hubBaseUrl = "https://hub.example.com/",
             machineId = "mac-1",
             machineName = "Studio Mac",
@@ -144,71 +146,41 @@ class SpaceProCoreLogicTest {
         val fakeSpki = "spki-public-key-bytes-for-test".toByteArray()
         val expectedPin = Base64.getUrlEncoder().withoutPadding()
             .encodeToString(MessageDigest.getInstance("SHA-256").digest(fakeSpki))
-        assertTrue(RfbProtocol.matchesSpkiFingerprint(fakeSpki, expectedPin))
-        assertFalse(RfbProtocol.matchesSpkiFingerprint("other-key".toByteArray(), expectedPin))
-        assertFalse(RfbProtocol.matchesSpkiFingerprint(fakeSpki, null))
-        assertFalse(RfbProtocol.matchesSpkiFingerprint(fakeSpki, "not-a-valid-pin"))
+        assertTrue(HubTlsPin.matchesSpki(fakeSpki, expectedPin))
+        assertFalse(HubTlsPin.matchesSpki("other-key".toByteArray(), expectedPin))
+        assertFalse(HubTlsPin.matchesSpki(fakeSpki, null))
+        assertFalse(HubTlsPin.matchesSpki(fakeSpki, "not-a-valid-pin"))
 
         val lanHost = listOf(192, 168, 1, 50).joinToString(".")
-        assertTrue(RfbProtocol.isAllowedHubScreenUrl("https://hub.example.com"))
-        assertFalse(RfbProtocol.isAllowedHubScreenUrl("http://$lanHost:18660"))
-        assertTrue(RfbProtocol.isAllowedHubScreenUrl("https://$lanHost:18662"))
-        assertTrue(RfbProtocol.isAllowedHubScreenUrl("http://127.0.0.1:18660"))
-        assertFalse(RfbProtocol.isAllowedHubScreenUrl("http://[fd00::1]:18660"))
-        assertFalse(RfbProtocol.isAllowedHubScreenUrl("http://public.example.com:18660"))
-        assertFalse(RfbProtocol.isAllowedHubScreenUrl("http://$lanHost.attacker.com:18660"))
-        assertFalse(RfbProtocol.isAllowedHubScreenUrl("http://127.0.0.1.nip.io:18660"))
+        assertTrue(HubScreenPage.isAllowedHubUrl("https://hub.example.com"))
+        assertFalse(HubScreenPage.isAllowedHubUrl("http://$lanHost:18660"))
+        assertTrue(HubScreenPage.isAllowedHubUrl("https://$lanHost:18662"))
+        assertTrue(HubScreenPage.isAllowedHubUrl("http://127.0.0.1:18660"))
+        assertFalse(HubScreenPage.isAllowedHubUrl("http://[fd00::1]:18660"))
+        assertFalse(HubScreenPage.isAllowedHubUrl("http://public.example.com:18660"))
+        assertFalse(HubScreenPage.isAllowedHubUrl("http://$lanHost.attacker.com:18660"))
+        assertFalse(HubScreenPage.isAllowedHubUrl("http://127.0.0.1.nip.io:18660"))
         val octalTen = listOf("010", "0", "0", "1").joinToString(".")
         val octalRfc1918 = listOf("172", "016", "0", "1").joinToString(".")
         val octalCgnat = listOf("100", "077", "0", "1").joinToString(".")
-        assertFalse(RfbProtocol.isAllowedHubScreenUrl("http://$octalTen:18660"))
-        assertFalse(RfbProtocol.isAllowedHubScreenUrl("http://$octalRfc1918:18660"))
-        assertFalse(RfbProtocol.isAllowedHubScreenUrl("http://$octalCgnat:18660"))
-        assertFalse(RfbProtocol.isAllowedHubScreenUrl("http://[::ffff:$octalTen]:18660"))
-        assertFalse(RfbProtocol.isAllowedHubScreenUrl("https://192.0.2.010:18661"))
-        assertFalse(RfbProtocol.isAllowedHubScreenUrl("https://$octalTen:18661"))
-        assertFalse(RfbProtocol.isAllowedHubScreenUrl("https://[::ffff:192.0.2.010]:18661"))
-        assertTrue(RfbProtocol.isAllowedHubScreenUrl("https://192.0.2.9:18661"))
-        assertTrue(RfbProtocol.isAllowedHubScreenUrl("https://[::ffff:192.0.2.9]:18661"))
-        assertTrue(RfbProtocol.isSameHubOrigin("https://hub.example.com/screen/m1", "https://hub.example.com:443"))
+        assertFalse(HubScreenPage.isAllowedHubUrl("http://$octalTen:18660"))
+        assertFalse(HubScreenPage.isAllowedHubUrl("http://$octalRfc1918:18660"))
+        assertFalse(HubScreenPage.isAllowedHubUrl("http://$octalCgnat:18660"))
+        assertFalse(HubScreenPage.isAllowedHubUrl("http://[::ffff:$octalTen]:18660"))
+        assertFalse(HubScreenPage.isAllowedHubUrl("https://192.0.2.010:18661"))
+        assertFalse(HubScreenPage.isAllowedHubUrl("https://$octalTen:18661"))
+        assertFalse(HubScreenPage.isAllowedHubUrl("https://[::ffff:192.0.2.010]:18661"))
+        assertTrue(HubScreenPage.isAllowedHubUrl("https://192.0.2.9:18661"))
+        assertTrue(HubScreenPage.isAllowedHubUrl("https://[::ffff:192.0.2.9]:18661"))
+        assertTrue(HubScreenPage.isSameHubOrigin("https://hub.example.com/screen/m1", "https://hub.example.com:443"))
         assertTrue(
-            RfbProtocol.isSameHubOrigin(
+            HubScreenPage.isSameHubOrigin(
                 "https://[2001:0db8:0000:0000:0000:0000:0000:0001]:443/screen/m1",
                 "https://[2001:db8::1]",
             ),
         )
-        assertFalse(RfbProtocol.isSameHubOrigin("https://evil.example.com/screen/m1", "https://hub.example.com"))
-        assertFalse(RfbProtocol.isSameHubOrigin("http://hub.example.com/screen/m1", "https://hub.example.com"))
-
-        assertEquals(RfbProtocol.VncAddress("192.0.2.9", 5900), RfbProtocol.parseVncAddress("192.0.2.9"))
-        assertEquals(RfbProtocol.VncAddress("192.0.2.9", 5901), RfbProtocol.parseVncAddress("vnc://192.0.2.9:5901"))
-        assertEquals(RfbProtocol.VncAddress("::1", 5902), RfbProtocol.parseVncAddress("[::1]:5902"))
-        assertNull(RfbProtocol.parseVncAddress("host:99999"))
-
-        assertEquals(RfbProtocol.RfbVersion(3, 8), RfbProtocol.parseVersionBanner("RFB 003.008\n"))
-        assertEquals(RfbProtocol.SECURITY_VNC_AUTH, RfbProtocol.selectSecurityType(listOf(30, 2)))
-
-        val nameBytes = "Studio".toByteArray()
-        val initBuf = ByteBuffer.allocate(24 + nameBytes.size).order(ByteOrder.BIG_ENDIAN).apply {
-            putShort(1920)
-            putShort(1080)
-            put(32)
-            put(24)
-            position(20)
-            putInt(nameBytes.size)
-            put(nameBytes)
-        }.array()
-        val header = RfbProtocol.parseServerInit(initBuf)
-        assertNotNull(header)
-        assertEquals(1920, header!!.width)
-        assertEquals(1080, header.height)
-        assertEquals("Studio", header.desktopName)
-
-        val updateReq = RfbProtocol.buildFramebufferUpdateRequest(true, 0, 0, 1280, 720)
-        assertEquals(10, updateReq.size)
-        assertEquals(3.toByte(), updateReq[0])
-        assertEquals(6, RfbProtocol.buildPointerEvent(1, 100, 200).size)
-        assertEquals(8, RfbProtocol.buildKeyEvent(true, 0xFF0D).size)
+        assertFalse(HubScreenPage.isSameHubOrigin("https://evil.example.com/screen/m1", "https://hub.example.com"))
+        assertFalse(HubScreenPage.isSameHubOrigin("http://hub.example.com/screen/m1", "https://hub.example.com"))
     }
 
     @Test
@@ -233,6 +205,28 @@ class SpaceProCoreLogicTest {
         val pendingRow = rows[3] as TranscriptRow.MessageRow
         assertEquals("Ship it", pendingRow.text)
         assertEquals(OptimisticStatus.Processing, pendingRow.optimisticStatus)
+    }
+
+    @Test
+    fun transcriptProjectionStripsEchoedPhotoBlocks() {
+        val path = "/Users/me/uploads/2026-12-03/photo-1.jpg"
+        val items = listOf(
+            Item(id = "u1", seq = 1, role = "user", kind = "text", clientMsgId = "cid-1",
+                text = "What is this?\n\n<attached_images>\n$path\n</attached_images>"),
+            Item(id = "u2", seq = 2, role = "user", kind = "text", clientMsgId = "cid-2",
+                text = "Please look at the image\n\n<attached_images>\n$path\n</attached_images>"),
+        )
+        val optimistic = listOf(
+            OptimisticMessage("cid-1", "What is this?", OptimisticStatus.Delivered, photoPaths = listOf(path)),
+            OptimisticMessage("cid-3", "", OptimisticStatus.Processing, photoPaths = listOf(path)),
+        )
+        val rows = projectTranscriptRows(items, optimistic).map { it as TranscriptRow.MessageRow }
+        assertEquals(listOf("u1", "u2", "opt-cid-3"), rows.map { it.stableId })
+        assertEquals("What is this?", rows[0].text)
+        assertEquals(1, rows[0].imageCount)
+        assertEquals("Please look at the image", rows[1].text)
+        assertTrue(rows.none { "attached_images" in it.text })
+        assertEquals(1, rows[2].imageCount)
     }
 
     @Test
@@ -299,6 +293,7 @@ class SpaceProCoreLogicTest {
         assertTrue("persona.open_remote_screen" in ids)
         assertTrue("persona.start_qr_pairing" in ids)
         assertTrue(PicoOsHooks.declaredFunctions.all { it.safetyTier in setOf("navigation", "local_demo") })
+        assertTrue(PicoOsHooks.declaredFunctions.all { it.methodName in AppFunctionDispatcher.methodNames.values })
     }
 
     @Test

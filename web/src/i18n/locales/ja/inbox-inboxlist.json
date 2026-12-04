@@ -72,11 +72,13 @@
   "rules_list": "ルール",
   "mutes_offline": "オフラインです。戻るとここにミュートが表示されます。",
   "selection": "選択した項目",
+  "stop_selecting": "選択を終了",
   "select_all": "すべて選択",
   "deselect_all": "選択を解除",
   "selected_count": "{count}件を選択",
   "grouping": "グループ",
   "by_source": "ソース別",
+  "by_channel": "チャンネル別",
   "by_time": "時間別",
   "jump_to": "移動",
   "fold_all": "すべて折りたたむ",
@@ -99,5 +101,6 @@
   "todo_title": "ToDoに追加（{count}件）",
   "todo_add": "追加",
   "todo_add_short": "ToDoに追加",
-  "todo_due": "期限"
+  "todo_due": "期限",
+  "empty_noise": "折りたたまれたメッセージはありません"
 }

@@ -1019,7 +1019,13 @@ type ConversationInteractionRoute struct {
 
 func (d *DB) PutConversationInteraction(ctx context.Context, id, machine, session, physicalMachine, physicalSession string, epoch int64) error {
 	_, err := d.pool.Exec(ctx, `INSERT INTO conversation_interaction_routes(interaction_id,logical_machine,logical_session,machine_id,session_id,epoch)
-	 VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, id, machine, session, physicalMachine, physicalSession, epoch)
+	 VALUES($1,$2,$3,$4,$5,$6)
+	 ON CONFLICT (interaction_id) DO UPDATE SET pending = true
+	 WHERE conversation_interaction_routes.logical_machine = EXCLUDED.logical_machine
+	   AND conversation_interaction_routes.logical_session = EXCLUDED.logical_session
+	   AND conversation_interaction_routes.machine_id = EXCLUDED.machine_id
+	   AND conversation_interaction_routes.session_id = EXCLUDED.session_id
+	   AND conversation_interaction_routes.epoch = EXCLUDED.epoch`, id, machine, session, physicalMachine, physicalSession, epoch)
 	if err != nil {
 		return err
 	}
@@ -1134,6 +1140,28 @@ func (d *DB) ConversationClosureDone(ctx context.Context, machine, session strin
 
 func (d *DB) ConversationInputPending(ctx context.Context, machine, session string) (bool, error) {
 	return conversationInputPending(ctx, d.pool, machine, session)
+}
+
+// ConversationsWithPendingInput is every logical conversation, by machine and session, for which ConversationInputPending
+// is true, in one read (the conversation_inputs_undelivered index covers it) instead of one for each conversation (#22290).
+func (d *DB) ConversationsWithPendingInput(ctx context.Context) (map[[2]string]bool, error) {
+	out := map[[2]string]bool{}
+	if d.sets&ManagerSet == 0 {
+		return out, nil
+	}
+	rows, err := d.pool.Query(ctx, `SELECT DISTINCT logical_machine,logical_session FROM conversation_inputs WHERE state IN ('queued','sending','in_doubt')`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k [2]string
+		if err := rows.Scan(&k[0], &k[1]); err != nil {
+			return nil, err
+		}
+		out[k] = true
+	}
+	return out, rows.Err()
 }
 
 // MarkConversationSegmentDispatched records durable dispatch evidence on segment

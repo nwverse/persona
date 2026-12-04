@@ -39,11 +39,13 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	}
 	background := s.isBackgroundSession(ctx, p.SessionID)
 	snapshot := ""
+	var revision int64
 	cleanRound := s.cleanRoundSession(p.SessionID)
 	if firstAfterClear {
 		snapshot = s.directionClearSnapshot(ctx, p.MachineID, p.SessionID)
 	} else if !cleanRound { // a granted schedule's round reads nothing from outside (schedule_grant.go)
-		if track, suppressMain := s.contextTrack(ctx, p, background); track != "" || suppressMain {
+		track, suppressMain, mainKnown := s.contextSpace(ctx, p, background)
+		if track != "" || suppressMain {
 			// a conversation in a track other than the main space: its own short context, not the snapshot (space_context.go)
 			text := ""
 			if track != "" {
@@ -52,11 +54,14 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 				// owner's general ones, never a sensitive one from elsewhere): read-only, nothing of the space goes back.
 				if text != "" {
 					text = s.withStandingMemory(ctx, p.MachineID, p.SessionID, text)
+					if section := s.conversationTopicsSection(ctx, p.MachineID, p.SessionID, track); section != "" {
+						text = appendSnapshotSection(text, section)
+					}
 				}
 			}
 			return s.contextResult(ctx, p, text, "", false)
 		}
-		snapshot = s.contextSnapshotWithSourceSync(ctx, s.snapshotScope(ctx, p.SessionID), background, s.isMain(ctx, p.SessionID), func() string {
+		snapshot, revision = s.contextSnapshotRev(ctx, s.snapshotScope(ctx, p.SessionID), background, s.isMain(ctx, p.SessionID), mainKnown, func() string {
 			return s.tierLookup(ctx, p.MachineID, p.SessionID, background)
 		})
 		// The memory extension's standing entries this conversation may use, a section of its own (memory_extension_source.go).
@@ -67,6 +72,12 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		}
 		// Leader sessions: attach bound-project extension memory and active scoped user decisions on start/resume/compaction.
 		snapshot = s.withLeaderMemory(ctx, p.MachineID, p.SessionID, snapshot)
+		// Current logical conversation's own bounded Conversation Topics summary (empty-state zero cost, fail-open).
+		if !background && mainKnown {
+			if section := s.conversationTopicsSection(ctx, p.MachineID, p.SessionID, ""); section != "" {
+				snapshot = appendSnapshotSection(snapshot, section)
+			}
+		}
 	}
 	modelLed := s.modelLedOrchestration(ctx)
 	c := prompts.AssistantContext{ScheduledWorkPlan: cleanRound && s.settings(ctx).workGuideOn(), ModelLed: modelLed, Snapshot: snapshot, Owner: s.owner(ctx),
@@ -94,7 +105,9 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	if firstAfterClear {
 		return ContextResult{Text: text, CompactInstructions: prompts.RenderCompactInstructions(answerLanguage(s.hello(ctx).Locale))}
 	}
-	return s.contextResult(ctx, p, text, c.BackgroundStarted, cleanRound)
+	res := s.contextResult(ctx, p, text, c.BackgroundStarted, cleanRound)
+	res.Revision = revision
+	return res
 }
 
 func (s *Service) directionClearSnapshot(ctx context.Context, machine, session string) string {
@@ -117,9 +130,6 @@ func (s *Service) directionClearSnapshot(ctx context.Context, machine, session s
 // background supervisor's announcement (backgroundStarted, "" for none) to confirm, the compaction instructions and,
 // unless this is a clean round, the compaction recovery.
 func (s *Service) contextResult(ctx context.Context, p ContextParams, text, backgroundStarted string, cleanRound bool) ContextResult {
-	if reminder := s.conversationReplyReminder(p.MachineID, p.SessionID, string(s.lang(ctx))); reminder != "" {
-		text = appendSnapshotSection(text, reminder)
-	}
 	errs, receipts := s.viewErrors(ctx, p)
 	if backgroundStarted != "" {
 		receipts = append(receipts, assistantwire.ViewErrorReceipt{ItemID: backgroundAnnounceReceipt, Digest: backgroundStarted})
@@ -142,6 +152,7 @@ type contextState struct {
 	at       time.Time
 	took     time.Duration // how long the read snap came from took
 	snapping chan struct{} // closed when the snapshot being taken is in
+	rev      contextRevisions
 }
 
 // contextSnapshot is the live snapshot each message to the assistant starts with: the time, which machines are up,
@@ -159,6 +170,14 @@ func (s *Service) contextSnapshot(ctx context.Context, scope string, background 
 }
 
 func (s *Service) contextSnapshotWithSourceSync(ctx context.Context, scope string, background, main bool, lookup func() string) string {
+	text, _ := s.contextSnapshotRev(ctx, scope, background, main, true, lookup)
+	return text
+}
+
+// contextSnapshotRev is contextSnapshotWithSourceSync and the revision the snapshot's live part was read at
+// (contextRevisions). notified: the conversation is positively in the main space, so its snapshot may list the
+// notifications sent there (a conversation whose space could not be told gets none: it may be another's).
+func (s *Service) contextSnapshotRev(ctx context.Context, scope string, background, main, notified bool, lookup func() string) (string, int64) {
 	cs := &s.live
 	cs.mu.Lock()
 	snap, at, took := cs.snap, cs.at, cs.took
@@ -191,7 +210,7 @@ func (s *Service) contextSnapshotWithSourceSync(ctx context.Context, scope strin
 		cs.mu.Unlock()
 	}
 	if snap == nil {
-		return ""
+		return "", 0
 	}
 	cfg := s.settings(ctx)
 	out := *snap
@@ -204,11 +223,25 @@ func (s *Service) contextSnapshotWithSourceSync(ctx context.Context, scope strin
 		out.ModelProfile.Lookup = lookup()
 	}
 	out.DefaultCodingAgent = s.defaultCodingAgentSummary(ctx)
+	// The recently notified list is read live (the cached snapshot may be 45 s behind), from the log's in-memory view
+	// (never waiting for its lock), and numbered with the read: overlapping sends to one conversation may arrive out of
+	// order, and the node drops the older answer (node/assistant_context.go).
+	var rev int64
+	if notified {
+		s.notifiedView(ctx) // a cold log is read before the numbering lock is taken
+		rev = cs.rev.readLive(func() {
+			var ok bool
+			out.Notified, out.NotifiedTotal, ok = s.readNotified(ctx, time.Now())
+			out.NotifiedUnavailable = !ok
+		})
+	} else {
+		rev = cs.rev.readLive(func() {})
+	}
 	out = scopeSnapshot(out, scope)
 	if background {
 		out = backgroundSnapshot(out)
 	}
-	return fitSnapshot(out)
+	return fitSnapshot(out), rev
 }
 
 // defaultCodingAgentSummary describes the configured Coding (agent.new) default for the snapshot line using stored
@@ -372,12 +405,15 @@ const (
 	snapshotBudget = 6000
 )
 
-// snapshotOmits are the sections fitSnapshot leaves out, the least needed first. Never left out: the agents waiting
+// snapshotOmits are the sections fitSnapshot leaves out, the least needed first (the recently notified list, a hint
+// against repeating oneself, goes before everything else: first as a count alone, then not at all). Never left out: the agents waiting
 // for the user (needs you, awaiting a reply, unread ones stopped on the user's decision), the plan cards waiting for
 // "Start" and the failed scheduled runs (no tool lists them), the calendar and the chats that @ the user. Finished
 // agents and the other unread chats are counts with their lookup in every snapshot (#16606), so there is nothing of
 // theirs to leave out.
 var snapshotOmits = []func(*prompts.SnapshotOmit){
+	func(o *prompts.SnapshotOmit) { o.Notified = true },    // only a reminder not to repeat: the first to go, as a short count
+	func(o *prompts.SnapshotOmit) { o.NotifiedAll = true }, // not even the count: it may not push out what waits for the owner
 	func(o *prompts.SnapshotOmit) { o.Waiting = true },
 	func(o *prompts.SnapshotOmit) { o.Routines = true },
 	func(o *prompts.SnapshotOmit) { o.Following = true },
@@ -452,7 +488,7 @@ func (s *Service) takeSnapshot(done chan struct{}) {
 	snap.Unaccepted, snap.UnacceptedTotal = s.snapshotUnaccepted(ctx, loc)
 	snap.Plans, snap.PlansTotal = s.snapshotPlans(ctx, loc, now)
 	snap.Asked = s.snapshotAsked(ctx)
-	if e, err := s.kbGet(ctx); err == nil {
+	if e, err := s.knowledge.Get(ctx); err == nil {
 		snap.KB = e.Prompt(6, 8)
 	}
 	snap.FollowingEnabled = s.inboxConfig(ctx).Agent.Enabled && s.inboxReady(ctx) == nil
@@ -837,7 +873,11 @@ func (s *Service) snapshotPlans(ctx context.Context, loc *time.Location, now tim
 			if len(sp.Titles) == 3 {
 				break
 			}
-			sp.Titles = append(sp.Titles, clip(oneLine(t.Title), 30))
+			title := clip(oneLine(t.Title), 30)
+			if t.AgyMode != nil && *t.AgyMode != "" {
+				title += " [agy:" + *t.AgyMode + "]"
+			}
+			sp.Titles = append(sp.Titles, title)
 		}
 		out = append(out, sp)
 	}

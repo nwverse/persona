@@ -127,5 +127,9 @@
   "sidebar_keep_place_title": "ToDo 内のエージェントを開いてもサイドバーの位置を保つ",
   "sidebar_keep_place_hint": "サイドバーの ToDo グループからエージェントを開いても、サイドバーが「エージェント」一覧の同じエージェントまでスクロールしなくなり、ToDo 一覧の位置を保てます。「エージェント」一覧から開く動作は従来どおりです。",
   "sidebar_keep_place_activation": "すぐに有効になり、次に ToDo グループから開くエージェントから適用されます。",
-  "sidebar_keep_place_rollback": "オフにすると、開いたエージェントまで「エージェント」一覧がスクロールする動作に戻ります。失われるものはありません。"
+  "sidebar_keep_place_rollback": "オフにすると、開いたエージェントまで「エージェント」一覧がスクロールする動作に戻ります。失われるものはありません。",
+  "sidebar_main_tasks_title": "サイドバーのメインチャットでタスクを展開",
+  "sidebar_main_tasks_hint": "画面が広いときは、常駐チャットと同じようにメインチャットの行を展開して、未完了のタスクと担当エージェントを確認できます。",
+  "sidebar_main_tasks_activation": "すぐに反映されます。",
+  "sidebar_main_tasks_rollback": "オフにすると、サイドバーが元の表示に戻ります。"
 }

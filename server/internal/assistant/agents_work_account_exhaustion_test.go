@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -5,21 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func autoContinueTextForTest(text string) string {
-	return prompts.MessageSourceText(text, &proto.MessageSource{Kind: "auto-continue"})
-}
-
-func requireAutoContinueSource(t *testing.T, params map[string]any) {
-	t.Helper()
-	source, _ := params["message_source"].(map[string]any)
-	if source["kind"] != "auto-continue" {
-		t.Fatalf("message_source = %v, want kind auto-continue", params["message_source"])
-	}
-}
 
 func TestAccountExhaustionDoesNotAutoContinueByDefault(t *testing.T) {
 	for _, errText := range []string{
@@ -34,7 +23,7 @@ func TestAccountExhaustionDoesNotAutoContinueByDefault(t *testing.T) {
 			f.setSessions("box", apiErrorTurn("s1", errText))
 			triage(t, s, "s1")
 
-			if e, ok := s.workEntry([2]string{"box", "s1"}); ok && (e.WakeAt != nil || e.Work.WakeAt != nil) {
+			if e, ok := s.workEntry([2]string{"box", "s1"}); ok && (e.WakeAt != nil || !e.Work.WakeAt.IsZero()) {
 				t.Fatalf("account exhaustion scheduled an automatic continuation: %+v", e)
 			}
 			s.workTick(context.Background(), time.Now().Add(time.Hour))
@@ -64,7 +53,7 @@ func TestAccountExhaustionRetryBudgetIsOptInAndBounded(t *testing.T) {
 		failAgain(t, s, f, continuation, errText)
 	}
 
-	if e := entryOf(t, s, "s1"); e.WakeAt != nil || e.Work.WakeAt != nil {
+	if e := entryOf(t, s, "s1"); e.WakeAt != nil || !e.Work.WakeAt.IsZero() {
 		t.Fatalf("account exhaustion exceeded its configured budget: %+v", e)
 	}
 	s.workTick(context.Background(), time.Now().Add(time.Hour))
@@ -88,7 +77,7 @@ func TestAccountExhaustionRetryBudgetCanBeDisabledWhilePending(t *testing.T) {
 	if got := f.sentToAgents(); len(got) != 0 {
 		t.Fatalf("disabled account-exhaustion policy still sent: %v", got)
 	}
-	if current := entryOf(t, s, "s1"); current.WakeAt != nil || current.Work.WakeAt != nil {
+	if current := entryOf(t, s, "s1"); current.WakeAt != nil || !current.Work.WakeAt.IsZero() {
 		t.Fatalf("disabled account-exhaustion policy kept its wake: %+v", current)
 	}
 }
@@ -113,7 +102,7 @@ func TestAccountExhaustionCancelsAlreadyQueuedContinuation(t *testing.T) {
 	if got := f.sentToAgents(); len(got) != 0 {
 		t.Fatalf("queued account-exhaustion continuation was sent: %v", got)
 	}
-	if current := entryOf(t, s, "s1"); current.WakeAt != nil || current.Work.WakeAt != nil {
+	if current := entryOf(t, s, "s1"); current.WakeAt != nil || !current.Work.WakeAt.IsZero() {
 		t.Fatalf("account-exhaustion wake survived the due recheck: %+v", current)
 	}
 }
@@ -134,7 +123,7 @@ func TestAssistantAccountExhaustionDoesNotAutoContinue(t *testing.T) {
 			f.setSessions("box", c)
 			triage(t, s, "s1")
 
-			if e, ok := s.workEntry([2]string{"box", "s1"}); ok && (e.WakeAt != nil || e.Work.WakeAt != nil) {
+			if e, ok := s.workEntry([2]string{"box", "s1"}); ok && (e.WakeAt != nil || !e.Work.WakeAt.IsZero()) {
 				t.Fatalf("assistant account exhaustion scheduled an automatic continuation: %+v", e)
 			}
 			s.workTick(context.Background(), time.Now().Add(time.Hour))

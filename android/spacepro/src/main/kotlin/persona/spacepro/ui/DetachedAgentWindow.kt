@@ -46,6 +46,7 @@ fun DetachedAgentWindow(
     modifier: Modifier = Modifier,
 ) {
     val state by controller.state.collectAsState()
+    // Resolved once per window: later pop-outs or selection changes must never retarget this window (#21529).
     val binding = remember(controller, bundleMachineId, bundleSessionId) {
         DetachedWindowBinding.resolve(bundleMachineId, bundleSessionId, controller.state.value.poppedAgentWindowKey)
     }
@@ -57,6 +58,13 @@ fun DetachedAgentWindow(
 
     CompositionLocalProvider(LocalContext provides localizedContext) {
         val context = LocalContext.current
+        val photoActions = remember(controller, context) {
+            PhotoComposerActions(
+                onAttach = { key -> controller.attachPhoto(context, key) },
+                onRemove = controller::removePendingPhoto,
+                onRetry = { key, id -> controller.retryPendingPhoto(context, key, id) },
+            )
+        }
         val session = targetKey?.let { key -> state.sessions.firstOrNull { it.key == key } }
         val machine = session?.let { s -> state.machines.firstOrNull { it.id == s.machineId } }
 
@@ -155,6 +163,18 @@ fun DetachedAgentWindow(
                 return@CompositionLocalProvider
             }
 
+            val detachedNotice = state.bannerNotice?.let { localizedNotice(it) }
+                ?: state.approvalReceipt?.takeIf { it.sessionKey == session.key }?.let { formatApprovalReceipt(it) }
+            if (detachedNotice != null) {
+                NoticeStrip(
+                    notice = detachedNotice,
+                    onDismiss = {
+                        if (state.bannerNotice != null) controller.dismissBannerNotice()
+                        else controller.dismissApprovalReceipt()
+                    },
+                )
+            }
+
             val pendingForSession = state.actionableInteractions.filter { it.sessionKey == session.key }
             Row(
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(SpatialTokens.CardInset).readingSurface(),
@@ -182,6 +202,8 @@ fun DetachedAgentWindow(
                             onUpdateDraft = controller::updateDraft,
                             onSendMessage = controller::sendMessage,
                             onToggleToolGroup = controller::toggleToolGroupExpanded,
+                            onRetryItems = controller::retrySessionItems,
+                            photoActions = photoActions,
                         )
                     }
                 }

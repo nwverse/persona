@@ -665,6 +665,9 @@ struct UndeliveredBubble: View {
                     Group {
                         if message.gaveUp {
                             ThemedIcon(Theme.Icon.errorFilled).font(Theme.Font.body).foregroundStyle(Theme.danger)
+                        } else if message.isQueued {
+                            ThemedIcon(Theme.Icon.time).font(Theme.Font.caption).foregroundStyle(.secondary)
+                                .scaledFrame(width: Theme.Size.icon, height: Theme.Size.icon)
                         } else {
                             ThemedIcon(Theme.Icon.time).font(Theme.Font.caption).foregroundStyle(Theme.cautionText)
                                 .scaledFrame(width: Theme.Size.icon, height: Theme.Size.icon)
@@ -676,6 +679,7 @@ struct UndeliveredBubble: View {
                 }
                 .disabled(!canManage)
                 .accessibilityLabel(heldStatus != nil || message.deleteOnly == true ? Text(verbatim: heldStatus ?? reason) :
+                    message.isQueued ? Text(verbatim: message.error?.isEmpty == false ? message.error! : String(localized: "Queued — will send when the current work finishes")) :
                     message.gaveUp ? Text("Not delivered. Retry or delete.") : Text("Not delivered yet. It will be sent automatically."))
                 // The menu's items as actions too (VoiceOver's Actions rotor, the Runtime CLI), as on PendingBubble.
                 .accessibilityActions {
@@ -690,6 +694,9 @@ struct UndeliveredBubble: View {
                     Text(verbatim: heldStatus).foregroundStyle(message.gaveUp ? Theme.danger : Theme.cautionText)
                 } else if message.deleteOnly == true {
                     Text(verbatim: reason).foregroundStyle(Theme.danger)
+                } else if message.isQueued {
+                    Text(verbatim: message.error?.isEmpty == false ? message.error! : String(localized: "Queued — will send when the current work finishes"))
+                        .foregroundStyle(.secondary)
                 } else if message.gaveUp {
                     Text("Not delivered: \(reason)").foregroundStyle(Theme.danger)
                 } else {

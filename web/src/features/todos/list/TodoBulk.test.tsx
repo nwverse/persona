@@ -175,6 +175,25 @@ describe("selecting several to-dos", () => {
     expect(status()).toBe(t("todos.bulk_selected", { count: 4 }));
   });
 
+  // a right click (the owner, 2026-12-03): a row menu's Select starts selecting with the row picked; while selecting, a right
+  // click on a row picks it and opens the bar's actions there, for all that is picked
+  it("a right click's Select starts selecting with the row; a right click while selecting picks it and completes all", async () => {
+    const rightClick = async (id: string) => {
+      const row = q(`[data-testid=todos-list-column] [data-todo="${id}"]`);
+      const target = row?.querySelector("[data-testid=todo-row-open]")?.parentElement ?? row;
+      await act(async () => void target!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 20, clientY: 20 })));
+      await flush();
+    };
+    await rightClick("t2");
+    await press(menuItem(t("todos.bulk_select")) ?? null);
+    expect(bar()).toBeTruthy();
+    expect(picked()).toEqual(["t2"]);
+    await rightClick("t4");
+    expect(picked()).toEqual(["t2", "t4"]);
+    await press(menuItem(t("todos.bulk_complete")) ?? null);
+    expect(writes("PATCH").sort()).toEqual([["/todos/t2", { done: true }], ["/todos/t4", { done: true }]]);
+  });
+
   it("completes each picked to-do with its own PATCH, and one Undo on the bar (no toast over it) reopens them all", async () => {
     await selectMode();
     await press(rowButton("t1"));

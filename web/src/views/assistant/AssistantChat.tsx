@@ -12,6 +12,7 @@ import { conversationPage } from "../../lib/conversation-page";
 import { lazyPage } from "../../lib/lazy-page";
 import { CLEAR_MAIN_FEATURE, useMainClearing } from "../../lib/main-clear";
 import { shownManager } from "../../lib/manager-choice";
+import { executionMachineId } from "../../lib/mesh";
 import { navigate } from "../../lib/router";
 import { hubHas, useStore } from "../../lib/store";
 import type { Item, Session } from "../../lib/types";
@@ -30,7 +31,7 @@ const ModelFallbackCard = lazy(() => import("../chat/ModelFallbackCard").then((m
 export function AssistantFace({ session, last }: { session?: Session; last?: Pick<Item, "role" | "kind"> }) {
   const persona = usePersona();
   const conn = useStore((s) => s.conn);
-  const machineOnline = useStore((s) => s.machines.find((m) => m.id === (session?.machine_id ?? s.assistant?.machine_id))?.online);
+  const machineOnline = useStore((s) => s.machines.find((m) => m.id === (session ? executionMachineId(session) : s.assistant?.machine_id))?.online);
   const waiting = useStore((s) => {
     if (!session) return 0;
     const isMainSession = Boolean(s.assistant?.main && s.assistant.main === session.session_id);
@@ -52,7 +53,8 @@ const NewMainDialog = lazyDialog(() => import("./NewMainDialog").then((m) => m.N
 
 export function useAssistantMenu(session: Session | undefined): { items: MenuItem[]; dialogs: React.ReactNode } {
   const assistant = useStore((s) => s.assistant);
-  const machine = useStore((s) => (session ? s.machines.find((m) => m.id === session.machine_id)?.name ?? "" : ""));
+  const runningMachineId = session ? executionMachineId(session) : "";
+  const machine = useStore((s) => (runningMachineId ? s.machines.find((m) => m.id === runningMachineId)?.name ?? "" : ""));
   const canCompact = useStore((s) => hubHas(s.features, COMPACT_FEATURE));
   const canNewMain = useStore((s) => hubHas(s.features, NEW_MAIN_FEATURE));
   const canClear = useStore((s) => hubHas(s.features, CLEAR_MAIN_FEATURE));
@@ -85,7 +87,7 @@ export function useAssistantMenu(session: Session | undefined): { items: MenuIte
       key: "copyinfo",
       label: t("assistant-assistantchat.copy_info"),
       icon: "copy",
-      onSelect: () => void copyText(assistantInfoText({ title, isMain, sessionId: session.session_id, machine, machineId: session.machine_id, cwd, launcher, model: shortModel(session.model) || undefined })),
+      onSelect: () => void copyText(assistantInfoText({ title, isMain, sessionId: session.session_id, machine, machineId: runningMachineId, cwd, launcher, model: shortModel(session.model) || undefined })),
     },
   ];
   const dialogs = isMain && canNewMain ? <NewMainDialog open={newMain} onClose={() => setNewMain(false)} session={session} scopeKey={`${mainEpoch}:${mainScope}`} /> : null;

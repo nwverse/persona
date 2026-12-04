@@ -760,3 +760,111 @@ describe("existing waiting conditions", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
+
+describe("parked row touch-hit layout and wait summary hierarchy", () => {
+  it("keeps wait age and overdue label outside the truncated summary container so long summaries never hide them", async () => {
+    const todo = makeTodo(undefined, {
+      id: "long-wait",
+      title: "Track upstream runtime migration",
+      wait: {
+        kind: "external_event",
+        waiting_on: "Very long upstream dependency description that would otherwise truncate and hide the elapsed waiting duration completely on narrower viewports",
+        since: new Date(NOW - 3 * 3600_000).toISOString(),
+        until: new Date(NOW - 10 * 60_000).toISOString(),
+        wake_condition: "Upstream merges",
+      },
+    });
+    await act(async () => root.render(<TaskWaitInfo todo={todo} />));
+    const targetSpan = host.querySelector("[data-wait-target]")!.parentElement!;
+    const age = host.querySelector("[data-wait-age]")!;
+    const due = host.querySelector("[data-wait-due]")!;
+    expect(targetSpan.className).toContain("truncate");
+    expect(targetSpan.contains(age)).toBe(false);
+    expect(age.className).toContain("shrink-0");
+    expect(due.className).toContain("shrink-0");
+  });
+
+  it("uses touch-hit instead of pointer-coarse:min-h-11 on parked row controls and scopes details card surface to collapsible mode", async () => {
+    const parent = makeTodo({
+      kind: "person_reply",
+      target: "External milestone",
+      wake: "Milestone reaches ready",
+      contact,
+      url: "https://example.test/evidence/9",
+    }, {
+      id: "parent-touch",
+      title: "Parent parked item",
+    });
+    const child = makeTodo(undefined, {
+      id: "child-touch",
+      part_of: "parent-touch",
+      title: "Child parked item",
+      wait: {
+        kind: "external_event",
+        waiting_on: "Child blocker",
+        since: new Date(NOW - 3600_000).toISOString(),
+      },
+    });
+    const entries = assistantEntries({
+      conversation: "conversation-1",
+      main: "conversation-1",
+      todos: [parent, child],
+      sessions: [],
+      interactions: [],
+      plans: {},
+      feed: [],
+      now: NOW,
+    });
+    await act(async () => root.render(<ParkedTaskRows items={entries.parked} todos={[parent, child]} />));
+
+    const row = host.querySelector<HTMLElement>("[data-parked-task-row=\"parent-touch\"]")!;
+    const titleBtn = row.querySelector<HTMLButtonElement>("button")!;
+    const subtaskToggle = row.querySelector<HTMLButtonElement>("[data-parked-subtasks-toggle=\"parent-touch\"]")!;
+    const waitToggle = row.querySelector<HTMLButtonElement>("[data-wait-toggle]")!;
+
+    for (const el of [titleBtn, subtaskToggle, waitToggle]) {
+      expect(el.className).toContain("touch-hit");
+      expect(el.className).not.toContain("pointer-coarse:min-h-11");
+    }
+    expect(titleBtn.className).not.toContain("truncate");
+    expect(titleBtn.querySelector("span")?.className).toContain("truncate");
+
+    await act(async () => waitToggle.click());
+    const collapsibleDetails = row.querySelector<HTMLElement>("[data-wait-details]")!;
+    expect(collapsibleDetails.className).toContain("border-l-2");
+    expect(collapsibleDetails.className).toContain("bg-field/45");
+    expect(row.querySelector<HTMLElement>("[data-wait-contact]")!.className).not.toContain("pointer-coarse:min-h-11");
+    expect(row.querySelector<HTMLElement>("[data-wait-source]")!.className).not.toContain("pointer-coarse:min-h-11");
+
+    // Expanded mode (e.g. TodoDetail / FocusBanner / ReviewChecklist) should not add a nested surface wrapper.
+    await render(parent);
+    const expandedDetails = host.querySelector<HTMLElement>("[data-wait-details]")!;
+    expect(expandedDetails.className).not.toContain("border-l-2");
+    expect(expandedDetails.className).not.toContain("bg-field/45");
+  });
+
+  it("keeps collapsed todo_handoff target link touch-hit unclipped by truncating only inside its inner span", async () => {
+    const todo = makeTodo(undefined, {
+      id: "handoff-touch",
+      title: "Release gate",
+      wait: {
+        kind: "todo_handoff",
+        waiting_on: "Release verification",
+        handoff_todo_id: "todo-downstream",
+        handoff_title: "Very long downstream release verification checklist title",
+        since: new Date(NOW - 3600_000).toISOString(),
+        wake_condition: "Verification finishes",
+      },
+    });
+    await act(async () => root.render(<TaskWaitInfo todo={todo} />));
+    const link = host.querySelector<HTMLAnchorElement>("[data-wait-target]")!;
+    expect(link.tagName).toBe("A");
+    expect(link.className).toContain("touch-hit");
+    expect(link.className).not.toContain("truncate");
+    expect(link.querySelector("span")?.className).toContain("truncate");
+    for (let ancestor = link.parentElement; ancestor && ancestor !== host; ancestor = ancestor.parentElement) {
+      expect(ancestor.className).not.toContain("truncate");
+      expect(ancestor.className).not.toContain("overflow-hidden");
+    }
+  });
+});

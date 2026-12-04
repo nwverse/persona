@@ -237,6 +237,7 @@ func (s *Service) recordHealth(ctx context.Context, machine, launcher string, r 
 			b.rev++
 			rec.rev, out.rev = b.rev, b.rev
 			s.healthSaveLocked(ctx)
+			b.wakeForRecovery()
 		}
 		b.mu.Unlock()
 		if changed && out.agyQuota() {
@@ -298,6 +299,14 @@ func (s *Service) recordHealth(ctx context.Context, machine, launcher string, r 
 		// The check runs in the login shell, where the launcher works; the terminal is what cannot run it. Only a
 		// start says otherwise (#1642): a session already running says nothing of a new terminal tab.
 		return keep(false)
+	}
+	if !transientHealthKind(kind) && len(rec.transientMisses) > 0 {
+		if target.multiProto && target.protocol != "" {
+			rec.transientMisses = maps.Clone(rec.transientMisses)
+			delete(rec.transientMisses, launcher)
+		} else {
+			rec.transientMisses = nil
+		}
 	}
 	rec.CheckedAt, rec.Source, rec.Millis, rec.QuotaScope = at, r.source, r.millis, r.scope
 	if limited && old.CheckedAt.After(at) {
@@ -401,11 +410,22 @@ func (s *Service) recordHealth(ctx context.Context, machine, launcher string, r 
 	rec.rev = b.rev
 	out := *rec
 	s.healthSaveLocked(ctx)
+	if transientHealthKind(kind) || kind == errKindUsageLimit {
+		b.wakeForRecovery()
+	}
 	b.mu.Unlock()
 	if before != out.State || out.agyQuota() {
 		s.healthChanged(ctx, out, before)
 	}
 	return out
+}
+
+// wakeForRecovery signals a changed deadline without blocking the health book (b.mu held).
+func (b *healthBook) wakeForRecovery() {
+	select {
+	case b.wake <- struct{}{}:
+	default:
+	}
 }
 
 // setHealthState moves launcher on machine to state ("": it stays; why: the blocked reason) and keeps fixed as its
@@ -727,20 +747,21 @@ var startRequestErr = lazyre.New(`^directory .* does not exist$|^invalid launche
 // An engine with no provider of the launcher's kind (launcher_kind_missing, #8140) is the request's: the launcher is
 // not broken, and its check, which runs it on the command line, would pass and clear any record of it.
 var startRefusalCodes = []string{"bad_request", "codex_needs_prompt", "codex_resume", "codex_read_only", "orca_resume", "open_elsewhere", "runtime_session",
+	"native_archive_failed", "native_archive_busy", "native_archive_live",
 	proto.CodeResumeUnknown, "identity_conflict", "ultracode_unsupported", "readonly_unsupported", proto.CodeDirectoryUntypable, proto.CodeNodeOutdated,
 	proto.CodeLauncherKindMissing, proto.CodeLauncherIncompatible, proto.CodeAgyCompanionOffline,
 	proto.CodeAgyPoolFull, proto.CodeAgyUpgrading, proto.CodeAgyColdStartTimeout,
 	proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive}
 
 // startRefused: the start failed on the request, not the launcher: the node checked it and said no before running
-// anything (one of startRefusalCodes, or of startRequestErr).
+// anything (one of startRefusalCodes, a session-specific Codex takeover refusal, or startRequestErr).
 func startRefused(err error) bool {
 	var re *rpc.Error
 	if !errors.As(err, &re) {
 		return false
 	}
 	if re.Code != "" {
-		return slices.Contains(startRefusalCodes, re.Code)
+		return slices.Contains(startRefusalCodes, re.Code) || strings.HasPrefix(re.Code, "codex_takeover_")
 	}
 	return startRequestErr.MatchString(re.Message)
 }

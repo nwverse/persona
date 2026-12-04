@@ -34,7 +34,7 @@ import persona.core.contracts.api.ConnectionState
 import persona.spacepro.BuildConfig
 import persona.spacepro.R
 import persona.spacepro.hooks.PicoOsHooks
-import persona.spacepro.remote.RfbProtocol
+import persona.spacepro.remote.HubScreenPage
 import persona.spacepro.i18n.SpatialLocale
 import persona.spacepro.pairing.SpaceProPasswordLogin
 import persona.spacepro.state.HubWebDestination
@@ -173,7 +173,7 @@ private fun ConnectionSettingsCard(
                         style = spatialBodyStyle(),
                         color = PicoTheme.colorScheme.labelPrimary,
                     )
-                    RfbProtocol.originKey(newHub)?.let { origin ->
+                    HubScreenPage.originKey(newHub)?.let { origin ->
                         Text(
                             text = origin,
                             style = spatialMetaStyle(),
@@ -461,6 +461,7 @@ private fun AboutAndSpatialCard(
                 color = PicoTheme.colorScheme.labelPrimary,
             )
         }
+        item(key = "app-functions-status") { AppFunctionsStatusLine() }
         items(PicoOsHooks.declaredFunctions, key = { it.id }) { spec ->
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
@@ -470,6 +471,11 @@ private fun AboutAndSpatialCard(
                 )
                 Text(
                     text = spec.action,
+                    style = spatialMetaStyle(),
+                    color = PicoTheme.colorScheme.labelTertiary,
+                )
+                Text(
+                    text = appFunctionIdentifier(spec),
                     style = spatialMetaStyle(),
                     color = PicoTheme.colorScheme.labelTertiary,
                 )

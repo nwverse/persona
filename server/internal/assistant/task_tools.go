@@ -83,15 +83,10 @@ func (s *Service) toolTaskList(ctx context.Context, args json.RawMessage) (strin
 	}
 
 	cfg, _ := s.settingsLastGood(ctx)
-	rows, err := s.collectTodoReadRows(ctx, false, false, nil, zoneOf(cfg.Timezone))
+	rows, _, err := s.readTaskListProjection(ctx, cfg)
 	if err != nil {
 		return "", err
 	}
-	p := s.projectTodoReads(ctx, rows, s.todoViewNow(), nil, cfg, false, false)
-	if p.err != nil {
-		return "", p.err
-	}
-	applyTodoProjection(rows, p)
 
 	result := assistantwire.TaskList{Tasks: make([]assistantwire.TaskSummary, 0, len(rows))}
 	query := strings.ToLower(strings.TrimSpace(in.Query))

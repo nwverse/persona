@@ -132,7 +132,7 @@ var goTypes = map[string]any{
 	"KBOwner":              assistantwire.KBOwner{},
 	// The selected import provider's reads (extmgr/extension_kb_provider.go): the manager decodes kb.sent_markers'
 	// params into assistantwire.KBImportQuery, takes kb.import_checkpoint's only as an empty object, and the assistant
-	// answers both with the generated wire results (assistant/kb_provider.go).
+	// answers both with the generated wire results (assistant/knowledge/kb_provider.go).
 	"KBImportCheckpointParams": struct{}{},
 	"KBImportCheckpointResult": wire.KBImportCheckpointResult{},
 	"KBSentMarkersParams":      assistantwire.KBImportQuery{},
@@ -231,8 +231,12 @@ var goTypes = map[string]any{
 
 	// The manager asks a routine_facts contribution with the generated wire params and reads its answer into the
 	// generated result (extmgr/routine_contributions.go), re-checking it before the routine uses it.
-	"RoutineFactsParams": wire.RoutineFactsParams{},
-	"RoutineFactsResult": wire.RoutineFactsResult{},
+	"RoutineFactsParams":       wire.RoutineFactsParams{},
+	"RoutineFactsResult":       wire.RoutineFactsResult{},
+	"InboxScopeListParams":     wire.InboxScopeListParams{},
+	"InboxScopeListResult":     wire.InboxScopeListResult{},
+	"InboxScopeChannelsParams": wire.InboxScopeChannelsParams{},
+	"InboxScopeChannelsResult": wire.InboxScopeChannelsResult{},
 
 	// The manager asks a model_channels contribution with the generated wire params and reads its live spec into
 	// the generated result (extmgr/extension_model_channels.go), validating before applying to stored channels.

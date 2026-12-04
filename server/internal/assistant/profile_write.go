@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 )
 
 // putSettings is PUT /api/v1/assistant: what the body sets changes ("-" as main clears it); a launcher is checked
@@ -115,6 +117,15 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if in.AutopullIdleDirections != nil || jsonHasKey(raw, "autopull_idle_directions") {
+		if in.AutopullIdleDirections == nil {
+			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_autopull_idle_directions"))
+			return
+		}
+		if !s.explicitSettingsTarget(w, r) {
+			return
+		}
+	}
 	if in.TaskWorkspacePreference != "" && !validWorkspacePreference(in.TaskWorkspacePreference) {
 		apierr.Write(w, http.StatusBadRequest, errors.New("task_workspace_preference must be prefer-existing or prefer-new"))
 		return
@@ -141,7 +152,8 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		in.StartDefaults.By = "owner" // this route is full credentials only
 	}
-	before := s.settings(ctx)
+	before, readable := s.settingsLastGood(ctx)
+	before = s.effective(ctx, before)
 	if _, err := applyLabsSeen(&before, labsSeen); err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
@@ -236,12 +248,20 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-meeting.bad_default_role"))
 		return
 	}
+	if err := checkMeetingGuard(in.Settings); err != nil {
+		apierr.WriteCode(w, http.StatusBadRequest, codeBadMeetingGuard, err)
+		return
+	}
 	if g := in.DeliveryGate; g != nil && !slices.Contains(deliveryGates, *g) {
 		apierr.Write(w, http.StatusBadRequest, errors.New("delivery_gate must be off, merged or live"))
 		return
 	}
 	if in.AutoSupervisionMode != "" && !slices.Contains(supervisionModes, in.AutoSupervisionMode) {
 		apierr.Write(w, http.StatusBadRequest, errors.New("auto_supervision_mode must be all, outcomes or off"))
+		return
+	}
+	if in.AgentCardSupervision != "" && !slices.Contains(agentCardSupervisionScopes, in.AgentCardSupervision) {
+		apierr.Write(w, http.StatusBadRequest, errors.New("agent_card_supervision must be off, main_only, supervised or all"))
 		return
 	}
 	if in.TodosV2AutoSeen != "" && !slices.Contains(todosV2AutoSeenModes, in.TodosV2AutoSeen) {
@@ -322,6 +342,13 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if !acceptIntegrationsV2Write(w, in.IntegrationsV2, in.ExpectedIntegrationsV2) {
+		return
+	}
+	if !readable {
+		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
+		return
+	}
 	if in.Launcher != "" {
 		rec, err := s.modelRecord(ctx, "assistant")
 		if err == nil {
@@ -355,7 +382,6 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	guideChanged := false
 	errGuideChanged := errors.New("work guide setting changed")
 	errTodosV2Changed := errors.New("todos_v2 setting changed")
-	errIntegrationsV2Changed := errors.New("integrations_v2 setting changed")
 	errAgentsHighlightsChanged := errors.New("agents_highlights setting changed")
 	errTimelineHighlightsChanged := errors.New("timeline_highlights setting changed")
 	var labsSeenChanged bool
@@ -375,9 +401,6 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.TodosV2 != nil && in.ExpectedTodosV2 != nil && *in.ExpectedTodosV2 != v.todosV2On() {
 			return errTodosV2Changed
-		}
-		if in.IntegrationsV2 != nil && in.ExpectedIntegrationsV2 != nil && *in.ExpectedIntegrationsV2 != v.integrationsV2On() {
-			return errIntegrationsV2Changed
 		}
 		if in.AgentsHighlights != nil && in.ExpectedAgentsHighlights != nil && *in.ExpectedAgentsHighlights != v.agentsHighlightsOn() {
 			return errAgentsHighlightsChanged
@@ -414,7 +437,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			v.Notes = in.Notes
 		}
 		if in.OwnerAliases != nil {
-			v.OwnerAliases = ownerAliases(in.OwnerAliases)
+			v.OwnerAliases = knowledge.OwnerAliases(in.OwnerAliases)
 		}
 		if in.MainTasksQuiet != nil {
 			v.MainTasksQuiet = in.MainTasksQuiet
@@ -484,6 +507,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			n := *in.MaxReworkRounds
 			v.MaxReworkRounds = &n
 		}
+		if in.AutopullIdleDirections != nil {
+			b := *in.AutopullIdleDirections
+			v.AutopullIdleDirections = &b
+		}
 		if in.RecordingDays != nil { // the old name: a client from before #16412 sets the audio's days
 			v.RecordingAudioDays = in.RecordingDays
 		}
@@ -542,9 +569,6 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.TodosV2DigestWindowMinutes != nil {
 			v.setAttentionDigest(*in.TodosV2DigestWindowMinutes, false)
 		}
-		if in.IntegrationsV2 != nil {
-			v.IntegrationsV2 = in.IntegrationsV2
-		}
 		if in.AgentsHighlights != nil {
 			v.AgentsHighlights = in.AgentsHighlights
 		}
@@ -572,6 +596,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.MeetingGlossary != nil {
 			v.MeetingGlossary = in.MeetingGlossary
 		}
+		putMeetingGuard(v, in.Settings)
 		if in.MeetingTranscriptionExtension != nil {
 			v.MeetingTranscriptionExtension = in.MeetingTranscriptionExtension
 			v.MeetingTranscriptionInstall = in.MeetingTranscriptionInstall // readMeetingTranscriptionSettings's, never the body's
@@ -626,8 +651,16 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.CloseEndedTerminals != nil {
 			v.CloseEndedTerminals = in.CloseEndedTerminals
 		}
-		if in.AgentCardsToOwner != nil {
+		if in.AgentCardSupervision != "" {
+			// The scope wins over the older switch in the same body, and keeps it in step for older readers.
+			toOwner := in.AgentCardSupervision == agentCardSupervisionOff
+			v.AgentCardSupervision, v.AgentCardsToOwner = in.AgentCardSupervision, &toOwner
+		} else if in.AgentCardsToOwner != nil {
 			v.AgentCardsToOwner = in.AgentCardsToOwner
+			v.AgentCardSupervision = agentCardSupervisionMainOnly
+			if *in.AgentCardsToOwner {
+				v.AgentCardSupervision = agentCardSupervisionOff
+			}
 		}
 		if in.AgentAutoNaming != nil {
 			v.AgentAutoNaming = in.AgentAutoNaming
@@ -694,12 +727,16 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}, save)
 	if err != nil {
-		if errors.Is(err, errGuideChanged) || errors.Is(err, errTodosV2Changed) || errors.Is(err, errIntegrationsV2Changed) || errors.Is(err, errAgentsHighlightsChanged) || errors.Is(err, errTimelineHighlightsChanged) {
+		if errors.Is(err, errGuideChanged) || errors.Is(err, errTodosV2Changed) || errors.Is(err, errAgentsHighlightsChanged) || errors.Is(err, errTimelineHighlightsChanged) {
 			apierr.WriteCode(w, http.StatusConflict, "configuration_conflict", err)
 			return
 		}
 		if errors.Is(err, errLabsSeenLimit) {
 			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		if errors.Is(err, errAssistantSettingsUnread) {
+			apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
 			return
 		}
 		apierr.Write(w, http.StatusInternalServerError, err)

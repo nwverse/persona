@@ -20,7 +20,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import persona.spacepro.remote.RfbProtocol
+import persona.spacepro.remote.HubScreenPage
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
@@ -143,7 +143,7 @@ object SpaceProPasswordLogin {
                     "password_login_protocol"
                 }
                 val baseUrl = base.toString().trimEnd('/')
-                val systemOrigins = setOfNotNull(RfbProtocol.originKey(baseUrl))
+                val systemOrigins = setOfNotNull(HubScreenPage.originKey(baseUrl))
                 ParsedPairingInput(
                     url = baseUrl,
                     token = token,

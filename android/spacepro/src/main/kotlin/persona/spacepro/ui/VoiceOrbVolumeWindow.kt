@@ -43,13 +43,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.pico.spatial.core.ecs.ModelEntity
-import com.pico.spatial.core.ecs.TransformComponent
-import com.pico.spatial.core.ecs.resource.BlendingMode
-import com.pico.spatial.core.ecs.resource.MeshResource
-import com.pico.spatial.core.ecs.resource.UnlitMaterial
-import com.pico.spatial.core.math.Color4
-import com.pico.spatial.core.math.Vector3
+import com.pico.spatial.core.ecs.resource.ResourceLoadingException
 import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.Icon
@@ -61,15 +55,21 @@ import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import com.pico.spatial.ui.foundation.layout.Box3D
 import com.pico.spatial.ui.foundation.layout.DepthAlignment
 import com.pico.spatial.ui.foundation.layout.offset
+import com.pico.spatial.ui.foundation.layout.requiredDepth
 import persona.spacepro.R
 import persona.spacepro.i18n.SpatialLocale
 import persona.spacepro.state.SpatialAppController
 import persona.spacepro.state.VoiceCaptureStatus
 import persona.spacepro.state.VoiceOrbState
 import persona.spacepro.voice.VoiceOrbState as RecognitionState
+import persona.spacepro.voice.VoiceOrbVisuals
 import kotlin.math.roundToInt
 
-/** A spatial microphone shows the live input spectrum and the transcript received from the voice engine. */
+/**
+ * A spatial microphone shows the live input spectrum and the transcript received from the voice engine.
+ * On the headset the orb is a 3D scene ([VoiceOrbScene]) whose look per recognition state comes from
+ * [VoiceOrbVisuals]; elsewhere, or when the engine cannot load the scene, a flat sphere is drawn instead.
+ */
 @Composable
 fun VoiceOrbVolumeWindow(
     controller: SpatialAppController,
@@ -120,6 +120,7 @@ fun VoiceOrbVolumeWindow(
                 // Volumetric 3D Audio-Reactive Orb
                 VolumetricAudioOrb(
                     voice = voice,
+                    recognition = recognition,
                     smoothRms = smoothRms,
                     onTapOrb = {
                         if (voice.permissionRequired || voice.status == VoiceCaptureStatus.PermissionRequired) {
@@ -349,6 +350,7 @@ fun VoiceOrbVolumeWindow(
 @Composable
 private fun VolumetricAudioOrb(
     voice: VoiceOrbState,
+    recognition: RecognitionState,
     smoothRms: Float,
     onTapOrb: () -> Unit,
 ) {
@@ -368,33 +370,34 @@ private fun VolumetricAudioOrb(
 
     Box3D(
         modifier = Modifier
-            .size(144.dp)
+            .size(SpatialTokens.OrbSlot)
             .spatialControlFocus(SpatialTokens.PillRadius)
             .spatialHoverEffect()
             .clickable(role = Role.Button, onClick = onTapOrb),
         depthAlignment = DepthAlignment.DepthCenter,
     ) {
-        // Real 3D SpatialView sphere core on PICO Space Pro hardware
-        if (isPicoDevice) {
-            SpatialOrb3DCore(
-                scale = orbScale,
-                tint = tint,
-                modifier = Modifier.size(132.dp),
+        // The 3D scene on PICO Space Pro hardware; the flat sphere elsewhere or when the scene cannot load.
+        var sceneFailed by remember { mutableStateOf(false) }
+        if (isPicoDevice && !sceneFailed) {
+            VoiceOrb3D(
+                orb = recognition,
+                onSceneFailed = { sceneFailed = true },
+                modifier = Modifier.size(SpatialTokens.OrbStage).scale3D(orbScale),
             )
-        }
-
-        Canvas(
-            modifier = Modifier.size(132.dp).scale3D(orbScale),
-        ) {
-            val radius = size.minDimension * .41f
-            val highlight = center - Offset(radius * .33f, radius * .46f)
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(Color.White, SpatialGlass.Floating.fill, tint.copy(alpha = .53f)),
-                    center = highlight, radius = radius * 1.7f,
-                ),
-                center = center, radius = radius,
-            )
+        } else {
+            Canvas(
+                modifier = Modifier.size(SpatialTokens.OrbStage).scale3D(orbScale),
+            ) {
+                val radius = size.minDimension * .41f
+                val highlight = center - Offset(radius * .33f, radius * .46f)
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(Color.White, SpatialGlass.Floating.fill, tint.copy(alpha = .53f)),
+                        center = highlight, radius = radius * 1.7f,
+                    ),
+                    center = center, radius = radius,
+                )
+            }
         }
 
         // Place the tap target in front of the sphere.
@@ -417,49 +420,31 @@ private fun VolumetricAudioOrb(
 }
 
 /**
- * Hardware 3D ECS volumetric sphere rendered inside PICO Spatial SDK's `SpatialView`,
- * dynamically scaled & tinted with live microphone RMS on Space Pro hardware.
+ * The 3D orb: built once in `initial`, restyled in `update` only when the recognition state's visual changes (the
+ * scene ignores a visual it already shows). [onSceneFailed] runs when the engine refuses a mesh or material, so the
+ * caller can draw the flat sphere instead of an empty stage.
  */
 @Composable
-private fun SpatialOrb3DCore(
-    scale: Float,
-    tint: Color,
+private fun VoiceOrb3D(
+    orb: RecognitionState,
+    onSceneFailed: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var coreEntity by remember { mutableStateOf<ModelEntity?>(null) }
-    var coreMaterial by remember { mutableStateOf<UnlitMaterial?>(null) }
-
+    val visual = remember(orb) { VoiceOrbVisuals.of(orb) }
+    val scene = remember { VoiceOrbScene() }
+    var failed by remember { mutableStateOf(false) }
+    DisposableEffect(scene) {
+        onDispose { scene.close() }
+    }
     SpatialView(
-        modifier = modifier,
-        update = { _, _ ->
-            try {
-                val entity = coreEntity
-                if (entity != null) {
-                    val clamped = scale.coerceIn(0.85f, 1.45f)
-                    entity.components.get(TransformComponent::class.java)?.setScaleVector(
-                        Vector3(clamped, clamped, clamped),
-                    )
-                    coreMaterial?.setBaseColor(Color4(tint.red, tint.green, tint.blue, .54f))
-                }
-            } catch (_: Throwable) {
-                // Keep 2D/3D Compose volumetric layers animating cleanly if ECS is unavailable.
-            }
-        },
+        modifier = modifier.requiredDepth(SpatialTokens.OrbStage),
+        update = { _, _ -> if (!failed) scene.apply(visual) },
         initial = { content, _ ->
             try {
-                val mesh = MeshResource.createSphere(0.048f)
-                val mat = UnlitMaterial.create(BlendingMode.TRANSPARENT).apply {
-                    setBaseColor(Color4(tint.red, tint.green, tint.blue, .54f))
-                    setOpacity(0.72f)
-                }
-                val entity = ModelEntity(mesh, mat).apply {
-                    setName("persona_voice_orb_core")
-                }
-                content.addEntity(entity)
-                coreEntity = entity
-                coreMaterial = mat
-            } catch (_: Throwable) {
-                // Keep 2D/3D Compose volumetric layers active if hardware ECS cannot initialize.
+                content.addEntity(scene.create(visual))
+            } catch (e: ResourceLoadingException) {
+                failed = true
+                onSceneFailed()
             }
         },
     )

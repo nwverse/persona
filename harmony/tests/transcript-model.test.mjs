@@ -216,8 +216,8 @@ test('live reply frames replace in place, stay out of saved history and hand off
   const push=(seq,item)=>model.receive({...target,type:'items',history:'h',from_seq:seq-1,to_seq:seq,items:[{id:String(seq)+'#0',seq,...item}]});
   push(1,{role:'user',kind:'text',text:'Please check'});
   model.receive({...target,type:'delta',session_id:'wrong',text:'foreign'}); delta('first'); delta('first'); delta('first line');
-  assert.deepEqual(seen,['first','first line']); assert.equal(stored.length,1);
-  delta(''); assert.equal(seen.at(-1),'first line');
+  assert.deepEqual(seen,['first']); assert.equal(stored.length,1);
+  delta(''); assert.deepEqual(seen,['first','first line']);
   push(2,{role:'assistant',kind:'text',text:'first line'}); assert.equal(seen.at(-1),'');
   const originalItems = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(model.reducer),'items').get;
   Object.defineProperty(model.reducer,'items',{configurable:true,get(){throw new Error('copied raw history on a text-only delta');}});

@@ -584,10 +584,9 @@ func TestUpdateUnsavedStartCountGoesBack(t *testing.T) {
 	if b, _ := os.ReadFile(target); string(b) != "old" || len(execs()) != 1 {
 		t.Fatalf("an unsaved start count kept the new version (execd %v)", execs())
 	}
-	for _, want := range []string{"save start count", "save rollback marker", "remove pending marker"} {
-		if !strings.Contains(logs.String(), want) {
-			t.Errorf("log misses %q:\n%s", want, logs.String())
-		}
+	// Why: the directory's own error.
+	if !strings.Contains(logs.String(), os.ErrPermission.Error()) {
+		t.Errorf("the log does not say why:\n%s", logs.String())
 	}
 }
 

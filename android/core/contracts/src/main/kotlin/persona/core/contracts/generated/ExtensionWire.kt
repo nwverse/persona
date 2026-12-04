@@ -513,6 +513,7 @@ data class ExtensionContributes(
     val api: List<ExtensionAPIItem>? = null,
     val assistant: List<ExtensionAssistantItem>? = null,
     @SerialName("mcp_servers") val mcpServers: List<ExtensionMCPServerItem>? = null,
+    @SerialName("mcp_tools") val mcpTools: List<ExtensionMCPToolItem>? = null,
     val ui: List<ExtensionUIItem>? = null,
     @SerialName("track_kinds") val trackKinds: List<ExtensionTrackKindItem>? = null,
     @SerialName("agent_sources") val agentSources: List<ExtensionAgentSourceItem>? = null,
@@ -527,6 +528,7 @@ data class ExtensionContributes(
     @SerialName("agent_filters") val agentFilters: List<ExtensionAgentFilterItem>? = null,
     val tunnels: List<ExtensionTunnelItem>? = null,
     @SerialName("routine_facts") val routineFacts: List<ExtensionRoutineFactsItem>? = null,
+    @SerialName("inbox_scopes") val inboxScopes: List<ExtensionInboxScopeItem>? = null,
     @SerialName("error_reports") val errorReports: List<ExtensionErrorReportsItem>? = null,
     @SerialName("auth_relay") val authRelay: List<ExtensionAuthRelayItem>? = null,
     @SerialName("secret_providers") val secretProviders: List<ExtensionSecretProviderItem>? = null,
@@ -558,6 +560,7 @@ private data class ExtensionContributesKnown(
     val api: List<ExtensionAPIItem>? = null,
     val assistant: List<ExtensionAssistantItem>? = null,
     @SerialName("mcp_servers") val mcpServers: List<ExtensionMCPServerItem>? = null,
+    @SerialName("mcp_tools") val mcpTools: List<ExtensionMCPToolItem>? = null,
     val ui: List<ExtensionUIItem>? = null,
     @SerialName("track_kinds") val trackKinds: List<ExtensionTrackKindItem>? = null,
     @SerialName("agent_sources") val agentSources: List<ExtensionAgentSourceItem>? = null,
@@ -572,6 +575,7 @@ private data class ExtensionContributesKnown(
     @SerialName("agent_filters") val agentFilters: List<ExtensionAgentFilterItem>? = null,
     val tunnels: List<ExtensionTunnelItem>? = null,
     @SerialName("routine_facts") val routineFacts: List<ExtensionRoutineFactsItem>? = null,
+    @SerialName("inbox_scopes") val inboxScopes: List<ExtensionInboxScopeItem>? = null,
     @SerialName("error_reports") val errorReports: List<ExtensionErrorReportsItem>? = null,
     @SerialName("auth_relay") val authRelay: List<ExtensionAuthRelayItem>? = null,
     @SerialName("secret_providers") val secretProviders: List<ExtensionSecretProviderItem>? = null,
@@ -587,7 +591,7 @@ private data class ExtensionContributesKnown(
 
 object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
     private val known = ExtensionContributesKnown.serializer()
-    private val keys = setOf<String>("connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging")
+    private val keys = setOf<String>("connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging")
     override val descriptor: SerialDescriptor = known.descriptor
 
     override fun deserialize(decoder: Decoder): ExtensionContributes {
@@ -610,6 +614,7 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             api = fields.api,
             assistant = fields.assistant,
             mcpServers = fields.mcpServers,
+            mcpTools = fields.mcpTools,
             ui = fields.ui,
             trackKinds = fields.trackKinds,
             agentSources = fields.agentSources,
@@ -624,6 +629,7 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             agentFilters = fields.agentFilters,
             tunnels = fields.tunnels,
             routineFacts = fields.routineFacts,
+            inboxScopes = fields.inboxScopes,
             errorReports = fields.errorReports,
             authRelay = fields.authRelay,
             secretProviders = fields.secretProviders,
@@ -656,6 +662,7 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             api = value.api,
             assistant = value.assistant,
             mcpServers = value.mcpServers,
+            mcpTools = value.mcpTools,
             ui = value.ui,
             trackKinds = value.trackKinds,
             agentSources = value.agentSources,
@@ -670,6 +677,7 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             agentFilters = value.agentFilters,
             tunnels = value.tunnels,
             routineFacts = value.routineFacts,
+            inboxScopes = value.inboxScopes,
             errorReports = value.errorReports,
             authRelay = value.authRelay,
             secretProviders = value.secretProviders,
@@ -1358,6 +1366,25 @@ data class ExtensionRoutineFactsItem(
 )
 
 /**
+ * Identifies one Inbox scope provider within its extension. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionInboxScopeContributionID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A provider of Inbox scopes (inbox_scope.list, inbox_scope.channels): named sets of connector channels the user can
+ * narrow the Inbox to. Requires an RPC runtime.
+ */
+@Serializable
+data class ExtensionInboxScopeItem(
+    val id: ExtensionInboxScopeContributionID = ExtensionInboxScopeContributionID(""),
+    val name: String = "",
+)
+
+/**
  * It is given the error and crash reports of the hub and the user's devices (error_reports.deliver): needs the
  * program to speak the protocol, on_startup and permissions.error_reports.
  */
@@ -1708,6 +1735,53 @@ data class ExtensionMCPServerItem(
      * Tools never callable. Any other tool goes by the conversation's permission mode.
      */
     val deny: List<String>? = null,
+)
+
+/**
+ * The tool's name, starting with the extension id without '-' and then '_' (example-notes: examplenotes_find); a
+ * letter first, a-z0-9_ only, at most 64 characters. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionMCPToolName(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * What an assistant tool does: read only reads; write acts on the user's behalf (sends, changes, deletes).
+ */
+object ExtensionMCPToolAccess {
+    const val READ = "read"
+    const val WRITE = "write"
+    val ALL = listOf("read", "write")
+}
+
+/**
+ * The tool's parameters as a JSON Schema object (type object), at most 16 KB, with no enum the stricter model APIs
+ * refuse. Opaque JSON: A JSON Schema shown to the model; the hub checks its shape at install and never reads its
+ * values.
+ */
+typealias ExtensionMCPToolInputSchema = JsonElement
+
+/**
+ * A tool the extension gives the assistant, declared in the manifest so the hub reads and checks it at install
+ * (docs/extensions/extensions.md "Assistant tools (`mcp_tools`, #13401)"). Its id is the tool's name; the program
+ * speaks the protocol. Serving the tools comes in later #13401 PRs.
+ */
+@Serializable
+data class ExtensionMCPToolItem(
+    val id: ExtensionMCPToolName = ExtensionMCPToolName(""),
+    /**
+     * What the tool does, for the model; translated in l10n's mcp_tools.<name>.description.
+     */
+    val description: String = "",
+    @SerialName("input_schema") val inputSchema: ExtensionMCPToolInputSchema = JsonNull,
+    val access: String = "",
+    /**
+     * The coding Agents Persona starts get the tool too; honoured only for a package from the official marketplace or
+     * one under extension dev. Without it only the assistant's conversations get it.
+     */
+    val agents: Boolean? = null,
 )
 
 /**

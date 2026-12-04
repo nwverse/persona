@@ -63,7 +63,7 @@ func TestKBDaySentDatabaseAndTimezone(t *testing.T) {
 	}
 	for _, day := range []string{"2026-01-02", "2026-01-03"} {
 		params, _ := json.Marshal(assistantwire.KBDayParams{ID: assistantwire.KBEntityID(chat.ID), Day: day})
-		out, ok, err := s.kbRequest(context.Background(), assistantwire.MethodKBExtensionDay, params)
+		out, ok, err := s.knowledge.Request(context.Background(), assistantwire.MethodKBExtensionDay, params)
 		if err != nil || !ok {
 			t.Fatalf("RPC: %v %v", ok, err)
 		}
@@ -79,7 +79,7 @@ func TestKBDaySentDatabaseAndTimezone(t *testing.T) {
 		}
 	}
 	// Direct, ordinary kb.day never leaks privileged markers.
-	out, _, err := s.kbRequest(context.Background(), assistantwire.MethodKBDay, json.RawMessage(`{"id":"example-sent-thread","day":"2026-01-03"}`))
+	out, _, err := s.knowledge.Request(context.Background(), assistantwire.MethodKBDay, json.RawMessage(`{"id":"example-sent-thread","day":"2026-01-03"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,14 +151,14 @@ func sentLedgerDay(t *testing.T, s *Service, st *kbSentLedgerStore) assistantwir
 	}
 	st.rows = []db.SentAsUser{{ID: 7, At: at.Add(10 * time.Second), Connector: "example", Target: json.RawMessage(`{"chat":"thread"}`), Text: "sent from Persona"}}
 	params, _ := json.Marshal(assistantwire.KBDayParams{ID: assistantwire.KBEntityID(chat.ID), Day: at.Format("2006-01-02")})
-	out, ok, err := s.kbRequest(context.Background(), assistantwire.MethodKBExtensionDay, params)
+	out, ok, err := s.knowledge.Request(context.Background(), assistantwire.MethodKBExtensionDay, params)
 	if err != nil || !ok {
 		t.Fatalf("kb.extension_day: %v %v", ok, err)
 	}
 	return out.(assistantwire.KBDayResult)
 }
 
-// The marks are the core's: a manager without the knowledge-ui module (s.ui nil, as persona_core_only and a switched-
+// The marks are the core's: a manager without the knowledge-history module (s.ui nil, as persona_core_only and a switched-
 // off module have it) marks the lines its ledger has, and an ordinary kb.day never shows them.
 func TestKBDaySentWithoutTheModule(t *testing.T) {
 	st := &kbSentLedgerStore{kbStore: newKBStore()}
@@ -168,7 +168,7 @@ func TestKBDaySentWithoutTheModule(t *testing.T) {
 	if day.SentOrigin != "available" || len(day.Messages) != 2 || day.Messages[0].SentBy != "assistant" || day.Messages[0].SentLedgerID != 7 || day.Messages[1].SentBy != "" {
 		t.Fatalf("marked day: %+v", day)
 	}
-	out, _, err := s.kbRequest(context.Background(), assistantwire.MethodKBDay, json.RawMessage(`{"id":"example-thread","day":"`+day.Day+`"}`))
+	out, _, err := s.knowledge.Request(context.Background(), assistantwire.MethodKBDay, json.RawMessage(`{"id":"example-thread","day":"`+day.Day+`"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +208,7 @@ func TestKBDaySentIngestedReference(t *testing.T) {
 		t.Fatal(err)
 	}
 	params, _ := json.Marshal(assistantwire.KBDayParams{ID: "example-thread", Day: at.In(e.Store.Zone()).Format("2006-01-02")})
-	out, ok, err := s.kbRequest(context.Background(), assistantwire.MethodKBExtensionDay, params)
+	out, ok, err := s.knowledge.Request(context.Background(), assistantwire.MethodKBExtensionDay, params)
 	if err != nil || !ok {
 		t.Fatalf("RPC handled=%v error=%v", ok, err)
 	}

@@ -27,45 +27,56 @@ const (
 	whyReviewSkip       = "已跳过自动代码审查："             // i18n-ignore: supervisor prompt
 )
 
-// autoReviewTarget finds the worker whose Git tree the task can account for.
+// autoReviewTarget finds the worker and directory whose changes the task can account for.
 // Inspect every current worker for a loop and the target node's whole inventory
 // for other sessions. A verified directory alone says nothing about ownership.
-func (s *Service) autoReviewTarget(ctx context.Context, t Todo) (proto.Session, string) {
+func (s *Service) autoReviewTarget(ctx context.Context, t Todo) (proto.Session, string, string) {
+	c, dir, _, why := s.autoReviewTargetWithList(ctx, t)
+	return c, dir, why
+}
+
+func (s *Service) autoReviewTargetWithList(ctx context.Context, t Todo) (proto.Session, string, []proto.Session, string) {
 	if t.Supervision.state(t) == reviewParked {
-		return proto.Session{}, whyReviewParked
+		return proto.Session{}, "", nil, whyReviewParked
 	}
 	p, i, err := s.currentPlanAssignment(ctx, t)
 	if err != nil || p.State != planStarted {
-		return proto.Session{}, whyReviewNoOwner
+		return proto.Session{}, "", nil, whyReviewNoOwner
 	}
 	task := p.Tasks[i]
 	if task.Readonly {
-		return proto.Session{}, whyReviewReadonly
+		return proto.Session{}, "", nil, whyReviewReadonly
 	}
 	brief, _ := s.committedBriefOfTodo(t.ID)
 	switch brief.WorkModeNow {
 	case assistantwire.WorkModeResearch:
-		return proto.Session{}, whyReviewResearch
+		return proto.Session{}, "", nil, whyReviewResearch
 	case assistantwire.WorkModeCoordinate:
-		return proto.Session{}, whyReviewCoordinate
+		return proto.Session{}, "", nil, whyReviewCoordinate
 	}
 	lists := machineSessions{}
 	agents := s.taskAgentsIn(ctx, t, lists)
 	gone := supersededAgents(t, agents)
 	for _, c := range currentTaskAgents(agents, gone) {
 		if c.Loop != nil {
-			return proto.Session{}, whyReviewLoop
+			return proto.Session{}, "", nil, whyReviewLoop
 		}
 	}
 	if !taskAgentsSettledCurrent(t, agents, gone) {
-		return proto.Session{}, whyReviewUnknown
+		return proto.Session{}, "", nil, whyReviewUnknown
 	}
 	c := pickTaskAgent(currentTaskAgents(agents, gone))
+	if c.MachineID == "" || c.SessionID == "" {
+		return proto.Session{}, "", nil, whyReviewUnknown
+	}
 	key := s.taskDirKey(ctx, c.MachineID)
+	workerDir := cmp.Or(c.WorkspaceCwd, c.Cwd)
+	if !proto.NodeAbs(c.Worktree) && !proto.NodeAbs(c.RepoRoot) {
+		return s.autoReviewNonGitTarget(ctx, t, task, c, workerDir, key, lists)
+	}
 	root := key(c.Worktree)
-	if c.MachineID == "" || c.SessionID == "" || !proto.NodeAbs(c.RepoRoot) || !proto.NodeAbs(c.Worktree) ||
-		!nodePathWithin(key(cmp.Or(c.WorkspaceCwd, c.Cwd)), root) {
-		return proto.Session{}, whyReviewUnknown
+	if !proto.NodeAbs(c.RepoRoot) || !proto.NodeAbs(c.Worktree) || !nodePathWithin(key(workerDir), root) {
+		return proto.Session{}, "", nil, whyReviewUnknown
 	}
 	// RepoRoot can come from the runtime's project grouping. Ask Git on the
 	// node to distinguish a linked tree from the repository's main checkout.
@@ -73,18 +84,18 @@ func (s *Service) autoReviewTarget(ctx context.Context, t Todo) (proto.Session, 
 	defer cancel()
 	var git proto.WorktreeStatus
 	if err := s.call(qctx, c.MachineID, "worktree.status", map[string]string{"cwd": c.Worktree}, &git); err != nil || key(git.Path) != root {
-		return proto.Session{}, whyReviewUnknown
+		return proto.Session{}, "", nil, whyReviewUnknown
 	}
 	if !git.Worktree {
-		return proto.Session{}, whyReviewMain
+		return proto.Session{}, "", nil, whyReviewMain
 	}
 	if !proto.NodeAbs(git.Root) || key(git.Root) == root {
-		return proto.Session{}, whyReviewUnknown
+		return proto.Session{}, "", nil, whyReviewUnknown
 	}
 	w := task.WorkspaceResolved
 	machine := s.effectiveBoardMachine(c.MachineID)
 	if w == nil || task.Workspace == nil || w.Shared || !proto.NodeAbs(w.Path) || s.effectiveBoardMachine(w.Machine) != machine {
-		return proto.Session{}, whyReviewNoOwner
+		return proto.Session{}, "", nil, whyReviewNoOwner
 	}
 	bound := key(w.Path)
 	// The node can report the same root through the session's original cwd alias.
@@ -100,39 +111,106 @@ func (s *Service) autoReviewTarget(ctx context.Context, t Todo) (proto.Session, 
 		claim := s.tasks.workspaceClaims[machine+"\x00"+bound]
 		s.tasks.mu.Unlock()
 		if !matches || task.Workspace.Mode != workspaceExisting || task.WorkspaceInferred || claim != t.ID {
-			return proto.Session{}, whyReviewNoOwner
+			return proto.Session{}, "", nil, whyReviewNoOwner
 		}
 	}
 	list, ok := lists[c.MachineID]
 	if !ok || list.err != nil {
-		return proto.Session{}, whyReviewUnknown
+		return proto.Session{}, "", nil, whyReviewUnknown
 	}
-	if s.reviewTreeOccupied(ctx, t.ID, c, bound, list.list) {
-		return proto.Session{}, whyReviewShared
+	if s.reviewDirOccupied(ctx, t.ID, c, c.Worktree, bound, list.list) {
+		return proto.Session{}, "", nil, whyReviewShared
 	}
-	return c, ""
+	return c, c.Worktree, list.list, ""
+}
+
+// autoReviewNonGitTarget admits a worker running inside an exclusive non-git parent directory
+// (such as a multi-repository container workspace, a parent project folder containing repository
+// checkouts, or a non-code task directory) so runAutoReview can resolve bound/child repositories
+// or gracefully skip pure non-code work without failing as "not a Git repository".
+func (s *Service) autoReviewNonGitTarget(ctx context.Context, t Todo, task PlanTask, c proto.Session, workerDir string, key func(string) string, lists machineSessions) (proto.Session, string, []proto.Session, string) {
+	if !proto.NodeAbs(workerDir) {
+		return proto.Session{}, "", nil, whyReviewUnknown
+	}
+	dir := proto.NodeClean(workerDir)
+	w := task.WorkspaceResolved
+	machine := s.effectiveBoardMachine(c.MachineID)
+	if w == nil || task.Workspace == nil || w.Shared || !proto.NodeAbs(w.Path) || s.effectiveBoardMachine(w.Machine) != machine {
+		return proto.Session{}, "", nil, whyReviewNoOwner
+	}
+	bound := key(w.Path)
+	if !nodePathWithin(key(dir), bound) {
+		return proto.Session{}, "", nil, whyReviewNoOwner
+	}
+	// Confirm on the node that dir is genuinely outside any Git repository, so a session
+	// missing Git metadata in a real repository checkout cannot bypass the linked-worktree guard.
+	qctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	var git proto.WorktreeStatus
+	if err := s.call(qctx, c.MachineID, "worktree.status", map[string]string{"cwd": dir}, &git); err != nil {
+		return proto.Session{}, "", nil, whyReviewUnknown
+	}
+	if git.Path != "" {
+		if !git.Worktree {
+			return proto.Session{}, "", nil, whyReviewMain
+		}
+		return proto.Session{}, "", nil, whyReviewUnknown
+	}
+	prepared := task.usesPreparedWorkspace() && (w.OperationID != "" || w.BackendWorkspaceID != "" || w.Created || w.Reused) ||
+		(task.Workspace.Mode == workspaceScratch || task.Workspace.Mode == workspaceNew) && (w.Created || w.Reused)
+	if !prepared {
+		s.tasks.mu.Lock()
+		claim := s.tasks.workspaceClaims[machine+"\x00"+bound]
+		s.tasks.mu.Unlock()
+		if task.Workspace.Mode != workspaceExisting || task.WorkspaceInferred || claim != t.ID {
+			return proto.Session{}, "", nil, whyReviewNoOwner
+		}
+	}
+	list, ok := lists[c.MachineID]
+	if !ok || list.err != nil {
+		return proto.Session{}, "", nil, whyReviewUnknown
+	}
+	if s.reviewDirOccupied(ctx, t.ID, c, dir, bound, list.list) {
+		return proto.Session{}, "", nil, whyReviewShared
+	}
+	return c, dir, list.list, ""
 }
 
 // Check the machine's current sessions and task bindings against the physical
-// tree. A peer's known Git root distinguishes nested independent worktrees too.
-func (s *Service) reviewTreeOccupied(ctx context.Context, todoID string, worker proto.Session, bound string, list []proto.Session) bool {
+// tree or directory. A peer's known Git root distinguishes nested independent worktrees too.
+func (s *Service) reviewDirOccupied(ctx context.Context, todoID string, worker proto.Session, targetDir, bound string, list []proto.Session) bool {
 	key := s.taskDirKey(ctx, worker.MachineID)
-	root := key(worker.Worktree)
+	root := ""
+	if proto.NodeAbs(targetDir) {
+		root = key(targetDir)
+	}
+	if root == "" && bound == "" {
+		return false
+	}
 	var nested []string
-	for _, row := range list {
-		if dir := key(row.Worktree); dir != root && nodePathWithin(dir, root) {
-			nested = append(nested, dir)
+	if root != "" {
+		for _, row := range list {
+			if proto.NodeAbs(row.Worktree) {
+				if dir := key(row.Worktree); dir != root && nodePathWithin(dir, root) {
+					nested = append(nested, dir)
+				}
+			}
 		}
 	}
 	usesPath := func(path string) bool {
+		if !proto.NodeAbs(path) {
+			return false
+		}
 		dir := key(path)
-		return (nodePathWithin(dir, root) || nodePathWithin(dir, bound)) && !slices.ContainsFunc(nested, func(other string) bool {
+		inRoot := root != "" && nodePathWithin(dir, root)
+		inBound := bound != "" && nodePathWithin(dir, bound)
+		return (inRoot || inBound) && !slices.ContainsFunc(nested, func(other string) bool {
 			return nodePathWithin(dir, other)
 		})
 	}
 	usesTree := func(row proto.Session) bool {
 		if proto.NodeAbs(row.Worktree) {
-			return key(row.Worktree) == root
+			return root != "" && key(row.Worktree) == root
 		}
 		return usesPath(cmp.Or(row.WorkspaceCwd, row.Cwd))
 	}
@@ -172,13 +250,46 @@ func (s *Service) reviewTreeOccupied(ctx context.Context, todoID string, worker 
 }
 
 // A run stays tied to its reviewed worker and source tree across a restart.
-func (s *Service) autoReviewSource(ctx context.Context, t Todo, run AutoReview) (proto.Session, string) {
+func (s *Service) autoReviewSource(ctx context.Context, t Todo, run AutoReview) (proto.Session, []proto.Session, string) {
 	if !s.reviewConfig(ctx).On() {
-		return proto.Session{}, whyReviewDisabled
+		return proto.Session{}, nil, whyReviewDisabled
 	}
-	c, why := s.autoReviewTarget(ctx, t)
-	if why == "" && (c.SessionID != run.workerSessionID || c.MachineID != run.MachineID || proto.NodeKey(c.Worktree) != proto.NodeKey(run.Cwd)) {
-		why = whyReviewMoved
+	c, dir, list, why := s.autoReviewTargetWithList(ctx, t)
+	if why != "" {
+		return c, list, why
 	}
-	return c, why
+	key := s.taskDirKey(ctx, c.MachineID)
+	if c.SessionID != run.workerSessionID || c.MachineID != run.MachineID || key(dir) != key(run.Cwd) {
+		return c, list, whyReviewMoved
+	}
+	if run.RepoRoot != "" && key(run.RepoRoot) != key(run.Cwd) {
+		if s.reviewDirOccupied(ctx, t.ID, c, run.RepoRoot, "", list) {
+			return c, list, whyReviewShared
+		}
+		parentReal, err := s.resolveReviewParentRealPath(ctx, run.MachineID, run.Cwd)
+		if err != nil {
+			return c, list, whyReviewUnknown
+		}
+		bound := s.isBoundReviewRepo(ctx, t, run, run.RepoRoot, parentReal, key)
+		if !bound {
+			rk := key(run.RepoRoot)
+			inLogical := nodePathWithin(rk, key(run.Cwd)) && rk != key(run.Cwd)
+			inReal := parentReal != "" && nodePathWithin(rk, key(parentReal)) && rk != key(parentReal)
+			if !inLogical && !inReal {
+				return c, list, whyReviewMoved
+			}
+		}
+		expectedReal := ""
+		if mapped := mapPathToRealParent(run.RepoRoot, run.Cwd, parentReal, key); mapped != "" {
+			expectedReal = key(mapped)
+		}
+		wtWhy, err := s.verifyReviewRepoWorktree(ctx, run.MachineID, run.RepoRoot, key(run.RepoRoot), expectedReal, !bound, key)
+		if err != nil {
+			return c, list, whyReviewUnknown
+		}
+		if wtWhy != "" {
+			return c, list, wtWhy
+		}
+	}
+	return c, list, ""
 }

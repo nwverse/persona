@@ -9,15 +9,18 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -33,6 +36,8 @@ import persona.core.contracts.CoreText
 import persona.core.contracts.CoreTextFailure
 import persona.core.contracts.Endpoint
 import persona.core.contracts.HubScope
+import persona.core.contracts.ImageLimits
+import persona.core.contracts.ImageLimitsTable
 import persona.core.contracts.Interaction
 import persona.core.contracts.InteractionEvent
 import persona.core.contracts.InteractionResolvedEvent
@@ -41,6 +46,7 @@ import persona.core.contracts.ItemsEvent
 import persona.core.contracts.JsonCodec
 import persona.core.contracts.Machine
 import persona.core.contracts.MachinesEvent
+import persona.core.contracts.Resolution
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.SessionsEvent
@@ -49,14 +55,19 @@ import persona.core.contracts.Todo
 import persona.core.contracts.api.AgentLauncher
 import persona.core.contracts.api.AgentStartRequest
 import persona.core.contracts.api.AgentStartResult
+import persona.core.contracts.api.ChatComposerService
 import persona.core.contracts.api.ChatTransport
+import persona.core.contracts.api.ComposerOperationException
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.HubExtension
+import persona.core.contracts.api.ItemsErrorKind
 import persona.core.contracts.api.ItemsQuery
+import persona.core.contracts.api.hubCodedFailure
 import persona.core.contracts.api.MessageRequest
 import persona.core.contracts.api.MessageTransport
 import persona.core.contracts.api.MessageTransportResult
+import persona.core.contracts.api.ResolveOutcome
 import persona.core.contracts.api.TerminalSize
 import persona.core.contracts.api.UsageDay
 import persona.core.demo.DemoHub
@@ -65,12 +76,15 @@ import persona.core.domain.answer.AnswerAction
 import persona.core.domain.answer.AnswerBuilder
 import persona.core.domain.answer.AnswerContext
 import persona.core.domain.answer.AnswerDraft
+import persona.core.domain.answer.OutboundSenderRules
 import persona.core.hub.HttpAgentCreationService
 import persona.core.hub.HttpAgentOperations
 import persona.core.hub.HttpAssistantManagement
+import persona.core.hub.HttpChatComposerService
 import persona.core.hub.HttpExtensionManagement
 import persona.core.hub.HttpInboxAssistantTransport
 import persona.core.hub.HttpMachineManagement
+import persona.core.hub.HttpMachineMetricsApi
 import persona.core.hub.HttpMessageTransport
 import persona.core.hub.HttpTasksApi
 import persona.core.hub.HubChatTransport
@@ -92,10 +106,22 @@ import persona.spacepro.pairing.PairingInputParser
 import persona.spacepro.pairing.ParsedPairingInput
 import persona.spacepro.pairing.QrPairingScanActivity
 import persona.spacepro.pairing.SpaceProPasswordLogin
+import persona.spacepro.photo.PendingPhoto
+import persona.spacepro.photo.PhotoAttachmentReducer
+import persona.spacepro.photo.PhotoCaptureActivity
+import persona.spacepro.photo.PhotoEvent
+import persona.spacepro.photo.PhotoFailure
+import persona.spacepro.photo.PhotoMessage
+import persona.spacepro.photo.PhotoSizingPolicy
+import persona.spacepro.photo.PhotoStager
+import persona.spacepro.photo.PhotoState
+import persona.spacepro.photo.SendGate
 import persona.spacepro.platform.LaunchActivity
-import persona.spacepro.remote.RfbProtocol
+import persona.spacepro.remote.HubScreenPage
+import persona.spacepro.remote.ScreenPhase
 import persona.spacepro.voice.SpaceProVoiceEngine
 import persona.spacepro.voice.VoiceOrbState as RecognitionState
+import java.io.File
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.Locale
@@ -119,6 +145,14 @@ class SpatialAppController(
     @Volatile private var activeLiveConnection: OkHttpHubConnection? = null
     private var activeChatTransport: ChatTransport? = null
     private var activeMessageTransport: MessageTransport? = null
+    /** Uploads headset photos to the session's computer; live hubs only (Demo has no upload path). */
+    private var activeComposerService: ChatComposerService? = null
+    /** The hub's hello `image_limits` table; [imageLimitsFor] picks the session agent's row, as the phone does. */
+    private var activeImageLimits: () -> ImageLimitsTable = { ImageLimitsTable.Standard }
+    /** Photo-only stand-in words in the app's language, refreshed whenever a photo is attached. */
+    @Volatile private var photoOnlyWords: String = PhotoMessage.ENGLISH_PHOTO_ONLY
+    /** Turns a capture into the JPEG that goes up; replaced in tests, which cannot decode images. */
+    internal var photoStager: suspend (File, ImageLimits) -> File = PhotoStager::stage
     private var activeTerminalTransport: HubTerminalTransport? = null
     private var activeInboxTransport: HttpInboxAssistantTransport? = null
     private var activeTasksApi: HttpTasksApi? = null
@@ -191,6 +225,10 @@ class SpatialAppController(
     }
 
     private val retryOpIds = mutableMapOf<SessionKey, Pair<String, String>>()
+    private val itemsAutoRetryJobs = mutableMapOf<SessionKey, Job>()
+    private val itemsAutoRetryAttempts = mutableMapOf<SessionKey, Int>()
+    /** Bounded backoff delays (ms) for `/items` tail-load recovery (#22336); injectable for fast deterministic tests. */
+    internal var itemsAutoRetryDelaysMs: LongArray = ITEMS_AUTO_RETRY_DELAYS_MS
 
     private val localProbeHttp: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -220,6 +258,8 @@ class SpatialAppController(
         appContext = app
         val savedLang = SpatialLocale.loadSavedSelection(app)
         _state.update { it.copy(selectedLanguageTag = savedLang) }
+        val captures = File(app.cacheDir, PhotoCaptureActivity.CAPTURE_DIRECTORY)
+        scope.launch(Dispatchers.IO) { sweepPhotoCaptures(captures) }
         val restored = restoreSavedHubIfPresent(app)
         if (!restored) {
             probeLocalMacHub()
@@ -309,8 +349,14 @@ class SpatialAppController(
         }
     }
 
+    /** Dismisses the strip on screen: the banner when there is one (a camera notice behind it stays), else the camera notice or approval receipt. */
     fun dismissBannerNotice() {
-        _state.update { it.copy(bannerNotice = null) }
+        _state.update(SpatialUiState::withShownNoticeDismissed)
+    }
+
+    /** Dismisses only the approval receipt strip (used by detached windows that do not show the cockpit photo strip). */
+    fun dismissApprovalReceipt() {
+        _state.update { it.copy(approvalReceipt = null) }
     }
 
     /**
@@ -634,6 +680,8 @@ class SpatialAppController(
                 systemTrusted = isSystemTrusted,
                 demoMode = isDemo,
                 viewOnly = existing?.viewOnly ?: true,
+                phase = existing?.phase ?: ScreenPhase.Unknown,
+                os = RemoteScreenTargets.osOf(machine),
             )
             _state.update { current ->
                 current.copy(
@@ -654,6 +702,11 @@ class SpatialAppController(
         }
     }
 
+    /** The Remote Screen page's phase for [machineId]; never creates a target for a machine this client doesn't know. */
+    fun setRemoteScreenPhase(machineId: String, phase: ScreenPhase) {
+        _state.update { current -> RemoteScreenTargets.withPhase(current, machineId, phase) }
+    }
+
     // ---- Real AudioRecord + SpeechRecognizer Voice Orb Controls ----
 
     fun startVoiceListening(context: Context) {
@@ -666,6 +719,7 @@ class SpatialAppController(
         voiceEngine.stop(autoSend = autoSend)
     }
 
+    /** The orb's Listen / Stop button: starts or stops the headset's speech recognizer (#21529). */
     fun toggleVoiceListening(context: Context) {
         val app = context.applicationContext
         appContext = app
@@ -749,6 +803,11 @@ class SpatialAppController(
 
     fun cancelVoice(@Suppress("UNUSED_PARAMETER") context: Context) = cancelVoiceListening()
 
+    /**
+     * Sends [prompt] to the Assistant; false when there is no Assistant conversation to send it to yet. The spoken
+     * words go on their own: a photo waiting in the composer, and the typed draft, stay where they are. When nothing
+     * can be sent, the words wait in an empty composer field so they are not lost; a typed draft is never replaced.
+     */
     fun dispatchVoicePrompt(prompt: String): Boolean {
         val text = prompt.trim()
         if (text.isEmpty()) return false
@@ -756,10 +815,11 @@ class SpatialAppController(
             val target = _state.value.activeAssistantSession?.key
             if (target == null || activeMessageTransport == null || activeHubScope == null) {
                 _state.update { current ->
+                    val fillKey = target?.takeIf { current.drafts[it].isNullOrBlank() }
                     current.copy(
                         primaryDestination = PrimaryDestination.Assistant,
                         activeWebDestination = null,
-                        drafts = if (target == null) current.drafts else current.drafts + (target to text),
+                        drafts = if (fillKey == null) current.drafts else current.drafts + (fillKey to text),
                         voiceOrb = RecognitionState.Unavailable(RecognitionState.Reason.NotConnected),
                         bannerNotice = appContext?.getString(R.string.spacepro_voice_orb_not_connected),
                     )
@@ -767,8 +827,7 @@ class SpatialAppController(
                 return false
             }
             _state.update { it.copy(primaryDestination = PrimaryDestination.Assistant, activeWebDestination = null) }
-            sendMessage(target, text)
-            return true
+            return submitMessage(target, text, withComposer = false) == SubmitResult.Sent
         }
     }
 
@@ -961,6 +1020,11 @@ class SpatialAppController(
         if (isDemo) {
             sendTerminalKeys(sessionKey, listOf("ctrl+c"), "")
         }
+    }
+
+    /** The Overview glance window reports whether it is open, so the cockpit offers to bring it back instead of a second one. */
+    fun setOverviewWindowOpen(open: Boolean) {
+        _state.update { if (it.overviewWindowOpen == open) it else it.copy(overviewWindowOpen = open) }
     }
 
     fun refreshHubParity() {
@@ -1191,6 +1255,7 @@ class SpatialAppController(
                     machineName = m.displayName,
                     demoMode = true,
                     viewOnly = true,
+                    os = RemoteScreenTargets.osOf(m),
                 )
             }
 
@@ -1480,23 +1545,58 @@ class SpatialAppController(
     }
 
     fun sendMessage(sessionKey: SessionKey, rawText: String) {
-        val text = rawText.trim()
-        if (text.isEmpty()) return
+        val _ = submitMessage(sessionKey, rawText)
+    }
+
+    /**
+     * A quick-prompt chip: sends its fixed words on their own, leaving the composer's draft and photos untouched, so a
+     * photo still on its way neither blocks the chip nor rides along with it.
+     */
+    fun sendQuickPrompt(sessionKey: SessionKey, prompt: String) {
+        val _ = submitMessage(sessionKey, prompt, withComposer = false)
+    }
+
+    /** Why [submitMessage] did or did not send, so no hub is never confused with a photo still on its way. */
+    internal enum class SubmitResult { Sent, NoHub, NothingToSend, PhotosNotReady }
+
+    /**
+     * Sends the typed words with the conversation's ready photos. The photos' paths ride in an `<attached_images>`
+     * block, as the phone writes. With [withComposer] false only [rawText] goes (a voice or quick prompt): the
+     * composer's draft and photos are neither sent nor cleared.
+     */
+    internal fun submitMessage(sessionKey: SessionKey, rawText: String, withComposer: Boolean = true): SubmitResult {
+        val words = rawText.trim()
         val hubGen: Long
         val transport: MessageTransport
         val chatTransport: ChatTransport?
         val hubScope: HubScope
         val activeScope: CoroutineScope
         val clientMsgId: String
+        val text: String
+        val sentPhotos: List<PendingPhoto>
+        val sentIds: Set<String>
         synchronized(hubStorageLock) {
-            transport = activeMessageTransport ?: return
-            hubScope = activeHubScope ?: return
+            transport = activeMessageTransport ?: return SubmitResult.NoHub
+            hubScope = activeHubScope ?: return SubmitResult.NoHub
             chatTransport = activeChatTransport
             activeScope = hubCoroutineScope ?: scope
             hubGen = lifecycleGen
-            // Reuse the same opId/clientMessageId when retrying an identical restored draft after NoReceipt.
+            val photos = if (withComposer) _state.value.pendingPhotos[sessionKey].orEmpty() else emptyList()
+            when (PhotoMessage.canSend(words, photos)) {
+                SendGate.Ready -> Unit
+                SendGate.Empty -> return SubmitResult.NothingToSend
+                SendGate.PhotosNotReady -> return SubmitResult.PhotosNotReady
+            }
+            sentPhotos = photos.filter { it.state is PhotoState.Ready }
+            sentIds = sentPhotos.map { it.id }.toSet()
+            val photoPaths = sentPhotos.mapNotNull { (it.state as? PhotoState.Ready)?.remotePath }
+            text = if (photoPaths.isEmpty()) words else PhotoMessage.compose(words, photoPaths, photoOnlyWords)
+
+            // Reuse the same opId/clientMessageId when retrying an identical restored draft after NoReceipt. Only the
+            // composer's own sends read or write the saved id: a voice or quick prompt neither reuses nor overwrites it,
+            // so resending the restored draft after one still goes out under its original id.
             clientMsgId = synchronized(terminalGridsLock) {
-                val saved = retryOpIds[sessionKey]
+                val saved = if (withComposer) retryOpIds[sessionKey] else null
                 if (saved != null && saved.first == text) {
                     saved.second
                 } else {
@@ -1505,16 +1605,24 @@ class SpatialAppController(
             }
             val optimistic = OptimisticMessage(
                 clientMessageId = clientMsgId,
-                text = text,
+                text = PhotoMessage.shown(text).text,
                 status = OptimisticStatus.Processing,
+                photoPaths = photoPaths,
             )
             // Super Rule 5: immediate local feedback ("Processing") before network scheduling or model output.
             _state.update { current ->
                 val prevList = current.optimisticMessages[sessionKey].orEmpty()
                     .filterNot { it.clientMessageId == clientMsgId }
+                val leftPhotos = current.pendingPhotos[sessionKey].orEmpty().filterNot { it.id in sentIds }
                 current.copy(
-                    drafts = current.drafts + (sessionKey to ""),
+                    drafts = if (withComposer) current.drafts + (sessionKey to "") else current.drafts,
                     optimisticMessages = current.optimisticMessages + (sessionKey to (prevList + optimistic)),
+                    pendingPhotos = current.pendingPhotos.withPhotos(sessionKey, leftPhotos),
+                    // Still this message's until the hub answers: they hold the composer's photo slot meanwhile.
+                    sendingPhotos = current.sendingPhotos.withPhotos(
+                        sessionKey,
+                        current.sendingPhotos[sessionKey].orEmpty() + sentPhotos,
+                    ),
                 )
             }
         }
@@ -1531,6 +1639,7 @@ class SpatialAppController(
                     ),
                 )
             }.getOrElse { err ->
+                if (err is CancellationException) throw err
                 MessageTransportResult.HubError(
                     error = formatUserFacingError(err, _state.value.selectedLanguageTag),
                     retryable = true,
@@ -1538,10 +1647,19 @@ class SpatialAppController(
             }
             var shouldReload = false
             synchronized(hubStorageLock) {
-                if (lifecycleGen != hubGen || activeHubScope !== hubScope) return@launch
+                if (lifecycleGen != hubGen || activeHubScope !== hubScope) {
+                    // The workspace was replaced while sending; its photos are of no further use.
+                    sentPhotos.forEach { deleteLocalPhoto(it) }
+                    return@launch
+                }
+                _state.update { current ->
+                    val left = current.sendingPhotos[sessionKey].orEmpty().filterNot { it.id in sentIds }
+                    current.copy(sendingPhotos = current.sendingPhotos.withPhotos(sessionKey, left))
+                }
                 when (result) {
                     MessageTransportResult.Accepted, MessageTransportResult.Kept -> {
-                        synchronized(terminalGridsLock) { retryOpIds.remove(sessionKey) }
+                        forgetRetryOpId(sessionKey, withComposer)
+                        sentPhotos.forEach { deleteLocalPhoto(it) }
                         _state.update { current ->
                             val updated = current.optimisticMessages[sessionKey].orEmpty().map {
                                 if (it.clientMessageId == clientMsgId) it.copy(status = OptimisticStatus.Delivered) else it
@@ -1551,7 +1669,8 @@ class SpatialAppController(
                         shouldReload = true
                     }
                     MessageTransportResult.Held -> {
-                        synchronized(terminalGridsLock) { retryOpIds.remove(sessionKey) }
+                        forgetRetryOpId(sessionKey, withComposer)
+                        sentPhotos.forEach { deleteLocalPhoto(it) }
                         _state.update { current ->
                             val updated = current.optimisticMessages[sessionKey].orEmpty().map {
                                 if (it.clientMessageId == clientMsgId) it.copy(status = OptimisticStatus.Held) else it
@@ -1562,36 +1681,14 @@ class SpatialAppController(
                     }
                     MessageTransportResult.NoReceipt, MessageTransportResult.NotSent -> {
                         // Preserve retryOpIds on both NoReceipt and offline NotSent so retries stay idempotent.
-                        synchronized(terminalGridsLock) { retryOpIds[sessionKey] = text to clientMsgId }
+                        if (withComposer) synchronized(terminalGridsLock) { retryOpIds[sessionKey] = text to clientMsgId }
                         val code = if (result == MessageTransportResult.NoReceipt) "no_receipt" else "not_sent"
-                        _state.update { current ->
-                            val updated = current.optimisticMessages[sessionKey].orEmpty().map {
-                                if (it.clientMessageId == clientMsgId) {
-                                    it.copy(status = OptimisticStatus.Failed, error = code)
-                                } else it
-                            }
-                            val restoredDraft = current.drafts[sessionKey].orEmpty().ifEmpty { text }
-                            current.copy(
-                                drafts = current.drafts + (sessionKey to restoredDraft),
-                                optimisticMessages = current.optimisticMessages + (sessionKey to updated),
-                            )
-                        }
+                        restoreUnsent(sessionKey, clientMsgId, code, words, sentPhotos)
                     }
                     else -> {
-                        synchronized(terminalGridsLock) { retryOpIds.remove(sessionKey) }
+                        forgetRetryOpId(sessionKey, withComposer)
                         val reason = (result as? MessageTransportResult.HubError)?.error
-                        _state.update { current ->
-                            val updated = current.optimisticMessages[sessionKey].orEmpty().map {
-                                if (it.clientMessageId == clientMsgId) {
-                                    it.copy(status = OptimisticStatus.Failed, error = reason)
-                                } else it
-                            }
-                            val restoredDraft = current.drafts[sessionKey].orEmpty().ifEmpty { text }
-                            current.copy(
-                                drafts = current.drafts + (sessionKey to restoredDraft),
-                                optimisticMessages = current.optimisticMessages + (sessionKey to updated),
-                            )
-                        }
+                        restoreUnsent(sessionKey, clientMsgId, reason, words, sentPhotos)
                     }
                 }
             }
@@ -1599,6 +1696,248 @@ class SpatialAppController(
                 loadSessionItemsFor(sessionKey, hubGen, chatTransport, hubScope, activeScope)
             }
         }
+        return SubmitResult.Sent
+    }
+
+    private fun forgetRetryOpId(sessionKey: SessionKey, withComposer: Boolean) {
+        if (withComposer) synchronized(terminalGridsLock) { val _ = retryOpIds.remove(sessionKey) }
+    }
+
+    /**
+     * A message that did not get through: its bubble turns Failed, the typed [words] (never the composed text with its
+     * image block) go back into the field, and its photos come back as ready. They are already on the computer, so
+     * sending again does not upload them twice.
+     */
+    private fun restoreUnsent(
+        sessionKey: SessionKey,
+        clientMsgId: String,
+        error: String?,
+        words: String,
+        photos: List<PendingPhoto>,
+    ) {
+        _state.update { current ->
+            val updated = current.optimisticMessages[sessionKey].orEmpty().map {
+                if (it.clientMessageId == clientMsgId) it.copy(status = OptimisticStatus.Failed, error = error) else it
+            }
+            val restoredDraft = current.drafts[sessionKey].orEmpty().ifEmpty { words }
+            val held = current.pendingPhotos[sessionKey].orEmpty()
+            val restoredPhotos = photos.filterNot { photo -> held.any { it.id == photo.id } } + held
+            current.copy(
+                drafts = current.drafts + (sessionKey to restoredDraft),
+                optimisticMessages = current.optimisticMessages + (sessionKey to updated),
+                pendingPhotos = current.pendingPhotos.withPhotos(sessionKey, restoredPhotos),
+            )
+        }
+    }
+
+    /**
+     * The composer's camera button: takes a photo for [sessionKey] through [PhotoCaptureActivity]. Demo mode has no
+     * computer to send it to, so it only explains that.
+     */
+    fun attachPhoto(context: Context, sessionKey: SessionKey) {
+        photoOnlyWords = SpatialLocale.wrapContext(context.applicationContext).getString(R.string.spacepro_photo_only_text)
+        val photoId = beginPhotoCapture(sessionKey) ?: return
+        try {
+            PhotoCaptureActivity.launch(context.applicationContext, sessionKey, photoId)
+        } catch (_: RuntimeException) {
+            onPhotoCaptureFailed(sessionKey, photoId, PhotoFailure.CaptureFailed)
+        }
+    }
+
+    /** Adds a Capturing tile and returns its id, or null when no photo can be taken now (Demo, offline, no room). */
+    internal fun beginPhotoCapture(sessionKey: SessionKey): String? {
+        val current = _state.value
+        if (current.workspaceMode == WorkspaceMode.Demo) {
+            _state.update { it.copy(photoNotice = PhotoFailure.DemoMode) }
+            return null
+        }
+        if (activeComposerService == null || activeHubScope == null) {
+            _state.update { it.copy(photoNotice = PhotoFailure.Offline) }
+            return null
+        }
+        // Photos of a message still on its way keep their slot: a failed send brings them back to the composer.
+        val held = current.pendingPhotos[sessionKey].orEmpty().size + current.sendingPhotos[sessionKey].orEmpty().size
+        if (PhotoSizingPolicy.roomFor(held, imageLimitsFor(sessionKey)) <= 0) return null
+        val photoId = "photo-${UUID.randomUUID()}"
+        reducePhotos(sessionKey, PhotoEvent.CaptureStarted(photoId, "$photoId.jpg"))
+        // A new attempt replaces an earlier camera notice; a failure sets it again.
+        _state.update { it.copy(photoNotice = null) }
+        return photoId
+    }
+
+    /** The image limits for [sessionKey]'s agent: its own row of the hub's table, else the top level (phone: `forAgent`). */
+    private fun imageLimitsFor(sessionKey: SessionKey): ImageLimits =
+        activeImageLimits().forAgent(_state.value.sessions.firstOrNull { it.key == sessionKey }?.agent)
+
+    /** The camera wrote [file] for [photoId]: stage it as a JPEG and send it to the session's computer. */
+    fun onPhotoCaptured(sessionKey: SessionKey, photoId: String, file: File) {
+        // The camera worked (for example after a Retry that allowed it): an earlier camera notice is no longer true.
+        _state.update { it.copy(photoNotice = null) }
+        if (!reducePhotos(sessionKey, PhotoEvent.Captured(photoId, file.absolutePath))) {
+            // No tile waits for this photo any more, typically because Android ended Persona while the camera was
+            // open. It cannot be matched to a message, so say so instead of dropping it silently.
+            deleteFile(file)
+            _state.update { it.copy(photoNotice = PhotoFailure.CaptureFailed) }
+            return
+        }
+        val hubScope = activeHubScope
+        val activeScope = hubCoroutineScope ?: scope
+        val limits = imageLimitsFor(sessionKey)
+        activeScope.launch {
+            val staged = try {
+                photoStager(file, limits)
+            } catch (cancelled: CancellationException) {
+                // The workspace went away mid-staging: the stager may already have written its copy.
+                deleteFile(file)
+                deleteFile(stagedFileFor(file))
+                throw cancelled
+            } catch (_: Exception) {
+                deleteFile(file)
+                if (activeHubScope === hubScope) reducePhotos(sessionKey, PhotoEvent.CaptureFailed(photoId, PhotoFailure.CaptureFailed))
+                return@launch
+            }
+            if (activeHubScope !== hubScope || !reducePhotos(sessionKey, PhotoEvent.Staged(photoId, staged.absolutePath))) {
+                deleteFile(staged)
+                return@launch
+            }
+            uploadStagedPhoto(sessionKey, photoId, staged)
+        }
+    }
+
+    /**
+     * Uploads a staged photo into the computer's attachments, waiting a little for the connection to catch up (it often
+     * lags after the camera Activity). A failure keeps the file, so the tile's Retry sends it again.
+     */
+    internal suspend fun uploadStagedPhoto(sessionKey: SessionKey, photoId: String, staged: File) {
+        val hubScope = activeHubScope
+        val service = activeComposerService
+        if (service == null) {
+            reducePhotos(sessionKey, PhotoEvent.UploadFailed(photoId, PhotoFailure.UploadOffline, retryable = true))
+            return
+        }
+        (service as? MessageTransport)?.readyToSend?.let { ready ->
+            val _ = withTimeoutOrNull(UPLOAD_READY_WAIT_MILLIS) { ready.first { it } }
+        }
+        val event = try {
+            PhotoEvent.Uploaded(photoId, service.upload(sessionKey, "$photoId.jpg", staged, "attachment"))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: ComposerOperationException) {
+            val reason = PhotoAttachmentReducer.uploadFailureFor(error.text.key)
+            PhotoEvent.UploadFailed(photoId, reason, reason.retryable)
+        } catch (_: Exception) {
+            PhotoEvent.UploadFailed(photoId, PhotoFailure.UploadFailed, retryable = true)
+        }
+        if (activeHubScope !== hubScope) return
+        if (!reducePhotos(sessionKey, event)) deleteFile(staged)
+    }
+
+    /** The capture did not produce a photo: Cancelled drops the tile silently; anything else stays as a Failed tile. */
+    fun onPhotoCaptureFailed(sessionKey: SessionKey, photoId: String, reason: PhotoFailure) {
+        val _ = reducePhotos(sessionKey, PhotoEvent.CaptureFailed(photoId, reason))
+        if (reason in setOf(PhotoFailure.NoCamera, PhotoFailure.NoCameraApp, PhotoFailure.PermissionDenied)) {
+            _state.update { it.copy(photoNotice = reason) }
+        }
+    }
+
+    fun removePendingPhoto(sessionKey: SessionKey, photoId: String) {
+        val photo = _state.value.pendingPhotos[sessionKey].orEmpty().firstOrNull { it.id == photoId } ?: return
+        val _ = reducePhotos(sessionKey, PhotoEvent.Removed(photoId))
+        deleteLocalPhoto(photo)
+    }
+
+    /** The tile's Retry: sends a kept photo again, or opens the camera again when there is nothing to send. */
+    fun retryPendingPhoto(context: Context, sessionKey: SessionKey, photoId: String) {
+        val before = _state.value.pendingPhotos[sessionKey].orEmpty().firstOrNull { it.id == photoId } ?: return
+        val failed = before.state as? PhotoState.Failed ?: return
+        if (!reducePhotos(sessionKey, PhotoEvent.RetryRequested(photoId))) return
+        val after = _state.value.pendingPhotos[sessionKey].orEmpty().firstOrNull { it.id == photoId } ?: return
+        when (after.state) {
+            PhotoState.Uploading -> {
+                val staged = File(after.localPath)
+                (hubCoroutineScope ?: scope).launch { uploadStagedPhoto(sessionKey, photoId, staged) }
+            }
+            PhotoState.Capturing -> try {
+                PhotoCaptureActivity.launch(
+                    context.applicationContext,
+                    sessionKey,
+                    photoId,
+                    openSettingsIfBlocked = failed.reason == PhotoFailure.PermissionDenied,
+                )
+            } catch (_: RuntimeException) {
+                onPhotoCaptureFailed(sessionKey, photoId, PhotoFailure.CaptureFailed)
+            }
+            else -> Unit
+        }
+    }
+
+    /** Applies [event] to [sessionKey]'s photos; false when the photo is no longer there (removed or sent). */
+    private fun reducePhotos(sessionKey: SessionKey, event: PhotoEvent): Boolean {
+        var known = false
+        _state.update { current ->
+            val list = current.pendingPhotos[sessionKey].orEmpty()
+            known = event is PhotoEvent.CaptureStarted || list.any { it.id == event.id }
+            if (!known) return@update current
+            current.copy(pendingPhotos = current.pendingPhotos.withPhotos(sessionKey, PhotoAttachmentReducer.reduce(list, event)))
+        }
+        return known
+    }
+
+    private fun Map<SessionKey, List<PendingPhoto>>.withPhotos(
+        sessionKey: SessionKey,
+        photos: List<PendingPhoto>,
+    ): Map<SessionKey, List<PendingPhoto>> = if (photos.isEmpty()) this - sessionKey else this + (sessionKey to photos)
+
+    private fun deleteLocalPhoto(photo: PendingPhoto) {
+        if (photo.localPath.isNotBlank()) deleteFile(File(photo.localPath))
+    }
+
+    /** Where [PhotoStager.stage] writes the upload copy of [source]. */
+    private fun stagedFileFor(source: File): File = File(source.parentFile, "upload-${source.nameWithoutExtension}.jpg")
+
+    /**
+     * Clears what earlier runs left in the capture [directory] (a process killed mid-send, a cancelled staging), keeping
+     * the files a photo in the composer, or one being sent, still points at. Files written since [sweptBefore] stay too:
+     * the camera may still be writing one for a capture that outlived the app's process.
+     */
+    internal fun sweepPhotoCaptures(
+        directory: File,
+        sweptBefore: Long = System.currentTimeMillis() - CAPTURE_SWEEP_GRACE_MILLIS,
+    ) {
+        val current = _state.value
+        val kept = (current.pendingPhotos.values.flatten() + current.sendingPhotos.values.flatten())
+            .mapNotNull { photo -> photo.localPath.takeIf { it.isNotBlank() }?.let { File(it).absoluteFile } }
+            .toSet()
+        directory.listFiles()
+            ?.filter { it.isFile && it.absoluteFile !in kept && it.lastModified() < sweptBefore }
+            ?.forEach(::deleteFile)
+    }
+
+    private fun deleteFile(file: File) {
+        if (file.exists() && !file.delete()) file.deleteOnExit()
+    }
+
+    /** Wires live transports without a hub connection, so the composer's send and photo paths run on the JVM. */
+    internal fun installLiveTransportsForTest(
+        hubScope: HubScope,
+        transport: MessageTransport,
+        composer: ChatComposerService?,
+        workspaceMode: WorkspaceMode = WorkspaceMode.Live("https://hub.example.com", hubScope.hubId, ConnectionState.Online),
+        imageLimits: ImageLimitsTable = ImageLimitsTable.Standard,
+        sessions: List<Session> = emptyList(),
+        chatTransport: ChatTransport? = null,
+    ) {
+        synchronized(hubStorageLock) {
+            activeHubScope = hubScope
+            activeMessageTransport = transport
+            activeComposerService = composer
+            if (chatTransport != null) activeChatTransport = chatTransport
+            activeImageLimits = { imageLimits }
+            itemsAutoRetryJobs.values.forEach { it.cancel() }
+            itemsAutoRetryJobs.clear()
+            itemsAutoRetryAttempts.clear()
+        }
+        _state.update { it.copy(workspaceMode = workspaceMode, sessions = sessions) }
     }
 
     fun resolveInteraction(
@@ -1627,6 +1966,14 @@ class SpatialAppController(
                 transport.resolveOccurrence(interaction, resolution)
             }.onSuccess { outcome ->
                 if (outcome.queued) return@onSuccess
+                val receipt = buildApprovalReceipt(interaction, resolution, outcome)
+                if (receipt != null) {
+                    synchronized(hubStorageLock) {
+                        if (lifecycleGen == hubGen && activeHubScope === hubScope) {
+                            _state.update { it.copy(bannerNotice = null, approvalReceipt = receipt) }
+                        }
+                    }
+                }
                 updatePendingInteraction(
                     interactionId = interaction.id,
                     fallbackSessionKey = interaction.sessionKey,
@@ -1639,7 +1986,12 @@ class SpatialAppController(
             }.onFailure { err ->
                 synchronized(hubStorageLock) {
                     if (lifecycleGen != hubGen || activeHubScope !== hubScope) return@onFailure
-                    _state.update { it.copy(bannerNotice = formatUserFacingError(err, it.selectedLanguageTag)) }
+                    _state.update {
+                        it.copy(
+                            bannerNotice = formatUserFacingError(err, it.selectedLanguageTag),
+                            approvalReceipt = null,
+                        )
+                    }
                 }
             }
         }
@@ -1732,18 +2084,15 @@ class SpatialAppController(
             }
             is PicoOsHooks.ResolvedIntentCommand.OpenRemoteScreen -> {
                 val requestedId = command.machineId?.trim()?.takeIf(String::isNotEmpty)
-                val machine = if (requestedId != null) {
-                    // Never fall back to opening a different machine when an explicit machineId is unknown.
-                    _state.value.machines.firstOrNull { it.id == requestedId }
-                } else {
-                    _state.value.machines.firstOrNull { it.online }
-                        ?: _state.value.machines.firstOrNull()
-                }
+                // Never falls back to a different machine when an explicit machineId is unknown; without one, the
+                // computer already chosen comes first.
+                val machine = RemoteScreenTargets.machineForRequest(_state.value, requestedId)
+                val boundId = requestedId ?: _state.value.activeRemoteScreenMachineId
                 when {
                     machine != null -> openRemoteScreenWindow(context, machine)
                     // Cold start: the hub reconnect has not delivered machines yet. Open the window bound to the
-                    // requested machine; it hydrates its target once that machine appears (#21529).
-                    requestedId != null -> PicoOsHooks.openDetachedRemoteScreenWindow(context, requestedId)
+                    // requested (or already chosen) machine; it hydrates its target once that machine appears (#21529).
+                    boundId != null -> PicoOsHooks.openDetachedRemoteScreenWindow(context, boundId)
                 }
             }
         }
@@ -1777,27 +2126,201 @@ class SpatialAppController(
         )
     }
 
+    fun retrySessionItems(sessionKey: SessionKey) {
+        val hubGen: Long
+        val transport: ChatTransport
+        val hubScope: HubScope
+        val activeScope: CoroutineScope
+        synchronized(hubStorageLock) {
+            if (_state.value.itemsLoadBySession[sessionKey]?.retrying == true) return
+            transport = activeChatTransport ?: return
+            hubScope = activeHubScope ?: return
+            activeScope = hubCoroutineScope ?: scope
+            hubGen = lifecycleGen
+            itemsAutoRetryJobs.remove(sessionKey)?.cancel()
+            itemsAutoRetryAttempts.remove(sessionKey)
+            _state.update { current ->
+                val prev = current.itemsLoadBySession[sessionKey] ?: SessionItemsLoadState()
+                current.copy(
+                    itemsLoadBySession = current.itemsLoadBySession + (
+                        sessionKey to prev.copy(retrying = true, autoRetryPending = false)
+                    ),
+                )
+            }
+        }
+        loadSessionItemsFor(
+            sessionKey = sessionKey,
+            hubGen = hubGen,
+            transport = transport,
+            hubScope = hubScope,
+            activeScope = activeScope,
+            fromRetry = true,
+        )
+    }
+
     private fun loadSessionItemsFor(
         sessionKey: SessionKey,
         hubGen: Long,
         transport: ChatTransport,
         hubScope: HubScope,
         activeScope: CoroutineScope,
+        fromRetry: Boolean = false,
     ) {
         activeScope.launch {
-            runCatching {
-                transport.items(sessionKey, ItemsQuery())
-            }.onSuccess { response ->
+            try {
+                val response = transport.items(sessionKey, ItemsQuery())
                 synchronized(hubStorageLock) {
-                    if (lifecycleGen != hubGen || activeHubScope !== hubScope) return@onSuccess
+                    if (lifecycleGen != hubGen || activeHubScope !== hubScope) return@launch
+                    val prevLoad = _state.value.itemsLoadBySession[sessionKey] ?: SessionItemsLoadState()
+                    if (!response.fallback) {
+                        itemsAutoRetryJobs.remove(sessionKey)?.cancel()
+                        itemsAutoRetryAttempts.remove(sessionKey)
+                    }
+                    val fallbackRetryArmed = if (response.fallback && prevLoad.errorKind != ItemsErrorKind.Unavailable) {
+                        armSpatialItemsAutoRetryLocked(sessionKey, hubGen, transport, hubScope, activeScope)
+                    } else {
+                        if (response.fallback) itemsAutoRetryJobs.remove(sessionKey)?.cancel()
+                        false
+                    }
                     _state.update { current ->
                         val merged = mergeSessionItems(current.itemsBySession[sessionKey].orEmpty(), response.items)
-                        current.copy(itemsBySession = current.itemsBySession + (sessionKey to merged))
+                        val nextLoad = if (response.fallback) {
+                            prevLoad.copy(partial = true, retrying = false, autoRetryPending = fallbackRetryArmed)
+                        } else {
+                            SessionItemsLoadState(
+                                anchored = true,
+                                partial = false,
+                                errorKind = null,
+                                errorMessage = null,
+                                retrying = false,
+                                autoRetryPending = false,
+                            )
+                        }
+                        current.copy(
+                            itemsBySession = current.itemsBySession + (sessionKey to merged),
+                            itemsLoadBySession = current.itemsLoadBySession + (sessionKey to nextLoad),
+                        )
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                if (fromRetry) {
+                    synchronized(hubStorageLock) {
+                        if (lifecycleGen == hubGen && activeHubScope === hubScope) {
+                            _state.update { current ->
+                                val prev = current.itemsLoadBySession[sessionKey] ?: return@update current
+                                current.copy(itemsLoadBySession = current.itemsLoadBySession + (sessionKey to prev.copy(retrying = false)))
+                            }
+                        }
+                    }
+                }
+                throw cancelled
+            } catch (err: Exception) {
+                synchronized(hubStorageLock) {
+                    if (lifecycleGen != hubGen || activeHubScope !== hubScope) return@launch
+                    val existingItems = _state.value.itemsBySession[sessionKey].orEmpty()
+                    val prevLoad = _state.value.itemsLoadBySession[sessionKey] ?: SessionItemsLoadState()
+                    val needsRecovery = existingItems.isEmpty() || !prevLoad.anchored
+                    if (!needsRecovery) {
+                        if (fromRetry) {
+                            _state.update { current ->
+                                current.copy(itemsLoadBySession = current.itemsLoadBySession + (sessionKey to prevLoad.copy(retrying = false)))
+                            }
+                        }
+                        return@launch
+                    }
+                    val (kind, retryable) = classifySpatialItemsError(err)
+                    val canScheduleAuto = if (retryable) {
+                        armSpatialItemsAutoRetryLocked(sessionKey, hubGen, transport, hubScope, activeScope)
+                    } else {
+                        itemsAutoRetryJobs.remove(sessionKey)?.cancel()
+                        false
+                    }
+                    val nextLoad = prevLoad.copy(
+                        errorKind = kind,
+                        errorMessage = formatUserFacingError(err, _state.value.selectedLanguageTag),
+                        retrying = false,
+                        autoRetryPending = canScheduleAuto,
+                    )
+                    _state.update { current ->
+                        current.copy(itemsLoadBySession = current.itemsLoadBySession + (sessionKey to nextLoad))
                     }
                 }
             }
         }
     }
+
+    /** Holding [hubStorageLock]: schedules the next bounded `/items` recovery attempt, or returns false once budget is exhausted. */
+    private fun armSpatialItemsAutoRetryLocked(
+        sessionKey: SessionKey,
+        hubGen: Long,
+        transport: ChatTransport,
+        hubScope: HubScope,
+        activeScope: CoroutineScope,
+    ): Boolean {
+        val current = _state.value
+        val hasActiveSelection = synchronized(terminalGridsLock) {
+            current.selectedAssistantSessionKey != null ||
+                current.subwindowMode != SubwindowMode.None ||
+                detachedAgentWindows.isNotEmpty()
+        }
+        if (hasActiveSelection && !synchronized(terminalGridsLock) { isSessionInUseLocked(current, sessionKey) }) {
+            itemsAutoRetryJobs.remove(sessionKey)?.cancel()
+            itemsAutoRetryAttempts.remove(sessionKey)
+            return false
+        }
+        val attempts = itemsAutoRetryAttempts[sessionKey] ?: 0
+        if (attempts >= itemsAutoRetryDelaysMs.size) {
+            itemsAutoRetryJobs.remove(sessionKey)?.cancel()
+            return false
+        }
+        if (itemsAutoRetryJobs[sessionKey]?.isActive == true) return true
+        val delayMs = itemsAutoRetryDelaysMs[attempts]
+        itemsAutoRetryJobs[sessionKey] = activeScope.launch {
+            delay(delayMs)
+            val selfJob = currentCoroutineContext()[Job]
+            val runNow = synchronized(hubStorageLock) {
+                if (itemsAutoRetryJobs[sessionKey] === selfJob) {
+                    itemsAutoRetryJobs.remove(sessionKey)
+                }
+                if (lifecycleGen != hubGen || activeHubScope !== hubScope) return@synchronized false
+                val load = _state.value.itemsLoadBySession[sessionKey]
+                val count = itemsAutoRetryAttempts[sessionKey] ?: 0
+                val needsRecovery = load != null && !load.anchored &&
+                    (load.errorKind != null || load.partial) &&
+                    load.errorKind != ItemsErrorKind.Unavailable
+                if (!needsRecovery || load.retrying || count >= itemsAutoRetryDelaysMs.size) {
+                    if (load != null && load.autoRetryPending) {
+                        _state.update { current ->
+                            current.copy(itemsLoadBySession = current.itemsLoadBySession + (sessionKey to load.copy(autoRetryPending = false)))
+                        }
+                    }
+                    return@synchronized false
+                }
+                itemsAutoRetryAttempts[sessionKey] = count + 1
+                _state.update { current ->
+                    current.copy(
+                        itemsLoadBySession = current.itemsLoadBySession + (
+                            sessionKey to load.copy(retrying = true, autoRetryPending = false)
+                        ),
+                    )
+                }
+                true
+            }
+            if (runNow) {
+                loadSessionItemsFor(
+                    sessionKey = sessionKey,
+                    hubGen = hubGen,
+                    transport = transport,
+                    hubScope = hubScope,
+                    activeScope = activeScope,
+                    fromRetry = true,
+                )
+            }
+        }
+        return true
+    }
+
+    internal fun activeItemsAutoRetryCountForTest(): Int = synchronized(hubStorageLock) { itemsAutoRetryJobs.size }
 
     private data class SubscriptionWireDelta(
         val hubGen: Long,
@@ -1836,8 +2359,19 @@ class SpatialAppController(
                 if (!isTerminalInUseLocked(current, key) && activeTerminalSessions.remove(key)) {
                     unsubTerms += key
                 }
-                if (!isSessionInUseLocked(current, key) && subscribedSessions.remove(key)) {
-                    unsubSess += key
+                if (!isSessionInUseLocked(current, key)) {
+                    if (subscribedSessions.remove(key)) {
+                        unsubSess += key
+                    }
+                    itemsAutoRetryJobs.remove(key)?.cancel()
+                    itemsAutoRetryAttempts.remove(key)
+                    val prevLoad = _state.value.itemsLoadBySession[key]
+                    if (prevLoad != null && prevLoad.autoRetryPending) {
+                        _state.update { state ->
+                            val cur = state.itemsLoadBySession[key] ?: return@update state
+                            state.copy(itemsLoadBySession = state.itemsLoadBySession + (key to cur.copy(autoRetryPending = false)))
+                        }
+                    }
                 }
             }
             if (subscribeKey != null) {
@@ -1873,9 +2407,11 @@ class SpatialAppController(
         }
     }
 
-    private fun sendSessionSubscribe(connection: OkHttpHubConnection, sessionKey: SessionKey) {
-        val highestSeq = _state.value.itemsBySession[sessionKey]?.maxOfOrNull { it.seq }
-        val subscribeMsg = buildJsonObject {
+    internal fun buildSessionSubscribePayload(sessionKey: SessionKey): JsonObject {
+        val state = _state.value
+        val anchored = state.itemsLoadBySession[sessionKey]?.anchored == true
+        val highestSeq = if (anchored) state.itemsBySession[sessionKey]?.maxOfOrNull { it.seq } else null
+        return buildJsonObject {
             put("type", "subscribe")
             put("machine_id", sessionKey.machineId)
             put("session_id", sessionKey.sessionId)
@@ -1883,7 +2419,10 @@ class SpatialAppController(
                 put("since_seq", highestSeq)
             }
         }
-        connection.send(subscribeMsg)
+    }
+
+    private fun sendSessionSubscribe(connection: OkHttpHubConnection, sessionKey: SessionKey) {
+        connection.send(buildSessionSubscribePayload(sessionKey))
     }
 
     private fun sendSessionUnsubscribe(connection: OkHttpHubConnection, sessionKey: SessionKey) {
@@ -2320,10 +2859,24 @@ class SpatialAppController(
         val extensionMgmt = HttpExtensionManagement(connection, flowOf(true))
         val machineMgmt = HttpMachineManagement(connection)
         val sessionFiles = HubSessionFiles(connection)
+        // The public constructor brings the 10-minute file timeouts, `upload_attachment` gating and the single
+        // `unknown dest` retry with it. Sending still goes through [messageTransport]; this only uploads photos.
+        val composerService = HttpChatComposerService(
+            hubScope,
+            messageTransport,
+            connection,
+            token,
+            onRetryDelivery = { _, _, _, _ -> },
+            // The connection itself records an expired pairing and the Settings connection row reports it.
+            onPairingExpired = {},
+            isCurrent = { activeHubScope === hubScope },
+        )
 
         activeLiveConnection = connection
         activeChatTransport = chatTransport
         activeMessageTransport = messageTransport
+        activeComposerService = composerService
+        activeImageLimits = { connection.imageLimits.value }
         activeTerminalTransport = terminalTransport
         activeInboxTransport = inboxTransport
         activeTasksApi = tasksApi
@@ -2530,9 +3083,28 @@ class SpatialAppController(
             }
         }
         // Re-subscribe only sessions/terminals still tracked under hubStorageLock -> terminalGridsLock.
+        val alreadyLoading = buildSet {
+            reconciled.newlySelectedAssistant?.let(::add)
+            if (reconciled.reviewerChanged) reconciled.nextReviewerKey?.let(::add)
+        }
         reconciled.sessionsToSubscribe.forEach { key ->
             if (!isCurrentLiveConnection(hubGen, connection)) return
             sendSessionSubscribeIfStillTracked(connection, key, hubGen)
+            val needsReconnectRecovery = synchronized(hubStorageLock) {
+                lifecycleGen == hubGen && activeHubScope === hubScope &&
+                    key !in alreadyLoading &&
+                    _state.value.itemsLoadBySession[key]?.anchored != true &&
+                    _state.value.itemsLoadBySession[key]?.errorKind != ItemsErrorKind.Unavailable
+            }
+            if (needsReconnectRecovery) {
+                loadSessionItemsFor(
+                    sessionKey = key,
+                    hubGen = hubGen,
+                    transport = chatTransport,
+                    hubScope = hubScope,
+                    activeScope = childScope,
+                )
+            }
         }
         reconciled.terminalsToResubscribe.forEach { key ->
             if (!isCurrentLiveConnection(hubGen, connection)) return
@@ -2601,12 +3173,24 @@ class SpatialAppController(
                     if (extMgmt == null) null
                     else runCatching { extMgmt.listing().extensions }.getOrNull()
                 }
+                val loadsDeferred = async {
+                    if (token == null || baseUrl == null) null
+                    else runCatching {
+                        HttpMachineMetricsApi(
+                            baseUrl = baseUrl,
+                            token = token,
+                            client = connection.http.client,
+                            isCurrent = { isCurrentLiveConnection(hubGen, connection) },
+                        ).dashboard().machines.mapNotNull { m -> m.latest?.let { m.machineId to it } }.toMap()
+                    }.getOrNull()
+                }
 
                 val inboxItems = inboxDeferred.await()
                 val todos = todosDeferred.await()
                 val directions = directionsDeferred.await()
                 val usage = usageDeferred.await()
                 val extensions = extensionsDeferred.await()
+                val loads = loadsDeferred.await()
 
                 synchronized(hubStorageLock) {
                     if (lifecycleGen != hubGen || activeLiveConnection !== connection) return@coroutineScope
@@ -2619,6 +3203,7 @@ class SpatialAppController(
                                 directions = directions ?: prev.directions,
                                 tokenUsage = usage ?: prev.tokenUsage,
                                 extensions = extensions ?: prev.extensions,
+                                machineLoads = loads ?: prev.machineLoads,
                                 loading = false,
                                 lastSyncedAtMs = System.currentTimeMillis(),
                             ),
@@ -2661,10 +3246,33 @@ class SpatialAppController(
                     }
                     is ItemsEvent -> synchronized(hubStorageLock) {
                         if (lifecycleGen != hubGen) return@collect
+                        val key = SessionKey(event.machineId, event.sessionId)
+                        val authoritativeBacklog = event.backlog && !event.fallback
+                        if (authoritativeBacklog) {
+                            itemsAutoRetryJobs.remove(key)?.cancel()
+                            itemsAutoRetryAttempts.remove(key)
+                        }
                         _state.update { current ->
-                            val key = SessionKey(event.machineId, event.sessionId)
                             val merged = mergeSessionItems(current.itemsBySession[key].orEmpty(), event.items)
-                            current.copy(itemsBySession = current.itemsBySession + (key to merged))
+                            val nextLoads = if (authoritativeBacklog) {
+                                current.itemsLoadBySession + (
+                                    key to SessionItemsLoadState(
+                                        anchored = true,
+                                        partial = false,
+                                        errorKind = null,
+                                        errorMessage = null,
+                                        retrying = false,
+                                        autoRetryPending = false,
+                                    )
+                                )
+                            } else {
+                                // Incremental WS push must NEVER clear an unanchored `/items` error or mark anchored.
+                                current.itemsLoadBySession
+                            }
+                            current.copy(
+                                itemsBySession = current.itemsBySession + (key to merged),
+                                itemsLoadBySession = nextLoads,
+                            )
                         }
                     }
                     is InteractionEvent -> updatePendingInteraction(
@@ -2711,10 +3319,14 @@ class SpatialAppController(
         hubCoroutineScope = null
         val previousDemo = activeDemoHub
         activeDemoHub = null
+        // The rebuilt workspace starts with an empty composer: drop the photos this one was holding or sending.
+        (_state.value.pendingPhotos.values.flatten() + _state.value.sendingPhotos.values.flatten()).forEach(::deleteLocalPhoto)
         val previousLive = activeLiveConnection
         activeLiveConnection = null
         activeChatTransport = null
         activeMessageTransport = null
+        activeComposerService = null
+        activeImageLimits = { ImageLimitsTable.Standard }
         activeTerminalTransport = null
         activeInboxTransport = null
         activeTasksApi = null
@@ -2728,6 +3340,10 @@ class SpatialAppController(
         activeToken = null
         activeFingerprint = null
         activeSystemOrigins = emptySet()
+        itemsAutoRetryJobs.values.forEach { it.cancel() }
+        itemsAutoRetryJobs.clear()
+        itemsAutoRetryAttempts.clear()
+        _state.update { it.copy(approvalReceipt = null) }
         synchronized(terminalGridsLock) {
             terminalGrids.clear()
             terminalViewports.clear()
@@ -2836,6 +3452,10 @@ class SpatialAppController(
 
     companion object {
         private const val MAX_TERMINAL_DIM = 1000
+        /** How long a photo upload waits for the connection to catch up after the camera (the phone waits as long). */
+        private const val UPLOAD_READY_WAIT_MILLIS = 15_000L
+        /** How old a capture file must be before the start-up sweep may delete it. */
+        private const val CAPTURE_SWEEP_GRACE_MILLIS = 10 * 60 * 1000L
         const val DEFAULT_LOCAL_HUB_URL = "http://127.0.0.1:18660"
         val shared: SpatialAppController = SpatialAppController()
 
@@ -2848,14 +3468,14 @@ class SpatialAppController(
         internal fun filterAllowedHubUrls(address: String, candidates: List<String> = emptyList()): List<String> =
             (listOf(address) + candidates)
                 .mapNotNull { raw ->
-                    PairingInputParser.normalizeUrl(raw)?.takeIf(RfbProtocol::isAllowedHubScreenUrl)
+                    PairingInputParser.normalizeUrl(raw)?.takeIf(HubScreenPage::isAllowedHubUrl)
                 }
                 .distinct()
 
         /** Keeps loopback endpoints ahead of LAN/remote fallbacks when paired over wireless adb reverse. */
         internal fun prioritizeLoopbackUrls(urls: List<String>): List<String> {
             val allowed = urls
-                .mapNotNull { PairingInputParser.normalizeUrl(it)?.takeIf(RfbProtocol::isAllowedHubScreenUrl) }
+                .mapNotNull { PairingInputParser.normalizeUrl(it)?.takeIf(HubScreenPage::isAllowedHubUrl) }
                 .distinct()
             val loopback = allowed.filter(PairingInputParser::isLoopbackUrl)
             val others = allowed.filterNot(PairingInputParser::isLoopbackUrl)
@@ -2876,10 +3496,10 @@ class SpatialAppController(
         ): HubWebAccess? {
             if (token.isBlank()) return null
             val normalizedLive = PairingInputParser.normalizeUrl(liveUrl)
-                ?.takeIf(RfbProtocol::isAllowedHubScreenUrl)
+                ?.takeIf(HubScreenPage::isAllowedHubUrl)
                 ?: return null
             val liveSystemTrusted = fingerprint == null ||
-                (RfbProtocol.originKey(normalizedLive)?.let { it in systemOrigins } == true)
+                (HubScreenPage.originKey(normalizedLive)?.let { it in systemOrigins } == true)
             val loopbackHttp = allAllowedUrls
                 .mapNotNull(PairingInputParser::normalizeUrl)
                 .firstOrNull { url ->
@@ -2915,7 +3535,7 @@ class SpatialAppController(
         fun buildAuthenticatedWebUrl(access: HubWebAccess, path: String): String? {
             if (access.bearerToken.isBlank()) return null
             val base = PairingInputParser.normalizeUrl(access.hubUrl)
-                ?.takeIf(RfbProtocol::isAllowedHubScreenUrl)
+                ?.takeIf(HubScreenPage::isAllowedHubUrl)
                 ?.trimEnd('/')
                 ?: return null
             // Only the app's own workspace entries receive the sign-in fragment.
@@ -2923,7 +3543,7 @@ class SpatialAppController(
             val baseUri = runCatching { java.net.URI(base) }.getOrNull() ?: return null
             if (baseUri.rawQuery != null || baseUri.rawFragment != null) return null
             val target = base + destination.routePath
-            if (!RfbProtocol.isSameHubOrigin(target, base)) return null
+            if (!HubScreenPage.isSameHubOrigin(target, base)) return null
             val encodedToken = URLEncoder.encode(access.bearerToken, StandardCharsets.UTF_8.name())
             return "$target#token=$encodedToken"
         }
@@ -3076,6 +3696,35 @@ class SpatialAppController(
             "pkix",
         )
 
+        internal fun buildApprovalReceipt(
+            interaction: Interaction,
+            submitted: Resolution,
+            outcome: ResolveOutcome,
+        ): SpatialApprovalReceipt? {
+            if (interaction.kind != "permission") return null
+            val effective = if (outcome.already) outcome.resolution ?: submitted else submitted
+            val allow = effective.allow ?: return null
+            val kind = when {
+                !allow -> SpatialApprovalReceipt.Kind.Denied
+                effective.always == true -> SpatialApprovalReceipt.Kind.AlwaysAllowed
+                else -> SpatialApprovalReceipt.Kind.Allowed
+            }
+            val edited = allow && !effective.editedText.isNullOrBlank()
+            val senderKey = if (allow) effective.selectedSender?.trim()?.takeIf(String::isNotEmpty) else null
+            val senderLabel = senderKey?.let { key ->
+                interaction.senderOptions?.firstOrNull { it.key == key }?.label?.trim()?.takeIf(String::isNotEmpty) ?: key
+            }
+            val denyReason = if (!allow) effective.message?.trim()?.takeIf(String::isNotEmpty) else null
+            return SpatialApprovalReceipt(
+                sessionKey = interaction.sessionKey,
+                interactionId = interaction.id,
+                kind = kind,
+                edited = edited,
+                senderLabel = senderLabel,
+                denyReason = denyReason,
+            )
+        }
+
         internal fun formatCoreText(text: CoreText, languageTag: String = ""): String {
             return when (text.key) {
                 CoreText.Key.Verbatim -> {
@@ -3126,6 +3775,12 @@ class SpatialAppController(
                 return formatCoreText(coreFailure.text, effective)
             }
             val failure = HubFailure.from(error)
+            if (OutboundSenderRules.isPermissionSenderError(failure.status, failure.code, failure.message)) {
+                return "hub_err_sender_invalid"
+            }
+            if (OutboundSenderRules.isPermissionEditedTextError(failure.status, failure.code, failure.message)) {
+                return "hub_err_edited_text_invalid"
+            }
             failure.userMessage?.trim()?.takeIf(String::isNotEmpty)?.let { return it }
 
             val rawMessage = error.message?.trim().orEmpty()
@@ -3172,6 +3827,44 @@ class SpatialAppController(
             HubError.Server -> "hub_err_server"
             HubError.Protocol -> "hub_err_protocol"
             HubError.Transport -> "hub_err_transport"
+        }
+
+        internal val ITEMS_AUTO_RETRY_DELAYS_MS = longArrayOf(2_000L, 5_000L, 10_000L)
+
+        private val NON_RETRYABLE_ITEM_CODES = setOf(
+            "assistant_offline",
+            "agent_stopped",
+            "conversation_deleted",
+            "not_found",
+            "not_loaded",
+            "session_not_found",
+            "forbidden",
+            "unauthorized",
+            "pairing_expired",
+            "incompatible",
+            "tls_required",
+        )
+
+        /** Classifies `/items` failures into `(ItemsErrorKind, retryable)` aligned with `HubChatRepository` (#22336). */
+        internal fun classifySpatialItemsError(error: Throwable): Pair<ItemsErrorKind, Boolean> {
+            val coded = hubCodedFailure(error)
+            val failure = HubFailure.from(error)
+            val status = coded?.status ?: failure.status
+            val code = coded?.code ?: failure.code
+            val isTimeout = failure.kind == HubError.Timeout || status == 408 || status == 504 ||
+                code in setOf("timeout", "request_timeout", "gateway_timeout")
+            if (isTimeout) return ItemsErrorKind.Timeout to true
+            val nonRetryable = (code != null && code in NON_RETRYABLE_ITEM_CODES) ||
+                (status != null && status in 400..499 && status != 408 && status != 429) ||
+                failure.kind in setOf(
+                    HubError.PairingExpired,
+                    HubError.CertificateMismatch,
+                    HubError.Incompatible,
+                    HubError.HubMismatch,
+                    HubError.TlsRequired,
+                )
+            if (nonRetryable) return ItemsErrorKind.Unavailable to false
+            return ItemsErrorKind.Failed to true
         }
     }
 }

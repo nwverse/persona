@@ -450,6 +450,10 @@ private fun resourceOf(key: CoreText.Key): Int = when (key) {
     CoreText.Key.TodoWorking -> R.string.designsystem_core_todo_working
     CoreText.Key.TodoFollowUp -> R.string.designsystem_core_todo_follow_up
     CoreText.Key.TodoNotStarted -> R.string.designsystem_core_todo_not_started
+    CoreText.Key.HubChecking -> R.string.designsystem_core_hub_checking
+    CoreText.Key.HubBuilding -> R.string.designsystem_core_hub_building
+    CoreText.Key.HubBackingUp -> R.string.designsystem_core_hub_backing_up
+    CoreText.Key.HubApplyingBackup -> R.string.designsystem_core_hub_applying_backup
     CoreText.Key.HubDownloading -> R.string.designsystem_core_hub_downloading
     CoreText.Key.HubWaitingIdle -> R.string.designsystem_core_hub_waiting_idle
     CoreText.Key.HubWaitingBusy -> -R.plurals.designsystem_core_hub_waiting_busy

@@ -4,7 +4,6 @@
     <string name="spacepro_nav_settings">設定</string>
     <string name="spacepro_main_chat">メインチャット</string>
     <string name="spacepro_recent_chats">最近</string>
-    <string name="spacepro_new_chat">新しいチャット</string>
     <string name="spacepro_close">閉じる</string>
     <string name="spacepro_cancel">キャンセル</string>
     <string name="spacepro_send">送信</string>
@@ -30,7 +29,6 @@
     <string name="spacepro_tools_summary_collapsed">%1$d件のステップを確認済み・タップで展開</string>
     <string name="spacepro_tools_summary_expanded">%1$d件のステップを折りたたむ</string>
     <string name="spacepro_empty_chat">メッセージを送って会話を始めましょう。</string>
-    <string name="spacepro_you_label">自分</string>
 
     <string name="spacepro_state_needs_you">要対応</string>
     <string name="spacepro_state_working">作業中</string>
@@ -82,18 +80,15 @@
     <string name="spacepro_remote_screen_view_only">閲覧のみ</string>
     <string name="spacepro_remote_screen_control">操作を有効化</string>
     <string name="spacepro_remote_screen_reconnect">再接続</string>
-    <string name="spacepro_remote_screen_demo_note">デモモードのフローティング空間ディスプレイプレビューです。ハブとペアリングするとライブ画面共有やVNCを表示できます。</string>
+    <string name="spacepro_remote_screen_demo_note">デモモードのフローティング空間ディスプレイプレビューです。ハブとペアリングすると、コンピューターの画面をライブで表示できます。</string>
     <string name="spacepro_remote_screen_pin_failed">ペアリング済みハブのTLS証明書フィンガープリントを検証できなかったため、接続をブロックしました。</string>
     <string name="spacepro_held">送信待機中</string>
-    <string name="spacepro_remote_screen_direct_vnc_label">直接VNCホスト（host:port）</string>
-    <string name="spacepro_remote_screen_connect_vnc">VNCに接続</string>
     <string name="spacepro_remote_screen_empty">オンラインのコンピューターを選択すると空間リモート画面が開きます。</string>
 
     <string name="spacepro_voice_orb_title">空間ボイスオーブ</string>
     <string name="spacepro_voice_orb_subtitle">音声またはクイック操作でアシスタントに指示を送ります。</string>
     <string name="spacepro_voice_orb_listen">音声入力を開始</string>
     <string name="spacepro_voice_orb_stop">音声入力を停止</string>
-    <string name="spacepro_voice_orb_recenter">視点をリセット</string>
     <string name="spacepro_voice_prompt_status">要対応の項目を確認してください</string>
     <string name="spacepro_voice_prompt_summary">作業中のエージェントの進捗をまとめてください</string>
 
@@ -119,11 +114,12 @@
     <string name="spacepro_settings_replace_hub_title">受信したペアリングリンクで現在のハブ接続を置き換えますか？</string>
     <string name="spacepro_settings_replace_hub_confirm">ハブを置き換える</string>
     <string name="spacepro_settings_replace_hub_cancel">現在の接続を維持</string>
-    <string name="spacepro_settings_hooks_desc">PICO OS 6 のインテント、システムQRスキャナー、空間ウィンドウ切り替え向けの安全な参照・ナビゲーションフックです。</string>
+    <string name="spacepro_settings_hooks_desc">PICO OS 6 のインテント、システムQRスキャナー、空間ウィンドウから Persona の画面を開く入口です。デモを開くとハブとの接続が切れ、未送信のメッセージと写真は消去されます。後で接続し直せます。</string>
     <string name="spacepro_settings_hooks_launch_qr">PICOシステムQRを開く</string>
     <string name="spacepro_settings_hooks_voice_orb">空間ボイスオーブを開く</string>
-    <string name="spacepro_settings_hooks_recenter">コックピット視点をリセット</string>
-    <string name="spacepro_settings_hooks_contract_title">エントリー機能（インテント操作）</string>
+    <string name="spacepro_settings_hooks_contract_title">エントリー機能（インテント操作と App Functions）</string>
+    <string name="spacepro_settings_hooks_appfunctions_available">このシステムでは Android App Functions を利用できます。権限を持つシステムアシスタントと adb からこれらのエントリー機能を呼び出せます。</string>
+    <string name="spacepro_settings_hooks_appfunctions_unavailable">このシステムでは Android App Functions を利用できません。代わりにインテント操作を使ってください。</string>
     <string name="spacepro_settings_about_version">バージョン%1$s・PICO Spatial Compose 6.3.4</string>
     <string name="spacepro_settings_about_desc">PICO Space Pro（PICO OS 6 / Android 16）向けのPersonaセルフホスト型SuperAgentネイティブ空間クライアントです。</string>
 
@@ -247,6 +243,36 @@
     <string name="spacepro_voice_orb_error">聞き取れませんでした。もう一度お試しください。</string>
     <string name="spacepro_voice_orb_not_connected">先にハブに接続してから、もう一度お試しください。</string>
     <string name="spacepro_remote_screen_unknown_machine">このコンピューターはこのハブにありません。コンピューター一覧からリモート画面を開いてください。</string>
+    <string name="spacepro_remote_screen_type">このコンピューターに入力</string>
+    <string name="spacepro_remote_screen_type_hint">文字を入力して Enter</string>
+    <string name="spacepro_remote_screen_send">送信</string>
+    <string name="spacepro_remote_screen_hub_too_old">ヘッドセットから入力するにはハブを更新してください</string>
+    <string name="spacepro_remote_screen_type_not_ready">まだ接続中です。入力した文字は残っています。画面が表示されたらもう一度送信してください。</string>
+    <string name="spacepro_remote_screen_keys_not_ready">まだ接続中です。画面が表示されたらもう一度お試しください。</string>
+    <string name="spacepro_remote_screen_phase_connecting">接続中…</string>
+    <string name="spacepro_remote_screen_phase_signin">画面でサインインしてください</string>
+    <string name="spacepro_remote_screen_phase_live">ライブ</string>
+    <string name="spacepro_remote_screen_phase_closed">切断されました</string>
+    <string name="spacepro_remote_screen_phase_blocked">利用できません</string>
+    <string name="spacepro_attach_photo">写真を撮る</string>
+    <string name="spacepro_photo_capturing">カメラを起動しています…</string>
+    <string name="spacepro_photo_uploading">写真をコンピューターに送信しています…</string>
+    <string name="spacepro_photo_ready">送信できます</string>
+    <string name="spacepro_photo_remove">写真を削除</string>
+    <plurals name="spacepro_photo_count">
+        <item quantity="other">写真 %1$d 枚</item>
+    </plurals>
+    <string name="spacepro_photo_only_text">画像を見てください</string>
+    <string name="spacepro_photo_no_camera">このヘッドセットにはアプリが使えるカメラがありません。写真はスマートフォンから送ってください。</string>
+    <string name="spacepro_photo_no_camera_app">このヘッドセットにはカメラアプリがありません。写真はスマートフォンから送ってください。</string>
+    <string name="spacepro_photo_permission_denied">写真を撮るにはカメラへのアクセスが必要です。設定で許可するか、スマートフォンから送ってください。</string>
+    <string name="spacepro_photo_capture_failed">写真を撮れませんでした。もう一度お試しください。</string>
+    <string name="spacepro_photo_upload_offline">オフラインのため写真を送信できませんでした。オンラインに戻ったら「再試行」をタップしてください。</string>
+    <string name="spacepro_photo_offline">ハブに接続していません。オンラインに戻ってからもう一度お試しください。</string>
+    <string name="spacepro_photo_upload_too_large">写真が大きすぎて送信できません。</string>
+    <string name="spacepro_photo_upload_unsupported">写真を送るには、ハブまたはコンピューターのサービスを更新してください。</string>
+    <string name="spacepro_photo_upload_failed">写真を送信できませんでした。もう一度お試しください。メッセージは保存されています。</string>
+    <string name="spacepro_photo_demo_unavailable">写真を送るにはハブへの接続が必要です。ハブのコンピューターとペアリングしてください。</string>
     <string name="spacepro_connect_computer">パソコンに接続</string>
     <string name="spacepro_computer_sessions">パソコンのセッション</string>
     <string name="spacepro_all_sessions">すべてのセッション</string>
@@ -265,4 +291,31 @@
     <string name="spacepro_more_sessions">その他のセッション</string>
     <string name="spacepro_no_messages">このセッションにはまだメッセージがありません。</string>
     <string name="spacepro_read_only_session">このセッションは閲覧専用です。</string>
+    <string name="spacepro_overview_title">概要</string>
+    <string name="spacepro_overview_open">概要</string>
+    <string name="spacepro_overview_recall">概要を手前に戻す</string>
+    <string name="spacepro_overview_refresh">更新</string>
+    <string name="spacepro_overview_done_yesterday">昨日完了</string>
+    <string name="spacepro_overview_done_none">昨日完了したものはありません</string>
+    <string name="spacepro_overview_done_more">ほか %1$d 件</string>
+    <string name="spacepro_overview_follow_up">フォローアップ</string>
+    <string name="spacepro_overview_follow_none">フォローアップするものはありません</string>
+    <string name="spacepro_overview_overdue">期限切れ</string>
+    <string name="spacepro_overview_due_today">今日</string>
+    <string name="spacepro_overview_due_soon">%1$s 期限</string>
+    <string name="spacepro_overview_waiting">待機中</string>
+    <string name="spacepro_overview_more_overdue">ほかに期限切れ %1$d 件</string>
+    <string name="spacepro_overview_computers">コンピューター</string>
+    <string name="spacepro_overview_computers_count">%1$d/%2$d オンライン</string>
+    <string name="spacepro_overview_computers_none">コンピューターはまだありません</string>
+    <string name="spacepro_overview_offline">オフライン</string>
+    <string name="spacepro_overview_cpu">CPU %1$s</string>
+    <string name="spacepro_overview_memory">メモリ %1$s</string>
+    <string name="spacepro_overview_tokens">トークン</string>
+    <string name="spacepro_overview_tokens_today">今日</string>
+    <string name="spacepro_overview_tokens_yesterday">昨日</string>
+    <string name="spacepro_overview_needs_you">対応待ち</string>
+    <string name="spacepro_overview_needs_you_none">対応待ちはありません</string>
+    <string name="spacepro_overview_review">対応</string>
+    <string name="spacepro_overview_unpaired">ハブに接続すると概要が表示されます。</string>
 </resources>

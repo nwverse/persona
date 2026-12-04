@@ -895,6 +895,7 @@ func (n *Node) agyPaneCall(ctx context.Context, method, id, pane string, raw jso
 		}
 		if err == nil && n.agyConversation(id, pane) == conversation {
 			h.items = n.agyEchoItems(id, h.items)
+			markTextLang(h.items)
 		}
 		if method == "session.image" {
 			media, found := h.media[p.ItemID]
@@ -952,6 +953,9 @@ func (n *Node) agyPaneSessionInfo(id, pane string) map[string]any {
 	}
 	if a, ok := n.agent(id); ok {
 		info["cwd"] = a.Cwd
+		if a.Title != "" {
+			info["title"] = a.Title
+		}
 	}
 	if st, ok := n.state.get(id); ok {
 		if st.Launcher != "" {
@@ -972,6 +976,15 @@ func (n *Node) agyPaneSessionInfo(id, pane string) map[string]any {
 		if runtimeRow, _, ok := n.runtimes.rowOf(agyAgent + "-" + conversation); ok {
 			if runtimeRow.Model != "" {
 				info["model"] = runtimeRow.Model
+			}
+			if _, hasTitle := info["title"]; !hasTitle && runtimeRow.Title != "" {
+				info["title"] = runtimeRow.Title
+			}
+			if runtimeRow.Status != "" {
+				info["status"] = runtimeRow.Status
+			}
+			if runtimeRow.State != "" {
+				info["state"] = runtimeRow.State
 			}
 			if _, hasMode := info["permission_mode"]; !hasMode && runtimeRow.PermissionMode != "" {
 				info["permission_mode"] = runtimeRow.PermissionMode
@@ -1076,6 +1089,7 @@ func (n *Node) pollAgyPane(w *watch) {
 			return
 		}
 		h.items = n.agyEchoItems(w.id, h.items)
+		markTextLang(h.items)
 	}
 	since := a.since
 	initial := a.history == ""

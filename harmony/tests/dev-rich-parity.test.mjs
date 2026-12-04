@@ -43,6 +43,10 @@ const stubs = new Map([
     export const nativeLiveView = { async initialize(){}, async receiveFleetEvent(){}, async syncFromModel(){}, async stopNow(){}, setForeground(){} };
     export class SessionWorkspace {}
     export const common = {};
+    export const bundleManager = { BundleFlag: { GET_BUNDLE_INFO_DEFAULT: 0 }, getBundleInfoForSelfSync: () => ({ versionCode: 1000000 }) };
+    export const preferences = { async getPreferences(){ return { getSync:()=>'', putSync(){}, async flush(){} }; } };
+    export const replyTranslationStore = { pauseAll(){}, resumeAll(){}, resetAll(){}, async loadLocalPrefs(){}, toggle(){}, retry(){}, async setDefaultReplyMode(){}, async fetchRemotePrefs(){ return { enabled:false, target:'zh-Hans', mail:true }; }, async saveRemotePrefs(){ return true; } };
+    export class ReplyTranslationOwner { constructor(scopeKey='', callDirect=async()=>({}), deviceId=async()=>'') { this.scopeKey=scopeKey; this.callDirect=callDirect; this.deviceId=deviceId; } }
     export class CredentialVault {}
     export const tr = (k) => k;
     export const Strings = { refresh(){} };
@@ -72,7 +76,7 @@ registerHooks({
     if (specifier === './MutationStore') return { url: 'dev-rich-stub:mutation-store', shortCircuit: true };
     if (specifier === '@kit.ArkTS') return { url: 'dev-rich-stub:arkts', shortCircuit: true };
     if (context.parentURL?.endsWith('/ClientModel.ets')) {
-      if (['./SessionRelations', './SessionArchive', '../core/SessionSnapshot', '../core/BackgroundActivity', '../core/ChatForwardWire', '../core/ChatSendFeedback', '../core/ClientLocale', '../core/DictationLanguage', '../core/Domain', '../core/HubModules', '../core/Markdown', '../core/MessageContent', '../core/NextSuggestions', '../core/PhoneInterfaceStyle', '../core/RewindEdit', '../core/ScopePolicy', '../core/StorageOwnership', '../core/TranscriptCache', '../core/XiaoYiActions', './AgentAttention', './AssistantView', './ChatDraftStore', './DemoRepository', './HubRepository', './InteractionDecision', './NavigationContext', './Wire', '../core/WorkPresentation', '../core/AgentEvents', '../core/ConversationPlan', '../core/MessageImageGallery'].includes(specifier)) {
+      if (['./SessionRelations', './SessionArchive', '../core/SessionSnapshot', '../core/BackgroundActivity', '../core/ChatForwardWire', '../core/ChatSendFeedback', '../core/ClientLocale', '../core/DictationLanguage', '../core/Domain', '../core/HubCompat', '../core/HubModules', '../core/Markdown', '../core/MessageContent', '../core/NextSuggestions', '../core/PhoneInterfaceStyle', '../core/RewindEdit', '../core/ScopePolicy', '../core/StorageOwnership', '../core/TranscriptCache', '../core/XiaoYiActions', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/MultiComputerLaunch', '../core/ClaudeTakeover', './AgentAttention', './AssistantView', './ChatDraftStore', './DemoRepository', './HubRepository', './InteractionDecision', './NavigationContext', './Wire', '../core/WorkPresentation', '../core/AgentEvents', '../core/ConversationPlan', '../core/MessageImageGallery'].includes(specifier)) {
         const base = new URL(specifier, context.parentURL);
         return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
       }

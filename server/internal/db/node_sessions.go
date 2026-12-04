@@ -50,11 +50,15 @@ type NodeSession struct {
 	Cwd              string          `json:"cwd"`
 	StartedAt        time.Time       `json:"started_at"`
 	ExternalResume   bool            `json:"external_resume,omitempty"`
-	LaunchTranscript string          `json:"launch_transcript,omitempty"`
-	StopCause        proto.StopCause `json:"stop_cause,omitempty"`
-	StopCauseAt      int64           `json:"stop_cause_at,omitempty"`
-	RanAt            int64           `json:"ran_at,omitempty"` // the node's last sighting of it running (node interrupted.go)
-	Tasks            []string        `json:"tasks,omitempty"`  // an assistant conversation's running background tasks
+	// startUnknownOverride is private to the state writer: MergeNodeSession sets it so PutNodeSession can keep
+	// started_at_unknown for a coalesced legacy observation whose newer complete state no longer carries the
+	// UltracodeProcess that normally signals an unknown start. It is never read from JSON.
+	startUnknownOverride *bool
+	LaunchTranscript     string          `json:"launch_transcript,omitempty"`
+	StopCause            proto.StopCause `json:"stop_cause,omitempty"`
+	StopCauseAt          int64           `json:"stop_cause_at,omitempty"`
+	RanAt                int64           `json:"ran_at,omitempty"` // the node's last sighting of it running (node interrupted.go)
+	Tasks                []string        `json:"tasks,omitempty"`  // an assistant conversation's running background tasks
 	// The permission mode / effort on an assistant conversation (node/modes.go); kept with the model.
 	// AppModeExplicit says the mode was a deliberate conversation choice rather than a legacy/default value.
 	AppMode         string `json:"app_mode,omitempty"`
@@ -121,12 +125,21 @@ type NodeSession struct {
 	SegmentInputs []string `json:"segment_inputs,omitempty"`
 }
 
+// startedAtUnknown is the effective unknown-start projection for a state, including the private override set by
+// MergeNodeSession for a coalesced legacy observation.
+func (s NodeSession) startedAtUnknown() bool {
+	if s.startUnknownOverride != nil {
+		return *s.startUnknownOverride
+	}
+	return s.StartedAt.IsZero() && len(s.UltracodeProcess) > 0
+}
+
 func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSession) error {
 	ctx = Background(ctx) // the node state writer's: the background pool (#18578)
 	// The table needs a timestamp for retention, but a row stored without a start time
 	// next to an ultracode observation returns without one: the node tells the rows
 	// #3782 wrote for sessions the user started by that (node.observationOnly).
-	unknownStart := s.StartedAt.IsZero() && len(s.UltracodeProcess) > 0
+	unknownStart := s.startedAtUnknown()
 	var startedAt *time.Time
 	if !s.StartedAt.IsZero() {
 		startedAt = &s.StartedAt
@@ -198,8 +211,8 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 				'subagent_origin', COALESCE(NULLIF(settings.value->>'subagent_origin', ''), $50::text),
 				'segment_operation', COALESCE(NULLIF(settings.value->>'segment_operation', ''), $52::text),
 				'automatic_compacts', COALESCE($53::jsonb, settings.value->'automatic_compacts'))
-			-- start_op_id is immutable once recorded: a later update carrying "" keeps the original op id.
-			|| CASE WHEN COALESCE(settings.value->>'start_op_id', '') <> '' AND $37::text = ''
+			-- start_op_id is immutable once recorded: any later update keeps the original op id.
+			|| CASE WHEN COALESCE(settings.value->>'start_op_id', '') <> ''
 				THEN jsonb_build_object('start_op_id', settings.value->'start_op_id')
 				ELSE '{}'::jsonb END
 			-- segment_inputs are bounded accepted receipts (last 64 kept): merge existing and incoming

@@ -670,8 +670,8 @@ The planning direction lead or live side conversation **supervises its own dispa
   - **What it sees**: the task's title and notes (its ask), its `done_when`, and the change from node `git.review` on the working agent's directory (branch against the default branch, uncommitted when there is no base; per-file diff blocks within budgets). Never the working agent's transcript, its last answer or its directory (`prompts/agents/review.md`). It answers with P0 / P1 / P2 findings with `path:line` evidence and a last line `<review-findings count="N" blocking="M"/>` (M: P0 and P1).
   - **Where it runs**: node `worktree.snapshot` checks out the working agent's `HEAD` detached under the computer's checkouts directory and applies its staged, unstaged and untracked change there (`node/reviewsnapshot.go`). The reviewer starts in that copy with `agents.review`'s launcher, model and permission mode (default `plan`), so what it edits, formats or builds — even after an engine restores it without the read-only mode — stays in the copy. When the run ends the reviewer is closed (`session.close`) and the copy removed (`worktree.remove`, forced); the tick retries both until they are gone. The copy is a plain worktree on every engine, so the node removes it as one on a computer whose engine is Paseo too, never through Paseo, which made no workspace of it (#8135). The same boundary now backs #1808's user-triggered session reviewer (`agents_session_review.go`, [agent-work.md](agent-work.md) "Independent review of a session's work"); a node without `worktree.snapshot` fails the run, and the task waits for review as without one.
   - **What follows**. Before sending automatic rework, the manager checks eligibility again and verifies that the task, worker and source tree still match the review. An eligible blocking result becomes the next bounded rework round and records `by: "reviewer"`. Otherwise the task enters `pending_review` with the result for the supervisor, including the reason whenever eligibility changed. The supervisor also receives clean results, results after the rework limit, and failures to start or finish a review.
-  - **State**: the run is a sub-state of the ledger, not a review state: the task stays in progress (or `rework`) while it runs, so clients that know only the review states are unchanged. `todo_supervision.auto_review` (jsonb) keeps the latest run: `{id, state: running|clean|blocking|failed|cancelled, work, round, judged, machine_id, cwd, session_id, worktree, started_at, ended_at, findings, count, blocking, error}`. Every transition is a compare-and-set on the run's id while it runs, so a turn end, the 30-second tick after a manager restart, and a cancellation (the agent works again, the supervisor decided, the to-do closed) each decide it once.
-  - **The reviewer session** is linked to the to-do in `todo_agents` with `source: "review"`, `via` the run's id, released from the start: it is never one of the task's agents (judge, rework, closing). It is left out of the session lists the apps get, kept quiet (no pushes, badges or Live Activity), and its turns are not triaged.
+  - **State**: the run is a sub-state of the ledger, not a review state: the task stays in progress (or `rework`) while it runs, so clients that know only the review states are unchanged. `todo_supervision.auto_review` (jsonb) keeps the latest run: `{id, state: running|clean|blocking|skipped|failed|cancelled, work, round, judged, machine_id, cwd, repo_root, other_repos, session_id, worktree, started_at, ended_at, findings, count, blocking, error}`. Every transition is a compare-and-set on the run's id while it runs, so a turn end, the 30-second tick after a manager restart, and a cancellation (the agent works again, the supervisor decided, the to-do closed) each decide it once.
+  - **The reviewer session** is linked to the to-do in `todo_agents` with `source: "review"`, `via` the run's id, released from the start: it is never one of the task's agents (judge, rework, closing). It is left out of the session lists the apps get, kept quiet (no pushes, badges or Live Activity), and its turns are not triaged. Because it is hidden and quiet, no one can approve permission prompts for it: if it stays continuously blocked on an unapprovable prompt (or online and idle/done with no output after `auto` permission degradation) for 75 seconds, the manager fails the run fast, closes the reviewer session, cancels any pending cards, removes the snapshot copy, and suggests checking `agents.review.permission: "bypassPermissions"` (`docs/operations/config.md`); active `working` sessions (including background work) are not interrupted and transient blocks reset on recovery.
 - **Assignment deduplication**: `task_plan` compares new tasks with ongoing to-dos and working / waiting Agents. The same issue / PR number, or the same computer and directory (including nested directories) with similar titles, or very similar titles, yields "Possible duplicate" in the result. The assistant is told to inspect before deciding whether to merge or cancel; dispatch is not blocked.
 - **Snapshot**: supervised tasks under "Tasks started from this chat" include "Supervision: normal / stalled N minutes / waiting for an answer N minutes / delivered, awaiting review / rework round N / waiting for you / parked until a time, on what and why / accepted / cancelled, with its reason" and a criteria count. Cancelled tasks are separate from completed ones. Items needing action come first.
 - **Assistant workflow**: common task planning stays in the shared `prompts/assistant/claude_md.md`; detailed supervision handling lives once in `prompts/assistant/supervision_instructions.md`. The manager sends this static fragment as per-conversation system/developer instructions only to authorized supervisors, never by rewriting their shared directory. The planning direction lead supervises its own tasks, main supervises other dispatches, and explicit transfers override that initial assignment; legacy background conversations keep only previously assigned work. Event messages contain task facts only. See `docs/assistant/assistant.md`, "Role-scoped supervision instructions (#8251)", for role scope, startup/resume isolation and the custom-runtime compatibility boundary.
@@ -1383,31 +1383,46 @@ direction (listed by `GET /api/v1/assistant/leaders`). It never messages the own
 A failed save changes no cached progress and emits no success event; once a report is durable, failure to decorate
 its response does not turn the committed write into an HTTP failure.
 
-#### Agents' cards to the owner (#20354)
+#### Agents' cards to the owner (#20354, #22285)
 
-**Audience: owners who answer their own Agents.** Settings › Assistant › Agent follow-up › "Agents' cards come straight
-to me" (`agent_cards_to_owner` in `GET/PUT /api/v1/assistant`, settings key `assistant.agent_cards_to_owner`, also
-settable with the assistant's settings tool) is off by default. Off keeps the routes above. On, a question, tool
-permission, plan or parsed terminal dialog raised by an ordinary Agent takes no supervisor route: `askLadder`
-returns no ladder, `handNonOwnerCard` declines and, with `agents.delegate` on, `delegable` declines a question too, so
-the card is announced to the owner at once (apps, push and channels, as any card) and is never shown as `delegating`.
-Non-six-class cards pushed under this opt-in switch are recorded in the card ledger as `agent_cards_to_owner` (category
-7, owner-subscribed), while genuine six-class cards keep their six-class sources. Code:
-`server/internal/assistant/ask_owner.go`.
+**Audience: owners who control which Agents go to a supervisor first.** Settings › Assistant › Agent follow-up › "Which
+Agents go to a supervisor first" (`agent_card_supervision` in `GET/PUT /api/v1/assistant`, settings key
+`assistant.agent_card_supervision`, also settable with the assistant's settings tool) chooses which ordinary Agents'
+questions, tool permissions, plans and parsed terminal dialogs go to a supervising conversation before reaching the
+owner. Four scopes:
+
+- **`main_only` (default)**: only ordinary Agents on an open supervised to-do originated by Persona's main conversation
+  (including a task-leader worker whose parent task came from main; `Origin` follows main conversation handover) go to
+  a supervisor first. Manual standalone Agents and Agents started by other conversations go straight to the owner.
+- **`supervised`**: any ordinary Agent on an open supervised to-do (main, direction leads, live side conversations) goes
+  to its supervisor first; standalone Agents with no open supervised to-do go straight to the owner.
+- **`all`**: every ordinary Agent goes to a supervisor first (supervised tasks via `askLadder`, standalone Agents'
+  ordinary permissions/questions via `handNonOwnerCard` to the main conversation).
+- **`off`**: no ordinary Agent goes to a supervisor first (`askLadder`, `handNonOwnerCard` and, with `agents.delegate`
+  on, `delegable` all decline), so every ordinary Agent's card is announced to the owner at once and is never shown as
+  `delegating`.
+
+The older boolean switch (`agent_cards_to_owner` / `assistant.agent_cards_to_owner`) stays supported for rolling
+upgrades: it reads `true` only when `agent_card_supervision` is `off`, and writing `true`/`false` maps to `off`/
+`main_only`. Non-six-class ordinary Agent cards delivered directly to the owner outside the active supervision scope are
+recorded in the card ledger as `agent_cards_to_owner` (category 7, owner-subscribed), while genuine six-class cards keep
+their six-class sources. Code: `server/internal/assistant/ask_owner.go`.
 
 - **Ordinary Agents only**: the main conversation, the leads, the background supervisor and every other assistant
   conversation (scheduled and hub-opened ones included) keep their independent reviewer (#18619, #18719), and so do
   `ask_user`, confirm-outbound, extension and manager-tool approvals: their reviewer is part of their safety boundary.
 - **Failing toward the existing route**: a scheduled or hub-opened conversation is recognized from what the manager
   persisted (`unattendedAssistantConversation`); otherwise only the node's own `session.get` answer that the session is
-  an ordinary Agent hands a card over. A lookup that fails, times out (3 seconds) or does not find the session keeps
-  the routes above, so an assistant conversation's card never loses its reviewer by default.
-- **Turning it on** hands the owner every card of an ordinary Agent a supervisor still holds (`releaseOwnerAgentCards`
-  from `settingsChanged`), as an expired hold would (`ringAsks`). Turning it off affects only cards raised afterwards.
-- **Supervision is unchanged otherwise**: the task keeps its supervisor, `done_when` and signals; only who answers the
+  an ordinary Agent hands a card over. A to-do load error or a `session.get` lookup that fails, times out (3 seconds) or
+  does not find the session keeps the existing routes, so an assistant conversation's card never loses its reviewer by
+  default.
+- **Narrowing the scope** hands the owner every card of an ordinary Agent a supervisor still holds that now falls
+  outside the new scope (`releaseOwnerAgentCards` from `settingsChanged`), as an expired hold would (`ringAsks`).
+  Widening the scope affects only cards raised afterwards.
+- **Supervision is unchanged otherwise**: a task keeps its supervisor, `done_when` and signals; only who answers the
   Agent's cards changes. `auto_supervision_mode` is a different switch: it stops supervision messages and never moves
   a card.
-- Apple and Android show the switch in a follow-up; until then it is set from the web or by asking the assistant.
+- Apple and Android show the picker in a follow-up; until then it is set from the web or by asking the assistant.
 
 ### Direction notes (#10086)
 

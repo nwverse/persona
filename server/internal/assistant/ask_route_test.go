@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,8 +22,11 @@ const assistantHome = "/home/u/.persona/assistant"
 // the main conversation conv1 supervises it and no leader is configured), its agents s1 and s2 on mac.
 type routeEnv struct {
 	*fleetTest
-	todo   Todo
-	agents []proto.Session // mac's sessions
+	todo        Todo
+	agents      []proto.Session // mac's sessions
+	raiseCtx    context.Context
+	raiseCancel context.CancelFunc
+	raiseWG     sync.WaitGroup
 }
 
 func newRouteEnv(t *testing.T, st Store, leaders bool) *routeEnv {
@@ -30,20 +34,41 @@ func newRouteEnv(t *testing.T, st Store, leaders bool) *routeEnv {
 	return newRouteEnvWith(t, st, leaders, nil)
 }
 
+func newRouteEnvWithAgentDirs(t *testing.T, st Store, leaders bool, agentDirs *memAgentDirs) *routeEnv {
+	t.Helper()
+	return newRouteEnvBuilt(t, st, leaders, nil, agentDirs)
+}
+
 // newRouteEnvWith is newRouteEnv with server's first session list (conv1, lead1) changed by server before anything
 // reads it: a background sessions pass can read the list, then act on it after the test has moved on (#18868).
 func newRouteEnvWith(t *testing.T, st Store, leaders bool, server func(convs []proto.Session)) *routeEnv {
+	t.Helper()
+	return newRouteEnvBuilt(t, st, leaders, server, nil)
+}
+
+func newRouteEnvBuilt(t *testing.T, st Store, leaders bool, server func(convs []proto.Session), agentDirs *memAgentDirs) *routeEnv {
 	t.Helper()
 	old := askHoldFor
 	t.Cleanup(func() { askHoldFor = old }) // after the fleet drains below (Cleanup is LIFO), never beside a late digest
 	var ft *fleetTest
 	if st == nil {
 		ft = newFleetTest(t)
+		if agentDirs != nil {
+			ft.s.agentDirs = agentDirs
+		}
 	} else {
-		ft = newFleetTestOn(t, st)
+		var mutate func(*Options)
+		if agentDirs != nil {
+			mutate = func(o *Options) { o.AgentDirs = agentDirs }
+		}
+		ft = newFleetTestOn(t, st, mutate)
+	}
+	if agentDirs != nil {
+		agentDirs.bind(ft.s)
 	}
 	s, f := ft.s, ft.f
 	shortSupervise(t, s)
+	stopHolds(t, s)
 	noDirectionsTimers(s)
 	askHoldFor = time.Hour // tests move cards up by hand (askTick)
 	ctx := context.Background()
@@ -65,6 +90,9 @@ func newRouteEnvWith(t *testing.T, st Store, leaders bool, server func(convs []p
 	supervisor := "conv1"
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MachineID = "conv1", "server"
+		// Exercise the full supervisor routing paths (leader, side and standalone Agents);
+		// ask_owner_test.go clears this field to verify the production default (main_only).
+		v.AgentCardSupervision = agentCardSupervisionAll
 		if leaders {
 			v.Leaders, supervisor = []string{"lead1"}, "lead1"
 		} else {
@@ -82,7 +110,22 @@ func newRouteEnvWith(t *testing.T, st Store, leaders bool, server func(convs []p
 			t.Fatal(err)
 		}
 	}
-	return &routeEnv{fleetTest: ft, todo: todoNow(s, todo.ID), agents: agents}
+	raiseCtx, raiseCancel := context.WithCancel(context.Background())
+	env := &routeEnv{fleetTest: ft, todo: todoNow(s, todo.ID), agents: agents, raiseCtx: raiseCtx, raiseCancel: raiseCancel}
+	t.Cleanup(func() {
+		env.raiseCancel()
+		env.raiseWG.Wait()
+		s.fleet.mu.Lock()
+		for _, p := range s.fleet.interactions {
+			if p.orphaned != nil {
+				p.orphaned.Stop()
+				p.orphaned = nil
+			}
+		}
+		s.fleet.mu.Unlock()
+		waitAnsweredCardHooks(t, s)
+	})
+	return env
 }
 
 func askQuestion(id, session string) proto.Interaction {
@@ -96,14 +139,30 @@ func askPermission(id, session string) proto.Interaction {
 		ToolInput: []byte(`{"command":"git push origin feat/x"}`), CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC()}
 }
 
-// raise asks ix as a hook would; the channel has its answer once it has one.
+// raise asks ix as a hook would; the channel has its answer once it has one. It waits for registration and
+// announcement to finish (or an early return) so callers see the settled initial route before asserting or exiting.
 func (e *routeEnv) raise(ix proto.Interaction) <-chan proto.Resolution {
+	e.t.Helper()
 	out := make(chan proto.Resolution, 1)
+	ready := make(chan struct{})
+	done := make(chan struct{})
+	ctx := e.raiseCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.raiseWG.Add(1)
 	go func() {
-		res, _ := e.s.waitInteraction(context.Background(), ix)
+		defer e.raiseWG.Done()
+		defer close(done)
+		res, _ := e.s.waitInteractionReady(ctx, ix, nil, ready)
 		out <- res
 	}()
-	e.waitPendingID(ix.ID)
+	select {
+	case <-ready:
+	case <-done:
+	case <-time.After(5 * time.Second):
+		e.t.Fatalf("timed out waiting for card %s", ix.ID)
+	}
 	return out
 }
 
@@ -1776,4 +1835,18 @@ func TestAskSideConversationFallbacksAndEdgeCases(t *testing.T) {
 			t.Fatalf("main did not receive handed-over ask after side archive:\n%s", mn)
 		}
 	})
+}
+
+// ask_escalate names the task as the model wrote it when no open supervised task has that id: the id is looked up
+// trimmed, and the error keeps its spaces (the same words as before the arguments were parsed on their own).
+func TestAskEscalateUnknownTaskEchoesTheRawID(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	_, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": " missing ", "reason": "x"})
+	if err == nil || err.Error() != "no open supervised task  missing " {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": "a", "interaction_id": "b", "reason": "x"}); err == nil ||
+		err.Error() != "provide exactly one of todo_id and interaction_id" {
+		t.Fatalf("got %v", err)
+	}
 }

@@ -4,6 +4,7 @@ import androidx.navigation3.runtime.NavKey
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import java.io.File
 import org.junit.Test
 import persona.core.navigation.AssistantRoute
 import persona.core.navigation.TodoDetailRoute
@@ -49,5 +50,15 @@ class OverviewNavigationTest {
 
         // Unfolding back to regular leaves conversation intact without losing retained Overview host.
         assertFalse(hosts.unfoldPrefixedPlace())
+    }
+
+    @Test fun rootSidebarWiresOverviewCountAlongsideOverviewDot() {
+        val rootSource = generateSequence(File(System.getProperty("user.dir"))) { it.parentFile }
+            .map { File(it, "android/app/src/main/java/persona/android/ui/Root.kt") }
+            .first { it.isFile }
+            .readText()
+        val overviewCallLine = rootSource.lines().single { "onOverview = {" in it }
+        assertTrue(overviewCallLine, "overviewCount = agentNeeds" in overviewCallLine)
+        assertTrue(overviewCallLine, "overviewDot = needsYou.total > 0" in overviewCallLine)
     }
 }

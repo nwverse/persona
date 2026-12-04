@@ -4,14 +4,21 @@ import persona.core.contracts.AgentState
 import persona.core.contracts.Interaction
 import persona.core.contracts.Item
 import persona.core.contracts.Machine
+import persona.core.contracts.MetricSample
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.Todo
+import persona.core.contracts.api.ComputerOs
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.HubExtension
+import persona.core.contracts.api.ItemsErrorKind
 import persona.core.contracts.api.SessionFileEntry
 import persona.core.contracts.api.UsageDay
 import persona.core.contracts.parseTime
+import persona.spacepro.photo.PendingPhoto
+import persona.spacepro.photo.PhotoFailure
+import persona.spacepro.photo.PhotoMessage
+import persona.spacepro.remote.ScreenPhase
 import persona.spacepro.voice.VoiceOrbState as RecognitionState
 
 /** Super Rule 3: Assistant and Agents are the only primary home destinations. */
@@ -79,6 +86,8 @@ data class OptimisticMessage(
     val text: String,
     val status: OptimisticStatus,
     val error: String? = null,
+    /** The photos this message carries, as paths on the computer; the bubble counts them. */
+    val photoPaths: List<String> = emptyList(),
 )
 
 data class RemoteScreenTarget(
@@ -90,9 +99,14 @@ data class RemoteScreenTarget(
     val systemTrusted: Boolean = false,
     val demoMode: Boolean = false,
     val viewOnly: Boolean = true,
+    /** Where the hub's `/screen` page stands, as the page last said; [ScreenPhase.Unknown] until it says. */
+    val phase: ScreenPhase = ScreenPhase.Unknown,
+    /** The computer's system as its node reported it; picks ⌘ or Ctrl for the copy / paste buttons. Null when unknown. */
+    val os: ComputerOs? = null,
 ) {
     override fun toString(): String =
-        "RemoteScreenTarget(machineId=$machineId, machineName=$machineName, hubUrl=$hubUrl, demoMode=$demoMode, viewOnly=$viewOnly, bearerToken=<redacted>)"
+        "RemoteScreenTarget(machineId=$machineId, machineName=$machineName, hubUrl=$hubUrl, demoMode=$demoMode, " +
+            "viewOnly=$viewOnly, phase=$phase, os=$os, bearerToken=<redacted>)"
 }
 
 /** Authenticated Hub web access for full-parity embedded views; token stays redacted in logs. */
@@ -200,6 +214,8 @@ data class HubParitySnapshot(
     val directions: List<DirectionSummary> = emptyList(),
     val tokenUsage: TokenUsageSummary = TokenUsageSummary(),
     val extensions: List<HubExtension> = emptyList(),
+    /** Each computer's latest load sample by machine id (`/metrics`, the web Overview's Computers section); empty from a hub without it. */
+    val machineLoads: Map<String, MetricSample> = emptyMap(),
     val loading: Boolean = false,
     val lastSyncedAtMs: Long = 0L,
 ) {
@@ -272,6 +288,8 @@ sealed interface TranscriptRow {
         val text: String,
         val timestamp: String?,
         val optimisticStatus: OptimisticStatus? = null,
+        /** Photos the message carried in its `<attached_images>` block, shown as a count, never as the raw block. */
+        val imageCount: Int = 0,
     ) : TranscriptRow
 
     data class ToolGroupRow(
@@ -287,6 +305,16 @@ data class ToolStepSummary(
     val isError: Boolean = false,
 )
 
+/** Per-session `/items` tail-load recovery state (#22336). */
+data class SessionItemsLoadState(
+    val anchored: Boolean = false,
+    val partial: Boolean = false,
+    val errorKind: ItemsErrorKind? = null,
+    val errorMessage: String? = null,
+    val retrying: Boolean = false,
+    val autoRetryPending: Boolean = false,
+)
+
 data class SpatialUiState(
     val workspaceMode: WorkspaceMode = WorkspaceMode.Unpaired,
     val primaryDestination: PrimaryDestination = PrimaryDestination.Assistant,
@@ -300,6 +328,7 @@ data class SpatialUiState(
     val selectedMachineFilterId: String? = null,
     val agentFilter: AgentQuickFilter = AgentQuickFilter.All,
     val itemsBySession: Map<SessionKey, List<Item>> = emptyMap(),
+    val itemsLoadBySession: Map<SessionKey, SessionItemsLoadState> = emptyMap(),
     val pendingInteractions: List<Interaction> = emptyList(),
     val reviewedPlanIds: Set<String> = emptySet(),
     val subwindowMode: SubwindowMode = SubwindowMode.None,
@@ -318,6 +347,15 @@ data class SpatialUiState(
     val remoteFiles: RemoteFileBrowserState = RemoteFileBrowserState(),
     val drafts: Map<SessionKey, String> = emptyMap(),
     val optimisticMessages: Map<SessionKey, List<OptimisticMessage>> = emptyMap(),
+    /** Headset photos waiting in each conversation's composer (#21529). */
+    val pendingPhotos: Map<SessionKey, List<PendingPhoto>> = emptyMap(),
+    /** Photos of a message the hub has not answered yet; they keep the composer's photo slot until it does. */
+    val sendingPhotos: Map<SessionKey, List<PendingPhoto>> = emptyMap(),
+    /**
+     * A photo problem the notice strip explains in plain words; localized by the pane. The strip shows the banner first,
+     * so dismissing it clears only the banner; a new capture attempt or a captured photo clears this.
+     */
+    val photoNotice: PhotoFailure? = null,
     val expandedToolGroups: Set<String> = emptySet(),
     val terminalSnapshots: Map<SessionKey, TerminalSnapshot> = emptyMap(),
     val voiceState: VoiceOrbState = VoiceOrbState(),
@@ -329,7 +367,18 @@ data class SpatialUiState(
     val pairingStatus: PairingStatus = PairingStatus.Idle,
     val pendingPairLinkConfirmation: String? = null,
     val bannerNotice: String? = null,
+    /** Structured localized confirmation echo for the latest resolved permission card. */
+    val approvalReceipt: SpatialApprovalReceipt? = null,
+    /** Whether the Overview glance window is open now; the cockpit's button then brings it back in front instead (#21529). */
+    val overviewWindowOpen: Boolean = false,
 ) {
+    /** The state after the notice strip's dismiss: only the notice on screen goes ([bannerNotice], then [photoNotice], then [approvalReceipt]). */
+    fun withShownNoticeDismissed(): SpatialUiState = when {
+        bannerNotice != null -> copy(bannerNotice = null)
+        photoNotice != null -> copy(photoNotice = null)
+        else -> copy(approvalReceipt = null)
+    }
+
     /** Fallback active remote screen target when a detached window opens without an explicit bundle machine_id. */
     val remoteScreenTarget: RemoteScreenTarget?
         get() = RemoteScreenTargets.resolveUnbound(this)
@@ -463,6 +512,24 @@ internal fun buildAgentTree(
 }
 
 /**
+ * How many photos the user's text item at [index] of [sorted] carried. The `<attached_images>` paths count, `path:`
+ * lines included (what a Claude Code transcript keeps). When an agent dropped every path line but the block is still
+ * there, the pictures it turned into `image` items next to the text (before or after it) count instead.
+ */
+private fun userPhotoCount(sorted: List<Item>, index: Int): Int {
+    val raw = sorted[index].text.orEmpty()
+    val paths = PhotoMessage.echoedPaths(raw)
+    if (paths.isNotEmpty() || !PhotoMessage.hasImageBlock(raw)) return paths.size
+    fun isUserImage(i: Int) = sorted.getOrNull(i)?.let { it.role == "user" && it.kind == "image" } == true
+    var count = 0
+    var before = index - 1
+    while (isUserImage(before)) { count++; before-- }
+    var after = index + 1
+    while (isUserImage(after)) { count++; after++ }
+    return count
+}
+
+/**
  * Projects raw wire items + optimistic local bubbles into UI rows while enforcing Super Rule 2:
  * tool calls, thinking, and folded runs collapse into a single summary row by default.
  */
@@ -480,7 +547,8 @@ fun projectTranscriptRows(
         pendingSteps.clear()
     }
 
-    for (item in items.sortedBy { it.seq }) {
+    val sorted = items.sortedBy { it.seq }
+    for ((index, item) in sorted.withIndex()) {
         when (item.kind) {
             "tool_use", "tool_result", "thinking", "fold" -> {
                 val count = item.fold?.let { maxOf(1, it.tools + it.thoughts + it.items) } ?: 1
@@ -505,14 +573,19 @@ fun projectTranscriptRows(
                 }
             }
             "text", "notice", "recap" -> {
-                val body = item.text?.trim().orEmpty()
-                if (body.isEmpty()) continue
+                val isUser = item.role == "user"
+                // A user's message carries its photos as an `<attached_images>` block: count them, never draw the XML.
+                val shown = if (isUser && item.kind == "text") PhotoMessage.shown(item.text.orEmpty()) else null
+                val body = (shown?.text ?: item.text)?.trim().orEmpty()
+                val imageCount = if (shown != null) userPhotoCount(sorted, index) else 0
+                if (body.isEmpty() && imageCount == 0) continue
                 flushTools()
                 rows += TranscriptRow.MessageRow(
                     stableId = item.id,
-                    isUser = item.role == "user",
+                    isUser = isUser,
                     text = body,
                     timestamp = item.ts,
+                    imageCount = imageCount,
                 )
             }
             else -> Unit
@@ -529,9 +602,22 @@ fun projectTranscriptRows(
             text = msg.text,
             timestamp = null,
             optimisticStatus = msg.status,
+            imageCount = msg.photoPaths.size,
         )
     }
     return rows
+}
+
+/** Structured approval resolution echo surfaced by SpacePro windows in localized copy. */
+data class SpatialApprovalReceipt(
+    val sessionKey: SessionKey,
+    val interactionId: String,
+    val kind: Kind,
+    val edited: Boolean = false,
+    val senderLabel: String? = null,
+    val denyReason: String? = null,
+) {
+    enum class Kind { Allowed, AlwaysAllowed, Denied }
 }
 
 /** Keep a visible review on its current request, or advance after the hub removes it. */

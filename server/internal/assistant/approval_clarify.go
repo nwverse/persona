@@ -317,7 +317,10 @@ func (s *Service) detachPreparedGen(p *pending, gen uint64, expireOnError bool) 
 	// between rounds. Let its detachable card expire at the initial window instead
 	// of retaining a needs-you session that makes every later round skip as busy.
 	// Classification reads settings and the schedule book, so it runs without mu.
-	if p.ix.Detachable && s.dispatchConversationClass(context.Background(), p.ix.MachineID, p.ix.SessionID) == dispatchClassScheduled {
+	s.fleet.mu.Lock()
+	detachable, machineID, sessionID := p.ix.Detachable, p.ix.MachineID, p.ix.SessionID
+	s.fleet.mu.Unlock()
+	if detachable && s.dispatchConversationClass(context.Background(), machineID, sessionID) == dispatchClassScheduled {
 		return false
 	}
 	for {
@@ -818,22 +821,23 @@ func (s *Service) clarifyAt(ctx context.Context, id, text, clientMsgID string, o
 		waitingUntil = a.decisionDeadline
 	}
 	a.attempt = attempt
+	ix := p.ix
 	s.fleet.mu.Unlock()
 
 	if attempt.first {
-		if err := s.approvalJournalStarted(ctx, p.ix); err != nil {
+		if err := s.approvalJournalStarted(ctx, ix); err != nil {
 			return s.finishClarifyAttempt(p, attempt, nil, err)
 		}
 	}
 
 	// Validate the exact destination before changing expiry or releasing the
 	// tool. SendParams rejects a missing/ended conversation; no main-chat fallback.
-	questionParams := map[string]any{"session_id": p.ix.SessionID, "text": text, "client_msg_id": clientMsgID}
+	questionParams := map[string]any{"session_id": ix.SessionID, "text": text, "client_msg_id": clientMsgID}
 	if token := assistantwire.ClarificationProofOf(ctx); token != "" {
 		questionParams[assistantwire.ClarificationProofParam] = token
 		questionParams[assistantwire.ClarificationInteractionParam] = id
 	}
-	params, err := s.SendParams(withClarifyingCard(ctx, id), SendParams{MachineID: p.ix.MachineID, SessionID: p.ix.SessionID, Params: questionParams, VerbatimText: true})
+	params, err := s.SendParams(withClarifyingCard(ctx, id), SendParams{MachineID: ix.MachineID, SessionID: ix.SessionID, Params: questionParams, VerbatimText: true})
 	if err != nil {
 		return s.finishClarifyAttempt(p, attempt, nil, err)
 	}
@@ -841,32 +845,32 @@ func (s *Service) clarifyAt(ctx context.Context, id, text, clientMsgID string, o
 	if origin != nil && origin.Channel == channel.Feishu {
 		// Base is captured before the owner's message, as for every channel run:
 		// the watcher must read this question's answer, not an older turn.
-		base := s.lastBase(ctx, p.ix.MachineID, p.ix.SessionID)
+		base := s.lastBase(ctx, ix.MachineID, ix.SessionID)
 		run = &channel.Run{ID: "approval-" + id + "-" + randomHex(4), Channel: channel.Feishu,
-			MachineID: p.ix.MachineID, SessionID: p.ix.SessionID, TargetKind: channel.TargetConversation,
+			MachineID: ix.MachineID, SessionID: ix.SessionID, TargetKind: channel.TargetConversation,
 			ReplyTo: origin.MessageID, Started: time.Now().UTC(), Base: base.seq, BaseHistory: base.history,
 			MsgIDs: []string{clientMsgID}, Ext: map[string]string{"clarify": id, "chat": origin.ChatID}}
 	}
 	// A clarification needs process-local turn and pause state. Clear the wait
 	// marker before sending it, and restore it after a definite rejection.
 	if !waitingUntil.IsZero() {
-		if err := s.approvalJournalStarted(ctx, p.ix); err != nil {
+		if err := s.approvalJournalStarted(ctx, ix); err != nil {
 			return s.finishClarifyAttempt(p, attempt, nil, err)
 		}
 	}
-	s.UserSpoke(ctx, SessionRef{MachineID: p.ix.MachineID, SessionID: p.ix.SessionID})
-	if p.ix.Private {
+	s.UserSpoke(ctx, SessionRef{MachineID: ix.MachineID, SessionID: ix.SessionID})
+	if ix.Private {
 		// The owner's question starts a new turn after the original Just me turn
 		// may have ended. Mark that answer turn before dispatch, not at its end.
-		s.justMeSent(p.ix.MachineID, p.ix.SessionID)
+		s.justMeSent(ix.MachineID, ix.SessionID)
 	}
 	s.fleet.mu.Lock()
 	attempt.sending = true
 	s.fleet.mu.Unlock()
-	err = s.sendOnce(ctx, p.ix.MachineID, params)
+	err = s.sendOnce(ctx, ix.MachineID, params)
 	if err != nil && !relayInDoubt(err) {
 		if !waitingUntil.IsZero() {
-			err = errors.Join(err, s.startApprovalJournal(context.Background(), p.ix, waitingUntil))
+			err = errors.Join(err, s.startApprovalJournal(context.Background(), ix, waitingUntil))
 		}
 		return s.finishClarifyAttempt(p, attempt, nil, err)
 	}
@@ -932,13 +936,14 @@ func (s *Service) finishClarifyAttempt(p *pending, attempt *clarifyAttempt, run 
 		}
 	}
 	close(attempt.done)
+	ix := p.ix
 	s.fleet.mu.Unlock()
 
 	if tellDeadline {
 		s.show(tell)
 	}
 	if finalErr != nil && attempt.first {
-		s.approvalJournalAborted(context.Background(), p.ix)
+		s.approvalJournalAborted(context.Background(), ix)
 	}
 	if run != nil && finalErr == nil {
 		s.startChannelRun(run)
@@ -947,7 +952,7 @@ func (s *Service) finishClarifyAttempt(p *pending, attempt *clarifyAttempt, run 
 		close(a.release)
 	}
 	if finalErr == nil {
-		s.detachPendingApprovalsOnOwnerMessage(p.ix.MachineID, p.ix.SessionID)
+		s.detachPendingApprovalsOnOwnerMessage(ix.MachineID, ix.SessionID)
 	}
 	return finalErr
 }

@@ -53,7 +53,7 @@ describe("Header", () => {
     expect(html).toContain(`class="${HEADER_SLOT} ${HEADER_SLOT_END} lg:contents"`);
     // ⋯ sits once in the right-end slot at every width
     expect(html.match(/aria-label="更多操作"/g)).toHaveLength(1);
-    expect(html).toMatch(/justify-end lg:contents"[^]*<span class="relative flex shrink-0"><button[^>]*aria-label="更多操作"/);
+    expect(html).toMatch(/justify-end lg:contents"[^]*<span class="relative flex shrink-0"(?: title="[^"]*")?><button[^>]*aria-label="更多操作"/);
   });
 
   it("is as before without one", () => {
@@ -87,7 +87,8 @@ describe("Header", () => {
     // the mark carries the "on another computer" arc
     expect(html).toContain("data-agent-remote");
     // no state pill or dot, no second line, no model, no permission mode in the bar
-    expect(html).not.toContain("需要你");
+    expect(html).not.toContain("status-mark");
+    expect(html).not.toContain("终端需要你处理");
     expect(html).not.toContain("status-mark");
     expect(html).not.toContain("MacBook ›");
     expect(html).not.toContain("text-[11.5px]");
@@ -124,10 +125,10 @@ describe("Header", () => {
   it("has no 同空间 button: the space's other agents are in ⋯ at every width, which carries their attention", () => {
     const html = bare(header());
     expect(html).not.toContain("同空间");
-    expect(html).toMatch(/aria-label="更多操作"[^]*?<span aria-hidden="true" class="[^"]*bg-attention/);
+    expect(html).toMatch(/aria-label="更多操作"[^]*?<span aria-hidden="true" class="[^"]*bg-status-needs/);
     const calm = { ...sibling, state: "idle" } as Session;
     const quiet = { ...session, state: "idle" } as Session;
-    expect(header({ session: quiet, siblings: [quiet, calm] })).not.toContain("bg-attention");
+    expect(header({ session: quiet, siblings: [quiet, calm] })).not.toContain("bg-status-needs");
   });
 
   it("puts the loop mark before the Agent and reports background work on the overview toggle", () => {
@@ -206,7 +207,7 @@ describe("Header, the terminal view (#2419, #5421)", () => {
     expect(header()).not.toContain(`aria-label="${t("lib-terminals.terminal")}"`);
   });
   it("marks 对话 when the terminal shows and something wants an answer", () => {
-    expect(header({ view: "term", onView: () => {}, viewDot: true })).toMatch(/aria-label="对话"(?:(?!<\/button>).)*<\/button><span aria-hidden="true" class="pointer-events-none absolute[^"]*bg-attention"/);
+    expect(header({ view: "term", onView: () => {}, viewDot: true })).toMatch(/aria-label="对话"(?:(?!<\/button>).)*<\/button><span aria-hidden="true" class="pointer-events-none absolute[^"]*bg-status-needs"/);
     expect(header({ view: "term", onView: () => {} })).not.toMatch(/aria-label="对话"(?:(?!<\/button>).)*<\/button><span aria-hidden/);
   });
 });
@@ -220,14 +221,14 @@ const cards = (o: { narrow: boolean; keyboard?: boolean; interactions?: Interact
 describe("PendingCards", () => {
   it("uses attention marks and neutral surfaces for questions, plans and permissions", () => {
     const html = cards({ narrow: false });
-    expect(html).toContain("text-attention");
+    expect(html).toContain("text-status-needs-ink");
     expect(html).toContain("bg-surface");
     expect(html).not.toMatch(/\b(?:bg-red|bg-red-tint|text-red)\b/);
     expect(html).not.toContain("bg-danger-fill");
   });
   it("keeps the attention mark when the pending cards fold", () => {
     const html = cards({ narrow: true, keyboard: true });
-    expect(html).toContain("bg-attention");
+    expect(html).toContain("bg-status-needs");
     expect(html).not.toContain("bg-red");
   });
   it("says what an answered card was about when its answer is one word (允许 / 批准)", () => {
@@ -514,7 +515,7 @@ describe("QueuePanel (#5327, cindy's pending queue)", () => {
     expect(six).toContain('aria-expanded="false"');
   });
 
-  it("gives every own row a drag handle, Edit and Delete; a Claude's Send now too, other agents none (#6088)", () => {
+  it("gives own rows a drag handle, Edit and Delete, with Send now for Claude and pane Codex (#6088, #21916)", () => {
     const claude = panel({ session: { ...queued, agent: "claude" } });
     expect(claude.match(/data-queue-handle/g)).toHaveLength(2);
     expect(claude.match(/data-send-now/g)).toHaveLength(2);
@@ -527,8 +528,11 @@ describe("QueuePanel (#5327, cindy's pending queue)", () => {
     expect(claude).toContain('aria-label="立即将所有排队消息发送给 Claude，无需等待下一步"');
     expect(claude).toMatch(/title="立即将所有排队消息发送给 Claude，无需等待下一步\nClaude 将立即收到这些消息，无需等待下一步。/);
     const codex = panel({ session: { ...queued, agent: "codex" } });
-    expect(codex).not.toContain("data-send-now");
+    expect(codex.match(/data-send-now/g)).toHaveLength(2);
     expect(codex.match(/data-queue-edit/g)).toHaveLength(2);
+    const opencode = panel({ session: { ...queued, agent: "opencode" } });
+    expect(opencode.match(/data-queue-edit/g)).toHaveLength(2);
+    expect(opencode).not.toContain("data-send-now");
     // a lone message has nothing to move past
     expect(panel({ session: { ...queued, queued: ["只有一条"] } })).not.toContain("data-queue-handle");
     // a session this page can't send to shows them only

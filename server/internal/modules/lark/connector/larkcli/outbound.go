@@ -22,7 +22,10 @@ func validLarkReplyMessageID(id string) bool {
 	return strings.HasPrefix(id, "om_") && len(id) > 3 && adapter.ValidMessageID(id)
 }
 
-var _ connectorwire.OutboundSender = (*Connector)(nil)
+var (
+	_ connectorwire.OutboundSender    = (*Connector)(nil)
+	_ connectorwire.MessageChatReader = (*Connector)(nil)
+)
 
 // PrepareOutbound returns read-only sender options for Lark chats through
 // lark-cli. It never performs writes and honors private/excluded chat
@@ -392,6 +395,81 @@ func (c *Connector) outboundChatExcluded(ctx context.Context, identity, target s
 	c.inboxMu.Lock()
 	defer c.inboxMu.Unlock()
 	return c.replyChatExcludedLocked(target, chat.ChatType, chat.ChatMode)
+}
+
+func (c *Connector) knownReplyMessageChat(replyTo string) (chatID string, excluded bool, ok bool) {
+	c.inboxMu.Lock()
+	defer c.inboxMu.Unlock()
+	var (
+		matchedChat string
+		matched     bool
+	)
+	for thread, thing := range c.inboxThings {
+		if strings.TrimSpace(thing.Last) != replyTo {
+			continue
+		}
+		cid, valid := chatIDFromThread(thread)
+		if !valid || cid == "" {
+			return "", true, true
+		}
+		_, listed := c.inboxExcludeChats[cid]
+		_, managedListed := c.managedInboxExcludeChats[cid]
+		if c.managedInboxVisibilityInvalid || listed || managedListed || c.replyThingExcludedLocked(thing) {
+			return "", true, true
+		}
+		if matched && matchedChat != cid {
+			return "", true, true
+		}
+		matchedChat = cid
+		matched = true
+	}
+	if !matched {
+		return "", false, false
+	}
+	return matchedChat, false, true
+}
+
+// MessageChat resolves the owning chat_id of a Lark message ID ("om_...") under
+// an explicit identity ("bot" or "user"). Unlike PrepareOutbound's manual-card
+// fallback, it is strictly fail-closed: missing scopes without a readable
+// fallback, missing messages, invalid IDs, visibility-excluded chats (including
+// DirectChats exclusions), and lookup errors never succeed.
+func (c *Connector) MessageChat(ctx context.Context, identity, messageID string) (string, bool, error) {
+	if identity != "bot" && identity != "user" {
+		return "", false, adapter.ErrInvalidIdentity
+	}
+	messageID = strings.TrimSpace(messageID)
+	if !validLarkReplyMessageID(messageID) {
+		return "", false, adapter.ErrInvalidMessageID
+	}
+	if c == nil || c.runner == nil {
+		return "", false, &adapter.Error{Kind: adapter.KindNotInstalled}
+	}
+	if knownChat, excluded, ok := c.knownReplyMessageChat(messageID); ok {
+		if excluded || !validChatID(knownChat) {
+			return "", false, nil
+		}
+		return knownChat, true, nil
+	}
+	lookupIdentity := identity
+	chatID, found, err := c.runner.MessageChatIDAs(ctx, identity, messageID)
+	if err != nil {
+		if identity == "bot" && errors.Is(err, adapter.ErrMessageReadScopeMissing) {
+			lookupIdentity = "user"
+			chatID, found, err = c.runner.MessageChatIDAs(ctx, "user", messageID)
+		}
+		if err != nil {
+			return "", false, err
+		}
+	}
+	chatID = strings.TrimSpace(chatID)
+	if !found || !validChatID(chatID) {
+		return "", false, nil
+	}
+	if c.outboundChatExcluded(ctx, lookupIdentity, chatID) {
+		return "", false, nil
+	}
+	return chatID, true, nil
 }
 
 func (c *Connector) knownReplyMessage(replyTo string) (chatID, preview string, ok bool) {

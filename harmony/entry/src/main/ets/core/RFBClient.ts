@@ -315,6 +315,20 @@ export class RFBClient {
     return packets.length === 0 || this.send(new Uint8Array(packets));
   }
 
+  getPointerX(): number { return this.pointerX; }
+  getPointerY(): number { return this.pointerY; }
+
+  sendClientCutText(text: string): boolean {
+    if (!this.inputAllowed()) return false;
+    const bytes = new Uint8Array(Math.min(text.length, MAX_TEXT_BYTES));
+    for (let i = 0; i < bytes.length; i++) {
+      const code = text.charCodeAt(i);
+      bytes[i] = code <= 255 ? code : 63;
+    }
+    const header = new Uint8Array([6, 0, 0, 0, ...RFBAuth.be32(bytes.length)]);
+    return this.send(append(header, bytes));
+  }
+
   private async run(): Promise<void> {
     this.onState('connecting', '', '');
     try {
@@ -357,6 +371,7 @@ export class RFBClient {
     if (!this.send(new Uint8Array([selected]))) throw new RFBIssue('connection_lost');
     if (selected === RFBAuth.securityARD) await this.ard();
     else if (selected === RFBAuth.veNCrypt) await this.veNCrypt();
+    else if (selected === RFBAuth.vncAuth) await this.vncAuth();
     const result: number = await this.reader.u32();
     if (result !== 0) throw new RFBIssue('auth_failed', await this.reason());
     if (!this.send(new Uint8Array([1]))) throw new RFBIssue('connection_lost');
@@ -428,6 +443,21 @@ export class RFBClient {
     const sent: boolean = this.send(payload);
     payload.fill(0);
     if (!sent) throw new RFBIssue('connection_lost');
+  }
+
+  private async vncAuth(): Promise<void> {
+    const challenge: Uint8Array = await this.reader.bytes(16);
+    const credentials: RFBCredentials = await this.askForCredentials();
+    let response: Uint8Array | undefined;
+    try {
+      response = RFBAuth.vncResponse(challenge, credentials.password);
+      if (!this.send(response)) throw new RFBIssue('connection_lost');
+    } finally {
+      credentials.account = '';
+      credentials.password = '';
+      challenge.fill(0);
+      response?.fill(0);
+    }
   }
 
   private async askForCredentials(): Promise<RFBCredentials> {

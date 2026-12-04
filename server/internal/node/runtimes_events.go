@@ -106,6 +106,7 @@ func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage
 			raw := n.echoedRaw(p.SessionID, params, "items") // echo.go
 			raw = n.toolViews.attachRaw(p.SessionID, raw, "items", true)
 			raw = n.ttft.annotateRaw(p.SessionID, raw, "items", true)
+			raw = markTextLangRaw(raw, "items")
 			_ = n.peer.Notify("session.items", raw)
 		}
 	case "session.delta":

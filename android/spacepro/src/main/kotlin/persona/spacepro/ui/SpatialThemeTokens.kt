@@ -89,6 +89,22 @@ object SpatialTokens {
     val SubTitleFontSize = 18.sp
     val TitleFontSize = 22.sp
     val HeroTitleFontSize = 28.sp
+
+    /** Side inset of a window's content below its title bar (the Remote Screen page and its Type bar). */
+    val WindowContentInset = 24.dp
+
+    /**
+     * The voice orb's slot in the 540 x 520 dp volume layout (its focus and tap area), sized so the title,
+     * transcript and buttons below it always fit.
+     */
+    val OrbSlot = 144.dp
+    /**
+     * Width, height and depth of the orb inside [OrbSlot]: the 3D `SpatialView` stage, or the flat gradient sphere
+     * drawn instead when the 3D scene cannot load or the app runs off a PICO device.
+     */
+    val OrbStage = 132.dp
+    /** Widest a pending-photo tile in the composer grows before its words wrap. */
+    val PhotoTileMaxWidth = 560.dp
 }
 
 /**
@@ -292,6 +308,18 @@ object SpatialAccents {
     val TerminalPrompt = Color(0xFF245D50)
     val DangerRed = Color(0xFFA33332)
     val DangerContainer = Color(0xFFFFEEEE)
+
+    /** The user bubble's blue at full strength; the volumetric orb's idle shell. */
+    val UserBlue = Color(0xFF3B82F6)
+
+    /** A lighter amber the orb glows towards while it hears speech. */
+    val HighlightAmber = Color(0xFFFCD34D)
+
+    /** The orb when voice cannot work here (no hub). */
+    val UnavailableGrey = Color(0xFF9CA3AF)
+
+    /** The orb when voice is unavailable for another reason (no speech service, microphone refused). */
+    val UnavailableAmber = Color(0xFFB8A27A)
 }
 
 internal val spatialWindowColors = defaultColorScheme(
@@ -443,6 +471,8 @@ private fun coreOrHubErrorRes(lower: String): Int? = when (lower) {
     "hub_err_server" -> R.string.spacepro_err_hub_server
     "hub_err_protocol" -> R.string.spacepro_err_hub_protocol
     "hub_err_transport" -> R.string.spacepro_err_hub_transport
+    "hub_err_sender_invalid" -> R.string.spacepro_err_sender_invalid
+    "hub_err_edited_text_invalid" -> R.string.spacepro_err_edited_text_invalid
     else -> null
 }
 

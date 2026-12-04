@@ -89,11 +89,15 @@
   "codex_first_placeholder": "给 Codex 的第一条消息",
   "team": "协同",
   "team_needs_you": "协同：有子 Agent 需要你处理",
+  "terminal_waits_you": "终端需要你处理",
   "more_actions": "更多操作",
+  "more_actions_needs_you": "更多操作：另一个会话需要你处理",
   "pinned": "已置顶",
   "loop_mark": "循环",
   "agent_device": "Agent 在 {device} 上运行",
   "agent_device_offline": "Agent 运行于 {device}，该电脑当前离线，重新上线后将继续执行。",
+  "running_on_computer": "运行于 {computer}",
+  "running_on_computer_offline": "运行于 {computer}（离线）",
   "background_running": "后台任务，{count} 个正在运行",
   "rename_title": "重命名",
   "agent_device_label": "{agent}。{where}",
@@ -114,5 +118,11 @@
   "side_sessions_needs_you": "有分支会话需要你处理",
   "open_agent_page": "打开 Agent 会话",
   "ask_on_side": "在分支会话里提问…",
-  "readonly_session_notice": "当前为临时只读查看，登录后可发送消息。"
+  "readonly_session_notice": "当前为临时只读查看，登录后可发送消息。",
+  "items_load_timeout": "历史消息加载超时，聊天记录未丢失。",
+  "items_load_failed": "历史消息加载失败，聊天记录未丢失。",
+  "items_load_unavailable": "无法加载历史消息。",
+  "items_auto_retrying": "稍后将自动重试…",
+  "items_retrying": "重试中…",
+  "screen": "屏幕"
 }
