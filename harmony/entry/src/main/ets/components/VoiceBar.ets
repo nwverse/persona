@@ -183,7 +183,7 @@ export struct VoiceBar {
     return true;
   }
 
-  private currentLine(): VoiceBarLineView {
+  @Computed get barLine(): VoiceBarLineView {
     return computeVoiceBarLine({
       voiceStatus: this.device.voiceStatus,
       voiceActive: this.device.voiceActive,
@@ -192,7 +192,7 @@ export struct VoiceBar {
       speaking: this.device.voiceSpeaking,
       hearing: this.device.voiceHearing,
       askingId: this.device.voiceAskingId,
-      notice: this.device.voiceNotice,
+      notice: this.device.voiceNoticeCode || this.device.voiceNotice,
       agentWorking: this.agentWorking(),
       agentCanInterrupt: this.agentCanInterrupt(),
       agentActivity: Wire.text(this.model.selected.data(), 'activity'),
@@ -203,7 +203,8 @@ export struct VoiceBar {
     });
   }
 
-  private currentStatus(line: VoiceBarLineView): VoiceBarStatusView {
+  @Computed get barStatus(): VoiceBarStatusView {
+    const line = this.barLine;
     const working = line.kind === 'working' || line.kind === 'paused' || line.kind === 'waiting';
     return computeVoiceBarStatus(
       this.device.voiceStatus,
@@ -473,14 +474,14 @@ export struct VoiceBar {
         .id('voicebar.mute')
 
         VoiceOrb({
-          phase: this.currentStatus(this.currentLine()).orbPhase,
-          audioLevel: this.activeAudioLevel(this.currentStatus(this.currentLine())),
+          phase: this.barStatus.orbPhase,
+          audioLevel: this.activeAudioLevel(this.barStatus),
           pulseStep: this.pulseStep,
           onInterrupt: () => this.device.interrupt()
         })
 
         Column({ space: 2 }) {
-          Text(this.formattedStatusText(this.currentStatus(this.currentLine())))
+          Text(this.formattedStatusText(this.barStatus))
             .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('secondary'))
             .maxFontScale(Tokens.typeMaxScale('secondary'))
@@ -563,12 +564,12 @@ export struct VoiceBar {
 
       // Second line: live run/conversation status + voiceRuns action buttons
       Column({ space: Tokens.spaceXs }) {
-        Text(this.formattedLineText(this.currentLine()))
+        Text(this.formattedLineText(this.barLine))
           .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('caption'))
           .maxFontScale(Tokens.typeMaxScale('caption'))
           .fontColor(
-            ['needs_tap', 'asking', 'not_sent', 'offline'].includes(this.currentLine().kind)
+            ['needs_tap', 'asking', 'not_sent', 'offline'].includes(this.barLine.kind)
               ? Colors.ink
               : Colors.secondary
           )
@@ -577,9 +578,21 @@ export struct VoiceBar {
           .width('100%')
           .id('voicebar.line')
 
-        if (this.currentLine().actions.length > 0) {
+        if (this.device.voiceNotice && !['machine_offline', 'text_not_sent'].includes(this.device.voiceNoticeCode)) {
+          Text(this.device.voiceNotice)
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.danger)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+            .id('voicebar.notice')
+        }
+
+        if (this.barLine.actions.length > 0) {
           Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
-            ForEach(this.currentLine().actions, (action: VoiceBarAction) => {
+            ForEach(this.barLine.actions, (action: VoiceBarAction) => {
               Button(
                 action.kind === 'stop_agent'
                   ? tr(action.labelKey).replace('{label}', this.label || tr('persona'))

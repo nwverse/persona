@@ -3,13 +3,23 @@
  * strict `DisallowUnknownFields` serializer, and slide walkthrough controller (`#20703`).
  *
  * Server contract (`schema/wire/weekly-review.schema.json`, `server/internal/modules/weekly-review/`):
- * - `GET /api/v1/weekly-reviews` -> `{ reviews: WeeklyReviewSummary[] }`
- * - `GET /api/v1/weekly-reviews/{id}` -> `WeeklyReview`
- * - `POST /api/v1/weekly-reviews` -> `202` `WeeklyReview` (`state: 'preparing'`)
+ * - `GET /api/v1/weekly-reviews` -> `{ reviews: ReviewSummaryEntry[] }`
+ * - `GET /api/v1/weekly-reviews/{id}` -> `WeeklyReviewEntry`
+ * - `POST /api/v1/weekly-reviews` -> `202` `WeeklyReviewEntry` (`state: 'preparing'`)
  * - `POST /api/v1/weekly-reviews/{id}/meeting` -> strict `{ choice: 'slot'|'document'|'skip'|'call', at? }`
  *   (`DisallowUnknownFields`; 409 `weekly-review.call_on` / `call_quiet` / `meeting_slot_gone`, 503 `call_unavailable`)
  * - `GET / PUT /api/v1/weekly-review/settings`
+ *
+ * Note: Type names are intentionally Harmony-local domain projections (never re-declaring
+ * generated `schema/wire/weekly-review.schema.json` `$defs` identifiers).
  */
+
+function isAsciiText(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) > 0x7f) return false;
+  }
+  return true;
+}
 
 function normalizeReviewSpeech(text: string): string {
   return (text || '').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
@@ -34,8 +44,8 @@ function reviewSpeechMatchesAny(said: string, words: readonly string[]): boolean
   return false;
 }
 
-export type WeeklyReviewState = 'preparing' | 'ready' | 'failed' | 'unknown';
-export type WeeklyReviewPageKind =
+export type ReviewBuildState = 'preparing' | 'ready' | 'failed' | 'unknown';
+export type ReviewSlideKind =
   | 'summary'
   | 'highlights'
   | 'done'
@@ -45,19 +55,19 @@ export type WeeklyReviewPageKind =
   | 'next'
   | 'sources'
   | 'unknown';
-export type WeeklyReviewSourceKey =
+export type ReviewSourceKey =
   | 'todos'
   | 'assistant'
   | 'conversations'
   | 'agents'
   | 'chats'
   | 'knowledge';
-export type WeeklyReviewMeetingState = 'offered' | 'booked' | 'document' | 'skipped' | 'unknown';
-export type WeeklyReviewMeetingCallState = 'ringing' | 'answered' | 'missed' | 'ended' | 'notified' | 'unknown';
-export type WeeklyReviewMeetingChoice = 'slot' | 'document' | 'skip' | 'call';
-export type WeeklyReviewCallMode = 'ring' | 'notify';
+export type ReviewMeetingStatus = 'offered' | 'booked' | 'document' | 'skipped' | 'unknown';
+export type ReviewMeetingCallStatus = 'ringing' | 'answered' | 'missed' | 'ended' | 'notified' | 'unknown';
+export type ReviewMeetingPickChoice = 'slot' | 'document' | 'skip' | 'call';
+export type ReviewCallDeliveryMode = 'ring' | 'notify';
 
-export const WEEKLY_REVIEW_SOURCES: readonly WeeklyReviewSourceKey[] = [
+export const WEEKLY_REVIEW_SOURCES: readonly ReviewSourceKey[] = [
   'todos',
   'assistant',
   'conversations',
@@ -66,54 +76,54 @@ export const WEEKLY_REVIEW_SOURCES: readonly WeeklyReviewSourceKey[] = [
   'knowledge'
 ];
 
-export interface WeeklyReviewItem {
+export interface ReviewSlideItem {
   readonly text: string;
   readonly detail: string;
   readonly project: string;
   readonly at: string;
 }
 
-export interface WeeklyReviewMeasure {
+export interface ReviewSlideMeasure {
   readonly label: string;
   readonly value: number;
   readonly unit: string;
 }
 
-export interface WeeklyReviewDay {
+export interface ReviewRhythmDay {
   readonly date: string;
   readonly hours: number[];
 }
 
-export interface WeeklyReviewSourceUse {
+export interface ReviewSourceUsage {
   readonly source: string;
   readonly used: boolean;
   readonly count: number;
   readonly note: string;
 }
 
-export interface WeeklyReviewPage {
-  readonly kind: WeeklyReviewPageKind;
+export interface ReviewSlidePage {
+  readonly kind: ReviewSlideKind;
   readonly title: string;
   readonly lead: string;
-  readonly items: WeeklyReviewItem[];
+  readonly items: ReviewSlideItem[];
   readonly more: number;
-  readonly measures: WeeklyReviewMeasure[];
-  readonly days: WeeklyReviewDay[];
+  readonly measures: ReviewSlideMeasure[];
+  readonly days: ReviewRhythmDay[];
   readonly script: string;
 }
 
-export interface WeeklyReviewMeeting {
-  readonly state: WeeklyReviewMeetingState;
+export interface ReviewMeetingInfo {
+  readonly state: ReviewMeetingStatus;
   readonly slots: string[];
   readonly at: string;
   readonly todo_id: string;
   readonly minutes: number;
-  readonly call: WeeklyReviewMeetingCallState | '';
+  readonly call: ReviewMeetingCallStatus | '';
 }
 
-export interface WeeklyReviewSummary {
+export interface ReviewSummaryEntry {
   readonly id: string;
-  readonly state: WeeklyReviewState;
+  readonly state: ReviewBuildState;
   readonly from: string;
   readonly to: string;
   readonly version: number;
@@ -121,14 +131,14 @@ export interface WeeklyReviewSummary {
   readonly updated_at: string;
 }
 
-export interface WeeklyReview extends WeeklyReviewSummary {
-  readonly pages: WeeklyReviewPage[];
-  readonly sources: WeeklyReviewSourceUse[];
+export interface WeeklyReviewEntry extends ReviewSummaryEntry {
+  readonly pages: ReviewSlidePage[];
+  readonly sources: ReviewSourceUsage[];
   readonly problem: string;
-  readonly meeting?: WeeklyReviewMeeting;
+  readonly meeting?: ReviewMeetingInfo;
 }
 
-export interface WeeklyReviewSettingsSources {
+export interface ReviewSettingsSources {
   readonly todos: boolean;
   readonly assistant: boolean;
   readonly conversations: boolean;
@@ -137,40 +147,41 @@ export interface WeeklyReviewSettingsSources {
   readonly knowledge: boolean;
 }
 
-export interface WeeklyReviewSettings {
+export interface ReviewSettingsState {
   readonly enabled: boolean;
   readonly weekday: number;
   readonly time: string;
-  readonly sources: WeeklyReviewSettingsSources;
-  readonly call: WeeklyReviewCallMode;
+  readonly sources: ReviewSettingsSources;
+  readonly call: ReviewCallDeliveryMode;
 }
 
-export type WeeklyReviewCallCommandKind = 'next' | 'back' | 'again' | 'stop' | 'question';
+export type ReviewCallCommandKind = 'next' | 'back' | 'again' | 'stop' | 'question';
 
-export interface WeeklyReviewCallCommand {
-  readonly kind: WeeklyReviewCallCommandKind;
+export interface ReviewCallCommand {
+  readonly kind: ReviewCallCommandKind;
   readonly question: string;
 }
 
+// Speech-recognition command vocabularies (EN/ZH/JA), not user-facing display strings.
 export const WEEKLY_REVIEW_NEXT_WORDS: readonly string[] = [
-  '下一页', '下一个', '继续', '跳过', '往下',
-  'next', 'skip', 'go on', 'continue', 'move on',
-  '次', 'スキップ', '続けて'
+  '下一页', '下一个', '继续', '跳过', '往下', // i18n-ignore
+  'next', 'skip', 'go on', 'continue', 'move on', // i18n-ignore
+  '次', 'スキップ', '続けて' // i18n-ignore
 ];
 export const WEEKLY_REVIEW_BACK_WORDS: readonly string[] = [
-  '上一页', '前一页', '返回', '回去',
-  'back', 'previous', 'go back',
-  '前のページ', '戻って', '戻る'
+  '上一页', '前一页', '返回', '回去', // i18n-ignore
+  'back', 'previous', 'go back', // i18n-ignore
+  '前のページ', '戻って', '戻る' // i18n-ignore
 ];
 export const WEEKLY_REVIEW_AGAIN_WORDS: readonly string[] = [
-  '再讲一遍', '再说一遍', '重复', '没听清',
-  'again', 'repeat', 'say that again',
-  'もう一度', '繰り返して'
+  '再讲一遍', '再说一遍', '重复', '没听清', // i18n-ignore
+  'again', 'repeat', 'say that again', // i18n-ignore
+  'もう一度', '繰り返して' // i18n-ignore
 ];
 export const WEEKLY_REVIEW_STOP_WORDS: readonly string[] = [
-  '先到这', '就到这', '到这里', '结束', '挂断', '挂了', '不用了',
-  'stop', "that's enough", 'hang up', 'bye', "that's all",
-  'ここまで', '終わり', '切って', '以上'
+  '先到这', '就到这', '到这里', '结束', '挂断', '挂了', '不用了', // i18n-ignore
+  'stop', "that's enough", 'hang up', 'bye', "that's all", // i18n-ignore
+  'ここまで', '終わり', '切って', '以上' // i18n-ignore
 ];
 
 const VALID_STATES: readonly string[] = ['preparing', 'ready', 'failed'];
@@ -189,24 +200,24 @@ function int(raw: Record<string, Object>, key: string, fallback: number = 0): nu
   return typeof v === 'number' && Number.isFinite(v as number) ? Math.floor(v as number) : fallback;
 }
 
-function parseState(raw: string): WeeklyReviewState {
-  return VALID_STATES.includes(raw) ? (raw as WeeklyReviewState) : 'unknown';
+function parseState(raw: string): ReviewBuildState {
+  return VALID_STATES.includes(raw) ? (raw as ReviewBuildState) : 'unknown';
 }
 
-function parsePageKind(raw: string): WeeklyReviewPageKind {
-  return VALID_PAGE_KINDS.includes(raw) ? (raw as WeeklyReviewPageKind) : 'unknown';
+function parsePageKind(raw: string): ReviewSlideKind {
+  return VALID_PAGE_KINDS.includes(raw) ? (raw as ReviewSlideKind) : 'unknown';
 }
 
-function parseMeetingState(raw: string): WeeklyReviewMeetingState {
-  return VALID_MEETING_STATES.includes(raw) ? (raw as WeeklyReviewMeetingState) : 'unknown';
+function parseMeetingState(raw: string): ReviewMeetingStatus {
+  return VALID_MEETING_STATES.includes(raw) ? (raw as ReviewMeetingStatus) : 'unknown';
 }
 
-function parseMeetingCall(raw: string): WeeklyReviewMeetingCallState | '' {
+function parseMeetingCall(raw: string): ReviewMeetingCallStatus | '' {
   if (!raw) return '';
-  return VALID_MEETING_CALLS.includes(raw) ? (raw as WeeklyReviewMeetingCallState) : 'unknown';
+  return VALID_MEETING_CALLS.includes(raw) ? (raw as ReviewMeetingCallStatus) : 'unknown';
 }
 
-export function parseWeeklyReviewSummary(raw: Record<string, Object>): WeeklyReviewSummary | undefined {
+export function parseWeeklyReviewSummary(raw: Record<string, Object>): ReviewSummaryEntry | undefined {
   const id = str(raw, 'id').trim();
   if (!id) return undefined;
   return {
@@ -220,10 +231,10 @@ export function parseWeeklyReviewSummary(raw: Record<string, Object>): WeeklyRev
   };
 }
 
-export function parseWeeklyReviewList(raw: Record<string, Object>): WeeklyReviewSummary[] {
+export function parseWeeklyReviewList(raw: Record<string, Object>): ReviewSummaryEntry[] {
   const arr = raw['reviews'];
   if (!Array.isArray(arr)) return [];
-  const out: WeeklyReviewSummary[] = [];
+  const out: ReviewSummaryEntry[] = [];
   for (const item of arr as Object[]) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const summary = parseWeeklyReviewSummary(item as Record<string, Object>);
@@ -232,8 +243,8 @@ export function parseWeeklyReviewList(raw: Record<string, Object>): WeeklyReview
   return out;
 }
 
-function parsePage(raw: Record<string, Object>): WeeklyReviewPage {
-  const items: WeeklyReviewItem[] = [];
+function parsePage(raw: Record<string, Object>): ReviewSlidePage {
+  const items: ReviewSlideItem[] = [];
   const rawItems = raw['items'];
   if (Array.isArray(rawItems)) {
     for (const entry of rawItems as Object[]) {
@@ -249,7 +260,7 @@ function parsePage(raw: Record<string, Object>): WeeklyReviewPage {
       });
     }
   }
-  const measures: WeeklyReviewMeasure[] = [];
+  const measures: ReviewSlideMeasure[] = [];
   const rawMeasures = raw['measures'];
   if (Array.isArray(rawMeasures)) {
     for (const entry of rawMeasures as Object[]) {
@@ -264,7 +275,7 @@ function parsePage(raw: Record<string, Object>): WeeklyReviewPage {
       });
     }
   }
-  const days: WeeklyReviewDay[] = [];
+  const days: ReviewRhythmDay[] = [];
   const rawDays = raw['days'];
   if (Array.isArray(rawDays)) {
     for (const entry of rawDays as Object[]) {
@@ -293,7 +304,7 @@ function parsePage(raw: Record<string, Object>): WeeklyReviewPage {
   };
 }
 
-function parseMeeting(raw: Record<string, Object>): WeeklyReviewMeeting {
+function parseMeeting(raw: Record<string, Object>): ReviewMeetingInfo {
   const slots: string[] = [];
   const rawSlots = raw['slots'];
   if (Array.isArray(rawSlots)) {
@@ -306,15 +317,15 @@ function parseMeeting(raw: Record<string, Object>): WeeklyReviewMeeting {
     slots: slots,
     at: str(raw, 'at').trim(),
     todo_id: str(raw, 'todo_id').trim(),
-    minutes: Math.max(1, int(raw, 'minutes', 15)),
+    minutes: Math.max(1, int(raw, 'minutes', 30)),
     call: parseMeetingCall(str(raw, 'call'))
   };
 }
 
-export function parseWeeklyReview(raw: Record<string, Object>): WeeklyReview | undefined {
+export function parseWeeklyReview(raw: Record<string, Object>): WeeklyReviewEntry | undefined {
   const summary = parseWeeklyReviewSummary(raw);
   if (!summary) return undefined;
-  const pages: WeeklyReviewPage[] = [];
+  const pages: ReviewSlidePage[] = [];
   const rawPages = raw['pages'];
   if (Array.isArray(rawPages)) {
     for (const entry of rawPages as Object[]) {
@@ -322,7 +333,7 @@ export function parseWeeklyReview(raw: Record<string, Object>): WeeklyReview | u
       pages.push(parsePage(entry as Record<string, Object>));
     }
   }
-  const sources: WeeklyReviewSourceUse[] = [];
+  const sources: ReviewSourceUsage[] = [];
   const rawSources = raw['sources'];
   if (Array.isArray(rawSources)) {
     for (const entry of rawSources as Object[]) {
@@ -336,7 +347,7 @@ export function parseWeeklyReview(raw: Record<string, Object>): WeeklyReview | u
       });
     }
   }
-  let meeting: WeeklyReviewMeeting | undefined = undefined;
+  let meeting: ReviewMeetingInfo | undefined = undefined;
   const rawMeeting = raw['meeting'];
   if (rawMeeting && typeof rawMeeting === 'object' && !Array.isArray(rawMeeting)) {
     meeting = parseMeeting(rawMeeting as Record<string, Object>);
@@ -356,18 +367,18 @@ export function parseWeeklyReview(raw: Record<string, Object>): WeeklyReview | u
   };
 }
 
-export function parseWeeklyReviewSettings(raw: Record<string, Object>): WeeklyReviewSettings {
-  const weekdayRaw = int(raw, 'weekday', 7);
-  const weekday = weekdayRaw >= 1 && weekdayRaw <= 7 ? weekdayRaw : 7;
+export function parseWeeklyReviewSettings(raw: Record<string, Object>): ReviewSettingsState {
+  const weekdayRaw = int(raw, 'weekday', 5);
+  const weekday = weekdayRaw >= 1 && weekdayRaw <= 7 ? weekdayRaw : 5;
   const timeRaw = str(raw, 'time').trim();
-  const time = CLOCK_HHMM_RE.test(timeRaw) ? timeRaw : '20:00';
+  const time = CLOCK_HHMM_RE.test(timeRaw) ? timeRaw : '17:00';
   const rawSources = raw['sources'];
   const srcObj: Record<string, Object> =
     rawSources && typeof rawSources === 'object' && !Array.isArray(rawSources)
       ? (rawSources as Record<string, Object>)
       : {};
   const callRaw = str(raw, 'call').trim();
-  const callMode: WeeklyReviewCallMode = callRaw === 'notify' ? 'notify' : 'ring';
+  const callMode: ReviewCallDeliveryMode = callRaw === 'notify' ? 'notify' : 'ring';
   return {
     enabled: raw['enabled'] === true,
     weekday: weekday,
@@ -384,9 +395,9 @@ export function parseWeeklyReviewSettings(raw: Record<string, Object>): WeeklyRe
   };
 }
 
-export function serializeWeeklyReviewSettings(settings: WeeklyReviewSettings): Record<string, Object> {
-  const weekday = settings.weekday >= 1 && settings.weekday <= 7 ? Math.floor(settings.weekday) : 7;
-  const time = CLOCK_HHMM_RE.test(settings.time) ? settings.time : '20:00';
+export function serializeWeeklyReviewSettings(settings: ReviewSettingsState): Record<string, Object> {
+  const weekday = settings.weekday >= 1 && settings.weekday <= 7 ? Math.floor(settings.weekday) : 5;
+  const time = CLOCK_HHMM_RE.test(settings.time) ? settings.time : '17:00';
   const sources: Record<string, Object> = {};
   sources['todos'] = settings.sources.todos;
   sources['assistant'] = settings.sources.assistant;
@@ -408,7 +419,7 @@ export function serializeWeeklyReviewSettings(settings: WeeklyReviewSettings): R
  * matching server `DisallowUnknownFields`: ONLY `choice` (and `at` when `choice === 'slot'`).
  */
 export function serializeWeeklyReviewMeetingPick(
-  choice: WeeklyReviewMeetingChoice,
+  choice: ReviewMeetingPickChoice,
   at?: string
 ): Record<string, Object> {
   const out: Record<string, Object> = {};
@@ -440,13 +451,6 @@ export function classifyWeeklyReviewMeetingError(status: number, codeOrMessage: 
   return 'failed';
 }
 
-function isAsciiText(text: string): boolean {
-  for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) > 0x7f) return false;
-  }
-  return true;
-}
-
 /** Few enough words to be a slide command: <=4 ASCII words or <=8 non-ASCII characters. */
 export function isShortReviewCommand(text: string): boolean {
   const trimmed = (text || '').trim();
@@ -463,7 +467,7 @@ export function isShortReviewCommand(text: string): boolean {
  * `next` | `back` | `again` | `stop` | `question`.
  * Longer phrases that happen to include a command word ("what's first up next week?") are questions.
  */
-export function classifyWeeklyReviewCommand(said: string): WeeklyReviewCallCommand {
+export function classifyWeeklyReviewCommand(said: string): ReviewCallCommand {
   const text = (said || '').trim();
   if (!text) return { kind: 'question', question: '' };
   if (!isShortReviewCommand(text)) return { kind: 'question', question: text };
@@ -475,7 +479,7 @@ export function classifyWeeklyReviewCommand(said: string): WeeklyReviewCallComma
 }
 
 /** Returns what Persona speaks for a review slide: its `script`, else `title` + `lead`. */
-export function weeklyReviewPageScript(page: WeeklyReviewPage): string {
+export function weeklyReviewPageScript(page: ReviewSlidePage): string {
   if (page.script.trim().length > 0) return page.script.trim();
   const parts: string[] = [];
   if (page.title.trim()) parts.push(page.title.trim());

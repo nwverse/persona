@@ -5,6 +5,8 @@ import { isPairingLink } from '../core/WireCompatibility';
 import { encodeContinuationState } from '../core/ContinuationState';
 import { parseXiaoYiWant } from '../core/XiaoYiRoutes';
 import { deviceFeatures } from '../models/DeviceFeatures';
+import { urgentCallCenter } from '../models/UrgentCallCenter';
+import { nativeVoipCall } from '../platform/NativeVoipCall';
 import { XiaoYiRuntimeContext } from '../xiaoyi/XiaoYiRuntimeContext';
 import { IntentSuggestionsService } from '../xiaoyi/IntentSuggestionsService';
 import { ShareReceiver } from '../xiaoyi/ShareReceiver';
@@ -188,5 +190,5 @@ export default class EntryAbility extends UIAbility {
     }).catch(() => { if (this.visible && epoch === this.lifecycle) client.error = 'failed'; });
     deviceFeatures.foreground().catch(() => {});
   }
-  onDestroy(): void { this.destroyed = true; this.shareGeneration++; try { this.callee.off('refreshWidget'); } catch (_) {} IntentSuggestionsService.resetSchedule(); phoneTextSize.detach(); nativeHandPreference.detach(); nativeHarmonyShare.unregisterAll(); nativeReadAloud.shutdown().catch(() => {}); nativeEnvironment.foreground = false; nativeLiveView.stopNow().catch(() => {}); NativeDictation.cancelActive(); nativeEnvironment.unbindWindow(); this.visible = false; this.lifecycle++; this.pendingNotification = undefined; this.pendingXiaoYiRoute = ''; deviceLook.bind(undefined).catch(() => {}); KnowledgeRecording.backgroundAll().catch(() => {}); deviceFeatures.background().catch(() => {}); client.shutdown().catch(() => {}); }
+  onDestroy(): void { this.destroyed = true; this.shareGeneration++; try { this.callee.off('refreshWidget'); } catch (_) {} IntentSuggestionsService.resetSchedule(); phoneTextSize.detach(); nativeHandPreference.detach(); nativeHarmonyShare.unregisterAll(); nativeReadAloud.shutdown().catch(() => {}); urgentCallCenter.hangUp().catch(() => {}); nativeVoipCall.cleanup().catch(() => {}); nativeEnvironment.foreground = false; nativeLiveView.stopNow().catch(() => {}); NativeDictation.cancelActive(); nativeEnvironment.unbindWindow(); this.visible = false; this.lifecycle++; this.pendingNotification = undefined; this.pendingXiaoYiRoute = ''; deviceLook.bind(undefined).catch(() => {}); KnowledgeRecording.backgroundAll().catch(() => {}); deviceFeatures.background().catch(() => {}); client.shutdown().catch(() => {}); }
 }

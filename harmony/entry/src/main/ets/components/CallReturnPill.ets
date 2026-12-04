@@ -101,7 +101,7 @@ export struct CallReturnPill {
           .width(36)
           .height(36)
           .padding(0)
-          .responseRegion(ButtonStyles.touchRegion(Tokens.touch))
+          .responseRegion(ButtonStyles.touchRegion(36))
           .accessibilityText(tr('voice_end'))
           .onClick(() => {
             Haptics.warning();
@@ -177,7 +177,7 @@ export struct CallReturnPill {
           .width(36)
           .height(36)
           .padding(0)
-          .responseRegion(ButtonStyles.touchRegion(Tokens.touch))
+          .responseRegion(ButtonStyles.touchRegion(36))
           .accessibilityText(tr(this.device.voiceMuted ? 'voice_unmute' : 'voice_mute'))
           .onClick(() => {
             Haptics.tap();
@@ -195,7 +195,7 @@ export struct CallReturnPill {
           .width(36)
           .height(36)
           .padding(0)
-          .responseRegion(ButtonStyles.touchRegion(Tokens.touch))
+          .responseRegion(ButtonStyles.touchRegion(36))
           .accessibilityText(tr('voice_end'))
           .onClick(() => {
             Haptics.warning();

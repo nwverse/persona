@@ -5,14 +5,14 @@ import {
   weeklyReviewPageScript
 } from '../core/WeeklyReview';
 import type {
-  WeeklyReview,
-  WeeklyReviewDay,
-  WeeklyReviewItem,
-  WeeklyReviewMeasure,
-  WeeklyReviewPage,
-  WeeklyReviewSettings,
-  WeeklyReviewSourceKey,
-  WeeklyReviewSummary
+  ReviewRhythmDay,
+  ReviewSettingsState,
+  ReviewSlideItem,
+  ReviewSlideMeasure,
+  ReviewSlidePage,
+  ReviewSourceKey,
+  ReviewSummaryEntry,
+  WeeklyReviewEntry
 } from '../core/WeeklyReview';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
@@ -41,19 +41,29 @@ export struct WeeklyReviewCallSheet {
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private activeTab: 'walkthrough' | 'history' | 'settings' = 'walkthrough';
   @Local private commandDraft: string = '';
-  @Local private timeDraft: string = '20:00';
+  @Local private timeDraft: string = '17:00';
 
   private swiperController: SwiperController = new SwiperController();
 
-  aboutToAppear(): void {
+  private loadForInputs(): void {
     const host = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
     this.store.bind(this.model, host);
     this.store.loadAll(this.model, this.initialReviewId).then(() => {
       if (this.store.settings) this.timeDraft = this.store.settings.time;
       if (this.autoWalk && this.store.selected && this.store.selected.pages.length > 0) {
+        this.activeTab = 'walkthrough';
         this.store.startWalkthrough(this.model, this.store.selected, this.initialCallId);
       }
     }).catch(() => {});
+  }
+
+  aboutToAppear(): void {
+    this.loadForInputs();
+  }
+
+  @Monitor('initialReviewId', 'initialCallId', 'autoWalk')
+  onLaunchInputsChanged(): void {
+    this.loadForInputs();
   }
 
   aboutToDisappear(): void {
@@ -69,7 +79,7 @@ export struct WeeklyReviewCallSheet {
     } catch (_) {}
   }
 
-  private maxMeasureValue(measures: WeeklyReviewMeasure[]): number {
+  private maxMeasureValue(measures: ReviewSlideMeasure[]): number {
     let top = 1;
     for (const m of measures) {
       if (m.value > top) top = m.value;
@@ -77,7 +87,7 @@ export struct WeeklyReviewCallSheet {
     return top;
   }
 
-  private dayTotal(day: WeeklyReviewDay): number {
+  private dayTotal(day: ReviewRhythmDay): number {
     let sum = 0;
     for (const h of day.hours) sum += h;
     return sum;
@@ -97,7 +107,7 @@ export struct WeeklyReviewCallSheet {
     return tr('weekly_review_day_' + String(day));
   }
 
-  private sourceEnabled(settings: WeeklyReviewSettings, key: WeeklyReviewSourceKey): boolean {
+  private sourceEnabled(settings: ReviewSettingsState, key: ReviewSourceKey): boolean {
     if (key === 'todos') return settings.sources.todos;
     if (key === 'assistant') return settings.sources.assistant;
     if (key === 'conversations') return settings.sources.conversations;
@@ -106,15 +116,24 @@ export struct WeeklyReviewCallSheet {
     return settings.sources.knowledge;
   }
 
-  private updateSettings(patch: (cur: WeeklyReviewSettings) => WeeklyReviewSettings): void {
+  private updateSettings(patch: (cur: ReviewSettingsState) => ReviewSettingsState): void {
     const cur = this.store.settings;
     if (!cur) return;
     const next = patch(cur);
     this.store.saveSettings(this.model, next).catch(() => {});
   }
 
-  private toggleSource(key: WeeklyReviewSourceKey, value: boolean): void {
-    this.updateSettings((cur: WeeklyReviewSettings): WeeklyReviewSettings => ({
+  private commitTimeDraft(): void {
+    const trimmed = this.timeDraft.trim();
+    if (/^([01]\d|2[0-3]):[0-5]\d$/.test(trimmed) && this.store.settings && trimmed !== this.store.settings.time) {
+      this.updateSettings((cur: ReviewSettingsState): ReviewSettingsState => ({
+        enabled: cur.enabled, weekday: cur.weekday, time: trimmed, sources: cur.sources, call: cur.call
+      }));
+    }
+  }
+
+  private toggleSource(key: ReviewSourceKey, value: boolean): void {
+    this.updateSettings((cur: ReviewSettingsState): ReviewSettingsState => ({
       enabled: cur.enabled,
       weekday: cur.weekday,
       time: cur.time,
@@ -138,7 +157,7 @@ export struct WeeklyReviewCallSheet {
     this.store.handleVoiceCommand(this.model, text).catch(() => {});
   }
 
-  @Builder slideCard(page: WeeklyReviewPage, index: number, total: number) {
+  @Builder slideCard(page: ReviewSlidePage, index: number, total: number) {
     Scroll() {
       Column({ space: Tokens.spaceM }) {
         Row({ space: Tokens.spaceS }) {
@@ -175,7 +194,7 @@ export struct WeeklyReviewCallSheet {
 
         if (page.measures.length > 0) {
           Column({ space: Tokens.spaceS }) {
-            ForEach(page.measures, (m: WeeklyReviewMeasure) => {
+            ForEach(page.measures, (m: ReviewSlideMeasure) => {
               Column({ space: 4 }) {
                 Row({ space: Tokens.spaceS }) {
                   Text(m.label)
@@ -200,14 +219,14 @@ export struct WeeklyReviewCallSheet {
                   .height(6)
               }
               .width('100%')
-            }, (m: WeeklyReviewMeasure) => m.label + ':' + String(m.value) + ':' + m.unit)
+            }, (m: ReviewSlideMeasure) => m.label + ':' + String(m.value) + ':' + m.unit)
           }
           .width('100%')
         }
 
         if (page.items.length > 0) {
           Column({ space: Tokens.spaceS }) {
-            ForEach(page.items, (item: WeeklyReviewItem, idx: number) => {
+            ForEach(page.items, (item: ReviewSlideItem, idx: number) => {
               Column({ space: 2 }) {
                 Text(item.text)
                   .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
@@ -236,14 +255,14 @@ export struct WeeklyReviewCallSheet {
               .padding(Tokens.inset)
               .backgroundColor(Colors.control)
               .borderRadius(Tokens.radiusControl)
-            }, (item: WeeklyReviewItem, idx: number) => String(idx) + ':' + item.text)
+            }, (item: ReviewSlideItem, idx: number) => String(idx) + ':' + item.text)
           }
           .width('100%')
         }
 
         if (page.days.length > 0) {
           Column({ space: Tokens.spaceXs }) {
-            ForEach(page.days, (day: WeeklyReviewDay) => {
+            ForEach(page.days, (day: ReviewRhythmDay) => {
               Row({ space: Tokens.spaceS }) {
                 Text(day.date)
                   .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -268,7 +287,7 @@ export struct WeeklyReviewCallSheet {
               }
               .width('100%')
               .alignItems(VerticalAlign.Center)
-            }, (day: WeeklyReviewDay) => day.date)
+            }, (day: ReviewRhythmDay) => day.date)
           }
           .width('100%')
         }
@@ -295,7 +314,7 @@ export struct WeeklyReviewCallSheet {
     .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusCard })
   }
 
-  @Builder meetingBar(review: WeeklyReview) {
+  @Builder meetingBar(review: WeeklyReviewEntry) {
     if (review.meeting) {
       Column({ space: Tokens.spaceS }) {
         Row({ space: Tokens.spaceS }) {
@@ -470,9 +489,11 @@ export struct WeeklyReviewCallSheet {
         .padding(Tokens.page)
       } else {
         Swiper(this.swiperController) {
-          ForEach(this.store.selected.pages, (page: WeeklyReviewPage, idx: number) => {
+          ForEach(this.store.selected.pages, (page: ReviewSlidePage, idx: number) => {
             this.slideCard(page, idx, this.store.selected ? this.store.selected.pages.length : 1)
-          }, (page: WeeklyReviewPage, idx: number) => page.kind + ':' + String(idx) + ':' + page.title)
+          }, (page: ReviewSlidePage, idx: number) =>
+            (this.store.selected ? this.store.selected.id + ':' + String(this.store.selected.version) + ':' : '') +
+            page.kind + ':' + String(idx) + ':' + page.title)
         }
         .index(this.store.slideIndex)
         .loop(false)
@@ -569,6 +590,22 @@ export struct WeeklyReviewCallSheet {
         }
         .width('100%')
 
+        // Live voice-command preview banner (separate from commandDraft so partials never clobber typed text)
+        if (this.store.voiceListening && this.store.voicePreview) {
+          Text(this.store.voicePreview)
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.link)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+            .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+            .backgroundColor(Colors.selection)
+            .borderRadius(Tokens.radiusControl)
+            .id('weekly.review.voice.preview')
+        }
+
         // Voice command / Open-question input bar
         Row({ space: Tokens.spaceXs }) {
           Button({ type: ButtonType.Circle }) {
@@ -590,7 +627,7 @@ export struct WeeklyReviewCallSheet {
           .id('weekly.review.mic')
 
           TextInput({
-            text: this.store.voiceListening && this.store.voicePreview ? this.store.voicePreview : this.commandDraft,
+            text: this.commandDraft,
             placeholder: tr('weekly_review_command_placeholder')
           })
             .layoutWeight(1)
@@ -639,7 +676,7 @@ export struct WeeklyReviewCallSheet {
         .id('weekly.review.history.prepare')
 
       List({ space: Tokens.spaceXs }) {
-        ForEach(this.store.reviews, (rev: WeeklyReviewSummary) => {
+        ForEach(this.store.reviews, (rev: ReviewSummaryEntry) => {
           ListItem() {
             Button({ type: ButtonType.Normal }) {
               Row({ space: Tokens.gap }) {
@@ -683,7 +720,7 @@ export struct WeeklyReviewCallSheet {
             })
             .id('weekly.review.row.' + rev.id)
           }
-        }, (rev: WeeklyReviewSummary) => rev.id + ':' + rev.state + ':' + String(rev.version))
+        }, (rev: ReviewSummaryEntry) => rev.id + ':' + rev.state + ':' + String(rev.version))
       }
       .width('100%')
       .layoutWeight(1)
@@ -716,7 +753,7 @@ export struct WeeklyReviewCallSheet {
             Toggle({ type: ToggleType.Switch, isOn: this.store.settings.enabled })
               .selectedColor(Colors.action)
               .onChange((on: boolean) => {
-                this.updateSettings((cur: WeeklyReviewSettings): WeeklyReviewSettings => ({
+                this.updateSettings((cur: ReviewSettingsState): ReviewSettingsState => ({
                   enabled: on, weekday: cur.weekday, time: cur.time, sources: cur.sources, call: cur.call
                 }));
               })
@@ -747,7 +784,7 @@ export struct WeeklyReviewCallSheet {
                   .fontColor(this.store.settings?.weekday === day ? Colors.onAction : Colors.ink)
                   .onClick(() => {
                     Haptics.selection();
-                    this.updateSettings((cur: WeeklyReviewSettings): WeeklyReviewSettings => ({
+                    this.updateSettings((cur: ReviewSettingsState): ReviewSettingsState => ({
                       enabled: cur.enabled, weekday: day, time: cur.time, sources: cur.sources, call: cur.call
                     }));
                   })
@@ -763,25 +800,37 @@ export struct WeeklyReviewCallSheet {
                 .maxFontScale(Tokens.typeMaxScale('secondary'))
                 .fontColor(Colors.ink)
                 .layoutWeight(1)
-              TextInput({ text: this.timeDraft, placeholder: '20:00' })
+              TextInput({ text: this.timeDraft, placeholder: '17:00' })
                 .width(100)
                 .constraintSize({ minHeight: Tokens.touch })
                 .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('bodyUi'))
                 .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .fontColor(Colors.ink)
+                .placeholderColor(Colors.tertiary)
                 .fontFeature(Tokens.tabularNumerals)
                 .backgroundColor(Colors.control)
                 .borderRadius(Tokens.radiusControl)
                 .onChange((val: string) => { this.timeDraft = val; })
-                .onSubmit(() => {
-                  const trimmed = this.timeDraft.trim();
-                  if (/^([01]\d|2[0-3]):[0-5]\d$/.test(trimmed)) {
-                    this.updateSettings((cur: WeeklyReviewSettings): WeeklyReviewSettings => ({
-                      enabled: cur.enabled, weekday: cur.weekday, time: trimmed, sources: cur.sources, call: cur.call
-                    }));
-                  }
-                })
+                .onBlur(() => this.commitTimeDraft())
+                .onSubmit(() => this.commitTimeDraft())
                 .id('weekly.review.settings.time')
+              if (/^([01]\d|2[0-3]):[0-5]\d$/.test(this.timeDraft.trim()) && this.timeDraft.trim() !== this.store.settings.time) {
+                Button(tr('save'), { type: ButtonType.Capsule })
+                  .constraintSize({ minHeight: 36 })
+                  .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+                  .responseRegion(ButtonStyles.barTouchRegion(36))
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .backgroundColor(Colors.action)
+                  .fontColor(Colors.onAction)
+                  .onClick(() => {
+                    Haptics.tap();
+                    this.commitTimeDraft();
+                  })
+                  .id('weekly.review.settings.time.save')
+              }
             }
             .width('100%')
           }
@@ -809,7 +858,7 @@ export struct WeeklyReviewCallSheet {
                 .fontColor(this.store.settings.call === 'ring' ? Colors.onAction : Colors.ink)
                 .onClick(() => {
                   Haptics.selection();
-                  this.updateSettings((cur: WeeklyReviewSettings): WeeklyReviewSettings => ({
+                  this.updateSettings((cur: ReviewSettingsState): ReviewSettingsState => ({
                     enabled: cur.enabled, weekday: cur.weekday, time: cur.time, sources: cur.sources, call: 'ring'
                   }));
                 })
@@ -824,7 +873,7 @@ export struct WeeklyReviewCallSheet {
                 .fontColor(this.store.settings.call === 'notify' ? Colors.onAction : Colors.ink)
                 .onClick(() => {
                   Haptics.selection();
-                  this.updateSettings((cur: WeeklyReviewSettings): WeeklyReviewSettings => ({
+                  this.updateSettings((cur: ReviewSettingsState): ReviewSettingsState => ({
                     enabled: cur.enabled, weekday: cur.weekday, time: cur.time, sources: cur.sources, call: 'notify'
                   }));
                 })
@@ -845,7 +894,7 @@ export struct WeeklyReviewCallSheet {
               .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontColor(Colors.secondary)
               .width('100%')
-            ForEach(WEEKLY_REVIEW_SOURCES.slice(), (src: WeeklyReviewSourceKey) => {
+            ForEach(WEEKLY_REVIEW_SOURCES.slice(), (src: ReviewSourceKey) => {
               Row({ space: Tokens.gap }) {
                 Text(tr('weekly_review_source_' + src))
                   .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
@@ -861,7 +910,7 @@ export struct WeeklyReviewCallSheet {
               .width('100%')
               .constraintSize({ minHeight: Tokens.touch })
               .alignItems(VerticalAlign.Center)
-            }, (src: WeeklyReviewSourceKey) => src + ':' + (this.store.settings && this.sourceEnabled(this.store.settings, src) ? '1' : '0'))
+            }, (src: ReviewSourceKey) => src + ':' + (this.store.settings && this.sourceEnabled(this.store.settings, src) ? '1' : '0'))
           }
           .width('100%')
           .padding(Tokens.inset)

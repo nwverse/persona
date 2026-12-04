@@ -19,6 +19,23 @@ export struct UrgentCallScreen {
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private typedInput: string = '';
 
+  private topSafeInsetVp(): number {
+    if (this.env.safeTopPx > 0) {
+      try { return Math.max(Tokens.page, this.getUIContext().px2vp(this.env.safeTopPx) + Tokens.spaceS); } catch (_) {}
+    }
+    return Tokens.page;
+  }
+
+  private bottomSafeInsetVp(): number {
+    if (this.env.safeBottomPx > 0 && this.env.windowHeightPx > 0) {
+      try {
+        const inset = Math.max(0, this.getUIContext().px2vp(this.env.windowHeightPx - this.env.safeBottomPx));
+        return Math.max(Tokens.page, inset + Tokens.spaceS);
+      } catch (_) {}
+    }
+    return Tokens.page;
+  }
+
   private phaseLabel(): string {
     if (this.urgent.held) return tr('voicebar_status_on_hold');
     if (this.urgent.phase === 'ringing') return tr('urgent_call_state_ringing');
@@ -152,7 +169,6 @@ export struct UrgentCallScreen {
     }
     .width('100%')
     .height('100%')
-    .padding(Tokens.page)
   }
 
   @Builder activeCallBody() {
@@ -374,6 +390,22 @@ export struct UrgentCallScreen {
       .layoutWeight(1)
       .width('100%')
 
+      // Live speech preview banner (kept separate from typedInput so ASR partials never leak into typed draft)
+      if (this.urgent.listeningSpeech && this.urgent.speechPreview) {
+        Text(this.urgent.speechPreview)
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.link)
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+          .backgroundColor(Colors.selection)
+          .borderRadius(Tokens.radiusControl)
+          .id('urgent.call.speech.preview')
+      }
+
       // Speech / Typed Reply Bar
       Row({ space: Tokens.spaceXs }) {
         Button({ type: ButtonType.Circle }) {
@@ -396,7 +428,7 @@ export struct UrgentCallScreen {
         .id('urgent.call.speak')
 
         TextInput({
-          text: this.urgent.listeningSpeech && this.urgent.speechPreview ? this.urgent.speechPreview : this.typedInput,
+          text: this.typedInput,
           placeholder: tr(this.urgent.pendingDecision ? 'urgent_call_confirm_input_placeholder' : 'urgent_call_reply_placeholder')
         })
           .layoutWeight(1)
@@ -512,7 +544,6 @@ export struct UrgentCallScreen {
     }
     .width('100%')
     .height('100%')
-    .padding(Tokens.page)
   }
 
   build() {
@@ -526,6 +557,7 @@ export struct UrgentCallScreen {
       }
       .width('100%')
       .height('100%')
+      .padding({ left: Tokens.page, right: Tokens.page, top: this.topSafeInsetVp(), bottom: this.bottomSafeInsetVp() })
       .backgroundColor(Colors.canvas)
       .zIndex(90)
       .id('urgent.call.screen')

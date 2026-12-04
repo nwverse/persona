@@ -16,6 +16,8 @@ export interface NativeVoipRingResult {
   readonly avSessionActive: boolean;
 }
 
+export type NativeVoipCallStateKind = 'ringing' | 'answered' | 'active' | 'holding' | 'disconnected';
+
 /**
  * Guarded HarmonyOS native VoIP Call & AVSession (`voice_call`) bridge for Urgent Calls,
  * Weekly Review Calls, and persistent in-app Voice Calls.
@@ -28,6 +30,9 @@ export class NativeVoipCallBridge {
   private callbacks: NativeVoipCallCallbacks | undefined = undefined;
   private subscribed: boolean = false;
   private activeVoipCallId: string = '';
+  private currentCallId: string = '';
+  private currentMuted: boolean = false;
+  private currentAvState: NativeVoipCallStateKind = 'disconnected';
   private session: avSession.AVSession | undefined = undefined;
   private avatarMap: image.PixelMap | undefined = undefined;
   private readonly uiEventHandler: (info: voipCall.VoipCallUiEventInfo) => void =
@@ -53,6 +58,26 @@ export class NativeVoipCallBridge {
 
   setCallbacks(callbacks: NativeVoipCallCallbacks | undefined): void {
     this.callbacks = callbacks;
+  }
+
+  isMuted(): boolean {
+    return this.currentMuted;
+  }
+
+  activeSessionCallId(): string {
+    return this.currentCallId || this.activeVoipCallId;
+  }
+
+  /** Flips mute state cleanly from AVSession `toggleCallMute` without stale closure capture. */
+  handleAvToggleMute(): boolean {
+    const id = this.activeSessionCallId();
+    this.currentMuted = !this.currentMuted;
+    const state = this.currentAvState === 'disconnected' ? 'active' : this.currentAvState;
+    this.updateAvCallState(state, this.currentMuted).catch(() => {});
+    if (id) {
+      this.callbacks?.onMuteChanged(id, this.currentMuted);
+    }
+    return this.currentMuted;
   }
 
   private ensureUiEventListener(): boolean {
@@ -84,9 +109,11 @@ export class NativeVoipCallBridge {
         cb.onHangUp(id);
         break;
       case voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_MUTED:
+        this.currentMuted = true;
         cb.onMuteChanged(id, true);
         break;
       case voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_UNMUTED:
+        this.currentMuted = false;
         cb.onMuteChanged(id, false);
         break;
       case voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_SPEAKER_ON:
@@ -131,6 +158,9 @@ export class NativeVoipCallBridge {
   ): Promise<NativeVoipRingResult> {
     const cleanId = (callId || '').trim();
     const cleanName = (callerName || 'Persona').trim().slice(0, 64) || 'Persona';
+    this.currentCallId = cleanId;
+    this.currentMuted = false;
+    this.currentAvState = 'ringing';
     let systemCallUiShown = false;
     let avSessionActive = false;
 
@@ -160,17 +190,18 @@ export class NativeVoipCallBridge {
       }
     }
 
-    avSessionActive = await this.activateVoiceCallSession(context, cleanName, 'incoming', false);
+    avSessionActive = await this.activateVoiceCallSession(context, cleanName, 'incoming', false, cleanId);
     return { systemCallUiShown: systemCallUiShown, avSessionActive: avSessionActive };
   }
 
   async reportCallStateChange(
     callId: string,
-    state: 'ringing' | 'answered' | 'active' | 'holding' | 'disconnected'
+    state: NativeVoipCallStateKind
   ): Promise<boolean> {
-    const cleanId = (callId || this.activeVoipCallId || '').trim();
+    const cleanId = (callId || this.activeVoipCallId || this.currentCallId || '').trim();
+    this.currentAvState = state;
     let voipOk = false;
-    if (cleanId && this.hasVoipCallCapability()) {
+    if (cleanId && this.hasVoipCallCapability() && this.activeVoipCallId === cleanId) {
       try {
         const mapped = state === 'ringing'
           ? voipCall.VoipCallState.VOIP_CALL_STATE_RINGING
@@ -188,17 +219,21 @@ export class NativeVoipCallBridge {
       }
     }
 
-    await this.updateAvCallState(state, false);
+    await this.updateAvCallState(state, this.currentMuted);
     if (state === 'disconnected') {
       if (this.activeVoipCallId === cleanId) this.activeVoipCallId = '';
+      if (this.currentCallId === cleanId) this.currentCallId = '';
+      this.currentMuted = false;
+      this.currentAvState = 'disconnected';
       await this.deactivateVoiceCallSession();
     }
     return voipOk;
   }
 
   async reportAudioEvent(callId: string, muted: boolean, speakerOn?: boolean): Promise<void> {
+    this.currentMuted = muted;
     const cleanId = (callId || this.activeVoipCallId || '').trim();
-    if (cleanId && this.hasVoipCallCapability()) {
+    if (cleanId && this.hasVoipCallCapability() && this.activeVoipCallId === cleanId) {
       try {
         await voipCall.reportCallAudioEventChange(
           cleanId,
@@ -212,15 +247,23 @@ export class NativeVoipCallBridge {
         }
       } catch (_) {}
     }
-    await this.updateAvCallState('active', muted);
+    const state = this.currentAvState === 'disconnected' ? 'active' : this.currentAvState;
+    await this.updateAvCallState(state, this.currentMuted);
   }
 
   async activateVoiceCallSession(
     context: common.Context | undefined,
     callerName: string,
     mode: 'incoming' | 'active' = 'active',
-    muted: boolean = false
+    muted: boolean = false,
+    callId: string = ''
   ): Promise<boolean> {
+    this.currentMuted = muted;
+    this.currentAvState = mode === 'incoming' ? 'ringing' : 'active';
+    const trimmedCallId = (callId || '').trim();
+    if (trimmedCallId) this.currentCallId = trimmedCallId;
+    else if (!this.currentCallId) this.currentCallId = 'voice-call';
+
     if (!context || !this.hasAvSessionCapability()) return false;
     try {
       if (!this.session) {
@@ -228,17 +271,19 @@ export class NativeVoipCallBridge {
         this.session = created;
         try {
           created.on('answer', () => {
-            if (this.activeVoipCallId) this.callbacks?.onAnswer(this.activeVoipCallId);
+            const id = this.activeSessionCallId();
+            if (id) this.callbacks?.onAnswer(id);
           });
         } catch (_) {}
         try {
           created.on('hangUp', () => {
-            if (this.activeVoipCallId) this.callbacks?.onHangUp(this.activeVoipCallId);
+            const id = this.activeSessionCallId();
+            if (id) this.callbacks?.onHangUp(id);
           });
         } catch (_) {}
         try {
           created.on('toggleCallMute', () => {
-            if (this.activeVoipCallId) this.callbacks?.onMuteChanged(this.activeVoipCallId, !muted);
+            this.handleAvToggleMute();
           });
         } catch (_) {}
       }
@@ -246,7 +291,7 @@ export class NativeVoipCallBridge {
       try { await this.session.setCallMetadata(meta); } catch (_) {}
       const callState: avSession.AVCallState = {
         state: mode === 'incoming' ? avSession.CallState.CALL_STATE_INCOMING : avSession.CallState.CALL_STATE_ACTIVE,
-        muted: muted
+        muted: this.currentMuted
       };
       try { await this.session.setAVCallState(callState); } catch (_) {}
       await this.session.activate();
@@ -257,7 +302,7 @@ export class NativeVoipCallBridge {
   }
 
   private async updateAvCallState(
-    state: 'ringing' | 'answered' | 'active' | 'holding' | 'disconnected',
+    state: NativeVoipCallStateKind,
     muted: boolean
   ): Promise<void> {
     const s = this.session;
@@ -277,6 +322,9 @@ export class NativeVoipCallBridge {
   async deactivateVoiceCallSession(): Promise<void> {
     const s = this.session;
     this.session = undefined;
+    this.currentMuted = false;
+    this.currentAvState = 'disconnected';
+    if (!this.activeVoipCallId) this.currentCallId = '';
     if (!s) return;
     try { await s.setAVCallState({ state: avSession.CallState.CALL_STATE_IDLE, muted: false }); } catch (_) {}
     try { await s.deactivate(); } catch (_) {}
@@ -284,11 +332,15 @@ export class NativeVoipCallBridge {
   }
 
   async cleanup(): Promise<void> {
-    if (this.activeVoipCallId) {
-      await this.reportCallStateChange(this.activeVoipCallId, 'disconnected');
+    if (this.activeVoipCallId || this.currentCallId) {
+      await this.reportCallStateChange(this.activeVoipCallId || this.currentCallId, 'disconnected');
     } else {
       await this.deactivateVoiceCallSession();
     }
+    this.currentCallId = '';
+    this.activeVoipCallId = '';
+    this.currentMuted = false;
+    this.currentAvState = 'disconnected';
     if (this.subscribed && this.hasVoipCallCapability()) {
       try { voipCall.off('voipCallUiEvent', this.uiEventHandler); } catch (_) {}
       this.subscribed = false;

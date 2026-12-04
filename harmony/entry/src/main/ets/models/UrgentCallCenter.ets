@@ -7,6 +7,7 @@ import {
   parseLiveCallsWsEvent,
   parseUrgentCallInfo,
   parseUrgentCallWsEvent,
+  shouldEndLocalVoiceCall,
   URGENT_CALL_RING_TIMEOUT_MS,
   UrgentCallStateMachine
 } from '../core/UrgentCallSession';
@@ -21,6 +22,7 @@ import type {
   UrgentCallTurnOutcome
 } from '../core/UrgentCallSession';
 import { tr } from '../design/Strings';
+import { HttpFailure } from '../platform/HubTransport';
 import { NativeDictation } from '../platform/NativeDictation';
 import type { DictationListener } from '../platform/NativeDictation';
 import { nativeReadAloud } from '../platform/NativeReadAloud';
@@ -101,6 +103,8 @@ export class UrgentCallCenter {
   private elapsedTimer: number = -1;
   private maxDurationTimer: number = -1;
   private dictation: NativeDictation | undefined = undefined;
+  private lastReportHttpStatus: number = 0;
+  private speechSequence: number = 0;
   private onOpenReviewCall: ((reviewId: string, callId: string) => void) | undefined = undefined;
   private onRemoteEndVoiceCall: ((callIds: string[]) => void) | undefined = undefined;
 
@@ -219,7 +223,9 @@ export class UrgentCallCenter {
       if (this.activeCall && ev.end.includes(this.activeCall.id) && this.hasActiveCall()) {
         await this.hangUp();
       }
-      this.onRemoteEndVoiceCall?.(ev.end);
+      if (shouldEndLocalVoiceCall(ev.end, this.liveCalls)) {
+        this.onRemoteEndVoiceCall?.(ev.end);
+      }
     }
     await this.refreshLiveCalls(model);
   }
@@ -260,6 +266,7 @@ export class UrgentCallCenter {
   ): Promise<UrgentCallInfo | undefined> {
     const body = buildUrgentCallStateBody(state, seconds, outcome, transcript);
     const path = '/api/v1/assistant/calls/' + encodeURIComponent(callId) + '/state';
+    this.lastReportHttpStatus = 0;
     let lastErr: Error | undefined = undefined;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
@@ -267,6 +274,10 @@ export class UrgentCallCenter {
         return parseUrgentCallInfo(raw);
       } catch (err) {
         lastErr = err as Error;
+        if (err instanceof HttpFailure && err.status >= 400 && err.status < 500) {
+          this.lastReportHttpStatus = err.status;
+          break;
+        }
       }
     }
     if (lastErr) this.error = lastErr.message || 'failed';
@@ -354,7 +365,12 @@ export class UrgentCallCenter {
     this.minimized = false;
 
     await nativeVoipCall.reportCallStateChange(info.id, 'active');
-    await this.reportCallState(model, info.id, 'answered');
+    const reported = await this.reportCallState(model, info.id, 'answered');
+    if (!reported && this.lastReportHttpStatus === 409) {
+      await nativeVoipCall.reportCallStateChange(info.id, 'disconnected');
+      this.resetCallState();
+      return;
+    }
 
     this.elapsedSeconds = 0;
     this.elapsedTimer = setInterval(() => {
@@ -383,8 +399,6 @@ export class UrgentCallCenter {
 
     const intro = this.buildIntroduction(info, this.machine.card);
     this.speakPersonaLine(intro);
-    this.machine.beginListening();
-    this.syncFromMachine();
   }
 
   async declineCall(): Promise<void> {
@@ -568,13 +582,25 @@ export class UrgentCallCenter {
   private speakPersonaLine(text: string): void {
     const clean = (text || '').trim();
     if (!clean) return;
+    const seq = ++this.speechSequence;
+    const callId = this.activeCall?.id || '';
     this.machine.beginSpeaking(clean);
     this.syncFromMachine();
-    if (this.held) return;
+    const finish = (): void => {
+      if (seq === this.speechSequence && this.activeCall && this.activeCall.id === callId && this.phase !== 'ended') {
+        this.machine.finishSpeaking();
+        this.syncFromMachine();
+      }
+    };
+    if (this.held) {
+      finish();
+      return;
+    }
     const context = this.abilityContext;
     const locale = this.ownerModel?.language === 'default' ? undefined : this.ownerModel?.language;
     nativeReadAloud.speak(context, clean, tr('urgent_call_badge'), 'urgent-call-' + String(this.lines.length), locale)
-      .catch(() => {});
+      .then(() => { finish(); })
+      .catch(() => { finish(); });
   }
 
   private buildIntroduction(info: UrgentCallInfo, card: UrgentCallCardInput | undefined): string {

@@ -11,11 +11,11 @@ import {
   weeklyReviewPageScript
 } from '../core/WeeklyReview';
 import type {
-  WeeklyReview,
-  WeeklyReviewMeetingChoice,
-  WeeklyReviewPage,
-  WeeklyReviewSettings,
-  WeeklyReviewSummary
+  ReviewMeetingPickChoice,
+  ReviewSettingsState,
+  ReviewSlidePage,
+  ReviewSummaryEntry,
+  WeeklyReviewEntry
 } from '../core/WeeklyReview';
 import type { UrgentCallTranscriptLine } from '../core/UrgentCallSession';
 import { tr } from '../design/Strings';
@@ -32,9 +32,9 @@ const SETTINGS_PATH: string = '/api/v1/weekly-review/settings';
 
 @ObservedV2
 export class WeeklyReviewModel {
-  @Trace reviews: WeeklyReviewSummary[] = [];
-  @Trace selected: WeeklyReview | undefined = undefined;
-  @Trace settings: WeeklyReviewSettings | undefined = undefined;
+  @Trace reviews: ReviewSummaryEntry[] = [];
+  @Trace selected: WeeklyReviewEntry | undefined = undefined;
+  @Trace settings: ReviewSettingsState | undefined = undefined;
   @Trace loading: boolean = false;
   @Trace preparing: boolean = false;
   @Trace savingSettings: boolean = false;
@@ -66,7 +66,7 @@ export class WeeklyReviewModel {
     if (context) this.abilityContext = context;
   }
 
-  pages(): WeeklyReviewPage[] {
+  pages(): ReviewSlidePage[] {
     return this.selected ? this.selected.pages : [];
   }
 
@@ -122,7 +122,7 @@ export class WeeklyReviewModel {
     }
   }
 
-  async loadReview(model: ClientModel, id: string): Promise<WeeklyReview | undefined> {
+  async loadReview(model: ClientModel, id: string): Promise<WeeklyReviewEntry | undefined> {
     this.ownerModel = model;
     this.loading = true;
     this.error = '';
@@ -141,7 +141,7 @@ export class WeeklyReviewModel {
     }
   }
 
-  async prepareNow(model: ClientModel): Promise<WeeklyReview | undefined> {
+  async prepareNow(model: ClientModel): Promise<WeeklyReviewEntry | undefined> {
     this.ownerModel = model;
     if (this.preparing) return undefined;
     this.preparing = true;
@@ -166,7 +166,7 @@ export class WeeklyReviewModel {
   async pickMeeting(
     model: ClientModel,
     reviewId: string,
-    choice: WeeklyReviewMeetingChoice,
+    choice: ReviewMeetingPickChoice,
     at?: string
   ): Promise<boolean> {
     this.ownerModel = model;
@@ -184,7 +184,8 @@ export class WeeklyReviewModel {
       if (updated) {
         this.selected = updated;
       }
-      if (choice === 'call' && this.selected && this.selected.pages.length > 0) {
+      // On live hubs, wait for the incoming urgent_call ring to be answered so there is no double audio.
+      if (choice === 'call' && model.demo && this.selected && this.selected.pages.length > 0) {
         this.startWalkthrough(model, this.selected, '');
       }
       return true;
@@ -204,7 +205,7 @@ export class WeeklyReviewModel {
     }
   }
 
-  async loadSettings(model: ClientModel): Promise<WeeklyReviewSettings | undefined> {
+  async loadSettings(model: ClientModel): Promise<ReviewSettingsState | undefined> {
     this.ownerModel = model;
     try {
       const raw = await model.repo().call(SETTINGS_PATH, 'GET');
@@ -216,7 +217,7 @@ export class WeeklyReviewModel {
     }
   }
 
-  async saveSettings(model: ClientModel, next: WeeklyReviewSettings): Promise<boolean> {
+  async saveSettings(model: ClientModel, next: ReviewSettingsState): Promise<boolean> {
     this.ownerModel = model;
     if (this.savingSettings) return false;
     this.savingSettings = true;
@@ -234,7 +235,7 @@ export class WeeklyReviewModel {
     }
   }
 
-  startWalkthrough(model: ClientModel, review: WeeklyReview, callId: string = ''): void {
+  startWalkthrough(model: ClientModel, review: WeeklyReviewEntry, callId: string = ''): void {
     this.ownerModel = model;
     this.selected = review;
     this.boundCallId = callId;
@@ -327,11 +328,13 @@ export class WeeklyReviewModel {
           .replace('{title}', page ? page.title : reviewTitle)
           .replace('{question}', clean);
       } else {
-        const machine = model.mainMachineId || model.selected.machine;
-        const conv = model.mainId || model.selected.session || model.selected.id;
+        const activeCall = urgentCallCenter.activeCall;
+        const useCallConv = !!activeCall && !!activeCall.machine_id && !!activeCall.conversation_id;
+        const machine = useCallConv ? activeCall!.machine_id : (model.mainMachineId || model.selected.machine);
+        const conv = useCallConv ? activeCall!.conversation_id : (model.mainId || model.selected.session || model.selected.id);
         if (machine && conv) {
           const path = '/api/v1/sessions/' + encodeURIComponent(machine) + '/' + encodeURIComponent(conv) + '/messages';
-          await model.repo().call(path, 'POST', Wire.payload(['text'], ['[' + reviewTitle + '] ' + clean]));
+          await model.repo().call(path, 'POST', Wire.payload(['text'], [useCallConv ? clean : ('[' + reviewTitle + '] ' + clean)]));
           answerText = tr('weekly_review_detour_sent_reply');
         } else {
           answerText = tr('weekly_review_detour_sent_reply');

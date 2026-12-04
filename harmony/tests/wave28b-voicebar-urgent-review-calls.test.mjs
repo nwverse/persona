@@ -21,6 +21,7 @@ import {
   parseUrgentCallInfo,
   parseUrgentCallList,
   parseUrgentCallWsEvent,
+  shouldEndLocalVoiceCall,
   URGENT_CALL_MAX_OUTCOME_RUNES,
   URGENT_CALL_MAX_SECONDS,
   URGENT_CALL_MAX_TRANSCRIPT_RUNES,
@@ -41,6 +42,10 @@ import {
 registerHooks({
   resolve(specifier, context, next) {
     if (specifier === '@kit.ArkTS') return { url: 'w28b:arkts', shortCircuit: true };
+    if (specifier === '@kit.AbilityKit') return { url: 'w28b:ability', shortCircuit: true };
+    if (specifier === '@kit.AVSessionKit') return { url: 'w28b:avsession', shortCircuit: true };
+    if (specifier === '@kit.CallServiceKit') return { url: 'w28b:callservice', shortCircuit: true };
+    if (specifier === '@kit.ImageKit') return { url: 'w28b:image', shortCircuit: true };
     if (specifier === '@kit.AudioKit') return { url: 'w28b:audio', shortCircuit: true };
     if (specifier === '@kit.CoreSpeechKit') return { url: 'w28b:speech', shortCircuit: true };
     if (specifier === './NativeRecording') return { url: 'w28b:recording', shortCircuit: true };
@@ -68,6 +73,41 @@ registerHooks({
             TextDecoder: { create: () => new TextDecoder() }
           };
         `
+      };
+    }
+    if (url === 'w28b:ability') return { format: 'module', shortCircuit: true, source: 'export const common = {};' };
+    if (url === 'w28b:avsession') {
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: `export const avSession = {
+          CallState: { CALL_STATE_IDLE: 0, CALL_STATE_INCOMING: 1, CALL_STATE_ACTIVE: 2, CALL_STATE_HOLDING: 5 },
+          createAVSession: async () => globalThis.__w28bCreateAvSession()
+        };`
+      };
+    }
+    if (url === 'w28b:callservice') {
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: `export const voipCall = {
+          VoipCallType: { VOIP_CALL_VOICE: 0 },
+          VoipCallState: { VOIP_CALL_STATE_RINGING: 1, VOIP_CALL_STATE_ACTIVE: 2, VOIP_CALL_STATE_HOLDING: 3, VOIP_CALL_STATE_DISCONNECTED: 4, VOIP_CALL_STATE_ANSWERED: 6 },
+          VoipCallUiEvent: { VOIP_CALL_EVENT_VOICE_ANSWER: 1, VOIP_CALL_EVENT_VIDEO_ANSWER: 2, VOIP_CALL_EVENT_REJECT: 3, VOIP_CALL_EVENT_HANGUP: 4, VOIP_CALL_EVENT_MUTED: 5, VOIP_CALL_EVENT_UNMUTED: 6, VOIP_CALL_EVENT_SPEAKER_ON: 7, VOIP_CALL_EVENT_SPEAKER_OFF: 8 },
+          ErrorReason: { ERROR_NONE: 0 },
+          CallAudioEvent: { AUDIO_EVENT_MUTED: 0, AUDIO_EVENT_UNMUTED: 1, AUDIO_EVENT_SPEAKER_ON: 2, AUDIO_EVENT_SPEAKER_OFF: 3 },
+          on() {}, off() {},
+          reportIncomingCall: async () => 0,
+          reportCallStateChange: async () => {},
+          reportCallAudioEventChange: async () => {}
+        };`
+      };
+    }
+    if (url === 'w28b:image') {
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: `export const image = { PixelMapFormat: { RGBA_8888: 3 }, createPixelMap: async () => ({ async release() {} }) };`
       };
     }
     if (url === 'w28b:audio') {
@@ -132,6 +172,7 @@ globalThis.__w28bCreateSpeechEngine = async () => ({
 
 const { DemoRepository } = await import('../entry/src/main/ets/models/DemoRepository.ets');
 const { NativeDictation, normalizeDictationAsrLocale } = await import('../entry/src/main/ets/platform/NativeDictation.ets');
+const { NativeVoipCallBridge } = await import('../entry/src/main/ets/platform/NativeVoipCall.ets');
 
 function readEts(rel) {
   return readFileSync(new URL('../entry/src/main/ets/' + rel, import.meta.url), 'utf8');
@@ -636,4 +677,105 @@ test('Wave 28B obeys HarmonyOS SDK rules, ArkUI guardrails, multi-locale unlock,
       assert.equal(keySets.get('base').has(s.name), false, `key collision with ${f}: ${s.name}`);
     }
   }
+});
+
+// ---------------------------------------------------------------------------
+// 7. Code-Review Blocking Regression Suite (Findings #1-#6)
+// ---------------------------------------------------------------------------
+
+test('Regression #1-#6: confirm gate survives TTS read-back, live_calls end targets only local voice call, NativeVoipCall mute toggles both ways, and defaults match server', async () => {
+  // #1: WeeklyReview.ts declares zero schema-reserved names & uses server defaults (minutes=30, weekday=5, time=17:00)
+  const wrSrc = readEts('core/WeeklyReview.ts');
+  const wrSchema = JSON.parse(readFileSync(new URL('../../schema/wire/weekly-review.schema.json', import.meta.url), 'utf8'));
+  for (const defName of Object.keys(wrSchema.$defs || {})) {
+    const declRe = new RegExp(`\\b(interface|type|class|enum)\\s+${defName}\\b`);
+    assert.doesNotMatch(wrSrc, declRe, `WeeklyReview.ts must not re-declare schema type ${defName}`);
+  }
+  const defaultSettings = parseWeeklyReviewSettings({});
+  assert.equal(defaultSettings.weekday, 5);
+  assert.equal(defaultSettings.time, '17:00');
+  const defaultMeetingRev = parseWeeklyReview({
+    id: '2026-W50', state: 'ready', from: '2026-12-01T00:00:00Z', to: '2026-12-08T00:00:00Z',
+    version: 1, title: 'W50', updated_at: '2026-12-08T00:00:00Z',
+    meeting: { state: 'offered' }
+  });
+  assert.equal(defaultMeetingRev?.meeting?.minutes, 30);
+
+  // #2: Spoken "confirm" after beginSpeaking (TTS read-back) MUST resolve pending decision!
+  const sm = new UrgentCallStateMachine();
+  sm.startRinging(parseUrgentCallInfo({
+    id: 'call_rb', title: 'Confirm gate test', body: '', why: 'rule', happening: '',
+    machine_id: 'm1', conversation_id: 'c1', interaction_id: 'ix_rb', state: 'ringing',
+    attempt: 1, created_at: '2026-12-04T09:00:00Z'
+  }));
+  sm.attachCard({ id: 'ix_rb', kind: 'permission', answerableHere: true, question: '', options: [], summary: 'Run deploy' });
+  sm.answer(1000);
+  sm.beginSpeaking('Intro line');
+  assert.equal(sm.phase, 'speaking');
+  sm.finishSpeaking();
+  assert.equal(sm.phase, 'listening');
+
+  const offered = sm.offerDecision({ kind: 'allow', value: '' });
+  assert.equal(offered.kind, 'confirm_needed');
+  assert.equal(sm.phase, 'confirming');
+  // Simulate speakPersonaLine() reading back "You chose: Allow. Say confirm to go ahead."
+  sm.beginSpeaking('You chose: Allow. Say confirm to go ahead.');
+  assert.equal(sm.phase, 'confirming', 'beginSpeaking must preserve confirming phase while pending');
+  const confirmed = sm.handleOwnerTurn('confirm');
+  assert.equal(confirmed.kind, 'resolved');
+  assert.equal(confirmed.resolvedCardId, 'ix_rb');
+  assert.deepEqual(confirmed.resolution, { allow: true });
+
+  // #5: live_calls end ONLY terminates local voice call when its own here:true voice call ID matches
+  const liveCalls = parseLiveCallsList({
+    calls: [
+      { id: 'remote-mac-call', kind: 'voice', device: { id: 'd-mac', name: 'Mac', kind: 'web' }, machine_id: 'm1', session_id: 's1', started_at: '2026-12-04T09:00:00Z', ending: false, here: false },
+      { id: 'local-review-call', kind: 'review', device: { id: 'd-phone', name: 'Phone', kind: 'phone' }, machine_id: 'm1', session_id: 's2', started_at: '2026-12-04T09:01:00Z', ending: false, here: true },
+      { id: 'local-voice-call', kind: 'voice', device: { id: 'd-phone', name: 'Phone', kind: 'phone' }, machine_id: 'm1', session_id: 's3', started_at: '2026-12-04T09:02:00Z', ending: false, here: true }
+    ]
+  });
+  assert.equal(shouldEndLocalVoiceCall(['remote-mac-call'], liveCalls), false);
+  assert.equal(shouldEndLocalVoiceCall(['local-review-call'], liveCalls), false);
+  assert.equal(shouldEndLocalVoiceCall(['local-voice-call'], liveCalls), true);
+
+  // #6: NativeVoipCallBridge toggleCallMute flips both ways & reportCallStateChange preserves mute until disconnected
+  const avStates = [];
+  const avListeners = {};
+  globalThis.canIUse = (cap) => cap === 'SystemCapability.Multimedia.AVSession.Core';
+  globalThis.__w28bCreateAvSession = () => ({
+    on(evt, cb) { avListeners[evt] = cb; },
+    async setCallMetadata() {},
+    async setAVCallState(st) { avStates.push(st); },
+    async activate() {},
+    async deactivate() {},
+    async destroy() {}
+  });
+  const bridge = new NativeVoipCallBridge();
+  const muteEvents = [];
+  bridge.setCallbacks({
+    onAnswer() {}, onReject() {}, onHangUp() {},
+    onMuteChanged(id, muted) { muteEvents.push([id, muted]); },
+    onSpeakerChanged() {}
+  });
+  await bridge.activateVoiceCallSession({}, 'Persona', 'active', false, 'voice-call-1');
+  assert.equal(bridge.isMuted(), false);
+  // First toggleCallMute -> muted = true
+  avListeners.toggleCallMute();
+  assert.equal(bridge.isMuted(), true);
+  // Holding preserves muted = true (must NOT reset to false!)
+  await bridge.reportCallStateChange('voice-call-1', 'holding');
+  assert.equal(avStates.at(-1).muted, true);
+  // Second toggleCallMute -> muted = false (proving no stale closure!)
+  avListeners.toggleCallMute();
+  assert.equal(bridge.isMuted(), false);
+  assert.deepEqual(muteEvents, [['voice-call-1', true], ['voice-call-1', false]]);
+  await bridge.reportCallStateChange('voice-call-1', 'disconnected');
+  assert.equal(bridge.isMuted(), false);
+  assert.equal(bridge.activeSessionCallId(), '');
+  delete globalThis.canIUse;
+
+  // EntryAbility cleans up urgent calls and VoIP session onDestroy
+  const entryAbilitySrc = readEts('entryability/EntryAbility.ets');
+  assert.match(entryAbilitySrc, /urgentCallCenter\.hangUp\(\)/);
+  assert.match(entryAbilitySrc, /nativeVoipCall\.cleanup\(\)/);
 });

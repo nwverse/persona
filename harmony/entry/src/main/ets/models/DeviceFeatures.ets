@@ -248,6 +248,7 @@ export class DeviceFeatures {
   @Trace voiceToolLabel: string = '';
   @Trace voiceAskingId: string = '';
   @Trace voiceNotice: string = '';
+  @Trace voiceNoticeCode: string = '';
   @Trace voiceBoundMachine: string = '';
   @Trace voiceBoundSession: string = '';
   @Trace voiceBoundKind: string = '';
@@ -639,6 +640,7 @@ export class DeviceFeatures {
     this.voiceDismissedRuns = [];
     this.voiceAskingId = '';
     this.voiceNotice = '';
+    this.voiceNoticeCode = '';
     this.voiceStatus = 'voice_connecting';
     this.voiceSessionHooks?.onStart(context, this.voiceBoundTitle, false);
     await this.openVoiceConnection(generation, identity, target, false);
@@ -661,7 +663,10 @@ export class DeviceFeatures {
   sayVoiceText(text: string): boolean {
     const clean = (text || '').trim();
     if (!clean || !this.voiceActive || !this.voiceReady) return false;
-    if (this.voiceNotice === 'text_not_sent') this.voiceNotice = '';
+    if (this.voiceNoticeCode === 'text_not_sent' || this.voiceNotice === 'text_not_sent') {
+      this.voiceNotice = '';
+      this.voiceNoticeCode = '';
+    }
     if (this.voiceDemoMode) {
       const id = ++this.voiceDemoCounter;
       this.voiceCaptions = this.voiceCaptions.concat([
@@ -826,7 +831,7 @@ export class DeviceFeatures {
   private voiceStartFrame(target: Record<string, Object>, resume: boolean): Record<string, Object> {
     // Legacy voice always addresses this manager's main chat and has no target/resume frames.
     if (this.voiceCallProtocol === 1) return Wire.payload(['type'], ['start']);
-    const start = Wire.payload(['type', 'protocol', 'target'], ['start', 2, target]);
+    const start = Wire.payload(['type', 'protocol', 'target', 'speech_gate'], ['start', 2, target, true]);
     if (this.voiceTimbre) start['voice'] = this.voiceTimbre;
     const recent = this.recentVoiceLines();
     if (recent.length > 0) start['recent'] = recent;
@@ -949,6 +954,7 @@ export class DeviceFeatures {
       this.voiceCaptions = [];
       this.voiceDismissedRuns = [];
       this.voiceNotice = '';
+      this.voiceNoticeCode = '';
     }
     await this.voiceAudio.stop();
   }
@@ -1035,9 +1041,9 @@ export class DeviceFeatures {
       return;
     }
     if (type === 'error') {
+      this.voiceNoticeCode = Wire.text(frame, 'code');
       this.voiceNotice = Wire.text(frame, 'message');
       if (Wire.bool(frame, 'fatal')) this.stopVoice('voice_connection_failed').catch(() => undefined);
-      else this.voiceStatus = 'voice_error';
     }
   }
 

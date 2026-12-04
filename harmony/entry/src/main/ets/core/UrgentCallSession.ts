@@ -140,36 +140,37 @@ export interface UrgentCallTurnOutcome {
 
 const VALID_REPORT_STATES: readonly string[] = ['answered', 'declined', 'missed', 'ended', 'seen'];
 
+// Speech-recognition reply vocabularies (EN/ZH/JA), not user-facing display strings.
 const CONFIRM_WORDS: readonly string[] = [
-  '确认', '对的', '是的', '没错', '好的', '可以',
-  'confirm', 'yes', 'correct',
-  '確認', 'はい'
+  '确认', '对的', '是的', '没错', '好的', '可以', // i18n-ignore
+  'confirm', 'yes', 'correct', // i18n-ignore
+  '確認', 'はい' // i18n-ignore
 ];
 const CANCEL_WORDS: readonly string[] = [
-  '不对', '不是', '取消', '重新', '不要',
-  'cancel', 'no', 'wrong',
-  'いいえ', '違う', 'キャンセル'
+  '不对', '不是', '取消', '重新', '不要', // i18n-ignore
+  'cancel', 'no', 'wrong', // i18n-ignore
+  'いいえ', '違う', 'キャンセル' // i18n-ignore
 ];
 const ALLOW_WORDS: readonly string[] = [
-  '批准', '同意', '允许', '可以做',
-  'approve', 'allow', 'go ahead',
-  '承認', '許可'
+  '批准', '同意', '允许', '可以做', // i18n-ignore
+  'approve', 'allow', 'go ahead', // i18n-ignore
+  '承認', '許可' // i18n-ignore
 ];
 const DENY_WORDS: readonly string[] = [
-  '不批准', '不同意', '不允许', '拒绝', '不行',
-  'deny', 'reject', "don't",
-  '却下', '拒否', 'だめ'
+  '不批准', '不同意', '不允许', '拒绝', '不行', // i18n-ignore
+  'deny', 'reject', "don't", // i18n-ignore
+  '却下', '拒否', 'だめ' // i18n-ignore
 ];
 const HANG_UP_WORDS: readonly string[] = [
-  '挂断', '挂了', '没有了', '没别的', '就这样',
-  'hang up', "that's all", 'nothing else', 'bye',
-  '以上', '切って'
+  '挂断', '挂了', '没有了', '没别的', '就这样', // i18n-ignore
+  'hang up', "that's all", 'nothing else', 'bye', // i18n-ignore
+  '以上', '切って' // i18n-ignore
 ];
 const ORDINAL_WORDS: readonly (readonly string[])[] = [
-  ['第一', 'first', '1番', '一番目'],
-  ['第二', 'second', '2番', '二番目'],
-  ['第三', 'third', '3番', '三番目'],
-  ['第四', 'fourth', '4番', '四番目']
+  ['第一', 'first', '1番', '一番目'], // i18n-ignore
+  ['第二', 'second', '2番', '二番目'], // i18n-ignore
+  ['第三', 'third', '3番', '三番目'], // i18n-ignore
+  ['第四', 'fourth', '4番', '四番目'] // i18n-ignore
 ];
 
 function strField(raw: Record<string, Object>, key: string): string {
@@ -425,6 +426,23 @@ export function isReviewUrgentCall(info: UrgentCallInfo | undefined): boolean {
 }
 
 /**
+ * Returns true ONLY when a remote `live_calls` `end` list explicitly names a
+ * voice call currently owned by THIS device (`here === true && kind === 'voice'`).
+ */
+export function shouldEndLocalVoiceCall(
+  endIds: readonly string[],
+  liveCalls: readonly LiveCallRecord[]
+): boolean {
+  if (endIds.length === 0 || liveCalls.length === 0) return false;
+  for (const call of liveCalls) {
+    if (call.here && call.kind === 'voice' && endIds.includes(call.id)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Pure state machine for an answered urgent call session with a mandatory
  * `"confirm"` read-back gate on all approvals, rejections, and card options.
  */
@@ -464,8 +482,16 @@ export class UrgentCallStateMachine {
 
   beginSpeaking(text: string): void {
     if (this.phase === 'ended') return;
-    this.phase = 'speaking';
+    // Preserve `'confirming'` while reading back a pending decision so the UI and confirm gate stay aligned.
+    if (!this.pending) {
+      this.phase = 'speaking';
+    }
     if (text.trim()) this.addLine('persona', text.trim());
+  }
+
+  finishSpeaking(): void {
+    if (this.phase === 'ended') return;
+    this.phase = this.pending ? 'confirming' : 'listening';
   }
 
   beginListening(): void {
@@ -600,7 +626,7 @@ export class UrgentCallStateMachine {
       return { kind: 'noop', prompt: '', forwardedText: '', resolvedCardId: '', resolvedSaid: '' };
     }
     this.addLine('owner', trimmed);
-    if (this.phase === 'confirming' && this.pending) {
+    if (this.pending) {
       return this.handleReadBack(trimmed);
     }
     const card = this.card;

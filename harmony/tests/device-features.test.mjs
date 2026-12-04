@@ -471,11 +471,18 @@ test('Wave 28B: established voice call persists across chat navigation and suppo
   const { device, fixture } = await bindDevice();
   const stream = await startVoice(device, fixture.state.transport);
   const start = stream.sent.find((frame) => frame.type === 'start');
+  assert.equal(start.speech_gate, true, 'protocol-2 voice start must opt into speech_gate for Send Anyway');
   stream.emitText(readyFrame(start.target, ['resume', 'speech_gate']));
   await waitFor(() => audioHarness.capturers.length === 1);
 
   assert.equal(device.voiceActive, true);
   assert.equal(device.isVoiceBoundTo('machine-1', 'session-1'), true);
+
+  // Non-fatal error frame records voiceNoticeCode separately without overwriting live voiceStatus
+  stream.emitText({ type: 'error', code: 'machine_offline', message: 'Mac is offline', fatal: false });
+  assert.equal(device.voiceNoticeCode, 'machine_offline');
+  assert.equal(device.voiceNotice, 'Mac is offline');
+  assert.equal(device.voiceStatus, 'voice_listening');
 
   // Navigate to another chat -> established voice call stays active for CallReturnPill!
   fixture.state.setTarget('machine-2', 'session-2');

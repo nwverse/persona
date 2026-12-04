@@ -428,6 +428,7 @@ export struct Conversation {
   @Local private talkOverlayHeard: string = '';
   @Local private talkOverlayTranscribing: boolean = false;
   @Local private talkOverlayPulse: number = 0;
+  @Local private fieldHoldActive: boolean = false;
   @Local private device: DeviceFeatures = deviceFeatures;
   private readonly fieldHoldCatcher: ComposerFieldHoldCatcher = new ComposerFieldHoldCatcher();
   private fieldHoldTouchX: number = 0;
@@ -655,6 +656,7 @@ export struct Conversation {
     const key = JSON.stringify([this.model.scope(), this.model.target()]);
     if (!this.active || this.readingKey === key) return;
     this.talkMode = false; this.talkOverlayVisible = false; this.talkOverlayHeard = ''; this.talkOverlayTranscribing = false;
+    this.fieldHoldActive = false;
     this.fieldHoldCatcher?.cancel();
     this.saveReading();
     this.manuallyReading = false; this.selectedReadingLine = ''; this.lastManualAnchor = undefined;
@@ -5813,6 +5815,7 @@ export struct Conversation {
       chooseLanguage: (): string => this.model.dictationLocaleForChat(),
       hostContext: (): Object | undefined => this.getUIContext().getHostContext(),
       onStateChange: (visible: boolean, phase: TalkCapsulePhase, zone: TalkReleaseZone, heard: string, transcribing: boolean, pulseStep: number): void => {
+        this.fieldHoldActive = visible;
         this.talkOverlayVisible = visible;
         this.talkOverlayPhase = phase;
         this.talkOverlayZone = zone;
@@ -6055,7 +6058,9 @@ export struct Conversation {
                 .letterSpacing(this.expandedComposer() ? String(this.draftTracking) + 'vp' : 0).wordBreak(WordBreak.BREAK_WORD)
                 .padding(this.expandedComposer() ? 0 : { left: Tokens.gap, right: Tokens.gap, top: Tokens.inset, bottom: Tokens.inset })
                 .height(this.expandedComposer() ? this.expandedFieldHeight() : this.composerActionSize())
-                .enabled(!this.sending && !this.model.draftLoading).onFocus(() => { this.focusInlineEditor(); this.talkMode = false; })
+                .enabled(!this.sending && !this.model.draftLoading && !this.fieldHoldActive)
+                .hitTestBehavior(this.fieldHoldActive ? HitTestMode.None : HitTestMode.Default)
+                .onFocus(() => { this.focusInlineEditor(); this.talkMode = false; })
                 .onBlur(() => { this.releaseInlineLayout(); this.fieldFocused=false;this.composingReturn=false;this.returnKeyMode='';this.modifierRevision++;this.allowLineBreak=false;this.inputRevision++; })
                 .enterKeyType(this.look.returnSends ? EnterKeyType.Send : EnterKeyType.NEW_LINE).enablePreviewText(true)
                 .onKeyPreIme((event:KeyEvent) => this.observeReturnModifiers(event))
