@@ -1409,3 +1409,6 @@ Pre-upgrade active parks lack a comparable snapshot and retain their old budget 
 - Replay observed deferred promises as complete replies: later arrangements and owner updates after a time prefix
   can lack an explicit "I will". Keep quoted work titles matchable without treating quoted user speech as a promise,
   and test successful same-turn to-do/follow-up suppression with the newly matched wording.
+
+- A successful dated `task_review` parking is durable follow-up work. Count its paired result with other recorded
+  actions; matching a specific review promise without counting that parking creates a needless reminder.

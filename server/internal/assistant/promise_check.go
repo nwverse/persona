@@ -21,6 +21,9 @@ var promisePattern = regexp.MustCompile(`(?i)^(?:我会(?:跟进|继续跟进|�
 // Time-prefixed owner updates and concrete later arrangements also commit to future work.
 var deferredPromisePattern = regexp.MustCompile(`^(?:白天|明早|之后)[，, ]*(?:(?:我把|我来)[^。！？.!?\n]{0,120}(?:发给你|告诉你)[^。！？.!?\n]*|(?:我)?再安排[^。！？.!?\n]{1,120})`) // i18n-ignore: matching source prose
 
+// A specific day/deadline plus a review verb is narrower than an open-ended promise to report results.
+var timedReviewPromisePattern = regexp.MustCompile(`^(?:最晚)?(?:明天(?:早上|上午|中午|下午|晚上)?(?:[0-9零一二三四五六七八九十两]{1,3}点(?:半)?)?|今天(?:早上|上午|中午|下午|晚上)?[0-9零一二三四五六七八九十两]{1,3}点(?:半)?)[，, ]*我(?:会|再)(?:复查|查一次|看一下)[^。！？.!?\n]*`) // i18n-ignore: matching source prose
+
 func untrackedPromises(reply string) []string {
 	var found []string
 	fence := false
@@ -58,6 +61,9 @@ func untrackedPromises(reply string) []string {
 					}
 				}
 			}
+			if match == "" {
+				match = timedReviewPromisePattern.FindString(sentence)
+			}
 			if match != "" {
 				key := strings.ToLower(strings.Join(strings.Fields(match), " "))
 				if !slices.Contains(found, key) {
@@ -79,6 +85,14 @@ func promiseActionInTurn(items []proto.Item) bool {
 		switch name {
 		case "todo_create", "todo_update", "task_plan", "schedule_followup", "task_spawn", "agent_start", "ask_user":
 			if it.ToolUseID != "" {
+				calls[it.ToolUseID] = true
+			}
+		case "task_review":
+			var a struct {
+				Verdict string `json:"verdict"`
+				Until   string `json:"until"`
+			}
+			if json.Unmarshal(it.ToolInput, &a) == nil && a.Verdict == reviewParked && strings.TrimSpace(a.Until) != "" && it.ToolUseID != "" {
 				calls[it.ToolUseID] = true
 			}
 		case "agent_send":

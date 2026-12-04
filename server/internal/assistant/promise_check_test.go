@@ -68,6 +68,72 @@ func TestPromiseCheckDeferredMatching(t *testing.T) {
 	}
 }
 
+const observedTimedReviewPromise = "最晚明天中午我会复查一次，这期间你不用操作。"
+
+func TestPromiseCheckTimedReviewMatching(t *testing.T) {
+	for _, tc := range []struct {
+		name, text string
+		want       bool
+	}{
+		{"observed review", observedTimedReviewPromise, true},
+		{"tomorrow review", "明天我会复查一次。", true},
+		{"tomorrow check", "明天我再看一下。", true},
+		{"tomorrow clock", "明天下午三点我再查一次。", true},
+		{"today clock", "今天15点我会查一次。", true},
+		{"today half hour", "今天下午三点半，我再看一下。", true},
+		{"latest today", "最晚今天18点我会复查。", true},
+		{"latest tomorrow", "最晚明天我再查一次。", true},
+		{"quoted owner", "用户原话：" + observedTimedReviewPromise, false},
+		{"quoted sentence", "「" + observedTimedReviewPromise + "」", false},
+		{"quoted block", "> " + observedTimedReviewPromise, false},
+		{"code", "```\n" + observedTimedReviewPromise + "\n```", false},
+		{"conditional", "如果有空，明天我会复查一次。", false},
+		{"question", "明天我会复查一次吗？", false},
+		{"someone else", "明天你再看一下。", false},
+		{"generic update", "有结果我告诉你。", false},
+		{"generic latest update", "最晚有结果我告诉你。", false},
+		{"generic tomorrow update", "明天我会告诉你。", false},
+		{"no clock today", "今天我会复查一次。", false},
+		{"no deadline", "最晚我会复查一次。", false},
+		{"already checked", "今天15点我已经复查过了。", false},
+		{"negative", "明天我不会复查。", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := len(untrackedPromises(tc.text)) > 0; got != tc.want {
+				t.Fatalf("match=%v want=%v text=%q", got, tc.want, tc.text)
+			}
+		})
+	}
+}
+
+func TestPromiseCheckParkedActions(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool, input string
+		failed, want      bool
+	}{
+		{"parked until", "task_review", `{"verdict":"parked","until":"2026-12-06T12:00:00+08:00"}`, false, true},
+		{"wrapped parked", "mcp__persona__task_review", `{"verdict":"parked","until":"2026-12-06T12:00:00+08:00"}`, false, true},
+		{"failed parked", "task_review", `{"verdict":"parked","until":"2026-12-06T12:00:00+08:00"}`, true, false},
+		{"missing until", "task_review", `{"verdict":"parked"}`, false, false},
+		{"empty until", "task_review", `{"verdict":"parked","until":""}`, false, false},
+		{"blank until", "task_review", `{"verdict":"parked","until":"  "}`, false, false},
+		{"null until", "task_review", `{"verdict":"parked","until":null}`, false, false},
+		{"wrong until type", "task_review", `{"verdict":"parked","until":true}`, false, false},
+		{"another verdict", "task_review", `{"verdict":"accepted","until":"2026-12-06T12:00:00+08:00"}`, false, false},
+		{"malformed input", "task_review", `{`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := promiseActionInTurn(promiseTestItems(tc.tool, tc.input, tc.failed)); got != tc.want {
+				t.Fatalf("action=%v want=%v", got, tc.want)
+			}
+		})
+	}
+	call := promiseTestItems("task_review", `{"verdict":"parked","until":"2026-12-06T12:00:00+08:00"}`, false)
+	if promiseActionInTurn(call[:1]) || promiseActionInTurn(call[1:]) {
+		t.Fatal("an unpaired parked call/result is not a successful follow-up")
+	}
+}
+
 func promiseTestItems(name, input string, failed bool) []proto.Item {
 	return []proto.Item{{Kind: "tool_use", ToolName: name, ToolUseID: "call-1", ToolInput: json.RawMessage(input)}, {Kind: "tool_result", ToolUseID: "call-1", IsError: failed}}
 }
@@ -92,9 +158,9 @@ func TestPromiseCheckActions(t *testing.T) {
 }
 func TestPromiseCheckSettledLifecycle(t *testing.T) {
 	for _, tc := range []struct {
-		name, reply, tool string
-		disabled, failed  bool
-		want              int
+		name, reply, tool, input string
+		disabled, failed         bool
+		want                     int
 	}{
 		{name: "hit", reply: "我会跟进报告落地。", want: 1},
 		{name: "no promise", reply: "报告已经完成。"},
@@ -108,6 +174,12 @@ func TestPromiseCheckSettledLifecycle(t *testing.T) {
 		{name: "deferred scheduled", reply: observedDeferredDrillPromise, tool: "schedule_followup"},
 		{name: "deferred failed todo", reply: observedDeferredCardPromise, tool: "todo_create", failed: true, want: 1},
 		{name: "deferred quoted", reply: "用户原话：" + observedDeferredCardPromise},
+		{name: "timed unrecorded", reply: observedTimedReviewPromise, want: 1},
+		{name: "observed timed parked", reply: observedTimedReviewPromise, tool: "task_review", input: `{"verdict":"parked","until":"2026-12-06T12:00:00+08:00"}`},
+		{name: "timed failed parked", reply: observedTimedReviewPromise, tool: "task_review", input: `{"verdict":"parked","until":"2026-12-06T12:00:00+08:00"}`, failed: true, want: 1},
+		{name: "timed no parked deadline", reply: observedTimedReviewPromise, tool: "task_review", input: `{"verdict":"parked"}`, want: 1},
+		{name: "timed other verdict", reply: observedTimedReviewPromise, tool: "task_review", input: `{"verdict":"accepted","until":"2026-12-06T12:00:00+08:00"}`, want: 1},
+		{name: "generic owner update", reply: "有结果我告诉你。"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := workService(t)
@@ -139,7 +211,11 @@ func TestPromiseCheckSettledLifecycle(t *testing.T) {
 			f.answerNode(DeviceSessionItems, func(string, json.RawMessage) (any, error) {
 				items := []proto.Item{{Role: "user", Kind: proto.KindText, Text: "Check this report."}}
 				if tc.tool != "" {
-					items = append(items, promiseTestItems(tc.tool, `{}`, tc.failed)...)
+					input := tc.input
+					if input == "" {
+						input = `{}`
+					}
+					items = append(items, promiseTestItems(tc.tool, input, tc.failed)...)
 				}
 				items = append(items, proto.Item{Role: "assistant", Kind: proto.KindText, Text: tc.reply})
 				return map[string]any{"items": items}, nil
