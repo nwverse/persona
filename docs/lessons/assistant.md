@@ -1405,3 +1405,5 @@ Pre-upgrade active parks lack a comparable snapshot and retain their old budget 
 ## Worker follow-up after owner verification
 
 Owner verification freezes acceptance, not new supervisor instructions. Use the persisted assignment ledger to identify fresh work, preserve the existing owner check, and keep its stopped-worker wake separate from routine reminders. A transport receipt must only acknowledge a worker report after durable admission; retry the same report identity across reconnects. The node-local transport spool is not authoritative task state and must be excluded from Hub rollback.
+
+- A detached report retry must retain the original caller boundary, not just the target pane or thread. Capture OS process start identities before attempting the socket and reject replay from an Assistant lineage or with missing or recycled identities. Keep unverified records queued instead of granting a worker identity.

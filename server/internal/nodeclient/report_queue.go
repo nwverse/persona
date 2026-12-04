@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/procinfo"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -37,6 +38,7 @@ func DurableReportCall(ctx context.Context, req any, send Dialer) ([]byte, error
 	r.Args, _ = json.Marshal(args)
 	// Replay resolves this binding again through the node's own session registry and the manager's task scope.
 	r.Kind, r.SessionID, r.LaunchKey = "cli.call", "", ""
+	r.Input, _ = json.Marshal(reportCallerSnapshot())
 	dir := ReportQueuePath()
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
@@ -113,4 +115,41 @@ func ReplayReports(ctx context.Context, send Dialer) error {
 		}
 	}
 	return nil
+}
+
+// reportCallerProcess is a private transport snapshot, never a caller-supplied session credential.
+type reportCallerProcess struct {
+	PID   int    `json:"pid"`
+	Start string `json:"start"`
+}
+
+func reportCallerSnapshot() []reportCallerProcess {
+	var out []reportCallerProcess
+	for pid, depth := os.Getpid(), 0; pid > 1 && depth < 64; depth++ {
+		if start := procinfo.StartMark(pid); start != "" {
+			out = append(out, reportCallerProcess{PID: pid, Start: start})
+		}
+		next, err := procinfo.Parent(pid)
+		if err != nil || next <= 1 || next == pid {
+			break
+		}
+		pid = next
+	}
+	return out
+}
+
+// ReportCallerLineage returns only original processes that still have the same OS start identity.
+// Missing provenance or recycled PIDs must not turn a rejected Assistant call into an Agent call on replay.
+func ReportCallerLineage(req Request) []int {
+	var frames []reportCallerProcess
+	if json.Unmarshal(req.Input, &frames) != nil || len(frames) > 64 {
+		return nil
+	}
+	var out []int
+	for _, frame := range frames {
+		if frame.PID > 1 && frame.Start != "" && procinfo.StartMark(frame.PID) == frame.Start {
+			out = append(out, frame.PID)
+		}
+	}
+	return out
 }

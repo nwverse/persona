@@ -75,3 +75,10 @@ func TestDurableReportDoesNotQueueOtherToolsOrClaimedSessions(t *testing.T) {
 		t.Fatalf("unexpected queue: %v", err)
 	}
 }
+
+func TestReportCallerLineageRejectsRecycledProcess(t *testing.T) {
+	req := Request{Input: json.RawMessage(`[{"pid":2,"start":"linux:0"}]`)}
+	if got := ReportCallerLineage(req); len(got) != 0 {
+		t.Fatalf("recycled process accepted: %v", got)
+	}
+}

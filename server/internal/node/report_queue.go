@@ -24,6 +24,9 @@ func (n *Node) retryWorkerReports(ctx context.Context) {
 			if !ok {
 				return nil, errors.New("invalid report envelope")
 			}
+			if !n.queuedReportCallerAllowed(req) {
+				return nil, errors.New("original worker caller cannot be verified")
+			}
 			session := n.cliAgentCaller(req)
 			if session == "" || n.assistantOrigin(session) != "" || n.guestOf(session) != nil {
 				return nil, errors.New("worker binding is not available")
@@ -42,4 +45,14 @@ func (n *Node) retryWorkerReports(ctx context.Context) {
 		case <-tick.C:
 		}
 	}
+}
+
+// queuedReportCallerAllowed preserves the socket's Assistant-lineage refusal during detached replay.
+func (n *Node) queuedReportCallerAllowed(req nodeclient.Request) bool {
+	line := nodeclient.ReportCallerLineage(req)
+	if len(line) == 0 {
+		return false
+	}
+	_, assistant := assistantIn(line, n.assistantRoots())
+	return !assistant
 }

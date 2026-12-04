@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/exec"
 	"sync/atomic"
 	"testing"
 
@@ -61,5 +62,30 @@ func TestWorkerReportQueueReplaysThroughScopedNode(t *testing.T) {
 	<-ended
 	if calls.Load() != 1 {
 		t.Fatalf("report delivered %d times", calls.Load())
+	}
+}
+
+func TestQueuedReportCannotBorrowWorkerBindingFromAssistant(t *testing.T) {
+	t.Setenv("PERSONA_HOME", t.TempDir())
+	var queued nodeclient.Request
+	_, err := nodeclient.DurableReportCall(t.Context(), nodeclient.Request{Kind: "cli.call", Name: "report_to_supervisor", Pane: "worker-pane", Args: json.RawMessage(`{"kind":"done","text":"result"}`)}, func(_ context.Context, raw any) ([]byte, error) {
+		queued = raw.(nodeclient.Request)
+		return nil, nodeclient.ErrNoNode
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, _ := testNode(t)
+	n.panes = map[string]string{"worker-pane": "real-worker"}
+	n.procs["assistant"] = &assistantProc{id: "assistant", cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}, pidStart: procStartMark(os.Getpid())}
+	if n.cliAgentCaller(queued) != "real-worker" {
+		t.Fatal("fixture did not resolve forged binding")
+	}
+	if n.queuedReportCallerAllowed(queued) {
+		t.Fatal("queued report bypassed the original Assistant caller boundary")
+	}
+	queued.Input = nil
+	if n.queuedReportCallerAllowed(queued) {
+		t.Fatal("missing original caller proof accepted")
 	}
 }
