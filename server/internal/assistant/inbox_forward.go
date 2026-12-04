@@ -1228,10 +1228,13 @@ func (s *Service) loadOpenTodoRepositories(ctx context.Context, ids []string) ma
 		if loaded, err := batch.ListTodoRepositories(ctx, ids); err == nil {
 			return loaded
 		}
+		rejectTodoListCache(ctx)
 	}
 	if st, ok := s.store().(todoRepositoryStore); ok {
 		for _, id := range ids {
-			if set, err := st.TodoRepositories(ctx, id); err == nil && len(set.Repositories) > 0 {
+			if set, err := st.TodoRepositories(ctx, id); err != nil {
+				rejectTodoListCache(ctx)
+			} else if len(set.Repositories) > 0 {
 				out[id] = set.Repositories
 			}
 		}

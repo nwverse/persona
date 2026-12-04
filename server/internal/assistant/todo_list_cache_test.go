@@ -1,0 +1,305 @@
+package assistant
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+func TestTodoListResponseCacheReusesProjection(t *testing.T) {
+	for _, concurrent := range []bool{false, true} {
+		name := "refresh"
+		if concurrent {
+			name = "concurrent"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := &todoReadScopeStore{Store: repositorystore.New(todoTestDB(t))}
+			env := newTodoEnv(t, store)
+			todoViewClock(env)
+			setTodosV2Enabled(t, env.s, true)
+			row := env.create("List cache fixture")
+			const readers = 5
+			read := func() []byte {
+				response := env.doAs(roleFull, http.MethodGet, "/api/v1/todos?closed_limit=50", "")
+				if response.Code != http.StatusOK || !bytes.Contains(response.Body.Bytes(), []byte(row.ID)) {
+					t.Errorf("list = %d %s, want the seeded row", response.Code, response.Body)
+				}
+				return response.Body.Bytes()
+			}
+			var bodies [readers][]byte
+			var wait sync.WaitGroup
+			start := make(chan struct{})
+			for index := range bodies {
+				if concurrent {
+					wait.Go(func() { <-start; bodies[index] = read() })
+				} else {
+					bodies[index] = read()
+				}
+			}
+			close(start)
+			wait.Wait()
+			for _, body := range bodies[1:] {
+				if !bytes.Equal(body, bodies[0]) {
+					t.Error("unchanged list responses differ")
+				}
+			}
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			if got := len(store.displays); got != 1 {
+				t.Fatalf("%d unchanged GETs built %d list projections (ListTodoStates calls), want 1", readers, got)
+			}
+		})
+	}
+}
+
+func TestTodoListResponseCacheRefreshesChangedInputs(t *testing.T) {
+	database := todoTestDB(t)
+	env := newTodoEnv(t, repositorystore.New(database))
+	todoViewClock(env)
+	row := env.create("Prepare the release")
+	target := env.create("Sign off the release")
+	rowPath := "/api/v1/todos/" + row.ID
+	listPath := "/api/v1/todos?closed_limit=50"
+	read := func() *listedTodo {
+		t.Helper()
+		var list todosList
+		if err := json.Unmarshal(env.must(http.MethodGet, listPath, "").Body.Bytes(), &list); err != nil {
+			t.Fatal(err)
+		}
+		for _, found := range list.Todos {
+			if found.ID == row.ID {
+				return &found
+			}
+		}
+		t.Fatalf("list lost %s", row.ID)
+		return nil
+	}
+	if original := read(); original.Notes != "" || original.Supervision != nil || len(original.ActiveBlockers) != 0 {
+		t.Fatalf("unexpected initial row: %+v", original)
+	}
+	env.must(http.MethodPatch, rowPath, `{"notes":"Verify the release notes"}`)
+	if got := read(); got.Notes != "Verify the release notes" {
+		t.Fatalf("row edit not visible: %q", got.Notes)
+	}
+	if err := env.s.superviseTodo(t.Context(), row.ID, "conv1", []string{"Verify the notes"}, 15); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got.Supervision == nil || got.Supervision.State != "" || got.Supervision.Progress != nil {
+		t.Fatalf("supervision was not assigned as expected: %+v", got.Supervision)
+	}
+	if _, _, err := env.s.updateSupervision(t.Context(), row.ID, func(supervision *Supervision) bool {
+		supervision.State = reviewPending
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got.Supervision == nil || got.Supervision.State != reviewPending {
+		t.Fatalf("supervision state not visible: %+v", got.Supervision)
+	}
+	if !env.s.noteProgress(t.Context(), row.ID, TaskProgress{Kind: "progress", Text: "Reading the notes", At: time.Now()}) {
+		t.Fatal("could not record in-memory supervisor progress")
+	}
+	if got := read(); got.Supervision == nil || got.Supervision.Progress == nil || got.Supervision.Progress.Text != "Reading the notes" {
+		t.Fatalf("in-memory progress not visible: %+v", got.Supervision)
+	}
+	decision := raiseOutside(t, env, "release-tool", outsideFixture())
+	decisionID := string(decision.AskTodoID)
+	if ask := listedAsk(t, env.s, decisionID); ask == nil || ask["question"] != outsideFixture().Title {
+		t.Fatalf("decision not visible: %+v", ask)
+	}
+	if response := answerAsk(env.s, decisionID, map[string]string{}); response.Code != http.StatusOK {
+		t.Fatalf("answer decision: %d %s", response.Code, response.Body)
+	}
+	if ask := listedAsk(t, env.s, decisionID); ask != nil {
+		t.Fatalf("answered decision still pending: %+v", ask)
+	}
+
+	before := env.s.trevision.listRevision()
+	blocker, err := env.s.AddTodoBlocker(t.Context(), row.ID, todoBlockerKindTodoDone, target.ID, "")
+	if err != nil || blocker == nil {
+		t.Fatalf("write blocker without issuing a list push: %+v %v", blocker, err)
+	}
+	if before != env.s.trevision.listRevision() {
+		t.Fatal("blocker fixture unexpectedly advanced the in-process revision")
+	}
+	if got := read(); len(got.ActiveBlockers) != 1 || string(got.ActiveBlockers[0].ID) != blocker.ID {
+		t.Fatalf("independently written blocker not visible: %+v", got.ActiveBlockers)
+	}
+	before = env.s.trevision.listRevision()
+	storeTodoViewState(t, database, target.ID, db.TodoStateRecord{
+		Lifecycle: "open", ExecutionState: "waiting_external", WaitSource: "todo_done", WaitReference: row.ID, Wake: "on_event",
+	})
+	if before != env.s.trevision.listRevision() {
+		t.Fatal("canonical-state fixture unexpectedly advanced the in-process revision")
+	}
+	var current todosList
+	if err := json.Unmarshal(env.must(http.MethodGet, listPath, "").Body.Bytes(), &current); err != nil {
+		t.Fatal(err)
+	}
+	for _, found := range current.Todos {
+		if found.ID == target.ID && found.Wait != nil && found.Wait.HandoffTodoID.String() == row.ID {
+			return
+		}
+	}
+	t.Fatal("independently written canonical wait not visible")
+}
+
+func TestTodoListResponseCacheSeparatesQueriesAndVisibility(t *testing.T) {
+	store := &todoReadScopeStore{Store: repositorystore.New(todoTestDB(t))}
+	env := newTodoEnv(t, store)
+	todoViewClock(env)
+	setSettings(t, env.s, func(settings *Settings) { settings.Main = "conv1" })
+	env.sessions("server", scopeListed()...)
+	visible := env.create("Visible work")
+	env.must(http.MethodPatch, "/api/v1/todos/"+visible.ID, `{"conversation_id":"conv1","waiting_kind":"external","waiting_on":"A delivery"}`)
+	private := env.create("Private fixture")
+	env.must(http.MethodPut, "/api/v1/todos/"+private.ID+"/agents/server/h1", "")
+	closed := env.create("Closed earlier")
+	env.must(http.MethodPatch, "/api/v1/todos/"+closed.ID, `{"done":true}`)
+	newest := env.create("Closed later")
+	env.must(http.MethodPatch, "/api/v1/todos/"+newest.ID, `{"done":true}`)
+	read := func(role, query string) []byte {
+		t.Helper()
+		response := env.doAs(role, http.MethodGet, "/api/v1/todos"+query, "")
+		if response.Code != http.StatusOK {
+			t.Fatalf("%s %s: %d %s", role, query, response.Code, response.Body)
+		}
+		return response.Body.Bytes()
+	}
+	for range 2 {
+		full := read(roleFull, "?closed_limit=2")
+		bounded := read(roleFull, "?closed_limit=1")
+		extension := read(roleExtension, "?closed_limit=2")
+		if !bytes.Contains(full, []byte(private.Title)) || !bytes.Contains(full, []byte(closed.Title)) || !bytes.Contains(full, []byte(newest.Title)) ||
+			!bytes.Contains(bounded, []byte(newest.Title)) || bytes.Contains(bounded, []byte(closed.Title)) ||
+			!bytes.Contains(extension, []byte(visible.Title)) || bytes.Contains(extension, []byte(private.Title)) {
+			t.Fatal("response crossed a closed window or visibility boundary")
+		}
+		for _, query := range []string{"?conversation_id=conv1", "?waiting_kind=external"} {
+			filtered := read(roleFull, query)
+			if !bytes.Contains(filtered, []byte(visible.Title)) || bytes.Contains(filtered, []byte(private.Title)) || bytes.Contains(filtered, []byte(closed.Title)) {
+				t.Fatalf("response crossed filter %s", query)
+			}
+		}
+		var first todoPage
+		if err := json.Unmarshal(read(roleFull, "?limit=1"), &first); err != nil || len(first.Todos) != 1 || first.NextCursor == "" {
+			t.Fatalf("first page is invalid: %+v %v", first, err)
+		}
+		var next todoPage
+		if err := json.Unmarshal(read(roleFull, "?limit=1&cursor="+url.QueryEscape(first.NextCursor)), &next); err != nil ||
+			len(next.Todos) != 1 || bytes.Equal(first.Todos[0], next.Todos[0]) {
+			t.Fatalf("cursor was ignored: %+v %v", next, err)
+		}
+	}
+}
+
+func TestTodoListResponseCacheExpiresAtProjectionBoundary(t *testing.T) {
+	env := newTodoEnv(t, repositorystore.New(todoTestDB(t)))
+	fixed := time.Now().UTC().Truncate(time.Second)
+	clock := todoViewClock(env)
+	clock.mu.Lock()
+	clock.now = fixed
+	clock.mu.Unlock()
+	row := env.create("Revisit the draft")
+	due := fixed.Add(time.Hour)
+	body, _ := json.Marshal(map[string]time.Time{"until": due})
+	env.must(http.MethodPut, "/api/v1/todos/"+row.ID+"/someday", string(body))
+	section := func() assistantwire.TodoListSection {
+		t.Helper()
+		var list todosList
+		response := env.must(http.MethodGet, "/api/v1/todos", "")
+		if err := json.Unmarshal(response.Body.Bytes(), &list); err != nil || len(list.Todos) != 1 || list.Todos[0].View == nil {
+			t.Fatalf("invalid projection: %s %v", strings.TrimSpace(response.Body.String()), err)
+		}
+		return list.Todos[0].View.Section
+	}
+	if before := section(); before != assistantwire.TodoListSectionSomeday {
+		t.Fatalf("before expiry = %s, want someday", before)
+	}
+	clock.mu.Lock()
+	clock.now = due
+	clock.mu.Unlock()
+	if after := section(); after == assistantwire.TodoListSectionSomeday {
+		t.Fatal("cached Someday view survived its deadline")
+	}
+}
+
+func TestTodoListResponseCacheChecksLiveSessions(t *testing.T) {
+	store := &todoReadScopeStore{Store: repositorystore.New(todoTestDB(t))}
+	env := newTodoEnv(t, store)
+	clock := todoViewClock(env)
+	setTodosV2Enabled(t, env.s, false)
+	row := env.create("Review the draft")
+	session := proto.Session{SessionID: "draft", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: clock.Now()}
+	env.sessions("server", session)
+	env.must(http.MethodPut, "/api/v1/todos/"+row.ID+"/agents/server/draft", "")
+	read := func() assistantwire.TodoListSection {
+		t.Helper()
+		return todoViewsNow(env)[row.ID].Section
+	}
+	if before := read(); before != assistantwire.TodoListSectionWorking {
+		t.Fatalf("working run projected as %s", before)
+	}
+	key := todoListQuery{limit: todoPageLimitDefault}
+	entry := env.s.todoListResponses.entries[key]
+	if read() != assistantwire.TodoListSectionWorking || entry == nil || env.s.todoListResponses.entries[key] != entry {
+		t.Fatal("unchanged live run did not reuse the cached response")
+	}
+	version := env.s.trevision.listRevision()
+	session.State, session.Status, session.Asks = proto.StateNeedsYou, proto.StatusBlocked, "Which draft is current?"
+	env.f.setSessions("server", session)
+	if version != env.s.trevision.listRevision() {
+		t.Fatal("session fixture advanced the todo revision")
+	}
+	if after := read(); after != assistantwire.TodoListSectionNeedsYou {
+		t.Fatalf("changed run projected as %s, want needs you", after)
+	}
+}
+
+type todoListBlockerFailure struct {
+	*todoReadScopeStore
+	unavailable atomic.Bool
+}
+
+func (store *todoListBlockerFailure) ListTodoReadinessBlockers(ctx context.Context, ids []string) ([]db.TodoBlockerRow, error) {
+	if store.unavailable.Load() {
+		return nil, errors.New("blockers unavailable")
+	}
+	return store.todoReadScopeStore.ListTodoReadinessBlockers(ctx, ids)
+}
+
+func TestTodoListResponseCacheDoesNotKeepDegradedProjection(t *testing.T) {
+	store := &todoListBlockerFailure{todoReadScopeStore: &todoReadScopeStore{Store: repositorystore.New(todoTestDB(t))}}
+	env := newTodoEnv(t, store)
+	todoViewClock(env)
+	setTodosV2Enabled(t, env.s, true)
+	row := env.create("Prepare the release")
+	store.unavailable.Store(true)
+	if view := todoViewsNow(env)[row.ID]; view.Section != assistantwire.TodoListSectionWaiting {
+		t.Fatalf("unavailable blockers projected as %s", view.Section)
+	}
+	store.unavailable.Store(false)
+	for range 2 {
+		if view := todoViewsNow(env)[row.ID]; view.Section == assistantwire.TodoListSectionWaiting {
+			t.Fatal("degraded projection survived store recovery")
+		}
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if got := len(store.displays); got != 2 {
+		t.Fatalf("built %d projections, want one degraded read and one shared healthy read", got)
+	}
+}
