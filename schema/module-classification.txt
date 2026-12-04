@@ -91,6 +91,7 @@ go server/internal/assistant/agentlistview core
 go server/internal/assistant/agentlistview/agentlistviewadapt core
 go server/internal/assistant/agentview core
 go server/internal/assistant/archiverecovery core
+go server/internal/assistant/cardanswer core
 go server/internal/assistant/chatsearch core
 go server/internal/assistant/commandgate core
 go server/internal/assistant/conversationtopics core
@@ -113,10 +114,12 @@ go server/internal/assistant/kernel core
 go server/internal/assistant/kernel/seam core
 go server/internal/assistant/knowledge core
 go server/internal/assistant/launch core
+go server/internal/assistant/launcherlist core
 go server/internal/assistant/launch/launchadapt core
 go server/internal/assistant/launch/launchtest core
 go server/internal/assistant/ownerwords core
 go server/internal/assistant/ownerwords/ownerwordstest core
+go server/internal/assistant/ownerwords/source core
 go server/internal/assistant/ownerwords/utterance core
 go server/internal/assistant/ownerwords/utterance/utteranceadapt core
 go server/internal/assistant/platform core
@@ -307,6 +310,8 @@ go server/internal/scriptcli core
 go server/internal/secretkey core
 go server/internal/selfprofile core
 go server/internal/sessionhistory core
+go server/internal/sessionhost core
+go server/internal/sessionhost/handover core
 go server/internal/sessionlist core
 go server/internal/sessionorigin core
 go server/internal/sessionsearch core

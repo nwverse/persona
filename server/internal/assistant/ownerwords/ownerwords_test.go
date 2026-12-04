@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/chatsearch"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/ownerwordstest"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/utterance/utteranceadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -228,13 +229,14 @@ func TestPortPagesSortsAndForgets(t *testing.T) {
 	}
 }
 
-// The owner-input record keeps the send's client message id beside the words, and reads both back.
-func TestOwnerInputDetail(t *testing.T) {
-	d := ownerwords.OwnerInputDetail("Ship it.", "c-1")
-	if ownerwords.OwnerInputText(d) != "Ship it." || ownerwords.OwnerInputClientMsgID(d) != "c-1" {
+// The owner-input record (source.OwnerInput) keeps the send's client message id beside the words when it has one, and
+// reads it back; an event without one still reads.
+func TestOwnerInputClientMsgID(t *testing.T) {
+	d, ok := source.OwnerInput("Ship it.", assistantwire.OwnerInputApp)
+	if d = ownerwords.WithClientMsgID(d, "c-1"); !ok || source.OwnerInputText(d) != "Ship it." || ownerwords.OwnerInputClientMsgID(d) != "c-1" {
 		t.Fatalf("read back %v", d)
 	}
-	if d := ownerwords.OwnerInputDetail("Ship it.", ""); len(d) != 1 || ownerwords.OwnerInputClientMsgID(d) != "" {
+	if d := ownerwords.WithClientMsgID(map[string]any{"text": "Ship it."}, ""); len(d) != 1 || ownerwords.OwnerInputClientMsgID(d) != "" {
 		t.Fatalf("a send without an id: %v", d)
 	}
 }
@@ -267,8 +269,8 @@ func TestBackfill(t *testing.T) {
 			{MachineID: "hub", SessionID: "main", ItemID: "i4", Role: "user", TS: until, Body: "After the window."},
 		},
 		Events: []db.WorkEvent{
-			{At: in, MachineID: "mbp", SessionID: "a-1", Kind: ownerwords.OwnerInputEvent, Detail: ownerwords.OwnerInputDetail("Ship it.", "c-1")},
-			{At: in.Add(time.Hour), MachineID: "mbp", SessionID: "a-1", Kind: ownerwords.OwnerInputEvent, Detail: map[string]any{"text": "Before the queue."}},
+			{At: in, MachineID: "mbp", SessionID: "a-1", Kind: source.OwnerInputEvent, Detail: ownerwords.WithClientMsgID(map[string]any{"text": "Ship it."}, "c-1")},
+			{At: in.Add(time.Hour), MachineID: "mbp", SessionID: "a-1", Kind: source.OwnerInputEvent, Detail: map[string]any{"text": "Before the queue."}},
 			{At: in, MachineID: "mbp", SessionID: "a-1", Kind: "triaged", Detail: map[string]any{"line": "done"}},
 		},
 	}
@@ -357,36 +359,6 @@ func TestCommandFlags(t *testing.T) {
 	}
 	if err := ownerwords.Command(ctx, append(args, "--dry-run"), &out, &errs, open); err != nil {
 		t.Fatalf("a dry run without the table: %v", err)
-	}
-}
-
-// Only a send from the owner's own app counts as their words to an Agent (#22076): the Agent-message route proves
-// nothing about who wrote what it delivers (#22055), and a command or someone else's provenance is not the owner's
-// words, as the chat search index reads them for Persona's own conversations (#22046). A message the owner pasted that
-// quotes one of those templates is still theirs: ProtectUserMessage marks it.
-func TestOwnerInputIsOnlyTheOwnersAppSend(t *testing.T) {
-	notice := prompts.MessageSourceText("The task is done.", &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"})
-	relay := prompts.RenderRelay(prompts.Relay{FromID: "c1", FromTitle: "Research", Tool: "conversation_send", Hop: 1, MaxHops: 4, Text: "Read the result."})
-	followup := "⏰ Check（你之前安排的跟进）\n\nRead the result." // i18n-ignore: exact legacy generated template
-
-	for name, c := range map[string]struct{ text, source string }{
-		"the Agent-message route": {"Park the check.", assistantwire.InputAgentMessage},
-		"an older hub's terminal": {"Park the check.", assistantwire.OwnerInputTerminal},
-		"no source at all":        {"Park the check.", ""},
-		"a slash command":         {"/compact", assistantwire.OwnerInputApp},
-		"blank":                   {"   ", assistantwire.OwnerInputApp},
-		"a notice":                {notice, assistantwire.OwnerInputApp},
-		"another conversation":    {relay, assistantwire.OwnerInputApp},
-		"a scheduled follow-up":   {followup, assistantwire.OwnerInputApp},
-	} {
-		if text, ok := ownerwords.OwnerInput(c.text, c.source); ok {
-			t.Errorf("%s counts as the owner's words: %q", name, text)
-		}
-	}
-	for _, text := range []string{" Make the sign-in button obvious. ", prompts.ProtectUserMessage(notice)} {
-		if got, ok := ownerwords.OwnerInput(text, assistantwire.OwnerInputApp); !ok || got != strings.TrimSpace(text) {
-			t.Errorf("the owner's own send %q read as %q (%v)", text, got, ok)
-		}
 	}
 }
 

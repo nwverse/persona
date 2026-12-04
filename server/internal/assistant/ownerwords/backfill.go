@@ -12,6 +12,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/utterance/utteranceadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -131,7 +132,7 @@ func Backfill(ctx context.Context, st BackfillStore, since, until time.Time, dry
 	}
 	for _, l := range lines {
 		count(chatKey).read++
-		text, ok := OwnerWordsLine(l.Body)
+		text, ok := ownerWordsLine(l.Body)
 		if !ok || l.TS.IsZero() {
 			count(chatKey).refused++
 			continue
@@ -141,14 +142,14 @@ func Backfill(ctx context.Context, st BackfillStore, since, until time.Time, dry
 			Item: l.ItemID, Text: text,
 		}, evidence: modapi.OwnerUtteranceEvidence{Rule: modapi.OwnerUtteranceRuleChatSearch, Backfill: true}})
 	}
-	events, err := st.OwnerInputEventsBetween(ctx, OwnerInputEvent, since, until)
+	events, err := st.OwnerInputEventsBetween(ctx, source.OwnerInputEvent, since, until)
 	if err != nil {
 		return fmt.Errorf("read the owner-input record: %w", err)
 	}
 	inputKey := backfillKey{string(modapi.OwnerUtteranceChannelPersona), string(modapi.OwnerUtteranceSourceOwnerApp), string(modapi.OwnerUtteranceRuleOwnerInput)}
 	for _, e := range events {
 		count(inputKey).read++
-		text := OwnerInputText(e.Detail)
+		text := source.OwnerInputText(e.Detail)
 		if text == "" {
 			count(inputKey).refused++
 			continue

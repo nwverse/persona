@@ -126,6 +126,7 @@ The parts (the hub, the managers, the node on each computer, extensions) talk on
 | `dialogwire` | A terminal dialog read off a screen, as the node and the apps see it |
 | `repositorywire` | A task's requested refs, repository layouts and the preparation snapshot a manager hands to a node, with the alias and ref rules both apply; `assistant/repository` aliases them |
 | `noderunner/runnerproto` | Local `runner_v1` handshake, output/control frames, runtime metadata and the reserved off-by-default runner configuration; no business state (`docs/operations/node-update.md` "Internal runner foundation") |
+| `sessionhost` | The session host contract: the `Host` interface both host kinds (stdio, pty) implement, what a host reports about a session, the input sequence that makes a replay idempotent, and the frozen `persona.handover/v2` snapshot with its digest; the hot-handover state machine that uses them is `sessionhost/handover` (application) |
 | `nodeproto` | The node protocol handshake: the protocol version and capability names a node announces (`docs/protocol/protocol.md` "Node handshake") |
 | `proto`, `rpc`, `relayproto` | The client API and node protocol types, the JSON-RPC framing, the push relay |
 | `githubwire` | What the extension manager and the GitHub connector module pass (manager.json's `github` section, the token source, the CI-check snapshot the assistant reads) and the `Connector` the manager drives (`docs/architecture/core-and-modules.md` "Provider seams") |
@@ -1100,9 +1101,9 @@ of entry goes through the same design. The central lists keep the entries they h
 ### One registry per Service
 
 - **The registry**: package `seam`, under `server/internal/assistant/kernel`, holds one registry per assistant
-  `Service`, with a slot for each kind of entry. Routes (installed through `Service.handle`), bus methods, the hooks
-  for a settled turn and a new connection, and snapshot parts are there; tools (each placed after a named anchor
-  tool) and loops come with the steps below. `Kernel.Bus` is where any domain adds a new bus method, not only the
+  `Service`, with a slot for each kind of entry. Routes (installed through `Service.handle`), bus methods, the answers
+  to tools, the hooks for a settled turn and a new connection, and snapshot parts are there; listing a tool (each
+  placed after a named anchor tool) and loops come with the steps below. `Kernel.Bus` is where any domain adds a new bus method, not only the
   Inbox.
   Package `kernel` itself hosts the built-in feature modules (`docs/architecture/core-and-modules.md`), which a build
   may leave out and the owner may switch off; the modules registered here are part of Persona Core.
@@ -1166,7 +1167,7 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   registered. Only their constructors make a `ModuleName` or a `Route`: a zero one is a defect wherever it is used.
 - **The Kernel.** Only `Registry.Register` makes one, for the module it registers, and any method of a zero `Kernel`
   is a defect. It offers the services every module uses (`Route`, `Full` and `BodyError`) and the slots that replace
-  central lines (`Bus`, `TurnSettled`, `Connected` and `Snapshot` below; tools and loops with later steps); never a
+  central lines (`Bus`, `Tool`, `TurnSettled`, `Connected` and `Snapshot` below; loops with later steps); never a
   store, an untyped event or a domain method. `Kernel.Publish(ctx, assistantwire.Event)`, the service that publishes
   contract events to the apps, comes with its first user, saved's events (#15222, with `assistantwire.Event` and a
   golden per event kind): no module of the kernel builds a `map[string]any` event yet. A module takes its own
@@ -1191,6 +1192,13 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   whose name is not a string literal or constant. `TestTheCentralSwitchLeavesTheKernelsBusMethods`
   (`server/internal/assistant/inbox_module_test.go`) sends each listed name through `BusHub.request` with a kernel
   that has no module.
+- **Tools.** `seam.NewTool(name, fn)` refuses an empty name, one that is not lower-case words of `[a-z0-9]` joined by
+  single underscores (`owner_messages`), and a nil `fn`; `Kernel.Tool` refuses a name another module registered.
+  `Service.runTool` asks `Registry.RunTool` after its own cases and before the feature modules' tools, so a call has
+  passed every check `Service.tool` runs first (availability, visibility, guards, the caller in the context). Only
+  the answer moves: the tool's description stays in `internal/prompts` and its place in the assistant's list in
+  `toolNames`. The component holds its state in its registration's closure, so the `Service` keeps no field for it;
+  the first is owner_messages (`server/internal/assistant/owner_agent_words.go`, #22324).
 - **Settled turn.** `Kernel.TurnSettled(func(ctx, agentref.Ref))`: `turnEnded` parses the session once with
   `agentrefadapt.FromWire` and, inside its `!meeting` branch, runs the hooks after the settle delay
   (`server/internal/assistant/seam_slots.go`). Ids that name no session run no hook and are logged as they came: that
@@ -1206,9 +1214,10 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   with each `Service.handle` in them registering through `k`, so the Inbox's `inboxRoutes` stays as it was; a new
   module calls `Kernel.Route` itself. archguard's `TestCentralFilesNameNoInboxCode` keeps the Inbox's names out of
   `bus.go` and `handler.go`, and in `service.go` to a shrink-only list.
-- **Sealed.** `New` seals the registry before it returns. `Register`, any slot (`Route`, `Bus`, `TurnSettled`,
+- **Sealed.** `New` seals the registry before it returns. `Register`, any slot (`Route`, `Bus`, `Tool`, `TurnSettled`,
   `Connected`, `Snapshot`) or `Seal` after that is a defect; `Full` and `BodyError` stay open, because requests use
-  them, and so do the `Registry` methods that run the slots (`Answer`, `TurnSettled`, `Connected`, `Snapshot`).
+  them, and so do the `Registry` methods that run the slots (`Answer`, `RunTool`, `TurnSettled`, `Connected`,
+  `Snapshot`).
 - **One catch site.** Each route registered through the kernel is served under `defer defect.Catch(…)` in
   `server/internal/assistant/kernel/seam/dispatch.go`: a defect raised while serving is reported (the assistant logs it
   with its stack) and answered with 500 (`internal`), so that request fails alone and the manager goes on. Any other

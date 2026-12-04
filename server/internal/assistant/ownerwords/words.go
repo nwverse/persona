@@ -6,12 +6,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/utterance/utteranceadapt"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -71,12 +71,12 @@ func (w Words) store() Store {
 	return st
 }
 
-// OwnerWordsLine is the owner's words in a user line the chat search index kept (its body, chatsearch.IndexText), as
-// the weekly review reads them (OwnerWords) and the queue keeps them: false for a command and for a message Persona
-// injected that the index's own reading let through.
-func OwnerWordsLine(body string) (string, bool) {
+// ownerWordsLine is the owner's words in a user line the chat search index kept (its body, chatsearch.IndexText), as
+// the weekly review reads them (source.OwnerWords) and the queue keeps them: false for what source.NotOwnerWords leaves
+// out (a command, a message Persona injected that the index's own reading let through). One rule for both.
+func ownerWordsLine(body string) (string, bool) {
 	text := strings.TrimSpace(body)
-	if text == "" || strings.HasPrefix(text, "/") || prompts.ParseInjected(text) != nil {
+	if source.NotOwnerWords(text) {
 		return "", false
 	}
 	return text, true
@@ -149,7 +149,7 @@ func (w Words) ConversationLines(ctx context.Context, c proto.Session, title fun
 		if r.Role != "user" || r.TS.IsZero() || r.TS.Before(since) {
 			continue
 		}
-		text, ok := OwnerWordsLine(r.Body)
+		text, ok := ownerWordsLine(r.Body)
 		if !ok {
 			continue
 		}
@@ -169,7 +169,7 @@ func (w Words) ConversationLines(ctx context.Context, c proto.Session, title fun
 	}
 }
 
-// AgentSend keeps a message the owner's app sent an Agent, as the owner-input record kept it (OwnerInputDetail):
+// AgentSend keeps a message the owner's app sent an Agent, as the owner-input record kept it (source.OwnerInput, WithClientMsgID):
 // send holds the Agent (Machine, Session), the hub's time (At), the words (Text) and, when the manager knows the Agent,
 // its TabTitle, Directory and ConversationTitle. The client message id names the line (the transcript line it becomes
 // does not exist yet), else the hub's time does.
