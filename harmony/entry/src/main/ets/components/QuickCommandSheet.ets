@@ -53,18 +53,31 @@ export struct QuickCommandSheet {
   @Local private query: string = '';
   @Local private pressedEntryId: string = '';
   @Local private highlightedIndex: number = 0;
+  @Local private searchComposing: boolean = false;
   @Local private savedPromptsOpen: boolean = false;
   @Local private savedPromptsStore: SavedPromptsStore = savedPromptsStore;
   @Local private notificationsStore: AssistantNotificationsStore = assistantNotificationsStore;
   @Local private env: NativeEnvironment = nativeEnvironment;
   private searchFieldController: TextInputController = new TextInputController();
   private resultsScroller: Scroller = new Scroller();
+  private searchInputFocused: boolean = false;
 
   aboutToAppear(): void {
     this.notificationsStore.configure(this.model);
     if (this.showSavedPrompts) {
       this.savedPromptsStore.configure(this.model);
     }
+  }
+
+  aboutToDisappear(): void {
+    this.setSearchInputFocused(false);
+  }
+
+  private setSearchInputFocused(focused: boolean): void {
+    if (this.searchInputFocused === focused) return;
+    this.searchInputFocused = focused;
+    if (focused) this.env.enterTextInput();
+    else this.env.leaveTextInput();
   }
 
   @Monitor('model', 'model.connected', 'model.demo', 'model.profile')
@@ -300,7 +313,12 @@ export struct QuickCommandSheet {
     if (event.type !== KeyType.Down) return false;
     const keyName = this.paletteKeyName(event);
     if (!keyName) return false;
-    const shift = event.getModifierKeyState ? (event.getModifierKeyState(['Shift']) === true) : false;
+    let shift = false;
+    try {
+      shift = event.getModifierKeyState ? (event.getModifierKeyState(['Shift']) === true) : false;
+    } catch (_) {
+      shift = false;
+    }
     const action = resolvePaletteKeyAction(keyName, shift);
     if (action === 'none') return false;
     const total = this.flatEntries.length;
@@ -332,6 +350,7 @@ export struct QuickCommandSheet {
       return true;
     }
     if (action === 'execute') {
+      if (this.searchComposing) return false;
       this.executeHighlightedMatch();
       event.stopPropagation();
       return true;
@@ -564,13 +583,20 @@ export struct QuickCommandSheet {
           .padding({ left: 0, right: 0, top: 6, bottom: 6 })
           .enterKeyType(EnterKeyType.Go)
           .defaultFocus(this.autoFocus)
-          .onChange((value: string) => {
+          .onFocus(() => { this.setSearchInputFocused(true); })
+          .onBlur(() => { this.searchComposing = false; this.setSearchInputFocused(false); })
+          .onWillChange((change: EditableTextChangeValue): boolean => {
+            this.searchComposing = !!change.previewText?.value;
+            return true;
+          })
+          .onChange((value: string, preview?: PreviewText) => {
+            this.searchComposing = !!preview?.value;
             this.query = value;
             this.highlightedIndex = 0;
             try { this.resultsScroller.scrollEdge(Edge.Top); } catch (_) {}
           })
           .onKeyPreIme((event: KeyEvent): boolean => this.handlePaletteKeyEvent(event))
-          .onSubmit(() => this.executeHighlightedMatch())
+          .onSubmit(() => { if (!this.searchComposing) this.executeHighlightedMatch(); })
           .id('quick.palette.search')
         if (this.query.length > 0) {
           Button({ type: ButtonType.Circle }) {

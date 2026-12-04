@@ -196,6 +196,7 @@ export type CrossPaneDropPayload =
 export interface ExtractedCrossPaneDrops {
   readonly structured: CrossPaneDropPayload[];
   readonly remainingRecords: RawDropRecord[];
+  readonly rejectedCount: number;
 }
 
 function sanitizeInlineField(raw: string | undefined | null, limit: number): string {
@@ -374,11 +375,17 @@ export function formatCrossPaneDropChipLabel(payload: CrossPaneDropPayload): str
 export function extractCrossPanePayloads(records: readonly RawDropRecord[]): ExtractedCrossPaneDrops {
   const structured: CrossPaneDropPayload[] = [];
   const remainingRecords: RawDropRecord[] = [];
+  let rejectedCount = 0;
   for (const record of records) {
     if (record && typeof record.text === 'string') {
-      const parsed = parseCrossPaneDrop(record.text);
-      if (parsed) {
-        structured.push(parsed);
+      const trimmed = record.text.trim();
+      if (trimmed.startsWith(CROSS_PANE_ENVELOPE_PREFIX)) {
+        const parsed = parseCrossPaneDrop(trimmed);
+        if (parsed) {
+          structured.push(parsed);
+        } else {
+          rejectedCount++;
+        }
         continue;
       }
     }
@@ -386,6 +393,7 @@ export function extractCrossPanePayloads(records: readonly RawDropRecord[]): Ext
   }
   return {
     structured: structured,
-    remainingRecords: remainingRecords
+    remainingRecords: remainingRecords,
+    rejectedCount: rejectedCount
   };
 }

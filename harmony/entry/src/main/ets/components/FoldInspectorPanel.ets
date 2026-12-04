@@ -1436,6 +1436,7 @@ export struct FoldInspectorPanel {
             .width('100%')
             .height(2)
             .backgroundColor(Colors.link)
+            .accessibilityText(tr('workstation_pane_workbench'))
             .id('fold.inspector.focus_ring')
         }
         Row({ space: Tokens.spaceS }) {

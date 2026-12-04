@@ -103,7 +103,8 @@ export function computeInspectorWidthBounds(
     };
   }
   const availableForInspector = Math.floor(windowWidthVp - safeMaster - safeDetailMin);
-  const hardMax = Math.min(INSPECTOR_MAX_WIDTH_VP, Math.max(INSPECTOR_MIN_WIDTH_VP, availableForInspector));
+  const clampedAvailable = Math.max(0, availableForInspector);
+  const hardMax = Math.min(INSPECTOR_MAX_WIDTH_VP, clampedAvailable);
   const minWidth = Math.min(INSPECTOR_MIN_WIDTH_VP, hardMax);
   return {
     minWidth: minWidth,

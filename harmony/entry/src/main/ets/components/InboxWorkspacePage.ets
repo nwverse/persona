@@ -289,6 +289,7 @@ export struct InboxWorkspacePage {
   @Local private batchAnchorId: string = '';
   @Local private shiftHeld: boolean = false;
   @Local private focusedRowIndex: number = -1;
+  private searchInputFocused: boolean = false;
   @Local workspace: InboxWorkspace = new InboxWorkspace();
   @Local grouping: InboxGroupingPreference = inboxGrouping;
   @Local itemRowBindings: BoundRow<ResourceRow>[] = [];
@@ -338,7 +339,18 @@ export struct InboxWorkspacePage {
     });
   }
 
-  aboutToDisappear(): void { this.active = false; this.connectorThreadOpen = false; this.stopEvents?.(); this.stopEvents = undefined; this.workspace.close(); }
+  private setInboxSearchFocused(focused: boolean): void {
+    if (this.searchInputFocused === focused) return;
+    this.searchInputFocused = focused;
+    if (focused) this.environment.enterTextInput();
+    else this.environment.leaveTextInput();
+  }
+
+  aboutToDisappear(): void {
+    this.setInboxSearchFocused(false);
+    this.shiftHeld = false;
+    this.active = false; this.connectorThreadOpen = false; this.stopEvents?.(); this.stopEvents = undefined; this.workspace.close();
+  }
 
   @Monitor('model.connected') connectionChanged(): void {
     if (!this.active) return;
@@ -657,6 +669,8 @@ export struct InboxWorkspacePage {
       .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.environment.fontScale, this.listCompact()) })
       .minFontScale(Tokens.typeMinScale('bodyUi'))
       .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+      .onFocus(() => this.setInboxSearchFocused(true))
+      .onBlur(() => this.setInboxSearchFocused(false))
       .onChange((value: string) => this.workspace.setSearch(value)).id('inbox.search').width('100%').layoutWeight(weighted ? 1 : 0)
   }
   @Builder inboxActions() {
@@ -717,13 +731,23 @@ export struct InboxWorkspacePage {
     return rows[this.focusedRowIndex].id;
   }
 
-  private toggleInboxSelectionWithShift(id: string): void {
+  private shiftFromClick(event?: ClickEvent): boolean {
+    let fromClick = false;
+    try {
+      fromClick = event?.getModifierKeyState ? (event.getModifierKeyState(['Shift']) === true) : false;
+    } catch (_) {
+      fromClick = false;
+    }
+    return fromClick || this.shiftHeld;
+  }
+
+  private toggleInboxSelectionWithShift(id: string, event?: ClickEvent): void {
     const ordered = this.visibleInboxIds();
     const next = toggleBatchItem(
       { active: this.workspace.selecting, selectedIds: this.workspace.selectedIds, anchorId: this.batchAnchorId },
       id,
       ordered,
-      this.shiftHeld
+      this.shiftFromClick(event)
     );
     this.workspace.selecting = next.active;
     this.workspace.selectedIds = next.selectedIds.slice();
@@ -765,25 +789,38 @@ export struct InboxWorkspacePage {
     }));
     const eligibility = computeBatchEligibility('inbox', this.workspace.selectedIds, meta);
     const hasSelected = this.workspace.selectedIds.length > 0;
+    const canWrite = this.model.connected && this.workspace.canWrite();
     return [
       {
         id: 'done',
         label: tr('batch_action_done'),
         symbol: Symbols.check,
-        enabled: hasSelected && (eligibility.canMarkDone || !eligibility.canReopen),
+        enabled: canWrite && hasSelected && eligibility.canMarkDone,
         primary: true
+      },
+      {
+        id: 'reopen',
+        label: tr('batch_action_reopen'),
+        symbol: $r('sys.symbol.arrow_counterclockwise'),
+        enabled: canWrite && hasSelected && eligibility.canReopen
+      },
+      {
+        id: 'dismiss',
+        label: tr('inbox_bulk_dismiss'),
+        symbol: $r('sys.symbol.xmark'),
+        enabled: canWrite && hasSelected
       },
       {
         id: 'todo',
         label: tr('batch_action_add_todos'),
         symbol: $r('sys.symbol.list_checkmark'),
-        enabled: eligibility.canAddTodo
+        enabled: canWrite && eligibility.canAddTodo
       },
       {
         id: 'merge',
         label: tr('batch_action_merge'),
         symbol: $r('sys.symbol.arrow_triangle_merge'),
-        enabled: eligibility.canMerge && canMergeCount(this.workspace.selectedIds.length)
+        enabled: canWrite && eligibility.canMerge && canMergeCount(this.workspace.selectedIds.length)
       },
       {
         id: 'handoff',
@@ -797,6 +834,10 @@ export struct InboxWorkspacePage {
   private handleInboxBatchAction(actionId: string): void {
     if (actionId === 'done') {
       void this.bulkSelected('done');
+    } else if (actionId === 'reopen') {
+      void this.bulkSelected('reopen');
+    } else if (actionId === 'dismiss') {
+      void this.bulkSelected('dismiss');
     } else if (actionId === 'todo') {
       this.openTodoDueFor(this.workspace.selectedItemTargets());
     } else if (actionId === 'merge') {
@@ -807,6 +848,7 @@ export struct InboxWorkspacePage {
       if (picked.length === 1) {
         this.workspace.exitSelecting();
         this.batchAnchorId = '';
+        this.shiftHeld = false;
         this.openHandoffForRow(picked[0]);
       } else if (picked.length > 1) {
         const snippets = picked.map((r: ResourceRow) => formatCrossPaneComposerSnippet({
@@ -819,10 +861,20 @@ export struct InboxWorkspacePage {
         }));
         this.workspace.exitSelecting();
         this.batchAnchorId = '';
+        this.shiftHeld = false;
         Haptics.success();
         this.onBatchHandoffPrompt(snippets.join('\n\n'), picked.length);
       }
     }
+  }
+
+  private inboxSectionKey(section: BoundInboxSection): string {
+    const selectedInSection = this.workspace.selecting
+      ? section.rows.filter((b: BoundRow<ResourceRow>) => this.workspace.selectedIds.includes(b.value.id)).length
+      : 0;
+    const focusId = this.focusedInboxId();
+    const hasFocus = !!focusId && section.rows.some((b: BoundRow<ResourceRow>) => b.value.id === focusId);
+    return section.key + ':' + (this.workspace.selecting ? 's' : 'n') + ':' + String(selectedInSection) + ':' + (hasFocus ? focusId : '0');
   }
 
   @Monitor('keyboardSeq')
@@ -848,6 +900,7 @@ export struct InboxWorkspacePage {
     } else if (this.keyboardCommand === 'escape' && this.workspace.selecting) {
       this.workspace.exitSelecting();
       this.batchAnchorId = '';
+      this.shiftHeld = false;
     }
   }
 
@@ -857,14 +910,22 @@ export struct InboxWorkspacePage {
       return;
     }
     if (event.type !== KeyType.Down) return;
-    const ctrlOrMeta = event.metaKey > 0 || (event.getModifierKeyState ? event.getModifierKeyState(['Ctrl']) === true : false);
-    if (ctrlOrMeta && event.keyCode === KeyCode.KEYCODE_A) {
+    let ctrlOrMeta = event.metaKey > 0;
+    if (!ctrlOrMeta) {
+      try {
+        ctrlOrMeta = event.getModifierKeyState ? (event.getModifierKeyState(['Ctrl']) === true) : false;
+      } catch (_) {
+        ctrlOrMeta = false;
+      }
+    }
+    if (ctrlOrMeta && event.keyCode === KeyCode.KEYCODE_A && !this.environment.hasActiveTextInput && !this.searchInputFocused) {
       this.selectAllVisibleInbox();
       Haptics.selection();
       event.stopPropagation();
     } else if (event.keyCode === KeyCode.KEYCODE_ESCAPE && this.workspace.selecting) {
       this.workspace.exitSelecting();
       this.batchAnchorId = '';
+      this.shiftHeld = false;
       event.stopPropagation();
     }
   }
@@ -1421,11 +1482,11 @@ export struct InboxWorkspacePage {
           .draggable(!this.workspace.selecting && binding.value.kind === 'inbox')
           .onDragStart((event: DragEvent): DragItemInfo => this.startInboxRowDrag(event, binding.value))
           .bindContextMenu(this.rowContextMenu(binding.value), ResponseType.LongPress)
-          .onClick(() => {
+          .onClick((event: ClickEvent) => {
             if (this.workspace.selecting) {
               if (binding.value.kind === 'inbox') {
                 Haptics.selection();
-                this.toggleInboxSelectionWithShift(binding.value.id);
+                this.toggleInboxSelectionWithShift(binding.value.id, event);
               }
               return;
             }
@@ -1434,7 +1495,7 @@ export struct InboxWorkspacePage {
         }, (binding: BoundRow<ResourceRow>) => binding.key + ':' + (this.workspace.selecting ? 's' : 'n') + ':' + (this.workspace.selectedIds.includes(binding.value.id) ? '1' : '0') + ':' + (this.focusedInboxId() === binding.value.id ? 'f' : '0'))
             }
           }
-        },(section:BoundInboxSection) => section.key + ':' + (this.workspace.selecting ? 's' : 'n') + ':' + String(this.workspace.selectedIds.length) + ':' + this.focusedInboxId())
+        },(section:BoundInboxSection) => this.inboxSectionKey(section))
         if (this.workspace.statusFilter === 'done' && !this.workspace.historyEnded && (this.workspace.haveDoneDays || this.workspace.doneItems.length)) ListItemGroup() {
           ListItem() {
             Button(tr('flow_inbox_older_done'),{buttonStyle:ButtonStyleMode.TEXTUAL})
@@ -1459,6 +1520,7 @@ export struct InboxWorkspacePage {
       Row() { this.inboxSearch(true) }.width('100%').padding({left:this.inboxSidePadding(),right:this.inboxSidePadding(),top:3,bottom:8})
     }.width('100%').height('100%').backgroundColor(Colors.grouped)
       .onAreaChange((_old: Area, area: Area) => { const w = Number(area.width); if (Number.isFinite(w) && w > 0 && Math.abs(w - this.paneWidth) > 0.5) this.paneWidth = w; })
+      .onBlur(() => { this.shiftHeld = false; })
       .onKeyEvent((event: KeyEvent) => this.handleInboxListKey(event))
 
     if (this.workspace.selecting) {
@@ -1471,7 +1533,7 @@ export struct InboxWorkspacePage {
           barIdentity: 'inbox.batch.bar',
           onSelectAll: () => { this.selectAllVisibleInbox(); },
           onClearAll: () => { this.clearInboxSelection(); },
-          onCancel: () => { this.workspace.exitSelecting(); this.batchAnchorId = ''; },
+          onCancel: () => { this.workspace.exitSelecting(); this.batchAnchorId = ''; this.shiftHeld = false; },
           onAction: (actionId: string) => { this.handleInboxBatchAction(actionId); }
         })
       }

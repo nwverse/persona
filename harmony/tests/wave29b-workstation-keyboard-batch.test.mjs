@@ -270,21 +270,33 @@ test('DragDropPayload round-trips typed inbox/todo/code payloads safely while pr
   assert.equal(formatCodeFileMention(fileParsed.path, fileParsed.cwd), '@harmony/entry/src/main/ets/pages/Index.ets');
   assert.equal(formatCodeFileMention('/repo/my file.ts', '/repo'), '@"my file.ts"');
 
-  // Security guards reject traversal and malformed payloads
+  // Security guards reject traversal and malformed payloads AND never fall through as plain text (B5)
   assert.equal(isSafeCodeFilePath('/repo/../etc/passwd'), false);
   assert.equal(isSafeCodeFilePath('/repo/%2e%2e/secret'), false);
-  assert.equal(parseCrossPaneDrop(CROSS_PANE_ENVELOPE_PREFIX + JSON.stringify({ kind: 'code_file', path: '../secret', name: 'secret' })), null);
+  const traversalEnvelope = CROSS_PANE_ENVELOPE_PREFIX + JSON.stringify({ kind: 'code_file', path: '../secret', name: 'secret' });
+  const malformedEnvelope = CROSS_PANE_ENVELOPE_PREFIX + '{invalid';
+  assert.equal(parseCrossPaneDrop(traversalEnvelope), null);
   assert.equal(parseCrossPaneDrop('plain user text'), null);
-  assert.equal(parseCrossPaneDrop(CROSS_PANE_ENVELOPE_PREFIX + '{invalid'), null);
+  assert.equal(parseCrossPaneDrop(malformedEnvelope), null);
 
-  // Mixed records keep ordinary plain-text & URI drops intact
+  const rejectedOnly = extractCrossPanePayloads([
+    { kind: 'text', text: traversalEnvelope },
+    { kind: 'text', text: malformedEnvelope }
+  ]);
+  assert.equal(rejectedOnly.structured.length, 0);
+  assert.equal(rejectedOnly.remainingRecords.length, 0);
+  assert.equal(rejectedOnly.rejectedCount, 2);
+
+  // Mixed records keep ordinary plain-text & URI drops intact while dropping invalid envelopes
   const split = extractCrossPanePayloads([
     { kind: 'text', text: fileEncoded },
+    { kind: 'text', text: traversalEnvelope },
     { kind: 'text', text: 'Please inspect this file' },
     { kind: 'file', uri: 'file:///data/storage/el2/base/haps/entry/cache/report.png' }
   ]);
   assert.equal(split.structured.length, 1);
   assert.equal(split.structured[0].kind, 'code_file');
+  assert.equal(split.rejectedCount, 1);
   assert.equal(split.remainingRecords.length, 2);
 
   const sanitized = sanitizeDropRecords(split.remainingRecords);
@@ -522,4 +534,118 @@ test('workstation_keyboard_batch.json has 4-locale parity, 0 duplicates, 0 colli
       assert.equal(allLocaleKeys.get(loc).has(key), true, `${loc} missing referenced tr() key: ${key}`);
     }
   }
+});
+
+test('Wave 29B review regressions B1-B7 & P1-P8: text focus guard, hover safety, detached tabs, HUD height, batch completeness, and zero unused i18n keys', () => {
+  // P4: narrow window never steals width below detailMinVp
+  const tight = computeInspectorWidthBounds(640, 200, 320);
+  assert.equal(tight.maxWidth, 120);
+  assert.equal(tight.minWidth, 120);
+  assert.ok(200 + tight.maxWidth + 320 <= 640);
+  const zeroRoom = computeInspectorWidthBounds(500, 240, 320);
+  assert.equal(zeroRoom.maxWidth, 0);
+  assert.equal(zeroRoom.minWidth, 0);
+
+  // B1: explicit activeTextInputCount on NativeEnvironment + list shortcut context & Ctrl+A focus guards
+  const envSrc = readEts('platform/NativeEnvironment.ets');
+  assert.match(envSrc, /@Trace activeTextInputCount: number = 0;/);
+  assert.match(envSrc, /get hasActiveTextInput\(\): boolean/);
+  assert.match(envSrc, /enterTextInput\(\): void/);
+  assert.match(envSrc, /leaveTextInput\(\): void/);
+
+  const index = readEts('pages/Index.ets');
+  assert.match(index, /this\.environment\.hasActiveTextInput/);
+  const listCtxFn = index.slice(index.indexOf('private isListShortcutContextActive('), index.indexOf('private handleDropPayloadOnAgent('));
+  assert.match(listCtxFn, /this\.hasCompetingModalOverlay\(\)/);
+  assert.match(listCtxFn, /this\.model\.section === 5/);
+  assert.doesNotMatch(listCtxFn, /this\.model\.section === 3/);
+  assert.match(listCtxFn, /if \(this\.wide\(\)\)[\s\S]*this\.focusedPane === 'master'/);
+
+  const conv = readEts('components/Conversation.ets');
+  assert.match(conv, /this\.environment\.enterTextInput\(\)/);
+  assert.match(conv, /this\.environment\.leaveTextInput\(\)/);
+  assert.match(conv, /split\.rejectedCount \+ payload\.rejectedCount/);
+  assert.match(conv, /droppedChipsTargetKey/);
+
+  // B2: hoverTabletopDeck ownerApprovalPhrase / secret guard + unified target + TOCTOU re-verify
+  assert.match(index, /interactionOwnerApprovalPhrase\(dec\)/);
+  assert.match(index, /interactionIsSecretHandoff\(dec\)/);
+  assert.match(index, /interactionIsSecretRun\(dec\)/);
+  assert.match(index, /private resolveHoverPendingTarget\(\): HoverPendingTarget \| undefined/);
+  assert.match(index, /confirmHoverQuickApproval\(approve: boolean, snapshot: HoverPendingTarget\)/);
+  assert.match(index, /live\.raw !== expected\.raw/);
+
+  // B3: detachedWideCodePane wires onWorkspaceReady + SessionTools monitors initialTab
+  assert.match(index, /this\.detachedCodeWorkspace\?\.selectTab\(tab\)/);
+  assert.match(index, /this\.detachedCodeWorkspace = ws/);
+  const tools = readEts('components/SessionTools.ets');
+  assert.match(tools, /@Monitor\('initialTab'\)/);
+  assert.match(tools, /this\.env\.enterTextInput\(\)/);
+
+  // B4: ShortcutCheatSheetHud gives explicit height so Scroll().layoutWeight(1) never collapses
+  const hud = readEts('components/ShortcutCheatSheetHud.ets');
+  assert.match(hud, /\.height\(this\.isWide \? '78%' : '82%'\)/);
+
+  // B6: PhoneAllChats Mark Seen calls /seen and Archive checks phone_chat_archived notice
+  const chats = readEts('components/PhoneAllChats.ets');
+  assert.match(chats, /private async markConversationRowSeen\(/);
+  assert.match(chats, /if \(!this\.model\.connected\) return false;/);
+  assert.match(chats, /this\.actions\.notice === 'phone_chat_archived' && !this\.actions\.failure/);
+  assert.match(chats, /!this\.env\.hasActiveTextInput/);
+
+  // B7: Inbox reopen/dismiss + canWrite, Todo reconcile + canMove + open handoff, Agent taskSections + reconcile + padding 132, Index batch handoff nav
+  const inbox = readEts('components/InboxWorkspacePage.ets');
+  assert.match(inbox, /id:\s*'reopen'/);
+  assert.match(inbox, /id:\s*'dismiss'/);
+  assert.match(inbox, /const canWrite = this\.model\.connected && this\.workspace\.canWrite\(\)/);
+  assert.match(inbox, /!this\.environment\.hasActiveTextInput && !this\.searchInputFocused/);
+  assert.match(inbox, /inboxSectionKey\(/);
+
+  const todos = readEts('components/TodoWorkspacePage.ets');
+  assert.match(todos, /reconcileBatchSelection\(this\.batchSelection, this\.visibleTodoIds\(\)\)/);
+  assert.match(todos, /this\.workspace\.canMove\(todo\)/);
+  assert.match(todos, /!this\.completionShown\(todo\)/);
+  assert.match(todos, /!this\.env\.hasActiveTextInput && !this\.searchInputFocused/);
+  assert.match(todos, /todoSectionKey\(/);
+
+  const agents = readEts('components/AgentListPage.ets');
+  assert.match(agents, /reconcileBatchSelection\(this\.batchSelection, this\.visibleAgentIds\(\)\)/);
+  assert.match(agents, /for \(const section of this\.taskSections\)/);
+  assert.match(agents, /taskSectionKey\(section\)/);
+  assert.match(agents, /bottom: this\.batchSelection\.active \? 132 : Tokens\.listTail/);
+  assert.match(agents, /this\.activateSearch\(\)/);
+  assert.match(agents, /dnd_drop_hint_agent/);
+  assert.match(agents, /!this\.environment\.hasActiveTextInput && !this\.searchInputFocused/);
+
+  const batchHandoffFn = index.slice(index.indexOf('private handleBatchHandoffPrompt('), index.indexOf('@Monitor(\'detailModel\''));
+  assert.match(batchHandoffFn, /this\.detailModel\.canSend\(\)/);
+  assert.match(batchHandoffFn, /this\.shownName !== 'resources'/);
+  assert.match(batchHandoffFn, /this\.ensureMainDestination\(\)/);
+
+  // P2, P5, P8: chat focus ring fixed master spacer, IME guard in QuickCommandSheet, real @Trace fields in hover @Monitor
+  assert.match(index, /\.width\(this\.effectiveMasterWidthVp\(\)\)\s*\n\s*\.height\(2\)\s*\n\s*\.backgroundColor\(this\.focusedPane === 'master' \? Colors\.link : Color\.Transparent\)/);
+  assert.doesNotMatch(index, /@Monitor\('hoverSplit\.active'/);
+  assert.match(index, /@Monitor\('environment\.foldStatus', 'environment\.foldDisplayMode', 'environment\.creaseHeightPx'/);
+
+  const quick = readEts('components/QuickCommandSheet.ets');
+  assert.match(quick, /searchComposing/);
+  assert.match(quick, /if \(this\.searchComposing\) return false;/);
+
+  // P7: zero unused keys in workstation_keyboard_batch.json across all ETS/TS sources
+  const ourStrings = JSON.parse(readFileSync(new URL('base/element/workstation_keyboard_batch.json', resRoot), 'utf8')).string;
+  const allSources = [
+    readEts('pages/Index.ets'),
+    readEts('components/FoldInspectorPanel.ets'),
+    readEts('components/QuickCommandSheet.ets'),
+    readEts('components/ShortcutCheatSheetHud.ets'),
+    readEts('components/BatchSelectionBar.ets'),
+    readEts('components/Conversation.ets'),
+    readEts('components/InboxWorkspacePage.ets'),
+    readEts('components/TodoWorkspacePage.ets'),
+    readEts('components/AgentListPage.ets'),
+    readEts('components/PhoneAllChats.ets'),
+    readEts('core/KeyboardShortcuts.ts')
+  ].join('\n');
+  const unused = ourStrings.map((e) => e.name).filter((name) => !allSources.includes(`'${name}'`));
+  assert.deepEqual(unused, [], `Unused keys in workstation_keyboard_batch.json: ${unused.join(', ')}`);
 });

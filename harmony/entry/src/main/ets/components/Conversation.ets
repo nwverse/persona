@@ -431,6 +431,10 @@ export struct Conversation {
   @Local takingOver: boolean = false;
   @Local private dropHighlighted: boolean = false;
   @Local private droppedRefChips: CrossPaneDropPayload[] = [];
+  private droppedRefSnippets: Map<string, string> = new Map();
+  private droppedChipsTargetKey: string = '';
+  private inlineTextInputActive: boolean = false;
+  private pageTextInputActive: boolean = false;
   @Local private talkMode: boolean = false;
   @Local private talkOverlayVisible: boolean = false;
   @Local private talkOverlayPhase: TalkCapsulePhase = 'idle';
@@ -1349,6 +1353,17 @@ export struct Conversation {
       if (lines !== this.inlineDraftLines) this.inlineDraftLines = lines;
     }
   };
+  private setComposerTextInputFocus(page: boolean, focused: boolean): void {
+    if (page) {
+      if (this.pageTextInputActive === focused) return;
+      this.pageTextInputActive = focused;
+    } else {
+      if (this.inlineTextInputActive === focused) return;
+      this.inlineTextInputActive = focused;
+    }
+    if (focused) this.environment.enterTextInput();
+    else this.environment.leaveTextInput();
+  }
   private focusInlineEditor(): void {
     this.fieldFocused = true;
     if (!this.inlineLayoutObserver) {
@@ -3071,6 +3086,8 @@ export struct Conversation {
     this.syncSpaceCategories();
   }
   aboutToDisappear(): void {
+    this.setComposerTextInputFocus(false, false);
+    this.setComposerTextInputFocus(true, false);
     this.fieldHoldCatcher?.cancel();
     this.releaseInlineLayout();
     this.mounted = false; if (this.resumeHistory) this.releaseHistoryRendering();
@@ -5546,7 +5563,8 @@ export struct Conversation {
             .placeholderFont({size:String(this.readingSize.shellPoints)+'vp'}).fontColor(Colors.ink)
             .lineHeight(String(this.readingSize.advance)+'vp').letterSpacing(String(this.draftTracking)+'vp').wordBreak(WordBreak.BREAK_WORD).backgroundColor(Color.Transparent).caretColor(Colors.link)
             .padding({left:6,right:6,top:Tokens.gap,bottom:Tokens.gap}).enabled(!this.sending && !this.model.draftLoading)
-            .onFocus(() => this.draftEditorFocused=true).onBlur(() => this.draftEditorFocused=false)
+            .onFocus(() => { this.draftEditorFocused=true; this.setComposerTextInputFocus(true, true); })
+            .onBlur(() => { this.draftEditorFocused=false; this.setComposerTextInputFocus(true, false); })
             .onKeyPreIme((event: KeyEvent) => this.observeReturnModifiers(event))
             .onTextSelectionChange((start:number,end:number) => { if (this.draftEditorOpen && this.draftEditorCurrent()) this.rememberSelection(start,end); })
             .onChange((text:string) => { if (this.draftEditorOpen && text !== this.model.draft && this.draftEditorCurrent()) this.model.updateDraft(text); })
@@ -5850,14 +5868,33 @@ export struct Conversation {
 
   private removeDroppedRefChip(target: CrossPaneDropPayload): void {
     const key = this.dropChipKey(target);
+    const snippet = this.droppedRefSnippets.get(key) || formatCrossPaneComposerSnippet(target);
+    this.droppedRefSnippets.delete(key);
     this.droppedRefChips = this.droppedRefChips.filter((item: CrossPaneDropPayload) => this.dropChipKey(item) !== key);
+    if (snippet && this.model.draft.includes(snippet)) {
+      const idx = this.model.draft.indexOf(snippet);
+      const before = this.model.draft.slice(0, idx);
+      const after = this.model.draft.slice(idx + snippet.length);
+      const joined = (before.replace(/[ \t]+$/, '') + (before.trim() && after.trim() && !before.endsWith('\n') && !after.startsWith('\n') ? '\n' : '') + after.replace(/^[ \t]+/, '')).replace(/\n{3,}/g, '\n\n').trim();
+      this.model.updateDraft(joined);
+    }
     Haptics.tap();
   }
 
   @Monitor('model.selected', 'model.draft')
   syncDroppedChipsState(): void {
+    const currentKey = this.model.selected?.key() || '';
+    if (currentKey !== this.droppedChipsTargetKey) {
+      this.droppedChipsTargetKey = currentKey;
+      if (this.droppedRefChips.length > 0 || this.droppedRefSnippets.size > 0) {
+        this.droppedRefChips = [];
+        this.droppedRefSnippets.clear();
+      }
+      return;
+    }
     if (!this.model.draft.trim() && this.droppedRefChips.length > 0) {
       this.droppedRefChips = [];
+      this.droppedRefSnippets.clear();
     }
   }
 
@@ -5877,6 +5914,12 @@ export struct Conversation {
     let handled = 0;
     let firstStructured: CrossPaneDropPayload | undefined = undefined;
     if (split.structured.length > 0) {
+      const currentKey = this.model.selected?.key() || '';
+      if (currentKey !== this.droppedChipsTargetKey) {
+        this.droppedChipsTargetKey = currentKey;
+        this.droppedRefChips = [];
+        this.droppedRefSnippets.clear();
+      }
       let nextDraft = this.model.draft;
       const nextChips = this.droppedRefChips.slice();
       const existingKeys = new Set<string>(nextChips.map((item: CrossPaneDropPayload) => this.dropChipKey(item)));
@@ -5889,6 +5932,7 @@ export struct Conversation {
           nextDraft = mergeDroppedTextIntoDraft(nextDraft, snippet, Tokens.maxMessage);
         }
         const chipKey = this.dropChipKey(item);
+        this.droppedRefSnippets.set(chipKey, snippet);
         if (!existingKeys.has(chipKey)) {
           existingKeys.add(chipKey);
           nextChips.push(item);
@@ -5910,9 +5954,10 @@ export struct Conversation {
       this.attachments.addDroppedUris(payload.uris).catch(() => {});
       handled++;
     }
+    const totalRejected = split.rejectedCount + payload.rejectedCount;
     if (handled === 0) {
       event.setResult(DragResult.DRAG_FAILED);
-      if (payload.rejectedCount > 0 || (this.model.demo && payload.uris.length > 0)) {
+      if (totalRejected > 0 || (this.model.demo && payload.uris.length > 0)) {
         toastCenter.error(tr('composer_drop_rejected'));
       }
       return;
@@ -6329,8 +6374,8 @@ export struct Conversation {
                 .height(this.expandedComposer() ? this.expandedFieldHeight() : this.composerActionSize())
                 .enabled(!this.sending && !this.model.draftLoading && !this.fieldHoldActive)
                 .hitTestBehavior(this.fieldHoldActive ? HitTestMode.None : HitTestMode.Default)
-                .onFocus(() => { this.focusInlineEditor(); this.talkMode = false; })
-                .onBlur(() => { this.releaseInlineLayout(); this.fieldFocused=false;this.composingReturn=false;this.returnKeyMode='';this.modifierRevision++;this.allowLineBreak=false;this.inputRevision++; })
+                .onFocus(() => { this.focusInlineEditor(); this.setComposerTextInputFocus(false, true); this.talkMode = false; })
+                .onBlur(() => { this.setComposerTextInputFocus(false, false); this.releaseInlineLayout(); this.fieldFocused=false;this.composingReturn=false;this.returnKeyMode='';this.modifierRevision++;this.allowLineBreak=false;this.inputRevision++; })
                 .enterKeyType(this.look.returnSends ? EnterKeyType.Send : EnterKeyType.NEW_LINE).enablePreviewText(true)
                 .onKeyPreIme((event:KeyEvent) => this.observeReturnModifiers(event))
                 .onWillChange((change:EditableTextChangeValue) => { this.observeComposition(change.previewText); return true; })

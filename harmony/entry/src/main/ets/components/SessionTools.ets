@@ -128,12 +128,31 @@ export struct SessionTools {
   private previewCopies: FilePreviewCopy[] = [];
   private folderScroller:Scroller = new Scroller();
   private folderPlacement:string = '';
+  private pathInputFocused: boolean = false;
+  private queryInputFocused: boolean = false;
+  private terminalInputFocused: boolean = false;
   @Event onWorkspaceReady: (workspace: SessionWorkspace | undefined) => void = (_workspace: SessionWorkspace | undefined) => {};
   @Event onOpenLink: (address: string) => void = (_address: string) => {};
+
+  private setToolInputFocus(slot: 'path' | 'query' | 'terminal', focused: boolean): void {
+    const prev = slot === 'path' ? this.pathInputFocused : slot === 'query' ? this.queryInputFocused : this.terminalInputFocused;
+    if (prev === focused) return;
+    if (slot === 'path') this.pathInputFocused = focused;
+    else if (slot === 'query') this.queryInputFocused = focused;
+    else this.terminalInputFocused = focused;
+    if (focused) this.env.enterTextInput();
+    else this.env.leaveTextInput();
+  }
 
   aboutToAppear(): void {
     this.bindWorkspace();
     if (this.initialFile) { this.fileOpen = true; this.workspace.openFile(this.initialFile, this.initialFile.split('/').pop() || this.initialFile); }
+  }
+
+  @Monitor('initialTab') initialTabChanged(): void {
+    if (this.workspace) {
+      this.workspace.selectTab(this.initialTab);
+    }
   }
 
   private bindWorkspace(): void {
@@ -155,6 +174,9 @@ export struct SessionTools {
   }
 
   aboutToDisappear(): void {
+    this.setToolInputFocus('path', false);
+    this.setToolInputFocus('query', false);
+    this.setToolInputFocus('terminal', false);
     this.workspace.hide();
     this.previewPixels?.release(); this.previewPixels = undefined;
     this.onWorkspaceReady(undefined);
@@ -1152,6 +1174,8 @@ export struct SessionTools {
           .fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .placeholderFont({size:Tokens.cappedFontVp('secondary', this.env.fontScale, this.isCompact)}).placeholderColor(Colors.secondary).fontColor(Colors.ink)
           .backgroundColor(Colors.control).borderRadius(Tokens.radiusControl)
+          .onFocus(() => this.setToolInputFocus('path', true))
+          .onBlur(() => this.setToolInputFocus('path', false))
           .onChange((v:string) => this.pathDraft=v).onSubmit(() => this.openPath()).id('session.files.path_input')
         Button(tr('open'),{buttonStyle:ButtonStyleMode.TEXTUAL}).constraintSize({minHeight:44}).fontSize(Tokens.typeSize('buttonSecondary', this.isCompact)).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.navigationTextMaxScale)
           .onClick(() => this.openPath()).id('session.files.open')
@@ -1163,6 +1187,8 @@ export struct SessionTools {
             .placeholderFont({size:Tokens.interfaceFontVp(15, this.env.fontScale)}).placeholderColor(Colors.secondary).fontColor(Colors.ink).searchIcon({size:'15vp'})
             .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
             .cancelButton({style:CancelButtonStyle.INVISIBLE}).backgroundColor(Color.Transparent).layoutWeight(1)
+            .onFocus(() => this.setToolInputFocus('query', true))
+            .onBlur(() => this.setToolInputFocus('query', false))
             .onChange((v:string) => { this.fileQuery=v; if (v.trim()) this.workspace.loadFileIndex(); }).id('session.files.query')
           if (this.fileQuery.length) {
             Button({type:ButtonType.Normal}) {
@@ -2495,6 +2521,8 @@ export struct SessionTools {
               .layoutWeight(1).constraintSize({ minHeight: 42, maxHeight: 84 }).backgroundColor(Color.Transparent)
               .fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
               .placeholderFont({ size: Tokens.cappedFontVp('secondary', this.env.fontScale, this.isCompact) }).fontColor(Colors.ink).placeholderColor(Colors.secondary)
+              .onFocus(() => this.setToolInputFocus('terminal', true))
+              .onBlur(() => this.setToolInputFocus('terminal', false))
               .onChange((value: string) => this.terminalInput = value)
             Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('send')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('send', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('send')).bindTips(tr('send')).onClick(() => { Haptics.tap(); this.sendTerminalInput(); }).enabled(!this.workspace.textKeyBusy)
           }

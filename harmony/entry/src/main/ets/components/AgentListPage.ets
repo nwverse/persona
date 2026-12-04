@@ -10,6 +10,7 @@ import {
   enterBatchSelection,
   exitBatchSelection,
   isBatchItemSelected,
+  reconcileBatchSelection,
   selectAllBatchItems,
   toggleBatchItem
 } from '../core/BatchSelection';
@@ -262,6 +263,8 @@ export struct AgentListPage {
   @Local private batchBusy: boolean = false;
   @Local private shiftHeld: boolean = false;
   @Local private focusedRowIndex: number = -1;
+  private searchInputFocused: boolean = false;
+  private renameInputFocused: boolean = false;
   private boundFamilies: Set<string> = new Set<string>();
   private familyGroups: Map<string, BoundAgentFamily[]> = new Map();
   @Local taskRowsByKey: Map<string,BoundAgentRow> = new Map();
@@ -374,7 +377,16 @@ export struct AgentListPage {
       this.needsTickTimer = setInterval(() => { this.needsTimeNow = Date.now(); }, 60000);
     }
   }
-  aboutToDisappear(): void { if (this.needsTickTimer !== -1) { clearInterval(this.needsTickTimer); this.needsTickTimer = -1; } this.listMoving = false; this.directoryPending = false; this.bindingsPending = false; this.stopClock(); if (!this.externalSearchControls) this.taskGrouping.clear(); this.stopDecisionEvents?.(); this.retireDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.closeSpaceOpen = false; this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); }
+  private setAgentInputFocus(kind: 'search' | 'rename', focused: boolean): void {
+    const prev = kind === 'search' ? this.searchInputFocused : this.renameInputFocused;
+    if (prev === focused) return;
+    if (kind === 'search') this.searchInputFocused = focused;
+    else this.renameInputFocused = focused;
+    if (focused) this.environment.enterTextInput();
+    else this.environment.leaveTextInput();
+  }
+
+  aboutToDisappear(): void { this.setAgentInputFocus('search', false); this.setAgentInputFocus('rename', false); this.shiftHeld = false; if (this.needsTickTimer !== -1) { clearInterval(this.needsTickTimer); this.needsTickTimer = -1; } this.listMoving = false; this.directoryPending = false; this.bindingsPending = false; this.stopClock(); if (!this.externalSearchControls) this.taskGrouping.clear(); this.stopDecisionEvents?.(); this.retireDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.closeSpaceOpen = false; this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); }
 
   private startClock(): void {
     this.clock = Date.now();
@@ -597,6 +609,9 @@ export struct AgentListPage {
       this.taskRowsByKey = mapped;
     } else if (this.taskRowsByKey?.size) this.taskRowsByKey = new Map();
     this.rowBindingOwner = this.model; this.rowBindingScope = scope;
+    if (this.batchSelection?.active) {
+      this.batchSelection = reconcileBatchSelection(this.batchSelection, this.visibleAgentIds());
+    }
   }
 
   private bindAgentRows(current: BoundAgentRow[], rows: BoundRow<ResourceRow>[], project: boolean): BoundAgentRow[] {
@@ -1219,13 +1234,29 @@ export struct AgentListPage {
   private visibleAgentRows(): ResourceRow[] {
     const out: ResourceRow[] = [];
     const seen = new Set<string>();
+    const addRow = (row: ResourceRow): void => {
+      if (!row || row.kind !== 'session') return;
+      const key = row.key();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(row);
+      }
+    };
     for (const group of this.groupBindings) {
       for (const rowBinding of this.displayRows(group)) {
-        const key = rowBinding.bound.value.key();
-        if (!seen.has(key)) {
-          seen.add(key);
-          out.push(rowBinding.bound.value);
+        addRow(rowBinding.bound.value);
+      }
+    }
+    if (this.workspace.groupingMode === 'todo' || this.workspace.groupingMode === 'direction') {
+      for (const section of this.taskSections) {
+        if (section.folded) continue;
+        for (const line of section.lines) {
+          if (line.row) addRow(line.row);
         }
+      }
+    } else if (this.workspace.groupingMode === 'repo') {
+      for (const row of this.workspace.unpinnedRows) {
+        addRow(row);
       }
     }
     return out;
@@ -1245,14 +1276,46 @@ export struct AgentListPage {
     Haptics.selection();
     if (this.batchSelection.active) {
       this.batchSelection = exitBatchSelection();
+      this.shiftHeld = false;
     } else {
       this.batchSelection = enterBatchSelection();
     }
   }
 
-  private toggleAgentSelected(row: ResourceRow): void {
+  private shiftFromClick(event?: ClickEvent): boolean {
+    let fromClick = false;
+    try {
+      fromClick = event?.getModifierKeyState ? (event.getModifierKeyState(['Shift']) === true) : false;
+    } catch (_) {
+      fromClick = false;
+    }
+    return fromClick || this.shiftHeld;
+  }
+
+  private toggleAgentSelected(row: ResourceRow, event?: ClickEvent): void {
     Haptics.selection();
-    this.batchSelection = toggleBatchItem(this.batchSelection, row.key(), this.visibleAgentIds(), this.shiftHeld);
+    this.batchSelection = toggleBatchItem(this.batchSelection, row.key(), this.visibleAgentIds(), this.shiftFromClick(event));
+  }
+
+  private agentGroupKey(binding: BoundAgentGroup): string {
+    const rows = this.displayRows(binding);
+    const selectedCount = this.batchSelection.active
+      ? rows.filter((r: BoundAgentRow) => isBatchItemSelected(this.batchSelection, r.bound.value.key())).length
+      : 0;
+    const hasDrop = !!this.dropTargetAgentKey && rows.some((r: BoundAgentRow) => r.bound.value.key() === this.dropTargetAgentKey);
+    const focusKey = this.focusedAgentKey();
+    const hasFocus = !!focusKey && rows.some((r: BoundAgentRow) => r.bound.value.key() === focusKey);
+    return binding.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' + String(selectedCount) + ':' + (hasDrop ? this.dropTargetAgentKey : '0') + ':' + (hasFocus ? focusKey : '0');
+  }
+
+  private taskSectionKey(section: AgentTaskSection): string {
+    const selectedCount = this.batchSelection.active
+      ? section.lines.filter((line) => isBatchItemSelected(this.batchSelection, line.row.key())).length
+      : 0;
+    const hasDrop = !!this.dropTargetAgentKey && section.lines.some((line) => line.row.key() === this.dropTargetAgentKey);
+    const focusKey = this.focusedAgentKey();
+    const hasFocus = !!focusKey && section.lines.some((line) => line.row.key() === focusKey);
+    return section.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' + String(selectedCount) + ':' + (hasDrop ? this.dropTargetAgentKey : '0') + ':' + (hasFocus ? focusKey : '0');
   }
 
   private selectedAgentRows(): ResourceRow[] {
@@ -1419,9 +1482,14 @@ export struct AgentListPage {
       Haptics.selection();
       this.batchSelection = selectAllBatchItems(this.visibleAgentIds());
     } else if (this.keyboardCommand === 'search') {
-      try { this.getUIContext().getFocusController().requestFocus('agents.search'); } catch (_) {}
+      if (this.compactRoot) {
+        this.activateSearch();
+      } else {
+        try { this.getUIContext().getFocusController().requestFocus('agents.search'); } catch (_) {}
+      }
     } else if (this.keyboardCommand === 'escape' && this.batchSelection.active) {
       this.batchSelection = exitBatchSelection();
+      this.shiftHeld = false;
     }
   }
 
@@ -1431,13 +1499,21 @@ export struct AgentListPage {
       return;
     }
     if (event.type !== KeyType.Down) return;
-    const ctrlOrMeta = event.metaKey > 0 || (event.getModifierKeyState ? event.getModifierKeyState(['Ctrl']) === true : false);
-    if (ctrlOrMeta && event.keyCode === KeyCode.KEYCODE_A && !this.rail) {
+    let ctrlOrMeta = event.metaKey > 0;
+    if (!ctrlOrMeta) {
+      try {
+        ctrlOrMeta = event.getModifierKeyState ? (event.getModifierKeyState(['Ctrl']) === true) : false;
+      } catch (_) {
+        ctrlOrMeta = false;
+      }
+    }
+    if (ctrlOrMeta && event.keyCode === KeyCode.KEYCODE_A && !this.rail && !this.environment.hasActiveTextInput && !this.searchInputFocused && !this.renameInputFocused) {
       this.batchSelection = selectAllBatchItems(this.visibleAgentIds());
       Haptics.selection();
       event.stopPropagation();
     } else if (event.keyCode === KeyCode.KEYCODE_ESCAPE && this.batchSelection.active) {
       this.batchSelection = exitBatchSelection();
+      this.shiftHeld = false;
       event.stopPropagation();
     }
   }
@@ -1941,9 +2017,9 @@ export struct AgentListPage {
       .accessibilityText([binding.presentation.provider,this.rowStatus(binding.presentation),this.rowTitle(binding),binding.presentation.rootTitle,
         this.rowTime(binding.presentation),this.unreadSideSpoken(binding.bound.value),binding.presentation.recentContent,binding.presentation.activitySource ? tr(binding.presentation.activitySource) : '',
         this.activityPlace(binding,groupId),binding.presentation.activity?.model || '',binding.presentation.activity?.todoTitle || ''].filter((part:string)=>!!part).join(' · '))
-      .onClick(() => {
+      .onClick((event: ClickEvent) => {
         if (this.batchSelection.active) {
-          this.toggleAgentSelected(binding.bound.value);
+          this.toggleAgentSelected(binding.bound.value, event);
           return;
         }
         this.openRow(binding.bound.value);
@@ -2149,7 +2225,9 @@ export struct AgentListPage {
               Text(this.rowTime(binding.presentation)).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
             }
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          if (!this.rail && binding.presentation.familySummary) {
+          if (!this.rail && this.dropTargetAgentKey === binding.bound.value.key()) {
+            PersonaStatusPill({ tone: 'needs', label: tr('dnd_drop_hint_agent') })
+          } else if (!this.rail && binding.presentation.familySummary) {
             Column() {
               FamilyDisclosureButton({ label:tr(binding.presentation.familyKind), count:binding.presentation.familyCount, summary:binding.presentation.familySummary, expanded:this.workspace.familyExpanded(binding.bound.value),
                 identity:binding.bound.value.key(), owner:this.rowTitle(binding), toggle:() => this.toggleFamilyRow(binding.bound.value) })
@@ -2225,9 +2303,9 @@ export struct AgentListPage {
         } : undefined,
         edgeEffect: SwipeEdgeEffect.Spring
       } : undefined)
-      .onClick(() => {
+      .onClick((event: ClickEvent) => {
         if (this.batchSelection.active) {
-          this.toggleAgentSelected(binding.bound.value);
+          this.toggleAgentSelected(binding.bound.value, event);
           return;
         }
         this.openRow(binding.bound.value);
@@ -2454,8 +2532,8 @@ export struct AgentListPage {
       .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).constraintSize({ minHeight: 44 }).margin(0)
       .cancelButton({style:this.workspace.search ? CancelButtonStyle.INPUT : CancelButtonStyle.INVISIBLE})
       .textFont({size:Tokens.interfaceFontVp(17,this.environment.fontScale)}).placeholderFont({size:Tokens.interfaceFontVp(17,this.environment.fontScale)}).caretStyle({color:Colors.action})
-      .onFocus(() => { if (this.compactRoot) { this.focusSearch = false; this.searchOpen = true; this.setSearchEditing(true); } })
-      .onBlur(() => { if (!this.workspace.search) this.setSearchEditing(false); })
+      .onFocus(() => { this.setAgentInputFocus('search', true); if (this.compactRoot) { this.focusSearch = false; this.searchOpen = true; this.setSearchEditing(true); } })
+      .onBlur(() => { this.setAgentInputFocus('search', false); if (!this.workspace.search) this.setSearchEditing(false); })
       .onChange((value: string) => { if (this.compactRoot) this.searchOpen = true; this.workspace.setSearch(value); })
       .onAppear(() => this.focusMountedSearch()).id('agents.search')
   }
@@ -2851,10 +2929,14 @@ export struct AgentListPage {
   @Builder renameForm() {
     Column({ space: Tokens.gap }) {
       TextInput({ text: this.renameTitle, placeholder: tr('agent_title') }).onChange((value: string) => this.renameTitle = value)
+        .onFocus(() => this.setAgentInputFocus('rename', true))
+        .onBlur(() => this.setAgentInputFocus('rename', false))
         .fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .constraintSize({ minHeight: Tokens.controlBar })
         .id('agents.rename_title')
       TextInput({ text: this.renameTab, placeholder: tr('agent_tab_name') }).onChange((value: string) => this.renameTab = value)
+        .onFocus(() => this.setAgentInputFocus('rename', true))
+        .onBlur(() => this.setAgentInputFocus('rename', false))
         .fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .constraintSize({ minHeight: Tokens.controlBar })
         .id('agents.rename_tab')
@@ -3069,7 +3151,7 @@ export struct AgentListPage {
               ).virtualScroll({totalCount:this.displayRows(binding).length,reusable:false})
             }.id('agents.group.' + binding.value.id)
             if (this.hasGroupOverflow(binding)) this.groupOverflow(binding)
-          }, (binding: BoundAgentGroup) => binding.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' + String(this.batchSelection.selectedIds.length) + ':' + this.dropTargetAgentKey + ':' + this.focusedAgentKey())
+          }, (binding: BoundAgentGroup) => this.agentGroupKey(binding))
         if (this.workspace.groupingMode === 'repo') {
           AgentRepositoryRows({model:this.model,workspace:this.workspace,catalog:this.projectCatalog,rows:this.workspace.unpinnedRows,
             rowActions:(row:ResourceRow,spaceName:string)=>{this.sessionMenu(row,spaceName);},
@@ -3080,11 +3162,11 @@ export struct AgentListPage {
             AgentTaskGroupRows({section:entry.item,workspace:this.workspace,phone:this.compactRoot && !this.rail,onOpen:(row:ResourceRow)=>this.openRow(row),
               onOpenTodo:(row:ResourceRow)=>this.onOpenTodo(row),
               rowContent:(row:ResourceRow,depth:number):void=>this.taskRow(row,depth)})
-          }).key((section:AgentTaskSection)=>section.key)
+          }).key((section:AgentTaskSection)=>this.taskSectionKey(section))
         } else if (!this.workspace.hasRows() && !this.workspace.loading && !this.workspace.awaitingSource()) ListItem() {
           Text(tr(this.workspace.search ? 'no_results' : 'empty')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).padding(Tokens.page).width('100%')
         }.id('agents.empty')
-      }.cachedCount(5).width('100%').height('100%').onSizeChange((_:SizeOptions,size:SizeOptions)=>{this.listWidth=Number(size.width);}).padding({ left: this.floatingStatusCards ? 0 : 12, right: this.floatingStatusCards ? 0 : 12, bottom: Tokens.listTail }).backgroundColor(Colors.grouped)
+      }.cachedCount(5).width('100%').height('100%').onSizeChange((_:SizeOptions,size:SizeOptions)=>{this.listWidth=Number(size.width);}).padding({ left: this.floatingStatusCards ? 0 : 12, right: this.floatingStatusCards ? 0 : 12, bottom: this.batchSelection.active ? 132 : Tokens.listTail }).backgroundColor(Colors.grouped)
         .onScrollStart(() => { this.listMoving = true; })
         .onScrollStop(() => this.finishListScroll())
         .onTouch((event: TouchEvent) => this.trackPull(event)).id('agents.list.'+this.workspace.groupingMode)
@@ -3183,6 +3265,7 @@ export struct AgentListPage {
         const y=Number(area.globalPosition.y);
         if (this.compactRoot && Math.abs(y-this.pageOriginY)>0.2) this.pageOriginY=y;
       })
+      .onBlur(() => { this.shiftHeld = false; })
       .onKeyEvent((event: KeyEvent) => this.handleAgentListKey(event))
 
     if (this.batchSelection.active && !this.rail) {
@@ -3195,7 +3278,7 @@ export struct AgentListPage {
           barIdentity: 'agents.batch.bar',
           onSelectAll: () => { this.batchSelection = selectAllBatchItems(this.visibleAgentIds()); },
           onClearAll: () => { this.batchSelection = clearBatchItems(this.batchSelection); },
-          onCancel: () => { this.batchSelection = exitBatchSelection(); },
+          onCancel: () => { this.batchSelection = exitBatchSelection(); this.shiftHeld = false; },
           onAction: (actionId: string) => { this.handleAgentBatchAction(actionId); }
         })
       }

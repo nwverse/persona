@@ -108,6 +108,7 @@ export struct TodoWorkspacePage {
   @Local private batchRescheduleOpen: boolean = false;
   @Local private shiftHeld: boolean = false;
   @Local private focusedRowIndex: number = -1;
+  private searchInputFocused: boolean = false;
   @Local private refreshing: boolean = false;
   @Local private footerInset: number = 0;
   @Local listWidth: number = 0;
@@ -174,7 +175,16 @@ export struct TodoWorkspacePage {
     this.syncRowBindings();
     this.openWorkspace();
   }
+  private setTodoSearchFocused(focused: boolean): void {
+    if (this.searchInputFocused === focused) return;
+    this.searchInputFocused = focused;
+    if (focused) this.env.enterTextInput();
+    else this.env.leaveTextInput();
+  }
+
   aboutToDisappear(): void {
+    this.setTodoSearchFocused(false);
+    this.shiftHeld = false;
     clearTimeout(this.seenNoticeTimer);
     if (this.nlpTimer !== -1) { clearTimeout(this.nlpTimer); this.nlpTimer = -1; }
     this.nlpGeneration++;
@@ -386,6 +396,9 @@ export struct TodoWorkspacePage {
       this.rowBindingOwner, this.model, this.rowBindingScope, scope);
     this.rowBindingOwner = this.model;
     this.rowBindingScope = scope;
+    if (this.batchSelection.active) {
+      this.batchSelection = reconcileBatchSelection(this.batchSelection, this.visibleTodoIds());
+    }
   }
 
   private statusOptions(): SelectOption[] {
@@ -1026,14 +1039,25 @@ export struct TodoWorkspacePage {
     if (this.batchSelection.active) {
       this.batchSelection = exitBatchSelection();
       this.batchRescheduleOpen = false;
+      this.shiftHeld = false;
     } else {
       this.batchSelection = enterBatchSelection();
     }
   }
 
-  private toggleTodoSelected(id: string): void {
+  private shiftFromClick(event?: ClickEvent): boolean {
+    let fromClick = false;
+    try {
+      fromClick = event?.getModifierKeyState ? (event.getModifierKeyState(['Shift']) === true) : false;
+    } catch (_) {
+      fromClick = false;
+    }
+    return fromClick || this.shiftHeld;
+  }
+
+  private toggleTodoSelected(id: string, event?: ClickEvent): void {
     Haptics.selection();
-    this.batchSelection = toggleBatchItem(this.batchSelection, id, this.visibleTodoIds(), this.shiftHeld);
+    this.batchSelection = toggleBatchItem(this.batchSelection, id, this.visibleTodoIds(), this.shiftFromClick(event));
   }
 
   private startTodoRowDrag(event: DragEvent, todo: TodoWorkspaceItem): DragItemInfo {
@@ -1057,7 +1081,7 @@ export struct TodoWorkspacePage {
     const meta: BatchDomainItemMeta[] = rows.map((todo: TodoWorkspaceItem): BatchDomainItemMeta => ({
       id: todo.id,
       done: this.completionShown(todo),
-      canReschedule: this.model.connected && !this.workspace.saving,
+      canReschedule: this.model.connected && !this.workspace.saving && this.workspace.canMove(todo),
       canHandoff: !this.completionShown(todo)
     }));
     const eligibility = computeBatchEligibility('todos', this.batchSelection.selectedIds, meta);
@@ -1110,6 +1134,7 @@ export struct TodoWorkspacePage {
         toastCenter.success(tr('batch_toast_todos_updated').replace('{count}', String(updated)));
         this.batchSelection = exitBatchSelection();
         this.batchRescheduleOpen = false;
+        this.shiftHeld = false;
       }
     } finally {
       this.batchBusy = false;
@@ -1117,7 +1142,7 @@ export struct TodoWorkspacePage {
   }
 
   private async runTodoBatchReschedule(preset: TodoReschedulePreset): Promise<void> {
-    const targets = this.selectedTodoItems();
+    const targets = this.selectedTodoItems().filter((todo: TodoWorkspaceItem) => this.workspace.canMove(todo));
     if (!targets.length || this.batchBusy) return;
     const due = computeTodoRescheduleDue(preset);
     this.batchBusy = true;
@@ -1132,6 +1157,7 @@ export struct TodoWorkspacePage {
         Haptics.success();
         toastCenter.success(tr('batch_toast_todos_rescheduled').replace('{count}', String(updated)));
         this.batchSelection = exitBatchSelection();
+        this.shiftHeld = false;
       }
     } finally {
       this.batchBusy = false;
@@ -1148,10 +1174,11 @@ export struct TodoWorkspacePage {
     } else if (actionId === 'reschedule') {
       this.batchRescheduleOpen = !this.batchRescheduleOpen;
     } else if (actionId === 'handoff') {
-      const picked = this.selectedTodoItems();
+      const picked = this.selectedTodoItems().filter((todo: TodoWorkspaceItem) => !this.completionShown(todo));
       this.batchRescheduleOpen = false;
       if (picked.length === 1) {
         this.batchSelection = exitBatchSelection();
+        this.shiftHeld = false;
         this.onCreateAgent(this.workspace.todoResource(picked[0]));
       } else if (picked.length > 1) {
         const snippets = picked.map((todo: TodoWorkspaceItem) => formatCrossPaneComposerSnippet({
@@ -1164,10 +1191,20 @@ export struct TodoWorkspacePage {
           manager: todo.manager
         }));
         this.batchSelection = exitBatchSelection();
+        this.shiftHeld = false;
         Haptics.success();
         this.onBatchHandoffPrompt(snippets.join('\n\n'), picked.length);
       }
     }
+  }
+
+  private todoSectionKey(section: BoundTodoSection): string {
+    const selectedInSection = this.batchSelection.active
+      ? section.rows.filter((b: BoundRow<TodoWorkspaceGroup>) => isBatchItemSelected(this.batchSelection, b.value.lead.id)).length
+      : 0;
+    const focusId = this.focusedTodoId();
+    const hasFocus = !!focusId && section.rows.some((b: BoundRow<TodoWorkspaceGroup>) => b.value.lead.id === focusId);
+    return section.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' + String(selectedInSection) + ':' + (hasFocus ? focusId : '0');
   }
 
   @Monitor('keyboardSeq')
@@ -1193,6 +1230,7 @@ export struct TodoWorkspacePage {
     } else if (this.keyboardCommand === 'escape' && this.batchSelection.active) {
       this.batchSelection = exitBatchSelection();
       this.batchRescheduleOpen = false;
+      this.shiftHeld = false;
     }
   }
 
@@ -1202,14 +1240,22 @@ export struct TodoWorkspacePage {
       return;
     }
     if (event.type !== KeyType.Down) return;
-    const ctrlOrMeta = event.metaKey > 0 || (event.getModifierKeyState ? event.getModifierKeyState(['Ctrl']) === true : false);
-    if (ctrlOrMeta && event.keyCode === KeyCode.KEYCODE_A) {
+    let ctrlOrMeta = event.metaKey > 0;
+    if (!ctrlOrMeta) {
+      try {
+        ctrlOrMeta = event.getModifierKeyState ? (event.getModifierKeyState(['Ctrl']) === true) : false;
+      } catch (_) {
+        ctrlOrMeta = false;
+      }
+    }
+    if (ctrlOrMeta && event.keyCode === KeyCode.KEYCODE_A && !this.env.hasActiveTextInput && !this.searchInputFocused) {
       this.batchSelection = selectAllBatchItems(this.visibleTodoIds());
       Haptics.selection();
       event.stopPropagation();
     } else if (event.keyCode === KeyCode.KEYCODE_ESCAPE && this.batchSelection.active) {
       this.batchSelection = exitBatchSelection();
       this.batchRescheduleOpen = false;
+      this.shiftHeld = false;
       event.stopPropagation();
     }
   }
@@ -1508,7 +1554,7 @@ export struct TodoWorkspacePage {
             .width(38)
             .height(44)
             .flexShrink(0)
-            .onClick(() => this.toggleTodoSelected(binding.value.lead.id))
+            .onClick((event: ClickEvent) => this.toggleTodoSelected(binding.value.lead.id, event))
             .id('todos.row.check.' + binding.value.lead.id)
           } else if (this.hubMode()) {
             Column() {
@@ -1578,7 +1624,7 @@ export struct TodoWorkspacePage {
             (binding.value.members.length>1 || binding.value.phone.canFileSeen && this.workspace.supportsSeen())))
             .onClick((event:ClickEvent) => {
               if (this.batchSelection.active) {
-                this.toggleTodoSelected(binding.value.lead.id);
+                this.toggleTodoSelected(binding.value.lead.id, event);
                 return;
               }
               this.openLeadAt(binding,event);
@@ -2571,6 +2617,8 @@ export struct TodoWorkspacePage {
           .fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
           .fontColor(Colors.ink).placeholderColor(Colors.tertiary).placeholderFont({size:Tokens.cappedFontVp('bodyUi', nativeEnvironment.fontScale, this.listCompact())})
           .backgroundColor(Color.Transparent).padding(0).constraintSize({minHeight:this.phoneMeasure(22,28)}).layoutWeight(1).enterKeyType(EnterKeyType.Search)
+          .onFocus(() => this.setTodoSearchFocused(true))
+          .onBlur(() => this.setTodoSearchFocused(false))
           .onChange((value:string) => this.workspace.setSearch(value)).id('todos.search')
         if (this.workspace.search) Button({type:ButtonType.Circle}) {
           SymbolGlyph($r('sys.symbol.xmark_circle_fill')).fontSize(Tokens.cappedFontVp('bodyUi', nativeEnvironment.fontScale, this.listCompact())).fontColor([Colors.secondary])
@@ -2645,7 +2693,10 @@ export struct TodoWorkspacePage {
         .placeholderFont({size:Tokens.cappedFontVp('bodyUi', nativeEnvironment.fontScale, this.listCompact())})
         .minFontScale(Tokens.typeMinScale('bodyUi'))
         .maxFontScale(Tokens.typeMaxScale('bodyUi')).width('100%').constraintSize({minHeight:Math.max(40,Math.ceil(24*Math.min(nativeEnvironment.fontScale,Tokens.interfaceScaleFor(17)))+8)})
-        .padding({left:Tokens.page,right:Tokens.page}).onChange((value:string) => this.workspace.setSearch(value)).id('todos.search')
+        .padding({left:Tokens.page,right:Tokens.page})
+        .onFocus(() => this.setTodoSearchFocused(true))
+        .onBlur(() => this.setTodoSearchFocused(false))
+        .onChange((value:string) => this.workspace.setSearch(value)).id('todos.search')
       if (this.hiddenWaitingCount) Column({space:4}) {
         Row({space:8}) {
           SymbolGlyph(Symbols.inbox).fontSize('16vp').fontColor([Colors.needs])
@@ -2679,7 +2730,7 @@ export struct TodoWorkspacePage {
               }
             }
           }.id(section.key)
-        }, (section: BoundTodoSection) => section.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' + String(this.batchSelection.selectedIds.length) + ':' + this.focusedTodoId())
+        }, (section: BoundTodoSection) => this.todoSectionKey(section))
         if (!this.sectionBindings.length && !this.workspace.loading) ListItemGroup() {
           ListItem() {
             Text(tr(this.workspace.search ? 'no_results' : 'empty'))
@@ -2695,6 +2746,7 @@ export struct TodoWorkspacePage {
       })
     }.width('100%').height('100%').backgroundColor(Colors.grouped)
       .onAreaChange((_:Area,area:Area)=>{ const w=Number(area.width); if (Number.isFinite(w) && w>0 && Math.abs(w-this.listWidth)>0.5) this.listWidth=w; })
+      .onBlur(() => { this.shiftHeld = false; })
       .onKeyEvent((event: KeyEvent) => this.handleTodoListKey(event))
 
     if (this.batchSelection.active) {
@@ -2708,7 +2760,7 @@ export struct TodoWorkspacePage {
           barIdentity: 'todos.batch.bar',
           onSelectAll: () => { this.batchSelection = selectAllBatchItems(this.visibleTodoIds()); },
           onClearAll: () => { this.batchSelection = clearBatchItems(this.batchSelection); },
-          onCancel: () => { this.batchSelection = exitBatchSelection(); this.batchRescheduleOpen = false; },
+          onCancel: () => { this.batchSelection = exitBatchSelection(); this.batchRescheduleOpen = false; this.shiftHeld = false; },
           onAction: (actionId: string) => { this.handleTodoBatchAction(actionId); }
         })
       }

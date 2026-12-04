@@ -146,6 +146,7 @@ export struct ShortcutCheatSheetHud {
         .scrollBar(BarState.Auto)
       }
       .width(this.isWide ? '88%' : '94%')
+      .height(this.isWide ? '78%' : '82%')
       .constraintSize({ maxWidth: 720, maxHeight: '84%' })
       .backgroundColor(Colors.elevatedGlass)
       .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)

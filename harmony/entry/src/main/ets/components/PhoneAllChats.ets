@@ -102,16 +102,59 @@ export struct PhoneAllChats {
   }
   private toggleChatBatchMode(): void {
     Haptics.selection();
-    if (this.batchSelection.active) this.batchSelection = exitBatchSelection();
-    else this.batchSelection = enterBatchSelection();
+    if (this.batchSelection.active) {
+      this.batchSelection = exitBatchSelection();
+      this.shiftHeld = false;
+    } else {
+      this.batchSelection = enterBatchSelection();
+    }
   }
-  private toggleChatSelected(key: string): void {
+  private shiftFromClick(event?: ClickEvent): boolean {
+    let fromClick = false;
+    try {
+      fromClick = event?.getModifierKeyState ? (event.getModifierKeyState(['Shift']) === true) : false;
+    } catch (_) {
+      fromClick = false;
+    }
+    return fromClick || this.shiftHeld;
+  }
+  private toggleChatSelected(key: string, event?: ClickEvent): void {
     Haptics.selection();
-    this.batchSelection = toggleBatchItem(this.batchSelection, key, this.visibleChatIds(), this.shiftHeld);
+    this.batchSelection = toggleBatchItem(this.batchSelection, key, this.visibleChatIds(), this.shiftFromClick(event));
+  }
+  private chatSeenTarget(row: ResourceRow): [string, string] {
+    const data = row.data();
+    const machine = row.machine || Wire.text(data, 'machine_id');
+    const session = row.session || Wire.text(data, 'session_id') || row.id;
+    return [machine, session];
   }
   private canMarkChatSeen(row: ResourceRow): boolean {
+    if (!this.model.connected) return false;
+    const pair = this.chatSeenTarget(row);
+    if (!pair[0] || !pair[1]) return false;
     const state = assistantChatState(row);
     return state === 'unread' || state === 'needs_you' || row.state === 'unread' || Wire.bool(row.data(), 'unread');
+  }
+  private async markConversationRowSeen(row: ResourceRow): Promise<boolean> {
+    if (!this.model.connected) return false;
+    const pair = this.chatSeenTarget(row);
+    const machine = pair[0], session = pair[1];
+    if (!machine || !session) return false;
+    const path = '/api/v1/sessions/' + encodeURIComponent(machine) + '/' + encodeURIComponent(session) + '/seen';
+    if (this.model.operationBlocked(path)) return false;
+    const generation = this.model.connectionGeneration(), scope = this.model.scope();
+    try {
+      await this.model.repo().call(
+        path,
+        'POST',
+        Wire.payload([], []),
+        '',
+        (): boolean => this.model.owns(generation, scope) && this.model.connected
+      );
+      return this.model.owns(generation, scope);
+    } catch (_) {
+      return false;
+    }
   }
   private selectedChatBindings(): BoundRow<ResourceRow>[] {
     const picked = new Set<string>(this.batchSelection.selectedIds);
@@ -150,25 +193,23 @@ export struct PhoneAllChats {
     if (!targets.length || this.batchBusy) return;
     this.batchBusy = true;
     let marked = 0;
+    let failed = 0;
     try {
       for (const binding of targets) {
-        const row = binding.value;
-        this.model.markSessionSeenOnOpen(row);
-        const machine = row.machine || Wire.text(row.data(), 'machine_id');
-        const session = row.session || Wire.text(row.data(), 'session_id') || row.id;
-        if (machine && session && this.model.connected) {
-          try {
-            const path = '/api/v1/sessions/' + encodeURIComponent(machine) + '/' + encodeURIComponent(session) + '/seen';
-            await this.model.repo().call(path, 'POST', Wire.payload([], []));
-          } catch (_) {}
-        }
-        marked++;
+        const ok = await this.markConversationRowSeen(binding.value);
+        if (ok) marked++;
+        else failed++;
       }
       if (marked > 0) {
         Haptics.success();
         toastCenter.success(tr('batch_toast_chats_seen').replace('{count}', String(marked)));
         this.batchSelection = exitBatchSelection();
+        this.shiftHeld = false;
         this.model.refresh().catch(() => {});
+      }
+      if (failed > 0 && marked === 0) {
+        Haptics.error();
+        toastCenter.error(tr(this.model.connected ? 'failed' : 'offline'));
       }
     } finally {
       this.batchBusy = false;
@@ -200,13 +241,15 @@ export struct PhoneAllChats {
       for (const binding of targets) {
         const target = new ChatActionTarget(this.model, binding.value);
         if (!this.actions.canChangeChat(target)) continue;
+        this.actions.clearNotice();
         await this.actions.archive(target);
-        if (!this.actions.failure) archived++;
+        if (this.actions.notice === 'phone_chat_archived' && !this.actions.failure) archived++;
       }
       if (archived > 0) {
         Haptics.success();
         toastCenter.success(tr('batch_toast_chats_archived').replace('{count}', String(archived)));
         this.batchSelection = exitBatchSelection();
+        this.shiftHeld = false;
       }
     } finally {
       this.batchBusy = false;
@@ -231,8 +274,16 @@ export struct PhoneAllChats {
     } else if (this.keyboardCommand === 'done' && this.focusedRowIndex >= 0 && this.rows[this.focusedRowIndex]) {
       const row = this.rows[this.focusedRowIndex].value;
       if (this.canMarkChatSeen(row)) {
-        this.model.markSessionSeenOnOpen(row);
-        Haptics.success();
+        void this.markConversationRowSeen(row).then((ok: boolean) => {
+          if (ok) {
+            Haptics.success();
+            toastCenter.success(tr('batch_toast_chats_seen').replace('{count}', '1'));
+            this.model.refresh().catch(() => {});
+          } else {
+            Haptics.error();
+            toastCenter.error(tr(this.model.connected ? 'failed' : 'offline'));
+          }
+        });
       }
     } else if (this.keyboardCommand === 'primary' && this.focusedRowIndex >= 0 && this.rows[this.focusedRowIndex]) {
       Haptics.selection();
@@ -242,6 +293,7 @@ export struct PhoneAllChats {
       this.batchSelection = selectAllBatchItems(this.visibleChatIds());
     } else if (this.keyboardCommand === 'escape' && this.batchSelection.active) {
       this.batchSelection = exitBatchSelection();
+      this.shiftHeld = false;
     }
   }
   private handleChatsListKey(event: KeyEvent): void {
@@ -250,13 +302,21 @@ export struct PhoneAllChats {
       return;
     }
     if (event.type !== KeyType.Down) return;
-    const ctrlOrMeta = event.metaKey > 0 || (event.getModifierKeyState ? event.getModifierKeyState(['Ctrl']) === true : false);
-    if (ctrlOrMeta && event.keyCode === KeyCode.KEYCODE_A) {
+    let ctrlOrMeta = event.metaKey > 0;
+    if (!ctrlOrMeta) {
+      try {
+        ctrlOrMeta = event.getModifierKeyState ? (event.getModifierKeyState(['Ctrl']) === true) : false;
+      } catch (_) {
+        ctrlOrMeta = false;
+      }
+    }
+    if (ctrlOrMeta && event.keyCode === KeyCode.KEYCODE_A && !this.env.hasActiveTextInput) {
       this.batchSelection = selectAllBatchItems(this.visibleChatIds());
       Haptics.selection();
       event.stopPropagation();
     } else if (event.keyCode === KeyCode.KEYCODE_ESCAPE && this.batchSelection.active) {
       this.batchSelection = exitBatchSelection();
+      this.shiftHeld = false;
       event.stopPropagation();
     }
   }
@@ -400,9 +460,9 @@ export struct PhoneAllChats {
           if (this.pressedRowKey === binding.key) this.pressedRowKey = '';
         }
       })
-      .accessibilityGroup(true).accessibilityText(this.spoken(binding.value)).onClick(() => {
+      .accessibilityGroup(true).accessibilityText(this.spoken(binding.value)).onClick((event: ClickEvent) => {
         if (this.batchSelection.active) {
-          this.toggleChatSelected(binding.key);
+          this.toggleChatSelected(binding.key, event);
           return;
         }
         Haptics.tap();
@@ -525,7 +585,7 @@ export struct PhoneAllChats {
             barIdentity: 'all_chats.batch.bar',
             onSelectAll: () => { this.batchSelection = selectAllBatchItems(this.visibleChatIds()); },
             onClearAll: () => { this.batchSelection = clearBatchItems(this.batchSelection); },
-            onCancel: () => { this.batchSelection = exitBatchSelection(); },
+            onCancel: () => { this.batchSelection = exitBatchSelection(); this.shiftHeld = false; },
             onAction: (actionId: string) => { this.handleChatBatchAction(actionId); }
           })
         }
@@ -539,6 +599,7 @@ export struct PhoneAllChats {
         const w = Number(area.width);
         if (Number.isFinite(w) && w > 0 && Math.abs(w - this.paneWidth) > 0.5) this.paneWidth = w;
       })
+      .onBlur(() => { this.shiftHeld = false; })
       .onKeyEvent((event: KeyEvent) => this.handleChatsListKey(event))
       .id('shell.all_chats')
   }

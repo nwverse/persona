@@ -116,7 +116,13 @@ import { ButtonStyles } from '../design/Controls';
 import { AgentWorkspace } from '../models/AgentWorkspace';
 import { AgentTaskGrouping } from '../models/AgentTaskGrouping';
 import { AgentDecisionCard, AgentDecisionQueue } from '../models/AgentDecisionQueue';
-import { interactionCanSubmit, interactionRequiresCardInput } from '../models/InteractionDecision';
+import {
+  interactionCanSubmit,
+  interactionIsSecretHandoff,
+  interactionIsSecretRun,
+  interactionOwnerApprovalPhrase,
+  interactionRequiresCardInput
+} from '../models/InteractionDecision';
 import { nativeEnvironment, NativeEnvironment } from '../platform/NativeEnvironment';
 import { nativeSheetInset } from '../platform/NativeInsets';
 import { mainConversationData } from '../core/DefaultConversation';
@@ -208,6 +214,16 @@ interface ChatActionEntry extends SheetInfo {
   symbol?: Resource;
 }
 
+interface HoverPendingTarget {
+  source: 'active' | 'queue' | 'session';
+  row: ResourceRow;
+  title: string;
+  preview: string;
+  decision?: Decision;
+  card?: AgentDecisionCard;
+  canQuickDecide: boolean;
+}
+
 const forwardRestingDetent = '56.875%';
 
 @Entry
@@ -269,6 +285,7 @@ struct Index {
   @Local hoverDecisions: AgentDecisionQueue = new AgentDecisionQueue();
   @Local hoverApprovalBusy: boolean = false;
   @Local detachedCodeTab: number = 0;
+  @Local detachedCodeWorkspace: SessionWorkspace | undefined = undefined;
   private pendingDropTargetKey: string = '';
   private pendingDropSnippet: string = '';
   private pendingDropNotice: string = '';
@@ -1524,10 +1541,13 @@ struct Index {
     this.listKeyboardSeq++;
   }
   private isListShortcutContextActive(): boolean {
+    if (this.hasCompetingModalOverlay()) return false;
     if (this.chatSearchShown && !this.startSearchInAgents) return true;
-    if (this.focusedPane === 'master' && this.wide()) return true;
+    if (this.wide()) {
+      return this.focusedPane === 'master' || this.shownName === 'resources';
+    }
     if (this.shownName === 'resources') return true;
-    return this.model.section === 1 || this.model.section === 2 || this.model.section === 3;
+    return !this.phoneTop && (this.model.section === 1 || this.model.section === 2 || this.model.section === 5);
   }
   private handleDropPayloadOnAgent(row: ResourceRow, payload: CrossPaneDropPayload): void {
     const snippet = formatCrossPaneComposerSnippet(payload);
@@ -1545,7 +1565,9 @@ struct Index {
   private handleBatchHandoffPrompt(snippet: string, count: number): void {
     if (!snippet.trim()) return;
     const notice = tr('batch_toast_handoff_ready').replace('{count}', String(count));
-    if (this.detailModel.isChat() && !this.detailModel.draftLoading) {
+    const viewingChatNow = this.detailModel.isChat() && !this.detailModel.draftLoading && this.detailModel.canSend() &&
+      this.wide() && this.shownName !== 'resources';
+    if (viewingChatNow) {
       this.detailModel.updateDraft(mergeDroppedTextIntoDraft(this.detailModel.draft, snippet, Tokens.maxMessage));
       toastCenter.success(notice);
       return;
@@ -1554,6 +1576,9 @@ struct Index {
     this.pendingDropSnippet = snippet;
     this.pendingDropNotice = notice;
     this.openSpace('persona');
+    if (this.shownName === 'resources' || this.stack.size() === 0) {
+      this.ensureMainDestination();
+    }
     this.flushPendingDropSnippet();
   }
   @Monitor('detailModel', 'detailModel.selected', 'detailModel.draftLoading')
@@ -1561,7 +1586,7 @@ struct Index {
     this.flushPendingDropSnippet();
   }
   private flushPendingDropSnippet(): void {
-    if (!this.pendingDropSnippet || !this.detailModel.isChat() || this.detailModel.draftLoading) return;
+    if (!this.pendingDropSnippet || !this.detailModel.isChat() || this.detailModel.draftLoading || !this.detailModel.canSend()) return;
     const targetKey = this.detailModel.selected?.key() || '';
     if (this.pendingDropTargetKey !== '*' && this.pendingDropTargetKey !== targetKey) return;
     const snippet = this.pendingDropSnippet;
@@ -1572,7 +1597,7 @@ struct Index {
     this.detailModel.updateDraft(mergeDroppedTextIntoDraft(this.detailModel.draft, snippet, Tokens.maxMessage));
     if (notice) toastCenter.success(notice);
   }
-  @Monitor('hoverSplit.active', 'model.connected', 'model.sessions', 'model.directorySessions')
+  @Monitor('environment.foldStatus', 'environment.foldDisplayMode', 'environment.creaseHeightPx', 'model.connected', 'model.sessions', 'model.directorySessions')
   syncHoverDeckDecisions(): void {
     if (this.hoverSplit.active && this.model.profile.id && (this.model.connected || this.model.demo)) {
       this.hoverDecisions.reload(this.model).catch(() => {});
@@ -1613,78 +1638,107 @@ struct Index {
   private hoverWorkingCount(): number {
     return this.hoverFleetRows().filter((r: ResourceRow) => this.hoverRowState(r) === 'working').length;
   }
-  private hoverActiveDecision(): Decision | undefined {
-    const d = this.detailModel.decision || this.detailModel.pendingDecisions[0];
-    if (d && interactionCanSubmit(d)) return d;
-    return undefined;
+  private isSafeHoverQuickDecision(dec: Decision): boolean {
+    return dec.kind === 'permission' &&
+      !dec.fields.length &&
+      interactionCanSubmit(dec) &&
+      !interactionRequiresCardInput(dec) &&
+      !interactionOwnerApprovalPhrase(dec) &&
+      !interactionIsSecretHandoff(dec) &&
+      !interactionIsSecretRun(dec);
   }
-  private hoverQueueCard(): AgentDecisionCard | undefined {
-    return this.hoverDecisions.cards.find((card: AgentDecisionCard) => !card.supervisorHeld && interactionCanSubmit(card.request));
-  }
-  private hoverPendingRow(): ResourceRow | undefined {
-    const activeDec = this.hoverActiveDecision();
-    if (activeDec && this.detailModel.selected?.id) return this.detailModel.selected;
-    const card = this.hoverQueueCard();
-    if (card) {
-      const matched = this.hoverFleetRows().find((r: ResourceRow) =>
+  private resolveHoverPendingTarget(): HoverPendingTarget | undefined {
+    const activeDec = this.detailModel.decision || this.detailModel.pendingDecisions[0];
+    if (activeDec && interactionCanSubmit(activeDec) && this.detailModel.selected?.id) {
+      const row = this.detailModel.selected;
+      return {
+        source: 'active',
+        row: row,
+        title: sessionDisplayTitle(row.title, row.data(), this.detailModel.useHerdrTabName) || tr('agent_untitled'),
+        preview: (activeDec.prompt || activeDec.fields[0]?.title || tr('needs_you')).split('\n')[0],
+        decision: activeDec,
+        canQuickDecide: !this.hoverApprovalBusy &&
+          this.detailModel.canApprove() &&
+          this.isSafeHoverQuickDecision(activeDec)
+      };
+    }
+    const fleet = this.hoverFleetRows();
+    for (const card of this.hoverDecisions.cards) {
+      if (card.supervisorHeld || !interactionCanSubmit(card.request)) continue;
+      const row = fleet.find((r: ResourceRow) =>
         r.machine === card.machine && (r.session || r.id) === card.session && (!card.manager || r.manager === card.manager)
       );
-      if (matched) return matched;
+      if (!row) continue;
+      return {
+        source: 'queue',
+        row: row,
+        title: sessionDisplayTitle(row.title, row.data(), this.model.useHerdrTabName) || tr('agent_untitled'),
+        preview: card.preview || tr('needs_you'),
+        card: card,
+        canQuickDecide: !this.hoverApprovalBusy &&
+          this.hoverDecisions.enabled(this.model, row, card) &&
+          this.isSafeHoverQuickDecision(card.request) &&
+          card.quickOptions().includes('allow') &&
+          card.quickOptions().includes('deny')
+      };
     }
-    return this.hoverFleetRows().find((r: ResourceRow) => this.hoverRowState(r) === 'needs_you');
+    const fallbackRow = fleet.find((r: ResourceRow) => this.hoverRowState(r) === 'needs_you');
+    if (fallbackRow) {
+      return {
+        source: 'session',
+        row: fallbackRow,
+        title: sessionDisplayTitle(fallbackRow.title, fallbackRow.data(), this.model.useHerdrTabName) || tr('agent_untitled'),
+        preview: fallbackRow.detail || tr('needs_you'),
+        canQuickDecide: false
+      };
+    }
+    return undefined;
   }
-  private hoverPendingPreview(): string {
-    const activeDec = this.hoverActiveDecision();
-    if (activeDec) {
-      return (activeDec.prompt || activeDec.fields[0]?.title || tr('needs_you')).split('\n')[0];
-    }
-    const card = this.hoverQueueCard();
-    if (card) return card.preview || tr('needs_you');
-    const pendingRow = this.hoverPendingRow();
-    return pendingRow ? (pendingRow.detail || tr('needs_you')) : '';
-  }
-  private hoverCanQuickDecide(): boolean {
-    if (this.hoverApprovalBusy) return false;
-    const activeDec = this.hoverActiveDecision();
-    if (activeDec) {
-      return this.detailModel.canApprove() &&
-        !interactionRequiresCardInput(activeDec) &&
-        activeDec.kind === 'permission' &&
-        !activeDec.fields.length;
-    }
-    const card = this.hoverQueueCard();
-    const row = this.hoverPendingRow();
-    if (card && row) {
-      return this.hoverDecisions.enabled(this.model, row, card) &&
-        card.quickOptions().includes('allow') &&
-        card.quickOptions().includes('deny');
-    }
-    return false;
-  }
-  private confirmHoverQuickApproval(approve: boolean): void {
-    if (!this.hoverCanQuickDecide()) return;
-    const preview = this.hoverPendingPreview();
+  private confirmHoverQuickApproval(approve: boolean, snapshot: HoverPendingTarget): void {
+    if (!snapshot.canQuickDecide || this.hoverApprovalBusy) return;
+    const pinned: HoverPendingTarget = {
+      source: snapshot.source,
+      row: snapshot.row,
+      title: snapshot.title,
+      preview: snapshot.preview,
+      decision: snapshot.decision,
+      card: snapshot.card,
+      canQuickDecide: snapshot.canQuickDecide
+    };
     this.getUIContext().showAlertDialog({
       title: tr(approve ? 'hover_deck_approve_confirm_title' : 'hover_deck_deny_confirm_title'),
-      message: preview,
+      message: pinned.preview,
       primaryButton: { value: tr('cancel'), action: () => {} },
       secondaryButton: {
         value: tr(approve ? 'hover_deck_quick_approve' : 'hover_deck_quick_deny'),
         fontColor: approve ? Colors.link : Colors.danger,
         action: () => {
-          void this.executeHoverQuickApproval(approve);
+          void this.executeHoverQuickApproval(approve, pinned);
         }
       }
     });
   }
-  private async executeHoverQuickApproval(approve: boolean): Promise<void> {
+  private async executeHoverQuickApproval(approve: boolean, snapshot: HoverPendingTarget): Promise<void> {
     if (this.hoverApprovalBusy) return;
     const choice = approve ? 'allow' : 'deny';
-    const activeDec = this.hoverActiveDecision();
     this.hoverApprovalBusy = true;
     try {
-      if (activeDec && this.detailModel.canApprove()) {
-        await this.detailModel.answer(choice, {}, activeDec, (): boolean => this.hoverSplit.active);
+      if (snapshot.source === 'active' && snapshot.decision) {
+        const expected = snapshot.decision;
+        const live = this.detailModel.decision?.id === expected.id
+          ? this.detailModel.decision
+          : this.detailModel.pendingDecisions.find((d: Decision) => d.id === expected.id);
+        if (
+          !live ||
+          live.raw !== expected.raw ||
+          !this.detailModel.canApprove() ||
+          !this.isSafeHoverQuickDecision(live)
+        ) {
+          Haptics.error();
+          toastCenter.error(tr('request_updated'));
+          return;
+        }
+        await this.detailModel.answer(choice, {}, live, (): boolean => this.hoverSplit.active && live.raw === expected.raw);
         if (this.detailModel.error) {
           Haptics.error();
           toastCenter.error(trError(this.detailModel.error));
@@ -1694,16 +1748,28 @@ struct Index {
         }
         return;
       }
-      const card = this.hoverQueueCard();
-      const row = this.hoverPendingRow();
-      if (card && row) {
+      if (snapshot.source === 'queue' && snapshot.card) {
+        const expectedCard = snapshot.card;
+        const liveCard = this.hoverDecisions.cards.find((c: AgentDecisionCard) =>
+          c.key === expectedCard.key && c.request.id === expectedCard.request.id && c.request.raw === expectedCard.request.raw
+        );
+        if (
+          !liveCard ||
+          !this.hoverDecisions.enabled(this.model, snapshot.row, liveCard) ||
+          !this.isSafeHoverQuickDecision(liveCard.request) ||
+          !liveCard.quickOptions().includes(choice)
+        ) {
+          Haptics.error();
+          toastCenter.error(tr('request_updated'));
+          return;
+        }
         await this.hoverDecisions.answer(
           this.model,
-          row,
-          card,
+          snapshot.row,
+          liveCard,
           choice,
           util.generateRandomUUID(),
-          (): boolean => this.hoverSplit.active
+          (): boolean => this.hoverSplit.active && liveCard.request.raw === expectedCard.request.raw
         );
         if (this.hoverDecisions.error) {
           Haptics.error();
@@ -2485,7 +2551,7 @@ struct Index {
     const supportsInspector = this.wide() && this.foldLayout.supportsInspector;
     const legacyAction = resolveFoldShortcut(keyName, ctrlOrMeta, supportsInspector);
     const foldAction = resolveFoldKeyboardShortcut(keyName, ctrlOrMeta, supportsInspector);
-    const textInputFocused = this.environment.keyboardHeightPx > 0 || this.agentSearching || this.projectSearching || this.drawerSearching;
+    const textInputFocused = this.environment.hasActiveTextInput || this.agentSearching || this.projectSearching || this.drawerSearching || this.showSheet;
     const globalAction = resolveGlobalShortcut({
       key: keyName,
       ctrlOrMeta: ctrlOrMeta,
@@ -6580,6 +6646,10 @@ struct Index {
       .id(identity)
   }
 
+  @Computed get hoverPendingTarget(): HoverPendingTarget | undefined {
+    return this.resolveHoverPendingTarget();
+  }
+
   @Builder detachedWideCodePane() {
     Column({ space: 0 }) {
       Divider().strokeWidth(Tokens.divider).color(Colors.divider)
@@ -6601,6 +6671,7 @@ struct Index {
           .onClick(() => {
             Haptics.selection();
             this.detachedCodeTab = tab;
+            this.detachedCodeWorkspace?.selectTab(tab);
           })
           .id('workstation.code.tab.' + String(tab))
         }, (tab: number) => 'detached:' + String(tab) + ':' + (this.detachedCodeTab === tab ? '1' : '0'))
@@ -6638,6 +6709,10 @@ struct Index {
           model: this.detailModel,
           initialTab: this.detachedCodeTab,
           compactHeader: true,
+          onWorkspaceReady: (ws: SessionWorkspace | undefined) => {
+            this.detachedCodeWorkspace = ws;
+            if (ws) ws.selectTab(this.detachedCodeTab);
+          },
           onOpenLink: (address: string) => this.openReader(address)
         })
       }
@@ -6649,6 +6724,91 @@ struct Index {
     .height('44%')
     .backgroundColor(Colors.grouped)
     .id('workstation.code.detached_pane')
+  }
+
+  @Builder hoverPendingApprovalCard(target: HoverPendingTarget) {
+    Row({ space: Tokens.spaceS }) {
+      NeedsYouPulseDot({ dotSize: 9, tint: Colors.needs, surface: Colors.surface, bordered: false })
+      Column({ space: 2 }) {
+        Text(target.title)
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontWeight(600)
+          .fontColor(Colors.ink)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (target.preview) {
+          Text(target.preview)
+            .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
+            .fontColor(Colors.secondary)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+
+      if (target.canQuickDecide) {
+        Button(tr('hover_deck_quick_deny'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontWeight(FontWeight.Medium)
+          .backgroundColor(Colors.dangerWash)
+          .fontColor(Colors.danger)
+          .enabled(!this.hoverApprovalBusy)
+          .accessibilityText(tr('hover_deck_quick_deny'))
+          .onClick(() => {
+            Haptics.warning();
+            this.confirmHoverQuickApproval(false, target);
+          })
+          .id('fold.hover.approval.deny')
+        Button(tr('hover_deck_quick_approve'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontWeight(600)
+          .backgroundColor(Colors.action)
+          .fontColor(Colors.onAction)
+          .enabled(!this.hoverApprovalBusy)
+          .accessibilityText(tr('hover_deck_quick_approve'))
+          .onClick(() => {
+            Haptics.impactMedium();
+            this.confirmHoverQuickApproval(true, target);
+          })
+          .id('fold.hover.approval.approve')
+      }
+      Button(tr('hover_deck_quick_jump'), { type: ButtonType.Capsule })
+        .constraintSize({ minHeight: Tokens.controlBar })
+        .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+        .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('label'))
+        .maxFontScale(Tokens.typeMaxScale('label'))
+        .fontWeight(FontWeight.Medium)
+        .backgroundColor(Colors.control)
+        .fontColor(Colors.link)
+        .accessibilityText(tr('hover_deck_quick_jump'))
+        .onClick(() => {
+          Haptics.selection();
+          this.openPickedChat(target.row);
+        })
+        .id('fold.hover.approval.jump')
+    }
+    .width('100%')
+    .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceS, bottom: Tokens.spaceS })
+    .backgroundColor(Colors.surface)
+    .borderRadius(Tokens.radiusCard)
+    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.needs, radius: Tokens.radiusCard })
+    .shadow(PhoneStyle.cardElevation(this.environment.dark))
+    .alignItems(VerticalAlign.Center)
+    .id('fold.hover.approval.card')
   }
 
   @Builder hoverTabletopDeck() {
@@ -6695,92 +6855,8 @@ struct Index {
         this.hoverDeckPill(tr('fold_relay_next'), Colors.link, 'fold.hover.next', () => this.stepFoldRelay(1))
       }.width('100%').alignItems(VerticalAlign.Center)
 
-      if (this.hoverPendingRow()) {
-        Row({ space: Tokens.spaceS }) {
-          NeedsYouPulseDot({ dotSize: 9, tint: Colors.needs, surface: Colors.surface, bordered: false })
-          Column({ space: 2 }) {
-            Text(sessionDisplayTitle(this.hoverPendingRow()!.title, this.hoverPendingRow()!.data(), this.model.useHerdrTabName) || tr('agent_untitled'))
-              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('caption'))
-              .maxFontScale(Tokens.typeMaxScale('caption'))
-              .fontWeight(600)
-              .fontColor(Colors.ink)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-            if (this.hoverPendingPreview()) {
-              Text(this.hoverPendingPreview())
-                .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('label'))
-                .maxFontScale(Tokens.typeMaxScale('label'))
-                .fontColor(Colors.secondary)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-            }
-          }
-          .layoutWeight(1)
-          .alignItems(HorizontalAlign.Start)
-
-          if (this.hoverCanQuickDecide()) {
-            Button(tr('hover_deck_quick_deny'), { type: ButtonType.Capsule })
-              .constraintSize({ minHeight: Tokens.controlBar })
-              .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-              .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('label'))
-              .maxFontScale(Tokens.typeMaxScale('label'))
-              .fontWeight(FontWeight.Medium)
-              .backgroundColor(Colors.dangerWash)
-              .fontColor(Colors.danger)
-              .enabled(!this.hoverApprovalBusy)
-              .accessibilityText(tr('hover_deck_quick_deny'))
-              .onClick(() => {
-                Haptics.warning();
-                this.confirmHoverQuickApproval(false);
-              })
-              .id('fold.hover.approval.deny')
-            Button(tr('hover_deck_quick_approve'), { type: ButtonType.Capsule })
-              .constraintSize({ minHeight: Tokens.controlBar })
-              .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-              .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('label'))
-              .maxFontScale(Tokens.typeMaxScale('label'))
-              .fontWeight(600)
-              .backgroundColor(Colors.action)
-              .fontColor(Colors.onAction)
-              .enabled(!this.hoverApprovalBusy)
-              .accessibilityText(tr('hover_deck_quick_approve'))
-              .onClick(() => {
-                Haptics.impactMedium();
-                this.confirmHoverQuickApproval(true);
-              })
-              .id('fold.hover.approval.approve')
-          }
-          Button(tr('hover_deck_quick_jump'), { type: ButtonType.Capsule })
-            .constraintSize({ minHeight: Tokens.controlBar })
-            .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-            .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('label'))
-            .maxFontScale(Tokens.typeMaxScale('label'))
-            .fontWeight(FontWeight.Medium)
-            .backgroundColor(Colors.control)
-            .fontColor(Colors.link)
-            .accessibilityText(tr('hover_deck_quick_jump'))
-            .onClick(() => {
-              const target = this.hoverPendingRow();
-              if (target) {
-                Haptics.selection();
-                this.openPickedChat(target);
-              }
-            })
-            .id('fold.hover.approval.jump')
-        }
-        .width('100%')
-        .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceS, bottom: Tokens.spaceS })
-        .backgroundColor(Colors.surface)
-        .borderRadius(Tokens.radiusCard)
-        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.needs, radius: Tokens.radiusCard })
-        .shadow(PhoneStyle.cardElevation(this.environment.dark))
-        .alignItems(VerticalAlign.Center)
-        .id('fold.hover.approval.card')
+      if (this.hoverPendingTarget) {
+        this.hoverPendingApprovalCard(this.hoverPendingTarget!)
       } else if (this.hoverActiveSessionTitle()) {
         Row({ space: Tokens.spaceS }) {
           if (this.hoverWorkingCount() > 0) {
@@ -6869,17 +6945,18 @@ struct Index {
       } else {
         Column() {
           if (this.wide() && this.paneFocusRingVisible && (this.focusedPane === 'master' || this.focusedPane === 'chat')) {
-            Row({ space: Tokens.spaceXs }) {
+            Row({ space: 0 }) {
               Row()
-                .width(this.focusedPane === 'master' ? this.effectiveMasterWidthVp() : 0)
+                .width(this.effectiveMasterWidthVp())
                 .height(2)
-                .backgroundColor(Colors.link)
+                .backgroundColor(this.focusedPane === 'master' ? Colors.link : Color.Transparent)
               Row()
                 .layoutWeight(1)
                 .height(2)
                 .backgroundColor(this.focusedPane === 'chat' ? Colors.link : Color.Transparent)
             }
             .width('100%')
+            .accessibilityText(tr(this.focusedPane === 'master' ? 'workstation_pane_master' : 'workstation_pane_chat'))
             .id('workstation.pane.focus_ring')
           }
           if (!this.wide() && !this.floatingProjectHeader && !this.floatingDraftHeader && (this.phoneTop || this.model.section!==1 || !this.agentSearching) && this.phoneTop !== 'project_tree' && (this.phoneTop || !this.projectPlace() || !this.projectSearching)) this.phoneHeader()
