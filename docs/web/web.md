@@ -256,12 +256,9 @@ The browser check opens Overview, permission/plan cards, green/orange/AI workflo
   It checks cold loading, missing/disabled/no-account setup, empty sessions and live appearance without a reload in light and dark using synthetic responses; the shared browser and pages stay open.
   End-to-end check of a waiting card taller than its box (#3112: a Feishu permission card with a very long command, an ask_user card with eight options; it keeps its full height, its Allow / Send stays on screen and can be hit, the wheel or a finger scrolls it to its last line, which can be picked; 1440×900, 1280×720, 390×844): the main chat's tray, where #2026 squeezed the card, with the mock hub's `MOCK_ASK_LONG=perm` or `=1` (default `--path /persona`); an agent's chat on a phone, where a clipping fold left the buttons out of sight, with `MOCK_ASK_LONG=agent` (two long cards, the second behind "1 more") and `--path /s/<machine>/<session>`. Start `npx vite` against it, install Playwright's browsers (`python3 -m playwright install chromium webkit`), then run `python3 scripts/test/web_card_scroll_e2e.py <web URL> [--path …] [--browser chromium|webkit|all] [--theme light|dark|both] [--shots <dir>]` (defaults: Chromium, light).
   End-to-end check of draft marks on sidebar rows (#5568: an Agent, a Persona chat and the main row show "Draft: <words>" once you leave them, not while you type, after a reload, not for whitespace, gone after clearing or sending; wide / phone width × light / dark): start the mock hub and `npx vite`, then run `python3 scripts/test/web_draft_rows_e2e.py <web URL> [--shots <dir>]`.
-  End-to-end check of the settings entries (#2196: channels before connectors, old extension links still work, channels and connectors link to each other, narrow screen goes back to Settings): start the mock hub with `MOCK_CHANNELS=1 MOCK_EXTENSIONS=1`,
-  run `python3 scripts/test/web_settings_entries_e2e.py <web URL> [--shots <dir>] [--cdp <Chrome CDP address>]`; it checks wide / narrow × light / dark, including 640 px and 320 px widths, sidebar geometry, independent scrolling in short windows, Tab/Enter activation, and category restoration after refresh (#2197). With `--cdp`, it leaves the shared browser and other tabs open.
-  End-to-end check of Settings › Connectors › Records sent as you (#2412: the bottom-of-page entry, legacy link redirects and phone back navigation, the rows and their badges, a chat link, Load earlier, the connector chips and the empty state under one,
-  the details with a text of exactly 4000 characters, and the empty / no database / no full access / older hub states; wide and phone width): start the mock hub with `MOCK_SENT=1` and `npx vite --host 127.0.0.1`, then run
-  `python3 scripts/test/web_sent_e2e.py <web URL> --hub <mock hub URL> [--shots <dir>] [--inter <dir>] [--channel chrome]`; it switches the other states on the running mock with `GET /mock/sent?mode=empty|nodb|forbidden|old`.
-  `--shots` takes the screenshots below in English, wide and phone width, light and dark; without `--channel` it drives Playwright's own Chromium (a Linux machine), and `--inter` points at the Inter font files a machine without Inter needs for the shots to look like the app.
+  Integrations browser check (#22476): run `node web/e2e/integrations-v2.mjs <preview URL> [screenshot directory]`
+  with the mock settings listed in the script. It covers the four combinations of Integrations projection and
+  conversation-routing support, old bookmarks, a linked assistant's sent records, and light and dark desktop and phone layouts.
   Engine host sets (#2576: the machine page's checklist, Make default, none enabled, Revert, Save sending `{hosts, default}`, New Agent's "Open in",
   "Also open in …"): start the mock hub with `MOCK_ENGINE_SETS=1`, then run
   `python3 scripts/test/web_engine_hosts_e2e.py <web URL> --hub <mock hub URL> [--shots <dir>] [--part new-agent]` (wide / narrow × light / dark; `--part new-agent` checks New Agent's Open in alone: Paseo's own launchers for `?host=paseo`, the note when a pick goes back to its default, the pick back with Orca, #19313; `--channel chromium` drives Playwright's own browser).
@@ -1283,8 +1280,8 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
     At narrow widths the controls can wrap below the phase description as a group. An update that starts elsewhere
     withdraws the open confirmation and shows the current step. The card, detail and alert sheet admit one request per
     computer until the request and its refresh settle. They check the latest machine state again before posting.
-  - **Alerts and what fixes them** (#8037, `src/lib/machine-alerts.ts`, `src/views/machines/MachineAlertSheet.tsx` and its `Alert*.tsx` sections): each card has one chip per alert, worst first (offline with its classified reason, a failed update, memory, disk, CPU, load per core, failing launchers, the version), from the thresholds in [machines.md](../server/machines.md) ("App"), the latest metric sample and `GET /api/v1/launchers/health` (kept current by `launcher_health`, read again every minute). A chip is a `<button>` with icon and words (the icon's color says how bad, red only for critical; its `aria-label` starts with the severity), so the card's own click leaves it alone. Pending and never-connected computers keep their notices and get no chips; an offline card keeps its one red notice and its chip reads "Offline · What to check"; the version and a failed update stay in the deployment strip, which gains **Details**. Cards are ordered as the apps' `MachineConcern`: pending, offline, critical, warning, needs you, version, then the hub's order.
-    A disk chip opens contextual Storage in reclaim mode. Other chips open the alert sheet (one `Dialog` for the page, outside every card: a centred card on a desktop, a sheet on a phone), with the computer's alerts as tabs and three parts in a fixed order: what is wrong, why, what you can do. Memory, CPU and load: the numbers, the node's largest process groups (`GET /api/v1/machines/{mid}/diagnosis?sections=processes`, share of memory or of the cores, tagged Agent / engine / Persona / other; read only when the sheet opens, so the cards never shift), the computer's Agents as needs you / working / idle with how long; **Stop idle Agents** (a confirmation lists each one; only idle or finished Agents with nothing running, never working or needs-you ones; one at a time through `POST /sessions/{mid}/{sid}/close`, the conversation stays; then "Stopped N of M" with each failure) and **Hand work to another computer**. On computers too old to return a map, Storage uses the earlier disk diagnosis: volumes, the largest folders under home (and that the scan was cut short), the rebuildable caches by name with their path (in-use ones disabled, the rest picked); **Clean selected** → a confirmation naming every folder and the total → `POST …/cleanup {ids}` → the bytes the volume really gained (`freed_bytes`) and each item's outcome, then the diagnosis again. Version / failed update: the hub's build (hello `server_version`) and the node's side by side with their build times and how far apart they are, how many Agents are working; **Redeploy** behind a confirmation, then a stepper the pushed `deploy_phase` drives (waiting for idle → transferring → waiting to restart → restarting → confirming → done with the node's new build), or the error and **Try again**; the hub's reason when it cannot deploy. Offline: the reason, last seen, a numbered checklist per reason, the raw error under **Details**, **Reconnect** and, for a version reason, Redeploy. Launchers: each failing or blocked one (kind, error line, when checked, failures in a row, a usage limit's reset), the ones that work there, **Test again** (`POST /api/v1/launchers/health/check?machine=&launcher=`, the new record in place); the hub has no per-computer default launcher, so the sheet links to Settings › Models instead of switching it.
+  - **Alerts and what fixes them** (#8037, `src/lib/machine-alerts.ts`, `src/views/machines/MachineAlertSheet.tsx` and its `Alert*.tsx` sections): each card has one chip per alert, worst first (offline with its classified reason, a failed update, too many processes, too many open files, memory, disk, CPU, load per core, failing launchers, the version), from the thresholds in [machines.md](../server/machines.md) ("App"), the latest metric sample (its `problems`, with the node's severity, [machines.md](../server/machines.md) ("Health problems"), #20496: a disk problem stands in for the disk percentage and reads "Disk almost full · 1.2 GB free") and `GET /api/v1/launchers/health` (kept current by `launcher_health`, read again every minute). A chip is a `<button>` with icon and words (the icon's color says how bad, red only for critical; its `aria-label` starts with the severity), so the card's own click leaves it alone. Pending and never-connected computers keep their notices and get no chips; an offline card keeps its one red notice and its chip reads "Offline · What to check"; the version and a failed update stay in the deployment strip, which gains **Details**. Cards are ordered as the apps' `MachineConcern`: pending, offline, critical, warning, needs you, version, then the hub's order.
+    A disk chip opens contextual Storage in reclaim mode. Other chips open the alert sheet (one `Dialog` for the page, outside every card: a centred card on a desktop, a sheet on a phone), with the computer's alerts as tabs and three parts in a fixed order: what is wrong, why, what you can do. Memory, CPU and load: the numbers, the node's largest process groups (`GET /api/v1/machines/{mid}/diagnosis?sections=processes`, share of memory or of the cores, tagged Agent / engine / Persona / other; read only when the sheet opens, so the cards never shift), the computer's Agents as needs you / working / idle with how long; **Stop idle Agents** (a confirmation lists each one; only idle or finished Agents with nothing running, never working or needs-you ones; one at a time through `POST /sessions/{mid}/{sid}/close`, the conversation stays; then "Stopped N of M" with each failure) and **Hand work to another computer**. On computers too old to return a map, Storage uses the earlier disk diagnosis: volumes, the largest folders under home (and that the scan was cut short), the rebuildable caches by name with their path (in-use ones disabled, the rest picked); **Clean selected** → a confirmation naming every folder and the total → `POST …/cleanup {ids}` → the bytes the volume really gained (`freed_bytes`) and each item's outcome, then the diagnosis again. Version / failed update: the hub's build (hello `server_version`) and the node's side by side with their build times and how far apart they are, how many Agents are working; **Redeploy** behind a confirmation, then a stepper the pushed `deploy_phase` drives (waiting for idle → transferring → waiting to restart → restarting → confirming → done with the node's new build), or the error and **Try again**; the hub's reason when it cannot deploy. Too many processes / open files (`AlertLimits.tsx`): the count against its limit with a bar, the program holding ended processes the node names, what the limit is and what fails at it, that Persona starts no new Agents there while it is critical, and what to do (quit programs or restart the computer; restart Persona, with **Redeploy**), with **Hand work to another computer**. Offline: the reason, last seen, a numbered checklist per reason, the raw error under **Details**, **Reconnect** and, for a version reason, Redeploy. Launchers: each failing or blocked one (kind, error line, when checked, failures in a row, a usage limit's reset), the ones that work there, **Test again** (`POST /api/v1/launchers/health/check?machine=&launcher=`, the new record in place); the hub has no per-computer default launcher, so the sheet links to Settings › Models instead of switching it.
     A diagnosis the computer or hub cannot give says why and keeps every other action: 409 `node_outdated` "update Persona on this computer" (with Redeploy when the hub can), a 404 without a code "update the hub", 403 "only a fully trusted device", and Retry for the rest (`src/lib/machine-diagnosis.ts`).
     **Hand work to another computer** (#18021) is available from the pressure and offline alerts when the owning
     assistant supports it and there is work linked to to-dos. Pick the work and a ranked destination, and confirm
@@ -1296,7 +1293,7 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
   - **Usage map** (#14576, [machine-usage-map.md](../server/machine-usage-map.md) is the contract; `src/views/machines/UsageMap.tsx`, pure rules in `src/lib/usage-map.ts`): at the top of Storage, followed by mount statistics and an expandable list of cleanup targets. Those targets use the existing server dry run and confirm its frozen list before executing. **Map this disk** asks the node (`GET …/storage/usage`, polled once a second while it scans, so boxes appear and grow); a disk alert's **See what's using space** and the disk tile on a machine page open it on that computer in reclaim mode (started at once, up to five suggestions ringed and listed as chips with a one-sentence headline). Local disk on the left, what the offload providers (extension point `disk_offload`) already hold on the right, on one scale (a compressed cloud side says "1 : N"); ribbons link a cloud box to the box it came from only while one is hovered, focused or selected. Each box is a button (roving tab stop, arrows move, Enter zooms, Space selects, Escape goes up, Delete asks to trash, the menu key, a right click or a long press opens the menu). The tray under the map is the selection's accessible list with the "what if" numbers, **Offload N…**, **Move N to Trash…**, **Clean N…** (a catalog cache, through the alert sheet's cleanup and wording), **Restore N…**, a free-up goal slider and an offload job's progress. Trash confirms with every path and the note that space returns when the trash is emptied, then offers Undo and **Delete permanently…** (its own danger confirmation); an offload whose tool is missing (409 `tool_install_required`) asks a second time, naming the tool, the computer and where the tool comes from, and only then posts again with `install: true`. Dragging a box to the other side opens the same confirmations. Without a provider the cloud side is a quiet empty state pointing to Settings › Extensions and no Offload appears. Colors are the `--umap-*` tokens in `src/styles.css` (seven categories, four last-used steps, light and dark); strings are the `machines-usagemap` namespace. Tests: `src/lib/usage-map.test.ts`, `src/views/machines/UsageMap.test.tsx`.
   - **Cloud server** ([machine-cloud-ops.md](../design/machine-cloud-ops.md) is the contract, "The web"; `src/views/machines/CloudSection.tsx`, `CloudOffline.tsx`, `CloudUnbound.tsx` and `CloudParts.tsx`, the client and its rules in `src/lib/cloud-hosts.ts`): only while a `cloud_hosts` extension provider is enabled or the computer has a binding. On a computer's page, unbound: one line and **Link a cloud server…** (the list of unbound instances); bound: the provider and vendor, the state as a plain word, address, place and spec (CPUs, memory, disk), the lifecycle notes (spot, paid until, renewal, activity rule), Refresh, and the actions the instance offers (Start, Shut down, Restart in the row; Force restart, Power off, Snapshots, custom actions, Open console and Unlink in the menu), each write behind its confirmation (a destructive one in the danger tone, naming the instance). The offline sheet puts **Start and reconnect** first, with the recovery's phase under it, when the bound instance offers `start`; the computers' list shows a small vendor badge with the last state and a quiet line for instances no computer is bound to. The list reads `GET /api/v1/extensions/-/cloud` and `GET /api/v1/extensions/-/cloud/bindings` once (no program is asked; one store shared with the computer's page); the instances are read only when the unbound line or the link picker opens, an instance's state only on the computer's page or in the offline sheet, and any failure to read the providers or the bindings (an older hub's 404 included) draws nothing.
   - **Capabilities** (#8037, `src/views/machines/MachineCapabilities.tsx`, rows from `capabilityRow`): the header's **Cards | Capabilities** switch (`ui/Segmented`, remembered as `persona.machines.view`) shows one row per computer: name, state and alert chips, system and architecture with the model, cores and memory, free disk, the engines, the Agent runtimes its launchers start (`GET /machines/{id}/launchers`, each runtime with its named entries), the node's tools (`…/diagnosis?sections=tools`) and how the hub reaches it. Launchers and tools are read for the online computers only, at most three at a time, and kept 10 minutes; an older node or hub says so in the cell. A table from 66rem of page (a container query), one card per computer below that.
-  - Screenshots: `node web/e2e/machine-alerts.mjs` against the mock hub with `MOCK_MACHINE_ALERTS=1 MOCK_MANAGERS=1` (a fleet with one of each alert under made-up names; Redeploy walks the deploy phases, `MOCK_DEPLOY_ERROR=<why>` fails it), `MOCK_DIAGNOSIS=ok|outdated|hub_outdated|slow|error` for the diagnosis route in any mode (`scripts/mock/machine_alerts.py`).
+  - Screenshots: `node web/e2e/machine-alerts.mjs` against the mock hub with `MOCK_MACHINE_ALERTS=1 MOCK_MANAGERS=1` (a fleet with one of each alert under made-up names; Redeploy walks the deploy phases, `MOCK_DEPLOY_ERROR=<why>` fails it; `MOCK_MACHINE_PROBLEMS=1` gives Office Mini the node's machine problems, #20496), `MOCK_DIAGNOSIS=ok|outdated|hub_outdated|slow|error` for the diagnosis route in any mode (`scripts/mock/machine_alerts.py`).
   - **Add computer** (#3883, [onboarding.md](../assistant/onboarding.md) 4.2, item 11 in 7.2; `src/views/machines/AddComputer.tsx`, `src/lib/add-computer.ts`): when the hub has `machines_add`, the page header and empty state ("No computers yet. Add one so Persona can work on it for you") have Add computer; old hubs hide it.
     Choose OS (Mac / Linux / Windows), enter a name (Chinese allowed) → `POST /api/v1/auth/pair-codes` with `add` → OS-specific instructions: Linux gets one copyable command (install + pair if the hub supplies `install.linux`, otherwise `persona-link pair`).
     Mac first installs Persona Link (honestly says it currently must be built from source, links to persona-link-install.md), then copies / shares the pairing link and pastes it into Pair…; Windows follows [windows.md](../operations/windows.md) with `persona-link.exe install --personad .\personad.exe --pair …`.
@@ -2405,6 +2402,57 @@ only the module they happen in. The page is never built.
 
 The server contract, legacy preservation, egress/consent and fixed-slot migration are in `docs/extensions/extensions.md` ("Entry lists and per-entry secrets") and `docs/protocol/protocol.md` ("Extension entry-list settings"). The interaction rules and accessibility acceptance are in `docs/design/DESIGN_SYSTEM.md` ("Extension entry lists").
 
+## Integrations & Extensions
+
+People managing their assistant use **Settings › Integrations & Extensions** (#22476) for channels, connectors,
+Inbox Sources and extensions. The catalog groups built-in services and extensions, filters them by capability and
+opens **Data flow** when Inbox Sources is available. Assistant settings links to the same assistant's
+**Data flow › Rules** for Inbox forwarding, with the inline switch available on hubs without Inbox Sources.
+
+Historical Settings links, bookmarks and app links open this catalog or the matching detail through
+`web/src/views/settings/integrations/compat/legacy-routes.ts`. A link can name an assistant in `manager` or
+the item suffix. Conflicting owners keep their address and show Back. Reopening a remembered category
+follows the current assistant. A bookmarked detail for another assistant opens in one column.
+
+In **Chat & delivery**, editing conversation routing and idle timeout requires the channel owner's confirmed
+`integrations_v2: true` from `GET /api/v1/assistant` and the channel's `thread_mode` field. An older assistant can
+return saved values while still delivering to the default conversation. Web shows the routing fields as read-only
+when support is absent or unconfirmed. The default destination and the rest of the channel settings stay usable.
+**Records sent as you** uses one assistant for the display name, list, pagination, recall and chat approval rules.
+
+An assistant that advertises `integrations_projection_v1` in the hub roster supplies the rows, filter counts and
+detail sections through its read-only Integrations projection (#17762). The Web view loads these reads only inside
+Settings and keeps them scoped to the named assistant and hub credential. A failed read can be retried on that
+assistant while readable sections remain usable. Older hubs or assistants that lack the announcement use the legacy
+catalog, and existing settings endpoints still handle edits.
+
+Resources opened from Settings use their owning assistant for reads, writes and links derived from the detail. A
+hub with a roster receives the assistant header even for its default assistant. A declarative workbench can ask to open
+its own settings and propose field values. The host builds the settings address from the workbench's binding and keeps
+the proposal as an unsaved draft. The same binding names the assistant in Admin links. Ordinary reads share a pending
+request for the same resource. A refresh after a write or a sign-in change starts a new read and moves pending readers to it.
+
+Built-in services, standalone channels and connectors, installed or built-in extensions, and standalone push or
+subscription sources all compose through one capability-section detail shell (`web/src/views/settings/integrations/DetailShell.tsx`),
+mounted stably by `(manager, kind, id)` across the 740 px split breakpoint so drafts and open disclosures stay intact.
+Sections appear in canonical capability order (`connection`, `conversation_and_push`, `inbox_and_sync`, `external_sources`,
+`extension_configuration`, `information_access`, and `lifecycle`), placing Feishu Bot's `ConnectorExternalSourceSettings`
+after **Inbox & sync** to match extensions. Single-pane standalone source details include a same-assistant **Data flow**
+entry when Inbox Sources is available while preserving single-source scope.
+
+Mail's projection includes external-source rules even when an account needs attention. A registered Lark Gateway
+supplies its own status and accepts the old connector address. The Mac Messages adapter can appear under its built-in
+extension, where **Hand to Persona** and deletion use the same controls as the Messages connector. An independent
+channel contribution can be paused and resumed in **Chat & delivery** while its extension and connector stay enabled.
+
+Channel and extension editors keep their configuration in tab memory under the bound hub credential, assistant, resource
+kind, and ID (#17762). The split breakpoint and a bookmarked detail read the same drafts. Saves run in order for a
+resource, and a refresh requested during a write reads again after it. The channel form checks the document revision
+and sends only the named fields. Extension saves first load a fresh baseline for their full-config PUT, apply the
+edited fields, and keep the entry-preserving mode for immediate machine switches. Overlapping changes and the hub's
+`settings_moved` refusal keep the draft for review. If the save response is lost, the editor reads the same resource and
+compares the submitted fields with the confirmed values before showing a receipt. Pairing again clears these drafts.
+
 ## Labs
 
 Settings › Labs (#9877, #14468, `web/src/views/settings/Labs.tsx`) holds temporary experiments. It has its own untitled
@@ -2476,76 +2524,6 @@ newly opened chats and broadcast `assistant_settings` to keep other open tabs in
 uniform timeline rail immediately and stops all background model calls with zero effect on messages, stars, or history.
 Older hubs that omit boolean `timeline_highlights` degrade to a read-only row with an update hint. Graduation or
 removal is tracked in #18813.
-
-**Unified Integrations & Extensions** (#14802, #14805, #14868, #14874, #15423, #15424, `web/src/lib/labs-integrations-v2.ts`,
-`web/src/views/settings/Integrations.tsx`, `web/src/views/settings/IntegrationDetail.tsx`). This single assistant-scoped
-switch applies to the selected Assistant across devices and defaults to on (`integrations_v2` on `GET`/`PUT /api/v1/assistant`,
-guarded by `expected_integrations_v2` optimistic locking and explicit manager targeting). When enabled, Settings combines the
-four legacy tabs (`Channels`, `Connectors`, `Inbox Sources`, and `Extensions`) into one lazy-loaded **Integrations & Extensions**
-entry that deduplicates built-in services, standalone push sources, and multi-capability extensions, surfaces subscription health
-alerts, provides capability filter chips (`All`, `Chat channels`, `Data sources`, `Tools & appearance`), preserves Extension Market
-access, offers a lazy-loaded Data Flow view (`SourcesGraph` + `InboxForwardSetting`), and mounts `IntegrationDetail` in desktop
-split-pane or mobile drill-down layouts. Legacy deep links (`/settings/connectors/...`, `/settings/channels/...`,
-`/settings/sources/...`, `/settings/extensions/...`, `/settings?tab=sources`, including `@manager` and `state` targets) and
-Settings search entries for Inbox Sources redirect cleanly into the unified view (`-sources` / `-sources@<manager>/<state>`)
-when enabled. Turning the switch off restores the four separate Settings pages and legacy channel routing immediately.
-Channels without a saved routing mode keep their existing opaque group and thread routes when the unified page is enabled. Links
-under `/settings/integrations/...` (including `-sources...`) return to the corresponding page, preserving the `manager` and
-`state` targets. The assistant keeps all saved data and channel preferences. An explicit opt-out survives partial assistant
-updates. Older hubs that omit `integrations_v2` show the separate pages and a read-only Labs row with an update hint.
-Integration addresses accept an independent `manager` parameter. An address without one or a legacy owner follows the
-sidebar's current assistant. The linked assistant's Labs setting selects the unified or legacy page, keeping the object,
-filter, push-source state, and proposed `set` values. Shareable object URLs carry the legacy owner suffix during the trial.
-When the two owner spellings disagree, Settings shows Back and leaves the integration unopened.
-An extension with several channels still has one catalog row. Its channel links keep the selected channel in the address,
-including when a legacy Channels bookmark opens the unified detail. The channel controls edit the channel named in that address.
-Integration requests name their assistant even on a hub with a single roster entry. The compatibility path for a hub without
-a roster can only reach its built-in assistant. Data flow's setup action goes to the assistant that owns the source.
-The extension's network-management link carries the same owner into Admin. An ordinary Admin Extensions visit uses the hub's default.
-For the Feishu bot, file-managed credentials lock App ID, App Secret and platform. The service can be enabled, paired and unpaired.
-Under the trial, Assistant settings shows the state of `inbox_todo_forward` and links to its single editable switch in
-**Data flow** (#16190), preserving the assistant named in the link. GitHub detail opens saved Repositories in Assistant
-settings. Mail, Feishu and sources with history link to the sync scope in Knowledge. Turning off the trial restores the
-original forwarding switch. See the [split layout](../design/DESIGN_SYSTEM.md#integrations--extensions-in-web-settings),
-[channel settings](../extensions/channels.md#7-ui) and [connector overview](../extensions/connectors.md).
-
-An assistant that advertises `integrations_projection_v1` in the hub roster supplies the rows, filter counts and
-detail sections through its read-only Integrations projection (#17762). The Web view loads these reads only inside
-Settings and keeps them scoped to the named assistant and hub credential. A failed read can be retried on that
-assistant while readable sections remain usable. Older hubs or assistants that lack the announcement use the legacy
-catalog, and existing settings endpoints still handle edits.
-
-Resources opened from Settings use their owning assistant for reads, writes and links derived from the detail. A
-hub with a roster receives the assistant header even for its default assistant. A declarative workbench can ask to open
-its own settings and propose field values. The host builds the settings address from the workbench's binding and keeps
-the proposal as an unsaved draft. The same binding names the assistant in Admin links. Ordinary reads share a pending
-request for the same resource. A refresh after a write or a sign-in change starts a new read and moves pending readers to it.
-
-Built-in services, standalone channels and connectors, installed or built-in extensions, and standalone push or
-subscription sources all compose through one capability-section detail shell (`web/src/views/settings/integrations/DetailShell.tsx`),
-mounted stably by `(manager, kind, id)` across the 740 px split breakpoint so drafts and open disclosures stay intact.
-Sections appear in canonical capability order (`connection`, `conversation_and_push`, `inbox_and_sync`, `external_sources`,
-`extension_configuration`, `information_access`, and `lifecycle`), placing Feishu Bot's `ConnectorExternalSourceSettings`
-after **Inbox & sync** to match extensions. Single-pane standalone source details include a same-assistant **Data flow**
-entry when Inbox Sources is available while preserving single-source scope. Settings host navigation metadata for the
-Integrations entry (`web/src/views/settings/integrations-registration.ts`) keeps its label, search keywords, visibility,
-route resolution, legacy 4-tab compatibility mapping, and lazy boundary self-contained for future registry adoption.
-
-Mail's projection includes external-source rules even when an account needs attention. A registered Lark Gateway
-supplies its own status and accepts the old connector address. The Mac Messages adapter can appear under its built-in
-extension, where **Hand to Persona** and deletion use the same controls as the Messages connector. An independent
-channel contribution can be paused and resumed in **Chat & delivery** while its extension and connector stay enabled.
-
-Channel and extension editors keep their configuration in tab memory under the bound hub credential, assistant, resource
-kind, and ID (#17762). The split breakpoint and legacy Extensions entry read the same drafts. Saves run in order for a
-resource, and a refresh requested during a write reads again after it. The channel form checks the document revision
-and sends only the named fields. Extension saves first load a fresh baseline for their full-config PUT, apply the
-edited fields, and keep the entry-preserving mode for immediate machine switches. Overlapping changes and the hub's
-`settings_moved` refusal keep the draft for review. If the save response is lost, the editor reads the same resource and
-compares the submitted fields with the confirmed values before showing a receipt. Pairing again clears these drafts.
-
-The default changes as part of graduation. The Labs opt-out stays available for at least one release, with feedback and
-eventual removal tracked in #14802.
 
 **Terminal renderer** (`web/src/lib/labs-terminal.ts` over `web/src/lib/labs.ts`). Single pane terminals
 (`views/session/terminal/feed.ts`) draw with xterm's DOM renderer (Standard, the default) or WebGL (`@xterm/addon-webgl`,
@@ -2693,7 +2671,9 @@ session, who answers, whether it can send, the transcript and the cards on read,
 `shell.live` is drawn with its `place`: `sidebar` at the sidebar's foot (the wide column and the narrow drawer), `rail`
 on the folded rail, and `top`, a strip over a narrow screen's page. A shell slot never loads a module: only code a page
 already loaded draws (`shellSlotFillers`), so a shell with nothing live draws nothing and fetches nothing; a part that
-throws is left out. The voice module's live strip is the one filler ("Voice chat", Lifecycle).
+throws is left out. A module switched off while its code is in still draws its live part (#22594): what it started (a
+meeting recording, a call) keeps going and must stay in reach until it ends, and the part draws nothing once nothing is
+live. The voice module's live strip and the meeting recording's panel ("Meetings") fill it.
 
 **Call kinds** (#19127, `takeAnsweredCall` in `web/src/core/module-host.ts`): a call answered here (the incoming call card,
 "Incoming calls") goes to the enabled module whose `callKinds` names its `kind`, which loads its code then (nothing of it
@@ -3802,7 +3782,24 @@ the work; the page says so, and the first meeting on a computer asks once, `pers
   transcription problem shows as an orange chip. Closing the tab asks first (what follows: Kept sound below). The level stays out of the recording's state (`meterLevel`, read by the wave every frame): the page and the
   shell's panel are told once per whole 100 ms frame, not for every block the browser hands on.
 - **Away from the page** the shell's live panel shows it (`meetings/LiveRecording.tsx`, `shell.live`): its name, the
-  clock, Pause and **Back to Meeting**; a strip over a narrow screen's page, a button on the folded rail.
+  clock, Pause and **Back to Meeting**; a strip over a narrow screen's page, a button on the folded rail. When the
+  recording module turns off under the meeting (the hub's or the selected assistant's module list, or the browser's
+  switch; #22594), the panel stays and offers **End** (asked first) instead, since the page is gone: before, the meeting
+  went on with no way to stop it.
+- **Ended elsewhere** (#22594): the owner can end it from another tab or device through the hub (`POST
+  /api/v1/recordings/{id}/stop`, #22551). The socket's `stop`, its fatal `recording_stopped` (the hub ended it) and an
+  upload's `"stop": true` end it here as **End** does (sound the hub takes no more past the end is dropped, not kept), and
+  the ended card says it was ended from another device or tab.
+- **Reminders** (#22603, `meetings/MeetingReminder.tsx`): the hub's `reminder` frame (nobody has spoken for a while, or
+  the meeting has run long; docs/assistant/meeting-minutes.md "Reminders while a meeting records") shows on the live
+  card and in the sidebar's live panel: the minutes it is about, **End** (asked first) and **Keep Recording** (`POST
+  …/keep`, which silences that reminder for an hour; the prompt goes at once). The owner's push opens the Meetings page.
+  Settings › Meetings & Recordings › **Reminders while recording** (`views/settings/AssistantSettings.tsx`, only from a
+  hub that has them): No one speaking (Off, 10, 20, 30, 60 minutes), Long meeting (Off, 1–6 hours) and End by itself
+  when quiet (off by default; disabled while the quiet reminder is off), each saved as the hub echoes it.
+- **New builds wait** (#22594): while it records, a new web build or a language picked in another tab does not reload
+  the page by itself (`holdReload`, "New versions"), since the reload would end the meeting behind the owner's back; the
+  toast says the new version loads once the recording ends.
 - **After End**: Saved, then Writing the minutes, with **Open Meeting** (its knowledge page, where the minutes appear)
   and **Start Another**. **All Meetings** lists the knowledge base's meeting recordings; a computer's says Computer as its
   device.
@@ -3850,6 +3847,14 @@ the work; the page says so, and the first meeting on a computer asks once, `pers
   knowledge page). **Start Meeting** asks first while one records ("Already recording on iPhone", **Start Anyway**), so
   a meeting is not recorded twice by mistake. An older hub answers without `now`: nothing shows. Only on this page;
   showing it on every page needs a hub event (a core change) and waits for the owner. Mock: `MOCK_RECORDING_NOW=<title>`.
+  Each has **End** too (#22594), asked as the page's own End: `POST /api/v1/recordings/{id}/stop` (#22551) tells its
+  recorder, or ends it on the hub when the recorder is away. The row says Ending at once and goes when the hub answers
+  `ended` or stops listing it; a refusal says so in a toast. A meeting another tab of this browser records (it holds the
+  meeting's lock, `meetingLockName`) says **This computer is recording**: that tab may have lost it or be out of sight.
+  That tab is asked to end it directly too (`askTabToEnd`, a `BroadcastChannel` the recorder listens on), at once and
+  also with a hub from before #22551. Such a hub answers the stop with its own 404 or 405 (not `recording_not_found`):
+  for a meeting on another device the toast says the hub has not been updated yet and to end it on the device that
+  records it.
 - Not yet: continuing the same meeting after a closed tab, Persona attending a web meeting (its role, asking the room),
   and a meeting recorded elsewhere shown on every page.
 
@@ -4041,7 +4046,7 @@ The defaults add nothing to the page (no attribute, no stylesheet), so the defau
 
 An open page picks up a new web build by itself (#4331, `lib/new-version.ts`, tests in `lib/new-version.test.ts`). It asks the hub for its shell (`GET /`, `no-store`) when the socket says hello (a hub that restarted or was redeployed), when the page comes back to the front or the network returns, and every 5 minutes, at most once per 20 seconds; it compares the entry script the shell loads (`<script type="module" src="./assets/main-<hash>.js">`) with the one this page runs. The file name carries the build's content hash, so a new build always names another one, and a web-only deploy (`deploy.sh web`, which leaves the hub's `server_version` and `/api/v1/health` unchanged) is noticed too. A sign-in page in front of the hub or a failed fetch is no answer, and the next check asks again; the dev server never checks.
 
-When the build changed, the page reloads by itself if nothing would be lost: no text field holds a draft, no dialog, sheet or menu is open, and the page is in the background or has had no key, pointer or wheel for 60 seconds (`mayReload` / `pageCalm`; a language picked in another tab waits for the same, "Internationalization" above). Otherwise a toast that stays until it is closed says **A new version is available** with **Reload** (zh-Hans 有新版本 / 点此刷新), and the page keeps looking every 15 seconds and reloads at the next quiet moment. Before the reload it asks the service worker to update (at most 3 seconds), so the worker and its cached shell are new too. Composer drafts are kept in `localStorage` (`lib/drafts.ts`), so even the button's reload keeps them.
+When the build changed, the page reloads by itself if nothing would be lost: no text field holds a draft, no dialog, sheet or menu is open, and the page is in the background or has had no key, pointer or wheel for 60 seconds (`mayReload` / `pageCalm`; a language picked in another tab waits for the same, "Internationalization" above). Otherwise a toast that stays until it is closed says **A new version is available** with **Reload** (zh-Hans 有新版本 / 点此刷新), and the page keeps looking every 15 seconds and reloads at the next quiet moment. Something live that a reload would end holds it (`holdReload`, #22594): a meeting recorded in the page looks idle to these checks (nobody types, the tab is often hidden), so while it records the page never reloads by itself, the toast says why in the holder's words ("A new version is ready. It loads once the recording ends."), and the reload comes once the last hold goes and the page is quiet. Before the reload it asks the service worker to update (at most 3 seconds), so the worker and its cached shell are new too. Composer drafts are kept in `localStorage` (`lib/drafts.ts`), so even the button's reload keeps them.
 
 ## Project source in Settings (#6570)
 
@@ -4174,6 +4179,7 @@ Compared item by item with iOS as the reference and Android for comparison. #297
 | --- | --- | --- | --- |
 | Machine list (cards, charts, reconnect, redeploy) | Yes | — | Cards open the machine page. A card counts its computer's Agents from the complete list (`useFullAgentSessions`), which a hub that pages its Agents list pushes none of; until that list is read the card says it is loading (or that it couldn't), never "No agents running" (web audit item 3). Its state and versions keep a gap, and its metrics are one row only while each column is at least as wide as its widest value ("↓ 1023 MB/s": a rate keeps four digits up to 1023 before the next unit, as the app's MetricFormat), otherwise two columns instead of a cut unit, never three with one left alone on a second row; a card at 1280 px keeps its four in a row (web audit item 25) |
 | Alert chips and the alert sheet (process groups, folders and caches, Stop idle Agents, Clean caches, Hand work to another computer, Redeploy stepper, offline checklist, Test launcher again), capability index | Web first | #8037, #18021 | The Web alert queues a background move with one main-chat summary and per-Agent outcomes. The phones have alert chips without a sheet. |
+| Machine problems: a disk nearly full, processes or open files near their limit (chips, the limits sheet) | Web first | #20496 | The phones do not read the sample's `problems` yet. |
 | Switching an ssh computer to Persona Link (machine detail and admin row: confirmation, steps, result; `views/machines/LinkSwitch.tsx`, `lib/link-switch.ts`) | Web first | #10662 | iOS and Android in #10671; the steps and outcome come from the machine list's `link_switch` ([link.md](../operations/link.md) "Switching from SSH") |
 | Machine details (Agents, 1 / 6 / 24 hour charts, system info, launchers) | Yes | #297 | Its Agents come from the same complete list as the cards: no count, and no "No agents running", until it is read (web audit item 3) |
 | "Computer use" in machine details (toggle, install Cua Driver, permissions, remembered app approvals, Screen Sharing) | Yes | #1326, #1489 | |
@@ -4207,7 +4213,7 @@ Compared item by item with iOS as the reference and Android for comparison. #297
 | Connectors: GitHub (sign-in source, device code sign-in, permissions, Inbox options) | Yes | #1324 | |
 | Connectors: Telegram, connectors provided by extensions (toggle, step-by-step sign-in, into knowledge base / into Inbox, sign out, delete) | Yes | #1324, #1425 | Brand, footer, and "Reply in X" are looked up by connector id in a table in `lib/connectors.ts`; extension connectors not in the table use a generic icon and generic copy (with their own name); WeChat's brand image is not decided yet, so it uses the generic icon for now |
 | Connectors: Messages (iMessage) | Yes | #1324, #2898 | Status, the "Hand to Persona" toggle, deleting messages already stored on the hub; browsing that Mac's chats is phone-only |
-| Sent as you: what Persona sent in your name through the connectors, how the gate let it through, the chat that asked, the full text | Yes | #5278, #2412 | Settings › Connectors › Records sent as you (`GET /api/v1/connectors/sent`, full-access devices only); filter by connector only. iOS and the Mac have the same page, **Settings › Sent as You** (`SentView`, `docs/extensions/connectors.md` "Sent as the user"); Android has it too, **Settings › Sent as you** (`SentScreen.kt`, `docs/android/android.md`); web and Android can recall a message the hub says can be taken back (#3100), iOS and the Mac too (#3219); web per-chat rules are available on eligible records |
+| Sent as you: what Persona sent in your name through the connectors, how the gate let it through, the chat that asked, the full text | Yes | #5278, #2412 | Settings › Integrations & Extensions › Records sent as you (`GET /api/v1/connectors/sent`, full-access devices only); filter by connector only. iOS and the Mac have the same page, **Settings › Sent as You** (`SentView`, `docs/extensions/connectors.md` "Sent as the user"); Android has it too, **Settings › Sent as you** (`SentScreen.kt`, `docs/android/android.md`); web and Android can recall a message the hub says can be taken back (#3100), iOS and the Mac too (#3219); web per-chat rules are available on eligible records |
 | Extensions (list, toggles, schema-driven forms, write-only secrets) | Yes | #1207, #17699 | Install, upgrade, and uninstall happen on the hub machine. Web information-access settings follow the owning assistant when it advertises scoped access. Older peers keep the default-assistant entry. |
 | "Run isolation" in extension details, entry from channel extensions to the Channels page | Yes | #2968 | After Android; iOS doesn't have it yet (#2919) |
 | Keyboard shortcuts, command palette | Yes | #2330 | See "Shortcuts and command palette"; the phones have no physical keyboard |

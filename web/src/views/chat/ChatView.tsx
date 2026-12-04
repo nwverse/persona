@@ -159,7 +159,8 @@ import { externalOpening, openerOf } from "../../lib/conversation-origins";
 import { usePersona } from "../assistant/Persona";
 import { agentLabel } from "../../lib/mentions";
 import { ChatTail, useChatBar, useComposerAction } from "../../core/ChatSlots";
-import type { ChatPageProps } from "../../core/module-host";
+import { standaloneOn, type ChatPageProps } from "../../core/module-host";
+import { SCREEN_PAGE, showsScreen } from "../../lib/screen-offer";
 import { ChatOnlyNote, FailureCard, ReadinessCard, useReadinessGate, type ReadinessGate } from "../assistant/Readiness";
 import { codedFailure, knownAction, refreshReadiness, type CodedFailure } from "../../lib/readiness";
 import { FALLBACK_UNAVAILABLE, recoveryExhausted } from "../../lib/model-fallback";
@@ -4399,6 +4400,15 @@ export const Header = memo(function Header({
   // the page's other view, switched in place (view / onView)
   const ownPanel = session && panelBelongsToAgent(panel, session.machine_id, session.session_id);
   const here = (kind: Panel["kind"]) => Boolean(ownPanel && panel?.kind === kind);
+  // the live screen of the computer the conversation runs on (a switched Persona chat's current one), in the side panel
+  // beside it, as the phone opens it from a chat (the owner, 2026-12-04): where that Mac shares its screen
+  const screenMid = session ? executionMachineId(session) : "";
+  const screenOffered = useStore((s) => {
+    const m = screenMid ? s.machines.find((x) => x.id === screenMid) : undefined;
+    return Boolean(m && showsScreen(m) && standaloneOn(SCREEN_PAGE, s));
+  });
+  const screenOpen = panel?.kind === "screen" && panel.mid === screenMid;
+  const openScreen = () => { if (screenMid) togglePanel({ kind: "screen", mid: screenMid }); };
   const showTerminal = Boolean(view && onView);
   const isAgentMenu = Boolean(session && !session.assistant && !assistant && !main && chrome?.kind !== "task");
   // the background supervisor has no side chat (lib/side-chat.ts canAskOnTheSide)
@@ -4734,6 +4744,8 @@ export const Header = memo(function Header({
           {sides.needs && <span aria-hidden data-side-sessions-needs className="pointer-events-none absolute top-0.5 right-0.5 size-2 rounded-full bg-status-needs shadow-[0_0_0_2px_var(--page)]" />}
         </span>
       )}
+      {/* at every width, a press away (the owner, 2026-12-04): on a phone too, beside the ⋯ rather than in it */}
+      {screenOffered && <IconButton icon="monitor" label={t("chat-chatview.screen")} onClick={openScreen} active={screenOpen} />}
       {showFiles && <IconButton icon="folder" label={t("chat-chatview.files")} onClick={openFiles} active={here("files") || here("git")} className="hidden sm:flex" />}
       {/* the terminal: one button to the other view at every width (cindy's terminal is one of its right sidebar's tabs) */}
       {view && onView && (

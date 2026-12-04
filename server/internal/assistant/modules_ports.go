@@ -29,7 +29,8 @@ func (s *Service) modulePorts() modapi.Ports {
 		DayRecap: briefDayRecapPort{s: s},
 		Prompts:  briefPromptPort{},
 
-		WeeklyReview: weeklyReviewPort{s: s},
+		WeeklyReview:    weeklyReviewPort{s: s},
+		OwnerUtterances: s.ownerWords().Port(),
 	}
 }
 
@@ -369,7 +370,7 @@ func (p briefLaterPort) Rows(ctx context.Context, lang, web string, now time.Tim
 type briefDayRecapPort struct{ s *Service }
 
 func (p briefDayRecapPort) TodaysRecordings(ctx context.Context, now time.Time, loc *time.Location) []modapi.BriefDayRecording {
-	e, err := p.s.kbGet(ctx)
+	e, err := p.s.knowledge.Get(ctx)
 	if err != nil {
 		return nil
 	}

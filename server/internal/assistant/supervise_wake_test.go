@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -90,7 +92,7 @@ func TestOverdueDedupAllowsANewScopeClock(t *testing.T) {
 func TestRoutineSignalsForOneConversationWaitOutTheCooldownTogether(t *testing.T) {
 	now := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
 	const cooldown = 10 * time.Minute
-	s := &Service{}
+	s := withKnowledge(&Service{})
 	s.supervise.init()
 	first := map[string][]superviseSignal{"lead": {{Todo: "todo_a", Kind: sigIdle, Key: "a1", At: now}}}
 	if order := s.gateDigestBatches([]string{"lead"}, first, now, 0, cooldown); !slices.Equal(order, []string{"lead"}) {
@@ -150,7 +152,7 @@ func TestRoutineCooldownDefault(t *testing.T) {
 }
 
 func TestRoutineBatchSchedulingPreservesDeliveryRetry(t *testing.T) {
-	s := &Service{}
+	s := withKnowledge(&Service{})
 	s.supervise.init()
 	g := superviseSignal{Todo: "todo_retry", Kind: sigIdle, Key: "idle", At: time.Now().Add(-time.Hour)}
 	s.supervise.pending[g.id()] = g
@@ -214,7 +216,7 @@ func TestDecisionSignalsBypassTheCooldown(t *testing.T) {
 	now := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
 	const cooldown = 10 * time.Minute
 	for _, kind := range []string{sigNeedsYou, sigFailed, sigAsk, sigDecide, sigDecisionReply, sigParkDecided, sigOwnerCannot, sigRecheck, sigUndecidable, sigEscalated, sigParkedDue} {
-		s := &Service{}
+		s := withKnowledge(&Service{})
 		s.supervise.init()
 		s.toldRecipient("lead", now)
 		routine := map[string][]superviseSignal{"lead": {{Todo: "todo_routine", Kind: sigIdle, Key: "r", At: now.Add(time.Minute)}}}
@@ -464,14 +466,6 @@ func TestQuietRelayCarrySaveFailureStopsBeforeTheNodeWrite(t *testing.T) {
 	if err == nil || f.sentTo("conv1") != 0 {
 		t.Fatalf("unreserved carry reached the node: err=%v sends=%d", err, f.sentTo("conv1"))
 	}
-}
-
-// laterFor is what is kept for conversation id (relay_later.go).
-func laterFor(s *Service, id string) []relayMsg {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return slices.Clone(b.st.Later[id])
 }
 
 // The block that carries kept messages, in each language (prompts/assistant/relay_later.md).

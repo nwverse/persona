@@ -65,8 +65,10 @@ type assistantRootKey struct {
 	fix, good string
 }
 
-// assistantRootKeys is the ratchet. Turning a key hard is its mode alone: the line counts turn hard once the platform
-// base and the knowledge component have landed (#22547), the method count when the components take Service's methods.
+// assistantRootKeys is the ratchet. Turning a key hard is its mode alone: the source and test lines are hard since the
+// platform base and the knowledge component landed (#22547), their baselines the merge base's counts then, and the
+// method count turns hard when the components take Service's methods. A line count has no allowance rows: a PR that
+// only moves lines out of the root never trips it, and one that adds lines puts them in a component.
 var assistantRootKeys = []assistantRootKey{
 	{"src_files", hardLimit, "assistant-root-files", "source files",
 		"put it in its component package internal/assistant/<component> or a module",
@@ -77,16 +79,15 @@ var assistantRootKeys = []assistantRootKey{
 		"server/internal/assistant/kbsent/sent_test.go"},
 	{"service_fields", hardLimit, "assistant-root-fields", "Service fields",
 		"keep the state in its component package internal/assistant/<component>, which owns it and declares the Host " +
-			"interface it needs from the rest (an unexported field of a root struct Service holds, kbState or a book, " +
-			"counts as a Service field, named <field>.<sub>)",
+			"interface it needs from the rest",
 		"server/internal/assistant/kbsent/sent.go (kbSentStore)"},
 	{"service_methods", printedOnly, "assistant-root-methods", "Service methods",
 		"give the behaviour to its component package internal/assistant/<component> or a module",
 		"server/internal/assistant/kbsent/sent.go"},
-	{"src_lines", printedOnly, "assistant-root-src-lines", "source lines",
+	{"src_lines", hardLimit, "assistant-root-src-lines", "source lines",
 		"put new code in its component package internal/assistant/<component> or a module",
 		"server/internal/assistant/kbsent/sent.go"},
-	{"test_lines", printedOnly, "assistant-root-test-lines", "test lines",
+	{"test_lines", hardLimit, "assistant-root-test-lines", "test lines",
 		"test new code in its component package internal/assistant/<component> or its module",
 		"server/internal/assistant/kbsent/sent_test.go"},
 }
@@ -130,8 +131,8 @@ type assistantRootTypes map[string][]ast.Expr
 // own declarations.
 //
 // The Service fields are the ones declared in type Service struct, each build variant's (an embedded type is one field).
-// Fields of the structs Service holds (kbState, the books) are not counted: the owner's decision for #22545 limits the
-// fields of Service itself, and the line counts hold the rest once they turn hard.
+// Fields of the structs Service holds (the books) are not counted: the owner's decision for #22545 limits the fields
+// of Service itself, and the line counts, hard since #22547, hold the rest.
 func measureAssistantRootWith(files map[string][]byte, fallback assistantRootTypes) (assistantRootTree,
 	assistantRootTypes, error) {
 	tree := assistantRootTree{counts: map[string]int{}, names: map[string][]string{}}
@@ -308,10 +309,17 @@ func readAssistantRoot(t *testing.T, dir string) map[string][]byte {
 	return files
 }
 
-// An assistantRootRow is one allowance: a file or field an open PR (ref a PR number) or an issue (issue-N) adds.
-type assistantRootRow struct{ key, ref, name string }
+// An assistantRootRow is one allowance: a file or field an open PR (ref a PR number) or an issue (issue-N) adds. grant
+// is the owner's grant for a row added after the ratchet landed: grant-<issue>-<comment id>, the issue comment
+// https://github.com/nwverse/persona/issues/<issue>#issuecomment-<comment id> (assistantRootGrant).
+type assistantRootRow struct{ key, ref, name, grant string }
 
-func (r assistantRootRow) String() string { return r.key + " " + r.ref + " " + r.name }
+func (r assistantRootRow) String() string {
+	if r.grant != "" {
+		return r.key + " " + r.ref + " " + r.name + " " + r.grant
+	}
+	return r.key + " " + r.ref + " " + r.name
+}
 
 // assistantRootLists are the baseline's numbers, the allowance rows and the pending file's cutoff: the highest PR
 // number there was the day the ratchet landed (0 when it has none), so a PR at or below it was open before then.
@@ -325,6 +333,8 @@ var (
 	assistantRootRef   = regexp.MustCompile(`^(?:[1-9][0-9]*|issue-[1-9][0-9]*)$`)
 	assistantRootFile  = regexp.MustCompile(`^[A-Za-z0-9_.-]+\.go$`)
 	assistantRootIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$`)
+	// assistantRootGrant names the issue comment where the owner granted the row (the lists' # starts a comment).
+	assistantRootGrant = regexp.MustCompile(`^grant-[1-9][0-9]*-[1-9][0-9]*$`)
 )
 
 // parseAssistantRootLists reads the baseline's and the pending file's texts; problems are the lines that are not what
@@ -364,7 +374,8 @@ func parseAssistantRootLists(baselineText, pendingText string) (assistantRootLis
 			lists.cutoff = n
 			continue
 		}
-		ok := len(f) == 3 && slices.Contains(assistantRootNamed, f[0]) && assistantRootRef.MatchString(f[1])
+		ok := (len(f) == 3 || len(f) == 4 && assistantRootGrant.MatchString(f[3])) &&
+			slices.Contains(assistantRootNamed, f[0]) && assistantRootRef.MatchString(f[1])
 		if ok {
 			switch f[0] {
 			case "src_files":
@@ -377,11 +388,15 @@ func parseAssistantRootLists(baselineText, pendingText string) (assistantRootLis
 		}
 		if !ok {
 			problems = append(problems, fmt.Sprintf("testdata/%s: %q is not \"<key> <ref> <name>\": key one of %s, "+
-				"ref a PR number or issue-N, name a file of that kind or a field name", assistantRootPending, line,
+				"ref a PR number or issue-N, name a file of that kind or a field name, then optionally a grant "+
+				"(grant-<issue>-<comment id>)", assistantRootPending, line,
 				strings.Join(assistantRootNamed, ", ")))
 			continue
 		}
-		row := assistantRootRow{f[0], f[1], f[2]}
+		row := assistantRootRow{key: f[0], ref: f[1], name: f[2]}
+		if len(f) == 4 {
+			row.grant = f[3]
+		}
 		if seen[row] {
 			problems = append(problems, fmt.Sprintf("testdata/%s lists %q twice", assistantRootPending, row))
 		}
@@ -553,6 +568,12 @@ func judgeAssistantRoot(now assistantRootTree, lists assistantRootLists, base *a
 		k, _ := assistantRootKeyOf(r.key)
 		pr, err := strconv.Atoi(r.ref)
 		switch {
+		case r.grant != "":
+			// The owner granted it in an issue comment: room after the cutoff, or for a name that landed before the
+			// ratchet's rows caught it. Review checks the link.
+			issue, comment, _ := strings.Cut(strings.TrimPrefix(r.grant, "grant-"), "-")
+			v.notices = append(v.notices, fmt.Sprintf("new allowance %s: granted at "+
+				"https://github.com/nwverse/persona/issues/%s#issuecomment-%s", r, issue, comment))
 		case err != nil || lists.cutoff == 0 || pr > lists.cutoff:
 			v.failures = append(v.failures, assistantRootMessage(k, fmt.Sprintf("testdata/%s adds the allowance %q, "+
 				"which the merge base lacks: only a PR opened before the ratchet landed (numbered at most the cutoff %d) "+
