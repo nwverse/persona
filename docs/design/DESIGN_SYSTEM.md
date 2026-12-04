@@ -438,7 +438,7 @@ drawn in gray at the end of the call's row: the call did not run, so it is not a
 | `lark` | hairline | bordered | neutral | system |
 | `beautiful` | glass | glass | neutral | line glyphs |
 
-Source: `apple/Shared/Design/Theme.swift:11-39`, `apple/Shared/Design/StyleSpec.swift`. Style and theme color are independent axes; `StyleSpecTests` checks every pair. New code never switches on `AppStyle`. It reads the composed spec. Web has one look (the Beautiful style). Android has Glass, Brief and Board, so only Glass is common to both platforms.
+Source: `apple/Shared/Design/Theme.swift:11-39`, `apple/Shared/Design/StyleSpec.swift`. Style and theme color are independent axes; `StyleSpecTests` checks every pair. New code never switches on `AppStyle`; it reads the composed spec (Android pages: `style` in `scripts/app/android_token_baseline.py`). Web has one look (the Beautiful style). Android has Glass, Brief and Board, so only Glass is common to both platforms.
 
 **Before iOS 26** (the iPhone and iPad app runs from iOS 18.6, #6730) there is no Liquid Glass. The `glass` surface draws
 visionOS's material instead (`.regularMaterial`, the tint washed over it), `glass` buttons draw the `bordered` style's,
