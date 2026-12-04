@@ -45,15 +45,15 @@ function formatLocalIsoDateTime(date: Date): string {
 }
 
 function parseTimeOfDay(raw: string): { hour: number; minute: number } | undefined {
-  // Match 14:30, 3pm, 3:15 pm, 下午3点30分, 晚上8点, 上午9点半, 15時30分
-  const zh = raw.match(/(上午|早上|清晨|中午|下午|傍晚|晚上)?\s*(\d{1,2})\s*[点點時时]\s*(半|(\d{1,2})\s*[分]?)?/);
+  // Match 12h/24h English and CJK time-of-day expressions (e.g. 14:30, 3pm, 3:15 pm, half-past).
+  const zh = raw.match(/(上午|早上|清晨|中午|下午|傍晚|晚上)?\s*(\d{1,2})\s*[点點時时]\s*(半|(\d{1,2})\s*[分]?)?/); // i18n-ignore
   if (zh) {
     let hour = Number(zh[2]);
     const period = zh[1] || '';
-    const min = zh[3] === '半' ? 30 : (zh[4] ? Number(zh[4]) : 0);
-    if ((period === '下午' || period === '傍晚' || period === '晚上') && hour >= 1 && hour <= 11) {
+    const min = zh[3] === '半' ? 30 : (zh[4] ? Number(zh[4]) : 0); // i18n-ignore
+    if ((period === '下午' || period === '傍晚' || period === '晚上') && hour >= 1 && hour <= 11) { // i18n-ignore
       hour += 12;
-    } else if (period === '中午' && hour >= 1 && hour <= 5) {
+    } else if (period === '中午' && hour >= 1 && hour <= 5) { // i18n-ignore
       hour += 12;
     }
     if (hour >= 0 && hour <= 23 && min >= 0 && min <= 59) {
@@ -90,7 +90,7 @@ function nextWeekdayDate(base: Date, targetWeekday: number, forceNextWeek: boole
 export function extractFallbackDateTime(text: string, referenceMs: number = Date.now()): ExtractedNlpEntity | undefined {
   const ref = new Date(Number.isFinite(referenceMs) ? referenceMs : Date.now());
 
-  // 1. Relative hours/minutes ("in 2 hours", "2小时后")
+  // 1. Relative hours/minutes (English "in N hours/minutes" and CJK equivalents)
   const relEn = text.match(/\bin\s+(\d{1,2})\s*(hour|hours|hr|hrs|minute|minutes|min|mins)\b/i);
   if (relEn) {
     const qty = Number(relEn[1]);
@@ -106,10 +106,10 @@ export function extractFallbackDateTime(text: string, referenceMs: number = Date
       hasTime: true
     };
   }
-  const relZh = text.match(/(\d{1,2})\s*(?:个)?(小时|分钟)后/);
+  const relZh = text.match(/(\d{1,2})\s*(?:个)?(小时|分钟)后/); // i18n-ignore
   if (relZh) {
     const qty = Number(relZh[1]);
-    const deltaMs = relZh[2] === '小时' ? qty * 3600000 : qty * 60000;
+    const deltaMs = relZh[2] === '小时' ? qty * 3600000 : qty * 60000; // i18n-ignore
     const target = new Date(ref.getTime() + deltaMs);
     return {
       type: 'datetime',
@@ -139,8 +139,8 @@ export function extractFallbackDateTime(text: string, referenceMs: number = Date
     };
   }
 
-  // 3. Chinese/Japanese Month-Day ("12月15日 下午3点", "12月15日")
-  const mdZh = text.match(/(1[0-2]|0?[1-9])月(3[01]|[12]\d|0?[1-9])[日号](?:\s*(?:上午|早上|中午|下午|晚上)?\s*\d{1,2}(?:[:点點時时]\d{0,2}[分]?|点半)?)?/);
+  // 3. CJK Month-Day expressions with optional time-of-day
+  const mdZh = text.match(/(1[0-2]|0?[1-9])月(3[01]|[12]\d|0?[1-9])[日号](?:\s*(?:上午|早上|中午|下午|晚上)?\s*\d{1,2}(?:[:点點時时]\d{0,2}[分]?|点半)?)?/); // i18n-ignore
   if (mdZh) {
     const month = Number(mdZh[1]) - 1;
     const day = Number(mdZh[2]);
@@ -161,15 +161,15 @@ export function extractFallbackDateTime(text: string, referenceMs: number = Date
     };
   }
 
-  // 4. Relative day keywords (today/tomorrow/day after tomorrow / 今天/明天/后天 / 今日/明日/明後日) + optional time
+  // 4. Relative day keywords (English and CJK today/tomorrow/day-after-tomorrow) + optional time
   const dayMatch = text.match(
-    /(today|tomorrow|day after tomorrow|今天|明天|后天|後天|今日|明日|明後日)(?:(?:\s*(?:at|@)?\s*)((?:上午|早上|清晨|中午|下午|傍晚|晚上)?\s*\d{1,2}(?::\d{2}\s*(?:am|pm)?|\s*(?:am|pm)|[点點時时](?:半|\d{1,2}分?)?)))?/i
+    /(today|tomorrow|day after tomorrow|今天|明天|后天|後天|今日|明日|明後日)(?:(?:\s*(?:at|@)?\s*)((?:上午|早上|清晨|中午|下午|傍晚|晚上)?\s*\d{1,2}(?::\d{2}\s*(?:am|pm)?|\s*(?:am|pm)|[点點時时](?:半|\d{1,2}分?)?)))?/i // i18n-ignore
   );
   if (dayMatch) {
     const token = dayMatch[1].toLowerCase();
     let offsetDays = 0;
-    if (token === 'tomorrow' || token === '明天' || token === '明日') offsetDays = 1;
-    else if (token === 'day after tomorrow' || token === '后天' || token === '後天' || token === '明後日') offsetDays = 2;
+    if (token === 'tomorrow' || token === '明天' || token === '明日') offsetDays = 1; // i18n-ignore
+    else if (token === 'day after tomorrow' || token === '后天' || token === '後天' || token === '明後日') offsetDays = 2; // i18n-ignore
     const base = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() + offsetDays);
     const tod = parseTimeOfDay(dayMatch[2] || text.slice((dayMatch.index || 0) + dayMatch[1].length, (dayMatch.index || 0) + dayMatch[0].length + 14));
     const target = tod ? new Date(base.getFullYear(), base.getMonth(), base.getDate(), tod.hour, tod.minute, 0) : base;
@@ -183,12 +183,12 @@ export function extractFallbackDateTime(text: string, referenceMs: number = Date
     };
   }
 
-  // 5. Weekdays ("next Monday 10:00", "下周三下午2点")
-  const zhWeek = text.match(/(下?)(?:周|星期|礼拜)([一二三四五六日天])(?:\s*(?:上午|早上|中午|下午|晚上)?\s*\d{1,2}(?:[:点點時时]\d{0,2}[分]?|点半)?)?/);
+  // 5. Weekdays (English and CJK weekday references with optional time)
+  const zhWeek = text.match(/(下?)(?:周|星期|礼拜)([一二三四五六日天])(?:\s*(?:上午|早上|中午|下午|晚上)?\s*\d{1,2}(?:[:点點時时]\d{0,2}[分]?|点半)?)?/); // i18n-ignore
   if (zhWeek) {
-    const map: Record<string, number> = { '日': 0, '天': 0, '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6 };
+    const map: Record<string, number> = { '日': 0, '天': 0, '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6 }; // i18n-ignore
     const weekday = map[zhWeek[2]];
-    const base = nextWeekdayDate(ref, weekday, zhWeek[1] === '下');
+    const base = nextWeekdayDate(ref, weekday, zhWeek[1] === '下'); // i18n-ignore
     const tod = parseTimeOfDay(zhWeek[0]);
     const target = tod ? new Date(base.getFullYear(), base.getMonth(), base.getDate(), tod.hour, tod.minute, 0) : base;
     return {
@@ -220,7 +220,7 @@ export function extractFallbackDateTime(text: string, referenceMs: number = Date
     };
   }
 
-  // 6. Standalone clock time ("at 15:30", "下午4点")
+  // 6. Standalone clock time (e.g. "at 15:30" or CJK time-of-day)
   const standaloneTod = parseTimeOfDay(text);
   if (standaloneTod) {
     let target = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate(), standaloneTod.hour, standaloneTod.minute, 0);
@@ -241,9 +241,9 @@ export function extractFallbackDateTime(text: string, referenceMs: number = Date
 }
 
 export function extractFallbackLocation(text: string): ExtractedNlpEntity | undefined {
-  // Match Chinese "在<地点>" / "去<地点>" (stop at punctuation or time words)
-  const zh = text.match(/(?:在|去|到)\s*([^\s,，。；;！!？?]{2,24}?)(?=(?:开会|吃饭|见面|讨论|汇报|喝咖啡|取|买|办|处理|，|,|。|$|\s))/);
-  if (zh && zh[1] && !/^(今天|明天|后天|下午|上午|晚上|这里|那里)$/.test(zh[1])) {
+  // Match CJK location preposition phrase bounded by punctuation or action verbs
+  const zh = text.match(/(?:在|去|到)\s*([^\s,，。；;！!？?]{2,24}?)(?=(?:开会|吃饭|见面|讨论|汇报|喝咖啡|取|买|办|处理|，|,|。|$|\s))/); // i18n-ignore
+  if (zh && zh[1] && !/^(今天|明天|后天|下午|上午|晚上|这里|那里)$/.test(zh[1])) { // i18n-ignore
     return {
       type: 'location',
       text: zh[1].trim(),

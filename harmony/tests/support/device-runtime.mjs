@@ -14,6 +14,8 @@ const EXTENDED_CAPABILITIES = [
   'SystemCapability.FileManagement.PhotoAccessHelper.Core',
   'SystemCapability.Map.Core',
   'SystemCapability.Multimedia.AVSession.Core',
+  'SystemCapability.Multimedia.AVSession.Manager',
+  'SystemCapability.Ability.AbilityRuntime.Core',
   'SystemCapability.Telephony.CallManager',
   'SystemCapability.Applications.Contacts',
   'SystemCapability.AI.OCR.TextRecognition',
@@ -154,8 +156,12 @@ export const native = {
   healthWorkouts: [],
   healthSleep: [],
   healthSaved: [],
+  healthReadRequests: [],
+  healthDataSources: [],
   healthGrantedIds: [],
   photosAssets: [],
+  photoCursorReads: 0,
+  photoGetAllCalls: 0,
   mapsSites: [],
   mapsRoutes: [],
   mapsTransitRoutes: [],
@@ -218,8 +224,12 @@ export const native = {
     this.healthWorkouts = [];
     this.healthSleep = [];
     this.healthSaved = [];
+    this.healthReadRequests = [];
+    this.healthDataSources = [];
     this.healthGrantedIds = [1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 2001, 3001];
     this.photosAssets = [];
+    this.photoCursorReads = 0;
+    this.photoGetAllCalls = 0;
     this.mapsSites = [];
     this.mapsRoutes = [];
     this.mapsTransitRoutes = [];
@@ -292,9 +302,10 @@ const preferences = {
 
 const dataSharePredicates = {
   DataSharePredicates: class DataSharePredicates {
+    constructor() { this._equals = new Map(); }
     greaterThanOrEqualTo() { return this; }
     orderByDesc() { return this; }
-    equalTo() { return this; }
+    equalTo(field, value) { this._equals.set(field, value); return this; }
     limit() { return this; }
   }
 };
@@ -379,6 +390,7 @@ const image = {
 };
 
 const healthStore = {
+  DeviceCategory: {MANUAL_INPUT: 0},
   samplePointHelper: {
     dailyActivities: {DATA_TYPE: {id: 1001, name: 'dailyActivities'}},
     heartRate: {DATA_TYPE: {id: 1002, name: 'heartRate'}},
@@ -392,9 +404,39 @@ const healthStore = {
     stress: {DATA_TYPE: {id: 1010, name: 'stress'}},
     bloodPressure: {DATA_TYPE: {id: 1011, name: 'bloodPressure'}}
   },
-  exerciseSequenceHelper: {DATA_TYPE: {id: 2001, name: 'exerciseSequence'}},
+  exerciseSequenceHelper: {
+    DATA_TYPE: {id: 2001, name: 'exerciseSequence'},
+    walking: {EXERCISE_TYPE: {id: 257, name: 'walking'}},
+    indoorWalking: {EXERCISE_TYPE: {id: 281, name: 'indoorWalking'}},
+    running: {EXERCISE_TYPE: {id: 258, name: 'running'}},
+    indoorRunning: {EXERCISE_TYPE: {id: 264, name: 'indoorRunning'}},
+    trailRunning: {EXERCISE_TYPE: {id: 280, name: 'trailRunning'}},
+    cycling: {EXERCISE_TYPE: {id: 259, name: 'cycling'}},
+    indoorCycling: {EXERCISE_TYPE: {id: 265, name: 'indoorCycling'}},
+    spinning: {EXERCISE_TYPE: {id: 271, name: 'spinning'}},
+    hiking: {EXERCISE_TYPE: {id: 260, name: 'hiking'}},
+    mountainHike: {EXERCISE_TYPE: {id: 282, name: 'mountainHike'}},
+    poolSwim: {EXERCISE_TYPE: {id: 262, name: 'poolSwim'}},
+    openWaterSwim: {EXERCISE_TYPE: {id: 266, name: 'openWaterSwim'}},
+    sports: {
+      YOGA: {id: 274, name: 'yoga'},
+      STRENGTH_TRAINING: {id: 273, name: 'strength_training'},
+      HIIT: {id: 275, name: 'interval_training'}
+    }
+  },
   healthSequenceHelper: {sleepRecord: {DATA_TYPE: {id: 3001, name: 'sleepRecord'}}},
   async init() {},
+  async readDataSource(req = {}) {
+    if (req.bundleName) {
+      return native.healthDataSources.filter((ds) => ds.appInfo?.bundleName === req.bundleName);
+    }
+    return native.healthDataSources.slice();
+  },
+  async insertDataSource(ds) {
+    const id = 'ds-' + String(native.healthDataSources.length + 1);
+    native.healthDataSources.push({dataSourceId: id, appInfo: {bundleName: 'com.example.persona.harmony'}, deviceInfo: ds.deviceInfo});
+    return id;
+  },
   async getAuthorizations(req) {
     const granted = (req.readDataTypes || []).filter((dt) => native.healthGrantedIds.includes(dt.id));
     return {readDataTypes: granted, writeDataTypes: []};
@@ -406,8 +448,26 @@ const healthStore = {
     return {readDataTypes: req.readDataTypes || [], writeDataTypes: req.writeDataTypes || []};
   },
   async readData(req) {
-    if (req.exerciseType) return native.healthWorkouts.slice();
-    if (req.healthSequenceDataType) return native.healthSleep.slice();
+    native.healthReadRequests.push({...req});
+    if ('exerciseType' in req) {
+      const spanDays = (req.endTime - req.startTime) / 86400000;
+      if (spanDays > 31.01) throw new Error('HealthStore 31-day span limit exceeded');
+      return native.healthWorkouts.filter((w) => {
+        if (w.endTime < req.startTime || w.startTime > req.endTime) return false;
+        if (Array.isArray(req.exerciseType)) {
+          return req.exerciseType.some((t) => t.id === w.exerciseType?.id);
+        }
+        if (req.exerciseType && typeof req.exerciseType.id === 'number') {
+          return req.exerciseType.id === w.exerciseType?.id;
+        }
+        return true;
+      }).map((w) => (req.readOptions?.withDetails ? w : {...w, details: undefined}));
+    }
+    if (req.healthSequenceDataType) {
+      const spanDays = (req.endTime - req.startTime) / 86400000;
+      if (spanDays > 31.01) throw new Error('HealthStore 31-day span limit exceeded');
+      return native.healthSleep.filter((s) => s.endTime >= req.startTime && s.startTime <= req.endTime);
+    }
     const targetId = req.samplePointDataType?.id;
     return native.healthSamples.filter((s) => !targetId || !s.dataType || s.dataType.id === targetId);
   },
@@ -428,15 +488,33 @@ const photoAccessHelper = {
   },
   getPhotoAccessHelper() {
     return {
-      async getAssets() {
+      async getAssets(options = {}) {
+        const uriFilter = options.predicates?._equals?.get('uri');
+        const matched = (uriFilter
+          ? native.photosAssets.filter((a) => a.uri === uriFilter)
+          : native.photosAssets
+        ).map((a) => ({
+          uri: a.uri,
+          photoType: a.photoType ?? 1,
+          displayName: a.displayName ?? 'IMG_001.jpg',
+          get(key) { return a[key]; }
+        }));
+        let idx = -1;
         return {
+          getCount() { return matched.length; },
+          async getFirstObject() {
+            idx = 0;
+            native.photoCursorReads++;
+            return matched[0];
+          },
+          async getNextObject() {
+            idx++;
+            native.photoCursorReads++;
+            return matched[idx];
+          },
           async getAllObjects() {
-            return native.photosAssets.map((a) => ({
-              uri: a.uri,
-              photoType: a.photoType ?? 1,
-              displayName: a.displayName ?? 'IMG_001.jpg',
-              get(key) { return a[key]; }
-            }));
+            native.photoGetAllCalls++;
+            return matched.slice();
           },
           close() {}
         };

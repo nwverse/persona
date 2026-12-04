@@ -9,9 +9,10 @@ import { HEALTH_SNAPSHOT_REFRESH_MS, formatDayKey } from '../core/PhoneToolsCata
 const HEALTH_SYNC_PREFS: string = 'persona_health_kit_sync';
 const OPT_IN_PREFIX: string = 'opt_in:';
 const AUTO_WORKOUT_REPORTS_PREFIX: string = 'auto_workout_reports:';
-const SNAPSHOT_SUMMARY_KEY: string = 'health:snapshot:summary';
-const WATCHED_TYPES_KEY: string = 'health:watch:types';
+const SNAPSHOT_SUMMARY_PREFIX: string = 'health:snapshot:';
+const WATCHED_TYPES_PREFIX: string = 'health:watch:types:';
 const WATCHED_SAMPLE_PREFIX: string = 'health:watch:snapshot:';
+const HEALTH_SNAPSHOT_MAX_BYTES: number = 256 * 1024;
 
 export interface HealthSnapshotBacking {
   get(key: string): Promise<string>;
@@ -36,10 +37,77 @@ export interface HealthSyncResult {
   summary: HealthKitDailySummary | undefined;
 }
 
+function normalizeScope(scope: string): string {
+  const clean = (scope || '').trim();
+  return clean || 'default';
+}
+
+function summaryKeyFor(scope: string): string {
+  return SNAPSHOT_SUMMARY_PREFIX + normalizeScope(scope) + ':summary';
+}
+
+function watchedTypesKeyFor(scope: string): string {
+  return WATCHED_TYPES_PREFIX + normalizeScope(scope);
+}
+
+function watchedSampleKeyFor(scope: string, typeName: string): string {
+  return WATCHED_SAMPLE_PREFIX + normalizeScope(scope) + ':' + typeName;
+}
+
+function mergeSummarySnapshots(
+  existing: HealthSummarySnapshot | undefined,
+  incoming: HealthSummarySnapshot
+): HealthSummarySnapshot {
+  const mergedRows: Record<string, Record<string, Object>> = {};
+  const metricSet: Set<string> = new Set<string>();
+  if (existing && existing.rows) {
+    for (const m of existing.metrics || []) metricSet.add(m);
+    for (const day of Object.keys(existing.rows)) {
+      const src = existing.rows[day];
+      if (!src) continue;
+      const copy: Record<string, Object> = {};
+      for (const k of Object.keys(src)) copy[k] = src[k];
+      mergedRows[day] = copy;
+    }
+  }
+  for (const m of incoming.metrics || []) metricSet.add(m);
+  for (const day of Object.keys(incoming.rows || {})) {
+    const src = incoming.rows[day];
+    if (!src) continue;
+    let dst = mergedRows[day];
+    if (!dst) {
+      dst = {};
+      mergedRows[day] = dst;
+    }
+    for (const k of Object.keys(src)) dst[k] = src[k];
+  }
+  // Enforce bounded RDB payload ceiling (<= 256 KiB) by pruning oldest days first.
+  const days = Object.keys(mergedRows).sort();
+  let keptStart = Math.max(0, days.length - 90);
+  const buildBounded = (startIdx: number): HealthSummarySnapshot => {
+    const trimmedRows: Record<string, Record<string, Object>> = {};
+    for (let i = startIdx; i < days.length; i++) {
+      trimmedRows[days[i]] = mergedRows[days[i]];
+    }
+    return {
+      asOfMs: incoming.asOfMs,
+      windowDays: Math.max(existing?.windowDays || 0, incoming.windowDays),
+      metrics: Array.from(metricSet),
+      rows: trimmedRows
+    };
+  };
+  let candidate = buildBounded(keptStart);
+  while (JSON.stringify(candidate).length > HEALTH_SNAPSHOT_MAX_BYTES && keptStart < days.length - 1) {
+    keptStart++;
+    candidate = buildBounded(keptStart);
+  }
+  return candidate;
+}
+
 class NativeHealthSyncController {
   private initializedContext: common.Context | undefined;
   private memoryStore: Map<string, string> = new Map();
-  private lastSnapshotRefreshMs: number = 0;
+  private lastSnapshotRefreshByScope: Map<string, number> = new Map();
 
   isCapable(): boolean {
     try {
@@ -50,11 +118,11 @@ class NativeHealthSyncController {
   }
 
   private prefKey(scope: string): string {
-    return OPT_IN_PREFIX + (scope || 'default');
+    return OPT_IN_PREFIX + normalizeScope(scope);
   }
 
   private workoutReportsKey(scope: string): string {
-    return AUTO_WORKOUT_REPORTS_PREFIX + (scope || 'default');
+    return AUTO_WORKOUT_REPORTS_PREFIX + normalizeScope(scope);
   }
 
   async isOptedIn(context: common.Context | undefined, scope: string): Promise<boolean> {
@@ -103,7 +171,7 @@ class NativeHealthSyncController {
     }
   }
 
-  // ---------- Locked-Phone Snapshot & Watch Cache (LocalStore-backed) ----------
+  // ---------- Locked-Phone Snapshot & Watch Cache (LocalStore-backed, scoped & bounded) ----------
 
   private async readBacking(backing: HealthSnapshotBacking | undefined, key: string): Promise<string> {
     if (backing) {
@@ -116,6 +184,7 @@ class NativeHealthSyncController {
   }
 
   private async writeBacking(backing: HealthSnapshotBacking | undefined, key: string, value: string): Promise<void> {
+    if (value.length > HEALTH_SNAPSHOT_MAX_BYTES) return;
     this.memoryStore.set(key, value);
     if (backing) {
       try { await backing.put(key, value); } catch (_) { }
@@ -131,16 +200,26 @@ class NativeHealthSyncController {
 
   resetMemoryCache(): void {
     this.memoryStore.clear();
-    this.lastSnapshotRefreshMs = 0;
+    this.lastSnapshotRefreshByScope.clear();
   }
 
-  async saveSummarySnapshot(backing: HealthSnapshotBacking | undefined, snapshot: HealthSummarySnapshot): Promise<void> {
-    await this.writeBacking(backing, SNAPSHOT_SUMMARY_KEY, JSON.stringify(snapshot));
-    this.lastSnapshotRefreshMs = snapshot.asOfMs;
+  async saveSummarySnapshot(
+    backing: HealthSnapshotBacking | undefined,
+    snapshot: HealthSummarySnapshot,
+    scope: string = 'default'
+  ): Promise<void> {
+    const existing = await this.loadSummarySnapshot(backing, scope);
+    const merged = mergeSummarySnapshots(existing, snapshot);
+    const key = summaryKeyFor(scope);
+    await this.writeBacking(backing, key, JSON.stringify(merged));
+    this.lastSnapshotRefreshByScope.set(normalizeScope(scope), merged.asOfMs);
   }
 
-  async loadSummarySnapshot(backing: HealthSnapshotBacking | undefined): Promise<HealthSummarySnapshot | undefined> {
-    const raw = await this.readBacking(backing, SNAPSHOT_SUMMARY_KEY);
+  async loadSummarySnapshot(
+    backing: HealthSnapshotBacking | undefined,
+    scope: string = 'default'
+  ): Promise<HealthSummarySnapshot | undefined> {
+    const raw = await this.readBacking(backing, summaryKeyFor(scope));
     if (!raw) return undefined;
     try {
       const parsed = JSON.parse(raw) as HealthSummarySnapshot;
@@ -153,12 +232,19 @@ class NativeHealthSyncController {
     }
   }
 
-  async saveWatchedTypes(backing: HealthSnapshotBacking | undefined, types: string[]): Promise<void> {
-    await this.writeBacking(backing, WATCHED_TYPES_KEY, JSON.stringify(types));
+  async saveWatchedTypes(
+    backing: HealthSnapshotBacking | undefined,
+    types: string[],
+    scope: string = 'default'
+  ): Promise<void> {
+    await this.writeBacking(backing, watchedTypesKeyFor(scope), JSON.stringify(types));
   }
 
-  async loadWatchedTypes(backing: HealthSnapshotBacking | undefined): Promise<string[]> {
-    const raw = await this.readBacking(backing, WATCHED_TYPES_KEY);
+  async loadWatchedTypes(
+    backing: HealthSnapshotBacking | undefined,
+    scope: string = 'default'
+  ): Promise<string[]> {
+    const raw = await this.readBacking(backing, watchedTypesKeyFor(scope));
     if (!raw) return [];
     try {
       const parsed = JSON.parse(raw) as Object;
@@ -172,16 +258,26 @@ class NativeHealthSyncController {
   async saveWatchedSampleSnapshot(
     backing: HealthSnapshotBacking | undefined,
     typeName: string,
-    snapshot: HealthWatchedTypeSnapshot
+    snapshot: HealthWatchedTypeSnapshot,
+    scope: string = 'default'
   ): Promise<void> {
-    await this.writeBacking(backing, WATCHED_SAMPLE_PREFIX + typeName, JSON.stringify(snapshot));
+    let samples = snapshot.samples.slice();
+    let payload: HealthWatchedTypeSnapshot = { asOfMs: snapshot.asOfMs, type: snapshot.type, samples: samples };
+    let encoded = JSON.stringify(payload);
+    while (encoded.length > HEALTH_SNAPSHOT_MAX_BYTES && samples.length > 1) {
+      samples = samples.slice(Math.ceil(samples.length / 4));
+      payload = { asOfMs: snapshot.asOfMs, type: snapshot.type, samples: samples };
+      encoded = JSON.stringify(payload);
+    }
+    await this.writeBacking(backing, watchedSampleKeyFor(scope, typeName), encoded);
   }
 
   async loadWatchedSampleSnapshot(
     backing: HealthSnapshotBacking | undefined,
-    typeName: string
+    typeName: string,
+    scope: string = 'default'
   ): Promise<HealthWatchedTypeSnapshot | undefined> {
-    const raw = await this.readBacking(backing, WATCHED_SAMPLE_PREFIX + typeName);
+    const raw = await this.readBacking(backing, watchedSampleKeyFor(scope, typeName));
     if (!raw) return undefined;
     try {
       const parsed = JSON.parse(raw) as HealthWatchedTypeSnapshot;
@@ -192,23 +288,30 @@ class NativeHealthSyncController {
     }
   }
 
-  async removeWatchedSampleSnapshot(backing: HealthSnapshotBacking | undefined, typeName: string): Promise<void> {
-    await this.removeBacking(backing, WATCHED_SAMPLE_PREFIX + typeName);
+  async removeWatchedSampleSnapshot(
+    backing: HealthSnapshotBacking | undefined,
+    typeName: string,
+    scope: string = 'default'
+  ): Promise<void> {
+    await this.removeBacking(backing, watchedSampleKeyFor(scope, typeName));
   }
 
   async refreshLockedSnapshotIfStale(
     context: common.Context | undefined,
     backing: HealthSnapshotBacking | undefined,
-    nowMs: number = Date.now()
+    nowMs: number = Date.now(),
+    scope: string = 'default'
   ): Promise<boolean> {
     if (!context || !this.isCapable()) return false;
-    if (this.lastSnapshotRefreshMs > 0 && nowMs - this.lastSnapshotRefreshMs < HEALTH_SNAPSHOT_REFRESH_MS) {
+    const normScope = normalizeScope(scope);
+    const lastMs = this.lastSnapshotRefreshByScope.get(normScope) || 0;
+    if (lastMs > 0 && nowMs - lastMs < HEALTH_SNAPSHOT_REFRESH_MS) {
       return false;
     }
     try {
-      const ok = await this.ensureInitialized(context);
-      if (!ok) return false;
-      const dailyType = healthStore.samplePointHelper?.dailyActivities?.DATA_TYPE;
+      const status = await this.checkStatus(context);
+      if (status !== 'ready') return false;
+      const dailyType = healthStore.samplePointHelper.dailyActivities.DATA_TYPE;
       if (!dailyType) return false;
       const startDate = new Date(nowMs);
       startDate.setDate(startDate.getDate() - 89);
@@ -218,6 +321,10 @@ class NativeHealthSyncController {
         endTime: nowMs,
         samplePointDataType: dailyType
       });
+      if (!Array.isArray(samples) || samples.length === 0) {
+        this.lastSnapshotRefreshByScope.set(normScope, nowMs);
+        return false;
+      }
       const rows: Record<string, Record<string, Object>> = {};
       for (const point of samples) {
         const day = formatDayKey(point.startTime || nowMs);
@@ -236,8 +343,9 @@ class NativeHealthSyncController {
         if (typeof distVal === 'number' && Number.isFinite(distVal)) {
           row['distance'] = Math.round(((typeof row['distance'] === 'number' ? (row['distance'] as number) : 0) + distVal) * 10) / 10;
         }
+        // DailyActivities.calorie is reported in small calories (cal); convert to kcal (/ 1000).
         if (typeof calVal === 'number' && Number.isFinite(calVal)) {
-          row['active_energy'] = Math.round(((typeof row['active_energy'] === 'number' ? (row['active_energy'] as number) : 0) + calVal) * 10) / 10;
+          row['active_energy'] = Math.round(((typeof row['active_energy'] === 'number' ? (row['active_energy'] as number) : 0) + calVal / 1000) * 10) / 10;
         }
       }
       await this.saveSummarySnapshot(backing, {
@@ -245,7 +353,7 @@ class NativeHealthSyncController {
         windowDays: 90,
         metrics: ['steps', 'distance', 'active_energy'],
         rows: rows
-      });
+      }, normScope);
       return true;
     } catch (_) {
       return false;
@@ -254,8 +362,8 @@ class NativeHealthSyncController {
 
   private authRequest(): healthStore.AuthorizationRequest | undefined {
     try {
-      const dailyType = healthStore.samplePointHelper?.dailyActivities?.DATA_TYPE;
-      const workoutType = healthStore.exerciseSequenceHelper?.DATA_TYPE;
+      const dailyType = healthStore.samplePointHelper.dailyActivities.DATA_TYPE;
+      const workoutType = healthStore.exerciseSequenceHelper.DATA_TYPE;
       const readTypes: healthStore.DataType[] = [];
       if (dailyType && typeof dailyType.id === 'number') readTypes.push(dailyType);
       if (workoutType && typeof workoutType.id === 'number') readTypes.push(workoutType);
@@ -323,8 +431,7 @@ class NativeHealthSyncController {
           return { state: authStatus, summary: undefined };
         }
       }
-      const dailyType = healthStore.samplePointHelper?.dailyActivities?.DATA_TYPE;
-      const workoutType = healthStore.exerciseSequenceHelper?.DATA_TYPE;
+      const dailyType = healthStore.samplePointHelper.dailyActivities.DATA_TYPE;
       if (!dailyType) return { state: 'unavailable', summary: undefined };
 
       const now = Date.now();
@@ -333,7 +440,7 @@ class NativeHealthSyncController {
       const startTime = startOfDay.getTime();
 
       let steps = 0;
-      let calories = 0;
+      let caloriesKcal = 0;
       let workoutCount = 0;
       let activeMinutes = 0;
 
@@ -348,32 +455,31 @@ class NativeHealthSyncController {
         const stepVal = fields['step'];
         const calVal = fields['calorie'];
         if (typeof stepVal === 'number' && Number.isFinite(stepVal)) steps += stepVal;
-        if (typeof calVal === 'number' && Number.isFinite(calVal)) calories += calVal;
+        // DailyActivities.calorie is in small calories (cal); convert to kcal.
+        if (typeof calVal === 'number' && Number.isFinite(calVal)) caloriesKcal += calVal / 1000;
       }
 
-      if (workoutType) {
-        try {
-          const workoutReq: healthStore.ExerciseSequenceReadRequest = {
-            startTime: startTime,
-            endTime: now,
-            exerciseType: workoutType
-          };
-          const workouts = await healthStore.readData(workoutReq);
-          workoutCount = workouts.length;
-          for (const item of workouts) {
-            const dur = typeof item.duration === 'number' && item.duration > 0
-              ? item.duration
-              : Math.max(0, item.endTime - item.startTime);
-            activeMinutes += Math.round(dur / 60000);
-          }
-        } catch (_) {}
-      }
+      try {
+        const workoutReq: healthStore.ExerciseSequenceReadRequest = {
+          startTime: startTime,
+          endTime: now,
+          exerciseType: null
+        };
+        const workouts = await healthStore.readData(workoutReq);
+        workoutCount = workouts.length;
+        for (const item of workouts) {
+          const dur = typeof item.duration === 'number' && item.duration > 0
+            ? item.duration
+            : Math.max(0, item.endTime - item.startTime);
+          activeMinutes += Math.round(dur / 60000);
+        }
+      } catch (_) {}
 
       return {
         state: 'ready',
         summary: buildHealthKitDailySummary({
           steps: steps,
-          calories: calories,
+          calories: caloriesKcal,
           activeMinutes: activeMinutes,
           workoutCount: workoutCount,
           waterMl: waterMl,

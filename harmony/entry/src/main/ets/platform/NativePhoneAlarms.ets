@@ -290,19 +290,32 @@ export async function pauseNativeAlarm(
     return Wire.payload(['id', 'state', 'remaining_seconds'], [current.id, 'paused', current.remainingSeconds]);
   }
   const endEpoch = current.endsAt ? Date.parse(current.endsAt) : NaN;
+  const nowMs = Date.now();
+  if (Number.isFinite(endEpoch) && endEpoch <= nowMs) {
+    throw new Error('phone_alarm_expired');
+  }
   const remaining = Number.isFinite(endEpoch)
-    ? Math.max(1, Math.ceil((endEpoch - Date.now()) / 1000))
+    ? Math.max(1, Math.ceil((endEpoch - nowMs) / 1000))
     : Math.max(1, current.seconds);
-  await reminderAgentManager.cancelReminder(current.nativeId);
   const paused = await loadPausedTimers(context);
+  const previousEntry = paused.get(current.id);
   paused.set(current.id, {
     id: current.id,
     label: current.label,
     seconds: current.seconds,
     remainingSeconds: remaining,
-    pausedAt: new Date().toISOString()
+    pausedAt: new Date(nowMs).toISOString()
   });
+  // Persist paused state BEFORE cancelling the active reminder so a failure never loses the timer.
   await savePausedTimers(context, paused);
+  try {
+    await reminderAgentManager.cancelReminder(current.nativeId);
+  } catch (err) {
+    if (previousEntry) paused.set(current.id, previousEntry);
+    else paused.delete(current.id);
+    await savePausedTimers(context, paused);
+    throw err as Error;
+  }
   phoneAlarmChanges.revision++;
   return Wire.payload(['id', 'state', 'remaining_seconds'], [current.id, 'paused', remaining]);
 }

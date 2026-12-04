@@ -134,13 +134,25 @@ export struct PhoneSettingsDevicePages {
     if (this.workoutReportsSaving) return;
     this.workoutReportsSaving = true;
     const context = this.hostContext();
-    const scope = this.model.scope() || 'default';
+    const scope = this.model && typeof this.model.scope === 'function' ? (this.model.scope() || 'default') : 'default';
     try {
-      if (enabled && context) {
+      if (enabled) {
+        if (!context) {
+          if (this.active) this.autoWorkoutReports = false;
+          return;
+        }
         const requested = await requestWorkoutAccess(context as common.UIAbilityContext);
         if (this.active) {
           this.workoutState = requested.state;
           this.workoutCode = requested.code;
+        }
+        if (requested.state !== 'granted') {
+          await nativeHealthSync.setAutoWorkoutReportsEnabled(context, scope, false);
+          if (this.active) {
+            this.autoWorkoutReports = false;
+            this.getUIContext().getPromptAction().showToast({ message: tr('phone_workout_not_granted') });
+          }
+          return;
         }
       }
       const saved = await nativeHealthSync.setAutoWorkoutReportsEnabled(context, scope, enabled);

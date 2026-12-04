@@ -125,6 +125,18 @@
       "value": "Place: {value}"
     },
     {
+      "name": "nlp_location_note_prefix",
+      "value": "Location:"
+    },
+    {
+      "name": "photos_reason",
+      "value": "Used to read recent photos you ask Persona to inspect or run on-device OCR on."
+    },
+    {
+      "name": "todo_created_with_due_toast",
+      "value": "To-do created · Due {value}"
+    },
+    {
       "name": "vision",
       "value": "On-device vision"
     },

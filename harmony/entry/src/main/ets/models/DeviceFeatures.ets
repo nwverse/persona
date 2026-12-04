@@ -8,6 +8,7 @@ import { storageStatistics } from '@kit.CoreFileKit';
 import { i18n } from '@kit.LocalizationKit';
 import { geoLocationManager } from '@kit.LocationKit';
 import { connection } from '@kit.NetworkKit';
+import { notificationManager } from '@kit.NotificationKit';
 import { batteryInfo, deviceInfo, pasteboard, systemDateTime } from '@kit.BasicServicesKit';
 import { ClientModel } from './ClientModel';
 import { Wire } from './Wire';
@@ -15,6 +16,7 @@ import { messageDisplay } from './Compatibility';
 import { HubTransport, HttpFailure } from '../platform/HubTransport';
 import { VoiceAudioBridge } from '../platform/device/VoiceAudioBridge';
 import { tr } from '../design/Strings';
+import { documentScanBridge } from '../platform/NativeVisionTools';
 import {
   nativeAlarmRows,
   nativeAlarmPlan,
@@ -294,6 +296,7 @@ export class DeviceFeatures {
   private voiceStartVisit: number = 0;
   private voiceCallProtocol: number = 0;
   private alarmAccess: boolean = false;
+  private notificationsEnabled: boolean = false;
   private registeredTransport: HubTransport | undefined;
   private registeredDeviceId: string = '';
   private healthStoreBacking: HealthSnapshotBacking | undefined;
@@ -392,7 +395,7 @@ export class DeviceFeatures {
 
   async foreground(): Promise<void> {
     this.foregrounded = true; this.refreshPermissions(); await this.sync(); await this.refreshVoice();
-    nativeHealthSync.refreshLockedSnapshotIfStale(this.abilityContext, this.healthStoreBacking).catch(() => {});
+    nativeHealthSync.refreshLockedSnapshotIfStale(this.abilityContext, this.healthStoreBacking, Date.now(), this.scopeKey || 'default').catch(() => {});
   }
 
   async background(): Promise<void> {
@@ -818,13 +821,15 @@ export class DeviceFeatures {
       new DevicePermissionRow('calendar_read', 'calendar', CALENDAR_READ, this.permissionStatus(CALENDAR_READ)),
       new DevicePermissionRow('calendar_write', 'calendar', CALENDAR_WRITE, this.permissionStatus(CALENDAR_WRITE)),
       new DevicePermissionRow('location', 'location', LOCATION, this.permissionStatus(LOCATION)),
-      new DevicePermissionRow('clipboard_read', 'clipboard', PASTEBOARD_READ, this.permissionStatus(PASTEBOARD_READ))
+      new DevicePermissionRow('clipboard_read', 'clipboard', PASTEBOARD_READ, this.permissionStatus(PASTEBOARD_READ)),
+      new DevicePermissionRow('photos', 'photos', PHOTOS_READ, this.permissionStatus(PHOTOS_READ))
     ];
   }
 
   private usable(tool: DeviceToolDefinition): boolean {
     if (tool.foregroundOnly && !this.foregrounded) return false;
-    if ((tool.source === 'phone_native_alarms' || tool.source === 'notifications') && !this.alarmAccess) return false;
+    if (tool.source === 'phone_native_alarms' && !this.alarmAccess) return false;
+    if (tool.source === 'notifications' && !this.notificationsEnabled) return false;
     for (const cap of tool.syscaps) {
       if (!safeCanIUse(cap)) return false;
     }
@@ -854,9 +859,12 @@ export class DeviceFeatures {
       if (!this.owns(owner)) return;
       const id = await this.deviceId();
       if (!this.owns(owner)) return;
-      const alarmAccess=await phoneAlarmGranted();
+      let notificationsEnabled = false;
+      try { notificationsEnabled = await notificationManager.isNotificationEnabled(); } catch (_) { notificationsEnabled = false; }
+      const alarmAccess = await phoneAlarmGranted();
       if (!this.owns(owner)) return;
-      this.alarmAccess=alarmAccess;
+      this.notificationsEnabled = notificationsEnabled;
+      this.alarmAccess = alarmAccess;
       const selected = this.catalog.filter((tool: DeviceToolDefinition) => this.usable(tool));
       const tools = selected.map((tool: DeviceToolDefinition): Object => tool.wire());
       const modelName = deviceInfo.productModel || deviceInfo.softwareModel || '';
@@ -1051,12 +1059,12 @@ export class DeviceFeatures {
       case 'phone_device_info': return await this.deviceInfo();
       case 'phone_clipboard_get': return await this.readClipboard();
       case 'phone_clipboard_set': return await this.writeClipboard(args);
-      case 'phone_health_summary': return await runHealthSummary(this.abilityContext, this.healthStoreBacking, args, await this.resolveDeviceLocked());
+      case 'phone_health_summary': return await runHealthSummary(this.abilityContext, this.healthStoreBacking, args, await this.resolveDeviceLocked(), this.scopeKey || 'default');
       case 'phone_health_types': return await runHealthTypes(this.abilityContext, args);
-      case 'phone_health_samples': return await runHealthSamples(this.abilityContext, this.healthStoreBacking, args, await this.resolveDeviceLocked());
-      case 'phone_health_sources': return await runHealthSources(this.abilityContext, this.healthStoreBacking, args, await this.resolveDeviceLocked());
+      case 'phone_health_samples': return await runHealthSamples(this.abilityContext, this.healthStoreBacking, args, await this.resolveDeviceLocked(), this.scopeKey || 'default');
+      case 'phone_health_sources': return await runHealthSources(this.abilityContext, this.healthStoreBacking, args, await this.resolveDeviceLocked(), this.scopeKey || 'default');
       case 'phone_health_request_access': return await runHealthRequestAccess(this.abilityContext, args, this.foregrounded);
-      case 'phone_health_watch': return await runHealthWatch(this.abilityContext, this.healthStoreBacking, args);
+      case 'phone_health_watch': return await runHealthWatch(this.abilityContext, this.healthStoreBacking, args, this.scopeKey || 'default');
       case 'phone_workouts_recent': return await runWorkoutsRecent(this.abilityContext, args);
       case 'phone_workout_detail': return await runWorkoutDetail(this.abilityContext, args);
       case 'phone_photos_recent': return await runPhotosRecent(this.abilityContext, args);
@@ -1156,17 +1164,36 @@ export class DeviceFeatures {
     for (const calendar of calendars) {
       const account = calendar.getAccount();
       const label = account.displayName || account.name || String(calendar.id);
-      const events = await calendar.getEvents(filter, ['id', 'title', 'startTime', 'endTime', 'isAllDay', 'description', 'timeZone', 'location', 'attendee', 'recurrenceRule']);
+      let events: calendarManager.Event[] = [];
+      if (typeof calendar.queryEventInstances === 'function') {
+        try {
+          events = await calendar.queryEventInstances(
+            start.getTime(),
+            end.getTime(),
+            undefined,
+            ['id', 'title', 'startTime', 'endTime', 'instanceStartTime', 'instanceEndTime', 'isAllDay', 'description', 'timeZone', 'location', 'attendee', 'recurrenceRule']
+          );
+        } catch (_) {
+          events = await calendar.getEvents(filter, ['id', 'title', 'startTime', 'endTime', 'isAllDay', 'description', 'timeZone', 'location', 'attendee', 'recurrenceRule']);
+        }
+      } else {
+        events = await calendar.getEvents(filter, ['id', 'title', 'startTime', 'endTime', 'isAllDay', 'description', 'timeZone', 'location', 'attendee', 'recurrenceRule']);
+      }
       for (const event of events) {
         const location = event.location?.location || '';
         const notes = (event.description || '').slice(0, 300);
         const searchable = [event.title || '', location, notes].join(' ').toLocaleLowerCase();
         if (query && !searchable.includes(query)) continue;
         const attendees = (event.attendee || []).map((item: calendarManager.Attendee): Object => Wire.payload(['name', 'email'], [item.name || '', item.email || '']));
-        found.push(Wire.payload(['id', 'title', 'start', 'end', 'all_day', 'calendar', 'location', 'notes', 'attendees', 'recurring'], [
-          String(event.id || ''), event.title || '', new Date(event.startTime).toISOString(), new Date(event.endTime).toISOString(),
-          !!event.isAllDay, label, location, notes, attendees, hasNativeRecurrence(event)
-        ]));
+        const startMs = typeof event.instanceStartTime === 'number' && event.instanceStartTime > 0 ? event.instanceStartTime : event.startTime;
+        const endMs = typeof event.instanceEndTime === 'number' && event.instanceEndTime > 0 ? event.instanceEndTime : event.endTime;
+        const recurring = hasNativeRecurrence(event);
+        const row = Wire.payload(['id', 'title', 'start', 'end', 'all_day', 'calendar', 'location', 'notes', 'attendees', 'recurring'], [
+          String(event.id || ''), event.title || '', new Date(startMs).toISOString(), new Date(endMs).toISOString(),
+          !!event.isAllDay, label, location, notes, attendees, recurring
+        ]);
+        if (recurring) row['occurrence_start'] = new Date(startMs).toISOString();
+        found.push(row);
         if (found.length >= limit) break;
       }
       if (found.length >= limit) break;
@@ -1320,6 +1347,7 @@ export class DeviceFeatures {
   }
 
   private cancelAll(_reason: string): void {
+    documentScanBridge.cancelActive();
     this.callState.forEach((call: RunningCall) => {
       call.cancelled = true; call.confirmCancel?.(); call.cancel?.();
     });

@@ -287,6 +287,7 @@ struct Index {
   @Local private docScanSheetOpen: boolean = false;
   @Local private docScanMaxPages: number = 5;
   @Local private docScanType: 'doc' | 'sheet' = 'doc';
+  @Local private docScanGeneration: number = 0;
   private docScanResolve: ((uris: string[]) => void) | undefined = undefined;
   private docScanHandler: InteractiveDocumentScannerHandler | undefined = undefined;
   @Local editingPairSsh: boolean = false;
@@ -2199,11 +2200,21 @@ struct Index {
       });
   }
   private restoreDeviceOwner(owner: ClientModel): void { if (deviceFeatures.boundTo(owner)) this.bindDeviceOwner(this.model); }
-  private finishDocScan(uris: string[]): void {
+  private finishDocScan(uris: string[], expectedGeneration?: number): void {
+    if (expectedGeneration !== undefined && expectedGeneration !== this.docScanGeneration) {
+      return;
+    }
     const done = this.docScanResolve;
     this.docScanResolve = undefined;
     this.docScanSheetOpen = false;
     if (done) done(uris);
+  }
+  private cancelActiveDocScan(): void {
+    this.docScanGeneration++;
+    const done = this.docScanResolve;
+    this.docScanResolve = undefined;
+    this.docScanSheetOpen = false;
+    if (done) done([]);
   }
   private buildDocScannerConfig(): DocumentScannerConfig {
     const cfg = new DocumentScannerConfig();
@@ -2219,7 +2230,8 @@ struct Index {
         DocumentScanner({
           scannerConfig: this.buildDocScannerConfig(),
           onResult: (code: number, _saveType: SaveOption, uris: string[]) => {
-            this.finishDocScan(code === 200 && Array.isArray(uris) ? uris : []);
+            const gen = this.docScanGeneration;
+            this.finishDocScan(code === 200 && Array.isArray(uris) ? uris : [], gen);
           }
         })
           .width('100%')
@@ -2254,17 +2266,24 @@ struct Index {
     const host = this.getUIContext().getHostContext();
     this.clipboardOffer.initialize(host).catch(() => {});
     this.docScanHandler = (request: DocumentScanRequest): Promise<string[]> => {
-      if (this.docScanResolve) this.finishDocScan([]);
+      if (this.docScanResolve) this.cancelActiveDocScan();
+      const nextGen = ++this.docScanGeneration;
       this.docScanMaxPages = request.maxPages;
       this.docScanType = request.docType;
       return new Promise<string[]>((resolve) => {
-        this.docScanResolve = resolve;
+        this.docScanResolve = (uris: string[]) => {
+          if (nextGen !== this.docScanGeneration && uris.length > 0) {
+            resolve([]);
+            return;
+          }
+          resolve(uris);
+        };
         this.docScanSheetOpen = true;
       });
     };
-    documentScanBridge.registerInteractiveScanner(this.docScanHandler);
+    documentScanBridge.registerInteractiveScanner(this.docScanHandler, () => this.cancelActiveDocScan());
   }
-  aboutToDisappear(): void { this.finishDocScan([]); documentScanBridge.clearInteractiveScanner(this.docScanHandler); this.docScanHandler = undefined; this.finishComputerFullscreen(); this.clearPairTransport(); phonePasswordLogin.cancel(); if (this.assistantStatusTimer !== -1) clearInterval(this.assistantStatusTimer); this.agentWorkspace.hide(); this.applications.dispose(); this.notificationsStore.dispose(); this.dismissChatActions(); }
+  aboutToDisappear(): void { this.cancelActiveDocScan(); documentScanBridge.clearInteractiveScanner(this.docScanHandler); this.docScanHandler = undefined; this.finishComputerFullscreen(); this.clearPairTransport(); phonePasswordLogin.cancel(); if (this.assistantStatusTimer !== -1) clearInterval(this.assistantStatusTimer); this.agentWorkspace.hide(); this.applications.dispose(); this.notificationsStore.dispose(); this.dismissChatActions(); }
   @Monitor('model.profile', 'model.connected', 'model.features') applicationOwnerChanged(): void {
     this.applications.bind(this.model); this.applications.connectionChanged();
     this.notificationsStore.configure(this.model);
@@ -6386,7 +6405,7 @@ struct Index {
       dragBar: false,
       showClose: true,
       backgroundColor: Colors.canvas,
-      onDisappear: (): void => { this.finishDocScan([]); }
+      onDisappear: (): void => { this.finishDocScan([], this.docScanGeneration); }
     })
     MarkdownRenderHost()
     if (this.messageLift.current) {

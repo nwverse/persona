@@ -127,9 +127,10 @@ export class NativeClipboardOfferWatcher {
     } catch (_) { }
   }
 
-  /** Record current pasteboard changeCount when leaving foreground so our own copies are never offered back. */
+  /** Record current pasteboard changeCount when leaving foreground and dismiss any stale offer. */
   onBackground(): void {
     this.away = true;
+    this.activeOffer = undefined;
     this.checkGeneration++;
     if (!safePasteboardCapable()) return;
     try {
@@ -148,7 +149,10 @@ export class NativeClipboardOfferWatcher {
     if (context && (!this.loaded || this.context !== context)) {
       await this.initialize(context);
     }
-    if (!safePasteboardCapable()) return;
+    if (!safePasteboardCapable()) {
+      this.activeOffer = undefined;
+      return;
+    }
     const generation = ++this.checkGeneration;
     let board: pasteboard.SystemPasteboard;
     let nowCount: number;
@@ -156,7 +160,11 @@ export class NativeClipboardOfferWatcher {
       board = pasteboard.getSystemPasteboard();
       nowCount = board.getChangeCount();
     } catch (_) {
+      this.activeOffer = undefined;
       return;
+    }
+    if (this.activeOffer && this.activeOffer.changeCount !== nowCount) {
+      this.activeOffer = undefined;
     }
     const previousSeen = this.seenChangeCount;
     const wasAway = this.away;
@@ -164,6 +172,9 @@ export class NativeClipboardOfferWatcher {
     await this.persistSeen(nowCount);
 
     if (!this.enabled || !wasAway || previousSeen === undefined || previousSeen === nowCount) {
+      if (!this.enabled || (this.activeOffer && this.activeOffer.changeCount !== nowCount)) {
+        this.activeOffer = undefined;
+      }
       return;
     }
 
@@ -193,7 +204,10 @@ export class NativeClipboardOfferWatcher {
       detectedPatterns: detected,
       assistiveActive: false
     });
-    if (!ok) return;
+    if (!ok) {
+      this.activeOffer = undefined;
+      return;
+    }
 
     const machines = model ? extractClipboardMachines(model.machines) : [];
     const target = selectClipboardTarget(machines, this.lastMachinePath);
@@ -204,11 +218,18 @@ export class NativeClipboardOfferWatcher {
     this.activeOffer = undefined;
   }
 
-  /** Read raw text from pasteboard ONLY after explicit user tap on Send or Insert. */
-  async readClipboardTextOnTap(): Promise<string> {
+  /**
+   * Read raw text from pasteboard ONLY after explicit user tap AND ONLY if `changeCount` still
+   * matches `expectedChangeCount` so a subsequent sensitive copy (e.g. password) is never exfiltrated.
+   */
+  async readClipboardTextOnTap(expectedChangeCount?: number): Promise<string> {
     if (!safePasteboardCapable()) return '';
     try {
       const board = pasteboard.getSystemPasteboard();
+      if (expectedChangeCount !== undefined && board.getChangeCount() !== expectedChangeCount) {
+        this.activeOffer = undefined;
+        return '';
+      }
       const data = await board.getData();
       const mime = data.getPrimaryMimeType();
       if (!mime || !mime.includes('text')) return '';
@@ -223,7 +244,7 @@ export class NativeClipboardOfferWatcher {
     if (!offer || !offer.machineId || this.busy || !model.connected || model.demo) return false;
     this.busy = true;
     try {
-      const text = await this.readClipboardTextOnTap();
+      const text = await this.readClipboardTextOnTap(offer.changeCount);
       if (!text) {
         this.activeOffer = undefined;
         return false;
@@ -245,10 +266,11 @@ export class NativeClipboardOfferWatcher {
   }
 
   async insertOfferIntoChat(): Promise<string> {
-    if (!this.activeOffer || this.busy) return '';
+    const offer = this.activeOffer;
+    if (!offer || this.busy) return '';
     this.busy = true;
     try {
-      const text = await this.readClipboardTextOnTap();
+      const text = await this.readClipboardTextOnTap(offer.changeCount);
       this.activeOffer = undefined;
       return text;
     } finally {

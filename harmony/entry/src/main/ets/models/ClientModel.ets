@@ -3937,7 +3937,8 @@ export class ClientModel {
     sourceTitle: string = '',
     dueDate: string = '',
     dueAt: string = '',
-    location: string = ''
+    location: string = '',
+    locationPrefix: string = ''
   ): Promise<boolean> {
     const cleaned = (rawText || '').trim();
     if (!cleaned || (!this.connected && !this.demo)) return false;
@@ -3950,7 +3951,10 @@ export class ClientModel {
     this.todoCreatingKeys.add(dedupKey);
     const noteParts: string[] = [];
     if (sourceTitle.trim()) noteParts.push(sourceTitle.trim());
-    if (location.trim()) noteParts.push('Location: ' + location.trim());
+    if (location.trim()) {
+      const label = locationPrefix.trim() ? (locationPrefix.trim() + ' ') : '';
+      noteParts.push(label + location.trim());
+    }
     if (cleaned !== firstLine) noteParts.push(cleaned.slice(0, 4000));
     const body = Wire.payload(['title'], [firstLine]);
     if (noteParts.length > 0) body['notes'] = noteParts.join('\n\n');

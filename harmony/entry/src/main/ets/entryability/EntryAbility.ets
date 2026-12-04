@@ -30,6 +30,7 @@ import { nativeReadAloud } from '../platform/NativeReadAloud';
 import { nativeHarmonyShare } from '../platform/NativeHarmonyShare';
 import { refreshWidgetFromModelNow } from '../platform/NativeFormSync';
 import { clipboardOfferWatcher } from '../platform/NativeClipboardOffer';
+import { documentScanBridge } from '../platform/NativeVisionTools';
 
 class WidgetCallParcelable implements rpc.Parcelable {
   marshalling(_dataOut: rpc.MessageSequence): boolean { return true; }
@@ -110,7 +111,8 @@ export default class EntryAbility extends UIAbility {
         this.pendingXiaoYiRoute = JSON.stringify(Wire.payload(['dest'], [widgetDest]));
         return;
       }
-      const route = parseXiaoYiWant(uri, params);
+      const deepLink = Wire.text(params, 'deep_link');
+      const route = parseXiaoYiWant(uri || deepLink, params);
       if (route) { this.pendingXiaoYiRoute = JSON.stringify(route); return; }
       if (!uri && params['personaPage'] === 'projects') client.projectsRequested = true;
     }
@@ -172,7 +174,7 @@ export default class EntryAbility extends UIAbility {
     stage.loadContent('pages/Index', (error) => { if (error.code) client.error = 'failed'; });
   }
   onWindowStageDestroy(): void { nativeEnvironment.unbindWindow(); }
-  onBackground(): void { clipboardOfferWatcher.onBackground(); nativeEnvironment.foreground = false; nativeHandPreference.onBackground(); nativeHarmonyShare.suspend(); NativeDictation.cancelActive(); this.visible = false; this.lifecycle++; deviceLook.bind(undefined).catch(() => {}); Promise.all([KnowledgeRecording.backgroundAll().then(() => nativeMeetingServices.setRecordingEvent('')), deviceFeatures.background(), client.background()]).catch(() => {}); }
+  onBackground(): void { clipboardOfferWatcher.onBackground(); documentScanBridge.cancelActive(); nativeEnvironment.foreground = false; nativeHandPreference.onBackground(); nativeHarmonyShare.suspend(); NativeDictation.cancelActive(); this.visible = false; this.lifecycle++; deviceLook.bind(undefined).catch(() => {}); Promise.all([KnowledgeRecording.backgroundAll().then(() => nativeMeetingServices.setRecordingEvent('')), deviceFeatures.background(), client.background()]).catch(() => {}); }
   onForeground(): void {
     phoneTextSize.refresh(this.context.config.fontSizeScale || 0);
     nativeHandPreference.onForeground();

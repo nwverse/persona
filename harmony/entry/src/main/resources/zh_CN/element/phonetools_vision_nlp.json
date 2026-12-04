@@ -125,6 +125,18 @@
       "value": "识别到地点：{value}"
     },
     {
+      "name": "nlp_location_note_prefix",
+      "value": "地点："
+    },
+    {
+      "name": "photos_reason",
+      "value": "用于在你主动请求时读取近期照片或执行端侧文字识别。"
+    },
+    {
+      "name": "todo_created_with_due_toast",
+      "value": "已创建待办 · 截止 {value}"
+    },
+    {
       "name": "vision",
       "value": "端侧视觉"
     },

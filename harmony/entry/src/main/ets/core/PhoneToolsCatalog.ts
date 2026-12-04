@@ -19,6 +19,8 @@ export const SYSCAP_HEALTH_SERVICE: string = 'SystemCapability.Health.HealthServ
 export const SYSCAP_PHOTOS: string = 'SystemCapability.FileManagement.PhotoAccessHelper.Core';
 export const SYSCAP_MAP_CORE: string = 'SystemCapability.Map.Core';
 export const SYSCAP_AVSESSION_CORE: string = 'SystemCapability.Multimedia.AVSession.Core';
+export const SYSCAP_AVSESSION_MANAGER: string = 'SystemCapability.Multimedia.AVSession.Manager';
+export const SYSCAP_ABILITY_RUNTIME: string = 'SystemCapability.Ability.AbilityRuntime.Core';
 export const SYSCAP_TELEPHONY_CALL: string = 'SystemCapability.Telephony.CallManager';
 export const SYSCAP_CONTACTS_APP: string = 'SystemCapability.Applications.Contacts';
 export const SYSCAP_CALENDAR_DATA: string = 'SystemCapability.Applications.CalendarData';
@@ -31,11 +33,6 @@ export const HEALTH_SUMMARY_METRICS: string[] = [
   'steps',
   'distance',
   'active_energy',
-  'resting_energy',
-  'dietary_energy',
-  'protein',
-  'carbs',
-  'fat',
   'heart_rate',
   'resting_heart_rate',
   'sleep',
@@ -475,7 +472,7 @@ export function buildPhoneToolsCatalog(): PhoneToolSpec[] {
     // --- Health & Workouts (9) ---
     toolSpec(
       'phone_health_summary',
-      'Summarize the user\'s health data per day from Huawei Health Service Kit. Metrics: steps, distance (meters), active_energy, resting_energy, dietary_energy (kcal), protein, carbs, fat (grams), heart_rate (bpm average/min/max), resting_heart_rate (bpm), sleep (hours asleep), weight (kg). Defaults to steps over the last 7 days. Serves the on-device snapshot when locked ("source": "snapshot" with "as_of") or device_locked if none exists.',
+      'Summarize the user\'s health data per day from Huawei Health Service Kit. Supported metrics: steps, distance (meters), active_energy (kcal), heart_rate (bpm average/min/max), resting_heart_rate (bpm), sleep (hours asleep), and weight (kg). Defaults to steps over the last 7 days. Serves the on-device snapshot when locked ("source": "snapshot" with "as_of") or device_locked if none exists.',
       'health',
       objSchema(
         makePayload(
@@ -751,7 +748,7 @@ export function buildPhoneToolsCatalog(): PhoneToolSpec[] {
         ['query']
       ),
       [],
-      [SYSCAP_AVSESSION_CORE],
+      [SYSCAP_ABILITY_RUNTIME],
       true,
       false
     ),
@@ -764,7 +761,7 @@ export function buildPhoneToolsCatalog(): PhoneToolSpec[] {
         ['action']
       ),
       [],
-      [SYSCAP_AVSESSION_CORE]
+      [SYSCAP_AVSESSION_MANAGER]
     ),
     toolSpec(
       'phone_media_open',
@@ -781,7 +778,7 @@ export function buildPhoneToolsCatalog(): PhoneToolSpec[] {
         ['service', 'query']
       ),
       [],
-      [SYSCAP_AVSESSION_CORE],
+      [SYSCAP_ABILITY_RUNTIME],
       true,
       false
     ),
@@ -799,7 +796,7 @@ export function buildPhoneToolsCatalog(): PhoneToolSpec[] {
         )
       ),
       [],
-      [SYSCAP_AVSESSION_CORE]
+      [SYSCAP_AVSESSION_MANAGER]
     ),
 
     // --- Calls & Messages (2) ---
@@ -1358,6 +1355,59 @@ export interface DeviceDiagnosticsInput {
 export interface DeviceDiagnosticsBundle {
   build: Record<string, Object>;
   runtime: Record<string, Object>;
+}
+
+export interface TimeWindowChunk {
+  startMs: number;
+  endMs: number;
+}
+
+/**
+ * Split `[startMs, endMs]` into contiguous windows of at most `maxSpanDays` days
+ * so Health Service Kit `ExerciseSequenceReadRequest` / `HealthSequenceReadRequest`
+ * never exceed the SDK 31-day single-query cap.
+ */
+export function chunkTimeWindows(startMs: number, endMs: number, maxSpanDays: number = 30): TimeWindowChunk[] {
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return [];
+  const spanMs = Math.max(1, Math.min(31, Math.floor(maxSpanDays))) * 86400000;
+  const chunks: TimeWindowChunk[] = [];
+  let cursor = startMs;
+  while (cursor < endMs) {
+    const next = Math.min(endMs, cursor + spanMs);
+    chunks.push({ startMs: cursor, endMs: next });
+    cursor = next;
+  }
+  return chunks;
+}
+
+/**
+ * Strictly validate a photo or OCR image URI to block path traversal (`..`), control characters,
+ * and arbitrary app-sandbox database/secret file reads.
+ */
+export function isAllowedPhotoOrVisionUri(rawUri: string, allowAppCacheImages: boolean = false): boolean {
+  const uri = (rawUri || '').trim();
+  if (!uri || uri.length > 2048) return false;
+  if (/[\u0000-\u001f\u007f]/.test(uri)) return false;
+  if (uri.includes('..') || uri.includes('\\')) return false;
+  let decoded = uri;
+  try {
+    decoded = decodeURIComponent(uri);
+  } catch (_) {
+    return false;
+  }
+  if (decoded.includes('..') || decoded.includes('\\') || /[\u0000-\u001f\u007f]/.test(decoded)) return false;
+  const lower = decoded.toLowerCase();
+  if (lower.startsWith('file://media/photo/') || lower.startsWith('datashare:///media/photo/')) {
+    return true;
+  }
+  if (allowAppCacheImages) {
+    const hasImageExt = /\.(png|jpe?g|webp|heic|heif|bmp|gif)$/i.test(lower);
+    if (!hasImageExt) return false;
+    if (lower.startsWith('file://scan/') || lower.startsWith('file://docs/') || lower.includes('/cache/') || lower.includes('/temp/') || lower.includes('/scan')) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function buildDeviceDiagnostics(input: DeviceDiagnosticsInput): DeviceDiagnosticsBundle {

@@ -3,6 +3,11 @@ import { image } from '@kit.ImageKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { textRecognition } from '@kit.CoreVisionKit';
 
+export const MAX_OCR_CHARS: number = 32768;
+export const MAX_OCR_BLOCKS: number = 200;
+export const MAX_SCAN_PAGES: number = 20;
+export const MAX_SCAN_COMBINED_CHARS: number = 65536;
+
 export interface OcrPickResult {
   cancelled: boolean;
   supported: boolean;
@@ -29,6 +34,7 @@ export interface StructuredOcrResult {
   text: string;
   blocks: StructuredOcrBlock[];
   characters: number;
+  truncated: boolean;
   onDevice: boolean;
 }
 
@@ -50,22 +56,34 @@ export interface DocumentScanResult {
   docType: 'doc' | 'sheet';
   pages: DocumentScanPageResult[];
   combinedText: string;
+  truncated: boolean;
   onDevice: boolean;
 }
 
 export type InteractiveDocumentScannerHandler = (request: DocumentScanRequest) => Promise<string[]>;
+export type InteractiveDocumentScannerCanceller = () => void;
 
 class DocumentScanBridgeImpl {
   private interactiveHandler: InteractiveDocumentScannerHandler | undefined;
+  private cancelHandler: InteractiveDocumentScannerCanceller | undefined;
 
-  registerInteractiveScanner(handler: InteractiveDocumentScannerHandler): void {
+  registerInteractiveScanner(
+    handler: InteractiveDocumentScannerHandler,
+    canceller?: InteractiveDocumentScannerCanceller
+  ): void {
     this.interactiveHandler = handler;
+    this.cancelHandler = canceller;
   }
 
   clearInteractiveScanner(handler?: InteractiveDocumentScannerHandler): void {
     if (!handler || this.interactiveHandler === handler) {
       this.interactiveHandler = undefined;
+      this.cancelHandler = undefined;
     }
+  }
+
+  cancelActive(): void {
+    try { this.cancelHandler?.(); } catch (_) { }
   }
 
   hasInteractiveScanner(): boolean {
@@ -107,33 +125,42 @@ export class NativeVisionTools {
 
   static async recognizeStructuredFromPixelMap(pixelMap: image.PixelMap | undefined): Promise<StructuredOcrResult> {
     if (!pixelMap || !NativeVisionTools.isOcrSupported()) {
-      return { supported: NativeVisionTools.isOcrSupported(), text: '', blocks: [], characters: 0, onDevice: true };
+      return { supported: NativeVisionTools.isOcrSupported(), text: '', blocks: [], characters: 0, truncated: false, onDevice: true };
     }
     let initialized = false;
     try {
       initialized = await textRecognition.init();
       if (!initialized) {
-        return { supported: true, text: '', blocks: [], characters: 0, onDevice: true };
+        return { supported: true, text: '', blocks: [], characters: 0, truncated: false, onDevice: true };
       }
       const result = await textRecognition.recognizeText({ pixelMap: pixelMap }, { isDirectionDetectionSupported: true });
-      const text = (result?.value || '').trim();
+      const rawText = (result?.value || '').trim();
+      let truncated = rawText.length > MAX_OCR_CHARS;
+      const text = truncated ? rawText.slice(0, MAX_OCR_CHARS) : rawText;
       const blocks: StructuredOcrBlock[] = [];
       const rawBlocks = result?.blocks || [];
-      for (const block of rawBlocks) {
+      if (rawBlocks.length > MAX_OCR_BLOCKS) truncated = true;
+      let budgetChars = MAX_OCR_CHARS;
+      for (let bi = 0; bi < rawBlocks.length && blocks.length < MAX_OCR_BLOCKS && budgetChars > 0; bi++) {
+        const block = rawBlocks[bi];
         const lines: StructuredOcrLine[] = [];
         const rawLines = block.lines || [];
         for (const line of rawLines) {
-          const lineText = (line.value || '').trim();
-          if (!lineText) continue;
+          if (budgetChars <= 0) { truncated = true; break; }
+          const rawLineText = (line.value || '').trim();
+          if (!rawLineText) continue;
+          const clippedLine = rawLineText.length > budgetChars ? rawLineText.slice(0, budgetChars) : rawLineText;
+          if (clippedLine.length < rawLineText.length) truncated = true;
+          budgetChars -= clippedLine.length;
           const pts = (line.cornerPoints || []).map((pt: textRecognition.PixelPoint): StructuredOcrPoint => ({
             x: Math.round(pt.x),
             y: Math.round(pt.y)
           }));
-          const entry: StructuredOcrLine = { text: lineText };
+          const entry: StructuredOcrLine = { text: clippedLine };
           if (pts.length > 0) entry.cornerPoints = pts;
           lines.push(entry);
         }
-        const blockText = (block.value || lines.map((l: StructuredOcrLine) => l.text).join('\n')).trim();
+        const blockText = (block.value || lines.map((l: StructuredOcrLine) => l.text).join('\n')).trim().slice(0, MAX_OCR_CHARS);
         if (blockText || lines.length > 0) {
           blocks.push({ text: blockText, lines: lines });
         }
@@ -143,10 +170,11 @@ export class NativeVisionTools {
         text: text,
         blocks: blocks,
         characters: text.length,
+        truncated: truncated,
         onDevice: true
       };
     } catch (_) {
-      return { supported: true, text: '', blocks: [], characters: 0, onDevice: true };
+      return { supported: true, text: '', blocks: [], characters: 0, truncated: false, onDevice: true };
     } finally {
       if (initialized) {
         try { await textRecognition.release(); } catch (_) {}
@@ -161,7 +189,7 @@ export class NativeVisionTools {
 
   static async recognizeStructuredFromUri(uri: string, maxDimension: number = 2048): Promise<StructuredOcrResult> {
     if (!uri || !NativeVisionTools.isOcrSupported()) {
-      return { supported: NativeVisionTools.isOcrSupported(), text: '', blocks: [], characters: 0, onDevice: true };
+      return { supported: NativeVisionTools.isOcrSupported(), text: '', blocks: [], characters: 0, truncated: false, onDevice: true };
     }
     const clampedMax = Math.max(256, Math.min(4096, Math.round(maxDimension || 2048)));
     let file: fileIo.File | undefined = undefined;
@@ -182,7 +210,7 @@ export class NativeVisionTools {
       });
       return await NativeVisionTools.recognizeStructuredFromPixelMap(pixelMap);
     } catch (_) {
-      return { supported: true, text: '', blocks: [], characters: 0, onDevice: true };
+      return { supported: true, text: '', blocks: [], characters: 0, truncated: false, onDevice: true };
     } finally {
       try { await pixelMap?.release(); } catch (_) {}
       try { await source?.release(); } catch (_) {}
@@ -204,9 +232,9 @@ export class NativeVisionTools {
     providedUris: string[] = []
   ): Promise<DocumentScanResult> {
     if (!NativeVisionTools.isDocScanSupported()) {
-      return { supported: false, cancelled: false, docType: docType, pages: [], combinedText: '', onDevice: true };
+      return { supported: false, cancelled: false, docType: docType, pages: [], combinedText: '', truncated: false, onDevice: true };
     }
-    const clampedMax = Math.max(1, Math.min(20, Math.round(maxPages || 5)));
+    const clampedMax = Math.max(1, Math.min(MAX_SCAN_PAGES, Math.round(maxPages || 5)));
     let uris = providedUris.filter((u: string) => typeof u === 'string' && u.trim().length > 0).slice(0, clampedMax);
     if (uris.length === 0) {
       if (documentScanBridge.hasInteractiveScanner()) {
@@ -225,17 +253,26 @@ export class NativeVisionTools {
       }
     }
     if (uris.length === 0) {
-      return { supported: true, cancelled: true, docType: docType, pages: [], combinedText: '', onDevice: true };
+      return { supported: true, cancelled: true, docType: docType, pages: [], combinedText: '', truncated: false, onDevice: true };
     }
     const pages: DocumentScanPageResult[] = [];
     const textChunks: string[] = [];
+    let combinedBudget = MAX_SCAN_COMBINED_CHARS;
+    let truncated = false;
     for (let i = 0; i < uris.length; i++) {
       const uri = uris[i];
       let pageText = '';
       let blockCount = 0;
       if (runOcr && NativeVisionTools.isOcrSupported()) {
         const ocr = await NativeVisionTools.recognizeStructuredFromUri(uri, 2048);
-        pageText = ocr.text;
+        if (ocr.truncated) truncated = true;
+        if (ocr.text.length > combinedBudget) {
+          pageText = ocr.text.slice(0, Math.max(0, combinedBudget));
+          truncated = true;
+        } else {
+          pageText = ocr.text;
+        }
+        combinedBudget = Math.max(0, combinedBudget - pageText.length);
         blockCount = ocr.blocks.length;
       }
       pages.push({ index: i + 1, uri: uri, text: pageText, blockCount: blockCount });
@@ -247,6 +284,7 @@ export class NativeVisionTools {
       docType: docType,
       pages: pages,
       combinedText: textChunks.join('\n\n'),
+      truncated: truncated,
       onDevice: true
     };
   }

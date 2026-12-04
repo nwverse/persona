@@ -16,11 +16,14 @@ const {
   openNativeCalendarEventEditPage
 } = await import('../entry/src/main/ets/platform/NativePhoneWrites.ets');
 const { nativeHealthSync } = await import('../entry/src/main/ets/platform/NativeHealthSync.ets');
+const { resetCachedPersonaDataSourceId } = await import('../entry/src/main/ets/platform/NativePhoneToolsExtended.ets');
 const { documentScanBridge } = await import('../entry/src/main/ets/platform/NativeVisionTools.ets');
 const { NativeNlpEntities } = await import('../entry/src/main/ets/platform/NativeNlpEntities.ets');
 const { clipboardOfferWatcher } = await import('../entry/src/main/ets/platform/NativeClipboardOffer.ets');
 const {
   buildPhoneToolsCatalog,
+  chunkTimeWindows,
+  isAllowedPhotoOrVisionUri,
   simplifyRoutePolyline,
   validateHealthWriteSample,
   computeWorkoutSplits,
@@ -71,6 +74,7 @@ async function bindFullDevice() {
   native.setPermission(permission.photosRead, 'granted');
   resetPausedTimersMemory();
   nativeHealthSync.resetMemoryCache();
+  resetCachedPersonaDataSourceId();
   const fixture = makeClient();
   const backing = makeMemoryBacking();
   const confirmations = [];
@@ -162,14 +166,30 @@ test('Health & Workouts tools cover summary, locked snapshot cache, writes, type
       dataSourceId: 'com.huawei.health',
       startTime: oneHourAgo,
       endTime: now,
-      fields: { step: 4200, distance: 3100, calorie: 215 }
+      fields: { step: 4200, distance: 3100, calorie: 215000 }
     },
     {
       dataType: { id: 1002 },
       dataSourceId: 'com.huawei.watch',
       startTime: oneHourAgo,
       endTime: now,
-      fields: { heartRate: 72 }
+      fields: { bpm: 72 }
+    },
+    {
+      dataType: { id: 1003 },
+      dataSourceId: 'com.huawei.watch',
+      startTime: oneHourAgo,
+      endTime: now,
+      fields: { restBpm: 58 }
+    }
+  ];
+  native.healthSleep = [
+    {
+      dataType: { id: 3001 },
+      dataSourceId: 'com.huawei.watch',
+      startTime: now - 8 * 3600000,
+      endTime: now - 3600000,
+      summaries: { fallAsleepTime: now - 8 * 3600000, wakeupTime: now - 3600000, duration: 25200 }
     }
   ];
   native.healthWorkouts = [
@@ -180,7 +200,10 @@ test('Health & Workouts tools cover summary, locked snapshot cache, writes, type
       endTime: now - 1800000,
       duration: 1800000,
       summaries: {
-        run: { totalDistance: 5000, totalCalories: 320, totalAscent: 45, avgHeartRate: 152, maxHeartRate: 174 }
+        distance: { totalDistance: 5000 },
+        calorie: { totalCalories: 320000 },
+        altitude: { totalAscent: 45 },
+        exerciseHeartRate: { avg: 152, max: 174, min: 120 }
       },
       details: {
         distance: [
@@ -189,31 +212,42 @@ test('Health & Workouts tools cover summary, locked snapshot cache, writes, type
           { startTime: now - 2880000, endTime: now - 2520000, distance: 1000 }
         ],
         hr: [
-          { startTime: now - 3600000, heartRate: 140 },
-          { startTime: now - 3540000, heartRate: 155 }
+          { startTime: now - 3600000, bpm: 140 },
+          { startTime: now - 3540000, bpm: 155 }
         ]
       }
     }
   ];
 
-  // 1. Live summary populates locked-phone snapshot in LocalStore backing
-  const summaryRes = await callTool('h-sum-live', 'phone_health_summary', { metrics: ['steps', 'heart_rate'], days: 7 });
+  // 1. Live summary populates locked-phone snapshot in LocalStore backing (verifying cal->kcal /1000, bpm, restBpm, sleep duration s->h)
+  const summaryRes = await callTool('h-sum-live', 'phone_health_summary', {
+    metrics: ['steps', 'active_energy', 'heart_rate', 'resting_heart_rate', 'sleep'],
+    days: 7
+  });
   assert.equal(summaryRes.frame.is_error, false);
   const summary = summaryRes.json();
   assert.equal(summary.source, 'live');
   assert.equal(summary.data[0].steps, 4200);
+  assert.equal(summary.data[0].active_energy, 215);
   assert.equal(summary.data[0].heart_rate.average, 72);
-  assert.ok(backing.map.has('health:snapshot:summary'), 'summary snapshot must be persisted to LocalStore');
+  assert.equal(summary.data[0].resting_heart_rate, 58);
+  assert.equal(summary.data[0].sleep, 7);
+  assert.ok(backing.map.has('health:snapshot:hub:personal:summary'), 'summary snapshot must be scoped and persisted to LocalStore');
 
-  // 2. Locked phone serves cached snapshot even while backgrounded!
+  // Verify partial subsequent read merges rather than clobbering existing cached metrics
+  const stepsOnly = await callTool('h-sum-steps', 'phone_health_summary', { metrics: ['steps'], days: 7 });
+  assert.equal(stepsOnly.frame.is_error, false);
+
+  // 2. Locked phone serves merged cached snapshot even while backgrounded (preserving heart_rate too!)
   device.setDeviceLockedForTest(true);
   await device.background();
-  const lockedRes = await callTool('h-sum-locked', 'phone_health_summary', { metrics: ['steps'], days: 7 });
+  const lockedRes = await callTool('h-sum-locked', 'phone_health_summary', { metrics: ['steps', 'heart_rate'], days: 7 });
   assert.equal(lockedRes.frame.is_error, false);
   const locked = lockedRes.json();
   assert.equal(locked.source, 'snapshot');
   assert.ok(locked.as_of);
   assert.equal(locked.data[0].steps, 4200);
+  assert.equal(locked.data[0].heart_rate.average, 72);
   assert.equal(locked.data[0].partial, true);
 
   // Locked with no snapshot fails with device_locked
@@ -235,12 +269,32 @@ test('Health & Workouts tools cover summary, locked snapshot cache, writes, type
   assert.equal(confirmations.length, 0);
 
   const writeRes = await callTool('h-write-ok', 'phone_health_write_sample', {
-    metric: 'weight', value: 68.4, start: new Date(now - 60000).toISOString()
+    metric: 'active_energy', value: 250, start: new Date(now - 60000).toISOString()
   }, true);
   assert.equal(writeRes.frame.is_error, false);
   assert.equal(writeRes.json().saved, true);
-  assert.equal(writeRes.json().value, 68.4);
+  assert.equal(writeRes.json().value, 250);
   assert.equal(native.healthSaved.length, 1);
+  assert.equal(native.healthSaved[0].fields.calorie, 250000, 'active_energy kcal must convert *1000 to small calories');
+  assert.equal(native.healthSaved[0].dataSourceId, 'ds-1', 'must resolve real HealthStore dataSourceId via insertDataSource');
+
+  const sleepWrite = await callTool('h-write-sleep', 'phone_health_write_sample', {
+    metric: 'sleep', start: new Date(now - 7 * 3600000).toISOString(), end: new Date(now - 3600000).toISOString()
+  }, true);
+  assert.equal(sleepWrite.frame.is_error, false);
+  assert.equal(native.healthSaved[1].summaries.duration, 21600, 'sleep duration must be stored in seconds');
+  assert.ok(native.healthSaved[1].summaries.fallAsleepTime < native.healthSaved[1].summaries.wakeupTime);
+
+  // Unsupported metrics (resting_energy, protein, etc.) are honestly rejected
+  const unsupportedMetric = await callTool('h-sum-unsup', 'phone_health_summary', { metrics: ['protein'], days: 7 });
+  assert.equal(unsupportedMetric.frame.is_error, true);
+
+  // 31-day chunking across 90-day workout and sleep queries never throws HealthStore span error
+  native.healthReadRequests.length = 0;
+  const workouts90 = await callTool('w-recent-90', 'phone_workouts_recent', { activity: 'running', days: 90 });
+  assert.equal(workouts90.frame.is_error, false);
+  assert.ok(native.healthReadRequests.filter((r) => 'exerciseType' in r).length >= 3, '90-day workout read must chunk <=31 days');
+  assert.ok(native.healthReadRequests.every((r) => !('exerciseType' in r) || (r.endTime - r.startTime) <= 31 * 86400000));
 
   // 4. Types, samples, sources, request_access, watch
   const typesRes = await callTool('h-types', 'phone_health_types', { kind: 'quantity' });
@@ -274,22 +328,32 @@ test('Health & Workouts tools cover summary, locked snapshot cache, writes, type
   const unwatch = await callTool('h-unwatch', 'phone_health_watch', { types: ['heart_rate'], stop: true });
   assert.deepEqual(unwatch.json().watched, []);
 
-  // 5. Workouts recent + detail
+  // 5. Workouts recent + detail (verifies calorie /1000, exerciseHeartRate {avg,max}, altitude.totalAscent, and withDetails: true)
   const workoutsRes = await callTool('w-recent', 'phone_workouts_recent', { activity: 'running', days: 30 });
   assert.equal(workoutsRes.frame.is_error, false);
   const workouts = workoutsRes.json().workouts;
   assert.equal(workouts.length, 1);
   assert.equal(workouts[0].activity, 'Running');
   assert.equal(workouts[0].distance, 5000);
+  assert.equal(workouts[0].energy, 320);
+  assert.equal(workouts[0].elevation_gain, 45);
+  assert.equal(workouts[0].heart_rate_avg, 152);
+  assert.equal(workouts[0].heart_rate_max, 174);
   assert.equal(workouts[0].pace, 360);
 
+  native.healthReadRequests.length = 0;
   const detailRes = await callTool('w-detail', 'phone_workout_detail', { id: workouts[0].id });
   assert.equal(detailRes.frame.is_error, false);
+  const detailReq = native.healthReadRequests.find((r) => 'exerciseType' in r);
+  assert.equal(detailReq.readOptions?.withDetails, true, 'workout detail must pass readOptions: { withDetails: true }');
+  assert.ok((detailReq.endTime - detailReq.startTime) < 86400000, 'workout detail must decode tight window from workout id');
   const detail = detailRes.json();
   assert.equal(detail.splits.length, 3);
   assert.equal(detail.splits[0].km, 1);
   assert.equal(detail.splits[0].seconds, 360);
   assert.equal(detail.heart_rate.length, 2);
+  assert.equal(detail.heart_rate[0].bpm, 140);
+  assert.equal(chunkTimeWindows(0, 95 * 86400000, 30).length, 4);
 
   // 6. Auto Workout Reports toggle persistence
   assert.equal(await nativeHealthSync.isAutoWorkoutReportsEnabled(context, 'hub:personal'), false);
@@ -751,4 +815,164 @@ test('4-locale parity & zero collisions for phonetools_vision_nlp.json and ArkUI
 
   const clipBanner = readEts('components/ClipboardOfferBanner.ets');
   assert.ok(!/Flex\(\{\s*wrap:\s*FlexWrap\.Wrap[\s\S]*?\.layoutWeight\(/.test(clipBanner));
+});
+
+test('Review regressions #1-#5: stale clipboard abort, photo URI/cursor bounds, calendar rollback & snap, DocumentScanner cancel', async () => {
+  // #1 Stale ClipboardOffer rejection on changeCount mismatch before getData()
+  native.reset();
+  clipboardOfferWatcher.resetForTests();
+  const ctx = makeContext();
+  const clientFix = makeClient();
+  clientFix.model.machines = [
+    {
+      id: 'mac-studio',
+      title: 'Work Mac',
+      state: 'online',
+      data: () => ({ id: 'mac-studio', name: 'Work Mac', path: 'mac-studio', online: true, clipboard: { usable: true } })
+    }
+  ];
+  native.clipboard.changeCount = 10;
+  await clipboardOfferWatcher.initialize(ctx);
+  await clipboardOfferWatcher.setEnabled(ctx, true);
+  clipboardOfferWatcher.onBackground();
+  native.clipboard.changeCount = 11;
+  native.clipboard.text = 'https://example.com/safe';
+  native.clipboard.patterns = [native.pasteboard.Pattern.URL];
+  await clipboardOfferWatcher.onForeground(ctx, clientFix.model);
+  assert.ok(clipboardOfferWatcher.activeOffer);
+  // User copies a sensitive password while banner is still visible -> changeCount increments to 12!
+  native.clipboard.changeCount = 12;
+  native.clipboard.text = 'super-secret-password-never-send';
+  const sentStale = await clipboardOfferWatcher.sendOfferToMachine(clientFix.model);
+  assert.equal(sentStale, false, 'stale clipboard offer must abort when changeCount changed');
+  assert.equal(native.clipboard.readCount, 0, 'must NEVER call board.getData() when changeCount changed');
+  assert.equal(clipboardOfferWatcher.activeOffer, undefined, 'stale offer must be cleared');
+
+  // Re-offer then backgrounding clears activeOffer immediately
+  clipboardOfferWatcher.onBackground();
+  native.clipboard.changeCount = 13;
+  native.clipboard.patterns = [native.pasteboard.Pattern.URL];
+  await clipboardOfferWatcher.onForeground(ctx, clientFix.model);
+  assert.ok(clipboardOfferWatcher.activeOffer);
+  clipboardOfferWatcher.onBackground();
+  assert.equal(clipboardOfferWatcher.activeOffer, undefined, 'onBackground must clear activeOffer');
+
+  // #3 Recurring calendar: empty queryEventInstances rejects, hitStart snaps excludedDates, and addEvent failure rolls back!
+  native.reset();
+  const s0 = Date.parse('2026-12-01T10:00:00Z');
+  const s1Exact = Date.parse('2026-12-08T10:00:15Z'); // 15s offset from requested occurrence_start
+  const seriesObj = () => ({
+    id: 77, type: 0, title: 'Sync', startTime: s0, endTime: s0 + 1800000, isAllDay: false, description: '',
+    recurrenceRule: { recurrenceFrequency: 2, count: 5 }
+  });
+  let currentEv = seriesObj();
+  let instancesList = [];
+  let failAdd = false;
+  const addedEvents = [];
+  const calMock = {
+    getAccount: () => ({ name: 'Cal', displayName: 'Cal' }),
+    async getEvents() { return [JSON.parse(JSON.stringify(currentEv))]; },
+    async queryEventInstances() { return instancesList.slice(); },
+    async updateEvent(ev) { currentEv = JSON.parse(JSON.stringify(ev)); },
+    async addEvent(ev) {
+      if (failAdd) throw new Error('disk_full');
+      addedEvents.push(JSON.parse(JSON.stringify(ev)));
+      return 901;
+    },
+    async deleteEvent() {}
+  };
+  native.calendarManager.getCalendarManager = () => ({ async getAllCalendars() { return [calMock]; } });
+
+  // Empty instances MUST throw calendar_occurrence_not_found (no bypass!)
+  instancesList = [];
+  await assert.rejects(
+    prepareCalendarWrite({}, { id: '77', occurrence_start: '2026-12-08T10:00:00Z', span: 'this' }, true),
+    /calendar_occurrence_not_found/
+  );
+
+  // Snapped hitStart (s1Exact) is written to excludedDates, and addEvent failure rolls back parent series!
+  instancesList = [{ id: 77, instanceStartTime: s1Exact, instanceEndTime: s1Exact + 1800000 }];
+  failAdd = true;
+  const planRollback = await prepareCalendarWrite({}, { id: '77', occurrence_start: '2026-12-08T10:00:00Z', span: 'this', title: 'Moved' }, false);
+  await assert.rejects(planRollback.execute(() => true), /disk_full/);
+  assert.equal(currentEv.recurrenceRule.excludedDates, undefined, 'failed addEvent must rollback parent series excludedDates');
+
+  // Successful snap writes exact hitStart to excludedDates
+  failAdd = false;
+  const planSnap = await prepareCalendarWrite({}, { id: '77', occurrence_start: '2026-12-08T10:00:00Z', span: 'this' }, true);
+  await planSnap.execute(() => true);
+  assert.deepEqual(currentEv.recurrenceRule.excludedDates, [s1Exact], 'excludedDates must snap to exact instanceStartTime');
+
+  // span: 'future' decrements recurrenceRule.count by elapsed occurrences
+  currentEv = seriesObj();
+  instancesList = [
+    { id: 77, instanceStartTime: s0, instanceEndTime: s0 + 1800000 },
+    { id: 77, instanceStartTime: s1Exact, instanceEndTime: s1Exact + 1800000 }
+  ];
+  const planFuture = await prepareCalendarWrite({}, { id: '77', occurrence_start: '2026-12-08T10:00:15Z', span: 'future', title: 'Updated Future' }, false);
+  await planFuture.execute(() => true);
+  assert.equal(addedEvents[0].recurrenceRule.count, 4, 'future series count must subtract elapsed occurrences before occStart');
+
+  // #5 Photo URI restriction, video rejection, bounded cursor (zero getAllObjects!), OCR traversal block, and Maps partial coords & transit length
+  const { callTool, device } = await bindFullDevice();
+  native.photosAssets = [
+    { uri: 'file://media/Photo/1/IMG_001.jpg', photoType: 1, displayName: 'IMG_001.jpg', date_added: 1790000000, width: 1600, height: 1200, is_favorite: false },
+    { uri: 'file://media/Photo/2/VID_002.mp4', photoType: 2, displayName: 'VID_002.mp4', date_added: 1790000100, width: 1920, height: 1080, is_favorite: false }
+  ];
+  const recentBounded = await callTool('ph-bounded', 'phone_photos_recent', { limit: 1 });
+  assert.equal(recentBounded.frame.is_error, false);
+  assert.equal(native.photoGetAllCalls, 0, 'phone_photos_recent must use bounded cursor, never getAllObjects()');
+  assert.equal(native.photoCursorReads, 1);
+
+  const sandboxLeak = await callTool('ph-leak', 'phone_photo_get', { id: '/data/storage/el2/database/persona.db' });
+  assert.equal(sandboxLeak.frame.is_error, true, 'phone_photo_get must reject arbitrary sandbox paths');
+  const videoGet = await callTool('ph-vid', 'phone_photo_get', { id: 'file://media/Photo/2/VID_002.mp4' });
+  assert.equal(videoGet.frame.is_error, true, 'phone_photo_get must reject videos');
+
+  const ocrTraversal = await callTool('ocr-trav', 'phone_vision_ocr', { uri: 'file://media/Photo/../../etc/passwd' });
+  assert.equal(ocrTraversal.frame.is_error, true, 'phone_vision_ocr must block path traversal');
+  assert.equal(isAllowedPhotoOrVisionUri('file://media/Photo/1/a.jpg', false), true);
+  assert.equal(isAllowedPhotoOrVisionUri('/data/storage/el2/persona.db', true), false);
+
+  // Maps partial latitude without longitude rejected; transit route sums section lengths
+  const mapsPartial = await callTool('m-partial', 'phone_maps_search_nearby', { query: 'cafe', latitude: 31.23 });
+  assert.equal(mapsPartial.frame.is_error, true);
+  native.mapsTransitRoutes = [
+    {
+      id: 'tr-1',
+      busSortInfo: { totalCost: 1800, walkLength: 400 },
+      sections: [
+        { type: 'pedestrian', pedestrianSection: { travelSummary: { length: 400, duration: 300 } } },
+        { type: 'transit', transitSection: { travelSummary: { length: 8600, duration: 1500 } } }
+      ]
+    }
+  ];
+  const transitRoute = await callTool('m-transit', 'phone_maps_route', {
+    latitude: 31.30, longitude: 121.50, from_latitude: 31.23, from_longitude: 121.47, mode: 'transit'
+  });
+  assert.equal(transitRoute.frame.is_error, false);
+  assert.equal(transitRoute.json().distance_meters, 9000, 'transit distance must sum pedestrian + transit section lengths');
+
+  // #5 DocumentScanner bridge cancellation hook invoked on background
+  let cancelledCount = 0;
+  documentScanBridge.registerInteractiveScanner(async () => [], () => { cancelledCount++; });
+  await device.background();
+  assert.equal(cancelledCount, 1, 'backgrounding must cancel active DocumentScanner');
+  documentScanBridge.clearInteractiveScanner();
+
+  // #13 Alarm pause rejects already-expired timer instead of clamping to 1s
+  await device.foreground();
+  native.alarmRows.push({
+    reminderId: 505,
+    reminderReq: {
+      reminderType: 0,
+      title: 'Expired timer',
+      triggerTimeInSeconds: 10,
+      groupId: 'persona.phone.alarm.expired-id',
+      wantAgent: { parameters: { ends_at: new Date(Date.now() - 5000).toISOString() } }
+    }
+  });
+  const expiredPause = await callTool('t-exp', 'phone_alarm_pause', { id: 'expired-id' });
+  assert.equal(expiredPause.frame.is_error, true);
+  assert.match(expiredPause.frame.content[0].text, /phone_alarm_expired/);
 });

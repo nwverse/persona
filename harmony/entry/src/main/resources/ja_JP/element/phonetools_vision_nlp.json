@@ -125,6 +125,18 @@
       "value": "場所を検出：{value}"
     },
     {
+      "name": "nlp_location_note_prefix",
+      "value": "場所："
+    },
+    {
+      "name": "photos_reason",
+      "value": "依頼された最近の写真の閲覧やオンデバイス文字認識に使用します。"
+    },
+    {
+      "name": "todo_created_with_due_toast",
+      "value": "タスクを作成しました · 期限 {value}"
+    },
+    {
       "name": "vision",
       "value": "オンデバイス視覚認識"
     },

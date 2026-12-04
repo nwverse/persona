@@ -2576,12 +2576,28 @@ export struct TodoWorkspacePage {
       .onAreaChange((_:Area,area:Area)=>{this.detailWidth=Number(area.width);})
   }
 
+  private clearNlpPrefill(): void {
+    if (this.nlpTimer !== -1) {
+      clearTimeout(this.nlpTimer);
+      this.nlpTimer = -1;
+    }
+    this.nlpGeneration++;
+    this.nlpPrefill = undefined;
+  }
+
+  @Monitor('workspace.editorOpen', 'workspace.selected')
+  private editorSelectionChanged(): void {
+    if (!this.workspace.editorOpen || this.workspace.selected.id) {
+      this.clearNlpPrefill();
+    }
+  }
+
   private scheduleNlpExtraction(title: string): void {
     if (this.nlpTimer !== -1) {
       clearTimeout(this.nlpTimer);
       this.nlpTimer = -1;
     }
-    if (this.workspace.selected.id || title.trim().length < 3) {
+    if (this.workspace.selected.id || !this.workspace.editorOpen || title.trim().length < 3) {
       this.nlpPrefill = undefined;
       return;
     }
@@ -2589,7 +2605,7 @@ export struct TodoWorkspacePage {
     this.nlpTimer = setTimeout(() => {
       this.nlpTimer = -1;
       NativeNlpEntities.extractTodoPrefill(title).then((prefill: TodoEntityPrefill) => {
-        if (gen !== this.nlpGeneration) return;
+        if (gen !== this.nlpGeneration || !this.workspace.editorOpen || this.workspace.selected.id) return;
         this.nlpPrefill = (prefill.dueDate || prefill.dueAt || prefill.location) ? prefill : undefined;
       }).catch(() => {
         if (gen === this.nlpGeneration) this.nlpPrefill = undefined;
@@ -2651,7 +2667,7 @@ export struct TodoWorkspacePage {
               const found = this.nlpPrefill;
               if (!found) return;
               Haptics.tap();
-              this.workspace.applyNlpPrefill(found.dueDate, found.dueAt, found.location);
+              this.workspace.applyNlpPrefill(found.dueDate, found.dueAt, found.location, tr('nlp_location_note_prefix'));
               this.nlpPrefill = undefined;
             })
             .id('todos.nlp.apply')

@@ -26,6 +26,7 @@ import type {
 import {
   buildLockedHealthSummaryResponse,
   canonicalWorkoutActivity,
+  chunkTimeWindows,
   computeWorkoutHeartRates,
   computeWorkoutSplits,
   formatDayKey,
@@ -35,6 +36,7 @@ import {
   HEALTH_WATCH_MAX_SAMPLES,
   HEALTH_WATCH_MAX_TYPES,
   HEALTH_WATCH_WINDOW_DAYS,
+  isAllowedPhotoOrVisionUri,
   mediaSearchUrl,
   parseCallRequest,
   parseMapsDestination,
@@ -42,7 +44,7 @@ import {
   parseMessageDraft,
   parseStrictIsoDate,
   simplifyRoutePolyline,
-  SYSCAP_AVSESSION_CORE,
+  SYSCAP_AVSESSION_MANAGER,
   SYSCAP_CONTACTS_APP,
   SYSCAP_HEALTH_STORE,
   SYSCAP_MAP_CORE,
@@ -63,7 +65,9 @@ const DEVICE_LOCKED_MESSAGE: string =
   'Device is locked and no health snapshot exists yet (device_locked): unlock the phone and open Persona once, then retry.';
 
 const NOTIFY_ID_BASE: number = 0x52000000;
+const HEALTH_CHUNK_DAYS: number = 30;
 let notifySequence: number = 1;
+let cachedPersonaDataSourceId: string = '';
 
 function textResult(text: string, isError: boolean = false): ExtendedToolResult {
   return { content: [Wire.payload(['type', 'text'], ['text', text])], is_error: isError };
@@ -95,6 +99,7 @@ function safeCanIUse(syscap: string): boolean {
 
 export async function isDeviceScreenLocked(): Promise<boolean> {
   try {
+    // Public API 26 @ohos.screenLock only exposes isScreenLocked() (isLocked() is system-only).
     if (safeCanIUse('SystemCapability.MiscServices.ScreenLock') && typeof screenLock.isScreenLocked === 'function') {
       return await screenLock.isScreenLocked();
     }
@@ -148,6 +153,105 @@ function resolveHealthDataType(helperKey: string): healthStore.DataType | undefi
   }
 }
 
+function resolveSdkExerciseTypes(activity: string): healthStore.SubDataType[] {
+  const out: healthStore.SubDataType[] = [];
+  const pushType = (candidate: healthStore.SubDataType | undefined): void => {
+    if (candidate && typeof candidate.id === 'number' && !out.some((item) => item.id === candidate.id)) {
+      out.push(candidate);
+    }
+  };
+  try {
+    switch (activity) {
+      case 'running':
+        pushType(healthStore.exerciseSequenceHelper.running.EXERCISE_TYPE);
+        pushType(healthStore.exerciseSequenceHelper.indoorRunning.EXERCISE_TYPE);
+        pushType(healthStore.exerciseSequenceHelper.trailRunning.EXERCISE_TYPE);
+        break;
+      case 'walking':
+        pushType(healthStore.exerciseSequenceHelper.walking.EXERCISE_TYPE);
+        pushType(healthStore.exerciseSequenceHelper.indoorWalking.EXERCISE_TYPE);
+        break;
+      case 'cycling':
+        pushType(healthStore.exerciseSequenceHelper.cycling.EXERCISE_TYPE);
+        pushType(healthStore.exerciseSequenceHelper.indoorCycling.EXERCISE_TYPE);
+        pushType(healthStore.exerciseSequenceHelper.spinning.EXERCISE_TYPE);
+        break;
+      case 'swimming':
+        pushType(healthStore.exerciseSequenceHelper.poolSwim.EXERCISE_TYPE);
+        pushType(healthStore.exerciseSequenceHelper.openWaterSwim.EXERCISE_TYPE);
+        break;
+      case 'hiking':
+        pushType(healthStore.exerciseSequenceHelper.hiking.EXERCISE_TYPE);
+        pushType(healthStore.exerciseSequenceHelper.mountainHike.EXERCISE_TYPE);
+        break;
+      case 'yoga':
+        pushType(healthStore.exerciseSequenceHelper.sports.YOGA);
+        break;
+      case 'strength_training':
+        pushType(healthStore.exerciseSequenceHelper.sports.STRENGTH_TRAINING);
+        break;
+      case 'interval_training':
+        pushType(healthStore.exerciseSequenceHelper.sports.HIIT);
+        break;
+      default:
+        break;
+    }
+  } catch (_) { }
+  return out;
+}
+
+function resolveWorkoutCanonicalFromSdk(exerciseType: healthStore.SubDataType | undefined): string {
+  if (!exerciseType) return 'workout';
+  const id = exerciseType.id;
+  if (typeof id === 'number') {
+    for (const act of WORKOUT_ACTIVITY_NAMES) {
+      const candidates = resolveSdkExerciseTypes(act);
+      if (candidates.some((c: healthStore.SubDataType) => c.id === id)) return act;
+    }
+    return canonicalWorkoutActivity(id);
+  }
+  return canonicalWorkoutActivity(exerciseType.name || '');
+}
+
+async function resolvePersonaDataSourceId(context: common.Context): Promise<string> {
+  if (cachedPersonaDataSourceId) return cachedPersonaDataSourceId;
+  let bundleName = 'com.example.persona.harmony';
+  try {
+    const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+    if (info && info.name) bundleName = info.name;
+  } catch (_) { }
+  try {
+    if (typeof healthStore.readDataSource === 'function') {
+      const existing = await healthStore.readDataSource({ bundleName: bundleName });
+      if (Array.isArray(existing) && existing.length > 0 && existing[0].dataSourceId) {
+        cachedPersonaDataSourceId = existing[0].dataSourceId;
+        return cachedPersonaDataSourceId;
+      }
+    }
+  } catch (_) { }
+  try {
+    if (typeof healthStore.insertDataSource === 'function') {
+      const created = await healthStore.insertDataSource({
+        deviceInfo: {
+          uniqueId: bundleName + '.manual',
+          name: 'Persona',
+          category: healthStore.DeviceCategory.MANUAL_INPUT,
+          productId: '0062'
+        }
+      });
+      if (typeof created === 'string' && created.trim()) {
+        cachedPersonaDataSourceId = created.trim();
+        return cachedPersonaDataSourceId;
+      }
+    }
+  } catch (_) { }
+  return 'persona';
+}
+
+export function resetCachedPersonaDataSourceId(): void {
+  cachedPersonaDataSourceId = '';
+}
+
 function findHealthEntry(name: string): HealthCatalogEntry | undefined {
   const key = name.trim().toLowerCase();
   return HEALTH_TYPE_CATALOG.find((item: HealthCatalogEntry) => item.name === key || item.identifier.toLowerCase() === key);
@@ -189,11 +293,53 @@ async function queryHealthAccessMap(
   return result;
 }
 
+async function readChunkedSleepSequences(
+  sleepType: healthStore.DataType,
+  startMs: number,
+  endMs: number
+): Promise<healthStore.HealthSequence[]> {
+  const chunks = chunkTimeWindows(startMs, endMs, HEALTH_CHUNK_DAYS);
+  const all: healthStore.HealthSequence[] = [];
+  for (const chunk of chunks) {
+    const part = await healthStore.readData({
+      startTime: chunk.startMs,
+      endTime: chunk.endMs,
+      healthSequenceDataType: sleepType
+    });
+    for (const seq of part) all.push(seq);
+  }
+  return all;
+}
+
+async function readChunkedWorkouts(
+  startMs: number,
+  endMs: number,
+  exerciseType: healthStore.SubDataType | healthStore.SubDataType[] | null,
+  withDetails: boolean = false
+): Promise<healthStore.ExerciseSequence[]> {
+  const chunks = chunkTimeWindows(startMs, endMs, HEALTH_CHUNK_DAYS);
+  const all: healthStore.ExerciseSequence[] = [];
+  for (const chunk of chunks) {
+    const req: healthStore.ExerciseSequenceReadRequest = {
+      startTime: chunk.startMs,
+      endTime: chunk.endMs,
+      exerciseType: exerciseType
+    };
+    if (withDetails) {
+      req.readOptions = { withDetails: true };
+    }
+    const part = await healthStore.readData(req);
+    for (const seq of part) all.push(seq);
+  }
+  return all;
+}
+
 export async function runHealthSummary(
   context: common.UIAbilityContext | undefined,
   backing: HealthSnapshotBacking | undefined,
   args: Record<string, Object>,
-  deviceLocked: boolean
+  deviceLocked: boolean,
+  scope: string = 'default'
 ): Promise<ExtendedToolResult> {
   if (!safeCanIUse(SYSCAP_HEALTH_STORE) || !context) {
     return textResult('Health Service Kit is unavailable on this device.', true);
@@ -214,7 +360,7 @@ export async function runHealthSummary(
 
   const nowMs = Date.now();
   if (deviceLocked) {
-    const snap = await nativeHealthSync.loadSummarySnapshot(backing);
+    const snap = await nativeHealthSync.loadSummarySnapshot(backing, scope);
     const answer = buildLockedHealthSummaryResponse(snap, requested, days, nowMs);
     if (answer) return jsonResult(answer);
     return textResult(DEVICE_LOCKED_MESSAGE, true);
@@ -246,8 +392,10 @@ export async function runHealthSummary(
           if (requested.includes('distance') && typeof fields['distance'] === 'number') {
             row['distance'] = Math.round(((typeof row['distance'] === 'number' ? (row['distance'] as number) : 0) + (fields['distance'] as number)) * 10) / 10;
           }
+          // DailyActivities.calorie is reported in small calories (cal); divide by 1000 for kcal.
           if (requested.includes('active_energy') && typeof fields['calorie'] === 'number') {
-            row['active_energy'] = Math.round(((typeof row['active_energy'] === 'number' ? (row['active_energy'] as number) : 0) + (fields['calorie'] as number)) * 10) / 10;
+            const kcal = (fields['calorie'] as number) / 1000;
+            row['active_energy'] = Math.round(((typeof row['active_energy'] === 'number' ? (row['active_energy'] as number) : 0) + kcal) * 10) / 10;
           }
         }
       }
@@ -259,7 +407,9 @@ export async function runHealthSummary(
         const points = await healthStore.readData({ startTime: startMs, endTime: nowMs, samplePointDataType: hrType });
         const buckets: Map<string, number[]> = new Map();
         for (const pt of points) {
-          const bpm = (pt.fields as Record<string, Object>)['heartRate'] ?? (pt.fields as Record<string, Object>)['bpm'];
+          const fields = pt.fields as Record<string, Object>;
+          // SDK HeartRate field is `bpm` (fallback `heartRate` for compatibility).
+          const bpm = fields['bpm'] ?? fields['heartRate'];
           if (typeof bpm === 'number' && Number.isFinite(bpm) && bpm > 0) {
             const day = formatDayKey(pt.startTime || nowMs);
             const arr = buckets.get(day) || [];
@@ -282,7 +432,9 @@ export async function runHealthSummary(
         const points = await healthStore.readData({ startTime: startMs, endTime: nowMs, samplePointDataType: rhrType });
         const buckets: Map<string, number[]> = new Map();
         for (const pt of points) {
-          const bpm = (pt.fields as Record<string, Object>)['restingHeartRate'] ?? (pt.fields as Record<string, Object>)['heartRate'];
+          const fields = pt.fields as Record<string, Object>;
+          // SDK RestingHeartRate field is `restBpm`.
+          const bpm = fields['restBpm'] ?? fields['restingHeartRate'] ?? fields['bpm'];
           if (typeof bpm === 'number' && Number.isFinite(bpm) && bpm > 0) {
             const day = formatDayKey(pt.startTime || nowMs);
             const arr = buckets.get(day) || [];
@@ -301,7 +453,8 @@ export async function runHealthSummary(
       if (weightType) {
         const points = await healthStore.readData({ startTime: startMs, endTime: nowMs, samplePointDataType: weightType });
         for (const pt of points) {
-          const w = (pt.fields as Record<string, Object>)['bodyWeight'] ?? (pt.fields as Record<string, Object>)['weight'];
+          const fields = pt.fields as Record<string, Object>;
+          const w = fields['bodyWeight'] ?? fields['weight'];
           if (typeof w === 'number' && Number.isFinite(w) && w > 0) {
             ensureDay(formatDayKey(pt.startTime || nowMs))['weight'] = Math.round(w * 10) / 10;
           }
@@ -312,14 +465,21 @@ export async function runHealthSummary(
     if (requested.includes('sleep')) {
       const sleepType = resolveHealthDataType('sleepRecord');
       if (sleepType) {
-        const sequences = await healthStore.readData({ startTime: startMs, endTime: nowMs, healthSequenceDataType: sleepType });
+        const sequences = await readChunkedSleepSequences(sleepType, startMs, nowMs);
         for (const seq of sequences) {
           const day = formatDayKey(seq.endTime || seq.startTime || nowMs);
           const summaries = (seq.summaries || {}) as Record<string, Object>;
-          const mins = typeof summaries['allSleepTime'] === 'number'
-            ? (summaries['allSleepTime'] as number)
-            : Math.max(0, (seq.endTime - seq.startTime) / 60000);
-          const hours = Math.round((mins / 60) * 10) / 10;
+          // SDK Sleep.duration is in seconds; fallAsleepTime / wakeupTime are in ms.
+          let durationSec = 0;
+          if (typeof summaries['duration'] === 'number' && (summaries['duration'] as number) > 0) {
+            durationSec = summaries['duration'] as number;
+          } else if (typeof summaries['wakeupTime'] === 'number' && typeof summaries['fallAsleepTime'] === 'number' &&
+              (summaries['wakeupTime'] as number) > (summaries['fallAsleepTime'] as number)) {
+            durationSec = ((summaries['wakeupTime'] as number) - (summaries['fallAsleepTime'] as number)) / 1000;
+          } else {
+            durationSec = Math.max(0, (seq.endTime - seq.startTime) / 1000);
+          }
+          const hours = Math.round((durationSec / 3600) * 10) / 10;
           if (hours > 0) {
             const row = ensureDay(day);
             row['sleep'] = Math.round(((typeof row['sleep'] === 'number' ? (row['sleep'] as number) : 0) + hours) * 10) / 10;
@@ -328,13 +488,15 @@ export async function runHealthSummary(
       }
     }
 
-    // Persist snapshot cache for locked-phone queries without blocking live accuracy.
-    await nativeHealthSync.saveSummarySnapshot(backing, {
-      asOfMs: nowMs,
-      windowDays: days,
-      metrics: requested.slice(),
-      rows: byDay
-    });
+    // Merge into scoped locked-phone snapshot cache only when live data was obtained.
+    if (Object.keys(byDay).length > 0) {
+      await nativeHealthSync.saveSummarySnapshot(backing, {
+        asOfMs: nowMs,
+        windowDays: days,
+        metrics: requested.slice(),
+        rows: byDay
+      }, scope);
+    }
 
     const daysSorted = Object.keys(byDay).sort();
     const dataRows: Record<string, Object>[] = daysSorted.map((day: string): Record<string, Object> => {
@@ -349,8 +511,7 @@ export async function runHealthSummary(
       [startDate.toISOString(), endDate.toISOString(), days, requested, dataRows, 'live']
     ));
   } catch (error) {
-    // Fallback to cached snapshot if health DB became locked mid-query
-    const snap = await nativeHealthSync.loadSummarySnapshot(backing);
+    const snap = await nativeHealthSync.loadSummarySnapshot(backing, scope);
     const answer = buildLockedHealthSummaryResponse(snap, requested, days, nowMs);
     if (answer) return jsonResult(answer);
     return textResult('Health summary failed: ' + (error as Error).message, true);
@@ -373,15 +534,19 @@ export async function prepareHealthWritePlan(
     execute: async (admit: () => boolean): Promise<Record<string, Object>> => {
       if (!admit()) throw new Error('phone_action_cancelled');
       await nativeHealthSync.ensureInitialized(context);
+      const dataSourceId = await resolvePersonaDataSourceId(context);
       const id = util.generateRandomUUID();
       if (sample.metric === 'sleep') {
         const sleepType = resolveHealthDataType('sleepRecord');
         if (!sleepType) throw new Error('This device cannot save sleep records.');
+        // SDK Sleep fields: fallAsleepTime (ms), wakeupTime (ms), duration (seconds).
         const sleepSummaries: Record<string, healthStore.HealthValueType> = {};
-        sleepSummaries['allSleepTime'] = Math.max(1, Math.round((sample.endMs - sample.startMs) / 60000));
+        sleepSummaries['fallAsleepTime'] = sample.startMs;
+        sleepSummaries['wakeupTime'] = sample.endMs;
+        sleepSummaries['duration'] = Math.max(1, Math.round((sample.endMs - sample.startMs) / 1000));
         const sleepSeq: healthStore.HealthSequence = {
           dataType: sleepType,
-          dataSourceId: 'persona',
+          dataSourceId: dataSourceId,
           localDate: formatHealthLocalDate(sample.startMs),
           startTime: sample.startMs,
           endTime: sample.endMs,
@@ -398,11 +563,12 @@ export async function prepareHealthWritePlan(
         const fields: Record<string, healthStore.HealthValueType> = {};
         if (sample.metric === 'steps') fields['step'] = sample.value || 0;
         else if (sample.metric === 'distance') fields['distance'] = sample.value || 0;
-        else if (sample.metric === 'active_energy') fields['calorie'] = sample.value || 0;
+        // DailyActivities.calorie is stored in small calories (cal); convert from kcal (* 1000).
+        else if (sample.metric === 'active_energy') fields['calorie'] = Math.round((sample.value || 0) * 1000);
         else if (sample.metric === 'weight') fields['bodyWeight'] = sample.value || 0;
         const point: healthStore.SamplePoint = {
           dataType: dataType,
-          dataSourceId: 'persona',
+          dataSourceId: dataSourceId,
           localDate: formatHealthLocalDate(sample.startMs),
           startTime: sample.startMs,
           endTime: sample.endMs,
@@ -459,14 +625,20 @@ function encodeSamplePointRow(entry: HealthCatalogEntry, pt: healthStore.SampleP
     [id, new Date(pt.startTime || 0).toISOString(), new Date(pt.endTime || pt.startTime || 0).toISOString(), fields]
   );
   if (entry.unit) row['unit'] = entry.unit;
-  // Extract primary scalar value for convenience parity with Apple Health sample shape
   let value: number | undefined = undefined;
   if (entry.name === 'step_count' && typeof fields['step'] === 'number') value = fields['step'] as number;
   else if (entry.name === 'distance_walking_running' && typeof fields['distance'] === 'number') value = fields['distance'] as number;
-  else if (entry.name === 'active_energy_burned' && typeof fields['calorie'] === 'number') value = fields['calorie'] as number;
-  else if (entry.name === 'heart_rate' && typeof fields['heartRate'] === 'number') value = fields['heartRate'] as number;
-  else if (entry.name === 'resting_heart_rate' && typeof fields['restingHeartRate'] === 'number') value = fields['restingHeartRate'] as number;
-  else if (entry.name === 'body_mass' && typeof fields['bodyWeight'] === 'number') value = fields['bodyWeight'] as number;
+  else if (entry.name === 'active_energy_burned' && typeof fields['calorie'] === 'number') {
+    value = Math.round(((fields['calorie'] as number) / 1000) * 10) / 10;
+  } else if (entry.name === 'heart_rate') {
+    const bpm = fields['bpm'] ?? fields['heartRate'];
+    if (typeof bpm === 'number') value = bpm;
+  } else if (entry.name === 'resting_heart_rate') {
+    const rhr = fields['restBpm'] ?? fields['restingHeartRate'] ?? fields['bpm'];
+    if (typeof rhr === 'number') value = rhr;
+  } else if (entry.name === 'body_mass' && typeof fields['bodyWeight'] === 'number') {
+    value = fields['bodyWeight'] as number;
+  }
   if (value !== undefined) row['value'] = value;
   const sourceId = typeof pt.dataSourceId === 'string' ? pt.dataSourceId.trim() : '';
   if (sourceId) {
@@ -485,7 +657,7 @@ async function readLiveHealthSamplesForEntry(
   const dt = resolveHealthDataType(entry.helperKey);
   if (!dt) return [];
   if (entry.kind === 'workout') {
-    const seqs = await healthStore.readData({ startTime: startMs, endTime: endMs, exerciseType: dt });
+    const seqs = await readChunkedWorkouts(startMs, endMs, null, false);
     return seqs.map((seq: healthStore.ExerciseSequence, i: number): HealthWatchedSampleRecord => {
       const id = 'workout:' + String(seq.startTime) + ':' + String(seq.endTime) + ':' + String(i);
       const row = Wire.payload(
@@ -494,7 +666,7 @@ async function readLiveHealthSamplesForEntry(
           id,
           new Date(seq.startTime).toISOString(),
           new Date(seq.endTime).toISOString(),
-          workoutDisplayName(canonicalWorkoutActivity(seq.exerciseType?.id ?? 0)),
+          workoutDisplayName(resolveWorkoutCanonicalFromSdk(seq.exerciseType)),
           Math.round((seq.duration || Math.max(0, seq.endTime - seq.startTime)) / 1000)
         ]
       );
@@ -502,7 +674,7 @@ async function readLiveHealthSamplesForEntry(
     });
   }
   if (entry.helperKey === 'sleepRecord') {
-    const seqs = await healthStore.readData({ startTime: startMs, endTime: endMs, healthSequenceDataType: dt });
+    const seqs = await readChunkedSleepSequences(dt, startMs, endMs);
     return seqs.map((seq: healthStore.HealthSequence, i: number): HealthWatchedSampleRecord => {
       const id = 'sleep:' + String(seq.startTime) + ':' + String(seq.endTime) + ':' + String(i);
       const row = Wire.payload(
@@ -529,7 +701,8 @@ export async function runHealthSamples(
   context: common.UIAbilityContext | undefined,
   backing: HealthSnapshotBacking | undefined,
   args: Record<string, Object>,
-  deviceLocked: boolean
+  deviceLocked: boolean,
+  scope: string = 'default'
 ): Promise<ExtendedToolResult> {
   if (!safeCanIUse(SYSCAP_HEALTH_STORE) || !context) {
     return textResult('Health Service Kit is unavailable on this device.', true);
@@ -550,7 +723,7 @@ export async function runHealthSamples(
   const offset = parseAnchorOffset(anchorArg);
 
   const serveFromSnapshot = async (): Promise<ExtendedToolResult> => {
-    const snap = await nativeHealthSync.loadWatchedSampleSnapshot(backing, entry.name);
+    const snap = await nativeHealthSync.loadWatchedSampleSnapshot(backing, entry.name, scope);
     if (!snap) {
       return jsonResult(Wire.payload(
         ['type', 'identifier', 'kind', 'start', 'status', 'samples', 'note'],
@@ -603,7 +776,8 @@ export async function runHealthSources(
   context: common.UIAbilityContext | undefined,
   backing: HealthSnapshotBacking | undefined,
   args: Record<string, Object>,
-  deviceLocked: boolean
+  deviceLocked: boolean,
+  scope: string = 'default'
 ): Promise<ExtendedToolResult> {
   if (!safeCanIUse(SYSCAP_HEALTH_STORE) || !context) {
     return textResult('Health Service Kit is unavailable on this device.', true);
@@ -628,10 +802,10 @@ export async function runHealthSources(
   };
 
   if (deviceLocked) {
-    const watched = only ? [only.name] : await nativeHealthSync.loadWatchedTypes(backing);
+    const watched = only ? [only.name] : await nativeHealthSync.loadWatchedTypes(backing, scope);
     let earliestAsOf = 0;
     for (const typeName of watched) {
-      const snap = await nativeHealthSync.loadWatchedSampleSnapshot(backing, typeName);
+      const snap = await nativeHealthSync.loadWatchedSampleSnapshot(backing, typeName, scope);
       if (!snap) continue;
       if (earliestAsOf === 0 || snap.asOfMs < earliestAsOf) earliestAsOf = snap.asOfMs;
       for (const s of snap.samples) {
@@ -657,6 +831,16 @@ export async function runHealthSources(
 
   try {
     await nativeHealthSync.ensureInitialized(context);
+    const dataSourceMeta: Map<string, healthStore.DataSource> = new Map();
+    try {
+      if (typeof healthStore.readDataSource === 'function') {
+        const allSources = await healthStore.readDataSource({});
+        for (const ds of allSources || []) {
+          if (ds.dataSourceId) dataSourceMeta.set(ds.dataSourceId, ds);
+        }
+      }
+    } catch (_) { }
+
     const nowMs = Date.now();
     const startMs = nowMs - days * 86400000;
     const candidates = only ? [only] : HEALTH_TYPE_CATALOG.slice(0, 6);
@@ -667,7 +851,11 @@ export async function runHealthSources(
           const src = s.json['source'];
           if (src && typeof src === 'object' && !Array.isArray(src)) {
             const rec = src as Record<string, Object>;
-            addSource(Wire.text(rec, 'bundle_id'), Wire.text(rec, 'name'), entry.name);
+            const rawId = Wire.text(rec, 'bundle_id');
+            const ds = dataSourceMeta.get(rawId);
+            const resolvedBundle = ds?.appInfo?.bundleName || rawId;
+            const resolvedName = ds?.deviceInfo?.name || ds?.appInfo?.bundleName || Wire.text(rec, 'name') || rawId;
+            addSource(resolvedBundle, resolvedName, entry.name);
           }
         }
       } catch (_) { }
@@ -753,7 +941,8 @@ export async function runHealthRequestAccess(
 export async function runHealthWatch(
   context: common.UIAbilityContext | undefined,
   backing: HealthSnapshotBacking | undefined,
-  args: Record<string, Object>
+  args: Record<string, Object>,
+  scope: string = 'default'
 ): Promise<ExtendedToolResult> {
   if (!safeCanIUse(SYSCAP_HEALTH_STORE) || !context) {
     return textResult('Health Service Kit is unavailable on this device.', true);
@@ -771,14 +960,14 @@ export async function runHealthWatch(
     if (!entries.some((e: HealthCatalogEntry) => e.name === found.name)) entries.push(found);
   }
 
-  const current = await nativeHealthSync.loadWatchedTypes(backing);
+  const current = await nativeHealthSync.loadWatchedTypes(backing, scope);
   const nextSet = new Set<string>(current);
   const refused: string[] = [];
 
   if (stop) {
     for (const entry of entries) {
       nextSet.delete(entry.name);
-      await nativeHealthSync.removeWatchedSampleSnapshot(backing, entry.name);
+      await nativeHealthSync.removeWatchedSampleSnapshot(backing, entry.name, scope);
     }
   } else {
     const nowMs = Date.now();
@@ -795,13 +984,13 @@ export async function runHealthWatch(
           asOfMs: nowMs,
           type: entry.name,
           samples: samples
-        });
+        }, scope);
       } catch (_) { }
     }
   }
 
   const watched = Array.from(nextSet).sort();
-  await nativeHealthSync.saveWatchedTypes(backing, watched);
+  await nativeHealthSync.saveWatchedTypes(backing, watched, scope);
   const out = Wire.payload(
     ['watched', 'background_delivery', 'note'],
     [
@@ -815,26 +1004,55 @@ export async function runHealthWatch(
 }
 
 function workoutRow(seq: healthStore.ExerciseSequence, index: number): Record<string, Object> {
-  const canonical = canonicalWorkoutActivity(seq.exerciseType?.id ?? 0);
+  const canonical = resolveWorkoutCanonicalFromSdk(seq.exerciseType);
   const id = 'workout-' + String(seq.startTime) + '-' + String(seq.endTime) + '-' + String(seq.exerciseType?.id ?? index);
   const durationSec = Math.round(((typeof seq.duration === 'number' && seq.duration > 0) ? seq.duration : Math.max(0, seq.endTime - seq.startTime)) / 1000);
   const summaries = (seq.summaries || {}) as Record<string, Record<string, Object>>;
   let distance: number | undefined = undefined;
-  let energy: number | undefined = undefined;
+  let energyKcal: number | undefined = undefined;
   let elevation: number | undefined = undefined;
   let hrAvg: number | undefined = undefined;
   let hrMax: number | undefined = undefined;
 
+  // Read canonical SDK summary keys: distance.totalDistance (m), calorie.totalCalories (cal -> kcal),
+  // altitude.totalAscent (m), exerciseHeartRate.{avg,max}.
+  const distSummary = summaries['distance'];
+  if (distSummary && typeof distSummary['totalDistance'] === 'number' && (distSummary['totalDistance'] as number) > 0) {
+    distance = Math.round(distSummary['totalDistance'] as number);
+  }
+  const calSummary = summaries['calorie'];
+  if (calSummary && typeof calSummary['totalCalories'] === 'number' && (calSummary['totalCalories'] as number) > 0) {
+    energyKcal = Math.round((calSummary['totalCalories'] as number) / 1000);
+  }
+  const altSummary = summaries['altitude'];
+  if (altSummary && typeof altSummary['totalAscent'] === 'number' && (altSummary['totalAscent'] as number) >= 0) {
+    elevation = Math.round(altSummary['totalAscent'] as number);
+  }
+  const hrSummary = summaries['exerciseHeartRate'] ?? summaries['heartRate'];
+  if (hrSummary) {
+    if (typeof hrSummary['avg'] === 'number' && (hrSummary['avg'] as number) > 0) hrAvg = Math.round(hrSummary['avg'] as number);
+    if (typeof hrSummary['max'] === 'number' && (hrSummary['max'] as number) > 0) hrMax = Math.round(hrSummary['max'] as number);
+  }
+
+  // Fallback scan for any custom sport summary bucket keys.
   for (const key of Object.keys(summaries)) {
     const s = summaries[key];
     if (!s || typeof s !== 'object') continue;
-    if (typeof s['totalDistance'] === 'number' && s['totalDistance'] > 0) distance = Math.round(s['totalDistance'] as number);
-    else if (typeof s['distance'] === 'number' && s['distance'] > 0 && distance === undefined) distance = Math.round(s['distance'] as number);
-    if (typeof s['totalCalories'] === 'number' && s['totalCalories'] > 0) energy = Math.round(s['totalCalories'] as number);
-    else if (typeof s['calorie'] === 'number' && s['calorie'] > 0 && energy === undefined) energy = Math.round(s['calorie'] as number);
-    if (typeof s['totalAscent'] === 'number' && s['totalAscent'] >= 0) elevation = Math.round(s['totalAscent'] as number);
-    if (typeof s['avgHeartRate'] === 'number' && s['avgHeartRate'] > 0) hrAvg = Math.round(s['avgHeartRate'] as number);
-    if (typeof s['maxHeartRate'] === 'number' && s['maxHeartRate'] > 0) hrMax = Math.round(s['maxHeartRate'] as number);
+    if (distance === undefined && typeof s['totalDistance'] === 'number' && (s['totalDistance'] as number) > 0) {
+      distance = Math.round(s['totalDistance'] as number);
+    }
+    if (energyKcal === undefined && typeof s['totalCalories'] === 'number' && (s['totalCalories'] as number) > 0) {
+      energyKcal = Math.round((s['totalCalories'] as number) / 1000);
+    }
+    if (elevation === undefined && typeof s['totalAscent'] === 'number' && (s['totalAscent'] as number) >= 0) {
+      elevation = Math.round(s['totalAscent'] as number);
+    }
+    if (hrAvg === undefined && typeof s['avgHeartRate'] === 'number' && (s['avgHeartRate'] as number) > 0) {
+      hrAvg = Math.round(s['avgHeartRate'] as number);
+    }
+    if (hrMax === undefined && typeof s['maxHeartRate'] === 'number' && (s['maxHeartRate'] as number) > 0) {
+      hrMax = Math.round(s['maxHeartRate'] as number);
+    }
   }
 
   const row = Wire.payload(
@@ -844,7 +1062,7 @@ function workoutRow(seq: healthStore.ExerciseSequence, index: number): Record<st
   const srcName = typeof seq.dataSourceId === 'string' ? seq.dataSourceId.trim() : '';
   if (srcName) row['source'] = srcName;
   if (distance !== undefined) row['distance'] = distance;
-  if (energy !== undefined) row['energy'] = energy;
+  if (energyKcal !== undefined) row['energy'] = energyKcal;
   if (elevation !== undefined) row['elevation_gain'] = elevation;
   if (hrAvg !== undefined) row['heart_rate_avg'] = hrAvg;
   if (hrMax !== undefined) row['heart_rate_max'] = hrMax;
@@ -867,18 +1085,18 @@ export async function runWorkoutsRecent(
   if (activityRaw && !WORKOUT_ACTIVITY_NAMES.includes(activityRaw)) {
     return textResult('unknown activity "' + activityRaw + '"; use one of ' + WORKOUT_ACTIVITY_NAMES.join(', '), true);
   }
-  const workoutType = resolveHealthDataType('exerciseSequence');
-  if (!workoutType) return textResult('Workouts are not supported on this device.', true);
   try {
     await nativeHealthSync.ensureInitialized(context);
     const nowMs = Date.now();
     const startMs = nowMs - days * 86400000;
-    const sequences = await healthStore.readData({ startTime: startMs, endTime: nowMs, exerciseType: workoutType });
+    const targetSubTypes = activityRaw ? resolveSdkExerciseTypes(activityRaw) : [];
+    const filterParam: healthStore.SubDataType | healthStore.SubDataType[] | null = targetSubTypes.length > 0 ? targetSubTypes : null;
+    const sequences = await readChunkedWorkouts(startMs, nowMs, filterParam, false);
     const sorted = sequences.slice().sort((a: healthStore.ExerciseSequence, b: healthStore.ExerciseSequence) => b.startTime - a.startTime);
     const rows: Record<string, Object>[] = [];
     for (let i = 0; i < sorted.length; i++) {
       const seq = sorted[i];
-      const canonical = canonicalWorkoutActivity(seq.exerciseType?.id ?? 0);
+      const canonical = resolveWorkoutCanonicalFromSdk(seq.exerciseType);
       if (activityRaw && canonical !== activityRaw) continue;
       rows.push(workoutRow(seq, i));
       if (rows.length >= limit) break;
@@ -898,12 +1116,22 @@ export async function runWorkoutDetail(
   }
   const id = optionalText(args, 'id');
   if (!id) return textResult('id must be a workout id from phone_workouts_recent.', true);
-  const workoutType = resolveHealthDataType('exerciseSequence');
-  if (!workoutType) return textResult('Workouts are not supported on this device.', true);
   try {
     await nativeHealthSync.ensureInitialized(context);
     const nowMs = Date.now();
-    const sequences = await healthStore.readData({ startTime: nowMs - 365 * 86400000, endTime: nowMs, exerciseType: workoutType });
+    // Decode tight [startMs, endMs] window directly from workout ID when present to stay well under the 31-day SDK cap.
+    const idParts = /^workout-(\d{10,16})-(\d{10,16})-(\d+)$/.exec(id);
+    let queryStart = nowMs - 365 * 86400000;
+    let queryEnd = nowMs;
+    if (idParts) {
+      const parsedStart = Number(idParts[1]);
+      const parsedEnd = Number(idParts[2]);
+      if (Number.isFinite(parsedStart) && Number.isFinite(parsedEnd) && parsedEnd >= parsedStart) {
+        queryStart = Math.max(0, parsedStart - 60000);
+        queryEnd = parsedEnd + 60000;
+      }
+    }
+    const sequences = await readChunkedWorkouts(queryStart, queryEnd, null, true);
     let matched: healthStore.ExerciseSequence | undefined = undefined;
     let matchedIdx = 0;
     for (let i = 0; i < sequences.length; i++) {
@@ -929,7 +1157,8 @@ export async function runWorkoutDetail(
         if (typeof dist === 'number' && dist > 0) {
           distSamples.push({ startMs: startT, endMs: Math.max(startT, endT), meters: dist });
         }
-        const bpm = rec['heartRate'] ?? rec['bpm'];
+        // SDK ExerciseHeartRate SequencePoint uses `bpm`.
+        const bpm = rec['bpm'] ?? rec['heartRate'];
         if (typeof bpm === 'number' && bpm > 0) {
           hrSamples.push({ timestampMs: startT, bpm: bpm });
         }
@@ -987,11 +1216,16 @@ export async function runPhotosRecent(
       photoAccessHelper.PhotoKeys.FAVORITE
     ];
     fetchResult = await helper.getAssets({ fetchColumns: fetchColumns, predicates: predicates });
-    const allAssets = await fetchResult.getAllObjects();
     const rows: Record<string, Object>[] = [];
-    for (const asset of allAssets) {
+    const maxScan = screenshotsOnly ? Math.max(limit * 10, 200) : limit;
+    const totalCount = typeof fetchResult.getCount === 'function' ? fetchResult.getCount() : 0;
+    const scanCap = Math.min(totalCount, maxScan);
+    // Bounded cursor iteration — never materializes the full photo library via getAllObjects().
+    for (let scanned = 0; scanned < scanCap && rows.length < limit; scanned++) {
+      const asset = scanned === 0 ? await fetchResult.getFirstObject() : await fetchResult.getNextObject();
+      if (!asset) break;
       const displayName = String(asset.displayName || '');
-      const isScreenshot = /screenshot|截屏|屏幕截图/i.test(displayName);
+      const isScreenshot = /screenshot|截屏|屏幕截图/i.test(displayName); // i18n-ignore
       if (screenshotsOnly && !isScreenshot) continue;
       const isVideo = asset.photoType === photoAccessHelper.PhotoType.VIDEO;
       const dateAddedSec = Number(asset.get(photoAccessHelper.PhotoKeys.DATE_ADDED) || 0);
@@ -1013,7 +1247,6 @@ export async function runPhotosRecent(
       if (isScreenshot) row['subtypes'] = ['screenshot'];
       if (isVideo && durationMs > 0) row['duration_seconds'] = Math.round((durationMs / 1000) * 10) / 10;
       rows.push(row);
-      if (rows.length >= limit) break;
     }
     const out = Wire.payload(['count', 'access', 'assets'], [rows.length, 'full', rows]);
     if (rows.length === 0) {
@@ -1039,14 +1272,46 @@ export async function runPhotoGet(
   }
   const id = optionalText(args, 'id');
   if (!id) return textResult('id is required.', true);
+  if (!isAllowedPhotoOrVisionUri(id, false)) {
+    return textResult('id must be a valid photo library URI from phone_photos_recent.', true);
+  }
   const maxSize = intArg(args, 'max_size', 1280, 256, 2048);
+
+  // Resolve and verify the photo asset via photoAccessHelper first so arbitrary sandbox paths
+  // or videos can never be opened directly.
+  let helper: photoAccessHelper.PhotoAccessHelper | undefined = undefined;
+  let fetchResult: photoAccessHelper.FetchResult<photoAccessHelper.PhotoAsset> | undefined = undefined;
+  let verifiedUri = '';
+  try {
+    helper = photoAccessHelper.getPhotoAccessHelper(context);
+    const predicates = new dataSharePredicates.DataSharePredicates();
+    predicates.equalTo(photoAccessHelper.PhotoKeys.URI, id);
+    fetchResult = await helper.getAssets({
+      fetchColumns: [photoAccessHelper.PhotoKeys.URI, photoAccessHelper.PhotoKeys.PHOTO_TYPE],
+      predicates: predicates
+    });
+    const count = typeof fetchResult.getCount === 'function' ? fetchResult.getCount() : 0;
+    const asset = count > 0 ? await fetchResult.getFirstObject() : undefined;
+    if (!asset || asset.uri !== id) {
+      return textResult('No photo with id "' + id + '"; call phone_photos_recent for current ids.', true);
+    }
+    if (asset.photoType !== photoAccessHelper.PhotoType.IMAGE) {
+      return textResult('That asset is a video; only still images can be returned.', true);
+    }
+    verifiedUri = asset.uri;
+  } catch (error) {
+    return textResult('Failed to look up photo asset: ' + (error as Error).message, true);
+  } finally {
+    try { fetchResult?.close(); } catch (_) { }
+    try { await helper?.release(); } catch (_) { }
+  }
 
   let file: fileIo.File | undefined = undefined;
   let source: image.ImageSource | undefined = undefined;
   let pixelMap: image.PixelMap | undefined = undefined;
   let packer: image.ImagePacker | undefined = undefined;
   try {
-    file = fileIo.openSync(id, fileIo.OpenMode.READ_ONLY);
+    file = fileIo.openSync(verifiedUri, fileIo.OpenMode.READ_ONLY);
     source = image.createImageSource(file.fd);
     const info = await source.getImageInfo();
     const origW = info.size.width;
@@ -1065,7 +1330,7 @@ export async function runPhotoGet(
     const base64 = new util.Base64Helper().encodeToStringSync(bytes);
     const meta = Wire.payload(
       ['id', 'width', 'height', 'returned_width', 'returned_height', 'bytes'],
-      [id, origW, origH, outW, outH, bytes.byteLength]
+      [verifiedUri, origW, origH, outW, outH, bytes.byteLength]
     );
     return {
       content: [
@@ -1107,13 +1372,16 @@ export async function runMapsSearchNearby(
   const radius = intArg(args, 'radius_meters', 1500, 100, 50000);
   const limit = intArg(args, 'limit', 8, 1, 20);
 
+  const hasLat = args['latitude'] !== undefined;
+  const hasLon = args['longitude'] !== undefined;
   let center: LatLngPoint;
   let centerSource = 'given';
-  if (typeof args['latitude'] === 'number' && typeof args['longitude'] === 'number') {
-    const lat = args['latitude'] as number;
-    const lon = args['longitude'] as number;
-    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) {
-      return textResult('latitude (-90..90) and longitude (-180..180) are out of range.', true);
+  if (hasLat || hasLon) {
+    const lat = args['latitude'];
+    const lon = args['longitude'];
+    if (typeof lat !== 'number' || !Number.isFinite(lat) || lat < -90 || lat > 90 ||
+        typeof lon !== 'number' || !Number.isFinite(lon) || lon < -180 || lon > 180) {
+      return textResult('latitude (-90..90) and longitude (-180..180) must both be finite numbers.', true);
     }
     center = { latitude: lat, longitude: lon };
   } else {
@@ -1232,18 +1500,28 @@ export async function runMapsRoute(
       });
       const first = transitRes?.routes && transitRes.routes.length > 0 ? transitRes.routes[0] : undefined;
       if (!first) return textResult('Map Kit found no transit route to the destination.', true);
-      expectedSeconds = Math.round(first.busSortInfo?.totalCost || 0);
-      distanceMeters = Math.round(first.busSortInfo?.walkLength || haversineMeters(origin.latitude, origin.longitude, dest.latitude, dest.longitude));
-    } else {
-      const routeParams: navi.RouteParams = {
+      let sectionLength = 0;
+      let sectionDuration = 0;
+      for (const sec of first.sections || []) {
+        if (sec.pedestrianSection?.travelSummary) {
+          sectionLength += sec.pedestrianSection.travelSummary.length || 0;
+          sectionDuration += sec.pedestrianSection.travelSummary.duration || 0;
+        }
+        if (sec.transitSection?.travelSummary) {
+          sectionLength += sec.transitSection.travelSummary.length || 0;
+          sectionDuration += sec.transitSection.travelSummary.duration || 0;
+        }
+      }
+      expectedSeconds = Math.round((first.busSortInfo?.totalCost || 0) > 0 ? (first.busSortInfo?.totalCost || 0) : sectionDuration);
+      distanceMeters = Math.round(sectionLength > 0 ? sectionLength : (first.busSortInfo?.walkLength || haversineMeters(origin.latitude, origin.longitude, dest.latitude, dest.longitude)));
+    } else if (dest.mode === 'walking') {
+      const walkParams: navi.RouteParams = {
         origins: [{ latitude: origin.latitude, longitude: origin.longitude }],
         destination: { latitude: dest.latitude, longitude: dest.longitude }
       };
-      const routeRes = dest.mode === 'walking'
-        ? await navi.getWalkingRoutes(context, routeParams)
-        : await navi.getDrivingRoutes(context, routeParams);
+      const routeRes = await navi.getWalkingRoutes(context, walkParams);
       const first = routeRes?.routes && routeRes.routes.length > 0 ? routeRes.routes[0] : undefined;
-      if (!first) return textResult('Map Kit found no ' + dest.mode + ' route to the destination.', true);
+      if (!first) return textResult('Map Kit found no walking route to the destination.', true);
       for (const step of first.steps || []) {
         distanceMeters += step.distance || 0;
         expectedSeconds += step.durationInTraffic || step.duration || 0;
@@ -1251,16 +1529,33 @@ export async function runMapsRoute(
       distanceMeters = Math.round(distanceMeters);
       expectedSeconds = Math.round(expectedSeconds);
       const poly: mapCommon.LatLng[] = first.overviewPolyline || [];
-      for (const pt of poly) {
-        rawLine.push({ latitude: pt.latitude, longitude: pt.longitude });
-      }
+      for (const pt of poly) rawLine.push({ latitude: pt.latitude, longitude: pt.longitude });
       if (rawLine.length < 2) {
         rawLine.push(origin);
         rawLine.push({ latitude: dest.latitude, longitude: dest.longitude });
       }
-      if (first.steps && first.steps[0]?.endAddress) {
-        routeName = first.steps[0].endAddress;
+      if (first.steps && first.steps[0]?.endAddress) routeName = first.steps[0].endAddress;
+    } else {
+      const driveParams: navi.DrivingRouteParams = {
+        origins: [{ latitude: origin.latitude, longitude: origin.longitude }],
+        destination: { latitude: dest.latitude, longitude: dest.longitude }
+      };
+      const routeRes = await navi.getDrivingRoutes(context, driveParams);
+      const first = routeRes?.routes && routeRes.routes.length > 0 ? routeRes.routes[0] : undefined;
+      if (!first) return textResult('Map Kit found no driving route to the destination.', true);
+      for (const step of first.steps || []) {
+        distanceMeters += step.distance || 0;
+        expectedSeconds += step.durationInTraffic || step.duration || 0;
       }
+      distanceMeters = Math.round(distanceMeters);
+      expectedSeconds = Math.round(expectedSeconds);
+      const poly: mapCommon.LatLng[] = first.overviewPolyline || [];
+      for (const pt of poly) rawLine.push({ latitude: pt.latitude, longitude: pt.longitude });
+      if (rawLine.length < 2) {
+        rawLine.push(origin);
+        rawLine.push({ latitude: dest.latitude, longitude: dest.longitude });
+      }
+      if (first.steps && first.steps[0]?.endAddress) routeName = first.steps[0].endAddress;
     }
 
     const out = Wire.payload(
@@ -1343,7 +1638,7 @@ export async function runPhoneNotify(
       try {
         const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
         request.wantAgent = await wantAgent.getWantAgent({
-          wants: [{ bundleName: info.name, abilityName: 'EntryAbility', uri: url }],
+          wants: [{ bundleName: info.name, abilityName: 'EntryAbility', uri: url, parameters: Wire.payload(['deep_link'], [url]) }],
           actionType: wantAgent.OperationType.START_ABILITY,
           requestCode: id,
           actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
@@ -1358,7 +1653,7 @@ export async function runPhoneNotify(
 }
 
 // ============================================================================
-// 5. Media (4 tools via @kit.AVSessionKit + Want)
+// 5. Media (4 tools via @kit.AVSessionKit Manager + Want)
 // ============================================================================
 
 function avPlaybackStateName(state: avSession.PlaybackState | undefined): string {
@@ -1372,7 +1667,7 @@ function avPlaybackStateName(state: avSession.PlaybackState | undefined): string
 }
 
 async function resolveActiveAvController(): Promise<avSession.AVSessionController | undefined> {
-  if (!safeCanIUse(SYSCAP_AVSESSION_CORE)) return undefined;
+  if (!safeCanIUse(SYSCAP_AVSESSION_MANAGER)) return undefined;
   try {
     if (typeof avSession.getAllSessionDescriptors === 'function' && typeof avSession.createController === 'function') {
       const descriptors = await avSession.getAllSessionDescriptors();
@@ -1387,8 +1682,8 @@ async function resolveActiveAvController(): Promise<avSession.AVSessionControlle
 }
 
 export async function runMediaControl(args: Record<string, Object>): Promise<ExtendedToolResult> {
-  if (!safeCanIUse(SYSCAP_AVSESSION_CORE)) {
-    return textResult('AVSession media control is unavailable on this device.', true);
+  if (!safeCanIUse(SYSCAP_AVSESSION_MANAGER)) {
+    return textResult('AVSession media controller is unavailable on this device.', true);
   }
   const action = optionalText(args, 'action').toLowerCase();
   if (!['play', 'pause', 'next', 'previous', 'status'].includes(action)) {
@@ -1396,7 +1691,7 @@ export async function runMediaControl(args: Record<string, Object>): Promise<Ext
   }
   const controller = await resolveActiveAvController();
   if (!controller) {
-    return textResult('No controllable system media session is available right now.', true);
+    return textResult('No controllable system media session is available (or media control permission is not granted).', true);
   }
   try {
     if (action === 'play') await controller.sendControlCommand({ command: 'play' });
@@ -1454,7 +1749,6 @@ export async function runMediaPlay(
   if (!['song', 'album', 'playlist'].includes(kind)) {
     return textResult('kind must be song, album or playlist.', true);
   }
-  // If an active AVSession already matches the query, resume it directly; otherwise open Huawei Music search.
   const controller = await resolveActiveAvController();
   if (controller) {
     try {
@@ -1488,12 +1782,12 @@ export async function runMediaPlay(
 }
 
 export async function runMusicSnapshot(_args: Record<string, Object>): Promise<ExtendedToolResult> {
-  if (!safeCanIUse(SYSCAP_AVSESSION_CORE)) {
+  if (!safeCanIUse(SYSCAP_AVSESSION_MANAGER)) {
     return textResult('AVSession media metadata is unavailable on this device.', true);
   }
   const controller = await resolveActiveAvController();
   if (!controller) {
-    return textResult('No active media session found.', true);
+    return textResult('No active media session found (or media control permission is not granted).', true);
   }
   try {
     const playback = await controller.getAVPlaybackState();
@@ -1615,11 +1909,14 @@ export async function runVisionOcr(args: Record<string, Object>): Promise<Extend
   if (!uri) {
     return textResult('uri or photo_id is required.', true);
   }
+  if (!isAllowedPhotoOrVisionUri(uri, true)) {
+    return textResult('uri must be a valid photo library or scanned image URI without path traversal.', true);
+  }
   const maxSize = intArg(args, 'max_size', 2048, 256, 4096);
   const res = await NativeVisionTools.recognizeStructuredFromUri(uri, maxSize);
   const blocks = res.blocks.map((b): Record<string, Object> => Wire.payload(
-    ['text', 'lines'],
-    [b.text, b.lines.map((l): Record<string, Object> => {
+    ['lines'],
+    [b.lines.map((l): Record<string, Object> => {
       const lineObj = Wire.payload(['text'], [l.text]);
       if (l.cornerPoints && l.cornerPoints.length > 0) {
         lineObj['box'] = l.cornerPoints.map((pt) => [pt.x, pt.y]);
@@ -1627,10 +1924,11 @@ export async function runVisionOcr(args: Record<string, Object>): Promise<Extend
       return lineObj;
     })]
   ));
-  return jsonResult(Wire.payload(
-    ['text', 'blocks', 'block_count', 'characters', 'on_device', 'source'],
-    [res.text, blocks, blocks.length, res.characters, true, 'CoreVisionKit textRecognition']
-  ));
+  const out = Wire.payload(
+    ['text', 'blocks', 'block_count', 'characters', 'truncated', 'on_device', 'source'],
+    [res.text, blocks, blocks.length, res.characters, res.truncated, true, 'CoreVisionKit textRecognition']
+  );
+  return jsonResult(out);
 }
 
 export async function runDocumentScan(
@@ -1649,15 +1947,20 @@ export async function runDocumentScan(
     return textResult('doc_type must be doc or sheet.', true);
   }
   const runOcr = args['run_ocr'] !== false;
-  const uris: string[] = Array.isArray(args['uris'])
+  const rawUris: string[] = Array.isArray(args['uris'])
     ? (args['uris'] as Object[]).filter((u: Object) => typeof u === 'string').map((u: Object) => (u as string).trim()).filter(Boolean)
     : [];
+  for (const u of rawUris) {
+    if (!isAllowedPhotoOrVisionUri(u, true)) {
+      return textResult('Each URI in uris must be a valid photo library or scanned image URI without path traversal.', true);
+    }
+  }
 
-  const scan = await NativeVisionTools.scanDocumentPages(maxPages, docTypeRaw, runOcr, uris);
+  const scan = await NativeVisionTools.scanDocumentPages(maxPages, docTypeRaw, runOcr, rawUris);
   if (scan.cancelled) {
     return jsonResult(Wire.payload(
-      ['cancelled', 'pages', 'page_count', 'combined_text', 'doc_type', 'on_device'],
-      [true, [], 0, '', scan.docType, true]
+      ['cancelled', 'pages', 'page_count', 'combined_text', 'truncated', 'doc_type', 'on_device'],
+      [true, [], 0, '', false, scan.docType, true]
     ));
   }
   const pages = scan.pages.map((p): Record<string, Object> => Wire.payload(
@@ -1665,7 +1968,7 @@ export async function runDocumentScan(
     [p.index, p.uri, p.text, p.blockCount]
   ));
   return jsonResult(Wire.payload(
-    ['cancelled', 'pages', 'page_count', 'combined_text', 'doc_type', 'on_device'],
-    [false, pages, pages.length, scan.combinedText, scan.docType, true]
+    ['cancelled', 'pages', 'page_count', 'combined_text', 'truncated', 'doc_type', 'on_device'],
+    [false, pages, pages.length, scan.combinedText, scan.truncated, scan.docType, true]
   ));
 }
