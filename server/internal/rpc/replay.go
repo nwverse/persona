@@ -40,10 +40,10 @@ type Unread struct {
 	started         [][]byte // lines begun but not finished, filtered and without their newline, in queue order
 }
 
-// UnreadEvent is one event the other side never read: its name and its params as written.
+// UnreadEvent is one event the other side never read: its name and its params, encoded as they were written.
 type UnreadEvent struct {
 	Event  string
-	Params json.RawMessage
+	Params Marshaled
 }
 
 // Unread takes what this side wrote that the other side may not have read; ok false when the connection was never
@@ -140,10 +140,10 @@ func unreadEvent(line []byte) (UnreadEvent, bool) {
 	if m.Event == "" || m.Method != "" || len(m.ID) > 0 || strings.HasPrefix(m.Event, "rpc.") {
 		return UnreadEvent{}, false
 	}
-	return UnreadEvent{Event: m.Event, Params: bytes.Clone(m.Params)}, true
+	return UnreadEvent{Event: m.Event, Params: Marshaled(bytes.Clone(m.Params))}, true
 }
 
 // NotifyUnread writes e again, as it was written on the old connection, on the lane its name takes here.
 func (p *Peer) NotifyUnread(ctx context.Context, e UnreadEvent) error {
-	return p.writeContext(ctx, message{Event: e.Event, Params: Marshaled(e.Params)}, p.lanes.eventRoute(e.Event))
+	return p.writeContext(ctx, message{Event: e.Event, Params: e.Params}, p.lanes.eventRoute(e.Event))
 }
