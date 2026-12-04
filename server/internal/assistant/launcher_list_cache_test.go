@@ -532,22 +532,16 @@ func (d *stubConnectedAtDevices) ConnectedAt(id string) time.Time {
 	return d.conn[id]
 }
 
-func (d *stubConnectedAtDevices) Canonical(id string) string { return id }
-
-// CallNode: no node answers here. A job a test sets off in the background (NodeConnected's to-do token sync) may still
-// ask one; without this, the nil Devices inside panics on its own goroutine and ends the whole test binary.
+// CallNode: no node answers; a background token sync (NodeConnected) still asks, and nil Devices panicked (#22915).
 func (d *stubConnectedAtDevices) CallNode(context.Context, string, string, json.RawMessage) (json.RawMessage, error) {
 	return nil, errors.New("stub devices: no node answers")
 }
-
-func (d *stubConnectedAtDevices) Has(string) bool { return false }
-
-func (d *stubConnectedAtDevices) List() []devices.Summary { return nil }
-
+func (d *stubConnectedAtDevices) Canonical(id string) string { return id }
+func (d *stubConnectedAtDevices) Has(string) bool            { return false }
+func (d *stubConnectedAtDevices) List() []devices.Summary    { return nil }
 func (d *stubConnectedAtDevices) Summary(string) (devices.Summary, bool) {
 	return devices.Summary{}, false
 }
-
 func (d *stubConnectedAtDevices) MachineResources(string) (*proto.Machine, *proto.MetricSample, *bool) {
 	return nil, nil, nil
 }
