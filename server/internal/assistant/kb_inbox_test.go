@@ -114,7 +114,7 @@ func kbConnectorItem(id, source, thread string, at time.Time) *InboxItem {
 func kbInboxIDs(list []assistantwire.KBChatInboxItem) []string {
 	out := []string{}
 	for _, x := range list {
-		out = append(out, x.ID)
+		out = append(out, string(x.ID))
 	}
 	return out
 }
@@ -153,10 +153,10 @@ func TestKBChatInboxJoin(t *testing.T) {
 	if got, want := kbInboxIDs(list), []string{open.ID, older.ID, survivor.ID, filed.ID}; !slices.Equal(got, want) {
 		t.Fatalf("listed %v, want %v", got, want)
 	}
-	if x := list[0]; x.Tier != TierAction || x.Status != StatusAction || x.Summary != "Asks for a review" || x.DoneAt != nil || !x.UpdatedAt.Equal(at) {
+	if x := list[0]; x.Tier != TierAction || x.Status != StatusAction || x.Summary != "Asks for a review" || !x.DoneAt.IsZero() || !x.UpdatedAt.Equal(at) {
 		t.Fatalf("the open item: %+v", x)
 	}
-	if x := list[3]; x.Tier != TierNoise || x.DoneAt == nil || !x.DoneAt.Equal(done) || x.Status != "" {
+	if x := list[3]; x.Tier != TierNoise || x.DoneAt.IsZero() || !x.DoneAt.Equal(done) || x.Status != "" {
 		t.Fatalf("the done item: %+v", x)
 	}
 
@@ -261,7 +261,7 @@ func TestKBChatInboxArchiveSourceAlias(t *testing.T) {
 		t.Fatalf("the item names %s", raw)
 	}
 	for _, x := range []*InboxItem{notDecoy, notElsewhere} {
-		if raw, ok := f.get("/api/v1/inbox/"+x.ID, "")["kb_chat"]; ok {
+		if raw, ok := f.get("/api/v1/inbox/"+string(x.ID), "")["kb_chat"]; ok {
 			t.Fatalf("%s names %s", x.ID, raw)
 		}
 	}
@@ -296,7 +296,7 @@ func TestKBChatInboxMessageRows(t *testing.T) {
 	list, _ := f.inbox(f.chat.ID, "")
 	got := map[string][]assistantwire.KBChatInboxLine{}
 	for _, x := range list {
-		got[x.ID] = x.Messages
+		got[string(x.ID)] = x.Messages
 	}
 	want := map[string][]assistantwire.KBChatInboxLine{
 		it.ID:    {f.line(t0, "Alice", "First of two"), f.line(t1, "Alice", "Second of two\nwith a second line")},
@@ -343,7 +343,7 @@ func TestKBChatInboxMergedRows(t *testing.T) {
 		{other, []assistantwire.KBChatInboxLine{f.line(t1, "Bob", "In the other chat")}},
 	} {
 		list, _ := f.inbox(c.chat.ID, "")
-		if len(list) != 1 || list[0].ID != survivor.ID || !slices.Equal(list[0].Messages, c.want) {
+		if len(list) != 1 || string(list[0].ID) != survivor.ID || !slices.Equal(list[0].Messages, c.want) {
 			t.Errorf("%s: %+v, want the survivor with rows %q", c.chat.ID, list, c.want)
 		}
 	}

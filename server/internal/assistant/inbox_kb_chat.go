@@ -55,7 +55,8 @@ func (s *Service) inboxOfKBChat(ctx context.Context, c *kb.Chat) []knowledge.Cha
 		}
 		x := byID[shown.ID]
 		if x == nil {
-			x = &assistantwire.KBChatInboxItem{ID: shown.ID, Title: shown.Title, Tier: shown.Tier, Status: shown.status(), Summary: shown.Summary,
+			x = &assistantwire.KBChatInboxItem{ID: assistantwire.KBChatInboxItemID(shown.ID), Title: shown.Title, Tier: shown.Tier,
+				Status: assistantwire.KBChatInboxStatus(shown.status()), Summary: shown.Summary,
 				Preview: clip(oneLine(shown.Preview), chainMessageText), UpdatedAt: shown.UpdatedAt,
 				DoneAt: doneAtOf(shown)}
 			byID[shown.ID] = x
@@ -68,30 +69,28 @@ func (s *Service) inboxOfKBChat(ctx context.Context, c *kb.Chat) []knowledge.Cha
 		return nil
 	}
 	slices.SortFunc(out, func(x, y *assistantwire.KBChatInboxItem) int {
-		if (x.DoneAt == nil) != (y.DoneAt == nil) {
-			if x.DoneAt == nil {
+		if x.DoneAt.IsZero() != y.DoneAt.IsZero() {
+			if x.DoneAt.IsZero() {
 				return -1
 			}
 			return 1
 		}
-		return inboxListOrder(x.UpdatedAt, x.ID, y.UpdatedAt, y.ID)
+		return inboxListOrder(x.UpdatedAt, string(x.ID), y.UpdatedAt, string(y.ID))
 	})
 	out = out[:min(len(out), knowledge.ChatInboxMost)]
 	list := make([]knowledge.ChatInboxItem, len(out))
 	for i, x := range out {
-		list[i] = knowledge.NewChatInboxItem(*x, said[x.ID])
+		list[i] = knowledge.NewChatInboxItem(*x, said[string(x.ID)])
 	}
 	return list
 }
 
-// doneAtOf is a copy of it's done time for a view of it (nil while it is open), so the view never shares the item's.
-// Under b.mu.
-func doneAtOf(it *InboxItem) *time.Time {
+// doneAtOf is it's done time for a view of it (zero while it is open). Under b.mu.
+func doneAtOf(it *InboxItem) time.Time {
 	if it.DoneAt == nil {
-		return nil
+		return time.Time{}
 	}
-	at := *it.DoneAt
-	return &at
+	return *it.DoneAt
 }
 
 // inboxSaidOf is what it received, by its chain's received entries. Under b.mu.
