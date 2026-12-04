@@ -43,6 +43,7 @@ import { ConversationPlanCard } from './ConversationPlanCard';
 import { onlyPlanUpdates, planPinned, planPosition } from '../core/ConversationPlan';
 import type { ConversationPlan } from '../core/ConversationPlan';
 import { ConversationWork } from './ConversationWork';
+import { NativeNlpEntities } from '../platform/NativeNlpEntities';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { SessionRevision, SessionRevisionOutcome } from '../models/SessionRevision';
 import type { SessionRevisionRestore } from '../core/SessionRevision';
@@ -3259,7 +3260,14 @@ export struct Conversation {
     });
   }
   private async createTodoFromSelection(selectedText: string): Promise<void> {
-    const created = await this.model.createTodoFromText(selectedText, this.model.selected.title || tr('persona'));
+    const prefill = await NativeNlpEntities.extractTodoPrefill(selectedText);
+    const created = await this.model.createTodoFromText(
+      selectedText,
+      this.model.selected.title || tr('persona'),
+      prefill.dueDate,
+      prefill.dueAt,
+      prefill.location
+    );
     if (created) {
       Haptics.success();
       toastCenter.success(tr('todo_created_toast'));

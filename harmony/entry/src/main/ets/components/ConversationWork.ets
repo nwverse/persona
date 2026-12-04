@@ -3,7 +3,10 @@ import type { ToolInspectionStep, ToolTurnProjection, WorkInspectionStep } from 
 import { activityHeading, activityKind, ActivityKind, workToolName, recordedAction, ActivityHeading, toolMotion, accessibleToolState, workRowExcerpt, hasWorkDetails, InspectedTool, workStatusFailed, workToolStatus, workTarget, workKind, WorkKind, workMetrics } from '../core/WorkPresentation';
 import { agentEventDisplay, eventClock, recordedDuration } from '../core/AgentEvents';
 import { MarkdownText } from './MarkdownText';
+import { MapsRouteCard } from './MapsRouteCard';
 import { ToolDetailSheet } from './ToolDetailSheet';
+import type { MapsRouteCardModel } from '../core/MapsRoutePresenter';
+import { parseMapsToolResult } from '../core/MapsRoutePresenter';
 import { RunningToolTitle } from './RunningToolTitle';
 import { AgentEventLine } from './AgentEventLine';
 import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
@@ -186,6 +189,16 @@ export struct ConversationWork {
   }
 
   @Computed get group(): ActivityHeading { return activityHeading(this.work, tr); }
+  @Computed get mapsCards(): MapsRouteCardModel[] {
+    const cards: MapsRouteCardModel[] = [];
+    for (const step of this.work.inspectionSteps) {
+      if (step.kind !== 'tool' || step.running || step.failed || !step.result) continue;
+      const toolName = workToolName(step.use);
+      const parsed = parseMapsToolResult(step.id, toolName, step.result.text || '', step.failed);
+      if (parsed) cards.push(parsed);
+    }
+    return cards;
+  }
   private inspectTool(step: ToolInspectionStep): void {
     if (!this.active || !this.expanded) return;
     this.detailOwner = JSON.stringify([this.ownerTarget, this.work.workKey]);
@@ -297,6 +310,15 @@ export struct ConversationWork {
           .onClick(() => this.hold(() => { this.userToggled = true; this.onToggle(); })).id('chat.work.' + this.work.workKey)
       } else if (!this.continuation) {
         this.header()
+      }
+      if (!this.continuation && this.mapsCards.length > 0) {
+        ForEach(
+          this.mapsCards,
+          (card: MapsRouteCardModel) => {
+            MapsRouteCard({ card: card })
+          },
+          (card: MapsRouteCardModel) => [card.callId, card.kind, String(card.places.length), String(card.line.length)].join('|')
+        )
       }
       if (this.continuation) {
         Column() { this.detailRows() }.width('100%').padding({ left:7, bottom:this.joinsNext ? 0 : 5 })

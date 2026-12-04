@@ -15,16 +15,64 @@ import { messageDisplay } from './Compatibility';
 import { HubTransport, HttpFailure } from '../platform/HubTransport';
 import { VoiceAudioBridge } from '../platform/device/VoiceAudioBridge';
 import { tr } from '../design/Strings';
-import { nativeAlarmRows, nativeAlarmPlan, phoneAlarmGranted, PhoneAlarm } from '../platform/NativePhoneAlarms';
+import {
+  nativeAlarmRows,
+  nativeAlarmPlan,
+  pauseNativeAlarm,
+  resumeNativeAlarm,
+  phoneAlarmGranted,
+  PhoneAlarm
+} from '../platform/NativePhoneAlarms';
 import type { NativePhoneWritePlan } from '../platform/NativePhoneWrites';
 import { prepareContactWrite, prepareCalendarWrite, searchNativePlaces, hasNativeRecurrence } from '../platform/NativePhoneWrites';
+import type { HealthSnapshotBacking } from '../platform/NativeHealthSync';
+import { nativeHealthSync } from '../platform/NativeHealthSync';
+import type { PhoneToolSpec } from '../core/PhoneToolsCatalog';
+import {
+  buildDeviceDiagnostics,
+  buildPhoneToolsCatalog,
+  PERM_CALENDAR_READ,
+  PERM_CALENDAR_WRITE,
+  PERM_CONTACTS_READ,
+  PERM_CONTACTS_WRITE,
+  PERM_LOCATION,
+  PERM_PASTEBOARD_READ,
+  PERM_PHOTOS_READ
+} from '../core/PhoneToolsCatalog';
+import {
+  isDeviceScreenLocked,
+  prepareCallStartPlan,
+  prepareHealthWritePlan,
+  prepareMessagesComposePlan,
+  runDocumentScan,
+  runHealthRequestAccess,
+  runHealthSamples,
+  runHealthSources,
+  runHealthSummary,
+  runHealthTypes,
+  runHealthWatch,
+  runMapsNavigate,
+  runMapsRoute,
+  runMapsSearchNearby,
+  runMediaControl,
+  runMediaOpen,
+  runMediaPlay,
+  runMusicSnapshot,
+  runPhoneNotify,
+  runPhotoGet,
+  runPhotosRecent,
+  runVisionOcr,
+  runWorkoutDetail,
+  runWorkoutsRecent
+} from '../platform/NativePhoneToolsExtended';
 
-const CONTACTS: string = 'ohos.permission.READ_CONTACTS';
-const CONTACTS_WRITE: string = 'ohos.permission.WRITE_CONTACTS';
-const CALENDAR_READ: string = 'ohos.permission.READ_CALENDAR';
-const CALENDAR_WRITE: string = 'ohos.permission.WRITE_CALENDAR';
-const LOCATION: string = 'ohos.permission.APPROXIMATELY_LOCATION';
-const PASTEBOARD_READ: string = 'ohos.permission.READ_PASTEBOARD';
+const CONTACTS: string = PERM_CONTACTS_READ;
+const CONTACTS_WRITE: string = PERM_CONTACTS_WRITE;
+const CALENDAR_READ: string = PERM_CALENDAR_READ;
+const CALENDAR_WRITE: string = PERM_CALENDAR_WRITE;
+const LOCATION: string = PERM_LOCATION;
+const PASTEBOARD_READ: string = PERM_PASTEBOARD_READ;
+const PHOTOS_READ: string = PERM_PHOTOS_READ;
 const MICROPHONE: string = 'ohos.permission.MICROPHONE';
 const TOOL_TIMEOUT_MS: number = 90000;
 const COMPLETED_LIMIT: number = 128;
@@ -70,14 +118,19 @@ class DeviceToolDefinition {
   description: string = '';
   source: string = '';
   permissions: string[] = [];
+  syscaps: string[] = [];
   foregroundOnly: boolean = false;
   write: boolean = false;
   inputSchema: Record<string, Object> = {};
-  constructor(name: string, description: string, source: string, inputSchema: Record<string, Object>,
-    permissions: string[] = [], foregroundOnly: boolean = false, write: boolean = false) {
-    this.name = name; this.description = description; this.source = source;
-    this.inputSchema = inputSchema; this.permissions = permissions;
-    this.foregroundOnly = foregroundOnly; this.write = write;
+  constructor(spec: PhoneToolSpec) {
+    this.name = spec.name;
+    this.description = spec.description;
+    this.source = spec.source;
+    this.inputSchema = spec.inputSchema;
+    this.permissions = spec.permissions;
+    this.syscaps = spec.syscaps;
+    this.foregroundOnly = spec.foregroundOnly;
+    this.write = spec.write;
   }
   wire(): Record<string, Object> {
     return Wire.payload(['name', 'description', 'input_schema'], [this.name, this.description, this.inputSchema]);
@@ -136,48 +189,12 @@ export class DeviceVoiceRun {
   }
 }
 
-function stringProperty(description: string): Record<string, Object> {
-  return Wire.payload(['type', 'description'], ['string', description]);
-}
-
-function labeledProperty(): Record<string, Object> {
-  return Wire.payload(['type', 'maxItems', 'items'], ['array', 20,
-    objectSchema(Wire.payload(['value', 'label'], [stringProperty('Phone number or email address.'), stringProperty('Optional mobile, home, work, main or other label.')]), ['value'])]);
-}
-function contactProperties(update: boolean): Record<string, Object> {
-  const properties = Wire.payload(['given_name', 'family_name', 'company', 'job_title', 'phones', 'emails'], [
-    stringProperty('First name.'), stringProperty('Family name.'), stringProperty('Company.'), stringProperty('Job title.'), labeledProperty(), labeledProperty()]);
-  if (update) { properties['id'] = stringProperty('Contact id returned by phone_contacts_search.'); properties['replace'] = booleanProperty('Explicitly overwrite populated fields and replace provided phone/email lists. Default false.'); }
-  return properties;
-}
-function calendarChangeProperties(remove: boolean): Record<string, Object> {
-  const properties = Wire.payload(['id', 'occurrence_start', 'span'], [stringProperty('Event id returned by phone_calendar_events.'),
-    stringProperty('Occurrence changes require platform support; unsupported recurring events are refused without changing the series.'),
-    stringProperty('this or future. Recurring-series operations are unavailable on this native API.')]);
-  if (!remove) {
-    for (const key of ['title', 'start', 'end', 'location', 'notes']) properties[key] = stringProperty('New ' + key + (key === 'start' || key === 'end' ? ', ISO 8601 with timezone.' : '.'));
-    properties['all_day'] = booleanProperty('Whether the event is all-day.');
+function safeCanIUse(syscap: string): boolean {
+  try {
+    return canIUse(syscap);
+  } catch (_) {
+    return false;
   }
-  return properties;
-}
-
-function integerProperty(description: string, min: number, max: number): Record<string, Object> {
-  return Wire.payload(['type', 'description', 'minimum', 'maximum'], ['integer', description, min, max]);
-}
-
-function booleanProperty(description: string): Record<string, Object> {
-  return Wire.payload(['type', 'description'], ['boolean', description]);
-}
-
-function objectSchema(properties: Record<string, Object> = {}, required: string[] = []): Record<string, Object> {
-  const schema = Wire.payload(['type', 'additionalProperties'], ['object', false]);
-  if (Object.keys(properties).length > 0) schema['properties'] = properties;
-  if (required.length > 0) schema['required'] = required;
-  return schema;
-}
-
-function textSchema(description: string, required: string[]): Record<string, Object> {
-  return objectSchema(Wire.payload(['text'], [stringProperty(description)]), required);
 }
 
 function integerValue(args: Record<string, Object>, key: string, fallback: number, min: number, max: number): number {
@@ -276,9 +293,20 @@ export class DeviceFeatures {
   private voiceStarting: boolean = false;
   private voiceStartVisit: number = 0;
   private voiceCallProtocol: number = 0;
-  private alarmAccess:boolean=false;
+  private alarmAccess: boolean = false;
   private registeredTransport: HubTransport | undefined;
   private registeredDeviceId: string = '';
+  private healthStoreBacking: HealthSnapshotBacking | undefined;
+  private lockedOverride: boolean | undefined;
+  private readonly launchedAtIso: string = new Date().toISOString();
+
+  setHealthSnapshotStore(backing: HealthSnapshotBacking | undefined): void {
+    this.healthStoreBacking = backing;
+  }
+
+  setDeviceLockedForTest(locked: boolean | undefined): void {
+    this.lockedOverride = locked;
+  }
 
   boundTo(model: ClientModel): boolean { return this.model === model; }
   private unregisterPhone(): void {
@@ -286,56 +314,9 @@ export class DeviceFeatures {
     this.registeredTransport = undefined; this.registeredDeviceId = ''; this.registrationKey = '';
   }
 
-  private readonly catalog: DeviceToolDefinition[] = [
-    new DeviceToolDefinition('phone_alarms_list','List alarms and countdown timers set by Persona on this phone.','phone_native_alarms',objectSchema(),[],true),
-    new DeviceToolDefinition('phone_alarm_create','Set a Persona alarm for HH:mm, optional repeated weekdays, or one ISO date and time with a timezone. Requires approval on the phone. The device notification policy controls its ring.',
-      'phone_native_alarms',objectSchema(Wire.payload(['time','repeat','label'],[stringProperty('HH:mm or ISO 8601 time with timezone.'),
-        Wire.payload(['type','items','maxItems'],['array',Wire.payload(['type','enum'],['string',['mon','tue','wed','thu','fri','sat','sun']]),7]),
-        stringProperty('Label shown on this phone.')]),['time']),[],true,true),
-    new DeviceToolDefinition('phone_timer_start','Start a Persona countdown after approval on this phone. The device notification policy controls its ring. Returns its ID and scheduled end time.',
-      'phone_native_alarms',objectSchema(Wire.payload(['seconds','label'],[integerProperty('Timer length in seconds.',1,86400),stringProperty('Timer label.')]),['seconds']),[],true,true),
-    new DeviceToolDefinition('phone_alarm_cancel','Cancel a previously listed Persona alarm or timer with approval on this phone.',
-      'phone_native_alarms',objectSchema(Wire.payload(['id'],[stringProperty('ID returned by phone_alarms_list.')]),['id']),[],true,true),
-    new DeviceToolDefinition('phone_contacts_search',
-      "Search the phone's contacts by name, company, job title, email or phone number. Returns up to `limit` people with their name, company, job title, phone numbers (with labels such as mobile/work), email addresses and birthday (yyyy-MM-dd). Use this to look up a colleague's number before calling or drafting a message.",
-      'contacts', objectSchema(Wire.payload(['query', 'limit'], [
-        stringProperty('Text to match against name, company, job title, email or phone number. Matching is case-insensitive and looks for the text anywhere in the field; a phone number matches with or without spaces and dashes. Pass an empty string to get the first contacts in the address book\'s own order.'),
-        integerProperty('Maximum number of contacts to return, default 10, max 50.', 1, 50)
-      ]), ['query']), [CONTACTS]),
-    new DeviceToolDefinition('phone_contacts_create', 'Create a contact with at least a name or company. The phone shows the proposed card and requires approval.', 'contacts', objectSchema(contactProperties(false)), [CONTACTS, CONTACTS_WRITE], true, true),
-    new DeviceToolDefinition('phone_contacts_update', 'Update a contact by its returned id. Append phone/email values by default; populated fields require explicit replace=true. The phone confirms the exact before and after.', 'contacts', objectSchema(contactProperties(true), ['id']), [CONTACTS, CONTACTS_WRITE], true, true),
-    new DeviceToolDefinition('phone_calendar_update_event', 'Update an accessible non-recurring event with phone approval. A new start keeps its duration when end is absent. Unsupported occurrence/series changes are refused.', 'calendar', objectSchema(calendarChangeProperties(false), ['id']), [CALENDAR_READ, CALENDAR_WRITE], true, true),
-    new DeviceToolDefinition('phone_calendar_delete_event', 'Delete an accessible non-recurring event after phone approval. Unsupported occurrence/series operations never delete the whole series.', 'calendar', objectSchema(calendarChangeProperties(true), ['id']), [CALENDAR_READ, CALENDAR_WRITE], true, true),
-    new DeviceToolDefinition('phone_location_search', 'Find places by name or address, returning candidate names, addresses and coordinates. Does not request or disclose the current phone location.', 'location', objectSchema(Wire.payload(['query', 'limit'], [stringProperty('Place name or address.'), integerProperty('Maximum candidates; default 5, maximum 10.', 1, 10)]), ['query'])),
-    new DeviceToolDefinition('phone_calendar_events',
-      'List calendar events in a time window. Defaults to the next 7 days starting at 00:00 today. Times are ISO 8601 with a timezone offset (e.g. 2026-10-24T14:00:00+08:00). Returns each event\'s id, title, start, end, all-day flag, calendar name, location, the first 300 characters of notes and the attendees. Use it to check whether the user is free.',
-      'calendar', objectSchema(Wire.payload(['start', 'end', 'query', 'limit'], [
-        stringProperty('Window start, ISO 8601 (e.g. 2026-10-24T00:00:00+08:00). Default: 00:00 today.'),
-        stringProperty('Window end, ISO 8601. Default: 7 days after start.'),
-        stringProperty('Only return events whose title, location or notes contain this text.'),
-        integerProperty('Maximum number of events to return, default 50, max 200.', 1, 200)
-      ])), [CALENDAR_READ]),
-    new DeviceToolDefinition('phone_calendar_create_event',
-      'Create a calendar event. `start` and `end` are ISO 8601 with a timezone (e.g. 2026-10-24T14:00:00+08:00). For an all-day event pass all_day=true and dates at 00:00. The user must approve the event on the phone before it is saved. Returns the new event\'s identifier.',
-      'calendar', objectSchema(Wire.payload(['title', 'start', 'end', 'location', 'notes', 'all_day', 'calendar'], [
-        stringProperty('Event title.'), stringProperty('Start time, ISO 8601 with a timezone.'),
-        stringProperty('End time, ISO 8601 with a timezone. Must be after start.'), stringProperty('Optional location.'),
-        stringProperty('Optional notes.'), booleanProperty('Mark the event as all-day. Default false.'),
-        stringProperty('Calendar name (title) to put the event in. Default: the default calendar for new events.')
-      ]), ['title', 'start', 'end']), [CALENDAR_READ, CALENDAR_WRITE], false, true),
-    new DeviceToolDefinition('phone_location_current',
-      "Get the phone's current location. Returns latitude, longitude, horizontal accuracy in meters, altitude, the reverse-geocoded address (country, province, city, district, street, formatted address), the device timezone and the timestamp of the fix (ISO 8601). Waits at most 15 seconds for a fix. Only call this when the user asks something that needs their location.",
-      'location', objectSchema(), [LOCATION], true),
-    new DeviceToolDefinition('phone_device_info',
-      "Describe the HarmonyOS phone: model identifier and name, HarmonyOS version, battery percentage and charging state, free and total storage in bytes, current network type (wifi/cellular/wired/offline), timezone and locale, and the Persona app's version and build number. Cheap and safe to call when you need context about the device.",
-      'device', objectSchema()),
-    new DeviceToolDefinition('phone_clipboard_get',
-      'Read the phone\'s clipboard as text. The system may ask the user to allow clipboard access. Returns "text" and its character count, or text: null when the clipboard is empty or holds something that is not text.',
-      'clipboard', objectSchema(), [PASTEBOARD_READ], true),
-    new DeviceToolDefinition('phone_clipboard_set',
-      'Replace the phone\'s clipboard with the given text, for example a link or a draft the user asked for. Overwrites whatever was there.',
-      'clipboard', textSchema('Text to place on the clipboard.', ['text']), [], true, true)
-  ];
+  private readonly catalog: DeviceToolDefinition[] = buildPhoneToolsCatalog().map(
+    (spec: PhoneToolSpec): DeviceToolDefinition => new DeviceToolDefinition(spec)
+  );
 
   bind(model: ClientModel, context: common.UIAbilityContext, confirm: ConfirmAction): void {
     const previousModel = this.model;
@@ -344,6 +325,9 @@ export class DeviceFeatures {
       previousModel.setDeviceEvents(undefined); this.unregisterPhone(); this.cancelAll('scope_changed');
     }
     this.model = model; this.abilityContext = context; this.confirmAction = confirm; this.foregrounded = true;
+    if (!this.healthStoreBacking && typeof model.healthSnapshotBacking === 'function') {
+      this.healthStoreBacking = model.healthSnapshotBacking();
+    }
     model.setDeviceEvents((payload: string): void => this.receive(payload, model));
     this.scopeKey = model.scope(); this.targetKey = model.target();
     if (previousModel && previousModel !== model) this.stopVoice('voice_ready', true).catch(() => undefined);
@@ -392,7 +376,8 @@ export class DeviceFeatures {
 
   async requestAccess(id: string): Promise<void> {
     const permission = id === 'contacts' ? CONTACTS : id === 'contacts_write' ? CONTACTS_WRITE : id === 'calendar_read' ? CALENDAR_READ :
-      id === 'calendar_write' ? CALENDAR_WRITE : id === 'location' ? LOCATION : id === 'clipboard_read' ? PASTEBOARD_READ : '';
+      id === 'calendar_write' ? CALENDAR_WRITE : id === 'location' ? LOCATION : id === 'clipboard_read' ? PASTEBOARD_READ :
+      id === 'photos' ? PHOTOS_READ : '';
     const context = this.abilityContext;
     if (!permission || !context) return;
     const status = this.permissionStatus(permission);
@@ -407,6 +392,7 @@ export class DeviceFeatures {
 
   async foreground(): Promise<void> {
     this.foregrounded = true; this.refreshPermissions(); await this.sync(); await this.refreshVoice();
+    nativeHealthSync.refreshLockedSnapshotIfStale(this.abilityContext, this.healthStoreBacking).catch(() => {});
   }
 
   async background(): Promise<void> {
@@ -838,8 +824,10 @@ export class DeviceFeatures {
 
   private usable(tool: DeviceToolDefinition): boolean {
     if (tool.foregroundOnly && !this.foregrounded) return false;
-    if (tool.source==='phone_native_alarms' && !this.alarmAccess) return false;
-    if (tool.name === 'phone_location_search' && !canIUse('SystemCapability.Location.Location.Geocoder')) return false;
+    if ((tool.source === 'phone_native_alarms' || tool.source === 'notifications') && !this.alarmAccess) return false;
+    for (const cap of tool.syscaps) {
+      if (!safeCanIUse(cap)) return false;
+    }
     for (const permission of tool.permissions) {
       if (this.permissionStatus(permission) !== 'granted') return false;
     }
@@ -967,7 +955,9 @@ export class DeviceFeatures {
       if (this.sameOwner(this.callOwners.get(key), owner)) this.sendResult(callId, await existing, owner);
       return;
     }
-    if (!this.foregrounded) {
+    const toolDef = this.catalog.find((item: DeviceToolDefinition) => item.name === name);
+    const allowBackgroundRead = !!toolDef && !toolDef.foregroundOnly && !toolDef.write;
+    if (!this.foregrounded && !allowBackgroundRead) {
       this.sendResult(callId, resultText('Persona entered the background before the phone action started. Nothing was run.', true), owner);
       return;
     }
@@ -981,7 +971,7 @@ export class DeviceFeatures {
     if (this.callPending.get(key) === promise) this.callPending.delete(key);
     this.callState.delete(key);
     this.remember(key, owner, result);
-    if (this.foregrounded) this.sendResult(callId, result, owner);
+    if (this.foregrounded || allowBackgroundRead) this.sendResult(callId, result, owner);
   }
 
   private async runWithDeadline(key: string, call: RunningCall, name: string, args: Record<string, Object>): Promise<DeviceResult> {
@@ -1000,11 +990,19 @@ export class DeviceFeatures {
     return result;
   }
 
+  private async resolveDeviceLocked(): Promise<boolean> {
+    if (this.lockedOverride !== undefined) return this.lockedOverride;
+    return await isDeviceScreenLocked();
+  }
+
   private async runTool(call: RunningCall, name: string, args: Record<string, Object>): Promise<DeviceResult> {
     const tool = this.catalog.find((item: DeviceToolDefinition) => item.name === name);
     if (!tool) return resultText('Unknown phone tool: ' + name + '.', true);
-    if (tool.source==='phone_native_alarms' && (!this.alarmAccess || !await phoneAlarmGranted())) return resultText('Alarm access is unavailable. Review Alarms and Timers on the phone.',true);
-    if (tool.foregroundOnly && !this.foregrounded) return resultText('This phone action is only available while Persona is on screen.', true);
+    if (tool.source === 'phone_native_alarms' && (!this.alarmAccess || !await phoneAlarmGranted())) return resultText('Alarm access is unavailable. Review Alarms and Timers on the phone.', true);
+    for (const cap of tool.syscaps) {
+      if (!safeCanIUse(cap)) return resultText('Capability is unavailable on this HarmonyOS device: ' + cap + '.', true);
+    }
+    if (tool.foregroundOnly && !this.foregrounded && name !== 'phone_health_request_access') return resultText('This phone action is only available while Persona is on screen.', true);
     for (const permission of tool.permissions) {
       if (this.permissionStatus(permission) === 'not_determined') {
         await this.requestNativePermission(permission);
@@ -1019,8 +1017,11 @@ export class DeviceFeatures {
       const context = this.abilityContext;
       if (!context) return resultText('The phone window is unavailable.', true);
       if (name === 'phone_contacts_create' || name === 'phone_contacts_update') plan = await prepareContactWrite(context, args, name === 'phone_contacts_update');
-      else if (tool.source==='phone_native_alarms') plan=await nativeAlarmPlan(context,name,args);
+      else if (tool.source === 'phone_native_alarms') plan = await nativeAlarmPlan(context, name, args);
       else if (name === 'phone_calendar_update_event' || name === 'phone_calendar_delete_event') plan = await prepareCalendarWrite(context, args, name === 'phone_calendar_delete_event');
+      else if (name === 'phone_health_write_sample') plan = await prepareHealthWritePlan(context, args);
+      else if (name === 'phone_call_start') plan = await prepareCallStartPlan(context, args);
+      else if (name === 'phone_messages_compose') plan = await prepareMessagesComposePlan(context, args);
       if (call.cancelled || call.expired || !this.owns(call.owner)) return resultText('The phone action ended before confirmation.', true);
       if (!this.foregrounded || !this.confirmAction) return resultText('The phone cannot show a native confirmation right now. Nothing was changed.', true);
       const summary = plan ? [tr('phone_before'), JSON.stringify(plan.before, null, 2), tr('phone_after'), JSON.stringify(plan.after, null, 2)].join('\n') : '';
@@ -1028,20 +1029,48 @@ export class DeviceFeatures {
       if (!approved) return resultText(call.expired ? 'No approval arrived within 90 seconds. Nothing was changed.' : 'The user declined on the phone.', true);
     }
     if (call.cancelled || call.expired || !this.owns(call.owner)) return resultText('The phone action ended before it started.', true);
-    if (plan) return jsonResult(await plan.execute((): boolean => !call.cancelled && !call.expired && this.foregrounded && this.owns(call.owner) && this.usable(tool)));
+    const admit = (): boolean => !call.cancelled && !call.expired && this.foregrounded && this.owns(call.owner) && this.usable(tool);
+    if (plan) return jsonResult(await plan.execute(admit));
     switch (name) {
       case 'phone_alarms_list': {
-        const alarms=await nativeAlarmRows();
-        return jsonResult(Wire.payload(['count','alarms'],[alarms.length,alarms.map((alarm:PhoneAlarm)=>alarm.wire())]));
+        const alarms = await nativeAlarmRows(this.abilityContext);
+        return jsonResult(Wire.payload(['count', 'alarms'], [alarms.length, alarms.map((alarm: PhoneAlarm) => alarm.wire())]));
+      }
+      case 'phone_alarm_pause':
+        return jsonResult(await pauseNativeAlarm(this.abilityContext, args, admit));
+      case 'phone_alarm_resume': {
+        const context = this.abilityContext;
+        if (!context) return resultText('The phone window is unavailable.', true);
+        return jsonResult(await resumeNativeAlarm(context, args, admit));
       }
       case 'phone_location_search': return jsonResult(await searchNativePlaces(args));
       case 'phone_contacts_search': return await this.searchContacts(args);
       case 'phone_calendar_events': return await this.calendarEvents(args);
-      case 'phone_calendar_create_event': return await this.createCalendarEvent(args, (): boolean => !call.cancelled && !call.expired && this.foregrounded && this.owns(call.owner) && this.usable(tool));
+      case 'phone_calendar_create_event': return await this.createCalendarEvent(args, admit);
       case 'phone_location_current': return await this.currentLocation();
       case 'phone_device_info': return await this.deviceInfo();
       case 'phone_clipboard_get': return await this.readClipboard();
       case 'phone_clipboard_set': return await this.writeClipboard(args);
+      case 'phone_health_summary': return await runHealthSummary(this.abilityContext, this.healthStoreBacking, args, await this.resolveDeviceLocked());
+      case 'phone_health_types': return await runHealthTypes(this.abilityContext, args);
+      case 'phone_health_samples': return await runHealthSamples(this.abilityContext, this.healthStoreBacking, args, await this.resolveDeviceLocked());
+      case 'phone_health_sources': return await runHealthSources(this.abilityContext, this.healthStoreBacking, args, await this.resolveDeviceLocked());
+      case 'phone_health_request_access': return await runHealthRequestAccess(this.abilityContext, args, this.foregrounded);
+      case 'phone_health_watch': return await runHealthWatch(this.abilityContext, this.healthStoreBacking, args);
+      case 'phone_workouts_recent': return await runWorkoutsRecent(this.abilityContext, args);
+      case 'phone_workout_detail': return await runWorkoutDetail(this.abilityContext, args);
+      case 'phone_photos_recent': return await runPhotosRecent(this.abilityContext, args);
+      case 'phone_photo_get': return await runPhotoGet(this.abilityContext, args);
+      case 'phone_maps_search_nearby': return await runMapsSearchNearby(this.abilityContext, args);
+      case 'phone_maps_navigate': return await runMapsNavigate(this.abilityContext, args, this.foregrounded);
+      case 'phone_maps_route': return await runMapsRoute(this.abilityContext, args);
+      case 'phone_notify': return await runPhoneNotify(this.abilityContext, args);
+      case 'phone_media_play': return await runMediaPlay(this.abilityContext, args, this.foregrounded);
+      case 'phone_media_control': return await runMediaControl(args);
+      case 'phone_media_open': return await runMediaOpen(this.abilityContext, args, this.foregrounded);
+      case 'phone_music_snapshot': return await runMusicSnapshot(args);
+      case 'phone_vision_ocr': return await runVisionOcr(args);
+      case 'phone_document_scan': return await runDocumentScan(args, this.foregrounded);
       default: return resultText('Unknown phone tool: ' + name + '.', true);
     }
   }
@@ -1227,14 +1256,29 @@ export class DeviceFeatures {
     const charging = batteryInfo.chargingStatus === batteryInfo.BatteryChargeState.ENABLE ? 'charging' :
       batteryInfo.chargingStatus === batteryInfo.BatteryChargeState.FULL ? 'full' :
       batteryInfo.chargingStatus === batteryInfo.BatteryChargeState.DISABLE ? 'unplugged' : 'unknown';
-    return jsonResult(Wire.payload(['model', 'model_name', 'os_version', 'battery_percent', 'battery_state',
+    const profileUrl = this.model?.profile?.baseUrl || '';
+    const appInfo = bundle.appInfo;
+    const isDebug = appInfo ? !!appInfo.debug : false;
+    const diagnostics = buildDeviceDiagnostics({
+      bundleId: bundle.name || 'com.example.persona.harmony',
+      configuration: isDebug ? 'debug' : 'release',
+      hubUrl: profileUrl,
+      hubVersion: '',
+      hubConnection: this.model?.connected ? 'connected' : 'offline',
+      launchedAtIso: this.launchedAtIso,
+      toolCount: this.toolCount,
+      platformVersion: String(deviceInfo.sdkApiVersion || '')
+    });
+    const payload = Wire.payload(['model', 'model_name', 'system', 'os_version', 'battery_percent', 'battery_state',
       'storage_free_bytes', 'storage_total_bytes', 'network', 'timezone', 'utc_offset_seconds', 'locale',
-      'app_version', 'app_build'], [
+      'app_version', 'app_build', 'app_channel', 'build', 'runtime'], [
       deviceInfo.productModel || deviceInfo.softwareModel || '', deviceInfo.productModelAlias || deviceInfo.productModel || '',
-      deviceInfo.osFullName, batteryInfo.batterySOC, charging, storageFree || 0, storageTotal || 0,
+      deviceInfo.osFullName || 'HarmonyOS', deviceInfo.osFullName, batteryInfo.batterySOC, charging, storageFree || 0, storageTotal || 0,
       network, systemDateTime.getTimezoneSync(), -new Date().getTimezoneOffset() * 60, i18n.getSystemLocale(),
-      bundle.versionName || '', String(bundle.versionCode)
-    ]));
+      bundle.versionName || '', String(bundle.versionCode), isDebug ? 'debug' : 'release',
+      diagnostics.build, diagnostics.runtime
+    ]);
+    return jsonResult(payload);
   }
 
   private async readClipboard(): Promise<DeviceResult> {

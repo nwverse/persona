@@ -134,6 +134,11 @@ import { OwnerApprovalSheet } from '../components/OwnerApprovalSheet';
 import { StorageUsageSheet } from '../components/StorageUsageSheet';
 import { nativeLiveView } from '../platform/NativeLiveView';
 import { FloatingToastOverlay } from '../components/FloatingToastOverlay';
+import { ClipboardOfferBanner } from '../components/ClipboardOfferBanner';
+import { clipboardOfferWatcher, NativeClipboardOfferWatcher } from '../platform/NativeClipboardOffer';
+import { DocumentScanner, DocumentScannerConfig, DocType, SaveOption } from '@kit.VisionKit';
+import type { DocumentScanRequest, InteractiveDocumentScannerHandler } from '../platform/NativeVisionTools';
+import { documentScanBridge, NativeVisionTools } from '../platform/NativeVisionTools';
 import { ConversationTopicsHeaderBadge, ConversationTopicsSection } from '../components/ConversationTopicsSection';
 import { conversationTopicsStore } from '../models/ConversationTopicsStore';
 import { toastCenter } from '../models/ToastCenter';
@@ -278,6 +283,12 @@ struct Index {
   @Local pairAccessID: string = '';
   @Local pairAccessSecret: string = '';
   @Local pairSsh: PairingSsh = new PairingSsh();
+  @Local private clipboardOffer: NativeClipboardOfferWatcher = clipboardOfferWatcher;
+  @Local private docScanSheetOpen: boolean = false;
+  @Local private docScanMaxPages: number = 5;
+  @Local private docScanType: 'doc' | 'sheet' = 'doc';
+  private docScanResolve: ((uris: string[]) => void) | undefined = undefined;
+  private docScanHandler: InteractiveDocumentScannerHandler | undefined = undefined;
   @Local editingPairSsh: boolean = false;
   private pairingRevision: number = 0;
   @Local scanning: boolean = false;
@@ -2188,13 +2199,72 @@ struct Index {
       });
   }
   private restoreDeviceOwner(owner: ClientModel): void { if (deviceFeatures.boundTo(owner)) this.bindDeviceOwner(this.model); }
+  private finishDocScan(uris: string[]): void {
+    const done = this.docScanResolve;
+    this.docScanResolve = undefined;
+    this.docScanSheetOpen = false;
+    if (done) done(uris);
+  }
+  private buildDocScannerConfig(): DocumentScannerConfig {
+    const cfg = new DocumentScannerConfig();
+    cfg.supportType = this.docScanType === 'sheet' ? [DocType.SHEET, DocType.DOC] : [DocType.DOC];
+    cfg.maxShotCount = Math.max(1, Math.min(20, this.docScanMaxPages));
+    cfg.saveOptions = [SaveOption.JPG];
+    cfg.isGallerySupported = true;
+    return cfg;
+  }
+  @Builder docScannerSheet() {
+    Column() {
+      if (NativeVisionTools.isDocScanSupported()) {
+        DocumentScanner({
+          scannerConfig: this.buildDocScannerConfig(),
+          onResult: (code: number, _saveType: SaveOption, uris: string[]) => {
+            this.finishDocScan(code === 200 && Array.isArray(uris) ? uris : []);
+          }
+        })
+          .width('100%')
+          .height('100%')
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(Colors.canvas)
+  }
+  private async handleClipboardOfferSend(): Promise<void> {
+    const machineName = this.clipboardOffer.activeOffer?.machineName || '';
+    const sent = await this.clipboardOffer.sendOfferToMachine(this.model);
+    if (sent) {
+      toastCenter.success(tr('clipboard_offer_sent_toast').replace('{machine}', machineName));
+    } else {
+      toastCenter.error(tr('clipboard_offer_send_failed'));
+    }
+  }
+  private async handleClipboardOfferInsert(): Promise<void> {
+    const text = await this.clipboardOffer.insertOfferIntoChat();
+    if (text) {
+      this.detailModel.insertDraftText(text);
+      toastCenter.success(tr('clipboard_offer_inserted_toast'));
+    }
+  }
   aboutToAppear(): void {
     this.syncConversationRows(); this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE); this.updateBreakpoint(); this.consumePairingLink(); this.restoreScope(); this.consumeNotification();
     this.bindDeviceOwner(this.model);
     this.applications.bind(this.model); this.applications.refresh();
     this.notificationsStore.configure(this.model);
+    const host = this.getUIContext().getHostContext();
+    this.clipboardOffer.initialize(host).catch(() => {});
+    this.docScanHandler = (request: DocumentScanRequest): Promise<string[]> => {
+      if (this.docScanResolve) this.finishDocScan([]);
+      this.docScanMaxPages = request.maxPages;
+      this.docScanType = request.docType;
+      return new Promise<string[]>((resolve) => {
+        this.docScanResolve = resolve;
+        this.docScanSheetOpen = true;
+      });
+    };
+    documentScanBridge.registerInteractiveScanner(this.docScanHandler);
   }
-  aboutToDisappear(): void { this.finishComputerFullscreen(); this.clearPairTransport(); phonePasswordLogin.cancel(); if (this.assistantStatusTimer !== -1) clearInterval(this.assistantStatusTimer); this.agentWorkspace.hide(); this.applications.dispose(); this.notificationsStore.dispose(); this.dismissChatActions(); }
+  aboutToDisappear(): void { this.finishDocScan([]); documentScanBridge.clearInteractiveScanner(this.docScanHandler); this.docScanHandler = undefined; this.finishComputerFullscreen(); this.clearPairTransport(); phonePasswordLogin.cancel(); if (this.assistantStatusTimer !== -1) clearInterval(this.assistantStatusTimer); this.agentWorkspace.hide(); this.applications.dispose(); this.notificationsStore.dispose(); this.dismissChatActions(); }
   @Monitor('model.profile', 'model.connected', 'model.features') applicationOwnerChanged(): void {
     this.applications.bind(this.model); this.applications.connectionChanged();
     this.notificationsStore.configure(this.model);
@@ -6310,6 +6380,14 @@ struct Index {
       detentSelection:this.chatForward.expanded ? SheetSize.LARGE : forwardRestingDetent,
       preferType:SheetType.BOTTOM,dragBar:true,showClose:false,
       onDisappear:():void => { if (this.chatForward.isChoosing(this.detailModel)) this.chatForward.cancelPicker(); }})
+    Column().width(0).height(0).bindSheet($$this.docScanSheetOpen, this.docScannerSheet(), {
+      height: SheetSize.LARGE,
+      preferType: SheetType.BOTTOM,
+      dragBar: false,
+      showClose: true,
+      backgroundColor: Colors.canvas,
+      onDisappear: (): void => { this.finishDocScan([]); }
+    })
     MarkdownRenderHost()
     if (this.messageLift.current) {
       WithTheme({theme:nativeLookTheme(this.look,this.model.style,this.environment.dark),colorMode:this.environment.dark ? ThemeColorMode.DARK : ThemeColorMode.LIGHT}) {
@@ -6317,6 +6395,21 @@ struct Index {
       }
     }
     Column() {
+      if (this.clipboardOffer.activeOffer) {
+        Column() {
+          ClipboardOfferBanner({
+            offer: this.clipboardOffer.activeOffer!,
+            busy: this.clipboardOffer.busy,
+            onSendToMachine: () => { void this.handleClipboardOfferSend(); },
+            onInsertToChat: () => { void this.handleClipboardOfferInsert(); },
+            onDismiss: () => { this.clipboardOffer.dismiss(); }
+          })
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, top: this.wide() ? 12 : Math.max(54, this.compactNavigationInset() + 50), bottom: 6 })
+        .alignItems(HorizontalAlign.Center)
+        .hitTestBehavior(HitTestMode.Transparent)
+      }
       FloatingToastOverlay({
         reconnecting: !!this.model.profile.id && !this.model.demo && !this.model.connected,
         topOffset: this.wide() ? 14 : Math.max(58, this.compactNavigationInset() + 56),

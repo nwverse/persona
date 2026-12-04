@@ -6,7 +6,8 @@ import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
 import { ClientModel } from '../models/ClientModel';
 import { HubProfile } from '../models/Wire';
-import { workoutAccess, WorkoutAccessResult } from '../platform/PhoneWorkoutAccess';
+import { workoutAccess, requestWorkoutAccess, WorkoutAccessResult } from '../platform/PhoneWorkoutAccess';
+import { nativeHealthSync } from '../platform/NativeHealthSync';
 import { screenScrollPreference, ScreenScrollPreference } from '../platform/ScreenScrollPreference';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { screenScrollChoices } from '../core/ScreenWheel';
@@ -34,6 +35,8 @@ export struct PhoneSettingsDevicePages {
   private healthRevision:number=0;
   @Local workoutState:string='';
   @Local workoutCode:number=0;
+  @Local autoWorkoutReports:boolean=false;
+  @Local workoutReportsSaving:boolean=false;
   aboutToAppear():void { this.active=true;this.load().catch(() => {}); }
   aboutToDisappear():void {this.active=false;this.healthRevision++;}
   @Monitor('page') changed():void { this.load().catch(() => {}); }
@@ -45,6 +48,10 @@ export struct PhoneSettingsDevicePages {
     const healthRevision=++this.healthRevision;
     if (this.page==='phone_health_reports') {
       this.workoutState='';this.workoutCode=0;
+      const scope = this.model && typeof this.model.scope === 'function' ? (this.model.scope() || 'default') : 'default';
+      let enabled = false;
+      try { enabled = await nativeHealthSync.isAutoWorkoutReportsEnabled(this.hostContext(), scope); }
+      catch (_) { enabled = false; }
       let answer:WorkoutAccessResult=new WorkoutAccessResult('unknown');
       try {
         answer=await workoutAccess(this.hostContext());
@@ -52,6 +59,7 @@ export struct PhoneSettingsDevicePages {
         answer=new WorkoutAccessResult('unknown');
       }
       if (this.active && this.page==='phone_health_reports' && healthRevision===this.healthRevision) {
+        this.autoWorkoutReports=enabled;
         this.workoutState=answer.state;this.workoutCode=answer.code;
       }
     }
@@ -122,6 +130,28 @@ export struct PhoneSettingsDevicePages {
       }
     }.width('100%').alignItems(HorizontalAlign.Start).padding({left:20,right:20,top:4,bottom:8})
   }
+  private async toggleAutoWorkoutReports(enabled: boolean): Promise<void> {
+    if (this.workoutReportsSaving) return;
+    this.workoutReportsSaving = true;
+    const context = this.hostContext();
+    const scope = this.model.scope() || 'default';
+    try {
+      if (enabled && context) {
+        const requested = await requestWorkoutAccess(context as common.UIAbilityContext);
+        if (this.active) {
+          this.workoutState = requested.state;
+          this.workoutCode = requested.code;
+        }
+      }
+      const saved = await nativeHealthSync.setAutoWorkoutReportsEnabled(context, scope, enabled);
+      if (this.active) {
+        if (saved) this.autoWorkoutReports = enabled;
+        else this.getUIContext().getPromptAction().showToast({ message: tr('cache_unavailable') });
+      }
+    } finally {
+      this.workoutReportsSaving = false;
+    }
+  }
   build() {
     List() {
       ListItem() { Column() {
@@ -131,7 +161,29 @@ export struct PhoneSettingsDevicePages {
           this.action(tr('diagnostics'),'settings.about.diagnostics',()=>this.onOpen('diagnostics'))
           this.action(tr('open_source_licenses'),'settings.about.licenses',()=>{this.licenses=true;})
         } else if (this.page==='phone_health_reports') {
-          this.info(tr('phone_auto_workout_reports'),tr('ks_off'))
+          Row({ space: 10 }) {
+            Column({ space: 2 }) {
+              Text(tr('phone_auto_workout_reports'))
+                .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('cardTitle'))
+                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                .fontColor(Colors.ink)
+              Text(tr(this.autoWorkoutReports ? 'workout_reports_enabled_hint' : 'workout_reports_disabled_hint'))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            Toggle({ type: ToggleType.Switch, isOn: this.autoWorkoutReports })
+              .selectedColor(Colors.action)
+              .enabled(!this.workoutReportsSaving && this.workoutState !== 'unavailable')
+              .onChange((isOn: boolean) => {
+                if (isOn !== this.autoWorkoutReports) {
+                  this.toggleAutoWorkoutReports(isOn).catch(() => {});
+                }
+              })
+              .id('settings.health.auto_workout_reports.toggle')
+          }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 20, right: 20, top: 8, bottom: 8 }).alignItems(VerticalAlign.Center)
           Column() {
           if (!this.workoutState) LoadingProgress().height(28).width(28)
           else if (this.workoutState==='granted' || this.workoutState==='not_granted') {

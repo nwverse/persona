@@ -435,8 +435,7 @@ test('native alarms separate Persona clock items from meetings and require the c
  const {device,fixture,confirmations}=await bindDevice();
  device.abilityContext={abilityInfo:{bundleName:'synthetic.test',name:'EntryAbility'}};
  const registered=registerFrame(fixture.state.transport).tools.map(t=>t.name);
- for(const name of ['phone_alarm_create','phone_timer_start','phone_alarms_list','phone_alarm_cancel'])assert.ok(registered.includes(name));
- assert.ok(!registered.includes('phone_alarm_pause'));
+ for(const name of ['phone_alarm_create','phone_timer_start','phone_alarms_list','phone_alarm_cancel','phone_alarm_pause','phone_alarm_resume'])assert.ok(registered.includes(name));
  const call=(id,name,args)=>fixture.state.deviceEvent(JSON.stringify({type:'tool_call',call_id:id,name,args}));
  const result=async(id)=>{await waitFor(()=>toolResults(fixture.state.transport,id).length);return toolResults(fixture.state.transport,id).at(-1);};
  const decode=async(id)=>JSON.parse((await result(id)).content[0].text);
