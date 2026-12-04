@@ -6571,7 +6571,7 @@ export struct Conversation {
               this.voiceHost.handleFieldTouch(event, (): ComposerFieldHoldCallbacks => this.fieldHoldCallbacks());
             })
             }
-            if (!this.expandedComposer() && !this.voiceHost.talkMode && this.composerAvailable()) {
+            if (!this.expandedComposer() && !this.voiceHost.talkMode && this.composerAvailable() && this.voiceHost.canStartVoiceInChat(this.model)) {
               ConversationVoiceStartButton({
                 model: this.model,
                 ink: this.toolInk(),

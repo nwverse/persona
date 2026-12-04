@@ -50,7 +50,18 @@ export class ConversationVoiceCoordinator {
   }
 
   cancelFieldHold(): void {
+    const wasFieldHold = this.fieldHoldActive;
+    this.fieldHoldActive = false;
+    if (wasFieldHold) {
+      this.talkOverlayVisible = false;
+      this.talkOverlayHeard = '';
+      this.talkOverlayTranscribing = false;
+    }
     this.fieldHoldCatcher?.cancel();
+  }
+
+  canStartVoiceInChat(model: ClientModel, device: DeviceFeatures = deviceFeatures): boolean {
+    return device.canStartVoiceInChat(model);
   }
 
   dictationOwner(model: ClientModel): string {
@@ -196,7 +207,7 @@ export struct ConversationVoiceHost {
   @Event onComposerAreaChange: (width: number, height: number) => void = () => {};
   @Event onOpenVoiceSettings: (page: string, row: ResourceRow) => void = (_page: string, _row: ResourceRow): void => {};
 
-  @Monitor('model.selected', 'model.profile', 'model.connected')
+  @Monitor('model.selected', 'model.profile')
   voiceContextChanged(): void {
     this.coordinator.cancelFieldHold();
   }

@@ -313,7 +313,10 @@ test('Extracted ArkTS hosts preserve Z-order, UI IDs, reactivity, diagnostics wi
   // 3. ConversationVoiceHost reactivity, IDs, and Wave 31C onOpenVoiceSettings
   assert.match(voiceHostSrc, /@ObservedV2\s+export class ConversationVoiceCoordinator/);
   assert.match(voiceHostSrc, /@Trace talkMode: boolean = false;/);
-  assert.match(voiceHostSrc, /@Monitor\('model\.selected', 'model\.profile', 'model\.connected'\)/);
+  assert.match(voiceHostSrc, /@Monitor\('model\.selected', 'model\.profile'\)/);
+  assert.doesNotMatch(voiceHostSrc, /@Monitor\('model\.selected', 'model\.profile', 'model\.connected'\)/);
+  assert.match(voiceHostSrc, /cancelFieldHold\(\): void \{[\s\S]*this\.fieldHoldActive = false;[\s\S]*if \(wasFieldHold\)[\s\S]*this\.talkOverlayVisible = false;/);
+  assert.match(convSrc, /this\.voiceHost\.canStartVoiceInChat\(this\.model\)/);
   assert.match(voiceHostSrc, /VoiceBar\(/);
   assert.match(voiceHostSrc, /ComposerTalkModeButton\(/);
   assert.match(voiceHostSrc, /ComposerTalkCapsuleButton\(/);
