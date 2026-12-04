@@ -1164,7 +1164,11 @@ describe("Composite extension (connector + channel + sectioned config + lifecycl
     expect(hero.querySelector('[role="status"]')?.textContent).toBe("Test delivered");
   });
 
-  it("leaves the owner's routing controls disabled during a profile read and rejects a different owner's answer", async () => {
+  it.each([
+    ["assistant", true, "routing_unconfirmed"],
+    ["work", false, "routing_hub_unsupported"],
+    ["work", true, null],
+  ] as const)("uses the profile confirmed for the channel owner (%s, enabled=%s)", async (manager, enabled, reason) => {
     currentChannels.larkx_chat.thread_mode = "per_group_and_topic";
     const fetchNow = fetch;
     let respond!: (value: Response) => void;
@@ -1180,10 +1184,13 @@ describe("Composite extension (connector + channel + sectioned config + lifecycl
     const idle = routing.querySelector<HTMLInputElement>("input")!;
     expect([mode.matches(":disabled"), idle.disabled]).toEqual([true, true]);
     expect(routing.textContent).toContain(t("settings-integrations.routing_unconfirmed"));
-    await act(async () => respond(Response.json({ manager: "assistant", integrations_v2: true })));
-    await act(async () => mode.click());
-    expect([mode.matches(":disabled"), idle.disabled]).toEqual([true, true]);
-    expect(requests.some(r => r.url.endsWith("/channels/larkx_chat") && r.method === "PUT")).toBe(false);
+    await act(async () => respond(Response.json({ manager, integrations_v2: enabled })));
+    expect([mode.matches(":disabled"), idle.disabled]).toEqual([!!reason, !!reason]);
+    if (reason) {
+      expect(routing.textContent).toContain(t(`settings-integrations.${reason}`));
+      await act(async () => mode.click());
+      expect(requests.some(r => r.url.endsWith("/channels/larkx_chat") && r.method === "PUT")).toBe(false);
+    }
   });
 });
 

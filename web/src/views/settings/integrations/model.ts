@@ -178,8 +178,7 @@ export function isChannelSettingsMoved(error: unknown): boolean {
 
 /**
  * Builds a ConfigurationDocument for a channel's `thread_mode` and `thread_idle_hours` settings.
- * Passes through the server-computed `revision` directly when present, and falls back to a local change-detection
- * key on older hubs (which is never transmitted as `expected_revision`).
+ * The editor revision includes the owner's effective routing support. Writes use the channel's server revision.
  */
 function channelRoutingDocument(d: ChannelDetail, effective: boolean | undefined): ConfigurationDocument {
   // The server advertises both settings with thread_mode. It omits a zero (default) idle timeout.
@@ -193,7 +192,8 @@ function channelRoutingDocument(d: ChannelDetail, effective: boolean | undefined
     ? Math.max(0, Math.trunc(d.thread_idle_hours))
     : 0;
   const showIdleHours = mode !== "channel_default";
-  const revision = channelServerRevision(d) ?? `legacy:${supported ? "v2" : "ro"}:${mode}:${idleHours}:${editable ? "rw" : "ro"}`;
+  const channelRevision = channelServerRevision(d) ?? `legacy:${supported ? "v2" : "ro"}:${mode}:${idleHours}:${editable ? "rw" : "ro"}`;
+  const revision = JSON.stringify([channelRevision, effective]);
   return {
     schema_version: CONFIGURATION_VERSION,
     id: `channel-routing-${d.id}`,
@@ -240,7 +240,6 @@ function channelRoutingDocument(d: ChannelDetail, effective: boolean | undefined
             title: t("settings-integrations.thread_idle_hours_title"),
             description: t("settings-integrations.thread_idle_hours_description"),
             ...(readOnly && { read_only: true }),
-            ...(disabledReason && { disabled_reason: disabledReason }),
             number: {
               integer: true,
               minimum: 0,
