@@ -1,7 +1,9 @@
 import { IconActions } from '../design/IconActions';
 import { composerReadingSize } from '../core/ComposerSize';
 import { agentReplyBodySize } from '../core/Markdown';
-import { PhoneStyle } from '../design/PhoneStyle';
+import { CraftDualShadowUnderlay, CraftSpecularTopRim, PhoneStyle } from '../design/PhoneStyle';
+import type { ApprovalStepperAnswers, ApprovalStepperChoice, ApprovalStepperQuestion } from '../core/VisualCraft';
+import { BeautifulApprovalCard } from './BeautifulUI';
 import { LengthMetrics } from '@kit.ArkUI';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
@@ -178,6 +180,8 @@ export struct InteractionDecisionForm {
   @Local formValues: Record<string, Object> = Wire.payload([], []);
   private cachedDiffKey: string = '';
   private cachedDiffValue: PermissionDiff | undefined = undefined;
+  private cachedStepperKey: string = '';
+  private cachedStepperQuestions: ApprovalStepperQuestion[] = [];
 
   aboutToAppear(): void { this.resetForm(); if (this.draft && this.draft.id === this.request.id && this.draft.raw === this.request.raw && this.draft.owns(this.draftSession)) { const text: Record<string, string> = {}, picks: Record<string, string[]> = {}; Object.keys(this.draft.text).forEach((key: string) => text[key] = this.draft!.text[key]); Object.keys(this.draft.picks).forEach((key: string) => picks[key] = this.draft!.picks[key].slice()); this.textValues = text; this.questionPicks = picks; } }
   aboutToDisappear(): void { this.fullPlan=false; if (interactionScreenSecret(this.request)) this.screenText = ''; if (this.draft && this.draft.id === this.request.id && this.draft.raw === this.request.raw) this.draft.save(this.textValues, this.questionPicks, this.draftSession); }
@@ -866,10 +870,110 @@ export struct InteractionDecisionForm {
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
+  private usesBeautifulQuestionStepper(): boolean {
+    return this.model.style === 'beautiful' && !this.readOnly && !this.deferred &&
+      this.request.kind === 'question' && this.request.fields.length > 0 && !this.isSecretCard();
+  }
+
+  private beautifulStepperQuestions(): ApprovalStepperQuestion[] {
+    const cacheKey = this.request.id + '|' + this.request.raw;
+    if (this.cachedStepperKey === cacheKey && this.cachedStepperQuestions.length > 0) {
+      return this.cachedStepperQuestions;
+    }
+    const built = this.request.fields.map((field: DecisionField): ApprovalStepperQuestion => {
+      const recommended = this.recommendedChoicesFor(field.key);
+      const choices: ApprovalStepperChoice[] = this.questionChoices(field).map((choice: InteractionChoice, idx: number): ApprovalStepperChoice => ({
+        key: choice.key || String(idx),
+        label: choice.label,
+        detail: choice.detail || undefined,
+        tag: recommended.includes(choice.label) ? tr('delegate_assistant_pick') : undefined,
+        enabled: true
+      }));
+      return {
+        key: field.key,
+        prompt: field.title,
+        eyebrow: interactionQuestionHeader(this.request, field.key) || undefined,
+        multiSelect: field.kind === 'multi_choice',
+        choices,
+        allowsCustom: true
+      };
+    });
+    this.cachedStepperKey = cacheKey;
+    this.cachedStepperQuestions = built;
+    return built;
+  }
+
+  private beautifulStepperAnswers(): ApprovalStepperAnswers {
+    const picks: Record<string, readonly string[]> = {};
+    const custom: Record<string, string> = {};
+    for (const field of this.request.fields) {
+      picks[field.key] = (this.questionPicks[field.key] || []).slice();
+      custom[field.key] = this.textValues[field.key + ':other'] || '';
+    }
+    return { picks, custom };
+  }
+
+  private applyBeautifulStepperAnswers(next: ApprovalStepperAnswers): void {
+    if (!this.admission()) return;
+    const nextPicks: Record<string, string[]> = Wire.payload([], []) as Record<string, string[]>;
+    const nextText: Record<string, string> = Wire.payload([], []) as Record<string, string>;
+    Object.keys(this.textValues).forEach((k: string) => nextText[k] = this.textValues[k]);
+    for (const field of this.request.fields) {
+      nextPicks[field.key] = (next.picks[field.key] || []).slice();
+      nextText[field.key + ':other'] = next.custom[field.key] || '';
+    }
+    this.questionPicks = nextPicks;
+    this.textValues = nextText;
+    this.persistQuestionDraft();
+  }
+
+  @Builder beautifulQuestionStepper(drawsSurface: boolean) {
+    Column({ space: Tokens.spaceS }) {
+      DelegateNotes({ request: this.request })
+      BeautifulApprovalCard({
+        questions: this.beautifulStepperQuestions(),
+        answers: this.beautifulStepperAnswers(),
+        canRespond: this.canRespond(),
+        busy: this.busy,
+        autoAdvance: true,
+        canSkip: this.canDefer() || interactionScreenCanCancel(this.request),
+        skipLabel: this.canDefer() ? tr('interaction_question_later') : tr('craft_bui_approval_skip'),
+        sendLabel: tr('answer'),
+        drawsSurface: drawsSurface,
+        identity: 'interaction.bui.approval.' + this.request.id + '.' + String(this.request.revision),
+        onAnswersChange: (next: ApprovalStepperAnswers) => this.applyBeautifulStepperAnswers(next),
+        onSubmit: (finalAnswers: ApprovalStepperAnswers) => {
+          this.applyBeautifulStepperAnswers(finalAnswers);
+          this.submit('answer');
+        },
+        onSkip: () => {
+          if (this.canDefer()) {
+            this.deferred = true;
+            this.onLater();
+          } else if (interactionScreenCanCancel(this.request)) {
+            this.submit('cancel');
+          }
+        }
+      })
+      if (this.taskQueue ? this.taskQueue.error : this.model.error) {
+        Text(trError(this.taskQueue ? this.taskQueue.error : this.model.error))
+          .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.danger)
+          .width('100%')
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
   @Builder bodyContent() {
     if (this.request.kind === 'question') {
-      DelegateNotes({ request: this.request })
-      ForEach(this.request.fields, (field: DecisionField) => this.questionField(field), (field: DecisionField) => field.key)
+      if (this.usesBeautifulQuestionStepper()) {
+        this.beautifulQuestionStepper(!this.agentCard && !this.docked && this.heightLimit === 0)
+      } else {
+        DelegateNotes({ request: this.request })
+        ForEach(this.request.fields, (field: DecisionField) => this.questionField(field), (field: DecisionField) => field.key)
+      }
     } else if (this.request.kind === 'plan') {
       this.actionChoice(tr('approve'), 'approve')
       this.actionChoice(tr('deny'), 'deny')
@@ -1793,28 +1897,32 @@ export struct InteractionDecisionForm {
     } else if (this.request.kind==='permission') this.agentPermissionBody()
     else if (this.request.kind==='plan') MarkdownText({text:this.taskPlanSource(),chatReply:true,onLink:this.onLink})
     else if (this.request.kind==='question' && this.request.fields.length) {
-      Column({ space: 10 }) {
-        DelegateNotes({ request: this.request })
-        if (this.reviewingQuestions) Column({space:8}) {
-          ForEach(this.request.fields,(field:DecisionField) => {
-            Text(field.title)
-              .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('secondary'))
-              .maxFontScale(Tokens.typeMaxScale('secondary'))
-              .fontWeight(600).fontColor(Colors.ink).width('100%')
-            Text(this.pickedAnswer(field))
-              .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('secondary'))
-              .maxFontScale(Tokens.typeMaxScale('secondary'))
-              .fontColor(Colors.secondary).width('100%')
-          },(field:DecisionField) => field.key)
+      if (this.usesBeautifulQuestionStepper()) {
+        this.beautifulQuestionStepper(false)
+      } else {
+        Column({ space: 10 }) {
+          DelegateNotes({ request: this.request })
+          if (this.reviewingQuestions) Column({space:8}) {
+            ForEach(this.request.fields,(field:DecisionField) => {
+              Text(field.title)
+                .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontWeight(600).fontColor(Colors.ink).width('100%')
+              Text(this.pickedAnswer(field))
+                .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontColor(Colors.secondary).width('100%')
+            },(field:DecisionField) => field.key)
+          }.width('100%').alignItems(HorizontalAlign.Start)
+          else this.agentQuestion(this.request.fields[this.questionPage])
         }.width('100%').alignItems(HorizontalAlign.Start)
-        else this.agentQuestion(this.request.fields[this.questionPage])
-      }.width('100%').alignItems(HorizontalAlign.Start)
+      }
     } else this.formBody()
   }
   private agentHasFooter():boolean {
-    if (this.readOnly || this.isSecretCard()) return false;
+    if (this.readOnly || this.isSecretCard() || this.usesBeautifulQuestionStepper()) return false;
     if (this.isRawScreen()) return !!(this.taskQueue ? this.taskQueue.error : this.model.error);
     if (this.request.kind!=='question' || this.request.fields.length!==1) return true;
     const field=this.request.fields[0];
@@ -1859,7 +1967,9 @@ export struct InteractionDecisionForm {
       }
     }.width('100%').alignItems(HorizontalAlign.Start).padding({left:16,right:16,top:12,bottom:16})
       .backgroundColor(this.panelSurface())
-      .backgroundBlurStyle(Colors.styleID === 'glass' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .backgroundBlurStyle(PhoneStyle.usesBlurMaterial() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .background(this.dockBacklight)
+      .overlay(this.cardSpecularRim(), { align: Alignment.Top })
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.floatingBorder(this.headerEnvironment.dark),radius:22}).borderRadius(22)
       .shadow(PhoneStyle.floatingElevation(this.headerEnvironment.dark))
       .id('interaction.card')
@@ -1996,11 +2106,14 @@ export struct InteractionDecisionForm {
     return Math.max(minBody,this.heightLimit-header-this.inlineFooterHeight-(this.resizeDock ? 16 : 12)-16-headerGap-12);
   }
   @Builder dockBacklight() {
-    if (Colors.styleID === 'clay') {
-      Rect().width('100%').height('100%').radius(22).fill(Colors.surface)
-        .shadow({ radius: 6, color: Colors.decisionTopRim, offsetX: -4, offsetY: -4 })
-        .hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
-    }
+    CraftDualShadowUnderlay({
+      radius: 22,
+      fillColor: this.panelSurface(),
+      tier: 'floating'
+    })
+  }
+  @Builder cardSpecularRim() {
+    CraftSpecularTopRim({ radius: 22 })
   }
   private ruleSuggestionObject(): Record<string, Object> {
     const envelope = Wire.parse(this.request.raw);
@@ -2055,16 +2168,17 @@ export struct InteractionDecisionForm {
           }
           if (this.taskQueue && this.request.kind==='plan' && this.model.style==='beautiful') this.beautifulPlanSubmit()
           else if (this.taskQueue && this.request.kind==='plan') this.taskPlanActions()
-          else this.responseFooter()
+          else if (!this.usesBeautifulQuestionStepper()) this.responseFooter()
         }.width('100%').alignItems(HorizontalAlign.Start).onAreaChange((_before:Area,area:Area):void => {
           const h=Number(area.height);if (h>=0 && Math.abs(h-this.inlineFooterHeight)>0.5) this.inlineFooterHeight=h;
         })
       }.width('100%').padding({top:this.dockHeadingAway() ? 0 : 12})
     }.width('100%').padding({left:16,right:16,top:this.resizeDock && !this.cardFolded ? 0 : 12,bottom:16})
       .alignItems(HorizontalAlign.Start).backgroundColor(this.panelSurface())
-      .backgroundBlurStyle(Colors.styleID === 'glass' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .backgroundBlurStyle(PhoneStyle.usesBlurMaterial() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
       .borderRadius(22)
       .background(this.dockBacklight)
+      .overlay(this.cardSpecularRim(), { align: Alignment.Top })
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.floatingBorder(this.headerEnvironment.dark),radius:22})
       .shadow(PhoneStyle.floatingElevation(this.headerEnvironment.dark)).id('interaction.card')
       .bindSheet($$this.fullPlan,this.planReader(),{height:SheetSize.LARGE,showClose:false,dragBar:false,preferType:SheetType.BOTTOM})
@@ -2079,7 +2193,9 @@ export struct InteractionDecisionForm {
       if (!this.cardFolded) this.supervisorNote()
     }.width('100%').padding({left:16,right:16,top:12,bottom:16}).alignItems(HorizontalAlign.Start)
       .backgroundColor(this.panelSurface())
-      .backgroundBlurStyle(Colors.styleID === 'glass' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .backgroundBlurStyle(PhoneStyle.usesBlurMaterial() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .background(this.dockBacklight)
+      .overlay(this.cardSpecularRim(), { align: Alignment.Top })
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.floatingBorder(this.headerEnvironment.dark),radius:22}).borderRadius(22)
       .shadow(PhoneStyle.floatingElevation(this.headerEnvironment.dark)).id('interaction.card')
       .bindSheet($$this.fullPlan,this.planReader(),{height:SheetSize.LARGE,showClose:false,dragBar:false,preferType:SheetType.BOTTOM})
@@ -2108,7 +2224,7 @@ export struct InteractionDecisionForm {
         .constraintSize({maxHeight: this.inlineSpace()}).scrollBar(BarState.Auto).align(Alignment.TopStart).id('interaction.body')
       if (!this.cardFolded) Column() {
         if (this.taskQueue && this.request.kind==='plan') this.taskPlanActions()
-        else this.responseFooter()
+        else if (!this.usesBeautifulQuestionStepper()) this.responseFooter()
         if (Object.keys(this.ruleSuggestionObject()).length > 0) {
           RuleSuggestionBar({
             model: this.model,
@@ -2124,7 +2240,9 @@ export struct InteractionDecisionForm {
       })
     }.width('100%').padding({left:this.docked ? 16 : 14,right:this.docked ? 16 : 14,top:10,bottom:12}).alignItems(HorizontalAlign.Start)
       .backgroundColor(this.panelSurface())
-      .backgroundBlurStyle(Colors.styleID === 'glass' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .backgroundBlurStyle(PhoneStyle.usesBlurMaterial() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .background(this.dockBacklight)
+      .overlay(this.cardSpecularRim(), { align: Alignment.Top })
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.floatingBorder(this.headerEnvironment.dark),radius:22}).borderRadius(22)
       .shadow(PhoneStyle.floatingElevation(this.headerEnvironment.dark)).id('interaction.card')
       .bindSheet($$this.fullPlan,this.planReader(),{height:SheetSize.LARGE,showClose:false,dragBar:false,preferType:SheetType.BOTTOM})
@@ -2137,7 +2255,7 @@ export struct InteractionDecisionForm {
         Column({ space: Tokens.gap }) { this.formBody() }.width('100%').alignItems(HorizontalAlign.Start)
       }.width('100%').layoutWeight(1).scrollBar(BarState.Auto).align(Alignment.TopStart).id('interaction.body')
       else this.formBody()
-      this.responseFooter()
+      if (!this.usesBeautifulQuestionStepper()) this.responseFooter()
     }.width('100%').height(this.pinFooter || this.fillAvailable ? '100%' : undefined)
       .padding({ left: this.fillAvailable ? 0 : Tokens.page, right: this.fillAvailable ? 0 : Tokens.page, top: Tokens.page, bottom: this.pinFooter || this.fillAvailable ? 0 : Tokens.page }).alignItems(HorizontalAlign.Start)
   }

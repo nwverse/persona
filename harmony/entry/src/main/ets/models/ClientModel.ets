@@ -2904,6 +2904,11 @@ export class ClientModel {
   sendFeedbackWorkHeader(): boolean {
     return this.sendFeedbackPhase() === 'processing' && (this.sendAttempts.get(this.target())?.echoSequence ?? -1) >= 0;
   }
+  sendFeedbackStartedAt(): number {
+    if (!this.sendFeedbackRevision) return 0;
+    const current = this.sendAttempts.get(this.target());
+    return current ? (current.startedAt || current.acceptedAt || 0) : 0;
+  }
   private feedbackChanged(): void {
     this.sendFeedbackRevision++;
     const current = this.sendAttempts.get(this.target()), now = Date.now();
