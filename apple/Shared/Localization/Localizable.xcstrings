@@ -66912,6 +66912,52 @@
       },
       "extractionState": "manual"
     },
+    "Close This Terminal Anyway": {
+      "comment": "Stop and Close sheet: the button that closes a stopped Agent's terminal after the computer said it holds something else now (#22965)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close This Terminal Anyway"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "それでもこのターミナルを閉じる"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍然关闭这个终端"
+          }
+        }
+      }
+    },
+    "Closing it anyway ends what runs in that terminal now.": {
+      "comment": "Stop and Close sheet: under the computer's words for what the stopped Agent's terminal holds now, before Close This Terminal Anyway (#22965)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Closing it anyway ends what runs in that terminal now."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "それでも閉じると、そのターミナルで今動いているものは終了します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍然关闭会结束这个终端里现在运行的东西。"
+          }
+        }
+      }
+    },
     "Couldn't stop it. The tab is still open; try again.": {
       "localizations": {
         "en": {

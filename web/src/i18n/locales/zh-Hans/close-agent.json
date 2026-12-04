@@ -4,6 +4,8 @@
   "busy_loop": "当前正在运行循环，现在关闭将会停止该循环。",
   "busy_server": "当前正在运行服务，现在关闭将会停止该服务。",
   "close_anyway": "仍然关闭",
+  "terminal_anyway": "仍然关闭这个终端",
+  "terminal_anyway_note": "仍然关闭会结束这个终端里现在运行的东西。",
   "closed": "已关闭",
   "already_closed": "这个 Agent 已经关闭了。",
   "nothing_to_close": "它没有在电脑上运行，没有可关闭的。要把它从列表里拿掉，请用它菜单里的「归档」。",

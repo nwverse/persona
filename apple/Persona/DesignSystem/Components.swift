@@ -618,6 +618,9 @@ struct CloseAgentSheet: View {
         return n.isEmpty ? session.folderName : n
     }
 
+    /// The computer refused because this stopped Agent's terminal holds something else now; its words say what (#22965).
+    private var offer: AppModel.TerminalCloseOffer? { model.terminalCloseOffers[session.key] }
+
     private var place: String {
         var parts: [String] = []
         if let m = model.machine(session.machineRef)?.title { parts.append(m) }
@@ -681,7 +684,7 @@ struct CloseAgentSheet: View {
                     .disabled(closing)
             }
 
-            if let failure {
+            if let failure = failure ?? offer?.message {
                 Text(failure)
                     .font(Theme.Font.secondary)
                     .foregroundStyle(Theme.danger)
@@ -690,13 +693,23 @@ struct CloseAgentSheet: View {
                     .padding(.top, Theme.Space.m)
                     .accessibilityIdentifier("agent.close.error")
             }
+            if offer != nil {
+                Text("Closing it anyway ends what runs in that terminal now.")
+                    .font(Theme.Font.secondary)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, Theme.Space.xl)
+                    .padding(.top, Theme.Space.xs)
+                    .accessibilityIdentifier("agent.close.anywayNote")
+            }
             VStack(spacing: Theme.Space.m) {
                 Button {
+                    let token = offer?.token
                     closing = true
                     failure = nil
                     Haptics.tap()
                     Task {
-                        if await model.close(session.key) {
+                        if await model.close(session.key, terminalToken: token) {
                             onClosed(session.key)
                             dismiss()
                             // Once it is gone: the node refuses a worktree an agent still works in.
@@ -710,7 +723,13 @@ struct CloseAgentSheet: View {
                     }
                 } label: {
                     Group {
-                        if closing { ProgressView().tint(Theme.onSolid) } else { Text("Stop and Close").lineLimit(1) }
+                        if closing {
+                            ProgressView().tint(Theme.onSolid)
+                        } else if offer != nil {
+                            Text("Close This Terminal Anyway").lineLimit(1)
+                        } else {
+                            Text("Stop and Close").lineLimit(1)
+                        }
                     }
                     .font(Theme.Font.heading)
                     .scaledFrame(maxWidth: .infinity, minHeight: Theme.Size.wellS)
@@ -739,6 +758,7 @@ struct CloseAgentSheet: View {
         .interactiveDismissDisabled(closing)
         .task { worktree = await model.ourWorktree(session) }
         .animation(Theme.Motion.layout, value: worktree)
+        .onDisappear { model.dropTerminalCloseOffer(session.key) }
     }
 
     private func fact(_ symbol: String, _ text: String) -> some View {

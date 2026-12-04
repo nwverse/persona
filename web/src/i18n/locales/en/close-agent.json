@@ -4,6 +4,8 @@
   "busy_loop": "It's running a loop. Closing it now stops the loop.",
   "busy_server": "It's running a server. Closing it now stops the server.",
   "close_anyway": "Close anyway",
+  "terminal_anyway": "Close this terminal anyway",
+  "terminal_anyway_note": "Closing it anyway ends what runs in that terminal now.",
   "closed": "Closed",
   "already_closed": "This Agent is already closed.",
   "nothing_to_close": "It isn't running on the computer, so there is nothing to close. To take it out of the list, use Archive in its menu.",
