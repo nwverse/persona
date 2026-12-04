@@ -1782,7 +1782,7 @@ export struct InboxWorkspacePage {
           }.width('100%')
         } else {
           Button({ type: ButtonType.Circle }) { if (IconActions.busy(this.conversationSendKey())) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol).color(Colors.onAction); else SymbolGlyph(IconActions.symbol(this.conversationSendKey())).fontSize(Tokens.symbolFont).fontColor([IconActions.color(this.conversationSendKey(), true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr(this.conversationSendKey())).bindTips(tr(this.conversationSendKey()))
-            .enabled(this.workspace.replyDraft.trim().length > 0 && this.workspace.draftReady && this.workspace.canWrite())
+            .enabled((this.workspace.replyDraft.trim().length > 0 || this.workspace.pendingReplyChanges.length > 0) && this.workspace.draftReady && this.workspace.canWrite())
             .onClick(() => this.confirmReply())
         }
         if (this.workspace.writeState) Text(tr('inbox_write_' + this.workspace.writeState))

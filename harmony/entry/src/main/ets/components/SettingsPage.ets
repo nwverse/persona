@@ -2943,7 +2943,7 @@ export struct SettingsPage {
               .backgroundColor(Colors.sheetCard)
               .borderRadius(Tokens.radiusCard)
               .id('feishu.sync.binding.' + binding.key)
-            }, (binding: FeishuSyncBinding) => binding.key + ':' + binding.label + ':' + binding.health + ':' + (binding.running ? '1' : '0'))
+            }, (binding: FeishuSyncBinding) => binding.key + ':' + binding.label + ':' + binding.health + ':' + (binding.running ? '1' : '0') + ':' + binding.error + ':' + binding.tier)
           }
           Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
             Button(tr('feishu_doc_open')).attributeModifier(ButtonStyles.secondary)

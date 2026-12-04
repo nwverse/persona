@@ -158,7 +158,7 @@ export struct FileEditSheet {
     if (this.mode === 'cas') {
       return this.isDirty && !!this.targetPath() && !!this.casMtime && !!this.casSha256 && !this.conflictDetail;
     }
-    return this.isDirty && !!this.targetPath();
+    return this.isDirty && !!this.targetPath() && !this.conflictDetail;
   }
 
   private async save(forceOverwrite: boolean = false, confirmSensitive: boolean = false): Promise<void> {
@@ -218,8 +218,8 @@ export struct FileEditSheet {
         path,
         this.draftText,
         this.mode === 'create',
-        this.mode === 'create' ? '' : (this.conflictDetail?.revision || this.workspace.selectedFileRevision),
-        this.mode === 'create' ? '' : (this.conflictDetail?.sha256 || this.workspace.selectedFileSha256),
+        this.mode === 'create' ? '' : this.workspace.selectedFileRevision,
+        this.mode === 'create' ? '' : this.workspace.selectedFileSha256,
         forceOverwrite,
         ending,
         this.lineMeta.bom
