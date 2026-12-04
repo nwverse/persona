@@ -14,8 +14,8 @@ export interface ExtensionWebShell {
 
 const COOKIE_NAME = "persona_web_shell";
 
-export function useWebShells(enabled = true): ExtensionWebShell[] {
-  return useDeclaredList<ExtensionWebShell>(enabled ? "web-shells" : null, "web_shells");
+export function useWebShells(): ExtensionWebShell[] {
+  return useDeclaredList<ExtensionWebShell>("web-shells", "web_shells");
 }
 
 export function readWebShellCookie(raw = typeof document === "undefined" ? "" : document.cookie): string {

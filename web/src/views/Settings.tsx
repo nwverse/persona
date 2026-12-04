@@ -59,7 +59,6 @@ import { ShortcutSettings } from "./settings/ShortcutSettings";
 import { NotificationSettings } from "./settings/NotificationSettings";
 import { DesktopSettings } from "./settings/DesktopSettings";
 import { DevModeRows } from "./settings/DevModeSettings";
-import { ChannelList, ChannelPage } from "./settings/Channels";
 import { ConnectDevice } from "./settings/ConnectDevice";
 import { settingsTarget } from "../lib/channels";
 import { routeSub } from "../lib/extension-market";
@@ -174,13 +173,15 @@ const enLauncher = (n: string) => `/launchers/${enc(n)}`;
 // the sidebar (NavRow). Every other category draws with the Settings chunk as before.
 const Extensions = lazyPage(() => import("./settings/Extensions").then((m) => m.Extensions));
 const Connectors = lazyPage(() => import("./settings/Connectors").then((m) => m.Connectors));
+const ChannelList = lazyPage(() => import("./settings/Channels").then((m) => m.ChannelList));
+const ChannelPage = lazyPage(() => import("./settings/Channels").then((m) => m.ChannelPage));
 const Integrations = lazyPage(() => import("./settings/Integrations").then((m) => m.Integrations));
 const SourcesUI = lazyPage(() => import("./subscriptions/SourcesUI").then((m) => m.SourcesUI));
 // Labs and the shared configuration form load on first use.
 const LabsSettings = lazyPage(() => import("./settings/Labs").then((m) => m.LabsSettings));
 const MessagesSettings = lazyPage(() => import("./settings/MessagesSettings").then((m) => m.MessagesSettings));
 const ModuleFeaturesForm = lazyPage(() => import("./settings/configuration/ConfigurationForm").then((m) => m.ConfigurationForm));
-const TAB_PAGES: Partial<Record<Tab, { preload: () => Promise<unknown> }>> = { extensions: Extensions, connectors: Connectors, integrations: Integrations, sources: SourcesUI, messaging: MessagesSettings };
+const TAB_PAGES: Partial<Record<Tab, { preload: () => Promise<unknown> }>> = { extensions: Extensions, connectors: Connectors, channels: ChannelList, integrations: Integrations, sources: SourcesUI, messaging: MessagesSettings };
 // a failed load is not kept (lazyPage): opening the page asks again, and PageBoundary shows the failure then
 const preloadTab = (k: Tab) => void TAB_PAGES[k]?.preload().catch(() => {});
 
@@ -504,8 +505,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   // Settings search: filters the sidebar categories, and jumps to a group or a setting's row inside a page (scroll +
   // brief highlight).
   const [query, setQuery] = useState("");
-  const hasWebShells = useWebShells(!unavailable).length > 0;
-  const search = searchSettings(query, integrationsV2, undefined, hasWebShells);
+  const Navigation = unavailable ? SettingsNav : SettingsNavWithWebShells;
   // Inbox Sources' relationship view (#5741) takes the wide page while it is shown; the list keeps its width.
   const [sourcesGraph, setSourcesGraph] = useState(false);
   // Wide extension plugin_page views (code/diff/split/columns/graph/scene/map) expand to the full extension page width.
@@ -732,7 +732,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                   />
                 </Suspense>
               )}
-              {k === "channels" && canShowIntegration && (legacyChannel ? (twoCol ? (
+              {k === "channels" && canShowIntegration && <Suspense fallback={<Loading />}>{legacyChannel ? (twoCol ? (
                 <div className="flex gap-6">
                   <div className="w-[300px] shrink-0"><ChannelList manager={namedManager} openBeside={sub} onOpen={(id) => openLegacyItem("channels", id)} onMarketItem={(market, id) => openLegacyIntegration("extensions", routeSub({ kind: "item", market, id })!)} /></div>
                   <div className="min-w-0 flex-1"><ChannelPage key={sub} id={legacyChannel} manager={manager} onBack={backIntegration} onSettings={openSettingsUrl} /></div>
@@ -741,7 +741,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                 <ChannelPage key={sub} id={legacyChannel} manager={manager} onBack={backIntegration} headerBack={phone} onSettings={openSettingsUrl} />
               )) : (
                 <ChannelList manager={namedManager} onOpen={(id) => openLegacyItem("channels", id)} onMarketItem={(market, id) => openLegacyIntegration("extensions", routeSub({ kind: "item", market, id })!)} />
-              ))}
+              )}</Suspense>}
               {k === "connectors" && canShowIntegration && <Suspense fallback={<Loading />}>{sub && sub !== SENT_SUB && sub !== "feishu-bot" && twoCol ? (
                 <div className="flex gap-6">
                   <div className="w-[300px] shrink-0"><Connectors manager={namedManager} open={null} openBeside={sub} onOpen={(id) => openLegacyItem("connectors", id)} onChannel={openLegacyChannel} /></div>
@@ -819,7 +819,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
       </header>
       <div className="flex min-h-0 min-w-0 flex-1">
         {!phone && !restoreHref && (
-          <SettingsNav tab={tab} overview={overview} query={query} onQuery={setQuery} search={search} shown={shown} integrationsV2={integrationsV2} onPick={goSection} onGroup={goGroupHere} onChapter={(id) => overviewApi.current?.chapter(id)} contentId={contentId} />
+          <Navigation tab={tab} overview={overview} query={query} onQuery={setQuery} shown={shown} integrationsV2={integrationsV2} onPick={goSection} onGroup={goGroupHere} onChapter={(id) => overviewApi.current?.chapter(id)} contentId={contentId} />
         )}
         <div
           ref={scroller}
@@ -932,14 +932,19 @@ function AgentSections({ section }: { section: SettingsSection | null }) {
   );
 }
 
+function SettingsNavWithWebShells(props: Parameters<typeof SettingsNav>[0]) {
+  const hasWebShells = useWebShells().length > 0;
+  return <SettingsNav {...props} hasWebShells={hasWebShells} />;
+}
+
 /** The desktop left sidebar: a sticky "Settings" title and search box, then the grouped categories. */
-function SettingsNav({ tab, overview, query, onQuery, search, shown, integrationsV2, onPick, onGroup, onChapter, contentId }: {
+function SettingsNav({ tab, overview, query, onQuery, hasWebShells, shown, integrationsV2, onPick, onGroup, onChapter, contentId }: {
   tab: Tab;
   /** Settings is one long page: the section being read is the current category. */
   overview: boolean;
   query: string;
   onQuery: (q: string) => void;
-  search: ReturnType<typeof searchSettings>;
+  hasWebShells?: boolean;
   shown: (k: Tab) => boolean;
   integrationsV2: boolean;
   onPick: (k: Tab) => void;
@@ -957,6 +962,7 @@ function SettingsNav({ tab, overview, query, onQuery, search, shown, integration
   useEffect(() => {
     nav.current?.querySelector('[aria-current="page"]')?.scrollIntoView?.({ block: "nearest" });
   }, [tab, query]);
+  const search = searchSettings(query, integrationsV2, undefined, hasWebShells);
   const tabs = search.tabs.filter(shown);
   const selected = isAdvancedHubTab(tab) && (!query || !tabs.includes(tab)) ? "advanced" : tab;
   const groups = search.groups.filter((g) => shown(g.tab));
