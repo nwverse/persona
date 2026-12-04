@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modules/voice/voicetest"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // Hub transcription end to end (docs/assistant/meeting-minutes.md "Phase 5: hub transcription"): the phone's audio
@@ -395,6 +396,7 @@ func TestHubTranscriptionEndToEndWithoutCaptions(t *testing.T) {
 
 // An upstream that fails for good: upstream_failed, and the phone's uploads fill the live log (source device).
 func TestHubTranscriptionEndToEndUpstreamFails(t *testing.T) {
+	testkit.Slow(t, "waits out the transcription's reconnect waits in real time")
 	script := voicetest.Script{Sentences: e2eScript[:3], FailAfter: 300 * time.Millisecond}
 	e := newE2EFixture(t, script)
 	e.upload(meetingRec, 1, map[string]any{"transcription": "hub", "attendance": "listener", "language": "zh-CN"})

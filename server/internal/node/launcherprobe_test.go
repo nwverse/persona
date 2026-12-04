@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // probe runs probeScript against testdata/launchers.zsh (zsh, as on the machines).
@@ -385,6 +386,7 @@ sleep 30
 // A check that printed nothing before its time ran out says how the command ended, so a command that never started
 // is told from an upstream that never answered.
 func TestLauncherCheckTimeoutWithoutOutputSaysHowItEnded(t *testing.T) {
+	testkit.Slow(t, "waits until a CLI that never answers the launcher check is stopped")
 	r := checkWithFakeClaude(t, fakeClaudeSignedIn+"sleep 30\n", 3*time.Second)
 	if r.OK || !strings.Contains(r.Error, "秒内没有回答；") {
 		t.Fatalf("timeout error: %q", r.Error)
