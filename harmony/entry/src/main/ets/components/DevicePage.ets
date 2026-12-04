@@ -10,6 +10,7 @@ import { InteractionDecisionForm } from './InteractionDecisionForm';
 import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { clipboardOfferWatcher, NativeClipboardOfferWatcher } from '../platform/NativeClipboardOffer';
 
 @ComponentV2
 export struct DevicePage {
@@ -20,6 +21,7 @@ export struct DevicePage {
   @Event onLink: (address: string) => void = () => {};
   @Local device: DeviceFeatures = deviceFeatures;
   @Local private env: NativeEnvironment = nativeEnvironment;
+  @Local private clipboardOffer: NativeClipboardOfferWatcher = clipboardOfferWatcher;
   @Local private paneWidth: number = 0;
 
   private isCompact(): boolean {
@@ -45,21 +47,23 @@ export struct DevicePage {
     this.model.watchDecisions(this.page === 'voice');
   }
 
-  aboutToAppear(): void { this.bindOwner(); }
+  aboutToAppear(): void {
+    this.bindOwner();
+    try { this.clipboardOffer.initialize(this.getUIContext().getHostContext()).catch(() => {}); } catch (_) {}
+  }
 
   @Monitor('active') visibilityChanged(): void {
     if (this.active) this.bindOwner();
-    else { this.model.watchDecisions(false); if (this.device.boundTo(this.model)) { this.device.hide(); this.onLeave(this.model); } }
+    else { this.model.watchDecisions(false); if (this.device.boundTo(this.model)) { this.onLeave(this.model); } }
   }
 
   aboutToDisappear(): void {
     this.model.watchDecisions(false);
-    if (this.device.boundTo(this.model)) { this.device.hide(); this.onLeave(this.model); }
+    if (this.device.boundTo(this.model)) { this.onLeave(this.model); }
   }
 
   @Monitor('page') pageChanged(): void {
     this.model.watchDecisions(this.page === 'voice');
-    if (this.page !== 'voice' && this.device.boundTo(this.model)) this.device.hide();
   }
   @Monitor('model.profile') profileChanged(): void {
     this.device.context(); this.model.watchDecisions(this.page === 'voice');
@@ -178,6 +182,37 @@ export struct DevicePage {
         ForEach(this.device.permissionRows(), (row: DevicePermissionRow) => {
           this.accessRow(row)
         }, (row: DevicePermissionRow) => row.id)
+        ListItem() {
+          Row({ space: Tokens.gap }) {
+            Column({ space: 2 }) {
+              Text(tr('clipboard_offer_setting_title'))
+                .fontSize(Tokens.typeSize('bodyUi', this.isCompact()))
+                .minFontScale(Tokens.typeMinScale('bodyUi'))
+                .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.ink)
+              Text(tr('clipboard_offer_setting_subtitle'))
+                .fontSize(Tokens.typeSize('caption', this.isCompact()))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor($r('sys.color.font_secondary'))
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            Toggle({ type: ToggleType.Switch, isOn: this.clipboardOffer.enabled })
+              .selectedColor(Colors.action)
+              .onChange((isOn: boolean) => {
+                if (isOn !== this.clipboardOffer.enabled) {
+                  let ctx: common.Context | undefined = undefined;
+                  try { ctx = this.getUIContext().getHostContext(); } catch (_) {}
+                  this.clipboardOffer.setEnabled(ctx, isOn).catch(() => {});
+                }
+              })
+              .id('device.clipboard_offer.toggle')
+          }
+          .width('100%')
+          .constraintSize({ minHeight: Tokens.touch })
+          .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.inset, bottom: Tokens.inset })
+          .alignItems(VerticalAlign.Center)
+        }.width('100%')
       }.width('100%').height('100%').padding({ bottom: Tokens.listTail })
     }.width('100%').height('100%')
   }
