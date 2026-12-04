@@ -1,7 +1,10 @@
 {
-  "title": "タスクワークスペース",
+  "title": "タスク",
   "refresh": "更新",
   "new_task": "新規タスク",
+  "new_task_short": "新規",
+  "resize_label": "タスクサイドバーの幅を変更",
+  "resize_title": "ドラッグまたは矢印キーで幅を変更。ダブルクリックまたは Enter でリセット",
   "search_placeholder": "タスクを検索…",
   "grouping_label": "グループ表示",
   "grouping_direction": "方向別",
@@ -46,7 +49,7 @@
   "load_error_title": "ワークスペースボードを読み込めませんでした",
   "retry": "再試行",
   "switch_to_basic": "リスト表示に切替",
-  "detail_project": "プロジェクト",
+  "detail_kb_project": "ナレッジプロジェクト",
   "detail_repositories": "リポジトリ",
   "detail_parent": "親タスク",
   "cancel": "キャンセル",
@@ -294,5 +297,12 @@
   "kanban_show_empty_directions": "空の方向を表示 ({count})",
   "kanban_hide_empty_directions": "空の方向を隠す ({count})",
   "kanban_subtasks_more": "他 {count} 件",
-  "kanban_subtasks_less": "折りたたむ"
+  "kanban_subtasks_less": "折りたたむ",
+  "detail_relations_heading": "関連と編成",
+  "hierarchy_set_parent": "親タスクを設定",
+  "hierarchy_edit_parent": "変更・解除",
+  "kanban_group_by_parent": "親タスク別表示",
+  "kanban_nesting_switch_to_grouped": "単一の親タスク列を自動展開中。クリックして親タスク別に集約",
+  "kanban_nesting_switch_to_auto": "親タスク別に集約中。クリックして単一の親タスク列を自動展開",
+  "kanban_umbrella_open_label": "親タスク「{title}」を開く（{done}/{total}）"
 }

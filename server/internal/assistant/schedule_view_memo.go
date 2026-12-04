@@ -25,7 +25,7 @@ type taskViewMemo struct {
 }
 
 func withTaskViewMemo(ctx context.Context) context.Context {
-	return context.WithValue(withSettingsMemo(ctx), taskViewMemoKey{}, &taskViewMemo{})
+	return context.WithValue(withCachedDevices(withSettingsMemo(ctx)), taskViewMemoKey{}, &taskViewMemo{})
 }
 
 func taskViewMemoFrom(ctx context.Context) *taskViewMemo {

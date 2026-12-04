@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -106,10 +107,48 @@ func (p weeklyReviewPort) AgentLines(ctx context.Context, from, to time.Time, li
 	return out, nil
 }
 
+// OwnerAgentWords reads the owner's own messages to their Agents off the work events (owner_agent_words.go, kept 30
+// days), each Agent named as its session is now. Assistant conversations and every space's sessions (Health among
+// them) are left out, as AgentLines leaves them out.
+func (p weeklyReviewPort) OwnerAgentWords(ctx context.Context, from, to time.Time, limit int) ([]modapi.WeeklyReviewAgentWords, error) {
+	st := p.s.workDB()
+	if st == nil {
+		return nil, errors.New("no database on this hub")
+	}
+	events, err := st.WorkEvents(ctx, from)
+	if err != nil {
+		return nil, err
+	}
+	var out []modapi.WeeklyReviewAgentWords
+	for _, e := range events {
+		if e.Kind != ownerAgentInputEvent || e.At.Before(from) || !e.At.Before(to) {
+			continue
+		}
+		text := ownerAgentInputText(e.Detail)
+		if text == "" {
+			continue
+		}
+		c, ok := p.s.nodeSession(e.MachineID, e.SessionID)
+		if !ok || c.Assistant || runSpace(c) != "" {
+			continue
+		}
+		// The devices' rows do not mark the assistant's conversations: its machine knows them by their directory.
+		if m, found := p.s.fleetMachine(e.MachineID); found && m.isAssistant(c) {
+			continue
+		}
+		out = append(out, modapi.WeeklyReviewAgentWords{At: e.At, Agent: ownTitle(c), Dir: c.Cwd, Text: textfmt.Clip(text, weeklyReviewWordsMax)})
+	}
+	slices.SortStableFunc(out, func(a, b modapi.WeeklyReviewAgentWords) int { return a.At.Compare(b.At) })
+	if len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out, nil
+}
+
 // ChatDays reads each knowledge-base chat that had a message since from, day by day over the local dates the window
 // touches, until maxBytes of lines.
 func (p weeklyReviewPort) ChatDays(ctx context.Context, from, to time.Time, maxBytes int) ([]modapi.WeeklyReviewChatDay, error) {
-	e, err := p.s.kbGet(ctx)
+	e, err := p.s.knowledge.Get(ctx)
 	if err != nil {
 		return nil, weeklyReviewKBErr(err)
 	}
@@ -153,7 +192,7 @@ func (p weeklyReviewPort) ChatDays(ctx context.Context, from, to time.Time, maxB
 
 // ProjectLines reads the live projects' timelines, keeping the lines dated on the window's local dates.
 func (p weeklyReviewPort) ProjectLines(ctx context.Context, from, to time.Time, limit int) ([]modapi.WeeklyReviewLogLine, error) {
-	e, err := p.s.kbGet(ctx)
+	e, err := p.s.knowledge.Get(ctx)
 	if err != nil {
 		return nil, weeklyReviewKBErr(err)
 	}
@@ -180,7 +219,7 @@ func (p weeklyReviewPort) ProjectLines(ctx context.Context, from, to time.Time, 
 // Meetings reads the knowledge base's recorded meetings that started in the window and have minutes; a recording kept
 // in a track (a space's, Health's among them) is never in the knowledge base's list.
 func (p weeklyReviewPort) Meetings(ctx context.Context, from, to time.Time, limit int) ([]modapi.WeeklyReviewMeetingDigest, error) {
-	e, err := p.s.kbGet(ctx)
+	e, err := p.s.knowledge.Get(ctx)
 	if err != nil {
 		return nil, weeklyReviewKBErr(err)
 	}
@@ -216,7 +255,7 @@ func (p weeklyReviewPort) Meetings(ctx context.Context, from, to time.Time, limi
 
 // weeklyReviewKBErr: a knowledge base switched off has nothing to read (no error); one not open yet is read later.
 func weeklyReviewKBErr(err error) error {
-	if errors.Is(err, errKBOff) {
+	if errors.Is(err, knowledge.ErrKBOff) {
 		return nil
 	}
 	return err

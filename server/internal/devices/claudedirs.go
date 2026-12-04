@@ -145,7 +145,7 @@ func (m *Machine) usageWindows() bool { return m.cfg.UsageWindows == nil || *m.c
 // hub is the hub's part (devices.connected: Codex settings, the sends it remembers; nil while it is not
 // connected: it is done again when it is), then, when own, the manager's own (Options.NodeCalls: the managed launchers
 // with their keys; not on a machine the hub says is another manager's now).
-func (m *Machine) configureNode(ctx context.Context, peer *rpc.Peer, hub *devicewire.ConnectedReply, own bool) {
+func (m *Machine) configureNode(ctx context.Context, peer *rpc.Peer, hub *devicewire.ConnectedReply, own bool) error {
 	dirs, configured := m.claudeDirsParams(ctx)
 	params := map[string]any{"machine_id": m.cfg.ID, "manager_id": nil, "claude_dirs": dirs, "claude_config_dirs": configured,
 		"claude_dirs_blocked": m.blockedClaudeDirsParam(ctx), "agent_dirs_blocked": m.blockedAgentDirsParam(ctx),
@@ -179,7 +179,7 @@ func (m *Machine) configureNode(ctx context.Context, peer *rpc.Peer, hub *device
 	if _, ok := params["hub_features"]; !ok {
 		params["hub_features"] = []string{}
 	}
-	m.configureWithPersonaSessionFilter(ctx, peer, params)
+	cfgErr := m.configureWithPersonaSessionFilter(ctx, peer, params)
 	var calls []devicewire.NodeCall
 	if hub != nil {
 		calls = hub.Calls
@@ -192,17 +192,20 @@ func (m *Machine) configureNode(ctx context.Context, peer *rpc.Peer, hub *device
 		if len(p) == 0 {
 			p = json.RawMessage(`{}`)
 		}
-		err := peer.Call(ctx, c.Method, p, nil)
+		cctx, cancel := context.WithTimeout(ctx, initialNodeCallWait)
+		err := peer.Call(cctx, c.Method, p, nil)
 		if f := c.Fallback; err != nil && f != nil && strings.Contains(err.Error(), "unknown method") {
 			if len(f.Params) == 0 {
 				f.Params = json.RawMessage(`{}`)
 			}
-			err = peer.Call(ctx, f.Method, f.Params, nil)
+			err = peer.Call(cctx, f.Method, f.Params, nil)
 		}
-		if err != nil {
+		cancel()
+		if err != nil && ctx.Err() == nil {
 			m.d.logf("[%s] %s: %v", m.cfg.ID, c.Method, err)
 		}
 	}
+	return cfgErr
 }
 
 // rememberClaudeDirs stores the directories the node found (claude.dirs event), added to what was known; blocked ones

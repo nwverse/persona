@@ -122,6 +122,7 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 		}
 	}
 	inboxCfg := s.inboxConfig(ctx)
+	haveFreshCfg := false
 	var preVeto *InboxReplyPolicySnapshot
 	var vetoErr error
 	if in.Action == suggestConfirm {
@@ -177,6 +178,9 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 			// reserving a send, and a second fresh read closes a policy transition during its model call.
 			vetoCfg, err := s.inboxConfigFresh(ctx)
 			if err != nil {
+				if !full {
+					return InboxItem{}, errAnswerOnly
+				}
 				return InboxItem{}, errReplyPolicyBlocked
 			}
 			b.mu.Lock()
@@ -194,6 +198,9 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 				vetoErr = s.vetoEditedReply(ctx, id, in, vetoCfg.ReplyPolicy)
 				freshCfg, err := s.inboxConfigFresh(ctx)
 				if err != nil {
+					if !full {
+						return InboxItem{}, errAnswerOnly
+					}
 					return InboxItem{}, errReplyPolicyDenied
 				}
 				b.mu.Lock()
@@ -228,6 +235,7 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 					return InboxItem{}, errReplyPolicyDenied
 				}
 				inboxCfg = freshCfg
+				haveFreshCfg = true
 			} else {
 				vetoPolicy := compileReplyPolicy(vetoCfg.ReplyPolicy)
 				b.mu.Lock()
@@ -238,6 +246,9 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 				}
 				freshCfg, err := s.inboxConfigFresh(ctx)
 				if err != nil {
+					if !full {
+						return InboxItem{}, errAnswerOnly
+					}
 					return InboxItem{}, errReplyPolicyBlocked
 				}
 				freshPolicy := compileReplyPolicy(freshCfg.ReplyPolicy)
@@ -276,6 +287,7 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 					}
 				}
 				inboxCfg = freshCfg
+				haveFreshCfg = true
 			}
 		} else if it != nil {
 			// Local to-do/conclusion operations need fresh configuration only when a visibility boundary is configured.
@@ -287,6 +299,7 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 				}
 			} else {
 				inboxCfg = freshCfg
+				haveFreshCfg = true
 			}
 		}
 	}
@@ -325,7 +338,7 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 	if in.Text != nil && strings.TrimSpace(*in.Text) != "" {
 		text = strings.TrimSpace(*in.Text)
 	}
-	if !full && (g == nil || in.Action != suggestConfirm || g.Kind == SuggestAgent || g.Kind == SuggestTodo || g.Kind == SuggestHandoff || g.Handback || len(g.Changes) > 0 || assistantwire.AsksAgent(text)) {
+	if !full && (g == nil || in.Action != suggestConfirm || g.Kind == SuggestAgent || g.Kind == SuggestTodo || g.Kind == SuggestHandoff || g.Handback || len(g.Changes) > 0 || !haveFreshCfg || inboxCfg.AgentPrefixesUnreadable || assistantwire.AsksAgentWith(text, inboxCfg.AgentPrefixes)) {
 		b.mu.Unlock()
 		return InboxItem{}, errAnswerOnly
 	}

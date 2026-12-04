@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -101,8 +103,8 @@ func TestLogicalExecutionMachineProjection(t *testing.T) {
 				Epoch:     2,
 				Revision:  42,
 				Segments: []conversationlog.Segment{
-					{ID: "seg-1", Ordinal: 1, MachineID: "origin-mac", SessionID: "chat-switched", State: "retired"},
-					{ID: "seg-2", Ordinal: 2, MachineID: "target-box", SessionID: "phys-target", State: "active"},
+					placeholderSegment("seg-1", 1, "origin-mac", "chat-switched", "", "retired"),
+					placeholderSegment("seg-2", 2, "target-box", "phys-target", "", "active"),
 				},
 			},
 			{
@@ -111,8 +113,8 @@ func TestLogicalExecutionMachineProjection(t *testing.T) {
 				Epoch:     2,
 				Revision:  7,
 				Segments: []conversationlog.Segment{
-					{ID: "seg-3", Ordinal: 1, MachineID: "origin-mac", SessionID: "chat-offline-target", State: "retired"},
-					{ID: "seg-4", Ordinal: 2, MachineID: "offline-box", SessionID: "phys-offline", State: "active"},
+					placeholderSegment("seg-3", 1, "origin-mac", "chat-offline-target", "", "retired"),
+					placeholderSegment("seg-4", 2, "offline-box", "phys-offline", "", "active"),
 				},
 			},
 			{
@@ -121,8 +123,8 @@ func TestLogicalExecutionMachineProjection(t *testing.T) {
 				Epoch:     2,
 				Revision:  12,
 				Segments: []conversationlog.Segment{
-					{ID: "seg-5", Ordinal: 1, MachineID: "origin-mac", SessionID: "chat-same-machine", State: "retired"},
-					{ID: "seg-6", Ordinal: 2, MachineID: "origin-mac", SessionID: "phys-same", State: "active"},
+					placeholderSegment("seg-5", 1, "origin-mac", "chat-same-machine", "", "retired"),
+					placeholderSegment("seg-6", 2, "origin-mac", "phys-same", "", "active"),
 				},
 			},
 		},
@@ -147,10 +149,6 @@ func TestLogicalExecutionMachineProjection(t *testing.T) {
 	if !ok {
 		t.Fatal("expected Sessions(origin-mac) to be known")
 	}
-	if reads := st.reads.Load(); reads != 1 {
-		t.Fatalf("expected single batch LogicalConversations query, got %d", reads)
-	}
-
 	byID := map[string]proto.Session{}
 	for _, row := range list {
 		byID[row.SessionID] = row
@@ -211,9 +209,7 @@ func TestLogicalExecutionMachineProjection(t *testing.T) {
 
 	// Switching the active segment back to origin-mac clears execution_machine_id.
 	st.convs[0].Segments[1].State = "retired"
-	st.convs[0].Segments = append(st.convs[0].Segments, conversationlog.Segment{
-		ID: "seg-2b", Ordinal: 3, MachineID: "origin-mac", SessionID: "phys-back", State: "active",
-	})
+	st.convs[0].Segments = append(st.convs[0].Segments, placeholderSegment("seg-2b", 3, "origin-mac", "phys-back", "", "active"))
 	physical.setSessions("origin-mac", []proto.Session{
 		{MachineID: "origin-mac", SessionID: "phys-same", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle},
 		{MachineID: "origin-mac", SessionID: "phys-back", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle},

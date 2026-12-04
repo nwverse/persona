@@ -26,10 +26,10 @@ import (
 //
 //   - only gated calls (and a few output filters): each call goes by its gate's rules (the first match: allow, confirm
 //     on the phone first with method, path and body on the card, or deny; none matching is confirmed); lark-cli's
-//     by its own risk level (larkcligate.go). Assistant bypass skips cards only for classified reads, ordinary
-//     writes, and calls allowed by configured or per-chat rules; explicit extension write confirmations,
-//     unconfigured Lark sends as the user, deletion and calls it cannot classify still ask. Non-Lark commands such as
-//     rm, git and tee remain outside this gate. Local redirect targets do not change a call's classification.
+//     by its own risk level (larkcligate.go). Assistant bypass skips cards only for classified reads and calls
+//     allowed by configured or per-chat rules; every other Lark write (#22539) and calls it cannot classify still
+//     ask. Non-Lark commands such as rm, git and tee remain outside this gate. Local redirect targets do not
+//     change a call's classification.
 //     Opaque execution requires confirmation when the
 //     command text names the CLI (including paths or interpreter code), or an expansion supplies
 //     a command name. A script file with no CLI name in the command text is outside this gate:
@@ -126,15 +126,28 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 	remote := n.isRemoteRuntimeSession(session)
 	confirmWrites := inSpace || remote
 	mode, _ := n.modesOf(session)
-	bypass := !confirmWrites && mode == proto.ModeBypass && n.isAssistantSession(session) && n.guestOf(session) == nil
+	guest := n.guestOf(session) != nil
+	bypass := !confirmWrites && mode == proto.ModeBypass && n.isAssistantSession(session) && !guest
+	origin, launchCwd := n.assistantOriginCwd(session)
+	effectivePolicy := cfg.Policy
+	if n.assistantLarkInvalid() {
+		effectivePolicy = proto.CommandGatePolicy{}
+	}
+	downloadOpts := larkDownloadOpts{
+		remote:      remote,
+		relaxedPath: effectivePolicy.AllowLocalDownloadPaths && !remote && !inSpace && origin != originInbox && !guest,
+		cwd:         cwd,
+		home:        n.home,
+		stateDirs:   []string{n.dir, identity.DataDir(n.home)},
+		secretCheck: n.inboxSecretPathDeniedIn,
+	}
 	// Only bypass reads file-driven read loops and notes through path variables as what they are (#15860): every
 	// other mode keeps the usual reading and its cards.
 	analysisCommand := normalizeLarkCommandRelaxed(command, cwd, cfg.Gates, nil, bypass)
-	v := classifyLarkRelaxed(command, cfg.Gates, cwd, n.larkCLIRisk(cfg), n.larkTrustedPATH(cfg), bypass)
+	v := classifyLarkRelaxedWithPolicy(command, cfg.Gates, cwd, n.larkCLIRisk(cfg), n.larkTrustedPATH(cfg), bypass, downloadOpts)
 	if n.assistantLarkInvalid() && (len(v.calls) > 0 || len(v.unread) > 0 || v.unknown || v.cliWrite) {
 		return larkCheckOutcome{decision: "deny", reason: i18n.T(i18n.From(ctx), "node-larkgate.refresh_unavailable")}, nil
 	}
-	origin, launchCwd := n.assistantOriginCwd(session)
 	if !remote && v.deny == "" && !v.unparsed && !v.unsure && len(v.calls) == 0 && len(v.unread) == 1 {
 		g := cfg.Gates[v.unread[0]]
 		if gateUsagePipeline(command, cfg.Gates, g.Command) {
@@ -209,7 +222,7 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 					"或者用 -o 写到 /tmp。这样手机上能逐条确认，确认过的才发得出去。"}, nil
 			}
 		}
-		// Classified reads and ordinary writes can be mixed with non-Lark commands in bypass.
+		// Classified reads can be mixed with non-Lark commands in bypass; a write asks (#22539).
 		// Unknown CLI-related execution or an expanded command name must ask; ordinary
 		// interpreter calls and argument substitutions without a CLI name stay outside this gate.
 		// Proxy-authenticated writes above must remain standalone so their one-use grants cannot be lost.
@@ -251,7 +264,7 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 				bypassed = append(bypassed, c)
 				continue
 			}
-			decision = "confirm" // hard boundaries and explicit extension write confirmations still ask
+			decision = "confirm" // every Lark write asks the owner, whatever the permission mode (#22539)
 		}
 		if decision == "allow" && confirmWrites && !larkCallRead(cfg.Gates, c) {
 			decision = "confirm"

@@ -54,6 +54,9 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 				// owner's general ones, never a sensitive one from elsewhere): read-only, nothing of the space goes back.
 				if text != "" {
 					text = s.withStandingMemory(ctx, p.MachineID, p.SessionID, text)
+					if section := s.conversationTopicsSection(ctx, p.MachineID, p.SessionID, track); section != "" {
+						text = appendSnapshotSection(text, section)
+					}
 				}
 			}
 			return s.contextResult(ctx, p, text, "", false)
@@ -69,6 +72,12 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		}
 		// Leader sessions: attach bound-project extension memory and active scoped user decisions on start/resume/compaction.
 		snapshot = s.withLeaderMemory(ctx, p.MachineID, p.SessionID, snapshot)
+		// Current logical conversation's own bounded Conversation Topics summary (empty-state zero cost, fail-open).
+		if !background && mainKnown {
+			if section := s.conversationTopicsSection(ctx, p.MachineID, p.SessionID, ""); section != "" {
+				snapshot = appendSnapshotSection(snapshot, section)
+			}
+		}
 	}
 	modelLed := s.modelLedOrchestration(ctx)
 	c := prompts.AssistantContext{ScheduledWorkPlan: cleanRound && s.settings(ctx).workGuideOn(), ModelLed: modelLed, Snapshot: snapshot, Owner: s.owner(ctx),
@@ -479,7 +488,7 @@ func (s *Service) takeSnapshot(done chan struct{}) {
 	snap.Unaccepted, snap.UnacceptedTotal = s.snapshotUnaccepted(ctx, loc)
 	snap.Plans, snap.PlansTotal = s.snapshotPlans(ctx, loc, now)
 	snap.Asked = s.snapshotAsked(ctx)
-	if e, err := s.kbGet(ctx); err == nil {
+	if e, err := s.knowledge.Get(ctx); err == nil {
 		snap.KB = e.Prompt(6, 8)
 	}
 	snap.FollowingEnabled = s.inboxConfig(ctx).Agent.Enabled && s.inboxReady(ctx) == nil

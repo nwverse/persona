@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -51,6 +53,51 @@ func (s *Service) taskModelBaseline(ctx context.Context, machine string) (ModelB
 	// An inherited launcher is still the user's resolved backend. Never replace it with an arbitrary local default;
 	// normal validation reports the authoritative unavailable configuration when no explicit substitute fits.
 	return local, nil
+}
+
+// recoverTaskLauncher applies Main chat's launcher recovery to an admitted task on the assistant's own computer.
+// Keep the inherited binding if its launcher returns. A configured substitute runs with its own defaults;
+// otherwise normal task validation still decides whether the original binding can run.
+func (s *Service) recoverTaskLauncher(ctx context.Context, machine string, b ModelBinding) (ModelBinding, error) {
+	name := strings.TrimPrefix(b.Provider, "launcher.")
+	r := s.mainChatFitState(ctx, machine, name, false)
+	if r.fit == mainChatFits && !r.verified && r.discoveryErr == nil {
+		// Unlike a conversation turn, a task treats a successfully read catalog without the launcher as absence.
+		if picker, fits, known := s.taskLauncherCatalog(ctx, machine, name); known && !slices.ContainsFunc(picker, func(l ConfiguredLauncher) bool { return l.Name == name }) {
+			r = mainChatFitResult{fit: mainChatGone, transient: true, launchers: fits}
+		}
+	}
+	if r.fit != mainChatGone || r.discoveryErr != nil {
+		return b, nil // present, refused for another reason, or unknown: normal validation decides
+	}
+	wait, fallbacks := s.launcherRecovery(ctx, machine, name)
+	if deadline, ok := ctx.Deadline(); ok {
+		// Leave time for launch validation and dispatch in the same run context.
+		const dispatchReserve = 15 * time.Second
+		wait = min(wait, time.Until(deadline)-dispatchReserve)
+	}
+	refresh := r.transient && wait > 0
+	if refresh {
+		r = s.waitMainChatLauncher(ctx, machine, name, wait)
+	}
+	if err := ctx.Err(); err != nil {
+		return b, err
+	}
+	if r.fit != mainChatGone || r.discoveryErr != nil {
+		return b, nil
+	}
+	if !refresh && r.launchers == nil {
+		r.launchers, r.discoveryErr = s.assistantLaunchers(ctx, machine)
+		if r.discoveryErr != nil {
+			return b, nil
+		}
+	}
+	d, _ := s.device(ctx, machine)
+	kind := s.mainChatLauncherKind(ctx, machine, name)
+	if replacement := s.mainChatInstead(ctx, d, name, kind, r.launchers, fallbacks); replacement != "" {
+		return ModelBinding{Provider: launcherProvider(replacement), PermissionMode: b.PermissionMode}, nil
+	}
+	return b, nil
 }
 
 type taskLauncherIdentity struct{ Agent, Source, BaseURL, Model string }

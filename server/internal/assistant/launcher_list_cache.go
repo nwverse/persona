@@ -11,9 +11,12 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-// launcherListCacheTTL is how long a machine's ordinary launchers.list answer is reused by the manager
-// before querying its node again (matching the node's 1-minute shell cache and models_quota.go's quotaFresh).
-var launcherListCacheTTL = time.Minute
+var (
+	launcherListCacheTTL = time.Minute // matches the node's shell cache and models_quota.go's quotaFresh
+	// Keep serving a recent answer while a slow node refreshes, and space out retries after failure (#22229).
+	launcherListStaleMax   = 10 * time.Minute
+	launcherListFailureTTL = 30 * time.Second
+)
 
 type launcherListCacheKey struct {
 	machine string
@@ -26,20 +29,28 @@ type launcherListEntry struct {
 	connectedAt time.Time
 }
 
+type launcherListFailure struct {
+	err         error
+	at          time.Time
+	connectedAt time.Time
+}
+
 type launcherListFlight struct {
-	id        uint64
-	gen       uint64
-	allGen    uint64
-	ver       uint64
-	connAt    time.Time
-	waiters   int
-	abandoned bool
-	cancel    context.CancelFunc
+	id         uint64
+	gen        uint64
+	allGen     uint64
+	ver        uint64
+	connAt     time.Time
+	background bool // a stale read started this fetch, so it can finish without waiters
+	waiters    int
+	abandoned  bool
+	cancel     context.CancelFunc
 }
 
 type launcherListCache struct {
 	mu         sync.Mutex
 	entries    map[launcherListCacheKey]launcherListEntry
+	failures   map[launcherListCacheKey]launcherListFailure
 	entryVer   map[launcherListCacheKey]uint64
 	nextSeq    map[launcherListCacheKey]uint64
 	storedSeq  map[launcherListCacheKey]uint64
@@ -57,7 +68,10 @@ type launcherListCache struct {
 type launcherListReadOpts struct {
 	host       string
 	refresh    bool // explicit forced refresh: sends refresh:true, bypasses cache, backfills cache on success
-	bypassRead bool // bypass positive cache without sending refresh:true (used by zshrc snapshot refresh)
+	bypassRead bool // bypass cache without sending refresh:true (used by zshrc snapshot refresh)
+	// retryFailed: a start's read (withLauncherStartRead). A remembered failure is not its answer: it asks the node
+	// (or joins the fetch in flight), as a start is about to ask that computer anyway. A stale answer still serves.
+	retryFailed bool
 }
 
 func (c *launcherListCache) nowTime() time.Time {
@@ -67,19 +81,40 @@ func (c *launcherListCache) nowTime() time.Time {
 	return time.Now()
 }
 
-func (c *launcherListCache) getLocked(key launcherListCacheKey, connAt time.Time) (json.RawMessage, bool) {
-	if launcherListCacheTTL <= 0 || c.entries == nil {
+// getLocked returns a usable answer and whether it is stale.
+func (c *launcherListCache) getLocked(key launcherListCacheKey, connAt time.Time) (raw json.RawMessage, stale bool) {
+	if launcherListCacheTTL <= 0 {
 		return nil, false
 	}
 	entry, ok := c.entries[key]
 	if !ok {
 		return nil, false
 	}
-	if !entry.connectedAt.Equal(connAt) || c.nowTime().Sub(entry.at) >= launcherListCacheTTL {
+	age := c.nowTime().Sub(entry.at)
+	if !entry.connectedAt.Equal(connAt) || age >= max(launcherListCacheTTL, launcherListStaleMax) {
 		delete(c.entries, key)
 		return nil, false
 	}
-	return entry.raw, true
+	return entry.raw, age >= launcherListCacheTTL
+}
+
+func (c *launcherListCache) failureLocked(key launcherListCacheKey, connAt time.Time) error {
+	failure, ok := c.failures[key]
+	if !ok {
+		return nil
+	}
+	if !failure.connectedAt.Equal(connAt) || c.nowTime().Sub(failure.at) >= launcherListFailureTTL {
+		delete(c.failures, key)
+		return nil
+	}
+	return failure.err
+}
+
+func (c *launcherListCache) storeFailureLocked(key launcherListCacheKey, connAt time.Time, err error) {
+	if c.failures == nil {
+		c.failures = map[launcherListCacheKey]launcherListFailure{}
+	}
+	c.failures[key] = launcherListFailure{err: err, at: c.nowTime(), connectedAt: connAt}
 }
 
 func (c *launcherListCache) allocSeqLocked(key launcherListCacheKey) uint64 {
@@ -113,6 +148,7 @@ func (c *launcherListCache) storeLocked(key launcherListCacheKey, raw json.RawMe
 	}
 	c.entryVer[key]++
 	c.storedSeq[key] = seq
+	delete(c.failures, key)
 	delete(c.flights, key)
 }
 
@@ -122,6 +158,7 @@ func (c *launcherListCache) invalidate(machine string) {
 	if machine == "" {
 		c.allGen++
 		clear(c.entries)
+		clear(c.failures)
 		clear(c.flights)
 		return
 	}
@@ -132,6 +169,11 @@ func (c *launcherListCache) invalidate(machine string) {
 	for k := range c.entries {
 		if k.machine == machine {
 			delete(c.entries, k)
+		}
+	}
+	for k := range c.failures {
+		if k.machine == machine {
+			delete(c.failures, k)
 		}
 	}
 	for k := range c.flights {
@@ -200,9 +242,8 @@ func launcherListFetchTimeout(ctx context.Context) time.Duration {
 	return timeout
 }
 
-// cachedLauncherList reads a machine's launchers.list response through the manager's per-machine
-// short-TTL cache and singleflight group. Explicit refreshes bypass the positive cache, forward
-// refresh:true to the node, and backfill the cache on success. Failed or timed-out reads are never cached.
+// cachedLauncherList shares node reads by machine and host. Ordinary reads can serve a stale answer
+// while a refresh runs or a recent failure delays retrying. Explicit refreshes and bypass reads ask the node directly.
 func (s *Service) cachedLauncherList(ctx context.Context, machine string, opts launcherListReadOpts, out any) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -214,9 +255,9 @@ func (s *Service) cachedLauncherList(ctx context.Context, machine string, opts l
 	}
 	key := launcherListCacheKey{machine: cacheMachine, host: opts.host}
 	connAt := s.deviceConnectedAt(cacheMachine)
+	c.mu.Lock()
 
 	if opts.refresh || opts.bypassRead {
-		c.mu.Lock()
 		gen, allGen := c.gen[cacheMachine], c.allGen
 		seq := c.allocSeqLocked(key)
 		if opts.refresh {
@@ -252,37 +293,54 @@ func (s *Service) cachedLauncherList(ctx context.Context, machine string, opts l
 		return unmarshalLauncherList(raw, out)
 	}
 
-	c.mu.Lock()
-	if raw, hit := c.getLocked(key, connAt); hit {
+	raw, stale := c.getLocked(key, connAt)
+	if raw != nil && !stale {
 		c.mu.Unlock()
 		return unmarshalLauncherList(raw, out)
+	}
+	if err := c.failureLocked(key, connAt); err != nil && !opts.retryFailed {
+		c.mu.Unlock()
+		if stale {
+			return unmarshalLauncherList(raw, out)
+		}
+		return err
 	}
 	f := c.flights[key]
 	if f != nil && !f.connAt.Equal(connAt) {
 		delete(c.flights, key)
 		f = nil
 	}
+	if stale && f != nil {
+		c.mu.Unlock()
+		return unmarshalLauncherList(raw, out)
+	}
 	if f == nil {
 		c.nextFlight++
 		f = &launcherListFlight{
-			id:     c.nextFlight,
-			gen:    c.gen[cacheMachine],
-			allGen: c.allGen,
-			ver:    c.entryVer[key],
-			connAt: connAt,
+			id:         c.nextFlight,
+			gen:        c.gen[cacheMachine],
+			allGen:     c.allGen,
+			ver:        c.entryVer[key],
+			connAt:     connAt,
+			background: stale,
 		}
 		if c.flights == nil {
 			c.flights = map[launcherListCacheKey]*launcherListFlight{}
 		}
 		c.flights[key] = f
 	}
-	f.waiters++
+	if !stale {
+		f.waiters++
+	}
 	sfKey := fmt.Sprintf("%s\x00%s\x00%d", key.machine, key.host, f.id)
 	onEnter := c.onFlightEnter
-	c.mu.Unlock()
 
-	timeout := launcherListFetchTimeout(ctx)
 	detachedBase := context.WithoutCancel(ctx)
+	timeoutCtx := ctx
+	if stale {
+		timeoutCtx = detachedBase
+	}
+	timeout := launcherListFetchTimeout(timeoutCtx)
 	ch := c.group.DoChan(sfKey, func() (any, error) {
 		c.mu.Lock()
 		if f.abandoned {
@@ -292,12 +350,16 @@ func (s *Service) cachedLauncherList(ctx context.Context, machine string, opts l
 			c.mu.Unlock()
 			return nil, context.Canceled
 		}
-		if raw, hit := c.getLocked(key, f.connAt); hit && c.gen[cacheMachine] == f.gen && c.allGen == f.allGen {
-			if c.flights[key] == f {
-				delete(c.flights, key)
+		// Only recheck an entry from this connection. This flight may have lost its slot to a reconnect.
+		entry, ok := c.entries[key]
+		if ok && entry.connectedAt.Equal(f.connAt) && c.gen[cacheMachine] == f.gen && c.allGen == f.allGen {
+			if raw, stale := c.getLocked(key, f.connAt); raw != nil && !stale {
+				if c.flights[key] == f {
+					delete(c.flights, key)
+				}
+				c.mu.Unlock()
+				return raw, nil
 			}
-			c.mu.Unlock()
-			return raw, nil
 		}
 		fetchCtx, cancel := context.WithTimeout(detachedBase, timeout)
 		f.cancel = cancel
@@ -310,17 +372,25 @@ func (s *Service) cachedLauncherList(ctx context.Context, machine string, opts l
 		if c.flights[key] == f {
 			delete(c.flights, key)
 		}
-		if err == nil && json.Valid(raw) && !f.abandoned &&
+		if !f.abandoned &&
 			c.gen[cacheMachine] == f.gen && c.allGen == f.allGen && c.entryVer[key] == f.ver &&
 			c.refreshing[key] == 0 &&
 			s.deviceConnectedAt(cacheMachine).Equal(f.connAt) {
-			c.storeLocked(key, raw, f.connAt, seq)
+			if err == nil {
+				c.storeLocked(key, raw, f.connAt, seq)
+			} else if !errors.Is(err, context.Canceled) {
+				c.storeFailureLocked(key, f.connAt, err)
+			}
 		}
 		c.mu.Unlock()
 		return raw, err
 	})
+	c.mu.Unlock()
 	if onEnter != nil {
 		onEnter(key)
+	}
+	if stale {
+		return unmarshalLauncherList(raw, out)
 	}
 
 	select {
@@ -339,7 +409,7 @@ func (s *Service) cachedLauncherList(ctx context.Context, machine string, opts l
 	case <-ctx.Done():
 		c.mu.Lock()
 		f.waiters--
-		if f.waiters == 0 {
+		if f.waiters == 0 && !f.background {
 			f.abandoned = true
 			if f.cancel != nil {
 				f.cancel()
