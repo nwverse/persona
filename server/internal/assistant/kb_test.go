@@ -427,4 +427,3 @@ func TestKBKeptAsTheHubSays(t *testing.T) {
 		t.Fatalf("off at the hub: %v", err)
 	}
 }
-
