@@ -1359,7 +1359,7 @@ export struct FoldInspectorPanel {
                           this.telemetryGaugeTint(gpu.utilizationPercent >= 0 ? gpu.utilizationPercent : Math.max(0, gpu.memoryPercent), 75, 90),
                           'fold.workbench.machine.gpu.' + machine.id + '.' + String(gpu.index)
                         )
-                      }, (gpu: MachineGpuReading) => String(gpu.index) + ':' + gpu.name + ':' + String(gpu.utilizationPercent) + ':' + String(gpu.memoryUsedBytes) + ':' + String(gpu.tempC))
+                      }, (gpu: MachineGpuReading) => String(gpu.index) + ':' + gpu.name + ':' + String(gpu.utilizationPercent) + ':' + String(gpu.memoryUsedBytes) + ':' + String(gpu.memoryTotalBytes) + ':' + String(gpu.tempC))
                     }
                     .width('100%')
                     .alignItems(HorizontalAlign.Start)

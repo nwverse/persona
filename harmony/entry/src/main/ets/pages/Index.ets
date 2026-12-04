@@ -2925,8 +2925,12 @@ struct Index {
     else if (this.model.appearance === 2) this.environment.dark = true;
   }
   @Monitor('detailModel.connected') chatMenuConnectionChanged(): void { if (!this.detailModel.connected && (this.chatTitleMenuVisible || this.chatBodyMenuVisible)) this.dismissChatActions(); }
-  @Monitor('detailModel.selected', 'detailModel.connected') inChatScreenContextChanged(): void {
-    if (this.inChatScreenOpen && (!this.detailModel.connected || !this.detailModel.isChat() || (this.inChatScreenRow && this.detailModel.selected.machine !== this.inChatScreenRow.id))) {
+  @Monitor('detailModel', 'detailModel.selected', 'detailModel.connected', 'shownName') inChatScreenContextChanged(): void {
+    if (!this.inChatScreenOpen) return;
+    const onChatRoute = this.shownName === 'session' || this.shownName === 'conversation';
+    const sessionMismatch = !!this.inChatScreenSession && this.detailModel.selected.key() !== this.inChatScreenSession.key();
+    const machineMismatch = !!this.inChatScreenRow && this.detailModel.selected.machine !== this.inChatScreenRow.id;
+    if (!onChatRoute || !this.detailModel.connected || !this.detailModel.isChat() || sessionMismatch || machineMismatch) {
       this.closeInChatScreen();
     }
   }
@@ -3389,6 +3393,7 @@ struct Index {
   private showInChatSplitScreen(): boolean {
     return this.wide() &&
       resolveInChatScreenMode(this.wide()) === 'split' &&
+      (this.shownName === 'session' || this.shownName === 'conversation') &&
       this.inChatScreenOpen &&
       !!this.inChatScreenRow &&
       this.detailModel.connected &&
@@ -3399,6 +3404,7 @@ struct Index {
   }
   private confirmStopWorkspaceRecording(item: ActiveHubRecording): void {
     const owner = this.model;
+    const scope = owner.scope(), generation = owner.connectionGeneration();
     this.getUIContext().showAlertDialog({
       title: tr('supervision_meeting_stop_title'),
       message: tr('supervision_meeting_stop_body'),
@@ -3407,8 +3413,10 @@ struct Index {
         value: tr('supervision_meeting_stop'),
         fontColor: Colors.danger,
         action: () => {
+          if (!owner.owns(generation, scope)) return;
           Haptics.attention();
           void this.activeRecordings.stopRecording(owner, item.id).then((state) => {
+            if (!owner.owns(generation, scope)) return;
             if (!state && this.activeRecordings.lastError) {
               toastCenter.error(tr(this.activeRecordings.lastError));
             }
@@ -7123,7 +7131,7 @@ struct Index {
           ComputerScreenPage({
             model: this.detailModel,
             row: this.inChatScreenRow!,
-            active: this.inChatScreenOpen,
+            active: this.inChatScreenOpen && (this.shownName === 'session' || this.shownName === 'conversation'),
             fromSession: this.inChatScreenSession,
             onMinimizePip: () => this.closeInChatScreen(),
             onHandBack: (session: ResourceRow) => {
@@ -7598,7 +7606,7 @@ struct Index {
       detentSelection:this.chatForward.expanded ? SheetSize.LARGE : forwardRestingDetent,
       preferType:SheetType.BOTTOM,dragBar:true,showClose:false,
       onDisappear:():void => { if (this.chatForward.isChoosing(this.detailModel)) this.chatForward.cancelPicker(); }})
-    Column().width(0).height(0).bindSheet(this.inChatScreenOpen && !this.wide() && !!this.inChatScreenRow, this.inChatScreenPanelContent(true), {
+    Column().width(0).height(0).bindSheet(this.inChatScreenOpen && !this.wide() && !!this.inChatScreenRow && (this.shownName === 'session' || this.shownName === 'conversation'), this.inChatScreenPanelContent(true), {
       height: SheetSize.LARGE,
       preferType: SheetType.BOTTOM,
       showClose: false,

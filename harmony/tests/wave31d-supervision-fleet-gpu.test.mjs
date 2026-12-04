@@ -60,12 +60,17 @@ const stubs = new Map([
           const pins = (mgrPrefs && mgrPrefs.pins && mgrPrefs.pins.sessions) ||
             (hubPrefs && hubPrefs.pins && hubPrefs.pins.sessions) ||
             (input.pins && input.pins.sessions) || [];
+          const spacePins = (mgrPrefs && mgrPrefs.pins && mgrPrefs.pins.spaces) ||
+            (hubPrefs && hubPrefs.pins && hubPrefs.pins.spaces) ||
+            (input.pins && input.pins.spaces) || [];
           const fullKey = mgr ? mgr + '|' + key : key;
           const idx = pins.findIndex((p) => p === key || p === fullKey);
+          const spaceKey = s.space ? (mid ? mid + '/' + s.space : s.space) : '';
+          const spacePinned = !!spaceKey && spacePins.includes(spaceKey);
           const coreId = group
             ? group + '|' + (mgr ? mgr + '|' + mid + '|' + sid : key)
             : (mgr ? mgr + '|' + mid + '|' + sid : key);
-          if (idx >= 0) pinned.push({ coreId, idx });
+          if (idx >= 0 || spacePinned) pinned.push({ coreId, idx: idx >= 0 ? idx : 100000 });
           else unpinned.push(coreId);
         }
         pinned.sort((a, b) => a.idx - b.idx);
@@ -662,4 +667,116 @@ test('6. DemoRepository fixtures & 4-locale supervision_fleet_gpu.json parity', 
     if (!expectedKeys) expectedKeys = keys.slice().sort();
     else assert.deepEqual(keys.slice().sort(), expectedKeys, `${locale} keys must match base`);
   }
+});
+
+test('7. Review regression: Blocking #1-#4 and Polish #1-#7 invariants', async () => {
+  // Blocking #1: AgentListPage ForEach/Repeat keys include pinnedReordering and pinned row order/canMovePin state
+  const listSrc = readEts('components/AgentListPage.ets');
+  assert.match(listSrc, /binding\.value\.id === 'pinned'[\s\S]*this\.pinnedReordering[\s\S]*binding\.rows\.map/);
+  assert.match(listSrc, /Repeat<SpaceListLine>[\s\S]*line\.group\.value\.id === 'pinned'[\s\S]*this\.pinnedReordering[\s\S]*canMovePin/);
+  assert.match(listSrc, /Repeat<BoundAgentRow>[\s\S]*binding\.value\.id === 'pinned'[\s\S]*this\.pinnedReordering[\s\S]*canMovePin/);
+
+  // Blocking #2: AgentWorkspace.ownerPinnedRows ignores space-pinned rows
+  const sOnly = ResourceRow.from({ id: 's-only', session_id: 's-only', machine_id: 'm1', manager: 'work', space: 'UnpinnedSpace', title: 'Only Session Pin', state: 'idle' }, 'session');
+  const sViaSpace = ResourceRow.from({ id: 's-space', session_id: 's-space', machine_id: 'm1', manager: 'work', space: 'PinnedSpace', title: 'Space Pinned', state: 'idle' }, 'session');
+  sOnly.machine = 'm1'; sOnly.session = 's-only'; sOnly.manager = 'work';
+  sViaSpace.machine = 'm1'; sViaSpace.session = 's-space'; sViaSpace.manager = 'work';
+  const { client: spaceClient } = makeClient(async (path, method) => {
+    if (path === '/api/v1/pins' && method === 'GET') {
+      return { spaces: ['m1/PinnedSpace'], sessions: ['m1/s-only'] };
+    }
+    if (path === '/api/v1/mutes' && method === 'GET') return { spaces: [], sessions: [], allowed: [] };
+    return {};
+  }, { sessions: [sOnly, sViaSpace], selected: sOnly });
+  const ws2 = new AgentWorkspace();
+  try {
+    await ws2.open(spaceClient);
+    const pinnedGroup = ws2.groups.find((g) => g.id === 'pinned');
+    assert.deepEqual(pinnedGroup?.rows.map((r) => r.id), ['s-only', 's-space']);
+    assert.equal(ws2.isPinned(sOnly), true);
+    assert.equal(ws2.isPinned(sViaSpace), false);
+    assert.equal(ws2.canMovePin(sOnly, 'down'), false, 'must not enable Move Down toward a space-pinned neighbor');
+    assert.equal(ws2.canMovePin(sViaSpace, 'up'), false);
+  } finally {
+    ws2.hide();
+  }
+
+  // Blocking #3: Index.ets in-chat screen monitor, route gating, same-machine session switch guard
+  const indexSrc = readEts('pages/Index.ets');
+  assert.match(indexSrc, /@Monitor\('detailModel', 'detailModel\.selected', 'detailModel\.connected', 'shownName'\)\s+inChatScreenContextChanged/);
+  assert.match(indexSrc, /this\.detailModel\.selected\.key\(\) !== this\.inChatScreenSession\.key\(\)/);
+  assert.match(indexSrc, /showInChatSplitScreen\(\): boolean[\s\S]*this\.shownName === 'session' \|\| this\.shownName === 'conversation'/);
+
+  // Blocking #4 + Polish #1, #6: KnowledgeWorkspacePage guards activeRecordings by !this.row || initialKind === 'recordings', touch target, and ownership check
+  const kwSrc = readEts('components/KnowledgeWorkspacePage.ets');
+  const activeRecCalls = kwSrc.match(/this\.activeRecordings\.(configure|refresh)\(/g) || [];
+  assert.equal(activeRecCalls.length, 5);
+  assert.equal((kwSrc.match(/if \(!this\.row \|\| this\.initialKind === 'recordings'\)/g) || []).length, 4);
+  assert.match(kwSrc, /if \(this\.initialKind === 'recordings' && !this\.row\) \{\s*this\.loadRecordings\(\)\.catch\(\(\) => undefined\);\s*this\.activeRecordings\.refresh\(this\.model\)/);
+  const stopBtnIdx = kwSrc.indexOf("recordings.active.stop.");
+  assert.ok(stopBtnIdx > 0);
+  const stopBtnSlice = kwSrc.slice(Math.max(0, stopBtnIdx - 700), stopBtnIdx + 30);
+  assert.match(stopBtnSlice, /\.responseRegion\(ButtonStyles\.barTouchRegion\(Tokens\.controlCompact\)\)/);
+  assert.match(kwSrc, /confirmStopActiveRecording[\s\S]*owner\.owns\(generation, scope\)/);
+  assert.match(indexSrc, /confirmStopWorkspaceRecording[\s\S]*owner\.owns\(generation, scope\)/);
+
+  // Polish #2: extractCardProvenance uses fallbackResolution for already: true responses
+  const fallbackProv = fleet.extractCardProvenance({ interaction: { id: 'ix1' } }, { answered_by: 'assistant' });
+  assert.equal(fallbackProv.answeredBy, 'assistant');
+  assert.match(readEts('components/InteractionDecisionForm.ets'), /extractCardProvenance\(Wire\.parse\(this\.request\.raw\), this\.request\.resolution\)/);
+
+  // Polish #3 & #4: KnowledgeRecording keepReminder only clears reminder on success, resets keepingReminder, and deduplicates handleRemoteStop
+  let keepShouldFail = true;
+  let stopCalls = 0;
+  const { client: recClient } = makeClient(async (path, method) => {
+    if (path === '/api/v1/recordings/rec-1/keep' && method === 'POST') {
+      if (keepShouldFail) throw new Error('keep_failed');
+      return { kept: true };
+    }
+    return {};
+  });
+  const kr = new KnowledgeRecording(new NativeRecording());
+  await kr.open(recClient, 'work', {});
+  kr.entry = {
+    id: 'rec-1', title: 'Sync', kind: 'meeting', createdAt: '', startedAt: '', endedAt: '',
+    duration: 10, audioBytes: 0, path: '', transcript: '', captureState: 'recording',
+    transcriptionState: 'idle', uploadState: 'idle', error: '', uploadError: '',
+    uploadBody: undefined, serverStatus: '', serverRevision: 0, revision: 1,
+    roomRole: 'listener', askedTranscription: 'hub', effectiveTranscription: 'hub',
+    profileId: 'hub-1', hubId: 'hub-1', managerId: 'work', privateMeeting: false, interrupted: false
+  };
+  kr.captureState = 'recording';
+  kr.hubAudio.reminderReason = 'quiet';
+  kr.hubAudio.reminderMinutes = 20;
+
+  assert.equal(await kr.keepReminder(), false);
+  assert.equal(kr.hubAudio.reminderReason, 'quiet', 'failed /keep must retain reminder banner');
+  assert.equal(kr.keepingReminder, false);
+
+  keepShouldFail = false;
+  assert.equal(await kr.keepReminder(), true);
+  assert.equal(kr.hubAudio.reminderReason, '', 'succeeded /keep must clear reminder banner');
+  assert.equal(kr.keepingReminder, false);
+
+  let releaseStop;
+  kr.stop = async () => {
+    stopCalls++;
+    await new Promise((res) => { releaseStop = res; });
+    kr.captureState = 'stopped';
+    if (kr.entry) kr.entry.captureState = 'stopped';
+    return true;
+  };
+  const p1 = kr.handleRemoteStop();
+  const p2 = kr.handleRemoteStop();
+  assert.equal(stopCalls, 1, 'back-to-back stop & recording_stopped frames must not call stop() twice');
+  releaseStop();
+  assert.equal(await p1, true);
+  assert.equal(await p2, false);
+  await kr.dispose();
+  assert.equal(kr.keepingReminder, false);
+
+  // Polish #5 & #7: AssistantNotificationsPage onModelScopeChanged configures activeRecordings; GPU ForEach includes memoryTotalBytes
+  assert.match(readEts('components/AssistantNotificationsPage.ets'), /onModelScopeChanged\(\): void \{[\s\S]*this\.activeRecordings\.configure\(this\.model\)/);
+  assert.match(readEts('components/MachineDirectory.ets'), /String\(gpu\.memoryUsedBytes\) \+ ':' \+ String\(gpu\.memoryTotalBytes\)/);
+  assert.match(readEts('components/FoldInspectorPanel.ets'), /String\(gpu\.memoryUsedBytes\) \+ ':' \+ String\(gpu\.memoryTotalBytes\)/);
 });

@@ -2278,7 +2278,7 @@ export struct InteractionDecisionForm {
   }
 
   private resolvedProvenance(): string {
-    const provenance = extractCardProvenance(Wire.parse(this.request.raw));
+    const provenance = extractCardProvenance(Wire.parse(this.request.raw), this.request.resolution);
     const parts: string[] = [];
     const bySpec = describeAnsweredBy(provenance.answeredBy);
     if (bySpec) {

@@ -263,6 +263,7 @@ export class KnowledgeRecording {
   private forgetEpochs: Map<string, number> = new Map<string, number>();
   private locallyDeletedIds: Set<string> = new Set<string>();
   private activeEntryTasks: Set<string> = new Set<string>();
+  private remoteStoppingIds: Set<string> = new Set<string>();
   private activeTranscriptionId: string = '';
 
   constructor(platform: NativeRecording) {
@@ -274,6 +275,7 @@ export class KnowledgeRecording {
   async dispose(): Promise<void> {
     try { await this.stopForBackground(); } catch (_) { }
     this.clearAudio(); this.room.detach(); this.speakerRevision++; this.speakerChanging=false; this.openRevision++; this.activeTask++;
+    this.remoteStoppingIds.clear(); this.keepingReminder = false; this.endedElsewhereNotice = false;
     this.local = undefined; this.root = undefined; this.context = undefined; this.ownerManager = '';
     this.activeTranscriptionId = '';
     this.entries = []; this.entry = undefined; this.transcript = '';
@@ -388,7 +390,7 @@ export class KnowledgeRecording {
       await this.platform.stop().catch(() => undefined);
     }
     if (this.activeTranscriptionId || this.transcriptionState === 'transcribing') await this.cancelTranscription().catch(() => undefined);
-    this.clearAudio(); this.room.detach(); this.roomSpeechProblem=''; this.endedElsewhereNotice = false; this.speakerRevision++; this.speakerChanging=false;
+    this.clearAudio(); this.room.detach(); this.roomSpeechProblem=''; this.endedElsewhereNotice = false; this.keepingReminder = false; this.remoteStoppingIds.clear(); this.speakerRevision++; this.speakerChanging=false;
     const revision = ++this.openRevision;
     this.root = client; this.context = context; this.ownerManager = ownerManager || client.profile.manager;
     this.local = undefined;
@@ -469,7 +471,7 @@ export class KnowledgeRecording {
     this.entry = selected; this.transcript = selected.transcript; this.captureState = selected.captureState;
     this.transcriptionState = selected.transcriptionState; this.uploadState = selected.uploadState;
     this.error = selected.error || selected.uploadError;
-    this.clearAudio(); this.room.detach(); this.roomSpeechProblem=''; this.endedElsewhereNotice = false;
+    this.clearAudio(); this.room.detach(); this.roomSpeechProblem=''; this.endedElsewhereNotice = false; this.keepingReminder = false;
     if (selected.roomRole && this.local) {
       try {
         this.attachRoom(selected,this.local);
@@ -516,17 +518,21 @@ export class KnowledgeRecording {
 
   async handleRemoteStop(): Promise<boolean> {
     const current = this.entry;
-    if (!current || current.captureState !== 'recording') return false;
+    if (!current || current.captureState !== 'recording' || this.remoteStoppingIds.has(current.id)) return false;
+    this.remoteStoppingIds.add(current.id);
     this.endedElsewhereNotice = true;
     this.hubAudio.clearReminder();
-    return this.stop();
+    try {
+      return await this.stop();
+    } finally {
+      this.remoteStoppingIds.delete(current.id);
+    }
   }
 
   async keepReminder(): Promise<boolean> {
     const reason = this.hubAudio.reminderReason;
     const current = this.entry, local = this.local;
     if ((reason !== 'quiet' && reason !== 'long') || !current || !local || !this.isLocalCurrent(local)) return false;
-    this.hubAudio.clearReminder();
     this.keepingReminder = true;
     try {
       const owner = await this.captureRemote(local);
@@ -534,7 +540,9 @@ export class KnowledgeRecording {
       const path = '/api/v1/recordings/' + encodeURIComponent(current.id.toLowerCase()) + '/keep';
       const raw = await owner.repository.transport.request(path, 'POST', JSON.stringify(Wire.payload(['reason'], [reason])));
       const parsed = Wire.parse(raw);
-      return Wire.bool(parsed, 'kept', true);
+      const kept = Wire.bool(parsed, 'kept', true);
+      if (kept) this.hubAudio.clearReminder();
+      return kept;
     } catch (_) {
       return false;
     } finally {
@@ -654,7 +662,7 @@ export class KnowledgeRecording {
     if (invited && (!client.features.includes('meeting_conversation') || !client.features.includes('meeting_attendance'))) {
       this.error='phone_meeting_unavailable'; return false;
     }
-    this.clearAudio(); this.room.detach(); this.roomSpeechProblem=''; this.endedElsewhereNotice = false;
+    this.clearAudio(); this.room.detach(); this.roomSpeechProblem=''; this.endedElsewhereNotice = false; this.keepingReminder = false;
     const task = ++this.activeTask;
     this.pendingStartTask = task;
     this.error = ''; this.captureState = 'requesting';

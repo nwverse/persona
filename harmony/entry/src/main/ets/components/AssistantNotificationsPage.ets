@@ -57,6 +57,7 @@ export struct AssistantNotificationsPage {
   @Monitor('model', 'model.profile', 'model.connected', 'model.demo')
   onModelScopeChanged(): void {
     this.store.configure(this.model);
+    this.activeRecordings.configure(this.model);
   }
 
   @Monitor('model.todos', 'model.machines', 'model.mainMachineId')

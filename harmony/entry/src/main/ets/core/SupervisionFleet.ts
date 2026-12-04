@@ -77,20 +77,26 @@ export function answeredViaToWire(via: InteractionAnsweredVia | undefined): Reco
   return out;
 }
 
-export function extractCardProvenance(rawOrRecord: Record<string, Object>): CardProvenance {
+export function extractCardProvenance(
+  rawOrRecord: Record<string, Object>,
+  fallbackResolution?: Record<string, Object>
+): CardProvenance {
   const res = asRecord(rawOrRecord['resolution']);
   const ix = asRecord(rawOrRecord['interaction']);
   const ixRes = asRecord(ix?.['resolution']);
+  const fallback = asRecord(fallbackResolution);
   const answeredBy =
     textField(res, 'answered_by') ||
     textField(ixRes, 'answered_by') ||
+    textField(fallback, 'answered_by') ||
     textField(rawOrRecord, 'answered_by') ||
     textField(ix, 'answered_by');
   const answeredVia =
     parseAnsweredVia(rawOrRecord['answered_via']) ||
     parseAnsweredVia(ix?.['answered_via']) ||
     parseAnsweredVia(res?.['answered_via']) ||
-    parseAnsweredVia(ixRes?.['answered_via']);
+    parseAnsweredVia(ixRes?.['answered_via']) ||
+    parseAnsweredVia(fallback?.['answered_via']);
   return { answeredBy, answeredVia };
 }
 

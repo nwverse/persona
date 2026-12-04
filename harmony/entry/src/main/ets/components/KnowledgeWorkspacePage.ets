@@ -380,7 +380,9 @@ export struct KnowledgeWorkspacePage {
   }
   aboutToAppear(): void {
     this.pageAvailable = true; this.syncMeetingOptions();this.syncLandingMenu(); this.meetingFeaturesChanged(); this.lastVisible = this.visible; this.syncRowBindings(); this.openWorkspace();
-    this.activeRecordings.configure(this.model);
+    if (!this.row || this.initialKind === 'recordings') {
+      this.activeRecordings.configure(this.model);
+    }
     this.syncRecordingClockTimer();
     if (this.initialKind === 'recordings' && !this.row) {
       this.loadRecordings().catch(() => undefined);
@@ -404,7 +406,9 @@ export struct KnowledgeWorkspacePage {
   @Monitor('row') rowChanged(): void { this.metadataSheet=false; this.facts.close(); this.removedFacts=''; this.removedFactsOwner=''; this.recordingTools=false; this.transcriptReviewOpen=false; this.transcriptSearchQuery=''; this.transcriptSelectedId=''; this.transcriptBookmarksOnly=false; this.chatInboxDoneShown=false; this.syncRowBindings(); this.openWorkspace(); }
 
   @Monitor('model.profile') profileChanged(): void {
-    this.activeRecordings.configure(this.model);
+    if (!this.row || this.initialKind === 'recordings') {
+      this.activeRecordings.configure(this.model);
+    }
     this.options().clear(this.recording);
     this.metadataSheet=false; this.facts.close(); this.removedFacts=''; this.removedFactsOwner=''; this.recordingTools=false; this.transcriptReviewOpen=false; this.transcriptSearchQuery=''; this.transcriptSelectedId=''; this.transcriptBookmarksOnly=false; this.chatInboxDoneShown=false; this.showIgnored=false; this.recordingOpen = false;
     this.selectedCalendarEvent=''; this.calendarRequest++; this.calendarEvents=[]; this.calendarState=''; this.meetingTitle=''; this.meetingKind='meeting';
@@ -414,13 +418,26 @@ export struct KnowledgeWorkspacePage {
   }
   @Monitor('model.connected') connectionChanged(): void {
     this.meetingFeaturesChanged();
-    if (this.model.connected) { this.refreshWhenReady(); if (this.recordingOpen || this.initialKind === 'recordings') { this.loadRecordings().catch(() => undefined); this.activeRecordings.refresh(this.model).catch(() => undefined); } }
+    if (this.model.connected) {
+      this.refreshWhenReady();
+      if (this.recordingOpen || this.initialKind === 'recordings') {
+        this.loadRecordings().catch(() => undefined);
+      }
+      if (!this.row || this.initialKind === 'recordings') {
+        this.activeRecordings.refresh(this.model).catch(() => undefined);
+      }
+    }
   }
   @Monitor('visible') visibilityChanged(): void {
     const becameVisible = !this.lastVisible && this.visible;
     this.lastVisible = this.visible;
     if (!this.visible) { this.stopMeetingEvents?.();this.stopMeetingEvents=undefined;this.resetMeetingMode(); }
-    else if (becameVisible && this.pageAvailable && this.initialKind==='recordings') { this.meetingFeaturesChanged(); this.activeRecordings.refresh(this.model).catch(() => undefined); }
+    else if (becameVisible && this.pageAvailable && this.initialKind==='recordings') {
+      this.meetingFeaturesChanged();
+      if (!this.row || this.initialKind === 'recordings') {
+        this.activeRecordings.refresh(this.model).catch(() => undefined);
+      }
+    }
     this.syncRecordingClockTimer();
     if (becameVisible && this.pageAvailable && !this.row) this.refreshWhenReady();
   }
@@ -483,6 +500,7 @@ export struct KnowledgeWorkspacePage {
   }
   private confirmStopActiveRecording(item: ActiveHubRecording): void {
     const owner = this.model;
+    const scope = owner.scope(), generation = owner.connectionGeneration();
     this.getUIContext().showAlertDialog({
       title: tr('supervision_meeting_stop_title'),
       message: tr('supervision_meeting_stop_body'),
@@ -491,8 +509,10 @@ export struct KnowledgeWorkspacePage {
         value: tr('supervision_meeting_stop'),
         fontColor: Colors.danger,
         action: () => {
+          if (!owner.owns(generation, scope)) return;
           Haptics.attention();
           void this.activeRecordings.stopRecording(owner, item.id).then((state) => {
+            if (!owner.owns(generation, scope)) return;
             if (!state && this.activeRecordings.lastError) {
               toastCenter.error(tr(this.activeRecordings.lastError));
             }
@@ -1156,6 +1176,7 @@ export struct KnowledgeWorkspacePage {
                 Button(tr('supervision_meeting_stop'), { type: ButtonType.Capsule })
                   .constraintSize({ minHeight: Tokens.controlCompact })
                   .padding({ left: 12, right: 12 })
+                  .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
                   .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
                   .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
                   .fontColor(Colors.danger)

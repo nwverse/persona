@@ -1310,7 +1310,10 @@ export struct AgentListPage {
     const hasDrop = !!this.dropTargetAgentKey && rows.some((r: BoundAgentRow) => r.bound.value.key() === this.dropTargetAgentKey);
     const focusKey = this.focusedAgentKey();
     const hasFocus = !!focusKey && rows.some((r: BoundAgentRow) => r.bound.value.key() === focusKey);
-    return binding.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' + String(selectedCount) + ':' + (hasDrop ? this.dropTargetAgentKey : '0') + ':' + (hasFocus ? focusKey : '0');
+    const pinSuffix = binding.value.id === 'pinned'
+      ? ':' + (this.pinnedReordering ? 'r' : 'v') + ':' + binding.rows.map((r: BoundAgentRow) => r.bound.value.key()).join(',')
+      : '';
+    return binding.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' + String(selectedCount) + ':' + (hasDrop ? this.dropTargetAgentKey : '0') + ':' + (hasFocus ? focusKey : '0') + pinSuffix;
   }
 
   private taskSectionKey(section: AgentTaskSection): string {
@@ -3219,7 +3222,14 @@ export struct AgentListPage {
             line.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' +
             (line.row && isBatchItemSelected(this.batchSelection, line.row.bound.value.key()) ? '1' : '0') + ':' +
             (line.row && this.dropTargetAgentKey === line.row.bound.value.key() ? 'd' : '0') + ':' +
-            (line.row && this.focusedAgentKey() === line.row.bound.value.key() ? 'f' : '0')
+            (line.row && this.focusedAgentKey() === line.row.bound.value.key() ? 'f' : '0') +
+            (line.group.value.id === 'pinned'
+              ? ':' + (this.pinnedReordering ? 'r' : 'v') + ':' +
+                (line.row
+                  ? (this.workspace.canMovePin(line.row.bound.value, 'up') ? 'u' : '0') +
+                    (this.workspace.canMovePin(line.row.bound.value, 'down') ? 'd' : '0')
+                  : String(line.group.rows.findIndex((r: BoundAgentRow) => r.key === line.key)))
+              : '')
           ).virtualScroll({
             totalCount: this.spaceListLines.length,
             reusable: false,
@@ -3233,7 +3243,13 @@ export struct AgentListPage {
                 row.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' +
                 (isBatchItemSelected(this.batchSelection, row.bound.value.key()) ? '1' : '0') + ':' +
                 (this.dropTargetAgentKey === row.bound.value.key() ? 'd' : '0') + ':' +
-                (this.focusedAgentKey() === row.bound.value.key() ? 'f' : '0')
+                (this.focusedAgentKey() === row.bound.value.key() ? 'f' : '0') +
+                (binding.value.id === 'pinned'
+                  ? ':' + (this.pinnedReordering ? 'r' : 'v') + ':' +
+                    String(binding.rows.findIndex((r: BoundAgentRow) => r.key === row.key)) + ':' +
+                    (this.workspace.canMovePin(row.bound.value, 'up') ? 'u' : '0') +
+                    (this.workspace.canMovePin(row.bound.value, 'down') ? 'd' : '0')
+                  : '')
               ).virtualScroll({
                 totalCount: this.displayRows(binding).length,
                 reusable: false,

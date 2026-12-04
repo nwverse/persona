@@ -879,7 +879,7 @@ export struct MachineDirectory {
               .backgroundColor(Colors.control).accessibilityLevel('no')
           }
         }.width('100%').id('machines.card.gpu.' + machineId + '.' + String(gpu.index))
-      }, (gpu: MachineGpuReading) => String(gpu.index) + ':' + gpu.name + ':' + String(gpu.utilizationPercent) + ':' + String(gpu.memoryUsedBytes) + ':' + String(gpu.tempC))
+      }, (gpu: MachineGpuReading) => String(gpu.index) + ':' + gpu.name + ':' + String(gpu.utilizationPercent) + ':' + String(gpu.memoryUsedBytes) + ':' + String(gpu.memoryTotalBytes) + ':' + String(gpu.tempC))
     }.width('100%').padding({ left: 10, right: 10, top: 8, bottom: 8 }).borderRadius(Tokens.radiusControl)
       .backgroundColor($r('app.color.machine_count_surface')).id('machines.card.gpus.' + machineId)
   }
@@ -954,7 +954,7 @@ export struct MachineDirectory {
         .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(nativeEnvironment.dark), radius: PhoneStyle.cardRadius })
         .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark))
         .id('machines.gpu.' + String(gpu.index))
-      }, (gpu: MachineGpuReading) => String(gpu.index) + ':' + gpu.name + ':' + String(gpu.utilizationPercent) + ':' + String(gpu.memoryUsedBytes) + ':' + String(gpu.tempC))
+      }, (gpu: MachineGpuReading) => String(gpu.index) + ':' + gpu.name + ':' + String(gpu.utilizationPercent) + ':' + String(gpu.memoryUsedBytes) + ':' + String(gpu.memoryTotalBytes) + ':' + String(gpu.tempC))
     }.width('100%').alignItems(HorizontalAlign.Start).id('machines.gpus')
   }
 

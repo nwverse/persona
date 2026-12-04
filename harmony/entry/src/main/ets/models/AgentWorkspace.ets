@@ -930,7 +930,7 @@ export class AgentWorkspace {
     const owner = this.ownerFor(row);
     const pinnedGroup = this.groups.find((group: AgentWorkspaceGroup) => group.id === 'pinned');
     if (!pinnedGroup) return [];
-    return pinnedGroup.rows.filter((candidate: ResourceRow) => this.ownerFor(candidate) === owner);
+    return pinnedGroup.rows.filter((candidate: ResourceRow) => this.ownerFor(candidate) === owner && this.isPinned(candidate));
   }
 
   canMovePin(row: ResourceRow, direction: 'up' | 'down'): boolean {
