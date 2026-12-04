@@ -487,9 +487,9 @@ func TestWorkProjectionRejectsStoredUnsupportedModelWait(t *testing.T) {
 		wantReply bool
 	}{
 		{name: "only a model summary"},
-		{name: "verified question", edit: func(w *proto.WorkState) {
-			w.Questions = []proto.Question{{Question: "Which file should I use?"}}
-		}, wantReply: true},
+		{name: "the model's copied question", edit: func(w *proto.WorkState) {
+			w.Questions = []proto.Question{{Question: "Which file should I use?"}} // a reply's prose is no wait (#22121)
+		}},
 		{name: "authorization link", edit: func(w *proto.WorkState) {
 			w.Link = &proto.WorkLink{URL: "https://example.com/authorize"}
 		}, wantReply: true},

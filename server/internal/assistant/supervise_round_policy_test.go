@@ -99,7 +99,8 @@ func TestRoundToolsAgreeWithSupervisionInstructions(t *testing.T) {
 		}
 	}
 	for _, name := range roundToolNames {
-		if !slices.Contains(roundConnectorTools, name) && !slices.Contains(toolNames, name) {
+		// expand_event is registered for a recipient session by sessionMCPToolsVisible.
+		if !slices.Contains(roundConnectorTools, name) && !slices.Contains(toolNames, name) && name != expandEventTool {
 			t.Errorf("roundToolNames lists %s, which is no assistant tool", name)
 		}
 	}
@@ -220,8 +221,7 @@ var roundPassingMentions = map[string][]string{
 	"kb_search":          {"kb_list"},
 	"schedule_followup":  {"inbox_post"},
 	"supervision_finish": {"ask_user"},
-	"task_plan":          {"kb_list", "task_retry", "agent_transfer"},
-	"task_review":        {"agent_start"},
+	"task_plan":          {"task_retry"},
 	"task_scope":         {"agent_supervise", "ask_user"},
 	"todo_get":           {"todo_repository_links_add"},
 	"todo_list":          {"concern_report"},

@@ -121,9 +121,7 @@ func (s *Service) workStartedObserved(ctx context.Context, machine, sid string, 
 	s.work.init()
 	s.work.started[k] = now
 	delete(s.work.viewed, k)
-	if s.work.triaging[k] {
-		s.work.generation[k]++
-	}
+	s.work.generation[k]++
 	e, ok := s.work.entries[k]
 	if !ok || e.Work.Phase == proto.WorkWorking && e.Work.RetiredAt.IsZero() || !e.Work.RetiredAt.IsZero() && !newTurn {
 		s.work.mu.Unlock()
@@ -382,7 +380,7 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 			s.workEvent(machine, c.SessionID, "failed", map[string]any{"error": clip(err.Error(), 200)})
 			return
 		}
-		by = "model"
+		by = workByModel
 		if w.By != "" {
 			by = w.By // decided from the agent's closeout, without the model
 		}
@@ -485,8 +483,10 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 	}
 }
 
+// unsupportedUserWait: the triage model said the turn waits on the user, with no sign-in link to hand on. A reply's
+// prose is no structured ask (workByModel), so it is no wait on the user either: the turn stays unfinished.
 func unsupportedUserWait(w *proto.WorkState) bool {
-	return w.Phase == proto.WorkBlocked && w.On == proto.WaitUser && w.By == "model" && len(w.Questions) == 0 && w.Link == nil
+	return w.Phase == proto.WorkBlocked && w.On == proto.WaitUser && w.By == workByModel && w.Link == nil
 }
 
 func clearUnsupportedUserWait(w *proto.WorkState, lang i18n.Lang) {
@@ -558,9 +558,10 @@ func triageRules(c proto.Session, loc *time.Location, l i18n.Lang) (w *proto.Wor
 			return &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser,
 				Line: workT(l, "conversation_invalid")}, "rule", false
 		}
-		if proto.SilentTurnKind(c.TurnErrorKind) {
-			// The hub's word on a task Agent's turn with no output (silent_turns.go): no model error to ask the user about
-			// and none to continue by itself. Its task's receipt has the "Continue"; a turn Persona's Stop ended stays stopped.
+		if proto.SilentTurnKind(c.TurnErrorKind) || isCleanWorkerProcessExit(c) {
+			// The hub's word on a task Agent's turn with no output (silent_turns.go) or a local worker
+			// process exiting cleanly (0/SIGTERM/SIGKILL, #21106): not a model-service failure that should
+			// pile Needs-You cards on the user.
 			return nil, "", true
 		}
 		if sessionTurnErrorCode(c) == proto.TurnErrorModelFallbackUnavailable {
@@ -641,6 +642,21 @@ func limitClock(reset, now time.Time, loc *time.Location) string {
 	return r.Format("01-02 15:04")
 }
 
+// isCleanWorkerProcessExit reports whether a session's turn ended because its
+// local Antigravity worker process exited cleanly (0) or was terminated by
+// SIGTERM/SIGKILL (#21106). That is a local process stop, not a model-service error.
+func isCleanWorkerProcessExit(c proto.Session) bool {
+	if c.TurnErrorKind != "" && c.TurnErrorKind != proto.TurnErrorStopped {
+		return false
+	}
+	switch strings.TrimSpace(c.TurnError) {
+	case "agy acp exited (0)", "agy acp exited (SIGTERM)", "agy acp exited (SIGKILL)":
+		return true
+	default:
+		return false
+	}
+}
+
 // backgroundRule: triageRules' state for c, when it gave one, is its background work's or its /loop's: no turn error
 // came before those (triageRules).
 func backgroundRule(c proto.Session) bool {
@@ -663,7 +679,8 @@ func turnErrorTransient(c proto.Session) bool {
 	if proto.UnrecoverableTurnErrorCode(c.TurnError) != "" || c.TurnErrorKind == proto.TurnErrorUnrecoverable {
 		return false
 	}
-	if code := sessionTurnErrorCode(c); code == proto.TurnErrorModelFallbackUnavailable || code == proto.TurnErrorImagesTooLarge {
+	if code := sessionTurnErrorCode(c); code == proto.TurnErrorModelFallbackUnavailable || code == proto.TurnErrorImagesTooLarge ||
+		code == proto.TurnErrorModelRoute && !modelretry.GatewayOrUpstreamFailure(c.TurnError) {
 		return false
 	}
 	if runtimeStepDesync(c) {

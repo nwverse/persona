@@ -131,6 +131,9 @@ def main():
                 parser.error(f"cannot read comparison snapshot: {error}")
             print_changes(baseline, current)
             return
+    for directory in args.dirs:
+        if not os.path.isdir(os.path.expanduser(directory)):
+            parser.error(f"not a transcript directory: {directory!r}")
     dirs = args.dirs or ["~/.claude/projects", os.path.join(os.environ.get("CLAUDE_CONFIG_DIR", "~/.claude"), "projects"),
                          "~/.codex/sessions"]
     snapshot, where = collect(dirs)

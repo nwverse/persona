@@ -353,6 +353,21 @@ func (in *fakeInbox) answer(ctx context.Context, p AppCall) (json.RawMessage, bo
 			}
 		}
 		out = res
+	case assistantwire.InboxMessageChat:
+		var a assistantwire.InboxMessageChatParams
+		_ = json.Unmarshal(p.Params, &a)
+		var res assistantwire.InboxMessageChatResult
+		if reader, ok := connector.MessageChatReaderOf(in.conn(a.Source)); ok {
+			chatTarget, found, lookupErr := reader.MessageChat(ctx, string(a.Identity), a.ReplyTo)
+			if lookupErr != nil {
+				return nil, true, lookupErr
+			}
+			chatTarget = strings.TrimSpace(chatTarget)
+			if found && chatTarget != "" {
+				res = assistantwire.InboxMessageChatResult{Target: chatTarget, Found: true}
+			}
+		}
+		out = res
 	case assistantwire.InboxOutboundPrepare:
 		var a assistantwire.InboxOutboundPrepareParams
 		_ = json.Unmarshal(p.Params, &a)
@@ -825,6 +840,14 @@ type inboxHub struct {
 	f  *fakeHub
 	in *fakeInbox
 	st *inboxMemStore
+}
+
+func (h *inboxHub) putItems(items ...*InboxItem) {
+	h.inbox.mu.Lock()
+	defer h.inbox.mu.Unlock()
+	for _, it := range items {
+		h.inbox.items[it.ID] = it
+	}
 }
 
 // newInboxHub is an assistant with an inbox on a fake hub (the machine "server", no connectors yet), its state in a

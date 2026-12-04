@@ -80,7 +80,7 @@ func toolSetOf(ctx context.Context) string {
 var roundToolNames = []string{"notify_user", "supervision_finish", "schedule_followup", "list_followups", "cancel_followup",
 	"machines_list", "agents_list", "agent_read", "agent_send", "agent_interrupt", "agent_archive", "interaction_answer",
 	"ask_escalate", "kb_search", "kb_get", "kb_update", "conversation_read", "task_plan", "task_review", "task_scope",
-	"task_decided", "todo_get", "todo_list", "lark_search", "larkcli_search"}
+	"task_decided", "todo_get", "todo_list", "lark_search", "larkcli_search", expandEventTool}
 
 // roundToolsWithheld are the tools the supervision instructions name that a round does not list, each with why the
 // background supervisor has no use for it in a round. The instructions every supervisor reads also tell it so (their

@@ -125,6 +125,25 @@ const (
 	workSampleGap = 5 * time.Minute
 )
 
+// A card that asks the user only comes from a structured ask: ask_user, an Agent's own question, a permission or
+// approval request, or a rule the manager applies to a stop it can name (a model error, a usage limit, a closeout).
+// Nothing reads a reply's prose into a card. Older managers did, and their work records are only retired at the
+// boundary (retiredInferredCard), never created:
+//   - workByConversationReply marked an assistant chat's reply read as a question (#21098, withdrawn by #21630).
+//   - workByModel marks a stop the triage model classified; its questions, copied from an Agent's plain-text reply,
+//     once became a card. The model now only classifies.
+const (
+	workByConversationReply = "conversation_reply"
+	workByModel             = "model"
+	// workByRule marks a state the manager's own rules decided: the cards it asks with are its own questions.
+	workByRule = "rule"
+)
+
+// retiredInferredCard: e is an older manager's card read off a reply's prose, which is retired when work loads.
+func retiredInferredCard(e db.SessionWork) bool {
+	return e.Work.By == workByConversationReply || e.Work.By == workByModel && (e.InteractionID != "" || len(e.Work.Questions) > 0)
+}
+
 // continueText (tasks_start.go) is what goes on a turn the model service cut off, as the chat's "Retry" on an API error card.
 
 // Card answers the manager acts on itself instead of handing them to the agent: each one's default-language label,
@@ -522,10 +541,31 @@ func (s *Service) loadWork(ctx context.Context) bool {
 	now := time.Now()
 	var forgot []db.SessionWork
 	var forgotIDs []string
+	var retiredInferredIDs []string
 	cards := map[string]proto.Interaction{}
 	var up map[string]proto.Interaction
 	for i := range rows {
 		e := rows[i]
+		// Retire legacy cards read off a reply's prose before either hub-card or DB restoration.
+		if retiredInferredCard(e) {
+			if e.InteractionID != "" {
+				forgotIDs = append(forgotIDs, e.InteractionID)
+				retiredInferredIDs = append(retiredInferredIDs, e.InteractionID)
+			}
+			e.InteractionID, e.Work.InteractionID = "", ""
+			if e.Work.By == workByConversationReply {
+				e.WakeAt = nil
+				e.Work = proto.WorkState{TurnAt: e.TurnAt}
+			} else {
+				// The model's classification stays; its copied questions and its wait on the user go.
+				e.Work.Questions = nil
+				clearUnsupportedUserWait(&e.Work, s.lang(ctx))
+			}
+			e.UpdatedAt = now.UTC()
+			rows[i] = e
+			forgot = append(forgot, e)
+			continue
+		}
 		if c, ok := v.session(e.MachineID, e.SessionID); ok {
 			if retired, recovered := retiredRetry(c, e); recovered {
 				rows[i] = retired
@@ -579,6 +619,11 @@ func (s *Service) loadWork(ctx context.Context) bool {
 	}
 	for _, id := range forgotIDs {
 		s.recordEnd(id, "cancelled", nil) // kept pending across the restart for this (db ExpireStaleInteractions)
+	}
+	for _, id := range retiredInferredIDs {
+		// The interaction inventory can restore a legacy card before work loads.
+		// Ending history alone would leave that live card keeping sessionBusy true.
+		s.finishInteraction(id)
 	}
 	return true
 }
@@ -823,11 +868,11 @@ func (s *Service) workReport(ctx context.Context) *WorkReport {
 // workCards are the cards out (the snapshot's interactions besides ask_user's), oldest first.
 func (s *Service) workCards() []proto.Interaction {
 	s.work.mu.Lock()
-	defer s.work.mu.Unlock()
 	out := make([]proto.Interaction, 0, len(s.work.cards))
 	for _, ix := range s.work.cards {
 		out = append(out, ix)
 	}
+	s.work.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
 	return out
 }

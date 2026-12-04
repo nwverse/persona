@@ -229,22 +229,41 @@ enum DevGrouping: String, CaseIterable, Identifiable {
     }
 }
 
-/// How the Agents list orders its agents (the same menu; remembered): the state first (default), or the latest update
-/// only. Under By Status the sections are the states, so only the rows' order inside them is the time either way.
+/// How the Agents list orders its agents (the same menu): the state first (default), the latest update only, or the
+/// fixed layout of computers, spaces, tabs and panes (#21953, the web's and Android's Fixed Order). Under By Status the
+/// sections are the states, so only the rows' order inside them is the time either way. The hub keeps one choice every
+/// device follows (`AgentsDisplayStore.sort`, #18750); this device's own (`dev.sort`) is for a hub that keeps none.
 enum AgentSort: String, CaseIterable, Identifiable {
-    case state, updated
+    case state, updated, structural
     var id: String { rawValue }
     var title: String {
         switch self {
         case .state: String(localized: "By Status [Chats View 8464f8]")
         case .updated: String(localized: "Recently Updated")
+        case .structural: String(localized: "Fixed Order")
         }
     }
     var symbol: String {
         switch self {
         case .state: Theme.Icon.byState
         case .updated: Theme.Icon.time
+        case .structural: Theme.Icon.fixedOrder
         }
+    }
+
+    /// The hub's word for it (`sort` of `/api/v1/agents/display-settings`): By Status is the hub's `priority`.
+    var hubWord: String {
+        switch self {
+        case .state: "priority"
+        case .updated: "updated"
+        case .structural: "structural"
+        }
+    }
+
+    /// The order a hub's word names; nil for "" (nobody chose one) and a word this app does not know.
+    init?(hubWord: String?) {
+        guard let match = Self.allCases.first(where: { $0.hubWord == hubWord }) else { return nil }
+        self = match
     }
 }
 
@@ -1026,7 +1045,9 @@ private struct AgentsList: View {
     @StoredValue("dev.grouping") private var storedGrouping: DevGrouping = .standard // by repository first (#2108)
     /// The grouping in use (`DevGrouping.resolved`).
     private var grouping: DevGrouping { agentConsole ? .machine : DevGrouping.resolvedNow(storedGrouping) }
-    @StoredValue("dev.sort") private var sort: AgentSort = .state
+    @StoredValue("dev.sort") private var storedSort: AgentSort = .state
+    /// The order in use: the hub's where it keeps one (#21953), else this device's (`AgentSort`).
+    private var sort: AgentSort { model.isDemo ? storedSort : model.hub?.agentsDisplay.sort ?? storedSort }
     /// Opt-in By Repository toggle (#14607): off by default, aligned with Android and Web.
     @StoredValue("dev.showEmptyWorkspaces") private var showEmptyWorkspaces = false
     /// Compact List: one line per agent.
@@ -3129,7 +3150,8 @@ private struct AgentsList: View {
     // MARK: By state / by machine
 
     private var order: AgentListOrder {
-        AgentListOrder(isPinned: model.isPinned, isMuted: model.isMuted, byRank: quick == .all && sort == .state, held: model.heldInList,
+        AgentListOrder(isPinned: model.isPinned, isMuted: model.isMuted, byRank: quick == .all && sort == .state,
+                       inLayout: quick == .all && sort == .structural, held: model.heldInList,
                        heldJustFinished: model.heldJustFinished, heldSeen: heldSeen)
     }
     /// The rows seen during this visit that keep their place (#12514): none when seen rows leave with their chat.

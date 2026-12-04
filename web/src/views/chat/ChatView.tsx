@@ -4,13 +4,13 @@ import { useAssistantTitle, useManagerOffline } from "../ManagerParts";
 import { defaultManager, LinkManager, useShownManager } from "../../lib/manager-choice";
 import { decisionLaterKey } from "../../lib/assistant-entries";
 import { usePromptCacheExpired } from "../../lib/prompt-cache";
-import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { api, ApiError, errorText, sessionPath } from "../../lib/api";
 import type { TextAnchor } from "../../lib/comments";
 import { attentionReason, externalLink, failureReason, isStoppedAgent, resumeCommand, sessionCan, sessionCanRename, sessionDisplayTab, sessionMenuActions, sourceSubtitle, sessionTitle, sessionTitleDetail, shortPath, activityOf, stateOf, tabLabel, uuid, viewOf } from "../../lib/format";
 import { useHerdrTabName } from "../../lib/agents-display";
 import { conversationPage } from "../../lib/conversation-page";
-import { navigate, syncRouteAfterReplace, type Route, type SessionView } from "../../lib/router";
+import { navigate, subscribeRoute, syncRouteAfterReplace, type Route, type SessionView } from "../../lib/router";
 import { canShowTerminal, composerSlot, otherView, terminalJump, terminalWaits, useSessionView, viewOnlyRow } from "../../lib/session-view";
 import { invalidateOverviewPanel } from "../../lib/use-shortcuts";
 import { resumeInTerminal, terminalResume } from "../../lib/agent-resume";
@@ -45,7 +45,7 @@ import { conversationKey, pickedLauncher, pickedModel, usePickedLauncher } from 
 import { splitSkillDraft } from "../../lib/skill-mentions";
 import { openAsk, unlinkAgentFromTodo, waitsForOwner } from "../../lib/todos";
 import { sendDraft, type CommentImagePicker } from "../../lib/drafts";
-import { chatLines, freshWords, isUserInput, openRecap, parseUserText, segments, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../lib/turns";
+import { backgroundSource, chatLines, freshWords, isUserInput, openRecap, parseUserText, segments, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../lib/turns";
 import { foldsBackgroundRounds, relayNeedsAttention } from "../../lib/background-fold";
 import type { BackgroundTask, BranchRef, Interaction, Item, Session, Subagent } from "../../lib/types";
 import { REVIEW_FEATURE, SESSION_REVIEW_FEATURE } from "../../lib/types";
@@ -78,12 +78,12 @@ import { COMPACT_FEATURE, compactBody, compactPath } from "../../lib/compaction"
 import { canResendFailedTurn, compactResendSupport, failedTurnToResend, isImageLimitError, resolveFailedTurnPayload, type OutgoingPayload } from "../../lib/compact-resend";
 import { CLEAR_MAIN_FEATURE, clearMainContext, isClearCommand, mainCommands } from "../../lib/main-clear";
 import { splitTurnAsks } from "../../lib/turn-asks";
-import { focusedCard, focusedFirst } from "../../lib/card-focus";
+import { focusedCardKey, focusedFirst } from "../../lib/card-focus";
 import { COMPOSER_INPUT, lostWith } from "../../lib/dock-focus";
 import { showsFailureNote } from "./failure-note-state";
 import { LazyCloseoutCard } from "./closeout-chunks";
 import { shownCloseout } from "../../lib/closeout";
-import { AWAIT_MS, awaitingTurn, COMMAND_DOCK_MAX, DOCK_MAX, pickupStateForWait, RETRY_IDLE_GRACE_MS, turnStart } from "./dock";
+import { AWAIT_MS, awaitingTurn, COMMAND_DOCK_MAX, DOCK_MAX, isTaskNoticeStep, pickupStateForWait, RETRY_IDLE_GRACE_MS, turnStart } from "./dock";
 const ChatEmptyState = lazyPage(() => import("./ChatEmptyState").then((m) => m.ChatEmptyState));
 // The cards waiting on the user (a question, a plan, an approval) and what was just answered: most chats have none, so
 // they load with a chat's first card, drawn the moment their chunk is in.
@@ -99,7 +99,7 @@ import type { CommentMarks as CommentMarksComponent } from "./CommentMarks";
 import { isWorker, recordTeam, shownWorker, teamPanelOf, teamWorkers, useTeamReveal, workerCount } from "../../lib/team";
 import { hubSides, isSide, sidesAmong, SESSIONS_SIDE_FOLD_FEATURE } from "../../lib/side-fold";
 import { doneSideAsk, shownSide, sidesPanelOf, toggleSides, useSideAsk } from "../../lib/side-panel";
-import { canAskOnTheSide } from "../../lib/side-chat";
+import { ASSISTANT_ASIDE_FEATURE, canAskOnTheSide, isAside } from "../../lib/side-chat";
 import { statusWords } from "./running-status-words";
 import { TurnStatusCapsule } from "./TurnStatusCapsule";
 import { latestPlan, usePlanClosed, usePlanOutOfView } from "./latest-plan";
@@ -127,7 +127,7 @@ import type { ChatRowWithModes, ModeChanges } from "./mode-changes";
 import { DeleteSessionDialog, preloadSessionDialogs, RenameDialog, RenameSpaceDialog, renameTitle, SessionInfoDialog, SideChatDialog } from "./SessionDialogs";
 import { PermissionPicker, usePlanMode } from "./PermissionPicker";
 import { permissionsCommand } from "../../lib/permissions-command";
-import { agentMenuLayout, archiveCloseItems, closeItems } from "../AgentMenus";
+import { agentMenuLayout, archiveCloseItems, closeItems, isSpatialUi, openAgentSpatial } from "../AgentMenus";
 import { ChatSidebarButton } from "../ShellSwitch";
 import { appArchiveDeps, offerSessionDelete, restoreAgent, useArchived } from "../../lib/agent-archives";
 import { UltracodeLostNote } from "./Ultracode";
@@ -171,6 +171,7 @@ import { sessionAgentName } from "../../lib/agent-kind";
 import { AssistantActionBar, DayLine, FeedLineView, QuickResultCard, RouteChip } from "../assistant/Tasks";
 import { groupAssistantLines, HandoffFeedRun, HandoffGroupStateContext, InboxForwardFeedRun } from "../assistant/Handoff";
 import { decisionKey, taskDecisionCards, type DecisionCard } from "../../lib/decision-pager";
+import { isConversationReplyCard } from "../../lib/decision-details";
 import { t } from "../../i18n";
 import { lazyDialog, lazyOverlay } from "../LazyOverlay";
 import { AssistantUpdateSlot } from "./AssistantUpdateSlot";
@@ -212,6 +213,7 @@ const EarlierStretches = lazy(() => import("./EarlierStretches"));
 const BotmuxComposerNotes = lazy(() => import("./BotmuxMessages").then((m) => ({ default: m.BotmuxComposerNotes })));
 const StoppedAgentLine = lazy(() => import("./StoppedAgentLine").then((m) => ({ default: m.StoppedAgentLine })));
 const CodexReadOnlyLine = lazy(() => import("./CodexReadOnlyLine").then((m) => ({ default: m.CodexReadOnlyLine })));
+const ReadOnlyAgentLine = lazy(() => import("./ReadOnlyAgentLine"));
 const RunningStatusBar = lazy(() => import("./RunningStatusBar").then((m) => ({ default: m.RunningStatusBar })));
 const ChatNavRail = lazy(() => import("./ChatNavRail").then((m) => ({ default: m.ChatNavRail })));
 const CommentMarks = lazy(() => import("./CommentMarks").then((m) => ({ default: m.CommentMarks })));
@@ -302,6 +304,7 @@ function visibleHistoryFront(scroller: HTMLElement, live: number, hasStretches: 
 }
 
 type ReadingPlace = { line: string; offset: number };
+type ReadingAnchor = ReadingPlace & { session: string; contentTop: number };
 
 function chatLineRow(scroller: HTMLElement | null, line: string): HTMLElement | null {
   const key = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(line) : line.replace(/["\\]/g, "\\$&");
@@ -319,6 +322,8 @@ interface Pending extends QueueCandidate {
   posting?: boolean;
   /** The send was placed in the composer queue. */
   queueing?: boolean;
+  /** A native queue receipt remains pending even while the runtime is idle or blocked. */
+  queued?: boolean;
 }
 
 function queuesWhileWorking(row?: Session): boolean {
@@ -543,7 +548,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // its side sessions (#7944, lib/side-fold.ts): in its Side sessions panel, never rows or cards of their own; the panel
   // opens by hand or for a link to one of them (lib/side-panel.ts), never by itself
   const sideFold = useStore((s) => s.features.includes(SESSIONS_SIDE_FOLD_FEATURE));
-  const sidesHere = leads && sideFold;
+  // a Persona conversation's side chats (lib/side-chat.ts) the same way, on its own page; its button only while it has some
+  const asides = useStore((s) => Boolean(assistant) && hubHas(s.features, ASSISTANT_ASIDE_FEATURE));
+  const sidesHere = (leads || (asides && !embedded && !inPanel)) && sideFold;
   const sidesOpen = Boolean(sidesHere && panelDrawn && sidesPanelOf(panel, mid, sid));
   const sideAsk = useSideAsk(mid, sid);
   useEffect(() => {
@@ -641,7 +648,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     setPending((ps) => ps.filter((p) => !ids.includes(p.id)));
   }, [mid, sid]);
   const optimisticQueue = useMemo(() => pending.filter((p) =>
-    p.queueing && !p.waits && (p.posting || state === "working")), [pending, state]);
+    p.queueing && !p.waits && (p.posting || state === "working" || p.queued)), [pending, state]);
   const inQueue = useMemo(() => optimisticQueue.length ? new Set(optimisticQueue.map((p) => p.id)) : undefined, [optimisticQueue]);
   const shownPending = inQueue ? pending.filter((p) => !inQueue.has(p.id)) : pending;
   const sendFeedback = useMessageFeedback(mid, sid, undefined, inQueue);
@@ -703,8 +710,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       status.updatedAt === previous.updatedAt));
   const outcomeSince = sameOutcome ? previous.outcomeSince : status.since;
   // The first exit belongs to the prior run unless this input already has transcript evidence of its own.
+  const hasAssistantSteps = Boolean(lastSeg?.steps.some((step) => !isTaskNoticeStep(step)));
   const priorExit = Boolean(status.idle && previous?.foreground && (newInput || previous.priorWorking) &&
-    !lastSeg?.answer && !lastSeg?.steps.length && !lastSeg?.blankReply) || Boolean(sameOutcome && previous.priorExit);
+    !lastSeg?.answer && !hasAssistantSteps && !lastSeg?.blankReply) || Boolean(sameOutcome && previous.priorExit);
   useLayoutEffect(() => {
     previousStatus.current = { ...status, priorWorking, priorExit, outcomeSince };
   });
@@ -757,15 +765,17 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const opening = Boolean(assistant) && !tr.items.length && outgoing > 0;
 
   // ── the middle of an agent's page: its conversation, or its terminal in place (lib/session-view.ts) ──
-  const hasCurrentTerminal = terminalAvailable !== false && !assistant && canShowTerminal(session);
-  const switchable = Boolean(inPage && hasCurrentTerminal);
-  const openFiles = () => session && togglePanel({ kind: "files", mid, sid, cwd: session.cwd });
-  const [view, setView] = useSessionView(mid, sid, switchable);
-  // The terminal connects when first shown and stays connected while the page is on screen (the chat is hidden under it,
-  // not gone: coming back is instant). In the background, or when the agent stops being reachable, it lets the pane go.
   const [termKept, setTermKept] = useState(false);
-  if (switchable && view === "term" && !termKept) setTermKept(true);
-  if (!switchable && termKept) setTermKept(false);
+  const hasCurrentTerminal = terminalAvailable !== false && !assistant && canShowTerminal(session);
+  // Once opened, the terminal owns its connection state. Inventory errors and transient session projections must
+  // not replace it with chat and rebuild xterm on the next update. Input remains authorized by the hub/node.
+  const canKeepTerminal = Boolean(inPage && !assistant && (hasCurrentTerminal || termKept));
+  const openFiles = () => session && togglePanel({ kind: "files", mid, sid, cwd: session.cwd });
+  const [view, setView] = useSessionView(mid, sid, canKeepTerminal);
+  const switchable = Boolean(inPage && !assistant && (canKeepTerminal || view === "term"));
+  // The terminal connects when first shown and stays connected while the page is on screen (the chat is hidden under it,
+  // not gone: coming back is instant). In the background while chat is shown, it lets the pane go.
+  if (canKeepTerminal && view === "term" && !termKept) setTermKept(true);
   useEffect(() => {
     // a failed prefetch is not an error yet: the lazy load retries it on the switch, under PageBoundary
     if (switchable) loadTerminal().catch(() => {});
@@ -791,11 +801,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // StoppedAgentLine when an exited Codex thread also carries `terminal`) so takeover lives in one footer bar
   const isCodexSession = Boolean(session && (session.agent === "codex" || session.source_kind === "codex_history" || session.source_kind === "codex_app_server"));
   const codexReadOnlyLine = Boolean(!assistant && !stoppedLine && !offlineLine && isCodexSession && !canCompose && session?.capabilities?.takeover);
-  const codexStoppedTakeover = Boolean(stoppedLine && isCodexSession && session?.capabilities?.takeover);
-  const codexFooterTakeover = codexReadOnlyLine || codexStoppedTakeover;
+  const claudeTakeover = !assistant && !offlineLine && !readOnlySession ? session?.capabilities?.claude_takeover : undefined;
+  const readOnlyTakeover = codexReadOnlyLine || Boolean(claudeTakeover && !canCompose && !stoppedLine);
+  const stoppedTakeover = Boolean(stoppedLine && (claudeTakeover || isCodexSession && session?.capabilities?.takeover));
+  const footerTakeover = readOnlyTakeover || stoppedTakeover || Boolean(claudeTakeover);
   // One TakeoverAction controller lives in CodexReadOnlyLine across Chat <-> Terminal switches so an active
   // confirmation dialog never unmounts; Terminal view exposes Take over + Continue via the Header ⋯ menu (no narrow-bar clipping).
-  const codexFooterVisible = codexFooterTakeover && (!switchable || view === "chat");
+  const footerTakeoverVisible = footerTakeover && (!switchable || view === "chat");
   const [takeoverPending, setTakeoverPending] = useState(false);
   const [takeOverRequested, setTakeOverRequested] = useState(false);
   const [continueTakeoverRequested, setContinueTakeoverRequested] = useState(false);
@@ -805,11 +817,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     setContinueTakeoverRequested(false);
   }, [draftKey]);
   useEffect(() => {
-    if (!codexFooterTakeover) {
+    if (!footerTakeover) {
       setTakeOverRequested(false);
       setContinueTakeoverRequested(false);
     }
-  }, [codexFooterTakeover]);
+  }, [footerTakeover]);
   const triggerTakeOver = useCallback(() => setTakeOverRequested(true), []);
   const consumeTakeOver = useCallback(() => setTakeOverRequested(false), []);
   const triggerContinueTakeover = useCallback(() => setContinueTakeoverRequested(true), []);
@@ -933,6 +945,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // to); they are dropped on Cancel or once they went (every host keys a ChatView by its chat: a new chat starts afresh)
   const [picker, setPicker] = useState<MessagePick>();
   const endPick = useCallback(() => setPicker(undefined), []);
+  // a Persona conversation's side chat: its replies can go back to the conversation it was asked from (ReplyBar)
+  const asideOf = assistant && session && isAside(session) ? session.origin_ref || session.folded_under : undefined;
+  const asideMid = session?.folded_under_machine_id || mid;
+  const asideMain = useStore((s) => Boolean(asideOf) && s.assistant?.main === asideOf);
+  const asideTitle = useStore(() => (asideOf ? getSession(asideMid, asideOf)?.title ?? "" : ""));
+  const parentChat = useMemo(() => (asideOf ? { draftKey: `${asideMid}/${asideOf}`, main: asideMain, title: asideTitle } : undefined), [asideOf, asideMid, asideMain, asideTitle]);
   const actions = useMemo<ChatActions>(
     () => ({
       draftKey,
@@ -958,8 +976,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       viewingHistory,
       branchSwitchers: reCtl?.branchSwitchers,
       retrySendLabel: reCtl?.retrySendLabel,
+      parent: parentChat,
     }),
-    [draftKey, title, session?.manager, mainCache?.manager, canCompose, canFork, canRewind, detached, viewingHistory, rewindCode, editInPlaceCap, rewindLive, inPlaceEditActions, reCtl?.branchSwitchers, reCtl?.retrySendLabel, dispatchReIntent, mid, sid, assistant, persona.name, forwardFrom, picker],
+    [parentChat, draftKey, title, session?.manager, mainCache?.manager, canCompose, canFork, canRewind, detached, viewingHistory, rewindCode, editInPlaceCap, rewindLive, inPlaceEditActions, reCtl?.branchSwitchers, reCtl?.retrySendLabel, dispatchReIntent, mid, sid, assistant, persona.name, forwardFrom, picker],
   );
   // the assistant works on any computer, so its @ menu offers workspaces too
   const skillLauncher = usePickedLauncher(conversationKey(mid, sid));
@@ -978,7 +997,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     // and not before this chat is known: a restored bubble's Retry posts without passing through deliver
     if (live.firstRead && !refusedNoRow) restoreOutbox(mid, sid, pending.map((p) => p.id));
     observeMessageItems(mid, sid, live.items);
-    const users = [...segs.slice(-4).flatMap((seg) => (seg.user && !seg.user.injected ? [seg.user] : [])), ...taggedSeen(live.items)];
+    const users = [...segs.flatMap((seg) => (seg.user && !seg.user.injected ? [seg.user] : [])), ...taggedSeen(live.items)];
     users.forEach((user) => acknowledgeLaunch(mid, sid, user));
     settleOutbox(mid, sid, users);
     if (!pending.length) return;
@@ -986,7 +1005,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const drop = new Set([...shown].map((p) => p.id));
     const now = Date.now();
     for (const p of pending) {
-      if (drop.has(p.id) || (!p.waits && !p.posting && state !== "working" && now - (p.acceptedAt ?? p.at) >= SENT_GRACE_MS)) {
+      if (drop.has(p.id) || (!p.queued && !p.waits && !p.posting && state !== "working" && now - (p.acceptedAt ?? p.at) >= SENT_GRACE_MS)) {
         forgetOutgoing(outboxKey(mid, sid), p.id);
         if (drop.has(p.id)) settleMessageEcho(mid, sid, p.id);
       }
@@ -995,7 +1014,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       // a sent one waits for its copy while the agent works and SENT_GRACE_MS after, as the outbox and the apps do: the
       // transcript can write it late (a long context compacted first, #1119); one held back for an ultracode change
       // waits as long as the turn does
-      return ps.filter((p) => !drop.has(p.id) && (p.waits || p.posting || state === "working" || now - (p.acceptedAt ?? p.at) < SENT_GRACE_MS));
+      return ps.filter((p) => !drop.has(p.id) && (p.queued || p.waits || p.posting || state === "working" || now - (p.acceptedAt ?? p.at) < SENT_GRACE_MS));
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [segs, live.firstRead, refusedNoRow]);
@@ -1003,7 +1022,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // A quiet transcript must not leave accepted bubbles forever. Reloads use the same stored deadline; local
   // composer bubbles retain their existing grace while the agent works. Never expire a POST still in flight.
   useEffect(() => {
-    const expiring = state === "working" ? [] : pending.filter((p) => !p.posting && !p.waits);
+    const expiring = state === "working" ? [] : pending.filter((p) => !p.queued && !p.posting && !p.waits);
     const deadlines = [...expiring, ...outbox.filter((e) => e.state === "sent")].map((e) => (e.acceptedAt ?? e.at) + SENT_GRACE_MS);
     if (!deadlines.length) return;
     const timer = setTimeout(() => {
@@ -1246,15 +1265,28 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [stopGlide, setScrollTop, startGlide]);
   // something came in since the reader left the end: the pill says "New messages"
   const [newSince, setNewSince] = useState(false);
-  const readingAnchor = useRef<{ session: string; line: string; offset: number } | null>(null);
+  const readingAnchor = useRef<ReadingAnchor | null>(null);
   const captureReadingAnchor = useCallback((el: HTMLDivElement | null) => {
     if (!el || atEnd.current) {
       readingAnchor.current = null;
       return;
     }
     const v = firstLineInView(el);
-    readingAnchor.current = v.line ? { session: sessionKey, line: v.line, offset: v.offset } : null;
+    readingAnchor.current = v.line ? { session: sessionKey, line: v.line, offset: v.offset, contentTop: v.offset + el.scrollTop } : null;
   }, [sessionKey]);
+  const keepReadingRow = useCallback((el: HTMLDivElement, row: HTMLElement, saved: ReadingAnchor, viewTop: number, changes: readonly SizeChange[] = []) => {
+    // Compare content coordinates so a scroll that precedes its browser event is kept.
+    const rowTop = row.getBoundingClientRect().top;
+    const contentTop = rowTop - viewTop + el.scrollTop;
+    const beforeRow = contentTop - saved.contentTop;
+    // Changes before the row are already measured. Keep the existing compensation inside a partially visible reply.
+    const withinView = changes.length ? shiftAbove(changes.filter((change) => change.top >= rowTop), viewTop + beforeRow) : 0;
+    const shift = beforeRow + withinView;
+    if (Math.abs(shift) < 0.5) return;
+    setScrollTop(el, el.scrollTop + shift);
+    saved.contentTop = contentTop;
+    saved.offset = contentTop - el.scrollTop;
+  }, [setScrollTop]);
   const follow = useCallback((on: boolean) => {
     atEnd.current = on;
     setAway(!on);
@@ -1281,8 +1313,17 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   scopeNow.current = { scope: historyScope, history: historyNow };
   const settledHistory = useRef<{
     el: HTMLDivElement; session: string; scope: string; history: string; replaceEpoch: number; reconcileEpoch: number;
-    front: ReturnType<typeof visibleHistoryFront>; items: Item[]; height: number;
+    front: ReturnType<typeof visibleHistoryFront>; items: Item[]; assistantLines: readonly DisplayLine[]; height: number;
   } | null>(null);
+  const keepAssistantReadingRow = useCallback((el: HTMLDivElement, viewTop: number, changes?: SizeChange[]) => {
+    const settled = settledHistory.current;
+    const saved = readingAnchor.current;
+    const row = scrollMode.current === "reading" && settled?.el === el &&
+      settled.assistantLines !== NO_DISPLAY_LINES && saved?.session === settled.session && chatLineRow(el, saved.line);
+    if (!saved || !row) return false;
+    keepReadingRow(el, row, saved, viewTop, changes);
+    return true;
+  }, [keepReadingRow]);
   const suppressAutoEarlier = useRef(false);
   type EarlierRead = {
     el: HTMLDivElement; scope: string; history: string; readers: number; pages: Set<symbol>;
@@ -1381,86 +1422,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   useEffect(() => {
     if (lastId && !atEnd.current && scrollMode.current !== "jumping_to_end") setNewSince(true);
   }, [lastId]);
-
-  useLayoutEffect(() => {
-    const el = scroller.current;
-    if (!el) return;
-    const { projectedLivePage, projectedOtherPage } = earlier;
-    projectedPages.current = [projectedLivePage, projectedOtherPage];
-    const prevHistory = settledHistory.current;
-    const nextReplaceEpoch = tr.replaceEpoch ?? 0;
-    const nextReconcileEpoch = tr.reconcileEpoch ?? 0;
-    const tailReconciled = prevHistory?.session === sessionKey &&
-      nextReplaceEpoch === prevHistory.replaceEpoch &&
-      nextReconcileEpoch !== prevHistory.reconcileEpoch;
-    const historyRewritten = prevHistory?.session === sessionKey && !tailReconciled && (
-      (prevHistory.history !== "" && historyNow !== "" && prevHistory.history !== historyNow) ||
-      nextReplaceEpoch !== prevHistory.replaceEpoch
-    );
-    // Paging and the first HTTP or socket page can all insert history above the reader.
-    const front = visibleHistoryFront(el, firstLiveSeq, hasStretches);
-    const height = el.scrollHeight;
-    const sameView = prevHistory?.el === el && prevHistory.scope === historyScope;
-    const prepended = sameView && (
-      front.live < prevHistory.front.live || front.stretch < prevHistory.front.stretch ||
-      (front.stretch === prevHistory.front.stretch && front.stretchSeq < prevHistory.front.stretchSeq)
-    );
-    const itemsChanged = sameView && prevHistory.items !== tr.items;
-    settledHistory.current = { el, session: sessionKey, scope: historyScope, history: historyNow, replaceEpoch: nextReplaceEpoch, reconcileEpoch: nextReconcileEpoch, front, items: tr.items, height };
-    const saved = matchEarlierRead(el, scopeNow.current);
-    const liveCommitted = Boolean(saved && projectedLivePage !== undefined && saved.pages.delete(projectedLivePage));
-    const otherCommitted = Boolean(saved && projectedOtherPage !== undefined && saved.pages.delete(projectedOtherPage));
-    if (!saved || historyRewritten || ((liveCommitted || otherCommitted) && !saved.readers && !saved.pages.size)) earlierRead.current = null;
-    if (historyRewritten) {
-      suppressAutoEarlier.current = true;
-      stopGlide();
-    }
-
-    const pinEnd = () => {
-      setScrollTop(el, height);
-      if (tr.items.length) first.current = false;
-    };
-    const alignRow = (row: Element | Range, offset: number) => {
-      const shift = row.getBoundingClientRect().top - el.getBoundingClientRect().top - offset;
-      if (Math.abs(shift) < 0.5) return false;
-      setScrollTop(el, el.scrollTop + shift);
-      return true;
-    };
-    const place = !opensAtMessage && kept.current.place;
-    const row = place && chatLineRow(el, place.line);
-    if (place && row) {
-      earlierRead.current = null;
-      // The main chat can land on its cached row before the newest read. That read can replace a disjoint tail.
-      // Keep the target until then so the older page can still be found if the cached row disappears.
-      if (!isMain || live.firstRead) clearKeptPlace();
-      alignRow(row, place.offset);
-      first.current = false;
-      follow(false);
-      land(row, place.offset);
-    } else if (canPinEndInLayout(scrollMode.current) && !gliding.current && scrollMode.current !== "jumping_to_end") {
-      pinEnd();
-    } else if (historyRewritten || (!gliding.current && !anchor.current && scrollMode.current !== "jumping_to_end" && (prepended || tailReconciled || itemsChanged))) {
-      // Later frames can insert above the reading row while leaving the first seq where it was. Measure the row's
-      // offset after each item commit. A held jump wins, and the resize observer keeps the same offset as sizes settle.
-      const held = !historyRewritten && landing.current;
-      const savedAnchor = readingAnchor.current?.session === sessionKey ? readingAnchor.current : null;
-      const anchorRow = savedAnchor && chatLineRow(el, savedAnchor.line);
-      if (held && (held.row instanceof Range ? held.row.startContainer : held.row).isConnected) {
-        if (alignRow(held.row, held.at)) holdLanding(1200);
-      } else if (savedAnchor && anchorRow) {
-        if (alignRow(anchorRow, savedAnchor.offset) || historyRewritten) land(anchorRow, savedAnchor.offset);
-      } else if (!historyRewritten && prepended) {
-        setScrollTop(el, el.scrollTop + height - prevHistory.height);
-      } else if (historyRewritten) {
-        stopGlide();
-        follow(true);
-        pinEnd();
-      } else captureReadingAnchor(el);
-      scrollWriter.current.lastTop = el.scrollTop;
-    } else if (!readingAnchor.current || readingAnchor.current.session !== sessionKey) {
-      captureReadingAnchor(el);
-    }
-  }, [scrollEl, tr.items, earlier.stretches, earlier.projectedLivePage, earlier.projectedOtherPage, pending, outbox, tr.streaming, interactions.length, historyScope, historyNow, firstLiveSeq, hasStretches, sessionKey, tr.replaceEpoch, tr.reconcileEpoch, follow, land, holdLanding, captureReadingAnchor, setScrollTop, stopGlide, clearKeptPlace, opensAtMessage, isMain, live.firstRead]);
 
   // A card that unfolds (#1124): following holds off for UNFOLD_PAUSE while the clicked row stays where it was on
   // screen (anchoredScroll), then picks up again if the end is still near; a long card opened at the end stays put to
@@ -1575,10 +1536,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }
     if (atEnd.current) setScrollTop(sc, height);
     else {
+      // Deferred Assistant activity can resize the timeline without resizing any transcript segment.
+      if (keepAssistantReadingRow(sc, viewTop, changes)) return;
       const shift = shiftAbove(changes, viewTop);
       if (shift) setScrollTop(sc, sc.scrollTop + shift);
     }
-  }, [holdLanding, setScrollTop]);
+  }, [holdLanding, keepAssistantReadingRow, setScrollTop]);
   const sizes = useCallback(() => (resized.current ??= new ResizeObserver((entries) => {
       if (!scroller.current) return;
       compensate(segmentChanges(entries, heights.current));
@@ -1724,9 +1687,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     if (!el) return;
     const height = el.scrollHeight;
     const settled = settledHistory.current;
-    if (settled?.el === el) settled.height = height;
-    const gap = height - el.scrollTop - el.clientHeight;
     const delta = el.scrollTop - scrollWriter.current.lastTop;
+    if (settled?.el === el && settled.height !== height) {
+      settled.height = height;
+      // A scroll event can arrive before the resize observer that would correct the reading row.
+      keepAssistantReadingRow(el, el.getBoundingClientRect().top);
+    }
+    const gap = height - el.scrollTop - el.clientHeight;
     scrollWriter.current.lastTop = el.scrollTop;
     if (scrollMode.current === "jumping_to_end") return;
     const nonScrollable = fitsViewport(el);
@@ -1922,7 +1889,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         flight.finish("delivered");
         const acceptedAt = Date.now();
         acceptOutgoing(key, id, acceptedAt);
-        setPending((ps) => ps.map((x) => (x.id === id ? { ...x, posting: false, acceptedAt } : x)));
+        setPending((ps) => ps.map((x) => (x.id === id ? { ...x, posting: false, acceptedAt, queueing: reply?.queued ?? x.queueing, queued: reply?.queued } : x)));
         // a terminal Agent waiting on a question at the computer reads it only after that is answered (#5890)
         if (reply?.waits_on_computer) toast(t("lib-outbox.waits_on_computer"), "info");
         // your own message went through a Claude's inbox although Persona's plugin is there: it may not count as approval
@@ -2180,9 +2147,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // (#7341). A message of yours on its way, streaming, or an answer being written is a turn again.
   const backgroundState = backgroundTurn(session, subagents, { streaming, outgoing: outgoing > 0, awaiting });
   const backgroundOnly = backgroundState !== null;
+  // Assistant-injected rounds are background model turns, not runtime background commands. Reuse the
+  // transcript's source contract even while that round streams; a new owner input takes foreground control.
+  const roundInput = segs.findLast((seg) => seg.user)?.user;
+  const backgroundRound = Boolean((assistant || session?.assistant) && outgoing === 0 && !awaiting &&
+    (roundInput?.source?.kind === "supervision" || roundInput?.rawInput?.some((item) => backgroundSource(item))));
   // Also cover runtime background agents/workflows where backgroundTurn returns null while the hub still reports background-only state.
   const backgroundEnded =
-    backgroundOnly ||
+    backgroundRound || backgroundOnly ||
     Boolean(!streaming && outgoing === 0 && !awaiting && session && (session.background_working || session.background_waiting || viewOf(session).reason?.kind === "background"));
   const foregroundWorking = (state === "working" && !backgroundEnded) || awaiting;
   const canStopForeground = !backgroundEnded && sessionCan(session, "interrupt");
@@ -2403,10 +2375,103 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     [assistant, holdUnanchoredFeed, lines, quiet.timelineFeed, feedFrom],
   );
   const groupedAssistantLines = useMemo(() => (assistant ? groupAssistantLines(assistantLines) : NO_DISPLAY_LINES), [assistant, assistantLines]);
+
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const { projectedLivePage, projectedOtherPage } = earlier;
+    projectedPages.current = [projectedLivePage, projectedOtherPage];
+    const prevHistory = settledHistory.current;
+    const nextReplaceEpoch = tr.replaceEpoch ?? 0;
+    const nextReconcileEpoch = tr.reconcileEpoch ?? 0;
+    const tailReconciled = prevHistory?.session === sessionKey &&
+      nextReplaceEpoch === prevHistory.replaceEpoch &&
+      nextReconcileEpoch !== prevHistory.reconcileEpoch;
+    const historyRewritten = prevHistory?.session === sessionKey && !tailReconciled && (
+      (prevHistory.history !== "" && historyNow !== "" && prevHistory.history !== historyNow) ||
+      nextReplaceEpoch !== prevHistory.replaceEpoch
+    );
+    // Paging and the first HTTP or socket page can all insert history above the reader.
+    const front = visibleHistoryFront(el, firstLiveSeq, hasStretches);
+    const height = el.scrollHeight;
+    const sameView = prevHistory?.el === el && prevHistory.scope === historyScope;
+    const prepended = sameView && (
+      front.live < prevHistory.front.live || front.stretch < prevHistory.front.stretch ||
+      (front.stretch === prevHistory.front.stretch && front.stretchSeq < prevHistory.front.stretchSeq)
+    );
+    // Older feed entries can become visible when paging reaches the start, or arrive separately from transcript items.
+    const rowsChanged = sameView && (prevHistory.items !== tr.items || prevHistory.assistantLines !== assistantLines);
+    settledHistory.current = { el, session: sessionKey, scope: historyScope, history: historyNow, replaceEpoch: nextReplaceEpoch, reconcileEpoch: nextReconcileEpoch, front, items: tr.items, assistantLines, height };
+    const saved = matchEarlierRead(el, scopeNow.current);
+    const liveCommitted = Boolean(saved && projectedLivePage !== undefined && saved.pages.delete(projectedLivePage));
+    const otherCommitted = Boolean(saved && projectedOtherPage !== undefined && saved.pages.delete(projectedOtherPage));
+    if (!saved || historyRewritten || ((liveCommitted || otherCommitted) && !saved.readers && !saved.pages.size)) earlierRead.current = null;
+    if (historyRewritten) {
+      suppressAutoEarlier.current = true;
+      stopGlide();
+    }
+
+    const pinEnd = () => {
+      setScrollTop(el, height);
+      if (tr.items.length) first.current = false;
+    };
+    const alignRow = (row: Element | Range, offset: number) => {
+      const shift = row.getBoundingClientRect().top - el.getBoundingClientRect().top - offset;
+      if (Math.abs(shift) < 0.5) return false;
+      setScrollTop(el, el.scrollTop + shift);
+      return true;
+    };
+    const place = !opensAtMessage && kept.current.place;
+    const row = place && chatLineRow(el, place.line);
+    if (place && row) {
+      earlierRead.current = null;
+      // The main chat can land on its cached row before the newest read. That read can replace a disjoint tail.
+      // Keep the target until then so the older page can still be found if the cached row disappears.
+      if (!isMain || live.firstRead) clearKeptPlace();
+      alignRow(row, place.offset);
+      first.current = false;
+      follow(false);
+      land(row, place.offset);
+    } else if (canPinEndInLayout(scrollMode.current) && !gliding.current && scrollMode.current !== "jumping_to_end") {
+      pinEnd();
+    } else if (historyRewritten || (!gliding.current && !anchor.current && scrollMode.current !== "jumping_to_end" && (prepended || tailReconciled || rowsChanged))) {
+      // Transcript frames and feed entries can insert above the reading row without changing the first seq. Measure
+      // the row's offset when either changes. A held jump wins, and the resize observer keeps the same offset as sizes settle.
+      const held = !historyRewritten && landing.current;
+      const savedAnchor = readingAnchor.current?.session === sessionKey ? readingAnchor.current : null;
+      const anchorRow = savedAnchor && chatLineRow(el, savedAnchor.line);
+      if (held && (held.row instanceof Range ? held.row.startContainer : held.row).isConnected) {
+        if (alignRow(held.row, held.at)) holdLanding(1200);
+      } else if (savedAnchor && anchorRow) {
+        if (assistant && !historyRewritten) keepReadingRow(el, anchorRow, savedAnchor, el.getBoundingClientRect().top);
+        else if (alignRow(anchorRow, savedAnchor.offset) || historyRewritten) land(anchorRow, savedAnchor.offset);
+      } else if (!historyRewritten && prepended) {
+        setScrollTop(el, el.scrollTop + height - prevHistory.height);
+      } else if (historyRewritten) {
+        stopGlide();
+        follow(true);
+        pinEnd();
+      } else captureReadingAnchor(el);
+      if (!assistant || historyRewritten) scrollWriter.current.lastTop = el.scrollTop;
+    } else if (!readingAnchor.current || readingAnchor.current.session !== sessionKey) {
+      captureReadingAnchor(el);
+    }
+  }, [scrollEl, tr.items, assistant, assistantLines, earlier.stretches, earlier.projectedLivePage, earlier.projectedOtherPage, pending, outbox, tr.streaming, interactions.length, historyScope, historyNow, firstLiveSeq, hasStretches, sessionKey, tr.replaceEpoch, tr.reconcileEpoch, follow, land, holdLanding, captureReadingAnchor, keepReadingRow, setScrollTop, stopGlide, clearKeptPlace, opensAtMessage, isMain, live.firstRead]);
+
   const handoffGroupState = useMemo(() => new Map<string, boolean>(), [mid, sid]);
   // A pending send belongs to the next exchange. Keep the completed reply and its translation usable
   // until that prompt reaches the transcript, matching chatLines' outgoing guard above.
-  const busySegment = useMemo(() => (lastLive && !outgoing ? lines.findLast((line) => line.kind === "segment")?.id : undefined), [lastLive, outgoing, lines]);
+  // A running background supervision round folds into one top-level `supervision` line placed after the owner's
+  // finished exchange, so the last top-level segment is that already-finished reply. It must not be marked busy:
+  // doing so removes its ReplyBar and translation/actions for the whole patrol (#todo). The round's own segments
+  // render inside the supervision line and never receive this marker.
+  const busySegment = useMemo(() => {
+    if (!lastLive || outgoing) return undefined;
+    const index = lines.findLastIndex((line) => line.kind === "segment");
+    if (index < 0) return undefined;
+    if (lines.slice(index + 1).some((line) => line.kind === "supervision" && line.live)) return undefined;
+    return lines[index].id;
+  }, [lastLive, outgoing, lines]);
   // the last two exchanges are always drawn (the one going on, the one just done); those before them skip drawing while
   // off screen (SegmentView `offscreen`). Not on a touch-only screen: a script moving the view (keeping it still as one
   // is drawn) can stop a fling there.
@@ -2716,8 +2781,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // flag — so the dock never repeats its foreground turn (#6230). Background work keeps the bar either way.
   const dockBarShown = !(assistant || session?.assistant) || backgroundOnly;
   const runningWorking = state === "working" || awaiting || streaming;
-  // When the dock bar renders this foreground turn's own status and elapsed timer, suppress the duplicate in-stream
-  // elapsed timer (and empty non-expandable live row) so only one Working… timer ticks on screen (#12380).
+  // The dock handles foreground feedback until the timed work capsule appears. A turn with no expandable work
+  // can use that feedback without adding an empty row to the transcript.
   const dockTurnClock = Boolean(session && dockBarShown && runningWorking && !backgroundOnly && !wait && !subtasks && !command);
   const ctx = useMemo<ChatContextValue>(
     () => ({ tasks, subagents: assistant ? NO_SUBAGENTS : (subagents ?? NO_SUBAGENTS), scope: `${mid}/${sid}:`, jumpToCall: jump, workflowCalls: wfCalls, lineStyle, harness, opening: openingId && openingOrigin ? { id: openingId, origin: openingOrigin, opened_by: openingBy, manager: openingManager } : undefined, closeoutSegment: closeoutSegment?.id, children: places, embedded, windowHistory: segs.length >= CHAT_WINDOW_MIN_SEGMENTS, windowDrawn, suppressWindowMount, registerJumpSettled }),
@@ -2865,12 +2930,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }, () => { if (current()) toast(t("chat-chatview.search_not_found")); });
   }, [mid, sid, messageView, loadForSearch, landRow, lightRow]);
   const openDecisionSource = useCallback((card: DecisionCard, target?: string) => {
-    if (card.taskTitle !== undefined) {
+    if (card.taskTitle !== undefined || (card.interaction.session_id !== "" && (card.interaction.session_id !== sid || card.interaction.machine_id !== mid))) {
       setDecisionDrill(card.interaction);
       return;
     }
     if (target) landTarget(target, false, beginNavigation());
-  }, [beginNavigation, landTarget]);
+  }, [beginNavigation, landTarget, mid, sid]);
   const visitCommentMessage = useCallback<NonNullable<ComponentProps<typeof CommentMarksComponent>["visitMessage"]>>((anchor, flash, active, quote) => {
     const current = beginNavigation();
     landTarget(anchor?.item ?? "", true, () => current() && active(), { anchor, quote, flash });
@@ -2976,8 +3041,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // taller than the dock may be (a short phone, the main conversation's setup card and action bar above it): the chat no
   // longer shows the error. Once per error, so a reader scrolling that box is left alone; the chat itself never moves.
   const dockAbove = useRef<HTMLDivElement>(null);
-  const [commandReveal, setCommandReveal] = useState<{ id: string; pending: boolean }>();
-  const commandRevealed = useCallback((id: string) => setCommandReveal((old) => old?.id === id ? { id, pending: false } : old), []);
+  const [commandReveal, setCommandReveal] = useState<{ id: string; seq: number; pending: boolean }>();
+  const commandRevealed = useCallback((id: string) => setCommandReveal((old) => old?.id === id ? { ...old, pending: false } : old), []);
   const bannerKey = bannerError ? errorKey(bannerError) : "";
   useLayoutEffect(() => {
     const box = dockAbove.current;
@@ -3109,9 +3174,19 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [mid, sid]);
   // ✓ Done only for a turn that finished: one waiting on you, stopped or cut off by an error keeps its last words
   const done = !detached && turnDone(state, session, lastLine, tr.items);
+  // While the run's status bar shows, what moves the reader (the plan's pill, Jump to bottom) sits on its row, at its
+  // start: one row instead of a row of pills and a pill over the chat (the owner, 2026-12-02). Without the bar they stay
+  // as they were, so the dock never grows a row as the reader scrolls. The pills keep one wrapper either way, so a
+  // flyout pinned open on the plan's pill stays; a phone on its side keeps its own one-line layout.
+  const [barShown, setBarShown] = useState(false);
+  const inBarRow = barShown && !short;
+  // centred on the row where there is room for them between two equal halves (from `sm` up, as the bar's Interrupt);
+  // a narrow row keeps them at its start, clear of the time's card
+  const wideRow = useMedia("(min-width: 640px)");
+  const centrePills = inBarRow && wideRow;
   const running = session && dockBarShown ? (
     <Suspense fallback={null}>
-      <RunningStatusBar mid={mid} sid={sid} working={runningWorking} done={done} startedAt={runStart} clock={barClock.current} plain={assistant} step={step} background={!backgroundState || backgroundState.kind === "workflow" ? background : null} wait={wait} subtasks={subtasks} command={command} hideForegroundVerb={Boolean(dockTurnClock && clocks > 0)} onStop={canStopForeground ? interrupt : undefined} />
+      <RunningStatusBar mid={mid} sid={sid} working={runningWorking} done={done} startedAt={runStart} clock={barClock.current} plain={assistant} step={step} background={!backgroundState || backgroundState.kind === "workflow" ? background : null} wait={wait} subtasks={subtasks} command={command} hideForegroundVerb={Boolean(dockTurnClock && clocks > 0)} onStop={canStopForeground ? interrupt : undefined} onShown={setBarShown} />
     </Suspense>
   ) : null;
   // at the top of the composer's card, as cindy's pending queue (#5327); a phone on its side keeps it to one line beside
@@ -3139,9 +3214,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   );
   // with the plan's pill showing, "Jump to bottom" goes beside it (over the chat, they hid each other); the pill keeps
   // one wrapper either way, so a flyout pinned open on it stays when the reader scrolls
-  const jumpInDock = Boolean(planPill);
-  const pills = planPill ? (
-    <div className="flex shrink-0 items-center justify-center gap-2" data-plan-pills>
+  const jumpInDock = Boolean(planPill) || inBarRow;
+  const pills = planPill || (inBarRow && (away || detached)) ? (
+    <div className={cx("flex shrink-0 items-center gap-2", !inBarRow && "flex-1 justify-center")} data-plan-pills>
       {planPill}
       {(away || detached) && <JumpPill label={jumpLabel(newSince)} onClick={toEnd} inline />}
     </div>
@@ -3210,7 +3285,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const mine = interactions.filter((ix) => !elsewhere(ix));
     if (embedded) return mine.map((ix) => (ix.machine_id === mid && ix.session_id === sid && ix.folded_under ? asOwnCard(ix) : ix));
     if (isMain) return mine.map((ix) => (isBackgroundSupervisorInteraction(assistantInfo, ix, skillManager) ? asBackgroundSupervisorCard(ix, sid, mid) : ix));
-    return mine;
+    return mine.map((ix) => (ix.machine_id === mid && ix.session_id === sid && ix.folded_under && isConversationReplyCard(ix) ? asOwnCard(ix) : ix));
   }, [interactions, elsewhere, embedded, isMain, assistantInfo, skillManager, mid, sid]);
   // A card belongs to the visible child pane, To Decide, or the stack. A task request must not appear in two places.
   const turnSplit = useMemo(() => (assistant ? splitTurnAsks(docked, mid, sid) : { turn: [], rest: docked }), [assistant, docked, mid, sid]);
@@ -3225,12 +3300,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const stacked = useMemo(() => turnSplit.rest.filter((ix) => !taskDecisionKeys.has(decisionKey(ix))), [turnSplit.rest, taskDecisionKeys]);
   const trayAsks = useMemo(() => (assistant ? splitTurnAsks(interactions, mid, sid).rest : interactions), [assistant, interactions, mid, sid]);
   const actionBarAsks = useMemo(() => (isMain ? docked : trayAsks).filter((ix) => !taskDecisionKeys.has(decisionKey(ix))), [isMain, docked, trayAsks, taskDecisionKeys]);
+  const routeCardKey = useSyncExternalStore(subscribeRoute, focusedCardKey, () => undefined);
+  const routeCardId = routeCardKey?.split("\0")[0];
   const commandInSlot = stacked.some((request) => request.id === commandReveal?.id);
   const answeredHere = teamShown || sideShown || subagentShown ? answered.filter((a) => !elsewhere(a.ix)) : answered;
   const delegatedHere = teamShown || sideShown || subagentShown ? delegated.filter((d) => !elsewhere(d.ix)) : delegated;
   const pendingCards = (stacked.length > 0 || answeredHere.length > 0 || delegatedHere.length > 0) && (
     <Suspense fallback={null}><PendingCards
-      interactions={focusedFirst(stacked, commandInSlot ? commandReveal?.id : focusedCard())}
+      interactions={focusedFirst(stacked, commandInSlot ? commandReveal?.id : routeCardId)}
       answered={answeredHere}
       delegated={delegatedHere}
       offerNext={inPage && !assistant ? { mid, sid } : undefined}
@@ -3281,10 +3358,19 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const overview = useMemo(() => showOverview
     ? { id: overviewId, open: overviewOpen, toggle: () => setOverviewOpen((open) => !open) }
     : undefined, [overviewId, overviewOpen, showOverview]);
+  // drawn from its first opening on, so that it closes with its motion too (SessionOverview)
+  const [overviewMounted, setOverviewMounted] = useState(false);
+  if (overview?.open && !overviewMounted) setOverviewMounted(true);
   // Its background or subagent detail takes the side panel's space, rather than squeezing the mounted overview and losing its place.
   const overviewDetail = panelDrawn && (backgroundPanelOf(panel, mid, sid)?.from === "overview" || subagentPanel?.from === "overview");
   const isAssistant = Boolean(assistant || session?.assistant);
   const composerDisabled = Boolean(offlineLine) || (!noRow && !hydrating && !sessionCan(session, "send"));
+  const childChat = embedded || session?.is_subagent || Boolean(embeddedSub);
+  // The work browser can lack a terminal view even when the node advertises in-place Resume.
+  const readOnlyContinue = !childChat && !isAssistant && !readOnlySession && !offlineLine && !refusedNoRow && !waitsFirst &&
+    !footerTakeover && !takeoverPending && (!stoppedLine || terminalAvailable === false) &&
+    session && !session.guest && !session.archived && !archivedHere && !session.starting &&
+    sessionCan(session, "read") && viewOnlyRow(session);
   const commentImagesRef = useRef<CommentImagePicker | null>(null);
   const addCommentImages = useCallback<CommentImagePicker>(async (target, files, signal) => {
     await commentImagesRef.current?.(target, files, signal);
@@ -3421,9 +3507,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         team={team}
         sides={sideControl}
         panel={chrome}
-        hideTakeoverButtons={codexFooterTakeover || takeoverPending}
-        onTakeOver={codexFooterTakeover && !codexFooterVisible && session?.capabilities?.takeover?.can_resume ? triggerTakeOver : undefined}
-        onContinueTakeover={codexFooterTakeover ? triggerContinueTakeover : undefined}
+        hideTakeoverButtons={footerTakeover || takeoverPending}
+        onTakeOver={footerTakeover && !footerTakeoverVisible && (claudeTakeover ?? session?.capabilities?.takeover)?.can_resume ? triggerTakeOver : undefined}
+        onContinueTakeover={footerTakeover && (!claudeTakeover || session?.can_fork) ? triggerContinueTakeover : undefined}
         takeoverBusy={takeoverPending}
       />}
       {isMain && !embedded && <MainRuntimeSlot sid={sid} />}
@@ -3715,16 +3801,17 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         {/* a phone on its side: the plan's pill, the run's status and the queue share one line. One wrapper either way
             (no box of its own otherwise), so the pill and a flyout pinned on it stay when the phone turns */}
         {(pills || running || (short && queue)) && (
-          <div className={short ? "flex shrink-0 items-center gap-2" : "contents"}>
+          <div className={short ? "flex shrink-0 items-center gap-2" : "flex min-w-0 items-center gap-2"}>
+            {pills && centrePills && <div aria-hidden className="min-w-0 flex-1" style={{ flexBasis: 0 }} />}
             {pills && <div className={short ? "shrink-0" : "contents"}>{pills}</div>}
-            {running && <div className={short ? "shrink-0" : "contents"}>{running}</div>}
+            {running && <div className={short ? "shrink-0" : "min-w-0 flex-1 empty:hidden"} style={pills && centrePills ? { flexBasis: 0 } : undefined}>{running}</div>}
             {short && queue && <div className="min-w-0 flex-1">{queue}</div>}
           </div>
         )}
         {assistant && (
           <>
             <AssistantActionBar key={sid} conversation={sid} ownAsks={actionBarAsks} turnAsks={turnSplit.turn} taskDecisions={taskDecisions}
-              focusDecision={commandReveal?.pending ? commandReveal.id : focusedCard()}
+              focusDecision={commandReveal?.pending ? `${commandReveal.id}\0c${commandReveal.seq}` : routeCardKey}
               inCall={takeover} turnItems={turnSplit.turn.length ? tr.items : undefined} openDecisionSource={openDecisionSource} sourceOpen={decisionDrill !== null} />
             {!takeover && <RouteChip conversation={sid} />}
             {/* items handed to this conversation that are still open: "Wrap up" asks it for the final write-back (#5932) */}
@@ -3733,6 +3820,18 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         )}
         {pendingCards}
         {directionClear.busy && <Loading label={t("assistant-assistantchat.direction_clear_working")} />}
+        {directionClear.error && (
+          <div
+            key={directionClear.errorId}
+            role="alert"
+            className="flex min-h-9 items-center gap-2 rounded-[12px] bg-surface px-3 py-1.5 text-tree-row text-ink-2 shadow-card"
+            style={{ animation: "fade-up 200ms ease-out both" }}
+          >
+            <Icon name="warning" size={13} stroke={2.2} className="shrink-0 text-red" />
+            <span className="min-w-0 flex-1 break-words">{directionClear.error}</span>
+            <IconButton icon="x" label={t("assistant-assistantchat.close")} onClick={directionClear.dismissError} size={24} iconSize={13} />
+          </div>
+        )}
         {decisionTodo && !decisionDeferred && (
           <Suspense fallback={null}>
             <TaskDecision key={`${decisionTodo.manager}/${decisionTodo.id}/${decisionTodo.ask?.asked_at}`} decision={decisionTodo} rowKey={`task:${decisionTodo.id}`} />
@@ -3813,16 +3912,16 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               focusId={commandReveal?.pending ? commandReveal.id : undefined} keyboard={keyboard} onFocused={commandRevealed}
               onAnswer={(id) => {
                 composerBox.current?.querySelector<HTMLElement>(COMPOSER_INPUT)?.blur();
-                setCommandReveal({ id, pending: true });
+                setCommandReveal((old) => ({ id, seq: (old?.seq ?? 0) + 1, pending: true }));
               }} />
           </Suspense>
         )}
-        {session && (codexFooterTakeover || takeoverPending) && (
+        {session && (footerTakeover || takeoverPending) && (
           <Suspense fallback={null}>
             <CodexReadOnlyLine
               session={session}
-              visible={codexFooterTakeover}
-              stopped={codexStoppedTakeover ? { mid, sid, onTerminal: openTerminal } : undefined}
+              visible={footerTakeover}
+              stopped={stoppedTakeover ? { mid, sid, onTerminal: openTerminal } : undefined}
               takeOverRequested={takeOverRequested}
               onTakeOverConsumed={consumeTakeOver}
               continueRequested={continueTakeoverRequested}
@@ -3835,13 +3934,15 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           <div role="status" data-readonly-session-composer className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-card bg-inset px-3 py-2 text-xs text-ink-2">
             <span className="min-w-0 flex-1 break-words">{t("chat-chatview.readonly_session_notice")}</span>
           </div>
-        ) : stoppedLine && !codexStoppedTakeover ? (
+        ) : readOnlyContinue && session ? (
+          <Suspense fallback={null}><ReadOnlyAgentLine session={session} onResumed={retryDetail} /></Suspense>
+        ) : stoppedLine && !stoppedTakeover ? (
           <Suspense fallback={null}><StoppedAgentLine mid={mid} sid={sid} onTerminal={openTerminal} reason={session?.read_only_reason} /></Suspense>
-        ) : !codexFooterTakeover && !assistant && !offlineLine && !refusedNoRow && session && !canCompose && (embedded || session.is_subagent || Boolean(embeddedSub)) ? (
+        ) : !footerTakeover && !assistant && !offlineLine && !refusedNoRow && session && !canCompose && childChat ? (
           <div role="status" data-subagent-readonly-line className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-card bg-inset px-3 py-2 text-xs text-ink-2">
             <span className="min-w-0 flex-1 break-words">{sourceSubtitle(session) || session.read_only_reason || t("chat-chatview.view_only")}</span>
           </div>
-        ) : !codexFooterTakeover && (
+        ) : !readOnlyTakeover && !stoppedTakeover && (
         <Composer
           draftKey={draftKey}
           commentImagesRef={commentImagesRef}
@@ -3858,6 +3959,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           loadingDraft={editingLast}
           // Persona's conversations too, the main one included (#1467): the node stops their turn like an agent's
           onStop={canStopForeground ? interrupt : undefined}
+          // the status bar above already offers Interrupt (Esc) while it shows: the box keeps its own stop only where
+          // the bar has none (Persona's conversations, a narrow screen)
+          stopInBar={Boolean(running && canStopForeground && runningWorking)}
           stopping={stopping}
           commands={commands}
           suggestion={session?.suggestion}
@@ -3874,7 +3978,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           top={short ? undefined : queue}
         />
         )}
-        {!stoppedLine && !codexReadOnlyLine && session && (
+        {!stoppedLine && !readOnlyTakeover && session && (
           <Suspense fallback={null}>
             <AgentStatusLine
               key={draftKey}
@@ -3883,19 +3987,23 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               items={earlier.liveItems}
               compactBlocked={compactBlocked}
               onCompact={isAssistant || agentCompactBlocked ? undefined : compactSession}
-              source={sourceSubtitle(session) ? <ComposerSource session={session} assistant /> : undefined}
+              showSource={!readOnlyContinue}
             />
           </Suspense>
         )}
         </div>
       </div>
       </ViewLayer>
-      {switchable && termKept && (
+      {switchable && (termKept || view === "term") && (
         <ViewLayer on={view === "term"} from="end" enter layerRef={termLayer}>
           {/* Files opens beside it (the Files panel, as on the "Terminal" page); the page's header is the panel's, so the panel keeps a toolbar of its own controls ("Single pane" / "Full view"…) */}
           <PageBoundary page={`term:${mid}/${sid}`}>
             <Suspense fallback={<div className="flex h-full items-center justify-center"><Loading /></div>}>
-              <TerminalPanel mid={mid} sid={sid} onFiles={session?.cwd ? openFiles : undefined} onClose={() => setView("chat")} embedded />
+              {termKept ? <TerminalPanel mid={mid} sid={sid} onFiles={session?.cwd ? openFiles : undefined} onClose={() => setView("chat")} embedded /> : (
+                <div role="status" data-terminal-unavailable className="flex h-full items-center justify-center text-ink-3">
+                  {t("work-entry.terminal_unavailable")}
+                </div>
+              )}
             </Suspense>
           </PageBoundary>
         </ViewLayer>
@@ -3904,10 +4012,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       {decisionDrill && (
         <DecisionSourceDialog key={decisionKey(decisionDrill)} open card={decisionDrill} onClose={() => setDecisionDrill(null)} />
       )}
-      {session && overview?.open && (
+      {session && overview && overviewMounted && (
         <PageBoundary page={`overview:${mid}/${sid}`}>
-          <Suspense fallback={<div className="p-3"><Loading /></div>}>
-            <SessionOverview id={overviewId} session={session} machineName={machineName} items={tr.items} tasks={tasks}
+          {/* no stand-in while it loads: one taking room in the chat made it jump twice (it moves in once it is in) */}
+          <Suspense fallback={null}>
+            <SessionOverview open={overview.open} id={overviewId} session={session} machineName={machineName} items={tr.items} tasks={tasks}
               children={kids.rows} onJumpToCall={jump} focusSubagents={focusSubagents} hidden={overviewDetail} />
           </Suspense>
         </PageBoundary>
@@ -4024,36 +4133,13 @@ function JumpPill({ label, onClick, inline }: { label: string; onClick: () => vo
         onClick={onClick}
         aria-label={label}
         data-jump-pill
-        className="touch-hit flex h-8 items-center gap-1.5 rounded-full border border-line bg-surface px-3 py-1.5 text-[12px] leading-none font-medium whitespace-nowrap text-ink-2 shadow-raised transition-colors duration-150 hover:bg-hover active:scale-[0.98]"
+        // on the dock's row beside the plan's pill it lies flat as that pill does; over the chat it floats
+        className={cx("touch-hit flex h-8 items-center gap-1.5 rounded-full border border-line bg-surface px-3 py-1.5 text-[12px] leading-none font-medium whitespace-nowrap text-ink-2 transition-colors duration-150 hover:bg-hover active:scale-[0.98]", !inline && "shadow-raised")}
       >
         <Icon name="arrowDown" size={14} className="shrink-0" />
         <span className="translate-y-[0.5px]">{label}</span>
       </button>
     </div>
-  );
-}
-
-/** What the line under the composer says: where the chat comes from and, for an Agent, its folder (a Persona conversation
- *  shows no folder). The launcher and model are the composer's model pill (#5032, #5033). */
-function composerSource(session: Session, assistant?: boolean): string[] {
-  return [sourceSubtitle(session), ...(assistant ? [] : [shortPath(session.cwd)])].filter((p): p is string => Boolean(p));
-}
-
-/** Under the composer at the left (#5324, as cindy's working-folder line): the source and folder in muted 12 px, truncating,
- *  with the full values on hover. At phone width (#3533) it would show a letter or two, so it is a button that lists them. */
-export function ComposerSource({ session, assistant }: { session: Session; assistant?: boolean }) {
-  const parts = composerSource(session, assistant);
-  const info = useMenu();
-  if (!parts.length) return <span />;
-  return (
-    <span data-composer-source className="flex min-w-0 items-center gap-1 text-[12px] text-ink-3">
-      <span className="flex min-w-0 items-center gap-1 max-sm:hidden" title={[sourceSubtitle(session), session.cwd].filter(Boolean).join(" · ")}>
-        {!assistant && session.cwd && <Icon name="folder" size={12} className="shrink-0" />}
-        <span className="min-w-0 truncate">{parts.join(" · ")}</span>
-      </span>
-      <IconButton icon="info" label={t("chat-chatview.session_info")} onClick={info.open} active={Boolean(info.anchor)} size={22} iconSize={13} className="sm:hidden" />
-      {info.anchor && <Menu anchor={info.anchor} onClose={info.close} side="top" align="left" width={280} header={t("chat-chatview.session_info")} items={footerRows(session, assistant)} />}
-    </span>
   );
 }
 
@@ -4066,17 +4152,6 @@ function LazyChatEmptyState(props: { assistant?: boolean; personaName: string; c
   }, []);
   if (!ready) return null;
   return <Suspense fallback={null}><ChatEmptyState {...props} /></Suspense>;
-}
-
-/** The line under the composer as menu rows (#3533): the value in full (wrapped), what it is beside it; choosing one
- *  copies it, except the source, which is a sentence to read rather than a value to paste. The launcher and model are
- *  the model pill's (#5032). */
-export function footerRows(session: Session, assistant?: boolean): MenuItem[] {
-  const rows: [string, string, string | undefined][] = [
-    ["source", t("chat-chatview.composer_source"), sourceSubtitle(session)],
-    ...(assistant ? [] : ([["folder", t("chat-sessiondialogs.folder"), shortPath(session.cwd)]] as [string, string, string | undefined][])),
-  ];
-  return rows.filter(([, , v]) => v).map(([key, what, v]) => ({ key, label: v!, hint: what, wrap: true, onSelect: key === "source" ? () => {} : () => void copyText(key === "folder" ? session.cwd! : v!) }));
 }
 
 // memo: a chat renders again for each transcript item, and the header shows none of them
@@ -4228,6 +4303,11 @@ export const Header = memo(function Header({
   const here = (kind: Panel["kind"]) => Boolean(ownPanel && panel?.kind === kind);
   const showTerminal = Boolean(view && onView);
   const isAgentMenu = Boolean(session && !session.assistant && !assistant && !main && chrome?.kind !== "task");
+  // the background supervisor has no side chat (lib/side-chat.ts canAskOnTheSide)
+  const bgSupervisor = useStore((s) => s.assistant?.background_supervisor);
+  const mainId = useStore((s) => s.assistant?.main);
+  const assistantPick = useMemo(() => ({ background_supervisor: bgSupervisor, main: mainId }), [bgSupervisor, mainId]);
+  const showSpatialWindow = Boolean(isAgentMenu && session && isSpatialUi());
   const panelVisible = ownPanel && (!layout.maximized || narrow);
   const terminalVisible = showTerminal && view === "term";
   const backToChat = () => {
@@ -4269,7 +4349,7 @@ export const Header = memo(function Header({
     void import("../../lib/compare-runs").then((m) => { if (live) setCompareOf(() => m.compareMenu); }, () => {});
     return () => { live = false; };
   }, [assistant]);
-  const [takeoverLabelsOf, setTakeoverLabelsOf] = useState<null | (() => { takeOver: string; continueNew: string })>(null);
+  const [takeoverLabelsOf, setTakeoverLabelsOf] = useState<null | ((claude?: boolean) => { takeOver: string; continueNew: string })>(null);
   const hasTakeoverMenu = Boolean(onTakeOver || onContinueTakeover);
   useEffect(() => {
     if (!hasTakeoverMenu) return;
@@ -4277,7 +4357,7 @@ export const Header = memo(function Header({
     void import("./TakeoverAction").then((m) => { if (live) setTakeoverLabelsOf(() => m.takeoverMenuLabels); }, () => {});
     return () => { live = false; };
   }, [hasTakeoverMenu]);
-  const takeoverLabels = hasTakeoverMenu && takeoverLabelsOf ? takeoverLabelsOf() : null;
+  const takeoverLabels = hasTakeoverMenu && takeoverLabelsOf ? takeoverLabelsOf(Boolean(session?.capabilities?.claude_takeover)) : null;
   const compare = session && compareOf ? compareOf(session) : undefined;
   const othersNeed = others.some((s) => stateOf(s) === "needs_you");
   // the Agent's background work (#5421): the button shows while there is some, the loop mark while a /loop drives it
@@ -4362,7 +4442,8 @@ export const Header = memo(function Header({
         // Panel entries already visible as right-toolbar buttons on desktop stay in ⋯ only on phone viewports.
         ...(sides && phone ? [{ key: "sides", label: t("chat-chatview.side_sessions_count", { count: sides.count }), icon: "sideSessions" as const, checked: sides.open, onSelect: sides.onToggle }] : []),
         // a question to a side chat that shares this session's context and tools and leaves it alone (#19005)
-        ...(!main && canAskOnTheSide(session, features) ? [{ key: "side-chat", label: t("chat-chatview.ask_on_side"), icon: "sideSessions" as const, onSelect: () => setDialog("side") }] : []),
+        // a Persona conversation's too, its side chat read-only (lib/side-chat.ts); laid out just before Compact
+        ...(canAskOnTheSide(session, features, assistantPick) ? [{ key: "side-chat", label: t("chat-chatview.ask_on_side"), icon: "sideSessions" as const, onSelect: () => setDialog("side") }] : []),
         ...(showTerminal && phone && !(isAgentMenu && !chrome && terminalVisible) ? [{ key: "terminal", label: t("lib-terminals.terminal"), icon: "terminal" as const, checked: view === "term", onSelect: flipView }] : []),
         ...(jumpTerminal && phone ? [{ key: "terminal", label: t("lib-terminals.terminal"), icon: "terminal" as const, onSelect: openTerminalPage }] : []),
         ...(resumeOffer !== "hidden"
@@ -4428,7 +4509,7 @@ export const Header = memo(function Header({
   );
   const showNewChatButton = Boolean(assistant && !chrome && session?.space !== "health");
   const hasAlwaysVisibleToolbar = Boolean(
-    overview || team || sides || showTerminal || jumpTerminal || (!chrome && actions) || showTakeoverButton || showNewChatButton,
+    overview || team || sides || showTerminal || jumpTerminal || (!chrome && actions) || showTakeoverButton || showNewChatButton || showSpatialWindow,
   );
   const hasSmToolbar = Boolean(showFiles || tasks);
   const moreDividerClass = hasAlwaysVisibleToolbar
@@ -4507,7 +4588,7 @@ export const Header = memo(function Header({
       {team && (
         <span className="relative flex shrink-0">
           <IconButton icon="users" label={team.needs && !team.open ? t("chat-chatview.team_needs_you") : t("chat-chatview.team")} onClick={team.onToggle} active={team.open} />
-          {team.needs && !team.open && <span aria-hidden className="pointer-events-none absolute top-0.5 right-0.5 size-2 rounded-full bg-attention shadow-[0_0_0_2px_var(--page)]" />}
+          {team.needs && !team.open && <span aria-hidden className="pointer-events-none absolute top-0.5 right-0.5 size-2 rounded-full bg-status-needs shadow-[0_0_0_2px_var(--page)]" />}
         </span>
       )}
       {sides && (
@@ -4528,21 +4609,21 @@ export const Header = memo(function Header({
             <Icon name="sideSessions" size={15} />
             <span>{sides.count}</span>
           </button>
-          {sides.needs && <span aria-hidden data-side-sessions-needs className="pointer-events-none absolute top-0.5 right-0.5 size-2 rounded-full bg-attention shadow-[0_0_0_2px_var(--page)]" />}
+          {sides.needs && <span aria-hidden data-side-sessions-needs className="pointer-events-none absolute top-0.5 right-0.5 size-2 rounded-full bg-status-needs shadow-[0_0_0_2px_var(--page)]" />}
         </span>
       )}
       {showFiles && <IconButton icon="folder" label={t("chat-chatview.files")} onClick={openFiles} active={here("files") || here("git")} className="hidden sm:flex" />}
       {/* the terminal: one button to the other view at every width (cindy's terminal is one of its right sidebar's tabs) */}
       {view && onView && (
-        <span className="relative flex shrink-0">
+        <span className="relative flex shrink-0" title={(view === "term" ? viewDot : termDot) ? t("chat-chatview.terminal_waits_you") : undefined}>
           <IconButton icon={view === "chat" ? "terminal" : "chat"} label={t(view === "chat" ? "lib-terminals.terminal" : "chat-chatview.chat")} onClick={flipView} />
-          {(view === "term" ? viewDot : termDot) && <span aria-hidden data-terminal-waits={view === "chat" || undefined} className="pointer-events-none absolute top-0.5 right-0.5 size-1.5 rounded-full bg-attention" />}
+          {(view === "term" ? viewDot : termDot) && <span aria-hidden data-terminal-waits={view === "chat" || undefined} className="pointer-events-none absolute top-0.5 right-0.5 size-1.5 rounded-full bg-status-needs" />}
         </span>
       )}
       {jumpTerminal && (
-        <span className="relative flex shrink-0">
+        <span className="relative flex shrink-0" title={termDot ? t("chat-chatview.terminal_waits_you") : undefined}>
           <IconButton icon="terminal" label={t("lib-terminals.terminal")} onClick={openTerminalPage} />
-          {termDot && <span aria-hidden data-terminal-waits className="pointer-events-none absolute top-0.5 right-0.5 size-1.5 rounded-full bg-attention" />}
+          {termDot && <span aria-hidden data-terminal-waits className="pointer-events-none absolute top-0.5 right-0.5 size-1.5 rounded-full bg-status-needs" />}
         </span>
       )}
       {/* New chat at every width, where people look for it beside a chat's title (the sidebar's Persona chats has one too) */}
@@ -4551,13 +4632,23 @@ export const Header = memo(function Header({
       {!chrome && actions}
       {showTakeoverButton && session &&
         <Suspense fallback={null}><TakeoverAction key={`${session.machine_id}:${session.session_id}`} session={session} /></Suspense>}
+      {showSpatialWindow && session && (
+        <IconButton
+          icon="external"
+          label={t("agentmenus.open_spatial_window")}
+          size={60}
+          iconSize={20}
+          className="sp-spatial-action"
+          onClick={() => void openAgentSpatial(session.machine_id, session.session_id)}
+        />
+      )}
       {showMore && moreDividerClass !== null && (
         <span aria-hidden data-header-divider className={cx("mx-0.5 h-3.5 w-px shrink-0 bg-line", moreDividerClass)} />
       )}
       {showMore && (
-        <span className={cx("relative flex shrink-0", moreHiddenOnWide && "lg:hidden")}>
+        <span className={cx("relative flex shrink-0", moreHiddenOnWide && "lg:hidden")} title={othersNeed ? t("chat-chatview.more_actions_needs_you") : undefined}>
           <IconButton icon="more" label={t("chat-chatview.more_actions")} onClick={menu.open} active={Boolean(menu.anchor)} className="text-ink-3" />
-          {othersNeed && <span aria-hidden className="pointer-events-none absolute top-0.5 right-0.5 size-2 rounded-full bg-attention shadow-[0_0_0_2px_var(--page)]" />}
+          {othersNeed && <span aria-hidden className="pointer-events-none absolute top-0.5 right-0.5 size-2 rounded-full bg-status-needs shadow-[0_0_0_2px_var(--page)]" />}
         </span>
       )}
       {chrome?.page && <IconButton icon="chat" label={t("chat-chatview.open_agent_page")} onClick={openAgentPage} />}

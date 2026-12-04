@@ -21,13 +21,13 @@ import (
 // The triage's model (purpose agent.triage, "Model Settings › Triage"'s): the hub's models.json, the one place the Agents
 // business uses a model besides the tab names (agents_start.go).
 
-// triageOut is what the triage model answers (prompts/agents/triage.md).
+// triageOut is what the triage model answers (prompts/agents/triage.md). It classifies the stop and asks nothing:
+// a card that asks the user only comes from a structured ask (workByModel), so a question in the reply is not read.
 type triageOut struct {
-	Phase     string           `json:"phase"`
-	On        string           `json:"on"`
-	Line      string           `json:"line"`
-	Questions []proto.Question `json:"questions"`
-	Link      *struct {
+	Phase string `json:"phase"`
+	On    string `json:"on"`
+	Line  string `json:"line"`
+	Link  *struct {
 		URL     string `json:"url"`
 		Minutes int    `json:"minutes"`
 	} `json:"link"`
@@ -66,7 +66,7 @@ func (s *Service) triageTurnModel(ctx context.Context, v *workView, machine stri
 	in := prompts.AgentTriageInput{
 		Now: time.Now().In(s.location(ctx)).Format("2006-01-02 15:04 Mon"), Agent: agentLabel(c), Machine: name,
 		Cwd: c.Cwd, Ask: clipMiddleRunes(ask, 500), Reply: clipMiddleRunes(reply, 1500), Others: others,
-		Project: strings.Join(first(s.projectsFor(ctx, machine, c.Cwd), 3), "、"),
+		Project: strings.Join(first(s.projectsFor(ctx, machine, c.SessionID, c.Cwd), 3), "、"),
 	}
 	s.work.mu.Lock()
 	if a, ok := s.work.approved[[2]string{machine, c.SessionID}]; ok {
@@ -84,7 +84,7 @@ func (s *Service) triageTurnModel(ctx context.Context, v *workView, machine stri
 	hello := s.hello(ctx)
 	return judgeTriageWith(ctx, s.purposeModel("agent.triage"), triageJudgeInput{
 		System: prompts.AgentTriage{Owner: strings.TrimSpace(hello.Owner), Language: answerLanguage(hello.Locale)},
-		Input:  in, Reply: reply, Others: byShort, Lang: i18n.Lang(hello.Locale).Or(i18n.Default),
+		Input:  in, Others: byShort, Lang: i18n.Lang(hello.Locale).Or(i18n.Default),
 	})
 }
 
@@ -93,13 +93,12 @@ func (s *Service) triageTurnModel(ctx context.Context, v *workView, machine stri
 type triageJudgeInput struct {
 	System prompts.AgentTriage
 	Input  prompts.AgentTriageInput
-	Reply  string                     // the whole last reply: a question must be copied from it (Input.Reply is clipped)
 	Others map[string]proto.WorkAgent // the agents it may wait for, by the ids in Input.Others
 	Lang   i18n.Lang                  // the texts the hub fills in itself
 }
 
-// judgeTriageWith asks the model to classify a stopped turn and select any unanswered user requests. Each question
-// must be copied from the full reply. The same result means the model recognized the wait the user approved (#3824).
+// judgeTriageWith asks the model to classify a stopped turn. The same result means the model recognized the wait the
+// user approved (#3824).
 func judgeTriageWith(ctx context.Context, m jsonModel, j triageJudgeInput) (w *proto.WorkState, same bool, err error) {
 	in := j.Input
 	in.Language = j.System.Language // One captured language for both halves of this model call.
@@ -108,10 +107,6 @@ func judgeTriageWith(ctx context.Context, m jsonModel, j triageJudgeInput) (w *p
 		return nil, false, err
 	}
 	same = out.Wait != nil && out.Wait.Approved && j.Input.ApprovedThen != ""
-	out.Questions = slices.DeleteFunc(out.Questions, func(q proto.Question) bool {
-		text := strings.TrimSpace(q.Question)
-		return text == "" || !strings.Contains(j.Reply, text)
-	})
 	return triageWork(out, j.Others, time.Now(), j.Lang), same, nil
 }
 
@@ -141,15 +136,15 @@ func triageAnswered(records []db.InteractionRecord) []prompts.AgentAnswerItem {
 	return answered
 }
 
-// projectsFor are the names of the knowledge base's projects whose directories hold cwd on machine (none when it
-// cannot say): the assistant's own knowledge base (kb.go).
-func (s *Service) projectsFor(ctx context.Context, machine, cwd string) []string {
+// projectsFor are the names of the knowledge base's projects the session on machine works for: the ones it was placed
+// in, else those whose directories hold cwd (none when it cannot say): the assistant's own knowledge base (kb.go).
+func (s *Service) projectsFor(ctx context.Context, machine, session, cwd string) []string {
 	e, err := s.kbGet(ctx)
 	if err != nil || e == nil {
 		return nil
 	}
 	var names []string
-	for _, p := range e.ProjectsForDir(machine, cwd) {
+	for _, p := range e.ProjectsForAgent(machine, session, cwd) {
 		names = append(names, p.Name)
 	}
 	return names
@@ -201,7 +196,6 @@ func triageWork(out triageOut, others map[string]proto.WorkAgent, now time.Time,
 		w.Wait = w.Line
 	}
 	if w.On == proto.WaitUser {
-		w.Questions = cardQuestions(out.Questions, lang)
 		if l := out.Link; l != nil && httpsLink(l.URL) {
 			w.Link = &proto.WorkLink{URL: strings.TrimSpace(l.URL)}
 			if l.Minutes > 0 && l.Minutes <= 24*60 {
@@ -214,39 +208,6 @@ func triageWork(out triageOut, others map[string]proto.WorkAgent, now time.Time,
 		w.Line = i18n.T(lang, "assistant-agents_triage.waiting_for_you")
 	}
 	return w
-}
-
-// cardQuestions are the model's questions as a card can ask them: at most 4, each with 2–4 options.
-func cardQuestions(qs []proto.Question, lang i18n.Lang) []proto.Question {
-	var out []proto.Question
-	seen := map[string]bool{}
-	for _, q := range qs {
-		text := strings.TrimSpace(q.Question)
-		if text == "" || seen[text] || len(out) == 4 {
-			continue
-		}
-		seen[text] = true
-		c := proto.Question{Question: clip(text, 500), Header: clip(oneLine(q.Header), 12), MultiSelect: q.MultiSelect}
-		labels := map[string]bool{}
-		for _, o := range q.Options {
-			l := clip(oneLine(o.Label), 60)
-			if l == "" || labels[l] || len(c.Options) == 4 {
-				continue
-			}
-			labels[l] = true
-			option := proto.QuestionOption{Label: l, Description: clip(oneLine(o.Description), 120)}
-			// Only triage single-choice cards can defer; never combine it with other answers.
-			if !q.MultiSelect && o.Action == proto.QuestionOptionDefer {
-				option.Action = proto.QuestionOptionDefer
-			}
-			c.Options = append(c.Options, option)
-		}
-		if len(c.Options) < 2 {
-			c.Options = append(c.Options, proto.QuestionOption{Label: answerLabel(lang, answerSkip)})
-		}
-		out = append(out, c)
-	}
-	return out
 }
 
 // triageOthers are the agents working on machine besides sid (what it may wait for), by short id.

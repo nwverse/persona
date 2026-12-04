@@ -57,6 +57,12 @@ type TodoAgent struct {
 }
 
 type Todo struct {
+	assistantwire.TodoCategoryAssignment // legacy To-dos read metadata, filled in only for the owner
+	criterionObservations                []assistantwire.CriterionArtifact
+
+	// GoalReview is read-only. Null clears an earlier goal projection when scope gains formal criteria.
+	GoalReview *assistantwire.TodoGoalReview `json:"goal_review"`
+
 	ID        string     `json:"id"`
 	Title     string     `json:"title"`
 	Notes     string     `json:"notes"`
@@ -505,6 +511,24 @@ func (s *Service) loadTodosLocked(ctx context.Context) error {
 		}
 	}
 
+	needsObservations := false
+	for _, task := range tmap {
+		if len(registeredDeliverables(*task)) > 0 {
+			needsObservations = true
+			break
+		}
+	}
+	if needsObservations {
+		observations, observationErr := s.criterionObservationRows(ctx)
+		if observationErr != nil {
+			return observationErr
+		}
+		for id, rows := range observations {
+			if task := tmap[id]; task != nil {
+				task.criterionObservations = rows
+			}
+		}
+	}
 	b.todos = tmap
 	b.childrenByTodo, b.closedByRelation = nil, nil
 	for _, todo := range tmap {
@@ -613,6 +637,11 @@ func (s *Service) removeTodo(ctx context.Context, id string) error {
 }
 
 func (s *Service) removeTodoChecked(ctx context.Context, id string, check func(Todo) error) error {
+	var staleChecked []TodoAgent
+	var staleGone bool
+	if pre, ok := s.todoNow(id); ok {
+		staleChecked, staleGone = s.probeConfirmedStaleWorkers(ctx, pre)
+	}
 	s.todos.writing.Lock()
 	if current, ok := s.todoNow(id); ok {
 		if check != nil {
@@ -627,7 +656,7 @@ func (s *Service) removeTodoChecked(ctx context.Context, id string, check func(T
 		}
 		if err == nil && current.Supervision != nil && current.Supervision.Investigation != nil &&
 			current.Supervision.Investigation.Version != 0 {
-			err = s.investigationTransitionError(ctx, current, current.Supervision, nil)
+			err = s.investigationTransitionErrorWithProbe(ctx, current, current.Supervision, nil, staleChecked, staleGone)
 		}
 		if err != nil {
 			s.todos.writing.Unlock()
@@ -669,6 +698,7 @@ func (s *Service) removeTodoChecked(ctx context.Context, id string, check func(T
 
 	if goneSnap != nil {
 		s.todoGonePersist(goneSnap)
+		s.forgetLocalTodoCategory(id)
 	}
 	s.dismissAgentSendReplyWaitsForTodo("", id, time.Now())
 	s.linksChanged(ctx)
@@ -736,6 +766,7 @@ func (s *Service) insertTodo(ctx context.Context, row db.TodoRow, bindings ...*r
 	if err != nil {
 		return Todo{}, err
 	}
+	s.categoryAfterTodoWrite(ctx, out.ID)
 	s.todosChanged(ctx)
 	return out, nil
 }
@@ -884,6 +915,7 @@ func copyTodoLocked(t *Todo) Todo {
 			out.Agents[i].DismissedAt = &da
 		}
 	}
+	out.criterionObservations = slices.Clone(t.criterionObservations)
 	out.Supervision = t.Supervision.clone()
 	if t.Thread != nil {
 		th := *t.Thread
@@ -964,6 +996,8 @@ func formatTodo(t Todo) Todo {
 		out.Supervision = out.Supervision.clone()
 		out.Supervision.State = "" // its old review stays in history; only a fresh review may ask the owner again
 	}
+	out.Supervision = out.Supervision.clone()
+	projectCriterionReviews(&out)
 	return out
 }
 
@@ -1154,6 +1188,9 @@ func hubClosedTask(t *Todo) bool {
 var errTodosUnavailable = errors.New("todos service unavailable")
 
 func (s *Service) todoRoutes() {
+	s.parkWatchRoutes()
+	s.criterionReviewRoutes()
+	s.todoCategoryRoutes()
 	s.todoImageRoutes()
 	s.todoRepositoryRoutes()
 	s.workspaceNamingRoutes()
@@ -1167,6 +1204,7 @@ func (s *Service) todoRoutes() {
 	s.todoRetitleRoute()
 	s.todoReorganizeRoute()
 	s.todoDecisionsBatchRoute()
+	s.todoAcceptVerificationsRoute()
 	s.todoBlockersRoutes()
 	s.todoMergeTrainRoutes()
 	s.todoTopologyOpsRoutes()
@@ -1210,7 +1248,7 @@ func (s *Service) todoRoutes() {
 			return
 		}
 		filtered := filterConvID != "" || filterWaitingKind != ""
-		writes := s.trevision.writes.Load()
+		revision := s.trevision.listRevision()
 		ctx := r.Context()
 		isExtension := r.Header.Get(RoleHeader) == roleExtension
 		snapshot, err := s.readTodoList(ctx, true)
@@ -1234,11 +1272,12 @@ func (s *Service) todoRoutes() {
 		var board *assistantwire.TodoBoardProjection
 		var metadata assistantwire.TodoReadMetadata
 		var countRevision string
+		var prefs todoRevisionPrefs
+		var directions map[string]string
 		if !isExtension {
 			metadata = todoReadMetadataOf(cfg)
 			sharedBlockers = p.sharedBlockers()
-			prefs := todoRevisionPrefsOf(cfg)
-			var directions map[string]string
+			prefs = todoRevisionPrefsOf(cfg)
 			if prefs.V2 || !paged {
 				directions = s.todoDirectionLabels(ctx, cfg)
 			}
@@ -1248,14 +1287,11 @@ func (s *Service) todoRoutes() {
 				if !paged {
 					// The board is the same complete projection as Counts. The closed_limit option bounds the rows a list
 					// client has to parse; it does not silently create a second, smaller set of board totals.
-					board = s.todoBoardOf(ctx, list, p, directions, prefs.FoldChildren, counts)
-					if writes == s.trevision.writes.Load() {
-						countRevision = s.todoCountRevision(writes, cfg, board.Counts)
+					board = s.todoBoardOf(ctx, list, p, directions, todoBoardOptions{foldChildren: prefs.FoldChildren, listCounts: &counts})
+					if revision.rows == s.trevision.writes.Load() {
+						countRevision = s.todoCountRevision(revision.rows, cfg, board.Counts)
 					}
 				}
-			}
-			if !paged && !filtered {
-				s.tagTodoRevision(w, writes, p, prefs, directions)
 			}
 		}
 		if filtered {
@@ -1276,9 +1312,13 @@ func (s *Service) todoRoutes() {
 		if boundedClosed {
 			list, closedNext, closedHasMore = boundedTodoList(list, closedLimit)
 		}
+		categoriesRead := !fullRole(r) || s.decorateTodoCategories(ctx, list)
 		if paged {
 			writeTodoPage(w, list, p, sharedBlockers, limit, after)
 			return
+		}
+		if !isExtension && !filtered && categoriesRead {
+			s.tagTodoRevision(w, revision, p, prefs, directions)
 		}
 		apierr.WriteJSON(w, todosList{
 			TodoReadMetadata: metadata,
@@ -1407,6 +1447,9 @@ func (s *Service) todoRoutes() {
 		if core {
 			s.writeTaskReply(w, resTodo)
 			return
+		}
+		if fullRole(r) {
+			s.decorateTodoCategory(r.Context(), &resTodo)
 		}
 		apierr.WriteJSON(w, map[string]any{"todo": resTodo})
 	})
@@ -1538,6 +1581,11 @@ func (s *Service) todoRoutes() {
 					apierr.Write(w, http.StatusNotFound, err)
 				}
 			} else if errors.Is(err, errOutsideDecisionPending) || isInvestigationGuardError(err) {
+				if e.Done != nil && *e.Done && !ext && fullRole(r) {
+					if latest, ok := s.todoNow(id); ok {
+						s.notifySupervisorInvestigationReviewBlocked(ctx, latest, err)
+					}
+				}
 				apierr.WriteCode(w, http.StatusConflict, "outside_decision_pending", err)
 			} else if errors.Is(err, db.ErrConcernUnreported) {
 				apierr.Write(w, http.StatusConflict, err) // report its outcome instead: POST …/decisions {source: "reported"}
@@ -1574,6 +1622,9 @@ func (s *Service) todoRoutes() {
 			s.writeTaskReply(w, resTodo)
 			return
 		}
+		if fullRole(r) {
+			s.decorateTodoCategory(ctx, &resTodo)
+		}
 		apierr.WriteJSON(w, s.todoWriteReply(ctx, id, observation, &resTodo))
 	})
 
@@ -1601,6 +1652,9 @@ func (s *Service) todoRoutes() {
 			if errors.Is(err, db.ErrTodoNotFound) {
 				apierr.Write(w, http.StatusNotFound, err)
 			} else if errors.Is(err, errOutsideDecisionPending) || isInvestigationGuardError(err) {
+				if latest, ok := s.todoNow(id); ok {
+					s.notifySupervisorInvestigationReviewBlocked(ctx, latest, err)
+				}
 				apierr.WriteCode(w, http.StatusConflict, "outside_decision_pending", err)
 			} else {
 				apierr.Write(w, http.StatusInternalServerError, err)
@@ -2495,6 +2549,11 @@ func (s *Service) autoDoneTodo(ctx context.Context, id, reason string, work time
 	}
 	s.loadSeen(ctx)
 	_ = s.loadTaskActivity(ctx)
+	var staleChecked []TodoAgent
+	var staleGone bool
+	if pre, ok := s.todoNow(id); ok && pre.DoneAt == nil {
+		staleChecked, staleGone = s.probeConfirmedStaleWorkers(ctx, pre)
+	}
 	s.todos.writing.Lock() // no other store write lands between the store's close and memory's
 	unlocked := false
 	unlock := func() {
@@ -2506,7 +2565,7 @@ func (s *Service) autoDoneTodo(ctx context.Context, id, reason string, work time
 	defer unlock()
 	s.refreshLogicalIndex()
 	if t, ok := s.todoNow(id); ok && t.DoneAt == nil {
-		if err := s.investigationCloseError(ctx, t); err != nil {
+		if err := s.investigationCloseErrorWithProbe(ctx, t, staleChecked, staleGone); err != nil {
 			return false, err
 		}
 	}
@@ -2595,7 +2654,23 @@ func (s *Service) reopenTodo(ctx context.Context, id string) error {
 	open := false
 	edit := db.TodoEdit{Done: &open}
 	if userCheck {
-		now := time.Now().UTC()
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		bumpAfter := func(at time.Time) {
+			if at.IsZero() {
+				return
+			}
+			floor := at.UTC().Truncate(time.Microsecond)
+			if !now.After(floor) {
+				now = floor.Add(time.Microsecond)
+			}
+		}
+		bumpAfter(cur.Supervision.UpdatedAt)
+		if userCheckAsked(cur) {
+			bumpAfter(cur.Supervision.Reviews[len(cur.Supervision.Reviews)-1].At)
+		}
+		if ask, ok := s.askCopy(id); ok {
+			bumpAfter(ask.AskedAt)
+		}
 		edit.RestartWorkAt = &now
 	}
 	_, err := s.editTodo(ctx, id, edit)

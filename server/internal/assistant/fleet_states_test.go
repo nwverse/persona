@@ -207,6 +207,68 @@ func TestAgentState(t *testing.T) {
 	}
 }
 
+// The question and the turn have independent lifetimes. Exercise the inventory used by
+// both the assistant conversation snapshot and the published Agent lists.
+func TestPendingCardUnseenResult(t *testing.T) {
+	ft := newFleetTestNoStore(t)
+	at := time.Now().UTC()
+	ft.hold(proto.Interaction{ID: "question", MachineID: "m1", SessionID: "chat", Kind: proto.IxQuestion})
+	for _, tc := range []struct {
+		name, status, reply, failure string
+		seen                         time.Time
+		want                         bool
+	}{
+		{"finished after asking", proto.StatusDone, "The draft is ready.", "", time.Time{}, true},
+		{"previously opened", proto.StatusDone, "The draft is ready.", "", at.Add(-3 * time.Second), true},
+		{"seen within clock slack", proto.StatusDone, "The draft is ready.", "", at.Add(-2 * time.Second), false},
+		{"still asking", proto.StatusWorking, "An earlier reply", "", time.Time{}, false},
+		{"waiting for permission", proto.StatusBlocked, "An earlier reply", "", time.Time{}, false},
+		{"seen on host", proto.StatusIdle, "The draft is ready.", "", time.Time{}, false},
+		{"failed turn", proto.StatusDone, "An earlier reply", "model error", time.Time{}, false},
+		{"no reply", proto.StatusDone, "", "", time.Time{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ft.s.fleet.mu.Lock()
+			ft.s.fleet.seen = map[[2]string]time.Time{{"m1", "chat"}: tc.seen}
+			ft.s.fleet.mu.Unlock()
+			raw := proto.Session{SessionID: "chat", Status: tc.status, UpdatedAt: at, LastText: tc.reply, TurnError: tc.failure}
+			row := ft.s.decorateInventory("m1", []proto.Session{raw}, false)[0]
+			data, err := json.Marshal(row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := strings.Contains(string(data), `"unseen_result":true`)
+			if got != tc.want || row.State != proto.StateNeedsYou || row.PendingInteractions != 1 {
+				t.Errorf("unseen result %t, state %q, cards %d", got, row.State, row.PendingInteractions)
+			}
+		})
+	}
+}
+
+func TestMainCardAfterSilentRound(t *testing.T) {
+	s := newFleetTestNoStore(t).s
+	at := time.Now().UTC()
+	row := proto.Session{MachineID: "mac", SessionID: "main", State: proto.StateNeedsYou, Rev: 2,
+		PendingInteractions: 1, SeenAt: at, UnseenResult: true}
+	s.applyMainConversationAttention(&row, "main", "mac")
+	if row.UnseenResult || row.State != proto.StateNeedsYou {
+		t.Fatal("a pending visibility check exposed the main conversation's silent work")
+	}
+	row.UnseenResult = true
+	s.putConversationAttention(t.Context(), "mac", "main", conversationAttentionEntry{
+		Rev: 2, Silent: true, HasVisible: true, VisibleAt: at.Add(-time.Minute),
+	})
+	s.applyMainConversationAttention(&row, "main", "mac")
+	if row.UnseenResult || row.State != proto.StateNeedsYou || row.PendingInteractions != 1 {
+		t.Fatal("a silent round revived an already read reply or cleared its pending card")
+	}
+	row.UnseenResult, row.SeenAt = true, at.Add(-time.Hour)
+	s.applyMainConversationAttention(&row, "main", "mac")
+	if !row.UnseenResult || row.State != proto.StateNeedsYou {
+		t.Fatal("a silent round hid a previous unread reply behind its pending card")
+	}
+}
+
 // A turn that ended with background commands or subagents still running is working (#2228); needs-you, offline and
 // the assistant's conversations keep their state, and a subagent that finished is no background work.
 func TestBackgroundState(t *testing.T) {

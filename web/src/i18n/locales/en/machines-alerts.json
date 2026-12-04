@@ -104,7 +104,7 @@
   "last_seen": "Last seen {time}",
   "last_seen_unknown": "When it was last online isn't known.",
   "check_auth_1": "Open Persona Link on that computer and check it's still paired with this hub.",
-  "check_auth_2": "If it was paired again or the hub's address changed, pair it again with Add computer on the Machines page.",
+  "check_auth_2": "If it was paired again or the hub's address changed, pair it again with Add computer under Resources.",
   "check_auth_3": "For a computer reached over SSH: check the hub machine's key is still in its authorized keys.",
   "check_unreachable_1": "Is the computer on and awake?",
   "check_unreachable_2": "Is it on the network (Wi-Fi, cable or VPN)?",

@@ -210,7 +210,7 @@ func TestSections(t *testing.T) {
 	}{
 		{"open", state.TodoLifecycleOpen(), noSection},
 		{"someday", state.TodoLifecycleSomeday(), state.DisplaySectionSomeday()},
-		{"delivered", state.TodoLifecycleDelivered(), state.DisplaySectionNeedsYou()},
+		{"delivered", state.TodoLifecycleDelivered(), state.DisplaySectionDone()},
 		{"closed", state.TodoLifecycleClosed(state.CloseReasonUserDone()), state.DisplaySectionDone()},
 		{"cancelled", state.TodoLifecycleCancelled(), state.DisplaySectionCancelled()},
 	} {

@@ -8,13 +8,17 @@ import { sessionTitle } from "../../lib/format";
 import { openAgent, openTask } from "../../lib/handoff";
 import { interactionKicker } from "../../lib/row-line";
 import { stateName } from "../../lib/state-labels";
-import { useStore } from "../../lib/store";
+import { hubHas, useStore } from "../../lib/store";
 import { buildChildrenByParent } from "../../lib/todo-list-filter";
 import { openAsk, personalVerificationAsk, type Todo } from "../../lib/todos";
 import { latestReview, reviewState } from "../../lib/supervision";
 import { useCachedDirectionNames } from "../../lib/direction-names";
 import type { Interaction, Session } from "../../lib/types";
-import { Button, cx, IconButton, Loading } from "../../ui/atoms";
+import { Button, cx, IconButton, Loading, toast } from "../../ui/atoms";
+import { askConfirm } from "../../ui/confirm";
+import { ACCEPT_ALL_MIN, acceptAllItems, acceptVerifications } from "../../lib/accept-verifications";
+import { useShownManager } from "../../lib/manager-choice";
+import { errorText } from "../../lib/api";
 import { Icon } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
 import { cardLine } from "../chat/dock";
@@ -198,7 +202,7 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
       className={cx("flex w-full min-w-0 items-center gap-2 rounded-control px-3 py-2 text-left text-sm hover:bg-hover", open ? "" : "bg-field")}
     >
       {label}
-      {!open && <span className={cx("max-w-[40%] shrink-0 truncate text-right text-xs", verify ? "text-ink-2" : "text-attention")}>{folded.kicker}</span>}
+      {!open && <span className={cx("max-w-[40%] shrink-0 truncate text-right text-xs", verify ? "text-ink-2" : "text-status-needs-ink")}>{folded.kicker}</span>}
       {chevron}
     </button>
   );
@@ -278,6 +282,43 @@ function OwnAskRow({ ix, onOpen }: { ix: Interaction; onOpen: () => void }) {
   );
 }
 
+/** Accept all beside All in the main conversation's To verify tray (#21863): shown only with ACCEPT_ALL_MIN or more
+ *  plain verifications, it asks once naming the count, then the hub accepts each one it still finds a plain
+ *  verification in the round shown. Decisions, questions and approvals are never among them; what the hub skips or
+ *  cannot take stays in the tray for one-by-one handling. */
+function AcceptAllButton({ conversation, rows }: { conversation: string; rows: readonly NeedsYouItem[] }) {
+  const manager = useShownManager();
+  const [busy, setBusy] = useState(false);
+  const items = useMemo(() => acceptAllItems(rows.flatMap((item) => item.kind === "task" ? [item] : [])), [rows]);
+  if (items.length < ACCEPT_ALL_MIN) return null;
+  const run = async () => {
+    if (busy) return;
+    const ok = await askConfirm({
+      title: t("assistant-tasks.accept_all_title", { count: items.length }),
+      message: t("assistant-tasks.accept_all_message"),
+      confirmLabel: t("assistant-tasks.accept_all_confirm"),
+    });
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const reply = await acceptVerifications(conversation, items, manager);
+      const done = reply.accepted + reply.handled;
+      const left = reply.skipped + reply.failed;
+      if (!left) toast(t("assistant-tasks.accept_all_done", { count: done }), "ok");
+      else toast(t("assistant-tasks.accept_all_partial", { count: done, left }), done ? "info" : "error");
+    } catch (e) {
+      toast(t("assistant-brief.accept_failed", { error: errorText(e) }), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Button testId="tray-accept-all" tone="primary" busy={busy} disabled={busy} onClick={() => void run()} className="shrink-0 whitespace-nowrap">
+      {t("assistant-tasks.accept_all", { count: items.length })}
+    </Button>
+  );
+}
+
 /** The tray loads when one of the assistant's capsules is opened. */
 export function AssistantTrayContents({ tray, id, label, expanded, toggleExpanded, openBoard, close,
                                        conversation, entries, waiting, directWaiting, needsCount, ownAsks, openRows,
@@ -326,6 +367,7 @@ export function AssistantTrayContents({ tray, id, label, expanded, toggleExpande
     setRunningMode(next);
     saveRunningTrayMode(next);
   };
+  const criterionReview = useStore((s) => hubHas(s.features, "todo_criterion_review"));
   const groups = foldBackground ? needsYouBySupervisor(waiting, conversation, directWaiting) : [{ supervisor: conversation, items: waiting }];
   const own = groups[0].items;
   const asking = own.filter(isAsking);
@@ -355,6 +397,7 @@ export function AssistantTrayContents({ tray, id, label, expanded, toggleExpande
       <div className={cx("flex shrink-0 items-center gap-2 bg-surface px-3 py-2 text-sm", tray === "running" && "@max-sm/running-tray:flex-wrap @max-sm/running-tray:gap-y-1")}>
         <h2 className={cx("min-w-0 flex-1 truncate font-semibold", tray === "running" && "@max-sm/running-tray:basis-full")}>{label}</h2>
         {tray === "running" && <RunningModeToggle mode={runningMode} onChange={changeRunningMode} />}
+        {directWaiting && (tray === "verify" || criterionReview && tray === "needs") && <AcceptAllButton conversation={conversation} rows={entries.verify} />}
         <Button onClick={openBoard}>{t("assistant-tasks.all")}</Button>
         <IconButton icon={expanded ? "collapse" : "expand"} label={t(expanded ? "assistant-tasks.tray_restore" : "assistant-tasks.tray_expand")} onClick={toggleExpanded} />
         <IconButton icon="x" label={t("ui-atoms.close")} onClick={close} />
@@ -400,22 +443,17 @@ export function AssistantTrayContents({ tray, id, label, expanded, toggleExpande
         {tray === "finished" && <div data-tray-finished className="divide-y divide-line">
           <Suspense fallback={<Loading />}><FinishedTasks items={entries.finished} conversation={conversation} /></Suspense>
         </div>}
-        {tray === "verify" && <div data-tray-verify className="flex flex-col gap-2 p-2">
-          {entries.verify.map((item) => {
-            const key = openKey(item);
-            return <NeedsYouRow key={item.key} item={item} conversation={conversation} open={openRows.has(key)} onToggle={() => toggleRow(key)} verify />;
-          })}
-          {!entries.verify.length && <p className="px-1 py-2 text-sm text-ink-2">{t("assistant-tasks.tray_empty_verify")}</p>}
-        </div>}
+
         {tray === "review" && <div className="divide-y divide-line">
           {entries.review.map((item) => item.kind === "task" && <ProgressTaskRow key={item.key} card={item.card} conversation={conversation} countsOpen={item.countsOpen} supervisorReview />)}
           {!entries.review.length && <p className="px-3 py-3 text-sm text-ink-2">{t("assistant-tasks.tray_empty_review")}</p>}
         </div>}
         {tray === "parked" && <div className="divide-y divide-line">
-          <Suspense fallback={<Loading />}><ParkedTasks items={entries.parked} /></Suspense>
+          <Suspense fallback={<Loading />}><ParkedTasks items={entries.parked} todos={todos} /></Suspense>
           {!entries.parked.length && <p className="px-3 py-3 text-sm text-ink-2">{t("assistant-tasks.tray_empty_parked")}</p>}
         </div>}
-        {tray === "needs" && <div className="flex flex-col gap-2 p-2">
+        {(tray === "needs" || criterionReview && tray === "verify") && <div data-tray-decisions className="flex flex-col gap-2 p-2">
+          {criterionReview && <h3 className="px-1 text-label font-semibold text-ink-2">{t("criterion-review.acceptance_decisions")}</h3>}
           {asking.map((item) => needsRow(item))}
           {ownAsks.map((ix) => <OwnAskRow key={ix.id} ix={ix} onOpen={() => openOwn(ix.id)} />)}
           {rest.map((item) => needsRow(item))}
@@ -429,6 +467,14 @@ export function AssistantTrayContents({ tray, id, label, expanded, toggleExpande
             );
           })}
           {!needsCount && <p className="px-1 py-2 text-sm text-ink-2">{t("assistant-tasks.tray_empty_pending")}</p>}
+        </div>}
+        {(tray === "verify" || criterionReview && tray === "needs") && <div data-tray-verify className="flex flex-col gap-2 p-2">
+          {criterionReview && <h3 className="px-1 text-label font-semibold text-ink-2">{t("criterion-review.acceptance_verifications")}</h3>}
+          {entries.verify.map((item) => {
+            const key = openKey(item);
+            return <NeedsYouRow key={item.key} item={item} conversation={conversation} open={openRows.has(key)} onToggle={() => toggleRow(key)} verify />;
+          })}
+          {!entries.verify.length && <p className="px-1 py-2 text-sm text-ink-2">{t("assistant-tasks.tray_empty_verify")}</p>}
         </div>}
       </div>
     </section>

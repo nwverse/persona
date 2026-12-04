@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"slices"
 	"strings"
@@ -18,10 +19,10 @@ import (
 // ---- which launchers can run the assistant's conversations ----
 //
 // The main chat, a scheduled task's conversation and the side conversations run headless on their machine: claude -p
-// or codex app-server started through the launcher's shell command (node/assistant_start.go), or a runtime that
+// or a Codex/TRAE app-server started through the launcher's shell command (node/assistant_start.go), or a runtime that
 // declared caps.assistant. The picker (?purpose=assistant) lists assistantLaunchers (modelProviderCompatible), and the
 // check before each message (sendModel) holds a launcher to the same list through mainChatFit. On top of that, the
-// pickers leave out a launcher whose latest health check failed (launcher_health_check.go, withHealth): health keeps a
+// pickers separate launchers whose latest health check failed into unavailable (launcher_health_check.go, withHealth): health keeps a
 // message from being refused as launcher_missing on a wrong read, but a failing launcher is not refused here, and a
 // model configuration that names one is left alone.
 
@@ -225,21 +226,25 @@ func (s *Service) mainChatFitState(ctx context.Context, machine, name string, re
 	return mainChatFitResult{fit: mainChatGone, transient: true, launchers: fits}
 }
 
+// A missing launcher's rediscovery waits its machine's recovery WaitSeconds (defaultLauncherRecoverySeconds without
+// one, never more than maxLauncherRecoverySeconds), each launcherRecoverySecond long, and looks again every
+// launcherRecoveryPoll. TestMain shortens the second and the poll, so a test that only passes a missing launcher does
+// not wait out whole seconds.
 const (
-	defaultLauncherRecoveryWait = 30 * time.Second
-	maxLauncherRecoveryWait     = 2 * time.Minute
+	defaultLauncherRecoverySeconds = 30
+	maxLauncherRecoverySeconds     = 120
 )
 
-var launcherRecoveryPoll = time.Second
+var launcherRecoveryPoll, launcherRecoverySecond = time.Second, time.Second
 
 func (s *Service) launcherRecovery(ctx context.Context, machine, name string) (time.Duration, []string) {
 	cfg := s.hello(ctx).Models.LauncherRecovery[machine]
-	wait := defaultLauncherRecoveryWait
+	wait := defaultLauncherRecoverySeconds * launcherRecoverySecond
 	if cfg.WaitSeconds > 0 {
-		wait = time.Duration(cfg.WaitSeconds) * time.Second
+		wait = time.Duration(cfg.WaitSeconds) * launcherRecoverySecond
 	}
-	if wait > maxLauncherRecoveryWait {
-		wait = maxLauncherRecoveryWait
+	if most := maxLauncherRecoverySeconds * launcherRecoverySecond; wait > most {
+		wait = most
 	}
 	return wait, cfg.Fallbacks[name]
 }
@@ -247,7 +252,8 @@ func (s *Service) launcherRecovery(ctx context.Context, machine, name string) (t
 // waitMainChatLauncher retries fresh discovery inside one total budget, starting immediately. Request cancellation
 // wins. The last successful fresh result, including its catalog, is retained at exhaustion so fallback selection needs
 // no read after the deadline and a launcher found by the last successful read is used rather than replaced. If no
-// catalog arrived, the latest discovery error is returned.
+// catalog arrived, the latest discovery error is returned; an earlier discovery error is preserved if the final retry
+// was cut off only by the recovery budget expiring.
 func (s *Service) waitMainChatLauncher(ctx context.Context, machine, name string, wait time.Duration) mainChatFitResult {
 	wctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
@@ -268,8 +274,10 @@ func (s *Service) waitMainChatLauncher(ctx context.Context, machine, name string
 		}
 		if r.discoveryErr == nil {
 			last, haveCatalog = r, true
-		} else if !haveCatalog {
-			last = r // report the discovery failure only when no fresh catalog ever arrived
+		} else if !haveCatalog && (last.discoveryErr == nil || wctx.Err() == nil || !errors.Is(r.discoveryErr, wctx.Err())) {
+			// Report the discovery failure only when no fresh catalog ever arrived, and do not let the budget's own
+			// DeadlineExceeded overwrite a real discovery error from an earlier retry.
+			last = r
 		}
 		select {
 		case <-wctx.Done():
@@ -355,6 +363,10 @@ func (s *Service) finishMainChatModel(ctx context.Context, machine, purpose stri
 		return "", err
 	}
 	if r.fit == mainChatFits {
+		model, _ := params["model"].(string)
+		if _, blocked := s.modelQuotaUnavailable(ctx, machine, name, model); blocked {
+			return "", i18n.Err("assistant-start.model_quota_unavailable", i18n.Args{"model": model})
+		}
 		return "", nil
 	}
 	if r.discoveryErr != nil {
@@ -550,14 +562,15 @@ const (
 
 // unavailableLauncher is one launcher or provider the main chat can't run on a machine, and why in the user's words.
 type unavailableLauncher struct {
-	Name        string `json:"name"`
-	DisplayName string `json:"display_name,omitempty"` // a Persona-managed provider's own name, or a runtime's for its provider ("" shows Name)
-	Kind        string `json:"kind"`                   // launcher | api
-	Agent       string `json:"agent,omitempty"`
-	API         string `json:"api,omitempty"` // a direct API provider's protocol: messages | responses | chat
-	Code        string `json:"code"`
-	Reason      string `json:"reason"`
-	Instead     string `json:"instead,omitempty"` // the launcher set up to run the assistant for this one here (assistantFor), by name
+	Name        string     `json:"name"`
+	DisplayName string     `json:"display_name,omitempty"` // a Persona-managed provider's own name, or a runtime's for its provider ("" shows Name)
+	Kind        string     `json:"kind"`                   // launcher | api
+	Agent       string     `json:"agent,omitempty"`
+	API         string     `json:"api,omitempty"` // a direct API provider's protocol: messages | responses | chat
+	Code        string     `json:"code"`
+	Reason      string     `json:"reason"`
+	ResetsAt    *time.Time `json:"resets_at,omitempty"` // known subscription reset; unavailable entries remain unselectable
+	Instead     string     `json:"instead,omitempty"`   // the launcher set up to run the assistant for this one here (assistantFor), by name
 }
 
 // mainChatUnavailable lists what the main chat's model panel shows as unavailable on machine, with why in lang: the

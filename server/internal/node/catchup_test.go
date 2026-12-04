@@ -81,6 +81,7 @@ func testNode(t testing.TB) (*Node, string) {
 		// The scripted shell is ready as soon as the fake creates it. Tests of shell readiness opt back into
 		// observation with watchShell (shellsettle_test.go).
 		shellSettled: true, readyPoll: 20 * time.Millisecond}
+	t.Cleanup(n.resumeWait.Wait)
 	t.Cleanup(n.starts.close)
 	return n, home
 }

@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodecmd/commandport"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/procs"
@@ -100,6 +101,8 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 		os.Exit(netCommand(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
 	case "hook":
 		nodeclient.RunHook(ctx, rest, os.Stdin, os.Stdout)
+	case node.CodexHookCommand:
+		node.RunCodexHook(ctx, rest, os.Stdin, os.Getenv)
 	case "launch": // a launcher kept in Settings › Models: its settings from the local node, then claude (docs/integrations/launchers.md)
 		ticket, rest, err := launchTicket(rest) // --ticket: a hand-off's values too (node/secretenv.go)
 		if err != nil || len(rest) < 1 {
@@ -146,6 +149,8 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 		})
 	case "node-update-watch":
 		return true, runNodeUpdateWatch(ctx, rest)
+	case "runner": // detached headless assistant runner (internal/noderunner; invoked via os.Executable())
+		return true, noderunner.Command(ctx, rest, b.Version)
 	default:
 		run, ok := commandport.LookupCommand(args[0]) // a module's command (internal/modules/all/node)
 		if !ok {

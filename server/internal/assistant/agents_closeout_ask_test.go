@@ -168,9 +168,9 @@ func TestCloseoutAskOnlyWhenDue(t *testing.T) {
 			f.triage = `{"phase":"done","line":"提了 PR","artifacts":[{"kind":"pr","ref":"https://github.com/example/app/pull/12"}]}`
 		},
 		"waits": func(_ *Service, f *fakeHub, c *proto.Session) {
-			workedTurn(f, "A 还是 B？")
-			c.LastText = "A 还是 B？"
-			f.triage = `{"phase":"blocked","on":"user","line":"选哪个","questions":[{"question":"A 还是 B？","options":[{"label":"A"},{"label":"B"}]}]}`
+			workedTurn(f, "CI 还在跑，过了再说")
+			c.LastText = "CI 还在跑，过了再说"
+			f.triage = `{"phase":"blocked","on":"external","line":"等 CI","wait":{"what":"CI 通过","check_minutes":5}}`
 		},
 		"supervised": func(s *Service, _ *fakeHub, _ *proto.Session) {
 			putTodo(s, Todo{ID: "todo_x", Title: "任务", Supervision: &Supervision{Supervisor: "conv-main"},

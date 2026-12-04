@@ -48,12 +48,16 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	}
 	params := map[string]any{"cwd": cwd}
 	if c.p.agent == traexAgent {
-		mode = inboxPermissionMode(mode, "", false)
+		mode = traexPermissionMode(c.p.origin, mode)
 		if mode != proto.ModeBypass {
 			params["approvalsReviewer"] = "user"
 		}
 	}
-	if mode != "" {
+	if c.p.origin == originAside || n.assistantOrigin(id) == originAside {
+		// A side chat (assistant_aside.go) runs commands, read-only: git log works, a write or the network fails, and no
+		// command asks the owner (an approval would be a card from a read-only chat).
+		params["approvalPolicy"], params["sandbox"] = codexAsideApproval, "read-only"
+	} else if mode != "" {
 		approval, sandbox := codexPolicy(mode)
 		params["approvalPolicy"], params["sandbox"] = approval, sandbox
 	}
@@ -66,8 +70,14 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	if err != nil {
 		return err
 	}
-	params["developerInstructions"] = prompts.RenderCodexInstructions(codexMemoryPrompt(c.memDir),
-		joinInstructionRemainderAndPolicy(remainder, c.p.model.SupervisionInstructions))
+	memoryPrompt := ""
+	if c.p.origin != originInbox && n.assistantOrigin(id) != originInbox {
+		memoryPrompt = codexMemoryPrompt(c.memDir)
+	}
+	if dev := prompts.RenderCodexInstructions(memoryPrompt,
+		joinInstructionRemainderAndPolicy(remainder, c.p.model.SupervisionInstructions)); dev != "" {
+		params["developerInstructions"] = dev
+	}
 	var res struct {
 		Model          string          `json:"model"`
 		ServiceTier    json.RawMessage `json:"serviceTier"`
@@ -105,7 +115,7 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 		wantSandbox := codexSandboxPolicy(mode, "")["type"]
 		var approval string
 		if err := json.Unmarshal(res.ApprovalPolicy, &approval); err != nil || approval != wantApproval || res.Sandbox.Type != wantSandbox {
-			return errors.New("TRAE CLI did not attest the Inbox approval and sandbox policy")
+			return errors.New("TRAE CLI did not attest the requested approval and sandbox policy")
 		}
 	}
 	c.mu.Lock()
@@ -164,6 +174,16 @@ func codexPolicy(mode string) (approval, sandbox string) {
 		return "never", "danger-full-access"
 	}
 	return "untrusted", "workspace-write"
+}
+
+// codexAsideApproval is a side chat's approval policy: never ask, so a command the read-only sandbox refuses fails
+// back to the model instead of raising a card.
+const codexAsideApproval = "never"
+
+// codexAsideSandboxPolicy is a side chat's turn sandbox: the files read-only (the memory directory included), no
+// network. Commands still run, so the owner's read-only shell use (git log, a script that prints) works.
+func codexAsideSandboxPolicy() map[string]any {
+	return map[string]any{"type": "readOnly", "networkAccess": false}
 }
 
 // codexSandboxPolicy is the turn's sandbox. The network is open in workspace-write where every command is asked
@@ -228,13 +248,15 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	c.p.mu.Unlock()
 	params := map[string]any{"threadId": thread, "input": input}
 	if c.p.agent == traexAgent {
-		mode = inboxPermissionMode(mode, "", false)
+		mode = traexPermissionMode(c.p.origin, mode)
 		if mode != proto.ModeBypass {
 			params["approvalsReviewer"] = "user"
 		}
 		params["capabilities"] = map[string]any{"mcpServers": c.traexMCPNames(), "skills": nil}
 	}
-	if mode != "" {
+	if c.p.origin == originAside || n.assistantOrigin(c.p.id) == originAside {
+		params["approvalPolicy"], params["sandboxPolicy"] = codexAsideApproval, codexAsideSandboxPolicy()
+	} else if mode != "" {
 		approval, _ := codexPolicy(mode)
 		params["approvalPolicy"], params["sandboxPolicy"] = approval, codexSandboxPolicy(mode, c.memDir)
 	}

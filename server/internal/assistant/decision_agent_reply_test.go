@@ -13,9 +13,9 @@ import (
 
 func decisionAgentReplyService(t *testing.T) (*Service, *fakeHub, Todo) {
 	t.Helper()
-	s, f, todo := newSupervisedService(t)
 	presenceTimes(t, 0, 0)
 	ownerTurnTimes(t, 0, 0)
+	s, f, todo := newSupervisedService(t)
 	waitsForReview(t, s, f, todo.ID, "The agent needs a choice between two rollout options.")
 	if _, err := reviewErr(s, todo.ID, rolloutDecision()); err != nil {
 		t.Fatal(err)
@@ -431,9 +431,9 @@ func TestStaleTranscriptSideConversationDoesNotBlockOwnerHook(t *testing.T) {
 	if got := askOf(s, todo.ID); got.Chosen != "" || !got.AcceptedAt.IsZero() {
 		t.Fatalf("the stale transcript settled the decision: %+v", got)
 	}
-	if !signalled(s, f, todo.ID, sigDecisionReply, "task_decided") {
-		t.Fatal("the owner's hook reply did not hand back to the supervisor")
-	}
+	waitFor(t, "the owner's hook reply to hand back to the supervisor", func() bool {
+		return signalled(s, f, todo.ID, sigDecisionReply, "task_decided")
+	})
 }
 
 // The hook transcript backstop must reject an injected notice with no MessageSource kind the

@@ -29,6 +29,7 @@ import toneLabelsEn from "./locales/en/ui-look.json";
 import toneLabelsJa from "./locales/ja/ui-look.json";
 import toneLabelsZh from "./locales/zh-Hans/ui-look.json";
 import workgroupLibMessages from "./locales/en/lib-work-groups.json";
+import settingsLabsMessages from "./locales/en/settings-labs.json";
 
 describe("startupMatcher", () => {
   const inStartup = startupMatcher(["common", "settings.avatar", "todos.stage_"]);
@@ -251,7 +252,7 @@ describe("startupMatcher", () => {
     for (const key of ["actions", "archive", "archived", "unarchived", "undo"]) {
       expect(configured(`conversation-menu.${key}`), key).toBe(true);
     }
-    for (const key of ["rename", "delete", "end", "make_leader", "copy_id", "arrange_chats"]) {
+    for (const key of ["rename", "delete", "end", "make_leader", "copy_id"]) {
       expect(configured(`conversation-menu.${key}`), key).toBe(false);
     }
 
@@ -260,6 +261,14 @@ describe("startupMatcher", () => {
     }
     for (const key of ["plan_start", "plan_waiting", "today_title", "workspace", "perm_default", "dispatch_reason_first", "review_title"]) {
       expect(configured(`assistant-tasks.${key}`), key).toBe(false);
+    }
+  });
+
+  it("keeps settings-labs copy off the first screen", () => {
+    const configured = startupMatcher(startup);
+    expect(startup.filter((entry) => entry === "settings-labs" || entry.startsWith("settings-labs."))).toEqual([]);
+    for (const key of Object.keys(settingsLabsMessages)) {
+      expect(configured(`settings-labs.${key}`), key).toBe(false);
     }
   });
 });

@@ -133,7 +133,8 @@ func (s *Service) wakeWaitersOn(machine, sid string) {
 // not looked at in herdr (apart from an open task's mechanical transient retry), its machine up, and its todo not
 // completed. ownCard: the manager's card for it may be pending.
 func (s *Service) workGuard(v *workView, e db.SessionWork, ownCard bool) (proto.Session, string) {
-	if d, ok := v.device(e.MachineID); !ok || !d.Reachable {
+	d, devOK := v.device(e.MachineID)
+	if !devOK || !d.Reachable {
 		return proto.Session{}, "offline"
 	}
 	c, ok := v.session(e.MachineID, e.SessionID)
@@ -144,7 +145,8 @@ func (s *Service) workGuard(v *workView, e db.SessionWork, ownCard bool) (proto.
 	if err != nil {
 		return c, "todo state unavailable"
 	}
-	if closed {
+	dirKey := func(dir string) string { return homeDirKey(dir, d.Home, d.HomeReal) }
+	if closed || (ok && s.isSupersededWorkspaceOrphanWithKey(v.ctx, e.MachineID, c, dirKey)) {
 		return c, "task done"
 	}
 	if !ownCard && s.followUpsHeld(e.MachineID, e.SessionID) {
@@ -451,7 +453,7 @@ func (s *Service) cardsUp(ctx context.Context) map[string]proto.Interaction {
 // and report their sessions over the next seconds, a node that restarted too before it has read the transcripts —
 // unless the session stays missing from its machine's list (cardSessionGone).
 func (s *Service) cardBack(v *workView, e db.SessionWork, now time.Time) (*proto.Interaction, bool) {
-	if now.After(e.TurnAt.Add(workCardTTL)) || len(e.Work.Questions) == 0 {
+	if e.Work.By == workByConversationReply || e.Work.By == workByModel || now.After(e.TurnAt.Add(workCardTTL)) || len(e.Work.Questions) == 0 {
 		return nil, false
 	}
 	c, why := s.workGuard(v, e, true)

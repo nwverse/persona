@@ -193,7 +193,7 @@ func (s *Service) actOn(ctx context.Context, v *workView, machine string, c prot
 			return
 		}
 		if e.Wakes >= maxWakes(cfg) {
-			*w = proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, TurnAt: w.TurnAt, At: w.At, By: w.By, Wait: w.Wait, Then: w.Then,
+			*w = proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, TurnAt: w.TurnAt, At: w.At, By: workByRule, Wait: w.Wait, Then: w.Then,
 				Line: clip(oneLine(workT(l, "wakes_line", i18n.Args{"wait": w.Wait, "n": e.Wakes})), 60),
 				Questions: []proto.Question{{Question: workT(l, "wakes_ask", i18n.Args{"wait": w.Wait, "n": e.Wakes}), Header: workT(l, "header_wakes"),
 					Options: []proto.QuestionOption{{Label: answerLabel(l, answerWait)}, {Label: answerLabel(l, answerStop)}}}}}
@@ -205,6 +205,11 @@ func (s *Service) actOn(ctx context.Context, v *workView, machine string, c prot
 	}
 	// Missing evidence is not a user decision. Authorization links have their own relay and manual card path.
 	if unsupportedUserWait(w) {
+		return
+	}
+	// An unlinked orphan session inside a Persona-allocated dedicated task workspace whose
+	// to-do is already closed or has another active linked agent must not open Needs-You cards.
+	if s.isSupersededWorkspaceOrphan(ctx, machine, c) {
 		return
 	}
 	// On the user: a card. Without the triage none: the session shows its error and the apps' Retry as before.
@@ -223,6 +228,14 @@ func (s *Service) actOn(ctx context.Context, v *workView, machine string, c prot
 		if done, why = s.relayAuth(ctx, machine, c, w); done {
 			return // authorized with the user's account, and the agent told (agents_auth_relay.go)
 		}
+	}
+	if w.By == workByModel {
+		// The model read the link off the reply's prose: the relay may use it, a card may not (workByModel). The
+		// reply itself still shows the link to the user.
+		if w.Link != nil {
+			s.logf("work %s/%s: sign-in link not relayed, no card: %s", machine, short(c.SessionID), clip(oneLine(why), 120))
+		}
+		return
 	}
 	if w.Link != nil {
 		w.Questions = append([]proto.Question{{Question: linkQuestion(w, s.location(ctx), l) + why, Header: workT(l, "header_auth"),
@@ -247,7 +260,7 @@ func actOnLimit(c proto.Session, e *db.SessionWork, autoContinue bool, l i18n.La
 		return false
 	}
 	if e.Retries >= maxLimitContinues {
-		*w = proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, TurnAt: w.TurnAt, At: w.At, By: w.By, ResetsAt: w.ResetsAt,
+		*w = proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, TurnAt: w.TurnAt, At: w.At, By: workByRule, ResetsAt: w.ResetsAt,
 			Line: clip(oneLine(workT(l, "limit_again_line", i18n.Args{"n": e.Retries})), 60),
 			Questions: []proto.Question{{Question: workT(l, "limit_again_ask", i18n.Args{"n": e.Retries, "error": clip(oneLine(c.TurnError), 300)}),
 				Header: workT(l, "header_limit"), Options: []proto.QuestionOption{{Label: answerLabel(l, answerRetry)}, {Label: answerLabel(l, answerSkip)}}}}}
@@ -722,8 +735,16 @@ func autoContinueSource() *proto.MessageSource {
 }
 
 func (s *Service) workSendWait(machine, sid string) time.Duration {
-	if row, ok := s.nodeSession(machine, sid); ok && row.CanRefreshTerminalLauncher() {
-		return proto.LauncherRefreshSendWait
+	if row, ok := s.nodeSession(machine, sid); ok {
+		if row.CanRefreshTerminalLauncher() {
+			return proto.LauncherRefreshSendWait
+		}
+		if row.Agent == "agy" {
+			return 2 * time.Minute
+		}
+	}
+	if strings.HasPrefix(sid, "agy-") {
+		return 2 * time.Minute
 	}
 	return 30 * time.Second
 }

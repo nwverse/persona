@@ -1514,6 +1514,42 @@ test('supervision_policy and assistant_environment are explicit assistant-only c
   assert.equal(noSend.hello.caps.assistant_environment, undefined)
 })
 
+test('remote_agent is an explicit assistant-only capability that excludes a local environment and listening', async (t) => {
+  const remote = await startFakeNode(t)
+  const rt = createRuntime(
+    minimal({ start: async () => ({ session: { session_id: 's1', status: 'idle' } }), send: async () => {} }),
+    { runtime: 'remote-like', socketPath: remote.path, retryMs: 20, assistant: true, remoteAgent: true },
+  )
+  t.after(() => rt.stop())
+  rt.start()
+  await remote.ready
+  assert.equal(remote.hello.caps.assistant, true)
+  assert.equal(remote.hello.caps.remote_agent, true)
+  assert.equal(remote.hello.caps.assistant_environment, undefined)
+
+  const plain = await startFakeNode(t)
+  const local = createRuntime(
+    minimal({ start: async () => ({ session: { session_id: 's1', status: 'idle' } }), send: async () => {} }),
+    { runtime: 'local-like', socketPath: plain.path, retryMs: 20, assistant: true },
+  )
+  t.after(() => local.stop())
+  local.start()
+  await plain.ready
+  assert.equal(plain.hello.caps.remote_agent, undefined, 'absent unless explicitly opted in')
+
+  const noAsst = await startFakeNode(t)
+  const nonAsst = createRuntime(minimal(), { runtime: 'plain', socketPath: noAsst.path, retryMs: 20, remoteAgent: true })
+  t.after(() => nonAsst.stop())
+  nonAsst.start()
+  await noAsst.ready
+  assert.equal(noAsst.hello.caps.remote_agent, undefined, 'never advertised without assistant')
+
+  assert.throws(() => createRuntime(minimal(), { runtime: 'x', assistant: true, remoteAgent: true, assistantEnvironment: true }),
+    /remoteAgent and assistantEnvironment cannot be combined/)
+  assert.throws(() => createRuntime(minimal(), { runtime: 'x', assistant: true, remoteAgent: true, listen: { token: 't' } }),
+    /listening runtime cannot be a remote agent/)
+})
+
 test('hello carries codex_claims only when codexClaims names an app-server instance (#12571)', async (t) => {
   const plain = await startFakeNode(t)
   const unclaimed = createRuntime(minimal(), { runtime: 'plain', socketPath: plain.path, retryMs: 20 })
@@ -1651,6 +1687,137 @@ test('hello advertises inbox_policy only with assistant and attestOrigin calls s
   await noAsst.start()
   await noAsstNode.ready
   assert.equal(noAsstNode.hello.caps.inbox_policy, undefined)
+})
+
+test('session.send dedup refreshes origin_token on an in-flight call when a retry arrives with a newer token', async (t) => {
+  const n = await startFakeNode(t, { features: ['inbox_policy'] })
+  let gate = Promise.withResolvers()
+  let entered = Promise.withResolvers()
+  let calls = 0
+  let lastParams = null
+  const rt = createRuntime(minimal({
+    start: async () => ({ session: { session_id: 's-dedup', status: 'idle' } }),
+    send: async (params) => {
+      calls++
+      lastParams = params
+      entered.resolve()
+      await gate.promise
+      return { ok: true }
+    },
+  }), {
+    runtime: 'agy-dedup', assistant: true, inboxPolicy: true, socketPath: n.path, retryMs: 20, refreshMs: 0,
+  })
+  t.after(() => rt.stop())
+  await rt.start()
+  await n.ready
+
+  // 1. In-flight inbox send with unconsumed origin_token accepts refresh from matching inbox retry,
+  //    rejects mismatched session_id/origin, and releases entry.params after completion.
+  const first = n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-retry-1',
+    text: 'hello',
+    origin: 'inbox',
+    origin_token: 'tok-stale-1',
+    inbox_policy: { deny_read_paths: ['/old'] },
+  })
+  await entered.promise
+
+  const mismatchSession = n.peer.call('session.send', {
+    session_id: 's-other',
+    client_msg_id: 'cm-retry-1',
+    text: 'hello',
+    origin: 'inbox',
+    origin_token: 'tok-wrong-session',
+  })
+  const mismatchOrigin = n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-retry-1',
+    text: 'hello',
+    origin: 'user',
+    origin_token: 'tok-wrong-origin',
+    inbox_policy: { deny_read_paths: ['/bad'] },
+  })
+
+  const retry = n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-retry-1',
+    text: 'hello',
+    origin: 'inbox',
+    origin_token: 'tok-fresh-2',
+    inbox_policy: { deny_read_paths: ['/fresh'] },
+  })
+  await n.peer.call('session.unwatch', { session_id: 's-dedup' })
+  gate.resolve()
+  await Promise.all([first, mismatchSession, mismatchOrigin, retry])
+  assert.equal(calls, 1)
+  assert.equal(lastParams.origin_token, 'tok-fresh-2')
+  assert.deepEqual(lastParams.inbox_policy, { deny_read_paths: ['/fresh'] })
+
+  // After settlement, a subsequent cached retry MUST NOT mutate the completed call's params (entry.params released).
+  const settledParamsRef = lastParams
+  await n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-retry-1',
+    text: 'hello',
+    origin: 'inbox',
+    origin_token: 'tok-after-done',
+    inbox_policy: { deny_read_paths: ['/after'] },
+  })
+  assert.equal(settledParamsRef.origin_token, 'tok-fresh-2')
+  assert.deepEqual(settledParamsRef.inbox_policy, { deny_read_paths: ['/fresh'] })
+
+  // 2. Once driver.send consumes/clears origin_token (post-attestation), an in-flight retry MUST NOT backfill it.
+  gate = Promise.withResolvers()
+  entered = Promise.withResolvers()
+  const consumedCall = n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-retry-2',
+    text: 'consumed',
+    origin: 'inbox',
+    origin_token: 'tok-once-consumed',
+    inbox_policy: { deny_read_paths: ['/orig'] },
+  })
+  await entered.promise
+  lastParams.origin_token = ''
+  const lateRetry = n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-retry-2',
+    text: 'consumed',
+    origin: 'inbox',
+    origin_token: 'tok-late-backfill',
+    inbox_policy: { deny_read_paths: ['/backfill'] },
+  })
+  await n.peer.call('session.unwatch', { session_id: 's-dedup' })
+  assert.equal(lastParams.origin_token, '', 'consumed origin_token must not be backfilled')
+  assert.deepEqual(lastParams.inbox_policy, { deny_read_paths: ['/orig'] }, 'inbox_policy must not be overwritten after token consumption')
+  gate.resolve()
+  await Promise.all([consumedCall, lateRetry])
+
+  // 3. Non-inbox sends MUST NEVER store/mutate inbox_policy even if a retry carries origin_token.
+  gate = Promise.withResolvers()
+  entered = Promise.withResolvers()
+  const nonInbox = n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-non-inbox',
+    text: 'ordinary',
+    origin: 'user',
+    origin_token: 'tok-non-inbox-1',
+  })
+  await entered.promise
+  const nonInboxRetry = n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-non-inbox',
+    text: 'ordinary',
+    origin: 'user',
+    origin_token: 'tok-non-inbox-2',
+    inbox_policy: { deny_read_paths: ['/injected'] },
+  })
+  await n.peer.call('session.unwatch', { session_id: 's-dedup' })
+  assert.equal(lastParams.origin_token, 'tok-non-inbox-1', 'non-inbox send must not refresh origin_token')
+  assert.equal(lastParams.inbox_policy, undefined, 'non-inbox send must never receive inbox_policy')
+  gate.resolve()
+  await Promise.all([nonInbox, nonInboxRetry])
 })
 
 test('hello advertises guest_isolation only with assistant and attestGuest calls session.attest_guest', async (t) => {
