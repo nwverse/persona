@@ -104,8 +104,7 @@ func TestExternalInboxLarkTopicKeepsNativeOwnerMessageAndRoutesNewUpdatesOnce(t 
 			Tags: []connector.Tag{{Key: connector.TagSender, Value: sender}},
 		}}})
 	}
-	now := collect("om_owner", "ou_owner")
-	f.sweep(t, now)
+	f.sweep(t, collect("om_owner", "ou_owner"))
 	if len(f.sent()) != 0 || len(f.feed(t, target)) != 0 {
 		t.Fatal("the owner's message reached the scoped Inbox delivery path")
 	}
@@ -201,9 +200,8 @@ func TestExternalInboxGitHubRolesDedupAndRestart(t *testing.T) {
 		if suffix == "/pull/17" {
 			f.bind(t, w.ExternalRef{Provider: "github", Container: ref.Container}, delivery, externalRealtime())
 		}
-		now := f.collect(t, w.InboxSource{ID: "github", Things: []connector.InboxThing{thing}},
-			w.InboxSource{ID: "mirror", Via: "github", Things: []connector.InboxThing{thing}})
-		f.sweep(t, now)
+		f.sweep(t, f.collect(t, w.InboxSource{ID: "github", Things: []connector.InboxThing{thing}},
+			w.InboxSource{ID: "mirror", Via: "github", Things: []connector.InboxThing{thing}}))
 	}
 	next := New(Options{Hub: f.hub, Store: func() Store { return f.store }, Logf: testLogf(t)})
 	f.Service = next

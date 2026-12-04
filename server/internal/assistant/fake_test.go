@@ -1239,6 +1239,10 @@ type memStore struct {
 	placements map[string]db.PlacementRow
 }
 
+func (*memStore) TaskPlansMadeSince(context.Context, time.Time) ([]db.TaskPlanRow, error) {
+	return nil, nil
+}
+
 // rawSetting returns a cloned copy of the raw JSON bytes stored for key under m.mu.
 func (m *memStore) rawSetting(key string) ([]byte, bool) {
 	m.mu.Lock()
