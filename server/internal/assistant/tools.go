@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
@@ -22,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -36,22 +38,31 @@ import (
 // that app (AppTool).
 
 // toolNames are the tools only assistant conversations get; their descriptions and schemas are in prompts/mcp
-// (docs/assistant/prompts.md).
+// (docs/assistant/prompts.md). The literal takes no new name: the archguard central list assistant_tool_names freezes
+// it (server/internal/archguard/central_lists_assistant_test.go, testdata/central_lists/assistant_tool_names.txt). A
+// new assistant tool goes to its module's mcp_tools (declared in the module's module.json and served with
+// modapi.Host.AddMCPTool, or listed through the module's provider seam as knowledgeuihost.Tools does for the
+// knowledge-history module's kb_history_* tools) or to an extension's contributes.mcp_tools
+// (docs/architecture/core-and-modules.md "Slots").
 var toolNames = []string{"resource_status", "ask_user", "ask_user_withdraw", "notify_user", "supervision_finish", "schedule_followup", "schedule_routine", "schedule_state_set", "schedule_run_quiet", "delete_routine", "list_followups",
 	"cancel_followup", "list_places", "save_place", "machines_list", "machine_redeploy", "agents_list", "agent_read", "agent_send", "agent_modes", "agent_switch", "agents_switch", "agent_interrupt", "agent_start", "agent_supervise", "agent_transfer", "agent_archive", "agent_unarchive", "agent_autoname", "agent_autoname_receipt", "interaction_answer", "ask_escalate", "inbox_suggest", "inbox_draft",
-	"inbox_folders", "inbox_move", "inbox_post", "inbox_replay", "message_send", "kb_search", "kb_list", "kb_get", "kb_update", "kb_history_plan", "kb_history_status", "kb_history_stop", "kb_history_resume", "persona_settings", "secret_run", "skill_import",
+	"inbox_folders", "inbox_move", "inbox_post", "inbox_replay", "message_send", "kb_search", "kb_list", "kb_get", "kb_update", "persona_settings", "secret_run", "skill_import",
 	"model_profiles_list", "model_profile_get", "model_profile_switch", "model_profile_rollback", "model_profile_capture",
 	"model_profile_deactivate", "model_profile_clear", "model_probe", "launcher_import",
 	"repositories_list", "repository_get", "repository_add", "view_show", "view_update", "view_get", pageToolName,
 	"conversations_list", "conversations_switch", "conversation_read", "conversation_rename", "conversation_archive", "conversation_unarchive",
-	"conversation_tags_set",
+	"conversation_tags_set", source.ToolName,
 	"conversation_new", "conversation_send", "task_plan", "task_plan_withdraw", "task_review", "task_scope", "task_decided", "task_start_screen", "task_start_keys", "task_retry",
 	"todo_workspace", "todo_repositories_get", "todo_repositories_set", "todo_repository_links_set", "todo_repository_links_add", "todo_list", "todo_get", "todo_create", "todo_update", "todo_complete", "todo_reopen", "todo_delete", "concern_report",
 	"direction_name", "leader_progress", "decision_record", "decisions_query", "rulebook_read"}
 
 // Tools are the assistant's tools (assistant.tools).
 func (s *Service) Tools(ctx context.Context) []proto.Tool {
-	tools := toolsNamed(withKnowledgeUI(toolNames, s))
+	tools := toolsNamed(toolNames)
+	// The knowledge-history module's four kb_history_* tools are declared in its module.json mcp_tools and listed
+	// through its provider seam (knowledgeuihost.Tools, knowledge_ui.go): static per build and switch, so discovery
+	// before the layer is built lists them exactly as the switch says.
+	tools = append(tools, toolsNamed(knowledgeuihost.Tools(s.moduleSwitch))...)
 	// A bare Service has no settings store and is used by registry tests. With no
 	// store the opt-in is false; do not call the nil store function just to hide it.
 	if s.storeFn.Load() != nil && ownerReplyApprovalOn(s.settings(ctx)) {
@@ -180,6 +191,12 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", errors.New("this space doesn't write the knowledge base: what is said here stays in its conversations and memory")
 		}
 	}
+	// The knowledge-history module's four tools are declared in its module.json mcp_tools and routed through its
+	// provider seam (knowledge_ui.go); the NoKBWrite guard above still refuses the three writes before this. When the
+	// module is built out or switched off, Tools is empty and the name falls through to the unknown-tool error.
+	if slices.Contains(knowledgeuihost.Tools(s.moduleSwitch), name) {
+		return s.historyTool(ctx, name, args) // the knowledge-history module (knowledge_ui.go)
+	}
 	switch name {
 	case "decision_record", "decisions_query":
 		return s.toolEntries(ctx, machine, self, name, args)
@@ -277,8 +294,6 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return nil
 		})
 		return s.toolKB(ctx, name, args)
-	case "kb_history_plan", "kb_history_status", "kb_history_stop", "kb_history_resume":
-		return s.historyTool(ctx, name, args) // the knowledge-history module (knowledge_ui.go)
 	case "interaction_answer":
 		return s.toolInteractionAnswer(ctx, self, args)
 	case "ask_escalate":
@@ -366,7 +381,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err != nil {
 			return "", err
 		}
-		if res.Held && res.Reason == assistantwire.PushHeldDecisionGate && decision.HeldReason != "" {
+		if res.Held && decision.HeldReason != "" &&
+			(res.Reason == assistantwire.PushHeldDecisionGate ||
+				decision.HeldReason == assistantwire.PushHeldDecisionGateQuoteUnverified ||
+				decision.HeldReason == assistantwire.PushHeldDecisionGateQuoteUsed) {
 			res.Reason = decision.HeldReason
 		}
 		if !res.Held && decision.ConsumeQuoteKey != "" {
@@ -1310,6 +1328,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		decision.TaskID = task.ID
 		params["creation_id"], params["incarnation"] = task.ID, "start_"+randomHex(8)
 		params["op_id"] = "op_" + randomHex(12)
+		if hand == nil && s.supportsStartIdempotency(am) {
+			params["idempotency_key"] = proto.NewStartIdempotencyKey(time.Now())
+		}
 		// The to-do is there before the start, so the Agent's model requests name it from their first one: the headers are
 		// fixed when the Agent starts, and linking it to the to-do afterwards does not reach them.
 		params["model_source"] = planModelSource(PlanTask{TodoID: task.ID})
@@ -1436,6 +1457,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	if slices.Contains(taskKernelToolNames, name) && s.tasksKernelEnabled(ctx) {
 		return s.toolKernelTask(ctx, machine, self, name, args)
 	}
+	if s.kernel != nil { // the components' tools (kernel/seam): owner_messages (owner_agent_words.go)
+		if out, ok, err := s.kernel.RunTool(ctx, name, args); ok {
+			return out, err
+		}
+	}
 	if out, err, ok := s.runModuleTool(ctx, machine, self, name, args); ok {
 		return out, err
 	}
@@ -1476,7 +1502,8 @@ func startResultUnknown(err error) bool {
 	}
 	var re *rpc.Error
 	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
-		errors.Is(err, rpc.ErrClosed) || errors.As(err, &re) && re.Message == rpc.ErrClosed.Error()
+		errors.Is(err, rpc.ErrClosed) || errors.As(err, &re) &&
+		(re.Message == rpc.ErrClosed.Error() || re.Code == proto.CodeStartOutcomeUnknown)
 }
 
 // linkStartedAgentTask attaches a confirmed session to its prepared task. If the user closed that card while the start
@@ -2037,6 +2064,8 @@ func (s *Service) findAgent(ctx context.Context, machine, id string) (Device, pr
 
 // findAgentInSpace resolves a full id, prefix, or exact session alias among eligible sessions. An empty
 // machine searches all of them. A nil space preserves the lookup for other callers.
+// When no eligible cached row matches, it propagates list errors and probes the live node so a lagging
+// hub cache returns an unknown-state error rather than claiming "no agent".
 func (s *Service) findAgentInSpace(ctx context.Context, machine, id string, space *string) (Device, proto.Session, error) {
 	id = strings.TrimSpace(id)
 	if len(id) < 6 {
@@ -2047,23 +2076,45 @@ func (s *Service) findAgentInSpace(ctx context.Context, machine, id string, spac
 	var aliasDev *Device
 	var aliasSess proto.Session
 	aliasMatches := 0
+	filteredOut := false
+	var listErrDev Device
+	var listErr error
+	var searched []Device
+	var wantMachine Device
+	var hasWantMachine bool
+	if machine != "" {
+		wantMachine, hasWantMachine = s.machineByName(ctx, machine)
+	}
 	for _, m := range s.devices(ctx) {
 		if machine != "" {
-			if want, ok := s.machineByName(ctx, machine); !ok || want.ID != m.ID {
+			if !hasWantMachine || wantMachine.ID != m.ID {
 				continue
 			}
 		}
-		list, _ := s.sessions(ctx, m.ID)
+		searched = append(searched, m)
+		list, err := s.sessions(ctx, m.ID)
+		if err != nil {
+			if !errors.Is(err, ErrNoDevice) && listErr == nil {
+				listErrDev, listErr = m, err
+			}
+			continue
+		}
 		for _, c := range list {
-			if c.HiddenByDirectory() || space != nil && (c.IsDeleted() || runSpace(c) != *space) {
+			matchesID := c.SessionID == id || strings.HasPrefix(c.SessionID, id)
+			matchesAlias := !matchesID && slices.Contains(c.Aliases(), id)
+			if !matchesID && !matchesAlias {
 				continue
 			}
-			if c.SessionID == id || strings.HasPrefix(c.SessionID, id) {
+			if c.HiddenByDirectory() || space != nil && (c.IsDeleted() || runSpace(c) != *space) {
+				filteredOut = true
+				continue
+			}
+			if matchesID {
 				if found != nil {
 					return Device{}, proto.Session{}, fmt.Errorf("session_id %s is ambiguous; use the full id and machine", id)
 				}
 				found, session = &m, c
-			} else if slices.Contains(c.Aliases(), id) {
+			} else {
 				aliasMatches++
 				aliasDev, aliasSess = &m, c
 			}
@@ -2077,6 +2128,19 @@ func (s *Service) findAgentInSpace(ctx context.Context, machine, id string, spac
 	}
 	if aliasMatches > 1 {
 		return Device{}, proto.Session{}, fmt.Errorf("session_id %s is ambiguous; use the full id and machine", id)
+	}
+	// Keep privacy-space and hidden-directory filtering opaque: never probe the node
+	// when the session matched in the cache only inside an ineligible space or directory.
+	if filteredOut {
+		return Device{}, proto.Session{}, fmt.Errorf("no agent %s (use agents_list)", id)
+	}
+	if listErr != nil {
+		return Device{}, proto.Session{}, agentListUnavailableErr(cmp.Or(listErrDev.Name, listErrDev.ID), id, listErr)
+	}
+	for _, m := range searched {
+		if s.probeUnlistedSession(ctx, m.ID, id, true) != sessionPresenceMissing {
+			return Device{}, proto.Session{}, agentStateUnknownErr(cmp.Or(m.Name, m.ID), id)
+		}
 	}
 	return Device{}, proto.Session{}, fmt.Errorf("no agent %s (use agents_list)", id)
 }

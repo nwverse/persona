@@ -40,8 +40,9 @@ import (
 // Claude Code compacts on its own once the context nears the auto-compact window, also under -p (tested on 2.1.314), by
 // default the model's own window. Every conversation follows what the launcher declares (#3066:
 // CLAUDE_CODE_AUTO_COMPACT_WINDOW, CLAUDE_CODE_MAX_CONTEXT_TOKENS, a managed launcher's CompactWindow / MaxContext /
-// model window), else the model; only the main conversation and the leader conversations on a managed launcher are held
-// to the manager's assistant.main_compact_window when the launcher declares no smaller one (#7314, #15318).
+// model window), else the model; only the main conversation and the leader conversations on a managed launcher or a
+// native Claude Code launcher are held to the manager's assistant.main_compact_window when the launcher declares no
+// smaller one (#7314, #15318).
 // Codex alike with model_auto_compact_token_limit. Claude Code's own idle compaction only runs in interactive sessions,
 // so a process about to be let go with more than 75% of its window in context (the declared one, else the one Claude
 // Code reports; assistantIdleCompact until either is known) is sent /compact first, while its cache is still warm: the
@@ -973,6 +974,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			eff = execution.Effort
 		}
 		ctx = withRuntimeOrchestrator(ctx, execution.Orchestrator)
+		ctx = withRuntimeInterject(ctx, interject)
 		superviseRoundFrom(ctx).set(roundKept, roundWhyUnsupported) // a runtime keeps its own context (assistant_round.go)
 		return n.assistantSendRuntime(ctx, onRuntime, id, cwd, rl, text, images, mode, execution.Public, execution.Strict, callerModeExplicit, origin, originKnown, selected, previousStopAt, execution.Model, eff, policy)
 	}
@@ -1044,8 +1046,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	execution.IsMain = isMain && guest == nil
 	// The window the manager holds the main conversation and each leader conversation to (#7314, #15318), never a
-	// guest's. Only a managed launcher's start applies it (capWindow): on another one it would only change the
-	// fingerprint and restart the conversation for nothing.
+	// guest's. Managed launchers and unmanaged native Claude launchers apply it (capWindow); anywhere else it would
+	// only change the fingerprint and restart the conversation for nothing.
 	execution.MainCompactWindow = 0
 	if guest == nil {
 		execution.MainCompactWindow = n.mainWindowOn(launcher, mainWindow)
@@ -2423,11 +2425,11 @@ func (n *Node) assistantSessions() []proto.Session {
 			s.Agent = p.agent
 		}
 		var record turnFailure // the transcript's word on a failed turn
+		var m quickMeta
 		if path := n.transcriptPath(p.id); path != "" {
 			if st, err := os.Stat(path); err == nil {
-				m := n.meta(path, st)
+				m = n.meta(path, st)
 				s.Title, s.Model, s.LastText, s.Rev = m.title, m.model, snippet(assistantAnswer(m)), st.Size()
-				s.PermissionMode, s.Effort = n.currentModes(p.id, m)
 				n.setSessionContext(&s, m)
 				// Background shells outlive the turn, as in a pane's session: a channel run (Lark) waits for the turn
 				// they start, and a list shows them (channel.Background).
@@ -2441,6 +2443,9 @@ func (n *Node) assistantSessions() []proto.Session {
 				}
 			}
 		}
+		// Publish persisted/acknowledged modes even before the first turn writes a transcript file
+		// (for example, an empty conversation start awaiting its first message).
+		s.PermissionMode, s.Effort = n.currentModes(p.id, m)
 		if !busy { // a finished turn's failure: what Codex's app-server said, else the transcript's (Claude Code's, a rollout's)
 			if turnError != "" {
 				record = reported(turnError, turnErrorKind, record)
@@ -2554,9 +2559,11 @@ func awaitList(done <-chan struct{}) {
 // notifyList is notifySessions with the list built.
 func (n *Node) notifyList(list []proto.Session) {
 	if !n.canPublishSessionList() {
+		n.noteSessionGateDrop("notify")
 		return
 	}
 	list = n.visibleSessions(list)
+	n.rememberSessionProbeList(list)
 	n.mu.Lock()
 	n.lastList = listKey(list)
 	n.revsChanged(list)

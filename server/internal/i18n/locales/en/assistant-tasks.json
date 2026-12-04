@@ -143,6 +143,10 @@
   "waiting_for_linked_task": "Waiting for a related task",
   "request_unconfirmed": "The launch has not been confirmed. If no agent appears, check the computer before starting this work elsewhere. Persona will not repeat this launch automatically.",
   "admission_queue_timeout": "Still queued after {limit} of waiting, so the start is given up. Last reason: {reason}",
+  "waiting_for_computer": "Waiting for the computer to come online. The task will start automatically.",
+  "start_reconnect_expired": "The wait for this computer ended. Check the computer before retrying.",
+  "start_replay_requires_update": "Update the computer to safely retry this Agent start.",
+  "start_outcome_unknown": "The computer could not confirm the previous Agent start. Check the computer first.",
   "start_link_lost": "The connection to “{machine}” dropped, and after it reconnected the task had not started: {reason}",
   "start_machine_busy": "“{machine}” stayed connected but did not answer in time (it may be too busy): {reason}",
   "start_link_down": "The connection to “{machine}” dropped and did not come back in time: {reason}",
@@ -169,5 +173,8 @@
   "placement_hit_no_resources": "resource metrics unavailable",
   "inbox_link_removed": "The Inbox topic changed. Its automatic link was removed; the task can still start.",
   "inbox_candidates": "Possible Inbox items: {items}. No automatic link was made; confirm the source before linking.",
-  "placement_hit_scratch_unsupported": "managed scratch workspace not supported (upgrade Persona Node)"
+  "placement_hit_scratch_unsupported": "managed scratch workspace not supported (upgrade Persona Node)",
+  "admission_disk_full": "The disk at {mount} has only {free} free.",
+  "admission_out_of_processes": "The computer's processes are at their limit ({used} of {limit}).",
+  "admission_out_of_files": "Persona on the computer has {used} files open, at its limit of {limit}."
 }

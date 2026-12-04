@@ -356,8 +356,9 @@ describe("chat slots, Settings categories and card renderers", () => {
     expect(code).not.toHaveBeenCalled();
     await loadModule("garden");
     for (const slot of SHELL_SLOTS) expect(shellSlotFillers(slot)).toEqual([{ id: "garden", Component: Part }]);
+    // #22594: what it keeps live outlives its switch (a meeting recording the module's page started)
     setModuleSwitchedOff("garden", true);
-    for (const slot of SHELL_SLOTS) expect(shellSlotFillers(slot)).toEqual([]);
+    for (const slot of SHELL_SLOTS) expect(shellSlotFillers(slot)).toEqual([{ id: "garden", Component: Part }]);
     setModuleSwitchedOff("garden", false);
     resetModulesForTest();
     code.mockImplementationOnce(async () => ({}) as never);

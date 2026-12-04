@@ -42,13 +42,13 @@ import { useChannelController } from "./ChannelSection";
 import { ConnectorConnectionBlock } from "./ConnectorSection";
 import {
   BuiltinMark, ConnectorReadError, IntegrationDetailShell, IntegrationSubscriptionsRow,
-  KnowledgeScopeRow, LastChannelEvent, originBadgeLabel, ProjectedStatus,
+  KnowledgeScopeRow, LastChannelEvent, originBadgeLabel, IntegrationStatus,
   type IntegrationDetailSlots,
 } from "./DetailShell";
 import { FeishuGroupAccess } from "./FeishuGroupAccess";
-import { resolveBuiltinChannelId, type IntegrationTarget } from "./model";
+import { type IntegrationTarget } from "./model";
 import { DangerZone, DisclosureRow, SectionHeading } from "./primitives";
-import { editableSection, projectedSections, type ProjectedDetail } from "./projectedDetail";
+import { withChannelAccess, type IntegrationDetailModel } from "./detailModel";
 import { useDetailConnectors } from "./useDetailConnectors";
 import { useScopedAssistant } from "./useScopedAssistant";
 
@@ -234,12 +234,6 @@ export function useFeishuBotController(
   }, [client, setError]);
 
   return { client, status, loading, saving, error, form, changed, created, now, load, reloadAll, edit, run, sendTest };
-}
-
-function projectedChannel(ctl: ReturnType<typeof useChannelController>, projection?: ProjectedDetail) {
-  if (!projection || !ctl.detail) return ctl;
-  const section = projectedSections(projection, "conversation_and_push", "channel").find(({ ref }) => ref.id === ctl.detail?.id);
-  return section && editableSection(section) ? ctl : { ...ctl, detail: { ...ctl.detail, read_only: true } };
 }
 
 /** L2-B Card 4: Read Feishu messages as you (lark-cli) with inline Inbox/Knowledge switches and folded triage/docs. */
@@ -442,7 +436,7 @@ function FeishuReadCard({
 export function FeishuBotDetail({
   resourceKey,
   target,
-  projection,
+  model,
   manager,
   onBack,
   onSwitchAssistant,
@@ -451,31 +445,30 @@ export function FeishuBotDetail({
 }: {
   resourceKey: string;
   target: Extract<IntegrationTarget, { kind: "builtin" }>;
-  projection?: ProjectedDetail;
+  model: IntegrationDetailModel;
   manager: string;
   onBack?: () => void;
   onSwitchAssistant?: () => void;
   onSettings?: (url: string, manager?: string) => void;
   onOpenSources?: (state?: string, manager?: string) => void;
 }) {
-  const channelId = projection ? target.channelId ?? null : resolveBuiltinChannelId(target) ?? "feishu";
-  const connectorId = projection ? target.connectorId ?? null : "larkcli";
+  const channelId = target.channelId ?? null;
+  const connectorId = target.connectorId ?? null;
   const { client } = useScopedAssistant(ownedAssistant(manager), "service", target.id);
 
-  const channelCtl = projectedChannel(useChannelController(channelId, manager), projection);
+  const channelCtl = withChannelAccess(useChannelController(channelId, manager), model);
   const { connectors: [larkcli], load: loadLarkcli, loading: connectorLoading, error: connectorError, onSaved } =
-    useDetailConnectors(connectorId ? [connectorId] : [], manager, !!projection);
+    useDetailConnectors(connectorId ? [connectorId] : [], manager, model.readConnectors);
 
-  const serviceConnection = projectedSections(projection, "connection", "service")[0];
-  const botEditable = !projection || (!!serviceConnection && editableSection(serviceConnection));
-  const channelSection = projectedSections(projection, "conversation_and_push", "channel")[0];
-  const canDeliver = !projection || (!!channelSection && editableSection(channelSection));
-  const editInbox = !projection || projectedSections(projection, "inbox_and_sync", "connector").some(editableSection);
-  const showExternalSources = !!channelId && (!projection || projectedSections(projection, "external_sources", "channel").some(editableSection));
+  const showService = model.canShow("connection", "service");
+  const botEditable = model.canEdit("connection", "service");
+  const canDeliver = !!channelId && model.canEdit("conversation_and_push", "channel", channelId);
+  const editInbox = model.canEdit("inbox_and_sync", "connector", connectorId ?? undefined);
+  const showExternalSources = !!channelId && model.canEdit("external_sources", "channel", channelId);
 
   const feishuCtl = useFeishuBotController(client, botEditable || canDeliver, loadLarkcli, channelCtl.load);
   const { status, loading, saving, error, form, changed, created, now, reloadAll, edit, run, sendTest } = feishuCtl;
-  const credentialsReadOnly = serviceConnection?.credentials_read_only === true || status?.from_config === true;
+  const credentialsReadOnly = model.credentialsReadOnly === true || status?.from_config === true;
 
   const subscriptions = countsOf(useSubscriptionSummary(manager), (l) => l.connector === connectorId);
   const bindingSummary = useExternalBindingSummary(manager, "lark");
@@ -493,7 +486,7 @@ export function FeishuBotDetail({
   const handleLarkSyncPresence = useCallback((present: boolean) => setHasLarkSync(present), []);
 
   const refreshAll = () => {
-    projection?.refresh();
+    model.refresh();
     void loadLarkcli({ fresh: true });
     if (channelId) void channelCtl.load();
     if (botEditable || canDeliver) void feishuCtl.load();
@@ -503,7 +496,7 @@ export function FeishuBotDetail({
   const description = target.description ?? t("settings-integrations.feishu_bot_description");
   const pairing = livePairing(status, now);
   const noApp = Boolean(botEditable && status && !status.has_secret && !credentialsReadOnly);
-  const serviceReadOnly = Boolean(serviceConnection && !botEditable);
+  const serviceReadOnly = showService && !botEditable;
 
   // Determine channel settings link (avoid self-link back to feishu-bot).
   const channelDetail: ChannelDetail | null = channelCtl.detail;
@@ -531,8 +524,8 @@ export function FeishuBotDetail({
       <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", tone ? BOT_DOT[tone] : "bg-line-strong")} />
       <span className="truncate">{heroStatusParts.join(" · ")}</span>
     </>
-  ) : projection ? (
-    <ProjectedStatus projection={projection} channel={channelDetail} />
+  ) : model.status ? (
+    <IntegrationStatus status={model.status} channel={channelDetail} />
   ) : channelDetail ? (
     <>
       <span className="truncate">{channelDetail.account?.name}</span>
@@ -689,7 +682,7 @@ export function FeishuBotDetail({
           loading={connectorLoading}
           showStatusCard={false}
           hideDanger
-          readOnly={!projectedSections(projection, "connection", "connector").some(editableSection)}
+          readOnly={!model.canEdit("connection", "connector", larkcli.id)}
         />
       )}
     </>
@@ -834,7 +827,7 @@ export function FeishuBotDetail({
   ) : undefined;
 
   // L2-B: Message reading & daily sync (Card 4 lark-cli + Card 5 LarkSync + Card 6 PolicySummaryGroup & Subscriptions).
-  const showInboxSlot = !projection || projectedSections(projection, "inbox_and_sync").length > 0 || showExternalSources;
+  const showInboxSlot = model.canShow("inbox_and_sync") || showExternalSources;
   const hasPolicySubsOtherRows = Boolean((subscriptions && larkcli) || !hasLarkSync);
   const showPolicySubsCard = Boolean(showExternalSources || hasPolicySubsOtherRows);
 
@@ -1245,10 +1238,10 @@ export function FeishuBotDetail({
       onBack={onBack}
       onSwitchAssistant={onSwitchAssistant}
       onRefresh={refreshAll}
-      refreshDisabled={connectorLoading || channelCtl.loading || loading || projection?.loading}
+      refreshDisabled={connectorLoading || channelCtl.loading || loading || model.loading}
       mark={<BuiltinMark id={target.id} channel={channelDetail} />}
       title={title}
-      badge={originBadgeLabel(projection?.detail.item.origin, "builtin")}
+      badge={originBadgeLabel(model.item?.origin, "builtin")}
       status={heroStatus}
       headerLoading={(channelCtl.loading || loading) && !channelDetail && !status}
       headerBody={description ? <p className="text-meta leading-relaxed text-ink-2">{description}</p> : undefined}
@@ -1256,7 +1249,7 @@ export function FeishuBotDetail({
       heroActionStrip={heroActionStrip}
       heroActionTone={heroActionTone}
       readOnlyNotice={serviceReadOnly ? `${t("settings-integrations.projection_read_only")} · ${t("settings-integrations.read_only_admin_hint")}` : undefined}
-      projection={projection}
+      model={model}
       slots={slots}
       sectionTitles={{
         channel: t("settings-integrations.feishu_section_chat"),

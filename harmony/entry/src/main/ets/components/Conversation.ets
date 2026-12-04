@@ -58,6 +58,10 @@ import { computeContextUsage } from '../core/ContextUsage';
 import type { UnifiedContextUsage } from '../core/ContextUsage';
 import { ContextUsagePill } from './ContextUsageGauge';
 import { InPlaceEditBubble } from './InPlaceEditBubble';
+import {
+  classifyClaudeTakeoverError,
+  claudeTakeoverReasonMessageKey
+} from '../core/ClaudeTakeover';
 import { BranchHistorySheet, BranchSwitcherPill, HistoryBranchBanner, HistoryReadOnlyComposer, RewoundTailRow } from './BranchHistoryViews';
 import { TranscriptImage } from './TranscriptImage';
 import { BeautifulSendStatus } from './BeautifulSendStatus';
@@ -606,6 +610,7 @@ export struct Conversation {
   private anchor: ReadingAnchor = { id: '', offset: 0, atEnd: true };
   private showWelcome(): boolean {
     return this.model.selected.kind === 'conversation' && this.active && this.model.connected && this.model.transcriptHistoryReady &&
+      this.model.itemsAnchored && !this.model.itemsPageError &&
       !this.viewingHistory && this.tailDisclosure === null &&
       !this.model.hasMoreMessages && !this.lines.length && !this.model.error && !this.feed.error;
   }
@@ -3105,6 +3110,7 @@ export struct Conversation {
     this.retirePhoto();
     this.retireAnnotation();
     this.onPrimaryStop(false); this.readingKey = ''; this.readingEpoch++;
+    this.model.pauseTranscriptAutoRetry();
     if (this.feedTimer !== -1) clearTimeout(this.feedTimer); this.feedTimer = -1; this.feed.close(); this.feedKey = '';
     this.attachmentKey = ''; this.attachments.close(); this.invalidateRevisionMenuContext(); this.revisionContextKey = '';
     this.revisions.hide(); this.revisionKey = '';
@@ -4027,7 +4033,7 @@ export struct Conversation {
   @Builder transcriptList() {
         List({ scroller: this.scroller }) {
           if (this.model.selected.kind === 'session' && this.model.chatHistoryLoading && !this.model.transcriptHistoryReady &&
-            !this.lines.length && !this.model.error) ListItem() {
+            !this.lines.length && !this.model.error && !this.model.itemsPageError) ListItem() {
             Text(tr('loading')).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary).padding(Tokens.page).id('chat.history.loading')
           }
           ListItem() {
@@ -4130,6 +4136,30 @@ export struct Conversation {
               }.padding({ left: 0, right: 0 }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
                 .onSizeChange(() => this.followReading())
             }, { cachedCount: 8 })
+            .template('message_user', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  this.message(entry)
+                }.width('100%')
+              }.padding({ left: 0, right: 0 }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 6 })
+            .template('message_work', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  this.message(entry)
+                }.width('100%')
+              }.padding({ left: 0, right: 0 }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 6 })
+            .template('message_event', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  this.message(entry)
+                }.width('100%')
+              }.padding({ left: 0, right: 0 }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 3 })
             .template('message_engine_switch', (entry: RepeatItem<ConversationLine>) => {
               ListItem() {
                 Column() {
@@ -4306,7 +4336,13 @@ export struct Conversation {
     if (line.plan) return 'plan';
     if (line.continuation) return 'continuation';
     if (line.message?.role === 'recap') return 'recap';
-    if (line.message) return line.message.engineSwitch ? 'message_engine_switch' : 'message';
+    if (line.message) {
+      if (line.message.engineSwitch) return 'message_engine_switch';
+      if (line.message.role === 'user') return 'message_user';
+      if (line.message.role === 'work' || !!line.message.work) return 'message_work';
+      if (!!line.message.event) return 'message_event';
+      return 'message';
+    }
     if (line.card) return 'card';
     if (line.decision) return 'decision';
     return 'other';
@@ -4933,6 +4969,90 @@ export struct Conversation {
     } catch (error) { if (current()) model.reportError(error as Error); }
     finally { this.takingOver = false; }
   }
+  private offerClaudeForkFallbackDialog(messageKey: string, current: () => boolean): void {
+    if (!current()) return;
+    if (!this.model.claudeTakeoverCanForkFallback()) {
+      toastCenter.error(tr(messageKey));
+      return;
+    }
+    this.getUIContext().showAlertDialog({
+      title: tr('claude_takeover_title'),
+      message: tr(messageKey),
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: {
+        value: tr('claude_takeover_fork_action'),
+        action: () => { void this.forkClaudeFallback(); }
+      },
+      cancel: () => {}
+    });
+  }
+  private async takeOverClaude(): Promise<void> {
+    if (!this.sendCurrent() || this.takingOver) return;
+    const model = this.model, key = this.composerOwnerKey(), visibility = this.revisionVisibilityRevision;
+    const current = (): boolean => this.sendCurrent() && this.model === model && this.composerOwnerKey() === key && this.revisionVisibilityRevision === visibility;
+    this.takingOver = true;
+    try {
+      const plan = await model.prepareClaudeTakeover(current);
+      if (!plan || !current()) return;
+      if (!plan.can_resume) {
+        this.takingOver = false;
+        this.offerClaudeForkFallbackDialog(claudeTakeoverReasonMessageKey(plan.reason), current);
+        return;
+      }
+      const confirmed = await new Promise<boolean>((resolve) => {
+        if (!current()) { resolve(false); return; }
+        this.getUIContext().showAlertDialog({
+          title: tr('claude_takeover_title'),
+          message: tr(plan.running ? 'claude_takeover_running_confirm' : 'claude_takeover_stopped_confirm'),
+          primaryButton: { value: tr('cancel'), action: () => resolve(false) },
+          secondaryButton: { value: tr('claude_takeover_confirm'), action: () => resolve(current()) },
+          cancel: () => resolve(false)
+        });
+      });
+      if (!confirmed || !current()) return;
+      const resumed = await model.commitClaudeTakeover(plan.token, true, current);
+      if (resumed && current()) {
+        Haptics.success();
+        toastCenter.success(tr('claude_takeover_done'));
+        this.onOpenResource(resumed);
+      }
+    } catch (error) {
+      if (!current()) return;
+      if (error instanceof Error && error.message === 'pending_action' || (error instanceof HttpFailure && error.resultUnknown)) {
+        model.reportError(error as Error);
+        return;
+      }
+      const status = error instanceof HttpFailure ? error.status : 0;
+      const code = error instanceof HttpFailure ? error.code : '';
+      const info = classifyClaudeTakeoverError(status, code);
+      if (info.offerForkFallback && model.claudeTakeoverCanForkFallback()) {
+        this.takingOver = false;
+        this.offerClaudeForkFallbackDialog(info.messageKey, current);
+        return;
+      }
+      toastCenter.error(tr(info.messageKey));
+    } finally {
+      this.takingOver = false;
+    }
+  }
+  private async forkClaudeFallback(): Promise<void> {
+    if (!this.sendCurrent() || this.takingOver) return;
+    const model = this.model, key = this.composerOwnerKey(), visibility = this.revisionVisibilityRevision;
+    const current = (): boolean => this.sendCurrent() && this.model === model && this.composerOwnerKey() === key && this.revisionVisibilityRevision === visibility;
+    this.takingOver = true;
+    try {
+      const branched = await model.forkClaudeTakeoverFallback(current);
+      if (branched && current()) {
+        Haptics.success();
+        toastCenter.success(tr('claude_takeover_forked'));
+        this.onOpenResource(branched);
+      }
+    } catch (error) {
+      if (current()) model.reportError(error as Error);
+    } finally {
+      this.takingOver = false;
+    }
+  }
   private agentNotice(): string {
     return tr(this.model.agentInputNotice()).replace('{computer}', () => this.model.machineName(this.model.selected.machine));
   }
@@ -5086,6 +5206,73 @@ export struct Conversation {
     return tr('phone_chat_archived') + ' · ' + detail;
   }
 
+  @Builder itemsLoadErrorBanner() {
+    Column() {
+      Row({ space: Tokens.spaceS }) {
+        Column({ space: Tokens.spaceXxs }) {
+          Text(tr(this.model.itemsPageError))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.danger)
+            .width('100%')
+            .id('chat.items.error.headline')
+          if (this.model.itemsPageErrorDetail) {
+            Text(this.model.itemsPageErrorDetail)
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .width('100%')
+              .id('chat.items.error.detail')
+          }
+          if (this.model.itemsAutoRetryPending && !this.model.itemsRetrying) {
+            Text(tr('items_auto_retrying'))
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .width('100%')
+              .id('chat.items.error.auto_retrying')
+          }
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Button(tr(this.model.itemsRetrying ? 'items_retrying' : 'retry'), { type: ButtonType.Capsule })
+          .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Colors.danger)
+          .backgroundColor(Colors.surface)
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .enabled(!this.model.itemsRetrying && this.model.connected)
+          .onClick(() => {
+            Haptics.tap();
+            void this.model.retryTranscriptLoad();
+          })
+          .id('chat.items.error.retry')
+      }
+      .width('100%')
+      .padding(Tokens.inset)
+      .backgroundColor(Colors.dangerWash)
+      .borderRadius(Tokens.radiusCard)
+      .border({
+        width: PhoneStyle.surfaceEdgeWidth(0.5),
+        color: Colors.hairlineGlass,
+        radius: Tokens.radiusCard
+      })
+      .alignItems(VerticalAlign.Center)
+      .id('chat.items.error.banner')
+    }
+    .width('100%')
+    .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+  }
+
   @Builder readingContent() {
     Column() {
       this.branchHistoryBanner()
@@ -5190,7 +5377,10 @@ export struct Conversation {
         .minFontScale(Tokens.typeMinScale('secondary'))
         .maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('app.color.persona_danger')).padding(Tokens.inset).width('100%')
-      if (this.model.error) {
+      if (this.model.itemsPageError) {
+        this.itemsLoadErrorBanner()
+      }
+      if (this.model.error && this.model.error !== this.model.itemsPageError) {
         Row() {
           Text(tr(this.model.error))
             .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
@@ -6650,6 +6840,38 @@ export struct Conversation {
             Button(tr('agent_continue_session')).attributeModifier(ButtonStyles.quiet).enabled(!this.takingOver)
               .onClick(() => { void this.takeOver(true); }).id('chat.continue')
           }.width('100%').justifyContent(FlexAlign.Center)
+          if (this.model.claudeTakeoverOffered()) Column({ space: Tokens.spaceXs }) {
+            Row({ space: Tokens.gap }) {
+              if (this.model.claudeTakeoverCanResume()) {
+                Button(tr('claude_takeover_action'))
+                  .attributeModifier(ButtonStyles.secondary)
+                  .constraintSize({ minHeight: Tokens.controlBar })
+                  .enabled(!this.takingOver)
+                  .onClick(() => { void this.takeOverClaude(); })
+                  .id('chat.claude_takeover')
+              }
+              if (this.model.claudeTakeoverCanForkFallback()) {
+                Button(tr('claude_takeover_fork_action'))
+                  .attributeModifier(this.model.claudeTakeoverCanResume() ? ButtonStyles.quiet : ButtonStyles.secondary)
+                  .constraintSize({ minHeight: Tokens.controlBar })
+                  .enabled(!this.takingOver)
+                  .onClick(() => { void this.forkClaudeFallback(); })
+                  .id('chat.claude_takeover.fork')
+              }
+            }
+            .width('100%')
+            .justifyContent(FlexAlign.Center)
+            if (!this.model.claudeTakeoverCanResume() && this.model.claudeTakeoverCapability()) {
+              Text(tr(claudeTakeoverReasonMessageKey(this.model.claudeTakeoverCapability()!.reason)))
+                .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .textAlign(TextAlign.Center)
+                .padding({ left: Tokens.page, right: Tokens.page })
+                .id('chat.claude_takeover.reason')
+            }
+          }.width('100%')
           if (this.model.canAttach()) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('attach_live')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('attach_live', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('attach_live')).bindTips(tr('attach_live')).onClick(() => this.model.attach(() => this.sendCurrent()))
           Text(this.model.agentInputNotice() ? this.agentNotice() : tr('read_only'))
             .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))

@@ -1,79 +1,40 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
-	"strings"
+	"context"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords/ownerwordstest"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// ownerInputEvents are the owner's messages to Agents a service without a database kept, oldest first.
-func ownerInputEvents(s *Service) []db.WorkEvent {
-	var out []db.WorkEvent
-	for _, e := range testEvents(s) {
-		if e.Kind == ownerAgentInputEvent {
-			out = append(out, e)
-		}
+// The owner's words reach their queue from both hooks (rules: ownerwords/source), a conversation's leaving with it.
+func TestTheOwnersWordsReachTheirQueue(t *testing.T) {
+	now, ctx, f := time.Now().UTC().Truncate(time.Second), context.Background(), newFakeHub().withMachine()
+	f.settings = &Settings{MachineID: "server", Main: "main"}
+	f.setSessions("server", proto.Session{SessionID: "main", Title: "Main", Assistant: true, Rev: 1, UpdatedAt: now})
+	st := struct {
+		*memStore
+		*ownerwordstest.Store
+	}{&memStore{}, &ownerwordstest.Store{}}
+	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+	s.search.fetch, s.search.store = (&chatFeed{items: map[string][]proto.Item{"main": {msg(1, "user", "Book the dentist.", func(it *proto.Item) { it.TS = now })}}, history: map[string]string{}}).fetch, newMemSearch()
+	s.searchSweep(ctx) // before the fleet below, which would hide the fake hub's main conversation
+	s.devs = newFleetDevs()
+	s.devs.(*fleetDevs).add("mbp", "MacBook").sessions = []proto.Session{{MachineID: "mbp", SessionID: "a-1", Title: "Fix the login", Cwd: "/w", SlotName: "fix-login", SpaceKind: "herdr", TabID: "t1"}}
+	s.noteOwnerAgentInput(SessionRef{MachineID: "mbp", SessionID: "a-1"}, " Make the button obvious. ", assistantwire.OwnerInputApp, "c-9", now)
+	if s.waitWorkEvents(); len(testEvents(s)) != 1 || testEvents(s)[0].Kind != source.OwnerInputEvent || testEvents(s)[0].SessionID != "a-1" || !testEvents(s)[0].At.Equal(now) ||
+		source.OwnerInputText(testEvents(s)[0].Detail) != "Make the button obvious." || ownerwords.OwnerInputClientMsgID(testEvents(s)[0].Detail) != "c-9" || len(st.Rows()) != 2 ||
+		st.Rows()[0].ItemID != "i1#0" || st.Rows()[0].Text != "Book the dentist." || st.Rows()[1].ItemID != "c-9" || st.Rows()[1].TabTitle != "fix-login" || st.Rows()[1].Directory != "/w" || st.Rows()[1].ConversationTitle != "Fix the login" {
+		t.Fatalf("the record holds %+v and the queue %+v, want the conversation's line and the app send", testEvents(s), st.Rows())
 	}
-	return out
-}
-
-// Only a send from the owner's own app is recorded as the owner's words to an Agent (#22076): the Agent-message route
-// proves nothing about who wrote what it delivers (#22055), and a command or someone else's provenance is not the
-// owner's words, as the chat search index reads them for Persona's own conversations (#22046).
-func TestOnlyTheOwnersAppSendsAreRecordedAsTheirWordsToAnAgent(t *testing.T) {
-	ref := SessionRef{MachineID: "mbp", SessionID: "a-app"}
-	at := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
-	notice := prompts.MessageSourceText("The task is done.", &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"})
-	relay := prompts.RenderRelay(prompts.Relay{FromID: "c1", FromTitle: "Research", Tool: "conversation_send", Hop: 1, MaxHops: 4, Text: "Read the result."})
-	followup := "⏰ Check（你之前安排的跟进）\n\nRead the result." // i18n-ignore: exact legacy generated template
-
-	for name, c := range map[string]struct{ text, source string }{
-		"the Agent-message route": {"Park the check.", assistantwire.InputAgentMessage},
-		"an older hub's terminal": {"Park the check.", assistantwire.OwnerInputTerminal},
-		"no source at all":        {"Park the check.", ""},
-		"a slash command":         {"/compact", assistantwire.OwnerInputApp},
-		"blank":                   {"   ", assistantwire.OwnerInputApp},
-		"a notice":                {notice, assistantwire.OwnerInputApp},
-		"another conversation":    {relay, assistantwire.OwnerInputApp},
-		"a scheduled follow-up":   {followup, assistantwire.OwnerInputApp},
-	} {
-		s := &Service{}
-		s.noteOwnerAgentInput(ref, c.text, c.source, at)
-		if got := ownerInputEvents(s); len(got) != 0 {
-			t.Errorf("%s was recorded as the owner's words: %+v", name, got)
-		}
-	}
-
-	// A message the owner pasted that quotes one of those templates is still theirs: ProtectUserMessage marks it.
-	s := &Service{}
-	s.noteOwnerAgentInput(ref, "Make the sign-in button obvious.", assistantwire.OwnerInputApp, at)
-	s.noteOwnerAgentInput(ref, prompts.ProtectUserMessage(notice), assistantwire.OwnerInputApp, at.Add(time.Minute))
-	got := ownerInputEvents(s)
-	if len(got) != 2 {
-		t.Fatalf("the owner's own sends recorded %+v", got)
-	}
-	if got[0].MachineID != "mbp" || got[0].SessionID != "a-app" || !got[0].At.Equal(at) {
-		t.Fatalf("the hub's own time and target were not kept: %+v", got[0])
-	}
-	if ownerAgentInputText(got[0].Detail) != "Make the sign-in button obvious." {
-		t.Fatalf("words %q", ownerAgentInputText(got[0].Detail))
-	}
-
-	// Nothing is recorded without a target, and a long message is clipped the way OwnerWords clips.
-	s = &Service{}
-	s.noteOwnerAgentInput(SessionRef{SessionID: "a-app"}, "No machine.", assistantwire.OwnerInputApp, at)
-	s.noteOwnerAgentInput(SessionRef{MachineID: "mbp"}, "No session.", assistantwire.OwnerInputApp, at)
-	s.noteOwnerAgentInput(ref, strings.Repeat("x", weeklyReviewWordsMax+100), assistantwire.OwnerInputApp, at)
-	got = ownerInputEvents(s)
-	if len(got) != 1 {
-		t.Fatalf("a message without a target was recorded: %+v", got)
-	}
-	if n := len([]rune(ownerAgentInputText(got[0].Detail))); n > weeklyReviewWordsMax+1 {
-		t.Fatalf("a long message kept %d characters", n)
+	if err := s.finishDeletedConversation(ctx, "server", "main"); err != nil || len(st.Rows()) != 1 || st.Rows()[0].ItemID != "c-9" {
+		t.Fatalf("after the conversation was deleted the queue holds %+v (%v)", st.Rows(), err)
 	}
 }

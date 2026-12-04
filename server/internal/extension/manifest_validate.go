@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -38,6 +39,9 @@ func (m *Manifest) Validate() error {
 	}
 	if err := checkTags(m.Tags); err != nil {
 		bad("tags: %v", err)
+	}
+	if err := m.Clients.check(wire.Platforms); err != nil {
+		bad("clients: %v", err)
 	}
 	if m.Engines.Persona != "" {
 		if _, err := ParseRange(m.Engines.Persona); err != nil {
@@ -75,6 +79,7 @@ func (m *Manifest) Validate() error {
 	}
 	errs = append(errs, m.validateModel()...)
 	errs = append(errs, m.validateTools()...)
+	errs = append(errs, m.checkMCPTools()...)
 	if u := m.Upgrade; u != nil {
 		if u.Backup != "" && u.Backup != BackupAuto && u.Backup != BackupRequired {
 			bad("upgrade.backup %q: auto or required", u.Backup)
@@ -96,6 +101,11 @@ func (m *Manifest) Validate() error {
 		if len(items) == 0 {
 			bad("contributes.%s: empty", name)
 		}
+		// The schema caps the schedules array at ScheduleItemsMost; the per-item validator checks each job but not
+		// the list length, so enforce the same admission limit here (a nine-job manifest must not parse/preview).
+		if name == "schedules" && len(items) > ScheduleItemsMost {
+			bad("contributes.%s: at most %d jobs", name, ScheduleItemsMost)
+		}
 		seen := map[string]bool{}
 		for _, raw := range items {
 			id, err := p.Item(raw)
@@ -108,7 +118,7 @@ func (m *Manifest) Validate() error {
 			}
 			seen[id] = true
 		}
-		if p.NeedsRPC && !m.Runtime.SpeaksRPC() {
+		if p.NeedsRPC && !m.Runtime.SpeaksRPC() && (name != "ui" || !m.hasOnlyStaticUI()) {
 			bad("contributes.%s needs a runtime that speaks the protocol", name)
 		}
 		if p.NeedsHTTP && (m.Runtime == nil || !m.Runtime.HTTP) {
@@ -199,6 +209,9 @@ func (m *Manifest) Validate() error {
 		}
 		if name == "ui" {
 			uis := m.UIs()
+			if err := m.checkUIClients(uis); err != nil {
+				bad("contributes.ui: %v", err)
+			}
 			for i, u := range uis {
 				if u.Placement == "launcher_section" && !m.Permissions.LauncherKeys {
 					bad("contributes.ui: %s sits on launchers' pages and reaches their gateways: permissions.launcher_keys", u.ID)
