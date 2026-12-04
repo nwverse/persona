@@ -16,7 +16,7 @@ one only while its name is in the tree. Rows only come off:
 `pending` reads each open PR's head, fetched from origin by its commit (objects only), as name_freezes.py does, and a
 draft whose head commit is more than --idle-days old is left out. A PR's files are the root .go files git finds added
 between its merge base with --base and its head, or renamed or copied there from outside the root, that --base lacks.
-Its fields are the Service fields (Service's own and the unexported fields of the root structs it holds, "<field>.<sub>")
+Its fields are the fields declared in type Service
 its head has that neither its merge base nor --base has. The archguard test reads them (-assistant-root-names) from the
 root files the PR changed, at its head and at its merge base, with the types they lack read from this checkout, so
 they are the names the ratchet counts. --write is for the day the ratchet lands (--base lacks the pending file) and

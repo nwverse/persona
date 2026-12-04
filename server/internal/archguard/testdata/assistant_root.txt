@@ -4,7 +4,7 @@
 # python3 scripts/test/assistant_root_pending.py fold --write moves a landed allowance into them. Nothing raises them.
 src_files        1057
 test_files       1943
-service_fields   1844    # Service's own fields and the unexported ones of the root structs it holds (kb.sent)
+service_fields   308     # the fields declared in type Service
 service_methods  7182    # every build variant's methods with receiver Service or *Service; printed only
 src_lines        412770  # printed only; hard once the platform base and knowledge land (#22547)
 test_lines       656102  # printed only; hard once the platform base and knowledge land (#22547)
