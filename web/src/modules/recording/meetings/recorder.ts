@@ -24,6 +24,7 @@ import { BASE } from "../../../lib/base";
 import { setDesktopRecording } from "../../../lib/desktop-live";
 import { holdReload } from "../../../lib/new-version";
 import { browserKeptSound, finalRefusal, finishKept, RATE, sendKept, uploadBody, type FinishOutcome, type KeptMeeting, type KeptSound } from "./kept-sound";
+import { meetingLockName } from "./meeting-parts";
 import { openMeetingAudio, type MeetingAudio, type MeetingSource } from "./recorder-audio";
 import {
   DeviceMeetingController,
@@ -131,7 +132,6 @@ const browserDeps: RecorderDeps = {
   locks: typeof navigator !== "undefined" && navigator.locks ? navigator.locks : null,
 };
 
-const lockName = (id: string) => `persona-meeting-${id}`;
 
 function socketURL(id: string): string {
   const token = getToken();
@@ -549,7 +549,7 @@ export function bookmark(): void {
 /** Holds the meeting's lock while this tab records it: another tab's finishKeptMeetings leaves it alone. */
 function hold(id: string) {
   unlock = () => {};
-  deps.locks?.request(lockName(id), () => new Promise<void>((release) => (unlock = release))).catch(() => {});
+  deps.locks?.request(meetingLockName(id), () => new Promise<void>((release) => (unlock = release))).catch(() => {});
 }
 
 /** Ends the meeting: the socket's end, the complete upload, and the hub writes the minutes. */
@@ -652,7 +652,7 @@ export function dismissFinishing(id: string): void {
  *  was written lately. */
 async function unlessRecording(m: KeptMeeting, work: () => Promise<void>): Promise<void> {
   if (deps.locks) {
-    await deps.locks.request(lockName(m.id), { ifAvailable: true }, async (lock) => {
+    await deps.locks.request(meetingLockName(m.id), { ifAvailable: true }, async (lock) => {
       if (lock) await work();
     });
     return;

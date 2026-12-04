@@ -13,8 +13,7 @@ import { t } from "../../../i18n";
 import { api } from "../../../lib/api";
 import { navigate } from "../../../lib/router";
 import { Button, Dialog, Spinner, toast, useNow } from "../../../ui/atoms";
-import { liveClock } from "./meeting-parts";
-import { meetingLockName } from "./recorder";
+import { liveClock, meetingLockName } from "./meeting-parts";
 
 /** One meeting some device records now, as the hub lists it. */
 export interface RecordingNow {

@@ -2693,7 +2693,9 @@ session, who answers, whether it can send, the transcript and the cards on read,
 `shell.live` is drawn with its `place`: `sidebar` at the sidebar's foot (the wide column and the narrow drawer), `rail`
 on the folded rail, and `top`, a strip over a narrow screen's page. A shell slot never loads a module: only code a page
 already loaded draws (`shellSlotFillers`), so a shell with nothing live draws nothing and fetches nothing; a part that
-throws is left out. The voice module's live strip is the one filler ("Voice chat", Lifecycle).
+throws is left out. A module switched off while its code is in still draws its live part (#22594): what it started (a
+meeting recording, a call) keeps going and must stay in reach until it ends, and the part draws nothing once nothing is
+live. The voice module's live strip and the meeting recording's panel ("Meetings") fill it.
 
 **Call kinds** (#19127, `takeAnsweredCall` in `web/src/core/module-host.ts`): a call answered here (the incoming call card,
 "Incoming calls") goes to the enabled module whose `callKinds` names its `kind`, which loads its code then (nothing of it
@@ -3802,7 +3804,17 @@ the work; the page says so, and the first meeting on a computer asks once, `pers
   transcription problem shows as an orange chip. Closing the tab asks first (what follows: Kept sound below). The level stays out of the recording's state (`meterLevel`, read by the wave every frame): the page and the
   shell's panel are told once per whole 100 ms frame, not for every block the browser hands on.
 - **Away from the page** the shell's live panel shows it (`meetings/LiveRecording.tsx`, `shell.live`): its name, the
-  clock, Pause and **Back to Meeting**; a strip over a narrow screen's page, a button on the folded rail.
+  clock, Pause and **Back to Meeting**; a strip over a narrow screen's page, a button on the folded rail. When the
+  recording module turns off under the meeting (the hub's or the selected assistant's module list, or the browser's
+  switch; #22594), the panel stays and offers **End** (asked first) instead, since the page is gone: before, the meeting
+  went on with no way to stop it.
+- **Ended elsewhere** (#22594): the owner can end it from another tab or device through the hub (`POST
+  /api/v1/recordings/{id}/stop`, #22551). The socket's `stop`, its fatal `recording_stopped` (the hub ended it) and an
+  upload's `"stop": true` end it here as **End** does (sound the hub takes no more past the end is dropped, not kept), and
+  the ended card says it was ended from another device or tab.
+- **New builds wait** (#22594): while it records, a new web build or a language picked in another tab does not reload
+  the page by itself (`holdReload`, "New versions"), since the reload would end the meeting behind the owner's back; the
+  toast says the new version loads once the recording ends.
 - **After End**: Saved, then Writing the minutes, with **Open Meeting** (its knowledge page, where the minutes appear)
   and **Start Another**. **All Meetings** lists the knowledge base's meeting recordings; a computer's says Computer as its
   device.
@@ -3850,6 +3862,10 @@ the work; the page says so, and the first meeting on a computer asks once, `pers
   knowledge page). **Start Meeting** asks first while one records ("Already recording on iPhone", **Start Anyway**), so
   a meeting is not recorded twice by mistake. An older hub answers without `now`: nothing shows. Only on this page;
   showing it on every page needs a hub event (a core change) and waits for the owner. Mock: `MOCK_RECORDING_NOW=<title>`.
+  Each has **End** too (#22594), asked as the page's own End: `POST /api/v1/recordings/{id}/stop` (#22551) tells its
+  recorder, or ends it on the hub when the recorder is away. The row says Ending at once and goes when the hub answers
+  `ended` or stops listing it; a refusal says so in a toast. A meeting another tab of this browser records (it holds the
+  meeting's lock, `meetingLockName`) says **This computer is recording**: that tab may have lost it or be out of sight.
 - Not yet: continuing the same meeting after a closed tab, Persona attending a web meeting (its role, asking the room),
   and a meeting recorded elsewhere shown on every page.
 
@@ -4041,7 +4057,7 @@ The defaults add nothing to the page (no attribute, no stylesheet), so the defau
 
 An open page picks up a new web build by itself (#4331, `lib/new-version.ts`, tests in `lib/new-version.test.ts`). It asks the hub for its shell (`GET /`, `no-store`) when the socket says hello (a hub that restarted or was redeployed), when the page comes back to the front or the network returns, and every 5 minutes, at most once per 20 seconds; it compares the entry script the shell loads (`<script type="module" src="./assets/main-<hash>.js">`) with the one this page runs. The file name carries the build's content hash, so a new build always names another one, and a web-only deploy (`deploy.sh web`, which leaves the hub's `server_version` and `/api/v1/health` unchanged) is noticed too. A sign-in page in front of the hub or a failed fetch is no answer, and the next check asks again; the dev server never checks.
 
-When the build changed, the page reloads by itself if nothing would be lost: no text field holds a draft, no dialog, sheet or menu is open, and the page is in the background or has had no key, pointer or wheel for 60 seconds (`mayReload` / `pageCalm`; a language picked in another tab waits for the same, "Internationalization" above). Otherwise a toast that stays until it is closed says **A new version is available** with **Reload** (zh-Hans 有新版本 / 点此刷新), and the page keeps looking every 15 seconds and reloads at the next quiet moment. Before the reload it asks the service worker to update (at most 3 seconds), so the worker and its cached shell are new too. Composer drafts are kept in `localStorage` (`lib/drafts.ts`), so even the button's reload keeps them.
+When the build changed, the page reloads by itself if nothing would be lost: no text field holds a draft, no dialog, sheet or menu is open, and the page is in the background or has had no key, pointer or wheel for 60 seconds (`mayReload` / `pageCalm`; a language picked in another tab waits for the same, "Internationalization" above). Otherwise a toast that stays until it is closed says **A new version is available** with **Reload** (zh-Hans 有新版本 / 点此刷新), and the page keeps looking every 15 seconds and reloads at the next quiet moment. Something live that a reload would end holds it (`holdReload`, #22594): a meeting recorded in the page looks idle to these checks (nobody types, the tab is often hidden), so while it records the page never reloads by itself, the toast says why in the holder's words ("A new version is ready. It loads once the recording ends."), and the reload comes once the last hold goes and the page is quiet. Before the reload it asks the service worker to update (at most 3 seconds), so the worker and its cached shell are new too. Composer drafts are kept in `localStorage` (`lib/drafts.ts`), so even the button's reload keeps them.
 
 ## Project source in Settings (#6570)
 

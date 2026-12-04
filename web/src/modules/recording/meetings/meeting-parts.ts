@@ -4,6 +4,10 @@ import { t } from "../../../i18n";
 import type { MeetingSource } from "./recorder-audio";
 
 /** 03:12, then 1:03:12 past an hour. */
+/** The browser lock the tab recording meeting `id` holds while it records (recorder.ts): another tab finishing kept
+ *  meetings leaves it alone, and the Meetings page knows it records on this computer (Elsewhere.tsx). */
+export const meetingLockName = (id: string) => `persona-meeting-${id}`;
+
 export function liveClock(ms: number): string {
   const all = Math.max(0, Math.floor(ms / 1000));
   const h = Math.floor(all / 3600);
