@@ -507,6 +507,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	// Runtimes (runtimes.go): listed as they say, appended straight into the list and dropped there when already seen.
 	from := len(out)
 	out = n.runtimes.appendSessions(out)
+	out = out[:from+len(n.boundQuietAgyAssistants(out[from:], now))] // filtered in place (agyassistants_bound.go)
 	if pass != nil {
 		pass.runtimes = n.runtimes.codexThreads() // conversations that are Codex threads here: listed once (runtimecodex.go)
 	}
@@ -988,6 +989,7 @@ func (n *Node) pollAgents(ctx context.Context) {
 		if revs := n.publishGen(list, gen); len(revs) > 0 {
 			n.kickPorts() // a tool call ran: it may have started (or stopped) a server (ports.go)
 		}
+		n.feedOwnerLines(list) // the lines the Agents' transcripts gained, for the manager alone (ownerlines.go)
 	}
 }
 
