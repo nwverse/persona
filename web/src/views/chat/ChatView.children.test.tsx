@@ -5,6 +5,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { t } from "../../i18n";
 import type { Interaction, Item, Session } from "../../lib/types";
 import { loadPages } from "../../lib/lazy-page";
 
@@ -164,10 +165,10 @@ describe("the children's requests on the parent's page", () => {
     act(() => root.render(<ChatView mid="m" sid="p" onToggleSidebar={() => {}} />));
     await flush();
     const ids = () => [...host.querySelectorAll("[data-card]")].map((c) => c.getAttribute("data-card"));
-    // the slot shows the first waiting card; its "1 / 3" chip opens the rest (oldest first)
+    // The first waiting card's queue position opens the rest in age order.
     expect(ids()).toEqual(["ix_own"]);
     const chip = host.querySelector<HTMLButtonElement>("[data-chat-cards-position]")!;
-    expect(chip.textContent).toBe("1 / 3");
+    expect(chip.textContent).toBe(t("chat-interactions.queue_position", { position: 1, total: 3 }));
     act(() => chip.click());
     expect(ids()).toEqual(["ix_own", "ix_kid", "ix_kid2"]);
     const from = (id: string) => host.querySelector(`[data-card="${id}"] [data-permission-from]`)?.textContent;

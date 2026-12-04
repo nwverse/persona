@@ -452,10 +452,14 @@ describe("tap areas", () => {
   });
 
   it("covers a card's hand back, a question's options and its arrows", () => {
-    const html = cards({ narrow: false, interactions: [three[1]] });
+    const question = three[1];
+    const html = cards({ narrow: false, interactions: [
+      { ...question, questions: [...question.questions!, { question: "Which version?", options: [{ label: "Current" }] }] },
+    ] });
     expect(hit(html, "交给电脑处理")).toBe(true);
     expect(html).toMatch(/<button[^>]*aria-pressed="false"[^>]*class="touch-hit /);
-    expect(hit(html, "下一题") || hit(html, "发送回答")).toBe(true);
+    expect(hit(html, t("chat-interactions.previous_question"))).toBe(true);
+    expect(hit(html, t("chat-interactions.next_question"))).toBe(true);
   });
 
   it("covers an attachment's remove button", () => {
