@@ -143,6 +143,10 @@ func TestInboxReplyFailuresAreCoded(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			bin, runs := fakeLarkCLI(t, c.body)
 			if c.missingBin {
+				// A stale configured path falls back to PATH and the login shell.
+				// Keep this missing-installation case away from any installed CLI.
+				t.Setenv("PATH", t.TempDir())
+				t.Setenv("SHELL", "/bin/false")
 				bin = filepath.Join(t.TempDir(), "missing", "lark-cli")
 			}
 			h, logs := sendTestManager(t, bin, 5*time.Second)
