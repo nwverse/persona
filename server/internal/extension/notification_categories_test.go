@@ -177,6 +177,32 @@ func TestNotificationCategoriesScopeRequired(t *testing.T) {
 		t.Fatalf("hub_api manifest: %d categories, want 1", got)
 	}
 
+	// hub_api combined with named scopes does not issue the full token: token issuance grants only permissions.hub,
+	// so the raw HubAPI flag must not admit categories without an explicit notify scope (GPT verifier round 2).
+	mixedUnrelated := `{"manifest_version": 1, "id": "cat-mixed-other", "name": "Cat Mixed Other", "version": "1.0.0",
+		"permissions": {"hub_api": true, "hub": ["inbox.read"]},
+		"contributes": {"notification_categories": [` + cat + `]}}`
+	if _, err := Parse([]byte(mixedUnrelated)); err == nil {
+		t.Fatal("hub_api plus an unrelated named scope must not admit notification categories without notify")
+	} else if !strings.Contains(err.Error(), want) {
+		t.Fatalf("mixed hub_api + inbox.read refusal %q does not contain the exact scope message %q", err.Error(), want)
+	}
+	// The admission fix keys off the effective grant: hub_api with named scopes is not FullHub, so token issuance
+	// grants only the named scopes (perm.go FullHub).
+	mixedGrant := Permissions{HubAPI: true, Hub: []string{ScopeInboxRead}}
+	if mixedGrant.FullHub() {
+		t.Fatal("hub_api with named scopes must not be the effective full-hub grant")
+	}
+	if slices.Contains(mixedGrant.Hub, ScopeNotify) {
+		t.Fatal("the unrelated named scope fixture must not include notify")
+	}
+
+	// The same mixed shape is accepted when the named scopes include notify: the explicit scope is the real grant.
+	mixedNotify := categoriesManifest(t, "1.0.0", `"hub_api": true, "hub": ["notify"]`, cat)
+	if got := len(mixedNotify.NotificationCategories()); got != 1 {
+		t.Fatalf("hub_api plus hub [notify] manifest: %d categories, want 1", got)
+	}
+
 	// A different hub scope does not satisfy the requirement.
 	otherScope := `{"manifest_version": 1, "id": "cat-otherscope", "name": "Cat Other Scope", "version": "1.0.0",
 		"permissions": {"hub": ["inbox.read"]},

@@ -172,8 +172,11 @@ func (m *Manifest) Validate() error {
 			bad("contributes.routine_facts needs permissions.routine_facts")
 		}
 		// A category only labels alerts the notify scope already allows; a package that declares categories must hold
-		// that scope (or the legacy hub_api full token). Categories themselves are shown, not agreed to (perm.go).
-		if name == "notification_categories" && !m.Permissions.HubAPI &&
+		// that scope. The legacy full-hub token counts only when hub_api is combined with no named scopes
+		// (Permissions.FullHub): with named hub scopes the issued token is scoped to those alone, whatever hub_api says.
+		// An explicit hub: ["notify"] is accepted even alongside hub_api. Categories themselves are shown, not agreed
+		// to (perm.go).
+		if name == "notification_categories" && !m.Permissions.FullHub() &&
 			!slices.Contains(m.Permissions.Hub, ScopeNotify) {
 			bad("contributes.notification_categories needs the notify scope (permissions.hub: [notify])")
 		}
