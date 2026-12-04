@@ -245,6 +245,16 @@ func (s *Service) custodyPlaces(ctx context.Context, conversations map[string]bo
 	}
 }
 
+// spaceLeadAbove is the supervisor of conversation self's space when that is another conversation than self and main:
+// the rung above a space's conversation on its chain; "" otherwise.
+func (s *Service) spaceLeadAbove(ctx context.Context, self string) string {
+	space := s.conversationSpaces(ctx, []string{self})[self].space
+	if lead := s.spaceSupervisor(ctx, space); space != "" && lead != self && lead != s.settings(ctx).Main {
+		return lead
+	}
+	return ""
+}
+
 // spaceSupervisor is the conversation space's configuration names as its supervisor (spaceprofile), "" for none.
 func (s *Service) spaceSupervisor(ctx context.Context, space string) string {
 	e, ok := s.trackEntryOf(ctx, space)
