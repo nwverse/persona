@@ -190,6 +190,59 @@ class HubRestartTest {
         }
     }
 
+    @Test fun aBurstResumesAfterTheLastAcceptedBroadcast() = runBlocking {
+        Fixture().use { fixture ->
+            fixture.hello = { """{"type":"hello","hub_id":"test-hub","event_stream":"s1","event_seq":1,"resumed":false}""" }
+            val first = fixture.start()
+            fixture.reachable = false
+            for (seq in 2..1025) first.receive("""{"event_seq":$seq,"type":"todos"}""")
+            fixture.scheduler.runCurrent()
+            val accepted = requireNotNull(fixture.connection.resumePoint).second
+            assertTrue("accepted through $accepted", accepted in 2L..1024L)
+            fixture.reachable = true
+            fixture.hello = { """{"type":"hello","hub_id":"test-hub","event_stream":"s1","event_seq":1025,"resumed":true}""" }
+            fixture.pump(2_000)
+            val next = fixture.awaitSocket(2)
+            assertEquals(accepted.toString(), next.request.url.queryParameter("event_seq"))
+            next.receive("""{"event_seq":${accepted + 1},"type":"todos"}""")
+            fixture.pump(100)
+            assertEquals(accepted + 1, fixture.connection.resumePoint?.second)
+        }
+    }
+
+    @Test fun slowDeliveryKeepsAcceptedBroadcastsAndReplaysTheFirstRefusedOne() = runBlocking {
+        Fixture().use { fixture ->
+            fixture.hello = { """{"type":"hello","hub_id":"test-hub","event_stream":"s1","event_seq":1,"resumed":false}""" }
+            val first = fixture.start()
+            val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+            var received = 0
+            val collector = CoroutineScope(StandardTestDispatcher(fixture.scheduler)).launch {
+                fixture.connection.events.collect {
+                    if (it is persona.core.contracts.TodosEvent) { received++; release.await() }
+                }
+            }
+            try {
+                fixture.scheduler.runCurrent()
+                for (seq in 2..1025) {
+                    first.receive("""{"event_seq":$seq,"type":"todos"}""")
+                    fixture.scheduler.runCurrent()
+                }
+                val accepted = requireNotNull(fixture.connection.resumePoint).second
+                assertTrue("accepted through $accepted", accepted in 2L..1024L)
+                release.complete(Unit)
+                fixture.scheduler.runCurrent()
+                assertEquals(accepted - 1, received.toLong())
+                fixture.hello = { """{"type":"hello","hub_id":"test-hub","event_stream":"s1","event_seq":1025,"resumed":true}""" }
+                fixture.pump(2_000)
+                val next = fixture.awaitSocket(2)
+                assertEquals(accepted.toString(), next.request.url.queryParameter("event_seq"))
+                next.receive("""{"event_seq":${accepted + 1},"type":"todos"}""")
+                fixture.pump(100)
+                assertEquals(accepted, received.toLong())
+            } finally { collector.cancel() }
+        }
+    }
+
     @Test fun aSlowEventSubscriberDoesNotStopTheConnectionFromReconnecting() = runBlocking {
         Fixture().use { fixture ->
             val first = fixture.start()

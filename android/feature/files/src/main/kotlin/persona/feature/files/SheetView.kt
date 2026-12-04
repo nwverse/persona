@@ -56,7 +56,10 @@ internal sealed interface SheetLoad {
 internal fun readSheets(file: SessionFileContent, whole: java.io.File? = null): SheetLoad = try {
     val text = file.text
     when {
-        whole != null -> SheetLoad.Ready(Xlsx.read(whole.readBytes()))
+        whole != null -> whole.inputStream().use {
+            if (it.channel.size() > MaxDocumentBytes) throw SheetFailure(R.string.files_sheet_too_big)
+            SheetLoad.Ready(Xlsx.read(it))
+        }
         TableFiles.isDelimited(file.name) && text != null -> SheetLoad.Ready(listOf(Delimited.sheet(file.name, text)))
         TableFiles.isDelimited(file.name) && file.data != null ->
             SheetLoad.Ready(listOf(Delimited.sheet(file.name, String(Base64.getMimeDecoder().decode(file.data), Charsets.UTF_8))))

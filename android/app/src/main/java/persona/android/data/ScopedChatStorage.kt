@@ -19,10 +19,10 @@ import persona.feature.chat.ChatLocalStorage
 import persona.feature.chat.ChatStorageSnapshot
 import persona.feature.chat.scopedChatImageLoader
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import kotlinx.serialization.json.*
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -80,30 +80,54 @@ class ScopedChatStorage(application: Application, private val runtime: Connectio
 }
 
 /** Read from memory during first layout; serialize writes in the pairing's lifetime. */
-private class ScopedChatAnchors(private val data: ScopedHubData, initial: Map<String, ChatReadingPosition>) : ChatAnchorStore {
+internal class ScopedChatAnchors(
+    private val path: String,
+    private val scope: CoroutineScope,
+    initial: Map<String, ChatReadingPosition>,
+    private val persist: suspend (Map<String, ChatReadingPosition>) -> Unit,
+) : ChatAnchorStore {
     private val positions = ConcurrentHashMap(initial)
-    private val writes = Channel<Pair<String, ChatReadingPosition>>(Channel.UNLIMITED)
-    init {
-        data.coroutineScope.launch {
-            for ((conversation, position) in writes) {
-                data.readingPositions.edit { it[stringPreferencesKey(conversation)] = encode(position) }
+    private val pending = mutableMapOf<String, ChatReadingPosition>()
+    private var writing = false
+
+    override fun read(key: ChatReadingKey) = positions[key.conversation].takeIf { key.scope == path }
+    override fun write(key: ChatReadingKey, position: ChatReadingPosition) {
+        if (key.scope != path || !scope.isActive) return
+        synchronized(pending) {
+            positions[key.conversation] = position
+            pending[key.conversation] = position
+            if (writing) return
+            writing = true
+        }
+        scope.launch {
+            while (isActive) {
+                val batch = synchronized(pending) {
+                    if (pending.isEmpty()) { writing = false; return@launch }
+                    pending.toMap().also { pending.clear() }
+                }
+                try { persist(batch) } catch (_: IOException) {
+                    synchronized(pending) {
+                        val moreWrites = pending.isNotEmpty()
+                        for ((key, value) in batch) pending.putIfAbsent(key, value)
+                        if (!moreWrites) { writing = false; return@launch }
+                    }
+                }
             }
         }
     }
-    override fun read(key: ChatReadingKey) = positions[key.conversation].takeIf { key.scope == data.scope.path }
-    override fun write(key: ChatReadingKey, position: ChatReadingPosition) {
-        if (key.scope != data.scope.path || data.coroutineScope.coroutineContext[Job]?.isActive != true) return
-        positions[key.conversation] = position
-        writes.trySend(key.conversation to position)
-    }
     companion object {
         suspend fun open(data: ScopedHubData): ScopedChatAnchors {
-            val initial = data.readingPositions.data.first().asMap().mapNotNull { (key, value) ->
+            val saved = try { data.readingPositions.data.first().asMap() } catch (_: IOException) { emptyMap() }
+            val initial = saved.mapNotNull { (key, value) ->
                 (value as? String)?.let { raw ->
                     try { key.name to decode(raw) } catch (_: IllegalArgumentException) { null }
                 }
             }.toMap()
-            return ScopedChatAnchors(data, initial)
+            return ScopedChatAnchors(data.scope.path, data.coroutineScope, initial) { batch ->
+                data.readingPositions.edit { prefs ->
+                    for ((conversation, position) in batch) prefs[stringPreferencesKey(conversation)] = encode(position)
+                }
+            }
         }
         private fun encode(position: ChatReadingPosition) = buildJsonObject {
             position.rowId?.let { put("row", it) }

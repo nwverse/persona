@@ -144,8 +144,15 @@ class OkHttpHubConnection(
      * subscribers that are keeping up took it at once, before any refetch, and only the slow one gets it late.
      * (Cancelling an emit that waits on a slow subscriber is not an option: it breaks the flow, the collector fails.)
      */
-    private val outgoing = Channel<Pair<Long, ServerEvent>>(Channel.UNLIMITED).also { queue ->
-        scope.launch { for ((socket, event) in queue) if (socket >= startedOver.get()) _events.emit(event) }
+    private val deliveryBudget = BacklogBudget()
+    private data class Delivery(val socket: Long, val event: ServerEvent, val cost: Long)
+    private val outgoing = Channel<Delivery>(Channel.UNLIMITED).also { queue ->
+        scope.launch {
+            for ((socket, event, cost) in queue) {
+                try { if (socket >= startedOver.get()) _events.emit(event) }
+                finally { deliveryBudget.release(cost) }
+            }
+        }
     }
     private val _endpoints = MutableStateFlow(config.endpoints)
     /** The pairing's candidates until the hub sends its own list (hello, endpoints events); manual ones are separate. */
@@ -696,6 +703,8 @@ class OkHttpHubConnection(
 
     private suspend fun runSocket(selected: HubRoute, ready: () -> Unit): Unit = coroutineScope {
         val messages = Channel<Signal>(Channel.UNLIMITED)
+        val inputBudget = BacklogBudget()
+        val inputFull = AtomicBoolean()
         val activity = Channel<Unit>(Channel.CONFLATED)
         val lastReceived = AtomicLong(clockMillis())
         fun received() {
@@ -729,6 +738,12 @@ class OkHttpHubConnection(
                     messages.trySend(Signal.Open)
                 }
                 override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (inputFull.get()) return
+                    val cost = (text.length * 2L).coerceAtLeast(16 * 1024L)
+                    if (!inputBudget.reserve(cost)) {
+                        if (inputFull.compareAndSet(false, true)) messages.trySend(Signal.Failed(HubFailure(HubError.Transport)))
+                        return
+                    }
                     persona.core.contracts.DevProbe.frame {
                         val type = runCatching {
                             JsonCodec.parseToJsonElement(text).jsonObject["type"]?.jsonPrimitive?.contentOrNull ?: "unknown"
@@ -736,7 +751,7 @@ class OkHttpHubConnection(
                         frame(type, text.toByteArray(Charsets.UTF_8).size.toLong())
                     }
                     received()
-                    messages.trySend(Signal.Text(text))
+                    messages.trySend(Signal.Text(text, cost))
                 }
                 override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
                     persona.core.contracts.DevProbe.frame("binary", bytes.size.toLong())
@@ -944,6 +959,15 @@ class OkHttpHubConnection(
                 }
                 is Signal.Failed -> throw signal.error
                 is Signal.Text -> {
+                    inputBudget.release(signal.cost)
+                    val previousSeq = lastEventSeq.get()
+                    fun deliver(event: ServerEvent) {
+                        if (!deliveryBudget.reserve(signal.cost)) {
+                            lastEventSeq.set(previousSeq)
+                            throw HubFailure(HubError.Transport)
+                        }
+                        outgoing.trySend(Delivery(socketNumber, event, signal.cost)).getOrThrow()
+                    }
                     val raw = runCatching { JsonCodec.parseToJsonElement(signal.value) as? JsonObject }.getOrNull()
                     val type = (raw?.get("type") as? JsonPrimitive)?.contentOrNull
                     // Every broadcast carries its number (the hello's is where the stream stood, handled with it).
@@ -1029,7 +1053,7 @@ class OkHttpHubConnection(
                                 }
                                 continue
                             }
-                            outgoing.send(socketNumber to event)
+                            deliver(event)
                             _advertised.value = event.endpoints.mapTo(HashSet()) { endpointKey(it.url) }
                             if (_endpoints.value != event.endpoints) {
                                 _endpoints.value = event.endpoints
@@ -1051,7 +1075,7 @@ class OkHttpHubConnection(
                         is Pong -> pendingPing.get()?.takeIf { it.first == event.id }?.second?.complete(Unit)
                         else -> Unit
                     }
-                    outgoing.send(socketNumber to if (event is MessageSendStateEvent) event.copy(socketGeneration = socketNumber) else event)
+                    deliver(if (event is MessageSendStateEvent) event.copy(socketGeneration = socketNumber) else event)
                 }
             }
         } finally {
@@ -1390,6 +1414,17 @@ class OkHttpHubConnection(
         )
     }
 
+    private class BacklogBudget {
+        private val used = AtomicLong()
+        fun reserve(cost: Long): Boolean {
+            val before = used.getAndAdd(cost)
+            if (before == 0L || before + cost <= 8 * 1024 * 1024L) return true
+            release(cost)
+            return false
+        }
+        fun release(cost: Long) { used.addAndGet(-cost) }
+    }
+
     private sealed interface Signal {
         data object Open : Signal
         data object Foreground : Signal
@@ -1398,7 +1433,7 @@ class OkHttpHubConnection(
         data object Language : Signal
         data object Synced : Signal
         data class ProbeResult(val timely: Boolean) : Signal
-        data class Text(val value: String) : Signal
+        data class Text(val value: String, val cost: Long) : Signal
         data class Failed(val error: HubFailure) : Signal
     }
 }

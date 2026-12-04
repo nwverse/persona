@@ -42,7 +42,10 @@ class PersonaStore(context: Context, private val style: AppStyleStore, private v
     private val index = File(root, "index.json")
     private val thumbnails = File(root, ".thumbnails")
     private val lock = Mutex()
-    private val frameCache = LruCache<String, PersonaFrames>(6)
+    private val frameLock = Mutex()
+    private val frameCache = object : LruCache<String, PersonaFrames>(MAX_FRAME_BYTES) {
+        override fun sizeOf(key: String, value: PersonaFrames) = value.bitmaps.sumOf { it.allocationByteCount }
+    }
 
     private val _offered = MutableStateFlow(readIndex())
     /** The hub's packages that check out, as last listed. */
@@ -272,15 +275,19 @@ class PersonaStore(context: Context, private val style: AppStyleStore, private v
         val spec = p.manifest.dotState(state.wire) ?: return null
         val file = File(directory(p), spec.file)
         frameCache.get(file.path)?.let { return it }
-        return withContext(Dispatchers.Default) {
-            runCatching { decodeApng(file.readBytes(), spec.fps) }.getOrNull()
-        }?.also { frameCache.put(file.path, it) }
+        return frameLock.withLock {
+            frameCache.get(file.path) ?: withContext(Dispatchers.IO) {
+                runCatching { file.readImageBytes(MAX_DOT_FILE_BYTES)?.let { decodeApng(it, spec.fps) } }.getOrNull()
+            }?.also { frameCache.put(file.path, it) }
+        }
     }
 
     /** The face [pixels] wide (its dark one when [dark]), from the package, or its thumbnail while the package is not on the phone. */
     suspend fun avatar(p: PersonaInfo, pixels: Int, dark: Boolean = false): Bitmap? = withContext(Dispatchers.IO) {
         val file = if (onPhone(p)) p.manifest.avatarFile(pixels, dark)?.let { File(directory(p), it) } else thumbnail(p)
-        file?.takeIf { it.isFile }?.let { BitmapFactory.decodeFile(it.path) }
+        file?.takeIf { it.isFile }?.let { image ->
+            decodeSampledBitmap(pixels) { options -> BitmapFactory.decodeFile(image.path, options) }
+        }
     }
 
     private fun writeWhole(file: File, bytes: ByteArray) {

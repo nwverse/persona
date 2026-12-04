@@ -17,6 +17,17 @@ import java.util.zip.ZipOutputStream
 class SheetsTest {
     private val res get() = RuntimeEnvironment.getApplication().resources
 
+    @Test fun oversizedStreamedWorkbookUsesTheActualFileLength() {
+        val file = java.io.File.createTempFile("workbook", ".xlsx")
+        try {
+            java.io.RandomAccessFile(file, "rw").use { it.setLength((64L shl 20) + 1) }
+            val content = persona.core.contracts.api.SessionFileContent("book.xlsx", "book.xlsx", stream = true)
+            assertEquals(R.string.files_sheet_too_big, (readSheets(content, file) as SheetLoad.Failed).reason)
+        } finally {
+            file.delete()
+        }
+    }
+
     @Test fun delimitedFollowsRfc4180() {
         val rows = Delimited.parse("a,\"b,1\",\"say \"\"hi\"\"\"\r\n\"two\nlines\",,x\n\n3", ',')
         assertEquals(listOf(listOf("a", "b,1", "say \"hi\""), listOf("two\nlines", "", "x"), listOf("3")), rows)

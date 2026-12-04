@@ -79,8 +79,10 @@ internal fun encodePhotoJpeg(bitmap: Bitmap, limits: ImageLimits = ImageLimits.S
 
 /** Measures the scaled JPEG size of a picked photo URI for base64 body-budget checks; null if unreadable. Call off main thread. */
 fun measurePhotoBytes(context: Context, uri: Uri, limits: ImageLimits = ImageLimits.Standard): Long? = runCatching {
-    val bitmap = runCatching { decodePhoto(context, uri, limits.maxSide) }.getOrElse {
-        context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } ?: return null
+    val bitmap = try { decodePhoto(context, uri, limits.maxSide) } catch (_: Exception) {
+        decodeSampledBitmap(limits.maxSide) { options ->
+            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
+        } ?: return null
     }
     try {
         encodePhotoJpeg(bitmap, limits).size.toLong()
@@ -91,14 +93,14 @@ fun measurePhotoBytes(context: Context, uri: Uri, limits: ImageLimits = ImageLim
 
 /** Measures the scaled JPEG size of encoded image [bytes] through the same decode/encode path; null if unreadable. Call off main thread. */
 internal fun measurePhotoBytes(bytes: ByteArray, limits: ImageLimits = ImageLimits.Standard): Long? = runCatching {
-    val bitmap = runCatching {
+    val bitmap = try {
         ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(bytes))) { decoder, info, _ ->
             decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
             val scale = minOf(1.0, limits.maxSide.toDouble() / maxOf(info.size.width, info.size.height))
             decoder.setTargetSize(maxOf(1, (info.size.width * scale).roundToInt()), maxOf(1, (info.size.height * scale).roundToInt()))
         }
-    }.getOrElse {
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+    } catch (_: Exception) {
+        decodeSampledBitmap(limits.maxSide) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, it) } ?: return null
     }
     try {
         encodePhotoJpeg(bitmap, limits).size.toLong()

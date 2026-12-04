@@ -11,7 +11,6 @@ import persona.core.contracts.api.DeviceNotificationPreferences
 import persona.core.contracts.api.DoneNotification
 import persona.core.contracts.api.InteractionCenter
 import persona.core.contracts.api.SessionsRepository
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.filter
@@ -24,7 +23,7 @@ import java.time.Instant
  * streaming included, until it was done.
  */
 internal fun Flow<ServerEvent>.notificationEvents(): Flow<ServerEvent> =
-    filter { it is NotifyEvent || it is InteractionEvent || it is InteractionResolvedEvent }.buffer(Channel.UNLIMITED)
+    filter { it is NotifyEvent || it is InteractionEvent || it is InteractionResolvedEvent }.buffer(64)
 
 /** Live alerts require hub-approved notify events; [catchUp] is the bounded fallback when no live service can run. */
 internal class NotificationDelivery(

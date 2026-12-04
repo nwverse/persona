@@ -48,6 +48,17 @@ class ApngTest {
         assertNull(decodeApng("not a png".encodeToByteArray(), null))
     }
 
+    @Test fun rejectsFramesOutsideTheCanvasAndShortControlChunks() {
+        val outside = Frame(1, 1, 2, 0, 1, 10, DISPOSE_NONE, BLEND_SOURCE, red)
+        assertNull(decodeApng(apng(2, 2, null, outside), null))
+        assertNull(decodeApng(png(2, 2, listOf(chunk("fcTL", ByteArray(4)))), null))
+    }
+
+    @Test fun countsFullCanvasCopiesForPartialFrames() {
+        val dot = Frame(1, 1, 0, 0, 1, 10, DISPOSE_NONE, BLEND_SOURCE, red)
+        assertNull(decodeApng(apng(512, 512, null, *Array(20) { dot }), null))
+    }
+
     private class Frame(val w: Int, val h: Int, val x: Int, val y: Int, val num: Int, val den: Int, val dispose: Int, val blend: Int, val color: Int)
 
     private fun apng(width: Int, height: Int, fps: Double?, vararg frames: Frame): ByteArray {

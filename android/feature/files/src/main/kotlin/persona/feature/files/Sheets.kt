@@ -6,6 +6,7 @@ import org.xml.sax.InputSource
 import org.xml.sax.SAXException
 import org.xml.sax.helpers.DefaultHandler
 import java.io.ByteArrayInputStream
+import java.io.InputStream
 import java.io.ByteArrayOutputStream
 import java.time.LocalDateTime
 import java.util.Locale
@@ -172,8 +173,10 @@ internal object Xlsx {
 
     fun read(bytes: ByteArray): List<TableSheet> = read(bytes, WorkbookBudget())
 
-    internal fun read(bytes: ByteArray, budget: WorkbookBudget): List<TableSheet> {
-        val files = unzip(bytes)
+    internal fun read(bytes: ByteArray, budget: WorkbookBudget): List<TableSheet> = read(bytes.inputStream(), budget)
+
+    fun read(input: InputStream, budget: WorkbookBudget = WorkbookBudget()): List<TableSheet> {
+        val files = unzip(input, "xl/")
         val workbook = files["xl/workbook.xml"] ?: throw SheetFailure(R.string.files_sheet_no_workbook)
         val sheets = sheetRefs(workbook, budget)
         val targets = files["xl/_rels/workbook.xml.rels"]?.let { workbookRelationships(it, budget) }.orEmpty()
@@ -255,11 +258,13 @@ internal object Xlsx {
     }
 
     /** The parts of an Office archive a reader uses (the XML under [folder]), inflated; the comparing reads word/ and ppt/. */
-    internal fun unzip(bytes: ByteArray, folder: String = "xl/"): Map<String, ByteArray> {
+    internal fun unzip(bytes: ByteArray, folder: String = "xl/"): Map<String, ByteArray> = unzip(bytes.inputStream(), folder)
+
+    private fun unzip(input: InputStream, folder: String): Map<String, ByteArray> {
         val out = HashMap<String, ByteArray>()
         var total = 0L
         try {
-            ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
+            ZipInputStream(input).use { zip ->
                 val buffer = ByteArray(64 * 1024)
                 while (true) {
                     val entry = zip.nextEntry ?: break
