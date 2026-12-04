@@ -121,7 +121,7 @@ struct InboxHistoryList: View {
             .themedPage()
             .overlay { if shown.isEmpty { emptyState } }
             // A link's record: once it is listed, All shows it, the list scrolls to it and it is outlined.
-            .task(id: LandingKey(focus: focus, ids: store.entries.map(\.id))) {
+            .task(id: LandingKey(focus: focus, ids: focus == nil ? [] : store.entries.map(\.id))) {
                 guard let target = Self.focused(store.entries, focus), landed != target else { return }
                 filter = .all
                 landed = target
