@@ -330,7 +330,7 @@ export class MarkdownRenderQueue {
       const reason = err instanceof Error && err.message ? err.message : 'render_failed';
       const transient = reason === 'web_process_exited' || reason === 'host_disposed' ||
         reason === 'render_timeout' || reason === 'renderer_not_ready' ||
-        reason === 'superseded' || reason === 'js_eval_failed' || reason === 'snapshot_failed';
+        reason === 'superseded' || reason.startsWith('js_eval_failed') || reason.startsWith('snapshot_failed');
       if (transient) this.cache.abandonActive(next.key);
       else this.cache.failActive(next.key, reason);
       const list = this.waitersByKey.get(next.key) ?? [];

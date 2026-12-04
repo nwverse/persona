@@ -3889,18 +3889,22 @@ export struct Conversation {
         }.id('chat.work.' + entry.item.message!.id)
       } else if (entry.item.message!.work) {
         this.workBody(entry)
-        ForEach(this.workflowsForWork(entry.item.message!.work!), (run: WorkflowRun) => {
-          WorkflowCallCard({
-            run,
-            onOpenAgent: (sessionId: string): void => this.openSubagentSession(sessionId)
+        Repeat<WorkflowRun>(this.workflowsForWork(entry.item.message!.work!))
+          .each((wf: RepeatItem<WorkflowRun>) => {
+            WorkflowCallCard({
+              run: wf.item,
+              onOpenAgent: (sessionId: string): void => this.openSubagentSession(sessionId)
+            })
           })
-        }, (run: WorkflowRun) => workflowRunId(run))
-        ForEach(this.subagentsForWork(entry.item.message!.work!), (subagent: SubagentItem) => {
-          SubagentCard({
-            subagent,
-            onOpenAgent: (sessionId: string): void => this.openSubagentSession(sessionId)
+          .key((run: WorkflowRun) => workflowRunId(run))
+        Repeat<SubagentItem>(this.subagentsForWork(entry.item.message!.work!))
+          .each((sub: RepeatItem<SubagentItem>) => {
+            SubagentCard({
+              subagent: sub.item,
+              onOpenAgent: (sessionId: string): void => this.openSubagentSession(sessionId)
+            })
           })
-        }, (subagent: SubagentItem) => subagent.id + ':' + String(subagent.running) + ':' + String(subagent.steps ?? 0))
+          .key((subagent: SubagentItem) => subagent.id)
         if (this.botmuxMode === 'decode') {
           ForEach(extractBotmuxRepliesFromWork(entry.item.message!.work!), (reply: BotmuxSyntheticReply) => {
             BotmuxMessagesView({

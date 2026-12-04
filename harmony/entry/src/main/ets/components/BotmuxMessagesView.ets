@@ -157,15 +157,18 @@ export struct BotmuxMessagesView {
 
   private async loadRawIfClipped(): Promise<void> {
     if (!this.clipped || this.fullText || this.loadingFull) return;
+    const reqItemId = this.itemId;
     this.loadingFull = true;
     this.fullError = '';
     try {
       const loaded = await this.onReadOriginal();
+      if (this.itemId !== reqItemId) return;
       if (loaded) this.fullText = loaded;
     } catch (_) {
+      if (this.itemId !== reqItemId) return;
       this.fullError = tr('failed');
     } finally {
-      this.loadingFull = false;
+      if (this.itemId === reqItemId) this.loadingFull = false;
     }
   }
 

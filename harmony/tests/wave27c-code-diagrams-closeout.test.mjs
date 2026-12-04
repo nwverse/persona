@@ -552,20 +552,26 @@ test('8. Wave 27C review regressions: Closeout found=false, transient abandonAct
   const mdSrc = readEts('components/MarkdownText.ets');
   assert.doesNotMatch(mdSrc, /prefetchInlineMath[\s\S]{0,80}isHostAvailable/);
   assert.match(mdSrc, /inlineMathPoints\(\)/);
+  assert.match(mdSrc, /inlineMathTargetVp\(size\)/);
   assert.match(mdSrc, /\.responseRegion\(\{\s*x:\s*0,\s*y:\s*-9,\s*width:\s*'100%',\s*height:\s*Tokens\.controlBar\s*\}\)/);
   const diagramSrc = readEts('components/MarkdownDiagramView.ets');
   assert.match(diagramSrc, /exportCardDarkBg\s*:\s*Colors\.exportCardLightBg/);
 
-  // 4. ForEach keys & BotMux reuse + sentinel footer + @ guards
+  // 4. Repeat / ForEach keys & BotMux reuse + sentinel footer + @ guards
   const turnSrc = readEts('components/TurnReviewSheet.ets');
   assert.match(turnSrc, /file\.path === this\.selectedPath \? '1' : '0'/);
   const wfSrc = readEts('components/WorkflowSubagentCards.ets');
+  assert.match(wfSrc, /block\.current \? '1' : '0'/);
   assert.match(wfSrc, /this\.isPhaseShowingAll\(block\.id\)/);
-  assert.match(wfSrc, /\(run: WorkflowRun\) => workflowRunId\(run\)/);
+  assert.match(wfSrc, /Repeat<WorkflowRun>\(this\.runs\)/);
+  assert.match(wfSrc, /\.key\(\(run: WorkflowRun\) => workflowRunId\(run\)\)/);
   const botmuxSrc = readEts('components/BotmuxMessagesView.ets');
   assert.match(botmuxSrc, /aboutToReuse\(\)/);
+  assert.match(botmuxSrc, /const reqItemId = this\.itemId/);
   assert.match(botmuxSrc, /this\.itemId \+ ':tag:' \+ String\(idx\)/);
   const convSrc = readEts('components/Conversation.ets');
+  assert.match(convSrc, /Repeat<WorkflowRun>\(this\.workflowsForWork/);
+  assert.match(convSrc, /Repeat<SubagentItem>\(this\.subagentsForWork/);
   assert.match(convSrc, /candidate\.role === 'user' \|\| candidate\.event\?\.supervision_user === true\) break/);
   assert.match(convSrc, /text:\s*entry\.item\.message!\.role === 'assistant' \? this\.renderedMessageText\(entry\.item\.message!\) : entry\.item\.message!\.text/);
   assert.match(convSrc, /!hidesBotmuxSentinel\(entry\.item\.message!\.text/);

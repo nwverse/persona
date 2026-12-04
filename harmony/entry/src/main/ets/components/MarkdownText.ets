@@ -620,6 +620,12 @@ export struct MarkdownText {
     return Math.max(12, Math.round(this.proseSize * scale));
   }
 
+  private inlineMathTargetVp(size: number): number {
+    if (this.fixedType) return size;
+    const scale = Math.min(Tokens.interfaceScaleFor(size), Math.max(Tokens.typeMinScaleFor(size), this.environment.fontScale));
+    return size * scale;
+  }
+
   private prefetchInlineMath(blocks: MarkdownBlock[]): void {
     if (this.disposed || this.ownMessage || this.compact) return;
     const formulas: string[] = [];
@@ -1414,10 +1420,10 @@ export struct MarkdownText {
         .textBackgroundStyle({ color: node.kind === 'code' && !this.chatReply ? this.codeFill : Color.Transparent, radius: Tokens.fine })
         .decoration({ type: TextDecorationType.Underline, color: this.emphasize }).onClick(() => this.onLink(url))
     } else if (node.kind === 'math') {
-      if (this.inlineMathSlot(node.text, size)) {
-        ImageSpan(this.inlineMathSlot(node.text, size)!.pixelMap)
-          .width(String(this.inlineMathSlot(node.text, size)!.widthVp) + 'vp')
-          .height(String(this.inlineMathSlot(node.text, size)!.heightVp) + 'vp')
+      if (this.inlineMathSlot(node.text, this.inlineMathTargetVp(size))) {
+        ImageSpan(this.inlineMathSlot(node.text, this.inlineMathTargetVp(size))!.pixelMap)
+          .width(String(this.inlineMathSlot(node.text, this.inlineMathTargetVp(size))!.widthVp) + 'vp')
+          .height(String(this.inlineMathSlot(node.text, this.inlineMathTargetVp(size))!.heightVp) + 'vp')
           .verticalAlign(ImageSpanAlignment.CENTER)
           .colorFilter(this.mathTintFilter())
           .margin({ left: 2, right: 2 })

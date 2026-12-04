@@ -356,7 +356,7 @@ export struct WorkflowCallCard {
         Column({ space: Tokens.spaceXs }) {
           ForEach(workflowPhaseBlocks(this.run), (block: WorkflowPhaseBlock) => {
             this.phaseSection(block, this.isPhaseShowingAll(block.id), this.phaseRowsFor(block))
-          }, (block: WorkflowPhaseBlock) => block.id + ':' + (this.isPhaseShowingAll(block.id) ? '1' : '0') + ':' + String(block.started) + ':' + String(block.done) + ':' + String(block.running) + ':' + String(block.failed) + ':' + block.agents.map((a: WorkflowAgent) => (a.session_id || a.id) + ':' + (a.status || '') + ':' + (a.latest_tool?.name || '') + ':' + (a.latest_tool?.summary || '')).join(','))
+          }, (block: WorkflowPhaseBlock) => block.id + ':' + (block.current ? '1' : '0') + ':' + (this.isPhaseShowingAll(block.id) ? '1' : '0') + ':' + String(block.started) + ':' + String(block.done) + ':' + String(block.running) + ':' + String(block.failed) + ':' + block.agents.map((a: WorkflowAgent) => (a.session_id || a.id) + ':' + (a.label || '') + ':' + (a.status || '') + ':' + String(a.running) + ':' + (a.model || '') + ':' + (a.latest_tool?.name || '') + ':' + (a.latest_tool?.summary || '')).join(','))
         }
         .width('100%')
         .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceS })
@@ -387,12 +387,14 @@ export struct WorkflowSection {
           .fontWeight(FontWeight.Medium)
           .fontColor(Colors.secondary)
           .width('100%')
-        ForEach(this.runs, (run: WorkflowRun) => {
-          WorkflowCallCard({
-            run,
-            onOpenAgent: (sessionId: string): void => this.onOpenAgent(sessionId)
+        Repeat<WorkflowRun>(this.runs)
+          .each((entry: RepeatItem<WorkflowRun>) => {
+            WorkflowCallCard({
+              run: entry.item,
+              onOpenAgent: (sessionId: string): void => this.onOpenAgent(sessionId)
+            })
           })
-        }, (run: WorkflowRun) => workflowRunId(run))
+          .key((run: WorkflowRun) => workflowRunId(run))
       }
       .width('100%')
       .id('workflow.section')

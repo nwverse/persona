@@ -166,7 +166,7 @@ export struct MarkdownRenderHost {
       try {
         this.controller.runJavaScript(script, (err) => {
           if (err && this.activeCall?.id === callId) {
-            this.rejectActiveCall(err.message || 'js_eval_failed');
+            this.rejectActiveCall(err.message ? 'js_eval_failed:' + err.message : 'js_eval_failed');
           }
         });
       } catch (_) {
@@ -182,7 +182,7 @@ export struct MarkdownRenderHost {
           { id: snapshotId, size: { width: snapW, height: snapH } },
           (err, result) => {
             if (err || !result?.status || !result?.imagePixelMap) {
-              reject(new Error(err?.message || 'snapshot_failed'));
+              reject(new Error(err?.message ? 'snapshot_failed:' + err.message : 'snapshot_failed'));
               return;
             }
             resolve(result.imagePixelMap);
