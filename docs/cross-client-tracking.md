@@ -35,6 +35,7 @@
 | [new-agent-pin-default-model](#new-agent-pin-default-model) | `P2` | `sync-fix` | `shipped` | `shipped` | `gap` | `gap` | `shipped` |
 | [reply-language-translate-button](#reply-language-translate-button) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [main-accept-all-verifications](#main-accept-all-verifications) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `shipped` |
+| [assistant-watches](#assistant-watches) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 
 ## Item profiles
 
@@ -87,19 +88,19 @@
 1. **Client changes** (`api-migration`):
    - Scope integration reads and writes to the named assistant/manager rather than assuming the default hub assistant, consuming `integrations_projection_v1` where advertised.
    - Send `expected_revision` optimistic-locking tokens on channel and extension configuration writes and preserve drafts on `settings_moved` conflicts.
-   - Unify Channels, Connectors, Inbox Sources, and Extensions navigation under the `integrations_v2` model while honoring explicit opt-out.
-2. **Impact**: Mobile clients editing integrations without per-assistant targeting or `expected_revision` checks can overwrite concurrent Web edits or target the wrong manager in multi-assistant setups, blocking legacy 4-tab retirement.
-3. **Rollout**: Server and Web ship `integrations_v2` default-on with Labs opt-out (`expected_integrations_v2`); hubs without `integrations_projection_v1` fall back to legacy catalog endpoints.
+   - Bring Channels, Connectors, Inbox Sources, and Extensions into one native Integrations & Extensions view.
+2. **Impact**: When an older app omits the assistant selector, the request uses the default assistant. If it omits `expected_revision`, the manager checks for changes after a request-time snapshot. A stale draft can still overwrite earlier edits to the same fields.
+3. **Rollout**: Server and Web GA and retirement of the four legacy Web pages are tracked in [#22476](https://github.com/nwverse/persona/issues/22476). Web uses the selected assistant's projection where available and falls back to that assistant's domain APIs. The native migration proceeds independently in [#18024](https://github.com/nwverse/persona/issues/18024). Released Android versions with the Labs switch receive `409 integrations_v2_graduated` when turning it off on a GA manager and show their standard save-failure message. Harmony builds with the Labs switch receive the same refusal.
 4. **Client status**:
-   - **Server** (`shipped`): Exposes per-assistant `integrations_projection_v1` reads, `integrations_v2` preference storage, and `expected_revision` optimistic locking on config writes.
-   - **Web** (`shipped`): Ships unified Integrations & Extensions default-on with per-assistant isolation, `integrations_projection_v1` consumption, and `expected_revision` writes.
+   - **Server** (`shipped`): Per-assistant `integrations_projection_v1` reads and `expected_revision` writes. GA managers apply saved channel routing and report `integrations_v2` as true. The stored Labs preference is retained for rollback.
+   - **Web** (`shipped`): Unified Integrations & Extensions is on by default with per-assistant isolation, projection reads, and revision-checked writes. Web GA and page retirement follow the server change.
    - **iOS** (`gap`): Retains separate legacy Channels, Connectors, and Extensions settings pages without unified `integrations_projection_v1` or full `expected_revision` conflict handling.
    - **Android** (`gap`): Implements unified list scaffolding and `integrations_v2` toggle state, but extension/channel config writes lack full `expected_revision` optimistic locking and projection parity.
    - **Harmony** (`shipped`): `IntegrationsV2.ts`, `IntegrationsV2Page.ets`, `ManagementModel.ets`, `SettingsPage.ets`, and `LabsSettingsPage.ets` consume per-assistant `integrations_projection_v1`, wire the `expected_integrations_v2` Labs toggle, and enforce `expected_revision` optimistic locking with draft-preserving conflict recovery and legacy fallback.
-5. **Exit bar**: iOS, Android, and Harmony perform assistant-scoped integration reads/writes with `expected_revision` conflict preservation and parity with Server's `integrations_projection_v1` contract.
+5. **Exit bar**: Native clients scope integration reads and writes to the assistant, preserve drafts on `expected_revision` conflicts, and consume the Server projection contract.
 6. **Evidence**:
-   - Issues: [#14802](https://github.com/nwverse/persona/issues/14802), [#18024](https://github.com/nwverse/persona/issues/18024)
-   - Paths: `server/internal/extmgr/extension_routes.go`, `server/internal/assistant/channels_revision_test.go`, `web/src/lib/labs-integrations-v2.ts`, `web/src/lib/integrations-projection.ts`, `web/src/lib/extensions.ts`, `web/src/lib/channels.ts`, `apple/Persona/Views/Settings/ChannelsModel.swift`, `android/feature/settings/src/main/kotlin/persona/feature/settings/IntegrationsState.kt`, `harmony/entry/src/main/ets/core/IntegrationsV2.ts`, `harmony/entry/src/main/ets/components/IntegrationsV2Page.ets`, `harmony/entry/src/main/ets/models/ManagementModel.ets`, `harmony/entry/src/main/ets/components/LabsSettingsPage.ets`, `harmony/entry/src/main/ets/components/SettingsPage.ets`
+   - Issues: [#14802](https://github.com/nwverse/persona/issues/14802), [#22476](https://github.com/nwverse/persona/issues/22476), [#18024](https://github.com/nwverse/persona/issues/18024)
+   - Paths: `server/internal/assistant/integrations_compat.go`, `server/internal/assistant/channels_revision_test.go`, `server/internal/extmgr/extension_compat.go`, `web/src/lib/integrations-projection.ts`, `web/src/lib/extensions.ts`, `web/src/lib/channels.ts`, `apple/Persona/Views/Settings/ChannelsModel.swift`, `android/feature/settings/src/main/kotlin/persona/feature/settings/LabsState.kt`, `harmony/entry/src/main/ets/core/IntegrationsV2.ts`, `harmony/entry/src/main/ets/components/IntegrationsV2Page.ets`, `harmony/entry/src/main/ets/models/ManagementModel.ets`, `harmony/entry/src/main/ets/components/LabsSettingsPage.ets`, `harmony/entry/src/main/ets/components/SettingsPage.ets`
 
 ### counts-view
 
@@ -221,7 +222,7 @@
 5. **Exit bar**: iOS and Harmony provide visual and custom Cron editors with client-side validation and lossless round-trip preservation of arbitrary server-valid Cron expressions.
 6. **Evidence**:
    - Issues: [#18026](https://github.com/nwverse/persona/issues/18026)
-   - Paths: `server/internal/assistant/schedule_cron.go`, `web/src/views/assistant/cron-schedule.ts`, `web/src/views/assistant/CronScheduleFields.tsx`, `apple/Persona/Views/Settings/AssistantRoutinesModel.swift`, `apple/Persona/Views/Settings/AssistantProactiveViews.swift`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/CronSchedule.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/CronScheduleSection.kt`, `harmony/entry/src/main/ets/core/CronSchedule.ts`, `harmony/entry/src/main/ets/components/CronScheduleEditor.ets`, `harmony/entry/src/main/ets/core/ScheduleTemplates.ts`
+   - Paths: `server/internal/cronrule/cronrule.go`, `server/internal/assistant/schedule_cron.go`, `web/src/views/assistant/cron-schedule.ts`, `web/src/views/assistant/CronScheduleFields.tsx`, `apple/Persona/Views/Settings/AssistantRoutinesModel.swift`, `apple/Persona/Views/Settings/AssistantProactiveViews.swift`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/CronSchedule.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/CronScheduleSection.kt`, `harmony/entry/src/main/ets/core/CronSchedule.ts`, `harmony/entry/src/main/ets/components/CronScheduleEditor.ets`, `harmony/entry/src/main/ets/core/ScheduleTemplates.ts`
 
 ### sidebar-navigation-sync
 
@@ -363,3 +364,24 @@
 6. **Evidence**:
    - Issues: [#21863](https://github.com/nwverse/persona/issues/21863)
    - Paths: `server/internal/assistant/todo_accept_verifications.go`, `web/src/lib/accept-verifications.ts`, `web/src/views/assistant/AssistantTrayContents.tsx`, `harmony/entry/src/main/ets/core/AcceptVerifications.ts`, `harmony/entry/src/main/ets/models/AssistantFeed.ets`, `harmony/entry/src/main/ets/components/Conversation.ets`, `docs/assistant/todos.md`
+
+### assistant-watches
+
+**Title:** Watching for you (plain-language watches the assistant keeps) · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - List the shown assistant's watches from `GET /api/v1/assistant/watches` with the hub's plain-language labels (what is watched, what happens on a match, standing or one-time, state, last match), never `external_ref`, bindings, filters or ids.
+   - Pause and resume with `POST /api/v1/assistant/watches/{id}/pause` and `…/resume`, delete with `DELETE /api/v1/assistant/watches/{id}` after a confirmation, naming the assistant's manager (`X-Persona-Manager`).
+   - Reload on `assistant_watches` for the shown assistant, and show an empty state.
+2. **Impact**: Watches created in chat stay on until turned off; on a client without this screen the owner cannot see or stop them there.
+3. **Rollout**: No setting. Older hubs answer 404 on the list and clients say the hub needs an update (Web hides the section).
+4. **Client status**:
+   - **Server** (`shipped`): Manager-scoped list, pause, resume and delete routes with localized labels and server-computed counts; mutations and matches broadcast `assistant_watches`.
+   - **Web** (`shipped`): Watching for you section on `/routines` with a Settings › Assistant link.
+   - **iOS** (`shipped`): Watching for You page under Assistant Profile › On Its Own and a row on Scheduled Tasks (`AssistantWatchesView`).
+   - **Android** (`gap`): No watches screen yet; follow-up issue linked from
+   - **Harmony** (`gap`): No watches screen yet; follow-up issue linked from
+5. **Exit bar**: Android and HarmonyOS list, pause, resume and delete watches against the same hub routes with the same plain-language labels.
+6. **Evidence**:
+   - Issues: [#21594](https://github.com/nwverse/persona/issues/21594)
+   - Paths: `server/internal/assistant/external_watches_routes.go`, `server/internal/assistantwire/external_watches.go`, `web/src/views/assistant/ExternalWatches.tsx`, `apple/Persona/Views/Assistant/AssistantWatches.swift`, `apple/Persona/Views/Assistant/AssistantWatchesView.swift`, `docs/apple/ios.md`

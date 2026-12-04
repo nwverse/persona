@@ -159,12 +159,8 @@ type externalAdapterFixture struct {
 	state      externalAdapterHelperState
 }
 
-func newExternalAdapterFixture(t *testing.T) *externalAdapterFixture {
+func externalAdapterTestExecutable(t *testing.T, dir string) string {
 	t.Helper()
-	dir := t.TempDir()
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -192,6 +188,16 @@ func newExternalAdapterFixture(t *testing.T) *externalAdapterFixture {
 	if err := os.Chmod(helper, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	return helper
+}
+
+func newExternalAdapterFixture(t *testing.T) *externalAdapterFixture {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	helper := externalAdapterTestExecutable(t, dir)
 	previousRoot := externalAdapterTrustRoot
 	externalAdapterTrustRoot = dir
 	t.Cleanup(func() { externalAdapterTrustRoot = previousRoot })

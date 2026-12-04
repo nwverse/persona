@@ -184,13 +184,15 @@ func (d *Devices) hubConnected(ctx context.Context, m *Machine, at time.Time) (r
 	return &out, false
 }
 
-func (m *Machine) configureConnectedNode(ctx context.Context, peer *rpc.Peer, at time.Time, initial bool) {
+func (m *Machine) configureConnectedNode(ctx context.Context, peer *rpc.Peer, at time.Time, initial bool) bool {
 	reply, theirs := m.d.hubConnected(ctx, m, at)
 	switch {
 	case theirs:
-		m.configureNode(ctx, peer, nil, false)
+		return m.configureNode(ctx, peer, nil, false) == nil
 	case initial || reply != nil:
-		m.configureNode(ctx, peer, m.d.withOwn(ctx, m.cfg.ID, reply), true)
+		return m.configureNode(ctx, peer, m.d.withOwn(ctx, m.cfg.ID, reply), true) == nil
+	default:
+		return false
 	}
 }
 

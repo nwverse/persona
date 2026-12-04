@@ -504,6 +504,9 @@ type relayBook struct {
 	// relay state read outage so storage recovery before session.assistant_sent cannot drop an older reservation
 	// unread (relay_later.go, #12867).
 	ownerLaterDegraded map[[2]string]time.Time
+	// quietConsumed remembers recently settled external quiet notes by (conversation, idempotency_key) so retries
+	// arriving shortly after delivery deduplicate instead of re-queueing (relay_later.go). In memory, bounded.
+	quietConsumed map[[2]string]time.Time
 }
 
 // ownerTurn is one conversation's owner-turn gate (#6394).
@@ -1184,6 +1187,11 @@ func (msg relayMsg) source() *proto.MessageSource {
 		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"}
 	case extensionEventTool:
 		return &proto.MessageSource{Kind: proto.SourceExtension, Title: msg.FromTitle}
+	case externalQuietTool:
+		if msg.State == "extension" || strings.HasPrefix(msg.From, "external:ext:") {
+			return &proto.MessageSource{Kind: proto.SourceExtension, Title: msg.FromTitle}
+		}
+		return &proto.MessageSource{Kind: proto.SourceNotice, Title: msg.FromTitle}
 	default:
 		return nil
 	}

@@ -135,7 +135,7 @@
   },
   {
     "name": "notify_user",
-    "description": "Send a push; tapping opens this chat. By default only owner decisions, owner-subscribed scheduled/watch tasks, owner-requested one-time notices (`owner_quote`), and P0 ring; others stay silent in the App notification list. Under push grading/attention modes, hold unrequested non-P0 notices, including main-chat notices unless explicitly overridden: no re-push or briefing entry; the user was not alerted.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Send a push; tapping opens this chat. By default only owner decisions, owner-subscribed scheduled/watch tasks, owner-requested one-time notices (`owner_quote`), and P0 ring; others stay silent in the App notification list. Under push grading/attention modes, hold non-P0 notices: no re-push or briefing entry; treat the user as not alerted.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3398,7 +3398,7 @@
   },
   {
     "name": "task_review",
-    "description": "Review done_when. accepted: delivery gate, checks/evidence; user_check waits for owner Pass. Uncovered scope: needs_user or deferred_scope + follow_up_todo_id. Confirm findings first. needs_user: headline/recommend/why_owner/options/cost_of_waiting; parked: reason/waiting_on/evidence. Non-main: accept/cancel. Rules: persona-work references/task-review.md. 成果物が計画や提案なら、元のタスクの下に実装用の子タスクを作るか、実装するかをオーナーに判断カードで確認してください。\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Review done_when. accepted: gate/checks per criterion; user_check: owner Pass. uncovered scope: needs_user or deferred_scope+follow_up_todo_id. Confirm findings. needs_user: headline/recommend/why_owner/options/cost_of_waiting. parked: reason/waiting_on/evidence; queryable: prefer read-only evidence.watch (kind: watch), else short timer. Non-main: accept/cancel only. persona-work references/task-review.md. 成果物が計画や提案なら、元のタスクの下に実装用の子タスクを作るか、実装するかをオーナーに判断カードで確認してください。\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3422,8 +3422,7 @@
           ]
         },
         "owner_cancel_decision_id": {
-          "type": "string",
-          "description": "cancel decision id"
+          "type": "string"
         },
         "findings_review": {
           "type": "object",
@@ -3448,23 +3447,20 @@
                     "type": "string"
                   },
                   "follow_up_todo_id": {
-                    "type": "string",
-                    "description": "follow-up id"
+                    "type": "string"
                   },
                   "follow_up_todo_ids": {
                     "type": "array",
                     "items": {
                       "type": "string"
-                    },
-                    "description": "follow-up ids"
+                    }
                   },
                   "needs_user_todo_id": {
                     "type": "string",
                     "description": "needs_user child"
                   },
                   "wait_target": {
-                    "type": "string",
-                    "description": "park target"
+                    "type": "string"
                   },
                   "done_evidence": {
                     "type": "string",
@@ -3499,8 +3495,7 @@
             ],
             "properties": {
               "criterion": {
-                "type": "string",
-                "description": "done_when entry"
+                "type": "string"
               },
               "met": {
                 "type": "boolean"
@@ -3551,8 +3546,7 @@
                 }
               }
             }
-          },
-          "description": "per-criterion evidence"
+          }
         },
         "note": {
           "type": "string",
@@ -3568,8 +3562,7 @@
         },
         "headline": {
           "type": "string",
-          "maxLength": 120,
-          "description": "core question"
+          "maxLength": 120
         },
         "reason": {
           "type": "string",
@@ -3577,8 +3570,7 @@
         },
         "evidence_detail": {
           "type": "string",
-          "maxLength": 2000,
-          "description": "collapsed detail"
+          "maxLength": 2000
         },
         "visual_evidence": {
           "type": "object",
@@ -3621,12 +3613,10 @@
           "description": "duration/RFC3339"
         },
         "link": {
-          "type": "string",
-          "description": "direct URL"
+          "type": "string"
         },
         "recommend": {
-          "type": "string",
-          "description": "recommended option"
+          "type": "string"
         },
         "why_owner": {
           "type": "string",
@@ -3695,8 +3685,7 @@
         },
         "cost_of_waiting": {
           "type": "string",
-          "maxLength": 80,
-          "description": "cost of waiting"
+          "maxLength": 80
         },
         "question_quote": {
           "type": "string",
@@ -3842,7 +3831,7 @@
                   "maxLength": 2048
                 }
               },
-              "description": "command watch"
+              "description": "Prefer read-only status checks: {machine: computer, command: gh run view 42 --json status, trigger: changed}"
             },
             "deploy_contains": {
               "type": "object",
@@ -3970,7 +3959,7 @@
               "description": "exact lark-cli ids"
             }
           },
-          "description": "parked (req)"
+          "description": "parked: prefer kind=watch for queryable config, releases, CI, PRs or approvals"
         }
       }
     },
