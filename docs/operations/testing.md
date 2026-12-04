@@ -83,7 +83,8 @@ messages apply, the sleep ratchet's never-raise check included, and the merge is
 baseline than `main` has it; a file the PR leaves under its baseline merges, as the checkers pass it. A file `main` already fails is
 left to its own fix unless the PR moves it further; a file both sides change in conflicting ways is left to the merge, which refuses
 it. It does not hold a changed file to its count at the base the way the checkers' `--base` mode does. A new per-file ratchet goes
-into that script's `RATCHETS` too.
+into that script's `RATCHETS` too. It also refuses a merge that raises any count baseline the PR edits (#22564; its docstring has
+the reading of each format, moves and new ratchets): no count may rise and no entry, line or list item may be added.
 With `lanes=auto`, the base defaults to `origin/main`; an explicit `base` is resolved to a commit once, in `changes`, and the guards use that commit.
 
 Dispatched code runs with `contents: read`, without persisted checkout credentials, private config or new secrets. The issue-link

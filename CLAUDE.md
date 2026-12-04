@@ -96,7 +96,7 @@ This is a public open-source repository; everyone and every Agent maintains it t
 - **Read `docs/architecture/evolution-guide.md` before changing code on any platform**: it states the design goals and the
   constraints every change keeps (the core never references a module, a switched-off module keeps the user's data, typed core
   values clients never derive themselves, constraints in the strongest layer, baselines only go down, rolling upgrades).
-- A rule goes into a type or a check where one can hold it, and a new breach is never added to a baseline.
+- A rule goes into a type or a check where one can hold it; `scripts/hooks/merge-pr.sh` refuses a raised baseline.
 
 ### Domain code
 
