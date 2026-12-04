@@ -30,6 +30,7 @@ import { MachineDirectory } from '../components/MachineDirectory';
 import { PhoneIconButton, PhoneNavigationIcon, PhoneStyle } from '../design/PhoneStyle';
 import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
 import { phoneAppearancePage, phoneSettingsLink, pushPhoneSetting } from '../core/PhoneSettingsNavigation';
+import type { AssistantLaunchComputer } from '../core/MultiComputerLaunch';
 import { SettingsDirectory, PhoneSettingsOptions } from '../components/SettingsDirectory';
 import { PhoneAlarmsSettings } from '../components/PhoneAlarmsSettings';
 import { XiaoYiSettingsPage } from '../components/XiaoYiSettingsPage';
@@ -678,6 +679,17 @@ struct Index {
         MenuItem({content:tr('notif_center_title')}).onClick(() => { this.notificationsSheetShown = true; }).id('shell.menu.notifications')
         MenuItem({content:tr('weekly_review_title')}).onClick(() => { this.openWeeklyReviewSheet(); }).id('shell.menu.weekly_review')
         MenuItem({content:tr('new_chat')}).onClick(() => this.newConversation())
+        if (this.model.eligibleLaunchComputers().length > 1) {
+          MenuItemGroup({ header: tr('launch_computer_new_chat_on') }) {
+            ForEach(this.model.eligibleLaunchComputers(), (comp: AssistantLaunchComputer) => {
+              MenuItem({
+                content: comp.name + (comp.isDefault ? ' · ' + tr('launch_computer_default_badge') : '')
+              })
+                .onClick(() => this.newConversation(comp.id))
+                .id('shell.menu.new_chat_machine.' + comp.id)
+            }, (comp: AssistantLaunchComputer) => comp.id)
+          }
+        }
         if (this.model.mainActivityRow()) {
           MenuItem({content:tr('background_activity')}).onClick(() => this.openActivity()).id('background-activity-menu')
         }
@@ -3369,11 +3381,11 @@ struct Index {
     while (this.defaultMainPending && current()) await new Promise<void>((resolve) => this.mainReadWaiters.push(resolve));
     if (current()) await this.resolveMainDestination();
   }
-  private newConversation(): void {
+  private newConversation(machineId: string = ''): void {
     this.navigationIntent++;
     const scope = this.model.scope(), generation = this.model.connectionGeneration(), ownerKey = JSON.stringify([scope, generation]);
     this.creatingConversations.set(ownerKey, (this.creatingConversations.get(ownerKey) || 0) + 1);
-    this.model.newConversation().then((row: ResourceRow) => { if (this.model.owns(generation, scope)) this.pushChat(row); })
+    this.model.newConversation(machineId).then((row: ResourceRow) => { if (this.model.owns(generation, scope)) this.pushChat(row); })
       .catch((error: Error) => { if (this.model.owns(generation, scope)) this.model.reportError(error); })
       .finally(() => { const remaining = (this.creatingConversations.get(ownerKey) || 1) - 1; if (remaining) this.creatingConversations.set(ownerKey, remaining); else this.creatingConversations.delete(ownerKey); });
   }
@@ -3386,6 +3398,7 @@ struct Index {
     if (page === 'appearance') return 'phone_settings_display';
     if (page === 'phone_meeting_options') return 'meetings';
     if (page === 'labs') return 'labs_title';
+    if (page === 'integrations') return 'integrations_v2_title';
     if (page === 'assistant_notifications') return 'notif_center_title';
     if (page === 'weekly_review') return 'weekly_review_title';
     if (page === 'urgent_calls') return 'urgent_calls_title';
