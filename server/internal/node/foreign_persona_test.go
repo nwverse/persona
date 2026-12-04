@@ -81,7 +81,7 @@ func TestForeignAssistantRow(t *testing.T) {
 	t.Setenv("PERSONA_HOME", "")
 	n, _ := claudeHome(t)
 	n.state = newState()
-	own := n.ownPersonaOf()
+	own := n.lazyOwnPersona()
 	other := filepath.Join(t.TempDir(), "dev-home", ".persona")
 	for name, c := range map[string]struct {
 		row  proto.Session
@@ -97,12 +97,12 @@ func TestForeignAssistantRow(t *testing.T) {
 			Cwd: filepath.Join(n.home, ".persona", "assistant-m-0123456789ab")}, false},
 		"an Agent's directory": {proto.Session{SessionID: "s7", Cwd: "/src/app"}, false},
 	} {
-		if got := n.foreignAssistantRow(&c.row, own); got != c.want {
+		if got := n.foreignAssistantRow(c.row.SessionID, c.row.PaneID, c.row.Cwd, own); got != c.want {
 			t.Errorf("%s: foreignAssistantRow = %v, want %v", name, got, c.want)
 		}
 	}
 	n.state.updateOrCreate("s8", sessionState{Cwd: filepath.Join(other, "assistant")}, func(*sessionState) bool { return true })
-	if n.foreignAssistantRow(&proto.Session{SessionID: "s8", Cwd: filepath.Join(other, "assistant")}, own) {
+	if n.foreignAssistantRow("s8", "", filepath.Join(other, "assistant"), own) {
 		t.Error("a conversation this node keeps a record of is taken for another Persona's")
 	}
 }
@@ -145,7 +145,7 @@ func TestAnotherPersonasProfileIsNotScanned(t *testing.T) {
 			t.Errorf("%s is not scanned: %v", dir, dirs)
 		}
 	}
-	if !otherPersonaProfile(other, n.ownPersonaOf()) || otherPersonaProfile(filepath.Join(t.TempDir(), "profiles", "claude"), n.ownPersonaOf()) {
+	if !otherPersonaProfile(other, n.lazyOwnPersona()) || otherPersonaProfile(filepath.Join(t.TempDir(), "profiles", "claude"), n.lazyOwnPersona()) {
 		t.Error("a profiles directory is told by its data directory: a state directory's name, or a node's machine-uid")
 	}
 }

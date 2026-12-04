@@ -753,9 +753,7 @@ type codexListPass struct {
 	desktop          map[string]bool          // Codex home → codexDesktopBusAvailable
 	desktopQueue     map[string]string        // Codex home → queue CLI, including a missing route
 	desktopRun       map[string]bool          // Codex home → desktop App process or bus running
-	own              string                   // assistantProject, once ownSet
-	ownSet           bool
-	persona          *ownPersona // ownPersonaOf, once asked
+	persona          *ownPersona              // ownPersonaOf, once asked (#22961)
 	// runtimes is the runtime session each Codex thread is listed as (thread → session, runtimecodex.go): the list
 	// has that session's row, so the thread's own is left out and its subagents hang off the session.
 	runtimes map[string]codexClaim
@@ -969,16 +967,6 @@ func (p *codexListPass) ownPersona(n *Node) ownPersona {
 		p.persona = &o
 	}
 	return *p.persona
-}
-
-func (p *codexListPass) assistantProject(n *Node) string {
-	if p == nil {
-		return n.assistantProject()
-	}
-	if !p.ownSet {
-		p.own, p.ownSet = n.assistantProject(), true
-	}
-	return p.own
 }
 
 func (n *Node) lastCodexRow(id string) (proto.Session, bool) {

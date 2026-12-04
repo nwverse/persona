@@ -147,7 +147,7 @@ func (n *Node) scanOffline() []proto.Session {
 	n.mu.Lock()
 	forked := maps.Clone(n.forked) // "Branch to New Chat"'s copies (fork.go)
 	n.mu.Unlock()
-	own := n.ownPersonaOf() // this node's assistant directories, under every spelling of its data directory (#22961)
+	own := n.lazyOwnPersona() // this node's assistant directories, under every spelling of its data directory (#22961)
 	persona := n.personaProjectDirs()
 	unlisted := n.runtimes.unlistedTranscripts() // sessions of a runtime's own that it no longer lists (runtimeunlisted.go)
 	// The desktop app's sessions as its sidebar lists them (claudedesktop.go).
@@ -173,7 +173,7 @@ func (n *Node) scanOffline() []proto.Session {
 			(st.Size() < 2048 && !forked[id] && (!ownedOnly || !n.state.ownsLaunch(id)))) {
 			continue
 		}
-		if own.assistantProject(filepath.Base(filepath.Dir(p))) {
+		if own().assistantProject(filepath.Base(filepath.Dir(p))) {
 			cands = append(cands, cand{p, st, assistants})
 			continue
 		}
@@ -249,7 +249,7 @@ func (n *Node) scanOffline() []proto.Session {
 			continue
 		}
 		// Another Persona's assistant conversation on this computer: its own node lists it to its own hub (#22961).
-		if n.foreignAssistantRow(&proto.Session{SessionID: id, Cwd: cwd}, own) {
+		if n.foreignAssistantRow(id, "", cwd, own) {
 			continue
 		}
 		// A blocked Agent folder never takes the assistant's own conversations or the sessions the hub keeps out, at
