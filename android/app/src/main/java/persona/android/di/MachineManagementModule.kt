@@ -290,6 +290,9 @@ object MachineManagementModule {
         override val subscriptionsAvailable: Flow<Boolean> = features.map { "source_subscriptions" in it }.distinctUntilChanged()
         override val inboxSourcesAvailable: Flow<Boolean> = features.map { "inbox_sources" in it }.distinctUntilChanged()
         override suspend fun subscriptionSummary() = api().subscriptionSummary()
+        // #13402: the per-extension alert category list drives the Android notification channels; the guard
+        // ExtensionAlertCategoriesWiringTest pins this override so the interface's null default cannot ship dead.
+        override suspend fun notificationCategories() = api().notificationCategories()
         // A hub without the `extensions` feature (before #1844, or no hello yet) answers under /api/v1/plugins only;
         // a newer one under both.
         private fun api() = runtime.connection().let { HttpExtensionManagement(it, available, legacy = "extensions" !in it.serverFeatures.value) }

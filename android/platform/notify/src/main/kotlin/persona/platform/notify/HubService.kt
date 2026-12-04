@@ -15,6 +15,7 @@ import dagger.hilt.android.AndroidEntryPoint
 import persona.core.contracts.GroupKeys
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.ConnectionState
+import persona.core.contracts.api.ExtensionManagement
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.PairingService
 import persona.core.contracts.api.InteractionCenter
@@ -54,6 +55,7 @@ open class HubService : Service() {
     @Inject lateinit var sessions: SessionsRepository
     @Inject lateinit var notificationPreferences: NotificationPreferencesSource
     @Inject lateinit var fleet: FleetFeed
+    @Inject lateinit var extensionManagement: ExtensionManagement
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var observing = false
@@ -142,6 +144,24 @@ open class HubService : Service() {
                             if (failure is CancellationException && failure !is kotlinx.coroutines.TimeoutCancellationException) throw failure
                             Log.w(TAG, "Notification refresh failed: ${failure.javaClass.simpleName}")
                         }
+                    }
+                }
+                // #13402: once per selected-connection Online episode whose hello advertises
+                // extension_notify_categories, reconcile the per-extension alert channels from the hub's list.
+                // The coordinator is best-effort: a failed list returns null and deletes nothing; the first
+                // categorized alert also creates its channel lazily through Notifier.
+                scope.launch {
+                    var online = false
+                    connection.state.collect { state ->
+                        val isOnline = state == ConnectionState.Online
+                        if (isOnline && !online) {
+                            syncExtensionChannelsOnConnect(
+                                context = this@HubService,
+                                features = connection.lastHello?.features?.toSet().orEmpty(),
+                                fetchCategories = { extensionManagement.notificationCategories() },
+                            )
+                        }
+                        online = isOnline
                     }
                 }
                 // Requests answered elsewhere while a reconnect did not resume (#3401).

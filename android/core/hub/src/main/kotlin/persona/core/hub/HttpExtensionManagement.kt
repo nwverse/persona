@@ -31,7 +31,9 @@ import persona.core.contracts.api.ExtensionView
 import persona.core.contracts.api.ExtensionQuickPrompt
 import persona.core.contracts.api.ExtensionTheme
 import persona.core.contracts.api.ExtensionTriageTemplate
+import persona.core.contracts.generated.ExtensionAlertCategories
 import kotlinx.serialization.KSerializer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -423,6 +425,20 @@ class HttpExtensionManagement internal constructor(
         val lines = body["connectors"] as? JsonArray ?: return emptyList()
         return lines.mapNotNull { runCatching { JsonCodec.decodeFromJsonElement(SubscriptionSummaryLine.serializer(), it) }.getOrNull() }
     }
+
+    /**
+     * The extension alert category list (#13402) at the hub-wide `-` route. The route is new, so an older hub or
+     * manager answers 404; a transport failure or an undecodable body is likewise "no list". Returning null lets
+     * the channel sync skip reconciliation entirely: it must never delete channels from a failed answer.
+     */
+    override suspend fun notificationCategories(): ExtensionAlertCategories? =
+        try {
+            read(call(hubPath("notification-categories"), "GET"), ExtensionAlertCategories.serializer())
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
 
     private suspend fun call(path: String, method: String, body: JsonObject? = null, readTimeoutSeconds: Long? = null): String = try {
         request(path, method, body?.toString()?.toRequestBody(json), readTimeoutSeconds).use { response ->
