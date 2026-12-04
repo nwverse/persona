@@ -2017,10 +2017,15 @@ every platform are described from #13430; this section is the Apple side.
   page (`VoiceTimbreSection`) and the DEBUG switches `-showVoiceSample` / `-openVoice`. It provides `ConversationVoice`
   (`apple/Persona/App/ConversationVoice.swift`), which the chat, the meeting page's follow-up, the question cards and
   Settings ask for through `AppModel.voice`; without it the page offers no call, no Voice Chat row, no bar and no
-  captions, and the composer's microphone (dictation, core) is all there is. What a call runs on stays in the core for
-  now, because system calls, CarPlay and recording share it: the engine (`VoiceCalls`, `VoiceConversation`, the audio,
-  the socket; `apple/Persona/Voice`), the starts and refusals (`VoiceEntry`), the call screens (`apple/Persona/Calls`,
-  `apple/Persona/CarPlay`) and the call intents. `-openVoice silent`'s audio (`SilentVoiceAudio`) is core, since a call to
+  captions, and the composer's microphone (dictation, core) is all there is. CarPlay's voice screen and Siri's Talk to
+  Persona in the car are the module's too (`apple/Modules/Voice/CarPlay`): it provides `CarVoice`
+  (`apple/Persona/App/CarVoice.swift`). The core keeps what the signed app must name itself, `CarPlaySceneDelegate`
+  (Info.plist instantiates it by name) and `TalkToPersonaIntent` (`PersonaShortcuts` lists it), and they hand on to
+  `CarVoiceEntry`; without the module the car's screen shows one line and Talk to Persona calls Persona on the phone,
+  as it does with no car. The module declares the engine's `voice.conversation` lease on `AudioSessionBroker`
+  (`ModuleSlot.audioLeases`). What a call runs on stays in the core for now, because system calls and recording share
+  it: the engine (`VoiceCalls`, `VoiceConversation`, the audio, the socket; `apple/Persona/Voice`), the starts and
+  refusals (`VoiceEntry`), the call screens (`apple/Persona/Calls`) and the call intents. `-openVoice silent`'s audio (`SilentVoiceAudio`) is core, since a call to
   Persona takes it too. The ratchet counts `apple/Modules/Voice` (and `apple/PersonaCallIntents`); the voice directories
   still in `apple/Persona` count as the core until they move (`guarded_dirs` in `scripts/test/test_apple_module_refs.py`).
 - **`weekly-review`** (`apple/Modules/WeeklyReview/`, #19125, `feature` = `module.weekly-review`;

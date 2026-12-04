@@ -30,11 +30,13 @@ import UIKit
     }
 }
 
-/// The CarPlay scene: launches straight into the voice conversation (Apple's voice-based conversation category).
-/// Instantiated by name from Info.plist (`$(PRODUCT_MODULE_NAME).CarPlaySceneDelegate`), so keep the name.
+/// The CarPlay voice screen: launches straight into the voice conversation (Apple's voice-based conversation category).
+/// The core's `CarPlaySceneDelegate` (the class Info.plist names) hands its scene to it (`CarVoice.sceneHandler`, #13431).
 /// The call itself is `VoiceConversation(surface: .carPlay)` via `VoiceCalls` (#3789 / docs/assistant/voice.md 6.4).
 @MainActor
-final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
+final class CarPlayVoiceScene: CarPlaySceneHandler {
+    /// The screen of the connected scene (button handlers have no `self`).
+    private static weak var active: CarPlayVoiceScene?
     private var controller: CPInterfaceController?
     /// The voice template on iOS 26.4+, kept to switch its states.
     private var voiceTemplate: CPVoiceControlTemplate?
@@ -55,8 +57,8 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
 
     // MARK: CarPlay connection
 
-    func templateApplicationScene(_ templateApplicationScene: CPTemplateApplicationScene,
-                                  didConnect interfaceController: CPInterfaceController) {
+    func didConnect(_ interfaceController: CPInterfaceController) {
+        Self.active = self
         controller = interfaceController
         CarPlayVoicePresence.isConnected = true
         autoStart.arm()
@@ -68,8 +70,8 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         }
     }
 
-    func templateApplicationScene(_ templateApplicationScene: CPTemplateApplicationScene,
-                                  didDisconnectInterfaceController interfaceController: CPInterfaceController) {
+    func didDisconnect() {
+        if Self.active === self { Self.active = nil }
         startTask?.cancel()
         startTask = nil
         watchTask?.cancel()
@@ -88,12 +90,12 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
 
     // MARK: Scene lifecycle
 
-    func sceneWillEnterForeground(_ scene: UIScene) {
+    func sceneWillEnterForeground() {
         CarPlayVoicePresence.isForeground = true
         autoStart.arm()
     }
 
-    func sceneDidBecomeActive(_ scene: UIScene) {
+    func sceneDidBecomeActive() {
         // Voice first: the conversation starts as soon as the screen is there, but only once per connection or return
         // to the foreground (CarPlayAutoStart). Recording in CarPlay is only allowed together with the voice control
         // template, so never before 26.4.
@@ -106,7 +108,7 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         }
     }
 
-    func sceneDidEnterBackground(_ scene: UIScene) {
+    func sceneDidEnterBackground() {
         // Apple: the voice screen must be on screen while voice is active, so the audio session is given up here.
         CarPlayVoicePresence.isForeground = false
         startTask?.cancel()
@@ -145,7 +147,7 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
     private static func button(_ b: CarPlayVoiceButton) -> CPButton {
         let button = CPButton(image: symbol(CarPlayVoiceScreen.icon(b), pointSize: Theme.Size.carPlayVoiceImage),
                               handler: { @Sendable _ in
-                                  Task { @MainActor in CarPlaySceneDelegate.handle(b) }
+                                  Task { @MainActor in CarPlayVoiceScene.handle(b) }
                               })
         button.title = CarPlayVoiceScreen.title(b)
         return button
@@ -276,7 +278,7 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         case .interrupt:
             CarPlayVoiceSession.interrupt()
         case .resume:
-            guard let delegate = Self.activeDelegate else {
+            guard let delegate = Self.active else {
                 Task { _ = await CarPlayVoiceSession.resume() }
                 return
             }
@@ -284,13 +286,6 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
             delegate.starting = true
             delegate.startTask = Task { await delegate.resumeCall() }
         }
-    }
-
-    /// The connected scene's delegate, when CarPlay is up (button handlers have no `self`).
-    private static var activeDelegate: CarPlaySceneDelegate? {
-        UIApplication.shared.connectedScenes
-            .compactMap { $0.delegate as? CarPlaySceneDelegate }
-            .first
     }
 }
 #endif
