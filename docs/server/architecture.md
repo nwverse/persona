@@ -1341,13 +1341,13 @@ packages of their own (#22545); meanwhile the root package only shrinks.
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
   `server/internal/archguard/testdata/assistant_root.txt`. Source files, test files and `Service` fields may not rise.
-  Source lines may not rise either, since the platform base and the knowledge component landed (#22547).
+  Source and test lines may not rise either, since the platform base and the knowledge component landed (#22547).
   The `Service` fields are the ones declared in `type Service struct` (an embedded type counts once); fields of the
-  state structs it holds (the books) are not counted, and the line counts hold those.
-  `Service` methods are printed only, and turn hard when the components take `Service`'s methods; test lines are
-  printed only until the fold that clears the test files landed above the baseline, whose lines came with them.
-  With `CI_BASE_SHA`,
-  which check-fast's diff mode sets, the counts are held to the
+  state structs it holds (the books) are not counted, and the line counts hold those. When a line count turned hard,
+  its baseline took the merge base's count, no more. `Service` methods are printed only, and turn hard when the
+  components take `Service`'s methods. `scripts/hooks/merge-pr.sh` runs it on the merge result
+  (`scripts/ci/merge_assistant_root.py`) and refuses a PR that adds what no row admits. With `CI_BASE_SHA`, which
+  check-fast's diff mode sets, the counts are held to the
   merge base's too, the message names the new files or fields, and the baseline may rise only by the allowances that
   landed (a fold). A line count has no allowance rows. A
   count that falls passes with a notice: `python3 scripts/ci/lower_baselines.py --only assistant-root` lowers the
