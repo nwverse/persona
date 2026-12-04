@@ -246,12 +246,12 @@ export function AuthorizeBrowser({ requestId, onToggleSidebar, deps }: Authorize
             <h1 id="auth-ext-title" className="text-card-title font-semibold text-ink">
               {t("authorize-browser.title")}
             </h1>
-            <p className="mt-2 text-[13px] leading-relaxed text-ink-2">
+            <p className="mt-2 text-meta leading-relaxed text-ink-2">
               {t("authorize-browser.subtitle", { name: view.info.name })}
             </p>
             <div className="mt-4 rounded-control border border-line bg-inset px-3.5 py-2.5 text-left">
-              <div className="text-[11px] font-medium text-ink-3">{t("authorize-browser.source_label")}</div>
-              <div className="mt-0.5 text-[12.5px] font-medium text-ink">{sourceSummary(view.info)}</div>
+              <div className="text-submeta font-medium text-ink-3">{t("authorize-browser.source_label")}</div>
+              <div className="mt-0.5 text-meta font-medium text-ink">{sourceSummary(view.info)}</div>
             </div>
             <p className="mt-3 text-meta leading-relaxed text-ink-3">{t("authorize-browser.detail")}</p>
             {actionError && (
@@ -288,12 +288,12 @@ export function AuthorizeBrowser({ requestId, onToggleSidebar, deps }: Authorize
             <div className="my-5 inline-flex items-center justify-center rounded-card border border-line bg-inset px-7 py-3">
               <span
                 data-testid="authorize-browser-number"
-                className="font-mono text-[32px] font-bold tracking-[0.2em] text-ink tabular-nums"
+                className="font-mono text-3xl font-bold tracking-[0.2em] text-ink tabular-nums"
               >
                 {view.info.number}
               </span>
             </div>
-            <p className="text-[13px] leading-relaxed text-ink-2">
+            <p className="text-meta leading-relaxed text-ink-2">
               {t("authorize-browser.confirm_detail", { name: view.info.name })}
             </p>
             <div className="mt-5 flex justify-center">{backButton}</div>
