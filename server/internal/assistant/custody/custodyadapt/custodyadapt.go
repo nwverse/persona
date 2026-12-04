@@ -25,68 +25,47 @@ type Record struct {
 	Session string
 }
 
-// Custody is one stored custody fact: the agent session ChildMachine/ChildSession and the party that started it.
-type Custody struct {
-	ChildMachine string
-	ChildSession string
-	Parent       Record
+// Facts are what the manager knows of who answers for agents: the custody links it read (stored ones first, then
+// those read from older sources, so the stored link wins) and the spaces of the conversations they name. A link or
+// place that does not parse is left out. The zero Facts holds nothing.
+type Facts struct {
+	links []custody.Link
+	rooms []custody.Room
 }
 
-// Place is one conversation's place in a space, as the manager reads it from its settings and conversation
-// registry: Lead is set for the space's supervising conversation.
-type Place struct {
-	Conversation string
-	Space        string
-	Lead         bool
+// Link adds that parent started the agent child (an agent record); an agent that names itself, a record without a
+// session, or a parent kind this version does not know is left out.
+func (f *Facts) Link(child, parent Record) {
+	c, cf := outcome.Unpack(agentref.ParseRef(child.Machine, child.Session))
+	p, pf := outcome.Unpack(Party(parent))
+	if cf != nil || pf != nil {
+		return
+	}
+	if l, lf := outcome.Unpack(custody.NewLink(c, p)); lf == nil {
+		f.links = append(f.links, l)
+	}
 }
 
-// Resolve is the chain the agent session childMachine/childSession climbs: facts are custody facts (stored ones first,
-// then those read from older sources, so the stored fact wins), places the spaces of the conversations they name, and
-// main the main conversation. A fact or place that does not parse is left out; an agent no fact names fails with
+// Place adds that conversation is in space, as its lead when lead is set; an empty id is left out.
+func (f *Facts) Place(conversation, space string, lead bool) {
+	c, cf := outcome.Unpack(custody.ParseConversationID(conversation))
+	s, sf := outcome.Unpack(custody.ParseSpaceID(space))
+	if cf != nil || sf != nil {
+		return
+	}
+	seat := custody.SeatMember()
+	if lead {
+		seat = custody.SeatLead()
+	}
+	f.rooms = append(f.rooms, custody.NewRoom(c, s, seat))
+}
+
+// Resolve is the chain the agent child climbs under main, as facts tell it; an agent no link names fails with
 // custody's missing failure, so a caller can fall back to main.
-func Resolve(main, childMachine, childSession string, facts []Custody, places []Place) outcome.Of[custody.Chain, fail.Fail] {
+func Resolve(main string, child Record, facts *Facts) outcome.Of[custody.Chain, fail.Fail] {
 	return outcome.Then(custody.ParseConversationID(main), func(top custody.ConversationID) outcome.Of[custody.Chain, fail.Fail] {
-		return outcome.Then(agentref.ParseRef(childMachine, childSession), func(child agentref.Ref) outcome.Of[custody.Chain, custody.Fail] {
-			return custody.Resolve(custody.NewLedger(top, links(facts), rooms(places)), child)
-		})
-	})
-}
-
-// links are the facts that parse, in order.
-func links(facts []Custody) []custody.Link {
-	out := make([]custody.Link, 0, len(facts))
-	for i := range facts {
-		if l, f := outcome.Unpack(Link(facts[i])); f == nil {
-			out = append(out, l)
-		}
-	}
-	return out
-}
-
-// rooms are the places that parse, in order.
-func rooms(places []Place) []custody.Room {
-	out := make([]custody.Room, 0, len(places))
-	for _, p := range places {
-		c, cf := outcome.Unpack(custody.ParseConversationID(p.Conversation))
-		s, sf := outcome.Unpack(custody.ParseSpaceID(p.Space))
-		if cf != nil || sf != nil {
-			continue
-		}
-		seat := custody.SeatMember()
-		if p.Lead {
-			seat = custody.SeatLead()
-		}
-		out = append(out, custody.NewRoom(c, s, seat))
-	}
-	return out
-}
-
-// Link is the custody link a fact holds; a fact without its agent or parent, or with a parent kind this version does
-// not know, fails.
-func Link(c Custody) outcome.Of[custody.Link, fail.Fail] {
-	return outcome.Then(agentref.ParseRef(c.ChildMachine, c.ChildSession), func(child agentref.Ref) outcome.Of[custody.Link, fail.Fail] {
-		return outcome.Then(Party(c.Parent), func(parent custody.Party) outcome.Of[custody.Link, custody.Fail] {
-			return custody.NewLink(child, parent)
+		return outcome.Then(agentref.ParseRef(child.Machine, child.Session), func(c agentref.Ref) outcome.Of[custody.Chain, custody.Fail] {
+			return custody.Resolve(custody.NewLedger(top, facts.links, facts.rooms), c)
 		})
 	})
 }

@@ -17,27 +17,24 @@ func agent(session string) custodyadapt.Record {
 	return custodyadapt.Record{Kind: "agent", Machine: "box", Session: session}
 }
 
-func fact(child string, parent custodyadapt.Record) custodyadapt.Custody {
-	return custodyadapt.Custody{ChildMachine: "box", ChildSession: child, Parent: parent}
-}
-
-func places() []custodyadapt.Place {
-	return []custodyadapt.Place{
-		{Conversation: "research", Space: "trip"},
-		{Conversation: "writing", Space: "trip"},
-		{Conversation: "lead", Space: "trip", Lead: true},
-		{Conversation: "", Space: "trip", Lead: true}, // does not parse: left out
-	}
+// world: helper was started by the agent researcher, which the conversation research dispatched (an older source
+// names writing: the first link wins); research and writing are members of the space trip, which lead leads.
+func world() *custodyadapt.Facts {
+	var f custodyadapt.Facts
+	f.Link(agent("helper"), agent("researcher"))
+	f.Link(agent("researcher"), conversation("research"))
+	f.Link(agent("researcher"), conversation("writing"))
+	f.Link(agent("broken"), conversation("")) // no parent: left out
+	f.Link(agent("self"), agent("self"))      // started itself: left out
+	f.Place("research", "trip", false)
+	f.Place("writing", "trip", false)
+	f.Place("lead", "trip", true)
+	f.Place("", "trip", true) // does not parse: left out
+	return &f
 }
 
 func TestResolveReadsFactsAndPlacesIntoTheFourLevels(t *testing.T) {
-	facts := []custodyadapt.Custody{
-		fact("helper", agent("researcher")),
-		fact("researcher", conversation("research")),
-		fact("researcher", conversation("writing")), // an older source: the first fact wins
-		fact("broken", conversation("")),            // no parent: left out
-	}
-	chain := domaintest.Ok(t, custodyadapt.Resolve("main", "box", "helper", facts, places()))
+	chain := domaintest.Ok(t, custodyadapt.Resolve("main", agent("helper"), world()))
 	want := []custodyadapt.Record{
 		{Kind: "agent", Machine: "box", Session: "researcher"},
 		{Kind: "session", Session: "research"},
@@ -63,21 +60,20 @@ func TestResolveReadsFactsAndPlacesIntoTheFourLevels(t *testing.T) {
 	}
 }
 
-func TestResolveFailsForAnAgentNoFactNames(t *testing.T) {
-	if got, want := domaintest.Fails(t, custodyadapt.Resolve("main", "box", "stranger", nil, nil)), "missing custody.agent.unowned"; got != want {
-		t.Errorf("got %q, want %q", got, want)
+func TestResolveFailsForAnAgentNoLinkNames(t *testing.T) {
+	for _, who := range []string{"stranger", "broken", "self"} {
+		if got, want := domaintest.Fails(t, custodyadapt.Resolve("main", agent(who), world())), "missing custody.agent.unowned"; got != want {
+			t.Errorf("%s: got %q, want %q", who, got, want)
+		}
 	}
-	if got, want := domaintest.Fails(t, custodyadapt.Resolve("", "box", "stranger", nil, nil)), "invalid custody.conversation.empty conversation"; got != want {
+	if got, want := domaintest.Fails(t, custodyadapt.Resolve("", agent("helper"), world())), "invalid custody.conversation.empty conversation"; got != want {
 		t.Errorf("no main: got %q, want %q", got, want)
 	}
 }
 
-func TestLinkAndPartyRefuseIncompleteFacts(t *testing.T) {
-	domaintest.Ok(t, custodyadapt.Link(fact("a", conversation("main"))))
-	if _, f := outcome.Unpack(custodyadapt.Link(fact("a", agent("a")))); f == nil {
-		t.Error("an agent started by itself was read as a link")
-	}
-	// An unknown kind is an agent only with a machine: it never names a conversation.
+// An unknown kind is an agent only with a machine: it never names a conversation.
+func TestPartyRefusesAnUnknownKindWithoutAMachine(t *testing.T) {
+	domaintest.Ok(t, custodyadapt.Party(conversation("main")))
 	if _, f := outcome.Unpack(custodyadapt.Party(custodyadapt.Record{Kind: "owner", Session: "main"})); f == nil {
 		t.Error("an unknown kind without a machine was read as a party")
 	}

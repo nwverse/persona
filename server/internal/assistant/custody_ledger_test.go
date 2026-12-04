@@ -138,9 +138,9 @@ func TestCustodyIsRecordedBesideEveryLaunchRecord(t *testing.T) {
 	for _, tc := range []struct {
 		agent, kind, parentMachine, parent, origin, task string
 	}{
-		{"by-research", db.CustodyParentConversation, "", "research", proto.SubagentOriginDispatch, ""},
+		{"by-research", db.CustodyParentConversation, "server", "research", proto.SubagentOriginDispatch, ""},
 		{"helper", db.CustodyParentAgent, "box", "by-research", proto.SubagentOriginSpawned, ""},
-		{"by-main", db.CustodyParentConversation, "", "main", proto.SubagentOriginA2A, "task_1"},
+		{"by-main", db.CustodyParentConversation, "server", "main", proto.SubagentOriginA2A, "task_1"},
 	} {
 		got, err := database.Custody(ctx, "box", tc.agent)
 		if err != nil || got == nil || got.ParentKind != tc.kind || got.ParentMachine != tc.parentMachine ||

@@ -54,9 +54,6 @@ func (s *Service) noteCustody(ctx context.Context, row db.CustodyRow) {
 	if row.ParentKind == "" {
 		row.ParentKind = s.custodyParentKind(ctx, row.ParentMachine, row.ParentSession)
 	}
-	if row.ParentKind == db.CustodyParentConversation {
-		row.ParentMachine = "" // a conversation is named by its session id alone
-	}
 	if ctx == nil || ctx.Err() != nil {
 		ctx = s.runCtx()
 	}
@@ -86,14 +83,31 @@ func (s *Service) noteTodoCustody(ctx context.Context, todoID, machine, session,
 		ParentSession: parent, Origin: "todo", TodoID: todoID})
 }
 
-// custodyParentKind tells whether the party machine/session that started an agent is an assistant conversation
-// (main, a leader, or a session the hub lists as the assistant's) or an agent.
+// custodyParentKind tells whether the party machine/session that started an agent is an assistant conversation or an
+// agent, from what the manager holds in memory: it runs on launch paths, so it never calls a computer. Main and the
+// leaders are conversations; a session the node lists says what it is; a session a launch or an open to-do names is an
+// agent. A party none of them tells is read as a conversation, the usual dispatcher; its machine is kept either way.
 func (s *Service) custodyParentKind(ctx context.Context, machine, session string) string {
-	if s.isMain(ctx, session) || s.isLeader(ctx, session) || machine == "" ||
-		s.isAssistantConversation(ctx, machine, session) {
+	if machine == "" || s.isMain(ctx, session) || s.isLeader(ctx, session) {
 		return db.CustodyParentConversation
 	}
-	return db.CustodyParentAgent
+	if row, ok := s.nodeSession(machine, session); ok {
+		if row.Assistant {
+			return db.CustodyParentConversation
+		}
+		return db.CustodyParentAgent
+	}
+	key := [2]string{machine, session}
+	s.fleet.subagentsMu.RLock()
+	_, launched := s.fleet.subagents[key]
+	s.fleet.subagentsMu.RUnlock()
+	s.todos.mu.RLock()
+	_, working := s.todos.activeBySession[key]
+	s.todos.mu.RUnlock()
+	if launched || working {
+		return db.CustodyParentAgent
+	}
+	return db.CustodyParentConversation
 }
 
 // custodyRows are the records of the agent machine/session, the one that decides first: a to-do the agent works for
@@ -125,11 +139,6 @@ func (s *Service) custodyRows(ctx context.Context, machine, session string) []db
 			ParentMachine: link.ParentMachine, ParentSession: link.ParentSession,
 			Origin: link.Origin, A2ATaskID: link.A2ATaskID,
 		})
-	}
-	for i := range rows {
-		if rows[i].ParentKind == db.CustodyParentConversation {
-			rows[i].ParentMachine = ""
-		}
 	}
 	return rows
 }
@@ -188,52 +197,40 @@ func (s *Service) custodyChain(ctx context.Context, machine, session string) (cu
 		}
 		m, sid = first.ParentMachine, first.ParentSession
 	}
-	facts := make([]custodyadapt.Custody, 0, len(rows))
+	var facts custodyadapt.Facts
 	for _, r := range rows {
-		facts = append(facts, custodyadapt.Custody{ChildMachine: r.ChildMachine, ChildSession: r.ChildSession,
-			Parent: custodyadapt.Record{Kind: r.ParentKind, Machine: r.ParentMachine, Session: r.ParentSession}})
+		facts.Link(custodyadapt.Record{Kind: db.CustodyParentAgent, Machine: r.ChildMachine, Session: r.ChildSession},
+			custodyadapt.Record{Kind: r.ParentKind, Machine: r.ParentMachine, Session: r.ParentSession})
 	}
-	chain, f := kitoutcome.Unpack(custodyadapt.Resolve(main, machine, session, facts, s.custodyPlaces(ctx, conversations)))
+	s.custodyPlaces(ctx, conversations, &facts)
+	child := custodyadapt.Record{Kind: db.CustodyParentAgent, Machine: machine, Session: session}
+	chain, f := kitoutcome.Unpack(custodyadapt.Resolve(main, child, &facts))
 	return chain, f == nil
 }
 
-// custodyPlaces are the spaces of conversations and of every leader: a leader in a space is that space's lead, which
-// answers for every conversation's agents there.
-func (s *Service) custodyPlaces(ctx context.Context, conversations map[string]bool) []custodyadapt.Place {
+// custodyPlaces adds to facts the spaces of conversations and of every leader: a leader in a space is that space's
+// lead, which answers for every conversation's agents there. Leads go first (custody.NewLedger keeps the first lead).
+func (s *Service) custodyPlaces(ctx context.Context, conversations map[string]bool, facts *custodyadapt.Facts) {
 	cfg := s.settings(ctx)
 	ids := make([]string, 0, len(conversations)+len(cfg.Leaders))
 	for c := range conversations {
 		ids = append(ids, c)
 	}
-	for _, l := range cfg.Leaders {
-		if l != cfg.Main {
-			ids = append(ids, l)
-		}
-	}
+	ids = append(ids, cfg.Leaders...)
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
 	ids = slices.DeleteFunc(ids, func(id string) bool { return id == "" || id == cfg.Main })
 	if len(ids) == 0 {
-		return nil
+		return
 	}
 	told := s.conversationSpaces(ctx, ids)
-	var places []custodyadapt.Place
-	for _, id := range ids {
-		if t := told[id]; t.known && t.space != "" {
-			places = append(places, custodyadapt.Place{Conversation: id, Space: t.space, Lead: s.isLeader(ctx, id)})
+	for _, lead := range []bool{true, false} {
+		for _, id := range ids {
+			if t := told[id]; t.known && t.space != "" && s.isLeader(ctx, id) == lead {
+				facts.Place(id, t.space, lead)
+			}
 		}
 	}
-	// A lead listed first wins its space (custody.NewLedger keeps the first lead room).
-	slices.SortStableFunc(places, func(a, b custodyadapt.Place) int {
-		switch {
-		case a.Lead == b.Lead:
-			return 0
-		case a.Lead:
-			return -1
-		}
-		return 1
-	})
-	return places
 }
 
 // custodyLevels is the chain of the agent machine/session as rows, nearest first; nil when no record names it.
