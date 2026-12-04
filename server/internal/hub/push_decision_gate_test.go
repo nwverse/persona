@@ -151,12 +151,14 @@ func TestDecisionGateOffAllowsThreeClassesAndSuppressesRoutineNotifyUser(t *test
 	for _, sess := range []string{"main-conv", "routine-conv", "supervisor-conv"} {
 		n := gradingNotifyUserPush(sess, "")
 		n.ID = "ntf_progress_" + sess
+		// Use content distinct from the P0 alert so the decision gate evaluates this notice (#22451).
+		n.Body = "The build is still running."
 		out, err = h.deliverPushFrom(assistantwire.AssistantID, n)
 		if err != nil {
 			t.Fatalf("deliverPushFrom(%s): %v", sess, err)
 		}
-		if heldOf(out) == "" {
-			t.Fatalf("uncategorized notify_user from %s rang phone with push grading off (held=%q, want non-empty reason)", sess, heldOf(out))
+		if reason := heldOf(out); reason != assistantwire.PushHeldDecisionGate {
+			t.Fatalf("uncategorized notify_user from %s held with %q, want %q", sess, reason, assistantwire.PushHeldDecisionGate)
 		}
 		if out.devices != 0 {
 			t.Fatalf("uncategorized notify_user from %s reported devices=%d, want 0", sess, out.devices)
