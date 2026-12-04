@@ -489,6 +489,17 @@ export struct AssistantSearchSheet {
     return phoneSearchExcerpt(hit.snippet, hit.ranges, this.env.fontScale);
   }
 
+  private clearSearchQuery(): void {
+    this.query = '';
+    this.ragAnswer = undefined;
+    this.ragLoading = false;
+    this.ragSeq++;
+    this.visualSeq++;
+    this.scheduleLocalArchiveSearch();
+    this.scheduleVisualSearch();
+    this.scheduleRemoteSearch();
+  }
+
   private openArchiveHit(hit: ArchiveSearchHit): void {
     const row = this.model.rowFromArchiveHit(hit);
     if (!row) return;
@@ -628,6 +639,7 @@ export struct AssistantSearchSheet {
                 .constraintSize({ minHeight: Tokens.controlCompact })
                 .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
                 .backgroundColor(Colors.needsWash)
+                .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
                 .onClick(() => this.openRagCitation(cit))
                 .id('assistant.search.rag.cite.' + String(cit.index))
               },
@@ -891,13 +903,7 @@ export struct AssistantSearchSheet {
         .accessibilityText(tr('clear'))
         .onClick(() => {
           Haptics.tap();
-          this.query = '';
-          this.ragAnswer = undefined;
-          this.ragLoading = false;
-          this.ragSeq++;
-          this.scheduleLocalArchiveSearch();
-          this.scheduleVisualSearch();
-          this.scheduleRemoteSearch();
+          this.clearSearchQuery();
         })
         .id('assistant.search.clear')
       }
@@ -1107,12 +1113,7 @@ export struct AssistantSearchSheet {
                 actionLabel: this.query.trim() ? tr('craft_empty_clear_search') : '',
                 identity: 'assistant.search.visual.empty',
                 onAction: () => {
-                  this.query = '';
-                  this.ragAnswer = undefined;
-                  this.ragLoading = false;
-                  this.scheduleLocalArchiveSearch();
-                  this.scheduleVisualSearch();
-                  this.scheduleRemoteSearch();
+                  this.clearSearchQuery();
                 }
               })
             }
@@ -1159,12 +1160,7 @@ export struct AssistantSearchSheet {
                 actionLabel: this.query.trim() ? tr('craft_empty_clear_search') : '',
                 identity: 'assistant.search.empty',
                 onAction: () => {
-                  this.query = '';
-                  this.ragAnswer = undefined;
-                  this.ragLoading = false;
-                  this.scheduleLocalArchiveSearch();
-                  this.scheduleVisualSearch();
-                  this.scheduleRemoteSearch();
+                  this.clearSearchQuery();
                 }
               })
             }
@@ -1236,9 +1232,7 @@ export struct AssistantSearchSheet {
                 actionLabel: this.query.trim() ? tr('craft_empty_clear_search') : '',
                 identity: 'assistant.search.empty',
                 onAction: () => {
-                  this.query = '';
-                  this.scheduleLocalArchiveSearch();
-                  this.scheduleRemoteSearch();
+                  this.clearSearchQuery();
                 }
               })
             }

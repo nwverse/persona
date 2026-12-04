@@ -124,6 +124,7 @@ export interface RankVisualSearchOptions {
   readonly hubId: string;
   readonly managerId: string;
   readonly limit?: number;
+  readonly requireManifest?: boolean;
 }
 
 export function utf8ByteLength(text: string): number {
@@ -594,12 +595,13 @@ export function rankVisualSearchHits(options: RankVisualSearchOptions): VisualSe
     scopedManifest.push(entry);
   }
 
+  const requireManifest = options.requireManifest !== false;
   const merged = new Map<string, VisualSearchHit>();
   for (let i = 0; i < options.visionHits.length; i++) {
     const raw = options.visionHits[i];
     if (!raw.imagePath || raw.scope !== expectedScope) continue;
     const meta = manifestByPath.get(raw.imagePath);
-    if (manifestByPath.size > 0 && !meta) continue;
+    if (requireManifest && !meta) continue;
     const clampedSim = Number.isFinite(raw.similarity) ? Math.max(-1, Math.min(1, raw.similarity)) : 0;
     const fileLabel = raw.imagePath.split('/').pop() || raw.imagePath;
     merged.set(raw.imagePath, {

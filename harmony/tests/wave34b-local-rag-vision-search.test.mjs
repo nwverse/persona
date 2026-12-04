@@ -1,8 +1,10 @@
 import { registerSnapshotTaskpool } from './support/session-snapshot-taskpool.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { stopClientTimers, testFixture } from './support/test-resources.mjs';
 
@@ -643,8 +645,10 @@ test('LocalAiBridge: 2in1 localChatModel/rag vs phone/tablet extractive fallback
   assert.ok(Buffer.byteLength(chatCalls[0].info.content, 'utf8') <= 4000);
   assert.match(localModelRes.answer, /Grounded answer/);
 
-  // 3. 2in1: RAG + Retrieval + LocalChatModel = true -> uses rag_kit and closes session
+  // 3. 2in1: RAG + Retrieval + LocalChatModel = true -> uses rag_kit (passes scrubbed user question, scrubs RagSession streamChat prompts, closes session)
   let ragClosed = false;
+  let capturedRagQuestion = '';
+  const capturedStreamChatPrompts = [];
   setLocalAiCapabilityProbeForTest((cap) =>
     cap === 'SystemCapability.DataAugmentation.RAG' ||
     cap === 'SystemCapability.DataAugmentation.Retrieval' ||
@@ -654,13 +658,19 @@ test('LocalAiBridge: 2in1 localChatModel/rag vs phone/tablet extractive fallback
     localChatModel: {
       async init() { return true; },
       async chat(info, _cfg, cb) {
+        capturedStreamChatPrompts.push(info.content);
         cb(undefined, { questionId: info.questionId, content: 'LLM ok', isFinished: true });
       }
     },
     rag: {
-      async createRagSession(_ctx, _cfg) {
+      async createRagSession(_ctx, cfg) {
         return {
-          async streamRun(_q, _runCfg, cb) {
+          async streamRun(q, _runCfg, cb) {
+            capturedRagQuestion = q;
+            await cfg.llm.streamChat(
+              'Raw FTS row with Bearer raw_fts_secret_999 and sk-rawftssecret123456',
+              () => {}
+            );
             cb(undefined, { type: 2, answer: { chunk: 'RAG kit answer [1].' }, isFinished: true });
             return 1;
           },
@@ -671,7 +681,7 @@ test('LocalAiBridge: 2in1 localChatModel/rag vs phone/tablet extractive fallback
     }
   });
   const ragRes = await bridge.answerFromArchive({
-    query: 'What does Wave 34B add?',
+    query: 'What does Wave 34B add? Bearer query_secret_123',
     hits: sampleHits,
     hubId: 'hubA',
     managerId: 'mgrA',
@@ -680,6 +690,59 @@ test('LocalAiBridge: 2in1 localChatModel/rag vs phone/tablet extractive fallback
   assert.equal(ragRes.engine, 'rag_kit');
   assert.equal(ragClosed, true);
   assert.match(ragRes.answer, /RAG kit answer/);
+  assert.equal(capturedRagQuestion.startsWith('Answer the question strictly'), false, 'streamRun must receive scrubbed user question, not finalPrompt');
+  assert.equal(capturedRagQuestion.includes('query_secret_123'), false);
+  assert.match(capturedRagQuestion, /What does Wave 34B add\?/);
+  assert.equal(capturedStreamChatPrompts.length, 1);
+  assert.equal(capturedStreamChatPrompts[0].includes('raw_fts_secret_999'), false, 'streamChat must redact raw FTS secrets before localChatModel.chat');
+  assert.equal(capturedStreamChatPrompts[0].includes('sk-rawftssecret123456'), false);
+
+  // 3b. retrieveWithKit reads recalled fields from item.columns[...] per API 26 RdbRecords/ItemInfo
+  setLocalAiCapabilityProbeForTest((cap) => cap === 'SystemCapability.DataAugmentation.Retrieval');
+  setLocalAiAdaptersForTest({
+    retrieval: {
+      async getRetriever() {
+        return {
+          async retrieveRdb() {
+            return {
+              records: [
+                {
+                  primaryKey: 'r-1',
+                  score: 0.92,
+                  columns: {
+                    scope: scopeA,
+                    kind: 'knowledge',
+                    ref_id: 'kb-col-1',
+                    chat_key: 'projects',
+                    title: 'Column Title',
+                    body: 'Body from ItemInfo.columns'
+                  }
+                },
+                {
+                  primaryKey: 'r-other',
+                  score: 0.99,
+                  columns: {
+                    scope: archiveCore.buildArchiveScope('hubB', 'mgrA', 0),
+                    kind: 'message',
+                    ref_id: 'leak-col',
+                    chat_key: 'c1',
+                    title: 'Leak',
+                    body: 'Should be rejected'
+                  }
+                }
+              ]
+            };
+          }
+        };
+      }
+    }
+  });
+  const retrievedHits = await bridge.retrieveWithKit('Column', scopeA, 10);
+  assert.equal(retrievedHits.length, 1);
+  assert.equal(retrievedHits[0].refId, 'kb-col-1');
+  assert.equal(retrievedHits[0].kind, 'knowledge');
+  assert.equal(retrievedHits[0].title, 'Column Title');
+  assert.equal(retrievedHits[0].body, 'Body from ItemInfo.columns');
 
   // 4. VisionBase: index for hubA & hubB, search, purgeHub('hubA') deletes ONLY hubA via deleteImage, NEVER clearData()
   const inserted = [];
@@ -743,14 +806,48 @@ test('LocalAiBridge: 2in1 localChatModel/rag vs phone/tablet extractive fallback
   assert.equal(hitsB.length, 1);
   assert.equal(hitsB[0].imagePath, '/cache/hubB/diagram-2.png');
 
+  // Regression #5b: requireManifest rejects stale unpurged native visionHits even when manifest is empty
+  const staleNativeOnly = ragCore.rankVisualSearchHits({
+    query: 'architecture diagram',
+    visionHits: [{ imagePath: '/cache/hubA/stale-unpurged.png', scope: ragCore.toAlphanumericVisionScope('hubA', 'mgrA'), similarity: 0.99 }],
+    manifestEntries: [],
+    hubId: 'hubA',
+    managerId: 'mgrA',
+    requireManifest: true
+  });
+  assert.deepEqual(staleNativeOnly, []);
+
+  // Regression #5a: late initialize() after purgeHub() prunes retired hub from prefs and never resurrects it
+  const lateBridge = new LocalAiBridge();
+  const lateScopeA = ragCore.toAlphanumericVisionScope('hubLate', 'mgrA');
+  const prefsBucket = new Map();
+  prefsBucket.set('hub:hubLate', JSON.stringify([{
+    imagePath: '/cache/hubLate/old.png',
+    scope: lateScopeA,
+    hubId: 'hubLate',
+    managerId: 'mgrA',
+    sessionId: 's1',
+    machineId: 'm1',
+    itemId: 'i1',
+    title: 'Old Diagram',
+    caption: 'architecture diagram',
+    updatedAt: 100
+  }]));
+  mockEnv.prefsStore.set('persona_local_ai_vision_v1', prefsBucket);
+  await lateBridge.purgeHub('hubLate');
+  await lateBridge.initialize({});
+  assert.deepEqual(await lateBridge.searchImages('hubLate', 'mgrA', 'architecture diagram'), []);
+  assert.equal(prefsBucket.has('hub:hubLate'), false);
+
   await bridge.release();
   assert.equal(released, true);
 
-  // Also verify non-comment source code of LocalAiBridge.ets never invokes clearData()
+  // Also verify non-comment source code of LocalAiBridge.ets never invokes clearData() and has no top-level extends rag.ChatLLM
   const bridgeNoComments = readEts('platform/LocalAiBridge.ets')
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/\/\/[^\n]*/g, '');
   assert.equal(/\bclearData\s*\(/.test(bridgeNoComments), false, 'LocalAiBridge.ets must never call clearData()');
+  assert.equal(/extends\s+rag\.ChatLLM/.test(bridgeNoComments), false, 'LocalAiBridge.ets must not declare top-level extends rag.ChatLLM');
 
   setLocalAiAdaptersForTest(undefined);
   setLocalAiCapabilityProbeForTest(undefined);
@@ -932,10 +1029,13 @@ test('UI wiring, ArkUI V2 / 4-Morph / design-system compliance, and 4-locale loc
   assert.match(searchSrc, /assistant\.search\.rag\.ask/);
   assert.match(searchSrc, /assistant\.search\.rag\.answer/);
   assert.match(searchSrc, /assistant\.search\.rag\.cite\./);
+  assert.match(searchSrc, /ButtonStyles\.barTouchRegion\(Tokens\.controlCompact\)/);
   assert.match(searchSrc, /assistant\.search\.scope\.visual/);
   assert.match(searchSrc, /selectScope[\s\S]*this\.localArchiveHits\s*=\s*\[\]/);
   assert.match(searchSrc, /selectScope[\s\S]*this\.visualHits\s*=\s*\[\]/);
   assert.match(searchSrc, /selectScope[\s\S]*this\.ragAnswer\s*=\s*undefined/);
+  assert.match(searchSrc, /clearSearchQuery\s*\(\)[\s\S]*this\.ragAnswer\s*=\s*undefined[\s\S]*this\.ragLoading\s*=\s*false[\s\S]*this\.ragSeq\+\+/);
+  assert.equal((searchSrc.match(/this\.clearSearchQuery\(\)/g) || []).length >= 4, true, 'clear button and all 3 empty-state actions must invoke clearSearchQuery()');
   assert.equal(/ForEach\([\s\S]*JSON\.stringify/.test(searchSrc), false, 'ForEach keys must never use JSON.stringify');
 
   // SettingsPage Diagnostics row
@@ -970,4 +1070,77 @@ test('UI wiring, ArkUI V2 / 4-Morph / design-system compliance, and 4-locale loc
       assert.deepEqual(locPh, basePh, `placeholder mismatch for ${loc}:${key}`);
     }
   }
+});
+
+test('Regression #1: LocalAiBridge.ets loads cleanly when @kit.DataAugmentationKit and @kit.CoreVisionKit export {} (rag/localChatModel/retrieval/textSearchImage all undefined)', () => {
+  const bridgeUrl = new URL('../entry/src/main/ets/platform/LocalAiBridge.ets', import.meta.url).href;
+  const script = `
+    import assert from 'node:assert/strict';
+    import { existsSync, readFileSync } from 'node:fs';
+    import { registerHooks, stripTypeScriptTypes } from 'node:module';
+
+    registerHooks({
+      resolve(specifier, context, next) {
+        if (specifier.startsWith('@kit.') || specifier.startsWith('@ohos.') || specifier.endsWith('.so')) {
+          return { url: 'undef-kit:' + specifier, shortCircuit: true };
+        }
+        if (context.parentURL?.includes('/entry/src/main/ets/') && specifier.startsWith('.')) {
+          if (/\.(?:ts|ets)$/.test(specifier)) {
+            return { url: new URL(specifier, context.parentURL).href, shortCircuit: true };
+          }
+          const base = new URL(specifier, context.parentURL);
+          const target = existsSync(new URL(base.href + '.ts')) ? base.href + '.ts' : base.href + '.ets';
+          return { url: target, shortCircuit: true };
+        }
+        if (context.parentURL?.endsWith('.ts') && specifier.startsWith('.')) {
+          const target = specifier.endsWith('.ts') ? specifier : specifier + '.ts';
+          return { url: new URL(target, context.parentURL).href, shortCircuit: true };
+        }
+        return next(specifier, context);
+      },
+      load(url, context, next) {
+        if (url === 'undef-kit:@kit.DataAugmentationKit' || url === 'undef-kit:@kit.CoreVisionKit') {
+          return { format: 'module', shortCircuit: true, source: 'export const rag = undefined; export const localChatModel = undefined; export const retrieval = undefined; export const textSearchImage = undefined; export default {};' };
+        }
+        if (url.startsWith('undef-kit:')) {
+          return { format: 'module', shortCircuit: true, source: 'export const relationalStore = { SecurityLevel: { S3: 3 } }; export const preferences = { async getPreferences() { return { getAllSync: () => ({}), putSync() {}, deleteSync() {}, async flush() {} }; } }; export const common = {}; export default {};' };
+        }
+        if (url.endsWith('.ets') || url.endsWith('.ts')) {
+          return { format: 'module', shortCircuit: true, source: stripTypeScriptTypes(readFileSync(new URL(url), 'utf8'), { mode: 'transform' }) };
+        }
+        return next(url, context);
+      }
+    });
+
+    const { LocalAiBridge } = await import(${JSON.stringify(bridgeUrl)});
+    const bridge = new LocalAiBridge();
+    await bridge.initialize({});
+    const ans = await bridge.answerFromArchive({
+      query: 'deploy',
+      hits: [{
+        scope: JSON.stringify(['hubA', 'mgrA', 0]),
+        kind: 'message',
+        refId: 'm1',
+        chatKey: JSON.stringify(['conversation', 'm1', 'chat-1']),
+        title: 'Deploy',
+        body: 'Deploy safely offline.',
+        timestamp: 100,
+        score: 50,
+        snippet: 'Deploy safely offline.',
+        ranges: []
+      }],
+      hubId: 'hubA',
+      managerId: 'mgrA',
+      expectedEpoch: 0
+    });
+    assert.equal(ans.engine, 'extractive_fallback');
+    assert.match(ans.answer, /Deploy safely offline/);
+    assert.deepEqual(await bridge.searchImages('hubA', 'mgrA', 'deploy'), []);
+  `;
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
+    encoding: 'utf8',
+    timeout: 15000
+  });
+  assert.equal(res.status, 0, `subprocess failed:\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
 });

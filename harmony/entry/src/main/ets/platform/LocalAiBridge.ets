@@ -1,8 +1,9 @@
 import { common } from '@kit.AbilityKit';
 import { preferences, relationalStore } from '@kit.ArkData';
-import type { AsyncCallback, BusinessError, Callback } from '@kit.BasicServicesKit';
-import { localChatModel, rag, retrieval } from '@kit.DataAugmentationKit';
+import type { AsyncCallback, BusinessError } from '@kit.BasicServicesKit';
+import { localChatModel, retrieval } from '@kit.DataAugmentationKit';
 import { textSearchImage } from '@kit.CoreVisionKit';
+import type { RagSessionAdapterLike } from './RagSessionRunner';
 import type { ArchiveSearchHit } from '../core/OfflineArchiveSearch';
 import type {
   LocalRagAnswer,
@@ -40,9 +41,7 @@ export interface LocalChatModelAdapterLike {
   ): Promise<void>;
 }
 
-export interface RagKitAdapterLike {
-  createRagSession(context: common.Context, config: rag.Config): Promise<rag.RagSession>;
-}
+export type RagKitAdapterLike = RagSessionAdapterLike;
 
 export interface RetrievalKitAdapterLike {
   getRetriever(config: retrieval.RetrievalConfig): Promise<retrieval.Retriever>;
@@ -155,37 +154,6 @@ function withTimeout<T>(work: Promise<T>, timeoutMs: number, label: string): Pro
   });
 }
 
-class LocalModelRagBridge extends rag.ChatLLM {
-  private readonly chatRunner: (prompt: string) => Promise<string>;
-  private readonly cancelledIds: Set<number> = new Set();
-  private seqId: number = 1;
-
-  constructor(chatRunner: (prompt: string) => Promise<string>) {
-    super();
-    this.chatRunner = chatRunner;
-  }
-
-  async streamChat(query: string, callback: Callback<rag.LLMStreamAnswer>): Promise<rag.LLMRequestInfo> {
-    const chatId = this.seqId++;
-    if (this.seqId > 2147483640) this.seqId = 1;
-    try {
-      const text = await this.chatRunner(query);
-      if (this.cancelledIds.has(chatId)) {
-        this.cancelledIds.delete(chatId);
-        return { chatId, status: rag.LLMRequestStatus.LLM_REQUEST_ERROR };
-      }
-      callback({ isFinished: true, chunk: text });
-      return { chatId, status: rag.LLMRequestStatus.LLM_SUCCESS };
-    } catch (_) {
-      return { chatId, status: rag.LLMRequestStatus.LLM_REQUEST_ERROR };
-    }
-  }
-
-  cancel(chatId: number): void {
-    this.cancelledIds.add(chatId);
-  }
-}
-
 export class LocalAiBridge {
   private context: common.Context | undefined;
   private prefs: preferences.Preferences | undefined;
@@ -199,24 +167,34 @@ export class LocalAiBridge {
 
   async initialize(context: common.Context): Promise<void> {
     this.context = context;
-    if (this.prefs) return;
-    try {
-      const store = await preferences.getPreferences(context, VISION_PREFS_NAME);
-      this.prefs = store;
-      await this.loadManifestsFromPrefs(store);
-    } catch (err) {
-      this.lastError = errorSummary(err as Object);
-    }
+    await this.queueWork(async (): Promise<void> => {
+      if (this.prefs) return;
+      try {
+        const store = await preferences.getPreferences(context, VISION_PREFS_NAME);
+        this.prefs = store;
+        await this.loadManifestsFromPrefs(store);
+      } catch (err) {
+        this.lastError = errorSummary(err as Object);
+      }
+    });
   }
 
   private async loadManifestsFromPrefs(store: preferences.Preferences): Promise<void> {
     try {
       const allObj = store.getAllSync() as Record<string, Object>;
       const keys = Object.keys(allObj);
+      let pruned = false;
       for (let i = 0; i < keys.length; i++) {
         const key = keys[i];
         if (!key.startsWith(VISION_HUB_KEY_PREFIX)) continue;
         const hubId = decodeURIComponent(key.slice(VISION_HUB_KEY_PREFIX.length));
+        if (this.retiredHubs.has(hubId)) {
+          try {
+            store.deleteSync(key);
+            pruned = true;
+          } catch (_) {}
+          continue;
+        }
         const raw = allObj[key];
         if (typeof raw !== 'string' || !raw) continue;
         const parsed = JSON.parse(raw) as Object;
@@ -245,6 +223,9 @@ export class LocalAiBridge {
         if (entries.length > 0) {
           this.manifestByHub.set(hubId, entries);
         }
+      }
+      if (pruned) {
+        await store.flush();
       }
     } catch (_) {
       // Ignore corrupt manifest cache rather than blocking app boot.
@@ -285,11 +266,6 @@ export class LocalAiBridge {
       return;
     }
     await localChatModel.chat(info, config, callback);
-  }
-
-  private async callCreateRagSession(context: common.Context, config: rag.Config): Promise<rag.RagSession> {
-    if (testAdapters?.rag) return await testAdapters.rag.createRagSession(context, config);
-    return await rag.createRagSession(context, config);
   }
 
   private async callGetRetriever(config: retrieval.RetrievalConfig): Promise<retrieval.Retriever> {
@@ -416,17 +392,30 @@ export class LocalAiBridge {
       const hits: ArchiveSearchHit[] = [];
       for (let i = 0; i < rawRecords.length; i++) {
         const rec = rawRecords[i] as Record<string, Object>;
-        const recScope = typeof rec['scope'] === 'string' ? rec['scope'] as string : '';
+        const colsObj = rec['columns'];
+        const cols: Record<string, Object> =
+          colsObj && typeof colsObj === 'object' && !Array.isArray(colsObj)
+            ? (colsObj as Record<string, Object>)
+            : rec;
+        const readCol = (name: string): string => {
+          const fromCols = cols[name];
+          if (typeof fromCols === 'string') return fromCols;
+          const fromTop = rec[name];
+          return typeof fromTop === 'string' ? fromTop : '';
+        };
+        const recScope = readCol('scope');
         if (recScope !== scope) continue;
-        const kindRaw = typeof rec['kind'] === 'string' ? rec['kind'] as string : 'message';
+        const kindRaw = readCol('kind') || 'message';
         const kind = kindRaw === 'conversation' || kindRaw === 'knowledge' ? kindRaw : 'message';
-        const body = typeof rec['body'] === 'string' ? rec['body'] as string : '';
-        const title = typeof rec['title'] === 'string' ? rec['title'] as string : '';
+        const body = readCol('body');
+        const title = readCol('title');
+        const refId = readCol('ref_id') || (typeof rec['primaryKey'] === 'string' ? rec['primaryKey'] as string : String(i));
+        const chatKey = readCol('chat_key');
         hits.push({
           scope: recScope,
           kind,
-          refId: typeof rec['ref_id'] === 'string' ? rec['ref_id'] as string : String(i),
-          chatKey: typeof rec['chat_key'] === 'string' ? rec['chat_key'] as string : '',
+          refId,
+          chatKey,
           title,
           body,
           timestamp: 0,
@@ -456,12 +445,31 @@ export class LocalAiBridge {
     }
   }
 
-  private async invokeLocalChatModel(prompt: string): Promise<string> {
+  private async scrubPromptForModel(
+    rawPrompt: string,
+    extraRedactor?: (prompt: string) => Promise<string>
+  ): Promise<string> {
+    let scrubbed = redactSecretsForLocalInference(rawPrompt).redactedText;
+    if (extraRedactor) {
+      try {
+        const fromVault = await extraRedactor(scrubbed);
+        if (fromVault) {
+          scrubbed = redactSecretsForLocalInference(fromVault).redactedText;
+        }
+      } catch (_) {}
+    }
+    return utf8ByteLength(scrubbed) > RAG_MAX_PROMPT_BYTES
+      ? truncateToUtf8Bytes(scrubbed, RAG_MAX_PROMPT_BYTES)
+      : scrubbed;
+  }
+
+  private async invokeLocalChatModel(
+    prompt: string,
+    extraRedactor?: (prompt: string) => Promise<string>
+  ): Promise<string> {
     const ready = await this.ensureLocalChatModelReady();
     if (!ready) throw new Error('local_chat_unavailable');
-    const boundedPrompt = utf8ByteLength(prompt) > RAG_MAX_PROMPT_BYTES
-      ? truncateToUtf8Bytes(prompt, RAG_MAX_PROMPT_BYTES)
-      : prompt;
+    const boundedPrompt = await this.scrubPromptForModel(prompt, extraRedactor);
     const questionId = this.nextQuestionId();
 
     return await withTimeout(
@@ -503,86 +511,24 @@ export class LocalAiBridge {
     );
   }
 
-  private async invokeRagSession(prompt: string, scope: string): Promise<string> {
+  private async invokeRagSession(
+    question: string,
+    scope: string,
+    extraRedactor?: (prompt: string) => Promise<string>
+  ): Promise<string> {
     if (!this.isRagSupported() || !this.isRetrievalSupported() || !this.isLocalChatModelSupported() || !this.context) {
       throw new Error('rag_kit_unavailable');
     }
-    const llm = new LocalModelRagBridge((q: string): Promise<string> => this.invokeLocalChatModel(q));
-    const dbConfig: retrieval.DbConfig = {
-      name: ARCHIVE_DB_NAME,
-      securityLevel: relationalStore.SecurityLevel.S3
-    };
-    const config: rag.Config = {
-      llm,
-      retrievalConfig: {
-        channelConfigs: [{
-          channelType: retrieval.ChannelType.INVERTED_INDEX_DATABASE,
-          context: this.context,
-          dbConfig
-        }]
-      },
-      retrievalCondition: {
-        recallConditions: [{
-          ftsTableName: 'archive_fts',
-          fromClause: 'archive_fts',
-          primaryKey: ['ref_id'],
-          responseColumns: ['scope', 'kind', 'ref_id', 'chat_key', 'title', 'body'],
-          filters: [{
-            columns: ['scope'],
-            operator: retrieval.Operator.OP_EQ,
-            filterValue: scope
-          }],
-          deepSize: 8
-        }],
-        resultCount: 5
-      }
-    };
-
-    const session = await withTimeout(
-      this.callCreateRagSession(this.context, config),
-      LOCAL_AI_TIMEOUT_MS,
-      'rag_create_timeout'
-    );
-    try {
-      const question = truncateToUtf8Bytes(prompt, 1000);
-      return await withTimeout(
-        new Promise<string>((resolve, reject) => {
-          let settled = false;
-          let answerBuf = '';
-          session.streamRun(
-            question,
-            { answerTypes: [rag.StreamType.ANSWER] },
-            (err: BusinessError, stream: rag.Stream) => {
-              if (err) {
-                if (!settled) {
-                  settled = true;
-                  reject(new Error(errorSummary(err as Object)));
-                }
-                return;
-              }
-              if (stream && stream.type === rag.StreamType.ANSWER && stream.answer && typeof stream.answer.chunk === 'string') {
-                answerBuf += stream.answer.chunk;
-              }
-              if (stream && stream.isFinished && !settled) {
-                settled = true;
-                resolve(answerBuf.trim());
-              }
-            }
-          ).catch((err: Object) => {
-            if (!settled) {
-              settled = true;
-              reject(new Error(errorSummary(err)));
-            }
-          });
-        }),
-        LOCAL_AI_TIMEOUT_MS,
-        'rag_stream_timeout'
-      );
-    } finally {
-      try {
-        await session.close();
-      } catch (_) {}
-    }
+    const scrubbedQuestion = await this.scrubPromptForModel(question, extraRedactor);
+    const runner = await import('./RagSessionRunner');
+    return await runner.runRagKitSession({
+      context: this.context,
+      question: truncateToUtf8Bytes(scrubbedQuestion, 1000),
+      scope,
+      timeoutMs: LOCAL_AI_TIMEOUT_MS,
+      chatRunner: (ragPrompt: string): Promise<string> => this.invokeLocalChatModel(ragPrompt, extraRedactor),
+      adapter: testAdapters?.rag
+    });
   }
 
   async answerFromArchive(options: AnswerFromArchiveOptions): Promise<LocalRagAnswer> {
@@ -609,23 +555,12 @@ export class LocalAiBridge {
       });
     }
 
-    let finalPrompt = assembled.prompt;
-    if (options.redactPrompt) {
-      try {
-        const extraRedacted = await options.redactPrompt(finalPrompt);
-        if (extraRedacted) {
-          finalPrompt = utf8ByteLength(extraRedacted) > RAG_MAX_PROMPT_BYTES
-            ? truncateToUtf8Bytes(extraRedacted, RAG_MAX_PROMPT_BYTES)
-            : extraRedacted;
-        }
-      } catch (_) {}
-    }
-
+    const finalPrompt = await this.scrubPromptForModel(assembled.prompt, options.redactPrompt);
     const firstScope = assembled.citations[0].scope;
 
     if (this.isRagSupported() && this.isRetrievalSupported() && this.isLocalChatModelSupported() && this.context) {
       try {
-        const ragText = await this.invokeRagSession(finalPrompt, firstScope);
+        const ragText = await this.invokeRagSession(queryClean, firstScope, options.redactPrompt);
         if (ragText) {
           const cleanOut = redactSecretsForLocalInference(ragText).redactedText;
           this.lastError = '';
@@ -647,7 +582,7 @@ export class LocalAiBridge {
 
     if (this.isLocalChatModelSupported()) {
       try {
-        const modelText = await this.invokeLocalChatModel(finalPrompt);
+        const modelText = await this.invokeLocalChatModel(finalPrompt, options.redactPrompt);
         if (modelText) {
           const cleanOut = redactSecretsForLocalInference(modelText).redactedText;
           this.lastError = '';
@@ -743,6 +678,8 @@ export class LocalAiBridge {
     if (this.retiredHubs.has(cleanHub)) return false;
 
     let visionIndexed = false;
+    // `@hms.ai.vision.textSearchImage.insertImage` rejects paths > 128 chars with error 1013100001
+    // (long cache paths such as TranscriptImage thumbnails still work via manifest metadata search).
     if (this.isVisionSearchSupported() && imagePath.length >= 1 && imagePath.length <= MAX_VISION_IMAGE_PATH_LEN) {
       const ready = await this.ensureVisionReady();
       if (ready) {
@@ -812,7 +749,8 @@ export class LocalAiBridge {
       manifestEntries,
       hubId: cleanHub,
       managerId: cleanMgr,
-      limit
+      limit,
+      requireManifest: true
     });
   }
 
