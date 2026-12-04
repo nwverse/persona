@@ -534,6 +534,32 @@ func TestResolveLegacyLauncherAliasAndSameExplicitChoices(t *testing.T) {
 		t.Fatalf("legacy launcher translation got %+v", got1)
 	}
 
+	// Explicit model alongside legacy launcher overrides the launcher's default model.
+	execOverride := domaintest.Ok(t, launch.NewExecutionDraftBuilder().
+		WithLauncher(mustAlias(t, "gw-codex")).
+		WithModel(mustQuery(t, "gpt-6.2-astra")).
+		Build())
+	draftOverride := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+		WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+		WithExecution(execOverride).
+		Build())
+	rOverride := domaintest.Ok(t, launch.Resolve(draftOverride, facts))
+	if gotO := launchtest.ReadResolved(rOverride); gotO.Runtime != "codex" || gotO.Model != "gpt-6.2-astra" || gotO.ModelSource != "explicit" {
+		t.Fatalf("launcher + explicit model got %+v", gotO)
+	}
+
+	// Unknown explicit launcher fails cleanly.
+	execBad := domaintest.Ok(t, launch.NewExecutionDraftBuilder().
+		WithLauncher(mustAlias(t, "no-such-launcher")).
+		Build())
+	draftBad := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+		WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+		WithExecution(execBad).
+		Build())
+	if code := domaintest.Fails(t, launch.Resolve(draftBad, facts)); code != "missing launch.launcher.unknown" {
+		t.Fatalf("unknown launcher = %q", code)
+	}
+
 	// Same explicit dimensions agree even if default model drifts.
 	exec2 := domaintest.Ok(t, launch.NewExecutionDraftBuilder().
 		WithRuntime(mustRuntime(t, "codex")).

@@ -577,8 +577,9 @@ func mergeLayers(draft LaunchDraft, facts LaunchFacts) (mergedDraft, Fail) {
 	// Capability precedence: Explicit > Preset > SpaceDefault > ModelConfig.
 	m.capability = pickCapability(draft.capability.level, presetOptCapability(hasPreset, preset), facts.spaceDefaults.capability, facts.modelDefaults.capability)
 
-	// Legacy launcher alias translation via specOfLauncher (fills missing runtime/channel and launcher defaults).
-	if !m.launcher.val.IsNone() && (m.runtime.val.IsNone() || m.channel.val.IsNone()) {
+	// Legacy launcher alias translation via specOfLauncher: a launcher from a higher-precedence layer
+	// outranks lower-precedence runtime/channel/model defaults while never overriding explicit dimensions.
+	if !m.launcher.val.IsNone() {
 		alias := unwrapLauncherAlias(m.launcher.val)
 		binding, ok := facts.findLauncher(alias)
 		if !ok {
@@ -589,16 +590,16 @@ func mergeLayers(draft LaunchDraft, facts LaunchFacts) (mergedDraft, Fail) {
 				}
 			}
 		} else {
-			if m.runtime.val.IsNone() {
+			if m.runtime.val.IsNone() || m.launcher.src.Outranks(m.runtime.src) {
 				m.runtime = sourcedRuntime{val: opt.Some(binding.runtime), src: m.launcher.src}
 			}
-			if m.channel.val.IsNone() {
+			if m.channel.val.IsNone() || m.launcher.src.Outranks(m.channel.src) {
 				m.channel = sourcedChannel{val: opt.Some(binding.channel), src: m.launcher.src}
 			}
-			if m.model.val.IsNone() && !binding.defaultModel.IsNone() {
+			if !binding.defaultModel.IsNone() && (m.model.val.IsNone() || m.launcher.src.Outranks(m.model.src)) {
 				m.model = sourcedModel{val: binding.defaultModel, src: SourceLauncherDefault()}
 			}
-			if m.effort.val.IsNone() && !binding.defaultEffort.IsNone() {
+			if !binding.defaultEffort.IsNone() && (m.effort.val.IsNone() || m.launcher.src.Outranks(m.effort.src)) {
 				m.effort = sourcedEffort{val: binding.defaultEffort, src: SourceLauncherDefault()}
 			}
 		}
