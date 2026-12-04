@@ -129,6 +129,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.connectorRoutes(api)
 	h.extensionRoutes(api)
 	h.webBundleRoutes(api)
+	h.notificationCategoryRoutes(api)
 	h.textLookupRoutes(api)
 	h.messagingRoutes(api)
 	h.adminExtensionRoutes(api) // with the old /api/v1/admin/plugins paths
@@ -496,7 +497,7 @@ func (h *Manager) requestHubCall(ctx context.Context, c extwire.HubCall) (extwir
 
 // Event takes the hub's extensions.* events (handled false: not one).
 func (h *Manager) Event(name string, params json.RawMessage) bool {
-	if name == extwire.EventWebBundleGrantRevoked {
+	if name == string(extwire.EventWebBundleGrantRevoked) {
 		var grant extwire.WebBundleGrantID
 		if json.Unmarshal(params, &grant) == nil && grant != "" {
 			h.webBundleUses.cancel(grant)
@@ -716,6 +717,10 @@ func (h *Manager) report() extwire.Report {
 	}
 	if ps := h.extensions; ps != nil {
 		r.PushGradingDeclared = true
+		// The alert categories with their switches go to the hub in the default language; the per-request route
+		// answers the same rows localized for the caller (#13402).
+		r.NotifyCategoriesDeclared = true
+		r.NotifyCategories = h.alertCategories(context.Background(), i18n.Default)
 		for _, p := range ps.reg.List() {
 			if !p.Record.Enabled || p.Problem != "" {
 				continue
