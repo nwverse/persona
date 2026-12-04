@@ -256,7 +256,7 @@ func TestAssistantRootGrantsARowToAnEarlierPR(t *testing.T) {
 }
 
 // Service's fields are its own and the unexported fields of the root structs it holds in place, by value or pointer.
-func TestAssistantRootCountsTheStateServiceHolds(t *testing.T) {
+func TestAssistantRootCountsServiceOwnFields(t *testing.T) {
 	files := map[string][]byte{
 		"service.go": []byte("package assistant\n\ntype Service struct {\n\tkb kbState\n\tpages *pageBook\n" +
 			"\tlist []item\n\tbyID map[string]item\n\tinline struct{ n int }\n\tprefs settingsBook\n\tbook\n" +
@@ -270,8 +270,7 @@ func TestAssistantRootCountsTheStateServiceHolds(t *testing.T) {
 		"kb_test.go": []byte("package assistant\n\ntype kbState struct{ fromATest int }\n"),
 	}
 	tree := plantedTree(t, files)
-	want := []string{"book", "book.n", "byID", "gen", "gen.v", "inline", "inline.n", "kb", "kb.disk", "kb.disk.owner",
-		"kb.disk.path", "kb.seen", "kb.sent", "list", "pages", "pages.again", "pages.open", "prefs", "prefs.cached"}
+	want := []string{"book", "byID", "gen", "inline", "kb", "list", "pages", "prefs"}
 	if got := tree.names["service_fields"]; !slices.Equal(got, want) {
 		t.Errorf("fields\n got %q\nwant %q", got, want)
 	}
@@ -283,14 +282,16 @@ func TestAssistantRootCountsTheStateServiceHolds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A field added to a struct Service holds is not a Service field; one added to Service is.
 	touched := map[string][]byte{"kb.go": []byte("package assistant\n\ntype kbState struct{ sent, seen, added int; disk kbDisk }\n\n" +
-		"type kbDisk struct{ path string }\n"), "service.go": files["service.go"]}
+		"type kbDisk struct{ path string }\n"), "service.go": []byte(strings.Replace(string(files["service.go"]),
+		"\tlist []item\n", "\tlist []item\n\tadded int\n", 1))}
 	part, _, err := measureAssistantRootWith(touched, types)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := part.names["service_fields"]; !slices.Contains(got, "kb.added") || !slices.Contains(got, "pages.open") ||
-		slices.Contains(got, "kb.disk.owner") {
+	if got := part.names["service_fields"]; !slices.Contains(got, "added") || slices.Contains(got, "kb.added") ||
+		len(got) != len(want)+1 {
 		t.Errorf("overlaid fields %q", got)
 	}
 }

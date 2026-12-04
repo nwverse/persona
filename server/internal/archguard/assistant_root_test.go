@@ -129,10 +129,9 @@ type assistantRootTypes map[string][]ast.Expr
 // declarations: scripts/test/assistant_root_pending.py gives the ratchet only the files a PR touched), and the files'
 // own declarations.
 //
-// The Service fields are Service's own and, recursively, the unexported fields of each root-package struct it holds by
-// value or by pointer (kbState, tasksState, the books), named "<field>.<sub>": state added to one of those is state
-// added to Service. An exported field there is a record's shape (a setting, a JSON body), not state, and is not counted;
-// a field of a slice, a map, a channel or another package's type is one field.
+// The Service fields are the ones declared in type Service struct, each build variant's (an embedded type is one field).
+// Fields of the structs Service holds (kbState, the books) are not counted: the owner's decision for #22545 limits the
+// fields of Service itself, and the line counts hold the rest once they turn hard.
 func measureAssistantRootWith(files map[string][]byte, fallback assistantRootTypes) (assistantRootTree,
 	assistantRootTypes, error) {
 	tree := assistantRootTree{counts: map[string]int{}, names: map[string][]string{}}
@@ -188,26 +187,15 @@ func measureAssistantRootWith(files map[string][]byte, fallback assistantRootTyp
 	return tree, types, nil
 }
 
-// serviceFieldNames are Service's fields and, recursively, those of the root structs it holds (measureAssistantRootWith),
-// sorted, each once.
+// serviceFieldNames are the fields declared in Service (measureAssistantRootWith), sorted, each once.
 func serviceFieldNames(lookup func(string) []ast.Expr) []string {
 	seen := map[string]bool{}
-	var walk func(prefix string, st *ast.StructType, stack []string)
-	walk = func(prefix string, st *ast.StructType, stack []string) {
-		for _, field := range st.Fields.List {
+	for _, st := range heldStructs(ast.NewIdent("Service"), lookup, nil) {
+		for _, field := range st.st.Fields.List {
 			for _, n := range fieldNames(field) {
-				if prefix != "" && ast.IsExported(n) {
-					continue // a record's shape (settings, a JSON body), not state of Service's
-				}
-				seen[prefix+n] = true
-				for _, held := range heldStructs(field.Type, lookup, stack) {
-					walk(prefix+n+".", held.st, append(slices.Clip(stack), held.name))
-				}
+				seen[n] = true
 			}
 		}
-	}
-	for _, st := range heldStructs(ast.NewIdent("Service"), lookup, nil) {
-		walk("", st.st, []string{"Service"})
 	}
 	return slices.Sorted(maps.Keys(seen))
 }

@@ -1322,9 +1322,8 @@ packages of their own (#22545); meanwhile the root package only shrinks.
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
   `server/internal/archguard/testdata/assistant_root.txt`. Source files, test files and `Service` fields may not rise.
-  The `Service` fields are its own and the unexported fields of the root-package structs it holds by value or by
-  pointer (`kbState`, `tasksState`, the books), named `<field>.<sub>` (`kb.sent`): new state there is new state on
-  `Service`. An exported field of such a struct is a record's shape (a setting, a JSON body) and does not count.
+  The `Service` fields are the ones declared in `type Service struct` (an embedded type counts once); fields of the
+  state structs it holds (`kbState`, the books) are not counted, and the line counts hold those once they turn hard.
   `Service` methods and source and test lines are printed only; the line counts turn hard once the platform base and
   the first component land (#22547). With `CI_BASE_SHA`, which check-fast's diff mode sets, the counts are held to the
   merge base's too, the message names the new files or fields, and the baseline may rise only by the allowances that
