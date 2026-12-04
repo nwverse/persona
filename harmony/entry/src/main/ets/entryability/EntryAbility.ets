@@ -37,11 +37,18 @@ import { deviceLook } from '../models/DeviceLook';
 import { NativeDictation } from '../platform/NativeDictation';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
 import { parseShortcutWant, resolveShortcutRoute } from '../core/NativeShortcuts';
+import { encodeHomeShortcutRoute, parseHomeLaunchWant } from '../core/HomeShortcuts';
 import { clearShortcutsOnForget, syncShortcutsOnStatus } from '../platform/NativeShortcutsSync';
+import {
+  clearHomeShortcutsOnForget,
+  readCachedRecentChatShortcutsSync,
+  syncHomeShortcutsFromModel
+} from '../platform/NativeHomeShortcuts';
 import { nativeHandPreference } from '../platform/NativeHandPreference';
 import { nativeReadAloud } from '../platform/NativeReadAloud';
 import { nativeHarmonyShare } from '../platform/NativeHarmonyShare';
-import { refreshWidgetFromModelNow } from '../platform/NativeFormSync';
+import { drainPendingWidgetTodoToggles, refreshWidgetFromModelNow } from '../platform/NativeFormSync';
+import { cancelWorkSchedulerOnForget, nativeWorkScheduler } from '../platform/NativeWorkScheduler';
 import { clipboardOfferWatcher } from '../platform/NativeClipboardOffer';
 import { documentScanBridge } from '../platform/NativeVisionTools';
 
@@ -106,6 +113,9 @@ export default class EntryAbility extends UIAbility {
     ClientModel.registerStatusHook(syncXiaoYiSuggestionsOnStatus);
     ClientModel.registerForgetHook(clearShortcutsOnForget);
     ClientModel.registerStatusHook(syncShortcutsOnStatus);
+    ClientModel.registerForgetHook(clearHomeShortcutsOnForget);
+    ClientModel.registerForgetHook(cancelWorkSchedulerOnForget);
+    ClientModel.registerModelSyncHook(syncHomeShortcutsFromModel);
     phoneTextSize.attach(this.context);
     nativeHandPreference.attach(this.context).catch(() => {});
     try {
@@ -121,12 +131,25 @@ export default class EntryAbility extends UIAbility {
     this.receiveContinuation(want, launchParam);
     if (want.action === NOTIFICATION_ACTION || want.action === LIVE_VIEW_ACTION) this.pendingNotification = Wire.record(want.parameters);
     client.initialize(this.context).then(() => {
+      if (!client.demo && client.profile.id) {
+        nativeWorkScheduler.schedulePeriodicRefresh(this.context);
+      }
+      this.reconcileBackgroundWorkOnResume();
+      syncHomeShortcutsFromModel(client, this.context);
       if (!this.visible) return;
       this.context.getApplicationContext().setColorMode(client.appearance === 1 ? ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT :
         client.appearance === 2 ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK : ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
       this.dispatchNotification();
       this.dispatchXiaoYiRoute();
     }).catch(() => { client.error = 'failed'; client.ready = true; });
+  }
+  private reconcileBackgroundWorkOnResume(): void {
+    nativeWorkScheduler.consumeReconcileNeededOnResume(this.context).then((flag) => {
+      if (flag && flag.pendingCount > 0 && client.ready && client.connected) {
+        client.reconcileWrites().catch(() => {});
+      }
+    }).catch(() => {});
+    drainPendingWidgetTodoToggles(this.context, client).catch(() => {});
   }
   private receiveWant(want: Want): void {
     const params = Wire.record(want.parameters);
@@ -152,9 +175,9 @@ export default class EntryAbility extends UIAbility {
         this.pendingXiaoYiRoute = JSON.stringify(Wire.payload(['dest'], [decided.dest]));
         return;
       }
-      const widgetDest = params['personaWidgetDest'];
-      if (widgetDest === 'assistant' || widgetDest === 'todos' || widgetDest === 'usage') {
-        this.pendingXiaoYiRoute = JSON.stringify(Wire.payload(['dest'], [widgetDest]));
+      const homeRoute = parseHomeLaunchWant(want.action, params, readCachedRecentChatShortcutsSync(this.context));
+      if (homeRoute) {
+        this.pendingXiaoYiRoute = encodeHomeShortcutRoute(homeRoute);
         return;
       }
       const deepLink = Wire.text(params, 'deep_link');
@@ -313,6 +336,9 @@ export default class EntryAbility extends UIAbility {
     nativeHandPreference.onBackground();
     nativeHarmonyShare.suspend();
     NativeDictation.cancelActive();
+    if (client.ready && !client.demo && client.profile.id) {
+      nativeWorkScheduler.schedulePeriodicRefresh(this.context);
+    }
     this.visible = false;
     this.lifecycle++;
     deviceLook.bind(undefined).catch(() => {});
@@ -343,6 +369,7 @@ export default class EntryAbility extends UIAbility {
       if (this.visible && epoch === this.lifecycle) {
         this.dispatchNotification();
         this.dispatchXiaoYiRoute();
+        this.reconcileBackgroundWorkOnResume();
         clipboardOfferWatcher.onForeground(this.context, client).catch(() => {});
       }
     }).catch(() => { if (this.visible && epoch === this.lifecycle) client.error = 'failed'; });

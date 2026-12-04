@@ -2602,6 +2602,15 @@ struct Index {
       this.openSpace('persona');
       return;
     }
+    if (dest === 'new_chat') {
+      this.openSpace('persona');
+      this.newConversation();
+      return;
+    }
+    if (dest === 'machines') {
+      this.openSpace('devices');
+      return;
+    }
     if (dest === 'agents') {
       this.openSpace('agents');
       return;
@@ -2614,6 +2623,13 @@ struct Index {
         this.model.openNotification(Wire.payload(['profile', 'manager', 'machine', 'session'], [profile, manager, machine, session])).catch(() => {});
       }
       return;
+    }
+    if (dest === 'todos' && this.model.todosPageVisible()) {
+      const todoId = Wire.text(parsed, 'todoId');
+      if (todoId) {
+        const todo = this.model.todos.find((r: ResourceRow) => r.id === todoId);
+        if (todo) { this.openLinkedResource(todo); return; }
+      }
     }
     if (dest === 'todos') { this.openSpace(this.model.todosPageVisible() ? 'todo' : 'persona'); return; }
     if (dest === 'knowledge') { this.openSpace(this.model.knowledgePageVisible() ? 'knowledge' : 'persona'); return; }
