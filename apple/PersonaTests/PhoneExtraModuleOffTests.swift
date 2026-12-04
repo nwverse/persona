@@ -22,7 +22,7 @@ import Testing
         #expect(IPhoneControlEntry(hub: HubModules(hello: ["modules", "module.voice", "module.mail"])) == .moduleOff)
         #expect(IPhoneControlEntry(hub: HubModules(stored: ["module.voice"])) == .moduleOff, "the remembered answer, before this launch's hello")
         #expect(IPhoneControlEntry.offered.isOffered && !IPhoneControlEntry.moduleOff.isOffered)
-        #expect(PhoneExtraModule.descriptor.id == "phone-extra" && PhoneExtraModule.descriptor.hubGated)
+        #expect(PhoneExtraModule.descriptor.id == "phone-extra" && PhoneExtraModule.descriptor.feature == "module.phone-extra")
     }
 
     private static var root: URL {
