@@ -7,6 +7,7 @@ import { MODULE_FEATURES_ID } from "../../core/module-features";
 import { integrationSearchGroups, integrationSearchKeywords } from "./integrations-registration";
 import { isLegacyIntegrationTab } from "../../lib/deep-links";
 import { tabInfo, TABS, type Tab } from "./nav";
+import { INBOX_TWIN_ANCHOR } from "./inbox-twin";
 
 // ── search ──────────────────────────────────────────────
 
@@ -95,6 +96,7 @@ const SHARED_INDEX: SearchGroup[] = [
   // Advanced
   { tab: "advanced", group: t("approval-impact.setting"), hint: t("approval-impact.hint"), anchor: "outward-confirmation" },
   // the assistant's profile
+  { tab: "persona", group: t("settings-inbox-twin.title"), hint: t("settings-inbox-twin.search"), anchor: INBOX_TWIN_ANCHOR },
   { tab: "persona", group: t("settings-assistantsettings.routines"), hint: t("settings-assistantsettings.proactive_title"), anchor: "routines" },
   { tab: "persona", group: t("assistant-watches.title"), hint: t("settings-assistantsettings.proactive_title"), anchor: "watches" },
   { tab: "persona", group: t("settings-assistantsettings.quiet_tasks"), anchor: "quiet-tasks" },

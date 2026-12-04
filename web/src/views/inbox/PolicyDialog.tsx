@@ -5,13 +5,14 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { saveInboxPolicy, type InboxItem, type InboxMuteOption, type InboxPolicy, type PolicyTier, type PolicyTwin } from "../../lib/inbox";
 import { listInboxPolicies, muteLine, muteShortName, policySummary, policyTierName, policyTwinName, removeInboxPolicy } from "../../lib/inbox-page";
 import { errorText } from "../../lib/api";
-import { otherManager } from "../../lib/manager-choice";
+import { otherManager, useKnownDefault } from "../../lib/manager-choice";
 import { type Manager } from "../../lib/managers";
 import { t } from "../../i18n";
 import { Button, Dialog, Loading, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { Segmented } from "../assistant/parts";
 import { useScope } from "../../lib/current-assistant";
+import { InboxTwinNotice } from "./InboxTwinNotice";
 
 /** What the dialog is about: a new rule from an item's option, or an existing one. Each manager keeps its own rules:
  *  the rule is the item's (or the rule's) manager's. */
@@ -50,6 +51,7 @@ const TWINS: PolicyTwin[] = ["", "first", "never"];
 
 /** The rule of one chat / sender / repository: its tier and what the AI twin does; prefilled from the rule it has. */
 export function PolicyDialog({ target, onClose }: { target: PolicyTarget; onClose: () => void }) {
+  const defaultManager = useKnownDefault();
   const [policy, setPolicy] = useState<InboxPolicy | undefined>(target.policy);
   const [loaded, setLoaded] = useState(Boolean(target.policy));
   const [tier, setTier] = useState<PolicyTier>(target.policy?.tier ?? "");
@@ -92,6 +94,7 @@ export function PolicyDialog({ target, onClose }: { target: PolicyTarget; onClos
       ) : (
         <div className="flex flex-col gap-4">
           <p className="text-[12.5px] leading-relaxed text-ink-3">{t("inbox-policydialog.intro", { what: muteLine({ ...target.option, id: "", source: target.source, source_name: target.item?.account_name || policy?.source_name }) })}</p>
+          <InboxTwinNotice manager={ownerOf(target) ?? defaultManager} onNavigate={onClose} />
           <div className="flex flex-col gap-1.5">
             <span className="text-[12px] font-medium text-ink-2">{t("inbox-policydialog.tier")}</span>
             <Segmented label={t("inbox-policydialog.tier")} value={tier} onChange={setTier} options={TIERS.map((v) => ({ v, label: policyTierName(v) }))} compact />

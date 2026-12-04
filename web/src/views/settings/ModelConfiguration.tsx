@@ -20,6 +20,7 @@ import { ALL_EFFORTS } from "../../lib/launcher-models";
 import { useStore } from "../../lib/store";
 import { formatTokens } from "../../lib/tokens";
 import { FAILURE_TONE_CLASS, failureRateText, failureTone, hidesUnverified, liveHealth, suggestsLowerEffort } from "../../lib/model-purpose-health";
+import { InboxTwinNotice } from "../inbox/InboxTwinNotice";
 import { formatNumber, t } from "../../i18n";
 import { Button, Dialog, IconButton, Loading, toast } from "../../ui/atoms";
 import { Segmented } from "../assistant/parts";
@@ -704,6 +705,7 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
       {p && <div className="flex flex-col gap-4">
         {followsAgents && <p className="text-[12px] text-ink-3">{agentsOverrideStatus(p.override)}</p>}
         {category && <p className="text-label text-ink-3">{categoryStatus(p.override, category)}</p>}
+        {p.id === "inbox.agent" && <InboxTwinNotice manager={manager} />}
         {p.candidates && candidateEdits && <ExtensionCandidates setting={p.candidates} draft={candidateEdits} providers={directCandidates}
           busy={busy} problem={candidateError} onChange={setCandidateEdits} />}
         <Group title={t("settings-modelconfiguration.effective")} footer={p.inherited_from ? t("settings-modelconfiguration.inherited_from", { name: sourceName(p.inherited_from) ?? "" }) : t("settings-modelconfiguration.effective_footer")}>

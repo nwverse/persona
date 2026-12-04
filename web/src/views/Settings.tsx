@@ -42,6 +42,7 @@ import { SavedPrompts } from "./settings/SavedPrompts";
 import { useInboxSourcesShown } from "../lib/subscriptions";
 import { ModelsSettings } from "./settings/ModelsSettings";
 import { ASSISTANT_PREFIXES } from "./settings/assistant-prefixes";
+import { INBOX_TWIN_ANCHOR } from "./settings/inbox-twin";
 import { MODELS_VIEW_PARAM, modelsPageOfAnchor, requestedModelsPage, type ModelsPage } from "./settings/models-pages";
 import { ChannelAliasNote, ChannelAliasPill, launcherWriteFailed } from "./settings/ChannelAliasNote";
 import { HiddenAgentDirs } from "./settings/HiddenAgentDirs";
@@ -249,7 +250,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const linkedManager =
     at.section === "repositories"
     || at.section === "knowledge-items"
-    || (tab === "persona" && rawHashAnchor === "default-permissions")
+    || (tab === "persona" && (rawHashAnchor === "default-permissions" || rawHashAnchor === INBOX_TWIN_ANCHOR))
     || isAssistantModuleTab(tab)
       ? new URLSearchParams(canonical.search).get("manager") ?? undefined : undefined;
   const taskWorkspaceOn = moduleOn("task-workspace");

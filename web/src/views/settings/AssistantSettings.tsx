@@ -30,6 +30,7 @@ import { Icon } from "../../ui/icons";
 import { Disclosure, Group, Pill, Row, settingsFieldClass, settingsInputClass, Switch } from "../settings/SettingsParts";
 import { MeetingGlossaryRow, MeetingServiceRow } from "./MeetingTranscriptionRows";
 import { SettingsChapter } from "./SettingsToc";
+import { InboxTwinSettings } from "./InboxTwinSettings";
 import { SkillsGroup } from "./Skills";
 import { lazyPage } from "../../lib/lazy-page";
 import { textareaClass } from "../assistant/parts";
@@ -927,6 +928,8 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
         </Group>
       )}
       </SettingsChapter>
+
+      <InboxTwinSettings manager={manager} />
 
       <SettingsChapter id="tasks-agents" title={t("settings-toc.assistant_tasks_agents")}>
       <Group anchor="dispatch-tasks" title={t("settings-assistantsettings.start_title")} footer={t("settings-assistantsettings.start_footer")}>

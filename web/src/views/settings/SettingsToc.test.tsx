@@ -539,6 +539,7 @@ describe("SettingsToc integration with real Settings pages", () => {
     const chapterIds = [...host.querySelectorAll<HTMLElement>("[data-settings-chapter]")].map((el) => el.dataset.settingsChapter);
     expect(chapterIds).toEqual([
       "proactive",
+      "inbox-twin",
       "tasks-agents",
       "models-permissions",
       "auto-compaction",
