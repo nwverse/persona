@@ -87,8 +87,10 @@ type searchMeta struct {
 // tenants, while excluding tenant-wide public documents the owner never opened. The first pass walks backward in
 // docSearchWindow slices while hits arrive, widens to docSearchEmptyWindow after an empty window, and stops after
 // docSearchEmptyStop consecutive empty windows or docSearchMaxLookback; later passes read the incremental open_time
-// window from the previous watermark less editOverlap. A failed search keeps the cursor where it was; a 0-hit pass
-// records explicit telemetry (LastHits, WindowsChecked, ZeroRuns) in the cursor.
+// window from the previous watermark less editOverlap. If the platform rejects a persisted or mid-run page_token as
+// invalid or expired, that token is discarded and pagination restarts from page 1 of the current window and phase
+// (already-indexed documents cost only an index lookup). Other search failures keep the cursor where it was; a 0-hit
+// pass records explicit telemetry (LastHits, WindowsChecked, ZeroRuns) in the cursor.
 func (r *run) readDocSearch(ctx context.Context) error {
 	const resource = larksyncwire.ResDocSearch
 	var prog docSearchProgress
@@ -129,6 +131,7 @@ func (r *run) readDocSearch(ctx context.Context) error {
 				windowSec = int64(docSearchEmptyWindow / time.Second)
 			}
 			winStart := max(next.WindowEnd-windowSec, next.Floor)
+			restarted := false
 			for next.Phase < phaseCount {
 				if r.overBudget() || pages >= docSearchPagesMost {
 					r.partial = true
@@ -138,6 +141,11 @@ func (r *run) readDocSearch(ctx context.Context) error {
 				}
 				units, more, tok, err := r.searchDocsWindow(ctx, next.Phase, winStart, next.WindowEnd, next.Page)
 				if err != nil {
+					if next.Page != "" && !restarted && isStalePageTokenError(err) {
+						next.Page = ""
+						restarted = true
+						continue
+					}
 					return r.settle(ctx, resource, err)
 				}
 				pages++
@@ -159,6 +167,7 @@ func (r *run) readDocSearch(ctx context.Context) error {
 					continue
 				}
 				next.Phase, next.Page = next.Phase+1, ""
+				restarted = false
 			}
 			next.PassWindows++
 			if next.WindowHits == 0 {
@@ -199,6 +208,7 @@ func (r *run) readDocSearch(ctx context.Context) error {
 	newest, hits, pages := prog.Newest, 0, 0
 	for phase := 0; phase < phaseCount; phase++ {
 		page := ""
+		restarted := false
 		for pages < docSearchIncPages {
 			if r.overBudget() {
 				r.partial = true
@@ -206,6 +216,11 @@ func (r *run) readDocSearch(ctx context.Context) error {
 			}
 			units, more, tok, err := r.searchDocsWindow(ctx, phase, winStart, winEnd, page)
 			if err != nil {
+				if page != "" && !restarted && isStalePageTokenError(err) {
+					page = ""
+					restarted = true
+					continue
+				}
 				return r.settle(ctx, resource, err)
 			}
 			pages++
@@ -462,8 +477,10 @@ type minuteSearchProgress struct {
 // alone (catching minutes visible or shared with the owner beyond strict owner/participant attribution), and when the
 // owner's open_id is known, phases 1 and 2 also query owner_ids and participant_ids (deduplicated per run so each
 // minute is fetched once). The first pass walks backward across runs in minuteSearchWindow slices; later passes read
-// [Since - minuteSearchOverlap, start]. A failed listing keeps the cursor where it was; a 0-hit pass records explicit
-// diagnostic counts in the cursor.
+// [Since - minuteSearchOverlap, start]. If the platform rejects a persisted or mid-run page_token as invalid or
+// expired, that token is discarded and pagination restarts from page 1 of the current window and phase (already-indexed
+// minutes cost only an index lookup). Other listing failures keep the cursor where it was; a 0-hit pass records
+// explicit diagnostic counts in the cursor.
 func (r *run) readMinuteSearch(ctx context.Context) error {
 	const resource = larksyncwire.ResMinuteSearch
 	var prog minuteSearchProgress
@@ -520,6 +537,7 @@ func (r *run) readMinuteSearch(ctx context.Context) error {
 				windowSec = int64(minuteSearchEmptyWindow / time.Second)
 			}
 			winStart := max(next.WindowEnd-windowSec, next.Floor)
+			restarted := false
 			for next.Phase < phaseCount {
 				if r.overBudget() || pages >= minuteSearchPages {
 					r.partial = true
@@ -529,6 +547,11 @@ func (r *run) readMinuteSearch(ctx context.Context) error {
 				}
 				items, more, tok, err := r.searchMinutesWindow(ctx, next.Phase, winStart, next.WindowEnd, next.Page)
 				if err != nil {
+					if next.Page != "" && !restarted && isStalePageTokenError(err) {
+						next.Page = ""
+						restarted = true
+						continue
+					}
 					return r.settle(ctx, resource, err)
 				}
 				pages++
@@ -549,6 +572,7 @@ func (r *run) readMinuteSearch(ctx context.Context) error {
 					continue
 				}
 				next.Phase, next.Page = next.Phase+1, ""
+				restarted = false
 			}
 			next.PassWindows++
 			if next.WindowHits == 0 {
@@ -590,6 +614,7 @@ func (r *run) readMinuteSearch(ctx context.Context) error {
 	if winEnd < winStart {
 		winEnd = winStart
 	}
+	restarted := false
 	for pages := 0; inc.Phase < phaseCount; {
 		if r.overBudget() || pages >= minuteSearchPages {
 			r.partial = true
@@ -599,6 +624,11 @@ func (r *run) readMinuteSearch(ctx context.Context) error {
 		}
 		items, more, tok, err := r.searchMinutesWindow(ctx, inc.Phase, winStart, winEnd, inc.Page)
 		if err != nil {
+			if inc.Page != "" && !restarted && isStalePageTokenError(err) {
+				inc.Page = ""
+				restarted = true
+				continue
+			}
 			return r.settle(ctx, resource, err)
 		}
 		pages++
@@ -618,6 +648,7 @@ func (r *run) readMinuteSearch(ctx context.Context) error {
 			continue
 		}
 		inc.Phase, inc.Page = inc.Phase+1, ""
+		restarted = false
 	}
 	zeroRuns := 0
 	if inc.PassHits == 0 {
@@ -674,4 +705,28 @@ func (r *run) searchMinutesWindow(ctx context.Context, phase int, start, end int
 		}
 	}
 	return hits, data.HasMore, data.PageToken, err
+}
+
+// isStalePageTokenError reports whether err is an open-platform rejection of an expired or invalid search page_token.
+// Only ErrKindOther rejections that name page_token alongside an invalid/expired signal qualify so auth, scope, rate
+// limit, transient, and unrelated parameter errors keep their normal handling.
+func isStalePageTokenError(err error) bool {
+	e := asSyncError(err)
+	if e == nil || e.Kind != larksyncwire.ErrKindOther {
+		return false
+	}
+	msg := strings.ToLower(e.Msg)
+	hasPageToken := strings.Contains(msg, "page_token") ||
+		strings.Contains(msg, "page token") ||
+		strings.Contains(msg, "pagetoken")
+	if !hasPageToken {
+		return false
+	}
+	return strings.Contains(msg, "invalid") ||
+		strings.Contains(msg, "expir") ||
+		strings.Contains(msg, "illegal") ||
+		strings.Contains(msg, "outdated") ||
+		strings.Contains(msg, "stale") ||
+		strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "new search")
 }

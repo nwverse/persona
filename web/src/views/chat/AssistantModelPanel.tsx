@@ -370,7 +370,7 @@ function AssistantModelPanelView({
       return projection;
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `catalogVersion` stands for what was read from the default cache
-    [setup.provider, setup.model, setup.effort, setup.speed, info, listOf, typed, engine, runs, chat.session?.agent_label, chat.def, running, tiers, switchingMode, startingMode, supervisionRequired, catalogVersion, exec.catalog, mid],
+    [setup.provider, setup.runtime, setup.channel, setup.model, setup.effort, setup.speed, info, listOf, typed, engine, runs, chat.session?.agent_label, chat.def, running, tiers, switchingMode, startingMode, supervisionRequired, catalogVersion, exec.catalog, mid],
   );
   const latest = () => (getLatestSession ? getLatestSession() : chat.session ? (getSession(chat.session.machine_id, chat.session.session_id) ?? chat.session) : undefined);
   const key = assistantPickKey(chat);
@@ -447,12 +447,17 @@ function AssistantModelPanelView({
     if (s && pick.effort && pick.effort !== s.effort) return onSetEffort ? Boolean(await onSetEffort(s, pick.effort)) : setEffort(s, pick.effort, notify);
     return true;
   };
+  const pickForConfig = (config: PanelConfig, current: PanelConfig | null) => {
+    const route = parseExecutionProviderId(config.provider);
+    const runtime = config.runtime ?? route?.runtime;
+    const channel = config.channel ?? route?.channel;
+    if (runtime || channel) return pickOfSpec({ runtime, channel, model: config.model === "default" ? undefined : config.model, effort: config.effort });
+    return assistantPickOf(config, listOf(config.provider).list, current);
+  };
   const onPick = async (config: PanelConfig) => {
     const list = isExecutionProviderId(config.provider) ? undefined : listOf(config.provider).list;
     // On a new draft, state.current is the displayed setup rather than a saved pick: picking it still pins every option.
-    const pick = config.runtime || config.channel
-      ? pickOfSpec({ runtime: config.runtime, channel: config.channel, model: config.model === "default" ? undefined : config.model, effort: config.effort })
-      : assistantPickOf(config, list, chat.session ? state.current : null);
+    const pick = pickForConfig(config, chat.session ? state.current : null);
     if (pick) {
       if (!(await apply(pick, config.provider))) return false;
     } else if (!chat.session || config.provider !== state.current?.provider || config.model !== state.current.model) {
@@ -477,7 +482,7 @@ function AssistantModelPanelView({
         if (patch.speed !== "standard" && !tier) return false;
         if (tier) {
           // Pin every displayed start option: a cleared main must not revive its carried launcher, model or effort.
-          const pick = assistantPickOf({ ...now, effort: patch.effort ?? now.effort }, nowList, null);
+          const pick = pickForConfig({ ...now, effort: patch.effort ?? now.effort }, null);
           if (!pick) return false;
           keepHere(pick);
           effortApplied = patch.effort !== undefined;
@@ -491,10 +496,7 @@ function AssistantModelPanelView({
       }
     }
     if (patch.effort === undefined || effortApplied) return true;
-    const execRoute = parseExecutionProviderId(now.provider);
-    const pick = execRoute
-      ? pickOfSpec({ runtime: now.runtime ?? execRoute.runtime, channel: now.channel ?? execRoute.channel, model: now.model === "default" ? undefined : now.model, effort: patch.effort })
-      : assistantPickOf({ ...now, effort: patch.effort }, nowList, null);
+    const pick = pickForConfig({ ...now, effort: patch.effort }, null);
     return pick ? apply(pick, now.provider) : false;
   };
   const back = () => {
@@ -743,6 +745,7 @@ function AssistantModelPanelView({
     onForget,
     onConfigure,
     onInspect: handleInspect,
+    routeChannelLabel: (channel) => channelLabel(exec.catalog, channel),
     header: (
       <>
         <PickStrip chat={chat} setup={setup} named={named} onBack={back} />

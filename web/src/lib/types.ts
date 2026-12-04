@@ -568,6 +568,19 @@ export interface Session {
   switching?: boolean;
   /** Logical conversation has queued inputs waiting to flush (#18238). */
   pending_input?: boolean;
+  /** Optional server-owned Conversation Topics rollup (#18847 Phase 2); omitted when no board exists or unavailable. */
+  topic_summary?: ConversationTopicSummary;
+}
+
+/** Lightweight Conversation Topics rollup attached to an assistant conversation row when a durable board exists
+ *  (#18847 Phase 2). Omitted when no board exists or when the manager/store cannot serve topic summaries. */
+export interface ConversationTopicSummary {
+  needs_action: number;
+  handed_off?: number;
+  resolved?: number;
+  total: number;
+  freshness: string;
+  version?: number;
 }
 
 /** Structured context window occupancy split with exact/estimated honesty marker (proto.ContextBreakdown, #12542).

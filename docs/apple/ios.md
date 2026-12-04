@@ -2062,6 +2062,13 @@ every platform are described from #13430; this section is the Apple side.
   `/api/v1/mail`: no message, no flags (opening marks nothing read), no translation of the live body. Hand to AI, Done,
   mute and folders are the Inbox's own and stay. The Inbox keeps naming its mail groups and filters from the accounts
   it cached before.
+- **`phone-extra`, the same kind of flag** (#13431): the hub's phone-extra module is what runs the `iphone` program
+  on your computers, so the guided setup of phone control follows `module.phone-extra`. `PhoneExtraModule.controlEntry`
+  (`apple/Persona/App/PhoneExtraModule.swift`) answers the closed `IPhoneControlEntry` (`offered`, `moduleOff`) from the
+  registry's hub answer with the descriptor id `phone-extra`. With the module off the setup's entry leaves Settings ›
+  Connectors › This iPhone (its status is not read), and a link or saved place that lands on the setup's page
+  (`persona://iphone/setup`) shows the page's title and one line (`ModuleOffPage`) without asking the hub anything. The
+  phone data switches on the same page are the app's own (phone_* tools) and stay; nothing the hub stored is removed.
 - **Adding a module.** Give its sources a directory of their own, classify that directory with the module id in
   `schema/module-classification.txt` (`docs/architecture/core-and-modules.md`, "Classification") and add the id to
   `GUARDED` in the ratchet; write a type
