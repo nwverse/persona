@@ -2781,8 +2781,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // flag — so the dock never repeats its foreground turn (#6230). Background work keeps the bar either way.
   const dockBarShown = !(assistant || session?.assistant) || backgroundOnly;
   const runningWorking = state === "working" || awaiting || streaming;
-  // When the dock bar renders this foreground turn's own status and elapsed timer, suppress the duplicate in-stream
-  // elapsed timer (and empty non-expandable live row) so only one Working… timer ticks on screen (#12380).
+  // The dock handles foreground feedback until the timed work capsule appears. A turn with no expandable work
+  // can use that feedback without adding an empty row to the transcript.
   const dockTurnClock = Boolean(session && dockBarShown && runningWorking && !backgroundOnly && !wait && !subtasks && !command);
   const ctx = useMemo<ChatContextValue>(
     () => ({ tasks, subagents: assistant ? NO_SUBAGENTS : (subagents ?? NO_SUBAGENTS), scope: `${mid}/${sid}:`, jumpToCall: jump, workflowCalls: wfCalls, lineStyle, harness, opening: openingId && openingOrigin ? { id: openingId, origin: openingOrigin, opened_by: openingBy, manager: openingManager } : undefined, closeoutSegment: closeoutSegment?.id, children: places, embedded, windowHistory: segs.length >= CHAT_WINDOW_MIN_SEGMENTS, windowDrawn, suppressWindowMount, registerJumpSettled }),

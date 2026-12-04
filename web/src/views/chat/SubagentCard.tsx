@@ -249,7 +249,7 @@ function SubagentCardView({
           <StepTelemetry items={stepItems} durationMs={tookMs} className="mb-1.5" />
           {summary && prompt && summary !== prompt && <p className="mb-1 whitespace-pre-wrap [overflow-wrap:anywhere]">{summary}</p>}
           {(prompt || summary) && <p className="mb-1 whitespace-pre-wrap [overflow-wrap:anywhere]" data-subagent-prompt>{prompt || summary}</p>}
-          {open && typeof inp.toolSummary === "string" && <SubagentArguments input={inp} />}
+          {open && <SubagentArguments input={inp} />}
           <SubagentResult
             item={resultItem(result, reports)}
             fallback={running ? "" : reportOf(result, notes) || agentSummary(result, meta)}
@@ -279,7 +279,7 @@ function SubagentCardView({
 
 function SubagentArguments({ input }: { input: Record<string, unknown> }) {
   const { toolSummary, description, prompt: _prompt, ...args } = input;
-  if (description !== toolSummary && description !== undefined) args.description = description;
+  if (typeof toolSummary === "string" && description !== toolSummary && description !== undefined) args.description = description;
   return Object.keys(args).length > 0 ? <pre className="m-0 whitespace-pre-wrap [overflow-wrap:anywhere]">{JSON.stringify(args, null, 2)}</pre> : null;
 }
 

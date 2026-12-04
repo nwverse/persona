@@ -78,9 +78,12 @@ describe("live progress", () => {
     expect(liveActivity(group([first]), "Thinking…")).toEqual({ label: "Thinking…", calls: 2, completed: 1 });
   });
 
-  it("shows no exact completed total across an unloaded fold with calls", () => {
+  it("preserves the server's completed count when a folded range opens", () => {
     const fold: Step = { kind: "fold", id: "fold", item: { id: "fold", seq: 1, role: "assistant", kind: "fold", fold: { through_seq: 30, items: 30, tools: 8, thoughts: 0 } } };
-    const g = group([step(fold), step(tool("known-done", "Grep", true)), step(tool("known-active", "Read"))]);
-    expect(liveActivity(g, "Working…")).toEqual({ label: "正在读文件", calls: 2, completed: 0 });
+    const tail = [step(tool("known-done", "Grep", true)), step(tool("known-active", "Read"))];
+    const unfolded = Array.from({ length: 8 }, (_, i) => step(tool("earlier-" + i, "Edit", true)));
+    const expected = { label: "正在读文件", calls: 10, completed: 9 };
+    expect(liveActivity(group([step(fold), ...tail]), "Working…")).toEqual(expected);
+    expect(liveActivity(group([...unfolded, ...tail]), "Working…")).toEqual(expected);
   });
 });

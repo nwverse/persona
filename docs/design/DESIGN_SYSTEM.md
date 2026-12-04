@@ -2594,7 +2594,7 @@ On HarmonyOS, public progress paragraphs stay in chronological order. A muted ac
 **Interleaved narration** (#20988). On Web, Apple, and Android, when work follows the latest narration in a live or interrupted turn, the collapsed summary shows that narration below it as a preview. Opening the summary moves the narration into the timeline at its original position. It appears once and stays in place as newer text streams into the reply slot. The interrupted turn keeps this placement if one of its tool results arrives after the next turn starts.
 
 The Web live summary (#22135) shows the latest active tool as a localized action with a short target when available.
-Elapsed time and the count of tool calls with a visible result sit beside it in the same line. Keep author-written
+Elapsed time and the count of tool calls with a confirmed result sit beside it in the same line. Keep author-written
 summaries and full arguments in the tool disclosure, and reuse short summaries in the main label only when they fit
 the interface language. The dock clock yields while this clock is visible.
 

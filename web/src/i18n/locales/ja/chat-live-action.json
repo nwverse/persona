@@ -16,7 +16,7 @@
   "phone": "スマートフォンを操作中",
   "web_search": "ウェブを検索中",
   "web_read": "ウェブページを読み取り中",
-  "agent": "タスクを連携中",
+  "agent": "作業を分担中",
   "target": "{action} · {target}",
   "completed": "{count} ステップ完了"
 }

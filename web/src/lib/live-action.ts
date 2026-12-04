@@ -36,7 +36,7 @@ function compactSummary(input: Input): string {
 }
 
 function withTarget(kind: Kind, rawTarget = ""): string {
-  const action = t("chat-live-action." + kind);
+  const action = t(`chat-live-action.${kind}`);
   const chars = [...rawTarget.replace(/[\s\p{C}]+/gu, " ").trim()];
   const target = chars.length > 32 ? chars.slice(0, 31).join("").trimEnd() + "…" : chars.join("");
   return target ? t("chat-live-action.target", { action, target }) : action;
@@ -130,7 +130,6 @@ interface ToolProgress {
   calls: number;
   completed: number;
   active?: ToolStep;
-  folded: boolean;
 }
 
 function collect(nodes: readonly WorkNode[], progress: ToolProgress, active: boolean) {
@@ -141,7 +140,12 @@ function collect(nodes: readonly WorkNode[], progress: ToolProgress, active: boo
       continue;
     }
     const step = node.step;
-    if (step.kind === "fold" && step.item.fold?.tools) progress.folded = true;
+    if (step.kind === "fold") {
+      // The transcript pairs calls with results before folding. Its count survives opening the range.
+      const calls = step.item.fold?.tools ?? 0;
+      progress.calls += calls;
+      progress.completed += calls;
+    }
     if (step.kind !== "tool" || isChildSessionStep(step) || isNestedSubagentStep(step)) continue;
     progress.calls++;
     if (step.result) progress.completed++;
@@ -149,13 +153,13 @@ function collect(nodes: readonly WorkNode[], progress: ToolProgress, active: boo
   }
 }
 
-/** Progress of the trace already in view. A folded transcript cannot establish a turn-wide completed total. */
+/** Progress of the trace already in view, including paired calls counted by the server in folded ranges. */
 export function liveActivity(group: WorkGroupNode, fallback: string) {
-  const progress: ToolProgress = { calls: 0, completed: 0, folded: false };
+  const progress: ToolProgress = { calls: 0, completed: 0 };
   collect(group.children, progress, group.live);
   return {
     label: progress.active ? liveToolLabel(progress.active.use) : fallback,
     calls: progress.calls,
-    completed: progress.folded ? 0 : progress.completed,
+    completed: progress.completed,
   };
 }

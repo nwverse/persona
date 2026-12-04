@@ -231,8 +231,8 @@ export function RunningStatusView({ live, working, done: finished, startedAt, cl
   ) : null;
   const time = !working || kept.clock || behind || task ? <span data-running-elapsed>{elapsedText(elapsed)}</span> : null;
   const hideLeft = Boolean(hideForegroundVerb && working && !retry && !offline && !done && !behind && !usage && !task && !compacting);
-  // nothing on the right (a subagent's line, an untimed command, no Interrupt): no empty card either
-  const cardless = Boolean((usage || (task && !commandTimed) || (!time && !count)) && !(working && onStop));
+  // The dock needs no metrics card when the in-stream clock has taken over and there are no tokens to show.
+  const cardless = (!time && !count) || (Boolean(usage || (task && !commandTimed)) && !(working && onStop));
   const offlineOnly = Boolean(hideForegroundVerb && working && offline && !retry && !done && !behind && !usage && !task && !compacting);
   return (
     <div

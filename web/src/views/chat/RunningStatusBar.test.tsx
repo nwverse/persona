@@ -105,8 +105,10 @@ describe("RunningStatusView", () => {
   });
 
   it("yields the foreground clock to the live work line", () => {
-    const html = render({ live: { verb: "Frosting", elapsed_s: 975 }, working: true, clock: false });
+    const html = render({ live: { verb: "Frosting", elapsed_s: 975 }, working: true, clock: false, onStop: () => {} });
     expect(html).not.toContain("data-running-elapsed");
+    expect(html).not.toContain("data-status-card");
+    expect(html).toContain("中断");
   });
 
   it("in the Persona conversation: plain words and the time only, no tokens or speed", () => {

@@ -569,7 +569,7 @@ function ActionRowView({
             </div>
           )}
           {summary && !trace && <div className="mb-2 font-sans whitespace-pre-wrap [overflow-wrap:anywhere]">{summary}</div>}
-          {fileDetails && p.file && <button type="button" onClick={openFile} className="mb-2 text-accent-ink hover:underline">{p.param?.text}</button>}
+          {fileDetails && p.file && <button type="button" onClick={openFile} className="touch-hit mb-2 text-accent-ink hover:underline">{p.param?.text}</button>}
           {input && (!(readOnly && diffs) || rawSummary) && <pre className="m-0 whitespace-pre-wrap [overflow-wrap:anywhere]">{input}</pre>}
           {readOnly && diffs && <DiffBlocks diffs={diffs} />}
           {output && (

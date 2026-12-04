@@ -105,6 +105,39 @@ describe("friendly live working status", () => {
     expect(input.textContent).toContain("/example/project");
     expect(input.textContent).toContain("timeout: 120");
   });
+
+  it.each([
+    ["zh-Hans", "正在运行命令"],
+    ["ja", "コマンドを実行中"],
+  ])("keeps legacy English description-only calls inside the %s Agent trace", async (lang, label) => {
+    await initI18n(lang);
+    const legacy = { ...active, use: { ...active.use, tool_input: { description: summary } } };
+    draw("agents", seg([legacy]), true);
+    expect(header().textContent).toContain(label);
+    expect(header().textContent).not.toContain("Search GitHub");
+    tap();
+    const row = host.querySelector<HTMLButtonElement>('[data-tool-use="c-5"] > button')!;
+    expect(row.textContent).toContain(label);
+    expect(row.title).not.toContain("Search GitHub");
+    act(() => row.click());
+    expect(detailText()).toContain(summary);
+  });
+
+  it("opens the recorded summary and line bounds for a file call", () => {
+    const read = {
+      ...active,
+      use: { ...active.use, tool_name: "Read", tool_input: { file_path: "/example/notes.md", StartLine: 2, EndLine: 18, toolSummary: summary } },
+    };
+    draw("assistant", seg([read]), true);
+    expect(header().textContent).toContain("正在读文件 · notes.md");
+    tap();
+    const row = host.querySelector<HTMLButtonElement>('[data-tool-use="c-5"] > button')!;
+    expect(row.getAttribute("aria-expanded")).toBe("false");
+    act(() => row.click());
+    expect(detailText()).toContain(summary);
+    expect(detailText()).toContain('"EndLine": 18');
+    expect(detailText()).toContain('"/example/notes.md"');
+  });
 });
 
 describe.each(["assistant", "agents"] as const)("%s compact execution", (style) => {
