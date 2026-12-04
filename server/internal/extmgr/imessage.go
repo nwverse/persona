@@ -115,6 +115,9 @@ func (h *Manager) reconcileIMessageAI(ctx context.Context) {
 		}
 	}
 	h.imessageAIPending.Store(false)
+	// The recovered choice changed the surface's AI state: move the registry hold with it (the lock order is
+	// imessageSettingsMu held here -> connectorChange(imessage).mu inside applyIMessageHold).
+	h.applyIMessageHold(ctx)
 	if on {
 		h.kbKick(imessagewire.ID, connector.ScopeChats)
 		h.kickInbox()
@@ -235,6 +238,11 @@ func (h *Manager) imessageRoutes(api *http.ServeMux) {
 		}
 		h.imessageAIPending.Store(false)
 		h.logf("imessage: 交给 Persona %v", *in.AI)
+		// Apply the registry hold (or release it) under the same Messages settings lock: this is the third AI
+		// transition site after restoreSwitchesOf and commitConnectorPreferences, and keeps the package connector's
+		// effective switch equal to the stored generic switch AND Hand to Persona. Lock order here is
+		// imessageSettingsMu -> connectorChange(imessage).mu.
+		h.applyIMessageHold(ctx)
 		if *in.AI {
 			h.kbKick(imessagewire.ID, connector.ScopeChats)
 			h.kickInbox()
@@ -310,6 +318,9 @@ func (h *Manager) deleteIMessage(w http.ResponseWriter, r *http.Request, archive
 		return
 	}
 	h.imessageAIPending.Store(false)
+	// Deletion is only reachable with the stored Hand-to-Persona choice off; make sure the registry hold is
+	// applied even if the in-memory surface state lagged the persisted choice.
+	h.applyIMessageHold(ctx)
 	if archiveOnly {
 		h.deleteConnectorArchive(w, r.Context(), imessagewire.ID)
 		return

@@ -423,6 +423,26 @@ keeps the ordinary extension triage. The lock order is the Messages settings loc
 change lock. The node-side hand-off of the reader and the scoped node calls are described in
 `docs/extensions/extensions.md` ("Programs running on computers").
 
+For the official package the host also enforces **Hand to Persona** (`imessage.ai`, stored in the manager settings
+and defaulting to on) instead of trusting the package to honour it (#16271, T16271-7). `Manager.imessageHeld`
+(`server/internal/extmgr/imessage_provider.go`) is true only for id `imessage` with a live `providerReader` whose
+atomic AI flag is off or when the Inbox-visibility config blocks the source; it reads only atomics and config and
+takes no lock, so the connector-preference path (which holds `connectorChange(imessage).mu`) never inverts the lock
+order. The effective registry switch is the stored generic switch AND NOT held, folded at the three switch sites —
+`restoreSwitchesOf` at startup, `commitConnectorPreferences` for the generic connector settings route, and
+`applyIMessageHold` after the Messages settings / delete / reconcile / visibility / provider transitions while
+`imessageSettingsMu` is held (order `imessageSettingsMu` → `connectorChange(imessage).mu`). A held connector is
+registry-disabled: its loops stop, it offers no `imessage_*` tool, an Inbox round marks it Off without calling
+`Collect`, and the id-keyed archive fence (initialized by `applyIMessageProvider` before the bridge is published and
+driven by the settings route's enable/retire/disable) refuses archive admissions. The `nodes.call` content gate
+answers the additive contract code `imessagewire.CodeNotHanded` (`"not_handed"`) for `connector.chats/older/changes/
+search` while held or without a bridge, while `connector.list` stays allowed. The connectors list re-presents the
+stored generic switch as `enabled: true` with the provider reader's last status and the Mac name while only this
+hold applies, so the row never shows `disabled` because of Hand to Persona alone; the generic switch keeps its own
+meaning and the state survives a restart through `restoreConnectorSwitches`. The compiled-in module Remote path is
+unchanged because it has no provider bridge (`imessageHeld` is false), and the existing `TestIMessageAISwitch` and
+`TestIMessageArchive` tests pass unchanged.
+
 The `lark` module (#13404) is of the same kind as mail: code the manager runs in process, which the extension host
 drives. The core declares what it needs of the Feishu / Lark bot's client in `server/internal/botport` (the client's REST calls,
 the long connection, the device-code registration, as interfaces over the pure types of `server/internal/botcard`, a

@@ -661,7 +661,14 @@ func (h *Manager) restoreSwitchesOf(c connector.Connector, cs connectorSettings)
 			}
 		}
 	}
-	if on := h.connectorOn(cs, c.ID()); h.connectors.Enabled(c.ID()) != on {
+	// The effective switch is the stored generic choice AND the Hand-to-Persona hold for the official Messages
+	// package (imessageHeld: imessage.ai off or Inbox visibility blocking imessage, #16271 T16271-7). While held
+	// the registry switch is off so the package connector runs no loop, offers no tool and feeds no Inbox,
+	// knowledge base or catalog; the stored generic switch is untouched and the connectors list re-presents it
+	// as on with the reader's last status (connectors_list.go). For the built-in module Remote h.imessageProvider
+	// is nil, so imessageHeld is false and the built-in behaviour is byte-identical.
+	on := h.connectorOn(cs, c.ID()) && !h.imessageHeld(c.ID())
+	if h.connectors.Enabled(c.ID()) != on {
 		_ = h.connectors.SetEnabled(c.ID(), on)
 	}
 }

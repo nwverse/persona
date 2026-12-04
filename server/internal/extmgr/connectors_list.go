@@ -29,11 +29,45 @@ func (h *Manager) listedConnectors(ctx context.Context, all bool) []connector.In
 			info.SyncHealth = h.projectConnectorSync(info.ID, info.SyncHealth, info.Inbox, info.Archive)
 		}
 		h.enrichConnectorInfo(&info)
+		h.presentIMessageHold(ctx, &info)
 		if all || !legacyConnectors[info.ID] {
 			out = append(out, info)
 		}
 	}
 	return out
+}
+
+// presentIMessageHold keeps the Settings › Connectors Messages row truthful while only the Hand-to-Persona hold
+// (imessage.ai off or Inbox visibility blocking imessage) forces the official package's effective registry switch
+// off (#16271, T16271-7). The stored generic switch is the owner's row switch, so when it is on the row reports
+// enabled=true and the providerReader's last check (status, error, guide, via and the Mac's display name as the
+// module Remote's Status sets Account) instead of the registry's synthetic disabled state. When the stored generic
+// switch is itself off, the row stays disabled exactly as the user set it. The built-in module Remote never has a
+// providerReader bridge, so its row is untouched.
+func (h *Manager) presentIMessageHold(ctx context.Context, info *connector.Info) {
+	if info == nil || info.ID != imessagewire.ID {
+		return
+	}
+	surface := h.imessageSurface()
+	p, ok := surface.(*providerReader)
+	if !ok || p == nil {
+		return
+	}
+	cs, err := h.readConnectorSettings(ctx)
+	if err != nil {
+		// An unreadable preferences record leaves the registry's own presentation; the next list retries.
+		return
+	}
+	if !h.connectorOn(cs, info.ID) || !h.imessageHeld(info.ID) {
+		return
+	}
+	info.Enabled = true
+	status, errText, guide, via := p.lastCheck()
+	info.Status = status
+	info.Error = errText
+	info.Guide = guide
+	info.Via = via
+	info.Account = p.name
 }
 
 // enrichConnectorInfo populates authoritative config_source and auth_mode from the live connector

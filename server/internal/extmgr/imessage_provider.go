@@ -69,6 +69,9 @@ func (h *Manager) applyIMessageProvider(p *extension.Extension) {
 		}
 		h.imessageArchive.init(on, h.store)
 		cur.SetAI(on)
+		// The bridge's AI state just changed (or was re-applied): move the registry switch to the held value. This
+		// runs under imessageSettingsMu (applyIMessage holds it), so the lock order to connectorChange.mu holds.
+		h.applyIMessageHold(context.Background())
 		return
 	}
 	reader := newProviderReader(h, machineID, name)
@@ -80,6 +83,9 @@ func (h *Manager) applyIMessageProvider(p *extension.Extension) {
 	h.imessageArchive.init(on, h.store)
 	reader.SetAI(on)
 	h.replaceIMessageProviderLocked(reader)
+	// Publish the bridge first so imessageHeld reads the new atomic AI state, then apply the registry hold (the
+	// package connector may already be registered by the generic path with its stored generic switch).
+	h.applyIMessageHold(context.Background())
 }
 
 // replaceIMessageProviderLocked swaps the bridge under imessageSettingsMu (the caller holds it) and stops the old
@@ -89,6 +95,68 @@ func (h *Manager) replaceIMessageProviderLocked(next *providerReader) {
 		old.stop()
 	}
 	h.imessageProvider = next
+}
+
+// imessageHeld reports whether the host is holding the official Messages package's effective connector switch at
+// off even though the stored generic switch may be on: the provider bridge exists and its "Hand to Persona" atomic
+// choice is off, or Inbox visibility blocks the imessage source. It is the single predicate behind the registry
+// hold (the three switch sites), the nodes.call not_handed gate and the connectors-list presentation.
+//
+// It reads only the provider's atomic AI flag and the static visibility configuration; it takes no lock. The
+// connector-preference call sites already hold connectorChange(imessage).mu, and taking imessageSettingsMu here
+// would invert the mandated lock order (imessageSettingsMu -> connectorChange.mu, see manager.go). The provider
+// pointer itself is published under imessageSettingsMu; the call sites that act on the hold either run in the same
+// reconciliation or under the per-id change lock, and the race test exercises the transitions under -race.
+func (h *Manager) imessageHeld(id string) bool {
+	if id != imessagewire.ID {
+		return false
+	}
+	p := h.imessageProvider
+	if p == nil {
+		return false
+	}
+	return !p.AI() || h.inboxVisibilityBlocksSource(imessagewire.ID)
+}
+
+// applyIMessageHold re-applies the effective registry switch of the Messages connector after a Hand-to-Persona or
+// visibility transition: the stored generic switch (h.connectorOn, including its default) AND NOT imessageHeld. It
+// takes connectorChange(imessage).mu, the same per-id lock commitConnectorPreferences and addExtensionConnector
+// hold; every AI-path caller holds imessageSettingsMu first, so the lock order is the mandated
+// imessageSettingsMu -> connectorChange.mu and never the reverse. A settings read error keeps the connector off and
+// marks preferences unread with connectorSettingsPending, exactly as restoreConnectorPreferences does; the next
+// list or Inbox round retries the restore. When no imessage connector is registered yet there is nothing to hold.
+func (h *Manager) applyIMessageHold(ctx context.Context) {
+	const id = imessagewire.ID
+	ch := h.connectorChange(id)
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	if h.connectors == nil || h.connectors.Get(id) == nil {
+		return
+	}
+	cs, err := h.readConnectorSettings(ctx)
+	if err != nil {
+		ch.preferencesUnread = true
+		h.connectors.StartOff(id)
+		h.connectorSettingsPending.Store(true)
+		return
+	}
+	ch.preferencesUnread = false
+	on := h.connectorOn(cs, id) && !h.imessageHeld(id)
+	if h.connectors.Enabled(id) != on {
+		if err := h.connectors.SetEnabled(id, on); err != nil {
+			h.logf("imessage: Hand-to-Persona hold switch: %v", err)
+		}
+	}
+}
+
+// imessageContentMethod reports whether method returns conversation content rather than the connector.list status
+// read. The Hand-to-Persona hold gates exactly the four content reads the package contract scopes to keep=contacts.
+func imessageContentMethod(method string) bool {
+	switch method {
+	case imessagewire.MethodChats, imessagewire.MethodOlder, imessagewire.MethodChanges, imessagewire.MethodSearch:
+		return true
+	}
+	return false
 }
 
 // providerReader is the host bridge for the approved official package's reader: the app's /api/v1/imessage routes
@@ -251,6 +319,17 @@ func (p *providerReader) Detail(_ context.Context, lang i18n.Lang) imessagewire.
 	return d
 }
 
+// lastCheck returns the reader's most recent connector.list answer as the connectors-list row presents it while
+// the registry hold masks the connector's own disabled status: the state string, the stored error text and cloned
+// guide/via. It takes only the reader's mutex; the request-language re-rendering of synthesized failures happens
+// in Detail for the /api/v1/imessage route, while the list row shows the last check's stored words exactly as the
+// module Remote's Status does for its row.
+func (p *providerReader) lastCheck() (status, errText string, guide []string, via string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.status, p.errText, slices.Clone(p.guide), p.via
+}
+
 // ChatsPage is the app's conversation page: connector.chats with id/limit/before and no keep (every conversation,
 // as the built-in Messages view reads).
 func (p *providerReader) ChatsPage(ctx context.Context, limit int, before string) (any, error) {
@@ -334,9 +413,8 @@ func (m *Machine) handsOff(id string) bool {
 // assistant may use. The host's own Messages view reads every conversation (keep all) through the module Remote's
 // imessageCall path and never passes this gate. Every other method or keep mode is permission_denied.
 //
-// The additional content condition that Hand to Persona is on and Inbox visibility does not block imessage (the
-// nodes.call error code not_handed) is enforced at the nodes.call gate in T16271-7; this slice scopes methods and
-// parameters only.
+// The additional content condition that Hand to Persona is on and Inbox visibility does not block imessage is
+// enforced right after this scope check in nodesCall with the imessagewire.CodeNotHanded error (T16271-7).
 func imessageNodeCallScope(method string, params json.RawMessage) error {
 	var p struct {
 		Keep string `json:"keep"`

@@ -1,6 +1,7 @@
 package extmgr
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 
@@ -60,14 +61,22 @@ func (h *Manager) inboxVisibilitySubscriptionAllowed(id, backing string) bool {
 // enforceIMessageVisibility also stops its background Watch loop, which otherwise constructs unread DM context before
 // Collect is called. The user's stored Hand-to-Persona choice is not rewritten; the runtime source simply stays off.
 // The surface is whichever provider serves the id: the module Remote (built-in row) or the providerReader bridge
-// (approved official package row, #16271 T16271-6).
+// (approved official package row, #16271 T16271-6). For the package the visibility block is also a Hand-to-Persona
+// hold: the surface AI flag goes false and applyIMessageHold moves the registry switch off under the same lock order
+// (imessageSettingsMu -> connectorChange(imessage).mu, T16271-7).
 func (h *Manager) enforceIMessageVisibility() {
 	if h == nil || h.connectors == nil || !h.inboxVisibilityBlocksSource(imessagewire.ID) {
 		return
 	}
-	if s := h.imessageSurface(); s != nil {
+	ctx := context.Background()
+	if err := h.imessageSettingsMu.lock(ctx); err != nil {
+		return
+	}
+	defer h.imessageSettingsMu.unlock()
+	if s := h.imessageSurfaceLocked(); s != nil {
 		s.SetAI(false)
 	}
+	h.applyIMessageHold(ctx)
 }
 
 // validateInboxVisibilityCapabilities closes the rolling-upgrade gap before an older provider can start its source

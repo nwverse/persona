@@ -386,7 +386,11 @@ func (h *Manager) commitConnectorPreferences(ctx context.Context, id string, pat
 		}
 	}
 	if patch.Enabled != nil {
-		on := saved.Switch[id]
+		// The persisted generic switch is the owner's Settings › Connectors choice; the Hand-to-Persona hold for
+		// the official Messages package can still force the effective registry switch off (imessageHeld, #16271
+		// T16271-7). The stored value is saved as the user chose it, so turning Hand to Persona back on (or
+		// clearing the visibility block) restores the generic switch without another user action.
+		on := saved.Switch[id] && !h.imessageHeld(id)
 		enabledChanged = h.connectors.Enabled(id) != on
 		if err := h.connectors.SetEnabled(id, on); err != nil {
 			h.kbPostsMu.Unlock()
