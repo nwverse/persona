@@ -5096,6 +5096,21 @@ and the node follows (`node/plugins.go`). Reconciliation runs on computer connec
   On-connection reconciliation (`reconcileNodePrograms`, `extmgr/builtin_programs.go`): first each built-in's own queries (cua status, no-auto-lock and cursor, ego status,
   `builtinConnected`; runs even with the extension disabled, each knows what to report then), then installed-package sync; each runs in its own goroutine without waiting for others, as before.
 
+- **iMessage provider admission and reader call scope (#16271)**: the hub keeps the same hand-off table on its side (`server/internal/extmgr/imessage_provider.go`, `builtinNodeHandoffs` = `["imessage"]`). When reconciling a package whose id is a hand-off id on a computer (`syncExtensionNode`), the hub admits its `plugin.node.start` only when both conditions hold: the installed row is the approved official provider (`approvedIMessageProvider`: id `imessage`, installed from the official market with the official signing key or a retired one — a local upload, a directory install, a private market's package or a remote plugin of the same id never qualifies), and that computer's node announced the id in `node.info`'s `builtin_handoffs` (`Machine.handsOff`). A non-official `imessage` package is never started; that machine's node row is `error` with the localized `hub-imessage.reader_not_official` text ("Only the official Messages extension can read Messages on a Mac" in English, with zh-Hans and ja translations). A node without the announcement is older: the package is not started, the row is `outdated` with the existing `hub-extension_nodes.node_outdated` "update personad" text, and the node keeps answering through its built-in reader. Every other extension id follows the ordinary start rules.
+
+  The official package's hub program reaches the Mac reader through `nodes.call {id: "imessage"}`; the hub scopes that call (`imessageNodeCallScope`) before forwarding it as `plugin.node.call`, after the usual switched-on-for-this-machine and online checks:
+
+| Caller for id `imessage` | Method | Params | Outcome |
+| --- | --- | --- | --- |
+| Approved official provider on the picked Mac | `connector.list` | none | forwarded: reader status |
+| Approved official provider on the picked Mac | `connector.chats`, `connector.older`, `connector.changes`, `connector.search` | `keep: "contacts"` | forwarded: only conversations with contacts |
+| Approved official provider on the picked Mac | the four content reads | `keep` empty, `"all"` or any other value | `permission_denied` |
+| Any caller for id `imessage` | any other method (for example `connector.nope`) | any | `permission_denied` |
+| A non-approved row of id `imessage` | any method | any | `permission_denied`: only the official Messages extension may read Messages |
+| Any other extension id | any method | any | unchanged: the generic `nodes.call` rules apply |
+
+  The method names stay the connector-protocol names the built-in reader has always used, so the wire to the Mac is identical for the built-in and the package. The host's own Messages view reads every conversation (the unfiltered `keep: "all"` path) through the module Remote's `imessageCall`, not through this package scope. The additional condition that content reads require Hand to Persona on and Inbox visibility not blocking `imessage` (the `not_handed` error code) is enforced by the Hand-to-Persona slice of this work.
+
 ## Schema and types for all four clients
 
 Manifests, process protocol, Views and components have one definition: JSON Schema in `schema/extension/` (#1849). Generate types from it, never hand-write them:
@@ -5702,3 +5717,45 @@ App-configured upstreams need no hub restart: changing settings/keys restarts th
 - **Same-origin API & Service Worker isolation**: when selected, the hub serves the extension's bundle on the hub origin with `X-Persona-Web-Shell`, `Vary: Cookie`, private cache headers, and `<base>` rewriting for reverse-proxy subpaths; `/pake/*` falls back to built-in OPAQUE assets when unbundled. Custom Web Shells cannot register a Hub-origin Service Worker (`Service-Worker: script` returns `404`), and the built-in Service Worker drops its caches and unregisters itself on `X-Persona-Web-Shell` responses.
 - **Guaranteed fallback**: navigating to `?shell=builtin` on any Web UI path (for example `/?shell=builtin`) bypasses the Service Worker, clears the shell cookie server-side, sends `Clear-Site-Data: "cache"` (preserving `localStorage` login tokens), and redirects to a strictly same-origin path back to the built-in Web UI. Disabling or uninstalling the active shell extension automatically falls back to the built-in Web UI.
 - **Permission consent**: `web_shells` IDs are part of `extension.Digest` and `MorePermissions`, and `ExplainWith` discloses that the extension renders an opt-in Web/Desktop UI on the hub origin. A reference 4-layer workspace template lives in `sdk/templates/web-shell/`.
+
+## Custom Web page review and authorization
+
+This flow serves people who choose to use a custom page in an extension. A page starts disabled. The owner's Agent
+reviews one immutable version, reports the risks it found, and leaves the decision to the owner. Existing declarative
+contributions keep their usual behavior, including other contributions in the same package.
+
+The Hub derives the state from the current snapshot, its review receipt, and its grant. `unreviewed` means no passing
+review for the current activation. `reviewed_pending_owner` means the current activation passed and needs the owner's
+approval. `enabled` requires that receipt and its active grant. A high-risk or incomplete review leaves the page
+unreviewed, including when the package was added with the development command.
+
+An enrolled owner device can query `GET /api/v1/extensions/{id}/-/web-bundles/{page}` on the manager that owns the
+installation. The response includes a plain-text report, the verified publisher or `unsigned`, the file manifest,
+the upgrade diff, and the static scan findings. `POST` to `/review`, `/authorize`, or `/revoke` below that page with
+the opaque string `page_revision` and `digest` from the status. Each operation returns the current status, including
+`review_job_id` while a review runs. The Hub gives the selected manager a one-use proof for that exact request and
+locks the device enrollment and page while applying the decision.
+Duplicate authorization returns the active grant. Revocation invalidates the grant and advances the revision so a
+delayed authorization click needs a fresh owner decision.
+
+The review uses the owner's configured Assistant launcher on its confirmed computer. The first supported launcher
+is local Claude Code with API credentials and structured output. The node launches one ephemeral session with only
+the structured-result tool. It supplies the files, scan, permissions, and diff as JSON evidence, in a message separate
+from the review instructions. Unsupported launchers, absent credentials, incomplete evidence, output truncation and
+timeouts leave the page gated. The runner requires complete evidence within a 256 KiB encoded limit. Only a structured
+completion correlated to the selected machine, session and run can issue a receipt.
+
+On an owner request, the manager supplies the current `PageSnapshot` directly from its package verifier. It keeps the
+package stable until the Hub binds the verified digest to the enrolled owner and applies the command. The publisher
+field identifies the verified market signing key, or reports `unsigned`. The report includes changes to files and
+allowed actions. The Hub stores the manifest and available review bytes together and keeps the old receipts and grants
+as history.
+
+The manager's package record gives a fresh install ID to a reinstall and advances each affected page's revision on
+upgrade or rollback. A backend-only change advances the revision of the dependent privileged page. An unchanged
+static page keeps its revision. Removal and package replacement retire stale Hub activations and close their uses.
+The development path supplies the same sealed evidence and uses the same gates.
+
+A renderer uses the sealed bytes for its activation and binds the instance and its confirmations to
+`OpenWebBundleUse`. A lost Hub connection closes active uses. Privileged dispatch checks the lease and the dependent
+backend artifact before using the action contract.
