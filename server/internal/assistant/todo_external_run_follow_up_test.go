@@ -22,7 +22,7 @@ type externalRunRelayFault struct {
 	hit     atomic.Bool
 }
 
-func (s *externalRunRelayFault) PutSetting(ctx context.Context, key string, value any) error {
+func (s *externalRunRelayFault) checkBlockedRelay(key string, value any) error {
 	if key == relayKey && s.blocked.Load() {
 		raw, err := json.Marshal(value)
 		if err != nil {
@@ -39,7 +39,21 @@ func (s *externalRunRelayFault) PutSetting(ctx context.Context, key string, valu
 			}
 		}
 	}
+	return nil
+}
+
+func (s *externalRunRelayFault) PutSetting(ctx context.Context, key string, value any) error {
+	if err := s.checkBlockedRelay(key, value); err != nil {
+		return err
+	}
 	return s.DB.PutSetting(ctx, key, value)
+}
+
+func (s *externalRunRelayFault) CompareSettingRevision(ctx context.Context, key string, expectedRev int64, value any) (int64, bool, error) {
+	if err := s.checkBlockedRelay(key, value); err != nil {
+		return 0, false, err
+	}
+	return s.DB.CompareSettingRevision(ctx, key, expectedRev, value)
 }
 
 func externalRunFollowUpFixture(t *testing.T, store Store) (*Service, Todo, time.Time) {

@@ -314,8 +314,9 @@ export class ExtensionUIModel implements ExtensionPresentation {
     const turn = ++this.operationSequence; this.loading = true; this.error = ''; this.phase = keep ? 'recovering' : 'opening';
     const context = this.contextForLegacy();
     const body: ExtensionViewRecord = requestBody(context, page.state);
+    const extraHeaders: Record<string, string> | undefined = this.managerId ? { 'X-Persona-Manager': this.managerId } : undefined;
     try {
-      const raw = await client.repo().transport.request(this.apiPath(page.ui), 'POST', JSON.stringify(body));
+      const raw = await client.repo().transport.request(this.apiPath(page.ui), 'POST', JSON.stringify(body), '', undefined, undefined, extraHeaders);
       if (turn !== this.operationSequence || !this.ownerCurrent() || generation !== client.connectionGeneration() || scope !== client.scope() || this.currentPage() !== page) return;
       const envelope = Wire.parse(raw), received = saveViewFromResponse(envelope);
       if (!Object.keys(received).length) throw new Error('extension_ui_invalid_view');
@@ -1094,9 +1095,10 @@ export class ExtensionUIModel implements ExtensionPresentation {
     const requestRevision = this.revision; this.busy = true; this.error = ''; this.notice = '';
     if (Wire.bool(action, 'submit')) this.clearSecrets();
     const admit = (): boolean => this.captureCurrent(capture) && this.revision === requestRevision && this.currentPage() === page;
+    const extraHeaders: Record<string, string> | undefined = this.managerId ? { 'X-Persona-Manager': this.managerId } : undefined;
     try {
       let result: ExtensionViewRecord;
-      try { result = await client.repo().call(this.apiPath(page.ui), 'POST', body, util.generateRandomUUID(), admit); }
+      try { result = await client.repo().call(this.apiPath(page.ui), 'POST', body, util.generateRandomUUID(), admit, false, undefined, false, undefined, extraHeaders); }
       catch (error) { if (admit()) this.error = this.safeError(error as Error); throw error as Error; }
       if (!this.ownerCurrent() || this.currentPage() !== page) return;
       if (!admit()) {

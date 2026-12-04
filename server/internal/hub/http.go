@@ -142,7 +142,9 @@ func (h *Hub) routes() http.Handler {
 	h.runtimeCLIRoutes(api)
 	// What the center serves: its own apps' requests and those the members pass on (peer_http.go), whose source the
 	// member judged (no gate here for them). A member passes everything but its own few routes on (memberForward).
-	centerAPI := h.centerSharing(h.auth(h.quiesceGate(h.extensionAPIs(jsonRouteErrors(api), api))))
+	authedAPI := h.quiesceGate(h.extensionAPIs(jsonRouteErrors(api), api))
+	h.mesh.localAuthedAPI.Store(authedAPI)
+	centerAPI := h.centerSharing(h.auth(authedAPI))
 	h.mesh.centerAPI.Store(centerAPI)
 	appAPI := h.gate(h.memberForward(centerAPI))
 	h.busRoutes(mux)
@@ -266,7 +268,9 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 		}
 		var p principal
 		var ok, sure bool
-		if ext {
+		if forwardedLocal(r) {
+			p, ok = principal{Role: roleFull}, true
+		} else if ext {
 			p, ok, p.extOpens, p.extScope, sure = h.authorizeExtension(r.Context(), tok, r)
 		} else {
 			var err error
@@ -375,6 +379,7 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 		if refuseMessagingWrite(w, r, p) {
 			return
 		}
+		notePeerAuth(r.Context(), p)
 		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, p))
 		if p.PairHash != "" && r.URL.Path == "/api/v1/ws" {
 			ctx, cancel := h.pairContext(r.Context(), p)

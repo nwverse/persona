@@ -120,6 +120,7 @@ type Pusher struct {
 	gradingSwitchMu   sync.Mutex
 	gradingMu         sync.Mutex
 	gradingCached     *bool
+	gradingExplicit   bool
 	gradingCachedAt   time.Time
 	gradingRefreshing bool
 	gradingVersion    uint64 // bumped by setPushGrading, so a refresh that read before it does not undo it

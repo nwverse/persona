@@ -4,6 +4,7 @@ import { ResourceRow } from '../models/Wire';
 import { AssistantModelSwitchController } from '../models/AssistantModelSwitch';
 import type { AssistantLauncherOption, AssistantModelOption } from '../core/AssistantModelSwitchLogic';
 import { configuredFallback } from '../core/AssistantModelSwitchLogic';
+import type { AssistantLaunchComputer } from '../core/MultiComputerLaunch';
 import { validComposerModelID } from '../models/SessionComposerModes';
 import { Colors } from '../design/Colors';
 import { Tokens } from '../design/Tokens';
@@ -284,6 +285,52 @@ export struct AssistantModelSheet {
               .padding(Tokens.inset)
               .backgroundColor(Colors.sheetCard)
               .borderRadius(Tokens.radiusCard)
+            }
+
+            if (this.model.eligibleLaunchComputers().length > 1) {
+              Column({ space: Tokens.spaceXs }) {
+                Text(tr('launch_computer_target_label'))
+                  .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontWeight(600)
+                  .fontColor(Colors.ink)
+                Text(tr('launch_computer_switch_hint'))
+                  .fontSize(Tokens.typeSize('label', nativeEnvironment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('label'))
+                  .maxFontScale(Tokens.typeMaxScale('label'))
+                  .fontColor(Colors.secondary)
+                Flex({
+                  wrap: FlexWrap.Wrap,
+                  alignItems: ItemAlign.Center,
+                  alignContent: FlexAlign.Center,
+                  space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) }
+                }) {
+                  ForEach(this.model.eligibleLaunchComputers(), (comp: AssistantLaunchComputer) => {
+                    Button(comp.name + (comp.isDefault ? ' · ' + tr('launch_computer_default_badge') : ''), { type: ButtonType.Capsule })
+                      .constraintSize({ minHeight: Tokens.controlBar })
+                      .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+                      .backgroundColor((this.controller.targetMachineId || this.conversationRow.machine || this.model.mainMachineId) === comp.id ? Colors.action : Colors.control)
+                      .fontColor((this.controller.targetMachineId || this.conversationRow.machine || this.model.mainMachineId) === comp.id ? Colors.onAction : Colors.ink)
+                      .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .enabled(!this.controller.saving)
+                      .onClick(() => {
+                        Haptics.selection();
+                        this.controller.setTargetMachine(comp.id, this.model, this.conversationRow);
+                      })
+                      .id('assistant.model.machine.' + comp.id)
+                  }, (comp: AssistantLaunchComputer) => comp.id + ':' + (comp.isDefault ? '1' : '0'))
+                }
+                .width('100%')
+              }
+              .width('100%')
+              .alignItems(HorizontalAlign.Start)
+              .padding(Tokens.inset)
+              .backgroundColor(Colors.sheetCard)
+              .borderRadius(Tokens.radiusCard)
+              .id('assistant.model.machine_picker')
             }
 
             if (this.controller.launchers.length > 0) {

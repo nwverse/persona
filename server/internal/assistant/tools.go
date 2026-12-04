@@ -366,7 +366,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err != nil {
 			return "", err
 		}
-		if res.Held && res.Reason == assistantwire.PushHeldDecisionGate && decision.HeldReason != "" {
+		if res.Held && decision.HeldReason != "" &&
+			(res.Reason == assistantwire.PushHeldDecisionGate ||
+				decision.HeldReason == assistantwire.PushHeldDecisionGateQuoteUnverified ||
+				decision.HeldReason == assistantwire.PushHeldDecisionGateQuoteUsed) {
 			res.Reason = decision.HeldReason
 		}
 		if !res.Held && decision.ConsumeQuoteKey != "" {

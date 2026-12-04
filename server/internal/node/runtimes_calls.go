@@ -577,6 +577,15 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		for _, s := range h.sessionsCopy() {
 			if s.SessionID == p.SessionID {
 				info["cwd"], info["model"], info["agent"], info["last_activity"] = s.Cwd, s.Model, s.Agent, s.UpdatedAt
+				if s.Title != "" {
+					info["title"] = s.Title
+				}
+				if s.Status != "" {
+					info["status"] = s.Status
+				}
+				if s.State != "" {
+					info["state"] = s.State
+				}
 				mode := s.PermissionMode
 				if h.agent() == agyAgent && !n.runtimeAssistant(p.SessionID) {
 					mode = agyShownMode(mode, n.agyRuntimeMode(p.SessionID))
