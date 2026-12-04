@@ -3201,12 +3201,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [lines]);
   const waitingPending = shownPending.some((p) => p.waits);
   const postingPending = shownPending.some((p) => p.posting);
-  const handoffPending = shownPending.some((p) => p.handoff || p.queueAccepted);
+  const prePromoteHandoff = shownPending.some((p) => p.queueAccepted && !p.handoff);
+  const handoffPending = prePromoteHandoff || shownPending.some((p) => p.handoff);
   const acceptedPending = !postingPending && shownPending.length > 0 && (state !== "working" || handoffPending) && !liveSeg;
   const feedbackOwnedByLive = Boolean(liveSeg);
   const sendFeedbackShown = sendFeedback === "unknown" ? sendFeedback : feedbackOwnedByLive ? "" : sendFeedback;
   const hasFeedback = Boolean(
-    (!feedbackOwnedByLive && (waitingPending || handoffPending)) ||
+    (!feedbackOwnedByLive && (waitingPending || prePromoteHandoff)) ||
     (sendFeedback !== undefined ? Boolean(sendFeedbackShown) : (!feedbackOwnedByLive && (postingPending || acceptedPending || outbox.some((e) => e.state === "sending") || (starting && outgoing > 0)))),
   );
   const isAssistantMode = Boolean(assistant || session?.assistant);
@@ -3217,7 +3218,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const loadingChat = tr.loading && !tr.items.length && !opening && !hasFeedback && !showItemsLoadError;
   const processing = !hasFeedback && !loadingChat && isAssistantMode && state === "working" && !backgroundOnly &&
     !liveSeg && (tr.loading || (opening && !tr.streaming) || outgoing > 0);
-  const feedbackProcessing = sendFeedbackShown === "processing" || processing || ((sendFeedback === undefined || handoffPending) && acceptedPending);
+  const feedbackProcessing = sendFeedbackShown === "processing" || processing || ((sendFeedback === undefined || prePromoteHandoff) && acceptedPending);
   const runStart = (liveSeg ? turnStart(liveSeg) : undefined) ?? stateSince;
   // what the turn is doing, for the bar's words (cindy's status): kept as it was while it says the same
   const lastStep = useRef<RunStep | undefined>(undefined);
