@@ -5632,6 +5632,16 @@ the blocking task hidden behind a generic queue header:
   background tasks finish, and the wait UI and `chat-queuepanel` strings stay inside the lazy `QueuePanel` chunk so
   `FIRST_SCREEN_BUDGET` stays bounded.
 
+## Labeled task deliverables (#22595)
+
+Audience: owners inspecting a task result or answering a pending decision. Primary deliverables use the existing
+link action with a short supplied label, one independently actionable row per destination on App/Web and separate
+open-URL actions on Lark cards. Keep the established type, icon, spacing, colors and navigation. A task's primary
+`links` use the same link value as folded `visual_evidence.links`; evidence stays folded and primary deliverables
+remain individually available. A nonempty structured list takes precedence over the legacy single link; older hubs
+and cards without a list keep their existing link. The server deduplicates safe URLs and preserves a distinct legacy
+URL within the four-link limit. No new settings, counts, motion or answer semantics are introduced.
+
 ## Watching for you (#21594)
 
 Audience: everyday Assistant users who ask Persona to keep an eye on emails, chats, repository updates, or
@@ -5650,13 +5660,3 @@ Profile › On Its Own and from a row on Scheduled Tasks; each row reuses the Sc
 BeautifulUI task capsule, `Chip`, and a switch for pause and resume, as a task's on/off switch), deletion confirms in a
 confirmation dialog with destructive Delete and Cancel, and the empty, full-access and older-hub states use
 `EmptyStateView`. No new token or component; one icon alias, `Theme.Icon.watching`, names the existing eye.
-
-## Labeled task deliverables (#22595)
-
-Audience: owners inspecting a task result or answering a pending decision. Primary deliverables use the existing
-link action with a short supplied label, one independently actionable row per destination on App/Web and separate
-open-URL actions on Lark cards. Keep the established type, icon, spacing, colors and navigation. A task's primary
-`links` use the same link value as folded `visual_evidence.links`; evidence stays folded and primary deliverables
-remain individually available. A nonempty structured list takes precedence over the legacy single link; older hubs
-and cards without a list keep their existing link. The server deduplicates safe URLs and preserves a distinct legacy
-URL within the four-link limit. No new settings, counts, motion or answer semantics are introduced.

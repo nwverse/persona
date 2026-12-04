@@ -147,7 +147,7 @@ export interface TodayBody {
 /** `brief`: the fixed part of a morning or evening run (docs/protocol/protocol.md), as the hub worked it out when the run started. */
 export interface BriefRow {
   evidence_link?: string;
-  evidence_links?: TodoCardLink[];
+  links?: TodoCardLink[];
   /** The card (waiting), the to-do (accept). */
   id: string;
   title: string;
