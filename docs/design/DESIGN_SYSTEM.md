@@ -1879,25 +1879,17 @@ chat (#5033), where the panel only offers models and says plainly which one the 
   (**Follow Agents setting** in New Agent, **Follow Model settings** in a Persona chat, where Model configuration names
   the model it runs) with that model as its second line, which stays in the columns' one-line rows (#18970); Apple and
   Android still list Claude Code's entry as "Default (recommended)". A name has a tooltip only when cut
-  short. Four independent dimensions(four-dimension picker, `web/src/lib/route-axes.ts`): every picker opens on **model + effort**
-  with the engine and channel matched for you and said in one line on top ("Auto: engine · channel · model · effort");
-  **Engine & channel** unfolds them. At 768 px and wider that view is four columns (#12315,
-  `web/src/ui/model-panel/Columns.tsx` `AxisColumn`, `LevelColumn`): **Engine** (160 px; real runtimes only, with
-  their marks: a gateway, a managed launcher or a computer's launcher is never an engine), **Channel** (148 px; the
-  native sign-in first, then each gateway once however many runtimes it serves: a launcher and the hub's
-  `execution:<channel>:<runtime>` route for the same engine × channel are one option, the launcher chosen; a direct API
-  connection is its own option named "<gateway> (Direct API)"; no two options ever read the same), the models of the
-  chosen engine × channel (single-line rows, a check on the one that runs, no effort word), and the thinking efforts
-  (156 px; every level the engine and channel offer, a check on the one in use, "Recommended" after the default; after
-  a switch to a route whose models don't include the one that runs, the new route's default model's levels, never a
-  blank column). Every entry in these scrolling columns keeps its own height (`shrink-0`): a greyed option's reason
-  wraps onto more lines and the column scrolls, never overlapping the next option. An option the other
-  dimensions rule out is never hidden and never pickable: it is greyed with one short reason on a line of its own
-  ("Not available for the current engine (serves Codex)", "This model doesn't support this effort"); an engine stays
-  pickable and says when choosing it switches the channel. Below 768 px the same view groups the launchers under an
-  **Engine** heading and names each by its channel, its models and effort folding out under it. Settings' preset
-  candidates and a task's execution fields choose their launcher with the same two dimensions as labelled chip groups
-  (`web/src/ui/RouteAxisFields.tsx`), the model and effort fields after them. The footer gives the model an ordered speed selector on
+  short. From 768 px, the panel opens at 640 px in three columns (#12315, `web/src/ui/model-panel/Columns.tsx`):
+  the 160 px left column (`LauncherColumn`) lists configured launchers directly (grouped by engine when an engine has
+  multiple launchers) with engine marks and known weekly quota, with Recent & favorites first when present; the middle
+  shows the selected launcher's models; the 156 px right column (`LevelColumn`) shows only the selected model's
+  supported thinking efforts and its reference price in Agents. When a new launcher has no current model, its default
+  or first model supplies the efforts. When multiple channels exist, an explicit **Engine & channel** toggle opens the
+  800 px advanced 4-column routing view (`AxisColumn`), filtering the channel column strictly to channels compatible
+  with the chosen engine without greyed-out incompatible rows or cross-channel mismatch clutter. New Agent and
+  Assistant also offer **By model** (520 px), which shows recommended routes and a summary of the proposed setup. Below
+  768 px the launcher-first view uses the disclosure rows above. Settings presets and task execution fields use
+  `web/src/ui/RouteAxisFields.tsx` to choose their engine and channel separately. The footer gives the model an ordered speed selector on
   `--hover-2` when the session offers choices, and Claude Code's ultracode where offered. Standard / Fast stay a
   compact pair, and Ultrafast and other advertised tiers get their own segments. A pick there keeps the panel open; outside or
   Esc closes it. The reason a launcher can't take a pick shows once, above its models, never as a line under each one. Customize opens a 264 px flyout to the panel's left: the effort slider, the same speed selector, the engine, the
@@ -2344,10 +2336,12 @@ still opens it directly (principle 2).
 
 Every gesture-only action needs a plain alternative for VoiceOver and Switch Control (see the audit).
 
-The web user-input navigator (#4836, #15336) uses the chat pane's existing right gutter, beside the user's own
-right-aligned messages, and keeps 16 px clear of the native scrollbar so the two hit areas stay separate. It stays
-visible when the gutter fits and hides when the transcript needs the space. A mark expands to the left, toward the
-transcript, and opens a query-and-reply preview there on hover or keyboard focus. The rail initially
+The web user-input navigator (#4836, #15336, #22806) uses the chat pane's existing right gutter by default, beside the
+user's own right-aligned messages, keeping 16 px clear of the native scrollbar so the two hit areas stay separate. A
+browser-local preference in Settings › Appearance (**Message navigation bar**: Right / Left) lets people mirror the
+rail, its marks, previews, and compact inset back to the left gutter. It stays visible when the gutter fits and hides
+when the transcript needs the space. A mark expands toward the transcript (leftward from the right gutter, rightward
+from the left) and opens a query-and-reply preview there on hover or keyboard focus. The rail initially
 exposes the latest 50 genuine inputs, or all inputs in a shorter conversation, with at most 28 marks rendered at once.
 Wheel and keyboard navigation move within that range. Upward transcript loading extends it, and global ordinal labels
 count from the full history. Android has no corresponding navigator and must not use its two-turn body window as a global count.
@@ -2390,8 +2384,14 @@ survives stale snapshots, and hands off to actual execution or queued state on d
 overlay and keeps the existing draft, failed-bubble and uncertain-delivery recovery. On the web, a direct send's state
 appears on the status line under the last message, and its pending bubble dims. A follow-up headed for the queue while
 the turn works shows its state and local photo previews in its queue row as soon as it is sent (#13958). The hub's queue
-update confirms that row in place. The full wire and reconnect rules
-are in `docs/protocol/protocol.md` ("Message feedback (#5258)"). Apply the same definition in Assistant and Agent chats.
+update confirms that row in place. Queued sends hand off atomically with zero blackout frames: while held in `Session.queued`,
+an entry belongs to the queue row alone (never duplicated as a transcript bubble), and when the server dequeues it
+before transcript items echo `client_msg_id`, the chat promotes that entry synchronously to a pending bubble with
+`Processing` feedback (`web/src/views/chat/queue-handoff.ts`). Explicit user withdrawal (`Delete`, `Pull back`, or
+foreground `Interrupt`) stays separate from implicit server dequeue so cancelled rows never resurrect when
+`Session.queued` clears, and duplicate queued texts claim remaining server slots from the newest tail under FIFO
+dequeue. The full wire and reconnect rules are in `docs/protocol/protocol.md` ("Message feedback (#5258)"). Apply the
+same definition in Assistant and Agent chats.
 
 Web quietly checks uncertain sends after the connection recovers or the tab comes back into view (#18011).
 The existing message status stays visible while the browser reads the original receipt and refreshes the open
@@ -3117,6 +3117,8 @@ Web: `web/src/sharing/`, `web/public-share/`; Android: `AgentShareSheet`; server
 **Close Space** serves people managing their Agents and terminal workspaces. Use the same space action in the heading's More and context menus and in the menu for a single workspace. Use the shared `Dialog` (a sheet at phone widths), `Button` and action toast. Start with a loading state, keep the confirmation in the footer, and disable it when the hub blocks the preview. Name each session by its title and list what will happen to open shells and uncommitted files. Show the actual result and any partial failure. Undo restores the sessions to the list. The closed workspace and terminals stay closed. See `docs/web/web.md`.
 
 In Agents' repository tree, the workspace title and its leading disclosure button toggle the same remembered fold at every depth. A title also selects the exact workspace, including an empty one; opening an Agent uses that Agent’s own row, never the workspace title or a descendant chosen by proximity. A visible overflow button offers the same actions as the context menu, including on touch devices. The desktop sidebar and phone Agents page share these rows and actions rather than adding a management destination.
+
+**Code projects** (web Labs, #22416) is an optional presentation of those same repository rows plus ungrouped Assistant conversations. A conversation enters a repository only through an existing current origin-task relation whose linked Agents all resolve to one machine-qualified repository; otherwise it stays under **Other conversations**. Text, cwd, KB directories and an earlier dispatched Agent are not evidence. Main chats, directions, pinned tags, background supervisors and All chats keep their existing places. Conversation counts say **loaded**; unread conversation tallies stay separate from Agent state counts, and a fold holding the open conversation stays open. The lens changes no route, row action, pin, archive, task or workspace state and is immediately reversible.
 
 The existing `Dialog`, `Button`, `Menu`, `Collapse` and status components carry workspace management. Creation shows its source and starting branch, keeps additional choices in the advanced group, and starts no Agent automatically. An optional Agent start names the exact existing workspace. Creation acknowledgment shows the actual resulting path and branch; an interrupted request offers reconciliation of that same intent.
 
@@ -5388,16 +5390,21 @@ own model). The everyday answer is the first page; each later page is one step m
 
 ## Integrations & Extensions in web Settings
 
+An extension that declares supported client platforms shows them as a neutral metadata pill in the marketplace
+and extension detail. The detail adds a short note when those pages need another device. Installation and
+management controls remain in their usual positions. An unsupported deep link uses the extension page's existing
+status area. These states serve anyone browsing or managing an extension from their current device. See
+[Client support and fallback pages](../extensions/extensions.md#client-support-and-fallback-pages).
+
 People connecting a service can find its account, delivery and sync settings under one name. The selected
-assistant shows each service once by default. Turning off **Unified Integrations & Extensions** in
-**Settings › Labs** brings back the separate Connectors, Channels, Inbox Sources and Extensions pages
-and the previous channel routing. Saved data and preferences carry over. The capability chips
+assistant shows each service once by default. Bookmarks for the former Settings categories open the same
+catalog or detail. The capability chips
 (All, Chat channels, Data sources, Tools & appearance) filter those rows. A service can match more
 than one chip. Each chip exposes its selection with `aria-pressed` and shows its matching count.
 When the assistant supplies the Integrations projection, the chips show its counts. A failed
 catalog or section read uses a `SettingsHint` alert and Retry in a `Group`. Sections that loaded remain usable.
 
-Opening a detail uses a single column on phones and narrow Settings hosts. On desktop the split
+Opening a detail uses a single column on phones, narrow Settings hosts and links to another assistant. On desktop the split
 starts at **740 CSS pixels of Settings content width**, measured after both sidebars. The
 `data-integrations-split` container reserves 300 px for the list and at least 440 px for the detail.
 Its list header stays visible, the chips can scroll horizontally within it, and the list and detail
@@ -5407,7 +5414,7 @@ When Inbox Sources is available, the **Integrations | Data flow** segmented swit
 catalog or a full-width view of where data goes. A `SubscriptionAlertBadge` belongs to the row that
 owns the subscription. A single alert names its state, multiple alerts show their count. The most
 severe state supplies the detail and tone (failure red, missing recipe, rate limit or disconnected
-source orange). Standalone push sources have their own rows. See [web Settings](../web/web.md#labs).
+source orange). Standalone push sources have their own rows. See [web Settings](../web/web.md#integrations--extensions).
 
 Settings keeps the visited parent route, including its assistant and filter, for the phone header,
 narrow desktop Back, and split-pane drill-downs. Back from an upgrade returns to its extension.
@@ -5443,13 +5450,12 @@ first-screen bundle growth:
   Isolation, Updates, Contributions, Dependencies, Pack members, and About & permissions) with live status summaries
   inside one grouped card, auto-expanding with semantic badges on sandbox blocks, available updates, or revision
   conflicts. Built-in extensions omit disabled Update and Uninstall controls and note Persona updates inside About &
-  permissions. Destructive uninstall actions live at the bottom inside `DangerZone`. The four legacy Settings pages
-  stay unchanged when `integrations_v2` is turned off.
+  permissions. Destructive uninstall actions live at the bottom inside `DangerZone`.
 
 ## Searchable single-select for long extension enums (web, #17982)
 
-In Web Settings (`web/src/views/settings/Extensions.tsx`, shared by classic Extensions and unified
-`IntegrationDetail`), extension configuration fields with `enum` / `oneOf` keep the lightweight native `<select>`
+In Web Settings (`web/src/views/settings/integrations/ExtensionConfiguration.tsx`), extension configuration fields
+with `enum` / `oneOf` keep the lightweight native `<select>`
 when there are **8 or fewer** options so short choices add zero friction. When a field has **more than 8** options,
 it automatically upgrades to the reusable `SearchableSelect` (`web/src/ui/SearchableSelect.tsx`):
 

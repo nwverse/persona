@@ -1,11 +1,17 @@
 # Lessons: extension settings lifecycle
 
+- Extension UI discovery and the hub's kept answers must use the same normalized platform (#22675). The desktop
+  shell uses Web even when its render body says `desktop`. Keep that old render context for undeclared pages.
+  Separate the platform-specific lists from the unfiltered list and use the same fallback resolution on a direct open.
+
 - Installed extension ids can collide with connector or channel ids under one assistant (#17762). Use the live
   host registration when it exists and an unambiguous contribution of the matching resource type next. Check both
   before using an older producer's equal id, so a built-in connector or a second claimant keeps its own settings.
 
 - A registry reload can recover basic display metadata from a manifest that failed strict parsing (#18424).
   Validate setup links as the guide itself is decoded so that the recovery path can only project validated guides.
+
+- Copying a local package directory erases a file's hard-link count (#22675). Check the opened source file before staging and check page links again when a preview commits, even if its content fingerprint would match. Keep the verified bytes with the page snapshot so edits to the package cannot change what later review reads.
 
 - A computer's extension sync must not prune other computers using an old configuration snapshot (#15433). A snapshot can pass the registry-current check, then be overtaken by a configuration change while another computer completes its sync. Read the current selected-computers list under the node-state lock before pruning: this preserves newly selected computers' `running` or `outdated` rows and still cleans unselected rows for computers removed from the fleet. A deterministic old-snapshot regression checks both contracts without sleeps; multi-CPU repeats exercise the original fan-out race.
 
@@ -37,6 +43,18 @@
 - A display profile can outlive its connection and inherit the built-in Assistant's defaults (#17699). Bind an
   extension's read authorization to the connection that validated its route and token. Legacy owner trust comes
   from that connection's own snapshot. A partial snapshot without a profile or a reconnect requires fresh evidence.
+
+## Custom Web page authorization
+
+- A package can return to an earlier digest after rollback or reinstall. Fence review completions by activation and
+  grants by receipt and revision. A confirmation carries the grant that opened it, including across revocation and
+  reauthorization of the same digest. Persist package lineage with the registry transaction so a disconnected manager
+  can prove that a restored digest is a new activation. Keep the revision of each page whose sealed contents and
+  backend binding are unchanged.
+- A full credential may belong to a Hub token or an unenrolled device. Verify live owner enrollment at the Hub and
+  carry a one-use proof bound to the exact page decision across the manager relay.
+- Send the Hub status's opaque revision and digest with every decision. The receipt stays bound to its page
+  activation when owner revocation advances the revision. A client can still show the verified report after revoke.
 
 ## Settings recovery and connector identity
 

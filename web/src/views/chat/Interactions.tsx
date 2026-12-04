@@ -10,6 +10,7 @@ import { lazyPage } from "../../lib/lazy-page";
 import { reloadCardChunk } from "../../lib/card-chunk-reload";
 import { mergeRefs } from "../../lib/tap-guard";
 import { delegateLines, isDelegating, recommendedLabels, type DelegatedAnswer } from "../../lib/delegate";
+import { timeMs } from "../../lib/times";
 import { supervisorHeld } from "../../lib/supervisor-held";
 import { Choice, DigitHint } from "./Choice";
 import { BUSY_MOTION, spinStyle } from "../../lib/busy-motion";
@@ -28,7 +29,7 @@ import { RecommendedTag } from "../../ui/RecommendedTag";
 import { dropAnswered, getSession, useStore, type AnsweredCard as Answered } from "../../lib/store";
 import { useChildRow } from "../../lib/use-child-sessions";
 import { isSide } from "../../lib/side-fold";
-import { Button, Collapse, cx, EASE, Kbd, Loading, Menu, SECRET_INPUT, toast, useMenu } from "../../ui/atoms";
+import { Button, Collapse, cx, EASE, IconButton, Kbd, Loading, Menu, SECRET_INPUT, toast, useMenu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { Markdown } from "../../ui/Markdown";
 import { ANSWERED_LIST_MAX, cardFold, cardLine, nextWaiting, PLAN_MAX, showsAnswered } from "./dock";
@@ -139,7 +140,7 @@ const StackCount = createContext(0);
  *  which opens them all; opened, "Show first only" in the same place, which folds them back. */
 const QueueSlot = createContext<{ position: number; total: number; open: boolean; onToggle: () => void } | null>(null);
 
-export function Card({ title, titleContent, kicker, onDismiss, skip, busy, children, footer, looking = false, cardKeys, tapGuard, previewWhenTitleHidden }: { title: string; titleContent?: React.ReactNode; kicker: string; onDismiss?: () => void; skip?: { run: () => void; error?: string }; busy?: boolean; children: React.ReactNode; footer: React.ReactNode; looking?: boolean; cardKeys?: CardKeys; tapGuard?: { ref: RefObject<HTMLDivElement | null> }; previewWhenTitleHidden?: boolean }) {
+export function Card({ title, titleContent, subtitle, subtitleRole, kicker, onDismiss, skip, busy, children, footer, looking = false, compact = false, dotTone = "warm", cardKeys, tapGuard, previewWhenTitleHidden }: { title: string; titleContent?: React.ReactNode; subtitle?: React.ReactNode; subtitleRole?: "status"; kicker: string; onDismiss?: () => void; skip?: { run: () => void; error?: string }; busy?: boolean; children: React.ReactNode; footer: React.ReactNode; looking?: boolean; compact?: boolean; dotTone?: "warm" | "needs"; cardKeys?: CardKeys; tapGuard?: { ref: RefObject<HTMLDivElement | null> }; previewWhenTitleHidden?: boolean }) {
   const marks = useContext(CardMarks);
   const sending = useContext(SendingAnswer);
   const from = useContext(AskedFrom);
@@ -184,41 +185,72 @@ export function Card({ title, titleContent, kicker, onDismiss, skip, busy, child
   );
   const bottomHandBack = !decision || (decision.task && decision.interaction.kind === "question");
   const decisionHandBack = Boolean(decision) && !skip && !bottomHandBack;
+  const hasDecisionActions = Boolean(decision && (decision.navigation || (decisionHandBack && handBack) || skip || noSkip));
+  const dotClass = dotTone === "warm" ? "bg-attention" : "bg-status-needs";
   return (
     <div {...(cardKeys?.root ?? { tabIndex: -1 })} ref={tapGuard ? mergeRefs(tapGuard.ref, cardKeys?.root?.ref) : cardKeys?.root?.ref} data-pending-card aria-label={title} className="shrink-0 overflow-clip rounded-card bg-surface shadow-card outline-none focus-visible:ring-2 focus-visible:ring-accent" style={{ animation: `fade-up 350ms ${EASE} both` }}>
-      <div className="px-3.5 pt-3 pb-2.5">
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <div className={cx("mb-0.5 flex items-center gap-1.5 text-[11px] font-medium", looking ? "text-ink-3" : "text-status-needs-ink")}>
-              <StatusMark state={looking ? "working" : "needs_you"} size="sm" label={false} />
-              {kicker}
-              {marks}
-            </div>
-            <div ref={head} className="text-[13.5px] font-medium text-ink">{titleContent ?? title}</div>
+      <div className={compact ? "px-3.5 pt-3 pb-2" : "px-3.5 pt-3 pb-2.5"}>
+        <div className="flex items-start justify-between gap-2.5">
+          <div className="min-w-0 flex-1">
+            {compact ? (
+              <>
+                <div ref={head} className="flex items-center gap-2 text-[14px] font-medium leading-snug text-ink">
+                  <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", dotClass)} />
+                  <span className="min-w-0">{titleContent ?? title}</span>
+                  {marks}
+                </div>
+                {subtitle && (
+                  <p role={subtitleRole} className="mt-0.5 pl-3.5 text-label leading-snug text-ink-2">
+                    {subtitle}
+                  </p>
+                )}
+              </>
+            ) : (
+              <>
+                <div className={cx("mb-0.5 flex items-center gap-1.5 text-[11px] font-medium", looking ? "text-ink-3" : "text-status-needs-ink")}>
+                  <StatusMark state={looking ? "working" : "needs_you"} size="sm" label={false} />
+                  {kicker}
+                  {marks}
+                </div>
+                <div ref={head} className="text-[13.5px] font-medium text-ink">{titleContent ?? title}</div>
+              </>
+            )}
           </div>
-          {stack > 1 && (
-            <span data-chat-cards-count className="flex shrink-0 items-center gap-1 text-xs whitespace-nowrap text-ink-2">
-              {t("chat-interactions.pending", { count: stack })}
-              <Icon name="arrowDown" size={12} stroke={2.2} className="text-ink-3" />
-            </span>
-          )}
-          {/* folded, where this card stands among those waiting, which opens them all; opened, "Show first only" in the same
-              place (never an answer: the tap guard leaves it alone, and the card's keys do not take it) */}
-          {queue && (
-            <button
-              type="button"
-              data-chat-cards-position
-              onClick={queue.onToggle}
-              aria-expanded={queue.open}
-              aria-label={queue.open ? t("chat-interactions.first_only") : t("chat-interactions.queue_position_label", { position: queue.position, total: queue.total })}
-              title={queue.open ? undefined : t("chat-interactions.queue_show_all")}
-              className="touch-hit shrink-0 rounded-full bg-inset px-2 py-0.5 text-submeta font-medium whitespace-nowrap text-ink-2 tabular-nums shadow-hairline transition-colors hover:text-ink"
-            >
-              {queue.open ? t("chat-interactions.first_only") : t("chat-interactions.queue_position", { position: queue.position, total: queue.total })}
-            </button>
-          )}
+          <div className="flex shrink-0 items-center gap-1.5">
+            {stack > 1 && (
+              <span data-chat-cards-count className="flex shrink-0 items-center gap-1 text-xs whitespace-nowrap text-ink-2">
+                {t("chat-interactions.pending", { count: stack })}
+                <Icon name="arrowDown" size={12} stroke={2.2} className="text-ink-3" />
+              </span>
+            )}
+            {/* folded, where this card stands among those waiting, which opens them all; opened, "Show first only" in the same
+                place (never an answer: the tap guard leaves it alone, and the card's keys do not take it) */}
+            {queue && (
+              <button
+                type="button"
+                data-chat-cards-position
+                onClick={queue.onToggle}
+                aria-expanded={queue.open}
+                aria-label={queue.open ? t("chat-interactions.first_only") : t("chat-interactions.queue_position_label", { position: queue.position, total: queue.total })}
+                title={queue.open ? undefined : t("chat-interactions.queue_show_all")}
+                className="touch-hit shrink-0 rounded-full bg-inset px-2 py-0.5 text-submeta font-medium whitespace-nowrap text-ink-2 tabular-nums shadow-hairline transition-colors hover:text-ink"
+              >
+                {queue.open ? t("chat-interactions.first_only") : t("chat-interactions.queue_position", { position: queue.position, total: queue.total })}
+              </button>
+            )}
+            {decision?.onCollapse && (
+              <IconButton
+                icon="chevron"
+                label={t("chat-interactions.decision_collapse")}
+                onClick={decision.onCollapse}
+                size={28}
+                iconSize={15}
+                className="-mt-1 -mr-1.5"
+              />
+            )}
+          </div>
         </div>
-        {decision && (
+        {hasDecisionActions && decision && (
           <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-label text-ink-2" data-decision-actions>
             {decision.navigation}
             {decisionHandBack && handBack}
@@ -228,7 +260,7 @@ export function Card({ title, titleContent, kicker, onDismiss, skip, busy, child
             {skip?.error && <span role="alert" className="basis-full text-attention">{skip.error}</span>}
           </div>
         )}
-        <div className="mt-2">
+        <div className={compact ? "mt-2.5" : "mt-2"}>
           {from && <p data-permission-from title={from} className="mb-2 truncate text-[12px] leading-snug text-ink-3">{from}</p>}
           {children}
         </div>
@@ -241,7 +273,18 @@ export function Card({ title, titleContent, kicker, onDismiss, skip, busy, child
       {/* while cut, the line saying what it answers sits in the row before its main answers (the row's last group), so
           the row keeps its height where it fits: a row as tall as before is in view as before */}
       {/* its tooltip is the whole of what it says (the line truncates a long command); its icon is not the send arrow */}
-      <div ref={row} data-card-actions className={cx("sticky -bottom-1 flex items-center justify-between gap-2 border-t border-line bg-inset px-3 py-2", (sending || says) && "flex-wrap", says && "[&>:last-child]:order-2")}>
+      <div
+        ref={row}
+        data-card-actions
+        className={cx(
+          "sticky -bottom-1 flex items-center justify-between gap-2",
+          compact
+            ? cx("bg-surface px-3.5 pt-1 pb-3", cut && "border-t border-line pt-2")
+            : "border-t border-line bg-inset px-3 py-2",
+          (sending || says) && "flex-wrap",
+          says && "[&>:last-child]:order-2",
+        )}
+      >
         {says && (
           <button type="button" data-card-answers onClick={reveal} title={answers} aria-label={`${t("chat-interactions.show_card")}: ${answers}`} className="touch-hit order-1 flex min-w-0 flex-1 basis-40 items-center gap-1.5 text-left text-xs text-ink-2 transition-colors hover:text-ink max-sm:order-first max-sm:basis-full">
             <Icon name="unfold" size={12} stroke={2.2} className="shrink-0 text-ink-3" />
@@ -322,6 +365,73 @@ function ToolLoopCard({ ix }: { ix: Interaction }) {
 }
 
 const SessionReviewCard = lazyPage(() => import("./SessionReviewCard").then((m) => m.SessionReviewCard));
+
+/** Safely renders inline backtick code spans inside plain-text question titles without full markdown parsing. */
+function renderInlineCode(text: string): ReactNode {
+  const parts = text.split(/(`[^`\n]+`)/g);
+  if (parts.length === 1) return text;
+  return parts.map((part, i) =>
+    part.startsWith("`") && part.endsWith("`") && part.length > 2 ? (
+      <code key={i} className="rounded bg-inset px-1 py-0.5 font-mono text-[0.9em] font-normal text-ink">
+        {part.slice(1, -1)}
+      </code>
+    ) : (
+      <Fragment key={i}>{part}</Fragment>
+    ),
+  );
+}
+
+const DELEGATING_SLOW_SECONDS = 60;
+
+function formatElapsed(seconds: number): string {
+  const clamped = Math.max(0, Math.floor(seconds));
+  const m = Math.floor(clamped / 60);
+  const s = clamped % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function DelegatingBanner({ ix }: { ix: Interaction }) {
+  const createdMs = timeMs(ix.created_at);
+  const fallbackStart = useRef<number>(Date.now());
+  const startMs = createdMs || fallbackStart.current;
+  const [elapsed, setElapsed] = useState(() => Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+  useEffect(() => {
+    const update = () => setElapsed(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [startMs]);
+
+  const supervisorSid = ix.folded_under;
+  const supervisorMid = ix.folded_under_machine_id || ix.machine_id;
+  const reviewerRoute: Route = supervisorSid
+    ? { name: "session", mid: supervisorMid, sid: supervisorSid, ...(ix.manager ? { manager: ix.manager } : {}) }
+    : { name: "persona", ...(ix.manager ? { manager: ix.manager } : {}) };
+  const reviewerLabel = supervisorSid ? t("chat-delegate.looking_reviewer_supervisor") : t("chat-delegate.looking_reviewer_main");
+  const slow = elapsed >= DELEGATING_SLOW_SECONDS;
+
+  return (
+    <div data-delegating className="mb-2 flex items-start gap-2 rounded-control bg-inset px-2.5 py-2 text-[12px] leading-snug shadow-hairline">
+      <span className="mt-0.5 shrink-0"><StatusMark state="working" size="sm" label={false} /></span>
+      <span className="min-w-0 flex-1">
+        <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+          <span className="font-medium text-ink">{t("chat-delegate.looking")}</span>
+          <span data-delegating-elapsed className="text-[11px] text-ink-3 tabular-nums">{formatElapsed(elapsed)}</span>
+          <a
+            href={href(reviewerRoute)}
+            onClick={(e) => onLinkClick(e, reviewerRoute)}
+            data-delegating-reviewer
+            className="ml-auto text-[11px] font-medium text-accent-ink hover:underline"
+          >
+            {reviewerLabel} · {t("chat-delegate.looking_view_reviewer")}
+          </a>
+        </span>
+        <span className="block pt-0.5 text-ink-3">{t("chat-delegate.looking_hint")}</span>
+        {slow && <span data-delegating-slow className="block pt-0.5 text-orange">{t("chat-delegate.looking_slow_hint")}</span>}
+      </span>
+    </div>
+  );
+}
 
 export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; canApprove: boolean; onAnswer?: (answers: Record<string, string>) => Promise<boolean> }) {
   const ime = useComposition();
@@ -481,11 +591,13 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
     else if (!q.multi_select && !last) slide.current = window.setTimeout(() => setQi((i) => Math.min(qs.length - 1, i + 1)), 380);
   };
   toggleRef.current = toggle;
+  const singleChoiceAutoSubmit = qs.length === 1 && !q.multi_select && Boolean(q.options?.length) && !localOnly;
+  const showSendArrow = !singleChoiceAutoSubmit || answered(qi) || busy;
   return (
     <Card
       kicker={q.header || t("chat-interactions.question")}
       title={q.question}
-      titleContent={ix.format === "markdown" ? <Markdown text={q.question} small compact /> : undefined}
+      titleContent={ix.format === "markdown" ? <Markdown text={q.question} small compact /> : q.question.includes("`") ? renderInlineCode(q.question) : undefined}
       looking={looking}
       cardKeys={keys}
       tapGuard={tapGuard}
@@ -521,8 +633,9 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
               </>
             )}
             {q.multi_select && <span className="text-submeta text-ink-3">{t("chat-interactions.multi_select")}</span>}
+            {!showSendArrow && <span data-single-choice-hint className="text-submeta text-ink-3">{t("chat-interactions.single_choice_hint")}</span>}
           </span>
-          <SendArrow ready={last ? all : answered(qi) && allowed(qi)} busy={busy} kbd={keys.focused} label={last ? t("chat-interactions.send_answer") : t("chat-interactions.next_question")} onClick={() => (last ? void send() : advance())} />
+          {showSendArrow && <SendArrow ready={last ? all : answered(qi) && allowed(qi)} busy={busy} kbd={keys.focused} label={last ? t("chat-interactions.send_answer") : t("chat-interactions.next_question")} onClick={() => (last ? void send() : advance())} />}
         </>
       }
     >
@@ -533,15 +646,7 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
           </a>
         </div>
       )}
-      {looking && (
-        <div data-delegating className="mb-2 flex items-start gap-2 rounded-control bg-inset px-2.5 py-2 text-[12px] leading-snug shadow-hairline">
-          <Icon name="eye" size={13} stroke={2.2} className="mt-px shrink-0 text-ink-3" />
-          <span className="min-w-0">
-            <span className="block font-medium text-ink">{t("chat-delegate.looking")}</span>
-            <span className="block text-ink-3">{t("chat-delegate.looking_hint")}</span>
-          </span>
-        </div>
-      )}
+      {looking && <DelegatingBanner ix={ix} />}
       {context.length > 0 && (
         <div data-delegate-context className="mb-2 rounded-control bg-inset px-2.5 py-2 shadow-hairline">
           <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-ink-3">
@@ -1270,8 +1375,17 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
           <AskedFrom.Provider value={from}>
             <CardAbout.Provider value={about}>
             {/* a question a supervisor passed up may carry a suggested rule: its line goes under the card (#5802) */}
-            {separateNavigation && <div className="mb-1 flex items-center gap-3 px-1 text-label text-ink-2">{decision.navigation}</div>}
-            <DecisionCardContext.Provider value={separateNavigation ? { ...decision, navigation: undefined } : decision}>
+            {separateNavigation && (decision.navigation || decision.onCollapse) && (
+              <div className="mb-1 flex items-center gap-3 px-1 text-label text-ink-2">
+                {decision.navigation}
+                {decision.onCollapse && (
+                  <button type="button" onClick={decision.onCollapse} className="touch-hit hover:text-ink">
+                    {t("chat-interactions.decision_collapse")}
+                  </button>
+                )}
+              </div>
+            )}
+            <DecisionCardContext.Provider value={separateNavigation ? { ...decision, navigation: undefined, onCollapse: undefined } : decision}>
               <fieldset disabled={disabled} className={canApprove ? "contents" : undefined}>{card}</fieldset>
             </DecisionCardContext.Provider>
             {!held && canApprove && ix.answer_delivery === "queued" && ix.can_interrupt_answer && <QueuedAnswerAction ix={ix} />}

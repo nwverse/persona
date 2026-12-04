@@ -27,8 +27,8 @@ import { ownedAssistant } from "../../../lib/scoped-assistant-api";
 import { countsOf, useSubscriptionSummary } from "../../../lib/subscriptions";
 import { Button, cx, Dialog, Loading, Spinner, toast } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
-import { Feishu, LARK_USES_COUNT, LarkUsesRows, Mail, MailInboxSwitch, type LarkGatewaySnapshot } from "../Connectors";
-import { GitHubInbox, SignInSteps, useActions, useIMessageSettings } from "../HubConnector";
+import { GitHubInbox, useActions } from "./ConnectorControls";
+import { SignInSteps } from "./ConnectorSignIn";
 import { Group, Row, SettingsHint, Switch } from "../SettingsParts";
 import { useChannelController } from "./ChannelSection";
 import { showHubSideNote } from "./ConnectorSection";
@@ -38,9 +38,12 @@ import {
   originBadgeLabel, IntegrationStatus, SavedRepositoriesRow, type IntegrationDetailSlots,
 } from "./DetailShell";
 import type { IntegrationTarget } from "./model";
-import { DangerZone, DisclosureRow, SectionHeading } from "./primitives";
+import { DangerZone, DisclosureRow, INSET_BANNER_CLASS, SectionHeading } from "./primitives";
 import { withChannelAccess, type IntegrationDetailModel } from "./detailModel";
+import { LARK_USES_COUNT, LarkGatewaySettings, LarkUsesRows, type LarkGatewaySnapshot } from "./LarkGatewaySettings";
+import { Mail, MailInboxSwitch } from "./MailBridge";
 import { useDetailConnectors } from "./useDetailConnectors";
+import { useIMessageSettings } from "./useIMessageSettings";
 import { useScopedAssistant } from "./useScopedAssistant";
 
 const CONN_DOT: Record<ConnectorTone, string> = {
@@ -250,7 +253,7 @@ export function GitHubBuiltinDetail({
   const connectorError = connectorReadError || (connectorsLoaded && !connector ? t("settings-hubconnector.not_on_hub") : "");
 
   const reloadFresh = useCallback(() => loadConnector({ fresh: true }), [loadConnector]);
-  const actions = useActions("github", reloadFresh, client);
+  const actions = useActions(reloadFresh, client);
 
   const editConnection = model.canEdit("connection", "connector", "github");
   const editInbox = model.canEdit("inbox_and_sync", "connector", "github");
@@ -945,13 +948,7 @@ export function LarkGatewayDetail({
 
   const slots: IntegrationDetailSlots = {
     connection: editService ? (
-      <Feishu
-        manager={manager}
-        reloadKey={reloadKey}
-        hideExternalSources
-        embeddedInV2
-        onSnapshot={setSnapshot}
-      />
+      <LarkGatewaySettings manager={manager} reloadKey={reloadKey} onSnapshot={setSnapshot} />
     ) : undefined,
 
     inbox: showInboxSection ? (
@@ -1049,7 +1046,7 @@ export function LarkCLIIntegratedBanner({
   return (
     <div
       data-larkcli-integrated-hint
-      className="mb-6 flex flex-wrap items-center gap-2.5 rounded-card bg-inset px-4 py-2.5 shadow-hairline"
+      className={cx("mb-6 gap-2.5", INSET_BANNER_CLASS)}
     >
       <Icon name="info" size={14} className="shrink-0 text-ink-3" />
       <p className="min-w-0 flex-1 text-label leading-relaxed text-ink-2">
@@ -1095,7 +1092,7 @@ export function IMessageBuiltinDetail({
 
   const messages = useIMessageSettings(client, editConnection, model.refresh);
   const reloadFresh = useCallback(() => loadConnector({ fresh: true }), [loadConnector]);
-  const actions = useActions("imessage", reloadFresh, client);
+  const actions = useActions(reloadFresh, client);
   const bindingSummary = useExternalBindingSummary(manager, "imessage");
 
   const refreshAll = () => {
