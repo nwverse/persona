@@ -1806,6 +1806,10 @@ requires checking that assistant again before choosing legacy reads. Authenticat
 connector read for the same assistant. Its existing waiters follow the replacement read, so a pre-sign-in
 response cannot set the connection status after the refresh.
 
+Validate the URL's assistant claims together with the one supplied by the Settings action before probing any assistant.
+Apply the remembered-page allowlist before writing a canonical route. The legacy Sources query key is also used by OAuth,
+so verify that the saved source state describes a source even when an earlier navigation already rewrote its URL (#22476).
+
 ## A cached first screen is not evidence of an outcome (#16286)
 
 The chat draws its cached page at once and reads the hub's newest page behind it (`useTranscript`, `firstRead`). The

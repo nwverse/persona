@@ -474,6 +474,7 @@ type Service struct {
 	dtree                     directionTreeBook // direction_tree.go: the direction tree the apps were last told of
 	tview                     todoViewBook      // todo_view_push.go: what the apps were told each to-do is filed under
 	trevision                 todoRevisionBook  // todo_revision.go: the pushed read's cheap validator
+	todoListResponses         todoListResponseCache
 	categories                todoCategoryBook  // optional to-do organization metadata
 	offers                    routeBook         // route.go: the directions offered for New chats
 	fleetUp                   atomic.Bool       // the fleet has been brought up since this process started (FleetUp): the pending cards are the real ones (lark_board.go)
@@ -821,6 +822,7 @@ func (s *Service) hello(ctx context.Context) Hello {
 	h, err := s.hub.Hello(ctx)
 	if err != nil {
 		s.logf("assistant: hello: %v", err)
+		rejectTodoListCache(ctx)
 	}
 	return h
 }
@@ -828,7 +830,9 @@ func (s *Service) hello(ctx context.Context) Hello {
 // lang is the user's language (the hub's hello, docs/protocol/i18n.md "Protocol"): what the assistant's own texts for people are
 // written in when no request is in front of them (task notices, cards, records in a conversation).
 func (s *Service) lang(ctx context.Context) i18n.Lang {
-	return i18n.Lang(s.hello(ctx).Locale).Or(i18n.Default)
+	lang := i18n.Lang(s.hello(ctx).Locale).Or(i18n.Default)
+	observeTodoListInput(ctx, lang, s.lang)
+	return lang
 }
 
 // call is a DeviceCall whose answer is read into out (nil: not read).
