@@ -78,15 +78,26 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 
 // Global keyboard shortcuts (chrome.commands). The toggle flips the same stored
 // flag the popup switch uses; storage.onChanged updates every open tab.
+// chrome.commands and the content-script in-page fallback can both observe the
+// same chord in shells that deliver commands late; collapse toggles within 600ms.
+let lastToggleAt = 0;
+async function runTogglePersona() {
+  const now = Date.now();
+  if (now - lastToggleAt < 600) return null;
+  lastToggleAt = now;
+  const enabled = await toggleShowSelectionButton();
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (tab?.id) {
+    chrome.tabs.sendMessage(tab.id, { type: "persona.enabledChanged", enabled }, () => void chrome.runtime.lastError);
+  }
+  return enabled;
+}
+
 if (chrome.commands?.onCommand) {
   chrome.commands.onCommand.addListener(async (command) => {
     try {
       if (command === "toggle-persona") {
-        const enabled = await toggleShowSelectionButton();
-        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-        if (tab?.id) {
-          chrome.tabs.sendMessage(tab.id, { type: "persona.enabledChanged", enabled }, () => void chrome.runtime.lastError);
-        }
+        await runTogglePersona();
         return;
       }
       if (command === "annotate-page") {
@@ -193,6 +204,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           hubName: state.hubName,
           hubUrl: state.hubUrl,
           showSelectionButton: state.showSelectionButton,
+          annotateEnabled: state.annotateEnabled,
+          inPageHotkeys: state.inPageHotkeys,
           urlRulesMode: state.urlRulesMode,
           urlRules: state.urlRules,
         });
@@ -203,10 +216,34 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           hubName: "",
           hubUrl: "",
           showSelectionButton: true,
+          annotateEnabled: true,
+          inPageHotkeys: true,
           urlRulesMode: "blacklist",
           urlRules: "",
         });
       });
+    return true;
+  }
+
+  if (message.type === "persona.toggleEnabled") {
+    runTogglePersona()
+      .then((enabled) => sendResponse({ ok: true, enabled }))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || "toggle failed" }));
+    return true;
+  }
+
+  if (message.type === "persona.getCommandBindings") {
+    if (!chrome.commands?.getAll) {
+      sendResponse({ ok: false, commands: [] });
+      return false;
+    }
+    chrome.commands.getAll((commands) => {
+      if (chrome.runtime.lastError) {
+        sendResponse({ ok: false, commands: [], error: chrome.runtime.lastError.message });
+      } else {
+        sendResponse({ ok: true, commands: commands || [] });
+      }
+    });
     return true;
   }
 

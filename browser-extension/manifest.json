@@ -41,8 +41,8 @@
     },
     "annotate-page": {
       "suggested_key": {
-        "default": "Ctrl+Shift+A",
-        "mac": "Command+Shift+A"
+        "default": "Ctrl+Shift+E",
+        "mac": "Command+Shift+E"
       },
       "description": "__MSG_commandAnnotatePage__"
     }
@@ -56,6 +56,7 @@
       "js": [
         "lib/url-rules.js",
         "lib/annotation-logic.js",
+        "lib/hotkeys.js",
         "annotation-mode.js",
         "content.js"
       ],

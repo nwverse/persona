@@ -207,6 +207,27 @@
   "commandAnnotatePage": {
     "message": "このページの要素を選択して注釈"
   },
+  "popupPickElementCta": {
+    "message": "このページの要素を選択"
+  },
+  "popupPickElementCtaHint": {
+    "message": "ホバーで強調、矢印キーで DOM ツリーを移動してメモを追加"
+  },
+  "popupToggleAnnotate": {
+    "message": "要素ピッカーと注釈"
+  },
+  "popupToggleAnnotateHint": {
+    "message": "オフにするとピッカーの入口を消し、このプロファイルではショートカットも無視します。"
+  },
+  "popupInPageHotkeysHint": {
+    "message": "Dia などでキーが割り当てられない場合、Web ページ上で ⌘/Ctrl+Shift+P（オン/オフ）と ⌘/Ctrl+Shift+E（要素ピッカー）を直接検出します。サイトと衝突する場合はオフにしてください。"
+  },
+  "popoverPickElement": {
+    "message": "代わりに要素を選択"
+  },
+  "annotationDisabledToast": {
+    "message": "要素ピッカーはオフです。Persona ポップアップでオンにできます"
+  },
   "popupShortcutsTitle": {
     "message": "キーボードショートカット"
   },
@@ -215,6 +236,9 @@
   },
   "popupShortcutNotSet": {
     "message": "未設定 — クリックして設定"
+  },
+  "popupShortcutFallbackTitle": {
+    "message": "ブラウザがコマンドを未割り当てでも、Persona は Web ページ上でこのキーを直接検出します。グローバルに割り当てるには「ショートカットを変更」をクリック。"
   },
   "popupShortcutHint": {
     "message": "chrome://extensions/shortcuts を開きます。Mac では Ctrl の代わりに ⌘ を使います。"

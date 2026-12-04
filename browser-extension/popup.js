@@ -22,6 +22,8 @@ import {
   savePairing,
   savePendingPairing,
   saveShowSelectionButton,
+  saveAnnotateEnabled,
+  saveInPageHotkeys,
   saveUrlRules,
 } from "./lib/storage.js";
 
@@ -75,6 +77,9 @@ const urlRuleCurrentSiteBtn = document.getElementById("url-rule-current-site");
 const shortcutToggleKeys = document.getElementById("shortcut-toggle-keys");
 const shortcutAnnotateKeys = document.getElementById("shortcut-annotate-keys");
 const shortcutsSettingsBtn = document.getElementById("shortcuts-settings-btn");
+const toggleAnnotateBtn = document.getElementById("toggle-annotate-btn");
+const toggleInPageHotkeys = document.getElementById("toggle-inpage-hotkeys");
+const pickElementBtn = document.getElementById("pick-element-btn");
 const openPersonaBtn = document.getElementById("open-persona-btn");
 const signOutBtn = document.getElementById("signout-btn");
 const connectedActions = document.getElementById("connected-actions");
@@ -151,6 +156,12 @@ function renderConnected(current) {
   hubNameEl.textContent = current.hubName || current.hubUrl;
   hubUrlDisplay.textContent = current.hubUrl;
   toggleSelectionBtn.checked = current.showSelectionButton;
+  if (toggleAnnotateBtn) toggleAnnotateBtn.checked = current.annotateEnabled !== false;
+  if (toggleInPageHotkeys) toggleInPageHotkeys.checked = current.inPageHotkeys !== false;
+  if (pickElementBtn) {
+    pickElementBtn.disabled = current.annotateEnabled === false;
+    pickElementBtn.classList.toggle("is-off", current.annotateEnabled === false);
+  }
   urlRulesMode.value = current.urlRulesMode === "whitelist" ? "whitelist" : "blacklist";
   if (document.activeElement !== urlRulesList) {
     urlRulesList.value = current.urlRules || "";
@@ -181,20 +192,29 @@ function refreshCurrentSiteButton() {
 
 function refreshShortcutLabel() {
   if (typeof chrome === "undefined" || !chrome.commands?.getAll) return;
+  const isMac = /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent || "");
+  const fallbackKey = (name) => {
+    if (name === "toggle-persona") return isMac ? "⌘⇧P" : "Ctrl+Shift+P";
+    return isMac ? "⌘⇧E" : "Ctrl+Shift+E";
+  };
   chrome.commands.getAll((commands) => {
     if (chrome.runtime?.lastError || !Array.isArray(commands)) return;
-    // CDP --test-type installs leave suggested keys unbound: show an explicit
-    // "Not set" state instead of the manifest default that does not actually work.
-    const bindKey = (el, name, fallback) => {
+    // When the browser bound the command, show its real binding. When unbound
+    // (CDP test installs, Dia not applying suggested_key), the in-page fallback
+    // still listens for the default chord, so show that with a "fallback" style
+    // rather than an alarming "Not set".
+    const bindKey = (el, name) => {
       if (!el) return;
       const cmd = commands.find((c) => c.name === name);
       if (cmd?.shortcut) {
         el.textContent = cmd.shortcut;
-        el.classList.remove("is-unset");
+        el.classList.remove("is-unset", "is-fallback");
+        el.title = "";
       } else {
-        el.textContent = msg("popupShortcutNotSet", "Not set — click to configure");
-        el.classList.add("is-unset");
-        el.title = fallback || "";
+        el.textContent = fallbackKey(name);
+        el.classList.add("is-fallback");
+        el.classList.remove("is-unset");
+        el.title = msg("popupShortcutFallbackTitle", "Browser command unbound; Persona listens for this chord directly on web pages. Click Change shortcuts to bind it globally.");
       }
     };
     bindKey(shortcutToggleKeys, "toggle-persona");
@@ -485,6 +505,42 @@ confirmForm.addEventListener("submit", async (e) => {
 toggleSelectionBtn.addEventListener("change", async () => {
   await saveShowSelectionButton(toggleSelectionBtn.checked);
 });
+
+if (toggleAnnotateBtn) {
+  toggleAnnotateBtn.addEventListener("change", async () => {
+    await saveAnnotateEnabled(toggleAnnotateBtn.checked);
+    if (pickElementBtn) {
+      pickElementBtn.disabled = !toggleAnnotateBtn.checked;
+      pickElementBtn.classList.toggle("is-off", !toggleAnnotateBtn.checked);
+    }
+  });
+}
+
+if (toggleInPageHotkeys) {
+  toggleInPageHotkeys.addEventListener("change", async () => {
+    await saveInPageHotkeys(toggleInPageHotkeys.checked);
+  });
+}
+
+// Primary no-shortcut entry: tell the active tab to open the tree picker.
+if (pickElementBtn) {
+  pickElementBtn.addEventListener("click", () => {
+    if (pickElementBtn.disabled) return;
+    try {
+      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+        const tab = tabs?.[0];
+        if (!tab?.id || !/^https?:/i.test(tab.url || "")) return;
+        chrome.tabs.sendMessage(tab.id, { type: "persona.startAnnotationFromPopup" }, () => {
+          // lastError on e.g. chrome:// pages is expected; popup still closes.
+          void chrome.runtime?.lastError;
+          window.close();
+        });
+      });
+    } catch {
+      window.close();
+    }
+  });
+}
 
 let urlRulesSaveTimer = null;
 function flashUrlRulesSaved() {

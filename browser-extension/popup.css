@@ -318,6 +318,85 @@ body {
   flex-shrink: 0;
 }
 
+.pick-element-cta {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: 100%;
+  padding: 12px 13px;
+  border: 1.5px solid var(--accent, #2563eb);
+  border-radius: 13px;
+  background: color-mix(in srgb, var(--accent, #2563eb) 9%, var(--bg));
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  transition: transform 0.06s ease, background 0.15s ease;
+}
+
+.pick-element-cta:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent, #2563eb) 16%, var(--bg));
+}
+
+.pick-element-cta:active:not(:disabled) {
+  transform: scale(0.99);
+}
+
+.pick-element-cta:disabled,
+.pick-element-cta.is-off {
+  opacity: 0.5;
+  cursor: not-allowed;
+  border-style: dashed;
+}
+
+.pick-element-icon {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--accent, #2563eb);
+  color: #fff;
+  font-size: 19px;
+  line-height: 1;
+}
+
+.pick-element-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.pick-element-title {
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+.pick-element-hint {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ink-2);
+}
+
+.hotkey-fallback-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding-top: 2px;
+  cursor: pointer;
+}
+
+.hotkey-fallback-row .toggle-input {
+  margin-top: 2px;
+}
+
+.hotkey-fallback-row .toggle-hint {
+  font-size: 11px;
+  line-height: 1.4;
+}
+
 .shortcuts-card {
   display: flex;
   flex-direction: column;
@@ -390,6 +469,11 @@ body {
   font-style: normal;
   border-style: dashed;
   color: #b45309;
+}
+
+.shortcut-keys.is-fallback {
+  border-style: dotted;
+  color: var(--accent, #2563eb);
 }
 
 .url-rules {

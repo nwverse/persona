@@ -207,6 +207,27 @@
   "commandAnnotatePage": {
     "message": "Pick or annotate an element on this page"
   },
+  "popupPickElementCta": {
+    "message": "Select an element on this page"
+  },
+  "popupPickElementCtaHint": {
+    "message": "Hover to highlight, arrow keys to move the DOM tree, then add a note"
+  },
+  "popupToggleAnnotate": {
+    "message": "Element picker & annotation"
+  },
+  "popupToggleAnnotateHint": {
+    "message": "Turn off to remove the picker entry points and ignore its shortcut on this profile."
+  },
+  "popupInPageHotkeysHint": {
+    "message": "If the browser does not bind the keys (e.g. Dia), also listen for ⌘/Ctrl+Shift+P (on/off) and ⌘/Ctrl+Shift+E (element picker) directly on web pages. Turn off if they clash with a site."
+  },
+  "popoverPickElement": {
+    "message": "Pick an element instead"
+  },
+  "annotationDisabledToast": {
+    "message": "Element picker is turned off — enable it in the Persona popup"
+  },
   "popupShortcutsTitle": {
     "message": "Keyboard shortcuts"
   },
@@ -215,6 +236,9 @@
   },
   "popupShortcutNotSet": {
     "message": "Not set — configure"
+  },
+  "popupShortcutFallbackTitle": {
+    "message": "Browser command unbound; Persona listens for this chord directly on web pages. Click Change shortcuts to bind it globally."
   },
   "popupShortcutHint": {
     "message": "Opens chrome://extensions/shortcuts. On Mac use ⌘ instead of Ctrl."

@@ -207,6 +207,27 @@
   "commandAnnotatePage": {
     "message": "点选或标注当前页面的元素"
   },
+  "popupPickElementCta": {
+    "message": "在当前页面选择元素"
+  },
+  "popupPickElementCtaHint": {
+    "message": "悬停高亮，方向键沿 DOM 树调整，然后写评论"
+  },
+  "popupToggleAnnotate": {
+    "message": "元素选择与标注"
+  },
+  "popupToggleAnnotateHint": {
+    "message": "关闭后移除元素选择入口，并忽略其快捷键（本浏览器配置）。"
+  },
+  "popupInPageHotkeysHint": {
+    "message": "如果浏览器（如 Dia）没有绑定快捷键，可在网页内直接监听 ⌘/Ctrl+Shift+P（开关）和 ⌘/Ctrl+Shift+E（元素选择）；与网站冲突时可关闭。"
+  },
+  "popoverPickElement": {
+    "message": "改为选择页面元素"
+  },
+  "annotationDisabledToast": {
+    "message": "元素选择已关闭——可在 Persona 弹窗中重新开启"
+  },
   "popupShortcutsTitle": {
     "message": "快捷键"
   },
@@ -215,6 +236,9 @@
   },
   "popupShortcutNotSet": {
     "message": "未设置 — 点此配置"
+  },
+  "popupShortcutFallbackTitle": {
+    "message": "浏览器未绑定该命令；Persona 会在网页内直接监听此组合键。点「修改快捷键」可设为浏览器全局快捷键。"
   },
   "popupShortcutHint": {
     "message": "打开 chrome://extensions/shortcuts 修改。Mac 上请用 ⌘ 代替 Ctrl。"

@@ -41,6 +41,8 @@ test("storage defaults, pairing persistence, unrevoked tracking, and toggle pref
     deviceId: "",
     unrevokedDeviceId: "",
     showSelectionButton: true,
+    annotateEnabled: true,
+    inPageHotkeys: true,
     urlRulesMode: "blacklist",
     urlRules: "",
   });

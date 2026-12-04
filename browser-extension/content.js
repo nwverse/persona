@@ -238,6 +238,11 @@
       line-height: 1;
     }
 
+    .pick-element-btn:hover {
+      background: var(--p-surface-2);
+      color: var(--p-accent, #2563eb);
+    }
+
     .site-disable-btn:hover:not(:disabled) {
       background: var(--p-surface-2);
       color: var(--p-danger-ink);
@@ -431,6 +436,8 @@
   const MARK_SVG = `<svg class="mark" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="currentColor" opacity="0.12"/><path d="M8.5 16.5V7.5h4.3c2.1 0 3.5 1.2 3.5 3.1 0 1.9-1.4 3.1-3.5 3.1h-2.3v2.8H8.5Zm2-4.6h2.1c1 0 1.7-.5 1.7-1.3s-.7-1.3-1.7-1.3h-2.1v2.6Z" fill="currentColor"/></svg>`;
 
   let showSelectionButton = true;
+  let annotateEnabled = true;
+  let inPageHotkeys = true;
   let settingsReady = false;
   let urlRulesMode = "blacklist";
   let urlRulesText = "";
@@ -500,6 +507,7 @@
       <div class="popover-header">
         <div class="brand">${MARK_SVG}<span class="popover-title-text"></span></div>
         <div class="header-actions">
+          <button type="button" class="pick-element-btn" title="" aria-label="">⌖</button>
           <button type="button" class="site-disable-btn" title="" aria-label="">⊘</button>
           <button type="button" class="close-btn" aria-label="">×</button>
         </div>
@@ -527,6 +535,9 @@
     const disableSiteBtn = popoverEl.querySelector(".site-disable-btn");
     disableSiteBtn.setAttribute("aria-label", msg("popoverDisableSite"));
     disableSiteBtn.title = msg("popoverDisableSite");
+    const pickElementBtn = popoverEl.querySelector(".pick-element-btn");
+    pickElementBtn.setAttribute("aria-label", msg("popoverPickElement", "Pick an element"));
+    pickElementBtn.title = msg("popoverPickElement", "Pick an element");
     quoteTitleEl = popoverEl.querySelector(".quote-title");
     quoteTextEl = popoverEl.querySelector(".quote-text");
     commentInput = popoverEl.querySelector(".comment-input");
@@ -543,6 +554,12 @@
     });
     disableSiteBtn.addEventListener("click", () => {
       void disableCurrentSite(disableSiteBtn);
+    });
+    popoverEl.querySelector(".pick-element-btn").addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      closePopover();
+      startAnnotationFromPage();
     });
     cancelBtn.addEventListener("click", () => {
       if (!sending) closePopover();
@@ -875,10 +892,10 @@
     }
 
     if (message.type === "persona.startAnnotation") {
-      // Annotation obeys the same global switch and URL rules as the selection
-      // button: a blacklisted site (including the hub origin/markers) starts nothing.
-      if (!showSelectionButton || !urlAllowedOnPage()) {
-        sendResponse({ ok: false, blocked: true });
+      // Annotation has its own switch and also obeys the global switch + URL rules:
+      // a blacklisted site (including the hub origin/markers) starts nothing.
+      if (!annotationAllowedOnPage()) {
+        sendResponse({ ok: false, blocked: true, annotateEnabled, showSelectionButton });
         return false;
       }
       if (typeof globalThis.__personaStartAnnotation === "function") {
@@ -887,6 +904,11 @@
       } else {
         sendResponse({ ok: false });
       }
+      return false;
+    }
+
+    if (message.type === "persona.startAnnotationFromPopup") {
+      sendResponse({ ok: startAnnotationFromPage() });
       return false;
     }
 
@@ -912,6 +934,12 @@
     if (typeof res.showSelectionButton === "boolean") {
       showSelectionButton = res.showSelectionButton;
     }
+    if (typeof res.annotateEnabled === "boolean") {
+      annotateEnabled = res.annotateEnabled;
+    }
+    if (typeof res.inPageHotkeys === "boolean") {
+      inPageHotkeys = res.inPageHotkeys;
+    }
     if (res.urlRulesMode === "blacklist" || res.urlRulesMode === "whitelist") {
       urlRulesMode = res.urlRulesMode;
     }
@@ -920,6 +948,71 @@
     }
     if (typeof res.hubUrl === "string") {
       connectedHubUrl = res.hubUrl;
+    }
+  }
+
+  // Shared gate for every annotation entry point (command, popup button, popover button).
+  function annotationAllowedOnPage() {
+    return annotateEnabled && showSelectionButton !== false && urlAllowedOnPage();
+  }
+
+  function startAnnotationFromPage() {
+    if (!annotationAllowedOnPage()) {
+      showToast(msg("annotationDisabledToast", "Element picker is off for this site"));
+      return false;
+    }
+    if (typeof globalThis.__personaStartAnnotation === "function") {
+      globalThis.__personaStartAnnotation();
+      return true;
+    }
+    return false;
+  }
+
+  // Effective chords for the in-page fallback: the real chrome.commands binding
+  // when one exists (so rebinding is followed), else platform defaults. Note the
+  // annotate default is Mod+Shift+E because Mod+Shift+A is reserved by Chromium
+  // for tab search and never reaches the page.
+  let hotkeyBindings = null;
+  function refreshCommandBindings() {
+    try {
+      chrome.runtime?.sendMessage?.({ type: "persona.getCommandBindings" }, (res) => {
+        if (chrome.runtime?.lastError || !res?.ok || !Array.isArray(res.commands)) return;
+        const H = globalThis.PersonaHotkeys;
+        if (!H) return;
+        const mac = H.isMacPlatform();
+        const fallback = H.defaultBindings(mac);
+        const byName = Object.fromEntries(res.commands.map((c) => [c.name, c.shortcut]));
+        hotkeyBindings = {
+          annotate: H.parseShortcut(byName["annotate-page"]) || fallback.annotate,
+          toggle: H.parseShortcut(byName["toggle-persona"]) || fallback.toggle,
+        };
+      });
+    } catch { /* extension context gone */ }
+  }
+
+  // In-page chord fallback: chrome.commands may be unbound or undelivered in some
+  // Chromium shells (Dia). background de-duplicates the toggle if both paths fire;
+  // startAnnotation's `active` guard makes annotation idempotent.
+  function onInPageHotkey(e) {
+    if (!inPageHotkeys) return;
+    const action = globalThis.PersonaHotkeys?.resolveHotkeyAction?.(e, {
+      enabled: true,
+      bindings: hotkeyBindings || undefined,
+    });
+    if (!action) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (action === "annotate") {
+      startAnnotationFromPage();
+    } else if (action === "toggle") {
+      // Flip the same stored flag the popup switch and chrome.commands use.
+      try {
+        chrome.runtime.sendMessage({ type: "persona.toggleEnabled" }, (res) => {
+          if (chrome.runtime.lastError || !res?.ok) return;
+          showSelectionButton = Boolean(res.enabled);
+          if (!showSelectionButton) hideFloatingButton();
+        });
+      } catch { /* context unavailable */ }
     }
   }
 
@@ -935,7 +1028,7 @@
   function readSettingsFromStorage() {
     try {
       chrome.storage?.local?.get?.(
-        ["persona.showSelectionButton", "persona.urlRulesMode", "persona.urlRulesList", "persona.hubUrl"],
+        ["persona.showSelectionButton", "persona.annotateEnabled", "persona.inPageHotkeys", "persona.urlRulesMode", "persona.urlRulesList", "persona.hubUrl"],
         (raw) => {
           if (chrome.runtime?.lastError) {
             markSettingsReady();
@@ -943,6 +1036,8 @@
           }
           applySettings({
             showSelectionButton: raw?.["persona.showSelectionButton"],
+            annotateEnabled: raw?.["persona.annotateEnabled"],
+            inPageHotkeys: raw?.["persona.inPageHotkeys"],
             urlRulesMode: raw?.["persona.urlRulesMode"],
             urlRules: raw?.["persona.urlRulesList"],
             hubUrl: raw?.["persona.hubUrl"],
@@ -954,6 +1049,12 @@
       markSettingsReady();
     }
   }
+
+  // Page-level chord fallback (works even when the shell never binds commands).
+  // Capture phase so it runs before page handlers; resolveHotkeyAction ignores
+  // editable targets and the annotation overlay handles its own keys separately.
+  document.addEventListener("keydown", onInPageHotkey, true);
+  refreshCommandBindings();
 
   try {
     chrome.runtime.sendMessage({ type: "persona.getSettings" }, (res) => {
@@ -969,6 +1070,15 @@
       if (changes["persona.showSelectionButton"]) {
         showSelectionButton = changes["persona.showSelectionButton"].newValue !== false;
         if (!showSelectionButton) hideFloatingButton();
+      }
+      if (changes["persona.annotateEnabled"]) {
+        annotateEnabled = changes["persona.annotateEnabled"].newValue !== false;
+        if (!annotateEnabled && typeof globalThis.__personaStopAnnotation === "function") {
+          globalThis.__personaStopAnnotation();
+        }
+      }
+      if (changes["persona.inPageHotkeys"]) {
+        inPageHotkeys = changes["persona.inPageHotkeys"].newValue !== false;
       }
       if (changes["persona.urlRulesMode"]) {
         urlRulesMode = changes["persona.urlRulesMode"].newValue === "whitelist" ? "whitelist" : "blacklist";

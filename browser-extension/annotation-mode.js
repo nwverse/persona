@@ -568,4 +568,5 @@
   }
 
   globalThis.__personaStartAnnotation = startAnnotation;
+  globalThis.__personaStopAnnotation = stopAnnotation;
 })();

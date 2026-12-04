@@ -8,6 +8,8 @@ export const STORAGE_KEYS = Object.freeze({
   deviceId: "persona.deviceId",
   unrevokedDeviceId: "persona.unrevokedDeviceId",
   showSelectionButton: "persona.showSelectionButton",
+  annotateEnabled: "persona.annotateEnabled",
+  inPageHotkeys: "persona.inPageHotkeys",
   pendingPairing: "persona.pendingPairing",
   urlRulesMode: "persona.urlRulesMode",
   urlRulesList: "persona.urlRulesList",
@@ -32,6 +34,10 @@ export async function readState(area = defaultArea()) {
     deviceId: typeof raw[STORAGE_KEYS.deviceId] === "string" ? raw[STORAGE_KEYS.deviceId] : "",
     unrevokedDeviceId: typeof raw[STORAGE_KEYS.unrevokedDeviceId] === "string" ? raw[STORAGE_KEYS.unrevokedDeviceId] : "",
     showSelectionButton: raw[STORAGE_KEYS.showSelectionButton] !== false,
+    // Element picker is an independent switch (defaults on).
+    annotateEnabled: raw[STORAGE_KEYS.annotateEnabled] !== false,
+    // In-page chord fallback for shells that do not bind commands (defaults on).
+    inPageHotkeys: raw[STORAGE_KEYS.inPageHotkeys] !== false,
     urlRulesMode: raw[STORAGE_KEYS.urlRulesMode] === URL_RULES_MODES.whitelist ? URL_RULES_MODES.whitelist : URL_RULES_MODES.blacklist,
     urlRules: typeof raw[STORAGE_KEYS.urlRulesList] === "string" ? raw[STORAGE_KEYS.urlRulesList] : "",
   };
@@ -107,6 +113,14 @@ export async function toggleShowSelectionButton(area = defaultArea()) {
   const next = !current.showSelectionButton;
   await saveShowSelectionButton(next, area);
   return next;
+}
+
+export async function saveAnnotateEnabled(enabled, area = defaultArea()) {
+  await area.set({ [STORAGE_KEYS.annotateEnabled]: Boolean(enabled) });
+}
+
+export async function saveInPageHotkeys(enabled, area = defaultArea()) {
+  await area.set({ [STORAGE_KEYS.inPageHotkeys]: Boolean(enabled) });
 }
 
 export async function saveUrlRules({ mode, rulesText }, area = defaultArea()) {
