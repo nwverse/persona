@@ -21,14 +21,3 @@ func Rungs(c custody.Chain, askerMachine, asker string) []Record {
 	}
 	return out
 }
-
-// Conversation is the nearest conversation of c: the one that dispatched the agent, directly or through the agents
-// above it; "" when no level is one.
-func Conversation(c custody.Chain) string {
-	for _, l := range Levels(c) {
-		if l.Machine == "" && l.Session != "" {
-			return l.Session
-		}
-	}
-	return ""
-}

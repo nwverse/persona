@@ -511,8 +511,13 @@ func (s *Service) dispatchOverview(ctx context.Context, machine string, mine []d
 func (s *Service) superviseDispatched(ctx context.Context, am Device, c proto.Session, prompt, from, fromMachine, callerMachine, callerSession string) string {
 	main := s.settings(ctx).Main
 	if chain, ok := s.custodyChain(ctx, callerMachine, callerSession); ok {
-		if conv := custodyadapt.Conversation(chain); conv != "" && conv != main && (s.isLeader(ctx, conv) || s.liveSideSupervisor(ctx, conv)) {
-			main = conv
+		for _, l := range custodyadapt.Levels(chain) { // the nearest conversation, past the agents that started the caller
+			if l.Machine == "" && l.Session != "" {
+				if l.Session != main && (s.isLeader(ctx, l.Session) || s.liveSideSupervisor(ctx, l.Session)) {
+					main = l.Session
+				}
+				break
+			}
 		}
 	}
 	if main == "" || c.SessionID == "" {

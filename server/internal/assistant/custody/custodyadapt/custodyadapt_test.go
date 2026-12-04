@@ -128,7 +128,4 @@ func TestRungsKeepIntermediateAgents(t *testing.T) {
 	if got := custodyadapt.Rungs(chain, "box", "researcher"); len(got) != 3 || got[0].Session != "research" {
 		t.Fatalf("the asker is a rung of its own card: %+v", got)
 	}
-	if c := custodyadapt.Conversation(chain); c != "research" {
-		t.Fatalf("Conversation = %q, want research", c)
-	}
 }
