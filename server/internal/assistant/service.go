@@ -101,9 +101,6 @@ type Options struct {
 
 // Service is the assistant. It implements Handler.
 type Service struct {
-	// conversationReplies holds optional prose-question guidance, never persisted work.
-	conversationReplies sync.Map // [2]string -> time.Time
-
 	parkWatchSweep        sync.Mutex
 	parkWatchAsking       sync.Mutex // one watch approval card per computer and command (approveParkWatch)
 	criterionObservations criterionObservationBook
@@ -1458,12 +1455,6 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	s.meetingTurnUserSpoke(r.MachineID, r.SessionID)
 	s.clearAutopullQuietTurn(r.MachineID, r.SessionID)
 	s.releasePushes(ctx, r.SessionID) // the user speaks: its turns are pushed as ever (supervise_digest.go)
-	// A native user turn resets formal-ask deduplication, while preserving the
-	// optional prose reminder for this turn's live context.
-	s.work.mu.Lock()
-	delete(s.work.formalAsk, [2]string{r.MachineID, r.SessionID})
-	delete(s.work.formalAsk, [2]string{"", r.SessionID})
-	s.work.mu.Unlock()
 	s.withdrawAskUser(r.SessionID)    // a question it waits on is taken back: the user's words are not left behind its turn
 	s.askLaterSpoke(ctx, r.SessionID) // one asked without waiting stays up; that they wrote is kept (ask_later.go)
 	s.unarchiveOnSend(r.MachineID, r.SessionID)
@@ -1536,7 +1527,6 @@ func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
 	if !meeting {
 		// An assistant turn that failed is logged; a conversation conversation_new opened tells its parent (spawned.go).
 		s.afterSettle(context.WithoutCancel(ctx), s.assistantTurnSettled, r.MachineID, r.SessionID)
-		s.afterSettle(context.WithoutCancel(ctx), s.conversationReplySettled, r.MachineID, r.SessionID)
 		s.afterSettle(context.WithoutCancel(ctx), s.conversationTopicsTurnSettled, r.MachineID, r.SessionID)
 		s.turnSettledHooks(context.WithoutCancel(ctx), r) // the modules' (the Inbox's Agents; seam_slots.go)
 		// What the turn said is tagged with its information categories (info_tag.go).
