@@ -162,6 +162,12 @@ def agent_instructions(root=None):
     return sorted(name for name in listed.split("\0") if name and (root / name).is_file())
 
 
+def skill_relative(doc, path):
+    """A skill or Agent definition may name its own files from its directory (`scripts/test_helpers.py` beside a SKILL.md)."""
+    rel = doc.relative_to(ROOT).as_posix()
+    return rel.startswith(".claude/") and (doc.parent / path).exists()
+
+
 def doc_files():
     files = [ROOT / name for name in ("CLAUDE.md", "README.md", "README.zh-CN.md", "THIRD_PARTY_NOTICES.md", "scripts/README.md")]
     files += current_docs()
@@ -613,7 +619,8 @@ class DocPathTests(unittest.TestCase):
             for number, line in enumerate(doc.read_text(errors="ignore").splitlines(), 1):
                 if "github.com/" in line:  # a path inside another project, quoted with its source
                     continue
-                missing += [f"{doc.relative_to(ROOT).as_posix()}:{number}: {path}" for path in quoted_paths(line) if not exists(path)]
+                missing += [f"{doc.relative_to(ROOT).as_posix()}:{number}: {path}" for path in quoted_paths(line)
+                            if not exists(path) and not skill_relative(doc, path)]
         self.assertEqual([], missing, "docs quote paths that are not in the repository; update them to where the file is now")
 
     def test_markdown_link_targets_exist(self):
@@ -757,8 +764,13 @@ class DocPathTests(unittest.TestCase):
                 self.assertEqual([".claude/agents/ui.md", ".claude/skills/ui/SKILL.md"], agent_instructions())
                 checked = [doc.relative_to(root).as_posix() for doc in doc_files()]
                 self.assertEqual(["CLAUDE.md", ".claude/agents/ui.md", ".claude/skills/ui/SKILL.md"], checked)
-                skill = (root / ".claude/skills/ui/SKILL.md").read_text()
-                self.assertEqual(["docs/missing.md"], [p for p in quoted_paths(skill) if not exists(p)])
+                skill = root / ".claude/skills/ui/SKILL.md"
+                self.assertEqual(["docs/missing.md"], [p for p in quoted_paths(skill.read_text()) if not exists(p)])
+                # A path from the skill's own directory counts there, and only for files under .claude/.
+                write_tree(root, {".claude/skills/ui/scripts/check.py": "", "docs/scripts/check.py": ""})
+                self.assertTrue(skill_relative(skill, "scripts/check.py"))
+                self.assertFalse(skill_relative(skill, "scripts/other.py"))
+                self.assertFalse(skill_relative(root / "CLAUDE.md", "docs/missing.md"))
         checked = {doc.relative_to(ROOT).as_posix() for doc in doc_files()}
         self.assertIn(".claude/agents/frontend-motion.md", checked)
         self.assertIn(".claude/skills/frontend-motion/SKILL.md", checked)
