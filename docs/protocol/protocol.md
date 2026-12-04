@@ -348,6 +348,8 @@ When a hub is a **member** of a linked-hub group ([mesh.md](../server/mesh.md)),
 
 The authenticated WS `hello.features` always lists server capabilities; trusted `/health` returns the same list. The hub builds it in `features()` (`server/internal/hub/extensions_link.go`): `proto.Features` (`server/internal/proto/proto.go`), then the flags the hub adds from its own state, then those the manager reports for the extensions. The full list:
 
+- `ws_snapshot_pages_v1`: clients request this feature in the WebSocket upgrade URL. The hub caps each outgoing text frame at 4 MiB of UTF-8 and directs clients to HTTP pages for oversized item and session snapshots.
+
 - Message receipt transport (`proto.Features`): `message_send_state` (hub-received message feedback, "Message feedback (#5258)") and `todo_send_state` (the same for a to-do's message or answer sent with an op id, #10465, its "To-do writes"). Their feature strings are informational; the dedicated current-socket hello versions establish receipt authority.
 - Terminal Agent sends (`agent_terminal_send`) confirm the exact listed Agent before the terminal client uses the full-device message receipt route (see [Send an Agent message and check its receipt](../server/server.md#send-an-agent-message-and-check-its-receipt)).
 - In `proto.Features`, by area:
