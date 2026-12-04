@@ -77,10 +77,9 @@ The complete design-system contract is in `docs/design/DESIGN_SYSTEM.md`.
 | Style × theme color | `StyleSpec.current` (`ComponentSpec` × `ColorSpec`), one file per style in `apple/Shared/Design/Styles/` |
 
 - **Components** live in `apple/Persona/DesignSystem`: `.surface(…)`, `.themedButton(…)`, `.themedPage()` / `.themedGroupedPage()`,
-  `.themedRow()`, `Chip`, `CountBadge`, `EmptyStateView`, `Monogram`, `Loadable`, `SecretField` (never `SecureField`). Never write
-  `glassEffect` / `.glass` directly or assemble a lookalike component in a page.
+  `.themedRow()`, `Chip`, `CountBadge`, `EmptyStateView`, `Monogram`, `Loadable`, `SecretField`. Never assemble a lookalike component in a page.
 - **A new style** is a `ComponentSpec` + an `AppStyle` case, **a new theme color** a `ColorSpec` + a `ThemeColor` case; everything else reads
-  `StyleSpec.current`, never `switch AppStyle`. BeautifulUI components appear only under that style, chosen inside design-system components.
+  `StyleSpec.current`. Direct glass, `SecureField`, branching on `AppStyle` and unpinned UI-test launches: `scripts/test/test_apple_design_rules.py`.
 - **Checks** in PersonaTests: `TypeScaleTests`, `IconVocabularyTests`, `TokenRatchetTests` (hard-coded values per file can only go down;
   after reducing them, delete `apple/PersonaTests/TokenBaseline.json` and rerun) and `StyleSpecTests` (contrast). Never add exemptions or raise a baseline.
 - **Logic layer**: load → show → edit → save pages use an `@Observable` `XxxModel` with dependencies from `Deps` and tests with `FakeHub`;

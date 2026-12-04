@@ -1744,4 +1744,224 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(listPane.style.getPropertyValue("--tasks-split-w")).toBe("284px");
     expect(localStorage.getItem(TASKS_SPLIT_WIDTH_KEY)).toBeNull();
   });
+
+  it("uses dedicated left-aligned vertical classes for criteria and decisions, auto-links safe URLs, merges repeated titles, folds past 3 groups, and auto-expands after recording (P4-18c)", async () => {
+    const baseDecisions = [
+      {
+        id: "dec_layout",
+        todo_id: "todo_p418c",
+        question: "How to fix vertical alignment?",
+        choice: "Use dedicated vertical classes in task-detail.css instead of overriding unlayered .tasks-core-item-row.",
+        reason: "Tailwind v4 @layer utilities cannot override unlayered align-items: center (see https://example.com/docs/css-layers).",
+        source: "agent",
+        created_at: "2026-12-01T08:10:00Z",
+      },
+      {
+        id: "dec_links",
+        todo_id: "todo_p418c",
+        question: "How to handle unsafe URLs in decision text?",
+        choice: "Allow https://example.com/guide?tab=1#top and reject javascript:alert(1), data:text/html,<script>1</script>, https://user:pass@evil.example/x, and https:/admin.",
+        reason: "Reuse safeWebURL so only credential-free http(s) links become anchors.",
+        source: "agent",
+        created_at: "2026-12-01T08:15:00Z",
+      },
+      {
+        id: "dec_group",
+        todo_id: "todo_p418c",
+        question: "How should repeated titles render?",
+        choice: "Group identical trimmed titles into one compact bulleted list.",
+        reason: "Avoids repeating the same heading and timestamp for every pitfall.",
+        source: "agent",
+        created_at: "2026-12-01T08:20:00Z",
+      },
+      {
+        id: "dec_fold",
+        todo_id: "todo_p418c",
+        question: "Default disclosure threshold",
+        choice: "Show 3 groups by default and expand the rest on demand.",
+        source: "agent",
+        created_at: "2026-12-01T08:25:00Z",
+      },
+      {
+        id: "dec_pit_1",
+        todo_id: "todo_p418c",
+        question: "踩过的坑",
+        choice: "Sibling PRs touching TasksBasicPage.test.tsx may need manual rebase resolution.",
+        created_at: "2026-12-01T08:30:00Z",
+        source: "agent",
+      },
+      {
+        id: "dec_pit_2",
+        todo_id: "todo_p418c",
+        question: " 踩过的坑 ",
+        choice: "Avoid unlayered flex alignment rules that clash with Tailwind v4 utilities.",
+        reason: "Always declare explicit vertical container classes.",
+        created_at: "2026-12-01T08:35:00Z",
+        source: "agent",
+      },
+      {
+        id: "dec_pit_3",
+        todo_id: "todo_p418c",
+        question: "踩过的坑",
+        choice: "Never hardcode pixel font sizes in new CSS rules.",
+        created_at: "2026-12-01T08:40:00Z",
+        source: "agent",
+      },
+      {
+        id: "dec_outcome",
+        todo_id: "todo_p418c",
+        question: "做完的结论",
+        choice: "Shipped task detail decisions polish.\nPR: https://github.com/nwverse/persona/pull/22375。",
+        reason: "All web quality gates passed.",
+        source: "agent",
+        created_at: "2026-12-01T09:00:00Z",
+      },
+    ];
+    let currentDecisions = [...baseDecisions];
+    const postedDecisions: Record<string, unknown>[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url.endsWith("/timeline")) return json({ id: "todo_p418c", manager: "team-mgr", events: [] });
+        if (method === "POST" && url === "/api/v1/tasks/todo_p418c/decisions") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { question: string; choice: string; reason?: string };
+          postedDecisions.push(body);
+          const created = {
+            id: "dec_new_user",
+            todo_id: "todo_p418c",
+            question: body.question,
+            choice: body.choice,
+            ...(body.reason ? { reason: body.reason } : {}),
+            source: "manual",
+            created_at: "2026-12-01T09:10:00Z",
+          };
+          currentDecisions = [...currentDecisions, created];
+          return json({ decision: created, inserted: true });
+        }
+        if (url.endsWith("/tasks/todo_p418c_other")) {
+          return json({
+            ...makeRichDetail({ id: "todo_p418c_other", title: "Other task", images: [], ask: null, start_error: "" }),
+            decisions: baseDecisions.map((d) => ({ ...d, todo_id: "todo_p418c_other" })),
+          });
+        }
+        return json({
+          ...makeRichDetail({ id: "todo_p418c", title: "Decisions Polish Task", images: [], ask: null, start_error: "" }),
+          decisions: currentDecisions,
+        });
+      }),
+    );
+
+    act(() => root.render(<TaskDetailView taskId="todo_p418c" manager="team-mgr" />));
+    await flush();
+
+    // 1. Criteria and decisions use dedicated left-aligned vertical classes (never .tasks-core-item-row).
+    const criteriaList = host.querySelector<HTMLElement>('[data-testid="task-criteria-list"]')!;
+    expect(criteriaList).not.toBeNull();
+    const criteriaItems = [...criteriaList.querySelectorAll("li")];
+    expect(criteriaItems.length).toBeGreaterThan(0);
+    for (const item of criteriaItems) {
+      expect(item.classList.contains("tasks-core-criteria-item")).toBe(true);
+      expect(item.classList.contains("tasks-core-item-row")).toBe(false);
+    }
+
+    const decisionsSection = host.querySelector<HTMLElement>('[data-testid="task-decisions-section"]')!;
+    expect(decisionsSection.querySelector(".tasks-core-item-row")).toBeNull();
+    expect(decisionsSection.querySelector('[data-testid="task-decisions-count"]')?.textContent).toBe("8");
+
+    // 2. Progressive disclosure: default shows 3 groups with Outcome prioritized first.
+    const defaultItems = [...decisionsSection.querySelectorAll<HTMLLIElement>(".tasks-core-decision-item")];
+    expect(defaultItems).toHaveLength(3);
+    expect(defaultItems[0].getAttribute("data-outcome")).toBe("true");
+    expect(defaultItems[0].textContent).toContain("做完的结论");
+
+    // 3. Safe URLs in choice & reason render as clickable external anchors; unsafe protocols stay plain text.
+    const defaultAnchors = [...decisionsSection.querySelectorAll<HTMLAnchorElement>(".tasks-core-decision-link")];
+    expect(defaultAnchors.map((a) => a.getAttribute("href"))).toEqual([
+      "https://github.com/nwverse/persona/pull/22375",
+      "https://example.com/docs/css-layers",
+      "https://example.com/guide?tab=1#top",
+    ]);
+    expect(defaultAnchors[0].textContent).toContain("nwverse/persona#22375");
+    expect(defaultAnchors[0].getAttribute("title")).toBe("https://github.com/nwverse/persona/pull/22375");
+    expect(defaultAnchors[0].getAttribute("target")).toBe("_blank");
+    expect(defaultAnchors[0].getAttribute("rel")).toBe("noopener noreferrer");
+    expect(decisionsSection.textContent).toContain("javascript:alert(1)");
+    expect(decisionsSection.textContent).toContain("https://user:pass@evil.example/x");
+
+    // 4. Toggle button shows remaining decision count (5) and expands to reveal grouped pitfalls.
+    const toggleBtn = decisionsSection.querySelector<HTMLButtonElement>('[data-testid="task-decisions-toggle"]')!;
+    expect(toggleBtn).not.toBeNull();
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(toggleBtn.textContent).toContain(t("tasks-core.decisions_expand", { count: 5 }));
+
+    act(() => toggleBtn.click());
+    await flush();
+
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(toggleBtn.textContent).toContain(t("tasks-core.decisions_collapse"));
+
+    const expandedItems = [...decisionsSection.querySelectorAll<HTMLLIElement>(".tasks-core-decision-item")];
+    // 8 total entries -> 1 Outcome + 4 distinct decisions + 1 merged pitfall group = 6 groups.
+    expect(expandedItems).toHaveLength(6);
+
+    const pitfallGroups = expandedItems.filter((li) => li.querySelector(".tasks-core-decision-question")?.textContent === "踩过的坑");
+    expect(pitfallGroups).toHaveLength(1);
+    expect(pitfallGroups[0].getAttribute("data-grouped")).toBe("true");
+    expect(pitfallGroups[0].querySelector('[data-testid="task-decision-group-count"]')?.textContent).toBe("3");
+    expect(pitfallGroups[0].querySelectorAll(".tasks-core-decision-point")).toHaveLength(3);
+
+    // Collapse back to 3 groups.
+    act(() => toggleBtn.click());
+    await flush();
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(decisionsSection.querySelectorAll(".tasks-core-decision-item")).toHaveLength(3);
+
+    // 5. Recording a new decision while collapsed auto-expands so the new entry is immediately visible.
+    const addBtn = [...decisionsSection.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes(t("tasks-core.decision_add")),
+    )!;
+    act(() => addBtn.click());
+    await flush();
+
+    const setInput = (el: HTMLInputElement, val: string) => {
+      const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!;
+      desc.set!.call(el, val);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+
+    const form = decisionsSection.querySelector("form")!;
+    const inputs = [...form.querySelectorAll<HTMLInputElement>("input")];
+    expect(inputs).toHaveLength(3);
+    act(() => {
+      setInput(inputs[0], "Release cadence");
+      setInput(inputs[1], "Ship P4-18c independently");
+      setInput(inputs[2], "Keeps PR diff small and reviewable");
+    });
+    act(() => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+
+    expect(postedDecisions).toEqual([
+      {
+        question: "Release cadence",
+        choice: "Ship P4-18c independently",
+        reason: "Keeps PR diff small and reviewable",
+      },
+    ]);
+    expect(decisionsSection.querySelector('[data-testid="task-decisions-count"]')?.textContent).toBe("9");
+    const expandedToggle = decisionsSection.querySelector<HTMLButtonElement>('[data-testid="task-decisions-toggle"]')!;
+    expect(expandedToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(decisionsSection.textContent).toContain("Ship P4-18c independently");
+
+    // 6. Switching to another task resets decisions back to default collapsed state.
+    act(() => root.render(<TaskDetailView taskId="todo_p418c_other" manager="team-mgr" />));
+    await flush();
+    const otherToggle = host.querySelector<HTMLButtonElement>('[data-testid="task-decisions-toggle"]')!;
+    expect(otherToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(host.querySelectorAll('[data-testid="task-decisions-section"] .tasks-core-decision-item')).toHaveLength(3);
+  });
 });

@@ -155,14 +155,23 @@ TABLE = (
     # wire lists in protocol.md and extensions.md, whose code side is in proto, hub, extension and the manifest schema.
     (
         (("docs/*", "*.md"), ("scripts/test/test_doc_paths.py", "scripts/test/test_doc_go_paths.py",
-                              "scripts/test/test_doc_sections.py", "scripts/test/test_doc_wire.py")),
+                              "scripts/test/test_doc_sections.py", "scripts/test/test_doc_wire.py",
+                              "scripts/test/test_principle_count.py", "scripts/ci/test_docs_english_ratchet.py")),
         (("server/internal/proto/*", "server/internal/hub/*", "server/internal/extension/*",
           "schema/extension/manifest.schema.json"), ("scripts/test/test_doc_wire.py",)),
     ),
     # AGENTS.md is CLAUDE.md through a symlink (#12723): the test reads how git records both, so either one's change
     # runs it, on top of the doc suites above.
     (
-        (("AGENTS.md", "CLAUDE.md"), ("scripts/test/test_agents_md.py",)),
+        (("AGENTS.md", "CLAUDE.md", "docs/lessons/common.md"),
+         ("scripts/test/test_agents_md.py", "scripts/ci/test_claude_md_size_ratchet.py")),
+    ),
+    # Scripts and workflows never run `simctl create` / `simctl boot`, `-destination name=` or `pkill -f mock_hub` outside
+    # sim-boot.sh and the hosted Apple CI helpers (#22564). It skips test_* files, as this does.
+    (
+        (("name:test_*",), ()),
+        (("*.sh", "*.bash", "*.zsh", "*Makefile", "*.mk", ".github/workflows/*", ".github/actions/*", "scripts/*"),
+         ("scripts/test/test_banned_commands.py",)),
     ),
     # The name freezes (docs/server/architecture.md "Registering a domain's entries", #12844): test_name_freezes.py
     # runs the archguard test that reads the central lists' names and their files, and mock_hub_switches.py takes its
@@ -260,9 +269,13 @@ TABLE = (
           "scripts/ci/test_web_font_ratchet.py", "scripts/ci/test_everyday_copy_ratchet.py",
           "scripts/test/test_prompt_language_ratchet.py",
           "scripts/ci/test_web_module_boundary_ratchet.py", "scripts/ci/test_wire_types_ratchet.py",
-          "scripts/ci/test_migration_enum_check.py")),
+          "scripts/ci/test_web_token_ratchet.py",
+          "scripts/ci/test_migration_enum_check.py", "scripts/ci/test_docs_english_ratchet.py",
+          "scripts/ci/test_claude_md_size_ratchet.py")),
         (("scripts/ci/prompt_language_ratchet.py",), ("scripts/test/test_prompt_language_ratchet.py",)),
         (("scripts/ci/web_module_boundary_ratchet.py",), ("scripts/ci/test_web_module_boundary_ratchet.py",)),
+        (("scripts/ci/web_token_ratchet.py", "scripts/ci/web_e2e_wait_ratchet.py"),
+         ("scripts/ci/test_web_token_ratchet.py",)),
         (("scripts/ci/wire_types_ratchet.py", "scripts/ci/merge_wire_types.py", "scripts/ci/wire_types_baseline.json",
           "server/internal/archguard/wirecount/*"), ("scripts/ci/test_wire_types_ratchet.py",)),
         (("scripts/ci/migration_enum_baseline.json", "server/internal/db/migrations/*"),
