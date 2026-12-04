@@ -15,7 +15,6 @@ import { readExternalDirections, readExternalPolicy } from "../../features/exter
 import { chooseManager, managerHeaderFor, resetManagerChoice } from "../../lib/manager-choice";
 import { setRoster, type ManagerList } from "../../lib/managers";
 import type { ExtensionTrust } from "../../lib/tracks";
-import { ChannelPage } from "./Channels";
 import { decodeIntegrationsRoute } from "./integrations/compat/legacy-routes";
 import { integrationManager, integrationScope } from "../../lib/settings-href";
 import { IntegrationDetail } from "../../test/legacy-integration-detail";
@@ -225,8 +224,8 @@ describe("another manager's extension page", () => {
   });
 });
 
-const drawLegacyConnectorLink = async (sub: string) => {
-  const route = decodeIntegrationsRoute("connectors", sub);
+const drawLegacyIntegrationLink = async (tab: "connectors" | "channels", sub: string) => {
+  const route = decodeIntegrationsRoute(tab, sub);
   await act(async () => root.render(<Integrations route={route} onOpen={() => {}} onBack={() => {}} />));
   await act(async () => vi.dynamicImportSettled());
   await flush();
@@ -235,21 +234,19 @@ const drawLegacyConnectorLink = async (sub: string) => {
 describe("another manager's connector and channel details", () => {
   it("shows that manager's copy of the connector, and names it on the page's requests while open", async () => {
     setRoster(ROSTER);
-    await drawLegacyConnectorLink("wechat@m-1");
+    await drawLegacyIntegrationLink("connectors", "wechat@m-1");
     expect(host.textContent).toContain("work@example.com");
     expect(host.textContent).not.toContain("home@example.com");
     expect(calls.some((c) => c.url.endsWith("/connectors") && c.header === "m-1")).toBe(true);
     expect(managerHeaderFor("/connectors/wechat/settings")).toBeUndefined();
-    await drawLegacyConnectorLink("wechat");
+    await drawLegacyIntegrationLink("connectors", "wechat");
     expect(host.textContent).toContain("home@example.com");
     expect(managerHeaderFor("/connectors/wechat/settings")).toBeUndefined();
   });
 
   it("reads another manager's channel with its name", async () => {
     setRoster(ROSTER);
-    act(() => root.render(<ChannelPage id="wechat" manager="m-1" onBack={() => {}} onSettings={() => {}} />));
-    await act(async () => vi.dynamicImportSettled());
-    await flush();
+    await drawLegacyIntegrationLink("channels", "wechat@m-1");
     expect(calls.find((c) => c.url.endsWith("/channels/wechat"))?.header).toBe("m-1");
   });
 });
@@ -258,20 +255,18 @@ describe("a page opened by an address that names no assistant, or another one", 
   it("opens a connector and a channel without `@` as the current assistant's", async () => {
     setRoster(ROSTER);
     act(() => chooseManager("m-1"));
-    await drawLegacyConnectorLink("wechat");
+    await drawLegacyIntegrationLink("connectors", "wechat");
     expect(host.textContent).toContain("work@example.com");
     expect(host.textContent).not.toContain("home@example.com");
     expect(calls.some((c) => c.url.endsWith("/connectors") && c.header === "m-1")).toBe(true);
     expect(managerHeaderFor("/connectors/wechat/settings")).toBeUndefined();
-    act(() => root.render(<ChannelPage id="wechat" onBack={() => {}} onSettings={() => {}} />));
-    await act(async () => vi.dynamicImportSettled());
-    await flush();
+    await drawLegacyIntegrationLink("channels", "wechat");
     expect(calls.find((c) => c.url.endsWith("/channels/wechat"))?.header).toBe("m-1");
   });
 
   it("names whose it is beside the title when it is another assistant's than the current one's, and nowhere else", async () => {
     setRoster(ROSTER);
-    await drawLegacyConnectorLink("wechat@m-1");
+    await drawLegacyIntegrationLink("connectors", "wechat@m-1");
     expect(host.querySelector("[data-owner-mark=m-1]")?.textContent).toContain("工作");
     act(() => chooseManager("m-1"));
     await flush();

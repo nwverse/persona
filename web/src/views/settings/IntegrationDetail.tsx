@@ -31,7 +31,7 @@ import { Button, cx, Dialog, Loading, Pill, toast } from "../../ui/atoms";
 import { ExtensionLogo } from "../../ui/ExtensionLogo";
 import { Icon } from "../../ui/icons";
 import { countsOf, useSubscriptionSummary } from "../../lib/subscriptions";
-import { ChannelLink } from "./Channels";
+import { ChannelBindingBlock, ChannelLink, ChannelStateInline } from "./integrations/ChannelControls";
 import { AuthGroup, SignInDialog } from "./ExtensionAuth";
 import { ExtensionInfoAccess } from "./ExtensionInfoAccess";
 import { PackMemberRow, UninstallDialog, useInstalledNames } from "./integrations/ExtensionPack";
@@ -54,8 +54,7 @@ import {
   MailBuiltinDetail, PersonaAppDetail,
 } from "./integrations/BuiltinDetails";
 import {
-  canTestChannel, ChannelActivityDisclosure, ChannelBindingBlock, ChannelDeliveryBlock,
-  ChannelStateInline, useChannelController,
+  canTestChannel, ChannelActivityDisclosure, ChannelDeliveryBlock, useChannelController,
 } from "./integrations/ChannelSection";
 import { ConnectorConnectionBlock, connectorHasInbox, ConnectorInboxBlock, hasConnectorEnableSwitch, showHubSideNote } from "./integrations/ConnectorSection";
 import {
@@ -1444,7 +1443,7 @@ function ExtensionCapabilityResource({
     channel: hasChannelSection ? (
       <>
         {onOpenChannel && channelIds.length > 1 && channelIds.filter((cid) => cid !== channelId).map((cid) => (
-          <ChannelLink key={cid} id={cid} manager={binding.client.managerId} onOpen={() => onOpenChannel(cid, binding.client.managerId)} />
+          <ChannelLink key={cid} id={cid} client={binding.client} onOpen={() => onOpenChannel(cid, binding.client.managerId)} />
         ))}
         {(channelId || independentChannel) && (
           <ChannelDeliveryBlock

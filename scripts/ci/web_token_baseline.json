@@ -337,7 +337,6 @@
   "web/src/views/session/terminal/KeyBar.tsx": 1,
   "web/src/views/settings/AgentSettings.tsx": 2,
   "web/src/views/settings/ApiModelSelect.tsx": 1,
-  "web/src/views/settings/Channels.tsx": 1,
   "web/src/views/settings/ClaudeDirs.tsx": 1,
   "web/src/views/settings/DirectAPIEditor.tsx": 1,
   "web/src/views/settings/ExecutionChannelsCard.tsx": 1,
@@ -360,6 +359,7 @@
   "web/src/views/settings/SidebarPages.tsx": 2,
   "web/src/views/settings/TranslationSettings.tsx": 3,
   "web/src/views/settings/WebShellPicker.tsx": 1,
+  "web/src/views/settings/integrations/ChannelControls.tsx": 1,
   "web/src/views/settings/integrations/ConnectorSignIn.tsx": 1,
   "web/src/views/settings/integrations/ExtensionConfiguration.tsx": 3,
   "web/src/views/subscriptions/SourcesGraph.tsx": 1

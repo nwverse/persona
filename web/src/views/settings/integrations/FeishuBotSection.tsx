@@ -33,7 +33,7 @@ import { documentPage, visiblePoll } from "../../../lib/visible-poll";
 import { Button, copyText, cx, Dialog, Spinner, toast } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { scrollBehavior } from "../../../ui/stream/motion";
-import { BindSteps, ChannelTargetControls } from "../Channels";
+import { BindSteps, ChannelTargetControls } from "./ChannelControls";
 import { LarkCLIDocuments, LarkCLITriage, useActions } from "./ConnectorControls";
 import { SignInSteps } from "./ConnectorSignIn";
 import { LarkSyncSection } from "../LarkSyncSection";
@@ -697,7 +697,7 @@ export function FeishuBotDetail({
       )}
       {noApp && scanStarted && (
         <BindSteps
-          c={{ id: "feishu", name: t("settings-feishubot.lark_name"), bind: "fields" }}
+          c={{ name: t("settings-feishubot.lark_name"), bind: "fields" }}
           bind={channelCtl.bind}
           title={t("settings-feishubot.create_title")}
           footer={t(larkcli ? "settings-feishubot.create_footer_shared" : "settings-feishubot.create_footer")}
