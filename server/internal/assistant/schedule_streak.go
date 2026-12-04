@@ -150,6 +150,7 @@ func (s *Service) pushStreak(t Task, count int, last ScheduleRun) bool {
 			runID:      last.ID,
 			runStatus:  assistantwire.NotificationRunStatusFailed,
 			space:      t.Space,
+			spaceKnown: true, // the task's own space: "" is the main one
 			held:       res.Held,
 			heldReason: res.Reason,
 		})

@@ -39,6 +39,7 @@ type todoProjection struct {
 	tasks        []taskReadProjection
 	repos        map[string][]repository.TaskRepository
 	err          error
+	taskListErr  error // membership lookup can fail while the legacy projection is still readable
 }
 
 // todoProjectionOf works out the view of every to-do of list at now. list holds the rows as GET /api/v1/todos lists
@@ -73,6 +74,12 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 	}
 	targets := s.populateTodoReadiness(ctx, list, states, v2, bounded)
 	facts := s.todoFactsOf(ctx, list, zoneOf(cfg.Timezone))
+	p := todoProjection{facts: facts, repos: reposByTodo,
+		views: make([]assistantwire.TodoSummary, len(list)), waits: make([]*assistantwire.TodoWait, len(list)),
+		sections: make([]string, len(list)), primaryWaits: make([]*assistantwire.TodoPrimaryWait, len(list))}
+	if cfg.tasksKernelOn() || !legacy {
+		p.tasks = make([]taskReadProjection, len(list))
+	}
 	b := &s.tbriefs
 	b.mu.Lock()
 	for i := range facts {
@@ -90,23 +97,29 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 			}
 		}
 		f.Superseded = superseded[f.ID]
+		if p.tasks != nil {
+			row := &list[i]
+			p.tasks[i].listed = row.hasChildren || workspaceHasTaskWork(row.Todo, len(reposByTodo[row.ID]) > 0)
+		}
 		if brief := b.briefs[b.links[f.ID].Brief]; brief != nil {
 			contract := brief.contract()
 			f.WorkModeNow, f.CompletionModeNow = contract.WorkMode, contract.CompletionMode
+			if p.tasks != nil && len(brief.rec.DoneWhen) > 0 {
+				p.tasks[i].listed = true
+			}
 		}
 	}
 	b.mu.Unlock()
-	p := todoProjection{facts: facts, repos: reposByTodo,
-		views: make([]assistantwire.TodoSummary, len(list)), waits: make([]*assistantwire.TodoWait, len(list)),
-		sections: make([]string, len(list)), primaryWaits: make([]*assistantwire.TodoPrimaryWait, len(list))}
 	var visitTask projection.RowVisitor
 	var gateCandidates []string
-	if cfg.tasksKernelOn() || !legacy {
-		p.tasks = make([]taskReadProjection, len(list))
+	if p.tasks != nil {
+		if !v2 {
+			p.taskListErr = s.addTaskRepositoryMembers(ctx, list, p.tasks)
+		}
 		manager := s.taskManagerID()
 		visitTask = func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, _ string, blocker assistantwire.TodoBlockerID) {
 			task := taskview.Summary(manager, &facts[i], view, wait, blocker != "")
-			p.tasks[i] = taskReadProjection{summary: task, nextChangeAt: view.NextChangeAt}
+			p.tasks[i].summary, p.tasks[i].nextChangeAt = task, view.NextChangeAt
 			if !v2 && view.Section == assistantwire.TodoListSectionTodo && task.Phase == assistantwire.CoreTaskPhaseIdle {
 				gateCandidates = append(gateCandidates, facts[i].ID)
 			}
@@ -136,6 +149,31 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 		populateTodoChildSummaries(list, p.views)
 	}
 	return p
+}
+
+// addTaskRepositoryMembers reads saved bindings for the remaining task candidates when the legacy repo gates are off.
+func (s *Service) addTaskRepositoryMembers(ctx context.Context, list []listedTodo, tasks []taskReadProjection) error {
+	st, ok := s.store().(todoRepositoryBatchStore)
+	if !ok {
+		return nil
+	}
+	var ids []string
+	for i := range tasks {
+		if !tasks[i].listed {
+			ids = append(ids, list[i].ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	repos, err := st.ListTodoRepositories(ctx, ids)
+	if err != nil {
+		return err
+	}
+	for i := range tasks {
+		tasks[i].listed = tasks[i].listed || len(repos[list[i].ID]) > 0
+	}
+	return nil
 }
 
 func (s *Service) readTodoDisplays(ctx context.Context, list []listedTodo, now time.Time) (map[string]assistantwire.TodoDisplayState, error) {

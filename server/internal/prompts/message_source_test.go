@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -146,6 +147,72 @@ func TestIsSideConversation(t *testing.T) {
 	} {
 		if got := IsSideConversation(c.text); got != c.want {
 			t.Errorf("%s: IsSideConversation=%v, want %v\n%s", c.name, got, c.want, c.text)
+		}
+	}
+}
+
+// DeliveredSource reads what Persona delivered for someone else off the text whatever ids its item has; the owner's
+// protected paste, Persona's templates and ordinary words are not deliveries (#22046).
+func TestDeliveredSource(t *testing.T) {
+	relay := RenderRelay(Relay{FromID: "conversation-1", FromTitle: "Research", Tool: "conversation_send", Hop: 1, MaxHops: 4, Text: "Read the result."})
+	notice := MessageSourceText("The task is done.", &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"})
+	a2a := RelayMessageText("Check the build.", &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: "s1", Title: "m1/s1"}, proto.A2ADeliveryPrefix+"t1-1")
+	review := MessageSourceText("This week's review.", &proto.MessageSource{Kind: proto.SourceWeeklyReview, Title: "Week 49"})
+	for name, c := range map[string]struct {
+		text string
+		want string
+	}{
+		"relay":                 {relay, proto.SourceConversation},
+		"relay after snapshot":  {"<persona-context>snapshot</persona-context>\n" + relay, proto.SourceConversation},
+		"notice":                {notice, proto.SourceNotice},
+		"a2a delivery":          {a2a, proto.SourceConversation},
+		"weekly review opening": {review, proto.SourceWeeklyReview},
+		"protected paste":       {ProtectUserMessage(notice), ""},
+		"protected relay paste": {ProtectUserMessage(relay), ""},
+		"malformed metadata":    {"<persona-context kind=\"message-source\" title=\"\">broken</persona-context>\n" + relay, ""},
+		"followup template":     {"⏰ Check（你之前安排的跟进）\n\nRead the result.", ""}, // i18n-ignore: exact legacy generated template
+		"ordinary words":        {"Please send the relay to Ada.", ""},
+	} {
+		got := DeliveredSource(c.text)
+		if c.want == "" && got != nil || c.want != "" && (got == nil || got.Kind != c.want) {
+			t.Errorf("%s: DeliveredSource = %+v, want kind %q", name, got, c.want)
+		}
+	}
+}
+
+// A relay written before the rename still names its sending conversation (#22100): without this it would have no
+// provenance at all and read as the owner's own words. Only the product word may differ.
+func TestRelayFromBeforeTheRename(t *testing.T) {
+	now := RenderRelay(Relay{FromID: "conversation-1", FromTitle: "Research", Tool: "conversation_send", Hop: 1, MaxHops: 4, Text: "Read the result."})
+	before := strings.Replace(now, "是 Persona 的另一段对话", "是 "+compat.ProductName+" 的另一段对话", 1) // i18n-ignore: the exact pre-cutover template
+	if before == now {
+		t.Fatal("the pre-cutover wording was not produced")
+	}
+	want := &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: "conversation-1", Title: "Research"}
+	for name, text := range map[string]string{"today's wording": now, "before the rename": before} {
+		if got := ParseRelaySource(text); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: ParseRelaySource = %+v, want %+v", name, got, want)
+		}
+		if got := DeliveredSource(text); got == nil || got.Kind != proto.SourceConversation {
+			t.Errorf("%s: DeliveredSource = %+v", name, got)
+		}
+		if got := ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: text}); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: ItemSource = %+v", name, got)
+		}
+		// The owner pasting it is still the owner.
+		if got := ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: ProtectUserMessage(text)}); got != nil {
+			t.Errorf("%s: a pasted copy claimed a sender: %+v", name, got)
+		}
+	}
+	// Nothing else about the sentence is relaxed: another product word, a changed hop line and a different ending
+	// are not relays.
+	for name, text := range map[string]string{
+		"another product":  strings.Replace(now, "是 Persona 的另一段对话", "是 Someone 的另一段对话", 1), // i18n-ignore: a near miss of the template
+		"no hop count":     strings.Replace(before, "第 1 跳（最多 4 跳）", "第 1 跳", 1),            // i18n-ignore: a near miss of the template
+		"a changed ending": strings.Replace(before, "免得两段对话来回发。", "免得两段对话来回发！", 1),          // i18n-ignore: a near miss of the template
+	} {
+		if got := ParseRelaySource(text); got != nil {
+			t.Errorf("%s passed for a relay: %+v", name, got)
 		}
 	}
 }

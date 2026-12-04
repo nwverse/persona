@@ -96,7 +96,7 @@ nonisolated struct AgentKind: Equatable, Sendable {
         case "gemini", "geminicli": return Theme.Brand.gemini
         case "cursor", "cursoragent": return Theme.Brand.cursor
         case "grok", "grokbuild", "grokchat", "grokcli": return Theme.Brand.grok
-        case "agy", "antigravity", "antigravitycli", "googleantigravity": return Theme.Brand.agy
+        case "agy", "antigravity", "antigravitycli", "antigravitydesktop", "googleantigravity": return Theme.Brand.agy
         case "dsh", "deepseekharness": return Theme.Brand.dsh
         case "kimi", "kimicli": return Theme.Brand.kimi
         case "copilot", "copilotcli", "githubcopilot", "githubcopilotcli": return Theme.Brand.copilot

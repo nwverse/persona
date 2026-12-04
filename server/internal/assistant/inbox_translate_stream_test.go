@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -612,5 +613,39 @@ func TestStreamTranslationInput(t *testing.T) {
 	status, _, plain := translatePost(t, h.Service, "en", "", map[string]any{"text": "Hello there.", "target": "zh-Hans", "stream": false})
 	if status != http.StatusOK || plain["text"] != "你好" || len(plain) != 1 {
 		t.Fatalf("the JSON route: %d %v", status, plain)
+	}
+}
+
+// Each translation logs, when it ends, how long the reader waited for its first text and for the whole, with its
+// blocks and how many the cache had, and none of the reply's words (#21767): a translation the model wrote, the same
+// one again from the cache, and one whose connection dropped.
+func TestStreamTranslationLogsItsTimings(t *testing.T) {
+	h := newInboxHub(t)
+	var logs logBuffer
+	h.logf = logs.logf
+	m := &streamModel{}
+	m.serve(t, h)
+	line := regexp.MustCompile(`translate: message: (\w+) in \d+ ms, (first text after \d+ ms|no text); (\d+) blocks, (\d+) from the cache`)
+	timings := func() [][]string { return line.FindAllStringSubmatch(logs.String(), -1) }
+
+	tr := translateAll(t, h.Service, streamReply, "zh-Hans")
+	blocks := strconv.Itoa(len(tr.start.Blocks))
+	got := timings()
+	if len(got) != 1 || got[0][1] != "done" || got[0][2] == "no text" || got[0][3] != blocks || got[0][4] != "0" {
+		t.Fatalf("after the first translation, %d blocks:\n%s", len(tr.start.Blocks), logs.String())
+	}
+	_ = translateAll(t, h.Service, streamReply, "zh-Hans")
+	if got = timings(); len(got) != 2 || got[1][1] != "done" || got[1][3] != blocks || got[1][4] != blocks {
+		t.Fatalf("after the cached one:\n%s", logs.String())
+	}
+	m.set(func(m *streamModel) { m.cutAfter = 1 })
+	dropped := translateAll(t, h.Service, "First paragraph here.\n\nSecond paragraph here.", "ja")
+	if got = timings(); dropped.last != "error" || len(got) != 3 || got[2][1] != dropped.err.Code || got[2][2] == "no text" || got[2][3] != "2" {
+		t.Fatalf("after a dropped connection (%s %s):\n%s", dropped.last, dropped.err.Code, logs.String())
+	}
+	for _, words := range []string{"INSTALL", "Install", "FIRST", "paragraph"} {
+		if strings.Contains(logs.String(), words) {
+			t.Fatalf("the log has the reply's words (%q):\n%s", words, logs.String())
+		}
 	}
 }

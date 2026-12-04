@@ -3,12 +3,12 @@ import { preferences } from '@kit.ArkData';
 import { formBindingData, formProvider } from '@kit.FormKit';
 import type { ClientModel } from '../models/ClientModel';
 import { ResourceRow, Wire } from '../models/Wire';
+import type { WidgetSnapshot } from '../core/WidgetSnapshot';
 import {
   buildWidgetSnapshot,
   defaultWidgetSnapshot,
   serializeWidgetSnapshot,
-  toFormBindingObject,
-  WidgetSnapshot
+  toFormBindingObject
 } from '../core/WidgetSnapshot';
 import {
   WIDGET_FORM_DIMS_KEY,
@@ -140,6 +140,21 @@ class NativeFormSyncController {
 
 const formSyncController = new NativeFormSyncController();
 
+export function resolveWidgetTodayTokens(model: ClientModel): number {
+  if (typeof model.todayTokens === 'number' && Number.isFinite(model.todayTokens) && model.todayTokens > 0) {
+    return Math.floor(model.todayTokens);
+  }
+  const now = new Date();
+  const startOfDayMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  let messageTotal = 0;
+  for (const msg of model.messages) {
+    if (msg.role === 'assistant' && msg.replyUsage !== null && msg.at >= startOfDayMs) {
+      messageTotal += msg.replyUsage.total;
+    }
+  }
+  return Math.max(0, Math.floor(messageTotal));
+}
+
 export function buildWidgetSnapshotFromModel(model: ClientModel): WidgetSnapshot {
   let needsYouCount = 0;
   let workingCount = 0;
@@ -186,7 +201,7 @@ export function buildWidgetSnapshotFromModel(model: ClientModel): WidgetSnapshot
     workingCount: workingCount,
     unreadCount: unreadCount,
     topTitle: topTitle,
-    todayTokens: 0,
+    todayTokens: resolveWidgetTodayTokens(model),
     openTodos: openTodos,
     updatedAt: Date.now(),
     demoMode: model.demo

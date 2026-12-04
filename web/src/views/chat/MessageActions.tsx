@@ -29,7 +29,7 @@ import { scrollBehavior } from "../../ui/stream/motion";
 import { useChatActions, type ChatActions } from "./chat-actions";
 import { pickParts } from "./picking-parts";
 import { LatestReplyId, useIsLatestMessage } from "./latest-message-time";
-import { useReplyTranslation, type ReplyTranslationSource } from "../../lib/reply-translation";
+import { offersTranslation, useReplyTranslation, type ReplyTranslationSource } from "../../lib/reply-translation";
 import { loadTranslationView, ReplyTranslationButton } from "./ReplyTranslationButton";
 import { MarkdownOverride } from "../../ui/Markdown";
 import { lazyDialog, lazyOverlay } from "../LazyOverlay";
@@ -148,6 +148,7 @@ export function MessageActions({
   usageMs,
   ttftMs,
   translationSource,
+  textLang,
   loadFull,
   starSource,
   disabled,
@@ -182,6 +183,9 @@ export function MessageActions({
   ttftMs?: number;
   /** A hub-paged reply must load all its words before translation, without changing its in-flight identity. */
   translationSource?: ReplyTranslationSource;
+  /** The reply's language as the hub tells it (Item.text_lang): one already in the interface language gets Translate in
+   *  its menus rather than a button under it (#21695). */
+  textLang?: string;
   /** Loads complete text for hub-paged items before copy, quote, context, or selection. */
   loadFull?: () => Promise<string>;
   /** The persisted source item, separate from the Forward / Rewind identifiers. */
@@ -194,6 +198,9 @@ export function MessageActions({
   const [selecting, setSelecting] = useState(false);
   const translation = useReplyTranslation(text, translationSource);
   const canTranslate = bar && !isUser && Boolean(text.trim());
+  // A reply already in the interface language has no Translate button, only Translate in its menus; the button comes
+  // back while a translation runs or shows, to stop it or go back to the original (#21695).
+  const translateButton = canTranslate && (offersTranslation(textLang) || translation.shown || translation.pending || translation.streaming);
   const completeText = loadFull ?? translationSource?.load;
   // Copy copies what is on screen: the translation while it shows (ReplyTranslationView's copiedText), else full text when paged.
   const shownText = (): string | Promise<string> => (canTranslate && translation.shown && translation.copy?.()) || (completeText ? completeText().catch(() => text) : text);
@@ -209,7 +216,14 @@ export function MessageActions({
   const copyTimer = useRef<number | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const interactive = !disabled;
-  const { actions, inPlaceEdit } = messageActions(chat, text, Boolean(isUser), ts, task, pick, editText, { messageId, userMessage, images, imageOnly }, shownText, completeText);
+  const { actions: plain, inPlaceEdit } = messageActions(chat, text, Boolean(isUser), ts, task, pick, editText, { messageId, userMessage, images, imageOnly }, shownText, completeText);
+  const actions = canTranslate && !translateButton ? [plain[0], {
+    key: "translate", label: t("chat-messageactions.translate"), icon: "translate",
+    onSelect: () => {
+      if (!translation.entry) void loadTranslationView();
+      translation.toggle();
+    },
+  } satisfies Action, ...plain.slice(1)] : plain;
   // the chat picks messages to forward (#3838): the checkbox over this one, when it is one to forward
   const picker = interactive && chat?.forward ? chat.pick : undefined;
   const picking = Boolean(picker);
@@ -345,7 +359,7 @@ export function MessageActions({
       {interactive && canTranslate && translation.notice && <p role="status" className="mt-1 text-xs text-ink-3">{translation.notice}</p>}
       {!interactive || picking ? null : bar ? (
         <Suspense fallback={<div data-reply-bar="loading" className="mt-1.5 hidden h-6 [@media(hover:hover)]:block" />}>
-          <ReplyBar text={text} copy={shownText} ts={ts} pinned={pinned} itemId={itemId} more={actions} star={starAvailable ? starSource : undefined} loadStar={translationSource?.load} usage={usage} usageMs={usageMs} ttftMs={ttftMs} persona={chat?.assistant} translation={canTranslate ? translation : undefined} />
+          <ReplyBar text={text} copy={shownText} ts={ts} pinned={pinned} itemId={itemId} more={actions} star={starAvailable ? starSource : undefined} loadStar={translationSource?.load} usage={usage} usageMs={usageMs} ttftMs={ttftMs} persona={chat?.assistant} translation={translateButton ? translation : undefined} />
         </Suspense>
       ) : (side || corner) && (
       <div
@@ -417,7 +431,7 @@ export function MessageActions({
           <button type="button" aria-label={t("chat-messageactions.copy_reply")} title={t("chat-messageactions.copy")} onClick={() => { const v = shownText(); if (typeof v === "string") void copyText(v); else void v.then((r) => copyText(r)); }} className="touch-hit flex size-6 items-center justify-center rounded-[6px] text-ink-3">
             <Icon name="copy" size={14} />
           </button>
-          {canTranslate && <ReplyTranslationButton translation={translation} touch />}
+          {translateButton && <ReplyTranslationButton translation={translation} touch />}
           <button
             type="button"
             aria-label={t("chat-messageactions.more")}

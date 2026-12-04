@@ -18,6 +18,7 @@ type externalInboxStore interface {
 	ConfiguredExternalRefs(context.Context, []assistantwire.ExternalRef) ([]assistantwire.ExternalRef, error)
 	ExternalInboxCaptureRefs(context.Context, []assistantwire.ExternalRef) (scoped, watched []assistantwire.ExternalRef, err error)
 	ClaimExternalWatchHit(context.Context, assistantwire.ExternalWatchID, string, time.Time) (assistantwire.ExternalWatch, bool, error)
+	ReleaseExternalWatchHit(context.Context, assistantwire.ExternalWatchID, string, time.Time) error
 	SaveExternalInboxItems(context.Context, []db.InboxRow, []assistantwire.ExternalInboxEvent, time.Time) error
 	ClaimLegacyExternalInbox(context.Context, []assistantwire.ExternalInboxEvent, string, time.Time) (bool, error)
 	ExternalRoutingConfiguration(context.Context, []assistantwire.ExternalRef) (assistantwire.ExternalRoutingConfiguration, error)
@@ -48,6 +49,7 @@ func (b *inboxBook) captureExternalInbox(it *InboxItem, sourceEvent []string) {
 	event := assistantwire.ExternalInboxEvent{
 		Path: it.ExternalPath, InboxID: assistantwire.ExternalInboxItemID(it.ID), Cursor: it.Last,
 		Title: cleanExternalText(it.Title, 120), Summary: cleanExternalText(it.Preview, 600),
+		Payload: inboxEventBody(it),
 		Senders: []string{cleanExternalText(it.Sender, 256)},
 	}
 	if it.Connector != nil {

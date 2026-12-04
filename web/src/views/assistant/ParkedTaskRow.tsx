@@ -146,8 +146,10 @@ function ParkedTaskGroupRow({ item, subtasks }: { item: RunningTask; subtasks: r
         onToggleSubtasks={() => setOpen((was) => !was)}
       />
       {open && (
-        <div id={subtasksId} data-parked-subtasks={item.todo.id} className="divide-y divide-line/60 border-t border-line/60 bg-field/40 pl-6">
-          {subtasks.map((child) => <ParkedTaskRow key={child.key} todo={child.todo} countsOpen={child.countsOpen} />)}
+        <div id={subtasksId} data-parked-subtasks={item.todo.id} className="border-t border-line/60 bg-field/35 pl-5">
+          <div className="divide-y divide-line/60 border-l-2 border-line/80">
+            {subtasks.map((child) => <ParkedTaskRow key={child.key} todo={child.todo} countsOpen={child.countsOpen} />)}
+          </div>
         </div>
       )}
     </div>
@@ -174,12 +176,14 @@ export function ParkedTaskRow({
   const isPR = todo.wait?.kind === "pr_merge" || prs.length > 0;
   return (
     <div data-parked-task-row={todo.id} data-counts-open={countsOpen ? "true" : "false"}
-      data-pr-waiting-row={isPR ? todo.id : undefined} className="flex items-start gap-2 px-3 py-2.5">
-      <span data-task-mark="waiting" className="mt-0.5 shrink-0 text-ink-3"><Icon name={isPR ? "pullRequest" : "clock"} /></span>
-      <div className="min-w-0 flex-1">
+      data-pr-waiting-row={isPR ? todo.id : undefined} className="flex items-start gap-3 px-3 py-2.5 transition-colors hover:bg-hover">
+      <span data-task-mark="waiting" className="flex h-5 w-4 shrink-0 items-center justify-center text-ink-3"><Icon name={isPR ? "pullRequest" : "clock"} /></span>
+      <div className="min-w-0 flex-1 space-y-0.5">
         <div className="flex min-w-0 items-center gap-2">
           <button type="button" data-pr-task-link={isPR ? todo.id : undefined} onClick={() => openTask(todo.id)}
-            className="block min-w-11 max-w-full truncate text-left text-sm font-medium hover:underline pointer-coarse:min-h-11">{todo.title}</button>
+            className="touch-hit block min-w-0 max-w-full text-left text-sm font-semibold text-ink hover:underline">
+            <span className="block truncate">{todo.title}</span>
+          </button>
           {subtaskCount > 0 && onToggleSubtasks && (
             <button
               type="button"
@@ -187,10 +191,10 @@ export function ParkedTaskRow({
               aria-expanded={subtasksExpanded}
               aria-controls={subtasksId}
               onClick={onToggleSubtasks}
-              className="touch-hit ml-auto inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-chip bg-field px-2 py-0.5 text-xs text-ink-2 hover:bg-hover hover:text-ink pointer-coarse:min-h-11"
+              className="touch-hit ml-auto inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-line/70 bg-field/80 px-2 py-0.5 text-xs font-medium leading-4 text-ink-2 transition-colors hover:bg-hover hover:text-ink"
             >
               <span>{t("task-wait.parked_subtasks", { count: subtaskCount })}</span>
-              <Icon name="chevron" size={12} className={cx("transition-transform", subtasksExpanded && "rotate-180")} />
+              <Icon name="chevron" size={11} className={cx("transition-transform", subtasksExpanded && "rotate-180")} />
             </button>
           )}
         </div>

@@ -684,7 +684,7 @@ func runtimeSummary(s proto.Session) runtimeRowSummary {
 		ReadOnlyReason: rowText(s.ReadOnlyReason, 180), Origin: s.Origin, OriginRef: s.OriginRef, OpenedBy: s.OpenedBy,
 		TurnError: rowText(s.TurnError, 180), TurnErrorKind: s.TurnErrorKind, TurnErrorCode: s.TurnErrorCode,
 		TurnErrorResetsAt: s.TurnErrorResetsAt, TurnErrorResumes: s.TurnErrorResumes,
-		PendingInteractions: s.PendingInteractions, Rev: s.Rev, Quiet: s.Quiet,
+		PendingInteractions: s.PendingInteractions, UnseenResult: s.UnseenResult, Rev: s.Rev, Quiet: s.Quiet,
 		Model: s.Model, RequestedModel: s.RequestedModel, Effort: s.Effort, PendingEffort: s.PendingEffort, EffortChangeFailed: s.EffortChangeFailed,
 		ContextTokens: s.ContextTokens, ContextWindow: s.ContextWindow,
 		ContextRestartRecommended: s.ContextRestartRecommended,
@@ -771,7 +771,7 @@ func runtimeSummary(s proto.Session) runtimeRowSummary {
 	}
 	row.Waiting = s.Loop != nil || row.BackgroundCount > 0 || row.RunningSubagents > 0 || row.RunningWorkflows > 0 ||
 		(s.Work != nil && s.Work.Phase == "blocked" && s.Work.On != "user" &&
-			(s.Work.WakeAt != nil || (s.Work.On == "external" && s.Work.Wait == "" && s.Work.Agent == nil)))
+			(!s.Work.WakeAt.IsZero() || (s.Work.On == "external" && s.Work.Wait == "" && s.Work.Agent == nil)))
 	return row
 }
 

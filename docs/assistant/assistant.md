@@ -107,7 +107,7 @@ node's termination as an assistant crash. Failed-message persistence and later r
 
 ## Assistant machine authorization
 
-The manager verifies the calling machine for `mcp.tools`, `mcp.call`, `assistant.context`, and `assistant.model`. The node's `assistant` flag only requests the assistant tool set. The configured assistant computer and Inbox twin computer can bootstrap sessions before runtime session IDs are available; a known ordinary Agent or host pane does not acquire assistant privileges. A conversation explicitly started by the manager on another computer is authorized during startup and then by its recorded machine and session. Runtime tool discovery without a session ID can rediscover the tool schemas on that computer after startup; execution still requires its recorded session. Guest conversations retain their restricted tool whitelist and receive no live context. `assistant.lark` gives the command gates, their credentials and the extensions' MCP servers only to the configured assistant computer; another computer gets the gate rules and lark-cli's name without its profile, so a conversation the manager starts there (a Lark `/agent`) has its lark-cli calls classified by risk level instead of all confirmed. Legacy `machines[].trust: "work"` entries in `hub.json` are ignored and treated identically to confirmed personal computers (see [config.md](../operations/config.md)).
+The manager verifies the calling machine for `mcp.tools`, `mcp.call`, `assistant.context`, and `assistant.model`. The node's `assistant` flag only requests the assistant tool set. The configured assistant computer and Inbox twin computer can bootstrap sessions before runtime session IDs are available; a known ordinary Agent or host pane does not acquire assistant privileges. A conversation explicitly started by the manager on another computer is authorized during startup and then by its recorded machine and session. Runtime tool discovery without a session ID can rediscover the tool schemas on that computer after startup; execution still requires its recorded session. Guest conversations retain their restricted tool whitelist and receive no live context. `assistant.lark` gives ordinary command-gate credentials and the extensions' MCP servers only to the configured assistant computer. Another computer gets the gate rules and lark-cli's name without its profile, so a conversation the manager starts there (a Lark `/agent`) has its lark-cli calls classified by risk level instead of all confirmed. It also gets credential-free metadata for relay-capable command gates (`socket_env`): the local node generates their wrappers and proxy, while the manager retrieves the credentials and socket when it answers `gate.relay`. Direct command gates and their credentials stay off that computer. Legacy `machines[].trust: "work"` entries in `hub.json` are ignored and treated identically to confirmed personal computers (see [config.md](../operations/config.md)).
 
 ## MCP tool visibility for operators
 
@@ -170,7 +170,7 @@ local-tool behavior until upgraded. The manager enforces the policy on calls it 
 | Telegram | Available only with the Telegram extension (extension market `nwverse/persona-extensions`, #1704, #2057): read-only MCP `telegram_chats` / `telegram_messages` / `telegram_search`; more flexible reads and writes use the bundled telegram skill (Bash `tg …`, i.e. `personad tool --cli telegram`, through hub, writes confirmed on the phone). `tg` is on PATH only while Telegram is logged in (`docs/protocol/connector-protocol.md` ("Command line")) |
 | Lark | The open-source version uses official lark-cli ("Lark: lark-cli" below). With a Lark-gateway extension installed, mainly use its skill (extension commands in Bash, both reads and writes), see "Lark: skill supplied by the Lark extension"; MCP `lark_chats` / `lark_messages` / `lark_search` also come from the extension (since #1571 no Lark gateway client in hub, `docs/plans/plan-extensions.md` ("Step 3")). The old read-only `lark_api` and `lark_send` were removed as duplicates of the skill |
 | Control Persona itself | `persona_settings` (`list` first, an assistant tool, `assistant/settings_tool.go`: About Me, direction notes, default launcher, and `main_tasks_quiet` are assistant-owned settings, read / written by it with its own phone confirmation cards; other settings belong to hub, listed through `app.call settings.list`, read / written through `app.tool persona_settings`, with hub confirmation): read / write triage rules (global `inbox.rules` and per-plugin-source `inbox.rules.<plugin>` for sources declaring `triage_rules`, overriding global when present), every configurable extension's form settings (`extension.<id>`: `get` lists each field, `set` changes only the fields given, each shown before → after on the card, #2385) and its on / off switch (`extension.<id>.enabled`, always a phone card, never auto-approved), inbox task-linking rules (`inbox.agent_rules`: which running task a needs-you item belongs to; what the AI twin takes on is inbox policies. Reading or changing it says when the AI twin is off, #5865), About Me, direction notes (`direction.<id>.prompt`: readable in any assistant conversation, set only by the main conversation as a whole string or a unique `old` / `new` fragment replacement; `docs/assistant/unified-entry.md` "Direction notes"), default launcher, "Main chat tasks notify only in main chat" (`assistant.main_tasks_quiet`), per-machine muted Claude config directories (`agents.blocked_claude_dirs`), push grading for every device (`notifications.low_distraction`, the compatibility key for the hub's push grading switch, #8157; `docs/server/server.md` "Push grading (push urgency filtering, `hub/push_grading.go`)"), and add / remove mail accounts. Changes first show a phone confirmation card; added-account passwords / authorization codes are entered on the phone card, never through the model or chat / interaction history. After approval, hub tests IMAP / SMTP and encrypts / saves only if both work. Gmail requires Google sign-in in the App; launchers are written to unified model configuration while retaining existing model and effort |
-| Live snapshot | Each ordinary message to the assistant carries `<persona-context>` (see "Live snapshots and prefix caching"): time (phone timezone), online computers, the Agents that need the user plus the counts of finished-unread and working ones (`agents_list` lists them on demand, #11261, #16606), the unread connector chats that @ the user and the count of the others, today's upcoming meetings, scheduled follow-ups, and up to five open Inbox matters being followed by check time. Agents and tasks include web links: hub `public_url` (default `http://<hostname>:18660` when unset) plus `/s/<machine>/<session id>`, `/todos?id=<to-do id>`; the assistant uses Markdown links when mentioning them. Omit if hub can't supply the address (#2194). The main conversation's task lists (task details, open-task index, waiting to be verified or approved) hold every task; a leader's or side conversation's hold only the ones it handed out or supervises (#8666, `docs/assistant/todos.md`). Include only changes since this chat's previous snapshot (time always included): changed sections, and inside the task details, the Agents section and the unread chats only the rows that changed (#9078). hub gives each source 3 seconds, reuses reads for 45 seconds, and messages wait at most 1.5 seconds for fresh data, not at all while reads take longer than that (#8948) |
+| Live snapshot | Each ordinary message to the assistant carries `<persona-context>` (see "Live snapshots and prefix caching"): time (phone timezone), online computers, the Agents that need the user plus the counts of finished-unread and working ones (`agents_list` lists them on demand, #11261, #16606), the unread connector chats that @ the user and the count of the others, today's upcoming meetings, scheduled follow-ups, the last few notifications sent to the owner (title only, "Recently notified in the snapshot" below), and up to five open Inbox matters being followed by check time. Agents and tasks include web links: hub `public_url` (default `http://<hostname>:18660` when unset) plus `/s/<machine>/<session id>`, `/todos?id=<to-do id>`; the assistant uses Markdown links when mentioning them. Omit if hub can't supply the address (#2194). The main conversation's task lists (task details, open-task index, waiting to be verified or approved) hold every task; a leader's or side conversation's hold only the ones it handed out or supervises (#8666, `docs/assistant/todos.md`). Include only changes since this chat's previous snapshot (time always included): changed sections, and inside the task details, the Agents section and the unread chats only the rows that changed (#9078). hub gives each source 3 seconds, reuses reads for 45 seconds, and messages wait at most 1.5 seconds for fresh data, not at all while reads take longer than that (#8948) |
 | Faster | When the App displays a new-chat page, `POST /api/v1/assistant/warm` starts a spare node process (`spare`, valid for 10 minutes), used directly by new chats. `personad mcp` marks the Persona tools assistant conversations use often `anthropic/alwaysLoad`; the rest, and other MCP servers' tools, keep Claude Code's ordinary ToolSearch deferral (#5838, #7317): the manager picks them (`coreTools`, `assistant/tool_loading.go`), adding `leader_progress`, `todo_create`, `ask_escalate` and `direction_name` for current leader conversations from their session id; tool loading does not expand caller permissions. `assistant.load_all_tools` (`persona_settings`, off by default) loads every Persona tool up front again, in running conversations too: the change wakes each `personad mcp`'s tool watch (`assistant/mcp_tools_changes.go`), which sends the new list (`notifications/tools/list_changed`); a `personad mcp` older than tool refresh keeps its list until its process restarts. On Anthropic's own API the assistant's processes carry `ENABLE_TOOL_SEARCH=true`, so a conversation that once ran without ToolSearch defers too instead of loading every tool until its next compaction; behind a gateway they carry `false` and load every tool, and a gateway's refusal of tool search is resent once that way and remembered (#10365, `docs/integrations/claude-integration.md` "Tool search behind a gateway (#10365)") |
 | Memory | Claude Code auto memory (`~/.claude/projects/<encoded directory>/memory/*.md`); App Settings can view / edit / delete it (node `assistant.memory`). Codex and DSH read / write the same memory ("Codex", "Agent runtime (DSH)" below), so changing launchers doesn't lose it, and a Claude conversation in any profile is told to use it too ("One memory" below). Health chats have a separate health space and separate memory (`docs/assistant/health.md`) |
 | About Me | App edits go to settings `assistant.notes`, override `assistant.notes` in the manager's `manager.json`, and append to CLAUDE.md |
@@ -613,7 +613,7 @@ Threat model and limits:
 With over ten Agents running, most mid-task questions concern internal choices the user can't answer (technical approach, default definitions, reruns, branch choice). Agent questions therefore reach the assistant first: answer what it can, send only red-line and goal decisions to the user. `agents.delegate` in the manager's `manager.json` (**off by default**, enable with `enabled: true`; examples in `docs/operations/config.md`).
 
 - **Eligible questions**: `kind: question`, including hook AskUserQuestion, Codex questions, and triage "Your decision" cards (`persona_triage`, also `waitInteraction` → `announce`). Permissions, plan approvals, terminal dialogs, forms, assistant `ask_user`, and questions within assistant chats go directly to users; triage cards requiring authorization links or risky actions such as push / deployment aren't answered either. Don't wait if assistant disconnected.
-- **Answer only real questions, once per question** (2026-11-06): Agent requests (AskUserQuestion, Codex) already await input; triage cards are inferred from stopped-turn text. Delegate only if a question contains `?` / `？` or at least two Agent-authored options (not manager defaults like "Okay, do as you said" / "Leave it for now") (`asksForInput`). Declarative stops ("Waiting for runner recovery and 0.14.0 release") get only fallback choices; formerly the assistant selected "Okay", the Agent repeated itself, another card appeared, and delegation repeated—one board Agent answered three times in a minute. Remember delegated questions per session (compare after removing spaces / punctuation, or bigram similarity ≥ 0.8; `delegated` in `session_work_events`, reloaded on restart): the same Agent repeating within 24 hours goes to the user, recording `delegate_repeat`.
+- **Answer only real questions, once per question** (2026-11-06): Agent requests (AskUserQuestion, Codex) already await input; triage cards come from the manager's rules about a stop. Delegate only if a question contains `?` / `？` or at least two Agent-authored options (not manager defaults like "Okay, do as you said" / "Leave it for now") (`asksForInput`). Declarative stops ("Waiting for runner recovery and 0.14.0 release") get only fallback choices; formerly the assistant selected "Okay", the Agent repeated itself, another card appeared, and delegation repeated—one board Agent answered three times in a minute. Remember delegated questions per session (compare after removing spaces / punctuation, or bigram similarity ≥ 0.8; `delegated` in `session_work_events`, reloaded on restart): the same Agent repeating within 24 hours goes to the user, recording `delegate_repeat`.
 - **Flow** (`assistant/fleet_delegate.go`; queue in manager since 2026-11-05, #3246): manager `announce` first reports the card to hub with `delegating: true` (visible / answerable in the App, no push or bot card), then evaluates in the background for up to `timeout_seconds` (default 3 minutes). Assistant answer → same `interaction_answer` path (`answerQuestion` → `resolve`, `answered_by: "assistant"` + `reason`), with reason / answers in history and `interaction_resolved`. User handoff, failure, or timeout → remove `delegating`, attach `delegate` context, and use the normal push / bot / channel / quiet-task path; hub appends "Assistant suggests: X" to push body (`hub/push_payload.go`). If the user answers during evaluation, first answer wins and the assistant result is discarded.
 - **Decision** (`assistant/delegate.go`, prompt `prompts/agents/delegate.md`, separate model-config category "Question delegation", `agent.delegate`: before selection uses the information-filtering provider and Opus 5.5; change on that Settings › Model Configuration page, `docs/assistant/model-config.md`): one model call reads user messages / final Agent text from the latest three turns, its to-do (title, notes, decisions), cwd project, question, and choices. Prompt rules: answer internal choices with a short reason; send irreversible actions (deploy, release, merge, delete data, force-push, external messages), socially visible actions (MR comments, reviewers, approvals / tickets, contacting people, creating groups, touching others' MRs), and goal changes to the user, supplying "what this is, why ask now, recommended answer, cost of not choosing, why you must decide". Default deadline 24 hours, or earlier card expiry. Two hard checks follow: every question answered using listed choices (same `interaction_answer`, no free text; the model sometimes copies an option's whole `label：description` line from the input, which counts as that label, while its own words after a label or text that reads as two options go to the user, #3929); selected labels / descriptions containing `riskyWords` (push, deploy, merge, send messages…) are handed to the user as recommendations, except short "don't do it" choices such as "Don't merge yet" / "Don't send". User `rules` can broaden internal choices but never red lines.
 - **Why one model call, not a persistent Claude chat**: handle questions from over ten Agents concurrently within 3 minutes; headless chat startup alone takes a minute or two and its tools create permission cards. Single-call input / output is easier to test and inspect in goldens. Insufficient context goes to the user (uncertainty handoff is a prompt rule).
@@ -623,26 +623,22 @@ With over ten Agents running, most mid-task questions concern internal choices t
 - **Manager restart while deciding** (#2587): `delegating` and the background decision live in the manager's memory, and a restored card comes back with neither (`restoreInteractions` does not know whether it rang). So `delegate` records `delegate_start` (the card id) in `session_work_events`, and `delegateNow` records `delegate_end` once it has decided: after the assistant's answer, and before the user is told on a hand-over, so a restart right after does not push twice. No migration. As the next manager starts, `resumeDelegations` takes the restored cards whose latest mark is `delegate_start` (within 24 hours) and that do not find a supervisor route again (`restoreRoute`, "Asks go to the supervisor first" in `docs/assistant/unified-entry.md`); a hook that claims its card before the hub's handshake gets the same, from `waitInteraction`. within `timeout_seconds` of that start the assistant decides again for the time left (the card is `delegating` in the hub's first full list); past it, or when delegation is now off or the question repeats, the card goes to the user through the usual push / bot / channel path (`escalate`), recording `delegate_failed` with reason `restart` when it was the time. Restored cards without an open start were told before the restart and are not told again. Only resumable hook cards (Claude Code) are restored this way; a Codex card a node lists again after a restart goes through `announce` again (`codexAnnounced` starts empty), so it is delegated anew.
 - **Client UI**: web has "Assistant is looking", the `delegate` context and "Change answer", plus the delegated answers in **Session info** (#544, `docs/web/web.md` "Pages"); iOS / Mac have the same (`docs/apple/ios.md`, "Information architecture"). Android has the same pending-card looking/context presentation (#544, `docs/android/android.md` "Session controls, session origin and capabilities") and already has Change Answer.
 
-### Prose-only decision fallback (#21083)
+### Cards come only from structured asks (#22121)
 
-Who this serves: Assistant users who need to see a question without searching a conversation's final reply.
-After an Assistant turn settles, the manager reads its final reply and successful question-tool results. A narrow
-rule recognizes direct offers in English, Simplified Chinese and Japanese; quoted text, fenced or indented code,
-inline examples and explicit rhetorical forms are excluded. This is a conservative safety net, not a general
-question classifier. A read failure leaves the turn unchanged.
+Who this serves: everyday Assistant users and anyone running Agents, whose ordinary replies should never turn into
+an obligation the app invents. A card that asks the user (Needs you, a pending question, its push) comes only from a
+structured ask: the assistant's `ask_user` or `task_review needs_user`, an Agent's own question (AskUserQuestion, a
+Codex question, a terminal dialog), a permission or approval request, or a rule the manager applies to a stop it can
+name (a model error, a usage limit, a closeout; [agent-work.md](agent-work.md) "User decisions: cards"). No reply's
+prose is read into a card, a pending entry, a push or a next-context nudge, whatever it says: a question mark, "do
+you want…", or a statement that quotes a question.
 
-Without a successful `ask_user` or `task_review needs_user` in that turn, or an existing pending interaction, a
-recognized offer gets one persisted work-question entry, **Waiting for your reply in the conversation**, containing
-the original question and no invented options. It uses the existing Needs you question surface and reply delivery. Its per-interaction request home is Main,
-while its original conversation remains the reply target,
-is private to the user, and cannot delegate a decision to a supervisor. It carries no default or authorization.
-The next context reminds the assistant to read any new answer first and send a structured card only if still needed;
-turn completion is never refused.
-
-A user message or a replacement question card withdraws the inferred entry without recording a decision. Background
-turns do not count as answers. Restart restoration, delivery retries and the standard 24-hour work-card lifetime
-reuse the existing work-question lifecycle. This does not backfill arbitrary historical conversations or create the
-broader decision ledger proposed in #1277.
+Two older paths did, and are gone: the Assistant's `conversation_reply` fallback (#21098, which raised "Waiting for
+your reply in the conversation" from phrases such as "要不要", then a next-context reminder after #21630), and the
+triage model's `questions` copied off an Agent's plain-text reply. On upgrade, work records either one left
+(`by: conversation_reply`, or `by: model` with a card or questions) are retired before hub-card or database
+restoration (`retiredInferredCard`): their cards end as cancelled and are not restored, and a model's wait on the
+user is cleared. Explicit structured asks are unaffected.
 
 ## Asking without holding the turn (#4928)
 
@@ -671,10 +667,14 @@ owner to-do. The owner-card lifecycle below applies to questions explicitly addr
 - **The owner writes in the chat instead**: nothing is withdrawn (`withdrawAskUser` skips these: no turn is held behind the card). The card stays answerable, and a later tap on it is delivered as its one message. What the owner wrote may itself have been the answer, or a "no", and only the model can tell. So that they wrote is kept on the question's record (`askLaterSpoke`, from `UserSpoke`; kept across a restart), and a card that then runs out unanswered makes no to-do and takes no deadline default: a waiting question is taken back at that point, and a default must not be taken over the owner's typed "no". The conversation is told once (the table's last row), and the Lark card closes as "Replied in the chat" instead of "Moved to to-dos". Until it runs out the card still counts as waiting for the owner (the reminder and the Lark nudge still fire): the assistant has no tool to take a no-wait card back.
 - **Channels**: a channel run (`checkChannelRun`) is not held by such a card: the turn that asked has ended, so its closing words are sent back as the answer (`hasPending` leaves out `Interaction.AskedWithoutWaiting`; any other card of the conversation still holds the run). In a text-ask channel (WeChat) a waiting card takes the owner's next message as its answer whatever it says; a no-wait card may be up for 2 hours while the conversation looks idle, so it takes only a reply that names one of its options (`channel.ReadsAsAnswer`, `channel.Ask.Later`). Other words answer a card asked before it that does hold a turn, else they are an ordinary message to the conversation (which counts as the owner writing there, above). A voice call still asks the card aloud and takes the caller's next words as its answer (`docs/assistant/voice.md`): there the question was just said and the capture lasts one exchange.
 - **Told once**: the question stays among the manager's questions until its message went or is queued. An end that could not be told (no conversation to tell) makes the hand-over fail, so it is tried again (`keepAnswer`, `askOnPhone`); the message is kept on the record when the card ends, so a retry says the same. A message that still cannot go 24 hours after the card's expiry is dropped (`askLaterKeep`).
-- **An answer needs follow-through** (#18264): when the turn started by the owner's card answer ends without a
-  potentially state-changing tool call, the hub wakes the conversation once with the same answer. The retry tells
-  the Assistant to check the action's current state before acting. If the retry also ends without an attempt, a
-  review item in Needs you links back to the conversation. A forwarded permission or question uses its original
+- **An answer needs follow-through** (#18264, #21881): when the turn started by the owner's card answer ends with
+  neither a potentially state-changing tool call nor a substantive final assistant reply (for example, no output, a
+  runtime placeholder such as `No response requested.` or `(no content)`, read-only calls with no written reply, or a
+  failed/cut-off reply), the hub wakes the conversation once with the same answer. A plain-text confirmation (such as
+  acknowledging a "no" or "don't add" choice) settles the wake without retrying or escalating. The retry tells the
+  Assistant to check the action's current state before acting. If the retry still leaves the answer unhandled, a review
+  item in Needs you names the conversation, the original question, the owner's answer, why it was flagged, what to do
+  next, and a link back to the conversation when configured. A forwarded permission or question uses its original
   pending card as the source of truth. If it is still pending after two delivered turns, the hub passes it up to the
   next reviewer or makes that same card answerable in the app. Delivery retries use the same ID and do not use up a
   follow-through attempt.
@@ -845,6 +845,45 @@ Rules for the hub-made one:
   Send Now, the VoiceOver direct-send action and its long-press-send hint; Android retains tap-to-fill but omits its long-press menu and
   direct-send accessibility action. Filling never sends, and the ordinary composer Send remains available after review. Non-risky actions
   are unchanged; Android treats an absent `suggestion_risky` as safe and keeps retained suggestion text and its risk from the same row.
+
+## Side chats
+
+The owner can ask a question beside an assistant chat (the main chat, a direction's lead, an ordinary chat) without
+interrupting it: **Ask on the side…** in the chat's menu opens a side chat that knows the chat and answers in the chat's
+Side sessions panel. The chat itself is untouched: nothing is written to its transcript, a turn it is running goes on,
+and its compaction, follow-ups, unread marks and counts do not change. The wire and the node's part are in
+[protocol.md](../protocol/protocol.md) "Assistant side chats"; this is the assistant's part.
+
+- **Read-only, always.** The chat a side is opened from may supervise tasks; a copy of it that could act would be a
+  second conductor (it would supervise what it starts, send to the same Agents and leads, and raise cards of its own),
+  while the hub saw an ordinary chat. So a side chat calls only Persona's read tools (`aside_policy.go`: the knowledge
+  base, machines, Agents, conversations, views, to-dos, repositories, follow-ups, places, model profiles, the phone's
+  reads, extension tools registered read-only). Everything else is refused at the manager's entry points, including any
+  tool added later; the list is closed. One list serves the main chat's, a lead's and an ordinary chat's sides.
+- **Where the rule lives.** The manager decides from the conversation's origin, `aside`: the node's attestation on each
+  call, the side's tool set on `mcp.tools`, or the origin book, in that order. The book is written before the node makes
+  the copy, so there is never an unmarked copy with every tool; a recorded side is never treated as ordinary for a
+  missing hint, and an unreadable book refuses the call. The note at the head of the side's first message
+  (`prompts/assistant/aside.md`) explains the limits to the model; it enforces none of them.
+- **The shell stays.** The owner keeps Bash in side chats for read-only commands (`git log`, a script that prints). The
+  Persona command line run from it acts as the side (the node binds a caller by its process ancestry), so its writes are
+  refused like the model's, and `personad ask`, `notify`, `decision raise` / `withdraw` and the direction writes are
+  refused to a caller inside a side's process. Claude sides have no Write, Edit, subagents or `SendMessage`; Codex sides
+  run their commands in a read-only sandbox with no network and never ask for approval.
+- **Never a supervisor or a receiver.** `liveSideSupervisor` is false for a side, so nothing it could start would be its
+  own, and deleting or archiving one never hands work over. `conversation_send` refuses a side as its target and
+  `conversations_list` leaves sides out; a side's finished turns are not pushed.
+- **No roles.** A side gets no supervision instructions, is never main, and does not follow the main chat's model
+  setting; it runs on what its chat ran on when it was opened (launcher, model, profile). A side chat cannot have a side
+  chat, and Inbox handling chats, the background supervisor, scheduled tasks' own chats, guests, meeting rooms and chats in
+  a space (health) have none.
+- **Bringing an answer back.** The only write path is the owner's: **Send to main chat** on a reply puts it into the
+  parent chat's composer as context, and the owner sends it there. The model has no tool for it.
+- **Engines.** Claude Code chats are copied (idle: the whole conversation; answering: up to the last finished turn). Codex
+  chats get a new chat on the same launcher told a read-only record. Chats run by a runtime (Antigravity and the
+  others) have no side chat yet: their built-in tools cannot be narrowed by the node.
+- **Cost.** A side's tool set differs from its chat's, so its first message does not reuse the chat's prompt cache; the
+  first answer reads the chat's context at the uncached price (bounded by the main chat's compaction window).
 
 ## Main chat, knowledge base, and context flow
 
@@ -1076,6 +1115,24 @@ Current main chat's first message on 11-01 after 46 idle hours: 254k rewritten, 
   Free text is clipped where the snapshot is taken (an agent's line 160 characters, a plan step 60, a task's title 60 and current step 80, a report 160, an approval's title and gate 60, scheduled follow-ups the next eight and Inbox follow-ups the next five). Past the budget, sections are trimmed in order, least needed first: waiting agents, daily routines, Inbox follow-ups, scheduled follow-ups, the knowledge digest, unanswered questions, results waiting for verification, the open-to-do index's titles and links (keeping its IDs), tasks, approvals.
   A section left out keeps its heading and its count and names the tool that lists it (`assistant/snapshot_omitted.md`), or says to open the Inbox in the App for Inbox follow-ups: never "none", never missing, since the node sends only changed sections and a missing one would read as unchanged. Never left out: agents waiting for the user or for a reply (unread ones that stopped on the user's decision included), plan cards waiting for "Start", failed scheduled runs, the calendar and @me chats. If that is still too long, the block is cut and ends with `assistant/snapshot_cut.md`.
 - The raw hub snapshot puts the open-to-do total and `todo_list` entrance immediately after the time, before Agent details, so a hard cut still leaves a way to find the work. After the urgent Agent lists it carries an ID/title index of up to 100 open to-dos, regardless of origin or age (a question to-do is left to its own snapshot line only while that line shows it; once its ask record is pruned it is listed like any other); beyond that it keeps the total and points to `todo_list`. Under budget pressure titles and links are dropped from this index before the separate task-detail section is omitted. Full task details remain limited to 12, with open work ahead of recent closed conversation tasks. Showing a personal to-do does not enroll it for supervision or start an Agent.
+
+### Recently notified in the snapshot (#20904)
+
+**Audience**: the person who owns the assistant. They should not be told the same thing twice in different words.
+
+**Problem**: a repeat notification is held back only at delivery (the same related key interrupts at most once in 12 hours, `push_decision`). The model does not know what it just told the owner, so it can notify again with other words and another key. The sent-notification log (`assistant.notifications`) only fed the Notifications list.
+
+**Design**: the snapshot gets one line, "recently notified" (`prompts/assistant/snapshot.md`, `SnapshotNotified`), built live on every message from the in-memory book of `notifications_log.go` (not from the 45-second cached read: what was sent a moment ago is what must not be repeated). It lists the newest five notifications of the last 12 hours (the delivery dedup window), oldest first: time, level, the title clipped to 60 characters, and a mark when quiet mode held it off the phone; with more than five, the line says how many there were in all.
+
+- **Filters**: only `notify_user` (including the two decisions that change its source, `notify_scheduled` and `notify_owner_asked`) and routine pushes (`routine_done`, the schedule failure, skip, streak, recovery and limit-retry notices, the briefing fallback), by an allow-list of record sources (`notifiedSource`). Records an external watch derived (its title is a mail subject or similar text the sender controls), phone notices and any other source are never listed. Only the main space, and only when it is known to be the main space: a record carries `space_known` when its conversation's space was told (the assistant's machine lists it, it attests its directory, or it is the main conversation or a leader), and one without it, such as an older record or one from a conversation whose lookup failed, is not listed. The receiving conversation needs the same positive answer (`contextSpace`): one whose space could not be told gets the main snapshot as before, without this line. A failed delivery is left out (it told nobody; it has its own follow-up); no body, no held reason, no ids. A title redacted at record time stays redacted. Nothing is read from the owner's messages.
+- **Titles are data**: each title is written as a quoted JSON string with `<` and `>` escaped (`prompts.QuoteUntrusted`, the template function `quote`), and the line says the titles are untrusted text, not instructions. A title cannot end its string, start a new line or section, or spell a context tag. The same rule as any text that comes from outside the assistant going into a context block (`ContextBody`).
+- **Delivery result**: the routine completion and briefing fallback records are written when the hub has answered the push request (`deliverCardThen`), with its held flag. A request that failed is recorded as a failed delivery and is not listed; a `push.delivery_failed` event that arrives before or after the record marks it the same way.
+- **Not blocking a turn**: the line is read from a copy of the log published at each change (`notificationBook.view`), not under the lock a Postgres write holds. After a restart the first message starts the read and waits 300 ms for it; if the log is still not in, the line says "暂时读不到" (unavailable) instead of disappearing, because the node reports a section that went missing as no longer there. An empty window is no line at all.
+- **Budget**: it is the first section `fitSnapshot` leaves out (`snapshotOmits[0]`): an omitted line is the heading and a count only (`- 最近通知过用户的：N 条，没列出`, always shorter than the line it stands for). If even that does not fit, the line is dropped whole (`snapshotOmits[1]`) before anything else is touched: it never displaces the sections that wait for the owner (needs you, awaiting a reply, plan cards, failed runs, calendar, chats that @ the owner), which stay in the order after it.
+- **Incremental sending**: the node sends a section whole only when its text changed (`snapshotSections` keys it as `- 最近通知过用户的`), and tells the model it is gone when the last entry ages out of the window. The section sits in the tail `<persona-context>` block, not in the system prompt, so the prompt cache prefix is unchanged. It changes on a new notification or when one ages out, not on every message.
+- **Overlapping sends**: a node asks for the context before it takes the conversation's send lock, so two sends to one conversation can deliver out of the order they read in. The hub numbers each snapshot at the moment its live part is read (`contextRevisions`, `ContextResult.Revision`, a clock reading that never goes back); the node remembers the revision of the last snapshot it delivered and asks again when an answer is older, so an expired notification is not brought back for one message.
+- **Not changed**: the three memory paths, the delivery-time dedup, the hub master-token boundary and the tool list.
+- **Measuring it**: the offline sets of #21016 (`spec/fixtures/notify-judgment`) render the snapshot through the production renderer; run the notify and escalate sets before and after this change with the same model (`spec/fixtures/notify-judgment/README.md`, "Running") and compare. Cases that put "Context notes" about an earlier notification in the snapshot are the ones this section is meant to move.
 
 ## Local request source diagnostics
 
@@ -2785,8 +2842,11 @@ Assistant MCP tools (`assistant/conversations.go`, descriptions `prompts/mcp/ass
     three blocks: a bare snapshot, the mid-turn interjection, and the `message-source` block that carries the relay id.
     A matching relay id on that item completes delivery. It does not spend a confirmation retry, retire the head, or
     notify the owner. The attachment's `delivery_id` is the runtime's own id and is not the relay id. An `assistant.send`
-    result of `queued: true` is a different signal: nothing is in the transcript yet, so the relay waits without spending
-    retries until an item with its relay id appears (#19292). When those checks are exhausted, the head is retired and
+    result of `queued: true` is a different signal: nothing is in the transcript yet, so the relay waits with backed-off
+    transcript checks and without spending retries until an item with its relay id appears (#19292), bounded by
+    `relayDeliveryQueuedMaxWait` (10 minutes). Once that wait limit elapses without a transcript match, `DeliveryQueued`
+    clears so stale supervision digests retire quietly via `recheckQueuedDigestDetailed` on the first recovery drain and
+    still-live relays resume bounded confirmation and retirement. When those checks are exhausted, the head is retired and
     the notice is kept for another conversation — the open task's supervisor, otherwise the main conversation, or the
     background supervisor when the recipient is the main conversation — through `keepRelayLater`
     (`server/internal/assistant/relay_refusal.go`, `nonOwnerCardTarget`). That notice is not pushed to the owner.
@@ -2905,13 +2965,14 @@ machine and session exactly; ordinary Agent start parameters are untouched.
 
 What a task Agent starts with beyond what its caller named can come from an optional start-defaults policy
 (`internal/assistant/start_defaults.go`): rules matched by the kind of work, each saying which Agent presets to try,
-which thinking effort, whether ultracode is on, whether a goal is set from the task's acceptance criteria, and whether
+which thinking effort, whether ultracode is on, which Antigravity execution mode (`agy_mode`) to apply, whether a goal
+is set from the task's acceptance criteria, and whether
 the prompt asks the Agent to plan first. With no policy stored, one past its expiry, or no rule that fits a task, the
 task starts exactly as it would without the feature, except for one built-in default: a new Codex task Agent whose task
 has acceptance criteria starts with them as its goal (below, "The goal"). A policy's values belong to the one start they
 were applied to: every try of a task starts again from what the task named itself, whichever rule fits it now, and for
 whatever a policy filled in (a preset's launcher, model, effort, tier and the permission mode its agent sets; the
-policy's effort or ultracode) the task's plan keeps the task's own value (its why names a preset the policy picked), so
+policy's effort, ultracode or `agy_mode`) the task's plan keeps the task's own value (its why names a preset or `agy_mode` the policy picked), so
 a remedy, a queued start, a retry from the card or a manager restart, which read the task back from its plan, never take
 an expired policy's values for the task's own, and the card does not show them as asked for. A rule that fits but fills
 nothing in leaves the start and what the plan keeps exactly as without the feature. The Agent's session shows what it
@@ -2930,8 +2991,10 @@ without doing any of it: the rule that fits (an omitted `task.role` is `worker`)
 candidates and the passed-over reasons (each with the agent its own launcher runs), the extras, and which of them the
 caller's own values win where the rule actually offers them. The illustrative start uses the same read-only
 resolve → machine fit → speed validation as a real plan edit, including explicit-hidden launcher metadata and machine
-fallback, never a free-form agent input; goal, effort and ultracode follow the fitted agent: effort and ultracode only
-for Claude Code, the goal through `startGoalSource` (so a rule's goal with no criteria sets nothing, and a new Codex
+fallback, never a free-form agent input; goal, effort, ultracode and `agy_mode` follow the fitted agent: effort and
+ultracode only for Claude Code, `agy_mode` only for Antigravity (`agy`, reporting `agy_mode_ignored_reason` when blocked
+by engine isolation or a safety guardrail), the goal through `startGoalSource` (so a rule's goal with no criteria sets
+nothing, and a new Codex
 start takes the default goal exactly when no rule names one and `defaultGoalRefusedOn` does not exclude that launcher).
 `caller.effort` is checked against the fitted agent's vocabulary, so Codex's `minimal` and `ultra` remain valid; a
 launcher whose agent the hub cannot tell (no live list, nothing last seen) is not assumed to be Claude Code and takes
@@ -2960,9 +3023,20 @@ a real start and writes nothing — a draft policy in the body is only validated
   first preset whose launcher the computer has and that is not at its usage limit (weights share starts inside that
   group, rolled from `crypto/rand`; an omitted priority is 0, so a list without priorities behaves exactly as the old
   ordered list did, and a group that cannot run falls through to the next); a preset passed over is named in the
-  task's why. Then the effort, ultracode on Claude Code only, and the goal on Claude Code and Codex. A caller's own
-  effort, ultracode choice, tier, model or launcher is never replaced, and an effort the caller's tier gives wins over
-  the policy's.
+  task's why. Then the effort, ultracode on Claude Code only, `agy_mode` on Antigravity (`agy`) only, and the goal on
+  Claude Code and Codex. A caller's own
+  effort, ultracode choice, `agy_mode` choice (including explicit `""` to opt out), tier, model or launcher is never
+  replaced, and an effort the caller's tier gives wins over the policy's.
+- **Antigravity execution mode (`agy_mode`)**: `""`, `boost`, `goal`, or `teamwork`, available both in `start_defaults`
+  rules (`then.agy_mode`) and per task on `task_plan` / Plan card edits / `agent_start`. Effective only when the
+  resolved agent is `agy`: the first prompt receives `/boost `, `/goal `, or `/teamwork ` at byte 0 while preserving
+  multiline content, indentation, and code blocks intact; non-`agy` starts, empty prompts, and prompts already starting
+  with a slash command receive no prefix (`agentprompt.ApplyAgyMode`). Safety guardrails are fail-closed:
+  `origin:inbox` and guest conversations never allow `agy_mode` (neither via `start_defaults` nor via explicit task
+  parameters), and `start_defaults` rules never auto-enable `teamwork` on read-only tasks (`readonly: true`,
+  `permission: "plan"`, `work_mode: "research"`) or lightweight tasks (`workload: "light"`). Explicit caller choices on
+  non-inbox, non-guest tasks still override `start_defaults`, and `boost` / `goal` remain eligible for read-only
+  research tasks outside `origin:inbox` and guest sessions.
 - **The goal** is the task's `done_when` as one checkable sentence (`prompts/assistant/task_goal.md`), set by the node
   after the first message is in the transcript, as Claude Code's `/goal` or Codex's own `/goal`
   ([agent-goal.md](../integrations/agent-goal.md), "A goal set at the start"). When Codex's `/goal` cannot be set
@@ -3055,6 +3129,9 @@ Memory dreaming is off by default. Turn it on in Settings (`Settings › Assista
 It reads eligible messages from oldest to newest, up to 12,000 bytes of user text per pass. Long messages are sent as
 marked excerpts of up to 3,000 bytes. A message that does not fit in the remaining batch waits for the next pass
 while it is within the latest eight turns.
+
+When there is no new eligible text, the manager skips the model and leaves the message checkpoint and daily attempt
+time alone. The manager log records the first such skip in a quiet stretch.
 
 The model consolidates durable preferences and explicit corrections into `dreaming.md` in the existing assistant memory,
 visible and editable in the app. It may return no change. The node updates the dedicated note and its index link only if
@@ -3227,7 +3304,7 @@ Settled turns schedule one idempotent pass per logical conversation, with one tr
 
 The three states are `needs_action`, `handed_off` and `resolved`. A resolution is required for the last. Handoff requires an existing valid to-do or live destination-transcript evidence for the original `conversation_send`; queued, Later, deferred and in-doubt sends are not handed off. The read reuses the canonical to-do projection. Owner writes are synchronous and authoritative: `user_override` and `deleted_at` are checked in the merge and again in PostgreSQL, inside the same expected-version transaction as the board and topic changes. A late model write cannot replace a correction or revive a tombstone.
 
-The four routes and the one-second-coalesced `conversation_topics` invalidation are in `docs/protocol/protocol.md`. Older managers and unready stores are explicitly unavailable, not empty. Source links are projected only after exact public-item validation. Phase 1 adds no turn-context injection and no prompt-size baseline increase.
+The four routes and the one-second-coalesced `conversation_topics` invalidation are in `docs/protocol/protocol.md`. Older managers and unready stores are explicitly unavailable, not empty. Source links are projected only after exact public-item validation. For conversation-list discovery (#18847 Phase 2, #22180), `GET /api/v1/assistant` attaches an optional `topic_summary` (`needs_action`, `handed_off`, `resolved`, `total`, `freshness`, `version`) in one batched database read only when a durable board exists for the non-deleted logical conversation in that machine and space; conversations without a board, extension-role reads, and unavailable stores omit `topic_summary` rather than fabricating zero counts. `GET /api/v1/assistant?topics=needs_action` filters to conversations with `needs_action > 0` and fails closed with 503 when topic summaries are unavailable. Turn-context prompt injection remains absent.
 
 ## Durable assistant history (#11936, phase 1)
 
@@ -3290,7 +3367,11 @@ that overlaps deletion discards its response before returning it.
 ## Logical assistant conversations
 
 A conversation keeps its public machine/session identity, task origins and supervision role while its execution
-moves between engines. The manager stores physical segments, source generations and frozen physical line ranges in
+moves between engines or computers. When the active segment runs on a different physical computer than the logical
+`machine_id`, the session projection sets the optional sparse field `execution_machine_id` to that active segment's
+computer while leaving `machine_id` and `session_id` unchanged for routing, URLs, A2A and permissions (omitted when
+running on `machine_id`). Clients display `execution_machine_id || machine_id` as the active computer in conversation
+lists, chat headers, session info and the model/computer switcher. The manager stores physical segments, source generations and frozen physical line ranges in
 Postgres. Integer transcript cursors compose those ranges; only later segments namespace item IDs. Reads, full/image
 references, live events, subscriptions, reconnect backlog, inventory and the derived search index use that same
 logical projection. Retired tails remain physical history and never shift later offsets.
@@ -3359,7 +3440,9 @@ A switch that has not activated its target (`preparing`, `prepared`, or a prepar
 after the operation started (`logicalSwitchPrepareLimit`, counted from its creation, so retries and restarts do not
 extend it) the sweep rejects it through the ordinary `rejected` outcome, and writes one notice into the main
 conversation (and into the switched conversation when that is another one) saying the switch was rolled back and the
-conversation takes messages again (`logicalSwitchExpiredNotice`). Thirty minutes, the earlier limit, let a stuck switch
+conversation takes messages again (`logicalSwitchExpiredNotice`). Non-timeout deterministic rejections — preparation
+refused/unavailable (`ResolveConversationPreparation` with `"rejected"`) and terminal first-turn delivery rejections —
+write one equivalent idempotent notice per operation (`logicalSwitchRejectedNotice`) so failed switches never stay silent. Thirty minutes, the earlier limit, let a stuck switch
 keep a conversation unreachable with nobody told. The source stays active at the same epoch, a
 prepared target is abandoned and closed, the source's node is told it is not retired, and a batch item waiting on it
 becomes `refused` with a reason naming the phase and the last error. The cancel shares the conversation's row lock and
@@ -3367,7 +3450,10 @@ epoch fence with activation, so an activation that wins is left alone. Activated
 ambiguous input delivery are never timed out.
 
 The batch response distinguishes queued, switching, switched and refused items; one refusal does not cancel independent
-items. A forward request with `fresh_segment: true` explicitly selects the handoff path even when every execution
+items. Each report also carries read-only `settled` (`true` once no item is `ready`, `queued` or `switching`) and an
+optional `note`, and each non-preview item exposes read-only `phase` projected from the underlying switch operation
+(`preparing`, `prepared`, `active`, `accepted`, `rejected`, `in_doubt`, or `accepted`/`rejected` for synchronously
+settled items). A forward request with `fresh_segment: true` explicitly selects the handoff path even when every execution
 dimension is unchanged, including on `agy`. It prepares an empty new segment under the same public conversation. A fresh
 item requires strict idleness: active or starting work, a blocked turn, background work, queued input, running
 compaction or a pending interaction returns `refused` with `code: "busy"` instead of entering the ordinary busy queue.

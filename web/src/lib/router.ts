@@ -34,8 +34,7 @@ export type Route =
   | { name: "persona"; sid?: string; mid?: string; manager?: string; at?: string }
   // "All chats"; `origin` filters it (lib/conversation-origins.ts): the sidebar's "Automatic" rows open it so
   | { name: "history"; origin?: string }
-  // a feature module's page (core/module-host.ts, docs/web/web.md "Modules"): `/<base>/<path…>`, only while the module is
-  // enabled; the module reads `path` itself
+  // A feature module's page or its unavailable notice (core/module-host.ts). The enabled module reads `path` itself.
   | { name: "module"; module: string; base: string; path: string[] }
   // a domain space (docs/web/web.md "Domain spaces", #13500): `/tracks/<slug>` opens its latest conversation, `/tracks/<slug>/new`
   // its home (its conversations, SPACE.md, a box to start one), `/tracks/<slug>/<id>` one of them. A space a module
@@ -400,7 +399,13 @@ export function navigate(r: Route | string, replace = false, state: Record<strin
   const to = typeof r === "string" ? BASE + r : href(r);
   // the query is part of the address (/s/…?view=term): the same page with another view is somewhere else.
   // A replace still applies at the same address: reselecting a drill-down as a root clears its entry state (#12055).
-  if (to === location.pathname + location.search && !replace) return;
+  if (to === location.pathname + location.search && !replace) {
+    if (state && typeof state.card === "string") {
+      history.replaceState({ ...(history.state && typeof history.state === "object" ? history.state : null), ...state }, "", to);
+      routeChanged();
+    }
+    return;
+  }
   if (!replace && typeof r !== "string" && r.name === "machine") state = { ...state, machineBack: location.pathname + location.search };
   returnedTo = "";
   // From inside an open overlay (a drawer's link, a sheet's action): the new page takes the overlay's entry, so Back

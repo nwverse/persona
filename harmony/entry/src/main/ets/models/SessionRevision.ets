@@ -1046,6 +1046,10 @@ export class SessionRevision {
     const model = this.model;
     if (!model) return 'request_updated';
     const row = model.selected;
+    const sid = this.ownerSession || sessionId(row);
+    if (sid.includes('@') || Wire.bool(row.data(), 'is_subagent') || Wire.text(row.data(), 'source_kind') === 'subagent_transcript') {
+      return 'session_revision_unsupported';
+    }
     if (!isConversation(row) || Wire.bool(row.data(), 'can_fork') !== true) return 'session_revision_unsupported';
     if (includeBusy) {
       if (this.forkInFlight || this.forkState === 'pending' || this.forkState === 'unknown') return 'pending_action';

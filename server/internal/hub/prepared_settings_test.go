@@ -235,11 +235,10 @@ func TestPreparedSettingWaitingCardOutlivesWaitingAndPauseBudgets(t *testing.T) 
 	synctest.Test(t, func(t *testing.T) {
 		h := newTestHub(t)
 		h.askVia = nil
-		mgr := playManager(t, h, func(context.Context, string, json.RawMessage) (any, error) { return map[string]any{}, nil })
-		mgr.peer.OnRequest = func(context.Context, string, json.RawMessage) (any, error) {
+		_ = playManagerRaw(t, h, func(context.Context, string, json.RawMessage) (any, error) {
 			time.Sleep(15 * time.Minute) // sleep-ok: virtual synctest time covers the coordinator's first decision window
 			return approval.Outcome{Clarifying: true, Text: approval.WaitingText}, nil
-		}
+		})
 		start := time.Now()
 		var applies atomic.Int32
 		ix := proto.Interaction{ID: "ix_hub_waiting_deadline", MachineID: "m1", SessionID: "s1", Kind: proto.IxPermission,
@@ -306,10 +305,9 @@ func TestPreparedSettingWithoutExpiryGetsBoundedAfterClarification(t *testing.T)
 	synctest.Test(t, func(t *testing.T) {
 		h := newTestHub(t)
 		h.askVia = nil
-		mgr := playManager(t, h, func(context.Context, string, json.RawMessage) (any, error) { return map[string]any{}, nil })
-		mgr.peer.OnRequest = func(context.Context, string, json.RawMessage) (any, error) {
+		_ = playManagerRaw(t, h, func(context.Context, string, json.RawMessage) (any, error) {
 			return approval.Outcome{Clarifying: true, Text: approval.ClarifyingText}, nil
-		}
+		})
 		out, err := h.waitPreparedSetting(context.Background(), assistantwire.AssistantID,
 			proto.Interaction{ID: "ix_hub_no_expiry", MachineID: "m1", SessionID: "s1", Kind: proto.IxPermission}, "",
 			func(context.Context, proto.Resolution) (string, error) { return "unexpected", nil }, nil)
@@ -338,9 +336,8 @@ func TestHubSelfSettingRechecksCurrentProposalAfterClarification(t *testing.T) {
 				h := newTestHub(t)
 				h.push.store = newGradingStore()
 				h.askVia = nil
-				mgr := playManager(t, h, func(context.Context, string, json.RawMessage) (any, error) { return map[string]any{}, nil })
 				shown := make(chan proto.Interaction, 1)
-				mgr.peer.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
+				_ = playManagerRaw(t, h, func(_ context.Context, method string, params json.RawMessage) (any, error) {
 					if method != assistantwire.MethodFleetAskPrepared {
 						return map[string]any{}, nil
 					}
@@ -352,7 +349,7 @@ func TestHubSelfSettingRechecksCurrentProposalAfterClarification(t *testing.T) {
 					}
 					shown <- in.Interaction
 					return approval.Outcome{Clarifying: true, Text: approval.ClarifyingText}, nil
-				}
+				})
 				m := &Machine{cfg: MachineConfig{ID: "m1"}, hub: h}
 				toolDone := make(chan struct {
 					text string

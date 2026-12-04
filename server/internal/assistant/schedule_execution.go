@@ -134,7 +134,10 @@ func (s *Service) resolvedTaskCwd(ctx context.Context, machine, cwd string) stri
 }
 
 func (s *Service) taskExecution(ctx context.Context, t Task, validate bool, binding ...ModelBinding) (TaskExecution, error) {
-	machine := s.taskMachine(ctx, t)
+	return s.taskExecutionOn(ctx, t, s.taskMachine(ctx, t), validate, binding...)
+}
+
+func (s *Service) taskExecutionOn(ctx context.Context, t Task, machine string, validate bool, binding ...ModelBinding) (TaskExecution, error) {
 	ex := TaskExecution{MachineID: machine, Cwd: t.Cwd, PermissionMode: cmp.Or(t.PermissionMode, s.settings(ctx).DefaultPermissionMode, "bypassPermissions")}
 	if err := checkTaskExecutionSpace(t); err != nil {
 		return ex, err

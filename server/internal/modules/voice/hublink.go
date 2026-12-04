@@ -21,8 +21,8 @@ import (
 // hub drops a client whose queue fills up (hub/http.go), so each listener gets its events on a bounded channel and one
 // that is full is marked dirty instead; a run's check reads everything again, so a lost event loses nothing.
 //
-// The hub only subscribes its own machines (a mesh member's are not followed here): a run on one of those is followed
-// by its 5 s look alone.
+// On a mesh center, the hub subscribes both its own machines and mesh members' machines via localMachine (hub/machines.go);
+// runs still keep their 5 s fallback look in case a live event is missed.
 
 type linkKey struct{ machine, session string }
 
@@ -397,7 +397,7 @@ func (h *hubLink) sessions(machine string, b []byte) {
 func fingerprint(s *proto.Session) string {
 	work := ""
 	if s.Work != nil {
-		work = s.Work.Phase
+		work = string(s.Work.Phase)
 	}
 	b, _ := json.Marshal([]any{s.Status, s.State, s.Starting, s.PendingInteractions, len(s.Background), s.Subagents, s.TurnError, work})
 	return string(b)

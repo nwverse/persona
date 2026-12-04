@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -41,7 +42,21 @@ func (s *Service) StartEnded(ctx context.Context, r StartEnded) {
 		s.recordStartSuccess(ctx, r.MachineID, launcher)
 		return
 	}
+	if r.SessionID != "" && isSingleSessionResumeError(r.Code, r.Error) {
+		return
+	}
 	s.recordStartFailure(ctx, r.MachineID, launcher, &rpc.Error{Code: r.Code, Message: r.Error, Data: r.Data})
+}
+
+// isSingleSessionResumeError reports an uncoded failure specific to resuming one existing session (including
+// older nodes that return plain text), so one unresumable session never marks the whole launcher unhealthy.
+func isSingleSessionResumeError(code, msg string) bool {
+	if code != "" {
+		return false
+	}
+	return strings.Contains(msg, "Failed to resume session") ||
+		strings.Contains(msg, "Codex 没有在新标签页里接上会话") || // i18n-ignore
+		strings.Contains(msg, "Codex 没有接上会话") // i18n-ignore
 }
 
 // followStarts follows d's starts answered at once: one that was starting and is listed now without an error worked,

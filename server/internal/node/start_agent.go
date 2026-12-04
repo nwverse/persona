@@ -103,10 +103,11 @@ func otherAgentCommand(launcher, resume, prompt string, shells ...string) string
 // typedArg is text to quote on a command line that may be typed into the shell (typedstart.go), whose line editor acts
 // on keys inside quotes too: its controls inert (^U or ^C would edit the line), a tab as a space (it completes the
 // quoted word, closes the quote and leaves the rest to the shell), and outside the sh family (takesAssign) a line
-// break as a space (csh ends the command at one, quote open or not).
+// break as a space (csh ends the command at one, quote open or not). The classic Windows Git Bash mode also writes
+// its argument into a Bash-readable start file, where line breaks stay literal.
 func typedArg(text string, shells ...string) string {
 	text = strings.ReplaceAll(inertControls(text), "\t", " ")
-	if !takesAssign(startCommandShells(shells)...) {
+	if !windowsGitBashPane(shells...) && !takesAssign(startCommandShells(shells)...) {
 		text = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ").Replace(text)
 	}
 	return text

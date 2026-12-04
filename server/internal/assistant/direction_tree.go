@@ -282,7 +282,7 @@ func (s *Service) directionTreeSync(ctx context.Context) {
 // their names as it gives them.
 func (s *Service) currentLeaders(ctx context.Context, cfg Settings) ([]string, map[string]string) {
 	titles, _ := s.conversationTitles()
-	pnames, pok := s.projectNames(ctx)
+	pnames, pok := s.projectNames(ctx, s.directionProjects(ctx)...)
 	type lead struct {
 		id   string
 		rec  bool
@@ -408,6 +408,7 @@ func (s *Service) directionTreeAt(at time.Time) {
 // the tree's groups to current leaders.
 func (s *Service) directionTreeParts(ctx context.Context, now time.Time) (*treeBuild, Settings, map[string]string) {
 	cfg := s.settings(ctx)
+	cfg.Leaders = s.listedDirectionLeaders(ctx, cfg.Leaders)
 	leads, names := s.currentLeaders(ctx, cfg)
 	all := s.treeTodos()
 	if err := s.listDecisionReviews(ctx, all); err != nil {

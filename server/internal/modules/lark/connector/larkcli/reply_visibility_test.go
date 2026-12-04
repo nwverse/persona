@@ -61,11 +61,12 @@ func TestReplyVisibilityMessagesVetoBeforeBodyRead(t *testing.T) {
 	if calls := fakeReplyCalls(t, log); calls != "" {
 		t.Fatalf("thread veto made downstream calls: %s", calls)
 	}
-	if _, err := c.Call(context.Background(), "larkcli_search", json.RawMessage(`{"query":"synthetic"}`)); err == nil {
-		t.Fatal("global search remained available with visibility controls enabled")
+	out, err := c.Call(context.Background(), "larkcli_search", json.RawMessage(`{"query":"synthetic"}`))
+	if err != nil || !strings.Contains(out, "Example Group") {
+		t.Fatalf("visible search result was refused: %s, %v", out, err)
 	}
-	if calls := fakeReplyCalls(t, log); calls != "" {
-		t.Fatalf("search veto made downstream calls: %s", calls)
+	if calls := fakeReplyCalls(t, log); !strings.Contains(calls, "+messages-search") {
+		t.Fatalf("filtered search did not reach the provider: %s", calls)
 	}
 
 	setReplyVisibility(t, c, `{"inbox_exclude_direct_chats":true}`)
@@ -79,7 +80,7 @@ func TestReplyVisibilityMessagesVetoBeforeBodyRead(t *testing.T) {
 	if _, err := c.Call(context.Background(), "larkcli_messages", json.RawMessage(`{"chat_id":"oc_example_group"}`)); err != nil {
 		t.Fatalf("ordinary group remained readable: %v", err)
 	}
-	out, err := c.Call(context.Background(), "larkcli_chats", json.RawMessage(`{"filter":"recent"}`))
+	out, err = c.Call(context.Background(), "larkcli_chats", json.RawMessage(`{"filter":"recent"}`))
 	if err != nil || strings.Contains(out, "Example User") || !strings.Contains(out, "Example Group") {
 		t.Fatalf("filtered chat list = %s, %v", out, err)
 	}
@@ -201,16 +202,17 @@ func TestReplyVisibilityPollPreservesLegacySearchState(t *testing.T) {
 	}
 }
 
-func TestReplyVisibilityAtMeVetoBeforeBodySearch(t *testing.T) {
+func TestReplyVisibilityAtMeFiltersBodySearch(t *testing.T) {
 	log := t.TempDir() + "/calls.log"
 	t.Setenv("LARKCLI_FAKE_LOG", log)
 	c := testConnector(t, "success")
 	setReplyVisibility(t, c, `{"inbox_exclude_chats":["oc_example_dm"]}`)
-	if _, err := c.Call(context.Background(), "larkcli_chats", json.RawMessage(`{"filter":"at_me"}`)); err == nil {
-		t.Fatal("at_me used a body-returning search with visibility controls enabled")
+	out, err := c.Call(context.Background(), "larkcli_chats", json.RawMessage(`{"filter":"at_me"}`))
+	if err != nil || !strings.Contains(out, "Example Group") || strings.Contains(out, "Example User") {
+		t.Fatalf("filtered at_me chats = %s, %v", out, err)
 	}
-	if calls := fakeReplyCalls(t, log); calls != "" {
-		t.Fatalf("at_me veto made downstream calls: %s", calls)
+	if calls := fakeReplyCalls(t, log); !strings.Contains(calls, "+messages-search") {
+		t.Fatalf("at_me filtering did not reach the provider: %s", calls)
 	}
 }
 

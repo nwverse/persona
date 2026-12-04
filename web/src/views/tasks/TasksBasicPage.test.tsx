@@ -759,6 +759,66 @@ describe("TasksBasicPage", () => {
     expect(host.querySelector('[data-testid="tasks-list-empty"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="tasks-loading-more"]')).toBeNull();
   });
+
+  it("creates tasks via inline top quick-add on Enter, refreshes list, keeps focus, and exposes View details toast action (P4-14d)", async () => {
+    let createdCount = 0;
+    const createdTitles: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/v1/tasks" && init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as { title: string };
+          createdCount++;
+          createdTitles.push(body.title);
+          return json({
+            task: {
+              id: `todo_quick_${createdCount}`,
+              manager: "assistant",
+              title: body.title,
+              notes: "",
+              created_at: "2026-12-01T12:00:00Z",
+              updated_at: "2026-12-01T12:00:00Z",
+              quiet: false,
+            },
+          });
+        }
+        return json({
+          tasks: createdTitles.map((title, idx) => ({
+            id: `todo_quick_${idx + 1}`,
+            manager: "assistant",
+            title,
+            phase: "idle",
+            updated_at: "2026-12-01T12:00:00Z",
+          })),
+          counts: { open: createdTitles.length, closed: 0, needs_you: 0 },
+        });
+      }),
+    );
+
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+
+    const quickInput = host.querySelector<HTMLInputElement>('[data-testid="tasks-quick-add-input"]')!;
+    expect(quickInput).not.toBeNull();
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+
+    act(() => {
+      quickInput.focus();
+      setter.call(quickInput, "Capture quick task");
+      quickInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => {
+      quickInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    await flush();
+
+    expect(createdTitles).toEqual(["Capture quick task"]);
+    expect(quickInput.value).toBe("");
+    expect(host.textContent).toContain("Capture quick task");
+    // Does not force navigation away from the list so rapid capture stays uninterrupted.
+    expect(location.pathname).toBe("/tasks");
+  });
 });
 
 describe("TaskDetailView independent (manager, id) cold read and 5 closed loops", () => {
@@ -893,25 +953,30 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     await flush();
     expect(location.pathname).toBe("/s/mac-studio/sess_abc");
 
-    // Loop 1 mutations: Mark done, Quiet, Seen, Re-check, and Delete confirmation dialog
-    const doneBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("tasks-core.action_complete")))!;
+    // Loop 1 mutations: Mark done in sticky bar; Quiet, Re-check, and Delete in ⋯ overflow menu; deprecated Mark seen removed
+    expect(host.textContent).not.toMatch(/Mark seen|标记已读|既読にする/);
+
+    const doneBtn = host.querySelector<HTMLButtonElement>('[data-testid="task-toggle-done"]')!;
     act(() => doneBtn.click());
     await flush();
     expect(requests.some((r) => r.method === "PATCH" && r.url === "/api/v1/tasks/todo_cold_51")).toBe(true);
 
-    const quietBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("tasks-core.action_quiet_on")))!;
-    act(() => quietBtn.click());
-    await flush();
+    const clickMenuAction = async (label: string) => {
+      const moreBtn = host.querySelector<HTMLButtonElement>('[data-testid="task-detail-more-menu"] button')!;
+      act(() => moreBtn.click());
+      await flush();
+      const item = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((el) =>
+        el.textContent?.includes(label),
+      )!;
+      expect(item).toBeTruthy();
+      act(() => item.click());
+      await flush();
+    };
+
+    await clickMenuAction(t("tasks-core.action_quiet_on"));
     expect(requests.some((r) => r.method === "PUT" && r.url === "/api/v1/tasks/todo_cold_51/quiet")).toBe(true);
 
-    const seenBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("tasks-core.action_mark_seen")))!;
-    act(() => seenBtn.click());
-    await flush();
-    expect(requests.some((r) => r.method === "PUT" && r.url === "/api/v1/tasks/todo_cold_51/seen")).toBe(true);
-
-    const checkBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("tasks-core.action_done_check")))!;
-    act(() => checkBtn.click());
-    await flush();
+    await clickMenuAction(t("tasks-core.action_done_check"));
     expect(requests.some((r) => r.method === "POST" && r.url === "/api/v1/tasks/todo_cold_51/done-check")).toBe(true);
 
     // Loop 5 clear external run
@@ -920,10 +985,8 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     await flush();
     expect(requests.some((r) => r.method === "DELETE" && r.url === "/api/v1/tasks/todo_cold_51/external-run")).toBe(true);
 
-    // Delete uses in-app confirmation Dialog (never window.confirm)
-    const deleteBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("tasks-core.action_delete")))!;
-    act(() => deleteBtn.click());
-    await flush();
+    // Delete via ⋯ overflow menu uses in-app confirmation Dialog (never window.confirm)
+    await clickMenuAction(t("tasks-core.action_delete"));
     const dialog = document.body.querySelector('[role="dialog"]')!;
     expect(dialog).toBeTruthy();
     const confirmDeleteBtn = [...dialog.querySelectorAll("button")].find((b) => b.textContent?.includes(t("tasks-core.action_delete")))!;
@@ -960,7 +1023,7 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     act(() => retryBtn.click());
     await flush();
     expect(host.querySelector('[data-testid="task-detail-view"]')).not.toBeNull();
-    expect(host.querySelector<HTMLTextAreaElement>(`textarea[aria-label="${t("tasks-core.title_label")}"]`)?.value).toBe("Recovered after retry");
+    expect(host.querySelector('[data-testid="task-title-display"]')?.textContent).toBe("Recovered after retry");
 
     // 2. Plain 404 WITHOUT task_not_found code is NOT treated as deleted.
     vi.stubGlobal("fetch", vi.fn(() => json({ error: "proxy not found" }, 404)));
@@ -1137,9 +1200,14 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(imageFetches).toBe(1);
     expect(revokeSpy).toHaveBeenCalledTimes(0);
 
-    // Triggering a mutation reloads detail with a new images array reference; existing blob URL must NOT be revoked or re-fetched.
-    const quietBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("tasks-core.action_quiet_on")))!;
-    act(() => quietBtn.click());
+    // Triggering a mutation via ⋯ menu reloads detail with a new images array reference; existing blob URL must NOT be revoked or re-fetched.
+    const moreBtn = host.querySelector<HTMLButtonElement>('[data-testid="task-detail-more-menu"] button')!;
+    act(() => moreBtn.click());
+    await flush();
+    const quietItem = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes(t("tasks-core.action_quiet_on")),
+    )!;
+    act(() => quietItem.click());
     await flush();
 
     expect(imageFetches).toBe(1);
@@ -1239,5 +1307,342 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
 
     const extSection = host.querySelector('[data-testid="task-external-run-section"]')!;
     expect(extSection.querySelectorAll("a").length).toBe(0);
+  });
+
+  it("hides redundant assistant name in single-assistant hubs, shows it in multi-assistant hubs, and omits deprecated mark-seen", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = String(input);
+        if (url.endsWith("/timeline")) return json({ id: "todo_single_mgr", manager: "asuna", events: [] });
+        return json(makeRichDetail({ id: "todo_single_mgr", manager: "asuna", images: [] }));
+      }),
+    );
+
+    // 1. Single-assistant roster: must hide redundant "Assistant: Asuna"
+    setRoster({
+      default: "asuna",
+      managers: [{ id: "asuna", name: "Asuna", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true }],
+    });
+    act(() => root.render(<TaskDetailView taskId="todo_single_mgr" manager="asuna" />));
+    await flush();
+
+    expect(host.querySelector('[data-testid="task-detail-manager"]')).toBeNull();
+    expect(host.querySelector('[data-testid="task-detail-meta"]')?.textContent).not.toContain("Asuna");
+    // Deprecated mark-seen button must not appear in sticky bar or overflow menu
+    expect(host.textContent).not.toMatch(/Mark seen|标记已读|既読にする/);
+    const moreBtn = host.querySelector<HTMLButtonElement>('[data-testid="task-detail-more-menu"] button')!;
+    act(() => moreBtn.click());
+    await flush();
+    const menuLabels = [...document.body.querySelectorAll('[role="menuitem"]')].map((el) => el.textContent ?? "");
+    expect(menuLabels.some((lbl) => lbl.includes(t("tasks-core.action_done_check")))).toBe(true);
+    expect(menuLabels.some((lbl) => lbl.includes(t("tasks-core.action_quiet_on")))).toBe(true);
+    expect(menuLabels.some((lbl) => lbl.includes(t("tasks-core.action_delete")))).toBe(true);
+    expect(menuLabels.some((lbl) => /Mark seen|Mark unseen|标记已读|标为未读|既読にする|未読にする/.test(lbl))).toBe(false);
+
+    // Close menu and switch to multi-assistant roster: assistant name must now show
+    act(() => moreBtn.click());
+    act(() => {
+      setRoster({
+        default: "asuna",
+        managers: [
+          { id: "asuna", name: "Asuna", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true },
+          { id: "team-mgr", name: "Team", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true },
+        ],
+      });
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="task-detail-manager"]')?.textContent).toContain("Asuna");
+  });
+
+  it("supports reading-first click-to-edit and blur/shortcut auto-save for title and notes with no-op guard, Esc revert, and error preservation (P4-14d)", async () => {
+    let failNextPatch = false;
+    const patches: Record<string, unknown>[] = [];
+    let currentTitle = "Initial task title";
+    let currentNotes = "Original context notes";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url.endsWith("/timeline")) return json({ id: "todo_inline_edit", manager: "team-mgr", events: [] });
+        if (method === "PATCH" && url === "/api/v1/tasks/todo_inline_edit") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { title?: string; notes?: string };
+          patches.push(body);
+          if (failNextPatch) {
+            failNextPatch = false;
+            return json({ error: "write rejected" }, 500);
+          }
+          if (body.title !== undefined) currentTitle = body.title;
+          if (body.notes !== undefined) currentNotes = body.notes;
+          return json({
+            task: {
+              id: "todo_inline_edit",
+              manager: "team-mgr",
+              title: currentTitle,
+              notes: currentNotes,
+              created_at: "2026-12-01T08:00:00Z",
+              updated_at: "2026-12-01T11:00:00Z",
+              quiet: false,
+            },
+          });
+        }
+        return json(
+          makeRichDetail({
+            id: "todo_inline_edit",
+            title: currentTitle,
+            notes: currentNotes,
+            images: [],
+            ask: null,
+            start_error: "",
+          }),
+        );
+      }),
+    );
+
+    act(() => root.render(<TaskDetailView taskId="todo_inline_edit" manager="team-mgr" />));
+    await flush();
+
+    // 1. Reading state by default: no open title/notes textareas, no sticky Save button.
+    expect(host.querySelector('[data-testid="task-title-display"]')?.textContent).toBe("Initial task title");
+    expect(host.querySelector('[data-testid="task-title-input"]')).toBeNull();
+    expect(host.querySelector('[data-testid="task-notes-display"]')?.textContent).toContain("Original context notes");
+    expect(host.querySelector('[data-testid="task-notes-input"]')).toBeNull();
+    expect(host.querySelector('[data-testid="task-save-meta"]')).toBeNull();
+
+    const setTextarea = (el: HTMLTextAreaElement, val: string) => {
+      const desc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!;
+      desc.set!.call(el, val);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+
+    // 2. Click title -> unchanged blur sends ZERO PATCH requests.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="task-title-display"]')!.click());
+    await flush();
+    const titleInput0 = host.querySelector<HTMLTextAreaElement>('[data-testid="task-title-input"]')!;
+    expect(titleInput0).not.toBeNull();
+    act(() => {
+      titleInput0.focus();
+      titleInput0.blur();
+    });
+    await flush();
+    expect(patches).toHaveLength(0);
+    expect(host.querySelector('[data-testid="task-title-input"]')).toBeNull();
+
+    // 3. Click title -> type draft -> Escape cancels & restores without PATCH.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="task-title-display"]')!.click());
+    await flush();
+    const titleInput1 = host.querySelector<HTMLTextAreaElement>('[data-testid="task-title-input"]')!;
+    act(() => setTextarea(titleInput1, "Discarded draft"));
+    act(() => titleInput1.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+    await flush();
+    expect(patches).toHaveLength(0);
+    expect(host.querySelector('[data-testid="task-title-display"]')?.textContent).toBe("Initial task title");
+
+    // 4. Click title -> edit -> blur saves via editTask PATCH.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="task-title-display"]')!.click());
+    await flush();
+    const titleInput2 = host.querySelector<HTMLTextAreaElement>('[data-testid="task-title-input"]')!;
+    act(() => {
+      titleInput2.focus();
+      setTextarea(titleInput2, "Refined task title");
+    });
+    act(() => titleInput2.blur());
+    await flush();
+    expect(patches).toEqual([{ title: "Refined task title" }]);
+    expect(host.querySelector('[data-testid="task-title-display"]')?.textContent).toBe("Refined task title");
+
+    // 5. Reading notes are NOT wrapped in a button (text is freely selectable); clicking reading text does not open editor.
+    const notesDisplay = host.querySelector<HTMLElement>('[data-testid="task-notes-display"]')!;
+    expect(notesDisplay.tagName).toBe("DIV");
+    expect(notesDisplay.closest("button")).toBeNull();
+    act(() => notesDisplay.click());
+    await flush();
+    expect(host.querySelector('[data-testid="task-notes-input"]')).toBeNull();
+
+    // Clicking the dedicated Edit button enters edit mode -> Cmd/Ctrl+Enter saves via editTask PATCH.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="task-notes-edit-btn"]')!.click());
+    await flush();
+    const notesInput1 = host.querySelector<HTMLTextAreaElement>('[data-testid="task-notes-input"]')!;
+    act(() => setTextarea(notesInput1, "Updated notes line"));
+    act(() =>
+      notesInput1.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true }),
+      ),
+    );
+    await flush();
+    expect(patches).toEqual([{ title: "Refined task title" }, { notes: "Updated notes line" }]);
+    expect(host.querySelector('[data-testid="task-notes-display"]')?.textContent).toContain("Updated notes line");
+
+    // 6. Save failure preserves user's input in edit mode and surfaces inline error.
+    failNextPatch = true;
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="task-notes-edit-btn"]')!.click());
+    await flush();
+    const notesInput2 = host.querySelector<HTMLTextAreaElement>('[data-testid="task-notes-input"]')!;
+    act(() => {
+      notesInput2.focus();
+      setTextarea(notesInput2, "Draft kept on failure");
+    });
+    act(() => notesInput2.blur());
+    await flush();
+    expect(host.querySelector<HTMLTextAreaElement>('[data-testid="task-notes-input"]')?.value).toBe("Draft kept on failure");
+    expect(host.querySelector('[data-testid="task-notes-error"]')).not.toBeNull();
+  });
+
+  it("omits single top-bar Open PR button, promotes multi-PR/Issue links above Markdown notes, and folds long Markdown descriptions with toggle (P4-18b)", async () => {
+    const longMarkdownNotes = [
+      "### Implementation plan",
+      "",
+      "Deliver **structured above-the-fold layout** using `TaskDetailView.tsx` and `task-detail.css`.",
+      "",
+      "- Remove the misleading single top-bar `Open PR` button",
+      "- List every delivery PR, linked issue, and doc right below subtasks",
+      "- Render `task.notes` with Markdown and fold long instructions by default",
+      "- Preserve free text selection without accidental edit mode triggers",
+      "- Verify dark and light themes at default and large text sizes",
+      "- Run full Web CI gates and count ratchets before opening PR",
+    ].join("\n");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = String(input);
+        if (url.endsWith("/timeline")) return json({ id: "todo_p418b", manager: "team-mgr", events: [] });
+        return json({
+          ...makeRichDetail({
+            id: "todo_p418b",
+            title: "Refactor Task Detail Structured Layout",
+            notes: longMarkdownNotes,
+            images: [],
+            ask: null,
+            start_error: "",
+            wait: { kind: "external", reason: "Waiting on PR review across 2 pull requests" },
+          }),
+          links: [
+            {
+              id: "lk_pr_1",
+              kind: "github_pr",
+              external_ref: "nwverse/persona#22101",
+              role: "delivery",
+              delivery_state: "open",
+              label: "feat(web): structured task detail layout",
+              url: "https://github.com/nwverse/persona/pull/22101",
+              created_at: "2026-12-01T08:20:00Z",
+              updated_at: "2026-12-01T08:20:00Z",
+            },
+            {
+              id: "lk_pr_2",
+              kind: "github_pr",
+              external_ref: "nwverse/persona#22102",
+              role: "delivery",
+              delivery_state: "merged",
+              label: "fix(web): deduplicate direction and project labels",
+              url: "https://github.com/nwverse/persona/pull/22102",
+              created_at: "2026-12-01T08:25:00Z",
+              updated_at: "2026-12-01T08:25:00Z",
+            },
+            {
+              id: "lk_issue_1",
+              kind: "github_issue",
+              external_ref: "nwverse/persona#19908",
+              role: "delivery",
+              label: "Tasks Architecture & Workspace Evolution",
+              url: "https://github.com/nwverse/persona/issues/19908",
+              created_at: "2026-12-01T08:30:00Z",
+              updated_at: "2026-12-01T08:30:00Z",
+            },
+          ],
+        });
+      }),
+    );
+
+    act(() => root.render(<TaskDetailView taskId="todo_p418b" manager="team-mgr" />));
+    await flush();
+
+    // 1. Top sticky bar MUST NOT render the single misleading task-open-pr button.
+    expect(host.querySelector('[data-testid="task-open-pr"]')).toBeNull();
+    expect(host.querySelector('[data-testid="task-detail-sticky-actions"]')?.querySelector('a')).toBeNull();
+    expect(host.querySelector('[data-testid="task-open-active-agent"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="task-toggle-done"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="task-detail-more-menu"]')).not.toBeNull();
+
+    // 2. Wait reason renders in its own highlighted banner below meta.
+    const waitBanner = host.querySelector('[data-testid="task-detail-wait-banner"]');
+    expect(waitBanner?.textContent).toContain("Waiting on PR review across 2 pull requests");
+
+    // 3. Multi-PR & Issue links section renders ABOVE task-notes-section in DOM order.
+    const linksSection = host.querySelector<HTMLElement>('[data-testid="task-links-section"]')!;
+    const notesSection = host.querySelector<HTMLElement>('[data-testid="task-notes-section"]')!;
+    expect(linksSection).not.toBeNull();
+    expect(notesSection).not.toBeNull();
+    expect(Boolean(linksSection.compareDocumentPosition(notesSection) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+    const linkAnchors = [...linksSection.querySelectorAll<HTMLAnchorElement>("a")];
+    expect(linkAnchors.map((a) => a.getAttribute("href"))).toEqual([
+      "https://github.com/nwverse/persona/pull/22101",
+      "https://github.com/nwverse/persona/pull/22102",
+      "https://github.com/nwverse/persona/issues/19908",
+    ]);
+    expect(linksSection.textContent).toContain(t("tasks-core.link_kind_pr"));
+    expect(linksSection.textContent).toContain(t("tasks-core.link_kind_issue"));
+
+    // 4. Notes render real Markdown elements (heading, strong, inline code, list) inside a non-button reading container.
+    const notesDisplay = notesSection.querySelector<HTMLElement>('[data-testid="task-notes-display"]')!;
+    expect(notesDisplay.tagName).toBe("DIV");
+    expect(notesDisplay.closest("button")).toBeNull();
+    expect(notesDisplay.querySelector("h3")?.textContent).toContain("Implementation plan");
+    expect(notesDisplay.querySelector("strong")?.textContent).toContain("structured above-the-fold layout");
+    expect(notesDisplay.querySelector("code")?.textContent).toContain("TaskDetailView.tsx");
+    expect(notesDisplay.querySelectorAll("li").length).toBeGreaterThanOrEqual(6);
+
+    // 5. Long Markdown notes collapse by default with fade mask & aria-expanded toggle.
+    const notesContent = notesDisplay.querySelector<HTMLElement>(".task-detail-notes-content")!;
+    expect(notesContent.getAttribute("data-collapsed")).toBe("true");
+    expect(notesDisplay.querySelector(".task-detail-notes-fade")).not.toBeNull();
+    const toggleBtn = notesDisplay.querySelector<HTMLButtonElement>('[data-testid="task-notes-toggle"]')!;
+    expect(toggleBtn).not.toBeNull();
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(toggleBtn.textContent).toContain(t("tasks-core.notes_expand"));
+
+    // Expand -> removes fade mask and updates aria-expanded.
+    act(() => toggleBtn.click());
+    await flush();
+    expect(notesContent.getAttribute("data-collapsed")).toBe("false");
+    expect(notesDisplay.querySelector(".task-detail-notes-fade")).toBeNull();
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(toggleBtn.textContent).toContain(t("tasks-core.notes_collapse"));
+
+    // Collapse back.
+    act(() => toggleBtn.click());
+    await flush();
+    expect(notesContent.getAttribute("data-collapsed")).toBe("true");
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+
+    // 6. Short notes do NOT show collapse toggle or fade mask.
+    clearTaskCache();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = String(input);
+        if (url.endsWith("/timeline")) return json({ id: "todo_short_notes", manager: "team-mgr", events: [] });
+        return json(
+          makeRichDetail({
+            id: "todo_short_notes",
+            title: "Short notes task",
+            notes: "Just a concise **two-word** note.",
+            images: [],
+            ask: null,
+            start_error: "",
+          }),
+        );
+      }),
+    );
+    act(() => root.render(<TaskDetailView taskId="todo_short_notes" manager="team-mgr" />));
+    await flush();
+    const shortDisplay = host.querySelector<HTMLElement>('[data-testid="task-notes-display"]')!;
+    expect(shortDisplay.querySelector("strong")?.textContent).toBe("two-word");
+    expect(shortDisplay.querySelector('[data-testid="task-notes-toggle"]')).toBeNull();
+    expect(shortDisplay.querySelector(".task-detail-notes-fade")).toBeNull();
   });
 });

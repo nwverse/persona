@@ -5,6 +5,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/ai"
 )
 
 // What usage is told of a piece of information on its way somewhere (#13246, docs/assistant/health.md "Using
@@ -51,13 +53,23 @@ func (p *infoTagPending) has(sid string) bool {
 	return p.ids[sid]
 }
 
-// infoTagConfigured: the info.tag use resolves to a model it can call (and tagging is not switched off: noInfoTag).
-func (s *Service) infoTagConfigured(ctx context.Context) bool {
+// infoTagConfig resolves the active ai.Config for info.tag when tagging is enabled and usable.
+func (s *Service) infoTagConfig(ctx context.Context) (ai.Config, bool) {
 	if s.noInfoTag {
-		return false
+		return ai.Config{}, false
 	}
 	b, err := s.resolveModel(ctx, purposeInfoTag)
-	return err == nil && s.modelUsable(ctx, b)
+	if err != nil {
+		return ai.Config{}, false
+	}
+	c, err := s.apiConfig(ctx, b)
+	return c, err == nil && c.Configured()
+}
+
+// infoTagConfigured: the info.tag use resolves to a model it can call (and tagging is not switched off: noInfoTag).
+func (s *Service) infoTagConfigured(ctx context.Context) bool {
+	_, ok := s.infoTagConfig(ctx)
+	return ok
 }
 
 // infoTagging: what an assistant conversation says is tagged here (a store that keeps the categories, a model for
@@ -95,15 +107,24 @@ func (s *Service) conversationUse(ctx context.Context, sid string) infoUse {
 
 // exitUse is text's information on its way out of conversation sid of track space (scenes 3, 4, 5 and 7): the
 // categories tagged of the text within infoTagExitTimeout, and its track's default categories. A track already
-// sensitive by default asks no model; with none set up the text carries its track's categories. A text that cannot be
-// tagged in time carries its conversation's categories when the conversation was tagged and none of its turns waits,
-// else it is taken for sensitive.
+// sensitive by default asks no model; with none set up the text carries its track's categories. In the main space
+// when info.tag runs through a CLI launcher (route=cli), the 3-second synchronous call almost always times out into
+// the same fallback, so exitUse skips it and uses the fallback directly while direct API routes keep synchronous
+// tagging. A text that cannot be tagged in time carries its conversation's categories when the conversation was tagged
+// and none of its turns waits, else it is taken for sensitive (except in the main space, which defaults to general).
 func (s *Service) exitUse(ctx context.Context, text, sid, space string) infoUse {
 	floor, known := s.trackFloor(ctx, space)
 	info := infoUse{Categories: floor, Known: known, SourceTrack: space, Rules: s.trackRules(ctx, space)}
 	text = strings.TrimSpace(text)
-	if !known || len(floor) > 0 || text == "" || !s.infoTagConfigured(ctx) {
+	if !known || len(floor) > 0 || text == "" {
 		return info
+	}
+	cfg, configured := s.infoTagConfig(ctx)
+	if !configured {
+		return info
+	}
+	if space == "" && cfg.RunLauncher != "" {
+		return s.exitUseFallback(ctx, info, sid, space)
 	}
 	cats, err := s.infoTag(ctx, infoTagClip(text), s.infoTagFocus(ctx, space), infoTagExitTimeout)
 	if err == nil || modelUnconfigured(err) {
@@ -111,6 +132,10 @@ func (s *Service) exitUse(ctx context.Context, text, sid, space string) infoUse 
 		return info
 	}
 	s.logf("info tag: a text leaving %q: %v", sid, infoTagFailure(err))
+	return s.exitUseFallback(ctx, info, sid, space)
+}
+
+func (s *Service) exitUseFallback(ctx context.Context, info infoUse, sid, space string) infoUse {
 	if space == "" && sid != "" {
 		// The main space is general by default: a text from one of its conversations that could not be tagged in
 		// time is used as general, not as sensitive. Taking it for sensitive asked the phone about nearly every

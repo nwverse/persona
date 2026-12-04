@@ -276,7 +276,8 @@ nonisolated struct AgentListProjection: Sendable {
         }
 
         var order: AgentListOrder {
-            AgentListOrder(isPinned: pinned, isMuted: muted, byRank: filter == .all && sort == "state", held: held,
+            AgentListOrder(isPinned: pinned, isMuted: muted, byRank: filter == .all && sort == "state",
+                           inLayout: filter == .all && sort == "structural", held: held,
                            heldJustFinished: heldJustFinished, heldSeen: heldSeen)
         }
 
@@ -494,7 +495,9 @@ nonisolated struct AgentListProjection: Sendable {
             let folders = complete.reduce(into: [String: AgentProjectFolder]()) { out, group in
                 if let folder = group.projectFolder { out[group.id] = folder }
             }
-            let groups = inHubOrder(SpaceGroup.build(result.unpinned, byProject: true), orders: settings.spaceOrders).map { group in
+            let built = SpaceGroup.build(result.unpinned, byProject: true)
+            let laidOut = settings.sort == "structural" ? inLayoutOrder(built, machines: input.machines) : inHubOrder(built, orders: settings.spaceOrders)
+            let groups = laidOut.map { group in
                 var group = group
                 // A folder's own group (`looseFolder`) is that folder's even where the complete rows joined it to a space.
                 group.projectFolder = folders[group.id] ?? group.looseFolder.map { AgentProjectFolder(machine: group.machineRef, cwd: $0, qualifier: nil) }
@@ -632,6 +635,21 @@ nonisolated struct AgentListProjection: Sendable {
             out.append(groups[heads[next].removeFirst()])
         }
         return out
+    }
+
+    /// Fixed Order's spaces (#21953): by their computer's place in the hub's list, then herdr's order of that
+    /// computer's spaces (`space_index`; its agents in no space after them), then by id, whatever their agents' state
+    /// or time. Pinned and muted spaces and the idle fold split them after this as they do in the other orders.
+    static func inLayoutOrder(_ groups: [SpaceGroup], machines: [Machine]) -> [SpaceGroup] {
+        var place: [MachineRef: Int] = [:]
+        for (index, machine) in machines.enumerated() where place[machine.ref] == nil { place[machine.ref] = index }
+        return groups.sorted { a, b in
+            let pa = place[a.machineRef] ?? .max, pb = place[b.machineRef] ?? .max
+            if pa != pb { return pa < pb }
+            let ia = a.spaceID == "-" ? Int.max : a.index, ib = b.spaceID == "-" ? Int.max : b.index
+            if ia != ib { return ia < ib }
+            return a.id < b.id
+        }
     }
 
     private static func latestFirst(_ groups: [SpaceGroup]) -> [SpaceGroup] {

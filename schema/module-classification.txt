@@ -31,6 +31,7 @@ module lark
 module mail
 module health
 module knowledge-ui
+module knowledge-history
 module office
 module screen-share
 module execution-pools
@@ -208,6 +209,8 @@ go server/internal/identity core
 go server/internal/imageorient core
 go server/internal/jsonsubset core
 go server/internal/kb core
+go server/internal/kb/historyconsent core
+go server/internal/kb/historyconsent/historyconsentadapt core
 go server/internal/kbwire core
 go server/internal/knowledgeuihost core
 go server/internal/larkhost core
@@ -309,6 +312,7 @@ go server/internal/teamdocs core
 go server/internal/terminalmaintenance core
 go server/internal/testhome core
 go server/internal/textfmt core
+go server/internal/textlang core
 go server/internal/tmux core
 go server/internal/tokenuse core
 go server/internal/toolcli core
@@ -371,7 +375,6 @@ apple apple/Vision core
 
 apple apple/Persona/App core
 apple apple/Persona/Calls voice
-apple apple/Persona/CarPlay voice
 apple apple/Persona/Code code-viewer
 apple apple/Persona/Debug core
 apple apple/Persona/DesignSystem core

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/deeplink"
@@ -170,6 +171,27 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.Model = strings.TrimSpace(t.Model)
 		t.Speed = strings.TrimSpace(t.Speed)
 		t.Permission = strings.TrimSpace(t.Permission)
+		if t.AgyMode != nil {
+			v := strings.TrimSpace(*t.AgyMode)
+			if !agentprompt.ValidAgyMode(v) {
+				return "", fmt.Errorf("task %d: agy_mode %q must be empty, %q, %q or %q", i+1, *t.AgyMode, agentprompt.AgyModeBoost, agentprompt.AgyModeGoal, agentprompt.AgyModeTeamwork)
+			}
+			if v != "" {
+				var extra []string
+				if scope == nil {
+					extra = append(extra, sessionID)
+				} else {
+					extra = append(extra, scope.task.Origin)
+					if scope.task.Supervision != nil {
+						extra = append(extra, scope.task.Supervision.Supervisor)
+					}
+				}
+				if origin, guest := s.taskOriginAndGuestFor(ctx, t, extra...); guest || origin == OriginInbox {
+					return "", fmt.Errorf("task %d: agy_mode is not allowed in %s conversations", i+1, agyRestrictionLabel(origin, guest))
+				}
+			}
+			t.AgyMode = &v
+		}
 		if t.Pool = strings.TrimSpace(t.Pool); t.Pool != "" {
 			if err := s.applyTaskPool(ctx, t); err != nil {
 				return "", fmt.Errorf("task %d: %w", i+1, err)
@@ -794,7 +816,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 // A supervisor can release a revised brief for the same work that was waiting for the owner or failed automatic
 // admission. Keep that plan's card and use the newly authorized prompt.
 func (s *Service) pendingPlanForRelease(ctx context.Context, release *TaskPlan) *TaskPlan {
-	if len(release.Tasks) != 1 || !canReusePendingCard(release.Tasks[0]) {
+	if len(release.Tasks) == 0 || slices.ContainsFunc(release.Tasks, func(t PlanTask) bool { return !canReusePendingCard(t) }) {
 		return nil
 	}
 	plans, err := s.automaticReleasePlans(ctx, release.Conversation)
@@ -803,8 +825,9 @@ func (s *Service) pendingPlanForRelease(ctx context.Context, release *TaskPlan) 
 	}
 	var pending *TaskPlan
 	for _, plan := range plans {
-		if len(plan.Tasks) != 1 || (plan.State != planOpen && !failedAutomaticRelease(plan)) ||
-			!samePendingWork(plan.Tasks[0], release.Tasks[0]) {
+		// A batch waiting for the owner's Start keeps its own controls.
+		singleOpen := plan.State == planOpen && len(plan.Tasks) == 1
+		if (!singleOpen && !failedAutomaticRelease(plan)) || !slices.EqualFunc(plan.Tasks, release.Tasks, samePendingWork) {
 			continue
 		}
 		if pending != nil {
@@ -816,7 +839,9 @@ func (s *Service) pendingPlanForRelease(ctx context.Context, release *TaskPlan) 
 }
 
 func failedAutomaticRelease(plan *TaskPlan) bool {
-	return plan.State == planStarted && len(plan.Tasks) == 1 && plan.Tasks[0].automaticStartFailed && plan.Tasks[0].TodoID == ""
+	return plan.State == planStarted && len(plan.Tasks) > 0 && !slices.ContainsFunc(plan.Tasks, func(t PlanTask) bool {
+		return !t.automaticStartFailed || t.TodoID != "" || t.Skipped || t.CoveredBy != nil
+	})
 }
 
 func canReusePendingCard(t PlanTask) bool {
@@ -852,6 +877,7 @@ func samePendingWork(pending, release PlanTask) bool {
 		pending.Supervisor == release.Supervisor && pending.Role == release.Role && pending.PartOf == release.PartOf &&
 		pending.Launcher == release.Launcher && pending.Model == release.Model && pending.Tier == release.Tier &&
 		pending.Effort == release.Effort && pending.Speed == release.Speed && reflect.DeepEqual(pending.Ultracode, release.Ultracode) &&
+		reflect.DeepEqual(pending.AgyMode, release.AgyMode) &&
 		slices.Equal(pending.After, release.After) && reflect.DeepEqual(pending.BlockedByPR, release.BlockedByPR) &&
 		reflect.DeepEqual(pending.Workspace, release.Workspace)
 }
@@ -936,6 +962,19 @@ func applyPlanEdit(t *PlanTask, e PlanTask) {
 	if e.Ultracode != nil {
 		t.Ultracode = e.Ultracode
 	}
+	if e.AgyMode != nil {
+		t.AgyMode = copyString(e.AgyMode)
+	}
+}
+
+func agyRestrictionLabel(origin string, guest bool) string {
+	if guest {
+		return "guest"
+	}
+	if origin == OriginInbox {
+		return "origin:inbox"
+	}
+	return "restricted"
 }
 
 func (s *Service) writePlanStartErr(w http.ResponseWriter, r *http.Request, err error) {
