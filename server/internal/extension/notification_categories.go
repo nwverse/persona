@@ -35,6 +35,15 @@ func init() {
 		// Declarative: a category is metadata the host reads; no method is called on the program for this point.
 		NeedsRPC: false,
 		Item: func(raw json.RawMessage) (string, error) {
+			// Check the raw object's keys against the schema's exact, case-sensitive property names before typed
+			// decoding. encoding/json's DisallowUnknownFields matches struct tags case-insensitively, so a key such
+			// as "Priority" binds to the `priority` tag instead of being rejected as additionalProperties:false;
+			// the exact-key presence lookup below would then miss it and an out-of-enum value (e.g. "P3") would
+			// bypass the priority validation. JSON Schema keys are case-sensitive, so an alias is an admission
+			// error regardless of the aliased value.
+			if err := checkNotificationCategoryKeys(raw); err != nil {
+				return "", err
+			}
 			var item wire.NotificationCategoryItem
 			if err := strict(raw, &item); err != nil {
 				return "", err
@@ -65,6 +74,33 @@ func init() {
 		},
 	}
 	catalogItemTypes["notification_categories"] = reflect.TypeFor[wire.NotificationCategoryItem]()
+}
+
+// notificationCategoryAllowedKeys are the exact JSON property names the
+// NotificationCategoryItem schema admits (additionalProperties: false). They are matched
+// case-sensitively: unlike encoding/json's struct-field matching, a schema key is an exact
+// token, so "Priority" is not the same property as "priority".
+var notificationCategoryAllowedKeys = map[string]struct{}{
+	"id":       {},
+	"title":    {},
+	"priority": {},
+}
+
+// checkNotificationCategoryKeys refuses any object key that is not an exact schema property,
+// including a case alias of an allowed key (for example "Priority" or "ID"). It runs before
+// the typed strict decode so the decoder's case-insensitive field matching cannot admit an
+// aliased key and let its value bypass the per-field validation.
+func checkNotificationCategoryKeys(raw json.RawMessage) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	for key := range fields {
+		if _, ok := notificationCategoryAllowedKeys[key]; !ok {
+			return fmt.Errorf("notification_categories: unknown field %q (keys are case-sensitive; allowed: id, title, priority)", key)
+		}
+	}
+	return nil
 }
 
 // NotificationCategories lists the manifest's declared alert categories (contributes.notification_categories), in
