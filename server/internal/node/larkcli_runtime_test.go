@@ -32,6 +32,7 @@ func TestLarkCLIShimProcess(t *testing.T) {
 
 func runtimeCLIRig(t *testing.T, mode string, space, remote bool) (*Node, *fakeHub, string, string, string) {
 	t.Helper()
+	needsLarkGateForCommand(t, "lark-cli api GET /documents/example")
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX wrapper integration")
 	}
