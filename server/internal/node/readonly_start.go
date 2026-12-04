@@ -13,7 +13,7 @@ func readonlyStartUnsupported() error {
 
 // codexReadonlyArgs constrains a terminal Codex without changing other modes or the launcher's own arguments.
 func (n *Node) codexReadonlyArgs(launcher string, argv []string, mode string) ([]string, error) {
-	if mode != "plan" {
+	if !codexModeIsReadOnly(mode) {
 		return argv, nil
 	}
 	if l, ok := n.managedLauncher(launcher); ok {
@@ -27,7 +27,7 @@ func (n *Node) codexReadonlyArgs(launcher string, argv []string, mode string) ([
 	}
 	// Codex 0.167 no longer accepts the thread API's legacy "untrusted" CLI policy.
 	// "never" disallows approval-based escalation out of the read-only sandbox.
-	return append(slices.Clone(argv), "--sandbox", "read-only", "--ask-for-approval", "never"), nil
+	return append(slices.Clone(argv), codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs()...), nil
 }
 
 func codexReadonlyConflict(argv []string) bool {
