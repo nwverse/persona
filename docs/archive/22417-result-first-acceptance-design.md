@@ -66,3 +66,18 @@ The owner identified the existing maintained design project. Its screens and all
 Differences are recorded in the private discrepancy ledger: project defaults are light while this card is dark; older derived palettes are not literal source tokens; generic Button weight is 500 while this card applies a normal-weight override; task-detail headings are not acceptance-tray headings; and an imported source screen's title does not accurately describe its PNG dimensions. Synthetic reference tasks are not substituted for the real task.
 
 The native HTML source and accurate-width pixel references were added to that same maintained project. No new project, design-system asset or theme was created. Readback confirms the existing design-system contents and project theme are unchanged. Uploaded pixel references were downloaded and compared, with no changed pixels. These resources are source/PNG imports, not model-generated redraws. Private account screenshots remain in the local complete review package, with an explicit placeholder in the external component copy. This does not change the owner-selection or implementation gates.
+
+## Blurry image evidence
+
+Include image fidelity in the same screenshot-enlargement scope. Source trace at `a13bdd09e9`:
+
+- `web/src/views/assistant/AcceptanceEvidence.tsx:118` uses `fileThumbURL` with no size override, a fixed `h-24` height and intrinsic aspect-ratio width. It supplies neither `srcSet` nor DPR-aware sizing. Wide screenshots can therefore enlarge a small bitmap even before the proposed larger layout.
+- `web/src/lib/api.ts:581` defaults the requested longest edge to 256 pixels. `server/internal/hub/download.go:172` forwards the size to the node. `server/internal/proto/download.go:46` defines the default 256 and maximum 1024.
+- `server/internal/node/thumb.go:74` applies the default and size limits; line 101 selects the image decoder. Lines 183–192 fit the longest edge and resample; lines 195–199 encode opaque images as JPEG at quality 82. Thus an opaque text screenshot loses resolution and may also gain compression artifacts.
+- `web/src/views/assistant/AcceptanceEvidence.tsx:93` already opens the authenticated file panel. `web/src/views/session/files/FileView.tsx:67` obtains original image bytes, and lines 714–756 use those bytes for the image and larger viewer unless decoding requires a fallback. Preserve this path and make original-size viewing discoverable.
+
+Private serving measurements confirm 256-pixel-wide evidence bitmaps displayed wider than 256 CSS pixels, with no `srcset`. Exact task data, screenshots and readouts stay in the private review package. Browser zoom and available card width affect the measured display width; do not present the reported approximate width as a reproduced exact measurement.
+
+Proposed behavior for both current candidates: use the original PNG for enlarged screenshot evidence, keeping its aspect ratio and the existing authenticated viewer. If a later implementation uses size candidates instead, select against rendered CSS width multiplied by DPR and use the original beyond the thumbnail ceiling. A 1024-pixel thumbnail alone cannot cover every wide high-DPR card. Do not modify the global thumbnail encoder merely to repair this card.
+
+Focused regression coverage after owner selection must exercise a wide text screenshot, DPR 1/2, narrow layout, failed image loading, and opening the original; removing the source-selection fix must fail its regression. Local source-swap comparisons are prototype evidence only. Actual repaired serving before/after screenshots remain a deployment checkpoint.
