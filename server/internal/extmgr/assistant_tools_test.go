@@ -34,6 +34,7 @@ import (
 func serveMCPToolsExtensionForTest() {
 	logPath := os.Getenv("MCP_TOOLS_FIXTURE_LOG")
 	doLogPath := os.Getenv("MCP_TOOLS_DO_LOG")
+	doCtxLogPath := os.Getenv("MCP_TOOLS_DO_CTX_LOG")
 	appendFixtureLine := func(path, line string) {
 		if path == "" || line == "" {
 			return
@@ -49,9 +50,12 @@ func serveMCPToolsExtensionForTest() {
 		Namespaces: map[string]pserve.Handler{
 			"mcp_tools": func(ctx context.Context, method string, params json.RawMessage) (any, error) {
 				var p struct {
-					Contribution string          `json:"contribution"`
-					Args         json.RawMessage `json:"args"`
-					RequestID    string          `json:"request_id"`
+					Contribution   string          `json:"contribution"`
+					Args           json.RawMessage `json:"args"`
+					RequestID      string          `json:"request_id"`
+					Categories     []string        `json:"categories"`
+					ConversationID string          `json:"conversation_id"`
+					OriginDeviceID string          `json:"origin_device_id"`
 				}
 				if err := json.Unmarshal(params, &p); err != nil {
 					return nil, err
@@ -104,6 +108,17 @@ func serveMCPToolsExtensionForTest() {
 					}
 				case "do":
 					appendFixtureLine(doLogPath, p.RequestID)
+					if doCtxLogPath != "" {
+						// One JSON record per do so a late-approved write's wire context can be asserted even when the
+						// Apply runs under a bare resolution context after a clarification.
+						rec, _ := json.Marshal(struct {
+							RequestID      string   `json:"request_id"`
+							Categories     []string `json:"categories"`
+							ConversationID string   `json:"conversation_id"`
+							OriginDeviceID string   `json:"origin_device_id"`
+						}{p.RequestID, p.Categories, p.ConversationID, p.OriginDeviceID})
+						appendFixtureLine(doCtxLogPath, string(rec))
+					}
 					var doArgs struct {
 						DoFail bool `json:"do_fail"`
 					}
@@ -128,6 +143,7 @@ func installMCPToolsExtension(t *testing.T, h *Manager) string {
 	t.Helper()
 	callLog := filepath.Join(t.TempDir(), "mcp-tools-calls.log")
 	doLog := filepath.Join(filepath.Dir(callLog), "mcp-tools-do.log")
+	doCtxLog := filepath.Join(filepath.Dir(callLog), "mcp-tools-do-ctx.log")
 	platform := runtime.GOOS + "-" + runtime.GOARCH
 	manifest := fmt.Sprintf(`{
   "manifest_version": 1,
@@ -160,7 +176,7 @@ func installMCPToolsExtension(t *testing.T, h *Manager) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	launcher := fmt.Sprintf("#!/bin/sh\nMCP_TOOLS_FIXTURE_LOG=%q MCP_TOOLS_DO_LOG=%q PERSONA_TEST_PLUGIN=mcptools exec %q \"$@\"\n", callLog, doLog, self)
+	launcher := fmt.Sprintf("#!/bin/sh\nMCP_TOOLS_FIXTURE_LOG=%q MCP_TOOLS_DO_LOG=%q MCP_TOOLS_DO_CTX_LOG=%q PERSONA_TEST_PLUGIN=mcptools exec %q \"$@\"\n", callLog, doLog, doCtxLog, self)
 	if err := os.WriteFile(filepath.Join(dir, "mcptest"), []byte(launcher), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -175,6 +191,44 @@ func installMCPToolsExtension(t *testing.T, h *Manager) string {
 // mcpWriteDoLogPath returns the mcp_tools.do request-id log installMCPToolsExtension put next to the call log.
 func mcpWriteDoLogPath(callLog string) string {
 	return filepath.Join(filepath.Dir(callLog), "mcp-tools-do.log")
+}
+
+// mcpWriteDoCtxLogPath returns the JSONL log of each do's wire call context (categories/conversation/device).
+func mcpWriteDoCtxLogPath(callLog string) string {
+	return filepath.Join(filepath.Dir(callLog), "mcp-tools-do-ctx.log")
+}
+
+// mcpWriteDoCtxRecord is one mcp_tools.do context record written by the mcptools fixture.
+type mcpWriteDoCtxRecord struct {
+	RequestID      string   `json:"request_id"`
+	Categories     []string `json:"categories"`
+	ConversationID string   `json:"conversation_id"`
+	OriginDeviceID string   `json:"origin_device_id"`
+}
+
+// readMCPWriteDoCtxRecords reads the do context JSONL, one record per mcp_tools.do run, in order.
+func readMCPWriteDoCtxRecords(t *testing.T, path string) []mcpWriteDoCtxRecord {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		t.Fatal(err)
+	}
+	var out []mcpWriteDoCtxRecord
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var rec mcpWriteDoCtxRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("parse do context record %q: %v", line, err)
+		}
+		out = append(out, rec)
+	}
+	return out
 }
 
 // countMCPWriteRequestIDs reads the do log and returns the request ids of the form mt_<32 hex> it contains, in

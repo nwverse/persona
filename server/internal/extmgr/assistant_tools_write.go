@@ -1,9 +1,12 @@
 package extmgr
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -117,23 +120,39 @@ func (h *Manager) callMCPWrite(ctx context.Context, by asker, t offeredTool, arg
 	// exactly as the subscription and connector prepared cards scope theirs.
 	repScope := by.machine + "\x00" + by.session + "\x00mcp_tools\x00" + name
 
+	// Snapshot the calling conversation's connector context BEFORE the card waits. When the owner asks a question or
+	// the original turn detaches, the coordinator runs Apply later with the owner-resolution context
+	// (server/internal/assistant/approval_resolve.go), which carries no connector CallContext; building the do
+	// params from the Apply ctx would drop categories, conversation_id and origin_device_id. The single do must carry
+	// the same original context the describe/call did.
+	callCC, callCCOK := connector.CallContextOf(ctx)
+
 	outcome, err := h.waitPrepared(ctx, ix, approval.Operation{
 		Replacement: repScope,
 		Denied:      mcpWriteDeniedText,
 		Unanswered:  unansweredText,
 		Apply: func(actx context.Context, _ proto.Resolution) (string, error) {
+			// approval.Operation requires Apply to recheck current state immediately before changing anything. The
+			// card was built from the call-time offeredTool snapshot; while it waits the contribution can be switched
+			// off, replaced by an upgrade/manifest change or shadowed by another offer. Re-resolve the live offer and
+			// use the live program, so a stale proposal never invokes the captured write.
+			proc, err := h.recheckMCPWriteOffer(actx, t)
+			if err != nil {
+				return "", err
+			}
 			doParams := wire.MCPToolDoParams{
 				Contribution: t.item.ID,
 				Args:         wire.MCPToolArguments(args),
 				RequestID:    requestID,
 			}
-			attachMCPToolDoCallContext(actx, &doParams)
+			attachMCPWriteDoContext(callCC, callCCOK, &doParams)
 			dctx, cancel := context.WithTimeout(actx, mcpToolCallTimeout)
 			defer cancel()
 			var raw json.RawMessage
 			// The same per-call two-minute override as reads: an mcp_tools-only package has no Spec.CallTimeout and
-			// the host default is 30s.
-			if err := hp.proc.Call(host.WithCallTimeout(dctx, mcpToolCallTimeout), extwire.MCPToolsDoMethod, doParams, &raw); err != nil {
+			// the host default is 30s. Call the live proc from the recheck; Proc.Call itself holds and starts an
+			// on_call program, including after a clarified card's original wait released its call-time Hold.
+			if err := proc.Call(host.WithCallTimeout(dctx, mcpToolCallTimeout), extwire.MCPToolsDoMethod, doParams, &raw); err != nil {
 				return "", err
 			}
 			var result wire.MCPToolCallResult
@@ -181,15 +200,58 @@ func attachMCPToolCallContext(ctx context.Context, params *wire.MCPToolCallParam
 	params.OriginDeviceID = wire.ConnectorOriginDeviceID(cc.OriginDeviceID)
 }
 
-// attachMCPToolDoCallContext is the do-params counterpart of attachMCPToolCallContext.
-func attachMCPToolDoCallContext(ctx context.Context, params *wire.MCPToolDoParams) {
-	cc, ok := connector.CallContextOf(ctx)
+// attachMCPWriteDoContext copies the snapshot of the original calling conversation's context onto do params. The
+// snapshot is taken before the card waits because the final Apply can run under the later owner-resolution context
+// (after a clarification or detach), which carries no connector CallContext; the write must still be attributed to
+// the conversation that asked for it.
+func attachMCPWriteDoContext(cc connector.CallContext, ok bool, params *wire.MCPToolDoParams) {
 	if !ok {
 		return
 	}
-	params.Categories = cc.Categories
+	params.Categories = slices.Clone(cc.Categories)
 	params.ConversationID = wire.ConnectorConversationID(cc.ConversationID)
 	params.OriginDeviceID = wire.ConnectorOriginDeviceID(cc.OriginDeviceID)
+}
+
+// recheckMCPWriteOffer is the Apply-time recheck approval.Operation requires immediately before changing anything.
+// callMCPWrite built its card from an offeredTool snapshot at call time; while the owner reads the card or asks a
+// question the live registry can change: the contribution can be switched off, the package upgraded or its manifest
+// replaced (new version, access or declaration), or the name taken by another offer. It re-resolves the tool from the
+// live registry and verifies the same extension identity/version, the exact write contribution and a live program.
+// A mismatch returns approval.ErrStale (the card no longer proposes the current action) or approval.ErrNotApplied
+// (the offer is still current but its program is unavailable); the prepared-approval coordinator and callMCPWrite
+// map both to a "nothing was applied; ask for a fresh approval" result. On success it returns the live process so
+// Apply never calls the handle captured at call time.
+func (h *Manager) recheckMCPWriteOffer(ctx context.Context, captured offeredTool) (*host.Proc, error) {
+	name := string(captured.item.ID)
+	fresh, ok := h.offered(ctx, name, true)
+	if !ok {
+		return nil, fmt.Errorf("%w: tool %s is no longer offered to the assistant", approval.ErrStale, name)
+	}
+	curRec, oldRec := fresh.ext.Record, captured.ext.Record
+	if curRec.ID != oldRec.ID || curRec.Version != oldRec.Version {
+		return nil, fmt.Errorf("%w: %s is now served by %s@%s but the card was prepared for %s@%s",
+			approval.ErrStale, name, curRec.ID, curRec.Version, oldRec.ID, oldRec.Version)
+	}
+	if fresh.item.ID != captured.item.ID || fresh.item.Access != wire.MCPToolAccessWrite {
+		return nil, fmt.Errorf("%w: contribution %s is no longer the approved write tool", approval.ErrStale, name)
+	}
+	if !sameMCPWriteContribution(fresh.item, captured.item) {
+		return nil, fmt.Errorf("%w: contribution %s changed after the card was prepared", approval.ErrStale, name)
+	}
+	hp := h.extensions.get(curRec.ID)
+	if hp == nil || hp.proc == nil {
+		return nil, fmt.Errorf("%w: extension %s's program is not available", approval.ErrNotApplied, curRec.ID)
+	}
+	return hp.proc, nil
+}
+
+// sameMCPWriteContribution reports whether the live manifest item is the exact contribution the card was built from.
+// The input schema is compared as its raw JSON bytes; a replaced declaration (description, agents flag or schema)
+// makes the pending card stale even when id, access and version happen to match.
+func sameMCPWriteContribution(a, b wire.MCPToolItem) bool {
+	return a.ID == b.ID && a.Access == b.Access && a.Agents == b.Agents &&
+		a.Description == b.Description && bytes.Equal(a.InputSchema, b.InputSchema)
 }
 
 // mcpWriteCallError maps a describe/do dispatch failure to model-facing text with the tool name, keeping a program
