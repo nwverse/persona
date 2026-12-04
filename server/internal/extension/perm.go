@@ -720,7 +720,7 @@ func explainWith(l i18n.Lang, m *Manifest, config json.RawMessage, ts Translatio
 	}
 	var agentMCPTools []MCPToolItem
 	for _, t := range m.MCPTools() {
-		if t.Agents {
+		if mcpToolReachesAgents(t) {
 			agentMCPTools = append(agentMCPTools, t)
 		}
 	}
