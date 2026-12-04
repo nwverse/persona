@@ -2398,3 +2398,8 @@ conversation found", a root account's bypass refused, another account). Carry th
 never name Claude Code's own `~/.claude` as `CLAUDE_CONFIG_DIR` (a second `.claude.json`, another keychain login on a
 Mac). When such a start fails, return a coded refusal with the reason: an uncoded error reaches the apps as a 502
 "the computer could not do it", and the reason is lost.
+- Claude Code writes "No response requested." (model `<synthetic>`, zero usage) itself when a conversation it resumes
+  ends on a user line, a meta one included: a branch copied up to a reminder queued during the turn showed it before
+  the user's first message (#23005). End such a copy on the reply. Don't hide the line in the transcript reader: the
+  same placeholder text is a signal for a supervised turn that ended with only a placeholder (#18675) and for a
+  channel asking again.
