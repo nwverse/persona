@@ -169,6 +169,7 @@ import { sessionMarkName } from "../../ui/AgentMark";
 import { avatarParts, CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
 import { sessionAgentName } from "../../lib/agent-kind";
 import { AssistantActionBar, DayLine, FeedLineView, QuickResultCard, RouteChip } from "../assistant/Tasks";
+import type { DecisionScroll } from "../assistant/decision-scroll";
 import { groupAssistantLines, HandoffFeedRun, HandoffGroupStateContext, InboxForwardFeedRun } from "../assistant/Handoff";
 import { decisionKey, taskDecisionCards, type DecisionCard } from "../../lib/decision-pager";
 import { isConversationReplyCard } from "../../lib/decision-details";
@@ -1070,6 +1071,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, []);
   const atEnd = useRef(true);
   const scrollMode = useRef<ScrollMode>("following");
+  const decisionScroll = useRef<DecisionScroll>(null);
   const scrollWriter = useRef(createScrollWriterState(0));
   const setScrollTop = useCallback((el: HTMLElement, nextTop: number) => writeScrollTop(el, nextTop, scrollWriter.current), []);
   // the jump's smooth scroll running: its first frames, a few px off the end, do not start following again
@@ -1583,43 +1585,45 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const sc = scroller.current;
     if (!sc) return;
     const size = () => ({ scrollHeight: sc.scrollHeight, clientHeight: sc.clientHeight });
-    const leave = () => follow(false);
-    const userScrolls = () => {
+    const userScrolls = (leaving: boolean, movement: number | KeyboardEvent) => {
+      const wasJump = scrollMode.current === "jumping_to_end";
       if (isMain) kept.current.place = undefined;
       cancelNavigation();
+      if (leaving || wasJump) follow(false);
+      if (!detached && decisionScroll.current?.input(sc, movement)) {
+        follow(true);
+        setScrollTop(sc, sc.scrollHeight);
+      }
     };
     // a wheel or a finger scrolling a folded message (fold-scroll.tsx) stays in it: the chat does not move
     const wheel = (e: WheelEvent) => {
       if (!e.deltaY || scrollsAFold(e.target, sc, e.deltaY)) return;
-      const wasJump = scrollMode.current === "jumping_to_end";
-      userScrolls();
-      if (wasJump || (atEnd.current && leavesOnWheel({ deltaX: e.deltaX, deltaY: e.deltaY, ...size() }))) leave();
+      userScrolls(atEnd.current && leavesOnWheel({ deltaX: e.deltaX, deltaY: e.deltaY, ...size() }),
+        Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : 0);
     };
     let startY: number | null = null;
-    const touchStart = (e: TouchEvent) => (startY = e.touches[0]?.clientY ?? null);
+    let lastY: number | null = null;
+    const touchStart = (e: TouchEvent) => { startY = lastY = e.touches[0]?.clientY ?? null; };
     const touchMove = (e: TouchEvent) => {
       const y = e.touches[0]?.clientY;
-      if (startY === null || y === undefined || y === startY || scrollsAFold(e.target, sc, startY - y)) return;
-      const wasJump = scrollMode.current === "jumping_to_end";
-      userScrolls();
-      if (wasJump || (atEnd.current && leavesOnTouch({ startY, y, ...size() }))) leave();
+      if (startY === null || lastY === null || y === undefined) return;
+      const movement = lastY - y;
+      lastY = y;
+      if (!movement || scrollsAFold(e.target, sc, movement)) return;
+      userScrolls(atEnd.current && leavesOnTouch({ startY, y, ...size() }), movement);
     };
     const key = (e: KeyboardEvent) => {
       const t = e.target instanceof Element ? e.target : null;
       if (t?.closest("input, textarea, [contenteditable=true]")) return;
       if (!["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(e.key) || e.defaultPrevented) return;
-      const wasJump = scrollMode.current === "jumping_to_end";
-      userScrolls();
-      if (wasJump || (atEnd.current && leavesOnKey({ key: e.key, ...size() }))) leave();
+      userScrolls(atEnd.current && leavesOnKey({ key: e.key, ...size() }), e);
     };
     const down = (e: PointerEvent) => {
       dragging.current = isScrollbarPointerEvent(sc, e);
       pointerButtons.current = typeof e.buttons === "number" ? e.buttons : undefined;
       if (dragging.current) {
         suppressAutoEarlier.current = false;
-        const wasJump = scrollMode.current === "jumping_to_end";
-        userScrolls();
-        if (wasJump) leave();
+        userScrolls(false, 0);
       }
     };
     const up = () => {
@@ -1656,7 +1660,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("keydown", key);
     };
-  }, [follow, scrollEl, cancelNavigation, isMain]);
+  }, [follow, scrollEl, cancelNavigation, isMain, detached, setScrollTop]);
 
   const loadEarlierNearTop = () => {
     const el = scroller.current;
@@ -1705,6 +1709,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         follow(false);
       }
     } else if (!detached && !anchor.current && !jumping.current && scrollMode.current !== "landing_target" && !kept.current.place && (nonScrollable || followsAgain({ gap, delta }))) follow(true);
+    if (!detached && decisionScroll.current?.moved(el, delta, scrollMode.current, dragging.current && pointerButtons.current !== 0)) {
+      setScrollTop(el, height);
+    }
     if (returnPlace && !atEnd.current && delta < 0 && gap > CHAT_PLACE_BOTTOM_GAP) dismissReturnPlace();
     captureReadingAnchor(el);
     loadEarlierNearTop();
@@ -1718,20 +1725,24 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tr.items, tr.loading, tr.replacing, earlier.stretches, earlier.hasMore, earlier.loadingEarlier, earlier.loadEarlier, earlier.due]);
 
-  const toEnd = () => {
+  const toEnd = useCallback(() => {
     dismissReturnPlace();
     if (isMain) kept.current.place = undefined;
     cancelNavigation();
     clearAtQuery(undefined, undefined, syncRouteAfterReplace);
     first.current = false;
+    const followJump = () => {
+      follow(true);
+      decisionScroll.current?.end();
+    };
     const el = scroller.current;
     if (!el) {
-      follow(true);
+      followJump();
       return;
     }
     if (closeWindow()) {
       suppressAutoEarlier.current = true;
-      follow(true);
+      followJump();
       return;
     }
     const aim = () => Math.max(0, el.scrollHeight - el.clientHeight);
@@ -1747,7 +1758,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       gliding.current = null;
       setScrollTop(el, aim());
       flushJumpSettled();
-      follow(true);
+      followJump();
       setScrollTop(el, aim());
     };
     scrollMode.current = "jumping_to_end";
@@ -1783,7 +1794,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         scrollWriter.current.lastTop = top;
       },
     });
-  };
+  }, [cancelNavigation, closeWindow, dismissReturnPlace, flushJumpSettled, follow, isMain, setScrollTop, startGlide]);
 
   // ── sending ──
   // Recent delivered payloads (keyed by client_msg_id) let compact-and-resend replay the exact text + image bytes;
@@ -3215,10 +3226,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // with the plan's pill showing, "Jump to bottom" goes beside it (over the chat, they hid each other); the pill keeps
   // one wrapper either way, so a flyout pinned open on it stays when the reader scrolls
   const jumpInDock = Boolean(planPill) || inBarRow;
-  const pills = planPill || (inBarRow && (away || detached)) ? (
+  const jumpText = away || detached ? jumpLabel(newSince) : "";
+  const inlineJump = useMemo(() => jumpText && <JumpPill label={jumpText} onClick={toEnd} inline />, [jumpText, toEnd]);
+  const pills = planPill || (inBarRow && inlineJump) ? (
     <div className={cx("flex shrink-0 items-center gap-2", !inBarRow && "flex-1 justify-center")} data-plan-pills>
       {planPill}
-      {(away || detached) && <JumpPill label={jumpLabel(newSince)} onClick={toEnd} inline />}
+      {inlineJump}
     </div>
   ) : null;
   // the header and the composer are memoized (a transcript push changes neither): what they get stays the same object
@@ -3296,6 +3309,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     lookup: taskSessionLookup(s), feed: taskFeed, plans: decisionPlans, cards: decisionSlots,
   }) : []);
   const taskDecisions = useMemo(() => allTaskDecisions.filter(({ interaction }) => !elsewhere(interaction)), [allTaskDecisions, elsewhere]);
+  // Use the capsule row's existing height so Jump to Bottom cannot cover the last line or resize the viewport.
+  const jumpByDecision = !jumpInDock && !takeover && !picker && !composerLockedByHistory && (turnSplit.turn.length > 0 || taskDecisions.length > 0);
   const taskDecisionKeys = useMemo(() => new Set(taskDecisions.map(({ interaction }) => decisionKey(interaction))), [taskDecisions]);
   const stacked = useMemo(() => turnSplit.rest.filter((ix) => !taskDecisionKeys.has(decisionKey(ix))), [turnSplit.rest, taskDecisionKeys]);
   const trayAsks = useMemo(() => (assistant ? splitTurnAsks(interactions, mid, sid).rest : interactions), [assistant, interactions, mid, sid]);
@@ -3764,7 +3779,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           </Suspense>
         )}
         </ChatActionsContext.Provider>
-        {(away || detached) && !jumpInDock && <JumpPill label={jumpLabel(newSince)} onClick={toEnd} />}
+        {jumpText && !jumpInDock && !jumpByDecision && <JumpPill label={jumpText} onClick={toEnd} />}
         {returnPlace && !search.open && !picked && (
           <ReadingPositionPill onReturn={() => void restoreReadingPlace(returnPlace)} onDismiss={dismissReturnPlace} lower={Boolean(tr.notLive || refreshFailed)} />
         )}
@@ -3812,7 +3827,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           <>
             <AssistantActionBar key={sid} conversation={sid} ownAsks={actionBarAsks} turnAsks={turnSplit.turn} taskDecisions={taskDecisions}
               focusDecision={commandReveal?.pending ? `${commandReveal.id}\0c${commandReveal.seq}` : routeCardKey}
-              inCall={takeover} turnItems={turnSplit.turn.length ? tr.items : undefined} openDecisionSource={openDecisionSource} sourceOpen={decisionDrill !== null} />
+              inCall={takeover} turnItems={turnSplit.turn.length ? tr.items : undefined} openDecisionSource={openDecisionSource} sourceOpen={decisionDrill !== null}
+              decisionScroll={decisionScroll} jump={jumpByDecision ? inlineJump : undefined} />
             {!takeover && <RouteChip conversation={sid} />}
             {/* items handed to this conversation that are still open: "Wrap up" asks it for the final write-back (#5932) */}
             {!takeover && isMain && <Suspense fallback={null}><LazyWrapUpChips conversation={sid} /></Suspense>}

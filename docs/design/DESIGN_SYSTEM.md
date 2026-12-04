@@ -2834,8 +2834,8 @@ Kinds: questions, plan approvals, tool approvals, secret entry, MCP forms, and w
   they sat only in the closed Needs you tray, and an owner waited minutes on an approval no screen in the chat showed).
   Needs you still counts them, and its row for one closes the tray onto the card instead of drawing it a second time.
   On the web, a card the conversation's own turn waits on (its own session's request, not one of a worker or side
-  session folded under it: `lib/turn-asks.ts`, #11794) opens in To Decide by default (#12857). Only the owner can fold
-  the pager. Cards from workers or side sessions outside its tasks continue to use the waiting stack and the tray.
+  session folded under it: `lib/turn-asks.ts`, #11794) opens in To Decide by default (#12857). Cards from workers or
+  side sessions outside its tasks continue to use the waiting stack and the tray.
   **To Decide** (iOS and iPadOS #12831, Web #12857): in an assistant conversation the conversation's own cards and its tasks'
   questions and approvals are one pager over the composer (`QuestionDock`), opened from a **To Decide** entry (zh-Hans
   待选择, `QuestionDockEntry`) first in the row of entries, drawn as they are (`DockCapsule`, the needs-you tone; the
@@ -2850,10 +2850,15 @@ Kinds: questions, plan approvals, tool approvals, secret entry, MCP forms, and w
   ("Reply in Chat Instead", Deny, send it back); every other card keeps the rule below (Skip where the request can be
   cancelled). A Needs You row for the conversation's own card closes the tray and opens the pager on that card; the
   pager and a tray show one at a time, the pager stepping aside while a tray is open. The iOS pager is capped as a lone
-  question card (#6277), owns the grabber (#12306), and in a voice call stays open at half the page. The Web pager scrolls inside the composer's existing height limit. The three numbers
-  are To Decide (the pager's cards), Needs you (its rows) and, in an Agent's chat, "N pending". An Agent's chat keeps the
-  stack; the wrap-up chips stay chips after the entries. The two paragraphs below describe older stacks on Android, Web and iOS
-  before #12831.
+  question card (#6277), owns the grabber (#12306), and in a voice call stays open at half the page. The Web pager
+  scrolls inside the composer's existing height limit. Reading upward more than 60 pixels from the end folds an
+  open pager into the entry to give the reply more room, unless a control in the card has focus (#22140). Returning
+  to the end or using Jump to Bottom reopens a pager folded by scrolling and keeps the newest line above it. A
+  manual fold stays folded, and opening the pager by hand while reading keeps it open until the next upward scroll.
+  With a pending decision, Jump to Bottom shares an existing dock row below the transcript so the tail stays clear.
+  The three numbers are To Decide (the pager's cards), Needs you (its rows) and, in an Agent's chat, "N pending".
+  An Agent's chat keeps the stack, and the wrap-up chips stay chips after the entries. The two paragraphs below
+  describe older stacks on Android, Web and iOS before #12831.
   In an Agent's chat on the web, the stack holds the conversation's own cards alone, as one slot: its first card with
   "2 / 6" (where it stands in the run), the next taking its place when it is answered, and what was just answered one
   line over it that goes 3 seconds after the last answer (details with the interaction cards in `docs/web/web.md`).

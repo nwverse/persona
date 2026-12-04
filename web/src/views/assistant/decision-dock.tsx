@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { decisionKey, decisionPosition, type DecisionCard } from "../../lib/decision-pager";
 import type { QuestionDraft } from "../chat/decision-card";
 
@@ -14,7 +14,7 @@ export function useDecisionPager(cards: readonly DecisionCard[], focus?: string,
     const index = targetId ? findCardIndex(cards, targetId) : -1;
     return index >= 0 ? { key: decisionKey(cards[index].interaction), index } : { index: 0 };
   });
-  const [collapsedKey, setCollapsedKey] = useState<string | undefined>(undefined);
+  const [fold, setFold] = useState<{ key: string; reason: "manual" | "scroll" }>();
   const drafts = useRef(new Map<string, QuestionDraft>()).current;
   const handledFocus = useRef(new Set<string>());
   const markHandled = (value: string | undefined) => {
@@ -30,14 +30,18 @@ export function useDecisionPager(cards: readonly DecisionCard[], focus?: string,
   const at = decisionPosition(keys, selection.key, selection.index);
   const rememberedIndex = Math.max(at, 0);
   const key = keys[at];
-  const collapsed = collapsedKey !== undefined && keys.includes(collapsedKey);
-  const collapsedAt = collapsedKey === undefined ? -1 : keys.indexOf(collapsedKey);
+  const collapsedAt = fold ? keys.indexOf(fold.key) : -1;
+  const collapsed = collapsedAt >= 0 ? fold?.reason : undefined;
+  const open = useCallback(() => setFold(undefined), []);
+  const collapseForScroll = useCallback(() => {
+    if (key !== undefined) setFold((current) => current ?? { key, reason: "scroll" });
+  }, [key]);
 
   useEffect(() => {
     if (selection.key !== key || selection.index !== rememberedIndex) setSelection({ key, index: rememberedIndex });
-    if (!collapsed && collapsedKey !== undefined) setCollapsedKey(undefined);
+    if (collapsedAt < 0 && fold) open();
     for (const draft of drafts.keys()) if (!keys.includes(draft)) drafts.delete(draft);
-  }, [collapsed, collapsedKey, drafts, key, keys, rememberedIndex, selection.index, selection.key]);
+  }, [collapsedAt, drafts, fold, key, keys, open, rememberedIndex, selection.index, selection.key]);
 
   useEffect(() => {
     if (!focus || !targetId || handledFocus.current.has(focus)) return;
@@ -45,9 +49,9 @@ export function useDecisionPager(cards: readonly DecisionCard[], focus?: string,
     if (index < 0) return;
     markHandled(focus);
     setSelection((prev) => (prev.key === keys[index] && prev.index === index ? prev : { key: keys[index], index }));
-    setCollapsedKey(undefined);
+    open();
     onFocus?.();
-  }, [cards, focus, keys, onFocus, targetId]);
+  }, [cards, focus, keys, onFocus, open, targetId]);
 
   function go(index: number) {
     markHandled(focus);
@@ -59,17 +63,16 @@ export function useDecisionPager(cards: readonly DecisionCard[], focus?: string,
     if (index < 0) return false;
     markHandled(focus);
     setSelection({ key: keys[index], index });
-    setCollapsedKey(undefined);
+    open();
     return true;
   }
 
   return {
-    at, key, card: cards[at], count: keys.length, collapsed, drafts, go, reveal,
+    at, key, card: cards[at], count: keys.length, collapsed, drafts, go, reveal, open, collapseForScroll,
     arrived: collapsed ? keys.length - collapsedAt - 1 : 0,
-    open: () => setCollapsedKey(undefined),
     collapse: () => {
       markHandled(focus);
-      if (key !== undefined) setCollapsedKey(key);
+      if (key !== undefined) setFold({ key, reason: "manual" });
     },
   };
 }
