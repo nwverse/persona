@@ -59,6 +59,7 @@ import type { ExtensionOpenTarget } from '../core/ExtensionLinks';
 import { ComputerScreenPage } from '../components/ComputerScreenPage';
 import { ComputerScreenPipOverlay } from '../components/ComputerScreenPipOverlay';
 import { computerScreenPip } from '../models/ComputerScreenPip';
+import { DemoRepository } from '../models/DemoRepository';
 import { isPairingAddress } from '../core/WireCompatibility';
 import { decodeContinuationState } from '../core/ContinuationState';
 import { detectBarcode, scanBarcode, scanCore } from '@kit.ScanKit';
@@ -2620,11 +2621,19 @@ struct Index {
     if (top >= 0 && names[top] === 'computer' && this.stack.getParamByIndex(top) === param) return;
     this.stack.pushPath({ name: 'computer', param: param }); this.savePath();
   }
-  private handBackComputerSession(session: ResourceRow): void {
-    const owner = this.detailModel.connected ? this.detailModel : this.model;
-    if (session.id && owner.connected) {
-      owner.send(undefined, tr('screen_handback_message')).catch((): void => {});
-    }
+  private async handBackComputerSession(session: ResourceRow): Promise<void> {
+    if (!session.id) return;
+    try {
+      const owner = this.model.directoryOwnerFor(session) || await this.model.viewFor(session);
+      if (!owner.connected && !owner.demo) return;
+      const text = tr('screen_handback_message');
+      const repo = owner.repo();
+      if (owner.demo && repo instanceof DemoRepository) {
+        repo.sendLocal(session, text);
+        return;
+      }
+      await repo.send(session, text, util.generateRandomUUID(), '', []);
+    } catch (_) { /* ignore handback failure if session or hub closed */ }
   }
   private selectedComputer(): ResourceRow | undefined {
     return this.detailModel.selectedScreenMachine();
@@ -5832,7 +5841,7 @@ struct Index {
           }, onMinimizePip: () => {
             if (this.activeChild === this.childKey(name, param)) { this.stack.pop(); this.savePath(); }
           }, onHandBack: (session: ResourceRow) => {
-            this.handBackComputerSession(session);
+            void this.handBackComputerSession(session);
             if (this.activeChild === this.childKey(name, param)) { this.stack.pop(); this.savePath(); }
           }, onClose: () => { if (this.activeChild === this.childKey(name, param)) { this.stack.pop(); this.savePath(); } } })
         else this.targetLoading(name, param)

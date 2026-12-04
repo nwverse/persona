@@ -482,13 +482,32 @@ test('ComputerScreen One-Tap Lock, Biometric Unlock audit POST (empty body), Cli
     assert.equal(clipPost.method, 'POST');
     assert.deepEqual(JSON.parse(clipPost.body), { text: 'hello mac' });
 
-    // Phone Screen Link start -> windows -> place -> stop
+    // Phone Screen Link start -> display crop matches ID '2' (no 'm:' prefix!) -> windows -> place -> stop
     assert.equal(await screen.startPhoneScreen(390, 844), true);
     assert.equal(screen.phoneScreenPhase, 'on');
+    assert.equal(screen.selectedDisplay, '2', 'Phone Screen must match ScreenDisplay.key ("2"), not "m:2"');
+    // Simulate RFB DesktopSize resize covering main (1512x982@2x) + portrait (390x844@2x) = 3804x1964
+    const extW = (1512 + 390) * 2;
+    const extH = 982 * 2;
+    onBinary(new Uint8Array([
+      0, 0, 0, 1,
+      0, 0, 0, 0,
+      (extW >>> 8) & 255, extW & 255,
+      (extH >>> 8) & 255, extH & 255,
+      ...be32(-223)
+    ]).buffer);
+    await waitFor(() => screen.remoteWidth === extW && screen.remoteHeight === extH);
+    assert.equal(screen.selectedDisplay, '2', 'chooseView must keep Phone Screen display "2" selected after resize');
+    const selectedObj = screen.displays.find((d) => d.key === '2');
+    assert.ok(selectedObj, 'display "2" must be present in screen.displays');
+    assert.equal(selectedObj.width, 390 * 2);
+    assert.equal(selectedObj.height, 844 * 2);
+
     const wins = await screen.loadPhoneScreenWindows();
     assert.equal(wins.length, 1);
     assert.equal(await screen.placePhoneScreenWindow(wins[0]), true);
     assert.equal(screen.phoneScreenPlaced.window, 1001);
+    assert.equal(screen.selectedDisplay, '2');
     await screen.stopPhoneScreen();
     assert.equal(screen.phoneScreenPhase, 'off');
   } finally {
@@ -593,13 +612,30 @@ test('StorageUsageMap parses cache_id, cache_in_use, app, reclaim routes, and 40
     '/api/v1/extensions/cloud-archive/-/offload/archive/jobs/job-9?machine=mac-1'
   );
 
-  // 409 tool_install_required & 422 offload_refused structured error parsing
+  // 409 tool_install_required vs 409 node_outdated & 422 offload_refused & dry_run missing ok -> false
   const err409 = storageMap.parseOffloadRunError(
     409, 'tool_install_required',
     JSON.stringify({ code: 'tool_install_required', error: 'rclone missing', tool: { name: 'rclone', title: 'rclone CLI', installed: false } })
   );
   assert.equal(err409.kind, 'tool_install_required');
   assert.equal(err409.tool.shownName, 'rclone CLI');
+
+  const err409Outdated = storageMap.parseOffloadRunError(
+    409, 'node_outdated',
+    JSON.stringify({ code: 'node_outdated', error: 'Update node first' })
+  );
+  assert.equal(err409Outdated.kind, 'other', '409 node_outdated must NOT be misclassified as tool_install_required');
+  assert.equal(err409Outdated.code, 'node_outdated');
+
+  const dryRunMissingOk = storageMap.parseOffloadRunResult({
+    status: 'ok',
+    items: [
+      { path: '/Users/alice/ok.zip', ok: true, bytes: 100 },
+      { path: '/Users/alice/blocked.zip', reason: 'Protected path', bytes: 200 }
+    ]
+  });
+  assert.equal(dryRunMissingOk.items[0].ok, true);
+  assert.equal(dryRunMissingOk.items[1].ok, false, 'omitted ok (Go omitempty) must default to false');
 
   const err422 = storageMap.parseOffloadRunError(
     422, 'offload_refused',
@@ -617,6 +653,7 @@ test('LocalStorageBuckets classifies all 8 sandbox categories and keeps appData 
   assert.equal(localBuckets.CLEARABLE_LOCAL_STORAGE_KINDS.includes('appData'), false);
   assert.equal(localBuckets.classifyLocalCacheEntry('chat-cache-v1'), 'agentChats');
   assert.equal(localBuckets.classifyLocalCacheEntry('chat-images'), 'chatImages');
+  assert.equal(localBuckets.classifyLocalCacheEntry('message-images'), 'chatImages');
   assert.equal(localBuckets.classifyLocalCacheEntry('lark-media'), 'feishuMedia');
   assert.equal(localBuckets.classifyLocalCacheEntry('state'), 'pageState');
   assert.equal(localBuckets.classifyLocalCacheEntry('WebKit'), 'web');
@@ -806,4 +843,120 @@ test('Wave 28A ArkUI files follow guardrails: zero hex literals, no chained bind
   const bioSrc = readEts('platform/ScreenBiometricAuth.ets');
   assert.match(bioSrc, /canIUse\(/);
   assert.match(bioSrc, /try\s*\{/);
+
+  // Review regression guards (#2-#6):
+  // #2: Handback resolves session owner and dispatches directly to session
+  const indexSrc = readEts('pages/Index.ets');
+  assert.match(indexSrc, /handBackComputerSession\(session:\s*ResourceRow\)[\s\S]{0,600}repo\.send\(session,/);
+  assert.match(indexSrc, /handBackComputerSession\(session:\s*ResourceRow\)[\s\S]{0,600}repo\.sendLocal\(session,/);
+
+  // #3: StorageUsageSheet validates dry_run ok, tracks offloadJobProvider, and checks canceled === true
+  const storageSrc = readEts('components/StorageUsageSheet.ets');
+  assert.match(storageSrc, /preview\.items\.find\(\(item\)\s*=>\s*!item\.ok\)/);
+  assert.match(storageSrc, /offloadJobProvider/);
+  assert.match(storageSrc, /Wire\.bool\(res,\s*'canceled',\s*false\)/);
+
+  // #4: PiP Overlay gates startup timer on pip.active and validates owner; ComputerScreenPage releases presenter
+  const pipOverlaySrc = readEts('components/ComputerScreenPipOverlay.ets');
+  assert.match(pipOverlaySrc, /aboutToAppear\(\):\s*void\s*\{\s*if\s*\(this\.pip\.active\)/);
+  assert.match(pipOverlaySrc, /screen\.validateOwner\(\)/);
+  const screenPageSrc = readEts('components/ComputerScreenPage.ets');
+  assert.match(screenPageSrc, /minimizeToPip\(\)[\s\S]{0,400}this\.clearFrame\(\)/);
+  assert.match(screenPageSrc, /aboutToDisappear\(\)[\s\S]{0,300}this\.clearFrame\(\)/);
+
+  // #5: MachineOpsSections resets Toggle state via toggleRevision on cancel/error
+  const opsSrc = readEts('components/MachineOpsSections.ets');
+  assert.ok((opsSrc.match(/ForEach\(\[this\.toggleRevision\]/g) || []).length === 5, 'all 5 Toggles keyed by toggleRevision');
+  assert.match(opsSrc, /cancel:\s*\(\):\s*void\s*=>\s*\{\s*this\.toggleRevision\+\+;/);
+});
+
+test('Trackpad two-finger scroll resets multiTouch on lift and never emits a spurious right-click', () => {
+  const screenPageSrc = readFileSync(new URL('../entry/src/main/ets/components/ComputerScreenPage.ets', import.meta.url), 'utf8');
+  const start = screenPageSrc.indexOf('private touchFrame(event: TouchEvent): void {');
+  const end = screenPageSrc.indexOf('  @Builder machineHeading', start);
+  const classSrc = stripTypeScriptTypes(`class Subject { ${screenPageSrc.slice(start, end)} }`);
+  const TouchType = { Down: 0, Up: 1, Move: 2, Cancel: 3 };
+  class ScreenPoint { constructor(x, y) { this.x = x; this.y = y; } }
+  const Subject = eval(`(function(TouchType, ScreenPoint) { ${classSrc}; return Subject; })`)(TouchType, ScreenPoint);
+
+  const pointers = [];
+  const subject = new Subject();
+  subject.inputMode = 'trackpad';
+  subject.framePixels = {};
+  subject.frameAreaWidth = 300;
+  subject.frameAreaHeight = 600;
+  subject.trackpad = new trackpadMod.ScreenTrackpad();
+  subject.multiTouch = false;
+  subject.scrolling = false;
+  subject.pointerDown = false;
+  subject.viewport = { cancel() {}, touch() {}, publish() {}, movingPicture() { return false; } };
+  subject.setViewingGesture = () => {};
+  subject.stopWheel = () => { subject.multiTouch = false; subject.scrolling = false; };
+  subject.screen = {
+    hasFrame: true,
+    controlAllowed: () => true,
+    pointerAt: (x, y, buttons) => { pointers.push({ x, y, buttons }); return true; },
+    releasePointer: () => {}
+  };
+  let scrollCalls = 0;
+  subject.scrollWithTwoFingers = (kind, fingers) => {
+    scrollCalls++;
+    if (fingers.length < 2) {
+      if (subject.multiTouch) {
+        subject.multiTouch = false;
+        subject.scrolling = false;
+      }
+      return false;
+    }
+    if (!subject.multiTouch) {
+      subject.multiTouch = true;
+      return false;
+    }
+    if (kind === 'move') {
+      subject.scrolling = true;
+      return true;
+    }
+    return false;
+  };
+
+  // Case A: 2-finger down -> 2-finger scroll move -> lift 1st finger -> lift 2nd finger
+  subject.touchFrame({
+    type: TouchType.Down,
+    changedTouches: [{ id: 2, x: 140, y: 200 }],
+    touches: [{ id: 1, x: 100, y: 200, type: TouchType.Down }, { id: 2, x: 140, y: 200, type: TouchType.Down }]
+  });
+  assert.equal(subject.multiTouch, true);
+
+  subject.touchFrame({
+    type: TouchType.Move,
+    changedTouches: [{ id: 2, x: 140, y: 260 }],
+    touches: [{ id: 1, x: 100, y: 260, type: TouchType.Move }, { id: 2, x: 140, y: 260, type: TouchType.Move }]
+  });
+  assert.equal(subject.scrolling, true);
+
+  // Lift first finger: multiTouch MUST be cleared AND no right-click emitted
+  subject.touchFrame({
+    type: TouchType.Up,
+    changedTouches: [{ id: 2, x: 140, y: 260 }],
+    touches: [{ id: 1, x: 100, y: 260, type: TouchType.Move }, { id: 2, x: 140, y: 260, type: TouchType.Up }]
+  });
+  assert.equal(subject.multiTouch, false, 'multiTouch must reset when fingers drop below 2');
+  assert.equal(subject.scrolling, false);
+  assert.equal(pointers.some((p) => p.buttons === 4), false, 'two-finger scroll lift must never emit spurious right-click');
+
+  // Case B: Quick 2-finger tap (no scroll) MUST still emit right-click (buttons 4 -> 0) and reset multiTouch
+  pointers.length = 0;
+  subject.touchFrame({
+    type: TouchType.Down,
+    changedTouches: [{ id: 4, x: 140, y: 200 }],
+    touches: [{ id: 3, x: 100, y: 200, type: TouchType.Down }, { id: 4, x: 140, y: 200, type: TouchType.Down }]
+  });
+  subject.touchFrame({
+    type: TouchType.Up,
+    changedTouches: [{ id: 3, x: 100, y: 200 }, { id: 4, x: 140, y: 200 }],
+    touches: [{ id: 3, x: 100, y: 200, type: TouchType.Up }, { id: 4, x: 140, y: 200, type: TouchType.Up }]
+  });
+  assert.equal(subject.multiTouch, false);
+  assert.deepEqual(pointers.map((p) => p.buttons), [4, 0], 'quick two-finger tap emits right-click');
+  assert.ok(scrollCalls >= 5);
 });

@@ -113,7 +113,8 @@ export function classifyLocalCacheEntry(name: string): LocalStorageKind {
   if (lower.startsWith('chat-cache') || lower === 'transcripts' || lower === 'agent-chats' || lower === 'chats' || lower === 'chat_cache') {
     return 'agentChats';
   }
-  if (lower === 'chat-images' || lower === 'chat_images' || lower === 'images' || lower === 'thumbnails' || lower === 'image-cache') {
+  if (lower === 'chat-images' || lower === 'chat_images' || lower === 'message-images' || lower === 'message_images' ||
+    lower === 'images' || lower === 'thumbnails' || lower === 'image-cache') {
     return 'chatImages';
   }
   if (lower === 'lark-media' || lower === 'feishu-media' || lower === 'feishu_media' || lower.startsWith('lark-')) {

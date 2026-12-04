@@ -246,7 +246,7 @@ export class ComputerScreen {
           : machineDisplays;
         const available = ScreenDisplays.layout(width, height, screens, activeDisplays);
         const preferredKey = this.phoneScreenPhase === 'on' && this.phoneScreenDisplay
-          ? 'm:' + String(this.phoneScreenDisplay.id)
+          ? String(this.phoneScreenDisplay.id)
           : this.selectedDisplay;
         const selected = available.find((d: ScreenDisplay) => d.key === preferredKey) || available[0];
         this.displays = available;
@@ -463,11 +463,11 @@ export class ComputerScreen {
       )
     ]));
     const available = ScreenDisplays.layout(this.remoteWidth, this.remoteHeight, [], pseudoDisplays);
-    const key = 'm:' + String(this.phoneScreenDisplay.id);
-    const target = available.find((d: ScreenDisplay) => d.key === key) || available[0];
+    const key = String(this.phoneScreenDisplay.id);
+    this.selectedDisplay = key;
+    const target = available.find((d: ScreenDisplay) => d.key === key);
     if (target) {
       this.displays = available;
-      this.selectedDisplay = target.key;
       this.client.selectView(target);
       this.waitForFrame(this.attempt);
     }

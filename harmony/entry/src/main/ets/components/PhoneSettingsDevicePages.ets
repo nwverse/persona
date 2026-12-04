@@ -187,7 +187,7 @@ export struct PhoneSettingsDevicePages {
                 .layoutWeight(seg.weight)
                 .backgroundColor(this.bucketColor(seg.kind))
                 .borderRadius(3)
-            },(seg:LocalStorageBarSegment)=>seg.kind+':'+String(seg.bytes))
+            },(seg:LocalStorageBarSegment)=>seg.kind+':'+String(seg.bytes)+':'+String(seg.weight))
           } else {
             Blank().height(10).layoutWeight(1).backgroundColor(Colors.control).borderRadius(3)
           }

@@ -820,7 +820,7 @@ export function parseOffloadRunResult(raw: Record<string, Object>): OffloadRunRe
     items.push({
       path: str(rec, 'path'),
       id: str(rec, 'id'),
-      ok: bool(rec, 'ok', true),
+      ok: rec['ok'] === true,
       reason: str(rec, 'reason'),
       bytes: Math.max(0, num(rec, 'bytes', 0))
     });
@@ -844,16 +844,16 @@ export function parseOffloadRunError(status: number, code: string, responseBody:
   }
   const effectiveCode = str(parsed, 'code') || (code || '').trim();
   const message = str(parsed, 'error') || fallbackMessage || effectiveCode;
-  if (status === 409 || effectiveCode === 'tool_install_required') {
+  if (effectiveCode === 'tool_install_required') {
     return {
       kind: 'tool_install_required',
-      code: effectiveCode || 'tool_install_required',
+      code: effectiveCode,
       message,
       tool: parseOffloadTool(parsed['tool']),
       items: []
     };
   }
-  if (status === 422 || effectiveCode === 'offload_refused') {
+  if (effectiveCode === 'offload_refused' || (status === 422 && Array.isArray(parsed['items']))) {
     const rawItems = Array.isArray(parsed['items']) ? (parsed['items'] as Object[]) : [];
     const items: OffloadRefusalItem[] = [];
     for (const item of rawItems) {

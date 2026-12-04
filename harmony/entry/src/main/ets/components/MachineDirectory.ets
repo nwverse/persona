@@ -960,7 +960,10 @@ export struct MachineDirectory {
                   row: this.cards[0].row,
                   online: this.cards[0].online,
                   onOpenVnc: (row: ResourceRow): void => {
-                    if (this.canViewScreen(row)) this.onComputer(row);
+                    const owner = this.model.directoryOwnerFor(row);
+                    if (this.active && this.selected?.key() === row.key() && !!owner && owner.connected && !owner.demo) {
+                      this.onComputer(row);
+                    }
                   }
                 })
               }

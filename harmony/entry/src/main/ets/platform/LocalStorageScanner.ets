@@ -6,7 +6,9 @@ import {
   classifyLocalCacheEntry,
   classifyLocalTempEntry,
   CLEARABLE_LOCAL_STORAGE_KINDS,
-  emptyLocalStorageCounts,
+  emptyLocalStorageCounts
+} from '../core/LocalStorageBuckets';
+import type {
   LocalStorageCounts,
   LocalStorageKind,
   LocalStorageSummary

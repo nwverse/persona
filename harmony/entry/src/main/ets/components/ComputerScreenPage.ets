@@ -19,10 +19,12 @@ import {
   LINUX_SHORTCUT_KEYS,
   MAC_MODIFIER_KEYS,
   MAC_SHORTCUT_KEYS,
+  ScreenTrackpad
+} from '../core/ScreenTrackpad';
+import type {
   ScreenInputMode,
   ScreenModifierKey,
-  ScreenShortcutKey,
-  ScreenTrackpad
+  ScreenShortcutKey
 } from '../core/ScreenTrackpad';
 import type { PhoneScreenWindow } from '../core/PhoneScreenModel';
 import { ClientModel } from '../models/ClientModel';
@@ -111,6 +113,7 @@ export struct ComputerScreenPage {
     } else {
       this.stopWheel();
       this.closeKeyboard();
+      this.clearFrame();
     }
   }
 
@@ -216,6 +219,9 @@ export struct ComputerScreenPage {
       this.screen = resumed;
       if (this.screen.phoneScreenPhase === 'on') this.inputMode = 'phone';
       if (this.screen.isLive() && this.screen.hasFrame) this.decodeFrame();
+      if (this.autoUnlock && !this.screen.isLinuxDesktop && this.screen.isLive()) {
+        this.screen.unlockWithKeptPassword().catch((): void => {});
+      }
       return;
     }
     this.inputMode = 'mouse';
@@ -485,7 +491,8 @@ export struct ComputerScreenPage {
     this.closeKeyboard();
     if (this.fullscreen) this.onFullscreen(false);
     this.dockedToPip = true;
-    computerScreenPip.dock(this.model, this.row, this.screen, this.framePixels, this.fromSession);
+    this.clearFrame();
+    computerScreenPip.dock(this.model, this.row, this.screen, undefined, this.fromSession);
     this.onMinimizePip();
   }
 
@@ -602,9 +609,18 @@ export struct ComputerScreenPage {
       if (fingers.length === 2) break;
     }
     if (this.inputMode === 'trackpad' && this.screen.controlAllowed()) {
-      if (fingers.length >= 2 && this.scrollWithTwoFingers(kind, fingers)) {
-        this.setViewingGesture(false);
-        return;
+      if (this.multiTouch || fingers.length >= 2) {
+        const wasScrolling = this.scrolling;
+        const scrollHandled = this.scrollWithTwoFingers(kind, fingers);
+        if (this.scrolling || wasScrolling) {
+          this.trackpad?.cancel();
+          this.setViewingGesture(false);
+          return;
+        }
+        if (scrollHandled) {
+          this.setViewingGesture(false);
+          return;
+        }
       }
       const events = this.trackpad.touch(kind, touch.x, touch.y, fingers.length, this.frameAreaWidth, this.frameAreaHeight);
       this.trackpadX = this.trackpad.pointerX;
@@ -1050,7 +1066,7 @@ export struct ComputerScreenPage {
               .id('screen.phone.window.' + win.id)
               .onClick((): void => { void this.pickPhoneScreenWindow(win); })
             }
-          }, (win: PhoneScreenWindow) => win.id + ':' + String(win.placed) + ':' + String(this.screen.phoneScreenPlaced?.id === win.id) + ':' + this.screen.phoneScreenPlacingId)
+          }, (win: PhoneScreenWindow) => win.id + ':' + win.title + ':' + String(win.minimized) + ':' + String(win.placed) + ':' + String(this.screen.phoneScreenPlaced?.id === win.id) + ':' + this.screen.phoneScreenPlacingId)
         }
         .width('100%').layoutWeight(1)
         .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceS, bottom: Tokens.spaceL })

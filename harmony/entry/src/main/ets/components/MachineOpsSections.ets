@@ -61,6 +61,7 @@ import { Haptics } from '../platform/Haptics';
 import { HttpFailure } from '../platform/HubTransport';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { ScreenBiometricAuth } from '../platform/ScreenBiometricAuth';
+import { ScreenCredentialStore } from '../platform/ScreenCredentialStore';
 
 function machineOwner(model: ClientModel, row: ResourceRow): ClientModel | undefined {
   return model.directoryOwnerFor(row) || (model.connected || model.demo ? model : undefined);
@@ -288,6 +289,8 @@ export struct MachineComputerControlSection {
   @Local private saving: boolean = false;
   @Local private busyAction: string = '';
   @Local private unavailable: boolean = false;
+  @Local private toggleRevision: number = 0;
+  @Local private hasSavedCredential: boolean = false;
 
   private mounted: boolean = false;
   private rev: number = 0;
@@ -324,6 +327,37 @@ export struct MachineComputerControlSection {
     try { this.getUIContext().getPromptAction().showToast({ message }); } catch (_) { /* ignore */ }
   }
 
+  private async checkSavedCredential(owner: ClientModel, rev: number): Promise<void> {
+    if (!owner.profile.id || !owner.profile.hubId || owner.demo) {
+      this.hasSavedCredential = false;
+      return;
+    }
+    try {
+      const data = this.row.data();
+      const uid = Wire.text(data, 'machine_uid');
+      const manager = this.row.manager || owner.profile.manager;
+      const store = new ScreenCredentialStore(
+        owner.profile.id,
+        owner.profile.hubId,
+        owner.profile.pin || owner.profile.baseUrl,
+        manager,
+        this.row.id,
+        uid
+      );
+      const saved = await store.load();
+      const found = !!saved && !!saved.password;
+      if (saved) {
+        saved.account = '';
+        saved.password = '';
+      }
+      if (this.mounted && rev === this.rev) {
+        this.hasSavedCredential = found;
+      }
+    } catch (_) {
+      if (this.mounted && rev === this.rev) this.hasSavedCredential = false;
+    }
+  }
+
   private async refresh(): Promise<void> {
     this.clearPoll();
     if (!this.online) return;
@@ -331,6 +365,7 @@ export struct MachineComputerControlSection {
     if (!owner) return;
     const rev = ++this.rev;
     this.loading = true;
+    void this.checkSavedCredential(owner, rev);
     try {
       const raw = await owner.repo().call(machineComputerPath(this.row.id));
       if (!this.mounted || rev !== this.rev) return;
@@ -372,6 +407,7 @@ export struct MachineComputerControlSection {
       this.info = parseMachineComputer(raw);
       Haptics.selection();
     } catch (err) {
+      if (this.mounted) this.toggleRevision++;
       this.toast(trError((err as Error).message || 'failed'));
     } finally {
       if (this.mounted) this.saving = false;
@@ -382,8 +418,9 @@ export struct MachineComputerControlSection {
     this.getUIContext().showAlertDialog({
       title: tr(titleKey),
       message: tr(bodyKey),
-      primaryButton: { value: tr('cancel'), action: (): void => {} },
-      secondaryButton: { value: tr('computer_turn_on'), action: (): void => { void this.putFlag(field, true); } }
+      primaryButton: { value: tr('cancel'), action: (): void => { this.toggleRevision++; } },
+      secondaryButton: { value: tr('computer_turn_on'), action: (): void => { void this.putFlag(field, true); } },
+      cancel: (): void => { this.toggleRevision++; }
     });
   }
 
@@ -479,14 +516,16 @@ export struct MachineComputerControlSection {
               .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontColor(Colors.secondary)
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-          Toggle({ type: ToggleType.Switch, isOn: this.info.enabled })
-            .enabled(!this.saving && this.online)
-            .id('machines.computer.enabled')
-            .onChange((checked: boolean): void => {
-              if (this.info && checked !== this.info.enabled) {
-                void this.putFlag('enabled', checked);
-              }
-            })
+          ForEach([this.toggleRevision], (_rev: number) => {
+            Toggle({ type: ToggleType.Switch, isOn: this.info!.enabled })
+              .enabled(!this.saving && this.online)
+              .id('machines.computer.enabled')
+              .onChange((checked: boolean): void => {
+                if (this.info && checked !== this.info.enabled) {
+                  void this.putFlag('enabled', checked);
+                }
+              })
+          }, (rev: number) => 'computer-enabled:' + String(rev) + ':' + String(this.info!.enabled))
         }.width('100%').constraintSize({ minHeight: Tokens.touch })
 
         if (this.info.enabled) {
@@ -541,13 +580,15 @@ export struct MachineComputerControlSection {
                 .width('100%')
               Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
                 if (this.info.screen_sharing) {
-                  Button(tr('screen_one_tap_unlock'), { type: ButtonType.Capsule })
-                    .attributeModifier(ButtonStyles.primary)
-                    .constraintSize({ minHeight: Tokens.touch })
-                    .id('machines.computer.unlock')
-                    .onClick((): void => { void this.triggerOneTapUnlock(); })
+                  if (this.hasSavedCredential) {
+                    Button(tr('screen_one_tap_unlock'), { type: ButtonType.Capsule })
+                      .attributeModifier(ButtonStyles.primary)
+                      .constraintSize({ minHeight: Tokens.touch })
+                      .id('machines.computer.unlock')
+                      .onClick((): void => { void this.triggerOneTapUnlock(); })
+                  }
                   Button(tr('computer_screen_open'), { type: ButtonType.Capsule })
-                    .attributeModifier(ButtonStyles.secondary)
+                    .attributeModifier(this.hasSavedCredential ? ButtonStyles.secondary : ButtonStyles.primary)
                     .constraintSize({ minHeight: Tokens.touch })
                     .id('machines.computer.open_screen')
                     .onClick((): void => { Haptics.tap(); this.onOpenScreen(this.row, false); })
@@ -624,17 +665,19 @@ export struct MachineComputerControlSection {
                   .maxFontScale(Tokens.typeMaxScale('label'))
                   .fontColor(Colors.secondary)
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-              Toggle({ type: ToggleType.Switch, isOn: this.info.no_auto_lock })
-                .enabled(!this.saving && this.online)
-                .id('machines.computer.no_auto_lock')
-                .onChange((checked: boolean): void => {
-                  if (!this.info || checked === this.info.no_auto_lock) return;
-                  if (checked) {
-                    this.confirmFlagOn('no_auto_lock', 'machine_computer_no_auto_lock', 'machine_computer_no_auto_lock_warn');
-                  } else {
-                    void this.putFlag('no_auto_lock', false);
-                  }
-                })
+              ForEach([this.toggleRevision], (_rev: number) => {
+                Toggle({ type: ToggleType.Switch, isOn: this.info!.no_auto_lock })
+                  .enabled(!this.saving && this.online)
+                  .id('machines.computer.no_auto_lock')
+                  .onChange((checked: boolean): void => {
+                    if (!this.info || checked === this.info.no_auto_lock) return;
+                    if (checked) {
+                      this.confirmFlagOn('no_auto_lock', 'machine_computer_no_auto_lock', 'machine_computer_no_auto_lock_warn');
+                    } else {
+                      void this.putFlag('no_auto_lock', false);
+                    }
+                  })
+              }, (rev: number) => 'computer-nolock:' + String(rev) + ':' + String(this.info!.no_auto_lock))
             }.width('100%').constraintSize({ minHeight: Tokens.touch })
 
             if (this.info.x264_ffmpeg || this.info.screen_x264) {
@@ -653,17 +696,19 @@ export struct MachineComputerControlSection {
                     .maxFontScale(Tokens.typeMaxScale('label'))
                     .fontColor(Colors.secondary)
                 }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-                Toggle({ type: ToggleType.Switch, isOn: this.info.screen_x264 })
-                  .enabled(!this.saving && this.online)
-                  .id('machines.computer.x264')
-                  .onChange((checked: boolean): void => {
-                    if (!this.info || checked === this.info.screen_x264) return;
-                    if (checked) {
-                      this.confirmFlagOn('screen_x264', 'machine_computer_x264', 'machine_computer_x264_warn');
-                    } else {
-                      void this.putFlag('screen_x264', false);
-                    }
-                  })
+                ForEach([this.toggleRevision], (_rev: number) => {
+                  Toggle({ type: ToggleType.Switch, isOn: this.info!.screen_x264 })
+                    .enabled(!this.saving && this.online)
+                    .id('machines.computer.x264')
+                    .onChange((checked: boolean): void => {
+                      if (!this.info || checked === this.info.screen_x264) return;
+                      if (checked) {
+                        this.confirmFlagOn('screen_x264', 'machine_computer_x264', 'machine_computer_x264_warn');
+                      } else {
+                        void this.putFlag('screen_x264', false);
+                      }
+                    })
+                }, (rev: number) => 'computer-x264:' + String(rev) + ':' + String(this.info!.screen_x264))
               }.width('100%').constraintSize({ minHeight: Tokens.touch })
             }
 
@@ -734,6 +779,7 @@ export struct MachineClipboardSection {
   @Local private saving: boolean = false;
   @Local private busy: string = '';
   @Local private loaded: boolean = false;
+  @Local private toggleRevision: number = 0;
 
   private mounted: boolean = false;
   private rev: number = 0;
@@ -788,6 +834,7 @@ export struct MachineClipboardSection {
       this.state = parseMachineClipboardState(raw);
       Haptics.selection();
     } catch (err) {
+      if (this.mounted) this.toggleRevision++;
       this.toast(trError((err as Error).message || 'failed'));
     } finally {
       if (this.mounted) this.saving = false;
@@ -869,12 +916,14 @@ export struct MachineClipboardSection {
               .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontColor(Colors.secondary)
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-          Toggle({ type: ToggleType.Switch, isOn: this.state.enabled })
-            .enabled(!this.saving && this.online && this.state.supported)
-            .id('machines.clipboard.enabled')
-            .onChange((checked: boolean): void => {
-              if (checked !== this.state.enabled) void this.setEnabled(checked);
-            })
+          ForEach([this.toggleRevision], (_rev: number) => {
+            Toggle({ type: ToggleType.Switch, isOn: this.state.enabled })
+              .enabled(!this.saving && this.online && this.state.supported)
+              .id('machines.clipboard.enabled')
+              .onChange((checked: boolean): void => {
+                if (checked !== this.state.enabled) void this.setEnabled(checked);
+              })
+          }, (rev: number) => 'clipboard-enabled:' + String(rev) + ':' + String(this.state.enabled))
         }.width('100%').constraintSize({ minHeight: Tokens.touch })
 
         if (!this.state.supported) {
@@ -1178,7 +1227,7 @@ export struct MachineNodeDoctorSection {
         .width('100%')
         .padding({ top: 4, bottom: 4 })
         .id('machines.doctor.feature.' + feat.id)
-      }, (feat: NodeHealthFeature) => feat.id + ':' + feat.state + ':' + feat.note)
+      }, (feat: NodeHealthFeature) => feat.id + ':' + feat.state + ':' + feat.note + ':' + feat.noteKey)
 
       ForEach(infoDoctorChecks(report), (info: DoctorCheckItem) => {
         Row({ space: Tokens.spaceXs }) {
@@ -1237,24 +1286,31 @@ export struct MachineNodeDoctorSection {
           .width('100%')
           .padding({ top: 3, bottom: 3 })
           .id('machines.doctor.check.' + check.name)
-        }, (check: DoctorCheckItem) => check.name + ':' + check.status + ':' + check.state)
+        }, (check: DoctorCheckItem) => check.name + ':' + check.status + ':' + check.state + ':' + check.detail + ':' + check.hint)
       }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
+  private doctorSummaryAttention(report: DoctorReportData): number {
+    return summarizeNodeHealth(deriveNodeHealthFeatures(report, currentMachineEngine(this.row.data()))).attention;
+  }
+
   @Builder reportSummary(report: DoctorReportData) {
+    this.reportSummaryRow(this.doctorSummaryAttention(report))
+  }
+
+  @Builder reportSummaryRow(attention: number) {
     Row({ space: Tokens.spaceS }) {
-      SymbolGlyph(summarizeNodeHealth(deriveNodeHealthFeatures(report, currentMachineEngine(this.row.data()))).attention === 0
+      SymbolGlyph(attention === 0
         ? Symbols.check
         : $r('sys.symbol.exclamationmark_triangle_fill'))
         .fontSize('18vp')
-        .fontColor([summarizeNodeHealth(deriveNodeHealthFeatures(report, currentMachineEngine(this.row.data()))).attention === 0
+        .fontColor([attention === 0
           ? Colors.positive
           : Colors.working])
-      Text(summarizeNodeHealth(deriveNodeHealthFeatures(report, currentMachineEngine(this.row.data()))).attention === 0
+      Text(attention === 0
         ? tr('doctor_all_good')
-        : tr('doctor_attention_count').replace('{count}',
-          String(summarizeNodeHealth(deriveNodeHealthFeatures(report, currentMachineEngine(this.row.data()))).attention)))
+        : tr('doctor_attention_count').replace('{count}', String(attention)))
         .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('bodyUi'))
             .maxFontScale(Tokens.typeMaxScale('bodyUi'))
@@ -1280,6 +1336,7 @@ export struct MachineEngineSection {
   @Local private botmuxLoaded: boolean = false;
   @Local private botmuxOn: boolean = false;
   @Local private botmuxSaving: boolean = false;
+  @Local private toggleRevision: number = 0;
 
   private mounted: boolean = false;
   private rev: number = 0;
@@ -1358,6 +1415,7 @@ export struct MachineEngineSection {
       this.botmuxOn = Wire.bool(raw, 'on', on);
       Haptics.selection();
     } catch (err) {
+      if (this.mounted) this.toggleRevision++;
       this.toast(trError((err as Error).message || 'failed'));
     } finally {
       if (this.mounted) this.botmuxSaving = false;
@@ -1441,7 +1499,7 @@ export struct MachineEngineSection {
           .accessibilitySelected(this.selectedEngine === opt.id)
           .id('machines.engine.option.' + opt.id)
           .onClick((): void => { Haptics.selection(); this.selectedEngine = opt.id; })
-        }, (opt: MachineEngineOption) => opt.id + ':' + String(this.selectedEngine === opt.id) + ':' + String(opt.available))
+        }, (opt: MachineEngineOption) => opt.id + ':' + String(this.selectedEngine === opt.id) + ':' + String(opt.available) + ':' + opt.state + ':' + opt.version + ':' + opt.note + ':' + String(this.online))
       }.width('100%')
 
       if (this.botmuxLoaded) {
@@ -1459,12 +1517,14 @@ export struct MachineEngineSection {
             .maxFontScale(Tokens.typeMaxScale('label'))
               .fontColor(Colors.secondary)
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-          Toggle({ type: ToggleType.Switch, isOn: this.botmuxOn })
-            .enabled(!this.botmuxSaving)
-            .id('machines.engine.botmux')
-            .onChange((checked: boolean): void => {
-              if (checked !== this.botmuxOn) void this.setBotmux(checked);
-            })
+          ForEach([this.toggleRevision], (_rev: number) => {
+            Toggle({ type: ToggleType.Switch, isOn: this.botmuxOn })
+              .enabled(!this.botmuxSaving)
+              .id('machines.engine.botmux')
+              .onChange((checked: boolean): void => {
+                if (checked !== this.botmuxOn) void this.setBotmux(checked);
+              })
+          }, (rev: number) => 'engine-botmux:' + String(rev) + ':' + String(this.botmuxOn))
         }.width('100%').constraintSize({ minHeight: Tokens.touch })
       }
     }

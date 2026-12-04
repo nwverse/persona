@@ -37,20 +37,25 @@ export struct ComputerScreenPipOverlay {
   private rendering: boolean = false;
 
   aboutToAppear(): void {
-    this.startSyncLoop();
+    if (this.pip.active) {
+      this.startSyncLoop();
+      this.syncNow();
+    }
   }
 
   aboutToDisappear(): void {
     this.stopSyncLoop();
+    this.livePreview = undefined;
     this.presenter.clear();
   }
 
   @Monitor('pip.active')
   onPipActiveChanged(): void {
     if (this.pip.active) {
-      this.livePreview = this.pip.previewPixels;
+      this.livePreview = undefined;
       this.lastRevision = -1;
       this.startSyncLoop();
+      this.syncNow();
     } else {
       this.stopSyncLoop();
       this.livePreview = undefined;
@@ -58,19 +63,29 @@ export struct ComputerScreenPipOverlay {
     }
   }
 
+  private syncNow(): void {
+    if (!this.pip.active) {
+      this.stopSyncLoop();
+      return;
+    }
+    const screen = this.pip.dockedScreen();
+    if (!screen || !screen.validateOwner()) {
+      this.pip.close();
+      return;
+    }
+    if (screen.phase !== this.pip.phase) {
+      this.pip.syncFrame(this.livePreview);
+    }
+    if (screen.isLive() && screen.hasFrame && screen.frameRevision !== this.lastRevision && !this.rendering) {
+      this.lastRevision = screen.frameRevision;
+      void this.renderThumbnail();
+    }
+  }
+
   private startSyncLoop(): void {
     if (this.pollTimer !== -1) return;
     this.pollTimer = setInterval((): void => {
-      if (!this.pip.active) return;
-      const screen = this.pip.dockedScreen();
-      if (!screen) return;
-      if (screen.phase !== this.pip.phase) {
-        this.pip.syncFrame(this.livePreview);
-      }
-      if (screen.isLive() && screen.hasFrame && screen.frameRevision !== this.lastRevision && !this.rendering) {
-        this.lastRevision = screen.frameRevision;
-        this.renderThumbnail();
-      }
+      this.syncNow();
     }, 250);
   }
 

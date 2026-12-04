@@ -93,6 +93,7 @@ export struct StorageUsageSheet {
   @Local private activeProvider: OffloadProvider | undefined = undefined;
   @Local private offloadInventory: OffloadInventory | undefined = undefined;
   @Local private offloadJobId: string = '';
+  @Local private offloadJobProvider: OffloadProvider | undefined = undefined;
   @Local private offloadJob: OffloadJob | undefined = undefined;
 
   @Computed get isCompact(): boolean { return this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth); }
@@ -137,6 +138,7 @@ export struct StorageUsageSheet {
       this.activeProvider = undefined;
       this.offloadInventory = undefined;
       this.offloadJobId = '';
+      this.offloadJobProvider = undefined;
       this.offloadJob = undefined;
       this.clearOffloadPoll();
     }
@@ -334,7 +336,14 @@ export struct StorageUsageSheet {
       if (!this.mounted) return;
       const result = parseMachineCleanupResult(raw);
       Haptics.tap();
-      this.showBanner(tr('storage_reclaim_cleaned_done').replace('{size}', formatStorageBytes(result.freed_bytes)), 'info');
+      const firstItem = result.items[0];
+      if (firstItem && firstItem.status === 'in_use') {
+        this.showBanner(tr('storage_reclaim_cache_in_use'), 'danger');
+      } else if (firstItem && firstItem.status && firstItem.status !== 'cleaned') {
+        this.showBanner(firstItem.error || tr('failed'), 'danger');
+      } else {
+        this.showBanner(tr('storage_reclaim_cleaned_done').replace('{size}', formatStorageBytes(result.freed_bytes)), 'info');
+      }
       void this.loadUsage(this.currentPath, true);
     } catch (err) {
       if (this.mounted) this.showBanner(trError((err as Error).message || 'failed'), 'danger');
@@ -403,7 +412,8 @@ export struct StorageUsageSheet {
         void this.loadUsage(this.currentPath, true);
       } else {
         const refused = result.items.find((i) => i.status === 'refused' || i.status === 'failed');
-        this.showBanner(refused?.error || tr('storage_refusal_protected'), 'danger');
+        const refusalKey = refused?.refusal ? storageRefusalMessageKey(refused.refusal) : '';
+        this.showBanner(refusalKey ? tr(refusalKey) : (refused?.error || tr('storage_refusal_protected')), 'danger');
       }
     } catch (err) {
       if (this.mounted) this.showBanner(trError((err as Error).message || 'failed'), 'danger');
@@ -495,7 +505,12 @@ export struct StorageUsageSheet {
         body
       );
       if (!this.mounted) return;
-      parseOffloadRunResult(raw);
+      const preview = parseOffloadRunResult(raw);
+      const blocked = preview.items.find((item) => !item.ok);
+      if (blocked) {
+        this.showBanner(blocked.reason || tr('storage_offload_refused_generic'), 'danger');
+        return;
+      }
       this.getUIContext().showAlertDialog({
         title: tr('storage_offload_confirm_title').replace('{provider}', provider.name),
         message: tr('storage_offload_confirm_body')
@@ -592,6 +607,7 @@ export struct StorageUsageSheet {
       const res = parseOffloadRunResult(raw);
       if (res.job) {
         this.offloadJobId = res.job;
+        this.offloadJobProvider = provider;
         this.offloadJob = {
           state: 'running',
           phase: 'check',
@@ -625,6 +641,7 @@ export struct StorageUsageSheet {
       this.offloadJob = job;
       if (job.finished) {
         this.offloadJobId = '';
+        this.offloadJobProvider = undefined;
         if (job.state === 'done') {
           this.showBanner(tr('storage_offload_job_done').replace('{size}', formatStorageBytes(job.freed_bytes || job.done_bytes)), 'info');
         } else if (job.state === 'canceled') {
@@ -642,19 +659,20 @@ export struct StorageUsageSheet {
     } catch (err) {
       if (this.mounted && this.offloadJobId === jobId) {
         this.offloadJobId = '';
+        this.offloadJobProvider = undefined;
         this.showBanner(trError((err as Error).message || 'failed'), 'danger');
       }
     }
   }
 
   private async cancelOffloadJob(): Promise<void> {
-    const provider = this.activeProvider;
+    const provider = this.offloadJobProvider || this.activeProvider;
     const jobId = this.offloadJobId;
     const machineId = this.selectedMachineId;
     if (!provider || !jobId || !machineId) return;
     const owner = this.ownerForMachine();
     try {
-      await owner.repo().call(
+      const res = await owner.repo().call(
         offloadJobPath(provider.extension, provider.id, jobId, machineId),
         'DELETE',
         {},
@@ -665,10 +683,15 @@ export struct StorageUsageSheet {
         true
       );
       if (!this.mounted) return;
-      this.clearOffloadPoll();
-      this.offloadJobId = '';
-      this.offloadJob = undefined;
-      this.showBanner(tr('storage_offload_job_canceled'), 'info');
+      if (Wire.bool(res, 'canceled', false)) {
+        this.clearOffloadPoll();
+        this.offloadJobId = '';
+        this.offloadJobProvider = undefined;
+        this.offloadJob = undefined;
+        this.showBanner(tr('storage_offload_job_canceled'), 'info');
+      } else {
+        this.showBanner(tr('storage_offload_cancel_unsupported'), 'danger');
+      }
     } catch (err) {
       if (this.mounted) this.showBanner(trError((err as Error).message || 'failed'), 'danger');
     }
@@ -770,6 +793,7 @@ export struct StorageUsageSheet {
                   this.pendingTrashIds = [];
                   this.pendingTrashBytes = 0;
                   this.offloadJobId = '';
+                  this.offloadJobProvider = undefined;
                   this.offloadJob = undefined;
                   this.clearOffloadPoll();
                   void this.loadUsage('', false);

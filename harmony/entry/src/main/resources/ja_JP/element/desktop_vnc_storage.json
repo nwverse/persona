@@ -184,6 +184,7 @@
     { "name": "screen_vnc_sign_in_hint", "value": "{name} で設定した VNC パスワードを入力してください。アカウントはサーバーが要求する場合のみ入力します。" },
     { "name": "screen_vnc_sign_in_title", "value": "Linux VNC にサインイン" },
     { "name": "storage_offload_action", "value": "オフロード" },
+    { "name": "storage_offload_cancel_unsupported", "value": "このプロバイダは実行中のオフロードのキャンセルに対応していません。" },
     { "name": "storage_offload_cloud_title", "value": "オフロード済み（{provider}）" },
     { "name": "storage_offload_confirm_body", "value": "{provider} を使用して {path}（{size}）をオフロードしますか？" },
     { "name": "storage_offload_confirm_title", "value": "{provider} でオフロード" },

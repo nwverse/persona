@@ -184,6 +184,7 @@
     { "name": "screen_vnc_sign_in_hint", "value": "请输入 {name} 上设置的 VNC 密码；仅当服务器要求账号时填写账号。凭据仅直发至该电脑。" },
     { "name": "screen_vnc_sign_in_title", "value": "登录 Linux VNC" },
     { "name": "storage_offload_action", "value": "卸载到云端" },
+    { "name": "storage_offload_cancel_unsupported", "value": "当前扩展暂不支持取消进行中的卸载任务。" },
     { "name": "storage_offload_cloud_title", "value": "已卸载（{provider}）" },
     { "name": "storage_offload_confirm_body", "value": "使用 {provider} 卸载 {path}（{size}）？" },
     { "name": "storage_offload_confirm_title", "value": "使用 {provider} 卸载" },
