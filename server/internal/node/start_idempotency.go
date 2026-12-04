@@ -158,7 +158,9 @@ func (n *Node) startRequestStatus(ctx context.Context, key proto.StartIdempotenc
 			}
 		}
 	}
-	return proto.StartStatus{State: proto.StartStatusUnknown}, nil
+	// The computer's clock must also have closed this key's launch window.
+	// A request still in transit cannot be allowed to start alongside a retry.
+	return proto.StartStatus{State: proto.StartStatusUnknown, RetrySafe: time.Since(issued) >= proto.StartIdempotencyKeep}, nil
 }
 
 func startPrunedThrough(name string) (int64, bool) {

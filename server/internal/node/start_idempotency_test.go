@@ -145,8 +145,13 @@ func TestStartIdempotencyPruningPreservesUncertaintyAndSessionIdentity(t *testin
 	}
 	raw, err := nodeCall(t, restarted, proto.MethodStartStatus, proto.StartStatusParams{IdempotencyKey: unseen})
 	var status proto.StartStatus
-	if err != nil || json.Unmarshal(raw, &status) != nil || status.State != proto.StartStatusUnknown {
+	if err != nil || json.Unmarshal(raw, &status) != nil || status.State != proto.StartStatusUnknown || !status.RetrySafe {
 		t.Fatalf("unseen key should still be distinguishable from the pruned key: %s, %v", raw, err)
+	}
+	fresh := proto.NewStartIdempotencyKey(now)
+	raw, err = nodeCall(t, restarted, proto.MethodStartStatus, proto.StartStatusParams{IdempotencyKey: fresh})
+	if err != nil || json.Unmarshal(raw, &status) != nil || status.State != proto.StartStatusUnknown || status.RetrySafe {
+		t.Fatalf("a fresh key can still dispatch: %s, %v", raw, err)
 	}
 	restarted.state.put("original-session", sessionState{StartOpID: string(old)})
 	raw, err = nodeCall(t, restarted, proto.MethodStartStatus, proto.StartStatusParams{IdempotencyKey: old})

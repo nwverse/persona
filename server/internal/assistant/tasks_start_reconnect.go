@@ -348,7 +348,7 @@ func (s *Service) expiredStartSession(ctx context.Context, t PlanTask, m Device)
 	if err != nil {
 		return proto.Session{}, unknown
 	}
-	if status.State == proto.StartStatusUnknown && status.SessionID == "" {
+	if status.State == proto.StartStatusUnknown && status.SessionID == "" && status.RetrySafe {
 		// A keyed status distinguishes absence from a pruned or unconfirmed receipt.
 		return proto.Session{}, nil
 	}

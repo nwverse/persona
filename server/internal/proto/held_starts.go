@@ -39,6 +39,8 @@ type StartStatusParams struct {
 type StartStatus struct {
 	State     StartStatusState  `json:"state"`
 	SessionID wireids.SessionID `json:"session_id,omitempty"`
+	// RetrySafe is evidence from a keyed probe that the expired start did not launch an Agent.
+	RetrySafe bool `json:"retry_safe,omitempty"`
 }
 
 // HeldStartEventType is the WebSocket event type pushed to full clients declaring FeatureAgentStartHold when a held

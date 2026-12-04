@@ -173,17 +173,19 @@ func TestPlannedStartRetryAfterKeyExpiry(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		state      proto.StartStatusState
+		retrySafe  bool
 		visible    bool
 		gone       bool
 		statusErr  error
 		wantStart  bool
 		wantAttach bool
 	}{
-		{name: "never dispatched", state: proto.StartStatusUnknown, wantStart: true},
+		{name: "never dispatched", state: proto.StartStatusUnknown, retrySafe: true, wantStart: true},
 		{name: "previous Agent is gone", state: proto.StartStatusStarted, gone: true, wantStart: true},
 		{name: "previous Agent is still live", state: proto.StartStatusStarted, visible: true, wantAttach: true},
 		{name: "previous Agent is unlisted", state: proto.StartStatusStarted},
 		{name: "previous start is pending", state: proto.StartStatusPending},
+		{name: "node provided no absence evidence", state: proto.StartStatusUnknown},
 		{name: "previous receipt was pruned", statusErr: &rpc.Error{Code: proto.CodeStartOutcomeUnknown}},
 		{name: "computer could not answer", statusErr: rpc.ErrDropped},
 	} {
@@ -226,7 +228,7 @@ func TestPlannedStartRetryAfterKeyExpiry(t *testing.T) {
 				if params.IdempotencyKey != oldKey {
 					return proto.StartStatus{State: proto.StartStatusUnknown}, nil
 				}
-				status := proto.StartStatus{State: tc.state}
+				status := proto.StartStatus{State: tc.state, RetrySafe: tc.retrySafe}
 				if tc.state == proto.StartStatusStarted {
 					status.SessionID = "previous-agent"
 				}

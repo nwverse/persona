@@ -5554,7 +5554,7 @@ The manager ↔ node protocol (the `node.*`, `sessions.*`, `session.*`… RPC ov
   a crashed node without a result returns `start_outcome_unknown` and cannot authorize another launch. The node refuses expired
   keys after 48 hours, even after pruning the receipt. `start.status` can read the recorded identity using the key.
   The node records how far it has pruned so a missing receipt in that range remains an unknown outcome. An explicit
-  Retry can renew an expired key after the computer confirms the previous start never happened or its Agent is gone.
+  Retry can renew an expired key after the computer confirms the previous start never happened (`retry_safe`) or its Agent is gone.
   If the previous Agent is still present, Retry can reconnect it to the to-do.
   The same key travels as `op_id` on planned starts so an older manager can still reconcile on a capable node. A manager that
   knows a launch is keyed refuses to replay it on a node that lacks the capability. Unkeyed starts keep their existing behavior.
