@@ -407,6 +407,20 @@ export function TaskWorkspaceDetailContext({
     }
   };
 
+  // Only show a separate KB project row when the task is explicitly bound to a distinct KB project
+  // (pg.project present) whose label differs from the direction label (ignoring case & whitespace).
+  const explicitProjectLabel = useMemo(() => {
+    const raw = context?.projectLabel?.trim();
+    if (!raw) return undefined;
+    const dirLabel = context?.direction?.label?.trim();
+    if (dirLabel && raw.toLowerCase() === dirLabel.toLowerCase()) return undefined;
+    const matchedGroup = (board?.project_groups ?? []).find((pg) =>
+      pg.todo_ids.includes(taskId as never),
+    );
+    if (matchedGroup && !matchedGroup.project?.trim()) return undefined;
+    return raw;
+  }, [context?.projectLabel, context?.direction?.label, board?.project_groups, taskId]);
+
   // Stay completely absent when this Manager does not serve task-workspace routes (404).
   if (moduleUnavailable && !hasContext) return null;
   if (!hasContext && !hierarchy && !board) return null;
@@ -415,7 +429,8 @@ export function TaskWorkspaceDetailContext({
     totalChildren > 0 || (context?.childSummary && context.childSummary.total > 0) || (canWrite && !moduleUnavailable);
 
   const hasMetaStrip = Boolean(
-    context?.projectLabel ||
+    context?.direction ||
+      explicitProjectLabel ||
       (context?.repositories.length ?? 0) > 0,
   );
 
@@ -476,38 +491,96 @@ export function TaskWorkspaceDetailContext({
       data-testid="task-workspace-detail-context"
       data-workspace-detail-anchor="p4-7"
     >
-      {/* Inline direction/parent breadcrumb fallback ONLY when rendered standalone outside TaskDetailView */}
-      {!headerBridge && (context?.direction || parentId || context?.parentTitle) && (
+      {/* Inline parent breadcrumb fallback ONLY when rendered standalone outside TaskDetailView */}
+      {!headerBridge && (parentId || context?.parentTitle) && (
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-label text-ink-2">
+          <span className="inline-flex min-w-0 items-center gap-1" data-testid="tw-detail-parent">
+            {parentId ? (
+              <button
+                type="button"
+                className="tw-inline-link font-medium"
+                onClick={() => onOpenTask(parentId, hierarchy?.parent?.manager || manager)}
+              >
+                <Icon name="layers" size={12} className="shrink-0" />
+                <span className="truncate">{parentLabel}</span>
+              </button>
+            ) : (
+              <span className="inline-flex min-w-0 items-center gap-1 text-ink-2">
+                <Icon name="layers" size={12} className="shrink-0 text-ink-3" />
+                <span className="truncate">{context?.parentTitle}</span>
+              </span>
+            )}
+          </span>
+        </div>
+      )}
+
+      {/* Structured Workspace Properties strip at top of slot (Direction -> optional distinct KB project -> Repositories) */}
+      {hasMetaStrip && (
+        <section className="tasks-core-section flex flex-col gap-2" data-testid="tw-detail-workspace-meta">
           {context?.direction && (
-            <span className="inline-flex min-w-0 items-center gap-1" data-testid="tw-detail-direction">
-              <Icon name="target" size={12} className="shrink-0 text-ink-3" />
-              <span className="truncate">{context.direction.label}</span>
-            </span>
-          )}
-          {context?.direction && (parentId || context?.parentTitle) && (
-            <Icon name="chevronRight" size={11} className="shrink-0 text-ink-3" />
-          )}
-          {(parentId || context?.parentTitle) && (
-            <span className="inline-flex min-w-0 items-center gap-1" data-testid="tw-detail-parent">
-              {parentId ? (
+            <div className="tw-detail-meta-row" data-testid="tw-detail-direction">
+              <span className="text-submeta font-medium text-ink-3">{t("task-workspace.detail_direction")}</span>
+              {hasWorkspaceScope ? (
                 <button
                   type="button"
-                  className="tw-inline-link font-medium"
-                  onClick={() => onOpenTask(parentId, hierarchy?.parent?.manager || manager)}
+                  data-testid="tw-detail-direction-btn"
+                  title={t("task-workspace.open_direction_workspace", { direction: context.direction.label })}
+                  onClick={() => openScopeRef.current?.(context.direction!.id)}
+                  className="tw-context-link max-w-full"
                 >
-                  <Icon name="layers" size={12} className="shrink-0" />
-                  <span className="truncate">{parentLabel}</span>
+                  <Icon name="target" size={11} className="shrink-0 text-accent-ink" />
+                  <span className="truncate">{context.direction.label}</span>
+                  <Icon name="chevronRight" size={10} className="shrink-0 text-ink-3" />
                 </button>
               ) : (
-                <span className="inline-flex min-w-0 items-center gap-1 text-ink-2">
-                  <Icon name="layers" size={12} className="shrink-0 text-ink-3" />
-                  <span className="truncate">{context?.parentTitle}</span>
+                <span className="tw-chip max-w-full">
+                  <Icon name="target" size={11} className="shrink-0 text-ink-3" />
+                  <span className="truncate">{context.direction.label}</span>
                 </span>
               )}
-            </span>
+            </div>
           )}
-        </div>
+
+          {explicitProjectLabel && (
+            <div className="tw-detail-meta-row" data-testid="tw-detail-project">
+              <span className="text-submeta font-medium text-ink-3">{t("task-workspace.detail_kb_project")}</span>
+              <span className="tw-chip max-w-full">
+                <Icon name="folder" size={11} className="shrink-0 text-ink-3" />
+                <span className="truncate">{explicitProjectLabel}</span>
+              </span>
+            </div>
+          )}
+
+          {context && context.repositories.length > 0 && (
+            <div className="tw-detail-meta-row" data-testid="tw-detail-repos">
+              <span className="text-submeta font-medium text-ink-3">{t("task-workspace.detail_repositories")}</span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {context.repositories.map((repo) => {
+                  const safeUrl = safeWebURL(repo.url);
+                  return safeUrl ? (
+                    <a
+                      key={repo.id}
+                      href={safeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="tw-context-link"
+                    >
+                      <Icon name="git" size={11} className="shrink-0 text-ink-3" />
+                      <span className="truncate">{repo.label}</span>
+                      {repo.providerName && <span className="text-ink-3">· {repo.providerName}</span>}
+                    </a>
+                  ) : (
+                    <span key={repo.id} className="tw-chip">
+                      <Icon name="git" size={11} className="shrink-0 text-ink-3" />
+                      <span className="truncate">{repo.label}</span>
+                      {repo.providerName && <span className="text-ink-3">· {repo.providerName}</span>}
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </section>
       )}
 
       {/* Native Subtasks Hierarchy (active single-line rows + inline quick-add + todos_v2 collapsed done bar) */}
@@ -620,51 +693,6 @@ export function TaskWorkspaceDetailContext({
               </div>
             )}
           </div>
-        </section>
-      )}
-
-      {/* Native Project & Repositories strip (borderless integration; delivery links live in Core's Links section) */}
-      {hasMetaStrip && (
-        <section className="tasks-core-section flex flex-col gap-2" data-testid="tw-detail-workspace-meta">
-          {context?.projectLabel && (
-            <div className="tw-detail-meta-row" data-testid="tw-detail-project">
-              <span className="text-submeta font-medium text-ink-3">{t("task-workspace.detail_project")}</span>
-              <span className="tw-chip">
-                <Icon name="folder" size={11} className="shrink-0 text-ink-3" />
-                <span className="truncate">{context.projectLabel}</span>
-              </span>
-            </div>
-          )}
-
-          {context && context.repositories.length > 0 && (
-            <div className="tw-detail-meta-row" data-testid="tw-detail-repos">
-              <span className="text-submeta font-medium text-ink-3">{t("task-workspace.detail_repositories")}</span>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {context.repositories.map((repo) => {
-                  const safeUrl = safeWebURL(repo.url);
-                  return safeUrl ? (
-                    <a
-                      key={repo.id}
-                      href={safeUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="tw-context-link"
-                    >
-                      <Icon name="git" size={11} className="shrink-0 text-ink-3" />
-                      <span className="truncate">{repo.label}</span>
-                      {repo.providerName && <span className="text-ink-3">· {repo.providerName}</span>}
-                    </a>
-                  ) : (
-                    <span key={repo.id} className="tw-chip">
-                      <Icon name="git" size={11} className="shrink-0 text-ink-3" />
-                      <span className="truncate">{repo.label}</span>
-                      {repo.providerName && <span className="text-ink-3">· {repo.providerName}</span>}
-                    </span>
-                  );
-                })}
-              </div>
-            </div>
-          )}
         </section>
       )}
 
