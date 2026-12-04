@@ -15,7 +15,8 @@ type LarkRule struct {
 // Every flag defaults to false (strictest behavior). Hard redlines (outward writes, credential paths,
 // explicit deny/confirm rules, and Inbox mutation/outbound boundaries) are never relaxed.
 type CommandGatePolicy struct {
-	AllowLocalDownloadPaths bool `json:"allow_local_download_paths,omitempty"`
+	AllowLocalDownloadPaths     bool `json:"allow_local_download_paths,omitempty"`
+	AllowInboxLocalReadOnlyBash bool `json:"allow_inbox_local_readonly_bash,omitempty"`
 }
 
 // AssistantLark is what the assistant's machine needs to gate its skills' Feishu commands: the write gate's extra
