@@ -167,7 +167,7 @@ every push and every frame of a scroll.
 
 **Counter-examples.**
 - Fixed before: `apple/Persona/Views/Inbox/Lark/LarkInline.swift` compiled a regular expression on every call, and another per attribute, from every Lark card node's `body`; the three fixed expressions are now `static let`.
-- `apple/Persona/Views/Knowledge/KnowledgeView.swift:1092`: a new `DateFormatter` per call from `body` (`apple/Persona/Views/Knowledge/KnowledgeView.swift:826`).
+- Formatters created outside a `static`: counted per file by `scripts/test/test_apple_perf_patterns.py` (`formatter-instance`).
 - Fixed before, `apple/Shared/StateNames.swift`: `StateName.text` called `interfaceText(_:)` each time it was read. With an explicit locale,
   `String(localized:)` reads the string tables on every call (1–2 ms each on the simulator, against the cached lookup of
   the default locale). The Agents filter chips (`QuickFilterBar.plainChips` → `AgentFilter.title`) and row badges read it
@@ -409,8 +409,8 @@ launch histogram in Xcode Organizer for TestFlight builds.
 
 ### P11. Bounded memory
 
-**Rule.** Every cache has a bound in entries and bytes (`NSCache` with `totalCostLimit`, or a bounded LRU as in commit
-`02730aa09` for Markdown highlights). Pages that stay mounted release their large data when hidden and fetch it again
+**Rule.** Every cache has a bound in entries and bytes (an `NSCache` without `totalCostLimit` or `countLimit` fails
+`scripts/test/test_apple_perf_patterns.py`; a bounded LRU as in commit `02730aa09` for Markdown highlights). Pages that stay mounted release their large data when hidden and fetch it again
 (`since_seq`) when shown. Extensions (widgets, share, notification service, Live Activity) decode images only at the size
 they draw and never load whole transcripts.
 
@@ -520,7 +520,7 @@ Report the device or simulator, OS, build settings, data set, number of runs and
 
 | Check | What it does | State |
 | --- | --- | --- |
-| `scripts/test/test_apple_perf_patterns.py` | Ratchet over Swift under `apple/` (tests excluded): `UserDefaults.synchronize()`, `TimelineView(.animation…)` without `paused:`, localization lookups with an explicit locale (`interfaceText(`, `String(localized:…, locale:)`; P4), and reads of a view's frame in the window (`frame(in: .global)`; P7). Each file's counts (`scripts/test/apple_perf_baseline.json`) may only go down; a call verified to be fine is marked `// perf-ok: <reason>`. After removing calls, run it with `--update`; `--list` prints every counted call. Runs in `scripts/ci/python-tests.py`. | Implemented |
+| `scripts/test/test_apple_perf_patterns.py` | Ratchet over Swift under `apple/` (tests excluded): `UserDefaults.synchronize()`, `TimelineView(.animation…)` without `paused:`, localization lookups with an explicit locale (`interfaceText(`, `String(localized:…, locale:)`; P4), Foundation formatters created outside a `static let` / `static var` or its initializer closure (`formatter-instance`; P4), and reads of a view's frame in the window (`frame(in: .global)`; P7). With no baseline: every `NSCache` sets `totalCostLimit` or `countLimit` (P11). Each file's counts (`scripts/test/apple_perf_baseline.json`) may only go down; a call verified to be fine is marked `// perf-ok: <reason>`. After removing calls, run it with `--update`; `--list` prints every counted call. Runs in `scripts/ci/python-tests.py`. | Implemented |
 | `RenderBudgetTests`, `AllSessionsReadersTests`, `AppStorageRatchetTests`, `HoldSourceTests`, `ContinuousMotionTests` | Views per push and per switch between Assistant and Agents (`testShellSwitch`: no page's body runs, the composer bar's at most three times; `testTabsSwitch` on the tabs at regular width: no message, column or Agents page runs), who reads `allSessions`, files still holding `@AppStorage`, no self-managed waits, every unending animation stops under Reduce Motion | Existing |
 | `scripts/app/perf-test.sh` | Scroll, navigation and composer hitches per page, plus cold / warm first-frame launch timing | Existing, run by hand |
 | `scripts/test/isolation-lint.sh` | Isolation lint over Swift under `apple/` (tests excluded): Photos fetches, `SecItemCopyMatching`, `Data` / `String(contentsOf:)`, directory listings and `UIImage(data:)` / `(contentsOfFile:)` / `NSImage(data:)`, each with where it runs: on the main actor, off it, or unknown. Only the first and the last count; each file's counts (`scripts/test/apple_isolation_baseline.json`) may only go down, and no comment clears a call ("Isolation lint"). Runs in `scripts/ci/apple.sh`. | Implemented, #4262 |
@@ -666,7 +666,7 @@ Grep counts are across `apple/` without tests; they are leads to read, not each 
 - `apple/Persona/Views/Knowledge/KnowledgeView.swift:1092`: a new `DateFormatter` per call, from `body` (`apple/Persona/Views/Knowledge/KnowledgeView.swift:826`); same in `apple/Persona/Views/Settings/ExtensionCodeViews.swift:382-389` (`ISO8601DateFormatter`, `RelativeDateTimeFormatter`).
 - `apple/Shared/Models.swift:2505`: `storageText` creates a `ByteCountFormatter` on each read; 35 callers, many in rows and in a progress label (`apple/Persona/Views/Chat/VideoFileView.swift:145`).
 - `apple/Persona/Views/Session/ReviewPage.swift:267-283`: rebuilds a file's diff rows, scans them for the widest line number and filters the drafts once per line, on every `body`.
-- Counts: 22 `DateFormatter()`, 13 `ISO8601DateFormatter()`.
+- Counts: `formatter-instance` in `scripts/test/apple_perf_baseline.json` (34 at its introduction).
 - Good: `ChatScratch`'s memoized lines (`apple/Persona/Views/Chat/ChatView.swift:880`), `TextMemo` (`apple/Packages/PersonaWire/Sources/PersonaWire/TextMemo.swift`), `InboxProjectionMemo`.
 
 **P5 / P7: reads and high-frequency updates**
