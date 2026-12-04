@@ -5,13 +5,15 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+const screen = vi.hoisted(() => ({ narrow: false }));
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
-  window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
+  window.matchMedia ??= ((query: string) => ({ get matches() { return query === "(max-width: 1023px)" && screen.narrow; }, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 import { t } from "../i18n";
 import { resetDirectionNames } from "../lib/direction-names";
-import { resetDirectionTree, type DirectionTree } from "../lib/direction-tree";
+import { refreshDirectionTree, resetDirectionTree, type DirectionTree } from "../lib/direction-tree";
+import { SIDEBAR_MAIN_TASKS_KEY, writeSidebarMainTasks } from "../lib/labs";
 import { SIDEBAR_KEEP_PLACE_KEY } from "../lib/labs-sidebar-keep-place";
 import { holdSidebarScroll, sidebarScrollHeld } from "../lib/sidebar-api";
 import { refresh, reset } from "../lib/store";
@@ -24,6 +26,10 @@ const conversation = (session_id: string, title: string): Session => ({
   machine_id: "hub", session_id, title, cwd: "/persona", status: "idle", state: "idle", assistant: true, origin: "user", updated_at: "2026-11-10T09:00:00Z",
 });
 const counts = (working: number, needs_you: number) => ({ working, needs_you, stuck: 0, review: 0 });
+const SECRETARY = {
+  id: "main", name: "", secretary: true, counts: counts(1, 0), running: false,
+  tasks: [{ id: "t-own", title: "Own task", state: "stuck", agents: [{ machine_id: "mac", session_id: "main-worker", title: "Own task Agent", state: "idle" }] }],
+} satisfies DirectionTree["directions"][number];
 const TREE: DirectionTree = {
   directions: [
     {
@@ -37,7 +43,7 @@ const TREE: DirectionTree = {
       ],
     },
     { id: "lead-b", name: "Infrastructure", counts: counts(0, 0), running: false, tasks: [] },
-    { id: "main", name: "", secretary: true, counts: counts(1, 0), running: false, tasks: [{ id: "t-own", title: "Own task", state: "stuck", agents: [] }] },
+    SECRETARY,
   ],
 };
 let leaders: string[] | undefined;
@@ -51,9 +57,11 @@ const flush = async () => {
 const direction = (id: string) => host.querySelector<HTMLElement>(`[data-direction="${id}"]`);
 const disclosure = (id: string) => direction(id)!.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
 const taskLinks = () => [...host.querySelectorAll<HTMLAnchorElement>('a[href^="/todos?id="]')].map((a) => a.textContent);
+const mainChatRow = () => host.querySelector<HTMLAnchorElement>("[data-main-chat-row]")!;
 
 beforeEach(() => {
   localStorage.clear();
+  screen.narrow = false;
   leaders = ["lead-a", "lead-b"];
   tree = TREE;
   vi.stubGlobal("fetch", vi.fn((url: string) => {
@@ -81,10 +89,14 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function renderSidebar() {
-  await act(() => refresh());
+async function drawSidebar() {
   act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
   await flush();
+}
+
+async function renderSidebar() {
+  await act(() => refresh());
+  await drawSidebar();
 }
 
 describe("the 常驻 rows' disclosure", () => {
@@ -197,5 +209,123 @@ describe("opening an Agent under a to-do (#21604)", () => {
   it("changes nothing when the lab is off (the default)", async () => {
     await openIcon();
     expect(sidebarScrollHeld("s:mac/s1")).toBe(false);
+  });
+});
+
+describe("the main chat's task disclosure in Labs (#22401)", () => {
+  const expectPlainMainChat = () => {
+    const pinned = mainChatRow().parentElement!;
+    expect(pinned.className).toBe("mb-1");
+    expect([...pinned.children]).toEqual([mainChatRow()]);
+    expect(pinned.querySelector("button[aria-expanded]")).toBeNull();
+    expect(direction("main")).toBeNull();
+  };
+  const mainChatMarkup = () => {
+    const pinned = mainChatRow().parentElement!.cloneNode(true) as HTMLElement;
+    // The avatar's SVG definitions have mount-specific IDs.
+    pinned.querySelector("svg")?.replaceChildren();
+    return pinned.outerHTML;
+  };
+
+  it("keeps the original pinned markup when the lab is off even with a saved open fold", async () => {
+    localStorage.setItem("fold:direction:main", "0");
+    await renderSidebar();
+    expectPlainMainChat();
+    const original = mainChatMarkup();
+
+    act(() => {
+      localStorage.setItem(SIDEBAR_MAIN_TASKS_KEY, "1");
+      window.dispatchEvent(new StorageEvent("storage", { key: SIDEBAR_MAIN_TASKS_KEY }));
+    });
+    expect(direction("main")?.querySelector("button[aria-expanded]")?.getAttribute("aria-expanded")).toBe("true");
+    act(() => { writeSidebarMainTasks(false); });
+    expectPlainMainChat();
+    expect(mainChatMarkup()).toBe(original);
+  });
+
+  it("opens the secretary's tasks and their Agents with the shared labels and saved fold", async () => {
+    localStorage.setItem(SIDEBAR_MAIN_TASKS_KEY, "1");
+    leaders = undefined;
+    tree = { directions: [SECRETARY] };
+    await renderSidebar();
+    const expand = t("sidebar.direction_tasks_expand", { name: t("sidebar.main_chat") });
+    const toggle = direction("main")?.querySelector<HTMLButtonElement>("button[aria-expanded]");
+    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle?.getAttribute("aria-label")).toBe(expand);
+    expect(toggle?.title).toBe(expand);
+    expect(taskLinks()).toEqual([]);
+
+    act(() => toggle!.click());
+    await flush();
+    expect(toggle!.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle!.getAttribute("aria-label")).toBe(t("sidebar.direction_tasks_collapse", { name: t("sidebar.main_chat") }));
+    expect(localStorage.getItem("fold:direction:main")).toBe("0");
+    const main = direction("main")!;
+    expect(main.querySelector('a[href="/todos?id=t-own"]')?.textContent).toContain("Own task");
+    expect(main.querySelector("[data-task-state]")?.textContent).toBe(t("lib-state-labels.direction_stuck"));
+    const agent = 'a[href="/s/mac/main-worker"]';
+    expect(main.querySelector(agent)).toBeNull();
+    const task = main.querySelector<HTMLButtonElement>(`button[aria-label="${t("sidebar.task_agents", { name: "Own task" })}"]`)!;
+    expect(task.getAttribute("aria-expanded")).toBe("false");
+    act(() => task.click());
+    await flush();
+    expect(main.querySelector(agent)?.textContent).toContain("Own task Agent");
+  });
+
+  it("uses the plain row when the enabled lab has an empty or unavailable tree", async () => {
+    localStorage.setItem(SIDEBAR_MAIN_TASKS_KEY, "1");
+    await renderSidebar();
+    expect(direction("main")?.contains(mainChatRow())).toBe(true);
+    tree = { directions: [TREE.directions[0], TREE.directions[1], { ...SECRETARY, tasks: [] }] };
+    await act(() => refreshDirectionTree());
+    expectPlainMainChat();
+    tree = undefined;
+    await act(() => refreshDirectionTree());
+    expectPlainMainChat();
+  });
+
+  it("keeps the secretary's tasks under the main chat while pinned rows still expand", async () => {
+    localStorage.setItem(SIDEBAR_MAIN_TASKS_KEY, "1");
+    await renderSidebar();
+    const main = direction("main");
+    expect(main?.contains(mainChatRow())).toBe(true);
+    act(() => disclosure("lead-a").click());
+    await flush();
+    expect(direction("lead-a")?.querySelector('a[href="/todos?id=t-ask"]')?.textContent).toContain("Pick the icon");
+    expect(host.querySelector('a[href="/todos?id=t-own"]')).toBeNull();
+
+    act(() => disclosure("main").click());
+    await flush();
+    const ownTask = host.querySelector('a[href="/todos?id=t-own"]');
+    expect(ownTask?.closest("[data-direction]")).toBe(main);
+    expect(direction("lead-b")?.querySelector("span[aria-hidden].invisible")).not.toBeNull();
+  });
+
+  it("keeps the main chat in the drawer's header at narrow widths even with the lab on", async () => {
+    localStorage.setItem(SIDEBAR_MAIN_TASKS_KEY, "1");
+    await renderSidebar();
+    expect(direction("main")?.contains(mainChatRow())).toBe(true);
+
+    screen.narrow = true;
+    await drawSidebar();
+    expect(mainChatRow()).toBeNull();
+    expect(direction("main")).toBeNull();
+    expect(host.querySelector(`a[aria-description="${t("sidebar.persona_main")}"]`)).not.toBeNull();
+  });
+
+  it("applies a same-tab setting change without remounting the sidebar or reading the tree again", async () => {
+    await renderSidebar();
+    expectPlainMainChat();
+    const sidebar = host.querySelector("[data-sidebar-root]");
+    const treeReads = () => vi.mocked(fetch).mock.calls.filter(([url]) => new URL(String(url), "http://x").pathname === "/api/v1/assistant/directions/tree").length;
+    const reads = treeReads();
+    expect(reads).toBe(1);
+    act(() => { writeSidebarMainTasks(true); });
+    expect(direction("main")?.contains(mainChatRow())).toBe(true);
+    expect(host.querySelector("[data-sidebar-root]")).toBe(sidebar);
+    await flush();
+    expect(treeReads()).toBe(reads);
+    act(() => { writeSidebarMainTasks(false); });
+    expectPlainMainChat();
   });
 });

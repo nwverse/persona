@@ -913,8 +913,9 @@ func (s *Service) todoProjectTitleMap(ctx context.Context, projects map[string]b
 		return nil
 	}
 	out := map[string]string{}
+	lookup := e.ProjectLookup()
 	for project := range projects {
-		if p := ownProject(e, Todo{Project: project}); p != nil && p.Name != "" {
+		if p := lookup.Find(project); p != nil && p.Live() && p.Status != "ignored" && p.Name != "" {
 			out[project] = p.Name
 		}
 	}

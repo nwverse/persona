@@ -158,6 +158,7 @@ func TestMainChatPickerRetryUsesNodeSnapshot(t *testing.T) {
 
 func TestMainChatPickerUsesKnownProvidersDuringShellTimeout(t *testing.T) {
 	s, f := mainChatFixture(t)
+	advance := launcherListTestClock(s)
 	putLaunchers(t, s, storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", Model: "m1", OwnService: "skip"}})
 	old := launcherSyncTimeout
 	launcherSyncTimeout = 50 * time.Millisecond
@@ -198,6 +199,9 @@ func TestMainChatPickerUsesKnownProvidersDuringShellTimeout(t *testing.T) {
 	if ownServiceReads != 1 {
 		t.Fatalf("cold picker made %d own-service reads, want 1 even on an older node", ownServiceReads)
 	}
+	// The timed-out read can be remembered for launcherListFailureTTL (#22271), so a picker inside that window may
+	// answer at once with what it knows; the first picker past the window asks the shell again.
+	advance(launcherListFailureTTL)
 	if got := pickerNames(t, s, "assistant"); !slices.Equal(got, []string{"cached-alias", "connected-runtime", "gw"}) {
 		t.Fatalf("picker with live runtime = %v", got)
 	}
@@ -214,6 +218,7 @@ func TestMainChatPickerUsesKnownProvidersDuringShellTimeout(t *testing.T) {
 	f.slowLaunchers = nil
 	f.zshrc["server"] = []proto.Launcher{{Name: "live-alias", Source: "zshrc"}}
 	f.mu.Unlock()
+	advance(launcherListFailureTTL) // past the timed-out read's failure window
 	if got := pickerNames(t, s, "assistant"); !slices.Equal(got, []string{"live-alias", "gw"}) {
 		t.Fatalf("picker after shell recovery = %v", got)
 	}

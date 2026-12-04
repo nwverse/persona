@@ -89,6 +89,7 @@ registerHooks({
           export const i18n = { getSystemLanguage: () => 'en-US', System: { setAppPreferredLanguage() {} } };
           export const bundleManager = { BundleFlag: { GET_BUNDLE_INFO_DEFAULT: 0 }, getBundleInfoForSelfSync: () => ({ name: 'com.nwverse.persona', versionCode: 1000000 }) };
           export const preferences = { async getPreferences() { return { getSync: () => '', putSync() {}, async flush() {} }; } };
+          export const relationalStore = {};
           export const wantAgent = {};
           export const notificationManager = {};
           export class FormExtensionAbility {}

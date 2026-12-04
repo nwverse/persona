@@ -143,6 +143,9 @@ def main():
     goflags = caches.pop('GOFLAGS', '') or ''
     test_env.update(caches)
     test_env['GOFLAGS'] = with_trimpath(goflags)
+    # The tests marked testkit.Slow skip in every other run and run here, per release (docs/operations/testing.md
+    # "Slow server tests").
+    test_env['PERSONA_SLOW_TESTS'] = '1'
     with tempfile.TemporaryDirectory(prefix='hub-release-tests-') as home:
         test_env.update(HOME=home, ZDOTDIR=home)
         # internal/node's and internal/assistant's serial runs outgrew Go's ten-minute -timeout: they run in

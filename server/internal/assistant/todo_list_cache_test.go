@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -155,6 +156,79 @@ func TestTodoListResponseCacheRefreshesChangedInputs(t *testing.T) {
 		}
 	}
 	t.Fatal("independently written canonical wait not visible")
+}
+
+func TestTodoListResponseCacheRefreshesProjectRename(t *testing.T) {
+	store := &todoReadScopeStore{Store: repositorystore.New(todoTestDB(t))}
+	hub := newFakeHub().withMachine()
+	env := &todoEnv{t: t, f: hub, s: newKBServiceOn(t, hub, store)}
+	todoViewClock(env)
+	setTodosV2Enabled(t, env.s, true)
+	engine := kbEng(t, env.s)
+	project, err := engine.Apply(kb.KindProject, "release", kb.Update{Name: "Release", Kind: "long"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.must(http.MethodPost, "/api/v1/todos", `{"title":"Prepare the release","project":"release"}`)
+	read := func(wantLabel string, wantBuilds int) {
+		t.Helper()
+		var list todosList
+		if err := json.Unmarshal(env.must(http.MethodGet, "/api/v1/todos?closed_limit=50", "").Body.Bytes(), &list); err != nil {
+			t.Fatal(err)
+		}
+		if list.Board == nil || len(list.Board.ProjectGroups) != 1 || list.Board.ProjectGroups[0].Label != wantLabel {
+			t.Fatalf("board = %+v, want one group labeled %q", list.Board, wantLabel)
+		}
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		if got := len(store.displays); got != wantBuilds {
+			t.Fatalf("list built %d projections, want %d", got, wantBuilds)
+		}
+	}
+	read("Release", 1)
+	read("Release", 1)
+	before := env.s.trevision.listRevision()
+	if _, err := engine.Apply(kb.KindProject, project, kb.Update{Name: "Release planning"}); err != nil {
+		t.Fatal(err)
+	}
+	if env.s.trevision.listRevision() != before {
+		t.Fatal("project rename unexpectedly advanced the to-do revision")
+	}
+	read("Release planning", 2)
+	read("Release planning", 2)
+}
+
+func TestTodoListResponseCacheRefreshesMainHandover(t *testing.T) {
+	store := &todoReadScopeStore{Store: repositorystore.New(todoTestDB(t))}
+	env := newTodoEnv(t, store)
+	todoViewClock(env)
+	setTodosV2Enabled(t, env.s, true)
+	row, err := env.s.newTodo(t.Context(), "Prepare the release", "", "conv1", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.s.superviseTodo(t.Context(), row.ID, "conv1", nil, 15); err != nil {
+		t.Fatal(err)
+	}
+	read := func(wantOwner string, wantBuilds int) {
+		t.Helper()
+		list := env.list()
+		if len(list) != 1 || list[0].Origin != wantOwner || list[0].Supervision == nil || list[0].Supervision.Supervisor != wantOwner {
+			t.Fatalf("list = %+v, want origin and supervisor %q", list, wantOwner)
+		}
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		if got := len(store.displays); got != wantBuilds {
+			t.Fatalf("list built %d projections, want %d", got, wantBuilds)
+		}
+	}
+	read("conv1", 1)
+	read("conv1", 1)
+	if moved := env.s.handOverMainTasks(t.Context(), "conv1", "conv2"); moved != 1 {
+		t.Fatalf("handover moved %d tasks, want 1", moved)
+	}
+	read("conv2", 2)
+	read("conv2", 2)
 }
 
 func TestTodoListResponseCacheSeparatesQueriesAndVisibility(t *testing.T) {
