@@ -449,7 +449,7 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) []pr
 	if f.shown == nil {
 		f.shown = map[string][]proto.Session{}
 	}
-	f.shown[machine] = awaitingReply(list)
+	f.shown[machine] = awaitingReply(s.withoutHubDeleted(machine, list))
 	f.shownMu.Unlock()
 	// As json.Marshal wrote them (rpc.Marshaled): the bus puts them into its line as they are. As json.RawMessage its
 	// encoder checked and copied the whole list twice more to write the same line. Nil (the list does not encode) is
@@ -472,7 +472,7 @@ func (s *Service) toldList(machine string, list []proto.Session, orders *spaceor
 		MachineID: wireids.MachineID(machine),
 		Sessions:  list,
 		Muted:     s.mutedSessions(machine, list),
-		Spaces:    orders.FleetSpaces(machine, list, s.pinsNow()),
+		Spaces:    orders.FleetSpaces(machine, s.withoutHubDeleted(machine, list), s.pinsNow()),
 	}
 }
 
@@ -796,6 +796,9 @@ func (s *Service) decoratedSession(machine, sid string) (proto.Session, bool) {
 		return s.deletedRow(context.Background(), row), true
 	}
 	if row, ok := s.listedSession(machine, sid); ok {
+		if s.sessionHiddenByHubDeletion(machine, row) {
+			return proto.Session{}, false
+		}
 		return row, true
 	}
 	row, ok, err := s.archivedRow(context.Background(), machine, sid)
@@ -803,6 +806,9 @@ func (s *Service) decoratedSession(machine, sid string) (proto.Session, bool) {
 		s.logf("load agent archives: %v", err)
 	}
 	if !ok {
+		return proto.Session{}, false
+	}
+	if s.sessionHiddenByHubDeletion(machine, row) {
 		return proto.Session{}, false
 	}
 	row.SetHiddenByDirectory(s.hiddenByDirectory(machine, row))
