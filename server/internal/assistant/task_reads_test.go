@@ -429,6 +429,31 @@ func TestCoreTaskReadsUseTheStoredDetailAndLifecycle(t *testing.T) {
 	}
 }
 
+func TestCoreTaskDetailExposesOptionalStage(t *testing.T) {
+	e := newTodoEnv(t, nil)
+	todoViewClock(e)
+	enableCoreTaskReads(t, e.s)
+	task := createLegacyTask(t, e, "Example task")
+	path := "/api/v1/tasks/" + task.ID
+	readTask := func() map[string]json.RawMessage {
+		t.Helper()
+		return decodeTaskReply[struct {
+			Task map[string]json.RawMessage `json:"task"`
+		}](t, e.must(http.MethodGet, path, "")).Task
+	}
+
+	withoutStage := readTask()
+	if withoutStage["stage"] != nil || withoutStage["stage_kind"] != nil {
+		t.Fatalf("expected omitted stage fields, got stage=%s, stage_kind=%s", withoutStage["stage"], withoutStage["stage_kind"])
+	}
+
+	e.s.publishRuntimeStage(task.ID, todoStage{Stage: "develop", Kind: "code"})
+	withStage := readTask()
+	if string(withStage["stage"]) != `"develop"` || string(withStage["stage_kind"]) != `"code"` {
+		t.Fatalf("expected stage=develop and stage_kind=code, got stage=%s, stage_kind=%s", withStage["stage"], withStage["stage_kind"])
+	}
+}
+
 func TestCoreTaskReadsGateWaitsWithLegacyViewDisabled(t *testing.T) {
 	e := newTodoEnv(t, todoTestDB(t))
 	todoViewClock(e)
