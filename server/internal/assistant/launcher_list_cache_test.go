@@ -257,7 +257,7 @@ func TestLauncherListCacheStaleBoundaries(t *testing.T) {
 				f := newFakeHub().withMachine()
 				f.launcherList = []proto.Launcher{{Name: "before"}}
 				s := New(Options{Hub: f, Logf: testLogf(t)})
-				devs := &stubConnectedAtDevices{conn: map[string]time.Time{"server": time.Now()}}
+				devs := &stubConnectedAtDevices{Devices: newFleetDevs(), conn: map[string]time.Time{"server": time.Now()}}
 				s.devs = devs
 				advance := launcherListTestClock(s)
 				ctx := context.Background()
@@ -557,9 +557,9 @@ func TestLauncherListCacheExplicitRefreshBypassesAndBackfills(t *testing.T) {
 }
 
 type stubConnectedAtDevices struct {
-	Devices
-	mu   sync.Mutex
-	conn map[string]time.Time
+	Devices // newFleetDevs(), never nil: NodeConnected's todo token sync calls CallNode in the background
+	mu      sync.Mutex
+	conn    map[string]time.Time
 }
 
 func (d *stubConnectedAtDevices) ConnectedAt(id string) time.Time {
@@ -568,16 +568,16 @@ func (d *stubConnectedAtDevices) ConnectedAt(id string) time.Time {
 	return d.conn[id]
 }
 
+// CallNode: no node answers; a background token sync (NodeConnected) still asks, and nil Devices panicked (#22915).
+func (d *stubConnectedAtDevices) CallNode(context.Context, string, string, json.RawMessage) (json.RawMessage, error) {
+	return nil, errors.New("stub devices: no node answers")
+}
 func (d *stubConnectedAtDevices) Canonical(id string) string { return id }
-
-func (d *stubConnectedAtDevices) Has(string) bool { return false }
-
-func (d *stubConnectedAtDevices) List() []devices.Summary { return nil }
-
+func (d *stubConnectedAtDevices) Has(string) bool            { return false }
+func (d *stubConnectedAtDevices) List() []devices.Summary    { return nil }
 func (d *stubConnectedAtDevices) Summary(string) (devices.Summary, bool) {
 	return devices.Summary{}, false
 }
-
 func (d *stubConnectedAtDevices) MachineResources(string) (*proto.Machine, *proto.MetricSample, *bool) {
 	return nil, nil, nil
 }
@@ -686,7 +686,7 @@ func TestLauncherListCacheInvalidatesOnChangeAndReconnect(t *testing.T) {
 		f.sessions["m1"], f.sessions["m2"] = nil, nil
 		s := newTestService(t, f)
 		conn1 := time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
-		devs := &stubConnectedAtDevices{conn: map[string]time.Time{"m1": conn1, "m2": conn1}}
+		devs := &stubConnectedAtDevices{Devices: newFleetDevs(), conn: map[string]time.Time{"m1": conn1, "m2": conn1}}
 		s.devs = devs
 		ctx := context.Background()
 
@@ -827,7 +827,7 @@ func TestLauncherListCacheFailureWindow(t *testing.T) {
 			f := newFakeHub().withMachine()
 			f.launcherList = nil
 			s := New(Options{Hub: f, Logf: testLogf(t)})
-			devs := &stubConnectedAtDevices{conn: map[string]time.Time{"server": time.Now()}}
+			devs := &stubConnectedAtDevices{Devices: newFleetDevs(), conn: map[string]time.Time{"server": time.Now()}}
 			s.devs = devs
 			advance := launcherListTestClock(s)
 			ctx := context.Background()
