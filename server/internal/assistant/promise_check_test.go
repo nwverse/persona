@@ -27,6 +27,47 @@ func TestPromiseCheckMatching(t *testing.T) {
 		})
 	}
 }
+
+// These observed sentences contain only generic product terminology; session metadata stays out of fixtures.
+const observedDeferredDrillPromise = "之后再安排「部署失败自动叫醒 Agent」的实际演练和验收。"
+const observedDeferredCardPromise = "白天我把「装不装别名改动」和「采集鉴权怎么修」整理成卡片发给你。"
+
+func TestPromiseCheckDeferredMatching(t *testing.T) {
+	for _, tc := range []struct {
+		name, text string
+		want       bool
+	}{
+		{"observed arrangement", observedDeferredDrillPromise, true},
+		{"observed owner update", observedDeferredCardPromise, true},
+		{"daytime tell", "白天我来核对结果并告诉你。", true},
+		{"morning send", "明早我把报告发给你。", true},
+		{"morning tell", "明早，我来告诉你结果。", true},
+		{"later send", "之后我把结论整理好发给你。", true},
+		{"later handle", "之后我来把结果发给你。", true},
+		{"morning arrangement", "明早再安排一次检查。", true},
+		{"quoted owner", "用户原话：" + observedDeferredCardPromise, false},
+		{"quoted sentence", "「" + observedDeferredDrillPromise + "」", false},
+		{"quoted block", "> " + observedDeferredCardPromise, false},
+		{"code example", "```\n" + observedDeferredCardPromise + "\n```", false},
+		{"conditional", "如果你同意，明早我把报告发给你。", false},
+		{"question", "明早我把报告发给你吗？", false},
+		{"someone else", "明早你把报告发给我。", false},
+		{"no concrete arrangement", "之后再安排。", false},
+		{"no owner update", "白天我把报告整理好。", false},
+		{"negated send", "明早我把报告整理好，但不会发给你。", false},
+		{"negated tell", "之后我来检查，但不会告诉你结果。", false},
+		{"already sent", "白天我把报告发给你了。", false},
+		{"already told", "白天我来告诉你了。", false},
+		{"already arranged", "之后再安排好了。", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := len(untrackedPromises(tc.text)) > 0; got != tc.want {
+				t.Fatalf("match=%v want=%v text=%q", got, tc.want, tc.text)
+			}
+		})
+	}
+}
+
 func promiseTestItems(name, input string, failed bool) []proto.Item {
 	return []proto.Item{{Kind: "tool_use", ToolName: name, ToolUseID: "call-1", ToolInput: json.RawMessage(input)}, {Kind: "tool_result", ToolUseID: "call-1", IsError: failed}}
 }
@@ -52,7 +93,7 @@ func TestPromiseCheckActions(t *testing.T) {
 func TestPromiseCheckSettledLifecycle(t *testing.T) {
 	for _, tc := range []struct {
 		name, reply, tool string
-		disabled          bool
+		disabled, failed  bool
 		want              int
 	}{
 		{name: "hit", reply: "我会跟进报告落地。", want: 1},
@@ -61,6 +102,12 @@ func TestPromiseCheckSettledLifecycle(t *testing.T) {
 		{name: "leader", reply: "我会跟进主管报告落地。", want: 1},
 		{name: "ordinary", reply: "我会跟进普通任务落地。"},
 		{name: "disabled", reply: "我会跟进报告落地。", disabled: true},
+		{name: "deferred arrangement", reply: observedDeferredDrillPromise, want: 1},
+		{name: "deferred owner update", reply: observedDeferredCardPromise, want: 1},
+		{name: "deferred todo recorded", reply: observedDeferredCardPromise, tool: "todo_create"},
+		{name: "deferred scheduled", reply: observedDeferredDrillPromise, tool: "schedule_followup"},
+		{name: "deferred failed todo", reply: observedDeferredCardPromise, tool: "todo_create", failed: true, want: 1},
+		{name: "deferred quoted", reply: "用户原话：" + observedDeferredCardPromise},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := workService(t)
@@ -92,7 +139,7 @@ func TestPromiseCheckSettledLifecycle(t *testing.T) {
 			f.answerNode(DeviceSessionItems, func(string, json.RawMessage) (any, error) {
 				items := []proto.Item{{Role: "user", Kind: proto.KindText, Text: "Check this report."}}
 				if tc.tool != "" {
-					items = append(items, promiseTestItems(tc.tool, `{}`, false)...)
+					items = append(items, promiseTestItems(tc.tool, `{}`, tc.failed)...)
 				}
 				items = append(items, proto.Item{Role: "assistant", Kind: proto.KindText, Text: tc.reply})
 				return map[string]any{"items": items}, nil

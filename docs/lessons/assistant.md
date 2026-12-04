@@ -1405,3 +1405,7 @@ Pre-upgrade active parks lack a comparable snapshot and retain their old budget 
 - A promise check must use successful tool-use/result pairs from the completed turn, not names mentioned in prose.
   A failed call records no work. Only `agent_send` carrying a task counts as dispatch; an ordinary reply does not.
   Keep the check advisory and preserve existing approval requirements, especially for scheduled work.
+
+- Replay observed deferred promises as complete replies: later arrangements and owner updates after a time prefix
+  can lack an explicit "I will". Keep quoted work titles matchable without treating quoted user speech as a promise,
+  and test successful same-turn to-do/follow-up suppression with the newly matched wording.

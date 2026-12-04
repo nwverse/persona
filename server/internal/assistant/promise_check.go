@@ -15,8 +15,11 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Explicit first-person follow-up only: questions, examples and conditional offers are not promises.
+// Narrow authored follow-up only: questions, examples and conditional offers are not promises.
 var promisePattern = regexp.MustCompile(`(?i)^(?:我会(?:跟进|继续跟进|盯|安排|处理)|我来(?:跟进|盯|安排|处理)|下一步我(?:去|会)|之后我会|i(?: will|'ll|’ll) (?:follow up|keep (?:watching|tracking)|monitor|take care of|schedule|create a (?:task|to-do)|implement)\b)[^。！？.!?\n]*`) // i18n-ignore: matching source prose
+
+// Time-prefixed owner updates and concrete later arrangements also commit to future work.
+var deferredPromisePattern = regexp.MustCompile(`^(?:白天|明早|之后)[，, ]*(?:(?:我把|我来)[^。！？.!?\n]{0,120}(?:发给你|告诉你)[^。！？.!?\n]*|(?:我)?再安排[^。！？.!?\n]{1,120})`) // i18n-ignore: matching source prose
 
 func untrackedPromises(reply string) []string {
 	var found []string
@@ -44,7 +47,18 @@ func untrackedPromises(reply string) []string {
 			if strings.ContainsAny(sentence, "?？") { // i18n-ignore: question punctuation in source prose
 				continue
 			}
-			if match := promisePattern.FindString(sentence); match != "" {
+			match := promisePattern.FindString(sentence)
+			if match == "" {
+				match = deferredPromisePattern.FindString(sentence)
+				// A time of day can also describe a completed action or a refusal.
+				for _, word := range []string{"不会发给你", "不发给你", "未发给你", "不会告诉你", "不告诉你", "未告诉你", "发给你了", "告诉你了", "安排好了"} { // i18n-ignore: source prose indicating no future commitment
+					if strings.Contains(sentence, word) {
+						match = ""
+						break
+					}
+				}
+			}
+			if match != "" {
 				key := strings.ToLower(strings.Join(strings.Fields(match), " "))
 				if !slices.Contains(found, key) {
 					found = append(found, key)

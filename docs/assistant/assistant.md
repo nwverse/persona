@@ -319,6 +319,8 @@ Scheduled-task and finished-task Agent-closing loops belong to the assistant (`S
 
 The default-on `assistant.promise_check` setting (through `persona_settings`, with the usual change approval)
 checks settled main and direction-lead replies for narrow explicit first-person follow-up promises in English and Chinese.
+Chinese deferred promises also cover daytime, tomorrow-morning and later prefixes followed by an explicit owner update
+(send/tell you) or a concrete later arrangement. Quoted titles may describe the work; quoted user statements remain excluded.
 A successful to-do create/update, task plan/dispatch, follow-up schedule or question card in that same turn suppresses it.
 Otherwise it queues an advisory asking the assistant to record the work or explicitly decline follow-up; it does not block
 or rewrite the original reply and grants no scheduling or execution permission. Quoted examples, code, questions and
