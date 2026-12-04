@@ -21,6 +21,7 @@ export interface ColdStartDependencies {
   initializeNotifications: () => Promise<void>;
   readProfiles: () => Promise<string>;
   restoreCleanup: () => Promise<void>;
+  openArchiveStore?: () => Promise<void>;
   warmBackgroundCaches?: () => void;
   nowMs?: () => number;
 }
@@ -97,7 +98,8 @@ export async function executeColdStartStages(deps: ColdStartDependencies): Promi
     deps.readPreferences(),
     deps.initializeNotifications(),
     deps.readProfiles(),
-    deps.restoreCleanup()
+    deps.restoreCleanup(),
+    deps.openArchiveStore ? deps.openArchiveStore() : Promise.resolve()
   ]);
   const parallelStageMs = Math.max(0, Math.round(now() - parallelStart));
 
@@ -107,6 +109,7 @@ export async function executeColdStartStages(deps: ColdStartDependencies): Promi
   recordVoidOutcome(settled[2] as PromiseSettledResult<void>, 'notifications', failedTasks);
   const profilesRaw = settledString(settled[3] as PromiseSettledResult<string>, 'profiles', failedTasks);
   recordVoidOutcome(settled[4] as PromiseSettledResult<void>, 'restoreCleanup', failedTasks);
+  recordVoidOutcome(settled[5] as PromiseSettledResult<void>, 'archiveStore', failedTasks);
 
   return {
     questionCardHeight,
