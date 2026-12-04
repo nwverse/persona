@@ -3408,11 +3408,43 @@ and actions, with the link or page state as supplied.
 kept lists by platform. HTTP page requests accept `context.platform` between those hints. Stream opens use `context.platform`.
 The desktop Web shell (`desktop`) negotiates as `web`. The manager excludes unavailable entries during discovery and answers a
 direct HTTP request with `404` and code `unsupported_client` when no supported fallback exists. When no recognized platform
-is sent, the manager uses the original contribution. Component fitting still uses `ui_version` and `unsupported`.
+is sent, the manager keeps the original declarative contribution and negotiates the fallback of a custom Web page.
+Component fitting still uses `ui_version` and `unsupported`.
 The widget list and render routes use the same platform rules.
 
 Hubs that predate these manifest fields read manifests strictly. Set an appropriate minimum in `engines.persona` when
 publishing either field and offer older releases through the marketplace's signed `releases` when needed.
+
+### Custom Web pages
+
+An extension can declare `web_bundle` on a full page. Persona Web discovers its tier, entry and available
+`fallback_ui` through the ordinary UI list. Other clients open the negotiated declarative fallback through the
+original contribution ID. An extension with only static custom pages can declare them without a backend process.
+
+The installer verifies and seals the package's declared Web files. An enrolled owner starts a restricted Agent
+review before granting access to the current page. Both an exact passing receipt and an active grant are required.
+The review uses bounded evidence and refuses to authorize a review whose evidence could not be read in full.
+
+The trusted Web host gets the entry HTML and local resources from
+`GET /api/v1/extensions/{id}/web-bundles/{page}/payload?digest=…`. It passes the HTML, linked classic scripts, and
+linked styles from the seal to QuickJS as data. Relative PNG, JPEG and WebP assets are available to the display
+sanitizer. The worker and its display frame have no network access. The sandbox shows the extension's identity,
+publisher, standard view when available, and revoke control in Persona's own chrome. The WebSocket revocation event
+closes the affected sandbox and pending confirmation immediately.
+
+Static pages run offline. Privileged pages may call `persona.invokeAction(name, payload)` synchronously in a
+trusted click handler, including a button activated with the keyboard. The payload is an object of string values.
+One click authorizes at most one request. The extension declares named actions in `allowed_actions` and can mark
+an allowed action with `action_metadata`, keyed by name. `confirm: true` opens a Persona confirmation.
+`destructive: true` opens the destructive variant. The host displays confirmation outside the frame.
+
+The host posts to `/api/v1/extensions/{id}/web-bundles/{page}/actions/{action}` with the grant, activation, page
+revision, page digest and backend artifact digest from the running instance, plus `user_gesture`, `confirmed`
+and `payload`. The manager checks the sealed tier and action contract and the Hub checks the live authorization.
+The manager admits up to eight requests per page in ten seconds. Requests and replies are bounded to 16 KiB.
+`ui.action` receives the page ID, action and payload as `values`. The guest promise resolves with the optional
+`toast` and `state` strings from the result, or `false` on refusal. A change to the verified backend retires
+the dependent privileged grants. The new artifact needs its own review and authorization.
 
 ### Slot table
 
@@ -4600,7 +4632,7 @@ Until #19435, `agent.needs_you`, `agent.finished` and `inbox.changed` reached ev
 - **Who is told**: an extension that is enabled, has that contribution on, has its program running, subscribed to the topic **and** was granted `todos.read` (or the legacy full access). Subscribing without the scope is told nothing; `todos.write` alone, or another scope, is not enough. (The user agrees to a manifest's permissions as a whole at install; the grant is what is checked, not the declaration.) Declaring `todos.read` lets the extension read the to-dos and their decisions (`GET /api/v1/todos`, `GET /api/v1/todos/{id}/decisions`) anyway, which is why these events carry the titles and decision text.
 - **`todo.changed {id, title, thread?, responsible?, done?, supervisor?, kind?, what}`**: sent when a to-do is created (`what: "created"`), deleted (`"deleted"`; `title`, `thread` and `responsible` are the last it had), or its title, whether it is done (including a task that failed to start), its supervisor (the conversation that supervises it: the main conversation or a leader; left out when none does; it changes when the task is moved to another leader, #3484), its responsible party (`{kind, name, machine_id?, session_id?}`, #12712; left out when unset), or its bound thread (bound, rebound, retitled, unbound) changed (`"updated"`). Changes to one to-do (or several) within about a second are told once, as each to-do is at the end of that second; a to-do that is back as it was is not told. Notes, agents, spaces, stage, delivery and decisions changing do not send it. `thread` is `{channel, chat_id, thread_id, title}`, as in `PUT /api/v1/todos/{id}/thread`, and left out when the to-do has none; `done` is `true` while the to-do is done (closed, or its task failed to start) and left out otherwise. `kind` is `concern` for one of the owner's concerns (#3561, `docs/assistant/todos.md` "Concerns"): it is done only once the main conversation reported its outcome to the owner, which also comes as a `todo.decision` with `source: "reported"`; left out for a to-do or a task, and it never changes. To know more, read the to-do again. Nothing is told of a to-do the extension is not shown ("Never shown to extensions"), nor when one stops being shown: the list read next leaves it out.
 - **`todo.decision {id, title, thread?, decision}`**: sent once for every decision written on a to-do the extension is shown ("Never shown to extensions"), at once (not merged). `decision` is `{id, question, choice, reason?, source, supersedes_id?}`; `source` is `manual`, `card`, `outcome`, `agent`, `thread` or `reported` (a concern's outcome as told to the owner, which closes it). A decision that comes from the to-do's own chat thread (`thread`) **is** sent: the extension may forward it elsewhere. One that posts decisions into the thread should skip `source: "thread"` itself, or it echoes the user's reply back (the built-in bot posts do the same). Marking an old decision superseded does not send anything.
-- **`external_run` in `todo.changed`** (#16160): the generic workflow-run binding, `{source, run_id, status, summary?, url?, updated_at}`, as it is after the change; left out when none is linked. `running` and `waiting` mean active work; a first terminal value wakes supervision (review for `done`, follow-up for `failed` or `cancelled`). The link routes and this field require `todos_v2`; the field is additive and older extension decoders ignore it.
+- **`external_run` in `todo.changed`** (#16160): the generic workflow-run binding, `{source, run_id, status, summary?, url?, updated_at}`, as it is after the change; left out when none is linked. `running` and `waiting` mean active work; a first terminal value wakes supervision (review for `done`, follow-up for `failed` or `cancelled`), and moving into `waiting` wakes it once per stretch to check the confirmation the run waits on. The link routes and this field require `todos_v2`; the field is additive and older extension decoders ignore it.
 - **No order between the two events**: `todo.decision` and `todo.changed` are separate events, and the extension's handlers may run at once, so a decision can be heard before the `todo.changed` that came earlier (and the reverse). Use each event's own fields, and read the to-do when the order matters.
 - They go through a queue of their own (512; the knowledge base's is another), in which a `todo.changed` for a to-do that has one waiting is merged into it (a backlog is at most one a to-do: a to-do created and deleted before the extension was told is none, one created and then changed stays `created`, with the latest state). Past the limit the oldest is dropped and the log says so. Like `kb.changed` they are not stored for redelivery, and a restarted extension reads the to-dos again first.
 
