@@ -132,11 +132,12 @@ Relationship to other docs:
 | `apple/PersonaTests/ContinuousMotionTests.swift` | Every unending animation lists where Reduce Motion stops it. |
 | `StyleSpecTests` (Apple) | Contrast floors for every style and theme color. |
 | `web/src/ui/theme-contrast.test.ts` | AA 4.5:1 for text tokens on seven backgrounds, both schemes. |
+| `scripts/ci/web_font_ratchet.py`, `scripts/ci/web_token_ratchet.py` | Per-file counts under `web/src` of hard-coded px font sizes, and of hex colors, arbitrary `rounded-[…]`, `shadow-[…]` and motion values past the tokens. Counts may only go down (`docs/operations/testing.md`, "Count ratchets"). |
 | `scripts/app/android_token_baseline.py` | Per-file counts of hard-coded colors, font sizes and dp in every Android module, the design system included (not the generated `Tokens.kt`), and of Material 3 components that pages may not use. Counts may only go down; a wildcard `material3` import outside the design system fails. |
 | `scripts/app/android_motion_baseline.py` | Per-file counts of literal animation specs under `android/**/src/main` (`tween` / `spring` / `snap` including empty, typed and positional forms; `keyframes { }` / `keyframes()`; default `AnimatedVisibility` / `Crossfade` / `AnimatedContent` / `animateContentSize` / `animate*AsState` / one-arg `animateTo` / `updateTransition.animate*`; default-spec `fadeIn`/`fadeOut`/`expand*`/`shrink*`/`slide*`/`scale*`). Duration and spring parameters decide token-backed (a token easing alone does not exempt a literal duration). `Tokens.kt` and `PersonaTheme.kt` (adapters) are exempt. Counts may only go down; `--update-baseline` refuses a rise or a new file and checks `version` (#9897). |
 | `scripts/app/android_slot_order.py` | An Android design-system component with a composable slot ends with a function-typed parameter (trailing lambdas keep working); the existing exceptions in `android/core/designsystem/tools/slot-order-baseline.json` may only shrink (#4146). |
 
-Not enforced anywhere: hit-area size (except the iOS Agents list's rows, headings and fold controls, `AgentsTouchTargetUITests`, and the iOS Inbox's title buttons, `InboxTitleTargetUITests`), accessibility labels, shadows (inline literals), `.font(.system(size:))` in some Lark and Feishu views, numeric `listRowInsets`, `Spacer(minLength:)` and `lineWidth`.
+Not enforced anywhere: hit-area size (except the iOS Agents list's rows, headings and fold controls, `AgentsTouchTargetUITests`, and the iOS Inbox's title buttons, `InboxTitleTargetUITests`), accessibility labels, Apple shadows (inline literals), `.font(.system(size:))` in some Lark and Feishu views, numeric `listRowInsets`, `Spacer(minLength:)` and `lineWidth`.
 
 ### 1.4 Who looks at a UI change
 
@@ -3067,7 +3068,7 @@ known Codex launches omit this Claude Code control.
 - **Needs you rows with something to answer are folded to one line** (mark, title, what it waits for, the kind) and open in place on a click of the line or its chevron (`aria-expanded`); the card leaves with the answer, and every row is folded again when the tray changes. The conversation's own cards stay in the chat, and their rows close the tray onto them.
 - **Persona reviewing rows.** The supervisor-review tray names whose turn it is: its status stays "Supervisor reviewing", even after the task's Agent stops. Its neutral follow-up mark is not an Agent-stopped mark. Finished rows keep their completion mark and label; open rows in In progress use the Agent-only column described above. The separate Waiting for merge group keeps its PR blockers.
 - **To-do state chips** use at most half the title area and truncate, so their text cannot hide the task's title on a narrow screen.
-- **Hard-coded font sizes.** `text-[13px]` and its kin may only fall: `scripts/ci/web_font_ratchet.py` (`docs/operations/testing.md`).
+- **Hard-coded values.** `text-[13px]`, hex colors, `rounded-[…]`, `shadow-[…]` and their kin may only fall: `scripts/ci/web_font_ratchet.py`, `scripts/ci/web_token_ratchet.py` (`docs/operations/testing.md`).
 
 A task that uses a different account because its preferred account is exhausted shows the hub's choice and
 estimated recovery in the existing hand-off card's secondary text. If no candidate can run, the card's failure
