@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"strconv"
 	"time"
 
@@ -131,9 +132,15 @@ func scheduleRecord(run string, due, started, finished time.Time, status extwire
 // newScheduleRunID mints an opaque occurrence id: the due time in UTC at second precision followed by six hex
 // characters from crypto/rand. The id is stable across a durable occurrence's attempts.
 func newScheduleRunID(due time.Time) string {
+	return scheduleRunID(due, rand.Reader)
+}
+
+// scheduleRunID builds the same id from an explicit byte source. Injecting the reader keeps the three-byte to
+// six-hex encoding and the random-source failure shape deterministic in tests; production passes crypto/rand.
+func scheduleRunID(due time.Time, random io.Reader) string {
 	var suffix [3]byte
-	if _, err := rand.Read(suffix[:]); err != nil {
-		// A failing random source is a broken platform; keep the id shape rather than panic inside the loop.
+	if _, err := io.ReadFull(random, suffix[:]); err != nil {
+		// A failing or short random source is a broken platform; keep the id shape rather than panic inside the loop.
 		return due.UTC().Format(scheduleRunIDLayout) + "-000000"
 	}
 	return due.UTC().Format(scheduleRunIDLayout) + "-" + hex.EncodeToString(suffix[:])
@@ -297,6 +304,13 @@ func scheduleOutcome(err error, replaced bool) (extwire.ExtensionScheduleRunStat
 	var rpcErr *rpc.Error
 	if errors.As(err, &rpcErr) {
 		if rpcErr.Code == extension.CodeTimeout {
+			return extwire.ExtensionScheduleRunStatusInterrupted, "", ""
+		}
+		// Design 7.5 marks only an RPC error that carries a code as a decided failure. An ordinary handler
+		// error is serialized as *rpc.Error with an empty Code (the reply path wraps a non-coded error as
+		// &rpc.Error{Message: ...}, and the Go SDK does the same on the client), so its outcome is unknown:
+		// classify it interrupted so a durable occurrence is retried instead of being suppressed as failed.
+		if rpcErr.Code == "" {
 			return extwire.ExtensionScheduleRunStatusInterrupted, "", ""
 		}
 		// A reported RPC error with a code is a decided failure and is never retried; keep only a safe code.

@@ -1,6 +1,7 @@
 package extmgr
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -532,7 +533,11 @@ func TestScheduleOutcome(t *testing.T) {
 		{"wrapped_coded_rpc_error", fmt.Errorf("pipe: %w", &rpc.Error{Code: validCode}), false, extwire.ExtensionScheduleRunStatusFailed, "", validCode},
 		{"bad_code_characters_sanitized", &rpc.Error{Code: "Bad Code!"}, false, extwire.ExtensionScheduleRunStatusFailed, "", "error"},
 		{"overlong_code_sanitized", &rpc.Error{Code: strings.Repeat("a", 65)}, false, extwire.ExtensionScheduleRunStatusFailed, "", "error"},
-		{"empty_code_sanitized", &rpc.Error{Code: ""}, false, extwire.ExtensionScheduleRunStatusFailed, "", "error"},
+		// An ordinary handler error is serialized as *rpc.Error with an empty Code (rpc reply path and the Go SDK
+		// wireError both build &rpc.Error{Message: ...} without a code). Design 7.5 treats it as unknown, not a
+		// decided failure: it must be interrupted so a durable occurrence retries.
+		{"empty_code_is_interrupted", &rpc.Error{Code: "", Message: "ordinary handler error"}, false, extwire.ExtensionScheduleRunStatusInterrupted, "", ""},
+		{"wrapped_empty_code_interrupted", fmt.Errorf("schedule.run: %w", &rpc.Error{Message: "ordinary handler error"}), false, extwire.ExtensionScheduleRunStatusInterrupted, "", ""},
 		{"plain_error_interrupted", errors.New("something unknown"), false, extwire.ExtensionScheduleRunStatusInterrupted, "", ""},
 		{"replaced_with_coded_error_still_interrupted", &rpc.Error{Code: "quota_exceeded"}, true, extwire.ExtensionScheduleRunStatusInterrupted, "", ""},
 	}
@@ -602,21 +607,42 @@ func TestScheduleRecordShape(t *testing.T) {
 func TestNewScheduleRunID(t *testing.T) {
 	due := time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC)
 	pattern := regexp.MustCompile(`^20261204T070000Z-[0-9a-f]{6}$`)
-	seen := make(map[string]bool)
-	for range 200 {
+	// Only the shape is asserted here. The suffix is 24 random bits, so requiring a fixed batch of 200 ids to be
+	// pairwise unique has a ~0.12% collision chance per invocation and is inherently flaky; the exact byte-to-hex
+	// encoding is covered deterministically by TestScheduleRunIDEncoding.
+	for range 16 {
 		id := newScheduleRunID(due)
 		if !pattern.MatchString(id) {
 			t.Fatalf("run id %q does not match the expected shape", id)
 		}
-		if seen[id] {
-			t.Fatalf("duplicate run id %q", id)
-		}
-		seen[id] = true
 	}
 
 	// A non-UTC due is formatted in UTC.
 	shDue := time.Date(2026, 12, 4, 15, 0, 0, 0, scheduleShanghai) // 15:00 CST = 07:00 UTC
 	if id := newScheduleRunID(shDue); !strings.HasPrefix(id, "20261204T070000Z-") {
 		t.Fatalf("run id %q must use the due time in UTC", id)
+	}
+}
+
+func TestScheduleRunIDEncoding(t *testing.T) {
+	due := time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name   string
+		reader *bytes.Reader
+		want   string
+	}{
+		{"zero_bytes", bytes.NewReader([]byte{0x00, 0x00, 0x00}), "20261204T070000Z-000000"},
+		{"max_bytes", bytes.NewReader([]byte{0xff, 0xff, 0xff}), "20261204T070000Z-ffffff"},
+		{"mixed_bytes", bytes.NewReader([]byte{0x12, 0x34, 0x56}), "20261204T070000Z-123456"},
+		// A short read (fewer than three bytes) takes the same fixed-shape fallback as a failing random source.
+		{"short_reader_falls_back", bytes.NewReader([]byte{0x01}), "20261204T070000Z-000000"},
+		{"empty_reader_falls_back", bytes.NewReader(nil), "20261204T070000Z-000000"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := scheduleRunID(due, tc.reader); got != tc.want {
+				t.Fatalf("scheduleRunID = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
