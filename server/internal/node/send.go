@@ -206,6 +206,21 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 				return err
 			}
 		}
+		if kind == "codex" {
+			// On the default terminal route a modern Codex still runs its thread on the shared
+			// app-server daemon (codex_daemon.go). While a turn is active, queue the follow-up
+			// through thread/queue/add so session.send answers {queued:true} at once and the
+			// projected queue renders the row + Send now; typing it into the TUI would block the
+			// echo until turn end (#21867 real-UI acceptance). An idle session keeps the terminal
+			// path below, and a route whose pane lease is gone stays route_unavailable (#18551).
+			useQueue, derr := n.codexTerminalQueueDispatch(ctx, id, kind)
+			if derr != nil {
+				return derr
+			}
+			if useQueue {
+				return n.sendCodexQueuedAppServer(ctx, id, text, images)
+			}
+		}
 		if route, ok := sessionRouteFrom(ctx); (!ok || route.Kind != proto.SessionRouteTerminal) && kind == "codex" && n.codexJoined(id) {
 			// On its app-server (codex_daemon.go): a turn or a steer, nothing typed — a draft in its box stays as it is.
 			return n.sendCodex(ctx, id, text, images)
@@ -341,6 +356,10 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		text = claudeMessageText(keepImagePaths(text))
 		watch = n.watchPrompt(id, text) // where the transcript ends before the typing: what comes after may be this (sendsafe_submit.go)
 	}
+	wasWorking := false
+	if current, ok := n.agent(id); ok {
+		wasWorking = current.AgentStatus == proto.StatusWorking
+	}
 	typedAt := time.Now()
 	err = n.prompt(ctx, pane, text)
 	if errors.Is(err, host.ErrAgentBlocked) && (kind == "codex" || kind == traexAgent) {
@@ -364,6 +383,16 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		n.lostFirst.clear(id) // the message the start could not deliver went in now, or another one
 		if kind == "claude" {
 			confirmed, err := n.afterPrompt(ctx, id, pane, text, typedAt, watch) // sendsafe_submit.go
+			if err == nil && confirmed && wasWorking && strings.TrimSpace(text) != "" && len(images) == 0 && host.ParsePane(pane).Kind != host.Botmux {
+				if sendErr := n.sendQueuedNowAt(ctx, id, text); sendErr != nil {
+					if maybeDelivered(sendErr) {
+						return uncertain(sendErr)
+					}
+					if rpcCode(sendErr) != "nothing_queued" {
+						markSendQueued(ctx)
+					}
+				}
+			}
 			if owner := ownerDeliveryOf(ctx); owner != nil && host.ParsePane(pane).Kind == host.Tmux {
 				if err == nil && !confirmed {
 					err = uncertain(errors.New("消息已经打进电脑上的 tmux，但会话记录里没有看到它：先在电脑上看一眼再决定要不要重发。"))

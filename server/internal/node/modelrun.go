@@ -755,6 +755,12 @@ func copyIsolatedFile(src, dst string, mode fs.FileMode) error {
 // modelRunAgy answers an Antigravity model.run request, reusing the Node's on-demand warm `agy acp` worker when all
 // zero-side-effect guardrails hold and transparently falling back to modelRunAgyCold otherwise.
 func (n *Node) modelRunAgy(ctx context.Context, p proto.ModelRunParams, builtinAgyBacked bool, timedOut error) (proto.ModelRunAnswer, error) {
+	if n.launcherRemoteAgent(p.Launcher) {
+		// Its agy runs on remote agents, in a terminal pane only; a one-shot request has no pane, and `agy -p` and
+		// `agy acp` refuse --remote-agent (proto.Launcher.RemoteAgent).
+		return proto.ModelRunAnswer{}, refusal("agy_remote_agent_pane_only",
+			fmt.Sprintf("launcher %s runs Antigravity on remote agents in a terminal pane only; pick another launcher for model requests", p.Launcher), nil)
+	}
 	if ans, handled, err := n.modelRunAgyWarm(ctx, p, builtinAgyBacked, timedOut); handled {
 		return ans, err
 	}
@@ -887,11 +893,19 @@ func runAgyModelCommandInDetailed(ctx context.Context, cancel context.CancelCaus
 	text := strings.TrimSpace(string(raw))
 	res := parseAgyStreamOutput(text)
 	if res.hasResult && res.status == "SUCCESS" {
-		return proto.ModelRunAnswer{
-			Text:  strings.TrimSuffix(res.response, "\n"),
-			Model: cmp.Or(res.model, p.Model),
-			Usage: res.usage,
-		}, false, nil
+		ans := proto.ModelRunAnswer{
+			Text:      strings.TrimSuffix(res.response, "\n"),
+			Model:     cmp.Or(res.model, p.Model),
+			Usage:     res.usage,
+			Truncated: res.stopReason == "max_tokens",
+			Refused:   res.stopReason == "refusal",
+		}
+		if !ans.Refused && strings.TrimSpace(ans.Text) == "" {
+			if !ans.Truncated || ans.Usage == (aiwire.Usage{}) {
+				return proto.ModelRunAnswer{}, false, errors.New("model.run: agy returned empty response")
+			}
+		}
+		return ans, false, nil
 	}
 	if cause == errAgyInteractiveAuth {
 		return proto.ModelRunAnswer{}, false, &rpc.Error{Code: proto.CodeModelRunLoggedOut, Message: "model.run: " + p.Launcher + " is not logged in here"}
@@ -965,12 +979,13 @@ func runWithEarlyAuthDetect(ctx context.Context, cancel context.CancelCauseFunc,
 }
 
 type agyStreamOut struct {
-	model     string
-	status    string
-	response  string
-	errMsg    string
-	usage     aiwire.Usage
-	hasResult bool
+	model      string
+	status     string
+	stopReason string
+	response   string
+	errMsg     string
+	usage      aiwire.Usage
+	hasResult  bool
 }
 
 // parseAgyStreamOutput parses `agy --output-format stream-json` NDJSON events (as well as single-envelope `--output-format json`).
@@ -989,20 +1004,24 @@ func parseAgyStreamOutput(out string) agyStreamOut {
 				Model string `json:"model"`
 			} `json:"init"`
 			Result *struct {
-				Status   string `json:"status"`
-				Response string `json:"response"`
-				Error    string `json:"error"`
-				Usage    *struct {
+				Status        string `json:"status"`
+				StopReason    string `json:"stop_reason"`
+				StopReasonAlt string `json:"stopReason"`
+				Response      string `json:"response"`
+				Error         string `json:"error"`
+				Usage         *struct {
 					InputTokens     int `json:"input_tokens"`
 					OutputTokens    int `json:"output_tokens"`
 					CacheReadTokens int `json:"cache_read_tokens"`
 				} `json:"usage"`
 			} `json:"result"`
 			// Flat single-envelope JSON format fallback (e.g. error envelopes printed directly on startup failure).
-			Status   string `json:"status"`
-			Response string `json:"response"`
-			Error    string `json:"error"`
-			Usage    *struct {
+			Status        string `json:"status"`
+			StopReason    string `json:"stop_reason"`
+			StopReasonAlt string `json:"stopReason"`
+			Response      string `json:"response"`
+			Error         string `json:"error"`
+			Usage         *struct {
 				InputTokens     int `json:"input_tokens"`
 				OutputTokens    int `json:"output_tokens"`
 				CacheReadTokens int `json:"cache_read_tokens"`
@@ -1017,6 +1036,7 @@ func parseAgyStreamOutput(out string) agyStreamOut {
 		if env.Event == "result" && env.Result != nil {
 			res.hasResult = true
 			res.status = env.Result.Status
+			res.stopReason = cmp.Or(env.Result.StopReason, env.Result.StopReasonAlt)
 			res.response = env.Result.Response
 			res.errMsg = strings.TrimSpace(env.Result.Error)
 			if env.Result.Usage != nil {
@@ -1032,6 +1052,7 @@ func parseAgyStreamOutput(out string) agyStreamOut {
 		if env.Event == "" && env.Status != "" {
 			res.hasResult = true
 			res.status = env.Status
+			res.stopReason = cmp.Or(env.StopReason, env.StopReasonAlt)
 			res.response = env.Response
 			res.errMsg = strings.TrimSpace(env.Error)
 			if env.Usage != nil {

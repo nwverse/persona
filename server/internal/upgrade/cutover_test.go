@@ -3,7 +3,10 @@ package upgrade_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/operations/backup"
+	"github.com/nwverse/persona/server/internal/update"
 	"github.com/nwverse/persona/server/internal/upgrade"
 )
 
@@ -70,7 +74,12 @@ func TestCutoverAllowsOnlyOneCandidateToCommit(t *testing.T) {
 	home := t.TempDir()
 	state := upgrade.InstallStateAt(home)
 	candidate := upgrade.NewCandidateID()
-	intent, err := upgrade.NewSwitchIntent(candidate, state.BackupPath(candidate, time.Now()), plan.Parts(), []string{filepath.Join(home, "previous")})
+	archivePath := state.BackupPath(candidate, time.Now())
+	programs := []update.Swapped{
+		cutoverPreimage(t, home, "personad"), cutoverPreimage(t, home, "persona-hub"),
+		{Target: filepath.Join(home, "persona-manager")},
+	}
+	intent, err := upgrade.NewSwitchIntent(candidate, archivePath, plan.Parts(), []string{programs[0].Prev, programs[1].Prev})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,12 +96,15 @@ func TestCutoverAllowsOnlyOneCandidateToCommit(t *testing.T) {
 	if !state.DrainBuiltin() || state.AdmitBuiltin(1) == nil || state.AdmitBuiltin(2) == nil {
 		t.Fatal("a built-in Manager could start while the cutover still needs stopped writers")
 	}
-	target := func(part string) (backup.Target, error) { return backup.ControlledTarget(part, url) }
+	target, err := backup.ControlledTarget(track.String(), url)
+	if err != nil {
+		t.Fatal(err)
+	}
 	archive := backup.NewControlledBackup(home, "v1", "v2", nil, i18n.En)
 	errs := make(chan error, 2)
 	for range 2 {
 		go func() {
-			errs <- state.ExecuteCutover(ctx, id, registry, generationTwo, target, archive, nil, nil, t.Logf)
+			errs <- state.ExecuteCutover(ctx, id, registry, generationTwo, []backup.Target{target}, archive, programs, nil, nil, t.Logf)
 		}()
 	}
 	first, second := <-errs, <-errs
@@ -112,6 +124,46 @@ func TestCutoverAllowsOnlyOneCandidateToCommit(t *testing.T) {
 	if state.DrainBuiltin() || state.AdmitBuiltin(1) == nil || state.AdmitBuiltin(2) != nil {
 		t.Fatal("only the committed built-in Manager build should be admitted during confirmation")
 	}
+	var manifest struct {
+		Programs []struct{ Path, Target string }
+		Files    []backup.FileEntry
+	}
+	if raw, err := os.ReadFile(filepath.Join(archivePath, "manifest.json")); err != nil || json.Unmarshal(raw, &manifest) != nil {
+		t.Fatalf("read paired recovery manifest: %v", err)
+	}
+	if len(manifest.Programs) != len(programs) {
+		t.Fatalf("program recovery inventory: %+v", manifest.Programs)
+	}
+	for i, entry := range manifest.Programs {
+		program := programs[i]
+		if entry.Target != program.Target || (entry.Path == "") != (program.Prev == "") {
+			t.Fatalf("program recovery entry: %+v", entry)
+		}
+		if entry.Path == "" {
+			continue
+		}
+		if err := os.WriteFile(program.Prev, []byte("later build"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(archivePath, entry.Path))
+		if err != nil || string(data) != filepath.Base(program.Target) {
+			t.Fatalf("snapshot program %q: %q, %v", entry.Path, data, err)
+		}
+		if !slices.ContainsFunc(manifest.Files, func(f backup.FileEntry) bool {
+			return f.Path == entry.Path && f.SHA256 == fmt.Sprintf("%x", sha256.Sum256(data)) && f.Mode == 0o700
+		}) {
+			t.Fatalf("snapshot program %s has no verified executable payload", entry.Path)
+		}
+	}
+}
+
+func cutoverPreimage(t *testing.T, home, name string) update.Swapped {
+	t.Helper()
+	target := filepath.Join(home, name)
+	if err := os.WriteFile(target+".prev", []byte(name), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return update.Swapped{Target: target, Prev: target + ".prev"}
 }
 
 func selectTransition(ctx context.Context, plan *upgrade.CutoverPlan, d *db.DB, track db.MigrationTrack) error {
@@ -146,11 +198,15 @@ func TestTwoDatabaseCutoverFailures(t *testing.T) {
 		dumpFail    bool
 		shortBudget bool
 		badWindow   bool
+		milestone   bool
+		hubOnly     bool
 	}{
 		{name: "manager assertion after hub commit"},
 		{name: "second dump before commit permission", dumpFail: true},
 		{name: "completed backup with insufficient commit time", shortBudget: true},
 		{name: "candidate cannot write one target generation", badWindow: true},
+		{name: "Manager target generation missing a startup milestone", milestone: true},
+		{name: "unchanged Manager missing a startup milestone", milestone: true, hubOnly: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if !tc.dumpFail {
@@ -182,7 +238,9 @@ func TestTwoDatabaseCutoverFailures(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				err = selectTransition(ctx, &plan, d, spec.track)
+				if !tc.hubOnly || spec.track == hub {
+					err = selectTransition(ctx, &plan, d, spec.track)
+				}
 				d.Close()
 				if err != nil {
 					t.Fatal(err)
@@ -213,7 +271,8 @@ func TestTwoDatabaseCutoverFailures(t *testing.T) {
 			state := upgrade.InstallStateAt(home)
 			candidate := upgrade.NewCandidateID()
 			destination := state.BackupPath(candidate, time.Now())
-			intent, err := upgrade.NewSwitchIntent(candidate, destination, plan.Parts(), []string{filepath.Join(home, "previous")})
+			program := cutoverPreimage(t, home, "personad")
+			intent, err := upgrade.NewSwitchIntent(candidate, destination, plan.Parts(), []string{program.Prev})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -246,7 +305,7 @@ func TestTwoDatabaseCutoverFailures(t *testing.T) {
 
 			var completedDumps []int
 			var backupBeforeCommit map[string][]byte
-			target := func(part string) (backup.Target, error) { return targets[part], nil }
+			active := []backup.Target{targets[hub.String()], targets[manager.String()]}
 			archive := backup.NewControlledBackup(home, "v1", "v2", nil, i18n.En)
 			cutoverCtx := ctx
 			if tc.shortBudget {
@@ -255,12 +314,18 @@ func TestTwoDatabaseCutoverFailures(t *testing.T) {
 				defer cancelCutover()
 			}
 			compatibility := func(track db.MigrationTrack) db.CompatibilityPolicy {
-				if tc.badWindow && track == manager {
-					return db.CurrentCompatibility(track)
+				p := generationTwo(track)
+				if track == manager {
+					if tc.badWindow || tc.hubOnly {
+						p = db.CurrentCompatibility(track)
+					}
+					if tc.milestone {
+						p.RequiredMigrations = []string{"9999_required_startup_milestone.sql"}
+					}
 				}
-				return generationTwo(track)
+				return p
 			}
-			executeErr := state.ExecuteCutover(cutoverCtx, id, registry, compatibility, target, archive, func(percent int) {
+			executeErr := state.ExecuteCutover(cutoverCtx, id, registry, compatibility, active, archive, []update.Swapped{program}, func(percent int) {
 				completedDumps = append(completedDumps, percent)
 			}, func() { backupBeforeCommit = readCutoverBackup(t, destination) }, t.Logf)
 
@@ -270,9 +335,12 @@ func TestTwoDatabaseCutoverFailures(t *testing.T) {
 			}
 			hubGeneration := int64(db.BaselineGeneration)
 			switch {
-			case tc.badWindow:
+			case tc.badWindow || tc.milestone:
 				if !errors.Is(executeErr, db.ErrUnsupportedGeneration) || status.Phase() != upgrade.Quiesced() || backupBeforeCommit != nil {
 					t.Fatalf("incompatible candidate reached commit: %v, phase %s", executeErr, status.Phase())
+				}
+				if tc.milestone && !strings.Contains(executeErr.Error(), "9999_required_startup_milestone.sql") {
+					t.Fatalf("missing milestone was not diagnosed: %v", executeErr)
 				}
 			case tc.shortBudget:
 				if !errors.Is(executeErr, context.DeadlineExceeded) || cutoverCtx.Err() != nil || status.Phase() != upgrade.Quiesced() {

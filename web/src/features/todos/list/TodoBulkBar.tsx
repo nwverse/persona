@@ -1,12 +1,12 @@
 // The bar at the foot of the list while selecting (2026-12-01): how many are picked, or how far a batch is, or how many
 // failed with Retry; Complete (the one filled button), Due date ⌄, Delete (asks first) and Done to stop selecting.
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { formatDate, t } from "../../../i18n";
 import { parseDayKey } from "../../../lib/todo-calendar";
 import type { Todo } from "../../../lib/todos";
 import { Button, cx, Dialog, Menu, useMenu } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
-import type { MenuItem } from "../../../ui/menu-model";
+import type { MenuAt, MenuItem } from "../../../ui/menu-model";
 import { dueChoices } from "../../../views/todo-row-menu";
 import { TodoDueDialog } from "../dialogs/TodoActionDialogs";
 import { useBulkState } from "./bulk-store";
@@ -24,6 +24,12 @@ export function TodoBulkBar({ bulk }: { bulk: TodoBulk }) {
   const dueButton = useRef<HTMLButtonElement>(null);
   const [confirming, setConfirming] = useState(false);
   const [picking, setPicking] = useState(false);
+  // a right click on a row while selecting (the owner, 2026-12-03): the row is picked, and the bar's actions open there
+  const [rowAt, setRowAt] = useState<MenuAt | null>(null);
+  useEffect(() => {
+    bulk.store.openMenu = setRowAt;
+    return () => { bulk.store.openMenu = null; };
+  }, [bulk.store]);
   if (!s.on) return null;
   const count = s.selected.size;
   const busy = s.progress !== null;
@@ -92,6 +98,14 @@ export function TodoBulkBar({ bulk }: { bulk: TodoBulk }) {
         {t("todos.bulk_exit")}
       </button>
       {dueMenu.anchor && <Menu anchor={dueMenu.anchor} onClose={dueMenu.close} side="top" align="right" width={200} items={dueItems} />}
+      {rowAt && !none && (
+        <Menu anchor={rowAt.anchor ?? null} point={rowAt.point} onClose={() => setRowAt(null)} width={220} items={[
+          { key: "complete", label: t("todos.bulk_complete"), icon: "check", onSelect: bulk.complete },
+          { key: "due", label: t("todos.bulk_due"), icon: "calendar", onSelect: () => {}, children: dueItems },
+          { key: "delete", label: t("todos.delete"), icon: "trash", danger: true, onSelect: () => setConfirming(true) },
+          { key: "exit", label: t("todos.bulk_exit"), divider: true, onSelect: bulk.exit },
+        ]} />
+      )}
       {picking && (
         <TodoDueDialog
           todo={PICK_FROM}

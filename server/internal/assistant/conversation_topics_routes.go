@@ -511,6 +511,7 @@ func (s *Service) conversationTopicRoutes() {
 			writeConversationTopicError(w, err)
 			return
 		}
+		s.conversationTopicsClearBackoff(resolved.key)
 		s.conversationTopicsChanged(resolved.key, snapshot.Board.Version)
 		s.conversationTopicsDirty(resolved.key)
 		apierr.WriteJSON(w, s.conversationTopicsRead(r.Context(), resolved, snapshot))
@@ -570,6 +571,11 @@ func (s *Service) conversationTopicsItems(machine string, raw json.RawMessage) {
 	}
 	snapshot, err := resolved.store.AssistantConversationTopics(ctx, resolved.key)
 	if err != nil {
+		return
+	}
+	if snapshot != nil && snapshot.Board.Freshness == "error" &&
+		snapshot.Board.LastError == string(assistantwire.ConversationTopicReconcileFailed) &&
+		conversationTopicsAllUserOverridesAtLimit(snapshot.Topics) {
 		return
 	}
 	s.conversationTopicsClearBackoff(resolved.key)

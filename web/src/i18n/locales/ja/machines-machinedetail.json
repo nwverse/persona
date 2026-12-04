@@ -33,7 +33,7 @@
   "launchers_failed": "ランチャーを読み込めませんでした：{error}",
   "no_launchers": "このコンピューターにはランチャーがありません",
   "sidebar": "サイドバー",
-  "machines": "マシン",
+  "machines": "リソース",
   "memory": "メモリ",
   "download": "受信",
   "upload": "送信",

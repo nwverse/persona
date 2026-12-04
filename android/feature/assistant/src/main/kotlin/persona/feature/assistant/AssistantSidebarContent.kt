@@ -30,6 +30,7 @@ import persona.core.designsystem.*
  */
 object AssistantSidebarShade {
     const val Conversation = "conversation"
+    const val Overview = "overview"
     const val Starred = "starred"
     const val Inbox = "inbox"
     const val Messages = "messages"
@@ -112,6 +113,9 @@ fun AssistantSidebarContent(
     sidebarNavigation: SidebarNavigationStore? = null,
     /** Explicit sidebar arrangement for previews/tests when [sidebarNavigation] is not attached. */
     sidebarPrefs: SidebarPrefs = SidebarPrefs.Empty,
+    onOverview: (() -> Unit)? = null,
+    overviewCount: Int = 0,
+    overviewDot: Boolean = false,
 ) {
     val choice by AssistantManagerChoice.current.collectAsStateWithLifecycle()
     val received = snapshot.takeIf { it.managerId == choice.shown }
@@ -161,10 +165,28 @@ fun AssistantSidebarContent(
     var leaderBusy by remember { mutableStateOf(false) }
     // The 设为常驻 / 取消常驻 menu asks before the hub call (#6214).
     var leaderConfirm by remember { mutableStateOf<Session?>(null) }
+    var leaderArchiveConfirm by remember(management, demo) { mutableStateOf<Session?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
     fun failed(error: Exception) {
         failure = operationFeedback(error).text.resolve(resources)
         feedback?.failure(error)
+    }
+    fun performArchive(session: Session) {
+        val target = management?.takeUnless { demo } ?: return
+        if (session.key in archived) return
+        archived = archived + session.key
+        // As iOS: a tap now, "Archived" once the hub has it (DESIGN_SYSTEM.md 4.3).
+        haptics(persona.core.designsystem.Haptic.Tap)
+        operationScope.launch {
+            try {
+                target.archiveConversation(session.key)
+                feedback?.notice(archivedWords, persona.core.designsystem.FeedbackStyle.Success)
+                // Archiving only hides the row; End below is what retires an open conversation.
+                repository.refresh()
+                archived = archived - session.key
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) { archived = archived - session.key; failed(error) }
+        }
     }
     // A chat is made a leader (常驻) or stops being one on the hub, for every device (#4331).
     fun setLeader(session: Session) {
@@ -260,21 +282,12 @@ fun AssistantSidebarContent(
                 onSettings = onSettings,
                 onInbox = onInbox, inboxCount = inboxCount,
                 onCopy = { copy(it.sessionId, resources.getString(R.string.assistant_copied_session_id)) },
-                onArchive = management?.takeUnless { demo }?.let { target -> { session: Session ->
-                    archived = archived + session.key
-                    // As iOS: a tap now, "Archived" once the hub has it (DESIGN_SYSTEM.md 4.3).
-                    haptics(persona.core.designsystem.Haptic.Tap)
-                    operationScope.launch {
-                        try {
-                            target.archiveConversation(session.key)
-                            feedback?.notice(archivedWords, persona.core.designsystem.FeedbackStyle.Success)
-                            // Archiving only hides the row; End below is what retires an open conversation.
-                            repository.refresh()
-                            archived = archived - session.key
-                        } catch (cancelled: CancellationException) { throw cancelled }
-                        catch (error: Exception) { archived = archived - session.key; failed(error) }
+                onArchive = if (management != null && !demo) ({ session: Session ->
+                    if (session.key !in archived) {
+                        if (isLeaderArchiveTarget(session, received)) leaderArchiveConfirm = session
+                        else performArchive(session)
                     }
-                } },
+                }) else null,
                 onLeader = if (management != null && !demo) ({ session: Session ->
                     // Open the confirmation first; setLeader runs only on the second choice.
                     leaderConfirm = session
@@ -317,7 +330,8 @@ fun AssistantSidebarContent(
                 onSpace = { slug -> sidebarHost?.openSpace = slug; onAction(AssistantSidebarAction.Space) },
                 onNewSpace = { sidebarHost?.openSpace = SpacesModel.NEW; onAction(AssistantSidebarAction.Space) },
                 frontSpace = sidebarHost?.spaceInFront,
-                sidebarPrefs = sidebarNavigation?.state?.collectAsStateWithLifecycle()?.value?.prefs ?: sidebarPrefs)
+                sidebarPrefs = sidebarNavigation?.state?.collectAsStateWithLifecycle()?.value?.prefs ?: sidebarPrefs,
+                onOverview = onOverview, overviewCount = overviewCount, overviewDot = overviewDot)
             JToastHost(toast, Modifier.align(Alignment.TopCenter))
         }
     }
@@ -387,4 +401,21 @@ fun AssistantSidebarContent(
                 leaderConfirm = null
             }, dismiss = stringResource(R.string.assistant_cancel) to { if (!leaderBusy) leaderConfirm = null })
     }
+    LeaderArchiveConfirmDialog(
+        pending = leaderArchiveConfirm,
+        snapshot = received,
+        archiving = archived,
+        words = words,
+        enabled = management != null && !demo,
+        active = active,
+        scopeKey = management,
+        drawerOpen = sidebarHost?.opened?.value,
+        onDismiss = { leaderArchiveConfirm = null },
+        onConfirm = { session ->
+            if (leaderArchiveConfirm?.key == session.key) {
+                leaderArchiveConfirm = null
+                performArchive(session)
+            }
+        },
+    )
 }

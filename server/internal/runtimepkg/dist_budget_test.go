@@ -170,9 +170,35 @@ func TestDistBudget(t *testing.T) {
 	// Antigravity subagent receipt tracking, report activity and stalled-worker recovery bring the total to 371,600 B (#21208).
 	// Targeted native quota refresh and readback status (#19387) add 203 B over main.
 	// Reusing active transcript snapshots and their projections under the parsed-history limit adds 1,357 B (#21350).
-	// Main then measured 381,860 B (2026-12-03). Rereading the small files a session list reads only after they change,
-	// and keying a watched poll on its own conversation, add 566 B (382,426 B).
-	const budget = 382_426
+	// Starting from #21361's measured 373,160 B, reusing cold Companion history (#21438) adds 4,545 B (377,705 B).
+	// Pausing interactive OAuth recovery after an outage (#21469) adds 531 B (378,236 B).
+	// Settling late responses and unresolved retries (#21486) adds 53 B (378,289 B).
+	// Isolating remote agents in their own Companion instance (#21503) adds 3,482 B in Antigravity and 89 B
+	// in runtime-sdk (3,571 B total), bringing the generated packages to 381,860 B.
+	// Saying which Antigravity rows are conversations Persona neither started nor continued (`agy_native`), and
+	// recording the ones it continues (`.persona-driven`, #21257), adds 175 B (382,035 B).
+	// Assistant 48 KiB reply paging threshold, external output.txt detection without truncated_fields, and desktop :compact history suffix add 309 B (382,035 B -> 382,344 B).
+	// Acknowledging cancellations before native session creation adds 106 B.
+	// Antigravity bounded sign-in grace replacement, auth-generation worker cutover, stale-process token reversion guard, and darwin active-file Keychain bypass add 2,501 B (382,450 B -> 384,951 B).
+	// Antigravity transcript admission, watched retention, and bounded single-flight reads add 1,644 B in map.js (384,948 B -> 386,592 B).
+	// The previous budget had 3 B of headroom, so increase it by 1,641 B.
+	// An explicit switch for the Antigravity Assistant Bash command gate in Full access adds 57 B in the merged
+	// build (388,364 B).
+	// Single-use origin_token consumption in Antigravity companion (openSession/runTurn/modes) and inbox-scoped in-flight client_msg_id origin_token refresh with settle-time params release in runtime-sdk add 144 B (388,364 B -> 388,508 B).
+	// Antigravity Desktop / IDE 2.0 dual-directory & multi-hub discovery, cross-platform PID/TCP liveness, image send,
+	// empty-session first-message config, and CORTEX_STEP_STATUS_WAITING + HandleCascadeUserInteraction bridging (#20814)
+	// measured 362,108 B against the 358,285 B baseline, adding 3,823 B. Reserve that delta above main's
+	// 388,508 B budget (392,331 B combined); verify the merged package size on the build machine.
+	// Antigravity persona-agy-* launch directory cleanup on child exit/SIGKILL with safe PID/lstat/UID startup orphan sweeping (acp.js) and bounded summary_behind status/context_tokens retention with lightweight DB catch-up retries (runtime.js, map.js, summary-db.js) bring the merged runtime packages to 395,611 B (392,331 B -> 395,611 B, +3,280 B).
+	// Keeping the Antigravity poll short-circuit across retry/dirty markers (#22070) adds 12 B (395,611 B -> 395,623 B).
+	// Antigravity ALL_PROXY (socks5/socks5h) tunneling in integrations/antigravity/lib/provider.js (#22142) adds 1,762 B (395,623 B -> 397,385 B).
+	// Antigravity Desktop companion pre-filtered compact list caching, itemsCache clientMsgKey reuse, idle watch backoff,
+	// >16 MiB GetCascadeTrajectorySteps tailing/fallbacks, agy 1.5.22+ quiet empty-status handling, and Keychain cdat
+	// fallback (#22223) add 2,317 B (397,385 B -> 399,702 B).
+	// Antigravity mid-turn steer delivery via concurrent ACP session/prompt (integrations/antigravity/lib/runtime.js) adds 425 B (399,702 B -> 400,127 B).
+	// Rereading the small files a session list reads only after they change, and keying a watched poll on its own
+	// conversation (#21676), add 582 B (400,127 B -> 400,709 B).
+	const budget = 400_709
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

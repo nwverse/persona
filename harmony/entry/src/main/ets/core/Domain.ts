@@ -176,6 +176,7 @@ export interface TranscriptItem extends JsonObject {
   readonly kind: string;
   readonly role?: string;
   readonly text?: string;
+  readonly text_lang?: string;
   readonly tool_use_id?: string;
   readonly toolUseId?: string;
   readonly supervision_user?: boolean;
@@ -189,6 +190,7 @@ export interface TranscriptItem extends JsonObject {
   readonly retired_segment?: boolean;
   readonly branch_group?: JsonObject;
   readonly branch_ref?: JsonObject;
+  readonly botmux?: JsonObject;
 }
 
 export type TranscriptGap = "none" | "fill" | "reload";
@@ -350,6 +352,8 @@ export class TranscriptReducer {
   private _hasMore: boolean | null = null;
   private _loadedOnce = false;
   private _contentVersion = 0;
+  private cachedItems: readonly TranscriptItem[] | null = null;
+  private cachedItemsVersion = -1;
   get contentVersion(): number { return this._contentVersion; }
 
   get history(): string | null { return this._history; }
@@ -364,12 +368,18 @@ export class TranscriptReducer {
   }
 
   get items(): readonly TranscriptItem[] {
-    return [...this.byId.values()].sort(compareItems).map(cloneItem);
+    if (this.cachedItems !== null && this.cachedItemsVersion === this._contentVersion) {
+      return this.cachedItems;
+    }
+    const sorted = Object.freeze([...this.byId.values()].sort(compareItems));
+    this.cachedItems = sorted;
+    this.cachedItemsVersion = this._contentVersion;
+    return sorted;
   }
 
   snapshot(): TranscriptSnapshot {
     return {
-      items: this.items,
+      items: this.items.map(cloneItem),
       covered: this._covered,
       history: this._history,
       hasMore: this._hasMore,
@@ -379,6 +389,7 @@ export class TranscriptReducer {
 
   restore(state: TranscriptInitialState): void {
     this.byId.clear(); this._contentVersion++;
+    this.cachedItems = null; this.cachedItemsVersion = -1;
     this.openedFoldRanges.clear();
     this.cachedPromotionIds.clear();
     for (const item of state.items) {
@@ -443,6 +454,7 @@ export class TranscriptReducer {
     }
     this.openedFoldRanges.clear();
     this.byId.clear(); this._contentVersion++;
+    this.cachedItems = null; this.cachedItemsVersion = -1;
     this._hasMore = hasMore;
     if (history !== null) this._history = history;
     this.merge(items);

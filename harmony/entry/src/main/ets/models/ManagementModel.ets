@@ -82,6 +82,14 @@ export class ManagementInput {
   @Trace secret: boolean = false;
   @Trace kind: string = 'text';
   @Trace options: string[] = [];
+  @Trace description: string = '';
+  @Trace required: boolean = false;
+  @Trace set: boolean = false;
+  @Trace useReference: boolean = false;
+  @Trace referenceProvider: string = '';
+  @Trace referenceProviderName: string = '';
+  @Trace referenceTitle: string = '';
+  @Trace referenceUri: string = '';
   constructor(key: string = '', label: string = '', placeholder: string = '', secret: boolean = false, value: string = '') {
     this.key = key; this.label = label; this.placeholder = placeholder; this.secret = secret; this.value = value;
   }
@@ -115,6 +123,8 @@ export class ManagementModel {
   @Trace extensionDetailMissing: boolean = false;
   @Trace extensionConfigFields: ManagementInput[] = [];
   @Trace extensionSecretFields: ManagementInput[] = [];
+  @Trace extensionSecretUsers: Record<string, Object>[] = [];
+  @Trace extensionHandoffRules: Record<string, Object>[] = [];
   @Trace extensionSchemaSupported: boolean = true;
   @Trace auth: Record<string, Object> = {};
   @Trace authPrompt: Record<string, Object> = {};
@@ -127,6 +137,7 @@ export class ManagementModel {
   @Trace scheduleDraft: ScheduleDraft = new ScheduleDraft();
   @Trace scheduleRuns: ManagementRow[] = [];
   @Trace lastRunReceipt: Record<string, Object> = {};
+  @Trace triageUnsupported: boolean = false;
   private generation: number = 0;
   private clientGeneration: number = -1;
   private modelsRequest: number = 0;
@@ -228,6 +239,10 @@ export class ManagementModel {
 
   private fail(error: Error): void {
     if (error instanceof HttpFailure) {
+      if (!error.userMessage && ['no_rule', 'invalid_secret', 'secret_handoff_elsewhere', 'secret_run_env_elsewhere'].includes(error.code)) {
+        this.error = error.code;
+        return;
+      }
       this.error = error.resultPending ? 'pending' : error.userMessage ? error.userMessage : error.resultUnknown ? 'result_unknown' : error.status === 404 ? 'unsupported' :
         error.status === 409 || error.status === 410 ? 'request_updated' : 'failed';
     } else this.error = 'failed';
@@ -268,19 +283,20 @@ export class ManagementModel {
     const target = modePage ? model.target() : '';
     this.selectedTarget = target;
     this.error = ''; this.loading = true; this.saving = false; this.rows = []; this.data = {}; this.purpose = {}; this.providers = [];
-    this.catalogPurposes = []; this.providerModels = []; this.selectedId = page === 'translation' ? 'kb' : '';
+    this.catalogPurposes = []; this.providerModels = []; this.selectedId = '';
     this.catalogRows = []; this.catalogMarkets = []; this.preview = {}; this.operation = {}; this.extensionDetail = {}; this.extensionDetailMissing = false;
-    this.extensionConfigFields = []; this.extensionSecretFields = []; this.auth = {}; this.authPrompt = {}; this.authFields = [];
+    this.extensionConfigFields = []; this.extensionSecretFields = []; this.extensionSecretUsers = []; this.extensionHandoffRules = []; this.auth = {}; this.authPrompt = {}; this.authFields = [];
     this.extensionSchemaSupported = true;
     this.connectorPrompt = {}; this.connectorFields = []; this.channelDetail = {}; this.channelPrompt = {}; this.channelFields = [];
-    this.scheduleRuns = [];
+    this.scheduleRuns = []; this.triageUnsupported = false;
     try {
-      if (page === 'appearance' || page === 'notifications' || page === 'privacy' || page === 'diagnostics' || page === 'phone') return;
-      if (['models','models_catalog','model_purpose','translation'].includes(page)) {
+      if (page === 'appearance' || page === 'notifications' || page === 'urgent_calls' || page === 'translation' || page === 'privacy' || page === 'diagnostics' || page === 'phone') return;
+      if (['models','models_catalog','model_purpose'].includes(page)) {
         const catalog = await this.read('/api/v1/model-config', model);
         if (!this.active(model, generation, scope)) return;
         this.data = catalog;
         this.catalogPurposes = Wire.rows(catalog, 'purposes');
+        this.providers = Wire.rows(catalog, 'providers');
         if (page==='models_catalog') return;
         if (page==='model_purpose') {
           const target=this.modelCatalogRows().find((row:Record<string,Object>)=>!!purposeID && Wire.text(row,'id')===purposeID);
@@ -288,7 +304,7 @@ export class ManagementModel {
           else this.error='no_capability';
           return;
         }
-        const preferred = page === 'translation' ? 'kb' : 'assistant';
+        const preferred = 'assistant';
         const selected = this.catalogPurposes.find((row: Record<string, Object>) => Wire.text(row, 'id') === (this.selectedId || preferred)) || this.catalogPurposes[0];
         if (selected) await this.loadPurpose(model, selected, generation, scope);
       } else if (modePage) {
@@ -333,8 +349,28 @@ export class ManagementModel {
           });
         } catch (_) { if (this.active(model, generation, scope)) this.scheduleRuns = []; }
       } else if (page === 'triage') {
-        const result = await this.read('/api/v1/agents/triage', model);
-        if (!this.active(model, generation, scope)) return; this.data = result;
+        try {
+          const result = await this.read('/api/v1/agents/triage', model);
+          if (!this.active(model, generation, scope)) return;
+          this.data = result;
+          this.triageUnsupported = false;
+        } catch (triageErr) {
+          if (!this.active(model, generation, scope)) return;
+          if (triageErr instanceof HttpFailure && triageErr.status === 404) {
+            this.triageUnsupported = true;
+            this.error = '';
+            return;
+          }
+          throw triageErr as Error;
+        }
+        try {
+          const catalog = await this.read('/api/v1/model-config', model);
+          if (this.active(model, generation, scope)) {
+            this.catalogPurposes = Wire.rows(catalog, 'purposes');
+          }
+        } catch (_) {
+          // Optional model catalog lookup for Triage Model shortcut.
+        }
       } else if (page === 'extensions') {
         const result = await this.read('/api/v1/extensions', model);
         if (!this.active(model, generation, scope)) return;
@@ -535,14 +571,26 @@ export class ManagementModel {
 
   async setTriage(model: ClientModel, switches: Record<string, Object>): Promise<boolean> {
     if (!this.active(model, this.generation, this.scope)) return false;
-    if (this.saving || this.page !== 'triage') return false;
-    const generation = this.generation, scope = this.scope; this.saving = true; this.error = '';
+    if (this.saving || this.page !== 'triage' || this.triageUnsupported || Object.keys(this.data).length === 0) return false;
+    const generation = this.generation, scope = this.scope;
+    const before = this.data;
+    this.data = switches;
+    this.saving = true;
+    this.error = '';
     try {
       const result = await this.call(model, '/api/v1/agents/triage', 'PUT', switches);
       if (!this.active(model, generation, scope)) return false;
-      this.data = result; return true;
-    } catch (error) { if (this.active(model, generation, scope)) this.fail(error as Error); return false; }
-    finally { if (this.active(model, generation, scope)) this.saving = false; }
+      this.data = result;
+      return true;
+    } catch (error) {
+      if (this.active(model, generation, scope)) {
+        this.data = before;
+        this.fail(error as Error);
+      }
+      return false;
+    } finally {
+      if (this.active(model, generation, scope)) this.saving = false;
+    }
   }
 
   async setScheduleEnabled(model: ClientModel, row: ManagementRow, enabled: boolean): Promise<boolean> {
@@ -1133,6 +1181,30 @@ export class ManagementModel {
       this.owner === owner && model.profile.manager === owner;
   }
 
+  supportsExtensionSecretReferences(model: ClientModel): boolean {
+    const extFeatures = Wire.strings(this.extensionDetail, 'features');
+    return model.features.includes('extension_secret_references') ||
+      model.features.includes('plugin_secret_references') ||
+      extFeatures.includes('secret_references');
+  }
+
+  private buildExtensionSecretInput(field: Record<string, Object>): ManagementInput {
+    const key = Wire.text(field, 'name');
+    const title = Wire.text(field, 'title', key);
+    const input = new ManagementInput(key, title, '', true, '');
+    input.description = Wire.text(field, 'description');
+    input.required = Wire.bool(field, 'required');
+    input.set = Wire.bool(field, 'set');
+    const ref = Wire.object(field, 'reference');
+    input.referenceUri = Wire.text(ref, 'reference');
+    input.referenceProvider = Wire.text(ref, 'provider');
+    input.referenceProviderName = Wire.text(ref, 'provider_name');
+    input.referenceTitle = Wire.text(ref, 'title');
+    input.useReference = !!(input.referenceUri || input.referenceProvider || input.referenceProviderName);
+    if (input.useReference && input.referenceUri) input.value = input.referenceUri;
+    return input;
+  }
+
   async openExtension(model: ClientModel, row: ManagementRow): Promise<boolean> {
     if (!this.active(model, this.generation, this.scope)) return false;
     const generation = this.generation, scope = model.scope(), owner = model.profile.manager, id = row.id;
@@ -1143,8 +1215,9 @@ export class ManagementModel {
       if (!this.detailOwner(model, generation, scope, owner, 'extensions', id)) return false;
       this.extensionDetail = detail; this.extensionSchemaSupported = true;
       this.extensionConfigFields = this.schemaInputs(Wire.rows(Wire.object(detail, 'form'), 'fields'), Wire.object(detail, 'config'));
-      this.extensionSecretFields = Wire.rows(detail, 'secrets').map((field: Record<string, Object>) =>
-        new ManagementInput(Wire.text(field, 'name'), Wire.text(field, 'title', Wire.text(field, 'name')), '', true));
+      this.extensionSecretFields = Wire.rows(detail, 'secrets').map((field: Record<string, Object>) => this.buildExtensionSecretInput(field));
+      this.extensionSecretUsers = Wire.rows(detail, 'secret_users');
+      this.extensionHandoffRules = Wire.rows(detail, 'handoff_rules');
       const authEnabled = model.features.includes('extension_auth');
       if (authEnabled) await this.loadExtensionAuth(model, id);
       return true;
@@ -1155,6 +1228,13 @@ export class ManagementModel {
   changeInput(fields: ManagementInput[], key: string, value: string): void {
     const field = fields.find((item: ManagementInput) => item.key === key);
     if (field) field.value = value;
+  }
+
+  setSecretUseReference(key: string, useRef: boolean): void {
+    const field = this.extensionSecretFields.find((item: ManagementInput) => item.key === key);
+    if (!field || field.useReference === useRef) return;
+    field.useReference = useRef;
+    field.value = useRef ? field.referenceUri : '';
   }
 
   extensionConfigChanged(): boolean {
@@ -1201,13 +1281,16 @@ export class ManagementModel {
   async saveExtensionSecret(model: ClientModel, field: ManagementInput): Promise<boolean> {
     if (!this.active(model, this.generation, this.scope)) return false;
     const id = this.selectedId, generation = this.generation, scope = model.scope(), owner = model.profile.manager;
-    if (!field.key || !field.value || Wire.bool(this.extensionDetail, 'read_only') || !this.detailOwner(model, generation, scope, owner, 'extensions', id) || this.saving) return false;
+    const useRef = field.useReference && this.supportsExtensionSecretReferences(model);
+    const cleaned = useRef ? field.value.trim() : field.value;
+    if (!field.key || !cleaned.trim() || Wire.bool(this.extensionDetail, 'read_only') || !this.detailOwner(model, generation, scope, owner, 'extensions', id) || this.saving) return false;
     this.saving = true; this.error = '';
     try {
-      const body = Wire.payload(['value'], [field.value]);
+      const body = useRef ? Wire.payload(['reference'], [cleaned]) : Wire.payload(['value'], [cleaned]);
       await this.call(model, '/api/v1/extensions/' + segment(id) + '/-/secrets/' + segment(field.key), 'PUT', body);
       if (!this.detailOwner(model, generation, scope, owner, 'extensions', id)) return false;
-      field.value = ''; return await this.openExtension(model, new ManagementRow(id));
+      if (!useRef) field.value = '';
+      return await this.openExtension(model, new ManagementRow(id));
     } catch (error) { if (this.detailOwner(model, generation, scope, owner, 'extensions', id)) this.fail(error as Error); return false; }
     finally { if (this.detailOwner(model, generation, scope, owner, 'extensions', id)) this.saving = false; }
   }
@@ -1220,9 +1303,31 @@ export class ManagementModel {
     try {
       await this.call(model, '/api/v1/extensions/' + segment(id) + '/-/secrets/' + segment(field.key), 'DELETE');
       if (!this.detailOwner(model, generation, scope, owner, 'extensions', id)) return false;
+      field.value = '';
       return await this.openExtension(model, new ManagementRow(id));
     } catch (error) { if (this.detailOwner(model, generation, scope, owner, 'extensions', id)) this.fail(error as Error); return false; }
     finally { if (this.detailOwner(model, generation, scope, owner, 'extensions', id)) this.saving = false; }
+  }
+
+  async removeExtensionHandoffRule(model: ClientModel, ruleId: string): Promise<boolean> {
+    if (!this.active(model, this.generation, this.scope)) return false;
+    const id = this.selectedId, generation = this.generation, scope = model.scope(), owner = model.profile.manager;
+    if (!id || !ruleId || Wire.bool(this.extensionDetail, 'read_only') || !this.detailOwner(model, generation, scope, owner, 'extensions', id) || this.saving) return false;
+    this.saving = true; this.error = '';
+    try {
+      await this.call(model, '/api/v1/extensions/' + segment(id) + '/-/handoff-rules/' + segment(ruleId), 'DELETE');
+      if (!this.detailOwner(model, generation, scope, owner, 'extensions', id)) return false;
+      return await this.openExtension(model, new ManagementRow(id));
+    } catch (error) {
+      if (!this.detailOwner(model, generation, scope, owner, 'extensions', id)) return false;
+      this.fail(error as Error);
+      if (error instanceof HttpFailure && (error.status === 404 || error.code === 'no_rule')) {
+        this.extensionHandoffRules = this.extensionHandoffRules.filter((rule: Record<string, Object>) => Wire.text(rule, 'id') !== ruleId);
+      }
+      return false;
+    } finally {
+      if (this.detailOwner(model, generation, scope, owner, 'extensions', id)) this.saving = false;
+    }
   }
 
   async loadExtensionAuth(model: ClientModel, id: string): Promise<void> {

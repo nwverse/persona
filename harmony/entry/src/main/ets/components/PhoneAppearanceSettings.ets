@@ -132,6 +132,16 @@ export struct PhoneAppearanceSettings {
     if (page === 'phone_look_scheme') return Colors.indigo;
     return Colors.iconAccent;
   }
+  private startPageDetail(key: string): string {
+    if (!key || key === 'home' || key === 'persona') return tr('main_chat');
+    if (key === 'todos' || key === 'todo') return tr('todos');
+    if (key === 'health') return tr('phone_drawer_health');
+    if (key === 'schedules') return tr('phone_drawer_schedules');
+    if (key === 'devices' || key === 'machines') return tr('phone_machines');
+    if (key === 'token_usage') return tr('token_usage_title');
+    if (key === 'recordings') return tr('knowledge_kind_meetings');
+    return tr(key);
+  }
   @Builder overview() {
     Column() {
       ForEach(phoneAppearancePages, (page: string) => {
@@ -139,8 +149,19 @@ export struct PhoneAppearanceSettings {
           artwork:this.artwork(page),tint:this.pageTint(page),last:false,identity:'settings.appearance.'+page.slice('phone_look_'.length),
           action:() => { if (this.active && this.route === 'appearance') this.onOpen(page); }}).accessibilityRole(AccessibilityRoleType.BUTTON)
       }, (page: string) => page)
+      PhoneSettingsRow({
+        label: tr('navigation_order_title'),
+        detail: this.startPageDetail(this.model.startPageKey),
+        elevated: true,
+        symbol: $r('sys.symbol.open_sidebar'),
+        tint: Colors.teal,
+        last: false,
+        identity: 'settings.appearance.navigation_order',
+        action: () => { if (this.active && this.route === 'appearance') this.onOpen('navigation_order'); }
+      }).accessibilityRole(AccessibilityRoleType.BUTTON)
       this.chatSwitch(true)
       this.chatSwitch(false)
+      this.hapticsSwitch()
     }.width('100%').backgroundColor(Colors.card(true)).borderRadius(PhoneStyle.cardRadius).clip(true)
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
       .shadow(PhoneStyle.cardElevation(this.environment.dark))
@@ -169,7 +190,41 @@ export struct PhoneAppearanceSettings {
           .id(glow ? 'settings.appearance.glow' : 'settings.appearance.return')
           .onChange((on:boolean) => { if (this.active && this.route==='appearance') { Haptics.tap(); this.look.setChatInteraction(glow ? 'ui.composerGlow' : 'ui.returnSends',on); } })
       }.padding({left:14,right:16,top:12,bottom:12}).width('100%').constraintSize({minHeight:PhoneStyle.formSize(glow ? 85.7 : 68,glow ? 132.7 : 106.7,this.environment.fontScale)})
-      if (glow) Divider().color(Colors.divider).strokeWidth(0.5).margin({left:60})
+      Divider().color(Colors.divider).strokeWidth(0.5).margin({left:60})
+    }.width('100%')
+  }
+  @Builder hapticsSwitch() {
+    Column() {
+      Row({ space: 12 }) {
+        SymbolGlyph($r('sys.symbol.waveform'))
+          .fontSize('22vp').fontColor([Colors.iconAccent]).width(32).accessibilityLevel('no')
+        Column({ space: 3 }) {
+          Text(tr('settings_appearance_haptics_title'))
+            .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('cardTitle'))
+            .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+            .fontColor(Colors.ink)
+          Text(tr('settings_appearance_haptics_note'))
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .lineHeight(Tokens.typeLineHeightVp('caption', this.environment.fontScale, this.environment.isCompactSlab))
+            .fontColor(Colors.secondary)
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Toggle({ type: ToggleType.Switch, isOn: this.look.hapticsEnabled })
+          .selectedColor(Colors.positive).enabled(this.active && this.look.ready)
+          .accessibilityText(tr('settings_appearance_haptics_title'))
+          .accessibilityDescription(tr('settings_appearance_haptics_note'))
+          .id('settings.appearance.haptics')
+          .onChange((on: boolean) => {
+            if (this.active && this.route === 'appearance' && on !== this.look.hapticsEnabled) {
+              void this.look.setHapticsEnabled(on).then((ok: boolean) => {
+                if (ok && on) Haptics.selection();
+              });
+            }
+          })
+      }.padding({ left: 14, right: 16, top: 12, bottom: 12 }).width('100%')
+        .constraintSize({ minHeight: PhoneStyle.formSize(68, 106.7, this.environment.fontScale) })
     }.width('100%')
   }
   @Builder displaySwitch(titleKey: string, hintKey: string, isOn: boolean, saving: boolean, isHerdr: boolean, onChange: (v: boolean) => void) {
@@ -322,13 +377,16 @@ export struct PhoneAppearanceSettings {
           .borderRadius(Tokens.radiusCapsule)
           .responseRegion({ x: 0, y: -4, width: '100%', height: Tokens.controlBar })
           .backgroundColor(this.handPreference.mode === key ? $r('app.color.phone_filter_segment_fill') : Color.Transparent)
+          .geometryTransition(this.handPreference.mode === key ? Motion.geometryId('settings.appearance.hand', 'active', this.environment.reduceMotion) : '')
           .animation(Motion.state(this.environment.reduceMotion))
           .accessibilityText(tr('phone_look_hand_title') + ' · ' + tr('phone_look_hand_' + key))
           .accessibilitySelected(this.handPreference.mode === key)
           .onClick(() => {
             if (this.active && this.route === 'appearance') {
               Haptics.selection();
-              void this.handPreference.setMode(key);
+              Motion.run(this.getUIContext(), Motion.state(this.environment.reduceMotion), () => {
+                void this.handPreference.setMode(key);
+              });
             }
           })
           .id('settings.appearance.hand.' + key)
@@ -449,10 +507,18 @@ export struct PhoneAppearanceSettings {
         }.layoutWeight(1).constraintSize({minHeight:Tokens.controlCompact}).padding({left:Tokens.spaceSm,right:Tokens.spaceSm,top:Tokens.spaceXs,bottom:Tokens.spaceXs}).borderRadius(Tokens.capsule)
           .responseRegion({x:0,y:-4,width:'100%',height:Tokens.controlBar})
           .backgroundColor(this.textSize.choice===key ? $r('app.color.phone_filter_segment_fill') : Color.Transparent)
+          .geometryTransition(this.textSize.choice===key ? Motion.geometryId('settings.appearance.text', 'active', this.environment.reduceMotion) : '')
           .animation(Motion.state(this.environment.reduceMotion))
           .accessibilityText(tr('phone_look_text_size')+' · '+tr('phone_look_text_'+key)).accessibilitySelected(this.textSize.choice===key)
           .enabled(this.active && this.textSize.ready && !this.textSize.saving)
-          .onClick(() => { if (this.active && this.route==='phone_look_style') { Haptics.selection(); this.textSize.choose(key); } }).id('settings.appearance.text.'+key)
+          .onClick(() => {
+            if (this.active && this.route==='phone_look_style') {
+              Haptics.selection();
+              Motion.run(this.getUIContext(), Motion.state(this.environment.reduceMotion), () => {
+                this.textSize.choose(key);
+              });
+            }
+          }).id('settings.appearance.text.'+key)
       },(key:string)=>key)
     }.width(stacked ? '100%' : undefined)
       .constraintSize(stacked ? undefined : {minWidth:196,maxWidth:240})

@@ -148,6 +148,9 @@ internal fun mergedInteractions(stacks: GroupStacks): InteractionCenter = object
     override val arrivals = stacks.stacks.flatMapLatest { list ->
         list.map { s -> s.mapped(s.repositories.interactions.arrivals) { interaction(it) } }.merge()
     }
+    override val lostAnswers = stacks.stacks.flatMapLatest { list ->
+        list.map { it.repositories.interactions.lostAnswers }.merge()
+    }
     override suspend fun refresh() = stacks.forEach { it.repositories.interactions.refresh() }
     // Only the request's own group: another group answering says nothing about this one (#5697).
     override suspend fun refresh(id: String) = stacks.use(GroupKeys.namespaceOf(id)) { it.repositories.interactions.refresh() }
@@ -456,6 +459,8 @@ internal fun routedFiles(lookup: (machineId: String) -> SessionFiles?): SessionF
         of(machineId).move(machineId, cwd, path, directory, conflict)
     override suspend fun trash(machineId: String, cwd: String, paths: List<String>) = of(machineId).trash(machineId, cwd, paths)
     override suspend fun restore(machineId: String, trashIds: List<String>) = of(machineId).restore(machineId, trashIds)
+    override fun reviewsChanges(machineId: String) = lookup(machineId)?.reviewsChanges(machineId) == true
+    override suspend fun review(machineId: String, cwd: String, target: GitReviewTargetSpec) = of(machineId).review(machineId, cwd, target)
 }
 
 /**

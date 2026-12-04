@@ -95,7 +95,8 @@ async function setupList(t) {
   const row = db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, 0, 0, ?, ?, ?, ?)')
   row.run(DONE, 'CASCADE_RUN_STATUS_IDLE', 2, 'Done', '[]', '2026-11-25T00:00:01Z')
   row.run(FAILED, 'CASCADE_RUN_STATUS_IDLE', 3, 'Failed', '[]', '2026-11-25T00:00:02Z')
-  row.run(UNKNOWN, 'CASCADE_RUN_STATUS_UNSPECIFIED', 2, '', '[]', '2026-11-25T00:00:01Z')
+  // Leave UNKNOWN out of conversation_summaries so it stays `unknown` (no_summary), exercising both the
+  // completion-marker check and the conversation_metadata.json title fallback without triggering quiet-unspecified done.
   row.run(EXTERNAL, 'CASCADE_RUN_STATUS_IDLE', 2, 'External', '[]', '2026-11-25T00:00:01Z')
   const cache = join(agyDir, 'cache')
   mkdirSync(cache, { recursive: true })

@@ -1,5 +1,6 @@
 import { i18n } from '@kit.LocalizationKit';
 import { relativeActivityDate } from '../core/PhoneDate';
+import { WorkingPeerOrder } from '../core/WorkingPeerOrder';
 import { LengthMetrics } from '@kit.ArkUI';
 import { Colors } from '../design/Colors';
 import { PhoneStyle } from '../design/PhoneStyle';
@@ -21,6 +22,15 @@ import { nativeEnvironment } from '../platform/NativeEnvironment';
 import { MachineChart } from './MachineChart';
 import { MachineSubscriptionUsage,SubscriptionAccount } from '../models/MachineSubscriptionUsage';
 import { MachineSubscriptionCards } from './MachineSubscriptionCards';
+import { parseCoreUsages } from '../core/MachineOps';
+import {
+  MachineClipboardSection,
+  MachineComputerControlSection,
+  MachineCoreBarsCard,
+  MachineDesktopSection,
+  MachineEngineSection,
+  MachineNodeDoctorSection
+} from './MachineOpsSections';
 
 const MARKS: Record<string,Resource> = {
   'macos':$r('app.media.machine_os_macos'), 'ubuntu':$r('app.media.machine_os_ubuntu'), 'debian':$r('app.media.machine_os_debian'),
@@ -91,14 +101,14 @@ class ComputerCard {
   readonly priority: number;
   readonly tokens: number;
   readonly stamp: string;
-  constructor(row:ResourceRow, sessions:ResourceRow[], sample?:MachineReading,pagedOrder:boolean=false) {
+  constructor(row:ResourceRow, sessions:ResourceRow[], sample?:MachineReading, pagedOrder: boolean = false, order?: WorkingPeerOrder) {
     this.row = row; this.raw = row.data(); this.sample = sample;
     this.key = machineKey(row.group,row.manager,row.id);
     this.system = sample && Object.keys(sample.system).length ? sample.system : Wire.object(this.raw,'system');
     this.online = machineOnline(row); this.pending = machinePending(this.raw);
     this.family = osFamily(this.system, Wire.text(this.raw,'os'));
     this.avatarSymbol = machineAvatarSymbol(Wire.text(this.raw,'icon'));
-    this.agents = machineAgents(sessions,pagedOrder); this.alerts = this.online ? machineAlerts(sample,this.system) : [];
+    this.agents = machineAgents(sessions, pagedOrder, order); this.alerts = this.online ? machineAlerts(sample,this.system) : [];
     this.needs = this.agents.filter((a:MachineAgent) => a.counted === 'needs_you').length;
     this.working = this.agents.filter((a:MachineAgent) => a.counted === 'working').length;
     this.idle = this.agents.length - this.needs - this.working;
@@ -155,9 +165,11 @@ export struct MachineDirectory {
   @Event onManage: () => void = () => {};
   @Event onMachine: (row: ResourceRow) => void = () => {};
   @Event onComputer: (row: ResourceRow) => void = () => {};
+  @Event onComputerUnlock: (row: ResourceRow) => void = () => {};
   @Event onDetails: (row: ResourceRow) => void = () => {};
   @Event onSession: (row: ResourceRow) => void = () => {};
   @Event onStorageMap: (row: ResourceRow) => void = () => {};
+  @Event onTerminals: (row: ResourceRow) => void = () => {};
   @Local private readings: Map<string,MachineReading> = new Map();
   @Local private subscriptionUsage: MachineSubscriptionUsage = new MachineSubscriptionUsage();
   @Local private detailSample: MachineReading | undefined = undefined;
@@ -268,7 +280,9 @@ export struct MachineDirectory {
       return !profile.manager || (!this.settingsScope && this.model.managers.length <= 1) || r.manager === profile.manager;
     });
   }
+  private workingAgentOrder?: WorkingPeerOrder;
   @Computed get cards(): ComputerCard[] {
+    this.workingAgentOrder = this.selected ? new WorkingPeerOrder(this.selected.key(), this.workingAgentOrder) : undefined;
     const sessions = new Map<string,ResourceRow[]>();
     for (const s of this.model.directorySessions) {
       const key = machineKey(s.group,s.manager,s.machine);
@@ -278,7 +292,8 @@ export struct MachineDirectory {
     return this.visibleRows.map((r:ResourceRow) => {
       const key = machineKey(r.group,r.manager,r.id);
       const owner=this.model.directoryOwnerFor(r);
-      return new ComputerCard(r,sessions.get(key) || [],this.selected ? this.detailSample : this.readings.get(key),owner?.features.includes('sessions_list')===true);
+      return new ComputerCard(r,sessions.get(key) || [],this.selected ? this.detailSample : this.readings.get(key),
+        owner?.features.includes('sessions_list')===true, this.workingAgentOrder);
     }).sort((a:ComputerCard,b:ComputerCard) => a.priority-b.priority);
   }
   @Computed get shares(): ComputerCard[] {
@@ -427,15 +442,28 @@ export struct MachineDirectory {
         .fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.working)
       if (!selected && c.online && c.sample && Object.keys(c.sample.latest).length) this.metrics(c.sample,Wire.number(c.system,'cores'))
       if (!selected) {
-        Button({type:ButtonType.Normal}) {
-          Row({space:Tokens.spaceS}) {
-            SymbolGlyph($r('sys.symbol.externaldrive')).fontSize('15vp').fontColor([Colors.link])
-            Text(tr('storage_map_title')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
-              .fontWeight(FontWeight.Medium).fontColor(Colors.link).layoutWeight(1)
-            SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
-          }.width('100%').constraintSize({minHeight:Tokens.controlBar}).padding({left:Tokens.spaceM,right:Tokens.spaceM})
-        }.width('100%').padding(0).backgroundColor(Colors.control).borderRadius(Tokens.radiusControl)
-          .onClick(() => { Haptics.tap(); this.onStorageMap(c.row); }).id('machines.storage_map.'+c.row.id)
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+          Button({type:ButtonType.Normal}) {
+            Row({space:Tokens.spaceS}) {
+              SymbolGlyph($r('sys.symbol.externaldrive')).fontSize('15vp').fontColor([Colors.link])
+              Text(tr('storage_map_title')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontWeight(FontWeight.Medium).fontColor(Colors.link).layoutWeight(1)
+              SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
+            }.width('100%').constraintSize({minHeight:Tokens.controlBar}).padding({left:Tokens.spaceM,right:Tokens.spaceM})
+          }.constraintSize({ minWidth: 130 }).flexGrow(1).padding(0).backgroundColor(Colors.control).borderRadius(Tokens.radiusControl)
+            .onClick(() => { Haptics.tap(); this.onStorageMap(c.row); }).id('machines.storage_map.'+c.row.id)
+          if (c.online && !c.pending && this.model.features.includes('terminal_panes')) {
+            Button({type:ButtonType.Normal}) {
+              Row({space:Tokens.spaceS}) {
+                SymbolGlyph($r('sys.symbol.code')).fontSize('15vp').fontColor([Colors.link])
+                Text(tr('terminals_title')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+                  .fontWeight(FontWeight.Medium).fontColor(Colors.link).layoutWeight(1)
+                SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
+              }.width('100%').constraintSize({minHeight:Tokens.controlBar}).padding({left:Tokens.spaceM,right:Tokens.spaceM})
+            }.constraintSize({ minWidth: 130 }).flexGrow(1).padding(0).backgroundColor(Colors.control).borderRadius(Tokens.radiusControl)
+              .onClick(() => { Haptics.tap(); this.onTerminals(c.row); }).id('machines.terminals.'+c.row.id)
+          }
+        }.width('100%')
       }
     }.width('100%').padding(14).alignItems(HorizontalAlign.Start).backgroundColor(Colors.card(this.selected !== undefined)).borderRadius(PhoneStyle.cardRadius)
       .border({width:c.alerts.length ? 0.8 : PhoneStyle.surfaceEdgeWidth(0.5),
@@ -826,6 +854,9 @@ export struct MachineDirectory {
   @Builder monitor() {
     Column({space:Tokens.inset}) {
       if (this.liveTiles.length) this.liveGrid()
+      if (this.cards[0]?.online && this.detailSample && parseCoreUsages(this.detailSample.latest).length > 1) {
+        MachineCoreBarsCard({ cores: parseCoreUsages(this.detailSample.latest), elevated: this.selected !== undefined })
+      }
       Row({space:2}) {
         ForEach(RANGE_LABELS,(key:string,i:number) => {
           Button({type:ButtonType.Normal}) {
@@ -882,6 +913,12 @@ export struct MachineDirectory {
             if (this.canViewScreen(row)) this.onComputer(row);
           }).id('machines.screen')
       }
+      if (c.online && !c.pending && this.model.features.includes('terminal_panes')) {
+        Button(tr('terminals_title')).attributeModifier(ButtonStyles.secondary)
+          .constraintSize({ minWidth: Tokens.minimumInput }).flexGrow(1)
+          .onClick(() => { if (this.active && this.selected?.key() === c.row.key()) { Haptics.tap(); this.onTerminals(c.row); } })
+          .id('machines.terminals')
+      }
       Button(tr('phone_machine_manage')).attributeModifier(ButtonStyles.secondary)
         .constraintSize({ minWidth: Tokens.minimumInput }).flexGrow(1)
         .onClick(() => { if (this.active && this.selected?.key() === c.row.key()) { Haptics.tap(); this.onDetails(c.row); } })
@@ -916,6 +953,55 @@ export struct MachineDirectory {
             ListItem() { this.monitor() }
             ListItem() { this.section(tr('system')) }
             ListItem() { this.systemCard(this.cards[0]) }
+            if (this.cards[0].row.isLinuxDesktop()) {
+              ListItem() {
+                MachineDesktopSection({
+                  model: this.model,
+                  row: this.cards[0].row,
+                  online: this.cards[0].online,
+                  onOpenVnc: (row: ResourceRow): void => {
+                    const owner = this.model.directoryOwnerFor(row);
+                    if (this.active && this.selected?.key() === row.key() && !!owner && owner.connected && !owner.demo) {
+                      this.onComputer(row);
+                    }
+                  }
+                })
+              }
+            } else {
+              ListItem() {
+                MachineComputerControlSection({
+                  model: this.model,
+                  row: this.cards[0].row,
+                  online: this.cards[0].online,
+                  onOpenScreen: (row: ResourceRow, unlock: boolean): void => {
+                    if (unlock) this.onComputerUnlock(row);
+                    else this.onComputer(row);
+                  }
+                })
+              }
+            }
+            ListItem() {
+              MachineClipboardSection({
+                model: this.model,
+                row: this.cards[0].row,
+                online: this.cards[0].online
+              })
+            }
+            ListItem() {
+              MachineNodeDoctorSection({
+                model: this.model,
+                row: this.cards[0].row,
+                online: this.cards[0].online
+              })
+            }
+            ListItem() {
+              MachineEngineSection({
+                model: this.model,
+                row: this.cards[0].row,
+                online: this.cards[0].online,
+                onUpdated: (): void => this.sync(true)
+              })
+            }
           } else if (this.loading) ListItem() { LoadingProgress().width(28).height(28) }
           else ListItem() { Text(tr('machine_time_unavailable')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).padding(14) }
         } else {

@@ -52,14 +52,19 @@ func TestEdgeAdmitsOnlyDirectStartCandidates(t *testing.T) {
 
 func prepareControlledAttempt(t *testing.T, dir string) (installupgrade.InstallState, update.Pending) {
 	t.Helper()
+	return prepareControlledAttemptTo(t, dir, 2)
+}
+
+func prepareControlledAttemptTo(t *testing.T, dir string, build int64) (installupgrade.InstallState, update.Pending) {
+	t.Helper()
 	root := filepath.Dir(dir)
 	store := installState(dir)
-	p := update.Pending{FromBuild: 1, ToBuild: 2, Target: filepath.Join(root, "program"), Prev: filepath.Join(root, "previous")}
+	p := update.Pending{FromBuild: 1, ToBuild: build, Target: filepath.Join(root, "program"), Prev: filepath.Join(root, "previous")}
 	intent, err := installupgrade.NewSwitchIntent(installupgrade.NewCandidateID(), filepath.Join(root, "backup"), []string{"hub"}, []string{p.Prev})
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := store.Begin(intent)
+	id, err := store.Begin(intent.WithCutover(installupgrade.CutoverPlan{}, p.ToBuild))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,6 +164,15 @@ func TestEdgeControlledRollbackBoundary(t *testing.T) {
 				if err := os.WriteFile(path, []byte(body), 0700); err != nil {
 					t.Fatal(err)
 				}
+			}
+			claimErr := claimEdgeRollback(dir, p.ToBuild, phase != "ordinary")
+			if phase == "prepared" {
+				id, _ := installupgrade.ParseAttemptID(p.ControlledAttempt)
+				if claimErr != nil || !errors.Is(installState(dir).MarkMayCommit(id), installupgrade.ErrInstallTransition) {
+					t.Fatalf("Edge did not reserve rollback before stopping the candidate: %v", claimErr)
+				}
+			} else if phase == "ordinary" && claimErr != nil || phase != "ordinary" && !errors.Is(claimErr, installupgrade.ErrInstallState) {
+				t.Fatalf("Edge activation rollback in %s: %v", phase, claimErr)
 			}
 			path, rolledBack, err := restoreUpdateIn(dir, p.ToBuild, nil)
 			data, readErr := os.ReadFile(p.Target)

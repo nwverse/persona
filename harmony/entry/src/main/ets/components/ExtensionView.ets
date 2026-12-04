@@ -1,3 +1,4 @@
+import { parseExtensionComposeLink, parseExtensionOpenTarget } from '../core/ExtensionLinks';
 import { IconActions } from '../design/IconActions';
 import { Colors } from '../design/Colors';
 import { ButtonStyles, SelectStyles } from '../design/Controls';
@@ -18,6 +19,7 @@ import { PersonaTypeRole, Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { AssistantHTMLCard } from './AssistantHTMLCard';
 import { MarkdownText } from './MarkdownText';
 
 function records(value: Object | undefined): ExtensionViewRecord[] {
@@ -359,7 +361,14 @@ export struct ExtensionView {
   }
   private rootKey(): string { return this.model.getSnapshot()?.root_key || '@root'; }
   private sectionItems(section: ExtensionViewRecord): ExtensionViewRecord[] { return records(section['items']); }
-  private link(address: string): void { if (safeHTTPS(address)) this.onLink(address); }
+  private allowedLink(address: string): boolean {
+    return safeHTTPS(address) || !!parseExtensionComposeLink(address) || !!parseExtensionOpenTarget(address);
+  }
+  private link(address: string): void {
+    if (this.allowedLink(address)) {
+      this.onLink(address);
+    }
+  }
   private runAction(action: ExtensionViewRecord, key: string, event: string = 'press', values: ExtensionViewRecord = {}, role: string = '', title: string = ''): void {
     const id = Wire.text(action, 'id');
     if (!id || !this.model.canInteract()) return;
@@ -745,7 +754,7 @@ export struct ExtensionView {
     else if (Wire.text(item, 'type') === 'table') this.tableView(item)
     else if (Wire.text(item, 'type') === 'empty') this.emptyView(item, key)
     else if (Wire.text(item, 'type') === 'loading') this.loadingView(item)
-    else if (Wire.text(item, 'type') === 'html') this.htmlFallback(item)
+    else if (Wire.text(item, 'type') === 'html') this.htmlNode(item, key)
     else if (Wire.text(item, 'type') === 'header') this.headerView(item)
     else if (Wire.text(item, 'type') === 'breadcrumb') this.breadcrumbView(item, key)
     else if (Wire.text(item, 'type') === 'file_tree') this.fileTreeView(item, key)
@@ -1030,7 +1039,7 @@ export struct ExtensionView {
   }
 
   @Builder private linkView(item: ExtensionViewRecord) {
-    if (safeHTTPS(Wire.text(item, 'url'))) Button(Wire.text(item, 'title')).buttonStyle(ButtonStyleMode.TEXTUAL).fontColor(Colors.link)
+    if (this.allowedLink(Wire.text(item, 'url'))) Button(Wire.text(item, 'title')).buttonStyle(ButtonStyleMode.TEXTUAL).fontColor(Colors.link)
       .fontSize(Tokens.typeSize('buttonPrimary', this.isCompact()))
       .minFontScale(Tokens.typeMinScale('buttonPrimary'))
       .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
@@ -1317,6 +1326,19 @@ export struct ExtensionView {
         .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
         .fontColor(Colors.secondary)
     }.width('100%').alignItems(VerticalAlign.Center).padding(Tokens.inset)
+  }
+  @Builder private htmlNode(item: ExtensionViewRecord, key: string) {
+    if (this.model.performHTMLAction !== undefined) {
+      AssistantHTMLCard({
+        model: this.model,
+        item: item,
+        componentKey: key,
+        active: this.active,
+        onOpenLink: (address: string) => this.onLink(address)
+      })
+    } else {
+      this.htmlFallback(item)
+    }
   }
   @Builder private htmlFallback(item: ExtensionViewRecord) {
     Column({ space: Tokens.gap }) {
@@ -2061,6 +2083,7 @@ export struct ExtensionView {
       }
       }, (generation: number) => String(generation))
     }.width('100%').padding(this.compact ? Tokens.inset : 0).alignItems(HorizontalAlign.Start)
+      .id('extension.view')
       .onAreaChange((_old: Area, area: Area) => {
         const w = Number(area.width);
         if (Number.isFinite(w) && w > 0 && Math.abs(w - this.paneWidth) > 0.5) this.paneWidth = w;

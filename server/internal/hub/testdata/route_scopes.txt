@@ -268,6 +268,7 @@ spaces               GET /api/v1/assistant/tracks/launchers
 spaces               GET /api/v1/assistant/tracks/{slug}/conversations
 spaces               GET /api/v1/assistant/tracks/{slug}/conversations/{id}/messages
 spaces               GET /api/v1/assistant/tracks/{slug}/space-md
+-                    GET /api/v1/assistant/turns/{id}
 -                    GET /api/v1/assistant/urgent-call
 assistant.start_defaults GET /api/v1/assistant/worker-presets
 -                    GET /api/v1/auth/extension-loopback/{token}
@@ -347,6 +348,7 @@ inbox.read           GET /api/v1/inbox/done/days
 inbox.read           GET /api/v1/inbox/folders
 inbox.read           GET /api/v1/inbox/mutes
 inbox.read           GET /api/v1/inbox/policies
+-                    GET /api/v1/inbox/scopes
 inbox.read           GET /api/v1/inbox/tree/{kind}/{id...}
 inbox.read           GET /api/v1/inbox/{id}
 -                    GET /api/v1/inbox/{id}/senders
@@ -361,10 +363,11 @@ kb.read              GET /api/v1/kb/moments/{id}
 -                    GET /api/v1/kb/projects/{id}/lessons
 -                    GET /api/v1/kb/selection
 -                    GET /api/v1/kb/selection/candidates
+-                    GET /api/v1/kb/selection/sources
 -                    GET /api/v1/kb/stats
 kb.read              GET /api/v1/kb/{kind}
 kb.read              GET /api/v1/kb/{kind}/{id}
--                    GET /api/v1/launchers
+launchers.read       GET /api/v1/launchers
 -                    GET /api/v1/launchers/health
 -                    GET /api/v1/launchers/import
 -                    GET /api/v1/launchers/presets
@@ -462,6 +465,7 @@ machines.read        GET /api/v1/machines/{mid}/stat
 -                    GET /api/v1/modules/personal-todos/calendar
 -                    GET /api/v1/modules/personal-todos/items
 -                    GET /api/v1/modules/personal-todos/items/{id}
+-                    GET /api/v1/modules/personal-todos/items/{id}/handoff
 -                    GET /api/v1/modules/task-workspace/attention-prefs
 -                    GET /api/v1/modules/task-workspace/board
 -                    GET /api/v1/modules/task-workspace/capabilities
@@ -599,6 +603,7 @@ inbox.write          PATCH /api/v1/inbox/policies/{id}
 -                    PATCH /api/v1/modules/personal-todos/items/{id}
 todos.write          PATCH /api/v1/tasks/{id}
 -                    PATCH /api/v1/tasks/{id}/decisions/{did}
+-                    PATCH /api/v1/tasks/{id}/links
 todos.write          PATCH /api/v1/todos/{id}
 -                    PATCH /api/v1/todos/{id}/decisions/{did}
 -                    POST /api/v1/a2a/{mid}/{sid}/rpc
@@ -643,6 +648,7 @@ agents.control       POST /api/v1/agents/sessions/{id}/read
 -                    POST /api/v1/assistant/conversation-switches
 assistant.ask        POST /api/v1/assistant/conversations
 -                    POST /api/v1/assistant/conversations/{id}/archive
+-                    POST /api/v1/assistant/conversations/{id}/aside
 -                    POST /api/v1/assistant/conversations/{id}/clear
 -                    POST /api/v1/assistant/conversations/{id}/compact
 -                    POST /api/v1/assistant/conversations/{id}/inputs/resolve
@@ -789,6 +795,7 @@ inbox.write          POST /api/v1/inbox/{id}/doc/status
 inbox.write          POST /api/v1/inbox/{id}/done
 inbox.write          POST /api/v1/inbox/{id}/draft
 inbox.write          POST /api/v1/inbox/{id}/handoff
+-                    POST /api/v1/inbox/{id}/handoff/queue
 inbox.write          POST /api/v1/inbox/{id}/reply
 inbox.write          POST /api/v1/inbox/{id}/retry
 inbox.write          POST /api/v1/inbox/{id}/suggestion
@@ -802,6 +809,7 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/kb-trash/{id}/restore
 -                    POST /api/v1/later/{id}/handled
 -                    POST /api/v1/launchers
+-                    POST /api/v1/launchers/api-risk
 -                    POST /api/v1/launchers/catalog
 -                    POST /api/v1/launchers/discover
 -                    POST /api/v1/launchers/health/check
@@ -899,6 +907,7 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/modules/personal-todos/import/reminders
 -                    POST /api/v1/modules/personal-todos/items
 -                    POST /api/v1/modules/personal-todos/items/{id}/delegate
+-                    POST /api/v1/modules/personal-todos/items/{id}/handoff
 -                    POST /api/v1/modules/task-workspace/decisions/batch
 -                    POST /api/v1/modules/task-workspace/directions
 -                    POST /api/v1/modules/task-workspace/directions/{id}/end
@@ -979,6 +988,7 @@ todos.write          POST /api/v1/tasks/{id}/decisions
 -                    POST /api/v1/text-lookup/lookup
 -                    POST /api/v1/text-lookup/words
 todos.write          POST /api/v1/todos
+-                    POST /api/v1/todos/accept-verifications
 -                    POST /api/v1/todos/decisions/batch
 -                    POST /api/v1/todos/import/reminders
 -                    POST /api/v1/todos/reorganize
@@ -1003,6 +1013,8 @@ todos.write          POST /api/v1/todos/{id}/decisions
 -                    POST /api/v1/todos/{id}/send-result
 -                    POST /api/v1/todos/{id}/split
 -                    POST /api/v1/todos/{id}/start/answer
+-                    POST /api/v1/todos/{id}/watch/check
+-                    POST /api/v1/todos/{id}/watch/stop
 todos.write          POST /api/v1/todos/{id}/workspace-naming/plans
 todos.write          POST /api/v1/todos/{id}/workspace-naming/preview
 -                    POST /api/v1/translate

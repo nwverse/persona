@@ -99,7 +99,8 @@ func TestRoundToolsAgreeWithSupervisionInstructions(t *testing.T) {
 		}
 	}
 	for _, name := range roundToolNames {
-		if !slices.Contains(roundConnectorTools, name) && !slices.Contains(toolNames, name) {
+		// expand_event is registered for a recipient session by sessionMCPToolsVisible.
+		if !slices.Contains(roundConnectorTools, name) && !slices.Contains(toolNames, name) && name != expandEventTool {
 			t.Errorf("roundToolNames lists %s, which is no assistant tool", name)
 		}
 	}

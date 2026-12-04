@@ -34,13 +34,22 @@ const spaceLookupTimeout = 2 * time.Second
 // resolve an unambiguous space, and suppressMain is true when concurrent starts span different spaces so a space
 // conversation never receives the main snapshot (#17557).
 func (s *Service) contextTrack(ctx context.Context, p ContextParams, background bool) (track string, suppressMain bool) {
+	track, suppressMain, _ = s.contextSpace(ctx, p, background)
+	return track, suppressMain
+}
+
+// contextSpace is contextTrack and whether the space was told: the conversation is the main one, a leader or the
+// supervisor, or its space came from a record (noted, listed, the node's directory, an unambiguous start). known is
+// false when nothing says: the conversation then gets the main snapshot as before, minus what only the main space
+// may see (the recently notified list, notified_snapshot.go).
+func (s *Service) contextSpace(ctx context.Context, p ContextParams, background bool) (track string, suppressMain, known bool) {
 	id := p.SessionID
 	if background || (id != "" && (s.isMain(ctx, id) || s.isLeader(ctx, id))) {
-		return "", false
+		return "", false, true
 	}
 	if id != "" {
 		if space, ok := s.notedSpaces(ctx, []string{id})[id]; ok {
-			return space, false
+			return space, false, true
 		}
 	}
 	machine := cmp.Or(p.MachineID, s.settings(ctx).MachineID)
@@ -48,20 +57,20 @@ func (s *Service) contextTrack(ctx context.Context, p ContextParams, background 
 		lctx, cancel := context.WithTimeout(ctx, spaceLookupTimeout)
 		defer cancel()
 		if c, ok := s.session(lctx, machine, id); ok {
-			return runSpace(c), false
+			return runSpace(c), false, true
 		}
 	}
 	if cwd := strings.TrimSpace(p.Cwd); cwd != "" {
-		return runSpace(proto.Session{Cwd: cwd}), false
+		return runSpace(proto.Session{Cwd: cwd}), false, true
 	}
 	if machine != "" {
 		if space, known, ambiguous := s.startingSpace(machine, id); known {
-			return space, false
+			return space, false, true
 		} else if ambiguous {
-			return "", true
+			return "", true, false
 		}
 	}
-	return "", false
+	return "", false, false
 }
 
 // spaceContext is the context of a conversation in track slug (prompts/assistant/space_context.md), at most

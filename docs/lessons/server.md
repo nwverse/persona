@@ -2575,6 +2575,12 @@ install journal lock and persist either the rollback claim or `may_commit` befor
 can resume the winning transition by attempt ID. Record the local recovery instructions in the same atomic write
 as the rollback fence. Inspection can then report the last durable phase without touching the journal.
 
+## Preserve the confirmation record across resolution (#21947)
+
+A controlled Hub restart can come between the database commit and the built-in Manager's ready handshake.
+Keep the matching candidate's pending record while it waits. Claim it by renaming it to the adoption receipt
+before resolving the attempt, so a restart during finalization can still publish the packages and record history.
+
 ## Notification choices must bind to complete, current options (#5113)
 
 - Display text is not answer data: an alert may clip labels that a runtime would silently accept as a custom answer. Carry complete labels separately, submit indexes with a revision, and map them to the current card's labels before forwarding through resolve. Hash an unambiguous encoding such as JSON; NUL-separated labels collide structurally when a label contains NUL.
@@ -3300,6 +3306,12 @@ wrapped network errors, which carry addresses, stream query parameters and certi
   (`docker rm --force`) after the client exits or is killed; then check with `docker container inspect` that it is gone.
 - `backup verify` passing says nothing about tasks, approvals or outboxes: the drill's `--checks verify-only` passes a
   restore whose approval was resolved afterwards, which the read-only acceptance fails.
+
+## Keep a controlled cutover backup with its programs (#21497)
+
+An ordinary update can replace a completed cutover's `.prev` files. Archive the predecessor executables and their
+restore targets alongside the database dumps, and verify recovery after a real same-generation update. A Manager
+snapshot also records an absent package selection so recovery clears a selection written by the newer launcher.
 
 ## A new screenshot is not an old resolved exchange (#9124)
 

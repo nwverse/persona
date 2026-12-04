@@ -8,8 +8,8 @@ import SwiftUI
 // `AssistantEntries`, a port of the web's `assistantEntries` (web/src/lib/assistant-entries.ts, Android's
 // AssistantEntries.kt, #3387) replaying the shared fixture spec/fixtures/entries/cases.json. Each entry opens a tray above
 // the bar, one at a time; the entries are drawn as the old dock's capsules (`DockCapsule`), so the bar is as low. In the
-// main conversation with low-distraction mode on, Held Pushes (#7782, PushInterceptsView.swift) comes after them, and its
-// tray opens in the same place (#8223).
+// main conversation, Notifications (AssistantNotificationsPage.swift) replaces the legacy Held Pushes entry so silent
+// and unhandled notifications are always reachable without duplicate entries (#21610).
 
 /// One of the bar's entries, and the tray it opens. Finished is there only while it lists something, or its tray is open.
 nonisolated enum ActionTray: String, CaseIterable, Identifiable, Sendable {
@@ -582,12 +582,8 @@ struct AssistantActionBar: View {
     /// the owner's at the hour while nothing else changes (`AssistantEntries.reviewOverdueAfter`; the web and Android
     /// tick the same way).
     @State private var minute = 0
-    /// The main conversation's held pushes (#7782), made the first time the bar reads them there, and whether their tray
-    /// is the one open: in the trays' place, so never with `open` (#8223).
-    @State private var held: PushInterceptsModel?
-    @State private var heldOpen = false
     /// Whether the main conversation's Inbox wrap-up tray is open in the shared tray slot (mutually exclusive with
-    /// `open`, `heldOpen`, and `dock`).
+    /// `open` and `dock`).
     @State private var wrapUpOpen = false
     private var store: TasksStore { .shared }
 
@@ -598,6 +594,7 @@ struct AssistantActionBar: View {
         let content = Self.content(conversation, key: key)
         let row = entryRow
         let inMain = conversation == AppModel.shared.assistantMain?.sessionID && AppModel.shared.api != nil
+        let dockIDs = dock != nil ? QuestionDock.cards(own: dockOwn, conversation: conversation).map(\.id) : []
         VStack(alignment: .leading, spacing: Theme.Space.s) {
             if let open {
                 tray(open, content)
@@ -605,29 +602,22 @@ struct AssistantActionBar: View {
             } else if wrapUpOpen, inMain {
                 WrapUpTray(conversation: conversation) { withAnimation(Theme.Motion.state) { wrapUpOpen = false } }
                     .transition(.move(edge: .bottom).combined(with: .opacity))
-            } else if heldOpen, let held {
-                PushInterceptsTray(model: held) { withAnimation(Theme.Motion.state) { heldOpen = false } }
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            // Wider than the bar (Wrap Up, Held Pushes, the computer's pill, or a large text size), the entries scroll
+            // Wider than the bar (Wrap Up, Notifications, the computer's pill, or a large text size), the entries scroll
             // sideways instead of running off its edge, as on the web and Android (#10922); while they fit nothing moves.
             ScrollView(.horizontal, showsIndicators: false) {
                 row {
-                    if let dock {
-                        let ids = QuestionDock.cards(own: dockOwn, conversation: conversation).map(\.id)
-                        if !ids.isEmpty {
-                            QuestionDockEntry(count: ids.count, arrived: QuestionDockLogic.arrived(ids, seen: dock.seen),
-                                              open: dock.showing(ids)) {
-                                Haptics.tap()
-                                withAnimation(Theme.Motion.state) {
-                                    if dock.showing(ids) {
-                                        dock.fold(ids)
-                                    } else {
-                                        open = nil
-                                        wrapUpOpen = false
-                                        heldOpen = false
-                                        dock.show()
-                                    }
+                    if let dock, !dockIDs.isEmpty {
+                        QuestionDockEntry(count: dockIDs.count, arrived: QuestionDockLogic.arrived(dockIDs, seen: dock.seen),
+                                          open: dock.showing(dockIDs)) {
+                            Haptics.tap()
+                            withAnimation(Theme.Motion.state) {
+                                if dock.showing(dockIDs) {
+                                    dock.fold(dockIDs)
+                                } else {
+                                    open = nil
+                                    wrapUpOpen = false
+                                    dock.show()
                                 }
                             }
                         }
@@ -637,20 +627,15 @@ struct AssistantActionBar: View {
                         WrapUpEntry(conversation: conversation, open: wrapUpOpen) {
                             withAnimation(Theme.Motion.state) {
                                 open = nil
-                                heldOpen = false
                                 wrapUpOpen.toggle()
                             }
                         }
                     }
-                    if inMain, let held {
-                        PushInterceptsEntry(model: held, open: heldOpen) {
-                            withAnimation(Theme.Motion.state) {
-                                open = nil
-                                wrapUpOpen = false
-                                heldOpen.toggle()
-                            }
-                        }
+                    #if os(iOS)
+                    if inMain {
+                        AssistantNotificationsActionBarEntry()
                     }
+                    #endif
                     // A Mac the model operates (the screen-share module's pill), as the entries.
                     ForEach(Modules.registry.views(at: .chatFooter).filter { $0.shows(.init(activity: computer)) }) {
                         $0.view(.init(activity: computer)).background(Theme.pageBackground, in: .capsule)
@@ -663,20 +648,14 @@ struct AssistantActionBar: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         // No fade of its own: the chat runs on behind the bar and fades out there (`FooterFog`, #3696).
-        .onChange(of: conversation) { open = nil; wrapUpOpen = false; heldOpen = false; expanded = []; drawn = []; planChoices = [:] }
-        // One tray at a time: Needs You's, In Progress' or Finished's opening closes Wrap Up and Held Pushes.
-        .onChange(of: open) { if open == nil { expanded = []; drawn = []; planChoices = [:] } else { wrapUpOpen = false; heldOpen = false } }
+        .onChange(of: conversation) { open = nil; wrapUpOpen = false; expanded = []; drawn = []; planChoices = [:] }
+        // One tray at a time: Needs You's, In Progress' or Finished's opening closes Wrap Up.
+        .onChange(of: open) { if open == nil { expanded = []; drawn = []; planChoices = [:] } else { wrapUpOpen = false } }
         // The pager steps aside while a tray is open (#12831).
-        .onChange(of: open != nil || wrapUpOpen || heldOpen, initial: true) { _, tray in dock?.trayOpen = tray }
-        // The held pushes are read in the main conversation while its tab is in front, every 30 s, with ln mode off too,
-        // so the entry comes when the mode is turned on; the bar reads none of the model's values itself.
-        .tabActiveTask(id: inMain) {
-            guard inMain, let api = AppModel.shared.api else { return }
-            let model = held ?? PushInterceptsModel(api: api)
-            if held == nil { held = model }
-            await model.run()
-        }
-        .onChange(of: inMain) { _, inMain in if !inMain { held = nil; heldOpen = false; wrapUpOpen = false } }
+        .onChange(of: open != nil || wrapUpOpen, initial: true) { _, tray in dock?.trayOpen = tray }
+        // Keeps QuestionDockState synchronized for scroll-collapse and non-occlusion without making ChatView observe TasksStore (#22140).
+        .onChange(of: dockIDs, initial: true) { _, ids in dock?.syncCards(ids) }
+        .onChange(of: inMain) { _, inMain in if !inMain { wrapUpOpen = false } }
         #if DEBUG
         .onAppear {
             if let value = UserDefaults.standard.string(forKey: "showActionTray"), let tray = ActionTray(rawValue: value) {

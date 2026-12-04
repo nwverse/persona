@@ -20,7 +20,7 @@ func withoutModuleCIWatch(t *testing.T, s *Service, f *fakeHub, c proto.Session)
 	f.sessions["box"] = []proto.Session{c}
 	fallback := turnEnd.Add(10 * time.Minute)
 	e := db.SessionWork{MachineID: "box", SessionID: c.SessionID, TurnAt: turnEnd, WakeAt: &fallback,
-		Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &fallback}}
+		Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: fallback}}
 	startCIWatch(c, &e, turnEnd, "", "")
 	if e.Work.CI == nil {
 		t.Fatal("CI watch was not registered")

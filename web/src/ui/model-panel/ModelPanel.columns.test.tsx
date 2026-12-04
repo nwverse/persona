@@ -24,7 +24,7 @@ vi.hoisted(() => {
 });
 
 const { ModelPanel } = await import("./ModelPanel");
-const { panelStoreKey } = await import("./store");
+const { modelGroupRulesKey, panelStoreKey } = await import("./store");
 const { sessionPanel } = await import("../../lib/session-panel");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -104,6 +104,44 @@ describe("the model panel's columns", () => {
     expect(document.body.querySelector("[data-panel-launcher]")).toBeNull();
     expect(side("claude").getAttribute("aria-description")).toContain("needs a new conversation");
     expect(side("claude").querySelector("[data-panel-axis-reason]")?.textContent).toContain("needs a new conversation");
+  });
+
+  it("says what the model picked costs under its levels, in figures, and an unknown price as unknown", async () => {
+    const priced: PanelProvider = {
+      id: "codex",
+      name: "codex",
+      engine: "codex",
+      models: [
+        { id: "gpt-5.5", name: "GPT 5.5", efforts: ["low", "high"], price: { input: 2, output: 10, cache_read: 0.2 } },
+        { id: "mystery", name: "Mystery", efforts: [] },
+      ],
+    };
+    act(() =>
+      root.render(<ModelPanel anchor={anchor} onClose={vi.fn()} providers={[priced]} state={{ current: { provider: "codex", model: "gpt-5.5" }, recommended: ["codex"] }} scope="agent" onPick={vi.fn(async () => true)} />),
+    );
+    await flush();
+    const column = document.body.querySelector("[data-panel-levels]")!;
+    expect(rows()[0].querySelector("[data-row-price] [aria-hidden]")?.textContent).toBe("$2 / $10");
+    expect(rows()[1].querySelector("[data-row-price]")).toBeNull();
+    const details = column.querySelector("[data-model-price]")!;
+    expect([...details.querySelectorAll("dt")].map((d) => d.textContent)).toEqual(["输入", "输出", "缓存读取"]);
+    expect([...details.querySelectorAll("dd")].map((d) => d.textContent)).toEqual(["$2", "$10", "$0.2"]);
+    // the price is no thinking level: it follows the levels' group rather than sit in it
+    const group = column.querySelector('[role="group"]')!;
+    expect(group.getAttribute("aria-label")).toBe(t("ui-modelpanel.effort"));
+    expect(group.querySelectorAll("[data-panel-level]")).toHaveLength(2);
+    expect(details.closest('[role="group"]')).toBeNull();
+    expect(group.nextElementSibling).toBe(details);
+    act(() => rows()[1].click());
+    await flush();
+    expect(column.querySelector("[data-model-price]")).toBeNull();
+    expect(column.querySelector("[data-price-unknown]")?.textContent).toBe("价格未知");
+  });
+
+  it("draws no price in a Persona chat's columns", async () => {
+    await open();
+    act(() => side("codex").click());
+    expect(document.body.querySelector("[data-panel-levels] [data-model-price], [data-panel-levels] [data-price-unknown]")).toBeNull();
   });
 
   it("shows the running model's levels and picks another level's own model", async () => {
@@ -320,6 +358,70 @@ describe("the model panel's columns", () => {
     expect(groups.find((g) => g.dataset.panelFamily === "other")?.querySelector("[data-panel-fold]")).toBeNull();
   });
 
+  it("groups the middle column by the user's own rules first, and follows a change made in another tab", async () => {
+    const agyMixed: PanelProvider = {
+      id: "agy",
+      name: "agy",
+      engine: "agy",
+      models: [
+        ...["high", "xhigh", "medium", "low"].map((e) => level("gemini-4-neon", "Gemini 4 Neon", e)),
+        { id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)", efforts: [] },
+        { id: "gemini-pro-orchestrator-argon", name: "Orchestrator (Argon)", efforts: [] },
+        ...["low", "medium", "high"].map((e) => level("claude-opus-5-5", "Claude Opus 5.5", e)),
+        { id: "custom-alpha", name: "Custom Alpha", efforts: [] },
+      ],
+    };
+    localStorage.setItem(modelGroupRulesKey(), JSON.stringify([
+      { match: "gemini-pro-orchestrator*", group: "Orchestrators" },
+      { match: "custom alpha", group: "Mine" },
+    ]));
+    act(() =>
+      root.render(
+        <ModelPanel
+          anchor={anchor}
+          onClose={vi.fn()}
+          providers={[agyMixed, claude, codex]}
+          state={{ current: { provider: "agy", model: "gemini-pro-orchestrator-neon" }, recommended: ["agy"] }}
+          scope="assistant"
+          onPick={vi.fn(async () => true)}
+        />,
+      ),
+    );
+    await flush();
+    const families = () => [...document.body.querySelectorAll<HTMLElement>("[data-panel-family]")].map((g) => [g.dataset.panelFamily, g.getAttribute("aria-label")]);
+    const familyRows = (key: string) =>
+      [...document.body.querySelectorAll<HTMLElement>(`[data-panel-family="${key}"] [data-panel-row]`)].map((r) => r.querySelector(".truncate")?.textContent);
+    expect(families()).toEqual([
+      ["gemini", "Gemini"],
+      ["group:orchestrators", "Orchestrators"],
+      ["claude", "Claude"],
+      ["group:mine", "Mine"],
+    ]);
+    expect(familyRows("group:orchestrators")).toEqual(["Orchestrator (Neon)", "Orchestrator (Argon)"]);
+    expect(familyRows("group:mine")).toEqual(["Custom Alpha"]);
+
+    // another tab of this hub keeps other rules: the open panel follows at once
+    localStorage.setItem(modelGroupRulesKey(), JSON.stringify([{ match: "gemini-4-neon", group: "Neon" }]));
+    act(() => void window.dispatchEvent(new StorageEvent("storage", { key: modelGroupRulesKey() })));
+    expect(families()).toEqual([
+      ["group:neon", "Neon"],
+      ["gemini", "Gemini"],
+      ["claude", "Claude"],
+      ["other", "其他"],
+    ]);
+    expect(familyRows("group:neon")).toEqual(["Gemini 4 Neon"]);
+    expect(familyRows("gemini")).toEqual(["Orchestrator (Neon)", "Orchestrator (Argon)"]);
+
+    // and none at all: the panel groups as it always did
+    localStorage.removeItem(modelGroupRulesKey());
+    act(() => void window.dispatchEvent(new StorageEvent("storage", { key: modelGroupRulesKey() })));
+    expect(families()).toEqual([
+      ["gemini", "Gemini"],
+      ["claude", "Claude"],
+      ["other", "其他"],
+    ]);
+  });
+
   it("an Agent's Claude Code default entry keeps the model it runs as its second line, with no ID line; the effort column names that model", async () => {
     const list: LauncherModels = { agent: "claude", models: [
       { id: "default", name: "Default (recommended)", default: true, resolved: "claude-opus-5-5", efforts: ["low", "medium", "high"] },
@@ -444,6 +546,25 @@ describe("the columns after a switch (live defects)", () => {
     await flush();
     const auto = document.body.querySelector("[data-panel-auto-route]")!;
     expect(auto.textContent).toContain("Codex · 原生登录 · GPT 5.5 · Medium");
+  });
+
+  it("previews the recommended route and submits its exact model and effort from the retained alias row", async () => {
+    const model = "claude-opus-5-5";
+    const native = { ...claude, unavailable: undefined, isDefault: true, models: [{ id: "opus", resolved: model, name: "Opus 5.5", efforts: ["low", "high"] }] };
+    const managed = { id: "relay", name: "Relay Claude", engine: "claude", models: [{ id: model, name: "Opus 5.5", efforts: ["low", "high"] }] };
+    const spec = { runtime: "claude", channel: "relay", model, effort: "high" };
+    const onPick = vi.fn(async () => true);
+    act(() => root.render(
+      <ModelPanel anchor={anchor} onClose={() => {}} providers={[native, managed]} state={{ current: null, recommended: [] }}
+        scope="assistant" onPick={onPick} initialView="models" routeChannelLabel={() => "Team Gateway"}
+        recommended={[{ model, effort: "high", spec, verdict: { spec, level: "allowed", recommended: true } }]} />,
+    ));
+    await flush();
+    expect(document.body.querySelector("[data-panel-auto-route]")?.textContent).toContain("Claude Code · Team Gateway · Opus 5.5 · High");
+    expect(rows()[0].dataset.panelRow).toBe("model:claude\nopus");
+    act(() => rows()[0].click());
+    await flush();
+    expect(onPick).toHaveBeenCalledWith({ provider: "claude", ...spec });
   });
 
   it("renders compatibility bridge badges for bridged_stable and bridged_experimental models and localizes CLI copy", async () => {

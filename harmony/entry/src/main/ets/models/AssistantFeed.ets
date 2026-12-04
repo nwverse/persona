@@ -5,6 +5,27 @@ import { Wire, ResourceRow } from './Wire';
 import type { ClientModel } from './ClientModel';
 import type { HubRepository } from './HubRepository';
 
+export interface FeedAcceptVerificationItem {
+  readonly todo_id: string;
+  readonly asked_at?: string;
+}
+
+export interface FeedAcceptVerificationResult {
+  readonly todo_id: string;
+  readonly result: string;
+  readonly code?: string;
+  readonly error?: string;
+}
+
+export interface FeedAcceptVerificationsReply {
+  readonly results: FeedAcceptVerificationResult[];
+  readonly accepted: number;
+  readonly handled: number;
+  readonly skipped: number;
+  readonly failed: number;
+  readonly detailCode?: string;
+}
+
 function segment(value: string): string { return encodeURIComponent(value); }
 
 export function conversationFeedPath(conversation: string, manager: string, cursor: string = '', since: string = ''): string {
@@ -112,6 +133,8 @@ export class AssistantFeedModel {
   @Trace rememberPlans: string[] = [];
   @Trace busyKeys: string[] = [];
   @Trace uncertainKeys: string[] = [];
+  @Trace acceptingVerifications: boolean = false;
+  @Trace acceptAllError: string = '';
   @Trace pendingMessageIds: string[] = [];
   @Trace messageDrafts: Record<string, Object> = {};
   private generation: number = 0;
@@ -163,6 +186,7 @@ export class AssistantFeedModel {
     this.views = {}; this.viewActions = {}; this.viewBlocks = []; this.nextCursor = ''; this.hasLoaded = false; this.feedUnavailable = false;
     this.editing = false; this.editingPlanId = ''; this.editingPlanVersion = ''; this.editTasks = []; this.rememberPlans = [];
     this.busyKeys = []; this.uncertainKeys = []; this.pendingMessageIds = []; this.messageDrafts = {};
+    this.acceptingVerifications = false; this.acceptAllError = '';
   }
 
   /** Captures one conversation's generation, scope, selected identity and repository before starting any reads. */
@@ -367,6 +391,67 @@ export class AssistantFeedModel {
     visible: () => boolean): Promise<boolean> {
     const route=this.briefRoute(item,section,row,visible);
     return route ? this.briefRows.perform(route,section,row,action) : false;
+  }
+
+  async acceptVerifications(items: readonly FeedAcceptVerificationItem[]): Promise<FeedAcceptVerificationsReply | undefined> {
+    const run = this.generation;
+    if (!this.current(run) || !this.repository || this.acceptingVerifications || !items.length) return undefined;
+    const conversation = this.conversationId;
+    if (!conversation) return undefined;
+    this.acceptingVerifications = true;
+    this.acceptAllError = '';
+    try {
+      const path = this.ownerPath('/api/v1/todos/accept-verifications');
+      const wireItems: Record<string, Object>[] = [];
+      for (const item of items.slice(0, 50)) {
+        const entry = Wire.payload(['todo_id'], [item.todo_id]);
+        if (item.asked_at) entry['asked_at'] = item.asked_at;
+        wireItems.push(entry);
+      }
+      const body = Wire.payload(['conversation', 'items'], [conversation, wireItems]);
+      const headers: Record<string, string> = {};
+      if (this.owner) headers['X-Persona-Manager'] = this.owner;
+      const raw = await this.repository.call(
+        path, 'POST', body, '', () => this.current(run), false, undefined, false, undefined, headers
+      );
+      if (!this.current(run)) return undefined;
+      const parsedResults: FeedAcceptVerificationResult[] = [];
+      let detailCode = '';
+      for (const rec of Wire.rows(raw, 'results')) {
+        const todoId = Wire.text(rec, 'todo_id');
+        if (!todoId) continue;
+        const resultKind = Wire.text(rec, 'result', 'failed');
+        const resultCode = Wire.text(rec, 'code');
+        if (!detailCode && (resultKind === 'skipped' || resultKind === 'failed') && resultCode) {
+          detailCode = resultCode;
+        }
+        parsedResults.push({
+          todo_id: todoId,
+          result: resultKind,
+          code: resultCode || undefined,
+          error: Wire.text(rec, 'error') || undefined
+        });
+      }
+      const reply: FeedAcceptVerificationsReply = {
+        results: parsedResults,
+        accepted: Wire.number(raw, 'accepted', 0),
+        handled: Wire.number(raw, 'handled', 0),
+        skipped: Wire.number(raw, 'skipped', 0),
+        failed: Wire.number(raw, 'failed', 0),
+        detailCode: detailCode || undefined
+      };
+      await this.refreshTodos(run);
+      return reply;
+    } catch (error) {
+      if (this.current(run)) {
+        const data = error as Object as Record<string, Object>;
+        const code = typeof data['code'] === 'string' ? data['code'] as string : '';
+        this.acceptAllError = code || this.errorKey(error as Error);
+      }
+      throw error as Error;
+    } finally {
+      if (this.generation === run) this.acceptingVerifications = false;
+    }
   }
 
   private ownerPath(path: string): string { return this.owner ? path + '?manager=' + segment(this.owner) : path; }
