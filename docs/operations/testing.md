@@ -399,7 +399,9 @@ func TestRepliesAcrossLongAudio(t *testing.T) {
 	testkit.Slow(t, "plays 20 s of audio in real time") // server/internal/testkit
 ```
 
-The test skips unless `PERSONA_SLOW_TESTS=1`, and the skip message carries the reason.
+The test skips unless `PERSONA_SLOW_TESTS=1`, and the skip message carries the reason. A module's tests may not import
+`testkit` (archguard's `TestModulesUseOnlyTheSPI`): they read the same switch through the module's own `slow(t, reason)`
+(`server/internal/modules/voice/main_test.go`).
 
 - **Who runs them**: the hub's whole suite (`scripts/test/test-server.sh`, which deploys run) by default: its remote
   command sets `PERSONA_SLOW_TESTS=${PERSONA_SLOW_TESTS:-1}`, written into the command because a local variable does not
