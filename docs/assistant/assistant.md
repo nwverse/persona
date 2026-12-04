@@ -3436,7 +3436,9 @@ A switch that has not activated its target (`preparing`, `prepared`, or a prepar
 after the operation started (`logicalSwitchPrepareLimit`, counted from its creation, so retries and restarts do not
 extend it) the sweep rejects it through the ordinary `rejected` outcome, and writes one notice into the main
 conversation (and into the switched conversation when that is another one) saying the switch was rolled back and the
-conversation takes messages again (`logicalSwitchExpiredNotice`). Thirty minutes, the earlier limit, let a stuck switch
+conversation takes messages again (`logicalSwitchExpiredNotice`). Non-timeout deterministic rejections — preparation
+refused/unavailable (`ResolveConversationPreparation` with `"rejected"`) and terminal first-turn delivery rejections —
+write one equivalent idempotent notice per operation (`logicalSwitchRejectedNotice`) so failed switches never stay silent. Thirty minutes, the earlier limit, let a stuck switch
 keep a conversation unreachable with nobody told. The source stays active at the same epoch, a
 prepared target is abandoned and closed, the source's node is told it is not retired, and a batch item waiting on it
 becomes `refused` with a reason naming the phase and the last error. The cancel shares the conversation's row lock and
@@ -3444,7 +3446,10 @@ epoch fence with activation, so an activation that wins is left alone. Activated
 ambiguous input delivery are never timed out.
 
 The batch response distinguishes queued, switching, switched and refused items; one refusal does not cancel independent
-items. A forward request with `fresh_segment: true` explicitly selects the handoff path even when every execution
+items. Each report also carries read-only `settled` (`true` once no item is `ready`, `queued` or `switching`) and an
+optional `note`, and each non-preview item exposes read-only `phase` projected from the underlying switch operation
+(`preparing`, `prepared`, `active`, `accepted`, `rejected`, `in_doubt`, or `accepted`/`rejected` for synchronously
+settled items). A forward request with `fresh_segment: true` explicitly selects the handoff path even when every execution
 dimension is unchanged, including on `agy`. It prepares an empty new segment under the same public conversation. A fresh
 item requires strict idleness: active or starting work, a blocked turn, background work, queued input, running
 compaction or a pending interaction returns `refused` with `code: "busy"` instead of entering the ordinary busy queue.
