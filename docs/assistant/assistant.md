@@ -484,6 +484,11 @@ The assistant and the L2 read-only connector are available; Inbox, knowledge bas
   Send / reply through the app bot (`--as bot`): user identity requires app permission `im:message.send_as_user`, absent in the default app (measured 2026-11-04); other reads / writes use user identity.
   In CLI-only setups, a leftover gateway skill (copied by old personad) doesn't count: no gateway is available, so CLAUDE.md must not mention its commands
   (encountered deploying to the hub machine 2026-11-03: instructions recommended gateway commands then said no gateway existed).
+- **Claude shell preparation** (#22473): restore the managed CLI directory after interactive shell startup. The managed
+  SessionStart hook appends only that directory to `CLAUDE_ENV_FILE`, which Claude sources after its Bash snapshot;
+  repeated sourcing preserves existing exports and does not duplicate the first PATH entry. If the managed session
+  cannot persist this environment, SessionStart stops it. Restart existing conversations after updating. Deliberately
+  replacing PATH or calling an absolute binary still bypasses this convenience shim; it is not credential isolation.
 - **Gate** (`node/larkcligate.go`, integrated with the `ol` gate in the same `larkCheck`, also used by Codex): lark-cli knows write commands; each `--help` prints
   `Risk: read / write / high-risk-write`. node asks once on first seeing a command (cached per command, about 50 ms):
   - `read` allowed directly; outside assistant bypass, `write`, `high-risk-write`, and unknown risk show a phone "Lark" card explaining actor (`--as bot`: "as the bot", otherwise "as you"), action (send, reply, react, recall…), and full command;

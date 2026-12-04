@@ -339,3 +339,8 @@ Test with an actual interpreter subprocess resolving the generated wrapper: dire
 prove that a send is stopped before the real CLI starts. Also keep explicit absolute-path and replaced-PATH controls:
 a user-identity PATH shim is bypassable and cannot justify a claim of credential isolation. File/stdin snapshots,
 API-level mediation and a credential-holding broker are separate work, not properties of an argv approval.
+
+A prepared process environment does not prove that Claude Bash resolves the shim. Interactive startup files can
+replace PATH, and Claude restores a separate shell snapshot before each command. Restore PATH after startup and
+persist the prefix through SessionStart `CLAUDE_ENV_FILE`; test both with real bash/zsh subprocesses and a competing
+raw CLI. Never persist the approval capability or dump shell snapshots while diagnosing this.

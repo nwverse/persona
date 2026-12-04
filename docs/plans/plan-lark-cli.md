@@ -228,8 +228,8 @@ permissions for running the surrounding script are separate. Old/unprepared proc
 ### MVP limits
 
 This is a convenience gate, not a security sandbox. The Agent still runs under the user's OS identity and the real
-CLI still reads its own credentials. An absolute binary path, replaced PATH (including Claude's login-shell
-snapshot), copied binary, altered shim or approval environment, stolen same-user session capability, direct HTTP,
+CLI still reads its own credentials. An absolute binary path, deliberately replaced PATH, copied binary, altered shim or approval environment,
+stolen same-user session capability, direct HTTP,
 or a remote shell may bypass it. A prepared session defers CLI-only static checks, including opaque scripts, so
 this deliberately trades that static check for execution-time checks only on invocations that resolve the shim.
 Non-CLI authenticated command gates keep their current static and proxy enforcement. Missing/revoked node leases
