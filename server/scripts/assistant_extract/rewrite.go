@@ -84,6 +84,9 @@ func (pl *plan) rewrite() error {
 			return err
 		}
 	}
+	if err := pl.moveOther(useGit); err != nil {
+		return err
+	}
 	comp, wire := pl.hostFiles()
 	for file, body := range map[string]string{
 		filepath.Join(pl.o.to, "host.go"):              comp,
@@ -101,6 +104,40 @@ func (pl *plan) rewrite() error {
 		}
 	}
 	pl.todo[fmt.Sprintf("%s: construct the component in New: s.%s = %s.New(%sHost{s})", pl.o.dir, pl.o.field, pl.toName, pl.toName)] = true
+	return nil
+}
+
+// moveOther moves the set's files that this platform leaves out (kb_lock_windows.go on Linux): they were never
+// type-checked, so only their package clause is rewritten and each is a TODO to finish where it builds.
+func (pl *plan) moveOther(useGit bool) error {
+	for _, n := range pl.p.other {
+		if !pl.inSetFile(n) {
+			continue
+		}
+		src, dst := filepath.Join(pl.o.dir, n), filepath.Join(pl.o.to, n)
+		b, err := os.ReadFile(src)
+		if err != nil {
+			return err
+		}
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, n, b, parser.PackageClauseOnly)
+		if err != nil {
+			return err
+		}
+		at, end := fset.Position(f.Name.Pos()).Offset, fset.Position(f.Name.End()).Offset
+		b = append(append(append([]byte(nil), b[:at]...), pl.toName...), b[end:]...)
+		if useGit {
+			if out, err := exec.Command("git", "mv", src, dst).CombinedOutput(); err != nil {
+				return fmt.Errorf("git mv %s %s: %v: %s", src, dst, err, out)
+			}
+		} else if err := os.Rename(src, dst); err != nil {
+			return err
+		}
+		if err := os.WriteFile(dst, b, 0o644); err != nil {
+			return err
+		}
+		pl.todo[n+": left out on this platform: moved with its package clause rewritten only; build it where it builds"] = true
+	}
 	return nil
 }
 

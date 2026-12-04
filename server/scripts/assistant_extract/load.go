@@ -22,6 +22,7 @@ type pkg struct {
 	dir, path string
 	fset      *token.FileSet
 	names     []string
+	other     []string // files this platform and these tags leave out (IgnoredGoFiles): never type-checked
 	files     map[string]*ast.File
 	src       map[string][]byte
 	types     *types.Package
@@ -31,6 +32,7 @@ type pkg struct {
 type listed struct {
 	Dir, ImportPath, Name, Export string
 	GoFiles, TestGoFiles          []string
+	IgnoredGoFiles                []string
 	Imports, TestImports          []string
 }
 
@@ -96,6 +98,12 @@ func load(dir, tags string, tests bool) (*pkg, error) {
 		}
 	}
 	p := &pkg{dir: l.Dir, path: l.ImportPath, fset: token.NewFileSet(), names: names, files: map[string]*ast.File{}, src: map[string][]byte{}}
+	for _, n := range l.IgnoredGoFiles {
+		if tests || !strings.HasSuffix(n, "_test.go") {
+			p.other = append(p.other, n)
+		}
+	}
+	sort.Strings(p.other)
 	var files []*ast.File
 	for _, n := range names {
 		b, err := os.ReadFile(filepath.Join(l.Dir, n))

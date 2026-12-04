@@ -65,6 +65,7 @@ func TestReportNamesWhatTheSetNeedsAndGives(t *testing.T) {
 		"- Service method kbAdd (kb.go) -> s.knowledge.Add: 1 uses in other.go",
 		"- func kbDays (kb_days.go) -> knowledge.Days: 1 uses in other.go",
 		"- Service method kbSummary (kb.go) -> s.knowledge.Summary: 1 uses in service.go",
+		"left out on this platform (moved, package clause only): kb_other.go",
 		"## TODO (0)",
 	} {
 		if !strings.Contains(report, want) {
@@ -89,7 +90,7 @@ func TestRewriteMovesTheSetAndTheResultBuilds(t *testing.T) {
 		}
 		return string(b)
 	}
-	for _, gone := range []string{"svc/kb.go", "svc/kb_days.go", "svc/kb_feed.go"} {
+	for _, gone := range []string{"svc/kb.go", "svc/kb_days.go", "svc/kb_feed.go", "svc/kb_other.go"} {
 		if _, err := os.Stat(filepath.Join(dir, gone)); err == nil {
 			t.Errorf("%s is still there", gone)
 		}
@@ -106,10 +107,12 @@ func TestRewriteMovesTheSetAndTheResultBuilds(t *testing.T) {
 		// A *Service held in a set type: the field is a *Component, and what is reached through it goes through Host.
 		"svc/knowledge/kb_feed.go": {"type kbFeed struct{ s *Component }", `f.s.host.Logf("kb: feed of %d", len(f.s.kb.notes))`,
 			"return f.s.Summary() + f.s.host.RecordingDays(1)[0]", "func (c *Component) kbFeedNext() string { return kbFeed{s: c}.next() }"},
-		"svc/knowledge/host.go": {"\tplatform.Base\n", "RecordingDays(n int) []string", "kb   kbState", "kbMu sync.Mutex"},
-		"svc/knowledge_wire.go": {"var _ knowledge.Host = knowledgeHost{}", "func (h knowledgeHost) RecordingDays(n int) []string { return h.recordingDays(n) }"},
-		"svc/other.go":          {"s.knowledge.Add(note)", "knowledge.Days([]string{oneLine(\"a\\nb\")})"},
-		"svc/service.go":        {"knowledge *knowledge.Component // the knowledge component (kb, kbMu)", "s.knowledge.Summary()"},
+		// Left out on this platform: moved, with only its package clause rewritten.
+		"svc/knowledge/kb_other.go": {"//go:build toyother\n\npackage knowledge\n", "func kbOther() string"},
+		"svc/knowledge/host.go":     {"\tplatform.Base\n", "RecordingDays(n int) []string", "kb   kbState", "kbMu sync.Mutex"},
+		"svc/knowledge_wire.go":     {"var _ knowledge.Host = knowledgeHost{}", "func (h knowledgeHost) RecordingDays(n int) []string { return h.recordingDays(n) }"},
+		"svc/other.go":              {"s.knowledge.Add(note)", "knowledge.Days([]string{oneLine(\"a\\nb\")})"},
+		"svc/service.go":            {"knowledge *knowledge.Component // the knowledge component (kb, kbMu)", "s.knowledge.Summary()"},
 	} {
 		got := read(file)
 		for _, want := range wants {

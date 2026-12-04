@@ -19,10 +19,23 @@ func (im imports) block() string {
 	for _, p := range im {
 		paths = append(paths, p)
 	}
-	sort.Strings(paths)
+	isStdPath := func(p string) bool { return !strings.Contains(strings.Split(p, "/")[0], ".") }
+	sort.Slice(paths, func(i, j int) bool {
+		if a, b := isStdPath(paths[i]), isStdPath(paths[j]); a != b {
+			return a
+		}
+		return paths[i] < paths[j]
+	})
 	var b strings.Builder
 	b.WriteString("import (\n")
+	std := true // the standard library first, then a blank line and the rest, as goimports groups them
 	for _, p := range paths {
+		if !isStdPath(p) && std {
+			std = false
+			if b.Len() > len("import (\n") {
+				b.WriteString("\n")
+			}
+		}
 		fmt.Fprintf(&b, "\t%q\n", p)
 	}
 	b.WriteString(")\n")
@@ -188,6 +201,15 @@ func (pl *plan) report(w io.Writer) {
 	fmt.Fprintf(w, "set: %d source files (%d lines), %d test files (%d lines); rest: %d files\n",
 		pl.setCount[0], pl.setLines[0], pl.setCount[1], pl.setLines[1], len(pl.rest))
 	fmt.Fprintf(w, "state (Service fields that become the component's): %s\n", strings.Join(sortedKeys(pl.state), ", "))
+	var other []string
+	for _, n := range p.other {
+		if pl.inSetFile(n) {
+			other = append(other, n)
+		}
+	}
+	if len(other) > 0 {
+		fmt.Fprintf(w, "left out on this platform (moved, package clause only): %s\n", strings.Join(other, ", "))
+	}
 
 	im, roots := imports{}, map[string]bool{}
 	fmt.Fprintf(w, "\n## Service members the set uses from outside it (%d methods, %d fields)\n\n", len(pl.hostMethods), len(pl.hostFields))
