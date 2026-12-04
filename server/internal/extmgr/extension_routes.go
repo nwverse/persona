@@ -424,12 +424,8 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			return
 		}
 		reg := ps().reg
-		var revision string
-		if in.ExpectedRevision == nil {
-			// Older clients omit the draft revision during the rollout. Use the current revision to guard
-			// against changes while this request is checked and saved.
-			_, revision = reg.ConfigSnapshot(p)
-		} else if err := json.Unmarshal(in.ExpectedRevision, &revision); err != nil {
+		revision, err := extensionConfigExpectedRevision(reg, p, in.ExpectedRevision)
+		if err != nil {
 			writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", err)
 			return
 		}
