@@ -11,7 +11,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -824,73 +823,7 @@ func physicalSessionUnlisted(physical Devices, machine, session string) bool {
 const physicalSessionProbeBudget = 8 * time.Second
 
 func (s *Service) physicalSessionMissing(ctx context.Context, machine, session string) bool {
-	physical := s.physicalDevices()
-	if physical != nil && !physicalSessionUnlisted(physical, machine, session) {
-		return false
-	}
-	// Never decide absence from the display cache alone: Shown.Listed can hold a
-	// retained pre-reconnect snapshot or lag behind a slow list push after segment
-	// prepare. Probe the live node authoritatively. The eight-second cap leaves
-	// room inside ownerResultDelivery's ten-second budget; a parent's earlier
-	// deadline or cancellation always wins.
-	probeCtx, cancel := context.WithTimeout(ctx, physicalSessionProbeBudget)
-	defer cancel()
-	if probeCtx.Err() != nil {
-		return false
-	}
-	if physical != nil {
-		if nodes, ok := physical.(nodeAnnouncer); ok && nodes.NodeAnnounced(machine, nodeproto.SessionExists) {
-			params, _ := json.Marshal(map[string]string{"session_id": session})
-			raw, err := physical.CallNode(probeCtx, machine, devicewire.MethodSessionsExists, params)
-			if err == nil {
-				var answer struct {
-					Exists *bool `json:"exists"`
-				}
-				if probeCtx.Err() != nil || json.Unmarshal(raw, &answer) != nil || answer.Exists == nil {
-					return false
-				}
-				return !*answer.Exists
-			}
-			if !isUnknownNodeMethod(err, devicewire.MethodSessionsExists) {
-				return false
-			}
-		}
-	}
-	if probeCtx.Err() != nil {
-		return false
-	}
-	// A node without session_exists_v1, including one that answers unknown
-	// method despite its announcement, keeps the original full-list fallback.
-	var raw json.RawMessage
-	var err error
-	if physical != nil {
-		raw, err = physical.CallNode(probeCtx, machine, DeviceSessionsList, json.RawMessage(`{}`))
-	} else {
-		err = s.call(context.WithValue(probeCtx, logicalSourceKey{}, true), machine, DeviceSessionsList, map[string]any{}, &raw)
-	}
-	if err != nil || probeCtx.Err() != nil {
-		return false
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
-		return false
-	}
-	rawSessions, ok := fields["sessions"]
-	if !ok {
-		return false
-	}
-	var sessions []proto.Session
-	if len(rawSessions) > 0 && string(rawSessions) != "null" {
-		if err := json.Unmarshal(rawSessions, &sessions); err != nil {
-			return false
-		}
-	}
-	for _, row := range sessions {
-		if sessionNamesID(row, session) {
-			return false
-		}
-	}
-	return true
+	return s.probeUnlistedSession(ctx, machine, session, false) == sessionPresenceMissing
 }
 
 func (s *Service) physicalSegmentMissing(ctx context.Context, seg conversationlog.Segment) bool {

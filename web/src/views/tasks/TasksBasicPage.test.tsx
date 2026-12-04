@@ -1589,14 +1589,17 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(notesSection).not.toBeNull();
     expect(Boolean(linksSection.compareDocumentPosition(notesSection) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
 
-    const linkAnchors = [...linksSection.querySelectorAll<HTMLAnchorElement>("a")];
+    const repoHeaderAnchors = [...linksSection.querySelectorAll<HTMLAnchorElement>("a[data-repo-header-link]")];
+    expect(repoHeaderAnchors.map((a) => a.getAttribute("href"))).toEqual(["https://github.com/nwverse/persona"]);
+    const linkAnchors = [...linksSection.querySelectorAll<HTMLAnchorElement>("a[data-task-link-anchor]")];
     expect(linkAnchors.map((a) => a.getAttribute("href"))).toEqual([
       "https://github.com/nwverse/persona/pull/22101",
       "https://github.com/nwverse/persona/pull/22102",
       "https://github.com/nwverse/persona/issues/19908",
     ]);
-    expect(linksSection.textContent).toContain(t("tasks-core.link_kind_pr"));
-    expect(linksSection.textContent).toContain(t("tasks-core.link_kind_issue"));
+    expect(linksSection.textContent).toContain("#22101");
+    expect(linksSection.textContent).toContain("#22102");
+    expect(linksSection.textContent).toContain("#19908");
 
     // 4. Notes render real Markdown elements (heading, strong, inline code, list) inside a non-button reading container.
     const notesDisplay = notesSection.querySelector<HTMLElement>('[data-testid="task-notes-display"]')!;
@@ -1963,5 +1966,343 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     const otherToggle = host.querySelector<HTMLButtonElement>('[data-testid="task-decisions-toggle"]')!;
     expect(otherToggle.getAttribute("aria-expanded")).toBe("false");
     expect(host.querySelectorAll('[data-testid="task-decisions-section"] .tasks-core-decision-item')).toHaveLength(3);
+  });
+
+  it("enforces five-tier attention order, renders TodoStageBar without duplicate PR link, promotes active gates, groups GitHub/GitLab repos with quick-paste, classifies Feishu/web sources, deduplicates brief goal, and folds past agents (P4-19c)", async () => {
+    const postedLinks: Record<string, unknown>[] = [];
+    let currentLinks: Array<{
+      id: string;
+      kind: string;
+      external_ref: string;
+      role: string;
+      delivery_state?: string;
+      label?: string;
+      url?: string;
+      created_at: string;
+      updated_at: string;
+    }> = [
+      {
+        id: "lk_gh_pr",
+        kind: "github_pr",
+        external_ref: "nwverse/persona#22512",
+        role: "delivery",
+        delivery_state: "open",
+        label: "Five-tier task detail redesign",
+        url: "https://github.com/nwverse/persona/pull/22512",
+        created_at: "2026-12-01T08:20:00Z",
+        updated_at: "2026-12-01T08:20:00Z",
+      },
+      {
+        id: "lk_gh_issue",
+        kind: "github_issue",
+        external_ref: "nwverse/persona#19908",
+        role: "reference",
+        label: "Tasks architecture evolution",
+        url: "https://github.com/nwverse/persona/issues/19908",
+        created_at: "2026-12-01T08:21:00Z",
+        updated_at: "2026-12-01T08:21:00Z",
+      },
+      {
+        id: "lk_gl_mr",
+        kind: "gitlab_mr",
+        external_ref: "platform/core!42",
+        role: "delivery",
+        delivery_state: "merged",
+        label: "Add pipeline hook",
+        url: "https://gitlab.com/platform/core/-/merge_requests/42",
+        created_at: "2026-12-01T08:22:00Z",
+        updated_at: "2026-12-01T08:22:00Z",
+      },
+      {
+        id: "lk_feishu_doc",
+        kind: "lark_doc",
+        external_ref: "docs.feishu.cn/docx/abc123",
+        role: "reference",
+        label: "Q4 Product Spec",
+        url: "https://docs.feishu.cn/docx/abc123",
+        created_at: "2026-12-01T08:23:00Z",
+        updated_at: "2026-12-01T08:23:00Z",
+      },
+      {
+        id: "lk_feishu_chat",
+        kind: "lark_chat",
+        external_ref: "oc_release_group",
+        role: "context",
+        label: "Release Sync Thread",
+        url: "https://applink.feishu.cn/im/chat/oc_release_group",
+        created_at: "2026-12-01T08:24:00Z",
+        updated_at: "2026-12-01T08:24:00Z",
+      },
+      {
+        id: "lk_web",
+        kind: "url",
+        external_ref: "design.example.com/tokens",
+        role: "reference",
+        label: "Token Reference",
+        url: "https://design.example.com/tokens",
+        created_at: "2026-12-01T08:25:00Z",
+        updated_at: "2026-12-01T08:25:00Z",
+      },
+    ];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url.endsWith("/timeline")) {
+          return json({
+            id: "todo_p419c",
+            manager: "team-mgr",
+            events: [
+              { kind: "created", at: "2026-12-01T08:00:00Z" },
+              { kind: "started", at: "2026-12-01T08:10:00Z" },
+            ],
+          });
+        }
+        if (method === "POST" && url === "/api/v1/tasks/todo_p419c/links") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          postedLinks.push(body);
+          const created = {
+            id: `lk_added_${postedLinks.length}`,
+            kind: String(body.kind ?? "url"),
+            external_ref: String(body.external_ref ?? ""),
+            role: String(body.role ?? "reference"),
+            label: body.label ? String(body.label) : undefined,
+            url: body.url ? String(body.url) : undefined,
+            created_at: "2026-12-01T11:00:00Z",
+            updated_at: "2026-12-01T11:00:00Z",
+          };
+          currentLinks = [...currentLinks, created];
+          return json({ link: created });
+        }
+        if (url.endsWith("/tasks/todo_p419c_empty")) {
+          return json({
+            task: {
+              id: "todo_p419c_empty",
+              manager: "team-mgr",
+              title: "Brand new task",
+              notes: "Fresh notes float to top.",
+              phase: "idle",
+              stage: "plan",
+              stage_kind: "general",
+              created_at: "2026-12-01T08:00:00Z",
+              updated_at: "2026-12-01T08:00:00Z",
+              done_at: null,
+              quiet: false,
+              agents: [],
+            },
+            criteria: [],
+            rounds: [],
+            decisions: [],
+            gates: [],
+            links: [],
+          });
+        }
+        if (url.endsWith("/tasks/todo_p419c_done")) {
+          return json({
+            ...makeRichDetail({
+              id: "todo_p419c_done",
+              title: "Shipped release",
+              phase: "done",
+              stage: "merge",
+              stage_kind: "code",
+              done_at: "2026-12-01T12:00:00Z",
+              ask: null,
+              start_error: "",
+              images: [],
+            }),
+            links: [],
+            gates: [],
+          });
+        }
+        return json({
+          ...makeRichDetail({
+            id: "todo_p419c",
+            title: "Ship Core Tasks Web UI",
+            stage: "review",
+            stage_kind: "code",
+            images: [],
+            brief: {
+              id: "brief_dup",
+              created_at: "2026-12-01T08:00:00Z",
+              started_by: "owner",
+              goal: "Ship Core Tasks Web UI",
+              out_of_bounds: ["No server changes"],
+            },
+            agents: [
+              {
+                machine_id: "mac-studio",
+                session_id: "sess_live",
+                linked_at: "2026-12-01T09:00:00Z",
+                title: "Live Frontend Worker",
+                agent: "claude",
+              },
+              {
+                machine_id: "mac-studio",
+                session_id: "sess_old_1",
+                linked_at: "2026-12-01T07:00:00Z",
+                released_at: "2026-12-01T07:45:00Z",
+                title: "Past Research Worker",
+                agent: "codex",
+              },
+            ],
+          }),
+          gates: [
+            {
+              id: "blk_active",
+              kind: "pr_merged",
+              target: "https://github.com/nwverse/persona/pull/22512",
+              state: "active",
+              edge_epoch: 1,
+              created_at: "2026-12-01T08:10:00Z",
+              updated_at: "2026-12-01T08:10:00Z",
+            },
+            {
+              id: "blk_done",
+              kind: "todo_done",
+              target: "todo_prereq_1",
+              state: "satisfied",
+              edge_epoch: 1,
+              created_at: "2026-12-01T07:00:00Z",
+              updated_at: "2026-12-01T07:30:00Z",
+            },
+          ],
+          links: currentLinks,
+        });
+      }),
+    );
+
+    act(() => root.render(<TaskDetailView taskId="todo_p419c" manager="team-mgr" />));
+    await flush();
+
+    // 1. Tier 1: TodoStageBar renders 6 steps with current="review" and NO duplicate PR anchor inside it.
+    const stageBar = host.querySelector<HTMLElement>('[data-testid="task-detail-stage-bar"]')!;
+    expect(stageBar).not.toBeNull();
+    expect(stageBar.querySelectorAll("ol > li")).toHaveLength(6);
+    expect(stageBar.querySelector('li[data-stage="review"]')?.getAttribute("data-state")).toBe("current");
+    expect(stageBar.querySelector('li[data-stage="develop"]')?.getAttribute("data-state")).toBe("done");
+    expect(stageBar.querySelector('li[data-stage="merge"]')?.getAttribute("data-state")).toBe("ahead");
+    expect(stageBar.querySelector("a")).toBeNull();
+
+    // 2. Five-tier DOM ordering:
+    // Tier 1 (stageBar -> startError -> askCard -> waitBanner -> activeGates)
+    // -> Tier 2 (links) -> Tier 3 (brief -> agents -> externalRun)
+    // -> Tier 4 (decisions -> notes) -> Tier 5 (gatesHistory -> timeline)
+    const orderedTestIds = [
+      "task-detail-stage-bar",
+      "task-start-error",
+      "task-ask-card",
+      "task-detail-wait-banner",
+      "task-gates-section",
+      "task-links-section",
+      "task-brief-section",
+      "task-agents-section",
+      "task-external-run-section",
+      "task-decisions-section",
+      "task-notes-section",
+      "task-gates-history",
+      "task-timeline-section",
+    ];
+    const orderedNodes = orderedTestIds.map((id) => {
+      const el = host.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+      expect(el, `missing ${id}`).not.toBeNull();
+      return el!;
+    });
+    for (let i = 0; i < orderedNodes.length - 1; i++) {
+      const follows = Boolean(
+        orderedNodes[i].compareDocumentPosition(orderedNodes[i + 1]) & Node.DOCUMENT_POSITION_FOLLOWING,
+      );
+      expect(follows, `${orderedTestIds[i]} should precede ${orderedTestIds[i + 1]}`).toBe(true);
+    }
+
+    // Active gate is promoted in Tier 1; satisfied historical gate is folded at bottom near timeline.
+    expect(host.querySelector('[data-testid="task-gates-section"]')?.textContent).toContain("pull/22512");
+    expect(host.querySelector('[data-testid="task-gates-section"]')?.textContent).not.toContain("todo_prereq_1");
+    const gatesHistory = host.querySelector<HTMLDetailsElement>('[data-testid="task-gates-history"]')!;
+    expect(gatesHistory.open).toBe(false);
+    expect(gatesHistory.textContent).toContain("todo_prereq_1");
+
+    // 3. Tier 2: GitHub & GitLab grouped repo cards + Feishu/Web typed cards + quick-paste URL mount.
+    const repoGroups = [...host.querySelectorAll<HTMLElement>('[data-testid="task-links-repo-group"]')];
+    expect(repoGroups).toHaveLength(2);
+    expect(repoGroups[0].getAttribute("data-repo-provider")).toBe("github");
+    expect(repoGroups[0].querySelector('[data-repository-mark="github"]')).not.toBeNull();
+    expect(repoGroups[0].textContent).toContain("github.com/nwverse/persona");
+    expect(repoGroups[0].querySelector('[data-testid="task-links-repo-count"]')?.textContent).toBe("2");
+    expect(repoGroups[0].textContent).toContain("#22512");
+    expect(repoGroups[0].textContent).toContain("#19908");
+    expect(repoGroups[0].textContent).toContain(t("tasks-core.link_state_open"));
+
+    expect(repoGroups[1].getAttribute("data-repo-provider")).toBe("gitlab");
+    expect(repoGroups[1].querySelector('[data-repository-mark="gitlab"]')).not.toBeNull();
+    expect(repoGroups[1].textContent).toContain("gitlab.com/platform/core");
+    expect(repoGroups[1].textContent).toContain("!42");
+    expect(repoGroups[1].textContent).toContain(t("tasks-core.link_state_merged"));
+
+    const otherItems = [...host.querySelectorAll<HTMLElement>('[data-testid="task-links-other-item"]')];
+    expect(otherItems.map((el) => el.getAttribute("data-source-type"))).toEqual(["lark_doc", "lark_chat", "web"]);
+    expect(otherItems[0].textContent).toContain(t("tasks-core.link_kind_lark_doc"));
+    expect(otherItems[1].textContent).toContain(t("tasks-core.link_kind_lark_chat"));
+    expect(otherItems[2].textContent).toContain("design.example.com");
+
+    // Inline quick-paste bar: rejects invalid URL, then parses & mounts GitHub PR and GitLab Issue in one click.
+    const setInput = (el: HTMLInputElement, val: string) => {
+      const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!;
+      desc.set!.call(el, val);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const quickForm = host.querySelector<HTMLFormElement>('[data-testid="task-links-quick-paste-form"]')!;
+    const quickInput = host.querySelector<HTMLInputElement>('[data-testid="task-links-quick-paste-input"]')!;
+    act(() => setInput(quickInput, "https://docs.example.com/not-a-pr"));
+    act(() => quickForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    await flush();
+    expect(host.querySelector('[data-testid="task-links-quick-paste-error"]')).not.toBeNull();
+    expect(postedLinks).toHaveLength(0);
+
+    act(() => setInput(quickInput, "https://github.com/nwverse/persona/pull/22999"));
+    act(() => quickForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    await flush();
+    expect(postedLinks[0]).toEqual({
+      kind: "github_pr",
+      external_ref: "nwverse/persona#22999",
+      role: "delivery",
+      url: "https://github.com/nwverse/persona/pull/22999",
+    });
+
+    act(() => setInput(quickInput, "https://github.com/nwverse/persona/issues/23001"));
+    act(() => quickForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    await flush();
+    expect(postedLinks[1]).toEqual({
+      kind: "github_issue",
+      external_ref: "nwverse/persona#23001",
+      role: "reference",
+      url: "https://github.com/nwverse/persona/issues/23001",
+    });
+
+    // 4. Tier 3: Brief goal matching task.title is hidden; criteria progress count renders; past agents fold by default.
+    expect(host.querySelector('[data-testid="task-brief-goal"]')).toBeNull();
+    expect(host.querySelector('[data-testid="task-criteria-progress"]')?.textContent).toContain("1/2");
+    expect(host.querySelectorAll('[data-testid="task-agent-row"][data-agent-active="true"]')).toHaveLength(1);
+    expect(host.querySelector('[data-testid="task-agents-history-list"]')).toBeNull();
+    const agentsToggle = host.querySelector<HTMLButtonElement>('[data-testid="task-agents-history-toggle"]')!;
+    expect(agentsToggle.getAttribute("aria-expanded")).toBe("false");
+    act(() => agentsToggle.click());
+    await flush();
+    expect(agentsToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(host.querySelectorAll('[data-testid="task-agent-row"][data-agent-active="false"]')).toHaveLength(1);
+
+    // 5. General stage_kind & empty new task: stage bar and empty links section stay hidden; notes sit right below hero.
+    act(() => root.render(<TaskDetailView taskId="todo_p419c_empty" manager="team-mgr" />));
+    await flush();
+    expect(host.querySelector('[data-testid="task-detail-stage-bar"]')).toBeNull();
+    expect(host.querySelector('[data-testid="task-links-section"]')).toBeNull();
+    expect(host.querySelector('[data-testid="task-notes-display"]')?.textContent).toContain("Fresh notes float to top.");
+
+    // 6. Terminal task renders Done step in TodoStageBar.
+    act(() => root.render(<TaskDetailView taskId="todo_p419c_done" manager="team-mgr" />));
+    await flush();
+    const doneBar = host.querySelector<HTMLElement>('[data-testid="task-detail-stage-bar"]')!;
+    expect(doneBar.querySelector('li[data-stage="done"]')?.getAttribute("data-state")).toBe("done");
   });
 });
