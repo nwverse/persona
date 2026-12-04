@@ -6,8 +6,16 @@ export interface AgentListAdapter {
   project(input: AgentListInput): CoreAgentListProjection;
 }
 
+const MAX_SORT_CACHE_ENTRIES: number = 32;
+
 /** The production adapter has one sorter: the shared Rust core. */
 export class CoreAgentListAdapter implements AgentListAdapter {
+  private readonly sortCache = new Map<string, string>();
+
+  clearCache(): void {
+    this.sortCache.clear();
+  }
+
   project(input: AgentListInput): CoreAgentListProjection {
     if (!input.includeSourceFilters) return this.sort(coreAgentSortInput(input));
     const sourceFilter = input.quick === 'feishu' || input.quick === 'terminal';
@@ -21,7 +29,18 @@ export class CoreAgentListAdapter implements AgentListAdapter {
     const selectedQuick = baseInput.settings['quick'];
     baseInput.settings['quick'] = 'all';
     baseInput.settings['inventory'] = true;
-    const base = this.sort(baseInput);
+
+    // Pre-serialize invariant sections once per projection pass to avoid redundant JSON work.
+    const sharedTail =
+      ',"machines":' + JSON.stringify(baseInput.machines) +
+      ',"pins":' + JSON.stringify(baseInput.pins) +
+      ',"mutes":' + JSON.stringify(baseInput.mutes) +
+      ',"hub_preferences":' + JSON.stringify(baseInput.hub_preferences) +
+      ',"manager_preferences":' + JSON.stringify(baseInput.manager_preferences) +
+      ',"interactions":' + JSON.stringify(baseInput.interactions);
+    const baseSessionsJson = JSON.stringify(baseInput.sessions);
+
+    const base = this.sortEncoded('{"sessions":' + baseSessionsJson + sharedTail + ',"settings":' + JSON.stringify(baseInput.settings) + '}');
     if (!base.filtered) throw new Error('missing_core_inventory');
     const included = new Set(base.filtered), kept = new Set(input.kept);
     const counts: Record<string, Object> = { ...base.filter_counts, feishu: 0, terminal: 0 };
@@ -36,14 +55,29 @@ export class CoreAgentListAdapter implements AgentListAdapter {
     counts['feishu'] = paneOwners.feishu.size;
     counts['terminal'] = paneOwners.terminal.size;
     let shown = base;
+    let shownSessionsJson = baseSessionsJson;
     if (sourceFilter) {
       baseInput.sessions = selected;
-      shown = this.sort(baseInput);
+      if (base.filtered.length === 0 || (selected.length === 0 && input.kept.length === 0)) {
+        shown = { ...base, groups: [], unread_shown: [], filtered: [], unpinned: [] };
+        shownSessionsJson = '[]';
+      } else if (selected.length === input.rows.length && base.filtered.length === input.rows.length) {
+        shown = base;
+      } else {
+        shownSessionsJson = JSON.stringify(selected);
+        shown = this.sortEncoded('{"sessions":' + shownSessionsJson + sharedTail + ',"settings":' + JSON.stringify(baseInput.settings) + '}');
+      }
     } else if (input.quick !== 'all') {
       baseInput.settings['quick'] = selectedQuick;
-      shown = this.sort(baseInput);
+      const quickBucketCount = typeof selectedQuick === 'string' ? Number(counts[selectedQuick] ?? -1) : -1;
+      if (base.filtered.length === 0 || (quickBucketCount === 0 && input.kept.length === 0)) {
+        shown = { ...base, groups: [], unread_shown: [], filtered: [], unpinned: [] };
+      } else {
+        shown = this.sortEncoded('{"sessions":' + baseSessionsJson + sharedTail + ',"settings":' + JSON.stringify(baseInput.settings) + '}');
+      }
     }
     let groupedInput = baseInput;
+    let groupedSessionsJson = shownSessionsJson;
     if (hasFamilies) {
       if (!shown.filtered) throw new Error('missing_core_inventory');
       const matched = new Set(shown.filtered);
@@ -62,14 +96,21 @@ export class CoreAgentListAdapter implements AgentListAdapter {
         kept: baseInput.settings['quick'] === 'all' ? [] : Array.from(owners) };
       delete settings['filter_families'];
       groupedInput = { ...baseInput, sessions, settings };
-      const grouped = this.sort(groupedInput);
-      grouped.unread_shown = shown.unread_shown;
-      grouped.matchedMembers = members;
-      shown = grouped;
+      if (sessions.length === 0) {
+        shown = { ...shown, groups: [], filtered: [], unpinned: [], matchedMembers: members };
+        groupedSessionsJson = '[]';
+      } else {
+        groupedSessionsJson = JSON.stringify(sessions);
+        const grouped = this.sortEncoded('{"sessions":' + groupedSessionsJson + sharedTail + ',"settings":' + JSON.stringify(settings) + '}');
+        grouped.unread_shown = shown.unread_shown;
+        grouped.matchedMembers = members;
+        shown = grouped;
+      }
     }
     if ((input.grouping === 'machine' || input.grouping === 'space') && !input.query &&
         (input.quick === 'all' || input.quick === 'needsYou') && Number(counts['needsYou']) > 0) {
-      const attention = this.sort({...groupedInput, settings:{...groupedInput.settings,grouping:'state',quick:'needsYou',kept:[]}})
+      const attentionSettings = { ...groupedInput.settings, grouping: 'state', quick: 'needsYou', kept: [] };
+      const attention = this.sortEncoded('{"sessions":' + groupedSessionsJson + sharedTail + ',"settings":' + JSON.stringify(attentionSettings) + '}')
         .groups.find((group) => group.id === 'state/needs');
       if (attention) shown.groups = [attention, ...shown.groups];
     }
@@ -79,8 +120,25 @@ export class CoreAgentListAdapter implements AgentListAdapter {
   }
 
   private sort(input: CoreSortInput): CoreAgentListProjection {
-    const projected = JSON.parse(native.coreProjectSort(JSON.stringify(input))) as CoreAgentListProjection;
+    return this.sortEncoded(JSON.stringify(input));
+  }
+
+  private sortEncoded(encoded: string): CoreAgentListProjection {
+    const cachedRaw = this.sortCache.get(encoded);
+    if (cachedRaw !== undefined) {
+      // Refresh LRU position without re-crossing the NAPI boundary.
+      this.sortCache.delete(encoded);
+      this.sortCache.set(encoded, cachedRaw);
+      return JSON.parse(cachedRaw) as CoreAgentListProjection;
+    }
+    const rawResult = native.coreProjectSort(encoded);
+    const projected = JSON.parse(rawResult) as CoreAgentListProjection;
     if (!projected || !Array.isArray(projected.groups) || !Array.isArray(projected.unread_shown) || !projected.counts) throw new Error('invalid_core_projection');
+    if (this.sortCache.size >= MAX_SORT_CACHE_ENTRIES) {
+      const oldest = this.sortCache.keys().next().value;
+      if (oldest !== undefined) this.sortCache.delete(oldest);
+    }
+    this.sortCache.set(encoded, rawResult);
     return projected;
   }
 }

@@ -226,6 +226,7 @@ interface RunningCall {
 /** Native phone tools and the lifecycle boundary for an optional foreground voice call. */
 @ObservedV2
 export class DeviceFeatures {
+  static onVoiceLifecycle: ((active: boolean) => void) | undefined = undefined;
   @Trace status: string = 'offline';
   @Trace toolCount: number = 0;
   @Trace voiceStatus: string = 'voice_unavailable';
@@ -409,8 +410,11 @@ export class DeviceFeatures {
     this.foregrounded = true; this.refreshPermissions(); await this.sync(); await this.refreshVoice();
   }
 
-  async background(): Promise<void> {
-    this.foregrounded = false; this.cancelAll('background'); await this.stopVoice('voice_ready', true);
+  async background(keepVoiceAlive: boolean = false): Promise<void> {
+    this.foregrounded = false; this.cancelAll('background');
+    if (!(keepVoiceAlive && this.voiceActive)) {
+      await this.stopVoice('voice_ready', true);
+    }
     if (this.foregrounded) return;
     this.refreshPermissions(); await this.sync();
   }
@@ -483,6 +487,7 @@ export class DeviceFeatures {
     this.voiceAskingId = '';
     this.voiceNotice = '';
     this.voiceStatus = 'voice_connecting';
+    try { DeviceFeatures.onVoiceLifecycle?.(true); } catch (_) {}
     await this.openVoiceConnection(generation, identity, target, false);
     } finally { if (startVisit === this.voiceStartVisit) this.voiceStarting = false; }
   }
@@ -650,10 +655,14 @@ export class DeviceFeatures {
     this.voiceAudioStarting = false;
     this.voiceAudioStarted = false;
     this.voiceAskingId = '';
+    const wasVoiceActive = this.voiceActive;
     const stream = this.voiceTransport;
     this.voiceTransport = undefined;
     this.voiceActive = false;
     this.voiceMuted = false;
+    if (wasVoiceActive) {
+      try { DeviceFeatures.onVoiceLifecycle?.(false); } catch (_) {}
+    }
     if (this.voiceExtensionId) this.voiceStatus = status;
     else this.voiceStatus = 'voice_unavailable';
     this.voiceAudio.clear();
