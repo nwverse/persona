@@ -20,10 +20,6 @@ const (
 	CodeStartOutcomeUnknown     = "start_outcome_unknown"
 )
 
-type StartIdempotency struct {
-	IdempotencyKey StartIdempotencyKey `json:"idempotency_key,omitempty"`
-}
-
 func NewStartIdempotencyKey(now time.Time) StartIdempotencyKey {
 	return StartIdempotencyKey(fmt.Sprintf("%x-%s", now.Unix(), rand.Text()))
 }
@@ -45,8 +41,8 @@ func (k StartIdempotencyKey) IssuedAt() (time.Time, error) {
 // KeyOfStart reads either spelling of a durable start identity sent to a node.
 func KeyOfStart(params any) StartIdempotencyKey {
 	var p struct {
-		StartIdempotency
-		OpID StartIdempotencyKey `json:"op_id"`
+		IdempotencyKey StartIdempotencyKey `json:"idempotency_key"`
+		OpID           StartIdempotencyKey `json:"op_id"`
 	}
 	raw, _ := json.Marshal(params)
 	_ = json.Unmarshal(raw, &p)

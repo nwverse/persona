@@ -1099,12 +1099,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return n.claudeTakeoverCall(ctx, method, params)
 	}
 	var p struct {
-		Path        string `json:"path"`
-		SessionID   string `json:"session_id"`
-		CreationID  string `json:"creation_id"`
-		Incarnation string `json:"incarnation"`
-		OpID        string `json:"op_id"`
-		proto.StartIdempotency
+		Path                    string             `json:"path"`
+		SessionID               string             `json:"session_id"`
+		CreationID              string             `json:"creation_id"`
+		Incarnation             string             `json:"incarnation"`
+		OpID                    string             `json:"op_id"`
 		ExclusiveWorkspace      bool               `json:"exclusive_workspace"`
 		CodexEffortFallback     string             `json:"codex_effort_fallback"`
 		TaskTerminalToken       string             `json:"task_terminal_token"`
@@ -2061,17 +2060,18 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "session.start.options":
 		return n.workSessionOptions(ctx, p.Name, p.ConfiguredAgent, p.Host, p.Configured, true)
 	case "session.start", devicewire.MethodStartWorkSession:
-		if p.IdempotencyKey == "" && p.OpID != "" && p.ResumeSessionID == "" && p.InPane == "" {
+		startKey := proto.StartIdempotencyKey(p.IdempotencyKey)
+		if startKey == "" && p.OpID != "" && p.ResumeSessionID == "" && p.InPane == "" {
 			key := proto.StartIdempotencyKey(p.OpID)
 			if _, err := key.IssuedAt(); err == nil {
-				p.IdempotencyKey = key // same reservation even through an older manager
+				startKey = key // same reservation even through an older manager
 			}
 		}
-		if p.IdempotencyKey != "" {
+		if startKey != "" {
 			if p.ResumeSessionID != "" || p.InPane != "" {
 				return nil, refusal("invalid_params", "idempotency_key requires a new Agent", nil)
 			}
-			receipt, finish, err := n.beginStartRequest(ctx, p.IdempotencyKey)
+			receipt, finish, err := n.beginStartRequest(ctx, startKey)
 			if err != nil {
 				return nil, err
 			}
