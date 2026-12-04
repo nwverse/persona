@@ -478,8 +478,9 @@ func (s *Service) askTodoDue(ctx context.Context, id string, inline bool, now ti
 }
 
 // askDefaultSendWait bounds sending a default to the conversation that asked: the send may wait on the node.
-// askDefaultRecordWait bounds what follows it: saving the outcome, the decisions, and the owner's reminder.
-var askDefaultSendWait, askDefaultRecordWait = 90 * time.Second, 30 * time.Second
+// askDefaultRecordWait bounds what follows it, as long as the send's bound used to cover both: saving the outcome,
+// the decisions, and the owner's reminder.
+var askDefaultSendWait, askDefaultRecordWait = 90 * time.Second, 90 * time.Second
 
 func askDeadlineCardSource(a askTodo) string {
 	if cardCategoryOf(a.CardSource) != cardCatNone {
