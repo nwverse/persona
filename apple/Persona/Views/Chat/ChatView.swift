@@ -2197,6 +2197,11 @@ struct ChatView: View {
         #endif
         Haptics.tap()
         setFollow { $0.follow() }
+        if style == .assistant, dock.canReexpandOnJumpToBottom {
+            withAnimation(Theme.Motion.state) {
+                _ = dock.handleJumpToBottom()
+            }
+        }
         if let list = pin.list {
             if pin.holding { pin.release() } // a tapped header held in place would put the list back each frame
             // SwiftUI's stored position still says where the user's own scrolling left the list. The jump moves the
@@ -3666,6 +3671,7 @@ struct ChatView: View {
             scratch.atNewest = new.offset <= -new.top + 0.5
             scratch.newestGap = new.offset + new.top
             setFollow { $0.scrolled(gap: scratch.newestGap) }
+            handleAssistantDockScroll(heightChanged: abs(old.height - new.height) >= 0.5, userDragging: scratch.userDragging)
             chrome.offset = new.offset
             // A height change (keyboard) moves the offset too: that is not the user scrolling.
             if old.height != new.height { return }
@@ -3689,6 +3695,7 @@ struct ChatView: View {
                 // Where the user's scrolling stopped decides (nothing if it was the app's). A tap (down and up, the list
                 // never scrolled) is no scrolling: deciding there ended the hold on a row just opened (#3005).
                 setFollow { if old == .tracking { $0.tapped() } else { $0.released() } }
+                handleAssistantDockScroll(heightChanged: false, userDragging: false)
                 mendMisplacedStartSoon()
             }
             // On this upside-down list (`flippedBack`) `.scrollDismissesKeyboard(.interactively)` never put the keyboard
@@ -3951,6 +3958,13 @@ struct ChatView: View {
     static var somethingPresented: Bool {
         UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
             .contains { $0.isKeyWindow && $0.rootViewController?.presentedViewController != nil }
+    }
+
+    @inline(never) private func handleAssistantDockScroll(heightChanged: Bool, userDragging: Bool) {
+        guard style == .assistant, !(model.voice?.isLive(on: key) ?? false) else { return }
+        if let action = dock.evaluateScroll(gap: scratch.newestGap, userDragging: userDragging, heightChanged: heightChanged) {
+            withAnimation(Theme.Motion.state) { dock.apply(action) }
+        }
     }
 
     private func scrolled(by delta: CGFloat) {
@@ -4620,11 +4634,22 @@ struct ChatView: View {
 
     /// How far the list runs on behind the top of the footer (#3696). In Persona's chats, behind the capsule row over the
     /// composer, so the chat fades out behind the capsules instead of ending in a band of page above them; the newest end
-    /// has that much more room, so at rest nothing is behind them. None where the footer starts with the composer itself
-    /// (Agents chats, a subagent's transcript, a voice call, which puts the capsules away): there the chat is gone by the
-    /// composer's top edge.
+    /// has that much more room, so at rest nothing is behind them. Returns 0 whenever `QuestionDock` or an expanded
+    /// action-bar tray is showing (#22140), or where the footer starts with the composer itself (Agents chats, a
+    /// subagent's transcript, a voice call), so neither the transcript bottom nor `↓` is occluded by a card.
+    static func underFooterHeight(isAssistant: Bool, backgroundActivity: Bool, viewing: Bool,
+                                  inVoiceCall: Bool, dockShowing: Bool, trayOpen: Bool) -> CGFloat {
+        guard isAssistant, !backgroundActivity, !viewing, !inVoiceCall, !dockShowing, !trayOpen else { return 0 }
+        return Self.underDock
+    }
+
     private var underFooter: CGFloat {
-        style == .assistant && !backgroundActivity && viewing == nil && !(model.voice?.isLive(on: key) ?? false) ? Self.underDock : 0
+        Self.underFooterHeight(isAssistant: style == .assistant,
+                               backgroundActivity: backgroundActivity,
+                               viewing: viewing != nil,
+                               inVoiceCall: model.voice?.isLive(on: key) ?? false,
+                               dockShowing: dock.isShowingCard,
+                               trayOpen: dock.trayOpen)
     }
 
     /// The fog over the list's end: clear `newestGap` above the footer, where the newest message rests, and solid from
@@ -4635,7 +4660,9 @@ struct ChatView: View {
     }
 
     /// An Agents chat whose actions are in the system's side column (no header of its own).
-    private var sideBars: Bool { style == .dev && barsVertical }
+    /// Including `split?.sideBars == true` keeps `sideBars` and `pinsSideTop` settled from the first frame inside a
+    /// vertical-bar split and prevents transient flips if `toolbarVerticalEdge` resets during interactive transitions (#12777).
+    private var sideBars: Bool { style == .dev && (barsVertical || split?.sideBars == true) }
 
     /// Under side bars in a split (the open Duo on its side) the page starts `Theme.Space.xl` from the top whatever its
     /// navigation bar holds. The bar holds nothing across the top (its actions are in the side column, its title is
@@ -9123,7 +9150,9 @@ private struct VerticalBarsEdgeReader: ViewModifier {
     @Binding var vertical: Bool
 
     func body(content: Content) -> some View {
-        content.onChange(of: edge != nil, initial: true) { _, v in vertical = v }
+        content.onChange(of: edge != nil, initial: true) { _, v in
+            if vertical != v { vertical = v }
+        }
     }
 }
 #endif
