@@ -22,6 +22,7 @@ export interface DetachedWindowDescriptor {
   readonly hubId: string;
   readonly manager: string;
   readonly scope: string;
+  readonly primaryScope?: string;
   readonly machineId: string;
   readonly sessionId: string;
   readonly title: string;
@@ -105,11 +106,17 @@ export interface SubwindowGeometryPx {
   readonly yPx: number;
 }
 
+export interface FloatViewRatioLimit {
+  readonly minRatio: number;
+  readonly maxRatio: number;
+}
+
 export interface FloatViewSizeLimits {
   readonly minWidth: number;
   readonly minHeight: number;
   readonly maxWidth: number;
   readonly maxHeight: number;
+  readonly ratioLimits?: readonly FloatViewRatioLimit[];
 }
 
 export const SUBWINDOW_KINDS: readonly DetachedWindowKind[] = ['code', 'terminal', 'screen'];
@@ -401,14 +408,15 @@ export function listActiveSubwindows(snapshot: MultiWindowSnapshot): DetachedWin
 
 export function subwindowsToCloseOnScopeChange(
   snapshot: MultiWindowSnapshot,
-  nextScope: string,
+  nextPrimaryScope: string,
   nextHubId: string
 ): DetachedWindowDescriptor[] {
-  const cleanScope = (nextScope || '').trim();
+  const cleanScope = (nextPrimaryScope || '').trim();
   const cleanHub = (nextHubId || '').trim();
   const toClose: DetachedWindowDescriptor[] = [];
   for (const desc of listActiveSubwindows(snapshot)) {
-    if (!cleanScope || !cleanHub || desc.scope !== cleanScope || desc.hubId !== cleanHub) {
+    const ownerPrimaryScope = (desc.primaryScope || desc.scope || '').trim();
+    if (!cleanScope || !cleanHub || ownerPrimaryScope !== cleanScope) {
       toClose.push(desc);
     }
   }
@@ -441,7 +449,11 @@ export function subwindowsToCloseOnDisconnect(
   const cleanScope = (scope || '').trim();
   const toClose: DetachedWindowDescriptor[] = [];
   for (const desc of listActiveSubwindows(snapshot)) {
-    if ((cleanScope && desc.scope === cleanScope) || (cleanHub && desc.hubId === cleanHub)) {
+    if (cleanScope) {
+      if (desc.scope === cleanScope) {
+        toClose.push(desc);
+      }
+    } else if (cleanHub && desc.hubId === cleanHub) {
       toClose.push(desc);
     }
   }
@@ -507,9 +519,47 @@ export function resolveFloatViewSizePx(
   const minH = Number.isFinite(limits.minHeight) && limits.minHeight > 0 ? Math.ceil(limits.minHeight) : 80;
   const maxW = Number.isFinite(limits.maxWidth) && limits.maxWidth >= minW ? Math.floor(limits.maxWidth) : Math.max(minW, desiredW);
   const maxH = Number.isFinite(limits.maxHeight) && limits.maxHeight >= minH ? Math.floor(limits.maxHeight) : Math.max(minH, desiredH);
+  let widthPx = Math.max(minW, Math.min(maxW, desiredW));
+  let heightPx = Math.max(minH, Math.min(maxH, desiredH));
+
+  if (Array.isArray(limits.ratioLimits) && limits.ratioLimits.length > 0 && heightPx > 0) {
+    const validRanges: FloatViewRatioLimit[] = [];
+    for (const r of limits.ratioLimits) {
+      if (Number.isFinite(r.minRatio) && Number.isFinite(r.maxRatio) && r.minRatio > 0 && r.maxRatio >= r.minRatio) {
+        validRanges.push(r);
+      }
+    }
+    if (validRanges.length > 0) {
+      const currentRatio = widthPx / heightPx;
+      const inRange = validRanges.some((r: FloatViewRatioLimit) => currentRatio >= r.minRatio && currentRatio <= r.maxRatio);
+      if (!inRange) {
+        let bestTarget = currentRatio;
+        let bestDist = Number.POSITIVE_INFINITY;
+        for (const r of validRanges) {
+          const clampedRatio = Math.max(r.minRatio, Math.min(r.maxRatio, currentRatio));
+          const dist = Math.abs(currentRatio - clampedRatio);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestTarget = clampedRatio;
+          }
+        }
+        if (bestTarget > 0) {
+          const candidateH = Math.round(widthPx / bestTarget);
+          if (candidateH >= minH && candidateH <= maxH) {
+            heightPx = candidateH;
+          } else {
+            heightPx = Math.max(minH, Math.min(maxH, candidateH));
+            const candidateW = Math.round(heightPx * bestTarget);
+            widthPx = Math.max(minW, Math.min(maxW, candidateW));
+          }
+        }
+      }
+    }
+  }
+
   return {
-    widthPx: Math.max(minW, Math.min(maxW, desiredW)),
-    heightPx: Math.max(minH, Math.min(maxH, desiredH))
+    widthPx: widthPx,
+    heightPx: heightPx
   };
 }
 

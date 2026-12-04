@@ -1,12 +1,13 @@
-import { common } from '@kit.AbilityKit';
+import type { common } from '@kit.AbilityKit';
 import { Colors } from '../design/Colors';
 import { PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { Strings, tr } from '../design/Strings';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
-import { ClientModel } from '../models/ClientModel';
-import { ResourceRow, Wire } from '../models/Wire';
+import type { ClientModel } from '../models/ClientModel';
+import { Wire } from '../models/Wire';
+import type { ResourceRow } from '../models/Wire';
 import type { DetachedWindowKind } from '../core/MultiWindowState';
 import { isDetachedWindowKind } from '../core/MultiWindowState';
 import { Haptics } from '../platform/Haptics';
@@ -110,8 +111,13 @@ export struct DetachedWindowContent {
       this.floatWindow.pulseTopSession &&
       this.floatWindow.pulseHubId
         ? Wire.payload(
-            ['profile', 'machine', 'session'],
-            [this.floatWindow.pulseHubId, this.floatWindow.pulseTopMachine, this.floatWindow.pulseTopSession]
+            ['profile', 'manager', 'machine', 'session'],
+            [
+              this.floatWindow.pulseHubId,
+              this.floatWindow.pulseTopManager,
+              this.floatWindow.pulseTopMachine,
+              this.floatWindow.pulseTopSession
+            ]
           )
         : undefined;
     this.floatWindow.focusMainWindow(payload).catch(() => {});

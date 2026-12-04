@@ -1,4 +1,5 @@
-import { display, floatView, window } from '@kit.ArkUI';
+import { display, floatView } from '@kit.ArkUI';
+import type { window } from '@kit.ArkUI';
 import { abilityAccessCtrl } from '@kit.AbilityKit';
 import type { common, Permissions } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
@@ -8,6 +9,7 @@ import type {
   DetachedSubwindowOpenInput,
   DetachedWindowDescriptor,
   DetachedWindowKind,
+  FloatViewRatioLimit,
   FloatViewRunState,
   FloatViewSizeLimits,
   MultiWindowSnapshot
@@ -71,6 +73,8 @@ export interface OpenDetachedSubwindowRequest {
   readonly kind: DetachedWindowKind;
   readonly owner: ClientModel;
   readonly row: ResourceRow;
+  readonly primaryScope?: string;
+  readonly primaryHubId?: string;
   readonly title?: string;
   readonly tab?: number;
   readonly windowWidthVp?: number;
@@ -84,6 +88,7 @@ export interface FloatPulseSummary {
   readonly working: number;
   readonly unread: number;
   readonly topPendingTitle: string;
+  readonly topPendingManager?: string;
   readonly topPendingMachine: string;
   readonly topPendingSession: string;
 }
@@ -181,11 +186,20 @@ class DefaultFloatWindowPlatformAdapter implements FloatWindowPlatformAdapter {
       if (typeof floatView?.getFloatViewLimits !== 'function') return undefined;
       const limits = floatView.getFloatViewLimits(floatView.FloatViewTemplateType.ROUNDED_RECTANGLE);
       if (!limits) return undefined;
+      const ratios: FloatViewRatioLimit[] = [];
+      if (Array.isArray(limits.ratioLimits)) {
+        for (const r of limits.ratioLimits) {
+          if (r && Number.isFinite(r.minRatio) && Number.isFinite(r.maxRatio)) {
+            ratios.push({ minRatio: r.minRatio, maxRatio: r.maxRatio });
+          }
+        }
+      }
       return {
         minWidth: limits.minSize?.width || 120,
         minHeight: limits.minSize?.height || 80,
         maxWidth: limits.maxSize?.width || 1200,
-        maxHeight: limits.maxSize?.height || 900
+        maxHeight: limits.maxSize?.height || 900,
+        ratioLimits: ratios.length ? ratios : undefined
       };
     } catch (_) {
       return undefined;
@@ -274,6 +288,7 @@ export class NativeFloatWindow {
   @Trace codeSubWindowOpen: boolean = false;
   @Trace terminalSubWindowOpen: boolean = false;
   @Trace screenSubWindowOpen: boolean = false;
+  @Trace screenSubWindowMachineId: string = '';
   @Trace lastErrorCode: string = '';
 
   @Trace pulseHubId: string = '';
@@ -283,6 +298,7 @@ export class NativeFloatWindow {
   @Trace pulseWorking: number = 0;
   @Trace pulseUnread: number = 0;
   @Trace pulseTopTitle: string = '';
+  @Trace pulseTopManager: string = '';
   @Trace pulseTopMachine: string = '';
   @Trace pulseTopSession: string = '';
 
@@ -298,7 +314,9 @@ export class NativeFloatWindow {
   private floatStateCb: ((info: floatView.FloatViewStateChangeInfo) => void) | undefined;
   private restoreHandler: ((routePayload?: Record<string, Object>) => void) | undefined;
   private openingFloat: boolean = false;
+  private floatEpoch: number = 0;
   private openingKinds: Set<DetachedWindowKind> = new Set();
+  private subWindowEpochs: Map<DetachedWindowKind, number> = new Map();
 
   setAdapterForTest(adapter?: FloatWindowPlatformAdapter): void {
     this.adapter = adapter || new DefaultFloatWindowPlatformAdapter();
@@ -316,7 +334,20 @@ export class NativeFloatWindow {
     this.refreshFloatSupport();
   }
 
+  private bumpSubWindowEpoch(kind: DetachedWindowKind): number {
+    const next = (this.subWindowEpochs.get(kind) || 0) + 1;
+    this.subWindowEpochs.set(kind, next);
+    return next;
+  }
+
+  private bumpAllSubWindowEpochs(): void {
+    this.bumpSubWindowEpoch('code');
+    this.bumpSubWindowEpoch('terminal');
+    this.bumpSubWindowEpoch('screen');
+  }
+
   unbindWindowStage(): void {
+    this.bumpAllSubWindowEpochs();
     this.windowStage = undefined;
   }
 
@@ -355,7 +386,9 @@ export class NativeFloatWindow {
   private syncKindFlags(): void {
     this.codeSubWindowOpen = !!this.snapshot.activeSubwindows['code'];
     this.terminalSubWindowOpen = !!this.snapshot.activeSubwindows['terminal'];
-    this.screenSubWindowOpen = !!this.snapshot.activeSubwindows['screen'];
+    const screenDesc = this.snapshot.activeSubwindows['screen'];
+    this.screenSubWindowOpen = !!screenDesc;
+    this.screenSubWindowMachineId = screenDesc?.machineId || '';
   }
 
   private windowRowKey(kind: DetachedWindowKind, scope: string, machineId: string, sessionId: string): string {
@@ -411,8 +444,18 @@ export class NativeFloatWindow {
     this.pulseWorking = summary.working;
     this.pulseUnread = summary.unread;
     this.pulseTopTitle = summary.topPendingTitle;
+    this.pulseTopManager = summary.topPendingManager || '';
     this.pulseTopMachine = summary.topPendingMachine;
     this.pulseTopSession = summary.topPendingSession;
+    if (this.floatPulseActive) {
+      this.snapshot = {
+        activeSubwindows: this.snapshot.activeSubwindows,
+        floatViewState: this.snapshot.floatViewState,
+        floatViewScope: summary.scope,
+        floatViewHubId: summary.hubId,
+        statusBar: this.snapshot.statusBar
+      };
+    }
   }
 
   async openFloatPulse(summary?: FloatPulseSummary): Promise<boolean> {
@@ -420,7 +463,8 @@ export class NativeFloatWindow {
       this.updatePulseSummary(summary);
     }
     if (this.openingFloat) return false;
-    if (!this.abilityContext) {
+    const ctx = this.abilityContext;
+    if (!ctx) {
       this.lastErrorCode = 'float_no_context';
       return false;
     }
@@ -438,15 +482,24 @@ export class NativeFloatWindow {
 
     this.openingFloat = true;
     this.lastErrorCode = '';
+    const epoch = ++this.floatEpoch;
+    let orphanedController: FloatViewHandle | undefined;
     try {
-      const granted = await this.adapter.requestFloatViewPermission(this.abilityContext);
+      const granted = await this.adapter.requestFloatViewPermission(ctx);
+      if (epoch !== this.floatEpoch || this.abilityContext !== ctx) {
+        return false;
+      }
       if (!granted) {
         this.lastErrorCode = 'float_permission_denied';
         return false;
       }
-      const controller = await this.adapter.createFloatView(this.abilityContext);
+      const controller = await this.adapter.createFloatView(ctx);
       if (!controller) {
         this.lastErrorCode = 'float_create_failed';
+        return false;
+      }
+      if (epoch !== this.floatEpoch || this.abilityContext !== ctx) {
+        orphanedController = controller;
         return false;
       }
       this.floatController = controller;
@@ -462,14 +515,26 @@ export class NativeFloatWindow {
       storage.setOrCreate('scope', this.pulseScope);
       storage.setOrCreate('title', 'Live Fleet Pulse');
       await controller.setUIContext(DETACHED_WINDOW_PAGE_PATH, storage);
+      if (epoch !== this.floatEpoch || this.abilityContext !== ctx || this.floatController !== controller) {
+        orphanedController = controller;
+        return false;
+      }
       const metrics = this.adapter.getDisplayMetrics();
       const limits = this.adapter.getFloatViewLimits();
       const targetSize = resolveFloatViewSizePx(limits, metrics.density);
       try {
         await controller.setWindowSize({ width: targetSize.widthPx, height: targetSize.heightPx });
       } catch (_) {}
+      if (epoch !== this.floatEpoch || this.abilityContext !== ctx || this.floatController !== controller) {
+        orphanedController = controller;
+        return false;
+      }
 
       await controller.start();
+      if (epoch !== this.floatEpoch || this.abilityContext !== ctx || this.floatController !== controller) {
+        orphanedController = controller;
+        return false;
+      }
       this.setFloatState('running', this.pulseScope, this.pulseHubId);
       return true;
     } catch (_) {
@@ -477,6 +542,14 @@ export class NativeFloatWindow {
       await this.closeFloatPulse();
       return false;
     } finally {
+      if (orphanedController) {
+        if (this.floatController === orphanedController) {
+          this.cleanupFloatControllerRefs();
+        } else {
+          try { orphanedController.offStateChange(); } catch (_) {}
+        }
+        try { await orphanedController.stop(); } catch (_) {}
+      }
       this.openingFloat = false;
     }
   }
@@ -516,6 +589,7 @@ export class NativeFloatWindow {
   }
 
   async closeFloatPulse(): Promise<void> {
+    this.floatEpoch++;
     const ctrl = this.floatController;
     this.cleanupFloatControllerRefs();
     if (ctrl) {
@@ -551,13 +625,15 @@ export class NativeFloatWindow {
   async openSubWindow(request: OpenDetachedSubwindowRequest): Promise<boolean> {
     const kind = request.kind;
     if (this.openingKinds.has(kind)) return false;
-    if (!this.windowStage) {
+    const stage = this.windowStage;
+    if (!stage) {
       this.lastErrorCode = 'subwindow_no_stage';
       return false;
     }
     const owner = request.owner;
     const row = request.row;
-    const scope = owner.scope();
+    const scope = typeof owner.scope === 'function' ? owner.scope() : '';
+    const primaryScope = (request.primaryScope || scope).trim();
     const hubId = owner.profile?.id || (owner.demo ? 'demo' : '');
     const manager = owner.profile?.manager || row.manager || '';
     const machineId = kind === 'screen' ? row.id : row.machine;
@@ -580,18 +656,28 @@ export class NativeFloatWindow {
 
     this.openingKinds.add(kind);
     this.lastErrorCode = '';
+    const epoch = this.bumpSubWindowEpoch(kind);
+    let createdWin: SubWindowHandle | undefined;
+    let committed = false;
     try {
       // Tear down any previous subwindow of the same kind before creating a fresh bound window.
       if (this.subWindows.has(kind)) {
-        await this.closeSubWindow(kind);
+        await this.closeSubWindowInternal(kind, false);
+        if (epoch !== this.subWindowEpochs.get(kind) || this.windowStage !== stage) {
+          return false;
+        }
       }
       this.registerOwner(owner);
       this.rowsByWindowKey.set(this.windowRowKey(kind, scope, machineId, sessionId), row);
 
       const windowName = subwindowNameForKind(kind);
-      const subWin = await this.adapter.createSubWindow(this.windowStage, windowName);
+      const subWin = await this.adapter.createSubWindow(stage, windowName);
       if (!subWin) {
         this.lastErrorCode = 'subwindow_create_failed';
+        return false;
+      }
+      createdWin = subWin;
+      if (epoch !== this.subWindowEpochs.get(kind) || this.windowStage !== stage) {
         return false;
       }
 
@@ -611,15 +697,23 @@ export class NativeFloatWindow {
       try {
         await subWin.loadContent(DETACHED_WINDOW_PAGE_PATH, storage);
       } catch (_) {
-        try { await subWin.destroyWindow(); } catch (_) {}
         this.lastErrorCode = 'subwindow_load_failed';
+        return false;
+      }
+      if (epoch !== this.subWindowEpochs.get(kind) || this.windowStage !== stage) {
         return false;
       }
 
       const metrics = this.adapter.getDisplayMetrics();
       const geom = resolveSubwindowGeometry(kind, metrics.widthPx, metrics.heightPx, metrics.density);
       try { await subWin.resize(geom.widthPx, geom.heightPx); } catch (_) {}
+      if (epoch !== this.subWindowEpochs.get(kind) || this.windowStage !== stage) {
+        return false;
+      }
       try { await subWin.moveWindowTo(geom.xPx, geom.yPx); } catch (_) {}
+      if (epoch !== this.subWindowEpochs.get(kind) || this.windowStage !== stage) {
+        return false;
+      }
 
       const closeCb = (): void => {
         this.handleNativeSubWindowClosed(kind);
@@ -628,6 +722,11 @@ export class NativeFloatWindow {
       subWin.onSubWindowClose(closeCb);
 
       await subWin.showWindow();
+      if (epoch !== this.subWindowEpochs.get(kind) || this.windowStage !== stage) {
+        subWin.offSubWindowClose(closeCb);
+        this.subCloseCallbacks.delete(kind);
+        return false;
+      }
 
       const desc: DetachedWindowDescriptor = {
         kind: kind,
@@ -635,6 +734,7 @@ export class NativeFloatWindow {
         hubId: hubId,
         manager: manager,
         scope: scope,
+        primaryScope: primaryScope,
         machineId: machineId,
         sessionId: sessionId,
         title: title,
@@ -644,17 +744,22 @@ export class NativeFloatWindow {
       this.subWindows.set(kind, subWin);
       this.snapshot = registerDetachedSubwindow(this.snapshot, desc);
       this.syncKindFlags();
+      committed = true;
       return true;
     } catch (_) {
       this.lastErrorCode = 'subwindow_open_failed';
-      await this.closeSubWindow(kind);
       return false;
     } finally {
+      if (!committed && createdWin) {
+        try { createdWin.offSubWindowClose(); } catch (_) {}
+        try { await createdWin.destroyWindow(); } catch (_) {}
+      }
       this.openingKinds.delete(kind);
     }
   }
 
   private handleNativeSubWindowClosed(kind: DetachedWindowKind): void {
+    this.bumpSubWindowEpoch(kind);
     const win = this.subWindows.get(kind);
     const cb = this.subCloseCallbacks.get(kind);
     if (win) {
@@ -666,7 +771,10 @@ export class NativeFloatWindow {
     this.syncKindFlags();
   }
 
-  async closeSubWindow(kind: DetachedWindowKind): Promise<void> {
+  private async closeSubWindowInternal(kind: DetachedWindowKind, bumpEpoch: boolean): Promise<void> {
+    if (bumpEpoch) {
+      this.bumpSubWindowEpoch(kind);
+    }
     const win = this.subWindows.get(kind);
     const cb = this.subCloseCallbacks.get(kind);
     this.subWindows.delete(kind);
@@ -679,54 +787,72 @@ export class NativeFloatWindow {
     this.syncKindFlags();
   }
 
+  async closeSubWindow(kind: DetachedWindowKind): Promise<void> {
+    await this.closeSubWindowInternal(kind, true);
+  }
+
   async toggleSubWindow(request: OpenDetachedSubwindowRequest): Promise<boolean> {
     const existing = this.snapshot.activeSubwindows[request.kind];
     if (existing) {
-      await this.closeSubWindow(request.kind);
-      return false;
+      const targetMachine = request.kind === 'screen' ? request.row.id : request.row.machine;
+      const targetSession = request.kind === 'screen' ? '' : (request.row.session || request.row.id);
+      const targetScope = typeof request.owner.scope === 'function' ? request.owner.scope() : '';
+      const sameTarget = existing.machineId === targetMachine &&
+        existing.sessionId === targetSession &&
+        existing.scope === targetScope;
+      if (sameTarget) {
+        await this.closeSubWindow(request.kind);
+        return false;
+      }
     }
     return await this.openSubWindow(request);
   }
 
   async closeAllSubWindows(): Promise<void> {
+    this.bumpAllSubWindowEpochs();
     const open = listActiveSubwindows(this.snapshot);
     for (const desc of open) {
-      await this.closeSubWindow(desc.kind);
+      await this.closeSubWindowInternal(desc.kind, false);
     }
     for (const kind of Array.from(this.subWindows.keys())) {
-      await this.closeSubWindow(kind);
+      await this.closeSubWindowInternal(kind, false);
     }
     this.rowsByWindowKey.clear();
     this.syncKindFlags();
   }
 
-  async reconcileScope(nextScope: string, nextHubId: string, connectedOrDemo: boolean): Promise<void> {
+  async reconcileScope(nextPrimaryScope: string, nextHubId: string, connectedOrDemo: boolean): Promise<void> {
     if (!connectedOrDemo) {
-      const toClose = subwindowsToCloseOnDisconnect(this.snapshot, nextHubId, nextScope, false);
+      const toClose = subwindowsToCloseOnDisconnect(this.snapshot, nextHubId, nextPrimaryScope, false);
       for (const desc of toClose) {
         await this.closeSubWindow(desc.kind);
       }
       return;
     }
-    const stale = subwindowsToCloseOnScopeChange(this.snapshot, nextScope, nextHubId);
+    const stale = subwindowsToCloseOnScopeChange(this.snapshot, nextPrimaryScope, nextHubId);
     for (const desc of stale) {
       await this.closeSubWindow(desc.kind);
     }
   }
 
-  syncFromModel(model: ClientModel): void {
-    this.registerOwner(model);
-    const scope = typeof model.scope === 'function' ? model.scope() : '';
-    const hubId = model.profile?.id || (model.demo ? 'demo' : '');
-    const stillActive = model.connected || model.demo;
-    if (!stillActive) {
-      const toClose = subwindowsToCloseOnDisconnect(this.snapshot, hubId, scope, false);
-      for (const desc of toClose) {
+  syncFromModel(primaryModel: ClientModel): void {
+    this.registerOwner(primaryModel);
+    const primaryScope = typeof primaryModel.scope === 'function' ? primaryModel.scope() : '';
+    const primaryHubId = primaryModel.profile?.id || (primaryModel.demo ? 'demo' : '');
+    const primaryActive = primaryModel.connected || primaryModel.demo;
+    if (primaryScope && primaryHubId) {
+      const stale = subwindowsToCloseOnScopeChange(this.snapshot, primaryScope, primaryHubId);
+      for (const desc of stale) {
         this.closeSubWindow(desc.kind).catch(() => {});
       }
-    } else {
-      const stale = subwindowsToCloseOnScopeChange(this.snapshot, scope, hubId);
-      for (const desc of stale) {
+    }
+    for (const desc of listActiveSubwindows(this.snapshot)) {
+      const owner = this.ownersByScope.get(desc.scope);
+      const ownerRetired = owner ? (owner as Object as Record<string, Object>)['retired'] === true : true;
+      const ownerActive = !!owner && !ownerRetired && (owner.connected || owner.demo);
+      if (desc.scope === primaryScope && !primaryActive) {
+        this.closeSubWindow(desc.kind).catch(() => {});
+      } else if (!ownerActive) {
         this.closeSubWindow(desc.kind).catch(() => {});
       }
     }
@@ -751,6 +877,8 @@ export class NativeFloatWindow {
   }
 
   async shutdown(): Promise<void> {
+    this.floatEpoch++;
+    this.bumpAllSubWindowEpochs();
     await this.closeAllSubWindows();
     await this.closeFloatPulse();
     this.ownersByScope.clear();

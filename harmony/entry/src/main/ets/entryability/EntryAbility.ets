@@ -339,6 +339,7 @@ export default class EntryAbility extends UIAbility {
     let working = 0;
     let unread = 0;
     let topTitle = '';
+    let topManager = '';
     let topMachine = '';
     let topSession = '';
     for (const row of rows) {
@@ -350,6 +351,7 @@ export default class EntryAbility extends UIAbility {
         needsYou++;
         if (!topTitle) {
           topTitle = row.title || Wire.text(data, 'title') || row.id;
+          topManager = row.manager || model.profile?.manager || '';
           topMachine = row.machine;
           topSession = row.session || row.id;
         }
@@ -367,6 +369,7 @@ export default class EntryAbility extends UIAbility {
       working: working,
       unread: unread,
       topPendingTitle: topTitle,
+      topPendingManager: topManager,
       topPendingMachine: topMachine,
       topPendingSession: topSession
     });

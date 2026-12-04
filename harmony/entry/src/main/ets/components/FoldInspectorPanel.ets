@@ -67,6 +67,7 @@ export struct FoldInspectorPanel {
   @Param floatPulseActive: boolean = false;
   @Param codeWindowPoppedOut: boolean = false;
   @Param screenWindowPoppedOut: boolean = false;
+  @Param screenWindowMachineId: string = '';
   @Param showShortcutHints: boolean = false;
   @Param paneFocused: boolean = false;
   @Param isTriFold: boolean = false;
@@ -1359,14 +1360,14 @@ export struct FoldInspectorPanel {
                       Button({ type: ButtonType.Capsule }) {
                         SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right'))
                           .fontSize('11vp')
-                          .fontColor([this.screenWindowPoppedOut ? Colors.onAction : Colors.link])
+                          .fontColor([this.screenWindowPoppedOut && this.screenWindowMachineId === machine.id ? Colors.onAction : Colors.link])
                       }
                       .constraintSize({ minWidth: 32, minHeight: 32 })
                       .padding({ left: 8, right: 8 })
                       .responseRegion(ButtonStyles.touchRegion(32))
-                      .backgroundColor(this.screenWindowPoppedOut ? Colors.action : Colors.needsWash)
-                      .accessibilityText(tr('workstation_pop_out_screen_title'))
-                      .bindTips(tr('workstation_pop_out_screen_title'))
+                      .backgroundColor(this.screenWindowPoppedOut && this.screenWindowMachineId === machine.id ? Colors.action : Colors.needsWash)
+                      .accessibilityText(tr(this.screenWindowPoppedOut && this.screenWindowMachineId === machine.id ? 'workstation_dock_window' : 'workstation_pop_out_screen_title'))
+                      .bindTips(tr(this.screenWindowPoppedOut && this.screenWindowMachineId === machine.id ? 'workstation_dock_window' : 'workstation_pop_out_screen_title'))
                       .onClick(() => {
                         Haptics.selection();
                         this.onPopOutScreenWindow(machine);

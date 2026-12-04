@@ -549,6 +549,7 @@ test('5. ArkUI V2 wiring, >= 44vp touch targets, a11y labels, EntryAbility hooks
   assert.match(inspector, /fold\.inspector\.float_pulse/);
   assert.match(inspector, /fold\.workbench\.code\.popout/);
   assert.match(inspector, /fold\.workbench\.machine\.popout\./);
+  assert.match(inspector, /screenWindowMachineId === machine\.id/);
   assert.match(inspector, /!this\.isCompactPane/);
   assert.match(inspector, /barTouchRegion\(32\)/);
   assert.match(inspector, /\.accessibilityText\(tr\(/);
@@ -559,6 +560,8 @@ test('5. ArkUI V2 wiring, >= 44vp touch targets, a11y labels, EntryAbility hooks
   assert.match(detachedComp, /Tokens\.controlBar/);
   assert.match(detachedComp, /SessionTools\(/);
   assert.match(detachedComp, /ComputerScreenPage\(/);
+  assert.match(detachedComp, /'profile', 'manager', 'machine', 'session'/);
+  assert.match(detachedComp, /pulseTopManager/);
 
   const entryAbility = readMain('ets/entryability/EntryAbility.ets');
   assert.match(entryAbility, /nativeDesktopStatusBar\.initialize/);
@@ -567,12 +570,17 @@ test('5. ArkUI V2 wiring, >= 44vp touch targets, a11y labels, EntryAbility hooks
   assert.match(entryAbility, /nativeFloatWindow\.bindWindowStage/);
   assert.match(entryAbility, /nativeFloatWindow\.forgetProfile/);
   assert.match(entryAbility, /nativeFloatWindow\.shutdown/);
+  assert.match(entryAbility, /topPendingManager:\s*topManager/);
 
   const indexEts = readMain('ets/pages/Index.ets');
   assert.match(indexEts, /@Monitor\('desktopStatusBar\.quickCommandSignal'\)/);
   assert.match(indexEts, /@Monitor\('desktopStatusBar\.detachCodeSignal'\)/);
+  assert.match(indexEts, /@Monitor\('floatWindow\.codeSubWindowOpen'\)/);
   assert.match(indexEts, /in_chat_screen\.popout/);
+  assert.match(indexEts, /workstation_float_permission_denied/);
+  assert.match(indexEts, /workstation_float_failed/);
   assert.match(indexEts, /canPopOutWindow:\s*this\.canPopOutWindowNow\(\)/);
+  assert.match(indexEts, /screenWindowMachineId:\s*this\.floatWindow\.screenSubWindowMachineId/);
 
   // 4-locale parity & zero collisions with string.json
   const locales = ['base', 'en_US', 'zh_CN', 'ja_JP'];
@@ -595,4 +603,228 @@ test('5. ArkUI V2 wiring, >= 44vp touch targets, a11y labels, EntryAbility hooks
       assert.ok(String(item.value).trim().length > 0, `empty translation for ${item.name} in ${loc}`);
     }
   }
+});
+
+test('6. Regression: secondary directory Hub subwindows survive primary syncFromModel, Float Pulse tracks Hub switch + manager, and toggleSubWindow retargets machines', async () => {
+  const fw = new NativeFloatWindow();
+  const subWins = new Map();
+  let stoppedCount = 0;
+
+  fw.setAdapterForTest({
+    isSessionManagerAvailable: () => true,
+    isFloatViewEnabled: () => true,
+    getFloatViewLimits: () => ({
+      minWidth: 300,
+      minHeight: 160,
+      maxWidth: 900,
+      maxHeight: 600,
+      ratioLimits: [{ minRatio: 1.4, maxRatio: 1.8 }]
+    }),
+    requestFloatViewPermission: async () => true,
+    createFloatView: async () => ({
+      setUIContext: async () => {},
+      setWindowSize: async () => {},
+      start: async () => {},
+      stop: async () => { stoppedCount++; },
+      restoreMainWindow: async () => {},
+      onStateChange: () => {},
+      offStateChange: () => {}
+    }),
+    createSubWindow: async (_stage, name) => {
+      const rec = { name, destroyed: 0 };
+      subWins.set(name, rec);
+      return {
+        loadContent: async () => {},
+        resize: async () => {},
+        moveWindowTo: async () => {},
+        showWindow: async () => {},
+        destroyWindow: async () => { rec.destroyed++; },
+        onSubWindowClose: () => {},
+        offSubWindowClose: () => {}
+      };
+    },
+    getDisplayMetrics: () => ({ widthPx: 2560, heightPx: 1600, density: 2 }),
+    getDeviceType: () => '2in1',
+    showMainWindow: async () => {}
+  });
+  fw.bindWindowStage({ getMainWindowSync: () => ({}) }, {});
+
+  // Ratio limits respected in resolveFloatViewSizePx
+  const ratioSize = mw.resolveFloatViewSizePx({
+    minWidth: 300,
+    minHeight: 160,
+    maxWidth: 900,
+    maxHeight: 600,
+    ratioLimits: [{ minRatio: 1.4, maxRatio: 1.8 }]
+  }, 3);
+  const actualRatio = ratioSize.widthPx / ratioSize.heightPx;
+  assert.ok(actualRatio >= 1.38 && actualRatio <= 1.82, `expected ratio in [1.4, 1.8], got ${actualRatio}`);
+
+  // Primary Hub A owns secondary directory Hub B
+  const primaryModel = makeFakeModel({ hubId: 'hub-primary', manager: 'mgr-main', scope: 'scope:primary' });
+  const secSess = new ResourceRow('s-sec', 'Secondary Session', 'session');
+  secSess.machine = 'm-sec';
+  secSess.manager = 'mgr-sec';
+  const secondaryOwner = makeFakeModel({
+    hubId: 'hub-secondary',
+    manager: 'mgr-sec',
+    scope: 'scope:secondary',
+    sessions: [secSess]
+  });
+
+  assert.equal(await fw.openSubWindow({
+    kind: 'code',
+    owner: secondaryOwner,
+    row: secSess,
+    primaryScope: primaryModel.scope(),
+    primaryHubId: primaryModel.profile.id,
+    windowWidthVp: 1280
+  }), true);
+  assert.equal(fw.codeSubWindowOpen, true);
+
+  // Syncing primaryModel must NOT kill secondaryOwner's active subwindow
+  fw.syncFromModel(primaryModel);
+  assert.equal(fw.codeSubWindowOpen, true);
+  assert.equal(subWins.get('persona_sub_code').destroyed, 0);
+
+  // Switching primary Hub to Hub C closes it cleanly via primaryScope mismatch
+  const newPrimary = makeFakeModel({ hubId: 'hub-c', manager: 'mgr-c', scope: 'scope:c' });
+  fw.syncFromModel(newPrimary);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(fw.codeSubWindowOpen, false);
+  assert.equal(subWins.get('persona_sub_code').destroyed, 1);
+
+  // Per-machine screen popout retargets instead of toggling closed when another machine is chosen
+  const machA = new ResourceRow('m-a', 'Mac A', 'machine');
+  const machB = new ResourceRow('m-b', 'Mac B', 'machine');
+  const screenOwner = makeFakeModel({ hubId: 'hub-primary', scope: 'scope:primary', machines: [machA, machB] });
+  assert.equal(await fw.toggleSubWindow({
+    kind: 'screen', owner: screenOwner, row: machA, primaryScope: 'scope:primary', windowWidthVp: 1280
+  }), true);
+  assert.equal(fw.screenSubWindowMachineId, 'm-a');
+  assert.equal(await fw.toggleSubWindow({
+    kind: 'screen', owner: screenOwner, row: machB, primaryScope: 'scope:primary', windowWidthVp: 1280
+  }), true);
+  assert.equal(fw.screenSubWindowMachineId, 'm-b');
+  assert.equal(await fw.toggleSubWindow({
+    kind: 'screen', owner: screenOwner, row: machB, primaryScope: 'scope:primary', windowWidthVp: 1280
+  }), false);
+  assert.equal(fw.screenSubWindowMachineId, '');
+
+  // Float Pulse updates snapshot hubId/scope + topPendingManager on Hub switch
+  assert.equal(await fw.openFloatPulse({
+    hubId: 'hub-a', scope: 'scope:a', connected: true, needsYou: 1, working: 0, unread: 0,
+    topPendingTitle: 'Task A', topPendingManager: 'mgr-a', topPendingMachine: 'm1', topPendingSession: 's1'
+  }), true);
+  fw.updatePulseSummary({
+    hubId: 'hub-b', scope: 'scope:b', connected: true, needsYou: 1, working: 0, unread: 0,
+    topPendingTitle: 'Task B', topPendingManager: 'mgr-b', topPendingMachine: 'm2', topPendingSession: 's2'
+  });
+  assert.equal(fw.pulseTopManager, 'mgr-b');
+  assert.equal(fw.currentSnapshot().floatViewHubId, 'hub-b');
+  assert.equal(fw.currentSnapshot().floatViewScope, 'scope:b');
+  await fw.forgetProfile('hub-a');
+  assert.equal(fw.floatPulseActive, true, 'forgetting old hub-a must not stop float view now showing hub-b');
+  await fw.forgetProfile('hub-b');
+  assert.equal(fw.floatPulseActive, false);
+  assert.equal(stoppedCount, 1);
+  await fw.shutdown();
+});
+
+test('7. Regression: async epoch guards prevent leaked PixelMaps, orphaned FloatViews, and orphaned SubWindows across forget/shutdown races', async () => {
+  // 7A. NativeDesktopStatusBar concurrent registration + forgetProfile during in-flight createIconPair
+  const bar = new NativeDesktopStatusBar();
+  let resolveIcons;
+  let iconAllocations = 0;
+  let iconReleases = 0;
+  let addCalls = 0;
+  bar.setAdapterForTest({
+    canUseStatusBar: () => true,
+    isCapabilitySupported: async () => true,
+    isScreenLocked: async () => false,
+    createIconPair: () => {
+      iconAllocations++;
+      return new Promise((r) => { resolveIcons = r; });
+    },
+    releaseIconPair: (icons) => { if (icons) iconReleases++; },
+    addToStatusBar: () => { addCalls++; },
+    removeFromStatusBar: () => {},
+    updateStatusBarMenu: () => {},
+    updateStatusBarHoverTips: async () => {},
+    onIconClick: () => {},
+    offIconClick: () => {},
+    onRightMenuClick: () => {},
+    offRightMenuClick: () => {}
+  });
+  const initPromise = bar.initialize({});
+  const syncPromise = bar.syncFromModel(makeFakeModel({ hubId: 'hub-1' }), {});
+  await new Promise((r) => setTimeout(r, 0));
+  // Concurrent forgetProfile happens BEFORE createIconPair resolves
+  await bar.forgetProfile('hub-1', 'hub-1');
+  resolveIcons({ white: { id: 'w' }, black: { id: 'b' } });
+  await Promise.all([initPromise, syncPromise]);
+  assert.equal(iconAllocations, 1, 'concurrent callers must deduplicate createIconPair');
+  assert.equal(addCalls, 0, 'stale registration after forgetProfile must not add to status bar');
+  assert.equal(iconReleases, 1, 'orphaned PixelMap pair must be released immediately');
+  await bar.shutdown();
+
+  // 7B. NativeFloatWindow aborts and destroys orphaned FloatView & SubWindow when closed/unbound mid-await
+  const fw = new NativeFloatWindow();
+  let resolveFvCreate;
+  let resolveSubLoad;
+  let orphanedFvStops = 0;
+  let orphanedSubDestroys = 0;
+  fw.setAdapterForTest({
+    isSessionManagerAvailable: () => true,
+    isFloatViewEnabled: () => true,
+    getFloatViewLimits: () => undefined,
+    requestFloatViewPermission: async () => true,
+    createFloatView: () => new Promise((r) => {
+      resolveFvCreate = () => r({
+        setUIContext: async () => {},
+        setWindowSize: async () => {},
+        start: async () => {},
+        stop: async () => { orphanedFvStops++; },
+        restoreMainWindow: async () => {},
+        onStateChange: () => {},
+        offStateChange: () => {}
+      });
+    }),
+    createSubWindow: async () => ({
+      loadContent: () => new Promise((r) => { resolveSubLoad = r; }),
+      resize: async () => {},
+      moveWindowTo: async () => {},
+      showWindow: async () => {},
+      destroyWindow: async () => { orphanedSubDestroys++; },
+      onSubWindowClose: () => {},
+      offSubWindowClose: () => {}
+    }),
+    getDisplayMetrics: () => ({ widthPx: 1920, heightPx: 1080, density: 2 }),
+    getDeviceType: () => '2in1',
+    showMainWindow: async () => {}
+  });
+  fw.bindWindowStage({ getMainWindowSync: () => ({}) }, {});
+
+  const fvOpenPromise = fw.openFloatPulse({
+    hubId: 'hub-1', scope: 'scope:1', connected: true, needsYou: 0, working: 1, unread: 0,
+    topPendingTitle: '', topPendingManager: '', topPendingMachine: '', topPendingSession: ''
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  await fw.closeFloatPulse();
+  resolveFvCreate();
+  assert.equal(await fvOpenPromise, false);
+  assert.equal(fw.floatPulseActive, false);
+  assert.equal(orphanedFvStops, 1, 'orphaned floatView created after closeFloatPulse must be stopped');
+
+  const sessRow = new ResourceRow('s1', 'Sess', 'session');
+  sessRow.machine = 'm1';
+  const owner = makeFakeModel({ hubId: 'hub-1', scope: 'scope:1', sessions: [sessRow] });
+  const subOpenPromise = fw.openSubWindow({ kind: 'code', owner, row: sessRow, windowWidthVp: 1280 });
+  await new Promise((r) => setTimeout(r, 0));
+  fw.unbindWindowStage();
+  resolveSubLoad();
+  assert.equal(await subOpenPromise, false);
+  assert.equal(fw.codeSubWindowOpen, false);
+  assert.equal(orphanedSubDestroys, 1, 'orphaned subwindow created across unbindWindowStage must be destroyed');
+  await fw.shutdown();
 });

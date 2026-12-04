@@ -1570,6 +1570,8 @@ struct Index {
       kind: kind,
       owner: owner,
       row: row,
+      primaryScope: this.model.scope(),
+      primaryHubId: this.model.profile?.id || '',
       windowWidthVp: this.effectiveWindowWidthVp()
     });
     if (kind === 'code') {
@@ -1585,11 +1587,18 @@ struct Index {
       working: this.floatWindow.pulseWorking,
       unread: this.floatWindow.pulseUnread,
       topPendingTitle: this.floatWindow.pulseTopTitle,
+      topPendingManager: this.floatWindow.pulseTopManager,
       topPendingMachine: this.floatWindow.pulseTopMachine,
       topPendingSession: this.floatWindow.pulseTopSession
     });
-    if (!opened && this.floatWindow.lastErrorCode === 'float_unsupported') {
-      toastCenter.info(tr('workstation_float_unsupported'));
+    if (!opened && this.floatWindow.lastErrorCode) {
+      if (this.floatWindow.lastErrorCode === 'float_unsupported') {
+        toastCenter.info(tr('workstation_float_unsupported'));
+      } else if (this.floatWindow.lastErrorCode === 'float_permission_denied') {
+        toastCenter.error(tr('workstation_float_permission_denied'));
+      } else {
+        toastCenter.error(tr('workstation_float_failed'));
+      }
     }
   }
   private toggleShortcutHud(): void {
@@ -2983,6 +2992,9 @@ struct Index {
     if (this.canDetachCodeNow()) {
       this.handleCodeDetachToggle();
     }
+  }
+  @Monitor('floatWindow.codeSubWindowOpen') floatCodeWindowChanged(): void {
+    this.desktopStatusBar.setCodeDetached(this.floatWindow.codeSubWindowOpen || this.workstationLayout.codeDetached);
   }
   @Monitor('model.conversations', 'model.mainId', 'model.mainMachineId', 'model.sidebarConfig', 'model.connected', 'spacesShown', 'breakpoint', 'collapsed', 'sidebarTaskHistory.revision') conversationsChanged(): void { this.syncConversationRows(); }
   @Monitor('model.appearance') appearanceChanged(): void {
@@ -7176,7 +7188,17 @@ struct Index {
               .onClick(() => {
                 const target = this.inChatScreenRow;
                 this.closeInChatScreen();
-                if (target) void this.togglePopOutWindow('screen', target);
+                if (target) {
+                  const owner = this.model.directoryOwnerFor(target) || this.detailModel;
+                  void this.floatWindow.openSubWindow({
+                    kind: 'screen',
+                    owner: owner,
+                    row: target,
+                    primaryScope: this.model.scope(),
+                    primaryHubId: this.model.profile?.id || '',
+                    windowWidthVp: this.effectiveWindowWidthVp()
+                  });
+                }
               })
               .id('in_chat_screen.popout')
           }
@@ -7425,6 +7447,7 @@ struct Index {
         floatPulseActive: this.floatWindow.floatPulseActive,
         codeWindowPoppedOut: this.floatWindow.codeSubWindowOpen,
         screenWindowPoppedOut: this.floatWindow.screenSubWindowOpen,
+        screenWindowMachineId: this.floatWindow.screenSubWindowMachineId,
         showShortcutHints: this.wide(),
         paneFocused: this.paneFocusRingVisible && this.focusedPane === 'workbench',
         isTriFold: this.isTriFoldPosture(),
