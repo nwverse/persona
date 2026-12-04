@@ -9,6 +9,7 @@ Close, send back or hand up one of the worker tasks you handed out with task_pla
   ],
   "additionalProperties": false,
   "properties": {
+    "delivery_review_key": {"type":"string","description":"Latest changed-delivery re-review request key"},
     "todo_id": {
       "type": "string",
       "description": "the worker's task id, as the supervision message and task_plan's answer give it"

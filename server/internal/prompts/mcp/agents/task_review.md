@@ -159,6 +159,7 @@ Record a supervision verdict. accepted closes after delivery gate; user_check ne
       "type": "boolean",
       "description": "close silently"
     },
+    "delivery_review_key": { "type":"string", "description":"Latest changed-delivery review request key; preserves owner Pass" },
     "user_check": {
       "type": "boolean",
       "description": "owner Pass required"
