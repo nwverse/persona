@@ -18,7 +18,7 @@ on:
       vision_journey:
         description: UI test to run after the vision lane's demo smoke
         type: choice
-        options: [pairing, navigation]
+        options: [pairing, navigation, approvals]
         default: pairing
 permissions:
   contents: read

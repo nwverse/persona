@@ -93,6 +93,17 @@ the main transcript and the photo Agent's pending permission card. In the printe
 `navigation-Dark/` each contain four full simulator framebuffers, the result bundle and its exported
 attachments. The PNGs are named `assistant-main`, `agents-list`, `agent-chat` and `assistant-returned`.
 
+### Approvals
+
+In Apple CI, dispatch the `vision` lane with `vision_journey=approvals`. The
+`persona-vision-approvals` artifact contains five screenshots for each appearance.
+
+Run `PERSONA_VISION_JOURNEY=approvals scripts/ci/apple.sh vision` with the same local Xcode and runtime
+settings as the navigation test. Each appearance cold-launches Assistant with two pending permissions.
+The test allows the command, denies the send request, then opens the Agent through the Needs You ornament.
+It answers the Agent permission and checks each decision against the request ID in the Hub's receipt log.
+The light and dark output directories contain the result bundles and five named screenshots each.
+
 ### Manual demo launch
 
 ```bash

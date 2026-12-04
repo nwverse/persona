@@ -95,6 +95,8 @@ vision_pairing() {
                pairing paired restart-reconnected cold-reconnected ;;
     navigation) vision_journey navigation NavigationTests AssistantAndAgents '' \
                   assistant-main agents-list agent-chat assistant-returned ;;
+    approvals) vision_journey approvals ApprovalJourneyTests Approvals MOCK_ASSISTANT_CARDS \
+                 assistant-before assistant-send assistant-after agent-before agent-after ;;
     *) echo "Unknown vision journey" >&2; return 2 ;;
   esac
 }
