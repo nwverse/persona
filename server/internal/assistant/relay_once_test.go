@@ -203,7 +203,7 @@ func TestSupervisionRelayInDoubtKeepsItsHoldOnlyWhenItWentIn(t *testing.T) {
 // A logical relay can reach the model before it appears in the manager's first transcript read.
 func TestLogicalSupervisionFinishAfterUnconfirmedSend(t *testing.T) {
 	for _, queued := range []bool{false, true} {
-		for _, state := range []string{"landed", "legacy_echo", "absent", "other_id", "no_id", "owner_paste", "newer_input", "owner_spoke", "turn_ended", "promoted"} {
+		for _, state := range []string{"landed", "legacy_echo", "absent", "other_id", "no_id", "owner_paste", "newer_input", "owner_spoke", "owner_spoke_ended", "owner_spoke_promoted", "turn_ended", "promoted"} {
 			t.Run(fmt.Sprintf("queued=%v/%s", queued, state), func(t *testing.T) {
 				store := &memStore{}
 				s, f := newQuietServiceOn(t, store)
@@ -269,24 +269,26 @@ func TestLogicalSupervisionFinishAfterUnconfirmedSend(t *testing.T) {
 						t.Fatalf("a different delivery with the same words confirmed the relay: arrived=%v err=%v", arrived, err)
 					}
 				}
-				switch state {
-				case "owner_spoke":
+				spoke := strings.HasPrefix(state, "owner_spoke")
+				if spoke {
 					s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})
-				case "turn_ended":
+				}
+				switch state {
+				case "turn_ended", "owner_spoke_ended":
 					s.endSupervisionTurn(ctx, "conv1", time.Now(), false)
-				case "promoted":
+				case "promoted", "owner_spoke_promoted":
 					if err := s.promoteSupervision("conv1"); err != nil {
 						t.Fatal(err)
 					}
 				}
 				receipt, err := s.toolSupervisionFinish(ctx, "conv1", json.RawMessage(`{"visibility":"silent","summary":"Checked the example task."}`))
-				if state == "landed" || state == "legacy_echo" {
-					if err != nil || !strings.Contains(receipt, `"visibility":"silent"`) || !s.supervising("conv1") {
+				if state == "landed" || state == "legacy_echo" || state == "owner_spoke" {
+					if err != nil || !strings.Contains(receipt, `"visibility":"silent"`) || s.supervising("conv1") == spoke {
 						t.Fatalf("late delivery did not keep its supervision hold: result %q, error %v", receipt, err)
 					}
 					restarted, _ := newQuietServiceOn(t, store)
-					if !restarted.supervising("conv1") {
-						t.Fatal("verified supervision hold was lost on restart")
+					if restarted.supervising("conv1") == spoke {
+						t.Fatal("verified supervision push state changed after restart")
 					}
 				} else if err == nil {
 					t.Fatalf("%s allowed a silent finish: %s", state, receipt)
