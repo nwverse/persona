@@ -37,13 +37,16 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		Permission                 json.RawMessage `json:"default_permission_mode"`
 		Readonly                   json.RawMessage `json:"readonly_mode"`
 		OrchestrationPolicyRaw     json.RawMessage `json:"orchestration_policy"`
-		MinutesRetention           json.RawMessage `json:"minutes_days"`
-		TranscriptionMode          json.RawMessage `json:"meeting_transcription_default"`
-		Glossary                   json.RawMessage `json:"meeting_glossary"`
-		TranscriptionExtension     json.RawMessage `json:"meeting_transcription_extension"`
-		DictationMode              json.RawMessage `json:"dictation_transcription_mode"`
-		DictationExtension         json.RawMessage `json:"dictation_transcription_extension"`
-		TodosV2QuietHoursPatch     json.RawMessage `json:"todos_v2_quiet_hours"`
+		// Supervision prompts are saved only after the persona_settings approval. Keep ignoring these keys here.
+		LeaderAcceptancePromptIgnored json.RawMessage `json:"leader_acceptance_prompt"`
+		AutoReviewFocusPromptIgnored  json.RawMessage `json:"auto_review_focus_prompt"`
+		MinutesRetention              json.RawMessage `json:"minutes_days"`
+		TranscriptionMode             json.RawMessage `json:"meeting_transcription_default"`
+		Glossary                      json.RawMessage `json:"meeting_glossary"`
+		TranscriptionExtension        json.RawMessage `json:"meeting_transcription_extension"`
+		DictationMode                 json.RawMessage `json:"dictation_transcription_mode"`
+		DictationExtension            json.RawMessage `json:"dictation_transcription_extension"`
+		TodosV2QuietHoursPatch        json.RawMessage `json:"todos_v2_quiet_hours"`
 	}
 	var raw json.RawMessage
 	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
@@ -106,6 +109,15 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if in.MaxReworkRounds != nil || jsonHasKey(raw, "max_rework_rounds") {
 		if in.MaxReworkRounds == nil || !validMaxReworkRounds(*in.MaxReworkRounds) {
 			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_max_rework_rounds", i18n.Args{"max": maxTotalReworkRounds}))
+			return
+		}
+		if !s.explicitSettingsTarget(w, r) {
+			return
+		}
+	}
+	if in.AutopullIdleDirections != nil || jsonHasKey(raw, "autopull_idle_directions") {
+		if in.AutopullIdleDirections == nil {
+			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_autopull_idle_directions"))
 			return
 		}
 		if !s.explicitSettingsTarget(w, r) {
@@ -239,6 +251,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.AutoSupervisionMode != "" && !slices.Contains(supervisionModes, in.AutoSupervisionMode) {
 		apierr.Write(w, http.StatusBadRequest, errors.New("auto_supervision_mode must be all, outcomes or off"))
+		return
+	}
+	if in.AgentCardSupervision != "" && !slices.Contains(agentCardSupervisionScopes, in.AgentCardSupervision) {
+		apierr.Write(w, http.StatusBadRequest, errors.New("agent_card_supervision must be off, main_only, supervised or all"))
 		return
 	}
 	if in.TodosV2AutoSeen != "" && !slices.Contains(todosV2AutoSeenModes, in.TodosV2AutoSeen) {
@@ -481,6 +497,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			n := *in.MaxReworkRounds
 			v.MaxReworkRounds = &n
 		}
+		if in.AutopullIdleDirections != nil {
+			b := *in.AutopullIdleDirections
+			v.AutopullIdleDirections = &b
+		}
 		if in.RecordingDays != nil { // the old name: a client from before #16412 sets the audio's days
 			v.RecordingAudioDays = in.RecordingDays
 		}
@@ -623,8 +643,16 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.CloseEndedTerminals != nil {
 			v.CloseEndedTerminals = in.CloseEndedTerminals
 		}
-		if in.AgentCardsToOwner != nil {
+		if in.AgentCardSupervision != "" {
+			// The scope wins over the older switch in the same body, and keeps it in step for older readers.
+			toOwner := in.AgentCardSupervision == agentCardSupervisionOff
+			v.AgentCardSupervision, v.AgentCardsToOwner = in.AgentCardSupervision, &toOwner
+		} else if in.AgentCardsToOwner != nil {
 			v.AgentCardsToOwner = in.AgentCardsToOwner
+			v.AgentCardSupervision = agentCardSupervisionMainOnly
+			if *in.AgentCardsToOwner {
+				v.AgentCardSupervision = agentCardSupervisionOff
+			}
 		}
 		if in.AgentAutoNaming != nil {
 			v.AgentAutoNaming = in.AgentAutoNaming

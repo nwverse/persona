@@ -647,6 +647,13 @@ func (r *reading) parked() (placement, bool) {
 	if sv == nil || sv.State != reviewParked || sv.Parked == nil {
 		return placement{}, false
 	}
+	if at := sv.Parked.FollowUpAt; !at.IsZero() && !r.now.Before(at) && sv.Parked.Handoff == nil {
+		p := r.at(assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonOwnerDecides)
+		p.Line = line(assistantwire.TodoLineKeyDecision, "text", sv.Parked.Reason)
+		p.Since = utc(at)
+		p.wait = buildParkedWait(sv)
+		return p, true
+	}
 	reason := assistantwire.TodoReasonParked
 	if sv.Parked.WaitingOn == parkSomeoneElse {
 		reason = assistantwire.TodoReasonSomeoneElse
@@ -800,8 +807,8 @@ func (r *reading) waiting() (placement, bool) {
 		p := r.at(assistantwire.TodoPhaseWaiting, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonSomeoneElse)
 		p.Line, p.Since = line(assistantwire.TodoLineKeyRunWaits, "run", rn.title(), "on", waitsOn(*rn.s)), utc(rn.since())
 		// When the hub looks next ranks it; that moment passing changes nothing by itself, as a park's end does not.
-		if w := rn.s.Work.WakeAt; w != nil {
-			p.wake = *w
+		if w := rn.s.Work.WakeAt; !w.IsZero() {
+			p.wake = w
 		}
 		p.wait = buildRunWaitsWait(rn)
 		return p, true
@@ -1048,7 +1055,7 @@ func moments(f *Facts, now time.Time) []time.Time {
 		if reset := usageLimitReset(s); reset != nil {
 			add(reset.Add(usageLimitGrace))
 		}
-		if w := s.Work; w != nil && w.On == proto.WaitTransient && w.WakeAt != nil {
+		if w := s.Work; w != nil && w.On == proto.WaitTransient && !w.WakeAt.IsZero() {
 			add(w.WakeAt.Add(retryGrace))
 		}
 	}

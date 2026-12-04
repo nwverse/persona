@@ -206,7 +206,16 @@ func (s *Service) deliverExternalOwner(ctx context.Context, work w.ExternalInbox
 		})
 		return s.recordExternalDelivery(ctx, work, *dest, true, !seen)
 	}
-	text := s.renderExternalUpdate(ctx, work.ExternalInboxEvent)
+	body, err := s.budgetExternalInboxEvent(ctx, dest.Machine, dest.Session, work.Key, "forwarded", work.ExternalInboxEvent)
+	if err != nil {
+		return err
+	}
+	if body == firstNonEmpty(work.Payload, work.Summary) {
+		delivery := work.ExternalInboxEvent
+		delivery.Summary = body
+		body = externalUpdateText(delivery)
+	}
+	text := s.renderExternalUpdateBody(ctx, work.ExternalInboxEvent, body)
 	dest.Tried = true
 	if err := save(); err != nil {
 		dest.Tried = false
@@ -391,6 +400,21 @@ func (s *Service) foldExternalChatter(ctx context.Context, work w.ExternalInboxW
 }
 
 func (s *Service) renderExternalUpdate(ctx context.Context, work w.ExternalInboxEvent) string {
+	return s.renderExternalUpdateBody(ctx, work, externalUpdateText(work))
+}
+
+func (s *Service) renderExternalUpdateBody(ctx context.Context, work w.ExternalInboxEvent, body string) string {
 	return prompts.RenderExternalInboxUpdate(prompts.ExternalInboxUpdate{Language: answerLanguage(s.hello(ctx).Locale),
-		Event: work.Key, Summary: externalUpdateText(work), URL: work.URL})
+		Event: work.Key, Summary: body, URL: work.URL})
+}
+
+func (s *Service) budgetExternalInboxEvent(ctx context.Context, machine, session, key, status string, work w.ExternalInboxEvent) (string, error) {
+	return s.budgetSystemEvent(ctx, machine, session, externalInboxSystemEvent(key, status, work))
+}
+
+func externalInboxSystemEvent(key, status string, work w.ExternalInboxEvent) systemEvent {
+	return systemEvent{
+		budget: eventExternalBytes, key: key, title: work.Title, source: string(work.Ref.Provider), status: status,
+		link: work.URL, payload: firstNonEmpty(work.Payload, work.Summary),
+	}
 }

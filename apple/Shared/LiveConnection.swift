@@ -78,6 +78,10 @@ nonisolated enum ServerEvent: Sendable {
     case savedPrompts(manager: String?)
     /// An invalidation for the assistant's starred snapshots. The event does not carry saved text.
     case starredMessages(manager: String?)
+    /// The assistant notification log changed: clients re-read `GET /api/v1/assistant/notifications`.
+    case assistantNotifications(manager: String?)
+    /// The hub's Low-Distraction Mode (push grading) switch changed (`push_grading`).
+    case pushGrading(enabled: Bool)
     /// Content-free invalidation for one logical conversation's Conversation Topics board.
     case conversationTopics(conversation: String, version: Int64)
     /// An assistant's settings or Labs switches changed on another device (`assistant_settings`): re-read `GET /api/v1/assistant`.
@@ -151,6 +155,7 @@ nonisolated enum ServerEvent: Sendable {
         var history: String?
         var fromSeq: Int?
         var toSeq: Int?
+        var clearFloorSeq: Int?
         var text: String?
         var status: SessionStatus?
         var interaction: Interaction?
@@ -232,12 +237,15 @@ nonisolated enum ServerEvent: Sendable {
         var spaceOrder: JSONValue?
         /// `conversation_topics` invalidation version; raw so another event's `version` cannot break envelope decoding.
         var version: JSONValue?
+        /// `push_grading` switch state; raw so another event's `enabled` cannot break envelope decoding.
+        var enabled: JSONValue?
 
         enum CodingKeys: String, CodingKey {
+            case clearFloorSeq = "clear_floor_seq"
             case type, machines, sessions, live, upsert, remove, revision, items, backlog, text, status, interaction, id, name, args, event, message, error, revs, fleet, history
             case features, epoch, seq, full, cols, rows, data, unsupported, state, desktops, mesh, channel, build, update, item, view, action, key, conversation, plan
             case plugin, badge, invalidate, cwd, dirs, git, operation, auth, source, conversations, account, reason, answers, resolution, manager
-            case effective, changed, since, version
+            case effective, changed, since, version, enabled
             case spaceOrder = "space_order"
             case answeredBy = "answered_by", createdAt = "created_at", recordingID = "recording_id"
             case extensionID = "extension"
@@ -297,7 +305,7 @@ nonisolated enum ServerEvent: Sendable {
         case "items":
             guard let key else { return nil }
             return .items(key, e.items ?? [], backlog: e.backlog ?? false, hasMore: e.hasMore,
-                          span: ItemSpan(history: e.history, from: e.fromSeq, to: e.toSeq), moreAfter: e.moreAfter ?? false,
+                          span: ItemSpan(history: e.history, from: e.fromSeq, to: e.toSeq, clearFloorSeq: e.clearFloorSeq), moreAfter: e.moreAfter ?? false,
                           tailBranches: e.tailBranches)
         case "screen":
             guard let key else { return nil }
@@ -342,6 +350,8 @@ nonisolated enum ServerEvent: Sendable {
         case "todos": return .todos
         case "assistant_saved_prompts": return .savedPrompts(manager: e.manager?.string)
         case "assistant_starred": return .starredMessages(manager: e.manager?.string)
+        case "assistant_notifications": return .assistantNotifications(manager: e.manager?.string)
+        case "push_grading": return .pushGrading(enabled: e.enabled?.bool ?? false)
         case "conversation_topics":
             guard let conversation = e.conversation, !conversation.isEmpty else { return nil }
             let version = e.version?.int.map(Int64.init) ?? 0
@@ -433,7 +443,7 @@ nonisolated extension ServerEvent {
         case .sendReceipt(let receipt): var receipt = receipt; receipt.key.group = group; return .sendReceipt(receipt)
         case .sessionsList, .hello, .interactionResolved, .interactionResolvedOccurrence, .interactionReanswered, .toolCall, .revs, .lark, .messaging, .agents, .inbox, .fleet, .hubUpdate, .desktops, .todos,
              .personas, .look, .managers, .directions, .healthIntake, .healthItems, .healthStrength, .assistantPages, .assistantFeed, .assistantView, .assistantViewAction, .assistantViewBlock, .taskPlan, .pluginBadge,
-             .extensionInvalidate, .fsChanged, .extensionOperation, .extensionAuth, .meetingLive, .urgentCall, .savedPrompts, .starredMessages, .assistantSettings,
+             .extensionInvalidate, .fsChanged, .extensionOperation, .extensionAuth, .meetingLive, .urgentCall, .savedPrompts, .starredMessages, .assistantNotifications, .pushGrading, .assistantSettings,
              .conversationTopics, .textLookupChanged: return self
         }
     }
@@ -707,10 +717,11 @@ final class LiveConnection {
     /// background), so `HubLink.api` and `VoiceDeps.live` target that hub without opening the main WebSocket while
     /// suspended.
     func adoptRoute(_ picked: ServerConfig) {
-        guard state == .idle, picked != config else { return }
+        let resolved = credential?(picked) ?? picked
+        guard state == .idle, resolved != config else { return }
         cursor = EventCursor()
-        config = picked
-        onRoute?(picked)
+        config = resolved
+        onRoute?(resolved)
     }
 
     private func finishRoute(_ result: Result<ServerConfig?, Error>) {
@@ -1130,7 +1141,8 @@ final class LiveConnection {
         let client = RequestClientMetadata.current
         send(["type": "client_hello", "locale": LanguageStore.shared.launched,
               "features": Self.helloFeatures(client) + (followsMessaging ? [Self.larkViaMessagingFeature] : []),
-              "platform": client.platform, "version": client.version, "os": AppVersion.helloOS])
+              "platform": client.platform, "version": client.version, "os": AppVersion.helloOS,
+              "client_protocol": HubCompat.clientProtocol, "min_hub_protocol": HubCompat.minHubProtocol])
     }
 
     /// The app's Feishu screens follow the hub's `messaging` events (a messaging source, #2138), so the legacy `lark`

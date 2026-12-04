@@ -82,6 +82,9 @@ func codexStartHerdr(t *testing.T, delay time.Duration) (*Node, *fakeHerdr, stri
 			user, _ := json.Marshal(map[string]any{"timestamp": now, "type": "event_msg", "payload": map[string]any{"type": "item_completed",
 				"item": map[string]any{"type": "UserMessage", "id": "u1", "content": []any{map[string]any{"type": "text", "text": prompt}}}}})
 			_ = os.WriteFile(filepath.Join(dir, "rollout-2026-11-02T10-00-00-"+startThread+".jsonl"), []byte(string(meta)+"\n"+string(user)+"\n"), 0o600)
+			// The start's first look at the home, before this file, is cached for rolloutScanInterval (5 s): as
+			// writeWaitRollout does, let its next look see the rollout instead of waiting the cache out.
+			clearRolloutCache(filepath.Join(home, ".codex"))
 		}()
 	})
 	return n, f, cwd, &cmds

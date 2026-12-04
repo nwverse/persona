@@ -370,6 +370,9 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 		return "", err
 	}
 	if ix, ok := s.pendingIx(strings.TrimSpace(a.InteractionID)); ok {
+		if in, watch := parkWatchReviewInput(ix); watch {
+			return s.answerParkWatchCard(ctx, self, ix, in, a.Machine, a.SessionID, a.Allow, a.Reason)
+		}
 		todo, routed := s.routedTo(ix.ID, self, s.isMain(ctx, self))
 		cfg := s.settings(ctx)
 		// The durable route is the reviewer's authority. activeInternalCard is the
@@ -579,7 +582,7 @@ func interactionAnswerRaw(ix proto.Interaction, legacy, structured json.RawMessa
 		}
 		if ix.Kind != proto.IxScreen {
 			for _, q := range ix.Questions {
-				if q.Question != *item.Question {
+				if q.Question != *item.Question || len(q.Options) == 0 {
 					continue
 				}
 				for j, option := range item.Options {
@@ -628,7 +631,13 @@ func (s *Service) answerApprovalCard(ctx context.Context, self string, ix proto.
 		return "", errors.New("allow is required for a permission or plan card: true allows the tool (approves the plan), false denies it")
 	}
 	if *allow {
-		if why := userApproval(ix); why != "" && !(s.internalCard(ix) && s.inputCardSource(ix, false) == cardConfirmOutbound) {
+		// A watch command is checked by what it runs: the task's own words on its card (a reply it waits for) are not an
+		// action the command takes.
+		checked := ix
+		if _, ok := parkWatchReviewInput(ix); ok {
+			checked.Summary = ""
+		}
+		if why := userApproval(checked); why != "" && !(s.internalCard(ix) && s.inputCardSource(ix, false) == cardConfirmOutbound) {
 			if todo == "" {
 				return "", fmt.Errorf("interaction %s %s: only the user decides it; hand it to them with ask_escalate (interaction_id %s), with your recommendation", ix.ID, why, ix.ID)
 			}
@@ -791,8 +800,8 @@ func interactionEnded(id, status string) error {
 
 // interactionAnswers checks a question's answers against the questions themselves: every question answered, by the
 // wording it was asked, with options it offers (an option written out with its description counts as its label,
-// optionLabel). A multi-select takes several labels and becomes the app's own form, "A, B". Free text is refused: the
-// user answers that in the app, or through agent_send.
+// optionLabel). A multi-select takes several labels and becomes the app's own form, "A, B". A question without
+// offered options takes exactly one nonempty text answer, preserved as written.
 func interactionAnswers(ix proto.Interaction, args json.RawMessage) (map[string]string, error) {
 	var raw map[string]json.RawMessage
 	if len(args) == 0 || json.Unmarshal(args, &raw) != nil {
@@ -812,6 +821,21 @@ func interactionAnswers(ix proto.Interaction, args json.RawMessage) (map[string]
 		v, ok := raw[q.Question]
 		if !ok {
 			return nil, fmt.Errorf("every question needs an answer, %q has none (options: %s)", q.Question, optionLabels(q))
+		}
+		if len(q.Options) == 0 {
+			var text string
+			if json.Unmarshal(v, &text) != nil {
+				var texts []string
+				if json.Unmarshal(v, &texts) != nil || len(texts) != 1 {
+					return nil, fmt.Errorf("%q takes exactly one text answer", q.Question)
+				}
+				text = texts[0]
+			}
+			if strings.TrimSpace(text) == "" {
+				return nil, fmt.Errorf("%q needs a nonempty text answer", q.Question)
+			}
+			answers[q.Question] = text
+			continue
 		}
 		var one string
 		var many []string

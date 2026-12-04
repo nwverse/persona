@@ -73,6 +73,7 @@ example, a note named `meeting.log` stays in the archive. Socket and FIFO entrie
 | `managers/*/.manager-updates/` | [Manager updater](../../server/internal/managerupdate/transaction.go) | Yes | No | Independent Manager update transactions and their retained preimages. |
 | `managers/*/controlled-upgrade/` | [Controlled upgrades](../../server/internal/upgrade/install_state.go) | Yes | No | A standalone Manager's install journal, compatibility diagnostic, and stopped database snapshots with restore manifests. |
 | `managers/*/update/development-manager/run.lock` | [Manager supervisor](../../server/internal/managerupdate/development.go) | No | No | Supervisor process lock for the Manager's development worker. |
+| `managers/*/update/development-manager/retry.json` | [Manager supervisor](../../server/internal/managerupdate/development.go) | No | No | Temporary retry deadline for the candidate digest, shared by the serving Manager and its supervisor. |
 | `managers/*/update/development-manager/worker-*` | [Manager supervisor](../../server/internal/managerupdate/development.go) | No | No | Per-process Manager worker coordination and staging. |
 | `managers/*/extensions/cache/` | [Extension Manager](../../server/internal/extmgr/extension_market.go) | No | No | Download cache for a local Manager's extensions. |
 | `managers/*/extensions/run/` | [Extension Manager](../../server/internal/extmgr/extension_sandbox.go) | No | No | Local Manager's transient extension process directories. |
@@ -98,6 +99,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | Path | Owner or source | Hub-version-coupled | Upgrade backup | Purpose |
 | --- | --- | --- | --- | --- |
 | `task-workspaces/` | [Node task execution](../../server/internal/node/task_workspace.go) | No | No | Node-managed worktrees, private Git objects, and task execution state survive a Hub upgrade in place. |
+| `start-evidence/` | [Node start diagnostics](../../server/internal/node/startevidence_bundle.go) | No | No | Capped local bundles (start script, pane capture, record) kept after a failed Agent start for diagnosis; safe to delete. |
 | `repos/` | [Node Git mirrors](../../server/internal/node/repo_mirror.go) | No | No | Git mirrors owned and refreshed by the Node independently of the Hub. |
 | `runtime-packages/` | [Node Agent bridges](../../server/internal/node/opencodebridge.go) | No | No | Agent bridge packages installed and managed by the Node. |
 | `cache/` | [Hub, Manager, and Node](../../server/internal/identity/paths.go) | No | No | Derived images, media, downloads, and package caches can be fetched or rebuilt. |
@@ -105,7 +107,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `run/` | [Hub edge and local services](../../server/internal/hub/hub_edge.go) | No | No | Runtime sockets and live process coordination are recreated on restart. |
 | `update/` | [Hub updater](../../server/internal/update/install.go) | Yes | No | Hub updater staging, journals, and earlier development snapshots. |
 | `controlled-upgrade/` | [Controlled upgrades](../../server/internal/upgrade/install_state.go) | Yes | No | The installation's live commit fence and private recovery checklist. These survive rollback in place. |
-| `controlled-upgrade/backups/` | [Controlled upgrades](../../server/internal/upgrade/cutover.go) | Yes | No | Three private cutover snapshots with selected database dumps, configuration, keys, and the local restore manifest. They survive rollback in place. |
+| `controlled-upgrade/backups/` | [Controlled upgrades](../../server/internal/upgrade/cutover.go) | Yes | No | Three private cutover snapshots with selected database dumps, matching executables, configuration, keys, and the local restore manifest. They survive rollback in place. |
 | `backups/` | [Backup and recovery tooling](../../server/internal/operations/recovery/recovery.go) | No | No | Previous backups and database exports have their own retention. |
 | `releases/` | [Release tooling](../../scripts/operations/operation_lock.py) | Yes | No | Retained release artifacts and release locks have their own lifecycle. |
 | `web.prev/` | [Hub updater](../../server/internal/update/webdev.py) | Yes | No | Previous Web override. Only an active Web target or an explicitly configured source here is collected. |

@@ -23,7 +23,18 @@ import { Haptics } from '../platform/Haptics';
 import { workspaceGridColumns, workspaceGridGutter, workspaceHorizontalPadding } from '../core/WorkspaceGrid';
 import { isHubPageHidden } from '../core/HubModules';
 import { InboxKBChatLink, parseInboxKBChat } from '../core/KBChatInbox';
+import type { InboxBulkActionKind, InboxDocChange, InboxDueKind, InboxItemTarget } from '../core/InboxActions';
+import { canMergeCount, normalizeInboxBulkTier } from '../core/InboxActions';
 import { ConnectorThreadSheet } from './ConnectorThreadSheet';
+import {
+  InboxDraftReplySheet,
+  InboxRulesSheet,
+  InboxSameMatterSheet,
+  InboxThreadTreeCard,
+  InboxTodoDueSheet,
+  InboxTriageBannerCard
+} from './InboxActionsViews';
+import { toastCenter } from '../models/ToastCenter';
 import { PersonaStatusPill } from '../design/NormalizedPrimitives';
 
 const MAX_IMAGE_PIXELS: number = 40000000;
@@ -259,6 +270,7 @@ export struct InboxWorkspacePage {
   @Event onOpenResource: (row: ResourceRow) => void = (_row: ResourceRow) => {};
   @Event onHandoff: (row: ResourceRow) => void = (_row: ResourceRow) => {};
   @Event onLink: (address: string) => void = (_address: string) => {};
+  @Event onOpenTriageSettings: () => void = () => {};
   @Local environment: NativeEnvironment = nativeEnvironment;
   @Local private paneWidth: number = 0;
   @Local workspace: InboxWorkspace = new InboxWorkspace();
@@ -275,6 +287,15 @@ export struct InboxWorkspacePage {
   @Local detailOpen: boolean = false;
   @Local sheetOpen: boolean = false;
   @Local connectorThreadOpen: boolean = false;
+  @Local todoDueOpen: boolean = false;
+  @Local todoDueTargets: InboxItemTarget[] = [];
+  @Local sameMatterOpen: boolean = false;
+  @Local sameMatterItem: Record<string, Object> = {};
+  @Local rulesOpen: boolean = false;
+  @Local rulesInitialTab: 'rules' | 'mutes' = 'rules';
+  @Local rulesSeedItem: Record<string, Object> | null = null;
+  @Local draftReplyOpen: boolean = false;
+  @Local draftReplyItemId: string = '';
   @Local activeSheet: string = '';
   @Local handoffText: string = '';
   @Local pickerBusy: boolean = false;
@@ -476,13 +497,15 @@ export struct InboxWorkspacePage {
 
   private confirmReply(): void {
     const value = this.workspace.replyDraft.trim();
-    if (!value || !this.workspace.canReplyToItem() || !this.workspace.canWrite()) return;
+    const changes = this.workspace.pendingReplyChanges.slice();
+    if ((!value && !changes.length) || !this.workspace.canReplyToItem() || !this.workspace.canWrite()) return;
     const fingerprint = this.workspace.replyConfirmationSnapshot(value);
-    const message = this.workspace.replyAccountLabel() + '\n' + this.workspace.replyRecipient() + '\n\n' + value;
+    const changesSummary = changes.length ? '\n\n' + changes.map((c: InboxDocChange) => '• ' + c.label).join('\n') : '';
+    const message = this.workspace.replyAccountLabel() + '\n' + this.workspace.replyRecipient() + (value ? '\n\n' + value : '') + changesSummary;
     this.getUIContext().showAlertDialog({ title: tr('confirm_send'), message: message,
       primaryButton: { value: tr('cancel'), action: () => {} },
       secondaryButton: { value: tr('send'), action: () => {
-        if (fingerprint === this.workspace.replyConfirmationSnapshot(value)) this.workspace.replyInbox(value, fingerprint).then((changed: boolean) => this.acknowledged(changed));
+        if (fingerprint === this.workspace.replyConfirmationSnapshot(value)) this.workspace.replyInbox(value, fingerprint, changes).then((changed: boolean) => this.acknowledged(changed));
       } } });
   }
 
@@ -642,11 +665,188 @@ export struct InboxWorkspacePage {
             .onClick(() => this.workspace.accountFilter = value)
         }, (value: string) => value)
       }
+      MenuItem({ content: tr('inbox_select') })
+        .selected(this.workspace.selecting)
+        .selectIcon(true)
+        .onClick(() => { Haptics.tap(); this.workspace.toggleSelecting(); })
+        .id('inbox.menu.select')
+      MenuItem({ content: tr('inbox_bulk_clear_tier') })
+        .enabled(this.canClearTierInView() && !this.workspace.actionBusy)
+        .onClick(() => { void this.clearTierInView(); })
+        .id('inbox.menu.clear_tier')
+      MenuItem({ content: tr('inbox_rules_title') })
+        .onClick(() => { Haptics.tap(); this.rulesInitialTab = 'rules'; this.rulesSeedItem = null; this.rulesOpen = true; })
+        .id('inbox.menu.rules')
+      MenuItem({ content: tr('inbox_mutes_title') })
+        .onClick(() => { Haptics.tap(); this.rulesInitialTab = 'mutes'; this.rulesSeedItem = null; this.rulesOpen = true; })
+        .id('inbox.menu.mutes')
       if (!this.toolbarActions) {
         MenuItem({content:tr('refresh')}).enabled(!this.workspace.loading).onClick(() => this.refreshList())
         if (this.model.mailModuleAllowed()) MenuItem({content:tr('compose')}).enabled(this.workspace.canComposeMail()).onClick(() => this.openMailCompose())
       }
     }.width(Tokens.popupWidth)
+  }
+
+  private visibleInboxIds(): string[] {
+    return this.workspace.filteredItems
+      .filter((r: ResourceRow) => r.kind === 'inbox' && !!r.id)
+      .map((r: ResourceRow) => r.id);
+  }
+
+  private openDraftReplyFor(row: ResourceRow): void {
+    Haptics.tap();
+    if (!row.id) return;
+    this.draftReplyItemId = row.id;
+    this.draftReplyOpen = true;
+  }
+
+  private openSameMatterFor(item: Record<string, Object>): void {
+    Haptics.tap();
+    this.sameMatterItem = item;
+    const id = Wire.text(item, 'id');
+    if (id && this.workspace.selected.id !== id) {
+      void this.workspace.loadTree('inbox', id);
+    }
+    this.sameMatterOpen = true;
+  }
+
+  private openTodoDueFor(targets: InboxItemTarget[]): void {
+    if (!targets.length) return;
+    Haptics.tap();
+    this.todoDueTargets = targets;
+    this.todoDueOpen = true;
+  }
+
+  private async confirmTodoDue(dueKind: InboxDueKind, pickedAt: Date): Promise<void> {
+    const targets = this.todoDueTargets.slice();
+    if (!targets.length) return;
+    const reply = await this.workspace.addTodos(targets, dueKind, pickedAt);
+    if (reply) {
+      this.todoDueOpen = false;
+      this.workspace.exitSelecting();
+      Haptics.success();
+      const count = reply.todos.length || targets.length;
+      const undoItems = reply.undoItems.slice();
+      toastCenter.success(
+        tr('inbox_todos_added_toast').replace('{count}', String(count)),
+        undoItems.length ? tr('undo') : '',
+        undoItems.length ? () => {
+          void this.workspace.undoTodos(undoItems).then((ok: boolean) => {
+            if (ok) toastCenter.info(tr('inbox_todo_undone_toast'));
+          });
+        } : undefined
+      );
+    }
+  }
+
+  private async mergeSelected(): Promise<void> {
+    const targets = this.workspace.selectedItemTargets();
+    if (!canMergeCount(targets.length)) return;
+    const reply = await this.workspace.mergeItems(targets);
+    if (reply) {
+      this.workspace.exitSelecting();
+      Haptics.success();
+      const undoId = reply.undoId;
+      toastCenter.success(
+        tr('inbox_merged_toast').replace('{count}', String(targets.length)),
+        undoId ? tr('undo') : '',
+        undoId ? () => {
+          void this.workspace.undoMerge(undoId).then((ok: boolean) => {
+            if (ok) toastCenter.info(tr('inbox_merge_undo'));
+          });
+        } : undefined
+      );
+    }
+  }
+
+  private async bulkSelected(action: InboxBulkActionKind): Promise<void> {
+    const targets = this.workspace.selectedItemTargets();
+    if (!targets.length) return;
+    const reply = await this.workspace.bulkAction(action, targets);
+    if (reply) {
+      this.workspace.exitSelecting();
+      Haptics.success();
+      if (action === 'done' || action === 'dismiss') {
+        const undoIds = reply.undoIds.length ? reply.undoIds.slice() : reply.ids.slice();
+        if (undoIds.length) {
+          toastCenter.success(
+            tr(action === 'done' ? 'inbox_bulk_done' : 'inbox_bulk_dismiss') + ' · ' + String(undoIds.length),
+            tr('undo'),
+            () => { void this.workspace.bulkAction('reopen', undefined, undoIds); }
+          );
+        }
+      }
+    }
+  }
+
+  private async runDoneBatchForRow(row: ResourceRow): Promise<void> {
+    if (row.kind !== 'inbox' || !row.id) return;
+    const targetDone = !this.workspace.isHandled(row);
+    const res = await this.workspace.doneBatch(targetDone, [this.workspace.itemTargetFor(row)]);
+    if (res) Haptics.success();
+  }
+
+  private resolvedClearTier(): string | null {
+    if (this.workspace.statusFilter === 'all') return 'noise';
+    return normalizeInboxBulkTier(this.workspace.statusFilter);
+  }
+
+  private canClearTierInView(): boolean {
+    return this.resolvedClearTier() !== null;
+  }
+
+  private async clearTierInView(): Promise<void> {
+    const tier = this.resolvedClearTier();
+    if (tier === null) return;
+    const res = await this.workspace.bulkAction('done', undefined, undefined, {
+      sources: 'all',
+      source: this.workspace.sourceFilter !== 'all' ? this.workspace.sourceFilter : undefined,
+      account: this.workspace.accountFilter !== 'all' ? this.workspace.accountFilter : undefined,
+      tier
+    }, this.workspace.listAsOf || new Date().toISOString());
+    if (res) {
+      Haptics.success();
+      const undoIds = res.undoIds.length ? res.undoIds.slice() : res.ids.slice();
+      if (undoIds.length) {
+        toastCenter.success(
+          tr('inbox_bulk_clear_tier') + ' · ' + String(undoIds.length),
+          tr('undo'),
+          () => { void this.workspace.bulkAction('reopen', undefined, undoIds); }
+        );
+      }
+    }
+  }
+
+  @Builder rowContextMenu(row: ResourceRow) {
+    Menu() {
+      if (row.kind === 'inbox') {
+        MenuItem({ content: tr('inbox_ai_draft_reply') })
+          .onClick(() => { this.openDraftReplyFor(row); })
+          .id('inbox.ctx.draft')
+        MenuItem({ content: tr('inbox_add_to_todos') })
+          .onClick(() => { this.openTodoDueFor([this.workspace.itemTargetFor(row)]); })
+          .id('inbox.ctx.todo')
+        MenuItem({ content: tr('inbox_same_matter') })
+          .onClick(() => { this.openSameMatterFor(row.data()); })
+          .id('inbox.ctx.same_matter')
+        MenuItem({ content: tr('inbox_rules_title') })
+          .onClick(() => { Haptics.tap(); this.rulesInitialTab = 'rules'; this.rulesSeedItem = row.data(); this.rulesOpen = true; })
+          .id('inbox.ctx.rules')
+        MenuItem({ content: tr('inbox_mutes_title') })
+          .onClick(() => { Haptics.tap(); this.rulesInitialTab = 'mutes'; this.rulesSeedItem = row.data(); this.rulesOpen = true; })
+          .id('inbox.ctx.mutes')
+        MenuItem({ content: tr(this.workspace.isHandled(row) ? 'inbox_bulk_reopen' : 'inbox_bulk_done') })
+          .onClick(() => { void this.runDoneBatchForRow(row); })
+          .id('inbox.ctx.done')
+        MenuItem({ content: tr('inbox_select') })
+          .onClick(() => {
+            Haptics.tap();
+            if (!this.workspace.selecting) this.workspace.toggleSelecting();
+            this.workspace.toggleSelectedId(row.id);
+          })
+          .id('inbox.ctx.select')
+      }
+    }
   }
 
   @Builder sourceFilterControl() {
@@ -707,10 +907,10 @@ export struct InboxWorkspacePage {
         ForEach(this.choices,(choice:InboxQuickFilter) => {
           Button({type:ButtonType.Capsule}) {
             Row({space:5}) {
-              Text(tr(inboxTierLabel(choice.key))).fontSize(14).maxFontScale(Tokens.navigationTextMaxScale).minFontScale(Tokens.typeMinScale('secondary')).maxLines(1)
+              Text(tr(inboxTierLabel(choice.key))).fontSize(Tokens.typeSize('secondary', this.listCompact())).maxFontScale(Tokens.navigationTextMaxScale).minFontScale(Tokens.typeMinScale('secondary')).maxLines(1)
                 .fontWeight(!Colors.systemControls && this.workspace.statusFilter === choice.key ? 600 : FontWeight.Medium)
                 .fontColor(this.workspace.statusFilter === choice.key ? Colors.selectedFilterInk : Colors.ink).id('inbox.choice.label.' + choice.key)
-              if (choice.count && ['action','working','fyi'].includes(choice.key)) Text(choice.count > 99 ? '99+' : String(choice.count))
+              if (choice.count && ['action','working','fyi','noise'].includes(choice.key)) Text(choice.count > 99 ? '99+' : String(choice.count))
                 .fontSize(Tokens.typeSize('label', this.listCompact())).minFontScale(Tokens.typeMinScale('label'))
                 .maxFontScale(Tokens.navigationTextMaxScale).fontFeature(Tokens.tabularNumerals).maxLines(1).fontWeight(600)
                 .fontColor(this.countInk(choice.key))
@@ -733,14 +933,22 @@ export struct InboxWorkspacePage {
     const visible = PhoneStyle.formSize(30, 37.3, this.environment.fontScale);
     return {x:0, y:(visible-height)/2, width:'100%', height:height};
   }
+  private sourceChipLabel(value: string, account: boolean): string {
+    const raw = account ? this.workspace.filterAccountName(value) : this.sourceLabel(value);
+    if (!account) return raw;
+    const at = raw.indexOf('@');
+    return at >= 3 ? raw.slice(0, at) : raw;
+  }
   @Builder sourceChip(value:string, account:boolean) {
     Button({type:ButtonType.Capsule}) {
       Row({space:4}) {
         if (value!=='all') SymbolGlyph(account ? Symbols.inbox : value==='lark' ? Symbols.persona : Symbols.apps)
           .fontSize('13vp').fontColor([this.chipSelected(value,account) ? Colors.onAction : Colors.ink])
-        Text(account ? this.workspace.filterAccountName(value) : this.sourceLabel(value))
+        Text(this.sourceChipLabel(value, account))
           .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption'))
-          .maxFontScale(Tokens.navigationTextMaxScale).maxLines(1).fontColor(this.chipSelected(value,account) ? Colors.onAction : Colors.ink)
+          .maxFontScale(Tokens.navigationTextMaxScale).maxLines(1)
+          .fontWeight(this.chipSelected(value, account) ? 600 : FontWeight.Normal)
+          .fontColor(this.chipSelected(value,account) ? Colors.onAction : Colors.ink)
       }
     }.constraintSize({minHeight:PhoneStyle.formSize(30,37.3,this.environment.fontScale)}).responseRegion(this.chipTouchRegion()).padding({left:13,right:13,top:3,bottom:3})
       .backgroundColor(this.chipSelected(value,account) ? Colors.action : Colors.control)
@@ -818,11 +1026,11 @@ export struct InboxWorkspacePage {
           SymbolGlyph(this.rowSymbol(row)).fontSize(this.phoneList && row.kind==='session' ? '17vp' : '18vp')
             .fontColor([this.phoneList && row.kind==='session' ? Colors.needsMark : Colors.link])
         }
-      }.width(40).height(40).borderRadius(this.phoneList && row.kind==='session' ? Tokens.radiusCard : Tokens.radiusControl)
+      }.width(40).height(40).borderRadius(Tokens.radiusControl)
         .backgroundColor(this.phoneList && row.kind==='session' ? $r('app.color.phone_inbox_request_well') : Colors.subtle)
       if (this.rowNeedsPulse(row)) {
         NeedsYouPulseDot({ dotSize: 7, tint: Colors.needsMark, surface: Colors.surface, bordered: true })
-          .offset({ x: 3, y: -3 })
+          .offset({ x: 2, y: -2 })
       }
     }.width(40).height(40).flexShrink(0).clip(false)
       .id('inbox.row.icon.'+identity)
@@ -887,6 +1095,9 @@ export struct InboxWorkspacePage {
     this.foldRevision++;
     this.foldLease?.write(JSON.stringify({expanded:this.expandedTiers,collapsed:this.collapsedSources})).catch(() => {});
   }
+  private isSectionTappable(section: BoundInboxSection): boolean {
+    return !!section.sourceGroup || (this.workspace.statusFilter === 'all' && ['done', 'noise'].includes(section.tier));
+  }
   @Builder sectionHeading(section:BoundInboxSection) {
     Row({space:5}) {
       if (section.sourceGroup) SymbolGlyph(this.collapsedSources.includes(section.key) ? Symbols.expand : Symbols.down).fontSize('11vp').fontColor([Colors.secondary])
@@ -898,7 +1109,9 @@ export struct InboxWorkspacePage {
         .fontFeature(Tokens.tabularNumerals).fontColor(section.sourceGroup ? Colors.secondary : Colors.ink).layoutWeight(1)
       if (!section.sourceGroup && this.workspace.statusFilter==='all' && ['done','noise'].includes(section.tier))
         SymbolGlyph(this.groupOpen(section.tier) ? Symbols.down : Symbols.expand).fontSize('13vp').fontColor([Colors.secondary])
-    }.constraintSize({minHeight:PhoneStyle.sidebarMetric(44,this.environment.fontScale)}).width('100%').padding({left:4,right:4,top:4,bottom:4})
+    }.constraintSize({minHeight:this.isSectionTappable(section) ? 36 : 28}).width('100%')
+      .padding(this.isSectionTappable(section) ? {left:4,right:4,top:4,bottom:4} : {left:4,right:4,top:2,bottom:2})
+      .responseRegion(this.isSectionTappable(section) ? ButtonStyles.barTouchRegion(36) : {x:0,y:0,width:'100%',height:'100%'})
       .accessibilityGroup(true).onClick(() => this.toggleSection(section)).id('inbox.section.'+section.key)
   }
   @Builder inboxList() {
@@ -909,6 +1122,35 @@ export struct InboxWorkspacePage {
         if (!this.toolbarActions) this.inboxActions()
       }.width('100%').padding({left:this.inboxSidePadding(),right:this.inboxSidePadding(),top:8})
       Column() { this.sourceBar() }.width('100%').margin({top:5})
+      if (this.workspace.triageStatus) {
+        InboxTriageBannerCard({
+          triage: this.workspace.triageStatus,
+          canConfigure: this.model.connected,
+          compact: this.listCompact(),
+          onSetupModel: () => { this.onOpenTriageSettings(); }
+        })
+      }
+      if (this.workspace.selecting) {
+        Row({ space: Tokens.spaceS }) {
+          Text(tr('inbox_selected_count').replace('{count}', String(this.workspace.selectedIds.length)))
+            .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.ink)
+            .layoutWeight(1)
+          Button(tr('all')).attributeModifier(ButtonStyles.quiet)
+            .onClick(() => { Haptics.tap(); this.workspace.selectAllIds(this.visibleInboxIds()); })
+            .id('inbox.select.all')
+          Button(tr('cancel')).attributeModifier(ButtonStyles.quiet)
+            .onClick(() => { Haptics.tap(); this.workspace.exitSelecting(); })
+            .id('inbox.select.cancel')
+        }
+        .width('100%')
+        .padding({ left: this.inboxSidePadding(), right: this.inboxSidePadding() })
+        .alignItems(VerticalAlign.Center)
+        .id('inbox.select.header')
+      }
       if (this.workspace.error) Text(tr(this.workspace.error))
         .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('app.color.persona_danger')).padding({ left: this.inboxSidePadding(), right: this.inboxSidePadding() })
@@ -921,13 +1163,27 @@ export struct InboxWorkspacePage {
         ForEach(section.rows, (binding: BoundRow<ResourceRow>) => {
           ListItem() {
             Row({ space: 12 }) {
+              if (this.workspace.selecting && binding.value.kind === 'inbox') {
+                Stack() {
+                  Circle()
+                    .width(22)
+                    .height(22)
+                    .fill(this.workspace.selectedIds.includes(binding.value.id) ? Colors.action : Color.Transparent)
+                    .stroke(this.workspace.selectedIds.includes(binding.value.id) ? Colors.action : Colors.secondary)
+                    .strokeWidth(1.5)
+                  if (this.workspace.selectedIds.includes(binding.value.id)) {
+                    SymbolGlyph(Symbols.check).fontSize('12vp').fontColor([Colors.onAction])
+                  }
+                }.width(24).height(24).flexShrink(0).id('inbox.row.check.' + binding.value.id)
+              }
               this.requestAvatar(binding.value,binding.key)
               Column({ space: 4 }) {
                 Row({space:5}) {
                   Text(binding.value.title || tr('inbox'))
                     .fontSize(Tokens.typeSize('cardTitle', this.listCompact())).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                    .lineHeight(Tokens.typeLineHeightVp('cardTitle', this.environment.fontScale, this.listCompact()))
                     .fontWeight(600).fontColor(Colors.ink)
-                    .layoutWeight(1).maxLines(binding.value.kind === 'session' ? 1 : 2).textOverflow({overflow:TextOverflow.Ellipsis})
+                    .layoutWeight(1).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
                   if (this.rowTime(binding.value))
                     Text(this.rowTime(binding.value))
                       .fontSize(Tokens.typeSize('label', this.listCompact())).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
@@ -935,21 +1191,24 @@ export struct InboxWorkspacePage {
                 }.width('100%').alignItems(VerticalAlign.Top)
                 if (this.rowPreview(binding.value)) Text(this.rowPreview(binding.value))
                   .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+                  .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.listCompact()))
                   .fontColor(binding.value.kind==='session' ? Colors.ink : Colors.secondary).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
                 Flex({wrap:FlexWrap.Wrap,space:{main:LengthMetrics.vp(5),cross:LengthMetrics.vp(2)},alignItems:ItemAlign.Center,alignContent:FlexAlign.Center}) {
                   Text(binding.value.kind === 'session' ? this.requestLabel(binding.value) : tr(inboxTierLabel(inboxTier(binding.value.data()))))
                     .fontSize(Tokens.typeSize('label', this.listCompact())).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
                     .fontWeight(FontWeight.Medium).fontColor(Colors.link)
-                  Text(binding.value.kind === 'session' ? '· '+(this.model.machineName(binding.value.machine) || tr('agent')) : this.rowSource(binding.value))
+                  Text(binding.value.kind === 'session' ? '· '+(this.model.machineName(binding.value.machine) || tr('agent')) : (this.rowSource(binding.value) ? '· ' + this.rowSource(binding.value) : ''))
                     .fontSize(Tokens.typeSize('label', this.listCompact())).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
                     .fontColor(Colors.secondary).id('inbox.row.source.' + binding.key)
                 }.width('100%')
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
             }.width('100%').constraintSize({minHeight:PhoneStyle.formSize(86,108,this.environment.fontScale)}).alignItems(VerticalAlign.Top)
-              .padding({left:14,right:14,top:12,bottom:12}).backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
+              .padding({left:14,right:14,top:12,bottom:12})
+              .backgroundColor(this.workspace.selecting && this.workspace.selectedIds.includes(binding.value.id) ? Colors.selection : Colors.surface)
+              .borderRadius(PhoneStyle.cardRadius)
               .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
               .shadow(PhoneStyle.cardElevation(this.environment.dark))
-          }.swipeAction(binding.value.kind === 'inbox' && this.model.connected && this.workspace.canWrite() ? {
+          }.swipeAction(!this.workspace.selecting && binding.value.kind === 'inbox' && this.model.connected && this.workspace.canWrite() ? {
             start: {
               builder: () => this.inboxSwipeStart(binding.value),
               actionAreaDistance: 56,
@@ -969,7 +1228,18 @@ export struct InboxWorkspacePage {
               }
             },
             edgeEffect: SwipeEdgeEffect.Spring
-          } : undefined).onClick(() => this.openRow(binding.value)).accessibilityGroup(true).id('inbox.' + inboxLineKey(binding.value))
+          } : undefined)
+          .bindContextMenu(this.rowContextMenu(binding.value), ResponseType.LongPress)
+          .onClick(() => {
+            if (this.workspace.selecting) {
+              if (binding.value.kind === 'inbox') {
+                Haptics.selection();
+                this.workspace.toggleSelectedId(binding.value.id);
+              }
+              return;
+            }
+            this.openRow(binding.value);
+          }).accessibilityGroup(true).id('inbox.' + inboxLineKey(binding.value))
         }, (binding: BoundRow<ResourceRow>) => binding.key)
             }
           }
@@ -984,17 +1254,50 @@ export struct InboxWorkspacePage {
         }
         if (!this.itemRowBindings.length && !this.workspace.loading) ListItemGroup() {
           ListItem() {
-            Text(tr(this.workspace.search.trim() ? 'no_results' : 'flow_inbox_section_empty'))
+            Text(tr(this.workspace.search.trim() ? 'no_results' : this.workspace.statusFilter === 'noise' ? 'flow_inbox_collapsed_empty' : 'flow_inbox_section_empty'))
               .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
               .fontColor(Colors.secondary).padding(Tokens.page).width('100%')
           }
         }
       }.cachedCount(5).lanes(this.inboxColumns(), workspaceGridGutter(this.inboxColumns()))
         .width('100%').height('100%').padding({left:this.inboxSidePadding(),right:this.inboxSidePadding(),bottom:Tokens.inset})
-      }.layoutWeight(1).width('100%').margin({top:12}).onRefreshing(() => {
+      }.layoutWeight(1).width('100%').margin({top:4}).onRefreshing(() => {
         this.refreshing = true;
         this.refreshList().finally(() => { this.refreshing = false; });
       })
+      if (this.workspace.selecting) {
+        Flex({
+          wrap: FlexWrap.Wrap,
+          alignItems: ItemAlign.Center,
+          alignContent: FlexAlign.Center,
+          space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) }
+        }) {
+          Button(tr('inbox_merge')).attributeModifier(ButtonStyles.secondary)
+            .enabled(!this.workspace.actionBusy && canMergeCount(this.workspace.selectedIds.length))
+            .onClick(() => { void this.mergeSelected(); })
+            .id('inbox.batch.merge')
+          Button(tr('inbox_add_to_todos')).attributeModifier(ButtonStyles.secondary)
+            .enabled(!this.workspace.actionBusy && this.workspace.selectedIds.length > 0)
+            .onClick(() => { this.openTodoDueFor(this.workspace.selectedItemTargets()); })
+            .id('inbox.batch.todo')
+          Button(tr('inbox_bulk_done')).attributeModifier(ButtonStyles.primary)
+            .enabled(!this.workspace.actionBusy && this.workspace.selectedIds.length > 0)
+            .onClick(() => { void this.bulkSelected('done'); })
+            .id('inbox.batch.done')
+          Button(tr('inbox_bulk_dismiss')).attributeModifier(ButtonStyles.secondary)
+            .enabled(!this.workspace.actionBusy && this.workspace.selectedIds.length > 0)
+            .onClick(() => { void this.bulkSelected('dismiss'); })
+            .id('inbox.batch.dismiss')
+          Button(tr('inbox_bulk_reopen')).attributeModifier(ButtonStyles.secondary)
+            .enabled(!this.workspace.actionBusy && this.workspace.selectedIds.length > 0)
+            .onClick(() => { void this.bulkSelected('reopen'); })
+            .id('inbox.batch.reopen')
+        }
+        .width('100%')
+        .padding({ left: this.inboxSidePadding(), right: this.inboxSidePadding(), top: Tokens.spaceXs, bottom: Tokens.spaceS })
+        .backgroundColor(Colors.surface)
+        .id('inbox.batch.bar')
+      }
       Row() { this.inboxSearch(true) }.width('100%').padding({left:this.inboxSidePadding(),right:this.inboxSidePadding(),top:3,bottom:8})
     }.width('100%').height('100%').backgroundColor(Colors.grouped)
       .onAreaChange((_old: Area, area: Area) => { const w = Number(area.width); if (Number.isFinite(w) && w > 0 && Math.abs(w - this.paneWidth) > 0.5) this.paneWidth = w; })
@@ -1479,7 +1782,7 @@ export struct InboxWorkspacePage {
           }.width('100%')
         } else {
           Button({ type: ButtonType.Circle }) { if (IconActions.busy(this.conversationSendKey())) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol).color(Colors.onAction); else SymbolGlyph(IconActions.symbol(this.conversationSendKey())).fontSize(Tokens.symbolFont).fontColor([IconActions.color(this.conversationSendKey(), true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr(this.conversationSendKey())).bindTips(tr(this.conversationSendKey()))
-            .enabled(this.workspace.replyDraft.trim().length > 0 && this.workspace.draftReady && this.workspace.canWrite())
+            .enabled((this.workspace.replyDraft.trim().length > 0 || this.workspace.pendingReplyChanges.length > 0) && this.workspace.draftReady && this.workspace.canWrite())
             .onClick(() => this.confirmReply())
         }
         if (this.workspace.writeState) Text(tr('inbox_write_' + this.workspace.writeState))
@@ -1507,6 +1810,22 @@ export struct InboxWorkspacePage {
           } else {
             this.summary()
             this.kbChatCard()
+            if (this.workspace.selected.kind === 'inbox') {
+              InboxThreadTreeCard({
+                workspace: this.workspace,
+                itemId: this.workspace.selected.id,
+                compact: this.listCompact(),
+                onOpenItem: (item: Record<string, Object>) => {
+                  const row = ResourceRow.from(item, 'inbox');
+                  row.manager = this.workspace.selected.manager || this.model.profile.manager;
+                  row.group = this.workspace.selected.group || this.model.profile.id;
+                  this.openRow(row);
+                },
+                onPickSameMatter: () => {
+                  this.openSameMatterFor(this.workspace.detail);
+                }
+              })
+            }
             this.connectorContent()
             this.mailContent()
             this.conversation()
@@ -1514,13 +1833,69 @@ export struct InboxWorkspacePage {
           }
         }.width('100%').padding(Tokens.page).alignItems(HorizontalAlign.Start)
       }.layoutWeight(1).width('100%').align(Alignment.TopStart)
-      if (!this.workspace.isReference()) Row({ space: Tokens.gap }) {
+      if (!this.workspace.isReference()) Flex({
+        wrap: FlexWrap.Wrap,
+        alignItems: ItemAlign.Center,
+        alignContent: FlexAlign.Center,
+        space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.spaceXs) }
+      }) {
         Button({ type: ButtonType.Circle }) { if (IconActions.busy(this.workspace.isHandled() ? 'reopen' : 'process')) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol).color(Colors.link); else SymbolGlyph(IconActions.symbol(this.workspace.isHandled() ? 'reopen' : 'process')).fontSize(Tokens.symbolFont).fontColor([IconActions.color(this.workspace.isHandled() ? 'reopen' : 'process', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr(this.workspace.isHandled() ? 'reopen' : 'process')).bindTips(tr(this.workspace.isHandled() ? 'reopen' : 'process')).enabled(this.workspace.canWrite())
           .onClick(() => { Haptics.tap(); this.workspace.processInbox().then((changed: boolean) => { if (changed) Haptics.success(); this.acknowledged(changed); }); })
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('handoff')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('handoff', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('handoff')).bindTips(tr('handoff')).enabled(this.workspace.canWrite()).onClick(() => { Haptics.tap(); this.openHandoff(); })
+        if (this.workspace.selected.kind === 'inbox') {
+          Button(tr('inbox_ai_draft_reply')).attributeModifier(ButtonStyles.secondary)
+            .enabled(this.workspace.canWrite())
+            .onClick(() => { this.openDraftReplyFor(this.workspace.selected); })
+            .id('inbox.detail.draft')
+          Button(tr('inbox_add_to_todos')).attributeModifier(ButtonStyles.secondary)
+            .enabled(!this.workspace.actionBusy)
+            .onClick(() => { this.openTodoDueFor([this.workspace.itemTargetFor(this.workspace.selected)]); })
+            .id('inbox.detail.todo')
+          Button(tr('inbox_rules_title')).attributeModifier(ButtonStyles.quiet)
+            .onClick(() => { Haptics.tap(); this.rulesInitialTab = 'rules'; this.rulesSeedItem = this.workspace.detail; this.rulesOpen = true; })
+            .id('inbox.detail.rules')
+        }
       }.width('100%').padding({ left: Tokens.page, right: Tokens.page, bottom: Tokens.footer })
       this.replyBox()
     }.width('100%').height('100%')
+  }
+
+  @Builder todoDueSheetBuilder() {
+    InboxTodoDueSheet({
+      count: this.todoDueTargets.length,
+      onPick: (dueKind: InboxDueKind, pickedAt: Date) => { void this.confirmTodoDue(dueKind, pickedAt); },
+      onClose: () => { this.todoDueOpen = false; }
+    })
+  }
+
+  @Builder sameMatterSheetBuilder() {
+    InboxSameMatterSheet({
+      workspace: this.workspace,
+      item: this.sameMatterItem,
+      onLinked: () => { this.sameMatterOpen = false; },
+      onClose: () => { this.sameMatterOpen = false; }
+    })
+  }
+
+  @Builder rulesSheetBuilder() {
+    InboxRulesSheet({
+      workspace: this.workspace,
+      initialTab: this.rulesInitialTab,
+      seedItem: this.rulesSeedItem,
+      onClose: () => { this.rulesOpen = false; }
+    })
+  }
+
+  @Builder draftReplySheetBuilder() {
+    InboxDraftReplySheet({
+      workspace: this.workspace,
+      itemId: this.draftReplyItemId,
+      onApplyDraft: (text: string, changes: InboxDocChange[]) => {
+        this.workspace.setReplyDraft(text);
+        this.workspace.setPendingReplyChanges(changes);
+      },
+      onClose: () => { this.draftReplyOpen = false; }
+    })
   }
 
   @Builder sheetContent() {
@@ -1581,14 +1956,41 @@ export struct InboxWorkspacePage {
     Column() {
       if (this.detailOpen) this.detailContent()
       else this.inboxList()
+
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.sheetOpen, this.sheetContent(), { title: { title: tr(this.activeSheet === 'mail' ? 'mail_compose' : 'inbox_handoff_title') }, height: SheetSize.LARGE, showClose: true })
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.connectorThreadOpen, this.connectorThreadSheet(), {
+          height: SheetSize.LARGE,
+          showClose: false,
+          dragBar: true,
+          keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,
+          backgroundColor: Colors.sheetBackground
+        })
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.todoDueOpen, this.todoDueSheetBuilder(), {
+          height: SheetSize.MEDIUM,
+          showClose: false,
+          backgroundColor: Colors.sheetBackground
+        })
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.sameMatterOpen, this.sameMatterSheetBuilder(), {
+          height: SheetSize.LARGE,
+          showClose: false,
+          backgroundColor: Colors.sheetBackground
+        })
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.rulesOpen, this.rulesSheetBuilder(), {
+          height: SheetSize.LARGE,
+          showClose: false,
+          backgroundColor: Colors.sheetBackground
+        })
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.draftReplyOpen, this.draftReplySheetBuilder(), {
+          height: SheetSize.LARGE,
+          showClose: false,
+          backgroundColor: Colors.sheetBackground
+        })
     }.width('100%').height('100%')
-      .bindSheet($$this.sheetOpen, this.sheetContent(), { title: { title: tr(this.activeSheet === 'mail' ? 'mail_compose' : 'inbox_handoff_title') }, height: SheetSize.LARGE, showClose: true })
-      .bindSheet($$this.connectorThreadOpen, this.connectorThreadSheet(), {
-        height: SheetSize.LARGE,
-        showClose: false,
-        dragBar: true,
-        keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,
-        backgroundColor: Colors.sheetBackground
-      })
   }
 }

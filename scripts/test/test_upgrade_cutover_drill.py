@@ -3,6 +3,7 @@ import io
 import json
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,37 @@ class UpgradeCutoverDrillTest(unittest.TestCase):
         for flag in ("--hub-url", "--database-url", "--persona-home"):
             with self.subTest(flag=flag), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 drill.parse_args([flag, "unused"])
+
+    def test_regressions_can_run_individually(self):
+        for scenario in ("fresh-install", "legacy-backup", "plain-packages", "release-confirm-restart", "dev-confirm-restart"):
+            with self.subTest(scenario=scenario):
+                self.assertEqual(drill.parse_args(["--scenario", scenario]).scenario, scenario)
+
+    def test_package_origin_counts_requests_separately_from_the_hub_feed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "latest.json").write_text("{}")
+            with drill.publish(directory) as (url, server):
+                for suffix, count in (("/latest.json", 0), ("/package-origin/latest.json", 0),
+                                      ("/standalone-manager-origin/latest.json", 1)):
+                    with drill.HTTP.open(url + suffix, timeout=3) as response:
+                        self.assertEqual(json.load(response), {})
+                    with server.origin_lock:
+                        self.assertEqual(server.origin_requests, count)
+
+    def test_web_cleanup_blocker_releases_detached_directory_after_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            web = Path(directory) / "web"
+            child = web / "assets"
+            child.mkdir(parents=True)
+            child.chmod(0o750)
+            (child / "index").touch()
+            detached = web.with_name("web-previous")
+            with self.assertRaises(drill.DrillError), drill.block_web_cleanup(child):
+                self.assertEqual(stat.S_IMODE(child.stat().st_mode), 0)
+                web.rename(detached)
+                raise drill.DrillError("interrupted")
+            self.assertEqual(stat.S_IMODE((detached / child.name).stat().st_mode), 0o750)
+            self.assertTrue((detached / child.name / "index").is_file())
 
     def test_report_and_cleanup_on_success_failure_and_interrupt(self):
         for error in (None, drill.DrillError("failed fixture"), TimeoutError(), KeyboardInterrupt()):

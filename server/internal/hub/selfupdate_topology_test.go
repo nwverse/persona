@@ -1,7 +1,10 @@
 package hub
 
 import (
+	"bufio"
+	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -11,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/proto"
 	installupgrade "github.com/nwverse/persona/server/internal/upgrade"
@@ -79,7 +83,19 @@ func TestControlledTopologyRecognizesLegacyAndMissingDumpInInstallation(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if plan, why := h.upd.breakingTopology(t.Context(), policy); plan.Empty() || why != "upgrade_split_database" {
+	active, err := db.Attach(t.Context(), hubURL, db.HubSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer active.Close()
+	inspect := func() (installupgrade.CutoverPlan, string) {
+		databases, err := inspectHubDatabases(t.Context(), h.cfg, active, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return databases.plan, h.upd.breakingTopology(t.Context(), databases.plan, databases.split)
+	}
+	if plan, why := inspect(); plan.Empty() || why != "upgrade_split_database" {
 		t.Fatalf("legacy installation: matched=%t reason=%q", !plan.Empty(), why)
 	}
 	parsed, err := url.Parse(managerURL)
@@ -100,8 +116,48 @@ func TestControlledTopologyRecognizesLegacyAndMissingDumpInInstallation(t *testi
 	}
 	d.Close()
 	t.Setenv("PATH", t.TempDir())
-	if plan, why := h.upd.breakingTopology(t.Context(), policy); plan.Empty() || why != "upgrade_install_pg_dump" {
+	if plan, why := inspect(); plan.Empty() || why != "upgrade_install_pg_dump" {
 		t.Fatalf("missing dump tool: matched=%t reason=%q", !plan.Empty(), why)
+	}
+	h.slot = &hubedge.Slot{}
+	t.Setenv("PERSONA_HOME", shortTempDir(t))
+	if err := os.MkdirAll(filepath.Dir(ControlPath()), 0700); err != nil {
+		t.Fatal(err)
+	}
+	edge, err := net.Listen("unix", ControlPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer edge.Close()
+	for _, tc := range []struct {
+		version int
+		reason  string
+	}{
+		{0, "upgrade_restart_edge"},
+		{1, "upgrade_restart_edge"},
+		{2, "upgrade_install_pg_dump"},
+		{3, "upgrade_install_pg_dump"},
+	} {
+		done := make(chan error, 1)
+		go func() {
+			conn, err := edge.Accept()
+			if err == nil {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(time.Second))
+				_, err = bufio.NewReader(conn).ReadString('\n')
+				if err == nil {
+					err = json.NewEncoder(conn).Encode(hubedge.Msg{T: hubedge.MsgStatus, Proto: hubedge.Proto,
+						RecoveryGate: true, Controlled: true, CutoverProto: tc.version})
+				}
+			}
+			done <- err
+		}()
+		if plan, why := inspect(); plan.Empty() || why != tc.reason {
+			t.Fatalf("Edge cutover version %d: matched=%t reason=%q, want %q", tc.version, !plan.Empty(), why, tc.reason)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

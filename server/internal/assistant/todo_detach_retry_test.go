@@ -53,7 +53,7 @@ func checkTodoDetachRetiresTransientRetry(t *testing.T, st Store) {
 	e.f.setSessions("box", failed)
 	restarted.workTurnSettled(ctx, "box", failed.SessionID)
 	next := entryOf(t, restarted, failed.SessionID)
-	if next.WakeAt == nil || next.Work.RetiredAt != nil {
+	if next.WakeAt == nil || !next.Work.RetiredAt.IsZero() {
 		t.Fatalf("new turn did not schedule a retry: %+v", next)
 	}
 	if w := serve(restarted, http.MethodDelete, url, ""); w.Code != http.StatusOK && w.Code != http.StatusNotFound {
@@ -76,7 +76,7 @@ func TestTodoDetachKeepsRetryOnAnotherOpenTodo(t *testing.T) {
 	}
 
 	e.must(http.MethodDelete, first, "")
-	if got := entryOf(t, e.s, "s1"); got.WakeAt == nil || !got.WakeAt.Equal(*pending.WakeAt) || got.Work.RetiredAt != nil {
+	if got := entryOf(t, e.s, "s1"); got.WakeAt == nil || !got.WakeAt.Equal(*pending.WakeAt) || !got.Work.RetiredAt.IsZero() {
 		t.Fatalf("detaching the historical link changed the active retry: %+v", got)
 	}
 	e.s.workTick(t.Context(), pending.WakeAt.Add(time.Second))
@@ -200,7 +200,7 @@ func recentTodoRetryFailure() proto.Session {
 func assertTodoRetryRetired(t *testing.T, s *Service, sid string) {
 	t.Helper()
 	got := entryOf(t, s, sid)
-	if got.Work.RetiredAt == nil || got.WakeAt != nil || got.Work.WakeAt != nil || got.InteractionID != "" || got.Work.InteractionID != "" {
+	if got.Work.RetiredAt.IsZero() || got.WakeAt != nil || !got.Work.WakeAt.IsZero() || got.InteractionID != "" || got.Work.InteractionID != "" {
 		t.Fatalf("detached retry left active work: %+v", got)
 	}
 	if cards := s.workCards(); len(cards) != 0 {

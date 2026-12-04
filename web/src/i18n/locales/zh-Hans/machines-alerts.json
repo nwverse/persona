@@ -93,7 +93,7 @@
   "last_seen": "最后在线：{time}",
   "last_seen_unknown": "无法获取最后在线时间。",
   "check_auth_1": "在该电脑上打开 Persona Link，确认它仍与此 hub 处于配对状态。",
-  "check_auth_2": "如果它曾重新配对或 hub 地址已变更，请在「机器」页面点击「添加电脑」重新配对。",
+  "check_auth_2": "如果它曾重新配对或 hub 地址已变更，请在「资源」页面点击「添加电脑」重新配对。",
   "check_auth_3": "通过 SSH 连接的电脑：请确认 hub 所在电脑的密钥仍在它的授权密钥列表中。",
   "check_unreachable_1": "这台电脑是否已开机且未处于休眠状态？",
   "check_unreachable_2": "电脑是否已连接网络（Wi-Fi、网线或 VPN）？",

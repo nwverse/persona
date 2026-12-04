@@ -9,7 +9,10 @@ import (
 )
 
 func TestInboxAssociationRegisteredLinkPrecedesWaitingLink(t *testing.T) {
-	const source = "https://forge.example.org/team/app/merge_requests/17"
+	const source = "https://forge.example.org/team/app/reviews/17"
+	if canonical, _, ok := normalizeTaskLinkURL(source); ok {
+		t.Fatalf("built-in provider normalized %q to %q. Use a URL layout no built-in provider recognizes", source, canonical)
+	}
 	idx := newInboxForwardTodoIndex()
 	idx.add(Todo{ID: "registered"}, []repository.TaskRepository{
 		{Links: []repository.TaskLink{{CanonicalURL: source, Kind: "merge_request"}}},
@@ -23,8 +26,12 @@ func TestInboxAssociationRegisteredLinkPrecedesWaitingLink(t *testing.T) {
 		t.Fatalf("registered object should win over the same waiting object: %+v, %v", m, ok)
 	}
 	it.Connector, it.Preview = nil, source
-	if m, ok := idx.match(&it); ok {
-		t.Fatalf("quoted non-forge link gained routing authority: %+v", m)
+	// Quoted text never routes to a link registered only by an extension. Since #19421 it may wake the explicit
+	// wait on that exact object (docs/assistant/inbox.md): the waiting task, marked as a wait match.
+	if m, ok := idx.match(&it); ok && m.todo.ID == "registered" {
+		t.Fatalf("a link registered only by an extension gained routing authority from quoted text: %+v", m)
+	} else if !ok || m.todo.ID != "waiting" {
+		t.Fatalf("quoted text did not wake the explicit wait on the same object: %+v, %v", m, ok)
 	}
 }
 
@@ -68,7 +75,22 @@ func TestInboxAssociationWaitLinkWakesAgent(t *testing.T) {
 			before := len(sentToAgent(f))
 			s.forwardInboxToTodos(ctx)
 			s.forwardInboxToTodos(ctx)
-			if got := len(sentToAgent(f)) - before; got != 1 {
+			got := len(sentToAgent(f)) - before
+			if tc.mode != "" {
+				// A parked task's event is evidence for its supervisor to verify, not a restart of the worker, and it
+				// does not end the park (#19421, docs/assistant/inbox.md).
+				if got != 0 {
+					t.Fatalf("parked worker got %d messages before its supervisor verified the event", got)
+				}
+				if it.TodoForward == nil || it.TodoForward.TodoID != todo.ID || it.TodoForward.Status != TodoForwardFallback {
+					t.Fatalf("missing supervisor delivery receipt: %+v", it.TodoForward)
+				}
+				if todoNow(s, todo.ID).Supervision.parking() == nil {
+					t.Fatal("the event itself ended parking")
+				}
+				return
+			}
+			if got != 1 {
 				t.Fatalf("worker got %d messages, want one", got)
 			}
 			if it.TodoForward == nil || it.TodoForward.TodoID != todo.ID || it.TodoForward.Status != TodoForwardSent {

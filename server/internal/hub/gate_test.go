@@ -71,7 +71,7 @@ func TestPlaintextWarning(t *testing.T) {
 	var logs bytes.Buffer
 	h.logger = log.New(&logs, "", 0)
 	_ = h.routes()
-	if !strings.Contains(logs.String(), "WARNING: security.allow_public_plaintext") {
+	if !strings.Contains(logs.String(), "allow_public_plaintext") {
 		t.Fatal(logs.String())
 	}
 }

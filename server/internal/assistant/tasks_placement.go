@@ -169,6 +169,11 @@ func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, ow
 			return startAgent{}, err
 		}
 	}
+	if _, bare := bareModelFamily(t.Model); bare {
+		// A bare family name ("gemini") is now the launcher's model of that family, or left out for its default
+		// (fitStartModel), on the task too whether or not the launcher was swapped: the card and a retry name that.
+		t.Model, _ = params["model"].(string)
+	}
 	if note == "" {
 		return agent, nil
 	}
@@ -337,7 +342,7 @@ func appendDeferredPromptSection(prompt, section string) string {
 // up again after the start could find another, or none). A failed start counts against the launcher there.
 func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (mid, sid string, err error) {
 	p := newPlacement(t.Machine, "enforce")
-	if prev := t.Placement; prev != nil && (prev.TaskID == "" && t.Reroute != nil || prev.ReasonKey == placementReasonExtension || prev.ReasonKey == placementReasonFallback) {
+	if prev := t.Placement; prev != nil && prev.isPending() && (prev.TaskID == "" && t.Reroute != nil || prev.ReasonKey == placementReasonExtension || prev.ReasonKey == placementReasonFallback) {
 		// Start on the landing shown on the plan card or chosen by automatic placement, retaining its audit evidence.
 		if prev.ID != "" && (prev.ReasonKey == placementReasonExtension || prev.ReasonKey == placementReasonFallback) {
 			p.ID = prev.ID
@@ -345,12 +350,12 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 				p.At = prev.At
 			}
 		}
-		p.Requested, p.ReasonKey, p.Reason = prev.Requested, prev.ReasonKey, prev.Reason
+		p.Requested, p.Target, p.ReasonKey, p.Reason = prev.Requested, firstNonEmpty(prev.Target, t.Machine), prev.ReasonKey, prev.Reason
 		p.Candidates = prev.cloneCandidates()
 	}
 	p.TaskID = t.TodoID
 	ctx = context.WithValue(ctx, placementKey{}, p)
-	defer func() { s.finishPlanPlacement(ctx, p, t, sid, err) }()
+	defer func() { s.finishPlanPlacement(ctx, p, t, mid, sid, err) }()
 	t.startedAgent = ""
 	t.deferredStart = nil
 	if err := s.checkClaimedGatewayStart(ctx, *t); err != nil {
@@ -398,7 +403,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			t.Effort = caller.effort
 		}
 		t.Speed = caller.speed
-		t.Permission, t.Ultracode = caller.permission, copyBool(caller.ultracode)
+		t.Permission, t.Ultracode, t.AgyMode = caller.permission, copyBool(caller.ultracode), copyString(caller.agyMode)
 	}
 	t.startFilled, t.startNamed = startFill{}, startNamed{}
 	// A self-planning constraint applies only while a policy rule asks for it on this try.
@@ -414,8 +419,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		params["host"] = t.Host // before the fit: an engine host's runtime runs its own launchers (#8140)
 	}
 	// The start-defaults policy: its preset goes in before the start is resolved, as if the task had named that tier;
-	// its effort and ultracode after the launcher fit, and the goal (a rule's or the Codex default) after that.
-	defaults, withDefaults := s.taskStartDefaults(ctx, t)
+	// its effort, ultracode and agy_mode after the launcher fit, and the goal (a rule's or the Codex default) after that.
+	defaults, facts, withDefaults := s.taskStartDefaults(ctx, t)
 	presetNote := ""
 	if withDefaults {
 		presetNote = s.applyStartPreset(ctx, t, caller, defaults, params)
@@ -553,7 +558,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		t.Effort = ""
 	}
 	if withDefaults { // only what the task left open, after the fit, which may itself have filled some in
-		s.applyStartExtras(ctx, t, caller, defaults, fit.agent, params, presetNote)
+		s.applyStartExtras(ctx, t, caller, facts, defaults, fit.agent, params, presetNote)
 	}
 	// The goal: a rule's, else the Codex default for a task with criteria (startGoalSource); the default is not sent
 	// where the node is known to refuse it, and its refusal elsewhere is only logged (below).
@@ -578,6 +583,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			})
 		}
 	}
+	if _, blocked := s.modelQuotaUnavailable(ctx, m.ID, t.Launcher, t.Model); blocked {
+		return "", "", i18n.Err("assistant-start.model_quota_unavailable", i18n.Args{"model": t.Model})
+	}
 	if err := s.checkRequestStart(ctx, *t); err != nil {
 		return "", "", err
 	}
@@ -600,7 +608,17 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		t.grantSchedule = ""
 		s.grantScheduleKind(ctx, id, *t)
 	}
-	prompt := t.Prompt
+	effectiveAgyMode := ""
+	if t.AgyMode != nil {
+		effectiveAgyMode = strings.TrimSpace(*t.AgyMode)
+	}
+	if facts.Guest || facts.Origin == OriginInbox {
+		if effectiveAgyMode != "" {
+			s.logf("task %s: agy_mode %q blocked (%s)", t.TodoID, effectiveAgyMode, agyRestrictionLabel(facts.Origin, facts.Guest))
+		}
+		effectiveAgyMode = ""
+	}
+	prompt := agentprompt.ApplyAgyMode(fit.agent, effectiveAgyMode, t.Prompt)
 	if t.HandoffID != "" {
 		handoff, err := s.getTodoContextHandoff(ctx, t.HandoffID)
 		if err != nil {
@@ -794,10 +812,40 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	// Remember the sessions already there, so a start whose answer never comes back can adopt only the session it
 	// created (the same reconciliation agent_start gets, tools.go): a slow link can leave the node building the tab
-	// after the hub's wait ends (#6540). Its own short bound keeps a slow list out of the start's wait.
-	lctx, lcancel := context.WithTimeout(ctx, agentStartListTimeout)
-	knownIDs := s.knownSessionIDs(lctx, m.ID)
-	lcancel()
+	// after the hub's wait ends (#6540). Capture once per start lifecycle so automatic retries still recognize a late
+	// session created by the first timed-out attempt (#21106). Its own short bound keeps a slow list out of the wait.
+	if t.startAttemptAt.IsZero() {
+		t.startAttemptAt = time.Now().UTC()
+	}
+	knownIDs := t.preStartSessionIDs
+	if knownIDs == nil {
+		lctx, lcancel := context.WithTimeout(ctx, agentStartListTimeout)
+		knownIDs = s.knownSessionIDs(lctx, m.ID)
+		lcancel()
+		t.preStartSessionIDs = knownIDs
+	}
+	// Assign a durable op_id before dispatching session.start so retries and manual task_retry can reconcile via
+	// start.status(op_id) and node-side beginStartOp deduplication (#21106).
+	if _, hasOp := params["op_id"]; !hasOp && t.TodoID != "" {
+		if t.StartOpID == "" {
+			t.StartOpID = "op_" + randomHex(12)
+			if t.planID != "" {
+				pctx, pcancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
+				if saveErr := s.patchPlanTask(pctx, t.planID, t.planIndex, func(pt *PlanTask) {
+					if pt.TodoID == t.TodoID && pt.StartOpID == "" {
+						pt.StartOpID = t.StartOpID
+					}
+				}); saveErr != nil {
+					s.logf("task %s: save start_op_id: %v", t.TodoID, saveErr)
+				}
+				pcancel()
+			}
+		}
+		params["op_id"] = t.StartOpID
+	}
+	if t.TodoID != "" && t.hasDedicatedTaskWorkspace() {
+		params["exclusive_workspace"] = true
+	}
 	// Name the session ourselves for a Claude start, so an unanswered start is reconciled by this exact id: two
 	// workspace-none tasks share a directory and would otherwise be able to adopt each other's sessions. Agents that
 	// pick their own ids keep the heuristic fallback with its open-todo exclusion (session_adopt.go).
@@ -816,7 +864,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if companionTarget && (t.Role == roleLeader || t.Parent != "") && (deferredText != "" || len(deferredImages) > 0) {
 		params["defer_mcp"] = true
 		if id, _ := params["client_msg_id"].(string); id == "" {
-			params["client_msg_id"] = newStartSessionID() // the post-link send has the same once-only identity as an immediate start
+			params["client_msg_id"] = "task-start:" + newStartSessionID() // once-only task-start identity, never mistaken for owner input
 		}
 	}
 	noteDeferredStart := func(session proto.Session) {
@@ -842,6 +890,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		bindCtx := context.WithValue(ctx, placementBindKey{}, p)
 		if !t.usesPreparedWorkspace() {
+			if t.launchAttempted != nil {
+				t.launchAttempted.Store(true)
+			}
 			return s.call(bindCtx, m.ID, DeviceSessionStart, params, &res)
 		}
 		return s.startBackendTask(bindCtx, t, params, &res)
@@ -895,6 +946,45 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			return "", "", err
 		}
 		s.recordStartFailure(ctx, m.ID, s.startLauncher(ctx, picked), err)
+		if refusedWith(err, proto.CodeWorkspaceSessionActive) && t.hasDedicatedTaskWorkspace() {
+			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), agentStartListTimeout)
+			rm, rsid, found, _, _ := s.startedMeanwhile(rctx, *t)
+			rcancel()
+			if found && rsid != "" {
+				s.logf("task %s: workspace already holds late session %s/%s; adopting instead of failing", t.TodoID, rm, rsid)
+				sess, _ := s.session(context.WithoutCancel(ctx), rm, rsid)
+				t.startedAgent = cmp.Or(sess.Agent, fit.snapshot)
+				noteDeferredStart(sess)
+				s.nameAgentTabLater(agentTabNameStart(rm, sess, params["tab_name"].(string), t.Title))
+				return rm, rsid, nil
+			}
+		}
+		if startResultUnknown(err) {
+			if opID := cmp.Or(t.StartOpID, t.HandoffID); opID != "" {
+				qctx, qcancel := context.WithTimeout(context.WithoutCancel(ctx), agentStartListTimeout)
+				st, ok := s.queryStartOpStatus(qctx, m.ID, opID)
+				qcancel()
+				if ok {
+					switch st.State {
+					case proto.StartStatusStarted:
+						if rsid := strings.TrimSpace(st.SessionID.String()); rsid != "" {
+							if linked, lok := s.openTodoSessionIDs(context.WithoutCancel(ctx), m.ID); lok && !linked[rsid] {
+								s.logf("task %s: start.status(%s) confirmed session %s/%s; adopting", t.TodoID, opID, m.ID, rsid)
+								sess, _ := s.session(context.WithoutCancel(ctx), m.ID, rsid)
+								t.startedAgent = cmp.Or(sess.Agent, fit.snapshot)
+								noteDeferredStart(sess)
+								s.nameAgentTabLater(agentTabNameStart(m.ID, sess, params["tab_name"].(string), t.Title))
+								return m.ID, rsid, nil
+							}
+						}
+					case proto.StartStatusPending:
+						// The node confirmed the original start is still running; hand back to auto-retry's
+						// start.status wait rather than polling or launching another start (#21106).
+						return "", "", err
+					}
+				}
+			}
+		}
 		if !t.usesPreparedWorkspace() && startResultUnknown(err) {
 			if t.startWithoutReplay() {
 				if expectID != "" {
@@ -1060,7 +1150,7 @@ func (s *Service) updatePlanTask(ctx context.Context, planID string, i int, t Pl
 		if t.Placement != nil {
 			pt.Placement = t.Placement
 		}
-		pt.Reroute, pt.Ultracode = t.Reroute, launch.ultracode
+		pt.Reroute, pt.Ultracode, pt.AgyMode = t.Reroute, launch.ultracode, launch.agyMode
 		pt.Workspace, pt.WorkspaceResolved, pt.MachinePolicy = t.Workspace, t.WorkspaceResolved, t.MachinePolicy
 		pt.WorkspaceInferred, pt.ReservedTodoID = t.WorkspaceInferred, t.ReservedTodoID
 		pt.Launcher, pt.Model, pt.Effort, pt.Speed, pt.Tier = launch.launcher, launch.model, launch.effort, launch.speed, launch.tier

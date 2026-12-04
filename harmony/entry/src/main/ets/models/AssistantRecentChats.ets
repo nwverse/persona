@@ -2,6 +2,10 @@ import type { ClientModel } from './ClientModel';
 import { ResourceRow, Wire } from './Wire';
 import { relativeActivityDate } from '../core/PhoneDate';
 
+function isAsideOrigin(data: Record<string, Object>): boolean {
+  return Wire.text(data, 'origin').trim() === 'aside';
+}
+
 // Older Hubs identify a scheduled conversation through its task and run history.
 // A task that continues the conversation it came from leaves that conversation in Recent.
 export class ScheduledChatOrigins {
@@ -114,8 +118,10 @@ export function allAssistantChatGroups(conversations: ResourceRow[], main: strin
   manager: string, supportsOrigin: boolean, history: ScheduledChatOrigins): AllChatGroup[] {
   const all = newestChats(conversations.filter((row: ResourceRow) => {
     const id = row.session || row.id;
+    const data = row.data();
     return id.length > 0 && (!row.group || row.group === group) && (!row.manager || row.manager === manager) &&
-      !(id === main && (!mainMachine || row.machine === mainMachine)) && !Wire.bool(row.data(), 'archived');
+      !(id === main && (!mainMachine || row.machine === mainMachine)) && !Wire.bool(data, 'archived') &&
+      !isAsideOrigin(data);
   }));
   const supported = supportsOrigin || all.some((row: ResourceRow) => typeof row.data()['origin'] === 'string');
   const mine: ResourceRow[] = [], bySource = new Map<string,ResourceRow[]>();
@@ -161,7 +167,7 @@ export function assistantSidebarChats(conversations: ResourceRow[], main: string
     if (!id || row.group && row.group !== group || row.manager && row.manager !== manager ||
         id === main && (!mainMachine || row.machine === mainMachine)) continue;
     const data = row.data();
-    if (Wire.bool(data,'archived')) continue;
+    if (Wire.bool(data, 'archived') || isAsideOrigin(data)) continue;
     if (leaders.includes(id) && id !== main) {
       if (!leadRows.has(id)) leadRows.set(id,row);
       continue;

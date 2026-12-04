@@ -1,3 +1,4 @@
+import { TaskGoal, GoalReturn } from "./TaskGoal";
 // The Assistant's task rows and actions that only lazy parts draw: the trays' rows (In progress, Needs you, To verify,
 // Finished), a row's Retry / Continue / Remove, the side panel's task state, and the dock and questions strips the
 // chat no longer draws (their tests still do). The chat reaches views/assistant/Tasks.tsx from the first screen, so
@@ -39,6 +40,7 @@ import { statusWord, todoLook } from "../../lib/todo-wait-reason";
 import { TaskResultStatus } from "./TaskResultStatus";
 import { DOCK_CAPSULE, MessageCard, NeedsYouPart, PlanCard, progressOf, statusOf, TaskMark, taskAsk, taskInteraction, taskPlacementWait, useTaskNow, useTodo, type TaskNow } from "./Tasks";
 
+const TaskDeliverables = lazyPage(() => import("./TaskDeliverables").then((m) => m.default));
 const TaskActivityDetail = lazyPage(() => import("./TaskActivityDetail").then((m) => m.TaskActivityDetail));
 const TaskSourceLabel = lazyPage(() => import("./TaskSourceLabel").then((m) => m.TaskSourceLabel));
 const TaskWaitInfo = lazyPage(() => import("./TaskWaitInfo").then((m) => m.TaskWaitInfo));
@@ -200,7 +202,7 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, subt
       {row}
       <div className="px-3 pb-2.5">
         {todo.result_report && <div className="pl-7"><TaskResultStatus todo={todo} /></div>}
-        {!reporting && todo.wait != null && <Suspense fallback={null}><TaskWaitInfo todo={todo} /></Suspense>}
+        {!reporting && (todo.wait != null || todo.supervision?.state === "parked") && <Suspense fallback={null}><TaskWaitInfo todo={todo} /></Suspense>}
       </div>
     </div>
   );
@@ -276,6 +278,8 @@ function VerifyPassRow({ todo, rowKey, countsOpenAttr }: { todo: Todo; rowKey?: 
   return (
     <div data-needs-row={rowKey} data-verify-pass-row={todo.id} {...countsOpenAttr} className="flex flex-wrap items-center gap-2 rounded-control bg-field px-3 py-2.5 text-sm">
       {note && <div className="w-full text-sm leading-relaxed text-ink-2 [overflow-wrap:anywhere]">{note}</div>}
+      <div className="w-full"><TaskGoal todo={todo} /><Suspense fallback={null}><TaskDeliverables todo={todo} /></Suspense></div>
+      <GoalReturn todo={todo} disabled={busy} />
       <Button onClick={() => openTask(todo.id)}>{t("assistant-brief.open")}</Button>
       <Button tone="primary" busy={busy} disabled={busy} onClick={pass}>{t("assistant-tasks.verify_pass")}</Button>
     </div>
@@ -401,7 +405,7 @@ export const TaskQuestions = memo(function TaskQuestions({ conversation }: { con
       {answered.length > 0 && <AnsweredSummary answered={answered} />}
       {first && (
         <>
-          <div className="flex items-center gap-1.5 px-1 text-label font-semibold text-attention">
+          <div className="flex items-center gap-1.5 px-1 text-label font-semibold text-status-needs-ink">
             <Icon name="hand" size={13} />
             <span className="truncate">{first.todo.title}</span>
             <span className="flex-1" />
@@ -493,7 +497,7 @@ export const TaskDock = memo(function TaskDock({ conversation }: { conversation:
                 e.preventDefault();
                 setMenuFor({ todo, el: e.currentTarget });
               }}
-              className={cx(pill, st === "needs_you" || st === "interrupted" ? "bg-field text-attention" : "bg-field text-ink hover:bg-hover")}
+              className={cx(pill, st === "needs_you" ? "bg-field text-status-needs-ink" : st === "interrupted" ? "bg-field text-attention" : "bg-field text-ink hover:bg-hover")}
             >
               <TaskMark status={st} size={8} />
               <span className="truncate">{todo.title}</span>
@@ -510,7 +514,7 @@ export const TaskDock = memo(function TaskDock({ conversation }: { conversation:
               type="button"
               aria-label={t("assistant-tasks.dock_agent", { title: sessionTitle(s), state: stateName(state === "needs_you" ? "needs_you" : "working") })}
               onClick={() => openAgent(s.machine_id, s.session_id)}
-              className={cx(pill, state === "needs_you" ? "bg-field text-attention" : "bg-field text-ink hover:bg-hover")}
+              className={cx(pill, state === "needs_you" ? "bg-field text-status-needs-ink" : "bg-field text-ink hover:bg-hover")}
             >
               <StatusMark state={state} />
               <Icon name="agent" size={13} className={cx("shrink-0", state !== "needs_you" && "text-ink-2")} />

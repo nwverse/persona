@@ -19,6 +19,7 @@ func keylessNotify(machine, session, title, body string) assistantwire.Notificat
 	return assistantwire.Notification{
 		ID: "ntf_" + randomHex(8), Kind: assistantwire.NotifyPush, Subtitle: "Persona",
 		DeviceID: machine, SessionID: session, Title: title, Body: body, Asked: true,
+		GateClass: assistantwire.PushGateSubscribed,
 	}
 }
 

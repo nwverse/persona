@@ -117,7 +117,10 @@ func TestLaunchdManagerCutoverRollbackVerdict(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						targets := func(part string) (backup.Target, error) { return backup.ControlledTarget(part, url) }
+						target, err := backup.ControlledTarget(db.ManagerMigrationTrack().String(), url)
+						if err != nil {
+							t.Fatal(err)
+						}
 						var atCommit func()
 						if phase == "may_commit" {
 							atCommit = func() {
@@ -129,7 +132,7 @@ func TestLaunchdManagerCutoverRollbackVerdict(t *testing.T) {
 								}
 							}
 						}
-						if err := state.ExecuteCutover(ctx, status.AttemptID(), referenceManagerRegistry("complete"), targets, archive, nil, atCommit, nil); err != nil {
+						if err := state.ExecuteCutover(ctx, status.AttemptID(), referenceManagerRegistry("complete"), referenceManagerCompatibility, []backup.Target{target}, archive, []update.Swapped{{Target: p.Binary, Prev: filepath.Join(txDir(p), "previous")}}, nil, atCommit, nil); err != nil {
 							t.Fatal(err)
 						}
 						loaded = true
@@ -180,7 +183,7 @@ func TestDevelopmentCutoverIgnoresAnOrdinaryPackage(t *testing.T) {
 		t.Fatalf("absent package declaration selected a migration: %d, %v", got, err)
 	}
 	dir := t.TempDir()
-	plan, err := selectManagerCutover(t.Context(), dir, 0, "")
+	plan, _, err := selectManagerCutover(t.Context(), dir, 0, "")
 	if err != nil || !plan.Empty() {
 		t.Fatalf("ordinary package reached the database or provisioning: %v", err)
 	}
@@ -209,10 +212,10 @@ func TestManagerCutoverBindsTheServingDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if plan, err := selectManagerCutover(t.Context(), dir, 1, identity); err == nil || !plan.Empty() {
+	if plan, _, err := selectManagerCutover(t.Context(), dir, 1, identity); err == nil || !plan.Empty() {
 		t.Fatalf("package selected a different configured database: %v", err)
 	}
-	plan, err := selectManagerCutover(t.Context(), dir, 1, "")
+	plan, _, err := selectManagerCutover(t.Context(), dir, 1, "")
 	if err != nil || plan.Empty() {
 		t.Fatalf("guardian selection: %v", err)
 	}
@@ -221,7 +224,7 @@ func TestManagerCutoverBindsTheServingDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	prior, next := update.Build{Version: "previous", Number: 1}, update.Build{Version: "next", Number: 2, Commit: strings.Repeat("b", 40)}
-	if _, err := beginManagerCutover(dir, plan, next, prior.Version, exe, strings.Repeat("a", 64), exe); err != nil {
+	if _, err := beginManagerCutover(dir, plan, next, prior.Version, exe, strings.Repeat("a", 64), update.Swapped{Target: exe, Prev: exe}); err != nil {
 		t.Fatal(err)
 	}
 	if ack, err := ObserveManagerShutdown(dir, prior, actual); err == nil || ack != nil {
@@ -242,6 +245,85 @@ func TestManagerCutoverBindsTheServingDatabase(t *testing.T) {
 	}
 	if err := ack(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestStandaloneManagerPreflightBeforeStoppingWriters(t *testing.T) {
+	base := os.Getenv(dbtest.Env)
+	if base == "" {
+		t.Skip("requires a disposable PostgreSQL cluster")
+	}
+	requireManagerDrillClients(t, base)
+	dir := t.TempDir()
+	url := prepareManagerDrillDB(t, base)
+	if err := writeJSON(filepath.Join(dir, "manager.json"), map[string]string{"database_url": url}); err != nil {
+		t.Fatal(err)
+	}
+	active, err := db.Attach(t.Context(), url, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer active.Close()
+	conn, err := pgx.Connect(t.Context(), url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(t.Context())
+	runSQL := func(sql string) {
+		t.Helper()
+		if _, err := conn.Exec(t.Context(), sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	image := DevelopmentImage{FromGeneration: 1, SHA256: strings.Repeat("a", 64)}
+	if err := image.preflightStandalone(t.Context(), dir, active); err != nil {
+		t.Fatalf("online preflight rejected its own serving connection: %v", err)
+	}
+	path := os.Getenv("PATH")
+	t.Setenv("PATH", t.TempDir())
+	if ok, err := image.PreflightStandalone(t.Context(), dir, active); ok || err == nil || !strings.Contains(err.Error(), "pg_dump") {
+		t.Fatalf("missing backup tool was admitted: %v", err)
+	}
+	t.Setenv("PATH", path)
+	if ok, err := image.PreflightStandalone(t.Context(), dir, active); ok || err != nil {
+		t.Fatalf("same digest was admitted during its online backoff: %t, %v", ok, err)
+	}
+	image.SHA256 = strings.Repeat("b", 64)
+	if ok, err := image.PreflightStandalone(t.Context(), dir, active); !ok || err != nil {
+		t.Fatalf("a different digest was held: %t, %v", ok, err)
+	}
+	root := managerInstallState(dir).BackupRoot()
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := image.preflightStandalone(t.Context(), dir, active); err == nil || !strings.Contains(err.Error(), "space or permissions") {
+		t.Fatalf("non-private backup directory was admitted: %v", err)
+	}
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runSQL(`CREATE SUBSCRIPTION manager_fixture CONNECTION 'host=127.0.0.1 port=1'
+		PUBLICATION manager_fixture WITH (connect = false, slot_name = 'manager_fixture')`)
+	defer runSQL(`DROP SUBSCRIPTION manager_fixture`)
+	defer runSQL(`ALTER SUBSCRIPTION manager_fixture SET (slot_name = NONE)`)
+	runSQL(`ALTER SUBSCRIPTION manager_fixture ENABLE`)
+	err = image.preflightStandalone(t.Context(), dir, active)
+	runSQL(`ALTER SUBSCRIPTION manager_fixture DISABLE`)
+	if err == nil || !strings.Contains(err.Error(), "logical replication") {
+		t.Fatalf("enabled logical subscription was admitted: %v", err)
+	}
+	if err := image.preflightStandalone(t.Context(), dir, active); err != nil {
+		t.Fatalf("repaired environment refused the same candidate: %v", err)
+	}
+	if status, err := managerInstallState(dir).Inspect(); err != nil || status.Phase() != upgrade.NoAttempt() {
+		t.Fatalf("online preflight opened a cutover attempt: %s, %v", status.Phase(), err)
+	}
+	target, err := backup.ControlledTarget("manager", url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := backup.QuiescedDatabase(t.Context(), target, target.Database, false); err == nil || !strings.Contains(err.Error(), "other connection") {
+		t.Fatalf("stopped backup accepted an online Manager: %v", err)
 	}
 }
 

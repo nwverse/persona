@@ -13,6 +13,8 @@ import { balanceEmpty, balanceText } from "../lib/usage-balance";
 import { useCloseOnBack } from "../lib/back-close";
 import { useUsageAlertAt } from "../lib/sidebar-usage";
 import { refreshUsageWindows } from "../lib/usage-refresh";
+import { queryAGYQuota } from "../lib/manual-quota";
+import { QuotaRecheckButton } from "../ui/QuotaRecheckButton";
 import { accountPace } from "../lib/usage-pace";
 import { groupByProvider, planNote, providerTitle, remainingText, TIMELINE_CAP_MS, TIMELINE_TICKS_HOURS, timelinePosition, type PopoverAccount, type ProviderGroup } from "../lib/usage-popover";
 import {
@@ -549,7 +551,7 @@ function useUsageDialogDetails(given: UsageAccount[], open: boolean) {
   }, [open, key, samples, owner]);
 
   const refreshNow = () => {
-    if (pending.current?.owner === owner) return;
+    if (pending.current?.owner === owner) return pending.current.request;
     const mine = owner;
     const request = refreshUsageWindows((r) => {
       if (pending.current?.request !== request) return;
@@ -561,7 +563,7 @@ function useUsageDialogDetails(given: UsageAccount[], open: boolean) {
     });
     pending.current = { owner: mine, request };
     setRefresh({ owner: mine, status: "loading" });
-    request
+    return request
       .catch((e: unknown) => {
         if (pending.current?.request !== request) return;
         // Superseded (the user signed in elsewhere, the strip went away): nothing to report.
@@ -949,6 +951,22 @@ export function UsagePopover({
                 <UnconnectedSection providers={unconnected} collapsible={accounts.length > 0} open={unconnectedOpen} onToggle={toggleUnconnected} onConnect={askAssistant} />
               </div>
             )}
+            {accounts.length > 0 && (
+              <div className="usage-popover-span flex justify-end">
+                {/* the same cards on the Resources page's quota section, beside the tokens and the computers (#21789) */}
+                <button
+                  type="button"
+                  data-usage-view-in-resources
+                  className="text-submeta font-medium text-accent-ink hover:underline"
+                  onClick={() => {
+                    onClose?.();
+                    navigate({ name: "machines" }, false, { resourcesSection: "quotas" });
+                  }}
+                >
+                  {tr("usage.view_in_resources")} ›
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -1105,8 +1123,11 @@ export function UsagePanel({
   defaultTimelineOpen,
   defaultUnconnectedOpen,
   refreshable = usageCanRefresh(),
+  inPage,
 }: {
   onClose: () => void;
+  /** On the Resources page (#21789): its section's own, no panel header (its actions on a row of their own) and no scroll of its own. */
+  inPage?: boolean;
   accounts?: UsageAccount[];
   unconnected?: readonly UnconnectedProvider[];
   now?: number;
@@ -1194,16 +1215,14 @@ export function UsagePanel({
   const effectiveViewMode: UsageViewMode = accounts.length > 0 ? viewMode : "cards";
 
   return (
-    <div data-usage-panel data-view={effectiveViewMode} className="flex min-h-0 flex-1 flex-col bg-surface">
+    <div data-usage-panel data-view={effectiveViewMode} data-in-page={inPage || undefined} className={inPage ? undefined : "flex min-h-0 flex-1 flex-col bg-surface"}>
       {controlledUnconnected === undefined && (
         <UsageUnconnectedLoader accounts={controlledAccounts ?? storeAccounts} onChange={setLoadedUnconnected} />
       )}
-      <PanelHeader
-        icon="activity"
-        title={tr("usage.title")}
-        subtitle={hasAnyWindows ? tr("usage.card_sort_subtitle") : (!accounts.length && unconnected.length > 0 ? tr("usage.unconnected_title") : undefined)}
-        actions={
+      {(() => {
+        const actions = (
           <div className="flex shrink-0 items-center gap-1.5">
+            {(accounts.some((a) => canonicalUsageProvider(a.provider) === "antigravity") || unconnected.some((p) => canonicalUsageProvider(p.agent ?? "") === "antigravity" || canonicalUsageProvider(p.id) === "antigravity")) && <QuotaRecheckButton onCheck={queryAGYQuota} />}
             {accounts.length > 0 && refreshable && (
               <span data-usage-refresh className="shrink-0">
                 <IconButton icon="retry" size={24} iconSize={13} label={tr("usage.refresh_now")} active={refreshStatus === "loading"} onClick={refreshNow} />
@@ -1211,10 +1230,19 @@ export function UsagePanel({
             )}
             {accounts.length > 0 && <UsageViewToggle viewMode={viewMode} onPick={pickViewMode} />}
           </div>
-        }
-        onClose={onClose}
-      />
-      <div data-usage-panel-body className="@container min-h-0 flex-1 overflow-y-auto p-3">
+        );
+        if (inPage) return <div className="flex items-center justify-end gap-1.5 pb-2">{actions}</div>;
+        return (
+          <PanelHeader
+            icon="activity"
+            title={tr("usage.title")}
+            subtitle={hasAnyWindows ? tr("usage.card_sort_subtitle") : (!accounts.length && unconnected.length > 0 ? tr("usage.unconnected_title") : undefined)}
+            actions={actions}
+            onClose={onClose}
+          />
+        );
+      })()}
+      <div data-usage-panel-body className={inPage ? "@container" : "@container min-h-0 flex-1 overflow-y-auto p-3"}>
         <div className="flex flex-col gap-2.5">
           {(refreshStatus || detailsUnavailable) && (
             <div className="flex flex-col gap-0.5">

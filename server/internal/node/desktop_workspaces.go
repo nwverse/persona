@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -22,12 +23,16 @@ func (n *Node) desktopWorkspaces() ([]proto.Workspace, int, []proto.WorkspaceSou
 	sources := 0
 	homes := append([]string{n.codexHome()}, n.codexInventory().Homes...)
 	seenHomes := map[string]bool{}
+	deadline := time.Now().Add(n.codexHomeListBudget())
 	for _, home := range homes {
 		home = canonicalCodexHome(home, n.home)
 		if home == "" || seenHomes[folderKey(home)] {
 			continue
 		}
 		seenHomes[folderKey(home)] = true
+		if n.codices != nil && !n.codexHomeReadable(home, deadline) {
+			continue
+		}
 		projects, order, err := codexDesktopProjects(home)
 		if err != nil {
 			failures = append(failures, proto.WorkspaceSourceError{Source: "codex_app", Error: err.Error()})
@@ -192,6 +197,13 @@ func (n *Node) decorateClaudeDesktop(s *proto.Session, index claudeDesktopIndex,
 	}
 	about, indexed := index.about[s.SessionID]
 	pendingImport := n.pendingClaudeDesktopImport(s.SessionID, index)
+	if !indexed && !pendingImport && s.SourceKind == "" && s.AgentSurface == transcript.SurfaceDesktop && n.state != nil {
+		if st, ok := n.state.get(s.SessionID); ok && st.ConfigDir != "" && st.Launcher != claudeDesktopLauncher {
+			// A fork of a Desktop transcript retains the historical entrypoint in its copied lines.
+			s.AgentSurface = ""
+			return
+		}
+	}
 	if !indexed && !pendingImport && s.SourceKind != proto.SourceClaudeDesktop && s.AgentSurface != transcript.SurfaceDesktop {
 		return
 	}

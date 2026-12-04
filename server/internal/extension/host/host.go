@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -943,6 +944,27 @@ func (p *Proc) waitWanted(ctx context.Context) bool {
 }
 
 // child is a run's program, or a remote plugin's connection.
+// sentStdin is an RPC program's stdin that remembers whether the hub wrote anything on it. A program built on the Go
+// SDK takes a stdin closed with nothing sent on it for a hub that speaks no protocol to it (rpc: none) and serves on
+// until SIGTERM (sdk/go/ext Main), so end signals one stopped before initialize at once instead of after StopGrace.
+type sentStdin struct {
+	*os.File
+	wrote atomic.Bool
+}
+
+func (s *sentStdin) Write(b []byte) (int, error) {
+	if len(b) > 0 {
+		s.wrote.Store(true)
+	}
+	return s.File.Write(b)
+}
+
+// nothingSent reports whether ch's stdin, an RPC program's, was closed with nothing ever written on it.
+func nothingSent(ch *child) bool {
+	s, ok := ch.stdin.(*sentStdin)
+	return ok && !s.wrote.Load()
+}
+
 type child struct {
 	cmd    *exec.Cmd
 	stdin  io.Closer
@@ -1419,7 +1441,7 @@ func (p *Proc) spawn(ctx context.Context) (*child, io.Reader, error) {
 		}
 		cmd.Stdin = inR
 		cmd.Stdout = outW
-		ch.stdin, ch.stdout, out = inW, outR, outR
+		ch.stdin, ch.stdout, out = &sentStdin{File: inW}, outR, outR
 	} else {
 		cmd.Stdout = logsW
 	}
@@ -1469,7 +1491,7 @@ func writerOf(ch *child) io.Writer {
 }
 
 // end stops a run: closes stdin (a program exits when the hub goes away), then SIGTERM, then SIGKILL, to its whole
-// process group. A program that does not speak the protocol gets SIGTERM right away.
+// process group. A program that does not speak the protocol, or that was sent nothing yet, gets SIGTERM right away.
 func (p *Proc) end(ch *child, peer *rpc.Peer) {
 	if ch.conn != nil {
 		if peer != nil {
@@ -1506,14 +1528,17 @@ func (p *Proc) end(ch *child, peer *rpc.Peer) {
 	}
 	if ch.stdin != nil {
 		_ = ch.stdin.Close()
-		timer := time.NewTimer(StopGrace)
-		select {
-		case <-ch.exited:
-			timer.Stop()
-			_ = osproc.StopGroup(pid, false) // its children, if it left any
-			p.drainStdout(ch, peer)
-			return
-		case <-timer.C:
+		// Stopped before anything was sent (before initialize): to the program that close is no stop, so SIGTERM now.
+		if !nothingSent(ch) {
+			timer := time.NewTimer(StopGrace)
+			select {
+			case <-ch.exited:
+				timer.Stop()
+				_ = osproc.StopGroup(pid, false) // its children, if it left any
+				p.drainStdout(ch, peer)
+				return
+			case <-timer.C:
+			}
 		}
 	}
 	_ = osproc.StopGroup(pid, false)

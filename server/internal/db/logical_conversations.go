@@ -1019,7 +1019,13 @@ type ConversationInteractionRoute struct {
 
 func (d *DB) PutConversationInteraction(ctx context.Context, id, machine, session, physicalMachine, physicalSession string, epoch int64) error {
 	_, err := d.pool.Exec(ctx, `INSERT INTO conversation_interaction_routes(interaction_id,logical_machine,logical_session,machine_id,session_id,epoch)
-	 VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, id, machine, session, physicalMachine, physicalSession, epoch)
+	 VALUES($1,$2,$3,$4,$5,$6)
+	 ON CONFLICT (interaction_id) DO UPDATE SET pending = true
+	 WHERE conversation_interaction_routes.logical_machine = EXCLUDED.logical_machine
+	   AND conversation_interaction_routes.logical_session = EXCLUDED.logical_session
+	   AND conversation_interaction_routes.machine_id = EXCLUDED.machine_id
+	   AND conversation_interaction_routes.session_id = EXCLUDED.session_id
+	   AND conversation_interaction_routes.epoch = EXCLUDED.epoch`, id, machine, session, physicalMachine, physicalSession, epoch)
 	if err != nil {
 		return err
 	}
@@ -1065,14 +1071,30 @@ func (d *DB) ConversationPendingHandoff(ctx context.Context, machine, session, s
 	return json.RawMessage(raw), err
 }
 
+// ClearConversationPreparedSupervision settles the policy used by an accepted direct input without a queue receipt.
+func (d *DB) ClearConversationPreparedSupervision(ctx context.Context, machine, session, segment string) error {
+	_, err := d.pool.Exec(ctx, `UPDATE conversation_switches SET handoff=convert_to((convert_from(handoff,'UTF8')::jsonb - 'prepared_supervision')::text,'UTF8')
+	 WHERE logical_machine=$1 AND logical_session=$2 AND target_segment=$3 AND phase='accepted'
+	 AND convert_from(handoff,'UTF8')::jsonb ? 'prepared_supervision'`, machine, session, segment)
+	return err
+}
+
 func (d *DB) ConversationPreparation(ctx context.Context, machine, session, operation string) (json.RawMessage, bool, error) {
 	var raw []byte
 	var claimed bool
 	err := d.pool.QueryRow(ctx, `SELECT handoff,start_claimed FROM conversation_switches WHERE logical_machine=$1 AND logical_session=$2 AND operation_id=$3`, machine, session, operation).Scan(&raw, &claimed)
 	return json.RawMessage(raw), claimed, err
 }
-func (d *DB) ClaimConversationPreparation(ctx context.Context, machine, session, operation string) (bool, error) {
-	tag, err := d.pool.Exec(ctx, `UPDATE conversation_switches SET start_claimed=true,updated_at=now() WHERE logical_machine=$1 AND logical_session=$2 AND operation_id=$3 AND phase='preparing' AND handoff IS NOT NULL AND NOT start_claimed`, machine, session, operation)
+
+// ClaimConversationPreparation saves the policy sent by the winning preparation alongside its first-turn handoff.
+// A retry can recover the prepared session without guessing which policy its preparation saw.
+func (d *DB) ClaimConversationPreparation(ctx context.Context, machine, session, operation, policy string) (bool, error) {
+	tag, err := d.pool.Exec(ctx, `UPDATE conversation_switches SET start_claimed=true,updated_at=now(),
+	 handoff=CASE WHEN $4::text='' AND NOT (convert_from(handoff,'UTF8')::jsonb ? 'prepared_supervision') THEN handoff
+	 ELSE convert_to(((convert_from(handoff,'UTF8')::jsonb - 'prepared_supervision') ||
+	 jsonb_strip_nulls(jsonb_build_object('prepared_supervision',NULLIF($4::text,''))))::text,'UTF8') END
+	 WHERE logical_machine=$1 AND logical_session=$2 AND operation_id=$3 AND phase='preparing' AND handoff IS NOT NULL AND NOT start_claimed`,
+		machine, session, operation, policy)
 	return tag.RowsAffected() == 1, err
 }
 
@@ -1118,6 +1140,28 @@ func (d *DB) ConversationClosureDone(ctx context.Context, machine, session strin
 
 func (d *DB) ConversationInputPending(ctx context.Context, machine, session string) (bool, error) {
 	return conversationInputPending(ctx, d.pool, machine, session)
+}
+
+// ConversationsWithPendingInput is every logical conversation, by machine and session, for which ConversationInputPending
+// is true, in one read (the conversation_inputs_undelivered index covers it) instead of one for each conversation (#22290).
+func (d *DB) ConversationsWithPendingInput(ctx context.Context) (map[[2]string]bool, error) {
+	out := map[[2]string]bool{}
+	if d.sets&ManagerSet == 0 {
+		return out, nil
+	}
+	rows, err := d.pool.Query(ctx, `SELECT DISTINCT logical_machine,logical_session FROM conversation_inputs WHERE state IN ('queued','sending','in_doubt')`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k [2]string
+		if err := rows.Scan(&k[0], &k[1]); err != nil {
+			return nil, err
+		}
+		out[k] = true
+	}
+	return out, rows.Err()
 }
 
 // MarkConversationSegmentDispatched records durable dispatch evidence on segment

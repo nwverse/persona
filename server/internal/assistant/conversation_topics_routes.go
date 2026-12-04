@@ -30,7 +30,7 @@ var (
 type conversationTopicStore interface {
 	logicalConversationStore
 	AssistantConversationTopics(context.Context, db.AssistantConversationTopicKey) (*db.AssistantConversationTopicSnapshot, error)
-	ApplyAssistantConversationTopicsAutomatic(context.Context, db.AssistantConversationTopicKey, int64, db.AssistantConversationTopicBoardRow, []db.AssistantConversationTopicRow) (*db.AssistantConversationTopicSnapshot, error)
+	ApplyAssistantConversationTopicsAutomatic(context.Context, db.AssistantConversationTopicKey, int64, db.AssistantConversationTopicBoardRow, []db.AssistantConversationTopicRow, ...string) (*db.AssistantConversationTopicSnapshot, error)
 	ApplyAssistantConversationTopicUserAdd(context.Context, db.AssistantConversationTopicKey, int64, db.AssistantConversationTopicRow) (*db.AssistantConversationTopicSnapshot, error)
 	ApplyAssistantConversationTopicUserPatch(context.Context, db.AssistantConversationTopicKey, int64, db.AssistantConversationTopicRow) (*db.AssistantConversationTopicSnapshot, error)
 	MarkAssistantConversationTopicsStale(context.Context, db.AssistantConversationTopicKey, int64, time.Time) (*db.AssistantConversationTopicSnapshot, error)
@@ -159,12 +159,20 @@ func (s *Service) resolveConversationTopicsMode(ctx context.Context, machine, id
 }
 
 func (s *Service) conversationTopicRequestMachine(ctx context.Context, id string) string {
-	cfg := s.settings(ctx)
-	machine := cfg.MachineID
-	if id == cfg.Main {
-		machine = cfg.mainRouteMachine()
+	return s.directionMachine(ctx, s.settings(ctx), id)
+}
+
+func (s *Service) conversationTopicPersistent(ctx context.Context, cfg Settings, machine, id string) bool {
+	if id == "" || machine == "" {
+		return false
 	}
-	return machine
+	if id == cfg.Main {
+		return s.sameMachine(machine, cfg.mainRouteMachine())
+	}
+	if slices.Contains(cfg.Leaders, id) {
+		return s.sameMachine(machine, s.directionMachine(ctx, cfg, id))
+	}
+	return false
 }
 
 func (s *Service) conversationTopicsFromRequest(ctx context.Context, id string) (conversationTopicResolved, error) {
@@ -183,7 +191,7 @@ func (s *Service) conversationTopicsEmptyRead(ctx context.Context, machine, id s
 		Labels:     conversationTopicLabels(lang),
 		Board: &assistantwire.ConversationTopicBoard{
 			LogicalConversationID: wireids.ConversationID(id),
-			Persistent:            machine == cfg.mainRouteMachine() && (id == cfg.Main || slices.Contains(cfg.Leaders, id)),
+			Persistent:            s.conversationTopicPersistent(ctx, cfg, machine, id),
 			Freshness:             "unknown",
 			Topics:                []assistantwire.ConversationTopic{},
 		},
@@ -265,7 +273,7 @@ func (s *Service) conversationTopicsRead(ctx context.Context, resolved conversat
 	cfg := s.settings(ctx)
 	board := &assistantwire.ConversationTopicBoard{
 		LogicalConversationID: wireids.ConversationID(resolved.key.LogicalConversationID),
-		Persistent:            resolved.logical.MachineID == cfg.mainRouteMachine() && (resolved.logical.SessionID == cfg.Main || slices.Contains(cfg.Leaders, resolved.logical.SessionID)),
+		Persistent:            s.conversationTopicPersistent(ctx, cfg, resolved.logical.MachineID, resolved.logical.SessionID),
 		Freshness:             "unknown", Topics: []assistantwire.ConversationTopic{},
 	}
 	out.Board = board
@@ -503,6 +511,7 @@ func (s *Service) conversationTopicRoutes() {
 			writeConversationTopicError(w, err)
 			return
 		}
+		s.conversationTopicsClearBackoff(resolved.key)
 		s.conversationTopicsChanged(resolved.key, snapshot.Board.Version)
 		s.conversationTopicsDirty(resolved.key)
 		apierr.WriteJSON(w, s.conversationTopicsRead(r.Context(), resolved, snapshot))
@@ -562,6 +571,11 @@ func (s *Service) conversationTopicsItems(machine string, raw json.RawMessage) {
 	}
 	snapshot, err := resolved.store.AssistantConversationTopics(ctx, resolved.key)
 	if err != nil {
+		return
+	}
+	if snapshot != nil && snapshot.Board.Freshness == "error" &&
+		snapshot.Board.LastError == string(assistantwire.ConversationTopicReconcileFailed) &&
+		conversationTopicsAllUserOverridesAtLimit(snapshot.Topics) {
 		return
 	}
 	s.conversationTopicsClearBackoff(resolved.key)
