@@ -865,3 +865,116 @@ func TestMemberVoiceFallbackWhenCenterVoiceUnavailable(t *testing.T) {
 		}
 	})
 }
+
+func TestPeerLocalHeaderMustMatchAuthenticatedPeer(t *testing.T) {
+	box := newMeshNode("uid-box", "box", "s1")
+	box.resident = true
+	center := startVoiceMeshHub(t, hubC, "Center", []MachineConfig{{ID: "box", Name: "Box", Kind: "ssh"}}, []*meshNode{box}, "")
+	memberA := startVoiceMeshHub(t, hubA, "MemberA", nil, nil, "")
+	memberB := startVoiceMeshHub(t, hubB, "MemberB", nil, nil, "")
+
+	joinHubs(t, memberA.testHub, center.testHub)
+	joinHubs(t, memberB.testHub, center.testHub)
+	memberA.waitCenter(t, hubC)
+	memberB.waitCenter(t, hubC)
+	center.waitCenter(t, hubC)
+
+	centerTok, _ := center.deviceToken(t, roleFull)
+	eventually(t, 15*time.Second, "box online and both members registered under center", func() bool {
+		recA := center.h.recordOf(hubA)
+		recB := center.h.recordOf(hubB)
+		return recA != nil && recA.Center == hubC &&
+			recB != nil && recB.Center == hubC &&
+			memberA.h.peerLinkTo(hubC) != nil &&
+			center.machines(t, centerTok)["box"].Online
+	})
+
+	linkA := memberA.h.peerLinkTo(hubC)
+	if linkA == nil || linkA.transport == nil {
+		t.Fatal("memberA has no peer transport to center")
+	}
+	peerClient := &http.Client{Transport: linkA.transport}
+
+	// Spoofed identity: memberA's authenticated peer link claims X-Persona-Peer-Local=hubB with no Authorization.
+	// Center must reject this as unauthenticated (401), never granting roleFull.
+	spoofReq, _ := http.NewRequest(http.MethodGet, "http://peer/api/v1/machines", nil)
+	spoofReq.Header.Set(hdrPeerTTL, itoa(meshTTL))
+	spoofReq.Header.Set(hdrPeerSource, "lan 127.0.0.1 plain")
+	spoofReq.Header.Set(hdrPeerLocal, hubB)
+	spoofResp, err := peerClient.Do(spoofReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spoofBody := readVoiceTestBody(t, spoofResp)
+	spoofResp.Body.Close()
+	if spoofResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("memberA spoofing X-Persona-Peer-Local=%s without Authorization = %d %s, want 401", hubB, spoofResp.StatusCode, spoofBody)
+	}
+
+	// Matching identity over LAN source: memberA claiming its own hub ID continues to work.
+	selfReq, _ := http.NewRequest(http.MethodGet, "http://peer/api/v1/machines", nil)
+	selfReq.Header.Set(hdrPeerTTL, itoa(meshTTL))
+	selfReq.Header.Set(hdrPeerSource, "lan 127.0.0.1 plain")
+	selfReq.Header.Set(hdrPeerLocal, hubA)
+	selfResp, err := peerClient.Do(selfReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selfBody := readVoiceTestBody(t, selfResp)
+	selfResp.Body.Close()
+	if selfResp.StatusCode != http.StatusOK || !strings.Contains(string(selfBody), `"id":"box"`) {
+		t.Fatalf("memberA with matching X-Persona-Peer-Local=%s = %d %s, want 200 with box", hubA, selfResp.StatusCode, selfBody)
+	}
+
+	// Public source must still be rejected even with matching hub ID.
+	pubReq, _ := http.NewRequest(http.MethodGet, "http://peer/api/v1/machines", nil)
+	pubReq.Header.Set(hdrPeerTTL, itoa(meshTTL))
+	pubReq.Header.Set(hdrPeerSource, "public 203.0.113.10 tls")
+	pubReq.Header.Set(hdrPeerLocal, hubA)
+	pubResp, err := peerClient.Do(pubReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubBody := readVoiceTestBody(t, pubResp)
+	pubResp.Body.Close()
+	if pubResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("memberA with public source and X-Persona-Peer-Local=%s = %d %s, want 401", hubA, pubResp.StatusCode, pubBody)
+	}
+
+	// Transit hop (memberB -> memberA -> center): memberA must strip X-Persona-Peer-Local on transit so memberB
+	// cannot launder a spoofed X-Persona-Peer-Local=hubA through memberA's peer link to center.
+	t.Run("transit_hop_strips_peer_local", func(t *testing.T) {
+		transitCenter := startVoiceMeshHub(t, hubC, "Center", nil, nil, "")
+		transitA := startVoiceMeshHub(t, hubA, "TransitA", nil, nil, "")
+		transitB := startVoiceMeshHub(t, hubB, "TransitB", nil, nil, "")
+
+		joinHubs(t, transitA.testHub, transitCenter.testHub)
+		transitA.waitCenter(t, hubC)
+		transitCenter.waitCenter(t, hubC)
+		joinHubs(t, transitB.testHub, transitA.testHub)
+		transitB.waitCenter(t, hubC)
+
+		eventually(t, 15*time.Second, "transitB linked to transitA and both know center", func() bool {
+			return transitB.h.peerLinkTo(hubA) != nil && transitA.h.peerLinkTo(hubC) != nil
+		})
+
+		linkBA := transitB.h.peerLinkTo(hubA)
+		if linkBA == nil || linkBA.transport == nil {
+			t.Fatal("transitB has no peer transport to transitA")
+		}
+		transitClient := &http.Client{Transport: linkBA.transport}
+		req, _ := http.NewRequest(http.MethodGet, "http://peer/api/v1/machines", nil)
+		req.Header.Set(hdrPeerTTL, itoa(meshTTL))
+		req.Header.Set(hdrPeerSource, "lan 127.0.0.1 plain")
+		req.Header.Set(hdrPeerLocal, hubA)
+		resp, err := transitClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := readVoiceTestBody(t, resp)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("transitB laundering X-Persona-Peer-Local=%s via transitA = %d %s, want 401", hubA, resp.StatusCode, body)
+		}
+	})
+}
