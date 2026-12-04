@@ -900,6 +900,9 @@ data class Session(
      * waits. [launcher] stays the one it runs on until then. Summary rows leave it out.
      */
     @SerialName("pending_switch") val pendingSwitch: PendingSwitch? = null,
+    /** Active conversation switch and pending input reported by the hub for rewind/edit (#22457). */
+    val switching: Boolean = false,
+    @SerialName("pending_input") val pendingInput: Boolean = false,
     /** Earlier stretches of this conversation, oldest first, after a handoff to the other engine. */
     @SerialName("engine_history") val engineHistory: List<EngineLeg> = emptyList(),
     /** The manager's current queue. A complete session row without the field has no held messages. */
