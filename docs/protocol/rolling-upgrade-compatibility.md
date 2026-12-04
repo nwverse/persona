@@ -46,7 +46,7 @@
 | pi 同进程接管 slot | `__jarvisPi`, `__jarvisPiHost`, `__jarvisPiAskUser` | `__personaPi`, `__personaPiHost`, `__personaPiAskUser` | reload 接管同一旧 host 并 stop 原实例 | 新旧模块使用同一 slot，不启动第二个宿主 |
 | pi reload 命令／配置 | `/jarvis-reload`, `jarvis.json`, `JARVIS_PI_HOST` | `/persona-reload`, `persona.json`, `PERSONA_PI_HOST` | 命令 alias、明确配置优先级、显式空变量优先 | 旧配置继续有效，不扩大权限 |
 | mDNS service | `_jarvis-hub._tcp` | `_persona-hub._tcp` | 两套广播，同一 hub 身份 | 两套 browse，按 hub id 去重 |
-| 对话转发信封里的产品名 | `是 Jarvis 的另一段对话…` | `是 Persona 的另一段对话…` | 来源识别（`prompts.ParseRelaySource`）两种都认，句子其余部分、标题和跳数校验不放宽 | 无需改动：旧信封已写进各对话的 transcript，只被读取，从不重写 |
+| 对话转发信封里的产品名 | `是 Jarvis 的另一段对话…` | `是 Persona 的另一段对话…` | 来源识别（`prompts.ParseRelaySource`）两种产品名都认；句子只留产品名和发送工具名两个槽位（工具名是一个 token，#22266），其余逐字匹配，标题、跳数和首尾对话 id 相同这三项校验不放宽 | 无需改动：旧信封已写进各对话的 transcript，只被读取，从不重写 |
 | 证书备用 DNS | `*.jarvis.invalid` | `*.persona.invalid` | 不替换已有证书和 pin | 接受旧证书身份 |
 | runtime 包名 | `jarvis-{dsh,pi,paseo}-runtime` | `persona-…` | 同一包内容接受旧 ID | 查询旧 node 时用旧 ID |
 

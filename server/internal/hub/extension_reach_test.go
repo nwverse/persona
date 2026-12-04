@@ -502,6 +502,8 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"GET /api/v1/assistant/leaders":                                    "manager",
 		"POST /api/v1/assistant/directions":                                "manager", // create validates an optional body Agent against this manager
 		"POST /api/v1/assistant/directions/{id}/progress":                  "manager", // current-direction membership is manager-owned
+		"GET /api/v1/assistant/directions/{id}":                            "manager", // single-direction read stays on the extension's manager
+		"PUT /api/v1/assistant/sessions/{mid}/{sid}/direction":             "path",    // filing names mid in the path (extensionReach) and stays on the extension's manager
 		"GET /api/v1/assistant/dispatch-policy":                            "manager",
 		"PUT /api/v1/assistant/dispatch-policy":                            "manager",
 		"GET /api/v1/assistant/dispatch-guard":                             "manager",

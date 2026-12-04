@@ -15,6 +15,7 @@ import { agentsHighlightsLabsSource } from "../../lib/labs-agents-highlights";
 import { integrationsV2LabsSource } from "../../lib/labs-integrations-v2";
 import { getTasksKernelState, subscribeTasksKernelState, tasksKernelLabsSource } from "../../lib/labs-tasks-kernel";
 import { SIDEBAR_KEEP_PLACE_ID, sidebarKeepPlaceLabsSource } from "../../lib/labs-sidebar-keep-place";
+import { SIDEBAR_MAIN_TASKS_ID, sidebarMainTasksLabsSource } from "../../lib/labs-sidebar-main-tasks";
 import { timelineHighlightsLabsSource } from "../../lib/labs-timeline-highlights";
 import { getTodosV2State, subscribeTodosV2State, todosV2LabsSource } from "../../lib/labs-todos-v2";
 import { sameManager, shownManager, useChosenManager, useKnownDefault } from "../../lib/manager-choice";
@@ -37,6 +38,7 @@ export interface LabsModule {
 
 const terminal = terminalLabsSource();
 const keepPlace = sidebarKeepPlaceLabsSource();
+const mainTasks = sidebarMainTasksLabsSource();
 const assistantSources = {
   todos_v2: todosV2LabsSource,
   tasks_kernel: tasksKernelLabsSource,
@@ -113,6 +115,7 @@ function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly
       {manager ? ASSISTANT_LABS.map((id) => card(id, assistantSources[id](manager))) : <Loading />}
       {card(TERMINAL_LABS_ID, terminal)}
       <div key={SIDEBAR_KEEP_PLACE_ID} className="mb-6"><ConfigurationForm source={keepPlace} /></div>
+      <div key={SIDEBAR_MAIN_TASKS_ID} className="mb-6"><ConfigurationForm source={mainTasks} /></div>
     </>
   );
 }

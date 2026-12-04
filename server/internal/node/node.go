@@ -157,6 +157,8 @@ type Node struct {
 	managed managedLaunchers
 	// external is registered only by this node's trusted local configuration.
 	external *externalAdapterRegistry
+	// repoAdapters holds the machine-local repository registrations read at startup.
+	repoAdapters *repoAdapterRegistry
 	// externalStarts contains cancelable initialization only, never the lifetime of an established conversation.
 	externalStarts externalStarts
 	// startOps tracks in-flight and completed op_ids for new-Agent starts (start_op.go, #10674).
@@ -494,6 +496,8 @@ type Node struct {
 
 	// claudeV is claude's version as last asked (agentplugin.go).
 	claudeV claudeVersionCache
+	// claudeNativeV belongs to the native Windows executable, independent of node.info's shell probe.
+	claudeNativeV claudeVersionCache
 	// engRep: the engines node.info said last, Orca's row as told since (orcaengine.go).
 	engRep engineReport
 	// resumeSignIn: launchers' sign-in per profile as last asked for a resume (assistant_resume_signin.go).
@@ -597,6 +601,9 @@ func New(version string) (*Node, error) {
 	n.sessionScope = scope
 	if n.external, err = loadExternalAdapterRegistry(); err != nil {
 		n.logger.Printf("external adapter: configuration unavailable")
+	}
+	if n.repoAdapters, err = loadRepoAdapterRegistry(dir); err != nil {
+		n.logger.Printf("repository adapter configuration rejected: %v", err)
 	}
 	if n.uid, err = LoadMachineUID(dir); err != nil {
 		n.logger.Printf("machine uid: %v", err) // the hubs then treat this computer as theirs alone
@@ -792,6 +799,7 @@ func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
 		n.resumeAssistants(adopted)
 		n.resumeAdoptedFailures(ok)
 		if !ok && n.reloadState(ctx) {
+			n.persistAdoptedCodexTasks(adopted)
 			n.ultracodeStateReloaded() // stored observations read in again; what was seen meanwhile of Persona's sessions written
 			close(n.stateReady)
 		}
@@ -893,6 +901,7 @@ func (n *Node) fetchState(ctx context.Context) bool {
 	n.flushSegmentInputs()
 	// What a launcher switch that outlived the last connection wrote since, over what the hub had (switch_share.go).
 	n.switches().receive(n)
+	n.clearKeptStopTaskInventories()
 	go n.recoverAssistantTasksAfterConfig(ctx, func(id, text string) error {
 		return n.recoverAssistantSend(ctx, id, text)
 	})
@@ -3623,7 +3632,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		if n.isAssistantSession(p.SessionID) {
 			defer n.typing.lock(p.SessionID)()
-			n.stopAssistant(p.SessionID)
+			n.forgetCacheWarm(p.SessionID)
+			n.cancelAssistantRecovery(p.SessionID)
+			n.stopAssistantProcessAndForgetTasks(p.SessionID)
 			return ok(nil)
 		}
 		release := n.recovery.lock(p.SessionID)

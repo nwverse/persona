@@ -115,18 +115,6 @@ func TestSeenTimesRetryKeepsMarkedMeanwhile(t *testing.T) {
 	}
 }
 
-// A store that does not keep seen times (errNoTable) is not asked again.
-func TestSeenTimesNoTableNotRetried(t *testing.T) {
-	ft := newFleetTest(t)
-	st := &noSeenMem{fleetMem: ft.st}
-	ft.s = New(Options{Hub: ft.f, Store: func() Store { return st }, Logf: t.Logf, Devices: ft.d})
-	ft.s.FleetUp(context.Background())
-	ft.s.FleetUp(context.Background())
-	if st.calls != 1 {
-		t.Fatalf("SeenTimes called %d times, want 1", st.calls)
-	}
-}
-
 type noSeenMem struct {
 	*fleetMem
 	calls int

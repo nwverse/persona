@@ -36,7 +36,7 @@ jobs:
   ios-testflight-release:
     name: Archive, sign and upload iPhone/Watch to TestFlight
     runs-on: macos-latest
-    timeout-minutes: 240
+    timeout-minutes: 360
     environment: persona-release
     steps:
       - name: Authorize the iOS release publisher
@@ -124,6 +124,62 @@ jobs:
             printf '%s' "${!name}" | base64 --decode > "$RUNNER_TEMP/profile-$i.mobileprovision"
             cp "$RUNNER_TEMP/profile-$i.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/"
           done
+
+      - name: Rebuild store provisioning profiles against the installed certificate
+        env:
+          PERSONA_CONFIG: ${{ env.PERSONA_CONFIG }}
+        run: |
+          set -euo pipefail
+          # The six profile secrets can predate the current Distribution certificate: the first
+          # independent run archived successfully but export failed for "Persona Share App Store"
+          # and "Persona Watch Widgets App Store" because those profiles did not include the
+          # installed Apple Distribution identity. Rebuild every store profile through the ASC
+          # API with the team's current distribution certificate (scripts/release/asc_signing.py,
+          # the documented idempotent path), install the fresh profiles, and remove the
+          # secret-copied profiles first so a stale same-name profile cannot be selected.
+          PROFILE_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$PROFILE_DIR"
+          find "$PROFILE_DIR" -name '*.mobileprovision' -delete
+          python3 scripts/release/asc_signing.py
+          python3 scripts/release/asc_signing.py --check >/dev/null
+          # Fail fast (before the ~2h archive) if every export-mapped profile does not embed the
+          # exact Distribution certificate imported from the P12 secret.
+          python3 - <<'PY'
+          import glob, hashlib, plistlib, subprocess, sys
+          from pathlib import Path
+          profile_dir = Path.home() / "Library/MobileDevice/Provisioning Profiles"
+          # DER of the Distribution certificate in the keychain (the temporary keychain is first
+          # in the search list).
+          pem = subprocess.check_output(
+              ["security", "find-certificate", "-a", "-c", "Apple Distribution", "-p"],
+              stderr=subprocess.DEVNULL)
+          der = subprocess.run(["openssl", "x509", "-outform", "DER"], input=pem,
+                               capture_output=True, check=True).stdout
+          wanted = hashlib.sha1(der).hexdigest().upper()
+          print("keychain Distribution cert SHA-1:", wanted)
+          checked = 0
+          for mp in sorted(profile_dir.glob("*.mobileprovision")):
+              try:
+                  raw = subprocess.check_output(["security", "cms", "-D", "-i", str(mp)],
+                                                stderr=subprocess.DEVNULL)
+                  pl = plistlib.loads(raw)
+              except Exception as exc:
+                  print("skip unreadable profile", mp.name, exc)
+                  continue
+              certs = pl.get("DeveloperCertificates", [])
+              has = any(hashlib.sha1(c).hexdigest().upper() == wanted for c in certs)
+              name = pl.get("Name", mp.name)
+              print(f"profile {name!r}: {len(certs)} cert(s), matches installed cert={has}")
+              if name in ("Persona App Store", "Persona Watch App Store",
+                          "Persona Watch Widgets App Store", "Persona Live Activity App Store",
+                          "Persona Notify App Store", "Persona Share App Store"):
+                  checked += 1
+                  if not has:
+                      sys.exit(f"profile {name!r} does not contain the installed Distribution certificate")
+          if checked < 6:
+              sys.exit(f"expected 6 store profiles to verify, found {checked}")
+          print("all six store profiles embed the installed Distribution certificate")
+          PY
 
       - name: Prepare the explicitly public privacy waiver without logging private values
         env:
