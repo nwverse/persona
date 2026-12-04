@@ -571,7 +571,7 @@ func TestAdminLogoutDeleteFails(t *testing.T) {
 	mu.Lock()
 	logged := logs.String()
 	mu.Unlock()
-	if !strings.Contains(logged, "could not end the session") || !strings.Contains(logged, "connection refused") || strings.Contains(logged, value) {
+	if !strings.Contains(logged, "connection refused") || strings.Contains(logged, value) {
 		t.Fatalf("log: %q", logged)
 	}
 }

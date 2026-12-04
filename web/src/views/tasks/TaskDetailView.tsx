@@ -6,7 +6,7 @@
 // deprecated "mark seen" removed, single-assistant name hidden, reading-first title/notes, and
 // progressive disclosure for empty secondary sections.
 
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { TaskDetailSlot } from "../../core/TasksSlots";
 import { formatDate, t } from "../../i18n";
 import { ApiError, credentialOwner, errorText, getToken, subscribeCredentialOwner } from "../../lib/api";
@@ -20,8 +20,10 @@ import { composing } from "../../lib/send-history";
 import { askOptions, askTake, openAsk, type AskResponse, type TodoAgent, type TodoImage } from "../../lib/todos";
 import { Button, cx, Dialog, IconButton, Loading, Menu, toast, useMenu } from "../../ui/atoms";
 import { AttachmentTray } from "../../ui/AttachmentTray";
-import { Icon } from "../../ui/icons";
+import { Icon, type IconName } from "../../ui/icons";
+import { Markdown } from "../../ui/Markdown";
 import type { MenuItem } from "../../ui/menu-model";
+import "./task-detail.css";
 import {
   acceptTask,
   addTaskGate,
@@ -171,6 +173,46 @@ function linkRoleLabel(role: string): string {
   if (role === "delivery") return t("tasks-core.link_role_delivery");
   if (role === "context") return t("tasks-core.link_role_context");
   return t("tasks-core.link_role_reference");
+}
+
+function linkKindLabel(kind: string): string {
+  const normalized = kind.trim().toLowerCase();
+  if (normalized === "github_pr" || normalized === "pr" || normalized === "pull_request" || normalized === "gitlab_mr") {
+    return t("tasks-core.link_kind_pr");
+  }
+  if (normalized === "github_issue" || normalized === "issue") {
+    return t("tasks-core.link_kind_issue");
+  }
+  if (normalized === "doc" || normalized === "document") {
+    return t("tasks-core.link_kind_doc");
+  }
+  if (normalized === "kb_project") {
+    return t("tasks-core.link_kind_kb_project");
+  }
+  return kind;
+}
+
+function linkKindIcon(kind: string): IconName {
+  const normalized = kind.trim().toLowerCase();
+  if (normalized === "github_pr" || normalized === "pr" || normalized === "pull_request" || normalized === "gitlab_mr") {
+    return "git";
+  }
+  if (normalized === "github_issue" || normalized === "issue") {
+    return "alertCircle";
+  }
+  if (normalized === "doc" || normalized === "document" || normalized === "kb_project") {
+    return "book";
+  }
+  return "link";
+}
+
+/** Threshold (~6 lines) above which Markdown notes fold by default with a smooth bottom fade. */
+const NOTES_COLLAPSE_MAX_PX = 148;
+const NOTES_COLLAPSE_HYSTERESIS_PX = 24;
+
+function isLongNotesFallback(text: string): boolean {
+  const lines = text.split(/\r?\n/);
+  return lines.length > 6 || text.length > 360;
 }
 
 function eventLabel(kind: string): string {
@@ -399,8 +441,12 @@ export function TaskDetailView({
   const [notesSaved, setNotesSaved] = useState(false);
   const [titleError, setTitleError] = useState<string | null>(null);
   const [notesError, setNotesError] = useState<string | null>(null);
+  const [notesExpanded, setNotesExpanded] = useState(false);
+  const [notesOverflow, setNotesOverflow] = useState(false);
   const titleInputRef = useRef<HTMLTextAreaElement>(null);
   const notesInputRef = useRef<HTMLTextAreaElement>(null);
+  const notesContentRef = useRef<HTMLDivElement>(null);
+  const notesContentId = useId();
   const editingTitleRef = useRef(false);
   const editingNotesRef = useRef(false);
   const titleSkipBlurRef = useRef(false);
@@ -474,6 +520,8 @@ export function TaskDetailView({
     setBreadcrumb(null);
     setEditingTitle(false);
     setEditingNotes(false);
+    setNotesExpanded(false);
+    setNotesOverflow(false);
     setTitleError(null);
     setNotesError(null);
     setTitleSaved(false);
@@ -554,6 +602,28 @@ export function TaskDetailView({
 
   const task = detail?.task;
   const targetManager = task?.manager || requestedManager || undefined;
+  const notesBody = task?.notes?.trim() ?? "";
+
+  useLayoutEffect(() => {
+    const el = notesContentRef.current;
+    if (!el || !notesBody || editingNotes) {
+      setNotesOverflow(false);
+      return;
+    }
+    const measure = () => {
+      const sh = el.scrollHeight;
+      if (sh > 0) {
+        setNotesOverflow(sh > NOTES_COLLAPSE_MAX_PX + NOTES_COLLAPSE_HYSTERESIS_PX);
+      } else {
+        setNotesOverflow(isLongNotesFallback(notesBody));
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const obs = new ResizeObserver(measure);
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [notesBody, editingNotes, notesExpanded, taskId]);
   const isMultiAssistant = multiManager(roster);
   const managerDisplayName = useMemo(() => {
     if (!isMultiAssistant) return undefined;
@@ -1106,16 +1176,6 @@ export function TaskDetailView({
   );
   const primaryActiveAgent = activeAgents[0];
 
-  const primaryDeliveryPrUrl = useMemo(() => {
-    for (const lk of detail?.links ?? []) {
-      if (lk.role === "delivery") {
-        const safe = safeWebURL(lk.url);
-        if (safe) return safe;
-      }
-    }
-    return undefined;
-  }, [detail?.links]);
-
   // ── Error & Loading states (strict 404 vs preserved URL + Retry) ──────────
 
   const fallbackHeaderBar = (onBack || onToggleSidebar) && (
@@ -1353,19 +1413,6 @@ export function TaskDetailView({
               </Button>
             ) : null}
 
-            {primaryDeliveryPrUrl && (
-              <a
-                href={primaryDeliveryPrUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                data-testid="task-open-pr"
-                className="tasks-core-pr-link"
-              >
-                <Icon name="external" size={12} stroke={2} />
-                <span>{t("tasks-core.open_pr")}</span>
-              </a>
-            )}
-
             <span data-testid="task-detail-more-menu" className="inline-flex">
               <IconButton
                 icon="more"
@@ -1403,8 +1450,8 @@ export function TaskDetailView({
               </div>
             )}
 
-            {/* Reading-first Title, concise Meta Line & Notes (click-to-edit, blur-to-save) */}
-            <section className="flex flex-col gap-3">
+            {/* Structured Hero: Title, concise single-line meta & prominent wait banner */}
+            <section className="task-detail-hero">
               <div className="flex flex-col gap-1">
                 <div className="flex items-start gap-2">
                   {editingTitle && canWrite ? (
@@ -1502,16 +1549,6 @@ export function TaskDetailView({
                   <span>{phaseLabel(task.phase)}</span>
                 </span>
 
-                {waitReasonText && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="text-ink-2">
-                      {waitReasonText}
-                      {task.wait?.until ? ` (${t("tasks-core.wait_until", { time: formatDate(task.wait.until) })})` : ""}
-                    </span>
-                  </>
-                )}
-
                 {task.quiet && (
                   <>
                     <span aria-hidden="true">·</span>
@@ -1550,98 +1587,25 @@ export function TaskDetailView({
                 </span>
               </div>
 
-              {(editingNotes || Boolean(task.notes?.trim()) || canWrite) && (
-                <div className="flex flex-col gap-1">
-                  {editingNotes && canWrite ? (
-                    <div className="tasks-core-notes-box" data-editing="true">
-                      <textarea
-                        ref={notesInputRef}
-                        aria-label={t("tasks-core.notes_label")}
-                        aria-busy={savingNotes || undefined}
-                        data-testid="task-notes-input"
-                        value={notesDraft}
-                        disabled={savingNotes}
-                        rows={3}
-                        placeholder={t("tasks-core.notes_placeholder")}
-                        onChange={(e) => setNotesDraft(e.target.value)}
-                        onBlur={() => {
-                          if (notesSkipBlurRef.current) {
-                            notesSkipBlurRef.current = false;
-                            return;
-                          }
-                          void commitNotesEdit();
-                        }}
-                        onKeyDown={(e) => {
-                          if (composing(e.nativeEvent)) return;
-                          if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                            e.preventDefault();
-                            notesSkipBlurRef.current = true;
-                            void commitNotesEdit();
-                          } else if (e.key === "Escape") {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            cancelEditNotes();
-                          }
-                        }}
-                        className="tasks-core-notes-input"
-                      />
-                      <div className="mt-1 flex items-center justify-between gap-2 text-submeta text-ink-3">
-                        <span>{t("tasks-core.notes_edit_hint")}</span>
-                        {savingNotes && <span data-testid="task-notes-status">{t("tasks-core.saving")}</span>}
-                      </div>
-                    </div>
-                  ) : canWrite ? (
-                    <button
-                      type="button"
-                      data-testid="task-notes-display"
-                      data-empty={task.notes?.trim() ? "false" : "true"}
-                      aria-label={t("tasks-core.click_to_edit_notes")}
-                      title={t("tasks-core.click_to_edit_notes")}
-                      onClick={startEditNotes}
-                      className="tasks-core-notes-display"
-                    >
-                      {task.notes?.trim() ? (
-                        <span className="block whitespace-pre-wrap text-meta leading-relaxed text-ink [overflow-wrap:anywhere]">
-                          {task.notes}
-                        </span>
-                      ) : (
-                        <span className="block text-meta text-ink-3">
-                          {t("tasks-core.notes_placeholder")}
-                        </span>
-                      )}
-                      {notesSaved && (
-                        <span
-                          data-testid="task-notes-status"
-                          aria-live="polite"
-                          className="mt-1 block text-right text-submeta text-ink-3"
-                        >
-                          {t("tasks-core.saved")}
-                        </span>
-                      )}
-                    </button>
-                  ) : task.notes?.trim() ? (
-                    <div
-                      data-testid="task-notes-display"
-                      className="tasks-core-notes-readonly whitespace-pre-wrap text-meta leading-relaxed text-ink [overflow-wrap:anywhere]"
-                    >
-                      {task.notes}
-                    </div>
-                  ) : null}
-
-                  {notesError && (
-                    <div className="tasks-core-inline-error" role="alert" data-testid="task-notes-error">
-                      <span className="min-w-0 flex-1">{notesError}</span>
-                      <span onMouseDown={(e) => e.preventDefault()}>
-                        <Button
-                          tone="quiet"
-                          size="sm"
-                          busy={savingNotes}
-                          onClick={() => void commitNotesEdit()}
-                        >
-                          {t("tasks-core.retry_save")}
-                        </Button>
-                      </span>
-                    </div>
+              {waitReasonText && (
+                <div
+                  className="task-detail-wait-banner"
+                  data-tone={tone}
+                  data-testid="task-detail-wait-banner"
+                >
+                  <Icon
+                    name={parsedPhase === "needs_you" ? "hand" : "clock"}
+                    size={14}
+                    stroke={2}
+                    className="task-detail-wait-icon"
+                  />
+                  <span className="min-w-0 flex-1 font-medium text-ink [overflow-wrap:anywhere]">
+                    {waitReasonText}
+                  </span>
+                  {task.wait?.until && (
+                    <span className="shrink-0 text-submeta text-ink-3 tabular-nums whitespace-nowrap">
+                      {t("tasks-core.wait_until", { time: formatDate(task.wait.until) })}
+                    </span>
                   )}
                 </div>
               )}
@@ -1772,6 +1736,323 @@ export function TaskDetailView({
               </section>
             )}
 
+            {/* Above-the-fold structured overview: Workspace context (direction, repos, subtasks, orchestration) */}
+            <TaskDetailSlot
+              taskId={task.id}
+              manager={task.manager || effectiveManager}
+              detail={detail}
+              canWrite={canWrite}
+              onOpenTask={handleSlotOpenTask}
+              onMutated={handleSlotMutated}
+            />
+
+            {/* Above-the-fold Deliverables & External Links (multi-PR / Issue / Doc entry points) */}
+            {(links.length > 0 || linkFormOpen) && (
+              <section className="tasks-core-section flex flex-col gap-2" data-testid="task-links-section">
+                <div className="tasks-core-section-heading">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>{t("tasks-core.section_links")}</span>
+                    {links.length > 0 && (
+                      <span className="font-normal text-ink-3 tabular-nums">{links.length}</span>
+                    )}
+                  </span>
+                  {canWrite && (
+                    <Button tone="quiet" size="sm" icon="plus" onClick={() => setLinkFormOpen((v) => !v)}>
+                      {t("tasks-core.link_add")}
+                    </Button>
+                  )}
+                </div>
+
+                {linkFormOpen && canWrite && (
+                  <form onSubmit={submitLink} className="flex flex-col gap-2 rounded-control border border-line bg-inset p-3">
+                    <div className="flex flex-wrap gap-2">
+                      {TASK_LINK_ROLES.map((role) => (
+                        <Button
+                          key={role}
+                          tone={linkRole === role ? "primary" : "secondary"}
+                          size="sm"
+                          onClick={() => setLinkRole(role)}
+                        >
+                          {linkRoleLabel(role)}
+                        </Button>
+                      ))}
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <input
+                        type="text"
+                        value={linkKind}
+                        placeholder={t("tasks-core.link_kind_placeholder")}
+                        onChange={(e) => setLinkKind(e.target.value)}
+                        className="tasks-core-input"
+                        required
+                      />
+                      <input
+                        type="text"
+                        value={linkRef}
+                        placeholder={t("tasks-core.link_ref_placeholder")}
+                        onChange={(e) => setLinkRef(e.target.value)}
+                        className="tasks-core-input"
+                        required
+                      />
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <input
+                        type="text"
+                        value={linkLabel}
+                        placeholder={t("tasks-core.link_label_placeholder")}
+                        onChange={(e) => setLinkLabel(e.target.value)}
+                        className="tasks-core-input"
+                      />
+                      <input
+                        type="url"
+                        value={linkUrl}
+                        placeholder={t("tasks-core.link_url_placeholder")}
+                        onChange={(e) => setLinkUrl(e.target.value)}
+                        className="tasks-core-input"
+                      />
+                    </div>
+                    <div className="flex flex-wrap justify-end gap-2">
+                      <Button tone="quiet" size="sm" onClick={() => setLinkFormOpen(false)}>
+                        {t("tasks-core.cancel")}
+                      </Button>
+                      <Button tone="primary" size="sm" type="submit" busy={busyAction === "add-link"}>
+                        {t("tasks-core.save")}
+                      </Button>
+                    </div>
+                  </form>
+                )}
+
+                {links.length > 0 && (
+                  <ul className="flex flex-col gap-1.5">
+                    {links.map((lk) => {
+                      const safeUrl = safeWebURL(lk.url);
+                      const displayLabel = lk.label?.trim() || lk.external_ref;
+                      const showRef = Boolean(lk.label?.trim() && lk.external_ref && lk.external_ref !== lk.label.trim());
+                      const linkInner = (
+                        <>
+                          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="tasks-core-pill" data-tone={linkRoleTone(lk.role)}>
+                                {linkRoleLabel(lk.role)}
+                              </span>
+                              <span className="task-detail-link-kind">
+                                <Icon name={linkKindIcon(lk.kind)} size={11} className="shrink-0 text-ink-3" />
+                                <span>{linkKindLabel(lk.kind)}</span>
+                              </span>
+                              {lk.role === "delivery" && lk.delivery_state && (
+                                <span className="tasks-core-pill" data-tone="muted">
+                                  {lk.delivery_state}
+                                </span>
+                              )}
+                              <span className="min-w-0 truncate text-meta font-medium text-ink">
+                                {displayLabel}
+                              </span>
+                            </div>
+                            {showRef && (
+                              <span className="truncate text-submeta text-ink-3">
+                                {lk.external_ref}
+                              </span>
+                            )}
+                          </div>
+                          {safeUrl && (
+                            <Icon name="external" size={13} stroke={2} className="shrink-0 text-ink-3" />
+                          )}
+                        </>
+                      );
+                      return (
+                        <li key={lk.id} className="task-detail-link-row" data-link-role={lk.role}>
+                          {safeUrl ? (
+                            <a
+                              href={safeUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              aria-label={t("tasks-core.link_open_aria", { label: displayLabel })}
+                              className="task-detail-link-anchor"
+                            >
+                              {linkInner}
+                            </a>
+                          ) : (
+                            <div className="task-detail-link-static">{linkInner}</div>
+                          )}
+                          {canWrite && (
+                            <div className="task-detail-link-actions">
+                              <Button
+                                tone="quiet"
+                                size="sm"
+                                busy={busyAction === `rml:${lk.id}`}
+                                onClick={() =>
+                                  void runAction(`rml:${lk.id}`, async () => {
+                                    await removeTaskLink(task.id, lk.id, targetManager);
+                                    toast(t("tasks-core.link_removed"), "ok");
+                                    onMutated?.();
+                                    reload();
+                                  })
+                                }
+                              >
+                                {t("tasks-core.link_remove")}
+                              </Button>
+                            </div>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </section>
+            )}
+
+            {/* Structured Task Description / Notes: Markdown reading view with default fold & dedicated Edit trigger */}
+            {(editingNotes || Boolean(notesBody) || canWrite) && (
+              <section className="tasks-core-section flex flex-col gap-2" data-testid="task-notes-section">
+                <div className="tasks-core-section-heading">
+                  <span className="inline-flex items-center gap-2">
+                    <span>{t("tasks-core.section_notes")}</span>
+                    {(savingNotes || notesSaved) && (
+                      <span
+                        data-testid="task-notes-status"
+                        aria-live="polite"
+                        className="font-normal text-submeta text-ink-3"
+                      >
+                        {savingNotes ? t("tasks-core.saving") : t("tasks-core.saved")}
+                      </span>
+                    )}
+                  </span>
+                  {canWrite && !editingNotes && Boolean(notesBody) && (
+                    <Button
+                      tone="quiet"
+                      size="sm"
+                      icon="pencil"
+                      testId="task-notes-edit-btn"
+                      onClick={startEditNotes}
+                    >
+                      {t("tasks-core.notes_edit")}
+                    </Button>
+                  )}
+                </div>
+
+                {editingNotes && canWrite ? (
+                  <div className="tasks-core-notes-box" data-editing="true">
+                    <textarea
+                      ref={notesInputRef}
+                      aria-label={t("tasks-core.notes_label")}
+                      aria-busy={savingNotes || undefined}
+                      data-testid="task-notes-input"
+                      value={notesDraft}
+                      disabled={savingNotes}
+                      rows={6}
+                      placeholder={t("tasks-core.notes_placeholder")}
+                      onChange={(e) => setNotesDraft(e.target.value)}
+                      onBlur={() => {
+                        if (notesSkipBlurRef.current) {
+                          notesSkipBlurRef.current = false;
+                          return;
+                        }
+                        void commitNotesEdit();
+                      }}
+                      onKeyDown={(e) => {
+                        if (composing(e.nativeEvent)) return;
+                        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                          e.preventDefault();
+                          notesSkipBlurRef.current = true;
+                          void commitNotesEdit();
+                        } else if (e.key === "Escape") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          cancelEditNotes();
+                        }
+                      }}
+                      className="tasks-core-notes-input"
+                    />
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-submeta text-ink-3">
+                      <span>{t("tasks-core.notes_edit_hint")}</span>
+                      <div className="flex shrink-0 items-center gap-1.5" onMouseDown={(e) => e.preventDefault()}>
+                        <Button
+                          tone="quiet"
+                          size="sm"
+                          disabled={savingNotes}
+                          onClick={cancelEditNotes}
+                        >
+                          {t("tasks-core.cancel")}
+                        </Button>
+                        <Button
+                          tone="primary"
+                          size="sm"
+                          busy={savingNotes}
+                          onClick={() => {
+                            notesSkipBlurRef.current = true;
+                            void commitNotesEdit();
+                          }}
+                        >
+                          {t("tasks-core.save")}
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                ) : notesBody ? (
+                  <div className="task-detail-notes-reading" data-testid="task-notes-display">
+                    <div
+                      id={notesContentId}
+                      ref={notesContentRef}
+                      className="task-detail-notes-content"
+                      data-collapsible={notesOverflow ? "true" : "false"}
+                      data-collapsed={notesOverflow && !notesExpanded ? "true" : "false"}
+                    >
+                      <Markdown text={task.notes ?? ""} small lineBreaks />
+                      {notesOverflow && !notesExpanded && (
+                        <div className="task-detail-notes-fade" aria-hidden="true" />
+                      )}
+                    </div>
+                    {notesOverflow && (
+                      <button
+                        type="button"
+                        data-testid="task-notes-toggle"
+                        aria-expanded={notesExpanded}
+                        aria-controls={notesContentId}
+                        onClick={() => setNotesExpanded((v) => !v)}
+                        className="task-detail-notes-toggle"
+                      >
+                        <Icon
+                          name="chevron"
+                          size={12}
+                          stroke={2.2}
+                          className={cx("task-detail-notes-chevron", notesExpanded && "rotate-180")}
+                        />
+                        <span>
+                          {notesExpanded ? t("tasks-core.notes_collapse") : t("tasks-core.notes_expand")}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                ) : canWrite ? (
+                  <button
+                    type="button"
+                    data-testid="task-notes-empty-trigger"
+                    onClick={startEditNotes}
+                    className="task-detail-notes-empty"
+                  >
+                    <Icon name="pencil" size={13} className="shrink-0" />
+                    <span>{t("tasks-core.notes_placeholder")}</span>
+                  </button>
+                ) : null}
+
+                {notesError && (
+                  <div className="tasks-core-inline-error" role="alert" data-testid="task-notes-error">
+                    <span className="min-w-0 flex-1">{notesError}</span>
+                    <span onMouseDown={(e) => e.preventDefault()}>
+                      <Button
+                        tone="quiet"
+                        size="sm"
+                        busy={savingNotes}
+                        onClick={() => void commitNotesEdit()}
+                      >
+                        {t("tasks-core.retry_save")}
+                      </Button>
+                    </span>
+                  </div>
+                )}
+              </section>
+            )}
+
             {/* Loop 2: Brief, acceptance criteria & estimate rounds */}
             {(task.brief || criteria.length > 0 || rounds.length > 0) && (
               <section className="tasks-core-section flex flex-col gap-3" data-testid="task-brief-section">
@@ -1849,16 +2130,6 @@ export function TaskDetailView({
                 )}
               </section>
             )}
-
-            {/* Native module detail context slot (subtasks, repos/delivery, orchestration — zero-cost when off) */}
-            <TaskDetailSlot
-              taskId={task.id}
-              manager={task.manager || effectiveManager}
-              detail={detail}
-              canWrite={canWrite}
-              onOpenTask={handleSlotOpenTask}
-              onMutated={handleSlotMutated}
-            />
 
             {/* Loop 4 (part C): Private Image Attachments */}
             {task.images && task.images.length > 0 && (
@@ -2031,133 +2302,6 @@ export function TaskDetailView({
                         )}
                       </li>
                     ))}
-                  </ul>
-                )}
-              </section>
-            )}
-
-            {/* Loop 4 (part B): Generic External Links */}
-            {(links.length > 0 || linkFormOpen) && (
-              <section className="tasks-core-section flex flex-col gap-2" data-testid="task-links-section">
-                <div className="tasks-core-section-heading">
-                  <span>{t("tasks-core.section_links")}</span>
-                  {canWrite && (
-                    <Button tone="quiet" size="sm" icon="plus" onClick={() => setLinkFormOpen((v) => !v)}>
-                      {t("tasks-core.link_add")}
-                    </Button>
-                  )}
-                </div>
-
-                {linkFormOpen && canWrite && (
-                  <form onSubmit={submitLink} className="flex flex-col gap-2 rounded-control border border-line bg-inset p-3">
-                    <div className="flex flex-wrap gap-2">
-                      {TASK_LINK_ROLES.map((role) => (
-                        <Button
-                          key={role}
-                          tone={linkRole === role ? "primary" : "secondary"}
-                          size="sm"
-                          onClick={() => setLinkRole(role)}
-                        >
-                          {linkRoleLabel(role)}
-                        </Button>
-                      ))}
-                    </div>
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      <input
-                        type="text"
-                        value={linkKind}
-                        placeholder={t("tasks-core.link_kind_placeholder")}
-                        onChange={(e) => setLinkKind(e.target.value)}
-                        className="tasks-core-input"
-                        required
-                      />
-                      <input
-                        type="text"
-                        value={linkRef}
-                        placeholder={t("tasks-core.link_ref_placeholder")}
-                        onChange={(e) => setLinkRef(e.target.value)}
-                        className="tasks-core-input"
-                        required
-                      />
-                    </div>
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      <input
-                        type="text"
-                        value={linkLabel}
-                        placeholder={t("tasks-core.link_label_placeholder")}
-                        onChange={(e) => setLinkLabel(e.target.value)}
-                        className="tasks-core-input"
-                      />
-                      <input
-                        type="url"
-                        value={linkUrl}
-                        placeholder={t("tasks-core.link_url_placeholder")}
-                        onChange={(e) => setLinkUrl(e.target.value)}
-                        className="tasks-core-input"
-                      />
-                    </div>
-                    <div className="flex flex-wrap justify-end gap-2">
-                      <Button tone="quiet" size="sm" onClick={() => setLinkFormOpen(false)}>
-                        {t("tasks-core.cancel")}
-                      </Button>
-                      <Button tone="primary" size="sm" type="submit" busy={busyAction === "add-link"}>
-                        {t("tasks-core.save")}
-                      </Button>
-                    </div>
-                  </form>
-                )}
-
-                {links.length > 0 && (
-                  <ul className="flex flex-col gap-1.5">
-                    {links.map((lk) => {
-                      const safeUrl = safeWebURL(lk.url);
-                      return (
-                        <li key={lk.id} className="tasks-core-item-row" data-link-role={lk.role}>
-                          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="tasks-core-pill" data-tone={linkRoleTone(lk.role)}>
-                                {linkRoleLabel(lk.role)}
-                              </span>
-                              {lk.role === "delivery" && lk.delivery_state && (
-                                <span className="tasks-core-pill" data-tone="muted">
-                                  {lk.delivery_state}
-                                </span>
-                              )}
-                              <span className="truncate text-meta font-medium text-ink">
-                                {lk.label?.trim() || lk.external_ref}
-                              </span>
-                            </div>
-                            <span className="truncate text-submeta text-ink-3">
-                              {lk.kind} · {lk.external_ref}
-                            </span>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            {safeUrl && (
-                              <Button tone="quiet" size="sm" icon="external" href={safeUrl}>
-                                {t("tasks-core.link_open")}
-                              </Button>
-                            )}
-                            {canWrite && (
-                              <Button
-                                tone="quiet"
-                                size="sm"
-                                busy={busyAction === `rml:${lk.id}`}
-                                onClick={() =>
-                                  void runAction(`rml:${lk.id}`, async () => {
-                                    await removeTaskLink(task.id, lk.id, targetManager);
-                                    toast(t("tasks-core.link_removed"), "ok");
-                                    onMutated?.();
-                                    reload();
-                                  })
-                                }
-                              >
-                                {t("tasks-core.link_remove")}
-                              </Button>
-                            )}
-                          </div>
-                        </li>
-                      );
-                    })}
                   </ul>
                 )}
               </section>
