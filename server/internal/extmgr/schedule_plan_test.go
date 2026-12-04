@@ -330,9 +330,18 @@ func TestSchedulePlanClaimCrashedNonDurable(t *testing.T) {
 	if rec.StartDelayMs == nil || *rec.StartDelayMs != 2000 {
 		t.Fatalf("start_delay_ms = %v, want 2000", rec.StartDelayMs)
 	}
-	wantRan := int(now.Sub(row.StartedAt).Milliseconds())
-	if rec.DurationMs == nil || *rec.DurationMs != wantRan {
-		t.Fatalf("duration_ms = %v, want %d", rec.DurationMs, wantRan)
+	// A crash record must not turn the outage length into an execution duration: the discovery
+	// clock is not the run's finish time. The record keeps the stamped start and start delay but
+	// omits finished/duration_ms, so a multi-week outage cannot overflow the 32-bit duration_ms
+	// field the current Android and Swift clients decode as Int.
+	if rec.DurationMs != nil {
+		t.Fatalf("crash record duration_ms = %d, want omitted", *rec.DurationMs)
+	}
+	crashKeys := scheduleRecordKeys(t, claim.Closed[0])
+	for _, absent := range []string{"duration_ms", "finished"} {
+		if _, ok := crashKeys[absent]; ok {
+			t.Fatalf("crash record must omit %s because the end is unknowable: %s", absent, string(claim.Closed[0]))
+		}
 	}
 	scheduleAssertNoStatusText(t, claim.Closed[0])
 
@@ -458,6 +467,140 @@ func TestSchedulePlanClaimScheduledRetry(t *testing.T) {
 	if len(claim.Closed) != 0 {
 		t.Fatalf("a scheduled retry has no new closed record, got %d", len(claim.Closed))
 	}
+}
+
+// TestSchedulePlanClaimDurableTurnedOffDuringPendingRetry covers the post-merge verifier finding
+// for occurrence correctness across upgrades. A durable occurrence's attempt finished
+// interrupted and FinishExtensionScheduleRun scheduled its 30 s retry: the row stays open with
+// no lease and next_due set to the retry stamp. An extension upgrade then declares durable=false;
+// durable is deliberately absent from canonical() and upgrades preserve installed_at, so the
+// same row reaches the retry due time under the new trigger. The planner must close the old
+// occurrence with a write-only claim and derive the next pointer from the ORIGINAL RunDue on the
+// cadence grid. Falling through to the fresh-occurrence branch instead treats the 30 s retry
+// timestamp as a schedule slot: it mints a new run id at a non-schedule time and re-anchors the
+// interval cadence.
+func TestSchedulePlanClaimDurableTurnedOffDuringPendingRetry(t *testing.T) {
+	t0 := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	// The retry stamp is planFinish's finish clock plus 30 s; it is deliberately off the
+	// every-30-minute cadence grid.
+	retryAt := t0.Add(2*time.Minute + 30*time.Second)
+	now := retryAt // the retry's next_due has arrived
+
+	row := db.ExtensionScheduleRow{
+		RunID:      "pending-retry-run",
+		RunDue:     t0,
+		Attempt:    1,
+		LeaseToken: "", // FinishExtensionScheduleRun released the lease while keeping the occurrence open
+		NextDue:    retryAt,
+	}
+
+	claim, ok := planClaim(scheduleTrigger{every: 30}, scheduleShanghai, fakeScheduleRunID)(now, row)
+	if !ok {
+		t.Fatal("the due durable->false transition must produce a written claim")
+	}
+	if claim.Dispatch {
+		t.Fatalf("durable=false must not dispatch a fresh occurrence at the retry stamp: %+v", claim)
+	}
+	if claim.RunID != "" || claim.Attempt != 0 || !claim.RunDue.IsZero() {
+		t.Fatalf("the old occurrence must be closed and cleared: run=%q due=%v attempt=%d",
+			claim.RunID, claim.RunDue, claim.Attempt)
+	}
+	// The last attempt's record was already prepended by FinishExtensionScheduleRun when the
+	// retry was scheduled; the close claim writes no duplicate record.
+	if len(claim.Closed) != 0 {
+		t.Fatalf("the pending retry close needs no new closed record, got %d", len(claim.Closed))
+	}
+	wantNext := t0.Add(30 * time.Minute) // following(RunDue, now) keeps the original grid
+	if !claim.NextDue.Equal(wantNext) {
+		t.Fatalf("NextDue = %v, want the cadence successor of RunDue %v", claim.NextDue, wantNext)
+	}
+	if claim.NextDue.Equal(retryAt) {
+		t.Fatalf("NextDue must not be the 30 s retry timestamp %v", retryAt)
+	}
+	// The buggy fall-through would have minted a fresh id and due from the retry timestamp.
+	if claim.RunID == fakeScheduleRunID(retryAt) {
+		t.Fatalf("a fresh run id minted from the retry stamp %q must not be used", fakeScheduleRunID(retryAt))
+	}
+
+	// While the retry stamp is still in the future the row is left untouched even after the
+	// durable flag changed.
+	waiting := row
+	waiting.NextDue = now.Add(10 * time.Second)
+	if claim, ok := planClaim(scheduleTrigger{every: 30}, scheduleShanghai, fakeScheduleRunID)(now, waiting); ok {
+		t.Fatalf("a retry not yet due must return false, got claim %+v", claim)
+	}
+
+	// The same transition for a cron job advances to the next cron match after the original due,
+	// not to the retry stamp and not to a fresh run at that stamp.
+	cronDue := time.Date(2026, 12, 4, 9, 0, 0, 0, scheduleShanghai) // 09:00 Shanghai = 01:00 UTC
+	cronRetry := cronDue.Add(45 * time.Second)
+	cronRow := db.ExtensionScheduleRow{
+		RunID: "cron-pending-retry", RunDue: cronDue, Attempt: 1,
+		LeaseToken: "", NextDue: cronRetry,
+	}
+	cronTrig := scheduleTrigger{cron: scheduleMustCron(t, "0 9 * * *"), isCron: true}
+	cronClaim, ok := planClaim(cronTrig, scheduleShanghai, fakeScheduleRunID)(cronRetry, cronRow)
+	if !ok || cronClaim.Dispatch || cronClaim.RunID != "" {
+		t.Fatalf("cron durable->false transition must close write-only: ok=%v claim=%+v", ok, cronClaim)
+	}
+	wantCronNext := time.Date(2026, 12, 5, 1, 0, 0, 0, time.UTC) // next 09:00 Shanghai
+	if !cronClaim.NextDue.Equal(wantCronNext) {
+		t.Fatalf("cron NextDue = %v, want %v", cronClaim.NextDue, wantCronNext)
+	}
+}
+
+// TestSchedulePlanClaimCrashLongOutageRecordIsWireSafe is the regression for the post-merge
+// verifier finding on compatibility and data safety. A crashed run discovered 25 days after its
+// start used to pass the discovery clock as `finished`, so duration_ms was
+// 25*86400*1000 = 2,160,000,000 ms, above the Int32 maximum 2,147,483,647. The generated
+// Android ExtensionScheduleRun.durationMs is `Int?` (and the Swift field is Int), so decoding
+// the schedule response with that number fails for current clients. Crash records now omit the
+// unknowable finish and duration; this test decodes the record through an Int32-shaped field
+// exactly like the Android generated model.
+func TestSchedulePlanClaimCrashLongOutageRecordIsWireSafe(t *testing.T) {
+	started := time.Date(2026, 11, 9, 10, 0, 0, 0, time.UTC)
+	now := started.Add(25 * 24 * time.Hour)
+	if outageMS := now.Sub(started).Milliseconds(); outageMS <= 1<<31-1 {
+		t.Fatalf("test setup: outage %d ms must exceed the Int32 maximum", outageMS)
+	}
+	row := db.ExtensionScheduleRow{
+		RunID:      "long-outage-run",
+		RunDue:     started.Add(-2 * time.Second),
+		Attempt:    1,
+		LeaseToken: "expired-lease",
+		StartedAt:  started,
+		NextDue:    started.Add(30 * time.Minute),
+	}
+	claim, ok := planClaim(scheduleTrigger{every: 30}, scheduleShanghai, fakeScheduleRunID)(now, row)
+	if !ok || len(claim.Closed) != 1 {
+		t.Fatalf("a long-outage crash must write one closed record: ok=%v claim=%+v", ok, claim)
+	}
+	raw := claim.Closed[0]
+
+	// Model the Android generated contract: duration_ms decodes into a nullable 32-bit Int.
+	var androidShape struct {
+		DurationMs   *int32 `json:"duration_ms"`
+		StartDelayMs *int64 `json:"start_delay_ms"`
+	}
+	if err := json.Unmarshal(raw, &androidShape); err != nil {
+		t.Fatalf("crash record must decode with the Android Int? duration shape: %v\nrecord: %s", err, string(raw))
+	}
+	if androidShape.DurationMs != nil {
+		t.Fatalf("duration_ms must be omitted for a crash record, decoded %d", *androidShape.DurationMs)
+	}
+	if androidShape.StartDelayMs == nil || *androidShape.StartDelayMs != 2000 {
+		t.Fatalf("start_delay_ms = %v, want 2000", androidShape.StartDelayMs)
+	}
+
+	// The canonical Go wire type decodes the same record with no duration and no finish stamp.
+	rec := scheduleDecodeRecord(t, raw)
+	if rec.DurationMs != nil {
+		t.Fatalf("wire record duration_ms = %d, want omitted", *rec.DurationMs)
+	}
+	if !rec.Finished.IsZero() {
+		t.Fatalf("crash record finished = %v, want omitted (zero)", rec.Finished)
+	}
+	scheduleAssertNoStatusText(t, raw)
 }
 
 func TestSchedulePlanClaimNotDue(t *testing.T) {
