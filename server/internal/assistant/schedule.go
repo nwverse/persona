@@ -3255,39 +3255,45 @@ func (s *Service) oneOffNotStarted(ctx context.Context, t Task, run ScheduleRun,
 }
 
 // sessionBusy: the conversation is on a turn, or it stopped waiting for the user on something it raised itself (a
-// terminal dialog, its own question, permission or plan). A question the manager opened about it (managerOwnedQuestion:
-// the triage's work card, a session review's result, a tool-loop check) holds no turn of it: the turn has stopped,
-// and a new one takes a triage card down (workStartedObserved) while a review's card stays answerable beside it. Read
-// as busy, such a card kept a scheduled task's conversation skipped at every round until it expired, since the round
-// that would end it never started (#22136).
+// terminal dialog, its own question, permission or plan), as ownSession reads it.
 func (s *Service) sessionBusy(ctx context.Context, machine, id string) bool {
-	c, ok := s.session(ctx, machine, id)
-	if !ok {
-		return false
-	}
-	if c.Status == proto.StatusWorking || c.State == proto.StateWorking {
-		return true
-	}
-	return c.State == proto.StateNeedsYou && !s.onlyManagerCardsWait(machine, id)
+	c, ok := s.ownSession(ctx, machine, id)
+	return ok && (c.Status == proto.StatusWorking || c.State == proto.StateWorking || c.State == proto.StateNeedsYou)
 }
 
-// onlyManagerCardsWait: the session reads needs_you only for questions the manager opened about it. Every card counted
-// on its row is a managerOwnedQuestion, no question of the conversation's own is on its way to the fleet, and without
-// those cards the row would be neither needs_you nor working: the states are derived again (agentState,
-// stateWithBackground, logicalDeliveryState), so a terminal dialog, background work and the owner's input that has not
-// gone in still count. A count that does not match (the main conversation's cards it leaves out) reads busy.
-func (s *Service) onlyManagerCardsWait(machine, id string) bool {
+// ownSession is session as the conversation's own: a needs_you that only questions the manager opened about it make
+// (managerOwnedQuestion: the triage's work card, a session review's result, a tool-loop check) is left out, and the row
+// reads the state it would have without them, with none pending. Such a card holds no turn of the conversation: a new
+// turn takes a triage or tool-loop card down (workStartedObserved) and a review's card stays answerable beside it. Read
+// as a wait, such a card skipped a scheduled task's conversation at every round until it expired, since the round
+// that would end it never started, and a round that went in past one was ended at its first poll (#22136). What asks
+// whether a conversation is on a turn or waits on the user reads this: sessionBusy and the watch of a sent turn.
+func (s *Service) ownSession(ctx context.Context, machine, id string) (proto.Session, bool) {
+	c, ok := s.session(ctx, machine, id)
+	if ok && c.State == proto.StateNeedsYou {
+		if state, only := s.stateWithoutManagerCards(machine, id); only {
+			c.State, c.PendingInteractions = state, 0
+		}
+	}
+	return c, ok
+}
+
+// stateWithoutManagerCards is the state the session's row would read without the questions the manager opened about
+// it. only is false unless every card counted on its row is a managerOwnedQuestion and no card of the conversation's
+// own is on its way to the fleet; a count that does not match (the main conversation's cards the row leaves out) is
+// false too. The state is derived again (agentState, stateWithBackground, logicalDeliveryState), so a terminal dialog,
+// background work and the owner's input that has not gone in still read needs_you or working.
+func (s *Service) stateWithoutManagerCards(machine, id string) (state string, only bool) {
 	d, ok := s.decoratedSession(machine, id)
 	if !ok || d.PendingInteractions <= 0 || s.ownQuestionOut(machine, id) {
-		return false
+		return "", false
 	}
 	if n, only := s.managerCardsOf(machine, id); !only || n != d.PendingInteractions {
-		return false
+		return "", false
 	}
 	d.PendingInteractions = 0
 	d.State, _ = stateWithBackground(agentState(d, d.SeenAt), d)
-	d.State = logicalDeliveryState(d)
-	return d.State != proto.StateNeedsYou && d.State != proto.StateWorking
+	return logicalDeliveryState(d), true
 }
 
 // managerCardsOf is how many cards the fleet holds for machine's session id; only is false when one of them is not a
@@ -3307,8 +3313,8 @@ func (s *Service) managerCardsOf(machine, id string) (n int, only bool) {
 	return n, true
 }
 
-// ownQuestionOut: the conversation asked the owner with ask_user and its card is not among the fleet's cards yet (the
-// snapshot puts it there).
+// ownQuestionOut: a card the conversation raised through the manager's own tools (ask_user, a confirmation) is out.
+// The snapshot puts it among the fleet's cards a moment later; one listed there already reads busy all the same.
 func (s *Service) ownQuestionOut(machine, id string) bool {
 	s.questions.mu.Lock()
 	defer s.questions.mu.Unlock()
@@ -3494,7 +3500,7 @@ func (s *Service) watchScheduledRun(run ScheduleRun, t Task, m Device, opts ...s
 		return
 	}
 	text := s.lastTurnAPIError(ctx, m.ID, run.SessionID)
-	failedSession, hasSession := s.session(ctx, m.ID, run.SessionID)
+	failedSession, hasSession := s.ownSession(ctx, m.ID, run.SessionID)
 	if text == "" && hasSession {
 		text = failedSession.TurnError
 	}
@@ -3876,7 +3882,7 @@ func (s *Service) waitTurnEndTracked(ctx context.Context, machine, sid string, o
 			return false, ran
 		case <-time.After(poll):
 		}
-		c, ok := s.session(ctx, machine, sid)
+		c, ok := s.ownSession(ctx, machine, sid)
 		if !ok {
 			continue // not read: no sight of idle (and the debounce does not count it)
 		}

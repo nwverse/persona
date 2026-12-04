@@ -232,3 +232,58 @@ func TestSessionBusyLeavesOutOnlyManagerCards(t *testing.T) {
 		})
 	}
 }
+
+// The watch of a round that went in past a manager's card waits for the round's own turn: a session review's card stays
+// up through later turns, and read as a wait on the user it ended the round at its first poll, while it still ran
+// (its state draft closed, schedule_run_quiet refused). The conversation's own question still ends the watch at once.
+func TestTurnWatchGoesOnPastManagerCards(t *testing.T) {
+	r := newManagerCardRun(t)
+	r.s.turnPoll = 10 * time.Millisecond
+	sid := r.stopped.SessionID
+	r.openManagerCard(t, sessionReviewTool)
+	working := r.stopped
+	working.Status, working.Rev, working.UpdatedAt = proto.StatusWorking, r.stopped.Rev+1, time.Now()
+	r.show(working)
+	type watched struct{ ended, ran bool }
+	out := make(chan watched, 1)
+	go func() {
+		ended, ran := r.s.waitTurnEnd(t.Context(), "server", sid)
+		out <- watched{ended, ran}
+	}()
+	select {
+	case w := <-out:
+		t.Fatalf("the watch ended while the round's turn ran beside the manager's card: %+v", w)
+	case <-time.After(200 * time.Millisecond):
+	}
+	done := working
+	done.Status, done.Rev, done.UpdatedAt = proto.StatusDone, working.Rev+1, working.UpdatedAt.Add(time.Minute)
+	r.show(done)
+	select {
+	case w := <-out:
+		if !w.ended || !w.ran {
+			t.Fatalf("the round's turn ended: %+v", w)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the watch did not see the round's turn end")
+	}
+
+	// Control: the conversation's own question while its turn runs ends the watch (waiting on the user).
+	ctx, cancel := context.WithCancel(t.Context())
+	ended := make(chan struct{})
+	ix := proto.Interaction{ID: "own-question", MachineID: "server", SessionID: sid, Kind: proto.IxQuestion,
+		ToolName: "AskUserQuestion", Questions: []proto.Question{{Question: "Redo the work now?"}}, ExpiresAt: time.Now().Add(time.Minute)}
+	go func() {
+		defer close(ended)
+		_, _ = r.s.waitInteraction(ctx, ix)
+	}()
+	t.Cleanup(func() { cancel(); <-ended })
+	waitFor(t, "the conversation's own question", func() bool { _, ok := r.s.pendingIx(ix.ID); return ok })
+	r.s.publish(t.Context())
+	working.Rev, working.UpdatedAt = done.Rev+1, done.UpdatedAt.Add(time.Minute)
+	r.show(working)
+	wctx, wcancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer wcancel()
+	if ended, _ := r.s.waitTurnEnd(wctx, "server", sid); !ended {
+		t.Fatal("the conversation's own question did not end the watch")
+	}
+}
