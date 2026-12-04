@@ -9,14 +9,18 @@ bounded run log in its data directory.
 | An hourly `stretch` job (`every_minutes: 60`) that sends one alert in the `stretch` category, priority `P2` | `persona-extension.json` (`contributes.schedules`), `main.go` (`runStretch`) |
 | A durable weekday `check` job (`cron: "0 9 * * 1-5"`, `durable: true`) that records each run and sends no alert | `persona-extension.json`, `main.go` (`runCheck`) |
 | A notification category the owner can switch off in Settings › Notifications (the contribution switch reaches the program as `initialize.active`) | `persona-extension.json` (`contributes.notification_categories`), `main.go` (`Init.On`) |
-| Titles and category words in English, Simplified Chinese and Japanese | `l10n/en.json`, `l10n/zh-Hans.json`, `l10n/ja.json` |
+| Manifest titles and the stretch alert title in English, Simplified Chinese and Japanese; the alert title is selected from each run's `schedule.run.language` (`en`, `zh-Hans`, `ja`, English `Time to stretch` as the fallback) | `l10n/en.json`, `l10n/zh-Hans.json`, `l10n/ja.json` (`alerts.stretch`), `l10n.go` |
 | One JSON line per run in `runs.jsonl`, kept to the newest 500 lines and rewritten atomically | `runs.go` |
 | Two test-only configuration fields, `slow_seconds` (0–25) and `always_send` (boolean) | `persona-extension.json` (`configuration`), `main.go` |
 
 The `stretch` runner checks `Init.On("notification_categories", "stretch")` before sending. When the category is
 off it sends nothing, so the mute works even on a hub that does not yet enforce categories itself. The test-only
 `always_send` setting makes the runner call the hub anyway; a enforcing hub then answers
-`{"sent": false, "reason": "muted"}`, which the run line records. The `slow_seconds` setting makes both runners wait
+`{"sent": false, "reason": "muted"}`, which the run line records. The alert's title is a runtime word, not a
+manifest title: `l10n.go` embeds the `alerts.stretch` resources from the three `l10n/*.json` files and
+`stretchAlertTitleFor(p.Language)` picks the owner's language from the `ScheduleRunParams` the hub sends, falling
+back to the English source title for an unknown or empty language. The hub's manifest translation loader reads the
+same files' manifest sections and ignores the `alerts` section. The `slow_seconds` setting makes both runners wait
 before their work; the end-to-end check uses a 20-second wait on the durable `check` job to interrupt a run and
 observe its retry with the same run id and attempt 2. If the run's context is cancelled during that wait (the host
 stops the program or cancels the call), the runner returns the context error before sending an alert or appending a

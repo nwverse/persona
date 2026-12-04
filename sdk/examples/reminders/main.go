@@ -1,8 +1,9 @@
 // Reminders sample: a small, real extension that uses the scheduled-jobs and notification-categories points
 // added for #13402. It declares two jobs:
 //
-//   - "stretch": an interval job every 60 minutes. Each run sends one alert titled "Time to stretch" in the
-//     "stretch" category (priority P2), unless the owner switched that category off and the test-only always_send
+//   - "stretch": an interval job every 60 minutes. Each run sends one alert in the "stretch" category (priority P2).
+//     The alert title is a runtime word selected from the run's ScheduleRunParams.Language (en, zh-Hans or ja;
+//     English is "Time to stretch"), unless the owner switched that category off and the test-only always_send
 //     setting is false.
 //   - "check": a durable weekday cron job ("0 9 * * 1-5"). It records a run like the stretch job but sends no
 //     alert; the host retries an interrupted occurrence with the same run id and a higher attempt.
@@ -40,9 +41,10 @@ const (
 	// categoryStretch is the one alert category this sample declares and sends.
 	categoryStretch = "stretch"
 
-	// stretchAlertTitle and stretchAlertID are the alert's fixed words and dedupe id.
-	stretchAlertTitle = "Time to stretch"
-	stretchAlertID    = "stretch"
+	// stretchAlertTitleEN is the English source alert title and the fallback for an unsupported run language; the
+	// en/zh-Hans/ja titles themselves are the alerts.stretch resources in l10n/*.json (see l10n.go).
+	stretchAlertTitleEN = "Time to stretch"
+	stretchAlertID      = "stretch"
 
 	// maxSlowSeconds mirrors the manifest configuration's maximum; the program clamps to it so a hand-edited
 	// configuration can never sleep past the host's call budget.
@@ -144,7 +146,8 @@ func (r *reminders) runJob(ctx context.Context, hub *ext.Hub, p wire.ScheduleRun
 
 	var alertErr error
 	if alert && r.alertAllowed() {
-		rec.NotifyMS, rec.Sent, rec.Reason, alertErr = r.sendStretchAlert(ctx, hub)
+		title := stretchAlertTitleFor(p.Language)
+		rec.NotifyMS, rec.Sent, rec.Reason, alertErr = r.sendStretchAlert(ctx, hub, title)
 	}
 	rec.FinishedAt = time.Now().UTC()
 
@@ -166,16 +169,17 @@ func (r *reminders) alertAllowed() bool {
 
 // sendStretchAlert times the hub handoff (POST /api/v1/notify) and returns the elapsed milliseconds as a pointer
 // (so a sub-millisecond call is recorded as `"notify_ms":0` rather than omitted), together with the hub's sent
-// decision and reason. The SDK client uses the extension's scoped hub credentials delivered in the process
-// environment (PERSONA_HUB_URL / PERSONA_HUB_TOKEN).
-func (r *reminders) sendStretchAlert(ctx context.Context, hub *ext.Hub) (*int64, *bool, string, error) {
+// decision and reason. The title is already localized for the run's owner language by stretchAlertTitleFor. The SDK
+// client uses the extension's scoped hub credentials delivered in the process environment
+// (PERSONA_HUB_URL / PERSONA_HUB_TOKEN).
+func (r *reminders) sendStretchAlert(ctx context.Context, hub *ext.Hub, title string) (*int64, *bool, string, error) {
 	client, err := hub.HTTPClient()
 	if err != nil {
 		return nil, nil, "", err
 	}
 	start := time.Now()
 	res, err := client.SendNotify(ctx, ext.NotifyRequest{
-		Title:    stretchAlertTitle,
+		Title:    title,
 		ID:       stretchAlertID,
 		Category: categoryStretch,
 	})

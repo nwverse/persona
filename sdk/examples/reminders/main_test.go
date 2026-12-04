@@ -106,8 +106,9 @@ func TestManifestDeclaresTheSample(t *testing.T) {
 	}
 }
 
-// Every translated title the manifest uses exists in all three l10n files (name, schedules.<id>,
-// notification_categories.<id>), as the repository's language rule requires.
+// Every translated word the sample uses exists in all three l10n files: the manifest texts (name, schedules.<id>,
+// notification_categories.<id>) and the runtime stretch alert title (alerts.stretch) selected from
+// ScheduleRunParams.Language, as the repository's mandatory localization rule requires.
 func TestL10nCoversEveryDeclaredText(t *testing.T) {
 	var manifestTexts struct {
 		Name        string `json:"name"`
@@ -134,6 +135,7 @@ func TestL10nCoversEveryDeclaredText(t *testing.T) {
 			Name                   string            `json:"name"`
 			Schedules              map[string]string `json:"schedules"`
 			NotificationCategories map[string]string `json:"notification_categories"`
+			Alerts                 map[string]string `json:"alerts"`
 		}
 		if err := json.Unmarshal(raw, &tr); err != nil {
 			t.Fatalf("%s: %v", lang, err)
@@ -151,6 +153,13 @@ func TestL10nCoversEveryDeclaredText(t *testing.T) {
 				t.Errorf("%s: missing notification_categories.%s", lang, cat.ID)
 			}
 		}
+		if tr.Alerts[categoryStretch] == "" {
+			t.Errorf("%s: missing alerts.%s (the runtime alert title)", lang, categoryStretch)
+		}
+	}
+	// English keeps the exact source wording the sample has always sent.
+	if got := stretchAlertTitles[langEN]; got != "Time to stretch" {
+		t.Fatalf("English alert title resource = %q, want %q", got, "Time to stretch")
 	}
 }
 
@@ -232,6 +241,66 @@ func TestScheduleRunsAppendLinesAndSendAlert(t *testing.T) {
 	}
 	if calls[0].Auth != "Bearer test-extension-token" {
 		t.Fatalf("notify authorization: %q", calls[0].Auth)
+	}
+}
+
+// The stretch alert title is a runtime word: the run's ScheduleRunParams.Language selects alerts.stretch from the
+// l10n resources, so Chinese and Japanese owners receive their own title while English keeps "Time to stretch".
+// Each language is driven through the real JSON-RPC program to the fake hub and the captured notify body is pinned.
+func TestStretchAlertTitleFollowsRunLanguage(t *testing.T) {
+	wantTitle := map[string]string{
+		langEN:     "Time to stretch",
+		langZhHans: "该拉伸了",
+		langJA:     "ストレッチの時間です",
+	}
+	for _, lang := range []string{langEN, langZhHans, langJA} {
+		t.Run(lang, func(t *testing.T) {
+			// The pinned expectation must equal the shipped resource file, so a translation change is a deliberate
+			// edit to both rather than the test following the code.
+			raw, err := os.ReadFile(filepath.Join("l10n", lang+".json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var tr struct {
+				Alerts map[string]string `json:"alerts"`
+			}
+			if err := json.Unmarshal(raw, &tr); err != nil {
+				t.Fatal(err)
+			}
+			if got := tr.Alerts[categoryStretch]; got != wantTitle[lang] {
+				t.Fatalf("l10n/%s.json alerts.stretch = %q, pinned %q", lang, got, wantTitle[lang])
+			}
+
+			active := map[string][]string{
+				"schedules":               {"stretch", "check"},
+				"notification_categories": {"stretch"},
+			}
+			h := startSample(t, active, map[string]any{"slow_seconds": 0, "always_send": false}, `{"sent":true}`)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+
+			runID := "run-title-" + lang
+			if resp := h.runScheduleLang(ctx, jobStretch, runID, 1, lang); resp.Error != nil {
+				t.Fatalf("stretch schedule.run (%s): %+v", lang, resp.Error)
+			}
+			calls := h.hub.notifyCalls()
+			if len(calls) != 1 {
+				t.Fatalf("%s: want exactly one notify, got %d: %+v", lang, len(calls), calls)
+			}
+			if got := calls[0].Body["title"]; got != wantTitle[lang] {
+				t.Fatalf("%s notify title = %q, want %q", lang, got, wantTitle[lang])
+			}
+			if calls[0].Body["category"] != categoryStretch || calls[0].Body["id"] != stretchAlertID {
+				t.Fatalf("%s notify identity: %+v", lang, calls[0].Body)
+			}
+		})
+	}
+
+	// An unknown or empty language falls back to the English source title instead of sending an empty title.
+	for _, lang := range []string{"fr", ""} {
+		if got := stretchAlertTitleFor(lang); got != "Time to stretch" {
+			t.Fatalf("stretchAlertTitleFor(%q) = %q, want the English fallback", lang, got)
+		}
 	}
 }
 
@@ -639,13 +708,19 @@ func startSample(t *testing.T, active map[string][]string, config map[string]any
 }
 
 func (h *sampleHarness) runSchedule(ctx context.Context, job, runID string, attempt int) rpcFrame {
+	return h.runScheduleLang(ctx, job, runID, attempt, langEN)
+}
+
+// runScheduleLang drives one schedule.run with an explicit owner language, so the localized alert title can be
+// asserted on the wire the hub actually sends.
+func (h *sampleHarness) runScheduleLang(ctx context.Context, job, runID string, attempt int, language string) rpcFrame {
 	h.t.Helper()
 	params := wire.ScheduleRunParams{
 		Contribution: wire.ScheduleContributionID(job),
 		Run:          runID,
 		Due:          time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC),
 		Attempt:      attempt,
-		Language:     "en",
+		Language:     language,
 		TimeZone:     "Asia/Shanghai",
 	}
 	resp, err := h.client.call(ctx, "schedule.run", params)

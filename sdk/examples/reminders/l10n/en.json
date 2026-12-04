@@ -11,5 +11,8 @@
   },
   "notification_categories": {
     "stretch": "Stretch reminders"
+  },
+  "alerts": {
+    "stretch": "Time to stretch"
   }
 }

@@ -11,5 +11,8 @@
   },
   "notification_categories": {
     "stretch": "ストレッチ通知"
+  },
+  "alerts": {
+    "stretch": "ストレッチの時間です"
   }
 }

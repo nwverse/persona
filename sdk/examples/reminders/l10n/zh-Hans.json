@@ -11,5 +11,8 @@
   },
   "notification_categories": {
     "stretch": "拉伸提醒"
+  },
+  "alerts": {
+    "stretch": "该拉伸了"
   }
 }
