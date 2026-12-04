@@ -216,6 +216,7 @@ export struct AgentListPage {
   @Event onRepositoryOpen: (kind:string,key:string) => void = () => {};
   @Event onRepositoryChanged: (tree:ProjectWorktree,change:WorktreeChange) => void = () => {};
   @Event onSearchMode: (editing: boolean) => void = () => {};
+  @Event onOpenHubUpdate: () => void = () => {};
   @Param dismissSearchRevision: number = 0;
   @Param closeSpaceDismissRevision: number = 0;
   @Event onCloseSpaceOpenChange: (open: boolean) => void = () => {};
@@ -2393,9 +2394,58 @@ export struct AgentListPage {
     }
   }
 
+  @Builder hubCompatBanner() {
+    Row({ space: Tokens.spaceS }) {
+      SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill'))
+        .fontSize('15vp')
+        .fontColor([this.model.hubCompat === 'appTooOld' ? Colors.danger : Colors.working])
+        .accessibilityLevel('no')
+      Text(tr(this.model.hubCompat === 'appTooOld' ? 'hub_compat_app_too_old' : 'hub_compat_hub_too_old'))
+        .fontSize(Tokens.typeSize('secondary', this.isCompact))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor(Colors.ink)
+        .layoutWeight(1)
+        .id('agents.hub_compat.message')
+      if (this.model.hubCompat === 'appTooOld') {
+        Button(tr('retry'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .fontSize(Tokens.typeSize('label', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontColor(Colors.link)
+          .onClick(() => { Haptics.tap(); void this.model.foregrounded(); })
+          .id('agents.hub_compat.retry')
+      } else {
+        Button(tr('hub_compat_update_hub'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .fontSize(Tokens.typeSize('label', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontColor(Colors.link)
+          .onClick(() => { Haptics.tap(); this.onOpenHubUpdate(); })
+          .id('agents.hub_compat.update')
+        Button(tr('hub_compat_dismiss'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .fontSize(Tokens.typeSize('label', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontColor(Colors.secondary)
+          .onClick(() => { Haptics.tap(); this.model.dismissHubCompatNotice(); })
+          .id('agents.hub_compat.dismiss')
+      }
+    }
+    .width('100%')
+    .padding({ left: Tokens.page, right: Tokens.inset, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+    .backgroundColor(this.model.hubCompat === 'appTooOld' ? Colors.dangerWash : Colors.workingWash)
+    .alignItems(VerticalAlign.Center)
+    .id('agents.hub_compat.banner')
+  }
+
   build() {
     Column() {
       if (!this.externalSearchControls) this.filters()
+      if (!this.externalSearchControls && this.model.showHubCompatBanner()) this.hubCompatBanner()
       if (!this.rail && this.model.directoryUnavailable > 0) Text(tr('directory_partly_unavailable')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor($r('sys.color.font_secondary')).padding(Tokens.inset).width('100%')
       if (!this.rail && this.decisions.error) Text(tr(this.decisions.error)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.danger).padding(Tokens.inset).width('100%')
       if (!this.rail && this.workspace.error && !this.editorOpen) Text(tr(this.workspace.error)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))

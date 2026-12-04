@@ -41,6 +41,7 @@ import persona.core.contracts.TodoDecisionBatchResponse
 import persona.core.contracts.TodoDecisionBatchResult
 import persona.core.contracts.TODO_IMAGES_FEATURE
 import persona.core.contracts.TodoCausalTraceResponse
+import persona.core.contracts.generated.TodoBoardRead
 import persona.core.contracts.TodoDue
 import persona.core.contracts.TodoImageUpload
 import persona.core.contracts.TodoAsk
@@ -295,7 +296,7 @@ class TasksStore(
                 if (ticket != heldPushesRevision.get()) return@launch
                 _heldPushesFailed.value = true
                 val status = error::class.java.methods.firstOrNull { it.name == "getStatus" }?.invoke(error) as? Int
-                if (status == 404 || error.message?.contains("404") == true) {
+                if (status == 404 || status == 405 || error.message?.contains("404") == true) {
                     _lnModeEnabled.value = false
                     _heldPushes.value = HeldPushGroups()
                 }
@@ -470,6 +471,18 @@ class TasksStore(
         throw e
     } catch (e: Exception) {
         if (isLegacySpacesRoute(e)) null else throw e
+    }
+
+    /**
+     * Reads the server-owned v2 to-do board projection (`GET /api/v1/todos?closed_limit=50`).
+     * Returns null on older hubs, disabled `todos_v2`, or transient read errors so Board view degrades gracefully.
+     */
+    suspend fun readTodoBoard(manager: String? = null): TodoBoardRead? = try {
+        api.todoBoard(manager)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
     }
 
     suspend fun setTodoDone(todo: Todo, done: Boolean): Todo {

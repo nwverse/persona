@@ -252,6 +252,11 @@ func errRuntimeUnsupported(label, what string) error {
 	return &rpc.Error{Message: fmt.Sprintf("unsupported: %s 的会话不支持%s", label, what), Code: "unsupported"}
 }
 
+func runtimeModesUnsupported(ctx context.Context) error {
+	return refusal(proto.CodeModesUnsupported, i18n.T(i18n.From(ctx), "rpc-errors.session_modes_unavailable"),
+		map[string]any{"delivered": "none", "reason": "session_modes_unavailable"})
+}
+
 // runtimeCallParams are the parameters of a hub call about a runtime's session that the node looks at.
 type runtimeCallParams struct {
 	MessageSource     *proto.MessageSource      `json:"message_source"`
@@ -288,7 +293,11 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 	caps := h.hello.Caps
 	h.mu.Unlock()
 	call := func(m string, p any) (json.RawMessage, error) {
-		ctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
+		timeout := runtimeCallTimeout
+		if m == "session.send" || m == proto.MethodSessionSendUnseen || m == "session.modes" {
+			timeout = runtimeSendCallTimeout(h)
+		}
+		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		var out json.RawMessage
 		err := h.peer.Call(ctx, m, p, &out)
@@ -586,7 +595,10 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 	case "terminal.unwatch":
 		return okResult(nil), nil, true
 	case "session.modes":
-		if !caps.Modes || p.Model != "" && !caps.Model || strings.Contains(p.SessionID, subagentSep) {
+		if !caps.Modes {
+			return nil, runtimeModesUnsupported(ctx), true
+		}
+		if p.Model != "" && !caps.Model || strings.Contains(p.SessionID, subagentSep) {
 			return nil, errRuntimeUnsupported(label, "这个操作"), true
 		}
 		if !p.Orchestrator.Empty() && h.agent() != agyAgent {
@@ -601,7 +613,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if err := validModes(p.PermissionMode, p.Effort); err != nil {
 			return nil, err, true
 		}
-		isInbox := n.assistantOrigin(p.SessionID) == originInbox
+		isInbox := n.assistantOrigin(p.SessionID) == originInbox && n.guestOf(p.SessionID) == nil
 		if isInbox && (p.PermissionMode == "auto" || p.PermissionMode == proto.ModePlan) {
 			return nil, fmt.Errorf("Antigravity Inbox does not support %s mode", p.PermissionMode), true
 		}
@@ -618,13 +630,14 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				), true
 			}
 			st, _ := n.state.get(p.SessionID)
+			cwd := n.runtimeAssistantCwd(p.SessionID, "", st)
 			modeToken := randHex(16)
-			n.runtimes.beginOriginStart(h, modeToken, originInbox, st.Launcher, n.runtimeAssistantCwd(p.SessionID, "", st), p.SessionID)
+			n.runtimes.beginOriginStart(h, modeToken, originInbox, st.Launcher, cwd, p.SessionID)
 			defer n.runtimes.endOriginStart(modeToken)
 			modeParams["assistant"] = true
 			modeParams["origin"] = originInbox
 			modeParams["origin_token"] = modeToken
-			modeParams["inbox_policy"] = n.inboxRuntimePolicy()
+			modeParams["inbox_policy"] = n.inboxRuntimePolicy(cwd)
 		}
 		out, err := call("session.modes", modeParams)
 		var res struct {
@@ -992,7 +1005,8 @@ func (n *Node) processRuntimeItemsPayload(sessionID string, raw json.RawMessage,
 	needToolViews := n.toolViews.mayAttachRaw(sessionID, raw, allowBind)
 	needTTFT := n.ttft.mayAnnotateRaw(sessionID, raw)
 	foldWork := p.FoldWork && p.AfterSeq == nil && p.ThroughSeq <= 0
-	if !needEcho && !needToolViews && !needTTFT && !foldWork {
+	needLang := bytes.Contains(raw, []byte(`"assistant"`)) // a reply to mark with its language (text_lang.go)
+	if !needEcho && !needToolViews && !needTTFT && !foldWork && !needLang {
 		return raw
 	}
 
@@ -1023,6 +1037,9 @@ func (n *Node) processRuntimeItemsPayload(sessionID string, raw json.RawMessage,
 			if n.ttft.annotate(sessionID, items, allowBind) {
 				changed = true
 			}
+		}
+		if markTextLang(items) {
+			changed = true
 		}
 	}
 	if foldWork {

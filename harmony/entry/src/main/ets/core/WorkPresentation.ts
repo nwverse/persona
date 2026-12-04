@@ -21,9 +21,18 @@ export function workToolName(use: TranscriptItem): string {
 
 export function workToolSubject(use: TranscriptItem): string {
   const input = use.tool_input ?? use.input;
-  const subject = typeof input === 'string' ? input : firstText(record(input),
+  const rec = record(input);
+  if (isPersonaSecretRunTool(workToolName(use))) {
+    return firstText(rec, ['purpose', 'machine_name', 'machine']).split('\n', 1)[0].trim();
+  }
+  const subject = typeof input === 'string' ? input : firstText(rec,
     ['command', 'cmd', 'file_path', 'pattern', 'query', 'path', 'url', 'description']);
   return subject.split('\n', 1)[0].trim();
+}
+
+function isPersonaSecretRunTool(rawName: string): boolean {
+  const clean = rawName.trim().toLowerCase().replace(/^(?:functions|multi_agent)\./, '');
+  return clean === 'secret_run' || clean === 'mcp__persona__secret_run';
 }
 
 // Format the full arguments only when the reader opens this call.
@@ -105,6 +114,7 @@ export function workKind(use: TranscriptItem): WorkKind {
   return Object.prototype.hasOwnProperty.call(toolKinds, name) ? toolKinds[name] : 'tool';
 }
 export function workAction(use: TranscriptItem, t: WorkWords): string {
+  if (isPersonaSecretRunTool(workToolName(use))) return t('secret_run_verb');
   const kind = workKind(use);
   if (kind === 'mcp') return /(?:^|\.)mcp__codex_app__update_running_summary$/i.test(workToolName(use))
     ? t('work_update_summary') : mcpOperation(use);
@@ -584,7 +594,8 @@ const KNOWN_VERBS: Record<string, string> = {
   computer_state: 'View Computer',
   computer_run: 'Control Computer',
   browser_run: 'Use Browser',
-  browser_look: 'View Browser'
+  browser_look: 'View Browser',
+  secret_run: 'Run With Password'
 };
 
 export function toolBaseName(raw: string): string {
@@ -743,6 +754,7 @@ function toolSubject(rawName: string, input: Record<string, Object>): { subject:
   if (base === 'WebFetch') return { subject: clip(strField(input, 'url'), 90), filePath: '' };
   if (base === 'WebSearch') return { subject: clip(strField(input, 'query'), 90), filePath: '' };
   if (base === 'Task' || base === 'Agent') return { subject: clip(strField(input, 'description') || strField(input, 'prompt'), 90), filePath: '' };
+  if (base === 'secret_run') return { subject: clip(strField(input, 'purpose') || strField(input, 'machine_name') || strField(input, 'machine'), 90), filePath: '' };
   const fallback = strField(input, 'description') || strField(input, 'title') || strField(input, 'query') || compactDisplayPath(filePath);
   return { subject: clip(fallback, 90), filePath: filePath };
 }

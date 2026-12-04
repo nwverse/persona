@@ -37,7 +37,12 @@ import { LiveViewSettingsCard } from './LiveViewSettingsCard';
 import { TriageExampleCard } from './TriageExampleCard';
 import type { TriageExampleKind } from './TriageExampleCard';
 import { UrgentCallSettingsPage } from './UrgentCallSettingsPage';
+import { LabsSettingsPage } from './LabsSettingsPage';
+import { NotificationSettingsPanel } from './NotificationSettingsSheet';
+import { AssistantNotificationsStore, assistantNotificationsStore } from '../models/AssistantNotificationsStore';
+import { TranslationSettingsSheet } from './TranslationSettingsSheet';
 import { ModelProfilesSection } from './ModelProfilesSection';
+import { SecretProviderSections } from './SecretCardsForm';
 import { Haptics } from '../platform/Haptics';
 import { toastCenter } from '../models/ToastCenter';
 import { common } from '@kit.AbilityKit';
@@ -91,6 +96,7 @@ export struct SettingsPage {
   private catalogBindingOwner: Object | undefined;
   private catalogBindingScope: string = '';
   @Local notifications: NativeNotifications = nativeNotifications;
+  @Local private notificationsStore: AssistantNotificationsStore = assistantNotificationsStore;
   @Local addComputerOpen: boolean = false;
   @Local computerName: string = '';
   @Local computerOs: string = 'mac';
@@ -162,6 +168,7 @@ export struct SettingsPage {
   private basePage(): string { return this.page==='models' ? 'models_catalog' : this.page === 'extension_detail' || this.page === 'extension_catalog' ? 'extensions' : this.page === 'connector_detail' ? 'connectors' : this.page === 'channel_detail' ? 'channels' : this.page; }
   private async loadSettingsPage(): Promise<void> {
     if (!this.mounted || !this.active) return;
+    if (this.page === 'notifications') this.notificationsStore.configure(this.model);
     if (this.page === 'machines') { await this.loadMachineDirectory(); return; }
     const page = this.page, owner = this.model, generation = owner.connectionGeneration(), scope = owner.scope(), revision = ++this.machineRevision, target = owner.selected;
     const sessionTarget = owner.target(target);
@@ -189,10 +196,10 @@ export struct SettingsPage {
     this.serviceTier = Wire.text(owner.selected.data(), 'service_tier');
     this.syncConnectorStartPoll();
   }
-  private openDetail(page: string, item?: ManagementRow): void {
+  private openDetail(page: string, item?: ManagementRow, managerOverride: string = ''): void {
     if (!this.mounted || !this.active) return;
     const row = new ResourceRow(item?.id || 'catalog', item?.title || tr('extension_market'), 'settings_detail');
-    row.group = this.model.profile.id; row.manager = this.model.profile.manager; row.detail = item?.detail || ''; row.raw = JSON.stringify(item?.raw || Wire.payload([], [])); this.onDetail(page, row);
+    row.group = this.model.profile.id; row.manager = managerOverride || this.model.profile.manager; row.detail = item?.detail || ''; row.raw = JSON.stringify(item?.raw || Wire.payload([], [])); this.onDetail(page, row);
   }
 
   aboutToDisappear(): void { this.mounted = false; this.appearanceRevision++; this.machineRevision++; this.stopConnectorStartPoll(); if (this.page === 'appearance') this.look.bind(undefined); }
@@ -687,6 +694,15 @@ export struct SettingsPage {
     const id=Wire.text(row,'id');
     if (!id || !this.management.modelCatalogRows().some((entry:Record<string,Object>)=>Wire.text(entry,'id')===id)) return;
     this.openDetail('model_purpose',new ManagementRow(id,this.purposeLabel(row),Wire.text(row,'description'),row));
+  }
+  private openTranslationModel(purposeId: string, defaultTitle: string, rowData: Record<string, Object>, managerId: string = ''): void {
+    const id = Wire.text(rowData, 'id');
+    const resolvedManager = managerId || (this.model.rosterDefaultId && !this.model.demo ? this.model.rosterDefaultId : this.model.profile.manager);
+    if (!id) {
+      this.openDetail('models', new ManagementRow('models', tr('phone_settings_models'), '', Wire.payload([], [])), resolvedManager);
+      return;
+    }
+    this.openDetail('model_purpose', new ManagementRow(purposeId, Wire.text(rowData, 'name', defaultTitle), Wire.text(rowData, 'description'), rowData), resolvedManager);
   }
   @Builder modelCatalogPage() {
     List({space:8}) {
@@ -1820,21 +1836,110 @@ export struct SettingsPage {
       }
       ForEach(this.extensionSecretFieldsBindings, (binding: BoundRow<ManagementInput>) => {
         ListItem() {
-          Column() {
-            TextInput({ text: binding.value.value, placeholder: binding.value.label }).type(InputType.Password).showPasswordIcon(false)
-              .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('bodyUi'))
-              .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-              .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
-              .constraintSize({ minHeight: Tokens.controlTouch })
-              .onChange((value: string) => this.management.changeInput(this.management.extensionSecretFields, binding.value.key, value))
+          Column({ space: 6 }) {
+            Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
+              Text(binding.value.label)
+                .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyUi'))
+                .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.ink)
+              Text(
+                (binding.value.referenceProviderName || binding.value.referenceProvider)
+                  ? tr('secret_ref_from_provider').replace('{provider}', binding.value.referenceProviderName || binding.value.referenceProvider)
+                  : binding.value.set || this.secretSet(binding.value.key)
+                    ? tr('secret_ref_state_set')
+                    : binding.value.required
+                      ? tr('secret_ref_state_required')
+                      : tr('secret_ref_state_not_set')
+              )
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor((binding.value.referenceProviderName || binding.value.referenceProvider) ? Colors.link : Colors.secondary)
+            }.width('100%')
+            if (binding.value.description) {
+              Text(binding.value.description)
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .width('100%')
+            }
+            if (binding.value.referenceTitle) {
+              Text(binding.value.referenceTitle)
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .width('100%')
+            }
+            if (this.management.supportsExtensionSecretReferences(this.model) && !Wire.bool(this.management.extensionDetail, 'read_only')) {
+              Row() {
+                Text(tr('secret_ref_use_toggle'))
+                  .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
+                  .fontColor(Colors.ink)
+                  .layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: binding.value.useReference })
+                  .selectedColor(Colors.action)
+                  .onChange((checked: boolean) => this.management.setSecretUseReference(binding.value.key, checked))
+                  .id('extension.secret.ref_toggle.' + binding.value.key)
+              }.width('100%').constraintSize({ minHeight: Tokens.touch })
+            }
+            if (binding.value.useReference && this.management.supportsExtensionSecretReferences(this.model)) {
+              TextInput({ text: binding.value.value, placeholder: tr('secret_ref_placeholder') })
+                .type(InputType.Normal)
+                .fontFamily('monospace')
+                .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyUi'))
+                .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
+                .constraintSize({ minHeight: Tokens.controlTouch })
+                .onChange((value: string) => this.management.changeInput(this.management.extensionSecretFields, binding.value.key, value))
+                .id('extension.secret.ref.' + binding.value.key)
+              Text(tr('secret_ref_hint'))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .width('100%')
+            } else {
+              TextInput({ text: binding.value.value, placeholder: binding.value.set || this.secretSet(binding.value.key) ? tr('secret_ref_enter_new') : binding.value.label })
+                .type(InputType.Password).showPasswordIcon(false)
+                .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyUi'))
+                .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
+                .constraintSize({ minHeight: Tokens.controlTouch })
+                .onChange((value: string) => this.management.changeInput(this.management.extensionSecretFields, binding.value.key, value))
+              Text(tr('secret_ref_value_hint'))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .width('100%')
+            }
             Row() {
-              Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('save')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('save', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('save')).bindTips(tr('save')).enabled(!!binding.value.value && !this.management.saving).onClick(() => this.management.saveExtensionSecret(this.model, binding.value))
-              if (this.secretSet(binding.value.key)) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('clear')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('clear', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('clear')).bindTips(tr('clear')).onClick(() => this.management.clearExtensionSecret(this.model, binding.value))
+              Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('save')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('save', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('save')).bindTips(tr('save')).enabled(!!binding.value.value.trim() && !this.management.saving && !Wire.bool(this.management.extensionDetail, 'read_only')).onClick(() => this.management.saveExtensionSecret(this.model, binding.value))
+              if (this.secretSet(binding.value.key) || !!binding.value.referenceUri) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('clear')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('clear', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('clear')).bindTips(tr('clear')).enabled(!this.management.saving && !Wire.bool(this.management.extensionDetail, 'read_only')).onClick(() => this.management.clearExtensionSecret(this.model, binding.value))
             }
           }.padding(Tokens.inset).width('100%').alignItems(HorizontalAlign.Start)
         }.id('extension.secret.' + binding.value.key)
       }, (binding: BoundRow<ManagementInput>) => binding.key)
+      if (this.management.extensionSecretUsers.length > 0 || this.management.extensionHandoffRules.length > 0) {
+        ListItem() {
+          SecretProviderSections({
+            secretUsers: this.management.extensionSecretUsers,
+            handoffRules: this.management.extensionHandoffRules,
+            saving: this.management.saving,
+            readOnly: Wire.bool(this.management.extensionDetail, 'read_only'),
+            resolveMachineName: (id: string): string => this.model.machineName(id),
+            onRemoveRule: (ruleId: string) => { void this.management.removeExtensionHandoffRule(this.model, ruleId); }
+          }).padding(Tokens.inset)
+        }.id('extension.secret_provider')
+      }
       if (this.model.features.includes('extension_auth') && Object.keys(this.management.auth).length > 0) {
         ListItem() { ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('sign_in'),
           secondaryText: Wire.text(this.management.auth, 'account', Wire.text(this.management.auth, 'state')) }) }) }
@@ -2419,6 +2524,26 @@ export struct SettingsPage {
             .enabled(this.look.ready && this.appearanceCurrent(this.model,this.appearanceRevision,this.model.scope(),this.model.connectionGeneration()))
             .onSelect(this.appearanceSelector('phoneNavigation',this.appearanceRevision)).id('appearance.phone-navigation')
         }.width('100%').constraintSize({minHeight:Tokens.touch}).padding({left:Tokens.page,right:Tokens.page})
+        Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: Tokens.gap }) {
+            Column({ space: Tokens.fine }) {
+              Text(tr('navigation_order_title'))
+                .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('cardTitle'))
+                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                .fontColor(Colors.ink).width('100%')
+              Text(tr('navigation_order_footer'))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+                .fontColor(Colors.secondary).width('100%')
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
+          }.width('100%').constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.fine, bottom: Tokens.fine })
+        }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent)
+          .onClick(() => { Haptics.selection(); this.onOpen('navigation_order'); }).id('appearance.navigation-order')
       }
       .width('100%')
       .clip(true)
@@ -2600,6 +2725,59 @@ export struct SettingsPage {
       ListItem() {
         Button({ type: ButtonType.Normal }) {
           Row({ space: Tokens.inset }) {
+            SymbolGlyph($r('sys.symbol.bell')).fontSize('18vp').fontColor([Colors.link]).accessibilityLevel('no')
+            Column({ space: 2 }) {
+              Text(tr('notif_center_title'))
+                .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('cardTitle'))
+                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                .fontColor(Colors.ink)
+                .width('100%')
+              Text(tr('notif_center_subtitle'))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+                .fontColor(Colors.secondary)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            if (this.notificationsStore.unhandledCount > 0) {
+              Text(this.notificationsStore.unhandledCount > 99 ? '99+' : String(this.notificationsStore.unhandledCount))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.link)
+                .padding({ left: Tokens.spaceSm, right: Tokens.spaceSm, top: 2, bottom: 2 })
+                .backgroundColor(Colors.control)
+                .borderRadius(Tokens.radiusCapsule)
+                .maxLines(1)
+                .id('settings.notifications.center.badge')
+            }
+            SymbolGlyph($r('sys.symbol.chevron_right')).fontSize('14vp').fontColor([Colors.secondary])
+          }
+          .width('100%')
+          .constraintSize({ minHeight: Tokens.touch })
+          .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceS, bottom: Tokens.spaceS })
+        }
+        .buttonStyle(ButtonStyleMode.TEXTUAL)
+        .width('100%')
+        .backgroundColor(Colors.surface)
+        .borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(this.env.dark))
+        .onClick(() => { Haptics.tap(); this.onOpen('assistant_notifications'); })
+        .id('settings.notifications.center')
+      }.padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: 0 })
+      ListItem() {
+        NotificationSettingsPanel({ model: this.model, active: this.active && this.page === 'notifications' })
+      }.padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: 0 })
+      ListItem() {
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: Tokens.inset }) {
             SymbolGlyph($r('sys.symbol.waveform_circle')).fontSize('18vp').fontColor([Colors.danger]).accessibilityLevel('no')
             Column({ space: 2 }) {
               Text(tr('urgent_calls_title'))
@@ -2655,7 +2833,7 @@ export struct SettingsPage {
         .shadow(PhoneStyle.cardElevation(this.env.dark))
         .onClick(() => { Haptics.tap(); this.onOpen('push_intercepts'); })
         .id('settings.notifications.push_intercepts')
-      }.padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: Tokens.gap })
+      }.padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: Tokens.spaceXl })
     }.width('100%').height('100%').backgroundColor(Colors.grouped)
   }
 
@@ -2820,7 +2998,14 @@ export struct SettingsPage {
     Column() {
       if (this.management.loading) LoadingProgress().height(Tokens.touch).width(Tokens.touch)
       if (this.page === 'models') this.modelCatalogPage()
-      else if (this.page === 'model_purpose' || this.page === 'translation') this.modelsPage()
+      else if (this.page === 'model_purpose') this.modelsPage()
+      else if (this.page === 'translation') TranslationSettingsSheet({
+        model: this.model,
+        active: this.active,
+        onOpenModel: (purposeId: string, defaultTitle: string, rowData: Record<string, Object>, managerId: string): void => {
+          this.openTranslationModel(purposeId, defaultTitle, rowData, managerId);
+        }
+      })
       else if (this.page === 'session_permissions') this.sessionModePage('permission_mode')
       else if (this.page === 'session_effort') this.sessionModePage('effort')
       else if (this.page === 'session_model') this.sessionModePage('model')
@@ -2838,11 +3023,12 @@ export struct SettingsPage {
       else if (this.page === 'appearance' && this.phoneAppearanceRoute) this.phoneLookPage()
       else if (this.page === 'appearance') this.appearancePage()
       else if (this.page === 'notifications') this.notificationsPage()
+      else if (this.page === 'labs') LabsSettingsPage({ model: this.model, active: this.active })
       else if (this.page === 'urgent_calls') UrgentCallSettingsPage({ model: this.model, active: this.active })
       else if (this.page === 'privacy') this.privacyPage()
       else if (this.page === 'diagnostics') this.diagnosticsPage()
       else this.delegatedPage()
-      if (this.management.error && !['models', 'session_permissions', 'session_effort', 'session_model', 'session_speed', 'machines', 'schedules', 'triage', 'urgent_calls', 'extensions', 'connectors', 'channels', 'ledger', 'extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog'].includes(this.page))
+      if (this.management.error && !['models', 'translation', 'session_permissions', 'session_effort', 'session_model', 'session_speed', 'machines', 'schedules', 'triage', 'labs', 'urgent_calls', 'extensions', 'connectors', 'channels', 'ledger', 'extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog'].includes(this.page))
         Text(trError(this.management.error))
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary'))

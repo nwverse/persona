@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -116,9 +117,12 @@ type PlanTask struct {
 	RetryFromAllowAll bool   `json:"retry_from_allow_all,omitempty"`
 	// Ultracode: the agent starts with Claude Code's ultracode on (#12). A pointer so that an edit from the card can
 	// turn it off, and one from a client that does not know it keeps the assistant's choice.
-	Ultracode        *bool `json:"ultracode,omitempty"`
-	Readonly         bool  `json:"readonly,omitempty"`
-	MultiIssueReport bool  `json:"multi_issue_report,omitempty"`
+	Ultracode *bool `json:"ultracode,omitempty"`
+	// AgyMode: optional Antigravity execution mode ("boost", "goal", "teamwork", or "" to opt out). A pointer so that
+	// an edit from the card can clear it, and a client that omits the field keeps the assistant's choice.
+	AgyMode          *string `json:"agy_mode,omitempty"`
+	Readonly         bool    `json:"readonly,omitempty"`
+	MultiIssueReport bool    `json:"multi_issue_report,omitempty"`
 	// UserRequested: the user asked for this very task in the turn that planned it (#2559); with
 	// assistant.start_requested_tasks on it starts without the card's "Start".
 	UserRequested bool `json:"user_requested,omitempty"`
@@ -320,6 +324,10 @@ type PlanTask struct {
 	// good, so the slot stays counted through the metrics/ledger gap. Never serialized (admission.go).
 	admissionRelease      func()
 	admissionClaimMachine string
+	// launchAttempted, when non-nil, records that this start attempted a node launch or reached an
+	// unconfirmed no-replay outcome. Completion hooks use it to tell a pre-launch early return apart
+	// from an unconfirmed node launch. Never serialized.
+	launchAttempted *atomic.Bool
 }
 
 // Keep the default protection unless the owner opted into instructions only. Spawned helpers keep their caller's mode.
@@ -518,6 +526,10 @@ type tasksState struct {
 	todoVersion    uint64
 	overlapCache   map[string]planOverlapCache
 	overlapRefresh map[string]uint64
+	// admissionClaimsRecovered records that startup recovery has swept persisted stale admission-queue claims once.
+	admissionClaimsRecovered atomic.Bool
+	// admissionDispatching tracks admission-queue retries currently in flight in this process (by todo ID), under mu.
+	admissionDispatching map[string]int
 }
 
 func newTasksState() tasksState {

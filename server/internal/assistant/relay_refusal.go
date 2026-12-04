@@ -292,6 +292,7 @@ func (s *Service) moveRelay(to string, msg relayMsg) bool {
 		return false
 	}
 	msg.TriedAt, msg.Looks, msg.LookAfter = time.Time{}, 0, time.Time{} // no try of it went to to
+	msg.DoubtedAt, msg.ConfirmFails, msg.DeliveryQueued = time.Time{}, 0, false
 	id := relayMsgID(to, msg)
 	q := b.st.Queue[to]
 	if slices.ContainsFunc(q, func(m relayMsg) bool { return relayMsgID(to, m) == id }) {

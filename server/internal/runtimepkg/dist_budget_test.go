@@ -180,7 +180,19 @@ func TestDistBudget(t *testing.T) {
 	// Assistant 48 KiB reply paging threshold, external output.txt detection without truncated_fields, and desktop :compact history suffix add 309 B (382,035 B -> 382,344 B).
 	// Acknowledging cancellations before native session creation adds 106 B.
 	// Antigravity bounded sign-in grace replacement, auth-generation worker cutover, stale-process token reversion guard, and darwin active-file Keychain bypass add 2,501 B (382,450 B -> 384,951 B).
-	const budget = 384_951
+	// Antigravity transcript admission, watched retention, and bounded single-flight reads add 1,644 B in map.js (384,948 B -> 386,592 B).
+	// The previous budget had 3 B of headroom, so increase it by 1,641 B.
+	// An explicit switch for the Antigravity Assistant Bash command gate in Full access adds 57 B in the merged
+	// build (388,364 B).
+	// Single-use origin_token consumption in Antigravity companion (openSession/runTurn/modes) and inbox-scoped in-flight client_msg_id origin_token refresh with settle-time params release in runtime-sdk add 144 B (388,364 B -> 388,508 B).
+	// Antigravity Desktop / IDE 2.0 dual-directory & multi-hub discovery, cross-platform PID/TCP liveness, image send,
+	// empty-session first-message config, and CORTEX_STEP_STATUS_WAITING + HandleCascadeUserInteraction bridging (#20814)
+	// measured 362,108 B against the 358,285 B baseline, adding 3,823 B. Reserve that delta above main's
+	// 388,508 B budget (392,331 B combined); verify the merged package size on the build machine.
+	// Antigravity persona-agy-* launch directory cleanup on child exit/SIGKILL with safe PID/lstat/UID startup orphan sweeping (acp.js) and bounded summary_behind status/context_tokens retention with lightweight DB catch-up retries (runtime.js, map.js, summary-db.js) bring the merged runtime packages to 395,611 B (392,331 B -> 395,611 B, +3,280 B).
+	// Keeping the Antigravity poll short-circuit across retry/dirty markers (#22070) adds 12 B (395,611 B -> 395,623 B).
+	// Antigravity ALL_PROXY (socks5/socks5h) tunneling in integrations/antigravity/lib/provider.js (#22142) adds 1,762 B (395,623 B -> 397,385 B).
+	const budget = 397_385
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

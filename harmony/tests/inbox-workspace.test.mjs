@@ -1036,7 +1036,7 @@ test('the phone Inbox bar honors Hub status, legacy triage, Done and the stored 
     make('archived',{tier:'action',done_at:'2026-11-17T04:00:00Z'})];
   assert.equal(inboxTier({status:'unrecognized',tier:'noise'}),'noise');
   const view=()=>workspace.listView();
-  assert.deepEqual(view().choices.map(x=>[x.key,x.count]),[['action',2],['working',1],['fyi',1],['done',1],['all',0]]);
+  assert.deepEqual(view().choices.map(x=>[x.key,x.count]),[['action',2],['working',1],['fyi',1],['noise',1],['done',1],['all',0]]);
   assert.deepEqual(workspace.filteredItems.map(x=>x.id),['review','before-triage']);
   workspace.statusFilter='fyi';workspace.setSearch('archived');
   assert.equal(workspace.statusFilter,'all');assert.deepEqual(workspace.filteredItems.map(x=>x.id),['archived']);

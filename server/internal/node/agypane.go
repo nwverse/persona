@@ -895,6 +895,7 @@ func (n *Node) agyPaneCall(ctx context.Context, method, id, pane string, raw jso
 		}
 		if err == nil && n.agyConversation(id, pane) == conversation {
 			h.items = n.agyEchoItems(id, h.items)
+			markTextLang(h.items)
 		}
 		if method == "session.image" {
 			media, found := h.media[p.ItemID]
@@ -1076,6 +1077,7 @@ func (n *Node) pollAgyPane(w *watch) {
 			return
 		}
 		h.items = n.agyEchoItems(w.id, h.items)
+		markTextLang(h.items)
 	}
 	since := a.since
 	initial := a.history == ""

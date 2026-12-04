@@ -31,8 +31,9 @@ type weeklyReviewWordsStore interface {
 
 var _ weeklyReviewWordsStore = (*db.DB)(nil)
 
-// OwnerWords reads the search index, which holds the conversations of the assistant's own space; the conversations an
-// extension may not see (those hidden for health, ownConversations) are left out too.
+// OwnerWords reads the search index, which holds the conversations of the assistant's own space and of their user turns
+// only the owner's words, never what Persona delivered there for someone else (chatsearch.IndexText, #22046); the
+// conversations an extension may not see (those hidden for health, ownConversations) are left out too.
 func (p weeklyReviewPort) OwnerWords(ctx context.Context, from, to time.Time, limit int) ([]modapi.WeeklyReviewWords, error) {
 	st, ok := p.s.store().(weeklyReviewWordsStore)
 	if !ok || st == nil {

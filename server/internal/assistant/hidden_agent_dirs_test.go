@@ -45,11 +45,22 @@ func (f *memAgentDirs) EditHiddenAgentDirs(_ context.Context, id string, edit fu
 		}
 	}
 	f.rules[id] = slices.Clone(next)
+	changed := f.changed
 	f.mu.Unlock()
-	if f.changed != nil {
-		f.changed(id)
+	if changed != nil {
+		changed(id)
 	}
 	return next, nil
+}
+
+func newMemAgentDirs() *memAgentDirs {
+	return &memAgentDirs{rules: map[string][]proto.HiddenAgentDir{}}
+}
+
+func (f *memAgentDirs) bind(s *Service) {
+	f.mu.Lock()
+	f.changed = s.HiddenAgentDirsChanged
+	f.mu.Unlock()
 }
 
 // set replaces machine's rules, as a PUT from the settings page does.
@@ -61,7 +72,8 @@ func (f *memAgentDirs) set(t *testing.T, machine string, rules ...proto.HiddenAg
 }
 
 func useAgentDirs(s *Service) *memAgentDirs {
-	f := &memAgentDirs{rules: map[string][]proto.HiddenAgentDir{}, changed: s.HiddenAgentDirsChanged}
+	f := newMemAgentDirs()
+	f.changed = s.HiddenAgentDirsChanged
 	s.agentDirs = f
 	return f
 }

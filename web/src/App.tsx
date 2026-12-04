@@ -21,6 +21,7 @@ import { paneRoute, resolveTab, tabOfSessionLink, tabPagePane } from "./lib/herd
 import { askTeamWorker, isWorker } from "./lib/team";
 import { foldsUnderMachine } from "./lib/child-sessions";
 import { foldsUnder, isSide, sideFoldOn } from "./lib/side-fold";
+import { isAside } from "./lib/conversation-origins";
 import { askSide } from "./lib/side-panel";
 import { resolveSessionLink, sessionLinkRoute, type SessionLink } from "./lib/session-link";
 import { engineSwitchHome } from "./lib/engine-switch";
@@ -34,13 +35,13 @@ import { ConnectionPill } from "./views/ConnectionPill";
 import { NARROW, useKeyboardFrame, useMedia } from "./lib/viewport";
 import { usePhoneNavMode } from "./lib/phone-nav";
 import { connect, disconnect, getState, reset, subscribe, type State, useHubUnreachable, useStore } from "./lib/store";
-import { watchRoster } from "./lib/managers";
-import { useChosenManager } from "./lib/manager-choice";
+import { currentRoster, managerOf, onRoster, watchRoster } from "./lib/managers";
+import { onManagerChoice, shownManager, useChosenManager } from "./lib/manager-choice";
 import { startOutboxRechecks } from "./lib/outbox";
 import { formatDate, t } from "./i18n";
 import { Button, Collapse, cx, EASE, IconButton, Loading, Spinner, Toasts } from "./ui/atoms";
 import { focusables, trapTabIn } from "./ui/overlay";
-import { Empty } from "./views/session/files/empty";
+import { Empty } from "./ui/Empty";
 import { AgentsPage } from "./views/AgentsPage";
 import { ChatView } from "./views/chat/ChatView";
 import { preloadCloseout } from "./views/chat/closeout-chunks";
@@ -59,7 +60,7 @@ import { closeHelp, useHelpOpen } from "./lib/shortcut-help";
 import { closePalette, openPalette, usePalette } from "./lib/palette";
 import { sidebarRail, sidebarShown, useLayout } from "./lib/layout";
 import { useMacChromeMode } from "./lib/mac-chrome";
-import { useSidebarTransition, type MacContourDriver, type SidebarMode } from "./lib/sidebar-transition";
+import { useSidebarTransition, type MacContourDriver, type SidebarMode, preloadSidebarMotion } from "./lib/sidebar-transition";
 import { MacBayTools, MacMainContour } from "./views/MacChrome";
 import { SIDEBAR_LABEL, useShortcuts } from "./lib/use-shortcuts";
 import { Sidebar, SidebarRail } from "./views/Sidebar";
@@ -81,8 +82,17 @@ import { healthModuleOff, healthReadOnly } from "./lib/health-archive";
 import { connectModuleHub, moduleExtensionAt, moduleTitle, useModuleStates } from "./core/module-host";
 import { ModuleExtensionPage, ModulePage } from "./core/ModulePage";
 
-// The feature modules follow the hub's hello (its features say which it serves): docs/web/web.md "Modules".
-connectModuleHub(getState, subscribe);
+connectModuleHub(getState, subscribe, {
+  read: () => {
+    const manager = managerOf(currentRoster(), shownManager());
+    return manager?.online ? manager.module_features : undefined;
+  },
+  subscribe: (listener) => {
+    const offRoster = onRoster(listener);
+    const offChoice = onManagerChoice(listener);
+    return () => { offRoster(); offChoice(); };
+  },
+});
 
 // The pages a first screen doesn't need load when they are opened (#1996), or as a link to their route is reached
 // (lib/lazy-page.ts); "Chat", Persona and "Overview" stay in the main bundle (the extensions' page too: the sidebar already has
@@ -383,6 +393,13 @@ function pageTarget(s: State, route: Route): PageTarget | undefined {
   // Cold start with the Health module off: a full-UUID link settles "exact" below and would mount the writer chat
   // before the row that proves it a stored Health conversation arrives. Wait for the rows first (#13403).
   if (!row && !s.loaded && healthModuleOff(true)) return go("");
+  // a Persona conversation's side chat (lib/side-chat.ts): the conversation it was asked from, the side in its Side
+  // sessions panel (landed at a message link's message), as an Agent's side session opens (sideTarget)
+  const asideParent = row && isAside(row) && !route.standalone ? row.folded_under || row.origin_ref : undefined;
+  if (row && asideParent && asideParent !== row.session_id) {
+    const parentRow = rows.find((r) => r.session_id === asideParent);
+    return { ...go(routePath(conversationRoute(route.mid, asideParent, s.sessions, s.assistant, parentRow))), sid: undefined, parent: asideParent, side: row.session_id };
+  }
   // a Persona conversation's `/s/…` link (a push, a copied address): its own page, which draws its plan cards, questions
   // and tasks; the agent chat here shows none of them. A stored Health conversation whose module is off keeps this
   // move for a message link too: the read-only archive opens at that message, never the writer chat.
@@ -773,6 +790,9 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
         ref={drawerBox}
         id={sidebarId}
         data-sidebar-column
+        // the pointer's approach loads the fold's motion (lib/sidebar-transition.ts), before any press of its button
+        onPointerEnter={preloadSidebarMotion}
+        onFocus={preloadSidebarMotion}
         role={a11y.modal ? "dialog" : undefined}
         aria-modal={a11y.modal || undefined}
         aria-label={a11y.modal ? SIDEBAR_LABEL : undefined}

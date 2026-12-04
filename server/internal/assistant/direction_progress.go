@@ -304,11 +304,18 @@ func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[s
 // leader with no name at all is called by its id.
 func (s *Service) leaderNames(ctx context.Context, ids []string) map[string]string {
 	titles, _ := s.conversationTitles()
-	pn, ok := s.projectNames(ctx)
+	ds := make(map[string]*direction, len(ids))
+	slugs := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if d := s.directionOf(id); d != nil {
+			ds[id], slugs = d, append(slugs, d.Project)
+		}
+	}
+	pn, ok := s.projectNames(ctx, slugs...)
 	out := make(map[string]string, len(ids))
 	for _, id := range ids {
 		var name string
-		if d := s.directionOf(id); d != nil {
+		if d := ds[id]; d != nil {
 			name = nameOf(d, titles[id].title, pn, ok)
 		} else {
 			name = directionName(nil, titles[id].title, "")

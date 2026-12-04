@@ -10,7 +10,7 @@ import (
 const kbHistoryPoll = time.Minute
 
 // kbHistoryShared is the import's part of the Service: what the loop is woken by. The import itself is the
-// knowledge-ui module's (knowledge_ui.go).
+// knowledge-history module's (knowledge_ui.go).
 type kbHistoryShared struct {
 	wake chan struct{}
 }
@@ -29,7 +29,7 @@ func (s *Service) kbHistoryWake() {
 	}
 }
 
-// kbHistoryLoop runs the import while ctx lasts, looking every minute (at once when woken). Without the knowledge-ui
+// kbHistoryLoop runs the import while ctx lasts, looking every minute (at once when woken). Without the knowledge-history
 // module there is no import and it returns at once.
 func (s *Service) kbHistoryLoop(ctx context.Context) {
 	if s.kb.dir == "" || s.ui == nil {

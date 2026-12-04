@@ -433,6 +433,16 @@ func (s *Service) allOwnSettings() []ownSetting {
 			Value: "a whole number from 1 to 10"},
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.maxReworkRounds(ctx)), nil },
 			set: s.setMaxReworkRounds},
+		{Setting: Setting{Key: autopullIdleDirectionsKey, Title: "Idle direction autopull", Actions: getSet,
+			About: "off by default (false). Active only when assistant.orchestration_policy is model_led: periodically scans " +
+				"active directions with open capacity and quietly wakes idle direction leaders that have unattended-eligible " +
+				"ready to-dos. Skips during usage-limit cooldowns or when execution nodes lack headroom, stays quiet during " +
+				"todos_v2_quiet_hours, and never bypasses P0 owner-approval gates",
+			Value: "true or false"},
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(autopullIdleDirectionsOf(s.settings(ctx))), nil
+			},
+			set: s.setAutopullIdleDirections},
 		{Setting: Setting{Key: "assistant.task_workspace_preference", Title: "Task workspace preference", Actions: getSet,
 			About: "prefer-existing (default) reuses a free task directory. prefer-new isolates writable Git tasks. Read-only tasks use their original directory. Busy Git directories use a new workspace. Explicit choices take precedence. New workspaces follow naming rules on supported computers",
 			Value: "prefer-existing or prefer-new"},
@@ -1216,6 +1226,7 @@ var settingTitles = map[string]string{modulesKey: "title_modules", standingAutho
 	leaderAcceptancePromptKey:             "title_leader_acceptance_prompt",
 	autoReviewFocusPromptKey:              "title_auto_review_focus_prompt",
 	maxReworkRoundsKey:                    "title_max_rework_rounds",
+	autopullIdleDirectionsKey:             "title_autopull_idle_directions",
 	"assistant.task_workspace_preference": "title_task_workspace_preference",
 	"assistant.start_requested_tasks":     "title_start_requested_tasks", "assistant.launcher": "title_launcher", "assistant.limit_fallbacks": "title_limit_fallbacks", "assistant.rulebooks": "title_rulebooks",
 	"assistant.machine_fallbacks": "title_machine_fallbacks", "assistant.machine_fallback_minutes": "title_machine_fallback_minutes",

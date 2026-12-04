@@ -14,7 +14,12 @@ var sourceKindRe = lazyre.New(`\bkind="message-source"`)
 var sideConversationContextRe = lazyre.New(`<persona-context\b[^>]*\bkind\s*=\s*["']side-conversation["'][^>]*>`)
 var sideConversationMarkerRe = lazyre.New(`<persona-side-conversation\s*/>`)
 var relayTitleRe = lazyre.New(`\btitle="来自对话「(.*?)」"`)
-var relayBodyRe = lazyre.New(`^这条消息不是用户本人发的，是 Persona 的另一段对话（([^\s（）]+)）用 (conversation_send|conversation_new) 发来的，第 ([0-9]+) 跳（最多 ([0-9]+) 跳）。\n按里面说的做。要把结果告诉那段对话就用 conversation_send 发回 ([^\s；]+)；只是确认收到就不要回，免得两段对话来回发。$`)
+
+// relayBodyRe is the relay template's own sentence, exactly (assistant/relay.md). The product word is the one part
+// that may differ: a relay written before the cutover names the product as it was called then (#22100), and without
+// this a relay from before the rename would have no provenance at all and read as the owner's own words. Everything
+// else stays exact, so words a model wrote into its text cannot pass for a relay.
+var relayBodyRe = lazyre.New(`^这条消息不是用户本人发的，是 (?:Persona|` + compat.ProductName + `) 的另一段对话（([^\s（）]+)）用 (conversation_send|conversation_new) 发来的，第 ([0-9]+) 跳（最多 ([0-9]+) 跳）。\n按里面说的做。要把结果告诉那段对话就用 conversation_send 发回 ([^\s；]+)；只是确认收到就不要回，免得两段对话来回发。$`) // i18n-ignore: the exact template the conversations hold
 
 type messageSourceMetadata struct {
 	proto.MessageSource
@@ -182,6 +187,18 @@ func ItemSource(it proto.Item) *proto.MessageSource {
 		return &proto.MessageSource{Kind: proto.SourceExtension, Title: extName}
 	}
 	return proto.SourceFromInjected(ParseInjected(it.Text))
+}
+
+// DeliveredSource is the provenance a message's text carries in front of it when Persona delivered it for someone
+// else (#22046): a message-source block that is not the owner's mark, or the canonical relay envelope. Unlike ItemSource
+// it reads no ids and none of Persona's templates (a message the owner wrote that merely looks like one stays theirs),
+// and it trusts the text: use it only where the owner's messages are protected (ProtectUserMessage), as in the
+// assistant's own conversations. nil for the owner's words.
+func DeliveredSource(text string) *proto.MessageSource {
+	if source, found := sourceMetadata(text); found {
+		return source // the owner's mark, or malformed metadata: no guessed source either way
+	}
+	return ParseRelaySource(text)
 }
 
 // UserAuthoredContext marks a protected user message for other legacy classifiers.

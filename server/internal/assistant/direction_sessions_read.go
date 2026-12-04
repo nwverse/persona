@@ -108,7 +108,7 @@ func (s *Service) serveDirectionRead(w http.ResponseWriter, r *http.Request) {
 		directionFilingRefusal(w, r, http.StatusServiceUnavailable, "direction_unavailable", errDirectionUnavailable)
 		return
 	}
-	projects, projectsOK := s.projectNames(ctx)
+	projects, projectsOK := s.projectNames(ctx, record.Project)
 	name := directionName(nil, titles[id].title, "")
 	if known {
 		name = nameOf(&record, titles[id].title, projects, projectsOK)

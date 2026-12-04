@@ -123,10 +123,6 @@ func (s *Service) workStartedObserved(ctx context.Context, machine, sid string, 
 	delete(s.work.viewed, k)
 	s.work.generation[k]++
 	e, ok := s.work.entries[k]
-	if ok && e.Work.By == conversationReplyBy && e.InteractionID != "" {
-		s.work.mu.Unlock()
-		return // Background input is not the owner answering the inferred question.
-	}
 	if !ok || e.Work.Phase == proto.WorkWorking && e.Work.RetiredAt == nil || e.Work.RetiredAt != nil && !newTurn {
 		s.work.mu.Unlock()
 		return
@@ -384,7 +380,7 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 			s.workEvent(machine, c.SessionID, "failed", map[string]any{"error": clip(err.Error(), 200)})
 			return
 		}
-		by = "model"
+		by = workByModel
 		if w.By != "" {
 			by = w.By // decided from the agent's closeout, without the model
 		}
@@ -487,8 +483,10 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 	}
 }
 
+// unsupportedUserWait: the triage model said the turn waits on the user, with no sign-in link to hand on. A reply's
+// prose is no structured ask (workByModel), so it is no wait on the user either: the turn stays unfinished.
 func unsupportedUserWait(w *proto.WorkState) bool {
-	return w.Phase == proto.WorkBlocked && w.On == proto.WaitUser && w.By == "model" && len(w.Questions) == 0 && w.Link == nil
+	return w.Phase == proto.WorkBlocked && w.On == proto.WaitUser && w.By == workByModel && w.Link == nil
 }
 
 func clearUnsupportedUserWait(w *proto.WorkState, lang i18n.Lang) {

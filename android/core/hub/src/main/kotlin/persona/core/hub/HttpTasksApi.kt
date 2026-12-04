@@ -47,6 +47,7 @@ import persona.core.contracts.TodoImagesNotSavedException
 import java.io.IOException
 import persona.core.contracts.generated.TodoDecisionGroupsResponse
 import persona.core.contracts.TodosPageResponse
+import persona.core.contracts.generated.TodoBoardRead
 import persona.core.contracts.api.AssistantManagerChoice
 import persona.core.contracts.api.AssistantViewAnswer
 import persona.core.contracts.api.SessionChanges
@@ -551,6 +552,30 @@ class HttpTasksApi internal constructor(
         if (failure.kind == HubError.PairingExpired) throw failure
         // Older hubs without `/trace` (plain 404) or hubs with `todos_v2` disabled (409) degrade gracefully.
         if (failure.status == 409 || (failure.status == 404 && failure.code != "todo_not_found")) null else throw failure
+    }
+
+    override suspend fun todoBoard(manager: String?): TodoBoardRead? = try {
+        val headers = managerHeaders(manager)
+        val options = TasksRequestOptions(headers = headers, buffered = false)
+        withContext(Dispatchers.IO) {
+            HttpInboxAssistantTransport.jsonDecodeGate.withPermit {
+                currentCoroutineContext().ensureActive()
+                requestWithOptions(
+                    path("todos", query = mapOf("closed_limit" to "50")),
+                    "GET",
+                    null,
+                    options,
+                ).use { response ->
+                    if (!response.isSuccessful) throw HubFailure.from(response)
+                    decodeStream(response, TodoBoardRead.serializer()) { TodoBoardRead() }
+                }
+            }
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: HubFailure) {
+        if (failure.kind == HubError.PairingExpired) throw failure
+        if (failure.status == 404 || failure.status == 409 || failure.status == 501) null else throw failure
     }
 
     override suspend fun patchTodo(id: String, title: String?, notes: String?, done: Boolean?): Todo =

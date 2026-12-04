@@ -167,6 +167,10 @@ func (s *Service) announce(ix proto.Interaction) {
 		s.tellUser(s.tellApps(ix), true)
 		return
 	}
+	// A watch command's approval goes to its internal reviewer before anything else could answer it (park_watch_route.go).
+	if s.routeParkWatchCard(ix) {
+		return
+	}
 	// Standing authorizations answer first, as for any session: hiding a folder changes what is shown, not what the
 	// user already approved.
 	if s.approveStandingInteraction(ix) {
@@ -796,6 +800,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 	// A Just me turn's card, the node's or the manager's own (ask_user, a confirmation): pushed without its content,
 	// never to Lark or a channel (meeting_justme.go).
 	ix.Private = ix.Private || s.justMeNow(ix.MachineID, ix.SessionID)
+	ix = s.resolveInteractionSessionTitle(ctx, ix)
 	if ix.CreatedAt.IsZero() && prepared != nil {
 		ix.CreatedAt = time.Now().UTC()
 	}
@@ -2013,10 +2018,24 @@ func (s *Service) takePending(expected *pending) *pending {
 	return p
 }
 
-func (s *Service) finishPending(expected *pending) {
-	if p := s.takePending(expected); p != nil {
-		s.finished(p)
+func (s *Service) finishLogicalInteractionRoute(id string) {
+	if id == "" {
+		return
 	}
+	if routes, ok := s.store().(logicalInteractionStore); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = routes.FinishConversationInteraction(ctx, id)
+		cancel()
+	}
+}
+
+func (s *Service) finishPending(expected *pending) {
+	p := s.takePending(expected)
+	if p == nil {
+		return
+	}
+	s.finishLogicalInteractionRoute(p.ix.ID)
+	s.finished(p)
 }
 
 // finishInteraction is for lifecycle callers that genuinely have only an ID.
@@ -2048,16 +2067,7 @@ func (s *Service) finishInteraction(id string) {
 // call stays outside fleet.mu; a same-ID replacement admitted meanwhile is not
 // removed or announced as ended by the older card's expiry.
 func (s *Service) finishExpiredPending(expected *pending) {
-	p := s.takePending(expected)
-	if p == nil {
-		return
-	}
-	if routes, ok := s.store().(logicalInteractionStore); ok {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = routes.FinishConversationInteraction(ctx, p.ix.ID)
-		cancel()
-	}
-	s.finished(p)
+	s.finishPending(expected)
 }
 
 // finished tells everyone an interaction, already out of the pending set, is over.
@@ -2533,6 +2543,7 @@ func honest(ix proto.Interaction, r proto.Resolution) proto.Resolution {
 // nowhere else, and the tool gets its name for people when the catalog has one. Manager-owned permission cards have no
 // computer terminal to hand back to, so NoHandBack is always set.
 func (s *Service) ownCard(ctx context.Context, ix proto.Interaction) proto.Interaction {
+	ix = s.resolveInteractionSessionTitle(ctx, ix)
 	if ix.Kind != proto.IxPermission {
 		return ix
 	}
@@ -2879,6 +2890,9 @@ func (s *Service) restoreStoredInteractions(ctx context.Context, st staleInterac
 	}
 	for _, ix := range cancelled {
 		s.finishExpiredDurableIfPresent(ctx, ix)
+		if !s.logicalInteractionStillPending(ix.ID, nil) {
+			s.finishLogicalInteractionRoute(ix.ID)
+		}
 		s.tellResolved(assistantwire.FleetResolved{ID: assistantwire.FleetResolvedID(ix.ID), CreatedAt: ix.CreatedAt})
 	}
 	if recStore, ok := s.store().(interactionRecorder); ok && len(cancelled) > 0 {

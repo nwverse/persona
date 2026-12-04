@@ -33,6 +33,27 @@ var inboxReadOnlyPhoneTools = map[string]bool{
 	"phone_notifications_list": true, "phone_write_queue_list": true,
 }
 
+// inboxHasAgentSession reports whether session is an Inbox handling agent session.
+// An unreadable Inbox store returns an error so callers fail closed.
+func (s *Service) inboxHasAgentSession(ctx context.Context, session string) (bool, error) {
+	session = strings.TrimSpace(session)
+	if session == "" {
+		return false, nil
+	}
+	if err := s.inboxReady(ctx); err != nil {
+		return false, err
+	}
+	b := &s.inbox
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, it := range b.items {
+		if it != nil && it.Agent != nil && it.Agent.SessionID == session {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // isInboxModelCall uses the node's attested origin first, covering the window before assistant.send returns and the
 // manager records it. The manager's own origin book covers older nodes and direct Tool calls. A recorded Inbox origin
 // wins over a missing or different hint, so a downgrade cannot turn an existing handling chat into an ordinary one.
@@ -78,9 +99,11 @@ func (s *Service) managerOriginDecision(ctx context.Context, machine, session, s
 	}
 	origin, originMachine := o.Origin, o.MachineID
 	b.mu.Unlock()
-	if origin == OriginInbox {
+	if origin == OriginInbox || origin == OriginAside {
+		// A side chat is re-attested on every send like a handling chat, so a node reload keeps its read-only tools
+		// (aside_policy.go) instead of resuming it as an ordinary conversation.
 		if originMachine == "" || s.sameMachine(machine, originMachine) {
-			return OriginInbox, true
+			return origin, true
 		}
 		return "", false
 	}

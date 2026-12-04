@@ -1,4 +1,12 @@
-import { interactionResolution } from './InteractionDecision';
+import {
+  interactionRawData,
+  interactionResolution,
+  SECRET_HANDOFF_REFUSED_CODE,
+  SECRET_HANDOFF_TOOL,
+  SECRET_RUN_ENV_REFUSED_CODE,
+  SECRET_RUN_TOOL,
+  secretResolveFeaturesHeader
+} from './InteractionDecision';
 import { util } from '@kit.ArkTS';
 import { HubTransport, EndpointConfig, HttpFailure } from '../platform/HubTransport';
 import { ResourceRow, Wire, ChatMessage, Decision, DecisionField, SessionLauncher, SessionModelCatalog } from './Wire';
@@ -30,7 +38,7 @@ export class HubRepository {
   }
   async call(path: string, method: string = 'GET', body: Record<string, Object> = {}, op: string = '', admit?: () => boolean, completedAsAck: boolean = false,
     acknowledged?: (result: Record<string, Object>) => boolean, emptyRequest: boolean = false,
-    messageRequestBytes?: number): Promise<Record<string, Object>> {
+    messageRequestBytes?: number, extraHeaders?: Record<string, string>): Promise<Record<string, Object>> {
     const payload=method==='GET' || emptyRequest && !Object.keys(body).length ? '' : JSON.stringify(body);
     const catalogRead = method === 'GET' && /^\/api\/v1\/machines\/[^/]+\/launchers\/[^/]+\/models(?:\?|$)/.test(path);
     // An earlier transcript page can make the Hub read a long file from the computer; it is prefetched, so waiting is unseen.
@@ -38,7 +46,7 @@ export class HubRepository {
     const timeout = catalogRead ? 75000 : historyRead ? 30000 : method === 'POST' && (path === '/api/v1/sessions' || path.endsWith('/takeover')) ? 110000 : undefined;
     if (method === 'GET' || !this.mutations) {
       if (admit && !admit()) throw new HttpFailure(0, 'request_updated', false);
-      const result = Wire.parse(await this.transport.request(path, method, payload, op, messageRequestBytes, timeout));
+      const result = Wire.parse(await this.transport.request(path, method, payload, op, messageRequestBytes, timeout, extraHeaders));
       if (acknowledged && !acknowledged(result)) throw new HttpFailure(0, 'result_unknown', true);
       return result;
     }
@@ -46,7 +54,7 @@ export class HubRepository {
     let pendingReceipt = false;
     try {
       if (admit && !admit()) { await this.mutations.finish(record, 'failed'); throw new HttpFailure(0, 'request_updated', false); }
-      const result = Wire.parse(await this.transport.request(path, method, payload, record.id, messageRequestBytes, timeout));
+      const result = Wire.parse(await this.transport.request(path, method, payload, record.id, messageRequestBytes, timeout, extraHeaders));
       const state = Wire.text(result, 'state');
       if (state === 'pending' || state === 'unknown' || Wire.text(result, 'delivered') === 'unknown') {
         pendingReceipt = state === 'pending'; await this.mutations.finish(record, pendingReceipt ? 'pending' : 'unknown'); throw new HttpFailure(202, 'result_unknown', true, pendingReceipt);
@@ -60,6 +68,15 @@ export class HubRepository {
       if (error instanceof HttpFailure) throw error;
       throw new HttpFailure(0, 'result_unknown', true);
     } finally { this.changed(); }
+  }
+  async requestDirect(
+    path: string,
+    method: string = 'POST',
+    body: Record<string, Object> = {},
+    timeout?: number
+  ): Promise<Record<string, Object>> {
+    const payload = method === 'GET' ? '' : JSON.stringify(body);
+    return Wire.parse(await this.transport.request(path, method, payload, '', undefined, timeout));
   }
   async upload(path: string, bytes: ArrayBuffer, admit?: () => boolean, requestLimit?: number): Promise<Record<string, Object>> {
     if (!this.mutations) throw new Error('storage_unavailable');
@@ -218,9 +235,39 @@ export class HubRepository {
   async decisions(): Promise<Record<string, Object>[]> {
     const result = await this.call('/api/v1/interactions'); return Wire.rows(result, 'interactions');
   }
-  async resolve(request: Decision, option: string, values: Record<string, Object>, op: string, admit?: () => boolean): Promise<Record<string, Object>> {
+  async resolve(request: Decision, option: string, values: Record<string, Object>, op: string, admit?: () => boolean,
+    fromCard: boolean = false): Promise<Record<string, Object>> {
+    const raw = interactionRawData(request);
+    const tool = Wire.text(raw, 'tool_name');
+    const toolInput = Wire.object(raw, 'tool_input');
     const body = interactionResolution(request, option, values);
-    return this.call('/api/v1/interactions/' + segment(request.id) + '/resolve', 'POST', body, op, admit);
+    const allow = body['allow'] === true;
+    if (allow && !fromCard && tool === SECRET_HANDOFF_TOOL) {
+      throw new HttpFailure(403, SECRET_HANDOFF_REFUSED_CODE);
+    }
+    if (allow && !fromCard && tool === SECRET_RUN_TOOL) {
+      throw new HttpFailure(403, Wire.text(toolInput, 'delivery') === 'env' ? SECRET_RUN_ENV_REFUSED_CODE : 'secret_run_card_only');
+    }
+    const feature = secretResolveFeaturesHeader(request.kind, tool, toolInput, allow, fromCard);
+    let extraHeaders: Record<string, string> | undefined = undefined;
+    if (feature) {
+      extraHeaders = { 'X-Persona-Features': feature };
+    }
+    return this.call('/api/v1/interactions/' + segment(request.id) + '/resolve', 'POST', body, op, admit,
+      false, undefined, false, undefined, extraHeaders);
+  }
+  async reanswer(id: string, answers: Record<string, string>, manager: string = '', admit?: () => boolean): Promise<Record<string, Object>> {
+    const cleanManager = manager.trim();
+    const path = '/api/v1/interactions/' + segment(id) + '/reanswer' + (cleanManager ? '?manager=' + segment(cleanManager) : '');
+    let extraHeaders: Record<string, string> | undefined = undefined;
+    if (cleanManager) {
+      extraHeaders = { 'X-Persona-Manager': cleanManager };
+    }
+    return this.call(path, 'POST', Wire.payload(['answers'], [answers]), '', admit, false, undefined, false, undefined, extraHeaders);
+  }
+  async replyOwnerApproval(machine: string, session: string, body: Record<string, Object>, op: string,
+    admit?: () => boolean): Promise<Record<string, Object>> {
+    return this.call('/api/v1/sessions/' + segment(machine) + '/' + segment(session) + '/messages', 'POST', body, op, admit, true);
   }
   async saveKnowledge(row: ResourceRow, tags: string[], importance: string): Promise<void> {
     if (row.kind !== 'knowledge' || !row.id || !['projects','chats','people','docs','meetings','events','recordings'].includes(row.path)) throw new Error('unsupported');
@@ -250,13 +297,15 @@ export class HubRepository {
     const path = '/api/v1/machines/' + segment(machine) + '/launchers/' + segment(launcher) + '/models';
     return new SessionModelCatalog(await this.call(path + (refresh ? '?refresh=1' : '')));
   }
-  async createAgent(prompt: string, machine: ResourceRow, cwd: string, launcher: string, op: string, todoId: string = '', admit?: () => boolean, workspaceId: string = '', host: string = '', model: string = '', effort: string = '', tabName: string = '', agent: string = ''): Promise<ResourceRow> {
+  async createAgent(prompt: string, machine: ResourceRow, cwd: string, launcher: string, op: string, todoId: string = '', admit?: () => boolean, workspaceId: string = '', host: string = '', model: string = '', effort: string = '', tabName: string = '', agent: string = '', permissionMode: string = ''): Promise<ResourceRow> {
     if (!machine.id || machine.manager && machine.manager !== this.owner || Wire.text(machine.data(), 'trust') === 'pending' ||
       !Wire.bool(machine.data(), 'online', true) || Wire.bool(machine.data(), 'pending_confirm') || Wire.bool(machine.data(), 'pending')) throw new Error('permission_denied');
     const body = Wire.payload(['machine_id', 'cwd', 'launcher', 'prompt'], [machine.id, cwd, launcher, prompt]);
     if (launcher && agent) body['agent_type'] = agent;
     if (model) body['model'] = model;
     if (effort) body['effort'] = effort;
+    const perm = permissionMode.trim();
+    if (perm) body['permission_mode'] = perm;
     const name = tabName.trim();
     if (name) body['tab_name'] = name;
     if (workspaceId && host) { body['workspace_id'] = workspaceId; body['host'] = host; }

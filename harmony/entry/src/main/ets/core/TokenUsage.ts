@@ -803,3 +803,73 @@ export function formatLauncherDisplayName(
   if (named && named.trim()) return named.trim();
   return clean;
 }
+
+function formatDayInZone(nowMs: number, zone: string): string {
+  const d = new Date(nowMs);
+  if (zone) {
+    try {
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: zone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+      }).formatToParts(d);
+      let y = '';
+      let m = '';
+      let day = '';
+      for (const part of parts) {
+        if (part.type === 'year') y = part.value;
+        else if (part.type === 'month') m = part.value;
+        else if (part.type === 'day') day = part.value;
+      }
+      if (y && m && day) return y + '-' + m + '-' + day;
+    } catch (_) {
+      // Fall back to local calendar date below when the zone name is unsupported.
+    }
+  }
+  const yyyy = String(d.getFullYear()).padStart(4, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return yyyy + '-' + mm + '-' + dd;
+}
+
+/**
+ * Aggregate today's token total from `/api/v1/usage/days?days=2`.
+ * Matches the current calendar day in `usage.zone` (or local date when absent).
+ */
+export function todayTokensFromUsageDays(raw: Object | null | undefined, nowMs: number = Date.now()): number {
+  const parsed = parseUsageDaysResponse(raw);
+  if (!parsed.days.length) return 0;
+  const todayKey = formatDayInZone(nowMs, parsed.zone);
+  for (let i = parsed.days.length - 1; i >= 0; i--) {
+    const day = parsed.days[i];
+    if (day.date === todayKey) return day.tokens.total;
+  }
+  return 0;
+}
+
+function metricsTodayTotal(usageObj: Record<string, Object> | null): number {
+  if (!usageObj) return 0;
+  const rawToday = usageObj['today'];
+  if (typeof rawToday === 'number' && Number.isFinite(rawToday) && rawToday >= 0) {
+    return Math.trunc(rawToday);
+  }
+  const today = asObject(rawToday);
+  return today ? parseUsageTokens(today).total : 0;
+}
+
+/**
+ * Aggregate today's token total across all machines from `/api/v1/metrics` (`machines[].usage.today`).
+ */
+export function todayTokensFromMetrics(raw: Object | null | undefined): number {
+  const root = asObject(raw);
+  if (!root) return 0;
+  const machines = Array.isArray(root['machines']) ? (root['machines'] as Object[]) : [];
+  let sum = 0;
+  for (const item of machines) {
+    const rec = asObject(item);
+    sum += metricsTodayTotal(asObject(rec?.['usage']));
+  }
+  if (sum > 0) return sum;
+  return metricsTodayTotal(asObject(root['usage']));
+}

@@ -1,8 +1,8 @@
 # A reply's language
 
-Whether the apps offer **Translate** under a reply (#21695). The hub reads the language a reply is written in off its
-words (`server/internal/textlang` `Of`) and sends it as the item's `text_lang` on the way to the apps
-(`server/internal/hub/text_lang.go`); the apps only compare it with their interface language (the web's
+Whether the apps offer **Translate** under a reply (#21695). The node reads the language a reply is written in off its
+words (`server/internal/textlang` `Of`) and sets it as the item's `text_lang` on every path to the hub, which forwards
+it to the apps (`server/internal/node/text_lang.go`); the apps only compare it with their interface language (the web's
 `web/src/lib/reply-translation.ts` `offersTranslation`, the iPhone's `ReplyLanguage.offersTranslation`). All of them read
 these cases. All data is made up.
 
@@ -29,7 +29,7 @@ reply gets the Translate button.
 
 ## Checks
 
-- Hub: `server/internal/textlang/textlang_test.go` (`Of`), `server/internal/hub/text_lang_test.go` (the items going to
-  the apps, clipped ones too).
+- Server: `server/internal/textlang/textlang_test.go` (`Of`), `server/internal/node/text_lang_test.go` (the items going
+  to the hub, clipped ones too).
 - Web: `web/src/lib/reply-language.test.ts`.
 - iPhone: `apple/PersonaTests/ReplyLanguageTests.swift`.

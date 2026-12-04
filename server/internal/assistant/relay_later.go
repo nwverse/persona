@@ -394,6 +394,12 @@ func (s *Service) withOwnerRelayLater(ctx context.Context, machine, sid, clientM
 	if err != nil || later == "" {
 		return done, err
 	}
+	later, err = s.budgetQuietRelays(ctx, machine, sid, relayLaterOwnerOnce(clientMsgID), later)
+	if err != nil {
+		// Keep the relays queued. A storage outage must not hold the owner's input.
+		done(false)
+		return func(bool) {}, nil
+	}
 	if text, _ := p["text"].(string); text != "" {
 		p["text"] = later + "\n" + text
 	} else {
@@ -524,7 +530,7 @@ func (s *Service) relayLaterOwnerOutcome(ctx context.Context, sid, clientMsgID s
 // withRelayLater puts what is kept for the receiver of an assistant.send in front of its text (params p), answering
 // what to call with whether the send was taken. A meeting's batch and a command (a text starting with "/") carry
 // nothing: neither is a turn that reads messages.
-func (s *Service) withRelayLater(ctx context.Context, p map[string]any) (func(taken bool), error) {
+func (s *Service) withRelayLater(ctx context.Context, machine string, p map[string]any) (func(taken bool), error) {
 	id, _ := p["session_id"].(string)
 	text, ok := p["text"].(string)
 	if id == "" || !ok || meetingSource(p) || strings.HasPrefix(strings.TrimSpace(text), "/") {
@@ -535,8 +541,28 @@ func (s *Service) withRelayLater(ctx context.Context, p map[string]any) (func(ta
 	if err != nil || later == "" {
 		return done, err
 	}
+	later, err = s.budgetQuietRelays(ctx, machine, id, once, later)
+	if err != nil {
+		return done, err
+	}
 	p["text"] = later + "\n" + text
 	return done, nil
+}
+
+func (s *Service) budgetQuietRelays(ctx context.Context, machine, session, once, text string) (string, error) {
+	if len(text) <= eventFYIBytes {
+		return text, nil
+	}
+	head, rest, _ := strings.Cut(text, "\n")
+	instruction, excerpt, _ := strings.Cut(rest, "\n")
+	body, err := s.budgetSystemEvent(ctx, machine, session, systemEvent{
+		budget: eventFYIBytes, key: once, title: "Quiet conversation relays", source: "conversations",
+		status: "fyi", payload: text, excerpt: excerpt,
+	})
+	if err != nil {
+		return "", err
+	}
+	return head + "\n" + instruction + "\n" + body + "\n</persona-context>", nil
 }
 
 // pruneRelayLaterLocked lets go of expired carry reservations (ownerLaterKeep for owner: client_msg_id entries,
