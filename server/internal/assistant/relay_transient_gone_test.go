@@ -40,11 +40,8 @@ func quiesceRelaysBeforeRestore(t *testing.T, s *Service) {
 
 func TestDrainRelaysDefersTransientGoneForLogicalPlaceholderAndDeliversWhenListed(t *testing.T) {
 	ctx := context.Background()
-	gap := relayRetryGap
-	relayRetryGap = 25 * time.Millisecond
-	t.Cleanup(func() { relayRetryGap = gap })
-
 	s, f := newQuietService(t)
+	setRelayRetryGap(s, 25*time.Millisecond)
 	quiesceRelaysBeforeRestore(t, s)
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
 	f.mu.Lock()
@@ -93,11 +90,8 @@ func TestDrainRelaysDefersTransientGoneForLogicalPlaceholderAndDeliversWhenListe
 }
 
 func TestDrainRelaysPlaceholderRuntimeAwayDeliversImmediatelyWhenPhysicalRowArrives(t *testing.T) {
-	gap := relayRetryGap
-	relayRetryGap = 10 * time.Second
-	t.Cleanup(func() { relayRetryGap = gap })
-
 	s, f := newQuietService(t)
+	setRelayRetryGap(s, 10*time.Second)
 	quiesceRelaysBeforeRestore(t, s)
 	f.mu.Lock()
 	f.known["conv1"] = true
@@ -145,11 +139,8 @@ func TestDrainRelaysNotifiesSenderWhenGoneBecomesTerminal(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			gap := relayRetryGap
-			relayRetryGap = 10 * time.Second
-			t.Cleanup(func() { relayRetryGap = gap })
-
 			s, f := newQuietService(t)
+			setRelayRetryGap(s, 10*time.Second)
 			quiesceRelaysBeforeRestore(t, s)
 			setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
 			f.mu.Lock()
@@ -189,7 +180,7 @@ func TestDrainRelaysNotifiesSenderWhenGoneBecomesTerminal(t *testing.T) {
 						timer.Stop()
 						delete(s.relays.holds, "lead1")
 					}
-					s.relays.failedAt["lead1"] = time.Now().Add(-2 * relayRetryGap)
+					s.relays.failedAt["lead1"] = time.Now().Add(-2 * s.relays.retryGap())
 					s.relays.mu.Unlock()
 				}
 				drainSettled(t, s, target)

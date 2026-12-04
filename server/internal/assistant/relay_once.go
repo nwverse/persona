@@ -98,6 +98,10 @@ func relayInDoubt(err error) bool {
 // clock against the manager's.
 const relayClockSlack = 30 * time.Second
 
+func (msg relayMsg) isExtensionBatch() bool {
+	return msg.Tool == extensionEventTool && msg.Parts != ""
+}
+
 // relayWords is a line's or a relay's own words: its context blocks left out.
 func relayWords(s string) string {
 	return strings.TrimSpace(compat.StripContextBlocks(s, "", true))
@@ -124,7 +128,7 @@ func (s *Service) relayArrived(machine, to string, msg relayMsg) (bool, error) {
 	}
 	fromConversation := msg.Tool == "conversation_send" || msg.Tool == "conversation_new"
 	var onceID string
-	if want == "" {
+	if want == "" || msg.isExtensionBatch() {
 		onceID = relayMsgID(to, msg)
 	}
 	for _, it := range res.Items {
@@ -132,6 +136,13 @@ func (s *Service) relayArrived(machine, to string, msg relayMsg) (bool, error) {
 			continue
 		}
 		if !it.TS.IsZero() && it.TS.Before(msg.TriedAt.Add(-relayClockSlack)) {
+			continue
+		}
+		if msg.isExtensionBatch() {
+			// Recurring events can render the same frames in different deliveries.
+			if it.From == "" && (it.ClientMsgID == "" || it.ClientMsgID == proto.SegmentOnceIDPrefix+onceID) && prompts.RelayMessageID(it.Text) == onceID {
+				return true, nil
+			}
 			continue
 		}
 		// New supervision sends carry a delivery ID. A different attempt
@@ -427,8 +438,9 @@ func (s *Service) tryQueuedRelay(ctx context.Context, machine, to string, head *
 func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, head *relayMsg, msg relayMsg) (relayMsg, time.Duration, error) {
 	queued := *head
 	if err := s.noteTodoRelay(ctx, msg, false); err != nil {
-		return queued, relayRetryGap, err
+		return queued, s.relays.retryGap(), err
 	}
+	msg.Attempted = true
 	previous := msg
 	if msg.TriedAt.IsZero() {
 		msg.TriedAt = time.Now().UTC()
@@ -446,7 +458,7 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 	if !b.loaded || len(q) == 0 || q[0] != queued {
 		// A reload can invalidate the selection before the attempt is saved. Let the next drain pick again.
 		b.mu.Unlock()
-		return queued, relayRetryGap, nil
+		return queued, s.relays.retryGap(), nil
 	}
 	q[0] = msg
 	err := s.saveRelayLocked()
@@ -455,7 +467,7 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 	}
 	b.mu.Unlock()
 	if err != nil {
-		return queued, relayRetryGap, err
+		return queued, s.relays.retryGap(), err
 	}
 	*head = msg
 	if msg.Tool != superviseTool {

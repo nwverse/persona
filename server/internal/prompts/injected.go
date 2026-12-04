@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -107,6 +108,11 @@ func ContinuesOwnWork(in *proto.Injected) bool {
 // ParseInjected says what text is when it is one of the messages Persona writes for the model; nil for anything
 // else (what the user wrote stays theirs: only the templates' exact shapes are taken).
 func ParseInjected(text string) *proto.Injected {
+	return ParseInjectedForLanguage(text, i18n.ZhHans)
+}
+
+// ParseInjectedForLanguage uses lang for the approval batch display, whose detail includes localized member statuses.
+func ParseInjectedForLanguage(text string, lang i18n.Lang) *proto.Injected {
 	if UserAuthoredContext(text) {
 		return nil
 	}
@@ -125,11 +131,19 @@ func ParseInjected(text string) *proto.Injected {
 			return in
 		}
 		return nil
+	case head == extEventBatchHead:
+		if hasSrcMeta && (srcMeta == nil || srcMeta.Kind != proto.SourceExtension) {
+			return nil
+		}
+		if in, ok := parseExtensionEventBatch(text); ok {
+			return in
+		}
+		return nil
 	case strings.HasPrefix(head, "<persona-inbox"):
 		return parseInboxMarker(head, rest)
 	case strings.HasPrefix(head, "<persona-approval-result"):
-		if meta, ok := parseApprovalResultMarker(head, rest); ok && !hasSrcMeta {
-			return approvalResultInjected(meta.state(), meta.Summary, rest)
+		if !hasSrcMeta {
+			return parseApprovalResults(head, rest, lang)
 		}
 		return nil
 	case !hasSrcMeta && (strings.HasPrefix(head, "Approval ") || strings.HasPrefix(head, "Question ")):

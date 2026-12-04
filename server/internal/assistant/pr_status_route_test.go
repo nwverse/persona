@@ -905,19 +905,34 @@ func requirePREventState(t *testing.T, s *Service, event prRoutedEvent, state to
 type failPutKeyStore struct {
 	*memStore
 	key string
+	mu  sync.Mutex
 	err error
 }
 
+func (f *failPutKeyStore) failWith(err error) {
+	f.mu.Lock()
+	f.err = err
+	f.mu.Unlock()
+}
+
+func (f *failPutKeyStore) writeError() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.err
+}
+
 func (f *failPutKeyStore) PutSetting(ctx context.Context, key string, val any) error {
-	if key == f.key && f.err != nil {
-		return f.err
+	if err := f.writeError(); key == f.key && err != nil {
+		return err
 	}
 	return f.memStore.PutSetting(ctx, key, val)
 }
 
 func (f *failPutKeyStore) PutSettings(ctx context.Context, values map[string]any) error {
-	if _, writing := values[f.key]; writing && f.err != nil {
-		return f.err
+	if _, writing := values[f.key]; writing {
+		if err := f.writeError(); err != nil {
+			return err
+		}
 	}
 	return f.memStore.PutSettings(ctx, values)
 }

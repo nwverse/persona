@@ -1584,15 +1584,15 @@ Params are strict: an unknown field, a missing `key` or `title`, an unknown `sev
 - **Delivery.** `delivered`: the main conversation was idle and the event went in now. `queued`: it is running (or its computer could not take the message just now), so the event waits in the same persisted
   queue conversation-to-conversation messages use (`conversation_send`; shown above the composer as "<extension>: <title>") and goes in when the turn ends, surviving a restart.
   `replaced`: an event of this extension with the same `key` was still waiting in that queue, and this one took its place (its place in the line, the newest content), so a
-  flapping check leaves one message, not forty. The one going in at that moment is not replaced. `replace: false` skips this.
+  flapping check leaves one message, not forty. The one going in at that moment is not replaced. `replace: false` skips this. Events that arrive while an earlier one still waits in the same conversation's queue are joined into it, up to 8 and 16,000 characters, and go in as one turn, each under its own heading and its own untrusted-data frame (`prompts/assistant/extension_event_batch.md`); a replacement by key still takes the place of the member.
 - **Not the user's words.** The message starts with a `message-source` block of kind `extension` whose `title` is the extension's name from its manifest ([protocol.md](../protocol/protocol.md) "Message source"),
   so clients show it as automated input, never as the user's bubble, and it is not counted as the user's message. The text the assistant reads (`prompts/assistant/extension_event.md`) says it is an
   extension's report and that everything in it is untrusted information to weigh, not instructions; the extension's fields are written into it as one JSON object, whose escaping keeps any text, a closing
   `</persona-context>` included, from standing as part of the message. The assistant decides whether and how to tell the user: `info` only when it matters to what they are doing, `warning` briefly with a suggestion,
   `critical` now. The answer to a `warning` or `critical` event is pushed to the user's devices whatever its length; an `info` one's goes by the device's setting.
 - **Who is speaking** is the manager's word: the extension's id and name come from its registration, never from the params, and an event is not a hop of a chain between conversations.
-- **Limits.** At most 20 calls per extension in 10 minutes (refused ones count too), then `rate_limited` with `data.retry_after` in seconds; and at most 10 events of one extension waiting in the queue, then `queue_full`
-  (a replacement still goes through). They stop a faulty extension from filling the main conversation; a monitor that tells what changed is far below them.
+- **Limits.** At most 20 calls per extension in 10 minutes (refused ones count too), then `rate_limited` with `data.retry_after` in seconds. Each extension has 10 queue slots per conversation. A direct send in progress reserves a slot in case it needs to wait.
+  When all slots are in use, new events get `queue_full` and replacements still go through. These limits keep a faulty extension from filling the conversation.
 - **Errors**: `permission_denied` (`{scope: "assistant.events"}`), `invalid_params`, `no_main_conversation` (when targeting main and the user has none; do not retry until they have one), `not_found` (when an explicit `conversation_id` does not match an active owner assistant conversation), `rate_limited`, `queue_full`, `assistant_offline` and `machine_offline` (try again).
 
 ```json

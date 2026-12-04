@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -151,29 +150,37 @@ func TestExtensionEventWaitsBehindARunningTurnAndFoldsSameKey(t *testing.T) {
 	if f.sent() != 0 {
 		t.Fatalf("sent into a running turn: %d", f.sent())
 	}
-	// The same extension and key: the newest takes the place of the waiting one, in its place in the line.
+	// The two waiting events are one queued message (relay_batch.go). The same extension and key: the newest takes the
+	// place of the waiting one, in its place in the line.
 	deliver("example-monitor", `{"key":"disk","severity":"critical","title":"Disk 99%","state":"firing"}`, assistantwire.EventReplaced)
 	q := queueOf(s, "conv1")
-	if len(q) != 2 || q[0].Key != "disk" || q[0].Title != "Disk 99%" || q[0].State != "critical" || q[1].Key != "cpu" || !strings.Contains(q[0].Text, "Disk 99%") || strings.Contains(q[0].Text, "Disk 92%") {
+	if len(q) != 1 || q[0].State != "critical" || !strings.Contains(q[0].Text, "Disk 99%") || strings.Contains(q[0].Text, "Disk 92%") ||
+		!strings.Contains(q[0].Text, "CPU busy") || strings.Index(q[0].Text, "Disk 99%") > strings.Index(q[0].Text, "CPU busy") {
 		t.Fatalf("queue %+v", q)
 	}
-	// Another extension's event with that key is its own; so is one that says replace is false.
+	if p := q[0].parts("conv1"); len(p) != 2 || p[0].Key != "disk" || p[0].Title != "Disk 99%" || p[1].Key != "cpu" {
+		t.Fatalf("members %+v", p)
+	}
+	// Another extension's event with that key is its own member; so is one that says replace is false.
 	deliver("example-other", `{"key":"disk","title":"Other's disk"}`, assistantwire.EventQueued)
 	deliver("example-monitor", `{"key":"disk","title":"Disk 99% again","replace":false}`, assistantwire.EventQueued)
-	if q = queueOf(s, "conv1"); len(q) != 4 {
+	if q = queueOf(s, "conv1"); len(q) != 1 || len(q[0].parts("conv1")) != 4 {
 		t.Fatalf("queue %+v", q)
 	}
-	// Shown above the composer as who and what.
+	// Shown above the composer as who and what: one message, every member's title.
 	shown, ok := s.queuedRelays()
-	if !ok || !reflect.DeepEqual(shown["conv1"], []string{"Example Monitor: Disk 99%", "Example Monitor: CPU busy", "Example Monitor: Other's disk", "Example Monitor: Disk 99% again"}) {
+	if !ok || len(shown["conv1"]) != 1 || !strings.Contains(shown["conv1"][0], "Disk 99% / CPU busy / Other's disk / Disk 99% again") {
 		t.Fatalf("shown %v", shown)
 	}
 
 	// The turn ends: the first goes in, with its source. The queue survives a restart as it is.
 	st := s.store()
 	restarted := New(Options{Hub: f, Store: func() Store { return st }})
-	if q := queueOf(restarted, "conv1"); len(q) != 4 || q[0].Tool != extensionEventTool || q[0].From != "example-monitor" || q[0].Key != "disk" {
+	if q = queueOf(restarted, "conv1"); len(q) != 1 || q[0].Tool != extensionEventTool || q[0].From != "example-monitor" {
 		t.Fatalf("restored queue %+v", q)
+	}
+	if p := q[0].parts("conv1"); len(p) != 4 || p[0].Key != "disk" || p[1].Key != "cpu" || p[2].Key != "disk" || p[3].Key != "disk" {
+		t.Fatalf("restored members %+v", p)
 	}
 	mainStatus(f, proto.StatusIdle)
 	s.drainRelays("server", []proto.Session{{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}})
@@ -289,9 +296,7 @@ func TestExtensionEventQueueIsBounded(t *testing.T) {
 // An idle conversation whose node cannot take the message now: the event waits, and goes in when it can.
 func TestExtensionEventQueuesWhenDeliveryFails(t *testing.T) {
 	s, f := eventService(t)
-	gap := relayRetryGap
-	relayRetryGap = time.Hour
-	t.Cleanup(func() { relayRetryGap = gap })
+	setRelayRetryGap(s, time.Hour)
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 
 	f.mu.Lock()
@@ -330,7 +335,7 @@ func TestExtensionEventQueuesWhenDeliveryFails(t *testing.T) {
 		t.Fatalf("SessionsChanged bypassed relayRetryGap backoff: draining=%v sent=%d queue=%d", drainingNow(s, "conv1"), f.sent(), len(queueOf(s, "conv1")))
 	}
 
-	relayRetryGap = 0
+	setRelayRetryGap(s, 0)
 	s.SessionsChanged(context.Background(), idle)
 	waitFor(t, "the queued event to go in", func() bool { return f.sent() == 1 })
 	waitFor(t, "the queue to empty", func() bool { return len(queueOf(s, "conv1")) == 0 })
@@ -364,9 +369,7 @@ func (g *gatedHub) Snapshot(ctx context.Context, snap Snapshot) (SnapshotResult,
 func TestExtensionEventSecondEventDoesNotBypassBackoffForStuckHead(t *testing.T) {
 	t.Run("transient_error", func(t *testing.T) {
 		s, f := eventService(t)
-		gap := relayRetryGap
-		relayRetryGap = time.Hour
-		t.Cleanup(func() { relayRetryGap = gap })
+		setRelayRetryGap(s, time.Hour)
 		t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 
 		var attempts []string
@@ -408,9 +411,7 @@ func TestExtensionEventSecondEventDoesNotBypassBackoffForStuckHead(t *testing.T)
 
 	t.Run("role_change_busy", func(t *testing.T) {
 		s, f := eventService(t)
-		gap := relayRetryGap
-		relayRetryGap = time.Hour
-		t.Cleanup(func() { relayRetryGap = gap })
+		setRelayRetryGap(s, time.Hour)
 		t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 
 		var attempts int
@@ -499,9 +500,7 @@ func TestExtensionEventDirectFailureDoesNotStallConcurrentHead(t *testing.T) {
 		},
 	}
 
-	gap := relayRetryGap
-	relayRetryGap = time.Hour
-	t.Cleanup(func() { relayRetryGap = gap })
+	setRelayRetryGap(s, time.Hour)
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 
 	type eventOutcome struct {
@@ -558,9 +557,7 @@ func TestExtensionEventSessionsChangedDuringPublishLeavesNoStaleFailedAt(t *test
 		},
 	}
 
-	gap := relayRetryGap
-	relayRetryGap = time.Hour
-	t.Cleanup(func() { relayRetryGap = gap })
+	setRelayRetryGap(s, time.Hour)
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 
 	f.mu.Lock()
@@ -592,7 +589,7 @@ func TestExtensionEventSessionsChangedDuringPublishLeavesNoStaleFailedAt(t *test
 	f.mu.Lock()
 	f.failAssistant = nil
 	f.mu.Unlock()
-	relayRetryGap = 0
+	setRelayRetryGap(s, 0)
 	s.SessionsChanged(context.Background(), DeviceSessions{
 		MachineID: "server",
 		Sessions:  []proto.Session{{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}},
@@ -644,9 +641,7 @@ func TestExtensionEventGoneDoesNotQueueOrArmTimer(t *testing.T) {
 // error clears, even without an unrelated SessionsChanged event.
 func TestExtensionEventDirectFailureRetriesOnTimer(t *testing.T) {
 	s, f := eventService(t)
-	gap := relayRetryGap
-	relayRetryGap = 20 * time.Millisecond
-	t.Cleanup(func() { relayRetryGap = gap })
+	setRelayRetryGap(s, 20*time.Millisecond)
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 
 	var attempts int
@@ -680,9 +675,7 @@ func TestExtensionEventDirectFailureRetriesOnTimer(t *testing.T) {
 // If an in-memory retry timer is lost, drainHeldRelays still picks up a queued extension event with failedAt recorded.
 func TestExtensionEventDrainHeldRelaysRecoversFailedEvent(t *testing.T) {
 	s, f := eventService(t)
-	gap := relayRetryGap
-	relayRetryGap = time.Hour
-	t.Cleanup(func() { relayRetryGap = gap })
+	setRelayRetryGap(s, time.Hour)
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 
 	f.mu.Lock()
@@ -697,7 +690,7 @@ func TestExtensionEventDrainHeldRelaysRecoversFailedEvent(t *testing.T) {
 	f.mu.Lock()
 	f.failAssistant = nil
 	f.mu.Unlock()
-	relayRetryGap = 0
+	setRelayRetryGap(s, 0)
 	s.drainHeldRelays(context.Background(), time.Now())
 	waitFor(t, "drainHeldRelays to deliver failed extension event", func() bool {
 		return f.sent() == 1 && len(queueOf(s, "conv1")) == 0 && !drainingNow(s, "conv1")
@@ -708,9 +701,7 @@ func TestExtensionEventDrainHeldRelaysRecoversFailedEvent(t *testing.T) {
 // snapshot rather than the pre-tryDirectRelay snapshot.
 func TestExtensionEventRoleChangeRefreshesSessionSnapshot(t *testing.T) {
 	s, f := eventService(t)
-	gap := relayRetryGap
-	relayRetryGap = time.Hour
-	t.Cleanup(func() { relayRetryGap = gap })
+	setRelayRetryGap(s, time.Hour)
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 
 	s.hub = &gatedHub{

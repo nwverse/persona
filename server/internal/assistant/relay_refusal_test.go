@@ -185,9 +185,8 @@ func TestQueuedNotNowRefusalWaitsForTheGap(t *testing.T) {
 	for _, code := range append(slices.Clone(relayBusyCodes), relaySetupCodes...) {
 		t.Run(code, func(t *testing.T) {
 			s, f := newQuietService(t)
-			gap := relayRetryGap
-			relayRetryGap = 100 * time.Millisecond
-			t.Cleanup(func() { relayRetryGap = gap })
+			setRelayRetryGap(s, 100*time.Millisecond)
+			t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 			idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 			s.queueRelay("conv1", relayMsg{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "status?", At: time.Now().UTC()})
 			var at []time.Time
@@ -210,7 +209,7 @@ func TestQueuedNotNowRefusalWaitsForTheGap(t *testing.T) {
 			}
 			s.drainRelays("server", []proto.Session{idle}) // at once: it waits for the gap, then its timer drains it
 			waitFor(t, "the try after the gap", func() bool { return len(tries()) == 2 && !drainingNow(s, "conv1") })
-			if got := tries(); got[1].Sub(got[0]) < relayRetryGap {
+			if got := tries(); got[1].Sub(got[0]) < s.relays.retryGap() {
 				t.Fatalf("tried again after %v, sooner than the gap", got[1].Sub(got[0]))
 			}
 			if s.queuedFor("conv1") != 1 || len(f.pushList()) != 0 || f.sentTo("conv2") != 0 {
@@ -229,9 +228,7 @@ func TestQueuedNotNowRefusalWaitsForTheGap(t *testing.T) {
 // queued messages take turns being b.stuck and every drain finds a different one to send before relayRetryGap (#13918).
 func TestQueuedRoleChangeRefusalDoesNotRotateAroundRetryGap(t *testing.T) {
 	s, f := newQuietService(t)
-	gap := relayRetryGap
-	relayRetryGap = time.Hour
-	t.Cleanup(func() { relayRetryGap = gap })
+	setRelayRetryGap(s, time.Hour)
 	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 	at := time.Now().UTC()
 	s.queueRelay("conv1", relayMsg{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "first", At: at})
@@ -279,9 +276,7 @@ func TestQueuedRoleChangeRefusalWaitsForWorkCompletion(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := newQuietService(t)
-			gap := relayRetryGap
-			relayRetryGap = time.Hour
-			t.Cleanup(func() { relayRetryGap = gap })
+			setRelayRetryGap(s, time.Hour)
 			at := time.Now().UTC()
 			s.queueRelay("conv1", relayMsg{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "first", At: at})
 			s.queueRelay("conv1", relayMsg{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "second", At: at.Add(time.Second)})
@@ -349,10 +344,8 @@ func TestQueuedRefusalForGoodEndsByKind(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			gap := relayRetryGap
-			relayRetryGap = 0 // a message that stays is tried on every drain
-			t.Cleanup(func() { relayRetryGap = gap })
 			s, f, tries := relayRefusalEnv(t, &rpc.Error{Code: "unheard_of", Message: "this conversation will not take it"})
+			setRelayRetryGap(s, 0)                                                      // a message that stays is tried on every drain
 			setSettings(t, s, func(v *Settings) { on := true; v.ChatReplyRelay = &on }) // a chat_reply is only delivered while the relay is on
 			fromConversation := tc.msg.Tool == "conversation_send" || tc.msg.Tool == "conversation_new"
 			s.queueRelay("side1", tc.msg)
@@ -471,9 +464,7 @@ func TestRefusedForGoodPushSaysWhy(t *testing.T) {
 // A card answer the main conversation refuses as well stays queued there; it is not moved again.
 func TestCardAnswerRefusedByTheMainConversationStays(t *testing.T) {
 	s, f := newQuietService(t)
-	gap := relayRetryGap
-	relayRetryGap = 0
-	t.Cleanup(func() { relayRetryGap = gap })
+	setRelayRetryGap(s, 0)
 	main := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 	refuseSendsTo(f, "conv1", &rpc.Error{Code: "unheard_of", Message: "no"})
 	tries := relayTries(f, "conv1")
@@ -863,9 +854,7 @@ func TestMultiMessageQueueDoesNotPingPongPastRetryGap(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := newQuietService(t)
-			gap := relayRetryGap
-			relayRetryGap = time.Hour
-			t.Cleanup(func() { relayRetryGap = gap })
+			setRelayRetryGap(s, time.Hour)
 			t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 
 			idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
@@ -913,9 +902,7 @@ func TestMultiMessageQueueDoesNotPingPongPastRetryGap(t *testing.T) {
 // Once relayRetryGap elapses for a backed-off multi-message queue, the earliest-failed message becomes eligible again.
 func TestMultiMessageQueueRetriesAfterBackoffExpires(t *testing.T) {
 	s, f := newQuietService(t)
-	gap := relayRetryGap
-	relayRetryGap = 80 * time.Millisecond
-	t.Cleanup(func() { relayRetryGap = gap })
+	setRelayRetryGap(s, 80*time.Millisecond)
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 
 	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
@@ -1022,11 +1009,8 @@ func TestNotFoundClassifiedAsGoneAcrossRelayKinds(t *testing.T) {
 	})
 
 	t.Run("logical placeholder still defers transient not_found until physical row arrives", func(t *testing.T) {
-		gap := relayRetryGap
-		relayRetryGap = 10 * time.Second
-		t.Cleanup(func() { relayRetryGap = gap })
-
 		s, f := newQuietService(t)
+		setRelayRetryGap(s, 10*time.Second)
 		t.Cleanup(func() { stopRelayTimer(s, "lead1") })
 		f.mu.Lock()
 		f.known["conv1"] = true

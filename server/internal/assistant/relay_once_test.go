@@ -53,13 +53,15 @@ func drainFinished(s *Service, id string) bool {
 	return !s.relays.draining[id] && s.relays.drainActive[id] == 0
 }
 
+func setRelayRetryGap(s *Service, gap time.Duration) {
+	s.relays.retryGapOverride.Store(&gap)
+}
+
 // Every try of a queued message goes under one once_id (the node sends an id once), and no client_msg_id; another message
 // has its own id.
 func TestRelayTriesShareOneMessageID(t *testing.T) {
 	s, f := newQuietService(t)
-	gap := relayRetryGap
-	relayRetryGap = 0 // the second try right away; the gap has its own test
-	t.Cleanup(func() { relayRetryGap = gap })
+	setRelayRetryGap(s, 0) // the second try right away; the gap has its own test
 	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 	at := time.Now().UTC()
 	s.queueRelay("conv1", relayMsg{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "first", At: at})

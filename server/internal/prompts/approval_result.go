@@ -13,6 +13,8 @@ import (
 const (
 	approvalResultOpen  = "<persona-approval-result>"
 	approvalResultClose = "</persona-approval-result>"
+	// Older clients localize approval_* states themselves. The batch uses the line supplied by the server.
+	approvalResultsState = "approvals"
 )
 
 const approvalResultID = `[A-Za-z0-9_.:-]+`
@@ -83,6 +85,35 @@ func parseApprovalResultMarker(head, body string) (approvalResultMetadata, bool)
 	return meta, raw == string(canonical) && meta.state() != ""
 }
 
+func parseApprovalResults(head, body string, lang i18n.Lang) *proto.Injected {
+	meta, ok := parseApprovalResultMarker(head, body)
+	if !ok {
+		return nil
+	}
+	// Joined relays put each member's marker after a blank line. Keep incomplete or invalid markers in the body.
+	const separator = "\n\n" + approvalResultOpen
+	chunks := strings.Split(body, separator)
+	current := approvalResultInjected(meta.state(), meta.Summary, chunks[0])
+	var details []string
+	for _, chunk := range chunks[1:] {
+		marker, rest, _ := strings.Cut(approvalResultOpen+chunk, "\n")
+		next, ok := parseApprovalResultMarker(marker, rest)
+		if !ok || strings.TrimSpace(current.Detail) == "" {
+			current.Detail += separator + chunk
+			continue
+		}
+		details = append(details, ApprovalResultLine(lang, current)+"\n"+current.Detail)
+		current = approvalResultInjected(next.state(), next.Summary, rest)
+	}
+	if len(details) == 0 {
+		return current
+	}
+	details = append(details, ApprovalResultLine(lang, current)+"\n"+current.Detail)
+	batch := &proto.Injected{Kind: proto.InjectedSystem, State: approvalResultsState, Detail: strings.Join(details, "\n\n")}
+	batch.Line = ApprovalResultLine(lang, batch)
+	return batch
+}
+
 // ApprovalResultBody lets an in-flight result match its transcript across versions.
 func ApprovalResultBody(text string) string {
 	head, body, _ := strings.Cut(text, "\n")
@@ -123,7 +154,23 @@ func approvalResultInjected(state, summary, body string) *proto.Injected {
 
 // IsApprovalResult identifies system hints for terminal approval relays.
 func IsApprovalResult(in *proto.Injected) bool {
-	return in != nil && in.Kind == proto.InjectedSystem && strings.HasPrefix(in.State, "approval_")
+	return in != nil && in.Kind == proto.InjectedSystem && (in.State == approvalResultsState || strings.HasPrefix(in.State, "approval_"))
+}
+
+// LocalizedApprovalResultBatch re-renders an already classified batch for a viewer. The original item and its
+// injection are shared by clients in different languages, so return a copy only when the display changes.
+func LocalizedApprovalResultBatch(lang i18n.Lang, it proto.Item) *proto.Injected {
+	in := it.Injected
+	if in == nil || in.Kind != proto.InjectedSystem || in.State != approvalResultsState {
+		return nil
+	}
+	localized := ParseInjectedForLanguage(it.Text, lang)
+	if localized == nil || localized.State != approvalResultsState || (localized.Line == in.Line && localized.Detail == in.Detail) {
+		return nil
+	}
+	result := *in
+	result.Line, result.Detail = localized.Line, localized.Detail
+	return &result
 }
 
 // ApprovalResultLine localizes the status and appends any safe display summary.

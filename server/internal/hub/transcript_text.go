@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -34,7 +35,7 @@ func localizedItems(l i18n.Lang, items []proto.Item) []proto.Item {
 	}
 	var out []proto.Item
 	for i := range items {
-		if l == i18n.ZhHans && items[i].ModelRefusal == nil {
+		if l == i18n.ZhHans && items[i].ModelRefusal == nil && items[i].Injected == nil {
 			continue
 		}
 		it, ok := localizedItem(l, items[i])
@@ -82,6 +83,10 @@ func localizedItem(l i18n.Lang, it proto.Item) (proto.Item, bool) {
 		set(&it.Text, loadedTools(l, it.Text))
 	case it.Kind == proto.KindToolResult:
 		set(&it.Text, runtimeResultText(l, it.Text))
+	case it.Injected != nil:
+		if in := prompts.LocalizedApprovalResultBatch(l, it); in != nil {
+			it.Injected, changed = in, true
+		}
 	}
 	return it, changed
 }

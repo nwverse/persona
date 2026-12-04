@@ -3,6 +3,7 @@ package prompts
 import (
 	"encoding/json"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/compat"
@@ -44,6 +45,11 @@ const (
 	extEventInfoFooter     = "Severity is info: mention it to the user only if it matters to what they are doing or asking about. Otherwise answer with one short line and do not message the user."
 )
 
+// extEventBatchHead starts a turn that carries several events (assistant/extension_event_batch).
+const extEventBatchHead = "These are events reported by extensions, not messages from the user."
+
+var extEventBatchMarkerRe = lazyre.New(`(?m)^--- Event (\d+) of (\d+) ---$`)
+
 var extEventIDPattern = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
 // RenderExtensionEvent is the message the main conversation gets for e (assistant/extension_event).
@@ -53,6 +59,61 @@ func RenderExtensionEvent(e ExtensionEvent) string {
 		panic(err) // only strings
 	}
 	return render("assistant/extension_event", struct{ ID, Severity, Data string }{e.ID, e.Severity, string(data)})
+}
+
+// RenderExtensionEventBatch is the one message that carries several events, each rendered by RenderExtensionEvent and
+// kept whole under its own heading, so every event keeps its own untrusted-data frame (assistant/extension_event_batch).
+func RenderExtensionEventBatch(events []string) string {
+	type item struct {
+		N    int
+		Text string
+	}
+	items := make([]item, len(events))
+	for i, e := range events {
+		items[i] = item{i + 1, e}
+	}
+	return strings.TrimRight(render("assistant/extension_event_batch", struct {
+		Head   string
+		Count  int
+		Events []item
+	}{extEventBatchHead, len(events), items}), "\n")
+}
+
+// parseExtensionEventBatch recognizes RenderExtensionEventBatch's shape: every event in it must parse as one, or the
+// whole text is not taken. The hint is one line with each event's, and their details one after the other.
+func parseExtensionEventBatch(trimmed string) (*proto.Injected, bool) {
+	marks := extEventBatchMarkerRe.FindAllStringSubmatchIndex(trimmed, -1)
+	if !strings.HasPrefix(trimmed, extEventBatchHead+"\n") || len(marks) < 2 {
+		return nil, false
+	}
+	var lines, details []string
+	rank := map[string]int{"info": 0, "warning": 1, "critical": 2}
+	state, title := "info", ""
+	for i, m := range marks {
+		if want := strconv.Itoa(i + 1); trimmed[m[2]:m[3]] != want || trimmed[m[4]:m[5]] != strconv.Itoa(len(marks)) {
+			return nil, false
+		}
+		end := len(trimmed)
+		if i+1 < len(marks) {
+			end = marks[i+1][0]
+		}
+		_, in, ok := parseExtensionEvent(strings.TrimSpace(trimmed[m[1]:end]))
+		if !ok {
+			return nil, false
+		}
+		lines = append(lines, in.Line)
+		if in.Detail != "" {
+			details = append(details, in.Line+"\n"+in.Detail)
+		}
+		if rank[in.State] > rank[state] {
+			state = in.State
+		}
+		if title == "" {
+			title = in.Title
+		}
+	}
+	return &proto.Injected{Kind: proto.InjectedExtensionEvent, State: state, Title: title,
+		Line: strings.Join(lines, " / "), Detail: strings.Join(details, "\n\n")}, true
 }
 
 // parseExtensionEvent recognizes the exact prompt shape written by RenderExtensionEvent and extracts a single-line

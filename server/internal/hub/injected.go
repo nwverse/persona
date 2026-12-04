@@ -25,7 +25,8 @@ func (h *Hub) withInjected(items []proto.Item) []proto.Item {
 		if it.Role != "user" || it.Kind != proto.KindText || (it.ClientMsgID != "" && !logicalRelay) || it.From != "" || it.Injected != nil || prompts.UserAuthoredContext(it.Text) {
 			continue
 		}
-		in := prompts.ParseInjected(it.Text)
+		lang := h.userLang()
+		in := prompts.ParseInjectedForLanguage(it.Text, lang)
 		logicalSupervision := logicalRelay && it.Source != nil && it.Source.Kind == proto.SourceSupervision
 		if in == nil || logicalRelay && !logicalSupervision && !prompts.IsApprovalResult(in) {
 			continue
@@ -33,7 +34,7 @@ func (h *Hub) withInjected(items []proto.Item) []proto.Item {
 		if in.Kind == proto.InjectedTaskNotice {
 			in.TodoID = h.taskByTitle(in.Title)
 		}
-		in.Line = injectedLine(h.userLang(), in)
+		in.Line = injectedLine(lang, in)
 		it.Injected = in
 		it.Source = prompts.ItemSource(*it)
 	}

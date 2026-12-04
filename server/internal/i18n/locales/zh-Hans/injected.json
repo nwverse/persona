@@ -20,6 +20,7 @@
   "answer_again_failed": "助手没有给出答复。你可以再发一次消息。",
   "approval_approved": "已批准工具重试",
   "approval_applied": "批准的操作已执行",
+  "approvals": "审批结果",
   "approval_covered": "已允许此操作",
   "approval_denied": "已拒绝审批",
   "approval_expired": "审批已过期",

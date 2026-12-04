@@ -1,5 +1,16 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A queued relay that represents several extension events must survive a save by an older manager (#20894). An old
+  writer matches the outer extension and key and drops fields it does not know. Reserve a key that cannot come from
+  an extension and keep the member metadata in it so an update to one member cannot erase the others.
+  While the old manager is running, it can still queue and deliver a same-key update separately from the batch.
+
+- An older manager can replay a joined approval result if rollback happens after the relay write but before the journal
+  removal is durable (#20894). It deduplicates by the outer delivery ID, so the replayed member gets its own delivery ID.
+
+- Extension event bodies are budgeted by severity before relay batching (#21993). To exercise the batch size limit,
+  use critical events whose bodies stay inline and whose combined rendered text exceeds the batch limit.
+
 - A copy of an assistant chat is an ordinary chat with every tool unless its origin says otherwise. Branch to new chat
   copies the transcript and the supervision instructions, and the hub sees an ordinary conversation: it may supervise what
   it starts (`liveSideSupervisor`), send to Agents and leads, and raise its own cards, while the model believes it is the
@@ -889,6 +900,25 @@ tied a transcript line to its id, so the owner sent it again; a send in doubt no
 after it (`inDoubt` in `web/src/lib/outbox.ts`; `isEcho` in `web/src/lib/echo.ts` allows 5 s for the clocks, not
 `CLOCK_SLACK_MS`); one whose copy arrived before the answer did was already settled while it went (`flight.echoed()`
 in ChatView). A refusal never settles by words.
+
+When replacing an extension event in a waiting batch, keep an attempted direct send under its original delivery ID
+with its transcript check intact. If that send may have landed, keep the attempt in the live queue and retry a
+transient save failure there. Asking the extension to retry would give the same event a new delivery ID. Reserve a
+slot against the queue limit before sending directly so concurrent queued updates leave room for that attempt. Save
+the reduced batch and its standalone replacement in one write. When a confirmed save is required and its reply fails,
+check for the replacement in a separate database snapshot. Installing that snapshot can discard accepted events
+still waiting for a save retry, even in another conversation. Skip attempted standalone events as well as attempted
+batches during replacement. Compare the matching member's timestamp because a newer event can queue while the direct
+send is waiting for its reply. Replace only the matched batch member. An older manager can leave a standalone event
+with the same key, and its queue format cannot distinguish a rollback update from an independently queued event.
+
+Recurring extension events can produce identical batch text. Confirm a batch by the delivery ID in its transcript
+envelope so an earlier batch cannot settle a later send that timed out. Save each queued approval result's handoff
+with the queue. Keep it until journal cleanup succeeds, since a restart can find the journal after the batch has drained.
+If the fallback queue write fails after a direct send, keep its attempt state through the journal retry. A successful
+save for another result cannot settle that attempt. Its next drain checks the transcript under the original delivery ID.
+An older manager can replay a journal result after rollback if its batch has already drained, because that manager
+ignores the handoff receipt.
 
 ## A node's error keeps only its words past the bus, and a call can fail after the node did it (2026-11-19, #10465)
 

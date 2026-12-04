@@ -21,6 +21,7 @@
   "answer_again_failed": "The Assistant did not give an answer. Try sending your message again.",
   "approval_approved": "Approved tool retry",
   "approval_applied": "Approved change applied",
+  "approvals": "Approval results",
   "approval_covered": "Already allowed",
   "approval_denied": "Approval denied",
   "approval_expired": "Approval expired",

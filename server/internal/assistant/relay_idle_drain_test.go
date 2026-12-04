@@ -26,11 +26,8 @@ func TestConversationSendRetryableDrainFailureSchedulesRetryOnIdleConversation(t
 		{"transient node error", &rpc.Error{Message: "launcher did not start"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			gap := relayRetryGap
-			relayRetryGap = 25 * time.Millisecond
-			t.Cleanup(func() { relayRetryGap = gap })
-
 			s, f := newQuietService(t)
+			setRelayRetryGap(s, 25*time.Millisecond)
 			t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 			idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 			f.setSessions("server", idle)
@@ -189,11 +186,8 @@ func TestFastTurnEndingDuringDrainDrainsNextQueuedMessage(t *testing.T) {
 // relayOrQueue must schedule a retry timer when a direct send fails transiently and queues the message on an idle
 // conversation.
 func TestRelayOrQueueDirectFailureSchedulesRetryOnIdleConversation(t *testing.T) {
-	gap := relayRetryGap
-	relayRetryGap = 25 * time.Millisecond
-	t.Cleanup(func() { relayRetryGap = gap })
-
 	s, f := newQuietService(t)
+	setRelayRetryGap(s, 25*time.Millisecond)
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 

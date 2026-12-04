@@ -552,7 +552,7 @@ func (s *Service) runFanoutWake(ctx context.Context, w delayedWait, persisted bo
 	s.publish(context.WithoutCancel(ctx))
 	go s.releaseHeldAsks(target)
 	if machine != "" && !s.drainConversations(machine, []string{target}) {
-		s.drainAfter(machine, target, relayRetryGap)
+		s.drainAfter(machine, target, s.relays.retryGap())
 	}
 }
 

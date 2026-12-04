@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,8 +29,8 @@ const (
 	// relayMsg.Key the event's key.
 	extensionEventTool = "extension_event"
 
-	// extEventQueueMost is how many events of one extension may wait in a conversation's queue; a conversation that
-	// cannot take them (a computer that is off) would otherwise hold whatever a loop of keys sends.
+	// extEventQueueMost is how many events of one extension may wait in a conversation's queue. A direct send
+	// reserves space there until its outcome is known.
 	extEventQueueMost = 10
 
 	// The most characters of each field (the schema says the same: schema/extension/assistant.schema.json).
@@ -51,7 +52,30 @@ var extEventConversationRe = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$`)
 // extEventBook serializes the queueing of events, so the replace-or-add decision and the cap of extEventQueueMost
 // hold for calls that arrive together.
 type extEventBook struct {
-	mu sync.Mutex
+	mu     sync.Mutex
+	direct map[[2]string]int // (conversation, extension) -> direct sends with a reserved queue slot
+}
+
+func (s *Service) reserveDirectExtensionEvent(key [2]string) bool {
+	b := &s.extEvents
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.direct[key] >= extEventQueueMost || s.queuedFor(key[0]) != 0 {
+		return false
+	}
+	if b.direct == nil {
+		b.direct = make(map[[2]string]int)
+	}
+	b.direct[key]++
+	return true
+}
+
+func (b *extEventBook) releaseDirectLocked(key [2]string) {
+	if b.direct[key] <= 1 {
+		delete(b.direct, key)
+	} else {
+		b.direct[key]--
+	}
 }
 
 // extensionEventRequest answers assistant.extension_event; false for any other method.
@@ -185,7 +209,16 @@ func (s *Service) extensionEvent(ctx context.Context, req assistantwire.Extensio
 	}
 	idle := ok && c.Status != proto.StatusWorking && !c.Starting
 	directFailed, directErr := false, error(nil)
-	if idle && s.queuedFor(to) == 0 {
+	directKey := [2]string{to, msg.From}
+	if idle && s.reserveDirectExtensionEvent(directKey) {
+		defer func() {
+			if !directFailed { // Otherwise queueExtensionEvent consumes the reservation under the queueing lock.
+				book := &s.extEvents
+				book.mu.Lock()
+				book.releaseDirectLocked(directKey)
+				book.mu.Unlock()
+			}
+		}()
 		dctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 		err := s.tryDirectRelay(dctx, machine, to, &msg)
 		cancel()
@@ -207,7 +240,8 @@ func (s *Service) extensionEvent(ctx context.Context, req assistantwire.Extensio
 			}
 		}
 		directFailed, directErr = true, err
-		s.logf("extension %s: event %q: %v; queued", req.Extension, ev.Key, err)
+		msg.Attempted = true // the node may know this text: nothing is joined into it (relay_batch.go)
+		s.logf("extension %s: direct send of event %q: %v", req.Extension, ev.Key, err)
 	}
 	bg := backgroundRunning(c)
 	if directFailed {
@@ -232,8 +266,8 @@ func (s *Service) extensionEvent(ctx context.Context, req assistantwire.Extensio
 }
 
 // queueExtensionEvent queues msg behind conversation to's turn: in the place of the same extension's queued event with
-// the same key when replace (assistant.event's replace; the one going in right now is left), else after the others,
-// unless the extension already has extEventQueueMost waiting. When directFailed is true and the queued message lands at
+// the same key when replace (assistant.event's replace; only older, untried events can be replaced), else after the others,
+// subject to the extension's queue limit and reserved slots. When directFailed is true and the queued message lands at
 // the head of a non-draining queue, failure backoff (failedAt, stuck, roleChange) and drainAfterLocked are applied
 // atomically under b.mu before s.publish runs; if another message is already ahead at q[0], shouldDrain requests a
 // drain so a healthy head is not stalled.
@@ -241,6 +275,10 @@ func (s *Service) queueExtensionEvent(machine, to string, targeted bool, msg rel
 	book := &s.extEvents
 	book.mu.Lock()
 	defer book.mu.Unlock()
+	directKey := [2]string{to, msg.From}
+	if directFailed {
+		book.releaseDirectLocked(directKey)
+	}
 
 	b := &s.relays
 	b.mu.Lock()
@@ -249,40 +287,87 @@ func (s *Service) queueExtensionEvent(machine, to string, targeted bool, msg rel
 		return "", false, &rpc.Error{Code: assistantwire.CodeAssistantOffline, Message: assistantwire.MethodAssistantEvent + ": the relay queue could not be read, try again"}
 	}
 
+	inDoubt := directFailed && relayInDoubt(directErr)
 	var queuedCopy relayMsg
 	if replace {
 		q := b.st.Queue[to]
-		for i := range q {
-			if q[i].Tool == extensionEventTool && q[i].From == msg.From && q[i].Key == msg.Key && (i > 0 || !b.draining[to]) {
-				q[i] = msg
+		for i, old := range q {
+			// The node may know the original text. Look for a later queue entry that can still be replaced.
+			if old.Tool != extensionEventTool || !old.untried() || i == 0 && b.draining[to] {
+				continue
+			}
+			if old.Parts == "" {
+				if old.From == msg.From && old.Key == msg.Key && !old.At.After(msg.At) {
+					q[i] = msg
+					s.saveRelayBestEffortLocked()
+					queuedCopy = msg
+					delivery = assistantwire.EventReplaced
+					break
+				}
+				continue
+			}
+			next, found, joined := old.replacePart(to, msg)
+			if !found {
+				continue
+			}
+			// A later event with the same key may have been queued independently.
+			if joined {
+				q[i] = next
 				s.saveRelayBestEffortLocked()
-				queuedCopy = q[i]
+				queuedCopy = next
 				delivery = assistantwire.EventReplaced
 				break
 			}
+
+			// Save the reduced batch and its standalone replacement together.
+			updated := slices.Clone(q)
+			updated[i] = next
+			msg.QueuedAt, msg.Depth = time.Now().UTC(), len(updated)+1
+			b.st.Queue[to] = append(updated, msg)
+			if inDoubt {
+				// The node may have accepted the direct send. Keep its attempt in the live queue so a write error
+				// cannot make the caller retry it under a new delivery ID.
+				s.saveRelayBestEffortLocked()
+			} else if err := s.saveRelayLocked(); err != nil && !s.relayReplacementSaved(to, msg) {
+				b.st.Queue[to] = q
+				b.mu.Unlock()
+				return "", false, &rpc.Error{Code: assistantwire.CodeAssistantOffline, Message: assistantwire.MethodAssistantEvent + ": the relay queue could not be saved, try again"}
+			}
+			queuedCopy = msg
+			delivery = assistantwire.EventQueued
+			break
 		}
 	}
 	if delivery == "" {
-		if queuedEventsLocked(b.st.Queue[to], msg.From) >= extEventQueueMost {
+		reserved := book.direct[directKey]
+		if queuedEventsLocked(b.st.Queue[to], msg.From)+reserved >= extEventQueueMost {
 			b.mu.Unlock()
 			targetLabel := "the main conversation"
 			if targeted {
 				targetLabel = "conversation " + to
 			}
-			return "", false, &rpc.Error{Code: assistantwire.CodeQueueFull, Message: assistantwire.MethodAssistantEvent + ": " + msg.From + " already has " + strconv.Itoa(extEventQueueMost) + " events waiting for " + targetLabel}
+			pending := " events waiting for "
+			if reserved > 0 {
+				pending = " events waiting or being sent to "
+			}
+			return "", false, &rpc.Error{Code: assistantwire.CodeQueueFull, Message: assistantwire.MethodAssistantEvent + ": " + msg.From + " already has " + strconv.Itoa(extEventQueueMost) + pending + targetLabel}
 		}
-		msg.QueuedAt, msg.Depth = time.Now().UTC(), len(b.st.Queue[to])+1
-		b.st.Queue[to] = append(b.st.Queue[to], msg)
+		if i, _, ok := b.coalesceLocked(to, msg); ok {
+			queuedCopy = b.st.Queue[to][i]
+		} else {
+			msg.QueuedAt, msg.Depth = time.Now().UTC(), len(b.st.Queue[to])+1
+			b.st.Queue[to] = append(b.st.Queue[to], msg)
+			queuedCopy = msg
+		}
 		s.saveRelayBestEffortLocked()
-		queuedCopy = msg
 		delivery = assistantwire.EventQueued
 	}
 
 	if directFailed {
 		q := b.st.Queue[to]
 		if !b.draining[to] && len(q) > 0 && q[0] == queuedCopy {
-			wait := relayRetryGap
-			if relayInDoubt(directErr) {
+			wait := b.retryGap()
+			if inDoubt {
 				wait = relayLookGap
 				delete(b.stuck, to)
 				delete(b.failedAt, to)
@@ -320,11 +405,40 @@ func (s *Service) queueExtensionEvent(machine, to string, targeted bool, msg rel
 	return delivery, shouldDrain, nil
 }
 
+// relayReplacementSaved checks whether a failed write reply hid a committed replacement. Read into a separate
+// snapshot so the live queue and pending saves for other messages survive the check.
+func (s *Service) relayReplacementSaved(to string, msg relayMsg) bool {
+	st := s.store()
+	if st == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), relayWriteTimeout)
+	defer cancel()
+	var saved relayState
+	if _, err := st.Setting(ctx, relayKey, &saved); err != nil {
+		s.logf("check saved relay replacement: %v", err)
+		return false
+	}
+	id := relayMsgID(to, msg)
+	return slices.ContainsFunc(saved.Queue[to], func(m relayMsg) bool { return relayMsgID(to, m) == id })
+}
+
 func queuedEventsLocked(q []relayMsg, id string) int {
 	n := 0
 	for _, m := range q {
-		if m.Tool == extensionEventTool && m.From == id {
-			n++
+		if m.Tool != extensionEventTool {
+			continue
+		}
+		if m.Parts == "" {
+			if m.From == id {
+				n++
+			}
+			continue
+		}
+		for _, p := range m.parts("") { // a message that stands for several events counts each of them
+			if p.From == id {
+				n++
+			}
 		}
 	}
 	return n

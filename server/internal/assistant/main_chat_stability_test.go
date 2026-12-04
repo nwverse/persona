@@ -339,16 +339,8 @@ func TestRelayPermanentRPCErrorBackoffAndCap(t *testing.T) {
 		}
 	}
 
-	gap := relayRetryGap
-	capRetries := relayPermanentMaxRetries
-	relayRetryGap = 10 * time.Second
-	relayPermanentMaxRetries = 3
-	t.Cleanup(func() {
-		relayRetryGap = gap
-		relayPermanentMaxRetries = capRetries
-	})
-
 	s, f := newQuietService(t)
+	setRelayRetryGap(s, 10*time.Second)
 	f.mu.Lock()
 	f.known["conv1"] = true
 	f.known["target1"] = true

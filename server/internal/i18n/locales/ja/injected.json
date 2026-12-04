@@ -20,6 +20,7 @@
   "answer_again_failed": "アシスタントから回答がありませんでした。メッセージをもう一度送ってください。",
   "approval_approved": "ツールの再試行を承認",
   "approval_applied": "承認した操作を適用済み",
+  "approvals": "承認の結果",
   "approval_covered": "この操作は許可済み",
   "approval_denied": "承認を拒否",
   "approval_expired": "承認の期限切れ",

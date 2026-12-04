@@ -233,15 +233,22 @@ func (b *relayBook) clearMsgFailedLocked(to, msgID string) {
 	}
 }
 
+func (b *relayBook) retryGap() time.Duration {
+	if gap := b.retryGapOverride.Load(); gap != nil {
+		return *gap
+	}
+	return relayRetryGap
+}
+
 // msgBackoffLocked returns how long msg in conversation to still waits under relayRetryGap before it may be retried
 // (0: eligible now). For the last-failed message (b.stuck), b.failedAt takes precedence when set so clearing or
 // adjusting failedAt stays authoritative; other previously failed messages honor their own msgFailedAt timestamp so
 // multi-message queues cannot ping-pong past relayRetryGap (#17592). b.mu is held.
 func (b *relayBook) msgBackoffLocked(to string, msg relayMsg, now time.Time) time.Duration {
-	if relayRetryGap <= 0 {
+	want := b.retryGap()
+	if want <= 0 {
 		return 0
 	}
-	want := relayRetryGap
 	if d := b.msgBackoff[to][relayMsgID(to, msg)]; d > want {
 		want = d
 	}
@@ -487,14 +494,24 @@ func (s *Service) drainAfterLocked(machine, id string, wait time.Duration) {
 	if t := b.holds[id]; t != nil {
 		t.Stop()
 	}
+	run := s.runCtx()
+	if run.Err() != nil {
+		delete(b.holds, id)
+		return
+	}
 	var t *time.Timer
 	t = time.AfterFunc(wait, func() {
 		b.mu.Lock()
-		if b.holds[id] == t {
-			delete(b.holds, id)
+		// The timer can already be running when it is stopped or replaced.
+		if b.holds[id] != t {
+			b.mu.Unlock()
+			return
 		}
+		delete(b.holds, id)
 		b.mu.Unlock()
-		s.drainConversations(machine, []string{id})
+		if run.Err() == nil {
+			s.drainConversations(machine, []string{id})
+		}
 	})
 	b.holds[id] = t
 }

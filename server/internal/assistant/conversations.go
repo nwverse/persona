@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -59,7 +60,7 @@ const (
 )
 
 // relayRetryGap is how long a conversation that did not take a message (relayBook.failedAt) waits for the next try.
-var relayRetryGap = 30 * time.Second
+const relayRetryGap = 30 * time.Second
 
 // relayPlaceholderGoneRetries bounds how many "is gone" answers a queued relay tolerates while the receiver is still
 // projected as an offline LogicalPlaceholder (for example right after a restart before an older node reports its
@@ -68,7 +69,7 @@ var relayPlaceholderGoneRetries = 3
 
 // relayPermanentMaxRetries bounds consecutive permanent RPC failures (archived thread, missing rollout, -32600)
 // before the queued relay is retired from delivery and reported instead of retrying every relayRetryGap forever.
-var relayPermanentMaxRetries = 3
+const relayPermanentMaxRetries = 3
 
 type convArchived struct {
 	MachineID string    `json:"machine_id"`
@@ -300,7 +301,7 @@ type relayMsg struct {
 	// giving it the queue replacement behavior of quiet task notices.
 	ReportKind string `json:"report_kind,omitempty"`
 	// Key and Title are an extension event's key and title (extension_event.go; From is the extension's id and FromTitle
-	// its name); "" for other relays.
+	// its name). A joined relay reserves its key for the members' metadata so older managers keep it on save.
 	Key   string `json:"key,omitempty"`
 	Title string `json:"title,omitempty"`
 	// Card identifies the card behind a quiet task's needs notice or a standalone permission relay.
@@ -380,6 +381,14 @@ type relayMsg struct {
 	// woken on their own. A version that does not know it drops it on its next save: the message stays quiet until the
 	// receiver's next message, as before.
 	DeferredWake bool `json:"deferred_wake,omitempty"`
+	// Attempted: a send of this message was tried, whatever came of it, so a later message never joins it (relay_batch.go).
+	// Set by tryQueuedRelayText before every queued send, and by a direct send that failed before the message was queued.
+	// A version that does not know it drops it on its next save: the message may then take a later one into it.
+	Attempted bool `json:"attempted,omitempty"`
+	// Parts: the messages this one stands for when several extension events, or several approval results, were joined
+	// at queue time (relay_batch.go): JSON, since a message is compared with ==. Older managers drop this field on save;
+	// relayLocked recovers it from the reserved Key.
+	Parts string `json:"parts,omitempty"`
 }
 
 type relayHop struct {
@@ -397,6 +406,8 @@ type relayState struct {
 
 	Queue map[string][]relayMsg `json:"queue,omitempty"` // by receiver
 	Hops  map[string]relayHop   `json:"hops,omitempty"`  // by conversation: the hop of the message it is working on
+	// ApprovalHandoffs keeps ownership of a result even after its batch leaves the queue.
+	ApprovalHandoffs map[string]bool `json:"approval_handoffs,omitempty"`
 	// SupervisePending: gathered supervision signals not yet delivered or admitted to Queue. It closes the restart
 	// window for states (notably needs_user) that the watch cannot reconstruct (#5732).
 	SupervisePending map[string]superviseSignal `json:"supervise_pending,omitempty"`
@@ -439,6 +450,10 @@ type relayBook struct {
 	sent            map[[2]string][]time.Time // (from, to) -> when; in memory: a restart only resets the rate
 	a2aSent         map[[2]string][]time.Time // peer A2A (from, to) -> when; feeds round-trip cutoff without consuming conversation_send's rate cap
 	draining        map[string]bool
+	// approvalQueueRetries keeps failed handoffs, including any direct attempt, until that result is saved.
+	approvalQueueRetries map[string]relayMsg
+	// Tests set their own gap because drains can finish after the test that started them.
+	retryGapOverride atomic.Pointer[time.Duration]
 	// drainActive counts drainRelays goroutines still running for each conversation, including post-unlock
 	// callbacks (such as reportSupervisionUnconfirmed) after draining[id] is cleared. In memory.
 	drainActive map[string]int
@@ -532,6 +547,9 @@ func (s *Service) relayLocked(ctx context.Context) bool {
 	if rs.LegacyBackground == nil {
 		rs.LegacyBackground = map[string]bool{}
 	}
+	if rs.ApprovalHandoffs == nil {
+		rs.ApprovalHandoffs = map[string]bool{}
+	}
 	// Older missing-PR events shared the generic report slot. Restore them under their source slot so a new
 	// unrelated error cannot join a retractable condition; the existing dedup fingerprint stays unchanged.
 	pending := make(map[string]superviseSignal, len(rs.SupervisePending))
@@ -546,6 +564,18 @@ func (s *Service) relayLocked(ctx context.Context) bool {
 	rs.SupervisePending = pending
 	for to, q := range rs.Queue {
 		for i := range q {
+			if parts, ok := strings.CutPrefix(q[i].Key, relayBatchKeyPrefix); ok {
+				q[i].Parts = parts
+			} else if q[i].Parts != "" {
+				q[i].Key = relayBatchKeyPrefix + q[i].Parts
+			}
+			if q[i].relayBatchKind() == askAnswerTool {
+				// Older queues may still share members with the journal. Keep their
+				// ownership even if the drain runs before journal recovery.
+				for _, part := range q[i].parts(to) {
+					rs.ApprovalHandoffs[part.ID] = true
+				}
+			}
 			if q[i].Continuation && q[i].OnceID == "" {
 				// Keep the ID an older manager may already have sent. New
 				// continuations are pinned before delivery in deliverApprovalResult.
@@ -1202,9 +1232,9 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	if block := s.agyRelayBlock(ctx, machine, to, msg); block != "" {
 		ctx = context.WithValue(ctx, agyRelayContextKey{}, agyRelayContext{machine: machine, session: to, onceID: onceID, block: block})
 	}
-	// Logical delivery receipts are internal to the transport. Keep the supervision
-	// attempt ID in the transcript envelope so a delayed read can identify it.
-	if spilled || msg.Tool == superviseTool || msg.TodoDeliveryID != "" || len(cardWakes) > 0 || strings.TrimSpace(text) != "" && relayWords(text) == "" {
+	// Keep the delivery ID in the transcript when the text alone cannot identify the send: a spilled or supervision
+	// attempt, a joined extension batch (identical frames recur), a to-do delivery, a card wake, or text with no words.
+	if spilled || msg.Tool == superviseTool || msg.isExtensionBatch() || msg.TodoDeliveryID != "" || len(cardWakes) > 0 || strings.TrimSpace(text) != "" && relayWords(text) == "" {
 		text = prompts.RelayMessageText(text, source, onceID)
 	}
 	hold := s.shouldHoldSupervisionPushes(ctx, to, msg)
@@ -1547,7 +1577,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 		if waiting || (stuck && b.st.Queue[id][i] == last) {
 			// A role-change refusal belongs to the conversation: pickLocked passing over b.stuck must not let two
 			// messages alternate around the gap (#13918). Other failures keep their per-message fairness (#10194).
-			want := relayRetryGap
+			want := b.retryGap()
 			if d := b.msgBackoff[id][relayMsgID(id, b.st.Queue[id][i])]; d > want {
 				want = d
 			}
@@ -1686,7 +1716,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				_, stale = s.keepRelayLater(id, quiet)
 				keep = !stale
 				if keep {
-					retry = relayRetryGap
+					retry = b.retryGap()
 				}
 			}
 			if !stale && !keep && !landed {
@@ -1738,8 +1768,8 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 							failure = relayFailedRefused
 							refused = true
 							stays, then = s.relayRefused(machine, id, msg, &rpc.Error{Code: permCode, Message: err.Error()})
-						} else if relayRetryGap > 0 {
-							permBackoff = relayRetryGap << (fails - 1)
+						} else if gap := b.retryGap(); gap > 0 {
+							permBackoff = gap << (fails - 1)
 							if retry < permBackoff {
 								retry = permBackoff
 							}
@@ -1792,7 +1822,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				loaded := s.relayLocked(reloadCtx)
 				cancel()
 				if !loaded {
-					s.drainAfterLocked(machine, id, relayRetryGap)
+					s.drainAfterLocked(machine, id, b.retryGap())
 					b.mu.Unlock()
 					return
 				}
@@ -1819,7 +1849,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 					}
 					b.placeholderWait[id] = true
 					if deferGone && retry == 0 {
-						retry = relayRetryGap
+						retry = b.retryGap()
 					}
 				}
 				if roleChangeBusy(err) {
@@ -1850,8 +1880,8 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			}
 			if retry > 0 {
 				s.drainAfterLocked(machine, id, retry)
-			} else if err != nil && !keep && !leaves && !refused && failure != relayFailedInDoubt && relayRetryGap > 0 {
-				s.drainAfterLocked(machine, id, relayRetryGap)
+			} else if gap := b.retryGap(); err != nil && !keep && !leaves && !refused && failure != relayFailedInDoubt && gap > 0 {
+				s.drainAfterLocked(machine, id, gap)
 			}
 			moreQueued := len(b.st.Queue[id]) > 0
 			b.mu.Unlock()
@@ -1900,10 +1930,11 @@ func (s *Service) drainIfIdle(ctx context.Context, machine, id string) {
 // scheduleQueuedRetry arms a retry timer after a direct relay send failed and queued the message, so an idle
 // conversation with no upcoming session-list updates still retries after relayRetryGap.
 func (s *Service) scheduleQueuedRetry(machine, id string, err error) {
-	if machine == "" || id == "" || relayRetryGap <= 0 || err == nil {
+	gap := s.relays.retryGap()
+	if machine == "" || id == "" || gap <= 0 || err == nil {
 		return
 	}
-	s.drainAfter(machine, id, relayRetryGap)
+	s.drainAfter(machine, id, gap)
 }
 
 // --- the tools (definitions in prompts/mcp/assistant) ---
@@ -2559,7 +2590,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		fanoutAccepted = true
 		s.spawnReported(self, c.SessionID)
 		s.publish(ctx)
-		s.drainAfter(c.MachineID, c.SessionID, relayRetryGap)
+		s.drainAfter(c.MachineID, c.SessionID, s.relays.retryGap())
 		return fmt.Sprintf("%q could not take the message now (%v): it is queued (%d waiting) and goes in once it can.%s", name, err, n, back), nil
 	}
 	fanoutAccepted = true
