@@ -604,6 +604,10 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 		if keep && h.writeKept(w, key) {
 			return
 		}
+		if errors.Is(r.Context().Err(), context.Canceled) {
+			w.WriteHeader(statusClientClosedRequest)
+			return
+		}
 		writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
 		return
 	}
@@ -647,6 +651,9 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 	if admin {
 		set(extwire.HeaderAdmin, "1")
 	}
+	// Capture the caller's original context before trackRelayed swaps in a child context that credential
+	// revocation can cancel: a revoked relay is a server-side failure (502), not a client 499 (ports.go, preview.go).
+	origCtx := r.Context()
 	// Kept under its caller's credential: revoking a device ends its WebSockets and streams (extension_calls.go).
 	r, done := h.trackRelayed(r)
 	defer done()
@@ -706,6 +713,10 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if changes {
 				h.inboxAnswers.changed(id)
+			}
+			if errors.Is(origCtx.Err(), context.Canceled) {
+				w.WriteHeader(statusClientClosedRequest)
+				return
 			}
 			if errors.Is(err, errBusOffline) || h.busConnOf(id) == nil {
 				writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
