@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { api, credentialOwner, enc, onCredentialChange, subscribeCredentialOwner } from "../../lib/api";
 import { defaultManager, sameManager, useKnownDefault, stampedHeaders } from "../../lib/manager-choice";
+import type { CriterionStatus, Supervision, TaskReview } from "../../lib/supervision";
 import { timeMs } from "../../lib/times";
 import { onTodoReadsChanged } from "../../lib/todo-read-changes";
 import type { Todo } from "../../lib/todos";
@@ -128,23 +129,69 @@ export function useTodoDetail(id?: string, manager?: string) {
   return useDetailRead(id ? JSON.stringify([owner, manager ?? "", manager ? "" : fallback, id]) : undefined, load, id, manager);
 }
 
+function mergeProjectedReviews(projected: TaskReview[] | undefined, full: TaskReview[] | undefined) {
+  if (!projected?.length || !full?.length) return projected ?? full;
+  // The projection keeps at most two ledger entries, identified by their exact review timestamps.
+  const byTime = new Map(projected.map((review) => [review.at, review]));
+  const reviews = full.map((review) => {
+    const latest = byTime.get(review.at);
+    if (!latest) return review;
+    byTime.delete(review.at);
+    const checks = latest.checks?.map((check) => ({
+      ...review.checks?.find((previous) => previous.criterion === check.criterion),
+      ...check,
+    }));
+    return { ...review, ...latest, checks: checks ?? review.checks };
+  });
+  return [...reviews, ...byTime.values()];
+}
+
+function mergeProjectedCriterion(projected: CriterionStatus, full: CriterionStatus | undefined): CriterionStatus {
+  const merged = { ...full, ...projected };
+  if (!full?.artifacts?.length) return merged;
+  // The projection supplies one anonymous stale marker. Keep the known artifacts and the current aggregate.
+  if (projected.artifacts?.length) {
+    merged.artifacts = full.artifacts.some((artifact) => artifact.stale)
+      ? full.artifacts : [...full.artifacts, ...projected.artifacts];
+  } else {
+    merged.artifacts = full.artifacts.map((artifact) => artifact.stale ? { ...artifact, stale: false } : artifact);
+  }
+  return merged;
+}
+
+function mergeProjectedSupervision(row: Supervision | undefined, full: Supervision | undefined): Supervision | undefined {
+  if (!row || !full) return row;
+  const criteria = new Map(full.criteria?.map((criterion) => [criterion.criterion, criterion]));
+  const progress = row.progress;
+  return {
+    ...full,
+    ...row,
+    // For the same report, prefer the detail fields because the list may shorten the text.
+    progress: progress?.at && progress.at === full.progress?.at
+      ? { ...progress, ...full.progress }
+      : progress ?? full.progress,
+    criteria: row.criteria?.map((criterion) => mergeProjectedCriterion(criterion, criteria.get(criterion.criterion))) ?? full.criteria,
+    reviews: mergeProjectedReviews(row.reviews, full.reviews),
+    parked: row.parked ?? (row.state === "parked" ? full.parked : undefined),
+  };
+}
+
 /** Keep the list's confirmed changes visible while a detail read catches up. */
 export function todoWithDetail(row: Todo, detail: Snapshot<Todo | null>): Todo;
 export function todoWithDetail(row: Todo | undefined, detail: Snapshot<Todo | null>): Todo | undefined;
 export function todoWithDetail(row: Todo | undefined, detail: Snapshot<Todo | null>): Todo | undefined {
   const full = detail.data;
   if (!row || !full) return full ?? row;
-  if (!detail.loading && !detail.error && timeMs(row.updated_at) <= timeMs(full.updated_at)) return full;
-  if (row.notes !== undefined) return row;
+  const rowIsNewer = timeMs(row.updated_at) > timeMs(full.updated_at);
+  if (!detail.loading && !detail.error && !rowIsNewer) return full;
+  if (row.notes !== undefined) return rowIsNewer ? row : { ...row, supervision: full.supervision };
   return {
     ...row,
     manager: row.manager ?? full.manager,
     notes: full.notes,
     brief: full.brief ?? row.brief,
     lineage: full.lineage ?? row.lineage,
-    supervision: row.supervision?.state === full.supervision?.state
-      ? full.supervision ?? row.supervision
-      : row.supervision,
+    supervision: rowIsNewer ? mergeProjectedSupervision(row.supervision, full.supervision) : full.supervision,
   };
 }
 

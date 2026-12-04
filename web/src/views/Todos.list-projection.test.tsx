@@ -20,7 +20,8 @@ import { getToken, setToken } from "../lib/api";
 import { resetManagerChoice } from "../lib/manager-choice";
 import { getState, refreshTodos, reset, todosPushed } from "../lib/store";
 import { HandoverDialog } from "../features/todos/dialogs/HandoverDialog";
-import { useTodoSearchNotes } from "../features/todos/todo-reads";
+import { todoWithDetail, useTodoSearchNotes } from "../features/todos/todo-reads";
+import { checklist, reportText } from "../lib/supervision";
 import { TodosView } from "./Todos";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -113,6 +114,113 @@ afterEach(async () => {
   host.remove();
   reset();
   vi.unstubAllGlobals();
+});
+
+it.each([
+  { loading: true },
+  { loading: false, error: new Error("Detail unavailable") },
+])("uses newer supervision during an unsettled detail read ($loading)", (snapshot) => {
+  const reviewedAt = "2026-12-01T08:01:00Z";
+  const reportedAt = "2026-12-01T08:02:00Z";
+  const previous = {
+    at: reviewedAt, verdict: "needs_user" as const, reason: "Previous summary",
+    options: [{ label: "Use the signed installer" }],
+    checks: [{ criterion: "Installer opens", met: false, evidence: "Tested the unsigned installer" }],
+  };
+  const artifact = { kind: "url" as const, url: "https://example.com/installer", stale: true };
+  const detailTodo: Todo = {
+    ...full, updated_at: reviewedAt,
+    supervision: {
+      ...full.supervision!, expect_minutes: 20,
+      progress: { kind: "progress", at: reviewedAt, text: "Previous report", detail: "Previous full report" },
+      criteria: [{ criterion: "Installer opens", state: "pending", evidence: "Opened on a clean system", artifacts: [artifact] }],
+      reviews: [...full.supervision!.reviews!, previous],
+    },
+  };
+  const projectedReview = {
+    at: reviewedAt, verdict: "needs_user" as const, reason: "Updated summary",
+    checks: [{ criterion: "Installer opens", met: true }],
+  };
+  const finalReview = { at: reportedAt, verdict: "rework" as const };
+  const newerRow: Todo = {
+    ...row, updated_at: reportedAt,
+    supervision: {
+      ...row.supervision!, round: 2, done_when: ["Installer opens", "Signature is valid"],
+      criteria: [{ criterion: "Installer opens", state: "met" }, { criterion: "Signature is valid", state: "pending" }],
+      progress: { kind: "progress", at: reportedAt, text: "Signed build is ready", step: 2, steps: 3 },
+      reviews: [projectedReview, finalReview],
+    },
+  };
+
+  const merged = todoWithDetail(newerRow, { ...snapshot, data: detailTodo });
+  expect(merged.supervision?.progress).toEqual(newerRow.supervision!.progress);
+  expect(merged.supervision).toMatchObject({
+    expect_minutes: 20,
+    round: 2,
+    done_when: newerRow.supervision!.done_when,
+    criteria: [
+      { criterion: "Installer opens", state: "met", evidence: "Opened on a clean system", artifacts: [{ ...artifact, stale: false }] },
+      { criterion: "Signature is valid", state: "pending" },
+    ],
+    reviews: [
+      full.supervision!.reviews![0],
+      {
+        ...previous, ...projectedReview,
+        checks: [{ ...previous.checks[0], ...projectedReview.checks[0] }],
+      },
+      finalReview,
+    ],
+  });
+  expect(reportText(merged.supervision)).toBe("Signed build is ready");
+  expect(merged.notes).toBe(fullNotes);
+});
+
+it("keeps the full text when a newer list row carries the same progress report", () => {
+  const text = "The signed installer opens on a clean system and verifies its signature before it starts. "
+    + "The installation completes without prompting for another download, and the installed app opens with the expected version.";
+  const progress = { kind: "progress" as const, at, text };
+  const detailTodo: Todo = {
+    ...full, supervision: { ...full.supervision!, progress },
+  };
+  const newerRow: Todo = {
+    ...row, updated_at: "2026-12-01T08:01:00Z",
+    supervision: { ...row.supervision!, progress: { ...progress, text: text.slice(0, 160), step: 2 } },
+  };
+
+  const merged = todoWithDetail(newerRow, { loading: true, data: detailTodo });
+  expect(merged.supervision?.progress).toEqual({ ...progress, step: 2 });
+});
+
+it("keeps a criterion's artifact when the projected checklist marks it stale", () => {
+  const criterion = { criterion: "Installer opens", state: "met" as const };
+  const artifact = { kind: "url" as const, url: "https://example.com/installer" };
+  const projectedRow = {
+    ...row, updated_at: "2026-12-01T08:01:00Z",
+    supervision: {
+      ...row.supervision!, done_when: [criterion.criterion],
+      criteria: [{ ...criterion, artifacts: [{ stale: true }] }],
+    },
+  } as Todo;
+  const detailTodo: Todo = {
+    ...full, supervision: { ...full.supervision!, criteria: [{ ...criterion, artifacts: [artifact] }] },
+  };
+
+  const merged = todoWithDetail(projectedRow, { loading: true, data: detailTodo });
+  expect(checklist(merged.supervision)[0]).toMatchObject({ mark: "stale", artifacts: [artifact, { stale: true }] });
+});
+
+it.each([
+  { updated_at: at, loading: true },
+  { updated_at: "2026-12-01T07:59:00Z", loading: false, error: new Error("Detail unavailable") },
+])("keeps detail supervision when the list is no newer ($updated_at)", ({ updated_at, ...snapshot }) => {
+  const olderRow: Todo = {
+    ...row, updated_at,
+    supervision: {
+      ...row.supervision!, state: "rework",
+      progress: { kind: "progress", at: updated_at, text: "Older report" },
+    },
+  };
+  expect(todoWithDetail(olderRow, { ...snapshot, data: full }).supervision).toBe(full.supervision);
 });
 
 it.each(["selected", "default", "calendar"] as const)("hydrates the %s detail without putting full fields in the list", async (entry) => {
