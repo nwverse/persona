@@ -16,6 +16,17 @@ const (
 	codexCapReadOnly  codexCapability = "readonly"
 	codexCapWorkspace codexCapability = "workspace"
 	codexCapFull      codexCapability = "full"
+
+	// Codex CLI `--sandbox read-only` forces networkAccess=false and overrides
+	// `default_permissions`. Passing `-c sandbox_mode="read-only"` alongside a
+	// `:read-only` permissions profile with `network.enabled=true` enables
+	// loopback reporting and HTTPS reads from turn 1 while keeping disk writes
+	// kernel-denied (and failing closed to read-only on older Codex builds).
+	codexReadOnlyNetworkProfile = "persona_readonly_network"
+	codexReadOnlySandboxConfig  = `sandbox_mode="read-only"`
+	codexReadOnlyDefaultPermCfg = `default_permissions="` + codexReadOnlyNetworkProfile + `"`
+	codexReadOnlyExtendsCfg     = `permissions.` + codexReadOnlyNetworkProfile + `.extends=":read-only"`
+	codexReadOnlyNetworkCfg     = `permissions.` + codexReadOnlyNetworkProfile + `.network.enabled=true`
 )
 
 type codexCapabilitySpec struct {
@@ -125,7 +136,51 @@ func (s codexCapabilitySpec) sandboxPolicy(memDir string) map[string]any {
 }
 
 // cliReadOnlyArgs returns the Codex CLI flags enforcing the mapped sandbox and
-// approval policy on terminal launches.
+// approval policy on terminal launches. For networked read-only turns, passing
+// `-c sandbox_mode="read-only"` with the `:read-only` permissions profile and
+// `network.enabled=true` (instead of `--sandbox read-only`, which overrides
+// `default_permissions` and disables network access) enforces kernel-denied
+// disk writes with loopback reporting and HTTPS reads from turn 1.
 func (s codexCapabilitySpec) cliReadOnlyArgs() []string {
+	if s.turnType == "readOnly" && s.networkAccess {
+		return []string{
+			"-c", codexReadOnlySandboxConfig,
+			"-c", codexReadOnlyDefaultPermCfg,
+			"-c", codexReadOnlyExtendsCfg,
+			"-c", codexReadOnlyNetworkCfg,
+			"--ask-for-approval", s.approval,
+		}
+	}
 	return []string{"--sandbox", s.threadSandbox, "--ask-for-approval", s.approval}
+}
+
+const codexReadOnlyNetworkConfigAllBits uint8 = 1<<0 | 1<<1 | 1<<2 | 1<<3
+
+// codexReadOnlyNetworkConfigBit identifies one of the exact `-c` overrides
+// emitted by cliReadOnlyArgs for networked read-only starts.
+func codexReadOnlyNetworkConfigBit(raw string) uint8 {
+	switch raw {
+	case codexReadOnlySandboxConfig:
+		return 1 << 0
+	case codexReadOnlyDefaultPermCfg:
+		return 1 << 1
+	case codexReadOnlyExtendsCfg:
+		return 1 << 2
+	case codexReadOnlyNetworkCfg:
+		return 1 << 3
+	default:
+		return 0
+	}
+}
+
+// codexStartHasReadOnlyNetworkConfig reports whether thread/start params carry
+// Persona's networked read-only permissions profile in params["config"].
+func codexStartHasReadOnlyNetworkConfig(params map[string]any) bool {
+	cfg, _ := params["config"].(map[string]any)
+	if cfg == nil {
+		return false
+	}
+	mode, _ := cfg["sandbox_mode"].(string)
+	defPerm, _ := cfg["default_permissions"].(string)
+	return mode == "read-only" && defPerm == codexReadOnlyNetworkProfile
 }

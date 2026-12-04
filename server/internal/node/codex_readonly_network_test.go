@@ -3,11 +3,13 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -68,7 +70,13 @@ func TestCodexCapabilityMappingCoversUnifiedAndLegacyModes(t *testing.T) {
 		t.Fatal("unknown mode matched a capability")
 	}
 
-	wantCLI := []string{"--sandbox", "read-only", "--ask-for-approval", "never"}
+	wantCLI := []string{
+		"-c", `sandbox_mode="read-only"`,
+		"-c", `default_permissions="persona_readonly_network"`,
+		"-c", `permissions.persona_readonly_network.extends=":read-only"`,
+		"-c", `permissions.persona_readonly_network.network.enabled=true`,
+		"--ask-for-approval", "never",
+	}
 	if got := codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs(); !slices.Equal(got, wantCLI) {
 		t.Fatalf("cliReadOnlyArgs() = %q, want %q", got, wantCLI)
 	}
@@ -330,4 +338,121 @@ func TestNodeAnnouncesCodexReadOnlyNetworkCapability(t *testing.T) {
 	if !slices.Contains(decoded.Capabilities, nodeproto.CodexReadOnlyNetwork) {
 		t.Fatalf("round-tripped NodeInfo lost %q: %+v", nodeproto.CodexReadOnlyNetwork, decoded.Capabilities)
 	}
+}
+
+func TestCodexReadOnlyTerminalAndPreparedTurnOneEnableNetwork(t *testing.T) {
+	t.Run("prepared shared-daemon start merges effort with readonly network profile and enables network on turn 1", func(t *testing.T) {
+		n, _, cwd, rf, endpoint := codexStartSettingsFixture(t)
+		rf.mu.Lock()
+		rf.response = func(method string, p map[string]any) (any, bool) {
+			if method != "thread/start" {
+				return nil, false
+			}
+			if !codexStartHasReadOnlyNetworkConfig(p) {
+				return map[string]any{
+					"thread": map[string]any{"id": remoteRaw}, "model": "example", "reasoningEffort": "low",
+					"sandbox": map[string]any{"type": "workspaceWrite"}, "approvalPolicy": "never",
+				}, true
+			}
+			return map[string]any{
+				"thread":          map[string]any{"id": remoteRaw},
+				"model":           "example",
+				"reasoningEffort": "low",
+				"sandbox":         map[string]any{"type": "readOnly", "networkAccess": true},
+				"approvalPolicy":  "never",
+			}, true
+		}
+		rf.mu.Unlock()
+
+		argv, err := n.codexReadonlyArgs("codex", []string{"codex"}, proto.ModePlan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := modelExecution{Model: "example", Effort: "low", CodexEffortFallback: proto.CodexFallbackNotify}
+		s, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", argv, e, "Research three sources.", "w1", "", proto.ModePlan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.SessionID != remoteRaw || s.CodexRoute != codexRouteAppServer || !slices.Equal(ran, []string{"codex", "--remote", endpoint, "resume", remoteRaw}) {
+			t.Fatalf("prepared readonly start fell back or misrouted: session=%+v argv=%q", s, ran)
+		}
+		starts := rf.sent("thread/start")
+		if len(starts) != 1 {
+			t.Fatalf("thread/start count = %d, want 1", len(starts))
+		}
+		if starts[0]["sandbox"] != nil || starts[0]["approvalPolicy"] != "never" {
+			t.Fatalf("thread/start sandbox/approval = (%v, %v), want (nil, never)", starts[0]["sandbox"], starts[0]["approvalPolicy"])
+		}
+		cfg, _ := starts[0]["config"].(map[string]any)
+		perms, _ := cfg["permissions"].(map[string]any)
+		prof, _ := perms[codexReadOnlyNetworkProfile].(map[string]any)
+		netCfg, _ := prof["network"].(map[string]any)
+		if cfg["model_reasoning_effort"] != "low" || cfg["sandbox_mode"] != "read-only" ||
+			cfg["default_permissions"] != codexReadOnlyNetworkProfile ||
+			prof["extends"] != ":read-only" || netCfg["enabled"] != true {
+			t.Fatalf("thread/start config lost effort or readonly network profile: %v", cfg)
+		}
+		turns := rf.sent("turn/start")
+		if len(turns) != 1 {
+			t.Fatalf("turn 1 turn/start count = %d, want 1", len(turns))
+		}
+		sb, ok := turns[0]["sandboxPolicy"].(map[string]any)
+		if turns[0]["approvalPolicy"] != "never" || !ok || sb["type"] != "readOnly" || sb["networkAccess"] != true {
+			t.Fatalf("turn 1 sandboxPolicy = %v", turns[0])
+		}
+		if _, hasRoots := sb["writableRoots"]; hasRoots {
+			t.Fatalf("turn 1 leaked writableRoots: %v", sb)
+		}
+		if st, _ := n.state.get(s.SessionID); st.AppMode != proto.ModePlan {
+			t.Fatalf("persisted AppMode = %q, want %q", st.AppMode, proto.ModePlan)
+		}
+	})
+
+	t.Run("codexStartParams and codexStartPreservesWriteAccess stay fail-closed", func(t *testing.T) {
+		roArgv := append([]string{"codex"}, codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs()...)
+		params, _ := codexStartParams(roArgv, "/workspace", modelExecution{})
+		if params == nil || !codexStartHasReadOnlyNetworkConfig(params) || params["sandbox"] != nil || params["approvalPolicy"] != "never" {
+			t.Fatalf("codexStartParams(roArgv) = %v", params)
+		}
+		if !shouldPrepareCodexThread(roArgv, "/workspace", modelExecution{}, false) {
+			t.Fatal("shouldPrepareCodexThread returned false for readonly network args")
+		}
+		if !codexStartPreservesWriteAccess(params, json.RawMessage(`{"type":"readOnly","networkAccess":true}`)) {
+			t.Fatal("readOnly+networkAccess=true was rejected")
+		}
+		if !codexStartPreservesWriteAccess(params, json.RawMessage(`{"type":"readOnly","networkAccess":false}`)) {
+			t.Fatal("older app-server readOnly reply was rejected (turn/start still enforces networkAccess=true)")
+		}
+		for _, bad := range []string{`{"type":"workspaceWrite"}`, `{"type":"dangerFullAccess"}`} {
+			if codexStartPreservesWriteAccess(params, json.RawMessage(bad)) {
+				t.Fatalf("writable reply %s passed readonly verification", bad)
+			}
+		}
+		for _, badArgv := range [][]string{
+			{"codex", "-c", codexReadOnlySandboxConfig},
+			{"codex", "-c", `sandbox_mode="danger-full-access"`},
+			append(slices.Clone(roArgv), "--sandbox", "read-only"),
+		} {
+			if got, _ := codexStartParams(badArgv, "/workspace", modelExecution{}); got != nil {
+				t.Fatalf("codexStartParams unexpectedly accepted %q: %v", badArgv, got)
+			}
+		}
+	})
+
+	t.Run("terminal fallback classifies readonly network profile as read-only over writable config.toml", func(t *testing.T) {
+		home := t.TempDir()
+		codexHome := filepath.Join(home, ".codex")
+		if err := os.MkdirAll(codexHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cfg := "profile = \"fast\"\nsandbox_mode = \"workspace-write\"\n[profiles.fast]\nsandbox_mode = \"danger-full-access\"\n"
+		if err := os.WriteFile(filepath.Join(codexHome, "config.toml"), []byte(cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		argv := append([]string{"codex"}, codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs()...)
+		reason := codexSandboxModeReason(argv, []string{"CODEX_HOME=" + codexHome}, home)
+		if reason == nil || reason.Key != "node-doctor.sandbox_codex_own" || reason.Args["mode"] != "read-only" {
+			t.Fatalf("codexSandboxModeReason = %+v, want read-only", reason)
+		}
+	})
 }
