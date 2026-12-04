@@ -573,7 +573,7 @@ func TestClaudeDesktopPlanStampFailurePreventsImport(t *testing.T) {
 	}
 	ctx := context.Background()
 	params := runtimeStartParams{Cwd: home, PermissionMode: proto.ModePlan}
-	s, err := n.newDesktopSession(ctx, params, "")
+	s, err := n.newDesktopSession(ctx, params)
 	if s == nil {
 		t.Fatalf("start lost its seeded session: %v", err)
 	}
