@@ -280,6 +280,7 @@ Lives at the root of the extension package. Example (a connector for a fictional
 | `name` | Yes | 1–40 characters |
 | `version` | Yes | `MAJOR.MINOR.PATCH` (may carry `-pre`, not `+build`); upgrades only go up |
 | `description`, `publisher`, `homepage` | No | `homepage` must be https |
+| `clients` | No | Client platforms where the extension's UI is available. Use a non-empty list of distinct values from `web`, `ios`, `mac` and `android`. Omit to support all four. See "Client support and fallback pages" |
 | `tags` | No | Tags shown and searched in the marketplace (#2424, previously in the extension repository's `market.json`): at most 16, each 1–24 characters. Written only in the source manifest: the manifests inside packages and marketplace indexes drop it (both SDKs also drop it when answering `manifest`, since the program embeds the source manifest), and the tags go in the index entry's `tags` (see "Extension marketplace"), because hubs from before this field read manifests strictly and refuse to install when they see `tags` |
 | `icon` | No | Source-only bundled logo metadata (#5461): `assets/icon.png`. Strip it from packaged, catalog `manifest`, and runtime manifest responses; the catalog entry carries `icon` beside `manifest`. PNG only, square 256–4096 pixels, at most 2 MiB; 512×512 recommended. A repository using `market.json` may put this source metadata there. See "Bundled catalog artwork" below. |
 | `engines.persona` | No | A range of hub build numbers, only `>=N`, `<N` and combinations; if not satisfied it can't be installed, and installed ones are marked `incompatible`. Development builds (build number 0) are not checked; a warning is given |
@@ -1412,16 +1413,17 @@ always did. With any of them it pages back through the whole history by time:
 | `kind` | One kind: `question`, `plan`, `permission`, `screen`… |
 | `machine_id`, `session_id`, `limit` | As before; `limit` is 100 by default, at most 500 |
 
-The answer is `{"interactions": [{interaction, status, resolution?, resolved_at?, reanswerable?}], next_before?, next_before_id?}`,
+The answer is `{"interactions": [{interaction, status, resolution?, resolved_at?, reanswerable?, ended_by?, answered_via?}], next_before?, next_before_id?}`,
 newest first; the cursor is there while a page came back full. `interaction` carries the questions, their options and descriptions,
 and the plan or the permission asked for; `resolution` the answers (`answers`, keyed by question), who answered when it was not the
 user in an app (`answered_by`, with `reason`), and how a permission or plan ended. `reanswerable` marks an answer the assistant gave
-on the user's behalf that the user may still change ("Change answer"). A daily reader passes `since`; a first read walks back with the
-cursor.
+on the user's behalf that the user may still change ("Change answer"). `ended_by` and `answered_via` say who or what ended the card and
+how it was answered: on a device, by an extension, with a credential that names no device, or in a chat channel
+(`docs/protocol/protocol.md` "Who answered a card"). A daily reader passes `since`; a first read walks back with the cursor.
 
 An extension's token is never shown a private card, one of the health space, or one whose space cannot be told, and a card's
-`resolution.values` (what was filled into its fields on the phone, such as a password) is left out (see "Never shown to
-extensions"). A page may then hold fewer cards than `limit` while the cursor still says there is more.
+`resolution.values` (what was filled into its fields on the phone, such as a password) and the answering device's id and name in
+`answered_via` are left out (see "Never shown to extensions"). A page may then hold fewer cards than `limit` while the cursor still says there is more.
 
 #### Recommendations and who decided
 
@@ -2273,6 +2275,10 @@ A GitHub marketplace can commit installable archives alongside its catalog: no R
 
 When a higher version needs a newer hub, the catalog also returns `latest_incompatible_version` and `latest_incompatible_reason` in the request's language. The active release and its `problem` describe what the hub can install today.
 
+Optional `clients` comes from the selected release's manifest. The installed extension list and detail return the declaration from
+the installed release. Client support describes where the extension's UI is available. Installation and management still use the
+hub's package, permissions and engine checks.
+
 The same three optional metadata fields appear on installed `ExtensionView` (`GET /api/v1/extensions`) and `ExtensionDetail`
 (`GET /api/v1/extensions/{id}/-/`), resolved from that installation's exact `market:<market id>/<extension id>` origin.
 Local, built-in, removed-market, missing-entry and quarantined installations do not borrow another source's logo or count.
@@ -2908,7 +2914,7 @@ The [source handler contract](source-api-handlers.md) defines the separate typed
 
 ### Assistant tools (`mcp_tools`, #13401)
 
-A package declares the tools its program serves to the assistant in `contributes.mcp_tools` (extension point version 1; the program must speak the extension protocol). Each item is one tool the model may call, using the same shape as a built-in module's `modapi.Info` `mcp_tools` slot. This slice only reads and checks the declaration while the manifest is parsed: nothing is listed on an install page, offered to a conversation or called yet; the install consent and the serving path land in the following #13401 PRs.
+A package declares the tools its program serves to the assistant in `contributes.mcp_tools` (extension point version 1; the program must speak the extension protocol). Each item is one tool the model may call, using the same shape as a built-in module's `modapi.Info` `mcp_tools` slot. The manifest is checked while it is parsed and the tools are shown and agreed to on the install page (see "Consent at install" below); offering the tools to a conversation and calling them land in the following #13401 PRs.
 
 ```json
 "contributes": {
@@ -2933,9 +2939,25 @@ A package declares the tools its program serves to the assistant in `contributes
 
 The limits are 16 tools per manifest, a 2000-character description per tool and a 16 KB `input_schema` per tool. Each item is decoded strictly, so an unknown field is refused: in particular there is no `output_schema` in v1 (Persona's MCP server answers with text and images, not structured content), and a manifest that names one does not parse.
 
-A manifest without `mcp_tools` is unchanged: it validates and digests exactly as before; the permission digest gains the tools in the next #13401 slice. An older hub that does not know the point installs the package with an unknown-point warning and no tools, as for any newer extension point (see the end of "Extension points" above); a package that needs the new hub can raise `engines.persona`.
+A manifest without `mcp_tools` is unchanged: it validates and digests exactly as before, because the digest's `mcp_tools` field is `omitempty` and empty for such a manifest. An older hub that does not know the point installs the package with an unknown-point warning and no tools, as for any newer extension point (see the end of "Extension points" above); a package that needs the new hub can raise `engines.persona`.
 
-Status: declared and checked at install; the install page and serving land in the following #13401 PRs.
+#### Consent at install
+
+The declared tools are part of what the owner agrees to, with the same treatment `skills[].agents` got in #20470. The install page lists every tool by its name. When the manifest declares write tools, the `mcp_tools` line's detail names both the full tool list and the write ones and says Persona asks before each use of a write tool. A second line, keyed `mcp_tools_agents`, lists the read tools marked `agents` that the coding Agents on the owner's computers get too; its detail notes that only a package from the official marketplace gives tools to Agents. The lines are server-built and localized in `server/internal/i18n/locales/*/extension-permissions.json` under the `mcp_tools_*` keys, so every client's generic permission renderer shows them without a client change.
+
+The permission digest (`extension.Digest`, carried by the preview and checked against the preview when the install plan commits) holds `mcp_tools: ["<name>:<access>[:agents]", …]`: each tool's name, its `read` or `write` access and the optional `:agents` flag, sorted and de-duplicated. The field is appended after `agent_skills` with `omitempty`, so every digest of a manifest without tools is byte-identical to the digest before this point existed (a unit test pins one such fixture).
+
+An upgrade asks again exactly when the tool set widens: a tool is added, a tool changes from `read` to `write`, or a tool's `agents` flag turns on. Removing a tool, changing `write` to `read`, or clearing `agents` never asks again; the `Added` permission lines and `MorePermissions` encode the same widening test.
+
+The `agents` flag is honoured only for a package from the official marketplace or one run under `personad extension dev`, the same `agentSkillsAllowed` rule as `skills[].agents`. Any other package's tools reach the assistant conversations only and the ignored flag is logged. Write tools never go to coding Agents in v1.
+
+#### Names and reserved families
+
+Every tool name follows the prefix rule in the table above and matches `^[a-z][a-z0-9_]{0,63}$`. At install the hub refuses a name equal to one of its own assistant tool names: the manager reserves `prompts.ToolNames()` on the registry under the `mcp_tools` point while attaching the extension registry (`server/internal/extmgr/extensions.go`). It also refuses every name whose family is a built-in family. A tool's family is the name up to and including its first `_` (`kb_search` and `kb_newthing` are both family `kb_`; `ask_more` is family `ask_`, like the built-in `ask_user`), or the name plus `_` when it has no underscore. A name equal to a current or older hub tool name in `server/internal/compat` (`Tool`, `LegacyTool`, `MCPToolIdentity`) is refused at parse time as well. The family check runs in the preview conflict check (`conflictsCandidates`) and again when an install plan commits (`validatePlan`), so a reservation made after the preview is still refused.
+
+At run time, when serving lands in a following #13401 PR, a connector tool or a built-in assistant tool with the same name wins over an extension's tool and the extension's tool is dropped and logged; the install-time reservations and family checks mean a new extension cannot claim a built-in name or family in the first place.
+
+Status: declared, checked and agreed to at install; serving lands in a following #13401 PR.
 
 ### Programs in a skill (#16265)
 
@@ -3308,6 +3330,25 @@ Limits: at most 300 items per page, at most 2000 characters per string; a `tone`
 The places where an extension can draw are called **slots**: the hub has a table of allowed slots (`extension.UISlots`, `server/internal/extension/ui.go`), and the extension says where it plugs in with `contributes.ui[].placement` in its manifest;
 positions not in the table fail to install. Each client draws the declarative View with its own design system. Extension contributions supply navigation entries, badges, cards and button actions. (#1451)
 
+### Client support and fallback pages
+
+An item in `contributes.ui` inherits the manifest's `clients` when it omits its own list. An explicit item list
+must be non-empty, contain distinct platforms, and stay within the manifest's supported platforms. A full page
+(`nav_page`, `extension_page` or `plugin_page`) may use `fallback_ui` to name another full page in the same extension.
+The target is a declarative page without `web_bundle`. The chain must be acyclic, and the manager follows it to the first enabled page that supports the caller.
+The original navigation entry and link keep their ID. The extension receives the selected contribution's ID for renders
+and actions, with the link or page state as supplied.
+
+`GET /api/v1/extensions/-/ui` uses `?platform=` or the platform from `X-Persona-Client` on hubs that key their
+kept lists by platform. HTTP page requests accept `context.platform` between those hints. Stream opens use `context.platform`.
+The desktop Web shell (`desktop`) negotiates as `web`. The manager excludes unavailable entries during discovery and answers a
+direct HTTP request with `404` and code `unsupported_client` when no supported fallback exists. When no recognized platform
+is sent, the manager uses the original contribution. Component fitting still uses `ui_version` and `unsupported`.
+The widget list and render routes use the same platform rules.
+
+Hubs that predate these manifest fields read manifests strictly. Set an appropriate minimum in `engines.persona` when
+publishing either field and offer older releases through the marketplace's signed `releases` when needed.
+
 ### Slot table
 
 | placement | Appears in | Size | Context | Badge | Shown at install | UI version |
@@ -3376,7 +3417,7 @@ When the app draws a slot, it states in `context` whom it is drawing for and whe
 | `ui_version` | The UI version the app can draw: the hub knows `12`; iOS sends `11` on iPhone and iPad and `8` on Apple's other systems (Vision Pro, the Mac), the web sends `12`, Android sends `11` (the web's native stream `7`), HarmonyOS `6` over HTTP and `7` on its native stream; **older apps do not send it, which counts as 1** | `min(app's, hub's)`; the extension can draw a version an older app can handle (e.g. `progress` instead of `chart`) |
 | `tz` | The user's time zone (IANA name, `Asia/Shanghai`) | Passed on only if it loads; if not sent or invalid, the user time zone the hub knows (reported by the app, or from assistant settings), empty if neither. "Today" is computed in it |
 | `locale` | The app's language (`zh-Hans-CN`) | Passed on only if it looks like a language tag, otherwise empty |
-| `platform` | `ios` / `mac` / `android` / `web` | Other values are dropped |
+| `platform` | `ios` / `mac` / `android` / `web` | Pages with platform declarations and routed fallbacks receive the negotiated value. Other pages keep their original render context, with unknown values dropped |
 | `machine` | `machine_section`: machine id (machine name also accepted) | `{id, name, os, online}`; `machine_section` without it returns 404 |
 | `launcher` | `launcher_section`: launcher name (`machine` is the computer it is on) | `{name, base_url, query_id}`, see "Declarative UI" above |
 | `item` | `inbox_item`: the Inbox item's id | `{id, title, summary?, tier?, reason?, done, meta, extra?}`, see "Inbox items" below; `inbox_item` without it returns 404 |
