@@ -566,6 +566,7 @@ function stubFullHubFetch(overrides?: {
           ? Promise.resolve(json({ error: "not found" }, 404))
           : Promise.resolve(json({ enabled: true, has_secret: true, connected: true, bot_name: "Feishu Bot" }));
       }
+      if (path === "/api/v1/auth/tokens") return Promise.resolve(json({ current: "", tokens: [] }));
       if (path === "/api/v1/managers") {
         return Promise.resolve(json({ default: "assistant", managers: [{ id: "assistant", name: "助手", online: true, builtin: true }, { id: "work", name: "Work", online: true }] }));
       }
@@ -2156,12 +2157,16 @@ describe("assistant isolation across integration routes", () => {
     await act(async () => root.render(show(null)));
     await flush();
     expect(headersFor("/plugins", "GET")).toEqual(["work"]);
+    expect(headersFor("/channels", "GET")).toEqual(["work"]);
     expect(headersFor("/connectors", "GET")).toEqual(["work"]);
+    expect(headersFor("/subscriptions", "GET")).toEqual(["work"]);
+    expect(headersFor("/auth/tokens", "GET")).toEqual([]);
 
     fetcher.mockClear();
     await act(async () => root.render(show("ext:larkx@assistant")));
     await flush();
     expect(headersFor("/plugins", "GET")).toEqual(["assistant"]);
+    expect(headersFor("/channels", "GET")).toEqual(["assistant"]);
     expect(headersFor("/connectors", "GET")).toEqual(["assistant"]);
   });
 

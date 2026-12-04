@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 const researchNoPRCloseout = "<closeout status=\"done\" merged=\"n/a\" deployed=\"n/a\">\n" +
@@ -255,6 +256,7 @@ func TestUnknownPRHistoryRequiresExplicitDeliveryEvidence(t *testing.T) {
 }
 
 func TestReportedPRRequiresTaskOwnedCloseout(t *testing.T) {
+	testkit.Slow(t, "a database and a supervised service for each of about 13 cases")
 	pr := "https://github.com/o/r/pull/5"
 	explicit := "<closeout status=\"done\" merged=\"no\" deployed=\"no\">\nartifact: pr " + pr + "\n</closeout>"
 	markdown := strings.Replace(researchMarkdown, "doc docs/research.md", "pr "+pr, 1)

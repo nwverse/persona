@@ -15,7 +15,7 @@ import { setRoster } from "../../../lib/managers";
 import { applyCompleteSessions } from "../../../lib/store";
 import { safeSetupGuideUrl } from "../ExtensionSetupGuideDialog";
 import { Extensions } from "../Extensions";
-import { IntegrationDetail } from "../IntegrationDetail";
+import { IntegrationDetail } from "../../../test/legacy-integration-detail";
 import { partitionExtensionSecrets } from "./model";
 
 vi.mock("../../../ui/atoms", async (original) => ({

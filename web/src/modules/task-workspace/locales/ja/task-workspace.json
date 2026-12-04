@@ -300,5 +300,9 @@
   "kanban_subtasks_less": "折りたたむ",
   "detail_relations_heading": "関連と編成",
   "hierarchy_set_parent": "親タスクを設定",
-  "hierarchy_edit_parent": "変更・解除"
+  "hierarchy_edit_parent": "変更・解除",
+  "kanban_group_by_parent": "親タスク別表示",
+  "kanban_nesting_switch_to_grouped": "単一の親タスク列を自動展開中。クリックして親タスク別に集約",
+  "kanban_nesting_switch_to_auto": "親タスク別に集約中。クリックして単一の親タスク列を自動展開",
+  "kanban_umbrella_open_label": "親タスク「{title}」を開く（{done}/{total}）"
 }

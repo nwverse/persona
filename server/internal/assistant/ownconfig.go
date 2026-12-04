@@ -40,16 +40,16 @@ func (b *defaultTrueBool) UnmarshalJSON(data []byte) error {
 type ownConfig struct {
 	ProjectReview projectReviewConfig `json:"project_review"`
 	Assistant     *struct {
-		Owner                         *string         `json:"owner"`
-		Notes                         *string         `json:"notes"`
-		Machine                       *string         `json:"machine"`
-		Launcher                      *string         `json:"launcher"`
-		MemoryDreaming                bool            `json:"memory_dreaming"`
-		CompleteAgentlessTodos        bool            `json:"complete_agentless_todos"`
-		AutoApproveReversibleSettings bool            `json:"auto_approve_reversible_settings"`
-		SupervisionBatchMinutes       *int            `json:"supervision_batch_minutes"`
-		TaskExecutionWaitSeconds      *int            `json:"task_execution_wait_seconds"`
-		TaskExecutionLegacyFallback   *bool           `json:"task_execution_legacy_fallback"`
+		Owner                         *string                  `json:"owner"`
+		Notes                         *string                  `json:"notes"`
+		Machine                       *string                  `json:"machine"`
+		Launcher                      *string                  `json:"launcher"`
+		MemoryDreaming                bool                     `json:"memory_dreaming"`
+		CompleteAgentlessTodos        bool                     `json:"complete_agentless_todos"`
+		AutoApproveReversibleSettings bool                     `json:"auto_approve_reversible_settings"`
+		SupervisionBatchMinutes       *int                     `json:"supervision_batch_minutes"`
+		TaskExecutionWaitSeconds      *int                     `json:"task_execution_wait_seconds"`
+		TaskExecutionLegacyFallback   *bool                    `json:"task_execution_legacy_fallback"`
 		NodeUpdateHandoffGraceSeconds *int                     `json:"node_update_handoff_grace_seconds"`
 		AssistantRewindEnabled        defaultTrueBool          `json:"assistant_rewind_enabled"`
 		CommandGate                   *proto.CommandGatePolicy `json:"command_gate,omitempty"`

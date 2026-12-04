@@ -300,5 +300,9 @@
   "kanban_subtasks_less": "收起",
   "detail_relations_heading": "关系与编排",
   "hierarchy_set_parent": "设置父任务",
-  "hierarchy_edit_parent": "更换 / 解绑"
+  "hierarchy_edit_parent": "更换 / 解绑",
+  "kanban_group_by_parent": "按父任务聚合",
+  "kanban_nesting_switch_to_grouped": "已自动展平单一总父任务列，点击切换为按父任务聚合",
+  "kanban_nesting_switch_to_auto": "已按父任务聚合，点击恢复自动展平单一总父任务列",
+  "kanban_umbrella_open_label": "打开总父任务「{title}」（{done}/{total}）"
 }
