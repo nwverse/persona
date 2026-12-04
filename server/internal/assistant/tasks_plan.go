@@ -454,7 +454,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 					if t.Permission == "" {
 						t.Permission = configuredMode
 					}
-				case fit.allowAllOver(t.Permission):
+				case fit.allowAllOver(t.Permission) && s.planCallerCapabilityCeiling(ctx, machine, sessionID) >= planCapFull:
 					t.Permission = "bypassPermissions"
 				}
 			}
@@ -1127,58 +1127,66 @@ func (s *Service) hasPlanSupervisionRole(ctx context.Context, machine, sessionID
 	return false
 }
 
-// planCapabilityCovers says whether the caller's attested or session capability level covers every task in tasks:
-// readonly (0) covers only read-only/plan tasks, workspace (1) covers writable tasks without bypassPermissions, and
-// full (2) covers everything. When neither a live SourcePermission proof nor a session permission mode is present,
+const (
+	planCapReadonly  = 0
+	planCapWorkspace = 1
+	planCapFull      = 2
+)
+
+// planCallerCapabilityCeiling returns the caller's attested or session capability ceiling: readonly (0),
+// workspace (1), or full (2). When neither a live SourcePermission proof nor a session permission mode is present,
 // the caller is treated as unrestricted (preserving existing manager-internal behavior).
-func (s *Service) planCapabilityCovers(ctx context.Context, machine, sessionID string, tasks []PlanTask) bool {
-	const (
-		capReadonly  = 0
-		capWorkspace = 1
-		capFull      = 2
-	)
-	ceiling := capFull
+func (s *Service) planCallerCapabilityCeiling(ctx context.Context, machine, sessionID string) int {
 	if proof := devicewire.SourcePermissionFrom(ctx); proof.Valid() && proof.Session == sessionID {
 		switch proof.Class {
 		case "bypass":
-			ceiling = capFull
+			return planCapFull
 		case "prompting":
-			ceiling = capWorkspace
+			return planCapWorkspace
 		default:
-			ceiling = capReadonly
+			return planCapReadonly
 		}
-	} else {
-		home := machine
-		if home == "" {
-			home = s.directionMachine(ctx, s.settings(ctx), sessionID)
+	}
+	home := machine
+	if home == "" {
+		home = s.directionMachine(ctx, s.settings(ctx), sessionID)
+	}
+	if home != "" {
+		c, ok := s.nodeSession(home, sessionID)
+		if !ok && !s.isMain(ctx, sessionID) {
+			c, ok = s.session(ctx, home, sessionID)
 		}
-		if home != "" {
-			c, ok := s.nodeSession(home, sessionID)
-			if !ok && !s.isMain(ctx, sessionID) {
-				c, ok = s.session(ctx, home, sessionID)
-			}
-			if ok && c.PermissionMode != "" {
-				switch c.PermissionMode {
-				case "bypassPermissions":
-					ceiling = capFull
-				case "default", "acceptEdits", "auto":
-					ceiling = capWorkspace
-				case "plan":
-					ceiling = capReadonly
-				}
+		if ok && c.PermissionMode != "" {
+			switch c.PermissionMode {
+			case "bypassPermissions":
+				return planCapFull
+			case "default", "acceptEdits", "auto":
+				return planCapWorkspace
+			case "plan":
+				return planCapReadonly
 			}
 		}
 	}
+	return planCapFull
+}
+
+// planCapabilityCovers says whether the caller's attested or session capability level covers every task in tasks:
+// readonly (0) covers only read-only/plan tasks, workspace (1) covers writable tasks without bypassPermissions, and
+// full (2) covers everything.
+func (s *Service) planCapabilityCovers(ctx context.Context, machine, sessionID string, tasks []PlanTask) bool {
+	ceiling := s.planCallerCapabilityCeiling(ctx, machine, sessionID)
 	for _, t := range tasks {
 		if t.Skipped {
 			continue
 		}
-		need := capWorkspace
+		need := planCapWorkspace
 		switch {
+		case t.Readonly && (t.CallerPermission == nil || *t.CallerPermission != "bypassPermissions"):
+			need = planCapReadonly
 		case t.Permission == "bypassPermissions":
-			need = capFull
-		case t.Readonly || t.Permission == "plan":
-			need = capReadonly
+			need = planCapFull
+		case t.Permission == "plan":
+			need = planCapReadonly
 		}
 		if need > ceiling {
 			return false

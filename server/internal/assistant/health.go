@@ -482,18 +482,21 @@ func (s *Service) confirmOutboundTo(ctx context.Context, machine, self, targetMa
 		if err != nil {
 			return false, "", err
 		}
-		return validInternalAnswer(ix, r), r.Outcome(), nil
-	})
-	if allowed && self != "" && home != "" {
-		// Re-check live source membership, not a caller snapshot captured before the approval wait.
-		if row, present := s.session(ctx, home, self); present {
-			if spaceOf(row) != space {
+		if !validInternalAnswer(ix, r) {
+			return false, r.Outcome(), nil
+		}
+		if self != "" && home != "" {
+			// Re-check live source membership before caching the approval, not a caller snapshot captured before the wait.
+			if row, present := s.session(ctx, home, self); present {
+				if spaceOf(row) != space {
+					return false, proto.OutcomeUnanswered, nil
+				}
+			} else if wasPresent || known {
 				return false, proto.OutcomeUnanswered, nil
 			}
-		} else if wasPresent {
-			return false, proto.OutcomeUnanswered, nil
 		}
-	}
+		return true, r.Outcome(), nil
+	})
 	return allowed, outcome, err
 }
 
