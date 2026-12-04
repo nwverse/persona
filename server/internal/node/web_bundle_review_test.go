@@ -29,6 +29,7 @@ func TestWebBundleReviewRequiresIsolatedStructuredCompletion(t *testing.T) {
 		{"unexpected tool", strings.Replace(init, `"StructuredOutput"`, `"StructuredOutput","Bash"`, 1) + "\n" + pass, extwire.WebBundleIncomplete, extwire.ReviewIsolation},
 		{"loaded MCP", strings.Replace(init, `"mcp_servers":[]`, `"mcp_servers":[{"name":"addon"}]`, 1) + "\n" + pass, extwire.WebBundleIncomplete, extwire.ReviewIsolation},
 		{"loaded plugin", strings.TrimSuffix(init, "}") + `,"plugins":[{"path":"/fixture/plugin"}]}` + "\n" + pass, extwire.WebBundleIncomplete, extwire.ReviewIsolation},
+		{"unexpected tool in turn", init + "\n" + fmt.Sprintf(`{"type":"assistant","session_id":%q,"message":{"content":[{"type":"tool_use","name":"Agent"}]}}`, id) + "\n" + pass, extwire.WebBundleIncomplete, extwire.ReviewIsolation},
 		{"other session", init + "\n" + strings.Replace(pass, id, "different-session", 1), extwire.WebBundleIncomplete, extwire.ReviewTruncated},
 		{"truncated", init + "\n" + pass[:len(pass)-1], extwire.WebBundleIncomplete, extwire.ReviewTruncated},
 		{"token limit", init + "\n" + strings.Replace(pass, `"tool_use"`, `"max_tokens"`, 1), extwire.WebBundleIncomplete, extwire.ReviewTruncated},

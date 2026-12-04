@@ -87,7 +87,7 @@ func (n *Node) runWebBundleReview(ctx context.Context, req extwire.WebBundleNode
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = dir
 	cmd.Env = append(env, "PATH="+filepath.Dir(bin)+string(os.PathListSeparator)+os.Getenv("PATH"), "CLAUDE_CONFIG_DIR="+dir,
-		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "DISABLE_AUTO_COMPACT=1", "DISABLE_AUTOUPDATER=1")
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1", "DISABLE_AUTO_COMPACT=1", "DISABLE_AUTOUPDATER=1")
 	cmd.Stdin = bytes.NewReader(input)
 	output := &cappedBuffer{max: 256 << 10}
 	cmd.Stdout = output
@@ -134,6 +134,11 @@ func (n *Node) webBundleReviewEnv(ctx context.Context, launcher string) ([]strin
 		if err != nil || l.AgentType() != "claude" {
 			return nil, false
 		}
+		clear := envClearFor(l)
+		env = slices.DeleteFunc(env, func(entry string) bool {
+			name, _, _ := strings.Cut(entry, "=")
+			return slices.Contains(clear, name)
+		})
 		env = append(env, managedEnv(l)...)
 	} else if launcher != "claude" || n.runtimeOf(launcher) != nil {
 		return nil, false
@@ -199,9 +204,14 @@ func decodeWebBundleReview(raw []byte, cliID string) extwire.WebBundleReviewResu
 			IsError    *bool                   `json:"is_error"`
 			StopReason string                  `json:"stop_reason"`
 			Structured json.RawMessage         `json:"structured_output"`
+			ParentTool string                  `json:"parent_tool_use_id"`
+			Message    json.RawMessage         `json:"message"`
 		}
 		if json.Unmarshal(line, &e) != nil || e.SessionID != cliID {
 			return incomplete(extwire.ReviewTruncated)
+		}
+		if e.ParentTool != "" || e.Type == "assistant" && !webBundleReviewToolUse(e.Message) {
+			return incomplete(extwire.ReviewIsolation)
 		}
 		if e.Type == "system" && e.Subtype == "init" {
 			if isolated || !slices.Equal(e.Tools, []string{"StructuredOutput"}) || len(e.MCPServers) != 0 || len(e.Skills) != 0 ||
@@ -229,4 +239,12 @@ func decodeWebBundleReview(raw []byte, cliID string) extwire.WebBundleReviewResu
 		return incomplete(extwire.ReviewTruncated)
 	}
 	return result
+}
+
+func webBundleReviewToolUse(raw json.RawMessage) bool {
+	type block struct{ Type, Name string }
+	var message struct{ Content []block }
+	return json.Unmarshal(raw, &message) == nil && !slices.ContainsFunc(message.Content, func(b block) bool {
+		return b.Type == "server_tool_use" || b.Type == "tool_use" && b.Name != "StructuredOutput"
+	})
 }
