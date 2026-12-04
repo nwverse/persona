@@ -72,6 +72,7 @@ export class AudioWriteQueue {
   private readonly writer: (buffer: ArrayBuffer) => Promise<number>;
   private readonly onFailure: (reason: string) => void;
   private readonly maxPendingBytes: number;
+  private readonly onWritten: ((totalWrittenBytes: number) => void) | undefined;
   private chunks: Uint8Array[] = [];
   private pendingBytes: number = 0;
   private writtenBytes: number = 0;
@@ -85,11 +86,13 @@ export class AudioWriteQueue {
   constructor(
     writer: (buffer: ArrayBuffer) => Promise<number>,
     onFailure: (reason: string) => void,
-    maxPendingBytes: number = MAX_PENDING_WRITE_BYTES
+    maxPendingBytes: number = MAX_PENDING_WRITE_BYTES,
+    onWritten?: (totalWrittenBytes: number) => void
   ) {
     this.writer = writer;
     this.onFailure = onFailure;
     this.maxPendingBytes = Math.max(4096, maxPendingBytes);
+    this.onWritten = onWritten;
   }
 
   get totalWrittenBytes(): number { return this.writtenBytes; }
@@ -164,6 +167,9 @@ export class AudioWriteQueue {
               return;
             }
             this.writtenBytes += written;
+            if (this.onWritten) {
+              try { this.onWritten(this.writtenBytes); } catch (_) {}
+            }
           } finally {
             this.pendingBytes = Math.max(0, this.pendingBytes - batchBytes);
           }
@@ -493,7 +499,13 @@ export class NativeRecording {
             this.readFailed = true;
             onLimit(reason);
           }
-        }
+        },
+        MAX_PENDING_WRITE_BYTES,
+        onSamples ? (totalWrittenBytes: number): void => {
+          if (generation === this.generation && !this.readFailed) {
+            onSamples(Math.floor(totalWrittenBytes / 2));
+          }
+        } : undefined
       );
       this.writeQueue = writeQueue;
       const listener = (data: ArrayBuffer): void => {
@@ -503,7 +515,6 @@ export class NativeRecording {
         if (this.activeBytes + bytes > MAX_RECORDING_BYTES) { this.readFailed = true; onLimit('recording_limit'); return; }
         this.activeBytes += bytes;
         if (!writeQueue.enqueue(data)) { this.readFailed = true; return; }
-        if (onSamples) { try { onSamples(Math.floor(this.activeBytes / 2)); } catch (_) {} }
         if (this.roomSpeech) {
           try { this.roomSpeech.feed(this.voiceStop || Date.now() < this.silenceUntil ? new ArrayBuffer(bytes) : data); }
           catch (_) { this.roomSpeech.release(); this.roomSpeech = undefined; this.speechFailed?.(); }

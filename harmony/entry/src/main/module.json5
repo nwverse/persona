@@ -76,6 +76,11 @@
                 "type": "text/uri-list"
               }
             ]
+          },
+          {
+            "actions": [
+              "action.ohos.push.listener"
+            ]
           }
         ],
         "orientation": "auto_rotation_unspecified",

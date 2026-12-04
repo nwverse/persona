@@ -39,7 +39,7 @@ registerHooks({
    export const LIVE_VIEW_ACTION='persona.liveview.OPEN';export const LIVE_VIEW_BACKGROUND_GRACE_MS=15000;
    export const nativeLiveView={setBackgroundGraceMs(){},async startOrUpdateRecording(){},async stopRecording(){},async receiveFleetEvent(){},async stopNow(){}};
    export const DeviceFeatures={onVoiceLifecycle:undefined};
-   export const deviceFeatures={voiceActive:false,async background(){},async foreground(){}};
+   export const deviceFeatures={voiceActive:false,async background(){},async foreground(){},async stopBackgroundVoiceIfCancelled(){}};
    export const NativeDictation={cancelActive(){s.dictationStops++;}};
    export const KnowledgeRecording={onRecordingLiveEvent:undefined,onUploadLifecycle:undefined,hasActiveCapture(){return false;},async backgroundAll(){s.recordingStops++;}};
    export const NativeRecording={onCaptureLifecycle:undefined,onPlaybackLifecycle:undefined};
@@ -47,13 +47,13 @@ registerHooks({
    export const packTranscriptSnapshot=async()=>'{}';
    export const HubTransport={setSessionPathPreference(){}};
    export const nativeNetResilience={subscribe(){return()=>{};},start(){},stop(){}};
-   export const nativeBackgroundContinuity={initialize(){},hasActiveMode(){return false;},async acquireContinuousTask(){return false;},async releaseContinuousTask(){},async runWithSuspendDelay(_r,fn){s.suspendDelays=(s.suspendDelays||0)+1;await fn();},async stopAll(){}};
+   export const nativeBackgroundContinuity={initialize(){},onTaskCancelled(){return()=>{};},hasActiveMode(){return false;},async acquireContinuousTask(){return false;},async releaseContinuousTask(){},async runWithSuspendDelay(_r,fn){s.suspendDelays=(s.suspendDelays||0)+1;await fn();},async stopAll(){}};
    export const nativePushKit={async initialize(){return false;},shutdown(){}};
    export const deviceLook={async initialize(){},async bind(owner){if(owner===undefined)s.lookUnbinds++;}};
    export const nativeEnvironment={update(){},bindWindow(){},unbindWindow(){}};
-   export const AgentViewCore={fallback:null};export function nativeAgentViews(input){return input;}
-   export const ClientModel={registerForgetHook(fn){s.forgetHooks=s.forgetHooks||[];s.forgetHooks.push(fn);s.forgetHook=async(id,ctx)=>{for(const h of s.forgetHooks)await h(id,ctx);};},registerStatusHook(fn){s.statusHooks=s.statusHooks||[];s.statusHooks.push(fn);s.statusHook=(p,w,ctx)=>{for(const h of s.statusHooks)h(p,w,ctx);};}};
-   export const client={get ready(){return s.ready;},set ready(value){s.ready=value;},appearance:0,get language(){return s.language;},announceLanguage(){s.localeAnnouncements++;},error:'',profile:{id:'',manager:''},initialize:()=>s.init,activateForeground(){s.activated++;},async foregrounded(){s.foregrounded++;},async background(){s.background++;},async shutdown(){s.background++;},async openNotification(target){s.notifications.push(target);},openXiaoYiRoute(route){s.xiaoYiRoutes.push(route);},queueContinuation(){},setPushRouteRegistered(){},handleNetworkResilienceEvent(){},trimMemory(level){s.trimmedMemory=(s.trimmedMemory||[]);s.trimmedMemory.push(level);}};
+   export const AgentViewCore={fallback:null};export function nativeAgentViews(input){return input;}export function clearAgentListSortCaches(){}
+   export const ClientModel={registerForgetHook(fn){s.forgetHooks=s.forgetHooks||[];s.forgetHooks.push(fn);s.forgetHook=async(id,ctx)=>{for(const h of s.forgetHooks)await h(id,ctx);};},registerStatusHook(fn){s.statusHooks=s.statusHooks||[];s.statusHooks.push(fn);s.statusHook=(p,w,ctx)=>{for(const h of s.statusHooks)h(p,w,ctx);};},registerMemoryTrimHook(fn){s.memoryTrimHooks=s.memoryTrimHooks||[];s.memoryTrimHooks.push(fn);}};
+   export const client={get ready(){return s.ready;},set ready(value){s.ready=value;},appearance:0,get language(){return s.language;},announceLanguage(){s.localeAnnouncements++;},error:'',profile:{id:'',manager:''},initialize:()=>s.init,activateForeground(){s.activated++;},async foregrounded(){s.foregrounded++;},async background(){s.background++;},suspendBackgroundTransport(){},async shutdown(){s.background++;},async openNotification(target){s.notifications.push(target);},openXiaoYiRoute(route){s.xiaoYiRoutes.push(route);},queueContinuation(){},setPushRouteRegistered(){},handleNetworkResilienceEvent(){},trimMemory(level){s.trimmedMemory=(s.trimmedMemory||[]);s.trimmedMemory.push(level);}};
   `};
   if(url.endsWith('.ets')||url.endsWith('.ts'))return {format:'module',shortCircuit:true,source:stripTypeScriptTypes(readFileSync(new URL(url),'utf8').replace(/@ObservedV2\s*/g,'').replace(/@Trace\s+/g,''))};
   return next(url,context);

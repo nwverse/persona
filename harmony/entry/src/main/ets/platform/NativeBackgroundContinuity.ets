@@ -1,6 +1,7 @@
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { avSession } from '@kit.AVSessionKit';
-import { bundleManager, common, wantAgent } from '@kit.AbilityKit';
+import { bundleManager, wantAgent } from '@kit.AbilityKit';
+import type { common } from '@kit.AbilityKit';
 import type { WantAgent } from '@ohos.wantAgent';
 
 export type ContinuousTaskKind = 'audio_recording' | 'audio_playback' | 'voip' | 'data_transfer';
@@ -41,6 +42,8 @@ function backgroundModeEnumFor(kind: ContinuousTaskKind): backgroundTaskManager.
  * 2. Active audio recordings (`AUDIO_RECORDING`), playback (`AUDIO_PLAYBACK` + AVSession), voice calls
  *    (`VOIP` + AVSession), and uploads (`DATA_TRANSFER`) survive screen lock & backgrounding without
  *    triggering `SYSTEM_CANCEL_AUDIO_PLAYBACK_NOT_USE_AVSESSION`.
+ * All continuous-task acquire/release/stop transitions are serialized through an internal FIFO queue
+ * so rapid acquire+release bursts can never leak a 0-lease running continuous task or AVSession.
  */
 @ObservedV2
 export class NativeBackgroundContinuity {
@@ -58,6 +61,7 @@ export class NativeBackgroundContinuity {
   private cancelCb: ((info: backgroundTaskManager.ContinuousTaskCancelInfo) => void) | undefined;
   private suspendRequestedCount: number = 0;
   private suspendCancelledCount: number = 0;
+  private opQueue: Promise<void> = Promise.resolve();
 
   initialize(context: common.UIAbilityContext): void {
     this.context = context;
@@ -85,6 +89,12 @@ export class NativeBackgroundContinuity {
     const seen = new Set<ContinuousTaskKind>();
     for (const lease of this.leases.values()) seen.add(lease.kind);
     return Array.from(seen);
+  }
+
+  private enqueueOp<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.opQueue.then(operation, operation);
+    this.opQueue = run.then((): void => undefined, (): void => undefined);
+    return run;
   }
 
   /**
@@ -126,32 +136,41 @@ export class NativeBackgroundContinuity {
     }
   }
 
-  async acquireContinuousTask(leaseKey: string, kind: ContinuousTaskKind, title: string = 'Persona'): Promise<boolean> {
-    if (!leaseKey) return false;
-    const previous = this.leases.get(leaseKey);
-    this.leases.set(leaseKey, { key: leaseKey, kind: kind, title: title || 'Persona', startedAtMs: Date.now() });
-    const ok = await this.syncContinuousTask(title || 'Persona');
-    if (!ok) {
-      if (previous) this.leases.set(leaseKey, previous);
-      else this.leases.delete(leaseKey);
-    }
-    return ok;
+  acquireContinuousTask(leaseKey: string, kind: ContinuousTaskKind, title: string = 'Persona'): Promise<boolean> {
+    return this.enqueueOp<boolean>(async (): Promise<boolean> => {
+      if (!leaseKey) return false;
+      const previous = this.leases.get(leaseKey);
+      this.leases.set(leaseKey, { key: leaseKey, kind: kind, title: title || 'Persona', startedAtMs: Date.now() });
+      const ok = await this.syncContinuousTask(title || 'Persona');
+      if (!ok) {
+        if (previous) this.leases.set(leaseKey, previous);
+        else this.leases.delete(leaseKey);
+        if (!this.needsAudioSession()) {
+          await this.destroyAVSession();
+        }
+      }
+      return ok;
+    });
   }
 
-  async releaseContinuousTask(leaseKey: string): Promise<void> {
-    if (!this.leases.has(leaseKey)) return;
-    this.leases.delete(leaseKey);
-    if (this.leases.size === 0) {
+  releaseContinuousTask(leaseKey: string): Promise<void> {
+    return this.enqueueOp<void>(async (): Promise<void> => {
+      if (!this.leases.has(leaseKey)) return;
+      this.leases.delete(leaseKey);
+      if (this.leases.size === 0) {
+        await this.stopContinuousTaskAndSession();
+        return;
+      }
+      await this.syncContinuousTask('Persona');
+    });
+  }
+
+  stopAll(): Promise<void> {
+    return this.enqueueOp<void>(async (): Promise<void> => {
+      this.leases.clear();
       await this.stopContinuousTaskAndSession();
-      return;
-    }
-    await this.syncContinuousTask('Persona');
-  }
-
-  async stopAll(): Promise<void> {
-    this.leases.clear();
-    await this.stopContinuousTaskAndSession();
-    this.unregisterCancelListener();
+      this.unregisterCancelListener();
+    });
   }
 
   private needsAudioSession(): avSession.AVSessionType | undefined {
@@ -194,6 +213,7 @@ export class NativeBackgroundContinuity {
       return true;
     } catch (_) {
       this.lastError = 'avsession_unavailable';
+      await this.destroyAVSession();
       return false;
     }
   }
@@ -250,6 +270,7 @@ export class NativeBackgroundContinuity {
     const agent = await this.buildWantAgent();
     if (!agent) {
       this.lastError = 'want_agent_unavailable';
+      if (!this.continuousRunning) await this.destroyAVSession();
       return false;
     }
 
@@ -305,7 +326,9 @@ export class NativeBackgroundContinuity {
         const active = this.activeModes();
         this.continuousRunning = false;
         this.leases.clear();
-        this.destroyAVSession().catch(() => {});
+        this.enqueueOp<void>(async (): Promise<void> => {
+          await this.destroyAVSession();
+        }).catch(() => {});
         const reason = typeof info?.reason === 'number' ? info.reason : -1;
         for (const listener of this.cancelListeners) {
           try { listener(reason, active); } catch (_) {}

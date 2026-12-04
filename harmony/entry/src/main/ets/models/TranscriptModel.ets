@@ -535,6 +535,7 @@ export class TranscriptModel {
   private writeSnapshotPayload(payload: string, sequence: number): Promise<void> {
     if (sequence !== this.persistSequence) return Promise.resolve();
     if (payload === this.lastPersistedPayload) return Promise.resolve();
+    this.lastPersistedPayload = '';
     this.lastPersistAt = Date.now();
     return this.local.put('transcript:' + this.key, payload).then(() => {
       if (sequence === this.persistSequence) this.lastPersistedPayload = payload;
@@ -601,12 +602,13 @@ export class TranscriptModel {
     if (!this.persistDirty) return this.pendingPersist;
     return this.persistSnapshot();
   }
-  close(): void {
-    if (!this.active) return;
+  close(): Promise<void> {
+    if (!this.active) return this.pendingPersist;
     if (this.liveSubscription && this.pendingItems) this.persistDirty = true;
-    this.flush().catch(() => {});
+    const flushed = this.flush().catch(() => {});
     this.active = false; this.clearLive(); this.publishedItems = []; this.bufferedOlder = undefined;
-    if (!this.liveSubscription) return;
+    if (!this.liveSubscription) return flushed;
     try { this.repository.transport.send(JSON.stringify(Wire.payload(['type', 'machine_id', 'session_id'], ['unsubscribe', this.row.machine, this.row.session || this.row.id]))); } catch (_) {}
+    return flushed;
   }
 }

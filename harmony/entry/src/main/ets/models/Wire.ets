@@ -130,7 +130,9 @@ function cloneJsonRecord(source: Record<string, Object>): Record<string, Object>
   const keys = Object.keys(source);
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
-    copy[key] = cloneJsonValue(source[key]);
+    const value = source[key];
+    if (value === undefined) continue;
+    copy[key] = cloneJsonValue(value);
   }
   return copy;
 }

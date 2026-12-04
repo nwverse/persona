@@ -103,12 +103,15 @@ export class NativeNetResilience {
       const netCon = connection.createNetConnection();
       this.netCon = netCon;
       netCon.on('netAvailable', (_handle: connection.NetHandle): void => {
+        if (!this.started || this.netCon !== netCon) return;
         this.handleNetAvailable();
       });
       netCon.on('netLost', (_handle: connection.NetHandle): void => {
+        if (!this.started || this.netCon !== netCon) return;
         this.handleNetLost();
       });
       netCon.on('netCapabilitiesChange', (info: connection.NetCapabilityInfo): void => {
+        if (!this.started || this.netCon !== netCon) return;
         const nextBearer = classifyNetBearers(info?.netCap?.bearerTypes);
         this.handleCapabilitiesChange(nextBearer);
       });
@@ -131,6 +134,7 @@ export class NativeNetResilience {
     let anyRegistered = false;
     try {
       const cb = (info: netHandover.HandoverInfo): void => {
+        if (!this.started) return;
         this.handleHandover(info);
       };
       netHandover.on('handoverChange', cb);
@@ -142,18 +146,25 @@ export class NativeNetResilience {
 
     try {
       const sceneCb = (scenes: Array<netQuality.NetworkScene>): void => {
+        if (!this.started) return;
         this.handleNetScenes(scenes);
       };
       netQuality.on('netSceneChange', sceneCb);
       this.sceneCb = sceneCb;
+      anyRegistered = true;
+    } catch (_) {
+      this.sceneCb = undefined;
+    }
+
+    try {
       const qosCb = (qosList: Array<netQuality.NetworkQos>): void => {
+        if (!this.started) return;
         this.handleNetQos(qosList);
       };
       netQuality.on('netQosChange', qosCb);
       this.qosCb = qosCb;
       anyRegistered = true;
     } catch (_) {
-      this.sceneCb = undefined;
       this.qosCb = undefined;
     }
     this.boostAvailable = anyRegistered;
@@ -319,11 +330,14 @@ export class NativeNetResilience {
   }
 
   private mergeEvents(existing: NetResilienceEvent, incoming: NetResilienceEvent): NetResilienceEvent {
-    // Lost or handover_complete overrides softer intermediate signals; accumulate reconnect/probe flags.
+    // Lost overrides reconnect/probe signals; trailing quality_change must never downgrade a
+    // coalesced handover_complete / bearer_change / available event within the debounce window.
     const shouldReconnect = incoming.kind === 'lost' ? false : (existing.shouldReconnect || incoming.shouldReconnect);
     const shouldProbeDirect = incoming.kind === 'lost' ? false : (existing.shouldProbeDirect || incoming.shouldProbeDirect);
+    const preserveKind = incoming.kind === 'quality_change' &&
+      (existing.kind === 'handover_complete' || existing.kind === 'bearer_change' || existing.kind === 'available');
     return {
-      kind: incoming.kind,
+      kind: preserveKind ? existing.kind : incoming.kind,
       online: incoming.online,
       bearer: incoming.bearer,
       previousBearer: existing.previousBearer,

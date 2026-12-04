@@ -276,6 +276,7 @@ export class DeviceFeatures {
   private voiceTools: Map<string, string> = new Map();
   private voiceStarting: boolean = false;
   private voiceStartVisit: number = 0;
+  private backgroundVoiceKept: boolean = false;
   private voiceCallProtocol: number = 0;
   private alarmAccess:boolean=false;
   private registeredTransport: HubTransport | undefined;
@@ -407,16 +408,31 @@ export class DeviceFeatures {
   }
 
   async foreground(): Promise<void> {
-    this.foregrounded = true; this.refreshPermissions(); await this.sync(); await this.refreshVoice();
+    this.foregrounded = true; this.backgroundVoiceKept = false; this.refreshPermissions(); await this.sync(); await this.refreshVoice();
   }
 
   async background(keepVoiceAlive: boolean = false): Promise<void> {
     this.foregrounded = false; this.cancelAll('background');
-    if (!(keepVoiceAlive && this.voiceActive)) {
-      await this.stopVoice('voice_ready', true);
+    if (keepVoiceAlive && this.voiceActive) {
+      this.backgroundVoiceKept = true;
+      return;
     }
+    this.backgroundVoiceKept = false;
+    await this.stopVoice('voice_ready', true);
     if (this.foregrounded) return;
     this.refreshPermissions(); await this.sync();
+  }
+
+  /** Stops a voice call that was intentionally kept alive in background when OS cancels the VOIP task. */
+  async stopBackgroundVoiceIfCancelled(): Promise<void> {
+    if (!this.foregrounded && (this.backgroundVoiceKept || this.voiceActive)) {
+      this.backgroundVoiceKept = false;
+      await this.stopVoice('voice_ready', true);
+      if (!this.foregrounded) {
+        this.refreshPermissions();
+        await this.sync().catch(() => {});
+      }
+    }
   }
 
   hide(): void { this.stopVoice('voice_ready').catch(() => undefined); }
@@ -512,7 +528,8 @@ export class DeviceFeatures {
     const model = this.model;
     return generation === this.voiceCallGeneration && this.voiceActive && !!model && model === this.voiceOwnerModel &&
       model.scope() === this.scopeKey && model.target() === this.targetKey && identity === this.voiceIdentity &&
-      identity === JSON.stringify([model.scope(), model.target(), this.voiceExtensionId]) && this.foregrounded;
+      identity === JSON.stringify([model.scope(), model.target(), this.voiceExtensionId]) &&
+      (this.foregrounded || this.backgroundVoiceKept);
   }
 
   private voiceCurrent(generation: number, connectionGeneration: number, identity: string): boolean {
@@ -659,6 +676,7 @@ export class DeviceFeatures {
     const stream = this.voiceTransport;
     this.voiceTransport = undefined;
     this.voiceActive = false;
+    this.backgroundVoiceKept = false;
     this.voiceMuted = false;
     if (wasVoiceActive) {
       try { DeviceFeatures.onVoiceLifecycle?.(false); } catch (_) {}

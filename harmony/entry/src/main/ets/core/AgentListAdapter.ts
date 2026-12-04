@@ -7,10 +7,39 @@ export interface AgentListAdapter {
 }
 
 const MAX_SORT_CACHE_ENTRIES: number = 32;
+const MAX_TRACKED_ADAPTER_CACHES: number = 16;
+const trackedSortCaches: Map<string, string>[] = [];
+
+/** Clears disposable sort caches across active `CoreAgentListAdapter` instances on memory pressure. */
+export function clearAgentListSortCaches(): void {
+  for (let i = 0; i < trackedSortCaches.length; i++) {
+    trackedSortCaches[i].clear();
+  }
+}
+
+function emptyQuickBucketFrom(base: CoreAgentListProjection): CoreAgentListProjection {
+  const next: CoreAgentListProjection = {
+    ...base,
+    groups: [],
+    unread_shown: [],
+    filtered: [],
+    unpinned: []
+  };
+  if ('quiet_title' in base) next.quiet_title = null;
+  if ('rows' in (base as Object as Record<string, Object>)) {
+    (next as Object as Record<string, Object>)['rows'] = [];
+  }
+  return next;
+}
 
 /** The production adapter has one sorter: the shared Rust core. */
 export class CoreAgentListAdapter implements AgentListAdapter {
   private readonly sortCache = new Map<string, string>();
+
+  constructor() {
+    if (trackedSortCaches.length >= MAX_TRACKED_ADAPTER_CACHES) trackedSortCaches.shift();
+    trackedSortCaches.push(this.sortCache);
+  }
 
   clearCache(): void {
     this.sortCache.clear();
@@ -58,10 +87,7 @@ export class CoreAgentListAdapter implements AgentListAdapter {
     let shownSessionsJson = baseSessionsJson;
     if (sourceFilter) {
       baseInput.sessions = selected;
-      if (base.filtered.length === 0 || (selected.length === 0 && input.kept.length === 0)) {
-        shown = { ...base, groups: [], unread_shown: [], filtered: [], unpinned: [] };
-        shownSessionsJson = '[]';
-      } else if (selected.length === input.rows.length && base.filtered.length === input.rows.length) {
+      if (selected.length === input.rows.length && base.filtered.length === input.rows.length) {
         shown = base;
       } else {
         shownSessionsJson = JSON.stringify(selected);
@@ -71,7 +97,7 @@ export class CoreAgentListAdapter implements AgentListAdapter {
       baseInput.settings['quick'] = selectedQuick;
       const quickBucketCount = typeof selectedQuick === 'string' ? Number(counts[selectedQuick] ?? -1) : -1;
       if (base.filtered.length === 0 || (quickBucketCount === 0 && input.kept.length === 0)) {
-        shown = { ...base, groups: [], unread_shown: [], filtered: [], unpinned: [] };
+        shown = emptyQuickBucketFrom(base);
       } else {
         shown = this.sortEncoded('{"sessions":' + baseSessionsJson + sharedTail + ',"settings":' + JSON.stringify(baseInput.settings) + '}');
       }
@@ -96,16 +122,11 @@ export class CoreAgentListAdapter implements AgentListAdapter {
         kept: baseInput.settings['quick'] === 'all' ? [] : Array.from(owners) };
       delete settings['filter_families'];
       groupedInput = { ...baseInput, sessions, settings };
-      if (sessions.length === 0) {
-        shown = { ...shown, groups: [], filtered: [], unpinned: [], matchedMembers: members };
-        groupedSessionsJson = '[]';
-      } else {
-        groupedSessionsJson = JSON.stringify(sessions);
-        const grouped = this.sortEncoded('{"sessions":' + groupedSessionsJson + sharedTail + ',"settings":' + JSON.stringify(settings) + '}');
-        grouped.unread_shown = shown.unread_shown;
-        grouped.matchedMembers = members;
-        shown = grouped;
-      }
+      groupedSessionsJson = JSON.stringify(sessions);
+      const grouped = this.sortEncoded('{"sessions":' + groupedSessionsJson + sharedTail + ',"settings":' + JSON.stringify(settings) + '}');
+      grouped.unread_shown = shown.unread_shown;
+      grouped.matchedMembers = members;
+      shown = grouped;
     }
     if ((input.grouping === 'machine' || input.grouping === 'space') && !input.query &&
         (input.quick === 'all' || input.quick === 'needsYou') && Number(counts['needsYou']) > 0) {

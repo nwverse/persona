@@ -290,7 +290,7 @@ struct MarkdownTable {
                 .padding({ left: col === 0 ? 0 : 9, right: col === this.widths.length - 1 ? 0 : 9,
                   top: Tokens.gap, bottom: Tokens.gap })
                 .id('markdown.table.cell.' + rowIndex + '.' + col)
-            }, (_cell: MarkdownInline[], col: number) => String(col))
+            }, (cell: MarkdownInline[], col: number) => String(col) + ':' + markdownTableCellKey(cell) + ':' + (row.cellSlotIds ? (row.cellSlotIds[col] || '') : ''))
           }.width(this.total)
         }, (row: MarkdownTableRow, index: number) => String(index) + ':' + JSON.stringify(row.cells) + ':' + (row.cellSlotIds ? row.cellSlotIds.join(',') : ''))
       }.width(this.total).alignItems(HorizontalAlign.Start)

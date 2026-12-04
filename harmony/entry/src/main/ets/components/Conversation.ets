@@ -4082,7 +4082,7 @@ export struct Conversation {
                 Column() {
                   Column() { this.workBody(entry) }.width('100%').padding({ left: Tokens.page, right: Tokens.page })
                 }.width('100%')
-              }.padding({ left: Tokens.page, right: Tokens.page }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+              }.padding({ left: 0, right: 0 }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
                 .onSizeChange(() => this.followReading())
             }, { cachedCount: 4 })
             .template('process_reply', (entry: RepeatItem<ConversationLine>) => {

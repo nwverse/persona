@@ -20,7 +20,7 @@ import { LIVE_VIEW_ACTION, nativeLiveView } from '../platform/NativeLiveView';
 import { LIVE_VIEW_BACKGROUND_GRACE_MS } from '../core/FleetLiveState';
 import { Wire } from '../models/Wire';
 import { AgentViewCore } from '../models/AgentViews';
-import { nativeAgentViews } from '../core/AgentListAdapter';
+import { clearAgentListSortCaches, nativeAgentViews } from '../core/AgentListAdapter';
 import { KnowledgeRecording } from '../models/KnowledgeRecording';
 import { NativeRecording } from '../platform/NativeRecording';
 import { HubTransport } from '../platform/HubTransport';
@@ -28,6 +28,7 @@ import { packTranscriptSnapshot } from '../platform/TranscriptSnapshotWorker';
 import { nativeNetResilience } from '../platform/NativeNetResilience';
 import type { NetResilienceEvent } from '../platform/NativeNetResilience';
 import { nativeBackgroundContinuity } from '../platform/NativeBackgroundContinuity';
+import type { ContinuousTaskKind } from '../platform/NativeBackgroundContinuity';
 import { nativePushKit } from '../platform/NativePushKit';
 import type { ParsedPushMessage } from '../platform/NativePushKit';
 import { deviceLook } from '../models/DeviceLook';
@@ -61,11 +62,23 @@ export default class EntryAbility extends UIAbility {
   private pendingNotification: Record<string, Object> | undefined;
   private pendingXiaoYiRoute: string = '';
   private unsubscribeNet: (() => void) | undefined;
+  private unsubscribeTaskCancel: (() => void) | undefined;
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     // Sessions from an older manager get their five-phase view from the shared core (#15397).
     AgentViewCore.fallback = nativeAgentViews;
     TranscriptModel.snapshotPacker = packTranscriptSnapshot;
+    ClientModel.registerMemoryTrimHook((_level: number): void => { clearAgentListSortCaches(); });
     nativeBackgroundContinuity.initialize(this.context);
+    this.unsubscribeTaskCancel = nativeBackgroundContinuity.onTaskCancelled((_reason: number, activeKinds: ContinuousTaskKind[]): void => {
+      if (activeKinds.includes('audio_recording')) {
+        KnowledgeRecording.backgroundAll(false).then(() => nativeMeetingServices.setRecordingEvent('')).catch(() => {});
+        nativeLiveView.stopRecording().catch(() => {});
+      }
+      if (activeKinds.includes('voip')) {
+        deviceFeatures.stopBackgroundVoiceIfCancelled().catch(() => {});
+        if (!this.visible) client.suspendBackgroundTransport();
+      }
+    });
     nativeLiveView.setBackgroundGraceMs(LIVE_VIEW_BACKGROUND_GRACE_MS);
     this.bindContinuityHooks();
     this.unsubscribeNet = nativeNetResilience.subscribe((event: NetResilienceEvent): void => {
@@ -246,6 +259,7 @@ export default class EntryAbility extends UIAbility {
         nativeBackgroundContinuity.acquireContinuousTask('voice:active', 'voip', tr('background_task_voice_title')).catch(() => {});
       } else {
         nativeBackgroundContinuity.releaseContinuousTask('voice:active').catch(() => {});
+        if (!this.visible) client.suspendBackgroundTransport();
       }
     };
   }
@@ -292,7 +306,7 @@ export default class EntryAbility extends UIAbility {
           if (!keepRecordingAlive) nativeMeetingServices.setRecordingEvent('');
         }),
         deviceFeatures.background(keepVoiceAlive),
-        client.background()
+        client.background(keepVoiceAlive)
       ]);
     }).catch(() => {});
   }
@@ -316,6 +330,7 @@ export default class EntryAbility extends UIAbility {
     this.destroyed = true;
     this.shareGeneration++;
     if (this.unsubscribeNet) { this.unsubscribeNet(); this.unsubscribeNet = undefined; }
+    if (this.unsubscribeTaskCancel) { this.unsubscribeTaskCancel(); this.unsubscribeTaskCancel = undefined; }
     nativeNetResilience.stop();
     nativePushKit.shutdown();
     NativeRecording.onCaptureLifecycle = undefined;

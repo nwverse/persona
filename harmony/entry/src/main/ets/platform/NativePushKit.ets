@@ -1,4 +1,5 @@
-import { pushCommon, pushService } from '@kit.PushKit';
+import { pushService } from '@kit.PushKit';
+import type { pushCommon } from '@kit.PushKit';
 import type { UIAbility } from '@kit.AbilityKit';
 
 export type PushChannelType = 'DEFAULT' | 'IM' | 'VoIP' | 'BACKGROUND';
@@ -105,13 +106,24 @@ export class NativePushKit {
     }
   }
 
+  /**
+   * Binds a Hub push-token registration handler after a Hub profile connects.
+   * Only when `registerToken(token)` resolves `true` does `registered` become `true`.
+   */
+  async registerWithHub(registerToken: (token: string) => Promise<boolean>): Promise<boolean> {
+    if (!this.callbacks) this.callbacks = {};
+    this.callbacks.registerToken = registerToken;
+    if (!this.token) return false;
+    return this.applyToken(this.token);
+  }
+
   private async applyToken(token: string): Promise<boolean> {
     this.token = token;
     this.status = 'token_ready';
-    let registered = true;
+    let registered = false;
     if (this.callbacks?.registerToken) {
       try {
-        registered = await this.callbacks.registerToken(token);
+        registered = (await this.callbacks.registerToken(token)) === true;
       } catch (_) {
         registered = false;
       }

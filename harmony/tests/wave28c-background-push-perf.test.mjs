@@ -30,6 +30,12 @@ const sdkState = {
   bgCancelCb: null,
   avSessions: [],
   avFailCreate: false,
+  avFailActivate: false,
+  wantAgentFail: false,
+  bgStartGate: null,
+  bgFailStart: false,
+  stringsBound: [],
+  recWriteGate: null,
   pushToken: 'push-token-api26-abc',
   pushTokenThrow: false,
   pushChannels: new Map(),
@@ -107,7 +113,15 @@ registerHooks({
       return { format: 'module', shortCircuit: true, source: 'export const meetingAudioNetwork = { async initialize() {} };' };
     }
     if (url === 'w28c:strings') {
-      return { format: 'module', shortCircuit: true, source: 'export const tr = (k) => k;' };
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: `
+          const s = globalThis.__wave28c;
+          export const tr = (k) => k;
+          export const Strings = { bind(rm) { s.stringsBound.push(rm); } };
+        `
+      };
     }
     if (url === 'w28c:ssh-client') {
       return { format: 'module', shortCircuit: true, source: 'export class ClientModel {}' };
@@ -182,6 +196,8 @@ registerHooks({
             },
             cancelSuspendDelay(id) { s.suspendCancelled.push(id); },
             async startBackgroundRunning(_ctx, mode, _agent) {
+              if (s.bgStartGate) await s.bgStartGate;
+              if (s.bgFailStart) throw new Error('bg_start_denied');
               s.bgRunningCalls.push({ mode, avActiveAtStart: s.avSessions.some((x) => x.active && !x.destroyed) });
             },
             async updateBackgroundRunning(_ctx, modes) {
@@ -202,7 +218,10 @@ registerHooks({
                 tag, type, active: false, destroyed: false, metadata: null, playbackState: null,
                 async setAVMetadata(m) { this.metadata = m; },
                 async setAVPlaybackState(p) { this.playbackState = p; },
-                async activate() { this.active = true; },
+                async activate() {
+                  if (s.avFailActivate) throw new Error('avsession_activate_failed');
+                  this.active = true;
+                },
                 async deactivate() { this.active = false; },
                 async destroy() { this.destroyed = true; }
               };
@@ -242,6 +261,7 @@ registerHooks({
           export class LiveViewCardExtensionAbility {}
         `,
         '@kit.AbilityKit': `
+          const s = globalThis.__wave28c;
           export const common = {};
           export const abilityAccessCtrl = {
             PermissionStatus: { GRANTED: 0, DENIED: -1, NOT_DETERMINED: 1, RESTRICTED: 2 },
@@ -255,7 +275,10 @@ registerHooks({
           export const wantAgent = {
             OperationType: { START_ABILITY: 0 },
             WantAgentFlags: { UPDATE_PRESENT_FLAG: 0 },
-            async getWantAgent(info) { return info; }
+            async getWantAgent(info) {
+              if (s.wantAgentFail) throw new Error('want_agent_failed');
+              return info;
+            }
           };
         `,
         '@ohos.wantAgent': 'export {};',
@@ -288,6 +311,7 @@ registerHooks({
             openSync() { return { fd: 42 }; },
             writeSync(_fd, buf) { s.recWriteSyncCalls++; return buf.byteLength || buf.length || 0; },
             async write(_fd, buf) {
+              if (s.recWriteGate) await s.recWriteGate;
               await new Promise((r) => setImmediate(r));
               const copy = new Uint8Array(buf.byteLength);
               copy.set(new Uint8Array(buf));
@@ -344,8 +368,8 @@ registerHooks({
   }
 });
 
-const { ResourceRow } = await import('../entry/src/main/ets/models/Wire.ets');
-const { CoreAgentListAdapter } = await import('../entry/src/main/ets/core/AgentListAdapter.ts');
+const { ResourceRow, Wire } = await import('../entry/src/main/ets/models/Wire.ets');
+const { CoreAgentListAdapter, clearAgentListSortCaches } = await import('../entry/src/main/ets/core/AgentListAdapter.ts');
 const { NativeNetResilience, classifyNetBearers, resolveRcpSessionPathPreference } = await import('../entry/src/main/ets/platform/NativeNetResilience.ets');
 const { NativeBackgroundContinuity } = await import('../entry/src/main/ets/platform/NativeBackgroundContinuity.ets');
 const { NativePushKit, parsePushPayload } = await import('../entry/src/main/ets/platform/NativePushKit.ets');
@@ -376,6 +400,7 @@ test('TranscriptReducer.items caches sorted array by contentVersion, invalidates
   const firstRead = reducer.items;
   const secondRead = reducer.items;
   assert.strictEqual(firstRead, secondRead, 'repeat items reads must return the cached sorted array');
+  assert.equal(Object.isFrozen(firstRead), true, 'cached items array must be frozen against external mutation');
   assert.deepEqual(firstRead.map((i) => i.seq), [1, 2]);
 
   // Identical no-op merge keeps contentVersion and cache identity intact.
@@ -456,14 +481,15 @@ test('ResourceRow.data() memoizes JSON.parse, auto-invalidates on raw change, an
     assert.equal(d3.state, 'idle');
     assert.equal(d3.work.just_finished, false);
 
-    // ResourceRow.from pre-populates cache (0 JSON.parse calls) and JSON.stringify(row) has no cache fields.
+    // ResourceRow.from pre-populates cache (0 JSON.parse calls), strips undefined keys like JSON, and omits cache fields from JSON.stringify(row).
     parseCount = 0;
-    const source = { id: 's2', title: 'T', state: 'unread', work: { just_finished: true } };
+    const source = { id: 's2', title: 'T', state: 'unread', omitted: undefined, work: { just_finished: true } };
     const fromRow = ResourceRow.from(source, 'session');
     source.state = 'mutated-source';
     source.work.just_finished = false;
     assert.equal(fromRow.data().state, 'unread');
     assert.equal(fromRow.data().work.just_finished, true);
+    assert.equal(Wire.has(fromRow.data(), 'omitted'), false, 'undefined keys must be omitted for JSON round-trip parity');
     assert.equal(parseCount, 0, 'ResourceRow.from should populate parsed cache without calling JSON.parse');
     const serializedKeys = Object.keys(realParse(JSON.stringify(fromRow)));
     assert.equal(serializedKeys.some((k) => k.toLowerCase().includes('cache')), false);
@@ -489,9 +515,11 @@ test('CoreAgentListAdapter avoids redundant NAPI round-trips via single-pass sho
         ? req.sessions.filter((s) => s.state === 'working').map((s) => s.session_id)
         : ids;
     return JSON.stringify({
-      counts: { needsYou: needsCount, working: workingCount, unread: 0 },
+      counts: { needsYou: needsCount, working: workingCount, unread: 0, agentIntroducedUnread: 0 },
       filter_counts: { needsYou: needsCount, working: workingCount, unread: 0, backgroundWaiting: 0 },
       groups: filtered.length ? [{ id: 'state/working', title: 'Working', rows: filtered, visible_rows: filtered, folded: false }] : [],
+      rows: filtered.map((id) => ({ id })),
+      quiet_title: filtered.length ? '空闲的空间' : null,
       unread_shown: [],
       filtered
     });
@@ -532,16 +560,33 @@ test('CoreAgentListAdapter avoids redundant NAPI round-trips via single-pass sho
   assert.equal(coreCalls, 1, 'identical projection must hit LRU cache');
   assert.equal(pAll2.groups.length, 1, 'cached projection must be isolated from caller mutation');
 
-  // Empty quick bucket (needsYou === 0) -> reuses cached base AND skips 2nd pass (0 new core calls!)
+  // Empty quick bucket (needsYou === 0) -> reuses cached base, skips 2nd pass, AND clears quiet_title & rows!
   const pNeeds = adapter.project(makeInput('needsYou', rows));
   assert.equal(coreCalls, 1, 'empty quick bucket must skip 2nd core call');
   assert.deepEqual(pNeeds.groups, []);
   assert.deepEqual(pNeeds.filtered, []);
+  assert.equal(pNeeds.quiet_title, null, 'empty quick bucket must reset quiet_title to null');
+  assert.deepEqual(pNeeds.rows, [], 'empty quick bucket must reset rows to []');
 
   // Switching to terminal source filter reuses cached base -> only 1 new core call instead of 2!
   const pTerm = adapter.project(makeInput('terminal', rows));
   assert.equal(coreCalls, 2);
   assert.deepEqual(pTerm.filtered, ['s1']);
+
+  // Empty sourceFilter bucket routes through core sort so counts are zeroed accurately (no stale base.counts!)
+  const onlyTermRows = [
+    { id: 't1', raw: { session_id: 't1', machine_id: 'm1', state: 'working', pane_id: 'herdr:p1' }, source: {} }
+  ];
+  const pEmptyFeishu = adapter.project(makeInput('feishu', onlyTermRows));
+  assert.equal(pEmptyFeishu.counts.working, 0, 'empty sourceFilter must zero counts via core sort');
+  assert.equal(pEmptyFeishu.quiet_title, null);
+  assert.deepEqual(pEmptyFeishu.rows, []);
+
+  // clearAgentListSortCaches() flushes tracked adapter caches on memory pressure
+  const beforeClearCalls = coreCalls;
+  clearAgentListSortCaches();
+  adapter.project(makeInput('all', rows));
+  assert.equal(coreCalls, beforeClearCalls + 1, 'clearAgentListSortCaches must evict cached sort results');
 
   // Source filter matching ALL rows skips 2nd core call completely (1 total on cold adapter!)
   adapter.clearCache();
@@ -813,17 +858,27 @@ test('NativePushKit registers channels, updates registration state, handles unsi
   sdkState.pushToken = 'hms-push-token-xyz';
   sdkState.pushOffCalls = 0;
 
+  // Push without Hub registerToken keeps registered=false (no false-positive hasPushRoute!)
   const push = new NativePushKit();
   const registrationEvents = [];
   const received = [];
-  const ok = await push.initialize({}, {
+  const okWithoutHub = await push.initialize({}, {
     onRegistrationChange: (reg, tok) => registrationEvents.push({ reg, tok }),
     onMessage: (msg) => received.push(msg)
   });
-  assert.equal(ok, true);
-  assert.equal(push.registered, true);
+  assert.equal(okWithoutHub, false, 'local token alone without Hub registerToken must NOT mark push route registered');
+  assert.equal(push.registered, false);
+  assert.equal(push.status, 'token_ready');
   assert.equal(push.token, 'hms-push-token-xyz');
   assert.deepEqual([...sdkState.pushChannels.keys()].sort(), ['BACKGROUND', 'DEFAULT', 'IM', 'VoIP']);
+  assert.deepEqual(registrationEvents.at(-1), { reg: false, tok: 'hms-push-token-xyz' });
+
+  // Hub registration failing keeps registered=false; succeeding flips registered=true
+  assert.equal(await push.registerWithHub(async () => false), false);
+  assert.equal(push.registered, false);
+  assert.equal(await push.registerWithHub(async (tok) => tok === 'hms-push-token-xyz'), true);
+  assert.equal(push.registered, true);
+  assert.equal(push.status, 'registered');
   assert.deepEqual(registrationEvents.at(-1), { reg: true, tok: 'hms-push-token-xyz' });
 
   // Incoming IM message dispatches cleanly
@@ -849,8 +904,21 @@ test('NativePushKit registers channels, updates registration state, handles unsi
   assert.equal(bad.channel, 'BACKGROUND');
   assert.equal(bad.fleet, undefined);
 
-  // RemoteNotificationExtensionAbility scaffold returns bounded RemoteNotificationContent
+  // RemoteNotificationExtensionAbility reads localized fallback strings via resourceManager
   const ext = new PersonaRemoteNotificationAbility();
+  ext.context = {
+    resourceManager: {
+      getStringByNameSync(name) {
+        if (name === 'push_remote_notification_title') return 'Localized Persona';
+        if (name === 'push_remote_notification_body') return 'Localized update body';
+        return '';
+      }
+    }
+  };
+  const fallbackContent = await ext.onReceiveMessage({ id: 0, type: 'ALERT', data: '{}' });
+  assert.equal(fallbackContent.title, 'Localized Persona');
+  assert.equal(fallbackContent.text, 'Localized update body');
+
   const content = await ext.onReceiveMessage({
     id: 1,
     type: 'ALERT',
@@ -885,15 +953,19 @@ test('NativeLiveView supports API 26 LAYOUT_TYPE_CUSTOM, Recording LiveView, Per
   assert.equal(fleetPayload.liveViewData.primary.layoutData.layoutType, 100, 'API 26 must use LAYOUT_TYPE_CUSTOM = 100');
   assert.equal(fleetPayload.liveViewData.primary.layoutData.abilityName, LIVE_VIEW_CARD_ABILITY_NAME);
 
-  // PersonaLiveViewCardAbility renders custom parameters cleanly into pages/LiveViewCardPage
+  // PersonaLiveViewCardAbility binds Strings to extension resourceManager and renders into pages/LiveViewCardPage
+  sdkState.stringsBound = [];
   const cardAbility = new PersonaLiveViewCardAbility();
+  const mockRm = { tag: 'liveview-rm' };
+  cardAbility.context = { resourceManager: mockRm };
   const cardInfo = cardAbility.onRender({
     ...fleetPayload.liveViewData.primary.layoutData.abilityParameters,
-    'ohos.extra.param.key.colorMode': 'dark'
+    'ohos.extra.param.key.fontColor': '#FFFFFFFF'
   });
+  assert.equal(sdkState.stringsBound.includes(mockRm), true, 'PersonaLiveViewCardAbility.onRender must bind Strings');
   assert.equal(cardInfo.pagePath, 'pages/LiveViewCardPage');
   assert.equal(cardInfo.storage.get('mode'), 'fleet');
-  assert.equal(cardInfo.storage.get('colorMode'), 'dark');
+  assert.equal(cardInfo.storage.get('fontColor'), '#FFFFFFFF');
 
   // Independent Recording LiveView (id = 7002) with timer capsule + topic
   const okRec = await lv.startOrUpdateRecording({
@@ -973,21 +1045,29 @@ test('AudioWriteQueue and NativeRecording stream PCM frames asynchronously witho
   assert.equal(bpQueue.enqueue(new ArrayBuffer(4096)), false);
   assert.deepEqual(bpFailures, ['recording_write_failed']);
 
-  // End-to-end NativeRecording.start() -> readData -> stop(): ZERO writeSync calls, full async drain before close
+  // End-to-end NativeRecording.start() -> readData -> stop(): ZERO writeSync calls, onSamples fires ONLY AFTER disk write!
   sdkState.recWrites = [];
   sdkState.recWriteSyncCalls = 0;
   sdkState.recFsyncCalls = 0;
   sdkState.recCloseCalls = 0;
+  let releaseDiskWrite;
+  sdkState.recWriteGate = new Promise((r) => { releaseDiskWrite = r; });
   const rec = new NativeRecording();
   await rec.initialize({ filesDir: '/tmp/test-rec' });
   const recId = '11111111-1111-4111-8111-111111111111';
   const limits = [];
-  await rec.start({ filesDir: '/tmp/test-rec' }, recId, (r) => limits.push(r));
+  const reportedSamples = [];
+  await rec.start({ filesDir: '/tmp/test-rec' }, recId, (r) => limits.push(r), false, (samples) => reportedSamples.push(samples));
   const frameA = new Uint8Array(640).fill(7);
   const frameB = new Uint8Array(640).fill(9);
   sdkState.recCapturerReadCb(frameA.buffer);
   sdkState.recCapturerReadCb(frameB.buffer);
   assert.equal(sdkState.recWriteSyncCalls, 0, 'readData must NEVER invoke synchronous fileIo.writeSync');
+  assert.deepEqual(reportedSamples, [], 'onSamples MUST NOT fire before async fileIo.write flushes bytes to disk');
+  releaseDiskWrite();
+  sdkState.recWriteGate = null;
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(reportedSamples.at(-1), 640, 'onSamples must advance to 640 samples (1280 bytes) right after disk flush');
   const stopped = await rec.stop();
   assert.equal(limits.length, 0);
   assert.equal(stopped.bytes, 1280);
@@ -1015,31 +1095,59 @@ test('Updated UI/store files have zero setDataSync, stable ForEach keys, Repeat 
     assert.ok(src.includes('.setData('), `${rel} must call async pasteboard setData()`);
   }
 
-  // Zero bare String(index) keys in MarkdownText.ets quote/list/item ForEach
+  // Zero bare String(index) keys in MarkdownText.ets quote/list/item/table-cell ForEach
   const mdSrc = readEts('components/MarkdownText.ets');
   assert.equal(/=>\s*'quote\.'\s*\+\s*String\(index\)\)/.test(mdSrc), false);
   assert.equal(/=>\s*'list\.'\s*\+\s*String\(index\)\)/.test(mdSrc), false);
   assert.equal(/=>\s*'item\.'\s*\+\s*String\(index\)\)/.test(mdSrc), false);
+  assert.equal(/\(_cell:\s*MarkdownInline\[\],\s*col:\s*number\)\s*=>\s*String\(col\)\)/.test(mdSrc), false);
 
-  // Conversation.ets Repeat templates + API 26 RepeatMemOptStrategy
+  // Conversation.ets Repeat templates + API 26 RepeatMemOptStrategy + zero double-padded continuation outer ListItem
   const convSrc = readEts('components/Conversation.ets');
   assert.ok(convSrc.includes('.templateId('));
   assert.ok(convSrc.includes(".template('message'"));
   assert.ok(convSrc.includes('RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION'));
+  const contIdx = convSrc.indexOf(".template('continuation'");
+  const contSlice = convSrc.slice(contIdx, contIdx + 420);
+  assert.ok(contSlice.includes('.padding({ left: 0, right: 0 })'), 'continuation outer ListItem must not double-pad by 2*Tokens.page');
 
-  // EntryAbility.ets wiring for suspend delay, PushKit, NetResilience, snapshotPacker, and onMemoryLevel
+  // ClientModel.trimMemory never clears authoritative echoedMessages or sendAttempts
+  const clientSrc = readEts('models/ClientModel.ets');
+  const trimStart = clientSrc.indexOf('trimMemory(level: number): void');
+  const trimBody = clientSrc.slice(trimStart, clientSrc.indexOf('\n  }', trimStart) + 4);
+  assert.equal(trimBody.includes('echoedMessages.clear'), false, 'trimMemory must never clear echoedMessages');
+  assert.equal(trimBody.includes('sendAttempts.clear'), false, 'trimMemory must never clear sendAttempts');
+
+  // DeviceFeatures keeps voice alive in background via backgroundVoiceKept and stops cleanly on OS cancel
+  const devSrc = readEts('models/DeviceFeatures.ets');
+  assert.ok(devSrc.includes('backgroundVoiceKept'));
+  assert.ok(devSrc.includes('this.foregrounded || this.backgroundVoiceKept'));
+  assert.ok(devSrc.includes('stopBackgroundVoiceIfCancelled'));
+
+  // LiveViewCardPage uses @ComponentV2, getSharedLocalStorage, Flex wrap, and phase-specific recording badges
+  const cardPageSrc = readEts('pages/LiveViewCardPage.ets');
+  assert.ok(cardPageSrc.includes('@ComponentV2'));
+  assert.ok(cardPageSrc.includes('getSharedLocalStorage()'));
+  assert.ok(cardPageSrc.includes('Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center })'));
+  assert.ok(cardPageSrc.includes('recordingBadgeLabel()'));
+
+  // EntryAbility.ets wiring for suspend delay, PushKit, NetResilience, snapshotPacker, task cancel, and onMemoryLevel
   const entrySrc = readEts('entryability/EntryAbility.ets');
   assert.ok(entrySrc.includes('TranscriptModel.snapshotPacker = packTranscriptSnapshot'));
   assert.ok(entrySrc.includes('nativeBackgroundContinuity.runWithSuspendDelay('));
+  assert.ok(entrySrc.includes('nativeBackgroundContinuity.onTaskCancelled('));
+  assert.ok(entrySrc.includes('client.background(keepVoiceAlive)'));
   assert.ok(entrySrc.includes('nativeNetResilience.start()'));
   assert.ok(entrySrc.includes('nativePushKit.initialize('));
   assert.ok(entrySrc.includes('onMemoryLevel('));
   assert.ok(entrySrc.includes('appMemoryOptimizer.evictFilePages('));
 
-  // module.json5 + main_pages.json declarations
+  // module.json5 + main_pages.json declarations (including action.ohos.push.listener)
   const moduleJson = JSON.parse(readFileSync(new URL('../entry/src/main/module.json5', import.meta.url), 'utf8'));
   const entryAbility = moduleJson.module.abilities.find((a) => a.name === 'EntryAbility');
   assert.deepEqual(entryAbility.backgroundModes.slice().sort(), ['audioPlayback', 'audioRecording', 'dataTransfer', 'voip']);
+  const skillActions = entryAbility.skills.flatMap((sk) => sk.actions || []);
+  assert.ok(skillActions.includes('action.ohos.push.listener'), 'EntryAbility must declare action.ohos.push.listener skill');
   const extTypes = new Map(moduleJson.module.extensionAbilities.map((e) => [e.name, e.type]));
   assert.equal(extTypes.get('PersonaLiveViewCardAbility'), 'liveViewCard');
   assert.equal(extTypes.get('PersonaRemoteNotificationAbility'), 'remoteNotification');
@@ -1068,3 +1176,131 @@ test('Updated UI/store files have zero setDataSync, stable ForEach keys, Repeat 
     }
   }
 });
+
+// ---------------------------------------------------------------------------
+// 11. Review regressions: FIFO continuity queue, AVSession cleanup, coalesce priority, TranscriptModel revert/close flush
+// ---------------------------------------------------------------------------
+test('NativeBackgroundContinuity serializes rapid acquire+release and cleans up AVSession on activate/wantAgent/start failures', async () => {
+  sdkState.bgRunningCalls = [];
+  sdkState.bgUpdatedCalls = [];
+  sdkState.bgStopped = 0;
+  sdkState.avSessions = [];
+  sdkState.avFailCreate = false;
+  sdkState.avFailActivate = false;
+  sdkState.wantAgentFail = false;
+  sdkState.bgFailStart = false;
+
+  const continuity = new NativeBackgroundContinuity();
+  continuity.initialize({});
+
+  // Rapid acquire + release while startBackgroundRunning is gated -> serialized FIFO, zero 0-lease leak!
+  let releaseStart;
+  sdkState.bgStartGate = new Promise((r) => { releaseStart = r; });
+  const acqPromise = continuity.acquireContinuousTask('race:1', 'audio_playback', 'Track');
+  const relPromise = continuity.releaseContinuousTask('race:1');
+  releaseStart();
+  sdkState.bgStartGate = null;
+  assert.equal(await acqPromise, true);
+  await relPromise;
+  assert.equal(continuity.continuousRunning, false, 'serialized release after acquire must stop continuous task');
+  assert.equal(continuity.avSessionActive, false);
+  assert.equal(sdkState.bgStopped, 1);
+  assert.equal(sdkState.avSessions.at(-1).destroyed, true);
+
+  // activate() throws -> AVSession destroyed cleanly (zero leak)
+  sdkState.avFailActivate = true;
+  assert.equal(await continuity.acquireContinuousTask('fail:act', 'audio_playback', 'Track'), false);
+  assert.equal(sdkState.avSessions.at(-1).destroyed, true, 'AVSession must be destroyed when activate() throws');
+  sdkState.avFailActivate = false;
+
+  // wantAgent fails -> AVSession destroyed cleanly (zero leak)
+  sdkState.wantAgentFail = true;
+  assert.equal(await continuity.acquireContinuousTask('fail:agent', 'audio_playback', 'Track'), false);
+  assert.equal(sdkState.avSessions.at(-1).destroyed, true, 'AVSession must be destroyed when buildWantAgent fails');
+  sdkState.wantAgentFail = false;
+
+  // startBackgroundRunning throws -> AVSession destroyed cleanly after rollback
+  sdkState.bgFailStart = true;
+  assert.equal(await continuity.acquireContinuousTask('fail:start', 'voip', 'Voice'), false);
+  assert.equal(sdkState.avSessions.at(-1).destroyed, true, 'AVSession must be destroyed when startBackgroundRunning fails');
+  sdkState.bgFailStart = false;
+
+  await continuity.stopAll();
+});
+
+test('NativeNetResilience preserves handover_complete over trailing quality_change and ignores callbacks after stop()', async () => {
+  sdkState.netListeners.clear();
+  const resilience = new NativeNetResilience();
+  resilience.setCoalesceMs(25);
+  const events = [];
+  resilience.subscribe((ev) => events.push(ev));
+  resilience.start();
+
+  // Burst: handoverComplete followed immediately by netSceneChange within coalesce window
+  sdkState.boostHandoverCb({ handoverComplete: { pathTypeChanged: true, reEstAction: 1 } });
+  sdkState.boostSceneCb([{ scene: 'frequentHandover' }]);
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(events.length, 1);
+  assert.equal(events[0].kind, 'handover_complete', 'trailing quality_change must NOT downgrade handover_complete');
+  assert.equal(events[0].shouldReconnect, true);
+  assert.equal(events[0].preferredPath, 'mptcp');
+
+  // Late callback fired after stop() must be ignored
+  const staleNetAvailable = sdkState.netListeners.get('netAvailable');
+  resilience.stop();
+  staleNetAvailable({ netId: 99 });
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(events.length, 1, 'callbacks firing after stop() must be ignored');
+});
+
+test('TranscriptModel revert write is not skipped while intermediate write is pending and close() awaits pendingItems flush', async () => {
+  const puts = [];
+  let releasePut;
+  const put2Gate = new Promise((r) => { releasePut = r; });
+  let putIndex = 0;
+  let putChain = Promise.resolve();
+  const model = new TranscriptModel(
+    { machine: 'm1', session: 's1', id: 's1' },
+    { async call() { return { items: [], history: 'h1', to_seq: 0, has_more: false }; }, transport: { send() {} } },
+    {
+      async get() { return ''; },
+      put(_k, v) {
+        const idx = ++putIndex;
+        const step = putChain.then(async () => {
+          if (idx === 2) await put2Gate;
+          puts.push(JSON.parse(v));
+        });
+        putChain = step;
+        return step;
+      }
+    },
+    'revert-k',
+    () => {},
+    () => {}
+  );
+
+  // Initial state A written and committed
+  model.receive({ type: 'items_replace', machine_id: 'm1', session_id: 's1', history: 'h1', to_seq: 1, items: [{ id: '1#0', seq: 1, role: 'user', kind: 'text', text: 'A' }] });
+  await model.flush();
+  assert.equal(puts.length, 1);
+  assert.equal(puts[0].items[0].text, 'A');
+
+  // Intermediate state B queued (put #2 blocks) -> lastPersistedPayload must be cleared immediately
+  model.receive({ type: 'items_replace', machine_id: 'm1', session_id: 's1', history: 'h1', to_seq: 1, items: [{ id: '1#0', seq: 1, role: 'user', kind: 'text', text: 'B' }] });
+  // Rapid revert back to A before put #2 completes -> MUST NOT be skipped!
+  model.receive({ type: 'items_replace', machine_id: 'm1', session_id: 's1', history: 'h1', to_seq: 1, items: [{ id: '1#0', seq: 1, role: 'user', kind: 'text', text: 'A' }] });
+  if (releasePut) releasePut();
+  await model.flush();
+  assert.equal(puts.at(-1).items[0].text, 'A');
+  assert.equal(puts.length >= 3, true, 'revert write back to A must not be skipped while B was in flight');
+
+  // Held history reading + incoming live item sets pendingItems -> close() must return promise awaiting flush!
+  const releaseHistory = model.holdHistoryRendering();
+  model.receive({ type: 'items', machine_id: 'm1', session_id: 's1', history: 'h1', from_seq: 1, to_seq: 2, items: [{ id: '2#0', seq: 2, role: 'assistant', kind: 'text', text: 'held-tail' }] });
+  const beforeClose = puts.length;
+  await model.close();
+  releaseHistory();
+  assert.equal(puts.length, beforeClose + 1, 'close() must flush pendingItems before resolving');
+  assert.equal(puts.at(-1).items.length, 2);
+});
+

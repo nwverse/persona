@@ -371,7 +371,7 @@ export class TranscriptReducer {
     if (this.cachedItems !== null && this.cachedItemsVersion === this._contentVersion) {
       return this.cachedItems;
     }
-    const sorted = [...this.byId.values()].sort(compareItems);
+    const sorted = Object.freeze([...this.byId.values()].sort(compareItems));
     this.cachedItems = sorted;
     this.cachedItemsVersion = this._contentVersion;
     return sorted;
