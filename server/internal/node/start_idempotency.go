@@ -113,6 +113,7 @@ func (n *Node) startRequestStatus(ctx context.Context, key proto.StartIdempotenc
 	if err != nil {
 		return proto.StartStatus{}, &rpc.Error{Code: "invalid_params", Message: err.Error()}
 	}
+	expired := time.Since(issued) >= proto.StartIdempotencyKeep
 	n.startRequests.mu.Lock()
 	running := n.startRequests.running[key] != nil
 	n.startRequests.mu.Unlock()
@@ -160,7 +161,7 @@ func (n *Node) startRequestStatus(ctx context.Context, key proto.StartIdempotenc
 	}
 	// The computer's clock must also have closed this key's launch window.
 	// A request still in transit cannot be allowed to start alongside a retry.
-	return proto.StartStatus{State: proto.StartStatusUnknown, RetrySafe: time.Since(issued) >= proto.StartIdempotencyKeep}, nil
+	return proto.StartStatus{State: proto.StartStatusUnknown, RetrySafe: expired}, nil
 }
 
 func startPrunedThrough(name string) (int64, bool) {

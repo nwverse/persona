@@ -150,6 +150,7 @@ func TestStartIdempotencyPruningPreservesUncertaintyAndSessionIdentity(t *testin
 	}
 	fresh := proto.NewStartIdempotencyKey(now)
 	raw, err = nodeCall(t, restarted, proto.MethodStartStatus, proto.StartStatusParams{IdempotencyKey: fresh})
+	status = proto.StartStatus{}
 	if err != nil || json.Unmarshal(raw, &status) != nil || status.State != proto.StartStatusUnknown || status.RetrySafe {
 		t.Fatalf("a fresh key can still dispatch: %s, %v", raw, err)
 	}
