@@ -1401,8 +1401,8 @@ func watchSignals(t Todo, agents []proto.Session, now time.Time, groups ...super
 	if v == nil || t.DoneAt != nil {
 		return nil
 	}
-	if g, ok := supervisorFollowUpSignal(t, agents, now); ok {
-		return []superviseSignal{g}
+	if signals := supervisorFollowUpSignals(t, agents, now); len(signals) > 0 {
+		return signals
 	}
 	switch v.state(t) {
 	case reviewClosing, reviewUserCheck:

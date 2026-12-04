@@ -9,13 +9,14 @@ import (
 
 const supervisorFollowUpAfter = 15 * time.Minute
 
-// supervisorFollowUpSignal uses the persisted assignment ledger, independently of report delivery and the judge.
+// supervisorFollowUpSignals uses the persisted assignment ledger, independently of report delivery and the judge.
 // A fresh assignment does not settle the owner's outstanding verification, but its stopped worker still needs supervision.
-func supervisorFollowUpSignal(t Todo, agents []proto.Session, now time.Time) (superviseSignal, bool) {
+func supervisorFollowUpSignals(t Todo, agents []proto.Session, now time.Time) []superviseSignal {
 	v := t.Supervision
 	if v == nil || t.DoneAt != nil {
-		return superviseSignal{}, false
+		return nil
 	}
+	var signals []superviseSignal
 	for _, c := range currentTaskAgents(agents, supersededAgents(t, agents)) {
 		if c.Status != proto.StatusIdle && c.Status != proto.StatusDone && c.Status != proto.StatusBlocked && c.Status != proto.StatusInterrupted {
 			continue
@@ -39,7 +40,9 @@ func supervisorFollowUpSignal(t Todo, agents []proto.Session, now time.Time) (su
 			continue
 		}
 		text := strings.ToLower(c.LastText)
-		waiting := c.AwaitsReply || reportedWaitIntent(text) && (strings.Contains(text, "supervisor") || strings.Contains(text, "主管") || strings.Contains(text, "主对话") || strings.Contains(text, "上司") || strings.Contains(text, "your decision") || strings.Contains(text, "your reply") || strings.Contains(text, "your approval")) || strings.Contains(text, "等主管") || strings.Contains(text, "等你回复") || strings.Contains(text, "等您回复") || strings.Contains(text, "等你确认") || strings.Contains(text, "等你拍板") // i18n-ignore: literal worker output, not UI copy.
+		// An explicit request for a decision need not literally say "wait" or set a native question flag.
+		decisionRequest := containsAny(text, []string{"请主管", "请主对话", "请上司", "please decide", "please approve", "please confirm"}) && containsAny(text, []string{"决定", "确认", "拍板", "批准", "decide", "approve", "confirm"})                                                                                                                                                                                                                                                                                                            // i18n-ignore: literal worker output, not UI copy.
+		waiting := c.AwaitsReply || (reportedWaitIntent(text) || decisionRequest) && (strings.Contains(text, "supervisor") || strings.Contains(text, "主管") || strings.Contains(text, "主对话") || strings.Contains(text, "上司") || strings.Contains(text, "your decision") || strings.Contains(text, "your reply") || strings.Contains(text, "your approval")) || strings.Contains(text, "等主管") || strings.Contains(text, "等你回复") || strings.Contains(text, "等您回复") || strings.Contains(text, "等你确认") || strings.Contains(text, "等你拍板") // i18n-ignore: literal worker output, not UI copy.
 		freshCheckWork := v.state(t) == reviewUserCheck || v.state(t) == reviewPending
 		if !waiting && !freshCheckWork {
 			continue
@@ -51,11 +54,11 @@ func supervisorFollowUpSignal(t Todo, agents []proto.Session, now time.Time) (su
 		if now.Sub(since) < supervisorFollowUpAfter {
 			continue
 		}
-		return superviseSignal{Todo: t.ID, Machine: c.MachineID, Session: c.SessionID, Kind: sigIdle,
+		signals = append(signals, superviseSignal{Todo: t.ID, Machine: c.MachineID, Session: c.SessionID, Kind: sigIdle,
 			Key:    "supervisor-follow-up:" + c.SessionID + "@" + assigned.UTC().Format(time.RFC3339Nano),
-			Detail: c.LastText, At: since.Add(supervisorFollowUpAfter)}, true
+			Detail: c.LastText, At: since.Add(supervisorFollowUpAfter)})
 	}
-	return superviseSignal{}, false
+	return signals
 }
 
 // supervisorFollowUp is a decision backstop, not routine noise or a turn judgment.

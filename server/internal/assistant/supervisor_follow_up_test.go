@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +10,141 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// This sanitized fixture preserves the assignment, stop, reply-notice, and unanswered-decision ordering of the drill.
+func TestSupervisorFollowUpDecisionQuestionAfterReplyNotice(t *testing.T) {
+	var fixture struct {
+		AssignedAt    time.Time `json:"assigned_at"`
+		StoppedAt     time.Time `json:"stopped_at"`
+		ReplyNoticeAt time.Time `json:"reply_notice_at"`
+		ReviewedAt    time.Time `json:"reviewed_at"`
+		CheckAt       time.Time `json:"check_at"`
+		Questions     []string  `json:"questions"`
+	}
+	raw, err := os.ReadFile("testdata/supervisor_follow_up_decision.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	for _, question := range fixture.Questions {
+		t.Run(question, func(t *testing.T) {
+			v := &Supervision{Supervisor: "parent", Reviews: []TaskReview{{At: fixture.ReviewedAt}}}
+			v.recordAssignment("box", "worker-b", fixture.AssignedAt)
+			todo := Todo{ID: "todo_decision_question", Supervision: supervisionFromRow(v.row("todo_decision_question")), Agents: []TodoAgent{{MachineID: "box", SessionID: "worker-b"}}}
+			worker := proto.Session{MachineID: "box", SessionID: "worker-b", Status: proto.StatusDone, UpdatedAt: fixture.StoppedAt, LastText: question, AwaitsReply: false}
+			s, _ := newQuietService(t)
+			s.stopSuperviseTimers()
+			// A delivered reply notice is not a task review or an answer to the worker's decision request.
+			reply := superviseSignal{Todo: todo.ID, Kind: sigAgentSendReplies, To: "parent", Key: "reply-notice"}
+			if out, _, _, err := s.reserveSupervision(t.Context(), []prompts.SuperviseEntry{{ID: todo.ID, Kind: reply.Kind}}, []superviseSignal{reply}, fixture.ReplyNoticeAt); err != nil || len(out) != 1 {
+				t.Fatalf("reply notice: %d, %v", len(out), err)
+			}
+			before := fixture.StoppedAt.Add(15*time.Minute - time.Nanosecond)
+			for _, g := range watchSignals(todo, []proto.Session{worker}, before) {
+				if g.supervisorFollowUp() {
+					t.Fatal("decision question woke before fifteen quiet minutes")
+				}
+			}
+			signals := watchSignals(todo, []proto.Session{worker}, fixture.CheckAt)
+			if len(signals) != 1 || !signals[0].supervisorFollowUp() || signals[0].Session != worker.SessionID {
+				t.Fatalf("unanswered decision lost after reply notice: %+v", signals)
+			}
+			g := signals[0]
+			if !g.immediate() || supervisionTriageEligible(g) || turnSignalKind(g) || routineSupervisionSuppressed(todo, g, fixture.CheckAt) {
+				t.Fatal("decision question was delayed, triaged, judged, or muted")
+			}
+			if out, _, _, err := s.reserveSupervision(t.Context(), []prompts.SuperviseEntry{{ID: todo.ID, Kind: g.Kind, AgentID: g.Session, Last: worker.LastText}}, signals, fixture.CheckAt); err != nil || len(out) != 1 {
+				t.Fatalf("reply notification suppressed later follow-up: %d, %v", len(out), err)
+			}
+		})
+	}
+}
+
+func TestSupervisorFollowUpWorkersAndAssignmentsAreIndependent(t *testing.T) {
+	now := time.Now().UTC()
+	assigned := now.Add(-20 * time.Minute)
+	v := &Supervision{Supervisor: "parent"}
+	v.recordAssignment("box", "worker-a", assigned)
+	v.recordAssignment("box", "worker-b", assigned.Add(time.Second))
+	v.recordAssignment("box", "worker-recent", now.Add(-5*time.Minute))
+	todo := Todo{ID: "todo_independent_waiters", Supervision: v}
+	agents := []proto.Session{
+		{MachineID: "box", SessionID: "worker-a", Status: proto.StatusDone, UpdatedAt: assigned.Add(time.Minute), LastText: "Waiting for the supervisor to decide."},
+		{MachineID: "box", SessionID: "worker-recent", Status: proto.StatusDone, UpdatedAt: now.Add(-4 * time.Minute), LastText: "Waiting for the supervisor to decide."},
+		{MachineID: "box", SessionID: "worker-b", Status: proto.StatusDone, UpdatedAt: assigned.Add(time.Minute), LastText: "Waiting for the supervisor to decide."},
+	}
+	for _, c := range agents {
+		todo.Agents = append(todo.Agents, TodoAgent{MachineID: c.MachineID, SessionID: c.SessionID})
+	}
+	signals := watchSignals(todo, agents, now)
+	if len(signals) != 2 || signals[0].Session != "worker-a" || signals[1].Session != "worker-b" {
+		t.Fatalf("first worker hid another overdue worker or woke a fresh assignment: %+v", signals)
+	}
+	st := &memStore{}
+	reserve := func(s *Service, gs []superviseSignal, at time.Time) []superviseSignal {
+		t.Helper()
+		if err := s.ensureTodosLoaded(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		s.todos.mu.Lock()
+		s.todos.todos[todo.ID] = &todo
+		s.todos.mu.Unlock()
+		entries := make([]prompts.SuperviseEntry, len(gs))
+		rendered := map[[2]string]string{}
+		for i, g := range gs {
+			entries[i] = prompts.SuperviseEntry{ID: todo.ID, Kind: g.Kind, AgentID: g.Session, Last: "Waiting for the supervisor to decide."}
+			key, _ := digestFingerprint(entries[i], g)
+			rendered[[2]string{g.id(), g.Key}] = key
+		}
+		_, kept, _, err := s.reserveSupervision(t.Context(), entries, gs, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.supervise.mu.Lock()
+		s.ackSupervisionDedupLocked(t.Context(), kept, rendered)
+		s.supervise.mu.Unlock()
+		return kept
+	}
+	s, _ := newQuietServiceOn(t, st)
+	if kept := reserve(s, signals[:1], now); len(kept) != 1 {
+		t.Fatal("first worker was not delivered")
+	}
+	if kept := reserve(s, watchSignals(todo, agents, now), now.Add(time.Second)); len(kept) != 1 || kept[0].Session != "worker-b" {
+		t.Fatalf("acknowledged first worker hid the second: %+v", kept)
+	}
+	restarted, _ := newQuietServiceOn(t, st)
+	todo.Supervision = supervisionFromRow(v.row(todo.ID))
+	if kept := reserve(restarted, watchSignals(todo, agents, now), now.Add(time.Minute)); len(kept) != 0 {
+		t.Fatalf("restart repeated acknowledged assignments: %+v", kept)
+	}
+	// The same words under a new assignment need their own follow-up, independently of the other worker's receipt.
+	todo.Supervision.recordAssignment("box", "worker-b", now.Add(2*time.Minute))
+	agents[2].UpdatedAt = now.Add(3 * time.Minute)
+	if kept := reserve(restarted, watchSignals(todo, agents, now.Add(19*time.Minute)), now.Add(19*time.Minute)); len(kept) != 2 || kept[0].Session != "worker-recent" || kept[1].Session != "worker-b" || kept[1].Key == signals[1].Key {
+		t.Fatalf("newly overdue worker or new assignment was suppressed: %+v", kept)
+	}
+	if kept := reserve(restarted, watchSignals(todo, agents, now.Add(20*time.Minute)), now.Add(20*time.Minute)); len(kept) != 0 {
+		t.Fatalf("same assignment repeated: %+v", kept)
+	}
+}
+
+func TestSupervisorFollowUpDoesNotTreatCompletedDecisionAsARequest(t *testing.T) {
+	now := time.Now()
+	v := &Supervision{Supervisor: "parent"}
+	v.recordAssignment("box", "worker", now.Add(-time.Hour))
+	// i18n-ignore: literal worker-output fixtures, not user-facing application strings.
+	for _, text := range []string{"主管已经决定继续，工作已完成。", "请主管查看已经完成的结果。"} {
+		todo := Todo{ID: "todo_completed_decision", Supervision: v}
+		worker := proto.Session{MachineID: "box", SessionID: "worker", Status: proto.StatusDone, UpdatedAt: now.Add(-time.Hour), LastText: text}
+		for _, g := range watchSignals(todo, []proto.Session{worker}, now) {
+			if g.supervisorFollowUp() {
+				t.Fatalf("completed decision mistaken for outstanding approval: %s", text)
+			}
+		}
+	}
+}
 
 func TestSupervisorFollowUpSurvivesUserCheckAndRestart(t *testing.T) {
 	now := time.Now().UTC()
