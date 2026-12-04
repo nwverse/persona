@@ -3,10 +3,12 @@ package larksync
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 )
 
@@ -73,6 +75,8 @@ type searchMeta struct {
 	ObjToken   string          `json:"obj_token"`
 	DocTypes   string          `json:"doc_types"`
 	URL        string          `json:"url"`
+	OwnerID    string          `json:"owner_id"`
+	CreatorID  string          `json:"creator_id"`
 	UpdateTime json.RawMessage `json:"update_time"`
 	EditTime   json.RawMessage `json:"edit_time"`
 }
@@ -137,7 +141,7 @@ func (r *run) readDocSearch(ctx context.Context) error {
 					return r.settle(ctx, resource, err)
 				}
 				pages++
-				newest, err := r.searchHits(ctx, units)
+				newest, err := r.searchHits(ctx, next.Phase, units)
 				if err != nil {
 					return r.settle(ctx, resource, err)
 				}
@@ -205,7 +209,7 @@ func (r *run) readDocSearch(ctx context.Context) error {
 				return r.settle(ctx, resource, err)
 			}
 			pages++
-			seen, err := r.searchHits(ctx, units)
+			seen, err := r.searchHits(ctx, phase, units)
 			if err != nil {
 				return r.settle(ctx, resource, err)
 			}
@@ -274,7 +278,9 @@ func (r *run) searchDocsWindow(ctx context.Context, phase int, start, end int64,
 }
 
 // searchHits reads the documents of one page of results and says the newest edit among them.
-func (r *run) searchHits(ctx context.Context, units []searchUnit) (int64, error) {
+// Phase 0 (open_time) tags documents as viewed (plus authored when owner_id/creator_id matches the binding owner);
+// phase 1 (creator_ids=[owner] + create_time) tags documents as authored.
+func (r *run) searchHits(ctx context.Context, phase int, units []searchUnit) (int64, error) {
 	const resource, entry = larksyncwire.ResDocSearch, larksyncwire.EntryDocSearch
 	var newest int64
 	for _, u := range units {
@@ -303,16 +309,26 @@ func (r *run) searchHits(ctx context.Context, units []searchUnit) (int64, error)
 		if token == "" {
 			continue
 		}
+		var sigs []string
+		if phase == 1 {
+			sigs = []string{kbwire.SignalAuthored}
+		} else {
+			sigs = []string{kbwire.SignalViewed}
+			if r.isOwner(m.OwnerID) || r.isOwner(m.CreatorID) {
+				sigs = append(sigs, kbwire.SignalAuthored)
+			}
+		}
+		sigs = kbwire.CanonicalSignals(sigs)
 		var err error
 		switch {
 		case typ == "minutes":
 			r.leads = append(r.leads, minuteLead{token: token, url: m.URL, resource: resource, entry: entry})
 		case typ == "folder":
-			err = r.walkSharedFolder(ctx, token)
+			err = r.walkSharedFolder(ctx, token, sigs)
 		case typ == "wiki":
-			err = r.searchWikiHit(ctx, token, m.URL, title)
+			err = r.searchWikiHit(ctx, token, m.URL, title, sigs)
 		case docType(typ):
-			err = r.consider(ctx, resource, entry, docCandidate{objToken: token, objType: typ, title: title, url: m.URL, edited: edited})
+			err = r.consider(ctx, resource, entry, docCandidate{objToken: token, objType: typ, title: title, url: m.URL, edited: edited, signals: sigs})
 		}
 		if err != nil {
 			return newest, err
@@ -325,8 +341,8 @@ func (r *run) searchHits(ctx context.Context, units []searchUnit) (int64, error)
 // document already held at its revision costing only the index's answer. A folder the owner may see but not list
 // (code 1061004 and the like) is passed over: the documents in it they can read are search hits of their own, and
 // one such folder must not fail the whole search every run.
-func (r *run) walkSharedFolder(ctx context.Context, folder string) error {
-	w := &driveWalk{resource: larksyncwire.ResDocSearch, entry: larksyncwire.EntryDocSearch}
+func (r *run) walkSharedFolder(ctx context.Context, folder string, signals []string) error {
+	w := &driveWalk{resource: larksyncwire.ResDocSearch, entry: larksyncwire.EntryDocSearch, signals: kbwire.CanonicalSignals(signals)}
 	if err := r.walkFolder(ctx, w, folder, driveDepthMost-sharedFolderDepth+1); err != nil && passing(err) {
 		return err
 	}
@@ -335,7 +351,7 @@ func (r *run) walkSharedFolder(ctx context.Context, folder string) error {
 
 // searchWikiHit reads the document behind a wiki node search found: the node is resolved to its obj_token (one call,
 // cached for the run), so it is the same document the wiki walk or a message link reads.
-func (r *run) searchWikiHit(ctx context.Context, node, u, title string) error {
+func (r *run) searchWikiHit(ctx context.Context, node, u, title string, signals []string) error {
 	const resource, entry = larksyncwire.ResDocSearch, larksyncwire.EntryDocSearch
 	info, ok := r.wikiNodes[node]
 	if !ok {
@@ -344,6 +360,8 @@ func (r *run) searchWikiHit(ctx context.Context, node, u, title string) error {
 				ObjToken    string `json:"obj_token"`
 				ObjType     string `json:"obj_type"`
 				Title       string `json:"title"`
+				Owner       string `json:"owner"`
+				Creator     string `json:"creator"`
 				ObjEditTime string `json:"obj_edit_time"`
 			} `json:"node"`
 		}
@@ -352,10 +370,17 @@ func (r *run) searchWikiHit(ctx context.Context, node, u, title string) error {
 			if passing(err) {
 				return err
 			}
-			r.recordUnreadableDoc(resource, entry, node, "wiki", node, u, unreadableReason(err))
+			r.recordUnreadableDoc(resource, entry, node, "wiki", node, u, unreadableReason(err), signals...)
 			return nil
 		}
-		info = wikiNodeInfo{objToken: data.Node.ObjToken, objType: strings.ToLower(data.Node.ObjType), title: data.Node.Title, edited: parseUnix(data.Node.ObjEditTime)}
+		info = wikiNodeInfo{
+			objToken: data.Node.ObjToken,
+			objType:  strings.ToLower(data.Node.ObjType),
+			title:    data.Node.Title,
+			owner:    strings.TrimSpace(data.Node.Owner),
+			creator:  strings.TrimSpace(data.Node.Creator),
+			edited:   parseUnix(data.Node.ObjEditTime),
+		}
 		r.wikiNodes[node] = info
 	}
 	switch {
@@ -370,7 +395,19 @@ func (r *run) searchWikiHit(ctx context.Context, node, u, title string) error {
 	if u == "" {
 		u = r.wikiURL(node)
 	}
-	return r.consider(ctx, resource, entry, docCandidate{objToken: info.objToken, objType: info.objType, title: cmpString(info.title, title), url: u, alias: node, edited: info.edited})
+	sigs := slices.Clone(signals)
+	if info.personal || r.isOwner(info.owner) || r.isOwner(info.creator) {
+		sigs = append(sigs, kbwire.SignalAuthored)
+	}
+	return r.consider(ctx, resource, entry, docCandidate{
+		objToken: info.objToken,
+		objType:  info.objType,
+		title:    cmpString(info.title, title),
+		url:      u,
+		alias:    node,
+		edited:   info.edited,
+		signals:  kbwire.CanonicalSignals(sigs),
+	})
 }
 
 // looseUnix reads a time a search result gives as a number or text, in seconds or milliseconds; 0 when it cannot.

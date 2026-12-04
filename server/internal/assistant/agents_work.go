@@ -125,6 +125,25 @@ const (
 	workSampleGap = 5 * time.Minute
 )
 
+// A card that asks the user only comes from a structured ask: ask_user, an Agent's own question, a permission or
+// approval request, or a rule the manager applies to a stop it can name (a model error, a usage limit, a closeout).
+// Nothing reads a reply's prose into a card. Older managers did, and their work records are only retired at the
+// boundary (retiredInferredCard), never created:
+//   - workByConversationReply marked an assistant chat's reply read as a question (#21098, withdrawn by #21630).
+//   - workByModel marks a stop the triage model classified; its questions, copied from an Agent's plain-text reply,
+//     once became a card. The model now only classifies.
+const (
+	workByConversationReply = "conversation_reply"
+	workByModel             = "model"
+	// workByRule marks a state the manager's own rules decided: the cards it asks with are its own questions.
+	workByRule = "rule"
+)
+
+// retiredInferredCard: e is an older manager's card read off a reply's prose, which is retired when work loads.
+func retiredInferredCard(e db.SessionWork) bool {
+	return e.Work.By == workByConversationReply || e.Work.By == workByModel && (e.InteractionID != "" || len(e.Work.Questions) > 0)
+}
+
 // continueText (tasks_start.go) is what goes on a turn the model service cut off, as the chat's "Retry" on an API error card.
 
 // Card answers the manager acts on itself instead of handing them to the agent: each one's default-language label,
@@ -208,13 +227,12 @@ type workBook struct {
 	// action that alone would have gone on with the session's last stop had its switch been on (actOn). Both are for
 	// the weekly setup block's counts (setup_suggest.go) and are not kept over a restart: what they cannot say is
 	// not counted.
-	told      map[[2]string]time.Time
-	would     map[[2]string]string
-	seen      map[[2]string]time.Time      // the turn whose first look was recorded
-	started   map[[2]string]time.Time      // local time of the latest turn-start event
-	formalAsk map[[2]string]formalAskEntry // formal question card (ask_user / task_review needs_user) sent in the current turn
-	viewed    map[[2]string]bool           // a view since that event
-	approved  map[[2]string]approval       // a risky next step the user said yes to, for the wait it ends
+	told     map[[2]string]time.Time
+	would    map[[2]string]string
+	seen     map[[2]string]time.Time // the turn whose first look was recorded
+	started  map[[2]string]time.Time // local time of the latest turn-start event
+	viewed   map[[2]string]bool      // a view since that event
+	approved map[[2]string]approval  // a risky next step the user said yes to, for the wait it ends
 	// answering marks cards whose answer is being delivered to the agent: a repeated callback in the send window
 	// (a redelivered webhook, a second tap, phone and watch together) is the same answer, not a second one.
 	answering map[string]bool
@@ -249,7 +267,6 @@ func (b *workBook) init() {
 		b.told = map[[2]string]time.Time{}
 		b.would = map[[2]string]string{}
 		b.seen = map[[2]string]time.Time{}
-		b.formalAsk = map[[2]string]formalAskEntry{}
 		b.started = map[[2]string]time.Time{}
 		b.viewed = map[[2]string]bool{}
 		b.approved = map[[2]string]approval{}
@@ -524,19 +541,26 @@ func (s *Service) loadWork(ctx context.Context) bool {
 	now := time.Now()
 	var forgot []db.SessionWork
 	var forgotIDs []string
-	var retiredReplyIDs []string
+	var retiredInferredIDs []string
 	cards := map[string]proto.Interaction{}
 	var up map[string]proto.Interaction
 	for i := range rows {
 		e := rows[i]
-		// Retire legacy inferred questions before either hub-card or DB restoration.
-		if e.Work.By == conversationReplyBy {
+		// Retire legacy cards read off a reply's prose before either hub-card or DB restoration.
+		if retiredInferredCard(e) {
 			if e.InteractionID != "" {
 				forgotIDs = append(forgotIDs, e.InteractionID)
-				retiredReplyIDs = append(retiredReplyIDs, e.InteractionID)
+				retiredInferredIDs = append(retiredInferredIDs, e.InteractionID)
 			}
-			e.InteractionID, e.WakeAt = "", nil
-			e.Work = proto.WorkState{TurnAt: e.TurnAt}
+			e.InteractionID, e.Work.InteractionID = "", ""
+			if e.Work.By == workByConversationReply {
+				e.WakeAt = nil
+				e.Work = proto.WorkState{TurnAt: e.TurnAt}
+			} else {
+				// The model's classification stays; its copied questions and its wait on the user go.
+				e.Work.Questions = nil
+				clearUnsupportedUserWait(&e.Work, s.lang(ctx))
+			}
 			e.UpdatedAt = now.UTC()
 			rows[i] = e
 			forgot = append(forgot, e)
@@ -596,7 +620,7 @@ func (s *Service) loadWork(ctx context.Context) bool {
 	for _, id := range forgotIDs {
 		s.recordEnd(id, "cancelled", nil) // kept pending across the restart for this (db ExpireStaleInteractions)
 	}
-	for _, id := range retiredReplyIDs {
+	for _, id := range retiredInferredIDs {
 		// The interaction inventory can restore a legacy card before work loads.
 		// Ending history alone would leave that live card keeping sessionBusy true.
 		s.finishInteraction(id)

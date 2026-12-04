@@ -1807,9 +1807,6 @@ func (s *Service) ask(ctx context.Context, ix proto.Interaction) (proto.Resoluti
 	}
 	s.questions.m[ix.ID] = q
 	s.questions.mu.Unlock()
-	if ix.ToolName == "ask_user" && ix.Kind == proto.IxQuestion {
-		s.noteFormalAsk(ctx, ix.MachineID, ix.SessionID)
-	}
 	s.publish(context.WithoutCancel(ctx))
 	defer func() {
 		s.questions.mu.Lock()
@@ -2502,6 +2499,9 @@ func kbUpdateText(args json.RawMessage) string {
 	parts := []string{u.Name, u.Status, u.Goal, u.MyRole, u.Note, u.Summary, u.Log}
 	if u.Pinned != nil {
 		parts = append(parts, *u.Pinned)
+	}
+	if u.CommunicationStyle != nil {
+		parts = append(parts, *u.CommunicationStyle)
 	}
 	parts = append(parts, u.Aliases...)
 	parts = append(parts, u.Tags...)

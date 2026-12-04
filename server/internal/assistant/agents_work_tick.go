@@ -452,7 +452,7 @@ func (s *Service) cardsUp(ctx context.Context) map[string]proto.Interaction {
 // and report their sessions over the next seconds, a node that restarted too before it has read the transcripts —
 // unless the session stays missing from its machine's list (cardSessionGone).
 func (s *Service) cardBack(v *workView, e db.SessionWork, now time.Time) (*proto.Interaction, bool) {
-	if e.Work.By == conversationReplyBy || now.After(e.TurnAt.Add(workCardTTL)) || len(e.Work.Questions) == 0 {
+	if e.Work.By == workByConversationReply || e.Work.By == workByModel || now.After(e.TurnAt.Add(workCardTTL)) || len(e.Work.Questions) == 0 {
 		return nil, false
 	}
 	c, why := s.workGuard(v, e, true)

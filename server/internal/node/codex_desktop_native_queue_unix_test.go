@@ -45,6 +45,9 @@ func TestCodexDesktopUserChatWithoutLegacySidebarEntry(t *testing.T) {
 	}
 }
 
+// fakeNativeQueueCLI is a Codex CLI whose app-server serves the thread queue. It has no model catalog: model/list (the
+// first page's id is 2) gets the error an app-server without the method gives, so a launcher model list falls back to
+// the home's models cache at once instead of waiting out launcherModelsTimeout (45 s) for an answer.
 func fakeNativeQueueCLI(t *testing.T, home, pending, reply string, dropAfterAdd bool) string {
 	t.Helper()
 	cli := filepath.Join(home, "codex")
@@ -62,6 +65,7 @@ while IFS= read -r line; do
     *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}';;
     *'"method":"thread/queue/list"'*) printf '%s\n' '{"id":2,"result":{"data":[{"clientUserMessageId":"` + pending + `"}]}}';;
     *'"method":"thread/queue/add"'*) ` + addAction + `;;
+    *'"method":"model/list"'*) printf '%s\n' '{"id":2,"error":{"code":-32601,"message":"Method not found"}}';;
   esac
 done
 `
