@@ -311,6 +311,7 @@
   "meet_now_here": "这台电脑正在录",
   "meet_ending": "正在结束…",
   "meet_end_failed": "没能结束录音，请再试一次。",
+  "meet_end_old_hub": "hub 还没更新，这里结束不了。请到正在录音的那台设备上结束。",
   "meet_update_waits": "有新版本，录音结束后再加载。",
   "meet_ended_elsewhere": "已在别的设备或标签页上结束。",
   "meet_now_confirm_title": "{device}已经在录了",

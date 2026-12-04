@@ -7,13 +7,14 @@
 // (#22551) tells its recorder, or ends it on the hub when the recorder is away. The row says Ending at once and goes
 // once the hub no longer lists it. A meeting another tab of this browser records (it holds the meeting's lock,
 // recorder.ts) says This computer is recording: the tab that showed it may have lost it (the recording module turned off
-// under it) or be out of sight.
+// under it) or be out of sight. That tab is also asked directly (askTabToEnd), so it ends at once and even with a hub
+// too old to end it; a meeting on another device with such a hub says so: end it on the device that records it.
 import { useEffect, useState } from "react";
 import { t } from "../../../i18n";
-import { api } from "../../../lib/api";
+import { api, ApiError } from "../../../lib/api";
 import { navigate } from "../../../lib/router";
 import { Button, Dialog, Spinner, toast, useNow } from "../../../ui/atoms";
-import { liveClock, meetingLockName } from "./meeting-parts";
+import { askTabToEnd, liveClock, meetingLockName } from "./meeting-parts";
 
 /** One meeting some device records now, as the hub lists it. */
 export interface RecordingNow {
@@ -75,16 +76,28 @@ export function useRecordingsElsewhere(own: string | undefined): RecordingNow[] 
   return own ? list.filter((x) => x.id !== own) : list;
 }
 
+/** A hub (or assistant) from before #22551 has no stop: its own 404 or 405, not the recording's `recording_not_found`. */
+function stopUnknown(e: unknown): boolean {
+  return e instanceof ApiError && (e.status === 405 || e.status === 501 || (e.status === 404 && e.code !== "recording_not_found"));
+}
+
 /** Ends meeting `id` through the hub: "ended", "stopping" (its recorder was told), or null when the hub refused or could
- *  not be reached (said in a toast). The list is read again either way. */
-export async function endElsewhere(id: string): Promise<"ended" | "stopping" | null> {
+ *  not be reached (said in a toast). One this browser records in another tab (`here`) is asked there too, at once. The
+ *  list is read again either way. */
+export async function endElsewhere(id: string, here = false): Promise<"ended" | "stopping" | null> {
+  if (here) askTabToEnd(id);
   try {
     const r = await api<{ state?: string }>(`/recordings/${id}/stop`, { method: "POST" });
     const state = r.state === "stopping" ? "stopping" : "ended";
     setTimeout(() => rereads.forEach((f) => f()), state === "stopping" ? AGAIN_MS : 0);
     return state;
-  } catch {
-    toast(t("recording.meet_end_failed"), "error");
+  } catch (e) {
+    if (here && stopUnknown(e)) {
+      // the tab was asked: it ends and lets go of the meeting, and the hub stops listing it
+      setTimeout(() => rereads.forEach((f) => f()), AGAIN_MS);
+      return "stopping";
+    }
+    toast(t(stopUnknown(e) ? "recording.meet_end_old_hub" : "recording.meet_end_failed"), "error");
     rereads.forEach((f) => f());
     return null;
   }
@@ -105,7 +118,7 @@ export function ElsewhereRows({ list }: { list: RecordingNow[] }) {
   const end = (r: RecordingNow) => {
     setAsking(null);
     setEnding((e) => ({ ...e, [r.id]: "stopping" }));
-    void endElsewhere(r.id).then((state) =>
+    void endElsewhere(r.id, r.here).then((state) =>
       setEnding((e) => {
         const next = { ...e };
         if (state) next[r.id] = state;

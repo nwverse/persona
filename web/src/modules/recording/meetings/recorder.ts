@@ -24,7 +24,7 @@ import { BASE } from "../../../lib/base";
 import { setDesktopRecording } from "../../../lib/desktop-live";
 import { holdReload } from "../../../lib/new-version";
 import { browserKeptSound, finalRefusal, finishKept, RATE, sendKept, uploadBody, type FinishOutcome, type KeptMeeting, type KeptSound } from "./kept-sound";
-import { meetingLockName } from "./meeting-parts";
+import { MEETINGS_CHANNEL, meetingLockName } from "./meeting-parts";
 import { openMeetingAudio, type MeetingAudio, type MeetingSource } from "./recorder-audio";
 import {
   DeviceMeetingController,
@@ -706,6 +706,17 @@ export function leaveRecording(): void {
     void keep(() => deps.kept.save(m));
   }
   unlock();
+}
+
+// Another tab of this browser asks to end the meeting this tab records (Elsewhere.tsx, askTabToEnd): it ends as when the
+// hub says so. Unref'd where the runtime has it (tests in Node), so the channel never keeps the process alive.
+if (typeof BroadcastChannel !== "undefined") {
+  const channel = new BroadcastChannel(MEETINGS_CHANNEL);
+  (channel as { unref?: () => void }).unref?.();
+  channel.onmessage = (e: MessageEvent) => {
+    const m = e.data as { type?: unknown; id?: unknown } | null;
+    if (m?.type === "end" && typeof m.id === "string" && m.id === current?.id) endedElsewhere();
+  };
 }
 
 if (typeof window !== "undefined") {

@@ -5,7 +5,9 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError } from "../../../lib/api";
 import { ElsewhereConfirm, ElsewhereRows, useRecordingsElsewhere, type RecordingNow } from "./Elsewhere";
+import { MEETINGS_CHANNEL } from "./meeting-parts";
 
 const hub = vi.hoisted(() => ({ answer: {} as unknown, asked: [] as unknown[] }));
 const toasts = vi.hoisted(() => [] as string[]);
@@ -86,6 +88,33 @@ describe("ending one from here", () => {
     await act(async () => {});
     expect(toasts).toHaveLength(1);
     expect(host.querySelector('[data-testid="meeting-elsewhere-end"]')).not.toBeNull();
+  });
+
+  it("says plainly when the hub is too old to end it: end it on the device that records", async () => {
+    hub.answer = (path: string) => (path.endsWith("/stop") ? new ApiError(404, "Not Found", { code: "not_found" }) : { now: [phone] });
+    await draw();
+    act(() => click('[data-testid="meeting-elsewhere-end"]'));
+    await act(async () => click('[data-testid="meeting-elsewhere-end-confirm"]'));
+    await act(async () => {});
+    expect(toasts).toEqual(["hub 还没更新，这里结束不了。请到正在录音的那台设备上结束。"]);
+    expect(host.querySelector('[data-testid="meeting-elsewhere-end"]')).not.toBeNull();
+  });
+
+  it("asks this browser's recording tab to end it at once, so even a hub too old to end it is no dead end", async () => {
+    vi.stubGlobal("navigator", { ...navigator, locks: { query: async () => ({ held: [{ name: "persona-meeting-rec-here" }] }) } });
+    const heard: unknown[] = [];
+    const tab = new BroadcastChannel(MEETINGS_CHANNEL);
+    tab.onmessage = (e) => void heard.push(e.data);
+    hub.answer = (path: string) => (path.endsWith("/stop") ? new ApiError(405, "Method Not Allowed", { code: "method_not_allowed" }) : { now: [mine] });
+    const el = await draw();
+    act(() => click('[data-testid="meeting-elsewhere-end"]'));
+    await act(async () => click('[data-testid="meeting-elsewhere-end-confirm"]'));
+    await act(async () => {});
+    await act(async () => new Promise((r) => setTimeout(r, 20)));
+    tab.close();
+    expect(heard).toEqual([{ type: "end", id: "rec-here" }]);
+    expect(toasts).toEqual([]);
+    expect(el.querySelector('[role="status"]')).not.toBeNull();
   });
 
   it("says this computer records the one another tab of this browser holds", async () => {

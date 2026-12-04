@@ -434,6 +434,17 @@ describe("ended elsewhere through the hub", () => {
     expect(r.recording()).toMatchObject({ phase: "ended", endedElsewhere: true });
   });
 
+  it("ends when another tab of this browser asks (the hub too old to end it)", async () => {
+    const h = harness();
+    const { r } = await recording(h);
+    const { MEETINGS_CHANNEL } = await import("./meeting-parts");
+    const other = new BroadcastChannel(MEETINGS_CHANNEL);
+    other.postMessage({ type: "end", id: "someone-else" });
+    other.postMessage({ type: "end", id: "0d3c2b1a-0000-4000-8000-000000000001" });
+    other.close();
+    await vi.waitFor(() => expect(r.recording()).toMatchObject({ phase: "ended", endedElsewhere: true }));
+  });
+
   it("holds the page's own reload for a new build while it records, and lets go once it ends", async () => {
     const h = harness();
     const nv = await import("../../../lib/new-version");

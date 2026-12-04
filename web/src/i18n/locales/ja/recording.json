@@ -311,6 +311,7 @@
   "meet_now_here": "このコンピュータで録音中",
   "meet_ending": "終了しています…",
   "meet_end_failed": "録音を終了できませんでした。もう一度お試しください。",
+  "meet_end_old_hub": "ハブがまだ更新されていないため、ここからは終了できません。録音しているデバイスで終了してください。",
   "meet_update_waits": "新しいバージョンがあります。録音が終わってから読み込みます。",
   "meet_ended_elsewhere": "別のデバイスまたはタブで終了しました。",
   "meet_now_confirm_title": "{device}で録音しています",
