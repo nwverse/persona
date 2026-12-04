@@ -3,6 +3,7 @@ package exttest_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -153,5 +154,59 @@ func TestCheckMCPToolsAcceptsABackendRefusal(t *testing.T) {
 	exttest.CheckMCPTools(t, mcpToolsManifest, exttest.Serve(t, prog))
 	if got := p.recorded(); !slices.Equal(got, []string{"call:mcptoolsdemo_list"}) {
 		t.Fatalf("the reachable read was called and the refused one was not recorded: %v", got)
+	}
+}
+
+// A declared read that refuses with an ordinary Go error carries no protocol code: ext/rpc.go serializes it as an
+// *ext.Error with an empty Code, and the round trip through the process protocol keeps it empty. The slice requires
+// a refusal to fail with a code other than unknown_method / no_contribution, so CheckMCPTools must reject an
+// uncoded refusal instead of accepting it as a backend-unavailable answer.
+func TestCheckMCPToolsRejectsAnUncodedRefusal(t *testing.T) {
+	ft := &failures{TB: t}
+	prog := (&mcpToolsProgram{}).program()
+	prog.Namespaces[ext.MCPToolsNamespace] = ext.Methods{
+		"call": ext.Method(func(ctx context.Context, req wire.MCPToolCallParams) (wire.MCPToolCallResult, error) {
+			if req.Contribution == "mcptoolsdemo_find" {
+				return wire.MCPToolCallResult{}, errors.New("backend unavailable")
+			}
+			return wire.MCPToolCallResult{Text: "ok"}, nil
+		}),
+		"describe": ext.Method(func(ctx context.Context, req wire.MCPToolCallParams) (wire.MCPToolDescribeResult, error) {
+			return wire.MCPToolDescribeResult{Summary: "Save the note."}, nil
+		}),
+	}.For("mcptoolsdemo_find", "mcptoolsdemo_list", "mcptoolsdemo_save")
+	exttest.CheckMCPTools(ft, mcpToolsManifest, exttest.Serve(t, prog))
+	ft.runCleanups()
+	joined := strings.Join(ft.errs, "\n")
+	if len(ft.errs) == 0 || !strings.Contains(joined, "without an error code") {
+		t.Fatalf("want a conformance failure for the uncoded refusal, got %v", ft.errs)
+	}
+	for _, e := range ft.errs {
+		if strings.Contains(e, "does not hold to schema") {
+			t.Fatalf("the probe and calls must validate against the schema via Host.Call, got a schema problem: %s", e)
+		}
+	}
+}
+
+// An explicit *ext.Error with an empty code is the same uncoded refusal on the wire and must be rejected too.
+func TestCheckMCPToolsRejectsAnEmptyCodeExtError(t *testing.T) {
+	ft := &failures{TB: t}
+	prog := (&mcpToolsProgram{}).program()
+	prog.Namespaces[ext.MCPToolsNamespace] = ext.Methods{
+		"call": ext.Method(func(ctx context.Context, req wire.MCPToolCallParams) (wire.MCPToolCallResult, error) {
+			if req.Contribution == "mcptoolsdemo_find" {
+				return wire.MCPToolCallResult{}, &ext.Error{Message: "backend unavailable"}
+			}
+			return wire.MCPToolCallResult{Text: "ok"}, nil
+		}),
+		"describe": ext.Method(func(ctx context.Context, req wire.MCPToolCallParams) (wire.MCPToolDescribeResult, error) {
+			return wire.MCPToolDescribeResult{Summary: "Save the note."}, nil
+		}),
+	}.For("mcptoolsdemo_find", "mcptoolsdemo_list", "mcptoolsdemo_save")
+	exttest.CheckMCPTools(ft, mcpToolsManifest, exttest.Serve(t, prog))
+	ft.runCleanups()
+	joined := strings.Join(ft.errs, "\n")
+	if len(ft.errs) == 0 || !strings.Contains(joined, "without an error code") {
+		t.Fatalf("want a conformance failure for the empty-code *ext.Error, got %v", ft.errs)
 	}
 }
