@@ -87,6 +87,7 @@ function fixtureHub(address: string, init?: RequestInit) {
   if (path === "/mail/accounts") return ok({ accounts: [{ id: "example-mail", email: "mail@example.com", status: "error", error: "Sign in again" }] });
   if (path === "/lark/status") return ok({ configured: true, connected: true, name: "Example Gateway" });
   if (path === "/lark/accounts") return ok({ accounts: [] });
+  if (path === "/subscriptions/-/ui") return ok({ view: { sections: [{ items: [{ type: "text", text: "Scoped source settings" }] }] } });
   if (path === "/assistant/external-source-policies") return ok({ external_ref: JSON.parse(url.searchParams.get("external_ref")!), policy: { mode: "digest", digest_interval_minutes: 60 } });
   if (path === "/assistant/external-source-bindings/summary") {
     const provider = url.searchParams.get("provider");
@@ -214,4 +215,13 @@ it("names the owning assistant in the read-only extension's Admin link", async (
   const admin = () => [...host.querySelectorAll<HTMLAnchorElement>("a")].find((link) => link.textContent?.trim() === t("settings-integrations.open_admin"));
   await wait(() => expect(admin(), host.textContent ?? "").toBeTruthy());
   expect(new URL(admin()!.href).searchParams.get("assistant")).toBe(work);
+});
+
+it.each([{ c: "imessage" }, { ext: shared }])("passes %j to the owning Sources UI even with projection support", async (state) => {
+  await render({ scope: { kind: "owned", manager: work }, view: { kind: "source", state: JSON.stringify(state) }, filter: "all" });
+  await wait(() => expect(host.textContent).toContain("Scoped source settings"));
+  expect(calls.find(({ path }) => path === "/subscriptions/-/ui")).toMatchObject({
+    owner: work, body: { state: JSON.stringify(state) },
+  });
+  expect(calls.some(({ path }) => path.startsWith(projection + "/") || path === "/subscriptions")).toBe(false);
 });

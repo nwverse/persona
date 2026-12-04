@@ -1190,6 +1190,8 @@ export interface Interaction {
   gated_command?: GatedCommandSummary;
   /** A trusted connector gate marked this as an outward write on behalf of the owner. */
   outward_write?: boolean;
+  /** The decision class from a trusted server-produced card. Older servers can omit it. */
+  decision_class?: string;
   /** The outgoing text the server lets the user edit before Allow, only for an eligible outbound send/reply card. */
   editable_text?: string;
   /** Manager-prepared sender choices for an outbound approval card, and the initial default matching the owner's configured channel identity (never auto-promoted from bot to user or to another connector's personal option). */
@@ -1420,11 +1422,25 @@ export interface MetricPoint {
   gap?: boolean;
 }
 
+/** What keeps a computer from running Agents now (#20496, docs/server/machines.md "Health problems"), in its latest
+ *  sample: a disk nearly full (used and limit are bytes, like df), the user's processes or the node's open files near
+ *  their limit. A critical one refuses Agent starts there. Older nodes send none. */
+export interface MachineProblem {
+  kind: "disk" | "processes" | "open_files" | string;
+  severity: "warning" | "critical" | string;
+  used: number;
+  limit: number;
+  mount?: string;
+  holds?: string[];
+  culprit?: string;
+  culprit_count?: number;
+}
+
 export interface MachineMetrics {
   machine_id: string;
   online: boolean;
   system?: Machine["system"];
-  latest?: { t: number; cpu?: number; load?: number; mem_used?: number; mem_total?: number; net_rx?: number; net_tx?: number; disk_used?: number; disk_total?: number; battery_percent?: number; battery_charging?: boolean; temp_c?: number };
+  latest?: { t: number; cpu?: number; load?: number; mem_used?: number; mem_total?: number; net_rx?: number; net_tx?: number; disk_used?: number; disk_total?: number; battery_percent?: number; battery_charging?: boolean; temp_c?: number; problems?: MachineProblem[] };
   points: MetricPoint[];
   /** Its tokens (docs/server/machines.md "Token usage"): absent from an older hub, or when its node never reported usage. */
   usage?: UsageCard;
