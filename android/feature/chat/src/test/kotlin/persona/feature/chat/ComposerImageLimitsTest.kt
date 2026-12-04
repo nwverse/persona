@@ -308,6 +308,22 @@ class ComposerImageLimitsTest {
         assertEquals(150L, reloaded.attachments.single().scaledBytes)
     }
 
+    @Test fun fallbackKeepsSmallPhotosIntactAndSamplesLargeInputsBeforeDecodingPixels() {
+        fun sample(width: Int, height: Int): Int {
+            var observed = 0
+            val _ = decodeComposerPhotoFallback(300) { options ->
+                if (options.inJustDecodeBounds) {
+                    options.outWidth = width
+                    options.outHeight = height
+                } else observed = options.inSampleSize
+                null
+            }
+            return observed
+        }
+        assertEquals(1, sample(600, 600))
+        assertEquals(16, sample(12_000, 8_000))
+    }
+
     @Test fun queuedPhotosUseActualScaledJpegBytesForSubsequentBodyBudgetAccounting() = runTest {
         // Build a large lossless PNG whose raw decoded byte count is far larger than its scaled JPEG output.
         val bitmap = noisyBitmap(600, 600)

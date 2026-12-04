@@ -68,6 +68,9 @@ internal const val PHOTO_JPEG_QUALITY = 75
 private const val PHOTO_JPEG_FALLBACK_QUALITY = 60
 private const val PHOTO_FALLBACK_MAX_SIDE = 1280
 
+internal fun decodeComposerPhotoFallback(maxSide: Int, decode: (BitmapFactory.Options) -> Bitmap?): Bitmap? =
+    decodeSampledBitmap(maxOf(maxSide, PHOTO_FALLBACK_MAX_SIDE), decode)
+
 /** Encodes [bitmap] as JPEG scaled to [limits.maxSide] at quality 75, stepping down if still over [limits.imageBytes]. */
 internal fun encodePhotoJpeg(bitmap: Bitmap, limits: ImageLimits = ImageLimits.Standard): ByteArray {
     val first = bitmap.jpegBytes(limits.maxSide, PHOTO_JPEG_QUALITY)
@@ -80,7 +83,7 @@ internal fun encodePhotoJpeg(bitmap: Bitmap, limits: ImageLimits = ImageLimits.S
 /** Measures the scaled JPEG size of a picked photo URI for base64 body-budget checks; null if unreadable. Call off main thread. */
 fun measurePhotoBytes(context: Context, uri: Uri, limits: ImageLimits = ImageLimits.Standard): Long? = runCatching {
     val bitmap = try { decodePhoto(context, uri, limits.maxSide) } catch (_: Exception) {
-        decodeSampledBitmap(limits.maxSide) { options ->
+        decodeComposerPhotoFallback(limits.maxSide) { options ->
             context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
         } ?: return null
     }
@@ -100,7 +103,7 @@ internal fun measurePhotoBytes(bytes: ByteArray, limits: ImageLimits = ImageLimi
             decoder.setTargetSize(maxOf(1, (info.size.width * scale).roundToInt()), maxOf(1, (info.size.height * scale).roundToInt()))
         }
     } catch (_: Exception) {
-        decodeSampledBitmap(limits.maxSide) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, it) } ?: return null
+        decodeComposerPhotoFallback(limits.maxSide) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, it) } ?: return null
     }
     try {
         encodePhotoJpeg(bitmap, limits).size.toLong()
