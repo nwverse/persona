@@ -150,7 +150,8 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		in.StartDefaults.By = "owner" // this route is full credentials only
 	}
-	before := s.settings(ctx)
+	before, readable := s.settingsLastGood(ctx)
+	before = s.effective(ctx, before)
 	if _, err := applyLabsSeen(&before, labsSeen); err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
@@ -335,6 +336,13 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if !acceptIntegrationsV2Write(w, in.IntegrationsV2, in.ExpectedIntegrationsV2) {
+		return
+	}
+	if !readable {
+		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
+		return
+	}
 	if in.Launcher != "" {
 		rec, err := s.modelRecord(ctx, "assistant")
 		if err == nil {
@@ -368,7 +376,6 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	guideChanged := false
 	errGuideChanged := errors.New("work guide setting changed")
 	errTodosV2Changed := errors.New("todos_v2 setting changed")
-	errIntegrationsV2Changed := errors.New("integrations_v2 setting changed")
 	errAgentsHighlightsChanged := errors.New("agents_highlights setting changed")
 	errTimelineHighlightsChanged := errors.New("timeline_highlights setting changed")
 	var labsSeenChanged bool
@@ -388,9 +395,6 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.TodosV2 != nil && in.ExpectedTodosV2 != nil && *in.ExpectedTodosV2 != v.todosV2On() {
 			return errTodosV2Changed
-		}
-		if in.IntegrationsV2 != nil && in.ExpectedIntegrationsV2 != nil && *in.ExpectedIntegrationsV2 != v.integrationsV2On() {
-			return errIntegrationsV2Changed
 		}
 		if in.AgentsHighlights != nil && in.ExpectedAgentsHighlights != nil && *in.ExpectedAgentsHighlights != v.agentsHighlightsOn() {
 			return errAgentsHighlightsChanged
@@ -559,9 +563,6 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.TodosV2DigestWindowMinutes != nil {
 			v.setAttentionDigest(*in.TodosV2DigestWindowMinutes, false)
 		}
-		if in.IntegrationsV2 != nil {
-			v.IntegrationsV2 = in.IntegrationsV2
-		}
 		if in.AgentsHighlights != nil {
 			v.AgentsHighlights = in.AgentsHighlights
 		}
@@ -719,12 +720,16 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}, save)
 	if err != nil {
-		if errors.Is(err, errGuideChanged) || errors.Is(err, errTodosV2Changed) || errors.Is(err, errIntegrationsV2Changed) || errors.Is(err, errAgentsHighlightsChanged) || errors.Is(err, errTimelineHighlightsChanged) {
+		if errors.Is(err, errGuideChanged) || errors.Is(err, errTodosV2Changed) || errors.Is(err, errAgentsHighlightsChanged) || errors.Is(err, errTimelineHighlightsChanged) {
 			apierr.WriteCode(w, http.StatusConflict, "configuration_conflict", err)
 			return
 		}
 		if errors.Is(err, errLabsSeenLimit) {
 			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		if errors.Is(err, errAssistantSettingsUnread) {
+			apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
 			return
 		}
 		apierr.Write(w, http.StatusInternalServerError, err)
