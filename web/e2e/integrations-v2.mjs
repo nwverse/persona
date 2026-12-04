@@ -123,8 +123,8 @@ async function scenario(browser, width, theme) {
       const { origin, pathname } = new URL(response.url());
       if (origin !== base.origin || response.status() < 400) return;
       const method = response.request().method();
-      const expected = response.status() === 404 && (method === "GET" && optionalReads.has(pathname) ||
-        method === "DELETE" && pathname.startsWith("/api/v1/push/web/"));
+      const expected = response.status() === 404 && method === "GET" &&
+        (optionalReads.has(pathname) || pathname.startsWith("/api/v1/push/web/"));
       if (!expected) errors.push(`${response.status()} ${method} ${pathname}`);
     });
     const profile = await context.request.get("/api/v1/assistant");
