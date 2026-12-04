@@ -44,7 +44,7 @@ const (
 
 // hierarchyWireLayout is the layout hash of SessionHierarchy and SessionChildren, whose members appendSession writes
 // on the row: while either differs, appendSession leaves every session to the reflect encoder, as for sessionWireLayout.
-const hierarchyWireLayout = 0xb1b3d865a58091c7
+const hierarchyWireLayout = 0xacda91a85958d68
 
 // hierarchyLayout hashes SessionHierarchy's fields, then SessionChildren's.
 func hierarchyLayout() uint64 {
@@ -363,6 +363,7 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 		if h.TopicSummary != nil {
 			w.value(`"topic_summary":`, h.TopicSummary)
 		}
+		w.str(`"execution_machine_id":`, string(h.ExecutionMachineID), true)
 	}
 	w.currentSummary(s)
 	w.boolean(legacyStartedMember, s.StartedByPersona, false) // sessionWire's legacy key (compatibility.go)

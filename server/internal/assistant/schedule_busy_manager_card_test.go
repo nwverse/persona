@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // A scheduled task's own conversation is skipped as "still on the last run" while it is on a turn or waits on something
@@ -79,7 +80,7 @@ func (r *managerCardRun) openWorkCard(t *testing.T) string {
 	}
 	w := r.workState()
 	id := r.s.openCard("server", r.stopped, w)
-	w.InteractionID = id
+	w.InteractionID = wireids.InteractionID(id)
 	r.s.work.mu.Lock()
 	r.s.work.entries[[2]string{"server", r.stopped.SessionID}] = &db.SessionWork{MachineID: "server", SessionID: r.stopped.SessionID,
 		TurnAt: r.stopped.UpdatedAt, UpdatedAt: w.At, InteractionID: id, Work: w}

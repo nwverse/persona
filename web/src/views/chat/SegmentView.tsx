@@ -32,7 +32,7 @@ import { SourceMessage } from "./SourceMessage";
 import { ContextGroup } from "./ContextGroup";
 import type { InlineBubbleContent } from "./InlineUserBubble";
 import { ForwardBlock, ForwardCards } from "./ForwardCard";
-import { AttachedPhotos } from "./AttachedPhotos";
+import { AttachedPhotos } from "./LazyPhotos";
 import { useFullText } from "./FullText";
 import { LazyFileCards, LazyReplyFiles } from "./LazyFileCards";
 import { LazyReplyPorts, LazyTurnChanges, LazyTurnImages } from "./LazyTurnExtras";

@@ -66,7 +66,7 @@ func (sw TriageSwitches) wakes(w proto.WorkState) bool {
 	switch {
 	case w.CloseoutAsk == closeoutAskPending:
 		return sw.Enabled && sw.CloseoutAsk
-	case w.On == proto.WaitTransient && w.ResetsAt == nil:
+	case w.On == proto.WaitTransient && w.ResetsAt.IsZero():
 		return sw.transientOn()
 	case !sw.Enabled:
 		return false
@@ -481,7 +481,7 @@ func (s *Service) workDB() workStore {
 // clearWorkWake removes a completed or cancelled wake and its retry display.
 // A failure that stops at the retry policy keeps its counts instead.
 func clearWorkWake(e *db.SessionWork) {
-	e.WakeAt, e.Work.WakeAt = nil, nil
+	e.WakeAt, e.Work.WakeAt = nil, time.Time{}
 	if e.Work.On == proto.WaitTransient {
 		e.Work.Attempts, e.Work.Max = 0, 0
 	}
@@ -494,7 +494,7 @@ func sameTurn(c proto.Session, turnAt time.Time) bool {
 }
 
 func workRetiredForTurn(w proto.WorkState, turnAt time.Time) bool {
-	return w.RetiredAt != nil && (w.RetiredTurnAt == nil || turnAt.Before(w.RetiredTurnAt.Add(2*time.Second)))
+	return !w.RetiredAt.IsZero() && (w.RetiredTurnAt.IsZero() || turnAt.Before(w.RetiredTurnAt.Add(2*time.Second)))
 }
 
 // retiredRetry retires a transient retry when a later stopped row no longer carries its model failure. The node has
@@ -739,7 +739,7 @@ func (s *Service) putWork(_ context.Context, e db.SessionWork) {
 	}
 	if current != nil && current.Work.Deferred && current.TurnAt.Equal(e.TurnAt) {
 		e.Work.Deferred = true
-		e.InteractionID, e.Work.InteractionID, e.WakeAt, e.Work.WakeAt = "", "", nil, nil
+		e.InteractionID, e.Work.InteractionID, e.WakeAt, e.Work.WakeAt = "", "", nil, time.Time{}
 	}
 	old, out := s.supersededCardLocked(current, e)
 	c := e
@@ -794,7 +794,7 @@ func (s *Service) putTriageWork(e db.SessionWork, generation uint64) bool {
 		return false
 	}
 	if e.Work.CI != nil && s.work.viewed[key] {
-		e.WakeAt, e.Work.WakeAt, e.Work.CI = nil, nil, nil
+		e.WakeAt, e.Work.WakeAt, e.Work.CI = nil, time.Time{}, nil
 	}
 	e.UpdatedAt = time.Now().UTC()
 	old, out := s.supersededCardLocked(current, e)
@@ -853,7 +853,7 @@ func (s *Service) workReport(ctx context.Context) *WorkReport {
 			continue // triage off: report only mechanical retries and their stopped failures
 		}
 		w := e.Work
-		w.CI, w.RetiredAt, w.RetiredTurnAt, w.CloseoutAsk = nil, nil, nil, "" // internal state stays in the manager's store
+		w.CI, w.RetiredAt, w.RetiredTurnAt, w.CloseoutAsk = nil, time.Time{}, time.Time{}, "" // internal state stays in the manager's store
 		w.TurnAt = e.TurnAt
 		r.Sessions = append(r.Sessions, SessionWork{MachineID: e.MachineID, SessionID: e.SessionID, Work: w})
 	}

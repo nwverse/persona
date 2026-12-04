@@ -1349,6 +1349,8 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 			queueErr := c.wire.call(ctx, "thread/queue/add", queueParams, &ack)
 			if queueErr == nil && ack.QueuedSubmission.ID != "" {
 				markSendQueued(ctx)
+				n.appendCodexQueueText(t.id, text)
+				n.refreshCodexQueueFromWire(c, t.id)
 				n.notifyCodex()
 				return nil
 			}
@@ -1671,7 +1673,10 @@ func (c *codexRemote) message(m codexMessage) {
 			t.title = *ev.ThreadName
 		}
 		refresh = true
-	case "thread/queue/changed", "turn/plan/updated":
+	case "thread/queue/changed":
+		refresh = true
+		c.n.refreshCodexQueueFromWire(c, ev.ThreadID) // project the queue for Web rows (#21867)
+	case "turn/plan/updated":
 		refresh = true
 	case "thread/reverted":
 		invalidateCodexPaginated(c.spec.Home)

@@ -56,7 +56,7 @@ func TestTriageNeverCardsAReplysProse(t *testing.T) {
 			for _, event := range events {
 				if event.Kind == "triaged" {
 					recorded = true
-					if event.Detail["phase"] != e.Work.Phase {
+					if event.Detail["phase"] != string(e.Work.Phase) {
 						t.Fatalf("triaged phase=%v, stored phase=%q", event.Detail["phase"], e.Work.Phase)
 					}
 				}

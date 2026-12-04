@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // ruleCard is a card the manager's own rules ask with about sid's turn on box (wakes run out, a usage limit refused
@@ -29,9 +30,9 @@ func ruleWorkCard(t *testing.T, s *Service, sid string, w proto.WorkState) proto
 	w.Phase, w.On, w.By, w.TurnAt, w.At = proto.WorkBlocked, proto.WaitUser, workByRule, c.UpdatedAt, time.Now().UTC()
 	e := db.SessionWork{MachineID: "box", SessionID: sid, TurnAt: c.UpdatedAt, Work: w}
 	e.InteractionID = s.openCard("box", c, w)
-	e.Work.InteractionID = e.InteractionID
+	e.Work.InteractionID = wireids.InteractionID(e.InteractionID)
 	s.putWork(ctx, e)
-	s.workEvent("box", sid, "triaged", map[string]any{"phase": w.Phase, "on": w.On, "by": workByRule, "line": w.Line})
+	s.workEvent("box", sid, "triaged", map[string]any{"phase": string(w.Phase), "on": w.On, "by": workByRule, "line": w.Line})
 	s.work.mu.Lock()
 	ix, ok := s.work.cards[e.InteractionID]
 	s.work.mu.Unlock()

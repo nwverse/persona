@@ -15,7 +15,16 @@ import { recommendedOptionTitle, interactionToolName } from '../models/Interacti
 import { agentPaneSource } from '../core/AgentListAdapter';
 import { herdrTabName } from '../core/SessionNaming';
 import { fastTextHash } from '../core/StreamMarkdown';
-import { WorktreeChange } from '../models/WorktreeActions';
+import { WorktreeChange, WorktreeActions } from '../models/WorktreeActions';
+import type { AgentWorktreeStatus } from '../core/AgentWorktree';
+import {
+  agentWorktreeEngineKind,
+  isWorktreeCleanupReady,
+  isWorktreeForcePromptCode,
+  worktreeCleanupLoss,
+  worktreeCleanupOffered,
+  worktreeErrorKey
+} from '../core/AgentWorktree';
 import { AgentRepositoryRows } from './AgentRepositoryRows';
 import { AgentTaskGrouping, agentTaskSectionsFor } from '../models/AgentTaskGrouping';
 import { AgentTaskSection } from '../models/AgentTaskSections';
@@ -222,6 +231,7 @@ export struct AgentListPage {
   @Param dismissSearchRevision: number = 0;
   @Param closeSpaceDismissRevision: number = 0;
   @Event onCloseSpaceOpenChange: (open: boolean) => void = () => {};
+  @Event onOpenTerminals: () => void = () => {};
   @Event onVisible: (row: ResourceRow, ratio: number) => void = () => {};
   @Param workspace: AgentWorkspace = new AgentWorkspace();
   @Param projectCatalog: ProjectCatalog = new ProjectCatalog();
@@ -304,6 +314,16 @@ export struct AgentListPage {
   @Local private closeSpaceClosing: boolean = false;
   @Local private closeSpaceError: string = '';
   private closeSpaceEpoch: number = 0;
+  @Local private wtCleanupOpen: boolean = false;
+  @Local private wtCleanupRow: ResourceRow | undefined = undefined;
+  @Local private wtCleanupAction: 'close' | 'delete' = 'close';
+  @Local private wtCleanupStatus: AgentWorktreeStatus | undefined = undefined;
+  @Local private wtCleanupRemove: boolean = false;
+  @Local private wtCleanupDeleteBranch: boolean = false;
+  @Local private wtCleanupConfirmedLoss: boolean = false;
+  @Local private wtCleanupBusy: boolean = false;
+  @Local private wtCleanupError: string = '';
+  @Local private wtCleanupSessionEnded: boolean = false;
   private personalAgentSerial: number = 0;
   private filterReady: boolean = false;
   private filterNodeId: string = 'agents.filters.' + util.generateRandomUUID();
@@ -736,24 +756,256 @@ export struct AgentListPage {
 
   private confirmClose(row: ResourceRow): void {
     if (!this.workspace.canClose(row) || this.workspace.busy) return;
-    const scope = this.model.scope(), generation = this.model.connectionGeneration(), key = row.key(), admitted = this.workspace.actionTicket(row);
+    const data = row.data();
+    const wtPath = Wire.text(data, 'worktree') || row.path || Wire.text(data, 'cwd');
+    const machine = row.machine || Wire.text(data, 'machine_id');
+    const owner = this.model.directoryOwnerFor(row) || this.model;
+    if (this.wtCleanupOpen === false && wtPath && machine && owner.connected && !Wire.bool(data, 'assistant')) {
+      void this.beginSessionEndWithWorktreeCheck(row, 'close');
+      return;
+    }
+    const admitted = this.workspace.actionTicket(row), key = row.key();
     this.getUIContext().showAlertDialog({ title: tr('close'), message: row.title || row.id,
       primaryButton: { value: tr('cancel'), action: () => {} },
       secondaryButton: { value: tr('close'), action: () => {
-        if (!this.active || !admitted() || !this.model.owns(generation, scope) || row.key() !== key) return;
+        if (!this.active || !admitted() || row.key() !== key) return;
         this.workspace.close(row).catch(() => undefined);
       } } });
   }
 
   private confirmDelete(row: ResourceRow): void {
     if (!this.workspace.canDelete(row) || this.workspace.busy) return;
-    const scope = this.model.scope(), generation = this.model.connectionGeneration(), key = row.key(), admitted = this.workspace.actionTicket(row);
+    const data = row.data();
+    const wtPath = Wire.text(data, 'worktree') || row.path || Wire.text(data, 'cwd');
+    const machine = row.machine || Wire.text(data, 'machine_id');
+    const owner = this.model.directoryOwnerFor(row) || this.model;
+    if (this.wtCleanupOpen === false && wtPath && machine && owner.connected && !Wire.bool(data, 'assistant')) {
+      void this.beginSessionEndWithWorktreeCheck(row, 'delete');
+      return;
+    }
+    const admitted = this.workspace.actionTicket(row), key = row.key();
     this.getUIContext().showAlertDialog({ title: tr('delete'), message: row.title || row.id,
       primaryButton: { value: tr('cancel'), action: () => {} },
       secondaryButton: { value: tr('delete'), action: () => {
-        if (!this.active || !admitted() || !this.model.owns(generation, scope) || row.key() !== key) return;
+        if (!this.active || !admitted() || row.key() !== key) return;
         this.workspace.delete(row).catch(() => undefined);
       } } });
+  }
+
+  private async beginSessionEndWithWorktreeCheck(row: ResourceRow, action: 'close' | 'delete'): Promise<void> {
+    const scope = this.model.scope(), generation = this.model.connectionGeneration(), key = row.key();
+    const admitted = this.workspace.actionTicket(row);
+    const data = row.data();
+    const wtPath = Wire.text(data, 'worktree') || row.path || Wire.text(data, 'cwd');
+    const machine = row.machine || Wire.text(data, 'machine_id');
+    const owner = this.model.directoryOwnerFor(row) || this.model;
+    if (wtPath && machine && owner.connected && !Wire.bool(data, 'assistant')) {
+      try {
+        const status = await WorktreeActions.queryAgentWorktreeStatus(owner, machine, wtPath, agentWorktreeEngineKind(data));
+        if (!this.active || !admitted() || !this.model.owns(generation, scope) || row.key() !== key) return;
+        const offered = worktreeCleanupOffered(status);
+        if (offered) {
+          this.wtCleanupRow = row;
+          this.wtCleanupAction = action;
+          this.wtCleanupStatus = offered;
+          this.wtCleanupRemove = false;
+          this.wtCleanupDeleteBranch = false;
+          this.wtCleanupConfirmedLoss = false;
+          this.wtCleanupError = '';
+          this.wtCleanupBusy = false;
+          this.wtCleanupSessionEnded = false;
+          this.wtCleanupOpen = true;
+          return;
+        }
+      } catch (_) { /* Fallback to standard close/delete prompt when status is unavailable */ }
+    }
+    if (!this.active || !admitted() || !this.model.owns(generation, scope) || row.key() !== key) return;
+    this.getUIContext().showAlertDialog({ title: tr(action), message: row.title || row.id,
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: { value: tr(action), action: () => {
+        if (!this.active || !admitted() || !this.model.owns(generation, scope) || row.key() !== key) return;
+        if (action === 'close') this.workspace.close(row).catch(() => undefined);
+        else this.workspace.delete(row).catch(() => undefined);
+      } } });
+  }
+
+  private async submitWorktreeCleanup(): Promise<void> {
+    const row = this.wtCleanupRow, status = this.wtCleanupStatus;
+    if (!row || !status || this.wtCleanupBusy) return;
+    const owner = this.model.directoryOwnerFor(row) || this.model;
+    const machine = row.machine || Wire.text(row.data(), 'machine_id');
+    const engineKind = agentWorktreeEngineKind(row.data());
+    this.wtCleanupBusy = true;
+    this.wtCleanupError = '';
+    try {
+      if (!this.wtCleanupSessionEnded) {
+        const done = this.wtCleanupAction === 'close'
+          ? await this.workspace.close(row)
+          : await this.workspace.delete(row);
+        if (!done) {
+          this.wtCleanupError = trError(this.workspace.error || 'failed');
+          return;
+        }
+        this.wtCleanupSessionEnded = true;
+      }
+      if (!this.wtCleanupRemove) {
+        this.wtCleanupOpen = false;
+        return;
+      }
+      try {
+        const res = await WorktreeActions.removeAgentWorktree(
+          owner,
+          machine,
+          status.path,
+          engineKind,
+          this.wtCleanupDeleteBranch,
+          this.wtCleanupConfirmedLoss
+        );
+        this.wtCleanupOpen = false;
+        Haptics.success();
+        toastCenter.success(tr(res.branch_deleted ? 'worktree_removed_branch_toast' : 'worktree_removed_toast'));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'failed';
+        if (isWorktreeForcePromptCode(msg)) {
+          this.getUIContext().showAlertDialog({
+            title: tr('worktree_force_title'),
+            message: tr(worktreeErrorKey(msg)),
+            primaryButton: { value: tr('cancel'), action: () => {} },
+            secondaryButton: {
+              value: tr('worktree_force_remove'),
+              action: () => { void this.forceRemoveWorktree(owner, machine, status.path, engineKind); }
+            }
+          });
+        } else {
+          this.wtCleanupError = tr(worktreeErrorKey(msg));
+        }
+      }
+    } finally {
+      this.wtCleanupBusy = false;
+    }
+  }
+
+  private async forceRemoveWorktree(owner: ClientModel, machine: string, path: string, kind: string): Promise<void> {
+    this.wtCleanupBusy = true;
+    try {
+      const res = await WorktreeActions.removeAgentWorktree(owner, machine, path, kind, this.wtCleanupDeleteBranch, true);
+      this.wtCleanupOpen = false;
+      Haptics.success();
+      toastCenter.success(tr(res.branch_deleted ? 'worktree_removed_branch_toast' : 'worktree_removed_toast'));
+    } catch (err) {
+      this.wtCleanupError = tr(worktreeErrorKey(err instanceof Error ? err.message : 'failed'));
+    } finally {
+      this.wtCleanupBusy = false;
+    }
+  }
+
+  @Builder worktreeCleanupSheetBuilder() {
+    Column({ space: 0 }) {
+      PersonaSheetHeader({
+        title: tr('worktree_cleanup_title'),
+        subtitle: this.wtCleanupRow ? (this.wtCleanupRow.title || this.wtCleanupRow.id) : '',
+        closeIdentity: 'agents.worktree_cleanup.close',
+        showDivider: true,
+        onClose: () => { if (!this.wtCleanupBusy) this.wtCleanupOpen = false; }
+      })
+      if (this.wtCleanupStatus) {
+        Scroll() {
+          Column({ space: Tokens.spaceM }) {
+            Text(tr('worktree_cleanup_message')
+              .replace('{branch}', this.wtCleanupStatus.branch || 'worktree')
+              .replace('{path}', this.wtCleanupStatus.path))
+              .fontSize(Tokens.typeSize('secondary', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontColor(Colors.ink)
+              .width('100%')
+            Row({ space: Tokens.spaceM }) {
+              Text(tr('worktree_remove'))
+                .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('bodyUi'))
+                .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .fontColor(Colors.ink)
+                .layoutWeight(1)
+              Toggle({ type: ToggleType.Switch, isOn: this.wtCleanupRemove })
+                .selectedColor(Colors.positive)
+                .onChange((v: boolean) => { this.wtCleanupRemove = v; })
+                .id('agents.worktree_cleanup.remove')
+            }.width('100%').padding(Tokens.spaceM).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusCard)
+
+            if (this.wtCleanupRemove) {
+              Row({ space: Tokens.spaceM }) {
+                Text(tr('worktree_delete_branch').replace('{branch}', this.wtCleanupStatus.branch || 'branch'))
+                  .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('bodyUi'))
+                  .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                  .fontColor(Colors.ink)
+                  .layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: this.wtCleanupDeleteBranch })
+                  .selectedColor(Colors.danger)
+                  .onChange((v: boolean) => { this.wtCleanupDeleteBranch = v; })
+                  .id('agents.worktree_cleanup.delete_branch')
+              }.width('100%').padding(Tokens.spaceM).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusCard)
+
+              if (worktreeCleanupLoss(this.wtCleanupStatus, this.wtCleanupDeleteBranch).dirty > 0) {
+                Text(tr('worktree_dirty_warning').replace('{count}', String(this.wtCleanupStatus.dirty)))
+                  .fontSize(Tokens.typeSize('caption', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.danger)
+                  .width('100%')
+              }
+              if (worktreeCleanupLoss(this.wtCleanupStatus, this.wtCleanupDeleteBranch).unmerged > 0) {
+                Text(tr('worktree_unmerged_warning')
+                  .replace('{count}', String(this.wtCleanupStatus.unmerged))
+                  .replace('{main}', this.wtCleanupStatus.main_branch || 'main'))
+                  .fontSize(Tokens.typeSize('caption', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.danger)
+                  .width('100%')
+              }
+              if (worktreeCleanupLoss(this.wtCleanupStatus, this.wtCleanupDeleteBranch).dirty > 0 ||
+                worktreeCleanupLoss(this.wtCleanupStatus, this.wtCleanupDeleteBranch).unmerged > 0) {
+                Row({ space: Tokens.spaceM }) {
+                  Text(tr('worktree_confirm_loss'))
+                    .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('secondary'))
+                    .maxFontScale(Tokens.typeMaxScale('secondary'))
+                    .fontColor(Colors.danger)
+                    .layoutWeight(1)
+                  Toggle({ type: ToggleType.Switch, isOn: this.wtCleanupConfirmedLoss })
+                    .selectedColor(Colors.danger)
+                    .onChange((v: boolean) => { this.wtCleanupConfirmedLoss = v; })
+                    .id('agents.worktree_cleanup.confirm_loss')
+                }.width('100%').padding(Tokens.spaceM).backgroundColor(Colors.dangerWash).borderRadius(Tokens.radiusCard)
+              }
+            }
+
+            if (this.wtCleanupError) {
+              Text(this.wtCleanupError)
+                .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontColor(Colors.danger)
+                .width('100%')
+            }
+
+            Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
+              Button(tr('cancel')).attributeModifier(ButtonStyles.secondary)
+                .enabled(!this.wtCleanupBusy)
+                .onClick(() => { this.wtCleanupOpen = false; })
+              Button(tr(this.wtCleanupAction)).attributeModifier(ButtonStyles.primary)
+                .enabled(!this.wtCleanupBusy && isWorktreeCleanupReady(
+                  this.wtCleanupStatus,
+                  { remove: this.wtCleanupRemove, deleteBranch: this.wtCleanupDeleteBranch, confirmed: this.wtCleanupConfirmedLoss }
+                ))
+                .onClick(() => { void this.submitWorktreeCleanup(); })
+                .id('agents.worktree_cleanup.confirm')
+            }.width('100%')
+          }.width('100%').padding(Tokens.spaceL).alignItems(HorizontalAlign.Start)
+        }.layoutWeight(1).width('100%')
+      }
+    }.width('100%').height('100%').backgroundColor(Colors.sheetBackground)
   }
 
   private needsTimeStrings(): NeedsYouTimeStrings {
@@ -1838,6 +2090,9 @@ export struct AgentListPage {
       },(key:string)=>key)
       MenuItem({content:tr('phone_agent_display_title'),builder:()=>{this.displayChoices();}}).id('agents.display')
       MenuItem({content:tr('search_sessions')}).onClick(()=>this.activateSearch()).id('agents.search_reveal')
+      if (this.model.features.includes('terminal_panes')) {
+        MenuItem({content:tr('terminals_title')}).onClick(()=>{ Haptics.tap(); this.onOpenTerminals(); }).id('agents.grouping.terminals')
+      }
       MenuItem({content:tr('agent_filters_title')}).onClick(()=>this.filterSheetOpen=true).id('agents.grouping.filters')
     }
   }
@@ -1851,8 +2106,14 @@ export struct AgentListPage {
         .accessibilityCustomActions([{name:tr('search_sessions'),onAction:()=>this.activateSearch()}])
         .bindMenu(this.groupingMenu).id('agents.grouping.quick')
     } else {
-      Button({ type: ButtonType.Circle }) { SymbolGlyph(Symbols.filter).fontSize(Tokens.symbolFont).fontColor([Colors.link]) }.attributeModifier(ButtonStyles.chrome).accessibilityText(tr('agent_filter_button'))
-        .onClick(() => this.filterSheetOpen = true).id('agents.filter')
+      Row({ space: Tokens.spaceXs }) {
+        if (this.model.features.includes('terminal_panes')) {
+          Button({ type: ButtonType.Circle }) { SymbolGlyph($r('sys.symbol.code')).fontSize(Tokens.symbolFont).fontColor([Colors.link]) }.attributeModifier(ButtonStyles.chrome).accessibilityText(tr('terminals_title')).bindTips(tr('terminals_title'))
+            .onClick(() => { Haptics.tap(); this.onOpenTerminals(); }).id('agents.terminals')
+        }
+        Button({ type: ButtonType.Circle }) { SymbolGlyph(Symbols.filter).fontSize(Tokens.symbolFont).fontColor([Colors.link]) }.attributeModifier(ButtonStyles.chrome).accessibilityText(tr('agent_filter_button'))
+          .onClick(() => this.filterSheetOpen = true).id('agents.filter')
+      }
     }
   }
   private revealQuickFilter(key: string): void {
@@ -2481,15 +2742,29 @@ export struct AgentListPage {
         title: { title: tr('agent_filters_title') }, height: SheetSize.FIT_CONTENT, showClose: true,
         onAppear: () => { this.filterReady = true; this.measureFilters(); }, onDisappear: () => this.filterReady = false
       })
+      Column() {}
+        .width(0).height(0)
+        .bindSheet($$this.editorOpen, this.renameForm(), { title: { title: tr('rename') }, height: SheetSize.MEDIUM, showClose: true })
+      Column() {}
+        .width(0).height(0)
+        .bindSheet($$this.personalAgentsSheetOpen, this.personalAgentsSheetBuilder(), { height: SheetSize.LARGE, showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground })
+      Column() {}
+        .width(0).height(0)
+        .bindSheet($$this.closeSpaceOpen, this.closeSpaceSheetBuilder(), { height: SheetSize.MEDIUM, detents: [SheetSize.MEDIUM, SheetSize.LARGE], showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground,
+          onWillDismiss: (action: DismissSheetAction) => { if (!this.closeSpaceClosing) action.dismiss(); },
+          onDisappear: () => { this.setCloseSpaceOpen(false); this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; } })
+      Column() {}
+        .width(0).height(0)
+        .bindSheet($$this.wtCleanupOpen, this.worktreeCleanupSheetBuilder(), {
+          height: SheetSize.MEDIUM,
+          showClose: false,
+          backgroundColor: Colors.sheetBackground,
+          onWillDismiss: (action: DismissSheetAction) => { if (!this.wtCleanupBusy) action.dismiss(); }
+        })
     }.width('100%').height('100%').backgroundColor(Colors.grouped)
       .onAreaChange((_previous:Area,area:Area) => {
         const y=Number(area.globalPosition.y);
         if (this.compactRoot && Math.abs(y-this.pageOriginY)>0.2) this.pageOriginY=y;
       })
-      .bindSheet($$this.editorOpen, this.renameForm(), { title: { title: tr('rename') }, height: SheetSize.MEDIUM, showClose: true })
-      .bindSheet($$this.personalAgentsSheetOpen, this.personalAgentsSheetBuilder(), { height: SheetSize.LARGE, showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground })
-      .bindSheet($$this.closeSpaceOpen, this.closeSpaceSheetBuilder(), { height: SheetSize.MEDIUM, detents: [SheetSize.MEDIUM, SheetSize.LARGE], showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground,
-        onWillDismiss: (action: DismissSheetAction) => { if (!this.closeSpaceClosing) action.dismiss(); },
-        onDisappear: () => { this.setCloseSpaceOpen(false); this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; } })
   }
 }

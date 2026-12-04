@@ -17,7 +17,7 @@ import { resumeInTerminal, terminalResume } from "../../lib/agent-resume";
 import { openLink } from "../../lib/links";
 import { closePanel, getPanel, openPanel, togglePanel, usePanel, useSidePanelBack, type Panel } from "../../lib/panel";
 import { backgroundPanelOf, isWorkflowsCommand, latestWorkflowRun, openBackgroundPanel, provideBackgroundChat, WORKFLOWS_COMMAND } from "../../lib/background-panel";
-import { machineWithHub } from "../../lib/mesh";
+import { executionMachineId, isSwitchedMachine, machineWithHub } from "../../lib/mesh";
 import { sidebarRail, sidebarShown, useLayout } from "../../lib/layout";
 import { hasModes, isMuted, listedModesOf, toggleMute } from "../../lib/session-actions";
 import { canMarkAgentSeen, flipPin, interruptAgent } from "../../lib/agent-actions";
@@ -169,6 +169,7 @@ import { sessionMarkName } from "../../ui/AgentMark";
 import { avatarParts, CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
 import { sessionAgentName } from "../../lib/agent-kind";
 import { AssistantActionBar, DayLine, FeedLineView, QuickResultCard, RouteChip } from "../assistant/Tasks";
+import type { DecisionScroll } from "../assistant/decision-scroll";
 import { groupAssistantLines, HandoffFeedRun, HandoffGroupStateContext, InboxForwardFeedRun } from "../assistant/Handoff";
 import { decisionKey, taskDecisionCards, type DecisionCard } from "../../lib/decision-pager";
 import { isConversationReplyCard } from "../../lib/decision-details";
@@ -515,7 +516,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const lastSubagents = useRef<Subagent[] | undefined>(undefined);
   const subagents = stableSubagents(lastSubagents.current, listed);
   lastSubagents.current = subagents;
-  const machineName = useStore((s) => machineWithHub(mid, s.machines));
+  const displayMachineId = session ? executionMachineId(session) : mid;
+  const machineName = useStore((s) => machineWithHub(displayMachineId, s.machines));
   // An Agent's computer away, on a hub that holds what is sent meanwhile (#10661): the box stays open and says the
   // messages go once it is back, in words from the held bubbles' chunk, off the first screen (UndeliveredBubbles).
   const computerAway = useStore((s) => !assistant && hubHas(s.features, AGENT_MESSAGE_HOLD_FEATURE) && s.machines.find((m) => m.id === mid)?.online === false);
@@ -1070,6 +1072,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, []);
   const atEnd = useRef(true);
   const scrollMode = useRef<ScrollMode>("following");
+  const decisionScroll = useRef<DecisionScroll>(null);
   const scrollWriter = useRef(createScrollWriterState(0));
   const setScrollTop = useCallback((el: HTMLElement, nextTop: number) => writeScrollTop(el, nextTop, scrollWriter.current), []);
   // the jump's smooth scroll running: its first frames, a few px off the end, do not start following again
@@ -1583,43 +1586,45 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const sc = scroller.current;
     if (!sc) return;
     const size = () => ({ scrollHeight: sc.scrollHeight, clientHeight: sc.clientHeight });
-    const leave = () => follow(false);
-    const userScrolls = () => {
+    const userScrolls = (leaving: boolean, movement: number | KeyboardEvent) => {
+      const wasJump = scrollMode.current === "jumping_to_end";
       if (isMain) kept.current.place = undefined;
       cancelNavigation();
+      if (leaving || wasJump) follow(false);
+      if (!detached && decisionScroll.current?.input(sc, movement)) {
+        follow(true);
+        setScrollTop(sc, sc.scrollHeight);
+      }
     };
     // a wheel or a finger scrolling a folded message (fold-scroll.tsx) stays in it: the chat does not move
     const wheel = (e: WheelEvent) => {
       if (!e.deltaY || scrollsAFold(e.target, sc, e.deltaY)) return;
-      const wasJump = scrollMode.current === "jumping_to_end";
-      userScrolls();
-      if (wasJump || (atEnd.current && leavesOnWheel({ deltaX: e.deltaX, deltaY: e.deltaY, ...size() }))) leave();
+      userScrolls(atEnd.current && leavesOnWheel({ deltaX: e.deltaX, deltaY: e.deltaY, ...size() }),
+        Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : 0);
     };
     let startY: number | null = null;
-    const touchStart = (e: TouchEvent) => (startY = e.touches[0]?.clientY ?? null);
+    let lastY: number | null = null;
+    const touchStart = (e: TouchEvent) => { startY = lastY = e.touches[0]?.clientY ?? null; };
     const touchMove = (e: TouchEvent) => {
       const y = e.touches[0]?.clientY;
-      if (startY === null || y === undefined || y === startY || scrollsAFold(e.target, sc, startY - y)) return;
-      const wasJump = scrollMode.current === "jumping_to_end";
-      userScrolls();
-      if (wasJump || (atEnd.current && leavesOnTouch({ startY, y, ...size() }))) leave();
+      if (startY === null || lastY === null || y === undefined) return;
+      const movement = lastY - y;
+      lastY = y;
+      if (!movement || scrollsAFold(e.target, sc, movement)) return;
+      userScrolls(atEnd.current && leavesOnTouch({ startY, y, ...size() }), movement);
     };
     const key = (e: KeyboardEvent) => {
       const t = e.target instanceof Element ? e.target : null;
       if (t?.closest("input, textarea, [contenteditable=true]")) return;
       if (!["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(e.key) || e.defaultPrevented) return;
-      const wasJump = scrollMode.current === "jumping_to_end";
-      userScrolls();
-      if (wasJump || (atEnd.current && leavesOnKey({ key: e.key, ...size() }))) leave();
+      userScrolls(atEnd.current && leavesOnKey({ key: e.key, ...size() }), e);
     };
     const down = (e: PointerEvent) => {
       dragging.current = isScrollbarPointerEvent(sc, e);
       pointerButtons.current = typeof e.buttons === "number" ? e.buttons : undefined;
       if (dragging.current) {
         suppressAutoEarlier.current = false;
-        const wasJump = scrollMode.current === "jumping_to_end";
-        userScrolls();
-        if (wasJump) leave();
+        userScrolls(false, 0);
       }
     };
     const up = () => {
@@ -1656,7 +1661,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("keydown", key);
     };
-  }, [follow, scrollEl, cancelNavigation, isMain]);
+  }, [follow, scrollEl, cancelNavigation, isMain, detached, setScrollTop]);
 
   const loadEarlierNearTop = () => {
     const el = scroller.current;
@@ -1705,6 +1710,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         follow(false);
       }
     } else if (!detached && !anchor.current && !jumping.current && scrollMode.current !== "landing_target" && !kept.current.place && (nonScrollable || followsAgain({ gap, delta }))) follow(true);
+    if (!detached && decisionScroll.current?.moved(el, delta, scrollMode.current, dragging.current && pointerButtons.current !== 0)) {
+      setScrollTop(el, height);
+    }
     if (returnPlace && !atEnd.current && delta < 0 && gap > CHAT_PLACE_BOTTOM_GAP) dismissReturnPlace();
     captureReadingAnchor(el);
     loadEarlierNearTop();
@@ -1718,20 +1726,24 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tr.items, tr.loading, tr.replacing, earlier.stretches, earlier.hasMore, earlier.loadingEarlier, earlier.loadEarlier, earlier.due]);
 
-  const toEnd = () => {
+  const toEnd = useCallback(() => {
     dismissReturnPlace();
     if (isMain) kept.current.place = undefined;
     cancelNavigation();
     clearAtQuery(undefined, undefined, syncRouteAfterReplace);
     first.current = false;
+    const followJump = () => {
+      follow(true);
+      decisionScroll.current?.end();
+    };
     const el = scroller.current;
     if (!el) {
-      follow(true);
+      followJump();
       return;
     }
     if (closeWindow()) {
       suppressAutoEarlier.current = true;
-      follow(true);
+      followJump();
       return;
     }
     const aim = () => Math.max(0, el.scrollHeight - el.clientHeight);
@@ -1747,7 +1759,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       gliding.current = null;
       setScrollTop(el, aim());
       flushJumpSettled();
-      follow(true);
+      followJump();
       setScrollTop(el, aim());
     };
     scrollMode.current = "jumping_to_end";
@@ -1783,7 +1795,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         scrollWriter.current.lastTop = top;
       },
     });
-  };
+  }, [cancelNavigation, closeWindow, dismissReturnPlace, flushJumpSettled, follow, isMain, setScrollTop, startGlide]);
 
   // ── sending ──
   // Recent delivered payloads (keyed by client_msg_id) let compact-and-resend replay the exact text + image bytes;
@@ -3215,10 +3227,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // with the plan's pill showing, "Jump to bottom" goes beside it (over the chat, they hid each other); the pill keeps
   // one wrapper either way, so a flyout pinned open on it stays when the reader scrolls
   const jumpInDock = Boolean(planPill) || inBarRow;
-  const pills = planPill || (inBarRow && (away || detached)) ? (
+  const jumpText = away || detached ? jumpLabel(newSince) : "";
+  const inlineJump = useMemo(() => jumpText && <JumpPill label={jumpText} onClick={toEnd} inline />, [jumpText, toEnd]);
+  const pills = planPill || (inBarRow && inlineJump) ? (
     <div className={cx("flex shrink-0 items-center gap-2", !inBarRow && "flex-1 justify-center")} data-plan-pills>
       {planPill}
-      {(away || detached) && <JumpPill label={jumpLabel(newSince)} onClick={toEnd} inline />}
+      {inlineJump}
     </div>
   ) : null;
   // the header and the composer are memoized (a transcript push changes neither): what they get stays the same object
@@ -3296,6 +3310,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     lookup: taskSessionLookup(s), feed: taskFeed, plans: decisionPlans, cards: decisionSlots,
   }) : []);
   const taskDecisions = useMemo(() => allTaskDecisions.filter(({ interaction }) => !elsewhere(interaction)), [allTaskDecisions, elsewhere]);
+  // Use the capsule row's existing height so Jump to Bottom cannot cover the last line or resize the viewport.
+  const jumpByDecision = !jumpInDock && !takeover && !picker && !composerLockedByHistory && (turnSplit.turn.length > 0 || taskDecisions.length > 0);
   const taskDecisionKeys = useMemo(() => new Set(taskDecisions.map(({ interaction }) => decisionKey(interaction))), [taskDecisions]);
   const stacked = useMemo(() => turnSplit.rest.filter((ix) => !taskDecisionKeys.has(decisionKey(ix))), [turnSplit.rest, taskDecisionKeys]);
   const trayAsks = useMemo(() => (assistant ? splitTurnAsks(interactions, mid, sid).rest : interactions), [assistant, interactions, mid, sid]);
@@ -3764,7 +3780,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           </Suspense>
         )}
         </ChatActionsContext.Provider>
-        {(away || detached) && !jumpInDock && <JumpPill label={jumpLabel(newSince)} onClick={toEnd} />}
+        {jumpText && !jumpInDock && !jumpByDecision && <JumpPill label={jumpText} onClick={toEnd} />}
         {returnPlace && !search.open && !picked && (
           <ReadingPositionPill onReturn={() => void restoreReadingPlace(returnPlace)} onDismiss={dismissReturnPlace} lower={Boolean(tr.notLive || refreshFailed)} />
         )}
@@ -3812,7 +3828,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           <>
             <AssistantActionBar key={sid} conversation={sid} ownAsks={actionBarAsks} turnAsks={turnSplit.turn} taskDecisions={taskDecisions}
               focusDecision={commandReveal?.pending ? `${commandReveal.id}\0c${commandReveal.seq}` : routeCardKey}
-              inCall={takeover} turnItems={turnSplit.turn.length ? tr.items : undefined} openDecisionSource={openDecisionSource} sourceOpen={decisionDrill !== null} />
+              inCall={takeover} turnItems={turnSplit.turn.length ? tr.items : undefined} openDecisionSource={openDecisionSource} sourceOpen={decisionDrill !== null}
+              decisionScroll={decisionScroll} jump={jumpByDecision ? inlineJump : undefined} />
             {!takeover && <RouteChip conversation={sid} />}
             {/* items handed to this conversation that are still open: "Wrap up" asks it for the final write-back (#5932) */}
             {!takeover && isMain && <Suspense fallback={null}><LazyWrapUpChips conversation={sid} /></Suspense>}
@@ -3953,7 +3970,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           working={foregroundWorking}
           needsYou={state === "needs_you"}
           onSend={send}
-          onSendNow={session && (session.capabilities?.queue_send_now ?? (assistant || ((session.agent === "claude" || session.agent === "agy") && session.source_kind !== "runtime"))) ? sendQueueNow : undefined}
+          onSendNow={session && (session.capabilities?.queue_send_now ?? (assistant || (((session.agent === "claude" || session.agent === "agy" || session.agent === "codex")) && session.source_kind !== "runtime"))) ? sendQueueNow : undefined}
           disabled={composerDisabled}
           onEditLastMessage={onEditLastMessage}
           loadingDraft={editingLast}
@@ -4518,6 +4535,8 @@ export const Header = memo(function Header({
       ? moreHiddenOnWide ? "hidden sm:block lg:hidden" : "hidden sm:block"
       : null;
   const menuAlign = assistantTitleMenu && !(topCenter && mediaMatches(NARROW)) ? "left" : "right";
+  const switchedMachine = Boolean(assistant && session && isSwitchedMachine(session) && machineName);
+  const switchedMachineOffline = useStore((s) => Boolean(switchedMachine && session && s.machines.find((m) => m.id === executionMachineId(session))?.online === false));
   const titleClass = "min-w-0 text-[14px] font-medium text-ink";
   const sideLabel = sides ? [t("chat-chatview.side_sessions_count", { count: sides.count }), sides.needs ? t("chat-chatview.side_sessions_needs_you") : ""].filter(Boolean).join(" · ") : "";
 
@@ -4563,6 +4582,20 @@ export const Header = memo(function Header({
           </h1>
         )}
         {!editing && chrome?.beside}
+        {!editing && switchedMachine && session && (
+          <span
+            data-assistant-execution-machine={session.execution_machine_id}
+            title={t(switchedMachineOffline ? "chat-chatview.running_on_computer_offline" : "chat-chatview.running_on_computer", { computer: machineName })}
+            aria-label={t(switchedMachineOffline ? "chat-chatview.running_on_computer_offline" : "chat-chatview.running_on_computer", { computer: machineName })}
+            className={cx(
+              "ml-1.5 inline-flex max-w-44 shrink-0 items-center gap-1 rounded-full bg-field px-2 py-0.5 text-label font-medium text-ink-2",
+              switchedMachineOffline && "opacity-75",
+            )}
+          >
+            <Icon name="machine" size={11} stroke={2} className="shrink-0 text-ink-3" />
+            <span className="truncate">{machineName}</span>
+          </span>
+        )}
         {!editing && session && !assistant && <BackgroundStallHint session={session} className="ml-1.5 max-w-56 shrink rounded-full px-1.5 py-0.5 text-label @max-[800px]:hidden" />}
       </div>
       {topCenter && <div className="flex min-w-0 flex-1 justify-center lg:hidden">{topCenter}</div>}
@@ -4683,7 +4716,7 @@ export const Header = memo(function Header({
  *  Agent always runs on one of your computers, never in this page), "Agent runs on {computer}" on hover. While that
  *  computer is offline the mark dims and the hover says it goes on once the computer is back. */
 export function AgentDeviceMark({ session, machineName }: { session: Session; machineName: string }) {
-  const offline = useStore((s) => s.machines.find((m) => m.id === session.machine_id)?.online === false);
+  const offline = useStore((s) => s.machines.find((m) => m.id === executionMachineId(session))?.online === false);
   const where = t(offline ? "chat-chatview.agent_device_offline" : "chat-chatview.agent_device", { device: machineName });
   // the engine's name comes with the avatar's tables (ui/CodingAgentAvatar.tsx avatarParts); until then the Agent's own
   const parts = avatarParts.useModule();

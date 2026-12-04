@@ -2345,8 +2345,9 @@ func (s *Service) Run(ctx context.Context) {
 	go s.searchLoop(ctx)         // the chat search index (search_index.go)
 	go s.historyLoop(ctx)        // durable assistant history, on by default
 	go s.machineHandoffsLoop(ctx)
-	go s.undeliveredLoop(ctx) // the owner's messages that could not go in (undelivered.go)
-	go s.captureLoop(ctx)     // sorting and filing quick captures (capture_sort.go)
+	go s.interactiveTurnsLoop(ctx) // accepted app starts and Inbox handoffs
+	go s.undeliveredLoop(ctx)      // the owner's messages that could not go in (undelivered.go)
+	go s.captureLoop(ctx)          // sorting and filing quick captures (capture_sort.go)
 	go s.healthTellLoop(ctx)
 	go s.failureNoticeLoop(ctx) // retrying scheduled failure/recovery notices (schedule_failure_notices.go)
 	go s.wakeOnLoop(ctx)        // follow-ups that wait for a reply in a chat (schedule_wake_on.go)
@@ -3717,7 +3718,7 @@ func (s *Service) hasPendingTransientWake(machine, sid string) bool {
 		return false
 	}
 	e, exists := s.workEntry([2]string{machine, sid})
-	return exists && e.WakeAt != nil && e.Work.On == proto.WaitTransient && e.Work.RetiredAt == nil
+	return exists && e.WakeAt != nil && e.Work.On == proto.WaitTransient && e.Work.RetiredAt.IsZero()
 }
 
 // limitRetryWait is how long the retry of a run a usage limit stopped waits: until a minute or so after the reset
@@ -3887,7 +3888,7 @@ func (s *Service) waitTurnEndTracked(ctx context.Context, machine, sid string, o
 			continue // not read: no sight of idle (and the debounce does not count it)
 		}
 		if c.Status != proto.StatusOffline && c.Assistant && turnErrorTransient(c) && s.triageSwitches(ctx).transientOn() {
-			if e, exists := s.workEntry([2]string{machine, sid}); !exists || e.WakeAt != nil && e.Work.On == proto.WaitTransient && e.Work.RetiredAt == nil {
+			if e, exists := s.workEntry([2]string{machine, sid}); !exists || e.WakeAt != nil && e.Work.On == proto.WaitTransient && e.Work.RetiredAt.IsZero() {
 				// Recovery continues this conversation. Never let the schedule
 				// watcher replay the task prompt while a model retry is pending.
 				ran, idle = true, 0

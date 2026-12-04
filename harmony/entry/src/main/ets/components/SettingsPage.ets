@@ -45,6 +45,56 @@ import { ModelProfilesSection } from './ModelProfilesSection';
 import { SecretProviderSections } from './SecretCardsForm';
 import { Haptics } from '../platform/Haptics';
 import { toastCenter } from '../models/ToastCenter';
+import { HttpFailure } from '../platform/HubTransport';
+import { PersonaSectionLabel, PersonaSheetHeader } from '../design/NormalizedPrimitives';
+import type { ExtensionGrantAction, ExtensionTrust, ExtensionTrustLevel } from '../core/SpacesWorkspace';
+import {
+  INFO_CATEGORIES,
+  buildExtensionTrustPatchPayload,
+  buildExtensionTrustPutPayload,
+  extensionTrustListPath,
+  extensionTrustPath,
+  infoCategoryLabelKey,
+  isExtensionTrustEditable,
+  isExtensionTrustMovedConflict,
+  parseExtensionTrust,
+  parseExtensionTrustList,
+  trustForExtension
+} from '../core/SpacesWorkspace';
+import type {
+  FeishuGroupAccessMode,
+  FeishuGroupAccessPolicy,
+  FeishuGroupAccessState,
+  FeishuSyncBinding,
+  FeishuSyncView,
+  MailAccountSummary,
+  MailOAuthConfig
+} from '../core/MailFeishuSettings';
+import {
+  buildAddPasswordMailAccountBody,
+  buildFeishuGroupAccessPutBody,
+  extractFeishuDocPlainText,
+  feishuDocReadPath,
+  feishuGroupAccessPath,
+  feishuSyncBindingRunPath,
+  feishuSyncPath,
+  formatFeishuSyncScheduleHour,
+  isFeishuDocUrl,
+  mailAccountPath,
+  mailAccountsPath,
+  mailGoogleOAuthConfigPath,
+  mailGoogleOAuthFinishPath,
+  mailGoogleOAuthStartPath,
+  mailMicrosoftOAuthConfigPath,
+  mailMicrosoftOAuthFinishPath,
+  mailMicrosoftOAuthStartPath,
+  parseFeishuGroupAccess,
+  parseFeishuSyncView,
+  parseMailAccounts,
+  parseMailOAuthConfig,
+  parseMailOAuthStart,
+  parseOAuthCallbackUrl
+} from '../core/MailFeishuSettings';
 import { common } from '@kit.AbilityKit';
 
 @ComponentV2
@@ -112,6 +162,38 @@ export struct SettingsPage {
   @Local channelTargetDraft: string = '';
   @Local look: DeviceLook = deviceLook;
   @Local private env: NativeEnvironment = nativeEnvironment;
+  @Local private extensionTrust: ExtensionTrust | null = null;
+  @Local private extensionTrustSupportsPatch: boolean = false;
+  @Local private extensionTrustBusy: boolean = false;
+  @Local private extensionTrustNotice: string = '';
+  @Local private mailAccounts: MailAccountSummary[] = [];
+  @Local private googleOAuthConfig: MailOAuthConfig | null = null;
+  @Local private msOAuthConfig: MailOAuthConfig | null = null;
+  @Local private mailAddOpen: boolean = false;
+  @Local private mailAddProvider: 'gmail' | 'feishu' | 'imap' | 'google_oauth' | 'microsoft_oauth' = 'imap';
+  @Local private mailEmailDraft: string = '';
+  @Local private mailPasswordDraft: string = '';
+  @Local private mailImapDraft: string = '';
+  @Local private mailSmtpDraft: string = '';
+  @Local private mailOAuthAuthUrl: string = '';
+  @Local private mailOAuthState: string = '';
+  @Local private mailOAuthCallback: string = '';
+  @Local private mailMsClientIdDraft: string = '';
+  @Local private mailBusy: boolean = false;
+  @Local private mailError: string = '';
+  @Local private feishuAccess: FeishuGroupAccessState | null = null;
+  @Local private feishuSync: FeishuSyncView | null = null;
+  @Local private feishuSyncRunningKey: string = '';
+  @Local private feishuDocReaderOpen: boolean = false;
+  @Local private feishuDocUrlDraft: string = '';
+  @Local private feishuDocTitle: string = '';
+  @Local private feishuDocBody: string = '';
+  @Local private feishuDocRestricted: boolean = false;
+  @Local private feishuBusy: boolean = false;
+  @Local private feishuError: string = '';
+  private extensionTrustSeq: number = 0;
+  private mailSettingsSeq: number = 0;
+  private feishuSettingsSeq: number = 0;
 
   private appearanceCurrent(owner: ClientModel, revision: number, scope: string, generation: number): boolean {
     return this.mounted && this.active && this.page === 'appearance' && this.appearanceRevision === revision &&
@@ -184,8 +266,21 @@ export struct SettingsPage {
       return;
     }
     await this.management.load(this.basePage(), owner, page==='model_purpose' ? target.id : ''); if (!current()) return;
-    if (page === 'extension_detail') await this.management.openExtension(owner, row);
-    else if (page === 'connector_detail') this.management.openConnector(row);
+    if (page === 'extension_detail') {
+      await this.management.openExtension(owner, row);
+      if (current() && owner.repo().isDefaultManager()) {
+        void this.loadExtensionTrust(owner, row.id);
+      }
+    }
+    else if (page === 'connector_detail') {
+      this.management.openConnector(row);
+      const norm = row.id.trim().toLowerCase();
+      if (norm === 'mail' || norm.startsWith('mail:')) {
+        void this.loadMailSettings(owner);
+      } else if (['feishu', 'feishu_bot', 'feishu-bot', 'lark_bot', 'larksync'].includes(norm)) {
+        void this.loadFeishuConnectorSettings(owner);
+      }
+    }
     else if (page === 'channel_detail') await this.management.openChannel(owner, row);
     else if (page === 'extension_catalog') await this.management.loadExtensionCatalog(owner);
     if (!current()) return;
@@ -1997,6 +2092,7 @@ export struct SettingsPage {
       }, (page: Record<string, Object>) => Wire.text(page, 'id'))
       if (Wire.text(this.management.extensionDetail, 'origin').startsWith('market:') && !Wire.bool(this.management.extensionDetail, 'read_only'))
         ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('remove')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('remove', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('remove')).bindTips(tr('remove')).onClick(() => this.confirmExtensionRemove()) }
+      this.extensionTrustSection()
       if (this.management.error) ListItem() {
         Text(trError(this.management.error))
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
@@ -2005,6 +2101,192 @@ export struct SettingsPage {
           .fontColor($r('app.color.persona_danger')).padding(Tokens.inset)
       }
     }.width('100%').height('100%')
+  }
+
+  private async loadExtensionTrust(owner: ClientModel, extensionId: string, preserveNotice: boolean = false): Promise<void> {
+    if (!extensionId || !owner.repo().isDefaultManager()) return;
+    const seq = ++this.extensionTrustSeq;
+    const gen = owner.connectionGeneration(), scope = owner.scope(), page = this.page;
+    const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner &&
+      owner.owns(gen, scope) && seq === this.extensionTrustSeq && this.management.selectedId === extensionId;
+    if (!preserveNotice) this.extensionTrustNotice = '';
+    try {
+      const raw = await owner.repo().call(extensionTrustListPath());
+      if (!fresh()) return;
+      const parsed = parseExtensionTrustList(raw);
+      this.extensionTrustSupportsPatch = parsed.supports_grant_patch;
+      this.extensionTrust = trustForExtension(parsed.items, extensionId, parsed.default_revision);
+      if (!preserveNotice) this.extensionTrustNotice = '';
+    } catch (err) {
+      if (!fresh()) return;
+      this.extensionTrust = null;
+      this.extensionTrustNotice = trError(err instanceof Error ? err.message : 'failed');
+    }
+  }
+
+  private async patchExtensionTrustCategory(cat: string, action: ExtensionGrantAction): Promise<void> {
+    const extId = this.management.selectedId;
+    const owner = this.model;
+    if (!extId || this.extensionTrustBusy || !owner.repo().isDefaultManager()) return;
+    const readOnly = Wire.bool(this.management.extensionDetail, 'read_only');
+    const source = Wire.text(this.management.extensionDetail, 'source');
+    if (!isExtensionTrustEditable(readOnly, source)) return;
+    const gen = owner.connectionGeneration(), scope = owner.scope(), page = this.page;
+    const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner &&
+      owner.owns(gen, scope) && this.management.selectedId === extId;
+    this.extensionTrustBusy = true;
+    this.extensionTrustNotice = '';
+    try {
+      const raw = await owner.repo().call(
+        extensionTrustPath(extId),
+        'PATCH',
+        buildExtensionTrustPatchPayload(cat, action)
+      );
+      if (!fresh()) return;
+      this.extensionTrust = parseExtensionTrust(raw);
+      Haptics.success();
+    } catch (error) {
+      if (!fresh()) return;
+      const failure = error as HttpFailure;
+      const status = failure instanceof HttpFailure ? failure.status : 0;
+      const code = failure instanceof HttpFailure ? failure.code : '';
+      if (isExtensionTrustMovedConflict(status, code)) {
+        this.extensionTrustNotice = tr('extension_trust_moved');
+        await this.loadExtensionTrust(owner, extId, true);
+      } else {
+        this.extensionTrustNotice = trError(code || (error as Error).message || 'failed');
+      }
+    } finally {
+      this.extensionTrustBusy = false;
+    }
+  }
+
+  private async saveExtensionTrust(trust: ExtensionTrustLevel, categories: string[]): Promise<void> {
+    const current = this.extensionTrust;
+    const extId = this.management.selectedId;
+    const owner = this.model;
+    if (!current || !extId || this.extensionTrustBusy || !owner.repo().isDefaultManager()) return;
+    const readOnly = Wire.bool(this.management.extensionDetail, 'read_only');
+    const source = Wire.text(this.management.extensionDetail, 'source');
+    if (!isExtensionTrustEditable(readOnly, source)) return;
+    const gen = owner.connectionGeneration(), scope = owner.scope(), page = this.page;
+    const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner &&
+      owner.owns(gen, scope) && this.management.selectedId === extId;
+    this.extensionTrustBusy = true;
+    this.extensionTrustNotice = '';
+    try {
+      const raw = await owner.repo().call(
+        extensionTrustPath(extId),
+        'PUT',
+        buildExtensionTrustPutPayload(trust, categories, current.revision)
+      );
+      if (!fresh()) return;
+      this.extensionTrust = parseExtensionTrust(raw);
+      Haptics.success();
+    } catch (error) {
+      if (!fresh()) return;
+      const failure = error as HttpFailure;
+      const status = failure instanceof HttpFailure ? failure.status : 0;
+      const code = failure instanceof HttpFailure ? failure.code : '';
+      if (isExtensionTrustMovedConflict(status, code)) {
+        this.extensionTrustNotice = tr('extension_trust_moved');
+        await this.loadExtensionTrust(owner, extId, true);
+      } else {
+        this.extensionTrustNotice = trError(code || (error as Error).message || 'failed');
+      }
+    } finally {
+      this.extensionTrustBusy = false;
+    }
+  }
+
+  @Builder extensionTrustSection() {
+    if (this.model.repo().isDefaultManager() && (this.extensionTrust !== null || !!this.extensionTrustNotice)) {
+      ListItem() {
+        Column({ space: Tokens.spaceS }) {
+          PersonaSectionLabel({ text: tr('extension_trust_section') })
+          if (this.extensionTrust !== null) {
+            Row({ space: Tokens.spaceS }) {
+              Column({ space: Tokens.spaceXxs }) {
+                Text(tr('extension_trust_owner_title'))
+                  .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('bodyUi'))
+                  .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Colors.ink)
+                Text(tr('extension_trust_owner_detail'))
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary)
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              Toggle({ type: ToggleType.Switch, isOn: this.extensionTrust.trust === 'owner' })
+                .selectedColor(Colors.positive)
+                .enabled(!this.extensionTrustBusy && isExtensionTrustEditable(Wire.bool(this.management.extensionDetail, 'read_only'), Wire.text(this.management.extensionDetail, 'source')))
+                .onChange((isOwner: boolean) => {
+                  const currentOwner = this.extensionTrust?.trust === 'owner';
+                  if (isOwner === currentOwner) return;
+                  const cats = this.extensionTrust ? this.extensionTrust.categories : [];
+                  void this.saveExtensionTrust(isOwner ? 'owner' : 'third_party', cats);
+                })
+                .id('extension.trust.owner')
+            }.width('100%')
+
+            if (this.extensionTrust.trust !== 'owner') {
+              Column({ space: Tokens.spaceXs }) {
+                ForEach(INFO_CATEGORIES.slice(), (cat: string) => {
+                  Row({ space: Tokens.spaceS }) {
+                    Text(tr(infoCategoryLabelKey(cat) || cat) || cat)
+                      .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('secondary'))
+                      .maxFontScale(Tokens.typeMaxScale('secondary'))
+                      .fontColor(Colors.ink)
+                      .layoutWeight(1)
+                    Toggle({ type: ToggleType.Switch, isOn: this.extensionTrust?.categories.includes(cat) === true })
+                      .selectedColor(Colors.positive)
+                      .enabled(!this.extensionTrustBusy && isExtensionTrustEditable(Wire.bool(this.management.extensionDetail, 'read_only'), Wire.text(this.management.extensionDetail, 'source')))
+                      .onChange((enabled: boolean) => {
+                        const currentEnabled = this.extensionTrust?.categories.includes(cat) === true;
+                        if (enabled === currentEnabled) return;
+                        if (this.extensionTrustSupportsPatch) {
+                          void this.patchExtensionTrustCategory(cat, enabled ? 'grant' : 'revoke');
+                          return;
+                        }
+                        const prev = this.extensionTrust ? this.extensionTrust.categories : [];
+                        const next = enabled ? (prev.includes(cat) ? prev : prev.concat([cat])) : prev.filter((c: string) => c !== cat);
+                        void this.saveExtensionTrust('third_party', next);
+                      })
+                      .id('extension.trust.cat.' + cat)
+                  }.width('100%')
+                }, (cat: string) => cat)
+              }.width('100%').padding({ top: Tokens.spaceXs })
+            }
+
+            Text(tr(this.extensionTrust.trust === 'owner' ? 'extension_trust_owner_footer' : 'extension_trust_third_party_footer'))
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .width('100%')
+          }
+
+          if (this.extensionTrustNotice) {
+            Text(this.extensionTrustNotice)
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.needs)
+              .width('100%')
+              .id('extension.trust.notice')
+          }
+        }
+        .width('100%')
+        .padding(Tokens.spaceM)
+        .backgroundColor(Colors.surface)
+        .borderRadius(PhoneStyle.cardRadius)
+        .alignItems(HorizontalAlign.Start)
+        .id('extension.trust.card')
+      }
+    }
   }
 
   private connectorAllowed(id: string): boolean {
@@ -2173,6 +2455,12 @@ export struct SettingsPage {
         if (Wire.text(this.selectedConnector()?.raw || {}, 'account'))
           ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('sign_out')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('sign_out', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('sign_out')).bindTips(tr('sign_out')).onClick(() => this.confirmConnectorLogout()) }
       }
+      if (this.isMailConnectorId(this.management.selectedId)) {
+        this.mailConnectorSection()
+      }
+      if (this.isFeishuConnectorId(this.management.selectedId)) {
+        this.feishuConnectorSection()
+      }
       if (this.management.error) ListItem() {
         Text(trError(this.management.error))
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
@@ -2182,6 +2470,551 @@ export struct SettingsPage {
       }
       }
     }.width('100%').height('100%')
+  }
+
+  private isMailConnectorId(id: string): boolean {
+    const norm = id.trim().toLowerCase();
+    return norm === 'mail' || norm.startsWith('mail:');
+  }
+
+  private isFeishuConnectorId(id: string): boolean {
+    return ['feishu', 'feishu_bot', 'feishu-bot', 'lark_bot', 'larksync'].includes(id.trim().toLowerCase());
+  }
+
+  private async loadMailSettings(owner: ClientModel, preserveError: boolean = false): Promise<void> {
+    if (!owner.mailModuleAllowed()) return;
+    const seq = ++this.mailSettingsSeq;
+    const gen = owner.connectionGeneration(), scope = owner.scope(), manager = owner.profile.manager;
+    const page = this.page, selectedId = this.management.selectedId;
+    const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner &&
+      owner.owns(gen, scope) && owner.profile.manager === manager && seq === this.mailSettingsSeq &&
+      this.management.selectedId === selectedId;
+    if (!preserveError) this.mailError = '';
+    const errors: string[] = [];
+    try {
+      const accountsRaw = await owner.repo().call(mailAccountsPath(manager));
+      if (!fresh()) return;
+      this.mailAccounts = parseMailAccounts(accountsRaw);
+    } catch (err) {
+      if (!fresh()) return;
+      errors.push(trError(err instanceof Error ? err.message : 'failed'));
+    }
+    try {
+      const gRaw = await owner.repo().call(mailGoogleOAuthConfigPath(manager));
+      if (!fresh()) return;
+      this.googleOAuthConfig = parseMailOAuthConfig(gRaw);
+    } catch (err) {
+      if (!fresh()) return;
+      errors.push(trError(err instanceof Error ? err.message : 'failed'));
+    }
+    try {
+      const mRaw = await owner.repo().call(mailMicrosoftOAuthConfigPath(manager));
+      if (!fresh()) return;
+      this.msOAuthConfig = parseMailOAuthConfig(mRaw);
+      if (this.msOAuthConfig.client_id) this.mailMsClientIdDraft = this.msOAuthConfig.client_id;
+    } catch (err) {
+      if (!fresh()) return;
+      errors.push(trError(err instanceof Error ? err.message : 'failed'));
+    }
+    if (fresh() && errors.length > 0 && !preserveError) {
+      this.mailError = errors[0];
+    }
+  }
+
+  private async removeMailAccount(accountId: string): Promise<void> {
+    if (!accountId || this.mailBusy) return;
+    this.mailBusy = true; this.mailError = '';
+    try {
+      await this.model.repo().call(mailAccountPath(accountId, this.model.profile.manager), 'DELETE');
+      Haptics.success();
+      await this.loadMailSettings(this.model);
+    } catch (err) {
+      this.mailError = trError(err instanceof Error ? err.message : 'failed');
+    } finally {
+      this.mailBusy = false;
+    }
+  }
+
+  private async submitMailPasswordAccount(): Promise<void> {
+    if (!this.mailEmailDraft.trim() || !this.mailPasswordDraft || this.mailBusy) return;
+    const provider: 'gmail' | 'feishu' | 'imap' =
+      this.mailAddProvider === 'gmail' || this.mailAddProvider === 'feishu' ? this.mailAddProvider : 'imap';
+    this.mailBusy = true; this.mailError = '';
+    try {
+      const body = buildAddPasswordMailAccountBody(provider, this.mailEmailDraft, this.mailPasswordDraft, this.mailImapDraft, 993, this.mailSmtpDraft, 465);
+      await this.model.repo().call(mailAccountsPath(this.model.profile.manager), 'POST', body);
+      this.mailAddOpen = false;
+      this.mailEmailDraft = ''; this.mailPasswordDraft = '';
+      Haptics.success();
+      await this.loadMailSettings(this.model);
+    } catch (err) {
+      this.mailError = trError(err instanceof Error ? err.message : 'failed');
+    } finally {
+      this.mailBusy = false;
+    }
+  }
+
+  private async saveMicrosoftOAuthClient(): Promise<void> {
+    const cid = this.mailMsClientIdDraft.trim();
+    if (!cid || this.mailBusy) return;
+    this.mailBusy = true; this.mailError = '';
+    try {
+      await this.model.repo().call(mailMicrosoftOAuthConfigPath(this.model.profile.manager), 'PUT', Wire.payload(['client_id'], [cid]));
+      Haptics.success();
+      await this.loadMailSettings(this.model);
+    } catch (err) {
+      this.mailError = trError(err instanceof Error ? err.message : 'failed');
+    } finally {
+      this.mailBusy = false;
+    }
+  }
+
+  private async startMailOAuth(kind: 'google' | 'microsoft'): Promise<void> {
+    if (this.mailBusy) return;
+    this.mailBusy = true; this.mailError = '';
+    try {
+      const path = kind === 'google'
+        ? mailGoogleOAuthStartPath(this.model.profile.manager)
+        : mailMicrosoftOAuthStartPath(this.model.profile.manager);
+      const raw = await this.model.repo().call(path, 'POST', {});
+      const started = parseMailOAuthStart(raw);
+      this.mailOAuthAuthUrl = started.auth_url;
+      this.mailOAuthState = started.state;
+      Haptics.tap();
+    } catch (err) {
+      this.mailError = trError(err instanceof Error ? err.message : 'failed');
+    } finally {
+      this.mailBusy = false;
+    }
+  }
+
+  private async finishMailOAuth(kind: 'google' | 'microsoft'): Promise<void> {
+    if (this.mailBusy || !this.mailOAuthCallback.trim()) return;
+    this.mailBusy = true; this.mailError = '';
+    try {
+      const cbParams = parseOAuthCallbackUrl(this.mailOAuthCallback.trim());
+      const code = cbParams['code'] || this.mailOAuthCallback.trim();
+      const state = cbParams['state'] || this.mailOAuthState;
+      const path = kind === 'google'
+        ? mailGoogleOAuthFinishPath(this.model.profile.manager)
+        : mailMicrosoftOAuthFinishPath(this.model.profile.manager);
+      await this.model.repo().call(path, 'POST', Wire.payload(['code', 'state'], [code, state]));
+      this.mailAddOpen = false;
+      this.mailOAuthAuthUrl = ''; this.mailOAuthCallback = ''; this.mailOAuthState = '';
+      Haptics.success();
+      await this.loadMailSettings(this.model);
+    } catch (err) {
+      this.mailError = trError(err instanceof Error ? err.message : 'failed');
+    } finally {
+      this.mailBusy = false;
+    }
+  }
+
+  @Builder mailConnectorSection() {
+    ListItem() {
+      Column({ space: Tokens.spaceS }) {
+        PersonaSectionLabel({ text: tr('mail_accounts_section'), trailing: String(this.mailAccounts.length) })
+        ForEach(this.mailAccounts, (acc: MailAccountSummary) => {
+          Row({ space: Tokens.spaceS }) {
+            Column({ space: Tokens.spaceXxs }) {
+              Text(acc.email || acc.name || acc.id)
+                .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyUi'))
+                .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.ink)
+              Text([acc.provider, acc.auth, acc.error].filter((v: string) => !!v).join(' · '))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(acc.error ? Colors.danger : Colors.secondary)
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            Button(tr('mail_remove_account')).attributeModifier(ButtonStyles.quiet)
+              .fontColor(Colors.danger)
+              .enabled(!this.mailBusy)
+              .onClick(() => { void this.removeMailAccount(acc.id); })
+              .id('mail.account.remove.' + acc.id)
+          }.width('100%').padding(Tokens.spaceM).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusCard)
+            .id('mail.account.' + acc.id)
+        }, (acc: MailAccountSummary) => acc.id)
+
+        Button(tr('mail_add_account')).attributeModifier(ButtonStyles.secondary).width('100%')
+          .onClick(() => {
+            Haptics.tap();
+            this.mailError = '';
+            this.mailAddProvider = 'imap';
+            this.mailAddOpen = true;
+          })
+          .id('mail.add_account')
+        if (this.mailError) {
+          Text(this.mailError)
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.danger).width('100%')
+            .id('mail.accounts.error')
+        }
+      }
+      .width('100%')
+      .padding(Tokens.spaceM)
+      .backgroundColor(Colors.surface)
+      .borderRadius(PhoneStyle.cardRadius)
+      .alignItems(HorizontalAlign.Start)
+      .id('mail.accounts.section')
+    }
+  }
+
+  @Builder mailAddSheetBuilder() {
+    Column({ space: 0 }) {
+      PersonaSheetHeader({
+        title: tr('mail_add_account'),
+        closeIdentity: 'mail.add.close',
+        showDivider: true,
+        onClose: () => { if (!this.mailBusy) this.mailAddOpen = false; }
+      })
+      Scroll() {
+        Column({ space: Tokens.spaceM }) {
+          Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
+            Button('IMAP').attributeModifier(this.mailAddProvider === 'imap' ? ButtonStyles.primary : ButtonStyles.secondary)
+              .onClick(() => { this.mailAddProvider = 'imap'; })
+              .id('mail.add.provider.imap')
+            Button(tr('mail_sign_in_google')).attributeModifier(this.mailAddProvider === 'google_oauth' ? ButtonStyles.primary : ButtonStyles.secondary)
+              .onClick(() => { this.mailAddProvider = 'google_oauth'; })
+              .id('mail.add.provider.google_oauth')
+            Button(tr('mail_sign_in_microsoft')).attributeModifier(this.mailAddProvider === 'microsoft_oauth' ? ButtonStyles.primary : ButtonStyles.secondary)
+              .onClick(() => { this.mailAddProvider = 'microsoft_oauth'; })
+              .id('mail.add.provider.microsoft_oauth')
+          }.width('100%')
+
+          if (this.mailAddProvider === 'google_oauth' || this.mailAddProvider === 'microsoft_oauth') {
+            if (this.mailAddProvider === 'microsoft_oauth') {
+              TextInput({ text: this.mailMsClientIdDraft, placeholder: tr('mail_microsoft_client_id') })
+                .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .fontColor(Colors.ink).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusControl)
+                .constraintSize({ minHeight: Tokens.controlTouch }).padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+                .onChange((v: string) => { this.mailMsClientIdDraft = v; })
+                .id('mail.ms.client_id')
+              Button(tr('mail_microsoft_save_client')).attributeModifier(ButtonStyles.secondary).width('100%')
+                .enabled(!this.mailBusy && !!this.mailMsClientIdDraft.trim())
+                .onClick(() => { void this.saveMicrosoftOAuthClient(); })
+                .id('mail.ms.save_client')
+            }
+            Button(tr(this.mailAddProvider === 'google_oauth' ? 'mail_sign_in_google' : 'mail_sign_in_microsoft'))
+              .attributeModifier(ButtonStyles.primary).width('100%')
+              .enabled(!this.mailBusy)
+              .onClick(() => { void this.startMailOAuth(this.mailAddProvider === 'google_oauth' ? 'google' : 'microsoft'); })
+              .id('mail.oauth.start')
+            if (this.mailOAuthAuthUrl) {
+              Text(this.mailOAuthAuthUrl)
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.link).copyOption(CopyOptions.LocalDevice).width('100%')
+                .id('mail.oauth.url')
+            }
+            TextInput({ text: this.mailOAuthCallback, placeholder: tr('mail_oauth_callback_hint') })
+              .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .fontColor(Colors.ink).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusControl)
+              .constraintSize({ minHeight: Tokens.controlTouch }).padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .onChange((v: string) => { this.mailOAuthCallback = v; })
+              .id('mail.oauth.callback')
+            Button(tr('mail_oauth_finish')).attributeModifier(ButtonStyles.secondary).width('100%')
+              .enabled(!this.mailBusy && !!this.mailOAuthCallback.trim())
+              .onClick(() => { void this.finishMailOAuth(this.mailAddProvider === 'google_oauth' ? 'google' : 'microsoft'); })
+              .id('mail.oauth.finish')
+          } else {
+            TextInput({ text: this.mailEmailDraft, placeholder: tr('email') })
+              .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .fontColor(Colors.ink).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusControl)
+              .constraintSize({ minHeight: Tokens.controlTouch }).padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .onChange((v: string) => { this.mailEmailDraft = v; })
+              .id('mail.add.email')
+            TextInput({ text: this.mailPasswordDraft, placeholder: tr('password') })
+              .type(InputType.Password)
+              .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .fontColor(Colors.ink).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusControl)
+              .constraintSize({ minHeight: Tokens.controlTouch }).padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .onChange((v: string) => { this.mailPasswordDraft = v; })
+              .id('mail.add.password')
+            TextInput({ text: this.mailImapDraft, placeholder: tr('mail_imap_host') })
+              .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .fontColor(Colors.ink).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusControl)
+              .constraintSize({ minHeight: Tokens.controlTouch }).padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .onChange((v: string) => { this.mailImapDraft = v; })
+              .id('mail.add.imap')
+            TextInput({ text: this.mailSmtpDraft, placeholder: tr('mail_smtp_host') })
+              .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .fontColor(Colors.ink).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusControl)
+              .constraintSize({ minHeight: Tokens.controlTouch }).padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .onChange((v: string) => { this.mailSmtpDraft = v; })
+              .id('mail.add.smtp')
+            Button(tr('save')).attributeModifier(ButtonStyles.primary).width('100%')
+              .enabled(!this.mailBusy && !!this.mailEmailDraft.trim() && !!this.mailPasswordDraft)
+              .onClick(() => { void this.submitMailPasswordAccount(); })
+              .id('mail.add.submit')
+          }
+
+          if (this.mailError) {
+            Text(this.mailError)
+              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontColor(Colors.danger).width('100%')
+              .id('mail.add.error')
+          }
+        }.width('100%').padding(Tokens.spaceL).alignItems(HorizontalAlign.Start)
+      }.layoutWeight(1).width('100%')
+    }.width('100%').height('100%').backgroundColor(Colors.sheetBackground)
+  }
+
+  private async loadFeishuConnectorSettings(owner: ClientModel, preserveError: boolean = false): Promise<void> {
+    if (!owner.larkModuleAllowed()) return;
+    const seq = ++this.feishuSettingsSeq;
+    const gen = owner.connectionGeneration(), scope = owner.scope(), manager = owner.profile.manager;
+    const page = this.page, selectedId = this.management.selectedId;
+    const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner &&
+      owner.owns(gen, scope) && owner.profile.manager === manager && seq === this.feishuSettingsSeq &&
+      this.management.selectedId === selectedId;
+    if (!preserveError) this.feishuError = '';
+    const errors: string[] = [];
+    try {
+      const accessRaw = await owner.repo().call(feishuGroupAccessPath(manager));
+      if (!fresh()) return;
+      this.feishuAccess = parseFeishuGroupAccess(accessRaw);
+    } catch (err) {
+      if (!fresh()) return;
+      errors.push(trError(err instanceof Error ? err.message : 'failed'));
+    }
+    try {
+      const syncRaw = await owner.repo().call(feishuSyncPath(manager));
+      if (!fresh()) return;
+      this.feishuSync = parseFeishuSyncView(syncRaw);
+    } catch (err) {
+      if (!fresh()) return;
+      errors.push(trError(err instanceof Error ? err.message : 'failed'));
+    }
+    if (fresh() && errors.length > 0 && !preserveError) {
+      this.feishuError = errors[0];
+    }
+  }
+
+  private async setFeishuAccessMode(mode: FeishuGroupAccessMode): Promise<void> {
+    const current = this.feishuAccess;
+    const owner = this.model;
+    if (!current || this.feishuBusy) return;
+    const gen = owner.connectionGeneration(), scope = owner.scope(), page = this.page;
+    const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner && owner.owns(gen, scope);
+    this.feishuBusy = true; this.feishuError = '';
+    try {
+      const nextPolicy: FeishuGroupAccessPolicy = {
+        mode,
+        allowed_users: current.policy.allowed_users,
+        allowed_chats: current.policy.allowed_chats,
+        blocked_users: current.policy.blocked_users,
+        blocked_chats: current.policy.blocked_chats,
+        guest_tools: current.policy.guest_tools,
+        per_chat_hourly: current.policy.per_chat_hourly
+      };
+      const raw = await owner.repo().call(
+        feishuGroupAccessPath(owner.profile.manager),
+        'PUT',
+        buildFeishuGroupAccessPutBody(current.revision, nextPolicy)
+      );
+      if (!fresh()) return;
+      this.feishuAccess = parseFeishuGroupAccess(raw);
+      Haptics.success();
+    } catch (err) {
+      if (!fresh()) return;
+      const failure = err as HttpFailure;
+      this.feishuError = trError(err instanceof Error ? err.message : 'failed');
+      if (failure instanceof HttpFailure && failure.status === 409) {
+        await this.loadFeishuConnectorSettings(owner, true);
+      }
+    } finally {
+      this.feishuBusy = false;
+    }
+  }
+
+  private async runFeishuSyncBinding(bindingKey: string): Promise<void> {
+    const key = bindingKey.trim();
+    const owner = this.model;
+    if (!key || this.feishuSyncRunningKey) return;
+    const gen = owner.connectionGeneration(), scope = owner.scope(), page = this.page;
+    const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner && owner.owns(gen, scope);
+    this.feishuSyncRunningKey = key; this.feishuError = '';
+    try {
+      const raw = await owner.repo().call(feishuSyncBindingRunPath(key, owner.profile.manager), 'POST', {});
+      if (!fresh()) return;
+      this.feishuSync = parseFeishuSyncView(raw);
+      Haptics.success();
+    } catch (err) {
+      if (!fresh()) return;
+      this.feishuError = trError(err instanceof Error ? err.message : 'failed');
+    } finally {
+      this.feishuSyncRunningKey = '';
+    }
+  }
+
+  private async readFeishuDoc(): Promise<void> {
+    const url = this.feishuDocUrlDraft.trim();
+    if (!url || this.feishuBusy) return;
+    this.feishuBusy = true; this.feishuError = ''; this.feishuDocRestricted = false;
+    try {
+      const raw = await this.model.repo().call(feishuDocReadPath(url, 'markdown', this.model.profile.manager));
+      this.feishuDocTitle = Wire.text(raw, 'title', url);
+      this.feishuDocBody = Wire.text(raw, 'markdown') || extractFeishuDocPlainText(raw['blocks']);
+      Haptics.success();
+    } catch (err) {
+      const failure = err as HttpFailure;
+      if (failure instanceof HttpFailure && (failure.status === 422 || failure.code === 'DOCUMENT_EXPORT_FORBIDDEN')) {
+        try {
+          const jsonRaw = await this.model.repo().call(feishuDocReadPath(url, 'json', this.model.profile.manager));
+          this.feishuDocTitle = Wire.text(jsonRaw, 'title', url);
+          this.feishuDocBody = extractFeishuDocPlainText(jsonRaw['blocks'] || jsonRaw);
+          this.feishuDocRestricted = true;
+          Haptics.tap();
+          return;
+        } catch (fallbackErr) {
+          this.feishuError = trError(fallbackErr instanceof Error ? fallbackErr.message : 'failed');
+          return;
+        }
+      }
+      this.feishuError = trError(err instanceof Error ? err.message : 'failed');
+    } finally {
+      this.feishuBusy = false;
+    }
+  }
+
+  @Builder feishuConnectorSection() {
+    ListItem() {
+      Column({ space: Tokens.spaceM }) {
+        if (this.feishuAccess) {
+          Column({ space: Tokens.spaceS }) {
+            PersonaSectionLabel({ text: tr('feishu_group_access_title') })
+            Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
+              Button(tr('feishu_group_mode_owner_only'))
+                .attributeModifier(this.feishuAccess.policy.mode === 'owner_only' ? ButtonStyles.primary : ButtonStyles.secondary)
+                .enabled(!this.feishuBusy)
+                .onClick(() => { void this.setFeishuAccessMode('owner_only'); })
+                .id('feishu.access.owner_only')
+              Button(tr('feishu_group_mode_allowlist'))
+                .attributeModifier(this.feishuAccess.policy.mode === 'allowlist' ? ButtonStyles.primary : ButtonStyles.secondary)
+                .enabled(!this.feishuBusy)
+                .onClick(() => { void this.setFeishuAccessMode('allowlist'); })
+                .id('feishu.access.allowlist')
+              Button(tr('feishu_group_mode_everyone'))
+                .attributeModifier(this.feishuAccess.policy.mode === 'everyone_in_allowed_chats' ? ButtonStyles.primary : ButtonStyles.secondary)
+                .enabled(!this.feishuBusy)
+                .onClick(() => { void this.setFeishuAccessMode('everyone_in_allowed_chats'); })
+                .id('feishu.access.everyone')
+            }.width('100%')
+          }.width('100%').alignItems(HorizontalAlign.Start)
+        }
+
+        Column({ space: Tokens.spaceS }) {
+          PersonaSectionLabel({
+            text: tr('feishu_sync_title'),
+            trailing: this.feishuSync ? formatFeishuSyncScheduleHour(this.feishuSync.schedule_hour) : ''
+          })
+          if (this.feishuSync && this.feishuSync.bindings.length > 0) {
+            ForEach(this.feishuSync.bindings, (binding: FeishuSyncBinding) => {
+              Row({ space: Tokens.spaceS }) {
+                Column({ space: Tokens.spaceXxs }) {
+                  Text(binding.label || binding.key)
+                    .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Colors.ink)
+                  Text([binding.tier, binding.health, binding.error].filter((v: string) => !!v).join(' · '))
+                    .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+                    .fontColor(binding.error ? Colors.danger : Colors.secondary)
+                }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                Button(tr('feishu_sync_now')).attributeModifier(ButtonStyles.secondary)
+                  .enabled(this.feishuSync?.available === true && !binding.running && !this.feishuSyncRunningKey)
+                  .onClick(() => { void this.runFeishuSyncBinding(binding.key); })
+                  .id('feishu.sync.binding.run.' + binding.key)
+              }
+              .width('100%')
+              .padding(Tokens.spaceM)
+              .backgroundColor(Colors.sheetCard)
+              .borderRadius(Tokens.radiusCard)
+              .id('feishu.sync.binding.' + binding.key)
+            }, (binding: FeishuSyncBinding) => binding.key + ':' + binding.label + ':' + binding.health + ':' + (binding.running ? '1' : '0') + ':' + binding.error + ':' + binding.tier)
+          }
+          Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
+            Button(tr('feishu_doc_open')).attributeModifier(ButtonStyles.secondary)
+              .onClick(() => { Haptics.tap(); this.feishuError = ''; this.feishuDocReaderOpen = true; })
+              .id('feishu.doc_reader.open')
+          }.width('100%')
+        }.width('100%').alignItems(HorizontalAlign.Start)
+
+        if (this.feishuError) {
+          Text(this.feishuError)
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.danger).width('100%')
+        }
+      }
+      .width('100%')
+      .padding(Tokens.spaceM)
+      .backgroundColor(Colors.surface)
+      .borderRadius(PhoneStyle.cardRadius)
+      .alignItems(HorizontalAlign.Start)
+      .id('feishu.connector.section')
+    }
+  }
+
+  @Builder feishuDocReaderSheetBuilder() {
+    Column({ space: 0 }) {
+      PersonaSheetHeader({
+        title: this.feishuDocTitle || tr('feishu_doc_reader_title'),
+        closeIdentity: 'feishu.doc_reader.close',
+        showDivider: true,
+        onClose: () => { if (!this.feishuBusy) this.feishuDocReaderOpen = false; }
+      })
+      Column({ space: Tokens.spaceM }) {
+        Row({ space: Tokens.spaceS }) {
+          TextInput({ text: this.feishuDocUrlDraft, placeholder: 'https://feishu.cn/docx/...' })
+            .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .fontColor(Colors.ink).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusControl)
+            .constraintSize({ minHeight: Tokens.controlTouch }).layoutWeight(1)
+            .onChange((v: string) => { this.feishuDocUrlDraft = v; })
+            .id('feishu.doc_reader.url')
+          Button(tr('open')).attributeModifier(ButtonStyles.primary)
+            .enabled(!this.feishuBusy && isFeishuDocUrl(this.feishuDocUrlDraft))
+            .onClick(() => { void this.readFeishuDoc(); })
+            .id('feishu.doc_reader.fetch')
+        }.width('100%')
+
+        if (this.feishuDocRestricted) {
+          Text(tr('feishu_doc_export_restricted'))
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.working).width('100%')
+            .id('feishu.doc_reader.restricted')
+        }
+        if (this.feishuError) {
+          Text(this.feishuError)
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.danger).width('100%')
+        }
+        if (this.feishuDocBody) {
+          Scroll() {
+            Text(this.feishuDocBody)
+              .fontSize(Tokens.typeSize('bodyReading', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyReading')).maxFontScale(Tokens.typeMaxScale('bodyReading'))
+              .fontColor(Colors.ink).copyOption(CopyOptions.LocalDevice).width('100%')
+              .id('feishu.doc_reader.body')
+          }.layoutWeight(1).width('100%')
+        }
+      }.width('100%').layoutWeight(1).padding(Tokens.spaceL).alignItems(HorizontalAlign.Start)
+    }.width('100%').height('100%').backgroundColor(Colors.sheetBackground)
   }
 
   @Builder extensionConnectorPage(page: string) {
@@ -3034,8 +3867,14 @@ export struct SettingsPage {
           .minFontScale(Tokens.typeMinScale('secondary'))
           .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor($r('app.color.persona_danger')).padding(Tokens.inset)
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.extensionPreviewOpen, this.extensionPreviewForm(), { title: { title: tr(Wire.bool(this.management.preview, 'upgrade') ? 'upgrade' : 'install') + ' · ' + tr('permissions') }, height: SheetSize.LARGE, showClose: true })
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.licenseNoticesOpen, this.licenseNoticesForm(), { title: { title: tr('open_source_licenses') }, height: SheetSize.LARGE, showClose: true })
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.mailAddOpen, this.mailAddSheetBuilder(), { height: SheetSize.LARGE, showClose: false, backgroundColor: Colors.sheetBackground })
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.feishuDocReaderOpen, this.feishuDocReaderSheetBuilder(), { height: SheetSize.LARGE, showClose: false, backgroundColor: Colors.sheetBackground })
     }.width('100%').height('100%')
-      .bindSheet($$this.extensionPreviewOpen, this.extensionPreviewForm(), { title: { title: tr(Wire.bool(this.management.preview, 'upgrade') ? 'upgrade' : 'install') + ' · ' + tr('permissions') }, height: SheetSize.LARGE, showClose: true })
-      .bindSheet($$this.licenseNoticesOpen, this.licenseNoticesForm(), { title: { title: tr('open_source_licenses') }, height: SheetSize.LARGE, showClose: true })
   }
 }

@@ -76,7 +76,9 @@ func TestTriageStructuredInteractionSkipsModel(t *testing.T) {
 func TestTriageNonUserClassificationsDoNotCreateQuestionCards(t *testing.T) {
 	const reply = "The preview is ready."
 	for _, tc := range []struct {
-		name, answer, phase, on string
+		name, answer string
+		phase        proto.WorkPhase
+		on           string
 	}{
 		{"done", `{"phase":"done","on":"user","questions":[{"question":"The preview is ready."}]}`, proto.WorkDone, ""},
 		{"external", `{"phase":"blocked","on":"external","questions":[{"question":"The preview is ready."}]}`, proto.WorkBlocked, proto.WaitExternal},

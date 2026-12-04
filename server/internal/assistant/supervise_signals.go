@@ -1479,7 +1479,7 @@ func cleanlyStoppedAgent(c proto.Session) bool {
 		!c.Starting && c.PendingInteractions == 0 && !c.AwaitsReply &&
 		len(c.Queued) == 0 && c.Loop == nil && !c.TurnErrorResumes &&
 		!c.BackgroundWorking && !c.BackgroundWaiting && !backgroundRunning(c) &&
-		(w == nil || w.Phase != proto.WorkBlocked && w.InteractionID == "" && w.WakeAt == nil)
+		(w == nil || w.Phase != proto.WorkBlocked && w.InteractionID == "" && w.WakeAt.IsZero())
 }
 
 func stalledSignalKey(session string, moved time.Time) string {

@@ -156,9 +156,14 @@ func (s *Service) inboxModelRefusal(ctx context.Context, machine, session, origi
 		}
 		if agentCfg.ReadProfile == "source_only" {
 			if name == "lark_search" || name == "larkcli_search" || s.ext != nil && s.ext.ConnectorTool(name) && strings.HasSuffix(name, "_search") {
-				// An explicit read-only marker cannot prove that global search results omitted excluded bodies. Keep search
-				// unavailable in this profile even if a configuration accidentally allowlists it.
-				return proto.TextResult("This Inbox read profile does not allow global search; read a named source chat instead.", true), true
+				// Global search becomes allowlistable only for a selected source with an active visibility boundary, where
+				// the provider declaration and the manager's post-result filter apply. Preserve the legacy refusal otherwise.
+				source, kind, _, known := s.inboxVisibilityTool(name)
+				visibility := fullCfg.Visibility
+				if !known || kind != "search" || visibility == nil || !visibility.DirectChats && len(visibility.Chats) == 0 ||
+					!inboxVisibilitySource(visibility, source) {
+					return proto.TextResult("This Inbox read profile does not allow global search; read a named source chat instead.", true), true
+				}
 			}
 			for _, allowed := range agentCfg.ConnectorTools {
 				if name != allowed {

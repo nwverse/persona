@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The triage's model (purpose agent.triage, "Model Settings › Triage"'s): the hub's models.json, the one place the Agents
@@ -154,11 +155,13 @@ func (s *Service) projectsFor(ctx context.Context, machine, session, cwd string)
 func triageWork(out triageOut, others map[string]proto.WorkAgent, now time.Time, lang i18n.Lang) *proto.WorkState {
 	w := &proto.WorkState{Line: clip(oneLine(out.Line), 60)}
 	for _, a := range first(out.Artifacts, 5) {
-		if k := strings.ToLower(strings.TrimSpace(a.Kind)); slices.Contains([]string{"pr", "commit", "doc", "build", "url", "file"}, k) && strings.TrimSpace(a.Ref) != "" {
-			w.Artifacts = append(w.Artifacts, proto.WorkArtifact{Kind: k, Ref: clip(strings.TrimSpace(a.Ref), 300)})
+		kind := proto.WorkArtifactKind(strings.ToLower(strings.TrimSpace(string(a.Kind))))
+		if slices.Contains([]proto.WorkArtifactKind{proto.WorkArtifactPR, proto.WorkArtifactCommit, proto.WorkArtifactDoc,
+			proto.WorkArtifactBuild, proto.WorkArtifactURL, "file"}, kind) && strings.TrimSpace(a.Ref) != "" {
+			w.Artifacts = append(w.Artifacts, proto.WorkArtifact{Kind: kind, Ref: clip(strings.TrimSpace(a.Ref), 300)})
 		}
 	}
-	switch strings.ToLower(strings.TrimSpace(out.Phase)) {
+	switch proto.WorkPhase(strings.ToLower(strings.TrimSpace(out.Phase))) {
 	case proto.WorkDone:
 		w.Phase = proto.WorkDone
 		if w.Line == "" {
@@ -197,7 +200,7 @@ func triageWork(out triageOut, others map[string]proto.WorkAgent, now time.Time,
 			w.Link = &proto.WorkLink{URL: strings.TrimSpace(l.URL)}
 			if l.Minutes > 0 && l.Minutes <= 24*60 {
 				at := now.Add(time.Duration(l.Minutes) * time.Minute).UTC()
-				w.Link.ExpiresAt = &at
+				w.Link.ExpiresAt = at
 			}
 		}
 	}
@@ -221,7 +224,7 @@ func triageOthers(machine, sid string, list []proto.Session) ([]prompts.AgentTri
 			line = o.LastText
 		}
 		out = append(out, prompts.AgentTriageOther{ID: id, Label: agentLabel(o), Line: clip(oneLine(line), 80)})
-		by[id] = proto.WorkAgent{MachineID: machine, SessionID: o.SessionID, Label: agentLabel(o)}
+		by[id] = proto.WorkAgent{MachineID: wireids.MachineID(machine), SessionID: wireids.SessionID(o.SessionID), Label: agentLabel(o)}
 	}
 	return out, by
 }

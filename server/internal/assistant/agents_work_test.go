@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The Agents business (agents_*.go, docs/assistant/agent-work.md): the triage of a stopped turn, what the manager does about
@@ -254,7 +255,7 @@ func TestTransientErrorIsContinued(t *testing.T) {
 	if d := time.Until(*e.WakeAt); d < 7*time.Second || d > 16*time.Second {
 		t.Fatalf("first retry in %v", d)
 	}
-	if w, ok := reportOf(t, s, "s1"); !ok || w.WakeAt == nil || !w.TurnAt.Equal(turnEnd) {
+	if w, ok := reportOf(t, s, "s1"); !ok || w.WakeAt.IsZero() || !w.TurnAt.Equal(turnEnd) {
 		t.Fatalf("the hub is told the retry: %+v", w)
 	}
 	ctx := context.Background()
@@ -276,7 +277,7 @@ func TestTransientErrorIsContinued(t *testing.T) {
 		triage(t, s, "s1")
 		e = entryOf(t, s, "s1")
 		if i == 4 {
-			if e.WakeAt != nil || e.Work.WakeAt != nil || e.Work.Attempts != e.Work.Max || e.Work.Max != 4 {
+			if e.WakeAt != nil || !e.Work.WakeAt.IsZero() || e.Work.Attempts != e.Work.Max || e.Work.Max != 4 {
 				t.Fatalf("retry limit did not stop the session: %+v", e)
 			}
 			break
@@ -421,7 +422,7 @@ func TestDecisionCard(t *testing.T) {
 		cards[0].SessionTitle != "修登录" || cards[0].Summary != "等你选方案" || !cards[0].ExpiresAt.Equal(turnEnd.Add(workCardTTL)) {
 		t.Fatalf("cards %+v", cards)
 	}
-	if w, _ := reportOf(t, s, "s1"); w.InteractionID != cards[0].ID || w.Line != "等你选方案" {
+	if w, _ := reportOf(t, s, "s1"); w.InteractionID != wireids.InteractionID(cards[0].ID) || w.Line != "等你选方案" {
 		t.Fatalf("report %+v", w)
 	}
 	answerCard(t, s, cards[0].ID, proto.Resolution{Answers: map[string]string{"用哪个方案？": "用 D4", "要不要推到 beta？": "先不推"}})
@@ -481,7 +482,7 @@ func TestAgentWaitWakesWhenTheOtherStops(t *testing.T) {
 	f.setSessions("box", stopped("s1", "等隔壁合完我再 rebase"), other)
 	triage(t, s, "s1")
 	e := entryOf(t, s, "s1")
-	if e.Work.On != proto.WaitAgent || e.Work.Agent == nil || e.Work.Agent.SessionID != other.SessionID {
+	if e.Work.On != proto.WaitAgent || e.Work.Agent == nil || e.Work.Agent.SessionID != wireids.SessionID(other.SessionID) {
 		t.Fatalf("entry %+v", e.Work)
 	}
 	s.workTick(context.Background(), time.Now())
@@ -521,7 +522,7 @@ func TestTriageWorkSanitizes(t *testing.T) {
 	}
 	out = triageOut{}
 	_ = json.Unmarshal([]byte(`{"phase":"blocked","on":"user","line":"点链接","link":{"url":"https://example.com/device","minutes":10}}`), &out)
-	if w := triageWork(out, others, now, ""); w.Link == nil || w.Link.ExpiresAt == nil || w.Link.ExpiresAt.Sub(now) < 9*time.Minute {
+	if w := triageWork(out, others, now, ""); w.Link == nil || w.Link.ExpiresAt.IsZero() || w.Link.ExpiresAt.Sub(now) < 9*time.Minute {
 		t.Fatalf("link: %+v", w.Link)
 	}
 	out = triageOut{}
@@ -742,7 +743,7 @@ func (m *workMemStore) SessionWorks(_ context.Context, since time.Time) ([]db.Se
 	defer m.wmu.Unlock()
 	var out []db.SessionWork
 	for _, w := range m.rows {
-		if w.TurnAt.After(since) || w.WakeAt != nil && (w.Work.CI != nil || w.Work.On == proto.WaitTransient) || w.Work.RetiredAt != nil && w.UpdatedAt.After(since) {
+		if w.TurnAt.After(since) || w.WakeAt != nil && (w.Work.CI != nil || w.Work.On == proto.WaitTransient) || !w.Work.RetiredAt.IsZero() && w.UpdatedAt.After(since) {
 			out = append(out, w)
 		}
 	}
@@ -1015,7 +1016,7 @@ func TestWorkCardContinueWaitsForManagedLauncherRefresh(t *testing.T) {
 		Question: question, Options: []proto.QuestionOption{{Label: answer}},
 	}}}
 	id := s.openCard("mac", row, w)
-	w.InteractionID = id
+	w.InteractionID = wireids.InteractionID(id)
 	s.work.mu.Lock()
 	s.work.loaded = true
 	s.work.entries[[2]string{"mac", row.SessionID}] = &db.SessionWork{MachineID: "mac", SessionID: row.SessionID,

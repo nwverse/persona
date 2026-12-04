@@ -96,6 +96,8 @@
   "loop_mark": "循环",
   "agent_device": "Agent 在 {device} 上运行",
   "agent_device_offline": "Agent 运行于 {device}，该电脑当前离线，重新上线后将继续执行。",
+  "running_on_computer": "运行于 {computer}",
+  "running_on_computer_offline": "运行于 {computer}（离线）",
   "background_running": "后台任务，{count} 个正在运行",
   "rename_title": "重命名",
   "agent_device_label": "{agent}。{where}",

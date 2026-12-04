@@ -1294,6 +1294,32 @@ export function TurnCards({ asks }: { asks: readonly TurnAsk[] }) {
   return asks.length > 0 && <div data-turn-asks data-scroll-box className="-m-1 flex min-h-0 shrink flex-col gap-2 overflow-y-auto overscroll-contain p-1 empty:hidden">{asks.map((ix) => <InteractionCard key={ix.id} ix={ix} />)}</div>;
 }
 
+/** Reveal a waiting card in the stack. A short viewport first needs the whole stack opened, then its position chip. */
+export function revealPendingCard(bar: HTMLElement, id: string, keepBar: boolean) {
+  if (!bar.isConnected) return;
+  const dock = bar.closest("[data-chat-dock]");
+  const scroll = () => {
+    const card = [...(dock ?? document).querySelectorAll<HTMLElement>("[data-card]")].find((el) => el.dataset.card === id);
+    if (!card) return false;
+    card.firstElementChild?.scrollIntoView?.({ block: "nearest" });
+    // Showing another card can scroll the capsule row out of the dock. Keep Next ready to cycle again (#10347).
+    if (keepBar) bar.scrollIntoView?.({ block: "nearest" });
+    return true;
+  };
+  const closedStack = "[data-chat-cards-position][aria-expanded='false']";
+  requestAnimationFrame(() => {
+    if (scroll()) return;
+    dock?.querySelector<HTMLButtonElement>(closedStack + ", [data-chat-cards-fold]")?.click();
+    requestAnimationFrame(() => {
+      if (scroll()) return;
+      const queue = dock?.querySelector<HTMLButtonElement>(closedStack);
+      if (!queue) return;
+      queue.click();
+      requestAnimationFrame(scroll);
+    });
+  });
+}
+
 /**
  * The cards waiting on you, and the ones just answered, above the composer, as one slot: the first waiting card in full
  * with where it stands in the run ("2 / 6", which opens them all), the next taking its place once it is answered, so its

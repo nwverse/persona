@@ -855,6 +855,7 @@ func (h *Manager) ConnectorTool(name string) bool {
 }
 
 // InboxVisibilityPreflight reports the provider's explicit visibility-enforcement declaration without running the tool.
+// The assistant uses it for both the provider preflight and the independent post-result filtering boundary.
 func (h *Manager) InboxVisibilityPreflight(name string) bool {
 	return h.connectors != nil && h.connectors.InboxVisibilityPreflight(name)
 }

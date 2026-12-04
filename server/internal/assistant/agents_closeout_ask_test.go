@@ -74,7 +74,7 @@ func TestCloseoutAskOnce(t *testing.T) {
 	c := justStopped("s1", askReply, time.Minute)
 	f.setSessions("box", c)
 	triage(t, s, "s1")
-	if e := entryOf(t, s, "s1"); e.WakeAt == nil || e.Work.CloseoutAsk != closeoutAskPending || e.Work.WakeAt != nil {
+	if e := entryOf(t, s, "s1"); e.WakeAt == nil || e.Work.CloseoutAsk != closeoutAskPending || !e.Work.WakeAt.IsZero() {
 		t.Fatalf("not scheduled: %+v", e)
 	}
 	if got := f.sentToAgents(); len(got) != 0 {
@@ -210,7 +210,7 @@ func TestCloseoutAskDoneWithoutEvidence(t *testing.T) {
 	putTodo(s, Todo{ID: "todo_x", Title: "任务", Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}})
 	f.setSessions("box", justStopped("s1", askReply, time.Minute))
 	triage(t, s, "s1")
-	if w, ok := reportOf(t, s, "s1"); !ok || w.Phase != proto.WorkDone || w.WakeAt != nil || w.CloseoutAsk != "" {
+	if w, ok := reportOf(t, s, "s1"); !ok || w.Phase != proto.WorkDone || !w.WakeAt.IsZero() || w.CloseoutAsk != "" {
 		t.Fatalf("the apps are told %+v", w)
 	}
 	askTick(s)

@@ -20,6 +20,7 @@ import { effortTitle } from "../../lib/session-actions";
 import { dropPick, launcherOffered, pickServiceTier, usePickedEffort, usePickedLauncher, usePickedModel, usePickedServiceTier, usePickedStartMachine } from "../../lib/assistant-chat";
 import { isBackgroundSupervisor } from "../../lib/background-supervisor";
 import { launcherTitle } from "../../lib/provider-names";
+import { executionMachineId } from "../../lib/mesh";
 import { ASSISTANT_MODEL_PICK_FEATURE, ASSISTANT_START_SERVICE_TIER_FEATURE, assistantModelHost, assistantPickKey, assistantPillView, assistantSetup, canonicalLauncher, findAssistantLauncher, type AssistantChat } from "../../lib/assistant-models";
 import { isExecutionProviderId } from "../../lib/execution-id";
 import {
@@ -323,7 +324,8 @@ export const AssistantModelPill = memo(function AssistantModelPill({ session, ma
   const kept = useStore((s) => hubHas(s.features, ASSISTANT_MODEL_PICK_FEATURE));
   const startServiceTier = useStore((s) => hubHas(s.features, ASSISTANT_START_SERVICE_TIER_FEATURE));
   const startMachine = usePickedStartMachine();
-  const mid = session?.machine_id ?? ((!mainStart && startMachine) || assistant?.machine_id) ?? "";
+  const logicalMid = session?.machine_id ?? "";
+  const mid = (session ? executionMachineId(session) : ((!mainStart && startMachine) || assistant?.machine_id)) || "";
   const isMain = mainStart || Boolean(session && assistant?.main === session.session_id);
   // Without a pick, what the next message runs on is a default: Main chat's for the main conversation, a leader and a
   // scheduled task's own conversation (origin "task"); the supervisor's own model purpose for the background supervisor.
@@ -386,7 +388,7 @@ export const AssistantModelPill = memo(function AssistantModelPill({ session, ma
   useEffect(close, [close, scope]);
   // a model error's "Fix it" opens it (useAssistantTurnFix): the chat's own pick, not a new provider
   const sid = session?.session_id;
-  useEffect(() => (sid && mid ? onModelPicker(assistantPickerKey(mid, sid), () => setAnchor(button.current)) : undefined), [mid, sid]);
+  useEffect(() => (sid && logicalMid ? onModelPicker(assistantPickerKey(logicalMid, sid), () => setAnchor(button.current)) : undefined), [logicalMid, sid]);
   const shown = Boolean(anchor) && Boolean(mid);
   // every list again behind the one shown, once per opening
   useEffect(() => {

@@ -96,7 +96,7 @@ func inferredCardLegacyUpgrade(t *testing.T, by string) {
 	task := Task{ID: "routine", Title: "Patrol", Prompt: "Check for changes.", Repeat: repeatInterval, EveryMinutes: 30, Enabled: true, FreshEachRun: true, RunMachineID: "server", RunSessionID: sid, RunLauncher: "claude"}
 	setTasks(s, task)
 	w := proto.WorkState{By: by, Phase: proto.WorkBlocked, On: proto.WaitUser, TurnAt: now, InteractionID: "work_legacy_plan", Questions: []proto.Question{{Question: "再决定要不要开仓。"}}}
-	e := db.SessionWork{MachineID: "server", SessionID: sid, TurnAt: now, UpdatedAt: now, InteractionID: w.InteractionID, Work: w}
+	e := db.SessionWork{MachineID: "server", SessionID: sid, TurnAt: now, UpdatedAt: now, InteractionID: string(w.InteractionID), Work: w}
 	if err := st.PutSessionWork(t.Context(), e); err != nil {
 		t.Fatal(err)
 	}
