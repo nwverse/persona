@@ -1,7 +1,6 @@
 package extwire
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -169,12 +168,12 @@ type WebBundleStatus struct {
 	UpgradeDiff           []PageFileChange      `json:"upgrade_diff"`
 	UpgradeActions        PageActionDiff        `json:"upgrade_actions,omitzero"`
 	StaticScanSummary     StaticScanSummary     `json:"static_scan_summary"`
-	ActionContract        json.RawMessage       `json:"action_contract"`
+	ActionContract        PageActionContract    `json:"action_contract"`
 	BackendArtifactDigest PageDigest            `json:"backend_artifact_digest,omitempty"`
 	Receipt               *WebBundleReceipt     `json:"receipt,omitempty"`
 	Grant                 *WebBundleGrant       `json:"grant,omitempty"`
 	ReviewJobID           WebBundleReviewJobID  `json:"review_job_id,omitempty"`
-	ReviewExpiresAt       *time.Time            `json:"review_expires_at,omitempty"`
+	ReviewExpiresAt       time.Time             `json:"review_expires_at,omitzero"`
 	RiskReport            string                `json:"risk_report"`
 }
 

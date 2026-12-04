@@ -140,7 +140,7 @@ func (p webBundlePage) status(ctx context.Context, tx pgx.Tx) (extwire.WebBundle
 		out.Publisher = "unsigned"
 	}
 	if p.job != nil && p.job.ExpiresAt.After(time.Now()) {
-		out.ReviewJobID, out.ReviewExpiresAt = p.job.Binding.JobID, &p.job.ExpiresAt
+		out.ReviewJobID, out.ReviewExpiresAt = p.job.Binding.JobID, p.job.ExpiresAt
 	}
 	r := extwire.WebBundleReceipt{WebBundleReviewBinding: extwire.WebBundleReviewBinding{
 		Identity: s.Identity, ActivationID: p.ActivationID, Digest: s.Digest,

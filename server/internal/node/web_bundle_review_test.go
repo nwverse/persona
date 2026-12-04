@@ -76,7 +76,7 @@ func TestWebBundleReviewInputIsUntrustedAndUnsupportedLauncherFailsClosed(t *tes
 		}, InstallID: "fixture-install"},
 		Digest: extwire.PageDigest(strings.Repeat("a", 64)), Tier: extwire.WebBundleStatic, Entry: "index.html",
 		Files:    []extwire.PageSnapshotFile{{Path: "index.html", SHA256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", Bytes: 5}},
-		Contents: map[string][]byte{"index.html": []byte("hello")}, ActionContract: json.RawMessage(`[]`),
+		Contents: map[string][]byte{"index.html": []byte("hello")}, ActionContract: extwire.NewPageActionContract(nil),
 		StaticScanSummary: extwire.StaticScanSummary{Findings: []string{`<tag>untrusted & quoted</tag>`}},
 	}
 	data := webBundleReviewData(s)

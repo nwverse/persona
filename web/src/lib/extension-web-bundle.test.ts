@@ -150,7 +150,7 @@ describe("extension Web bundle Hub control endpoints", () => {
   const initial = {
     identity: { extension_id: "fixture-web", page_id: "example", owner: "fixture-owner" },
     entry: "index.html",
-    tier: "static",
+    tier: "privileged",
     state: "unreviewed",
     activation_id: activation,
     page_revision: pageRevision,
@@ -159,7 +159,8 @@ describe("extension Web bundle Hub control endpoints", () => {
     files: [{ path: "index.html", sha256: digest, bytes: 20 }],
     upgrade_diff: [{ path: "index.html", before: "b".repeat(64), after: digest }],
     static_scan_summary: { findings: ["script_element (index.html)"] },
-    action_contract: [],
+    action_contract: ["preview"],
+    backend_artifact_digest: "c".repeat(64),
   };
   const receipt = {
     id: "fixture-receipt", verdict: "PASS", activation_id: activation, digest,
@@ -172,7 +173,7 @@ describe("extension Web bundle Hub control endpoints", () => {
   it("uses the Hub's methods, intent and status shape throughout review, authorization and revocation", async () => {
     const request = vi.spyOn(hub, "api")
       .mockResolvedValueOnce(initial)
-      .mockResolvedValueOnce({ ...initial, review_job_id: "fixture-job" })
+      .mockResolvedValueOnce({ ...initial, review_job_id: "fixture-job", review_expires_at: "2026-12-04T12:03:00Z" })
       .mockResolvedValueOnce(reviewed)
       .mockResolvedValueOnce({ ...reviewed, state: "enabled", grant: {
         id: "fixture-grant", receipt_id: receipt.id, digest, page_revision: pageRevision, granted_at: receipt.created_at,
@@ -186,6 +187,8 @@ describe("extension Web bundle Hub control endpoints", () => {
     expect(status.files[0]).toMatchObject({ diff: "modified", previous_sha256: "b".repeat(64) });
     expect(status.static_findings).toMatchObject([{ summary: "script_element (index.html)" }]);
     expect(status.publisher.verified).toBe(false);
+    expect(status.allowed_actions).toEqual(["preview"]);
+    expect(status.review_job).toBeUndefined();
 
     expect(deriveRiskGateState(await client.startReview("fixture-web", "example", opts))).toBe("reviewing");
     const ready = await client.getStatus("fixture-web", "example");

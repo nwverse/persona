@@ -31,7 +31,7 @@ func startWebBundleReview(ctx context.Context, tx pgx.Tx, p webBundlePage, machi
 		return err
 	}
 	out.Run = &extwire.WebBundleReviewRun{Job: job, Snapshot: p.snapshot}
-	out.Status.ReviewJobID, out.Status.ReviewExpiresAt = job.Binding.JobID, &job.ExpiresAt
+	out.Status.ReviewJobID, out.Status.ReviewExpiresAt = job.Binding.JobID, job.ExpiresAt
 	return nil
 }
 

@@ -2,10 +2,10 @@ package extension
 
 import (
 	"cmp"
-	"encoding/json"
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -107,13 +107,9 @@ func (p *Extension) WebBundleReviewSnapshot(manager, page string) *extwire.PageS
 		}, InstallID: p.webBundleInstallID()},
 		SourceRevision: lineage.Revision, Digest: extwire.PageDigest(s.Digest()), Tier: extwire.WebBundleTier(s.Tier()),
 		Entry: s.Entry(), BackendArtifactDigest: extwire.PageDigest(s.backend), UpgradeDiff: lineage.Diff, UpgradeActions: lineage.Actions,
-		Publisher: MarketKeyID(p.Record.MarketKey),
+		Publisher: MarketKeyID(p.Record.MarketKey), Permissions: webBundleReviewPermissions(p.Record.Granted),
+		ActionContract: extwire.NewPageActionContract(s.contract.AllowedActions),
 	}
-	out.ActionContract, _ = json.Marshal(s.AllowedActions())
-	if len(s.contract.AllowedActions) == 0 {
-		out.ActionContract = json.RawMessage(`[]`)
-	}
-	out.Permissions, _ = json.Marshal(p.Record.Granted)
 	out.Files = make([]extwire.PageSnapshotFile, 0, len(s.contract.Files))
 	var bytes int64
 	for _, f := range s.contract.Files {
@@ -130,6 +126,24 @@ func (p *Extension) WebBundleReviewSnapshot(manager, page string) *extwire.PageS
 		for i, f := range s.contract.Files {
 			out.Contents[f.Path] = []byte(s.data[i])
 		}
+	}
+	return out
+}
+
+func webBundleReviewPermissions(p Permissions) *wire.Permissions {
+	out := &wire.Permissions{
+		Network: slices.Clone(p.Network), Hub: slices.Clone(p.Hub), HubAPI: p.HubAPI,
+		LauncherKeys: p.LauncherKeys, GhLogin: p.GhLogin, UsageGateways: p.UsageGateways, AgentRuntimes: p.AgentRuntimes,
+		ErrorReports: p.ErrorReports, RoutineFacts: p.RoutineFacts, AuthRelay: p.AuthRelay,
+	}
+	if p.Browser != nil {
+		out.Browser = &wire.BrowserPermission{Sites: slices.Clone(p.Browser.Sites)}
+	}
+	if p.Storage != nil {
+		storage := wire.StoragePermission(*p.Storage)
+		storage.Keys = slices.Clone(storage.Keys)
+		storage.Patterns = slices.Clone(storage.Patterns)
+		out.Storage = &storage
 	}
 	return out
 }

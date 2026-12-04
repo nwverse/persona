@@ -42,7 +42,7 @@ func webBundleSnapshot(owner, manager string) extwire.PageSnapshot {
 		}, InstallID: "install-one"},
 		Tier: extwire.WebBundlePrivileged, Digest: extwire.PageDigest(strings.Repeat("a", 64)), Entry: "index.html",
 		Files:    []extwire.PageSnapshotFile{{Path: "index.html", SHA256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", Bytes: 5}},
-		Contents: map[string][]byte{"index.html": []byte("hello")}, ActionContract: json.RawMessage(`{"allowed_actions":["preview"]}`),
+		Contents: map[string][]byte{"index.html": []byte("hello")}, ActionContract: extwire.NewPageActionContract([]string{"preview"}),
 		BackendArtifactDigest: extwire.PageDigest(strings.Repeat("c", 64)),
 	}
 }
@@ -71,7 +71,8 @@ func webBundleCommand(d *DB, c devicewire.Caller, s extwire.PageSnapshot, a extw
 func startReview(t *testing.T, d *DB, c devicewire.Caller, s extwire.PageSnapshot, a extwire.PageSnapshotActivation) extwire.WebBundleReviewBinding {
 	t.Helper()
 	o, err := webBundleCommand(d, c, s, a, extwire.WebBundleReview)
-	if err != nil || o.Run == nil || o.Status.ReviewJobID == "" || o.Status.State != extwire.WebBundleUnreviewed {
+	if err != nil || o.Run == nil || o.Status.ReviewJobID == "" || o.Status.State != extwire.WebBundleUnreviewed ||
+		o.Status.ReviewExpiresAt.IsZero() || !o.Status.ReviewExpiresAt.Equal(o.Run.Job.ExpiresAt) {
 		t.Fatalf("start review: %+v %v", o.Status, err)
 	}
 	return o.Run.Job.Binding
@@ -91,6 +92,10 @@ func TestWebBundleReviewGrantIsBoundAndAtomic(t *testing.T) {
 	unbound.OwnerSubject = owner.OwnerSubject
 	other := webBundleDevice(t, d, "other-device", true)
 	s := webBundleSnapshot(owner.OwnerSubject, "assistant")
+	const legacyContract = `{"allowed_actions":["preview"]}`
+	if err := json.Unmarshal([]byte(legacyContract), &s.ActionContract); err != nil {
+		t.Fatal(err)
+	}
 	a := publishWebBundle(t, d, owner, s)
 	for _, caller := range []devicewire.Caller{unbound, other} {
 		if _, err := webBundleCommand(d, caller, s, a, extwire.WebBundleAuthorize); !errors.Is(err, ErrOwnerAdmission) {
@@ -102,7 +107,7 @@ func TestWebBundleReviewGrantIsBoundAndAtomic(t *testing.T) {
 	}
 	b := startReview(t, d, owner, s, a)
 	duplicate, err := webBundleCommand(d, owner, s, a, extwire.WebBundleReview)
-	if err != nil || duplicate.Run != nil || duplicate.Status.ReviewJobID != b.JobID {
+	if err != nil || duplicate.Run != nil || duplicate.Status.ReviewJobID != b.JobID || duplicate.Status.ReviewExpiresAt.IsZero() {
 		t.Fatalf("duplicate review: %+v %v", duplicate, err)
 	}
 	for _, mutate := range []func(*extwire.WebBundleReviewBinding){
@@ -128,7 +133,8 @@ func TestWebBundleReviewGrantIsBoundAndAtomic(t *testing.T) {
 		t.Fatalf("duplicate completion: %v", err)
 	}
 	status, err := webBundleCommand(d, owner, s, a, extwire.WebBundleQuery)
-	if err != nil || status.Status.State != extwire.WebBundlePendingOwner || status.Status.Receipt == nil || status.Status.Grant != nil {
+	if err != nil || status.Status.State != extwire.WebBundlePendingOwner || status.Status.Receipt == nil ||
+		status.Status.Grant != nil || !status.Status.ReviewExpiresAt.IsZero() {
 		t.Fatalf("PASS without owner authorization: %+v %v", status.Status, err)
 	}
 	if _, err := d.pool.Exec(ctx, `UPDATE web_bundle_reviews SET verdict='HIGH_RISK' WHERE receipt_id=$1`, status.Status.Receipt.ID); err == nil {
@@ -138,11 +144,11 @@ func TestWebBundleReviewGrantIsBoundAndAtomic(t *testing.T) {
 		t.Fatal("receipt was deletable")
 	}
 	var digest, tier, backend string
-	var action json.RawMessage
-	err = d.pool.QueryRow(ctx, `SELECT digest_d,tier,action_contract,backend_artifact_digest FROM web_bundle_reviews WHERE receipt_id=$1`,
-		status.Status.Receipt.ID).Scan(&digest, &tier, &action, &backend)
-	if err != nil || digest != string(s.Digest) || tier != string(s.Tier) || backend != string(s.BackendArtifactDigest) || !strings.Contains(string(action), "preview") {
-		t.Fatalf("receipt metadata: %s %s %s %s %v", digest, tier, action, backend, err)
+	var sameContract bool
+	err = d.pool.QueryRow(ctx, `SELECT digest_d,tier,action_contract=$2::jsonb,backend_artifact_digest FROM web_bundle_reviews WHERE receipt_id=$1`,
+		status.Status.Receipt.ID, legacyContract).Scan(&digest, &tier, &sameContract, &backend)
+	if err != nil || digest != string(s.Digest) || tier != string(s.Tier) || backend != string(s.BackendArtifactDigest) || !sameContract {
+		t.Fatalf("receipt metadata: %s %s same contract=%t %s %v", digest, tier, sameContract, backend, err)
 	}
 	var wg sync.WaitGroup
 	results := make(chan extwire.WebBundleGrantID, 6)

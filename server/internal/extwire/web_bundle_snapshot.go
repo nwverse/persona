@@ -1,13 +1,13 @@
 package extwire
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"path"
 	"strings"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -92,9 +92,9 @@ type PageSnapshot struct {
 	Files                 []PageSnapshotFile   `json:"files"`
 	Contents              map[string][]byte    `json:"contents"`
 	EvidenceTooLarge      bool                 `json:"evidence_too_large,omitempty"`
-	ActionContract        json.RawMessage      `json:"action_contract"`
+	ActionContract        PageActionContract   `json:"action_contract"`
 	BackendArtifactDigest PageDigest           `json:"backend_artifact_digest,omitempty"`
-	Permissions           json.RawMessage      `json:"permissions,omitempty"`
+	Permissions           *wire.Permissions    `json:"permissions,omitempty"`
 	StaticScanSummary     StaticScanSummary    `json:"static_scan_summary"`
 	UpgradeDiff           []PageFileChange     `json:"upgrade_diff"`
 	UpgradeActions        PageActionDiff       `json:"upgrade_actions,omitzero"`
@@ -123,12 +123,10 @@ func BoundWebBundleDigest(identity PageSnapshotIdentity, bundle PageDigest) Page
 }
 
 func (s PageSnapshot) Valid() bool {
-	actions := bytes.TrimSpace(s.ActionContract)
-	validActions := json.Valid(actions) && (actions[0] == '{' || actions[0] == '[' || s.Tier == WebBundleStatic && bytes.Equal(actions, []byte("null")))
 	return s.Identity.PageSnapshotRef.Valid() && s.Identity.InstallID != "" && len(s.Identity.InstallID) <= 256 &&
 		s.Digest.Valid() && (s.Tier == WebBundleStatic && s.BackendArtifactDigest == "" ||
 		s.Tier == WebBundlePrivileged && s.BackendArtifactDigest.Valid()) &&
-		validActions && (len(s.Permissions) == 0 || json.Valid(s.Permissions))
+		s.ActionContract.validFor(s.Tier)
 }
 
 // CompleteFiles checks that every manifest entry is available byte-for-byte to

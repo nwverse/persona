@@ -462,6 +462,24 @@ func TestWebBundleKeepsTierZeroDeclarativeExtensions(t *testing.T) {
 	}
 }
 
+func TestWebBundleReviewPermissionsPreserveEveryGrant(t *testing.T) {
+	var granted Permissions
+	for _, field := range grantFields(reflect.TypeFor[Permissions](), "", nil) {
+		field.askMore(t, &granted)
+	}
+	encoded, err := json.Marshal(webBundleReviewPermissions(granted))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored Permissions
+	if err := json.Unmarshal(encoded, &restored); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(restored, granted) {
+		t.Fatalf("review evidence changed permissions: %s", encoded)
+	}
+}
+
 func TestWebBundleBackendUpgradePreservesIndependentPage(t *testing.T) {
 	reg, store, _ := newTestRegistry(t)
 	const entry = "<main>Example</main>"
