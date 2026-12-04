@@ -1828,7 +1828,10 @@ private struct AgentsList: View {
             await model.sessionLists.select(listQuery, hub: selectedHub, model: model)
         }
         .task(id: hubFilter) { await model.sessionLists.select(listQuery, hub: selectedHub, model: model) }
-        .onChange(of: matching) { _, now in kept.formUnion(now) }
+        .onChange(of: matching) { _, now in
+            // Mark All as Seen lets its rows go while the hub acknowledges them one at a time (#22027).
+            kept = AgentListProjection.keptAfterMatchingChange(kept, matching: now, batchSeenPending: model.batchSeenPending)
+        }
         .onChange(of: showHiddenAgentIntroduced) { _, _ in if quick == .unread { kept = matching } }
         .onChange(of: model.hideAgentIntroducedUnreadGroups) { _, _ in if quick == .unread { kept = matching } }
         .onChange(of: noted, initial: true) { _, now in model.noteShownUnseen(now) }

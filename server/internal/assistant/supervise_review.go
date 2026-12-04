@@ -1023,7 +1023,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 		if background {
 			// No card went out, and the main conversation was told (escalateToMain above). A round lists no ask_user
-			// (supervise_round.go roundToolsWithheld), and the owner does not read the background supervisor's folded
+			// (supervise_round.go roundToolNames), and the owner does not read the background supervisor's folded
 			// turns: what is to decide reaches them by the hub's push, or by its notify_user when there was none.
 			was := ""
 			if over {

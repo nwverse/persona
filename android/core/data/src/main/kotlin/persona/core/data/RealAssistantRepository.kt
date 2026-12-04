@@ -153,11 +153,20 @@ class RealAssistantRepository(
         publish(cached[request.key]?.copy(manager = request.manager) ?: AssistantSnapshot(manager = request.manager, managerId = request.owner))
         currentPins.value = preferences?.preferences?.value?.pins?.sessions?.mapNotNull(::sessionPath)?.toSet().orEmpty()
         if (request.key !in cached) {
-            val data = snapshots.restore<JsonObject>(request.key)
-            if (data != null && selected(request)) {
-                val snapshot = decode(data, request)
-                cached[request.key] = snapshot
-                publish(snapshot)
+            try {
+                val data = snapshots.restore<JsonObject>(request.key)
+                if (data != null && selected(request)) {
+                    val snapshot = decode(data, request)
+                    cached[request.key] = snapshot
+                    publish(snapshot)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                Logger.getLogger(RealAssistantRepository::class.java.name).log(
+                    Level.WARNING, "Assistant snapshot restore failed; dropping corrupt cache", failure,
+                )
+                quietly { snapshots?.delete(request.key) }
             }
         }
     }
