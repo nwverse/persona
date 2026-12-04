@@ -531,7 +531,7 @@ private struct SettingsDestinations: ViewModifier {
         case .phoneData: PhoneDataView()
         case .iphoneSetup:
             #if os(iOS)
-            IPhoneSetupView()
+            IPhoneSetupGate { IPhoneSetupView() }
             #else
             EmptyView()
             #endif
@@ -603,8 +603,8 @@ struct PhoneDataView: View {
         List {
             #if os(iOS)
             // Being operated by the assistant through a computer (docs/extensions/iphone.md): the guided setup, first,
-            // always offered on an iPhone (#8199).
-            IPhoneSetupEntry()
+            // offered on an iPhone (#8199) while the hub's phone-extra module is on (#13431).
+            if PhoneExtraModule.controlEntry.isOffered { IPhoneSetupEntry() }
             #endif
             Section {
                 ForEach(PhoneDataSource.onThisDevice) { s in
