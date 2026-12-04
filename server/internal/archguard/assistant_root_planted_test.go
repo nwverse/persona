@@ -59,9 +59,12 @@ func with(files map[string][]byte, add map[string]string) map[string][]byte {
 	return out
 }
 
-// plantedSrcLines is the failure a test that plants a source file gets along with the one it is about: the source
-// lines are hard too (#22547), and a planted file's lines are above the merge base's.
-const plantedSrcLines = "RULE assistant-root-src-lines internal/assistant has "
+// plantedSrcLines and plantedTestLines are the failures a test that plants a source or test file gets along with the
+// one it is about: the lines are hard too (#22547), and a planted file's lines are above the merge base's.
+const (
+	plantedSrcLines  = "RULE assistant-root-src-lines internal/assistant has "
+	plantedTestLines = "RULE assistant-root-test-lines internal/assistant has "
+)
 
 func failuresWith(t *testing.T, v assistantRootVerdict, want ...string) {
 	t.Helper()
@@ -101,14 +104,14 @@ func TestAssistantRootFailsOnANewFile(t *testing.T) {
 		"RULE assistant-root-files internal/assistant has 3 source files, above its limit 2: baseline 2 + 0 "+
 			"allowances in the tree (with CI_BASE_SHA",
 		"RULE assistant-root-test-files internal/assistant has 2 test files, above its limit 1",
-		plantedSrcLines+"16 source lines, above its limit 15")
+		plantedSrcLines+"16 source lines, above its limit 15", plantedTestLines+"2 test lines, above its limit 1")
 	// With a merge base the message names the new files.
 	base := &assistantRootBase{tree: plantedTree(t, plantedRoot())}
 	v := judgeAssistantRoot(grown, lists, base)
 	failuresWith(t, v, "RULE assistant-root-files internal/assistant gained new.go (3 source files, limit 2: "+
 		"baseline 2 + 0 allowances in the tree; 2 at the merge base). WHY ",
 		"RULE assistant-root-test-files internal/assistant gained new_test.go",
-		plantedSrcLines+"16 source lines")
+		plantedSrcLines+"16 source lines", plantedTestLines+"2 test lines")
 	for _, f := range v.failures {
 		if !strings.Contains(f, ". WHY ") || !strings.Contains(f, ". FIX ") || !strings.Contains(f, ". GOOD ") ||
 			!strings.HasSuffix(f, assistantRootDoc) {
