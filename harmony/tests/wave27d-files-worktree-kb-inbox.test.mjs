@@ -107,10 +107,38 @@ test('RemoteFileEdit: CAS, quick write, BOM/CRLF preservation, zip payloads, and
 
   const sha = fileEdit.sha256HexUtf8('hello');
   assert.equal(sha, '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824');
+  assert.equal(fileEdit.utf8ByteLength('abc'), 3);
+  assert.equal(fileEdit.utf8ByteLength('中文'), 6);
+  assert.equal(fileEdit.utf8ByteLength('🚀'), 4);
+  assert.deepEqual(fileEdit.resolveMachineFilePath('/demo/ReleaseDesk/README.md', '/demo/ReleaseDesk'), { path: '/demo/ReleaseDesk/README.md', root: '' });
+  assert.deepEqual(fileEdit.resolveMachineFilePath('src/release.ts', '/demo/ReleaseDesk'), { path: '/demo/ReleaseDesk/src/release.ts', root: '' });
+  assert.deepEqual(fileEdit.splitMkdirTarget('docs', '/demo/ReleaseDesk'), { dir: '/demo/ReleaseDesk', name: 'docs' });
+  assert.deepEqual(fileEdit.splitMkdirTarget('/demo/ReleaseDesk/sub/dir', '/demo/ReleaseDesk'), { dir: '/demo/ReleaseDesk/sub', name: 'dir' });
 
   const repo = new DemoRepository();
   const read1 = await repo.call('/api/v1/machines/demo-mac/file?path=' + encodeURIComponent('/demo/ReleaseDesk/README.md'));
   assert.ok(read1.revision);
+  assert.equal(read1.mtime, undefined, 'GET /file must not invent mtime');
+  assert.equal(read1.sha256, undefined, 'GET /file must not invent sha256');
+
+  const preview1 = fileEdit.parseMachineFilePreviewResponse(
+    await repo.call(fileEdit.machineFilePreviewPath('demo-mac', '/demo/ReleaseDesk/README.md'))
+  );
+  assert.ok(preview1.mtime);
+  assert.equal(preview1.sha256, fileEdit.sha256HexUtf8(preview1.text));
+  assert.equal(preview1.editable, true);
+
+  // POST /files/mkdir requires { dir, name } and rejects { path }
+  await assert.rejects(
+    repo.call(fileEdit.fileMkdirPath('demo-mac'), 'POST', { path: '/demo/ReleaseDesk/bad', cwd: '/demo/ReleaseDesk' }),
+    (err) => err.status === 400
+  );
+  const mkRes = await repo.call(
+    fileEdit.fileMkdirPath('demo-mac'),
+    'POST',
+    fileEdit.buildFileMkdirPayload('/demo/ReleaseDesk', 'new-folder', '/demo/ReleaseDesk')
+  );
+  assert.equal(mkRes.path, '/demo/ReleaseDesk/new-folder');
 
   const wRes = await repo.call(
     fileEdit.quickWritePath('demo-mac'),
@@ -128,7 +156,12 @@ test('RemoteFileEdit: CAS, quick write, BOM/CRLF preservation, zip payloads, and
     (err) => err.status === 409 && err.code === 'file_changed'
   );
 
-  // Sensitive file 412 + confirmation retry
+  // Sensitive file 412 (exact server code machine_file_sensitive_confirm) + preview CAS + confirmation retry
+  const envPreview = fileEdit.parseMachineFilePreviewResponse(
+    await repo.call(fileEdit.machineFilePreviewPath('demo-mac', '/demo/ReleaseDesk/.env'))
+  );
+  assert.ok(envPreview.mtime && envPreview.sha256);
+
   await assert.rejects(
     repo.call(
       fileEdit.machineFileContentPath('demo-mac'),
@@ -136,11 +169,25 @@ test('RemoteFileEdit: CAS, quick write, BOM/CRLF preservation, zip payloads, and
       fileEdit.buildMachineFileContentPayload({
         path: '/demo/ReleaseDesk/.env',
         text: 'SECRET=1',
-        expected_mtime: '2026-11-27T08:50:00Z',
-        expected_sha256: 'abc'
+        expected_mtime: '',
+        expected_sha256: ''
       })
     ),
-    (err) => err.status === 412 && err.code === 'sensitive_file_confirmation'
+    (err) => err.status === 400
+  );
+
+  await assert.rejects(
+    repo.call(
+      fileEdit.machineFileContentPath('demo-mac'),
+      'PUT',
+      fileEdit.buildMachineFileContentPayload({
+        path: '/demo/ReleaseDesk/.env',
+        text: 'SECRET=1',
+        expected_mtime: envPreview.mtime,
+        expected_sha256: envPreview.sha256
+      })
+    ),
+    (err) => err.status === 412 && err.code === 'machine_file_sensitive_confirm'
   );
 
   const casOk = await repo.call(
@@ -149,12 +196,29 @@ test('RemoteFileEdit: CAS, quick write, BOM/CRLF preservation, zip payloads, and
     fileEdit.buildMachineFileContentPayload({
       path: '/demo/ReleaseDesk/.env',
       text: 'SECRET=1',
-      expected_mtime: '2026-11-27T08:50:00Z',
-      expected_sha256: 'abc',
+      expected_mtime: envPreview.mtime,
+      expected_sha256: envPreview.sha256,
       confirm_sensitive: true
     })
   );
   assert.equal(casOk.path, '/demo/ReleaseDesk/.env');
+  assert.equal(casOk.sha256, fileEdit.sha256HexUtf8('SECRET=1'));
+
+  // Stale CAS mtime/sha256 must return 409 file_changed
+  await assert.rejects(
+    repo.call(
+      fileEdit.machineFileContentPath('demo-mac'),
+      'PUT',
+      fileEdit.buildMachineFileContentPayload({
+        path: '/demo/ReleaseDesk/.env',
+        text: 'SECRET=2',
+        expected_mtime: envPreview.mtime,
+        expected_sha256: envPreview.sha256,
+        confirm_sensitive: true
+      })
+    ),
+    (err) => err.status === 409 && err.code === 'file_changed'
+  );
 
   // Zip + Operation status
   const zipReply = await repo.call(
@@ -253,9 +317,23 @@ test('FleetTerminals: pane directory parsing, finished dry-run preview/confirm, 
   assert.equal(confirm.preview, false);
   const afterClose = terminals.parsePanesResponse(await repo.call(terminals.machinePanesPath('demo-mac')));
   assert.equal(terminals.hasFinishedTerminals(afterClose), false);
+
+  // POST /tabs/rename uses { tab_id, label, kind }, collapses whitespace, and caps at 80 runes
+  assert.equal(terminals.cleanTabName('  Main   \t  Shell \n '), 'Main Shell');
+  assert.equal(terminals.canSaveTabName('🚀'.repeat(80), 'Old'), true);
+  assert.equal(terminals.canSaveTabName('🚀'.repeat(81), 'Old'), false);
+  const renameBody = terminals.buildTabRenameBody({ machineId: 'demo-mac', host: 'herdr', tabId: 'tab-1', currentName: 'Main Shell' }, '  Build   Logs  ');
+  assert.deepEqual(renameBody, { tab_id: 'tab-1', label: 'Build Logs', kind: 'herdr' });
+  await assert.rejects(
+    repo.call(terminals.machineTabRenamePath('demo-mac'), 'POST', { tab_id: 'tab-1', name: 'Wrong Field' }),
+    (err) => err.status === 400
+  );
+  await repo.call(terminals.machineTabRenamePath('demo-mac'), 'POST', renameBody);
+  const afterRename = terminals.parsePanesResponse(await repo.call(terminals.machinePanesPath('demo-mac')));
+  assert.equal(afterRename.hosts[0].tabs[0].label, 'Build Logs');
 });
 
-test('KBCorrections & Soft-Delete Trash: Confirmed Facts on all kinds, unlink/lock/allow, and /kb-trash', async () => {
+test('KBCorrections & Soft-Delete Trash: Confirmed Facts on all kinds, recordings-only expected_pinned CAS, and /kb-trash', async () => {
   for (const kind of ['projects', 'people', 'chats', 'docs', 'events', 'recordings']) {
     assert.equal(kb.kbDetailSupportsFacts(kind), true);
   }
@@ -263,13 +341,27 @@ test('KBCorrections & Soft-Delete Trash: Confirmed Facts on all kinds, unlink/lo
   assert.equal(kb.kbTrashRestorePath('tr_1'), '/api/v1/kb-trash/tr_1/restore');
 
   const repo = new DemoRepository();
-  // Confirmed Facts update on non-recordings kind ('people') + 409 conflict
+  // Non-recordings kind ('people'): supports_expected_pinned omitted, plain pinned update succeeds, expected_pinned rejects 400
   const peopleList = await repo.call('/api/v1/kb/people');
   assert.ok(peopleList.items.length >= 1);
   const personId = peopleList.items[0].id;
-  await repo.call(kb.kbEntryPath('people', personId), 'PUT', kb.buildKBCorrectionWireBody({ pinned: 'Lead engineer', expected_pinned: '' }));
+  const personDetail = await repo.call(kb.kbEntryPath('people', personId));
+  assert.equal(personDetail.supports_expected_pinned, undefined);
+  await repo.call(kb.kbEntryPath('people', personId), 'PUT', kb.buildKBCorrectionWireBody({ pinned: 'Lead engineer' }));
   await assert.rejects(
     repo.call(kb.kbEntryPath('people', personId), 'PUT', kb.buildKBCorrectionWireBody({ pinned: 'Stale', expected_pinned: '' })),
+    (err) => err.status === 400
+  );
+
+  // Recordings kind: supports_expected_pinned === true, CAS expected_pinned succeeds and stale returns 409
+  const recList = await repo.call('/api/v1/kb/recordings');
+  assert.ok(recList.items.length >= 1);
+  const recId = recList.items[0].id;
+  const recDetail = await repo.call(kb.kbEntryPath('recordings', recId));
+  assert.equal(recDetail.supports_expected_pinned, true);
+  await repo.call(kb.kbEntryPath('recordings', recId), 'PUT', kb.buildKBCorrectionWireBody({ pinned: 'Confirmed minutes', expected_pinned: '' }));
+  await assert.rejects(
+    repo.call(kb.kbEntryPath('recordings', recId), 'PUT', kb.buildKBCorrectionWireBody({ pinned: 'Stale', expected_pinned: '' })),
     (err) => err.status === 409 && err.code === 'phone_facts_changed'
   );
 
@@ -304,8 +396,15 @@ test('InboxActions: triage states, merge/undo, singular todo, bulk/done, parent 
   assert.equal(banner.count, 3);
   assert.equal(banner.reasonKey, 'inbox_triage_reason_unconfigured');
 
+  assert.equal(inbox.INBOX_MAX_PARENT_DEPTH, 8);
+  assert.equal(inbox.normalizeInboxBulkTier('working'), null);
+  assert.equal(inbox.normalizeInboxBulkTier('done'), null);
+  assert.equal(inbox.normalizeInboxBulkTier('action'), 'action');
+  assert.equal(inbox.normalizeInboxBulkTier('untriaged'), 'untriaged');
+
   const repo = new DemoRepository();
   const listed = await repo.call('/api/v1/inbox');
+  assert.ok(listed.as_of);
   assert.ok(listed.triage);
   assert.ok(listed.items.length >= 2);
 
@@ -323,7 +422,21 @@ test('InboxActions: triage states, merge/undo, singular todo, bulk/done, parent 
   assert.equal(todoRes.todos.length, 1);
   await repo.call(inbox.inboxTodoUndoPath(), 'POST', inbox.buildInboxTodoUndoBody(todoRes.undoItems));
 
-  // Bulk & /done
+  // Bulk (targets + filtered as_of validation) & /done
+  await assert.rejects(
+    repo.call(inbox.inboxBulkPath(), 'POST', inbox.buildInboxBulkBody('done', undefined, undefined, { tier: 'action' })),
+    (err) => err.status === 400
+  );
+  await assert.rejects(
+    repo.call(inbox.inboxBulkPath(), 'POST', inbox.buildInboxBulkBody('done', undefined, undefined, { tier: 'working' }, listed.as_of)),
+    (err) => err.status === 400
+  );
+  const filteredBulk = inbox.parseInboxBulkReply(
+    await repo.call(inbox.inboxBulkPath(), 'POST', inbox.buildInboxBulkBody('done', undefined, undefined, { sources: 'all', tier: 'action' }, listed.as_of))
+  );
+  assert.ok(filteredBulk.ids.length >= 1);
+  await repo.call(inbox.inboxBulkPath(), 'POST', inbox.buildInboxBulkBody('reopen', undefined, filteredBulk.ids));
+
   const bulkRes = inbox.parseInboxBulkReply(
     await repo.call(inbox.inboxBulkPath(), 'POST', inbox.buildInboxBulkBody('done', [targets[0]]))
   );
@@ -339,34 +452,58 @@ test('InboxActions: triage states, merge/undo, singular todo, bulk/done, parent 
   const mute = await repo.call(inbox.inboxMutesPath(), 'POST', inbox.buildCreateInboxMuteBody(targets[0].id, 'sender'));
   await repo.call(inbox.inboxMutePath(mute.mute.id), 'DELETE');
 
-  // Draft reply
+  // Draft reply returns { text } (matching Go server) + DocChanges reply serialization
   const draft = await repo.call(inbox.inboxDraftPath(targets[0].id), 'POST', { instruction: 'be concise' });
-  assert.ok(draft.draft);
+  assert.ok(draft.text);
+  const detailAfterDraft = await repo.call('/api/v1/inbox/' + encodeURIComponent(targets[0].id));
+  const parsedChanges = inbox.parseAgentDocChanges(detailAfterDraft.item);
+  assert.equal(parsedChanges.length, 1);
+  assert.deepEqual(inbox.buildReplyDocChangesPayload(parsedChanges), [{ ref: 'demo-doc-release', field: 'status', value: 'approved' }]);
 });
 
-test('ConversationCategories, ExtensionTrust, Mail OAuth, Feishu GroupAccess & DocReader DemoRepository parity', async () => {
+test('ConversationCategories, ExtensionTrust, Mail OAuth, Feishu GroupAccess, Sync & DocReader DemoRepository parity', async () => {
   const repo = new DemoRepository();
   const mainList = await repo.call('/api/v1/assistant');
   const convId = mainList.main;
 
-  // Categories GET + POST
+  // Categories GET + PUT only (POST rejected, unknown category rejected, floor removal 409)
   const cats0 = spaces.parseConversationCategories(await repo.call(spaces.conversationCategoriesPath(convId)));
   assert.ok(cats0.categories.includes('finance'));
+  await assert.rejects(
+    repo.call(spaces.conversationCategoriesPath(convId), 'POST', spaces.buildConversationCategoriesPayload([], ['finance'])),
+    (err) => err.status === 405
+  );
+  await assert.rejects(
+    repo.call(spaces.conversationCategoriesPath(convId), 'PUT', spaces.buildConversationCategoriesPayload(['notes'], [])),
+    (err) => err.status === 400
+  );
+  await assert.rejects(
+    repo.call(spaces.conversationCategoriesPath(convId), 'PUT', spaces.buildConversationCategoriesPayload([], ['health'])),
+    (err) => err.status === 409
+  );
   const cats1 = spaces.parseConversationCategories(
-    await repo.call(spaces.conversationCategoriesPath(convId), 'POST', spaces.buildConversationCategoriesPayload([], ['finance']))
+    await repo.call(spaces.conversationCategoriesPath(convId), 'PUT', spaces.buildConversationCategoriesPayload([], ['finance']))
   );
   assert.equal(cats1.categories.includes('finance'), false);
   assert.equal(cats1.removed.includes('finance'), true);
 
-  // ExtensionTrust GET + PUT + 409 + PATCH
+  // ExtensionTrust GET + PUT + 409 + PATCH (valid server infoCategories only)
   const trustList = spaces.parseExtensionTrustList(await repo.call(spaces.extensionTrustListPath()));
   assert.equal(trustList.supports_grant_patch, true);
   const extTrust0 = await repo.call(spaces.extensionTrustPath('demo-ext-notes'));
+  await assert.rejects(
+    repo.call(
+      spaces.extensionTrustPath('demo-ext-notes'),
+      'PUT',
+      { trust: 'third_party', categories: ['health', 'notes'], expected_revision: extTrust0.revision }
+    ),
+    (err) => err.status === 400
+  );
   const put1 = spaces.parseExtensionTrust(
     await repo.call(
       spaces.extensionTrustPath('demo-ext-notes'),
       'PUT',
-      spaces.buildExtensionTrustPutPayload('third_party', ['health', 'notes'], extTrust0.revision)
+      spaces.buildExtensionTrustPutPayload('third_party', ['health', 'emotion'], extTrust0.revision)
     )
   );
   assert.equal(put1.trust, 'third_party');
@@ -383,7 +520,7 @@ test('ConversationCategories, ExtensionTrust, Mail OAuth, Feishu GroupAccess & D
   );
   assert.equal(patched.categories.includes('finance'), true);
 
-  // Mail OAuth + Feishu Group Access & Doc Reader
+  // Mail OAuth + Feishu Group Access, Sync (per-binding run) & Doc Reader
   const accounts = mailFeishu.parseMailAccounts(await repo.call(mailFeishu.mailAccountsPath()));
   assert.ok(accounts.length >= 1);
   const oauthStart = mailFeishu.parseMailOAuthStart(await repo.call(mailFeishu.mailGoogleOAuthStartPath(), 'POST', {}));
@@ -394,6 +531,20 @@ test('ConversationCategories, ExtensionTrust, Mail OAuth, Feishu GroupAccess & D
     await repo.call(mailFeishu.feishuGroupAccessPath(), 'PUT', mailFeishu.buildFeishuGroupAccessPutBody(fg0.revision, { ...fg0.policy, mode: 'owner_only' }))
   );
   assert.equal(fg1.policy.mode, 'owner_only');
+
+  const syncView0 = mailFeishu.parseFeishuSyncView(await repo.call(mailFeishu.feishuSyncPath()));
+  assert.equal(syncView0.available, true);
+  assert.equal(syncView0.schedule_hour, 9);
+  assert.equal(mailFeishu.formatFeishuSyncScheduleHour(syncView0.schedule_hour), '09:00');
+  assert.ok(syncView0.bindings.length >= 1);
+  await assert.rejects(
+    repo.call('/api/v1/bots/feishu/sync/run', 'POST', {}),
+    (err) => err.status === 404
+  );
+  const syncView1 = mailFeishu.parseFeishuSyncView(
+    await repo.call(mailFeishu.feishuSyncBindingRunPath(syncView0.bindings[0].key), 'POST', {})
+  );
+  assert.equal(syncView1.bindings[0].key, syncView0.bindings[0].key);
 
   const docRes = await repo.call(mailFeishu.feishuDocReadPath('https://feishu.cn/docx/abc123', 'markdown'));
   assert.ok(docRes.markdown);
@@ -455,10 +606,14 @@ test('NativeNotifications hello features, zero chained .bindSheet(), UI wiring, 
     assert.equal(hasChainedBindSheet(src), false, `${rel} chains .bindSheet() on the same node`);
   }
 
-  // 4-locale completeness for files_worktree_kb_inbox.json
+  // 4-locale completeness for files_worktree_kb_inbox.json + required keys
   const baseJson = JSON.parse(readFileSync(new URL('base/element/files_worktree_kb_inbox.json', resRoot), 'utf8'));
   const baseKeys = baseJson.string.map((s) => s.name).sort();
   assert.ok(baseKeys.length >= 120);
+  for (const requiredKey of ['email', 'password', 'agent_session', 'machine_file_sensitive_confirm', 'kb_project_restore_conflict']) {
+    assert.ok(baseKeys.includes(requiredKey), `missing required i18n key ${requiredKey}`);
+  }
+  assert.equal(baseKeys.includes('sensitive_file_confirmation'), false);
 
   for (const locale of ['en_US', 'zh_CN', 'ja_JP']) {
     const locJson = JSON.parse(readFileSync(new URL(`${locale}/element/files_worktree_kb_inbox.json`, resRoot), 'utf8'));

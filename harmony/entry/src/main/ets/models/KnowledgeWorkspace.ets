@@ -463,8 +463,8 @@ export class KnowledgeWorkspace {
       const status = Wire.number(failure as Object as Record<string, Object>, 'status');
       const code = this.errorCode(failure as Error);
       if (status === 409) {
-        if (this.revision === revision && this.client === client) this.trashError = 'kb_trash_restore_conflict';
-        return { conflict: true, error: 'kb_trash_restore_conflict' };
+        if (this.revision === revision && this.client === client) this.trashError = 'kb_project_restore_conflict';
+        return { conflict: true, error: 'kb_project_restore_conflict' };
       }
       if (this.revision === revision && this.client === client) this.trashError = code;
       return { conflict: false, error: code };

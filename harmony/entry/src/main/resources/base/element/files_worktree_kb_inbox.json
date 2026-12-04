@@ -37,7 +37,7 @@
     { "name": "file_select_mode", "value": "Select" },
     { "name": "file_selected_count", "value": "{count} selected" },
     { "name": "file_changed", "value": "File changed since it was opened" },
-    { "name": "sensitive_file_confirmation", "value": "Sensitive file confirmation required" },
+    { "name": "machine_file_sensitive_confirm", "value": "Sensitive file confirmation required" },
 
     { "name": "worktree_section_title", "value": "Worktree" },
     { "name": "worktree_start_in_new", "value": "Start in a New Worktree" },
@@ -187,6 +187,9 @@
     { "name": "feishu_sync_now", "value": "Sync Now" },
     { "name": "feishu_doc_open", "value": "Open in Doc Reader" },
     { "name": "feishu_doc_reader_title", "value": "Feishu Document" },
-    { "name": "feishu_doc_export_restricted", "value": "Markdown export is restricted; showing text preview" }
+    { "name": "feishu_doc_export_restricted", "value": "Markdown export is restricted; showing text preview" },
+    { "name": "email", "value": "Email" },
+    { "name": "password", "value": "Password" },
+    { "name": "agent_session", "value": "Agent session" }
   ]
 }

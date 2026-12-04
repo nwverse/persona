@@ -12,6 +12,7 @@ export const FILE_ZIP_FEATURE = 'file_zip';
 export const FILE_COPY_FEATURE = 'file_copy';
 export const FILE_MKDIR_FEATURE = 'file_mkdir';
 export const FILE_EDIT_MAX_BYTES = 1 << 20; // 1 MiB
+export const MACHINE_FILE_SENSITIVE_CONFIRM_CODE = 'machine_file_sensitive_confirm';
 
 export type FileEditEligibilityStatus = 'editable' | 'too_large' | 'not_text' | 'partial';
 
@@ -68,8 +69,40 @@ export interface MachineFileWriteResult {
   readonly sensitive_reason: string;
 }
 
+export interface MachineFilePreviewResult {
+  readonly path: string;
+  readonly canonical_path: string;
+  readonly name: string;
+  readonly size: number;
+  readonly mode: string;
+  readonly perm: number;
+  readonly mtime: string;
+  readonly mime: string;
+  readonly revision: string;
+  readonly sha256: string;
+  readonly editable: boolean;
+  readonly edit_max_bytes: number;
+  readonly sensitive: boolean;
+  readonly sensitive_reason: string;
+  readonly binary: boolean;
+  readonly text: string;
+  readonly bytes_read: number;
+  readonly truncated: boolean;
+  readonly max_bytes: number;
+}
+
+export interface ResolvedMachineFilePath {
+  readonly path: string;
+  readonly root: string;
+}
+
+export interface MkdirTarget {
+  readonly dir: string;
+  readonly name: string;
+}
+
 export interface FileConflictDetail {
-  readonly kind: 'file_changed' | 'sensitive_file_confirmation' | 'exists' | 'other';
+  readonly kind: 'file_changed' | 'machine_file_sensitive_confirm' | 'exists' | 'other';
   readonly code: string;
   readonly error: string;
   readonly mtime: string;
@@ -125,6 +158,25 @@ function asNum(obj: Record<string, Object>, key: string, fallback: number = 0): 
 function asBool(obj: Record<string, Object>, key: string, fallback: boolean = false): boolean {
   const value = obj[key];
   return typeof value === 'boolean' ? value : fallback;
+}
+
+export function utf8ByteLength(text: string): number {
+  let total = 0;
+  for (let i = 0; i < text.length; i++) {
+    let cp = text.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
+        i++;
+      }
+    }
+    if (cp < 0x80) total += 1;
+    else if (cp < 0x800) total += 2;
+    else if (cp < 0x10000) total += 3;
+    else total += 4;
+  }
+  return total;
 }
 
 function encodeUtf8Bytes(text: string): Uint8Array {
@@ -283,8 +335,80 @@ export function validEntryFileName(name: string): boolean {
   return !!trimmed && trimmed !== '.' && trimmed !== '..' && !/[\/\\\u0000]/.test(trimmed);
 }
 
+function isAbsoluteOrHomePath(p: string): boolean {
+  return p.startsWith('/') || p === '~' || p.startsWith('~/') || p.startsWith('~\\') || /^[A-Za-z]:[\\/]/.test(p);
+}
+
+function joinDirChild(baseDir: string, child: string): string {
+  const cleanBase = baseDir.trim().replace(/[\\/]+$/, '');
+  const cleanChild = child.trim().replace(/^[\\/]+/, '');
+  if (!cleanBase) return cleanChild;
+  if (!cleanChild) return cleanBase;
+  const sep = cleanBase.includes('\\') && !cleanBase.includes('/') ? '\\' : '/';
+  return cleanBase === '/' ? '/' + cleanChild : cleanBase + sep + cleanChild;
+}
+
+/**
+ * Resolves a file path for `GET /files/preview` and `PUT /files/content` without artificially
+ * binding an absolute path to `cwd` as `root` (which would cause symlinks or parent folders
+ * to fail with 403 `machine_file_boundary`).
+ */
+export function resolveMachineFilePath(path: string, cwd: string = ''): ResolvedMachineFilePath {
+  const cleanPath = path.trim();
+  const cleanCwd = cwd.trim();
+  if (!cleanPath) return { path: '', root: '' };
+  if (isAbsoluteOrHomePath(cleanPath)) return { path: cleanPath, root: '' };
+  if (cleanCwd && isAbsoluteOrHomePath(cleanCwd)) {
+    return { path: joinDirChild(cleanCwd, cleanPath), root: '' };
+  }
+  return { path: cleanPath, root: cleanCwd };
+}
+
+/**
+ * Splits a folder name or path into `{ dir, name }` required by `POST /files/mkdir`
+ * (`server/internal/hub/fileedit.go:79-85`).
+ */
+export function splitMkdirTarget(nameOrPath: string, baseDir: string = ''): MkdirTarget | null {
+  const clean = nameOrPath.trim().replace(/[\\/]+$/, '');
+  if (!clean || clean === '.' || clean === '..' || /[\u0000]/.test(clean)) return null;
+  const sep = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'));
+  let dir = '';
+  let name = '';
+  if (sep >= 0) {
+    name = clean.slice(sep + 1).trim();
+    const parentRaw = sep === 0 ? '/' : clean.slice(0, sep).trim();
+    if (!parentRaw) return null;
+    dir = isAbsoluteOrHomePath(parentRaw) || !baseDir.trim()
+      ? parentRaw
+      : joinDirChild(baseDir, parentRaw);
+  } else {
+    name = clean;
+    dir = baseDir.trim();
+  }
+  if (!dir || !validEntryFileName(name)) return null;
+  return { dir, name };
+}
+
+export function buildFileMkdirPayload(dir: string, name: string, cwd: string = ''): Record<string, Object> {
+  const payload: Record<string, Object> = { dir, name };
+  if (cwd) payload['cwd'] = cwd;
+  return payload;
+}
+
 export function quickWritePath(machineId: string): string {
   return '/api/v1/machines/' + encodeURIComponent(machineId) + '/files/write';
+}
+
+export function machineFilePreviewPath(
+  machineId: string,
+  path: string,
+  root: string = '',
+  maxBytes: number = FILE_EDIT_MAX_BYTES
+): string {
+  const params: string[] = ['path=' + encodeURIComponent(path)];
+  if (root) params.push('root=' + encodeURIComponent(root));
+  if (maxBytes > 0) params.push('max_bytes=' + String(Math.trunc(maxBytes)));
+  return '/api/v1/machines/' + encodeURIComponent(machineId) + '/files/preview?' + params.join('&');
 }
 
 export function machineFileContentPath(machineId: string): string {
@@ -360,14 +484,39 @@ export function parseMachineFileWriteResponse(raw: Record<string, Object>): Mach
   };
 }
 
+export function parseMachineFilePreviewResponse(raw: Record<string, Object>): MachineFilePreviewResult {
+  const obj = asObj(raw);
+  return {
+    path: asStr(obj, 'path'),
+    canonical_path: asStr(obj, 'canonical_path'),
+    name: asStr(obj, 'name'),
+    size: asNum(obj, 'size', 0),
+    mode: asStr(obj, 'mode'),
+    perm: asNum(obj, 'perm', 0),
+    mtime: asStr(obj, 'mtime'),
+    mime: asStr(obj, 'mime'),
+    revision: asStr(obj, 'revision'),
+    sha256: asStr(obj, 'sha256'),
+    editable: asBool(obj, 'editable', false),
+    edit_max_bytes: asNum(obj, 'edit_max_bytes', FILE_EDIT_MAX_BYTES),
+    sensitive: asBool(obj, 'sensitive', false),
+    sensitive_reason: asStr(obj, 'sensitive_reason'),
+    binary: asBool(obj, 'binary', false),
+    text: asStr(obj, 'text'),
+    bytes_read: asNum(obj, 'bytes_read', 0),
+    truncated: asBool(obj, 'truncated', false),
+    max_bytes: asNum(obj, 'max_bytes', FILE_EDIT_MAX_BYTES)
+  };
+}
+
 export function parseFileConflictDetail(status: number, code: string, body: Record<string, Object>): FileConflictDetail {
   const obj = asObj(body);
   const resolvedCode = code || asStr(obj, 'code');
   const resolvedErr = asStr(obj, 'error', resolvedCode);
-  if (status === 412 || resolvedCode === 'sensitive_file_confirmation') {
+  if (status === 412 || resolvedCode === MACHINE_FILE_SENSITIVE_CONFIRM_CODE) {
     return {
-      kind: 'sensitive_file_confirmation',
-      code: 'sensitive_file_confirmation',
+      kind: 'machine_file_sensitive_confirm',
+      code: MACHINE_FILE_SENSITIVE_CONFIRM_CODE,
       error: resolvedErr,
       mtime: asStr(obj, 'mtime'),
       sha256: asStr(obj, 'sha256'),

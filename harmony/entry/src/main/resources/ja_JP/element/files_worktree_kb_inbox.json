@@ -37,7 +37,7 @@
     { "name": "file_select_mode", "value": "選択" },
     { "name": "file_selected_count", "value": "{count} 件選択中" },
     { "name": "file_changed", "value": "開いた後にファイルが変更されました" },
-    { "name": "sensitive_file_confirmation", "value": "機密ファイルの確認が必要です" },
+    { "name": "machine_file_sensitive_confirm", "value": "機密ファイルの確認が必要です" },
 
     { "name": "worktree_section_title", "value": "Worktree" },
     { "name": "worktree_start_in_new", "value": "新しい Worktree で開始" },
@@ -187,6 +187,9 @@
     { "name": "feishu_sync_now", "value": "今すぐ同期" },
     { "name": "feishu_doc_open", "value": "ドキュメントリーダーで開く" },
     { "name": "feishu_doc_reader_title", "value": "Lark ドキュメント" },
-    { "name": "feishu_doc_export_restricted", "value": "エクスポートが制限されているためノードプレビューを表示しています" }
+    { "name": "feishu_doc_export_restricted", "value": "エクスポートが制限されているためノードプレビューを表示しています" },
+    { "name": "email", "value": "メールアドレス" },
+    { "name": "password", "value": "パスワード" },
+    { "name": "agent_session", "value": "エージェントセッション" }
   ]
 }

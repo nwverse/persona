@@ -328,6 +328,7 @@ export struct InboxSameMatterSheet {
                 }.width('100%').alignItems(HorizontalAlign.Start)
               }
               .width('100%')
+              .constraintSize({ minHeight: Tokens.touch })
               .padding(Tokens.spaceM)
               .backgroundColor(Colors.sheetCard)
               .borderRadius(Tokens.radiusCard)
@@ -588,7 +589,7 @@ export struct InboxRulesSheet {
 export struct InboxDraftReplySheet {
   @Require @Param workspace: InboxWorkspace;
   @Param itemId: string = '';
-  @Event onApplyDraft: (text: string) => void = (_text: string) => {};
+  @Event onApplyDraft: (text: string, changes: InboxDocChange[]) => void = (_text: string, _changes: InboxDocChange[]) => {};
   @Event onClose: () => void = () => {};
   @Local private instruction: string = '';
   @Local private draftText: string = '';
@@ -622,8 +623,9 @@ export struct InboxDraftReplySheet {
         showDivider: true,
         onClose: () => this.onClose(),
         onTrailing: () => {
-          if (this.draftText.trim()) {
-            this.onApplyDraft(this.draftText);
+          const selectedChanges = this.applyChanges ? this.workspace.draftReplyChanges.slice() : [];
+          if (this.draftText.trim() || selectedChanges.length > 0) {
+            this.onApplyDraft(this.draftText, selectedChanges);
             this.onClose();
           }
         }
@@ -688,7 +690,7 @@ export struct InboxDraftReplySheet {
                   .layoutWeight(1)
                 Toggle({ type: ToggleType.Switch, isOn: this.applyChanges })
                   .selectedColor(Colors.positive)
-                  .onChange((v: boolean) => { this.applyChanges = v; })
+                  .onChange((v: boolean) => { if (v !== this.applyChanges) this.applyChanges = v; })
                   .id('inbox.draft.changes.toggle')
               }.width('100%')
               ForEach(this.workspace.draftReplyChanges, (chg: InboxDocChange) => {

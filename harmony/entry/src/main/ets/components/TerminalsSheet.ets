@@ -61,11 +61,15 @@ export struct TerminalsSheet {
   @Local private renameTabOpen: boolean = false;
   @Local private renameTarget: TabRenameTarget | undefined = undefined;
   @Local private renameTabDraft: string = '';
+  @Local private renameErrorText: string = '';
   private pollTimer: number = -1;
   private mounted: boolean = true;
   private loadSeq: number = 0;
 
   @Computed get isCompact(): boolean { return this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth); }
+  @Computed get canCreateTerminal(): boolean {
+    return this.spaces.length > 0 || this.model.features.includes(PANE_NEW_SPACE_FEATURE);
+  }
   @Computed get visibleRows(): TerminalDirectoryRow[] {
     if (this.filterKind === 'all') return this.rows;
     return this.rows.filter((r: TerminalDirectoryRow) => r.kind === this.filterKind);
@@ -159,7 +163,7 @@ export struct TerminalsSheet {
   }
 
   private async createNewTerminal(space?: PaneSpace): Promise<void> {
-    if (this.busy || !this.model.connected || !this.machineId) return;
+    if (this.busy || !this.model.connected || !this.machineId || !this.canCreateTerminal) return;
     this.busy = true;
     this.errorText = '';
     try {
@@ -261,6 +265,7 @@ export struct TerminalsSheet {
       currentName: row.tabLabel || ''
     };
     this.renameTabDraft = row.tabLabel || '';
+    this.renameErrorText = '';
     this.renameTabOpen = true;
   }
 
@@ -269,14 +274,15 @@ export struct TerminalsSheet {
     if (!target || !canSaveTabName(this.renameTabDraft, target.currentName) || this.busy) return;
     const clean = cleanTabName(this.renameTabDraft);
     this.busy = true;
-    this.errorText = '';
+    this.renameErrorText = '';
     try {
       await this.model.repo().call(machineTabRenamePath(this.machineId), 'POST', buildTabRenameBody(target, clean));
       this.renameTabOpen = false;
+      this.renameErrorText = '';
       Haptics.success();
       await this.loadPanes(false);
     } catch (err) {
-      this.errorText = trError(err instanceof Error ? err.message : 'failed');
+      this.renameErrorText = trError(err instanceof Error ? err.message : 'failed');
     } finally {
       this.busy = false;
     }
@@ -290,7 +296,7 @@ export struct TerminalsSheet {
         trailingLabel: tr('save'),
         trailingIdentity: 'terminals.rename.save',
         showDivider: true,
-        onClose: () => { this.renameTabOpen = false; },
+        onClose: () => { this.renameErrorText = ''; this.renameTabOpen = false; },
         onTrailing: () => { void this.submitRenameTab(); }
       })
       TextInput({ text: this.renameTabDraft, placeholder: tr('name') })
@@ -303,8 +309,18 @@ export struct TerminalsSheet {
         .constraintSize({ minHeight: Tokens.controlTouch })
         .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
         .margin({ left: Tokens.spaceL, right: Tokens.spaceL })
-        .onChange((val: string) => { this.renameTabDraft = val; })
+        .onChange((val: string) => { this.renameTabDraft = val; this.renameErrorText = ''; })
         .id('terminals.rename.input')
+      if (this.renameErrorText) {
+        Text(this.renameErrorText)
+          .fontSize(Tokens.typeSize('secondary', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.danger)
+          .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
+          .width('100%')
+          .id('terminals.rename.error')
+      }
     }
     .width('100%')
     .height('100%')
@@ -334,11 +350,11 @@ export struct TerminalsSheet {
         title: tr('terminals_title'),
         subtitle: this.machineTitle || this.machineId,
         closeIdentity: 'terminals.close',
-        trailingLabel: tr('terminals_new'),
+        trailingLabel: this.canCreateTerminal ? tr('terminals_new') : '',
         trailingIdentity: 'terminals.new',
         showDivider: true,
         onClose: () => this.onClose(),
-        onTrailing: () => { void this.createNewTerminal(); }
+        onTrailing: () => { if (this.canCreateTerminal) void this.createNewTerminal(); }
       })
 
       Column({ space: Tokens.spaceS }) {
@@ -434,7 +450,7 @@ export struct TerminalsSheet {
                 .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.hairlineGlass, radius: PhoneStyle.cardRadius })
                 .id('terminals.row.' + row.pane.pane)
               }
-            }, (row: TerminalDirectoryRow) => row.id + ':' + (row.pane.title || row.pane.foreground) + ':' + row.tabLabel + ':' + row.pane.status)
+            }, (row: TerminalDirectoryRow) => row.id + ':' + (row.pane.title || row.pane.foreground) + ':' + row.tabLabel + ':' + row.pane.status + ':' + row.pane.cwd + ':' + (row.canRenameTab ? '1' : '0') + ':' + (row.canClose ? '1' : '0'))
           }
           .cachedCount(5)
           .width('100%')

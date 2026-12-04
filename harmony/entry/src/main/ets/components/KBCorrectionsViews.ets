@@ -344,7 +344,7 @@ export struct KBCorrectionsSection {
             .padding({ left: Tokens.spaceM, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
             .backgroundColor(Colors.surface)
             .borderRadius(Tokens.radiusCard)
-          }, (rel: KBRelationship) => rel.id)
+          }, (rel: KBRelationship) => rel.id + ':' + (rel.second.name || rel.second.id))
         }.width('100%').alignItems(HorizontalAlign.Start)
       }
 
@@ -368,7 +368,7 @@ export struct KBCorrectionsSection {
             .padding({ left: Tokens.spaceM, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
             .backgroundColor(Colors.surface)
             .borderRadius(Tokens.radiusCard)
-          }, (row: KBRemovedLinkRow) => row.id)
+          }, (row: KBRemovedLinkRow) => row.id + ':' + row.name)
           Text(tr('kb_removed_links_footer'))
             .fontSize(Tokens.typeSize('caption', this.compact))
             .minFontScale(Tokens.typeMinScale('caption'))

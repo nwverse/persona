@@ -37,7 +37,7 @@
     { "name": "file_select_mode", "value": "多选" },
     { "name": "file_selected_count", "value": "已选 {count} 项" },
     { "name": "file_changed", "value": "打开后文件已发生变化" },
-    { "name": "sensitive_file_confirmation", "value": "需要确认敏感文件写入" },
+    { "name": "machine_file_sensitive_confirm", "value": "需要确认敏感文件写入" },
 
     { "name": "worktree_section_title", "value": "Worktree" },
     { "name": "worktree_start_in_new", "value": "在新的 Worktree 中启动" },
@@ -187,6 +187,9 @@
     { "name": "feishu_sync_now", "value": "立即同步" },
     { "name": "feishu_doc_open", "value": "用飞书文档阅读器打开" },
     { "name": "feishu_doc_reader_title", "value": "飞书文档" },
-    { "name": "feishu_doc_export_restricted", "value": "该文档禁止导出 Markdown，正在展示节点文本预览" }
+    { "name": "feishu_doc_export_restricted", "value": "该文档禁止导出 Markdown，正在展示节点文本预览" },
+    { "name": "email", "value": "邮箱" },
+    { "name": "password", "value": "密码" },
+    { "name": "agent_session", "value": "Agent 会话" }
   ]
 }

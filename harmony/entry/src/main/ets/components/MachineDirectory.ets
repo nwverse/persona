@@ -442,7 +442,7 @@ export struct MachineDirectory {
             }.width('100%').constraintSize({minHeight:Tokens.controlBar}).padding({left:Tokens.spaceM,right:Tokens.spaceM})
           }.constraintSize({ minWidth: 130 }).flexGrow(1).padding(0).backgroundColor(Colors.control).borderRadius(Tokens.radiusControl)
             .onClick(() => { Haptics.tap(); this.onStorageMap(c.row); }).id('machines.storage_map.'+c.row.id)
-          if (c.online && !c.pending) {
+          if (c.online && !c.pending && this.model.features.includes('terminal_panes')) {
             Button({type:ButtonType.Normal}) {
               Row({space:Tokens.spaceS}) {
                 SymbolGlyph($r('sys.symbol.code')).fontSize('15vp').fontColor([Colors.link])
@@ -900,7 +900,7 @@ export struct MachineDirectory {
             if (this.canViewScreen(row)) this.onComputer(row);
           }).id('machines.screen')
       }
-      if (c.online && !c.pending) {
+      if (c.online && !c.pending && this.model.features.includes('terminal_panes')) {
         Button(tr('terminals_title')).attributeModifier(ButtonStyles.secondary)
           .constraintSize({ minWidth: Tokens.minimumInput }).flexGrow(1)
           .onClick(() => { if (this.active && this.selected?.key() === c.row.key()) { Haptics.tap(); this.onTerminals(c.row); } })

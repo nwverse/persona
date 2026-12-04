@@ -1,9 +1,10 @@
 import { LengthMetrics } from '@kit.ArkUI';
+import type { FileConflictDetail, NormalizedEditText } from '../core/RemoteFileEdit';
 import {
   FILE_EDIT_MAX_BYTES,
-  FileConflictDetail,
-  NormalizedEditText,
   normalizeEditText,
+  restoreEditText,
+  utf8ByteLength,
   validEntryFileName
 } from '../core/RemoteFileEdit';
 import { Colors } from '../design/Colors';
@@ -36,24 +37,38 @@ export struct FileEditSheet {
   @Local private draftText: string = '';
   @Local private baselineBody: string = '';
   @Local private lineMeta: NormalizedEditText = { body: '', crlf: false, bom: false };
+  @Local private casMtime: string = '';
+  @Local private casSha256: string = '';
+  @Local private casRevision: string = '';
+  @Local private loadingCas: boolean = false;
+  @Local private remoteConflictText: string = '';
   @Local private conflictDetail: FileConflictDetail | undefined = undefined;
   @Local private sensitiveReason: string = '';
   @Local private sensitivePending: boolean = false;
   @Local private errorText: string = '';
   @Local private saving: boolean = false;
+  private mounted: boolean = true;
+  private previewSeq: number = 0;
 
   @Computed get isCompact(): boolean { return this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth); }
   @Computed get isDirty(): boolean {
     if (this.mode === 'create') return this.fileNameDraft.trim().length > 0 || this.draftText.length > 0;
     return this.draftText !== this.baselineBody;
   }
-  @Computed get estimatedBytes(): number { return this.draftText.length * 2; }
+  @Computed get estimatedBytes(): number {
+    return utf8ByteLength(restoreEditText(this.draftText, this.lineMeta));
+  }
 
   aboutToAppear(): void {
+    this.mounted = true;
     this.errorText = '';
     this.conflictDetail = undefined;
+    this.remoteConflictText = '';
     this.sensitivePending = false;
     this.sensitiveReason = '';
+    this.casMtime = '';
+    this.casSha256 = '';
+    this.casRevision = '';
     if (this.mode === 'create') {
       this.fileNameDraft = '';
       this.lineMeta = { body: '', crlf: false, bom: false };
@@ -65,6 +80,65 @@ export struct FileEditSheet {
       this.baselineBody = normalized.body;
       this.draftText = normalized.body;
       this.fileNameDraft = this.workspace.selectedFileName || this.workspace.selectedFile.split('/').pop() || '';
+      if (this.mode === 'cas') {
+        void this.loadCasBaseline();
+      }
+    }
+  }
+
+  aboutToDisappear(): void {
+    this.mounted = false;
+    this.previewSeq++;
+  }
+
+  private async loadCasBaseline(): Promise<boolean> {
+    const path = this.targetPath();
+    if (!path) return false;
+    const seq = ++this.previewSeq;
+    this.loadingCas = true;
+    this.errorText = '';
+    try {
+      const res = await this.workspace.loadMachineFilePreview(path, '', true);
+      if (!this.mounted || seq !== this.previewSeq) return false;
+      if (!res.ok || !res.preview) {
+        this.errorText = trError(res.error || 'failed');
+        return false;
+      }
+      const preview = res.preview;
+      if (preview.binary) {
+        this.errorText = tr('file_edit_not_text');
+        return false;
+      }
+      if (preview.truncated) {
+        this.errorText = tr('file_edit_partial');
+        return false;
+      }
+      if (!preview.editable || !preview.mtime || !preview.sha256) {
+        this.errorText = tr(preview.size > FILE_EDIT_MAX_BYTES ? 'file_edit_too_large' : 'file_edit_not_text');
+        return false;
+      }
+      const normalized = normalizeEditText(preview.text || '');
+      this.lineMeta = normalized;
+      this.baselineBody = normalized.body;
+      this.draftText = normalized.body;
+      this.casMtime = preview.mtime;
+      this.casSha256 = preview.sha256;
+      this.casRevision = preview.revision;
+      this.conflictDetail = undefined;
+      this.remoteConflictText = '';
+      if (preview.name) this.fileNameDraft = preview.name;
+      return true;
+    } finally {
+      if (this.mounted && seq === this.previewSeq) this.loadingCas = false;
+    }
+  }
+
+  private async inspectCasRemoteVersion(path: string): Promise<void> {
+    const seq = ++this.previewSeq;
+    const res = await this.workspace.loadMachineFilePreview(path, '', false);
+    if (!this.mounted || seq !== this.previewSeq) return;
+    if (res.ok && res.preview && !res.preview.binary) {
+      this.remoteConflictText = res.preview.text;
     }
   }
 
@@ -78,14 +152,17 @@ export struct FileEditSheet {
   }
 
   private canSubmit(): boolean {
-    if (this.saving || !this.workspace.canWriteTextFiles()) return false;
+    if (this.saving || this.loadingCas || !this.workspace.canWriteTextFiles()) return false;
     if (this.estimatedBytes > FILE_EDIT_MAX_BYTES) return false;
     if (this.mode === 'create') return validEntryFileName(this.fileNameDraft);
+    if (this.mode === 'cas') {
+      return this.isDirty && !!this.targetPath() && !!this.casMtime && !!this.casSha256 && !this.conflictDetail;
+    }
     return this.isDirty && !!this.targetPath();
   }
 
   private async save(forceOverwrite: boolean = false, confirmSensitive: boolean = false): Promise<void> {
-    if (this.saving) return;
+    if (this.saving || this.loadingCas) return;
     const path = this.targetPath();
     if (!path) return;
     this.saving = true;
@@ -93,21 +170,29 @@ export struct FileEditSheet {
     try {
       const ending: 'lf' | 'crlf' = this.lineMeta.crlf ? 'crlf' : 'lf';
       if (this.mode === 'cas') {
+        if (!this.casMtime || !this.casSha256) {
+          this.errorText = tr('file_edit_save_failed').replace('{error}', trError('invalid_request'));
+          return;
+        }
         const res = await this.workspace.saveMachineFileContent(
           path,
           this.draftText,
-          this.conflictDetail?.mtime || this.workspace.selectedFileMtime,
-          this.conflictDetail?.sha256 || this.workspace.selectedFileSha256,
-          this.conflictDetail?.revision || this.workspace.selectedFileRevision,
+          this.casMtime,
+          this.casSha256,
+          this.casRevision,
           confirmSensitive,
-          this.workspace.cwd,
+          '',
           ending,
           this.lineMeta.bom
         );
         if (res.ok) {
           this.conflictDetail = undefined;
+          this.remoteConflictText = '';
           this.sensitivePending = false;
           this.baselineBody = this.draftText;
+          if (res.mtime) this.casMtime = res.mtime;
+          if (res.sha256) this.casSha256 = res.sha256;
+          if (res.revision) this.casRevision = res.revision;
           Haptics.success();
           toastCenter.success(tr('file_edit_saved'));
           this.onSaved(path);
@@ -121,6 +206,8 @@ export struct FileEditSheet {
         }
         if (res.status === 409 && res.conflict) {
           this.conflictDetail = res.conflict;
+          this.remoteConflictText = '';
+          void this.inspectCasRemoteVersion(path);
           return;
         }
         this.errorText = tr('file_edit_save_failed').replace('{error}', trError(res.error || 'failed'));
@@ -165,6 +252,7 @@ export struct FileEditSheet {
       const outcome = await this.workspace.saveSelectedAsCopy(this.draftText, ending, this.lineMeta.bom);
       if (outcome.ok) {
         this.conflictDetail = undefined;
+        this.remoteConflictText = '';
         const leaf = outcome.path.split('/').pop() || outcome.path;
         Haptics.success();
         toastCenter.success(tr('file_edit_saved_as').replace('{name}', leaf));
@@ -179,10 +267,15 @@ export struct FileEditSheet {
   }
 
   private async reloadRemote(): Promise<void> {
-    if (this.saving) return;
+    if (this.saving || this.loadingCas) return;
     this.saving = true;
     this.errorText = '';
     try {
+      if (this.mode === 'cas') {
+        const ok = await this.loadCasBaseline();
+        if (ok) Haptics.selection();
+        return;
+      }
       const ok = await this.workspace.reloadSelectedFile();
       if (ok) {
         const normalized = normalizeEditText(this.workspace.selectedFileText || '');
@@ -290,18 +383,38 @@ export struct FileEditSheet {
                 .minFontScale(Tokens.typeMinScale('secondary'))
                 .maxFontScale(Tokens.typeMaxScale('secondary'))
                 .fontColor(Colors.ink)
+              if (this.mode === 'cas' && this.remoteConflictText) {
+                Scroll() {
+                  Text(this.remoteConflictText)
+                    .fontFamily('monospace')
+                    .fontSize(Tokens.typeSize('caption', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
+                    .fontColor(Colors.ink)
+                    .copyOption(CopyOptions.LocalDevice)
+                    .width('100%')
+                    .id('files.edit.conflict.remote_preview')
+                }
+                .width('100%')
+                .constraintSize({ maxHeight: 160 })
+                .padding(Tokens.spaceS)
+                .backgroundColor(Colors.sheetCard)
+                .borderRadius(Tokens.radiusControl)
+              }
               Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
                 Button(tr('file_edit_save_copy')).attributeModifier(ButtonStyles.secondary)
                   .onClick(() => { void this.saveAsCopy(); })
                   .id('files.edit.conflict.copy')
-                Button(tr('file_edit_reload_new')).attributeModifier(ButtonStyles.secondary)
+                Button(tr('file_edit_reload_new')).attributeModifier(this.mode === 'cas' ? ButtonStyles.primary : ButtonStyles.secondary)
                   .onClick(() => { void this.reloadRemote(); })
                   .id('files.edit.conflict.reload')
-                Button(tr('file_edit_overwrite_anyway')).attributeModifier(ButtonStyles.primary)
-                  .onClick(() => { void this.save(true, false); })
-                  .id('files.edit.conflict.overwrite')
+                if (this.mode !== 'cas') {
+                  Button(tr('file_edit_overwrite_anyway')).attributeModifier(ButtonStyles.primary)
+                    .onClick(() => { void this.save(true, false); })
+                    .id('files.edit.conflict.overwrite')
+                }
                 Button(tr('file_edit_keep_editing')).attributeModifier(ButtonStyles.quiet)
-                  .onClick(() => { this.conflictDetail = undefined; })
+                  .onClick(() => { this.conflictDetail = undefined; this.remoteConflictText = ''; })
                   .id('files.edit.conflict.keep')
               }.width('100%')
             }
@@ -337,7 +450,7 @@ export struct FileEditSheet {
             .onChange((val: string) => { this.draftText = val; })
             .id('files.edit.textarea')
 
-          if (this.saving) {
+          if (this.saving || this.loadingCas) {
             LoadingProgress().width(Tokens.controlBar).height(Tokens.controlBar)
           }
         }

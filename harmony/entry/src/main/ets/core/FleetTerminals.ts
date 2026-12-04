@@ -344,19 +344,27 @@ export function hasFinishedTerminals(response: PanesResponse): boolean {
   );
 }
 
+export const TAB_LABEL_MAX_RUNES = 80;
+
 export function cleanTabName(raw: string): string {
-  return raw.replace(/[\r\n\t]+/g, ' ').trim();
+  return raw.replace(/\s+/g, ' ').trim();
+}
+
+export function tabLabelRuneCount(text: string): number {
+  return Array.from(text).length;
 }
 
 export function canSaveTabName(nextRaw: string, current: string): boolean {
   const next = cleanTabName(nextRaw);
-  return next.length > 0 && next.length <= 120 && next !== current;
+  const count = tabLabelRuneCount(next);
+  return count > 0 && count <= TAB_LABEL_MAX_RUNES && next !== cleanTabName(current);
 }
 
 export function buildTabRenameBody(target: TabRenameTarget, nextName: string): Record<string, Object> {
-  return {
+  const body: Record<string, Object> = {
     tab_id: target.tabId,
-    name: cleanTabName(nextName),
-    kind: target.host
+    label: cleanTabName(nextName)
   };
+  if (target.host) body['kind'] = target.host;
+  return body;
 }

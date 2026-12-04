@@ -17,17 +17,25 @@ import type {
   FileEditEligibility,
   FileOperationStatus,
   FileZipResult,
-  NormalizedEditText
+  MachineFilePreviewResult,
+  NormalizedEditText,
+  ResolvedMachineFilePath
 } from '../core/RemoteFileEdit';
 import {
+  FILE_EDIT_MAX_BYTES,
+  MACHINE_FILE_SENSITIVE_CONFIRM_CODE,
+  buildFileMkdirPayload,
   checkFileEditEligibility,
   copyFileName,
   normalizeEditText,
   parseFileConflictDetail,
   parseFileOperationStatus,
   parseFileZipResponse,
+  parseMachineFilePreviewResponse,
+  resolveMachineFilePath,
   restoreEditText,
-  sha256HexUtf8
+  sha256HexUtf8,
+  splitMkdirTarget
 } from '../core/RemoteFileEdit';
 
 const TRANSFER_LIMIT: number = 32 * 1024 * 1024;
@@ -185,6 +193,12 @@ export interface MachineFileSaveOutcome {
   revision: string;
   mtime: string;
   sha256: string;
+  error: string;
+}
+
+export interface MachineFilePreviewOutcome {
+  ok: boolean;
+  preview?: MachineFilePreviewResult;
   error: string;
 }
 
@@ -1263,6 +1277,42 @@ export class SessionWorkspace {
     }
   }
 
+  async loadMachineFilePreview(
+    path: string,
+    root: string = '',
+    applyToSelected: boolean = true
+  ): Promise<MachineFilePreviewOutcome> {
+    if (!this.current() || !path.trim()) {
+      return { ok: false, error: 'offline' };
+    }
+    const target = this.ownerTarget, generation = this.ownerGeneration;
+    const resolved: ResolvedMachineFilePath = root ? { path: path.trim(), root: root.trim() } : resolveMachineFilePath(path, this.cwd);
+    const params: string[] = ['path=' + segment(resolved.path), 'max_bytes=' + String(FILE_EDIT_MAX_BYTES)];
+    if (resolved.root) params.push('root=' + segment(resolved.root));
+    try {
+      const res = await this.request(this.requestPath('/files/preview?' + query(params)));
+      if (!this.sameOwner(target, generation)) {
+        return { ok: false, error: 'request_updated' };
+      }
+      const preview = parseMachineFilePreviewResponse(res);
+      if (applyToSelected && this.selectedFile === path) {
+        if (preview.name) this.selectedFileName = preview.name;
+        this.selectedFileSize = preview.size;
+        if (preview.mime) this.selectedFileMime = preview.mime;
+        if (preview.revision) this.selectedFileRevision = preview.revision;
+        if (preview.mtime) this.selectedFileMtime = preview.mtime;
+        if (preview.sha256) this.selectedFileSha256 = preview.sha256;
+        if (!preview.binary && !preview.truncated) {
+          this.selectedFileText = preview.text;
+          this.selectedFileIsText = true;
+        }
+      }
+      return { ok: true, preview, error: '' };
+    } catch (error) {
+      return { ok: false, error: this.message(error as Error) };
+    }
+  }
+
   async saveMachineFileContent(
     path: string,
     text: string,
@@ -1270,7 +1320,7 @@ export class SessionWorkspace {
     expectedSha256: string,
     expectedRevision: string = '',
     confirmSensitive: boolean = false,
-    root: string = this.cwd,
+    root: string = '',
     lineEnding: 'lf' | 'crlf' = 'lf',
     hasBom: boolean = false
   ): Promise<MachineFileSaveOutcome> {
@@ -1280,14 +1330,21 @@ export class SessionWorkspace {
         revision: '', mtime: '', sha256: '', error: 'write_unavailable'
       };
     }
+    if (!expectedMtime.trim() || !expectedSha256.trim()) {
+      return {
+        ok: false, status: 400, sensitiveConfirmationRequired: false, sensitiveReason: '',
+        revision: '', mtime: '', sha256: '', error: 'invalid_request'
+      };
+    }
     const rev = this.revision, target = this.ownerTarget, generation = this.ownerGeneration;
     const url = this.requestPath('/files/content');
+    const resolved: ResolvedMachineFilePath = root ? { path: path.trim(), root: root.trim() } : resolveMachineFilePath(path, this.cwd);
     const wireText = restoreEditText(text, { body: text, crlf: lineEnding === 'crlf', bom: hasBom });
     const body = Wire.payload(
       ['path', 'text', 'expected_mtime', 'expected_sha256'],
-      [path, wireText, expectedMtime, expectedSha256]
+      [resolved.path, wireText, expectedMtime, expectedSha256]
     );
-    if (root) body['root'] = root;
+    if (resolved.root) body['root'] = resolved.root;
     if (expectedRevision) body['expected_revision'] = expectedRevision;
     if (confirmSensitive) body['confirm_sensitive'] = true;
     this.fileWriteBusy = true; this.fileWriteState = 'busy'; this.fileWriteError = '';
@@ -1325,7 +1382,7 @@ export class SessionWorkspace {
       const code = failure instanceof HttpFailure ? failure.code : this.message(error as Error);
       const conflict = parseFileConflictDetail(status, code || '', detail);
       if (this.sameOwner(target, generation)) {
-        if (status === 412 || code === 'sensitive_file_confirmation') {
+        if (status === 412 || code === MACHINE_FILE_SENSITIVE_CONFIRM_CODE) {
           this.fileWriteState = 'idle';
           this.fileWriteError = '';
           return {
@@ -1373,16 +1430,19 @@ export class SessionWorkspace {
   }
 
   async makeFolder(nameOrPath: string): Promise<boolean> {
-    const clean = nameOrPath.trim();
-    if (!this.canMkdirFiles() || !clean || clean === '.' || clean === '..' || /[\u0000]/.test(clean)) {
+    const split = splitMkdirTarget(nameOrPath, this.currentPath || this.cwd);
+    if (!this.canMkdirFiles() || !split) {
       this.fileWriteError = 'invalid_name';
       return false;
     }
-    const targetPath = clean.includes('/') ? clean : this.joinPath(this.currentPath || this.cwd, clean);
     const rev = this.revision, target = this.ownerTarget, generation = this.ownerGeneration;
     this.fileWriteBusy = true; this.fileWriteState = 'busy'; this.fileWriteError = '';
     try {
-      await this.request(this.requestPath('/files/mkdir'), 'POST', Wire.payload(['path', 'cwd'], [targetPath, this.cwd]));
+      await this.request(
+        this.requestPath('/files/mkdir'),
+        'POST',
+        buildFileMkdirPayload(split.dir, split.name, this.cwd)
+      );
       if (this.sameOwner(target, generation)) {
         this.fileWriteState = 'acknowledged';
         this.fileWriteError = '';

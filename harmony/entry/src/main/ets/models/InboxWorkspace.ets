@@ -46,6 +46,7 @@ import {
   buildInboxParentBody,
   buildInboxTodoBody,
   buildInboxTodoUndoBody,
+  buildReplyDocChangesPayload,
   buildUpdateInboxPolicyBody,
   canMergeCount,
   inboxBulkPath,
@@ -467,6 +468,8 @@ export class InboxWorkspace {
   @Trace draftReplyError: string = '';
   @Trace draftReplyAgent: Record<string, Object> = {};
   @Trace draftReplyChanges: InboxDocChange[] = [];
+  @Trace pendingReplyChanges: InboxDocChange[] = [];
+  @Trace listAsOf: string = '';
   @Trace lastBulkUndoIds: string[] = [];
   @Trace lastMergeUndoId: string = '';
   @Trace lastTodoUndoItems: InboxTodoMadeRef[] = [];
@@ -764,10 +767,17 @@ export class InboxWorkspace {
     const replyTo = Wire.identifier(lark, 'reply_to');
     return replyTo ? destination + ' · ' + replyTo : destination;
   }
+  setPendingReplyChanges(changes: InboxDocChange[]): void {
+    this.pendingReplyChanges = changes.slice();
+  }
   replyConfirmationSnapshot(text: string): string {
     const client = this.client;
-    return JSON.stringify([client ? client.scope() : '', this.selected.manager, itemSource(this.selected, this.detail), this.replyAccountLabel(),
-      this.replyRecipient(), this.replyTargetSnapshot(), this.threadReplyTo, this.threadReply, text]);
+    const base: Object[] = [client ? client.scope() : '', this.selected.manager, itemSource(this.selected, this.detail), this.replyAccountLabel(),
+      this.replyRecipient(), this.replyTargetSnapshot(), this.threadReplyTo, this.threadReply, text];
+    if (this.pendingReplyChanges.length > 0) {
+      base.push(this.pendingReplyChanges.map((c: InboxDocChange) => [c.ref, c.field, c.value]));
+    }
+    return JSON.stringify(base);
   }
   replyTargetSnapshot(): string { return targetRevision(this.selected, this.detail); }
   canReplyToItem(): boolean {
@@ -804,7 +814,7 @@ export class InboxWorkspace {
     this.selected = new ResourceRow(); this.selectedKey = ''; this.detail = {}; this.items = [];
     this.error = ''; this.writeState = ''; this.sourceFilter = 'all'; this.accountFilter = 'all'; this.kindFilter=''; this.filterAddresses={}; this.statusFilter = 'action'; this.search = ''; this.beforeSearch = '';
     this.historyRevision++; this.historyBusy=false; this.historyEnded=false; this.historyBefore=''; this.historyBeforeID=''; this.doneItems=[]; this.waitingAgents=[]; this.haveDoneDays=false;
-    this.triageStatus = null; this.selecting = false; this.selectedIds = []; this.actionBusy = false;
+    this.triageStatus = null; this.listAsOf = ''; this.selecting = false; this.selectedIds = []; this.actionBusy = false;
     this.lastBulkUndoIds = []; this.lastMergeUndoId = ''; this.lastTodoUndoItems = [];
     this.clearDetailState();
     try { this.boundRepo = client.repo(); } catch (_) { this.error = client.demo ? 'demo_unavailable' : 'offline'; return; }
@@ -933,6 +943,7 @@ export class InboxWorkspace {
     this.connectorThreadSending = false; this.connectorThreadError = ''; this.connectorThreadUnavailable = false;
     this.itemTree = null; this.itemTreeLoading = false; this.itemTreeError = '';
     this.draftReplyLoading = false; this.draftReplyError = ''; this.draftReplyAgent = {}; this.draftReplyChanges = [];
+    this.pendingReplyChanges = [];
   }
 
   private capture(row: ResourceRow | undefined = this.selected): OwnerSnapshot {
@@ -975,6 +986,7 @@ export class InboxWorkspace {
     try {
       const result = await owner.repo.call('/api/v1/inbox' + managerQuery(owner.managerId, Wire.payload(['sources'], ['all'])));
       if (!current()) return;
+      this.listAsOf = Wire.text(result, 'as_of') || new Date().toISOString();
       this.triageStatus = parseInboxTriageStatus(result);
       const rows = Wire.rows(result, 'items').map((item: Record<string, Object>) => {
         const row = ResourceRow.from(item, 'inbox');
@@ -1640,13 +1652,17 @@ export class InboxWorkspace {
     };
   }
 
-  async replyInbox(text: string, confirmation: string): Promise<boolean> {
+  async replyInbox(text: string, confirmation: string, changesOverride?: InboxDocChange[]): Promise<boolean> {
     if (!this.canWrite()) return false;
     if (this.referenceMode) return false;
-    const value = text.trim(); if (!value || !this.canReplyToItem()) { this.error = 'reply_unsupported'; return false; }
+    const value = text.trim();
+    const changesToSend = changesOverride !== undefined ? changesOverride : this.pendingReplyChanges;
+    const wireChanges = buildReplyDocChangesPayload(changesToSend);
+    if ((!value && !wireChanges.length) || !this.canReplyToItem()) { this.error = 'reply_unsupported'; return false; }
     if (!confirmation || confirmation !== this.replyConfirmationSnapshot(value)) { this.error = 'confirmation_required'; return false; }
     const row = this.selected, detail = this.detail, owner = this.capture(row), clientId = util.generateRandomUUID();
     const body: Record<string, Object> = Wire.payload(['text', 'client_id'], [value, clientId]);
+    if (wireChanges.length > 0) body['changes'] = wireChanges as Object;
     const source = itemSource(row, detail), target = Wire.object(detail, 'reply_target');
     if (source === 'mail') {
       const uid = Wire.number(target, 'uid'), version = Wire.text(target, 'version');
@@ -1663,7 +1679,7 @@ export class InboxWorkspace {
       const data = this.receiptEntry(result);
       const updated = this.detailRow(data, row); this.selected = updated; this.selectedKey = updated.key(); this.detail = data;
       this.items = updateResourceList(this.items, updated);
-      this.replyDraft = ''; this.writeState = 'sent'; acknowledged = true;
+      this.replyDraft = ''; this.pendingReplyChanges = []; this.writeState = 'sent'; acknowledged = true;
       if (this.draftReady) await this.persistDraft(owner, row, '');
       if (!this.owns(owner)) return false;
       return true;
@@ -2333,7 +2349,8 @@ export class InboxWorkspace {
     }
     this.actionBusy = true; this.error = '';
     try {
-      const body = buildInboxBulkBody(action, targets, ids, filter, asOf);
+      const effectiveAsOf = asOf || (filter ? (this.listAsOf || new Date().toISOString()) : undefined);
+      const body = buildInboxBulkBody(action, targets, ids, filter, effectiveAsOf);
       const raw = await owner.repo.call(inboxBulkPath(owner.managerId), 'POST', body, util.generateRandomUUID(), () => this.ownsScope(owner));
       if (!this.ownsScope(owner)) return null;
       const reply = parseInboxBulkReply(raw);
@@ -2585,8 +2602,10 @@ export class InboxWorkspace {
       if (!this.ownsScope(owner)) return null;
       const itemObj = Wire.object(raw, 'item');
       const data = Object.keys(itemObj).length ? itemObj : raw;
-      const agent = Wire.object(data, 'agent');
-      const draft = Wire.text(raw, 'draft', Wire.text(agent, 'draft'));
+      const rawAgent = Wire.object(data, 'agent');
+      const existingAgent = Wire.object(this.detail, 'agent');
+      const agent = Object.keys(rawAgent).length ? rawAgent : existingAgent;
+      const draft = Wire.text(raw, 'text', Wire.text(raw, 'draft', Wire.text(agent, 'draft')));
       if (Wire.text(data, 'id')) {
         this.applyUpdatedInboxRecords([data]);
       } else {

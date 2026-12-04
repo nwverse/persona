@@ -16,7 +16,13 @@
 export const INBOX_TRIAGE_PURPOSE = 'inbox.triage';
 export const INBOX_MERGE_MIN = 2;
 export const INBOX_MERGE_MAX = 20;
-export const INBOX_MAX_PARENT_DEPTH = 50;
+export const INBOX_MAX_PARENT_DEPTH = 8;
+export const VALID_INBOX_BULK_TIERS: readonly string[] = ['', 'action', 'fyi', 'noise', 'untriaged'];
+
+export function normalizeInboxBulkTier(raw: string): string | null {
+  const clean = (raw || '').trim();
+  return VALID_INBOX_BULK_TIERS.includes(clean) ? clean : null;
+}
 
 export interface InboxTriageSourceStatus {
   readonly source: string;
@@ -174,6 +180,9 @@ export interface InboxDraftResult {
 }
 
 export interface InboxDocChange {
+  readonly ref: string;
+  readonly field: string;
+  readonly value: string;
   readonly kind: string;
   readonly target: string;
   readonly label: string;
@@ -839,20 +848,31 @@ export function inboxDraftPath(itemId: string, managerId: string = ''): string {
 export function parseAgentDocChanges(detail: Record<string, Object>): InboxDocChange[] {
   const agent = asObj(detail['agent']);
   const draft = asStr(agent, 'draft');
-  if (!draft) return [];
   const changes = asRows(agent, 'changes');
+  if (!draft && !changes.length) return [];
   const out: InboxDocChange[] = [];
   for (let i = 0; i < changes.length; i++) {
     const c = changes[i];
     const kind = asStr(c, 'kind');
     const target = asStr(c, 'target');
+    const ref = asStr(c, 'ref') || target;
     const field = asStr(c, 'field');
     const value = asStr(c, 'value');
-    const label = asStr(c, 'label') || [field, value].filter((v: string): boolean => !!v).join(' → ') || kind;
-    const key = JSON.stringify([i, kind, target, field, value]);
-    out.push({ kind, target, label, key, raw: c });
+    const label = asStr(c, 'label') || [field, value].filter((v: string): boolean => !!v).join(' → ') || kind || ref;
+    const key = JSON.stringify([i, ref, kind, target, field, value]);
+    out.push({ ref, field, value, kind, target, label, key, raw: c });
   }
   return out;
+}
+
+export function buildReplyDocChangesPayload(changes: readonly InboxDocChange[]): Record<string, Object>[] {
+  return changes
+    .filter((chg: InboxDocChange): boolean => !!(chg.ref || chg.field || chg.value))
+    .map((chg: InboxDocChange): Record<string, Object> => ({
+      ref: chg.ref,
+      field: chg.field,
+      value: chg.value
+    }));
 }
 
 export function isAgentSessionKeyAvailable(detail: Record<string, Object>): string {

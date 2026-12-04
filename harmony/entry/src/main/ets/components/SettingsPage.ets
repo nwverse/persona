@@ -64,6 +64,8 @@ import type {
   FeishuGroupAccessMode,
   FeishuGroupAccessPolicy,
   FeishuGroupAccessState,
+  FeishuSyncBinding,
+  FeishuSyncView,
   MailAccountSummary,
   MailOAuthConfig
 } from '../core/MailFeishuSettings';
@@ -73,8 +75,9 @@ import {
   extractFeishuDocPlainText,
   feishuDocReadPath,
   feishuGroupAccessPath,
+  feishuSyncBindingRunPath,
   feishuSyncPath,
-  feishuSyncRunPath,
+  formatFeishuSyncScheduleHour,
   isFeishuDocUrl,
   mailAccountPath,
   mailAccountsPath,
@@ -85,6 +88,7 @@ import {
   mailMicrosoftOAuthFinishPath,
   mailMicrosoftOAuthStartPath,
   parseFeishuGroupAccess,
+  parseFeishuSyncView,
   parseMailAccounts,
   parseMailOAuthConfig,
   parseMailOAuthStart,
@@ -177,9 +181,8 @@ export struct SettingsPage {
   @Local private mailBusy: boolean = false;
   @Local private mailError: string = '';
   @Local private feishuAccess: FeishuGroupAccessState | null = null;
-  @Local private feishuSyncEnabled: boolean = false;
-  @Local private feishuSyncSchedule: string = '';
-  @Local private feishuSyncRunning: boolean = false;
+  @Local private feishuSync: FeishuSyncView | null = null;
+  @Local private feishuSyncRunningKey: string = '';
   @Local private feishuDocReaderOpen: boolean = false;
   @Local private feishuDocUrlDraft: string = '';
   @Local private feishuDocTitle: string = '';
@@ -187,6 +190,9 @@ export struct SettingsPage {
   @Local private feishuDocRestricted: boolean = false;
   @Local private feishuBusy: boolean = false;
   @Local private feishuError: string = '';
+  private extensionTrustSeq: number = 0;
+  private mailSettingsSeq: number = 0;
+  private feishuSettingsSeq: number = 0;
 
   private appearanceCurrent(owner: ClientModel, revision: number, scope: string, generation: number): boolean {
     return this.mounted && this.active && this.page === 'appearance' && this.appearanceRevision === revision &&
@@ -2007,42 +2013,56 @@ export struct SettingsPage {
     }.width('100%').height('100%')
   }
 
-  private async loadExtensionTrust(owner: ClientModel, extensionId: string): Promise<void> {
+  private async loadExtensionTrust(owner: ClientModel, extensionId: string, preserveNotice: boolean = false): Promise<void> {
     if (!extensionId || !owner.repo().isDefaultManager()) return;
+    const seq = ++this.extensionTrustSeq;
+    const gen = owner.connectionGeneration(), scope = owner.scope(), page = this.page;
+    const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner &&
+      owner.owns(gen, scope) && seq === this.extensionTrustSeq && this.management.selectedId === extensionId;
+    if (!preserveNotice) this.extensionTrustNotice = '';
     try {
       const raw = await owner.repo().call(extensionTrustListPath());
+      if (!fresh()) return;
       const parsed = parseExtensionTrustList(raw);
       this.extensionTrustSupportsPatch = parsed.supports_grant_patch;
       this.extensionTrust = trustForExtension(parsed.items, extensionId, parsed.default_revision);
-      this.extensionTrustNotice = '';
-    } catch (_) {
+      if (!preserveNotice) this.extensionTrustNotice = '';
+    } catch (err) {
+      if (!fresh()) return;
       this.extensionTrust = null;
+      this.extensionTrustNotice = trError(err instanceof Error ? err.message : 'failed');
     }
   }
 
   private async patchExtensionTrustCategory(cat: string, action: ExtensionGrantAction): Promise<void> {
     const extId = this.management.selectedId;
-    if (!extId || this.extensionTrustBusy || !this.model.repo().isDefaultManager()) return;
+    const owner = this.model;
+    if (!extId || this.extensionTrustBusy || !owner.repo().isDefaultManager()) return;
     const readOnly = Wire.bool(this.management.extensionDetail, 'read_only');
     const source = Wire.text(this.management.extensionDetail, 'source');
     if (!isExtensionTrustEditable(readOnly, source)) return;
+    const gen = owner.connectionGeneration(), scope = owner.scope(), page = this.page;
+    const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner &&
+      owner.owns(gen, scope) && this.management.selectedId === extId;
     this.extensionTrustBusy = true;
     this.extensionTrustNotice = '';
     try {
-      const raw = await this.model.repo().call(
+      const raw = await owner.repo().call(
         extensionTrustPath(extId),
         'PATCH',
         buildExtensionTrustPatchPayload(cat, action)
       );
+      if (!fresh()) return;
       this.extensionTrust = parseExtensionTrust(raw);
       Haptics.success();
     } catch (error) {
+      if (!fresh()) return;
       const failure = error as HttpFailure;
       const status = failure instanceof HttpFailure ? failure.status : 0;
       const code = failure instanceof HttpFailure ? failure.code : '';
       if (isExtensionTrustMovedConflict(status, code)) {
         this.extensionTrustNotice = tr('extension_trust_moved');
-        await this.loadExtensionTrust(this.model, extId);
+        await this.loadExtensionTrust(owner, extId, true);
       } else {
         this.extensionTrustNotice = trError(code || (error as Error).message || 'failed');
       }
@@ -2054,27 +2074,33 @@ export struct SettingsPage {
   private async saveExtensionTrust(trust: ExtensionTrustLevel, categories: string[]): Promise<void> {
     const current = this.extensionTrust;
     const extId = this.management.selectedId;
-    if (!current || !extId || this.extensionTrustBusy || !this.model.repo().isDefaultManager()) return;
+    const owner = this.model;
+    if (!current || !extId || this.extensionTrustBusy || !owner.repo().isDefaultManager()) return;
     const readOnly = Wire.bool(this.management.extensionDetail, 'read_only');
     const source = Wire.text(this.management.extensionDetail, 'source');
     if (!isExtensionTrustEditable(readOnly, source)) return;
+    const gen = owner.connectionGeneration(), scope = owner.scope(), page = this.page;
+    const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner &&
+      owner.owns(gen, scope) && this.management.selectedId === extId;
     this.extensionTrustBusy = true;
     this.extensionTrustNotice = '';
     try {
-      const raw = await this.model.repo().call(
+      const raw = await owner.repo().call(
         extensionTrustPath(extId),
         'PUT',
         buildExtensionTrustPutPayload(trust, categories, current.revision)
       );
+      if (!fresh()) return;
       this.extensionTrust = parseExtensionTrust(raw);
       Haptics.success();
     } catch (error) {
+      if (!fresh()) return;
       const failure = error as HttpFailure;
       const status = failure instanceof HttpFailure ? failure.status : 0;
       const code = failure instanceof HttpFailure ? failure.code : '';
       if (isExtensionTrustMovedConflict(status, code)) {
         this.extensionTrustNotice = tr('extension_trust_moved');
-        await this.loadExtensionTrust(this.model, extId);
+        await this.loadExtensionTrust(owner, extId, true);
       } else {
         this.extensionTrustNotice = trError(code || (error as Error).message || 'failed');
       }
@@ -2084,68 +2110,74 @@ export struct SettingsPage {
   }
 
   @Builder extensionTrustSection() {
-    if (this.model.repo().isDefaultManager() && this.extensionTrust !== null) {
+    if (this.model.repo().isDefaultManager() && (this.extensionTrust !== null || !!this.extensionTrustNotice)) {
       ListItem() {
         Column({ space: Tokens.spaceS }) {
           PersonaSectionLabel({ text: tr('extension_trust_section') })
-          Row({ space: Tokens.spaceS }) {
-            Column({ space: Tokens.spaceXxs }) {
-              Text(tr('extension_trust_owner_title'))
-                .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('bodyUi'))
-                .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-                .fontWeight(FontWeight.Medium)
-                .fontColor(Colors.ink)
-              Text(tr('extension_trust_owner_detail'))
-                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('caption'))
-                .maxFontScale(Tokens.typeMaxScale('caption'))
-                .fontColor(Colors.secondary)
-            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-            Toggle({ type: ToggleType.Switch, isOn: this.extensionTrust.trust === 'owner' })
-              .selectedColor(Colors.positive)
-              .enabled(!this.extensionTrustBusy && isExtensionTrustEditable(Wire.bool(this.management.extensionDetail, 'read_only'), Wire.text(this.management.extensionDetail, 'source')))
-              .onChange((isOwner: boolean) => {
-                const cats = this.extensionTrust ? this.extensionTrust.categories : [];
-                void this.saveExtensionTrust(isOwner ? 'owner' : 'third_party', cats);
-              })
-              .id('extension.trust.owner')
-          }.width('100%')
+          if (this.extensionTrust !== null) {
+            Row({ space: Tokens.spaceS }) {
+              Column({ space: Tokens.spaceXxs }) {
+                Text(tr('extension_trust_owner_title'))
+                  .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('bodyUi'))
+                  .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Colors.ink)
+                Text(tr('extension_trust_owner_detail'))
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary)
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              Toggle({ type: ToggleType.Switch, isOn: this.extensionTrust.trust === 'owner' })
+                .selectedColor(Colors.positive)
+                .enabled(!this.extensionTrustBusy && isExtensionTrustEditable(Wire.bool(this.management.extensionDetail, 'read_only'), Wire.text(this.management.extensionDetail, 'source')))
+                .onChange((isOwner: boolean) => {
+                  const currentOwner = this.extensionTrust?.trust === 'owner';
+                  if (isOwner === currentOwner) return;
+                  const cats = this.extensionTrust ? this.extensionTrust.categories : [];
+                  void this.saveExtensionTrust(isOwner ? 'owner' : 'third_party', cats);
+                })
+                .id('extension.trust.owner')
+            }.width('100%')
 
-          if (this.extensionTrust.trust !== 'owner') {
-            Column({ space: Tokens.spaceXs }) {
-              ForEach(INFO_CATEGORIES.slice(), (cat: string) => {
-                Row({ space: Tokens.spaceS }) {
-                  Text(tr(infoCategoryLabelKey(cat) || cat) || cat)
-                    .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-                    .minFontScale(Tokens.typeMinScale('secondary'))
-                    .maxFontScale(Tokens.typeMaxScale('secondary'))
-                    .fontColor(Colors.ink)
-                    .layoutWeight(1)
-                  Toggle({ type: ToggleType.Switch, isOn: this.extensionTrust?.categories.includes(cat) === true })
-                    .selectedColor(Colors.positive)
-                    .enabled(!this.extensionTrustBusy && isExtensionTrustEditable(Wire.bool(this.management.extensionDetail, 'read_only'), Wire.text(this.management.extensionDetail, 'source')))
-                    .onChange((enabled: boolean) => {
-                      if (this.extensionTrustSupportsPatch) {
-                        void this.patchExtensionTrustCategory(cat, enabled ? 'grant' : 'revoke');
-                        return;
-                      }
-                      const prev = this.extensionTrust ? this.extensionTrust.categories : [];
-                      const next = enabled ? (prev.includes(cat) ? prev : prev.concat([cat])) : prev.filter((c: string) => c !== cat);
-                      void this.saveExtensionTrust('third_party', next);
-                    })
-                    .id('extension.trust.cat.' + cat)
-                }.width('100%')
-              }, (cat: string) => cat)
-            }.width('100%').padding({ top: Tokens.spaceXs })
+            if (this.extensionTrust.trust !== 'owner') {
+              Column({ space: Tokens.spaceXs }) {
+                ForEach(INFO_CATEGORIES.slice(), (cat: string) => {
+                  Row({ space: Tokens.spaceS }) {
+                    Text(tr(infoCategoryLabelKey(cat) || cat) || cat)
+                      .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('secondary'))
+                      .maxFontScale(Tokens.typeMaxScale('secondary'))
+                      .fontColor(Colors.ink)
+                      .layoutWeight(1)
+                    Toggle({ type: ToggleType.Switch, isOn: this.extensionTrust?.categories.includes(cat) === true })
+                      .selectedColor(Colors.positive)
+                      .enabled(!this.extensionTrustBusy && isExtensionTrustEditable(Wire.bool(this.management.extensionDetail, 'read_only'), Wire.text(this.management.extensionDetail, 'source')))
+                      .onChange((enabled: boolean) => {
+                        const currentEnabled = this.extensionTrust?.categories.includes(cat) === true;
+                        if (enabled === currentEnabled) return;
+                        if (this.extensionTrustSupportsPatch) {
+                          void this.patchExtensionTrustCategory(cat, enabled ? 'grant' : 'revoke');
+                          return;
+                        }
+                        const prev = this.extensionTrust ? this.extensionTrust.categories : [];
+                        const next = enabled ? (prev.includes(cat) ? prev : prev.concat([cat])) : prev.filter((c: string) => c !== cat);
+                        void this.saveExtensionTrust('third_party', next);
+                      })
+                      .id('extension.trust.cat.' + cat)
+                  }.width('100%')
+                }, (cat: string) => cat)
+              }.width('100%').padding({ top: Tokens.spaceXs })
+            }
+
+            Text(tr(this.extensionTrust.trust === 'owner' ? 'extension_trust_owner_footer' : 'extension_trust_third_party_footer'))
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .width('100%')
           }
-
-          Text(tr(this.extensionTrust.trust === 'owner' ? 'extension_trust_owner_footer' : 'extension_trust_third_party_footer'))
-            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('caption'))
-            .maxFontScale(Tokens.typeMaxScale('caption'))
-            .fontColor(Colors.secondary)
-            .width('100%')
 
           if (this.extensionTrustNotice) {
             Text(this.extensionTrustNotice)
@@ -2359,22 +2391,44 @@ export struct SettingsPage {
     return ['feishu', 'feishu_bot', 'feishu-bot', 'lark_bot', 'larksync'].includes(id.trim().toLowerCase());
   }
 
-  private async loadMailSettings(owner: ClientModel): Promise<void> {
+  private async loadMailSettings(owner: ClientModel, preserveError: boolean = false): Promise<void> {
     if (!owner.mailModuleAllowed()) return;
-    const manager = owner.profile.manager;
+    const seq = ++this.mailSettingsSeq;
+    const gen = owner.connectionGeneration(), scope = owner.scope(), manager = owner.profile.manager;
+    const page = this.page, selectedId = this.management.selectedId;
+    const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner &&
+      owner.owns(gen, scope) && owner.profile.manager === manager && seq === this.mailSettingsSeq &&
+      this.management.selectedId === selectedId;
+    if (!preserveError) this.mailError = '';
+    const errors: string[] = [];
     try {
       const accountsRaw = await owner.repo().call(mailAccountsPath(manager));
+      if (!fresh()) return;
       this.mailAccounts = parseMailAccounts(accountsRaw);
-    } catch (_) {}
+    } catch (err) {
+      if (!fresh()) return;
+      errors.push(trError(err instanceof Error ? err.message : 'failed'));
+    }
     try {
       const gRaw = await owner.repo().call(mailGoogleOAuthConfigPath(manager));
+      if (!fresh()) return;
       this.googleOAuthConfig = parseMailOAuthConfig(gRaw);
-    } catch (_) {}
+    } catch (err) {
+      if (!fresh()) return;
+      errors.push(trError(err instanceof Error ? err.message : 'failed'));
+    }
     try {
       const mRaw = await owner.repo().call(mailMicrosoftOAuthConfigPath(manager));
+      if (!fresh()) return;
       this.msOAuthConfig = parseMailOAuthConfig(mRaw);
       if (this.msOAuthConfig.client_id) this.mailMsClientIdDraft = this.msOAuthConfig.client_id;
-    } catch (_) {}
+    } catch (err) {
+      if (!fresh()) return;
+      errors.push(trError(err instanceof Error ? err.message : 'failed'));
+    }
+    if (fresh() && errors.length > 0 && !preserveError) {
+      this.mailError = errors[0];
+    }
   }
 
   private async removeMailAccount(accountId: string): Promise<void> {
@@ -2502,6 +2556,13 @@ export struct SettingsPage {
             this.mailAddOpen = true;
           })
           .id('mail.add_account')
+        if (this.mailError) {
+          Text(this.mailError)
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.danger).width('100%')
+            .id('mail.accounts.error')
+        }
       }
       .width('100%')
       .padding(Tokens.spaceM)
@@ -2619,23 +2680,43 @@ export struct SettingsPage {
     }.width('100%').height('100%').backgroundColor(Colors.sheetBackground)
   }
 
-  private async loadFeishuConnectorSettings(owner: ClientModel): Promise<void> {
+  private async loadFeishuConnectorSettings(owner: ClientModel, preserveError: boolean = false): Promise<void> {
     if (!owner.larkModuleAllowed()) return;
-    const manager = owner.profile.manager;
+    const seq = ++this.feishuSettingsSeq;
+    const gen = owner.connectionGeneration(), scope = owner.scope(), manager = owner.profile.manager;
+    const page = this.page, selectedId = this.management.selectedId;
+    const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner &&
+      owner.owns(gen, scope) && owner.profile.manager === manager && seq === this.feishuSettingsSeq &&
+      this.management.selectedId === selectedId;
+    if (!preserveError) this.feishuError = '';
+    const errors: string[] = [];
     try {
       const accessRaw = await owner.repo().call(feishuGroupAccessPath(manager));
+      if (!fresh()) return;
       this.feishuAccess = parseFeishuGroupAccess(accessRaw);
-    } catch (_) {}
+    } catch (err) {
+      if (!fresh()) return;
+      errors.push(trError(err instanceof Error ? err.message : 'failed'));
+    }
     try {
       const syncRaw = await owner.repo().call(feishuSyncPath(manager));
-      this.feishuSyncEnabled = Wire.bool(syncRaw, 'enabled', false);
-      this.feishuSyncSchedule = Wire.text(syncRaw, 'schedule');
-    } catch (_) {}
+      if (!fresh()) return;
+      this.feishuSync = parseFeishuSyncView(syncRaw);
+    } catch (err) {
+      if (!fresh()) return;
+      errors.push(trError(err instanceof Error ? err.message : 'failed'));
+    }
+    if (fresh() && errors.length > 0 && !preserveError) {
+      this.feishuError = errors[0];
+    }
   }
 
   private async setFeishuAccessMode(mode: FeishuGroupAccessMode): Promise<void> {
     const current = this.feishuAccess;
+    const owner = this.model;
     if (!current || this.feishuBusy) return;
+    const gen = owner.connectionGeneration(), scope = owner.scope(), page = this.page;
+    const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner && owner.owns(gen, scope);
     this.feishuBusy = true; this.feishuError = '';
     try {
       const nextPolicy: FeishuGroupAccessPolicy = {
@@ -2647,35 +2728,43 @@ export struct SettingsPage {
         guest_tools: current.policy.guest_tools,
         per_chat_hourly: current.policy.per_chat_hourly
       };
-      const raw = await this.model.repo().call(
-        feishuGroupAccessPath(this.model.profile.manager),
+      const raw = await owner.repo().call(
+        feishuGroupAccessPath(owner.profile.manager),
         'PUT',
         buildFeishuGroupAccessPutBody(current.revision, nextPolicy)
       );
+      if (!fresh()) return;
       this.feishuAccess = parseFeishuGroupAccess(raw);
       Haptics.success();
     } catch (err) {
+      if (!fresh()) return;
       const failure = err as HttpFailure;
-      if (failure instanceof HttpFailure && failure.status === 409) {
-        await this.loadFeishuConnectorSettings(this.model);
-      }
       this.feishuError = trError(err instanceof Error ? err.message : 'failed');
+      if (failure instanceof HttpFailure && failure.status === 409) {
+        await this.loadFeishuConnectorSettings(owner, true);
+      }
     } finally {
       this.feishuBusy = false;
     }
   }
 
-  private async runFeishuSync(): Promise<void> {
-    if (this.feishuSyncRunning) return;
-    this.feishuSyncRunning = true; this.feishuError = '';
+  private async runFeishuSyncBinding(bindingKey: string): Promise<void> {
+    const key = bindingKey.trim();
+    const owner = this.model;
+    if (!key || this.feishuSyncRunningKey) return;
+    const gen = owner.connectionGeneration(), scope = owner.scope(), page = this.page;
+    const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner && owner.owns(gen, scope);
+    this.feishuSyncRunningKey = key; this.feishuError = '';
     try {
-      await this.model.repo().call(feishuSyncRunPath(this.model.profile.manager), 'POST', {});
+      const raw = await owner.repo().call(feishuSyncBindingRunPath(key, owner.profile.manager), 'POST', {});
+      if (!fresh()) return;
+      this.feishuSync = parseFeishuSyncView(raw);
       Haptics.success();
-      await this.loadFeishuConnectorSettings(this.model);
     } catch (err) {
+      if (!fresh()) return;
       this.feishuError = trError(err instanceof Error ? err.message : 'failed');
     } finally {
-      this.feishuSyncRunning = false;
+      this.feishuSyncRunningKey = '';
     }
   }
 
@@ -2736,12 +2825,37 @@ export struct SettingsPage {
         }
 
         Column({ space: Tokens.spaceS }) {
-          PersonaSectionLabel({ text: tr('feishu_sync_title'), trailing: this.feishuSyncSchedule || (this.feishuSyncEnabled ? tr('enabled') : '') })
+          PersonaSectionLabel({
+            text: tr('feishu_sync_title'),
+            trailing: this.feishuSync ? formatFeishuSyncScheduleHour(this.feishuSync.schedule_hour) : ''
+          })
+          if (this.feishuSync && this.feishuSync.bindings.length > 0) {
+            ForEach(this.feishuSync.bindings, (binding: FeishuSyncBinding) => {
+              Row({ space: Tokens.spaceS }) {
+                Column({ space: Tokens.spaceXxs }) {
+                  Text(binding.label || binding.key)
+                    .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Colors.ink)
+                  Text([binding.tier, binding.health, binding.error].filter((v: string) => !!v).join(' · '))
+                    .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+                    .fontColor(binding.error ? Colors.danger : Colors.secondary)
+                }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                Button(tr('feishu_sync_now')).attributeModifier(ButtonStyles.secondary)
+                  .enabled(this.feishuSync?.available === true && !binding.running && !this.feishuSyncRunningKey)
+                  .onClick(() => { void this.runFeishuSyncBinding(binding.key); })
+                  .id('feishu.sync.binding.run.' + binding.key)
+              }
+              .width('100%')
+              .padding(Tokens.spaceM)
+              .backgroundColor(Colors.sheetCard)
+              .borderRadius(Tokens.radiusCard)
+              .id('feishu.sync.binding.' + binding.key)
+            }, (binding: FeishuSyncBinding) => binding.key + ':' + binding.label + ':' + binding.health + ':' + (binding.running ? '1' : '0'))
+          }
           Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
-            Button(tr('feishu_sync_now')).attributeModifier(ButtonStyles.secondary)
-              .enabled(!this.feishuSyncRunning)
-              .onClick(() => { void this.runFeishuSync(); })
-              .id('feishu.sync.now')
             Button(tr('feishu_doc_open')).attributeModifier(ButtonStyles.secondary)
               .onClick(() => { Haptics.tap(); this.feishuError = ''; this.feishuDocReaderOpen = true; })
               .id('feishu.doc_reader.open')

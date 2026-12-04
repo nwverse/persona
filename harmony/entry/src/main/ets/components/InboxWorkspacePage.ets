@@ -23,8 +23,8 @@ import { Haptics } from '../platform/Haptics';
 import { workspaceGridColumns, workspaceGridGutter, workspaceHorizontalPadding } from '../core/WorkspaceGrid';
 import { isHubPageHidden } from '../core/HubModules';
 import { InboxKBChatLink, parseInboxKBChat } from '../core/KBChatInbox';
-import type { InboxBulkActionKind, InboxDueKind, InboxItemTarget } from '../core/InboxActions';
-import { canMergeCount } from '../core/InboxActions';
+import type { InboxBulkActionKind, InboxDocChange, InboxDueKind, InboxItemTarget } from '../core/InboxActions';
+import { canMergeCount, normalizeInboxBulkTier } from '../core/InboxActions';
 import { ConnectorThreadSheet } from './ConnectorThreadSheet';
 import {
   InboxDraftReplySheet,
@@ -497,13 +497,15 @@ export struct InboxWorkspacePage {
 
   private confirmReply(): void {
     const value = this.workspace.replyDraft.trim();
-    if (!value || !this.workspace.canReplyToItem() || !this.workspace.canWrite()) return;
+    const changes = this.workspace.pendingReplyChanges.slice();
+    if ((!value && !changes.length) || !this.workspace.canReplyToItem() || !this.workspace.canWrite()) return;
     const fingerprint = this.workspace.replyConfirmationSnapshot(value);
-    const message = this.workspace.replyAccountLabel() + '\n' + this.workspace.replyRecipient() + '\n\n' + value;
+    const changesSummary = changes.length ? '\n\n' + changes.map((c: InboxDocChange) => '• ' + c.label).join('\n') : '';
+    const message = this.workspace.replyAccountLabel() + '\n' + this.workspace.replyRecipient() + (value ? '\n\n' + value : '') + changesSummary;
     this.getUIContext().showAlertDialog({ title: tr('confirm_send'), message: message,
       primaryButton: { value: tr('cancel'), action: () => {} },
       secondaryButton: { value: tr('send'), action: () => {
-        if (fingerprint === this.workspace.replyConfirmationSnapshot(value)) this.workspace.replyInbox(value, fingerprint).then((changed: boolean) => this.acknowledged(changed));
+        if (fingerprint === this.workspace.replyConfirmationSnapshot(value)) this.workspace.replyInbox(value, fingerprint, changes).then((changed: boolean) => this.acknowledged(changed));
       } } });
   }
 
@@ -669,7 +671,7 @@ export struct InboxWorkspacePage {
         .onClick(() => { Haptics.tap(); this.workspace.toggleSelecting(); })
         .id('inbox.menu.select')
       MenuItem({ content: tr('inbox_bulk_clear_tier') })
-        .enabled(this.workspace.statusFilter !== 'done' && !this.workspace.actionBusy)
+        .enabled(this.canClearTierInView() && !this.workspace.actionBusy)
         .onClick(() => { void this.clearTierInView(); })
         .id('inbox.menu.clear_tier')
       MenuItem({ content: tr('inbox_rules_title') })
@@ -784,14 +786,24 @@ export struct InboxWorkspacePage {
     if (res) Haptics.success();
   }
 
+  private resolvedClearTier(): string | null {
+    if (this.workspace.statusFilter === 'all') return 'noise';
+    return normalizeInboxBulkTier(this.workspace.statusFilter);
+  }
+
+  private canClearTierInView(): boolean {
+    return this.resolvedClearTier() !== null;
+  }
+
   private async clearTierInView(): Promise<void> {
-    const tier = this.workspace.statusFilter === 'all' ? 'noise' : this.workspace.statusFilter;
-    if (tier === 'done') return;
+    const tier = this.resolvedClearTier();
+    if (tier === null) return;
     const res = await this.workspace.bulkAction('done', undefined, undefined, {
+      sources: 'all',
       source: this.workspace.sourceFilter !== 'all' ? this.workspace.sourceFilter : undefined,
       account: this.workspace.accountFilter !== 'all' ? this.workspace.accountFilter : undefined,
       tier
-    });
+    }, this.workspace.listAsOf || new Date().toISOString());
     if (res) {
       Haptics.success();
       const undoIds = res.undoIds.length ? res.undoIds.slice() : res.ids.slice();
@@ -1878,7 +1890,10 @@ export struct InboxWorkspacePage {
     InboxDraftReplySheet({
       workspace: this.workspace,
       itemId: this.draftReplyItemId,
-      onApplyDraft: (text: string) => { this.workspace.setReplyDraft(text); },
+      onApplyDraft: (text: string, changes: InboxDocChange[]) => {
+        this.workspace.setReplyDraft(text);
+        this.workspace.setPendingReplyChanges(changes);
+      },
       onClose: () => { this.draftReplyOpen = false; }
     })
   }

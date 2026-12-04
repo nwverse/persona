@@ -430,10 +430,21 @@ export class HubTransport {
     }
     const session = rcp.createSession(); this.requests.add(session);
     const request = new rcp.Request(target, verb as rcp.HttpMethod, headers, body);
-    // Git pull allows the Hub 90 seconds, and checkout creation/removal may wait longer on its host.
-    const worktreeRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/worktree\/(create|delete|add|remove)$/.test(path);
-    const pullRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/git\/pull$/.test(path);
-    const responseTimeout = worktreeRequest ? 165000 : pullRequest ? 100000 : transferTimeout;
+    // Long-running machine endpoints: zip/copy (10m), worktree add/create/remove/delete (165s),
+    // file write/mkdir/content (2m), git pull (100s), and close_finished (60s).
+    const pathOnly = path.split('?')[0];
+    const fileLongRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/files\/(zip|copy)$/.test(pathOnly);
+    const worktreeRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/worktree\/(create|delete|add|remove)$/.test(pathOnly);
+    const fileEditRequest = (verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/files\/(write|mkdir)$/.test(pathOnly)) ||
+      (verb === 'PUT' && /^\/api\/v1\/machines\/[^/]+\/files\/content$/.test(pathOnly));
+    const pullRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/git\/pull$/.test(pathOnly);
+    const closeFinishedRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/panes\/close_finished$/.test(pathOnly);
+    const responseTimeout = fileLongRequest ? 600000
+      : worktreeRequest ? 165000
+      : fileEditRequest ? 120000
+      : pullRequest ? 100000
+      : closeFinishedRequest ? 60000
+      : transferTimeout;
     request.configuration = { transfer: { autoRedirect: false, timeout: { connectMs: REQUEST_TIMEOUT_MS, transferMs: responseTimeout, inactivityMs: responseTimeout } },
       security: { remoteValidation: this.pin ? (context: rcp.ValidationContext) => this.validateContextPin(context) : 'system' } };
     if (this.proxy) request.configuration.proxy = { url: 'http://' + this.proxy.host + ':' + this.proxy.port,

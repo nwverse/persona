@@ -71,6 +71,51 @@ export interface FeishuGroupAccessState {
   readonly recent_requests: FeishuGroupRequest[];
 }
 
+export interface FeishuSyncAccount {
+  readonly id: string;
+  readonly label: string;
+  readonly brand: string;
+  readonly name: string;
+}
+
+export interface FeishuSyncBot {
+  readonly bot_id: string;
+  readonly label: string;
+  readonly app_id: string;
+  readonly domain: string;
+  readonly role: string;
+  readonly tier: string;
+  readonly approval: string;
+  readonly primary: boolean;
+  readonly has_secret: boolean;
+  readonly registering: boolean;
+}
+
+export interface FeishuSyncBinding {
+  readonly key: string;
+  readonly bot_id: string;
+  readonly account_id: string;
+  readonly label: string;
+  readonly tier: string;
+  readonly enabled: boolean;
+  readonly health: string;
+  readonly error: string;
+  readonly last_run_at: string;
+  readonly next_run_at: string;
+  readonly last_messages: number;
+  readonly last_docs: number;
+  readonly running: boolean;
+}
+
+export interface FeishuSyncView {
+  readonly available: boolean;
+  readonly schedule_hour: number;
+  readonly im_poll: boolean;
+  readonly accounts: FeishuSyncAccount[];
+  readonly bots: FeishuSyncBot[];
+  readonly bindings: FeishuSyncBinding[];
+}
+
 export interface FeishuDocReadResult {
   readonly title: string;
   readonly markdown: string;
@@ -267,8 +312,64 @@ export function feishuSyncPath(managerId: string = ''): string {
   return '/api/v1/bots/feishu/sync' + managerQuerySuffix(managerId);
 }
 
-export function feishuSyncRunPath(managerId: string = ''): string {
-  return '/api/v1/bots/feishu/sync/run' + managerQuerySuffix(managerId);
+export function feishuSyncBindingRunPath(bindingKey: string, managerId: string = ''): string {
+  return '/api/v1/bots/feishu/sync/bindings/' + encodeURIComponent(bindingKey) + '/run' + managerQuerySuffix(managerId);
+}
+
+export function formatFeishuSyncScheduleHour(hour: number): string {
+  const clamped = Number.isFinite(hour) ? Math.max(0, Math.min(23, Math.trunc(hour))) : 0;
+  return String(clamped).padStart(2, '0') + ':00';
+}
+
+export function parseFeishuSyncView(raw: Record<string, Object>): FeishuSyncView {
+  const obj = asObj(raw);
+  const accounts: FeishuSyncAccount[] = asRows(obj, 'accounts')
+    .map((a): FeishuSyncAccount => ({
+      id: asStr(a, 'id'),
+      label: asStr(a, 'label'),
+      brand: asStr(a, 'brand'),
+      name: asStr(a, 'name')
+    }))
+    .filter((a: FeishuSyncAccount): boolean => !!a.id);
+  const bots: FeishuSyncBot[] = asRows(obj, 'bots')
+    .map((b): FeishuSyncBot => ({
+      bot_id: asStr(b, 'bot_id'),
+      label: asStr(b, 'label'),
+      app_id: asStr(b, 'app_id'),
+      domain: asStr(b, 'domain'),
+      role: asStr(b, 'role'),
+      tier: asStr(b, 'tier'),
+      approval: asStr(b, 'approval'),
+      primary: asBool(b, 'primary', false),
+      has_secret: asBool(b, 'has_secret', false),
+      registering: asBool(b, 'registering', false)
+    }))
+    .filter((b: FeishuSyncBot): boolean => !!b.bot_id);
+  const bindings: FeishuSyncBinding[] = asRows(obj, 'bindings')
+    .map((b): FeishuSyncBinding => ({
+      key: asStr(b, 'key'),
+      bot_id: asStr(b, 'bot_id'),
+      account_id: asStr(b, 'account_id'),
+      label: asStr(b, 'label'),
+      tier: asStr(b, 'tier'),
+      enabled: asBool(b, 'enabled', false),
+      health: asStr(b, 'health'),
+      error: asStr(b, 'error'),
+      last_run_at: asStr(b, 'last_run_at'),
+      next_run_at: asStr(b, 'next_run_at'),
+      last_messages: asInt(b, 'last_messages', 0),
+      last_docs: asInt(b, 'last_docs', 0),
+      running: asBool(b, 'running', false)
+    }))
+    .filter((b: FeishuSyncBinding): boolean => !!b.key);
+  return {
+    available: asBool(obj, 'available', false),
+    schedule_hour: Math.max(0, Math.min(23, asInt(obj, 'schedule_hour', 0))),
+    im_poll: asBool(obj, 'im_poll', false),
+    accounts,
+    bots,
+    bindings
+  };
 }
 
 export function feishuDocReadPath(docUrl: string, format: 'markdown' | 'json' = 'markdown', managerId: string = ''): string {

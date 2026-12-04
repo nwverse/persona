@@ -5465,6 +5465,8 @@ struct Index {
       let submittedDir = normalizeSubmittedDirectory(this.directory, tree?.cwd);
       let boundWorkspaceId = tree?.boundStart ? tree.sourceId : '';
       let boundHost = tree?.boundStart ? tree.source : '';
+      let createdWorktreePath = '';
+      let createdWorktreeHost = '';
       if (this.startInNewWorktree && submittedDir && !tree) {
         const added = await WorktreeActions.createAgentWorktree(
           owner,
@@ -5475,11 +5477,20 @@ struct Index {
           '',
           this.model.language === 'default' ? '' : this.model.language
         );
-        if (!valid()) return;
-        if (added.path) submittedDir = added.path;
+        if (added.path) {
+          submittedDir = added.path;
+          createdWorktreePath = added.path;
+        }
         if (added.workspace_id) {
           boundWorkspaceId = added.workspace_id;
           if (!boundHost) boundHost = 'herdr';
+          createdWorktreeHost = boundHost;
+        }
+        if (!valid()) {
+          if (createdWorktreePath && owner.connected) {
+            WorktreeActions.removeAgentWorktree(owner, machine.id, createdWorktreePath, createdWorktreeHost, true, false).catch(() => {});
+          }
+          return;
         }
       }
       const hasStagedAttachments = !!this.newAgentAttachments?.needsPostStartDelivery();
@@ -5487,7 +5498,15 @@ struct Index {
       const hasForwardImages = !!forwarded?.images.length;
       const note = this.newTask;
       const prompt = hasStagedAttachments ? '' : this.chatForward.newPrompt(owner, note);
-      const row = await owner.createAgent(prompt, machine, submittedDir, this.launcher, this.agentTodo?.id || '', valid, boundWorkspaceId, boundHost, this.agentModelId, effort, this.agentTabName, '', permissionMode);
+      let row: ResourceRow;
+      try {
+        row = await owner.createAgent(prompt, machine, submittedDir, this.launcher, this.agentTodo?.id || '', valid, boundWorkspaceId, boundHost, this.agentModelId, effort, this.agentTabName, '', permissionMode);
+      } catch (createErr) {
+        if (createdWorktreePath && owner.connected) {
+          await WorktreeActions.removeAgentWorktree(owner, machine.id, createdWorktreePath, createdWorktreeHost, true, false).catch(() => {});
+        }
+        throw createErr instanceof Error ? createErr : new Error(String(createErr));
+      }
       if (!owner.owns(generation, scope) || !this.model.owns(rootGeneration, rootScope)) return;
 
       // Once the Hub has created the session, record setup and dismiss the Start sheet before post-create

@@ -2847,7 +2847,7 @@ export struct Conversation {
     try {
       const raw = await this.model.repo().call(
         conversationCategoriesPath(convId),
-        'POST',
+        'PUT',
         buildConversationCategoriesPayload(add, remove)
       );
       this.spaceCats = parseConversationCategories(raw);

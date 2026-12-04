@@ -321,6 +321,7 @@ export struct AgentListPage {
   @Local private wtCleanupConfirmedLoss: boolean = false;
   @Local private wtCleanupBusy: boolean = false;
   @Local private wtCleanupError: string = '';
+  @Local private wtCleanupSessionEnded: boolean = false;
   private personalAgentSerial: number = 0;
   private filterReady: boolean = false;
   private filterNodeId: string = 'agents.filters.' + util.generateRandomUUID();
@@ -809,6 +810,7 @@ export struct AgentListPage {
           this.wtCleanupConfirmedLoss = false;
           this.wtCleanupError = '';
           this.wtCleanupBusy = false;
+          this.wtCleanupSessionEnded = false;
           this.wtCleanupOpen = true;
           return;
         }
@@ -833,12 +835,15 @@ export struct AgentListPage {
     this.wtCleanupBusy = true;
     this.wtCleanupError = '';
     try {
-      const done = this.wtCleanupAction === 'close'
-        ? await this.workspace.close(row)
-        : await this.workspace.delete(row);
-      if (!done) {
-        this.wtCleanupError = trError(this.workspace.error || 'failed');
-        return;
+      if (!this.wtCleanupSessionEnded) {
+        const done = this.wtCleanupAction === 'close'
+          ? await this.workspace.close(row)
+          : await this.workspace.delete(row);
+        if (!done) {
+          this.wtCleanupError = trError(this.workspace.error || 'failed');
+          return;
+        }
+        this.wtCleanupSessionEnded = true;
       }
       if (!this.wtCleanupRemove) {
         this.wtCleanupOpen = false;
@@ -2065,7 +2070,9 @@ export struct AgentListPage {
       },(key:string)=>key)
       MenuItem({content:tr('phone_agent_display_title'),builder:()=>{this.displayChoices();}}).id('agents.display')
       MenuItem({content:tr('search_sessions')}).onClick(()=>this.activateSearch()).id('agents.search_reveal')
-      MenuItem({content:tr('terminals_title')}).onClick(()=>{ Haptics.tap(); this.onOpenTerminals(); }).id('agents.grouping.terminals')
+      if (this.model.features.includes('terminal_panes')) {
+        MenuItem({content:tr('terminals_title')}).onClick(()=>{ Haptics.tap(); this.onOpenTerminals(); }).id('agents.grouping.terminals')
+      }
       MenuItem({content:tr('agent_filters_title')}).onClick(()=>this.filterSheetOpen=true).id('agents.grouping.filters')
     }
   }
@@ -2080,8 +2087,10 @@ export struct AgentListPage {
         .bindMenu(this.groupingMenu).id('agents.grouping.quick')
     } else {
       Row({ space: Tokens.spaceXs }) {
-        Button({ type: ButtonType.Circle }) { SymbolGlyph($r('sys.symbol.code')).fontSize(Tokens.symbolFont).fontColor([Colors.link]) }.attributeModifier(ButtonStyles.chrome).accessibilityText(tr('terminals_title')).bindTips(tr('terminals_title'))
-          .onClick(() => { Haptics.tap(); this.onOpenTerminals(); }).id('agents.terminals')
+        if (this.model.features.includes('terminal_panes')) {
+          Button({ type: ButtonType.Circle }) { SymbolGlyph($r('sys.symbol.code')).fontSize(Tokens.symbolFont).fontColor([Colors.link]) }.attributeModifier(ButtonStyles.chrome).accessibilityText(tr('terminals_title')).bindTips(tr('terminals_title'))
+            .onClick(() => { Haptics.tap(); this.onOpenTerminals(); }).id('agents.terminals')
+        }
         Button({ type: ButtonType.Circle }) { SymbolGlyph(Symbols.filter).fontSize(Tokens.symbolFont).fontColor([Colors.link]) }.attributeModifier(ButtonStyles.chrome).accessibilityText(tr('agent_filter_button'))
           .onClick(() => this.filterSheetOpen = true).id('agents.filter')
       }
