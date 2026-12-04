@@ -1325,7 +1325,9 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   The `Service` fields are the ones declared in `type Service struct` (an embedded type counts once); fields of the
   state structs it holds (`kbState`, the books) are not counted, and the line counts hold those once they turn hard.
   `Service` methods and source and test lines are printed only; the line counts turn hard once the platform base and
-  the first component land (#22547). With `CI_BASE_SHA`, which check-fast's diff mode sets, the counts are held to the
+  the first component land (#22547). `scripts/hooks/merge-pr.sh` runs it on the merge result
+  (`scripts/ci/merge_assistant_root.py`) and refuses a PR that adds what no row admits. With `CI_BASE_SHA`, which
+  check-fast's diff mode sets, the counts are held to the
   merge base's too, the message names the new files or fields, and the baseline may rise only by the allowances that
   landed (a fold). A
   count that falls passes with a notice: `python3 scripts/ci/lower_baselines.py --only assistant-root` lowers the
@@ -1356,7 +1358,9 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   the day the ratchet landed. A PR numbered at most the cutoff that has no row asks for one in #7891 with its number
   and the file or field names; once granted there, the PR adds the rows itself, with its number as the ref and a link
   to the grant, and the ratchet takes a new row only for such a PR and a name the merge base lacks. A later PR gets
-  none: its new code goes into a component.
+  none: its new code goes into a component. The one exception is a row the owner granted in an issue comment, named in
+  the row's fourth column as `grant-<issue>-<comment id>` (`src_files 22626 owner_messages_wire.go grant-22545-7410414641`):
+  it passes after the cutoff, for an issue, and for a file that landed before the rows caught it.
 - **Landing it**: `python3 scripts/test/assistant_root_pending.py pending --write` writes the rows and the baseline;
   it refuses unless the checkout's root package is `main`'s. A root file or field that lands on `main` between that
   run and the ratchet's merge is in neither, and fails `main`: run it again on the rebased branch right before merging.

@@ -47,11 +47,13 @@ func SplitNodeAdapterProvider(provider string) (id string, ok bool) {
 	return id, true
 }
 
+// IsNodeAdapterProvider reports whether a provider id names a node adapter.
 func IsNodeAdapterProvider(provider string) bool {
 	_, ok := SplitNodeAdapterProvider(provider)
 	return ok
 }
 
+// IsCustomProvider reports whether a provider is supplied by a node or extension.
 func IsCustomProvider(provider string) bool {
 	return IsExtensionProvider(provider) || IsNodeAdapterProvider(provider)
 }
@@ -151,6 +153,19 @@ func LinkNumber(n string) bool {
 	return true
 }
 
+// ProviderSourceKind identifies where a repository provider runs.
+type ProviderSourceKind string
+
+const (
+	ProviderSourceBuiltin     ProviderSourceKind = "builtin"
+	ProviderSourceNodeAdapter ProviderSourceKind = "node_adapter"
+	ProviderSourceExtension   ProviderSourceKind = "extension"
+)
+
+func (k ProviderSourceKind) Valid() bool {
+	return k == ProviderSourceBuiltin || k == ProviderSourceNodeAdapter || k == ProviderSourceExtension
+}
+
 type ProviderInfo struct {
 	ID        string      `json:"id"`
 	Name      string      `json:"name"`
@@ -159,7 +174,10 @@ type ProviderInfo struct {
 	State     string      `json:"state"`
 	LinkKinds []LinkLabel `json:"link_kinds,omitempty"`
 	// Capabilities are an extension provider's optional answers (pr_status: repo.pr_status, #11584).
-	Capabilities []string `json:"capabilities,omitempty"`
+	Capabilities []string           `json:"capabilities,omitempty"`
+	SourceKind   ProviderSourceKind `json:"source_kind,omitempty"`
+	// Machines lists the online computers that advertise this node adapter, in id order.
+	Machines []string `json:"machines,omitempty"`
 }
 
 type Parsed struct {
