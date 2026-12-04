@@ -10,13 +10,17 @@ import "github.com/nwverse/persona/server/internal/proto"
 //
 // Keeping this table self-contained in one place avoids scattered mode branches
 // and provides a clean boundary for the full runtime capability_map.
-type codexCapability string
+type codexCapability struct {
+	name string
+}
+
+var (
+	codexCapReadOnly  = codexCapability{name: "readonly"}
+	codexCapWorkspace = codexCapability{name: "workspace"}
+	codexCapFull      = codexCapability{name: "full"}
+)
 
 const (
-	codexCapReadOnly  codexCapability = "readonly"
-	codexCapWorkspace codexCapability = "workspace"
-	codexCapFull      codexCapability = "full"
-
 	// Codex CLI `--sandbox read-only` forces networkAccess=false and overrides
 	// `default_permissions`. Passing `-c sandbox_mode="read-only"` alongside a
 	// `:read-only` permissions profile with `network.enabled=true` enables
@@ -80,14 +84,14 @@ func codexCapabilitySpecFor(level codexCapability) codexCapabilitySpec {
 // permission_mode string into its Codex capability level.
 func codexCapabilityOfMode(mode string) (codexCapability, bool) {
 	switch mode {
-	case string(codexCapReadOnly), "read-only", proto.ModePlan:
+	case codexCapReadOnly.name, "read-only", proto.ModePlan:
 		return codexCapReadOnly, true
-	case string(codexCapWorkspace), "auto", proto.ModeDefault, "acceptEdits":
+	case codexCapWorkspace.name, "auto", proto.ModeDefault, "acceptEdits":
 		return codexCapWorkspace, true
-	case string(codexCapFull), proto.ModeBypass:
+	case codexCapFull.name, proto.ModeBypass:
 		return codexCapFull, true
 	default:
-		return "", false
+		return codexCapability{}, false
 	}
 }
 
@@ -101,11 +105,11 @@ func codexModeIsReadOnly(mode string) bool {
 // to its Codex thread/turn sandbox and approval specification.
 func codexPolicySpec(mode string) codexCapabilitySpec {
 	switch mode {
-	case string(codexCapReadOnly), "read-only", proto.ModePlan:
+	case codexCapReadOnly.name, "read-only", proto.ModePlan:
 		return codexCapabilitySpecFor(codexCapReadOnly)
-	case string(codexCapWorkspace), "auto":
+	case codexCapWorkspace.name, "auto":
 		return codexCapabilitySpecFor(codexCapWorkspace)
-	case string(codexCapFull), proto.ModeBypass:
+	case codexCapFull.name, proto.ModeBypass:
 		return codexCapabilitySpecFor(codexCapFull)
 	default:
 		return codexLegacyWorkspaceSpec
