@@ -5,6 +5,8 @@ import android.app.NotificationChannelGroup
 import android.app.NotificationManager
 import android.content.Context
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import persona.core.contracts.generated.ExtensionAlertCategory
 import persona.core.contracts.generated.ExtensionAlertCategories
 import persona.core.contracts.generated.ExtensionAlertPriority
@@ -151,31 +153,59 @@ object ExtensionNotificationChannels {
 }
 
 /**
- * The resident-connection hook (#13402): run the channel reconciliation once for an Online episode whose hello
- * advertises [ExtensionNotificationChannels.FEATURE]. [fetchCategories] is the production
- * `ExtensionManagement.notificationCategories()` call. A null answer (older hub, 404 or failure) skips the sync,
- * so no channel is deleted without a successful list; any failure is contained because the resident service's other
- * collectors must keep running. Cancellation is rethrown.
+ * One selected-connection hello generation that should drive the channel reconciliation (#13402).
+ *
+ * @param connectionId stable identity of the selected connection (the selected hub/group in a multi-hub facade);
+ *  changes when the owner switches between already-online hubs.
+ * @param socketGeneration the identity-checked socket generation ([persona.core.contracts.api.SocketHello.generation])
+ *  within that connection; a replacement socket after a drop increments it even while the public connection state
+ *  stays Online through the reconnect grace.
+ * @param features the feature set of that generation's hello, captured so a generation is gated on its own hello.
  */
-internal suspend fun syncExtensionChannelsOnConnect(
-    context: Context,
-    features: Set<String>,
-    fetchCategories: suspend () -> ExtensionAlertCategories?,
+internal data class ExtensionChannelSyncKey(
+    val connectionId: String,
+    val socketGeneration: Long,
+    val features: Set<String>,
+)
+
+/**
+ * Drives the per-extension channel reconciliation once per distinct selected-connection hello generation.
+ *
+ * The trigger is the identity-checked generation, not an edge on `ConnectionState.Online`: `OkHttpHubConnection`
+ * keeps its public state Online during the 8/30-second reconnect grace and republishes Online to a StateFlow that
+ * already holds Online (no edge), and switching between two already-online selected hubs likewise leaves the state
+ * unchanged. Each non-null key whose hello advertises [ExtensionNotificationChannels.FEATURE] fetches the category
+ * list and applies it through [applyCategories] (production: [ExtensionNotificationChannels.sync]).
+ *
+ * A response is fenced against the latest generation: if a newer key superseded this one while the list was in
+ * flight, the stale answer is discarded before applying, so an old list can never reconcile (and delete channels
+ * against) the new selected generation. A null answer (older hub, 404 or failure) skips the sync, so no channel is
+ * deleted without a successful list. Fetch/apply failures are contained because the resident service's other
+ * collectors must keep running; cancellation is rethrown.
+ */
+internal suspend fun collectExtensionChannelSyncs(
+    generations: StateFlow<ExtensionChannelSyncKey?>,
+    fetchCategories: suspend (ExtensionChannelSyncKey) -> ExtensionAlertCategories?,
+    applyCategories: suspend (ExtensionChannelSyncKey, List<ExtensionAlertCategory>) -> Unit,
 ) {
-    if (ExtensionNotificationChannels.FEATURE !in features) return
-    val answer = try {
-        fetchCategories()
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (_: Exception) {
-        null
-    }
-    val categories = answer?.categories ?: return
-    try {
-        ExtensionNotificationChannels.sync(context, categories)
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (_: Exception) {
-        // The next connection retries the reconciliation; lazy ensure() keeps arriving alerts posted meanwhile.
+    generations.collectLatest { key ->
+        if (key == null || ExtensionNotificationChannels.FEATURE !in key.features) return@collectLatest
+        val answer = try {
+            fetchCategories(key)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        val categories = answer?.categories ?: return@collectLatest
+        // Fence: a newer selected generation may have replaced this one while the fetch was in flight.
+        if (generations.value != key) return@collectLatest
+        try {
+            applyCategories(key, categories)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // The next connection/generation retries the reconciliation; lazy ensure() keeps arriving alerts posted.
+        }
     }
 }

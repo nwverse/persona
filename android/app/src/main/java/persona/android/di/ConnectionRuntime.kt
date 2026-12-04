@@ -114,6 +114,26 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
     val desktops: StateFlow<List<HubDesktop>> = groupDesktops.selected
     override val lastHello: Hello? get() = selected.value?.hello?.value
     override val latestCountsViews get() = selected.value?.connectionOrNull?.latestCountsViews.orEmpty()
+
+    /**
+     * The selected group's identity-checked socket hello tagged with the stable group id: the once-per-selected-
+     * connection trigger for the per-extension channel sync (#13402). It follows the selected group's
+     * [OkHttpHubConnection.currentHello], which goes null while a replacement socket opens and gets a new socket
+     * generation on each hello — so a reconnect inside the Online grace and a switch between two already-online
+     * groups both produce a distinct generation even though [state] never emits an Online edge.
+     */
+    override val helloGeneration: StateFlow<ConnectionGeneration?> = mutableSelected
+        .flatMapLatest { group ->
+            val connection = group?.connectionOrNull
+            if (connection == null) {
+                flowOf(null)
+            } else {
+                connection.currentHello.map { socketHello ->
+                    socketHello?.let { ConnectionGeneration(group.id, it) }
+                }
+            }
+        }
+        .stateIn(scope, SharingStarted.Eagerly, null)
     private var started = false
     @Volatile private var startup: Job? = null
     /** Live cadence: the app is in front, or the floating capsule is usable on an unlocked screen. */

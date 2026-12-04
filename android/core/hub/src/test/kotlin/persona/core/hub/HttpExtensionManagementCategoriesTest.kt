@@ -86,6 +86,83 @@ class HttpExtensionManagementCategoriesTest {
         assertNull(api.notificationCategories())
     }
 
+    // Round-1 GPT finding: the lenient JsonCodec + generated defaults turned these 2xx bodies into an authoritative
+    // empty/default list, which reconciliation would use to delete every existing ext.* channel. Strict raw
+    // validation must reject each as null (no-op, no deletion).
+    @Test fun missingCategoriesObjectIsNotAnAuthoritativeEmptyList() = withHub { server, api ->
+        server.enqueue(MockResponse().setBody("""{}"""))
+        assertNull(api.notificationCategories())
+    }
+
+    @Test fun nullCategoriesIsMalformedAndReturnsNull() = withHub { server, api ->
+        server.enqueue(MockResponse().setBody("""{"categories":null}"""))
+        assertNull(api.notificationCategories())
+    }
+
+    @Test fun emptyDefaultRowIsRejected() = withHub { server, api ->
+        server.enqueue(MockResponse().setBody("""{"categories":[{}]}"""))
+        assertNull(api.notificationCategories())
+    }
+
+    @Test fun rowsWithBlankOrUnsafeIdsAreRejected() = withHub { server, api ->
+        val bodies = listOf(
+            """{"categories":[{"extension":"","extension_name":"E","id":"digest","title":"D","priority":"P1","enabled":true,"can_disable":true}]}""",
+            """{"categories":[{"extension":"ex/t","extension_name":"E","id":"digest","title":"D","priority":"P1","enabled":true,"can_disable":true}]}""",
+            """{"categories":[{"extension":"example","extension_name":"E","id":"","title":"D","priority":"P1","enabled":true,"can_disable":true}]}""",
+            """{"categories":[{"extension":"example","extension_name":"E","id":"a/b","title":"D","priority":"P1","enabled":true,"can_disable":true}]}""",
+        )
+        bodies.forEach { body ->
+            server.enqueue(MockResponse().setBody(body))
+            assertNull("body must be rejected: $body", api.notificationCategories())
+        }
+    }
+
+    @Test fun wrongFieldTypesAndMissingRequiredFieldsRejectTheWholeList() = withHub { server, api ->
+        val bodies = listOf(
+            // enabled is a string, not a boolean.
+            """{"categories":[{"extension":"example","extension_name":"E","id":"digest","title":"D","priority":"P1","enabled":"yes","can_disable":true}]}""",
+            // can_disable is null.
+            """{"categories":[{"extension":"example","extension_name":"E","id":"digest","title":"D","priority":"P1","enabled":true,"can_disable":null}]}""",
+            // title missing.
+            """{"categories":[{"extension":"example","extension_name":"E","id":"digest","priority":"P1","enabled":true,"can_disable":true}]}""",
+            // priority is a number.
+            """{"categories":[{"extension":"example","extension_name":"E","id":"digest","title":"D","priority":1,"enabled":true,"can_disable":true}]}""",
+            // A non-object row.
+            """{"categories":["digest"]}""",
+        )
+        bodies.forEach { body ->
+            server.enqueue(MockResponse().setBody(body))
+            assertNull("body must be rejected: $body", api.notificationCategories())
+        }
+    }
+
+    @Test fun oneMalformedRowRejectsTheEntireListSoReconciliationCannotDelete() = withHub { server, api ->
+        // A valid row alongside a default row: accepting the valid one and dropping the bad one would still be a
+        // partial list; the safe contract is null for the whole answer.
+        server.enqueue(MockResponse().setBody("""{"categories":[
+            {"extension":"good-ext","extension_name":"Good","id":"good-cat","title":"Good","priority":"P1","enabled":true,"can_disable":true},
+            {}
+        ]}"""))
+        assertNull(api.notificationCategories())
+    }
+
+    @Test fun unknownPriorityStringStillDecodesAsUnknownForForwardCompatibility() = withHub { server, api ->
+        server.enqueue(MockResponse().setBody("""{"categories":[
+            {"extension":"example-gateway","extension_name":"Example","id":"future","title":"Future","priority":"P9","enabled":true,"can_disable":true}
+        ]}"""))
+        val answer = requireNotNull(api.notificationCategories())
+        assertEquals(ExtensionAlertPriority.Unknown("P9"), answer.categories.single().priority)
+    }
+
+    @Test fun strictParserRejectsTheLenientDefaultProbesDirectly() {
+        val api = HttpExtensionManagement({ _, _, _ -> throw IllegalStateException("no request") })
+        assertNull(api.parseNotificationCategories("""{}"""))
+        assertNull(api.parseNotificationCategories("""{"categories":null}"""))
+        assertNull(api.parseNotificationCategories("""{"categories":[{}]}"""))
+        assertNull(api.parseNotificationCategories("not json"))
+        assertTrue(requireNotNull(api.parseNotificationCategories("""{"categories":[]}""")).categories.isEmpty())
+    }
+
     @Test fun legacyPluginBaseAlsoCallsTheReservedRouteAndTreats404AsNull() = runBlocking {
         MockWebServer().use { server ->
             val http = OkHttpClient.Builder().retryOnConnectionFailure(false).build()

@@ -4,7 +4,11 @@ import android.app.Application
 import android.app.NotificationManager
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -198,28 +202,45 @@ class ExtensionNotificationChannelsAndroidTest {
     }
 
     @Test fun connectSyncIsGatedByTheFeatureAndContainsFailures() = runBlocking {
+        val keys = MutableStateFlow<ExtensionChannelSyncKey?>(null)
         var fetches = 0
-        syncExtensionChannelsOnConnect(app, emptySet()) {
-            fetches++
-            ExtensionAlertCategories(emptyList())
+        val job = launch {
+            collectExtensionChannelSyncs(
+                generations = keys,
+                fetchCategories = { key ->
+                    fetches++
+                    when (key.connectionId) {
+                        "fail-hub" -> throw IOException("list unavailable")
+                        else -> ExtensionAlertCategories(listOf(
+                            category(extension = "keep-ext", id = "keep-cat", title = "Keep", extensionName = "Keep"),
+                        ))
+                    }
+                },
+                applyCategories = { _, categories -> ExtensionNotificationChannels.sync(app, categories) },
+            )
         }
+
+        // A hello without the feature never fetches.
+        keys.value = ExtensionChannelSyncKey("hub", 1, emptySet())
+        delay(150)
         assertEquals(0, fetches)
 
         // A failed list (older hub 404 simulated as an exception) must not throw and must not delete.
         ExtensionNotificationChannels.ensure(app, "keep-ext", "keep-cat")
-        syncExtensionChannelsOnConnect(app, setOf(ExtensionNotificationChannels.FEATURE)) {
-            throw IOException("list unavailable")
-        }
+        keys.value = ExtensionChannelSyncKey("fail-hub", 1, setOf(ExtensionNotificationChannels.FEATURE))
+        withTimeout(5_000) { while (fetches < 1) delay(5) }
+        delay(150)
         assertNotNull(manager.getNotificationChannel("ext.keep-ext.keep-cat"))
 
-        // A successful answer reconciles the lazy channel to the server name.
-        syncExtensionChannelsOnConnect(app, setOf(ExtensionNotificationChannels.FEATURE)) {
-            ExtensionAlertCategories(listOf(
-                category(extension = "keep-ext", id = "keep-cat", title = "Keep", extensionName = "Keep"),
-            ))
+        // A successful generation reconciles the lazy channel to the server name.
+        keys.value = ExtensionChannelSyncKey("ok-hub", 2, setOf(ExtensionNotificationChannels.FEATURE))
+        withTimeout(5_000) {
+            while (manager.getNotificationChannel("ext.keep-ext.keep-cat")?.name?.toString() != "Keep") delay(5)
         }
         val kept = manager.getNotificationChannel("ext.keep-ext.keep-cat")
         assertNotNull(kept)
         assertEquals("Keep", kept!!.name.toString())
+
+        job.cancel()
     }
 }

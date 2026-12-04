@@ -146,23 +146,30 @@ open class HubService : Service() {
                         }
                     }
                 }
-                // #13402: once per selected-connection Online episode whose hello advertises
-                // extension_notify_categories, reconcile the per-extension alert channels from the hub's list.
-                // The coordinator is best-effort: a failed list returns null and deletes nothing; the first
-                // categorized alert also creates its channel lazily through Notifier.
+                // #13402: reconcile the per-extension alert channels once per selected-connection identity-checked
+                // hello generation whose hello advertises extension_notify_categories. Keying on helloGeneration
+                // (currentHello socket generation + selected connection id) instead of an Online edge covers a
+                // replacement socket during the Online reconnect grace (the state flow stays Online) and a switch
+                // between two already-online selected hubs. The collector fences a slow list against a newer
+                // generation and is best-effort: a failed/null list deletes nothing; the first categorized alert
+                // also creates its channel lazily through Notifier.
                 scope.launch {
-                    var online = false
-                    connection.state.collect { state ->
-                        val isOnline = state == ConnectionState.Online
-                        if (isOnline && !online) {
-                            syncExtensionChannelsOnConnect(
-                                context = this@HubService,
-                                features = connection.lastHello?.features?.toSet().orEmpty(),
-                                fetchCategories = { extensionManagement.notificationCategories() },
+                    val keys = connection.helloGeneration.map { generation ->
+                        generation?.let {
+                            ExtensionChannelSyncKey(
+                                connectionId = it.connectionId,
+                                socketGeneration = it.socket.generation,
+                                features = it.socket.hello.features.toSet(),
                             )
                         }
-                        online = isOnline
-                    }
+                    }.stateIn(scope, SharingStarted.Eagerly, null)
+                    collectExtensionChannelSyncs(
+                        generations = keys,
+                        fetchCategories = { extensionManagement.notificationCategories() },
+                        applyCategories = { _, categories ->
+                            ExtensionNotificationChannels.sync(this@HubService, categories)
+                        },
+                    )
                 }
                 // Requests answered elsewhere while a reconnect did not resume (#3401).
                 scope.launch(Dispatchers.Default) {
