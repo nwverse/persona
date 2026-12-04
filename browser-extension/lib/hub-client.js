@@ -80,13 +80,25 @@ export async function checkHubHealth(hubUrl, { fetchFn = fetch, timeoutMs = REQU
   if (data.ok !== true) {
     throw new HubRequestError("Server did not report healthy", { status: 503 });
   }
-  const features = Array.isArray(data.features) ? data.features : [];
+  // The hub's public /health (sourcePublic: direct internet, forwarded proxy or
+  // an untrusted container gateway) deliberately omits `features`; only trusted
+  // sources receive it (server/internal/hub/hello.go healthWithSource). Treat an
+  // absent list as "unknown", not "unsupported": proceed to start, and a genuinely
+  // old hub answers 404. Only an explicit features array lacking the flag means no.
+  const hasFeatureList = Array.isArray(data.features);
+  const features = hasFeatureList ? data.features : [];
+  const browserQrLogin = !hasFeatureList
+    ? "unknown"
+    : features.includes("browser_qr_login") ? "yes" : "no";
   return {
     hubUrl: base,
     hubName: typeof data.hub_name === "string" && data.hub_name.trim() ? data.hub_name.trim() : new URL(base).host,
     hubId: typeof data.hub_id === "string" ? data.hub_id : "",
     features,
-    supportsBrowserQrLogin: features.includes("browser_qr_login"),
+    hasFeatureList,
+    browserQrLogin,
+    // Compatibility boolean: unknown stays optimistic (true); only an explicit "no" is false.
+    supportsBrowserQrLogin: browserQrLogin !== "no",
   };
 }
 

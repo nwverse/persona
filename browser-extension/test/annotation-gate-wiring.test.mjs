@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const content = readFileSync(join(root, "content.js"), "utf8");
 const popup = readFileSync(join(root, "popup.js"), "utf8");
+const annotationMode = readFileSync(join(root, "annotation-mode.js"), "utf8");
 
 test("picker gate is independent of the text-selection floating-button switch", () => {
   // Slice the actual gate function body and forbid ANY reference to the
@@ -47,4 +48,29 @@ test("off-state CTA stays clickable (aria-disabled) and explains instead of a de
   const launchBody = popup.slice(launchStart, launchStart + 700);
   assert.match(launchBody, /!toggleAnnotateBtn\.checked/);
   assert.match(launchBody, /popupPickElementDisabledHint/);
+});
+
+test("annotation composer reuses one clientMsgId across uncertain retries (P3 duplicate guard)", () => {
+  // The old code sent clientMsgId: undefined on every click, so a manual retry
+  // after a timeout/5xx/429 minted a new op id and could double-post.
+  assert.doesNotMatch(annotationMode, /clientMsgId:\s*undefined/);
+  assert.match(annotationMode, /let annotationAttemptId/);
+  assert.match(annotationMode, /preserveAnnotationOpId/);
+  assert.match(annotationMode, /clientMsgId:\s*attemptId/);
+  // Uncertain transport/no-response outcomes must request preservation.
+  assert.match(annotationMode, /resolve\(\{\s*ok:\s*false,\s*preserveOpId:\s*true/);
+});
+
+test("health capability treats a missing features list as unknown (P1 public /health)", async () => {
+  // Behavioral guard via the real ESM hub-client, not just source text.
+  const { checkHubHealth } = await import("../lib/hub-client.js");
+  const noFeatures = await checkHubHealth("https://persona.example.com", {
+    fetchFn: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+  });
+  assert.equal(noFeatures.browserQrLogin, "unknown");
+  assert.equal(noFeatures.supportsBrowserQrLogin, true);
+  const explicitNo = await checkHubHealth("http://lan-hub:18660", {
+    fetchFn: async () => new Response(JSON.stringify({ ok: true, features: ["x"] }), { status: 200 }),
+  });
+  assert.equal(explicitNo.supportsBrowserQrLogin, false);
 });

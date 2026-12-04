@@ -531,9 +531,24 @@
     setTimeout(() => ta.focus(), 30);
 
     box.querySelector(".cancel").addEventListener("click", () => { box.remove(); stopAnnotation(); });
+    // Idempotent retry: keep one attempt id across uncertain failures (timeout,
+    // 5xx/429/network), whose response sets preserveOpId, so a manual retry sends
+    // the same X-Persona-Op-Id and the hub dedupes instead of posting twice.
+    let annotationAttemptId = "";
+    let preserveAnnotationOpId = false;
+    function makeAnnotationAttemptId() {
+      if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
+        return `bext-${globalThis.crypto.randomUUID()}`;
+      }
+      return `bext-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+    }
     box.querySelector(".send").addEventListener("click", async () => {
       const sendBtn = box.querySelector(".send");
       sendBtn.disabled = true;
+      if (!(preserveAnnotationOpId && annotationAttemptId)) {
+        annotationAttemptId = makeAnnotationAttemptId();
+      }
+      const attemptId = annotationAttemptId;
       // If the user sends before the crop resolves, wait briefly for it (it has its own timeout).
       if (!resolvedShot && shotPromise) {
         try { resolvedShot = await Promise.race([shotPromise, new Promise((r) => setTimeout(() => r(null), 2600))]); } catch { resolvedShot = null; }
@@ -544,11 +559,11 @@
       const images = resolvedShot ? [{ mime: resolvedShot.mime, data: base64FromDataUrl(resolvedShot.dataUrl) }] : undefined;
       const res = await new Promise((resolve) => {
         try {
-          chrome.runtime.sendMessage({ type: "persona.sendComment", text, images, clientMsgId: undefined }, (r) => {
-            if (chrome.runtime.lastError) resolve({ ok: false, error: chrome.runtime.lastError.message });
-            else resolve(r || { ok: false, error: "no response" });
+          chrome.runtime.sendMessage({ type: "persona.sendComment", text, images, clientMsgId: attemptId }, (r) => {
+            if (chrome.runtime.lastError) resolve({ ok: false, preserveOpId: true, error: chrome.runtime.lastError.message });
+            else resolve(r || { ok: false, preserveOpId: true, error: "no response" });
           });
-        } catch (e) { resolve({ ok: false, error: String(e?.message || e) }); }
+        } catch (e) { resolve({ ok: false, preserveOpId: true, error: String(e?.message || e) }); }
       });
       if (res?.ok) {
         box.remove();
@@ -556,6 +571,9 @@
         // Reuse content.js toast if its host exists; otherwise transient bar text.
         try { globalThis.dispatchEvent(new CustomEvent("persona:annotation-sent")); } catch { /* noop */ }
       } else {
+        // Only reuse the op id for uncertain outcomes; a definite rejection
+        // (4xx/validation/auth) starts a fresh id on the next attempt.
+        preserveAnnotationOpId = Boolean(res?.preserveOpId);
         sendBtn.disabled = false;
         err.hidden = false;
         err.textContent = res?.error || i18n("annotationSendFailed", "Couldn't send annotation");

@@ -46,6 +46,25 @@ test("checkHubHealth reads hub metadata and browser_qr_login capability", async 
   assert.equal(info.supportsBrowserQrLogin, true);
 });
 
+test("checkHubHealth treats omitted features (public /health) as unknown and stays optimistic", async () => {
+  // Regression for the ma-review P1: over the public internet / a proxy / a
+  // container gateway the hub's healthWithSource omits `features`, which must
+  // not be read as "unsupported" and hard-block pairing.
+  const fetchFn = async () => jsonResponse({ ok: true, hub_name: "Public Hub", hub_id: "h1" });
+  const info = await checkHubHealth("https://persona.example.com", { fetchFn });
+  assert.equal(info.hasFeatureList, false);
+  assert.equal(info.browserQrLogin, "unknown");
+  assert.equal(info.supportsBrowserQrLogin, true);
+});
+
+test("checkHubHealth only reports unsupported when an explicit features list lacks the flag", async () => {
+  const fetchFn = async () => jsonResponse({ ok: true, features: ["some_other_feature"] });
+  const info = await checkHubHealth("https://lan-hub:18660", { fetchFn });
+  assert.equal(info.hasFeatureList, true);
+  assert.equal(info.browserQrLogin, "no");
+  assert.equal(info.supportsBrowserQrLogin, false);
+});
+
 test("Browser QR sign-in start, poll, confirm lifecycle with replaces", async () => {
   const seen = [];
   const fetchFn = async (url, init) => {
