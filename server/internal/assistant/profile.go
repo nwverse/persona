@@ -198,8 +198,7 @@ type Settings struct {
 	// attentionDigest is the effective digest override from the Manager database. Its legacy JSON field remains
 	// readable until the owner saves a workspace digest.
 	attentionDigest *int
-	// IntegrationsV2 enables unified Integrations & Extensions (#14802). An unset preference defaults to on.
-	// An explicit false opts out.
+	// IntegrationsV2 retains the saved Labs preference for a downgrade (#14802).
 	IntegrationsV2 *bool `json:"integrations_v2,omitempty"`
 	// AgentsHighlights enables the experimental Agents Highlights tab (#18803). nil is off (the default).
 	AgentsHighlights *bool `json:"agents_highlights,omitempty"`
@@ -553,7 +552,6 @@ func (v Settings) tasksKernelOn() bool {
 func (v Settings) restartAutoResumeOn() bool {
 	return v.RestartAutoResume != nil && *v.RestartAutoResume
 }
-func (v Settings) integrationsV2On() bool { return v.IntegrationsV2 == nil || *v.IntegrationsV2 }
 func (v Settings) agentsHighlightsOn() bool {
 	return v.AgentsHighlights != nil && *v.AgentsHighlights
 }
@@ -645,16 +643,6 @@ func (v Settings) todosV2DigestWindowMinutes() int {
 		return *v.TodosV2DigestWindowMinutes
 	}
 	return todosV2DefaultDigestWindowMinutes
-}
-
-// integrationsV2On applies the default only to a successfully read profile or its last good copy.
-// Receive and routing callers can retry a cold read failure without admitting the message.
-func (s *Service) integrationsV2On(ctx context.Context) (bool, error) {
-	v, ok := s.settingsLastGood(ctx)
-	if !ok {
-		return false, errAssistantSettingsUnread
-	}
-	return v.integrationsV2On(), nil
 }
 
 // prEventsRouteToAgentOn reports whether assistant.pr_events_route_to_agent is enabled (off by default).
@@ -897,6 +885,14 @@ func (s *Service) settingsLastGood(ctx context.Context) (Settings, bool) {
 	}
 	s.prefs.mu.Unlock()
 	return v, cached != nil
+}
+
+// ensureSettingsReadable lets channel entry points retry a cold read failure. An empty store is a valid profile.
+func (s *Service) ensureSettingsReadable(ctx context.Context) error {
+	if _, ok := s.settingsLastGood(ctx); !ok {
+		return errAssistantSettingsUnread
+	}
+	return nil
 }
 
 // recordingTextDaysNow is recordingTextDays for the knowledge base's engine, which has no context of its own. A
@@ -1307,7 +1303,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		TodosV2FoldChildren:          v.todosV2FoldChildrenOn(),
 		TodosV2QuietHours:            v.todosV2QuietHours(),
 		TodosV2DigestWindowMinutes:   v.todosV2DigestWindowMinutes(),
-		IntegrationsV2:               v.integrationsV2On(),
+		IntegrationsV2:               integrationsV2CompatibilityValue,
 		AgentsHighlights:             v.agentsHighlightsOn(),
 		TimelineHighlights:           v.timelineHighlightsOn(),
 		MemoryExtensionStandingBytes: v.memoryExtensionStandingBytes(),

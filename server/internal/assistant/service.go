@@ -320,6 +320,13 @@ type Service struct {
 
 	// running is Run's context: it ends when the service stops (runCtx).
 	running atomic.Pointer[context.Context]
+	// stopping is set once shutdown drain begins so no new scheduled runs or relay drains start.
+	stopping atomic.Bool
+	// shutdownDrain overrides defaultShutdownDrainTimeout in tests (0 uses the default).
+	shutdownDrain time.Duration
+	// onWriterLeaseLost is invoked at most once when a state write observes db.ErrWriterLeaseLost.
+	onWriterLeaseLost   atomic.Pointer[func()]
+	writerLeaseLostOnce sync.Once
 
 	// interrupts: the interrupted receipts re-sent when their tasks change (interruptions.go).
 	interrupts interruptBook
@@ -668,6 +675,7 @@ func New(o Options) *Service {
 	// saved's legacy untyped ports, until #15222 types them; a new module takes typed ports through its NewModule.
 	reg.Register(saved.NewModule(func() any { return s.store() }, s.event))
 	reg.Register(externalSourceRoutes{service: s})
+	reg.Register(externalWatchRoutes{service: s})
 	reg.Register(integrationRoutes{s: s})
 	s.resourceRoutes()
 	s.repositoryRoutes()

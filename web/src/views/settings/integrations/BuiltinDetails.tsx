@@ -21,6 +21,7 @@ import {
   type ConnectorTone, type GitHubAuth, type HubConnector,
 } from "../../../lib/connectors";
 import { ago } from "../../../lib/format";
+import { integrationHref } from "../../../lib/settings-href";
 import { accountTitle } from "../../../lib/lark-accounts";
 import { ownedAssistant } from "../../../lib/scoped-assistant-api";
 import { countsOf, useSubscriptionSummary } from "../../../lib/subscriptions";
@@ -1076,7 +1077,7 @@ export function LarkCLIIntegratedBanner({
         onClick={() =>
           onOpenBuiltin
             ? onOpenBuiltin("feishu-bot", manager)
-            : openSettingsTarget("settings/connectors/feishu-bot", manager, onSettings)
+            : openSettingsTarget(integrationHref({ kind: "builtin", id: "feishu-bot" }, manager), manager, onSettings)
         }
       >
         {t("settings-integrations.larkcli_open_feishu_bot")}

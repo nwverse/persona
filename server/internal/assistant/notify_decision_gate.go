@@ -345,30 +345,27 @@ func (s *Service) classifyNotifyAlert(ctx context.Context, machine, session, raw
 	}
 }
 
-// evaluatePhoneNotifyGate applies the same push_cap, default decision-rights gate (push grading off), and
-// push-grading / attention-mode rules (push grading on) to phone_notify before calling AppPhone.
+// evaluatePhoneNotifyGate applies the same push_cap, decision-rights gate, and
+// push-grading / attention-mode rules to phone_notify before calling AppPhone.
 func (s *Service) evaluatePhoneNotifyGate(ctx context.Context, machine, session, space, rawLevel, ownerQuote string, now time.Time) (allow bool, heldReason string, decision notifyGateDecision) {
+	decision = s.classifyNotifyAlert(ctx, machine, session, rawLevel, ownerQuote, "phone_notify", now)
 	if !s.quietModeOn(ctx) {
-		decision = s.classifyNotifyAlert(ctx, machine, session, rawLevel, ownerQuote, "phone_notify", now)
 		if decision.GateClass == assistantwire.PushGateSilent {
 			return false, decision.HeldReason, decision
 		}
 		return true, "", decision
 	}
-	// Push grading or owner attention mode is on: mirror notify_user grading/attention behavior.
-	capped := s.cappedNotifyLevel(ctx, session, rawLevel)
-	effective := capped
+	// Push grading or owner attention mode is on: mirror notify_user grading/attention behavior
+	// without ever being looser than the off-state decision-rights gate.
+	effective := decision.CappedLevel
 	if effective == "" {
-		if s.isMain(ctx, session) {
+		if decision.GateClass == assistantwire.PushGateSubscribed {
 			effective = assistantwire.LevelP0
 		} else {
 			effective = assistantwire.LevelP1
 		}
 	}
-	decision = notifyGateDecision{
-		CardSource:  "phone_notify",
-		CappedLevel: effective,
-	}
+	decision.CappedLevel = effective
 	if attn := s.attentionNow(ctx); attn.Active() {
 		v := assistantwire.DecideAttention(attn, assistantwire.AttentionPush{
 			Level:     effective,
@@ -387,8 +384,15 @@ func (s *Service) evaluatePhoneNotifyGate(ctx context.Context, machine, session,
 		case assistantwire.LevelP2:
 			return false, "ln_p2_silent", decision
 		default:
+			if decision.HeldReason == assistantwire.PushHeldDecisionGateQuoteUnverified ||
+				decision.HeldReason == assistantwire.PushHeldDecisionGateQuoteUsed {
+				return false, decision.HeldReason, decision
+			}
 			return false, "ln_p1_held", decision
 		}
+	}
+	if decision.GateClass == assistantwire.PushGateSilent {
+		return false, decision.HeldReason, decision
 	}
 	return true, "", decision
 }

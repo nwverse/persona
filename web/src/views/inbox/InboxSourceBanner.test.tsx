@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../../i18n";
 import { navigate } from "../../lib/router";
-import { readIntegrationsAddress } from "../settings/integrations-route";
+import { readIntegrationsAddress } from "../settings/integrations/compat/legacy-routes";
 import { redirectLegacySettings } from "../settings/nav";
 import { InboxSourceBanner } from "./InboxSourceBanner";
 

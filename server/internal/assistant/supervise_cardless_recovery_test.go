@@ -24,42 +24,71 @@ type cardlessClaimStore struct {
 	afterOutbox       func()
 }
 
-func (s *cardlessClaimStore) PutSetting(ctx context.Context, key string, value any) error {
+func (s *cardlessClaimStore) checkOutboxWrite(key string, value any) (bool, error) {
+	if key != relayKey {
+		return false, nil
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return false, err
+	}
+	var state relayState
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	fail := s.failOutbox
+	s.mu.Unlock()
 	cardless := false
-	if key == relayKey {
-		raw, err := json.Marshal(value)
-		if err != nil {
-			return err
-		}
-		var state relayState
-		if err := json.Unmarshal(raw, &state); err != nil {
-			return err
-		}
-		s.mu.Lock()
-		fail := s.failOutbox
-		s.mu.Unlock()
-		for _, g := range state.SupervisePending {
-			if g.Kind == sigCardlessWait {
-				cardless = true
-				if fail {
-					return errors.New("injected cardless outbox failure")
-				}
+	for _, g := range state.SupervisePending {
+		if g.Kind == sigCardlessWait {
+			cardless = true
+			if fail {
+				return false, errors.New("injected cardless outbox failure")
 			}
 		}
+	}
+	return cardless, nil
+}
+
+func (s *cardlessClaimStore) fireAfterOutbox(cardless bool) {
+	if !cardless {
+		return
+	}
+	s.mu.Lock()
+	after := s.afterOutbox
+	s.afterOutbox = nil
+	s.mu.Unlock()
+	if after != nil {
+		after()
+	}
+}
+
+func (s *cardlessClaimStore) PutSetting(ctx context.Context, key string, value any) error {
+	cardless, err := s.checkOutboxWrite(key, value)
+	if err != nil {
+		return err
 	}
 	if err := s.DB.PutSetting(ctx, key, value); err != nil {
 		return err
 	}
-	if cardless {
-		s.mu.Lock()
-		after := s.afterOutbox
-		s.afterOutbox = nil
-		s.mu.Unlock()
-		if after != nil {
-			after()
-		}
-	}
+	s.fireAfterOutbox(cardless)
 	return nil
+}
+
+func (s *cardlessClaimStore) CompareSettingRevision(ctx context.Context, key string, expectedRev int64, value any) (int64, bool, error) {
+	cardless, err := s.checkOutboxWrite(key, value)
+	if err != nil {
+		return 0, false, err
+	}
+	rev, saved, err := s.DB.CompareSettingRevision(ctx, key, expectedRev, value)
+	if err != nil {
+		return rev, saved, err
+	}
+	if saved {
+		s.fireAfterOutbox(cardless)
+	}
+	return rev, saved, nil
 }
 
 func restartCardlessClaim(t *testing.T, store Store) (*Service, *fakeHub) {
