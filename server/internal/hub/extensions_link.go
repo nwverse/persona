@@ -597,7 +597,8 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 		return
 	}
 	keep := r.Method == http.MethodGet && slices.Contains(extwire.KeptRoutes, r.URL.Path)
-	key := keptAnswerKey(r, id)
+	platform := relayedUIPlatform(r)
+	key := keptAnswerKey(r, id, platform)
 	if h.busConnOf(id) == nil && (id != devicesOwner || !h.awaitManager(r.Context(), linkManagerWait)) {
 		if keep && h.writeKept(w, key) {
 			return
@@ -619,6 +620,7 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 		}
 	}
 	set(extwire.HeaderHub, h.hubID())
+	set(extwire.HeaderUIPlatform, platform)
 	if rc := requestClientOf(r.Context()); rc.Platform != "" {
 		v := rc.Platform
 		if rc.Version != "" {
@@ -734,18 +736,26 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 	}
 }
 
-func keptAnswerKey(r *http.Request, manager string) string {
+func keptAnswerKey(r *http.Request, manager, platform string) string {
 	key := r.URL.Path + "?" + r.URL.RawQuery
 	if manager != devicesOwner {
 		key = manager + " " + key
 	}
-	switch r.URL.Path {
-	case "/api/v1/extensions/-/ui", "/api/v1/extensions/-/widgets":
-		// The manager projects these lists for the client. Keep the legacy
-		// unfiltered answer separately from any negotiated platform.
-		key = requestClientOf(r.Context()).uiPlatform(r.URL.Query().Get("platform")) + " " + key
+	if platform != "" {
+		key = platform + " " + key
 	}
 	return key
+}
+
+// The kept key and the relay must name the same renderer. Older hubs forward
+// the diagnostic client header but cannot keep different answers by platform.
+func relayedUIPlatform(r *http.Request) string {
+	switch r.URL.Path {
+	case "/api/v1/extensions/-/ui", "/api/v1/extensions/-/widgets", "/api/v1/plugins/-/ui", "/api/v1/plugins/-/widgets":
+		return requestClientOf(r.Context()).uiPlatform(r.URL.Query().Get("platform"))
+	default:
+		return ""
+	}
 }
 
 // fromThisMachine says whether r carries the master token over loopback: installing runs code on this machine, so

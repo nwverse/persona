@@ -3293,8 +3293,8 @@ must be non-empty, contain distinct platforms, and stay within the manifest's su
 The original navigation entry and link keep their ID. The extension receives the selected contribution's ID for renders
 and actions, with the link or page state as supplied.
 
-`GET /api/v1/extensions/-/ui` uses `?platform=` or the client platform from `X-Persona-Client`. HTTP page requests
-also accept `context.platform` between those two hints. Stream opens use their existing `context.platform`.
+`GET /api/v1/extensions/-/ui` uses `?platform=` or the platform from `X-Persona-Client` on hubs that key their
+kept lists by platform. HTTP page requests accept `context.platform` between those hints. Stream opens use `context.platform`.
 The desktop Web shell (`desktop`) negotiates as `web`. The manager excludes unavailable entries during discovery and answers a
 direct HTTP request with `404` and code `unsupported_client` when no supported fallback exists. When no recognized platform
 is sent, the manager uses the original contribution. Component fitting still uses `ui_version` and `unsupported`.

@@ -2,10 +2,43 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/extwire"
 )
+
+func TestExtensionUIPlatformIsRelayedToTheManager(t *testing.T) {
+	h, _, _, srv := relayTestHub(t)
+	for _, tc := range []struct{ path, client, want string }{
+		{"/api/v1/extensions/-/ui", "desktop/1", "web"},
+		{"/api/v1/extensions/-/ui?platform=ios", "android/1", "ios"},
+		{"/api/v1/plugins/-/ui", "macos-app/1", "mac"},
+		{"/api/v1/extensions/-/ui", "", ""},
+	} {
+		r, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+tc.path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Authorization", "Bearer "+h.cfg.Token)
+		r.Header.Set(extwire.HeaderClient, tc.client)
+		r.Header.Set(extwire.HeaderUIPlatform, "untrusted")
+		res, err := srv.Client().Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var headers map[string]string
+		decodeErr := json.NewDecoder(res.Body).Decode(&headers)
+		res.Body.Close()
+		got := headers[http.CanonicalHeaderKey(extwire.HeaderUIPlatform)]
+		if res.StatusCode != http.StatusOK || decodeErr != nil || got != tc.want {
+			t.Errorf("%s from %q -> %d, platform %q, want %q (%v)", tc.path, tc.client, res.StatusCode, got, tc.want, decodeErr)
+		}
+	}
+}
 
 func TestExtensionUIKeptAnswersByPlatform(t *testing.T) {
 	h := newTestHub(t)
@@ -23,10 +56,12 @@ func TestExtensionUIKeptAnswersByPlatform(t *testing.T) {
 		"macos-app/1": "Mac",
 		"web/1":       "Web",
 	} {
-		h.ext.kept[keptAnswerKey(request(path, client), manager)] = keptAnswer{body: []byte(body)}
+		r := request(path, client)
+		h.ext.kept[keptAnswerKey(r, manager, relayedUIPlatform(r))] = keptAnswer{body: []byte(body)}
 	}
 	override := path + "&platform=ios"
-	h.ext.kept[keptAnswerKey(request(override, "web/1"), manager)] = keptAnswer{body: []byte("explicit iOS")}
+	r := request(override, "web/1")
+	h.ext.kept[keptAnswerKey(r, manager, relayedUIPlatform(r))] = keptAnswer{body: []byte("explicit iOS")}
 	for _, tc := range []struct {
 		path, client, want string
 		status             int
@@ -43,7 +78,7 @@ func TestExtensionUIKeptAnswersByPlatform(t *testing.T) {
 	} {
 		w := httptest.NewRecorder()
 		h.relayTo(w, request(tc.path, tc.client), false, manager)
-		if w.Code != tc.status || w.Code == http.StatusOK && w.Body.String() != tc.want {
+		if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.want) {
 			t.Errorf("%s from %q -> %d %q, want %d %q", tc.path, tc.client, w.Code, w.Body, tc.status, tc.want)
 		}
 	}

@@ -244,6 +244,12 @@ func requestUIPlatform(r *http.Request, uiContext string) string {
 		extwire.UIPlatform(r.Header.Get(extwire.HeaderClient)))
 }
 
+func discoveryUIPlatform(r *http.Request) string {
+	// A query is part of every hub's cache key. Otherwise the hub must say
+	// that it can keep platform-specific answers before we send one.
+	return cmp.Or(extwire.UIPlatform(r.URL.Query().Get("platform")), r.Header.Get(extwire.HeaderUIPlatform))
+}
+
 func (in uiRequest) uiPlatform() string {
 	return cmp.Or(in.platform, extwire.UIPlatform(in.Context.Platform))
 }
@@ -637,7 +643,7 @@ func (h *Manager) extensionUIRoutes(api *http.ServeMux) {
 				base = gw.base
 			}
 		}
-		places := h.extensions.localizeUI(h.requestLang(r), h.extensions.uiPlaces(placement, base, requestUIPlatform(r, "")))
+		places := h.extensions.localizeUI(h.requestLang(r), h.extensions.uiPlaces(placement, base, discoveryUIPlatform(r)))
 		pagesOverview := r.URL.Query().Get("pages_overview") == "1"
 		places = append(places, h.pagesPlaces(r, placement, pagesOverview)...) // the assistant's pages, after the extensions' own (pages_hook.go)
 		writeJSON(w, map[string]any{"ui": uiPlacesOut(r, places)})

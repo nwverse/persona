@@ -428,7 +428,7 @@ func (h *Manager) widgetsWake(id string, ids map[string]bool, force bool) {
 
 func (h *Manager) extensionSystemRoutes(api *http.ServeMux) {
 	api.HandleFunc("GET /api/v1/extensions/-/widgets", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, wire.WidgetPlaces{Widgets: h.extensions.widgetPlaces(requestUIPlatform(r, ""))})
+		writeJSON(w, wire.WidgetPlaces{Widgets: h.extensions.widgetPlaces(discoveryUIPlatform(r))})
 	})
 	api.HandleFunc("POST /api/v1/extensions/{id}/-/widget/{ui}", func(w http.ResponseWriter, r *http.Request) {
 		var in uiRequest

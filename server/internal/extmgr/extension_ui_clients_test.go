@@ -16,6 +16,7 @@ func relayedExtensionUIRequest(t *testing.T, h *Manager, method, path, client, b
 	t.Helper()
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
 	r.Header.Set(extwire.HeaderClient, client)
+	r.Header.Set(extwire.HeaderUIPlatform, extwire.UIPlatform(client))
 	r.Header.Set(extwire.HeaderRole, roleFull)
 	r.Header.Set("Accept-Language", "en")
 	w := httptest.NewRecorder()
@@ -73,6 +74,15 @@ func TestExtensionUIPlatformNegotiation(t *testing.T) {
 				t.Fatalf("IDs = %v, want %v", ids, tc.ids)
 			}
 		})
+	}
+
+	olderHub := httptest.NewRequest(http.MethodGet, discovery, nil)
+	olderHub.Header.Set(extwire.HeaderClient, "ios-app/1")
+	olderHub.Header.Set("Accept-Language", "en")
+	old, legacy := httptest.NewRecorder(), request(t, http.MethodGet, discovery, "", "")
+	h.ServeHTTP(old, olderHub)
+	if old.Code != http.StatusOK || !bytes.Equal(old.Body.Bytes(), legacy.Body.Bytes()) {
+		t.Fatalf("an older hub could cache a filtered list for other clients: %d %s", old.Code, old.Body)
 	}
 
 	const path = "/api/v1/extensions/example-ui/-/ui/"
