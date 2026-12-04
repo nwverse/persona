@@ -113,6 +113,7 @@ go server/internal/assistant/kernel core
 go server/internal/assistant/kernel/seam core
 go server/internal/assistant/knowledge core
 go server/internal/assistant/launch core
+go server/internal/assistant/launcherlist core
 go server/internal/assistant/launch/launchadapt core
 go server/internal/assistant/launch/launchtest core
 go server/internal/assistant/platform core
@@ -303,6 +304,8 @@ go server/internal/scriptcli core
 go server/internal/secretkey core
 go server/internal/selfprofile core
 go server/internal/sessionhistory core
+go server/internal/sessionhost core
+go server/internal/sessionhost/handover core
 go server/internal/sessionlist core
 go server/internal/sessionorigin core
 go server/internal/sessionsearch core
