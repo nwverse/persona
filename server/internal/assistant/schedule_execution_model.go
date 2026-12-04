@@ -24,7 +24,8 @@ func (s *Service) taskModelBaseline(ctx context.Context, machine string) (ModelB
 	local := ModelBinding{Provider: b.Provider}
 	r := s.mainChatFitState(ctx, machine, name, false)
 	wait, fallbacks := s.launcherRecovery(ctx, machine, name)
-	recovered := r.fit == mainChatGone && r.transient && wait > 0
+	// A task view can use today's fallback as soon as discovery answers (#22219).
+	recovered := r.fit == mainChatGone && r.transient && wait > 0 && taskViewMemoFrom(ctx) == nil
 	if recovered {
 		r = s.waitMainChatLauncher(ctx, machine, name, wait)
 	}
@@ -52,23 +53,40 @@ func (s *Service) taskModelBaseline(ctx context.Context, machine string) (ModelB
 	return local, nil
 }
 
+type taskLauncherIdentity struct{ Agent, Source, BaseURL, Model string }
+
 // Compare the binding even when the selected computer cannot report a launcher identity.
 func (s *Service) taskExecutionFingerprints(ctx context.Context, machine string, b ModelBinding) (binding, observed string) {
-	type launcherIdentity struct{ Agent, Source, BaseURL, Model string }
 	prefix := s.modelBindingFingerprint(ctx, b) + "\x00" + machine + "\x00"
-	fingerprint := func(identity launcherIdentity) string {
+	fingerprint := func(identity taskLauncherIdentity) string {
 		raw, _ := json.Marshal(identity)
 		sum := sha256.Sum256(append([]byte(prefix), raw...))
 		return hex.EncodeToString(sum[:])
 	}
-	binding = fingerprint(launcherIdentity{}) // also the digest older tasks stored when the catalog was unknown
+	binding = fingerprint(taskLauncherIdentity{}) // also the digest older tasks stored when the catalog was unknown
 	name := strings.TrimPrefix(b.Provider, "launcher.")
+	if identity := s.taskObservedLauncher(ctx, machine, name); identity != nil {
+		return binding, fingerprint(*identity)
+	}
+	return binding, ""
+}
+
+func (s *Service) taskObservedLauncher(ctx context.Context, machine, name string) *taskLauncherIdentity {
+	if memo := taskViewMemoFrom(ctx); memo != nil {
+		return memo.identities.read(taskViewLauncherKey{machine, name}, func() *taskLauncherIdentity {
+			return s.readTaskObservedLauncher(ctx, machine, name)
+		})
+	}
+	return s.readTaskObservedLauncher(ctx, machine, name)
+}
+
+func (s *Service) readTaskObservedLauncher(ctx context.Context, machine, name string) *taskLauncherIdentity {
 	if list, known := s.launchersHere(withUnhidden(ctx, name), machine); known {
 		for _, l := range list {
 			if l.Name == name {
-				return binding, fingerprint(launcherIdentity{Agent: l.Agent, Source: proto.CanonicalLauncherSource(l.Source), BaseURL: l.BaseURL, Model: l.Model})
+				return &taskLauncherIdentity{Agent: l.Agent, Source: proto.CanonicalLauncherSource(l.Source), BaseURL: l.BaseURL, Model: l.Model}
 			}
 		}
 	}
-	return binding, ""
+	return nil
 }

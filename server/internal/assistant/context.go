@@ -121,9 +121,6 @@ func (s *Service) directionClearSnapshot(ctx context.Context, machine, session s
 // background supervisor's announcement (backgroundStarted, "" for none) to confirm, the compaction instructions and,
 // unless this is a clean round, the compaction recovery.
 func (s *Service) contextResult(ctx context.Context, p ContextParams, text, backgroundStarted string, cleanRound bool) ContextResult {
-	if reminder := s.conversationReplyReminder(p.MachineID, p.SessionID, string(s.lang(ctx))); reminder != "" {
-		text = appendSnapshotSection(text, reminder)
-	}
 	errs, receipts := s.viewErrors(ctx, p)
 	if backgroundStarted != "" {
 		receipts = append(receipts, assistantwire.ViewErrorReceipt{ItemID: backgroundAnnounceReceipt, Digest: backgroundStarted})
@@ -867,7 +864,11 @@ func (s *Service) snapshotPlans(ctx context.Context, loc *time.Location, now tim
 			if len(sp.Titles) == 3 {
 				break
 			}
-			sp.Titles = append(sp.Titles, clip(oneLine(t.Title), 30))
+			title := clip(oneLine(t.Title), 30)
+			if t.AgyMode != nil && *t.AgyMode != "" {
+				title += " [agy:" + *t.AgyMode + "]"
+			}
+			sp.Titles = append(sp.Titles, title)
 		}
 		out = append(out, sp)
 	}

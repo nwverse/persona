@@ -34,7 +34,7 @@ import { Button, cx, Spinner } from "../atoms";
 import { Icon } from "../icons";
 import { NARROW_QUERY, returnFocus, SHEET_QUERY, useMedia } from "../overlay";
 import { AxisColumn, LevelColumn, SAVED_SIDE, SpeedSwitch } from "./Columns";
-import { axisChoices, entryOf, pairSource, routeAxes, routeWords, sourceFor } from "../../lib/route-axes";
+import { axisChoices, entryOf, pairSource, routeAxes, routeWords, runtimeName, sourceFor } from "../../lib/route-axes";
 import { effortTitle } from "../../lib/session-actions";
 import { Flyout, type FlyoutMode } from "./Flyout";
 import { LauncherRow } from "./LauncherRow";
@@ -92,6 +92,8 @@ export interface ModelPanelProps {
   initialView?: "models" | "routes";
   /** Server-recommended execution combinations used to prefer the best runnable route in model-first view. */
   recommended?: readonly ModelFirstRecommendation[];
+  /** Display name supplied by the execution catalog for an explicit channel. */
+  routeChannelLabel?: (channel: string) => string;
   /** Compact banner rendered above the search bar (e.g. last-known-good recovery bar). */
   banner?: ReactNode;
   /** Inline combination verdict rendered above the model list. */
@@ -125,7 +127,7 @@ interface Geometry {
 
 const rowsOf = (list: HTMLElement | null) => (list ? [...list.querySelectorAll<HTMLElement>("[data-panel-row], [data-panel-launcher]")] : []);
 
-export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, onApplyCurrent, onReload, onCheckQuota, onForget, quotas, currentExtra, currentExtraReset, header, follow, presets, onPreset, engines, onHelp, onConfigure, held, initialView, recommended, banner, routeNote, onInspect }: ModelPanelProps): ReactNode {
+export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, onApplyCurrent, onReload, onCheckQuota, onForget, quotas, currentExtra, currentExtraReset, header, follow, presets, onPreset, engines, onHelp, onConfigure, held, initialView, recommended, routeChannelLabel, banner, routeNote, onInspect }: ModelPanelProps): ReactNode {
   const store = usePanelStore(scope);
   const listId = useId();
   const dualView = initialView !== undefined;
@@ -269,9 +271,19 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
   // the default view (model + effort) says which engine · channel · model · effort it picked for you (a Default row: the
   // model it runs)
   const autoRow = modelFirst ? (levelRow ?? rows.find((r) => r.current) ?? modelFirst.quick[0] ?? modelFirst.rows[0]) : undefined;
-  const autoRoute = autoRow
-    ? [routeWords(axes, autoRow.provider.id), autoRow.model.runs || autoRow.model.name, shownEffort(autoRow.setup, autoRow.model) ? effortTitle(shownEffort(autoRow.setup, autoRow.model)) : ""].filter(Boolean).join(" · ")
-    : "";
+  let autoRoute = "";
+  if (autoRow) {
+    const { runtime, channel } = autoRow.setup;
+    const explicit = Boolean(runtime || channel);
+    const channelLabel = channel?.startsWith("native:") ? t("ui-modelpanel.axis_native")
+      : channel ? routeChannelLabel?.(channel) || channelName(channel) || channel
+        : channelName(autoRow.provider.id);
+    const route = explicit
+      ? [runtimeName(runtime ?? entryOf(axes, autoRow.provider.id)?.runtime ?? ""), channelLabel].filter(Boolean).join(" · ")
+      : routeWords(axes, autoRow.provider.id);
+    const effort = explicit ? autoRow.setup.effort : shownEffort(autoRow.setup, autoRow.model);
+    autoRoute = [route, autoRow.model.runs || autoRow.model.name, effort && effortTitle(effort)].filter(Boolean).join(" · ");
+  }
 
   const onInspectRef = useRef(onInspect);
   onInspectRef.current = onInspect;

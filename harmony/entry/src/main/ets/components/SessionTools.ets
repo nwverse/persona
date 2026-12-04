@@ -30,7 +30,9 @@ import { readerLink } from '../platform/ReaderLink';
 import { relativeActivityDate } from '../core/PhoneDate';
 import { gitMarkBadgeLabel, summarizeUnifiedDiff } from '../core/WorkPresentation';
 import { FileInfoSheet } from './FileInfoSheet';
+import { FileEditSheet } from './FileEditSheet';
 import { RichFileContentView } from './RichFileContentView';
+import { defaultZipFileName, fileOperationProgressRatio } from '../core/RemoteFileEdit';
 
 const TRANSFER_LIMIT: number = 32 * 1024 * 1024;
 
@@ -91,6 +93,11 @@ export struct SessionTools {
   @Local renameDraft: string = '';
   @Local moveTarget: string = '';
   @Local moveConflictChoice: number = 0;
+  @Local newFolderDraft: string = '';
+  @Local textEditSheetOpen: boolean = false;
+  @Local textEditMode: 'edit' | 'create' | 'cas' = 'edit';
+  @Local fileSelectMode: boolean = false;
+  @Local selectedFilePaths: string[] = [];
   @Local fileEditBusy: boolean = false;
   @Local pickerBusy: boolean = false;
   @Local previewBusy: boolean = false;
@@ -137,6 +144,7 @@ export struct SessionTools {
     this.editingPath=false; this.fileQuery=''; this.showHidden=false; this.showCommitPatch=false; this.collapseChanges=false; this.gitFilter='all';
     this.gitPrDraftOwner=''; this.gitPrTitle=''; this.gitPrBody=''; this.gitPrBase=''; this.gitPrDraft=false;
     this.fileActionEntry = undefined; this.fileEditMode = '';
+    this.textEditSheetOpen = false; this.fileSelectMode = false; this.selectedFilePaths = []; this.newFolderDraft = '';
     this.transferOpen = false;
     this.fileEditBusy = false; this.pickerBusy = false; this.previewBusy = false; this.transferError = '';
     this.previewPathDraft = '/'; this.previewInput = ''; this.terminalInput = '';
@@ -438,55 +446,143 @@ export struct SessionTools {
     });
   }
 
-  private openFileActions(mode: string, entry: WorkspaceEntry): void {
+  private openFileActions(mode: string, entry?: WorkspaceEntry): void {
     this.fileActionEntry = entry; this.fileEditMode = mode;
-    if (mode === 'rename') this.renameDraft = entry.name;
-    else if (mode === 'move') this.moveTarget = this.workspace.currentPath || this.workspace.cwd;
+    if (mode === 'rename' && entry) this.renameDraft = entry.name;
+    else if (mode === 'move' || mode === 'copy') this.moveTarget = this.workspace.currentPath || this.workspace.cwd;
+    else if (mode === 'mkdir') this.newFolderDraft = '';
     this.fileEditSheetOpen = true;
+  }
+
+  private toggleSelectedFilePath(path: string): void {
+    if (!path) return;
+    if (this.selectedFilePaths.includes(path)) {
+      this.selectedFilePaths = this.selectedFilePaths.filter((p: string) => p !== path);
+    } else {
+      this.selectedFilePaths = this.selectedFilePaths.concat([path]);
+    }
+  }
+
+  private async compressPathsToCurrentFolder(paths: string[]): Promise<void> {
+    if (!paths.length || !this.workspace.canZipFiles()) return;
+    const name = defaultZipFileName(paths);
+    const dir = this.workspace.currentPath || this.workspace.cwd;
+    const res = await this.workspace.zipFiles(paths, dir, name);
+    if (res) {
+      this.fileSelectMode = false;
+      this.selectedFilePaths = [];
+      Haptics.success();
+      toastCenter.success(tr('file_zip_compressed_toast').replace('{name}', res.name || name));
+    } else if (this.workspace.fileWriteError) {
+      toastCenter.error(trError(this.workspace.fileWriteError));
+    }
+  }
+
+  private async saveDownloadZip(paths: string[]): Promise<void> {
+    if (!paths.length || this.pickerBusy || !this.workspace.canZipFiles()) return;
+    this.transferError = '';
+    this.pickerBusy = true;
+    try {
+      const archiveName = defaultZipFileName(paths);
+      const file = await this.workspace.downloadZipArchive(paths, archiveName);
+      const options = new picker.DocumentSaveOptions();
+      options.newFileNames = [file.name];
+      const viewPicker = new picker.DocumentViewPicker(this.uiContext());
+      const uris = await viewPicker.save(options);
+      if (uris.length === 0) return;
+      const output = fileIo.openSync(uris[0], fileIo.OpenMode.READ_WRITE);
+      try {
+        const written = fileIo.writeSync(output.fd, file.data);
+        if (written !== file.data.byteLength) throw new Error('file_write_failed');
+      } finally { fileIo.closeSync(output.fd); }
+      this.fileSelectMode = false;
+      this.selectedFilePaths = [];
+      Haptics.success();
+    } catch (error) {
+      this.transferError = this.errorText(error as Error);
+    } finally {
+      this.pickerBusy = false;
+    }
   }
 
   private confirmFileEdit(): void {
     const entry = this.fileActionEntry;
-    if (!entry || !this.workspace.canEditFiles() || this.fileEditBusy) return;
+    if (this.fileEditBusy) return;
+    if (this.fileEditMode === 'mkdir') {
+      if (!this.workspace.canMkdirFiles() || !this.newFolderDraft.trim()) return;
+      void this.saveFileEdit();
+      return;
+    }
+    const targets = this.fileEditMode === 'copy' && this.selectedFilePaths.length > 0 && !entry
+      ? this.selectedFilePaths.slice()
+      : (entry ? [entry.path] : []);
+    if (!targets.length) return;
+    if ((this.fileEditMode === 'copy' || this.fileEditMode === 'copy_conflict') && !this.workspace.canCopyFiles()) return;
+    if ((this.fileEditMode === 'rename' || this.fileEditMode === 'move' || this.fileEditMode === 'move_conflict') && !this.workspace.canEditFiles()) return;
     const revision = this.workspace.currentRevision(), target = this.workspace.currentTarget();
     const mode = this.fileEditMode;
     const destination = mode === 'rename' ? this.renameDraft.trim() : this.moveTarget.trim();
-    const details = mode === 'rename' ? entry.path + ' → ' + destination : entry.path + '\n→ ' + destination;
-    const replacing = mode === 'move_conflict' && this.moveConflictChoice === 1;
+    const details = mode === 'rename' ? targets[0] + ' → ' + destination : targets[0] + '\n→ ' + destination;
+    const replacing = (mode === 'move_conflict' || mode === 'copy_conflict') && this.moveConflictChoice === 1;
     this.getUIContext().showAlertDialog({ title: tr(replacing ? 'session_tools_replace_confirm' : 'session_tools_file_edit_confirm'),
       message: this.model.machineName(this.workspace.currentMachineId()) + '\n' + this.workspace.cwd + '\n' + details,
       primaryButton: { value: tr('cancel'), action: () => {} },
       secondaryButton: { value: tr('continue'), action: () => {
-        if (!this.workspace.isCurrent() || revision !== this.workspace.currentRevision() || target !== this.workspace.currentTarget() ||
-          this.fileActionEntry?.path !== entry.path) return;
-        this.saveFileEdit();
+        if (!this.workspace.isCurrent() || revision !== this.workspace.currentRevision() || target !== this.workspace.currentTarget()) return;
+        void this.saveFileEdit();
       } }
     });
   }
 
   private async saveFileEdit(): Promise<void> {
     const entry = this.fileActionEntry;
-    if (!entry || this.fileEditBusy) return;
+    if (this.fileEditBusy) return;
     const revision = this.workspace.currentRevision(), target = this.workspace.currentTarget();
     this.fileEditBusy = true;
     try {
-      if (this.fileEditMode === 'rename') {
+      if (this.fileEditMode === 'mkdir') {
+        const ok = await this.workspace.makeFolder(this.newFolderDraft);
+        if (!this.workspace.isCurrent() || revision !== this.workspace.currentRevision() || target !== this.workspace.currentTarget()) return;
+        if (!ok) this.transferError = this.errorText(new Error(this.workspace.fileWriteError || 'failed'));
+        else { this.fileEditSheetOpen = false; this.newFolderDraft = ''; }
+      } else if (this.fileEditMode === 'rename' && entry) {
         const renamed = await this.workspace.renameFile(entry.path, this.renameDraft);
         if (!this.workspace.isCurrent() || revision !== this.workspace.currentRevision() || target !== this.workspace.currentTarget()) return;
         if (!renamed) this.transferError = this.errorText(new Error(this.workspace.fileWriteError || 'failed'));
         else { this.fileEditSheetOpen = false; this.workspace.fileWriteState = 'idle'; }
-      } else if (this.fileEditMode === 'move') {
+      } else if (this.fileEditMode === 'move' && entry) {
         const moved = await this.workspace.moveFiles([entry.path], this.moveTarget);
         if (!this.workspace.isCurrent() || revision !== this.workspace.currentRevision() || target !== this.workspace.currentTarget()) return;
         if (moved) this.fileEditSheetOpen = false;
         else if (this.workspace.fileWriteState === 'conflict') this.fileEditMode = 'move_conflict';
         else this.transferError = this.errorText(new Error(this.workspace.fileWriteError || 'failed'));
-      } else if (this.fileEditMode === 'move_conflict') {
+      } else if (this.fileEditMode === 'move_conflict' && entry) {
         const policy = this.moveConflictChoice === 0 ? 'keep' : 'replace';
         const moved = await this.workspace.moveFiles([entry.path], this.moveTarget, policy);
         if (!this.workspace.isCurrent() || revision !== this.workspace.currentRevision() || target !== this.workspace.currentTarget()) return;
         if (moved) this.fileEditSheetOpen = false;
         else this.transferError = this.errorText(new Error(this.workspace.fileWriteError || 'failed'));
+      } else if (this.fileEditMode === 'copy') {
+        const paths = entry ? [entry.path] : this.selectedFilePaths.slice();
+        const copied = await this.workspace.copyFiles(paths, this.moveTarget);
+        if (!this.workspace.isCurrent() || revision !== this.workspace.currentRevision() || target !== this.workspace.currentTarget()) return;
+        if (copied) {
+          this.fileEditSheetOpen = false; this.fileSelectMode = false; this.selectedFilePaths = [];
+        } else if (this.workspace.fileWriteState === 'conflict') {
+          this.fileEditMode = 'copy_conflict';
+        } else {
+          this.transferError = this.errorText(new Error(this.workspace.fileWriteError || 'failed'));
+        }
+      } else if (this.fileEditMode === 'copy_conflict') {
+        const paths = entry ? [entry.path] : this.selectedFilePaths.slice();
+        const policy = this.moveConflictChoice === 0 ? 'keep' : 'replace';
+        const copied = await this.workspace.copyFiles(paths, this.moveTarget, policy);
+        if (!this.workspace.isCurrent() || revision !== this.workspace.currentRevision() || target !== this.workspace.currentTarget()) return;
+        if (copied) {
+          this.fileEditSheetOpen = false; this.fileSelectMode = false; this.selectedFilePaths = [];
+        } else {
+          this.transferError = this.errorText(new Error(this.workspace.fileWriteError || 'failed'));
+        }
       }
     } catch (error) {
       if (this.workspace.isCurrent() && revision === this.workspace.currentRevision() && target === this.workspace.currentTarget())
@@ -706,6 +802,15 @@ export struct SessionTools {
       MenuItem({content:tr('session_project_folder')}).onClick(() => this.goFolder(this.workspace.cwd))
       MenuItem({content:tr('session_show_hidden')}).selected(this.showHidden).selectIcon(true).onClick(() => this.showHidden=!this.showHidden)
       MenuItem({ content: tr('refresh') }).onClick(() => this.refreshFolder())
+      if (this.workspace.canWriteTextFiles()) MenuItem({ content: tr('file_edit_new_file') }).onClick(() => {
+        this.textEditMode = 'create';
+        this.textEditSheetOpen = true;
+      }).id('session.files.menu.new_file')
+      if (this.workspace.canMkdirFiles()) MenuItem({ content: tr('file_edit_new_folder') }).onClick(() => this.openFileActions('mkdir')).id('session.files.menu.new_folder')
+      MenuItem({ content: tr('file_select_mode') }).selected(this.fileSelectMode).selectIcon(true).onClick(() => {
+        this.fileSelectMode = !this.fileSelectMode;
+        if (!this.fileSelectMode) this.selectedFilePaths = [];
+      }).id('session.files.menu.select')
       if (this.workspace.canUploadFiles()) MenuItem({ content: tr('upload') }).enabled(!this.pickerBusy).onClick(() => this.pickUpload())
       if (this.workspace.trashUndo.length) MenuItem({ content: tr('session_tools_restore') }).enabled(this.workspace.canEditFiles())
         .onClick(() => this.restoreTrash())
@@ -720,6 +825,14 @@ export struct SessionTools {
       MenuItem({ content: tr('file_info') }).onClick(() => this.openFileInfo(binding.value)).id('session.files.menu.info.' + binding.value.path)
       if (this.workspace.canSendFile(binding.value)) MenuItem({ content: tr('file_transfer_send_to_computer') })
         .onClick(() => this.openFileTransfer(binding.value))
+      if (this.workspace.canCopyFiles()) {
+        MenuItem({ content: tr('file_copy_to') }).onClick(() => this.openFileActions('copy', binding.value)).id('session.files.menu.copy.' + binding.value.path)
+        MenuItem({ content: tr('file_duplicate') }).onClick(() => { void this.workspace.duplicateEntry(binding.value); }).id('session.files.menu.dup.' + binding.value.path)
+      }
+      if (this.workspace.canZipFiles()) {
+        MenuItem({ content: tr('file_zip_compress') }).onClick(() => { void this.compressPathsToCurrentFolder([binding.value.path]); }).id('session.files.menu.zip.' + binding.value.path)
+        MenuItem({ content: tr('file_zip_download') }).onClick(() => { void this.saveDownloadZip([binding.value.path]); }).id('session.files.menu.dl_zip.' + binding.value.path)
+      }
       if (this.workspace.canEditFiles()) MenuItem({ content: tr('rename') }).onClick(() => this.openFileActions('rename', binding.value))
       if (this.workspace.canEditFiles()) {
         MenuItem({ content: tr('session_tools_move') }).onClick(() => this.openFileActions('move', binding.value))
@@ -837,6 +950,13 @@ export struct SessionTools {
           .backgroundColor(this.gitMarkFill(this.workspace.fileGitMark(binding.value)))
           .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.styleID === 'glass' ? Color.Transparent : this.gitMarkColor(this.workspace.fileGitMark(binding.value)), radius: Tokens.radiusBadge })
           .id('session.files.git_mark.'+binding.value.path)
+      }
+      if (this.fileSelectMode) {
+        Row({ space: Tokens.gap }) {
+          Toggle({ type: ToggleType.Checkbox, isOn: this.selectedFilePaths.includes(binding.value.path) })
+            .onChange(() => this.toggleSelectedFilePath(binding.value.path))
+            .id('session.files.check.' + binding.value.path)
+        }
       }
       if (binding.value.directory) SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
       Button({ type: ButtonType.Circle }) {
@@ -1113,7 +1233,11 @@ export struct SessionTools {
           if (this.workspace.findTruncated) ListItem() { Text(tr('session_tools_first_entries')).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).padding(10) }
         } else {
         ForEach(this.shownFileRows, (binding: BoundRow<WorkspaceEntry>) => {
-          ListItem() { this.fileRow(binding) }.onClick(() => { Haptics.tap(); this.openEntry(binding.value); })
+          ListItem() { this.fileRow(binding) }.onClick(() => {
+            Haptics.tap();
+            if (this.fileSelectMode) this.toggleSelectedFilePath(binding.value.path);
+            else this.openEntry(binding.value);
+          })
             .bindContextMenu(this.fileEntryMenu(binding), ResponseType.LongPress).id('session.files.' + binding.value.path)
         }, (binding: BoundRow<WorkspaceEntry>) => binding.key)
         if (!this.shownFileRows.length && !this.workspace.fileBusy && !this.workspace.fileError) ListItem() { Text(tr('empty')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).padding(14) }
@@ -1121,13 +1245,90 @@ export struct SessionTools {
         }
       }.divider({strokeWidth:Tokens.divider,startMargin:35,color:Colors.divider}).width('100%').layoutWeight(1).padding({left:this.paneHorizontalPadding(),right:this.paneHorizontalPadding()})
         .bindSheet($$this.fileOpen,this.fileViewer(),{title:{title:this.workspace.selectedFileName || tr('file')},height:SheetSize.LARGE,showClose:true})
+
+      if (this.workspace.fileOperationBusy && this.workspace.fileOperation) {
+        Column({ space: Tokens.spaceXs }) {
+          Text(tr('file_zip_progress')
+            .replace('{done}', String(this.workspace.fileOperation.files_done))
+            .replace('{total}', String(this.workspace.fileOperation.files_total)))
+            .fontSize(Tokens.typeSize('caption', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.ink)
+          Progress({ value: Math.round(fileOperationProgressRatio(this.workspace.fileOperation) * 100), total: 100, type: ProgressType.Linear })
+            .width('100%')
+        }
+        .width('100%')
+        .padding({ left: this.paneHorizontalPadding(), right: this.paneHorizontalPadding(), top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+        .id('session.files.zip_progress')
+      }
+
+      if (this.fileSelectMode) {
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
+          Text(tr('file_selected_count').replace('{count}', String(this.selectedFilePaths.length)))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontFeature(Tokens.tabularNumerals)
+            .fontColor(Colors.ink)
+          if (this.workspace.canZipFiles()) {
+            Button(tr('file_zip_compress')).attributeModifier(ButtonStyles.secondary)
+              .enabled(this.selectedFilePaths.length > 0 && !this.workspace.fileOperationBusy)
+              .onClick(() => { void this.compressPathsToCurrentFolder(this.selectedFilePaths.slice()); })
+              .id('session.files.batch.zip')
+            Button(tr('file_zip_download')).attributeModifier(ButtonStyles.secondary)
+              .enabled(this.selectedFilePaths.length > 0 && !this.pickerBusy && !this.workspace.fileOperationBusy)
+              .onClick(() => { void this.saveDownloadZip(this.selectedFilePaths.slice()); })
+              .id('session.files.batch.dl_zip')
+          }
+          if (this.workspace.canCopyFiles()) {
+            Button(tr('file_copy_to')).attributeModifier(ButtonStyles.secondary)
+              .enabled(this.selectedFilePaths.length > 0)
+              .onClick(() => this.openFileActions('copy'))
+              .id('session.files.batch.copy')
+          }
+          Button(tr('cancel')).attributeModifier(ButtonStyles.quiet)
+            .onClick(() => { this.fileSelectMode = false; this.selectedFilePaths = []; })
+            .id('session.files.batch.cancel')
+        }
+        .width('100%')
+        .padding({ left: this.paneHorizontalPadding(), right: this.paneHorizontalPadding(), top: Tokens.spaceXs, bottom: Tokens.spaceS })
+        .backgroundColor(Colors.control)
+        .id('session.files.select_bar')
+      }
+
+      Column() {}
+        .width(0).height(0)
+        .bindSheet($$this.fileEditSheetOpen, this.fileEditForm(), {
+          title: {
+            title: tr(
+              this.fileEditMode === 'mkdir' ? 'file_edit_new_folder' :
+              this.fileEditMode === 'copy' || this.fileEditMode === 'copy_conflict' ? 'file_copy_to' :
+              this.fileEditMode === 'rename' ? 'session_tools_rename' : 'session_tools_move'
+            )
+          },
+          height: SheetSize.MEDIUM,
+          showClose: true
+        })
+
+      Column() {}
+        .width(0).height(0)
+        .bindSheet($$this.fileInfoOpen, this.fileInfoSheet(), { height: SheetSize.LARGE, showClose: false })
+
+      Column() {}
+        .width(0).height(0)
+        .bindSheet($$this.textEditSheetOpen, this.textFileEditSheet(), { height: SheetSize.LARGE, showClose: false })
     }.width('100%').height('100%').backgroundColor(this.phoneSheetHeight !== SheetSize.LARGE ? Colors.listBackground : Colors.canvas)
+  }
 
-      .bindSheet($$this.fileEditSheetOpen, this.fileEditForm(), {
-        title: { title: tr(this.fileEditMode === 'rename' ? 'session_tools_rename' : 'session_tools_move') }, height: SheetSize.MEDIUM, showClose: true
-      })
-      .bindSheet($$this.fileInfoOpen, this.fileInfoSheet(), { height: SheetSize.LARGE, showClose: false })
-
+  @Builder textFileEditSheet() {
+    FileEditSheet({
+      workspace: this.workspace,
+      mode: this.textEditMode,
+      folderPath: this.workspace.currentPath || this.workspace.cwd,
+      onSaved: () => { this.textEditSheetOpen = false; },
+      onClose: () => { this.textEditSheetOpen = false; }
+    })
   }
 
   @Builder fileInfoSheet() {
@@ -1262,11 +1463,34 @@ export struct SessionTools {
   @Builder fileViewer() {
     Column({ space: Tokens.gap }) {
       Row({ space: Tokens.gap }) {
+        if (this.workspace.canWriteTextFiles() && this.workspace.fileEditEligibility().editable) {
+          Button(tr('file_edit')).attributeModifier(ButtonStyles.secondary)
+            .onClick(() => {
+              this.textEditMode = 'edit';
+              this.textEditSheetOpen = true;
+            })
+            .id('session.files.viewer.edit')
+          Button(tr('file_edit_cas_browser_save')).attributeModifier(ButtonStyles.quiet)
+            .onClick(() => {
+              this.textEditMode = 'cas';
+              this.textEditSheetOpen = true;
+            })
+            .id('session.files.viewer.cas_edit')
+        }
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('download')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('download', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('download')).bindTips(tr('download')).enabled(!!this.workspace.selectedFile).onClick(() => this.saveDownload())
         if (!this.workspace.selectedFileIsText && this.workspace.selectedFile && this.model.features.includes('file_download'))
           Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('session_tools_preview_file')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('session_tools_preview_file', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('session_tools_preview_file')).bindTips(tr('session_tools_preview_file')).enabled(!this.previewBusy && !this.pickerBusy)
             .onClick(() => this.previewSelectedFile())
       }.width('100%').justifyContent(FlexAlign.End)
+      if (!this.workspace.fileReadBusy && this.workspace.selectedFile && !this.workspace.fileEditEligibility().editable && this.workspace.fileEditEligibility().reasonKey) {
+        Text(tr(this.workspace.fileEditEligibility().reasonKey))
+          .fontSize(Tokens.typeSize('caption', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+          .id('session.files.viewer.edit_hint')
+      }
       Text(this.workspace.selectedFile + ' · ' + this.sizeText(this.workspace.selectedFileSize) +
         (this.workspace.selectedFileMime ? ' · ' + this.workspace.selectedFileMime : ''))
         .fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.isCompact)).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary).maxLines(2)
@@ -1298,7 +1522,13 @@ export struct SessionTools {
   @Builder fileEditForm() {
     Column({ space: Tokens.gap }) {
       if (this.fileActionEntry) Text(this.fileActionEntry.path).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact)).fontColor(Colors.secondary).maxLines(2)
-      if (this.fileEditMode === 'rename') TextInput({ text: this.renameDraft, placeholder: tr('session_tools_new_name') })
+      if (this.fileEditMode === 'mkdir') TextInput({ text: this.newFolderDraft, placeholder: tr('file_edit_new_folder_placeholder') })
+        .fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.isCompact) }).placeholderColor(Colors.secondary).fontColor(Colors.ink)
+        .backgroundColor(Colors.control).borderRadius(Tokens.radiusControl)
+        .constraintSize({ minHeight: Tokens.controlBar })
+        .onChange((value: string) => this.newFolderDraft = value).id('session.files.mkdir')
+      else if (this.fileEditMode === 'rename') TextInput({ text: this.renameDraft, placeholder: tr('session_tools_new_name') })
         .fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.isCompact) }).placeholderColor(Colors.secondary).fontColor(Colors.ink)
         .backgroundColor(Colors.control).borderRadius(Tokens.radiusControl)
@@ -1310,7 +1540,7 @@ export struct SessionTools {
         .backgroundColor(Colors.control).borderRadius(Tokens.radiusControl)
         .constraintSize({ minHeight: Tokens.controlBar })
         .onChange((value: string) => this.moveTarget = value).id('session.files.move')
-      if (this.fileEditMode === 'move_conflict') {
+      if (this.fileEditMode === 'move_conflict' || this.fileEditMode === 'copy_conflict') {
         Text(tr('session_tools_move_conflict') + ' · ' + this.workspace.fileConflictName)
           .fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact)).fontColor(Colors.ink)
@@ -1325,7 +1555,14 @@ export struct SessionTools {
       Row({ space: Tokens.gap }) {
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('cancel')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('cancel', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('cancel')).bindTips(tr('cancel')).onClick(() => this.fileEditSheetOpen = false)
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('continue')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('continue', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('continue')).bindTips(tr('continue'))
-          .enabled(this.workspace.canEditFiles() && !this.fileEditBusy && !['pending', 'unknown'].includes(this.workspace.fileWriteState))
+          .enabled(
+            (this.fileEditMode === 'mkdir'
+              ? this.workspace.canMkdirFiles() && !!this.newFolderDraft.trim()
+              : (this.fileEditMode === 'copy' || this.fileEditMode === 'copy_conflict')
+                ? this.workspace.canCopyFiles()
+                : this.workspace.canEditFiles()) &&
+            !this.fileEditBusy && !['pending', 'unknown'].includes(this.workspace.fileWriteState)
+          )
           .onClick(() => this.confirmFileEdit()).id('session.files.edit.confirm')
       }.width('100%')
       if (this.fileEditBusy) LoadingProgress().height(Tokens.touch).width(Tokens.touch)

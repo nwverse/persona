@@ -336,7 +336,7 @@ func (s *Service) waitRunBackground(ctx context.Context, machine, sid, key strin
 			return nil, proto.Session{}, false
 		case <-time.After(poll):
 		}
-		c, read := s.session(ctx, machine, sid)
+		c, read := s.ownSession(ctx, machine, sid)
 		if !read {
 			continue
 		}

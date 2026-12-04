@@ -1,4 +1,5 @@
 import { turnChangesFromWork } from '../core/WorkPresentation';
+import type { BotmuxAttachmentMeta, BotmuxMessage } from '../core/BotmuxPresentation';
 import type { BackgroundRound } from '../core/BackgroundActivity';
 import { activityFeedRound, splitBackgroundRounds } from '../core/BackgroundActivity';
 import type { TailBranchSummary, ViewerRole } from '../core/RewindEdit';
@@ -34,7 +35,23 @@ import { replyTranslationStore, ReplyTranslationOwner } from './ReplyTranslation
 import type { ReplyTranslationMode, TranslationPrefsData } from '../core/ReplyTranslation';
 import { conversationTopicsStore } from './ConversationTopicsStore';
 import { parseMessageContent } from '../core/MessageContent';
-import { decodeInteractionDecision, firstBlockingDecision, interactionCanSubmit, isPersonaAskUserQuestion } from './InteractionDecision';
+import {
+  DELEGATED_KEPT_MAX,
+  SECRET_HANDOFF_REFUSED_CODE,
+  SECRET_RUN_ENV_REFUSED_CODE,
+  buildOwnerApprovalReplyBody,
+  decodeInteractionDecision,
+  extractOwnerApprovalPhrase,
+  firstBlockingDecision,
+  interactionCanSubmit,
+  interactionRawData,
+  isPersonaAskUserQuestion,
+  parseDelegatedQuestions,
+  parseInteractionReansweredEvent,
+  parseResolutionInfo,
+  reanswerErrorKey
+} from './InteractionDecision';
+import type { DelegatedAnswer, DelegatedQuestion } from '../core/DelegateDecisions';
 import { ChatAttachments } from './ChatAttachments';
 import { AgentAttentionCard, agentAttentionCards, waitingAgentBadge } from './AgentAttention';
 import type { PreparedAttachmentSend } from './ChatAttachments';
@@ -81,6 +98,7 @@ import {
   reduceCountsViews
 } from '../core/CountsView';
 import type { CountsManagerRosterEntry, KeptHubCountsViews } from '../core/CountsView';
+import type { EngineSwitchContext } from '../core/EngineSwitch';
 import { buildDeviceRegisterPayload, deviceRegisterPath } from '../core/NotificationSettings';
 import { clearWidgetSnapshot, scheduleWidgetSnapshotSync } from '../platform/NativeFormSync';
 import { todayTokensFromMetrics, todayTokensFromUsageDays } from '../core/TokenUsage';
@@ -101,6 +119,8 @@ import {
   serializeSidebarPagesForWire
 } from '../core/SidebarNavigation';
 import type { NavigationPatchOptions, NavigationSyncStatus, SidebarPagesConfig } from '../core/SidebarNavigation';
+
+const CLIENT_CLOSEOUT_MARKDOWN_FEATURE: string = 'closeout.markdown.v1';
 
 const TODOS_V2_AUTO_SEEN_CHOICES: string[] = ['off', 'subtasks', 'all_autonomous'];
 const TODOS_V2_REVIEW_SLA_CHOICES: number[] = [0, 12, 24, 48];
@@ -235,6 +255,15 @@ class PendingContinuationDraft {
   }
 }
 
+export class SideLandingTarget {
+  readonly parentKey: string;
+  readonly sideRow: ResourceRow;
+  constructor(parentKey: string, sideRow: ResourceRow) {
+    this.parentKey = parentKey;
+    this.sideRow = sideRow;
+  }
+}
+
 @ObservedV2
 export class ClientModel {
   readonly ssh: SshTunnel = new SshTunnel();
@@ -328,8 +357,22 @@ export class ClientModel {
     );
   }
   helloFeaturesList(includeNotify: boolean = !this.detached && this.alerts): string[] {
-    const base = nativeNotifications.features(includeNotify);
-    return base.includes(COUNTS_VIEW_FEATURE) ? base : base.concat([COUNTS_VIEW_FEATURE]);
+    const features = nativeNotifications.features(includeNotify).slice();
+    const extra: string[] = [
+      COUNTS_VIEW_FEATURE,
+      CLIENT_CLOSEOUT_MARKDOWN_FEATURE,
+      'sessions_side_fold',
+      'assistant_model_pick',
+      'launcher_switch',
+      'engine_switch'
+    ];
+    if (this.viewerRole !== 'answer_only') {
+      extra.push('assistant_aside', 'session_side');
+    }
+    for (const f of extra) {
+      if (!features.includes(f)) features.push(f);
+    }
+    return features;
   }
   private persistCountsViews(hub: string): void {
     if (!hub || this.demo || this.detached) return;
@@ -562,6 +605,120 @@ export class ClientModel {
   private todayTokensEpoch: number = 0;
   readonly questionReadsBook: QuestionReadsBook = new QuestionReadsBook();
   @Trace questionReadsRevision: number = 0;
+  @Trace delegatedRevision: number = 0;
+  private delegatedAnswersList: DelegatedAnswer[] = [];
+  private reansweredAnswers: Map<string, Record<string, string>> = new Map();
+
+  delegatedForSelected(): DelegatedAnswer[] {
+    if (!this.isChat()) return [];
+    const machine = this.selected.machine;
+    const session = this.selected.session || this.selected.id;
+    const group = this.profile.id;
+    const _rev = this.delegatedRevision;
+    return this.delegatedAnswersList.filter((item: DelegatedAnswer) =>
+      item.machineId === machine && item.sessionId === session && (!item.group || item.group === group)
+    );
+  }
+
+  reansweredFor(uid: string): Record<string, string> | undefined {
+    const _rev = this.delegatedRevision;
+    return this.reansweredAnswers.get(uid);
+  }
+
+  dropDelegated(uid: string): void {
+    const next = this.delegatedAnswersList.filter((item: DelegatedAnswer) => item.id !== uid);
+    if (next.length !== this.delegatedAnswersList.length) {
+      this.delegatedAnswersList = next;
+      this.delegatedRevision++;
+    }
+  }
+
+  private clearDelegatedState(): void {
+    this.delegatedAnswersList = [];
+    this.reansweredAnswers.clear();
+    this.delegatedRevision++;
+  }
+
+  private keepDelegatedAnswer(decision: Decision, answeredBy: string, reason: string, answers: Record<string, string>): void {
+    if (decision.kind !== 'question' || answeredBy !== 'assistant') return;
+    const group = this.profile.id;
+    const uid = group ? group + '|' + decision.id : decision.id;
+    if (this.delegatedAnswersList.some((item: DelegatedAnswer) => item.id === uid)) return;
+    const raw = interactionRawData(decision);
+    const questions: DelegatedQuestion[] = parseDelegatedQuestions(raw);
+    const manager = Wire.text(raw, 'manager') || this.profile.manager;
+    const entry: DelegatedAnswer = {
+      id: uid,
+      interactionId: decision.id,
+      group,
+      machineId: decision.machine,
+      sessionId: decision.session,
+      manager,
+      questions,
+      answers,
+      reason,
+      at: Date.now(),
+      reanswerable: questions.length > 0,
+      rawInteraction: raw
+    };
+    const next = this.delegatedAnswersList.concat([entry]);
+    if (next.length > DELEGATED_KEPT_MAX) {
+      next.splice(0, next.length - DELEGATED_KEPT_MAX);
+    }
+    this.delegatedAnswersList = next;
+    this.delegatedRevision++;
+  }
+
+  noteReanswered(uidOrId: string, answers: Record<string, string>): void {
+    const keys = Object.keys(answers);
+    if (!uidOrId || keys.length === 0) return;
+    const candidates: string[] = [uidOrId];
+    if (this.profile.id && !uidOrId.includes('|')) {
+      candidates.push(this.profile.id + '|' + uidOrId);
+    }
+    for (const targetUid of candidates) {
+      const existing = this.reansweredAnswers.get(targetUid) || {};
+      const merged: Record<string, string> = {};
+      for (const k of Object.keys(existing)) merged[k] = existing[k];
+      for (const k of keys) merged[k] = answers[k];
+      this.reansweredAnswers.set(targetUid, merged);
+    }
+    this.delegatedRevision++;
+  }
+
+  canChangeDelegatedAnswer(answer: DelegatedAnswer): boolean {
+    if (!this.connected && !this.demo) return false;
+    const machine = answer.machineId;
+    const sid = answer.sessionId;
+    const row = this.sessions.find((item: ResourceRow) =>
+      item.machine === machine && (item.session || item.id) === sid
+    ) || this.conversations.find((item: ResourceRow) =>
+      (item.session || item.id) === sid && (!item.machine || !machine || item.machine === machine)
+    );
+    if (!row) {
+      return this.isChat() && this.selected.machine === machine && (this.selected.session || this.selected.id) === sid && this.canCompose();
+    }
+    return this.capabilities(row).canSend;
+  }
+
+  async reanswerDelegated(answer: DelegatedAnswer, changedAnswers: Record<string, string>): Promise<string> {
+    if (Object.keys(changedAnswers).length === 0) return tr('delegate_error_no_answer');
+    if ((!this.connected && !this.demo) || !this.repository) return tr('delegate_error_offline');
+    const generation = this.generation, scope = this.scope(), repo = this.repository;
+    try {
+      await repo.reanswer(answer.interactionId, changedAnswers, answer.manager, (): boolean => this.owns(generation, scope));
+      if (!this.owns(generation, scope)) return tr('delegate_error_offline');
+      this.noteReanswered(answer.id, changedAnswers);
+      return '';
+    } catch (error) {
+      if (error instanceof HttpFailure) {
+        const key = reanswerErrorKey(error.status, error.code, error.userMessage);
+        const translated = tr(key);
+        return translated !== key ? translated : (error.userMessage || tr('delegate_error_failed'));
+      }
+      return tr('delegate_error_failed');
+    }
+  }
 
   acceptSidebarConfig(assistant: Record<string,Object>, confirmedEdit: boolean = false): void {
     const existing = Wire.parse(this.sidebarConfig);
@@ -796,6 +953,76 @@ export class ClientModel {
   private retired: boolean = false;
   private views: Map<string, ClientModel> = new Map();
   private viewTasks: Map<string, Promise<ClientModel>> = new Map();
+  private sideViews: Set<ClientModel> = new Set();
+  @Trace sideLanding: SideLandingTarget | undefined = undefined;
+
+  createSideOverlayModel(sideRow: ResourceRow): ClientModel {
+    const view = new ClientModel();
+    view.detached = true;
+    view.local = this.local;
+    view.vault = this.vault;
+    view.context = this.context;
+    view.demo = this.demo;
+    view.demoRepository = this.demoRepository;
+    view.repository = this.repository;
+    view.ready = this.ready;
+    view.foreground = this.foreground;
+    view.appearance = this.appearance;
+    view.style = this.style;
+    view.language = this.language;
+    view.alerts = false;
+    view.profile = this.profile;
+    view.profiles = this.profiles.slice();
+    view.features = this.features.slice();
+    view.viewerRole = this.viewerRole;
+    view.connected = this.connected;
+    view.mainId = this.mainId;
+    view.mainMachineId = this.mainMachineId;
+    view.sidebarConfig = this.sidebarConfig;
+    view.sessions = this.sessions;
+    view.conversations = this.conversations;
+    view.machines = this.machines;
+    view.todos = this.todos;
+    view.sessionsReady = this.sessionsReady;
+    view.directoryReady = this.directoryReady;
+    view.directoryParent = this;
+    this.sideViews.add(view);
+    void view.select(sideRow, true);
+    return view;
+  }
+
+  releaseSideOverlayModel(sideModel: ClientModel): void {
+    this.sideViews.delete(sideModel);
+    sideModel.hideConversation();
+    sideModel.retired = true;
+  }
+
+  private syncSideViews(): void {
+    this.sideViews.forEach((view: ClientModel) => {
+      if (view.retired) return;
+      view.connected = this.connected;
+      view.features = this.features.slice();
+      view.viewerRole = this.viewerRole;
+      view.sessions = this.sessions;
+      view.conversations = this.conversations;
+      view.machines = this.machines;
+      view.todos = this.todos;
+      view.sidebarConfig = this.sidebarConfig;
+      const sel = view.selected;
+      if (sel.kind === 'session') {
+        const latest = this.sessions.find((r: ResourceRow) => r.id === sel.id && r.machine === sel.machine);
+        if (latest && !sel.matches(latest)) view.selected = latest;
+      } else if (sel.kind === 'conversation') {
+        const latest = this.conversations.find((r: ResourceRow) => r.id === sel.id && (!r.machine || !sel.machine || r.machine === sel.machine));
+        if (latest && !sel.matches(latest)) view.selected = latest;
+      }
+      if (view.demo && view.isChat() && view.chatVisible) {
+        void view.loadChat(view.selected);
+      } else if (view.isChat() && view.selected.kind === 'session' && (view.connected || view.demo)) {
+        view.refreshDecisions().catch(() => {});
+      }
+    });
+  }
 
   // A detail context retains its paired Hub and manager without changing the workspace selection.
   async viewFor(row: ResourceRow, allowCachedSession: boolean = false): Promise<ClientModel> {
@@ -1295,6 +1522,9 @@ export class ClientModel {
     if (!this.connected && this.reconnectPaused && this.error &&
       !(error instanceof HttpFailure && (error.resultUnknown || error.resultPending))) return;
     if (error instanceof HttpFailure) {
+      if (['secret_handoff_elsewhere', 'secret_run_env_elsewhere', 'secret_run_card_only', 'secret_handoff_card_only'].includes(error.code)) {
+        this.error = error.userMessage || error.code; return;
+      }
       if (error.code === 'cloudflare_access_required' || error.code === 'cloudflare_access_rejected') {
         this.stopReconnect(); this.error = error.resultUnknown ? 'result_unknown' : error.code; return;
       }
@@ -1649,6 +1879,7 @@ export class ClientModel {
       this.sendAttempts.clear(); this.feedbackChanged();
       this.sessionsReady = false; this.sessions = []; this.conversations = []; this.machines = []; this.managers = []; this.todos = []; this.knowledge = []; this.inbox = [];
       this.clearPendingDecisions();
+      this.clearDelegatedState();
       this.messages = []; this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); this.detail = ''; this.reply = ''; this.mainId = ''; this.mainMachineId = ''; this.sidebarConfig = ''; this.navigationSyncStatus = 'unknown'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.todayTokens = 0; this.todayTokensRefreshing = false; this.todayTokensEpoch++; this.questionReadsBook.reset(); this.questionReadsRevision++;
       this.unresolvedWrites = []; this.operationState = ''; this.notificationTarget = ''; this.pendingXiaoYiRoute = ''; this.pendingContinuation = ''; this.pendingContinuationDraft = undefined; this.pendingComposeDraft = undefined; this.draftLoading = false; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.nextSuggestionsValue = null; this.nextSuggestionsLoaded = false; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
       this.todosV2 = true; this.todosV2Supported = false; this.todosV2Prefs = defaultClientTodosV2Prefs(); this.labsSeen = null; this.todosV2Saving = false; this.todosV2Conflict = false; this.todosV2Error = ''; this.assistantSettingsRevision++; this.assistantLabsRevision++; this.error = ''; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; if (!this.detached) replyTranslationStore.resetAll();
@@ -1729,6 +1960,26 @@ export class ClientModel {
       this.workspace?.onEvent(data);
       if (type === 'tool_call') this.deviceEvent?.(payload);
       for (const listener of this.eventListeners) { try { listener(payload, type); } catch (_) {} }
+      if (type === 'items' || type === 'items_replace' || type === 'delta' || type === 'live_tools' || type === 'live') {
+        this.sideViews.forEach((sv: ClientModel) => {
+          if (!sv.retired) sv.transcript?.receive(data);
+        });
+      }
+      if (type === 'interaction' || type === 'interactions' || type === 'interaction_resolved') {
+        this.sideViews.forEach((sv: ClientModel) => {
+          if (!sv.retired && sv.isChat() && sv.selected.kind === 'session') {
+            sv.refreshDecisions().catch(() => {});
+          }
+        });
+      }
+      if (type === 'interaction_reanswered') {
+        const parsedRe = parseInteractionReansweredEvent(data);
+        if (parsedRe) {
+          this.sideViews.forEach((sv: ClientModel) => {
+            if (!sv.retired) sv.noteReanswered(parsedRe.id, parsedRe.answers);
+          });
+        }
+      }
       if (type === 'hello') {
         this.publishedImageLimits = Wire.object(data, 'image_limits');
         this.features = Wire.strings(data, 'features');
@@ -1807,7 +2058,21 @@ export class ClientModel {
         const convId = Wire.text(data, 'conversation_id', Wire.text(data, 'conversation'));
         const ver = Wire.number(data, 'version', 0);
         if (convId) conversationTopicsStore.invalidate(this, convId, ver);
+      } else if (type === 'interaction_reanswered') {
+        const parsedRe = parseInteractionReansweredEvent(data);
+        if (parsedRe) this.noteReanswered(parsedRe.id, parsedRe.answers);
       } else if (['interaction', 'interactions', 'interaction_resolved', 'session', 'sessions', 'sessions_delta', 'item', 'items', 'session_delta', 'todo', 'inbox', 'task_plan', 'assistant_feed', 'managers', 'machines'].includes(type)) {
+        if (type === 'interaction_resolved') {
+          const ixObj = Wire.object(data, 'interaction');
+          const resolvedId = Wire.text(data, 'id') || Wire.text(ixObj, 'id');
+          const resInfo = parseResolutionInfo(data);
+          if (resolvedId && resInfo.answered_by === 'assistant') {
+            const matched = this.pendingDecisions.find((item: Decision) => item.id === resolvedId) ||
+              (this.decision?.id === resolvedId ? this.decision : undefined) ||
+              (Object.keys(ixObj).length > 0 ? decodeInteractionDecision(data) : undefined);
+            if (matched) this.keepDelegatedAnswer(matched, resInfo.answered_by, resInfo.reason, resInfo.answers);
+          }
+        }
         if (type === 'inbox') this.inboxRead.change++;
         if (type === 'todo') this.todoRead.change++;
         this.queueRefresh(['session','sessions','sessions_delta','session_delta','machines','managers','todo','inbox'].includes(type));
@@ -1936,7 +2201,7 @@ export class ClientModel {
       this.refreshNavigation(repo, generation, scope).catch(() => {});
       this.refreshTodayTokens(repo, generation, scope).catch(() => {});
     } catch (error) { if (this.owns(generation, scope)) this.failure(error as Error); }
-    finally { if (this.owns(generation, scope)) { this.busy = false; this.publishDirectory(); } }
+    finally { if (this.owns(generation, scope)) { this.busy = false; this.publishDirectory(); this.syncSideViews(); } }
   }
   private syncViewsAgentsDisplay(profileId: string, supported: boolean, enabled: boolean, keepSeenSupported: boolean = this.keepSeenUnreadSupported, keepSeen: boolean = this.keepSeenUnread): void {
     for (const view of this.views.values()) {
@@ -2945,13 +3210,16 @@ export class ClientModel {
       this.echoedMessages = new Set(items.filter((item: TranscriptItem) => item.role === 'user').map((item: TranscriptItem) => Wire.text(Wire.record(item as Object), 'client_msg_id')).filter((id: string) => !!id));
     }
     if (changed || this.publishedRunning !== working) {
+      const liveSid = this.selected.session || this.selected.id;
+      const historyLegs = this.selected.kind === 'session' ? Wire.rows(this.sessionRow().data(), 'engine_history') : [];
+      const activeItems = historyLegs.length ? this.sliceLiveEngineStretch(items, historyLegs, liveSid) : items;
       const isMain = this.isMainActivityRow(this.selected);
-      const projection = isMain ? splitBackgroundRounds(items, running) : undefined;
+      const projection = isMain ? splitBackgroundRounds(activeItems, running) : undefined;
       this.activityOwner = isMain ? this.target() : '';
       this.activityRounds = projection?.rounds || [];
-      this.renderedMessages = this.projectMessages(projection?.timeline || items, running);
+      this.renderedMessages = this.projectMessages(projection?.timeline || activeItems, running);
       const feedback = this.sendAttempts.get(this.target());
-      if (feedback) { feedback.observeItems(projection?.timeline || items); this.feedbackChanged(); }
+      if (feedback) { feedback.observeItems(projection?.timeline || activeItems); this.feedbackChanged(); }
     }
     this.publishedRunning = working;
     this.reconcileMessageCopies();
@@ -3020,8 +3288,43 @@ export class ClientModel {
   }
   private seenPending = new Set<string>();
 
+  private detailRefreshPending = new Set<string>();
+
+  async refreshSessionDetail(row: ResourceRow = this.selected): Promise<boolean> {
+    if (row.kind !== 'session' || !this.connected || !row.machine) return false;
+    const sid = row.session || row.id;
+    if (!sid || sid.includes('@')) return false;
+    const target = this.target(row), repo = this.repo(), generation = this.generation, scope = this.scope();
+    const key = JSON.stringify([generation, scope, target]);
+    if (this.detailRefreshPending.has(key)) return false;
+    this.detailRefreshPending.add(key);
+    try {
+      const path = '/api/v1/sessions/' + segment(row.machine) + '/' + segment(sid);
+      const result = await repo.call(path, 'GET', {}, '', (): boolean => this.owns(generation, scope) && this.repository === repo);
+      if (!this.owns(generation, scope) || this.repository !== repo) return false;
+      const detail = Wire.object(result, 'session');
+      if (!Object.keys(detail).length) return false;
+      const applyDetail = (item: ResourceRow): ResourceRow => {
+        if (this.target(item) !== target) return item;
+        const copy = item.copy(item.group, Wire.text(detail, 'state', item.state));
+        copy.title = Wire.text(detail, 'title', copy.title);
+        copy.path = Wire.text(detail, 'cwd', copy.path);
+        copy.raw = JSON.stringify(detail);
+        return copy;
+      };
+      this.sessions = this.sessions.map(applyDetail);
+      if (this.target() === target) this.selected = applyDetail(this.selected);
+      this.publishDirectory();
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      this.detailRefreshPending.delete(key);
+    }
+  }
+
   private async acknowledgeVisibleSession(row: ResourceRow): Promise<void> {
-    if (row.kind !== 'session' || !this.chatVisible || !this.connected || this.target(row) !== this.target()) return;
+    if (row.kind !== 'session' || (row.session || row.id).includes('@') || !this.chatVisible || !this.connected || this.target(row) !== this.target()) return;
     const session = this.sessionRow(row), raw = session.data();
     if (session.state !== 'unread' && !(session.state === 'idle' && Wire.bool(Wire.object(raw, 'work'), 'just_finished'))) return;
     const target = this.target(row), repo = this.repo(), generation = this.generation, scope = this.scope();
@@ -3051,8 +3354,25 @@ export class ClientModel {
     finally { this.seenPending.delete(key); }
   }
 
+  private sliceLiveEngineStretch(items: readonly TranscriptItem[], historyLegs: Record<string, Object>[], liveSid: string): readonly TranscriptItem[] {
+    if (!historyLegs.some((leg: Record<string, Object>) => Wire.text(leg, 'session_id') === liveSid)) return items;
+    const lastUntil = Wire.text(historyLegs[historyLegs.length - 1], 'until');
+    const afterMs = Date.parse(lastUntil);
+    const hasAfter = Number.isFinite(afterMs);
+    let currentTs: number | undefined = items.map((i: TranscriptItem): number | undefined => {
+      const parsed = typeof i['ts'] === 'string' ? Date.parse(i['ts'] as string) : NaN;
+      return Number.isFinite(parsed) ? parsed : undefined;
+    }).find((v: number | undefined) => v !== undefined);
+    return items.filter((i: TranscriptItem) => {
+      const parsed = typeof i['ts'] === 'string' ? Date.parse(i['ts'] as string) : NaN;
+      if (Number.isFinite(parsed)) currentTs = parsed;
+      return currentTs !== undefined && (!hasAfter || currentTs > afterMs);
+    });
+  }
+
   sessionFamily(row: ResourceRow): SessionRelations {
-    return sessionRelations(Wire.bool(row.data(), 'archived') ? this.archives.rows : this.sessions, unavailableSessionSources([this]));
+    const foldGroups = this.features.includes('sessions_side_fold') ? new Set<string>([this.profile.id, row.group].filter((v: string) => !!v)) : new Set<string>();
+    return sessionRelations(Wire.bool(row.data(), 'archived') ? this.archives.rows : this.sessions, unavailableSessionSources([this]), undefined, foldGroups);
   }
 
   async loadChat(row: ResourceRow): Promise<void> {
@@ -3114,20 +3434,65 @@ export class ClientModel {
   private projectMessages(items: readonly TranscriptItem[], running: boolean, historical: boolean = false): ChatMessage[] {
     const target = this.target();
     const session = this.sessionRow().data();
-    const delegated = Wire.text(session, 'source_kind') === 'subagent_transcript';
+    const cwd = Wire.text(session, 'cwd') || this.selected?.path || '';
+    const delegated = Wire.text(session, 'source_kind') === 'subagent_transcript' || (this.selected?.session || this.selected?.id || '').includes('@');
     const messages = projectTranscriptRows(items, !historical && (running || !!this.transcript?.liveActive), historical ? undefined : this.transcript?.liveTools, Wire.text(session, 'agent'),
       (action: string): string => tr('next_step_' + action),
       (): number => !historical && this.connected ? this.transcript?.turnStartedBefore(items[0]?.seq ?? 0) ?? 0 : 0).map((row): ChatMessage => {
       if (row.kind === 'work') {
         const summary = new ChatMessage(row.id, 'work');
         summary.historical = historical;
-        summary.work = row.work; summary.turnChanges = turnChangesFromWork(row.work); summary.ownerTarget = target;
+        summary.work = row.work; summary.turnChanges = turnChangesFromWork(row.work, cwd); summary.ownerTarget = target;
         summary.at = row.work.userMessages.length ? this.itemTime(row.work.userMessages[0]) : 0;
         summary.running = row.work.running; summary.toolCount = row.work.toolCount; summary.thoughtCount = row.work.thoughtCount;
         return summary;
       }
       const item = row.item;
       const message = new ChatMessage(row.id);
+      const rawBm = item['botmux'];
+      if (rawBm !== null && rawBm !== undefined && typeof rawBm === 'object' && !Array.isArray(rawBm)) {
+        const bmRec = rawBm as Record<string, Object>;
+        const bmKind = typeof bmRec['kind'] === 'string' ? (bmRec['kind'] as string).trim() : '';
+        if (bmKind) {
+          const bmMeta: BotmuxAttachmentMeta[] = [];
+          const rawMeta = bmRec['attachment_meta'];
+          if (Array.isArray(rawMeta)) {
+            for (const entryObj of rawMeta as Object[]) {
+              if (entryObj === null || entryObj === undefined || typeof entryObj !== 'object' || Array.isArray(entryObj)) continue;
+              const metaRec = entryObj as Record<string, Object>;
+              const mKind = typeof metaRec['kind'] === 'string' ? (metaRec['kind'] as string).trim() : '';
+              if (!mKind) continue;
+              const mName = typeof metaRec['name'] === 'string' ? (metaRec['name'] as string).trim() : '';
+              const mMime = typeof metaRec['mime_type'] === 'string' ? (metaRec['mime_type'] as string).trim() : '';
+              bmMeta.push({ kind: mKind, name: mName || undefined, mime_type: mMime || undefined });
+            }
+          }
+          const bmMentions: string[] = Array.isArray(bmRec['mentions'])
+            ? (bmRec['mentions'] as Object[]).filter((v: Object) => typeof v === 'string').map((v: Object) => (v as string).trim()).filter((v: string) => v.length > 0)
+            : [];
+          const bmCountRaw = typeof bmRec['attachments'] === 'number' && Number.isFinite(bmRec['attachments']) ? Math.max(0, Math.trunc(bmRec['attachments'] as number)) : 0;
+          const bmSender = typeof bmRec['sender'] === 'string' ? (bmRec['sender'] as string).trim() : '';
+          const bmSenderType = typeof bmRec['sender_type'] === 'string' ? (bmRec['sender_type'] as string).trim() : '';
+          const bmSource = typeof bmRec['source'] === 'string' ? (bmRec['source'] as string).trim() : '';
+          const decodedBm: BotmuxMessage = {
+            kind: bmKind,
+            text: typeof bmRec['text'] === 'string' ? bmRec['text'] as string : '',
+            sender: bmSender || undefined,
+            sender_type: bmSenderType || undefined,
+            quoted: bmRec['quoted'] === true,
+            topic_context: bmRec['topic_context'] === true,
+            thread: bmRec['thread'] === true,
+            attachments: bmCountRaw,
+            attachment_meta: bmMeta,
+            mentions: bmMentions,
+            source: bmSource || undefined,
+            final: bmRec['final'] === true,
+            voice: bmRec['voice'] === true,
+            truncated: bmRec['truncated'] === true
+          };
+          message.botmux = decodedBm;
+        }
+      }
       message.ownerTarget = target; message.itemId = item.id; message.at = this.itemTime(item);
       message.historical = historical;
       if (item.role === 'user') {
@@ -3147,6 +3512,7 @@ export class ClientModel {
         message.userTextClipped = Number(item.full_size) > 0 || item.question_replies_cut === true;
         const display = messageDisplay(item.text || ''), content = parseMessageContent(display.text, message.userTextClipped, !delegated);
         message.role = 'user'; message.text = content.text; message.source = display.sources;
+        if (display.engineSwitch) message.engineSwitch = display.engineSwitch;
         const expanded = !historical && message.userTextClipped ? this.expandedAttachments.get(item.id) : undefined;
         const same = expanded && expanded.history === (this.transcript?.historyKey || '') && expanded.seq === item.seq &&
           expanded.at === message.at && expanded.preview === item.text;
@@ -3157,6 +3523,8 @@ export class ClientModel {
       } else {
         message.role = 'assistant'; message.text = item.text || ''; message.narration = row.kind === 'narration';
         message.textLang = typeof item.text_lang === 'string' ? item.text_lang.trim() : '';
+        message.replyModel = typeof item['model'] === 'string' ? (item['model'] as string).trim() : '';
+        message.replySeq = typeof item.seq === 'number' ? item.seq : 0;
         const milliseconds = transcriptRecord(row.duration?.turn_duration)?.duration_ms;
         message.turnDuration = recordedDuration(milliseconds);
         message.turnMilliseconds = typeof milliseconds === 'number' ? milliseconds : undefined;
@@ -3381,8 +3749,12 @@ export class ClientModel {
     if (utf8Bytes(prepared) > 100000) { this.error = 'chat_attachment_request_too_large'; return false; }
     if (this.demo && this.demoRepository) {
       try {
-        this.demoRepository.sendLocal(this.selected, prepared);
+        const cur = this.sessionRow(this.selected);
+        const isAsst = this.selected.kind === 'conversation' || Wire.bool(cur.data(), 'assistant');
+        const applySwitch = !isAsst && (!!Wire.text(Wire.object(cur.data(), 'pending_switch'), 'launcher') || !!Wire.text(Wire.object(this.selected.data(), 'pending_switch'), 'launcher'));
+        this.demoRepository.sendLocal(this.selected, prepared, applySwitch);
         if (fromDraft) { this.sourceContext = ''; this.updateDraft(''); }
+        await this.refresh();
         await this.loadChat(this.selected); return true;
       } catch (error) { this.failure(error as Error); return false; }
     }
@@ -3397,6 +3769,10 @@ export class ClientModel {
     return this.dispatchMessage(prepared.repository, prepared.row, prepared.text, prepared.images, prepared.generation, prepared.scope, prepared.modelTarget, draft, context, JSON.stringify(prepared.snapshot), admit);
   }
   private async dispatchMessage(repo: HubRepository, row: ResourceRow, text: string, images: Object[], generation: number, scope: string, target: string, draft: string | undefined, context: string, attachmentSnapshot: string = '', admit?: () => boolean): Promise<boolean> {
+    if ((row.session || row.id).includes('@') || Wire.bool(this.sessionRow(row).data(), 'is_subagent')) {
+      this.error = 'relation_transcript_notice';
+      return false;
+    }
     const store = new ChatDraftStore(this.local), entry = new ChatOutboxEntry();
     const hub = this.profile.id, pairing = this.pairingRevision();
     const paired = (): boolean => (ClientModel.pairingEpochs.get(hub) || 0) === pairing && this.local.accepts('outbox:' + scope, entry.localEpoch);
@@ -3428,7 +3804,10 @@ export class ClientModel {
       if (admit && !admit() || !this.owns(generation, scope) || this.target() !== target || this.repository !== repo || !draftCurrent() || this.decisionBlocksMessage() || !this.canSend()) { feedback.finish(); this.feedbackChanged(); await store.settle(scope, entry.id, 'failed'); this.activeMessages.delete(entry.id); entry.state = 'failed'; if (this.owns(generation, scope) && this.target() === target) { this.operationState = 'failed'; this.error = 'request_updated'; this.publishMessages(); } return false; }
       this.localMessages = this.localMessages.concat([entry]); this.publishMessages();
       dispatched = true;
-      const reply = await repo.send(row, text, entry.id, '', images, (): boolean => (!admit || admit()) && this.owns(generation, scope) && this.target() === target && this.repository === repo && draftCurrent() && !this.decisionBlocksMessage() && this.canSend(), this.imageLimits(row).requestBytes);
+      const currentRow = this.sessionRow(row);
+      const isAssistant = row.kind === 'conversation' || Wire.bool(currentRow.data(), 'assistant');
+      const applySwitch = !isAssistant && (!!Wire.text(Wire.object(currentRow.data(), 'pending_switch'), 'launcher') || !!Wire.text(Wire.object(row.data(), 'pending_switch'), 'launcher'));
+      const reply = await repo.send(row, text, entry.id, '', images, (): boolean => (!admit || admit()) && this.owns(generation, scope) && this.target() === target && this.repository === repo && draftCurrent() && !this.decisionBlocksMessage() && this.canSend(), this.imageLimits(row).requestBytes, '', '', '', applySwitch);
       if (reply && Wire.text(reply,'delivered') === 'later') feedback.finish();
       else if (paired()) {
         const now = Date.now(); feedback.accept(now);
@@ -3598,7 +3977,58 @@ export class ClientModel {
     if (this.demo && this.demoRepository === repo) this.refreshDemo(); else this.queueRefresh();
     return true;
   }
-  async answer(option: string, values: Record<string, Object>, expected?: Decision, admit?: () => boolean): Promise<void> {
+  async sendOwnerApprovalPhrase(decision: Decision, admit?: () => boolean): Promise<boolean> {
+    if (admit && !admit()) return false;
+    if (!this.connected || !interactionCanSubmit(decision)) return false;
+    const rawData = interactionRawData(decision);
+    const phrase = extractOwnerApprovalPhrase(rawData);
+    const machine = decision.machine || Wire.text(rawData, 'machine_id') || this.selected.machine;
+    const session = decision.session || Wire.text(rawData, 'session_id') ||
+      (this.selected.kind === 'session' ? (this.selected.session || this.selected.id) : '');
+    if (!phrase || !machine || !session) {
+      this.error = 'request_updated';
+      return false;
+    }
+    const canApproveTarget = (): boolean => {
+      if (!this.connected || this.viewerRole === 'answer_only') return false;
+      const targetSession = this.sessions.find((item: ResourceRow) =>
+        item.machine === machine && (item.session || item.id) === session
+      );
+      if (targetSession) return this.capabilities(targetSession).canApprove;
+      const selectedTargetMatches = this.selected.kind === 'session' &&
+        this.selected.machine === machine &&
+        (this.selected.session || this.selected.id) === session;
+      return selectedTargetMatches ? this.canApprove() : true;
+    };
+    if (!canApproveTarget()) return false;
+    const generation = this.generation, scope = this.scope(), repo = this.repo();
+    const raw = decision.raw;
+    const dispatch = (): boolean => this.owns(generation, scope) && this.repository === repo &&
+      decision.status === 'pending' && decision.raw === raw && canApproveTarget() && (!admit || admit());
+    this.error = '';
+    const opId = util.generateRandomUUID().toLowerCase();
+    const replyBody = buildOwnerApprovalReplyBody(decision.id, Wire.text(rawData, 'created_at'), phrase, opId);
+    decision.status = 'pending';
+    try {
+      const reply = await repo.replyOwnerApproval(machine, session, replyBody, opId, dispatch);
+      if (!this.owns(generation, scope) || this.repository !== repo) return false;
+      if (reply['approval_reply'] !== true || Wire.text(reply, 'interaction_id') !== decision.id) {
+        throw new HttpFailure(502, 'owner_approval_unconfirmed');
+      }
+      decision.status = 'resolved';
+      this.pendingDecisions = this.pendingDecisions.filter((item: Decision): boolean => item.id !== decision.id);
+      if (this.decision?.id === decision.id) this.decision = undefined;
+      this.queueRefresh();
+      return true;
+    } catch (error) {
+      if (!this.owns(generation, scope) || this.repository !== repo) return false;
+      decision.status = error instanceof HttpFailure && error.resultPending ? 'pending' : error instanceof HttpFailure && error.resultUnknown ? 'unknown' : 'open';
+      this.failure(error as Error);
+      return false;
+    }
+  }
+
+  async answer(option: string, values: Record<string, Object>, expected?: Decision, admit?: () => boolean, fromCard: boolean = false): Promise<void> {
     if (admit && !admit()) return;
     if (!this.canApprove()) return;
     const row = this.selected, target = this.target();
@@ -3611,6 +4041,7 @@ export class ClientModel {
       this.error = 'request_updated'; return;
     }
     if (!interactionCanSubmit(decision)) return;
+    this.error = '';
     const personaQuestion = isPersonaAskUserQuestion(decision, row.kind);
     const request = new Decision();
     request.id = decision.id; request.raw = decision.raw; request.kind = decision.kind; request.revision = decision.revision;
@@ -3622,10 +4053,53 @@ export class ClientModel {
         !this.pendingDecisionTarget && this.pendingDecisions.length === 0 && this.decision === decision);
     const ownedDecision = decision, previousState = this.operationState; let retiredBeforeSend = false;
     const dispatch = (): boolean => { const allowed = current() && ownedDecision.status === 'pending' && ownedDecision.raw === request.raw && this.canApprove() && (!admit || admit()); if (!allowed) retiredBeforeSend = true; return allowed; };
+    if (option === 'owner_reply') {
+      const rawData = interactionRawData(decision);
+      const phrase = extractOwnerApprovalPhrase(rawData);
+      const requestedPhrase = Wire.text(values, 'phrase');
+      const targetMachine = decision.machine || Wire.text(rawData, 'machine_id') || row.machine;
+      const targetSession = decision.session || Wire.text(rawData, 'session_id') || session;
+      if (!phrase || (requestedPhrase && requestedPhrase !== phrase) || !targetMachine || !targetSession) {
+        this.error = 'request_updated';
+        return;
+      }
+      const opId = util.generateRandomUUID().toLowerCase();
+      const createdAt = Wire.text(rawData, 'created_at');
+      const replyBody = buildOwnerApprovalReplyBody(decision.id, createdAt, phrase, opId);
+      decision.status = 'pending';
+      this.operationState = 'pending';
+      try {
+        const reply = await repo.replyOwnerApproval(targetMachine, targetSession, replyBody, opId, dispatch);
+        if (!current()) return;
+        if (reply['approval_reply'] !== true || Wire.text(reply, 'interaction_id') !== decision.id) {
+          throw new HttpFailure(502, 'owner_approval_unconfirmed');
+        }
+      } catch (error) {
+        if (!current()) return;
+        if (retiredBeforeSend) {
+          if (decision.status === 'pending' && decision.raw === request.raw) {
+            decision.status = 'open';
+            if (this.operationState === 'pending') this.operationState = previousState;
+          }
+          return;
+        }
+        decision.status = error instanceof HttpFailure && error.resultPending ? 'pending' : error instanceof HttpFailure && error.resultUnknown ? 'unknown' : 'open';
+        this.operationState = ['pending', 'unknown'].includes(decision.status) ? decision.status : 'failed';
+        this.failure(error as Error);
+        return;
+      }
+      if (!current()) return;
+      decision.status = 'resolved';
+      this.operationState = 'done';
+      if (this.demo && this.demoRepository === repo) this.refreshDemo();
+      try { await this.loadChat(row); } catch (error) { if (this.owns(generation, scope) && this.target() === target) this.failure(error as Error); }
+      return;
+    }
     decision.status = 'pending';
     if (!personaQuestion) this.operationState = 'pending';
+    let resolveResult: Record<string, Object> = {};
     try {
-      await repo.resolve(request, option, values, util.generateRandomUUID(), dispatch);
+      resolveResult = await repo.resolve(request, option, values, util.generateRandomUUID(), dispatch, fromCard);
     } catch (error) {
       if (!current()) return;
       if (retiredBeforeSend) {
@@ -3642,6 +4116,12 @@ export class ClientModel {
       return;
     }
     if (!current()) return;
+    if (resolveResult['already'] === true && decision.kind === 'question') {
+      const resInfo = parseResolutionInfo(resolveResult);
+      if (resInfo.answered_by === 'assistant') {
+        this.keepDelegatedAnswer(decision, resInfo.answered_by, resInfo.reason, resInfo.answers);
+      }
+    }
     decision.status = 'resolved';
     if (!personaQuestion) this.operationState = 'done';
     if (this.demo && this.demoRepository === repo) this.refreshDemo();
@@ -3736,10 +4216,12 @@ export class ClientModel {
     const previous = this.lastComposerSession;
     if (previous && previous.row === row && previous.raw === row.raw) return previous;
     const data = row.data(), caps = Wire.object(data, 'capabilities');
-    const input: SessionCapabilityInput = { sourceKind: Wire.text(data, 'source_kind'),
-      readOnly: Wire.bool(data, 'read_only', Wire.bool(data, 'readonly')), readOnlyReason: Wire.text(data, 'read_only_reason'),
-      capabilities: { read: Wire.bool(caps, 'read'), send: Wire.bool(caps, 'send'), interrupt: Wire.bool(caps, 'interrupt'),
-        approve: Wire.bool(caps, 'approve'), terminal: Wire.bool(caps, 'terminal'), attach: Wire.bool(caps, 'attach') } };
+    const sid = row.session || row.id;
+    const subagent = sid.includes('@') || Wire.bool(data, 'is_subagent') || Wire.text(data, 'source_kind') === 'subagent_transcript';
+    const input: SessionCapabilityInput = { sourceKind: subagent ? 'subagent_transcript' : Wire.text(data, 'source_kind'),
+      readOnly: Wire.bool(data, 'read_only', Wire.bool(data, 'readonly')) || subagent, readOnlyReason: Wire.text(data, 'read_only_reason'),
+      capabilities: { read: Wire.bool(caps, 'read'), send: !subagent && Wire.bool(caps, 'send'), interrupt: !subagent && Wire.bool(caps, 'interrupt'),
+        approve: !subagent && Wire.bool(caps, 'approve'), terminal: !subagent && Wire.bool(caps, 'terminal'), attach: !subagent && Wire.bool(caps, 'attach') } };
     const next: ComposerSessionSnapshot = { row, raw: row.raw, data, capabilities: sessionCapabilities(input) };
     this.lastComposerSession = next;
     return next;
@@ -3818,7 +4300,7 @@ export class ClientModel {
     const source = Wire.text(data, 'source_kind'), status = Wire.text(data, 'status', row.state);
     if ((!source || source === 'codex_history') && ['offline', 'interrupted'].includes(status) &&
       Wire.bool(caps, 'read') && Wire.bool(caps, 'terminal') && !Wire.bool(caps, 'send')) return 'agent_stopped';
-    if (source === 'subagent_transcript') return 'relation_transcript_notice';
+    if (source === 'subagent_transcript' || Wire.bool(data, 'is_subagent') || (row.session || row.id).includes('@')) return 'relation_transcript_notice';
     if (Wire.bool(data, 'archived')) return 'read_only';
     if (Wire.bool(data, 'deleted') || this.coldHeldPlaceholder(row, data) || !snapshot.capabilities.canSend ||
       (Wire.has(data, 'capabilities') && !Wire.bool(caps, 'send'))) return 'read_only';
@@ -3837,8 +4319,188 @@ export class ClientModel {
   }
   canSend(): boolean { return this.connected && this.canCompose() && this.decisionsReady() && !this.decisionBlocksMessage(); }
   canCompose(): boolean {
+    if (!this.isChat()) return false;
+    const snapshot = this.composerSession();
     const notice = this.agentInputNotice();
-    return this.isChat() && this.capabilities().canSend && (!notice || notice === 'agent_computer_holds');
+    return snapshot.capabilities.canSend && (!notice || notice === 'agent_computer_holds');
+  }
+  isAsideConversation(row: ResourceRow = this.selected): boolean {
+    const data = (row.kind === 'conversation' ? this.revisionConversationRow(row) || row : this.sessionRow(row)).data();
+    return (row.kind === 'conversation' || Wire.bool(data, 'assistant')) && Wire.text(data, 'origin').trim() === 'aside';
+  }
+  isReadOnlySideSession(row: ResourceRow = this.selected): boolean {
+    if (this.isAsideConversation(row)) return true;
+    const data = this.sessionRow(row).data();
+    return Wire.bool(data, 'read_only', Wire.bool(data, 'readonly')) && Wire.text(data, 'folded_as') === 'side';
+  }
+  private asideEngineSupported(data: Record<string, Object>): boolean {
+    if (Wire.text(data, 'source_kind').trim() === 'runtime') return false;
+    const raw = (Wire.text(data, 'agent') || Wire.text(data, 'launcher')).trim().toLowerCase().replace(/[\s._-]+/g, '');
+    return !raw || raw.startsWith('claude') || raw.startsWith('codex');
+  }
+  canAskOnTheSide(row: ResourceRow = this.selected): boolean {
+    if (!this.connected || !row || !['session', 'conversation'].includes(row.kind)) return false;
+    const role = (this.viewerRole || '').trim().toLowerCase();
+    if (role === 'answer_only' || role === 'read_only') return false;
+    const live = row.kind === 'conversation' ? (this.revisionConversationRow(row) || row) : this.sessionRow(row);
+    const data = live.data();
+    if (Wire.bool(data, 'archived') || Wire.bool(data, 'deleted') || Wire.bool(data, 'starting')) return false;
+    const sid = live.session || Wire.text(data, 'session_id') || live.id;
+    if (!sid) return false;
+    const bgSupervisor = Wire.text(Wire.parse(this.sidebarConfig), 'background_supervisor');
+    const isAssistant = live.kind === 'conversation' || Wire.bool(data, 'assistant');
+    if (isAssistant) {
+      if (!this.features.includes('assistant_aside')) return false;
+      if (Wire.bool(data, 'guest') || !!Wire.text(data, 'space').trim() || Wire.bool(data, 'meeting')) return false;
+      if (!!bgSupervisor && sid === bgSupervisor) return false;
+      const origin = Wire.text(data, 'origin').trim();
+      if (['inbox', 'aside', 'task', 'meeting'].includes(origin)) return false;
+      return this.asideEngineSupported(data);
+    }
+    if (!this.features.includes('session_side')) return false;
+    if (Wire.bool(data, 'is_subagent') || sid.includes('@')) return false;
+    return !!(live.machine || this.mainMachineId);
+  }
+  async askOnTheSide(row: ResourceRow, rawPrompt: string): Promise<ResourceRow> {
+    const trimmed = (rawPrompt || '').trim();
+    if (!trimmed) throw new Error('side_chat_text_required');
+    if (Array.from(trimmed).length > 32000) throw new Error('side_chat_text_too_long');
+    const live = row.kind === 'conversation' ? (this.revisionConversationRow(row) || row) : this.sessionRow(row);
+    const data = live.data();
+    const isAssistant = live.kind === 'conversation' || Wire.bool(data, 'assistant');
+    const sid = live.session || Wire.text(data, 'session_id') || live.id;
+    const mid = live.machine || this.mainMachineId;
+    const lang = this.language === 'default' ? clientLocale(i18n.System.getSystemLanguage()) : this.language;
+    const op = util.generateRandomUUID();
+    const path = isAssistant
+      ? '/api/v1/assistant/conversations/' + segment(sid) + '/aside'
+      : '/api/v1/sessions/' + segment(mid) + '/' + segment(sid) + '/fork';
+    const payload = Wire.payload(['text', 'client_msg_id'], [trimmed, op]);
+    if (lang) payload['lang'] = lang;
+    if (isAssistant && mid) payload['machine_id'] = mid;
+    if (!isAssistant) payload['side'] = true;
+    try {
+      const resp = await this.repo().call(path, 'POST', payload, op);
+      const newSid = Wire.text(resp, 'session_id').trim();
+      const sendError = Wire.text(resp, 'send_error').trim();
+      if (!newSid) throw new Error('side_chat_failed');
+      if (this.demo) this.refreshDemo();
+      else await this.refresh();
+      const created = (isAssistant ? this.conversations : this.sessions).find((item: ResourceRow) =>
+        (item.session || item.id) === newSid && (!mid || !item.machine || item.machine === mid)
+      );
+      if (created) {
+        if (sendError) this.detail = sendError;
+        return created;
+      }
+      const fallback = ResourceRow.from(Wire.payload(
+        ['id', 'session_id', 'machine_id', 'title', 'state', 'origin', 'origin_ref', 'folded_under', 'folded_as', 'assistant'],
+        [newSid, newSid, mid, trimmed.slice(0, 80), sendError ? 'error' : 'working', isAssistant ? 'aside' : 'side', sid, sid, 'side', isAssistant]
+      ), isAssistant ? 'conversation' : 'session');
+      fallback.group = this.profile.id;
+      fallback.manager = this.profile.manager;
+      fallback.session = newSid;
+      if (sendError) this.detail = sendError;
+      return fallback;
+    } catch (e) {
+      const errObj = e as Object as Record<string, Object>;
+      const status = Wire.number(errObj, 'status');
+      const code = Wire.text(errObj, 'code').trim().toLowerCase();
+      const userMessage = Wire.text(errObj, 'userMessage');
+      if (code === 'aside_text_required') throw new Error('side_chat_text_required');
+      if (code === 'aside_text_too_long' || code === 'side_text_too_long') throw new Error('side_chat_text_too_long');
+      if (code === 'aside_unsupported') throw new Error('side_chat_aside_unsupported');
+      if (code === 'side_unsupported') throw new Error('side_chat_side_unsupported');
+      if (status === 409) throw new Error(isAssistant ? 'side_chat_aside_unsupported' : 'side_chat_side_unsupported');
+      if (status === 403) throw new Error('permission_denied');
+      if (userMessage && userMessage.trim()) throw new Error(userMessage.trim());
+      throw new Error('side_chat_failed');
+    }
+  }
+  sideParentRow(sideRow: ResourceRow = this.selected): ResourceRow | undefined {
+    const data = sideRow.data();
+    const parentId = Wire.text(data, 'folded_under') || Wire.text(data, 'origin_ref') || Wire.text(data, 'parent_agent_id');
+    if (!parentId) return undefined;
+    const isParentAssistant = sideRow.kind === 'conversation' || Wire.text(data, 'origin') === 'aside';
+    const pool = isParentAssistant ? this.conversations.concat(this.sessions) : this.sessions;
+    const machine = Wire.text(data, 'folded_under_machine_id') || sideRow.machine;
+    return pool.find((item: ResourceRow) =>
+      (item.session || item.id) === parentId && (!machine || !item.machine || item.machine === machine)
+    );
+  }
+  async quoteSideReplyToParent(parentRow: ResourceRow, sideRow: ResourceRow, replyText: string): Promise<boolean> {
+    const trimmed = (replyText || '').trim();
+    if (!trimmed || !parentRow.id) return false;
+    const target = this.target(parentRow);
+    const prefixLabel = tr('side_send_to_main_prefix');
+    const title = sideRow.title.trim() ? prefixLabel + ' · ' + sideRow.title.trim() : prefixLabel;
+    const ref = Wire.payload(['kind', 'title', 'url', 'msg', 'part', 'text'], ['quote', title, '', sideRow.session || sideRow.id, 'selection', trimmed]);
+    if (sideRow.machine) ref['machine_id'] = sideRow.machine;
+    const jsonContext = JSON.stringify(Wire.payload(['contexts'], [[ref]]));
+    const root = this.directoryParent || this;
+    const viewers: ClientModel[] = [root, ...Array.from(root.views.values())];
+    if (!viewers.includes(this)) viewers.push(this);
+    const active: ClientModel[] = viewers.filter((viewer: ClientModel) =>
+      !viewer.retired && !!viewer.selected.id && !viewer.draftLoading && viewer.target() === target
+    );
+    if (active.length > 0) {
+      for (const viewer of active) {
+        const merged = this.appendContextEntries(viewer.sourceContext, jsonContext);
+        if (utf8Bytes(merged) > 100000) {
+          this.error = 'chat_attachment_request_too_large';
+          viewer.error = 'chat_attachment_request_too_large';
+          return false;
+        }
+        const prevContext = viewer.sourceContext;
+        const prevRevision = viewer.draftRevision;
+        viewer.cancelDraftTimer();
+        viewer.sourceContext = merged;
+        viewer.draftRevision = util.generateRandomUUID();
+        try {
+          await viewer.persistDraft();
+        } catch (_) {
+          viewer.sourceContext = prevContext;
+          viewer.draftRevision = prevRevision;
+          viewer.error = 'cache_unavailable';
+          this.error = 'cache_unavailable';
+          return false;
+        }
+      }
+      return true;
+    }
+    try {
+      const store = new ChatDraftStore(this.local);
+      const existing = await store.read(target);
+      const merged = this.appendContextEntries(existing.context, jsonContext);
+      if (utf8Bytes(merged) > 100000) {
+        this.error = 'chat_attachment_request_too_large';
+        return false;
+      }
+      const draft = new ChatDraft();
+      draft.text = existing.text;
+      draft.context = merged;
+      draft.revision = util.generateRandomUUID();
+      await store.save(target, draft);
+      return true;
+    } catch (_) {
+      this.error = 'cache_unavailable';
+      return false;
+    }
+  }
+  private appendContextEntries(existingJson: string, additionJson: string): string {
+    const prev = this.draftContexts(existingJson);
+    const added = this.draftContexts(additionJson);
+    const combined = prev.concat(added);
+    return combined.length ? JSON.stringify(Wire.payload(['contexts'], [combined])) : '';
+  }
+  resolveEngineSwitchHome(row: ResourceRow): ResourceRow {
+    const sid = row.session || row.id;
+    if (!row.machine || !sid) return row;
+    if (this.sessions.some((item: ResourceRow) => item.machine === row.machine && (item.session || item.id) === sid)) return row;
+    return this.sessions.find((item: ResourceRow) =>
+      item.machine === row.machine &&
+      Wire.rows(item.data(), 'engine_history').some((leg: Record<string, Object>) => Wire.text(leg, 'session_id') === sid)
+    ) || row;
   }
   offersHeldAction(message: ChatMessage, retry: boolean): boolean {
     const expected = message.held;
@@ -4137,8 +4799,10 @@ export class ClientModel {
   }
   canAutoRenameAgent(row: ResourceRow): boolean {
     if (!this.connected || row.kind !== 'session' || Wire.bool(row.data(), 'assistant')) return false;
-    if (!this.demo && !this.features.includes('agent_autoname')) return false;
+    const data = row.data();
     const sid = row.session || row.id;
+    if (sid.includes('@') || Wire.bool(data, 'is_subagent') || Wire.text(data, 'source_kind') === 'subagent_transcript') return false;
+    if (!this.demo && !this.features.includes('agent_autoname')) return false;
     return !!row.machine && !!sid;
   }
   isAutoRenamingRow(row: ResourceRow): boolean {
@@ -4232,7 +4896,7 @@ export class ClientModel {
     this.managers = [new ResourceRow('demo', tr('local_demo'), 'manager')];
     if (this.selected.kind === 'session') { const current = this.sessions.find((row: ResourceRow) => row.id === this.selected.id && row.machine === this.selected.machine); if (current) this.selected = current; }
     else if (this.selected.kind === 'conversation') { const current = this.conversations.find((row: ResourceRow) => row.id === this.selected.id && (!row.machine || !this.selected.machine || row.machine === this.selected.machine)); if (current) this.selected = current; }
-    this.directoryReady = true; this.directoryLoading = false; this.directoryUnavailable = 0; this.publishDirectory();
+    this.directoryReady = true; this.directoryLoading = false; this.directoryUnavailable = 0; this.publishDirectory(); this.syncSideViews();
     if (!this.detached) nativeLiveView.syncFromModel(this).catch(() => {});
     if (this.context && !this.detached) scheduleWidgetSnapshotSync(this.context, this);
     if (demo) void this.refreshTodayTokens(demo, this.generation, this.scope());
@@ -4251,7 +4915,7 @@ export class ClientModel {
     this.labsSeen = null; this.todosV2Saving = false; this.todosV2Conflict = false; this.todosV2Error = ''; this.assistantSettingsRevision++; this.assistantLabsRevision++;
     this.sendAttempts.clear(); this.feedbackChanged();
     this.demoRepository = new DemoRepository(this.local); this.repository = this.demoRepository;
-    this.selected = new ResourceRow(); this.messages = []; this.publishedSource = undefined; this.revisionItems = []; this.revisionItemsVersion++; this.clearPendingDecisions(); this.pendingContinuationDraft = undefined; this.pendingComposeDraft = undefined; this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.draftLoading = false;
+    this.selected = new ResourceRow(); this.messages = []; this.publishedSource = undefined; this.revisionItems = []; this.revisionItemsVersion++; this.clearPendingDecisions(); this.clearDelegatedState(); this.pendingContinuationDraft = undefined; this.pendingComposeDraft = undefined; this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.draftLoading = false;
     this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); this.unresolvedWrites = []; this.operationState = ''; this.resourceRows = []; this.detail = ''; this.reply = '';
     this.knowledgeKind = 'projects'; this.refreshDemo(); this.error = ''; this.section = 0;
   }

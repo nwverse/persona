@@ -247,8 +247,9 @@ func (s *Service) executionRoutes() {
 	s.handle("GET /api/v1/execution/catalog", func(w http.ResponseWriter, r *http.Request) {
 		purpose := strings.TrimSpace(r.URL.Query().Get("purpose"))
 		d := s.execDeclFor(r.Context(), purpose)
-		out := d.catalog()
-		if machine := strings.TrimSpace(r.URL.Query().Get("machine")); machine != "" {
+		machine := strings.TrimSpace(r.URL.Query().Get("machine"))
+		out := d.catalog(machine)
+		if machine != "" {
 			out.Verdicts = d.verdicts(machine, s.requestLang(r))
 		}
 		apierr.WriteJSON(w, out)

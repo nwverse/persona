@@ -667,7 +667,7 @@ func (s *Service) sessionReadyForFastDoneSettle(c proto.Session, reportAt, now t
 		return false
 	}
 	if w := c.Work; w != nil && w.Phase == proto.WorkBlocked &&
-		((w.On == proto.WaitUser && !w.Deferred) || (w.On == proto.WaitTransient && w.WakeAt != nil)) {
+		((w.On == proto.WaitUser && !w.Deferred) || (w.On == proto.WaitTransient && !w.WakeAt.IsZero())) {
 		return false
 	}
 	if aliveBackgroundWork(c, now) {
@@ -951,7 +951,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 				return settleLater
 			}
 		}
-		if w := c.Work; w != nil && w.Phase == proto.WorkBlocked && w.On == proto.WaitTransient && w.WakeAt != nil {
+		if w := c.Work; w != nil && w.Phase == proto.WorkBlocked && w.On == proto.WaitTransient && !w.WakeAt.IsZero() {
 			return settleLater // "Continue" goes by itself (agents_work.go): the receipt waits for how that ends
 		}
 		if now := time.Now(); limitTakenUp(c, now) {
@@ -1205,6 +1205,17 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		s.takeTurnAs(cctx, t, last, items, end, true, since, turnLoopNoop, "", evidence)
 		s.signalNativeLoopNoop(cctx, t)
 		return settleTaken
+	}
+	if read && named && !stopped && placeholderTurn(current, last, items, text) {
+		switch s.placeholderTurnEnded(cctx, current, last, items, end, since) {
+		case placeholderTaken:
+			// Only a placeholder while the work is open: no answer to judge, resumed or handed to its supervisor (#18675).
+			s.forgetStop(last.MachineID, last.SessionID, stop)
+			return settleTaken
+		case placeholderDefer:
+			s.releaseReceipt(ctx, t.ID, machine, sid, reserved)
+			return settleLater
+		}
 	}
 	if read && text != "" && !stopped && current.Supervision.state(current) == reviewParked &&
 		(last.Loop != nil || fire.NativeLoopID != "") {

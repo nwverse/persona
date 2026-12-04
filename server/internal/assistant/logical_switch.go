@@ -604,10 +604,7 @@ func (s *Service) expireLogicalSwitch(ctx context.Context, st logicalSwitchStore
 	return true
 }
 
-// logicalSwitchExpiredNotice tells the owner that c's switch ran out of time and was rolled back: in the main
-// conversation, so a conversation that could not take messages is never left unnoticed, and in c itself when that
-// is another conversation. Each notice is written once per operation, however often the sweep comes back.
-func (s *Service) logicalSwitchExpiredNotice(ctx context.Context, c *db.LogicalConversation, op *db.ConversationSwitch) {
+func (s *Service) logicalSwitchNoticeContext(ctx context.Context, c *db.LogicalConversation, op *db.ConversationSwitch) (title, target, source string, targets []string) {
 	var p logicalSwitchRequest
 	if clear := clearIntent(op); clear != nil {
 		p = clear.Target
@@ -615,32 +612,96 @@ func (s *Service) logicalSwitchExpiredNotice(ctx context.Context, c *db.LogicalC
 		_ = json.Unmarshal(op.Request, &p)
 	}
 	l := s.lang(ctx)
-	title := ""
 	if row, ok := s.session(ctx, c.MachineID, c.SessionID); ok {
 		title = strings.TrimSpace(row.Title)
 	}
 	if title == "" {
 		title = i18n.T(l, "assistant-conversation_segments.switch_expired_untitled")
 	}
-	source := ""
-	if a, ok := c.Active(); ok {
-		source = a.Launcher
+	for _, seg := range c.Segments {
+		if seg.ID == op.SourceSegment {
+			source = seg.Launcher
+			break
+		}
 	}
-	text := i18n.T(l, "assistant-conversation_segments.switch_expired_notice", i18n.Args{
-		"title": title, "target": cmp.Or(p.Launcher, "?"), "source": cmp.Or(source, "?"), "limit": logicalSwitchPrepareLimit.Round(time.Second).String()})
-	targets := []string{}
+	if source == "" {
+		if a, ok := c.Active(); ok {
+			source = a.Launcher
+		}
+	}
 	if main := s.settings(ctx).Main; main != "" {
 		targets = append(targets, main)
 	}
 	if !slices.Contains(targets, c.SessionID) {
 		targets = append(targets, c.SessionID)
 	}
+	return title, cmp.Or(p.Launcher, "?"), cmp.Or(source, "?"), targets
+}
+
+// logicalSwitchExpiredNotice tells the owner that c's switch ran out of time and was rolled back: in the main
+// conversation, so a conversation that could not take messages is never left unnoticed, and in c itself when that
+// is another conversation. Each notice is written once per operation, however often the sweep comes back.
+func (s *Service) logicalSwitchExpiredNotice(ctx context.Context, c *db.LogicalConversation, op *db.ConversationSwitch) {
+	l := s.lang(ctx)
+	title, target, source, targets := s.logicalSwitchNoticeContext(ctx, c, op)
+	text := i18n.T(l, "assistant-conversation_segments.switch_expired_notice", i18n.Args{
+		"title": title, "target": target, "source": source, "limit": logicalSwitchPrepareLimit.Round(time.Second).String()})
 	for _, conversation := range targets {
 		id := "switch-expired-" + op.OperationID + "-" + conversation
 		if _, err := s.appendFeedOnce(ctx, id, conversation, feedNotice, "", noticeBody{Text: text}); err != nil {
 			s.logf("assistant: switch %s past its limit: notice in %s: %v", op.OperationID, short(conversation), err)
 		}
 	}
+}
+
+// logicalSwitchRejectedNotice tells the owner that c's switch was deterministically rejected (for example,
+// preparation refused/unavailable or first-turn delivery refused) and stayed on its source launcher: in the main
+// conversation and in c itself when that is another conversation. Each notice is written once per operation.
+func (s *Service) logicalSwitchRejectedNotice(ctx context.Context, c *db.LogicalConversation, op *db.ConversationSwitch, reason string) {
+	if c == nil || op == nil || clearIntent(op) != nil {
+		return
+	}
+	l := s.lang(ctx)
+	title, target, source, targets := s.logicalSwitchNoticeContext(ctx, c, op)
+	reason = strings.TrimSpace(cmp.Or(reason, op.Error))
+	if len(reason) > logicalSwitchErrorLimit {
+		reason = strings.ToValidUTF8(reason[:logicalSwitchErrorLimit], "")
+	}
+	var text string
+	if reason != "" {
+		text = i18n.T(l, "assistant-conversation_segments.switch_rejected_notice", i18n.Args{
+			"title": title, "target": target, "source": source, "reason": reason})
+	} else {
+		text = i18n.T(l, "assistant-conversation_segments.switch_rejected_notice_no_reason", i18n.Args{
+			"title": title, "target": target, "source": source})
+	}
+	for _, conversation := range targets {
+		id := "switch-rejected-" + op.OperationID + "-" + conversation
+		if _, err := s.appendFeedOnce(ctx, id, conversation, feedNotice, "", noticeBody{Text: text}); err != nil {
+			s.logf("assistant: switch %s rejected: notice in %s: %v", op.OperationID, short(conversation), err)
+		}
+	}
+}
+
+func (s *Service) rejectLogicalSwitchPreparation(ctx context.Context, st logicalSwitchStore, c *db.LogicalConversation, op *db.ConversationSwitch, clear *directionClearIntent, storedReason string, cause error) error {
+	if err := st.ResolveConversationPreparation(ctx, c.MachineID, c.SessionID, op.OperationID, "rejected", storedReason); err != nil {
+		return err
+	}
+	if clear != nil {
+		s.resumeDirectionClearDeliveries(c.MachineID, c.SessionID)
+	} else {
+		detail := storedReason
+		if cause != nil {
+			if text := strings.TrimSpace(logicalSwitchErrorText(cause)); text != "" && text != storedReason {
+				detail = storedReason + ": " + text
+			}
+		}
+		s.logicalSwitchRejectedNotice(ctx, c, op, detail)
+	}
+	s.logicalChanged()
+	s.publishSoon()
+	s.historyWake()
+	return nil
 }
 
 // afterLogicalSwitchCancel rebinds a conversation whose switch was cancelled before activation: it stops following
@@ -811,7 +872,7 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 			}
 			if won {
 				if policyErr != nil {
-					_ = st.ResolveConversationPreparation(ctx, c.MachineID, c.SessionID, op.OperationID, "rejected", "preparation unavailable")
+					_ = s.rejectLogicalSwitchPreparation(ctx, st, c, op, clear, "preparation unavailable", policyErr)
 					return policyErr
 				}
 				method = "assistant.segment.prepare"
@@ -836,7 +897,7 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 			}
 			cwd, err := s.prepareSpace(ctx, p.MachineID, row.Space)
 			if err != nil {
-				_ = st.ResolveConversationPreparation(ctx, c.MachineID, c.SessionID, op.OperationID, "rejected", "preparation unavailable")
+				_ = s.rejectLogicalSwitchPreparation(ctx, st, c, op, clear, "preparation unavailable", err)
 				return err
 			}
 			params["cwd"] = cwd
@@ -858,7 +919,7 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 				// A failed receipt lookup leaves the earlier prepare unconfirmed. Only
 				// a definite failure of the initial prepare can reject it here.
 				if method == "assistant.segment.prepare" && logicalNotTaken(err) {
-					return st.ResolveConversationPreparation(ctx, c.MachineID, c.SessionID, op.OperationID, "rejected", "preparation refused")
+					return s.rejectLogicalSwitchPreparation(ctx, st, c, op, clear, "preparation refused", err)
 				}
 				_ = st.ResolveConversationPreparation(ctx, c.MachineID, c.SessionID, op.OperationID, "in_doubt", "preparation receipt pending")
 				return err
@@ -1280,6 +1341,16 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalSwitchStore, 
 			return err
 		}
 		s.logicalRebind(ctx, next)
+		if operation != "" && outcome == "rejected" && clearIntent(c.Switch) == nil {
+			detail := "first turn refused"
+			if sendErr != nil {
+				if text := strings.TrimSpace(logicalSwitchErrorText(sendErr)); text != "" {
+					detail = text
+				}
+			}
+			s.logicalSwitchRejectedNotice(ctx, cmp.Or(next, c), c.Switch, detail)
+			s.logicalChanged()
+		}
 	}
 	s.historyWake()
 	return sendErr

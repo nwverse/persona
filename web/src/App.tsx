@@ -60,7 +60,7 @@ import { closeHelp, useHelpOpen } from "./lib/shortcut-help";
 import { closePalette, openPalette, usePalette } from "./lib/palette";
 import { sidebarRail, sidebarShown, useLayout } from "./lib/layout";
 import { useMacChromeMode } from "./lib/mac-chrome";
-import { useSidebarTransition, type MacContourDriver, type SidebarMode } from "./lib/sidebar-transition";
+import { useSidebarTransition, type MacContourDriver, type SidebarMode, preloadSidebarMotion } from "./lib/sidebar-transition";
 import { MacBayTools, MacMainContour } from "./views/MacChrome";
 import { SIDEBAR_LABEL, useShortcuts } from "./lib/use-shortcuts";
 import { Sidebar, SidebarRail } from "./views/Sidebar";
@@ -790,6 +790,9 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
         ref={drawerBox}
         id={sidebarId}
         data-sidebar-column
+        // the pointer's approach loads the fold's motion (lib/sidebar-transition.ts), before any press of its button
+        onPointerEnter={preloadSidebarMotion}
+        onFocus={preloadSidebarMotion}
         role={a11y.modal ? "dialog" : undefined}
         aria-modal={a11y.modal || undefined}
         aria-label={a11y.modal ? SIDEBAR_LABEL : undefined}

@@ -536,7 +536,7 @@ func (s *Service) importOwnedTaskRepositoryLinkDetails(ctx context.Context, todo
 // subscription. Only the session's current task may inherit that turn's PRs.
 func (s *Service) importTaskRepositoryArtifacts(ctx context.Context, e db.SessionWork) error {
 	urls := taskRepositoryArtifactLinks(e.Work.Artifacts, true)
-	if len(urls) == 0 || e.TurnAt.IsZero() || e.Work.RetiredAt != nil {
+	if len(urls) == 0 || e.TurnAt.IsZero() || !e.Work.RetiredAt.IsZero() {
 		return nil
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {

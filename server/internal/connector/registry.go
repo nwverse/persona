@@ -399,7 +399,8 @@ func (r *Registry) ReadOnly(name string) bool {
 }
 
 // InboxVisibilityPreflight says whether the tool's provider positively declares the manager's source-visibility
-// enforcement. Absence is not evidence of enforcement: the assistant's fallback must fail closed for unverifiable reads.
+// enforcement. Absence is not evidence of enforcement: the assistant refuses unverifiable reads, and repeats this
+// declaration check before accepting a global search or chat-list result for its independent per-row filter.
 func (r *Registry) InboxVisibilityPreflight(name string) bool {
 	c := r.Owner(name)
 	return c != nil && c.Manifest().Has(CapInboxVisibility)

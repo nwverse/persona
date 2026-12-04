@@ -190,6 +190,7 @@ export interface TranscriptItem extends JsonObject {
   readonly retired_segment?: boolean;
   readonly branch_group?: JsonObject;
   readonly branch_ref?: JsonObject;
+  readonly botmux?: JsonObject;
 }
 
 export type TranscriptGap = "none" | "fill" | "reload";

@@ -319,7 +319,7 @@ func withLauncherRefresh(ctx context.Context) context.Context {
 func (s *Service) machineLaunchersOn(ctx context.Context, machine, host string) (list []proto.Launcher, hostRuntime, known bool, err error) {
 	var res machineLauncherListing
 	refresh, _ := ctx.Value(launcherRefreshKey{}).(bool)
-	if err := s.cachedLauncherList(ctx, machine, launcherListReadOpts{host: host, refresh: refresh}, &res); err != nil {
+	if err := s.readMachineLauncherListing(ctx, machine, launcherListReadOpts{host: host, refresh: refresh}, &res); err != nil {
 		return nil, false, false, err
 	}
 	list, hostRuntime = s.machineLaunchersFrom(ctx, machine, res, true)
@@ -404,6 +404,23 @@ func (s *Service) pickerLaunchersOn(ctx context.Context, machine, host string) (
 }
 
 func (s *Service) pickerLaunchersKnown(ctx context.Context, machine, host string) ([]ConfiguredLauncher, bool, error) {
+	if memo := taskViewMemoFrom(ctx); memo != nil && ctx.Value(launcherRefreshKey{}) != true {
+		picker := memo.pickers.read(taskViewCatalogKeyFor(ctx, machine, host), func() *taskViewPicker {
+			list, known, err := s.readPickerLaunchers(ctx, machine, host)
+			if err != nil {
+				return nil
+			}
+			return &taskViewPicker{list: list, known: known}
+		})
+		if picker == nil {
+			return nil, false, errTaskViewCatalogUnavailable
+		}
+		return picker.list, picker.known, nil
+	}
+	return s.readPickerLaunchers(ctx, machine, host)
+}
+
+func (s *Service) readPickerLaunchers(ctx context.Context, machine, host string) ([]ConfiguredLauncher, bool, error) {
 	ls, _, known, err := s.machineLaunchersOn(ctx, machine, host)
 	if err != nil {
 		return nil, false, err

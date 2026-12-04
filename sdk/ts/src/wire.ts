@@ -7143,6 +7143,11 @@ export interface KBUpdateParams {
    * breaking a rule is invalid_params and nothing is written.
    */
   profile?: KBPersonProfile;
+  /**
+   * Chats and people only: concise, bounded note on how the owner communicates with this contact or conversation; an
+   * empty string clears it.
+   */
+  communication_style?: string;
   /** Kept as the provenance of the fields this write holds. */
   evidence?: KBEvidence[];
   /** Fields this extension holds, handed back to the built-in pipeline; unlocking pinned clears it. */

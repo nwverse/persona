@@ -1190,6 +1190,9 @@ func TestDownloadPackageUsesInactivityTimeout(t *testing.T) {
 
 	cacheDir := filepath.Join(identity.NodePackageCacheDir(), "v2")
 	err := d.downloadPackage(t.Context(), pkg, filepath.Join(cacheDir, "personad-linux-amd64"), filepath.Join(cacheDir, "entry.json"))
+	// The client can read the last byte before the handler marks the stream served: Close waits for the handler to
+	// return, so served then says whether every chunk went out (a download cut short ends the handler without it).
+	srv.Close()
 	// The download itself must finish (failing only later at Go build-info validation, never with DeadlineExceeded).
 	if !served.Load() {
 		t.Fatalf("download did not finish slow stream: err = %v", err)

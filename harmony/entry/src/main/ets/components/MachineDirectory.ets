@@ -159,6 +159,7 @@ export struct MachineDirectory {
   @Event onDetails: (row: ResourceRow) => void = () => {};
   @Event onSession: (row: ResourceRow) => void = () => {};
   @Event onStorageMap: (row: ResourceRow) => void = () => {};
+  @Event onTerminals: (row: ResourceRow) => void = () => {};
   @Local private readings: Map<string,MachineReading> = new Map();
   @Local private subscriptionUsage: MachineSubscriptionUsage = new MachineSubscriptionUsage();
   @Local private detailSample: MachineReading | undefined = undefined;
@@ -431,15 +432,28 @@ export struct MachineDirectory {
         .fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.working)
       if (!selected && c.online && c.sample && Object.keys(c.sample.latest).length) this.metrics(c.sample,Wire.number(c.system,'cores'))
       if (!selected) {
-        Button({type:ButtonType.Normal}) {
-          Row({space:Tokens.spaceS}) {
-            SymbolGlyph($r('sys.symbol.externaldrive')).fontSize('15vp').fontColor([Colors.link])
-            Text(tr('storage_map_title')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
-              .fontWeight(FontWeight.Medium).fontColor(Colors.link).layoutWeight(1)
-            SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
-          }.width('100%').constraintSize({minHeight:Tokens.controlBar}).padding({left:Tokens.spaceM,right:Tokens.spaceM})
-        }.width('100%').padding(0).backgroundColor(Colors.control).borderRadius(Tokens.radiusControl)
-          .onClick(() => { Haptics.tap(); this.onStorageMap(c.row); }).id('machines.storage_map.'+c.row.id)
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+          Button({type:ButtonType.Normal}) {
+            Row({space:Tokens.spaceS}) {
+              SymbolGlyph($r('sys.symbol.externaldrive')).fontSize('15vp').fontColor([Colors.link])
+              Text(tr('storage_map_title')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontWeight(FontWeight.Medium).fontColor(Colors.link).layoutWeight(1)
+              SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
+            }.width('100%').constraintSize({minHeight:Tokens.controlBar}).padding({left:Tokens.spaceM,right:Tokens.spaceM})
+          }.constraintSize({ minWidth: 130 }).flexGrow(1).padding(0).backgroundColor(Colors.control).borderRadius(Tokens.radiusControl)
+            .onClick(() => { Haptics.tap(); this.onStorageMap(c.row); }).id('machines.storage_map.'+c.row.id)
+          if (c.online && !c.pending && this.model.features.includes('terminal_panes')) {
+            Button({type:ButtonType.Normal}) {
+              Row({space:Tokens.spaceS}) {
+                SymbolGlyph($r('sys.symbol.code')).fontSize('15vp').fontColor([Colors.link])
+                Text(tr('terminals_title')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+                  .fontWeight(FontWeight.Medium).fontColor(Colors.link).layoutWeight(1)
+                SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
+              }.width('100%').constraintSize({minHeight:Tokens.controlBar}).padding({left:Tokens.spaceM,right:Tokens.spaceM})
+            }.constraintSize({ minWidth: 130 }).flexGrow(1).padding(0).backgroundColor(Colors.control).borderRadius(Tokens.radiusControl)
+              .onClick(() => { Haptics.tap(); this.onTerminals(c.row); }).id('machines.terminals.'+c.row.id)
+          }
+        }.width('100%')
       }
     }.width('100%').padding(14).alignItems(HorizontalAlign.Start).backgroundColor(Colors.card(this.selected !== undefined)).borderRadius(PhoneStyle.cardRadius)
       .border({width:c.alerts.length ? 0.8 : PhoneStyle.surfaceEdgeWidth(0.5),
@@ -885,6 +899,12 @@ export struct MachineDirectory {
             const row = c.row;
             if (this.canViewScreen(row)) this.onComputer(row);
           }).id('machines.screen')
+      }
+      if (c.online && !c.pending && this.model.features.includes('terminal_panes')) {
+        Button(tr('terminals_title')).attributeModifier(ButtonStyles.secondary)
+          .constraintSize({ minWidth: Tokens.minimumInput }).flexGrow(1)
+          .onClick(() => { if (this.active && this.selected?.key() === c.row.key()) { Haptics.tap(); this.onTerminals(c.row); } })
+          .id('machines.terminals')
       }
       Button(tr('phone_machine_manage')).attributeModifier(ButtonStyles.secondary)
         .constraintSize({ minWidth: Tokens.minimumInput }).flexGrow(1)

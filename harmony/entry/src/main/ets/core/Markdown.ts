@@ -1,5 +1,11 @@
 /** A small, dependency-free Markdown tree for chat and resource text. */
 const SLOT_OPEN_MARK: string = '\uE010';
+const MATH_URI_PREFIX: string = 'persona-math:';
+
+function decodePersonaMathUri(uri: string): string | undefined {
+  if (!uri || !uri.startsWith(MATH_URI_PREFIX)) return undefined;
+  try { return decodeURIComponent(uri.slice(MATH_URI_PREFIX.length)); } catch (_) { return undefined; }
+}
 const SLOT_CLOSE_MARK: string = '\uE011';
 
 function extractSlotMarker(value: string): { clean: string; slotId: string } {
@@ -16,7 +22,7 @@ function extractSlotMarker(value: string): { clean: string; slotId: string } {
   const cleanBefore = before.endsWith(' ') ? before.slice(0, -1) : before;
   return { clean: cleanBefore + after, slotId: id };
 }
-export type MarkdownInlineKind = 'text' | 'bold' | 'italic' | 'code' | 'link' | 'file' | 'image';
+export type MarkdownInlineKind = 'text' | 'bold' | 'italic' | 'code' | 'link' | 'file' | 'image' | 'math';
 export type MarkdownBlockKind = 'paragraph' | 'heading' | 'code' | 'rule' | 'quote' | 'list' | 'list-item' | 'table' | 'raw';
 
 // System body, the rounded MarkdownUI 17-point ScaledMetric, and the CJK fallback's measured advance.
@@ -328,6 +334,7 @@ export function markdownCodeSelection(nodes: readonly MarkdownInline[], start: n
     for (const node of parts) {
       if (node.kind === 'code') code(node, node.text);
       else if (node.kind === 'text') prose(node.text);
+      else if (node.kind === 'math') prose(node.text);
       else if (node.kind === 'image') prose(markdownInlineText(node.children));
       else if (node.kind === 'file') {
         const label = markdownInlineText(node.children);
@@ -616,7 +623,9 @@ export function parseInlineMarkdown(value: string): MarkdownInline[] {
       if (candidate) {
         const source = imagePrefix ? value.slice(index, candidate.end) : candidate.source;
         flush();
-        if (imagePrefix && localImageDestination(candidate.url)) nodes.push(new MarkdownInline('image', '', candidate.url, parseInlineMarkdown(candidate.label), source));
+        const mathTex = imagePrefix ? decodePersonaMathUri(candidate.url) : undefined;
+        if (mathTex !== undefined) nodes.push(new MarkdownInline('math', mathTex, candidate.url, parseInlineMarkdown(candidate.label), source));
+        else if (imagePrefix && localImageDestination(candidate.url)) nodes.push(new MarkdownInline('image', '', candidate.url, parseInlineMarkdown(candidate.label), source));
         else if (!imagePrefix && safeHttpUrl(candidate.url)) nodes.push(new MarkdownInline('link', '', candidate.url, parseInlineMarkdown(candidate.label), source));
         else if (!imagePrefix && (markdownFilePath(candidate.url) || localImageDestination(candidate.url))) nodes.push(new MarkdownInline('file', '', candidate.url, parseInlineMarkdown(candidate.label), source));
         else appendPlain(nodes, source);
@@ -857,7 +866,7 @@ export function parseMarkdown(source: string, extractSlots: boolean = false): Ma
 export function markdownInlineText(nodes: MarkdownInline[]): string {
   let result = '';
   for (const node of nodes) {
-    if (node.kind === 'text' || node.kind === 'code') result += node.text;
+    if (node.kind === 'text' || node.kind === 'code' || node.kind === 'math') result += node.text;
     else result += markdownInlineText(node.children);
   }
   return result;

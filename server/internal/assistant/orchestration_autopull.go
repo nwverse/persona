@@ -752,8 +752,9 @@ func autopullSessionUsageLimited(sess proto.Session, now time.Time) bool {
 		return false
 	}
 	reset := sess.TurnErrorResetsAt
-	if reset == nil && sess.Work != nil {
-		reset = sess.Work.ResetsAt
+	if reset == nil && sess.Work != nil && !sess.Work.ResetsAt.IsZero() {
+		r := sess.Work.ResetsAt
+		reset = &r
 	}
 	if reset != nil {
 		if !reset.After(now) {

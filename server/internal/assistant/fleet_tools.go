@@ -319,7 +319,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 			}
 		}
 		if res, ok := s.ext.CallTool(ctx, callerMachine, session, name, args, assistant); ok {
-			return res
+			return s.inboxVisibilityToolResult(ctx, machine, session, origin, name, args, res)
 		}
 	}
 	if !assistant && isAgentTool(name) {
