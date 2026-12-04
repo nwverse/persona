@@ -27,6 +27,13 @@ personad notify 'Deployment failed' 'Verification exited 1' --error --strict \
   --deployment-failure '{"todo_id":"todo_deployment","batch":"batch-1","stage":"verify","log":"/tmp/deployment.log","prs":["https://github.com/example/app/pull/42"],"fingerprint":"verify-exit-1","summary":"Verification exited 1"}'
 ```
 
+The batch runner must obtain `todo_id` from optional local configuration, never a task literal in its script.
+For example, read `PERSONA_DEPLOY_FAILURE_WAKE_TODO_ID` from the runner's configured environment, trim it, and skip
+failure reporting when unset or empty. That default retains phone-only notifications. An operator can pass the
+variable for one validation invocation without changing the service timer. Keep actual local task IDs out of the
+repository. A closed task returns `unowned`; continuous deployment supervision therefore needs an open deployment
+task with an active Agent binding, rather than reusing a completed task.
+
 `todo_id` is the registered deployment task, not a PR author's task or an arbitrary recipient. The manager requires an
 active Agent binding on the authenticated reporting node's machine. A missing, closed, released or cross-machine task
 keeps the device notification and does not wake anyone. A matched task wakes its recorded supervisor (the main
