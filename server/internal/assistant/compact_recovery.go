@@ -354,6 +354,14 @@ func (s *Service) compactRecoveryContext(ctx context.Context, p ContextParams) C
 	} else if pins := s.compactRecoveryPins(ctx, p); len(pins) > 0 {
 		data.Pins = pins
 	}
+	if p.RecoveryOnly {
+		if entry, ok := s.conversationTopicsRecoveryEntry(ctx, p.MachineID, p.SessionID); ok {
+			state := make([]prompts.RecoveryEntry, 0, len(data.State)+1)
+			state = append(state, entry)
+			state = append(state, data.State...)
+			data.State = state
+		}
+	}
 	return ContextResult{RecoveryID: p.RecoveryID, Recovery: assembleCompactRecovery(answerLanguage(s.hello(ctx).Locale), p.RecoveryID, data, budget)}
 }
 
