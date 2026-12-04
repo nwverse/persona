@@ -1,7 +1,10 @@
 {
-  "title": "Task Workspace",
+  "title": "Tasks",
   "refresh": "Refresh",
   "new_task": "New task",
+  "new_task_short": "New",
+  "resize_label": "Resize task sidebar",
+  "resize_title": "Drag or use arrow keys to resize; double-click or Enter to reset",
   "search_placeholder": "Search tasks…",
   "grouping_label": "Group by",
   "grouping_direction": "Direction",

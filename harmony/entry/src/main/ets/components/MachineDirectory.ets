@@ -22,6 +22,15 @@ import { nativeEnvironment } from '../platform/NativeEnvironment';
 import { MachineChart } from './MachineChart';
 import { MachineSubscriptionUsage,SubscriptionAccount } from '../models/MachineSubscriptionUsage';
 import { MachineSubscriptionCards } from './MachineSubscriptionCards';
+import { parseCoreUsages } from '../core/MachineOps';
+import {
+  MachineClipboardSection,
+  MachineComputerControlSection,
+  MachineCoreBarsCard,
+  MachineDesktopSection,
+  MachineEngineSection,
+  MachineNodeDoctorSection
+} from './MachineOpsSections';
 
 const MARKS: Record<string,Resource> = {
   'macos':$r('app.media.machine_os_macos'), 'ubuntu':$r('app.media.machine_os_ubuntu'), 'debian':$r('app.media.machine_os_debian'),
@@ -156,6 +165,7 @@ export struct MachineDirectory {
   @Event onManage: () => void = () => {};
   @Event onMachine: (row: ResourceRow) => void = () => {};
   @Event onComputer: (row: ResourceRow) => void = () => {};
+  @Event onComputerUnlock: (row: ResourceRow) => void = () => {};
   @Event onDetails: (row: ResourceRow) => void = () => {};
   @Event onSession: (row: ResourceRow) => void = () => {};
   @Event onStorageMap: (row: ResourceRow) => void = () => {};
@@ -844,6 +854,9 @@ export struct MachineDirectory {
   @Builder monitor() {
     Column({space:Tokens.inset}) {
       if (this.liveTiles.length) this.liveGrid()
+      if (this.cards[0]?.online && this.detailSample && parseCoreUsages(this.detailSample.latest).length > 1) {
+        MachineCoreBarsCard({ cores: parseCoreUsages(this.detailSample.latest), elevated: this.selected !== undefined })
+      }
       Row({space:2}) {
         ForEach(RANGE_LABELS,(key:string,i:number) => {
           Button({type:ButtonType.Normal}) {
@@ -940,6 +953,55 @@ export struct MachineDirectory {
             ListItem() { this.monitor() }
             ListItem() { this.section(tr('system')) }
             ListItem() { this.systemCard(this.cards[0]) }
+            if (this.cards[0].row.isLinuxDesktop()) {
+              ListItem() {
+                MachineDesktopSection({
+                  model: this.model,
+                  row: this.cards[0].row,
+                  online: this.cards[0].online,
+                  onOpenVnc: (row: ResourceRow): void => {
+                    const owner = this.model.directoryOwnerFor(row);
+                    if (this.active && this.selected?.key() === row.key() && !!owner && owner.connected && !owner.demo) {
+                      this.onComputer(row);
+                    }
+                  }
+                })
+              }
+            } else {
+              ListItem() {
+                MachineComputerControlSection({
+                  model: this.model,
+                  row: this.cards[0].row,
+                  online: this.cards[0].online,
+                  onOpenScreen: (row: ResourceRow, unlock: boolean): void => {
+                    if (unlock) this.onComputerUnlock(row);
+                    else this.onComputer(row);
+                  }
+                })
+              }
+            }
+            ListItem() {
+              MachineClipboardSection({
+                model: this.model,
+                row: this.cards[0].row,
+                online: this.cards[0].online
+              })
+            }
+            ListItem() {
+              MachineNodeDoctorSection({
+                model: this.model,
+                row: this.cards[0].row,
+                online: this.cards[0].online
+              })
+            }
+            ListItem() {
+              MachineEngineSection({
+                model: this.model,
+                row: this.cards[0].row,
+                online: this.cards[0].online,
+                onUpdated: (): void => this.sync(true)
+              })
+            }
           } else if (this.loading) ListItem() { LoadingProgress().width(28).height(28) }
           else ListItem() { Text(tr('machine_time_unavailable')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).padding(14) }
         } else {

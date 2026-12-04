@@ -178,6 +178,12 @@ func (tb *treeBuild) directionSessionGroups(ctx context.Context, cfg Settings) (
 		return nil, time.Time{}, err
 	}
 	groups := look.sessionRows(ctx, placed)
+	tb.result.computers = look.computer
+	for _, err := range look.failed {
+		if !errors.Is(err, ErrNoDevice) {
+			tb.result.partial = true
+		}
+	}
 	return groups, look.wake(tb.now), nil
 }
 
