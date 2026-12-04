@@ -1311,6 +1311,59 @@ A central list with a seam takes no new name. `server/internal/archguard/central
 - **The mock hub too**: `scripts/mock/mock_hub_switches.py` uses the same module for the mock hub's switch freeze
   (`docs/operations/testing.md` "Mock hub domains").
 
+## The assistant root package
+
+Package `assistant`, `server/internal/assistant` without its subpackages, held 1,055 source files and 1,941 test
+files in December 2026: 0.41M source lines and 0.66M test lines, up from about 38,000 lines in early November, mostly
+through new files. Go compiles a package's tests as one binary, so every change there, and every `go test -run` of a
+single test, compiles all 1.07M lines: about a minute and 17 GiB of memory each time on a 32-core Linux machine,
+half of it single-threaded, and a few Agent lanes on one machine run out of memory. The way out is components with
+packages of their own (#22545); meanwhile the root package only shrinks.
+
+- **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
+  package from its source, every file whatever its build constraints, against
+  `server/internal/archguard/testdata/assistant_root.txt`. Source files, test files and `Service` fields may not rise.
+  The `Service` fields are the ones declared in `type Service struct` (an embedded type counts once); fields of the
+  state structs it holds (`kbState`, the books) are not counted, and the line counts hold those once they turn hard.
+  `Service` methods and source and test lines are printed only; the line counts turn hard once the platform base and
+  the first component land (#22547). With `CI_BASE_SHA`, which check-fast's diff mode sets, the counts are held to the
+  merge base's too, the message names the new files or fields, and the baseline may rise only by the allowances that
+  landed (a fold). A
+  count that falls passes with a notice: `python3 scripts/ci/lower_baselines.py --only assistant-root` lowers the
+  baseline ("Count ratchets" in `docs/operations/testing.md`).
+- **Where new code goes**, in this order:
+  1. a module, when it passes #13430's membership test (`docs/architecture/core-and-modules.md`: the owner can say "I
+     never use this" and the core still works);
+  2. else its component package, `server/internal/assistant/<component>`. A component owns its state and declares the
+     `Host` interface it needs from the rest; the root implements it and registers the component's entries through
+     `server/internal/assistant/kernel/seam` ("Registering a domain's entries"). A new component may start with a small `Host` of its own (the
+     store and the language, say) and switch to `platform.Base` once the platform base from #22547 lands;
+  3. else open an issue for a new component. Never the root.
+
+  A test of code that stays in the root goes into the existing test file of what it tests. Wiring a new component
+  takes a root file (`<component>_wire.go`) and a `Service` field holding it; the PR that adds them moves at least as
+  many root files and fields into the component, so the counts do not rise, unless an `issue-N` row reserved the room
+  the day the ratchet landed.
+- **Components on their way**: `assistant/ownerwords`, the owner's words (#22393): its wiring file
+  `ownerwords_wire.go` and its `Service` field `ownerwords` (another package's type, such as `*ownerwords.Component`,
+  so its own fields are not counted) are reserved as `issue-22393` rows, and those exact names are the room; `assistant/knowledge`, the first component, with the platform base (#22547); the Task Kernel's application
+  code under `assistant/task/taskapp` (the name is being confirmed in #19908).
+- **Allowances**: the PRs open the day the ratchet landed keep their room.
+  `server/internal/archguard/testdata/assistant_root_pending.txt` has a row `<key> <ref> <name>` for each file or
+  `Service` field one adds, ref the PR's number, or `issue-N` for room an issue reserved (#22393's wiring file and
+  field). A row raises its key's limit by one only while its name is in the tree. Rows come off:
+  `python3 scripts/test/assistant_root_pending.py fold --write`, on `main`, moves a landed row into the baseline (the
+  limit stays) and drops one whose PR closed without it. The file's `cutoff` line is the highest issue or PR number
+  the day the ratchet landed. A PR numbered at most the cutoff that has no row asks for one in #7891 with its number
+  and the file or field names; once granted there, the PR adds the rows itself, with its number as the ref and a link
+  to the grant, and the ratchet takes a new row only for such a PR and a name the merge base lacks. A later PR gets
+  none: its new code goes into a component. The one exception is a row the owner granted in an issue comment, named in
+  the row's fourth column as `grant-<issue>-<comment id>` (`src_files 22626 owner_messages_wire.go grant-22545-7410414641`):
+  it passes after the cutoff, for an issue, and for a file that landed before the rows caught it.
+- **Landing it**: `python3 scripts/test/assistant_root_pending.py pending --write` writes the rows and the baseline;
+  it refuses unless the checkout's root package is `main`'s. A root file or field that lands on `main` between that
+  run and the ratchet's merge is in neither, and fails `main`: run it again on the rebased branch right before merging.
+
 ## Key flows
 
 ### Starting a session

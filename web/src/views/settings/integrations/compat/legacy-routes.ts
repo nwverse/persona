@@ -1,51 +1,22 @@
-// Settings integration views and their URL compatibility across the Labs switch.
-import { isLegacyIntegrationTab, parseSettingsPath, splitSettingsOwner, type LegacyIntegrationTab } from "../../lib/deep-links";
-import { decodeURIComponentSafe } from "../../lib/uri";
-import { SUB } from "../../lib/settings-href";
-import { INTEGRATION_FILTER_CAPABILITIES, type IntegrationFilterCapability } from "../../lib/integrations-projection-wire";
-
-export { isLegacyIntegrationTab, parseSettingsPath } from "../../lib/deep-links";
-
-export type IntegrationFilter = "all" | IntegrationFilterCapability;
-export type DataFlowTab = "overview" | "rules" | "sources";
-export type IntegrationScope = { kind: "current" } | { kind: "owned"; manager: string };
-
-export type IntegrationView =
-  (
-    | { kind: "list" | "catalog" | "markets" | "sent" | "unavailable" }
-    | { kind: "data-flow"; tab?: DataFlowTab }
-    | { kind: "builtin" | "extension" | "channel" | "connector"; id: string }
-    | { kind: "page"; id: string; ui: string }
-    | { kind: "source"; state: string }
-    | { kind: "item"; market: string; id: string }
-  ) & { prefill?: string };
-
-export interface IntegrationsRoute {
-  scope: IntegrationScope;
-  view: IntegrationView;
-  filter: IntegrationFilter;
-}
+// Inbound integration bookmarks and the temporary return path to the legacy Settings pages.
+import { isLegacyIntegrationTab, parseSettingsPath, splitSettingsOwner, type LegacyIntegrationTab } from "../../../../lib/deep-links";
+import { decodeURIComponentSafe } from "../../../../lib/uri";
+import {
+  SUB, integrationHref, integrationManager, integrationQuery, integrationScope, unifiedSub, withOwner,
+  type DataFlowTab, type IntegrationFilter, type IntegrationsRoute, type IntegrationView,
+} from "../../../../lib/settings-href";
 
 type IntegrationTab = "integrations" | LegacyIntegrationTab;
 type ViewAddress = { view: IntegrationView; owner?: string };
 
 const BUILTIN_IDS = new Set(["mail", "feishu-bot", "lark", "imessage", "github", "larkcli"]);
 const BUILTIN_CHANNEL_IDS = new Set(["apps", "voice", "feishu-mention", "feishu"]);
+const CONNECTOR_ANCHORS = new Map([["#lark", "lark"], ["#sent", "-sent"]]);
+// Keep the URL vocabulary exhaustive without adding the projection decoder to Settings preloads.
+const URL_FILTERS = { all: true, channels: true, data: true, tools: true } satisfies Record<IntegrationFilter, true>;
 
 export function isIntegrationTab(tab: string | null): tab is IntegrationTab {
   return tab === "integrations" || isLegacyIntegrationTab(tab);
-}
-
-export function integrationScope(manager?: string | null): IntegrationScope {
-  return manager ? { kind: "owned", manager } : { kind: "current" };
-}
-
-export function integrationManager(scope: IntegrationScope): string | undefined {
-  return scope.kind === "owned" ? scope.manager : undefined;
-}
-
-export function normalizeIntegrationFilter(value: string | null | undefined): IntegrationFilter {
-  return INTEGRATION_FILTER_CAPABILITIES.find((capability) => capability === value) ?? "all";
 }
 
 export function normalizeDataFlowTab(value: string | null | undefined): DataFlowTab | undefined {
@@ -131,7 +102,7 @@ export function decodeIntegrationsRoute(
   tab: IntegrationTab,
   sub: string | null,
   query = new URLSearchParams(),
-  pathOwner?: string,
+  { pathOwner, actionOwner, hash }: { pathOwner?: string; actionOwner?: string; hash?: string } = {},
 ): IntegrationsRoute {
   if (tab === "extensions" && (sub === "-channels" || sub?.startsWith("-channels/"))) {
     tab = "channels";
@@ -146,15 +117,20 @@ export function decodeIntegrationsRoute(
     : null;
   const useHint = hinted?.tab === tab && unifiedSub(legacyView(hinted.tab, hinted.sub ?? "").view) === unifiedSub(parsed.view);
   const rawView = useHint ? hint!.view : parsed.view;
-  const queryFlow = normalizeDataFlowTab(query.get("flow"));
+  const queryFlow = normalizeDataFlowTab(query.get("flow"))
+    ?? (hash === "#inbox-todo-forward" || hash === "#sent" ? "rules" : undefined);
   const view: IntegrationView = rawView.kind === "data-flow" && !rawView.tab && queryFlow
     ? { ...rawView, tab: queryFlow }
     : rawView;
-  const filter = query.has("filter") ? normalizeIntegrationFilter(query.get("filter")) : defaultFilter(tab, view);
+  const requestedFilter = query.get("filter");
+  const filter = requestedFilter === null ? defaultFilter(tab, view)
+    : Object.hasOwn(URL_FILTERS, requestedFilter) ? requestedFilter as IntegrationFilter : "all";
   const owners = new Set([...query.getAll("manager"), pathOwner, parsed.owner, useHint ? hint!.owner : undefined].filter(Boolean));
+  const [owner] = owners;
+  // The action owner is a claim too, even when its successful destination would follow the current assistant.
+  if (actionOwner) owners.add(actionOwner);
   if (owners.size > 1) return { scope: integrationScope(), view: { kind: "unavailable" }, filter };
 
-  const [owner] = owners;
   const values = query.getAll("set");
   return {
     scope: integrationScope(owner),
@@ -164,7 +140,7 @@ export function decodeIntegrationsRoute(
 }
 
 /** Decode every supported bookmark before any decision about the assistant's Labs mode. */
-export function readIntegrationsAddress(search: string, path = "/settings"): { tab: IntegrationTab; route: IntegrationsRoute } | null {
+export function readIntegrationsAddress(search: string, path = "/settings", hash = "", actionOwner?: string) {
   const query = new URLSearchParams(search);
   // Keep a path's owner separate so a conflicting query or item owner cannot overwrite it.
   const pathRoute = parseSettingsPath(path);
@@ -173,27 +149,31 @@ export function readIntegrationsAddress(search: string, path = "/settings"): { t
   if (!isIntegrationTab(tab)) return null;
   const sub = rawTab === "sent" ? "-sent"
     : pathRoute?.sub ?? query.get(SUB[tab]!) ?? (tab === "extensions" ? query.get("plugin") : null);
-  return { tab, route: decodeIntegrationsRoute(tab, sub, query, pathRoute?.manager) };
+  const anchorSub = tab === "integrations" && hash === "#inbox-todo-forward" ? "-sources"
+    : tab === "integrations" || tab === "connectors" ? CONNECTOR_ANCHORS.get(hash) : undefined;
+  return {
+    tab,
+    route: decodeIntegrationsRoute(tab, sub || anchorSub || null, query, { pathOwner: pathRoute?.manager, actionOwner, hash }),
+    anchoredItem: !sub && Boolean(anchorSub),
+  };
 }
 
-const withOwner = (id: string, owner?: string) => owner ? `${id}@${owner}` : id;
+/** A Settings action uses a local path, including the relative settings_url form sent by older hubs. */
+export function readIntegrationsLink(href: string, actionOwner?: string) {
+  const parts = /^(\/?settings(?:\/[^?#]*)?)(\?[^#]*)?(#.*)?$/.exec(href);
+  if (!parts) return null;
+  const [, rawPath = "", search = "", hash = ""] = parts;
+  const path = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+  const address = readIntegrationsAddress(search, path, hash, actionOwner);
+  return address && { ...address, path, search, hash };
+}
 
-function unifiedSub(view: IntegrationView, owner?: string): string | null {
-  switch (view.kind) {
-    case "list":
-    case "unavailable": return null;
-    case "sent": return withOwner("-sent", owner);
-    case "catalog": return "-market";
-    case "markets": return "-markets";
-    case "item": return `-market/${view.market}/${withOwner(view.id, owner)}`;
-    case "page": return `ext:${withOwner(view.id, owner)}/ui/${view.ui}`;
-    case "data-flow": return withOwner("-sources", owner);
-    case "source": return `${withOwner("-sources", owner)}/${encodeURIComponent(view.state)}`;
-    case "extension": return `ext:${withOwner(view.id, owner)}`;
-    case "builtin":
-    case "channel":
-    case "connector": return `${view.kind}:${withOwner(view.id, owner)}`;
-  }
+export function larkSettingsBackHref(href?: string): string {
+  if (!href) return integrationHref({ kind: "builtin", id: "feishu-bot" });
+  const link = readIntegrationsLink(href);
+  if (!link || link.route.view.kind === "unavailable") return href;
+  const { scope, view, filter } = link.route;
+  return integrationHref(view, integrationManager(scope), filter) + link.hash;
 }
 
 /** The tab and item the previous Settings implementation understands. */
@@ -216,15 +196,15 @@ export function legacyIntegrationTarget({ scope, view, filter }: IntegrationsRou
   }
 }
 
-export function integrationQuery(route: IntegrationsRoute, unified: boolean): URLSearchParams {
+export function integrationDisplayQuery(route: IntegrationsRoute, unified: boolean): URLSearchParams {
+  if (unified) return integrationQuery(route);
   const { scope, view, filter } = route;
   const owner = integrationManager(scope);
-  const { tab, sub }: { tab: IntegrationTab; sub: string | null } = unified
-    ? { tab: "integrations", sub: unifiedSub(view, owner) } : legacyIntegrationTarget(route);
+  const { tab, sub } = legacyIntegrationTarget(route);
   const query = new URLSearchParams({ tab });
   if (owner) query.set("manager", owner);
   if (sub) query.set(SUB[tab]!, sub);
-  if (!unified && isLegacyIntegrationTab(tab) && legacyView(tab, sub ?? "").view.kind !== view.kind) {
+  if (legacyView(tab, sub ?? "").view.kind !== view.kind) {
     const hint = unifiedSub(view);
     if (hint) query.set("integration", hint);
   }
@@ -232,14 +212,4 @@ export function integrationQuery(route: IntegrationsRoute, unified: boolean): UR
   if (view.kind === "data-flow" && view.tab) query.set("flow", view.tab);
   if (view.prefill !== undefined) query.set("set", view.prefill);
   return query;
-}
-
-/** Shareable objects also carry the owner syntax understood by a Web client from before the `manager` parameter. */
-export function integrationHref(route: IntegrationsRoute, unified = true): string {
-  return `/settings?${integrationQuery(route, unified)}`;
-}
-
-export function isIntegrationDetailRoute(view: IntegrationView): boolean {
-  return view.kind === "builtin" || view.kind === "extension" || view.kind === "channel" ||
-    view.kind === "connector" || view.kind === "source";
 }

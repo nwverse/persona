@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/clipshare"
 	"github.com/nwverse/persona/server/internal/node/machdiag"
@@ -157,6 +158,8 @@ type Node struct {
 	managed managedLaunchers
 	// external is registered only by this node's trusted local configuration.
 	external *externalAdapterRegistry
+	// repoAdapters holds the machine-local repository registrations read at startup.
+	repoAdapters *repoAdapterRegistry
 	// externalStarts contains cancelable initialization only, never the lifetime of an established conversation.
 	externalStarts externalStarts
 	// startOps tracks in-flight and completed op_ids for new-Agent starts (start_op.go, #10674).
@@ -243,6 +246,10 @@ type Node struct {
 	lastList            string                            // serialized last sessions.changed payload
 	sessionProbeList    []proto.Session                   // latest complete visible list, for sessions.exists
 	sessionProbeAt      time.Time                         // when sessionProbeList finished building
+	gateClosedSince     time.Time                         // when sessionListingPending was armed on this connection
+	gateDropLogAt       time.Time                         // last rate-limited closed-gate drop log
+	gateDropCount       int                               // suppressed publishes since last closed-gate log
+	gateLoggedDrop      bool                              // whether a closed-gate drop was logged on this connection
 	sent                sentList                          // the last sessions.changed as written, not written twice (sessions_sent.go)
 	listRows            atomic.Int32                      // rows the last sessionList gathered before its keep pass: the next one's size
 	lastRevs            map[string]int64                  // session id -> rev as last pushed (sessions.changed or sessions.revs)
@@ -600,6 +607,9 @@ func New(version string) (*Node, error) {
 	if n.external, err = loadExternalAdapterRegistry(); err != nil {
 		n.logger.Printf("external adapter: configuration unavailable")
 	}
+	if n.repoAdapters, err = loadRepoAdapterRegistry(dir); err != nil {
+		n.logger.Printf("repository adapter configuration rejected: %v", err)
+	}
 	if n.uid, err = LoadMachineUID(dir); err != nil {
 		n.logger.Printf("machine uid: %v", err) // the hubs then treat this computer as theirs alone
 	}
@@ -648,6 +658,12 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	n.sessionConfigReady = make(chan struct{})
 	n.assistantConfigReady = make(chan struct{})
 	n.sessionListingPending.Store(true)
+	n.mu.Lock()
+	n.gateClosedSince = time.Now()
+	n.gateDropLogAt = time.Time{}
+	n.gateDropCount = 0
+	n.gateLoggedDrop = false
+	n.mu.Unlock()
 	n.peer = rpc.New("n", w)
 	n.peer.ReadLimit = nodeproto.RPCReadLimit
 	// What the node sends hides the values handed to Agent starts (secretenv.go): every line, as it goes out.
@@ -1671,6 +1687,15 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		installing, installErr := n.herdrInstalling() // herdrinstall.go
 		return map[string]any{"running": running, "known": known, "installing": installing, "install_error": installErr}, nil
 	case "connector.list", "connector.chats", "connector.older", "connector.changes", "connector.search": // this Mac's own data (connectors.go)
+		// The legacy direct connector.* names predate builtin_programs. For imessage an installed package that took
+		// over the built-in id answers first while it runs with a live lease (#16271); with no host or no running
+		// package the built-in reader answers exactly as before (connectors.go). No new method label is added: the
+		// hand-off stays inside this existing branch.
+		if ph := n.pluginHostIfAny(); ph != nil {
+			if out, ok, err := ph.callHandoff(ctx, imessagewire.ID, method, params); ok {
+				return out, err
+			}
+		}
 		return localConnector(ctx, method, params)
 	case "credential.gh_token": // the GitHub connector's token from this machine's gh login (credential.go)
 		var c struct {
@@ -3794,6 +3819,7 @@ func (n *Node) info(ctx context.Context) proto.NodeInfo {
 		EngineHosts:        &choice, // this node takes sets in engine.use (the hub then sends it hosts and default)
 		MachineUID:         n.uid,
 		BuiltinPrograms:    builtinProgramsInfo(),
+		BuiltinHandoffs:    builtinHandoffsInfo(),
 		Clipboard:          clipshare.Support(),
 		ClaudePlugin:       n.claudePluginStatus(),
 		Instance:           processInstance(),

@@ -270,6 +270,9 @@ func TestKeylessNotifyCooldownDedup(t *testing.T) {
 // related key is empty after trimming and therefore uses it.
 func TestExplicitKeyAndNonAskedBypassKeylessCooldown(t *testing.T) {
 	h, f := gradingHub(t)
+	if err := h.push.setPushGrading(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
 	attempts := gradingAttempts(h)
 	for range 2 {
 		n := keylessNotify("m1", "s1", "Done", "all green")
