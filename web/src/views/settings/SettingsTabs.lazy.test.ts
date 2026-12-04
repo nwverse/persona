@@ -53,17 +53,13 @@ describe("the Extensions and Connectors pages boundary", () => {
     }
   });
 
-  it("draws both pages in Settings through lazyPage", () => {
+  it("mounts only the lazy Integrations page in Settings", () => {
     const settings = readFileSync(new URL("../Settings.tsx", import.meta.url), "utf8");
-    expect(settings).toMatch(/const Extensions = lazyPage\(\(\) => import\("\.\/settings\/Extensions"\)\.then\(\(m\) => m\.Extensions\)\)/);
-    expect(settings).toMatch(/const Connectors = lazyPage\(\(\) => import\("\.\/settings\/Connectors"\)\.then\(\(m\) => m\.Connectors\)\)/);
-    expect(settings).toMatch(/const ChannelList = lazyPage\(\(\) => import\("\.\/settings\/Channels"\)/);
-    expect(settings).not.toMatch(/^import\s[^;]*from "\.\/settings\/Channels"/m);
+    expect(settings).not.toMatch(/"\.\/settings\/(?:Extensions|Connectors|Channels)"/);
     expect(settings).toMatch(/const Integrations = lazyPage\(\(\) => import\("\.\/settings\/Integrations"\)\.then\(\(m\) => m\.Integrations\)\)/);
-    // the pages render through these in Settings.navigation / Settings.groups tests (loadPages)
   });
 
-  it("lazily loads SourcesUI in Settings and Integrations without statically importing SourcesUI or SourcesGraph", () => {
+  it("lazily loads SourcesUI in Integrations without statically importing SourcesUI or SourcesGraph", () => {
     const settings = readFileSync(new URL("../Settings.tsx", import.meta.url), "utf8");
     const integrations = readFileSync(new URL("./Integrations.tsx", import.meta.url), "utf8");
     const detail = readFileSync(new URL("./IntegrationDetail.tsx", import.meta.url), "utf8");
@@ -71,7 +67,7 @@ describe("the Extensions and Connectors pages boundary", () => {
     expect(settings).not.toMatch(staticSources);
     expect(integrations).not.toMatch(staticSources);
     expect(detail).not.toMatch(staticSources);
-    expect(settings).toMatch(/lazyPage\(\(\) => import\("\.\/subscriptions\/SourcesUI"\)\.then\(\(m\) => m\.SourcesUI\)\)/);
+    expect(settings).not.toMatch(/subscriptions\/SourcesUI/);
     expect(integrations).toMatch(/lazyPage\(\(\) => import\("\.\.\/subscriptions\/SourcesUI"\)\.then\(\(m\) => m\.SourcesUI\)\)/);
   });
 

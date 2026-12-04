@@ -12,7 +12,6 @@ import { ASSISTANT_LABS, TERMINAL_LABS_ID, type LabId } from "../../lib/labs-cat
 import { useLabsState } from "../../lib/labs-seen";
 import { markLabsSeen } from "../../lib/labs-seen-write";
 import { agentsHighlightsLabsSource } from "../../lib/labs-agents-highlights";
-import { integrationsV2LabsSource } from "../../lib/labs-integrations-v2";
 import { getTasksKernelState, subscribeTasksKernelState, tasksKernelLabsSource } from "../../lib/labs-tasks-kernel";
 import { SIDEBAR_KEEP_PLACE_ID, sidebarKeepPlaceLabsSource } from "../../lib/labs-sidebar-keep-place";
 import { SIDEBAR_MAIN_TASKS_ID, sidebarMainTasksLabsSource } from "../../lib/labs-sidebar-main-tasks";
@@ -42,7 +41,6 @@ const mainTasks = sidebarMainTasksLabsSource();
 const assistantSources = {
   todos_v2: todosV2LabsSource,
   tasks_kernel: tasksKernelLabsSource,
-  integrations_v2: integrationsV2LabsSource,
   timeline_highlights: timelineHighlightsLabsSource,
   agents_highlights: agentsHighlightsLabsSource,
 };

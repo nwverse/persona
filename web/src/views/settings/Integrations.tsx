@@ -1099,7 +1099,6 @@ function IntegrationsForManager({
         target={target}
         model={model}
         prefill={prefill}
-        integrationsV2={true}
         onBack={detailBack}
         onClose={detailClose}
         onUnavailableBack={headerBack ? undefined : detailBackAction}

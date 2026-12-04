@@ -6,7 +6,7 @@ import { LOCAL_SHORTCUTS, SHORTCUTS } from "../../lib/shortcut-catalog";
 import { enabledSettingsSearch, registeredModules } from "../../core/module-host";
 import { enabledSettingsTabs } from "../../core/module-settings";
 import { MODULE_FEATURES_ID } from "../../core/module-features";
-import { INTEGRATIONS_SETTINGS_REGISTRATION } from "./integrations-registration";
+import { integrationSearchGroups, integrationSearchKeywords } from "./integrations-registration";
 import { isLegacyIntegrationTab } from "../../lib/deep-links";
 import { tabInfo, TABS, type Tab } from "./nav";
 
@@ -267,16 +267,12 @@ function moduleSearchEntries(): SearchGroup[] {
 // What is typed and what is matched, compared without case or spaces: "timezone" finds "Time zone", "apikey" "API Key".
 const fold = (s: string) => s.toLocaleLowerCase().replace(/\s+/g, "");
 
-export const SEARCH_INDEX: SearchGroup[] = [...SHARED_INDEX, ...INTEGRATIONS_SETTINGS_REGISTRATION.searchGroups(false)];
-const UNIFIED_INDEX: SearchGroup[] = [...SHARED_INDEX, ...INTEGRATIONS_SETTINGS_REGISTRATION.searchGroups(true)];
+export const SEARCH_INDEX: SearchGroup[] = [...SHARED_INDEX, ...integrationSearchGroups()];
 
 /** The search box's matches: categories by label / hint, and page groups and settings by their heading or label.
- *  When `integrationsV2` is true, collapses `channels`/`connectors`/`extensions`/`sources` into `integrations` and remaps
- *  their indexed groups so quick search jumps directly to the unified Integrations & Extensions view.
  *  `hasWebShells` exposes the Appearance Web Shell row only when at least one web_shells extension is installed. */
 export function searchSettings(
   query: string,
-  integrationsV2 = false,
   hasInboxSources?: boolean,
   hasWebShells = false,
 ): { tabs: Tab[]; groups: SearchGroup[] } {
@@ -289,26 +285,19 @@ export function searchSettings(
     return { tabs: [], groups: [features] };
   }
   const has = (...texts: (string | undefined)[]) => texts.some((s) => s && fold(s).includes(q));
-  const unifiedVisible = INTEGRATIONS_SETTINGS_REGISTRATION.isVisible({ integrationsV2 });
-  const searchableTabs = [...TABS, ...enabledSettingsTabs().map((m) => m.key)].filter((k) =>
-    unifiedVisible ? !isLegacyIntegrationTab(k) : k !== INTEGRATIONS_SETTINGS_REGISTRATION.id,
-  );
+  const searchableTabs = [...TABS, ...enabledSettingsTabs().map((m) => m.key)].filter((k) => !isLegacyIntegrationTab(k));
   const tabMatches = (k: Tab) => {
     const info = tabInfo(k);
     if (has(info.label, info.hint)) return true;
     if (k === "appearance" && has(t("settings-nav.search_advanced_appearance"))) return true;
-    // When integrations_v2 is enabled, searching legacy tab names ("Channels", "Connectors", "Extensions", "Inbox Sources") still finds Integrations.
-    if (unifiedVisible && k === INTEGRATIONS_SETTINGS_REGISTRATION.id) {
-      return has(...INTEGRATIONS_SETTINGS_REGISTRATION.searchKeywords());
-    }
-    return false;
+    return k === "integrations" && has(...integrationSearchKeywords());
   };
-  const showSources = integrationsV2 && (hasInboxSources ?? getState().features.includes(INBOX_SOURCES_FEATURE));
-  const baseIndexed = integrationsV2 ? UNIFIED_INDEX.filter((g) => {
+  const showSources = hasInboxSources ?? getState().features.includes(INBOX_SOURCES_FEATURE);
+  const baseIndexed = SEARCH_INDEX.filter((g) => {
     if (g.sub === "-sources" || g.sub?.startsWith("-sources:")) return showSources;
     if (g.tab === "persona" && g.anchor === "inbox-todo-forward") return !showSources;
     return true;
-  }) : SEARCH_INDEX;
+  });
   const indexed: SearchGroup[] = hasWebShells
     ? [...baseIndexed, { tab: "appearance", group: t("settings-webshell.label"), anchor: "web-shell" }]
     : baseIndexed;
