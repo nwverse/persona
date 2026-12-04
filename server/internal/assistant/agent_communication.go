@@ -195,6 +195,11 @@ func (s *Service) toolAgentCommunication(ctx context.Context, machine, session s
 		if outboundTargetExcludedByVisibility(cfg.Visibility, g.Messages.Channel, g.Messages.Channel, in.Target, in.Target, page.Chat.ID, scope) {
 			return "", errors.New("recipient excluded by visibility settings")
 		}
+		// A visibility query may outlast the grant as well; do not return
+		// messages after the authorization expires while that query runs.
+		if _, err := s.agentCommunicationGrant(ctx, machine, session, in.AuthorizationID, in.Target, time.Now()); err != nil {
+			return "", err
+		}
 		page.Before = ""
 		b, err := json.Marshal(page)
 		return string(b), err

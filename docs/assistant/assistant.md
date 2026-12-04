@@ -3588,7 +3588,8 @@ returning data. Groups and everyone mentions need explicit permission; unknown c
 Sending uses the existing identity-aware connector prepare/send protocol, visibility and privacy checks,
 idempotency claim and durable sent-as-user audit. Every attempt is recorded before transport, with authorization,
 Agent, recipient, identity, content and outcome; database time records when it happened. Audit failure prevents
-delivery. Final authorization checks and delivery serialize with revocation. The topic describes the owner's
+delivery. Authorization is rechecked after audit persistence immediately before transport, and after visibility
+queries immediately before returning read results. Final authorization checks and delivery serialize with revocation. The topic describes the owner's
 purpose; it is not a semantic classifier or a guarantee that arbitrary model text stays on topic. The grant
 exposes only message sending and reading, never spending, deletion or approval actions.
 

@@ -982,6 +982,16 @@ func preparedOutboundSenderDisplay(l i18n.Lang, options []assistantwire.InboxOut
 
 func (s *Service) sendPreparedOutbound(ctx context.Context, chosen *assistantwire.InboxOutboundOption, channel, dispatchTarget, sendText, auditText, sendID string, mentions []connectorwire.OutboundMention, replyTo string, replyInThread bool, sendApproval outboundApproval) (bool, error) {
 	return s.auditedOutboundMessage(ctx, chosen.Connector, dispatchTarget, auditText, sendID, sendApproval, func() (outboundSendSettlement, error) {
+		if sendApproval.Kind == "agent_communication" {
+			// The caller holds standingMu. Audit persistence can outlast the
+			// grant, so check again at the actual transport boundary.
+			if _, err := s.agentCommunicationGrant(ctx, sendApproval.Machine, sendApproval.Session, sendApproval.ID, dispatchTarget, time.Now()); err != nil {
+				return outboundSendSettlement{}, err
+			}
+			if s.outboundSendBlocked(ctx, sendApproval.Machine, sendApproval.Session) {
+				return outboundSendSettlement{}, errors.New("this conversation cannot send outward messages")
+			}
+		}
 		var out assistantwire.InboxOutboundSendResult
 		if callErr := s.appCall(ctx, AppInbox, assistantwire.InboxOutboundSend, assistantwire.InboxOutboundSendParams{
 			Connector:      chosen.Connector,

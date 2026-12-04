@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 func communicationFixture(t *testing.T) (*inboxHub, *outboundMemoryStore, *stubSenderConnector, StandingAuthorization) {
@@ -254,5 +255,66 @@ func TestAgentCommunicationCannotIssueItsOwnGrant(t *testing.T) {
 		if err := h.checkPersonaSettingLocation(t.Context(), ToolCall{MachineID: "server", SessionID: "s1"}, personaSettingsInput{Key: key, Action: "set"}); err == nil {
 			t.Fatalf("Agent may set %s", key)
 		}
+	}
+}
+
+// communicationAuditBoundaryStore advances authorization state after persistence,
+// exercising the exact boundary between recording an attempt and contacting transport.
+type communicationAuditBoundaryStore struct {
+	*outboundMemoryStore
+	afterRecord func() error
+}
+
+func (st *communicationAuditBoundaryStore) RecordSentAsUser(ctx context.Context, row db.SentAsUser) (int64, error) {
+	id, err := st.outboundMemoryStore.RecordSentAsUser(ctx, row)
+	if err == nil {
+		err = st.afterRecord()
+	}
+	return id, err
+}
+
+func TestAgentCommunicationRechecksAfterAudit(t *testing.T) {
+	for _, change := range []string{"expired", "revoked", "disabled"} {
+		t.Run(change, func(t *testing.T) {
+			h, st, c, g := communicationFixture(t)
+			boundary := &communicationAuditBoundaryStore{outboundMemoryStore: st, afterRecord: func() error {
+				switch change {
+				case "expired":
+					g.Messages.Delegation.ExpiresAt = time.Now().Add(-time.Second)
+					return st.PutSetting(t.Context(), standingAuthorizationsKey, StandingAuthorizations{Revision: 2, Authorizations: []StandingAuthorization{g}})
+				case "revoked":
+					return st.PutSetting(t.Context(), standingAuthorizationsKey, StandingAuthorizations{Revision: 2, Authorizations: []StandingAuthorization{}})
+				default:
+					return st.PutSetting(t.Context(), agentCommunicationKey, false)
+				}
+			}}
+			h.setStore(func() Store { return boundary })
+			_, err := communicationSend(t, h, "oc_example_dm", "audit-boundary-"+change)
+			if err == nil || !strings.Contains(err.Error(), change) || len(c.sentList()) != 0 {
+				t.Fatalf("authorization %s after audit: err=%v sent=%d", change, err, len(c.sentList()))
+			}
+			if len(st.audit) != 1 {
+				t.Fatalf("attempt audit=%d, want 1", len(st.audit))
+			}
+		})
+	}
+}
+
+func TestAgentCommunicationReadRechecksAfterVisibility(t *testing.T) {
+	h, st, _, g := communicationFixture(t)
+	h.f.mu.Lock()
+	h.f.inbox = nil
+	h.f.mu.Unlock()
+	h.f.answerApp(AppInbox, assistantwire.InboxThreadPage, func(json.RawMessage) (any, error) {
+		return connectorwire.ThreadPage{Chat: connectorwire.ThreadChat{ID: "oc_example_dm", Kind: "dm"}, Messages: []connectorwire.ThreadMessage{{ID: "new", Text: "New reply", At: g.GrantedAt.Add(time.Second)}}}, nil
+	})
+	h.f.answerApp(AppInbox, assistantwire.InboxConfigMethod, func(json.RawMessage) (any, error) {
+		g.Messages.Delegation.ExpiresAt = time.Now().Add(-time.Second)
+		err := st.PutSetting(t.Context(), standingAuthorizationsKey, StandingAuthorizations{Revision: 2, Authorizations: []StandingAuthorization{g}})
+		return assistantwire.InboxConfig{}, err
+	})
+	out, err := h.toolAgentCommunication(t.Context(), "server", "s1", standingJSON(t, map[string]any{"action": "read", "authorization_id": "sa_agent", "target": "oc_example_dm"}))
+	if err == nil || !strings.Contains(err.Error(), "expired") || out != "" {
+		t.Fatalf("out=%s err=%v", out, err)
 	}
 }
