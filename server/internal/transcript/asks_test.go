@@ -54,6 +54,7 @@ func TestAskOfDecisionLeftToOthers(t *testing.T) {
 		{"waits for the review", "要不要发版，等评审结论出来再决定。", ""},
 		{"the agent decides", "要不要重跑，由我来判断。", ""},
 		{"decider with spaces", "是否继续由 PM 拍板。", ""},
+		{"whether alone comes down to data", "要不要取决于测试结果。", ""},
 		// The user decides, or is asked outright: still a question.
 		{"real question", "两个方案都整理好了。你要 A 还是 B？", "你要 A 还是 B？"},
 		{"left to the user", "要不要返工，由你决定。", "要不要返工，由你决定。"},
@@ -64,6 +65,11 @@ func TestAskOfDecisionLeftToOthers(t *testing.T) {
 		{"someone else, then the user", "要不要返工由负责人决定，你确认后我再提交。", "要不要返工由负责人决定，你确认后我再提交。"},
 		{"because is no decider", "由于负责人已经决定暂停，要不要继续由你定。", "由于负责人已经决定暂停，要不要继续由你定。"},
 		{"whether alone", "两处都改好了。要不要我顺便提 PR", "要不要我顺便提 PR"},
+		// The decider is what the whether-word asks about: whether to wait, whether they should decide.
+		{"whether to wait", "测试还在跑。要不要等明天再决定", "要不要等明天再决定"},
+		{"whether they decide", "要不要由负责人来决定", "要不要由负责人来决定"},
+		{"whether to hand it over", "报告写好了。要不要我们先交给负责人", "要不要我们先交给负责人"},
+		{"whether, needed, to wait", "是否需要等评审结论出来再定", "是否需要等评审结论出来再定"},
 		{"question mark wins", "要不要先合并？负责人还没回。", "要不要先合并？"},
 	} {
 		if got := AskOf(c.text); got != c.want {
