@@ -137,7 +137,7 @@ func diskProblem(d diskReading, holds []string) (proto.MachineProblem, bool) {
 
 // countProblem: 90% of a limit in use is a problem. The processes are critical at the limit (a fork fails there),
 // the open files at 98% (reading them takes one, and a start opens a few dozen).
-func countProblem(kind string, c limitReading) (proto.MachineProblem, bool) {
+func countProblem(kind proto.MachineProblemKind, c limitReading) (proto.MachineProblem, bool) {
 	if c.limit <= 0 || c.used*10 < c.limit*9 {
 		return proto.MachineProblem{}, false
 	}

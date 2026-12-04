@@ -17,10 +17,12 @@ import { agentName } from "../../lib/agent-kind";
 import { onModelPicker, requestModelPicker, sessionLauncher } from "../../lib/model-switch";
 import { effortVariantBase, withoutEffortQualifier } from "../../lib/launcher-models";
 import { effortTitle } from "../../lib/session-actions";
-import { dropPick, launcherOffered, pickServiceTier, usePickedEffort, usePickedLauncher, usePickedModel, usePickedServiceTier } from "../../lib/assistant-chat";
+import { dropPick, launcherOffered, pickServiceTier, usePickedEffort, usePickedLauncher, usePickedModel, usePickedServiceTier, usePickedStartMachine } from "../../lib/assistant-chat";
 import { isBackgroundSupervisor } from "../../lib/background-supervisor";
 import { launcherTitle } from "../../lib/provider-names";
+import { executionMachineId } from "../../lib/mesh";
 import { ASSISTANT_MODEL_PICK_FEATURE, ASSISTANT_START_SERVICE_TIER_FEATURE, assistantModelHost, assistantPickKey, assistantPillView, assistantSetup, canonicalLauncher, findAssistantLauncher, type AssistantChat } from "../../lib/assistant-models";
+import { isExecutionProviderId } from "../../lib/execution-id";
 import {
   agentCatalogScope, assistantCatalogScope, assistantLaunchers, machineLauncherList, modelList, pendingView, pillView, readAgentLauncherNames, readAssistantLaunchers, readForPanel, readModels, readMainDefault, mainDefault, readSuperviseDefault, sessionModelHost, useRevisionReread, sessionSwitches, superviseDefault, useModelLists, currentModelRow, type PillSetup,
 } from "../../lib/session-models";
@@ -321,7 +323,9 @@ export const AssistantModelPill = memo(function AssistantModelPill({ session, ma
   const assistant = useStore((s) => s.assistant);
   const kept = useStore((s) => hubHas(s.features, ASSISTANT_MODEL_PICK_FEATURE));
   const startServiceTier = useStore((s) => hubHas(s.features, ASSISTANT_START_SERVICE_TIER_FEATURE));
-  const mid = session?.machine_id ?? assistant?.machine_id ?? "";
+  const startMachine = usePickedStartMachine();
+  const logicalMid = session?.machine_id ?? "";
+  const mid = (session ? executionMachineId(session) : ((!mainStart && startMachine) || assistant?.machine_id)) || "";
   const isMain = mainStart || Boolean(session && assistant?.main === session.session_id);
   // Without a pick, what the next message runs on is a default: Main chat's for the main conversation, a leader and a
   // scheduled task's own conversation (origin "task"); the supervisor's own model purpose for the background supervisor.
@@ -360,7 +364,8 @@ export const AssistantModelPill = memo(function AssistantModelPill({ session, ma
   }, [key, picked, info, session, kept]);
   const setup = assistantSetup(chat, info);
   const catalogLauncher = findAssistantLauncher(info, setup.provider)?.name ?? canonicalLauncher(setup.provider);
-  const modelHost = assistantModelHost(session, catalogLauncher);
+  const realCatalogLauncher = Boolean(catalogLauncher) && !isExecutionProviderId(catalogLauncher);
+  const modelHost = realCatalogLauncher ? assistantModelHost(session, catalogLauncher) : undefined;
   // A hub or native catalog that can't honor the speed disarms the draft even while the lazy panel is closed. A manager
   // change disarms it in the store, before this pill or its destination catalog answers.
   useEffect(() => {
@@ -369,25 +374,26 @@ export const AssistantModelPill = memo(function AssistantModelPill({ session, ma
       pickServiceTier(undefined);
       return;
     }
+    if (!realCatalogLauncher) return;
     const list = modelList(mid, catalogLauncher, "assistant", modelHost).list;
     if (!list) return;
     if (!startSpeedTier(currentModelRow(list.models, setup.model), speedId(tier))) pickServiceTier(undefined);
-  }, [key, mid, session, catalogLauncher, modelHost, setup.model, tier, startServiceTier, version]);
+  }, [key, mid, session, catalogLauncher, realCatalogLauncher, modelHost, setup.model, tier, startServiceTier, version]);
   useEffect(() => {
-    if (mid) void readModels(mid, catalogLauncher, { purpose: "assistant", first: true, host: modelHost });
-  }, [mid, scope, catalogLauncher, modelHost]);
+    if (mid && realCatalogLauncher) void readModels(mid, catalogLauncher, { purpose: "assistant", first: true, host: modelHost });
+  }, [mid, scope, catalogLauncher, realCatalogLauncher, modelHost]);
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const button = useRef<HTMLButtonElement>(null);
   const close = useCallback(() => setAnchor(null), []);
   useEffect(close, [close, scope]);
   // a model error's "Fix it" opens it (useAssistantTurnFix): the chat's own pick, not a new provider
   const sid = session?.session_id;
-  useEffect(() => (sid && mid ? onModelPicker(assistantPickerKey(mid, sid), () => setAnchor(button.current)) : undefined), [mid, sid]);
+  useEffect(() => (sid && logicalMid ? onModelPicker(assistantPickerKey(logicalMid, sid), () => setAnchor(button.current)) : undefined), [logicalMid, sid]);
   const shown = Boolean(anchor) && Boolean(mid);
   // every list again behind the one shown, once per opening
   useEffect(() => {
     if (!shown) return;
-    void readModels(mid, catalogLauncher, { purpose: "assistant", again: true, first: true, host: modelHost });
+    if (realCatalogLauncher) void readModels(mid, catalogLauncher, { purpose: "assistant", again: true, first: true, host: modelHost });
     if (isMain) void readMainDefault(mid, { again: true });
     if (supervisor) void readSuperviseDefault(mid, { again: true });
     void readAssistantLaunchers(mid, { again: true }).then(() => {
@@ -403,12 +409,12 @@ export const AssistantModelPill = memo(function AssistantModelPill({ session, ma
     }
   }, [mid]);
   if (!mid) return null;
-  const view = assistantPillView(chat, setup, info, modelList(mid, catalogLauncher, "assistant", modelHost));
+  const view = assistantPillView(chat, setup, info, realCatalogLauncher ? modelList(mid, catalogLauncher, "assistant", modelHost) : {});
   const workflow = view.engine === "codex" && view.effort === CODEX_ULTRA ? { label: t("ultracode.codex_ultra_title"), title: t("ultracode.codex_ultra_title") } : undefined;
   return (
     <>
       <ModelPill current={view} loading={view.loading} failed={view.failed} open={Boolean(anchor)} onOpen={(el) => setAnchor((a) => (a ? null : el))} onPreload={preloadPanel} workflow={workflow} buttonRef={button} />
-      {shown && anchor && <AssistantModelPanel chat={chat} mid={mid} anchor={anchor} onClose={close} />}
+      {shown && anchor && <AssistantModelPanel chat={chat} mid={mid} defaultMachineId={assistant?.machine_id} anchor={anchor} onClose={close} />}
     </>
   );
 });

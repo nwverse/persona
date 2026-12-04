@@ -591,6 +591,14 @@ var rpcFailureKeys = map[string]string{
 	proto.CodeCodexInvalidConfigModel: "rpc-errors.codex_invalid_config_model", // invalid model in ~/.codex/config.toml (node/codex_models_cache.go)
 	// a start that named the Antigravity companion while it is not connected (node/starthost.go, #13447)
 	proto.CodeAgyCompanionOffline: "rpc-errors.agy_companion_offline",
+	// Antigravity startup refusals (#21106): pool at capacity, upgrade drain, cold-start gate timeout, compat mismatch
+	proto.CodeAgyPoolFull:         "rpc-errors.agy_pool_full",
+	proto.CodeAgyUpgrading:        "rpc-errors.agy_upgrading",
+	proto.CodeAgyColdStartTimeout: "rpc-errors.agy_cold_start_timeout",
+	proto.CodeAgyIncompatible:     "rpc-errors.agy_incompatible",
+	// Exclusive task workspace concurrency refusals (#21106)
+	proto.CodeWorkspaceStartInFlight: "rpc-errors.workspace_start_in_flight",
+	proto.CodeWorkspaceSessionActive: "rpc-errors.workspace_session_active",
 	// a start's new tab stopped on its shell (node/shellsettle.go, #2570)
 	proto.CodeShellWaiting:      "rpc-errors.shell_waiting",
 	proto.CodeStartLineRejected: "rpc-errors.start_line_rejected",
@@ -748,11 +756,14 @@ var reasonKeys = map[string]map[string]string{
 		"resume_timeout": "rpc-errors.not_running_resume_timeout",
 		"agent_exited":   "rpc-errors.not_running_agent_exited",
 	},
-	"pane_foreground_unknown": {"unreadable": "rpc-errors.pane_foreground_unreadable"},
-	"unsupported":             {"engine_unsupported": "rpc-errors.engine_unsupported"},
+	"pane_foreground_unknown":  {"unreadable": "rpc-errors.pane_foreground_unreadable"},
+	"unsupported":              {"engine_unsupported": "rpc-errors.engine_unsupported"},
+	proto.CodeModesUnsupported: {"session_modes_unavailable": "rpc-errors.session_modes_unavailable"},
 	proto.CodeLauncherIncompatible: {
-		"inbox_launcher_unsupported": "rpc-errors.inbox_launcher_unsupported",
-		"traex_inbox_only":           "rpc-errors.traex_inbox_only",
+		"inbox_launcher_unsupported":          "rpc-errors.inbox_launcher_unsupported",
+		"runtime_launcher_switch_unsupported": "rpc-errors.runtime_launcher_switch_unsupported",
+		"traex_inbox_only":                    "rpc-errors.traex_inbox_only",
+		"traex_assistant_origin":              "rpc-errors.traex_assistant_origin",
 	},
 }
 
@@ -1159,7 +1170,9 @@ func Summary(l i18n.Lang, code string, data map[string]any) string {
 // file the launchers are listed in (launcher_shell, rc_file). What a 409 says, and a session's start_error.
 func Sentence(l i18n.Lang, code string, data map[string]any) string {
 	switch code {
-	case "readonly_unsupported", proto.CodeDirectoryUntypable, "omp_options", proto.CodeAgyCompanionOffline: // refusal needs no request parameters
+	case "readonly_unsupported", proto.CodeDirectoryUntypable, "omp_options", proto.CodeAgyCompanionOffline,
+		proto.CodeAgyPoolFull, proto.CodeAgyUpgrading, proto.CodeAgyColdStartTimeout, proto.CodeAgyIncompatible,
+		proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive: // refusal needs no request parameters
 		return i18n.T(l, rpcFailureKeys[code])
 	}
 	if code == proto.CodeCodexInvalidConfigModel {

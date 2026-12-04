@@ -78,6 +78,11 @@ func TestArchiveSnapshotKeepsStopCauseWithoutLiveControls(t *testing.T) {
 	if got := archiveSnapshot(c).Capabilities; !reflect.DeepEqual(got, &proto.SessionCapabilities{Read: true}) {
 		t.Fatalf("snapshot inferred capabilities: %+v", got)
 	}
+	// A terminal's agy holding the conversation lasts only as long as that agy (#22517): an archive keeps no such reason.
+	c.ReadOnlyReason = proto.ReadOnlyAgyTerminal
+	if got := archiveSnapshot(c).ReadOnlyReason; got != "" {
+		t.Fatalf("archived a passing reason: %q", got)
+	}
 }
 
 func TestAgentSessionArchivesPersistAndRestore(t *testing.T) {
@@ -160,6 +165,33 @@ func TestAgentSessionArchiveActivityPermanentlyRestores(t *testing.T) {
 			restarted.d.setSessions("mac", nil)
 			if got := archiveRows(t, restarted.s); len(got) != 0 {
 				t.Fatalf("restore not persisted: %+v", got)
+			}
+		})
+	}
+}
+
+func TestFleetReadsPersistArchiveActivityRestore(t *testing.T) {
+	for name, read := range map[string]func(*Service){
+		"publish": func(s *Service) { s.publishList("mac") },
+		"live":    func(s *Service) { s.fleetInputsForRound(map[string][]proto.Session{}, nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			ft, rows := archiveTestService(t)
+			if resp := archiveRequest(ft.s, "mac", "codex-session", roleFull, true); resp.Code != http.StatusOK {
+				t.Fatal(resp.Body)
+			}
+			read(ft.s)
+			if got := archiveRows(t, ft.s); len(got) != 1 {
+				t.Fatalf("quiet session did not stay archived: %v", got)
+			}
+			rows[1].Status = proto.StatusWorking
+			ft.d.setSessions("mac", rows)
+			read(ft.s)
+			restarted, _ := archiveTestService(t)
+			restarted.s.setStore(func() Store { return ft.st })
+			restarted.d.setSessions("mac", nil)
+			if got := archiveRows(t, restarted.s); len(got) != 0 {
+				t.Fatalf("activity restore was not persisted by %s: %v", name, got)
 			}
 		})
 	}

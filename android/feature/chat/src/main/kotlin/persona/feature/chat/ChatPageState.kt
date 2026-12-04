@@ -272,7 +272,7 @@ internal class ChatPageContent(
     val contentPlans: Map<String, LinePlan?>,
 )
 
-/** ChatPage's assistant trays and the background-fold setting, with their three effects (moved as is). */
+/** ChatPage's assistant trays and the background-fold setting, with their two effects (moved as is). */
 @Composable
 internal fun rememberChatPageTrays(key: SessionKey, chrome: ChatChromeBindings, renderStyle: ChatRenderStyle,
     connection: ConnectionState?): ChatPageTrays {
@@ -280,21 +280,11 @@ internal fun rememberChatPageTrays(key: SessionKey, chrome: ChatChromeBindings, 
     val trayApprovingState = remember(key) { mutableStateOf(false) }
     val traySendingState = remember(key) { mutableStateOf(false) }
     val trayPlanState = remember(key) { mutableStateOf<persona.core.contracts.TaskPlan?>(null) }
-    val trayScheduleState = remember(key) { mutableStateOf<ScheduledTask?>(null) }
     val traySendIds = remember(chrome.inboxScope, chrome.inboxTrays) { mutableMapOf<AssistantInboxDraft, String>() }
     val trayDraftSource = remember(chrome.inboxTrays, chrome.inboxScope) {
         chrome.inboxScope?.let { chrome.inboxTrays?.drafts(it) } ?: kotlinx.coroutines.flow.flowOf(emptyList())
     }
     val inboxDraftsState = trayDraftSource.collectAsStateWithLifecycle(emptyList())
-    val traySchedulesState = remember(chrome.assistantManagement) { mutableStateOf(emptyList<persona.core.contracts.api.ScheduledTask>()) }
-    var traySchedules by traySchedulesState
-    LaunchedEffect(chrome.assistantManagement, connection, assistantTrays.expanded) {
-        if (renderStyle == ChatRenderStyle.Assistant && assistantTrays.expanded == AssistantTray.Running) {
-            try { traySchedules = chrome.assistantManagement?.tasks().orEmpty() }
-            catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { /* A failed read retains the last confirmed schedule list. */ }
-        }
-    }
     // #4314 "Fold background rounds" (#6595 widens it to the leader conversations): the hub's switch (until read, the
     // value last read this run, else on; on for a hub without it), the main conversation and the hub's leader ids.
     var foldSetting by remember(chrome.assistantManagement, key) { mutableStateOf(BackgroundFoldSetting.lastKnown(key.sessionId)) }
@@ -324,8 +314,8 @@ internal fun rememberChatPageTrays(key: SessionKey, chrome: ChatChromeBindings, 
             catch (_: Exception) { /* Live or cached drafts remain visible. */ }
         }
     }
-    return ChatPageTrays(assistantTrays, trayApprovingState, traySendingState, trayPlanState, trayScheduleState, traySendIds,
-        inboxDraftsState, traySchedulesState, foldsBackground, supervisingConversation)
+    return ChatPageTrays(assistantTrays, trayApprovingState, traySendingState, trayPlanState, traySendIds,
+        inboxDraftsState, foldsBackground, supervisingConversation)
 }
 
 /** What [rememberChatPageTrays] hands back to ChatPage: plain values, and the state objects ChatPage reads and writes. */
@@ -334,10 +324,8 @@ internal class ChatPageTrays(
     val trayApproving: MutableState<Boolean>,
     val traySending: MutableState<Boolean>,
     val trayPlan: MutableState<persona.core.contracts.TaskPlan?>,
-    val traySchedule: MutableState<ScheduledTask?>,
     val traySendIds: MutableMap<AssistantInboxDraft, String>,
     val inboxDrafts: State<List<AssistantInboxDraft>>,
-    val traySchedules: MutableState<List<persona.core.contracts.api.ScheduledTask>>,
     val foldsBackground: Boolean,
     val supervisingConversation: Boolean,
 )
@@ -973,7 +961,7 @@ internal class ChatPageListKeys(
 @Composable
 internal fun rememberChatPageForkRewind(key: SessionKey, chrome: ChatChromeBindings, renderStyle: ChatRenderStyle,
     session: Session?, readOnly: Boolean, historyReadOnly: Boolean, managerOffline: Boolean, ownPage: Boolean,
-    canSend: Boolean, sending: Boolean, messages: List<OutboxMessage>, items: List<Item>, composer: ChatComposerState,
+    canSend: Boolean, localSending: Boolean, localQueued: Boolean, items: List<Item>, composer: ChatComposerState,
     flags: ChatPageFlags, notice: MutableState<String?>, res: android.content.res.Resources,
     scope: kotlinx.coroutines.CoroutineScope, sessions: SessionsRepository,
     history: String? = null, viewingHistory: Boolean = false): ChatPageForkRewind {
@@ -1000,18 +988,20 @@ internal fun rememberChatPageForkRewind(key: SessionKey, chrome: ChatChromeBindi
             }
         }
     } else null
-    val rewindBlock = Rewind.block(session, busy = sending || Rewind.outgoing(messages.map { it.state }) || rewindBusy)
     val isAssistant = renderStyle == ChatRenderStyle.Assistant || session?.assistant == true
+    val rewindBlock = Rewind.block(session, busy = localSending, assistant = isAssistant, localQueued = localQueued)
     val rewindMenu = if (actionsService != null && canSend && !readOnly && !viewingHistory) RewindMenu(
         block = rewindBlock?.let { res.getString(when (it) {
             Rewind.Block.ClaudeOnly -> R.string.chat_rewind_block_claude_only
             Rewind.Block.Unsupported -> R.string.chat_rewind_block_unsupported
             Rewind.Block.Offline -> R.string.chat_rewind_block_offline
+            Rewind.Block.Switching -> R.string.chat_rewind_block_switching
             Rewind.Block.NeedsYou -> R.string.chat_rewind_block_needs_you
             Rewind.Block.Working -> R.string.chat_rewind_block_working
+            Rewind.Block.Queued -> R.string.chat_rewind_block_queued
         }) },
         // "Code and conversation" only where the node says it puts files back too (#6294), or says nothing (a Claude terminal); never on Assistant (#18238).
-        code = Rewind.restoresCode(session),
+        code = !isAssistant && Rewind.restoresCode(session),
         assistant = isAssistant,
         run = { target, restore ->
             val on = session
@@ -1031,13 +1021,13 @@ internal fun rememberChatPageForkRewind(key: SessionKey, chrome: ChatChromeBindi
                         val done = actionsService.rewind(on, at, restore)
                         // Legacy terminal Claude puts the message back into the composer; modern edit-in-place / Assistant
                         // rewinds keep any unsent composer draft untouched and fold rewound turns into history (#18238).
-                        if (done.inputCleared && !on.assistant && on.capabilities?.editInPlace != true) {
+                        if (done.inputCleared && !isAssistant && on.capabilities?.editInPlace != true) {
                             composer.edit(target.editText)
                         }
                         shownNotice = res.getString(when {
                             // Claude's own box on the computer: only Claude's /rewind in its terminal (a session whose node
                             // declares no rewind of its own) has one to say this of; a runtime or Codex goes back itself (#6294).
-                            !done.inputCleared && !on.assistant && on.capabilities?.rewind != true -> R.string.chat_rewind_input_kept
+                            !done.inputCleared && !isAssistant && on.capabilities?.rewind != true -> R.string.chat_rewind_input_kept
                             restore == RewindRestore.CodeAndConversation && !done.codeRestored -> R.string.chat_rewind_done_no_code_changes
                             done.codeRestored -> R.string.chat_rewind_done_code_and_conversation
                             else -> R.string.chat_rewind_done_conversation

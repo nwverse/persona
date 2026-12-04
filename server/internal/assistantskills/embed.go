@@ -8,18 +8,22 @@ package assistantskills
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"text/template"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
 //go:embed all:builtin
@@ -48,9 +52,10 @@ var Requires = map[string]string{}
 
 // Selection is the manager's provisioning state for one Assistant directory.
 type Selection struct {
-	Connectors []string
-	WorkGuide  bool
-	MachineOps bool
+	Connectors        []string
+	WorkGuide         bool
+	WorkGuideFeatures nodeproto.WorkGuideFeatures
+	MachineOps        bool
 }
 
 // builtinRule is how one built-in skill shares its name with an extension's skill and the user's (#16265). A built-in
@@ -66,16 +71,33 @@ type builtinRule struct {
 	// the node wrote them to and only while that copy is still the node's (NoAskScripts). Such a built-in keeps its
 	// name: a user's skill of that name is never linked over it, so it cannot inherit the rule (reserved).
 	noAsk []string
+	// grant names the one extension whose skill of this name takes the built-in's place once the manager grants it
+	// (skillgrants.go): nil for every other built-in.
+	grant *skillGrant
+}
+
+// skillGrant is a built-in skill's place granted to one extension package (#16265): the manager grants it only to
+// that extension's package from the official market (extmgr officialPackage), and the node takes the grant only for
+// the extension and programs named here, so neither the manifest nor the manager alone can widen it. Its programs run
+// without a card on the phone, at the exact path the node wrote them to, only while that copy hashes to the digest
+// the grant names (NoAskPrograms).
+type skillGrant struct {
+	extension string
+	programs  []string
 }
 
 // officeSkillName is personad office's skill (docs/assistant/office.md).
 const officeSkillName = "persona-office"
 
+// officeExtension is the extension whose persona-office skill takes the built-in's place (the official office package,
+// docs/assistant/office.md "From the office extension").
+const officeExtension = "office"
+
 // builtinRules are the built-ins that do not take the defaults. Read through the predicates below, never by name.
 var builtinRules = map[string]builtinRule{
 	workGuideName:       {selected: func(s Selection) bool { return s.WorkGuide }, yields: true},
 	MachineOpsSkillName: {selected: func(s Selection) bool { return s.MachineOps }, yields: true},
-	officeSkillName:     {noAsk: []string{"scripts/office.sh"}},
+	officeSkillName:     {noAsk: []string{"scripts/office.sh"}, grant: &skillGrant{extension: officeExtension, programs: []string{"office"}}},
 }
 
 // yieldsToExtension says whether the built-in skill name gives way to an extension's skill of exactly that name: the
@@ -93,6 +115,9 @@ func reserved(name string) bool { return len(builtinRules[name].noAsk) > 0 }
 func (s Selection) wanted(name string) bool {
 	if yieldsToExtension(name) && slices.Contains(pluginNames(PluginDir()), name) {
 		return false
+	}
+	if grantedPlugin(PluginDir(), name) {
+		return false // the granted extension's skill takes its place (skillgrants.go)
 	}
 	if rule := builtinRules[name]; rule.selected != nil {
 		return rule.selected(s)
@@ -447,7 +472,13 @@ func installBuiltins(dir string, mine []string, selection Selection) error {
 	// Older binaries remove names in this shared stamp that their own inventory does not know. Keep the always-on
 	// views guide out of it so a downgrade cannot delete the skill a compact resumed prompt still references.
 	stampNames := slices.DeleteFunc(slices.Clone(names), func(n string) bool { return n == viewsGuideName })
-	want := builtinVersion() + " " + strings.Join(stampNames, ",")
+	version := builtinVersion()
+	if guideLink == "" && slices.Contains(names, workGuideName) {
+		// The canonical guide changes with availability. Codex reads it through its existing link.
+		features := selection.WorkGuideFeatures
+		version += fmt.Sprintf("/%t,%t,%t", features.TasksKernel, features.PersonalTodos, features.TaskWorkspace)
+	}
+	want := version + " " + strings.Join(stampNames, ",")
 	if strings.TrimSpace(string(old)) == want {
 		workOK := !slices.Contains(names, workGuideName)
 		if !workOK {
@@ -490,11 +521,11 @@ func installBuiltins(dir string, mine []string, selection Selection) error {
 			if err := os.Symlink(guideLink, tmp); err != nil {
 				return err
 			}
-		} else if err := copyBuiltin(name, tmp); err != nil {
+		} else if err := copyBuiltin(name, tmp, selection.WorkGuideFeatures); err != nil {
 			return err
 		}
 		if name == viewsGuideName {
-			if err := os.WriteFile(filepath.Join(tmp, viewsGuideOwnershipFile), []byte("managed by Persona\n"), 0o644); err != nil {
+			if err := writeFileMode(filepath.Join(tmp, viewsGuideOwnershipFile), []byte("managed by Persona\n"), 0o644); err != nil {
 				return err
 			}
 		}
@@ -540,8 +571,8 @@ func installBuiltins(dir string, mine []string, selection Selection) error {
 	return writeFileAtomic(stamp, []byte(want+"\n"), 0o644) // replaces a link there instead of writing through it
 }
 
-// copyBuiltin writes the built-in skill name into dir, its scripts (*.sh) runnable.
-func copyBuiltin(name, dir string) error {
+// copyBuiltin writes the built-in skill into dir, with the work guide tailored to the manager's tools.
+func copyBuiltin(name, dir string, features nodeproto.WorkGuideFeatures) error {
 	return fs.WalkDir(builtin, name, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -554,11 +585,22 @@ func copyBuiltin(name, dir string) error {
 		if err != nil {
 			return err
 		}
+		if name == workGuideName && strings.HasSuffix(p, ".md") {
+			t, err := template.New(p).Parse(string(b))
+			if err != nil {
+				return err
+			}
+			var rendered bytes.Buffer
+			if err := t.Execute(&rendered, features); err != nil {
+				return err
+			}
+			b = rendered.Bytes()
+		}
 		mode := os.FileMode(0o644)
 		if strings.HasSuffix(p, ".sh") {
 			mode = 0o755
 		}
-		return os.WriteFile(out, b, mode)
+		return writeFileMode(out, b, mode)
 	})
 }
 
@@ -578,7 +620,7 @@ func List(user string, selection Selection) []Skill {
 		}
 	}
 	for _, n := range pluginNames(PluginDir()) {
-		if !slices.Contains(mine, n) && (yieldsToExtension(n) || !slices.Contains(builtinNames(), n)) {
+		if grantedPlugin(PluginDir(), n) || !slices.Contains(mine, n) && (yieldsToExtension(n) || !slices.Contains(builtinNames(), n)) {
 			b, _ := os.ReadFile(filepath.Join(PluginDir(), n, "SKILL.md"))
 			out = append(out, Skill{Name: n, Description: description(string(b)), Source: "plugin"})
 		}
@@ -661,7 +703,7 @@ func InstallMachineOps(baseDir string) (MachineOpsSkillStatus, error) {
 	}
 	tmp := filepath.Join(dir, "."+MachineOpsSkillName+".new")
 	_ = os.RemoveAll(tmp)
-	if err := copyBuiltin(MachineOpsSkillName, tmp); err != nil {
+	if err := copyBuiltin(MachineOpsSkillName, tmp, nodeproto.WorkGuideFeatures{}); err != nil {
 		_ = os.RemoveAll(tmp)
 		return status, err
 	}

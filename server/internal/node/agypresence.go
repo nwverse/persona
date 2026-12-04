@@ -57,6 +57,11 @@ var agyPresenceOf = agyPresenceLocks
 // lock states and fallback paths deterministically.
 var agyPresenceLockProbe = agyPresenceLockState
 
+// agyPresenceLockSweep is agyPresenceLockProbe for many conversations at once, one state per path, as the session
+// list asks for every conversation the Antigravity companion lists (agyexited.go): on Linux it reads /proc/locks once,
+// not once per conversation. A variable so tests can stand in for it.
+var agyPresenceLockSweep = agyPresenceLockStates
+
 // agyPresenceNow is the clock for presence transcript-write windows; tests override it to avoid sleeping.
 var agyPresenceNow = time.Now
 
@@ -175,37 +180,60 @@ func (n *Node) enrichAgyPresence(ctx context.Context, h host.Host, agents []host
 // identified by (major, minor, ino). Blocked waiter lines ("->") are ignored because a waiter does not hold the lock.
 func procLocksHasDevIno(data []byte, major, minor uint32, ino uint64) bool {
 	for _, raw := range bytes.Split(data, []byte{'\n'}) {
-		fields := strings.Fields(string(raw))
-		// Linux fs/locks.c prints:
-		//   "<id>: FLOCK ADVISORY WRITE <pid> <major_hex>:<minor_hex>:<ino_dec> <start> <end>"
-		// Waiter lines insert "->" as fields[1], so checking fields[1] == "FLOCK" skips them.
-		if len(fields) < 8 {
-			continue
-		}
-		if !strings.HasSuffix(fields[0], ":") || fields[1] != "FLOCK" || fields[3] != "WRITE" {
-			continue
-		}
-		if _, err := strconv.ParseUint(strings.TrimSuffix(fields[0], ":"), 10, 64); err != nil {
-			continue
-		}
-		if _, err := strconv.ParseInt(fields[4], 10, 64); err != nil {
-			continue
-		}
-		parts := strings.Split(fields[5], ":")
-		if len(parts) != 3 {
-			continue
-		}
-		maj, err1 := strconv.ParseUint(parts[0], 16, 32)
-		min, err2 := strconv.ParseUint(parts[1], 16, 32)
-		inode, err3 := strconv.ParseUint(parts[2], 10, 64)
-		if err1 != nil || err2 != nil || err3 != nil {
-			continue
-		}
-		if uint32(maj) == major && uint32(min) == minor && inode == ino {
+		if file, ok := procLockedFile(raw); ok && file == (lockedFile{major, minor, ino}) {
 			return true
 		}
 	}
 	return false
+}
+
+// lockedFile is a file /proc/locks names: its device's major and minor numbers and its inode.
+type lockedFile struct {
+	major, minor uint32
+	ino          uint64
+}
+
+// procLocksHeld is every file a /proc/locks snapshot shows a held FLOCK WRITE lock on, read once for many lock files
+// (procLocksHasDevIno reads the snapshot again for each).
+func procLocksHeld(data []byte) map[lockedFile]bool {
+	held := map[lockedFile]bool{}
+	for _, raw := range bytes.Split(data, []byte{'\n'}) {
+		if file, ok := procLockedFile(raw); ok {
+			held[file] = true
+		}
+	}
+	return held
+}
+
+// procLockedFile is the file one /proc/locks line holds a FLOCK WRITE lock on; ok is false for any other line.
+func procLockedFile(raw []byte) (lockedFile, bool) {
+	fields := strings.Fields(string(raw))
+	// Linux fs/locks.c prints:
+	//   "<id>: FLOCK ADVISORY WRITE <pid> <major_hex>:<minor_hex>:<ino_dec> <start> <end>"
+	// Waiter lines insert "->" as fields[1], so checking fields[1] == "FLOCK" skips them.
+	if len(fields) < 8 {
+		return lockedFile{}, false
+	}
+	if !strings.HasSuffix(fields[0], ":") || fields[1] != "FLOCK" || fields[3] != "WRITE" {
+		return lockedFile{}, false
+	}
+	if _, err := strconv.ParseUint(strings.TrimSuffix(fields[0], ":"), 10, 64); err != nil {
+		return lockedFile{}, false
+	}
+	if _, err := strconv.ParseInt(fields[4], 10, 64); err != nil {
+		return lockedFile{}, false
+	}
+	parts := strings.Split(fields[5], ":")
+	if len(parts) != 3 {
+		return lockedFile{}, false
+	}
+	maj, err1 := strconv.ParseUint(parts[0], 16, 32)
+	min, err2 := strconv.ParseUint(parts[1], 16, 32)
+	inode, err3 := strconv.ParseUint(parts[2], 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return lockedFile{}, false
+	}
+	return lockedFile{uint32(maj), uint32(min), inode}, true
 }
 
 // agyTranscriptWrittenAt returns the latest modification time across a conversation's exported transcripts, or zero
@@ -470,9 +498,42 @@ func (b *runtimeRegistry) agyCompanionOwnsWrite(conversation string, writtenAt, 
 	return !e.endedAt.IsZero() && !writtenAt.After(e.endedAt.Add(agyExportSettleWindow))
 }
 
+// agyTurnActive reports whether the node currently has an in-flight or unsettled companion driving call for id.
+func (b *runtimeRegistry) agyTurnActive(h *runtimeConn, id string) bool {
+	if b == nil || h == nil || h.agent() != agyAgent {
+		return false
+	}
+	conversation, ok := agyConversationID(id)
+	if !ok {
+		return false
+	}
+	now := agyPresenceNow()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	e := b.agyWork[conversation]
+	if e == nil {
+		return false
+	}
+	if e.inFlight > 0 {
+		return true
+	}
+	if !e.active || e.ownerSerial != h.serial {
+		return false
+	}
+	if e.sawWorking {
+		return true
+	}
+	if now.Sub(e.endedAt) <= agyExportSettleWindow {
+		return true
+	}
+	e.active = false
+	return false
+}
+
 // agyDrives: the calls that make the companion run agy on a conversation (or change it), as opposed to reading it.
+// session.seen is neither: the node answers it itself (node.go), and the app sends it on opening the chat (#22517).
 func agyDrives(method string) bool {
-	return !awayReads[method] && method != "session.unwatch"
+	return !awayReads[method] && method != "session.unwatch" && method != "session.seen"
 }
 
 // codeAgyInTerminal refuses a call that would drive a conversation an agy in a terminal has open.
@@ -486,13 +547,14 @@ func (n *Node) agyOpenCall(method, id string) (pane string, a host.Agent, held b
 	return n.agyOpenIn(id)
 }
 
-// agyOpenIn is where the companion's session agy-<conversation> is open, for a call that would drive it: the live pane
-// running it (its session id and agent), else held when an agy outside any pane the node knows holds its presence lock.
-func (n *Node) agyOpenIn(id string) (pane string, a host.Agent, held bool) {
-	conversation, ok := agyConversationID(id)
-	if !ok {
-		return "", host.Agent{}, false
-	}
+// agyLivePane is a live pane running agy: its session id and agent.
+type agyLivePane struct {
+	id    string
+	agent host.Agent
+}
+
+// agyLivePanes are the live panes running agy, by the conversation each has open.
+func (n *Node) agyLivePanes() map[string]agyLivePane {
 	live := map[string]host.Agent{}
 	n.mu.Lock()
 	for candidate, ag := range n.agents {
@@ -501,14 +563,24 @@ func (n *Node) agyOpenIn(id string) (pane string, a host.Agent, held bool) {
 		}
 	}
 	n.mu.Unlock()
+	out := map[string]agyLivePane{}
 	for candidate, ag := range live { // agyConversation takes n.mu itself and may read the transcript
-		if n.agyConversation(candidate, ag.PaneID) == conversation {
-			pane, a = candidate, ag
-			break
+		if conversation := n.agyConversation(candidate, ag.PaneID); conversation != "" {
+			out[conversation] = agyLivePane{id: candidate, agent: ag}
 		}
 	}
-	if pane != "" {
-		return pane, a, true
+	return out
+}
+
+// agyOpenIn is where the companion's session agy-<conversation> is open, for a call that would drive it: the live pane
+// running it (its session id and agent), else held when an agy outside any pane the node knows holds its presence lock.
+func (n *Node) agyOpenIn(id string) (pane string, a host.Agent, held bool) {
+	conversation, ok := agyConversationID(id)
+	if !ok {
+		return "", host.Agent{}, false
+	}
+	if p, ok := n.agyLivePanes()[conversation]; ok {
+		return p.id, p.agent, true
 	}
 	return "", host.Agent{}, agyPresenceHeldWith(n.agyRootFor(conversation), conversation, func(writtenAt, now time.Time) bool {
 		return n.runtimes.agyCompanionOwnsWrite(conversation, writtenAt, now)

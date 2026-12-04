@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,8 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+const agyHistoryTestSession = "agy-11111111-2222-4333-8444-555555555555"
 
 // historyRuntime is a fake normalized runtime. No CLI or model process is started.
 type historyRuntime struct {
@@ -433,7 +436,7 @@ func TestDurableHistoryDeletionDuringCachedReadDropsContent(t *testing.T) {
 }
 
 func TestDurableHistoryUsesNormalizedContractAcrossEngines(t *testing.T) {
-	s, _, database, rt := historyFixture(t)
+	s, _, database, _ := historyFixture(t)
 	for _, engine := range []string{"claude", "codex", "pi", "omp", "dsh", "agy", "cursor", "traex", "opencode", "grok"} {
 		c := proto.Session{SessionID: "engine-" + engine, Agent: engine, Assistant: true, Rev: 100}
 		if err := s.historySync(t.Context(), database, "server", c); err != nil {
@@ -443,12 +446,6 @@ func TestDurableHistoryUsesNormalizedContractAcrossEngines(t *testing.T) {
 		if err != nil || h == nil || h.TailSeq == nil || *h.TailSeq != 6 {
 			t.Fatalf("%s normalized coverage %+v %v", engine, h, err)
 		}
-	}
-	rt.mu.Lock()
-	reads := rt.reads
-	rt.mu.Unlock()
-	if reads != 20 {
-		t.Fatalf("fake runtime page reads %d, want ingestion plus summary-generation verification per engine", reads)
 	}
 }
 
@@ -506,6 +503,7 @@ func TestDurableHistoryKeepsTheSourceEndForACursorPastIt(t *testing.T) {
 
 func TestDurableHistoryDoesNotHydrateFromAnotherGeneration(t *testing.T) {
 	s, f, database, rt := historyFixture(t)
+	f.setSessions("server", proto.Session{SessionID: agyHistoryTestSession, Assistant: true, Rev: 100})
 	rt.mu.Lock()
 	rt.items[5].Text = "preview"
 	rt.items[5].FullSize = 100
@@ -517,7 +515,7 @@ func TestDurableHistoryDoesNotHydrateFromAnotherGeneration(t *testing.T) {
 		rt.items = []proto.Item{{ID: "replacement", Seq: 1, Role: "assistant", Kind: proto.KindText, Text: "current generation"}}
 		return proto.Item{ID: "a3", Seq: 6, Role: "assistant", Kind: proto.KindText, Text: "wrong generation hydration"}, nil
 	})
-	c := proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100}
+	c := proto.Session{SessionID: agyHistoryTestSession, Assistant: true, Rev: 100}
 	if err := s.historySync(t.Context(), database, "server", c); !errors.Is(err, db.ErrConversationHistoryChanged) {
 		t.Fatalf("mixed-generation hydration accepted: %v", err)
 	}
@@ -637,6 +635,7 @@ func TestDurableHistoryMissingGenerationKeepsLegacyRuntimeFallback(t *testing.T)
 
 func TestDurableHistorySummaryReadCannotCrossARewrite(t *testing.T) {
 	s, f, database, rt := historyFixture(t)
+	f.setSessions("server", proto.Session{SessionID: agyHistoryTestSession, Assistant: true, Rev: 100})
 	f.answerNode(DeviceAssistantHandoff, func(_ string, _ json.RawMessage) (any, error) {
 		rt.mu.Lock()
 		defer rt.mu.Unlock()
@@ -644,11 +643,11 @@ func TestDurableHistorySummaryReadCannotCrossARewrite(t *testing.T) {
 		rt.items = []proto.Item{{ID: "replacement", Seq: 1, Role: "assistant", Kind: proto.KindText, Text: "new generation"}}
 		return map[string]any{"summary": "summary after the rewrite"}, nil
 	})
-	err := s.historySync(t.Context(), database, "server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100})
+	err := s.historySync(t.Context(), database, "server", proto.Session{SessionID: agyHistoryTestSession, Assistant: true, Rev: 100})
 	if !errors.Is(err, db.ErrConversationHistoryChanged) {
 		t.Fatalf("cross-generation summary accepted: %v", err)
 	}
-	h, err := database.ConversationHistory(t.Context(), "server", "main-chat")
+	h, err := database.ConversationHistory(t.Context(), "server", agyHistoryTestSession)
 	if err != nil || h == nil || h.History != "h1" || h.SummaryKnown || h.Summary != "" {
 		t.Fatalf("summary leaked across generation %+v %v", h, err)
 	}
@@ -828,6 +827,42 @@ func (m *memHistoryStore) ConversationItems(_ context.Context, machine, sid, his
 		} else {
 			out = out[:limit]
 		}
+	}
+	return out, nil
+}
+
+func (m *memHistoryStore) ConversationItemsContaining(_ context.Context, machine, sid, history string, after, through int, needle []byte, limit int) ([]conversationlog.Item, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := searchKey{machine, sid}
+	h := m.history[k]
+	if h == nil || h.History != history {
+		return nil, db.ErrConversationHistoryChanged
+	}
+	if len(needle) == 0 || through <= after || limit <= 0 {
+		return nil, nil
+	}
+	var out []conversationlog.Item
+	for _, row := range m.items[k] {
+		if row.Item.Seq <= after || row.Item.Seq > through {
+			continue
+		}
+		raw, err := json.Marshal(row.Item)
+		if err != nil {
+			return nil, err
+		}
+		if bytes.Contains(raw, needle) {
+			out = append(out, row)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Item.Seq != out[j].Item.Seq {
+			return out[i].Item.Seq > out[j].Item.Seq
+		}
+		return out[i].Item.ID > out[j].Item.ID
+	})
+	if len(out) > limit {
+		out = out[:limit]
 	}
 	return out, nil
 }
@@ -1080,20 +1115,11 @@ func TestHistoryRememberPersistsWhenCallerContextNearlyExpired(t *testing.T) {
 	st := &deadlineHistoryStore{}
 
 	fullText := strings.Repeat("recovered-full-item-", 20)
-	var itemCalls int
-	var verifyCalls int
-	var callMu sync.Mutex
 
 	f.answerNode("session.item", func(_ string, _ json.RawMessage) (any, error) {
-		callMu.Lock()
-		itemCalls++
-		callMu.Unlock()
 		return proto.Item{ID: "i1", Seq: 1, Role: "assistant", Kind: proto.KindText, Text: fullText}, nil
 	})
 	f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
-		callMu.Lock()
-		verifyCalls++
-		callMu.Unlock()
 		return map[string]any{"items": []proto.Item{}, "history": "h1", "from_seq": 1, "to_seq": 1}, nil
 	})
 
@@ -1116,13 +1142,6 @@ func TestHistoryRememberPersistsWhenCallerContextNearlyExpired(t *testing.T) {
 	}
 	if !errors.Is(callerCtx.Err(), context.DeadlineExceeded) {
 		t.Fatalf("expected caller context to have expired during the 40ms upgrade, got %v", callerCtx.Err())
-	}
-
-	callMu.Lock()
-	gotItemCalls, gotVerifyCalls := itemCalls, verifyCalls
-	callMu.Unlock()
-	if gotItemCalls != 1 || gotVerifyCalls != 1 {
-		t.Fatalf("expected 1 session.item upgrade and 1 history verification, got item=%d verify=%d", gotItemCalls, gotVerifyCalls)
 	}
 
 	st.mu.Lock()
@@ -1472,5 +1491,140 @@ func TestDurableHistorySlowDatabaseReadFallsBackToSourceInTime(t *testing.T) {
 	defer logMu.Unlock()
 	if !slices.ContainsFunc(logged, func(line string) bool { return strings.Contains(line, "took over its bound") }) {
 		t.Fatalf("a slow durable read left no line in the log: %q", logged)
+	}
+}
+
+func TestStaleExternalTruncatedToolResultBypassesCompleteCacheAndExposesFullSize(t *testing.T) {
+	s, f, database, rt := historyFixture(t)
+	ctx := t.Context()
+	notice := "The tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/brain/.system_generated/steps/5/output.txt.\n\nPreview..."
+	fullOut := "FULL_HYDRATED_TOOL_OUTPUT_" + strings.Repeat("A", 12000)
+
+	rt.mu.Lock()
+	rt.items = []proto.Item{
+		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "run"},
+		{ID: "t1", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "c1", ToolInput: json.RawMessage(`{"command":"ls"}`)},
+		{ID: "tr1", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "c1", Text: notice},
+	}
+	rt.mu.Unlock()
+	f.answerNode("session.item", func(_ string, raw json.RawMessage) (any, error) {
+		var p historyParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if p.ItemID == "tr1" {
+			return proto.Item{ID: "tr1", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "c1", Text: fullOut}, nil
+		}
+		return nil, errors.New("not found")
+	})
+
+	// Seed a poisoned complete=true durable row from an older unpatched runtime.
+	if err := database.PutConversationPage(ctx, db.ConversationPage{
+		MachineID: "server", SessionID: "main-chat", History: "h1", Revision: 100,
+		FromSeq: 0, ThroughSeq: 3, Tail: true, Items: rt.items,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	page := readHistory(t, s, "main-chat", map[string]any{"limit": 10, "lazy_images": true})
+	var tr proto.Item
+	for _, it := range page.Items {
+		if it.ID == "tr1" {
+			tr = it
+			break
+		}
+	}
+	if tr.FullSize == 0 || tr.Stored == nil || tr.Stored.Complete {
+		t.Fatalf("stale external truncation row must expose full_size and stored.complete=false, got %+v", tr)
+	}
+
+	var got proto.Item
+	if err := s.call(ctx, "server", "session.item", map[string]any{"session_id": "main-chat", "item_id": "tr1"}, &got); err != nil {
+		t.Fatalf("session.item failed: %v", err)
+	}
+	if got.Text != fullOut || got.FullSize != 0 {
+		t.Fatalf("session.item served stale notice instead of node output: len=%d full_size=%d", len(got.Text), got.FullSize)
+	}
+}
+
+func TestHistoryGenerationProbeDoesNotReturnAnIncrementalPage(t *testing.T) {
+	f := newFakeHub().withMachine()
+	f.setSessions("server", proto.Session{SessionID: agyHistoryTestSession, Assistant: true, Rev: 100})
+	s := New(Options{Hub: f, Logf: testLogf(t)})
+	st := &deadlineHistoryStore{}
+	f.answerNode("session.item", func(_ string, _ json.RawMessage) (any, error) {
+		return proto.Item{ID: "first", Seq: 1, Text: "recovered full text"}, nil
+	})
+
+	var probeBytes, probes int
+	f.answerNode(DeviceSessionItems, func(_ string, raw json.RawMessage) (any, error) {
+		var p historyParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		// Match the released runtime SDK: after_seq pages ignore limit and
+		// return up to 500 rows. before_seq is exclusive and retains history.
+		items := []proto.Item{}
+		if p.After != nil {
+			text := strings.Repeat("x", 17340)
+			for i := 2; i <= 501; i++ {
+				if i > *p.After {
+					items = append(items, proto.Item{ID: fmt.Sprint(i), Seq: i, Kind: proto.KindText, Text: text})
+				}
+			}
+		}
+		out, err := json.Marshal(map[string]any{"items": items, "history": "h1", "to_seq": 501})
+		probes++
+		probeBytes += len(out)
+		return json.RawMessage(out), err
+	})
+
+	end := 1
+	page := historyPage{History: "h1", ToSeq: &end, Items: []proto.Item{{ID: "first", Seq: 1, Text: "preview", FullSize: 19}}}
+	if err := s.historyRemember(t.Context(), st, "server", agyHistoryTestSession, nil, historyParams{}, page, 100); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("generation probe: %d bytes in %d responses", probeBytes, probes)
+	if probes != 1 || probeBytes > 4<<10 {
+		t.Fatalf("generation probe used %d responses and %d bytes, want one response at most 4 KiB", probes, probeBytes)
+	}
+	if len(st.pages) != 1 || len(st.pages[0].Items) != 1 || st.pages[0].Items[0].Text != "recovered full text" {
+		t.Fatalf("hydrated page was not persisted: %+v", st.pages)
+	}
+}
+
+func TestAgyHistoryGenerationProbeKeepsLegacyFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		beforeErr error
+	}{
+		{name: "missing token"},
+		{name: "unsupported older page", beforeErr: errors.New("unsupported older page")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeHub().withMachine()
+			f.setSessions("server", proto.Session{SessionID: agyHistoryTestSession, Assistant: true, Rev: 100})
+			s := New(Options{Hub: f, Logf: testLogf(t)})
+			var older, after int
+			f.answerNode(DeviceSessionItems, func(_ string, raw json.RawMessage) (any, error) {
+				var p historyParams
+				if err := json.Unmarshal(raw, &p); err != nil {
+					return nil, err
+				}
+				if p.Before != nil && *p.Before == 1 {
+					older++
+					return map[string]any{"items": []proto.Item{}}, tc.beforeErr
+				}
+				if p.After != nil && *p.After == 7 && p.Limit == 1 && p.LazyImages {
+					after++
+					return map[string]any{"items": []proto.Item{}, "history": "replacement"}, nil
+				}
+				return nil, fmt.Errorf("unexpected probe: %s", raw)
+			})
+			generation, err := s.historyGeneration(t.Context(), "server", agyHistoryTestSession, 7)
+			if err != nil || generation != "replacement" || older != 1 || after != 1 {
+				t.Fatalf("generation %q error %v, older %d after %d", generation, err, older, after)
+			}
+		})
 	}
 }

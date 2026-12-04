@@ -69,8 +69,9 @@ func (s *Service) conclusionQuestion(ctx context.Context, ev *botcard.MessageEve
 		supervisor = s.ownSupervisor(cfg)
 	}
 	if supervisor != "" && supervisor != cfg.Main {
-		if c, present := s.session(ctx, cfg.MachineID, supervisor); present && c.Assistant {
-			target.Kind, target.SessionID = targetPersona, supervisor
+		supMachine := s.directionMachine(ctx, cfg, supervisor)
+		if c, present := s.session(ctx, supMachine, supervisor); present && c.Assistant {
+			target.Kind, target.MachineID, target.SessionID = targetPersona, cmp.Or(c.MachineID, supMachine), supervisor
 		}
 	}
 	l := s.botLang(ctx)
@@ -394,6 +395,9 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 	}
 	if findingErr != nil && ownerCheck && !decideAsk(a) && !a.Conclusion {
 		b.mu.Unlock()
+		if !byDefault {
+			s.notifySupervisorInvestigationReviewBlocked(ctx, t, findingErr)
+		}
 		return acceptResult{}, findingErr
 	}
 	completeDismissal := func() {}
@@ -476,6 +480,7 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 				row, err := s.commitReviewedTodo(ctx, id, close, nil, true)
 				closed = row != nil
 				if err != nil {
+					s.logf("task %s: owner verification: commit reviewed todo: %v", id, err)
 					b.mu.Lock()
 					if a := b.asks[id]; a != nil && a.AskedAt.Equal(cp.AskedAt) {
 						a.AcceptedAt = previousAcceptedAt
@@ -484,6 +489,11 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 					b.mu.Unlock()
 					s.askChanged(ctx)
 					if isInvestigationGuardError(err) {
+						if !byDefault {
+							if cur, ok := s.todoNow(id); ok {
+								s.notifySupervisorInvestigationReviewBlocked(ctx, cur, err)
+							}
+						}
 						return acceptResult{}, err
 					}
 					return acceptResult{}, fmt.Errorf("%w: %w", errAcceptStore, err)

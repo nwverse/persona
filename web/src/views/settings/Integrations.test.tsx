@@ -254,7 +254,8 @@ import {
   orderFlatIntegrationItems,
   resolveIntegrationTarget,
 } from "./integrations/catalog";
-import { decodeIntegrationsRoute, integrationHref, integrationScope, type IntegrationsRoute } from "./integrations-route";
+import { integrationHref, integrationManager, integrationScope, type IntegrationsRoute } from "../../lib/settings-href";
+import { decodeIntegrationsRoute } from "./integrations/compat/legacy-routes";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -405,7 +406,7 @@ const flush = async () => {
 };
 
 const parseRoute = (sub: string | null) => decodeIntegrationsRoute("integrations", sub);
-const subOf = (route: IntegrationsRoute) => new URL(integrationHref(route), location.origin).searchParams.get("integration");
+const subOf = (route: IntegrationsRoute) => new URL(integrationHref(route.view, integrationManager(route.scope), route.filter), location.origin).searchParams.get("integration");
 const show = (sub: string | null, props: Partial<IntegrationsProps> = {}) =>
   <Integrations route={parseRoute(sub)} onOpen={() => {}} onBack={() => {}} {...props} />;
 
@@ -1616,11 +1617,13 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     stubFullHubFetch();
 
     let hostWidth = 920;
-    let resized!: () => void;
+    // every observer of the content host hears its resize (the long page's own, while it was shown, too)
+    const notifies: (() => void)[] = [];
+    const resized = () => { for (const notify of notifies) notify(); };
     vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(() => hostWidth);
     vi.stubGlobal("ResizeObserver", class {
       constructor(private notify: () => void) {}
-      observe(el: Element) { if (el.matches('[role="region"]')) resized = this.notify; }
+      observe(el: Element) { if (el.matches('[role="region"]')) notifies.push(this.notify); }
       disconnect() {}
     });
 

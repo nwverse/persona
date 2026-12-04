@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
 
 registerHooks({
   resolve(spec, ctx, next) {
-    if ((spec === '../core/PhoneSearchExcerpt' || spec === '../core/SessionNaming') && ctx.parentURL?.endsWith('.ets'))
-      return {url:new URL(spec+'.ts',ctx.parentURL).href,shortCircuit:true};
-    if (spec.startsWith('.') && ctx.parentURL?.endsWith('.ets'))
-      return {url:new URL(spec+'.ets',ctx.parentURL).href,shortCircuit:true};
+    if (ctx.parentURL?.endsWith('.ts') && spec.startsWith('.'))
+      return {url:new URL(spec.endsWith('.ts') ? spec : spec+'.ts', ctx.parentURL).href,shortCircuit:true};
+    if (spec.startsWith('../core/') && ctx.parentURL?.endsWith('.ets'))
+      return {url:new URL(spec.endsWith('.ts') ? spec : spec+'.ts',ctx.parentURL).href,shortCircuit:true};
+    if (spec.startsWith('.') && ctx.parentURL?.endsWith('.ets')) {
+      const base = new URL(spec, ctx.parentURL);
+      return {url:base.href+(existsSync(new URL(base.href+'.ts')) ? '.ts' : '.ets'),shortCircuit:true};
+    }
     return next(spec,ctx);
   },
   load(url,ctx,next) {
@@ -20,6 +24,19 @@ registerHooks({
 const {phonePlaceAtRoot,phonePanIntent,finishesPhonePan}=await import('../entry/src/main/ets/models/PhoneNavigation.ets');
 const {PhoneSearchIndex,PhoneChatMatch,mergeChatMatches,localChatMatches}=await import('../entry/src/main/ets/models/PhoneChatSearch.ets');
 const {phoneSearchExcerpt,searchHitRanges}=await import('../entry/src/main/ets/core/PhoneSearchExcerpt.ts');
+const {
+  buildFirstMessageText,
+  newAgentPermissionDetailKey,
+  normalizeDirectoryInput,
+  normalizeSubmittedDirectory,
+  resolveAgentStartBlocker,
+  resolveDefaultAgentFolder,
+  resolveNewAgentPermissionModes,
+  sentNewAgentPermissionMode,
+  supportsFirstMessageAttachments,
+  usableProjectFolder,
+  validAbsoluteFolder
+}=await import('../entry/src/main/ets/core/NewAgentStart.ts');
 
 test('sidebar search keeps the actual UTF-16 hits visible and bold across the phone type sizes',()=>{
   const sentence='顺便把 PR #42 的 review 意见处理掉',ranges=searchHitRanges([[4,6],[13,19],['wrong',2],[1],[2.8,4]]);
@@ -85,7 +102,9 @@ test('compact sidebar rows, glyphs and their hit targets share the interface sca
   const shell=readFileSync(new URL('../entry/src/main/ets/pages/Index.ets',import.meta.url),'utf8');
   const places=shell.slice(shell.indexOf('@Builder spaceRow(kind:'),shell.indexOf('  private measureSpaces'));
   assert.match(places,/this\.spaceRow\('persona'\)\s+this\.drawerDivider\(\)/);
-  assert.match(places,/this\.spaceRow\('devices'\)\s+if \(!this\.wide\(\)\) this\.drawerDivider\(\)/);
+  assert.match(places,/ForEach\(this\.arrangedSpaces\('drawer'\)/);
+  assert.match(places,/if \(!this\.wide\(\)\) this\.drawerDivider\(\)/);
+  assert.match(shell,/available = this\.wide\(\) \|\| this\.mergedPhone\(\)[\s\S]*?'devices'/);
   assert.match(places,/SymbolGlyph\(this\.spaceSymbol\(kind\)\)[^\n]*this\.drawerMetric\(24\)/);
   assert.ok(places.includes('constraintSize({minHeight:this.drawerMetric(44)})'));
 });
@@ -256,8 +275,9 @@ test('the model picker preserves the host default as one choice and shows the la
     {id:'case/second',name:'Second',description:'Use this for reviews',efforts:['high']}
   ]}));
   await choices.loadModels(owner,'mac','coding');
-  assert.equal(choices.defaultModelName(),'First');assert.equal(choices.selectedModelId('first'),'');
+  assert.equal(choices.defaultModelName(),'First');assert.equal(choices.selectedModelId('first'),'first');assert.equal(choices.selectedModelId('default'),'');
   assert.deepEqual(choices.models.map(m=>[m.id,m.title,m.detail,m.description]),[
+    ['first','First','coding · first',''],
     ['case/second','Second','coding · case/second','Use this for reviews']]);
   choices.updateEfforts('case/second');assert.deepEqual(choices.effortNames,['high']);
 });
@@ -282,6 +302,9 @@ for (const name of required) {
   }
 }
 const nativeFormDependencies = { Wire, LaunchChoice, RecentAgentSetup, rememberAgentSetup, recentLaunchDirectories, providerStartModes, builtinLauncherTitle,
+  normalizeDirectoryInput, usableProjectFolder, validAbsoluteFolder, resolveDefaultAgentFolder,
+  resolveNewAgentPermissionModes, sentNewAgentPermissionMode, newAgentPermissionDetailKey,
+  supportsFirstMessageAttachments, buildFirstMessageText, normalizeSubmittedDirectory, resolveAgentStartBlocker,
   tr: key => ({ flow_start_model_terminal_hint:'{about} /model', phone_start_configured_model:'Model Settings: {model}',
     phone_start_typed_model_id:'Typed model ID: {id}' }[key] ?? key) };
 const NativeAgentForm = new Function(...Object.keys(nativeFormDependencies), 'return ' + stripTypeScriptTypes(
@@ -875,6 +898,18 @@ test('clearing a compact settings query keeps the field active and dismissing st
   assert.doesNotMatch(clear,/onDismissSearch/);
   assert.match(source,/this\.field\.stopEditing\(\); this\.onDismissSearch\(\); \}\)\.id\('settings.close'\)/);
   assert.match(source,/style:this.showDismissSearch \? CancelButtonStyle.INVISIBLE : CancelButtonStyle.INPUT/);
+});
+
+test('the Codex start catalog refreshes just its owner and describes the selected model version',async()=>{
+  const paths=[];
+  const owner=makeOwner(async path=>{paths.push(path);return {agent:'codex',models:[
+    {id:'sol',name:'GPT',description:'GPT 6.2 Sol',efforts:['high']},
+    {id:'astra',name:'GPT',description:'GPT 6.2 Astra',efforts:['low']}]};});
+  const c=new AgentLaunchChoices();await c.loadModels(owner,'machine','codex',true);
+  assert.deepEqual(paths,['/api/v1/machines/machine/launchers/codex/models?purpose=agent.new&refresh=1']);
+  assert.deepEqual(c.models.map(choice=>choice.title),['GPT 6.2 Sol','GPT 6.2 Astra']);
+  c.updateEfforts('astra');assert.deepEqual(c.effortNames,['low']);
+  assert.equal(c.modelPresentation('sol','',{},true,key=>key).title,'GPT 6.2 Sol');
 });
 
 

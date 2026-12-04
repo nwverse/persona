@@ -57,6 +57,8 @@ describe("the Extensions and Connectors pages boundary", () => {
     const settings = readFileSync(new URL("../Settings.tsx", import.meta.url), "utf8");
     expect(settings).toMatch(/const Extensions = lazyPage\(\(\) => import\("\.\/settings\/Extensions"\)\.then\(\(m\) => m\.Extensions\)\)/);
     expect(settings).toMatch(/const Connectors = lazyPage\(\(\) => import\("\.\/settings\/Connectors"\)\.then\(\(m\) => m\.Connectors\)\)/);
+    expect(settings).toMatch(/const ChannelList = lazyPage\(\(\) => import\("\.\/settings\/Channels"\)/);
+    expect(settings).not.toMatch(/^import\s[^;]*from "\.\/settings\/Channels"/m);
     expect(settings).toMatch(/const Integrations = lazyPage\(\(\) => import\("\.\/settings\/Integrations"\)\.then\(\(m\) => m\.Integrations\)\)/);
     // the pages render through these in Settings.navigation / Settings.groups tests (loadPages)
   });

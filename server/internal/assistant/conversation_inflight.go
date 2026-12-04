@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // conversationInflight counts the conversation writes out on a node right now, by the conversations they name
@@ -13,9 +16,45 @@ import (
 // behind it, and no other write waits behind that Lock. A deletion takes the lock and refuses (conversation_busy) a
 // conversation a write is still out on; a write that enters after the deletion finds its tombstone in its check.
 type conversationInflight struct {
-	mu      sync.Mutex
-	n       map[string]int
-	changed chan struct{} // closed and replaced when a write leaves
+	mu       sync.Mutex
+	n        map[string]int
+	changed  chan struct{} // closed and replaced when a write leaves
+	rotation *conversationRotation
+}
+
+// conversationRotation lets writes win while the background job reads history. Only a rotation's short commit
+// refuses new writes, and only to the conversation it is archiving.
+type conversationRotation struct {
+	id                    string
+	interrupted, reserved bool
+}
+
+func (c *conversationInflight) watchRotation(id string) *conversationRotation {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.rotation != nil || c.n[id] > 0 {
+		return nil
+	}
+	c.rotation = &conversationRotation{id: id}
+	return c.rotation
+}
+
+func (c *conversationInflight) reserveRotation(r *conversationRotation) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.rotation != r || r.interrupted || c.n[r.id] > 0 {
+		return false
+	}
+	r.reserved = true
+	return true
+}
+
+func (c *conversationInflight) endRotation(r *conversationRotation) {
+	c.mu.Lock()
+	if c.rotation == r {
+		c.rotation = nil
+	}
+	c.mu.Unlock()
 }
 
 // conversationDeleteDrain is how long a deletion waits, holding no lock, for the writes out on its conversation to
@@ -47,8 +86,15 @@ func conversationParamIDs(params any) [3]string {
 }
 
 // enter counts a write out on ids; the func it returns ends it (once).
-func (c *conversationInflight) enter(ids [3]string) func() {
+func (c *conversationInflight) enter(ids [3]string) (func(), bool) {
 	c.mu.Lock()
+	if r := c.rotation; r != nil && (r.id == ids[0] || r.id == ids[1] || r.id == ids[2]) {
+		if r.reserved {
+			c.mu.Unlock()
+			return nil, false
+		}
+		r.interrupted = true
+	}
 	if c.n == nil {
 		c.n = map[string]int{}
 	}
@@ -76,7 +122,7 @@ func (c *conversationInflight) enter(ids [3]string) func() {
 			}
 			c.mu.Unlock()
 		})
-	}
+	}, true
 }
 
 // busy says whether a write is out on id.
@@ -113,13 +159,19 @@ func (c *conversationInflight) drain(ctx context.Context, id string, d time.Dura
 
 // admitConversationWrite checks a write to the conversations params names under conversationWrites and counts it
 // out on them; the func it returns ends it. check is the availability check (nil: none).
-func (s *Service) admitConversationWrite(params any, check func() error) (func(), error) {
+func (s *Service) admitConversationWrite(ctx context.Context, params any, check func() error) (func(), error) {
 	s.conversationWrites.RLock()
 	defer s.conversationWrites.RUnlock()
+	leave, ok := s.conversationsOut.enter(conversationParamIDs(params))
+	if !ok {
+		return nil, &rpc.Error{Code: "busy", Message: i18n.T(s.lang(ctx), "assistant-start.main_busy"),
+			Data: json.RawMessage(`{"delivered":"none","retryable":true}`)}
+	}
 	if check != nil {
 		if err := check(); err != nil {
-			return func() {}, err
+			leave()
+			return nil, err
 		}
 	}
-	return s.conversationsOut.enter(conversationParamIDs(params)), nil
+	return leave, nil
 }

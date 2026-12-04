@@ -143,16 +143,41 @@ func (n *Node) spawnCodexWithMode(id, cwd, launcher string, resume, spare bool, 
 
 func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, spare bool, mode string, options ...modelExecution) (*assistantProc, error) {
 	execution := executionOption(options)
-	if agent == traexAgent && (spare || execution.Origin != originInbox || !execution.OriginKnown) {
+	if agent == traexAgent && (spare || !traexAssistantOrigin(execution.Origin, execution.OriginKnown)) {
 		return nil, errTraexAssistantOrigin
 	}
 	if err := execution.check(agent); err != nil {
 		return nil, err
 	}
+	var source codexSource
+	if agent == "codex" && (resume || id != "") {
+		if !resume {
+			return nil, errCodexAssistantThreadUnresolved
+		}
+		st, _ := n.state.get(id)
+		var err error
+		if cwd, err = n.codexAssistantResumeDir(id, st); err != nil {
+			return nil, err
+		}
+		var ok bool
+		source, ok = n.codexAssistantResumeSource(id, nil)
+		if !ok {
+			return nil, errCodexAssistantThreadUnresolved
+		}
+	}
 	if err := n.prepareAssistantCwd(cwd, execution.Strict); err != nil {
 		return nil, err
 	}
-	root, memDir := n.codexDirs(cwd)
+	procOrigin := execution.Origin
+	if procOrigin == "" && !execution.OriginKnown && id != "" {
+		procOrigin = n.assistantOrigin(id)
+	}
+	var root, memDir string
+	if procOrigin == originInbox {
+		root = n.realDir(cwd)
+	} else {
+		root, memDir = n.codexDirs(cwd)
+	}
 	key := "proc-" + randHex(8)
 	shell, err := interactiveShell()
 	if err != nil {
@@ -169,6 +194,9 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 		cmd = n.traexAssistantCommand(shell, launcher, args)
 	} else {
 		cmd = n.codexAssistantCommand(shell, launcher, args)
+		if source.home != "" {
+			cmd.Env = identity.Environment(cmd.Env, "CODEX_HOME="+source.home)
+		}
 	}
 	cmd.Dir = root
 	gateEnv, releaseGates, nameGates := n.assistantLarkEnvNamed(cwd, id) // its addresses at the gate proxy go with the process
@@ -200,13 +228,13 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 		return nil, fmt.Errorf("start %s: %w", launcher, err)
 	}
 	started = true
-	p := &assistantProc{id: id, agent: agent, launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}),
+	p := &assistantProc{id: id, agent: agent, launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}), exitDone: make(chan struct{}),
 		stderrDone: make(chan struct{}),
 		born:       time.Now(), lastActive: time.Now(), model: execution, fingerprint: n.executionFingerprint(launcher, execution), procKey: n.processKey(launcher, execution),
-		instructions: instructions, personaMCPOnly: personaMCPOnly, categories: categories, origin: execution.Origin,
+		instructions: instructions, personaMCPOnly: personaMCPOnly, categories: categories, origin: procOrigin,
 		pidStart: assistantPIDStart(cmd)}
 	c := &codexConn{n: n, p: p, key: key, memDir: memDir, pending: map[int64]chan codexReply{}, asks: map[string]context.CancelFunc{}, files: map[string][]string{},
-		nameGates: nameGates}
+		nameGates: nameGates, resumeSource: source}
 	p.cx = c
 	n.mu.Lock()
 	n.akeys[key] = p
@@ -232,6 +260,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	liveAssistants.Store(p, struct{}{})
 	go c.read(stdout)
 	go func() {
+		defer close(p.exitDone)
 		waitErr := cmd.Wait()
 		// Out of the tables before anything slower: the pid is free for the system to reuse from here on.
 		// A replaced process's late exit is not confused with the current one (detachReaped checks the table).

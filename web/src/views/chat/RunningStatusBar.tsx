@@ -17,25 +17,27 @@
 // the command's description or one-line command and "N more", timed only from that command's own start, with no time
 // when it has none and never the turn's tokens or speed. With the hub out of reach the bar says so in front of the last
 // state it knew, its clock stands still (nothing new can have arrived) and it shows no speed.
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useSessionLive } from "../../lib/live";
 import { parseRetryAPIError } from "../../lib/api-errors";
 import type { RunStep } from "../../lib/run-step";
 import { useStore } from "../../lib/store";
 import { formatTokens } from "../../lib/tokens";
 import { timeOrNaN } from "../../lib/times";
-import { toolDisplayName } from "../../lib/turns";
 import type { SessionLive } from "../../lib/types";
 import { TICKING_DURATION, workDuration } from "../../lib/work-groups";
 import { workflowCounts, type BackgroundLine, type WaitLine } from "../../lib/workflows";
 import { stalledText } from "../../lib/background-work";
 import { stateName } from "../../lib/state-labels";
-import { useNow } from "../../ui/atoms";
+import { cx, useNow } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { FADE_OUT_MS, LINGER_MS, useBreath, useCountUp } from "../../ui/motion";
 import { Rolling } from "../../ui/Rolling";
 import "../../ui/stream/stream.css";
 import { t, formatNumber } from "../../i18n";
+import { statusWords } from "./running-status-words";
+import { formatBackgroundWhat } from "./background-what";
+export { statusWords, formatBackgroundWhat };
 
 // The speed (its history, the button and its card) loads once an Agent's turn runs, off the chat's first screen: a
 // speed shows only once one is measured, seconds in, and until then the time and the tokens stand as they are.
@@ -55,65 +57,12 @@ function useSpeed(want: boolean): SpeedType | undefined {
 /** The tick in the bar's time ("1m 5s"): the work summary's format with cindy's status bar options. */
 const elapsedText = (seconds: number) => workDuration(seconds * 1000, TICKING_DURATION);
 
-const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"]);
-const READ_TOOLS = new Set(["Read", "NotebookRead"]);
-const SEARCH_TOOLS = new Set(["Grep", "Glob", "LS"]);
-const START: RunStep = { kind: "start" };
-
-/** The left side's words, and whether they say the context is being compacted (cindy's Layers mark). `plain`: the
- *  Persona conversation's everyday words, which never name a tool. */
-export function statusWords(live: SessionLive | null, step: RunStep = START, plain = false): { text: string; compacting: boolean } {
-  if (live?.verb && /^compact/i.test(live.verb)) return { text: plain ? t("chat-runningstatusbar.organizing") : t("chat-runningstatusbar.compacting"), compacting: true };
-  return { text: live?.thinking ? t("chat-runningstatusbar.thinking") : (plain ? plainWord : agentWord)(step), compacting: false };
-}
-
-function agentWord(step: RunStep): string {
-  switch (step.kind) {
-    case "streaming":
-    case "text":
-      return t("chat-runningstatusbar.generating");
-    case "after":
-      return t("chat-runningstatusbar.working");
-    case "tool": {
-      const tool = step.tool ?? "";
-      if (EDIT_TOOLS.has(tool)) return t("chat-runningstatusbar.editing_files");
-      if (tool === "WebSearch") return t("chat-runningstatusbar.searching_web");
-      if (step.spawning) return t("chat-runningstatusbar.spawning_agent");
-      return t("chat-runningstatusbar.running_tool", { tool: toolDisplayName(tool) });
-    }
-    default:
-      return t("chat-runningstatusbar.thinking");
-  }
-}
-
-/** cindy's plain phases (publicToolPhase): only what everyone can follow, nothing of the tool or its target. */
-function plainWord(step: RunStep): string {
-  switch (step.kind) {
-    case "streaming":
-      return t("chat-runningstatusbar.replying");
-    case "text":
-    case "after":
-      return t("chat-runningstatusbar.processing");
-    case "tool": {
-      const tool = step.tool ?? "";
-      if (READ_TOOLS.has(tool)) return t("chat-runningstatusbar.reading_files");
-      if (EDIT_TOOLS.has(tool)) return t("chat-runningstatusbar.updating_files");
-      if (SEARCH_TOOLS.has(tool)) return t("chat-runningstatusbar.searching_files");
-      if (tool === "WebSearch") return t("chat-runningstatusbar.searching_web");
-      if (tool === "WebFetch") return t("chat-runningstatusbar.reading_web");
-      return t("chat-runningstatusbar.processing");
-    }
-    default:
-      return t("chat-runningstatusbar.thinking");
-  }
-}
-
 export interface RunningStatusProps {
   working: boolean;
   /** Once it is not working: the turn finished (ChatView turnDone), so the bar says ✓ Done; otherwise its last words. */
   done?: boolean;
   startedAt?: string;
-  /** No live work line ticks in the chat: only an older hub's guess at a background workflow reads it (inBackground). */
+  /** Whether the dock owns the foreground clock. Background work has its own clock. */
   clock?: boolean;
   /** The Persona conversation: plain words and the time, no tokens and no speed. */
   plain?: boolean;
@@ -126,13 +75,25 @@ export interface RunningStatusProps {
   /** The in-stream live WorkGroup capsule currently owns the foreground status verb, so omit the duplicate left verb. */
   hideForegroundVerb?: boolean;
   onStop?: () => void;
+  /** Whether the bar is drawn: while it is, the chat puts what moves the reader (the plan's pill, Jump to bottom) on
+   *  its row, at its start (the owner, 2026-12-02: one row instead of a row of pills and a pill over the chat). */
+  onShown?: (shown: boolean) => void;
 }
 
 export function RunningStatusBar({ mid, sid, wait, ...props }: RunningStatusProps & { mid: string; sid: string; wait?: WaitLine | null }) {
   const live = useSessionLive(mid, sid);
   const offline = useStore((s) => s.conn !== "online");
-  if (wait && props.working) return <WaitingView wait={wait} offline={offline} />;
+  if (wait && props.working) return <WaitingRow onShown={props.onShown}><WaitingView wait={wait} offline={offline} /></WaitingRow>;
   return <RunningStatusView {...props} live={live} offline={offline} speedKey={`${mid}/${sid}`} />;
+}
+
+/** The still line of a wait is always drawn. */
+function WaitingRow({ onShown, children }: { onShown?: (shown: boolean) => void; children: ReactNode }) {
+  useEffect(() => {
+    onShown?.(true);
+    return () => onShown?.(false);
+  }, [onShown]);
+  return children;
 }
 
 /** In front of the last state the bar knows, while the hub is out of reach. */
@@ -184,49 +145,6 @@ function BackgroundWords({ line }: { line: BackgroundLine }) {
   );
 }
 
-const CRON_WHAT = /^Cron:\s*([^\r\n]+?)(?:,\s*Prompt:\s*([\s\S]*))?$/i;
-
-function formatCronSchedule(expr: string): string {
-  const parts = expr.trim().split(/\s+/);
-  if (parts.length !== 5) return "";
-  const [min, hour, dom, mon, dow] = parts;
-  if (dom !== "*" || mon !== "*" || dow !== "*") return "";
-  const everyMin = /^\*\/(\d+)$/.exec(min);
-  if (everyMin && hour === "*") {
-    const count = Number(everyMin[1]);
-    if (count > 0) return t("chat-runningstatusbar.every_minutes", { count });
-  }
-  if (min === "*" && hour === "*") return t("chat-runningstatusbar.every_minutes", { count: 1 });
-  if (min === "0" && hour === "*") return t("chat-runningstatusbar.hourly");
-  const everyHour = /^\*\/(\d+)$/.exec(hour);
-  if (min === "0" && everyHour) {
-    const count = Number(everyHour[1]);
-    if (count === 1) return t("chat-runningstatusbar.hourly");
-    if (count > 0) return t("chat-runningstatusbar.every_hours", { count });
-  }
-  if (/^\d{1,2}$/.test(min) && /^\d{1,2}$/.test(hour)) {
-    const h = Number(hour);
-    const m = Number(min);
-    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
-      return t("chat-runningstatusbar.daily_at", { time: `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}` });
-    }
-  }
-  return "";
-}
-
-/** Cleans raw `Cron: ..., Prompt: ...` strings into a concise single-line summary. */
-export function formatBackgroundWhat(raw: string): string {
-  const trimmed = raw.trim();
-  const match = CRON_WHAT.exec(trimmed);
-  if (!match) return raw;
-  const schedule = formatCronSchedule(match[1]);
-  const prompt = (match[2] ?? "").replace(/\s+/g, " ").trim();
-  if (schedule && prompt) return `${schedule} · ${prompt}`;
-  if (prompt) return prompt;
-  if (schedule) return schedule;
-  return match[1].trim();
-}
-
 function BackgroundCommandWords({ line, now }: { line: WaitLine; now: number }) {
   const stalled = stalledText(line.stalled, now);
   const what = line.what ? formatBackgroundWhat(line.what) : "";
@@ -249,9 +167,14 @@ type Phase = "on" | "linger" | "fading" | "off";
 
 /** The bar for a given status line (RunningStatusBar subscribes; tests render this). `speedKey`: the conversation its
  *  speed history is kept for while the page is open. */
-export function RunningStatusView({ live, working, done: finished, startedAt, clock = true, plain, step, background, subtasks, command, hideForegroundVerb, onStop, offline, speedKey = "" }: RunningStatusProps & { live: SessionLive | null; offline?: boolean; speedKey?: string }) {
+export function RunningStatusView({ live, working, done: finished, startedAt, clock = true, plain, step, background, subtasks, command, hideForegroundVerb, onStop, onShown, offline, speedKey = "" }: RunningStatusProps & { live: SessionLive | null; offline?: boolean; speedKey?: string }) {
   const phase = usePhase(working);
   const [pinned, setPinned] = useState(false);
+  const drawn = phase !== "off" || pinned;
+  useEffect(() => {
+    onShown?.(drawn);
+  }, [drawn, onShown]);
+  useEffect(() => () => onShown?.(false), [onShown]);
   // after the turn: what it last said, while it lingers and fades. Its status line goes a moment before the turn ends,
   // so the last one of this turn stays for that (not one from a turn before)
   const last = useRef({ live, background, clock, subtasks, command, step });
@@ -306,8 +229,10 @@ export function RunningStatusView({ live, working, done: finished, startedAt, cl
       <span data-running-tokens>{t("chat-runningstatusbar.token_count", { tokens: formatTokens(tokens) })}</span>
     </>
   ) : null;
-  const time = <span data-running-elapsed>{elapsedText(elapsed)}</span>;
+  const time = !working || kept.clock || behind || task ? <span data-running-elapsed>{elapsedText(elapsed)}</span> : null;
   const hideLeft = Boolean(hideForegroundVerb && working && !retry && !offline && !done && !behind && !usage && !task && !compacting);
+  // The dock needs no metrics card when the in-stream clock has taken over and there are no tokens to show.
+  const cardless = (!time && !count) || (Boolean(usage || (task && !commandTimed)) && !(working && onStop));
   const offlineOnly = Boolean(hideForegroundVerb && working && offline && !retry && !done && !behind && !usage && !task && !compacting);
   return (
     <div
@@ -329,13 +254,14 @@ export function RunningStatusView({ live, working, done: finished, startedAt, cl
             : <span className={!retry && phase === "on" && !done ? "chat-shimmer truncate" : "truncate"} data-running-verb title={retry?.error}>{words}</span>}
         </div>
       )}
-      <div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-ink-3 tabular-nums" style={pinned ? undefined : fade}>
+      {/* the time and Interrupt on a card of their own: the row's controls, apart from what moves the reader (2026-12-02) */}
+      <div data-status-card={cardless ? undefined : ""} className={cx("flex shrink-0 items-center gap-1.5 whitespace-nowrap text-ink-3 tabular-nums", !cardless && "rounded-full border border-line bg-surface py-0.5 px-2.5")} style={pinned ? undefined : fade}>
         {usage || (task && !commandTimed) ? null : own && SpeedView ? (
           <SpeedView speedKey={speedKey} turn={startedAt} live={shown} working={working} paused={kept.step?.kind === "tool"} offline={offline} now={now} elapsed={elapsedText(elapsed)} time={time} count={count} onPinned={onPinned} />
         ) : (
           <>
             {time}
-            {count && <span aria-hidden>·</span>}
+            {time && count && <span aria-hidden>·</span>}
             {count}
           </>
         )}
@@ -345,7 +271,9 @@ export function RunningStatusView({ live, working, done: finished, startedAt, cl
             onClick={onStop}
             aria-label={t("chat-runningstatusbar.interrupt")}
             title={t("chat-runningstatusbar.interrupt_hint")}
-            className="ml-1 hidden items-center gap-1 rounded-[6px] border border-line bg-surface/80 px-1.5 py-0.5 text-label font-medium text-ink-2 transition-colors hover:border-line-strong hover:bg-hover hover:text-ink sm:inline-flex"
+            className="ml-1 hidden items-center gap-1 rounded-full px-1.5 py-0.5 text-label font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink sm:inline-flex"
+            // inside the card: no frame of its own, hugging the card's end
+            style={{ marginRight: -6 }}
           >
             <span>{t("chat-runningstatusbar.interrupt")}</span>
             <kbd className="rounded-[4px] bg-inset px-1 py-px font-mono text-submeta leading-tight text-ink-3">Esc</kbd>

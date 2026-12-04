@@ -422,7 +422,7 @@ func TestQuietRelayRetryKeepsItsOriginalCarryAcrossRestart(t *testing.T) {
 				return map[string]any{"session_id": "conv1", "once_id": "delivery-one", "text": "Please check the build."}
 			}
 			first := params()
-			done, err := s.withRelayLater(ctx, first)
+			done, err := s.withRelayLater(ctx, "server", first)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -432,7 +432,7 @@ func TestQuietRelayRetryKeepsItsOriginalCarryAcrossRestart(t *testing.T) {
 			}
 			again, _ := newQuietServiceOn(t, st)
 			retry := params()
-			done, err = again.withRelayLater(ctx, retry)
+			done, err = again.withRelayLater(ctx, "server", retry)
 			if err != nil || retry["text"] != first["text"] {
 				t.Fatalf("retry changed payload: first=%q retry=%q err=%v", first["text"], retry["text"], err)
 			}
@@ -443,7 +443,7 @@ func TestQuietRelayRetryKeepsItsOriginalCarryAcrossRestart(t *testing.T) {
 			}
 			next := params()
 			next["once_id"] = "delivery-two"
-			done, err = again.withRelayLater(ctx, next)
+			done, err = again.withRelayLater(ctx, "server", next)
 			if err != nil || !strings.Contains(next["text"].(string), "New acknowledgement.") {
 				t.Fatalf("new delivery did not carry the update: %+v, %v", next, err)
 			}

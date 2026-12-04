@@ -19,6 +19,10 @@ class NativeColors {
   readonly codeAddedFill: ResourceColor = $r('app.color.persona_code_added_fill');
   readonly codeRemovedFill: ResourceColor = $r('app.color.persona_code_removed_fill');
   get canvas(): ResourceColor { return this.stylePage || $r('app.color.persona_canvas'); }
+  readonly planSurface: ResourceColor = $r('app.color.persona_plan_surface');
+  readonly planBorder: ResourceColor = $r('app.color.persona_plan_border');
+  readonly planSecondary: ResourceColor = $r('app.color.persona_plan_secondary');
+  readonly planCurrent: ResourceColor = $r('app.color.persona_plan_current');
   get grouped(): ResourceColor { return this.stylePage || $r('app.color.persona_grouped'); }
   get sheetBackground(): ResourceColor { return this.stylePage || $r('app.color.persona_sheet_background'); }
   get sheetCard(): ResourceColor { return this.styleCard || $r('app.color.persona_sheet_card'); }
@@ -30,6 +34,11 @@ class NativeColors {
   card(elevated: boolean): ResourceColor { return elevated ? this.sheetCard : this.surface; }
   listGroup(elevated: boolean): ResourceColor { return elevated ? this.sheetBackground : this.grouped; }
   readonly ink: ResourceColor = $r('app.color.persona_ink');
+  readonly progress: ResourceColor = $r('app.color.persona_progress_text');
+  /** Inline code in replies: the body ink and the secondary ink blended 55:45 (DESIGN_SYSTEM 3.11). */
+  readonly inlineCode: ResourceColor = $r('app.color.persona_inline_code_ink');
+  readonly reference: ResourceColor = $r('app.color.persona_reference');
+  readonly activity: ResourceColor = $r('app.color.persona_activity');
   readonly secondary: ResourceColor = $r('app.color.persona_secondary');
   readonly tertiary: ResourceColor = $r('app.color.project_card_tertiary');
   readonly tertiaryFill: ResourceColor = $r('app.color.machine_session_avatar_fill');
@@ -57,7 +66,12 @@ class NativeColors {
   readonly needsMark: ResourceColor = $r('app.color.persona_needs_mark');
   readonly workingMark: ResourceColor = $r('app.color.persona_working_mark');
   readonly unreadMark: ResourceColor = $r('app.color.persona_unread_mark');
+  readonly diffAddedBackground: ResourceColor = $r('app.color.persona_diff_added_background');
+  readonly diffRemovedBackground: ResourceColor = $r('app.color.persona_diff_removed_background');
   readonly positive: ResourceColor = $r('app.color.persona_positive');
+  readonly codeKeyword: ResourceColor = $r('app.color.persona_code_keyword');
+  readonly codeString: ResourceColor = $r('app.color.persona_code_string');
+  readonly codeLiteral: ResourceColor = $r('app.color.persona_code_literal');
   readonly divider: ResourceColor = $r('app.color.persona_divider');
   readonly danger: ResourceColor = $r('app.color.persona_danger');
   readonly ai: ResourceColor = $r('app.color.persona_ai');
@@ -79,6 +93,13 @@ class NativeColors {
   readonly toastSurface: ResourceColor = $r('app.color.persona_toast_surface');
   readonly codeSurface: ResourceColor = $r('app.color.persona_code_surface');
   readonly subtleScrim: ResourceColor = $r('app.color.persona_subtle_scrim');
+  // The chat photo viewer's dark backdrop and its translucent controls, the same in light and dark.
+  readonly photoViewerBackdrop: ResourceColor = $r('app.color.persona_photo_viewer_backdrop');
+  readonly photoViewerControl: ResourceColor = $r('app.color.persona_photo_viewer_control');
+  // The badge marking an image thumbnail in a chat, over the picture itself.
+  readonly mediaBadge: ResourceColor = $r('app.color.persona_media_badge');
+  // Translucent control fill over the black full-screen remote desktop, the same in light and dark.
+  readonly viewerControl: ResourceColor = $r('app.color.persona_viewer_control');
   readonly floatingShadow: ResourceColor = $r('app.color.persona_floating_shadow');
   readonly healthRose: ResourceColor = $r('app.color.persona_health_rose');
   readonly healthRoseWash: ResourceColor = $r('app.color.persona_health_rose_wash');
@@ -135,6 +156,14 @@ class NativeColors {
   readonly exportCardDarkSelection: ResourceColor = $r('app.color.export_card_dark_selection');
   readonly exportCardDarkPositive: ResourceColor = $r('app.color.export_card_dark_positive');
   readonly exportCardDarkPositiveWash: ResourceColor = $r('app.color.export_card_dark_positive_wash');
+  readonly exportCardLightDanger: ResourceColor = $r('app.color.export_card_light_danger');
+  readonly exportCardLightCodeKeyword: ResourceColor = $r('app.color.export_card_light_code_keyword');
+  readonly exportCardLightCodeString: ResourceColor = $r('app.color.export_card_light_code_string');
+  readonly exportCardLightCodeLiteral: ResourceColor = $r('app.color.export_card_light_code_literal');
+  readonly exportCardDarkDanger: ResourceColor = $r('app.color.export_card_dark_danger');
+  readonly exportCardDarkCodeKeyword: ResourceColor = $r('app.color.export_card_dark_code_keyword');
+  readonly exportCardDarkCodeString: ResourceColor = $r('app.color.export_card_dark_code_string');
+  readonly exportCardDarkCodeLiteral: ResourceColor = $r('app.color.export_card_dark_code_literal');
   readonly messageSurfaceOwn: ResourceColor = $r('app.color.persona_message_surface_own');
   readonly beautifulRoundInk: ResourceColor = $r('app.color.persona_beautiful_round_ink');
   readonly composerRoundInk: ResourceColor = $r('app.color.persona_composer_round_ink');
@@ -166,6 +195,16 @@ class NativeColors {
   readonly swipeDangerBg: ResourceColor = $r('app.color.persona_swipe_danger_bg');
   readonly swipeWarningBg: ResourceColor = $r('app.color.persona_swipe_warning_bg');
   readonly swipePositiveBg: ResourceColor = $r('app.color.persona_swipe_positive_bg');
+  readonly clayTopHighlight: ResourceColor = $r('app.color.persona_clay_top_highlight');
+  readonly clayRim: ResourceColor = $r('app.color.persona_clay_rim');
+  readonly beautifulAmbientShadow: ResourceColor = $r('app.color.persona_beautiful_ambient_shadow');
+  readonly beautifulKeyShadow: ResourceColor = $r('app.color.persona_beautiful_key_shadow');
+  readonly beautifulCardRing: ResourceColor = $r('app.color.persona_beautiful_card_ring');
+  readonly beautifulRaisedRing: ResourceColor = $r('app.color.persona_beautiful_raised_ring');
+  readonly beautifulSpecularTop: ResourceColor = $r('app.color.persona_beautiful_specular_top');
+  readonly beautifulCapsuleSpecular: ResourceColor = $r('app.color.persona_beautiful_capsule_specular');
+  readonly skeletonBase: ResourceColor = $r('app.color.persona_skeleton_base');
+  readonly skeletonShimmer: ResourceColor = $r('app.color.persona_skeleton_shimmer');
 }
 
 export const Colors: NativeColors = new NativeColors();

@@ -37,7 +37,7 @@ const agentsHideAgentIntroducedUnreadKey = "agents.hide_agent_introduced_unread"
 // BotmuxOwnerUnionID is the BotMux Owner Union ID, "" for none (agents_botmux_owner.go); always sent, so a client knows
 // this manager takes it. Grouping and Sort are the Agents list's (#18750), "" while nobody chose one; a saved Sort also
 // decides SortByActivity (on for updated only), and without one Sort follows a saved or configured SortByActivity
-// (updated on, structural off).
+// (updated on, the default priority off, #21940).
 type agentsDisplay struct {
 	ShowBotmux         bool                         `json:"show_botmux"`
 	Configured         bool                         `json:"configured"`

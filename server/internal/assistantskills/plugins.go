@@ -28,12 +28,17 @@ import (
 // Programs name the programs it carries for this machine's platform, each at ProgramFile in Files (#16265); a skill
 // with programs has a ProgramSkillDigest and is kept only when its Files hash to it. A hub before them sends none, and
 // a node before them ignores the field and keeps the files as they come (bin/ is executable either way).
+//
+// Granted: the manager grants this skill a built-in's place (skillgrants.go); the node takes it only for the extension
+// and programs its own table names. A manager before it sends none, and a node before it ignores the field and keeps
+// the built-in.
 type PluginSkill struct {
 	Name     string            `json:"name"`
 	Plugin   string            `json:"plugin"`
 	Digest   string            `json:"digest"`
 	Files    map[string][]byte `json:"files,omitempty"`
 	Programs []string          `json:"programs,omitempty"`
+	Granted  bool              `json:"granted,omitempty"`
 }
 
 // SkillDigest is the digest of a plugin skill without programs, as the hub has always computed it: its files' names
@@ -267,6 +272,15 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
+// writeFileMode writes data to path and applies mode explicitly so a restrictive process umask (for example 0077)
+// does not strip requested permissions from staged skill files and executables.
+func writeFileMode(path string, data []byte, mode os.FileMode) error {
+	if err := os.WriteFile(path, data, mode); err != nil {
+		return err
+	}
+	return os.Chmod(path, mode)
+}
+
 func validatePluginSkillFiles(s PluginSkill) (map[string][]byte, error) {
 	type entry struct {
 		spelling string
@@ -323,11 +337,11 @@ func stagePluginSkill(dir string, s PluginSkill, files map[string][]byte) error 
 		if strings.HasSuffix(name, ".sh") || strings.HasPrefix(name, "scripts/") || strings.HasPrefix(name, "bin/") {
 			mode = 0o755
 		}
-		if err := os.WriteFile(out, b, mode); err != nil {
+		if err := writeFileMode(out, b, mode); err != nil {
 			return err
 		}
 	}
-	if err := os.WriteFile(filepath.Join(tmp, pluginStamp), []byte(s.Plugin+" "+s.Digest+"\n"), 0o644); err != nil {
+	if err := writeFileMode(filepath.Join(tmp, pluginStamp), []byte(s.Plugin+" "+s.Digest+"\n"), 0o644); err != nil {
 		return err
 	}
 	_ = os.RemoveAll(at)
@@ -380,6 +394,9 @@ func ApplyPlugins(dir string, skills []PluginSkill) (need []string, err error) {
 		}
 	}
 	removeUnlisted(dir, keepNames, keepInfos)
+	if err := writeGrants(dir, skills); err != nil {
+		return need, err
+	}
 	return need, skipped
 }
 
@@ -486,7 +503,8 @@ func installPlugins(dir, plugins string, mine []string) error {
 	wantKeys := make(map[string]bool)
 	for _, n := range pluginNames(plugins) {
 		key := foldPathKey(n)
-		if containsFolded(mine, n) || (!yieldsToExtension(n) && containsFolded(builtins, n)) {
+		// The granted extension's skill takes a built-in's place, whatever the user has of the name (skillgrants.go).
+		if !grantedPlugin(plugins, n) && (containsFolded(mine, n) || (!yieldsToExtension(n) && containsFolded(builtins, n))) {
 			continue
 		}
 		if wantKeys[key] {
@@ -507,7 +525,7 @@ func installPlugins(dir, plugins string, mine []string) error {
 	if (stampErr != nil || stampStat.Mode().IsRegular()) && strings.TrimSpace(string(old)) == line && slices.IndexFunc(want, func(w string) bool {
 		n, _, _ := strings.Cut(w, "=")
 		return !isCopy(filepath.Join(dir, n))
-	}) < 0 {
+	}) < 0 && assistantGrantedCopiesHold(dir, plugins) { // a granted copy changed here is copied in again
 		return nil
 	}
 	for _, entry := range strings.Split(strings.TrimSpace(string(old)), ",") {
@@ -578,7 +596,7 @@ func copyDir(from, to string) error {
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(out, b, info.Mode().Perm())
+		return writeFileMode(out, b, info.Mode().Perm())
 	})
 	if err != nil {
 		return err

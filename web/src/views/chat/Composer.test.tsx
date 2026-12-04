@@ -1296,10 +1296,15 @@ describe("Composer suggestion chunk", () => {
 });
 
 async function waitForDictation(ready: () => boolean) {
-  for (let attempt = 0; attempt < 100 && !ready(); attempt++) {
+  // A fixed count of macrotask flushes has no wall-clock budget: on a loaded CI
+  // runner the dictation start chain can need more than 100 queued setTimeout(0)
+  // flushes, which made the dictation cases fail with "expected false to be true"
+  // at this helper across several full chains (issue #22227). Poll inside act and
+  // bound the wait by real time instead.
+  await vi.waitFor(async () => {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-  }
-  expect(ready()).toBe(true);
+    expect(ready()).toBe(true);
+  }, { timeout: 10_000, interval: 50 });
 }
 
 it("reveals the microphone when hub dictation becomes ready without browser speech", () => {
@@ -1346,7 +1351,7 @@ it("keeps dictation in the draft until the edited text is sent", async () => {
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="composer-send"]')!.click());
     expect(send.mock.calls[0]).toEqual([expect.objectContaining({ text: "Edited words" })]);
   } finally { vi.unstubAllGlobals(); }
-});
+}, 20_000);
 
 it("streams at the selection and Escape restores the original draft", async () => {
   let recognition!: MockRecognition;
@@ -1376,7 +1381,7 @@ it("streams at the selection and Escape restores the original draft", async () =
     expect([input.selectionStart, input.selectionEnd]).toEqual([6, 11]);
     expect(vi.mocked(toast).mock.calls.length).toBe(calls);
   } finally { vi.unstubAllGlobals(); }
-});
+}, 20_000);
 
 it("keeps recognized words in the original draft when the conversation changes", async () => {
   let recognition!: MockRecognition;
@@ -1398,7 +1403,7 @@ it("keeps recognized words in the original draft when the conversation changes",
     render("dictate-before-switch");
     expect(host.querySelector("textarea")!.value).toBe("kept words");
   } finally { vi.unstubAllGlobals(); }
-});
+}, 20_000);
 
 it("appends to an unfocused draft and shows a working cancel icon", async () => {
   let recognition!: MockRecognition;
@@ -1427,7 +1432,7 @@ it("appends to an unfocused draft and shows a working cancel icon", async () => 
     expect(input.value).toBe("existing");
     expect(vi.mocked(toast).mock.calls.length).toBe(calls);
   } finally { vi.unstubAllGlobals(); }
-});
+}, 20_000);
 
 it.each([
   ["not-allowed", "permission"],
@@ -1452,7 +1457,7 @@ it.each([
     });
     expect(toast).toHaveBeenLastCalledWith(t(`chat-dictation.${key}`), "error");
   } finally { vi.unstubAllGlobals(); }
-});
+}, 20_000);
 
 it("shows the browser speech-service message for a network error", async () => {
   let recognition!: MockRecognition;
@@ -1471,7 +1476,7 @@ it("shows the browser speech-service message for a network error", async () => {
     await act(async () => { recognition.onerror({ error: "network" }); await new Promise(resolve => setTimeout(resolve, 0)); });
     expect(toast).toHaveBeenLastCalledWith(t("chat-dictation.network"), "error");
   } finally { vi.unstubAllGlobals(); }
-});
+}, 20_000);
 
 it("inserts at a focused caret inside the draft", async () => {
   let recognition!: MockRecognition;
@@ -1494,4 +1499,53 @@ it("inserts at a focused caret inside the draft", async () => {
     act(() => recognition.onresult({ results: [{ 0: { transcript: "there" }, isFinal: false }] }));
     expect(input.value).toBe("hello there world");
   } finally { vi.unstubAllGlobals(); }
+}, 20_000);
+
+describe("Backspace in an empty box takes the last comment off (2026-12-02)", () => {
+  const key = "backspace-comments";
+  const comment = (text: string, body: string) => addQuote(key, { text, comment: { body } }, false);
+  const backspace = (extra: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true, ...extra });
+    act(() => void host.querySelector("textarea")!.dispatchEvent(event));
+    return event.defaultPrevented;
+  };
+  const bodies = () => getQuotes(key).list.map((q) => q.comment?.body ?? `quote:${q.text}`);
+  beforeEach(() => {
+    setQuotes(key, []);
+    vi.mocked(toast).mockClear();
+  });
+
+  it("removes the last comment, one per press, and Undo puts it back in its place", () => {
+    act(() => { addQuote(key, { text: "A quoted reply" }); comment("First words", "first note"); comment("Second words", "second note"); });
+    render(key);
+    expect(backspace()).toBe(true);
+    expect(bodies()).toEqual(["quote:A quoted reply", "first note"]);
+    expect(vi.mocked(toast)).toHaveBeenLastCalledWith(t("chat-composer.comment_removed", { n: 2 }), "ok", expect.objectContaining({ label: t("chat-composer.undo") }));
+    const undo = vi.mocked(toast).mock.calls.at(-1)![2] as { run: () => void };
+    act(() => comment("Third words", "third note"));
+    act(() => undo.run());
+    expect(bodies()).toEqual(["quote:A quoted reply", "first note", "second note", "third note"]);
+    act(() => undo.run()); // a second Undo adds nothing twice
+    expect(bodies()).toHaveLength(4);
+  });
+
+  it("leaves comments alone while there are words, on a held key's repeats, with a modifier, and keeps a plain quote", () => {
+    act(() => { addQuote(key, { text: "A quoted reply" }); comment("Words", "a note"); });
+    render(key);
+    const type = (text: string) => act(() => {
+      const box = host.querySelector("textarea")!;
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box, text);
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    type("typed");
+    expect(backspace()).toBe(false);
+    type("");
+    expect(backspace({ repeat: true })).toBe(false);
+    expect(backspace({ altKey: true })).toBe(false);
+    expect(backspace({ metaKey: true })).toBe(false);
+    expect(bodies()).toEqual(["quote:A quoted reply", "a note"]);
+    expect(backspace()).toBe(true);
+    expect(backspace()).toBe(false); // no comment left: the message quote stays (its × removes it)
+    expect(bodies()).toEqual(["quote:A quoted reply"]);
+  });
 });

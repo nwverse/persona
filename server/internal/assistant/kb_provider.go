@@ -32,13 +32,15 @@ func kbProviderDenied() *rpc.Error {
 
 func (s *Service) kbProviderCheckpointRPC(ctx context.Context, req assistantwire.KBProviderRequest) (*wire.KBImportCheckpointResult, error) {
 	b, history, ok := s.kbProviderBinding(ctx, req)
-	if !ok || s.ui == nil {
+	if !ok {
 		return nil, kbProviderDenied()
 	}
 	if req.Params != (assistantwire.KBImportQuery{}) {
 		return nil, kbInvalidParams(assistantwire.MethodKBProviderCheckpoint, "expected an empty checkpoint query")
 	}
-	_, cp, ok := s.kbProviderCheckpoint(ctx, b, history, "")
+	// K2: the checkpoint projection is core-owned (internal/kb/historyconsent), so it answers without the
+	// knowledge-history module for imports the host still holds.
+	_, cp, ok := s.kbHistoryCheckpoint(ctx, b, history, "")
 	if !ok {
 		return nil, kbProviderDenied()
 	}
@@ -51,6 +53,8 @@ func (s *Service) kbProviderCheckpointRPC(ctx context.Context, req assistantwire
 
 func (s *Service) kbProviderSentMarkersRPC(ctx context.Context, req assistantwire.KBProviderRequest) (*wire.KBSentMarkersResult, error) {
 	b, history, ok := s.kbProviderBinding(ctx, req)
+	// Sent markers are an installed importer's data call: while the built-in driver module is the importer, its
+	// presence is required (K0); the core-owned checkpoint itself answers without it after K2.
 	if !ok || s.ui == nil {
 		return nil, kbProviderDenied()
 	}
@@ -58,7 +62,7 @@ func (s *Service) kbProviderSentMarkersRPC(ctx context.Context, req assistantwir
 	if _, err := time.Parse(time.DateOnly, query.Day); err != nil || query.After < 0 || query.Approval == "" {
 		return nil, kbInvalidParams(assistantwire.MethodKBProviderSentMarkers, "invalid day, approval or starting line")
 	}
-	engine, cp, ok := s.kbProviderCheckpoint(ctx, b, history, query.Day)
+	engine, cp, ok := s.kbHistoryCheckpoint(ctx, b, history, query.Day)
 	if !ok || cp.Approval != query.Approval {
 		return nil, kbProviderDenied()
 	}
@@ -71,21 +75,12 @@ func (s *Service) kbProviderSentMarkersRPC(ctx context.Context, req assistantwir
 	if !ok || current != b {
 		return nil, kbProviderDenied()
 	}
-	fresh, ok := s.ui.ProviderCheckpoint(engine, history, b, query.Day, time.Now())
+	fresh, ok := lookupHistoryCheckpoint(engine, history, b, query.Day, time.Now())
 	if !ok || fresh.Approval != cp.Approval {
 		return nil, kbProviderDenied()
 	}
 	page := kbMarkerPage(day.Messages, query.After)
 	return &page, nil
-}
-
-func (s *Service) kbProviderCheckpoint(ctx context.Context, b assistantwire.KBImportProvider, history *assistantwire.KBHistory, day string) (*kb.Engine, wire.KBImportCheckpointResult, bool) {
-	engine, err := s.kbGet(ctx)
-	if err != nil {
-		return nil, wire.KBImportCheckpointResult{}, false
-	}
-	cp, ok := s.ui.ProviderCheckpoint(engine, history, b, day, time.Now())
-	return engine, cp, ok
 }
 
 func kbMarkerPage(messages []kb.DayMessage, after int) wire.KBSentMarkersResult {

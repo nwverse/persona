@@ -109,6 +109,11 @@ func (r *reading) canonicalPlace() placement {
 		default:
 			p.Line = line(assistantwire.TodoLineKeyCompleted, "by", f.DoneBy)
 		}
+		// An unseen delivery reads as closed and unseen (row 6) for its first 24 hours. Then, or once seen, it is Done.
+		if state.Lifecycle == "delivered" && !p.Seen && r.now.Before(p.Since.Add(justFinishedFor)) {
+			p.Section, p.Reason = assistantwire.TodoListSectionJustFinished, assistantwire.TodoReasonClosedUnseen
+			p.NextChangeAt = p.Since.Add(justFinishedFor)
+		}
 	case "someday":
 		p.Line = line(assistantwire.TodoLineKeySomeday)
 		if until := f.SomedayUntil; until != nil && until.Before(somedayNoDate) {
@@ -200,9 +205,6 @@ func (r *reading) completionTime() time.Time {
 func (r *reading) canonicalAttention(p *placement) {
 	f, state := r.f, r.f.Canonical
 	switch {
-	case state.Lifecycle == "delivered":
-		p.Reason = assistantwire.TodoReasonFinishedUnseen
-		p.Line, p.Since = line(assistantwire.TodoLineKeyFinished), utc(r.completionTime())
 	case state.ExecutionState == "start_failed":
 		at := r.completionTime()
 		p.Reason = assistantwire.TodoReasonFailedStart

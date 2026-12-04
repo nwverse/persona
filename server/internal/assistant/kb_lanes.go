@@ -21,8 +21,10 @@ import (
 //
 //   - archive: the sources, compression, project rewrites, recordings' summaries and retention, duplicate projects,
 //     Moments links, item tagging and pruning (chats, projects, people, items); its steps keep their order, so the
-//     project rewrites see what this run's compression made due;
-//   - topics: knowledge points' distill and merge (topics and their sources' marks, under the store's topicMu);
+//     project rewrites see what this run's compression made due. The sources are read at every run; compression,
+//     project rewrites and finished projects look at every chat or project, so not at every kick (kbScanEvery);
+//   - topics: knowledge points' distill and merge (topics and their sources' marks, under the store's topicMu); not at
+//     every kick either (kbScanEvery): finding what to distill reads every chat's and project's files;
 //   - minutes: meeting minutes from recordings (the recordings' minutes, under recMu);
 //   - titles: the live titles of recordings still recording (their meta.json, under recMu), so one never waits for a
 //     long meeting's minutes;
@@ -106,14 +108,10 @@ func (k *kbLanes) startDue(prepare func() bool, run func(l *kbLane)) {
 // kbLaneSet is the knowledge base's lanes; r is the archive lane's own bookkeeping (only that lane touches it).
 func (s *Service) kbLaneSet(r *kbRounds) *kbLanes {
 	indexed := &kbIndexRuns{} // the index lane's bookkeeping (only that lane touches it)
+	topics := &kbScans{}      // the topics lane's (only that lane touches it)
 	return newKBLanes(
 		&kbLane{name: "archive", run: func(ctx context.Context, e *kb.Engine) { s.kbArchiveLane(ctx, e, r) }},
-		&kbLane{name: "topics", run: func(ctx context.Context, e *kb.Engine) {
-			// Knowledge points by topic (kb/topics.go; assistant.kb_topics): a couple of distill calls, then a couple of
-			// merges, topic workers at a time.
-			e.DistillTopics(ctx, 2)
-			e.RefreshTopics(ctx, 2)
-		}},
+		&kbLane{name: "topics", run: func(ctx context.Context, e *kb.Engine) { s.kbTopicsLane(ctx, e, topics) }},
 		// The three recording lanes below are the recording module's (kb.Engine.RecordingProvider): without it they
 		// run and do nothing, and what is stored stays as it is.
 		// Meetings' minutes (modules/recording/writers/minutes.go): a recording's can take many calls, so they have their own lane.
@@ -147,6 +145,24 @@ const (
 	kbIndexSayFiles = 1000
 	kbIndexSayTook  = 5 * time.Second
 )
+
+// kbTopicCallsMax is how many distill calls, then merges, one run of the topics lane makes at most.
+const kbTopicCallsMax = 2
+
+// kbTopicsLane is one run of the topics lane: knowledge points by topic (kb/topics.go; assistant.kb_topics), a couple
+// of distill calls, then a couple of merges, topic workers at a time. Finding what to distill reads every chat's and
+// project's files, so it runs at most every kbScanEvery, or at the next round when either step used all its calls (the
+// sources and topics past them wait for it). It reports whether it ran.
+func (s *Service) kbTopicsLane(ctx context.Context, e *kb.Engine, r *kbScans) bool {
+	now := time.Now()
+	if !r.due(now) {
+		return false
+	}
+	distilled := e.DistillTopics(ctx, kbTopicCallsMax)
+	merged := e.RefreshTopics(ctx, kbTopicCallsMax)
+	r.ran(now, distilled >= kbTopicCallsMax || merged >= kbTopicCallsMax)
+	return true
+}
 
 // kbIndexRuns is what the index lane keeps between its runs.
 type kbIndexRuns struct {

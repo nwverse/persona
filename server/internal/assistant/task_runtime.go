@@ -12,10 +12,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+var errRuntimeDeliveryAssociation = errors.New("delivery_pr association failed")
 
 const unobservedExternalWait = 2 * time.Hour
 
@@ -156,6 +159,17 @@ func readTaskRuntimeReport(phase *assistantwire.TaskPhase, wait *assistantwire.T
 
 func (s *Service) recordTaskRuntimeReport(ctx context.Context, t Todo, machine, session, kind string,
 	phase assistantwire.TaskPhase, wait *assistantwire.TaskWaitState, deliveryPR string, block *taskRuntimeBlock, at time.Time) error {
+	if phase == assistantwire.TaskPhaseWaiting && wait != nil && wait.WaitingOn == assistantwire.WaitExternal &&
+		wait.Until.IsZero() && !waitsForSupervisor(t, wait) {
+		source := runtimeWaitSource(t, wait)
+		if source == "" && ciPRURL.MatchString(wait.Target.Ref) && sameReplyPR(deliveryPR, wait.Target.Ref) {
+			source = wait.Target.Ref
+		}
+		// A local deployment wait is observed too: the serving-commit observer wakes it (report_wait_deployment.go).
+		if !ciPRURL.MatchString(source) && githubIssueURL(source) == "" && runtimeDeploymentWait(wait) == nil {
+			return errors.New("external wait requires an explicit until recheck time or a blocked report with a command watch")
+		}
+	}
 	if phase == "" && deliveryPR == "" && block == nil && t.hasTaskRuntime() {
 		return nil // reports omitting runtime fields leave the last explicit state in place
 	}
@@ -212,7 +226,7 @@ func (s *Service) recordTaskRuntimeReport(ctx context.Context, t Todo, machine, 
 			if block != nil && block.Recheck && wait != nil && wait.Until.IsZero() {
 				wait.Until = block.Due
 			}
-			if wait != nil && wait.WaitingOn == assistantwire.WaitExternal && wait.Until.IsZero() && runtimeWaitSource(current, wait) == "" && !sameReplyPR(pr, wait.Target.Ref) {
+			if wait != nil && wait.WaitingOn == assistantwire.WaitExternal && wait.Until.IsZero() && runtimeWaitSource(current, wait) == "" && runtimeDeploymentWait(wait) == nil && !sameReplyPR(pr, wait.Target.Ref) {
 				wait.Until = at.Add(unobservedExternalWait).UTC()
 				if old := st.WaitState; old != nil && old.WaitingOn == wait.WaitingOn && old.Target.Ref == wait.Target.Ref {
 					if !old.Until.IsZero() {
@@ -237,7 +251,7 @@ func (s *Service) recordTaskRuntimeReport(ctx context.Context, t Todo, machine, 
 		}
 		return true, nil
 	})
-	if err == nil && changed && wait != nil && wait.WaitingOn == assistantwire.WaitExternal {
+	if err == nil && changed && wait != nil && (wait.WaitingOn == assistantwire.WaitExternal || wait.WaitingOn == assistantwire.WaitDate) {
 		s.retryCloseoutBackfill(t.ID)
 	}
 	return err
@@ -248,7 +262,27 @@ func (s *Service) recordTaskRuntimeReport(ctx context.Context, t Todo, machine, 
 func (s *Service) reportedRuntimeDeliveryPR(ctx context.Context, t Todo, machine, session, raw string) (string, error) {
 	_, link, err := repository.ParseTaskLink(raw)
 	if err != nil || link.Kind != "pull_request" {
-		return "", errors.New("delivery_pr must be a full pull request URL")
+		// Extension providers can define custom review paths; accept them when
+		// already saved on this to-do as a pull_request link.
+		if linkShape(repository.LinkInput{URL: raw}) == nil {
+			if rows, ok := s.replyRepositoryBindings(ctx, t.ID); ok {
+				for _, row := range rows {
+					for _, saved := range row.Links {
+						if saved.Kind != "pull_request" || saved.CanonicalURL != raw {
+							continue
+						}
+						role, _ := repository.NormalizeLinkRole(saved.Role)
+						switch role {
+						case repository.LinkRoleDelivery:
+							return saved.CanonicalURL, nil
+						case repository.LinkRoleReference:
+							return "", fmt.Errorf("%w: delivery_pr is recorded as a reference", errRuntimeDeliveryAssociation)
+						}
+					}
+				}
+			}
+		}
+		return "", fmt.Errorf("%w: delivery_pr must be a full pull request URL", errRuntimeDeliveryAssociation)
 	}
 	pr := link.CanonicalURL
 	rows, ok := s.replyRepositoryBindings(ctx, t.ID)
@@ -265,21 +299,21 @@ func (s *Service) reportedRuntimeDeliveryPR(ctx context.Context, t Todo, machine
 			case repository.LinkRoleDelivery:
 				return saved.CanonicalURL, nil
 			case repository.LinkRoleReference:
-				return "", errors.New("delivery_pr is recorded as a reference")
+				return "", fmt.Errorf("%w: delivery_pr is recorded as a reference", errRuntimeDeliveryAssociation)
 			}
 		}
 	}
 	if sameReplyPR(t.PRURL, pr) {
 		return t.PRURL, nil
 	}
-	links, err := s.importOwnedTaskRepositoryLinks(ctx, t, machine, session, []string{pr}, "", time.Time{}, nil)
+	links, err := s.importOwnedTaskRepositoryLinks(ctx, t, machine, session, []string{pr}, pr, "", time.Time{}, nil)
 	if err != nil {
 		return "", err
 	}
 	if accepted := taskReplyAcceptedPR(pr, links); accepted.canonical != "" {
 		return accepted.canonical, nil
 	}
-	return "", errors.New("delivery_pr needs a bound delivery link or proof from the Agent's checkout")
+	return "", fmt.Errorf("%w: delivery_pr needs a bound delivery link or proof from the Agent's checkout", errRuntimeDeliveryAssociation)
 }
 
 func (st *todoStage) advanceRuntimeStage() {
@@ -533,4 +567,30 @@ func (s *Service) publishRuntimeStage(id string, st todoStage) {
 		t.PRURL, t.PRs, t.PRStatus, t.OtherPRs = st.PR, st.PRs, st.PRStatus, st.otherPRFacts()
 		s.todos.indexTodoLocked(t, true)
 	}
+}
+
+// waitReportedInTurn distinguishes retrospective start repair from actual new work.
+// The node's prompt timestamp binds the persisted declaration to the current turn,
+// including reports made through the scoped CLI rather than an MCP transcript tool.
+func (t Todo) waitReportedInTurn(items []proto.Item) bool {
+	if t.Phase != assistantwire.TaskPhaseWaiting || t.WaitState == nil || t.runtimeAt.IsZero() {
+		return false
+	}
+	_, last := splitLastTurn(items)
+	for _, it := range last {
+		if it.Kind == proto.KindText && it.Role == "user" && !it.Queued && strings.TrimSpace(it.Text) != "" {
+			if !it.TS.IsZero() {
+				return !t.runtimeAt.Before(it.TS)
+			}
+			break
+		}
+	}
+	// Older transcripts may lack timestamps. Require this turn's explicit closeout
+	// to reaffirm the same wait; a prior turn's declaration alone is insufficient.
+	reply := taskReplyItem(last)
+	if reply.FullSize > 0 {
+		return false
+	}
+	c, _, ok := closeout.ParseForWait(turnReplyText(reply.Text, reply.FullSize > 0))
+	return ok && c.Waiting != "" && clip(oneLine(c.Waiting), 600) == t.WaitState.Reason
 }

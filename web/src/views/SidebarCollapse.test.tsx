@@ -18,7 +18,7 @@ import type { AssistantInfo, Session } from "../lib/types";
 import { eventChord, getBindings, matchShortcut } from "../lib/shortcuts";
 import { checkBinding } from "../lib/shortcut-catalog";
 import { useShortcuts } from "../lib/use-shortcuts";
-import { initI18n } from "../i18n";
+import { initI18n, t } from "../i18n";
 import { NavGrid, Sidebar, SidebarRail, useNavPages } from "./Sidebar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -91,7 +91,7 @@ describe("folding the whole sidebar", () => {
     const links = [...host.querySelectorAll("nav a")].map((a) => a.getAttribute("aria-label"));
     expect(links).toEqual(expect.arrayContaining(["总览", "收件箱", "待办"]));
     // the pages used now and then wait under More, folded as in the open sidebar: no icons of their own
-    for (const name of ["定时任务", "知识库", "机器", "设置"]) expect(host.querySelector(`a[aria-label="${name}"]`)).toBeNull();
+    for (const name of ["定时任务", "知识库", "资源", "设置"]) expect(host.querySelector(`a[aria-label="${name}"]`)).toBeNull();
     // the main chat stands above the pages, in the open sidebar's order
     const main = host.querySelector<HTMLAnchorElement>('a[aria-label="主对话"]')!;
     expect(main.closest("nav")).toBeNull();
@@ -102,7 +102,7 @@ describe("folding the whole sidebar", () => {
     act(() => more.click());
     await flush();
     const rows = [...document.body.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')].map((r) => r.textContent);
-    expect(rows).toEqual(expect.arrayContaining(["定时任务", "知识库", "机器", "设置"]));
+    expect(rows).toEqual(expect.arrayContaining(["定时任务", "知识库", "资源", "设置"]));
     await closeHeadMenu();
     const open = button("展开侧边栏")!;
     expect(open.getAttribute("aria-expanded")).toBe("false");
@@ -177,9 +177,9 @@ describe("localized page names in the drawer and desktop sidebar (#3579)", { tim
   // without it the same pages less Health
   const withHealth = <T,>(xs: readonly T[]) => (HEALTH ? [...xs] : xs.filter((_, i) => i !== 2));
   const locales = [
-    { lang: "en", full: ["Overview", "Inbox", "Health", "Scheduled tasks", "Knowledge", "Machines"], short: ["Home", "Inbox", "Health", "Tasks", "KB", "Hosts"] },
-    { lang: "ja", full: ["概要", "受信トレイ", "ヘルスケア", "定期タスク", "ナレッジ", "マシン"], short: ["概要", "受信", "健康", "定期", "ナレッジ", "マシン"] },
-    { lang: "zh-Hans", full: ["总览", "收件箱", "健康", "定时任务", "知识库", "机器"], short: ["总览", "收件箱", "健康", "定时任务", "知识库", "机器"] },
+    { lang: "en", full: ["Overview", "Inbox", "Health", "Scheduled tasks", "Knowledge", "Resources"], short: ["Home", "Inbox", "Health", "Tasks", "KB", "Resources"] },
+    { lang: "ja", full: ["概要", "受信トレイ", "ヘルスケア", "定期タスク", "ナレッジ", "リソース"], short: ["概要", "受信", "健康", "定期", "ナレッジ", "リソース"] },
+    { lang: "zh-Hans", full: ["总览", "收件箱", "健康", "定时任务", "知识库", "资源"], short: ["总览", "收件箱", "健康", "定时任务", "知识库", "资源"] },
   ].map((l) => ({ ...l, full: withHealth(l.full), short: withHealth(l.short) }));
   const paths = withHealth(["/overview", "/inbox", "/health", "/routines", "/kb", "/machines"]);
   const pageLink = (path: string) => host.querySelector<HTMLAnchorElement>(`a[href="${path}"]`)!;
@@ -207,7 +207,7 @@ describe("localized page names in the drawer and desktop sidebar (#3579)", { tim
   // rail named in full
   it.each(locales)("lists the pages by their full names on the desktop and on the icon rail in $lang", async ({ lang, full }) => {
     await initI18n(lang);
-    // More open, so the pages waiting under it (Health, Scheduled tasks, Knowledge, Machines) are drawn too, in the list
+    // More open, so the pages waiting under it (Health, Scheduled tasks, Knowledge, Resources) are drawn too, in the list
     // and on the rail
     localStorage.setItem("fold:pages:more", "0");
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
@@ -417,28 +417,36 @@ describe("ordering the Agents list (#11801)", () => {
     await withAgent();
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
-    expect(host.querySelector("[data-sidebar-agents-controls] [data-testid=agents-fold-all]")).not.toBeNull();
     act(() => host.querySelector<HTMLButtonElement>('[data-sidebar-agents-controls] button[aria-label="Agent 列表选项"]')!.click());
+    // the Filter and fold all lead the ⋯ (2026-12-02), then its sorts
+    expect([...document.body.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')].slice(0, 2).map((r) => r.textContent)).toEqual(["筛选", "全部折叠"]);
     const sorts = [...document.body.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitemradio"]')].slice(0, 3);
     expect(sorts.map((r) => r.textContent)).toEqual(["优先级", "最近更新", "固定顺序"]);
     expect(sorts.map((r) => r.getAttribute("aria-checked"))).toEqual(["true", "false", "false"]);
   });
 });
 
-describe("the Agents fold-all button (#3027, #6447)", () => {
+describe("the Agents ⋯'s fold-all row (#3027, #6447)", () => {
   it("opens with 全部展开 the spaces folded by hand, and leaves the other blocks", async () => {
     localStorage.setItem("fold:space:mac/a", "1");
     localStorage.setItem("persona.agentGrouping", "machine");
     await withAgent();
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
-    const fold = () => host.querySelector<HTMLButtonElement>("[data-sidebar-agents-controls] [data-testid=agents-fold-all]")!;
-    if (fold().getAttribute("aria-label") === "全部折叠") {
-      act(() => fold().click());
+    // a row of the ⋯ since 2026-12-02: opens the ⋯ and returns it
+    const fold = async () => {
+      act(() => host.querySelector<HTMLButtonElement>("[data-sidebar-agents-controls] [data-testid=agents-list-menu]")!.click());
       await flush();
+      return [...document.body.querySelectorAll<HTMLButtonElement>('[role="menu"] [role="menuitem"]')].find((r) => r.textContent === "全部折叠" || r.textContent === "全部展开")!;
+    };
+    let row = await fold();
+    if (row.textContent === "全部折叠") {
+      act(() => row.click());
+      await flush();
+      row = await fold();
     }
-    expect(fold().getAttribute("aria-label")).toBe("全部展开");
-    act(() => fold().click());
+    expect(row.textContent).toBe("全部展开");
+    act(() => row.click());
     await flush();
     expect(localStorage.getItem("fold:space:mac/a")).toBe("0");
     expect(localStorage.getItem("fold:persona")).toBeNull();
@@ -513,7 +521,7 @@ describe("the main conversation: Persona chats' first row, pinned (the owner, 20
     // a row: its name, then its pending count, in its name too
     expect(mainRow().textContent).toBe("主对话2");
     expect(mainRow().getAttribute("data-main-waiting")).toBe("2");
-    expect(mainRow().getAttribute("aria-label")).toBe("主对话 2");
+    expect(mainRow().getAttribute("aria-label")).toBe(t("sidebar.main_waiting_badge_title", { count: 2 }));
     expect(mainRow().title).toContain("主对话");
     expect(host.querySelectorAll('a[aria-description="Persona 主对话"]')).toHaveLength(1);
     expect(host.querySelector('a[href="/persona/main"]')).toBeNull();

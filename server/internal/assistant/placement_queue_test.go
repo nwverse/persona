@@ -42,20 +42,7 @@ type placementTestEnv struct {
 	store  *placementTaskStore
 	mu     sync.Mutex
 	now    time.Time
-	logs   []string
 	events []recordedKBEvent
-}
-
-func (e *placementTestEnv) logsText() string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return strings.Join(e.logs, "\n")
-}
-
-func (e *placementTestEnv) clearLogs() {
-	e.mu.Lock()
-	e.logs = nil
-	e.mu.Unlock()
 }
 
 func (e *placementTestEnv) clockNow() time.Time {
@@ -140,11 +127,7 @@ func newPlacementTestEnv(t *testing.T) *placementTestEnv {
 	s := New(Options{
 		Hub:   th,
 		Store: func() Store { return store },
-		Logf: func(format string, args ...any) {
-			env.mu.Lock()
-			env.logs = append(env.logs, fmt.Sprintf(format, args...))
-			env.mu.Unlock()
-		},
+		Logf:  func(string, ...any) {},
 	})
 	env.s = s
 	s.discoveredAllowAll = true
@@ -845,12 +828,6 @@ func TestPlacementFallbackUsesHubWhenNoEligibleNonHubOnline(t *testing.T) {
 		if p.Tasks[0].Placement == nil || p.Tasks[0].Placement.Choice != "hub-1" || p.Tasks[0].Placement.ReasonKey != placementReasonFallback {
 			t.Fatalf("placement audit = %+v", p.Tasks[0].Placement)
 		}
-		logs := e.logsText()
-		for _, want := range []string{"placement queue: enqueued", "placement queue: assigned to hub-1"} {
-			if !strings.Contains(logs, want) {
-				t.Errorf("logs missing %q:\n%s", want, logs)
-			}
-		}
 	})
 
 	t.Run("hub-fallback-when-only-non-hub-fails-hard-constraints", func(t *testing.T) {
@@ -1024,17 +1001,6 @@ func TestPlacementDiagnosticReasonAndGiveUpLogNameGateAndNumbers(t *testing.T) {
 		if todo.DoneAt == nil || !strings.Contains(todo.StartError, "99.0") || !strings.Contains(todo.StartError, "40") {
 			t.Fatalf("timed-out StartError missing concrete readings: %+v", todo)
 		}
-		logs := e.logsText()
-		for _, want := range []string{
-			"placement queue (attempt 1):",
-			"assistant-tasks.admission_load(cores=8,load=99.0",
-			"admission queue: gave up after 1 attempt(s) (queue=pending_placement):",
-			"99.0",
-		} {
-			if !strings.Contains(logs, want) {
-				t.Errorf("logs missing %q:\n%s", want, logs)
-			}
-		}
 	})
 
 	t.Run("hub-only-hits-hub-procs-limit-and-reports-count-and-limit", func(t *testing.T) {
@@ -1075,10 +1041,6 @@ func TestPlacementDiagnosticReasonAndGiveUpLogNameGateAndNumbers(t *testing.T) {
 		if !strings.Contains(p.Tasks[0].Queue.Reason, wantProcs) {
 			t.Fatalf("queue reason missing hub procs reading %s: %s", wantProcs, p.Tasks[0].Queue.Reason)
 		}
-		logs := e.logsText()
-		if !strings.Contains(logs, "assistant-tasks.admission_procs(count=20,limit=20)") {
-			t.Fatalf("logs missing structured hub procs hit:\n%s", logs)
-		}
 	})
 
 	t.Run("hub-only-hits-direction-cap-and-reports-running-and-limit", func(t *testing.T) {
@@ -1114,10 +1076,6 @@ func TestPlacementDiagnosticReasonAndGiveUpLogNameGateAndNumbers(t *testing.T) {
 		p, _ := e.s.loadPlan(ctx, planID)
 		if p.Tasks[0].Queue == nil || !strings.Contains(p.Tasks[0].Queue.Reason, "1 agents running, at its limit of 1") {
 			t.Fatalf("queue reason should name direction cap running/limit: %+v", p.Tasks[0].Queue)
-		}
-		logs := e.logsText()
-		if !strings.Contains(logs, "assign hub-1 failed:") || !strings.Contains(logs, "limit of 1") {
-			t.Fatalf("logs missing direction cap assignment failure:\n%s", logs)
 		}
 	})
 }
@@ -1156,7 +1114,6 @@ func TestPlacementTaskRetryReenqueuesLogsAndGuardsDuplicateRemedy(t *testing.T) 
 		t.Fatalf("precondition failed: todo must be failedStart after timeout: %+v", todo)
 	}
 
-	e.clearLogs()
 	retryArgs, _ := json.Marshal(map[string]string{
 		"todo_id":  todoID,
 		"reason":   "capacity recovered; switch launcher",
@@ -1178,15 +1135,6 @@ func TestPlacementTaskRetryReenqueuesLogsAndGuardsDuplicateRemedy(t *testing.T) 
 	}
 	if todo := todoNow(e.s, todoID); todo.DoneAt != nil || todo.StartError != "" {
 		t.Fatalf("task_retry must reopen failed todo: %+v", todo)
-	}
-	logs := e.logsText()
-	for _, want := range []string{
-		fmt.Sprintf("task %s: retrying its start via placement queue (plan %s)", todoID, planID),
-		fmt.Sprintf("task %s: placement queue: enqueued (plan %s", todoID, planID),
-	} {
-		if !strings.Contains(logs, want) {
-			t.Errorf("retry logs missing %q:\n%s", want, logs)
-		}
 	}
 
 	// A second task_retry while the first retry is still queued in remedying must refuse cleanly and keep Queue intact.

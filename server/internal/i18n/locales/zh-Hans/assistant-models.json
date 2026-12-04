@@ -144,6 +144,7 @@
   "err_model_invalid": "模型 ID {model} 不能用：要以字母或数字开头（或 ~ 后接字母或数字），只能有字母、数字和 . _ - / : @ [ ]，最多 256 个字符",
   "custom_model_description": "之前用过的模型 ID",
   "model_route_name": "{name}（{route}）",
+  "model_1m_name": "{name}（1M 上下文）",
   "err_role_forget": "删除用过的模型 ID 需要完整权限。",
   "err_via_offline": "{name} 不在线。这个接入要通过它发请求：让它上线，或在 设置 › 模型供应商 的「通过…发送」里换一台电脑",
   "err_run_no_machine": "这个供应商要在主对话的电脑上运行，但还没设置：在 设置 › 助手 里选一台",
@@ -182,5 +183,6 @@
   "perm_source_global_default": "全局默认权限",
   "perm_source_implicit_bypass": "未设全局默认时的隐式兜底",
   "perm_source_launcher_default": "遵循启动器默认",
-  "err_permission_mode_meeting_room": "会中对话以受限访客模式运行，不支持设置权限模式"
+  "err_permission_mode_meeting_room": "会中对话以受限访客模式运行，不支持设置权限模式",
+  "claude_api_warning": "Claude API 账号风险：这些请求由 Persona 自行发送，不经过 Claude Code。中转服务提供的 API key 或 Bearer 背后仍可能使用 Claude 订阅 OAuth。这样使用订阅凭证可能违反 Anthropic 条款，导致账号受限或封禁。中国大陆等不支持地区经代理访问仍受地区限制。建议在支持地区使用官方 API key、Bedrock 或 Vertex，或改用当地支持的其他 provider。连接测试成功不代表这种用法获准。"
 }

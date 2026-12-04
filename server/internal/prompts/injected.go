@@ -49,6 +49,24 @@ func IsSuperviseRound(text string) bool {
 	return in != nil && in.State == "supervise"
 }
 
+// SupervisionEventHeader keeps the Manager-written heading, instructions and
+// round marker when a supervision digest's detail is stored separately.
+func SupervisionEventHeader(text string) string {
+	in := ParseInjected(text)
+	if in == nil || in.State != "supervise" {
+		return ""
+	}
+	_, rest, ok := strings.Cut(text, "\n<persona-supervision level=\""+in.Level+"\" />")
+	if !ok {
+		return ""
+	}
+	header := text[:len(text)-len(rest)]
+	if strings.HasPrefix(rest, "\n"+SuperviseRoundMarker+"\n") {
+		header += "\n" + SuperviseRoundMarker
+	}
+	return header
+}
+
 // inboxMarker is in every inbox note for a conversation an item was handed to (inbox/handoff_note, #1194).
 const inboxMarker = "这是 Persona 的收件箱通知"
 
@@ -256,6 +274,78 @@ func parseInboxMarker(head, body string) *proto.Injected {
 	}
 	return &proto.Injected{Kind: proto.InjectedSystem, State: "inbox", Title: meta.Title,
 		Line: "收件箱「" + meta.Title + "」有了下文"}
+}
+
+func parseAskLaterBullets(lines []string) []string {
+	var out []string
+	for _, line := range lines {
+		if strings.HasPrefix(line, "- ") {
+			out = append(out, line[len("- "):])
+		} else if strings.HasPrefix(line, " ") && len(out) > 0 {
+			out[len(out)-1] += " " + strings.TrimSpace(line)
+		} else {
+			break
+		}
+	}
+	return out
+}
+
+func splitAskLaterAnswer(entry string, questions []string) (AskTodoChoice, bool) {
+	bestLen := -1
+	var best string
+	for _, q := range questions {
+		q = strings.TrimSpace(q)
+		if q != "" && strings.HasPrefix(entry, q+" → ") && len(q) > bestLen {
+			best, bestLen = q, len(q)
+		}
+	}
+	if bestLen >= 0 {
+		return AskTodoChoice{
+			Question: best,
+			Choice:   strings.TrimSpace(entry[len(best)+len(" → "):]),
+		}, true
+	}
+	if k := strings.LastIndex(entry, " → "); k >= 0 {
+		return AskTodoChoice{
+			Question: strings.TrimSpace(entry[:k]),
+			Choice:   strings.TrimSpace(entry[k+len(" → "):]),
+		}, true
+	}
+	return AskTodoChoice{}, false
+}
+
+// ParseAskLaterAnswers extracts answered question/choice pairs from an
+// assistant/ask_later message (including when wrapped by card_wake_retry).
+func ParseAskLaterAnswers(text string) []AskTodoChoice {
+	if !strings.Contains(text, askLaterMarker) {
+		return nil
+	}
+	lines := strings.Split(text, "\n")
+	headIdx := -1
+	for i, l := range lines {
+		if askLaterHeadRe.MatchString(l) {
+			headIdx = i
+			break
+		}
+	}
+	if headIdx < 0 {
+		return nil
+	}
+	questions := parseAskLaterBullets(lines[headIdx+1:])
+	for i := headIdx + 1; i < len(lines); i++ {
+		if lines[i] != askAnswered {
+			continue
+		}
+		raw := parseAskLaterBullets(lines[i+1:])
+		out := make([]AskTodoChoice, 0, len(raw))
+		for _, entry := range raw {
+			if choice, ok := splitAskLaterAnswer(entry, questions); ok {
+				out = append(out, choice)
+			}
+		}
+		return out
+	}
+	return nil
 }
 
 // askLaterInjected is how the card of an ask_later message (its text after the first line) ended (#6421): the

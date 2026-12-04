@@ -27,13 +27,16 @@ vi.hoisted(() => {
 
 import {
   connectModuleHub,
+  enabledSettingsTabs,
   MODULES_FEATURE,
   registerModule,
   resetModulesForTest,
   type ModuleDescriptor,
 } from "../../core/module-host";
+import { ModuleSettingsPage, forgetModuleSettingsPages } from "../../core/ModuleSettingsPage";
 import { forgetModuleSwitches, setModuleSwitchedOff } from "../../core/module-switch";
 import { clearTaskCache } from "../../features/tasks";
+import { t } from "../../i18n";
 import { getState, reset, subscribe } from "../../lib/store";
 import { TasksBasicPage } from "../../views/tasks/TasksBasicPage";
 import { clearWorkspaceCache } from "./api";
@@ -76,6 +79,7 @@ beforeEach(() => {
   localStorage.clear();
   forgetModuleSwitches();
   resetModulesForTest();
+  forgetModuleSettingsPages();
   clearTaskCache();
   clearWorkspaceCache();
   chunk.mockClear();
@@ -91,6 +95,7 @@ afterEach(() => {
   host.remove();
   reset();
   resetModulesForTest();
+  forgetModuleSettingsPages();
   clearTaskCache();
   clearWorkspaceCache();
   localStorage.clear();
@@ -99,13 +104,40 @@ afterEach(() => {
 });
 
 describe("the task-workspace module", () => {
-  it("declares its id, hub feature flag module.task-workspace, tasksSlots, and i18n namespace", () => {
+  it("declares its id, hub feature flag module.task-workspace, tasksSlots, settingsTabs, and i18n namespace", () => {
     expect(taskWorkspace.id).toBe("task-workspace");
     expect(taskWorkspace.feature).toBe("module.task-workspace");
     expect(taskWorkspace.tasksSlots).toEqual(["tasks.page", "tasks.detail"]);
+    expect(taskWorkspace.settingsTabs?.map((tab) => ({ key: tab.key, group: tab.group, icon: tab.icon }))).toEqual([
+      { key: "task-workspace", group: "assistant", icon: "workflow" },
+    ]);
     expect(taskWorkspace.i18nNamespaces).toEqual(["task-workspace"]);
     expect(taskWorkspace.navItems ?? []).toEqual([]);
     expect(taskWorkspace.routes ?? []).toEqual([]);
+  });
+
+  it("hides the settings tab and loads zero chunks/catalogs/APIs when module.task-workspace is OFF", async () => {
+    const requestedPaths: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        requestedPaths.push(new URL(input, "http://hub.example.com").pathname);
+        return json({});
+      }),
+    );
+
+    registerModule(counted());
+    Object.assign(getState(), { loaded: true, features: [MODULES_FEATURE, "tasks_contracts_v1"] });
+
+    expect(enabledSettingsTabs().some((tab) => tab.key === "task-workspace")).toBe(false);
+
+    act(() => root.render(<ModuleSettingsPage tab="task-workspace" />));
+    await flush();
+
+    expect(host.textContent).toBe("");
+    expect(chunk).not.toHaveBeenCalled();
+    expect(catalog).not.toHaveBeenCalled();
+    expect(requestedPaths).toEqual([]);
   });
 
   it("loads zero chunks, zero locale catalogs, and zero workspace API calls when hub omits module.task-workspace", async () => {
@@ -180,6 +212,7 @@ describe("the task-workspace module", () => {
   });
 
   it("lazily mounts the workspace board and detail context when enabled and allows switching back to flat list", async () => {
+    let detailFetches = 0;
     vi.stubGlobal(
       "fetch",
       vi.fn((input: string) => {
@@ -199,6 +232,7 @@ describe("the task-workspace module", () => {
           });
         }
         if (url.pathname === "/api/v1/tasks/todo_ws_1") {
+          detailFetches++;
           return json({
             task: {
               id: "todo_ws_1",
@@ -297,19 +331,38 @@ describe("the task-workspace module", () => {
 
     expect(catalog).toHaveBeenCalledTimes(1);
     expect(chunk).toHaveBeenCalledTimes(1);
-    expect(host.querySelector('[data-tw-bucket="needs_you"]')?.textContent).toContain("Ship task workspace board");
+    expect(
+      host.querySelector('[data-testid="tw-direction-section"][data-direction-id="dir_arch"]')?.textContent,
+    ).toContain("Ship task workspace board");
+    // Direction is elevated to TaskDetailView's sticky top bar breadcrumb; repositories integrate natively.
+    expect(host.querySelector('[data-testid="task-detail-breadcrumb"]')?.textContent).toContain("Tasks Architecture");
     expect(host.querySelector('[data-testid="task-workspace-detail-context"]')?.textContent).toContain(
-      "Tasks Architecture",
+      "nwverse/persona",
     );
 
-    // Switch back to minimalist Core flat list, then return to Workspace Board
+    // Switch back to minimalist Core flat list, then return to Workspace Board via SegmentedTrack switcher.
+    // The mounted TaskDetailView node is preserved across both switches with zero detail re-fetches!
+    const detailNodeBefore = host.querySelector('[data-testid="task-detail-view"]');
+    expect(detailNodeBefore).not.toBeNull();
+    const fetchesBeforeSwitch = detailFetches;
+    expect(host.querySelector('[data-testid="tasks-view-switcher"]')?.textContent).toContain(
+      t("tasks-core.view_workspace"),
+    );
+    expect(host.querySelector('[data-testid="tasks-view-switcher"]')?.textContent).toContain(
+      t("tasks-core.view_list"),
+    );
+
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-switch-basic"]')!.click());
     await flush();
     expect(host.querySelector('[data-testid="tasks-basic-page"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="tasks-switch-workspace"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="task-detail-view"]')).toBe(detailNodeBefore);
+    expect(detailFetches).toBe(fetchesBeforeSwitch);
 
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tasks-switch-workspace"]')!.click());
     await flush();
     expect(host.querySelector('[data-testid="task-workspace-board"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="task-detail-view"]')).toBe(detailNodeBefore);
+    expect(detailFetches).toBe(fetchesBeforeSwitch);
   });
 });

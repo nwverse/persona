@@ -46,7 +46,7 @@ func TestMachineUnhealthySpeaksTheClientsLanguage(t *testing.T) {
 					t.Fatalf("%s %s: %q does not name %q", c.key, lang, want, name)
 				}
 			}
-			if body["code"] != proto.MachineUnhealthy || body["reason"] != c.p.Kind || body["delivered"] != "none" || body["limit"] != float64(c.p.Limit) {
+			if body["code"] != proto.MachineUnhealthy || body["reason"] != string(c.p.Kind) || body["delivered"] != "none" || body["limit"] != float64(c.p.Limit) {
 				t.Fatalf("%s %s: fields lost: %v", c.key, lang, body)
 			}
 			stored, _ := json.Marshal(body)

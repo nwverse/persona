@@ -68,7 +68,7 @@ func TestMechanicalSignalTable(t *testing.T) {
 		{name: "current future wake defers", setup: func(t *testing.T, s *Service, _ *fakeHub, _ *Todo, c *proto.Session, now time.Time) {
 			at := now.Add(time.Hour)
 			s.putWork(context.Background(), db.SessionWork{MachineID: c.MachineID, SessionID: c.SessionID, TurnAt: c.UpdatedAt, WakeAt: &at,
-				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: &at}})
+				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: at}})
 		}},
 		{name: "native scheduled wake defers with triage wake disabled", setup: func(_ *testing.T, s *Service, f *fakeHub, todo *Todo, c *proto.Session, now time.Time) {
 			todo.Delivery = nil
@@ -79,19 +79,19 @@ func TestMechanicalSignalTable(t *testing.T) {
 		{name: "expired wake does not defer", setup: func(t *testing.T, s *Service, _ *fakeHub, todo *Todo, c *proto.Session, now time.Time) {
 			at := now.Add(-time.Minute)
 			s.putWork(context.Background(), db.SessionWork{MachineID: c.MachineID, SessionID: c.SessionID, TurnAt: c.UpdatedAt, WakeAt: &at,
-				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: &at}})
+				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: at}})
 			todo.Delivery = nil
 		}},
 		{name: "stale wake does not defer", setup: func(t *testing.T, s *Service, _ *fakeHub, todo *Todo, c *proto.Session, now time.Time) {
 			at := now.Add(time.Hour)
 			s.putWork(context.Background(), db.SessionWork{MachineID: c.MachineID, SessionID: c.SessionID, TurnAt: c.UpdatedAt.Add(-time.Hour), WakeAt: &at,
-				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: &at}})
+				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: at}})
 			todo.Delivery = nil
 		}},
 		{name: "wake disabled does not defer", setup: func(t *testing.T, s *Service, _ *fakeHub, todo *Todo, c *proto.Session, now time.Time) {
 			at := now.Add(time.Hour)
 			s.putWork(context.Background(), db.SessionWork{MachineID: c.MachineID, SessionID: c.SessionID, TurnAt: c.UpdatedAt, WakeAt: &at,
-				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: &at}})
+				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: at}})
 			s.work.switches = &TriageSwitches{Enabled: true, Wake: false}
 			todo.Delivery = nil
 		}},

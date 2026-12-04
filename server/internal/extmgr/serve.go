@@ -76,6 +76,7 @@ func (h *Manager) Run(ctx context.Context) error {
 	h.sendReport()
 	go h.inboxManagerConnected() // the assistant is here: its inbox gets a full round now, as when it connected to the hub
 	<-ctx.Done()
+	h.stopIPhoneFollowups()
 	if h.extensions != nil {
 		h.extensions.agentSkillsState.stop() // no round tried again by a manager that is going (agent_skills.go)
 	}
@@ -167,6 +168,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	api.HandleFunc("PUT /api/v1/machines/{mid}/iphone", withMachine(h.putIPhone))
 	api.HandleFunc("POST /api/v1/machines/{mid}/iphone/{action}", withMachine(h.postIPhoneJob))
 	h.cloudMachineRoutes(api)
+	h.codeIntelRoutes(api)
 	api.HandleFunc("GET /api/v1/iphone", h.getIPhoneList)
 	api.HandleFunc("PUT /api/v1/iphone/consent", h.putIPhoneConsent)
 	api.HandleFunc("POST /api/v1/iphone/try", h.postIPhoneTry)
@@ -694,7 +696,8 @@ func (h *Manager) sendReport() {
 // report is what the hub shows of the extensions now.
 func (h *Manager) report() extwire.Report {
 	r := extwire.Report{Features: h.features(), Machines: map[string]extwire.MachineExtras{}, BotIdentities: h.botIdentities(),
-		EventsDeclared: true}
+		EventsDeclared: true, InboxAgentPrefixesDeclared: true}
+	r.InboxAgentPrefixes, r.InboxAgentPrefixesUnreadable = h.inboxAgentPrefixes()
 	if h.extensions != nil {
 		r.ScreenKeepAwake = h.cua().awake()
 		r.Looks = h.extensionLooks()
@@ -854,6 +857,7 @@ func (h *Manager) ConnectorTool(name string) bool {
 }
 
 // InboxVisibilityPreflight reports the provider's explicit visibility-enforcement declaration without running the tool.
+// The assistant uses it for both the provider preflight and the independent post-result filtering boundary.
 func (h *Manager) InboxVisibilityPreflight(name string) bool {
 	return h.connectors != nil && h.connectors.InboxVisibilityPreflight(name)
 }

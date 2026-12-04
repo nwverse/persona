@@ -158,7 +158,7 @@ func sentLedgerDay(t *testing.T, s *Service, st *kbSentLedgerStore) assistantwir
 	return out.(assistantwire.KBDayResult)
 }
 
-// The marks are the core's: a manager without the knowledge-ui module (s.ui nil, as persona_core_only and a switched-
+// The marks are the core's: a manager without the knowledge-history module (s.ui nil, as persona_core_only and a switched-
 // off module have it) marks the lines its ledger has, and an ordinary kb.day never shows them.
 func TestKBDaySentWithoutTheModule(t *testing.T) {
 	st := &kbSentLedgerStore{kbStore: newKBStore()}

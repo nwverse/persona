@@ -192,7 +192,7 @@ func (s *Service) todoOverlapState(ctx context.Context, t Todo) assistantwire.Pl
 		}
 		_, c, err := s.findAgent(ctx, a.MachineID, a.SessionID)
 		if err != nil {
-			if !a.LinkedAt.IsZero() && time.Since(a.LinkedAt) <= justLinkedAgentGrace && t.PlanID != "" {
+			if errors.Is(err, errAgentStateUnknown) || (!a.LinkedAt.IsZero() && time.Since(a.LinkedAt) <= justLinkedAgentGrace && t.PlanID != "") {
 				working = true
 			}
 			continue
@@ -225,9 +225,9 @@ func (s *Service) todoHasActiveAgent(ctx context.Context, t Todo) bool {
 		}
 		_, c, err := s.findAgent(ctx, a.MachineID, a.SessionID)
 		if err != nil {
-			// During the brief window between linkTodoAgent and the node's session-list push, a plan-started
-			// task's newly linked agent is already live.
-			if !a.LinkedAt.IsZero() && time.Since(a.LinkedAt) <= justLinkedAgentGrace && t.PlanID != "" {
+			// During the brief window between linkTodoAgent and the node's session-list push, or when the
+			// agent's live state is unknown, fail closed and treat the task as still having an active agent.
+			if errors.Is(err, errAgentStateUnknown) || (!a.LinkedAt.IsZero() && time.Since(a.LinkedAt) <= justLinkedAgentGrace && t.PlanID != "") {
 				return true
 			}
 			continue
@@ -329,19 +329,27 @@ func sameOriginOrDirection(self string, task PlanTask, todo Todo) bool {
 //   - Same Machine + Cwd when both target non-scratch folders
 //   - Same Project + Direction/Origin (and Machine when set) when both use scratch workspaces or neither names a folder
 //
-// Cross-repo and cross-folder matches return false so they remain suspected rather than auto-dismissed.
+// Cross-repo and cross-folder matches return false so they remain suspected rather than auto-dismissed. So does a
+// host directory (hostDir: the home, "/", /tmp), where unrelated work starts: it is no folder scope, and a repository
+// rooted at one (a home kept in Git) is no repository scope.
 func (s *Service) effectiveScopeMatches(ctx context.Context, self string, task PlanTask, todo Todo) bool {
+	isHost := s.hostDirs(ctx)
 	taskMachine := strings.TrimSpace(task.Machine)
 	taskDir := cleanScopePath(taskRunDir(task))
 	taskScratch := task.scratchWorkspace() || isScratchDir(taskDir)
+	taskHost := !taskScratch && taskDir != "" && isHost(taskMachine, taskDir)
 	taskRepo := cleanScopePath(task.Repo)
 	if taskRepo == "" && !taskScratch && taskDir != "" {
 		taskRepo = cleanScopePath(s.cachedTaskRepo(taskMachine, taskDir))
+	}
+	if taskHost || taskRepo != "" && isHost(taskMachine, taskRepo) {
+		taskRepo = ""
 	}
 
 	type machineDir struct {
 		machine string
 		dir     string
+		host    bool
 	}
 	var todoRepos []string
 	var todoDirs []machineDir
@@ -363,8 +371,8 @@ func (s *Service) effectiveScopeMatches(ctx context.Context, self string, task P
 			todoHasScratch = true
 			continue
 		}
-		todoDirs = append(todoDirs, machineDir{machine: m, dir: d})
-		if r := cleanScopePath(s.cachedTaskRepo(m, d)); r != "" {
+		todoDirs = append(todoDirs, machineDir{machine: m, dir: d, host: isHost(m, d)})
+		if r := cleanScopePath(s.cachedTaskRepo(m, d)); r != "" && !isHost(m, r) {
 			todoRepos = append(todoRepos, r)
 		}
 	}
@@ -388,10 +396,11 @@ func (s *Service) effectiveScopeMatches(ctx context.Context, self string, task P
 		return true
 	}
 
-	// 3. Both tasks name concrete non-scratch folders: require matching directory (and machine when known).
+	// 3. Both tasks name concrete non-scratch folders: require matching directory (and machine when known). A host
+	//    directory on either side matches nothing; rule 4 still does not apply, since a folder was named.
 	if !taskScratch && taskDir != "" && len(todoDirs) > 0 {
 		for _, td := range todoDirs {
-			if td.dir != taskDir {
+			if taskHost || td.host || td.dir != taskDir {
 				continue
 			}
 			if taskMachine == "" || td.machine == "" || s.samePlanScopeMachine(ctx, taskMachine, td.machine) {
@@ -982,7 +991,7 @@ func (s *Service) resolvePlanStartOverlaps(ctx context.Context, p *TaskPlan, fro
 				})
 				continue
 			}
-			return false, nil, planInvalid{err}
+			return false, nil, err
 		}
 	}
 

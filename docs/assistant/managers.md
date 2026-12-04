@@ -153,6 +153,18 @@ The roster is the bus's identity table `bus_identities` (`docs/protocol/protocol
 - **The hub's own can be kept out of the switcher while it is not used (#9055)**: `PATCH /api/v1/managers/assistant {"hide": true}` stores the choice in the hub's settings (`managers.builtin_hide`). The roster then says `hide` and, while it is not the default, owns no machine and has nothing in its inbox that needs the user (`inbox_needs_you`), `hidden`. A machine that falls back to it (its manager revoked) or making it the default shows it again, the choice kept. It is refused (`409 builtin_in_use`) while it is in use; showing it again always works. It stays the carrier, and nothing else changes.
 - Names: 1–40 characters, no control characters (C0 or C1) and no bidirectional formatting characters.
 
+### Restart an online manager
+
+`POST /api/v1/managers/{id}/restart` requires the owner's full credential and takes no body. A `200` response
+`{"ok":true,"manager":"<id>","mode":"<deploy>"}` confirms that the restart was requested. The roster shows when
+the assistant reconnects. An unknown ID returns `404 no_manager`, and an offline manager returns `503 assistant_offline`.
+
+The Hub stops and starts its child and refuses with `409 manager_quiesced` during a backup or update pause. An
+independent manager advertises `manager_restart_v1` and takes `manager.restart` over the Manager Bus. It shuts down
+cleanly when running in an installed systemd, launchd or Docker service. A custom supervisor can set
+`PERSONA_SUPERVISED=1` when it restarts the process after a clean exit. `409 not_supervised` and
+`409 restart_unsupported` tell the owner to restart the assistant manually.
+
 ## Install codes
 
 **New manager** in the app (`POST /api/v1/managers {name}`) returns a one-time install code `mi_…`, **valid for 10 minutes and usable once**; the hub keeps only its sha256 (table `manager_install_codes`). Until the code is traded, the manager shows in the roster as installing (`installing` is when the code expires). It stays there when the code expires unused: `installing` is then a time in the past (the apps show 「码已过期」), the expired code no longer joins, `POST /api/v1/managers/{id}/code` gives it a new one, and `DELETE /api/v1/managers/{id}` calls it off. A manager never installed whose last code expired more than **7 days** ago leaves the roster, and its codes are deleted with the next code the hub makes (`db.ManagerInstallKept`). Codes used, and expired codes of an installed manager, are deleted a day later.
@@ -425,22 +437,28 @@ requires a pair of local quiesce and resume hooks. See [Web development updates]
 This section is for operators and release contributors. A standalone Manager checks its local install journal
 and its existing database generation before binding, configuring, or writing to the database. An incompatible
 generation leaves a local `controlled-upgrade/compatibility.json` diagnostic next to the installation's private
-configuration. An active recovery fence points to `controlled-upgrade/recovery.json`.
+configuration. An active recovery fence points to `controlled-upgrade/attempt.json` or the legacy recovery checklist
+when it is the only surviving record.
 
 The release's `manager_from_generation` declaration opts matching standalone databases into a stopped cutover.
 Use the Manager migration registry and write range described in [Hub updates](../operations/hub-update.md#stopped-database-backup-and-recovery).
 Package follow uses the verified private image even when the installed launcher belongs to the Hub. The Hub
-confirms its own update before independent Managers follow the package. The external Manager's supervisor waits
-for its previous worker to exit and records that its database writers stopped. The formal Darwin guardian
+confirms its own update before independent Managers follow the package. While the Manager is still serving,
+it checks the PostgreSQL tools, restore permissions, backup space, and logical subscriptions. A failed online
+check or a failure after stopping writers and before commit keeps the package eligible and defers another
+attempt for the same executable's SHA-256 for 20 seconds.
+The external Manager's supervisor waits for its previous worker to exit and records that its database writers
+stopped. The formal Darwin guardian also checks the prerequisites before it
 unloads the original launchd job and waits for that same durable acknowledgement before installing the candidate.
 An older launcher that cannot acknowledge a stop needs an ordinary update first.
 
 The candidate takes a stopped backup and runs the declared migration in one transaction with its generation
 receipt. Before `may_commit`, the local supervisor can claim rollback and restore the previous program. At or
 after `may_commit`, startup or readiness failure keeps the previous program fenced out and preserves the database
-archive, configuration, keys, and program locations in the local recovery material. Stop the Manager and its
+archive, configuration, keys, and matching predecessor executable in the local recovery material. Stop the Manager and its
 supervisors, then follow the private manifest's `park_command` and `restore_command` on the original PostgreSQL
-cluster. Restore the listed files and previous program before retiring the live journal and service markers.
+cluster. Restore the listed files and programs to their targets, including the package selection state, before
+retiring the live journal and service markers.
 The [standalone split-table drill](../../server/internal/managerupdate/controlled_reference_test.go) runs those
 commands and starts the previous reference Manager process on the restored database.
 

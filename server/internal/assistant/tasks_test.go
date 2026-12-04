@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -53,13 +54,16 @@ func newTaskService(t *testing.T) (*Service, *fakeHub) {
 // newTaskServiceOn is newTaskService with st as its database (nil: none).
 func newTaskServiceOn(t testing.TB, st Store) (*Service, *fakeHub) {
 	t.Helper()
+	return newTaskServiceWithOpts(t, st, Options{})
+}
+
+// newTaskServiceWithOpts is newTaskServiceOn with caller-supplied Options installed at construction.
+func newTaskServiceWithOpts(t testing.TB, st Store, opts Options) (*Service, *fakeHub) {
+	t.Helper()
 	f := newFakeHub()
 	f.sessions["box"] = nil
 	f.settings = &Settings{Timezone: "Asia/Shanghai"}
-	if st == nil {
-		return storelessService(t, f), f
-	}
-	return newServiceOn(t, f, st), f
+	return newServiceOnOpts(t, f, st, opts), f
 }
 
 func TestStoreLessFeedKeepsAnEarlierCardAtItsPosition(t *testing.T) {
@@ -94,9 +98,10 @@ func planArgs(readonly bool) json.RawMessage {
 	return raw
 }
 
+// waitFor returns as soon as ok holds; the long cap only matters on a machine loaded enough to starve the goroutine being waited on.
 func waitFor(t testing.TB, what string, ok func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		if ok() {
 			return
 		}
@@ -1122,6 +1127,11 @@ type gatedPlanStore struct {
 	reading  int // held now
 	released int // let through
 	timedOut bool
+	// writeBackOnly makes the barrier count only the read-modify-write reads inside
+	// (*Service).patchPlanTask. Since #22095 the start path also reads the plan once
+	// through taskOriginAndGuestFor before launching; that unlocked facts lookup is not
+	// one of the overlapping writers the rendezvous exists to synchronize.
+	writeBackOnly bool
 	// then runs once, right after the next read of a started plan: another writer landing before the reader writes.
 	then func(id string)
 }
@@ -1149,6 +1159,14 @@ func (st *gatedPlanStore) TaskPlan(ctx context.Context, id string) (*db.TaskPlan
 	if err != nil || row.State != planStarted {
 		return row, err
 	}
+	// The barrier rendezvous is meant to overlap the four writers' read-modify-write
+	// reads inside patchPlanTask. Other reads of the same started plan are legitimate
+	// read-only lookups (since #22095 the start defaults load the plan through
+	// taskOriginAndGuestFor before launching); counting them consumes barrier slots
+	// and makes the rendezvous time out even though every writer arrives.
+	if st.writeBackOnly && !calledFromPatchPlanWrite() {
+		return row, nil
+	}
 	st.mu.Lock()
 	then, held := st.then, st.reading+st.released < st.n
 	st.then = nil
@@ -1173,6 +1191,24 @@ func (st *gatedPlanStore) TaskPlan(ctx context.Context, id string) (*db.TaskPlan
 			return row, nil
 		}
 		st.mu.Unlock()
+	}
+}
+
+// calledFromPatchPlanWrite reports whether the current TaskPlan read runs inside
+// (*Service).patchPlanTask's loadPlan read-modify-write path. The frame walk is
+// test-only synchronization bookkeeping; patchPlanTask is a large non-inlined method.
+func calledFromPatchPlanWrite() bool {
+	pc := make([]uintptr, 32)
+	n := runtime.Callers(0, pc)
+	frames := runtime.CallersFrames(pc[:n])
+	for {
+		frame, more := frames.Next()
+		if strings.Contains(frame.Function, "(*Service).patchPlanTask") {
+			return true
+		}
+		if !more {
+			return false
+		}
 	}
 }
 
@@ -1331,6 +1367,10 @@ func TestPlanTaskMovesAndFailuresAllStay(t *testing.T) {
 	const n = 4
 	ctx := context.Background()
 	st := newGatedPlanStore()
+	// The two start goroutines also read the plan once in taskOriginAndGuestFor
+	// (#22095) before launching; the barrier must rendezvous only the four
+	// patchPlanTask write-back reads that overlap the plan lock.
+	st.writeBackOnly = true
 	s, f := newTaskServiceOn(t, st)
 	st.s = s
 	f.failStart = errors.New("Failed to authenticate")
@@ -1684,9 +1724,15 @@ func TestTaskPlanDismissOfAPlanNoLongerOpen(t *testing.T) {
 	s, _ := newTaskService(t)
 	ctx := context.Background()
 	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main1", "box" })
+	planN := 0
 	plan := func() string {
 		t.Helper()
-		if _, err := s.toolTaskPlan(ctx, "main1", planArgs(false)); err != nil {
+		planN++
+		raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
+			"title": fmt.Sprintf("修登录崩溃 %d", planN), "prompt": "iPad 横屏时登录页崩溃，修好并补测试", "machine": "box", "cwd": "/code/app",
+			"role": "worker", "readonly": false, "why": "这个仓库最近在 box 上", "permission": "bypassPermissions",
+		}}})
+		if _, err := s.toolTaskPlan(ctx, "main1", raw); err != nil {
 			t.Fatal(err)
 		}
 		items, _, _ := s.feed(ctx, "main1", time.Time{})

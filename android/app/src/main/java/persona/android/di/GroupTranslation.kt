@@ -523,6 +523,8 @@ internal fun AgentCreationService.inGroup(names: GroupNames): AgentCreationServi
         override suspend fun start(request: AgentStartRequest, operationId: String) =
             result(source.start(request.copy(machineId = names.rawMachine(request.machineId)), operationId))
         override suspend fun operation(operationId: String) = result(source.operation(operationId))
+        override suspend fun operation(operationId: String, machineId: String) =
+            result(source.operation(operationId, names.rawMachine(machineId)))
         override suspend fun newAgentModel() = source.newAgentModel()
         override suspend fun newAgentModel(machineId: String) = source.newAgentModel(names.rawMachine(machineId))
         override suspend fun launcherModels(machineId: String, launcher: String, refresh: Boolean) =
@@ -589,6 +591,14 @@ internal fun SessionFiles.inGroup(names: GroupNames): SessionFiles {
         override suspend fun stat(machineId: String, cwd: String, paths: List<String>) = source.stat(names.rawMachine(machineId), cwd, paths)
         override suspend fun download(machineId: String, cwd: String, path: String, into: java.io.File) =
             source.download(names.rawMachine(machineId), cwd, path, into)
+        override suspend fun download(
+            machineId: String, cwd: String, path: String, into: java.io.File,
+            onProgress: (downloaded: Long, total: Long) -> Unit,
+        ) = source.download(names.rawMachine(machineId), cwd, path, into, onProgress)
+        override suspend fun download(
+            machineId: String, cwd: String, path: String, into: java.io.OutputStream,
+            onProgress: (downloaded: Long, total: Long) -> Unit,
+        ) = source.download(names.rawMachine(machineId), cwd, path, into, onProgress)
         override suspend fun readLogTail(machineId: String, cwd: String, path: String, manager: String?) =
             source.readLogTail(names.rawMachine(machineId), cwd, path, manager)
         override fun comparesVersions(machineId: String) = source.comparesVersions(names.rawMachine(machineId))
@@ -604,6 +614,9 @@ internal fun SessionFiles.inGroup(names: GroupNames): SessionFiles {
             source.move(names.rawMachine(machineId), cwd, path, directory, conflict)
         override suspend fun trash(machineId: String, cwd: String, paths: List<String>) = source.trash(names.rawMachine(machineId), cwd, paths)
         override suspend fun restore(machineId: String, trashIds: List<String>) = source.restore(names.rawMachine(machineId), trashIds)
+        override fun reviewsChanges(machineId: String) = source.reviewsChanges(names.rawMachine(machineId))
+        override suspend fun review(machineId: String, cwd: String, target: GitReviewTargetSpec) =
+            source.review(names.rawMachine(machineId), cwd, target)
     }
 }
 

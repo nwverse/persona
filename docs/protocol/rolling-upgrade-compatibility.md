@@ -46,6 +46,7 @@
 | pi 同进程接管 slot | `__jarvisPi`, `__jarvisPiHost`, `__jarvisPiAskUser` | `__personaPi`, `__personaPiHost`, `__personaPiAskUser` | reload 接管同一旧 host 并 stop 原实例 | 新旧模块使用同一 slot，不启动第二个宿主 |
 | pi reload 命令／配置 | `/jarvis-reload`, `jarvis.json`, `JARVIS_PI_HOST` | `/persona-reload`, `persona.json`, `PERSONA_PI_HOST` | 命令 alias、明确配置优先级、显式空变量优先 | 旧配置继续有效，不扩大权限 |
 | mDNS service | `_jarvis-hub._tcp` | `_persona-hub._tcp` | 两套广播，同一 hub 身份 | 两套 browse，按 hub id 去重 |
+| 对话转发信封里的产品名 | `是 Jarvis 的另一段对话…` | `是 Persona 的另一段对话…` | 来源识别（`prompts.ParseRelaySource`）两种产品名都认；句子只留产品名和发送工具名两个槽位（工具名是一个 token，#22266），其余逐字匹配，标题、跳数和首尾对话 id 相同这三项校验不放宽 | 无需改动：旧信封已写进各对话的 transcript，只被读取，从不重写 |
 | 证书备用 DNS | `*.jarvis.invalid` | `*.persona.invalid` | 不替换已有证书和 pin | 接受旧证书身份 |
 | runtime 包名 | `jarvis-{dsh,pi,paseo}-runtime` | `persona-…` | 同一包内容接受旧 ID | 查询旧 node 时用旧 ID |
 
@@ -53,13 +54,17 @@
 
 ### Unified integrations and channel settings
 
+[#22476](https://github.com/nwverse/persona/issues/22476) graduates Server and Web and retires the four legacy Web
+settings pages. [#18024](https://github.com/nwverse/persona/issues/18024) tracks native assistant scoping, draft revision
+checks, and projection parity on its own schedule. Domain endpoints serve both milestones.
+
 | Field | Mixed-version behavior |
 | --- | --- |
-| `integrations_v2`, `expected_integrations_v2` | A missing boolean in the selected assistant’s profile keeps legacy Settings and a read-only Labs row. A supporting manager returns `true` after reading an unset preference and preserves an explicit `false` across sparse updates. It rejects a different expectation with 409. An unreadable cold profile returns 503, and channel receipts are retried by the hub. |
-| `thread_mode`, `thread_idle_hours` | The web offers editing on installed extension channels reporting a supported mode. Older clients preserve both values on partial writes. With a mode unset, thread-capable channels keep their opaque group and thread routes. Complete topic coordinates can identify a topic while the feature is enabled. Switching off uses legacy message threads and 30 days of inactivity. Switching back on reuses saved preferences. In split modes older plugins can still supply the opaque `thread` key. |
-| Channel `revision`, `expected_revision` | Send `expected_revision` when the selected assistant returns a channel `revision`. Older assistants omit the field. Older clients can omit the expectation and the supporting assistant checks the revision from its request snapshot at commit time. HTTP 409 `settings_moved` asks the client to fetch the detail again. The version counter is stored with the existing channel preferences and defaults to zero for older data. |
-| Topic bindings in `channels` | The new manager stores one topic identity, alias index and generation in `thread_topics` and writes the legacy `threads` projection for an older manager. With legacy-only storage it imports live bindings. An older manager can read and update the projection. On roll-forward, a legacy write can omit the new identity, generation and unbound aliases. Newer-only writes preserve them across restart and across Labs changes. |
-| `target_override` | Optional detail metadata. Clients can display the reported `topics`, `groups_and_topics`, or `threads` precedence hint. An absent hint needs no placeholder. Older clients ignore it and can still edit the default target. |
+| `integrations_v2`, `expected_integrations_v2` | A GA manager returns `true` in the assistant profile and successful settings receipts, including `labs_seen`. It preserves the stored Labs preference for downgrade. The released Android switch can still send `false`. The manager rejects the entire request with `409 integrations_v2_graduated`, which the app handles as a save failure. A write of `true` expecting `false` returns `409 configuration_conflict`. A pre-GA manager still applies its saved Labs choice. A cold unreadable profile returns 503 and new plugin messages get `try_again` before a receipt is stored. |
+| `thread_mode`, `thread_idle_hours` | A GA manager applies the saved values. Partial writes from older clients preserve omitted fields. With no mode saved, thread-capable channels accept their opaque `thread` or complete topic coordinates. Split modes also accept opaque keys from older plugins when only those keys are available. During mixed-version rollout, the channel's actual owner must confirm that the two routing fields take effect before Web offers editing. |
+| Channel `revision`, configuration `expected_revision` | Send the revision from the original draft when the selected assistant returns one. With the field omitted, channel writes use a snapshot captured before body decoding and extension writes use the revision of the selected record. Each save rechecks under its write lock. Changes made before the snapshot can be overwritten by a stale draft. A change after the snapshot returns `409 settings_moved`. Extension conflicts include `current` for editable records, and legacy writes preserve entry lists. |
+| Topic bindings in `channels` | The manager stores topic identity, aliases and generation in `thread_topics`. The same write projects aliases with a `SessionID` into `threads` for older managers. A pre-topic manager's write can drop identities, generations and unbound aliases. On roll-forward, settled bindings can be imported from `threads` with fresh identities. Queued receipts tied to missing identities fail without rerouting on recovery. Drain pending deliveries before rolling back to a manager that writes legacy-only bindings. |
+| `target_override` | Optional detail metadata. Clients can display `topics`, `groups_and_topics`, or `threads` as the precedence hint. Older clients can still edit the default target and follow `settings_url` to `settings/plugins/<id>` or `settings/connectors/feishu-bot`. |
 | `configuration.*.section` | A manifest property can group a field under `connection`, `channel`, `inbox`, or `advanced`. Omitted or empty keeps the existing form valid. Older clients ignore the returned form hint. Extensions declaring the hint need a matching minimum hub version in `engines.persona` for install-time validation. |
 | `integrations_projection_v1` | A connected assistant names it in `manager.hello`. A hub that serves the projection publishes `integrations_projection_v1: true` on that assistant's entry in `GET /api/v1/managers`. With the field absent, use the existing settings reads for the same assistant. Older clients keep their existing read and write routes. |
 | Projection `credentials_read_only` and `subscription_alert` | Older clients can ignore both optional fields. The existing `edit: settings` value keeps bot controls available for file-managed credentials. With an older assistant, use its reported `edit` and use the returned availability for the catalog status. |
@@ -223,6 +228,9 @@ are in [protocol.md](protocol.md) ("MCP tools (`personad mcp`)").
 
 The read-only `task.workspace.capabilities` probe adds optional `empty_repositories` and `local_git` fields.
 The base `task_workspace_v1` capability and the node protocol floor stay the same.
+For cross-computer replacement the Manager requests `check_idle: true` on `task.workspace.inspect`
+and requires `idle_checked: true` in the reply. An older source Node ignores the optional request
+field, so it cannot authorize replacement until it is updated. Ordinary inspection is compatible.
 
 | Pair or state | Behavior |
 | --- | --- |
@@ -471,6 +479,19 @@ changes in it, and polling needs no new route, capability or event.
 | Older client, new manager | Without `stream` the route answers `{text}` exactly as before. |
 | Any hub | Unchanged: the route was already forwarded to the manager, and each poll is an ordinary request. |
 
+### A reply's language (#21695)
+
+`text_lang` is a new optional field of assistant text items. The node reads it off the reply on every path that hands
+items to the hub (pages, full items, windows, live pushes, a runtime's batches), and the hub forwards it to the apps;
+the hub's program does not link the language reader (depguard). Nothing else changes.
+
+| Pair | What happens |
+| --- | --- |
+| New node, new client | A reply already in the client's interface language has no Translate button, only Translate in its menus. |
+| Older node, new client | No `text_lang`: the button shows under every finished reply, as before. Items cached from it are the same. |
+| Any node, older client | The field is ignored: the button shows as before. |
+| Any hub | Forwards the field as it comes; a hub from before it moved to the node set it itself. |
+
 ## Start-defaults field convergence (#11719)
 
 The rule fields of `GET`/`PUT /api/v1/assistant/start-defaults` and of the nested `start_defaults` in `PUT /api/v1/assistant` converge on new names in #11719. This is extension-facing JSON, and the same structure is persisted in the Postgres settings, so dual-read must cover both live requests and already-stored policies.
@@ -609,6 +630,17 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 | New hub and older `outbound_send` extension (without `canonical_target` / reply fields) | Older extensions ignore optional `reply_to`, `reply_in_thread`, and `source_account` fields and omit `canonical_target`; the hub skips phase-2 re-probing and preserves single-phase prepare behavior. Cross-channel `canonical_target` resolution and thread-reply enforcement take effect once the extension is upgraded. |
 | New extension declaring `outbound_send` (with `canonical_target`) and older hub | Hubs built since `#1680` drop an unknown extension capability once with a log while keeping other capabilities running; older hubs that already support `outbound_send` ignore the optional `canonical_target` field and keep single-phase prepare behavior. Extensions depending on `outbound_send` should pin `engines.persona` to a build that includes it. |
 | New hub and older manager | An older manager does not invoke `inbox.outbound_prepare` / `inbox.outbound_send` and continues using its existing single-connector outbound send path. |
+
+## Follow-ups that wait for a reply (`wake_on`)
+
+`schedule_followup`'s optional `wake_on`, the task's stored `wake_on` and the `inbox.thread_page` app call are additive
+([assistant.md](../assistant/assistant.md) "Waiting for a reply").
+
+| Pair | Behavior |
+| --- | --- |
+| New manager and an extension manager without `inbox.thread_page` | It answers an unknown method: `schedule_followup` refuses `wake_on` and says to schedule without it. A follow-up already waiting keeps its time and runs at it. |
+| Older manager reading a task list a newer one saved | The unknown `wake_on` is ignored and dropped when that manager saves the list: the follow-up runs at its time, without waiting for a reply. |
+| Older clients | They ignore `wake_on` on a task, and their edits keep it: no app route sets or clears it. |
 
 ## Apple 端交接
 

@@ -67,7 +67,7 @@ func privacyService(t *testing.T) (*Service, *fleetDevs, *privacyHub, *privacyEx
 		d.add(id, id)
 	}
 	d.machines["work"].trust = "work"
-	s := New(Options{Hub: f, Devices: d, Logf: t.Logf})
+	s := New(Options{Hub: f, Devices: d, Logf: testLogf(t)})
 	e := &privacyExt{}
 	s.SetExtensions(e)
 	return s, d, f, e
@@ -161,6 +161,61 @@ func TestAssistantMachineAuthorization(t *testing.T) {
 	wantWork := proto.AssistantLark{Rules: ext.lark.Rules, CLI: &proto.LarkCLI{}}
 	if got, err := s.assistantLark(ctx, "work"); err != nil || !reflect.DeepEqual(got, wantWork) {
 		t.Fatalf("legacy work machine: %+v %v", got, err)
+	}
+}
+
+func TestOtherMachineLarkRelaysWithoutCredentials(t *testing.T) {
+	s, _, _, ext := privacyService(t)
+	relay := proto.CommandGate{
+		Command:   "relay-cli",
+		Script:    "example/scripts/cli.sh",
+		Title:     "Example",
+		BaseEnv:   "EXAMPLE_BASE",
+		Secret:    []string{"EXAMPLE_TOKEN"},
+		Relay:     true,
+		SocketEnv: "EXAMPLE_SOCKET",
+		Rules:     []proto.LarkRule{{Method: "GET", Path: "/v1/items/*", Action: "allow"}},
+		Env: map[string]string{
+			"EXAMPLE_BASE":   "https://manager.invalid",
+			"EXAMPLE_SOCKET": "/run/example/manager.sock",
+			"EXAMPLE_TOKEN":  "manager-secret",
+		},
+	}
+	direct := proto.CommandGate{
+		Command: "direct-cli",
+		BaseEnv: "DIRECT_BASE",
+		Auth:    &proto.GateAuth{Header: "Authorization", Value: "${DIRECT_TOKEN}"},
+		Env:     map[string]string{"DIRECT_TOKEN": "direct-secret"},
+	}
+	incomplete := proto.CommandGate{
+		Command:   "incomplete-relay-cli",
+		Relay:     true,
+		SocketEnv: "EXAMPLE_SOCKET",
+		Env:       map[string]string{"EXAMPLE_TOKEN": "incomplete-secret"},
+	}
+	ext.lark = proto.AssistantLark{Gates: []proto.CommandGate{direct, relay, incomplete}}
+	before, _ := json.Marshal(ext.lark)
+
+	got, err := s.assistantLark(context.Background(), "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRelay := relay
+	wantRelay.Env = nil
+	wantRelay.Auth = nil
+	want := proto.AssistantLark{Gates: []proto.CommandGate{wantRelay}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("other machine:\n got: %+v\nwant: %+v", got, want)
+	}
+	wire, _ := json.Marshal(got)
+	for _, secret := range []string{"manager-secret", "/run/example/manager.sock", "https://manager.invalid", "direct-secret", "incomplete-secret"} {
+		if strings.Contains(string(wire), secret) {
+			t.Fatalf("other machine received %q: %s", secret, wire)
+		}
+	}
+	after, _ := json.Marshal(ext.lark)
+	if string(after) != string(before) {
+		t.Fatalf("other-machine projection mutated the full config:\nbefore: %s\n after: %s", before, after)
 	}
 }
 

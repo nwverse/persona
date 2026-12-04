@@ -69,13 +69,13 @@ func TestSealedCompactionCancelsQueuedContinue(t *testing.T) {
 	f.sessions["box"] = []proto.Session{c}
 	now := time.Now().UTC()
 	e := db.SessionWork{MachineID: "box", SessionID: c.SessionID, TurnAt: c.UpdatedAt, WakeAt: &now,
-		Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, WakeAt: &now}}
+		Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, WakeAt: now}}
 	s.putWork(context.Background(), e)
 	s.workWake(context.Background(), s.newWorkView(context.Background()), [2]string{"box", c.SessionID}, now)
 	if got := f.sentToAgents(); len(got) != 0 {
 		t.Fatalf("sent a queued Continue to an invalid conversation: %v", got)
 	}
-	if got := entryOf(t, s, c.SessionID); got.WakeAt != nil || got.Work.WakeAt != nil {
+	if got := entryOf(t, s, c.SessionID); got.WakeAt != nil || !got.Work.WakeAt.IsZero() {
 		t.Fatalf("invalid conversation still has a queued wake: %+v", got)
 	}
 }

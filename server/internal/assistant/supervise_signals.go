@@ -27,6 +27,7 @@ const (
 	sigNoProgress    = "no_progress"    // working, its session moves, but only waits and repeats: no real progress (supervise_progress.go)
 	sigAllStopped    = "all_stopped"    // every current participant stopped with nothing scheduled to resume it
 	sigInterrupted   = "interrupted"    // the model service cut its turn off
+	sigAdmissionWait = "admission_wait" // a pinned task is still queued after consecutive resource refusals
 	sigFailed        = "failed"         // its agent did not start
 	sigStarted       = "started"        // its agent started after the supervisor's retry (start_remedy.go)
 	sigPRConflict    = "pr_conflict"    // a followed open delivery PR of the task has merge conflicts at this head
@@ -104,6 +105,18 @@ type mergeTrainTurnWake struct {
 	QueuedAt      time.Time `json:"queued_at,omitzero"`
 }
 
+// agentSendWakeTarget is the structured target snapshot persisted on a sigAgentSendReplies wake so
+// restarts, partial reads, in-flight retirement, and tried-queue rechecks can identify targets
+// without parsing rendered Detail text.
+type agentSendWakeTarget struct {
+	MachineID string    `json:"machine_id"`
+	SessionID string    `json:"session_id"`
+	Label     string    `json:"label,omitempty"`
+	Outcome   string    `json:"outcome,omitempty"`
+	SentAt    time.Time `json:"sent_at,omitzero"`
+	SettledAt time.Time `json:"settled_at,omitzero"`
+}
+
 // superviseSignal is one thing about one task the supervisor should know. Key names the stretch of state it is about:
 // the same signal with the same key is told once.
 type superviseSignal struct {
@@ -145,16 +158,18 @@ type superviseSignal struct {
 	failedClaim string
 	Detail, Ask string
 	// AgentSendIncomplete records whether any target settled without a reply.
-	AgentSendIncomplete bool `json:"agent_send_incomplete,omitempty"`
-	agentSendTracked    bool // created by this manager's live reply tracker
+	AgentSendIncomplete bool                  `json:"agent_send_incomplete,omitempty"`
+	AgentSendTargets    []agentSendWakeTarget `json:"agent_send_targets,omitempty"`
+	agentSendTracked    bool                  // created by this manager's live reply tracker
 	// Unlinked identifies the unreadable panes. Candidate conversations are resolved only for the final recipient.
 	Unlinked []unlinkedPane `json:"unlinked,omitempty"`
 	Minutes  int
 	// A report's (sigReport): its kind (progress, question, blocked, done), evidence and the step it is on.
-	SourcePermission proto.SourcePermission
-	Report           string
-	Evidence         []string
-	Step, Steps      int
+	DeliveryAssociationPR string // exact PR whose association failure is rechecked before delivery
+	SourcePermission      proto.SourcePermission
+	Report                string
+	Evidence              []string
+	Step, Steps           int
 	// no_progress: the tool calls the hub saw in the stretch, and how many were waits or repeats (supervise_progress.go).
 	Calls, Waits int
 	// Orphan: why nobody works on it (sigOrphaned): orphanError, orphanClosed or orphanOffline.
@@ -192,6 +207,12 @@ type superviseSignal struct {
 	// JudgeDown: an unjudged stop because the judge itself failed (no model set up, or the service kept failing), not
 	// because it read the turn and could not tell. It is not urgent (urgent): such stops are told together.
 	JudgeDown bool `json:"judge_down,omitempty"`
+	// DriftCheck carries a sanitized, read-only stage drift advisory attached during model_led supervision
+	// (supervise_drift.go), persisted on queued digests so rechecks render identically without extra model calls.
+	// DriftCheckRound and DriftCheckReopenedAt bind the advisory to the exact supervision round/reopen generation.
+	DriftCheck           string    `json:"drift_check,omitempty"`
+	DriftCheckRound      int       `json:"drift_check_round,omitempty"`
+	DriftCheckReopenedAt time.Time `json:"drift_check_reopened_at,omitzero"`
 }
 
 // breakerFallback is what a circuit-breaker fallback note says (prompts.BreakerNote): its kind and their facts.
@@ -297,7 +318,14 @@ func (g superviseSignal) id() string {
 		return id
 	}
 	if g.Kind == sigReport || g.Kind == sigCheck {
-		return g.Todo + "|" + g.Kind + ":" + g.Report
+		id := g.Todo + "|" + g.Kind + ":" + g.Report
+		if g.Kind == sigReport && g.DeliveryAssociationPR != "" {
+			return id + "@delivery-association:" + normalizePRKey(g.DeliveryAssociationPR)
+		}
+		if g.Kind == sigReport && strings.HasPrefix(g.Key, "missing-delivery-pr:") {
+			return id + "@missing-delivery-pr"
+		}
+		return id
 	}
 	if g.Kind == sigAsk || g.Kind == sigAgentSendReplies { // each recipient is an entry of its own
 		return g.Todo + "|" + g.Kind + "@" + g.To
@@ -341,7 +369,7 @@ func (g superviseSignal) urgent() bool {
 		// that needs the supervisor soon: every stopped task says the same until the model is back, and each used to
 		// wake the main conversation on its own. They go out together, on the ordinary schedule.
 		return !g.JudgeDown
-	case sigNeedsYou, sigIdle, sigAllStopped, sigFailed, sigInterrupted, sigStarted, sigPRConflict, sigDraftPR, sigPREvent, sigEscalated, sigAsk, sigOrphaned, sigRecovered, sigDecide, // started: the user waits to hear it
+	case sigNeedsYou, sigIdle, sigAllStopped, sigAdmissionWait, sigFailed, sigInterrupted, sigStarted, sigPRConflict, sigDraftPR, sigPREvent, sigEscalated, sigAsk, sigOrphaned, sigRecovered, sigDecide, // started: the user waits to hear it
 		sigRecheck, sigUndecidable, sigDeliveryHold, sigOwnerCannot, sigEstimateDue, sigTimedOut, sigStuck, sigStuckEscalated, // the owner, an automatic deadline or a stopped task waits
 		sigParkedDue, sigParkDecided, sigDecisionReply, sigHandoffResult, sigAgentSendReplies, sigCardlessWait, sigTodoReady, sigPRMerged, sigParentCloseout, sigNeedsUserExternalInfo, sigOutageRecovery, sigOwnerPresent, sigTopicFollowup:
 		return true
@@ -411,6 +439,15 @@ type superviseBook struct {
 	// inboxReminders answers the Inbox's side of a queued reminder's recheck (supervise_digest.go); the Inbox module
 	// sets it when it registers (inbox_module.go), before any digest runs.
 	inboxReminders inboxReminderReader
+	// investigationWakes bounds repeated supervisor wakes when owner Pass/Close/Delete
+	// hits the same unconfirmed or stale investigation findings version. Protected by mu.
+	investigationWakes map[string]investigationWakeRecord
+}
+
+type investigationWakeRecord struct {
+	key string
+	at  time.Time
+	seq uint64
 }
 
 func (b *superviseBook) init() {
@@ -1442,7 +1479,7 @@ func cleanlyStoppedAgent(c proto.Session) bool {
 		!c.Starting && c.PendingInteractions == 0 && !c.AwaitsReply &&
 		len(c.Queued) == 0 && c.Loop == nil && !c.TurnErrorResumes &&
 		!c.BackgroundWorking && !c.BackgroundWaiting && !backgroundRunning(c) &&
-		(w == nil || w.Phase != proto.WorkBlocked && w.InteractionID == "" && w.WakeAt == nil)
+		(w == nil || w.Phase != proto.WorkBlocked && w.InteractionID == "" && w.WakeAt.IsZero())
 }
 
 func stalledSignalKey(session string, moved time.Time) string {
@@ -1522,6 +1559,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	s.recoverOutsideDirectionDigests(ctx)
 	s.pruneAllStoppedDedup(ctx)
 	s.prunePRMergeWakes(ctx)
+	s.startParkWatchSweep(ctx, now)
 	s.sweepTodoAfterReady(ctx)
 	s.sweepParentCloseout(ctx)
 	if err := s.replayPRStatusClaims(ctx); err != nil {
@@ -1530,9 +1568,10 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	if err := s.replayTodoOutbox(ctx); err != nil {
 		s.logf("to-do Outbox: replay: %v", err)
 	}
-	lists := machineSessions{}     // each machine listed once for all the supervised tasks (#3029)
-	history := s.planHistoryOnce() // and the plans read once, when a task's start needs them (start_remedy.go)
-	s.backfillBriefs(ctx, tasks)   // tasks from before briefs get one from what they still have (task_brief.go)
+	lists := machineSessions{} // each machine listed once for all the supervised tasks (#3029)
+	history := s.planHistoryOnce()
+	var remediedPlans []string
+	s.backfillBriefs(ctx, tasks) // tasks from before briefs get one from what they still have (task_brief.go)
 	groups := allStoppedTaskGroups(tasks)
 	cfg := s.settings(ctx)
 	todosV2 := cfg.todosV2On()
@@ -1574,7 +1613,9 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 			continue
 		}
 		s.watchMissingDeliveryPR(ctx, t, now)
-		s.remedyWatch(ctx, t, now, history) // a failed start's kept tab expired (start_remedy.go)
+		if planID := s.remedyWatch(ctx, t, now, history); planID != "" && !slices.Contains(remediedPlans, planID) {
+			remediedPlans = append(remediedPlans, planID)
+		}
 		t = s.checkTaskHandoff(ctx, t, now)
 		agents := s.taskAgentsIn(ctx, t, lists)
 		for _, c := range agents {
@@ -1662,7 +1703,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 		s.signalNativeLoopNoop(ctx, t)
 		s.watchTurn(ctx, t, agents) // a turn that ended with no working heard, or was left half handled (task_turns.go)
 	}
-	s.stuckWatch(ctx, now, lists) // failed, stopped or silent tasks wake their supervisor, then main (stuck_watch.go)
+	s.stuckWatch(ctx, now, &stuckWatchReads{lists: lists, history: s.planHistoryAfterRemedies(ctx, history, remediedPlans)})
 	if s.expireSupervisionHolds(ctx, now) {
 		s.publish(ctx)
 	}
@@ -1670,6 +1711,33 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 		s.pruneHandledStalls(ctx, openIDs)
 	}
 	s.queueTodoBlockerSweep(ctx, now)
+}
+
+// planHistoryAfterRemedies refreshes only the plans the tick edited. An edit moves the plan timestamp used by all
+// its tasks without their own dispatch receipt, not just the task whose remedy expired.
+func (s *Service) planHistoryAfterRemedies(ctx context.Context, history func(context.Context) ([]*TaskPlan, error), planIDs []string) func(context.Context) ([]*TaskPlan, error) {
+	if len(planIDs) == 0 {
+		return history
+	}
+	read := sync.OnceValues(func() ([]*TaskPlan, error) {
+		plans, err := history(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range planIDs {
+			fresh, err := s.loadPlan(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			if index := slices.IndexFunc(plans, func(plan *TaskPlan) bool { return plan.ID == id }); index >= 0 {
+				plans[index] = fresh
+			} else {
+				plans = append(plans, fresh)
+			}
+		}
+		return plans, nil
+	})
+	return func(context.Context) ([]*TaskPlan, error) { return read() }
 }
 
 // SetSuperviseTimings makes supervision messages gather for gather and come at most every every (urgent: urgent), and

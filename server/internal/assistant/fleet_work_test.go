@@ -38,7 +38,7 @@ func TestInteractionLineLanguages(t *testing.T) {
 func TestWorkState(t *testing.T) {
 	done := &proto.WorkState{Phase: proto.WorkDone}
 	wake := time.Now()
-	ext := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "部署", WakeAt: &wake}
+	ext := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "部署", WakeAt: wake}
 	unwoken := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "部署"}
 	background := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Line: "后台 1 个任务在跑"}
 	user := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser}
@@ -136,13 +136,13 @@ func TestWorkOnTheListsIsTheReport(t *testing.T) {
 	soon, late := time.Now().Add(time.Minute).UTC(), time.Now().Add(-10*time.Minute).UTC()
 	wait := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, Line: "模型服务暂时出错，自动重试", Wait: "503", TurnAt: turnEnd}
 	soonW, lateW := wait, wait
-	soonW.WakeAt, lateW.WakeAt = &soon, &late
+	soonW.WakeAt, lateW.WakeAt = soon, late
 	ft.d.setSessions("mac", []proto.Session{stopped("s4", "API Error: 503"), stopped("s5", "API Error: 503")})
 	s.fleetTakeSnapshot(Snapshot{Work: workReport(true, map[string]proto.WorkState{"s4": soonW, "s5": lateW})})
-	if sess := listed(t, s, "mac", "s4"); sess.State != proto.StateIdle || sess.Work.WakeAt == nil {
+	if sess := listed(t, s, "mac", "s4"); sess.State != proto.StateIdle || sess.Work.WakeAt.IsZero() {
 		t.Fatalf("a wake due soon: %s %+v", sess.State, sess.Work)
 	}
-	if sess := listed(t, s, "mac", "s5"); sess.State != proto.StateUnread || sess.Work == nil || sess.Work.WakeAt != nil {
+	if sess := listed(t, s, "mac", "s5"); sess.State != proto.StateUnread || sess.Work == nil || !sess.Work.WakeAt.IsZero() {
 		t.Fatalf("a wake long overdue: %s %+v", sess.State, sess.Work)
 	}
 	s.fleetTakeSnapshot(Snapshot{Work: &WorkReport{On: false}})
@@ -338,7 +338,7 @@ func TestGoldenAssistantSnapshotWork(t *testing.T) {
 	var report []assistantwire.SessionWork
 	for sid, w := range map[string]proto.WorkState{
 		"aaaaaaaa-1": {Phase: proto.WorkDone, Line: "已合并 PR #12"},
-		"bbbbbbbb-2": {Phase: proto.WorkBlocked, On: proto.WaitExternal, Line: "等部署跑完再跑线上测试", Wait: "部署跑完", WakeAt: &wake},
+		"bbbbbbbb-2": {Phase: proto.WorkBlocked, On: proto.WaitExternal, Line: "等部署跑完再跑线上测试", Wait: "部署跑完", WakeAt: wake},
 		"cccccccc-3": {Phase: proto.WorkBlocked, On: proto.WaitUser, Line: "等你选 D2 / D4"},
 	} {
 		w.TurnAt = at
@@ -487,9 +487,9 @@ func TestWorkProjectionRejectsStoredUnsupportedModelWait(t *testing.T) {
 		wantReply bool
 	}{
 		{name: "only a model summary"},
-		{name: "verified question", edit: func(w *proto.WorkState) {
-			w.Questions = []proto.Question{{Question: "Which file should I use?"}}
-		}, wantReply: true},
+		{name: "the model's copied question", edit: func(w *proto.WorkState) {
+			w.Questions = []proto.Question{{Question: "Which file should I use?"}} // a reply's prose is no wait (#22121)
+		}},
 		{name: "authorization link", edit: func(w *proto.WorkState) {
 			w.Link = &proto.WorkLink{URL: "https://example.com/authorize"}
 		}, wantReply: true},

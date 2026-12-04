@@ -75,6 +75,27 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 	b.batch = newInboxBatch()
 	if r.Replay {
 		b.batch.only = map[string]bool{}
+	} else {
+		for _, src := range r.Sources {
+			if src.Off || src.ReadError != "" {
+				continue
+			}
+			if src.Group {
+				if !b.settleGrouped[src.ID] {
+					if b.settleGrouped == nil {
+						b.settleGrouped = map[string]bool{}
+					}
+					b.settleGrouped[src.ID] = true
+					delete(b.settleNoGroup, src.ID)
+				}
+			} else {
+				delete(b.settleGrouped, src.ID)
+				if b.settleNoGroup == nil {
+					b.settleNoGroup = map[string]bool{}
+				}
+				b.settleNoGroup[src.ID] = true
+			}
+		}
 	}
 	b.mu.Unlock()
 	var changed []*InboxItem
@@ -250,6 +271,11 @@ func (b *inboxBook) recordReads(r assistantwire.InboxRound) bool {
 			delete(next, src.ID)
 		}
 	}
+	if r.MailReadError != "" {
+		next["mail"] = string(r.MailReadError)
+	} else if r.Round == assistantwire.RoundFull {
+		delete(next, "mail")
+	}
 	changed := len(next) != len(b.readErrs)
 	for id, code := range next {
 		changed = changed || b.readErrs[id] != code
@@ -293,6 +319,8 @@ func (s *Service) collectSource(ctx context.Context, src assistantwire.InboxSour
 	}
 	// The conversations that wrote into a batch's chat as the user hear of it (chat_reply.go); the batch goes on as it is.
 	s.tellChatWriters(ctx, src)
+	// Follow-ups waiting for a reply in one of these chats look at it now (schedule_wake_on.go); the things go on as they are.
+	s.noteWakeOnThings(src)
 	// State reports update their existing events; batches of new messages go to the model, not the list.
 	things, changed := s.applyGroupStates(ctx, src, s.prepareOwnerPromises(ctx, src))
 	things = s.relateBatches(ctx, src, things)

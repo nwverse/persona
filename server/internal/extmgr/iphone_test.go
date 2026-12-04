@@ -283,6 +283,7 @@ func TestIPhoneApprovals(t *testing.T) {
 	h.refreshIPhoneMacs(ctx)
 	steps := json.RawMessage(`{"steps": [{"action": "tap", "target": {"n": 4}}, {"action": "type", "text": "secret words"}], "numbering": 7}`)
 
+	deskOf(h)
 	done := make(chan proto.ToolResult, 1)
 	go func() { done <- h.callIPhoneTool(ctx, "c", "iphone_do", steps) }()
 	card := answerCard(t, h, true, false)
@@ -596,11 +597,11 @@ func TestIPhoneInstall(t *testing.T) {
 	mux := h.routes()
 	m, seen := iphoneMac(t, h, "mac", []proto.IPhoneDevice{testIPhone}, nil)
 	m.info.Arch = "arm64"
+	src := &helperDevices{urls: []string{"https://example.com/dl/v1/persona-iphone-bridge-darwin-arm64.gz"}}
+	h.opts.Devices = src
 	if err := h.extensions.reg.SetEnabled(ctx, iphoneExtensionID, true, "test"); err != nil {
 		t.Fatal(err)
 	}
-	src := &helperDevices{urls: []string{"https://example.com/dl/v1/persona-iphone-bridge-darwin-arm64.gz"}}
-	h.opts.Devices = src
 	if code, _ := call(t, mux, "POST", "/api/v1/machines/mac/iphone/install", h.cfg.Token, ""); code != 404 {
 		t.Fatalf("installing needs the computer on: %d", code)
 	}
@@ -909,6 +910,7 @@ func TestIPhoneTypedTextStaysOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.refreshIPhoneMacs(ctx)
+	deskOf(h)
 	done := make(chan proto.ToolResult, 1)
 	go func() {
 		done <- h.callIPhoneTool(ctx, "c", "iphone_do", json.RawMessage(`{"steps": [{"action": "type", "text": "`+message+`", "target": {"n": 4}},
@@ -995,4 +997,205 @@ func TestIPhoneRefusals(t *testing.T) {
 	if res := h.callIPhoneTool(ctx, "c", "iphone_do", do); !res.IsError || !strings.Contains(res.Content[0].Text, "fix them") {
 		t.Fatalf("%+v", res)
 	}
+}
+
+type fakeIPhoneTimer struct {
+	mu      sync.Mutex
+	delay   time.Duration
+	fn      func()
+	stopped bool
+}
+
+func (ft *fakeIPhoneTimer) Stop() bool {
+	ft.mu.Lock()
+	defer ft.mu.Unlock()
+	was := !ft.stopped
+	ft.stopped = true
+	return was
+}
+
+func (ft *fakeIPhoneTimer) fire() {
+	ft.mu.Lock()
+	stopped, fn := ft.stopped, ft.fn
+	ft.mu.Unlock()
+	if !stopped && fn != nil {
+		fn()
+	}
+}
+
+// iphoneStatusMac is a Mac whose iphone.status answers come from statusFn (one per call).
+func iphoneStatusMac(t *testing.T, h *Manager, id string, statusFn func() proto.IPhone) *Machine {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	h2nR, h2nW := io.Pipe()
+	n2hR, n2hW := io.Pipe()
+	hubSide, nodeSide := rpc.New("h", h2nW), rpc.New("n", n2hW)
+	nodeSide.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
+		var c proto.PluginNodeCall
+		_ = json.Unmarshal(params, &c)
+		if method == "plugin.node.call" && c.ID == iphoneExtensionID && c.Method == "status" {
+			return statusFn(), nil
+		}
+		return nil, &rpc.Error{Message: "unexpected " + method}
+	}
+	go func() { _ = hubSide.Serve(ctx, n2hR) }()
+	go func() { _ = nodeSide.Serve(ctx, h2nR) }()
+	t.Cleanup(func() { cancel(); _ = h2nW.Close(); _ = n2hW.Close() })
+	m := newMachine(h, MachineConfig{ID: id, Name: id})
+	m.peer, m.online, m.info = hubSide, true, proto.NodeInfo{OS: "darwin", BuiltinPrograms: []string{iphoneExtensionID}}
+	h.fleetMu.Lock()
+	h.machines, h.byID[id] = append(h.machines, m), m
+	h.fleetMu.Unlock()
+	return m
+}
+
+func TestIPhoneConnectingFollowupConvergenceAndBounds(t *testing.T) {
+	t.Run("converges from connecting to ready and stops polling", func(t *testing.T) {
+		h, _ := extensionTestHub(t)
+		ctx := context.Background()
+		if err := h.extensions.reg.SetEnabled(ctx, iphoneExtensionID, true, "test"); err != nil {
+			t.Fatal(err)
+		}
+
+		var scheduled []*fakeIPhoneTimer
+		h.iphoneFollowup.waits = []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second}
+		h.iphoneFollowup.afterFunc = func(d time.Duration, f func()) iphoneFollowupTimer {
+			ft := &fakeIPhoneTimer{delay: d, fn: f}
+			scheduled = append(scheduled, ft)
+			return ft
+		}
+
+		calls := 0
+		mac := iphoneStatusMac(t, h, "mac", func() proto.IPhone {
+			calls++
+			switch calls {
+			case 1, 2:
+				return proto.IPhone{
+					Checked: time.Now(),
+					Devices: []proto.IPhoneDevice{{ID: "dev-1", Name: "Phone", Paired: true, State: "connecting", Code: "connecting"}},
+				}
+			default:
+				return proto.IPhone{
+					Checked: time.Now(),
+					Devices: []proto.IPhoneDevice{{ID: "dev-1", Name: "Phone", Paired: true, State: "connected", Connected: true, Ready: true}},
+				}
+			}
+		})
+
+		p := h.refreshIPhone(ctx, mac)
+		if p == nil || len(p.Devices) != 1 || p.Devices[0].Code != "connecting" {
+			t.Fatalf("initial refresh: %+v", p)
+		}
+		if len(scheduled) != 1 || scheduled[0].delay != 2*time.Second {
+			t.Fatalf("expected 1st follow-up at 2s, got %d", len(scheduled))
+		}
+
+		// First follow-up still sees "connecting" -> schedules 2nd follow-up at 4s.
+		scheduled[0].fire()
+		if len(scheduled) != 2 || scheduled[1].delay != 4*time.Second {
+			t.Fatalf("expected 2nd follow-up at 4s, got %d", len(scheduled))
+		}
+
+		// Second follow-up converges to Ready -> broadcasts and schedules no more timers.
+		scheduled[1].fire()
+		if got := shownIPhone(t, h, mac); got == nil || len(got.Devices) != 1 || !got.Devices[0].Ready || got.Devices[0].Code != "" {
+			t.Fatalf("expected converged Ready status, got %+v", got)
+		}
+		if len(scheduled) != 2 || calls != 3 {
+			t.Fatalf("expected polling to stop after convergence: scheduled=%d calls=%d", len(scheduled), calls)
+		}
+	})
+
+	t.Run("bounded by max followups when stuck connecting", func(t *testing.T) {
+		h, _ := extensionTestHub(t)
+		ctx := context.Background()
+		if err := h.extensions.reg.SetEnabled(ctx, iphoneExtensionID, true, "test"); err != nil {
+			t.Fatal(err)
+		}
+
+		var scheduled []*fakeIPhoneTimer
+		h.iphoneFollowup.waits = []time.Duration{time.Second, 2 * time.Second}
+		h.iphoneFollowup.afterFunc = func(d time.Duration, f func()) iphoneFollowupTimer {
+			ft := &fakeIPhoneTimer{delay: d, fn: f}
+			scheduled = append(scheduled, ft)
+			return ft
+		}
+
+		calls := 0
+		mac := iphoneStatusMac(t, h, "mac", func() proto.IPhone {
+			calls++
+			return proto.IPhone{
+				Checked: time.Now(),
+				Devices: []proto.IPhoneDevice{{ID: "dev-1", Name: "Phone", Paired: true, State: "connecting", Code: "connecting"}},
+			}
+		})
+
+		h.refreshIPhone(ctx, mac)
+		for i := 0; i < len(scheduled); i++ {
+			scheduled[i].fire()
+		}
+		if len(scheduled) != 2 || calls != 3 {
+			t.Fatalf("expected 1 initial + 2 bounded follow-ups, got scheduled=%d calls=%d", len(scheduled), calls)
+		}
+	})
+
+	t.Run("cancels timer on shutdown and offline", func(t *testing.T) {
+		h, _ := extensionTestHub(t)
+		ctx := context.Background()
+		if err := h.extensions.reg.SetEnabled(ctx, iphoneExtensionID, true, "test"); err != nil {
+			t.Fatal(err)
+		}
+
+		var scheduled []*fakeIPhoneTimer
+		h.iphoneFollowup.waits = []time.Duration{time.Second, 2 * time.Second}
+		h.iphoneFollowup.afterFunc = func(d time.Duration, f func()) iphoneFollowupTimer {
+			ft := &fakeIPhoneTimer{delay: d, fn: f}
+			scheduled = append(scheduled, ft)
+			return ft
+		}
+
+		calls := 0
+		mac := iphoneStatusMac(t, h, "mac", func() proto.IPhone {
+			calls++
+			return proto.IPhone{
+				Checked: time.Now(),
+				Devices: []proto.IPhoneDevice{{ID: "dev-1", Name: "Phone", Paired: true, State: "connecting", Code: "connecting"}},
+			}
+		})
+
+		h.refreshIPhone(ctx, mac)
+		if len(scheduled) != 1 || calls != 1 {
+			t.Fatalf("expected 1 scheduled followup, got %d calls=%d", len(scheduled), calls)
+		}
+
+		// Marking offline cancels pending followup cleanly.
+		mac.mu.Lock()
+		mac.online = false
+		mac.mu.Unlock()
+		h.cancelIPhoneFollowup(mac.cfg.ID)
+		if !scheduled[0].stopped {
+			t.Fatal("expected pending timer stopped on cancel")
+		}
+		scheduled[0].fire()
+		if calls != 1 {
+			t.Fatalf("cancelled timer must not call node, calls=%d", calls)
+		}
+
+		// Re-online, schedule again, then shutdown stops and blocks further scheduling.
+		mac.mu.Lock()
+		mac.online = true
+		mac.mu.Unlock()
+		h.refreshIPhone(ctx, mac)
+		if len(scheduled) != 2 || calls != 2 {
+			t.Fatalf("expected 2nd scheduled followup, got %d calls=%d", len(scheduled), calls)
+		}
+		h.stopIPhoneFollowups()
+		if !scheduled[1].stopped {
+			t.Fatal("expected pending timer stopped on shutdown")
+		}
+		scheduled[1].fire()
+		if calls != 2 {
+			t.Fatalf("stopped timer must not call node, calls=%d", calls)
+		}
+	})
 }

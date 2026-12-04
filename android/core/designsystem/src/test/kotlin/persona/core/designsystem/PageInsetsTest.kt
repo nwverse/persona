@@ -854,7 +854,8 @@ class PageInsetsTest {
                 val gestureBitmap = rule.onNodeWithTag("dockless-jpage").captureToImage().asAndroidBitmap()
                 assertSolidBand(gestureBitmap, expectedBg, 4 until gestureBitmap.width - 4 step 8, (gestureBitmap.height - 20) until gestureBitmap.height, "$label gesture mid")
 
-                // Fallback navGuard: edges=false (e.g. PairingScreen) keeps contentBottom=48dp while still blocking pixel bleed.
+                // Host contract: edges=false (e.g. AssistantScreen hosting ChatScreen + ChatLinkHost) preserves
+                // contentBottom=48dp and draws NO PageSlot.Edges navGuard over body (matching Glass L224).
                 rule.runOnIdle {
                     edges = false
                     hostHandlesNav = false
@@ -865,7 +866,13 @@ class PageInsetsTest {
                 rule.waitForIdle()
                 assertEquals("$label edges=false preserves contentBottom", 48f, observedBottomPadding.value, 0.5f)
                 val edgesFalseBitmap = rule.onNodeWithTag("dockless-jpage").captureToImage().asAndroidBitmap()
-                assertSolidBand(edgesFalseBitmap, expectedBg, 4 until edgesFalseBitmap.width - 4 step 8, (edgesFalseBitmap.height - 48) until edgesFalseBitmap.height, "$label edges=false mid")
+                assertHasNonBackgroundPixel(
+                    edgesFalseBitmap,
+                    expectedBg,
+                    4 until edgesFalseBitmap.width - 4 step 8,
+                    (edgesFalseBitmap.height - 44) until (edgesFalseBitmap.height - 4),
+                    "$label edges=false must not paint an opaque navGuard over hosted body content",
+                )
 
                 // Embedded dockless page (chrome.handlesNavigationBar=true, chrome.bottom=48dp): preserves contentBottom=48dp and blocks bleed.
                 rule.runOnIdle {
@@ -879,6 +886,59 @@ class PageInsetsTest {
                 assertEquals("$label embedded dockless preserves contentBottom", 48f, observedBottomPadding.value, 0.5f)
                 val embeddedBitmap = rule.onNodeWithTag("dockless-jpage").captureToImage().asAndroidBitmap()
                 assertSolidBand(embeddedBitmap, expectedBg, 4 until embeddedBitmap.width - 4 step 8, (embeddedBitmap.height - 48) until embeddedBitmap.height, "$label embedded dockless mid")
+            }
+        }
+    }
+
+    @Test
+    fun hostPageWithEdgesFalseDoesNotOccludeBottomOverlayCardInBriefAndBoard() {
+        var style by mutableStateOf(AppStyle.Brief)
+        var dark by mutableStateOf(true)
+        var observedBottomPadding = 0.dp
+        rule.setContent {
+            composeView = LocalView.current
+            PersonaTheme(darkTheme = dark, reduceMotion = true, style = style) {
+                // Mirrors AssistantScreen(edges = false, bottomBar = null) hosting ChatScreen + ChatLinkHost's
+                // chat_link_card (palette.surfaceOpaque extending to the window bottom).
+                JPage(
+                    title = "Persona",
+                    topBar = topBar,
+                    edges = false,
+                    modifier = Modifier.fillMaxSize().testTag("edges-false-host"),
+                ) { padding ->
+                    SideEffect { observedBottomPadding = padding.calculateBottomPadding() }
+                    Box(Modifier.fillMaxSize()) {
+                        Box(
+                            Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .height(320.dp)
+                                .background(PersonaTheme.palette.surfaceOpaque)
+                                .testTag("hosted-link-card"),
+                        )
+                    }
+                }
+            }
+        }
+
+        for (currentStyle in listOf(AppStyle.Brief, AppStyle.Board)) {
+            for (currentDark in listOf(false, true)) {
+                rule.runOnIdle {
+                    style = currentStyle
+                    dark = currentDark
+                }
+                applyInsets(navigation = Insets.of(0, 0, 0, 48), imeBottom = 0)
+                val label = "edges=false host overlay style=$currentStyle dark=$currentDark"
+                assertEquals("$label forwards 48dp bottom inset", 48f, observedBottomPadding.value, 0.5f)
+                val expectedOverlay = Palettes.of(currentStyle, currentDark).surfaceOpaque.toArgb()
+                val bitmap = rule.onNodeWithTag("edges-false-host").captureToImage().asAndroidBitmap()
+                assertSolidBand(
+                    bitmap,
+                    expectedOverlay,
+                    4 until bitmap.width - 4 step 8,
+                    (bitmap.height - 48) until bitmap.height,
+                    "$label bottom 48dp must show hosted surfaceOpaque card without navGuard occlusion",
+                )
             }
         }
     }

@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -300,6 +301,35 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		}
 		view, err := s.writeDirectionProgress(ctx, strings.TrimSpace(in.ID), in.directionProgressInput)
 		return directionNodeReply(view, err), true, nil
+	case "direction.file":
+		if !s.fleetOn() {
+			return nil, false, nil
+		}
+		var in struct {
+			MachineID string          `json:"machine_id"`
+			SessionID string          `json:"session_id"`
+			Direction json.RawMessage `json:"direction"`
+		}
+		if err := json.Unmarshal(params, &in); err != nil {
+			return directionFileNodeReply(directionFilingResult{}, nil, directionInvalidf("arguments: %v", err)), true, nil
+		}
+		if len(bytes.TrimSpace(in.Direction)) == 0 {
+			return directionFileNodeReply(directionFilingResult{}, nil, directionInvalidf("direction is required (string or null)")), true, nil
+		}
+		target, err := directionTarget(in.Direction)
+		if err != nil {
+			return directionFileNodeReply(directionFilingResult{}, nil, directionInvalidf("direction: %v", err)), true, nil
+		}
+		mid := strings.TrimSpace(in.MachineID)
+		if mid == "" {
+			mid = machine
+		}
+		out, refusal, err := s.fileDirectionSessionInput(ctx, fileDirectionSessionInput{
+			Machine: mid,
+			Session: in.SessionID,
+			Target:  target,
+		})
+		return directionFileNodeReply(out, refusal, err), true, nil
 	}
 	if err := s.conversationParamsAvailable(ctx, machine, params); err != nil {
 		return nil, true, err
@@ -444,6 +474,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			// A pane-derived caller can scope policy while preserving the connector's existing dispatch context.
 			VisibilitySessionID    wireids.SessionID `json:"visibility_session_id"`
 			VisibilityUnattributed bool              `json:"visibility_unattributed"`
+			VerifiedEventCaller    bool              `json:"verified_event_caller"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, true, err
@@ -454,6 +485,12 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			ctx = devicewire.WithSourcePermission(ctx, p.SourcePermission)
 		}
 		p.Name = compat.MCPToolIdentity(p.Name)
+		if p.Name == expandEventTool {
+			if !p.VerifiedEventCaller || p.VisibilityUnattributed || p.SessionID == "" || p.Guest {
+				return proto.TextResult("expand_event requires a verified conversation", true), true, nil
+			}
+			ctx = context.WithValue(ctx, verifiedEventCallerKey{}, true)
+		}
 		visibilityMachine, visibilitySession := machine, p.SessionID
 		if p.VisibilityUnattributed {
 			visibilitySession = ""
@@ -569,14 +606,14 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 	case assistantwire.EventSeen:
 		var p assistantwire.FleetSeen
 		if json.Unmarshal(params, &p) == nil && p.MachineID != "" && p.SessionID != "" {
-			if m, ok := s.fleetMachine(p.MachineID); ok {
-				s.markSeen(ctx, m.ID, p.SessionID)
+			if m, ok := s.fleetMachine(string(p.MachineID)); ok {
+				s.markSeen(ctx, m.ID, string(p.SessionID))
 			}
 		}
 	case assistantwire.EventInteractionSeen:
 		var p assistantwire.FleetInteractionSeen
 		if json.Unmarshal(params, &p) == nil && p.InteractionID != "" {
-			s.markInteractionSeen(ctx, p.InteractionID)
+			s.markInteractionSeen(ctx, string(p.InteractionID))
 		}
 	default:
 		return false

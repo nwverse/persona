@@ -11,7 +11,7 @@ import { StatusMark } from "../ui/StatusMark";
 import { Icon } from "../ui/icons";
 import { formatChord, jumpHint, useBindings } from "../lib/shortcuts";
 import { takeFocusHandoff, toggleSidebarColumn } from "../lib/layout";
-import { CURRENT_ROW, DOT_CLASS, morePagesMenu, pageLabel, type NavPage, pageIconStyle, useActiveKey, useGo, useNavPages } from "./SidebarParts";
+import { CURRENT_ROW, DOT_CLASS, morePagesLabel, morePagesMenu, pageLabel, type NavPage, pageIconStyle, useActiveKey, useGo, useNavPages } from "./SidebarParts";
 import { AssistantSwitcher } from "./AssistantSwitcher";
 import { NavPageIcon } from "./extensions/NavPageIcon";
 import { arrangePageList, railPageRuns } from "./SidebarPageList";
@@ -40,6 +40,7 @@ export function CollapseButton({ collapsed, chord, size = "md", onToggle }: { co
       onClick={(e) => (onToggle ?? toggleSidebarColumn)(document.activeElement === e.currentTarget)}
       aria-label={label}
       aria-expanded={!collapsed}
+      data-sidebar-collapse
       title={chord ? `${label} (${formatChord(chord)})` : label}
       className={cx(SIDEBAR_CONTROL, size === "sm" ? "size-7" : "size-8")}
     >
@@ -70,7 +71,7 @@ const RAIL_ITEM = "touch-hit relative flex size-9 shrink-0 items-center justify-
  * the way back is on screen, so the fold can be kept across reloads (lib/layout.ts). The Agents' list and the
  * conversations are what fold away; ⌘K finds any of them.
  */
-export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false }: { route: Route; onSearch: () => void; onNewAgent: () => void; hideCollapse?: boolean }) {
+export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false, onPeek }: { route: Route; onSearch: () => void; onNewAgent: () => void; hideCollapse?: boolean; /** A mouse or a pen came onto it (true) or left it (false): it may unfold over the page (SidebarPeek). */ onPeek?: (on: boolean) => void }) {
   const { phase, online, total, main, more: allMore, sections } = useNavPages();
   // the open sidebar's order, standing up: the assistant, search, the main chat and a new chat, then the pages in the
   // open sidebar's groups, a line between groups (P-D4); a folded group's pages and More wait behind the rail's More
@@ -104,7 +105,7 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false 
     );
   };
   return (
-    <aside data-sidebar-rail className="flex h-full w-full flex-col items-center bg-canvas py-2.5">
+    <aside data-sidebar-rail onPointerEnter={(e) => e.pointerType !== "touch" && !document.documentElement.classList.contains("is-spatial") && onPeek?.(true)} onPointerLeave={() => onPeek?.(false)} className="flex h-full w-full flex-col items-center bg-canvas py-2.5">
       {!hideCollapse && (
         <div data-rail-top-controls className="flex flex-col items-center">
           <CollapseButton collapsed chord={bindings["left-sidebar"]} />
@@ -120,11 +121,11 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false 
         {link(
           "persona",
           { name: "persona" },
-          pending > 0 ? `${t("sidebar.main_chat")} ${pending}` : t("sidebar.main_chat"),
+          pending > 0 ? t("sidebar.main_waiting_badge_title", { count: pending }) : t("sidebar.main_chat"),
           <Icon name="home" size={16} stroke={1.8} />,
-          pending > 0 ? <span aria-hidden className="absolute top-1 right-1 size-2 rounded-full bg-attention ring-2 ring-canvas" />
+          pending > 0 ? <span aria-hidden className="absolute top-1 right-1 size-2 rounded-full bg-status-needs ring-2 ring-canvas" />
             : st === "working" || st === "needs_you" || st === "unread" ? <span aria-hidden className="absolute top-0.5 right-0.5 flex rounded-full ring-2 ring-canvas"><StatusMark state={st} /></span> : null,
-          bindings.persona ? `${t("sidebar.main_chat")} (${formatChord(bindings.persona)})` : t("sidebar.main_chat"),
+          pending > 0 ? t("sidebar.main_waiting_badge_title", { count: pending }) : bindings.persona ? `${t("sidebar.main_chat")} (${formatChord(bindings.persona)})` : t("sidebar.main_chat"),
           undefined,
           () => { if (main && pending > 0 && needsYouAutoOpen()) requestDirectWaiting(main.session_id); },
         )}
@@ -150,8 +151,8 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false 
             onClick={(e) => setMoreMenu(moreMenu ? null : e.currentTarget)}
             aria-haspopup="menu"
             aria-expanded={!!moreMenu}
-            aria-label={t("sidebar.more_pages_count", { count: more.length })}
-            title={t("sidebar.more_pages_count", { count: more.length })}
+            aria-label={morePagesLabel(more)}
+            title={morePagesLabel(more)}
             className={cx(RAIL_ITEM, more.some((p) => p.k === activeKey) ? cx(CURRENT_ROW, "text-ink") : "text-ink-3 hover:bg-hover hover:text-ink")}
           >
             <Icon name="more" size={16} stroke={1.8} />

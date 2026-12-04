@@ -384,3 +384,64 @@ func TestLeaderCancelsAFailedWorkerStart(t *testing.T) {
 		t.Fatalf("leader-cancelled worker still asks for action: %+v", tr)
 	}
 }
+
+func TestFailedStartPlanErrorClearedOnEditCloseAndAgentStart(t *testing.T) {
+	t.Run("editTodo close republishes cleared plan", func(t *testing.T) {
+		s, f, todo := newSupervisedService(t)
+		if err := s.failTodo(context.Background(), todo.ID, "task_workspace_worktree_in_use"); err != nil {
+			t.Fatal(err)
+		}
+		p, i, err := s.currentPlanAssignment(t.Context(), todoNow(s, todo.ID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.patchPlanTask(t.Context(), p.ID, i, func(pt *PlanTask) {
+			pt.Error = "task_workspace_worktree_in_use"
+			pt.ErrorCode = "worktree_in_use"
+		}); err != nil {
+			t.Fatal(err)
+		}
+		planEvents := strings.Count(f.eventTypes(), "task_plan")
+		done := true
+		if _, err := s.editTodo(t.Context(), todo.ID, db.TodoEdit{Done: &done}); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := s.loadPlan(t.Context(), p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wire := s.planWithSpace(t.Context(), loaded).Tasks[i]; wire.Error != "" || wire.ErrorCode != "" || wire.WorkspaceError != nil {
+			t.Fatalf("closed task still projects stale start error: %+v", wire)
+		}
+		if strings.Count(f.eventTypes(), "task_plan") <= planEvents {
+			t.Fatal("editTodo close did not publish refreshed task_plan to clients")
+		}
+		if loaded.Tasks[i].Error == "" {
+			t.Fatal("plan projection erased stored historical error")
+		}
+	})
+
+	t.Run("open task with started agent projects no stale error", func(t *testing.T) {
+		s, _, todo := newSupervisedService(t)
+		p, i, err := s.currentPlanAssignment(t.Context(), todo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.patchPlanTask(t.Context(), p.ID, i, func(pt *PlanTask) {
+			pt.Error = "task_workspace_operation_unknown"
+			pt.ErrorCode = "operation_unknown"
+		}); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := s.loadPlan(t.Context(), p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wire := s.planWithSpace(t.Context(), loaded).Tasks[i]; wire.Error != "" || wire.ErrorCode != "" || wire.WorkspaceError != nil {
+			t.Fatalf("open task with started agent still projects stale error: %+v", wire)
+		}
+		if loaded.Tasks[i].Error == "" {
+			t.Fatal("plan projection erased stored historical error")
+		}
+	})
+}

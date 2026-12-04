@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -750,5 +751,55 @@ func TestTodosV2RepoGatePromotesBoundOpenPRToWaitingNotDraftOrRef(t *testing.T) 
 	}
 	if secDraft != boardSectionTodo || subDraft != 0 {
 		t.Fatalf("classifyBoardSection(draft_pr_repo) = (%q, %d), want (%q, 0)", secDraft, subDraft, boardSectionTodo)
+	}
+}
+
+// An accepted delivery the owner has not opened is finished work (#20161): the board files it under Done, so the
+// Needs you group holds exactly what its count says, and a decision that does wait on the owner stays there.
+func TestTodosV2BoardFilesUnseenDeliveriesUnderDone(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	recent, old, askedAt := now.Add(-time.Hour), now.Add(-48*time.Hour), now.Add(-time.Minute)
+	canWait := false
+	display := func(id string, row db.TodoStateRow) *assistantwire.TodoDisplayState {
+		t.Helper()
+		d, err := statestore.ReadDisplay(row, id, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &d
+	}
+	accepted := &projection.Supervision{Supervisor: "conv_main", State: reviewAccepted}
+	facts := []projection.Facts{
+		{ID: "todo_recent", CreatedAt: recent, UpdatedAt: recent, DoneAt: &recent, DoneBy: db.DoneByReview, TodosV2: true,
+			Supervision: accepted, Canonical: display("todo_recent", db.TodoStateRow{Legacy: db.TodoStateLegacy{DoneAt: &recent, DoneBy: db.DoneByReview}})},
+		{ID: "todo_old", CreatedAt: old, UpdatedAt: old, DoneAt: &old, DoneBy: db.DoneByReview, TodosV2: true,
+			Supervision: accepted, Canonical: display("todo_old", db.TodoStateRow{Legacy: db.TodoStateLegacy{DoneAt: &old, DoneBy: db.DoneByReview}})},
+		{ID: "todo_decision", CreatedAt: old, UpdatedAt: askedAt, TodosV2: true,
+			Supervision: &projection.Supervision{State: reviewNeedsUser},
+			Ask:         &projection.Ask{AskedAt: askedAt, Outcome: outcomeDecide, Question: "Which date works?", Verdict: "Confirm the workshop date"},
+			Canonical: display("todo_decision", db.TodoStateRow{State: db.TodoStateRecord{Lifecycle: "open", ExecutionState: "waiting_owner",
+				AskID: projection.DecisionAskID(askedAt), CanWait: &canWait}})},
+	}
+	for _, f := range facts[:2] {
+		if f.Canonical.Lifecycle != "delivered" {
+			t.Fatalf("%s: lifecycle = %q, want delivered (accepted, never seen)", f.ID, f.Canonical.Lifecycle)
+		}
+	}
+	items := make([]listedTodo, len(facts))
+	views := make([]assistantwire.TodoSummary, len(facts))
+	projection.VisitRows(facts, now, func(i int, v assistantwire.TodoSummary, _ *assistantwire.TodoWait, section string, _ assistantwire.TodoBlockerID) {
+		views[i] = v
+		items[i] = listedTodo{Todo: Todo{ID: facts[i].ID, CreatedAt: facts[i].CreatedAt}, View: &views[i], stateSection: section}
+	})
+	if views[0].Section != assistantwire.TodoListSectionJustFinished || views[1].Section != assistantwire.TodoListSectionDone {
+		t.Fatalf("deliveries = %+v / %+v, want just_finished in the first day, then done", views[0], views[1])
+	}
+	board := buildTodoBoardProjectionWithOptions(items, nil, true, projection.Counts(facts, views))
+	needsYou, done := requireBoardStatusGroup(t, board, boardSectionNeedsYou), requireBoardStatusGroup(t, board, boardSectionDone)
+	if needsYou.TotalCount != 1 || len(needsYou.Entries) != 1 || needsYou.Entries[0].TodoID != "todo_decision" || board.Counts.NeedsYou != 1 {
+		t.Fatalf("needs_you group = %+v with count %d, want only todo_decision in both", needsYou, board.Counts.NeedsYou)
+	}
+	if done.TotalCount != 2 || board.Counts.Done != 2 {
+		t.Fatalf("done group = %+v with count %d, want both deliveries", done, board.Counts.Done)
 	}
 }

@@ -98,6 +98,18 @@ describe("status-line pushes", () => {
     expect(host.querySelector('[data-thinking="live"]')).toBeNull();
   });
 
+  it("does not redraw work rows for more words in the same expanded narration", () => {
+    const [seg] = segments(items);
+    const expandFold = async () => {};
+    const draw = (streaming: string) => act(() => root.render(<SegmentView seg={seg} live mid="m" sid="s" expandFold={expandFold} streaming={streaming} />));
+    draw("Checking");
+    act(() => (host.querySelector("[data-work-group] > button") as HTMLButtonElement).click());
+    expect(host.querySelector("[data-work-detail] [data-latest-text] [data-answer='streaming']")).not.toBeNull();
+    titles.n = 0;
+    draw("Checking the output.");
+    expect(titles.n).toBe(0);
+  });
+
   it("keeps narration through new tool calls, replaces it on new words, and folds it when the turn ends", () => {
     let transcript: Item[] = [it_({ role: "user", kind: "text", text: "Check the change" }, 0),
       it_({ role: "assistant", kind: "text", text: "The fix is ready; checking it now" }, 1)];

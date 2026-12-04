@@ -70,6 +70,12 @@ type Launcher struct {
 	// BuiltinCompanion: this runtime launcher is backed by the node's own built-in Antigravity companion (wrapping the
 	// local `agy` CLI), not an external runtime. Set only by the node when the verified built-in companion registers.
 	BuiltinCompanion bool `json:"builtin_companion,omitempty"`
+	// RemoteAgent: an Antigravity CLI launcher whose conversations run on remote agents (`agy --remote-agent`): the
+	// node's built-in agy-remote-cli row, or a wrapper or alias that passes the flag (docs/integrations/launchers.md
+	// "Work agents: pi, the Cursor CLI, the Antigravity CLI"). It starts only in a terminal pane: never on a companion,
+	// and the node runs no model request or usage probe through it (its check asks for its models instead). Not the companion's remote instance (agy-remote).
+	// Older nodes leave it out.
+	RemoteAgent bool `json:"remote_agent,omitempty"`
 	// InboxPolicy: this verified built-in companion enforces Persona's Inbox origin attestation and isolation policy
 	// on origin:inbox. Set only by the node when all built-in companion and local environment requirements hold.
 	InboxPolicy bool `json:"inbox_policy,omitempty"`
@@ -125,8 +131,9 @@ type LauncherDetail struct {
 
 // LauncherCheck is one "Test" run: a real one-word request through the launcher.
 type LauncherCheck struct {
-	QuotaScope string `json:"quota_scope,omitempty"`
-	OK         bool   `json:"ok"`
+	QuotaRefreshed bool   `json:"quota_refreshed,omitempty"` // explicit native quota read completed; absent on older runtimes
+	QuotaScope     string `json:"quota_scope,omitempty"`
+	OK             bool   `json:"ok"`
 	// NotLoggedIn reports that a native sign-in channel has no local login credentials (zero-request local probe).
 	NotLoggedIn bool   `json:"not_logged_in,omitempty"`
 	Agent       string `json:"agent,omitempty"`
@@ -260,6 +267,9 @@ type AgentModel struct {
 	EffortModels map[string]string `json:"effort_models,omitempty"`
 	// Orchestrator advertises default planner and executor model IDs when this entry is an Antigravity Orchestrator.
 	Orchestrator *OrchestratorSpec `json:"orchestrator,omitempty"`
+	// EdgeTier is set when a multi-protocol channel serves this model to the launcher's runtime over a cross-protocol
+	// bridge ("bridged_stable" or "bridged_experimental"); empty for native or undeclared paths.
+	EdgeTier EdgeTier `json:"edge_tier,omitempty"`
 }
 
 type LauncherEnv struct {

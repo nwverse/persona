@@ -297,6 +297,9 @@ type NodeInfo struct {
 	Runners           []NodeRunner `json:"runners,omitempty"`
 	RunnersBefore     *int         `json:"runners_before,omitempty"`
 	RunnersReattached *int         `json:"runners_reattached,omitempty"`
+	// Signing is the Mac code-signing state of this node's executable (#21415): nil off macOS and when the
+	// probe is unavailable. It is informational for the signing-setup offer; no capability gates it.
+	Signing *NodeSigning `json:"signing,omitempty"`
 }
 
 // NodeRunner describes one conversation hosted outside the node process.
@@ -322,6 +325,35 @@ type NodeInstanceID string
 // Valid: an id, a positive PID and a start time are all there (a node that sends less is read as not reporting one).
 func (i *NodeInstance) Valid() bool {
 	return i != nil && i.ID != "" && i.PID > 0 && !i.StartedAt.IsZero()
+}
+
+// NodeSigning reports the Mac code-signing state of the running node program (#21415). A self-built hub that
+// redeploys a Linux-built darwin node ships the Go linker's ad-hoc signature (identifier a.out, cdhash requirement),
+// so every update resets the TCC privacy grants the owner gave; node-signing.json plus a keychain certificate makes
+// every build meet one stable designated requirement. The node reports this so the hub and clients can offer to turn
+// signing on instead of the owner meeting a fresh permission prompt after every redeploy. The field is omitted on
+// non-darwin nodes and when the probe cannot run; older hubs ignore it.
+type NodeSigning struct {
+	// Available is true when the node runs on macOS and the probe ran (the other fields are meaningful).
+	Available bool `json:"available"`
+	// Configured reports a readable node-signing.json naming a certificate identity.
+	Configured bool `json:"configured"`
+	// AdHoc reports the running executable carries the Go linker's ad-hoc signature (the requirement is its cdhash).
+	AdHoc bool `json:"ad_hoc"`
+	// Suggest is the offer condition: macOS, no signing setting, the running build is ad-hoc, and the login keychain
+	// lists at least one identity codesign can sign with.
+	Suggest bool `json:"suggest"`
+	// Identities are the codesigning identities this Mac's keychain offers, for the owner to pick in the offer.
+	Identities []NodeSigningIdentity `json:"identities,omitempty"`
+	// Reason carries a short diagnostics note when part of the probe failed (missing tool, timeout, bad setting).
+	Reason string `json:"reason,omitempty"`
+}
+
+// NodeSigningIdentity is one certificate this Mac can sign with: its SHA-1 fingerprint and the name
+// `security find-identity -v -p codesigning` prints (the value node-signing.json's identity accepts).
+type NodeSigningIdentity struct {
+	SHA1 string `json:"sha1"`
+	Name string `json:"name"`
 }
 
 // System is what a machine is: OS, hardware, since when it runs (sysmon; docs/server/machines.md). Read once when the node

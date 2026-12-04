@@ -1,6 +1,6 @@
 // Out-of-band declarative UI cards and successful notify_user content: rendered between the collapsed work and the
 // final assistant answer through this lazy boundary, so first-screen bundle limits stay intact.
-import { memo, useMemo } from "react";
+import { memo, useLayoutEffect, useMemo } from "react";
 import { t } from "../../i18n";
 import { ExtensionOwnerScope } from "../../lib/extension-owner";
 import { notifyUserCards, type NotifyUserCard } from "../../lib/notify-user";
@@ -10,9 +10,15 @@ import { Icon } from "../../ui/icons";
 import { Markdown } from "../../ui/Markdown";
 import { INERT, ViewSections } from "../extensions/view-sections-lazy";
 
-export function TurnToolViews({ steps, mid, sid }: { steps: readonly Step[]; mid: string; sid: string }) {
+export function TurnToolViews({ steps, mid, sid, onContentChange }: { steps: readonly Step[]; mid: string; sid: string; onContentChange?: (present: boolean) => void }) {
   const notifications = useMemo(() => notifyUserCards(steps), [steps]);
   const views = useMemo(() => turnToolViews(steps, mid, sid), [steps, mid, sid]);
+  const hasContent = notifications.length > 0 || views.length > 0;
+  useLayoutEffect(() => {
+    if (!onContentChange || !hasContent) return;
+    onContentChange(true);
+    return () => onContentChange(false);
+  }, [hasContent, onContentChange]);
   return <>
     <NotificationCards notifications={notifications} />
     <ToolViews views={views} />

@@ -87,7 +87,8 @@ type Machine struct {
 	ctx   context.Context
 	stop  context.CancelFunc
 
-	spooled spoolSeen // spool_ids of what a resident node replayed (spooldedupe.go)
+	spooled   spoolSeen        // spool_ids of what a resident node replayed (spooldedupe.go)
+	readSched readPriorityGate // per-machine foreground read/watch priority over bulk backfill
 
 	mu   sync.Mutex
 	peer *rpc.Peer
@@ -127,14 +128,15 @@ type Machine struct {
 	kick      chan struct{}
 	// deploying: the manager is sending this machine the hub's node build (deploy.go); deployErr: why the last try
 	// failed. deployRun ties each waiter to one run's outcome, including one the card does not retain.
-	deploying     bool
-	deployErr     string
-	deployPhase   string
-	deploySource  string
-	deployVersion string
-	deployRun     *deployRun
-	deployWatch   *nodeDeployWatch
-	updateHandoff bool // grace expired while waiting for idle: no new headless turns until the update settles
+	deploying            bool
+	deployErr            string
+	deployFailedInstance proto.NodeInstanceID
+	deployPhase          string
+	deploySource         string
+	deployVersion        string
+	deployRun            *deployRun
+	deployWatch          *nodeDeployWatch
+	updateHandoff        bool // grace expired while waiting for idle: no new headless turns until the update settles
 	// via is how the connection runs (local | ssh | tailcat | link | service | hub), path how tailcat's packets go.
 	via, path                  string
 	directFailed, switchedBack time.Time
@@ -326,7 +328,8 @@ func (m *Machine) snapshot() proto.Machine {
 	if m.online {
 		incompatible = compatOf(m.info).Incompatible
 	}
-	if m.online && version != "" && m.info.Version == version {
+	sameFailedInstance := m.deployFailedInstance != "" && m.info.Instance.Valid() && m.info.Instance.ID == m.deployFailedInstance
+	if m.online && version != "" && m.info.Version == version && !sameFailedInstance {
 		deployErr = ""
 	}
 	var updateManagedBy proto.UpdateManagedBy
@@ -418,9 +421,12 @@ func (m *Machine) command(ctx context.Context) *exec.Cmd {
 	}
 	// Compression: the RPC is JSON (transcript pages, screens) and shrinks about 4x. Over a slow link (a machine
 	// abroad at ~15 KB/s, 2026-10-31) an 87 KB page took 5.6 s and a 500-item page passed the hub's 30 s deadline;
-	// on a LAN it costs next to nothing.
-	return exec.CommandContext(ctx, "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "Compression=yes",
-		"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "--", host, bin+" node --stdio")
+	// on a LAN it costs next to nothing. Disable SSH ControlMaster multiplexing and port forwardings so a user's
+	// ~/.ssh/config cannot share or exhaust MaxSessions on the Hub's persistent node connection.
+	return exec.CommandContext(ctx, "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+		"-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ClearAllForwardings=yes",
+		"-o", "Compression=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+		"--", host, bin+" node --stdio")
 }
 
 // localNode is the program the node of the hub's computer runs as (docs/server/server.md "Programs"): persona-node
@@ -1176,11 +1182,13 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 			devicewire.ShareCreationLog(m.d.logf, "", "manager_persist", "invalid_state")
 			return
 		}
-		received := "received_without_receipt"
-		if p.State.CreationID != "" && p.State.Incarnation != "" {
-			received = "received_with_receipt"
+		if hasCreationReceiptField(p.State) {
+			received := "received_without_receipt"
+			if p.State.CreationID != "" && p.State.Incarnation != "" {
+				received = "received_with_receipt"
+			}
+			devicewire.ShareCreationLog(m.d.logf, p.SessionID, "manager_persist", received)
 		}
-		devicewire.ShareCreationLog(m.d.logf, p.SessionID, "manager_persist", received)
 		m.persistNodeState(p.SessionID, p.State)
 		return // the manager's alone
 	case proto.EventModeSet:

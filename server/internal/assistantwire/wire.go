@@ -260,6 +260,12 @@ const (
 	// the hub's clock and the user's time zone. The Lark bot's nudges (#6084) wait for it to turn false.
 	NotifyQuietGet = "notify.quiet"
 
+	// AppDevices is the hub's signed-in devices: DevicesDescribeMethod (DevicesDescribe → DevicesDescribed) names the
+	// owner's devices by their credential ids, so a call going on now says which device it is on (#21320). An older hub
+	// has no such method: the device goes by its id alone.
+	AppDevices            = "devices"
+	DevicesDescribeMethod = "devices.describe"
+
 	// AppTool: {name, arguments, machine_id, session_id, call_id?} → proto.ToolResult, one of the assistant's tools that
 	// is the app's to run (persona_settings).
 	AppTool = "app.tool"
@@ -298,15 +304,16 @@ type NotifyRequest struct {
 	Notification Notification `json:"notification"`
 }
 
-// NotifyResult is notify.request's answer. Held says the hub's low-distraction (ln) mode kept the push off the phone
-// (for the "Needs you" list / briefings); Reason is why, one of the hub's intercept reasons. For an assistant's push or
-// a finished turn the hub also says where it went: Devices, how many devices it was handed to now (a push route, a
-// ws_notify connection, a browser's Web Push; not a delivery receipt), and Kept, how many offline devices keep it for
-// their next connection. With Devices 0 and nothing held, Reason is "no_device" or "filtered" (every device that could
-// take it turned it off), as POST /api/v1/notify answers. Devices is nil from a hub that does not report it (older,
-// a card's push, or a notification handed over before). Queued is the manager's own: its outbox kept the push while
-// the hub is away (never on the wire). The assistant's notify_user tool tells the model what happened from it, so the
-// model never assumes the user was alerted when nobody was.
+// NotifyResult is notify.request's answer. Held says the hub's grading, attention or structured-dedup policy kept the
+// push off the phone; Reason says why. A session mute or keyless notify_user cooldown instead has Held=false and
+// Reason="muted" or "ln_notify_cooldown_10m": these delivery drops are not grading holds and create no held-push
+// intercept. For an assistant's push or a finished turn the hub also says where it went: Devices, how many device
+// routes it was handed to now (APNs, a ws_notify connection or a browser's Web Push; not a delivery receipt), and Kept,
+// how many offline devices keep it for their next connection. With Devices 0 and nothing held or dropped, Reason is
+// "no_device" or "filtered" (every device that could take it turned it off), as POST /api/v1/notify answers. Devices
+// is nil from a hub that does not report it (older, a card's push, or a notification handed over before). Queued is the
+// manager's own: its outbox kept the push while the hub is away (never on the wire). The assistant's notify_user tool
+// tells the model what happened from it, so the model never assumes the user was alerted when nobody was.
 type NotifyResult struct {
 	OK      bool   `json:"ok"`
 	Held    bool   `json:"held,omitempty"`
@@ -367,6 +374,10 @@ type Notification struct {
 	// carries it as `interaction_id`, and once the manager says the card is over (EventFleetResolved with it) the hub
 	// takes the push back from the devices it went to, as an interaction's (#4349). Older hubs drop it.
 	CardID string `json:"card_id,omitempty"`
+	// GateClass is the server-determined decision-rights class used when push grading is off (default):
+	// decision, subscribed, urgent, or silent. Older hubs drop it; newer hubs ignore it when push grading
+	// or an owner attention mode is active.
+	GateClass PushGateClass `json:"gate_class,omitempty"`
 }
 
 // Push levels a Notification may carry (hub low-distraction mode, docs/server/server.md "Push policy").

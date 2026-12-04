@@ -1066,9 +1066,10 @@ private fun HolderGlyph(status: Status) {
 }
 
 /**
- * Glass's leading mark on an Agents row (iOS `AgentAvatar`, #4338 A9): bare colored Agent mark (no circular well),
- * its bottom-end hosting engine badge inside [JAgentMark], and its live state (`JStatusDot` or background-waiting
- * clock) at the top-end corner cut out via `BlendMode.Clear` so neither badge overlaps.
+ * Glass's leading mark on an Agents row (iOS `AgentAvatar`, #4338 A9): bare colored Agent mark (or optional circular
+ * backdrop), its bottom-end hosting engine (or CLI `</>`) badge drawn outside the offscreen layer so overhanging corners
+ * never clip, and its live state (`JStatusDot` or background-waiting clock) at the top-end corner, both punched out of
+ * the mark layer cleanly.
  */
 @Composable
 private fun AgentAvatar(mark: AgentMarkSpec, status: Status, waiting: Boolean, modifier: Modifier = Modifier) {
@@ -1078,33 +1079,59 @@ private fun AgentAvatar(mark: AgentMarkSpec, status: Status, waiting: Boolean, m
     val showEngineBadge by styleStore?.agentEngineBadge?.collectAsState() ?: androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(true) }
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val corner = Tokens.Size.dotXL + AvatarRim * 2
+    val engine = if (showEngineBadge) mark.hostingEngine else null
+    val enginePainter = rememberHostingEnginePainter(engine)
+    val engineBadge = engineBadgeSize(AvatarMark)
+    val spoken = agentMarkSpoken(mark, showEngineBadge)
     Box(modifier.size(AvatarWell), contentAlignment = Alignment.Center) {
         Box(
-            Modifier.matchParentSize().graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+            Modifier.matchParentSize()
+                .clearAndSetSemantics { contentDescription = spoken }
+                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                 .drawWithContent {
                     drawContent()
                     val radius = corner.toPx() / 2
-                    val cx = if (rtl) radius - AvatarRim.toPx() else size.width - radius + AvatarRim.toPx()
-                    val center = Offset(cx, radius - AvatarRim.toPx())
+                    val rimPx = AvatarRim.toPx()
+                    val cx = if (rtl) radius - rimPx else size.width - radius + rimPx
+                    val center = Offset(cx, radius - rimPx)
                     drawCircle(palette.ink, radius, center, blendMode = BlendMode.Clear)
+                    if (engine != null) {
+                        val badgePx = engineBadge.toPx()
+                        val badgeLeft = if (rtl) -rimPx else size.width - badgePx + rimPx
+                        val badgeTop = size.height - badgePx + rimPx
+                        val haloPx = maxOf(Tokens.Size.lineMedium.toPx(), badgePx * EngineCutoutHaloShare)
+                        drawHostingEngineCutout(enginePainter, badgePx, badgeLeft, badgeTop, haloPx, palette.ink)
+                    }
                 },
             contentAlignment = Alignment.Center,
         ) {
             if (backdrop == AgentIconBackdrop.Circle) {
                 Box(
-                    Modifier.matchParentSize().clip(androidx.compose.foundation.shape.CircleShape)
+                    Modifier.matchParentSize().clip(CircleShape)
                         .background(palette.surfaceStrong)
-                        .border(Hairline, palette.line, androidx.compose.foundation.shape.CircleShape),
+                        .border(Hairline, palette.line, CircleShape),
                     contentAlignment = Alignment.Center,
-                ) { JAgentMark(mark, size = Tokens.Size.iconXS, showEngineBadge = showEngineBadge) }
+                ) { JAgentMarkGlyph(mark, size = Tokens.Size.iconXS) }
             } else {
-                JAgentMark(mark, size = AvatarMark, showEngineBadge = showEngineBadge)
+                JAgentMarkGlyph(mark, size = AvatarMark)
             }
         }
         Box(Modifier.align(Alignment.TopEnd).offset(AvatarRim, -AvatarRim).size(corner), contentAlignment = Alignment.Center) {
             if (waiting) JIcon(persona.core.designsystem.icons.PersonaIcons.backgroundWaiting, null, size = corner,
                 tint = palette.backgroundWaiting.dot, decorative = true)
             else JStatusDot(status, size = Tokens.Size.dotXL)
+        }
+        if (engine != null) {
+            JHostingEngineBadge(
+                engine,
+                size = engineBadge,
+                modifier = Modifier.align(Alignment.BottomEnd).offset(AvatarRim, AvatarRim),
+            )
+        } else if (mark.surface == AgentSurface.Cli) {
+            JAgentCliBadge(
+                if (backdrop == AgentIconBackdrop.Circle) Tokens.Size.iconXS else AvatarMark,
+                modifier = Modifier.align(Alignment.BottomEnd).offset(AvatarRim, AvatarRim),
+            )
         }
     }
 }

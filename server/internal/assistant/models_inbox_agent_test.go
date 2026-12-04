@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -89,6 +90,20 @@ func TestTraexIsOfferedForTerminalAgentsAndInboxExecution(t *testing.T) {
 		if params[key] != want {
 			t.Errorf("assistant.send %s = %#v, want %#v", key, params[key], want)
 		}
+	}
+}
+
+func TestInboxReplyKeepsSessionLauncherAndModel(t *testing.T) {
+	s, f, _ := modelService(t)
+	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "traex", Agent: "traex", Source: "zshrc"}}}
+	f.agentModels = map[string][]proto.AgentModel{"traex": {{ID: "example-fast"}}}
+	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.agy"})
+	const sid = "inbox-chat"
+	f.setSessions("server", proto.Session{SessionID: sid, Assistant: true, Launcher: "traex", Agent: "traex", Model: "example-fast", Effort: "xhigh"})
+	s.originSet(t.Context(), "server", sid, OriginInbox, "", "")
+	params, err := s.sendParams(t.Context(), SendParams{MachineID: "server", SessionID: sid, Params: map[string]any{"text": "Continue"}})
+	if err != nil || params["launcher"] != "traex" || params["model"] != "example-fast" || params["origin"] != OriginInbox {
+		t.Fatalf("Inbox reply: %v, %v", params, err)
 	}
 }
 
@@ -735,5 +750,22 @@ func TestInboxAgentAgyPermissionModeGuard(t *testing.T) {
 	f.mu.Unlock()
 	if params["launcher"] != "agy" || params["inbox_permission_mode"] != proto.ModeDefault || params["permission_mode"] != proto.ModeDefault {
 		t.Fatalf("startInboxAgent sent unexpected params: %+v", params)
+	}
+}
+
+func TestWorkSendWaitAllowsAgyColdStartWindow(t *testing.T) {
+	s, f, _ := modelService(t)
+	f.sessions["server"] = []proto.Session{
+		{SessionID: "agy-11111111-2222-3333-4444-555555555555", Agent: "agy", Status: proto.StatusIdle},
+		{SessionID: "claude-1111", Agent: "claude", Status: proto.StatusIdle},
+	}
+	if got := s.workSendWait("server", "agy-11111111-2222-3333-4444-555555555555"); got != 2*time.Minute {
+		t.Fatalf("workSendWait(listed agy) = %s, want 2m", got)
+	}
+	if got := s.workSendWait("server", "agy-unlisted-session"); got != 2*time.Minute {
+		t.Fatalf("workSendWait(unlisted agy prefix) = %s, want 2m", got)
+	}
+	if got := s.workSendWait("server", "claude-1111"); got != 30*time.Second {
+		t.Fatalf("workSendWait(claude) = %s, want 30s", got)
 	}
 }

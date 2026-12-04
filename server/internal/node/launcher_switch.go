@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/shellcmd"
@@ -111,11 +112,6 @@ func (n *Node) putPendingSwitch(id string, ps *proto.PendingSwitch) {
 	n.notifySessions()
 }
 
-// launcherModes is session.modes with a launcher (from: the launcher the client saw the session on, "" from an older
-// client). One other than the session's own is a switch to it: checked, then kept as the session's pending switch
-// with the model and effort, the permission mode applied after (handled). The session's own launcher drops a switch
-// that waits; handled false then when the request asks for more (a model, mode or effort), which goes on as it would
-// without a launcher.
 // validSwitchID reports whether id is a valid session identifier for launcher/engine switching: a UUID (Claude Code,
 // Codex) or a live terminal Antigravity pane row ID (otherSession).
 func (n *Node) validSwitchID(id string) bool {
@@ -126,6 +122,54 @@ func (n *Node) validSwitchID(id string) bool {
 	return live && a.Agent == agyAgent
 }
 
+// checkRuntimeModesLauncher checks the launcher echoed by a session.modes request on a runtime route, including
+// runtime-backed assistant conversations. An explicit terminal or app-server route keeps its own launcher handling.
+func (n *Node) checkRuntimeModesLauncher(ctx context.Context, id, launcher, from string, route proto.SessionRouteRef) (bool, error) {
+	var own string
+	if !n.runtimeAssistant(id) {
+		switch route.Kind {
+		case proto.SessionRouteAppServer, proto.SessionRouteTerminal:
+			return false, nil
+		case proto.SessionRouteRuntime:
+			h, targetID, ok := n.runtimeForRoute(route)
+			if !ok {
+				return true, routeUnavailable(route)
+			}
+			id = targetID
+			if st, ok := n.state.get(id); ok && st.Launcher != "" {
+				own = st.Launcher
+			} else {
+				row, _ := h.row(id)
+				own = row.Launcher
+			}
+		default:
+			if _, _, known := n.runtimes.belongs(id); !known {
+				return false, nil
+			}
+		}
+	}
+	if own == "" {
+		if name, known := n.ownLauncher(id); known {
+			own = name
+		}
+	}
+	launcher, from = strings.TrimSpace(launcher), strings.TrimSpace(from)
+	if current := cmp.Or(own, from); current != "" && launcher != current {
+		return true, refusal(proto.CodeLauncherIncompatible,
+			i18n.T(i18n.From(ctx), "rpc-errors.runtime_launcher_switch_unsupported"),
+			map[string]any{"delivered": "none", "reason": "runtime_launcher_switch_unsupported"})
+	}
+	if own != "" && from != "" && from != own {
+		return true, refusal(proto.CodeSwitchStale, fmt.Sprintf("the session runs on launcher %s now, not %s", own, from), map[string]any{"delivered": "none"})
+	}
+	return true, nil
+}
+
+// launcherModes is session.modes with a launcher (from: the launcher the client saw the session on, "" from an older
+// client). One other than the session's own is a switch to it: checked, then kept as the session's pending switch
+// with the model and effort, the permission mode applied after (handled). The session's own launcher drops a switch
+// that waits; handled false then when the request asks for more (a model, mode or effort), which goes on as it would
+// without a launcher.
 func (n *Node) launcherModes(ctx context.Context, id, launcher, from, model, mode, effort string) (handled, changed bool, err error) {
 	launcher, from = strings.TrimSpace(launcher), strings.TrimSpace(from)
 	if !n.validSwitchID(id) {

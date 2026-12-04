@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -422,9 +424,9 @@ func TestCLICallAgentToolsGoAsThePaneAgent(t *testing.T) {
 	n.panes = map[string]string{"w1:p1": "sess-stale", "w2:p2": "sess-bound"}
 	n.agents = map[string]host.Agent{"sess-live": {PaneID: "w1:p1"}}
 	n.mu.Unlock()
-	ask := mcpRelay(t, n, hub)
+	ask, refused := mcpRelayChecked(t, n, hub)
 	for _, name := range callerTools {
-		if assistantwire.IsA2ATool(name) || name == "secret_store" || isOnePasswordReadTool(name) || strings.HasPrefix(name, "resource_") {
+		if assistantwire.IsA2ATool(name) || name == assistantwire.ExpandEventTool || name == "secret_store" || isOnePasswordReadTool(name) || strings.HasPrefix(name, "resource_") {
 			continue // bound to the calling process, not to the pane a request names (TestCLICallAgentToolsRefuseUnknownCallers)
 		}
 		got := ask(map[string]any{"kind": "cli.call", "name": name, "args": map[string]any{"tasks": []any{}}, "pane": "w1:p1",
@@ -436,14 +438,23 @@ func TestCLICallAgentToolsGoAsThePaneAgent(t *testing.T) {
 			t.Fatalf("%s: the arguments did not reach the hub: %v", name, got)
 		}
 	}
-	// A guest conversation's session is said to be one, so the hub gives it only its own tools.
-	n.state.put("sess-bound", sessionState{Launcher: "claude", Guest: []string{"lark_send"}})
+	// A guest conversation's session is said to be one, so the hub gives it only its own tools; a tool outside them the
+	// node refuses itself, before the hub is asked (#20018).
+	n.state.put("sess-bound", sessionState{Launcher: "claude", Guest: []string{"lark_send", "todo_decisions"}})
 	if got := ask(map[string]any{"kind": "cli.call", "name": "todo_decisions", "args": map[string]any{}, "pane": "w2:p2"}); got["guest"] != true {
 		t.Fatalf("a guest's call: %v", got)
 	}
-	// The same caller as its MCP server's call from that pane: the live Agent there, else the hooks' binding.
+	if line := refused(map[string]any{"kind": "cli.call", "name": "task_plan", "args": map[string]any{}, "pane": "w2:p2"}); !strings.Contains(line, i18n.Err("assistant-tool_visibility.refused").Error()) {
+		t.Fatalf("a guest's call to a tool it does not have: %s", line)
+	}
+	// The same caller as its MCP server's call from that pane: the live Agent there, else the hooks' binding (a guest's,
+	// with its own tool).
 	for pane, want := range map[string]string{"w1:p1": "sess-live", "w2:p2": "sess-bound"} {
-		for _, name := range []string{"task_plan", "todo_decisions"} {
+		names := []string{"task_plan", "todo_decisions"}
+		if pane == "w2:p2" {
+			names = []string{"todo_decisions"}
+		}
+		for _, name := range names {
 			viaMCP := ask(map[string]any{"kind": "mcp.call", "name": name, "args": map[string]any{}, "pane": pane})
 			viaCLI := ask(map[string]any{"kind": "cli.call", "name": name, "args": map[string]any{}, "pane": pane})
 			if viaMCP["session_id"] != want || viaCLI["session_id"] != want || viaCLI["assistant"] != viaMCP["assistant"] {
@@ -488,7 +499,8 @@ func TestCLICallAgentToolsRefuseUnknownCallers(t *testing.T) {
 		refused(name+" naming an Agent's session", sockRequest{Name: name, Pane: "w1:p1", SessionID: "sess-live"}, "A2A requires a verified local session")
 		refused(name+" naming a known Codex thread", sockRequest{Name: name, CodexThreadID: thread}, "A2A requires a verified local session")
 	}
-	for _, name := range []string{"secret_store", "resource_status", "resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel", "onepassword_vaults", "onepassword_search", "onepassword_item"} {
+	// expand_event reads a payload kept for the calling conversation (#21933), bound to the calling process the same way.
+	for _, name := range []string{assistantwire.ExpandEventTool, "secret_store", "resource_status", "resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel", "onepassword_vaults", "onepassword_search", "onepassword_item"} {
 		want := name + " requires a verified local Persona session"
 		refused(name+" naming an Agent's pane", sockRequest{Name: name, Pane: "w1:p1"}, want)
 		refused(name+" naming an Agent's session", sockRequest{Name: name, Pane: "w1:p1", SessionID: "sess-live"}, want)
@@ -642,6 +654,14 @@ func TestConnectorCommandLines(t *testing.T) {
 // and gives what the node relayed to the hub for it (assistant, session_id…).
 func mcpRelay(t *testing.T, n *Node, hub *runtimeHub) (ask func(req map[string]any) map[string]any) {
 	t.Helper()
+	ask, _ = mcpRelayChecked(t, n, hub)
+	return ask
+}
+
+// mcpRelayChecked is mcpRelay, and refused: a request the node answers itself, never asking the hub; it returns that
+// answer's line.
+func mcpRelayChecked(t *testing.T, n *Node, hub *runtimeHub) (ask func(req map[string]any) map[string]any, refused func(req map[string]any) string) {
+	t.Helper()
 	var mu sync.Mutex
 	var relayed []map[string]any
 	hub.mu.Lock()
@@ -682,7 +702,7 @@ func mcpRelay(t *testing.T, n *Node, hub *runtimeHub) (ask func(req map[string]a
 			go n.serveSock(ctx, c)
 		}
 	}()
-	return func(req map[string]any) map[string]any {
+	send := func(req map[string]any) (line string, asked []map[string]any) {
 		t.Helper()
 		mu.Lock()
 		before := len(relayed)
@@ -694,16 +714,31 @@ func mcpRelay(t *testing.T, n *Node, hub *runtimeHub) (ask func(req map[string]a
 		defer c.Close()
 		b, _ := json.Marshal(req)
 		_, _ = c.Write(append(b, '\n'))
-		if _, err := bufio.NewReader(c).ReadBytes('\n'); err != nil {
+		raw, err := bufio.NewReader(c).ReadBytes('\n')
+		if err != nil {
 			t.Fatal(err)
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		if len(relayed) != before+1 {
-			t.Fatalf("%v: the hub was asked %d times", req, len(relayed)-before)
-		}
-		return relayed[before]
+		return string(raw), slices.Clone(relayed[before:])
 	}
+	ask = func(req map[string]any) map[string]any {
+		t.Helper()
+		_, asked := send(req)
+		if len(asked) != 1 {
+			t.Fatalf("%v: the hub was asked %d times", req, len(asked))
+		}
+		return asked[0]
+	}
+	refused = func(req map[string]any) string {
+		t.Helper()
+		line, asked := send(req)
+		if len(asked) != 0 {
+			t.Fatalf("%v: the node should answer it itself, but asked the hub: %v", req, asked)
+		}
+		return line
+	}
+	return ask, refused
 }
 
 func mcpTools(assistant bool, session string) map[string]any {

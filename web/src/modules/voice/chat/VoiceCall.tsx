@@ -55,9 +55,10 @@ export function VoiceUnavailableDialog({ open, why, onClose }: { open: boolean; 
   );
 }
 
-/** A call is live with another conversation and this one's call button was clicked: end that one and call here, or not
- *  (the iPhone's question). The confirm starts the call inside its own click. */
-export function VoiceReplaceDialog({ open, other, name, onConfirm, onClose }: { open: boolean; other: string; name: string; onConfirm: () => void; onClose: () => void }) {
+/** A call is live with another conversation, or on another of the owner's devices (`elsewhere`: other is the device),
+ *  and this one's call button was clicked: end that one and call here, or not (the iPhone's question). The confirm
+ *  starts the call inside its own click. */
+export function VoiceReplaceDialog({ open, other, name, elsewhere, onConfirm, onClose }: { open: boolean; other: string; name: string; elsewhere?: boolean; onConfirm: () => void; onClose: () => void }) {
   return (
     <Dialog
       open={open}
@@ -70,7 +71,9 @@ export function VoiceReplaceDialog({ open, other, name, onConfirm, onClose }: { 
         </>
       }
     >
-      <p data-testid="voice-replace" className="text-meta leading-relaxed text-ink">{t("voice.replace_question", { other, name })}</p>
+      <p data-testid="voice-replace" className="text-meta leading-relaxed text-ink">
+        {elsewhere ? t("voice.elsewhere_question", { device: other }) : t("voice.replace_question", { other, name })}
+      </p>
     </Dialog>
   );
 }
@@ -105,7 +108,7 @@ export function VoiceEnded({ owner }: { owner: VoiceOwner }) {
   const snap = useVoiceSnapshot(call);
   const [details, setDetails] = useState(false);
   if (!call || !snap || snap.phase.kind !== "ended") return null;
-  const note = endNote(snap.phase.end, call.extensionID);
+  const note = endNote(snap.phase.end, call.extensionID, call.manager);
   if (!note) return null;
   return (
     <div role="status" data-testid="voice-ended" className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-[12px] bg-inset px-3 py-2 text-[12.5px] shadow-hairline" style={{ animation: "fade-up 200ms ease-out both" }}>

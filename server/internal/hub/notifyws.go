@@ -41,11 +41,13 @@ func (h *Hub) notifyDone(owner, kind, machineID, machine, sessionID, title, text
 
 // pushOutcome is where one push went: the devices it was handed to now (a push route, a ws_notify connection or a
 // browser's Web Push), the devices that could take this kind before their settings decided, the offline devices that
-// keep it for their next connection (notifyring.go), and the ln-mode reason the push was held ("" when it was not).
-// None of these is a delivery receipt.
+// keep it for their next connection (notifyring.go), and why it did not go out. held is a grading, attention or
+// structured-dedup hold; dropped is a user mute or keyless cooldown, which creates no held-push intercept. Neither is
+// a delivery receipt.
 type pushOutcome struct {
 	devices, reachable, kept int
 	held                     string
+	dropped                  string
 }
 
 // reason is why nothing took the push now ("" when a device did): "no_device" when no device could take it,
@@ -109,10 +111,11 @@ func (h *Hub) notifyDoneUnder(owner, kind, machineID, machine, sessionID, title,
 		h.emitToExtensions(owner, "agent.finished", map[string]any{"machine_id": machineID, "machine": machine, "session_id": sessionID, "title": title})
 	}
 	policy.manager, policy.title, policy.body = owner, title, text
-	pushSelected, pushReachable, heldReason := h.push.sendFromPolicy(owner, policy, build, collapseID, wants.fn(), wants.quiet(), nil, sent)
+	pushSelected, pushReachable, heldReason, tracker := h.push.sendFromPolicyTracked(owner, policy, build, collapseID, wants.fn(), wants.quiet(), nil, sent, true, h.pushZeroAccepted)
 	var ws wsReach
 	if heldReason == "" {
 		ws = h.notifyWSFrom(owner, kind, build, wants.fn(), wants.quiet())
+		tracker.setLiveDelivered(ws.liveDelivered)
 	}
 	return pushOutcome{devices: pushSelected + ws.selected, reachable: pushReachable + ws.reachable, kept: ws.kept, held: heldReason}
 }
@@ -148,12 +151,17 @@ func (h *Hub) notifyReply(owner, machineID, machine, sessionID, title, text stri
 // quiet for 12 hours after it rang): reminders of the same question merge, a new question of the same agent rings.
 // "" (an older manager) keys by the session and what it asks. Returns the held reason when suppressed.
 func (h *Hub) notifyReplyKeyed(owner, machineID, machine, sessionID, title, text, key string) string {
+	return h.notifyReplyFor(owner, "", machineID, machine, sessionID, title, text, key)
+}
+
+func (h *Hub) notifyReplyFor(owner, notificationID, machineID, machine, sessionID, title, text, key string) string {
 	build := func(l i18n.Lang) map[string]any { return donePayloadIn(l, machineID, machine, sessionID, title, text) }
 	wants := pushWants{Kind: "input"}
-	policy := pushPolicy{kind: assistantwire.NotifyReply, level: assistantwire.LevelP0, relatedKey: replyKey(sessionID, text, key), title: title, body: text}
-	_, _, heldReason := h.push.sendFromPolicy(owner, policy, build, "", wants.fn(), wants.quiet(), nil, nil)
+	policy := pushPolicy{kind: assistantwire.NotifyReply, level: assistantwire.LevelP0, relatedKey: replyKey(sessionID, text, key), notificationID: notificationID, title: title, body: text, gateClass: assistantwire.PushGateUrgent}
+	_, _, heldReason, tracker := h.push.sendFromPolicyTracked(owner, policy, build, "", wants.fn(), wants.quiet(), nil, nil, true, h.pushZeroAccepted)
 	if heldReason == "" {
-		h.notifyWSFrom(owner, "reply", build, wants.fn(), wants.quiet())
+		ws := h.notifyWSFrom(owner, "reply", build, wants.fn(), wants.quiet())
+		tracker.setLiveDelivered(ws.liveDelivered)
 	}
 	return heldReason
 }
@@ -185,6 +193,10 @@ func (h *Hub) notifyDecide(owner, machineID, machine, sessionID, title, text str
 // card list as stale, and a decision is never in that list) and records withdraw-capable devices under TodoAskCardID so
 // EventFleetResolved(todo-ask:<id>) recalls it (#13916).
 func (h *Hub) notifyDecideKeyed(owner, machineID, machine, sessionID, title, text string, todo assistantwire.NotifyTodo, relatedKey string) string {
+	return h.notifyDecideFor(owner, "", machineID, machine, sessionID, title, text, todo, relatedKey)
+}
+
+func (h *Hub) notifyDecideFor(owner, notificationID, machineID, machine, sessionID, title, text string, todo assistantwire.NotifyTodo, relatedKey string) string {
 	key := strings.TrimSpace(relatedKey)
 	if _, id, _, ok := structuredPushKeyParts(key); !ok || id != todo.ID {
 		// One key a round: the same decision does not ring twice in 12 hours, but a new round of it (asked again) does.
@@ -218,10 +230,11 @@ func (h *Hub) notifyDecideKeyed(owner, machineID, machine, sessionID, title, tex
 	}
 	wants := pushWants{Kind: "input"}
 	sum := sha256.Sum256([]byte("todo_decide\x00" + todo.ID))
-	policy := pushPolicy{kind: assistantwire.NotifyDecide, level: assistantwire.LevelP0, relatedKey: key, title: title, body: text}
-	_, _, heldReason := h.push.sendFromPolicy(owner, policy, build, "td_"+hex.EncodeToString(sum[:12]), wants.fn(), wants.quiet(), nil, sent)
+	policy := pushPolicy{kind: assistantwire.NotifyDecide, level: assistantwire.LevelP0, relatedKey: key, notificationID: notificationID, title: title, body: text, gateClass: assistantwire.PushGateDecision}
+	_, _, heldReason, tracker := h.push.sendFromPolicyTracked(owner, policy, build, "td_"+hex.EncodeToString(sum[:12]), wants.fn(), wants.quiet(), nil, sent, true, h.pushZeroAccepted)
 	if heldReason == "" {
-		h.notifyWSFrom(owner, "assistant", build, wants.fn(), wants.quiet())
+		ws := h.notifyWSFrom(owner, "assistant", build, wants.fn(), wants.quiet())
+		tracker.setLiveDelivered(ws.liveDelivered)
 	}
 	return heldReason
 }
@@ -244,6 +257,10 @@ func (h *Hub) notifyInteractionAt(owner string, ix proto.Interaction, machine st
 // where the card's push went: the devices it was handed to (push routes and ws_notify connections), the ones that could
 // take it, the offline ones that keep it, or the reason it was held.
 func (h *Hub) notifyInteractionHinted(owner string, ix proto.Interaction, machine string, linkCovered bool, level, key, depth, track string) pushOutcome {
+	return h.notifyInteractionFor(owner, "", ix, machine, linkCovered, level, key, depth, track, "")
+}
+
+func (h *Hub) notifyInteractionFor(owner, notificationID string, ix proto.Interaction, machine string, linkCovered bool, level, key, depth, track string, gateClass assistantwire.PushGateClass) pushOutcome {
 	switch level {
 	case assistantwire.LevelP0, assistantwire.LevelP1, assistantwire.LevelP2:
 	default:
@@ -268,25 +285,28 @@ func (h *Hub) notifyInteractionHinted(owner string, ix proto.Interaction, machin
 	var (
 		selected, reachable int
 		heldReason          string
+		tracker             *pushDeliveryTracker
 		ws                  wsReach
 	)
 	if ix.Kind == proto.IxElicitation {
 		// Only what can show an MCP form or link: the phones that registered for one (#2433; a tap opens the card,
 		// the push has no buttons) and the connections that declared it.
-		policy := pushPolicy{kind: assistantwire.NotifyInput, level: level, relatedKey: key, title: summary, depth: depth, track: track}
-		selected, reachable, heldReason = h.push.sendCard(owner, policy, build, ix.ID, wants.fn(), wants.quiet(), takesElicitation)
+		policy := pushPolicy{kind: assistantwire.NotifyInput, level: level, relatedKey: key, notificationID: notificationID, title: summary, depth: depth, track: track, gateClass: gateClass}
+		selected, reachable, heldReason, tracker = h.push.sendCardTracked(owner, policy, build, ix.ID, wants.fn(), wants.quiet(), takesElicitation, true, h.pushZeroAccepted)
 		if heldReason == "" {
 			ws = h.notifyWSFrom(owner, "interaction", build, wants.fn(), wants.quiet(), "elicitation")
+			tracker.setLiveDelivered(ws.liveDelivered)
 		}
 	} else {
 		// A card owner's Persona Link summary rings for: "Phone Muted" holds it back while one of owner's Persona Link
 		// desktops is there too (desktops.go); which cards those are is owner's to say. The desktop app's online check
 		// follows in sendCard and notifyWSFrom.
 		fn := alertWanted(wants.fn(), linkCovered && h.linkDesktopOnline(owner))
-		policy := pushPolicy{kind: assistantwire.NotifyInput, level: level, relatedKey: key, title: summary, depth: depth, track: track}
-		selected, reachable, heldReason = h.push.sendCard(owner, policy, build, ix.ID, fn, wants.quiet(), nil)
+		policy := pushPolicy{kind: assistantwire.NotifyInput, level: level, relatedKey: key, notificationID: notificationID, title: summary, depth: depth, track: track, gateClass: gateClass}
+		selected, reachable, heldReason, tracker = h.push.sendCardTracked(owner, policy, build, ix.ID, fn, wants.quiet(), nil, true, h.pushZeroAccepted)
 		if heldReason == "" {
 			ws = h.notifyWSFrom(owner, "interaction", build, fn, wants.quiet())
+			tracker.setLiveDelivered(ws.liveDelivered)
 		}
 	}
 	return pushOutcome{devices: selected + ws.selected, reachable: reachable + ws.reachable, kept: ws.kept, held: heldReason}
@@ -382,13 +402,16 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 	sent, capable := h.webPushNotify(kind, required, wantsOn, msgIn) // the browsers with no page open (webpush.go)
 	reach.selected += sent
 	reach.reachable += capable
+	reach.liveDelivered = len(live) > 0 || sent > 0
 	return reach
 }
 
-// wsReach is where notifyWSFrom put one notify event: selected and reachable as it says, and kept, the devices
-// that keep it for their next connection (offline or rejected by every eligible socket).
+// wsReach is where notifyWSFrom put one notify event: selected and reachable as it says, kept for offline devices
+// buffered in the notify ring, and liveDelivered when at least one live ws_notify socket accepted it or Web Push
+// dispatched to a subscribed browser.
 type wsReach struct {
 	selected, reachable, kept int
+	liveDelivered             bool
 }
 
 func notifyMessage(kind string, payload map[string]any) map[string]any {

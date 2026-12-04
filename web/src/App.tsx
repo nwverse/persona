@@ -21,6 +21,7 @@ import { paneRoute, resolveTab, tabOfSessionLink, tabPagePane } from "./lib/herd
 import { askTeamWorker, isWorker } from "./lib/team";
 import { foldsUnderMachine } from "./lib/child-sessions";
 import { foldsUnder, isSide, sideFoldOn } from "./lib/side-fold";
+import { isAside } from "./lib/conversation-origins";
 import { askSide } from "./lib/side-panel";
 import { resolveSessionLink, sessionLinkRoute, type SessionLink } from "./lib/session-link";
 import { engineSwitchHome } from "./lib/engine-switch";
@@ -34,13 +35,13 @@ import { ConnectionPill } from "./views/ConnectionPill";
 import { NARROW, useKeyboardFrame, useMedia } from "./lib/viewport";
 import { usePhoneNavMode } from "./lib/phone-nav";
 import { connect, disconnect, getState, reset, subscribe, type State, useHubUnreachable, useStore } from "./lib/store";
-import { watchRoster } from "./lib/managers";
-import { useChosenManager } from "./lib/manager-choice";
+import { currentRoster, managerOf, onRoster, watchRoster } from "./lib/managers";
+import { onManagerChoice, shownManager, useChosenManager } from "./lib/manager-choice";
 import { startOutboxRechecks } from "./lib/outbox";
 import { formatDate, t } from "./i18n";
 import { Button, Collapse, cx, EASE, IconButton, Loading, Spinner, Toasts } from "./ui/atoms";
 import { focusables, trapTabIn } from "./ui/overlay";
-import { Empty } from "./views/session/files/empty";
+import { Empty } from "./ui/Empty";
 import { AgentsPage } from "./views/AgentsPage";
 import { ChatView } from "./views/chat/ChatView";
 import { preloadCloseout } from "./views/chat/closeout-chunks";
@@ -59,7 +60,7 @@ import { closeHelp, useHelpOpen } from "./lib/shortcut-help";
 import { closePalette, openPalette, usePalette } from "./lib/palette";
 import { sidebarRail, sidebarShown, useLayout } from "./lib/layout";
 import { useMacChromeMode } from "./lib/mac-chrome";
-import { useSidebarTransition, type MacContourDriver, type SidebarMode } from "./lib/sidebar-transition";
+import { useSidebarTransition, type MacContourDriver, type SidebarMode, preloadSidebarMotion } from "./lib/sidebar-transition";
 import { MacBayTools, MacMainContour } from "./views/MacChrome";
 import { SIDEBAR_LABEL, useShortcuts } from "./lib/use-shortcuts";
 import { Sidebar, SidebarRail } from "./views/Sidebar";
@@ -75,14 +76,23 @@ import { AttentionSignals } from "./lib/attention-signals";
 import { clearDesktopIsland, DesktopIslandSignals } from "./lib/desktop-island";
 import { TextLookupHost } from "./text-lookup/host";
 import { openStartPage } from "./lib/start-page";
-import { conversationRoute } from "./lib/conversation-page";
+import { conversationRoute, spacePage } from "./lib/conversation-page";
 import { useTrackTitle } from "./lib/tracks";
-import { healthReadOnly } from "./lib/health-archive";
+import { healthModuleOff, healthReadOnly } from "./lib/health-archive";
 import { connectModuleHub, moduleExtensionAt, moduleTitle, useModuleStates } from "./core/module-host";
 import { ModuleExtensionPage, ModulePage } from "./core/ModulePage";
 
-// The feature modules follow the hub's hello (its features say which it serves): docs/web/web.md "Modules".
-connectModuleHub(getState, subscribe);
+connectModuleHub(getState, subscribe, {
+  read: () => {
+    const manager = managerOf(currentRoster(), shownManager());
+    return manager?.online ? manager.module_features : undefined;
+  },
+  subscribe: (listener) => {
+    const offRoster = onRoster(listener);
+    const offChoice = onManagerChoice(listener);
+    return () => { offRoster(); offChoice(); };
+  },
+});
 
 // The pages a first screen doesn't need load when they are opened (#1996), or as a link to their route is reached
 // (lib/lazy-page.ts); "Chat", Persona and "Overview" stay in the main bundle (the extensions' page too: the sidebar already has
@@ -90,6 +100,9 @@ connectModuleHub(getState, subscribe);
 // The sign-in page is only for a browser that isn't signed in yet (#4603): every load after that would carry it on the
 // first screen for nothing. Its chunk (and its words, the login namespace) loads when it is drawn.
 const Login = lazyPage(() => import("./views/Login").then((m) => m.Login));
+// the folded sidebar unfolding over the page while the pointer rests on the rail (views/SidebarPeek.tsx)
+// (fetched when a pointer first comes onto the rail, which a peek has to rest on anyway; the idle tier has no room)
+const SidebarPeek = lazyPage(() => import("./views/SidebarPeek").then((m) => m.default));
 const AgentsView = lazyPage(() => import("./views/agents/AgentsView").then((m) => m.AgentsView), { routes: ["agents"] });
 const AgentArchives = lazyPage(() => import("./views/agents/AgentArchives").then((m) => m.AgentArchives), { routes: ["agent-archives"] });
 const CompareRuns = lazyPage(() => import("./views/CompareRuns").then((m) => m.CompareRuns), { routes: ["compare"] });
@@ -195,6 +208,9 @@ function openWorkspaceInTree(target: WorkspaceTarget) {
 // screen's chunk (docs/lessons/web.md #10226). The cost is development only: under `npm run dev` an edit to
 // lib/todo-triage.ts changes App's exports, so the page reloads where it used to refresh in place.
 export { openMergePRs, supersededFailedStarts, triage } from "./lib/todo-triage";
+
+// What the desktop app's tray can start (#21379): its own chunk, loaded only in an app that has the bridge's setLive.
+if (typeof window !== "undefined" && window.personaDesktop?.setLive) void import("./lib/desktop-live-offers").then((m) => m.startDesktopOffers());
 
 export function App() {
   const [authed, setAuthed] = useState(() => !linked?.token && Boolean(getToken()));
@@ -351,6 +367,8 @@ function pageTarget(s: State, route: Route): PageTarget | undefined {
     return { link: undefined, to: "", mid: route.mid, sid: pane?.sid };
   }
   if (route.name !== "session") return undefined;
+  // A page's link: the address, and the machine whose rows it opens.
+  const go = (to: string, mid = route.mid, sid?: string): PageTarget => ({ link: undefined, to, mid, sid });
   // A compact card, explicit standalone page ("Open as page"), or message link opens this conversation directly.
   const exact = (): PageTarget => ({ link: "exact", to: "", mid: route.mid, sid: route.sid });
   // An outbox refusal names the pane to open, even when its chat normally redirects to Assistant or a parent.
@@ -358,18 +376,34 @@ function pageTarget(s: State, route: Route): PageTarget | undefined {
   // Deep link to an embedded subagent (`<parent>@<agent>`): open its parent session + subagent detail panel (#14323).
   const sub = splitSubagentLink(route.sid);
   if (sub) {
-    if (route.at || route.standalone) return exact();
     const parentRow = pageRows(s, route.mid).find((r) => r.session_id === sub.parent);
+    // A stored Health parent whose module is off opens its read-only archive even for a message or standalone link:
+    // the subagent panel has no writer to embed there.
+    if (parentRow?.assistant && parentRow.space && healthReadOnly(parentRow.space)) return go(routePath(spacePage(parentRow.space, sub.parent, route.at)));
+    // Cold start with the module off: wait for the parent row rather than mount the writer chat on a full-UUID link.
+    if (!parentRow && !s.loaded && healthModuleOff(true)) return go("");
+    if (route.at || route.standalone) return exact();
     const dest = parentRow?.assistant
       ? conversationRoute(route.mid, sub.parent, s.sessions, s.assistant, parentRow)
       : { ...route, sid: sub.parent };
-    return { link: undefined, to: routePath(dest), mid: route.mid, sid: undefined, parent: sub.parent, subagent: { mid: route.mid, sid: route.sid } };
+    return { ...go(routePath(dest)), parent: sub.parent, subagent: { mid: route.mid, sid: route.sid } };
   }
   const rows = pageRows(s, route.mid);
   const row = rows.find((r) => r.session_id === route.sid);
+  // Cold start with the Health module off: a full-UUID link settles "exact" below and would mount the writer chat
+  // before the row that proves it a stored Health conversation arrives. Wait for the rows first (#13403).
+  if (!row && !s.loaded && healthModuleOff(true)) return go("");
+  // a Persona conversation's side chat (lib/side-chat.ts): the conversation it was asked from, the side in its Side
+  // sessions panel (landed at a message link's message), as an Agent's side session opens (sideTarget)
+  const asideParent = row && isAside(row) && !route.standalone ? row.folded_under || row.origin_ref : undefined;
+  if (row && asideParent && asideParent !== row.session_id) {
+    const parentRow = rows.find((r) => r.session_id === asideParent);
+    return { ...go(routePath(conversationRoute(route.mid, asideParent, s.sessions, s.assistant, parentRow))), sid: undefined, parent: asideParent, side: row.session_id };
+  }
   // a Persona conversation's `/s/…` link (a push, a copied address): its own page, which draws its plan cards, questions
-  // and tasks; the agent chat here shows none of them
-  if (row?.assistant && !route.at) return { link: undefined, to: routePath(conversationRoute(route.mid, route.sid, s.sessions, s.assistant, row)), mid: route.mid, sid: undefined };
+  // and tasks; the agent chat here shows none of them. A stored Health conversation whose module is off keeps this
+  // move for a message link too: the read-only archive opens at that message, never the writer chat.
+  if (row?.assistant && (!route.at || (row.space && healthReadOnly(row.space)))) return go(routePath(route.at && row.space ? spacePage(row.space, route.sid, route.at) : conversationRoute(route.mid, route.sid, s.sessions, s.assistant, row)));
   // a lead's worker's (#5180): the lead's page, the worker in its Team panel
   const worker = workerTarget(rows, route.mid, row, inWorkView(route));
   if (worker && !route.standalone) return worker;
@@ -380,17 +414,20 @@ function pageTarget(s: State, route: Route): PageTarget | undefined {
   const parent = row ? foldsUnder(row) : undefined;
   const parentMid = row ? foldsUnderMachine(row) : route.mid;
   if (parent && !(parentMid === route.mid && parent === route.sid)) {
-    if (route.at || route.standalone) return exact();
     const parentRow = pageRows(s, parentMid).find((r) => r.session_id === parent);
+    // A Health parent whose module is off keeps the read-only archive even through a folded child's message link.
+    if (parentRow?.assistant && parentRow.space && healthReadOnly(parentRow.space)) return go(routePath(spacePage(parentRow.space, parent, route.at)), parentMid);
+    if (!parentRow && !s.loaded && healthModuleOff(true)) return go("");
+    if (route.at || route.standalone) return exact();
     const dest = parentRow?.assistant
       ? conversationRoute(parentMid, parent, s.sessions, s.assistant, parentRow)
       : withWorkView({ name: "session", mid: parentMid, sid: parent }, inWorkView(route));
-    return { link: undefined, to: routePath(dest), mid: parentMid, sid: undefined, parent, subagent: { mid: route.mid, sid: route.sid } };
+    return { ...go(routePath(dest), parentMid), parent, subagent: { mid: route.mid, sid: route.sid } };
   }
   // an earlier session of a conversation that moved between Claude Code and Codex (#5054): the conversation's own row,
   // whose chat reads that session's stretch in its place
   const home = engineSwitchHome(rows, route.sid);
-  if (home) return route.at ? exact() : { link: undefined, to: routePath(withWorkView({ name: "session", mid: route.mid, sid: home.session_id }, inWorkView(route))), mid: route.mid, sid: undefined };
+  if (home) return route.at ? exact() : go(routePath(withWorkView({ name: "session", mid: route.mid, sid: home.session_id }, inWorkView(route))));
   // an old `/s/…` link of a pane in a tab becomes that tab's `/t/…`
   const tab = tabOfSessionLink(rows, route);
   // a `/s/…` link with only the front of an id (the 8-character ones shown everywhere, #2464): the whole id's link;
@@ -501,6 +538,14 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   const a11y = drawerA11y(narrow, drawer);
   // folded to its icons on a wide screen (⌘⌥B, kept in this browser); a narrow screen keeps the full drawer
   const rail = !narrow && sidebarRail(layout);
+  const [peek, setPeek] = useState(false);
+  if (peek && !rail) setPeek(false);
+  // folded away by a press or Esc while the pointer is on the rail: it unfolds again only once the pointer has left it
+  const peekMuted = useRef(false);
+  const onPeek = useCallback((on: boolean) => {
+    if (!on) peekMuted.current = false;
+    else if (!peekMuted.current) setPeek(true);
+  }, []);
   const macChrome = useMacChromeMode();
   const macWindowed = macChrome === "windowed" && !narrow;
   const sidebarMode: SidebarMode = rail ? "rail" : sidebarShown(layout) ? "expanded" : "hidden";
@@ -650,7 +695,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
       // Health's existing data stays in the default panel without its module (including a core-only build), rather
       // than depending on the optional Space Conversations extension or opening an editable new-conversation home.
       const archive = healthReadOnly(route.slug);
-      main = route.sid || route.fresh || archive ? <Space key={`${route.slug}/${route.sid ?? "home"}`} slug={route.slug} sid={route.sid} fresh={route.fresh || archive} onToggleSidebar={toggle} /> : <SpaceExtensionEntry slug={route.slug} />;
+      main = route.sid || route.fresh || archive ? <Space key={`${route.slug}/${route.sid ?? "home"}`} slug={route.slug} sid={route.sid} fresh={route.fresh || archive} at={route.at} onToggleSidebar={toggle} /> : <SpaceExtensionEntry slug={route.slug} />;
       break;
     }
     case "track-new":
@@ -745,6 +790,9 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
         ref={drawerBox}
         id={sidebarId}
         data-sidebar-column
+        // the pointer's approach loads the fold's motion (lib/sidebar-transition.ts), before any press of its button
+        onPointerEnter={preloadSidebarMotion}
+        onFocus={preloadSidebarMotion}
         role={a11y.modal ? "dialog" : undefined}
         aria-modal={a11y.modal || undefined}
         aria-label={a11y.modal ? SIDEBAR_LABEL : undefined}
@@ -792,8 +840,15 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
                   : "w-full",
             )}
           >
-            <SidebarRail route={route} onSearch={() => openPalette("jump")} onNewAgent={openNewAgent} hideCollapse={macWindowed} />
+            <SidebarRail route={route} onSearch={() => openPalette("jump")} onNewAgent={openNewAgent} hideCollapse={macWindowed} onPeek={onPeek} />
           </div>
+        )}
+        {rail && peek && !sidebarAnimating && (
+          <Suspense fallback={null}>
+            <SidebarPeek onClose={(muted) => { peekMuted.current = muted; setPeek(false); }}>
+              <Sidebar route={route} onSearch={searchFromSidebar} onNewAgent={openNewAgent} workspaceActions={workspaceActions} hideCollapse={macWindowed} />
+            </SidebarPeek>
+          </Suspense>
         )}
         {!narrow && !rail && sidebarShown(layout) && <SidebarResize column={sidebarId} />}
       </div>

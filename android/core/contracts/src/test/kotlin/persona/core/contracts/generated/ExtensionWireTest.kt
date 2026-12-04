@@ -87,6 +87,15 @@ class ExtensionWireTest {
         "CloudProviders" to ExtensionCloudProviders.serializer(),
         "CloudSnapshotList" to ExtensionCloudSnapshotList.serializer(),
         "CloudSnapshots" to ExtensionCloudSnapshots.serializer(),
+        "CodeIntelError" to ExtensionCodeIntelError.serializer(),
+        "CodeIntelHoverResult" to ExtensionCodeIntelHoverResult.serializer(),
+        "CodeIntelLocationsResult" to ExtensionCodeIntelLocationsResult.serializer(),
+        "CodeIntelPositionParams" to ExtensionCodeIntelPositionParams.serializer(),
+        "CodeIntelQuery" to ExtensionCodeIntelQuery.serializer(),
+        "CodeIntelState" to ExtensionCodeIntelState.serializer(),
+        "CodeIntelStatusResult" to ExtensionCodeIntelStatusResult.serializer(),
+        "CodeIntelSymbolsResult" to ExtensionCodeIntelSymbolsResult.serializer(),
+        "CodeIntelligenceItem" to ExtensionCodeIntelligenceItem.serializer(),
     )
 
     @Suppress("UNCHECKED_CAST")

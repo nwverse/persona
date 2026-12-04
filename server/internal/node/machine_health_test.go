@@ -91,7 +91,7 @@ func TestSessionStartRefusedOutOfProcesses(t *testing.T) {
 		t.Fatalf("want a %s refusal, got %v", proto.MachineUnhealthy, err)
 	}
 	var data map[string]any
-	if json.Unmarshal(re.Data, &data) != nil || data["reason"] != proto.ProblemProcesses || data["used"] != float64(2666) ||
+	if json.Unmarshal(re.Data, &data) != nil || data["reason"] != string(proto.ProblemProcesses) || data["used"] != float64(2666) ||
 		data["limit"] != float64(2666) || data["culprit"] != "Helper" || data["delivered"] != "none" {
 		t.Fatalf("refusal data = %s", re.Data)
 	}
@@ -114,7 +114,7 @@ func TestStartHealthRefusal(t *testing.T) {
 		problems []proto.MachineProblem
 		disk     map[string]proto.MachineProblem
 		cwd      string
-		refused  string // the reason, "" for none
+		refused  proto.MachineProblemKind // the reason, "" for none
 	}{
 		{"nothing wrong", nil, nil, "/data/app", ""},
 		{"warnings only", []proto.MachineProblem{lowDisk, {Kind: proto.ProblemOpenFiles, Severity: proto.ProblemWarning, Used: 930, Limit: 1024}}, nil, "/data/app", ""},
@@ -131,12 +131,13 @@ func TestStartHealthRefusal(t *testing.T) {
 			n, _ := testNode(t)
 			fakeHealth(n, c.problems, c.disk)
 			err := n.startHealthRefusal(ctx, c.cwd)
-			got := ""
+			var got proto.MachineProblemKind
 			var re *rpc.Error
 			if errors.As(err, &re) {
 				var data map[string]any
 				_ = json.Unmarshal(re.Data, &data)
-				got, _ = data["reason"].(string)
+				reason, _ := data["reason"].(string)
+				got = proto.MachineProblemKind(reason)
 			} else if err != nil {
 				t.Fatalf("not a coded refusal: %v", err)
 			}

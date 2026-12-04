@@ -113,6 +113,8 @@ TABLE = (
         (("spec/fixtures/*",), ()),
         # test_gen_tokens.py and test_gen_icon_meanings.py, in the suites below.
         (("spec/tokens/*", "spec/icons/*"), ()),
+        # test_cross_client_tracking.py, in the suites below.
+        (("spec/cross-client-tracking.yaml",), ()),
         (("server/internal/*/*", "server/cmd/*/*", "server/plugins/*/*", "server/scripts/*/*"), ("go-package",)),
         # A file directly in server/plugins/ is the plugins package, which the repo-wide guards run.
         (("server/plugins/*",), ()),
@@ -153,14 +155,23 @@ TABLE = (
     # wire lists in protocol.md and extensions.md, whose code side is in proto, hub, extension and the manifest schema.
     (
         (("docs/*", "*.md"), ("scripts/test/test_doc_paths.py", "scripts/test/test_doc_go_paths.py",
-                              "scripts/test/test_doc_sections.py", "scripts/test/test_doc_wire.py")),
+                              "scripts/test/test_doc_sections.py", "scripts/test/test_doc_wire.py",
+                              "scripts/test/test_principle_count.py", "scripts/ci/test_docs_english_ratchet.py")),
         (("server/internal/proto/*", "server/internal/hub/*", "server/internal/extension/*",
           "schema/extension/manifest.schema.json"), ("scripts/test/test_doc_wire.py",)),
     ),
     # AGENTS.md is CLAUDE.md through a symlink (#12723): the test reads how git records both, so either one's change
     # runs it, on top of the doc suites above.
     (
-        (("AGENTS.md", "CLAUDE.md"), ("scripts/test/test_agents_md.py",)),
+        (("AGENTS.md", "CLAUDE.md", "docs/lessons/common.md"),
+         ("scripts/test/test_agents_md.py", "scripts/ci/test_claude_md_size_ratchet.py")),
+    ),
+    # Scripts and workflows never run `simctl create` / `simctl boot`, `-destination name=` or `pkill -f mock_hub` outside
+    # sim-boot.sh and the hosted Apple CI helpers (#22564). It skips test_* files, as this does.
+    (
+        (("name:test_*",), ()),
+        (("*.sh", "*.bash", "*.zsh", "*Makefile", "*.mk", ".github/workflows/*", ".github/actions/*", "scripts/*"),
+         ("scripts/test/test_banned_commands.py",)),
     ),
     # The name freezes (docs/server/architecture.md "Registering a domain's entries", #12844): test_name_freezes.py
     # runs the archguard test that reads the central lists' names and their files, and mock_hub_switches.py takes its
@@ -169,6 +180,13 @@ TABLE = (
         (("server/internal/archguard/central_lists_test.go", "server/internal/archguard/testdata/central_lists/*"),
          ("scripts/test/test_name_freezes.py",)),
         (("scripts/test/name_freezes.py",), ("scripts/mock/test_mock_hub.py",)),
+    ),
+    # The assistant root ratchet's allowances (docs/server/architecture.md "The assistant root package", #22545):
+    # test_assistant_root_pending.py reads the names through the archguard test and the committed lists, and
+    # assistant_root_pending.py borrows name_freezes.py's open-PR reading.
+    (
+        (("server/internal/archguard/assistant_root_test.go", "server/internal/archguard/testdata/assistant_root*",
+          "scripts/test/name_freezes.py"), ("scripts/test/test_assistant_root_pending.py",)),
     ),
     # The domain slice scaffold (scripts/gen/new_domain_slice.py, #15179): test_new_domain_slice.py compiles and tests what
     # it writes against the domain kit and the rules, and compares the golden, so a change to any of them runs it.
@@ -258,9 +276,13 @@ TABLE = (
           "scripts/ci/test_web_font_ratchet.py", "scripts/ci/test_everyday_copy_ratchet.py",
           "scripts/test/test_prompt_language_ratchet.py",
           "scripts/ci/test_web_module_boundary_ratchet.py", "scripts/ci/test_wire_types_ratchet.py",
-          "scripts/ci/test_migration_enum_check.py")),
+          "scripts/ci/test_web_token_ratchet.py",
+          "scripts/ci/test_migration_enum_check.py", "scripts/ci/test_docs_english_ratchet.py",
+          "scripts/ci/test_claude_md_size_ratchet.py")),
         (("scripts/ci/prompt_language_ratchet.py",), ("scripts/test/test_prompt_language_ratchet.py",)),
         (("scripts/ci/web_module_boundary_ratchet.py",), ("scripts/ci/test_web_module_boundary_ratchet.py",)),
+        (("scripts/ci/web_token_ratchet.py", "scripts/ci/web_e2e_wait_ratchet.py"),
+         ("scripts/ci/test_web_token_ratchet.py",)),
         (("scripts/ci/wire_types_ratchet.py", "scripts/ci/merge_wire_types.py", "scripts/ci/wire_types_baseline.json",
           "server/internal/archguard/wirecount/*"), ("scripts/ci/test_wire_types_ratchet.py",)),
         (("scripts/ci/migration_enum_baseline.json", "server/internal/db/migrations/*"),
@@ -342,6 +364,12 @@ TABLE = (
          ("scripts/test/test_counts_surfaces.py", "scripts/test/test_counts_agreement.py")),
         (("docs/plans/plan-derived-counts.md", "schema/wire/counts.schema.json", *_counts_table_files()),
          ("scripts/test/test_counts_surfaces.py",)),
+    ),
+    # Cross-client tracking matrix (#21633): validates spec/cross-client-tracking.yaml and byte-exact generation of
+    # docs/cross-client-tracking.md without binding unrelated Web files.
+    (
+        (("spec/cross-client-tracking.yaml", "docs/cross-client-tracking.md"),
+         ("scripts/ci/test_cross_client_tracking.py",)),
     ),
 )
 

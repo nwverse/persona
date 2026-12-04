@@ -1,4 +1,8 @@
 {
+  "categories_owner": "Only the owner can manage to-do categories.",
+  "categories_unavailable": "Categories are temporarily unavailable. Try again in a moment.",
+  "categories_changed": "Categories or this to-do changed. Refresh and try again.",
+  "categories_invalid": "Check the category names and rules, then try again.",
   "close_active_refused": "Task {id} cannot be closed. The user has an unfinished request in Agent “{agent}” ({activity}).",
   "latest_owner_message": "Latest owner message to this Agent: “{message}”",
   "close_active_choices": "Ask the Agent to finish or stop the follow-up, or use task_scope to adjust the completion criteria. The owner can also complete the task in the app and explicitly confirm closing despite this activity. A needs_user answer does not release this guard.",
@@ -29,5 +33,6 @@
   "reorganize_requires_v2": "Turn on New To-dos & Tasks in Labs to reorganize to-dos.",
   "topology_changed": "The to-do changed. Refresh your to-dos and try again.",
   "workspace_parent_required": "Choose a parent task.",
-  "split_children_changed": "Some to-dos from this split were moved or removed. Refresh your to-dos before splitting again."
+  "split_children_changed": "Some to-dos from this split were moved or removed. Refresh your to-dos before splitting again.",
+  "outside_decision_pending": "Answer this decision before closing or deleting it."
 }

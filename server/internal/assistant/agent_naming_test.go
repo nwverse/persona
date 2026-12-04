@@ -380,3 +380,127 @@ func TestAgentNameContextBoundsAndGolden(t *testing.T) {
 	golden(t, "agent_session_name.system", prompts.RenderAgentSessionName())
 	golden(t, "agent_session_name.input", prompts.RenderAgentSessionNameInput(prompts.AgentSessionNameInput{First: "Fix image export.", Recent: "user: Keep the image in the exported file.\nassistant: Checking the export path."}))
 }
+
+// Regression test (#22224): background auto-naming skips Agent-introduced and subagent sessions.
+func TestAgentNameSkipsAgentIntroducedAndSubagent(t *testing.T) {
+	now := time.Now()
+	base := proto.Session{SessionID: "s1", Title: "Claude Code", TitleSource: proto.TitleSourcePrompt, Status: proto.StatusWorking, UpdatedAt: now}
+	if !agentNameDue(Settings{}, agentNameRecord{}, base, now) {
+		t.Fatal("baseline user session should be eligible")
+	}
+
+	sub := base
+	sub.IsSubagent = true
+	if agentNameDue(Settings{}, agentNameRecord{}, sub, now) {
+		t.Fatal("subagent session must not be due for auto-naming")
+	}
+
+	intro := base
+	intro.SetAgentIntroduced(true)
+	if agentNameDue(Settings{}, agentNameRecord{}, intro, now) {
+		t.Fatal("agent_introduced session must not be due for auto-naming")
+	}
+
+	s, f, calls := namingFixture(t, func(w http.ResponseWriter, r *http.Request) { namingReply(w, "Fix export") })
+	f.setSessions("server", sub, intro)
+	if s.tryAgentName(context.Background(), "server", sub, now) || s.tryAgentName(context.Background(), "server", intro, now) {
+		t.Fatal("tryAgentName must skip subagent and agent_introduced sessions")
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("expected 0 model calls, got %d", calls.Load())
+	}
+}
+
+// Regression test (#22224): no_dialogue must not burn permanent Failures or spam retries/logs while session
+// activity is unchanged, and must name the session once new transcript activity and dialogue arrive.
+func TestAgentNameNoDialogueDefersUntilActivityWithoutBurningFailures(t *testing.T) {
+	s, f, calls := namingFixture(t, func(w http.ResponseWriter, r *http.Request) { namingReply(w, "Fix PDF export") })
+	f.items = nil // no user/assistant text dialogue yet
+
+	var logs []string
+	s.logf = func(format string, args ...any) {
+		logs = append(logs, format)
+	}
+
+	t0 := time.Now().Truncate(time.Second)
+	c := proto.Session{
+		SessionID:   "s1",
+		Title:       "Claude Code",
+		TitleSource: proto.TitleSourcePrompt,
+		Status:      proto.StatusWorking,
+		Rev:         1,
+		UpdatedAt:   t0,
+	}
+	c.SetOutputTokens(0)
+	f.setSessions("server", c)
+
+	// 1. First pass sees no_dialogue: logs once, records activity marker, keeps Failures == 0.
+	if !s.tryAgentName(context.Background(), "server", c, t0) {
+		t.Fatal("first attempt should have run")
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("model should not be called on no_dialogue, calls=%d", calls.Load())
+	}
+	if len(logs) != 1 {
+		t.Fatalf("expected 1 log on initial no_dialogue, got %d", len(logs))
+	}
+	key := agentNameKey("server", c.SessionID)
+	s.agentNames.mu.Lock()
+	rec := s.agentNames.records[key]
+	s.agentNames.mu.Unlock()
+	if rec.Failures != 0 || rec.LastFailure != "no_dialogue" || rec.NoDialogueRev != 1 || !rec.NoDialogueUpdatedAt.Equal(t0) {
+		t.Fatalf("unexpected ledger record after no_dialogue: %+v", rec)
+	}
+
+	// 2. Repeated polls with unchanged activity are deferred (even hours later) with zero retries or logs.
+	for i := 1; i <= 5; i++ {
+		if s.tryAgentName(context.Background(), "server", c, t0.Add(time.Duration(i)*time.Hour)) {
+			t.Fatalf("attempt %d retried without new session activity", i)
+		}
+	}
+	if len(logs) != 1 {
+		t.Fatalf("no_dialogue spammed logs while unchanged: %d", len(logs))
+	}
+
+	// 3. Even if activity advances > agentNamingFailureLimit times before dialogue appears, Failures stays 0
+	// (never permanently blacklisted) and repeated no_dialogue does not spam logs.
+	for step := 2; step <= agentNamingFailureLimit+2; step++ {
+		c.Rev = int64(step)
+		c.UpdatedAt = t0.Add(time.Duration(step) * time.Minute)
+		f.setSessions("server", c)
+		if !s.tryAgentName(context.Background(), "server", c, c.UpdatedAt) {
+			t.Fatalf("step %d with new Rev did not recheck", step)
+		}
+	}
+	s.agentNames.mu.Lock()
+	rec = s.agentNames.records[key]
+	s.agentNames.mu.Unlock()
+	if rec.Failures != 0 {
+		t.Fatalf("no_dialogue burned permanent Failures: %+v", rec)
+	}
+	if len(logs) != 1 {
+		t.Fatalf("repeated no_dialogue spammed logs: got %d, want 1", len(logs))
+	}
+
+	// 4. Once real dialogue arrives alongside new activity, the session is named cleanly.
+	f.items = []proto.Item{{Seq: 1, Role: "user", Kind: proto.KindText, Text: "Fix PDF image export"}}
+	c.Rev = 100
+	c.UpdatedAt = t0.Add(20 * time.Minute)
+	c.SetOutputTokens(42)
+	f.setSessions("server", c)
+	if !s.tryAgentName(context.Background(), "server", c, c.UpdatedAt) {
+		t.Fatal("session with new dialogue was not named (permanently blacklisted)")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 model call once dialogue arrived, got %d", calls.Load())
+	}
+	if got := s.agentDisplayName("server", c); got != "Fix PDF export" {
+		t.Fatalf("expected named title, got %q", got)
+	}
+	s.agentNames.mu.Lock()
+	rec = s.agentNames.records[key]
+	s.agentNames.mu.Unlock()
+	if rec.Failures != 0 || rec.LastFailure != "" || rec.NoDialogueRev != 0 {
+		t.Fatalf("expected no_dialogue fields cleared after naming: %+v", rec)
+	}
+}

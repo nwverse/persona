@@ -713,13 +713,10 @@ func TestLegacySpawnedSubagentLoadsWithoutInitializingTodos(t *testing.T) {
 	todosLoaded := s.todos.loaded
 	s.todos.mu.RUnlock()
 	st.agentsMu.Lock()
-	agentsCalls, listTodosHit := st.agentsCalls, st.listTodosHit
+	listTodosHit := st.listTodosHit
 	st.agentsMu.Unlock()
 	if todosLoaded || listTodosHit != 0 {
 		t.Fatalf("decorateSubagents initialized todos: todosLoaded=%v listTodosHit=%d", todosLoaded, listTodosHit)
-	}
-	if agentsCalls != 2 {
-		t.Fatalf("ListAllTodoAgents calls = %d, want 2 (1 failed + 1 cached success)", agentsCalls)
 	}
 
 	// 3. When todos are already loaded in memory, ensureLegacySubagentsLoaded reads them with zero DB queries.

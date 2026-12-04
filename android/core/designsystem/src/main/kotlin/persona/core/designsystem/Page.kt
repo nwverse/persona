@@ -289,9 +289,10 @@ private fun PageFrame(
                 // Brief and Board reserve layout space for non-floating chrome instead of drawing scroll edges over
                 // content. Standalone dockless pages (edges = true) therefore end their viewport above the unconsumed
                 // system navigation bar (and clear of landscape side navigation bars) instead of letting scrollable
-                // rows bleed behind three-button controls. Host pages with edges = false (e.g. AssistantScreen hosting
-                // embedded ChatScreen) keep forwarding navigation via contentBottom -> LocalChromeInsets, while an
-                // opaque backing prevents bleed on dockless edges = false or embedded dockless pages.
+                // rows bleed behind three-button controls. Embedded dockless pages (edges = true with
+                // chrome.handlesNavigationBar) preserve chrome.bottom forwarding and guard the bar via PageSlot.Edges,
+                // while edges = false hosts (e.g. AssistantScreen hosting ChatScreen and ChatLinkHost) draw no edge
+                // strip over body, matching AppStyle.Glass.
                 val reserveDocklessNavigation = split == null && dock.isEmpty() && !chrome.handlesNavigationBar && edges
                 val bodyStart = if (reserveDocklessNavigation) dockStart.coerceIn(0, constraints.maxWidth) else 0
                 val bodyEnd = if (reserveDocklessNavigation) dockEnd.coerceIn(0, (constraints.maxWidth - bodyStart).coerceAtLeast(0)) else 0
@@ -331,11 +332,9 @@ private fun PageFrame(
                     ))
                 }
                 val maxGuardHeight = (constraints.maxHeight - topHeight).coerceAtLeast(0)
-                val navGuardHeight = when {
-                    split != null || dock.isNotEmpty() || reserveDocklessNavigation -> 0
-                    chrome.handlesNavigationBar -> chrome.bottom.roundToPx().coerceIn(0, maxGuardHeight)
-                    else -> navigationBottom.coerceIn(0, maxGuardHeight)
-                }
+                val navGuardHeight = if (edges && split == null && dock.isEmpty() && chrome.handlesNavigationBar) {
+                    chrome.bottom.roundToPx().coerceIn(0, maxGuardHeight)
+                } else 0
                 val navGuard = if (navGuardHeight <= 0) emptyList() else subcompose(PageSlot.Edges) {
                     Box(Modifier.fillMaxSize().background(palette.background))
                 }.map { it.measure(constraints.copy(minHeight = navGuardHeight, maxHeight = navGuardHeight)) }

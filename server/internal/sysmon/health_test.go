@@ -46,7 +46,7 @@ func TestDiskProblemThresholds(t *testing.T) {
 // Processes are a problem from 90% and critical at the limit; open files critical from 98%; no limit is no problem.
 func TestCountProblemThresholds(t *testing.T) {
 	for _, c := range []struct {
-		kind        string
+		kind        proto.MachineProblemKind
 		used, limit int64
 		want        string
 	}{

@@ -153,7 +153,7 @@ func (n *Node) startHealthRefusal(ctx context.Context, cwd string) error {
 // healthChanges are the log lines for the problems that appeared, changed severity or went away between before and
 // after (one per kind and disk), so a node log says when a computer stopped being able to run Agents and why.
 func healthChanges(before, after []proto.MachineProblem) []string {
-	key := func(p proto.MachineProblem) string { return p.Kind + " " + p.Mount }
+	key := func(p proto.MachineProblem) string { return string(p.Kind) + " " + p.Mount }
 	find := func(ps []proto.MachineProblem, k string) (proto.MachineProblem, bool) {
 		for _, p := range ps {
 			if key(p) == k {
@@ -189,6 +189,6 @@ func healthLine(p proto.MachineProblem) string {
 		}
 		return line
 	default:
-		return fmt.Sprintf("%s %d of the limit %d, %s", strings.ReplaceAll(p.Kind, "_", " "), p.Used, p.Limit, p.Severity)
+		return fmt.Sprintf("%s %d of the limit %d, %s", strings.ReplaceAll(string(p.Kind), "_", " "), p.Used, p.Limit, p.Severity)
 	}
 }

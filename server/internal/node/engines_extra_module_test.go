@@ -334,6 +334,10 @@ func TestEnginesExtraRuntimeSwitch(t *testing.T) {
 		}}, true
 	}
 	t.Cleanup(func() { extraEngines = prevExtra })
+	// node.configure below records the hub's module switch in the package's hubModules: put it back, or every later
+	// test in this process runs with all modules off (the lark gate then confirms lark-cli reads).
+	prevHub := hubModules.Load()
+	t.Cleanup(func() { hubModules.Store(prevHub) })
 
 	n, _ := testNode(t)
 	core := &watchStubHost{bareHost: bareHost{kind: host.HerdrCore}}

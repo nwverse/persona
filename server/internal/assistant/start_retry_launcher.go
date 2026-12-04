@@ -99,14 +99,34 @@ func (s *Service) retryLaunchers(ctx context.Context, m Device, t PlanTask, err 
 	if !launcherSpecificFailure(err) {
 		return nil
 	}
-	return s.launcherAlternatives(ctx, m, t)
+	alts := s.launcherAlternatives(ctx, m, t)
+	if modelRouteFailure(err) {
+		// The launcher ran, its model did not ("Unknown model ID"): the same launcher with its own default model
+		// (a launcher-only task_retry, retryOn) is the first way out, whatever family it runs (agy included).
+		if failed := s.ranLauncher(ctx, t); failed != "" && !slices.Contains(alts, failed) {
+			alts = append([]string{failed}, alts...)
+			if len(alts) > retryWithMax {
+				alts = alts[:retryWithMax]
+			}
+		}
+	}
+	return alts
+}
+
+// modelRouteFailure: err is a start its launcher refused for the model it was given (errKindModelRoute).
+func modelRouteFailure(err error) bool {
+	kind := codedLauncherErrorKind(err)
+	if kind == "" {
+		kind = classifyLauncherError(err.Error())
+	}
+	return kind == errKindModelRoute
 }
 
 // launcherAlternatives are the launchers other than t's (and except) that t may start with on m:
 // ordered agy first, then Claude family (plain claude first when m has Claude Code), then other
 // non-Codex launchers, with Codex only as a last-resort fallback (or kept last for runbook/ops
-// tasks). Read-only tasks only receive read-only-capable launchers. Unusable launchers and managed
-// launchers when personad is missing in the terminal are excluded.
+// tasks). Read-only tasks only receive read-only-capable launchers. Unusable launchers, an agy whose default model is
+// out of quota (agyDefaultModelExhausted) and managed launchers when personad is missing in the terminal are excluded.
 func (s *Service) launcherAlternatives(ctx context.Context, m Device, t PlanTask, except ...string) []string {
 	failed := s.ranLauncher(ctx, t)
 	list, known := s.launchersHere(withUnhidden(ctx, failed), m.ID)
@@ -143,6 +163,9 @@ func (s *Service) launcherAlternatives(ctx context.Context, m Device, t PlanTask
 		if _, bad := s.launcherUnusable(ctx, m.ID, name); bad {
 			return
 		}
+		if s.agyDefaultModelExhausted(ctx, m.ID, name, agent) { // the start has no model: agy's default would fail again
+			return
+		}
 		seen[name] = true
 		candidates = append(candidates, altCandidate{name: name, agent: agent, source: source})
 	}
@@ -150,7 +173,7 @@ func (s *Service) launcherAlternatives(ctx context.Context, m Device, t PlanTask
 		add("claude", "claude", "", false)
 	}
 	for _, l := range configured {
-		if startableLauncher(l.Launcher) {
+		if startableLauncher(l.Launcher) && !l.RemoteAgent { // agy on remote agents runs only when someone picks it
 			add(l.Name, l.AgentType, l.Source, compat.Source(l.Source) == "persona")
 		}
 	}

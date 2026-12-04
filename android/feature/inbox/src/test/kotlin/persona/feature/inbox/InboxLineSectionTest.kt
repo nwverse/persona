@@ -84,7 +84,7 @@ class InboxLineSectionTest {
         assertEquals(null, landing.pending)
         landing.drawn = 1
         rule.onNodeWithText("Parent", substring = true).performClick()
-        assertEquals(persona.core.domain.inbox.InboxBar.Landing("done", false), landing.pending)
+        assertEquals(persona.core.domain.inbox.InboxBar.Landing("done"), landing.pending)
     }
 
     @Test fun unlinkTargetsThePairSLowerItemRefreshesAndShowsTheExactSuccessWords() {

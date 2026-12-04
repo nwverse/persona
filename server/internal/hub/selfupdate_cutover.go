@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/operations/backup"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -18,6 +20,7 @@ import (
 )
 
 var hubCutoverRegistry = installupgrade.HubMigrationRegistry
+var hubCutoverCompatibility = db.CurrentCompatibility
 
 var publishedManagerPredecessor = sync.OnceValue(func() int64 {
 	raw, err := installupgrade.PublishedHubPolicy()
@@ -32,13 +35,16 @@ var publishedManagerPredecessor = sync.OnceValue(func() int64 {
 	return from
 })
 
-// Independent Managers follow a confirmed package and supervise their own database cutover. Their machines
-// cannot be prerequisites for clearing the Hub's pending switch and authorizing that package.
-func (u *updater) controlledConfirmationMachines(online []string) []string {
-	return slices.DeleteFunc(online, func(machine string) bool {
-		owner := u.h.machineOwner(machine)
-		return owner != devicesOwner && owner != unknownMachineOwner
-	})
+// The Hub restarts its child or service-bound Manager during a controlled switch. Its authenticated
+// hello comes after the Manager opens its stores, even when it has no Nodes to reconnect.
+func (h *Hub) builtinManagerReady(version string) bool {
+	if !h.cfg.Assistant.StartsBuiltin() && !h.cfg.Assistant.ServiceBound() {
+		return true
+	}
+	h.bus.mu.Lock()
+	defer h.bus.mu.Unlock()
+	c := h.bus.current[busAssistant]
+	return c != nil && c.presence.Version == version
 }
 
 func (u *updater) loadStartupConfig() (*Config, error) {
@@ -64,6 +70,15 @@ func (u *updater) prepareControlled(p *update.Pending, plan installupgrade.Cutov
 	intent = intent.WithCutover(plan, p.ToBuild)
 	id, err := state.BeginCutover(intent, func(id installupgrade.AttemptID) error {
 		p.ControlledAttempt = id.String()
+		if p.Development != nil {
+			path := update.DevelopmentAdoptionPath(u.dir)
+			if err := update.Save(path, p); err != nil {
+				return err
+			}
+			if err := secretkey.SyncDir(filepath.Dir(path)); err != nil {
+				return err
+			}
+		}
 		if err := update.Save(update.PendingPath(u.dir), p); err != nil {
 			return err
 		}
@@ -74,6 +89,7 @@ func (u *updater) prepareControlled(p *update.Pending, plan installupgrade.Cutov
 			status, inspectErr := state.Inspect()
 			if inspectErr == nil && status.Phase() == installupgrade.NoAttempt() {
 				u.clearFailedControlled()
+				update.ClearDevelopmentAdoption(u.dir, *p)
 			}
 			return errors.Join(err, inspectErr)
 		}
@@ -146,8 +162,8 @@ func (u *updater) failedControlledStart(p update.Pending, cause error) error {
 	return errors.Join(installupgrade.ErrInstallState, cause, err)
 }
 
-func (u *updater) executeControlled(p update.Pending) (func(), error) {
-	ctx, cancel := context.WithTimeout(context.Background(), hubedge.ControlledActivateWait-30*time.Second)
+func (u *updater) executeControlled(ctx context.Context, p update.Pending) (func(), error) {
+	ctx, cancel := context.WithTimeout(ctx, hubedge.ControlledActivateWait-installupgrade.CutoverStartupReserve)
 	defer cancel()
 	state := installState(u.dir).InLanguage(u.h.userLang())
 	status, err := state.Inspect()
@@ -171,11 +187,23 @@ func (u *updater) executeControlled(p update.Pending) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	target := func(part string) (backup.Target, error) { return controlledDatabaseTarget(u.h.cfg, part) }
+	parts := []string{db.HubMigrationTrack().String()}
+	if builtin {
+		parts = append(parts, db.ManagerMigrationTrack().String())
+	}
+	var targets []backup.Target
+	for _, part := range parts {
+		target, err := controlledDatabaseTarget(cfg, part)
+		if err != nil {
+			return nil, err
+		}
+		targets = append(targets, target)
+	}
 	// There are no HTTP listeners during the stopped backup. Replay the safe progress after loading the old
 	// Hub's event log, so clients that were disconnected can see the completed backup and the new phase.
 	var progress []int
-	err = state.ExecuteCutover(ctx, status.AttemptID(), hubCutoverRegistry(), target, archive, func(percent int) {
+	programs := append([]update.Swapped{{Target: p.Target, Prev: p.Prev}}, p.Programs...)
+	err = state.ExecuteCutover(ctx, status.AttemptID(), hubCutoverRegistry(), hubCutoverCompatibility, targets, archive, programs, func(percent int) {
 		progress = append(progress, percent)
 	}, nil, u.h.logf)
 	if err != nil {

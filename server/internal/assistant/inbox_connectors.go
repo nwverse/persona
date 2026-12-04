@@ -18,13 +18,14 @@ import (
 
 // InboxConnector is an item's thread in a connector, and how it is answered.
 type InboxConnector struct {
-	Thread      string `json:"thread"`
-	Label       string `json:"label,omitempty"` // the row's tag: "Review requested"
-	URL         string `json:"url,omitempty"`   // the thread on the web, opened in the app
-	ThreadState string `json:"thread_state,omitempty"`
-	OpenURL     string `json:"open_url,omitempty"` // a link the system opens (sms:…), not the app
-	ReplyTo     string `json:"reply_to,omitempty"` // where a reply goes and who sees it
-	CanReply    bool   `json:"can_reply,omitempty"`
+	PreviewMedia []connectorwire.ThreadMedia `json:"preview_media,omitempty"`
+	Thread       string                      `json:"thread"`
+	Label        string                      `json:"label,omitempty"` // the row's tag: "Review requested"
+	URL          string                      `json:"url,omitempty"`   // the thread on the web, opened in the app
+	ThreadState  string                      `json:"thread_state,omitempty"`
+	OpenURL      string                      `json:"open_url,omitempty"` // a link the system opens (sms:…), not the app
+	ReplyTo      string                      `json:"reply_to,omitempty"` // where a reply goes and who sees it
+	CanReply     bool                        `json:"can_reply,omitempty"`
 	// Avatar is the thread's picture as its connector names it (InboxThing.Avatar: a media ref or an https address),
 	// kept, not listed. AvatarURL is what the apps load it from instead, listed only: the avatars route's path
 	// (extwire.AvatarURL, docs/protocol/protocol.md "Avatars"); without one they draw the initial. Both apart from the
@@ -40,6 +41,9 @@ type InboxConnector struct {
 	// Tags are what the thread is about (its repository, chat, sender…): what it can be muted by.
 	Tags         []connector.Tag             `json:"tags,omitempty"`
 	OwnerPromise *connectorwire.OwnerPromise `json:"owner_promise,omitempty"`
+	// Channel is the conversation of the connector the thread is in (InboxThing.Channel), listed for the apps'
+	// "By channel" groups and matched by an Inbox scope (inbox_scope.go). None unless the connector names one.
+	Channel *connectorwire.ThingChannel `json:"channel,omitempty"`
 }
 
 // settleConnector files the connector's open items its rules now leave out (made under older rules, a muted
@@ -140,6 +144,19 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 	})
 	for _, t := range things {
 		open, done := index.openFor(t.Thread)
+		// Media enriches an exact saved move even when Done or a selected recovery
+		// takes an early return below. Completion and unread/count state stay intact.
+		for _, item := range []*InboxItem{open, done, selected[move{t.Thread, t.Last}]} {
+			if item == nil || item.Connector == nil || item.Last != t.Last || len(t.PreviewMedia) == 0 ||
+				slices.Equal(item.Connector.PreviewMedia, t.PreviewMedia) {
+				continue
+			}
+			b.roundWrite(item)
+			item.Connector.PreviewMedia = slices.Clone(t.PreviewMedia)
+			if !containsItem(changed, item) {
+				changed = append(changed, item)
+			}
+		}
 		if exact := selected[move{t.Thread, t.Last}]; exact != nil {
 			if exact.Last != t.Last {
 				continue // ordinary activity already advanced this recovered row in the same batch
@@ -151,7 +168,9 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 				if scoped && exact.DoneAt == nil {
 					exact.Connector.Replay = true
 				}
-				changed = append(changed, exact)
+				if !containsItem(changed, exact) {
+					changed = append(changed, exact)
+				}
 			}
 			if exact.DoneAt != nil {
 				continue // recovery must not reopen an already handled selected activity
@@ -166,6 +185,15 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 			open = recovered
 		}
 		if t.Done != "" {
+			if open != nil {
+				// The user's reply is evidence for the settle pass, not a filing (inbox_owner_response.go).
+				if deferred, moved := b.deferOwnerReply(open, t); deferred {
+					if moved && !containsItem(changed, open) {
+						changed = append(changed, open)
+					}
+					continue
+				}
+			}
 			if open != nil && b.settleThing(open, t, now) {
 				index.note(open)
 				if !containsItem(changed, open) {
@@ -210,6 +238,18 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 					changed = append(changed, open)
 				}
 			}
+			// An open move can also lose its media; positive projections were copied above.
+			if open.Connector != nil && open.Last == t.Last && len(t.PreviewMedia) == 0 && len(open.Connector.PreviewMedia) > 0 {
+				b.roundWrite(open)
+				open.Connector.PreviewMedia = nil
+				if !containsItem(changed, open) {
+					changed = append(changed, open)
+				}
+			}
+			// The user's reaction (or its absence) is evidence about the item's newest move only.
+			if (t.At.IsZero() || !t.At.Before(open.UpdatedAt)) && b.takeOwnerResponse(open, t) && !containsItem(changed, open) {
+				changed = append(changed, open)
+			}
 			// Read elsewhere counts only for the item's newest move: an older thing read (a connector restarted after it
 			// moved the item to a later step it was not notified of) says nothing of whether that step was seen.
 			if t.Read && !open.Read && (t.At.IsZero() || !t.At.Before(open.UpdatedAt)) {
@@ -241,6 +281,7 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 			it.SuggestSeq = 1
 		}
 		b.setConnectorExternalPath(it, t)
+		initOwnerResponse(it, t.OwnerResponse) // judged once triage makes it Needs you
 		b.noteReceived(it, inboxSeen{}, nil)
 		if t.Tier != "" {
 			b.noteTriaged(it)
@@ -282,11 +323,19 @@ func (b *inboxBook) settleThing(open *InboxItem, t connector.InboxThing, now tim
 	if t.Done == connector.DoneReplied {
 		b.noteSelfReplied(open, now)
 		open.done(now, t.Done)
-		b.closeHandling(open, "self_replied", now) // told on the AI twin's next pass (deliverPending)
+		if replaceableReplyDraft(open, currentSuggestion(open)) {
+			b.clearSupersededReplyDraft(open, "self_replied", true, now)
+		} else {
+			if open.Suggestion != nil && open.Suggestion.OnDemand && open.Agent != nil && open.Handling != nil {
+				rememberRejectedReplyDraft(open, open.Suggestion.Text)
+			}
+			b.closeHandling(open, "self_replied", now) // told on the AI twin's next pass (deliverPending)
+		}
 	} else {
 		b.file(open, now, t.Done)
 		b.closeHandling(open, t.Done, now)
 	}
+	open.OwnerResponse = nil
 	if t.Why != "" {
 		open.Reason = t.Why
 	}
@@ -318,7 +367,10 @@ func fillConnectorItem(it *InboxItem, t connector.InboxThing) {
 		rule = connector.Tier(t.Extra.RuleTier) // its fallback (capability fallback): the model still sorts it first
 	}
 	it.Connector = &InboxConnector{Thread: t.Thread, Label: t.Label, URL: t.URL, ThreadState: t.ThreadState, OpenURL: t.OpenURL, ReplyTo: t.ReplyTo, CanReply: t.CanReply,
-		Avatar: thingAvatar(t), RuleTier: string(rule), OwnerAssigned: t.OwnerAssigned, Tags: t.Tags, OwnerPromise: t.OwnerPromise}
+		PreviewMedia: t.PreviewMedia, Avatar: thingAvatar(t), RuleTier: string(rule), OwnerAssigned: t.OwnerAssigned, Tags: t.Tags, OwnerPromise: t.OwnerPromise}
+	if ch, ok := t.Channel.Usable(); ok {
+		it.Connector.Channel = &ch
+	}
 	if where := whereOf(t.Tags); where != "" {
 		it.Where = where
 	}

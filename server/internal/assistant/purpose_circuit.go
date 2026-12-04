@@ -453,6 +453,19 @@ func purposeFailureKindFor(err error, status int) assistantwire.PurposeFailureKi
 	}
 }
 
+// purposeFailureReason builds the circuit record's LastFailure text: ai.LogReason plus, when the failure was a
+// structured JSON gateway error, a sanitized summary of error.message (at most 120 runes, never a raw body; #18514).
+func purposeFailureReason(err error) string {
+	reason := textfmt.Clip(textfmt.OneLine(ai.LogReason(err)), 200)
+	if summary := ai.GatewayErrorMessage(err); summary != "" {
+		if reason == "" {
+			return summary
+		}
+		return reason + ": " + summary
+	}
+	return reason
+}
+
 // record observes one finished call for key. Caller cancellations and not-configured errors are excluded from the
 // error-rate window (and cleanly release any matching half-open probe).
 func (b *purposeHealthBook) record(key purposeHealthKey, err error, isProbe bool, probeToken uint64, degradedPassthrough bool, logf func(string, ...any)) {
@@ -477,7 +490,7 @@ func (b *purposeHealthBook) record(key purposeHealthKey, err error, isProbe bool
 	e := b.entryLocked(key, now)
 	errReason, errKind := "", assistantwire.PurposeFailureKind("")
 	if err != nil {
-		errReason = textfmt.Clip(textfmt.OneLine(ai.LogReason(err)), 200)
+		errReason = purposeFailureReason(err)
 		errKind = purposeFailureKind(err)
 	}
 
@@ -703,9 +716,28 @@ func (s *Service) viaMachineUnavailable(ctx context.Context, viaMachine string) 
 	return !ok || !d.Online
 }
 
+var errPurposeCircuitOpen = errors.New("purpose circuit breaker is open")
+
 // resolvePurposeClient resolves purpose id's API client, applying sliding-window error-rate circuit breaking and
 // configured healthy direct-API fallback routing.
 func (s *Service) resolvePurposeClient(ctx context.Context, id, operation string) (*ai.Client, ai.Config, error) {
+	return s.resolvePurposeClientMode(ctx, id, operation, false, false)
+}
+
+// resolveDirectPurposeClient resolves a strictly direct-API client for purpose id (never CLI model.run) from a
+// single model/config snapshot. Unconfigured or launcher-backed bindings return (nil, zero, nil) BEFORE acquiring
+// any circuit-breaker half-open probe, avoiding TOCTOU races and leaked probes.
+func (s *Service) resolveDirectPurposeClient(ctx context.Context, id, operation string) (*ai.Client, ai.Config, error) {
+	return s.resolvePurposeClientMode(ctx, id, operation, true, false)
+}
+
+// resolveDirectPurposeClientFailFast behaves like resolveDirectPurposeClient, except when the primary circuit is open
+// and no healthy configured fallback is available it fails fast with errPurposeCircuitOpen instead of passing through.
+func (s *Service) resolveDirectPurposeClientFailFast(ctx context.Context, id, operation string) (*ai.Client, ai.Config, error) {
+	return s.resolvePurposeClientMode(ctx, id, operation, true, true)
+}
+
+func (s *Service) resolvePurposeClientMode(ctx context.Context, id, operation string, directOnly, failFastOnOpen bool) (*ai.Client, ai.Config, error) {
 	b, err := s.resolveModel(ctx, id)
 	if err != nil {
 		return nil, ai.Config{}, err
@@ -713,6 +745,9 @@ func (s *Service) resolvePurposeClient(ctx context.Context, id, operation string
 	c, err := s.apiConfig(ctx, b)
 	if err != nil {
 		return nil, ai.Config{}, err
+	}
+	if directOnly && (!c.Configured() || c.RunLauncher != "") {
+		return nil, ai.Config{}, nil
 	}
 	primaryModel := cmp.Or(c.Model, b.Model)
 	primaryKey := purposeHealthKey{Purpose: id, Provider: b.Provider, Model: primaryModel}
@@ -743,8 +778,12 @@ func (s *Service) resolvePurposeClient(ctx context.Context, id, operation string
 			fbKey := purposeHealthKey{Purpose: id, Provider: fbProvider, Model: fbModel}
 			return s.countedClientWithHealth(id, operation, fbProvider, fbCfg, fbKey, fbProbe, fbToken, false), fbCfg, nil
 		}
-		// No healthy configured fallback: clear stale active fallback label and pass through without spawning CLI model.run.
+		// No healthy configured fallback: clear stale active fallback label and either fail fast (interactive callers)
+		// or pass through without spawning CLI model.run.
 		s.purposeHealth.clearActiveFallback(primaryKey)
+		if failFastOnOpen {
+			return nil, ai.Config{}, errPurposeCircuitOpen
+		}
 		return s.countedClientWithHealth(id, operation, b.Provider, c, primaryKey, false, 0, true), c, nil
 	default:
 		return s.countedClientWithHealth(id, operation, b.Provider, c, primaryKey, false, 0, false), c, nil

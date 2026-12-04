@@ -1,7 +1,7 @@
 // What the agent is waiting on (questions, plans, permissions, terminal dialogs, MCP forms and links), as Beautiful UI's Approval Card.
 import { Component, createContext, Fragment, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ErrorInfo, type ReactNode, type RefObject } from "react";
 import { api, ApiError, enc } from "../../lib/api";
-import { answerCard, usePendingLine, type AnswerFrom } from "../../lib/card-answer";
+import { answerCard, interruptCardAnswer, usePendingLine, type AnswerFrom } from "../../lib/card-answer";
 import { isCommandPrompt } from "../../lib/command-prompt";
 import { cardKeyAction, focusComposer } from "../../lib/card-keys";
 import { composing } from "../../lib/send-history";
@@ -18,7 +18,7 @@ import { isSessionReview } from "../../lib/types";
 import type { Interaction } from "../../lib/types";
 import type { TurnAsk } from "../../lib/turn-asks";
 import { answerLines } from "../../lib/answered";
-import { answerBlock, sessionTitle } from "../../lib/format";
+import { answerBlock } from "../../lib/format";
 import { modeTitle, PERMISSION_MODES } from "../../lib/session-actions";
 import { interactionAsk } from "../../lib/inbox";
 import { plainMarkdown } from "../../lib/plain-markdown";
@@ -38,6 +38,9 @@ import { ScrollFold } from "./fold-scroll";
 import { agentName, sessionAgent } from "../../lib/agent-kind";
 import { conversationRoute } from "../../lib/conversation-page";
 import { cardState, requestRoute } from "../../lib/card-focus";
+import { useDirectionName } from "../../lib/direction-names";
+import { displayInteractionTitle, resolveInteractionFallbackTitle } from "../../lib/interaction-title";
+import { sameManager } from "../../lib/manager-choice";
 import { href, navigate, onLinkClick, type Route } from "../../lib/router";
 import { t } from "../../i18n";
 import { StatusMark } from "../../ui/StatusMark";
@@ -48,8 +51,10 @@ import { reportBoundary } from "../../lib/error-reports";
 import { isChunkError } from "../PageBoundary";
 import { useChatCardTapGuard, useChatTapGuardView } from "./card-tap-guard";
 import { decisionKey } from "../../lib/decision-pager";
+import { isConversationReplyCard } from "../../lib/decision-details";
 import { ApprovalHostChat } from "./chat-context";
 import { DecisionCardContext } from "./decision-card";
+import { underCard } from "./under-card";
 
 /** Answers a card: the chat's cards and the overview's quick answers (Home, #4090) send through this. */
 export async function resolve(ix: Interaction, body: Record<string, unknown>, from: AnswerFrom = {}) {
@@ -184,7 +189,7 @@ export function Card({ title, titleContent, kicker, onDismiss, skip, busy, child
       <div className="px-3.5 pt-3 pb-2.5">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
-            <div className={cx("mb-0.5 flex items-center gap-1.5 text-[11px] font-medium", looking ? "text-ink-3" : "text-attention")}>
+            <div className={cx("mb-0.5 flex items-center gap-1.5 text-[11px] font-medium", looking ? "text-ink-3" : "text-status-needs-ink")}>
               <StatusMark state={looking ? "working" : "needs_you"} size="sm" label={false} />
               {kicker}
               {marks}
@@ -397,6 +402,15 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
     return () => window.removeEventListener("keydown", onKey);
   }, [q, busy, canApprove, localOnly, keys.root.ref]);
 
+  const fallbackSourceRoute = useStore((s) => {
+    if (decision || !isConversationReplyCard(ix) || !ix.session_id) return undefined;
+    const row = getSession(ix.machine_id, ix.session_id);
+    if (row?.deleted) return undefined;
+    const route = conversationRoute(ix.machine_id, ix.session_id, s.sessions, s.assistant, row);
+    if (route.name === "session") return { ...route, view: "chat" } as const;
+    return route.name === "persona" && s.assistant?.machine_id !== ix.machine_id ? { ...route, mid: ix.machine_id } : route;
+  });
+  const fallbackSourceHref = fallbackSourceRoute && href(fallbackSourceRoute);
   if (!q) return null;
   const looking = isDelegating(ix);
   const picks = recommendedLabels(qs, ix.delegate?.recommend);
@@ -512,6 +526,13 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
         </>
       }
     >
+      {fallbackSourceRoute && fallbackSourceHref && (
+        <div className="mb-2 flex items-center gap-3 text-label text-ink-2" data-conversation-reply-source>
+          <a href={fallbackSourceHref} onClick={(e) => onLinkClick(e, fallbackSourceRoute)} className="touch-hit hover:text-ink">
+            {t("chat-interactions.decision_view_source")}
+          </a>
+        </div>
+      )}
       {looking && (
         <div data-delegating className="mb-2 flex items-start gap-2 rounded-control bg-inset px-2.5 py-2 text-[12px] leading-snug shadow-hairline">
           <Icon name="eye" size={13} stroke={2.2} className="mt-px shrink-0 text-ink-3" />
@@ -752,7 +773,17 @@ const FROM_MAX = 48;
 /** "From subagent · <type>" for a subagent's card, its type on one line and cut to FROM_MAX; for a child session's card
  *  on its parent's page (#5120, `folded_under`), the child's title the same way, "From worker · <title>" for a lead's
  *  worker's (#5180, `folded_as`) and "From side session · <title>" for a side session's (#7944); empty otherwise. */
-export function permissionFrom(ix: Pick<Interaction, "agent_id" | "agent_type" | "folded_under" | "folded_as" | "session_title">): string {
+export function permissionFrom(ix: Pick<Interaction, "agent_id" | "agent_type" | "folded_under" | "folded_as" | "session_title"> & Partial<Pick<Interaction, "kind" | "tool_name" | "tool_use_id" | "folded_side" | "questions">>): string {
+  if (ix.kind && isConversationReplyCard({
+    kind: ix.kind,
+    tool_name: ix.tool_name,
+    tool_use_id: ix.tool_use_id,
+    folded_as: ix.folded_as,
+    folded_side: ix.folded_side,
+    questions: ix.questions,
+  })) {
+    return "";
+  }
   const oneLine = (s: string | undefined) => (s ?? "").replace(/\s+/g, " ").trim();
   const name = ix.folded_under ? oneLine(ix.session_title) || t("chat-subagentcard.untitled_task") : ix.agent_id?.trim() ? oneLine(ix.agent_type) : "";
   if (!name || (!ix.folded_under && name.toLowerCase() === "main")) return "";
@@ -770,7 +801,16 @@ function BashPermissionCard({ ix: card }: { ix: Interaction }) {
   const ix = original ?? card;
   const host = useContext(ApprovalHostChat);
   const child = useChildRow(ix.machine_id, ix.session_id);
-  const session = useStore(() => getSession(ix.machine_id, ix.session_id)) ?? child;
+  const session = useStore((s) => {
+    const matched = (s.sessions[ix.machine_id] ?? []).find((x) => x.session_id === ix.session_id && sameManager(x.manager, ix.manager))
+      ?? (s.assistant && sameManager(s.assistant.manager, ix.manager)
+        ? s.assistant.conversations.find((c) => c.machine_id === ix.machine_id && c.session_id === ix.session_id)
+        : undefined)
+      ?? s.sessionSummaries.find((x) => x.machine_id === ix.machine_id && x.session_id === ix.session_id && sameManager(x.manager, ix.manager));
+    if (matched) return matched;
+    const fallback = getSession(ix.machine_id, ix.session_id);
+    return fallback && sameManager(fallback.manager, ix.manager) ? fallback : undefined;
+  }) ?? (child && sameManager(child.manager, ix.manager) ? child : undefined);
   const machine = useStore((s) => s.machines.find((m) => m.id === ix.machine_id)?.name);
   const home = requestRoute(ix);
   const to = useStore((s) => {
@@ -781,19 +821,23 @@ function BashPermissionCard({ ix: card }: { ix: Interaction }) {
     if (route.name === "session") return { ...route, view: "chat" } as const;
     return route.name === "persona" && s.assistant?.machine_id !== home.mid ? { ...route, mid: home.mid } : route;
   });
+  const directionName = useDirectionName(ix.session_id);
+  const fallbackTitle = useStore((s) => resolveInteractionFallbackTitle(ix, {
+    sessions: s.sessions, sessionSummaries: s.sessionSummaries, assistant: s.assistant, todos: s.todos, directionName, session,
+  }));
   const reported = session && sessionAgent(session);
   const engine = ix.agent?.trim() || reported?.agent;
   const label = ix.agent_label?.trim() || reported?.label;
   const agent = session?.agent_name?.trim() || (engine ? agentName(engine, label) : label);
   const origin = [agent, machine].filter(Boolean).join(" · ") || ix.machine_id;
-  const title = ix.session_title?.trim() || (session ? sessionTitle(session) : t("lib-format.untitled_session"));
+  const title = displayInteractionTitle(ix, fallbackTitle, t("lib-format.untitled_session"));
   const sameChat = host?.mid === ix.machine_id && host?.sid === ix.session_id;
   const childLabel = permissionFrom(ix);
   const sessionLabel = [title, childLabel].filter(Boolean).join(" · ");
   const sourceLabel = sameChat || ix.folded_under ? childLabel
     : origin ? t("chat-interactions.bash_source", { origin, session: sessionLabel }) : sessionLabel;
   const sourceHref = to && href(to);
-  return <PermissionCard ix={card} sourceLabel={original ? sourceLabel : card.session_title} sourceHref={sourceHref} onOpenSource={to && (() => {
+  return <PermissionCard ix={card} sourceLabel={original ? sourceLabel : displayInteractionTitle(card, fallbackTitle)} sourceHref={sourceHref} onOpenSource={to && (() => {
     const samePage = sourceHref === location.pathname + location.search;
     navigate(to, samePage, { ...(samePage ? history.state : null), ...cardState(ix.id) });
   })} />;
@@ -1169,13 +1213,18 @@ export function AnsweredSummary({ answered }: { answered: Answered[] }) {
   );
 }
 
-/** What is drawn right under a card: views/assistant/Tasks puts the suggested rule's line here (#5802), whose code
- *  loads with the first card that carries one. A slot, not an import: Tasks imports this file. */
-export const underCard: { line?: (ix: Interaction & { disabled?: boolean }) => React.ReactNode; /** The cards (by id) Always was answered on: their line stays to say what was made. */ made?: Set<string> } = {};
-
 /** Under a card this page can't answer (#7497): why, and Live link where there is one. Its own chunk, loaded with the
  *  first blocked card, since most cards are answerable; until it is in, the card stays as it is. */
 const CardBlockedLine = lazyPage(() => import("./CardBlockedLine").then((m) => m.CardBlockedLine));
+
+function QueuedAnswerAction({ ix }: { ix: Interaction }) {
+  const [sending, setSending] = useState(false);
+  return <Button disabled={sending} onClick={async () => {
+    setSending(true);
+    const result = await interruptCardAnswer(ix);
+    if (!result.ok) { toast(result.error); setSending(false); }
+  }}>{t("chat-interactions.interrupt_deliver")}</Button>;
+}
 
 export function InteractionCard({ ix }: { ix: Interaction }) {
   // a child session's card on its parent's page (#5120): its row is the one the parent's chat holds (a paging hub's
@@ -1225,6 +1274,7 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
             <DecisionCardContext.Provider value={separateNavigation ? { ...decision, navigation: undefined } : decision}>
               <fieldset disabled={disabled} className={canApprove ? "contents" : undefined}>{card}</fieldset>
             </DecisionCardContext.Provider>
+            {!held && canApprove && ix.answer_delivery === "queued" && ix.can_interrupt_answer && <QueuedAnswerAction ix={ix} />}
             {/* a manager work card still takes its local defer and dismiss here: no "can't answer here" line */}
             {block && !managerWork && !held && <Suspense fallback={null}><CardBlockedLine ix={ix} block={block} /></Suspense>}
             {!held && underCard.line?.(canApprove ? ix : { ...ix, disabled: true })}
@@ -1242,6 +1292,32 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
 export function TurnCards({ asks }: { asks: readonly TurnAsk[] }) {
   // their own box, which gives up its height first and scrolls (as the stack's does): the capsules under them stay in view
   return asks.length > 0 && <div data-turn-asks data-scroll-box className="-m-1 flex min-h-0 shrink flex-col gap-2 overflow-y-auto overscroll-contain p-1 empty:hidden">{asks.map((ix) => <InteractionCard key={ix.id} ix={ix} />)}</div>;
+}
+
+/** Reveal a waiting card in the stack. A short viewport first needs the whole stack opened, then its position chip. */
+export function revealPendingCard(bar: HTMLElement, id: string, keepBar: boolean) {
+  if (!bar.isConnected) return;
+  const dock = bar.closest("[data-chat-dock]");
+  const scroll = () => {
+    const card = [...(dock ?? document).querySelectorAll<HTMLElement>("[data-card]")].find((el) => el.dataset.card === id);
+    if (!card) return false;
+    card.firstElementChild?.scrollIntoView?.({ block: "nearest" });
+    // Showing another card can scroll the capsule row out of the dock. Keep Next ready to cycle again (#10347).
+    if (keepBar) bar.scrollIntoView?.({ block: "nearest" });
+    return true;
+  };
+  const closedStack = "[data-chat-cards-position][aria-expanded='false']";
+  requestAnimationFrame(() => {
+    if (scroll()) return;
+    dock?.querySelector<HTMLButtonElement>(closedStack + ", [data-chat-cards-fold]")?.click();
+    requestAnimationFrame(() => {
+      if (scroll()) return;
+      const queue = dock?.querySelector<HTMLButtonElement>(closedStack);
+      if (!queue) return;
+      queue.click();
+      requestAnimationFrame(scroll);
+    });
+  });
 }
 
 /**
@@ -1413,7 +1489,7 @@ function FoldRow({ label, detail, onClick }: { label: string; detail: string; on
       className="flex h-11 shrink-0 items-center gap-2 rounded-card bg-surface px-3.5 text-left shadow-card transition-colors hover:bg-hover"
       style={{ animation: `fade-up 250ms ${EASE} both` }}
     >
-      <span className="size-1.5 shrink-0 rounded-full bg-attention" />
+      <span className="size-1.5 shrink-0 rounded-full bg-status-needs" />
       <span className="shrink-0 text-[13px] font-medium whitespace-nowrap text-ink">{label}</span>
       <span className="min-w-0 flex-1 truncate text-[12.5px] text-ink-3">{detail}</span>
       <Icon name="chevronRight" size={14} stroke={2.2} className="shrink-0 text-ink-3" />
@@ -1425,11 +1501,15 @@ function FoldRow({ label, detail, onClick }: { label: string; detail: string; on
  *  Mounted only right after an answer here: the cards of other chats coming and going redraw this, not the chat. */
 function NextWaitingRow({ mid, sid }: { mid: string; sid: string }) {
   const next = useStore((s) => nextWaiting(s.interactions, mid, sid));
-  const session = useStore((s) => (next ? (s.sessions[next.ix.machine_id] ?? []).find((x) => x.session_id === next.ix.session_id) : undefined));
+  const session = useStore((s) => (next ? (s.sessions[next.ix.machine_id] ?? []).find((x) => x.session_id === next.ix.session_id && sameManager(x.manager, next.ix.manager)) : undefined));
+  const directionName = useDirectionName(next?.ix.session_id ?? "");
+  const fallbackTitle = useStore((s) => (next ? resolveInteractionFallbackTitle(next.ix, {
+    sessions: s.sessions, sessionSummaries: s.sessionSummaries, assistant: s.assistant, todos: s.todos, directionName, session,
+  }) : ""));
   if (!next) return null;
   const { ix, count } = next;
   // named as "Overview"'s "Needs you" row names it, worded as the folded cards' line (cardLine)
-  const title = ix.session_title?.trim() || (session ? sessionTitle(session) : ix.cwd || t("home.session"));
+  const title = displayInteractionTitle(ix, fallbackTitle, t("home.session"));
   const ask = plainMarkdown(cardLine(ix)).replace(/\s+/g, " ").trim();
   const to: Route = { name: "session", mid: ix.machine_id, sid: ix.session_id };
   return (
@@ -1440,7 +1520,7 @@ function NextWaitingRow({ mid, sid }: { mid: string; sid: string }) {
       className="flex h-11 shrink-0 items-center gap-2 rounded-card bg-surface px-3.5 shadow-card transition-colors hover:bg-hover"
       style={{ animation: `fade-up 250ms ${EASE} both` }}
     >
-      <span className="size-1.5 shrink-0 rounded-full bg-attention" />
+      <span className="size-1.5 shrink-0 rounded-full bg-status-needs" />
       <span className="shrink-0 text-[13px] font-medium whitespace-nowrap text-ink">{t("chat-interactions.next_waiting", { count })}</span>
       <span className="min-w-0 flex-1 truncate text-[12.5px] text-ink-3">{t("chat-interactions.next_waiting_detail", { title, ask })}</span>
       <Icon name="chevronRight" size={14} stroke={2.2} className="shrink-0 text-ink-3" />

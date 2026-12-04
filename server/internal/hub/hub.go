@@ -51,11 +51,12 @@ type Hub struct {
 	// tests: replaces os.Hostname
 	hostname func() (string, error)
 
-	cfg      *Config
-	version  string
-	build    update.Build    // channel, build number, where updates come from (docs/operations/hub-update.md)
-	upd      *updater        // updating itself to the publisher's release (selfupdate.go)
-	recovery recoveryService // read-only whole-install Recovery inventory (recovery_routes.go)
+	cfg        *Config
+	readOnlyMu sync.RWMutex // leaf lock guarding runtime toggles of cfg.Security.AllowReadOnlySessions
+	version    string
+	build      update.Build    // channel, build number, where updates come from (docs/operations/hub-update.md)
+	upd        *updater        // updating itself to the publisher's release (selfupdate.go)
+	recovery   recoveryService // read-only whole-install Recovery inventory (recovery_routes.go)
 	// quiesce and assistantProc pause the hub's own writers for a Web
 	// development snapshot (quiesce.go).
 	quiesce       writeQuiescer
@@ -95,8 +96,9 @@ type Hub struct {
 	terms terminals  // the terminal tab's live streams (terminal.go)
 	fulls fullRelays // the web's full herdr views (herdrclient.go)
 
-	devices devicesState // the manager's machines as it reports them (devices_link.go)
-	trust   machineTrust // the computers waiting to be confirmed (machine_trust.go)
+	devices      devicesState     // the manager's machines as it reports them (devices_link.go)
+	backfillGate readPriorityGate // yields bulk history backfills to foreground reads/watches (read_priority.go)
+	trust        machineTrust     // the computers waiting to be confirmed (machine_trust.go)
 	// machineAdd: one computer is added for a pairing code at a time (machines_add.go), so two get different ids.
 	machineAdd sync.Mutex
 	// linkSwitch: the switches of ssh computers to Persona Link under way (link_switch.go).
@@ -344,7 +346,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	var replayCutover func()
 	if controlled != nil {
 		var err error
-		replayCutover, err = h.upd.executeControlled(*controlled)
+		replayCutover, err = h.upd.executeControlled(stop, *controlled)
 		if err != nil {
 			return err
 		}
@@ -405,6 +407,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.push.attention = h.attentionMode
 	h.push.privateOnly = cfg.Security.PrivateNetworkOnly          // own APNs key only, sealed (push.go relayed, push_send.go)
 	h.push.devicesChanged = func() { go h.fleetClientsChanged() } // a phone that takes MCP forms by push (fleet_link.go)
+	h.push.onZeroAccepted = h.pushZeroAccepted                    // zero-acceptance alert push report to originating manager
 	go h.projectReviewOwnerLoop(ctx)
 	go h.push.maintenanceLoop(ctx)
 	// The machines are the manager's to connect (devices_link.go); until it reports them they show as before a
@@ -416,6 +419,9 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	go h.terminalKeepalive(ctx)
 	go h.fullKeepalive(ctx)
 	go h.live.run(ctx)
+	// A deploy's one-shot SIGHUP can land while this slot is still accepting the
+	// resident. Ask again, throttled, while that process is still the previous executable.
+	startResidentHandoverWatch(ctx, h.version, h.build.Number, h.logf)
 	h.sayMovedSections()
 	h.sayRetiredKeys()
 	// The assistant, its own process on the bus (assistant_process.go); it carries the machines, so the hub's stop

@@ -726,11 +726,15 @@ func (n *Node) capabilities() []string {
 	capabilities := slices.Clone(nodeproto.Announced)
 	if n.keeper == nil {
 		capabilities = slices.DeleteFunc(capabilities, func(c string) bool {
-			return c == nodeproto.SecretEnv || c == nodeproto.BrowserSecretFill || c == nodeproto.SecretEnvLaunchers
+			return c == nodeproto.SecretEnv || c == nodeproto.BrowserSecretFill || c == nodeproto.SecretEnvLaunchers ||
+				c == nodeproto.ComputerSecretFill
 		})
 	}
 	if n.external != nil {
 		capabilities = append(capabilities, nodeproto.ExternalLauncherInventory)
+	}
+	if n.repoAdapters.Available() {
+		capabilities = append(capabilities, nodeproto.RepoAdapters)
 	}
 	if n.resumeWindow > 0 { // a resident node's only (attach_resume.go)
 		capabilities = append(capabilities, nodeproto.NodeResume)

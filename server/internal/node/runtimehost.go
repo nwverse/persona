@@ -82,6 +82,13 @@ type RuntimeHost struct {
 	// opencode runs the opencode ACP companion when opencode is installed and autoCompanions is enabled (opencodebridge.go).
 	opencode       opencodeBridge
 	autoCompanions bool
+	bgWG           sync.WaitGroup
+}
+
+func (rh *RuntimeHost) waitDone() {
+	if rh != nil {
+		rh.bgWG.Wait()
+	}
 }
 
 // NewRuntimeHost is a runtime socket at path (RuntimeSocketPath when empty) for a resident node; Attach starts it.
@@ -424,7 +431,9 @@ func (rh *RuntimeHost) Listen(ctx context.Context) error {
 		rh.setOpencodeBridge(true)
 		rh.setAgyDesktopBridge(true)
 	}
+	rh.bgWG.Add(1)
 	go func() {
+		defer rh.bgWG.Done()
 		t := time.NewTicker(15 * time.Second)
 		defer t.Stop()
 		for {
@@ -474,11 +483,23 @@ func (rh *RuntimeHost) listenOnce(ctx context.Context) (net.Listener, error) {
 		fi, _ := os.Stat(rh.path)
 		ln = keepListener(rh.path, raw, fi)
 	}
+	rh.bgWG.Add(1)
 	go func() {
+		defer rh.bgWG.Done()
 		<-ctx.Done()
 		ln.Close()
 	}()
-	go acceptloop.Run(ctx, ln, rh.logger.Printf, func(c net.Conn) { go rh.serve(ctx, c) })
+	rh.bgWG.Add(1)
+	go func() {
+		defer rh.bgWG.Done()
+		acceptloop.Run(ctx, ln, rh.logger.Printf, func(c net.Conn) {
+			rh.bgWG.Add(1)
+			go func() {
+				defer rh.bgWG.Done()
+				rh.serve(ctx, c)
+			}()
+		})
+	}()
 	return ln, nil
 }
 
@@ -496,6 +517,7 @@ func (rh *RuntimeHost) serveConn(ctx context.Context, c io.ReadWriteCloser, daem
 	defer c.Close()
 	peer := rpc.New("r", c)
 	peer.TrackReplies = true
+	peer.Cancels = map[string]bool{"session.start": true, "session.items": true, "session.item": true, "session.image": true}
 	pid := 0
 	var procID osproc.ProcIdentity
 	if nc, ok := c.(net.Conn); ok {
@@ -552,7 +574,7 @@ func (rh *RuntimeHost) serveConn(ctx context.Context, c io.ReadWriteCloser, daem
 	}
 }
 
-func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hello runtimeHello) error {
+func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hello runtimeHello) (bool, error) {
 	var preempt func(*runtimeConn, runtimeHello) bool
 	isBuiltinAgy := false
 	if hello.Runtime == agyRuntimeID && !h.isDaemon() {
@@ -573,13 +595,30 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 				old.mu.Unlock()
 				return previous.Instance != instance && !old.isDaemon() && rh.outdatedExternalAgy(previous)
 			}
-		} else if (rh.autoCompanions || instance != "") && rh.outdatedExternalAgy(hello) {
-			return &rpc.Error{Code: "runtime_conflict", Message: "outdated external agy companion; builtin takes precedence"}
+		} else if rh.autoCompanions || instance != "" {
+			if builtinHash := builtinAgyPackageHash(); isOutdatedExternalAgy(hello, builtinHash) {
+				if canSelfUpdateExternalAgy(hello, builtinHash) {
+					h.mu.Lock()
+					alreadyReady := h.ready
+					if !alreadyReady {
+						h.updateOnly = true
+						h.updatePackage = hello.Package.Name
+						h.updateRuntime = hello.Runtime
+					}
+					h.mu.Unlock()
+					if !alreadyReady {
+						rh.logger.Printf("agy runtime: accepting outdated external companion #%d (hash %s) in update-only mode to self-update to %s", h.serial, hello.CompanionHash, builtinHash)
+						return true, nil
+					}
+				}
+				rh.logger.Printf("agy runtime: preempting outdated external companion (hash %s) with builtin %s", hello.CompanionHash, builtinHash)
+				return false, &rpc.Error{Code: "runtime_conflict", Message: "outdated external agy companion; builtin takes precedence"}
+			}
 		}
 
 		if instance != "" && hello.Instance != instance {
 			if !rh.agy.takeover.TryLock() {
-				return &rpc.Error{Code: "runtime_conflict", Message: "another agy runtime is taking over"}
+				return false, &rpc.Error{Code: "runtime_conflict", Message: "another agy runtime is taking over"}
 			}
 			defer rh.agy.takeover.Unlock()
 			if builtin, external := rh.agyPeers(instance); builtin != nil && !external {
@@ -593,7 +632,7 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 				builtin.waitAgyIdle(drain)
 				cancel()
 				if err := ctx.Err(); err != nil {
-					return err
+					return false, err
 				}
 			}
 			preempt = func(old *runtimeConn, _ runtimeHello) bool {
@@ -618,7 +657,7 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 		}
 		if instance != "" && !isBuiltinAgyDesktop {
 			if !rh.agyDesktop.takeover.TryLock() {
-				return &rpc.Error{Code: "runtime_conflict", Message: "another antigravity-desktop runtime is taking over"}
+				return false, &rpc.Error{Code: "runtime_conflict", Message: "another antigravity-desktop runtime is taking over"}
 			}
 			defer rh.agyDesktop.takeover.Unlock()
 			if builtin, external := rh.agyDesktopPeers(instance); builtin != nil && !external {
@@ -632,7 +671,7 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 				_ = builtin.peer.WaitPending(drain)
 				cancel()
 				if err := ctx.Err(); err != nil {
-					return err
+					return false, err
 				}
 				yieldedAgyDesktop = builtin
 			}
@@ -651,7 +690,7 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 		isBuiltinOpencode := hello.Runtime == opencodeRuntimeID && instance != "" && hello.Instance == instance
 		if instance != "" && !isBuiltinOpencode {
 			if !rh.opencode.takeover.TryLock() {
-				return &rpc.Error{Code: "runtime_conflict", Message: "another opencode runtime is taking over"}
+				return false, &rpc.Error{Code: "runtime_conflict", Message: "another opencode runtime is taking over"}
 			}
 			defer rh.opencode.takeover.Unlock()
 			if builtin, external := rh.opencodePeers(instance); builtin != nil && !external {
@@ -665,7 +704,7 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 				builtin.waitAgyIdle(drain)
 				cancel()
 				if err := ctx.Err(); err != nil {
-					return err
+					return false, err
 				}
 				yieldedOpencode = builtin
 			}
@@ -680,7 +719,7 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 	}
 	stale, replacedSessions, err := rh.reg.registerHello(h, hello, rh.reservedID, preempt)
 	if err != nil {
-		return err
+		return false, err
 	}
 	rh.onRuntimeHello(hello.Runtime, hello.Instance, replacedSessions)
 	if yieldedAgyDesktop != nil && !slices.Contains(stale, yieldedAgyDesktop) {
@@ -691,6 +730,9 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 	}
 	h.mu.Lock()
 	h.builtinAgy = isBuiltinAgy
+	h.updateOnly = false
+	h.updatePackage = ""
+	h.updateRuntime = ""
 	if h.daemon == "" {
 		h.hostPIDs = cleanHostPIDs(hello.HostPIDs)
 	}
@@ -717,11 +759,14 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 		rh.noteOpencodeHello(hello)
 		rh.wakeOpencodeBridge()
 	}
-	return nil
+	return false, nil
 }
 
 // request answers a runtime's call.
 func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method string, params json.RawMessage) (any, error) {
+	if method != "runtime.hello" && method != "runtime.package" && h.isUpdateOnly() {
+		return nil, &rpc.Error{Code: "runtime_conflict", Message: "outdated external agy companion; update-only connection"}
+	}
 	switch method {
 	case "runtime.hello":
 		var hello runtimeHello
@@ -741,17 +786,11 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 		h.mu.Lock()
 		h.hubHolders++
 		h.mu.Unlock()
-		if err := rh.registerRuntime(ctx, h, hello); err != nil {
+		updateOnly, err := rh.registerRuntime(ctx, h, hello)
+		if err != nil {
 			rh.releaseHubAfterHello(h)
 			rh.logger.Printf("runtime %s #%d refused: %v", hello.Runtime, h.serial, err)
 			return nil, err
-		}
-		rh.logger.Printf("runtime %s %s #%d connected", hello.Runtime, hello.Version, h.serial)
-		rh.claimCodex(h, hello.CodexClaims)
-		if rh.autoCompanions && (hello.Launcher != "" || len(hello.Launchers) > 0) {
-			if n := rh.current(); n != nil && n.peer != nil {
-				_ = n.peer.Notify("launchers.changed", map[string]any{})
-			}
 		}
 		// features: what this node does beyond the first protocol. prefer_running: when two runtimes list a session, the
 		// one running it answers for it (runtimes_registry.go recomputeOwners), so a runtime may list sessions it only
@@ -777,12 +816,28 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 				if hello.Caps.AssistantEnvironment && !hello.Caps.RemoteAgent {
 					features = append(features, "assistant_command_gate")
 				}
-				if h.inboxPolicy() {
+				if !updateOnly && h.inboxPolicy() {
 					features = append(features, "inbox_policy")
 				}
 			}
 		}
 		offer := rh.packageOffer(h, hello)
+		if updateOnly {
+			rh.releaseHubAfterHello(h)
+			res := map[string]any{"protocol": RuntimeProtocol, "node_version": rh.version, "hub": false,
+				"features": features}
+			if offer != nil {
+				res["update"] = offer
+			}
+			return res, nil
+		}
+		rh.logger.Printf("runtime %s %s #%d connected", hello.Runtime, hello.Version, h.serial)
+		rh.claimCodex(h, hello.CodexClaims)
+		if rh.autoCompanions && (hello.Launcher != "" || len(hello.Launchers) > 0) {
+			if n := rh.current(); n != nil && n.peer != nil {
+				_ = n.peer.Notify("launchers.changed", map[string]any{})
+			}
+		}
 		rh.mu.Lock()
 		helloSeq, helloEpoch, helloHub := rh.hubSeq, rh.hubEpoch, rh.node != nil
 		rh.mu.Unlock()
@@ -870,7 +925,9 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 			})
 		}
 		if h.isDaemon() {
-			res.Tools = slices.DeleteFunc(res.Tools, func(tool proto.Tool) bool { return !assistantwire.IsA2ATool(tool.Name) })
+			res.Tools = slices.DeleteFunc(res.Tools, func(tool proto.Tool) bool {
+				return !assistantwire.IsA2ATool(tool.Name) && tool.Name != assistantwire.ExpandEventTool
+			})
 		}
 		if res.Tools == nil {
 			res.Tools = []proto.Tool{}
@@ -893,11 +950,14 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 			return nil, fmt.Errorf("bad mcp.call: %w", err)
 		}
 		p.Name = compat.MCPToolIdentity(p.Name)
-		if h.isDaemon() && !assistantwire.IsA2ATool(p.Name) {
+		if h.isDaemon() && !assistantwire.IsA2ATool(p.Name) && p.Name != assistantwire.ExpandEventTool {
 			return nil, errUnsupportedForDaemons("non-A2A tools")
 		}
 		// As the assistant only for one of the assistant's conversations that this runtime runs.
 		owned := rh.reg.owns(h, p.SessionID)
+		if p.Name == assistantwire.ExpandEventTool && (!owned || p.SessionID == "") {
+			return proto.TextResult(verifiedSessionRequiredMsg(p.Name), true), nil
+		}
 		assistant := p.Assistant && h.assistant() && owned && n.isAssistantSession(p.SessionID)
 		guestTools := n.guestOf(p.SessionID)
 		isGuest := p.SessionID != "" && guestTools != nil
@@ -938,6 +998,9 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 			mcpSID = n.guestMCPSessionID(p.SessionID)
 		}
 		params := map[string]any{"name": p.Name, "args": p.Args, "session_id": mcpSID, "assistant": assistant, "guest": isGuest}
+		if p.Name == assistantwire.ExpandEventTool {
+			params["verified_event_caller"] = true
+		}
 		if p.SessionID != "" && !owned {
 			params["visibility_unattributed"] = true
 		}
@@ -1031,7 +1094,7 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 			return
 		}
 		var moved []string
-		var agyPaneBackground map[string][]proto.BackgroundTask
+		var agy agyRowExtras
 		var waits map[runtimeInputKey]runtimeInputReport
 		if !h.isDaemon() { // a daemon's offline sessions are not resumed in this machine's terminal engine
 			if h.reportsInput() {
@@ -1039,7 +1102,7 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 			}
 			x := runtimeRowExtras(params, len(p.Sessions))
 			if h.id() == agyRuntimeID {
-				agyPaneBackground = agyPaneBackgroundFromRows(params)
+				agy = agyRowExtrasFrom(params)
 			}
 			h.setResume(x.resume)
 			// …nor read from this machine's transcripts: a daemon names none (runtimetranscript.go).
@@ -1057,7 +1120,7 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 		if cap(list) > 2*len(list)+8 { // the list shrank: keep no array of the old size
 			list = append(make([]proto.Session, 0, len(list)), list...)
 		}
-		rewatch, driven := rh.reg.setSessionList(h, list, agyPaneBackground, waits)
+		rewatch, driven := rh.reg.setSessionList(h, list, agy, waits)
 		for _, id := range driven { // started for the hub by another runtime: its cards go to the phone first here too
 			if h.peer != nil {
 				_ = h.peer.Notify("runtime.driven", map[string]any{"session_id": id})
@@ -1207,7 +1270,8 @@ func (rh *RuntimeHost) servePackage(h *runtimeConn, params json.RawMessage) (any
 	if h.isDaemon() {
 		return nil, errUnsupportedForDaemons("runtime packages")
 	}
-	if h.id() == "" {
+	id, updatePkg, updateRuntime := h.packageAccess()
+	if id == "" && updatePkg == "" {
 		return nil, errors.New("runtime.package before runtime.hello")
 	}
 	var p struct {
@@ -1216,6 +1280,9 @@ func (rh *RuntimeHost) servePackage(h *runtimeConn, params json.RawMessage) (any
 	_ = json.Unmarshal(params, &p)
 	if !runtimepkg.NameRe.MatchString(p.Name) {
 		return nil, &rpc.Error{Message: fmt.Sprintf("bad package name %q", p.Name), Code: "bad_request"}
+	}
+	if id == "" && compat.RuntimePackage(p.Name) != compat.RuntimePackage(updatePkg) {
+		return nil, &rpc.Error{Message: fmt.Sprintf("package %q is not offered for this update-only connection", p.Name), Code: "bad_request"}
 	}
 	pkg, err := runtimepkg.Load(p.Name)
 	if err != nil {
@@ -1228,7 +1295,11 @@ func (rh *RuntimeHost) servePackage(h *runtimeConn, params json.RawMessage) (any
 	for i, f := range pkg.Files {
 		files[i] = map[string]string{"path": f.Path, "data": base64.StdEncoding.EncodeToString(f.Data)}
 	}
-	rh.logger.Printf("runtime %s #%d: sent package %s %s", h.id(), h.serial, pkg.Name, pkgHash(pkg.Hash))
+	logID := id
+	if logID == "" {
+		logID = updateRuntime
+	}
+	rh.logger.Printf("runtime %s #%d: sent package %s %s", logID, h.serial, pkg.Name, pkgHash(pkg.Hash))
 	return map[string]any{"name": pkg.Name, "hash": pkg.Hash, "version": rh.version, "files": files}, nil
 }
 
@@ -1288,36 +1359,101 @@ func (rh *RuntimeHost) attestSessionOrigin(h *runtimeConn, params json.RawMessag
 			return nil, &rpc.Error{Code: "session_conflict", Message: "session_id already exists in session state"}
 		}
 	}
-	if err := rh.reg.bindAttestedAssistantWorker(h, p.SessionID, p.WorkerPID, requireFresh); err != nil {
+	if !requireFresh && n.guestOf(p.SessionID) != nil {
+		return nil, &rpc.Error{Code: "invalid_origin_token", Message: "guest session cannot attest inbox origin"}
+	}
+	if !requireFresh && !rec.allowTransition && n.assistantOrigin(p.SessionID) != originInbox {
+		return nil, &rpc.Error{Code: "invalid_origin_token", Message: "session is no longer origin inbox"}
+	}
+	if err := rh.reg.bindAttestedAssistantWorkerWithEpoch(h, p.SessionID, p.WorkerPID, requireFresh, !requireFresh, rec.epoch); err != nil {
 		if errors.Is(err, errAttestedSessionConflict) {
 			return nil, &rpc.Error{Code: "session_conflict", Message: err.Error()}
+		}
+		if errors.Is(err, errOriginTokenRevoked) {
+			return nil, &rpc.Error{Code: "invalid_origin_token", Message: err.Error()}
 		}
 		return nil, &rpc.Error{Code: "invalid_worker_pid", Message: err.Error()}
 	}
 	if n.state != nil {
-		st, exists := n.state.get(p.SessionID)
-		if !exists {
-			st = sessionState{
+		if !requireFresh && !rec.allowTransition {
+			stateValid := false
+			found := n.state.update(p.SessionID, func(st *sessionState) bool {
+				if st.Origin != originInbox || len(st.Guest) > 0 {
+					return false
+				}
+				stateValid = true
+				changed := false
+				if st.Launcher == "" && rec.launcher != "" {
+					st.Launcher = rec.launcher
+					changed = true
+				}
+				if st.Cwd == "" && rec.cwd != "" {
+					st.Cwd = rec.cwd
+					changed = true
+				}
+				if st.StartedAt.IsZero() {
+					st.StartedAt = time.Now().UTC()
+					changed = true
+				}
+				if !st.RuntimeAssistant {
+					st.RuntimeAssistant = true
+					changed = true
+				}
+				if !st.OriginKnown {
+					st.OriginKnown = true
+					changed = true
+				}
+				return changed
+			})
+			if !found || !stateValid || !rh.reg.originEpochMatches(p.SessionID, rec.epoch) {
+				rh.reg.clearAttestedWorkerPID(h, p.SessionID, p.WorkerPID)
+				return nil, &rpc.Error{Code: "invalid_origin_token", Message: "session is no longer origin inbox"}
+			}
+		} else if !requireFresh && rec.allowTransition {
+			guestBlocked := false
+			found := n.state.update(p.SessionID, func(st *sessionState) bool {
+				if len(st.Guest) > 0 {
+					guestBlocked = true
+					return false
+				}
+				if st.Launcher == "" {
+					st.Launcher = rec.launcher
+				}
+				if st.Cwd == "" {
+					st.Cwd = rec.cwd
+				}
+				if st.StartedAt.IsZero() {
+					st.StartedAt = time.Now().UTC()
+				}
+				st.RuntimeAssistant = true
+				st.Origin = originInbox
+				st.OriginKnown = true
+				return true
+			})
+			if guestBlocked || !rh.reg.originEpochMatches(p.SessionID, rec.epoch) {
+				rh.reg.clearAttestedWorkerPID(h, p.SessionID, p.WorkerPID)
+				return nil, &rpc.Error{Code: "invalid_origin_token", Message: "session cannot attest inbox origin"}
+			}
+			if !found {
+				n.state.put(p.SessionID, sessionState{
+					Launcher:         rec.launcher,
+					Cwd:              rec.cwd,
+					StartedAt:        time.Now().UTC(),
+					RuntimeAssistant: true,
+					Origin:           originInbox,
+					OriginKnown:      true,
+				})
+			}
+		} else {
+			n.state.put(p.SessionID, sessionState{
 				Launcher:         rec.launcher,
 				Cwd:              rec.cwd,
 				StartedAt:        time.Now().UTC(),
 				RuntimeAssistant: true,
-			}
-		} else {
-			if st.Launcher == "" {
-				st.Launcher = rec.launcher
-			}
-			if st.Cwd == "" {
-				st.Cwd = rec.cwd
-			}
-			if st.StartedAt.IsZero() {
-				st.StartedAt = time.Now().UTC()
-			}
-			st.RuntimeAssistant = true
+				Origin:           originInbox,
+				OriginKnown:      true,
+			})
 		}
-		st.Origin = originInbox
-		st.OriginKnown = true
-		n.state.put(p.SessionID, st)
 	}
 	rh.reg.recordOriginAttested(rec, p.SessionID)
 	return map[string]any{"ok": true}, nil

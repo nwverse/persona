@@ -38,6 +38,7 @@ func heldSuperviseTimings() superviseTimings {
 func superviseTimed(t testing.TB, s *Service, times superviseTimings) {
 	t.Helper()
 	s.superviseTimes = times
+	trackTestTimers(t, s)
 	t.Cleanup(s.stopSuperviseTimers)
 }
 
@@ -184,7 +185,7 @@ func TestWatchSignalsSettledAgents(t *testing.T) {
 		work proto.WorkState
 	}{
 		{"blocked", proto.WorkState{Phase: proto.WorkBlocked, TurnAt: old}},
-		{"missed wake", proto.WorkState{Phase: proto.WorkDone, TurnAt: old, WakeAt: &old}},
+		{"missed wake", proto.WorkState{Phase: proto.WorkDone, TurnAt: old, WakeAt: old}},
 		{"work interaction", proto.WorkState{Phase: proto.WorkDone, TurnAt: old, InteractionID: "question"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -269,7 +270,24 @@ func newSupervisedService(t *testing.T) (*Service, *fakeHub, Todo) {
 // newSupervisedServiceOn is newSupervisedService with st as its database (nil: none).
 func newSupervisedServiceOn(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
 	t.Helper()
-	s, f := newQuietServiceOn(t, st)
+	return newSupervisedServiceWithOpts(t, st, Options{})
+}
+
+// newSupervisedServiceWithOpts is newSupervisedServiceOn with caller-supplied Options (such as Logf) installed before
+// New starts any background work.
+func newSupervisedServiceWithOpts(t *testing.T, st Store, opts Options) (*Service, *fakeHub, Todo) {
+	t.Helper()
+	f := newFakeHub()
+	f.sessions["box"] = nil
+	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	s, todo := newSupervisedServiceOnHub(t, f, st, opts)
+	return s, f, todo
+}
+
+// newSupervisedServiceOnHub is newSupervisedServiceWithOpts on a caller-constructed fakeHub f (for tests that wrap f in opts.Hub).
+func newSupervisedServiceOnHub(t *testing.T, f *fakeHub, st Store, opts Options) (*Service, Todo) {
+	t.Helper()
+	s := newQuietServiceOnHub(t, f, st, shortSuperviseTimings, opts)
 	f.judge = `{"verdict":"done","reason":"PR 已合并"}`
 	raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
 		"title": "修登录崩溃", "prompt": "iPad 横屏时登录页崩溃，修好并补测试", "machine": "box", "cwd": "/code/app", "readonly": true,
@@ -284,7 +302,7 @@ func newSupervisedServiceOn(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
 	if v := todo.Supervision; v == nil || len(v.DoneWhen) != 2 || v.ExpectMinutes != 30 || v.Supervisor != "conv1" {
 		t.Fatalf("supervision = %+v", todo.Supervision)
 	}
-	return s, f, todo
+	return s, todo
 }
 
 func TestSupervisionRejectsStaleLedgerOnSameRun(t *testing.T) {
@@ -534,7 +552,7 @@ func TestDuplicateHints(t *testing.T) {
 		{MachineID: "mac", SessionID: "zzz", Cwd: "/code/app", Title: "无关的事", State: proto.StateWorking},
 		{MachineID: "mac", SessionID: "yyy", Cwd: "/code/app", Title: "侧边栏扩展页面", State: proto.StateIdle},
 	}
-	got := strings.Join(duplicateHints(task, todos, sessions), "\n")
+	got := strings.Join(duplicateHints(task, todos, sessions, nil), "\n")
 	for _, want := range []string{"任务「iPad 侧边栏」（t1）也提到 #2813", "任务「iOS 侧边栏显示扩展的页面」（t2）标题相近", "Agent「侧边栏扩展页面」"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("lacks %q:\n%s", want, got)

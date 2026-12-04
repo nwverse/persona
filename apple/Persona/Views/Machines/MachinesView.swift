@@ -710,11 +710,20 @@ struct DeployRow: View {
         return String(localized: "Persona on this computer isn't from the same deploy as the hub")
     }
 
+    /// Deploys `machine` through its owning hub group's API client rather than the default hub (#22225).
+    @discardableResult
+    static func deploy(_ machine: Machine, in model: AppModel) async throws -> Bool {
+        guard let api = model.api(machine.group) else { return false }
+        try await api.deploy(machine: machine.id)
+        return true
+    }
+
     private func deploy() async {
+        guard model.api(machine.group) != nil else { return }
         starting = true
         defer { starting = false }
         do {
-            try await model.api?.deploy(machine: machine.id)
+            guard try await Self.deploy(machine, in: model) else { return }
             Haptics.tap()
             await model.refresh()
         } catch {

@@ -150,6 +150,9 @@ Exclusions are case-insensitive. Directory paths are relative to the configured 
 - People can read and edit directly too (an edited `summary.md` is treated as existing context on the next compression).
 - Postgres holds only the index needed for sorting and filtering (`kb_entities`: type, name, importance, relevance, tags, path, updated time); it can be rebuilt from files if lost.
 - The full-text search index is files as well (`.search/` in the data directory, "Search index" below): worked out from the files, built again from them when it is lost, and gone when they go.
+- The manager keeps the decoded `meta.json` of chats and projects in memory (`kb/meta_cache.go`, #21982). An entry is
+  used while its file has the same size, modification time and inode, so a file rewritten by the manager, another process
+  or a hand edit is read again. Listing every chat or project then costs a `stat` per file instead of a read and decode.
 
 ## Directory layout
 
@@ -232,9 +235,14 @@ so no two write the same files at once:
 
 - **archive**: steps 1–5 below except knowledge points and minutes, one after another in the order given (the project rewrites see
   what the same run's compression made due): sources, compression, project rewrites, recordings' summaries and retention, duplicate
-  projects and Moments links, item tagging, pruning. It writes chats, projects, people, recordings' summaries and items.
+  projects and Moments links, item tagging, pruning. It writes chats, projects, people, recordings' summaries and items. The
+  sources are read at every run. Compression, project rewrites and finishing projects look at every chat or project, so they run
+  at most once a minute (`kbScanEvery`, #21952). They run again sooner only when the last run stopped at its cap with work left.
+  A kick comes with every message a connector delivers, and on a large archive one such pass read tens of thousands of files.
+  New messages are archived at once; a chat's summary, a project's rewrite or its finished state may come up to a minute later.
 - **topics**: knowledge points (step 3b), two distill calls then two merges, two at a time (topics and their sources' marks, under
-  the store's topic lock, a merge applied only while its topic is as it was asked about).
+  the store's topic lock, a merge applied only while its topic is as it was asked about). Like the archive lane's scans, at most
+  once a minute, sooner while a step used all its calls: finding what to distill reads every chat's and project's files.
 - **minutes**: meeting minutes from recordings ([meeting-minutes.md](meeting-minutes.md)), whose calls can take many minutes.
 - **index**: the search index ("Search index" below; `.search/`, which only this lane writes). A run reads the files changed since the
   last one and calls no model; its first run on an existing archive reads every file, which is why it does not share a lane.
@@ -387,6 +395,11 @@ The manager hands the document to the engine (`Engine.Selection`); an engine wit
   and tells the apps (`kb_selection` event); `GET /api/v1/kb/selection/candidates?source=<connector id>` lists the source's chats (`connectors.history_chats`: id,
   name, kind, flags, estimate, the `source` a per-item setting names, the setting itself, and what the selection reads of it: `whole`, `personal` or `none`). While the
   history import runs or is stopped, the candidates come from its plan's list instead (`cached: true`), so the paced import is never interleaved with another call.
+  `GET /api/v1/kb/selection/sources` (K2b of #16266) is the manager's authoritative list of the sources the picker can add: `{available, reason?, sources:[{id, history_anchors?}]}`
+  computed from the same `connectors.archives` projection the driver's chat listing checks (a source is advertised only when its archive is in the knowledge base and it declares
+  `history`), sorted by id. With the knowledge-history module compiled out or switched off the answer is `available: false`, `reason: "history_unavailable"` and an empty list, so
+  Web and Android show the no-sources state instead of listing connectors whose candidates call would 404. Both clients read the advertisement when the hub sends it and keep today's
+  `GET /api/v1/connectors` `history`-capability filter (scoped to the selected manager) when an older hub answers `404` or the read fails; the connector roster still supplies names.
   Listing refreshes the names of per-item settings by their ids, so a renamed chat keeps its setting and shows its new name. The engine reads the document through
   a cache refreshed on every PUT and every five minutes; a read that fails keeps the document read before for another minute before the database is asked again.
   A document that cannot be read and never was (no database, an outage at start) never means the defaults, which would drop what a chat sends: until it reads,
@@ -495,18 +508,27 @@ can pass `{"day":"2026-01-02","approval":"<token>"}` to `kb.sent_markers`. The r
 line numbers and their provenance. Pass `next_after` back as `after` for the next page. Refresh the checkpoint
 after a selection or approval change. The host applies the selection and retention window on each request.
 
-Both calls report on the knowledge-ui module's importer. In a build without it (`persona_without_knowledge_ui`,
-`persona_core_only`) or with the module switched off, nothing is importing, and both answer `permission_denied` as
-for an unselected provider. Lines an import already wrote stay in the day files and are read like any other. The
-marks themselves are the core's: they come from the sent ledger and the day files, so an extension's `kb.day` with
-`sent.read` is marked with or without the module (`docs/extensions/extensions.md`, "Messages sent as the user").
+`kb.import_checkpoint` is a core read: the owner's consent plan, its approval and widening rules, the `STOP` record
+and the checkpoint projection are the declared core slice `server/internal/kb/historyconsent` (its
+`historyconsentadapt` owns the on-disk `history/plan-<source>.json` and `history/STOP` shapes, unchanged from the
+import's own files). The checkpoint therefore answers in a build without the knowledge-history module
+(`persona_without_knowledge_history`, the legacy `persona_without_knowledge_ui`, `persona_core_only`) or with the
+module switched off (as `knowledge-history`, or as `knowledge-ui`, which switches the import off too) for an import
+the host still holds on disk; with no binding, plan or approval it answers `permission_denied` as for an unselected
+provider. `kb.sent_markers` still goes through the built-in importer's seam while the driver is the in-tree module,
+so it refuses without that module until the import runs as an installed provider (K3–K5 of #16266). Lines an import
+already wrote stay in the day files and are read like any other. The marks themselves are the core's: they come from
+the sent ledger and the day files, so an extension's `kb.day` with `sent.read` is marked with or without the module
+(`docs/extensions/extensions.md`, "Messages sent as the user").
 
 ### History import
 
 A chat source that can read a conversation backwards hands its older history to the knowledge base page by page: the live archive only reads forward from each connector's cursor,
 so a chat's messages from before it began come in through this separate, read-only import (connector side: `docs/protocol/connector-protocol.md` "History"). The writing is
-`server/internal/kb/history.go`; the driver that picks chats, paces the reads and stops on errors is the knowledge-ui module's `server/internal/modules/knowledge-ui/kbhistory` (docs/architecture/core-and-modules.md "Knowledge UI"), and the assistant's
-`kb_history_*` tools control it. It is **off by default**.
+`server/internal/kb/history.go`; the owner's consent — the source plan and its listed chats, the approval fingerprint, revoke and widening checks, `STOP` and the checkpoint
+projection — is the core domain slice `server/internal/kb/historyconsent` (with `historyconsentadapt` for the JSON files); the driver that picks chats, paces the reads and stops on
+errors is the knowledge-history module's `server/internal/modules/knowledge-history/kbhistory`, which imports that slice so the consent rules have one definition, and the
+assistant's `kb_history_*` tools control it. It is **off by default**.
 
 #### Writing
 
@@ -968,7 +990,8 @@ chat's progress, each Agent's last words, to-do conclusions) and chat summaries,
   cleared by `PUT /api/v1/assistant {"main":"-"}`). When requesting a snapshot per message, node passes the session id to `assistant.context`; main-chat snapshots start with "This is the main chat".
 - **AI twin**: Agent prompts end with this chat's profile and its first 3 projects (`<persona-context>`), requiring new conclusions to be written back to the project timeline through `kb_update`.
 - **Scheduled tasks** (morning briefing, evening review and user-created): every run's prompt ends with instructions to review important projects first, report by project and record new progress.
-- **Agent finishes**: after an Agent in herdr ends a turn (before notification decisions), its final words go into the timeline of the project owning its directory
+- **Agent finishes**: after an Agent in herdr ends a turn (before notification decisions), its final words go into the timeline of the project owning its directory,
+  or of the projects the session was placed in ("Placing Agent sessions in projects" below)
   ("Agent · Title · Machine", once per Agent within 30 minutes), triggering a summary rewrite. Once the hub decides the turn stopped, it sends `kb.agent_turn` to the manager,
   queuing it while disconnected (see "Who owns what" above).
 - **Task finishes** (#2820): when a task dispatched by the main chat completes (automatically or by user action), the assistant extracts a one-line conclusion and links from the Agent's final reply and adds them to the project timeline for the working directory ("To-do · Title";
@@ -1194,6 +1217,36 @@ An extension that curates (a daily and weekly pass: triage, sourced summaries, d
   A field the extension wrote then holds until the user edits it or the extension unlocks it.
 - **Conflicts**: the user wins over any extension, an extension over the pipeline; between two extensions the first holder keeps the field. A `conflict` answer is a question for the user, not an error to retry: the extension puts it in its review queue (proposals, review and undo are the extension's, kept in its own data directory).
 - **Scheduling** is the extension's own: `on_startup` with its own timer, remembering the last pass in its data directory and catching up after a restart. **Model calls** for extensions are #6102.
+
+### Placing Agent sessions in projects (#19980)
+
+By default an Agent session belongs to the projects whose code directories (`dirs`) hold its working directory. That
+cannot tell sessions apart when many of them run in one directory for unrelated matters: all of them land in the one
+project that owns the directory. An extension that can tell what a session works on (from its content, a to-do, a
+ticket) says so with a **placement**:
+
+- `PUT /api/v1/kb/agent-projects/<machine>~<session>` with `{"projects": [...]}` (scope `kb.write`) names the projects,
+  each by slug, else by name or alias the way every other reference to a project is resolved (a name beats an alias,
+  then the most recently updated project); a merged project stands for the one it was merged into, however long the
+  chain of merges, and a project that does not exist is `404` and changes nothing. An empty list removes the
+  placement. The answer is `{id, projects}` with the slugs kept.
+- `GET /api/v1/kb/agent-projects` (scope `kb.read`) lists the placements, newest first
+  (`{items: [{machine_id, session_id, projects, updated}]}`).
+
+A placement replaces the directory answer for that session wherever the session is known: the timeline line of a
+finished turn ("Agent finishes" above), a project's Agents in `GET /api/v1/kb/projects/{id}` (a project without
+`dirs` lists Agents once a session is placed in it), and the project names in the Agent triage and delegate prompts.
+A session without a placement, or whose placed projects are all gone, gets the directory answer as before, so an
+install without such an extension behaves exactly as it did. Where only a directory is known (a new Agent's routing,
+`kb.projects` for a directory) the directory answer is used.
+
+A placement keeps naming its project through later merges: the sessions follow the project into the one it went
+into. Deleting a project takes it (and the projects merged into it) out of the placements, so a new project that
+later takes the slug does not inherit the sessions; the trash entry records what each placement lost (`placed`), and
+restoring the project gives it back, except to a session placed anew in between.
+
+The hub does not decide placements and makes no model call for them. They are kept in one file,
+`projects/.agent-projects.json` (a dot file: listings and search skip it), bounded to the newest 5000.
 
 ### Owner information and change notifications
 

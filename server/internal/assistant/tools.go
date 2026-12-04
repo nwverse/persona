@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
@@ -25,7 +26,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // Tools only the assistant (the "Chat" tab's headless Claude) gets: asking on the phone (headless claude has no
@@ -95,6 +95,9 @@ func (s *Service) tool(ctx context.Context, call ToolCall) proto.ToolResult {
 	if res, refused := s.inboxModelRefusal(ctx, call.MachineID, call.SessionID, "", call.Name); refused {
 		return res
 	}
+	if res, refused := s.asideModelRefusal(ctx, call.MachineID, call.SessionID, "", call.Name, true); refused {
+		return res // a side chat reads only (aside_policy.go)
+	}
 	args := call.Arguments
 	if len(args) == 0 {
 		args = json.RawMessage(`{}`)
@@ -112,6 +115,8 @@ func (s *Service) tool(ctx context.Context, call ToolCall) proto.ToolResult {
 		return s.toolPersonaSettings(ctx, call, args) // settings_tool.go
 	case externalSourcesReadTool, externalSourcesWriteTool:
 		return s.toolExternalSources(ctx, call, args)
+	case watchSourceTool:
+		return s.toolWatchSource(ctx, call, args)
 	case "task_plan", "agent_start", "conversation_new":
 		// The optional dispatch policy is checked first: it can refuse a model's call where the task-agent refusal
 		// below still lets a scheduled conversation through. The hub's own starts (an inbox hand-off) come through
@@ -273,7 +278,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		})
 		return s.toolKB(ctx, name, args)
 	case "kb_history_plan", "kb_history_status", "kb_history_stop", "kb_history_resume":
-		return s.historyTool(ctx, name, args) // the knowledge-ui module (knowledge_ui.go)
+		return s.historyTool(ctx, name, args) // the knowledge-history module (knowledge_ui.go)
 	case "interaction_answer":
 		return s.toolInteractionAnswer(ctx, self, args)
 	case "ask_escalate":
@@ -307,22 +312,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if s.isPageRoutineConversation(ctx, machine, self) {
 			return "", errors.New("notify_user is not available to a dashboard routine; update the dashboard with page patch and Persona handles alerts")
 		}
-		var a struct {
-			Title      string `json:"title"`
-			Body       string `json:"body"`
-			PushLevel  string `json:"push_level"`
-			RelatedKey string `json:"related_key"`
-		}
-		if err := json.Unmarshal(args, &a); err != nil || strings.TrimSpace(a.Title+a.Body) == "" {
-			return "", fmt.Errorf("title and body are required")
-		}
-		// An empty level is passed through, not normalised to P1: with ln mode on the hub decides by conversation
-		// (the main conversation's ordinary notices still interrupt, fleet_link.go pushGradingNotifyLevel); with it off the
-		// hub derives P1 for a NotifyPush anyway (hub/push_grading.go levelFor), so delivery there is unchanged.
-		switch a.PushLevel {
-		case "", assistantwire.LevelP0, assistantwire.LevelP1:
-		default:
-			return "", fmt.Errorf("push_level must be P0 or P1")
+		a, err := parseNotifyUserArgs(args)
+		if err != nil {
+			return "", err
 		}
 		if s.justMeNow(machine, self) {
 			// A Just me turn (meeting_justme.go): no push and no copy anywhere; the text stays in the conversation,
@@ -331,43 +323,87 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		// The lock screen and the channels hear there is news, not what it is (health.go): decided once, for the push and
 		// its copies alike.
-		space, _ := s.selfSpace(ctx, self)
+		space, spaceKnown := s.selfSpace(ctx, self)
+		if !spaceKnown && self != "" {
+			spaceKnown = s.isMain(ctx, self) || s.isLeader(ctx, self) // the assistant's own, even before its machine lists it
+		}
 		if s.exitPolicy(ctx, a.Title+"\n"+a.Body, self, space).Redact {
 			a.Title, a.Body = s.redactedNotice(ctx, s.lang(ctx), space)
+		}
+		if s.autopullQuietTurnActive(machine, self) {
+			// Code-level quiet-hours suppression for internal autopull wakes: notify_user is never a
+			// native P0 owner-approval card, so suppress both phone pushes and chat channel copies
+			// without promoting the supervision turn.
+			notifID := "ntf_" + randomHex(8)
+			s.logf("assistant: notify_user suppressed during quiet-hours autopull turn (%s/%s)", machine, short(self))
+			s.recordNotification(ctx, notificationEntry{
+				id:                   notifID,
+				pushLevel:            a.PushLevel,
+				kind:                 assistantwire.NotificationKindNotifyUser,
+				source:               cardNotifyUser,
+				title:                a.Title,
+				body:                 a.Body,
+				machineID:            machine,
+				sessionID:            self,
+				space:                space,
+				spaceKnown:           spaceKnown,
+				held:                 true,
+				heldReason:           autopullQuietHeldReason,
+				deliverySuppressWake: true,
+			})
+			return "Quiet hours are active for this internal autopull turn: non-P0 notifications are suppressed and nothing was sent to the user or chat channels. Finish silently with supervision_finish(visibility=\"silent\", ...) or use a native approval card only if an owner decision is required.", nil
 		}
 		if err := s.promoteSupervision(self); err != nil {
 			return "", err
 		}
 		// Asked for explicitly: every device, the Feishu bot too, and no separate push when this turn ends. pushResult holds
 		// it to its track's push_cap (track_attention.go), and the track tells immersive mode where it is from.
-		res, err := s.pushResult(withCard(ctx, cardNotifyUser), Notification{Subtitle: "Persona", DeviceID: machine, SessionID: self, Title: a.Title, Body: a.Body,
-			Asked: true, Level: a.PushLevel, RelatedKey: clip(strings.TrimSpace(a.RelatedKey), 200), Track: space})
+		decision := s.classifyNotifyAlert(ctx, machine, self, a.PushLevel, a.OwnerQuote, cardNotifyUser, time.Now())
+		notifID := "ntf_" + randomHex(8)
+		suppressWake := s.inDeliveryFollowupTurn(self)
+		res, err := s.pushResult(withCard(ctx, decision.CardSource), Notification{ID: notifID, Subtitle: "Persona", DeviceID: machine, SessionID: self, Title: a.Title, Body: a.Body,
+			Asked: true, Level: a.PushLevel, RelatedKey: clip(strings.TrimSpace(a.RelatedKey), 200), Track: space, GateClass: decision.GateClass})
 		if err != nil {
 			return "", err
 		}
-		// The Feishu bot and the channels with pushes on (channels_copies.go), unless the hub's low-distraction mode held
-		// the notice for the briefing (a P1 one, or a repeat of a related key within 12 hours): a copy there would
-		// interrupt where the phone does not, as a conclusion's card would (push_quiet.go). A held notice marks no
-		// channel pushed, so a turn-end mirror goes as it would without it (#8268).
-		var copies *copyReport
-		if res.Held {
-			s.logf("assistant: notify_user held by low-distraction mode (%s): no copy to the chat channels", res.Reason)
-		} else {
-			copies = s.channelsCopied(machine, self, a.Title, a.Body)
+		if res.Held && decision.HeldReason != "" &&
+			(res.Reason == assistantwire.PushHeldDecisionGate ||
+				decision.HeldReason == assistantwire.PushHeldDecisionGateQuoteUnverified ||
+				decision.HeldReason == assistantwire.PushHeldDecisionGateQuoteUsed) {
+			res.Reason = decision.HeldReason
 		}
+		if !res.Held && decision.ConsumeQuoteKey != "" {
+			s.consumeOwnerNotifyQuote(ctx, decision.ConsumeQuoteKey, time.Now())
+		}
+		// The Feishu bot and the channels with pushes on (channels_copies.go), unless the hub deliberately suppressed
+		// this exact notice through grading, the default decision-rights gate, a session mute or the keyless cooldown:
+		// a copy there would interrupt where the phone does not. A suppressed notice marks no channel pushed, so a
+		// turn-end mirror goes as it would without it (#8268). no_device and filtered outcomes keep their existing
+		// channel-copy behavior.
+		var copies *copyReport
+		if notifySuppressesCopies(res) {
+			s.logf("assistant: notify_user suppressed (%s): no copy to the chat channels", res.Reason)
+		} else {
+			copies = s.channelsCopiedFor(notifID, machine, self, a.Title, a.Body)
+		}
+		copied := copies.wait(notifyCopyWait)
 		s.recordNotify(ctx, machine, self, notifyMissed(res)) // an interruption when a device took it (north_star.go)
 		s.recordNotification(ctx, notificationEntry{
-			kind:       assistantwire.NotificationKindNotifyUser,
-			source:     cardNotifyUser,
-			title:      a.Title,
-			body:       a.Body,
-			machineID:  machine,
-			sessionID:  self,
-			space:      space,
-			held:       res.Held,
-			heldReason: res.Reason,
+			id:                   notifID,
+			pushLevel:            a.PushLevel,
+			kind:                 assistantwire.NotificationKindNotifyUser,
+			source:               decision.CardSource,
+			title:                a.Title,
+			body:                 a.Body,
+			machineID:            machine,
+			sessionID:            self,
+			space:                space,
+			spaceKnown:           spaceKnown,
+			held:                 res.Held,
+			heldReason:           res.Reason,
+			deliverySuppressWake: suppressWake,
 		})
-		return notifyAnswerText(s.lang(ctx), res, copies.wait(notifyCopyWait)), nil
+		return notifyAnswerText(s.lang(ctx), res, copied), nil
 	case "urgent_call":
 		return s.toolUrgentCall(ctx, machine, self, args) // urgent_call_tool.go
 	case "conversations_list":
@@ -376,6 +412,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.toolConversationsSwitch(ctx, machine, self, args)
 	case "conversation_read":
 		return s.toolConversationRead(ctx, self, args)
+	case expandEventTool:
+		if verified, _ := ctx.Value(verifiedEventCallerKey{}).(bool); !verified {
+			return "", errors.New("expand_event requires a verified conversation")
+		}
+		return s.toolExpandEvent(ctx, machine, self, args)
 	case "conversation_rename":
 		return s.toolConversationRename(ctx, self, args)
 	case "conversation_archive", "conversation_unarchive":
@@ -435,7 +476,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		return "Cancelled.", nil
 	case "machines_list":
-		return s.toolMachinesList(ctx)
+		return s.toolMachinesListWithArgs(ctx, args)
 	case "machine_redeploy":
 		return s.toolMachineRedeploy(ctx, machine, args)
 	case "agents_list":
@@ -449,7 +490,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			Turns     int    `json:"turns"`
 		}
 		_ = json.Unmarshal(args, &a)
-		return s.toolAgentRead(ctx, a.Machine, a.SessionID, a.Turns, s.agentCallerSpace(ctx, machine, self))
+		return s.toolAgentReadFor(ctx, self, a.Machine, a.SessionID, a.Turns, s.agentCallerSpace(ctx, machine, self))
 	case "agent_send":
 		wait, waitErr := agentWaitDuration(args)
 		if waitErr != nil {
@@ -527,6 +568,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		if stoppedAgent(c) { // read-only (#4754): a message does not start it; only a resume asked for does (#8099)
 			if exitText(a.Text) {
+				if self != "" {
+					s.dismissAgentSendReplyTarget(self, SessionRef{MachineID: am.ID, SessionID: c.SessionID}, time.Now())
+				}
 				return fmt.Sprintf("%s has already stopped: nothing was sent.", agentLabel(c)), nil
 			}
 			if !a.Resume {
@@ -716,6 +760,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// The user's attachments, copied to the agent's computer when it is another one: the text ends with them, the
 		// pictures in the <attached_images> block a picture sent straight to the agent ends with (#2437).
 		params := sendParams(c.SessionID, text, a.DismissNotice)
+		params["steer"] = true // agent_send interjections steer a running turn mid-turn instead of waiting in a local queue
 		inputID := ""
 		if handoff != nil {
 			inputID = handoff.ID
@@ -739,7 +784,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 			out, observed := s.waitAgentReplyWithOutcome(ctx, receipt, inputID, wait, fixedWaitTarget(am.ID, c.SessionID))
 			if handoff == nil && self != "" && shouldTrackAgentSendWake(a.Text, len(atts), observed) {
-				s.trackAgentSendReplyWait(sendCtx, self, am.ID, c, sentAt)
+				s.trackAgentSendReplyWait(sendCtx, self, am.ID, c, sentAt, inputID)
+			} else if self != "" {
+				s.dismissAgentSendReplyTarget(self, SessionRef{MachineID: am.ID, SessionID: c.SessionID}, time.Now())
 			}
 			return out, nil
 		}
@@ -871,7 +918,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			Worktree          struct {
 				Branch string `json:"branch"`
 			} `json:"worktree"`
-			Ultracode bool `json:"ultracode"`
+			Ultracode bool   `json:"ultracode"`
+			AgyMode   string `json:"agy_mode"`
 			// Attachments: the user's pictures and files, by their paths on this conversation's computer (#2437).
 			Attachments []string `json:"attachments"`
 			// SecretEnv: environment variables the Agent gets from secret providers, by reference, after the user
@@ -889,6 +937,14 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		if a.PermissionMode = strings.TrimSpace(a.PermissionMode); a.PermissionMode != "" && !slices.Contains(proto.PermissionModes, a.PermissionMode) {
 			return "", fmt.Errorf("invalid permission_mode %q; no agent was started", a.PermissionMode)
+		}
+		if a.AgyMode = strings.TrimSpace(a.AgyMode); !agentprompt.ValidAgyMode(a.AgyMode) {
+			return "", fmt.Errorf("invalid agy_mode %q; must be empty, %q, %q or %q; no agent was started", a.AgyMode, agentprompt.AgyModeBoost, agentprompt.AgyModeGoal, agentprompt.AgyModeTeamwork)
+		}
+		if a.AgyMode != "" {
+			if orig, guest := s.conversationAgyRestriction(ctx, self); guest || orig == OriginInbox {
+				return "", fmt.Errorf("agy_mode is not allowed in %s conversations; no agent was started", agyRestrictionLabel(orig, guest))
+			}
 		}
 		if a.Host = strings.TrimSpace(a.Host); checkStartHostName(a.Host) != nil {
 			return "", fmt.Errorf("%w; no agent was started", checkStartHostName(a.Host))
@@ -999,10 +1055,12 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		decision := newPlacement(am.ID, "enforce")
 		ctx = context.WithValue(ctx, placementKey{}, decision)
+		laid, _ := run["model"].(string) // the caller's, the tier's or Model configuration's, before the fit
 		swapped, fit, err := s.fitNewLauncher(ctx, am, own, run)
 		if err != nil {
 			if len(decision.candidate(am.ID).Hits) > 0 {
 				decision.ReasonKey = "launcher_missing"
+				decision.markFailed(am.ID, err.Error())
 				s.savePlacement(ctx, decision)
 			}
 			return "", fmt.Errorf("%w; no agent was started", err)
@@ -1016,6 +1074,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		a.Speed, _ = run["speed"].(string)
 		if err := checkStartSpeed(run, fit, ""); err != nil {
 			return "", fmt.Errorf("%w; no agent was started", err)
+		}
+		// The model as fitted on this computer, whether or not the launcher was swapped: a bare family name
+		// ("gemini") the caller, a tier or Model configuration gave is now a model the launcher runs, or left out
+		// for its own default (fitStartModel), and that is what the node is sent below, never the bare name.
+		_, bareLaid := bareModelFamily(laid)
+		if bareLaid {
+			a.Model, _ = run["model"].(string)
 		}
 		if swapped != "" {
 			a.Launcher, _ = run["launcher"].(string)
@@ -1044,6 +1109,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// The admission gate refuses a too-busy computer before the user is asked to approve anything.
 		gated, _ := run["launcher"].(string)
 		if err := s.checkAgentStartInPool(ctx, am.ID, s.startLauncher(ctx, gated), a.Pool); err != nil {
+			decision.markFailed(am.ID, err.Error())
 			s.savePlacement(ctx, decision)
 			return "", fmt.Errorf("%w; no agent was started", err)
 		}
@@ -1073,6 +1139,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.Ultracode {
 			where += " · ultracode"
 		}
+		if a.AgyMode != "" && fit.agent == agentprompt.Antigravity {
+			where += " · agy_mode=" + a.AgyMode
+		}
 		if ok, outcome, err := s.confirmOutbound(ctx, machine, self, name, a.Prompt, where+"\n\n"+a.Prompt, withoutSecretEnv(args)); err != nil {
 			return "", err
 		} else if !ok {
@@ -1093,6 +1162,12 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		params := map[string]any{"cwd": a.Cwd, "launcher": a.Launcher, "model": a.Model, "effort": a.Effort, "speed": a.Speed, "permission_mode": a.PermissionMode, "tab_name": title, "title": title}
 		if own.model != "" {
 			params["explicit_model"] = own.model
+			if _, bare := bareModelFamily(own.model); bare {
+				params["explicit_model"] = a.Model // as fitted above; "" with the launcher's own default
+				if a.Model == "" {
+					delete(params, "explicit_model")
+				}
+			}
 		}
 		if len(a.ModelAliases) != 0 {
 			params["model_aliases"] = a.ModelAliases
@@ -1107,7 +1182,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.Ultracode {
 			params["ultracode"] = true
 		}
-		if err := s.applyModel(sctx, "agent.new", params); err != nil {
+		// A bare family name left out for the launcher's own default stays out: Model configuration does not fill it in.
+		if err := s.applyModelBinding(sctx, "agent.new", params, bareLaid && a.Model == ""); err != nil {
 			return "", err
 		}
 		// A launcher that failed its health check here runs on a machine where it works (launcher_health_check.go).
@@ -1119,7 +1195,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		decision.Reason = note
 		if moved {
-			decision.Choice = alt.ID
+			decision.markPending(alt.ID)
 			a.Cwd = rehome(a.Cwd, am, alt)
 			params["cwd"], am = a.Cwd, alt
 			// The same launcher name may mean a different agent on the destination. Reuse its list before choosing permissions.
@@ -1136,6 +1212,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err := s.applyOmpStartDefaults(sctx, am, own, fit, params); err != nil {
 			return "", err
 		}
+		prompt = agentprompt.ApplyAgyMode(fit.agent, a.AgyMode, prompt)
 		if !a.SkipProjectMemory {
 			prompt = s.withProjectContextForAgent(sctx, am.ID, a.Cwd, self, fit.agent, prompt)
 		}
@@ -1235,6 +1312,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		decision.TaskID = task.ID
 		params["creation_id"], params["incarnation"] = task.ID, "start_"+randomHex(8)
+		params["op_id"] = "op_" + randomHex(12)
 		// The to-do is there before the start, so the Agent's model requests name it from their first one: the headers are
 		// fixed when the Agent starts, and linking it to the to-do afterwards does not reach them.
 		params["model_source"] = planModelSource(PlanTask{TodoID: task.ID})
@@ -1268,6 +1346,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		final, _ := params["launcher"].(string)
 		release, err := s.admitAgentStartInPool(sctx, am.ID, s.startLauncher(ctx, final), a.Pool)
 		if err != nil {
+			decision.markFailed(am.ID, err.Error())
 			s.savePlacement(ctx, decision)
 			failBeforeStart(err.Error())
 			return "", fmt.Errorf("%w; no agent was started", err)
@@ -1520,7 +1599,7 @@ var liveSendWait = 90 * time.Second
 func (s *Service) startedWithoutAnswer(ctx context.Context, decision *placement, m Device, launcher, launcherKind, cwd, note, expectID string, knownIDs map[string]bool, task Todo, told, requestedName, nameFrom string, run *db.TodoRun) string {
 	confirmed := func(sess proto.Session, source string) string {
 		// The machine confirmed this identity even if linking its task fails.
-		decision.SessionID = sess.SessionID
+		decision.markChosen(m.ID, sess.SessionID)
 		s.savePlacement(ctx, decision)
 		s.nameAgentTabLater(agentTabNameStart(m.ID, sess, requestedName, nameFrom))
 		closed, linkErr := s.linkStartedAgentTask(ctx, task, m, cwd, sess.SessionID, cmp.Or(sess.Agent, launcherKind), run)
@@ -1612,45 +1691,10 @@ type questions struct {
 }
 
 func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, args json.RawMessage) (string, error) {
-	var a struct {
-		Questions []struct {
-			Question    string                 `json:"question"`
-			Header      string                 `json:"header"`
-			MultiSelect bool                   `json:"multiSelect"`
-			Options     []proto.QuestionOption `json:"options"`
-		} `json:"questions"`
-		// Wait false: the card goes up and the tool returns at once (ask_later.go). Unset is true.
-		Wait          *bool  `json:"wait"`
-		DecisionScope string `json:"decision_scope"`
-		WhyOwner      string `json:"why_owner"`
-		OwnerAction   string `json:"owner_action"`
-	}
-	if err := json.Unmarshal(args, &a); err != nil || len(a.Questions) == 0 {
-		return "", fmt.Errorf("questions are required")
-	}
-	if a.WhyOwner != "" && !slices.Contains(whyOwners, a.WhyOwner) {
-		return "", fmt.Errorf("why_owner is one of %s", strings.Join(whyOwners, ", "))
-	}
-	if a.OwnerAction != "" && !slices.Contains([]string{"personal_unlock", "login", "second_factor", "experience_check", "spending"}, a.OwnerAction) {
-		return "", errors.New("owner_action must name a personal unlock, login, second factor, experience check or spending")
-	}
-	var da askDeadlineArgs
-	if err := json.Unmarshal(args, &da); err != nil {
-		return "", fmt.Errorf("arguments: %v", err) // a deadline or reversible of the wrong type is no deadline to ignore
-	}
 	now := time.Now()
-	deadline, err := readAskDeadline(da, now)
+	a, da, deadline, err := parseAskUserArgs(args, now)
 	if err != nil {
 		return "", err
-	}
-	if a.DecisionScope != "" && a.DecisionScope != "internal" && a.DecisionScope != "owner" {
-		return "", errors.New("decision_scope must be internal or owner")
-	}
-	if a.WhyOwner == "" && a.OwnerAction == "" && a.DecisionScope != "internal" {
-		return "", errors.New("say decision_scope=internal for execution questions, or supply why_owner/owner_action for an owner decision; personal unlocks must use owner_action=personal_unlock, never provide a private key")
-	}
-	if a.DecisionScope == "internal" && (a.WhyOwner != "" || a.OwnerAction != "") {
-		return "", errors.New("an owner reason or personal action cannot be labelled internal")
 	}
 	if a.DecisionScope == "internal" && s.justMeNow(machine, sessionID) {
 		return "", errors.New("cannot route an internal ask_user during a private (Just me) turn: decide execution details yourself or supply why_owner/owner_action for an owner decision")
@@ -1676,25 +1720,20 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 		ToolName: "ask_user", ToolInput: args, DecisionClass: askUserDecisionClass(a.WhyOwner, a.OwnerAction),
 		CreatedAt: now.UTC(), ExpiresAt: expires.UTC(),
 	}
+	var sessionRow proto.Session
+	var hasSessionRow bool
 	if c, ok := s.session(ctx, machine, sessionID); ok {
 		ix.Cwd = c.Cwd
-		if t := transcript.Title(c.Title); t != "" {
-			ix.SessionTitle = t
-		}
+		sessionRow = c
+		hasSessionRow = true
 	}
+	ix = s.resolveAskUserSessionTitle(ctx, ix, sessionRow, hasSessionRow)
 	for i, q := range a.Questions {
 		ix.Questions = append(ix.Questions, proto.Question{Question: q.Question, Header: q.Header, MultiSelect: q.MultiSelect, Options: q.Options,
 			Recommend: askRecommend(da, i, q.Options)})
 	}
 	keepAskDecision(&ix, da, deadline)
-	if !deadline.At.IsZero() && deadline.Reversible && (a.OwnerAction != "" || a.WhyOwner == whyVisible || a.WhyOwner == whyIrreversible) {
-		return "", errors.New("personal actions, outward writes, spending and irreversible decisions cannot take a default")
-	}
 	markRecommended(s.lang(ctx), s.location(ctx), ix.Questions, deadline)
-	// Answers come back keyed by question text: two questions with the same text would lose one answer.
-	if proto.HasDuplicateQuestionText(ix.Questions) {
-		return "", i18n.Err("hub-hub.duplicate_question")
-	}
 	if questionOwnerSource(ix) != "" {
 		if err := s.promoteSupervision(sessionID); err != nil {
 			return "", err
@@ -1956,7 +1995,11 @@ func (s *Service) Action(ctx context.Context, a Action) (ActionResult, error) {
 
 // machineByName is the machine by its id, else by its name or ssh alias (any case).
 func (s *Service) machineByName(ctx context.Context, id string) (Device, bool) {
-	devices := s.devices(ctx)
+	return machineNamed(s.devices(ctx), id)
+}
+
+// machineNamed is machineByName in a machine list already read.
+func machineNamed(devices []Device, id string) (Device, bool) {
 	for _, m := range devices {
 		if m.ID == id {
 			return m, true
@@ -1997,6 +2040,8 @@ func (s *Service) findAgent(ctx context.Context, machine, id string) (Device, pr
 
 // findAgentInSpace resolves a full id, prefix, or exact session alias among eligible sessions. An empty
 // machine searches all of them. A nil space preserves the lookup for other callers.
+// When no eligible cached row matches, it propagates list errors and probes the live node so a lagging
+// hub cache returns an unknown-state error rather than claiming "no agent".
 func (s *Service) findAgentInSpace(ctx context.Context, machine, id string, space *string) (Device, proto.Session, error) {
 	id = strings.TrimSpace(id)
 	if len(id) < 6 {
@@ -2007,23 +2052,45 @@ func (s *Service) findAgentInSpace(ctx context.Context, machine, id string, spac
 	var aliasDev *Device
 	var aliasSess proto.Session
 	aliasMatches := 0
+	filteredOut := false
+	var listErrDev Device
+	var listErr error
+	var searched []Device
+	var wantMachine Device
+	var hasWantMachine bool
+	if machine != "" {
+		wantMachine, hasWantMachine = s.machineByName(ctx, machine)
+	}
 	for _, m := range s.devices(ctx) {
 		if machine != "" {
-			if want, ok := s.machineByName(ctx, machine); !ok || want.ID != m.ID {
+			if !hasWantMachine || wantMachine.ID != m.ID {
 				continue
 			}
 		}
-		list, _ := s.sessions(ctx, m.ID)
+		searched = append(searched, m)
+		list, err := s.sessions(ctx, m.ID)
+		if err != nil {
+			if !errors.Is(err, ErrNoDevice) && listErr == nil {
+				listErrDev, listErr = m, err
+			}
+			continue
+		}
 		for _, c := range list {
-			if c.HiddenByDirectory() || space != nil && (c.IsDeleted() || runSpace(c) != *space) {
+			matchesID := c.SessionID == id || strings.HasPrefix(c.SessionID, id)
+			matchesAlias := !matchesID && slices.Contains(c.Aliases(), id)
+			if !matchesID && !matchesAlias {
 				continue
 			}
-			if c.SessionID == id || strings.HasPrefix(c.SessionID, id) {
+			if c.HiddenByDirectory() || space != nil && (c.IsDeleted() || runSpace(c) != *space) {
+				filteredOut = true
+				continue
+			}
+			if matchesID {
 				if found != nil {
 					return Device{}, proto.Session{}, fmt.Errorf("session_id %s is ambiguous; use the full id and machine", id)
 				}
 				found, session = &m, c
-			} else if slices.Contains(c.Aliases(), id) {
+			} else {
 				aliasMatches++
 				aliasDev, aliasSess = &m, c
 			}
@@ -2037,6 +2104,19 @@ func (s *Service) findAgentInSpace(ctx context.Context, machine, id string, spac
 	}
 	if aliasMatches > 1 {
 		return Device{}, proto.Session{}, fmt.Errorf("session_id %s is ambiguous; use the full id and machine", id)
+	}
+	// Keep privacy-space and hidden-directory filtering opaque: never probe the node
+	// when the session matched in the cache only inside an ineligible space or directory.
+	if filteredOut {
+		return Device{}, proto.Session{}, fmt.Errorf("no agent %s (use agents_list)", id)
+	}
+	if listErr != nil {
+		return Device{}, proto.Session{}, agentListUnavailableErr(cmp.Or(listErrDev.Name, listErrDev.ID), id, listErr)
+	}
+	for _, m := range searched {
+		if s.probeUnlistedSession(ctx, m.ID, id, true) != sessionPresenceMissing {
+			return Device{}, proto.Session{}, agentStateUnknownErr(cmp.Or(m.Name, m.ID), id)
+		}
 	}
 	return Device{}, proto.Session{}, fmt.Errorf("no agent %s (use agents_list)", id)
 }
@@ -2308,6 +2388,10 @@ func (s *Service) describeAgents(ctx context.Context, state, machine, query stri
 }
 
 func (s *Service) toolAgentRead(ctx context.Context, machine, id string, turns int, space string) (string, error) {
+	return s.toolAgentReadFor(ctx, "", machine, id, turns, space)
+}
+
+func (s *Service) toolAgentReadFor(ctx context.Context, self, machine, id string, turns int, space string) (string, error) {
 	m, c, err := s.findAgentInSpace(ctx, machine, id, &space)
 	if err != nil {
 		return "", err
@@ -2320,6 +2404,9 @@ func (s *Service) toolAgentRead(ctx context.Context, machine, id string, turns i
 	}
 	if err := s.call(ctx, m.ID, DeviceSessionItems, map[string]any{"session_id": c.SessionID, "turns": min(turns, 10)}, &res); err != nil {
 		return "", err
+	}
+	if self != "" {
+		s.noteAgentSendReplyRead(self, m.ID, c, res.Items, time.Now())
 	}
 	state := stateNames[c.State]
 	if agyTerminalSession(c) {
@@ -2455,6 +2542,9 @@ func kbUpdateText(args json.RawMessage) string {
 	if u.Pinned != nil {
 		parts = append(parts, *u.Pinned)
 	}
+	if u.CommunicationStyle != nil {
+		parts = append(parts, *u.CommunicationStyle)
+	}
 	parts = append(parts, u.Aliases...)
 	parts = append(parts, u.Tags...)
 	if p := u.Profile; p != nil {
@@ -2500,4 +2590,87 @@ func (s *Service) healthTools(ctx context.Context, machine, session string) []pr
 		return nil
 	}
 	return localizedMCPTools(toolsNamed(healthToolNames), s.toolLanguage(ctx))
+}
+
+// askUserCall is what ask_user is called with.
+type askUserCall struct {
+	Questions []struct {
+		Question    string                 `json:"question"`
+		Header      string                 `json:"header"`
+		MultiSelect bool                   `json:"multiSelect"`
+		Options     []proto.QuestionOption `json:"options"`
+	} `json:"questions"`
+	// Wait false: the card goes up and the tool returns at once (ask_later.go). Unset is true.
+	Wait          *bool  `json:"wait"`
+	DecisionScope string `json:"decision_scope"`
+	WhyOwner      string `json:"why_owner"`
+	OwnerAction   string `json:"owner_action"`
+}
+
+// parseAskUserArgs reads and checks an ask_user call as of now: questions, the decision rights and the deadline. The
+// notify judgment evaluation reads the model's calls with it too.
+func parseAskUserArgs(args json.RawMessage, now time.Time) (a askUserCall, da askDeadlineArgs, deadline askDeadline, err error) {
+	if err := json.Unmarshal(args, &a); err != nil || len(a.Questions) == 0 {
+		return a, da, deadline, fmt.Errorf("questions are required")
+	}
+	if a.WhyOwner != "" && !slices.Contains(whyOwners, a.WhyOwner) {
+		return a, da, deadline, fmt.Errorf("why_owner is one of %s", strings.Join(whyOwners, ", "))
+	}
+	if a.OwnerAction != "" && !slices.Contains([]string{"personal_unlock", "login", "second_factor", "experience_check", "spending"}, a.OwnerAction) {
+		return a, da, deadline, errors.New("owner_action must name a personal unlock, login, second factor, experience check or spending")
+	}
+	if err := json.Unmarshal(args, &da); err != nil {
+		return a, da, deadline, fmt.Errorf("arguments: %v", err) // a deadline or reversible of the wrong type is no deadline to ignore
+	}
+	deadline, err = readAskDeadline(da, now)
+	if err != nil {
+		return a, da, deadline, err
+	}
+	if a.DecisionScope != "" && a.DecisionScope != "internal" && a.DecisionScope != "owner" {
+		return a, da, deadline, errors.New("decision_scope must be internal or owner")
+	}
+	if a.WhyOwner == "" && a.OwnerAction == "" && a.DecisionScope != "internal" {
+		return a, da, deadline, errors.New("say decision_scope=internal for execution questions, or supply why_owner/owner_action for an owner decision; personal unlocks must use owner_action=personal_unlock, never provide a private key")
+	}
+	if a.DecisionScope == "internal" && (a.WhyOwner != "" || a.OwnerAction != "") {
+		return a, da, deadline, errors.New("an owner reason or personal action cannot be labelled internal")
+	}
+	if !deadline.At.IsZero() && deadline.Reversible && (a.OwnerAction != "" || a.WhyOwner == whyVisible || a.WhyOwner == whyIrreversible) {
+		return a, da, deadline, errors.New("personal actions, outward writes, spending and irreversible decisions cannot take a default")
+	}
+	// Answers come back keyed by question text: two questions with the same text would lose one answer.
+	asked := make([]proto.Question, len(a.Questions))
+	for i, q := range a.Questions {
+		asked[i].Question = q.Question
+	}
+	if proto.HasDuplicateQuestionText(asked) {
+		return a, da, deadline, i18n.Err("hub-hub.duplicate_question")
+	}
+	return a, da, deadline, nil
+}
+
+// notifyUserArgs is what notify_user is called with.
+type notifyUserArgs struct {
+	Title      string `json:"title"`
+	Body       string `json:"body"`
+	PushLevel  string `json:"push_level"`
+	RelatedKey string `json:"related_key"`
+	OwnerQuote string `json:"owner_quote"`
+}
+
+// parseNotifyUserArgs reads and checks a notify_user call. An empty level is passed through, not normalised to P1: with
+// push grading on the hub decides by conversation (the main conversation's ordinary notices still interrupt,
+// fleet_link.go pushGradingNotifyLevel); with it off the hub derives P1 for a NotifyPush anyway (hub/push_grading.go
+// levelFor), so delivery there is unchanged. The notify judgment evaluation reads the model's calls with it too.
+func parseNotifyUserArgs(args json.RawMessage) (notifyUserArgs, error) {
+	var a notifyUserArgs
+	if err := json.Unmarshal(args, &a); err != nil || strings.TrimSpace(a.Title+a.Body) == "" {
+		return a, fmt.Errorf("title and body are required")
+	}
+	switch a.PushLevel {
+	case "", assistantwire.LevelP0, assistantwire.LevelP1:
+	default:
+		return a, fmt.Errorf("push_level must be P0 or P1")
+	}
+	return a, nil
 }

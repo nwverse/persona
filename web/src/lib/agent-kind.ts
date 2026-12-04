@@ -28,6 +28,7 @@ const MARK_ALIASES: Record<string, MarkedAgent> = {
   grokcli: "grok",
   antigravity: "agy",
   antigravitycli: "agy",
+  antigravitydesktop: "agy",
   googleantigravity: "agy",
   deepseek: "dsh",
   deepseekharness: "dsh",

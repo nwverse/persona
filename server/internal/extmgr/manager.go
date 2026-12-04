@@ -143,17 +143,20 @@ type Manager struct {
 	browserBackends browserRegistry
 	// iphoneTurns: one iphone_do at a time per iPhone, across conversations (iphone.go, iphoneTurn).
 	iphoneTurns sync.Map
+	// iphoneFollowup: bounded follow-up status refreshes while a paired iPhone is "connecting" (iphone.go).
+	iphoneFollowup iphoneFollowup
 	// serving: the requests the hub relayed to the extensions being served now, a WebSocket (a voice call, an
 	// extension's live view) for as long as it is open (Serving).
 	serving atomic.Int64
 
-	opts    Options
-	cfg     *Config
-	version string
-	build   update.Build
-	logger  *log.Logger
-	store   Store
-	secret  *secretkey.Box
+	opts          Options
+	cfg           *Config
+	version       string
+	build         update.Build
+	logger        *log.Logger
+	store         Store
+	sourceSyncNow func() time.Time // test clock for source observations
+	secret        *secretkey.Box
 
 	ctx context.Context
 
@@ -484,6 +487,12 @@ func (h *Manager) waitPrepared(ctx context.Context, ix proto.Interaction, op app
 		// The legacy wait never entered Apply. Keep the original error while making
 		// that definite outcome distinguishable from an uncertain Apply failure.
 		return approval.Outcome{}, fmt.Errorf("%w: %w", approval.ErrNotApplied, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return approval.Outcome{}, fmt.Errorf("%w: %w", approval.ErrNotApplied, err)
+	}
+	if (!ix.ExpiresAt.IsZero() && !time.Now().Before(ix.ExpiresAt)) || r.Late || r.Cancel || r.Dismiss || (ix.Private && r.Remembered) {
+		return approval.Outcome{Text: op.Unanswered}, nil
 	}
 	switch {
 	case r.UserAllowed():

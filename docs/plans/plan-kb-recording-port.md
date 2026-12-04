@@ -507,7 +507,7 @@ Same as before: the interfaces and types are in the contract package, pure; `int
 module (`TestCoreImportsNoModule`); the module imports the contract and the library packages it already imports. The adapter
 that implements `Core` is in `internal/kb` (a recording-port file). With no import of `internal/kb` left in the module, the
 `recording internal/kb` pair is deleted by the PR that removes the last import (a stale pair fails the guard). The
-`knowledge-ui internal/kb` line is a different module and is not touched. Whether this design gets there: section 6, PR 5.
+`knowledge-history internal/kb` line (`knowledge-ui` until #16266) is a different module and is not touched. Whether this design gets there: section 6, PR 5.
 
 ## 4. Locks and data
 

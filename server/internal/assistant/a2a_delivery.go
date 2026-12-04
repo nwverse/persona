@@ -135,7 +135,7 @@ func a2aReadTurn(items []proto.Item, current bool) a2aTurnView {
 				continue
 			}
 			out.failed = false
-			out.reply = a2aCleanText(item.Text)
+			out.reply = a2aReplyText(item.Text)
 		}
 		if closed && item.ID == end.Key && item.Kind == proto.KindNotice && item.Text == userStoppedNotice {
 			out.interrupted = true
@@ -176,8 +176,7 @@ func (s *Service) a2aProcess(ctx context.Context, st a2aStore, cfg assistantwire
 		s.forgetA2ASubagent(t.ID)
 		return s.a2aSave(ctx, st, t)
 	}
-	machine := s.logicalExecutionMachine(ctx, t.TargetMachine, t.TargetSession)
-	offline := s.computerState(machine).state == standingComputerOffline
+	offline := s.a2aTargetMachineOffline(ctx, t.target())
 	if !a2aTerminal(t.State) && offline != t.Disconnected {
 		t.Disconnected = offline
 		if len(t.Events) < a2aMaxEvents/4 {
@@ -208,10 +207,20 @@ func (s *Service) a2aProcess(ctx context.Context, st a2aStore, cfg assistantwire
 		}
 		to, from := t.target(), t.source()
 		if offline && e.Kind == "message" {
+			if e.Delivery == a2aQueued {
+				if _, err := s.a2aSetWaitingReason(ctx, st, t, i, a2aComputerOfflineWaitingReason); err != nil {
+					return err
+				}
+			}
 			if changed, err := s.a2aExpireDelivery(ctx, st, t, i); changed || err != nil {
 				return err
 			}
 			continue
+		}
+		if !offline && e.Kind == "message" && e.Delivery == a2aQueued && e.DeliveryReason == a2aComputerOfflineWaitingReason {
+			if _, err := s.a2aSetWaitingReason(ctx, st, t, i, ""); err != nil {
+				return err
+			}
 		}
 		if e.Kind != "message" {
 			to, from = from, to
@@ -350,18 +359,41 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int
 		if changed, err := s.a2aExpireDelivery(ctx, st, t, i); changed || err != nil {
 			return changed, err
 		}
-		if e.Delivery == a2aSending && time.Since(e.Attempted) > 15*time.Second {
+		if e.Delivery == a2aSending && !s.a2aWakes.isInFlight(to) && time.Since(e.Attempted) > 15*time.Second {
 			return true, s.a2aReceipt(ctx, st, t.ID, e.Seq, a2aUncertain)
 		}
 		return false, nil
 	}
 	sess, ok, err := s.sessionNow(ctx, to.Machine, to.Session)
 	if err != nil || !ok {
+		if errors.Is(err, apierr.ErrOffline) {
+			if _, setErr := s.a2aSetWaitingReason(ctx, st, t, i, a2aComputerOfflineWaitingReason); setErr != nil {
+				return false, setErr
+			}
+		}
+		return s.a2aExpireDelivery(ctx, st, t, i)
+	}
+	sess = s.a2aDecorated(sess) // the node's row: the hub's Assistant flag, which a2aTaskSendable and a2aResumeAllowed read
+	now := s.a2aWakes.clock()
+	if sess.Assistant && s.a2aOwnerTurnActive(to.Session, now) {
+		if _, err := s.a2aSetWaitingReason(ctx, st, t, i, a2aOwnerTurnWaitingReason); err != nil {
+			return false, err
+		}
 		return s.a2aExpireDelivery(ctx, st, t, i)
 	}
 	allowSubagent := t.Launch != nil && t.target() == to
-	resume := e.Kind != "message" && a2aResumeAllowed(sess, allowSubagent, a2aOwnSource(t, to))
-	if !resume && (!a2aTaskSendable(sess, t, to) || !a2aIdle(sess)) {
+	assistantWake := a2aAssistantWakeAllowed(sess, t, to)
+	resume := !assistantWake && e.Kind != "message" && a2aResumeAllowed(sess, allowSubagent, a2aOwnSource(t, to))
+	if !assistantWake && !resume && (!a2aTaskSendable(sess, t, to) || !a2aIdle(sess)) {
+		if reason := a2aCannotDeliverReason(sess, e.Kind == "message"); reason != "" {
+			if _, err := s.a2aSetWaitingReason(ctx, st, t, i, reason); err != nil {
+				return false, err
+			}
+		} else if a2aIsManagedWaitingReason(e.DeliveryReason) && e.DeliveryReason != "" {
+			if _, err := s.a2aSetWaitingReason(ctx, st, t, i, ""); err != nil {
+				return false, err
+			}
+		}
 		return s.a2aExpireDelivery(ctx, st, t, i)
 	}
 	if device, remote := strings.CutPrefix(t.Owner, "device:"); remote && e.Kind == "message" {
@@ -375,12 +407,60 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int
 			return true, s.a2aSave(ctx, st, t)
 		}
 	}
+	execMachine := s.logicalExecutionMachine(ctx, to.Machine, to.Session)
+	body, err := s.budgetA2AReceipt(ctx, t, e, to, from)
+	if err != nil {
+		return false, err
+	}
+	event := *e
+	event.Text = body
+	text := a2aPrompt(t, &event, from, string(s.lang(ctx)), s.a2aSessionExecutable(ctx, execMachine, sess))
+	if assistantWake {
+		senderKey := a2aWakeSenderKey(t, e.Kind == "message")
+		proceed, waitReason := s.a2aWakes.begin(to, senderKey, now)
+		if !proceed {
+			if _, err := s.a2aSetWaitingReason(ctx, st, t, i, waitReason); err != nil {
+				return false, err
+			}
+			return s.a2aExpireDelivery(ctx, st, t, i)
+		}
+		params := map[string]any{
+			"session_id": to.Session, "text": text, "client_msg_id": id, "message_source": a2aMessageSource(from),
+			"a2a_wake_on_send": true,
+		}
+		s.putConversationCategories(ctx, to.Session, params)
+		if err := s.a2aAssistantWakeModel(ctx, to.Machine, to.Session, params); err != nil {
+			s.a2aWakes.finish(to, senderKey, now, true)
+			if _, setErr := s.a2aSetWaitingReason(ctx, st, t, i, "The receiving assistant conversation's model configuration could not be loaded for wake; waiting for it to become live and idle."); setErr != nil {
+				return false, setErr
+			}
+			return s.a2aExpireDelivery(ctx, st, t, i)
+		}
+		e.Delivery, e.Attempted, e.DeliveryReason = a2aSending, time.Now().UTC(), ""
+		if err := s.a2aSave(ctx, st, t); err != nil {
+			s.a2aWakes.finish(to, senderKey, now, true)
+			return false, err
+		}
+		taskID, seq, wakeAt := t.ID, e.Seq, now
+		go func() {
+			wakeCtx, cancel := context.WithTimeout(s.runCtx(), agentStartTimeout)
+			defer cancel()
+			noDelivery, sendErr := s.a2aSendNodeWithOutcome(wakeCtx, st, taskID, seq, to, "session.a2a.send", params, true)
+			s.a2aWakes.finish(to, senderKey, wakeAt, noDelivery)
+			if sendErr != nil {
+				s.logf("A2A wake assistant %s: %v", taskID, sendErr)
+			}
+			s.a2aSignal()
+		}()
+		return true, nil
+	}
 	e.Delivery, e.Attempted = a2aSending, time.Now().UTC()
+	if a2aIsManagedWaitingReason(e.DeliveryReason) {
+		e.DeliveryReason = ""
+	}
 	if err := s.a2aSave(ctx, st, t); err != nil {
 		return false, err
 	}
-	execMachine := s.logicalExecutionMachine(ctx, to.Machine, to.Session)
-	text := a2aPrompt(t, e, from, string(s.lang(ctx)), s.a2aSessionExecutable(ctx, execMachine, sess))
 	params := map[string]any{
 		"session_id": to.Session, "text": text, "client_msg_id": id, "message_source": a2aMessageSource(from),
 	}
@@ -424,21 +504,35 @@ func a2aResumeAllowed(sess proto.Session, allowSubagent, ownSource bool) bool {
 }
 
 func (s *Service) a2aSendNode(ctx context.Context, st a2aStore, taskID string, seq int, to a2aRef, method string, params map[string]any) error {
+	_, err := s.a2aSendNodeWithOutcome(ctx, st, taskID, seq, to, method, params, false)
+	return err
+}
+
+func (s *Service) a2aSendNodeWithOutcome(ctx context.Context, st a2aStore, taskID string, seq int, to a2aRef, method string, params map[string]any, assistantWake bool) (noDelivery bool, err error) {
 	var out struct {
 		Queued  bool
 		Session proto.Session
 	}
-	err := s.call(ctx, to.Machine, method, params, &out)
+	callErr := s.call(ctx, to.Machine, method, params, &out)
 	receipt, reason := a2aDelivered, ""
 	switch {
-	case err != nil && a2aNoDelivery(err):
+	case callErr != nil && a2aNoDelivery(callErr):
+		noDelivery = true
 		receipt = a2aQueued
 		reason = "The node could not accept the request; waiting for a live, idle session."
 		var re *rpc.Error
-		if errors.As(err, &re) && re.Code == proto.CodeAgentStopped {
-			reason = "The receiving session was stopped and cannot accept the request."
+		switch {
+		case errors.As(callErr, &re) && re.Code == proto.CodeAgentStopped:
+			reason = a2aSessionStoppedWaitingReason
+			if assistantWake {
+				reason = a2aAssistantStoppedWaitingReason
+			}
+		case errors.Is(callErr, apierr.ErrOffline) || (errors.As(callErr, &re) && re.Code == devicewire.CodeMachineOffline):
+			reason = a2aComputerOfflineWaitingReason
+		case assistantWake && s.a2aOwnerTurnActive(to.Session, s.a2aWakes.clock()):
+			reason = a2aOwnerTurnWaitingReason
 		}
-	case err != nil:
+	case callErr != nil:
 		receipt = a2aUncertain
 	case out.Queued:
 		receipt = a2aSending
@@ -447,7 +541,7 @@ func (s *Service) a2aSendNode(ctx context.Context, st a2aStore, taskID string, s
 	}
 	keep, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	return s.a2aReceipt(keep, st, taskID, seq, receipt, reason)
+	return noDelivery, s.a2aReceipt(keep, st, taskID, seq, receipt, reason)
 }
 
 func a2aMessageSource(from a2aRef) *proto.MessageSource {
@@ -467,6 +561,23 @@ func a2aPrompt(t *a2aTask, e *a2aEvent, from a2aRef, language, executable string
 	text := prompts.RenderA2AMessage(prompts.A2AMessage{ID: t.ID, Sender: source.Title, State: state,
 		Request: e.Kind == "message", Text: e.Text, Language: language, Executable: executable})
 	return prompts.RelayMessageText(text, source, a2aDeliveryID(t.ID, e.Seq))
+}
+
+func (s *Service) budgetA2AReceipt(ctx context.Context, t *a2aTask, e *a2aEvent, to, from a2aRef) (string, error) {
+	// Requests can carry the owner's own text. A question must go out with
+	// every option visible to its recipient on the first turn.
+	state := firstNonEmpty(e.State, t.State)
+	if e.Kind == "message" || state == a2aInput || state == a2aAuth {
+		return e.Text, nil
+	}
+	budget := eventA2ABytes
+	if e.Kind == "progress" {
+		budget = eventFYIBytes
+	}
+	return s.budgetSystemEvent(ctx, to.Machine, to.Session, systemEvent{
+		budget: budget, key: a2aDeliveryID(t.ID, e.Seq), title: "A2A task " + t.ID, source: a2aMessageSource(from).Title,
+		status: firstNonEmpty(e.State, e.Kind), payload: e.Text,
+	})
 }
 
 // a2aSessionExecutable returns the recipient node's JSON-encoded executable when sess calls Persona's tools from a
@@ -605,6 +716,9 @@ func (s *Service) a2aLaunch(ctx context.Context, st a2aStore, t *a2aTask) error 
 		defer cancel()
 		var out struct{ Session proto.Session }
 		err := s.applyModel(ctx, "agent.new", request)
+		if err == nil {
+			err = s.holdFamilyModel(ctx, dev, request) // never a bare "gemini" to the node (launcher_model_fit.go)
+		}
 		companion := false
 		if err == nil {
 			// Where it starts is decided as it goes out, with what the computer runs now (start_host.go): an agy
@@ -685,7 +799,9 @@ func a2aNotStarted(why string) string {
 func (s *Service) a2aLaunched(ctx context.Context, st a2aStore, t *a2aTask, session proto.Session, failed bool, why string) error {
 	t.Launch.Pending = false
 	if failed {
-		t.Events[0].Delivery = a2aDiscarded
+		if len(t.Events) > 0 {
+			t.Events[0].Delivery = a2aDiscarded
+		}
 		t.append(a2aReturn(t, a2aEvent{ID: randomHex(16), Kind: "status", State: a2aFailed, Text: a2aNotStarted(why)}))
 	} else {
 		t.TargetSession = session.SessionID
@@ -694,7 +810,7 @@ func (s *Service) a2aLaunched(ctx context.Context, st a2aStore, t *a2aTask, sess
 		}
 		// The first prompt may still be queued. Observe its exact message
 		// before treating the child as running.
-		if t.Events[0].Delivery != a2aDelivered {
+		if len(t.Events) > 0 && t.Events[0].Delivery != a2aDelivered {
 			t.Events[0].Delivery = a2aUncertain
 		}
 	}
@@ -728,13 +844,32 @@ func a2aIdle(sess proto.Session) bool {
 	return !sess.Starting && len(sess.Queued) == 0 && (sess.Status == proto.StatusIdle || sess.Status == proto.StatusDone)
 }
 
+func a2aEventIndex(t *a2aTask, seq int) int {
+	if t == nil || seq <= 0 {
+		return -1
+	}
+	if idx := seq - 1; idx < len(t.Events) && t.Events[idx].Seq == seq {
+		return idx
+	}
+	for i := range t.Events {
+		if t.Events[i].Seq == seq {
+			return i
+		}
+	}
+	return -1
+}
+
 func (s *Service) a2aReceipt(ctx context.Context, st a2aStore, id string, seq int, receipt string, reasons ...string) error {
 	for range 5 {
 		t, err := decodeA2A(st.A2AGet(ctx, id))
 		if err != nil || t == nil {
 			return err
 		}
-		e := &t.Events[seq-1]
+		idx := a2aEventIndex(t, seq)
+		if idx < 0 {
+			return nil
+		}
+		e := &t.Events[idx]
 		if !a2aActiveDelivery(*e) || e.Delivery == receipt {
 			return nil
 		}
@@ -743,7 +878,7 @@ func (s *Service) a2aReceipt(ctx context.Context, st a2aStore, id string, seq in
 			e.DeliveryReason = reasons[0]
 		}
 		if receipt == a2aQueued {
-			if changed, err := s.a2aExpireDelivery(ctx, st, t, seq-1); changed || err != nil {
+			if changed, err := s.a2aExpireDelivery(ctx, st, t, idx); changed || err != nil {
 				if errors.Is(err, errA2AConflict) {
 					continue
 				}
@@ -754,6 +889,9 @@ func (s *Service) a2aReceipt(ctx context.Context, st a2aStore, id string, seq in
 			t.append(a2aEvent{ID: randomHex(16), Kind: "status", State: a2aWorking})
 		}
 		if err := s.a2aSave(ctx, st, t); !errors.Is(err, errA2AConflict) {
+			if err == nil && receipt == a2aDelivered {
+				s.a2aRecordDeliveredHop(ctx, t, *e)
+			}
 			return err
 		}
 	}

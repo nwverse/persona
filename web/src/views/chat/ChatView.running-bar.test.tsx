@@ -43,6 +43,8 @@ const { ChatView } = await import("./ChatView");
 let host: HTMLDivElement;
 let root: Root;
 const flush = async () => {
+  // The first dock bar suspends while its module loads. Timer ticks alone can finish before it renders.
+  await act(() => vi.dynamicImportSettled());
   for (let i = 0; i < 6; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 };
 const dockBar = () => host.querySelector("[data-running-status]");
@@ -252,10 +254,10 @@ describe("Agent chats never render duplicate competing Working… timers (#12380
     await flush();
     expect(dockBar()).not.toBeNull();
     expect(dockBar()?.querySelector("[data-running-verb]")).toBeNull();
-    expect(dockClocks()).toHaveLength(1);
+    expect(dockClocks()).toHaveLength(0);
     expect(liveWorkLine()?.textContent).toContain("正在工作…");
     expect(liveWorkLine()?.querySelector<HTMLButtonElement>(":scope > button")?.getAttribute("aria-expanded")).toBe("false");
-    expect(workClocks()).toHaveLength(0);
+    expect(workClocks()).toHaveLength(1);
   });
 
   it("keeps the live work line above batched streamed text in an Agent chat with only one elapsed timer", async () => {
@@ -265,9 +267,9 @@ describe("Agent chats never render duplicate competing Working… timers (#12380
     act(() => root.render(<ChatView mid="hub" sid="c1" />));
     await flush();
     expect(dockBar()).not.toBeNull();
-    expect(dockClocks()).toHaveLength(1);
+    expect(dockClocks()).toHaveLength(0);
     expect(liveWorkLine()).not.toBeNull();
-    expect(workClocks()).toHaveLength(0);
+    expect(workClocks()).toHaveLength(1);
   });
 
   it("still shows the in-stream elapsed timer in Persona chats where the dock bar is hidden", async () => {
@@ -587,7 +589,7 @@ describe("foreground Stop and Esc are hidden when only background work remains",
     act(() => resetMessageFeedback());
   });
 
-  it("Agent chats surface active action in stream while dock bar omits duplicate foreground verb and owns timer (Route 2)", async () => {
+  it("Agent chats show the active action, completed steps and one elapsed timer together", async () => {
     const { turnCapsule } = await import("./TurnStatusCapsule");
     await turnCapsule.load();
     captured.session = { machine_id: "hub", session_id: "c1", title: "Agent", cwd: "/code", status: "working", state: "working", state_since: "2026-11-13T01:00:01Z", assistant: false } as Session;
@@ -601,14 +603,15 @@ describe("foreground Stop and Esc are hidden when only background work remains",
     await flush();
 
     expect(dockBar()?.querySelector("[data-running-verb]")).toBeNull();
-    expect(dockBar()?.querySelectorAll("[data-running-elapsed]")).toHaveLength(1);
+    expect(dockBar()?.querySelectorAll("[data-running-elapsed]")).toHaveLength(0);
     const live = liveWorkLine();
-    expect(live?.textContent).toContain("正在运行 npm test");
+    expect(live?.textContent).toContain("正在跑测试");
     expect(live?.querySelector(".chat-shimmer")).not.toBeNull();
     expect(live?.textContent).not.toContain("读取 1 个文件");
     expect(live?.textContent).not.toContain("运行 1 条命令");
     expect(live?.textContent).not.toContain("正在工作…");
-    expect(live?.querySelector("[data-work-elapsed]")).toBeNull();
+    expect(live?.querySelector("[data-work-elapsed]")).not.toBeNull();
+    expect(live?.querySelector("[data-work-steps]")?.textContent).toBe("已完成 1 步");
   });
 });
 
@@ -686,5 +689,181 @@ describe("previous reply translation while another turn starts (#19309)", () => 
     await act(async () => toggle()!.click());
     expect(previous()?.querySelector("[data-reply-translation]")?.textContent).toBe("Translated previous reply");
     expect(translated).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("composer background wait slot (#21108)", () => {
+  const drawChat = async (assistant: boolean) => {
+    await act(async () => {
+      root.render(<ChatView mid="hub" sid="c1" assistant={assistant} />);
+      await vi.dynamicImportSettled();
+    });
+    await flush();
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
+  };
+
+  const bgTask = {
+    id: "bg-1",
+    kind: "shell" as const,
+    command: "npm run dev",
+    started_at: new Date(Date.now() - 60_000).toISOString(),
+    output_file: "/tmp/bg-1.log",
+  };
+
+  it("shows ambient wait bar + queue placeholder in Assistant chat once reply is written, and merges cleanly on queue", async () => {
+    const { getPanel, closePanel } = await import("../../lib/panel");
+    closePanel();
+
+    captured.session = {
+      machine_id: "hub",
+      session_id: "c1",
+      title: "Conversation",
+      cwd: "/code",
+      status: "working",
+      state: "working",
+      capabilities: { send: true, interrupt: true },
+      queued: [],
+      background: [bgTask],
+    } as Session;
+    transcript.items = [
+      { id: "u1#0", seq: 1, role: "user", kind: "text", text: "Start dev server" },
+      { id: "a1#0", seq: 2, role: "assistant", kind: "text", text: "Server is running in background." },
+    ];
+    transcript.streaming = "";
+
+    await drawChat(true);
+
+    // Assistant chat suppresses the generic RunningStatusBar when only held background work remains,
+    // surfacing the 1-line ambient wait bar and honest composer placeholder instead.
+    expect(host.querySelector("[data-queue-ambient-wait]")).toBeTruthy();
+    expect(host.querySelector("[data-queue-header]")).toBeNull();
+    expect(host.querySelector('[data-work-bar]')).toBeNull();
+    const ta = host.querySelector<HTMLTextAreaElement>("textarea");
+    expect(ta?.placeholder).toContain("后台");
+
+    // Adding a queued message merges into the single [data-queue-header] row with cause pill.
+    captured.session = { ...captured.session, queued: ["Check logs next"] } as Session;
+    await drawChat(true);
+    expect(host.querySelector("[data-queue-ambient-wait]")).toBeNull();
+    expect(host.querySelector("[data-queue-header]")?.querySelector("[data-queue-wait-toggle]")).toBeTruthy();
+
+    // Expanding inspector lets View output open the background detail panel.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>("[data-queue-wait-toggle]")!.click();
+    });
+    const inspector = host.querySelector("[data-queue-wait-inspector]");
+    expect(inspector).toBeTruthy();
+    await act(async () => {
+      inspector!.querySelector<HTMLButtonElement>('[data-wait-output="bg-1"]')!.click();
+    });
+    expect(getPanel()).toEqual({ kind: "background", mid: "hub", sid: "c1", task: "bg-1" });
+
+    // First Escape closes the inspector without firing /interrupt; second Escape interrupts the foreground turn.
+    const interrupts = vi.fn();
+    vi.stubGlobal("fetch", vi.fn(async (url: string | URL | Request) => {
+      if (String(url).includes("/interrupt")) interrupts();
+      return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(host.querySelector<HTMLButtonElement>("[data-queue-wait-toggle]")?.getAttribute("aria-expanded")).toBe("false");
+    expect(interrupts).not.toHaveBeenCalled();
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(interrupts).toHaveBeenCalledTimes(1);
+
+    closePanel();
+  });
+
+  it("suppresses the wait bar while foreground streaming or a running tool is active", async () => {
+    captured.session = {
+      machine_id: "hub",
+      session_id: "c1",
+      title: "Conversation",
+      cwd: "/code",
+      status: "working",
+      state: "working",
+      capabilities: { send: true, interrupt: true },
+      queued: [],
+      background: [bgTask],
+    } as Session;
+    transcript.items = [
+      { id: "u1#0", seq: 1, role: "user", kind: "text", text: "Run checks" },
+      { id: "a1#0", seq: 2, role: "assistant", kind: "text", text: "Started checks." },
+    ];
+    transcript.streaming = "Still streaming more output...";
+
+    await drawChat(true);
+    expect(host.querySelector("[data-queue-ambient-wait]")).toBeNull();
+    expect(host.querySelector("[data-queue-panel]")).toBeNull();
+  });
+
+  it("keeps Agent chat without ambient wait before queueing, then shows cause pill inside header once queued", async () => {
+    captured.session = {
+      machine_id: "hub",
+      session_id: "c1",
+      title: "Conversation",
+      cwd: "/code",
+      status: "working",
+      state: "working",
+      capabilities: { send: true, interrupt: true },
+      queued: [],
+      background: [bgTask],
+    } as Session;
+    transcript.items = [
+      { id: "u1#0", seq: 1, role: "user", kind: "text", text: "Run dev server" },
+      { id: "a1#0", seq: 2, role: "assistant", kind: "text", text: "Started dev server." },
+    ];
+    transcript.streaming = "";
+
+    await drawChat(false);
+    expect(host.querySelector("[data-queue-ambient-wait]")).toBeNull();
+    expect(host.querySelector("[data-queue-panel]")).toBeNull();
+
+    captured.session = { ...captured.session, queued: ["Run lint"] } as Session;
+    await drawChat(false);
+    expect(host.querySelector("[data-queue-ambient-wait]")).toBeNull();
+    expect(host.querySelector("[data-queue-header]")?.querySelector("[data-queue-wait-toggle]")).toBeTruthy();
+
+    // When background_working flips true while messages are already queued, keep cause pill visible without Stop waiting.
+    captured.session = { ...captured.session, background_working: true } as Session;
+    await drawChat(false);
+    const pill = host.querySelector<HTMLButtonElement>("[data-queue-header] [data-queue-wait-toggle]");
+    expect(pill).toBeTruthy();
+    await act(async () => {
+      pill!.click();
+    });
+    expect(host.querySelector("[data-queue-wait-inspector]")).toBeTruthy();
+    expect(host.querySelector("[data-queue-wait-stop]")).toBeNull();
+  });
+
+  it("does not show background queue placeholder on non-queuing runtime Agent sessions", async () => {
+    captured.session = {
+      machine_id: "hub",
+      session_id: "c1",
+      title: "Runtime Agent",
+      cwd: "/code",
+      source_kind: "runtime",
+      status: "working",
+      state: "working",
+      capabilities: { send: true, interrupt: true },
+      queued: [],
+      background: [bgTask],
+    } as Session;
+    transcript.items = [
+      { id: "u1#0", seq: 1, role: "user", kind: "text", text: "Start dev server" },
+      { id: "a1#0", seq: 2, role: "assistant", kind: "text", text: "Started." },
+    ];
+    transcript.streaming = "";
+
+    await drawChat(false);
+    const ta = host.querySelector<HTMLTextAreaElement>("textarea");
+    expect(ta?.placeholder).not.toContain("后台");
+    expect(ta?.placeholder).toBe(t("chat-chatview.queue_placeholder"));
   });
 });

@@ -160,6 +160,7 @@ func (s *Service) nameAgentNow(ctx context.Context, machine, sid string) (agentN
 	r.Manual, r.Requested = false, true
 	r.NamedAt, r.NamedOutput = time.Now(), int(current.OutputTokensValue())
 	r.Failures, r.LastFailure, r.NextAttempt = 0, "", time.Time{}
+	r.NoDialogueRev, r.NoDialogueUpdatedAt, r.NoDialogueOutput = 0, time.Time{}, 0
 	err := s.putAgentNameLocked(ctx, key, r)
 	b.mu.Unlock()
 	if err != nil {

@@ -366,6 +366,8 @@ type SnapshotTier struct {
 
 // Snapshot is the live context a starting assistant gets in its system prompt.
 type Snapshot struct {
+	SourceSyncHeading  string
+	SourceSync         []string
 	ModelProfile       *SnapshotProfile // nil: none in use; always refreshed outside the cached sources
 	DefaultCodingAgent string           // resolved Coding (agent.new) launcher/provider summary for main chat dispatch
 	Now                time.Time        // in the user's zone
@@ -398,6 +400,7 @@ type Snapshot struct {
 	RoutinesTotal   int                // all of them
 	Missed          []SnapshotMiss     // scheduled runs that failed or were skipped since yesterday 18:00, newest first
 	MissedTotal     int                // all of them (Missed is the newest six)
+	TasksKernel     bool               // use the Core task list for open-task lookups
 	Tasks           []SnapshotTask     // tasks opened from assistant conversations (task_plan), newest first
 	OpenTodos       []SnapshotOpenTodo // compact index of open todos, including personal todos
 	OpenTodosTotal  int                // all open todos; OpenTodos is bounded for very large lists
@@ -408,6 +411,13 @@ type Snapshot struct {
 	FollowingEnabled bool                // Inbox is enabled and available; false leaves the whole section out
 	Following        []SnapshotFollowing // open inbox matters being followed, earliest check first (at most five)
 	FollowingTotal   int                 // all of them
+	// Notified: what the assistant recently told the user (notify_user and routine pushes), oldest first, only the
+	// title: so it does not tell the same thing again in other words (assistant/notified_snapshot.go).
+	Notified      []SnapshotNotified
+	NotifiedTotal int // all of them in the window (Notified is the newest few)
+	// NotifiedUnavailable: the log could not be read just now. The line says so instead of leaving it out, which the
+	// node would report as "no longer there" (an empty window is the same, no line).
+	NotifiedUnavailable bool
 	// Asked: the assistant's ask_user questions nobody answered in time, now to-dos waiting for the user's call (#1617),
 	// oldest first.
 	Asked []SnapshotAsked
@@ -431,7 +441,7 @@ type Snapshot struct {
 // and count with where to see the rows (a tool, or the App for Inbox follow-ups), never as empty: the node sends only
 // what changed, so a section that went missing would read as gone, and one rendered without its items as "none".
 type SnapshotOmit struct {
-	Waiting, Routines, Following, Followups, Asked, KB, Unaccepted, OpenTodos, Tasks, Approvals bool
+	Notified, NotifiedAll, Waiting, Routines, Following, Followups, Asked, KB, Unaccepted, OpenTodos, Tasks, Approvals bool
 }
 
 // SnapshotCut is the line a snapshot cut short ends with (assistant/snapshot_cut).
@@ -559,6 +569,8 @@ type TaskRun struct {
 	State string // formatted scheduled-task state and update instructions
 	// PageHeader: for a routine bound to a dashboard page (#13020), the rendered page_routine_run header.
 	PageHeader string
+	// Wake: for a one-off that waited for a reply in a chat, the rendered task_wake block (RenderTaskWake).
+	Wake string
 }
 
 func RenderTaskRun(t TaskRun) string { return render("assistant/task_run", t) }
@@ -898,6 +910,8 @@ type SuperviseEntry struct {
 	OutageRecovery string
 	// AgentSendIncomplete marks a reply batch with targets that settled without a reply.
 	AgentSendIncomplete bool
+	// DriftCheck carries a read-only [Drift Check] advisory block attached in model_led supervision.
+	DriftCheck string
 }
 
 // SuperviseTodoReady describes an open, unstarted to-do ready to advance once all of its after prerequisites are met.
@@ -955,8 +969,10 @@ func RenderInboxToAgent(d InboxToAgent) string { return render("assistant/inbox_
 // what kind of thing it waits on, until when (local), how many times in a row it was parked with no agent turn in
 // between, and how many more times it can be.
 type SuperviseParked struct {
-	Reason, WaitingOn, Until string
-	Count, Left              int
+	// Fingerprinted counts unchanged readings across turns; ReminderOnly has no hard parking cap.
+	Fingerprinted, ReminderOnly bool
+	Reason, WaitingOn, Until    string
+	Count, Left                 int
 	// Resent: a parked_due told again because no task_review followed the earlier reminder; 1 is the first resend.
 	Resent int
 }
@@ -1101,6 +1117,9 @@ type RuntimeGate struct {
 }
 
 func RenderRuntimeInstructions(r RuntimeInstructions) string {
+	if r.Dir == "" && len(r.Gates) == 0 {
+		return ""
+	}
 	return render("assistant/runtime_instructions", r)
 }
 

@@ -64,7 +64,7 @@ func residentFixture(t *testing.T, dataDir, version string) *cliFixture {
 func exitHot(t *testing.T, f *cliFixture, updateID string) {
 	t.Helper()
 	f.n.mu.Lock()
-	stop := f.n.keeper.keep(f.n, f.n.procs, f.n.recoveries)
+	stop := f.n.keeper.keep(f.n, f.n.procs)
 	f.n.procs = map[string]*assistantProc{}
 	f.n.mu.Unlock()
 	if len(stop) > 0 {
@@ -626,5 +626,133 @@ func TestRunnerHandoverAcrossRealNodeProcesses(t *testing.T) {
 	case <-q.exited:
 	case <-ctx.Done():
 		t.Fatal("adopted conversation did not stop")
+	}
+}
+
+// When a platform does not support in-place resident handover (Windows: ResidentHandoverSupported == false), runner
+// hosting still hosts headless Claude conversations and announces node_runner_v1, while hot handover stays off:
+// node_hot_update_v1 is not announced, busy runners still block restarts and commits, ArmRunnerHandover is a no-op
+// (so stopAll stops the runner), and startup reclaims orphaned runners and drops leftover handover records.
+func TestRunnerHandoverGatedByResidentHandoverSupported(t *testing.T) {
+	t.Setenv("PERSONA_NODE_RUNNER_HOST", "1")
+	oldSupported := residentHandoverSupported
+	residentHandoverSupported = false
+	t.Cleanup(func() { residentHandoverSupported = oldSupported })
+	resetRunnerHandover(t)
+
+	dir, err := os.MkdirTemp("", "nho-nohandover-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_, _ = noderunner.ReclaimAll(ctx, dir)
+		os.RemoveAll(dir)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	a := residentFixture(t, dir, "v1")
+	writeScript(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+fakeCLI, 0o700)
+	id := newUUID()
+	p, err := a.n.spawnClaude(id, t.TempDir(), "claude", false, false, cliExec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.runner == nil {
+		t.Fatal("expected runner-hosted conversation with PERSONA_NODE_RUNNER_HOST=1")
+	}
+	a.n.mu.Lock()
+	a.n.procs[id] = p
+	a.n.mu.Unlock()
+	if err := p.control(ctx, map[string]any{"subtype": "set_permission_mode", "mode": "default"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.stdin.Write([]byte("{\"type\":\"user\"}\n")); err != nil {
+		t.Fatal(err)
+	}
+	cliWait(t, "turn answered on non-handover platform", func() bool { return deltaHellos(a) >= 1 })
+
+	if runnerHandoverPossible() {
+		t.Fatal("runnerHandoverPossible must be false when ResidentHandoverSupported is false")
+	}
+	info := a.n.info(ctx)
+	if !slices.Contains(info.Capabilities, nodeproto.NodeRunner) {
+		t.Fatalf("node_runner_v1 missing when ResidentHandoverSupported is false: %v", info.Capabilities)
+	}
+	if slices.Contains(info.Capabilities, nodeproto.NodeHotUpdate) {
+		t.Fatalf("node_hot_update_v1 announced when ResidentHandoverSupported is false: %v", info.Capabilities)
+	}
+	if len(info.Runners) != 1 || info.Runners[0].Session != id {
+		t.Fatalf("runner inventory = %+v, want session %s", info.Runners, id)
+	}
+	if info.RunnersBefore != nil || info.RunnersReattached != nil {
+		t.Fatalf("unexpected handover counts: %v %v", info.RunnersBefore, info.RunnersReattached)
+	}
+
+	// Busy runner-hosted conversations still block restart/update when handover is unsupported.
+	p.mu.Lock()
+	p.busy = true
+	p.mu.Unlock()
+	if !AssistantsBlockRestart() || !AssistantsBusy() {
+		t.Fatal("busy runner-hosted conversation must block restart when ResidentHandoverSupported is false")
+	}
+
+	// ArmRunnerHandover must be a no-op, so exitHot stops the runner instead of handing it off.
+	meta := p.runner.meta
+	ArmRunnerHandover("u1")
+	if armed, _, _ := runnerHandoverArmed(); armed {
+		t.Fatal("ArmRunnerHandover armed handover when ResidentHandoverSupported is false")
+	}
+	exitHot(t, a, "u1")
+	if p.runner.handedOff.Load() {
+		t.Fatal("runner was handed off when ResidentHandoverSupported is false")
+	}
+	waitWithin(t, 15*time.Second, "runner stopped on non-handover exit", func() bool {
+		return !(osproc.ProcIdentity{Start: meta.StartTime}).StillIs(meta.PID)
+	})
+
+	// Startup reclaim still cleans up orphaned runners and drops any stale handover records or update.json.
+	b := residentFixture(t, dir, "v1")
+	writeScript(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+fakeCLI, 0o700)
+	id2 := newUUID()
+	q, err := b.n.spawnClaude(id2, t.TempDir(), "claude", false, false, cliExec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.n.mu.Lock()
+	b.n.procs[id2] = q
+	b.n.mu.Unlock()
+	if err := q.control(ctx, map[string]any{"subtype": "set_permission_mode", "mode": "default"}); err != nil {
+		t.Fatal(err)
+	}
+	meta2 := q.runner.meta
+	if err := writeRunnerRecord(dir, q.snapshot(0, nil), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRunnerTx(dir, &runnerTx{ID: "u-stale", Target: "v2", Runners: []string{id2}, Exited: true}); err != nil {
+		t.Fatal(err)
+	}
+	killNodeOf(b, q)
+
+	c := residentFixture(t, dir, "v2")
+	var startLog strings.Builder
+	adoptOrReclaimRunnersIn(ctx, dir, "v2", func(f string, args ...any) { startLog.WriteString(fmt.Sprintf(f, args...) + "\n") })
+	if !strings.Contains(startLog.String(), "reclaimed at startup (stopped)") {
+		t.Fatalf("orphan runner not reclaimed at startup: %s", startLog.String())
+	}
+	if (osproc.ProcIdentity{Start: meta2.StartTime}).StillIs(meta2.PID) {
+		t.Fatal("orphan runner still running after startup reclaim")
+	}
+	if _, err := os.Stat(runnerRecordPath(dir, id2)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale handover record kept: %v", err)
+	}
+	if _, err := os.Stat(runnerTxPath(dir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale update.json kept: %v", err)
+	}
+	c.n.installRunnerAdoptions()
+	if got := c.n.keeper.adopt(c.n); len(got) != 0 {
+		t.Fatalf("adopted %d conversations without ResidentHandoverSupported", len(got))
 	}
 }

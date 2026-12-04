@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -20,7 +21,7 @@ import (
 // ---- checking ----
 
 // probeLauncherHealth runs launchers.check for launcher on machine; false when the machine could not be asked (no result).
-func (s *Service) probeLauncherHealth(ctx context.Context, machine, launcher string) (healthResult, bool) {
+func (s *Service) probeLauncherHealth(ctx context.Context, machine, launcher string, requested ...string) (healthResult, bool) {
 	if proto.IsExternalLauncher(launcher) || s.launcherScopeErr(ctx, machine, launcher) != nil {
 		return healthResult{}, false
 	}
@@ -28,9 +29,18 @@ func (s *Service) probeLauncherHealth(ctx context.Context, machine, launcher str
 	defer cancel()
 	observed, _ := s.launcherHealth(ctx, machine, launcher)
 	params := map[string]any{"name": launcher}
-	if observed.Kind == errKindUsageLimit && observed.unusable() {
+	if ctx.Value(manualQuotaProbeKey{}) == true {
+		params["refresh_quota"] = true
+	}
+	if len(requested) > 0 && requested[0] != "" {
+		params["model"] = requested[0]
+	} else if observed.agyQuota() {
+		if model, _ := observed.agyQuotaProbe(time.Now()); model != "" {
+			params["model"] = model
+		}
+	} else if observed.Kind == errKindUsageLimit && observed.unusable() {
 		if models := observed.limitModels(); len(models) > 0 {
-			params["model"] = models[0] // one family per probe; a pass clears it and the next probe asks the next
+			params["model"] = strings.TrimPrefix(models[0], "model:") // one known family or exact model per probe
 		}
 	}
 	var res proto.LauncherCheck
@@ -39,7 +49,13 @@ func (s *Service) probeLauncherHealth(ctx context.Context, machine, launcher str
 		return healthResult{}, false
 	}
 	res.FailOnCLIError() // a node from before #18444 passes a check answered with the CLI's quota line
-	return healthResult{ok: res.OK, notLoggedIn: res.NotLoggedIn, agent: res.Agent, model: res.Model, scope: res.QuotaScope, millis: res.Millis, err: res.Error, source: healthSourceCheck, observed: &observed}, true
+	if !res.OK && res.Model == "" && classifyLauncherError(res.Error) == errKindUsageLimit {
+		res.Model, _ = params["model"].(string)
+	}
+	if res.Agent == "" {
+		res.Agent = observed.Agent
+	}
+	return healthResult{ok: res.OK, notLoggedIn: res.NotLoggedIn, quotaRefreshed: res.QuotaRefreshed, agent: res.Agent, model: res.Model, scope: res.QuotaScope, millis: res.Millis, err: res.Error, source: healthSourceCheck, observed: &observed}, true
 }
 
 // healthLaunchers are the launchers to check on machine: those it can start (its ~/.zshrc's, the managed ones) and
@@ -87,6 +103,19 @@ func (s *Service) healthLaunchersOf(ctx context.Context, machine string, list []
 			whileFailing[name] = true
 		}
 	}
+	// A quota failure must recover even when this runtime is not the current default.
+	for _, name := range runtimes {
+		if slices.Contains(names, name) {
+			continue
+		}
+		if r, ok := s.launcherHealth(ctx, machine, name); ok && r.Kind == errKindUsageLimit && r.State != healthOK {
+			names = append(names, name)
+			if whileFailing == nil {
+				whileFailing = map[string]bool{}
+			}
+			whileFailing[name] = true
+		}
+	}
 	return names, whileFailing, runtimes
 }
 
@@ -114,10 +143,102 @@ func (s *Service) startLauncher(ctx context.Context, launcher string) string {
 	return "claude"
 }
 
+const transientHealthRetry = 5 * time.Minute
+const maxTransientHealthRetries = 3
+
+type transientHealthMiss struct {
+	Count int       `json:"count"`
+	At    time.Time `json:"at"`
+}
+
+func transientHealthKind(kind string) bool {
+	return kind == errKindOther || kind == errKindTimeout
+}
+
+// transientRetryAt uses the persisted streak and latest evidence time. A blocked transient fault can still recover
+// here, including when a repair agent is unavailable. A repair already in progress has its own recheck.
+func (r LauncherHealth) transientRetryAt(now time.Time, interval time.Duration) time.Time {
+	if interval <= 0 || r.Fails < 1 || r.Fails > maxTransientHealthRetries || now.Sub(r.CheckedAt) >= healthStale ||
+		(r.State != healthFailing && r.State != healthBlocked) || !transientHealthKind(r.Kind) {
+		return time.Time{}
+	}
+	miss := r.transientMisses[r.Launcher]
+	failures := r.Fails + max(0, min(miss.Count, maxTransientHealthRetries))
+	if failures > maxTransientHealthRetries {
+		return time.Time{}
+	}
+	lastAttempt := r.CheckedAt
+	if miss.Count > 0 && miss.At.After(lastAttempt) {
+		lastAttempt = miss.At
+	}
+	return lastAttempt.Add(min(interval, transientHealthRetry<<(failures-1)))
+}
+
+func (r LauncherHealth) quotaResetRetryAt() time.Time {
+	if reset, ok := r.limitReset(); ok && !r.agyQuota() {
+		at := reset.Add(limitContinueAfter)
+		if r.CheckedAt.Before(at) {
+			return at
+		}
+	}
+	return time.Time{}
+}
+
+// probeRecords yields the same endpoint views that checkMachine uses, since a channel's aggregate may describe a
+// different endpoint from the one that needs a retry.
+func (r LauncherHealth) probeRecords(yield func(LauncherHealth) bool) {
+	if len(r.Endpoints) == 0 {
+		yield(r)
+		return
+	}
+	for _, ep := range r.Endpoints {
+		if !yield(r.withEndpoint(ep, "")) {
+			return
+		}
+	}
+}
+
+func (r LauncherHealth) automaticRecoveryDue(now time.Time, interval time.Duration) bool {
+	for probe := range r.probeRecords {
+		if probe.Kind == errKindUsageLimit && probe.State != healthOK {
+			return true // the machine check applies the quota cadence and model cooldowns
+		}
+		if retryDue(now, probe.transientRetryAt(now, interval)) {
+			return true
+		}
+	}
+	return false
+}
+
+func retryDue(now, at time.Time) bool {
+	return !at.IsZero() && !now.Before(at)
+}
+
+func (s *Service) recordTransientHealthMiss(ctx context.Context, machine, launcher string, observed LauncherHealth) {
+	target := s.resolveHealthTarget(ctx, machine, launcher)
+	b := &s.health
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	r, _ := b.recordFor(machine, launcher, target)
+	if r == nil || r.rev != observed.rev {
+		return // a success or a different failure arrived while the probe was in flight
+	}
+	misses := maps.Clone(r.transientMisses)
+	if misses == nil {
+		misses = make(map[string]transientHealthMiss)
+	}
+	miss := misses[observed.Launcher]
+	misses[observed.Launcher] = transientHealthMiss{Count: miss.Count + 1, At: time.Now()}
+	r.transientMisses = misses
+	s.healthSaveLocked(ctx)
+	b.wakeForRecovery()
+}
+
 // healthRound is one look at the machines: the launchers due on each reachable one are checked (each machine's one
 // after another, the machines side by side), then repaired; the repair agents at work are followed. wait: return
-// when it is all done (tests, a forced check), else it goes on in the background.
-func (s *Service) healthRound(ctx context.Context, wait bool) {
+// when it is all done (tests, a forced check), else it goes on in the background. The loop uses the same interval
+// to schedule the next wake.
+func (s *Service) healthRound(ctx context.Context, wait bool) time.Duration {
 	cfg := s.healthConfig(ctx)
 	devices := s.devices(ctx)
 	b := &s.health
@@ -130,11 +251,20 @@ func (s *Service) healthRound(ctx context.Context, wait bool) {
 		cameOnline := d.Reachable && !b.online[d.ID]
 		b.online[d.ID] = d.Reachable
 		busy := b.checking[d.ID]
-		if d.Reachable && cfg.on && !busy {
+		check := d.Reachable && !busy && cfg.on
+		if d.Reachable && !busy && !cfg.on {
+			for _, r := range b.recs {
+				if r.Machine == d.ID && r.automaticRecoveryDue(round, cfg.interval) {
+					check = true
+					break
+				}
+			}
+		}
+		if check {
 			b.checking[d.ID] = true
 		}
 		b.mu.Unlock()
-		if !d.Reachable || !cfg.on || busy {
+		if !check {
 			continue
 		}
 		wg.Add(1)
@@ -155,13 +285,16 @@ func (s *Service) healthRound(ctx context.Context, wait bool) {
 				}
 			}
 			_, eligible := s.checkMachine(ctx, d, cfg, cameOnline, "")
-			s.repairMachine(ctx, d, cfg, eligible)
+			if cfg.on {
+				s.repairMachine(ctx, d, cfg, eligible)
+			}
 		}()
 	}
 	if wait {
 		wg.Wait()
 	}
 	s.followRepairs(ctx, cfg)
+	return cfg.interval
 }
 
 // installedRuntimesOn returns the runtimes discovered on machine d from non-managed launchers and d.ClaudeVersion.
@@ -197,6 +330,15 @@ func (s *Service) checkMachine(ctx context.Context, d Device, cfg healthConfig, 
 	if asked && !slices.Contains(names, only) {
 		names = append(names, only)
 	}
+	eligible := names
+	if only == "" && cfg.interval > 0 {
+		// A runtime outside the usual scans gets only its due recovery probes, without entering automatic repair.
+		for _, name := range runtimes {
+			if !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
+	}
 	// A record goes with its launcher: one the machine no longer lists, not one this run merely does not check (a
 	// runtime's launcher nobody runs on keeps the record a failed start left, #14534).
 	listed := slices.Clone(names)
@@ -227,7 +369,7 @@ func (s *Service) checkMachine(ctx context.Context, d Device, cfg healthConfig, 
 	}
 	b.mu.Unlock()
 	var out []LauncherHealth
-	for _, name := range names {
+	for i, name := range names {
 		if ctx.Err() != nil {
 			break
 		}
@@ -241,23 +383,38 @@ func (s *Service) checkMachine(ctx context.Context, d Device, cfg healthConfig, 
 			}
 		}
 		r, ok := s.launcherHealth(ctx, d.ID, name)
-		if whileFailing[name] && !(ok && r.unusableForDispatch()) && !(asked && name == only) {
-			continue // a runtime's launcher that works, or was never seen failing/not_logged_in here (#10369)
+		now := time.Now()
+		recoverQuota := ok && r.Kind == errKindUsageLimit && r.State != healthOK
+		retryAt := r.transientRetryAt(now, cfg.interval)
+		recoverTransient := retryDue(now, retryAt)
+		if (i >= len(eligible) || !cfg.on && cfg.interval > 0) && !recoverQuota && !recoverTransient {
+			continue // Recovery-only checks need a current quota fault or a due transient retry.
 		}
-		if only == "" {
-			since := time.Since(r.CheckedAt)
-			if ok && r.State == healthNotLoggedIn {
+		if whileFailing[name] && !(ok && r.unusableForDispatch()) && !recoverQuota && !(asked && name == only) {
+			continue // a runtime's launcher that works, or was never seen failing here: nothing to recheck (#10369)
+		}
+		if only == "" && recoverQuota && r.agyQuota() {
+			if _, due := r.agyQuotaProbe(now); !due {
+				continue
+			}
+		} else if only == "" {
+			since := now.Sub(r.CheckedAt)
+			interval := cfg.interval
+			if recoverQuota && interval > healthQuotaRecheck {
+				interval = healthQuotaRecheck
+			}
+			// A reset is an estimate, not proof that the account is still exhausted. Recheck known
+			// failures periodically before it; the first round after it is due regardless of interval.
+			switch {
+			case !retryAt.IsZero():
+				if !recoverTransient && !(cameOnline && since >= healthOnlineRecheck) {
+					continue
+				}
+			case ok && r.State == healthNotLoggedIn:
 				if since < healthNotLoggedInRecheck {
 					continue
 				}
-			} else if reset, limited := r.limitReset(); limited {
-				// A check before the reset is refused too, and spends a request for it; the first round after it
-				// checks, whatever the interval. From a minute after, as the manager continues a turn its limit
-				// stopped (limitContinueAfter): one right at the reset may still be refused.
-				if time.Now().Before(reset.Add(limitContinueAfter)) {
-					continue
-				}
-			} else if ok && since < cfg.interval && !(cameOnline && since >= healthOnlineRecheck) {
+			case ok && since < interval && !retryDue(now, r.quotaResetRetryAt()) && !(cameOnline && since >= healthOnlineRecheck):
 				continue
 			}
 			if ok && r.Kind == errKindNotInTerminal && r.failing() {
@@ -266,9 +423,11 @@ func (s *Service) checkMachine(ctx context.Context, d Device, cfg healthConfig, 
 		}
 		if res, ok := s.probeLauncherWithRetry(ctx, d.ID, name); ok {
 			out = append(out, s.recordHealth(ctx, d.ID, name, res))
+		} else if only == "" && recoverTransient && ctx.Err() == nil {
+			s.recordTransientHealthMiss(ctx, d.ID, name, r)
 		}
 	}
-	return out, names
+	return out, eligible
 }
 
 // checkMachineChannel runs an on-demand health check for one channel (or all channels when channel is "") on machine d,
@@ -578,6 +737,7 @@ type launcherHealthView struct {
 // repairing or blocked within healthStale, a usage limit until its reset) is hidden until a check passes again. A
 // launcher never checked stays: no result is not a failure, and launcher health is off unless the manager turns it on.
 //
+// Model-specific Antigravity quota records also stay listed; only their identified models are unavailable.
 // Two stay listed with their record: a not_in_terminal launcher (its checks pass, only a real start clears it, and
 // hiding it would leave no way to make that start) and keep, the launcher the configuration runs with no pick. That one
 // will be used by the next start, so the form must be able to say why it may fail (clients mark the Default row and its
@@ -587,7 +747,7 @@ func (s *Service) withHealth(ctx context.Context, machine string, list []Configu
 	for _, l := range list {
 		v := launcherWithHealth{ConfiguredLauncher: l}
 		if r, ok := s.launcherHealth(ctx, machine, l.Name); ok {
-			if r.unusable() && r.Kind != errKindNotInTerminal && l.Name != keep {
+			if r.unusable() && !r.agyQuota() && r.Kind != errKindNotInTerminal && l.Name != keep {
 				left = append(left, unhealthyLauncher{ConfiguredLauncher: l, record: r})
 				continue
 			}
@@ -609,7 +769,7 @@ type unhealthyLauncher struct {
 	record LauncherHealth
 }
 
-// unhealthyUnavailable lists the launchers withHealth left out as New Agent's unavailable ones (#14535): listed off,
+// unhealthyUnavailable lists the launchers withHealth left out as unavailable: listed off,
 // with why in lang, rather than missing, so the person can tell a failing launcher from one the computer does not have.
 // The reason is the failure's class on where, then the record's own line when it has one.
 func unhealthyUnavailable(lang i18n.Lang, where string, left []unhealthyLauncher) []unavailableLauncher {
@@ -619,8 +779,12 @@ func unhealthyUnavailable(lang i18n.Lang, where string, left []unhealthyLauncher
 		if line := textfmt.Clip(textfmt.OneLine(l.record.Error), unhealthyLineMax); line != "" {
 			reason = i18n.T(lang, "assistant-model_pick.unhealthy_with_error", i18n.Args{"reason": reason, "error": line})
 		}
-		out = append(out, unavailableLauncher{Name: l.Name, DisplayName: l.DisplayName, Kind: "launcher",
-			Agent: cmp.Or(l.AgentType, l.Agent), Code: unavailableUnhealthy, Reason: reason})
+		v := unavailableLauncher{Name: l.Name, DisplayName: l.DisplayName, Kind: "launcher",
+			Agent: cmp.Or(l.AgentType, l.Agent), Code: unavailableUnhealthy, Reason: reason}
+		if reset, limited := l.record.limitReset(); limited {
+			v.ResetsAt = &reset
+		}
+		out = append(out, v)
 	}
 	return out
 }

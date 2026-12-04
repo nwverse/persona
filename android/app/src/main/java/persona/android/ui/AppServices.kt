@@ -151,15 +151,8 @@ class AppServices @Inject constructor(
                 val knowledgeConnection = object : KnowledgeConnection { override val current = knowledgeState.asStateFlow() }
                 fun current() = app.hub.value === hub
                 // Each carried module's part of this pairing (Modules.kt); its calls follow the live route with the pairing's
-                // pinned client and token, like metrics.
-                val moduleServices = persona.android.Modules.carried.services(object : persona.core.moduleapi.ModuleHub {
-                    override val identity = data.scope.path
-                    override val features = socket.serverFeatures
-                    override val token = hub.api.token
-                    override val http = socket.http.client
-                    override fun address() = socket.route.value?.endpoint?.url
-                    override fun isCurrent() = current()
-                })
+                // pinned client and active route's token, like metrics.
+                val moduleServices = persona.android.Modules.carried.services(moduleHubFor(data.scope.path, hub, ::current))
                 val phoneTransport = data.credentials.deviceId?.let { HubPhoneToolsTransport(socket) }
                 val phone = phoneTransport?.let {
                     PhoneToolsRuntime(app, data.scope, requireNotNull(data.credentials.deviceId), socket, it, data.coroutineScope,
@@ -173,11 +166,16 @@ class AppServices @Inject constructor(
                     override suspend fun resolveOutcome(id: String, resolution: Resolution, handoffCard: Boolean) =
                         try { interactions.resolveOutcome(id, resolution, handoffCard) }
                         catch (cancelled: CancellationException) { throw cancelled }
-                        catch (error: Exception) { feedback.failure(error, true); throw error }
+                        catch (error: Exception) { answerFailure(error); throw error }
                     override suspend fun resolveOccurrence(interaction: Interaction, resolution: Resolution, handoffCard: Boolean) =
                         try { interactions.resolveOccurrence(interaction, resolution, handoffCard) }
                         catch (cancelled: CancellationException) { throw cancelled }
-                        catch (error: Exception) { feedback.failure(error, true); throw error }
+                        catch (error: Exception) { answerFailure(error); throw error }
+
+                    private fun answerFailure(error: Exception) {
+                        // Codex delivery has its own card status and a closure notice from the center.
+                        if (error !is CodexAnswerGoneException && error !is CodexAnswerUnconfirmedException) feedback.failure(error, true)
+                    }
                 }
                 // Share the group stack's single TasksStore so shell badges, To-dos and chat cards never run
                 // duplicate concurrent /api/v1/todos reads for the same hub. A new hub builds a new GroupStack
@@ -317,6 +315,23 @@ class AppServices @Inject constructor(
     }
 }
 
+/** Builds the [persona.core.moduleapi.ModuleHub] view passed to carried modules for a hub pairing. */
+internal fun moduleHubFor(
+    identity: String,
+    hub: persona.android.data.Hub,
+    isCurrent: () -> Boolean,
+): persona.core.moduleapi.ModuleHub {
+    val socket = hub.connection
+    return object : persona.core.moduleapi.ModuleHub {
+        override val identity = identity
+        override val features = socket.serverFeatures
+        override val token: String get() = socket.token
+        override val http = socket.http.client
+        override fun address() = socket.route.value?.endpoint?.url
+        override fun isCurrent() = isCurrent()
+    }
+}
+
 /** Wait for the [persona.android.di.GroupStack] built for [data] so [AppServices] reuses its single TasksStore. */
 internal suspend fun resolveHubStack(
     stacks: Flow<List<persona.android.di.GroupStack>>,
@@ -336,6 +351,8 @@ internal class OnlyWithRoute(private val delegate: KnowledgeRepository, private 
     override suspend fun entry(kind: KnowledgeKind, id: String) = routed { delegate }.entry(kind, id)
     override suspend fun update(kind: KnowledgeKind, id: String, update: KnowledgeUpdate) = routed { delegate }.update(kind, id, update)
     override suspend fun handOff(id: String, request: MeetingHandoffRequest) = routed { delegate }.handOff(id, request)
+    override suspend fun topicsCurationEnabled() = routed { delegate }.topicsCurationEnabled()
+    override suspend fun setTopicsCurationEnabled(enabled: Boolean) = routed { delegate }.setTopicsCurationEnabled(enabled)
 }
 
 @Module

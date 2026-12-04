@@ -16,14 +16,15 @@ import (
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
-// The knowledge pages' module (internal/modules/knowledge-ui, docs/architecture/core-and-modules.md "Knowledge UI"):
-// the import of the connectors' older chat history (the kb_history_* tools, its loop's rounds and the selection
-// page's chat lists). The core reaches it only through internal/knowledgeuihost; s.ui is nil when the module is left
-// out of the build (persona_without_knowledge_ui, persona_core_only) or switched off (the modules row), and then the
-// core offers no kb_history_* tool, runs no import and answers the selection page's chat list as a source without
-// history, and an installed provider's kb.import_checkpoint and kb.sent_markers are refused (kb_provider.go: there is
-// no importer to report on). The knowledge base itself stays in the core, and so do the marks of what the owner sent
-// from Persona on a knowledge base day (internal/assistant/kbsent).
+// The knowledge history import's module (internal/modules/knowledge-history, docs/architecture/core-and-modules.md
+// "Knowledge history import"): the import of the connectors' older chat history (the kb_history_* tools, its loop's
+// rounds and the selection page's chat lists). The core reaches it only through internal/knowledgeuihost; s.ui is nil
+// when the module is left out of the build (persona_without_knowledge_history, persona_core_only) or switched off (the
+// modules row, as knowledge-history or as knowledge-ui, modapi.ImpliedOff), and then the core offers no kb_history_*
+// tool, runs no import, answers the selection page's chat list as a source without history and refuses an installed
+// provider's kb.import_checkpoint and kb.sent_markers (kb_provider.go: there is no importer to report on). The
+// knowledge base itself stays in the core, and so do the marks of what the owner sent from Persona on a knowledge base
+// day (internal/assistant/kbsent).
 
 // historyToolNames are the module's assistant tools, in the order toolNames lists them.
 var historyToolNames = []string{"kb_history_plan", "kb_history_status", "kb_history_stop", "kb_history_resume"}
@@ -36,7 +37,7 @@ func (s *Service) loadKnowledgeUI() {
 	}
 }
 
-// withKnowledgeUI is names without the module's tools when svc has no knowledge-ui layer (none yet: when the build
+// withKnowledgeUI is names without the module's tools when svc has no history import layer (none yet: when the build
 // has no such module), in their order.
 func withKnowledgeUI(names []string, svc *Service) []string {
 	on := knowledgeuihost.InBuild(moduleswitch.Set{}) // no service yet: as the build has it

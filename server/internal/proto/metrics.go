@@ -33,10 +33,10 @@ type MetricSample struct {
 // the node's open files near their limit. Used and Limit are bytes for a disk (used like df, so free is Limit − Used)
 // and counts for the others. A critical problem refuses Agent starts on the computer (MachineUnhealthy).
 type MachineProblem struct {
-	Kind     string `json:"kind"`     // ProblemDisk, ProblemProcesses or ProblemOpenFiles
-	Severity string `json:"severity"` // ProblemWarning or ProblemCritical
-	Used     int64  `json:"used"`
-	Limit    int64  `json:"limit"`
+	Kind     MachineProblemKind `json:"kind"`
+	Severity string             `json:"severity"` // ProblemWarning or ProblemCritical
+	Used     int64              `json:"used"`
+	Limit    int64              `json:"limit"`
 	// Mount is the disk's mount point and Holds what of the computer's it holds (DiskHolds…, the most important
 	// first); a disk problem only.
 	Mount string   `json:"mount,omitempty"`
@@ -47,12 +47,25 @@ type MachineProblem struct {
 	CulpritCount int    `json:"culprit_count,omitempty"`
 }
 
+// MachineProblemKind is what a MachineProblem is about. Its JSON is the plain string; a reader skips a kind it does
+// not know (Valid false), which a newer node may send.
+type MachineProblemKind string
+
 // The kinds of MachineProblem.
 const (
-	ProblemDisk      = "disk"       // a disk Persona or the Agents write to is nearly full
-	ProblemProcesses = "processes"  // the user's processes (Linux: tasks, or the service's cgroup) near their limit
-	ProblemOpenFiles = "open_files" // the node's open files near its limit
+	ProblemDisk      MachineProblemKind = "disk"       // a disk Persona or the Agents write to is nearly full
+	ProblemProcesses MachineProblemKind = "processes"  // the user's processes (Linux: tasks, or the service's cgroup) near their limit
+	ProblemOpenFiles MachineProblemKind = "open_files" // the node's open files near its limit
 )
+
+// Valid reports whether k is one of the kinds above.
+func (k MachineProblemKind) Valid() bool {
+	switch k {
+	case ProblemDisk, ProblemProcesses, ProblemOpenFiles:
+		return true
+	}
+	return false
+}
 
 // The severities of MachineProblem: a warning says so; a critical problem also refuses Agent starts.
 const (

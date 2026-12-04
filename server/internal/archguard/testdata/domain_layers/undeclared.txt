@@ -119,8 +119,8 @@ internal/modules/briefing
 internal/modules/github
 internal/modules/health
 internal/modules/imessage
-internal/modules/knowledge-ui
-internal/modules/knowledge-ui/kbhistory
+internal/modules/knowledge-history
+internal/modules/knowledge-history/kbhistory
 internal/modules/lark
 internal/modules/lark/connector/larkcli
 internal/modules/lark/feishubot

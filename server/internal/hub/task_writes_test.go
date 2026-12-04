@@ -136,6 +136,12 @@ func TestCoreTaskWritesRouteByManager(t *testing.T) {
 	taskHTTP(t, mux, http.MethodPatch, path+"?manager="+personal, extensionToken, "", "", `{"title":"Wrong Manager"}`, http.StatusForbidden)
 	taskHTTP(t, mux, http.MethodPut, path+"/agents/box/session", extensionToken, "", "", "", http.StatusForbidden)
 	taskHTTP(t, mux, http.MethodPost, path+"/handoffs", extensionToken, "", "", "{}", http.StatusForbidden)
+	linkEdit := `{"id":"repo_link:pull_request:4:repo_example","label":"Release review"}`
+	got = taskHTTP(t, mux, http.MethodPatch, path+"/links", h.cfg.Token, team, "", linkEdit, http.StatusOK)
+	if !strings.Contains(got, `"manager":"`+team+`"`) || !strings.Contains(got, `"method":"PATCH"`) {
+		t.Fatalf("link edit did not reach the selected Manager: %s", got)
+	}
+	taskHTTP(t, mux, http.MethodPatch, path+"/links", extensionToken, team, "", linkEdit, http.StatusForbidden)
 	if out := taskHTTP(t, mux, http.MethodPatch, path, extensionToken, "", "", `{"title":"Bad control \u001b"}`, http.StatusForbidden); !strings.Contains(out, codeTerminalControls) {
 		t.Fatalf("stored text bypassed extension input validation: %s", out)
 	}
@@ -241,7 +247,13 @@ func TestCoreTaskWriteReceiptsAndLegacyClientsOverPostgres(t *testing.T) {
 	// envelope. iOS image creates keep their original durable replay.
 	const textOp = "d0000000-0000-4000-8000-000000000022"
 	harmony := do(http.MethodPost, "/todos", textOp, `{"title":"From a share action","notes":"Shared content"}`, http.StatusOK)
-	if !strings.Contains(harmony, `"todo":{"id":"todo_`) || !strings.Contains(harmony, "Shared content") {
+	var legacy struct {
+		Todo struct {
+			ID    string `json:"id"`
+			Notes string `json:"notes"`
+		} `json:"todo"`
+	}
+	if err := json.Unmarshal([]byte(harmony), &legacy); err != nil || !strings.HasPrefix(legacy.Todo.ID, "todo_") || legacy.Todo.Notes != "Shared content" {
 		t.Fatalf("legacy text create: %s", harmony)
 	}
 	if receipt, err := hubStore.ClientOp(ctx, textOp); err != nil || receipt != nil {

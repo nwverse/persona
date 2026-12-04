@@ -279,7 +279,7 @@ func TestHistoryConfigFromManagerJSON(t *testing.T) {
 	if !h.On() || len(h.Sources) != 2 || h.Sources[0].Name != "zeta" || h.Sources[1].Name != "alpha" {
 		t.Fatalf("history %+v", h)
 	}
-	// The paces the profiles and overrides give are the knowledge-ui module's (kbhistory.TestPaceFromManagerJSON).
+	// The paces the profiles and overrides give are the knowledge-history module's (kbhistory.TestPaceFromManagerJSON).
 	if h.Sources[0].SearchIndexNeeded() || !h.Sources[1].SearchIndexNeeded() {
 		t.Fatalf("needs_search_index %+v", h.Sources)
 	}

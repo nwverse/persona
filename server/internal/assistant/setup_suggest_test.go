@@ -83,7 +83,7 @@ func TestSetupCountDelegateIsRecommendationsTheOwnerTook(t *testing.T) {
 
 func TestSetupCountTriageReadsTheHandResumesASwitchWouldHaveMade(t *testing.T) {
 	resumed := func(daysAgo float64, by, hand string) db.WorkEvent {
-		detail := map[string]any{"by": by, "on": proto.WaitExternal, "phase": proto.WorkBlocked}
+		detail := map[string]any{"by": by, "on": proto.WaitExternal, "phase": string(proto.WorkBlocked)}
 		if hand != "" {
 			detail["hand"] = hand
 		}
@@ -382,7 +382,7 @@ func TestSetupBlockLeavesOutWhatIsOn(t *testing.T) {
 		at := now.Add(-time.Duration(i+1) * time.Hour)
 		ev.events = append(ev.events,
 			db.WorkEvent{At: at, Kind: reviewReworkEvent, Detail: map[string]any{"todo": "t", "judged_done": true}},
-			db.WorkEvent{At: at, Kind: "resumed", Detail: map[string]any{"by": "user", "on": proto.WaitExternal, "phase": proto.WorkBlocked, "hand": handWake}})
+			db.WorkEvent{At: at, Kind: "resumed", Detail: map[string]any{"by": "user", "on": proto.WaitExternal, "phase": string(proto.WorkBlocked), "hand": handWake}})
 	}
 	loc := s.location(ctx)
 
@@ -429,7 +429,7 @@ func TestSetupBlockSwitchesNothingOn(t *testing.T) {
 	}
 	for i := range 4 {
 		ev.events = append(ev.events, db.WorkEvent{At: now.Add(-time.Duration(i+1) * time.Hour), Kind: "resumed",
-			Detail: map[string]any{"by": "user", "on": proto.WaitExternal, "phase": proto.WorkBlocked, "hand": handAutoContinue}})
+			Detail: map[string]any{"by": "user", "on": proto.WaitExternal, "phase": string(proto.WorkBlocked), "hand": handAutoContinue}})
 	}
 	store := s.store().(ruleStore)
 	snapshot := func() map[string]string {

@@ -31,10 +31,9 @@ var coreTools = []string{
 	"task_scope", "todo_get", "todo_list", "todo_update",
 }
 
-// leaderCoreTools supplement the shared list for current direction supervisors. Loading
-// these definitions does not change each tool's caller authorization. agent_transfer joins
-// them because a lead hands off its own open tasks with it (#13192): behind lazy loading,
-// leads only discover that path after an extra ToolSearch round.
+// leaderCoreTools supplement the shared defaults for current direction supervisors.
+// agent_transfer lets a lead hand off its own open tasks (#13192). Task Kernel
+// moves it to discovery with the other less frequent tools.
 var leaderCoreTools = []string{"agent_transfer", "leader_progress", "todo_create", "ask_escalate", "direction_name"}
 
 // The operations taught by persona-work. Match built-in names exactly: an
@@ -49,6 +48,9 @@ var workGuideTools = []string{
 	"conversations_list", "conversations_switch", "conversation_read", "conversation_rename", "conversation_tags_set", "conversation_new",
 	"conversation_send", "conversation_archive", "conversation_unarchive", "repositories_list", "repository_get",
 	"repository_add", "todo_repositories_get", "todo_repositories_set", "todo_repository_links_add", "todo_repository_links_set",
+	// Agent-to-Agent: a conversation in a space hands work to its own Agents with a2a_sessions (presets) and a2a_send
+	// (persona-work's delegate.md); listed only where the session gets them (sessionMCPToolsVisible).
+	"a2a_sessions", "a2a_send", "a2a_get", "a2a_cancel", "a2a_read", "a2a_report",
 }
 
 // withToolLoading is a conversation's tools with DeferLoading set by the manager alone, whatever the list came with (a
@@ -73,12 +75,12 @@ func (s *Service) withToolLoading(ctx context.Context, self string, tools []prot
 		eager := slices.Contains(coreTools, name) || (leader && slices.Contains(leaderCoreTools, name)) ||
 			(pageRoutine && name == pageToolName)
 		if deferring && taskKernel {
-			// Keep the legacy commands discoverable through Tools and isOwnTool.
-			// Only their eager slots change, including todo_create in direction chats.
+			// Load the small, frequent task operations up front. The rest stay discoverable.
 			switch name {
-			case "task_get":
+			case "task_list", "task_get", "task_create", "task_update":
 				eager = true
-			case "task_scope", "todo_get", "todo_list", "todo_update", "todo_create":
+			case "agent_archive", "agent_supervise", "agent_transfer", "direction_name",
+				"task_scope", "todo_get", "todo_list", "todo_update", "todo_create":
 				eager = false
 			}
 		}

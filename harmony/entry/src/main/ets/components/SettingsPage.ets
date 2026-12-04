@@ -1,3 +1,6 @@
+import { DeviceMark } from '../design/DeviceMark';
+import type { MachinePlatform } from '../models/DeviceIdentity';
+import { machinePlatform } from '../models/DeviceIdentity';
 import { bindingPermission } from '../core/PhoneSettingsPermissions';
 import { PhoneSectionTitle, PhoneStyle } from '../design/PhoneStyle';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
@@ -17,14 +20,89 @@ import { listScheduleTemplates } from '../core/ScheduleTemplates';
 import type { ScheduleTemplate } from '../core/ScheduleTemplates';
 import { DeviceLook, deviceLook } from '../models/DeviceLook';
 import { SpeedOption, speedOptionsForSession } from '../core/ModelSpeed';
+import {
+  applyTriageSwitch,
+  canToggleTriageSwitch,
+  parseTriageSwitches,
+  replyReminderMinutesOf,
+  serializeTriageSwitches
+} from '../core/TriageSettings';
+import type { TriageSwitchKey } from '../core/TriageSettings';
 import { AgentWorkspace } from '../models/AgentWorkspace';
 import { Colors } from '../design/Colors';
 import { PhoneAppearanceSettings } from './PhoneAppearanceSettings';
 import { DeviceLookPicker } from './DeviceLookPicker';
 import { LicenseNotices } from './LicenseNotices';
 import { LiveViewSettingsCard } from './LiveViewSettingsCard';
+import { TriageExampleCard } from './TriageExampleCard';
+import type { TriageExampleKind } from './TriageExampleCard';
+import { UrgentCallSettingsPage } from './UrgentCallSettingsPage';
+import { LabsSettingsPage } from './LabsSettingsPage';
+import { IntegrationsV2Page } from './IntegrationsV2Page';
+import type { HarmonySettingsConflict } from '../core/IntegrationsV2';
+import { INTEGRATIONS_MANAGER_HEADER, parseSettingsMovedConflict } from '../core/IntegrationsV2';
+import { extractCodeIntelContributionsFromExtension } from '../core/CodeIntelligence';
+import { CronScheduleEditor } from './CronScheduleEditor';
+import { PostPairingNetworkSheet } from './PostPairingNetworkSheet';
+import { MeetingTapesPage } from './MeetingTapesPage';
+import { PersonaEmptyState } from './PersonaEmptyState';
+import { NotificationSettingsPanel } from './NotificationSettingsSheet';
+import { AssistantNotificationsStore, assistantNotificationsStore } from '../models/AssistantNotificationsStore';
+import { TranslationSettingsSheet } from './TranslationSettingsSheet';
+import { ModelProfilesSection } from './ModelProfilesSection';
+import { SecretProviderSections } from './SecretCardsForm';
 import { Haptics } from '../platform/Haptics';
 import { toastCenter } from '../models/ToastCenter';
+import { HttpFailure } from '../platform/HubTransport';
+import { PersonaSectionLabel, PersonaSheetHeader } from '../design/NormalizedPrimitives';
+import type { ExtensionGrantAction, ExtensionTrust, ExtensionTrustLevel } from '../core/SpacesWorkspace';
+import {
+  INFO_CATEGORIES,
+  buildExtensionTrustPatchPayload,
+  buildExtensionTrustPutPayload,
+  extensionTrustListPath,
+  extensionTrustPath,
+  infoCategoryLabelKey,
+  isExtensionTrustEditable,
+  isExtensionTrustMovedConflict,
+  parseExtensionTrust,
+  parseExtensionTrustList,
+  trustForExtension
+} from '../core/SpacesWorkspace';
+import type {
+  FeishuGroupAccessMode,
+  FeishuGroupAccessPolicy,
+  FeishuGroupAccessState,
+  FeishuSyncBinding,
+  FeishuSyncView,
+  MailAccountSummary,
+  MailOAuthConfig
+} from '../core/MailFeishuSettings';
+import {
+  buildAddPasswordMailAccountBody,
+  buildFeishuGroupAccessPutBody,
+  extractFeishuDocPlainText,
+  feishuDocReadPath,
+  feishuGroupAccessPath,
+  feishuSyncBindingRunPath,
+  feishuSyncPath,
+  formatFeishuSyncScheduleHour,
+  isFeishuDocUrl,
+  mailAccountPath,
+  mailAccountsPath,
+  mailGoogleOAuthConfigPath,
+  mailGoogleOAuthFinishPath,
+  mailGoogleOAuthStartPath,
+  mailMicrosoftOAuthConfigPath,
+  mailMicrosoftOAuthFinishPath,
+  mailMicrosoftOAuthStartPath,
+  parseFeishuGroupAccess,
+  parseFeishuSyncView,
+  parseMailAccounts,
+  parseMailOAuthConfig,
+  parseMailOAuthStart,
+  parseOAuthCallbackUrl
+} from '../core/MailFeishuSettings';
 import { common } from '@kit.AbilityKit';
 
 @ComponentV2
@@ -38,6 +116,10 @@ export struct SettingsPage {
   @Param phoneAppearanceRoute: string = '';
   @Param initialMachine: ResourceRow | undefined = undefined;
   @Local machineDirectoryKey: string = '';
+  @Local namingMachine: string = '';
+  @Local nameDraft: string = '';
+  private namingOwner: ClientModel | undefined;
+  private namingGeneration: number = -1;
   private loadedMachineRoute: string = '';
   private machineChoice: ResourceRow | undefined = undefined;
   private machineRevision: number = 0;
@@ -51,6 +133,7 @@ export struct SettingsPage {
   @Event onDetail: (page: string, row: ResourceRow) => void = () => {};
   @Event onExtension: (extensionId: string, uiId: string, title: string) => void = () => {};
   @Event onBack: () => void = () => {};
+  @Event onNewSession: (row: ResourceRow) => void = () => {};
   @Event onComputer: (row: ResourceRow) => void = () => {};
   @Event onChat: (row: ResourceRow) => void = () => {};
   @Local management: ManagementModel = new ManagementModel();
@@ -71,6 +154,7 @@ export struct SettingsPage {
   private catalogBindingOwner: Object | undefined;
   private catalogBindingScope: string = '';
   @Local notifications: NativeNotifications = nativeNotifications;
+  @Local private notificationsStore: AssistantNotificationsStore = assistantNotificationsStore;
   @Local addComputerOpen: boolean = false;
   @Local computerName: string = '';
   @Local computerOs: string = 'mac';
@@ -86,6 +170,43 @@ export struct SettingsPage {
   @Local channelTargetDraft: string = '';
   @Local look: DeviceLook = deviceLook;
   @Local private env: NativeEnvironment = nativeEnvironment;
+  @Local private extensionTrust: ExtensionTrust | null = null;
+  @Local private extensionTrustSupportsPatch: boolean = false;
+  @Local private extensionTrustBusy: boolean = false;
+  @Local private extensionTrustNotice: string = '';
+  @Local private extensionTrustConflict: HarmonySettingsConflict | null = null;
+  @Local private extensionTrustDraftTrust: ExtensionTrustLevel | '' = '';
+  @Local private extensionTrustDraftCategories: string[] = [];
+  @Local private mailAccounts: MailAccountSummary[] = [];
+  @Local private googleOAuthConfig: MailOAuthConfig | null = null;
+  @Local private msOAuthConfig: MailOAuthConfig | null = null;
+  @Local private mailAddOpen: boolean = false;
+  @Local private mailAddProvider: 'gmail' | 'feishu' | 'imap' | 'google_oauth' | 'microsoft_oauth' = 'imap';
+  @Local private mailEmailDraft: string = '';
+  @Local private mailPasswordDraft: string = '';
+  @Local private mailImapDraft: string = '';
+  @Local private mailSmtpDraft: string = '';
+  @Local private mailOAuthAuthUrl: string = '';
+  @Local private mailOAuthState: string = '';
+  @Local private mailOAuthCallback: string = '';
+  @Local private mailMsClientIdDraft: string = '';
+  @Local private mailBusy: boolean = false;
+  @Local private mailError: string = '';
+  @Local private feishuAccess: FeishuGroupAccessState | null = null;
+  @Local private feishuSync: FeishuSyncView | null = null;
+  @Local private feishuSyncRunningKey: string = '';
+  @Local private feishuDocReaderOpen: boolean = false;
+  @Local private feishuDocUrlDraft: string = '';
+  @Local private feishuDocTitle: string = '';
+  @Local private feishuDocBody: string = '';
+  @Local private feishuDocRestricted: boolean = false;
+  @Local private feishuBusy: boolean = false;
+  @Local private feishuError: string = '';
+  @Local private postPairingNetworkOpen: boolean = false;
+  @Local private meetingTapesOpen: boolean = false;
+  private extensionTrustSeq: number = 0;
+  private mailSettingsSeq: number = 0;
+  private feishuSettingsSeq: number = 0;
 
   private appearanceCurrent(owner: ClientModel, revision: number, scope: string, generation: number): boolean {
     return this.mounted && this.active && this.page === 'appearance' && this.appearanceRevision === revision &&
@@ -142,6 +263,8 @@ export struct SettingsPage {
   private basePage(): string { return this.page==='models' ? 'models_catalog' : this.page === 'extension_detail' || this.page === 'extension_catalog' ? 'extensions' : this.page === 'connector_detail' ? 'connectors' : this.page === 'channel_detail' ? 'channels' : this.page; }
   private async loadSettingsPage(): Promise<void> {
     if (!this.mounted || !this.active) return;
+    if (this.page === 'notifications') this.notificationsStore.configure(this.model);
+    if (this.page === 'integrations') return;
     if (this.page === 'machines') { await this.loadMachineDirectory(); return; }
     const page = this.page, owner = this.model, generation = owner.connectionGeneration(), scope = owner.scope(), revision = ++this.machineRevision, target = owner.selected;
     const sessionTarget = owner.target(target);
@@ -157,8 +280,21 @@ export struct SettingsPage {
       return;
     }
     await this.management.load(this.basePage(), owner, page==='model_purpose' ? target.id : ''); if (!current()) return;
-    if (page === 'extension_detail') await this.management.openExtension(owner, row);
-    else if (page === 'connector_detail') this.management.openConnector(row);
+    if (page === 'extension_detail') {
+      await this.management.openExtension(owner, row);
+      if (current()) {
+        void this.loadExtensionTrust(owner, row.id);
+      }
+    }
+    else if (page === 'connector_detail') {
+      this.management.openConnector(row);
+      const norm = row.id.trim().toLowerCase();
+      if (norm === 'mail' || norm.startsWith('mail:')) {
+        void this.loadMailSettings(owner);
+      } else if (['feishu', 'feishu_bot', 'feishu-bot', 'lark_bot', 'larksync'].includes(norm)) {
+        void this.loadFeishuConnectorSettings(owner);
+      }
+    }
     else if (page === 'channel_detail') await this.management.openChannel(owner, row);
     else if (page === 'extension_catalog') await this.management.loadExtensionCatalog(owner);
     if (!current()) return;
@@ -169,10 +305,10 @@ export struct SettingsPage {
     this.serviceTier = Wire.text(owner.selected.data(), 'service_tier');
     this.syncConnectorStartPoll();
   }
-  private openDetail(page: string, item?: ManagementRow): void {
+  private openDetail(page: string, item?: ManagementRow, managerOverride: string = ''): void {
     if (!this.mounted || !this.active) return;
     const row = new ResourceRow(item?.id || 'catalog', item?.title || tr('extension_market'), 'settings_detail');
-    row.group = this.model.profile.id; row.manager = this.model.profile.manager; row.detail = item?.detail || ''; row.raw = JSON.stringify(item?.raw || Wire.payload([], [])); this.onDetail(page, row);
+    row.group = this.model.profile.id; row.manager = managerOverride || this.model.profile.manager; row.detail = item?.detail || ''; row.raw = JSON.stringify(item?.raw || Wire.payload([], [])); this.onDetail(page, row);
   }
 
   aboutToDisappear(): void { this.mounted = false; this.appearanceRevision++; this.machineRevision++; this.stopConnectorStartPoll(); if (this.page === 'appearance') this.look.bind(undefined); }
@@ -257,6 +393,7 @@ export struct SettingsPage {
     }
     const current=():boolean => this.mounted && this.active && revision===this.machineRevision &&
       owner===this.model && owner.owns(generation,scope) && routeKey===(this.initialMachine?.key() || '');
+    this.management.loading = true;
     let refreshFailed=false;
     try { await owner.refreshDirectory(); } catch (_) { refreshFailed=true; }
     if (!current()) return;
@@ -284,6 +421,7 @@ export struct SettingsPage {
       await this.management.load('machines', owner);
       if (!this.mounted || !this.active || revision !== this.machineRevision || !this.model.owns(generation, scope)) return;
       this.management.selectedId = row.id;
+      if (!this.machineRow() && !this.management.error) this.management.error = 'admin_machine_unavailable';
     } catch (_) { if (this.mounted && this.active && revision === this.machineRevision && this.model.owns(generation, scope)) this.management.error = 'offline'; }
     finally { if (revision === this.machineRevision) this.management.loading = false; }
   }
@@ -385,8 +523,31 @@ export struct SettingsPage {
     if (Wire.bool(this.model.selected.data(), 'bypass_available')) values.push('bypassPermissions');
     return values;
   }
+  private namingCurrent(): boolean {
+    const owner = this.machineOwner;
+    return !!owner && this.namingMachine !== '' && this.namingMachine === this.machineDirectoryKey && this.namingOwner === owner &&
+      this.namingGeneration === owner.connectionGeneration();
+  }
+  private async saveMachineName(): Promise<void> {
+    const owner = this.machineOwner, row = this.machineRow();
+    if (!owner || !row || !this.namingCurrent() || !this.mounted || !this.active) return;
+    if (await this.management.renameMachine(owner, row, this.nameDraft) && this.namingCurrent()) {
+      this.namingMachine = ''; await this.loadMachineDirectory();
+    }
+  }
   private machineRow(): ManagementRow | undefined {
-    return this.management.rows.find((item: ManagementRow) => item.id === this.management.selectedId);
+    const id = this.machineChoice?.id || this.initialMachine?.id || this.management.selectedId;
+    return this.management.rows.find((item: ManagementRow) => item.id === id && item.id === this.management.selectedId);
+  }
+  // While the management API resolves, the route already identifies the computer. Only
+  // the verified management row can enable actions, even if two hubs reuse the same ID.
+  @Computed get machineIdentity(): Record<string, Object> {
+    return this.machineRow()?.raw || this.initialMachine?.data() || {};
+  }
+  @Computed get selectedPlatform(): MachinePlatform { return machinePlatform(this.machineIdentity); }
+  @Computed get machinePending(): boolean {
+    return Wire.text(this.machineIdentity, 'trust') === 'pending' || Wire.bool(this.machineIdentity, 'pending_confirm') ||
+      Wire.bool(this.machineIdentity, 'pending');
   }
   private screenMachine(): ResourceRow | undefined {
     const selected = this.machineRow();
@@ -404,8 +565,19 @@ export struct SettingsPage {
   }
   private canOpenScreen(): boolean {
     const row = this.screenMachine(); if (!this.mounted || !this.active || !row || !this.machineOwner?.connected || this.model.demo || this.management.loading) return false;
-    const data = row.data(), os = Wire.text(data, 'os', Wire.text(Wire.object(data, 'system'), 'os'));
-    return ['', 'mac', 'darwin'].includes(os) && Wire.bool(data, 'online') && !Wire.bool(data, 'pending') && !Wire.bool(data, 'pending_confirm') && ['', 'confirmed', 'personal', 'work'].includes(Wire.text(data, 'trust'));
+    return row.supportsScreen();
+  }
+  private async openMachineAdmin(): Promise<void> {
+    const owner = this.machineOwner, row = this.screenMachine(), context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    if (!context || !this.mounted || !this.active || !owner || owner.demo || !row || this.machinePending || this.management.loading) return;
+    const base = owner.profile.baseUrl;
+    if (!/^https?:\/\/[^/?#@\s]+\/?$/i.test(base)) { this.management.error = 'machine_admin_root'; return; }
+    const revision = this.machineRevision;
+    try { await context.openLink(base.replace(/\/$/, '') + '/admin/machines'); }
+    catch (_) {
+      if (this.mounted && this.active && this.machineOwner === owner && revision === this.machineRevision)
+        this.management.error = 'machine_admin_unavailable';
+    }
   }
   private rowEnabled(row: ManagementRow): boolean { return Wire.bool(row.raw, 'enabled'); }
   private canPairComputer(): boolean { return this.mounted && this.active && !!this.machineOwner?.connected && !this.management.loading && (!this.machineDirectoryKey || !!this.screenMachine()); }
@@ -418,16 +590,20 @@ export struct SettingsPage {
   private canRenew(): boolean {
     return this.canPairComputer() && this.pairingOwnerScope === this.machineOwner?.scope() && this.management.canRenewPairing();
   }
-  private async saveTriage(key: string, value: boolean): Promise<void> {
-    const next: Record<string, Object> = Wire.payload([], []);
-    next['enabled'] = Wire.bool(this.management.data, 'enabled');
-    next['auto_continue'] = Wire.bool(this.management.data, 'auto_continue');
-    next['wake'] = Wire.bool(this.management.data, 'wake');
-    next['decide'] = Wire.bool(this.management.data, 'decide');
-    next['reply_reminder'] = Wire.bool(this.management.data, 'reply_reminder', true);
-    if (!Object.keys(this.management.data).includes(key)) return;
-    next[key] = value;
-    await this.management.setTriage(this.model, next);
+  private async saveTriage(key: TriageSwitchKey, value: boolean): Promise<void> {
+    if (Object.keys(this.management.data).length === 0 || this.management.triageUnsupported) return;
+    const sw = parseTriageSwitches(this.management.data);
+    if (!canToggleTriageSwitch(sw, key, this.management.saving) || sw[key] === value) return;
+    await this.management.setTriage(this.model, serializeTriageSwitches(applyTriageSwitch(sw, key, value)));
+  }
+
+  private openTriageModel(): void {
+    const row = this.management.modelCatalogRows().find((entry: Record<string, Object>) => Wire.text(entry, 'id') === 'agent.triage');
+    if (row) {
+      this.openDetail('model_purpose', new ManagementRow('agent.triage', this.purposeLabel(row), Wire.text(row, 'description'), row));
+      return;
+    }
+    this.onOpen('models');
   }
   private confirmMachine(row: ManagementRow, trust: boolean): void {
     if (!this.machineOwner || !this.screenMachine() || this.screenMachine()?.id !== row.id || this.management.loading) return;
@@ -628,8 +804,25 @@ export struct SettingsPage {
     if (!id || !this.management.modelCatalogRows().some((entry:Record<string,Object>)=>Wire.text(entry,'id')===id)) return;
     this.openDetail('model_purpose',new ManagementRow(id,this.purposeLabel(row),Wire.text(row,'description'),row));
   }
+  private openTranslationModel(purposeId: string, defaultTitle: string, rowData: Record<string, Object>, managerId: string = ''): void {
+    const id = Wire.text(rowData, 'id');
+    const resolvedManager = managerId || (this.model.rosterDefaultId && !this.model.demo ? this.model.rosterDefaultId : this.model.profile.manager);
+    if (!id) {
+      this.openDetail('models', new ManagementRow('models', tr('phone_settings_models'), '', Wire.payload([], [])), resolvedManager);
+      return;
+    }
+    this.openDetail('model_purpose', new ManagementRow(purposeId, Wire.text(rowData, 'name', defaultTitle), Wire.text(rowData, 'description'), rowData), resolvedManager);
+  }
   @Builder modelCatalogPage() {
     List({space:8}) {
+      ListItem() {
+        ModelProfilesSection({
+          model: this.model,
+          purposes: this.management.catalogPurposes,
+          providers: this.management.providers,
+          onCatalogChanged: () => { this.loadSettingsPage(); }
+        })
+      }
       if (this.management.loading) ListItem() { LoadingProgress().height(30).width(30) }
       if (this.management.error) ListItem() { Column({space:6}) {
         Text(trError(this.management.error))
@@ -938,25 +1131,97 @@ export struct SettingsPage {
     }.padding(Tokens.page).width('100%')
   }
 
+  @Builder machineIdentityCard() {
+    Row({ space: Tokens.inset }) {
+      DeviceMark({ family: this.selectedPlatform.family, fallback: Symbols.machine })
+        .id('machines.os.' + (this.selectedPlatform.family || 'unknown'))
+      Column({ space: Tokens.fine }) {
+        Text(this.machineRow()?.title || this.initialMachine?.title || this.initialMachine?.id || tr('machine'))
+          .fontSize(Tokens.title).minFontScale(Tokens.typeMinScaleFor(Tokens.title)).maxFontScale(Tokens.interfaceScaleFor(Tokens.title)).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
+          .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (this.selectedPlatform.detail) Text(this.selectedPlatform.detail).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary)
+        Text(tr(this.machinePending ? 'machine_pending' : Wire.bool(this.machineIdentity, 'online') ? 'machine_status_online' : 'offline'))
+          .fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontWeight(FontWeight.Medium)
+          .fontColor(this.machinePending ? Colors.working : Wire.bool(this.machineIdentity, 'online') ? Colors.positive : Colors.secondary)
+        if (Wire.text(this.machineIdentity, 'error') || !Wire.bool(this.machineIdentity, 'online') && Wire.text(this.machineIdentity, 'state'))
+          Text(Wire.text(this.machineIdentity, 'error') || Wire.text(this.machineIdentity, 'state')).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary)
+      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+    }.width('100%').padding(Tokens.page).alignItems(VerticalAlign.Center)
+      .backgroundColor(Colors.card(true)).borderRadius(PhoneStyle.cardRadius)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(nativeEnvironment.dark), radius: PhoneStyle.cardRadius })
+      .accessibilityGroup(true).id('machines.identity')
+  }
+
   @Builder machinesPage() {
     Column() {
-      List() {
-        if ((this.machineOwner || this.model).features.includes('machines_add')) ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('add_computer')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('add_computer', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('add_computer')).bindTips(tr('add_computer')).enabled(this.canPairComputer()).onClick(() => this.addComputerOpen = true) }.padding({ left: Tokens.page, right: Tokens.page })
-        if (this.machineOptions().length > 0) ListItem() {
-          Select(this.selectOptions(this.machineOptions().map((row: ResourceRow) => this.machineLabel(row)))).attributeModifier(SelectStyles.inline)
-            .selected(Math.max(0, this.machineOptions().findIndex((row: ResourceRow) => row.key() === this.machineDirectoryKey)))
-            .value(this.machineOptions().find((row: ResourceRow) => row.key() === this.machineDirectoryKey) ? this.machineLabel(this.machineOptions().find((row: ResourceRow) => row.key() === this.machineDirectoryKey) as ResourceRow) : tr('machine'))
-            .onSelect((index: number) => { const row = this.machineOptions()[index]; if (row) this.chooseMachine(row); }).enabled(!this.management.loading && !this.addComputerOpen).width('100%')
-        }.padding({ left: Tokens.page, right: Tokens.page })
+      List({ space: Tokens.inset }) {
+        if (!this.initialMachine?.id) {
+          if ((this.machineOwner || this.model).features.includes('machines_add')) ListItem() {
+            Button(tr('add_computer')).attributeModifier(ButtonStyles.secondary).width('100%')
+              .enabled(this.canPairComputer()).onClick(() => this.addComputerOpen = true).id('machines.add')
+          }
+          if (this.machineOptions().length > 0) ListItem() {
+            Select(this.selectOptions(this.machineOptions().map((row: ResourceRow) => this.machineLabel(row)))).attributeModifier(SelectStyles.inline)
+              .selected(Math.max(0, this.machineOptions().findIndex((row: ResourceRow) => row.key() === this.machineDirectoryKey)))
+              .value(this.machineChoice ? this.machineLabel(this.machineChoice) : tr('machine'))
+              .onSelect((index: number) => { const row = this.machineOptions()[index]; if (row) this.chooseMachine(row); })
+              .enabled(!this.management.loading && !this.addComputerOpen).width('100%').id('machines.picker')
+          }
+        }
+        if (this.machineRow() || this.initialMachine?.id && !this.management.error) ListItem() { this.machineIdentityCard() }
         if (this.machineRow()) {
-          ListItem() { ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('platform'),
-            secondaryText: [Wire.text(this.machineRow()?.raw || {}, 'platform'), Wire.text(this.machineRow()?.raw || {}, 'engine'), Wire.text(this.machineRow()?.raw || {}, 'version')].filter((v: string) => !!v).join(' · ') }) }) }
-          ListItem() { ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('status'),
-            secondaryText: Wire.text(this.machineRow()?.raw || {}, 'error', Wire.text(this.machineRow()?.raw || {}, 'state', tr(Wire.bool(this.machineRow()?.raw || {}, 'online') ? 'online' : 'offline'))) }) }) }
-          ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('computer_screen_open')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('computer_screen_open', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('computer_screen_open')).bindTips(tr('computer_screen_open')).enabled(this.canOpenScreen()).onClick(() => { const row = this.screenMachine(); if (row && this.canOpenScreen()) this.onComputer(row); }).id('machines.screen') }.padding({ left: Tokens.page, right: Tokens.page })
-          if (Wire.text(this.machineRow()?.raw || {}, 'trust') === 'pending') {
-            ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('confirm_computer')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('confirm_computer', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('confirm_computer')).bindTips(tr('confirm_computer')).enabled(!!this.screenMachine() && !this.management.loading).onClick(() => this.confirmMachine(this.machineRow() as ManagementRow, true)) }
-            ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('reject')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('reject', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('reject')).bindTips(tr('reject')).enabled(!!this.screenMachine() && !this.management.loading).onClick(() => this.confirmMachine(this.machineRow() as ManagementRow, false)) }
+          if (this.machinePending) {
+            ListItem() {
+              Row({ space: Tokens.gap }) {
+                Button(tr('reject')).attributeModifier(ButtonStyles.secondary).fontColor(Colors.danger).layoutWeight(1)
+                  .enabled(Wire.text(this.machineIdentity, 'trust') === 'pending' && !!this.screenMachine() && !this.management.loading && !this.management.saving)
+                  .onClick(() => { const row = this.machineRow(); if (row) this.confirmMachine(row, false); })
+                Button(tr('confirm_computer')).attributeModifier(ButtonStyles.primary).layoutWeight(1)
+                  .enabled(Wire.text(this.machineIdentity, 'trust') === 'pending' && !!this.screenMachine() && !this.management.loading && !this.management.saving)
+                  .onClick(() => { const row = this.machineRow(); if (row) this.confirmMachine(row, true); }).id('machines.confirm')
+              }.width('100%')
+            }
+          } else {
+            if (this.screenMachine() && Wire.bool(this.screenMachine()!.data(), 'online')) ListItem() {
+              Button(tr('agent_new_session')).attributeModifier(ButtonStyles.secondary).width('100%')
+                .enabled(!!this.machineOwner?.connected && !this.management.loading).id('machines.new.session')
+                .onClick(() => { const row = this.screenMachine(); if (this.active && row) this.onNewSession(row); })
+            }
+            if (this.canOpenScreen()) ListItem() {
+              Button(tr('computer_screen_open')).attributeModifier(ButtonStyles.secondary).width('100%')
+                .onClick(() => {
+                  const row = this.screenMachine();
+                  if (row && this.canOpenScreen()) this.onComputer(row);
+                }).id('machines.screen')
+            }
+          }
+          if (this.machineOwner && this.management.canRenameMachine(this.machineOwner, this.machineRow()!)) {
+            if (this.namingCurrent()) {
+              ListItem() {
+                Column({ space: Tokens.gap }) {
+                  TextInput({ text: this.nameDraft, placeholder: this.machineRow()?.id || '' }).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).accessibilityText(tr('machine_rename'))
+                    .onChange((value: string) => this.nameDraft = value).onSubmit(() => this.saveMachineName()).enabled(!this.management.saving).id('machines.rename.input')
+                  Text(tr('machine_rename_hint')).fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
+                  Row({ space: Tokens.gap }) {
+                    Button(tr('cancel')).attributeModifier(ButtonStyles.secondary).enabled(!this.management.saving).onClick(() => this.namingMachine = '')
+                    Button(tr('save')).attributeModifier(ButtonStyles.primary).enabled(!this.management.saving).onClick(() => this.saveMachineName()).id('machines.rename.save')
+                  }
+                }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page).backgroundColor(Colors.card(true)).borderRadius(PhoneStyle.cardRadius)
+              }
+            } else {
+              ListItem() {
+                Button(tr('machine_rename')).attributeModifier(ButtonStyles.secondary)
+                  .width('100%').id('machines.rename').onClick(() => {
+                    this.nameDraft = this.machineRow()?.title || this.machineRow()?.id || '';
+                    this.namingOwner = this.machineOwner; this.namingGeneration = this.machineOwner?.connectionGeneration() ?? -1;
+                    this.namingMachine = this.machineDirectoryKey; this.management.error = '';
+                  })
+              }
+            }
+          }
+          if (this.machineOwner && !this.machineOwner.demo && !this.machinePending && Wire.text(this.machineIdentity, 'kind') !== 'hub') ListItem() {
+            Button(tr('machine_admin_remove')).attributeModifier(ButtonStyles.quiet).fontColor(Colors.danger)
+              .width('100%').onClick(() => this.openMachineAdmin()).id('machines.remove.admin')
           }
         }
         if (this.machineOwner && this.pairingOwnerScope === this.machineOwner.scope() && this.management.pairing['pair_url']) {
@@ -987,91 +1252,123 @@ export struct SettingsPage {
               .copyOption(CopyOptions.LocalDevice).padding(Tokens.page)
           }
         }
-        if (!this.management.rows.length && !this.management.loading) ListItem() {
-          Text(tr('no_computer'))
-            .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('bodyUi'))
-            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-            .padding(Tokens.page)
+        if (!this.machineRow() && !this.management.error) {
+          if (this.management.loading) {
+            ListItem() {
+              Row({ space: Tokens.gap }) {
+                LoadingProgress().width(20).height(20)
+                Text(tr('loading')).fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary)
+              }.width('100%').justifyContent(FlexAlign.Center).padding(Tokens.page).id('machines.detail.loading')
+            }
+          } else if (!this.management.rows.length || this.initialMachine?.id) {
+            ListItem() { Text(tr(this.initialMachine?.id ? 'admin_machine_unavailable' : 'no_computer')).fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).padding(Tokens.page) }
+          }
         }
-        if (this.management.error) ListItem() {
-          Text(trError(this.management.error))
-            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('secondary'))
-            .maxFontScale(Tokens.typeMaxScale('secondary'))
-            .fontColor($r('app.color.persona_danger')).padding(Tokens.inset)
-        }
-      }.width('100%').layoutWeight(1)
-    }.width('100%').height('100%')
+        if (this.management.error) ListItem() { Text(trError(this.management.error)).fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.danger).padding(Tokens.inset) }
+      }.width('100%').layoutWeight(1).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.inset, bottom: Tokens.section })
+    }.width('100%').height('100%').backgroundColor(Colors.listGroup(true))
       .bindSheet($$this.addComputerOpen, this.computerForm(), { title: { title: tr('add_computer') }, height: SheetSize.MEDIUM, showClose: true })
   }
 
   @Builder scheduleForm() {
-    Column({ space: Tokens.page }) {
-      TextInput({ text: this.management.scheduleDraft.title, placeholder: tr('title') })
-        .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('bodyUi'))
-        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-        .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
-        .constraintSize({ minHeight: Tokens.controlTouch })
-        .onChange((value: string) => this.management.changeSchedule('title', value))
-      TextArea({ text: this.management.scheduleDraft.prompt, placeholder: tr('task') })
-        .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('bodyUi'))
-        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-        .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
-        .onChange((value: string) => this.management.changeSchedule('prompt', value)).height(Tokens.inputExpanded)
-      Select(this.selectOptions(['once', 'daily', 'interval'].map((value: string) => tr(value)))).attributeModifier(SelectStyles.inline)
-        .selected(Math.max(0, ['once', 'daily', 'interval'].indexOf(this.management.scheduleDraft.repeat)))
-        .value(tr(this.management.scheduleDraft.repeat))
-        .onSelect((index: number) => this.management.changeSchedule('repeat', ['once', 'daily', 'interval'][index]))
-      if (this.management.scheduleDraft.repeat === 'once') TextInput({ text: this.management.scheduleDraft.at, placeholder: tr('run_at') })
-        .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('bodyUi'))
-        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-        .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
-        .fontFeature(Tokens.tabularNumerals)
-        .constraintSize({ minHeight: Tokens.controlTouch })
-        .onChange((value: string) => this.management.changeSchedule('at', value))
-      if (this.management.scheduleDraft.repeat === 'daily') {
-        TextInput({ text: this.management.scheduleDraft.time, placeholder: tr('time') })
+    Scroll() {
+      Column({ space: Tokens.page }) {
+        TextInput({ text: this.management.scheduleDraft.title, placeholder: tr('title') })
+          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
+          .constraintSize({ minHeight: Tokens.controlTouch })
+          .onChange((value: string) => this.management.changeSchedule('title', value))
+        TextArea({ text: this.management.scheduleDraft.prompt, placeholder: tr('task') })
+          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
+          .onChange((value: string) => this.management.changeSchedule('prompt', value)).height(Tokens.inputExpanded)
+        Select(this.selectOptions(['once', 'daily', 'interval', 'cron'].map((value: string) => tr(value === 'cron' ? 'cron_repeat_label' : value)))).attributeModifier(SelectStyles.inline)
+          .selected(Math.max(0, ['once', 'daily', 'interval', 'cron'].indexOf(this.management.scheduleDraft.repeat)))
+          .value(tr(this.management.scheduleDraft.repeat === 'cron' ? 'cron_repeat_label' : this.management.scheduleDraft.repeat))
+          .onSelect((index: number) => this.management.changeSchedule('repeat', ['once', 'daily', 'interval', 'cron'][index]))
+          .id('schedule.form.repeat')
+        if (this.management.scheduleDraft.repeat === 'once') TextInput({ text: this.management.scheduleDraft.at, placeholder: tr('run_at') })
           .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('bodyUi'))
           .maxFontScale(Tokens.typeMaxScale('bodyUi'))
           .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
           .fontFeature(Tokens.tabularNumerals)
           .constraintSize({ minHeight: Tokens.controlTouch })
-          .onChange((value: string) => this.management.changeSchedule('time', value))
-        TextInput({ text: this.management.scheduleDraft.weekdays, placeholder: tr('weekdays') })
+          .onChange((value: string) => this.management.changeSchedule('at', value))
+        if (this.management.scheduleDraft.repeat === 'daily') {
+          TextInput({ text: this.management.scheduleDraft.time, placeholder: tr('time') })
+            .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyUi'))
+            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
+            .fontFeature(Tokens.tabularNumerals)
+            .constraintSize({ minHeight: Tokens.controlTouch })
+            .onChange((value: string) => this.management.changeSchedule('time', value))
+          TextInput({ text: this.management.scheduleDraft.weekdays, placeholder: tr('weekdays') })
+            .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyUi'))
+            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
+            .fontFeature(Tokens.tabularNumerals)
+            .constraintSize({ minHeight: Tokens.controlTouch })
+            .onChange((value: string) => this.management.changeSchedule('weekdays', value))
+        }
+        if (this.management.scheduleDraft.repeat === 'interval') TextInput({ text: this.management.scheduleDraft.everyMinutes, placeholder: tr('every_minutes') })
           .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('bodyUi'))
           .maxFontScale(Tokens.typeMaxScale('bodyUi'))
           .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
           .fontFeature(Tokens.tabularNumerals)
           .constraintSize({ minHeight: Tokens.controlTouch })
-          .onChange((value: string) => this.management.changeSchedule('weekdays', value))
-      }
-      if (this.management.scheduleDraft.repeat === 'interval') TextInput({ text: this.management.scheduleDraft.everyMinutes, placeholder: tr('every_minutes') })
-        .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('bodyUi'))
-        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-        .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
-        .fontFeature(Tokens.tabularNumerals)
-        .constraintSize({ minHeight: Tokens.controlTouch })
-        .type(InputType.Number).onChange((value: string) => this.management.changeSchedule('every_minutes', value))
-      Row() {
-        ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('enabled') }) }).layoutWeight(1)
-        Toggle({ type: ToggleType.Switch, isOn: this.management.scheduleDraft.enabled })
-          .onChange((value: boolean) => this.management.changeSchedule('enabled', value)).accessibilityText(tr('enabled'))
-      }
-      Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('save')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('save', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('save')).bindTips(tr('save')).enabled(this.management.scheduleValid() && !this.management.saving).onClick(() => this.confirmScheduleSave())
-      Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('cancel')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('cancel', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('cancel')).bindTips(tr('cancel')).onClick(() => { if (this.management.cancelSchedule()) this.scheduleEditOpen = false; })
-      if (this.management.error) Text(trError(this.management.error))
-        .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('secondary'))
-        .maxFontScale(Tokens.typeMaxScale('secondary'))
-        .fontColor($r('app.color.persona_danger'))
-    }.padding(Tokens.page).width('100%')
+          .type(InputType.Number).onChange((value: string) => this.management.changeSchedule('every_minutes', value))
+        if (this.management.scheduleDraft.repeat === 'cron') {
+          CronScheduleEditor({
+            model: this.model,
+            cron: this.management.scheduleDraft.cron,
+            onCronChange: (nextCron: string): void => this.management.changeSchedule('cron', nextCron)
+          })
+        }
+        if (this.management.schedulePushVisible(this.model)) {
+          Column({ space: Tokens.spaceXs }) {
+            Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
+              Text(tr('schedule_push'))
+                .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyUi'))
+                .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .fontColor(Colors.ink).flexShrink(0).constraintSize({ maxWidth: '100%' })
+              Select(this.selectOptions([tr('schedule_push_every'), tr('schedule_push_asked')])).attributeModifier(SelectStyles.inline)
+                .selected(this.management.scheduleDraft.push === 'asked' ? 1 : 0)
+                .value(tr(this.management.scheduleDraft.push === 'asked' ? 'schedule_push_asked' : 'schedule_push_every'))
+                .flexShrink(0).constraintSize({ maxWidth: '100%' })
+                .onSelect((index: number) => this.management.changeSchedule('push', index === 1 ? 'asked' : ''))
+                .id('schedule.form.push')
+            }.width('100%')
+            Text(tr(this.management.scheduleDraft.push === 'asked' ? 'schedule_push_asked_note' : 'schedule_push_every_note'))
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary).width('100%')
+          }.width('100%').alignItems(HorizontalAlign.Start)
+        }
+        Row() {
+          ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('enabled') }) }).layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.management.scheduleDraft.enabled })
+            .selectedColor(Colors.positive)
+            .onChange((value: boolean) => this.management.changeSchedule('enabled', value)).accessibilityText(tr('enabled'))
+        }
+        Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('save')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('save', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('save')).bindTips(tr('save')).enabled(this.management.scheduleValid() && !this.management.saving).onClick(() => this.confirmScheduleSave())
+        Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('cancel')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('cancel', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('cancel')).bindTips(tr('cancel')).onClick(() => { if (this.management.cancelSchedule()) this.scheduleEditOpen = false; })
+        if (this.management.error) Text(trError(this.management.error))
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor($r('app.color.persona_danger'))
+      }.padding(Tokens.page).width('100%')
+    }.width('100%').height('100%')
   }
 
   @Builder scheduleCreateMenu() {
@@ -1132,8 +1429,13 @@ export struct SettingsPage {
                   .minFontScale(Tokens.typeMinScale('cardTitle'))
                   .maxFontScale(Tokens.typeMaxScale('cardTitle'))
                   .fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(2)
-                if (binding.value.detail || Wire.text(binding.value.raw,'last_status'))
-                  Text(this.scheduleTime(binding.value.detail) || Wire.text(binding.value.raw,'last_status'))
+                if (Wire.text(binding.value.raw, 'cron_text') || Wire.text(binding.value.raw, 'cron') || binding.value.detail || Wire.text(binding.value.raw,'last_status'))
+                  Text(
+                    [
+                      Wire.text(binding.value.raw, 'cron_text') || Wire.text(binding.value.raw, 'cron'),
+                      this.scheduleTime(binding.value.detail) || Wire.text(binding.value.raw,'last_status')
+                    ].filter((v: string) => !!v).join(' · ')
+                  )
                     .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                     .minFontScale(Tokens.typeMinScale('caption'))
                     .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -1198,43 +1500,242 @@ export struct SettingsPage {
         onDisappear: (): void => { this.management.cancelSchedule(); } })
   }
 
-  @Builder triagePage() {
-    List({ space: 12 }) {
-      ListItem() {
-        Column() {
-          ForEach(['enabled', 'auto_continue', 'wake', 'decide', 'reply_reminder'], (key: string, idx: number) => {
-            if (key !== 'reply_reminder' || Object.keys(this.management.data).includes(key)) {
-              Column() {
-                Row({ space: Tokens.inset }) {
-                  Text(tr(key))
-                    .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-                    .minFontScale(Tokens.typeMinScale('bodyUi'))
-                    .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-                    .fontColor(Colors.ink).layoutWeight(1)
-                  Toggle({ type: ToggleType.Switch, isOn: Wire.bool(this.management.data, key, key === 'reply_reminder') })
-                    .selectedColor(Colors.positive)
-                    .enabled(!this.management.saving && (key === 'enabled' || Wire.bool(this.management.data, 'enabled')))
-                    .onChange((value: boolean) => { Haptics.tap(); this.saveTriage(key, value); }).accessibilityText(tr(key))
-                }.width('100%').constraintSize({ minHeight: 54 }).padding({ left: Tokens.page, right: Tokens.page, top: 6, bottom: 6 })
-                if (idx < 4 && (idx < 3 || Object.keys(this.management.data).includes('reply_reminder'))) {
-                  Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
-                }
-              }.id('triage.' + key)
+  @Builder
+  private triageSwitchItem(
+    key: TriageSwitchKey,
+    title: string,
+    hint: string,
+    checked: boolean,
+    enabled: boolean,
+    exampleKind: TriageExampleKind,
+    replyMinutes: number
+  ) {
+    Column({ space: Tokens.spaceS }) {
+      Row({ space: Tokens.inset }) {
+        Column({ space: 2 }) {
+          Text(title)
+            .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('cardTitle'))
+            .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+            .fontColor(Colors.ink)
+            .width('100%')
+          Text(hint)
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+            .fontColor(Colors.secondary)
+            .width('100%')
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+        Toggle({ type: ToggleType.Switch, isOn: checked })
+          .selectedColor(Colors.positive)
+          .enabled(enabled)
+          .accessibilityText(title)
+          .onChange((value: boolean) => {
+            if (value !== checked) {
+              Haptics.tap();
+              this.saveTriage(key, value);
             }
-          }, (key: string) => key)
+          })
+      }.width('100%').constraintSize({ minHeight: 54 })
+
+      TriageExampleCard({ kind: exampleKind, replyMinutes: replyMinutes })
+    }
+    .width('100%')
+    .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceM, bottom: Tokens.spaceM })
+    .id('triage.' + key)
+  }
+
+  @Builder triagePage() {
+    List({ space: Tokens.section }) {
+      if (this.management.triageUnsupported) {
+        ListItem() {
+          Text(tr('triage_unsupported'))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
+            .fontColor(Colors.secondary)
+            .width('100%')
+            .padding(Tokens.spaceL)
+            .backgroundColor(Colors.surface)
+            .borderRadius(PhoneStyle.cardRadius)
+            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+            .shadow(PhoneStyle.cardElevation(this.env.dark))
+            .id('triage.unsupported')
+        }
+      } else if (Object.keys(this.management.data).length > 0) {
+        // Section 1: Session Triage + Triage Model
+        ListItem() {
+          Column({ space: Tokens.gap }) {
+            PhoneSectionTitle({ text: tr('triage_section_triage') })
+            Column() {
+              this.triageSwitchItem(
+                'enabled',
+                tr('triage_enabled_title'),
+                tr('triage_enabled_hint'),
+                parseTriageSwitches(this.management.data).enabled,
+                canToggleTriageSwitch(parseTriageSwitches(this.management.data), 'enabled', this.management.saving),
+                'enabled',
+                replyReminderMinutesOf(parseTriageSwitches(this.management.data))
+              )
+              Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
+              Button({ type: ButtonType.Normal }) {
+                Row({ space: Tokens.inset }) {
+                  Text(tr('triage_model_title'))
+                    .layoutWeight(1)
+                    .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('cardTitle'))
+                    .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                    .fontColor(Colors.ink)
+                  SymbolGlyph($r('sys.symbol.chevron_right')).fontSize('14vp').fontColor([Colors.secondary]).accessibilityLevel('no')
+                }.width('100%').constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page })
+              }
+              .buttonStyle(ButtonStyleMode.TEXTUAL)
+              .backgroundColor(Color.Transparent)
+              .width('100%')
+              .onClick(() => { Haptics.tap(); this.openTriageModel(); })
+              .id('triage.model')
+            }
+            .width('100%')
+            .backgroundColor(Colors.surface)
+            .borderRadius(PhoneStyle.cardRadius)
+            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+            .shadow(PhoneStyle.cardElevation(this.env.dark))
+
+            Text(tr('triage_section_footer'))
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+              .fontColor(Colors.secondary)
+              .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs })
+              .width('100%')
+          }.width('100%').alignItems(HorizontalAlign.Start)
+        }
+
+        // Section 2: After Triage
+        ListItem() {
+          Column({ space: Tokens.gap }) {
+            PhoneSectionTitle({ text: tr('triage_section_after') })
+            Column() {
+              this.triageSwitchItem(
+                'decide',
+                tr('triage_decide_title'),
+                tr('triage_decide_hint'),
+                parseTriageSwitches(this.management.data).decide,
+                canToggleTriageSwitch(parseTriageSwitches(this.management.data), 'decide', this.management.saving),
+                'decide',
+                replyReminderMinutesOf(parseTriageSwitches(this.management.data))
+              )
+              Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
+              this.triageSwitchItem(
+                'auto_continue',
+                tr('triage_auto_continue_title'),
+                tr('triage_auto_continue_hint'),
+                parseTriageSwitches(this.management.data).auto_continue,
+                canToggleTriageSwitch(parseTriageSwitches(this.management.data), 'auto_continue', this.management.saving),
+                'auto_continue',
+                replyReminderMinutesOf(parseTriageSwitches(this.management.data))
+              )
+              Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
+              this.triageSwitchItem(
+                'wake',
+                tr('triage_wake_title'),
+                tr('triage_wake_hint'),
+                parseTriageSwitches(this.management.data).wake,
+                canToggleTriageSwitch(parseTriageSwitches(this.management.data), 'wake', this.management.saving),
+                'wake',
+                replyReminderMinutesOf(parseTriageSwitches(this.management.data))
+              )
+              if (parseTriageSwitches(this.management.data).closeout !== undefined) {
+                Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
+                this.triageSwitchItem(
+                  'closeout',
+                  tr('triage_closeout_title'),
+                  tr('triage_closeout_hint'),
+                  parseTriageSwitches(this.management.data).closeout === true,
+                  canToggleTriageSwitch(parseTriageSwitches(this.management.data), 'closeout', this.management.saving),
+                  'closeout',
+                  replyReminderMinutesOf(parseTriageSwitches(this.management.data))
+                )
+              }
+              if (parseTriageSwitches(this.management.data).closeout_ask !== undefined) {
+                Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
+                this.triageSwitchItem(
+                  'closeout_ask',
+                  tr('triage_closeout_ask_title'),
+                  tr('triage_closeout_ask_hint'),
+                  parseTriageSwitches(this.management.data).closeout_ask === true,
+                  canToggleTriageSwitch(parseTriageSwitches(this.management.data), 'closeout_ask', this.management.saving),
+                  'closeout_ask',
+                  replyReminderMinutesOf(parseTriageSwitches(this.management.data))
+                )
+              }
+            }
+            .width('100%')
+            .backgroundColor(Colors.surface)
+            .borderRadius(PhoneStyle.cardRadius)
+            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+            .shadow(PhoneStyle.cardElevation(this.env.dark))
+
+            Text(tr('triage_after_footer'))
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+              .fontColor(Colors.secondary)
+              .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs })
+              .width('100%')
+          }.width('100%').alignItems(HorizontalAlign.Start)
+        }
+
+        // Section 3: Reply Reminder (always independent of Session Triage)
+        ListItem() {
+          Column({ space: Tokens.gap }) {
+            PhoneSectionTitle({ text: tr('triage_section_reminder') })
+            Column() {
+              this.triageSwitchItem(
+                'reply_reminder',
+                tr('triage_reply_reminder_title'),
+                tr('triage_reply_reminder_hint').replace('{minutes}', String(replyReminderMinutesOf(parseTriageSwitches(this.management.data)))),
+                parseTriageSwitches(this.management.data).reply_reminder,
+                canToggleTriageSwitch(parseTriageSwitches(this.management.data), 'reply_reminder', this.management.saving),
+                'reply_reminder',
+                replyReminderMinutesOf(parseTriageSwitches(this.management.data))
+              )
+            }
+            .width('100%')
+            .backgroundColor(Colors.surface)
+            .borderRadius(PhoneStyle.cardRadius)
+            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+            .shadow(PhoneStyle.cardElevation(this.env.dark))
+          }.width('100%').alignItems(HorizontalAlign.Start)
+        }
+      }
+
+      if (this.management.error) ListItem() {
+        Column({ space: Tokens.gap }) {
+          Text(trError(this.management.error))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor($r('app.color.persona_danger'))
+            .width('100%')
+          if (Object.keys(this.management.data).length === 0) {
+            Button(tr('retry'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+              .constraintSize({ minHeight: Tokens.controlBar })
+              .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+              .onClick(() => { Haptics.tap(); this.loadSettingsPage(); })
+              .id('triage.retry')
+          }
         }
         .width('100%')
-        .backgroundColor(Colors.surface)
-        .borderRadius(PhoneStyle.cardRadius)
-        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
-        .shadow(PhoneStyle.cardElevation(this.env.dark))
-      }
-      if (this.management.error) ListItem() {
-        Text(trError(this.management.error))
-          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('secondary'))
-          .maxFontScale(Tokens.typeMaxScale('secondary'))
-          .fontColor($r('app.color.persona_danger')).padding(Tokens.inset)
+        .alignItems(HorizontalAlign.Start)
+        .padding(Tokens.inset)
       }
     }.width('100%').height('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.inset, bottom: 24 }).backgroundColor(Colors.grouped)
   }
@@ -1386,11 +1887,15 @@ export struct SettingsPage {
         }.id('catalog.' + Wire.text(binding.value.raw, 'market') + '.' + binding.value.id)
       }, (binding: BoundRow<ManagementRow>) => binding.key)
       if (!this.management.catalogRows.length && !this.management.loading) ListItem() {
-        Text(tr('empty'))
-          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('bodyUi'))
-          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-          .padding(Tokens.page)
+        PersonaEmptyState({
+          symbol: Symbols.apps,
+          title: tr('craft_empty_settings_catalog_title'),
+          message: tr('craft_empty_settings_catalog_hint'),
+          actionLabel: tr('refresh'),
+          compact: true,
+          identity: 'settings.catalog.empty',
+          onAction: () => { void this.management.loadExtensionCatalog(this.model); }
+        })
       }
       if (this.management.error) ListItem() {
         Text(trError(this.management.error))
@@ -1402,6 +1907,69 @@ export struct SettingsPage {
     }.width('100%').height('100%')
   }
 
+  @Builder settingsConflictBanner(
+    identityPrefix: string,
+    busy: boolean,
+    onReload: () => void,
+    onOverwrite: () => void
+  ) {
+    Column({ space: Tokens.spaceS }) {
+      Row({ space: Tokens.spaceS }) {
+        SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill'))
+          .fontSize('18vp')
+          .fontColor([Colors.working])
+          .accessibilityLevel('no')
+        Column({ space: 2 }) {
+          Text(tr('settings_conflict_title'))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontWeight(600)
+            .fontColor(Colors.ink)
+          Text(tr('settings_conflict_message'))
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary)
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+
+      Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
+        Button(tr('settings_conflict_reload'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .backgroundColor(Colors.control)
+          .fontColor(Colors.ink)
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .enabled(!busy)
+          .onClick(() => { Haptics.selection(); onReload(); })
+          .id(identityPrefix + '.reload')
+
+        Button(tr('settings_conflict_overwrite'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .backgroundColor(Colors.action)
+          .fontColor(Colors.onAction)
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .enabled(!busy)
+          .onClick(() => { Haptics.tap(); onOverwrite(); })
+          .id(identityPrefix + '.overwrite')
+      }
+    }
+    .width('100%')
+    .padding(Tokens.spaceM)
+    .backgroundColor($r('app.color.todo_review_caution_fill'))
+    .borderRadius(Tokens.radiusControl)
+    .id(identityPrefix)
+  }
+
   @Builder extensionDetailPage() {
     List() {
       if (Wire.text(this.management.extensionDetail, 'version', Wire.text(this.management.extensionDetail, 'source'))) ListItem() {
@@ -1411,6 +1979,36 @@ export struct SettingsPage {
           .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontFeature(Tokens.tabularNumerals)
           .fontColor($r('sys.color.font_secondary')).padding(Tokens.inset)
+      }
+      if (extractCodeIntelContributionsFromExtension(this.management.extensionDetail).length > 0) ListItem() {
+        Row({ space: Tokens.spaceS }) {
+          Text(tr('code_intel_badge'))
+            .fontSize(Tokens.typeSize('badge', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('badge'))
+            .maxFontScale(Tokens.typeMaxScale('badge'))
+            .fontColor(Colors.ai)
+            .padding({ left: Tokens.spaceSm, right: Tokens.spaceSm, top: 3, bottom: 3 })
+            .backgroundColor(Colors.aiWash)
+            .borderRadius(Tokens.radiusCapsule)
+          Text(extractCodeIntelContributionsFromExtension(this.management.extensionDetail).join(', '))
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary)
+        }
+        .padding({ left: Tokens.inset, right: Tokens.inset, bottom: Tokens.spaceXs })
+        .id('extension.code_intelligence.badge')
+      }
+      if (this.management.extensionConfigConflict) ListItem() {
+        Column() {
+          this.settingsConflictBanner(
+            'extension.config.conflict',
+            this.management.saving,
+            () => { void this.management.reloadExtensionAfterConflict(this.model); },
+            () => { void this.management.overwriteExtensionAfterConflict(this.model); }
+          )
+        }
+        .padding(Tokens.inset)
       }
       if (Wire.bool(this.management.extensionDetail, 'read_only')) ListItem() {
         Text(tr('read_only'))
@@ -1429,6 +2027,7 @@ export struct SettingsPage {
                 .minFontScale(Tokens.typeMinScale('bodyUi'))
                 .maxFontScale(Tokens.typeMaxScale('bodyUi'))
               if (binding.value.kind === 'boolean') Toggle({ type: ToggleType.Switch, isOn: binding.value.value === 'true' })
+                .selectedColor(Colors.positive)
                 .onChange((value: boolean) => this.management.changeInput(this.management.extensionConfigFields, binding.value.key, String(value)))
               else if (binding.value.kind === 'enum') Select(this.selectOptions(binding.value.options)).attributeModifier(SelectStyles.inline)
                 .selected(Math.max(0, binding.value.options.indexOf(binding.value.value))).value(binding.value.value)
@@ -1456,21 +2055,110 @@ export struct SettingsPage {
       }
       ForEach(this.extensionSecretFieldsBindings, (binding: BoundRow<ManagementInput>) => {
         ListItem() {
-          Column() {
-            TextInput({ text: binding.value.value, placeholder: binding.value.label }).type(InputType.Password).showPasswordIcon(false)
-              .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('bodyUi'))
-              .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-              .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
-              .constraintSize({ minHeight: Tokens.controlTouch })
-              .onChange((value: string) => this.management.changeInput(this.management.extensionSecretFields, binding.value.key, value))
+          Column({ space: 6 }) {
+            Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
+              Text(binding.value.label)
+                .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyUi'))
+                .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.ink)
+              Text(
+                (binding.value.referenceProviderName || binding.value.referenceProvider)
+                  ? tr('secret_ref_from_provider').replace('{provider}', binding.value.referenceProviderName || binding.value.referenceProvider)
+                  : binding.value.set || this.secretSet(binding.value.key)
+                    ? tr('secret_ref_state_set')
+                    : binding.value.required
+                      ? tr('secret_ref_state_required')
+                      : tr('secret_ref_state_not_set')
+              )
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor((binding.value.referenceProviderName || binding.value.referenceProvider) ? Colors.link : Colors.secondary)
+            }.width('100%')
+            if (binding.value.description) {
+              Text(binding.value.description)
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .width('100%')
+            }
+            if (binding.value.referenceTitle) {
+              Text(binding.value.referenceTitle)
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .width('100%')
+            }
+            if (this.management.supportsExtensionSecretReferences(this.model) && !Wire.bool(this.management.extensionDetail, 'read_only')) {
+              Row() {
+                Text(tr('secret_ref_use_toggle'))
+                  .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
+                  .fontColor(Colors.ink)
+                  .layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: binding.value.useReference })
+                  .selectedColor(Colors.action)
+                  .onChange((checked: boolean) => this.management.setSecretUseReference(binding.value.key, checked))
+                  .id('extension.secret.ref_toggle.' + binding.value.key)
+              }.width('100%').constraintSize({ minHeight: Tokens.touch })
+            }
+            if (binding.value.useReference && this.management.supportsExtensionSecretReferences(this.model)) {
+              TextInput({ text: binding.value.value, placeholder: tr('secret_ref_placeholder') })
+                .type(InputType.Normal)
+                .fontFamily('monospace')
+                .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyUi'))
+                .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
+                .constraintSize({ minHeight: Tokens.controlTouch })
+                .onChange((value: string) => this.management.changeInput(this.management.extensionSecretFields, binding.value.key, value))
+                .id('extension.secret.ref.' + binding.value.key)
+              Text(tr('secret_ref_hint'))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .width('100%')
+            } else {
+              TextInput({ text: binding.value.value, placeholder: binding.value.set || this.secretSet(binding.value.key) ? tr('secret_ref_enter_new') : binding.value.label })
+                .type(InputType.Password).showPasswordIcon(false)
+                .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyUi'))
+                .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
+                .constraintSize({ minHeight: Tokens.controlTouch })
+                .onChange((value: string) => this.management.changeInput(this.management.extensionSecretFields, binding.value.key, value))
+              Text(tr('secret_ref_value_hint'))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .width('100%')
+            }
             Row() {
-              Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('save')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('save', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('save')).bindTips(tr('save')).enabled(!!binding.value.value && !this.management.saving).onClick(() => this.management.saveExtensionSecret(this.model, binding.value))
-              if (this.secretSet(binding.value.key)) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('clear')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('clear', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('clear')).bindTips(tr('clear')).onClick(() => this.management.clearExtensionSecret(this.model, binding.value))
+              Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('save')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('save', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('save')).bindTips(tr('save')).enabled(!!binding.value.value.trim() && !this.management.saving && !Wire.bool(this.management.extensionDetail, 'read_only')).onClick(() => this.management.saveExtensionSecret(this.model, binding.value))
+              if (this.secretSet(binding.value.key) || !!binding.value.referenceUri) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('clear')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('clear', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('clear')).bindTips(tr('clear')).enabled(!this.management.saving && !Wire.bool(this.management.extensionDetail, 'read_only')).onClick(() => this.management.clearExtensionSecret(this.model, binding.value))
             }
           }.padding(Tokens.inset).width('100%').alignItems(HorizontalAlign.Start)
         }.id('extension.secret.' + binding.value.key)
       }, (binding: BoundRow<ManagementInput>) => binding.key)
+      if (this.management.extensionSecretUsers.length > 0 || this.management.extensionHandoffRules.length > 0) {
+        ListItem() {
+          SecretProviderSections({
+            secretUsers: this.management.extensionSecretUsers,
+            handoffRules: this.management.extensionHandoffRules,
+            saving: this.management.saving,
+            readOnly: Wire.bool(this.management.extensionDetail, 'read_only'),
+            resolveMachineName: (id: string): string => this.model.machineName(id),
+            onRemoveRule: (ruleId: string) => { void this.management.removeExtensionHandoffRule(this.model, ruleId); }
+          }).padding(Tokens.inset)
+        }.id('extension.secret_provider')
+      }
       if (this.model.features.includes('extension_auth') && Object.keys(this.management.auth).length > 0) {
         ListItem() { ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('sign_in'),
           secondaryText: Wire.text(this.management.auth, 'account', Wire.text(this.management.auth, 'state')) }) }) }
@@ -1528,6 +2216,7 @@ export struct SettingsPage {
       }, (page: Record<string, Object>) => Wire.text(page, 'id'))
       if (Wire.text(this.management.extensionDetail, 'origin').startsWith('market:') && !Wire.bool(this.management.extensionDetail, 'read_only'))
         ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('remove')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('remove', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('remove')).bindTips(tr('remove')).onClick(() => this.confirmExtensionRemove()) }
+      this.extensionTrustSection()
       if (this.management.error) ListItem() {
         Text(trError(this.management.error))
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
@@ -1536,6 +2225,276 @@ export struct SettingsPage {
           .fontColor($r('app.color.persona_danger')).padding(Tokens.inset)
       }
     }.width('100%').height('100%')
+  }
+
+  private extensionTrustHeaders(owner: ClientModel): Record<string, string> | undefined {
+    const manager = (owner.profile.manager || owner.rosterDefaultId || '').trim();
+    if (!manager) return undefined;
+    const headers: Record<string, string> = {};
+    headers[INTEGRATIONS_MANAGER_HEADER] = manager;
+    return headers;
+  }
+
+  private async loadExtensionTrust(owner: ClientModel, extensionId: string, preserveNotice: boolean = false): Promise<void> {
+    if (!extensionId) return;
+    const seq = ++this.extensionTrustSeq;
+    const gen = owner.connectionGeneration(), scope = owner.scope(), page = this.page;
+    const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner &&
+      owner.owns(gen, scope) && seq === this.extensionTrustSeq && this.management.selectedId === extensionId;
+    if (!preserveNotice) {
+      this.extensionTrustNotice = '';
+      this.extensionTrustConflict = null;
+      this.extensionTrustDraftTrust = '';
+      this.extensionTrustDraftCategories = [];
+    }
+    try {
+      const raw = await owner.repo().call(
+        extensionTrustListPath(),
+        'GET',
+        {},
+        '',
+        undefined,
+        false,
+        undefined,
+        false,
+        undefined,
+        this.extensionTrustHeaders(owner)
+      );
+      if (!fresh()) return;
+      const parsed = parseExtensionTrustList(raw);
+      this.extensionTrustSupportsPatch = parsed.supports_grant_patch;
+      this.extensionTrust = trustForExtension(parsed.items, extensionId, parsed.default_revision);
+      if (!preserveNotice) this.extensionTrustNotice = '';
+    } catch (err) {
+      if (!fresh()) return;
+      this.extensionTrust = null;
+      this.extensionTrustNotice = trError(err instanceof Error ? err.message : 'failed');
+    }
+  }
+
+  private async reloadExtensionTrustAfterConflict(): Promise<void> {
+    const extId = this.management.selectedId;
+    if (!extId) return;
+    this.extensionTrustConflict = null;
+    this.extensionTrustDraftTrust = '';
+    this.extensionTrustDraftCategories = [];
+    await this.loadExtensionTrust(this.model, extId, false);
+  }
+
+  private async overwriteExtensionTrustAfterConflict(): Promise<void> {
+    const conflict = this.extensionTrustConflict;
+    const draftTrust = this.extensionTrustDraftTrust;
+    if (!conflict || !draftTrust) return;
+    await this.saveExtensionTrust(draftTrust, this.extensionTrustDraftCategories, conflict.currentRevision);
+  }
+
+  private async patchExtensionTrustCategory(cat: string, action: ExtensionGrantAction): Promise<void> {
+    const extId = this.management.selectedId;
+    const owner = this.model;
+    if (!extId || this.extensionTrustBusy) return;
+    const readOnly = Wire.bool(this.management.extensionDetail, 'read_only');
+    const source = Wire.text(this.management.extensionDetail, 'source');
+    if (!isExtensionTrustEditable(readOnly, source)) return;
+    const gen = owner.connectionGeneration(), scope = owner.scope(), page = this.page;
+    const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner &&
+      owner.owns(gen, scope) && this.management.selectedId === extId;
+    const prevCats = this.extensionTrust ? this.extensionTrust.categories.slice() : [];
+    const nextCats = action === 'grant'
+      ? (prevCats.includes(cat) ? prevCats : prevCats.concat([cat]))
+      : prevCats.filter((c: string) => c !== cat);
+    this.extensionTrustBusy = true;
+    this.extensionTrustNotice = '';
+    try {
+      const raw = await owner.repo().call(
+        extensionTrustPath(extId),
+        'PATCH',
+        buildExtensionTrustPatchPayload(cat, action),
+        '',
+        undefined,
+        false,
+        undefined,
+        false,
+        undefined,
+        this.extensionTrustHeaders(owner)
+      );
+      if (!fresh()) return;
+      this.extensionTrust = parseExtensionTrust(raw);
+      this.extensionTrustConflict = null;
+      this.extensionTrustDraftTrust = '';
+      this.extensionTrustDraftCategories = [];
+      Haptics.success();
+    } catch (error) {
+      if (!fresh()) return;
+      const failure = error as HttpFailure;
+      const status = failure instanceof HttpFailure ? failure.status : 0;
+      const code = failure instanceof HttpFailure ? failure.code : '';
+      const rawBody = failure instanceof HttpFailure ? failure.rawBody : '';
+      if (isExtensionTrustMovedConflict(status, code)) {
+        const parsedConflict = parseSettingsMovedConflict('extension_trust', extId, status, code, rawBody);
+        this.extensionTrustConflict = parsedConflict;
+        this.extensionTrustDraftTrust = this.extensionTrust?.trust || 'third_party';
+        this.extensionTrustDraftCategories = nextCats;
+        this.extensionTrustNotice = tr('extension_trust_moved');
+      } else {
+        this.extensionTrustNotice = trError(code || (error as Error).message || 'failed');
+      }
+    } finally {
+      this.extensionTrustBusy = false;
+    }
+  }
+
+  private async saveExtensionTrust(
+    trust: ExtensionTrustLevel,
+    categories: string[],
+    expectedRevisionOverride: string = ''
+  ): Promise<void> {
+    const current = this.extensionTrust;
+    const extId = this.management.selectedId;
+    const owner = this.model;
+    if (!current || !extId || this.extensionTrustBusy) return;
+    const readOnly = Wire.bool(this.management.extensionDetail, 'read_only');
+    const source = Wire.text(this.management.extensionDetail, 'source');
+    if (!isExtensionTrustEditable(readOnly, source)) return;
+    const gen = owner.connectionGeneration(), scope = owner.scope(), page = this.page;
+    const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner &&
+      owner.owns(gen, scope) && this.management.selectedId === extId;
+    this.extensionTrustBusy = true;
+    this.extensionTrustNotice = '';
+    try {
+      const raw = await owner.repo().call(
+        extensionTrustPath(extId),
+        'PUT',
+        buildExtensionTrustPutPayload(trust, categories, expectedRevisionOverride || current.revision),
+        '',
+        undefined,
+        false,
+        undefined,
+        false,
+        undefined,
+        this.extensionTrustHeaders(owner)
+      );
+      if (!fresh()) return;
+      this.extensionTrust = parseExtensionTrust(raw);
+      this.extensionTrustConflict = null;
+      this.extensionTrustDraftTrust = '';
+      this.extensionTrustDraftCategories = [];
+      Haptics.success();
+    } catch (error) {
+      if (!fresh()) return;
+      const failure = error as HttpFailure;
+      const status = failure instanceof HttpFailure ? failure.status : 0;
+      const code = failure instanceof HttpFailure ? failure.code : '';
+      const rawBody = failure instanceof HttpFailure ? failure.rawBody : '';
+      if (isExtensionTrustMovedConflict(status, code)) {
+        const parsedConflict = parseSettingsMovedConflict('extension_trust', extId, status, code, rawBody);
+        this.extensionTrustConflict = parsedConflict;
+        this.extensionTrustDraftTrust = trust;
+        this.extensionTrustDraftCategories = categories.slice();
+        this.extensionTrustNotice = tr('extension_trust_moved');
+      } else {
+        this.extensionTrustNotice = trError(code || (error as Error).message || 'failed');
+      }
+    } finally {
+      this.extensionTrustBusy = false;
+    }
+  }
+
+  @Builder extensionTrustSection() {
+    if (this.extensionTrust !== null || !!this.extensionTrustNotice || this.extensionTrustConflict !== null) {
+      ListItem() {
+        Column({ space: Tokens.spaceS }) {
+          PersonaSectionLabel({ text: tr('extension_trust_section') })
+          if (this.extensionTrustConflict !== null) {
+            this.settingsConflictBanner(
+              'extension.trust.conflict',
+              this.extensionTrustBusy,
+              () => { void this.reloadExtensionTrustAfterConflict(); },
+              () => { void this.overwriteExtensionTrustAfterConflict(); }
+            )
+          }
+          if (this.extensionTrust !== null) {
+            Row({ space: Tokens.spaceS }) {
+              Column({ space: Tokens.spaceXxs }) {
+                Text(tr('extension_trust_owner_title'))
+                  .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('bodyUi'))
+                  .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Colors.ink)
+                Text(tr('extension_trust_owner_detail'))
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary)
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              Toggle({ type: ToggleType.Switch, isOn: this.extensionTrust.trust === 'owner' })
+                .selectedColor(Colors.positive)
+                .enabled(!this.extensionTrustBusy && isExtensionTrustEditable(Wire.bool(this.management.extensionDetail, 'read_only'), Wire.text(this.management.extensionDetail, 'source')))
+                .onChange((isOwner: boolean) => {
+                  const currentOwner = this.extensionTrust?.trust === 'owner';
+                  if (isOwner === currentOwner) return;
+                  const cats = this.extensionTrust ? this.extensionTrust.categories : [];
+                  void this.saveExtensionTrust(isOwner ? 'owner' : 'third_party', cats);
+                })
+                .id('extension.trust.owner')
+            }.width('100%')
+
+            if (this.extensionTrust.trust !== 'owner') {
+              Column({ space: Tokens.spaceXs }) {
+                ForEach(INFO_CATEGORIES.slice(), (cat: string) => {
+                  Row({ space: Tokens.spaceS }) {
+                    Text(tr(infoCategoryLabelKey(cat) || cat) || cat)
+                      .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('secondary'))
+                      .maxFontScale(Tokens.typeMaxScale('secondary'))
+                      .fontColor(Colors.ink)
+                      .layoutWeight(1)
+                    Toggle({ type: ToggleType.Switch, isOn: this.extensionTrust?.categories.includes(cat) === true })
+                      .selectedColor(Colors.positive)
+                      .enabled(!this.extensionTrustBusy && isExtensionTrustEditable(Wire.bool(this.management.extensionDetail, 'read_only'), Wire.text(this.management.extensionDetail, 'source')))
+                      .onChange((enabled: boolean) => {
+                        const currentEnabled = this.extensionTrust?.categories.includes(cat) === true;
+                        if (enabled === currentEnabled) return;
+                        if (this.extensionTrustSupportsPatch) {
+                          void this.patchExtensionTrustCategory(cat, enabled ? 'grant' : 'revoke');
+                          return;
+                        }
+                        const prev = this.extensionTrust ? this.extensionTrust.categories : [];
+                        const next = enabled ? (prev.includes(cat) ? prev : prev.concat([cat])) : prev.filter((c: string) => c !== cat);
+                        void this.saveExtensionTrust('third_party', next);
+                      })
+                      .id('extension.trust.cat.' + cat)
+                  }.width('100%')
+                }, (cat: string) => cat)
+              }.width('100%').padding({ top: Tokens.spaceXs })
+            }
+
+            Text(tr(this.extensionTrust.trust === 'owner' ? 'extension_trust_owner_footer' : 'extension_trust_third_party_footer'))
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .width('100%')
+          }
+
+          if (this.extensionTrustNotice) {
+            Text(this.extensionTrustNotice)
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.needs)
+              .width('100%')
+              .id('extension.trust.notice')
+          }
+        }
+        .width('100%')
+        .padding(Tokens.spaceM)
+        .backgroundColor(Colors.surface)
+        .borderRadius(PhoneStyle.cardRadius)
+        .alignItems(HorizontalAlign.Start)
+        .id('extension.trust.card')
+      }
+    }
   }
 
   private connectorAllowed(id: string): boolean {
@@ -1623,6 +2582,7 @@ export struct SettingsPage {
         Row() {
           ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('enabled') }) }).layoutWeight(1)
           Toggle({ type: ToggleType.Switch, isOn: Wire.bool(this.selectedConnector()?.raw || {}, 'enabled') })
+            .selectedColor(Colors.positive)
             .onChange((value: boolean) => this.management.setConnectorSetting(this.model, this.selectedConnector() as ManagementRow, 'enabled', value))
         }
       }
@@ -1630,6 +2590,7 @@ export struct SettingsPage {
         Row() {
           ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('inbox') }) }).layoutWeight(1)
           Toggle({ type: ToggleType.Switch, isOn: Wire.bool(this.selectedConnector()?.raw || {}, 'inbox') })
+            .selectedColor(Colors.positive)
             .onChange((value: boolean) => this.management.setConnectorSetting(this.model, this.selectedConnector() as ManagementRow, 'inbox', value))
         }
       }
@@ -1637,6 +2598,7 @@ export struct SettingsPage {
         Row() {
           ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('archive') }) }).layoutWeight(1)
           Toggle({ type: ToggleType.Switch, isOn: Wire.bool(this.selectedConnector()?.raw || {}, 'archive') })
+            .selectedColor(Colors.positive)
             .onChange((value: boolean) => this.management.setConnectorSetting(this.model, this.selectedConnector() as ManagementRow, 'archive', value))
         }
       }
@@ -1701,6 +2663,12 @@ export struct SettingsPage {
         if (Wire.text(this.selectedConnector()?.raw || {}, 'account'))
           ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('sign_out')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('sign_out', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('sign_out')).bindTips(tr('sign_out')).onClick(() => this.confirmConnectorLogout()) }
       }
+      if (this.isMailConnectorId(this.management.selectedId)) {
+        this.mailConnectorSection()
+      }
+      if (this.isFeishuConnectorId(this.management.selectedId)) {
+        this.feishuConnectorSection()
+      }
       if (this.management.error) ListItem() {
         Text(trError(this.management.error))
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
@@ -1710,6 +2678,551 @@ export struct SettingsPage {
       }
       }
     }.width('100%').height('100%')
+  }
+
+  private isMailConnectorId(id: string): boolean {
+    const norm = id.trim().toLowerCase();
+    return norm === 'mail' || norm.startsWith('mail:');
+  }
+
+  private isFeishuConnectorId(id: string): boolean {
+    return ['feishu', 'feishu_bot', 'feishu-bot', 'lark_bot', 'larksync'].includes(id.trim().toLowerCase());
+  }
+
+  private async loadMailSettings(owner: ClientModel, preserveError: boolean = false): Promise<void> {
+    if (!owner.mailModuleAllowed()) return;
+    const seq = ++this.mailSettingsSeq;
+    const gen = owner.connectionGeneration(), scope = owner.scope(), manager = owner.profile.manager;
+    const page = this.page, selectedId = this.management.selectedId;
+    const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner &&
+      owner.owns(gen, scope) && owner.profile.manager === manager && seq === this.mailSettingsSeq &&
+      this.management.selectedId === selectedId;
+    if (!preserveError) this.mailError = '';
+    const errors: string[] = [];
+    try {
+      const accountsRaw = await owner.repo().call(mailAccountsPath(manager));
+      if (!fresh()) return;
+      this.mailAccounts = parseMailAccounts(accountsRaw);
+    } catch (err) {
+      if (!fresh()) return;
+      errors.push(trError(err instanceof Error ? err.message : 'failed'));
+    }
+    try {
+      const gRaw = await owner.repo().call(mailGoogleOAuthConfigPath(manager));
+      if (!fresh()) return;
+      this.googleOAuthConfig = parseMailOAuthConfig(gRaw);
+    } catch (err) {
+      if (!fresh()) return;
+      errors.push(trError(err instanceof Error ? err.message : 'failed'));
+    }
+    try {
+      const mRaw = await owner.repo().call(mailMicrosoftOAuthConfigPath(manager));
+      if (!fresh()) return;
+      this.msOAuthConfig = parseMailOAuthConfig(mRaw);
+      if (this.msOAuthConfig.client_id) this.mailMsClientIdDraft = this.msOAuthConfig.client_id;
+    } catch (err) {
+      if (!fresh()) return;
+      errors.push(trError(err instanceof Error ? err.message : 'failed'));
+    }
+    if (fresh() && errors.length > 0 && !preserveError) {
+      this.mailError = errors[0];
+    }
+  }
+
+  private async removeMailAccount(accountId: string): Promise<void> {
+    if (!accountId || this.mailBusy) return;
+    this.mailBusy = true; this.mailError = '';
+    try {
+      await this.model.repo().call(mailAccountPath(accountId, this.model.profile.manager), 'DELETE');
+      Haptics.success();
+      await this.loadMailSettings(this.model);
+    } catch (err) {
+      this.mailError = trError(err instanceof Error ? err.message : 'failed');
+    } finally {
+      this.mailBusy = false;
+    }
+  }
+
+  private async submitMailPasswordAccount(): Promise<void> {
+    if (!this.mailEmailDraft.trim() || !this.mailPasswordDraft || this.mailBusy) return;
+    const provider: 'gmail' | 'feishu' | 'imap' =
+      this.mailAddProvider === 'gmail' || this.mailAddProvider === 'feishu' ? this.mailAddProvider : 'imap';
+    this.mailBusy = true; this.mailError = '';
+    try {
+      const body = buildAddPasswordMailAccountBody(provider, this.mailEmailDraft, this.mailPasswordDraft, this.mailImapDraft, 993, this.mailSmtpDraft, 465);
+      await this.model.repo().call(mailAccountsPath(this.model.profile.manager), 'POST', body);
+      this.mailAddOpen = false;
+      this.mailEmailDraft = ''; this.mailPasswordDraft = '';
+      Haptics.success();
+      await this.loadMailSettings(this.model);
+    } catch (err) {
+      this.mailError = trError(err instanceof Error ? err.message : 'failed');
+    } finally {
+      this.mailBusy = false;
+    }
+  }
+
+  private async saveMicrosoftOAuthClient(): Promise<void> {
+    const cid = this.mailMsClientIdDraft.trim();
+    if (!cid || this.mailBusy) return;
+    this.mailBusy = true; this.mailError = '';
+    try {
+      await this.model.repo().call(mailMicrosoftOAuthConfigPath(this.model.profile.manager), 'PUT', Wire.payload(['client_id'], [cid]));
+      Haptics.success();
+      await this.loadMailSettings(this.model);
+    } catch (err) {
+      this.mailError = trError(err instanceof Error ? err.message : 'failed');
+    } finally {
+      this.mailBusy = false;
+    }
+  }
+
+  private async startMailOAuth(kind: 'google' | 'microsoft'): Promise<void> {
+    if (this.mailBusy) return;
+    this.mailBusy = true; this.mailError = '';
+    try {
+      const path = kind === 'google'
+        ? mailGoogleOAuthStartPath(this.model.profile.manager)
+        : mailMicrosoftOAuthStartPath(this.model.profile.manager);
+      const raw = await this.model.repo().call(path, 'POST', {});
+      const started = parseMailOAuthStart(raw);
+      this.mailOAuthAuthUrl = started.auth_url;
+      this.mailOAuthState = started.state;
+      Haptics.tap();
+    } catch (err) {
+      this.mailError = trError(err instanceof Error ? err.message : 'failed');
+    } finally {
+      this.mailBusy = false;
+    }
+  }
+
+  private async finishMailOAuth(kind: 'google' | 'microsoft'): Promise<void> {
+    if (this.mailBusy || !this.mailOAuthCallback.trim()) return;
+    this.mailBusy = true; this.mailError = '';
+    try {
+      const cbParams = parseOAuthCallbackUrl(this.mailOAuthCallback.trim());
+      const code = cbParams['code'] || this.mailOAuthCallback.trim();
+      const state = cbParams['state'] || this.mailOAuthState;
+      const path = kind === 'google'
+        ? mailGoogleOAuthFinishPath(this.model.profile.manager)
+        : mailMicrosoftOAuthFinishPath(this.model.profile.manager);
+      await this.model.repo().call(path, 'POST', Wire.payload(['code', 'state'], [code, state]));
+      this.mailAddOpen = false;
+      this.mailOAuthAuthUrl = ''; this.mailOAuthCallback = ''; this.mailOAuthState = '';
+      Haptics.success();
+      await this.loadMailSettings(this.model);
+    } catch (err) {
+      this.mailError = trError(err instanceof Error ? err.message : 'failed');
+    } finally {
+      this.mailBusy = false;
+    }
+  }
+
+  @Builder mailConnectorSection() {
+    ListItem() {
+      Column({ space: Tokens.spaceS }) {
+        PersonaSectionLabel({ text: tr('mail_accounts_section'), trailing: String(this.mailAccounts.length) })
+        ForEach(this.mailAccounts, (acc: MailAccountSummary) => {
+          Row({ space: Tokens.spaceS }) {
+            Column({ space: Tokens.spaceXxs }) {
+              Text(acc.email || acc.name || acc.id)
+                .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyUi'))
+                .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.ink)
+              Text([acc.provider, acc.auth, acc.error].filter((v: string) => !!v).join(' · '))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(acc.error ? Colors.danger : Colors.secondary)
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            Button(tr('mail_remove_account')).attributeModifier(ButtonStyles.quiet)
+              .fontColor(Colors.danger)
+              .enabled(!this.mailBusy)
+              .onClick(() => { void this.removeMailAccount(acc.id); })
+              .id('mail.account.remove.' + acc.id)
+          }.width('100%').padding(Tokens.spaceM).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusCard)
+            .id('mail.account.' + acc.id)
+        }, (acc: MailAccountSummary) => acc.id)
+
+        Button(tr('mail_add_account')).attributeModifier(ButtonStyles.secondary).width('100%')
+          .onClick(() => {
+            Haptics.tap();
+            this.mailError = '';
+            this.mailAddProvider = 'imap';
+            this.mailAddOpen = true;
+          })
+          .id('mail.add_account')
+        if (this.mailError) {
+          Text(this.mailError)
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.danger).width('100%')
+            .id('mail.accounts.error')
+        }
+      }
+      .width('100%')
+      .padding(Tokens.spaceM)
+      .backgroundColor(Colors.surface)
+      .borderRadius(PhoneStyle.cardRadius)
+      .alignItems(HorizontalAlign.Start)
+      .id('mail.accounts.section')
+    }
+  }
+
+  @Builder mailAddSheetBuilder() {
+    Column({ space: 0 }) {
+      PersonaSheetHeader({
+        title: tr('mail_add_account'),
+        closeIdentity: 'mail.add.close',
+        showDivider: true,
+        onClose: () => { if (!this.mailBusy) this.mailAddOpen = false; }
+      })
+      Scroll() {
+        Column({ space: Tokens.spaceM }) {
+          Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
+            Button('IMAP').attributeModifier(this.mailAddProvider === 'imap' ? ButtonStyles.primary : ButtonStyles.secondary)
+              .onClick(() => { this.mailAddProvider = 'imap'; })
+              .id('mail.add.provider.imap')
+            Button(tr('mail_sign_in_google')).attributeModifier(this.mailAddProvider === 'google_oauth' ? ButtonStyles.primary : ButtonStyles.secondary)
+              .onClick(() => { this.mailAddProvider = 'google_oauth'; })
+              .id('mail.add.provider.google_oauth')
+            Button(tr('mail_sign_in_microsoft')).attributeModifier(this.mailAddProvider === 'microsoft_oauth' ? ButtonStyles.primary : ButtonStyles.secondary)
+              .onClick(() => { this.mailAddProvider = 'microsoft_oauth'; })
+              .id('mail.add.provider.microsoft_oauth')
+          }.width('100%')
+
+          if (this.mailAddProvider === 'google_oauth' || this.mailAddProvider === 'microsoft_oauth') {
+            if (this.mailAddProvider === 'microsoft_oauth') {
+              TextInput({ text: this.mailMsClientIdDraft, placeholder: tr('mail_microsoft_client_id') })
+                .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .fontColor(Colors.ink).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusControl)
+                .constraintSize({ minHeight: Tokens.controlTouch }).padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+                .onChange((v: string) => { this.mailMsClientIdDraft = v; })
+                .id('mail.ms.client_id')
+              Button(tr('mail_microsoft_save_client')).attributeModifier(ButtonStyles.secondary).width('100%')
+                .enabled(!this.mailBusy && !!this.mailMsClientIdDraft.trim())
+                .onClick(() => { void this.saveMicrosoftOAuthClient(); })
+                .id('mail.ms.save_client')
+            }
+            Button(tr(this.mailAddProvider === 'google_oauth' ? 'mail_sign_in_google' : 'mail_sign_in_microsoft'))
+              .attributeModifier(ButtonStyles.primary).width('100%')
+              .enabled(!this.mailBusy)
+              .onClick(() => { void this.startMailOAuth(this.mailAddProvider === 'google_oauth' ? 'google' : 'microsoft'); })
+              .id('mail.oauth.start')
+            if (this.mailOAuthAuthUrl) {
+              Text(this.mailOAuthAuthUrl)
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.link).copyOption(CopyOptions.LocalDevice).width('100%')
+                .id('mail.oauth.url')
+            }
+            TextInput({ text: this.mailOAuthCallback, placeholder: tr('mail_oauth_callback_hint') })
+              .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .fontColor(Colors.ink).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusControl)
+              .constraintSize({ minHeight: Tokens.controlTouch }).padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .onChange((v: string) => { this.mailOAuthCallback = v; })
+              .id('mail.oauth.callback')
+            Button(tr('mail_oauth_finish')).attributeModifier(ButtonStyles.secondary).width('100%')
+              .enabled(!this.mailBusy && !!this.mailOAuthCallback.trim())
+              .onClick(() => { void this.finishMailOAuth(this.mailAddProvider === 'google_oauth' ? 'google' : 'microsoft'); })
+              .id('mail.oauth.finish')
+          } else {
+            TextInput({ text: this.mailEmailDraft, placeholder: tr('email') })
+              .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .fontColor(Colors.ink).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusControl)
+              .constraintSize({ minHeight: Tokens.controlTouch }).padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .onChange((v: string) => { this.mailEmailDraft = v; })
+              .id('mail.add.email')
+            TextInput({ text: this.mailPasswordDraft, placeholder: tr('password') })
+              .type(InputType.Password)
+              .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .fontColor(Colors.ink).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusControl)
+              .constraintSize({ minHeight: Tokens.controlTouch }).padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .onChange((v: string) => { this.mailPasswordDraft = v; })
+              .id('mail.add.password')
+            TextInput({ text: this.mailImapDraft, placeholder: tr('mail_imap_host') })
+              .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .fontColor(Colors.ink).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusControl)
+              .constraintSize({ minHeight: Tokens.controlTouch }).padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .onChange((v: string) => { this.mailImapDraft = v; })
+              .id('mail.add.imap')
+            TextInput({ text: this.mailSmtpDraft, placeholder: tr('mail_smtp_host') })
+              .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .fontColor(Colors.ink).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusControl)
+              .constraintSize({ minHeight: Tokens.controlTouch }).padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .onChange((v: string) => { this.mailSmtpDraft = v; })
+              .id('mail.add.smtp')
+            Button(tr('save')).attributeModifier(ButtonStyles.primary).width('100%')
+              .enabled(!this.mailBusy && !!this.mailEmailDraft.trim() && !!this.mailPasswordDraft)
+              .onClick(() => { void this.submitMailPasswordAccount(); })
+              .id('mail.add.submit')
+          }
+
+          if (this.mailError) {
+            Text(this.mailError)
+              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontColor(Colors.danger).width('100%')
+              .id('mail.add.error')
+          }
+        }.width('100%').padding(Tokens.spaceL).alignItems(HorizontalAlign.Start)
+      }.layoutWeight(1).width('100%')
+    }.width('100%').height('100%').backgroundColor(Colors.sheetBackground)
+  }
+
+  private async loadFeishuConnectorSettings(owner: ClientModel, preserveError: boolean = false): Promise<void> {
+    if (!owner.larkModuleAllowed()) return;
+    const seq = ++this.feishuSettingsSeq;
+    const gen = owner.connectionGeneration(), scope = owner.scope(), manager = owner.profile.manager;
+    const page = this.page, selectedId = this.management.selectedId;
+    const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner &&
+      owner.owns(gen, scope) && owner.profile.manager === manager && seq === this.feishuSettingsSeq &&
+      this.management.selectedId === selectedId;
+    if (!preserveError) this.feishuError = '';
+    const errors: string[] = [];
+    try {
+      const accessRaw = await owner.repo().call(feishuGroupAccessPath(manager));
+      if (!fresh()) return;
+      this.feishuAccess = parseFeishuGroupAccess(accessRaw);
+    } catch (err) {
+      if (!fresh()) return;
+      errors.push(trError(err instanceof Error ? err.message : 'failed'));
+    }
+    try {
+      const syncRaw = await owner.repo().call(feishuSyncPath(manager));
+      if (!fresh()) return;
+      this.feishuSync = parseFeishuSyncView(syncRaw);
+    } catch (err) {
+      if (!fresh()) return;
+      errors.push(trError(err instanceof Error ? err.message : 'failed'));
+    }
+    if (fresh() && errors.length > 0 && !preserveError) {
+      this.feishuError = errors[0];
+    }
+  }
+
+  private async setFeishuAccessMode(mode: FeishuGroupAccessMode): Promise<void> {
+    const current = this.feishuAccess;
+    const owner = this.model;
+    if (!current || this.feishuBusy) return;
+    const gen = owner.connectionGeneration(), scope = owner.scope(), page = this.page;
+    const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner && owner.owns(gen, scope);
+    this.feishuBusy = true; this.feishuError = '';
+    try {
+      const nextPolicy: FeishuGroupAccessPolicy = {
+        mode,
+        allowed_users: current.policy.allowed_users,
+        allowed_chats: current.policy.allowed_chats,
+        blocked_users: current.policy.blocked_users,
+        blocked_chats: current.policy.blocked_chats,
+        guest_tools: current.policy.guest_tools,
+        per_chat_hourly: current.policy.per_chat_hourly
+      };
+      const raw = await owner.repo().call(
+        feishuGroupAccessPath(owner.profile.manager),
+        'PUT',
+        buildFeishuGroupAccessPutBody(current.revision, nextPolicy)
+      );
+      if (!fresh()) return;
+      this.feishuAccess = parseFeishuGroupAccess(raw);
+      Haptics.success();
+    } catch (err) {
+      if (!fresh()) return;
+      const failure = err as HttpFailure;
+      this.feishuError = trError(err instanceof Error ? err.message : 'failed');
+      if (failure instanceof HttpFailure && failure.status === 409) {
+        await this.loadFeishuConnectorSettings(owner, true);
+      }
+    } finally {
+      this.feishuBusy = false;
+    }
+  }
+
+  private async runFeishuSyncBinding(bindingKey: string): Promise<void> {
+    const key = bindingKey.trim();
+    const owner = this.model;
+    if (!key || this.feishuSyncRunningKey) return;
+    const gen = owner.connectionGeneration(), scope = owner.scope(), page = this.page;
+    const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner && owner.owns(gen, scope);
+    this.feishuSyncRunningKey = key; this.feishuError = '';
+    try {
+      const raw = await owner.repo().call(feishuSyncBindingRunPath(key, owner.profile.manager), 'POST', {});
+      if (!fresh()) return;
+      this.feishuSync = parseFeishuSyncView(raw);
+      Haptics.success();
+    } catch (err) {
+      if (!fresh()) return;
+      this.feishuError = trError(err instanceof Error ? err.message : 'failed');
+    } finally {
+      this.feishuSyncRunningKey = '';
+    }
+  }
+
+  private async readFeishuDoc(): Promise<void> {
+    const url = this.feishuDocUrlDraft.trim();
+    if (!url || this.feishuBusy) return;
+    this.feishuBusy = true; this.feishuError = ''; this.feishuDocRestricted = false;
+    try {
+      const raw = await this.model.repo().call(feishuDocReadPath(url, 'markdown', this.model.profile.manager));
+      this.feishuDocTitle = Wire.text(raw, 'title', url);
+      this.feishuDocBody = Wire.text(raw, 'markdown') || extractFeishuDocPlainText(raw['blocks']);
+      Haptics.success();
+    } catch (err) {
+      const failure = err as HttpFailure;
+      if (failure instanceof HttpFailure && (failure.status === 422 || failure.code === 'DOCUMENT_EXPORT_FORBIDDEN')) {
+        try {
+          const jsonRaw = await this.model.repo().call(feishuDocReadPath(url, 'json', this.model.profile.manager));
+          this.feishuDocTitle = Wire.text(jsonRaw, 'title', url);
+          this.feishuDocBody = extractFeishuDocPlainText(jsonRaw['blocks'] || jsonRaw);
+          this.feishuDocRestricted = true;
+          Haptics.tap();
+          return;
+        } catch (fallbackErr) {
+          this.feishuError = trError(fallbackErr instanceof Error ? fallbackErr.message : 'failed');
+          return;
+        }
+      }
+      this.feishuError = trError(err instanceof Error ? err.message : 'failed');
+    } finally {
+      this.feishuBusy = false;
+    }
+  }
+
+  @Builder feishuConnectorSection() {
+    ListItem() {
+      Column({ space: Tokens.spaceM }) {
+        if (this.feishuAccess) {
+          Column({ space: Tokens.spaceS }) {
+            PersonaSectionLabel({ text: tr('feishu_group_access_title') })
+            Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
+              Button(tr('feishu_group_mode_owner_only'))
+                .attributeModifier(this.feishuAccess.policy.mode === 'owner_only' ? ButtonStyles.primary : ButtonStyles.secondary)
+                .enabled(!this.feishuBusy)
+                .onClick(() => { void this.setFeishuAccessMode('owner_only'); })
+                .id('feishu.access.owner_only')
+              Button(tr('feishu_group_mode_allowlist'))
+                .attributeModifier(this.feishuAccess.policy.mode === 'allowlist' ? ButtonStyles.primary : ButtonStyles.secondary)
+                .enabled(!this.feishuBusy)
+                .onClick(() => { void this.setFeishuAccessMode('allowlist'); })
+                .id('feishu.access.allowlist')
+              Button(tr('feishu_group_mode_everyone'))
+                .attributeModifier(this.feishuAccess.policy.mode === 'everyone_in_allowed_chats' ? ButtonStyles.primary : ButtonStyles.secondary)
+                .enabled(!this.feishuBusy)
+                .onClick(() => { void this.setFeishuAccessMode('everyone_in_allowed_chats'); })
+                .id('feishu.access.everyone')
+            }.width('100%')
+          }.width('100%').alignItems(HorizontalAlign.Start)
+        }
+
+        Column({ space: Tokens.spaceS }) {
+          PersonaSectionLabel({
+            text: tr('feishu_sync_title'),
+            trailing: this.feishuSync ? formatFeishuSyncScheduleHour(this.feishuSync.schedule_hour) : ''
+          })
+          if (this.feishuSync && this.feishuSync.bindings.length > 0) {
+            ForEach(this.feishuSync.bindings, (binding: FeishuSyncBinding) => {
+              Row({ space: Tokens.spaceS }) {
+                Column({ space: Tokens.spaceXxs }) {
+                  Text(binding.label || binding.key)
+                    .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Colors.ink)
+                  Text([binding.tier, binding.health, binding.error].filter((v: string) => !!v).join(' · '))
+                    .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+                    .fontColor(binding.error ? Colors.danger : Colors.secondary)
+                }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                Button(tr('feishu_sync_now')).attributeModifier(ButtonStyles.secondary)
+                  .enabled(this.feishuSync?.available === true && !binding.running && !this.feishuSyncRunningKey)
+                  .onClick(() => { void this.runFeishuSyncBinding(binding.key); })
+                  .id('feishu.sync.binding.run.' + binding.key)
+              }
+              .width('100%')
+              .padding(Tokens.spaceM)
+              .backgroundColor(Colors.sheetCard)
+              .borderRadius(Tokens.radiusCard)
+              .id('feishu.sync.binding.' + binding.key)
+            }, (binding: FeishuSyncBinding) => binding.key + ':' + binding.label + ':' + binding.health + ':' + (binding.running ? '1' : '0') + ':' + binding.error + ':' + binding.tier)
+          }
+          Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
+            Button(tr('feishu_doc_open')).attributeModifier(ButtonStyles.secondary)
+              .onClick(() => { Haptics.tap(); this.feishuError = ''; this.feishuDocReaderOpen = true; })
+              .id('feishu.doc_reader.open')
+          }.width('100%')
+        }.width('100%').alignItems(HorizontalAlign.Start)
+
+        if (this.feishuError) {
+          Text(this.feishuError)
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.danger).width('100%')
+        }
+      }
+      .width('100%')
+      .padding(Tokens.spaceM)
+      .backgroundColor(Colors.surface)
+      .borderRadius(PhoneStyle.cardRadius)
+      .alignItems(HorizontalAlign.Start)
+      .id('feishu.connector.section')
+    }
+  }
+
+  @Builder feishuDocReaderSheetBuilder() {
+    Column({ space: 0 }) {
+      PersonaSheetHeader({
+        title: this.feishuDocTitle || tr('feishu_doc_reader_title'),
+        closeIdentity: 'feishu.doc_reader.close',
+        showDivider: true,
+        onClose: () => { if (!this.feishuBusy) this.feishuDocReaderOpen = false; }
+      })
+      Column({ space: Tokens.spaceM }) {
+        Row({ space: Tokens.spaceS }) {
+          TextInput({ text: this.feishuDocUrlDraft, placeholder: 'https://feishu.cn/docx/...' })
+            .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .fontColor(Colors.ink).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusControl)
+            .constraintSize({ minHeight: Tokens.controlTouch }).layoutWeight(1)
+            .onChange((v: string) => { this.feishuDocUrlDraft = v; })
+            .id('feishu.doc_reader.url')
+          Button(tr('open')).attributeModifier(ButtonStyles.primary)
+            .enabled(!this.feishuBusy && isFeishuDocUrl(this.feishuDocUrlDraft))
+            .onClick(() => { void this.readFeishuDoc(); })
+            .id('feishu.doc_reader.fetch')
+        }.width('100%')
+
+        if (this.feishuDocRestricted) {
+          Text(tr('feishu_doc_export_restricted'))
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.working).width('100%')
+            .id('feishu.doc_reader.restricted')
+        }
+        if (this.feishuError) {
+          Text(this.feishuError)
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.danger).width('100%')
+        }
+        if (this.feishuDocBody) {
+          Scroll() {
+            Text(this.feishuDocBody)
+              .fontSize(Tokens.typeSize('bodyReading', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyReading')).maxFontScale(Tokens.typeMaxScale('bodyReading'))
+              .fontColor(Colors.ink).copyOption(CopyOptions.LocalDevice).width('100%')
+              .id('feishu.doc_reader.body')
+          }.layoutWeight(1).width('100%')
+        }
+      }.width('100%').layoutWeight(1).padding(Tokens.spaceL).alignItems(HorizontalAlign.Start)
+    }.width('100%').height('100%').backgroundColor(Colors.sheetBackground)
   }
 
   @Builder extensionConnectorPage(page: string) {
@@ -1725,12 +3238,16 @@ export struct SettingsPage {
               Button({ type: ButtonType.Normal }) {
                 Row({ space: Tokens.gap }) {
                   ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: binding.value.title,
-                    secondaryText: Wire.text(binding.value.raw, 'error', binding.value.detail || Wire.text(binding.value.raw, 'via', Wire.text(binding.value.raw, 'status'))) }) }).layoutWeight(1)
+                    secondaryText: [
+                      Wire.text(binding.value.raw, 'error', binding.value.detail || Wire.text(binding.value.raw, 'via', Wire.text(binding.value.raw, 'status'))),
+                      page === 'extensions' && extractCodeIntelContributionsFromExtension(binding.value.raw).length > 0 ? tr('code_intel_badge') : ''
+                    ].filter((v: string) => !!v).join(' · ') }) }).layoutWeight(1)
                   SymbolGlyph(Symbols.expand).fontSize(Tokens.symbolFont).fontColor([Colors.secondary])
                 }.width('100%').constraintSize({ minHeight: Tokens.touch })
               }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).layoutWeight(1)
                 .onClick(() => this.openDetail(page === 'extensions' ? 'extension_detail' : 'connector_detail', binding.value))
               Toggle({ type: ToggleType.Switch, isOn: this.rowEnabled(binding.value) })
+                .selectedColor(Colors.positive)
                 .onChange((value: boolean) => page === 'extensions' ? this.management.setExtensionEnabled(this.model, binding.value, value) : this.management.setConnectorSetting(this.model, binding.value, 'enabled', value))
                 .accessibilityText(binding.value.title)
             }
@@ -1739,11 +3256,15 @@ export struct SettingsPage {
         }.id(page + '.' + binding.value.id)
       }, (binding: BoundRow<ManagementRow>) => binding.key)
       if (!this.management.rows.length && !this.management.loading) ListItem() {
-        Text(tr('empty'))
-          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('bodyUi'))
-          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-          .padding(Tokens.page)
+        PersonaEmptyState({
+          symbol: page === 'extensions' ? Symbols.apps : $r('sys.symbol.link'),
+          title: tr('craft_empty_settings_list_title'),
+          message: tr('craft_empty_settings_list_hint'),
+          actionLabel: tr('refresh'),
+          compact: true,
+          identity: 'settings.' + page + '.empty',
+          onAction: () => { void this.management.load(page, this.model); }
+        })
       }
       if (this.management.error) ListItem() {
         Text(trError(this.management.error))
@@ -1766,6 +3287,17 @@ export struct SettingsPage {
             .fontColor($r('sys.color.font_secondary')).padding(Tokens.inset)
         }
       } else if (Object.keys(this.management.channelDetail).length > 0) {
+        if (this.management.channelConflict) ListItem() {
+          Column() {
+            this.settingsConflictBanner(
+              'channel.config.conflict',
+              this.management.saving,
+              () => { void this.management.reloadChannelAfterConflict(this.model); },
+              () => { void this.management.overwriteChannelAfterConflict(this.model); }
+            )
+          }
+          .padding(Tokens.inset)
+        }
         ListItem() { ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: Wire.text(this.management.channelData(), 'name', this.management.selectedId),
           secondaryText: Wire.text(this.management.channelData(), 'state') }) }) }
         if (Wire.bool(this.management.channelData(), 'read_only')) ListItem() {
@@ -1780,6 +3312,7 @@ export struct SettingsPage {
             Row() {
               ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('enabled') }) }).layoutWeight(1)
               Toggle({ type: ToggleType.Switch, isOn: Wire.bool(this.management.channelData(), 'enabled') })
+                .selectedColor(Colors.positive)
                 .onChange((value: boolean) => this.management.setChannelEnabled(this.model, this.selectedChannel() as ManagementRow, value))
             }
           }
@@ -1800,6 +3333,7 @@ export struct SettingsPage {
               Row() {
                 ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: Wire.text(binding.value, 'title', Wire.text(binding.value, 'id')) }) }).layoutWeight(1)
                 Toggle({ type: ToggleType.Switch, isOn: Wire.bool(binding.value, 'on') })
+                  .selectedColor(Colors.positive)
                   .onChange((value: boolean) => this.management.setChannelFeature(this.model, this.management.selectedId, Wire.text(binding.value, 'id'), value))
                   .accessibilityText(Wire.text(binding.value, 'title', Wire.text(binding.value, 'id')))
               }
@@ -1887,6 +3421,7 @@ export struct SettingsPage {
               }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).layoutWeight(1)
                 .enabled(Wire.bool(binding.value.raw, 'installed', true)).onClick(() => this.openDetail('channel_detail', binding.value))
               Toggle({ type: ToggleType.Switch, isOn: this.rowEnabled(binding.value) })
+                .selectedColor(Colors.positive)
                 .enabled(Wire.bool(binding.value.raw, 'installed', true) && !Wire.bool(binding.value.raw, 'read_only'))
                 .onChange((value: boolean) => this.management.setChannelEnabled(this.model, binding.value, value)).accessibilityText(binding.value.title)
             }
@@ -1895,11 +3430,15 @@ export struct SettingsPage {
         }.id('channel.' + binding.value.id)
       }, (binding: BoundRow<ManagementRow>) => binding.key)
       if (!this.management.rows.length && !this.management.loading) ListItem() {
-        Text(tr('empty'))
-          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('bodyUi'))
-          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-          .padding(Tokens.page)
+        PersonaEmptyState({
+          symbol: $r('sys.symbol.ellipsis_bubble'),
+          title: tr('craft_empty_settings_list_title'),
+          message: tr('craft_empty_settings_list_hint'),
+          actionLabel: tr('refresh'),
+          compact: true,
+          identity: 'settings.channels.empty',
+          onAction: () => { void this.management.load('channels', this.model); }
+        })
       }
       if (this.management.error) ListItem() {
         Text(trError(this.management.error))
@@ -1939,11 +3478,15 @@ export struct SettingsPage {
         }.id('sent.' + binding.value.id)
       }, (binding: BoundRow<ManagementRow>) => binding.key)
       if (!this.management.rows.length && !this.management.loading) ListItem() {
-        Text(tr('empty'))
-          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('bodyUi'))
-          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-          .padding(Tokens.page)
+        PersonaEmptyState({
+          symbol: Symbols.document,
+          title: tr('craft_empty_settings_ledger_title'),
+          message: tr('craft_empty_settings_ledger_hint'),
+          actionLabel: tr('refresh'),
+          compact: true,
+          identity: 'settings.ledger.empty',
+          onAction: () => { void this.management.load('ledger', this.model); }
+        })
       }
       if (Wire.identifier(this.management.data, 'next')) ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('load_more')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('load_more', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('load_more')).bindTips(tr('load_more')).enabled(!this.management.loading).onClick(() => this.management.loadMoreLedger(this.model)) }
       if (this.management.error) ListItem() {
@@ -2008,7 +3551,7 @@ export struct SettingsPage {
           Select([{ value: tr('system') }, { value: 'English' }, { value: '简体中文' }, { value: '日本語' }]).attributeModifier(SelectStyles.inline)
             .selected(['default', 'en-US', 'zh-CN', 'ja-JP'].indexOf(this.model.language))
             .value(this.model.language === 'default' ? tr('system') : this.model.language === 'en-US' ? 'English' : this.model.language === 'zh-CN' ? '简体中文' : '日本語')
-            .flexShrink(0).constraintSize({ minHeight: Tokens.touch, maxWidth: '100%' }).enabled(!this.model.languageChanging && this.appearanceCurrent(this.model, this.appearanceRevision, this.model.scope(), this.model.connectionGeneration()))
+            .flexShrink(0).constraintSize({ maxWidth: '100%' }).enabled(!this.model.languageChanging && this.appearanceCurrent(this.model, this.appearanceRevision, this.model.scope(), this.model.connectionGeneration()))
             .onSelect(this.appearanceSelector('language', this.appearanceRevision)).id('appearance.language')
         }.constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.fine, bottom: Tokens.fine }).width('100%')
         Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
@@ -2020,7 +3563,7 @@ export struct SettingsPage {
             .fontColor(Colors.ink).flexShrink(0).constraintSize({ maxWidth: '100%' })
           Select([{ value: tr('system') }, { value: tr('light') }, { value: tr('dark') }]).attributeModifier(SelectStyles.inline).selected(this.model.appearance)
             .value(tr(['system', 'light', 'dark'][this.model.appearance] || 'system'))
-            .flexShrink(0).constraintSize({ minHeight: Tokens.touch, maxWidth: '100%' }).enabled(this.appearanceCurrent(this.model, this.appearanceRevision, this.model.scope(), this.model.connectionGeneration()))
+            .flexShrink(0).constraintSize({ maxWidth: '100%' }).enabled(this.appearanceCurrent(this.model, this.appearanceRevision, this.model.scope(), this.model.connectionGeneration()))
             .onSelect(this.appearanceSelector('color', this.appearanceRevision)).id('appearance.color-mode')
         }.constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.fine, bottom: Tokens.fine }).width('100%')
         Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
@@ -2033,7 +3576,7 @@ export struct SettingsPage {
           Select([{ value: tr('app_style_system') }, { value: tr('app_style_glass') }, { value: tr('app_style_brief') }, { value: tr('app_style_board') }]).attributeModifier(SelectStyles.inline)
             .selected(['system', 'glass', 'brief', 'board'].indexOf(this.model.style) < 0 ? 0 : ['system', 'glass', 'brief', 'board'].indexOf(this.model.style))
             .value(tr(['system', 'glass', 'brief', 'board'].includes(this.model.style) ? 'app_style_' + this.model.style : 'app_style_system'))
-            .flexShrink(0).constraintSize({ minHeight: Tokens.touch, maxWidth: '100%' }).enabled(this.appearanceCurrent(this.model, this.appearanceRevision, this.model.scope(), this.model.connectionGeneration()))
+            .flexShrink(0).constraintSize({ maxWidth: '100%' }).enabled(this.appearanceCurrent(this.model, this.appearanceRevision, this.model.scope(), this.model.connectionGeneration()))
             .onSelect(this.appearanceSelector('style', this.appearanceRevision)).id('appearance.style')
         }.constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.fine, bottom: Tokens.fine }).width('100%')
         Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
@@ -2048,6 +3591,26 @@ export struct SettingsPage {
             .enabled(this.look.ready && this.appearanceCurrent(this.model,this.appearanceRevision,this.model.scope(),this.model.connectionGeneration()))
             .onSelect(this.appearanceSelector('phoneNavigation',this.appearanceRevision)).id('appearance.phone-navigation')
         }.width('100%').constraintSize({minHeight:Tokens.touch}).padding({left:Tokens.page,right:Tokens.page})
+        Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: Tokens.gap }) {
+            Column({ space: Tokens.fine }) {
+              Text(tr('navigation_order_title'))
+                .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('cardTitle'))
+                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                .fontColor(Colors.ink).width('100%')
+              Text(tr('navigation_order_footer'))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+                .fontColor(Colors.secondary).width('100%')
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
+          }.width('100%').constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.fine, bottom: Tokens.fine })
+        }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent)
+          .onClick(() => { Haptics.selection(); this.onOpen('navigation_order'); }).id('appearance.navigation-order')
       }
       .width('100%')
       .clip(true)
@@ -2070,11 +3633,12 @@ export struct SettingsPage {
           .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('caption'))
           .maxFontScale(Tokens.typeMaxScale('caption'))
+          .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
           .fontColor(Colors.secondary).width('100%')
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-      if (isHerdr) { Toggle({ type: ToggleType.Switch, isOn }).selectedColor(Colors.action).enabled(!saving && this.model.connected && !this.model.demo).onChange((v: boolean) => { if (v !== isOn) { Haptics.selection(); onChange(v); } }).accessibilityText(tr(titleKey)).id('appearance.use-herdr-tab-name') }
-      else { Toggle({ type: ToggleType.Switch, isOn }).selectedColor(Colors.action).enabled(!saving && this.model.connected && !this.model.demo).onChange((v: boolean) => { if (v !== isOn) { Haptics.selection(); onChange(v); } }).accessibilityText(tr(titleKey)).id('appearance.hide-agent-introduced-unread') }
-    }.width('100%').constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.fine, bottom: Tokens.fine })
+      if (isHerdr) { Toggle({ type: ToggleType.Switch, isOn }).selectedColor(Colors.positive).enabled(!saving && this.model.connected && !this.model.demo).onChange((v: boolean) => { if (v !== isOn) { Haptics.selection(); onChange(v); } }).accessibilityText(tr(titleKey)).id('appearance.use-herdr-tab-name') }
+      else { Toggle({ type: ToggleType.Switch, isOn }).selectedColor(Colors.positive).enabled(!saving && this.model.connected && !this.model.demo).onChange((v: boolean) => { if (v !== isOn) { Haptics.selection(); onChange(v); } }).accessibilityText(tr(titleKey)).id('appearance.hide-agent-introduced-unread') }
+    }.width('100%').constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.inset, bottom: Tokens.inset })
   }
 
   @Builder appearancePage() {
@@ -2092,7 +3656,7 @@ export struct SettingsPage {
             Select([{ value: tr('agent_density_standard') }, { value: tr('agent_density_compact') }]).attributeModifier(SelectStyles.inline)
               .selected(this.look.density === 'compact' ? 1 : 0)
               .value(tr(this.look.density === 'compact' ? 'agent_density_compact' : 'agent_density_standard'))
-              .flexShrink(0).constraintSize({ minHeight: Tokens.touch, maxWidth: '100%' }).enabled(this.look.ready && this.appearanceCurrent(this.model, this.appearanceRevision, this.model.scope(), this.model.connectionGeneration()))
+              .flexShrink(0).constraintSize({ maxWidth: '100%' }).enabled(this.look.ready && this.appearanceCurrent(this.model, this.appearanceRevision, this.model.scope(), this.model.connectionGeneration()))
               .onSelect(this.appearanceSelector('density', this.appearanceRevision)).id('appearance.agent-density')
           }.constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.fine, bottom: Tokens.fine }).width('100%')
           Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
@@ -2106,7 +3670,7 @@ export struct SettingsPage {
               Select([{ value: tr('agent_group_state') }, { value: tr('agent_filter_machine') }, { value: tr('agent_group_space') }]).attributeModifier(SelectStyles.inline)
                 .selected(this.agentGroupingIndex(this.agentWorkspace))
                 .value(tr(['agent_group_state', 'agent_filter_machine', 'agent_group_space'][this.agentGroupingIndex(this.agentWorkspace)]))
-                .flexShrink(0).constraintSize({ minHeight: Tokens.touch, maxWidth: '100%' }).enabled(this.appearanceCurrent(this.model, this.appearanceRevision, this.model.scope(), this.model.connectionGeneration()))
+                .flexShrink(0).constraintSize({ maxWidth: '100%' }).enabled(this.appearanceCurrent(this.model, this.appearanceRevision, this.model.scope(), this.model.connectionGeneration()))
                 .onSelect(this.appearanceSelector('group', this.appearanceRevision)).id('appearance.agent-grouping')
             } else LoadingProgress().width(Tokens.touch).height(Tokens.touch).accessibilityText(tr('loading'))
           }.constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.fine, bottom: Tokens.fine }).width('100%')
@@ -2124,11 +3688,12 @@ export struct SettingsPage {
                   .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                   .minFontScale(Tokens.typeMinScale('caption'))
                   .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
                   .fontColor(Colors.secondary)
                   .width('100%')
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
               Toggle({ type: ToggleType.Switch, isOn: this.model.nextSuggestionsValue === true })
-                .selectedColor(Colors.action)
+                .selectedColor(Colors.positive)
                 .enabled(!this.model.nextSuggestionsSaving && (this.model.connected || this.model.demo))
                 .onChange((value: boolean) => {
                   if (this.model.nextSuggestionsValue !== null && value !== this.model.nextSuggestionsValue) {
@@ -2138,7 +3703,7 @@ export struct SettingsPage {
                 })
                 .accessibilityText(tr('next_suggestions_title'))
                 .id('appearance.next-suggestions')
-            }.width('100%').constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.fine, bottom: Tokens.fine })
+            }.width('100%').constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.inset, bottom: Tokens.inset })
           }
           if (this.model.agentsDisplaySupported) {
             this.agentsDisplayToggle('agents_use_herdr_tab_name', 'agents_use_herdr_tab_name_hint', this.model.useHerdrTabName, this.model.agentsDisplaySaving, true, (v: boolean) => { this.model.setUseHerdrTabName(v); })
@@ -2160,11 +3725,12 @@ export struct SettingsPage {
                   .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                   .minFontScale(Tokens.typeMinScale('caption'))
                   .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
                   .fontColor(Colors.secondary)
                   .width('100%')
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
               Toggle({ type: ToggleType.Switch, isOn: this.model.keepSeenUnread })
-                .selectedColor(Colors.action)
+                .selectedColor(Colors.positive)
                 .enabled(!this.model.agentsDisplaySaving && (this.model.connected || this.model.demo))
                 .onChange((value: boolean) => {
                   if (value !== this.model.keepSeenUnread) {
@@ -2174,7 +3740,7 @@ export struct SettingsPage {
                 })
                 .accessibilityText(tr('agents_keep_seen_unread'))
                 .id('appearance.keep-seen-unread')
-            }.width('100%').constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.fine, bottom: Tokens.fine })
+            }.width('100%').constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.inset, bottom: Tokens.inset })
           }
         }
         .width('100%')
@@ -2184,7 +3750,7 @@ export struct SettingsPage {
         .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
       }
-    }.width('100%').height('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: 28 }).backgroundColor(Colors.grouped)
+    }.width('100%').height('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: 40 }).backgroundColor(Colors.grouped)
   }
 
   @Builder notificationsPage() {
@@ -2226,6 +3792,94 @@ export struct SettingsPage {
       ListItem() {
         Button({ type: ButtonType.Normal }) {
           Row({ space: Tokens.inset }) {
+            SymbolGlyph($r('sys.symbol.bell')).fontSize('18vp').fontColor([Colors.link]).accessibilityLevel('no')
+            Column({ space: 2 }) {
+              Text(tr('notif_center_title'))
+                .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('cardTitle'))
+                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                .fontColor(Colors.ink)
+                .width('100%')
+              Text(tr('notif_center_subtitle'))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+                .fontColor(Colors.secondary)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            if (this.notificationsStore.unhandledCount > 0) {
+              Text(this.notificationsStore.unhandledCount > 99 ? '99+' : String(this.notificationsStore.unhandledCount))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.link)
+                .padding({ left: Tokens.spaceSm, right: Tokens.spaceSm, top: 2, bottom: 2 })
+                .backgroundColor(Colors.control)
+                .borderRadius(Tokens.radiusCapsule)
+                .maxLines(1)
+                .id('settings.notifications.center.badge')
+            }
+            SymbolGlyph($r('sys.symbol.chevron_right')).fontSize('14vp').fontColor([Colors.secondary])
+          }
+          .width('100%')
+          .constraintSize({ minHeight: Tokens.touch })
+          .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceS, bottom: Tokens.spaceS })
+        }
+        .buttonStyle(ButtonStyleMode.TEXTUAL)
+        .width('100%')
+        .backgroundColor(Colors.surface)
+        .borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(this.env.dark))
+        .onClick(() => { Haptics.tap(); this.onOpen('assistant_notifications'); })
+        .id('settings.notifications.center')
+      }.padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: 0 })
+      ListItem() {
+        NotificationSettingsPanel({ model: this.model, active: this.active && this.page === 'notifications' })
+      }.padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: 0 })
+      ListItem() {
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: Tokens.inset }) {
+            SymbolGlyph($r('sys.symbol.waveform_circle')).fontSize('18vp').fontColor([Colors.danger]).accessibilityLevel('no')
+            Column({ space: 2 }) {
+              Text(tr('urgent_calls_title'))
+                .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('cardTitle'))
+                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                .fontColor(Colors.ink)
+                .width('100%')
+              Text(tr('urgent_calls_subtitle'))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            SymbolGlyph($r('sys.symbol.chevron_right')).fontSize('14vp').fontColor([Colors.secondary])
+          }
+          .width('100%')
+          .constraintSize({ minHeight: Tokens.touch })
+          .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceS, bottom: Tokens.spaceS })
+        }
+        .buttonStyle(ButtonStyleMode.TEXTUAL)
+        .width('100%')
+        .backgroundColor(Colors.surface)
+        .borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(this.env.dark))
+        .onClick(() => { Haptics.tap(); this.onOpen('urgent_calls'); })
+        .id('settings.notifications.urgent_calls')
+      }.padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: 0 })
+      ListItem() {
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: Tokens.inset }) {
             Text(tr('push_intercepts_title'))
               .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('cardTitle'))
@@ -2246,7 +3900,7 @@ export struct SettingsPage {
         .shadow(PhoneStyle.cardElevation(this.env.dark))
         .onClick(() => { Haptics.tap(); this.onOpen('push_intercepts'); })
         .id('settings.notifications.push_intercepts')
-      }.padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: Tokens.gap })
+      }.padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: Tokens.spaceXl })
     }.width('100%').height('100%').backgroundColor(Colors.grouped)
   }
 
@@ -2397,8 +4051,87 @@ export struct SettingsPage {
           .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor($r('app.color.persona_danger')).padding(Tokens.inset)
       }
+      ListItem() {
+        Column() {
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: Tokens.inset }) {
+              SymbolGlyph($r('sys.symbol.qrcode')).fontSize('18vp').fontColor([Colors.link])
+              Column({ space: 2 }) {
+                Text(tr('net_pair_title'))
+                  .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('cardTitle'))
+                  .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                  .fontColor(Colors.ink)
+                Text(tr('net_pair_entry_subtitle'))
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary)
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              SymbolGlyph(Symbols.expand).fontSize('13vp').fontColor([Colors.tertiary])
+            }
+            .width('100%')
+            .constraintSize({ minHeight: Tokens.controlTouch })
+            .padding({ left: Tokens.page, right: Tokens.page, top: 10, bottom: 10 })
+          }
+          .width('100%')
+          .padding(0)
+          .backgroundColor(Color.Transparent)
+          .onClick(() => { Haptics.selection(); this.postPairingNetworkOpen = true; })
+          .id('settings.diagnostics.post_pairing_network')
+
+          Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
+
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: Tokens.inset }) {
+              SymbolGlyph($r('sys.symbol.waveform_circle')).fontSize('18vp').fontColor([Colors.ai])
+              Column({ space: 2 }) {
+                Text(tr('tapes_roll_title'))
+                  .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('cardTitle'))
+                  .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                  .fontColor(Colors.ink)
+                Text(tr('tapes_roll_dev_subtitle'))
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary)
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              SymbolGlyph(Symbols.expand).fontSize('13vp').fontColor([Colors.tertiary])
+            }
+            .width('100%')
+            .constraintSize({ minHeight: Tokens.controlTouch })
+            .padding({ left: Tokens.page, right: Tokens.page, top: 10, bottom: 10 })
+          }
+          .width('100%')
+          .padding(0)
+          .backgroundColor(Color.Transparent)
+          .onClick(() => { Haptics.selection(); this.meetingTapesOpen = true; })
+          .id('settings.diagnostics.meeting_tapes')
+        }
+        .width('100%')
+        .clip(true)
+        .backgroundColor(Colors.surface)
+        .borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(this.env.dark))
+      }
       ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('refresh')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('refresh', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('refresh')).bindTips(tr('refresh')).onClick(() => { Haptics.tap(); if (this.model.connected) this.model.refresh(); else this.model.foregrounded(); this.management.load(this.page, this.model); }) }
     }.width('100%').height('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.inset, bottom: 24 }).backgroundColor(Colors.grouped)
+  }
+
+  @Builder postPairingNetworkSheetBuilder() {
+    PostPairingNetworkSheet({
+      model: this.model,
+      onClose: () => { this.postPairingNetworkOpen = false; }
+    })
+  }
+
+  @Builder meetingTapesSheetBuilder() {
+    MeetingTapesPage({
+      model: this.model,
+      onClose: () => { this.meetingTapesOpen = false; }
+    })
   }
 
   @Builder delegatedPage() {
@@ -2411,7 +4144,14 @@ export struct SettingsPage {
     Column() {
       if (this.management.loading) LoadingProgress().height(Tokens.touch).width(Tokens.touch)
       if (this.page === 'models') this.modelCatalogPage()
-      else if (this.page === 'model_purpose' || this.page === 'translation') this.modelsPage()
+      else if (this.page === 'model_purpose') this.modelsPage()
+      else if (this.page === 'translation') TranslationSettingsSheet({
+        model: this.model,
+        active: this.active,
+        onOpenModel: (purposeId: string, defaultTitle: string, rowData: Record<string, Object>, managerId: string): void => {
+          this.openTranslationModel(purposeId, defaultTitle, rowData, managerId);
+        }
+      })
       else if (this.page === 'session_permissions') this.sessionModePage('permission_mode')
       else if (this.page === 'session_effort') this.sessionModePage('effort')
       else if (this.page === 'session_model') this.sessionModePage('model')
@@ -2429,17 +4169,38 @@ export struct SettingsPage {
       else if (this.page === 'appearance' && this.phoneAppearanceRoute) this.phoneLookPage()
       else if (this.page === 'appearance') this.appearancePage()
       else if (this.page === 'notifications') this.notificationsPage()
+      else if (this.page === 'labs') LabsSettingsPage({ model: this.model, active: this.active })
+      else if (this.page === 'integrations') IntegrationsV2Page({
+        model: this.model,
+        active: this.active,
+        onOpenLegacyTarget: (targetPage: string, targetId: string, targetTitle: string) => {
+          if (targetPage) {
+            this.openDetail(targetPage, new ManagementRow(targetId, targetTitle));
+          }
+        }
+      })
+      else if (this.page === 'urgent_calls') UrgentCallSettingsPage({ model: this.model, active: this.active })
       else if (this.page === 'privacy') this.privacyPage()
       else if (this.page === 'diagnostics') this.diagnosticsPage()
       else this.delegatedPage()
-      if (this.management.error && !['models', 'session_permissions', 'session_effort', 'session_model', 'session_speed', 'machines', 'schedules', 'triage', 'extensions', 'connectors', 'channels', 'ledger', 'extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog'].includes(this.page))
+      if (this.management.error && !['models', 'translation', 'session_permissions', 'session_effort', 'session_model', 'session_speed', 'machines', 'schedules', 'triage', 'labs', 'integrations', 'urgent_calls', 'extensions', 'connectors', 'channels', 'ledger', 'extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog'].includes(this.page))
         Text(trError(this.management.error))
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary'))
           .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor($r('app.color.persona_danger')).padding(Tokens.inset)
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.extensionPreviewOpen, this.extensionPreviewForm(), { title: { title: tr(Wire.bool(this.management.preview, 'upgrade') ? 'upgrade' : 'install') + ' · ' + tr('permissions') }, height: SheetSize.LARGE, showClose: true })
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.licenseNoticesOpen, this.licenseNoticesForm(), { title: { title: tr('open_source_licenses') }, height: SheetSize.LARGE, showClose: true })
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.mailAddOpen, this.mailAddSheetBuilder(), { height: SheetSize.LARGE, showClose: false, backgroundColor: Colors.sheetBackground })
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.feishuDocReaderOpen, this.feishuDocReaderSheetBuilder(), { height: SheetSize.LARGE, showClose: false, backgroundColor: Colors.sheetBackground })
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.postPairingNetworkOpen, this.postPairingNetworkSheetBuilder(), { height: SheetSize.LARGE, showClose: false, backgroundColor: Colors.sheetBackground })
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.meetingTapesOpen, this.meetingTapesSheetBuilder(), { height: SheetSize.LARGE, showClose: false, backgroundColor: Colors.sheetBackground })
     }.width('100%').height('100%')
-      .bindSheet($$this.extensionPreviewOpen, this.extensionPreviewForm(), { title: { title: tr(Wire.bool(this.management.preview, 'upgrade') ? 'upgrade' : 'install') + ' · ' + tr('permissions') }, height: SheetSize.LARGE, showClose: true })
-      .bindSheet($$this.licenseNoticesOpen, this.licenseNoticesForm(), { title: { title: tr('open_source_licenses') }, height: SheetSize.LARGE, showClose: true })
   }
 }

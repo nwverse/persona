@@ -257,7 +257,7 @@ func (s *Service) splitTodoTopology(ctx context.Context, sourceID string, in tod
 			}
 			rows[i] = db.TodoRow{
 				ID: childIDs[i], Title: c.Title, Notes: c.Notes, Priority: c.Priority, PartOf: source.ID,
-				After: cleanIDs(after), DirectionID: source.DirectionID, DirectionStored: true, Project: source.Project, ItemType: source.ItemType,
+				After: cleanIDs(after), DirectionID: source.DirectionID, DirectionStored: true, ConversationID: source.ConversationID, Project: source.Project, ItemType: source.ItemType,
 				CreatedAt: w.at, UpdatedAt: w.at,
 			}
 		}
@@ -386,6 +386,12 @@ func (s *Service) mergeTodoTopology(ctx context.Context, targetID string, in tod
 
 	s.loadSeen(ctx)
 	_ = s.loadTaskActivity(ctx)
+	var cancelChecked, staleChecked []TodoAgent
+	var cancelGone, staleGone bool
+	if pre, ok := s.todoNow(sourceID); ok && pre.DoneAt == nil {
+		cancelChecked, cancelGone = s.checkStaleInvestigationCancelWorkers(ctx, pre)
+		staleChecked, staleGone = s.probeConfirmedStaleWorkers(ctx, pre)
+	}
 	var source, target Todo
 	var replay bool
 	result := todoMergeResponse{TargetID: targetID, SourceID: sourceID, ReparentedChildren: []string{}}
@@ -418,7 +424,7 @@ func (s *Service) mergeTodoTopology(ctx context.Context, targetID string, in tod
 		if err := s.taskCloseSnapshotError(source, time.Now()); err != nil {
 			return err
 		}
-		return s.reviewInvestigationCloseError(ctx, source, true)
+		return s.reviewInvestigationCloseErrorLocked(ctx, source, true, cancelChecked, cancelGone, staleChecked, staleGone)
 	}
 	_, err := s.writeTodoTopology(ctx, prepare, func(w *todoTopologyWrite) error {
 		if replay {

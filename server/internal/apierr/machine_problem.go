@@ -13,7 +13,7 @@ import (
 
 // MachineProblemData is the data of a machine_unhealthy refusal: the problem's fields, its kind as the reason.
 func MachineProblemData(p proto.MachineProblem) map[string]any {
-	data := map[string]any{"reason": p.Kind, "severity": p.Severity, "used": p.Used, "limit": p.Limit}
+	data := map[string]any{"reason": string(p.Kind), "severity": p.Severity, "used": p.Used, "limit": p.Limit}
 	if p.Mount != "" {
 		data["mount"] = p.Mount
 	}
@@ -29,10 +29,9 @@ func MachineProblemData(p proto.MachineProblem) map[string]any {
 // machineProblemOf reads the problem back from a refusal's flattened body (numbers decode as float64); false when it
 // is not one this hub can word (a kind from a newer node).
 func machineProblemOf(body map[string]any) (proto.MachineProblem, bool) {
-	kind, _ := body["reason"].(string)
-	switch kind {
-	case proto.ProblemDisk, proto.ProblemProcesses, proto.ProblemOpenFiles:
-	default:
+	reason, _ := body["reason"].(string)
+	kind := proto.MachineProblemKind(reason)
+	if !kind.Valid() {
 		return proto.MachineProblem{}, false
 	}
 	num := func(k string) int64 { f, _ := body[k].(float64); return int64(f) }
@@ -64,7 +63,7 @@ func MachineProblemText(l i18n.Lang, p proto.MachineProblem) string {
 
 // machineProblemWords are the key and arguments of MachineProblemText.
 func machineProblemWords(p proto.MachineProblem) (string, i18n.Args) {
-	key := "rpc-errors.machine_unhealthy_" + p.Kind
+	key := "rpc-errors.machine_unhealthy_" + string(p.Kind)
 	if p.Kind == proto.ProblemProcesses && p.Culprit != "" {
 		key += "_culprit"
 	}

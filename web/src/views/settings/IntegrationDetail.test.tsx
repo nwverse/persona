@@ -22,7 +22,8 @@ import { FEATURES } from "./FeishuBot";
 import { Extensions } from "./Extensions";
 import { IntegrationDetail, isIntegrationsV2Active, partitionExtensionFields } from "./IntegrationDetail";
 import { Integrations } from "./Integrations";
-import { decodeIntegrationsRoute, integrationHref, readIntegrationsAddress, type IntegrationsRoute } from "./integrations-route";
+import { integrationHref, integrationManager, type IntegrationsRoute } from "../../lib/settings-href";
+import { decodeIntegrationsRoute, readIntegrationsAddress } from "./integrations/compat/legacy-routes";
 
 const hubEvents = vi.hoisted(() => ({
   listeners: new Map<string, Set<(msg: Record<string, unknown>) => void>>(),
@@ -500,7 +501,7 @@ describe("Integrations server detail", () => {
     };
     const render = (route: IntegrationsRoute) => root.render(
       <Integrations route={route} twoCol onBack={() => {}} onOpen={(next) => {
-        history.replaceState(null, "", integrationHref(next));
+        history.replaceState(null, "", integrationHref(next.view, integrationManager(next.scope), next.filter));
         render(next);
       }} />,
     );
@@ -1484,6 +1485,19 @@ describe("manager-owned integration links", () => {
     act(() => host.querySelector<HTMLButtonElement>(`[data-settings-row="${row}"]`)!.click());
     expect(onSettings).toHaveBeenCalledWith(destination, "work");
     expect(chosenManager()).toBeNull();
+  });
+
+  it("keeps /assistant/repositories count accurate regardless of whether task-workspace is active", async () => {
+    currentRepositories = [
+      { id: "repo_1", provider: "github" },
+      { id: "repo_2", provider: "gitlab" },
+    ];
+    await act(async () => root.render(<IntegrationDetail integrationsV2 target={{ kind: "builtin", id: "github", manager: "assistant" }} />));
+    await flush();
+    const row = host.querySelector<HTMLElement>('[data-settings-row="saved-repositories-shortcut"]')!;
+    expect(row).not.toBeNull();
+    expect(requests).toContainEqual(expect.objectContaining({ url: "/api/v1/assistant/repositories", manager: "assistant" }));
+    expect(row.textContent).toContain(t("settings-integrations.saved_repositories_count", { count: 2 }));
   });
 });
 

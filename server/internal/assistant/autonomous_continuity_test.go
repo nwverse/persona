@@ -701,7 +701,7 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 			t.Fatalf("park failed: %v", err)
 		}
 		for _, want := range []string{
-			"Open unstarted backlog in this direction (2 ready, active agents 0/8):",
+			"Open unstarted backlog in this direction (2 ready, active agents 0 (unlimited)):",
 			"todo_ready_high",
 			"todo_ready_norm",
 			"This task is now waiting (parked)",
@@ -740,7 +740,7 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 					t.Fatalf("needs_user failed: %v", err)
 				}
 				for _, want := range []string{
-					"Open unstarted backlog in this direction (2 ready, active agents 0/8):",
+					"Open unstarted backlog in this direction (2 ready, active agents 0 (unlimited)):",
 					"todo_ready_high",
 					"todo_ready_norm",
 					"This task is now waiting (needs_user)",
@@ -819,6 +819,39 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 		}
 		if !strings.Contains(resOpen, "Open unstarted backlog in this direction (2 ready, active agents 0/1):") {
 			t.Fatalf("expected backlog hint once active < capLimit:\n%s", resOpen)
+		}
+	})
+
+	t.Run("unlimited_cap_emits_wait_hint_with_active_sibling", func(t *testing.T) {
+		s, _, todo := newSupervisedService(t)
+		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
+		seedModelLedBacklog(s, "conv1", todo.ID)
+		now := time.Now().UTC()
+		s.todos.mu.Lock()
+		s.todos.todos["todo_other_active"] = &Todo{
+			ID:        "todo_other_active",
+			Title:     "Active sibling task",
+			Origin:    "conv1",
+			CreatedAt: now.Add(-5 * time.Minute),
+			UpdatedAt: now.Add(-5 * time.Minute),
+			Agents:    []TodoAgent{{MachineID: "box", SessionID: "sess-active-1"}},
+			Supervision: &Supervision{
+				Supervisor: "conv1",
+				DoneWhen:   []string{"Sibling done"},
+			},
+		}
+		s.todos.mu.Unlock()
+		admissionFleet(s, "box", fleetRow{id: "sess-active-1", working: true})
+		if got := s.directionInFlight(ctx, "conv1"); got != 1 {
+			t.Fatalf("expected one active sibling, got %d", got)
+		}
+
+		res, err := reviewErr(s, todo.ID, waitingPark())
+		if err != nil {
+			t.Fatalf("park with unlimited direction cap failed: %v", err)
+		}
+		if !strings.Contains(res, "Open unstarted backlog in this direction (2 ready, active agents 1 (unlimited)):") {
+			t.Fatalf("unlimited direction cap must retain the wait hint with active work:\n%s", res)
 		}
 	})
 
@@ -1026,7 +1059,7 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 		}
 		for _, want := range []string{
 			"confirmed for " + origin.ID,
-			"Open unstarted backlog in this direction (2 ready, active agents 0/8):",
+			"Open unstarted backlog in this direction (2 ready, active agents 0 (unlimited)):",
 			"todo_ready_high",
 			"This task is now waiting (parked)",
 		} {
@@ -1057,7 +1090,7 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 		}
 		for _, want := range []string{
 			"overall rework safety cap 10",
-			"Open unstarted backlog in this direction (2 ready, active agents 0/8):",
+			"Open unstarted backlog in this direction (2 ready, active agents 0 (unlimited)):",
 			"todo_ready_high",
 			"This task is now waiting (needs_user)",
 		} {
@@ -1344,7 +1377,7 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 	})
 
 	t.Run("autoreview_respects_configured_max_rework_rounds", func(t *testing.T) {
-		s, f, todo := newSupervisedService(t)
+		s, f, todo, n := autoReviewTask(t, nil)
 		four := 4
 		setSettings(t, s, func(v *Settings) { v.MaxReworkRounds = &four })
 		if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
@@ -1353,11 +1386,8 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		reviewConfigured(f)
-		n := &reviewNode{change: reviewChangeOf()}
-		withReviewNode(f, n)
-		agentTurn(s, f, proto.StatusWorking, "", 0)
-		agentTurn(s, f, proto.StatusDone, "Updated patch", 0)
+		reviewWorkerTurn(s, f, proto.StatusWorking, "")
+		reviewWorkerTurn(s, f, proto.StatusDone, "Updated patch")
 		waitFor(t, "reviewer started", func() bool { return autoReviewOf(s, todo.ID).SessionID != "" })
 		a := autoReviewOf(s, todo.ID)
 		n.answer(f, a.SessionID, "P0 app/handler.go:19 nil deref\n<review-findings count=\"1\" blocking=\"1\"/>")
