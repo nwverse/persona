@@ -305,7 +305,8 @@ describe("CloseAgentDialog with controlled data and callbacks", () => {
     await flush();
     expect(onCloseSession).toHaveBeenLastCalledWith(idleSession);
     expect(dialog().querySelector("[data-close-terminal]")?.textContent).toBe(words);
-    expect(dialog().textContent).toContain(t("close-agent.terminal_anyway_note"));
+    expect(dialog().querySelector("[data-close-terminal-note]")?.textContent).toBe(t("close-agent.terminal_anyway_agent"));
+    expect(dialog().querySelector("[data-close-offer]")).toBeNull(); // what closing this Agent does no longer applies
     expect(onNotice).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
 

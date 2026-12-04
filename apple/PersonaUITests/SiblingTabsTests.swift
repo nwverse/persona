@@ -86,7 +86,11 @@ final class SiblingTabsTests: XCTestCase {
         let error = app.staticTexts["agent.close.error"]
         XCTAssertTrue(error.waitForExistence(timeout: 5))
         XCTAssertTrue(error.label.contains("另一个 Claude Code 对话「Crash analysis」"), error.label)
-        XCTAssertTrue(app.staticTexts["agent.close.anywayNote"].exists)
+        let note = app.staticTexts["agent.close.anywayNote"]
+        XCTAssertTrue(note.exists)
+        XCTAssertEqual(note.label, "仍然关闭会退出那个对话并关闭终端，它的对话记录会保留在电脑上。")
+        // What closing this Agent does no longer applies: only the refusal and what closing that terminal ends.
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "停止当前任务")).firstMatch.exists)
         let anyway = app.buttons["仍然关闭这个终端"]
         XCTAssertTrue(anyway.waitForExistence(timeout: 3))
         XCTAssertFalse(app.buttons["停止并关闭"].exists)

@@ -168,7 +168,8 @@ function CloseAgentDialogView({
     submitting.current = true;
     setPending(true);
     try {
-      let shouldCleanup = true;
+      // not after closing a terminal that held something else (#22965): that was not this Agent's work
+      let shouldCleanup = !terminal;
       if (now.offer === "archive") {
         const r = onArchiveClose ? await onArchiveClose(current) : await archiveAgent(current, true, appArchiveDeps);
         if (!r.ok) {
@@ -222,7 +223,7 @@ function CloseAgentDialogView({
             {t("common.cancel")}
           </Button>
           {shown.offer !== "busy" && shown.offer !== "no" && (
-            <Button tone="danger" busy={pending} disabled={!cleanupReady(wt, cleanup)} onClick={go}>
+            <Button tone="danger" busy={pending} disabled={!terminal && !cleanupReady(wt, cleanup)} onClick={go}>
               {terminal ? t("close-agent.terminal_anyway") : shown.why ? t("close-agent.close_anyway") : shown.offer === "archive" ? t("close-agent.archive_close") : t("close-agent.close_agent")}
             </Button>
           )}
@@ -232,12 +233,13 @@ function CloseAgentDialogView({
       {terminal && (
         <>
           <p className="text-meta leading-relaxed font-medium text-red" data-close-terminal>{terminal.text}</p>
-          <p className="mt-1 text-meta leading-relaxed text-ink-2">{t("close-agent.terminal_anyway_note")}</p>
+          <p className="mt-1 text-meta leading-relaxed text-ink-2" data-close-terminal-note>{terminalConsequence(terminal)}</p>
         </>
       )}
       {!terminal && shown.why && <p className="text-meta leading-relaxed font-medium text-red" data-close-busy={shown.why}>{closeBusyText(shown.why)}</p>}
-      <p className={cx("text-meta leading-relaxed text-ink-2", (terminal || shown.why) && "mt-2")} data-close-offer={shown.offer}>{shown.offer === "busy" ? t("agentmenus.close_busy") : shown.offer === "no" ? t("close-agent.nothing_to_close") : detail}</p>
-      {wt && shown.offer !== "busy" && shown.offer !== "no" && <WorktreeCleanup st={wt} value={cleanup} onChange={setCleanup} />}
+      {/* refused for what the terminal holds now: what closing this Agent does no longer applies */}
+      {!terminal && <p className={cx("text-meta leading-relaxed text-ink-2", shown.why && "mt-2")} data-close-offer={shown.offer}>{shown.offer === "busy" ? t("agentmenus.close_busy") : shown.offer === "no" ? t("close-agent.nothing_to_close") : detail}</p>}
+      {!terminal && wt && shown.offer !== "busy" && shown.offer !== "no" && <WorktreeCleanup st={wt} value={cleanup} onChange={setCleanup} />}
     </Dialog>
   );
 }
@@ -254,6 +256,9 @@ function archiveCloseText(row: Session, machine: string): string {
 interface TerminalOffer {
   text: string;
   token: string;
+  /** What the terminal holds, as the computer says it (agent, command, shell), and the program it runs. */
+  occupant: string;
+  program: string;
 }
 
 /** The computer refused to close a stopped Agent because its terminal holds something else now (#22965): what it holds,
@@ -261,7 +266,16 @@ interface TerminalOffer {
 function terminalOffer(e: unknown): TerminalOffer | null {
   if (!(e instanceof ApiError) || e.code !== "agent_busy") return null;
   const token = typeof e.body.close_token === "string" ? e.body.close_token : "";
-  return token ? { text: errorText(e), token } : null;
+  const field = (k: string) => (typeof e.body[k] === "string" ? (e.body[k] as string) : "");
+  return token ? { text: errorText(e), token, occupant: field("occupant"), program: field("program") } : null;
+}
+
+/** What "Close this terminal anyway" ends, and whether that conversation's history stays. */
+function terminalConsequence(o: TerminalOffer): string {
+  if (o.occupant === "agent") return t("close-agent.terminal_anyway_agent");
+  if (o.occupant === "command" && o.program) return t("close-agent.terminal_anyway_command", { program: o.program });
+  if (o.occupant === "shell") return t("close-agent.terminal_anyway_shell");
+  return t("close-agent.terminal_anyway_note");
 }
 
 /** What closing a busy agent interrupts, in the dialog's words. */

@@ -5809,6 +5809,23 @@ final class AppModel {
     struct TerminalCloseOffer: Equatable {
         let message: String
         let token: String
+        /// What the terminal holds, as the computer says it (`agent`, `command`, `shell`), and the program it runs.
+        let occupant: String
+        let program: String
+
+        /// What Close This Terminal Anyway ends, and whether that conversation's history stays.
+        var consequence: String {
+            switch occupant {
+            case "agent":
+                String(localized: "Closing it anyway quits that conversation and closes its terminal. Its chat history stays on the computer.")
+            case "command" where !program.isEmpty:
+                String(localized: "Closing it anyway stops \(program) and closes its terminal. Anything it hasn't saved is lost.")
+            case "shell":
+                String(localized: "Closing it anyway closes that idle command line. Nothing runs in it.")
+            default:
+                String(localized: "Closing it anyway ends what runs in that terminal now.")
+            }
+        }
     }
     private(set) var terminalCloseOffers: [SessionKey: TerminalCloseOffer] = [:]
 
@@ -5850,7 +5867,9 @@ final class AppModel {
         } catch {
             if let refusal = error as? APIError, refusal.code == "agent_busy",
                let token = refusal.fields["close_token"], !token.isEmpty {
-                terminalCloseOffers[key] = TerminalCloseOffer(message: error.localizedDescription, token: token)
+                terminalCloseOffers[key] = TerminalCloseOffer(message: error.localizedDescription, token: token,
+                                                              occupant: refusal.fields["occupant"] ?? "",
+                                                              program: refusal.fields["program"] ?? "")
             }
             toast = Toast(error.isCancellation
                 ? String(localized: "Couldn't confirm the agent stopped. The tab was kept; check and try again.")
