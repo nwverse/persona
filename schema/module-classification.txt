@@ -164,6 +164,7 @@ go server/internal/connector/proc core
 go server/internal/connector/serve core
 go server/internal/connectorwire core
 go server/internal/conversationlog core
+go server/internal/cronrule core
 go server/internal/db core
 go server/internal/db/dbtest core
 go server/internal/deeplink core

@@ -157,7 +157,8 @@ type Service struct {
 	// gitlabReview reads a GitLab merge request (tests only; production uses the guarded checker, code_host_gitlab.go).
 	gitlabReview func(ctx context.Context, id repository.Identity, link repository.TaskLink, token string) (repository.ReviewStatus, error)
 	// repoExt is the extensions' repository providers (SetExtensions; repository_providers.go); nil: none.
-	repoExt repository.Extensions
+	repoExt           repository.Extensions
+	nodeRepoInventory nodeRepoInventoryCache
 	// repoStarted is closed once repoExt lists its providers (its manager has started); nil: it always does.
 	repoStarted <-chan struct{}
 	// reportedLinks are the reported links a provider is asked about off the event loops (todo_repository_providers.go).
@@ -568,7 +569,7 @@ type Service struct {
 	sockets   sync.Once
 	socketMux *http.ServeMux
 	// navMu: one change of the user's navigation choices at a time, each read and written whole (navigation.go)
-	navMu            sync.Mutex
+	navMu               sync.Mutex
 	idleArchiveAudit    idleArchiveAuditBook   // agent_archive_idle.go: audited guarded idle archive-and-close records
 	commandGate         commandGatePolicyCache // command_gate_reload.go: file-only assistant.command_gate cache
 	commandGateWake     chan struct{}

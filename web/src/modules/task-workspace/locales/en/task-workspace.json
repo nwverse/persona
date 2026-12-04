@@ -300,5 +300,9 @@
   "kanban_subtasks_less": "Show fewer",
   "detail_relations_heading": "Relations & orchestration",
   "hierarchy_set_parent": "Set parent",
-  "hierarchy_edit_parent": "Change / detach"
+  "hierarchy_edit_parent": "Change / detach",
+  "kanban_group_by_parent": "Group by parent",
+  "kanban_nesting_switch_to_grouped": "Single-umbrella columns are flattened. Click to group subtasks under parent cards.",
+  "kanban_nesting_switch_to_auto": "Grouped by parent cards. Click to auto-flatten single-umbrella columns.",
+  "kanban_umbrella_open_label": "Open parent task {title} ({done}/{total})"
 }
