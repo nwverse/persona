@@ -14,6 +14,11 @@ from urllib.parse import urlsplit
 
 from node_artifacts import node_files
 
+# Release checks run per release, not in every `go test ./...` (the releasecheck build tag): TestDistBudget bounds the
+# runtime packages the programs embed (server/internal/runtimepkg/dist_budget_test.go; publish.sh runs it too).
+RELEASE_CHECKS = ['go', 'test', '-tags', 'releasecheck', '-count=1', '-run', '^TestDistBudget$', '-v',
+                  './internal/runtimepkg']
+
 
 def run(args, cwd, env=None):
     print('+', ' '.join(map(str, args)), flush=True)
@@ -151,6 +156,7 @@ def main():
                      root / 'server', test_env)
         run(['go', 'test', '-race', '-count=1', './internal/hubedge', './internal/update',
              './internal/devices'], root / 'server', test_env)
+        run(RELEASE_CHECKS, root / 'server', test_env)
     for suite in sorted((root / 'scripts').rglob('test_*.py')):
         if 'node_modules' not in suite.parts and is_unittest_suite(suite):
             run([sys.executable, '-B', '-m', 'unittest', '-v', suite.stem], suite.parent)

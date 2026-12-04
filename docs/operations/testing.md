@@ -378,6 +378,9 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
   defect sites, `server/internal/archguard/testdata/recover_sites.txt` and
   `server/internal/archguard/testdata/catch_sites.txt` (`docs/server/architecture.md` "Validated and sealed"). Name lists
   such as `scripts/test/doc_sections_known.txt` and `scripts/test/committed_screenshots_baseline.txt` keep their own rules.
+- **Release-only budgets.** `TestDistBudget` (the runtime packages' size) is not a count ratchet and not part of
+  `go test ./...`: it builds only with the `releasecheck` tag and runs per release (`docs/operations/release.md`
+  "Publishing personad"), so a change that grows `integrations/` no longer edits it.
 - **Apple's ratchets** (`TokenRatchetTests` and the other PersonaTests baselines, `scripts/test/apple_perf_baseline.json`,
   `scripts/test/apple_state_initial_values_baseline.json`, `scripts/test/apple_isolation_baseline.json`) still fail when a count falls
   below its baseline; they change in a separate PR verified on a Mac.

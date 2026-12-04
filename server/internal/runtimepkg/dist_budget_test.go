@@ -1,3 +1,5 @@
+//go:build releasecheck
+
 package runtimepkg
 
 import (
@@ -6,7 +8,13 @@ import (
 )
 
 // TestDistBudget bounds what personad, persona-node and persona-manager embed of the runtime packages: every file
-// Generate writes from integrations/. The complete Antigravity package, including the image guard (#11790),
+// Generate writes from integrations/. It is a release check, not part of `go test ./...`: it builds only with the
+// releasecheck tag, and the release builds run it (scripts/release/publish.sh, scripts/release/build_hub_release.py):
+//
+//	cd server && go test -tags releasecheck -count=1 -run '^TestDistBudget$' -v ./internal/runtimepkg
+//
+// A release over the budget fails there. The budget only goes down, except by a deliberate raise of this check in its
+// own change. The complete Antigravity package, including the image guard (#11790),
 // measured 192,060 B; preserving delivered replies through a background wake (#11756) added 1,822 B. Claude Code
 // plugin 0.2.0 session settings overrides brought the total to 196,211 B; busy owner input queueing + turn interrupts
 // add 2,129 B on their branch. Main measured 196,937 B on 2026-11-21, and keeping an Antigravity send from rewriting
