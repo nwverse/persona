@@ -189,6 +189,8 @@ type Service struct {
 	toolNodeWait map[string]time.Duration
 	// ext is the extensions' tools in this process (extensions.go SetExtensions); nil: none (tests).
 	ext ExtensionTools
+	// clubAgents follows personal Agent sessions tracked as to-do external runs (club_agent_runs.go).
+	clubAgents clubAgentRuns
 	// trackKindsExt supplies declarative domain-space kinds from enabled extensions.
 	trackKindsExt domainTrackKinds
 	// extOwners keeps the extensions the user marked as their own for the profile (extension_trust.go).
@@ -522,6 +524,7 @@ type Service struct {
 	quietRuns            quietRunBook              // scheduled runs with nothing to report (schedule_quiet.go)
 	nextSug              nextSuggestBook           // suggest_next.go: the hub-made next-message suggestions
 	askUp                escalationBook            // cards that reached the user through an escalation (ask_route.go), under fleet.mu
+	qTimeout             questionTimeoutBook       // due questions left waiting for the owner (ask_timeout.go)
 	// delegateHook stands in for Delegate in tests (fleet_delegate.go).
 	delegateHook func(context.Context, DelegateParams) (DelegateResult, error)
 	// fleetEnded, when set, sees every card's end the channels are told (tests).

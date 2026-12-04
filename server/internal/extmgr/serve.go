@@ -133,6 +133,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.messagingRoutes(api)
 	h.adminExtensionRoutes(api) // with the old /api/v1/admin/plugins paths
 	h.subscriptionRoutes(api)
+	h.inboxTwinSettingsRoutes(api)
 	h.avatarRoutes(api)
 	h.mapTileRoutes(api)
 	api.HandleFunc("POST /api/v1/error-reports", h.postErrorReports)
@@ -495,7 +496,7 @@ func (h *Manager) requestHubCall(ctx context.Context, c extwire.HubCall) (extwir
 
 // Event takes the hub's extensions.* events (handled false: not one).
 func (h *Manager) Event(name string, params json.RawMessage) bool {
-	if name == extwire.EventWebBundleGrantRevoked {
+	if name == string(extwire.EventWebBundleGrantRevoked) {
 		var grant extwire.WebBundleGrantID
 		if json.Unmarshal(params, &grant) == nil && grant != "" {
 			h.webBundleUses.cancel(grant)
@@ -599,7 +600,7 @@ func (h *Manager) hubCall(ctx context.Context, method string, params json.RawMes
 		}
 		return h.completeLoopbackAuthCallback(ctx, cb)
 	case extwire.HubSettingsList:
-		return map[string]any{"settings": h.settingsList()}, nil
+		return map[string]any{"settings": h.settingsList(ctx)}, nil
 	case extwire.HubSettingsTool:
 		text, err := h.toolPersonaSettings(ctx, a.MachineID, a.SessionID, a.Arguments)
 		return map[string]any{"text": text}, err

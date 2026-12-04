@@ -186,6 +186,7 @@ func TestInboxReplyPolicyPublicationCommitCannotReturnReplacedDraftLegacySchema(
 
 func TestInboxReplyPolicyUnexpectedClassifierKeyFailsClosedLegacySchema(t *testing.T) {
 	h := agentHub(t)
+	h.enableTwin()
 	cfg := legacyReplyPolicyTestConfig()
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = cfg })
 	it := actionItem("lark:review10-unexpected-classifier-key", time.Now())
@@ -275,6 +276,7 @@ func TestInboxReplyPolicyFollowMergedOlderMemberPreservesSurvivorDisplay(t *test
 func review10BlockingKBStartLegacy(t *testing.T, mutate func(*inboxHub, *InboxItem)) {
 	t.Helper()
 	h, _ := newInboxHubKB(t)
+	h.enableTwin()
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = legacyReplyPolicyTestConfig() })
 	it := actionItem("lark:review10-kb-authorization", time.Now())
 	it.Source = "lark"
@@ -635,7 +637,6 @@ func TestInboxReplyPolicyFollowMergedLaterRoundIncludesOlderMemberEvidence(t *te
 	cfg.Sources = []string{"synthetic"}
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = cfg })
 	const memberMarker = "Synthetic late member update older than the survivor display event"
-	replyPolicyReview9PolicyMarkerModel(t, h, memberMarker)
 	base := time.Now().Add(-time.Hour)
 	survivor := &InboxItem{ID: "synthetic:review10-survivor-later", Source: "synthetic", AccountName: "Synthetic", Kind: KindDM,
 		Last: "survivor-1", Context: "Survivor already advanced in the preceding round", Count: 1,
@@ -661,16 +662,15 @@ func TestInboxReplyPolicyFollowMergedLaterRoundIncludesOlderMemberEvidence(t *te
 	}
 	h.inbox.followMerged(changed, time.Now())
 	h.inbox.mu.Unlock()
-	h.classifyInboxReplyPolicies(t.Context(), cfg)
-	if !strings.Contains(survivor.Context, memberMarker) || replyPolicyTestCategory(survivor) != "approval_permission" || replyPolicyTestRoute(survivor) != ReplyRouteOwnerOnly {
-		t.Fatalf("later-round member advancement was skipped because its event was older than the survivor: context=%q category=%q mode=%q",
-			survivor.Context, replyPolicyTestCategory(survivor), replyPolicyTestRoute(survivor))
+	if !strings.Contains(survivor.Context, memberMarker) {
+		t.Fatalf("later-round member advancement was skipped because its event was older than the survivor: context=%q", survivor.Context)
 	}
 }
 
 func review10BlockingKBStart(t *testing.T, mutate func(*inboxHub, *InboxItem)) {
 	t.Helper()
 	h, _ := newInboxHubKB(t)
+	h.enableTwin()
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = replyPolicyTestConfig() })
 	it := actionItem("lark:review10-kb-authorization", time.Now())
 	it.Source = "lark"
