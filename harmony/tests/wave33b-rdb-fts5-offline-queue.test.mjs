@@ -296,10 +296,11 @@ const domainCore = await import('../entry/src/main/ets/core/Domain.ts');
 const { isHubStateKey } = await import('../entry/src/main/ets/core/StorageOwnership.ts');
 
 const { IndexedArchiveStore, setIndexedArchiveRdbFactoryForTest } = await import('../entry/src/main/ets/platform/IndexedArchiveStore.ets');
-const { HubTransport, EndpointConfig } = await import('../entry/src/main/ets/platform/HubTransport.ets');
+const { HubTransport, EndpointConfig, HttpFailure } = await import('../entry/src/main/ets/platform/HubTransport.ets');
 const { NativeScreenVideo, setNativeScreenVideoBackendForTest } = await import('../entry/src/main/ets/platform/NativeScreenVideo.ets');
 const { LocalStore } = await import('../entry/src/main/ets/platform/LocalStore.ets');
 const { ClientModel } = await import('../entry/src/main/ets/models/ClientModel.ets');
+const { ChatDraftStore, ChatOutboxEntry } = await import('../entry/src/main/ets/models/ChatDraftStore.ets');
 const { HubProfile, ResourceRow } = await import('../entry/src/main/ets/models/Wire.ets');
 
 const createClient = testFixture(ClientModel, stopClientTimers);
@@ -414,6 +415,21 @@ test('IndexedArchiveStore: real SQLite WAL + FTS5 search, scope isolation, purge
     assert.equal(knowHits.length, 1);
     assert.equal(knowHits[0].kind, 'knowledge');
 
+    // Polish 6: kind IN (...) filter pushed into FTS5 SQL prevents knowledge rows from crowding out chats/messages under LIMIT
+    const crowdKnow = [];
+    for (let i = 0; i < 10; i++) {
+      crowdKnow.push({
+        itemId: 'crowd-' + i,
+        title: 'FTS5 Crowd Knowledge ' + i,
+        body: 'FTS5 high density knowledge document ' + i,
+        updatedAt: 9000 + i
+      });
+    }
+    await store.indexKnowledge(scopeHub1Mgr1, 'projects', crowdKnow);
+    const filteredChatOnly = await store.search(scopeHub1Mgr1, 'FTS5', { kinds: ['conversation', 'message'], limit: 2 });
+    assert.equal(filteredChatOnly.length, 2);
+    assert.equal(filteredChatOnly.every((h) => h.kind === 'conversation' || h.kind === 'message'), true);
+
     // Manager & hub isolation
     const mgr2Hits = await store.search(scopeHub1Mgr2, 'FTS5');
     assert.equal(mgr2Hits.length, 0);
@@ -520,9 +536,15 @@ test('TransportBackpressureQueue: soft watermark (48) coalesces/evicts replaceab
   }
   assert.equal(queue.queuedFrames, 48);
 
-  // At soft watermark (48): incoming replaceable cursor frame coalesces instead of failing!
-  const coalescedCursor = queue.admit({ opcode: 2, byteLength: 40, replaceable: true, category: 'cursor' });
-  assert.equal(coalescedCursor.action, 'coalesce');
+  // At soft watermark (48): incoming replaceable video_report (matches tail category) coalesces in place!
+  const coalescedTail = queue.admit({ opcode: 2, byteLength: 40, replaceable: true, category: 'video_report' });
+  assert.equal(coalescedTail.action, 'coalesce');
+  assert.equal(queue.queuedFrames, 48);
+
+  // At soft watermark (48): incoming replaceable cursor (earlier than tail) evicts old cursor & admits at tail (strict ordering)
+  const replacedCursor = queue.admit({ opcode: 2, byteLength: 40, replaceable: true, category: 'cursor' });
+  assert.equal(replacedCursor.action, 'admit');
+  assert.equal(replacedCursor.evictedFrameIds.length, 1);
   assert.equal(queue.queuedFrames, 48);
 
   // At soft watermark (48): incoming replaceable ping without prior ping drops gracefully instead of reject_full
@@ -546,6 +568,20 @@ test('TransportBackpressureQueue: soft watermark (48) coalesces/evicts replaceab
   // At hard ceiling (128) with no replaceable frames left: non-replaceable rejects with reject_full!
   const overflow = queue.admit({ opcode: 1, byteLength: 64, replaceable: false });
   assert.equal(overflow.action, 'reject_full');
+
+  // Blocking 1: replaceable frame separated from tail by non-replaceable frame must evict old slot & admit at tail (no reordering)
+  const orderQueue = new backpressureCore.TransportBackpressureQueue(4, 10);
+  const move1 = orderQueue.admit({ opcode: 2, byteLength: 10, replaceable: true, category: 'motion' });
+  const click1 = orderQueue.admit({ opcode: 2, byteLength: 10, replaceable: false });
+  const key1 = orderQueue.admit({ opcode: 2, byteLength: 10, replaceable: false });
+  const key2 = orderQueue.admit({ opcode: 2, byteLength: 10, replaceable: false });
+  assert.equal(orderQueue.queuedFrames, 4);
+  const move2 = orderQueue.admit({ opcode: 2, byteLength: 12, replaceable: true, category: 'motion' });
+  assert.equal(move2.action, 'admit');
+  assert.deepEqual(move2.evictedFrameIds, [move1.frameId]);
+  assert.equal(orderQueue.queuedFrames, 4);
+  assert.notEqual(move2.frameId, move1.frameId);
+  assert.ok(move2.frameId > key2.frameId && click1.frameId < move2.frameId);
 });
 
 test('HubTransport: uses NativeScreenVideo.fastXorMask and tiered backpressure without false send_queue_full teardowns', async () => {
@@ -599,16 +635,57 @@ test('HubTransport: uses NativeScreenVideo.fastXorMask and tiered backpressure w
     assert.equal(lastFrame.opcode, 1);
     assert.equal(new TextDecoder().decode(lastFrame.payload), '{"type":"ping_check"}');
 
-    // Now verify hard ceiling (128) on non-replaceable frames still bounds memory and fails closed
-    let holdGate;
-    gate = new Promise((resolve) => { holdGate = resolve; });
-    for (let i = 0; i < 128; i++) {
-      transport.send('msg-' + i);
+    // Blocking 1 end-to-end wire order: Move1 -> Click -> Key -> Key -> ... (48 frames) -> Move2 must send Click BEFORE Move2
+    socketWrites.length = 0;
+    let orderGateResolve;
+    gate = new Promise((resolve) => { orderGateResolve = resolve; });
+    assert.equal(transport.sendBinary(new Uint8Array([0x01, 0x01]).buffer, true, 'motion'), true); // Move1 (first slot, in-flight or waiting)
+    for (let i = 0; i < 47; i++) {
+      assert.equal(transport.sendBinary(new Uint8Array([0x02, i]).buffer, false), true);
     }
-    assert.equal(transport.closed, false);
-    transport.send('msg-128-overflow');
-    assert.equal(transport.closed, true);
-    assert.equal(stateFailures, 1);
+    assert.equal(transport.sendBinary(new Uint8Array([0x01, 0x7f]).buffer, true, 'motion'), true); // Move2 must appear AFTER 0x02 clicks
+    orderGateResolve();
+    gate = Promise.resolve();
+    await transport.sendQueue;
+    const wirePayloads = socketWrites.map((buf) => Array.from(unmaskWsFrame(buf).payload));
+    const idxMove2 = wirePayloads.findIndex((p) => p[0] === 0x01 && p[1] === 0x7f);
+    const lastClickIdx = wirePayloads.map((p) => p[0]).lastIndexOf(0x02);
+    assert.ok(idxMove2 > lastClickIdx && lastClickIdx >= 0, 'Move2 must be sent after all preceding clicks');
+
+    // Blocking 2: sendBinaryAsync queued behind an active write must REJECT (never silently resolve) when socket closes/fails
+    let holdCloseGate;
+    gate = new Promise((resolve) => { holdCloseGate = resolve; });
+    const firstAsync = transport.sendBinaryAsync(new Uint8Array([9, 1]).buffer);
+    const queuedAsync = transport.sendBinaryAsync(new Uint8Array([9, 2]).buffer);
+    transport.close();
+    holdCloseGate();
+    await assert.rejects(queuedAsync, /connection_closed/);
+    await firstAsync.catch(() => {});
+
+    // Now verify hard ceiling (128) on non-replaceable frames still bounds memory and fails closed
+    const ceilingTransport = new HubTransport(new EndpointConfig('https://hub.test/', 'hub1', 'tok', ''));
+    let ceilingFailures = 0;
+    ceilingTransport.stateCallback = (state) => {
+      if (state === 'offline') ceilingFailures++;
+    };
+    ceilingTransport.upgraded = true;
+    let holdGate;
+    const ceilingGate = new Promise((resolve) => { holdGate = resolve; });
+    ceilingTransport.tlsSocket = {
+      async send(data) {
+        socketWrites.push(data);
+        await ceilingGate;
+      },
+      off() {},
+      async close() {}
+    };
+    for (let i = 0; i < 128; i++) {
+      ceilingTransport.send('msg-' + i);
+    }
+    assert.equal(ceilingTransport.closed, false);
+    ceilingTransport.send('msg-128-overflow');
+    assert.equal(ceilingTransport.closed, true);
+    assert.equal(ceilingFailures, 1);
     holdGate();
   } finally {
     setNativeScreenVideoBackendForTest(undefined);
@@ -643,9 +720,10 @@ test('OfflineOutboxQueue & ClientModel: opt-in staging, fail-closed unknown non-
   assert.equal(autoEnabled.autoSendOnReconnect, true);
   assert.equal(outboxCore.canAutoSendOfflineItem(autoEnabled), true);
 
-  // Simulate crash mid-dispatch: persisted as `sending` -> reload normalizes fail-closed to `paused` + `unknown`!
+  // Simulate crash mid-dispatch: new queue instance (fresh process without inFlightIds) sees `sending` -> normalizes fail-closed to `paused` + `unknown`!
   await queue.markSending(scope, target, 'op-1', 1002);
-  const reloaded = await queue.loadChat(scope, target, 1003);
+  const restartedQueue = new outboxCore.OfflineOutboxQueue(local);
+  const reloaded = await restartedQueue.loadChat(scope, target, 1003);
   assert.equal(reloaded.items.length, 1);
   assert.equal(reloaded.items[0].status, 'paused');
   assert.equal(reloaded.items[0].receiptState, 'unknown');
@@ -653,6 +731,34 @@ test('OfflineOutboxQueue & ClientModel: opt-in staging, fail-closed unknown non-
   assert.equal(reloaded.items[0].autoSendOnReconnect, false);
   assert.equal(outboxCore.canAutoSendOfflineItem(reloaded.items[0]), false);
   assert.equal(outboxCore.canManualSendOfflineItem(reloaded.items[0], true), false);
+
+  // Polish 1: concurrent staging across two chats in the same scope never clobbers target index
+  const target2 = JSON.stringify([scope, 'conversation', 'macA', 'chat2']);
+  await Promise.all([
+    queue.stage(scope, target, 'op-c1', 'Chat 1 msg', false, 1006),
+    queue.stage(scope, target2, 'op-c2', 'Chat 2 msg', false, 1006)
+  ]);
+  const targets = await queue.listScopeTargets(scope);
+  assert.equal(targets.includes(target), true);
+  assert.equal(targets.includes(target2), true);
+
+  // Polish 2: remove() refuses to delete an item currently in 'sending' state
+  await queue.markSending(scope, target, 'op-c1', 1007);
+  const afterAttemptedRemove = await queue.remove(scope, target, 'op-c1', 1008);
+  assert.equal(afterAttemptedRemove.items.some((it) => it.id === 'op-c1' && it.status === 'sending'), true);
+
+  // Polish 3: canAutoSendOfflineItem honors externalReceiptState === 'pending'
+  const pendingItem = await queue.stage(scope, target, 'op-p3', 'Pending external', true, 1009);
+  assert.equal(outboxCore.canAutoSendOfflineItem(pendingItem, 'pending'), false);
+  assert.equal(outboxCore.canAutoSendOfflineItem(pendingItem), true);
+
+  // Polish 4: forgetHub retires idle scopes (no active write in queue)
+  const idleScope = JSON.stringify(['hubIdle', 'mgr1']);
+  const idleTarget = JSON.stringify([idleScope, 'conversation', 'mac', 'c1']);
+  await queue.loadChat(idleScope, idleTarget);
+  queue.forgetHub('hubIdle');
+  await assert.rejects(queue.stage(idleScope, idleTarget, 'op-idle', 'Blocked', false, 1010), /scope_retired/);
+  queue.allowScope(idleScope);
 
   // Refuses re-enabling auto-send or editing an unknown/dispatched item
   const refusedAuto = await queue.setAutoSend(scope, target, 'op-1', true, 1004);
@@ -749,6 +855,82 @@ test('OfflineOutboxQueue & ClientModel: opt-in staging, fail-closed unknown non-
     await model.drainAutoSendOfflineQueue();
     assert.equal(sentCalls.length, 3);
 
+    // Blocking 3 + Polish 5 on a clean second chat (not blocked by will-unknown on chat1):
+    const convRow2 = ResourceRow.from({
+      id: 'chat2',
+      session_id: 'chat2',
+      machine_id: 'macA',
+      title: 'Second Chat',
+      assistant: true,
+      capabilities: { read: true, send: true }
+    }, 'conversation');
+    convRow2.group = 'hubA';
+    convRow2.manager = 'mgrA';
+    model.conversations = [convRow, convRow2];
+    model.selected = convRow2;
+    model.decisionReadyTarget = model.target();
+    model.operationState = '';
+    await model.loadOfflineQueueForCurrentChat?.(model.connectionGeneration(), model.scope(), model.target());
+
+    // 1) editOfflineQueueItem refuses > 100KB merged draft BEFORE removing queued item
+    model.connected = false;
+    await model.queueOfflineMessage('Keep me safe', false);
+    const keepId = model.offlineQueueItems[model.offlineQueueItems.length - 1].id;
+    model.draft = 'x'.repeat(99995);
+    assert.equal(await model.editOfflineQueueItem(keepId), false);
+    assert.equal(model.offlineQueueItems.some((e) => e.id === keepId), true);
+    model.draft = '';
+    await model.removeOfflineQueueItem(keepId);
+
+    // 2) Blocked checks: operationState='pending' or operationBlocked(msgPath) or ChatDraftStore pending blocks sendOfflineQueueItemNow WITHOUT marking sending
+    model.connected = true;
+    await model.queueOfflineMessage('Blocked check msg', false);
+    const blockedItemId = model.offlineQueueItems[model.offlineQueueItems.length - 1].id;
+    model.operationState = 'pending';
+    assert.equal(model.canSendOfflineQueuedNow(), false);
+    assert.equal(await model.sendOfflineQueueItemNow(blockedItemId), false);
+    assert.equal(model.offlineQueueItems.find((e) => e.id === blockedItemId)?.status, 'pending');
+    assert.equal(model.offlineQueueItems.find((e) => e.id === blockedItemId)?.dispatchedBefore, false);
+    model.operationState = '';
+
+    // 3) pending_action pre-dispatch refusal settles to failed_pre_dispatch (NOT unknown), and retry succeeds without duplicate localMessages
+    let forcePendingAction = true;
+    const prevSend = model.repository.send;
+    model.repository.send = async (r, text, id) => {
+      if (forcePendingAction && text === 'Blocked check msg') {
+        throw new HttpFailure(0, 'pending_action', true);
+      }
+      return prevSend(r, text, id);
+    };
+    assert.equal(await model.sendOfflineQueueItemNow(blockedItemId), false);
+    const failedPre = model.offlineQueueItems.find((e) => e.id === blockedItemId);
+    assert.equal(failedPre?.status, 'failed');
+    assert.equal(failedPre?.receiptState, 'failed');
+    assert.equal(failedPre?.dispatchedBefore, false);
+    assert.equal(model.operationState, 'failed');
+
+    // Retry the failed_pre_dispatch item: succeeds cleanly with no duplicate localMessages and fresh dispatch id
+    forcePendingAction = false;
+    assert.equal(await model.sendOfflineQueueItemNow(blockedItemId), true);
+    assert.equal(model.offlineQueueItems.some((e) => e.id === blockedItemId), false);
+    assert.equal(sentCalls.filter((c) => c.text === 'Blocked check msg').length, 1);
+    assert.notEqual(sentCalls.find((c) => c.text === 'Blocked check msg')?.id, blockedItemId);
+    model.repository.send = prevSend;
+
+    // 4) ChatDraftStore.stage directly resets a 'failed' entry on retry instead of staying 'failed'
+    const draftStore = new ChatDraftStore(model.local);
+    const retryEntry = new ChatOutboxEntry();
+    retryEntry.id = 'retry-same-id';
+    retryEntry.target = model.target();
+    retryEntry.text = 'Same ID retry';
+    retryEntry.draft = 'Same ID retry';
+    await draftStore.stage(model.scope(), retryEntry);
+    await draftStore.settle(model.scope(), 'retry-same-id', 'failed');
+    retryEntry.state = 'pending';
+    await draftStore.stage(model.scope(), retryEntry);
+    const listedEntries = await draftStore.list(model.scope());
+    assert.equal(listedEntries.find((e) => e.id === 'retry-same-id')?.state, 'pending');
+
     // ClientModel local archive search & row reconstruction when offline
     await model.archiveStore.indexKnowledge(model.archiveScope(), 'projects', [
       { itemId: 'k-offline', title: 'Offline Search Spec', body: 'SQLite WAL FTS5 instant search', updatedAt: 9000 }
@@ -789,7 +971,13 @@ test('ArkUI V2 & 4-locale offline_fts5_queue.json parity check (string.json unto
     assert.equal(/@State\b|@Prop\b|@Link\b/.test(src), false, 'must not use legacy V1 decorators');
   }
   assert.match(searchSrc, /offline_archive_section_title/);
+  assert.match(searchSrc, /selectScope[\s\S]*this\.localArchiveHits\s*=\s*\[\]/);
+  assert.equal(/ForEach\([\s\S]*JSON\.stringify/.test(searchSrc), false, 'AssistantSearchSheet ForEach keys must not use JSON.stringify');
   assert.match(convSrc, /OfflineQueueBanner/);
+  assert.match(convSrc, /canSendOnline:\s*this\.model\.canSendOfflineQueuedNow\(\)/);
+  assert.match(bannerSrc, /accessibilityText\(tr\('offline_queue_auto_send'\)\)/);
+  assert.match(bannerSrc, /responseRegion\(\{\s*x:\s*0,\s*y:\s*-9,\s*width:\s*Tokens\.controlBar,\s*height:\s*Tokens\.controlBar\s*\}\)/);
+  assert.match(bannerSrc, /Flex\(\{\s*wrap:\s*FlexWrap\.Wrap/);
 
   const locales = ['base', 'en_US', 'zh_CN', 'ja_JP'];
   const keySets = new Map();

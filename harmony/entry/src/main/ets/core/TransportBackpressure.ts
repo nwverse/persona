@@ -124,14 +124,15 @@ export class TransportBackpressureQueue {
         }
       }
 
-      // Under soft watermark pressure or byte pressure, replace an existing waiting replaceable
-      // frame (preferring the same category) or drop incoming cleanly rather than overflowing.
+      // Under soft watermark pressure or byte pressure, replace/evict an existing waiting
+      // replaceable frame of the same category while preserving strict wire ordering:
+      // only coalesce in place at the tail; otherwise evict the stale slot and admit at tail.
       if (this.entries.length >= this.softWatermark || this.totalBytes + byteLength > byteLimit) {
         const sameCatIdx = this.findWaitingReplaceableIndex(category);
         if (sameCatIdx >= 0) {
           const existing = this.entries[sameCatIdx];
           const nextBytes = this.totalBytes - existing.byteLength + byteLength;
-          if (nextBytes <= byteLimit) {
+          if (sameCatIdx === this.entries.length - 1 && existing.opcode === input.opcode && nextBytes <= byteLimit) {
             this.totalBytes = nextBytes;
             existing.byteLength = byteLength;
             this.coalescedCount++;
@@ -144,18 +145,35 @@ export class TransportBackpressureQueue {
               queuedBytes: this.totalBytes
             };
           }
+          if (nextBytes <= byteLimit) {
+            this.entries.splice(sameCatIdx, 1);
+            this.totalBytes = Math.max(0, this.totalBytes - existing.byteLength);
+            evictedFrameIds.push(existing.id);
+            this.evictedCount++;
+          } else {
+            this.droppedCount++;
+            return {
+              action: 'drop_incoming',
+              frameId: 0,
+              coalescedFrameId: 0,
+              evictedFrameIds,
+              queuedFrames: this.entries.length,
+              queuedBytes: this.totalBytes
+            };
+          }
+        } else {
+          // Drop incoming replaceable frame gracefully when at/above soft watermark without a replaceable match,
+          // or when byte budget cannot accommodate it.
+          this.droppedCount++;
+          return {
+            action: 'drop_incoming',
+            frameId: 0,
+            coalescedFrameId: 0,
+            evictedFrameIds,
+            queuedFrames: this.entries.length,
+            queuedBytes: this.totalBytes
+          };
         }
-        // Drop incoming replaceable frame gracefully when at/above soft watermark without a replaceable match,
-        // or when byte budget cannot accommodate it.
-        this.droppedCount++;
-        return {
-          action: 'drop_incoming',
-          frameId: 0,
-          coalescedFrameId: 0,
-          evictedFrameIds,
-          queuedFrames: this.entries.length,
-          queuedBytes: this.totalBytes
-        };
       }
     }
 

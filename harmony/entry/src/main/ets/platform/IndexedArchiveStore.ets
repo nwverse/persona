@@ -548,9 +548,23 @@ export class IndexedArchiveStore {
     fetchLimit: number,
     allowedKinds?: Set<ArchiveSearchKind>
   ): Promise<ArchiveSearchCandidate[]> {
+    const args: Array<relationalStore.ValueType> = [scope, matchExpr];
+    let kindClause = '';
+    if (allowedKinds && allowedKinds.size > 0) {
+      const kindsList = Array.from(allowedKinds.values());
+      const placeholders: string[] = [];
+      for (let i = 0; i < kindsList.length; i++) {
+        placeholders.push('?');
+        args.push(kindsList[i]);
+      }
+      kindClause = ' AND kind IN (' + placeholders.join(', ') + ')';
+    }
+    args.push(fetchLimit);
     const rs = await db.querySql(
-      'SELECT scope, kind, ref_id, chat_key, title, body FROM archive_fts WHERE scope = ? AND archive_fts MATCH ? LIMIT ?',
-      [scope, matchExpr, fetchLimit]
+      'SELECT scope, kind, ref_id, chat_key, title, body FROM archive_fts WHERE scope = ? AND archive_fts MATCH ?' +
+        kindClause +
+        ' LIMIT ?',
+      args
     );
     const rawRows: RawFtsRow[] = [];
     try {

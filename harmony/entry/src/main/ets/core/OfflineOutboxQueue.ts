@@ -93,7 +93,7 @@ export function canAutoSendOfflineItem(
   if (item.receiptState === 'unknown' || externalReceiptState === 'unknown') {
     return mayAutomaticallyRetryOperation('unknown');
   }
-  if (item.receiptState === 'pending' && mayAutomaticallyRetryOperation('pending') === false) {
+  if ((item.receiptState === 'pending' || externalReceiptState === 'pending') && mayAutomaticallyRetryOperation('pending') === false) {
     return false;
   }
   return true;
@@ -114,7 +114,8 @@ export function canManualSendOfflineItem(
 export function normalizeLoadedOfflineItem(
   raw: Record<string, Object>,
   scope: string,
-  targetKey: string
+  targetKey: string,
+  allowInFlightSending: boolean = false
 ): OfflineOutboxItem | null {
   const id = typeof raw['id'] === 'string' ? (raw['id'] as string).trim() : '';
   const text = typeof raw['text'] === 'string' ? (raw['text'] as string) : '';
@@ -137,14 +138,14 @@ export function normalizeLoadedOfflineItem(
   let lastError = typeof raw['lastError'] === 'string' ? (raw['lastError'] as string) : undefined;
 
   // Fail closed: an item persisted as `sending` across a restart may have already crossed the wire.
-  if (status === 'sending') {
+  if (status === 'sending' && !allowInFlightSending) {
     status = 'paused';
     dispatchedBefore = true;
     receiptState = 'unknown';
     autoSendOnReconnect = false;
     if (!lastError) lastError = 'result_unknown';
   }
-  if (receiptState === 'unknown' || dispatchedBefore) {
+  if (receiptState === 'unknown' || (dispatchedBefore && status !== 'sending')) {
     autoSendOnReconnect = false;
     if (status === 'pending') status = 'paused';
   }
@@ -175,7 +176,10 @@ interface StoredChatQueueDoc {
 export class OfflineOutboxQueue {
   private readonly storage: OfflineOutboxStorage;
   private queues: Map<string, Promise<void>> = new Map();
+  private indexQueues: Map<string, Promise<void>> = new Map();
+  private knownScopes: Set<string> = new Set();
   private retiredScopes: Set<string> = new Set();
+  private inFlightIds: Set<string> = new Set();
 
   constructor(storage: OfflineOutboxStorage) {
     this.storage = storage;
@@ -193,11 +197,38 @@ export class OfflineOutboxQueue {
     return typeof this.storage.accepts === 'function' ? this.storage.accepts(key, epoch) : true;
   }
 
+  private async runIndexSerialized<T>(scope: string, work: () => Promise<T>): Promise<T> {
+    this.knownScopes.add(scope);
+    const idxKey = offlineOutboxIndexKey(scope);
+    const epoch = this.revisionOf(idxKey);
+    const prev = this.indexQueues.get(scope) || Promise.resolve();
+    const task = prev.catch(() => {}).then(async (): Promise<T> => {
+      if (this.retiredScopes.has(scope) || !this.acceptsKey(idxKey, epoch)) {
+        throw new Error('scope_retired');
+      }
+      const res = await work();
+      if (this.retiredScopes.has(scope) || !this.acceptsKey(idxKey, epoch)) {
+        throw new Error('scope_retired');
+      }
+      return res;
+    });
+    const tail = task.then(() => {}, () => {});
+    this.indexQueues.set(scope, tail);
+    try {
+      return await task;
+    } finally {
+      if (this.indexQueues.get(scope) === tail) {
+        this.indexQueues.delete(scope);
+      }
+    }
+  }
+
   private async runSerialized<T>(
     scope: string,
     targetKey: string,
     work: (epoch: number) => Promise<T>
   ): Promise<T> {
+    this.knownScopes.add(scope);
     const qKey = this.queueKey(scope, targetKey);
     const chatKey = offlineOutboxChatKey(scope, targetKey);
     const epoch = this.revisionOf(chatKey);
@@ -224,11 +255,17 @@ export class OfflineOutboxQueue {
   }
 
   allowScope(scope: string): void {
+    if (scope) this.knownScopes.add(scope);
     this.retiredScopes.delete(scope);
   }
 
   forgetHub(hubId: string): void {
     if (!hubId) return;
+    for (const scope of this.knownScopes) {
+      if (isHubStateKey('outbox:' + scope, hubId)) {
+        this.retiredScopes.add(scope);
+      }
+    }
     for (const qKey of Array.from(this.queues.keys())) {
       const sep = qKey.indexOf('\0');
       const scope = sep >= 0 ? qKey.slice(0, sep) : qKey;
@@ -253,7 +290,9 @@ export class OfflineOutboxQueue {
           continue;
         }
         const rawRec = itemObj as Record<string, Object>;
-        const normalized = normalizeLoadedOfflineItem(rawRec, scope, targetKey);
+        const rawId = typeof rawRec['id'] === 'string' ? (rawRec['id'] as string).trim() : '';
+        const inFlight = !!rawId && this.inFlightIds.has(this.queueKey(scope, targetKey) + '\0' + rawId);
+        const normalized = normalizeLoadedOfflineItem(rawRec, scope, targetKey, inFlight);
         if (!normalized) {
           changed = true;
           continue;
@@ -262,7 +301,7 @@ export class OfflineOutboxQueue {
           changed = true;
           continue;
         }
-        if (rawRec['status'] === 'sending') {
+        if (rawRec['status'] === 'sending' && !inFlight) {
           changed = true;
         }
         items.push(normalized);
@@ -277,33 +316,39 @@ export class OfflineOutboxQueue {
     const chatKey = offlineOutboxChatKey(scope, targetKey);
     if (doc.items.length === 0 && !doc.optIn) {
       await this.storage.remove(chatKey, epoch);
-      await this.removeTargetFromIndex(scope, targetKey, epoch);
+      await this.removeTargetFromIndex(scope, targetKey);
       return;
     }
     await this.storage.put(chatKey, JSON.stringify(doc), epoch);
-    await this.addTargetToIndex(scope, targetKey, epoch);
+    await this.addTargetToIndex(scope, targetKey);
   }
 
-  private async addTargetToIndex(scope: string, targetKey: string, epoch: number): Promise<void> {
-    const idxKey = offlineOutboxIndexKey(scope);
-    const targets = await this.readTargetsRaw(idxKey);
-    if (!targets.includes(targetKey)) {
-      targets.push(targetKey);
-      await this.storage.put(idxKey, JSON.stringify({ targets }), epoch);
-    }
-  }
-
-  private async removeTargetFromIndex(scope: string, targetKey: string, epoch: number): Promise<void> {
-    const idxKey = offlineOutboxIndexKey(scope);
-    const targets = await this.readTargetsRaw(idxKey);
-    if (targets.includes(targetKey)) {
-      const next = targets.filter((t: string) => t !== targetKey);
-      if (next.length === 0) {
-        await this.storage.remove(idxKey, epoch);
-      } else {
-        await this.storage.put(idxKey, JSON.stringify({ targets: next }), epoch);
+  private async addTargetToIndex(scope: string, targetKey: string): Promise<void> {
+    await this.runIndexSerialized(scope, async (): Promise<void> => {
+      const idxKey = offlineOutboxIndexKey(scope);
+      const epoch = this.revisionOf(idxKey);
+      const targets = await this.readTargetsRaw(idxKey);
+      if (!targets.includes(targetKey)) {
+        targets.push(targetKey);
+        await this.storage.put(idxKey, JSON.stringify({ targets }), epoch);
       }
-    }
+    });
+  }
+
+  private async removeTargetFromIndex(scope: string, targetKey: string): Promise<void> {
+    await this.runIndexSerialized(scope, async (): Promise<void> => {
+      const idxKey = offlineOutboxIndexKey(scope);
+      const epoch = this.revisionOf(idxKey);
+      const targets = await this.readTargetsRaw(idxKey);
+      if (targets.includes(targetKey)) {
+        const next = targets.filter((t: string) => t !== targetKey);
+        if (next.length === 0) {
+          await this.storage.remove(idxKey, epoch);
+        } else {
+          await this.storage.put(idxKey, JSON.stringify({ targets: next }), epoch);
+        }
+      }
+    });
   }
 
   private async readTargetsRaw(idxKey: string): Promise<string[]> {
@@ -324,7 +369,10 @@ export class OfflineOutboxQueue {
 
   async listScopeTargets(scope: string): Promise<string[]> {
     if (!scope) return [];
-    return this.readTargetsRaw(offlineOutboxIndexKey(scope));
+    this.knownScopes.add(scope);
+    return this.runIndexSerialized(scope, async (): Promise<string[]> => {
+      return this.readTargetsRaw(offlineOutboxIndexKey(scope));
+    });
   }
 
   async loadChat(scope: string, targetKey: string, nowMs: number = Date.now()): Promise<OfflineOutboxChatState> {
@@ -491,6 +539,7 @@ export class OfflineOutboxQueue {
         createdAt: cur.createdAt,
         updatedAt: nowMs
       };
+      this.inFlightIds.add(this.queueKey(scope, targetKey) + '\0' + id);
       decoded.doc.items[idx] = updated;
       await this.saveDoc(scope, targetKey, decoded.doc, epoch);
       return updated;
@@ -506,6 +555,7 @@ export class OfflineOutboxQueue {
     nowMs: number = Date.now()
   ): Promise<OfflineOutboxChatState> {
     return this.runSerialized(scope, targetKey, async (epoch: number): Promise<OfflineOutboxChatState> => {
+      this.inFlightIds.delete(this.queueKey(scope, targetKey) + '\0' + id);
       const raw = await this.storage.get(offlineOutboxChatKey(scope, targetKey));
       const decoded = this.decodeDoc(raw, scope, targetKey, nowMs);
       const idx = decoded.doc.items.findIndex((it: OfflineOutboxItem) => it.id === id);
@@ -540,6 +590,10 @@ export class OfflineOutboxQueue {
     return this.runSerialized(scope, targetKey, async (epoch: number): Promise<OfflineOutboxChatState> => {
       const raw = await this.storage.get(offlineOutboxChatKey(scope, targetKey));
       const decoded = this.decodeDoc(raw, scope, targetKey, nowMs);
+      const target = decoded.doc.items.find((it: OfflineOutboxItem) => it.id === id);
+      if (!target || target.status === 'sending') {
+        return { items: decoded.doc.items.slice(), optIn: decoded.doc.optIn };
+      }
       const nextItems = decoded.doc.items.filter((it: OfflineOutboxItem) => it.id !== id);
       if (nextItems.length !== decoded.doc.items.length) {
         decoded.doc.items = nextItems;
@@ -556,10 +610,12 @@ export class OfflineOutboxQueue {
       const targetKey = targets[i];
       await this.runSerialized(scope, targetKey, async (epoch: number): Promise<void> => {
         await this.storage.remove(offlineOutboxChatKey(scope, targetKey), epoch);
-        await this.removeTargetFromIndex(scope, targetKey, epoch);
+        await this.removeTargetFromIndex(scope, targetKey);
       });
     }
-    const idxKey = offlineOutboxIndexKey(scope);
-    await this.storage.remove(idxKey, this.revisionOf(idxKey));
+    await this.runIndexSerialized(scope, async (): Promise<void> => {
+      const idxKey = offlineOutboxIndexKey(scope);
+      await this.storage.remove(idxKey, this.revisionOf(idxKey));
+    });
   }
 }

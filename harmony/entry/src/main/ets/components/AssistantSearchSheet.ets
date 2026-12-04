@@ -372,6 +372,7 @@ export struct AssistantSearchSheet {
     if (this.scope === next) return;
     Haptics.selection();
     this.scope = next;
+    this.localArchiveHits = [];
     this.scheduleLocalArchiveSearch();
     this.scheduleRemoteSearch();
   }
@@ -448,7 +449,7 @@ export struct AssistantSearchSheet {
                     .fontWeight(part.matched ? FontWeight.Bold : FontWeight.Normal)
                     .fontColor(part.matched ? Colors.link : Colors.secondary)
                 },
-                (part: SearchTextPart, idx: number) => JSON.stringify([idx, part.matched, part.text])
+                (part: SearchTextPart, idx: number) => `${idx}:${part.matched ? 1 : 0}:${part.text}`
               )
             }
             .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
@@ -621,7 +622,7 @@ export struct AssistantSearchSheet {
                     .fontWeight(part.matched ? FontWeight.Bold : FontWeight.Normal)
                     .fontColor(part.matched ? Colors.link : Colors.secondary)
                 },
-                (part: SearchTextPart, idx: number) => JSON.stringify([idx, part.matched, part.text])
+                (part: SearchTextPart, idx: number) => `${idx}:${part.matched ? 1 : 0}:${part.text}`
               )
             }
             .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))

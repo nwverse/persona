@@ -6884,7 +6884,7 @@ export struct Conversation {
             OfflineQueueBanner({
               items: this.model.offlineQueueItems,
               connected: this.model.connected,
-              canSendOnline: this.model.canSend() && !this.sending,
+              canSendOnline: this.model.canSendOfflineQueuedNow() && !this.sending,
               optIn: this.model.offlineQueueOptIn,
               canStageDraft: this.canOfflineStageTextDraft(),
               busy: this.model.offlineQueueBusy || this.sending,

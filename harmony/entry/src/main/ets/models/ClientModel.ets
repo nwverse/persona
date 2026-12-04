@@ -4295,7 +4295,7 @@ export class ClientModel {
       }
       await store.stage(scope, entry); staged = true;
       if (admit && !admit() || !this.owns(generation, scope) || this.target() !== target || this.repository !== repo || !draftCurrent() || this.decisionBlocksMessage() || !this.canSend()) { feedback.finish(); this.feedbackChanged(); await store.settle(scope, entry.id, 'failed'); this.activeMessages.delete(entry.id); entry.state = 'failed'; if (this.owns(generation, scope) && this.target() === target) { this.operationState = 'failed'; this.error = 'request_updated'; this.publishMessages(); } return false; }
-      this.localMessages = this.localMessages.concat([entry]); this.publishMessages();
+      this.localMessages = this.localMessages.filter((old: ChatOutboxEntry) => old.id !== entry.id).concat([entry]); this.publishMessages();
       dispatched = true;
       const currentRow = this.sessionRow(row);
       const isAssistant = row.kind === 'conversation' || Wire.bool(currentRow.data(), 'assistant');
@@ -4343,7 +4343,9 @@ export class ClientModel {
         try { await this.completeLocalDelivery(entry, scope, repo); } catch (_) { if (this.owns(generation, scope) && this.target() === target) this.error = 'cache_unavailable'; }
         return true;
       }
-      const pending = error instanceof HttpFailure && error.resultPending, unknown = error instanceof HttpFailure ? error.resultUnknown : dispatched;
+      const preDispatchPendingAction = error instanceof HttpFailure && error.code === 'pending_action';
+      const pending = !preDispatchPendingAction && error instanceof HttpFailure && error.resultPending;
+      const unknown = !preDispatchPendingAction && (error instanceof HttpFailure ? error.resultUnknown : dispatched);
       this.lastDispatchUnknown = pending || unknown;
       this.activeMessages.delete(entry.id); entry.state = pending ? 'pending' : unknown ? 'unknown' : 'failed'; entry.confirmedPending = pending;
       if (staged) { try { await store.settle(scope, entry.id, entry.state); } catch (_) {} }
@@ -6056,18 +6058,21 @@ export class ClientModel {
   async editOfflineQueueItem(id: string): Promise<boolean> {
     const item = this.offlineQueueItems.find((entry: OfflineOutboxItem) => entry.id === id);
     if (!item || item.status === 'sending' || item.receiptState === 'unknown' || item.dispatchedBefore) return false;
+    const mergedDraft = this.draft.trim() ? (item.text + '\n' + this.draft) : item.text;
+    if (utf8Bytes(mergedDraft) > 100000) {
+      this.error = 'chat_attachment_text_too_large';
+      return false;
+    }
     const generation = this.generation, scope = this.scope(), target = this.target();
     try {
       const state = await this.offlineOutbox.remove(scope, target, id);
       if (!this.owns(generation, scope) || this.target() !== target) return false;
       this.offlineQueueItems = state.items;
-      const mergedDraft = this.draft.trim() ? (item.text + '\n' + this.draft) : item.text;
-      if (utf8Bytes(mergedDraft) <= 100000) {
-        this.cancelDraftTimer();
-        this.draft = mergedDraft;
-        this.draftRevision = util.generateRandomUUID();
-        await this.persistDraft().catch(() => {});
-      }
+      if (state.items.some((entry: OfflineOutboxItem) => entry.id === id)) return false;
+      this.cancelDraftTimer();
+      this.draft = mergedDraft;
+      this.draftRevision = util.generateRandomUUID();
+      await this.persistDraft().catch(() => {});
       return true;
     } catch (_) {
       if (this.owns(generation, scope) && this.target() === target) this.error = 'cache_unavailable';
@@ -6100,8 +6105,21 @@ export class ClientModel {
     } catch (_) {}
   }
 
+  private offlineMessagePath(row: ResourceRow): string {
+    return '/api/v1/sessions/' + segment(row.machine) + '/' + segment(row.session || row.id) + '/messages';
+  }
+
+  canSendOfflineQueuedNow(): boolean {
+    if (!this.canSend() || this.demo || !this.selected.id) return false;
+    if (['pending', 'unknown'].includes(this.operationState)) return false;
+    const msgPath = this.offlineMessagePath(this.selected);
+    if (this.operationBlocked(msgPath)) return false;
+    if (this.repository?.mutations?.blocked().some((r: MutationRecord) => r.path === msgPath && r.method === 'POST')) return false;
+    return true;
+  }
+
   async sendOfflineQueueItemNow(id: string): Promise<boolean> {
-    if (!this.connected || this.demo || !this.canSend()) return false;
+    if (!this.connected || this.demo || !this.canSendOfflineQueuedNow()) return false;
     const item = this.offlineQueueItems.find((entry: OfflineOutboxItem) => entry.id === id);
     if (!item || !canManualSendOfflineItem(item, this.connected)) return false;
     const generation = this.generation, scope = this.scope(), target = this.target();
@@ -6141,9 +6159,36 @@ export class ClientModel {
   ): Promise<boolean> {
     if (!this.connected || this.demo || !this.repository || !this.owns(generation, scope)) return false;
     if (!this.capabilities(row).canSend || Wire.bool(row.data(), 'archived') || Wire.bool(row.data(), 'deleted')) return false;
-    if (target === this.target() && (this.decisionBlocksMessage() || !this.canSend())) return false;
+    if (target === this.target() && (this.decisionBlocksMessage() || !this.canSend() || ['pending', 'unknown'].includes(this.operationState))) return false;
 
     const repo = this.repository;
+    const msgPath = this.offlineMessagePath(row);
+    if (this.operationBlocked(msgPath)) return false;
+    if (repo.mutations?.blocked().some((r: MutationRecord) => r.path === msgPath && r.method === 'POST')) return false;
+
+    const draftStore = new ChatDraftStore(this.local);
+    let draftEntries: ChatOutboxEntry[] = [];
+    try {
+      draftEntries = await draftStore.list(scope);
+    } catch (_) {
+      return false;
+    }
+    if (!this.owns(generation, scope) || !this.connected || this.repository !== repo) return false;
+    if (draftEntries.some((entry: ChatOutboxEntry) => entry.target === target && ['pending', 'unknown'].includes(entry.state))) {
+      return false;
+    }
+
+    const hasFailedAttempt =
+      draftEntries.some((entry: ChatOutboxEntry) => entry.id === item.id && entry.state === 'failed') ||
+      repo.mutations?.record(item.id)?.state === 'failed';
+    const dispatchId = hasFailedAttempt ? util.generateRandomUUID() : item.id;
+    if (hasFailedAttempt) {
+      await draftStore.discardEchoed(scope, [item.id]).catch(() => {});
+      if (this.owns(generation, scope) && this.target() === target) {
+        this.localMessages = this.localMessages.filter((entry: ChatOutboxEntry) => entry.id !== item.id);
+      }
+    }
+
     const marked = await this.offlineOutbox.markSending(scope, target, item.id);
     if (!marked) return false;
     if (this.owns(generation, scope) && this.target() === target) {
@@ -6170,11 +6215,11 @@ export class ClientModel {
         '',
         '',
         (): boolean => this.owns(generation, scope) && this.connected && this.target() === target && this.canSend(),
-        item.id
+        dispatchId
       );
       if (!ok) {
-        unknownOutcome = this.lastDispatchUnknown;
-        errorCode = this.error || (unknownOutcome ? 'result_unknown' : 'send_failed');
+        errorCode = this.error || (this.lastDispatchUnknown ? 'result_unknown' : 'send_failed');
+        unknownOutcome = errorCode === 'pending_action' ? false : this.lastDispatchUnknown;
       }
     } else {
       let dispatched = false;
@@ -6186,7 +6231,7 @@ export class ClientModel {
         await repo.send(
           row,
           item.text,
-          item.id,
+          dispatchId,
           '',
           [],
           (): boolean => this.owns(generation, scope) && this.connected && this.repository === repo && this.capabilities(row).canSend,
@@ -6198,8 +6243,12 @@ export class ClientModel {
         );
         ok = true;
       } catch (error) {
-        unknownOutcome = error instanceof HttpFailure ? (error.resultUnknown || error.resultPending) : dispatched;
-        errorCode = error instanceof HttpFailure ? error.code : 'send_failed';
+        errorCode = error instanceof HttpFailure ? error.code : (error instanceof Error && error.message === 'pending_action' ? 'pending_action' : 'send_failed');
+        if (errorCode === 'pending_action') {
+          unknownOutcome = false;
+        } else {
+          unknownOutcome = error instanceof HttpFailure ? (error.resultUnknown || error.resultPending) : dispatched;
+        }
       }
     }
 

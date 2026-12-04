@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { canManualSendOfflineItem } from '../core/OfflineOutboxQueue';
 import type { OfflineOutboxItem } from '../core/OfflineOutboxQueue';
 import { Colors } from '../design/Colors';
@@ -57,42 +58,57 @@ export struct OfflineQueueBanner {
 
   build() {
     Column({ space: Tokens.spaceS }) {
-      Row({ space: Tokens.spaceS }) {
-        SymbolGlyph($r('sys.symbol.clock'))
-          .fontSize('14vp')
-          .fontColor([this.connected ? Colors.link : Colors.secondary])
+      Flex({
+        wrap: FlexWrap.Wrap,
+        justifyContent: FlexAlign.SpaceBetween,
+        alignItems: ItemAlign.Center,
+        alignContent: FlexAlign.Center,
+        space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXs) }
+      }) {
+        Row({ space: Tokens.spaceS }) {
+          SymbolGlyph($r('sys.symbol.clock'))
+            .fontSize('14vp')
+            .fontColor([this.connected ? Colors.link : Colors.secondary])
 
-        Text(this.headerTitle())
-          .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('label'))
-          .maxFontScale(Tokens.typeMaxScale('label'))
-          .fontWeight(FontWeight.Medium)
-          .fontColor(Colors.ink)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .layoutWeight(1)
-
-        if (!this.connected && this.canStageDraft) {
-          Button(tr('offline_queue_stage_button'), { type: ButtonType.Capsule })
-            .constraintSize({ minHeight: 28 })
-            .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('caption'))
-            .maxFontScale(Tokens.typeMaxScale('caption'))
+          Text(this.headerTitle())
+            .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
             .fontWeight(FontWeight.Medium)
-            .fontColor(Colors.onAction)
-            .backgroundColor(Colors.action)
-            .enabled(!this.busy)
-            .onClick(() => {
-              Haptics.tap();
-              this.onStageDraft();
-            })
-            .id('chat.offlineQueue.stage')
+            .fontColor(Colors.ink)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
+        .constraintSize({ minHeight: Tokens.controlBar })
+        .alignItems(VerticalAlign.Center)
 
         if (!this.connected) {
-          Button({ type: ButtonType.Capsule }) {
-            Row({ space: Tokens.spaceXxs }) {
+          Flex({
+            wrap: FlexWrap.Wrap,
+            justifyContent: FlexAlign.End,
+            alignItems: ItemAlign.Center,
+            alignContent: FlexAlign.Center,
+            space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) }
+          }) {
+            if (this.canStageDraft) {
+              Button(tr('offline_queue_stage_button'), { type: ButtonType.Capsule })
+                .constraintSize({ minHeight: Tokens.controlBar })
+                .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.onAction)
+                .backgroundColor(Colors.action)
+                .enabled(!this.busy)
+                .onClick(() => {
+                  Haptics.tap();
+                  this.onStageDraft();
+                })
+                .id('chat.offlineQueue.stage')
+            }
+
+            Button({ type: ButtonType.Capsule }) {
               Text(tr('offline_queue_opt_in_toggle'))
                 .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('caption'))
@@ -100,25 +116,27 @@ export struct OfflineQueueBanner {
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.optIn ? Colors.link : Colors.secondary)
                 .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
             }
+            .constraintSize({ minHeight: Tokens.controlBar })
+            .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+            .backgroundColor(this.optIn ? Colors.selection : Colors.control)
+            .border({
+              width: 0.5,
+              color: this.optIn ? Colors.link : Colors.divider,
+              radius: Tokens.radiusCapsule
+            })
+            .accessibilityText(tr('offline_queue_opt_in_toggle'))
+            .onClick(() => {
+              Haptics.selection();
+              this.onToggleOptIn(!this.optIn);
+            })
+            .id('chat.offlineQueue.optIn')
           }
-          .constraintSize({ minHeight: 28 })
-          .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-          .backgroundColor(this.optIn ? Colors.selection : Colors.control)
-          .border({
-            width: 0.5,
-            color: this.optIn ? Colors.link : Colors.divider,
-            radius: Tokens.radiusCapsule
-          })
-          .onClick(() => {
-            Haptics.selection();
-            this.onToggleOptIn(!this.optIn);
-          })
-          .id('chat.offlineQueue.optIn')
+          .constraintSize({ minHeight: Tokens.controlBar })
         }
       }
       .width('100%')
-      .alignItems(VerticalAlign.Center)
 
       if (this.items.length > 0) {
         Column({ space: Tokens.spaceXs }) {
@@ -151,11 +169,19 @@ export struct OfflineQueueBanner {
                   .maxLines(2)
               }
 
-              Row({ space: Tokens.spaceS }) {
-                Row({ space: Tokens.spaceXxs }) {
+              Flex({
+                wrap: FlexWrap.Wrap,
+                justifyContent: FlexAlign.SpaceBetween,
+                alignItems: ItemAlign.Center,
+                alignContent: FlexAlign.Center,
+                space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXs) }
+              }) {
+                Row({ space: Tokens.spaceXs }) {
                   Toggle({ type: ToggleType.Switch, isOn: item.autoSendOnReconnect })
-                    .width(34)
-                    .height(20)
+                    .width(44)
+                    .height(26)
+                    .responseRegion({ x: 0, y: -9, width: Tokens.controlBar, height: Tokens.controlBar })
+                    .accessibilityText(tr('offline_queue_auto_send'))
                     .enabled(this.canAutoToggle(item) && !this.busy)
                     .onChange((isOn: boolean) => {
                       if (isOn !== item.autoSendOnReconnect) {
@@ -170,66 +196,74 @@ export struct OfflineQueueBanner {
                     .minFontScale(Tokens.typeMinScale('caption'))
                     .maxFontScale(Tokens.typeMaxScale('caption'))
                     .fontColor(Colors.secondary)
-                    .maxLines(1)
+                    .maxLines(2)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                 }
-                .layoutWeight(1)
+                .constraintSize({ minHeight: Tokens.controlBar })
                 .alignItems(VerticalAlign.Center)
 
-                if (item.status !== 'sending' && item.receiptState !== 'unknown' && !item.dispatchedBefore) {
-                  Button(tr('edit'), { type: ButtonType.Capsule })
-                    .constraintSize({ minHeight: 26 })
-                    .padding({ left: 8, right: 8, top: 2, bottom: 2 })
-                    .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-                    .minFontScale(Tokens.typeMinScale('caption'))
-                    .maxFontScale(Tokens.typeMaxScale('caption'))
-                    .fontColor(Colors.link)
-                    .backgroundColor(Colors.control)
-                    .enabled(!this.busy)
-                    .onClick(() => {
-                      Haptics.tap();
-                      this.onEditItem(item.id);
-                    })
-                    .id('chat.offlineQueue.edit.' + item.id)
-                }
+                Flex({
+                  wrap: FlexWrap.Wrap,
+                  justifyContent: FlexAlign.End,
+                  alignItems: ItemAlign.Center,
+                  alignContent: FlexAlign.Center,
+                  space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) }
+                }) {
+                  if (item.status !== 'sending' && item.receiptState !== 'unknown' && !item.dispatchedBefore) {
+                    Button(tr('edit'), { type: ButtonType.Capsule })
+                      .constraintSize({ minHeight: Tokens.controlBar })
+                      .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+                      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontColor(Colors.link)
+                      .backgroundColor(Colors.control)
+                      .enabled(!this.busy)
+                      .onClick(() => {
+                        Haptics.tap();
+                        this.onEditItem(item.id);
+                      })
+                      .id('chat.offlineQueue.edit.' + item.id)
+                  }
 
-                if (item.status !== 'sending') {
-                  Button(tr('remove'), { type: ButtonType.Capsule })
-                    .constraintSize({ minHeight: 26 })
-                    .padding({ left: 8, right: 8, top: 2, bottom: 2 })
-                    .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-                    .minFontScale(Tokens.typeMinScale('caption'))
-                    .maxFontScale(Tokens.typeMaxScale('caption'))
-                    .fontColor(Colors.danger)
-                    .backgroundColor(Colors.control)
-                    .enabled(!this.busy)
-                    .onClick(() => {
-                      Haptics.tap();
-                      this.onRemoveItem(item.id);
-                    })
-                    .id('chat.offlineQueue.remove.' + item.id)
-                }
+                  if (item.status !== 'sending') {
+                    Button(tr('remove'), { type: ButtonType.Capsule })
+                      .constraintSize({ minHeight: Tokens.controlBar })
+                      .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+                      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontColor(Colors.danger)
+                      .backgroundColor(Colors.control)
+                      .enabled(!this.busy)
+                      .onClick(() => {
+                        Haptics.tap();
+                        this.onRemoveItem(item.id);
+                      })
+                      .id('chat.offlineQueue.remove.' + item.id)
+                  }
 
-                if (canManualSendOfflineItem(item, this.connected) && this.canSendOnline) {
-                  Button(tr('offline_queue_send_now'), { type: ButtonType.Capsule })
-                    .constraintSize({ minHeight: 26 })
-                    .padding({ left: 10, right: 10, top: 2, bottom: 2 })
-                    .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-                    .minFontScale(Tokens.typeMinScale('caption'))
-                    .maxFontScale(Tokens.typeMaxScale('caption'))
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(Colors.onAction)
-                    .backgroundColor(Colors.action)
-                    .enabled(!this.busy)
-                    .onClick(() => {
-                      Haptics.impactMedium();
-                      this.onSendNow(item.id);
-                    })
-                    .id('chat.offlineQueue.send.' + item.id)
+                  if (canManualSendOfflineItem(item, this.connected) && this.canSendOnline) {
+                    Button(tr('offline_queue_send_now'), { type: ButtonType.Capsule })
+                      .constraintSize({ minHeight: Tokens.controlBar })
+                      .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+                      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(Colors.onAction)
+                      .backgroundColor(Colors.action)
+                      .enabled(!this.busy)
+                      .onClick(() => {
+                        Haptics.impactMedium();
+                        this.onSendNow(item.id);
+                      })
+                      .id('chat.offlineQueue.send.' + item.id)
+                  }
                 }
+                .constraintSize({ minHeight: Tokens.controlBar })
               }
               .width('100%')
-              .alignItems(VerticalAlign.Center)
             }
             .width('100%')
             .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })

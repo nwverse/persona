@@ -1005,8 +1005,10 @@ export class HubTransport {
     const entry: QueuedSendEntry = { id: admission.frameId, bytes: payload.slice(), cancelled: false };
     this.queuedEntries.set(entry.id, entry);
     const send = async (): Promise<void> => {
+      if (this.closed || this.streamNetwork && !this.streamNetwork.current() && opcode !== 8 || this.closing && opcode !== 8 || generation !== this.generation || tls !== this.tlsSocket || tcp !== this.tcpSocket || this.proxy && !this.proxy.isCurrent()) {
+        throw new Error('connection_closed');
+      }
       if (entry.cancelled || !this.backpressure.beginDispatch(entry.id)) return;
-      if (this.closed || this.closing && opcode !== 8 || this.proxy && !this.proxy.isCurrent()) throw new Error('connection_closed');
       const copied = entry.bytes;
       const random = await cryptoFramework.createRandom().generateRandom(4);
       if (this.closed || this.streamNetwork && !this.streamNetwork.current() && opcode!==8 || this.closing && opcode !== 8 || generation !== this.generation || tls !== this.tlsSocket || tcp !== this.tcpSocket || this.proxy && !this.proxy.isCurrent()) throw new Error('connection_closed');
