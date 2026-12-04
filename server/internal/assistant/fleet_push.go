@@ -370,6 +370,8 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	// Decided once on the words the push would carry (exitPolicy), for the push and its Feishu card alike.
 	bg, l, space := context.Background(), s.lang(context.Background()), spaceOf(sess)
 	head, text := doneAlertIn(l, sess, false)
+	// Marked before a redaction rewrites the words: a question, a cut-off (⚠️) or a blocked (⏳) turn is the owner's.
+	needsOwner := sess.AwaitsReply || sess.State == proto.StateNeedsYou || strings.HasPrefix(head, "⚠️") || strings.HasPrefix(head, "⏳")
 	if report && strings.HasPrefix(head, "⚠️") && s.briefOf(id) != nil && !s.trackPolicy(bg, space).Redact {
 		return // the scheduled-run watcher sends the one fixed-facts fallback, not this model error
 	}
@@ -419,6 +421,7 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 			space:      space,
 			spaceKnown: true, // the conversation is listed: its space is told
 			at:         time.Now(),
+			needsOwner: needsOwner,
 		}
 		if run, ok := s.scheduleRunForSession(bg, machine, id, start, time.Now().UTC()); ok {
 			entry.runID = run.ID

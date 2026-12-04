@@ -10,10 +10,48 @@ import { decodeScreenPatch } from '../platform/ScreenDecode';
 import { RFBCredentials } from '../core/RFBAuth';
 import { RFBOwnerLease } from '../core/RFBOwnerLease';
 import { ScreenCredentialStore } from '../platform/ScreenCredentialStore';
+import {
+  canConnectVnc,
+  defaultScreenAccount,
+  generateScreenPairToken,
+  isLinuxOs,
+  isMacOs,
+  machineDesktopPath,
+  machineOsFromData,
+  parseMachineDesktop,
+  screenConnectPort,
+  screenRelayPath
+} from '../core/MachineDesktop';
+import {
+  KEYSYM_COMMAND,
+  KEYSYM_CONTROL,
+  KEYSYM_RETURN,
+  KEYSYM_SHIFT
+} from '../core/ScreenTrackpad';
+import {
+  buildPhoneScreenBody,
+  parsePhoneScreenReply,
+  phoneScreenAspectWithinTolerance,
+  phoneScreenErrorKey,
+  phoneScreenPath,
+  replacePhoneScreenDisplay
+} from '../core/PhoneScreenModel';
+import type {
+  PhoneScreenDisplay,
+  PhoneScreenPhase,
+  PhoneScreenWindow
+} from '../core/PhoneScreenModel';
+import {
+  machineComputerActionPath,
+  machineComputerClipboardPath,
+  machineComputerPath,
+  parseMachineComputer
+} from '../core/MachineOps';
 
 const KEY_BATCH_SIZE: number = 256;
 // macOS Screen Sharing accepts pointer events before it reliably accepts keys after sign-in.
 const KEYBOARD_SETTLE_MS: number = 3500;
+const UNLOCK_WAKE_PAUSE_MS: number = 800;
 const MAX_PRELUDE_BYTES: number = 2 * 1024 * 1024;
 const SCREEN_RESPONSE_TIMEOUT_MS: number = 20000;
 const FRAME_INTERVAL_MS: number = 16;
@@ -44,6 +82,19 @@ export class ComputerScreen {
   @Trace clipboard: string = '';
   @Trace controlling: boolean = false;
   @Trace keyboardInputFailed: boolean = false;
+  @Trace isLinuxDesktop: boolean = false;
+  @Trace vncPort: number = 5900;
+  @Trace computerLocked: boolean = false;
+  @Trace unlocking: boolean = false;
+  @Trace locking: boolean = false;
+  @Trace phoneScreenSupported: boolean = false;
+  @Trace phoneScreenPermission: string = '';
+  @Trace phoneScreenPhase: PhoneScreenPhase = 'off';
+  @Trace phoneScreenWindows: PhoneScreenWindow[] = [];
+  @Trace phoneScreenPlaced: PhoneScreenWindow | undefined = undefined;
+  @Trace phoneScreenErrorKey: string = '';
+  @Trace phoneScreenLoadingWindows: boolean = false;
+  @Trace phoneScreenPlacingId: string = '';
 
   private parent: ClientModel | undefined;
   private owner: ClientModel | undefined;
@@ -74,12 +125,20 @@ export class ComputerScreen {
   private machineUID: string = '';
   private machineManager: string = '';
   private skipSaved: boolean = false;
+  private pairToken: string = '';
+  private autoUnlockPending: boolean = false;
+  private phoneScreenStartedW: number = 0;
+  private phoneScreenStartedH: number = 0;
+  private phoneScreenDisplay: PhoneScreenDisplay | null = null;
+  private phoneScreenDisplays: PhoneScreenDisplay[] = [];
+  private machineDisplayRows: ScreenDisplay[] = [];
 
   constructor() {}
 
-  async open(parent: ClientModel, row: ResourceRow, rejectedSaved: boolean = false): Promise<void> {
+  async open(parent: ClientModel, row: ResourceRow, rejectedSaved: boolean = false, autoUnlock: boolean = false): Promise<void> {
     this.close();
     this.skipSaved = rejectedSaved;
+    this.autoUnlockPending = autoUnlock;
     if (rejectedSaved) this.loginNotice = 'computer_screen_saved_rejected';
     this.parent = parent;
     this.row = row;
@@ -106,8 +165,11 @@ export class ComputerScreen {
         return;
       }
       const machine: ResourceRow | undefined = ResourceRow.ownedMachine(owner.machines, row.id, owner.profile.id, owner.profile.manager);
-      if (!machine || !this.isMac(machine) || !this.machineCanConnect(machine)) {
-        this.fail(attempt, this.isMac(machine || row) ? 'computer_screen_screen_unavailable' : 'computer_screen_not_mac');
+      const targetMachine = machine || row;
+      const mac = this.isMac(targetMachine);
+      const linux = this.isLinux(targetMachine);
+      if (!machine || (!mac && !linux) || !this.machineCanConnect(machine)) {
+        this.fail(attempt, (mac || linux) ? 'computer_screen_screen_unavailable' : 'computer_screen_not_mac');
         return;
       }
 
@@ -125,14 +187,46 @@ export class ComputerScreen {
       const lease: RFBOwnerLease = new RFBOwnerLease((): boolean => this.isCurrent(attempt));
       this.lease = lease;
 
-      const response: Record<string, Object> = await repository.call('/api/v1/machines/' + segment(row.id) + '/computer');
-      if (!this.isCurrent(attempt)) return;
-      if (!Wire.bool(response, 'screen_sharing')) {
-        this.fail(attempt, 'computer_screen_sharing_off');
-        return;
+      this.isLinuxDesktop = linux && !mac;
+      let machineDisplays: ScreenDisplay[] = [];
+      let streamPath: string = '';
+
+      if (this.isLinuxDesktop) {
+        const response: Record<string, Object> = await repository.call(machineDesktopPath(row.id));
+        if (!this.isCurrent(attempt)) return;
+        const desktop = parseMachineDesktop(response);
+        if (!desktop.vnc) {
+          this.fail(attempt, 'computer_screen_sharing_off');
+          return;
+        }
+        if (!desktop.signsIn) {
+          this.fail(attempt, 'computer_screen_unsupported');
+          return;
+        }
+        this.vncPort = screenConnectPort(true, desktop);
+        this.pairToken = '';
+        this.computerLocked = false;
+        this.phoneScreenSupported = false;
+        this.phoneScreenPermission = '';
+        streamPath = screenRelayPath(row.id, this.vncPort);
+      } else {
+        const response: Record<string, Object> = await repository.call(machineComputerPath(row.id));
+        if (!this.isCurrent(attempt)) return;
+        if (!Wire.bool(response, 'screen_sharing')) {
+          this.fail(attempt, 'computer_screen_sharing_off');
+          return;
+        }
+        const comp = parseMachineComputer(response);
+        this.computerLocked = comp.desktop === 'locked';
+        this.phoneScreenSupported = comp.phone_screen_version > 0;
+        this.phoneScreenPermission = comp.phone_screen_permission;
+        this.vncPort = 5900;
+        this.pairToken = generateScreenPairToken();
+        machineDisplays = ScreenDisplays.machine(response);
+        this.machineDisplayRows = machineDisplays;
+        streamPath = screenRelayPath(row.id, 5900, this.pairToken);
       }
 
-      const streamPath: string = '/api/v1/machines/' + segment(row.id) + '/ports/5900/connect';
       const stream: HubTransport = repository.transport.stream(streamPath);
       this.stream = stream;
       const pendingRFB: ArrayBuffer[] = [];
@@ -145,11 +239,16 @@ export class ComputerScreen {
       );
       this.client = client;
       client.decodePatch = decodeScreenPatch;
-      const machineDisplays = ScreenDisplays.machine(response);
       client.chooseView = (width: number, height: number, screens: RFBScreenInfo[]): RFBRegion | undefined => {
         if (!this.isCurrent(attempt)) return undefined;
-        const available = ScreenDisplays.layout(width, height, screens, machineDisplays);
-        const selected = available.find((d: ScreenDisplay) => d.key === this.selectedDisplay) || available[0];
+        const activeDisplays = this.phoneScreenPhase === 'on' && this.phoneScreenDisplays.length > 0
+          ? this.phoneScreenDisplaysAsScreenDisplays()
+          : machineDisplays;
+        const available = ScreenDisplays.layout(width, height, screens, activeDisplays);
+        const preferredKey = this.phoneScreenPhase === 'on' && this.phoneScreenDisplay
+          ? String(this.phoneScreenDisplay.id)
+          : this.selectedDisplay;
+        const selected = available.find((d: ScreenDisplay) => d.key === preferredKey) || available[0];
         this.displays = available;
         this.selectedDisplay = selected?.key || '';
         return selected;
@@ -212,6 +311,16 @@ export class ComputerScreen {
   }
 
   close(): void {
+    if (this.phoneScreenPhase !== 'off' && this.pairToken && this.repository && this.row) {
+      const repo = this.repository;
+      const machineId = this.row.id;
+      const pair = this.pairToken;
+      repo.transport.request(
+        phoneScreenPath(machineId),
+        'POST',
+        JSON.stringify(buildPhoneScreenBody(pair, 'stop'))
+      ).catch((): void => {});
+    }
     this.visible = false;
     this.attempt++;
     this.keysReadyAt = 0;
@@ -224,6 +333,26 @@ export class ComputerScreen {
     this.machineManager = '';
     this.loginRemembered = false;
     this.loginNotice = '';
+    this.pairToken = '';
+    this.autoUnlockPending = false;
+    this.isLinuxDesktop = false;
+    this.vncPort = 5900;
+    this.computerLocked = false;
+    this.unlocking = false;
+    this.locking = false;
+    this.phoneScreenSupported = false;
+    this.phoneScreenPermission = '';
+    this.phoneScreenPhase = 'off';
+    this.phoneScreenWindows = [];
+    this.phoneScreenPlaced = undefined;
+    this.phoneScreenErrorKey = '';
+    this.phoneScreenLoadingWindows = false;
+    this.phoneScreenPlacingId = '';
+    this.phoneScreenStartedW = 0;
+    this.phoneScreenStartedH = 0;
+    this.phoneScreenDisplay = null;
+    this.phoneScreenDisplays = [];
+    this.machineDisplayRows = [];
     this.clearResponseTimer();
     this.socketReady = false;
     this.lastFrameAt = 0;
@@ -259,6 +388,11 @@ export class ComputerScreen {
   hide(): void { this.close(); }
 
   isLive(): boolean { return this.phase === 'live' && this.isCurrent(this.attempt); }
+
+  defaultAccount(): string {
+    if (!this.row || this.isLinuxDesktop) return '';
+    return defaultScreenAccount(Wire.text(this.row.data(), 'home'));
+  }
 
   validateOwner(): boolean {
     if (!this.visible) return false;
@@ -313,6 +447,32 @@ export class ComputerScreen {
     this.waitForFrame(this.attempt);
   }
 
+  private phoneScreenDisplaysAsScreenDisplays(): ScreenDisplay[] {
+    const rawDisplays: Record<string, Object>[] = this.phoneScreenDisplays.map((d: PhoneScreenDisplay): Record<string, Object> =>
+      Wire.payload(['id', 'x', 'y', 'width', 'height', 'main', 'scale'], [d.id, d.x, d.y, d.width, d.height, d.main, d.scale])
+    );
+    return ScreenDisplays.machine(Wire.payload(['displays'], [rawDisplays]));
+  }
+
+  private applyPhoneScreenDisplayCrop(): void {
+    if (!this.client || !this.phoneScreenDisplay || !this.isLive()) return;
+    const rawList = this.phoneScreenDisplays.length > 0 ? this.phoneScreenDisplays : [this.phoneScreenDisplay];
+    const pseudoDisplays = ScreenDisplays.machine(Wire.payload(['displays'], [
+      rawList.map((d: PhoneScreenDisplay): Record<string, Object> =>
+        Wire.payload(['id', 'x', 'y', 'width', 'height', 'main', 'scale'], [d.id, d.x, d.y, d.width, d.height, d.main, d.scale])
+      )
+    ]));
+    const available = ScreenDisplays.layout(this.remoteWidth, this.remoteHeight, [], pseudoDisplays);
+    const key = String(this.phoneScreenDisplay.id);
+    this.selectedDisplay = key;
+    const target = available.find((d: ScreenDisplay) => d.key === key);
+    if (target) {
+      this.displays = available;
+      this.client.selectView(target);
+      this.waitForFrame(this.attempt);
+    }
+  }
+
   /** The framebuffer pixel under a point of the viewer, within the display it shows; [] outside the picture. */
   private pointInView(x: number, y: number, viewWidth: number, viewHeight: number): number[] {
     const view = this.client?.framebuffer.view;
@@ -356,13 +516,17 @@ export class ComputerScreen {
     }
     const sx=this.remoteWidth/(r-x),sy=this.remoteHeight/(b-y);
     const macScale=sx>0 && sy>0 && Math.abs(sx/sy-1)<=.02 ? Math.max(1,Math.min(4,sx)) : 1;
-    return Math.max(view.width/width,view.height/height)/macScale; // the framebuffer's pixels per display point stay the same in one display's view
+    return Math.max(view.width/width,view.height/height)/macScale;
   }
 
   pointerAt(x: number, y: number, buttons: number): boolean {
     const view = this.client?.framebuffer.view;
     if (!view || !this.hasFrame || !this.controlAllowed() || !(x >= 0 && x < 1 && y >= 0 && y < 1)) return false;
     return this.client?.pointer(view.x + Math.floor(x * view.width), view.y + Math.floor(y * view.height), buttons) || false;
+  }
+
+  centerPointer(): boolean {
+    return this.pointerAt(0.5, 0.5, 0);
   }
 
   releasePointer(): void { if (this.controlAllowed()) this.client?.releasePointer(); }
@@ -393,19 +557,290 @@ export class ComputerScreen {
     });
   }
 
-  sendText(text: string): Promise<boolean> {
+  pressWithModifiers(keysym: number, modifiers: number[]): Promise<boolean> {
+    return this.enqueueInput(async (): Promise<boolean> => {
+      if (!this.client) return false;
+      if (modifiers.length === 0) return this.client.pressKey(keysym);
+      return this.client.pressWithModifiers(keysym, modifiers);
+    });
+  }
+
+  sendText(text: string, modifiers: number[] = []): Promise<boolean> {
     return this.enqueueInput(async (current: () => boolean): Promise<boolean> => {
       if (!text || !this.client || !this.repository || !this.row) return false;
       if (!/[^\x00-\xff]/.test(text)) {
+        if (modifiers.length > 0) {
+          for (let i = 0; i < text.length; i++) {
+            const code = text.charCodeAt(i);
+            const keysym = code === 10 || code === 13 ? KEYSYM_RETURN : code === 9 ? 0xff09 : code;
+            if (!this.client.pressWithModifiers(keysym, modifiers)) return false;
+          }
+          return true;
+        }
         for (let at: number = 0; at < text.length; at += KEY_BATCH_SIZE) {
           if (!this.client.typeText(text.slice(at, at + KEY_BATCH_SIZE))) return false;
         }
         return true;
       }
-      await this.repository.transport.request('/api/v1/machines/' + segment(this.row.id) + '/computer/clipboard',
+      if (this.isLinuxDesktop) {
+        if (!this.client.sendClientCutText(text)) return false;
+        return current() && this.client.pressWithModifiers(0x76, [KEYSYM_CONTROL]);
+      }
+      await this.repository.transport.request(machineComputerClipboardPath(this.row.id),
         'POST', JSON.stringify(Wire.payload(['text'], [text])));
-      return current() && this.client.pressWithModifiers(0x76, [0xffeb]);
+      return current() && this.client.pressWithModifiers(0x76, [KEYSYM_COMMAND]);
     });
+  }
+
+  /** Reads remote clipboard via `/computer/clipboard` on Mac (fallback: RFB ServerCutText). */
+  async readRemoteClipboard(): Promise<string> {
+    if (!this.isCurrent(this.attempt) || !this.row) return '';
+    if (!this.isLinuxDesktop && this.repository) {
+      try {
+        const res = await this.repository.call(machineComputerClipboardPath(this.row.id));
+        const text = Wire.text(res, 'text');
+        if (text) {
+          this.clipboard = text;
+          return text;
+        }
+      } catch (_) { /* Fallback to RFB ServerCutText below. */ }
+    }
+    return this.clipboard;
+  }
+
+  /** Sends text to remote clipboard (`POST /computer/clipboard` or RFB ClientCutText) and optionally pastes. */
+  async writeRemoteClipboard(text: string, andPaste: boolean): Promise<boolean> {
+    if (!text || !this.isCurrent(this.attempt) || !this.row) return false;
+    if (this.isLinuxDesktop) {
+      if (!this.client) return false;
+      if (!this.controlAllowed() && !this.grantControl()) return false;
+      if (!this.client.sendClientCutText(text)) return false;
+      if (!andPaste) return true;
+      return this.pressWithModifiers(0x76, [KEYSYM_CONTROL]);
+    }
+    if (!this.repository) return false;
+    try {
+      await this.repository.transport.request(
+        machineComputerClipboardPath(this.row.id),
+        'POST',
+        JSON.stringify(Wire.payload(['text'], [text]))
+      );
+      if (!andPaste) return true;
+      if (!this.controlAllowed()) return true;
+      return await this.pressWithModifiers(0x76, [KEYSYM_COMMAND]);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /** Locks the Mac display via `POST /api/v1/machines/{mid}/computer/lock`. */
+  async lockComputer(): Promise<boolean> {
+    if (this.isLinuxDesktop || !this.repository || !this.row || !this.isCurrent(this.attempt) || this.locking) {
+      return false;
+    }
+    const attempt = this.attempt;
+    this.locking = true;
+    try {
+      const raw = await this.repository.transport.request(machineComputerActionPath(this.row.id, 'lock'), 'POST', '{}');
+      if (!this.isCurrent(attempt)) return false;
+      const parsed = parseMachineComputer(Wire.parse(raw));
+      this.computerLocked = parsed.desktop === 'locked' || true;
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      if (this.attempt === attempt) this.locking = false;
+    }
+  }
+
+  /**
+   * One-Tap Unlock (`apple/Modules/ScreenShare/VNCPage.swift:1150`):
+   * Wakes lock screen with Shift, pauses 800ms, types kept login password + Return over RFB,
+   * and posts audit-only `POST /api/v1/machines/{mid}/computer/unlocking` with an empty body.
+   */
+  async unlockWithKeptPassword(overridePassword?: string, wakePauseMs: number = UNLOCK_WAKE_PAUSE_MS): Promise<boolean> {
+    if (this.isLinuxDesktop || !this.isLive() || !this.row || this.unlocking) return false;
+    const attempt = this.attempt;
+    this.unlocking = true;
+    let password = overridePassword || '';
+    try {
+      if (!password && this.loginStore) {
+        const saved = await this.loginStore.load();
+        if (saved) {
+          password = saved.password;
+          saved.account = '';
+          saved.password = '';
+        }
+      }
+      if (!password || !this.isCurrent(attempt)) return false;
+      if (!this.controlAllowed() && !this.grantControl()) return false;
+      const typed = await this.enqueueInput(async (current: () => boolean): Promise<boolean> => {
+        if (!this.client) return false;
+        if (!this.client.pressKey(KEYSYM_SHIFT)) return false;
+        if (wakePauseMs > 0) {
+          await new Promise<void>((resolve): void => { setTimeout(resolve, wakePauseMs); });
+        }
+        if (!current() || !this.client) return false;
+        for (let at = 0; at < password.length; at += KEY_BATCH_SIZE) {
+          if (!this.client.typeText(password.slice(at, at + KEY_BATCH_SIZE))) return false;
+        }
+        return current() && this.client.pressKey(KEYSYM_RETURN);
+      });
+      if (!typed || !this.isCurrent(attempt)) return false;
+      this.computerLocked = false;
+      if (this.repository && this.row) {
+        this.repository.transport.request(machineComputerActionPath(this.row.id, 'unlocking'), 'POST', '')
+          .catch((): void => {});
+      }
+      return true;
+    } finally {
+      password = '';
+      if (this.attempt === attempt) this.unlocking = false;
+    }
+  }
+
+  /** Starts Phone Screen portrait virtual display bound to this RFB stream's `pair` token. */
+  async startPhoneScreen(width: number, height: number): Promise<boolean> {
+    const w = Math.round(width), h = Math.round(height);
+    if (this.isLinuxDesktop || !this.isLive() || !this.repository || !this.row || !this.pairToken || w <= 0 || h <= 0) {
+      return false;
+    }
+    if (this.phoneScreenPhase !== 'off' &&
+      phoneScreenAspectWithinTolerance(this.phoneScreenStartedW, this.phoneScreenStartedH, w, h)) {
+      return this.phoneScreenPhase === 'on';
+    }
+    const attempt = this.attempt;
+    this.phoneScreenStartedW = w;
+    this.phoneScreenStartedH = h;
+    this.phoneScreenPhase = 'starting';
+    this.phoneScreenErrorKey = '';
+    try {
+      const rawText = await this.repository.transport.request(
+        phoneScreenPath(this.row.id),
+        'POST',
+        JSON.stringify(buildPhoneScreenBody(this.pairToken, 'start', w, h))
+      );
+      if (!this.isCurrent(attempt)) return false;
+      const reply = parsePhoneScreenReply(Wire.parse(rawText));
+      if (!reply.display) {
+        this.phoneScreenPhase = 'failed';
+        this.phoneScreenErrorKey = phoneScreenErrorKey('');
+        return false;
+      }
+      this.phoneScreenDisplay = reply.display;
+      this.phoneScreenDisplays = reply.displays.length > 0 ? reply.displays : [reply.display];
+      this.phoneScreenPhase = 'on';
+      this.applyPhoneScreenDisplayCrop();
+      return true;
+    } catch (err) {
+      if (!this.isCurrent(attempt)) return false;
+      const code = err instanceof HttpFailure ? err.code : '';
+      this.phoneScreenPhase = 'failed';
+      this.phoneScreenErrorKey = phoneScreenErrorKey(code);
+      return false;
+    }
+  }
+
+  /** Lists Mac windows available for Phone Screen placement (`op: "windows"`). */
+  async loadPhoneScreenWindows(): Promise<PhoneScreenWindow[]> {
+    if (this.phoneScreenPhase !== 'on' || !this.repository || !this.row || !this.pairToken) {
+      return [];
+    }
+    const attempt = this.attempt;
+    this.phoneScreenLoadingWindows = true;
+    this.phoneScreenErrorKey = '';
+    try {
+      const rawText = await this.repository.transport.request(
+        phoneScreenPath(this.row.id),
+        'POST',
+        JSON.stringify(buildPhoneScreenBody(this.pairToken, 'windows'))
+      );
+      if (!this.isCurrent(attempt)) return [];
+      const reply = parsePhoneScreenReply(Wire.parse(rawText));
+      this.phoneScreenWindows = reply.windows;
+      const currentPlaced = reply.windows.find((w: PhoneScreenWindow) => w.placed);
+      if (currentPlaced) this.phoneScreenPlaced = currentPlaced;
+      return reply.windows;
+    } catch (err) {
+      if (this.isCurrent(attempt)) {
+        const code = err instanceof HttpFailure ? err.code : '';
+        this.phoneScreenErrorKey = phoneScreenErrorKey(code);
+      }
+      return [];
+    } finally {
+      if (this.attempt === attempt) this.phoneScreenLoadingWindows = false;
+    }
+  }
+
+  /** Places a Mac window onto the Phone Screen virtual display (`op: "place"`). */
+  async placePhoneScreenWindow(win: PhoneScreenWindow): Promise<boolean> {
+    if (this.phoneScreenPhase !== 'on' || !this.repository || !this.row || !this.pairToken) {
+      return false;
+    }
+    const attempt = this.attempt;
+    this.phoneScreenPlacingId = win.id;
+    this.phoneScreenErrorKey = '';
+    try {
+      const rawText = await this.repository.transport.request(
+        phoneScreenPath(this.row.id),
+        'POST',
+        JSON.stringify(buildPhoneScreenBody(this.pairToken, 'place', 0, 0, win.pid, win.window))
+      );
+      if (!this.isCurrent(attempt)) return false;
+      const reply = parsePhoneScreenReply(Wire.parse(rawText));
+      if (reply.displays.length > 0) {
+        this.phoneScreenDisplays = reply.displays;
+      } else if (reply.display) {
+        this.phoneScreenDisplays = replacePhoneScreenDisplay(this.phoneScreenDisplays, reply.display);
+      }
+      if (reply.display) {
+        this.phoneScreenDisplay = reply.display;
+        this.applyPhoneScreenDisplayCrop();
+      }
+      this.phoneScreenPlaced = reply.placed || win;
+      return true;
+    } catch (err) {
+      if (this.isCurrent(attempt)) {
+        const code = err instanceof HttpFailure ? err.code : '';
+        this.phoneScreenErrorKey = phoneScreenErrorKey(code);
+      }
+      return false;
+    } finally {
+      if (this.attempt === attempt) this.phoneScreenPlacingId = '';
+    }
+  }
+
+  /** Stops Phone Screen mode (`op: "stop"`), returning Mac windows to their original display. */
+  async stopPhoneScreen(): Promise<void> {
+    const wasActive = this.phoneScreenPhase !== 'off';
+    const pair = this.pairToken;
+    const repo = this.repository;
+    const row = this.row;
+    this.phoneScreenPhase = 'off';
+    this.phoneScreenDisplay = null;
+    this.phoneScreenDisplays = [];
+    this.phoneScreenPlaced = undefined;
+    this.phoneScreenWindows = [];
+    this.phoneScreenErrorKey = '';
+    this.phoneScreenStartedW = 0;
+    this.phoneScreenStartedH = 0;
+    if (wasActive && this.isLive() && this.client && this.machineDisplayRows.length > 0) {
+      const restored = ScreenDisplays.layout(this.remoteWidth, this.remoteHeight, [], this.machineDisplayRows);
+      if (restored.length > 0) {
+        this.displays = restored;
+        this.selectedDisplay = restored[0].key;
+        this.client.selectView(restored[0]);
+      }
+    }
+    if (wasActive && pair && repo && row) {
+      try {
+        await repo.transport.request(
+          phoneScreenPath(row.id),
+          'POST',
+          JSON.stringify(buildPhoneScreenBody(pair, 'stop'))
+        );
+      } catch (_) { /* Best effort cleanup; stream close also ends Phone Screen on the node. */ }
+    }
   }
 
   presentationSource(): RFBFramebuffer | undefined {
@@ -446,7 +881,7 @@ export class ComputerScreen {
       return false;
     }
     const cleanAccount: string = account.trim();
-    if (!cleanAccount || cleanAccount.length > 256 || password.length === 0 || password.length > 256) return false;
+    if (!canConnectVnc(cleanAccount, password, this.isLinuxDesktop)) return false;
     this.credentialAnswer = undefined;
     this.credentialsRequested = false;
     this.phase = 'authenticating';
@@ -492,7 +927,8 @@ export class ComputerScreen {
     if (!this.isCurrent(attempt)) { if (attempt === this.attempt) this.close(); return; }
     if (this.phase === 'failed' || this.phase === 'auth_failed' || this.phase === 'sharing_off' || this.phase === 'closed') return;
     if (phase === 'live') {
-      if (this.phase !== 'live') {
+      const wasLive = this.phase === 'live';
+      if (!wasLive) {
         this.keysReadyAt = Date.now() + KEYBOARD_SETTLE_MS;
         this.acceptedLogin(attempt);
       }
@@ -500,10 +936,13 @@ export class ComputerScreen {
       this.waitForFrame(attempt);
       this.remoteWidth = this.client?.framebuffer.width || 0;
       this.remoteHeight = this.client?.framebuffer.height || 0;
+      if (!wasLive && this.autoUnlockPending && !this.isLinuxDesktop) {
+        this.autoUnlockPending = false;
+        this.unlockWithKeptPassword().catch((): void => {});
+      }
       return;
     }
     if (phase === 'credentials') {
-      // The credential callback publishes the form only after looking for this Mac's saved login.
       return;
     }
     if (phase === 'connecting') {
@@ -561,6 +1000,7 @@ export class ComputerScreen {
     this.attempt++;
     this.rememberOnSuccess = undefined;
     this.savedAttempt = undefined;
+    this.autoUnlockPending = false;
     this.clearResponseTimer();
     this.phase = messageKey === 'computer_screen_sharing_off' ? 'sharing_off' : messageKey === 'computer_screen_auth_failed' ? 'auth_failed' : 'failed';
     this.messageKey = messageKey;
@@ -618,9 +1058,10 @@ export class ComputerScreen {
   }
 
   private isMac(machine: ResourceRow): boolean {
-    const data: Record<string, Object> = machine.data();
-    const system: Record<string, Object> = Wire.object(data, 'system');
-    const os: string = Wire.text(data, 'os', Wire.text(system, 'os'));
-    return !os || os === 'mac' || os === 'darwin';
+    return isMacOs(machineOsFromData(machine.data()));
+  }
+
+  private isLinux(machine: ResourceRow): boolean {
+    return isLinuxOs(machineOsFromData(machine.data()));
   }
 }

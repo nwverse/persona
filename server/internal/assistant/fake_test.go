@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -167,7 +168,7 @@ type fakeHub struct {
 	blocking map[string]bool // app methods whose answer runs outside the lock (answerAppBlocking)
 	appCalls []AppCall
 
-	inbox *fakeInbox // the inbox's sources (inbox_fake_test.go); nil: the hub has none
+	inbox *fakeInbox // the inbox's sources (testkit_inbox_test.go); nil: the hub has none
 	// The Agents business's models (agents_*.go): the triage's answer ("": it fails) and the tab names', what they
 	// were asked; the sessions whose pushes are off, by machine.
 	triage      string
@@ -255,6 +256,8 @@ type fakeHub struct {
 	authHold chan struct{}
 	// nodes answer node methods on any machine, by method, before the answers below (answerNode).
 	nodes map[string]nodeAnswer
+	// assistantSendHangs: assistant.send to a conversation is never answered and ends with the call's context.
+	assistantSendHangs bool
 }
 
 type modelCall struct{ System, User string }
@@ -384,11 +387,15 @@ func (f *fakeHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 	}
 	if p.Method == DeviceAssistantSend {
 		f.mu.Lock()
-		hook := f.beforeAssistantSend
+		hook, hangs := f.beforeAssistantSend, f.assistantSendHangs
 		f.beforeAssistantSend = nil
 		f.mu.Unlock()
 		if hook != nil {
 			hook()
+		}
+		if hangs {
+			<-ctx.Done()
+			return nil, ctx.Err()
 		}
 	}
 	if p.Method != DeviceSessionItems {
@@ -557,6 +564,19 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 			}
 		}
 		return json.Marshal(map[string]any{"ok": false})
+	case devicewire.MethodSessionsExists:
+		if f.offline[p.Device] || f.down[p.Device] {
+			return nil, fmt.Errorf("%s: %w", p.Device, apierr.ErrOffline)
+		}
+		sid, _ := a["session_id"].(string)
+		exists := false
+		for _, s := range list {
+			if sessionNamesID(s, sid) {
+				exists = true
+				break
+			}
+		}
+		return json.Marshal(map[string]any{"exists": exists})
 	case DeviceSessionItems:
 		if after, ok := a["after_seq"].(float64); ok && f.itemsPage > 0 {
 			page := []proto.Item{}

@@ -8,7 +8,7 @@ import { loadPages } from "../lib/lazy-page";
 import { chooseManager, MANAGER_HEADER, resetManagerChoice, setRosterDefault } from "../lib/manager-choice";
 import { acceptLabsSeen, getState, patchAssistant, refresh, refreshAssistant, reset } from "../lib/store";
 import { Settings } from "./Settings";
-import type { IntegrationsRoute } from "./settings/integrations-route";
+import type { IntegrationsRoute } from "../lib/settings-href";
 
 vi.hoisted(() => {
   window.matchMedia = (media) => ({
@@ -17,9 +17,9 @@ vi.hoisted(() => {
   });
 });
 vi.mock("./settings/Integrations", async () => {
-  const { integrationQuery } = await import("./settings/integrations-route");
+  const { integrationQuery } = await import("../lib/settings-href");
   return {
-    Integrations: ({ route }: { route: IntegrationsRoute }) => <div data-integration={integrationQuery(route, true).get("integration") ?? ""} />,
+    Integrations: ({ route }: { route: IntegrationsRoute }) => <div data-integration={integrationQuery(route).get("integration") ?? ""} />,
   };
 });
 vi.mock("./settings/Extensions", () => ({ Extensions: () => null }));

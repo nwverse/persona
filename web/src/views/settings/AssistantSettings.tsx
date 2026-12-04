@@ -7,7 +7,7 @@ import { moduleOn, useModuleStates } from "../../core/module-host";
 import { t } from "../../i18n";
 import { BASE } from "../../lib/base";
 import { settingsHref } from "./nav";
-import { integrationHref, integrationScope } from "./integrations-route";
+import { integrationHref } from "../../lib/settings-href";
 import { SUPERVISE_PURPOSE } from "../../lib/background-supervisor";
 import { api, credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
 import { applyAssistantDictationConfig, type DictationMode } from "../../lib/dictation-config";
@@ -109,9 +109,12 @@ interface AssistantState extends AgentAutoNamingState {
    *  unset from a hub before it. */
   task_lessons?: boolean;
   close_ended_terminals?: boolean;
-  /** "Agents' cards come straight to me" (#20354, docs/assistant/unified-entry.md "Agents' cards to the owner"): off by
-   *  default; unset from a hub before it. */
+  /** "Agents' cards come straight to me" as the older on/off switch (true when scope is "off"); a hub before
+   *  `agent_card_supervision` sends only this one, a hub before both neither. */
   agent_cards_to_owner?: boolean;
+  /** Which ordinary Agents' cards go to a supervising conversation first (#22285, docs/assistant/unified-entry.md):
+   *  "main_only" (default), "supervised", "all" or "off"; unset from a hub before it. */
+  agent_card_supervision?: string;
   /** "Tell supervisors about new messages" (#4293, docs/assistant/unified-entry.md "Supervision (#3124)"): off
    *  by default; unset from a hub before it. */
   inbox_signals?: boolean;
@@ -181,6 +184,9 @@ const ORCHESTRATION_POLICIES = ["guided", "model_led"] as const;
 /** `auto_supervision_mode`'s values, in the picker's order; a hub that has only the older switch offers the first and last. */
 const SUPERVISION_MODES = ["all", "outcomes", "off"] as const;
 const LEGACY_SUPERVISION_MODES = ["all", "off"] as const;
+/** `agent_card_supervision`'s values, in the picker's order; a hub that has only the older switch offers all and off. */
+const AGENT_CARD_SUPERVISION_SCOPES = ["main_only", "supervised", "all", "off"] as const;
+const LEGACY_AGENT_CARD_SUPERVISION_SCOPES = ["all", "off"] as const;
 const ADVANCED_AUTOMATION_ANCHORS = new Set([
   "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
   "delivery-gate", "orchestration-policy", "claude-interactive", "cache-keepalive", "work-guide",
@@ -197,6 +203,13 @@ type RotationField = "idle_auto_rotate" | (typeof ROTATION_LIMITS)[number]["fiel
 function supervisionModeOf(info: Pick<AssistantState, "auto_supervision_mode" | "auto_supervision_messages"> | null | undefined): string | undefined {
   if (typeof info?.auto_supervision_mode === "string") return info.auto_supervision_mode;
   if (typeof info?.auto_supervision_messages === "boolean") return info.auto_supervision_messages ? "all" : "off";
+  return undefined;
+}
+
+/** The ordinary-Agent card supervision scope a hub answered: its scope, else its older switch read as off / all, else none. */
+function agentCardSupervisionOf(info: Pick<AssistantState, "agent_card_supervision" | "agent_cards_to_owner"> | null | undefined): string | undefined {
+  if (typeof info?.agent_card_supervision === "string") return info.agent_card_supervision;
+  if (typeof info?.agent_cards_to_owner === "boolean") return info.agent_cards_to_owner ? "off" : "all";
   return undefined;
 }
 
@@ -364,6 +377,28 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
     } catch (e) {
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally { setOrchestrationBusy(false); }
+  };
+
+  const [agentCardSupervisionBusy, setAgentCardSupervisionBusy] = useState(false);
+  const agentCardSupervision = agentCardSupervisionOf(info);
+  const agentCardSupervisionChoices: readonly string[] = typeof info?.agent_card_supervision === "string"
+    ? AGENT_CARD_SUPERVISION_SCOPES
+    : LEGACY_AGENT_CARD_SUPERVISION_SCOPES;
+  // A hub with the scope takes the scope; one with only the older switch takes the switch (off = true, all = false).
+  const setAgentCardSupervision = async (scope: string) => {
+    setAgentCardSupervisionBusy(true);
+    try {
+      const body = typeof info?.agent_card_supervision === "string"
+        ? { agent_card_supervision: scope }
+        : { agent_cards_to_owner: scope === "off" };
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: body });
+      if (r.manager !== manager || agentCardSupervisionOf(r) !== scope) {
+        throw new Error(t("settings-assistantsettings.agent_card_supervision_unconfirmed"));
+      }
+      setInfo((i) => i ? { ...i, agent_card_supervision: r.agent_card_supervision, agent_cards_to_owner: r.agent_cards_to_owner } : i);
+    } catch (e) {
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally { setAgentCardSupervisionBusy(false); }
   };
 
   const [supervisionBusy, setSupervisionBusy] = useState(false);
@@ -667,16 +702,16 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
 
   const [agentsBusy, setAgentsBusy] = useState(false);
   // One field of the Agents group (#3617, #3618, #4293, #5082, #12492): shown as chosen at once, taken back with the reason when the hub refuses.
-  const setAgents = async (patch: { agent_tasks: boolean } | { close_ended_terminals: boolean } | { agent_cards_to_owner: boolean } | { inbox_signals: boolean } | { inbox_todo_forward: boolean } | { main_supervises_own_tasks: boolean } | { archive_closed_days: number } | { idle_close_hours: number }) => {
+  const setAgents = async (patch: { agent_tasks: boolean } | { close_ended_terminals: boolean } | { inbox_signals: boolean } | { inbox_todo_forward: boolean } | { main_supervises_own_tasks: boolean } | { archive_closed_days: number } | { idle_close_hours: number }) => {
     const before = info;
     setAgentsBusy(true);
     setInfo((i) => (i ? { ...i, ...patch } : i));
     try {
       const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: patch });
       // what the hub saved, when it says
-      setInfo((i) => (i ? { ...i, agent_tasks: r.agent_tasks ?? i.agent_tasks, close_ended_terminals: r.close_ended_terminals ?? i.close_ended_terminals, agent_cards_to_owner: r.agent_cards_to_owner ?? i.agent_cards_to_owner, inbox_signals: r.inbox_signals ?? i.inbox_signals, inbox_todo_forward: r.inbox_todo_forward ?? i.inbox_todo_forward, main_supervises_own_tasks: r.main_supervises_own_tasks ?? i.main_supervises_own_tasks, archive_closed_days: r.archive_closed_days ?? i.archive_closed_days, idle_close_hours: r.idle_close_hours ?? i.idle_close_hours } : i));
+      setInfo((i) => (i ? { ...i, agent_tasks: r.agent_tasks ?? i.agent_tasks, close_ended_terminals: r.close_ended_terminals ?? i.close_ended_terminals, inbox_signals: r.inbox_signals ?? i.inbox_signals, inbox_todo_forward: r.inbox_todo_forward ?? i.inbox_todo_forward, main_supervises_own_tasks: r.main_supervises_own_tasks ?? i.main_supervises_own_tasks, archive_closed_days: r.archive_closed_days ?? i.archive_closed_days, idle_close_hours: r.idle_close_hours ?? i.idle_close_hours } : i));
     } catch (e) {
-      setInfo((i) => (i && before ? { ...i, agent_tasks: before.agent_tasks, close_ended_terminals: before.close_ended_terminals, agent_cards_to_owner: before.agent_cards_to_owner, inbox_signals: before.inbox_signals, inbox_todo_forward: before.inbox_todo_forward, main_supervises_own_tasks: before.main_supervises_own_tasks, archive_closed_days: before.archive_closed_days, idle_close_hours: before.idle_close_hours } : i));
+      setInfo((i) => (i && before ? { ...i, agent_tasks: before.agent_tasks, close_ended_terminals: before.close_ended_terminals, inbox_signals: before.inbox_signals, inbox_todo_forward: before.inbox_todo_forward, main_supervises_own_tasks: before.main_supervises_own_tasks, archive_closed_days: before.archive_closed_days, idle_close_hours: before.idle_close_hours } : i));
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally {
       setAgentsBusy(false);
@@ -726,7 +761,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
   const on = tasks?.filter((task) => task.enabled).length ?? 0;
   const next = tasks ? upcoming(tasks, 1)[0] : undefined;
   const deduplicateInboxForward = info?.integrations_v2 === true && hasInboxSources;
-  const inboxForwardSourcesHref = `${integrationHref({ scope: integrationScope(manager), view: { kind: "data-flow", tab: "rules" }, filter: "all" })}#inbox-todo-forward`;
+  const inboxForwardSourcesHref = `${integrationHref({ kind: "data-flow", tab: "rules" }, manager)}#inbox-todo-forward`;
 
   const hasMeetingsOrRecordings =
     typeof info?.dictation_transcription_mode === "string" || typeof info?.meeting_attendance_default === "string" ||
@@ -781,6 +816,12 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
         >
           {tasks !== null && <span>{on === 0 ? t("settings-assistantsettings.routines_off") : t("settings-assistantsettings.routines_on", { count: on })}</span>}
         </Row>
+        <Row
+          anchor="watches"
+          label={t("assistant-watches.title")}
+          hint={t("assistant-watches.settings_hint")}
+          onClick={() => navigate("/routines#watches")}
+        />
       </Group>
 
       <Group title={t("settings-assistantsettings.notifications_title")} footer={t("settings-assistantsettings.notifications_footer")}>
@@ -899,7 +940,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
       )}
 
       {/* Everyday Agent follow-up and retention. Internal supervision and orchestration controls live below in Advanced automation. */}
-      {(supportsAgentAutoNaming(info) || typeof info?.agent_tasks === "boolean" || typeof info?.close_ended_terminals === "boolean" || typeof info?.agent_cards_to_owner === "boolean" || typeof info?.inbox_signals === "boolean" || typeof info?.inbox_todo_forward === "boolean" || typeof info?.idle_close_hours === "number" || typeof info?.archive_closed_days === "number") && info && (
+      {(supportsAgentAutoNaming(info) || typeof info?.agent_tasks === "boolean" || typeof info?.close_ended_terminals === "boolean" || agentCardSupervision !== undefined || typeof info?.inbox_signals === "boolean" || typeof info?.inbox_todo_forward === "boolean" || typeof info?.idle_close_hours === "number" || typeof info?.archive_closed_days === "number") && info && (
         <Group anchor="agents" title={t("settings-assistantsettings.agents_title")}>
           {supportsAgentAutoNaming(info) && <AgentAutoNaming info={info} manager={manager} owner={owner}
             onSaved={(patch) => setInfo((current) => current ? { ...current, ...patch } : current)} />}
@@ -914,10 +955,16 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
               <Switch on={info.close_ended_terminals} onChange={(on) => void setAgents({ close_ended_terminals: on })} disabled={agentsBusy} label={t("settings-assistantsettings.close_ended_terminals")} />
             </Row>
           )}
-          {/* Agents' cards straight to the owner instead of a supervisor first (#20354): off by default, only from a hub that has it */}
-          {typeof info.agent_cards_to_owner === "boolean" && (
-            <Row anchor="agent-cards-to-owner" label={t("settings-assistantsettings.agent_cards_to_owner")} hint={t("settings-assistantsettings.agent_cards_to_owner_hint")} wrapHint>
-              <Switch on={info.agent_cards_to_owner} onChange={(on) => void setAgents({ agent_cards_to_owner: on })} disabled={agentsBusy} label={t("settings-assistantsettings.agent_cards_to_owner")} />
+          {/* Which ordinary Agents' cards go to a supervisor first (#22285; older switch #20354): main_only by default, only from a hub that has it */}
+          {agentCardSupervision !== undefined && (
+            <Row anchor="agent-card-supervision" label={t("settings-assistantsettings.agent_card_supervision")} hint={t("settings-assistantsettings.agent_card_supervision_hint")} wrapHint stackOnNarrow>
+              <select aria-label={t("settings-assistantsettings.agent_card_supervision")} value={agentCardSupervision}
+                disabled={info.manager !== manager || agentCardSupervisionBusy}
+                className={settingsFieldClass}
+                onChange={(e) => void setAgentCardSupervision(e.target.value)}>
+                {!agentCardSupervisionChoices.includes(agentCardSupervision) && <option value={agentCardSupervision} disabled>{agentCardSupervision}</option>}
+                {agentCardSupervisionChoices.map((scope) => <option key={scope} value={scope}>{t(`settings-assistantsettings.agent_card_supervision_${scope}`)}</option>)}
+              </select>
             </Row>
           )}
           {typeof info.inbox_signals === "boolean" && (

@@ -441,6 +441,15 @@ private class AssistantPageContext(
     /** The space in front: its chat or its home. */
     val frontSpace: String? get() = onSpaceChat ?: homeSpace
     val onMain: Boolean get() = active != null && active == snapshot.mainSession
+    val conversationIdentity: AssistantConversationIdentity
+        get() = resolveAssistantConversationIdentity(
+            active = active,
+            snapshot = snapshot,
+            words = words,
+            onHealthChat = onHealthChat,
+            onSpaceChat = onSpaceChat,
+            demo = inputs.demo,
+        )
     val clearedPage: Boolean
         get() = mainConversation.clearedMain.value != null && active == null && view.newChat.value == null && !view.viewingMainQueue.value
 
@@ -1192,7 +1201,7 @@ private fun AssistantTopBar(ctx: AssistantPageContext, wide: Boolean) {
         }) else null,
     ) {
         JTopBar(
-            title = ctx.assistantName, subtitle = inputs.connectionLabel,
+            title = assistantTopBarTitle(ctx.conversationIdentity, ctx.assistantName), subtitle = inputs.connectionLabel,
             titleBusy = !inputs.connectionLabel.isNullOrBlank(), onTitleClick = { flags.menu.value = true },
             actions = {
                 val health = ctx.onHealthChat || ctx.healthPage
@@ -1463,17 +1472,29 @@ private fun AssistantMainBodyContent(
     val firstMessage = ctx.composerState.sendState.first.value
     val homeSpace = ctx.homeSpace
     if (active != null && ctx.hasChat) {
+        val identity = ctx.conversationIdentity
+        val banner = identity as? AssistantConversationIdentity.Banner
+        val hasTopBanner = inputs.demo || banner != null
+        val canReturnToMain = canReturnToMainConversation(active, ctx.snapshot.mainSession, ctx.mainMessages.isNotEmpty())
+        val chatPlaceholder = (identity as? AssistantConversationIdentity.PinnedLeader)?.let { leader ->
+            stringResource(R.string.assistant_leader_composer_placeholder, leader.title)
+        }
         val host = ChromeInsets(bottom = padding.calculateBottomPadding(), handlesNavigationBar = true)
-        Column(Modifier.fillMaxSize().then(if (inputs.demo) Modifier.padding(top = padding.calculateTopPadding()) else Modifier)) {
+        Column(Modifier.fillMaxSize().then(if (hasTopBanner) Modifier.padding(top = padding.calculateTopPadding()) else Modifier)) {
             if (inputs.demo) AssistantDemoNotice()
+            if (banner != null) AssistantConversationIdentityBar(
+                identity = banner,
+                onBackToMain = if (canReturnToMain) ({ ctx.openMain() }) else null,
+            )
             Box(Modifier.weight(1f)) {
-                CompositionLocalProvider(LocalChromeInsets provides if (inputs.demo) host else host.copy(top = padding.calculateTopPadding())) {
+                CompositionLocalProvider(LocalChromeInsets provides if (hasTopBanner) host else host.copy(top = padding.calculateTopPadding())) {
                     CompositionLocalProvider(
                         persona.feature.chat.LocalNewMainChat provides
                             (if (ctx.onMain && ctx.mainActions.newMain) ({ ctx.mainConversation.newMainOpen = true }) else null),
                         persona.feature.chat.LocalMainChatClear provides (if (ctx.onMain && ctx.mainActions.clear) ctx.mainChatClear else null),
                         persona.feature.chat.LocalMainChatGuidance provides ctx.readinessPreparation.guidance,
                         persona.feature.chat.LocalComposerFocusAsk provides ctx.focusAsk,
+                        persona.feature.chat.LocalAssistantChatPlaceholder provides chatPlaceholder,
                     ) {
                         if (inputs.assistantChatContent != null) inputs.assistantChatContent.invoke(
                             active, AssistantChatOptions(readOnlyNote = ctx.managers.offline, healthChat = ctx.onHealthChat),
@@ -1486,7 +1507,7 @@ private fun AssistantMainBodyContent(
                         line,
                         onDismiss = { ctx.mainConversation.compaction = ctx.mainConversation.compaction.dismissed() },
                         modifier = Modifier.align(Alignment.TopCenter)
-                            .then(if (inputs.demo) Modifier else Modifier.padding(top = padding.calculateTopPadding())),
+                            .then(if (hasTopBanner) Modifier else Modifier.padding(top = padding.calculateTopPadding())),
                     )
                 }
             }

@@ -190,7 +190,7 @@ func NewBusHub(o BusOptions) *BusHub {
 				assistantwire.CapabilityMeetingAttendance, assistantwire.CapabilityMeetingConversation, assistantwire.CapabilityMeetingPhotos, assistantwire.CapabilityMeetingLiveView,
 				assistantwire.CapabilityMeetingHighlights, assistantwire.CapabilityMeetingNotes, assistantwire.CapabilityMeetingEcho, assistantwire.CapabilityMeetingTranscription, assistantwire.CapabilityMeetingSpeakers,
 				assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityExecutionPoolReserve,
-				assistantwire.CapabilityTaskInput, assistantwire.CapabilityRecordingDay, assistantwire.CapabilityAssistantSearch, assistantwire.CapabilityHealthIntake, assistantwire.CapabilityHealthItems, assistantwire.CapabilityHealthStrength, assistantwire.CapabilityHealthTell, assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantDirectionClear, assistantwire.CapabilityDirectionSessions, assistantwire.CapabilityHTTPBodyStream, assistantwire.CapabilityAssistantStartServiceTier,
+				assistantwire.CapabilityTaskInput, assistantwire.CapabilityRecordingDay, assistantwire.CapabilityAssistantSearch, assistantwire.CapabilityHealthIntake, assistantwire.CapabilityHealthItems, assistantwire.CapabilityHealthStrength, assistantwire.CapabilityHealthTell, assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantDirectionClear, assistantwire.CapabilityDirectionSessions, assistantwire.CapabilityExternalQuietMessages, assistantwire.CapabilityHTTPBodyStream, assistantwire.CapabilityAssistantStartServiceTier,
 				assistantwire.CapabilityMCPWait, assistantwire.CapabilitySessionsSideFold, assistantwire.CapabilitySessionsSpaceOrder, assistantwire.CapabilityCountsView, assistantwire.CapabilityRemoteImages, assistantwire.CapabilityTodoView,
 				assistantwire.CapabilityTodoRevision, assistantwire.CapabilityTodoPlaces, assistantwire.CapabilityTodoAsks, assistantwire.CapabilityCriterionReview, assistantwire.CapabilityTodoTimeline, assistantwire.CapabilityTodoImages, devicewire.SharingCapability, devicewire.DevelopmentPackagesCapability, devicewire.PublishedPackagesCapability,
 				assistantwire.CapabilityExtensionInfoAccessScoped, assistantwire.CapabilityConversationTopics, assistantwire.CapabilityTaskContracts,
@@ -226,6 +226,11 @@ func NewBusHub(o BusOptions) *BusHub {
 					return
 				}
 				if o.Devices != nil && o.Devices.Event(event, params) {
+					if event == devicewire.EventConfig {
+						if svc := b.service(); svc != nil {
+							svc.invalidateDevicesList()
+						}
+					}
 					return // the computers' (devices.go), in the order they came
 				}
 				if o.Extensions != nil && o.Extensions.Event(event, params) {
@@ -258,12 +263,21 @@ func loopbackHub(hub string) bool {
 // first connected (it needs the hub's hello: where it runs, the user's time zone), until ctx ends.
 func (b *BusHub) Run(ctx context.Context, svc *Service) error {
 	go svc.sourceSyncLoop(ctx)
+	runDone := make(chan struct{})
+	var ranService atomic.Bool
 	go func() {
+		defer close(runDone)
 		if b.client.Wait(ctx) == nil {
+			ranService.Store(true)
 			svc.Run(ctx)
 		}
 	}()
-	return b.Serve(ctx, svc)
+	err := b.Serve(ctx, svc)
+	<-runDone
+	if !ranService.Load() {
+		svc.drainInflight(svc.shutdownDrainBudget())
+	}
+	return err
 }
 
 // Serve is Run without svc's own work: the connection alone. It lets svc's knowledge base go for good when it ends.
@@ -330,6 +344,9 @@ func (b *BusHub) onHello(res json.RawMessage) error {
 	b.mu.Lock()
 	svc, ctx := b.svc, b.ctx
 	b.mu.Unlock()
+	if svc != nil {
+		svc.invalidateDevicesList()
+	}
 	keep := func() { h = b.storeHello(h) }
 	keepHello := func() {
 		if svc == nil {
@@ -998,6 +1015,12 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			}
 		}
 		if out, ok, err := d.Request(ctx, method, params); ok { // devices.* (devices.go)
+			if err == nil {
+				switch method {
+				case devicewire.MethodMachinesPut, devicewire.MethodMachinesRemove, devicewire.MethodEnginePut:
+					s.invalidateDevicesList()
+				}
+			}
 			if err != nil && (method == devicewire.MethodCall || method == devicewire.MethodReadCall) {
 				var p devicewire.NodeCall
 				if json.Unmarshal(params, &p) == nil && p.Method == assistantwire.DeviceSessionItem {
@@ -1194,6 +1217,7 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 		}
 		if p.Source != "" {
 			s.noteOwnerInstruction(ctx, p.SessionRef, p.Text, p.Source, p.ClientMsgID.String(), p.At)
+			s.noteOwnerAgentInput(p.SessionRef, p.Text, p.Source, p.At)
 		}
 		s.userSpokeMessage(ctx, p.SessionRef, p.Text, p.ClientMsgID.String())
 	case assistantwire.EventUserStopped:
@@ -1278,6 +1302,7 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 			}
 		}
 		// A computer just confirmed gets its keys (machine_trust.go).
+		s.invalidateDevicesList()
 		s.trustChanged(ctx, before, h.Assistant.Machines)
 		s.ProfileChanged(ctx) // the live context and the settings are read again
 		s.Resync(ctx)         // and the hub gets the profile in effect now (the default machine may be another)

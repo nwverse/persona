@@ -1153,6 +1153,9 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 			sess, hasSess = c, true
 		}
 		liveRow, isStopped, listed, listErr := s.todoAgentStopPresenceRow(ctx, a)
+		if listErr != nil {
+			return nil, continuesAgentStateUnknownErr(todo.ID, a.MachineID, a.SessionID, listErr)
+		}
 		if !hasSess {
 			if listed {
 				sess, hasSess = liveRow, true
@@ -1197,7 +1200,7 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 		// reconciled by an authoritative not_found from the node.
 		liveListed := listed && !isStopped
 		confirmedMissing := false
-		if !isStopped && !listed && listErr == nil {
+		if !isStopped && !listed {
 			var info struct {
 				SessionID string          `json:"session_id"`
 				StopCause proto.StopCause `json:"stop_cause"`
@@ -1215,6 +1218,11 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 			if confirmedMissing || timeoutStopped {
 				s.endSessionCards(a.MachineID, a.SessionID)
 				isStopped = true
+			} else if s.probeUnlistedSession(ctx, a.MachineID, a.SessionID, false) != sessionPresenceMissing {
+				// Absent from the hub cache without an authoritative missing confirmation on a
+				// listed connection (for example, stale hub cache while node says exists:true,
+				// closed listing gate, or probe error): refuse to stop or close it.
+				return nil, continuesAgentStateUnknownErr(todo.ID, a.MachineID, a.SessionID, nil)
 			}
 		}
 		// For the companion agy-<uuid> form a stopped exact row can coexist with two live panes whose
@@ -1905,15 +1913,34 @@ func (s *Service) planHistoryOnce() func(context.Context) ([]*TaskPlan, error) {
 	}
 }
 
+func (s *Service) planAssignmentCandidates(ctx context.Context, todoID string) ([]*TaskPlan, error) {
+	store, ok := s.store().(interface {
+		StartedTaskPlansForTodo(context.Context, string) ([]db.TaskPlanRow, error)
+	})
+	if !ok {
+		return s.planExecutionHistory(ctx)
+	}
+	rows, err := store.StartedTaskPlansForTodo(ctx, todoID)
+	if err != nil {
+		return nil, err
+	}
+	plans := make([]*TaskPlan, 0, len(rows))
+	for _, row := range rows {
+		plans = append(plans, planFromRow(row))
+	}
+	return plans, nil
+}
+
 // currentPlanAssignment resolves the execution binding, which is not the to-do's historical PlanID after a same-to-do
 // continuation. An exact binding in the same owning conversation keeps the ordinary direct lookup cheap. A handoff or
 // retired binding requires a global started-plan check: exactly one exact TodoID is current; guessing or merging
 // candidates could restore the wrong permission, so absence and ambiguity both fail closed with errTaskNotInPlan.
 func (s *Service) currentPlanAssignment(ctx context.Context, todo Todo) (*TaskPlan, int, error) {
-	return s.currentPlanAssignmentIn(ctx, todo, s.planExecutionHistory)
+	return s.currentPlanAssignmentIn(ctx, todo, nil)
 }
 
-// currentPlanAssignmentIn is currentPlanAssignment with the global check reading the plans' history through history.
+// currentPlanAssignmentIn can use a sweep's shared history for the global check. With no shared history it queries
+// the to-do's exact binding.
 func (s *Service) currentPlanAssignmentIn(ctx context.Context, todo Todo, history func(context.Context) ([]*TaskPlan, error)) (*TaskPlan, int, error) {
 	if todo.PlanID != "" {
 		p, loadErr := s.loadPlan(ctx, todo.PlanID)
@@ -1926,6 +1953,11 @@ func (s *Service) currentPlanAssignmentIn(ctx context.Context, todo Todo, histor
 			if i >= 0 && sameOwner {
 				return p, i, nil
 			}
+		}
+	}
+	if history == nil {
+		history = func(ctx context.Context) ([]*TaskPlan, error) {
+			return s.planAssignmentCandidates(ctx, todo.ID)
 		}
 	}
 	plans, err := history(ctx)
@@ -2257,9 +2289,25 @@ func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string,
 		}
 	}
 
+	for _, a := range cur.Agents {
+		if !a.active() {
+			continue
+		}
+		if _, presence, serr := s.sessionState(ctx, a.MachineID, a.SessionID); presence == sessionPresenceUnknown {
+			return nil, false, retryRefused{continuesAgentStateUnknownErr(cur.ID, a.MachineID, a.SessionID, serr)}
+		}
+	}
+
+	dedicated := t.hasDedicatedTaskWorkspace() && strings.TrimSpace(t.Cwd) != ""
 	list, err := s.sessions(ctx, m.ID)
 	if err != nil {
+		if dedicated {
+			return nil, false, retryRefused{agentListUnavailableErr(m.Name, cur.ID, err)}
+		}
 		return unresolvedRefusal()
+	}
+	if !s.currentConnectionListed(m.ID) && (unresolved || dedicated) {
+		return nil, false, retryRefused{agentStateUnknownErr(m.Name, cur.ID)}
 	}
 	linked, ok := s.openTodoSessionIDs(ctx, m.ID)
 	if !ok {

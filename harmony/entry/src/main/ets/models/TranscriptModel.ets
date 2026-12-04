@@ -53,6 +53,8 @@ interface OlderPage {
 
 // A visible conversation owns its subscription, paging and continuity state.
 export class TranscriptModel {
+  /** Optional off-thread snapshot packer (bound to `packTranscriptSnapshot` in `EntryAbility`). */
+  static snapshotPacker: ((snapshot: TranscriptSnapshot) => Promise<string>) | undefined = undefined;
   decisionSource(toolUseId: string): string { return decisionSourceItem(this.reducer.items, toolUseId); }
   history(): string { return this.reducer.history || ''; }
   tailBranches(): readonly TailBranchSummary[] { return this.latestTailBranches; }
@@ -81,6 +83,8 @@ export class TranscriptModel {
   private persistDirty: boolean = false;
   private lastPersistAt: number = 0;
   private lastPersistedPayload: string = '';
+  private persistSequence: number = 0;
+  private pendingPersist: Promise<void> = Promise.resolve();
   private readonly liveSubscription: boolean;
   private historyReaders: number = 0;
   private pendingItems: boolean = false;
@@ -528,20 +532,40 @@ export class TranscriptModel {
       this.persistTimer = -1;
     }
   }
+  private writeSnapshotPayload(payload: string, sequence: number): Promise<void> {
+    if (sequence !== this.persistSequence) return Promise.resolve();
+    if (payload === this.lastPersistedPayload) return Promise.resolve();
+    this.lastPersistedPayload = '';
+    this.lastPersistAt = Date.now();
+    return this.local.put('transcript:' + this.key, payload).then(() => {
+      if (sequence === this.persistSequence) this.lastPersistedPayload = payload;
+    }, (error: Error) => {
+      if (sequence === this.persistSequence) {
+        this.persistDirty = true;
+        this.cachedStamp = '';
+        if (this.active) this.failure(error);
+      }
+    });
+  }
   private persistSnapshot(): Promise<void> {
     this.clearPersistTimer();
     this.persistDirty = false;
     if (!this.liveSubscription) return Promise.resolve();
-    const payload = boundedTranscriptCache(this.reducer.snapshot());
-    if (payload === this.lastPersistedPayload) return Promise.resolve();
-    this.lastPersistAt = Date.now();
-    return this.local.put('transcript:' + this.key, payload).then(() => {
-      this.lastPersistedPayload = payload;
-    }, (error: Error) => {
-      this.persistDirty = true;
-      this.cachedStamp = '';
-      if (this.active) this.failure(error);
-    });
+    const sequence = ++this.persistSequence;
+    const snapshot = this.reducer.snapshot();
+    const packer = TranscriptModel.snapshotPacker;
+    let operation: Promise<void>;
+    if (packer) {
+      operation = packer(snapshot).then(
+        (payload: string): Promise<void> => this.writeSnapshotPayload(payload, sequence),
+        (): Promise<void> => this.writeSnapshotPayload(boundedTranscriptCache(snapshot), sequence)
+      );
+    } else {
+      const payload = boundedTranscriptCache(snapshot);
+      operation = this.writeSnapshotPayload(payload, sequence);
+    }
+    this.pendingPersist = operation;
+    return operation;
   }
   private emit(immediate: boolean = true): void {
     if (!this.active) return;
@@ -574,15 +598,17 @@ export class TranscriptModel {
   }
   flush(): Promise<void> {
     this.clearPersistTimer();
-    if (!this.liveSubscription || !this.persistDirty) return Promise.resolve();
+    if (!this.liveSubscription) return Promise.resolve();
+    if (!this.persistDirty) return this.pendingPersist;
     return this.persistSnapshot();
   }
-  close(): void {
-    if (!this.active) return;
+  close(): Promise<void> {
+    if (!this.active) return this.pendingPersist;
     if (this.liveSubscription && this.pendingItems) this.persistDirty = true;
-    this.flush().catch(() => {});
+    const flushed = this.flush().catch(() => {});
     this.active = false; this.clearLive(); this.publishedItems = []; this.bufferedOlder = undefined;
-    if (!this.liveSubscription) return;
+    if (!this.liveSubscription) return flushed;
     try { this.repository.transport.send(JSON.stringify(Wire.payload(['type', 'machine_id', 'session_id'], ['unsubscribe', this.row.machine, this.row.session || this.row.id]))); } catch (_) {}
+    return flushed;
   }
 }

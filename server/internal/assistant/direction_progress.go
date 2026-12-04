@@ -250,7 +250,10 @@ func (s *Service) directionSessionNames(ctx context.Context, cfg Settings, title
 
 // todoDirectionLabels includes recorded directions even after they stop receiving new work.
 func (s *Service) todoDirectionLabels(ctx context.Context, cfg Settings) map[string]string {
-	titles, _ := s.conversationTitles()
+	titles, ok := s.conversationTitles()
+	if !ok {
+		rejectTodoListCache(ctx)
+	}
 	return s.directionNames(ctx, cfg, titles, true)
 }
 
@@ -259,6 +262,9 @@ func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[s
 	b := &s.directions
 	b.mu.Lock()
 	loaded := s.directionsLocked(ctx)
+	if !loaded {
+		rejectTodoListCache(ctx)
+	}
 	if !loaded && !includeEnded {
 		b.mu.Unlock()
 		return nil
