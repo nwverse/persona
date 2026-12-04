@@ -17,6 +17,12 @@ import (
 // What the extensions are told of the todos (todo_events.go, #5279): todo.changed for a created, deleted or changed
 // todo (changes within a second are one), todo.decision for every decision written. All ids are placeholders.
 
+// recordedKBEvent is one event a test hub took: its name and its params as JSON.
+type recordedKBEvent struct {
+	name string
+	raw  json.RawMessage
+}
+
 // todoEventHub is a hub that carries extensions: it takes the todo events.
 type todoEventHub struct {
 	*fakeHub

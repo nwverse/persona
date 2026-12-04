@@ -198,7 +198,7 @@ func managerSentTypes(t *testing.T) []string {
 		}
 		return "", false
 	}
-	for _, pkg := range []string{"assistant", "assistant/saved", "modules/recording", "modules/health", "extmgr", "devices"} {
+	for _, pkg := range []string{"assistant", "assistant/saved", "assistant/knowledge", "modules/recording", "modules/health", "extmgr", "devices"} {
 		for name, f := range goFiles(t, filepath.Join("..", pkg)) {
 			for _, d := range f.Decls {
 				fn, ok := d.(*ast.FuncDecl)
@@ -228,13 +228,14 @@ func managerSentTypes(t *testing.T) []string {
 						// a typed event with a conversation's content: (ctx, conversation, event)
 						pkg == "assistant" && recv != nil && recv.Name == "s" && sel.Sel.Name == "conversationEvent" && len(call.Args) == 3,
 						// a package moved out of assistant sends through the Host's Event, with the same two arguments
-						pkg == "assistant/saved" && sel.Sel.Name == "Event" && len(call.Args) == 2,
+						(pkg == "assistant/saved" || pkg == "assistant/knowledge") && sel.Sel.Name == "Event" && len(call.Args) == 2,
 						// These modules send through their Host the same way (their event, as the assistant's).
 						(pkg == "modules/recording" || pkg == "modules/health") && sel.Sel.Name == "event" && len(call.Args) == 2,
 						(pkg == "extmgr" || pkg == "devices") && sel.Sel.Name == "broadcast" && len(call.Args) == 1:
 						if typ, ok := typeOf(call.Args[len(call.Args)-1], fn.Body); ok {
 							add(typ)
-						} else if fn.Name.Name != "apiBroadcast" && fn.Name.Name != "broadcastExtension" {
+						} else if fn.Name.Name != "apiBroadcast" && fn.Name.Name != "broadcastExtension" &&
+							(pkg != "assistant" || fn.Name.Name != "Event") { // platform.Base's forwarder (platform_host.go): its callers' types are read where they send
 							t.Errorf("%s %s: a message whose type the test cannot read: use a literal with its event type", name, fn.Name.Name)
 						}
 					}

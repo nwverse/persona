@@ -328,3 +328,25 @@ type KBAgentTurn struct {
 type KBItems struct {
 	Items []kbwire.Item `json:"items"`
 }
+
+// KBChatInboxItem is an Inbox item as a knowledge base chat's page lists it (GET /api/v1/kb/chats/{id}, "inbox"):
+// what its row draws, and messages, the rows of the page's recent messages (detail.recent) it holds, each with its day
+// and its lines as written there.
+type KBChatInboxItem struct {
+	ID        string            `json:"id"`
+	Title     string            `json:"title"`
+	Tier      string            `json:"tier,omitempty"`
+	Status    string            `json:"status,omitempty"`
+	Summary   string            `json:"summary,omitempty"`
+	Preview   string            `json:"preview,omitempty"`
+	UpdatedAt time.Time         `json:"updated_at"`
+	DoneAt    *time.Time        `json:"done_at,omitempty"`
+	Messages  []KBChatInboxLine `json:"messages,omitempty"`
+}
+
+// KBChatInboxLine is one row of a chat's recent messages: its day ("2006-01-02") and its lines, "- 15:04 name: text"
+// and any indented ones after it, joined by "\n" as the text has them.
+type KBChatInboxLine struct {
+	Day  string `json:"day"`
+	Line string `json:"line"`
+}
