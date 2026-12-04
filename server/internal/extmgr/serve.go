@@ -80,6 +80,7 @@ func (h *Manager) Run(ctx context.Context) error {
 		h.extensions.agentSkillsState.stop() // no round tried again by a manager that is going (agent_skills.go)
 	}
 	h.pageDropExtension("")
+	h.webBundleUses.cancel("")
 	h.stopExtensions()
 	h.pageStopDelivery()
 	return nil
@@ -126,6 +127,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.agentRoutes(api)
 	h.connectorRoutes(api)
 	h.extensionRoutes(api)
+	h.webBundleRoutes(api)
 	h.textLookupRoutes(api)
 	h.messagingRoutes(api)
 	h.adminExtensionRoutes(api) // with the old /api/v1/admin/plugins paths
@@ -374,6 +376,7 @@ func (h *Manager) Hello(res json.RawMessage) {
 // extension's live update only once it knows the extension, internal/assistant outbox.go).
 func (h *Manager) BusUp() {
 	h.pageBusReset()
+	h.webBundleUses.cancel("")
 	select {
 	case <-h.started:
 	case <-time.After(time.Minute):
@@ -491,6 +494,13 @@ func (h *Manager) requestHubCall(ctx context.Context, c extwire.HubCall) (extwir
 
 // Event takes the hub's extensions.* events (handled false: not one).
 func (h *Manager) Event(name string, params json.RawMessage) bool {
+	if name == extwire.EventWebBundleGrantRevoked {
+		var grant extwire.WebBundleGrantID
+		if json.Unmarshal(params, &grant) == nil && grant != "" {
+			h.webBundleUses.cancel(grant)
+		}
+		return true
+	}
 	if name == extwire.EventUIConnectionGone {
 		var who extwire.UIPrincipal
 		if json.Unmarshal(params, &who) == nil {

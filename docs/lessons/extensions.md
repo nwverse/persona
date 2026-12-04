@@ -38,6 +38,14 @@
   extension's read authorization to the connection that validated its route and token. Legacy owner trust comes
   from that connection's own snapshot. A partial snapshot without a profile or a reconnect requires fresh evidence.
 
+## Custom Web page authorization
+
+- A package can return to an earlier digest after rollback or reinstall. Fence review completions by activation and
+  grants by receipt and revision. A confirmation carries the grant that opened it, including across revocation and
+  reauthorization of the same digest.
+- A full credential may belong to a Hub token or an unenrolled device. Verify live owner enrollment at the Hub and
+  carry a one-use proof bound to the exact page decision across the manager relay.
+
 ## Settings recovery and connector identity
 
 - A failed initial settings read is unknown state, not a fresh install (#12676). Decode into a temporary defaulted value, publish only on success, and gate both mutations and status reports until then; reporting an empty owner can make a downstream manager clear valid pairing state. A later successful lookup must also restart the saved enabled transport, with one shared retry cooldown across readers and writers.
