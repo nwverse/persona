@@ -5639,15 +5639,20 @@ The review uses the owner's configured Assistant launcher on its confirmed compu
 is local Claude Code with API credentials and structured output. The node launches one ephemeral session with only
 the structured-result tool. It supplies the files, scan, permissions, and diff as JSON evidence, in a message separate
 from the review instructions. Unsupported launchers, absent credentials, incomplete evidence, output truncation and
-timeouts leave the page gated. The runner requires complete evidence within a 96 KiB encoded limit. Only a structured
+timeouts leave the page gated. The runner requires complete evidence within a 256 KiB encoded limit. Only a structured
 completion correlated to the selected machine, session and run can issue a receipt.
 
-Verified packages hand a `PageSnapshot` to `PublishWebBundleSnapshot` using the manager and enrolled owner identity
-resolved by the server before sealing the digest. Only the market verification path supplies a verified publisher.
-The producer assigns a fresh install ID on reinstall and publishes a replacement against its previous activation.
-It publishes a new activation for rollback, retires removed pages, and keeps unaffected pages on their current
-activation. The Hub stores the manifest and bytes in the same transaction and retains the old receipt and grant as
-history. The package scanner, manifest producer, and page renderer are separate integration points. A renderer uses
-the sealed bytes for its activation and binds the instance and its confirmations to `OpenWebBundleUse`. A lost Hub
-connection closes active uses. Privileged
-dispatch also checks the lease and the dependent backend artifact before using the action contract.
+On an owner request, the manager supplies the current `PageSnapshot` directly from its package verifier. It keeps the
+package stable until the Hub binds the verified digest to the enrolled owner and applies the command. The publisher
+field identifies the verified market signing key, or reports `unsigned`. The report includes changes to files and
+allowed actions. The Hub stores the manifest and available review bytes together and keeps the old receipts and grants
+as history.
+
+The manager's package record gives a fresh install ID to a reinstall and advances each affected page's revision on
+upgrade or rollback. A backend-only change advances the revision of the dependent privileged page. An unchanged
+static page keeps its revision. Removal and package replacement retire stale Hub activations and close their uses.
+The development path supplies the same sealed evidence and uses the same gates.
+
+A renderer uses the sealed bytes for its activation and binds the instance and its confirmations to
+`OpenWebBundleUse`. A lost Hub connection closes active uses. Privileged dispatch checks the lease and the dependent
+backend artifact before using the action contract.

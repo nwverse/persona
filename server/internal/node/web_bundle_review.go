@@ -19,8 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-const webBundleReviewInputLimit = 96 << 10
-
 var errWebBundleReviewSession = i18n.Err("web-bundle.restricted_session")
 
 func webBundleSessionReserved(ids ...string) bool {
@@ -48,11 +46,14 @@ func (n *Node) webBundleReview(ctx context.Context, req extwire.WebBundleNodeRev
 func (n *Node) runWebBundleReview(ctx context.Context, req extwire.WebBundleNodeReview) extwire.WebBundleReviewResult {
 	incomplete := extwire.IncompleteWebBundleReview
 	s, cliID := req.Run.Snapshot, string(req.Run.Job.Binding.SessionID)
+	if s.EvidenceTooLarge {
+		return incomplete(extwire.ReviewTruncated)
+	}
 	if !s.CompleteFiles() {
 		return incomplete(extwire.ReviewMissing)
 	}
 	input := webBundleReviewData(s)
-	if len(input) == 0 || len(input) > webBundleReviewInputLimit {
+	if len(input) == 0 || len(input) > extwire.WebBundleReviewEvidenceLimit {
 		return incomplete(extwire.ReviewTruncated)
 	}
 	select {

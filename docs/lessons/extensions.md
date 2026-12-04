@@ -44,7 +44,9 @@
 
 - A package can return to an earlier digest after rollback or reinstall. Fence review completions by activation and
   grants by receipt and revision. A confirmation carries the grant that opened it, including across revocation and
-  reauthorization of the same digest.
+  reauthorization of the same digest. Persist package lineage with the registry transaction so a disconnected manager
+  can prove that a restored digest is a new activation. Keep the revision of each page whose sealed contents and
+  backend binding are unchanged.
 - A full credential may belong to a Hub token or an unenrolled device. Verify live owner enrollment at the Hub and
   carry a one-use proof bound to the exact page decision across the manager relay.
 

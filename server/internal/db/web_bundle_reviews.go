@@ -59,6 +59,8 @@ func (d *DB) FinishWebBundleReview(ctx context.Context, c extwire.WebBundleRevie
 		switch {
 		case !p.job.ExpiresAt.After(time.Now()):
 			r = extwire.IncompleteWebBundleReview(extwire.ReviewTimeout)
+		case r.Verdict == extwire.WebBundlePass && p.snapshot.EvidenceTooLarge:
+			r = extwire.IncompleteWebBundleReview(extwire.ReviewTruncated)
 		case r.Verdict == extwire.WebBundlePass && !p.snapshot.CompleteFiles():
 			r = extwire.IncompleteWebBundleReview(extwire.ReviewMissing)
 		case !r.Valid():

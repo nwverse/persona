@@ -163,6 +163,7 @@ type WebBundleStatus struct {
 	Publisher             string                `json:"publisher"`
 	Files                 []PageSnapshotFile    `json:"files"`
 	UpgradeDiff           []PageFileChange      `json:"upgrade_diff"`
+	UpgradeActions        PageActionDiff        `json:"upgrade_actions,omitzero"`
 	StaticScanSummary     StaticScanSummary     `json:"static_scan_summary"`
 	ActionContract        json.RawMessage       `json:"action_contract"`
 	BackendArtifactDigest PageDigest            `json:"backend_artifact_digest,omitempty"`
@@ -211,6 +212,7 @@ const (
 type WebBundleOwnerCommand struct {
 	Proof     string            `json:"proof"`
 	MachineID wireids.MachineID `json:"machine_id,omitempty"`
+	Current   *PageSnapshot     `json:"current,omitempty"`
 }
 
 type WebBundleOwnerReply struct {
@@ -222,15 +224,15 @@ type WebBundleOwnerReply struct {
 // WebBundleUse binds active instances and pending confirmations to one grant.
 // An authorization after revocation gives the page a different grant ID.
 type WebBundleUse struct {
-	Identity PageSnapshotIdentity `json:"identity"`
+	Identity       PageSnapshotIdentity `json:"identity"`
+	SourceRevision string               `json:"source_revision,omitempty"`
 	WebBundleIntent
 	GrantID WebBundleGrantID `json:"grant_id"`
 }
 
 var (
-	WebBundlePublishMethod = buswire.Method[WebBundlePublish, PageSnapshotActivation]{Name: "extensions.web_bundle_publish"}
-	WebBundleRetireMethod  = buswire.Method[WebBundleRetire, buswire.None]{Name: "extensions.web_bundle_retire"}
-	WebBundleOwnerMethod   = buswire.Method[WebBundleOwnerCommand, WebBundleOwnerReply]{Name: "extensions.web_bundle_owner"}
-	WebBundleFinishMethod  = buswire.Method[WebBundleReviewCompletion, buswire.None]{Name: "extensions.web_bundle_review_finished"}
-	WebBundleUseMethod     = buswire.Method[WebBundleUse, buswire.None]{Name: "extensions.web_bundle_check_use"}
+	WebBundlePruneMethod  = buswire.Method[WebBundleInstallation, buswire.None]{Name: "extensions.web_bundle_prune"}
+	WebBundleOwnerMethod  = buswire.Method[WebBundleOwnerCommand, WebBundleOwnerReply]{Name: "extensions.web_bundle_owner"}
+	WebBundleFinishMethod = buswire.Method[WebBundleReviewCompletion, buswire.None]{Name: "extensions.web_bundle_review_finished"}
+	WebBundleUseMethod    = buswire.Method[WebBundleUse, buswire.None]{Name: "extensions.web_bundle_check_use"}
 )

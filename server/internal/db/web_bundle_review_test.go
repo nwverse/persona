@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
 )
@@ -45,17 +47,22 @@ func webBundleSnapshot(owner, manager string) extwire.PageSnapshot {
 	}
 }
 
-func publishWebBundle(t *testing.T, d *DB, s extwire.PageSnapshot, previous extwire.WebBundleActivationID) extwire.PageSnapshotActivation {
+func publishWebBundle(t *testing.T, d *DB, c devicewire.Caller, s extwire.PageSnapshot) extwire.PageSnapshotActivation {
 	t.Helper()
-	out, _, err := d.PublishWebBundleSnapshot(context.Background(), extwire.WebBundlePublish{Snapshot: s, PreviousActivation: previous})
+	out, err := webBundleCommand(d, c, s, extwire.PageSnapshotActivation{}, extwire.WebBundleQuery)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return out
+	a := extwire.PageSnapshotActivation{PageRevision: out.Status.PageRevision}
+	err = d.pool.QueryRow(t.Context(), `SELECT activation_id FROM web_bundle_pages WHERE `+webBundlePageKey, webBundlePageArgs(s.Identity.PageSnapshotRef)...).Scan(&a.ActivationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
 }
 
 func webBundleCommand(d *DB, c devicewire.Caller, s extwire.PageSnapshot, a extwire.PageSnapshotActivation, op extwire.WebBundleOperation) (extwire.WebBundleOwnerReply, error) {
-	out, _, err := d.WebBundleOwnerCommand(context.Background(), c, s.Identity.PageSnapshotRef, op, extwire.WebBundleIntent{
+	out, _, err := d.WebBundleOwnerCommand(context.Background(), c, s.Identity.PageSnapshotRef, &s, op, extwire.WebBundleIntent{
 		PageRevision: a.PageRevision, Digest: s.Digest,
 	}, "fixture-computer")
 	return out, err
@@ -84,7 +91,7 @@ func TestWebBundleReviewGrantIsBoundAndAtomic(t *testing.T) {
 	unbound.OwnerSubject = owner.OwnerSubject
 	other := webBundleDevice(t, d, "other-device", true)
 	s := webBundleSnapshot(owner.OwnerSubject, "assistant")
-	a := publishWebBundle(t, d, s, "")
+	a := publishWebBundle(t, d, owner, s)
 	for _, caller := range []devicewire.Caller{unbound, other} {
 		if _, err := webBundleCommand(d, caller, s, a, extwire.WebBundleAuthorize); !errors.Is(err, ErrOwnerAdmission) {
 			t.Fatalf("non-owner %s: %v", caller.CredentialID, err)
@@ -205,7 +212,7 @@ func TestWebBundleAdjudicationHardBlocksAuthorization(t *testing.T) {
 			if c.failure == extwire.ReviewMissing {
 				delete(s.Contents, s.Entry)
 			}
-			a := publishWebBundle(t, d, s, "")
+			a := publishWebBundle(t, d, owner, s)
 			b := startReview(t, d, owner, s, a)
 			done := passingWebBundleReview(b)
 			switch c.failure {
@@ -240,7 +247,7 @@ func TestWebBundleActivationFencesReviewRollbackAndReinstall(t *testing.T) {
 	ctx := context.Background()
 	owner := webBundleDevice(t, d, "owner-device", true)
 	s := webBundleSnapshot(owner.OwnerSubject, "assistant")
-	a := publishWebBundle(t, d, s, "")
+	a := publishWebBundle(t, d, owner, s)
 	if err := d.FinishWebBundleReview(ctx, passingWebBundleReview(startReview(t, d, owner, s, a))); err != nil {
 		t.Fatal(err)
 	}
@@ -251,14 +258,14 @@ func TestWebBundleActivationFencesReviewRollbackAndReinstall(t *testing.T) {
 	use := extwire.WebBundleUse{Identity: s.Identity, WebBundleIntent: o.Status.WebBundleIntent, GrantID: o.Status.Grant.ID}
 	other := s
 	other.Identity.Manager = "other-manager"
-	otherActivation := publishWebBundle(t, d, other, "")
+	otherActivation := publishWebBundle(t, d, owner, other)
 	if _, err := webBundleCommand(d, owner, other, otherActivation, extwire.WebBundleAuthorize); !errors.Is(err, ErrWebBundleNoPass) {
 		t.Fatalf("cross-manager grant: %v", err)
 	}
 	upgrade := s
 	upgrade.Digest = extwire.PageDigest(strings.Repeat("b", 64))
 	upgrade.BackendArtifactDigest = extwire.PageDigest(strings.Repeat("d", 64))
-	up := publishWebBundle(t, d, upgrade, a.ActivationID)
+	up := publishWebBundle(t, d, owner, upgrade)
 	if err := d.CheckWebBundleUse(ctx, use); !errors.Is(err, ErrWebBundleStale) {
 		t.Fatalf("upgrade left an old instance open: %v", err)
 	}
@@ -271,7 +278,7 @@ func TestWebBundleActivationFencesReviewRollbackAndReinstall(t *testing.T) {
 		reviewErr <- d.FinishWebBundleReview(ctx, passingWebBundleReview(b))
 	}()
 	<-started
-	rollback := publishWebBundle(t, d, s, up.ActivationID)
+	rollback := publishWebBundle(t, d, owner, s)
 	close(complete)
 	if err := <-reviewErr; !errors.Is(err, ErrWebBundleStale) {
 		t.Fatalf("upgrade/rollback let the outstanding review finish: %v", err)
@@ -279,15 +286,18 @@ func TestWebBundleActivationFencesReviewRollbackAndReinstall(t *testing.T) {
 	if _, err := webBundleCommand(d, owner, s, rollback, extwire.WebBundleAuthorize); !errors.Is(err, ErrWebBundleNoPass) {
 		t.Fatalf("rollback resurrected a prior grant: %v", err)
 	}
-	if _, err := d.RetireWebBundleSnapshot(ctx, extwire.WebBundleRetire{Ref: s.Identity.PageSnapshotRef, ActivationID: rollback.ActivationID}); err != nil {
+	if _, err := d.PruneWebBundleInstallation(ctx, s.Identity.Manager, extwire.WebBundleInstallation{ExtensionID: s.Identity.ExtensionID}); err != nil {
 		t.Fatal(err)
 	}
 	s.Identity.InstallID = "install-two"
-	reinstall := publishWebBundle(t, d, s, "")
+	reinstall := publishWebBundle(t, d, owner, s)
 	if _, err := webBundleCommand(d, owner, s, reinstall, extwire.WebBundleAuthorize); !errors.Is(err, ErrWebBundleNoPass) {
 		t.Fatalf("reinstall resurrected a prior grant: %v", err)
 	}
-	if _, err := d.RetireWebBundleSnapshot(ctx, extwire.WebBundleRetire{Ref: s.Identity.PageSnapshotRef, ActivationID: rollback.ActivationID}); !errors.Is(err, ErrWebBundleStale) {
+	if err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		_, err := retireWebBundlePage(ctx, tx, s.Identity.PageSnapshotRef, rollback.ActivationID)
+		return err
+	}); !errors.Is(err, ErrWebBundleStale) {
 		t.Fatalf("late uninstall affected replacement: %v", err)
 	}
 	var history int

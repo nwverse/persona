@@ -9,30 +9,15 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// PublishWebBundleSnapshot is the server-only handoff from the package verifier.
-// Publish at activation with the replaced activation ID. Changed pages and
-// rollback use a new activation. An unaffected page needs no publication.
-func (h *Manager) PublishWebBundleSnapshot(ctx context.Context, p extwire.WebBundlePublish) (extwire.PageSnapshotActivation, error) {
-	if h.opts.Hub == nil || p.Snapshot.Identity.Manager != cmp.Or(h.opts.ManagerID, assistantwire.AssistantID) {
-		return extwire.PageSnapshotActivation{}, i18n.Err("web-bundle.unavailable")
-	}
-	return buswire.Call(ctx, h.opts.Hub, extwire.WebBundlePublishMethod, p)
-}
-
-// RetireWebBundleSnapshot withdraws a page on removal or uninstall. The expected
-// activation prevents a delayed removal from touching a replacement install.
-func (h *Manager) RetireWebBundleSnapshot(ctx context.Context, p extwire.WebBundleRetire) error {
-	if h.opts.Hub == nil || p.Ref.Manager != cmp.Or(h.opts.ManagerID, assistantwire.AssistantID) {
-		return i18n.Err("web-bundle.unavailable")
-	}
-	_, err := buswire.Call(ctx, h.opts.Hub, extwire.WebBundleRetireMethod, p)
-	return err
+func (h *Manager) webBundleManagerID() string {
+	return cmp.Or(h.opts.ManagerID, assistantwire.AssistantID)
 }
 
 func (h *Manager) webBundleRoutes(api *http.ServeMux) {
@@ -50,24 +35,30 @@ func (h *Manager) webBundleOwner(w http.ResponseWriter, r *http.Request, op extw
 		writeExtensionResponseError(w, r, http.StatusForbidden, extwire.CodeWebBundleOwner, i18n.Err("web-bundle.owner_required"))
 		return
 	}
-	if h.opts.Hub == nil {
+	if h.opts.Hub == nil || h.extensions == nil {
 		writeWebBundleError(w, r, errBusOffline)
 		return
 	}
 	var run func(context.Context, extwire.WebBundleReviewRun) extwire.WebBundleReviewResult
-	if op == extwire.WebBundleReview {
-		var err error
-		if h.opts.WebBundleReviewer != nil {
+	var out extwire.WebBundleOwnerReply
+	err := h.extensions.reg.WithWebBundleExtension(r.PathValue("id"), func(ext *extension.Extension) error {
+		p.Current = ext.WebBundleReviewSnapshot(h.webBundleManagerID(), r.PathValue("page"))
+		if p.Current != nil && op == extwire.WebBundleReview {
+			if h.opts.WebBundleReviewer == nil {
+				return &rpc.Error{Code: string(extwire.ReviewUnavailable), Message: "the isolated reviewer is unavailable"}
+			}
 			var machine string
+			var err error
 			machine, run, err = h.opts.WebBundleReviewer(r.Context())
+			if err != nil || run == nil {
+				return &rpc.Error{Code: string(extwire.ReviewUnavailable), Message: "the isolated reviewer is unavailable"}
+			}
 			p.MachineID = wireids.MachineID(machine)
 		}
-		if err != nil || run == nil {
-			writeExtensionResponseError(w, r, http.StatusServiceUnavailable, string(extwire.ReviewUnavailable), i18n.Err("web-bundle.review_unavailable"))
-			return
-		}
-	}
-	out, err := buswire.Call(r.Context(), h.opts.Hub, extwire.WebBundleOwnerMethod, p)
+		var err error
+		out, err = buswire.Call(r.Context(), h.opts.Hub, extwire.WebBundleOwnerMethod, p)
+		return err
+	})
 	if err != nil {
 		writeWebBundleError(w, r, err)
 		return
@@ -90,6 +81,9 @@ func writeWebBundleError(w http.ResponseWriter, r *http.Request, err error) {
 	var re *rpc.Error
 	if errors.As(err, &re) {
 		switch re.Code {
+		case string(extwire.ReviewUnavailable):
+			writeExtensionResponseError(w, r, http.StatusServiceUnavailable, re.Code, i18n.Err("web-bundle.review_unavailable"))
+			return
 		case extwire.CodeWebBundleOwner:
 			writeExtensionResponseError(w, r, http.StatusForbidden, re.Code, i18n.Err("web-bundle.owner_required"))
 			return
@@ -130,8 +124,13 @@ func (h *Manager) runWebBundleReview(run extwire.WebBundleReviewRun, review func
 	cancel()
 	finishCtx, finish := context.WithTimeout(context.WithoutCancel(h.ctx), 5*time.Second)
 	defer finish()
-	_, err := buswire.Call(finishCtx, h.opts.Hub, extwire.WebBundleFinishMethod, extwire.WebBundleReviewCompletion{
-		Binding: run.Job.Binding, Result: result,
+	binding := run.Job.Binding
+	err := h.extensions.reg.WithWebBundleExtension(string(binding.Identity.ExtensionID), func(ext *extension.Extension) error {
+		if !ext.MatchesWebBundle(binding.Identity, binding.Digest, run.Snapshot.SourceRevision) {
+			return nil // The sealed activation has already been replaced.
+		}
+		_, err := buswire.Call(finishCtx, h.opts.Hub, extwire.WebBundleFinishMethod, extwire.WebBundleReviewCompletion{Binding: binding, Result: result})
+		return err
 	})
 	var re *rpc.Error
 	if err != nil && (!errors.As(err, &re) || re.Code != extwire.CodeWebBundleStale && re.Code != extwire.CodeWebBundleNotFound) {

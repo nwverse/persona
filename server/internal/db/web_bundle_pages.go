@@ -46,55 +46,83 @@ func lockWebBundlePage(ctx context.Context, tx pgx.Tx, ref extwire.PageSnapshotR
 	return p, err
 }
 
-// PublishWebBundleSnapshot installs a sealed snapshot at an expected activation.
-// Its previous receipt and grant stay as history. Only this new activation can
-// accept future review or authorization, including when a previous digest returns.
-func (d *DB) PublishWebBundleSnapshot(ctx context.Context, p extwire.WebBundlePublish) (next extwire.PageSnapshotActivation, revoked extwire.WebBundleGrantID, err error) {
-	if !p.Snapshot.Valid() {
-		return next, "", ErrWebBundleStale
-	}
-	next = extwire.PageSnapshotActivation{ActivationID: extwire.WebBundleActivationID(rand.Text()), PageRevision: extwire.PageRevision(rand.Text())}
-	snapshot, contents := p.Snapshot, p.Snapshot.Contents
+// Replacing a sealed snapshot retires the old activation and retains its
+// receipt and grant as history, even when a previous digest returns.
+func writeWebBundleSnapshot(ctx context.Context, tx pgx.Tx, snapshot extwire.PageSnapshot, previous extwire.WebBundleActivationID) (next webBundlePage, revoked extwire.WebBundleGrantID, err error) {
+	next.PageSnapshotActivation = extwire.PageSnapshotActivation{ActivationID: extwire.WebBundleActivationID(rand.Text()), PageRevision: extwire.PageRevision(rand.Text())}
+	contents := snapshot.Contents
 	if contents == nil {
 		contents = map[string][]byte{}
 	}
 	snapshot.Contents = nil // ordinary status and use checks read only the manifest
-	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
-		args := append(webBundlePageArgs(snapshot.Identity.PageSnapshotRef), next.ActivationID, next.PageRevision, snapshot, contents)
-		if p.PreviousActivation == "" {
-			tag, err := tx.Exec(ctx, `INSERT INTO web_bundle_pages(owner,manager,extension_id,page_id,activation_id,page_revision,snapshot,contents)
+	next.snapshot = snapshot
+	args := append(webBundlePageArgs(snapshot.Identity.PageSnapshotRef), next.ActivationID, next.PageRevision, snapshot, contents)
+	if previous == "" {
+		tag, err := tx.Exec(ctx, `INSERT INTO web_bundle_pages(owner,manager,extension_id,page_id,activation_id,page_revision,snapshot,contents)
 				VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (owner,manager,extension_id,page_id) DO NOTHING`, args...)
-			if err == nil && tag.RowsAffected() != 1 {
-				err = ErrWebBundleStale
-			}
-			return err
+		if err == nil && tag.RowsAffected() != 1 {
+			err = ErrWebBundleStale
 		}
-		tag, err := tx.Exec(ctx, `UPDATE web_bundle_pages SET activation_id=$5,page_revision=$6,snapshot=$7,contents=$8,review_job=NULL WHERE `+
-			webBundlePageKey+` AND activation_id=$9`, append(args, p.PreviousActivation)...)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() != 1 {
-			return ErrWebBundleStale
-		}
-		revoked, err = revokeWebBundleGrant(ctx, tx, p.PreviousActivation)
-		return err
-	})
+		return next, "", err
+	}
+	tag, err := tx.Exec(ctx, `UPDATE web_bundle_pages SET activation_id=$5,page_revision=$6,snapshot=$7,contents=$8,review_job=NULL WHERE `+
+		webBundlePageKey+` AND activation_id=$9`, append(args, previous)...)
+	if err != nil {
+		return next, "", err
+	}
+	if tag.RowsAffected() != 1 {
+		return next, "", ErrWebBundleStale
+	}
+	revoked, err = revokeWebBundleGrant(ctx, tx, previous)
 	return next, revoked, err
 }
 
-func (d *DB) RetireWebBundleSnapshot(ctx context.Context, p extwire.WebBundleRetire) (revoked extwire.WebBundleGrantID, err error) {
+func retireWebBundlePage(ctx context.Context, tx pgx.Tx, ref extwire.PageSnapshotRef, activation extwire.WebBundleActivationID) (extwire.WebBundleGrantID, error) {
+	tag, err := tx.Exec(ctx, `DELETE FROM web_bundle_pages WHERE `+webBundlePageKey+` AND activation_id=$5`,
+		append(webBundlePageArgs(ref), activation)...)
+	if err != nil {
+		return "", err
+	}
+	if tag.RowsAffected() != 1 {
+		return "", ErrWebBundleStale
+	}
+	return revokeWebBundleGrant(ctx, tx, activation)
+}
+
+// PruneWebBundleInstallation retires the verified manager's replaced pages
+// across enrolled owners. The manager holds the registry's package operation
+// lock while reporting the inventory so delayed events use the current package.
+func (d *DB) PruneWebBundleInstallation(ctx context.Context, manager string, current extwire.WebBundleInstallation) (revoked []extwire.WebBundleGrantID, err error) {
 	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `DELETE FROM web_bundle_pages WHERE `+webBundlePageKey+` AND activation_id=$5`,
-			append(webBundlePageArgs(p.Ref), p.ActivationID)...)
+		rows, err := tx.Query(ctx, `SELECT activation_id,snapshot FROM web_bundle_pages
+			WHERE manager=$1 AND extension_id=$2 ORDER BY owner,page_id FOR UPDATE`, manager, current.ExtensionID)
 		if err != nil {
 			return err
 		}
-		if tag.RowsAffected() != 1 {
-			return ErrWebBundleStale
+		pages, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (webBundlePage, error) {
+			var p webBundlePage
+			err := row.Scan(&p.ActivationID, &p.snapshot)
+			return p, err
+		})
+		if err != nil {
+			return err
 		}
-		revoked, err = revokeWebBundleGrant(ctx, tx, p.ActivationID)
-		return err
+		for _, p := range pages {
+			id := p.snapshot.Identity
+			latest, present := current.Pages[id.PageID]
+			if present && current.InstallID == id.InstallID && latest.Revision == p.snapshot.SourceRevision &&
+				extwire.BoundWebBundleDigest(id, latest.Digest) == p.snapshot.Digest {
+				continue
+			}
+			grant, err := retireWebBundlePage(ctx, tx, id.PageSnapshotRef, p.ActivationID)
+			if err != nil {
+				return err
+			}
+			if grant != "" {
+				revoked = append(revoked, grant)
+			}
+		}
+		return nil
 	})
 	return revoked, err
 }
@@ -105,6 +133,7 @@ func (p webBundlePage) status(ctx context.Context, tx pgx.Tx) (extwire.WebBundle
 		Identity: s.Identity, WebBundleIntent: extwire.WebBundleIntent{PageRevision: p.PageRevision, Digest: s.Digest},
 		Tier: s.Tier, Publisher: extwire.PlainWebBundleText(s.Publisher), Files: s.Files, UpgradeDiff: s.UpgradeDiff,
 		StaticScanSummary: s.StaticScanSummary, ActionContract: s.ActionContract, BackendArtifactDigest: s.BackendArtifactDigest,
+		UpgradeActions: s.UpgradeActions,
 	}
 	if out.Publisher == "" {
 		out.Publisher = "unsigned"
@@ -179,18 +208,32 @@ func lockWebBundleOwner(ctx context.Context, tx pgx.Tx, caller devicewire.Caller
 
 // WebBundleOwnerCommand applies the owner's request to the current page. The
 // caller, reference, operation and intent come from one Hub admission.
-func (d *DB) WebBundleOwnerCommand(ctx context.Context, caller devicewire.Caller, ref extwire.PageSnapshotRef,
+func (d *DB) WebBundleOwnerCommand(ctx context.Context, caller devicewire.Caller, ref extwire.PageSnapshotRef, current *extwire.PageSnapshot,
 	op extwire.WebBundleOperation, intent extwire.WebBundleIntent, machine wireids.MachineID) (out extwire.WebBundleOwnerReply, revoked extwire.WebBundleGrantID, err error) {
+	var decisionErr error
 	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
 		if err := lockWebBundleOwner(ctx, tx, caller, ref.Owner); err != nil {
 			return err
 		}
-		p, err := lockWebBundlePage(ctx, tx, ref, op != extwire.WebBundleQuery)
-		if err != nil {
+		p, err := lockWebBundlePage(ctx, tx, ref, true)
+		if err != nil && !errors.Is(err, ErrWebBundleNotFound) {
 			return err
 		}
+		if current == nil {
+			return ErrWebBundleNotFound
+		}
+		if current.Identity.PageSnapshotRef != ref || !current.Valid() {
+			return ErrOwnerAdmission
+		}
+		if p.ActivationID == "" || p.snapshot.Identity != current.Identity || p.snapshot.Digest != current.Digest || p.snapshot.SourceRevision != current.SourceRevision {
+			p, revoked, err = writeWebBundleSnapshot(ctx, tx, *current, p.ActivationID)
+			if err != nil {
+				return err
+			}
+		}
 		if op != extwire.WebBundleQuery && (p.PageRevision != intent.PageRevision || p.snapshot.Digest != intent.Digest) {
-			return ErrWebBundleStale
+			decisionErr = ErrWebBundleStale
+			return nil // Commit the current snapshot even when the owner's click was stale.
 		}
 		out.Status, err = p.status(ctx, tx)
 		if err != nil {
@@ -220,6 +263,9 @@ func (d *DB) WebBundleOwnerCommand(ctx context.Context, caller devicewire.Caller
 			return ErrOwnerAdmission
 		}
 	})
+	if err == nil {
+		err = decisionErr
+	}
 	out.Status.State = webBundleAvailability(out.Status)
 	return out, revoked, err
 }
@@ -260,7 +306,7 @@ func (d *DB) CheckWebBundleUse(ctx context.Context, use extwire.WebBundleUse) er
 		if err != nil {
 			return err
 		}
-		if p.snapshot.Identity != use.Identity || p.PageRevision != use.PageRevision || p.snapshot.Digest != use.Digest {
+		if p.snapshot.Identity != use.Identity || p.snapshot.SourceRevision != use.SourceRevision || p.PageRevision != use.PageRevision || p.snapshot.Digest != use.Digest {
 			return ErrWebBundleStale
 		}
 		status, err := p.status(ctx, tx)

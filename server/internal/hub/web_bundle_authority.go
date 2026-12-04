@@ -73,9 +73,8 @@ func readWebBundleIntent(w http.ResponseWriter, r *http.Request, intent *extwire
 }
 
 type webBundleLedger interface {
-	PublishWebBundleSnapshot(context.Context, extwire.WebBundlePublish) (extwire.PageSnapshotActivation, extwire.WebBundleGrantID, error)
-	RetireWebBundleSnapshot(context.Context, extwire.WebBundleRetire) (extwire.WebBundleGrantID, error)
-	WebBundleOwnerCommand(context.Context, devicewire.Caller, extwire.PageSnapshotRef, extwire.WebBundleOperation, extwire.WebBundleIntent, wireids.MachineID) (extwire.WebBundleOwnerReply, extwire.WebBundleGrantID, error)
+	PruneWebBundleInstallation(context.Context, string, extwire.WebBundleInstallation) ([]extwire.WebBundleGrantID, error)
+	WebBundleOwnerCommand(context.Context, devicewire.Caller, extwire.PageSnapshotRef, *extwire.PageSnapshot, extwire.WebBundleOperation, extwire.WebBundleIntent, wireids.MachineID) (extwire.WebBundleOwnerReply, extwire.WebBundleGrantID, error)
 	FinishWebBundleReview(context.Context, extwire.WebBundleReviewCompletion) error
 	CheckWebBundleUse(context.Context, extwire.WebBundleUse) error
 }
@@ -88,11 +87,25 @@ func (h *Hub) webBundleLedger() (webBundleLedger, error) {
 }
 
 func init() {
-	handleTypedBus(extwire.WebBundlePublishMethod, "custom Web page: ", (*Hub).busWebBundlePublish)
-	handleTypedBus(extwire.WebBundleRetireMethod, "custom Web page: ", (*Hub).busWebBundleRetire)
+	handleTypedBus(extwire.WebBundlePruneMethod, "custom Web page: ", (*Hub).busWebBundlePrune)
 	handleTypedBus(extwire.WebBundleOwnerMethod, "custom Web page: ", (*Hub).busWebBundleOwner)
 	handleTypedBus(extwire.WebBundleFinishMethod, "custom Web page: ", (*Hub).busWebBundleFinish)
 	handleTypedBus(extwire.WebBundleUseMethod, "custom Web page: ", (*Hub).busWebBundleUse)
+}
+
+func (h *Hub) busWebBundlePrune(ctx context.Context, c *busConn, p extwire.WebBundleInstallation) (buswire.None, error) {
+	s, err := h.webBundleLedger()
+	if err != nil {
+		return buswire.None{}, err
+	}
+	manager := c.managerID()
+	revoked, err := s.PruneWebBundleInstallation(ctx, manager, p)
+	if err == nil {
+		for _, grant := range revoked {
+			h.webBundleGrantRevoked(manager, grant)
+		}
+	}
+	return buswire.None{}, webBundleBusError(err)
 }
 
 func webBundleBusError(err error) error {
@@ -121,45 +134,23 @@ func (h *Hub) busWebBundleOwner(ctx context.Context, c *busConn, p extwire.WebBu
 	if err != nil {
 		return extwire.WebBundleOwnerReply{}, err
 	}
-	if machine := string(p.MachineID); a.op == extwire.WebBundleReview && (h.machineByID(machine) == nil || h.machineOwner(machine) != manager || h.machineUntrusted(machine)) {
-		return extwire.WebBundleOwnerReply{}, i18n.Err("web-bundle.review_unavailable")
+	var current *extwire.PageSnapshot
+	if p.Current != nil {
+		bound, ok := p.Current.ForOwner(a.ref)
+		if !ok {
+			return extwire.WebBundleOwnerReply{}, webBundleBusError(db.ErrOwnerAdmission)
+		}
+		current = &bound
 	}
-	out, revoked, err := s.WebBundleOwnerCommand(ctx, a.caller, a.ref, a.op, a.intent, p.MachineID)
-	if err == nil {
+	if machine := string(p.MachineID); current != nil && a.op == extwire.WebBundleReview && (h.machineByID(machine) == nil || h.machineOwner(machine) != manager || h.machineUntrusted(machine)) {
+		return extwire.WebBundleOwnerReply{}, &rpc.Error{Code: string(extwire.ReviewUnavailable), Message: "the isolated reviewer is unavailable"}
+	}
+	out, revoked, err := s.WebBundleOwnerCommand(ctx, a.caller, a.ref, current, a.op, a.intent, p.MachineID)
+	if err == nil || errors.Is(err, db.ErrWebBundleStale) {
 		out.RevokedGrant = revoked
 		h.webBundleGrantRevoked(manager, revoked)
 	}
 	return out, webBundleBusError(err)
-}
-
-func (h *Hub) busWebBundlePublish(ctx context.Context, c *busConn, p extwire.WebBundlePublish) (extwire.PageSnapshotActivation, error) {
-	if c.managerID() != p.Snapshot.Identity.Manager {
-		return extwire.PageSnapshotActivation{}, webBundleBusError(db.ErrOwnerAdmission)
-	}
-	s, err := h.webBundleLedger()
-	if err != nil {
-		return extwire.PageSnapshotActivation{}, err
-	}
-	out, revoked, err := s.PublishWebBundleSnapshot(ctx, p)
-	if err == nil {
-		h.webBundleGrantRevoked(c.managerID(), revoked)
-	}
-	return out, webBundleBusError(err)
-}
-
-func (h *Hub) busWebBundleRetire(ctx context.Context, c *busConn, p extwire.WebBundleRetire) (buswire.None, error) {
-	if c.managerID() != p.Ref.Manager {
-		return buswire.None{}, webBundleBusError(db.ErrOwnerAdmission)
-	}
-	s, err := h.webBundleLedger()
-	if err != nil {
-		return buswire.None{}, err
-	}
-	revoked, err := s.RetireWebBundleSnapshot(ctx, p)
-	if err == nil {
-		h.webBundleGrantRevoked(c.managerID(), revoked)
-	}
-	return buswire.None{}, webBundleBusError(err)
 }
 
 func (h *Hub) busWebBundleFinish(ctx context.Context, c *busConn, p extwire.WebBundleReviewCompletion) (buswire.None, error) {

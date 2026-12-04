@@ -11,6 +11,10 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
+// WebBundleReviewEvidenceLimit bounds the complete encoded review request.
+// The runner also treats a model context rejection as an incomplete review.
+const WebBundleReviewEvidenceLimit = 256 << 10
+
 type PageDigest string
 type PageRevision string
 type WebBundlePageID string
@@ -70,6 +74,11 @@ type PageFileChange struct {
 	After  PageDigest `json:"after,omitempty"`
 }
 
+type PageActionDiff struct {
+	Added   []string `json:"added,omitempty"`
+	Removed []string `json:"removed,omitempty"`
+}
+
 // PageSnapshot is the sealed output of the server package verifier. Digest is
 // its canonical digest over the identity, tier, entry, manifest, action contract,
 // and the privileged backend artifact. The Hub assigns the activation and
@@ -77,16 +86,40 @@ type PageFileChange struct {
 type PageSnapshot struct {
 	Identity              PageSnapshotIdentity `json:"identity"`
 	Digest                PageDigest           `json:"digest"`
+	SourceRevision        string               `json:"source_revision,omitempty"`
 	Tier                  WebBundleTier        `json:"tier"`
 	Entry                 string               `json:"entry"`
 	Files                 []PageSnapshotFile   `json:"files"`
 	Contents              map[string][]byte    `json:"contents"`
+	EvidenceTooLarge      bool                 `json:"evidence_too_large,omitempty"`
 	ActionContract        json.RawMessage      `json:"action_contract"`
 	BackendArtifactDigest PageDigest           `json:"backend_artifact_digest,omitempty"`
 	Permissions           json.RawMessage      `json:"permissions,omitempty"`
 	StaticScanSummary     StaticScanSummary    `json:"static_scan_summary"`
 	UpgradeDiff           []PageFileChange     `json:"upgrade_diff"`
+	UpgradeActions        PageActionDiff       `json:"upgrade_actions,omitzero"`
 	Publisher             string               `json:"verified_publisher,omitempty"`
+}
+
+// ForOwner binds a package verifier's digest to one enrolled owner's page.
+// The verifier already sealed the tier, entry, files, actions and backend.
+func (s PageSnapshot) ForOwner(ref PageSnapshotRef) (PageSnapshot, bool) {
+	source := s.Identity.PageSnapshotRef
+	if !s.Digest.Valid() || source.Owner != "" || source.Manager != ref.Manager || source.ExtensionID != ref.ExtensionID || source.PageID != ref.PageID {
+		return PageSnapshot{}, false
+	}
+	s.Identity.PageSnapshotRef = ref
+	s.Digest = BoundWebBundleDigest(s.Identity, s.Digest)
+	return s, s.Valid()
+}
+
+func BoundWebBundleDigest(identity PageSnapshotIdentity, bundle PageDigest) PageDigest {
+	data, _ := json.Marshal(struct {
+		Identity PageSnapshotIdentity `json:"identity"`
+		Bundle   PageDigest           `json:"bundle"`
+	}{identity, bundle})
+	sum := sha256.Sum256(append([]byte("persona:owner-web-bundle:v1\n"), data...))
+	return PageDigest(hex.EncodeToString(sum[:]))
 }
 
 func (s PageSnapshot) Valid() bool {
@@ -130,14 +163,15 @@ type PageSnapshotActivation struct {
 	PageRevision PageRevision          `json:"page_revision"`
 }
 
-// Publish replaces the expected activation. A new installation, changed digest
-// or explicit rollback gets a new activation even if a historic digest returns.
-type WebBundlePublish struct {
-	Snapshot           PageSnapshot          `json:"snapshot"`
-	PreviousActivation WebBundleActivationID `json:"previous_activation,omitempty"`
+type WebBundleSourceVersion struct {
+	Digest   PageDigest `json:"digest"`
+	Revision string     `json:"revision,omitempty"`
 }
 
-type WebBundleRetire struct {
-	Ref          PageSnapshotRef       `json:"ref"`
-	ActivationID WebBundleActivationID `json:"activation_id"`
+// WebBundleInstallation is the verifier's current inventory for one extension.
+// It can retire old activations without sending bundle bytes or an owner ID.
+type WebBundleInstallation struct {
+	ExtensionID wireids.ExtensionID                        `json:"extension_id"`
+	InstallID   WebBundleInstallID                         `json:"install_id,omitempty"`
+	Pages       map[WebBundlePageID]WebBundleSourceVersion `json:"pages,omitempty"`
 }

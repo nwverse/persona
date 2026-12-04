@@ -3,9 +3,12 @@ package extmgr
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -25,7 +28,7 @@ type WebBundleLease struct {
 }
 
 func (h *Manager) OpenWebBundleUse(ctx context.Context, use extwire.WebBundleUse) (*WebBundleLease, error) {
-	if h.opts.Hub == nil {
+	if h.opts.Hub == nil || h.extensions == nil || use.Identity.Manager != h.webBundleManagerID() {
 		return nil, errBusOffline
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -44,7 +47,14 @@ func (h *Manager) OpenWebBundleUse(ctx context.Context, use extwire.WebBundleUse
 	}
 	// Register first so a concurrent revocation cancels this use or is seen
 	// by the authoritative check before anything starts.
-	if err := l.Check(); err != nil {
+	err := h.extensions.reg.WithWebBundleExtension(string(use.Identity.ExtensionID), func(ext *extension.Extension) error {
+		if ext == nil {
+			return i18n.Err("web-bundle.not_found")
+		}
+		l.use.SourceRevision = ext.Record.WebBundleLineage.Pages[string(use.Identity.PageID)].Revision
+		return l.check(ext)
+	})
+	if err != nil {
 		l.Close()
 		return nil, err
 	}
@@ -62,13 +72,51 @@ func (l *WebBundleLease) watchConnection(disconnected <-chan struct{}) {
 func (l *WebBundleLease) Context() context.Context { return l.ctx }
 
 func (l *WebBundleLease) Check() error {
+	return l.manager.extensions.reg.WithWebBundleExtension(string(l.use.Identity.ExtensionID), l.check)
+}
+
+func (l *WebBundleLease) check(ext *extension.Extension) error {
 	if err := l.ctx.Err(); err != nil {
 		return err
+	}
+	if !ext.MatchesWebBundle(l.use.Identity, l.use.Digest, l.use.SourceRevision) {
+		return i18n.Err("web-bundle.stale")
 	}
 	if _, err := buswire.Call(l.ctx, l.manager.opts.Hub, extwire.WebBundleUseMethod, l.use); err != nil {
 		return err
 	}
 	return l.ctx.Err()
+}
+
+func (h *Manager) webBundleInstallationChanged(ctx context.Context, id string, prune bool) {
+	s := &h.webBundleUses
+	s.mu.Lock()
+	active := len(s.active) != 0
+	s.mu.Unlock()
+	if !active && !prune {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	err := h.extensions.reg.WithWebBundleExtension(id, func(ext *extension.Extension) error {
+		s.mu.Lock()
+		for l := range s.active {
+			u := l.use
+			if string(u.Identity.ExtensionID) == id && !ext.MatchesWebBundle(u.Identity, u.Digest, u.SourceRevision) {
+				l.cancel()
+				delete(s.active, l)
+			}
+		}
+		s.mu.Unlock()
+		if !prune || h.opts.Hub == nil {
+			return nil
+		}
+		_, err := buswire.Call(ctx, h.opts.Hub, extwire.WebBundlePruneMethod, ext.WebBundleInstallation(id))
+		return err
+	})
+	if err != nil {
+		h.logf("plugin %s: retire replaced custom Web pages: %v", id, err)
+	}
 }
 
 func (l *WebBundleLease) Close() {
