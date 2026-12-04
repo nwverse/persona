@@ -14,6 +14,7 @@ import (
 
 func TestStartIdempotencyDeduplicatesLiveAndRestartedRPCs(t *testing.T) {
 	n, hub := runtimeNode(t)
+	n.dir = t.TempDir()
 	assistantHub(hub)
 	rt := dialRuntime(t, n, dshHello())
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -55,7 +56,7 @@ func TestStartIdempotencyDeduplicatesLiveAndRestartedRPCs(t *testing.T) {
 	select {
 	case <-entered:
 	case got := <-replies:
-		t.Fatalf("first start did not reach the runtime: %+v", got)
+		t.Fatalf("first start did not reach the runtime: session=%q err=%v", got.sid, got.err)
 	case <-time.After(5 * time.Second):
 		t.Fatal("runtime did not receive start")
 	}

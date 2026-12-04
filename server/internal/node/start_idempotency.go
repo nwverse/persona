@@ -39,6 +39,9 @@ func unknownStartOutcome() error {
 }
 
 func (n *Node) beginStartRequest(ctx context.Context, key proto.StartIdempotencyKey) (*startRequestReceipt, func(any, *error) error, error) {
+	if n.dir == "" {
+		return nil, nil, errors.New("the node has no data directory for Agent start receipts")
+	}
 	issued, err := key.IssuedAt()
 	if err != nil {
 		return nil, nil, &rpc.Error{Code: "invalid_params", Message: err.Error()}
@@ -101,6 +104,9 @@ func expiredStartKey() error {
 }
 
 func (n *Node) startRequestStatus(key proto.StartIdempotencyKey) (proto.StartStatus, error) {
+	if n.dir == "" {
+		return proto.StartStatus{}, errors.New("the node has no data directory for Agent start receipts")
+	}
 	if _, err := key.IssuedAt(); err != nil {
 		return proto.StartStatus{}, &rpc.Error{Code: "invalid_params", Message: err.Error()}
 	}
