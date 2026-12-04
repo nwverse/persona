@@ -127,6 +127,7 @@ export class AssistantModelSwitchController {
   };
 
   @Trace inspectedLauncher: string = '';
+  @Trace targetMachineId: string = '';
   @Trace models: AssistantModelOption[] = [];
   @Trace visibleModels: AssistantModelOption[] = [];
   @Trace aliases: Record<string, string> = {};
@@ -205,6 +206,7 @@ export class AssistantModelSwitchController {
     if (!forceRefresh && key === this.targetKey && this.launchers.length > 0 && !this.error) return;
 
     if (key !== this.targetKey) {
+      this.targetMachineId = machineId;
       this.frozenSwitchPayload = undefined;
       this.frozenSwitchOpId = '';
       this.uncertainOperationId = '';
@@ -227,16 +229,17 @@ export class AssistantModelSwitchController {
     this.defaultRule = rule;
 
     const repo = client.repo();
+    const targetMachine = (this.targetMachineId || machineId).trim();
     const refreshSuffix = forceRefresh ? '&refresh=1' : '';
     try {
-      const sharedPath = '/api/v1/machines/' + segment(machineId) + '/launchers?purpose=assistant' + refreshSuffix;
-      const ownMainPath = '/api/v1/machines/' + segment(machineId) + '/launchers?purpose=assistant.main' + refreshSuffix;
+      const sharedPath = '/api/v1/machines/' + segment(targetMachine) + '/launchers?purpose=assistant' + refreshSuffix;
+      const ownMainPath = '/api/v1/machines/' + segment(targetMachine) + '/launchers?purpose=assistant.main' + refreshSuffix;
       const requests: Promise<Record<string, Object>>[] = [
         repo.call(sharedPath),
         repo.call(ownMainPath)
       ];
       if (rule === 'supervise') {
-        const supPath = '/api/v1/machines/' + segment(machineId) + '/launchers?purpose=assistant.supervise' + refreshSuffix;
+        const supPath = '/api/v1/machines/' + segment(targetMachine) + '/launchers?purpose=assistant.supervise' + refreshSuffix;
         requests.push(repo.call(supPath));
       }
       const results = await Promise.all(requests);
@@ -327,7 +330,7 @@ export class AssistantModelSwitchController {
     expectedSeq?: number
   ): Promise<void> {
     const seq = expectedSeq ?? ++this.sequence;
-    const machineId = row.machine || client.mainMachineId;
+    const machineId = (this.targetMachineId || row.machine || client.mainMachineId).trim();
     if (!machineId || !launcherName) return;
 
     this.inspectedLauncher = launcherName;
@@ -404,6 +407,27 @@ export class AssistantModelSwitchController {
     }
   }
 
+  setTargetMachine(machineId: string, client?: ClientModel, row?: ResourceRow): void {
+    const clean = (machineId || '').trim();
+    if (!clean || clean === this.targetMachineId) return;
+    this.targetMachineId = clean;
+    this.inspectedLauncher = '';
+    this.models = [];
+    this.visibleModels = [];
+    this.frozenSwitchPayload = undefined;
+    this.frozenSwitchOpId = '';
+    this.error = '';
+    if (client && row) {
+      void this.load(client, row, true);
+    }
+  }
+
+  isCrossComputerSwitch(row: ResourceRow, client: ClientModel): boolean {
+    const source = (row.machine || client.mainMachineId || '').trim();
+    const target = (this.targetMachineId || source).trim();
+    return !!source && !!target && source !== target;
+  }
+
   async chooseModelOrStageSwitch(
     client: ClientModel,
     row: ResourceRow,
@@ -413,19 +437,22 @@ export class AssistantModelSwitchController {
   ): Promise<boolean> {
     const option = this.launchers.find((l: AssistantLauncherOption) => l.name === launcherName);
     const snap = sessionSnapshotFromRow(row);
-    if (option && switchNeeded(snap, option)) {
+    const crossComputer = this.isCrossComputerSwitch(row, client);
+    if (option && (switchNeeded(snap, option) || crossComputer)) {
       const segmentsAvailable = this.segmentsEnabled && Array.isArray(client.features) &&
         client.features.includes(ASSISTANT_SEGMENTS_FEATURE);
-      if (segmentsAvailable) {
+      if (segmentsAvailable || crossComputer) {
         this.pendingSwitchTargetLauncher = option.name;
         this.pendingSwitchTargetLabel = option.displayName || option.name;
         this.pendingSwitchTargetModel = modelId;
         this.pendingSwitchTargetEffort = effort;
         this.pendingSwitchTargetRuntime = '';
         this.pendingSwitchTargetChannel = '';
-        this.pendingSwitchTargetReason = this.isOtherEngineLauncher(row, option)
-          ? this.otherEngineDisplay(option)
-          : (option.displayName || option.name);
+        this.pendingSwitchTargetReason = crossComputer
+          ? client.machineName(this.targetMachineId)
+          : this.isOtherEngineLauncher(row, option)
+            ? this.otherEngineDisplay(option)
+            : (option.displayName || option.name);
         this.frozenSwitchPayload = undefined;
         this.frozenSwitchOpId = '';
         this.uncertainOperationId = '';
@@ -528,12 +555,13 @@ export class AssistantModelSwitchController {
     allowOfflineSource: boolean = false
   ): Promise<boolean> {
     const cid = this.conversationId(row);
-    const machineId = row.machine || client.mainMachineId;
+    const sourceMachineId = row.machine || client.mainMachineId;
+    const targetMachineId = (this.targetMachineId || sourceMachineId).trim();
     const replayFrozen = retryExisting && !!this.frozenSwitchPayload && !!this.frozenSwitchOpId;
     const targetLauncher = replayFrozen
       ? Wire.text(this.frozenSwitchPayload!, 'launcher')
       : (this.pendingSwitchTargetLauncher || this.inspectedLauncher);
-    if (!cid || !machineId || !targetLauncher || this.saving) return false;
+    if (!cid || !sourceMachineId || !targetMachineId || !targetLauncher || this.saving) return false;
     if (!replayFrozen) {
       const targetOption = this.launchers.find((l: AssistantLauncherOption) => l.name === targetLauncher);
       if (this.supervisionRequired && targetOption && !launcherSupervisionPolicy(targetOption)) {
@@ -561,8 +589,8 @@ export class AssistantModelSwitchController {
       reqBody = buildStrictSwitchRequest({
         operationId: opId,
         expectedEpoch,
-        sourceMachineId: machineId,
-        machineId,
+        sourceMachineId,
+        machineId: targetMachineId,
         launcher: targetLauncher,
         model: this.pendingSwitchTargetModel || undefined,
         effort: this.pendingSwitchTargetEffort || undefined,
@@ -617,7 +645,7 @@ export class AssistantModelSwitchController {
       }
 
       this.switchPending = true;
-      return await this.pollUntilDone(client, row, this.activeSwitchOp, machineId, seq);
+      return await this.pollUntilDone(client, row, this.activeSwitchOp, sourceMachineId, seq);
     } catch (e) {
       if (seq !== this.sequence) return false;
       const errObj = e as Object as Record<string, Object>;

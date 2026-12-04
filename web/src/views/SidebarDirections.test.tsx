@@ -12,6 +12,7 @@ vi.hoisted(() => {
 });
 import { t } from "../i18n";
 import { resetDirectionNames } from "../lib/direction-names";
+import { DIRECTION_SESSIONS_FEATURE, resetDirectionSessions } from "../lib/direction-sessions";
 import { refreshDirectionTree, resetDirectionTree, type DirectionTree } from "../lib/direction-tree";
 import { SIDEBAR_MAIN_TASKS_KEY, writeSidebarMainTasks } from "../lib/labs";
 import { SIDEBAR_KEEP_PLACE_KEY } from "../lib/labs-sidebar-keep-place";
@@ -19,6 +20,7 @@ import { holdSidebarScroll, sidebarScrollHeld } from "../lib/sidebar-api";
 import { refresh, reset } from "../lib/store";
 import type { Session } from "../lib/types";
 import { Sidebar } from "./Sidebar";
+import { SidebarDirectionsSection } from "./SidebarDirections";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -86,6 +88,7 @@ afterEach(() => {
   reset();
   resetDirectionNames();
   resetDirectionTree();
+  resetDirectionSessions();
   vi.unstubAllGlobals();
 });
 
@@ -209,6 +212,63 @@ describe("opening an Agent under a to-do (#21604)", () => {
   it("changes nothing when the lab is off (the default)", async () => {
     await openIcon();
     expect(sidebarScrollHeld("s:mac/s1")).toBe(false);
+  });
+});
+
+describe("direction_sessions filed rows and View all (#22441)", () => {
+  it("renders live filed sessions below tasks and View all link when direction_sessions is enabled", async () => {
+    const withSessions: DirectionTree = {
+      directions: [
+        {
+          ...TREE.directions[0],
+          sessions: [
+            { machine_id: "mac", session_id: "ext-1", title: "External audit", source: "owner", at: "2026-12-04T08:00:00Z", state: "working" },
+            { machine_id: "mac", session_id: "ext-2", title: "Urgent check", source: "leader", at: "2026-12-04T07:00:00Z", state: "needs_you" },
+          ],
+        },
+        TREE.directions[1],
+      ],
+    };
+    act(() => {
+      root.render(
+        <SidebarDirectionsSection
+          directions={[
+            { id: "lead-a", conversation: conversation("lead-a", "Product") },
+            { id: "lead-b", conversation: conversation("lead-b", "Infrastructure") },
+          ]}
+          nameOf={(d) => d.conversation?.title ?? d.id}
+          renderRow={(d) => <span>{d.conversation?.title}</span>}
+          reg={() => () => {}}
+          hover={() => {}}
+          go={() => (e) => e.preventDefault()}
+          directionTree={withSessions}
+          agentSessions={[]}
+          features={[DIRECTION_SESSIONS_FEATURE]}
+        />,
+      );
+    });
+    await flush();
+
+    // Both directions get a disclosure when direction_sessions is enabled (even lead-b with 0 tasks)
+    expect(disclosure("lead-a").getAttribute("aria-expanded")).toBe("false");
+    expect(disclosure("lead-b").getAttribute("aria-expanded")).toBe("false");
+
+    // Expand lead-a: tasks remain separate above, filed sessions appear below ordered needs_you first, then View all
+    act(() => disclosure("lead-a").click());
+    await vi.waitFor(() => expect(direction("lead-a")!.querySelector("[data-direction-view-all]")).not.toBeNull());
+    const leadA = direction("lead-a")!;
+    const todoLinks = [...leadA.querySelectorAll<HTMLAnchorElement>('a[href^="/todos?id="]')];
+    expect(todoLinks).toHaveLength(2);
+    const filedLinks = [...leadA.querySelectorAll<HTMLAnchorElement>("[data-direction-filed]")];
+    expect(filedLinks.map((a) => a.getAttribute("href"))).toEqual(["/s/mac/ext-2", "/s/mac/ext-1"]);
+    expect(filedLinks[0].textContent).toContain("Urgent check");
+    expect(filedLinks[1].textContent).toContain("External audit");
+    const viewAll = leadA.querySelector<HTMLAnchorElement>('[data-direction-view-all="lead-a"]')!;
+    expect(viewAll.getAttribute("href")).toBe("/todos?direction=lead-a");
+
+    // Expand lead-b (0 tasks, 0 live sessions): still shows View all › to inspect quiet/offline filed sessions
+    act(() => disclosure("lead-b").click());
+    await vi.waitFor(() => expect(direction("lead-b")!.querySelector('[data-direction-view-all="lead-b"]')).not.toBeNull());
   });
 });
 

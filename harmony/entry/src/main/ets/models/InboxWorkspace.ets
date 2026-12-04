@@ -75,6 +75,28 @@ import {
   parseInboxTreeData,
   parseInboxTriageStatus
 } from '../core/InboxActions';
+import type {
+  InboxFiledItemLike,
+  InboxFolderCountSummary,
+  InboxFolderEntry,
+  InboxFolderMoveMode,
+  InboxFolderTreeNode
+} from '../core/InboxFolders';
+import {
+  buildInboxFoldersConfigPayload,
+  buildInboxFolderTree,
+  countUnfiledInboxItems,
+  flattenInboxFolderTree,
+  inboxFoldersPath,
+  inboxItemFolderPath,
+  itemFolderPath,
+  knownInboxFolderPaths,
+  matchesInboxFolderFilter,
+  normalizeInboxFolderPath,
+  parseInboxFoldersState
+} from '../core/InboxFolders';
+
+function inboxJsonNull(): Object { return Wire.parse('{"value":null}')['value']; }
 
 const MAX_MESSAGE_PAGE: number = 50;
 const MAX_UPLOAD_BYTES: number = 32 * 1024 * 1024;
@@ -381,6 +403,13 @@ export class InboxWorkspace {
   @Trace sourceFilter: string = 'all';
   @Trace accountFilter: string = 'all';
   @Trace kindFilter:string = '';
+  @Trace folderFilter: string = '';
+  @Trace foldersEnabled: boolean = false;
+  @Trace folderRules: string = '';
+  @Trace folders: InboxFolderEntry[] = [];
+  @Trace foldersSupported: boolean = false;
+  @Trace foldersBusy: boolean = false;
+  @Trace foldersError: string = '';
   @Trace filterAddresses:Record<string,string> = {};
   @Trace statusFilter: string = 'action';
   private beforeSearch: string = '';
@@ -526,7 +555,7 @@ export class InboxWorkspace {
   listView(mentionLabel:string='', requestLabel:(row:ResourceRow)=>string=() => '', byTime:boolean=false, now:Date=new Date()):InboxListView {
     const buckets = new Map<string,InboxListSection>(), seen = new Set<string>(), query = this.search.trim().toLocaleLowerCase();
     for (const key of INBOX_TIERS) buckets.set(key,new InboxListSection(key));
-    if (this.sourceFilter === 'all' && this.accountFilter === 'all' && (!this.kindFilter || this.kindFilter==='agent')) {
+    if (this.sourceFilter === 'all' && this.accountFilter === 'all' && !this.folderFilter && (!this.kindFilter || this.kindFilter==='agent')) {
       for (const session of this.waitingAgents) {
         if (!query || [session.title,session.detail,requestLabel(session)].join(' ').toLocaleLowerCase().includes(query)) buckets.get('action')!.rows.push(session);
       }
@@ -537,6 +566,7 @@ export class InboxWorkspace {
       seen.add(identity);
       const data = row.data(), source = itemSource(row,data), account = Wire.text(data,'account');
       if (!this.kindMatches(data,mentionLabel)) continue;
+      if (this.folderFilter && !matchesInboxFolderFilter(itemFolderPath(data), this.folderFilter)) continue;
       if (this.sourceFilter !== 'all' && source !== this.sourceFilter &&
         !(this.sourceFilter === 'connector' && Object.keys(Wire.object(data,'connector')).length > 0)) continue;
       if (this.accountFilter !== 'all' && account !== this.accountFilter) continue;
@@ -812,7 +842,7 @@ export class InboxWorkspace {
     this.revision++; this.active = true; this.client = client; this.boundRepo = undefined;
     this.pendingRow = row ? this.cloneRow(row) : undefined;
     this.selected = new ResourceRow(); this.selectedKey = ''; this.detail = {}; this.items = [];
-    this.error = ''; this.writeState = ''; this.sourceFilter = 'all'; this.accountFilter = 'all'; this.kindFilter=''; this.filterAddresses={}; this.statusFilter = 'action'; this.search = ''; this.beforeSearch = '';
+    this.error = ''; this.writeState = ''; this.sourceFilter = 'all'; this.accountFilter = 'all'; this.kindFilter=''; this.folderFilter = ''; this.foldersEnabled = false; this.folderRules = ''; this.folders = []; this.foldersSupported = false; this.foldersBusy = false; this.foldersError = ''; this.filterAddresses={}; this.statusFilter = 'action'; this.search = ''; this.beforeSearch = '';
     this.historyRevision++; this.historyBusy=false; this.historyEnded=false; this.historyBefore=''; this.historyBeforeID=''; this.doneItems=[]; this.waitingAgents=[]; this.haveDoneDays=false;
     this.triageStatus = null; this.listAsOf = ''; this.selecting = false; this.selectedIds = []; this.actionBusy = false;
     this.lastBulkUndoIds = []; this.lastMergeUndoId = ''; this.lastTodoUndoItems = [];
@@ -1000,6 +1030,7 @@ export class InboxWorkspace {
       if (!this.selectedKey) {
         this.readDoneDays(owner,current); this.readWaitingAgents(owner,current);
         this.readFilterAccounts(owner,current);
+        this.readFolders(owner,current);
       }
       try {
         const sources = await owner.repo.call('/api/v1/messaging' + managerQuery(owner.managerId));
@@ -2224,6 +2255,8 @@ export class InboxWorkspace {
 
   private applyUpdatedInboxRecords(changed: Record<string, Object>[]): void {
     let nextItems = this.items.slice();
+    let nextDone = this.doneItems.slice();
+    let doneChanged = false;
     for (const raw of changed) {
       const id = Wire.text(raw, 'id');
       if (!id) continue;
@@ -2231,6 +2264,10 @@ export class InboxWorkspace {
       row.id = id;
       if (!row.manager && this.client) row.manager = this.client.profile.manager;
       nextItems = updateResourceList(nextItems, row);
+      if (nextDone.some((item: ResourceRow) => item.key() === row.key())) {
+        nextDone = updateResourceList(nextDone, row);
+        doneChanged = true;
+      }
       if (this.selected.kind === 'inbox' && this.selected.id === id) {
         const detail = this.detailRow(raw, this.selected);
         this.selected = detail;
@@ -2239,6 +2276,7 @@ export class InboxWorkspace {
       }
     }
     this.items = nextItems;
+    if (doneChanged) this.doneItems = nextDone;
   }
 
   async mergeItems(targets: InboxItemTarget[]): Promise<InboxMergeReply | null> {
@@ -2628,6 +2666,147 @@ export class InboxWorkspace {
       return null;
     } finally {
       if (this.ownsScope(owner)) this.draftReplyLoading = false;
+    }
+  }
+
+  private async readFolders(owner: OwnerSnapshot, current: () => boolean): Promise<void> {
+    try {
+      const raw = await owner.repo.call(inboxFoldersPath(true, owner.managerId));
+      if (!current()) return;
+      const state = parseInboxFoldersState(raw);
+      this.foldersSupported = true;
+      this.foldersEnabled = state.enabled;
+      this.folderRules = state.rules;
+      this.folders = state.folders;
+      this.foldersError = '';
+    } catch (error) {
+      if (!current()) return;
+      if (error instanceof HttpFailure && [404, 405, 501].includes(error.status)) {
+        this.foldersSupported = false;
+        this.foldersEnabled = false;
+        this.folders = [];
+      }
+    }
+  }
+
+  async loadFolders(): Promise<void> {
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (_) { return; }
+    const current = (): boolean => this.ownsScope(owner);
+    await this.readFolders(owner, current);
+  }
+
+  setFolderFilter(folderPath: string): void {
+    this.folderFilter = folderPath;
+  }
+
+  private itemFolderPaths(): string[] {
+    const out: string[] = [];
+    for (const row of this.items.concat(this.doneItems)) {
+      const p = itemFolderPath(row.data());
+      if (p) out.push(p);
+    }
+    return out;
+  }
+
+  folderTreeNodes(): InboxFolderTreeNode[] {
+    return flattenInboxFolderTree(buildInboxFolderTree(this.folders, this.itemFolderPaths()));
+  }
+
+  knownFolderPaths(): string[] {
+    return knownInboxFolderPaths(this.folders, this.itemFolderPaths());
+  }
+
+  unfiledCounts(): InboxFolderCountSummary {
+    const list: InboxFiledItemLike[] = [];
+    const seen = new Set<string>();
+    for (const row of this.items.concat(this.doneItems)) {
+      const key = row.key();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const data = row.data();
+      list.push({ folder: itemFolderPath(data), done: !!Wire.text(data, 'done_at') || row.isDone() });
+    }
+    return countUnfiledInboxItems(list);
+  }
+
+  async saveFolderSettings(enabled?: boolean, rules?: string): Promise<boolean> {
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (error) {
+      this.foldersError = error instanceof Error ? error.message : 'offline';
+      return false;
+    }
+    if (this.foldersBusy) return false;
+    this.foldersBusy = true;
+    this.foldersError = '';
+    try {
+      const body = buildInboxFoldersConfigPayload(enabled, rules);
+      const raw = await owner.repo.call(
+        inboxFoldersPath(true, owner.managerId),
+        'PUT',
+        body,
+        util.generateRandomUUID(),
+        () => this.ownsScope(owner)
+      );
+      if (!this.ownsScope(owner)) return false;
+      const state = parseInboxFoldersState(raw);
+      this.foldersSupported = true;
+      this.foldersEnabled = state.enabled;
+      this.folderRules = state.rules;
+      this.folders = state.folders;
+      return true;
+    } catch (error) {
+      if (this.ownsScope(owner)) this.foldersError = this.errorCode(error as Error);
+      return false;
+    } finally {
+      if (this.ownsScope(owner)) this.foldersBusy = false;
+    }
+  }
+
+  async moveItemToFolder(itemId: string, mode: InboxFolderMoveMode, folderPath: string = ''): Promise<boolean> {
+    if (!itemId) return false;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (error) {
+      this.foldersError = error instanceof Error ? error.message : 'offline';
+      return false;
+    }
+    if (this.foldersBusy) return false;
+    const body: Record<string, Object> = {};
+    if (mode === 'auto') {
+      body['folder'] = inboxJsonNull();
+    } else if (mode === 'unfile') {
+      body['folder'] = '';
+    } else {
+      const clean = normalizeInboxFolderPath(folderPath);
+      if (!clean) {
+        this.foldersError = 'inbox_folder_invalid_empty';
+        return false;
+      }
+      body['folder'] = clean;
+    }
+    this.foldersBusy = true;
+    this.foldersError = '';
+    try {
+      const raw = await owner.repo.call(
+        inboxItemFolderPath(itemId, owner.managerId),
+        'PUT',
+        body,
+        util.generateRandomUUID(),
+        () => this.ownsScope(owner)
+      );
+      if (!this.ownsScope(owner)) return false;
+      const itemObj = Wire.object(raw, 'item');
+      const updated = Object.keys(itemObj).length ? itemObj : raw;
+      if (Wire.text(updated, 'id')) {
+        this.applyUpdatedInboxRecords([updated]);
+      }
+      await this.readFolders(owner, () => this.ownsScope(owner));
+      return true;
+    } catch (error) {
+      if (this.ownsScope(owner)) this.foldersError = this.errorCode(error as Error);
+      return false;
+    } finally {
+      if (this.ownsScope(owner)) this.foldersBusy = false;
     }
   }
 }

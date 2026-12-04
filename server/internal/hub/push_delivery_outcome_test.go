@@ -548,6 +548,7 @@ func TestPushSentOutcomeWritebackInMemory(t *testing.T) {
 		}
 		h := &Hub{push: p}
 		h.push.quiesce = &h.quiesce
+		disablePushGradingForTest(t, h.push)
 		return h, store, failures
 	}
 

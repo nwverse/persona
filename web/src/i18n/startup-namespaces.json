@@ -9,6 +9,7 @@
   "agentmenus.hand_to_persona",
   "agentmenus.link_to_todo",
   "agentmenus.mark_seen",
+  "agentmenus.move_to_direction",
   "agentmenus.move_to_other_todo",
   "agentmenus.mute",
   "agentmenus.open_spatial_window",
