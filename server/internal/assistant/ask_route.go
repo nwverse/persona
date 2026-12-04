@@ -16,7 +16,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
@@ -91,12 +90,12 @@ type askRoute struct {
 	// askRemindMax. None of it is kept over a restart: a restored route starts again from the supervisor.
 	reminded, parked bool
 	reminders        int
-	// chain is the custody chain of the agent that raised the card, when one names it (hasChain); onChain: the card
-	// climbs it (card_route.go routeOnChain): ladder is its conversations, it parks at the main conversation and is
-	// never handed to the user, and work is the agent's open supervised to-do, if any.
-	chain             custody.Chain
-	hasChain, onChain bool
-	work              string
+	// onChain: the card climbs the custody chain of the agent that raised it (card_route.go routeOnChain): ladder is
+	// the chain's conversations (custody.Chain's levels), it parks at the main conversation and is never handed to the
+	// user, and work is the agent's open supervised to-do, if any. The chain itself is not kept: its conversations are
+	// exactly the ones it covers (custody.Chain.Covers), so the ladder answers who may decide the card.
+	onChain bool
+	work    string
 }
 
 func (r *askRoute) at() string {
@@ -998,11 +997,10 @@ func (s *Service) routedTo(id, self string, main bool) (string, bool) {
 	if p == nil || p.route == nil || p.claimed || self == p.ix.SessionID || p.route.step >= len(p.route.ladder) {
 		return "", false
 	}
-	if r := p.route; r.hasChain {
-		// A custody chain decides who answers: the conversation that dispatched the agent, the lead of its space and
-		// main (custody.Chain.Covers), and no one else.
-		party, ok := chainParty(self)
-		if main || ok && r.chain.Covers(party) {
+	if r := p.route; r.onChain {
+		// Custody decides who answers: the conversation that dispatched the agent, the lead of its space and main (the
+		// chain's levels, which are what custody.Chain.Covers covers), whichever rung the card waits at, and no one else.
+		if main || slices.Contains(r.ladder, self) {
 			return cmp.Or(r.todo, r.work), true
 		}
 		return "", false

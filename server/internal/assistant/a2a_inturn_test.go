@@ -18,7 +18,7 @@ func TestChildReportReachesTheParentAtItsNextToolCallInTheTurn(t *testing.T) {
 
 	raw, _ := json.Marshal(map[string]any{"machine_id": child.Ref.Machine, "session_id": child.Ref.Session,
 		"message_id": "inturn-req-1", "text": "Check the flight times."})
-	res := s.a2aTool(ctx, a2aSessionCaller(parent), "a2a_send", raw)
+	res := s.a2aTool(ctx, parent, "a2a_send", raw)
 	if res.IsError {
 		t.Fatalf("a2a_send: %s", resultText(res))
 	}
@@ -82,7 +82,7 @@ func TestDeliveredReportIsNotAttachedAgain(t *testing.T) {
 	raw, _ := json.Marshal(map[string]any{"machine_id": child.Ref.Machine, "session_id": child.Ref.Session,
 		"message_id": "inturn-req-2", "text": "Book the hotel."})
 	var view a2aTaskView
-	if err := json.Unmarshal([]byte(resultText(s.a2aTool(ctx, a2aSessionCaller(parent), "a2a_send", raw))), &view); err != nil {
+	if err := json.Unmarshal([]byte(resultText(s.a2aTool(ctx, parent, "a2a_send", raw))), &view); err != nil {
 		t.Fatal(err)
 	}
 	task, _ := decodeA2A(st.A2AGet(ctx, view.ID))
