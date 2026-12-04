@@ -10,7 +10,7 @@ import { openTask } from "../../lib/handoff";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { ApiError, errorText } from "../../lib/api";
-import { EvidenceLink } from "./EvidenceLink";
+import { EvidenceLinks } from "./EvidenceLink";
 import { DecisionReply, decisionReplyTarget } from "./DecisionReply";
 import { acceptBrief, type AskAnswer } from "../../lib/feed";
 import { clock } from "../../lib/format";
@@ -262,7 +262,7 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
       <p ref={questionClamp.ref} data-decision-question className={`text-[13.5px] font-medium select-text whitespace-pre-wrap [overflow-wrap:anywhere]${expanded ? "" : " line-clamp-5"}`}>
         {question}
       </p>
-      <EvidenceLink link={ask.link} todoId={todo.id} />
+      <EvidenceLinks ask={ask} todoId={todo.id} />
       {ask.background && (
         <p ref={backgroundClamp.ref} data-decision-background className={`text-[12px] text-ink-2 [overflow-wrap:anywhere]${expanded ? "" : " line-clamp-2"}`} title={ask.background}>
           {ask.background}

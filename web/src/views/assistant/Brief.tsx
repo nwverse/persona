@@ -5,7 +5,7 @@ import { TaskGoal, GoalReturn } from "./TaskGoal";
 // (docs/extensions/bots.md "Morning and evening briefings").
 import { CriterionReviewActions } from "./CriterionReviewActions";
 import { VerificationFollowUp } from "./VerificationFollowUp";
-import { EvidenceLink } from "./EvidenceLink";
+import { EvidenceLinks } from "./EvidenceLink";
 import { leaveChat, openAgent, openTask } from "../../lib/handoff";
 import { conversationRoute } from "../../lib/conversation-page";
 import { type ReactNode, Suspense, useEffect, useRef, useState } from "react";
@@ -193,7 +193,7 @@ export function AcceptRow({ row, handled = false, manager, verification, stacked
         )}
         {row.detail && <div className={cx("text-label text-ink-2 [overflow-wrap:anywhere]", !row.outcome && "line-clamp-4 leading-relaxed")} title={row.detail}>{row.detail}</div>}
         {verification && !hideDeliverables && <><TaskGoal todo={verification} /><Suspense fallback={null}><TaskDeliverables todo={verification} /></Suspense></>}
-        {!row.outcome && <EvidenceLink verification link={row.evidence_link} todoId={row.id} />}
+        <EvidenceLinks verification={!row.outcome} ask={{ link: row.evidence_link, links: row.links }} todoId={row.id} />
         {row.recommend && <div className="text-label text-ink-2 [overflow-wrap:anywhere]" data-brief-recommend>{t("assistant-brief.recommend", { option: row.recommend })}</div>}
         <div className={cx("text-label", stacked ? "text-ink-3" : "text-ink-2")} data-brief-meta>{meta(row)}</div>
       </div>

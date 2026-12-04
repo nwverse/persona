@@ -5,6 +5,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -381,4 +384,23 @@ class BriefCardShotsTest {
         assertEquals(emptyList<Pair<String, String>>(), api.accepted)
         assertEquals(emptyList<String>(), api.handled)
     }
+    @Test fun storedBriefLinksOpenEveryDestination() {
+        val item = JsonCodec.decodeFromString<FeedItem>("""{"id":"linked-brief","conversation":"main","kind":"brief","body":{"title":"Review changes","accept":[{"id":"linked-task","title":"Ready for review","waited_s":0,"links":[{"label":"Search change","url":"https://example.com/search"},{"label":"API change","url":"https://example.com/api"}]}]}}""")
+        val host = host(Api(item))
+        val opened = mutableListOf<String>()
+        rule.setContent {
+            PersonaTheme(darkTheme = false, reduceMotion = true) {
+                CompositionLocalProvider(LocalUriHandler provides object : UriHandler {
+                    override fun openUri(uri: String) { opened += uri }
+                }) {
+                    val feeds by host.tasks.feeds.collectAsStateWithLifecycle()
+                    feeds["main"].orEmpty().forEach { AssistantExtraLine(AssistantExtra.Feed(it), host) }
+                }
+            }
+        }
+        rule.onNodeWithText("Search change").performClick()
+        rule.onNodeWithText("API change").performClick()
+        assertEquals(listOf("https://example.com/search", "https://example.com/api"), opened)
+    }
+
 }

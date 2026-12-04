@@ -6,6 +6,7 @@ package assistantwire
 import (
 	"time"
 
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -412,6 +413,7 @@ type TodoDecisionAsk struct {
 	Summary        string                      `json:"summary,omitempty"`
 	Recommend      string                      `json:"recommend,omitempty"`
 	Link           string                      `json:"link,omitempty"`
+	Links          []proto.TodoCardLink        `json:"links,omitempty"`
 	AskedAt        time.Time                   `json:"asked_at"`
 	Risk           string                      `json:"risk,omitempty"`
 	ResumeTerminal *TodoDecisionTerminal       `json:"resume_terminal,omitempty"`

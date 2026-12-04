@@ -411,6 +411,7 @@ internal fun InteractionForm(
     }
     val content: @Composable () -> Unit = {
         if (interaction.kind == "question") DelegateNotes(interaction, recommendationOnOptions)
+        TodoCardLinks(interaction.delegate?.links)
         // In the conversation's dock the session is the page itself and the countdown is in the dock's header.
         if (full) Text(interactionSource(interaction, machine), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
         interaction.requestSourceLabel()?.let { Text(it.text(), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2) }
