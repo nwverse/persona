@@ -449,6 +449,23 @@ export class DemoRepository extends HubRepository {
   private demoFeishuGroupAccessData: DemoRecord = {};
   private demoFeishuSyncData: DemoRecord = {};
   private demoExtensionDetails: Map<string, DemoRecord> = new Map();
+  private demoComputerData: DemoRecord = {};
+  private demoComputerClipboardText: string = 'Copied from My Mac';
+  private demoComputerAppsData: DemoRecord[] = [];
+  private demoPhoneScreenActive: boolean = false;
+  private demoPhoneScreenPlacedKey: string = '';
+  private demoClipboardShareEnabled: boolean = true;
+  private demoClipboardShareText: string = 'Shared clipboard snippet from My Mac';
+  private demoDoctorFixed: boolean = false;
+  private demoMachineEngine: string = 'herdr';
+  private demoMachineEngineHosts: string[] = ['herdr'];
+  private demoMachineEngineDefault: string = 'herdr';
+  private demoMachineBotmux: boolean = true;
+  private demoTrashedPaths: Map<string, DemoRecord> = new Map();
+  private demoCleanedCaches: Set<string> = new Set();
+  private demoOffloadToolInstalled: boolean = true;
+  private demoOffloadItemsData: DemoRecord[] = [];
+  private demoOffloadJobs: Map<string, DemoRecord> = new Map();
   private counter: number = 0;
   private messageSequence: number = 0;
   readonly mainId: string = 'demo-main';
@@ -473,6 +490,37 @@ export class DemoRepository extends HubRepository {
     this.todosV2DigestWindowMinutesVal = 0;
     this.labsSeenData = [];
     this.assistantSettingsRev = 1;
+    this.demoComputerData = demoRecord(
+      ['enabled', 'installed', 'version', 'daemon', 'accessibility', 'screen_recording', 'desktop', 'screen_sharing', 'no_auto_lock', 'screen_x264', 'backend', 'chatgpt', 'ready', 'displays', 'screen_video', 'phone_screen'],
+      [
+        true, true, '0.4.2', true, 'granted', 'granted', 'active', true, false, false, 'cua', false, true,
+        [demoRecord(['id', 'x', 'y', 'width', 'height', 'main', 'scale'], [1, 0, 0, 1512, 982, true, 2])],
+        demoRecord(['version', 'permission', 'x264'], [1, 'granted', 'ffmpeg 7.1']),
+        demoRecord(['version', 'permission'], [1, 'granted'])
+      ]
+    );
+    this.demoComputerClipboardText = 'Copied from My Mac';
+    this.demoComputerAppsData = [
+      demoRecord(['bundle_id', 'name', 'at'], ['com.apple.Safari', 'Safari', '2026-11-27T08:00:00Z']),
+      demoRecord(['bundle_id', 'name', 'at'], ['com.microsoft.VSCode', 'Visual Studio Code', '2026-11-26T16:30:00Z'])
+    ];
+    this.demoPhoneScreenActive = false;
+    this.demoPhoneScreenPlacedKey = '';
+    this.demoClipboardShareEnabled = true;
+    this.demoClipboardShareText = 'Shared clipboard snippet from My Mac';
+    this.demoDoctorFixed = false;
+    this.demoMachineEngine = 'herdr';
+    this.demoMachineEngineHosts = ['herdr'];
+    this.demoMachineEngineDefault = 'herdr';
+    this.demoMachineBotmux = true;
+    this.demoTrashedPaths = new Map();
+    this.demoCleanedCaches = new Set();
+    this.demoOffloadToolInstalled = true;
+    this.demoOffloadItemsData = [
+      demoRecord(['id', 'name', 'kind', 'bytes', 'stored_bytes', 'origin_path', 'local_bytes', 'offloaded_at', 'restorable'],
+        ['offload-item-1', 'old-dataset.tar.gz', 'file', 8 * 1024 * 1024 * 1024, 6 * 1024 * 1024 * 1024, '/demo/home/Downloads/old-dataset.tar.gz', 0, 1764000000, true])
+    ];
+    this.demoOffloadJobs = new Map();
     this.memoryDreamingEnabled = false; this.memoryCardSeq = 1;
     this.memoryFilesData = [
       demoRecord(['name', 'content', 'updated_at'], [
@@ -1667,7 +1715,7 @@ export class DemoRepository extends HubRepository {
     if (resource === 'usage') return this.usageRoute(parts, query, verb);
     if (resource === 'agents') return this.agentsRoute(parts, verb, input);
     if (resource === 'sessions') return this.sessionsRoute(parts, verb, input, operationId);
-    if (resource === 'extensions') return this.extensionsRoute(parts, verb, input);
+    if (resource === 'extensions') return this.extensionsRoute(parts, query, verb, input);
     if (resource === 'interactions') return this.interactions(parts, query, verb, input, extraHeaders);
     if (resource === 'pins' || resource === 'mutes') return this.preferences(resource, parts, verb, input);
     if (resource === 'todos') return this.todosRoute(parts, query, verb, input);
@@ -1703,9 +1751,19 @@ export class DemoRepository extends HubRepository {
     const repositories: DemoRecord[] = [demoRecord(['path', 'name'], ['/demo/ReleaseDesk', 'ReleaseDesk'])];
     const system: DemoRecord = demoRecord(['os', 'distro', 'name', 'version', 'cores', 'memory'],
       ['darwin', 'macos', 'macOS Sequoia', '15.6', 12, 38654705664]);
-    return demoRecord(['id', 'manager', 'name', 'machine_id', 'platform', 'os', 'online', 'trust', 'pending', 'pending_confirm', 'directories', 'repos', 'system'],
-      [DEMO_MACHINE, DEMO_MANAGER, 'My Mac', DEMO_MACHINE, 'darwin', 'macOS', true, 'personal', false, false,
-        ['/demo/ReleaseDesk', '/demo/Notes'], repositories, system]);
+    const engines: DemoRecord[] = [
+      demoRecord(['id', 'name', 'available', 'version'], ['herdr', 'herdr', true, '0.9.4']),
+      demoRecord(['id', 'name', 'available', 'version'], ['herdr-core', 'Herdr App', true, '0.9.4']),
+      demoRecord(['id', 'name', 'available', 'version'], ['orca', 'Orca', true, '1.2.0'])
+    ];
+    const clipboard: DemoRecord = demoRecord(['supported', 'enabled'], [true, this.demoClipboardShareEnabled]);
+    return demoRecord(
+      ['id', 'manager', 'name', 'machine_id', 'platform', 'os', 'home', 'online', 'trust', 'pending', 'pending_confirm', 'directories', 'repos', 'system', 'engine', 'engines', 'engine_hosts', 'engine_default', 'clipboard', 'computer'],
+      [DEMO_MACHINE, DEMO_MANAGER, 'My Mac', DEMO_MACHINE, 'darwin', 'macOS', '/demo/home', true, 'personal', false, false,
+        ['/demo/ReleaseDesk', '/demo/Notes'], repositories, system,
+        this.demoMachineEngine, engines, this.demoMachineEngineHosts.slice(), this.demoMachineEngineDefault,
+        clipboard, cloneRecord(this.demoComputerData)]
+    );
   }
 
   private activeSessions(): DemoRecord[] { return this.sessionsData.filter((item: DemoRecord) => !Wire.bool(item, 'archived')); }
@@ -2939,6 +2997,113 @@ export class DemoRepository extends HubRepository {
       if (parts.length === 4 && parts[2] === 'git' && parts[3] === 'diff') return this.demoGitDiff(query['path'] || '');
       if (parts.length === 4 && parts[2] === 'git' && parts[3] === 'review') return this.demoGitReview(query['cwd'] || '/demo/ReleaseDesk', multiPaths);
       if (parts.length === 4 && parts[2] === 'storage' && parts[3] === 'usage') return this.demoStorageUsage(query['path'] || '', query['rescan'] === '1');
+      if (parts.length === 3 && parts[2] === 'computer') return cloneRecord(this.demoComputerData);
+      if (parts.length === 4 && parts[2] === 'computer' && parts[3] === 'clipboard') return demoRecord(['text'], [this.demoComputerClipboardText]);
+      if (parts.length === 4 && parts[2] === 'computer' && parts[3] === 'apps') return demoRecord(['apps', 'manager'], [cloneRecords(this.demoComputerAppsData), DEMO_MANAGER]);
+      if (parts.length === 4 && parts[2] === 'clipboard' && parts[3] === 'settings') return demoRecord(['supported', 'enabled'], [true, this.demoClipboardShareEnabled]);
+      if (parts.length === 3 && parts[2] === 'clipboard') {
+        if (!this.demoClipboardShareEnabled) throw new HttpFailure(403, 'clipboard_disabled');
+        return demoRecord(['kind', 'text'], ['text', this.demoClipboardShareText]);
+      }
+      if (parts.length === 3 && parts[2] === 'doctor') return this.demoDoctorReport(false);
+      if (parts.length === 3 && parts[2] === 'botmux') return demoRecord(['on'], [this.demoMachineBotmux]);
+      if (parts.length === 3 && parts[2] === 'desktop') throw new HttpFailure(404, 'hub-desktop.err_off');
+    }
+    if (parts.length === 3 && parts[1] === 'demo-linux' && parts[2] === 'desktop' && method === 'GET') {
+      return demoRecord(['vnc', 'port', 'version', 'security_types', 'checked'],
+        [true, 5901, 'RFB 003.008', [2, 1], new Date().toISOString()]);
+    }
+    if (parts.length === 3 && parts[1] === DEMO_MACHINE && parts[2] === 'computer' && method === 'PUT') {
+      if (typeof body['enabled'] === 'boolean') this.demoComputerData['enabled'] = body['enabled'];
+      if (typeof body['no_auto_lock'] === 'boolean') this.demoComputerData['no_auto_lock'] = body['no_auto_lock'];
+      if (typeof body['screen_x264'] === 'boolean') this.demoComputerData['screen_x264'] = body['screen_x264'];
+      return cloneRecord(this.demoComputerData);
+    }
+    if (parts.length === 4 && parts[1] === DEMO_MACHINE && parts[2] === 'computer' && parts[3] === 'clipboard' && method === 'POST') {
+      const text = typeof body['text'] === 'string' ? body['text'] as string : '';
+      this.demoComputerClipboardText = text;
+      return demoRecord(['text'], [text]);
+    }
+    if (parts.length === 4 && parts[1] === DEMO_MACHINE && parts[2] === 'computer' && parts[3] === 'phone-screen' && method === 'POST') {
+      return this.demoPhoneScreenRoute(body);
+    }
+    if (parts.length === 4 && parts[1] === DEMO_MACHINE && parts[2] === 'computer' &&
+      ['install', 'grant', 'cancel', 'lock', 'unlocking'].includes(parts[3]) && method === 'POST') {
+      const action = parts[3];
+      if (action === 'lock') this.demoComputerData['desktop'] = 'locked';
+      else if (action === 'unlocking') this.demoComputerData['desktop'] = 'active';
+      else if (action === 'install') {
+        this.demoComputerData['installed'] = true;
+        this.demoComputerData['daemon'] = true;
+        this.demoComputerData['job'] = demoRecord(['kind', 'state', 'step'], ['install', 'done', 'Installed']);
+      } else if (action === 'grant') {
+        this.demoComputerData['accessibility'] = 'granted';
+        this.demoComputerData['screen_recording'] = 'granted';
+        this.demoComputerData['ready'] = true;
+        this.demoComputerData['job'] = demoRecord(['kind', 'state', 'step'], ['grant', 'done', 'Permissions granted']);
+      } else if (action === 'cancel') {
+        this.demoComputerData['job'] = demoRecord(['kind', 'state', 'step'], ['install', 'cancelled', 'Cancelled']);
+      }
+      return cloneRecord(this.demoComputerData);
+    }
+    if (parts[1] === DEMO_MACHINE && parts[2] === 'computer' && parts[3] === 'apps' && method === 'DELETE') {
+      const isRevoke = parts.length === 6 && parts[4] === 'revoke';
+      const bundle = isRevoke ? parts[5] : (parts.length === 5 ? parts[4] : '');
+      if (isRevoke) {
+        const expected = query['expected_manager'] || '';
+        if (!expected) throw new HttpFailure(428, 'expected_manager_required');
+        if (expected !== DEMO_MANAGER) throw new HttpFailure(409, 'machine_owner_changed');
+      }
+      if (!bundle) throw new HttpFailure(400, 'demo_invalid_input');
+      this.demoComputerAppsData = this.demoComputerAppsData.filter((a: DemoRecord) => Wire.text(a, 'bundle_id') !== bundle);
+      return demoRecord(['apps', 'manager'], [cloneRecords(this.demoComputerAppsData), DEMO_MANAGER]);
+    }
+    if (parts.length === 4 && parts[1] === DEMO_MACHINE && parts[2] === 'clipboard' && parts[3] === 'settings' && method === 'PUT') {
+      if (typeof body['enabled'] !== 'boolean') throw new HttpFailure(400, 'bad_request');
+      this.demoClipboardShareEnabled = body['enabled'] === true;
+      return demoRecord(['supported', 'enabled'], [true, this.demoClipboardShareEnabled]);
+    }
+    if (parts.length === 3 && parts[1] === DEMO_MACHINE && parts[2] === 'clipboard' && method === 'PUT') {
+      if (!this.demoClipboardShareEnabled) throw new HttpFailure(403, 'clipboard_disabled');
+      const text = typeof body['text'] === 'string' ? body['text'] as string : '';
+      if (!text) throw new HttpFailure(400, 'bad_request');
+      this.demoClipboardShareText = text;
+      return demoRecord(['ok'], [true]);
+    }
+    if (parts.length === 4 && parts[1] === DEMO_MACHINE && parts[2] === 'doctor' && parts[3] === 'fix' && method === 'POST') {
+      this.demoDoctorFixed = true;
+      return this.demoDoctorReport(true);
+    }
+    if (parts.length === 3 && parts[1] === DEMO_MACHINE && parts[2] === 'engine' && method === 'PUT') {
+      if (Array.isArray(body['hosts'])) {
+        this.demoMachineEngineHosts = Wire.strings(body, 'hosts');
+        this.demoMachineEngineDefault = Wire.text(body, 'default') || (this.demoMachineEngineHosts[0] || '');
+        this.demoMachineEngine = this.demoMachineEngineDefault || 'herdr';
+      } else {
+        const eng = Wire.text(body, 'engine').trim();
+        if (!eng) throw new HttpFailure(400, 'bad_request');
+        this.demoMachineEngine = eng;
+        this.demoMachineEngineHosts = [eng];
+        this.demoMachineEngineDefault = eng;
+      }
+      return this.machineData();
+    }
+    if (parts.length === 3 && parts[1] === DEMO_MACHINE && parts[2] === 'botmux' && method === 'PUT') {
+      if (typeof body['on'] !== 'boolean') throw new HttpFailure(400, 'bad_request');
+      this.demoMachineBotmux = body['on'] === true;
+      return demoRecord(['on'], [this.demoMachineBotmux]);
+    }
+    if (parts.length === 4 && parts[1] === DEMO_MACHINE && parts[2] === 'storage' && parts[3] === 'trash' && method === 'POST') {
+      return this.demoStorageTrash(body);
+    }
+    if (parts.length === 5 && parts[1] === DEMO_MACHINE && parts[2] === 'storage' && parts[3] === 'trash' && parts[4] === 'undo' && method === 'POST') {
+      return this.demoStorageTrashUndo(body);
+    }
+    if (parts.length === 5 && parts[1] === DEMO_MACHINE && parts[2] === 'storage' && parts[3] === 'trash' && parts[4] === 'purge' && method === 'POST') {
+      return this.demoStorageTrashPurge(body);
+    }
+    if (parts.length === 3 && parts[1] === DEMO_MACHINE && parts[2] === 'cleanup' && method === 'POST') {
+      return this.demoMachineCleanup(body);
     }
     if (parts.length === 3 && parts[1] === DEMO_MACHINE && parts[2] === 'spaces' && method === 'GET') {
       throw new HttpFailure(404, 'demo_unsupported');
@@ -3253,10 +3418,156 @@ export class DemoRepository extends HubRepository {
     throw new HttpFailure(404, 'demo_unsupported');
   }
 
+  private demoPhoneScreenRoute(body: DemoRecord): DemoRecord {
+    const pair = Wire.text(body, 'pair').trim();
+    const op = Wire.text(body, 'op').trim();
+    if (!pair) throw new HttpFailure(400, 'bad_request');
+    const portraitDisplay = demoRecord(['id', 'x', 'y', 'width', 'height', 'main', 'scale'],
+      [2, 1512, 0, Math.max(320, Math.round(Wire.number(body, 'width', 390))), Math.max(500, Math.round(Wire.number(body, 'height', 844))), false, 2]);
+    const mainDisplay = demoRecord(['id', 'x', 'y', 'width', 'height', 'main', 'scale'], [1, 0, 0, 1512, 982, true, 2]);
+    const mkWin = (pid: number, win: number, app: string, bundle: string, title: string, minimized: boolean): DemoRecord =>
+      demoRecord(['pid', 'window', 'app', 'bundle', 'title', 'minimized', 'placed'],
+        [pid, win, app, bundle, title, minimized, this.demoPhoneScreenPlacedKey === String(pid) + '/' + String(win)]);
+    const windows: DemoRecord[] = [
+      mkWin(410, 1001, 'Visual Studio Code', 'com.microsoft.VSCode', 'persona — ComputerScreenPage.ets', false),
+      mkWin(512, 1002, 'Safari', 'com.apple.Safari', 'Release Readiness Checklist', false),
+      mkWin(620, 1003, 'Terminal', 'com.apple.Terminal', 'hvigorw assembleHap', true)
+    ];
+    if (op === 'start') {
+      this.demoPhoneScreenActive = true;
+      return demoRecord(['display', 'displays'], [portraitDisplay, [mainDisplay, portraitDisplay]]);
+    }
+    if (op === 'windows') {
+      return demoRecord(['windows'], [windows]);
+    }
+    if (op === 'place') {
+      const pid = Math.floor(Wire.number(body, 'pid', 0));
+      const winId = Math.floor(Wire.number(body, 'window', 0));
+      const found = windows.find((w: DemoRecord) => Wire.number(w, 'pid') === pid && Wire.number(w, 'window') === winId);
+      if (!found) throw new HttpFailure(404, 'window_gone');
+      this.demoPhoneScreenPlacedKey = String(pid) + '/' + String(winId);
+      found['placed'] = true;
+      return demoRecord(['display', 'displays', 'placed'], [portraitDisplay, [mainDisplay, portraitDisplay], found]);
+    }
+    if (op === 'stop') {
+      this.demoPhoneScreenActive = false;
+      this.demoPhoneScreenPlacedKey = '';
+      return demoRecord(['ok'], [true]);
+    }
+    throw new HttpFailure(400, 'bad_request');
+  }
+
+  private demoDoctorReport(justFixed: boolean): DemoRecord {
+    const stale = !this.demoDoctorFixed;
+    const checks: DemoRecord[] = [
+      demoRecord(['name', 'status', 'state', 'detail', 'hint', 'items'], ['node.sock', 'ok', '', 'Node socket listening', '', []]),
+      demoRecord(['name', 'status', 'state', 'detail', 'hint', 'items'], ['command-paths', 'ok', '', 'All command paths resolved', '', []]),
+      demoRecord(['name', 'status', 'state', 'detail', 'hint', 'items'], ['claude-settings.json', stale ? 'warn' : 'ok', stale ? 'stale' : 'current', stale ? 'Generated hooks file is out of date' : 'Generated hooks file is up to date', stale ? 'Run repair to regenerate' : '', []]),
+      demoRecord(['name', 'status', 'state', 'detail', 'hint', 'items'], ['mcp.json', 'ok', 'current', 'MCP config matches current build', '', []]),
+      demoRecord(['name', 'status', 'state', 'detail', 'hint', 'items'], ['herdr', 'ok', '', 'herdr 0.9.4 running', '', []]),
+      demoRecord(['name', 'status', 'state', 'detail', 'hint', 'items'], ['agent-plugin', 'ok', 'current', 'Persona skill plugin current', '', []]),
+      demoRecord(['name', 'status', 'state', 'detail', 'hint', 'items'], ['claude-version', 'ok', '', 'Claude Code 2.1.x', '', []]),
+      demoRecord(['name', 'status', 'state', 'detail', 'hint', 'items'], ['runtime.sock', 'ok', '', 'Runtime socket ready', '', []])
+    ];
+    return demoRecord(['ok', 'dir', 'checks', 'fixed'], [!stale, '/demo/home/.persona', checks, justFixed ? ['claude-settings.json'] : []]);
+  }
+
+  private demoStorageTrash(body: DemoRecord): DemoRecord {
+    const paths = Wire.strings(body, 'paths');
+    const dryRun = Wire.bool(body, 'dry_run', false);
+    const confirm = Wire.bool(body, 'confirm', false);
+    if (paths.length === 0) throw new HttpFailure(400, 'bad_request');
+    if (!dryRun && !confirm) throw new HttpFailure(400, 'confirmation_required');
+    const gb = 1024 * 1024 * 1024;
+    const items: DemoRecord[] = [];
+    let pendingBytes = 0;
+    for (const p of paths) {
+      if (p.includes('.ssh') || p.includes('.persona')) {
+        items.push(demoRecord(['path', 'display', 'bytes', 'status', 'refusal'], [p, p, 0, 'refused', 'credentials']));
+        continue;
+      }
+      const bytes = p.endsWith('archive.tar.gz') ? 4 * gb : p.endsWith('Downloads') ? 12 * gb : 2 * gb;
+      const display = p.startsWith('/demo/home/') ? '~/' + p.slice('/demo/home/'.length) : p;
+      if (dryRun) {
+        items.push(demoRecord(['path', 'display', 'bytes', 'status'], [p, display, bytes, 'preview']));
+        pendingBytes += bytes;
+      } else {
+        const trashId = 'trash-' + String(++this.counter);
+        this.demoTrashedPaths.set(trashId, demoRecord(['path', 'display', 'bytes'], [p, display, bytes]));
+        items.push(demoRecord(['path', 'display', 'bytes', 'status', 'trash_id'], [p, display, bytes, 'trashed', trashId]));
+        pendingBytes += bytes;
+      }
+    }
+    return demoRecord(
+      ['machine_id', 'dry_run', 'freed_bytes', 'pending_bytes', 'available_before', 'available_after', 'items'],
+      [DEMO_MACHINE, dryRun, 0, pendingBytes, 588 * gb, 588 * gb, items]
+    );
+  }
+
+  private demoStorageTrashUndo(body: DemoRecord): DemoRecord {
+    const ids = Wire.strings(body, 'trash_ids');
+    if (ids.length === 0) throw new HttpFailure(400, 'bad_request');
+    const restored: DemoRecord[] = [];
+    for (const id of ids) {
+      const entry = this.demoTrashedPaths.get(id);
+      if (entry) {
+        restored.push(demoRecord(['path'], [Wire.text(entry, 'path')]));
+        this.demoTrashedPaths.delete(id);
+      }
+    }
+    return demoRecord(['machine_id', 'restored'], [DEMO_MACHINE, restored]);
+  }
+
+  private demoStorageTrashPurge(body: DemoRecord): DemoRecord {
+    const ids = Wire.strings(body, 'trash_ids');
+    if (ids.length === 0) throw new HttpFailure(400, 'bad_request');
+    if (!Wire.bool(body, 'confirm', false)) throw new HttpFailure(400, 'confirmation_required');
+    const gb = 1024 * 1024 * 1024;
+    const items: DemoRecord[] = [];
+    let freed = 0;
+    for (const id of ids) {
+      const entry = this.demoTrashedPaths.get(id);
+      if (entry) {
+        freed += Wire.number(entry, 'bytes', 0);
+        this.demoTrashedPaths.delete(id);
+        items.push(demoRecord(['trash_id', 'status'], [id, 'purged']));
+      } else {
+        items.push(demoRecord(['trash_id', 'status'], [id, 'missing']));
+      }
+    }
+    return demoRecord(
+      ['machine_id', 'freed_bytes', 'available_before', 'available_after', 'items'],
+      [DEMO_MACHINE, freed, 588 * gb, 588 * gb + freed, items]
+    );
+  }
+
+  private demoMachineCleanup(body: DemoRecord): DemoRecord {
+    const ids = Wire.strings(body, 'ids');
+    if (ids.length === 0) throw new HttpFailure(400, 'bad_request');
+    const gb = 1024 * 1024 * 1024;
+    const mb = 1024 * 1024;
+    const sizes: Record<string, number> = {
+      'hvigor': 14 * gb,
+      'cargo': 9 * gb,
+      'swiftpm': 420 * mb
+    };
+    let freed = 0;
+    const items: DemoRecord[] = [];
+    for (const id of ids) {
+      const bytes = this.demoCleanedCaches.has(id) ? 0 : (sizes[id] || 512 * mb);
+      this.demoCleanedCaches.add(id);
+      freed += bytes;
+      items.push(demoRecord(['id', 'bytes', 'status'], [id, bytes, 'cleaned']));
+    }
+    return demoRecord(['freed_bytes', 'items'], [freed, items]);
+  }
+
   private demoStorageUsage(requestedPath: string, rescan: boolean): DemoRecord {
     const clean = (requestedPath || '').trim();
     const gb = 1024 * 1024 * 1024;
     const mb = 1024 * 1024;
+    const trashedSet = new Set<string>();
+    this.demoTrashedPaths.forEach((v: DemoRecord) => { trashedSet.add(Wire.text(v, 'path')); });
     const node = (
       id: string,
       name: string,
@@ -3267,31 +3578,48 @@ export class DemoRepository extends HubRepository {
       category: string,
       bytes: number,
       hasChildren: boolean,
-      children: DemoRecord[]
-    ): DemoRecord => demoRecord(
-      ['id', 'name', 'path', 'display', 'kind', 'key', 'category', 'bytes', 'has_children', 'partial', 'children', 'can_trash', 'can_offload'],
-      [id, name, path, display, kind, key, category, bytes, hasChildren, false, children, false, false]
-    );
+      children: DemoRecord[],
+      canTrash: boolean = false,
+      canOffload: boolean = false,
+      cacheId: string = '',
+      cacheInUse: boolean = false,
+      app?: DemoRecord
+    ): DemoRecord => {
+      const rec = demoRecord(
+        ['id', 'name', 'path', 'display', 'kind', 'key', 'category', 'bytes', 'has_children', 'partial', 'children', 'can_trash', 'can_offload'],
+        [id, name, path, display, kind, key, category, bytes, hasChildren, false, children, canTrash, canOffload]
+      );
+      if (cacheId) rec['cache_id'] = cacheId;
+      if (cacheInUse) rec['cache_in_use'] = true;
+      if (app) rec['app'] = app;
+      return rec;
+    };
     const home = '/demo/home';
     const volume = demoRecord(['mount', 'total_bytes', 'used_bytes', 'free_bytes'], ['/', 1000 * gb, 412 * gb, 588 * gb]);
     const projectsChildren: DemoRecord[] = [
-      node('/demo/home/Projects/persona', 'persona', '/demo/home/Projects/persona', '~/Projects/persona', 'dir', '', 'personal', 36 * gb, false, []),
-      node('/demo/home/Projects/releasedesk', 'releasedesk', '/demo/home/Projects/releasedesk', '~/Projects/releasedesk', 'dir', '', 'personal', 18 * gb, false, []),
-      node('/demo/home/Projects/archive.tar.gz', 'archive.tar.gz', '/demo/home/Projects/archive.tar.gz', '~/Projects/archive.tar.gz', 'file', '', 'personal', 4 * gb, false, [])
+      node('/demo/home/Projects/persona', 'persona', '/demo/home/Projects/persona', '~/Projects/persona', 'dir', '', 'personal', 36 * gb, false, [], false, true),
+      node('/demo/home/Projects/releasedesk', 'releasedesk', '/demo/home/Projects/releasedesk', '~/Projects/releasedesk', 'dir', '', 'personal', 18 * gb, false, [], false, true)
     ];
+    if (!trashedSet.has('/demo/home/Projects/archive.tar.gz')) {
+      projectsChildren.push(
+        node('/demo/home/Projects/archive.tar.gz', 'archive.tar.gz', '/demo/home/Projects/archive.tar.gz', '~/Projects/archive.tar.gz', 'file', '', 'personal', 4 * gb, false, [], true, true)
+      );
+    }
     const cacheChildren: DemoRecord[] = [
-      node('/demo/home/Library/Caches/hvigor', 'hvigor', '/demo/home/Library/Caches/hvigor', '~/Library/Caches/hvigor', 'dir', '', 'cache', 14 * gb, false, []),
-      node('/demo/home/Library/Caches/cargo', 'cargo', '/demo/home/Library/Caches/cargo', '~/Library/Caches/cargo', 'dir', '', 'cache', 9 * gb, false, []),
-      node('/demo/home/Library/Caches/swiftpm', 'swiftpm', '/demo/home/Library/Caches/swiftpm', '~/Library/Caches/swiftpm', 'dir', '', 'cache', 420 * mb, false, [])
+      node('/demo/home/Library/Caches/hvigor', 'hvigor', '/demo/home/Library/Caches/hvigor', '~/Library/Caches/hvigor', 'dir', '', 'cache', this.demoCleanedCaches.has('hvigor') ? 0 : 14 * gb, false, [], false, false, 'hvigor', false),
+      node('/demo/home/Library/Caches/cargo', 'cargo', '/demo/home/Library/Caches/cargo', '~/Library/Caches/cargo', 'dir', '', 'cache', this.demoCleanedCaches.has('cargo') ? 0 : 9 * gb, false, [], false, false, 'cargo', true),
+      node('/demo/home/Library/Caches/swiftpm', 'swiftpm', '/demo/home/Library/Caches/swiftpm', '~/Library/Caches/swiftpm', 'dir', '', 'cache', this.demoCleanedCaches.has('swiftpm') ? 0 : 420 * mb, false, [], false, false, 'swiftpm', false)
     ];
     const homeChildren: DemoRecord[] = [
       node('/demo/home/Projects', 'Projects', '/demo/home/Projects', '~/Projects', 'dir', '', 'personal', 58 * gb, true, projectsChildren),
       node('/demo/home/Library/Caches', 'Library/Caches', '/demo/home/Library/Caches', '~/Library/Caches', 'dir', '', 'cache', 24 * gb, true, cacheChildren),
-      node('/demo/home/Downloads', 'Downloads', '/demo/home/Downloads', '~/Downloads', 'dir', '', 'personal', 12 * gb, false, [])
+      node('/demo/home/Downloads', 'Downloads', '/demo/home/Downloads', '~/Downloads', 'dir', '', 'personal', 12 * gb, false, [], true, true)
     ];
     const appsChildren: DemoRecord[] = [
-      node('/Applications/DevEco-Studio.app', 'DevEco Studio', '/Applications/DevEco-Studio.app', '/Applications/DevEco-Studio.app', 'app', '', 'apps', 19 * gb, false, []),
-      node('/Applications/Xcode.app', 'Xcode', '/Applications/Xcode.app', '/Applications/Xcode.app', 'app', '', 'apps', 34 * gb, false, [])
+      node('/Applications/DevEco-Studio.app', 'DevEco Studio', '/Applications/DevEco-Studio.app', '/Applications/DevEco-Studio.app', 'app', '', 'apps', 19 * gb, false, [], false, false, '', false,
+        demoRecord(['bundle_id', 'version'], ['com.huawei.deveco.studio', '6.0.0'])),
+      node('/Applications/Xcode.app', 'Xcode', '/Applications/Xcode.app', '/Applications/Xcode.app', 'app', '', 'apps', 34 * gb, false, [], false, false, '', false,
+        demoRecord(['bundle_id', 'version'], ['com.apple.dt.Xcode', '16.2']))
     ];
     const rootChildren: DemoRecord[] = [
       node('group:home', 'Personal Files', '/demo/home', '~', 'group', 'home', 'personal', 194 * gb, true, homeChildren),
@@ -3558,8 +3886,8 @@ export class DemoRepository extends HubRepository {
     }
     const system = demoRecord(['os', 'distro', 'name', 'version', 'cores', 'memory'],
       ['darwin', 'macos', 'macOS Sequoia', '15.6', 12, 38654705664]);
-    const latest = demoRecord(['cpu', 'load', 'mem_used', 'mem_total', 'disk_used', 'disk_total', 'net_rx', 'net_tx'],
-      [28.4, 2.4, 19327352832, 38654705664, 412316860416, 1000204886016, 485000, 142000]);
+    const latest = demoRecord(['cpu', 'cores', 'load', 'mem_used', 'mem_total', 'disk_used', 'disk_total', 'net_rx', 'net_tx'],
+      [28.4, [24, 38, 15, 62, 19, 44, 28, 31, 12, 18, 22, 16], 2.4, 19327352832, 38654705664, 412316860416, 1000204886016, 485000, 142000]);
     const today = demoRecord(['in', 'out', 'cache_write', 'cache_read'], [184000, 62000, 41000, 980000]);
     const usage = demoRecord(['per_minute', 'today', 'recent'], [12400, today, [8200, 9600, 11200, 10800, 13400, 12900, 11800, 12400]]);
     return demoRecord(['machine_id', 'system', 'latest', 'points', 'usage'], [DEMO_MACHINE, system, latest, points, usage]);
@@ -4212,8 +4540,16 @@ export class DemoRepository extends HubRepository {
     return demoRecord(['session'], [cloneRecord(session)]);
   }
 
-  private extensionsRoute(parts: string[], method: string, body: DemoRecord): DemoRecord {
+  private extensionsRoute(parts: string[], query: Record<string, string>, method: string, body: DemoRecord): DemoRecord {
     if (parts.length === 1) throw new HttpFailure(404, 'demo_unsupported');
+    if (parts.length === 3 && parts[1] === '-' && parts[2] === 'offload' && method === 'GET') {
+      const provider = demoRecord(['extension', 'id', 'name', 'kinds', 'restore'],
+        ['cloud-archive', 'archive', 'Cloud Archive', ['file', 'dir'], true]);
+      return demoRecord(['providers'], [[provider]]);
+    }
+    if (parts.length >= 6 && parts[2] === '-' && parts[3] === 'offload') {
+      return this.demoOffloadRoute(parts, query, method, body);
+    }
     if (parts.length < 3 || parts[2] !== '-') throw new HttpFailure(404, 'demo_unsupported');
     const id = parts[1];
     const ext = this.demoExtensionDetails.get(id);
@@ -4261,6 +4597,87 @@ export class DemoRepository extends HubRepository {
       }
       ext['handoff_rules'] = rules.filter((row: DemoRecord) => Wire.text(row, 'id') !== ruleId);
       return demoRecord(['ok'], [true]);
+    }
+    throw new HttpFailure(404, 'demo_unsupported');
+  }
+
+  private demoOffloadRoute(parts: string[], _query: Record<string, string>, method: string, body: DemoRecord): DemoRecord {
+    const extId = parts[1];
+    const cid = parts[4];
+    if (extId !== 'cloud-archive' || cid !== 'archive') throw new HttpFailure(404, 'not_found');
+    const actionPart = parts[5];
+    if (parts.length === 6 && actionPart === 'inventory' && method === 'GET') {
+      let total = 0;
+      for (const item of this.demoOffloadItemsData) total += Wire.number(item, 'bytes', 0);
+      return demoRecord(['state', 'at', 'total_bytes', 'partial', 'items'],
+        ['ready', Math.floor(Date.now() / 1000), total, false, cloneRecords(this.demoOffloadItemsData)]);
+    }
+    if (parts.length === 6 && actionPart === 'run' && method === 'POST') {
+      const action = Wire.text(body, 'action');
+      const dryRun = Wire.bool(body, 'dry_run', false);
+      const confirm = Wire.bool(body, 'confirm', false);
+      const install = Wire.bool(body, 'install', false);
+      if (!dryRun && !confirm) throw new HttpFailure(400, 'confirmation_required');
+      if (action === 'offload') {
+        const paths = Wire.strings(body, 'paths');
+        if (paths.length === 0) throw new HttpFailure(400, 'bad_request');
+        const refused: DemoRecord[] = [];
+        for (const p of paths) {
+          if (p.includes('.ssh') || p.includes('.persona')) {
+            refused.push(demoRecord(['path', 'refusal', 'reason'], [p, 'credentials', 'Protected credentials cannot be offloaded']));
+          }
+        }
+        if (refused.length > 0) {
+          const payload = demoRecord(['code', 'error', 'items'], ['offload_refused', 'Offload refused by protection rules', refused]);
+          throw new HttpFailure(422, 'offload_refused', false, false, '', '', '', '', '', JSON.stringify(payload));
+        }
+        if (!dryRun && !install && paths.some((p: string) => p.includes('needs-tool'))) {
+          const tool = demoRecord(['name', 'title', 'installed', 'source'], ['rclone', 'rclone CLI', false, 'Install rclone to upload offloaded archives.']);
+          const payload = demoRecord(['code', 'error', 'tool'], ['tool_install_required', 'rclone is required on this computer', tool]);
+          throw new HttpFailure(409, 'tool_install_required', false, false, '', '', '', '', '', JSON.stringify(payload));
+        }
+        if (dryRun) {
+          const checks = paths.map((p: string): DemoRecord => demoRecord(['path', 'ok', 'bytes'], [p, true, 4 * 1024 * 1024 * 1024]));
+          return demoRecord(['status', 'items'], ['ok', checks]);
+        }
+        const jobId = 'offload-job-' + String(++this.counter);
+        const totalBytes = paths.length * 4 * 1024 * 1024 * 1024;
+        const job = demoRecord(['state', 'phase', 'done_bytes', 'total_bytes', 'freed_bytes', 'items'],
+          ['done', 'verify', totalBytes, totalBytes, totalBytes,
+            paths.map((p: string): DemoRecord => demoRecord(['path', 'status', 'bytes'], [p, 'done', 4 * 1024 * 1024 * 1024]))]);
+        this.demoOffloadJobs.set(jobId, job);
+        for (const p of paths) {
+          const name = p.split('/').pop() || p;
+          this.demoOffloadItemsData.push(demoRecord(['id', 'name', 'kind', 'bytes', 'origin_path', 'restorable'],
+            ['offload-item-' + String(++this.counter), name, 'file', 4 * 1024 * 1024 * 1024, p, true]));
+        }
+        return demoRecord(['job'], [jobId]);
+      }
+      if (action === 'restore') {
+        const ids = Wire.strings(body, 'items');
+        if (ids.length === 0) throw new HttpFailure(400, 'bad_request');
+        if (dryRun) {
+          return demoRecord(['status', 'items'], ['ok', ids.map((id: string): DemoRecord => demoRecord(['id', 'ok'], [id, true]))]);
+        }
+        const jobId = 'restore-job-' + String(++this.counter);
+        this.demoOffloadItemsData = this.demoOffloadItemsData.filter((it: DemoRecord) => !ids.includes(Wire.text(it, 'id')));
+        const job = demoRecord(['state', 'phase', 'done_bytes', 'total_bytes', 'freed_bytes', 'items'],
+          ['done', 'download', 8 * 1024 * 1024 * 1024, 8 * 1024 * 1024 * 1024, 0,
+            ids.map((id: string): DemoRecord => demoRecord(['id', 'status'], [id, 'done']))]);
+        this.demoOffloadJobs.set(jobId, job);
+        return demoRecord(['job'], [jobId]);
+      }
+      throw new HttpFailure(400, 'bad_request');
+    }
+    if (parts.length === 7 && actionPart === 'jobs') {
+      const jobId = parts[6];
+      const existing = this.demoOffloadJobs.get(jobId);
+      if (!existing) throw new HttpFailure(404, 'not_found');
+      if (method === 'GET') return cloneRecord(existing);
+      if (method === 'DELETE') {
+        existing['state'] = 'canceled';
+        return demoRecord(['canceled'], [true]);
+      }
     }
     throw new HttpFailure(404, 'demo_unsupported');
   }

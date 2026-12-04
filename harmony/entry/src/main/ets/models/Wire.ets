@@ -6,6 +6,7 @@ import type { BranchGroupMeta } from '../core/RewindEdit';
 import type { ReplyTokenUsage } from '../core/ChatDiagnostics';
 import type { EngineSwitchContext } from '../core/EngineSwitch';
 import type { BotmuxMessage } from '../core/BotmuxPresentation';
+import type { MachineDesktopInfo } from '../core/MachineDesktop';
 
 export class Wire {
   static readonly legacyStartedBy: string = 'started_by_jarvis';
@@ -167,9 +168,48 @@ export class ResourceRow {
       (!row.group || row.group === group) && (!row.manager || row.manager === manager));
   }
   supportsScreen(): boolean {
-    const data = this.data(), os = Wire.text(data, 'os', Wire.text(Wire.object(data, 'system'), 'os'));
-    return this.kind === 'machine' && ['', 'mac', 'macos', 'darwin'].includes(os.toLowerCase()) && Wire.bool(data, 'online') &&
-      !Wire.bool(data, 'pending') && !Wire.bool(data, 'pending_confirm') && ['', 'confirmed', 'personal', 'work'].includes(Wire.text(data, 'trust'));
+    if (this.kind !== 'machine') return false;
+    const data = this.data();
+    const online = Wire.bool(data, 'online');
+    const pending = Wire.bool(data, 'pending') || Wire.bool(data, 'pending_confirm');
+    const trust = Wire.text(data, 'trust');
+    if (!online || pending || !['', 'confirmed', 'personal', 'work'].includes(trust)) return false;
+    const os = Wire.text(data, 'os', Wire.text(Wire.object(data, 'system'), 'os')).toLowerCase();
+    if (['', 'mac', 'macos', 'darwin'].includes(os)) return true;
+    if (os === 'linux') {
+      const desktop = this.desktopInfo();
+      return desktop.vnc && desktop.signsIn;
+    }
+    return false;
+  }
+  isLinuxDesktop(): boolean {
+    if (this.kind !== 'machine') return false;
+    const data = this.data();
+    return Wire.text(data, 'os', Wire.text(Wire.object(data, 'system'), 'os')).toLowerCase() === 'linux';
+  }
+  desktopInfo(): MachineDesktopInfo {
+    const rec = Wire.object(this.data(), 'desktop');
+    const present = Object.keys(rec).length > 0;
+    const vnc = Wire.bool(rec, 'vnc');
+    const rawPort = Math.floor(Wire.number(rec, 'port', 0));
+    const vncPort = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 5900;
+    const securityTypes: number[] = [];
+    if (Array.isArray(rec['security_types'])) {
+      for (const item of rec['security_types'] as Object[]) {
+        if (typeof item === 'number' && Number.isInteger(item)) securityTypes.push(item);
+      }
+    }
+    const signsIn = securityTypes.length === 0 || securityTypes.some((t: number) => [1, 2, 19, 30].includes(t));
+    return {
+      present,
+      vnc,
+      port: rawPort,
+      vncPort,
+      version: Wire.text(rec, 'version'),
+      security_types: securityTypes,
+      checked: Wire.text(rec, 'checked'),
+      signsIn
+    };
   }
   badgeFields(): SessionBadgeFields {
     const known = sessionBadgeFields.get(this);

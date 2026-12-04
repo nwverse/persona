@@ -444,11 +444,16 @@ export class HubTransport {
       (verb === 'PUT' && /^\/api\/v1\/machines\/[^/]+\/files\/content$/.test(pathOnly));
     const pullRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/git\/pull$/.test(pathOnly);
     const closeFinishedRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/panes\/close_finished$/.test(pathOnly);
+    const storageLongRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/(storage\/trash\/purge|cleanup)$/.test(pathOnly);
+    const machineOpsMidRequest = (verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/(storage\/trash|doctor\/fix|computer\/phone-screen)$/.test(pathOnly)) ||
+      (verb === 'GET' && /^\/api\/v1\/machines\/[^/]+\/doctor$/.test(pathOnly));
+    const offloadRunRequest = verb === 'POST' && /^\/api\/v1\/extensions\/[^/]+\/-\/offload\/[^/]+\/run$/.test(pathOnly);
     const responseTimeout = fileLongRequest ? 600000
       : worktreeRequest ? 165000
-      : fileEditRequest ? 120000
+      : (fileEditRequest || storageLongRequest) ? 120000
       : pullRequest ? 100000
-      : closeFinishedRequest ? 60000
+      : (closeFinishedRequest || machineOpsMidRequest) ? 60000
+      : offloadRunRequest ? 35000
       : transferTimeout;
     request.configuration = { transfer: { autoRedirect: false, timeout: { connectMs: REQUEST_TIMEOUT_MS, transferMs: responseTimeout, inactivityMs: responseTimeout } },
       security: { remoteValidation: this.pin ? (context: rcp.ValidationContext) => this.validateContextPin(context) : 'system' } };
@@ -475,7 +480,7 @@ export class HubTransport {
       if (denied) throw new HttpFailure(denied.status, denied.code, !['GET','HEAD'].includes(verb) && denied.status >= 200 && denied.status < 300);
       if (response.statusCode >= 300 && response.statusCode < 400) throw new HttpFailure(response.statusCode, 'redirect_refused');
       const text = response.statusCode < 200 || response.statusCode >= 300 ? utf8String(bytes, false) : '';
-      if (response.statusCode === 202 && !['GET', 'HEAD'].includes(verb) && !acceptTransfer) {
+      if (response.statusCode === 202 && !['GET', 'HEAD'].includes(verb) && !acceptTransfer && !offloadRunRequest) {
         const state = messagePost ? heldReceipt202(utf8String(bytes, false), opId) : 'pending';
         if (state !== 'held') throw new HttpFailure(202, state === 'unknown' ? 'result_unknown' : 'pending', true, state === 'pending');
       }
