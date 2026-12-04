@@ -386,8 +386,8 @@ func fillConnectorItem(it *InboxItem, t connector.InboxThing) {
 		rule = connector.Tier(t.Extra.RuleTier) // its fallback (capability fallback): the model still sorts it first
 	}
 	release := validReleaseEntity(t.ReleaseEntity)
-	if release == nil && it.Connector != nil {
-		release = it.Connector.ReleaseEntity
+	if it.Connector != nil && it.Connector.ReleaseEntity.Key() != "" {
+		release = it.Connector.ReleaseEntity // a stable source thread cannot be reassigned to another release
 	}
 	it.Connector = &InboxConnector{ReleaseEntity: release, Thread: t.Thread, Label: t.Label, URL: t.URL, ThreadState: t.ThreadState, OpenURL: t.OpenURL, ReplyTo: t.ReplyTo, CanReply: t.CanReply,
 		PreviewMedia: t.PreviewMedia, Avatar: thingAvatar(t), RuleTier: string(rule), OwnerAssigned: t.OwnerAssigned, Tags: t.Tags, OwnerPromise: t.OwnerPromise}

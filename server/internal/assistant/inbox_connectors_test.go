@@ -717,3 +717,19 @@ func TestReleaseKeepsExistingMatterWhenOlderSourceArrives(t *testing.T) {
 		t.Fatal("an older newly discovered source replaced the existing matter")
 	}
 }
+
+func TestReleaseStableThreadCannotChangeEntity(t *testing.T) {
+	h := newInboxHub(t)
+	b := &h.inbox
+	now := time.Now()
+	first := releaseThing("stable", "first", now)
+	b.applyConnector("collector", "Collector", []connector.InboxThing{first}, now)
+	original := openItems(h)[0]
+	key := original.Connector.ReleaseEntity.Key()
+	next := releaseThing("stable", "next", now.Add(time.Second))
+	next.ReleaseEntity.ID = "different"
+	b.applyConnector("collector", "Collector", []connector.InboxThing{next}, now)
+	if original.Connector.ReleaseEntity.Key() != key {
+		t.Fatal("connector reassigned an established release thread")
+	}
+}
