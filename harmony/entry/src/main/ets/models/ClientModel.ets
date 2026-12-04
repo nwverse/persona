@@ -1,4 +1,12 @@
 import { turnChangesFromWork } from '../core/WorkPresentation';
+import type { ShareHandoffEnvelope } from '../core/ShareExtensionFlow';
+import {
+  emptyColdStartMetrics,
+  executeColdStartStages,
+  finalizeColdStartMetrics,
+  formatColdStartMetricsSummary
+} from './ClientBootstrap';
+import type { ColdStartMetrics } from './ClientBootstrap';
 import type { BotmuxAttachmentMeta, BotmuxMessage } from '../core/BotmuxPresentation';
 import type { BackgroundRound } from '../core/BackgroundActivity';
 import { activityFeedRound, splitBackgroundRounds } from '../core/BackgroundActivity';
@@ -147,6 +155,30 @@ import {
 } from '../core/SidebarNavigation';
 import type { NavigationPatchOptions, NavigationSyncStatus, SidebarPagesConfig } from '../core/SidebarNavigation';
 import { assistantWatchesEventMatchesManager } from '../core/AssistantWatches';
+import { IndexedArchiveStore } from '../platform/IndexedArchiveStore';
+import type {
+  ArchiveConversationInput,
+  ArchiveKnowledgeInput,
+  ArchiveMessageInput
+} from '../platform/IndexedArchiveStore';
+import { decodeArchiveChatKey, encodeArchiveChatKey } from '../core/OfflineArchiveSearch';
+import type { ArchiveSearchHit, ArchiveSearchKind } from '../core/OfflineArchiveSearch';
+import {
+  OfflineOutboxQueue,
+  canAutoSendOfflineItem,
+  canManualSendOfflineItem
+} from '../core/OfflineOutboxQueue';
+import type { OfflineOutboxItem } from '../core/OfflineOutboxQueue';
+import { LocalAiBridge } from '../platform/LocalAiBridge';
+import type { LocalAiDiagnostics } from '../platform/LocalAiBridge';
+import { ConfidentialVault } from '../platform/ConfidentialVault';
+import type { ConfidentialVaultStatus } from '../platform/ConfidentialVault';
+import type { LocalRagAnswer, LocalRagCitation, VisualSearchHit } from '../core/LocalRagEngine';
+
+export interface LocalAiDiagnosticsSnapshot {
+  readonly ai: LocalAiDiagnostics;
+  readonly vault: ConfidentialVaultStatus;
+}
 
 const CLIENT_CLOSEOUT_MARKDOWN_FEATURE: string = 'closeout.markdown.v1';
 
@@ -362,12 +394,24 @@ export class ClientModel {
     root.publishDirectory();
   }
   @Trace ready: boolean = false;
+  @Trace bootstrapMetrics: ColdStartMetrics = emptyColdStartMetrics();
+  bootstrapDiagnosticsSummary(): string {
+    return formatColdStartMetricsSummary(this.bootstrapMetrics);
+  }
   @Trace projectsRequested: boolean = false;
   @Trace pairingLink: string = '';
   @Trace notificationTarget: string = '';
   @Trace pendingXiaoYiRoute: string = '';
+  @Trace pendingShareHandoffRevision: number = 0;
+  @Trace pendingShareTodoRevision: number = 0;
   @Trace pendingContinuation: string = '';
   @Trace continuationWorkbenchTab: number = 0;
+  private pendingShareHandoff: ShareHandoffEnvelope | undefined = undefined;
+  private pendingShareDraft: PendingContinuationDraft | undefined = undefined;
+  private pendingShareTodo: ShareHandoffEnvelope | undefined = undefined;
+  private pendingShareTodoLocationPrefix: string = '';
+  private flushingShareTodo: boolean = false;
+  private consumedShareHandoffTokens: Set<string> = new Set();
   private pendingContinuationDraft: PendingContinuationDraft | undefined = undefined;
   private pendingComposeDraft: PendingContinuationDraft | undefined = undefined;
   @Trace rememberedHubModules: string[] | null = null;
@@ -499,6 +543,115 @@ export class ClientModel {
   openXiaoYiRoute(routeJson: string): void {
     if (!routeJson || routeJson.length > 16384) return;
     this.pendingXiaoYiRoute = routeJson;
+  }
+  receiveShareHandoff(envelope: ShareHandoffEnvelope | undefined): boolean {
+    if (!envelope || !envelope.token || envelope.autoSend !== false) return false;
+    if (this.consumedShareHandoffTokens.has(envelope.token)) return false;
+    this.consumedShareHandoffTokens.add(envelope.token);
+    if (this.consumedShareHandoffTokens.size > 64) {
+      const oldest = Array.from(this.consumedShareHandoffTokens)[0];
+      if (oldest !== undefined) this.consumedShareHandoffTokens.delete(oldest);
+    }
+    this.pendingShareHandoff = envelope;
+    this.pendingShareHandoffRevision++;
+    return true;
+  }
+  hasPendingShareHandoff(): boolean {
+    return !!this.pendingShareHandoff;
+  }
+  consumePendingShareHandoff(): ShareHandoffEnvelope | undefined {
+    const current = this.pendingShareHandoff;
+    this.pendingShareHandoff = undefined;
+    return current;
+  }
+  setPendingShareDraft(profileScope: string, machineId: string, sessionId: string, draft: string): void {
+    if (!draft) {
+      this.pendingShareDraft = undefined;
+      return;
+    }
+    this.pendingShareDraft = new PendingContinuationDraft(profileScope, machineId, sessionId, draft);
+  }
+  clearPendingShareDraft(): void {
+    this.pendingShareDraft = undefined;
+  }
+  hasPendingShareDraft(): boolean {
+    return !!this.pendingShareDraft;
+  }
+  consumePendingShareDraftNow(): boolean {
+    const pending = this.pendingShareDraft;
+    if (!pending) return false;
+    const currentScope = this.demo ? 'demo' : this.profile.id;
+    const rowSid = this.selected.session || this.selected.id;
+    const matchesMain = !pending.machineId && !pending.sessionId &&
+      this.selected.kind === 'conversation' && (!this.mainId || this.selected.id === this.mainId);
+    const matchesSession = !!pending.machineId && !!pending.sessionId &&
+      this.selected.machine === pending.machineId && rowSid === pending.sessionId;
+    if (pending.profileScope !== currentScope || this.draftLoading || (!matchesMain && !matchesSession)) {
+      return false;
+    }
+    this.pendingShareDraft = undefined;
+    if (!pending.draft || utf8Bytes(pending.draft) > 100000) return false;
+    const existing = this.draft.trim();
+    this.draft = !existing ? pending.draft : existing.includes(pending.draft) ? this.draft : this.draft.trimEnd() + '\n\n' + pending.draft;
+    this.draftRevision = util.generateRandomUUID();
+    this.persistDraft().catch(() => {});
+    return true;
+  }
+  setPendingShareTodo(envelope: ShareHandoffEnvelope | undefined, locationPrefix: string = ''): void {
+    if (!envelope || envelope.mode !== 'todo' || envelope.autoSend !== false) {
+      this.pendingShareTodo = undefined;
+      this.pendingShareTodoLocationPrefix = '';
+      return;
+    }
+    this.pendingShareTodo = envelope;
+    this.pendingShareTodoLocationPrefix = locationPrefix;
+    this.pendingShareTodoRevision++;
+  }
+  hasPendingShareTodo(): boolean {
+    return !!this.pendingShareTodo;
+  }
+  async prepareShareHandoffTarget(targetProfileId: string, targetManagerId: string = ''): Promise<boolean> {
+    if (!targetProfileId || this.demo) return false;
+    if (this.profile.id === targetProfileId && (!targetManagerId || this.profile.manager === targetManagerId)) return true;
+    const saved = this.profiles.find((item: HubProfile) => item.id === targetProfileId);
+    if (!saved || this.forgettingProfiles.has(saved.id) || this.cleanupProfiles.has(saved.id)) return false;
+    const profile = new HubProfile(saved.id, saved.name, saved.baseUrl);
+    profile.addresses = saved.addresses.slice();
+    profile.viaAddresses = (saved.viaAddresses || []).slice();
+    profile.hubId = saved.hubId;
+    profile.pin = saved.pin;
+    profile.manager = targetManagerId || saved.manager;
+    await this.selectProfile(profile, this.profile.id === saved.id && this.profile.manager === profile.manager, true);
+    return this.profile.id === targetProfileId;
+  }
+  async flushPendingShareTodo(): Promise<boolean> {
+    if (this.flushingShareTodo || !this.pendingShareTodo) return false;
+    if (!this.connected && !this.demo) return false;
+    const todo = this.pendingShareTodo;
+    if (todo.targetProfileId && !this.demo && this.profile.id !== todo.targetProfileId) return false;
+    if (this.forgettingProfiles.has(this.profile.id)) return false;
+    const prefix = this.pendingShareTodoLocationPrefix;
+    this.pendingShareTodo = undefined;
+    this.pendingShareTodoLocationPrefix = '';
+    this.flushingShareTodo = true;
+    try {
+      const ok = await this.createTodoFromText(
+        todo.todoTitle || todo.draftText,
+        todo.title,
+        todo.todoDueDate,
+        todo.todoDueAt,
+        todo.todoLocation,
+        prefix
+      );
+      if (!ok && !this.connected && !this.demo && !this.pendingShareTodo && !this.forgettingProfiles.has(this.profile.id)) {
+        this.pendingShareTodo = todo;
+        this.pendingShareTodoLocationPrefix = prefix;
+        this.pendingShareTodoRevision++;
+      }
+      return ok;
+    } finally {
+      this.flushingShareTodo = false;
+    }
   }
   queueContinuation(raw: Object | string | undefined): void {
     const decoded = decodeContinuationState(raw);
@@ -683,6 +836,13 @@ export class ClientModel {
   private todayTokensEpoch: number = 0;
   readonly questionReadsBook: QuestionReadsBook = new QuestionReadsBook();
   @Trace questionReadsRevision: number = 0;
+  readonly archiveStore: IndexedArchiveStore = new IndexedArchiveStore();
+  readonly localAiBridge: LocalAiBridge = new LocalAiBridge();
+  confidentialVault: ConfidentialVault | undefined;
+  @Trace offlineQueueItems: OfflineOutboxItem[] = [];
+  @Trace offlineQueueOptIn: boolean = false;
+  @Trace offlineQueueBusy: boolean = false;
+  private offlineDrainRunning: boolean = false;
   @Trace delegatedRevision: number = 0;
   private delegatedAnswersList: DelegatedAnswer[] = [];
   private reansweredAnswers: Map<string, Record<string, string>> = new Map();
@@ -1249,6 +1409,7 @@ export class ClientModel {
   private refreshOwner: string = '';
   private vault: CredentialVault | undefined;
   private local: LocalStore = new LocalStore();
+  private readonly offlineOutbox: OfflineOutboxQueue = new OfflineOutboxQueue(this.local);
   private context: common.UIAbilityContext | undefined;
   private generation: number = 0;
   private selectionGeneration: number = 0;
@@ -1593,28 +1754,38 @@ export class ClientModel {
   }
 
   async initialize(context: common.UIAbilityContext): Promise<void> {
+    const bootStart = Date.now();
     this.context = context;
     dictationPreference.load(context);
     this.ssh.initialize(context);
     this.vault = new CredentialVault(context);
-    await this.local.open(context);
-    if (!this.detached) {
-      nativeLiveView.initialize(context, new LocalLiveViewPrefsStorage(this.local)).catch(() => {});
-    }
-    const storedCardHeight = await this.local.get('ui.questionCardHeight');
-    const share = Number(storedCardHeight);
-    if (storedCardHeight && Number.isFinite(share)) this.questionCardHeightShare = Math.max(0,Math.min(1,share));
-    const preferences = Wire.parse(await this.local.get('preferences'));
+    this.confidentialVault = new ConfidentialVault(context);
+    const phase = await executeColdStartStages({
+      openStore: (): Promise<void> => this.local.open(context),
+      readQuestionCardHeight: (): Promise<string> => this.local.get('ui.questionCardHeight'),
+      readPreferences: (): Promise<string> => this.local.get('preferences'),
+      initializeNotifications: (): Promise<void> => nativeNotifications.initialize(context),
+      readProfiles: (): Promise<string> => this.local.get('profiles'),
+      restoreCleanup: (): Promise<void> => this.restoreCleanup(),
+      openArchiveStore: (): Promise<void> => this.archiveStore.open(context).catch(() => {}),
+      warmBackgroundCaches: (): void => {
+        if (!this.detached) {
+          nativeLiveView.initialize(context, new LocalLiveViewPrefsStorage(this.local)).catch(() => {});
+          replyTranslationStore.loadLocalPrefs(this.local).catch(() => {});
+          this.localAiBridge.initialize(context).catch(() => {});
+        }
+      }
+    });
+    const share = Number(phase.questionCardHeight);
+    if (phase.questionCardHeight && Number.isFinite(share)) this.questionCardHeightShare = Math.max(0, Math.min(1, share));
+    const preferences = Wire.parse(phase.preferencesRaw);
     this.appearance = Wire.number(preferences, 'appearance');
     const savedStyle = Wire.text(preferences, 'style', 'system');
     this.style = storedPhoneInterfaceStyle(savedStyle);
     this.alerts = Wire.bool(preferences, 'alerts', true); this.language = Wire.text(preferences, 'language', 'default');
     if (!['default', 'en-US', 'zh-CN', 'ja-JP'].includes(this.language)) this.language = 'default';
     i18n.System.setAppPreferredLanguage(this.language); initializeClientLanguage(this.language);
-    if (!this.detached) replyTranslationStore.loadLocalPrefs(this.local).catch(() => {});
-    await nativeNotifications.initialize(context);
-    const saved = Wire.parse(await this.local.get('profiles'));
-    await this.restoreCleanup();
+    const saved = Wire.parse(phase.profilesRaw);
     this.profiles = Wire.rows(saved, 'profiles').map((item: Record<string, Object>) => {
       const profile = new HubProfile(Wire.text(item, 'id'), Wire.text(item, 'name'), Wire.text(item, 'baseUrl'));
       const label = Wire.text(item, 'label');
@@ -1623,10 +1794,32 @@ export class ClientModel {
       return profile;
     });
     this.ready = true;
-    await this.retryCleanup();
-    const active = Wire.text(saved, 'active');
-    const profile = this.profiles.find((item: HubProfile) => item.id === active) || this.profiles.find((item: HubProfile) => !this.cleanupProfiles.has(item.id));
-    if (profile) { if (this.foreground) await this.selectProfile(profile); else this.profile = profile; }
+    this.bootstrapMetrics = finalizeColdStartMetrics(
+      phase.openMs,
+      phase.parallelStageMs,
+      0,
+      Math.max(0, Date.now() - bootStart),
+      phase.failedTasks
+    );
+    const profileSelectStart = Date.now();
+    try {
+      await this.retryCleanup();
+      const active = Wire.text(saved, 'active');
+      const profile = this.profiles.find((item: HubProfile) => item.id === active) || this.profiles.find((item: HubProfile) => !this.cleanupProfiles.has(item.id));
+      if (profile) { if (this.foreground) await this.selectProfile(profile); else this.profile = profile; }
+    } finally {
+      const profileSelectMs = Math.max(0, Date.now() - profileSelectStart);
+      const totalMs = Math.max(0, Date.now() - bootStart);
+      this.bootstrapMetrics = finalizeColdStartMetrics(
+        phase.openMs,
+        phase.parallelStageMs,
+        profileSelectMs,
+        totalMs,
+        phase.failedTasks
+      );
+      hilog.info(0x0000, 'PersonaBootstrap', 'coldStart open=%{public}dms parallel=%{public}dms select=%{public}dms total=%{public}dms',
+        this.bootstrapMetrics.openMs, this.bootstrapMetrics.parallelStageMs, this.bootstrapMetrics.profileSelectMs, this.bootstrapMetrics.totalMs);
+    }
   }
   scope(): string { return scopeKey({ groupId: this.profile.id, managerId: this.profile.manager }); }
   target(row: ResourceRow = this.selected): string { return JSON.stringify([this.scope(), row.kind, row.machine, row.id]); }
@@ -1873,11 +2066,26 @@ export class ClientModel {
     if (!notification && this.pendingNotification && (Wire.text(this.pendingNotification, 'profile') !== profile.id || Wire.text(this.pendingNotification, 'manager') !== profile.manager)) {
       this.pendingNotification = undefined; this.notificationEpoch++;
     }
+    if (this.demo) {
+      void this.clearOnDemo();
+    }
     this.local.allowHub(profile.id); ChatAttachments.allowHub(profile.hubId || profile.id);
+    this.archiveStore.allowHub(profile.id);
+    this.localAiBridge.allowHub(profile.id);
+    if (profile.hubId && profile.hubId !== profile.id) this.localAiBridge.allowHub(profile.hubId);
+    this.offlineOutbox.allowScope(scopeKey({ groupId: profile.id, managerId: profile.manager }));
     this.ssh.stop(); this.stopReconnect(); this.cancelDraftTimer(); this.clearPendingSeen(); const keep = preserve && profile.id === this.profile.id && profile.manager === this.profile.manager;
     this.reconnectPaused = false; this.pairingRequired = false;
     if (!keep) { this.reconnectAttempt = 0; this.archives = new SessionArchive(); }
     if (!keep) { this.pendingContinuationDraft = undefined; this.pendingComposeDraft = undefined; }
+    const targetScope = this.demo ? 'demo' : profile.id;
+    if (this.pendingShareDraft && this.pendingShareDraft.profileScope !== targetScope) {
+      this.pendingShareDraft = undefined;
+    }
+    if (this.pendingShareTodo && this.pendingShareTodo.targetProfileId && this.pendingShareTodo.targetProfileId !== profile.id) {
+      this.pendingShareTodo = undefined;
+      this.pendingShareTodoLocationPrefix = '';
+    }
     this.todayTokensRefreshing = false; this.todayTokensEpoch++;
     const saved = this.persistDraft(); const flushed = this.flushBackgroundCallbacks();
     const generation = ++this.generation; this.selectionGeneration++; const selection = this.selected;
@@ -1900,40 +2108,54 @@ export class ClientModel {
     this.namingAgentKeys = [];
     if (!keep) { this.sessionsReady = false; this.sessions = []; this.machines = []; this.conversations = []; this.todos = []; this.inbox = []; this.knowledge = []; this.messages = []; } this.selected = keep ? selection : new ResourceRow(); this.draftLoading = false;
     if (!keep && !this.detached) { this.directoryReady = false; this.directoryLoading = false; this.directoryUnavailable = 0; this.publishDirectory(); }
-    if (!keep) { this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); }
+    if (!keep) { this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); this.offlineQueueItems = []; this.offlineQueueOptIn = false; this.offlineQueueBusy = false; }
     await Promise.all([saved, flushed]); if (!this.owns(generation, scope)) return;
-    try { this.rememberedHubModules = parseStoredHubModules(await this.local.get(this.hubModulesKey(profile.id))); } catch (_) { this.rememberedHubModules = null; }
     const hubKey = this.activeHubKey();
-    if (!this.detached && hubKey && !this.countsViews[hubKey]) {
+    const shouldLoadCounts = !this.detached && !!hubKey && !this.countsViews[hubKey];
+    const profileReads = await Promise.allSettled([
+      this.local.get(this.hubModulesKey(profile.id)),
+      shouldLoadCounts ? this.local.get(this.countsViewsKey(hubKey)) : Promise.resolve(''),
+      this.local.get('agents-introduced-unread-hint-dismissed'),
+      this.local.get(this.agentsDisplayKey(profile.id))
+    ]);
+    if (!this.owns(generation, scope)) return;
+    const displayRes = profileReads[3] as PromiseSettledResult<string>;
+    if (displayRes.status === 'fulfilled' && displayRes.value) {
       try {
-        const savedCounts = await this.local.get(this.countsViewsKey(hubKey));
-        if (!this.owns(generation, scope)) return;
-        const decodedCounts = decodeStoredCountsViews(savedCounts, hubKey);
+        const p = Wire.parse(displayRes.value);
+        if (typeof p['use_herdr_tab_name'] === 'boolean') {
+          this.useHerdrTabName = p['use_herdr_tab_name'] === true;
+          this.agentsDisplaySupported = true;
+        }
+        if (typeof p['keep_seen_unread'] === 'boolean') {
+          this.keepSeenUnread = p['keep_seen_unread'] === true;
+          this.keepSeenUnreadSupported = true;
+        }
+        if (typeof p['hide_agent_introduced_unread'] === 'boolean') {
+          this.hideAgentIntroducedUnread = p['hide_agent_introduced_unread'] === true;
+          this.hideAgentIntroducedUnreadSupported = true;
+        }
+      } catch (_) {}
+    }
+    const hubModulesRes = profileReads[0] as PromiseSettledResult<string>;
+    const countsRes = profileReads[1] as PromiseSettledResult<string>;
+    const hintRes = profileReads[2] as PromiseSettledResult<string>;
+    if (hubModulesRes.status === 'fulfilled') {
+      try { this.rememberedHubModules = parseStoredHubModules(hubModulesRes.value); } catch (_) { this.rememberedHubModules = null; }
+    } else {
+      this.rememberedHubModules = null;
+    }
+    if (shouldLoadCounts && countsRes.status === 'fulfilled' && countsRes.value) {
+      try {
+        const decodedCounts = decodeStoredCountsViews(countsRes.value, hubKey);
         if (decodedCounts[hubKey]) {
           this.countsViews = decodedCounts;
           this.countsRevision++;
         }
       } catch (_) {}
     }
-    let cachedDisplay = '';
-    try { cachedDisplay = await this.local.get(this.agentsDisplayKey(profile.id)); if (await this.local.get('agents-introduced-unread-hint-dismissed') === '1') this.agentIntroducedUnreadHintDismissed = true; } catch (_) {}
-    if (!this.owns(generation, scope)) return;
-    if (cachedDisplay) {
-      try {
-        const parsedDisplay = Wire.parse(cachedDisplay);
-        if (typeof parsedDisplay['use_herdr_tab_name'] === 'boolean') {
-          this.useHerdrTabName = parsedDisplay['use_herdr_tab_name'] === true;
-          this.agentsDisplaySupported = true;
-        }
-        if (typeof parsedDisplay['keep_seen_unread'] === 'boolean') {
-          this.keepSeenUnread = parsedDisplay['keep_seen_unread'] === true;
-          this.keepSeenUnreadSupported = true;
-        }
-        if (typeof parsedDisplay['hide_agent_introduced_unread'] === 'boolean') {
-          this.hideAgentIntroducedUnread = parsedDisplay['hide_agent_introduced_unread'] === true;
-          this.hideAgentIntroducedUnreadSupported = true;
-        }
-      } catch (_) {}
+    if (hintRes.status === 'fulfilled' && hintRes.value === '1') {
+      this.agentIntroducedUnreadHintDismissed = true;
     }
     await this.saveProfiles(); if (!this.owns(generation, scope) || !this.foreground) return;
     let access: HubAccess | undefined;
@@ -2128,6 +2350,22 @@ export class ClientModel {
     for (const scope of this.heldRevisions.keys()) if (belongsToHub(scope)) this.heldRevisions.delete(scope);
     this.forgetEpochs.set(id, (this.forgetEpochs.get(id) || 0) + 1);
     if (this.pendingNotification && Wire.text(this.pendingNotification, 'profile') === id) { this.pendingNotification = undefined; this.notificationEpoch++; }
+    const remainingOtherHubs = this.profiles.filter((item: HubProfile) => item.id !== id).length;
+    if (this.pendingShareHandoff && (this.pendingShareHandoff.targetProfileId === id || this.profile.id === id || (!this.pendingShareHandoff.targetProfileId && remainingOtherHubs === 0))) {
+      this.pendingShareHandoff = undefined;
+      this.pendingShareHandoffRevision++;
+    }
+    if (this.pendingShareDraft && (this.pendingShareDraft.profileScope === id || this.profile.id === id || (!this.pendingShareDraft.profileScope && remainingOtherHubs === 0))) {
+      this.pendingShareDraft = undefined;
+    }
+    if (this.pendingShareTodo && (this.pendingShareTodo.targetProfileId === id || this.profile.id === id || (!this.pendingShareTodo.targetProfileId && remainingOtherHubs === 0))) {
+      this.pendingShareTodo = undefined;
+      this.pendingShareTodoLocationPrefix = '';
+      this.pendingShareTodoRevision++;
+    }
+    if (this.profile.id === id || remainingOtherHubs === 0) {
+      this.consumedShareHandoffTokens.clear();
+    }
     try {
     if (this.profile.id === id) {
       this.ssh.stop();
@@ -2139,7 +2377,7 @@ export class ClientModel {
       this.sessionsReady = false; this.sessions = []; this.conversations = []; this.machines = []; this.managers = []; this.todos = []; this.knowledge = []; this.inbox = [];
       this.clearPendingDecisions();
       this.clearDelegatedState();
-      this.messages = []; this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); this.detail = ''; this.reply = ''; this.mainId = ''; this.mainMachineId = ''; this.sidebarConfig = ''; this.navigationSyncStatus = 'unknown'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.todayTokens = 0; this.todayTokensRefreshing = false; this.todayTokensEpoch++; this.questionReadsBook.reset(); this.questionReadsRevision++;
+      this.messages = []; this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); this.offlineQueueItems = []; this.offlineQueueOptIn = false; this.offlineQueueBusy = false; this.detail = ''; this.reply = ''; this.mainId = ''; this.mainMachineId = ''; this.sidebarConfig = ''; this.navigationSyncStatus = 'unknown'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.todayTokens = 0; this.todayTokensRefreshing = false; this.todayTokensEpoch++; this.questionReadsBook.reset(); this.questionReadsRevision++;
       this.unresolvedWrites = []; this.operationState = ''; this.notificationTarget = ''; this.pendingXiaoYiRoute = ''; this.pendingContinuation = ''; this.pendingContinuationDraft = undefined; this.pendingComposeDraft = undefined; this.draftLoading = false; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.nextSuggestionsValue = null; this.nextSuggestionsLoaded = false; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
       this.todosV2 = true; this.todosV2Supported = false; this.todosV2Prefs = defaultClientTodosV2Prefs(); this.labsSeen = null; this.todosV2Saving = false; this.todosV2Conflict = false; this.todosV2Error = ''; this.integrationsV2 = true; this.integrationsV2Supported = false; this.integrationsV2Saving = false; this.integrationsV2Conflict = false; this.integrationsV2Error = ''; this.integrationsProjectionCapable = false; this.assistantSettingsRevision++; this.assistantLabsRevision++; this.error = ''; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; if (!this.detached) replyTranslationStore.resetAll();
       this.namingAgentKeys = [];
@@ -2153,12 +2391,39 @@ export class ClientModel {
     const forgettingLook = deviceLook.forgetHub(id, profile.hubId || id);
     // Retire writes before awaiting credential removal so late callbacks cannot recreate cached content.
     const purging = this.local.purgeHub(id);
+    const purgingArchive = this.archiveStore.purgeHub(id);
+    const purgingDistinctHubArchive = profile.hubId && profile.hubId !== id && !sharedHubElsewhere
+      ? this.archiveStore.purgeHub(profile.hubId)
+      : Promise.resolve();
+    const purgingLocalAi = this.localAiBridge.purgeHub(id);
+    const purgingDistinctLocalAi = profile.hubId && profile.hubId !== id && !sharedHubElsewhere
+      ? this.localAiBridge.purgeHub(profile.hubId)
+      : Promise.resolve();
+    const purgingConfidentialVault = this.confidentialVault
+      ? this.confidentialVault.remove(id)
+      : Promise.resolve();
+    const purgingDistinctConfidentialVault = this.confidentialVault && profile.hubId && profile.hubId !== id && !sharedHubElsewhere
+      ? this.confidentialVault.remove(profile.hubId)
+      : Promise.resolve();
     const purgingCounts = profile.hubId && profile.hubId !== id && !sharedHubElsewhere
       ? this.local.remove(this.countsViewsKey(profile.hubId))
       : Promise.resolve();
     this.forgottenProfile = id; this.forgottenEpoch++;
     MutationStore.forgetHub(this.local, id);
-    const cleanup = await Promise.allSettled([forgettingSsh, forgettingRecordings, forgettingLook, purging, purgingCounts]);
+    this.offlineOutbox.forgetHub(id);
+    const cleanup = await Promise.allSettled([
+      forgettingSsh,
+      forgettingRecordings,
+      forgettingLook,
+      purging,
+      purgingArchive,
+      purgingDistinctHubArchive,
+      purgingLocalAi,
+      purgingDistinctLocalAi,
+      purgingConfidentialVault,
+      purgingDistinctConfidentialVault,
+      purgingCounts
+    ]);
     let cleanupFailed = cleanup.some((result: PromiseSettledResult<void>): boolean => result.status === 'rejected');
     if (this.context) { try { await ChatAttachments.forgetHub(this.context, profile.hubId || id); } catch (_) { cleanupFailed = true; } }
     if (this.context) { try { clearImagePreviews(this.context, profile.hubId || id); } catch (_) { cleanupFailed = true; } }
@@ -2269,7 +2534,7 @@ export class ClientModel {
         }
         this.repository?.transport.hello(this.helloFeaturesList());
         const generation = this.generation, scope = this.scope();
-        this.reconcileWrites().then(async (): Promise<void> => { if (this.owns(generation, scope)) await this.refresh(); }).then(async (): Promise<void> => { if (this.owns(generation, scope)) await this.flushNotification(); }).catch((error: Error) => { if (this.owns(generation, scope)) this.failure(error); });
+        this.reconcileWrites().then(async (): Promise<void> => { if (this.owns(generation, scope)) await this.refresh(); }).then(async (): Promise<void> => { if (this.owns(generation, scope)) await this.flushNotification(); }).then((): void => { if (this.owns(generation, scope)) void this.drainAutoSendOfflineQueue(); }).catch((error: Error) => { if (this.owns(generation, scope)) this.failure(error); });
       } else if (type === 'counts') {
         this.applyCountsFrame(payload);
       } else if (type === 'push_grading') {
@@ -2448,6 +2713,7 @@ export class ClientModel {
         return row;
       });
       this.conversations = ResourceRow.reconcile(this.conversations, conversations);
+      this.indexDirectoryArchive();
       if (this.selected.kind === 'conversation') {
         const current = this.conversations.find((row: ResourceRow) => row.id === this.selected.id && (!row.machine || !this.selected.machine || row.machine === this.selected.machine));
         if (current) this.selected = current;
@@ -3362,6 +3628,7 @@ export class ClientModel {
     this.closeTranscript(); this.releaseTerminal(); this.selected = row; this.messages = []; this.clearPendingDecisions(); this.error = '';
     this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.draftLoading = true;
     this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); this.operationState = '';
+    this.offlineQueueItems = []; this.offlineQueueOptIn = false; this.offlineQueueBusy = false;
     this.feedbackChanged();
     // The old target is gone. A routed session can paint its own cached history while local delivery is restored.
     const opened = onChatSelected && openConversation && this.isChat() ? this.showConversation(row) : undefined;
@@ -3399,7 +3666,30 @@ export class ClientModel {
           }
         }
       }
+      if (this.pendingShareDraft) {
+        const pendingShare = this.pendingShareDraft;
+        const currentScope = this.demo ? 'demo' : this.profile.id;
+        const rowSid = row.session || row.id;
+        const matchesMain = !pendingShare.machineId && !pendingShare.sessionId &&
+          row.kind === 'conversation' && (!this.mainId || row.id === this.mainId);
+        const matchesSession = !!pendingShare.machineId && !!pendingShare.sessionId &&
+          pendingShare.machineId === row.machine && pendingShare.sessionId === rowSid;
+        if (pendingShare.profileScope === currentScope && (matchesMain || matchesSession)) {
+          this.pendingShareDraft = undefined;
+          if (pendingShare.draft && utf8Bytes(pendingShare.draft) <= 100000) {
+            const existing = this.draft.trim();
+            this.draft = !existing
+              ? pendingShare.draft
+              : existing.includes(pendingShare.draft)
+                ? this.draft
+                : this.draft.trimEnd() + '\n\n' + pendingShare.draft;
+            this.draftRevision = util.generateRandomUUID();
+            continuationApplied = true;
+          }
+        }
+      }
       await this.restoreOutbox(generation, scope);
+      await this.loadOfflineQueueForCurrentChat(generation, scope, this.target());
     } finally { if (this.owns(generation, scope) && selection === this.selectionGeneration) this.draftLoading = false; }
     if (!this.owns(generation, scope) || selection !== this.selectionGeneration) return;
     if (admit && !admit()) return;
@@ -3596,6 +3886,9 @@ export class ClientModel {
     if (changed) {
       this.publishedSource = stableItems ? items : undefined; this.revisionItems = items.slice();
       this.echoedMessages = new Set(items.filter((item: TranscriptItem) => item.role === 'user').map((item: TranscriptItem) => Wire.text(Wire.record(item as Object), 'client_msg_id')).filter((id: string) => !!id));
+      if (items.length > 0 && this.selected.id && this.profile.id) {
+        this.indexTranscriptArchive(this.selected, items);
+      }
     }
     if (changed || this.publishedRunning !== working) {
       const liveSid = this.selected.session || this.selected.id;
@@ -4222,7 +4515,9 @@ export class ClientModel {
     if (this.draft !== draft || this.sourceContext !== context) { this.error = 'chat_attachment_selection_changed'; return false; }
     return this.dispatchMessage(prepared.repository, prepared.row, prepared.text, prepared.images, prepared.generation, prepared.scope, prepared.modelTarget, draft, context, JSON.stringify(prepared.snapshot), admit);
   }
-  private async dispatchMessage(repo: HubRepository, row: ResourceRow, text: string, images: Object[], generation: number, scope: string, target: string, draft: string | undefined, context: string, attachmentSnapshot: string = '', admit?: () => boolean): Promise<boolean> {
+  private lastDispatchUnknown: boolean = false;
+  private async dispatchMessage(repo: HubRepository, row: ResourceRow, text: string, images: Object[], generation: number, scope: string, target: string, draft: string | undefined, context: string, attachmentSnapshot: string = '', admit?: () => boolean, presetId: string = ''): Promise<boolean> {
+    this.lastDispatchUnknown = false;
     if ((row.session || row.id).includes('@') || Wire.bool(this.sessionRow(row).data(), 'is_subagent')) {
       this.error = 'relation_transcript_notice';
       return false;
@@ -4230,7 +4525,7 @@ export class ClientModel {
     const store = new ChatDraftStore(this.local), entry = new ChatOutboxEntry();
     const hub = this.profile.id, pairing = this.pairingRevision();
     const paired = (): boolean => (ClientModel.pairingEpochs.get(hub) || 0) === pairing && this.local.accepts('outbox:' + scope, entry.localEpoch);
-    entry.id = util.generateRandomUUID(); entry.target = target; entry.text = text; entry.context = context;
+    entry.id = presetId || util.generateRandomUUID(); entry.target = target; entry.text = text; entry.context = context;
     entry.draft = draft ?? text; entry.imageCount = images.length; entry.attachmentSnapshot = attachmentSnapshot;
     entry.at = Date.now(); entry.localEpoch = this.local.revision('outbox:' + scope);
     if (draft !== undefined) {
@@ -4256,7 +4551,7 @@ export class ClientModel {
       }
       await store.stage(scope, entry); staged = true;
       if (admit && !admit() || !this.owns(generation, scope) || this.target() !== target || this.repository !== repo || !draftCurrent() || this.decisionBlocksMessage() || !this.canSend()) { feedback.finish(); this.feedbackChanged(); await store.settle(scope, entry.id, 'failed'); this.activeMessages.delete(entry.id); entry.state = 'failed'; if (this.owns(generation, scope) && this.target() === target) { this.operationState = 'failed'; this.error = 'request_updated'; this.publishMessages(); } return false; }
-      this.localMessages = this.localMessages.concat([entry]); this.publishMessages();
+      this.localMessages = this.localMessages.filter((old: ChatOutboxEntry) => old.id !== entry.id).concat([entry]); this.publishMessages();
       dispatched = true;
       const currentRow = this.sessionRow(row);
       const isAssistant = row.kind === 'conversation' || Wire.bool(currentRow.data(), 'assistant');
@@ -4304,7 +4599,10 @@ export class ClientModel {
         try { await this.completeLocalDelivery(entry, scope, repo); } catch (_) { if (this.owns(generation, scope) && this.target() === target) this.error = 'cache_unavailable'; }
         return true;
       }
-      const pending = error instanceof HttpFailure && error.resultPending, unknown = error instanceof HttpFailure ? error.resultUnknown : dispatched;
+      const preDispatchPendingAction = error instanceof HttpFailure && error.code === 'pending_action';
+      const pending = !preDispatchPendingAction && error instanceof HttpFailure && error.resultPending;
+      const unknown = !preDispatchPendingAction && (error instanceof HttpFailure ? error.resultUnknown : dispatched);
+      this.lastDispatchUnknown = pending || unknown;
       this.activeMessages.delete(entry.id); entry.state = pending ? 'pending' : unknown ? 'unknown' : 'failed'; entry.confirmedPending = pending;
       if (staged) { try { await store.settle(scope, entry.id, entry.state); } catch (_) {} }
       if (this.owns(generation, scope) && this.target() === target) {
@@ -4665,7 +4963,7 @@ export class ClientModel {
       const rows = kind === 'todo' ? await this.repo().todos() : kind === 'knowledge' ? await this.repo().knowledge(this.knowledgeKind) : await this.repo().inbox();
       if (!this.owns(generation, scope)) return;
       this.resourceRows = rows;
-      if (kind === 'todo') this.todos = rows; else if (kind === 'knowledge') this.knowledge = rows; else this.inbox = rows;
+      if (kind === 'todo') this.todos = rows; else if (kind === 'knowledge') { this.knowledge = rows; this.indexKnowledgeArchive(rows, this.knowledgeKind); } else this.inbox = rows;
     } catch (error) { if (this.owns(generation, scope)) this.failure(error as Error); }
     finally { if (this.owns(generation, scope)) this.busy = false; }
   }
@@ -5326,7 +5624,8 @@ export class ClientModel {
       } catch (_) { /* A missing receipt never proves that a write did not execute. */ }
     }
     if (this.owns(generation, scope)) { this.unresolvedWrites = repo.mutations?.blocked() || [];
-      await this.restoreOutbox(generation, scope); }
+      await this.restoreOutbox(generation, scope);
+      await this.loadOfflineQueueForCurrentChat(generation, scope, this.target()); }
   }
   async acknowledgeWrite(id: string): Promise<void> {
     const repo = this.repo(), generation = this.generation, scope = this.scope();
@@ -5456,7 +5755,7 @@ export class ClientModel {
   }
   async searchKnowledge(query: string): Promise<void> {
     const generation = this.generation, scope = this.scope(), kind = this.knowledgeKind;
-    try { const repo = this.repo(), rows = await repo.knowledge(kind, query); if (this.owns(generation, scope) && this.knowledgeKind === kind) this.resourceRows = rows; }
+    try { const repo = this.repo(), rows = await repo.knowledge(kind, query); if (this.owns(generation, scope) && this.knowledgeKind === kind) { this.resourceRows = rows; this.indexKnowledgeArchive(rows, kind); } }
     catch (error) { if (this.owns(generation, scope) && this.knowledgeKind === kind) this.failure(error as Error); }
   }
   async replyTo(row: ResourceRow, text: string): Promise<boolean> {
@@ -5487,6 +5786,8 @@ export class ClientModel {
       this.acceptSidebarConfig(Wire.payload(['main', 'main_machine_id', 'leaders'], [roster.mainId, this.mainMachineId, roster.leaders]));
     }
     this.todos = roster.todos; this.knowledge = roster.knowledge; this.inbox = roster.inbox;
+    this.indexDirectoryArchive();
+    this.indexKnowledgeArchive(this.knowledge, this.knowledgeKind);
     this.todosV2Supported = true;
     this.todosV2 = demo.todosV2Enabled();
     this.integrationsProjectionCapable = true;
@@ -5529,9 +5830,11 @@ export class ClientModel {
     this.labsSeen = null; this.todosV2Saving = false; this.todosV2Conflict = false; this.todosV2Error = ''; this.assistantSettingsRevision++; this.assistantLabsRevision++;
     this.sendAttempts.clear(); this.feedbackChanged();
     this.demoRepository = new DemoRepository(this.local); this.repository = this.demoRepository;
-    this.selected = new ResourceRow(); this.messages = []; this.publishedSource = undefined; this.revisionItems = []; this.revisionItemsVersion++; this.clearPendingDecisions(); this.clearDelegatedState(); this.pendingContinuationDraft = undefined; this.pendingComposeDraft = undefined; this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.draftLoading = false;
-    this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); this.unresolvedWrites = []; this.operationState = ''; this.resourceRows = []; this.detail = ''; this.reply = '';
-    this.knowledgeKind = 'projects'; this.refreshDemo(); this.error = ''; this.section = 0;
+    this.selected = new ResourceRow(); this.messages = []; this.publishedSource = undefined; this.revisionItems = []; this.revisionItemsVersion++; this.clearPendingDecisions(); this.clearDelegatedState(); this.pendingContinuationDraft = undefined; this.pendingComposeDraft = undefined; this.pendingShareDraft = undefined; this.pendingShareTodo = undefined; this.pendingShareTodoLocationPrefix = ''; this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.draftLoading = false;
+    this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); this.offlineQueueItems = []; this.offlineQueueOptIn = false; this.offlineQueueBusy = false; this.unresolvedWrites = []; this.operationState = ''; this.resourceRows = []; this.detail = ''; this.reply = '';
+    this.knowledgeKind = 'projects';
+    void this.clearOnDemo(true);
+    this.refreshDemo(); this.error = ''; this.section = 0;
   }
   releaseTerminal(): void { this.workspace?.hide(); this.terminalControl = false; }
   async background(keepTransportAlive: boolean = false): Promise<void> {
@@ -5559,7 +5862,7 @@ export class ClientModel {
   }
   activateForeground(): void { this.foreground = true; if (!this.detached) { nativeLiveView.setForeground(true); replyTranslationStore.resumeAll(); } this.feedbackChanged(); for (const view of this.views.values()) view.activateForeground(); }
   async foregrounded(): Promise<void> { if (this.retired) return; this.activateForeground(); await this.retryCleanup(); if (this.retired || !this.foreground) return; if (this.profile.id && !this.demo) await this.selectProfile(this.profile, true); await this.flushNotification(); }
-  async shutdown(): Promise<void> { await this.background(); this.retireViews(); if (!this.detached) await this.local.close(); }
+  async shutdown(): Promise<void> { await this.background(); this.retireViews(); if (!this.detached) { await this.local.close(); await this.archiveStore.close(); await this.localAiBridge.release(); } }
 
   /** Normalizes a candidate Hub alternate URL matching `HubTransport.normalizeBaseUrl()` and `EndpointConfig` (`https://`-only). */
   private normalizeCandidateHubUrl(raw: string): string {
@@ -5774,6 +6077,643 @@ export class ClientModel {
     } catch (err) {
       const code = (err as Error)?.message || 'unreachable';
       return Wire.payload(['reachable', 'latency_ms', 'error'], [false, Math.max(0, Date.now() - start), code]);
+    }
+  }
+
+  archiveScope(): string {
+    const hubId = this.demo ? 'demo' : this.profile.id;
+    const managerId = this.demo ? 'demo' : this.profile.manager;
+    return hubId ? this.archiveStore.scopeFor(hubId, managerId) : '';
+  }
+
+  async clearOnDemo(reopenForDemo: boolean = false): Promise<void> {
+    await this.archiveStore.clearOnDemo().catch(() => {});
+    await this.localAiBridge.purgeHub('demo').catch(() => {});
+    await this.confidentialVault?.remove('demo').catch(() => {});
+    this.offlineOutbox.forgetHub('demo');
+    await this.local.purgeHub('demo').catch(() => {});
+    if (this.demo || this.profile.id === 'demo') {
+      this.offlineQueueItems = [];
+      this.offlineQueueOptIn = false;
+      this.offlineQueueBusy = false;
+    }
+    if (reopenForDemo && this.demo) {
+      this.archiveStore.allowHub('demo');
+      this.localAiBridge.allowHub('demo');
+      this.local.allowHub('demo');
+      this.offlineOutbox.allowScope(scopeKey({ groupId: 'demo', managerId: 'demo' }));
+      this.indexDemoArchive();
+    }
+  }
+
+  private indexDemoArchive(): void {
+    this.indexDirectoryArchive();
+    this.indexKnowledgeArchive(this.knowledge, this.knowledgeKind);
+  }
+
+  private rowUpdatedTimestamp(row: ResourceRow): number {
+    const data = row.data();
+    const raw = Wire.text(data, 'updated_at', Wire.text(data, 'last_at', Wire.text(data, 'created_at')));
+    const parsed = raw ? Date.parse(raw) : NaN;
+    return Number.isFinite(parsed) ? parsed : Date.now();
+  }
+
+  private indexDirectoryArchive(): void {
+    if (!this.archiveStore.isOpen()) return;
+    const scope = this.archiveScope();
+    if (!scope || !this.archiveStore.isScopeCurrent(scope)) return;
+    const items: ArchiveConversationInput[] = [];
+    const combined = this.conversations.concat(this.sessions);
+    for (let i = 0; i < combined.length; i++) {
+      const row = combined[i];
+      const sid = row.session || row.id;
+      if (!sid) continue;
+      const data = row.data();
+      const chatKey = encodeArchiveChatKey(row.kind || 'conversation', row.machine || '', sid);
+      const summary = Wire.text(data, 'last_text') || row.detail || Wire.text(data, 'cwd') || '';
+      const title = row.title || sid;
+      items.push({
+        id: chatKey,
+        title,
+        summary,
+        updatedAt: this.rowUpdatedTimestamp(row)
+      });
+    }
+    if (items.length > 0) {
+      void this.archiveStore.indexConversations(scope, items).catch(() => {});
+    }
+  }
+
+  private indexTranscriptArchive(row: ResourceRow, items: readonly TranscriptItem[]): void {
+    if (!this.archiveStore.isOpen() || !row.id || items.length === 0) return;
+    const scope = this.archiveScope();
+    if (!scope || !this.archiveStore.isScopeCurrent(scope)) return;
+    const sid = row.session || row.id;
+    const chatKey = encodeArchiveChatKey(row.kind || 'conversation', row.machine || '', sid);
+    const messages: ArchiveMessageInput[] = [];
+    const slice = items.slice(-200);
+    for (let i = 0; i < slice.length; i++) {
+      const item = slice[i];
+      if (!item || !item.id) continue;
+      if (item.role !== 'user' && item.role !== 'assistant') continue;
+      const text = (displayQuestionReply(item).text || item.text || '').trim();
+      if (!text) continue;
+      messages.push({
+        itemId: item.id,
+        role: item.role,
+        seq: typeof item.seq === 'number' && Number.isFinite(item.seq) ? item.seq : i,
+        body: text,
+        createdAt: this.itemTime(item) || Date.now()
+      });
+    }
+    const convInput: ArchiveConversationInput = {
+      id: chatKey,
+      title: row.title || sid,
+      summary: messages.length > 0 ? messages[messages.length - 1].body.slice(0, 240) : (row.detail || ''),
+      updatedAt: this.rowUpdatedTimestamp(row)
+    };
+    void this.archiveStore.indexConversations(scope, [convInput]).catch(() => {});
+    if (messages.length > 0) {
+      void this.archiveStore.indexMessages(scope, chatKey, messages).catch(() => {});
+    }
+  }
+
+  private indexKnowledgeArchive(rows: readonly ResourceRow[], kind: string): void {
+    if (!this.archiveStore.isOpen() || rows.length === 0) return;
+    const scope = this.archiveScope();
+    if (!scope || !this.archiveStore.isScopeCurrent(scope)) return;
+    const cleanKind = (kind || '').trim() || 'projects';
+    const items: ArchiveKnowledgeInput[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (!row.id) continue;
+      const data = row.data();
+      const body = Wire.text(data, 'content') || Wire.text(data, 'summary') || Wire.text(data, 'body') || row.detail || '';
+      items.push({
+        itemId: row.id,
+        title: row.title || row.id,
+        body,
+        updatedAt: this.rowUpdatedTimestamp(row)
+      });
+    }
+    if (items.length > 0) {
+      void this.archiveStore.indexKnowledge(scope, cleanKind, items).catch(() => {});
+    }
+  }
+
+  async searchLocalArchive(query: string, scopeKind: 'chats' | 'agents' | 'all' = 'all'): Promise<ArchiveSearchHit[]> {
+    const scope = this.archiveScope();
+    if (!scope || !this.archiveStore.isOpen() || !this.archiveStore.isScopeCurrent(scope)) return [];
+    const kinds: ArchiveSearchKind[] = scopeKind === 'agents'
+      ? ['conversation', 'message']
+      : ['conversation', 'message', 'knowledge'];
+    const hits = await this.archiveStore.search(scope, query, { kinds, limit: 30 });
+    if (scopeKind === 'all') return hits;
+    return hits.filter((hit: ArchiveSearchHit): boolean => {
+      if (hit.kind === 'knowledge') return scopeKind === 'chats';
+      const parts = decodeArchiveChatKey(hit.chatKey);
+      const rowKind = parts ? parts.kind : 'conversation';
+      return scopeKind === 'agents' ? rowKind === 'session' : rowKind !== 'session';
+    });
+  }
+
+  rowFromArchiveHit(hit: ArchiveSearchHit): ResourceRow | undefined {
+    if (hit.kind === 'knowledge') {
+      const found = this.knowledge.find((r: ResourceRow) => r.id === hit.refId);
+      if (found) return found;
+      const row = ResourceRow.from(
+        Wire.payload(['id', 'title', 'content', 'kind'], [hit.refId, hit.title, hit.body, hit.chatKey]),
+        'knowledge'
+      );
+      row.group = this.profile.id;
+      row.manager = this.profile.manager;
+      return row;
+    }
+    const parts = decodeArchiveChatKey(hit.chatKey);
+    if (!parts) return undefined;
+    const pool = parts.kind === 'session' ? this.sessions.concat(this.archives.rows) : this.conversations;
+    const existing = pool.find((r: ResourceRow) =>
+      (!parts.machineId || r.machine === parts.machineId) && (r.session || r.id) === parts.sessionId
+    );
+    if (existing) return existing;
+    const data = Wire.payload(
+      ['id', 'session_id', 'machine_id', 'title', 'last_text'],
+      [parts.sessionId, parts.sessionId, parts.machineId, hit.title || parts.sessionId, hit.snippet || hit.body]
+    );
+    const row = ResourceRow.from(data, parts.kind === 'session' ? 'session' : 'conversation');
+    row.group = this.profile.id;
+    row.manager = this.profile.manager;
+    return row;
+  }
+
+  private effectiveArchiveHubId(): string {
+    return this.demo ? 'demo' : this.profile.id;
+  }
+
+  private effectiveArchiveManagerId(): string {
+    return this.demo ? 'demo' : this.profile.manager;
+  }
+
+  async askLocalArchive(query: string, scopeKind: 'chats' | 'agents' | 'all' = 'all'): Promise<LocalRagAnswer> {
+    const generation = this.connectionGeneration();
+    const modelScope = this.scope();
+    const hubId = this.effectiveArchiveHubId();
+    const managerId = this.effectiveArchiveManagerId();
+    const cleanQuery = (query || '').trim();
+    if (!hubId || !cleanQuery) {
+      return {
+        query: cleanQuery,
+        answer: '',
+        engine: 'extractive_fallback',
+        citations: [],
+        promptBytes: 0,
+        redactionCount: 0,
+        rejectedCrossScopeCount: 0,
+        truncated: false
+      };
+    }
+
+    const hits = await this.searchLocalArchive(cleanQuery, scopeKind);
+    if (!this.owns(generation, modelScope)) {
+      return {
+        query: cleanQuery,
+        answer: '',
+        engine: 'extractive_fallback',
+        citations: [],
+        promptBytes: 0,
+        redactionCount: 0,
+        rejectedCrossScopeCount: 0,
+        truncated: false
+      };
+    }
+
+    const vault = this.confidentialVault;
+    const answer = await this.localAiBridge.answerFromArchive({
+      query: cleanQuery,
+      hits: hits.slice(0, 8),
+      hubId,
+      managerId,
+      expectedEpoch: this.archiveStore.hubEpoch(hubId),
+      redactPrompt: vault
+        ? async (prompt: string): Promise<string> => (await vault.redactForLocalInference(hubId, prompt)).redactedText
+        : undefined
+    });
+
+    if (!this.owns(generation, modelScope)) {
+      return {
+        query: cleanQuery,
+        answer: '',
+        engine: 'extractive_fallback',
+        citations: [],
+        promptBytes: 0,
+        redactionCount: 0,
+        rejectedCrossScopeCount: 0,
+        truncated: false
+      };
+    }
+    return answer;
+  }
+
+  async searchVisualArchive(query: string, limit: number = 30): Promise<VisualSearchHit[]> {
+    const generation = this.connectionGeneration();
+    const modelScope = this.scope();
+    const hubId = this.effectiveArchiveHubId();
+    const managerId = this.effectiveArchiveManagerId();
+    if (!hubId || !(query || '').trim()) return [];
+    const results = await this.localAiBridge.searchImages(hubId, managerId, query, limit);
+    if (!this.owns(generation, modelScope)) return [];
+    return results;
+  }
+
+  async indexVisualArchiveImage(
+    imagePath: string,
+    row?: ResourceRow,
+    itemId: string = '',
+    caption: string = ''
+  ): Promise<boolean> {
+    const hubId = this.effectiveArchiveHubId();
+    const managerId = this.effectiveArchiveManagerId();
+    const scope = this.archiveScope();
+    if (!hubId || !scope || !this.archiveStore.isScopeCurrent(scope) || !imagePath) return false;
+    this.localAiBridge.allowHub(hubId);
+    const targetRow = row || this.selected;
+    const sessionId = targetRow ? (targetRow.session || targetRow.id) : '';
+    const machineId = targetRow ? targetRow.machine : '';
+    const title = targetRow ? (targetRow.title || sessionId) : '';
+    return await this.localAiBridge.indexImage(hubId, managerId, {
+      imagePath,
+      sessionId,
+      machineId,
+      itemId,
+      title,
+      caption
+    });
+  }
+
+  rowFromRagCitation(citation: LocalRagCitation): ResourceRow | undefined {
+    const syntheticHit: ArchiveSearchHit = {
+      scope: citation.scope,
+      kind: citation.kind,
+      refId: citation.itemId,
+      chatKey: citation.targetKey,
+      title: citation.title,
+      body: citation.excerpt,
+      timestamp: 0,
+      score: 1,
+      snippet: citation.excerpt,
+      ranges: []
+    };
+    return this.rowFromArchiveHit(syntheticHit);
+  }
+
+  rowFromVisualHit(hit: VisualSearchHit): ResourceRow | undefined {
+    if (!hit.sessionId) return undefined;
+    const pool = this.conversations.concat(this.sessions).concat(this.archives.rows);
+    const existing = pool.find((r: ResourceRow) =>
+      (!hit.machineId || r.machine === hit.machineId) && (r.session || r.id) === hit.sessionId
+    );
+    if (existing) return existing;
+    const data = Wire.payload(
+      ['id', 'session_id', 'machine_id', 'title', 'last_text'],
+      [hit.sessionId, hit.sessionId, hit.machineId, hit.title || hit.sessionId, hit.snippet]
+    );
+    const row = ResourceRow.from(data, 'conversation');
+    row.group = this.profile.id;
+    row.manager = this.profile.manager;
+    return row;
+  }
+
+  getLocalAiDiagnostics(): LocalAiDiagnosticsSnapshot {
+    const ai = this.localAiBridge.getDiagnostics();
+    const vault = this.confidentialVault
+      ? this.confidentialVault.probeCapability()
+      : new ConfidentialVault(this.context).probeCapability();
+    return { ai, vault };
+  }
+
+  localAiDiagnosticsSummary(): string {
+    const snap = this.getLocalAiDiagnostics();
+    const ragLabel = snap.ai.activeRagEngine === 'rag_kit'
+      ? tr('local_rag_engine_rag_kit')
+      : snap.ai.activeRagEngine === 'local_chat_model'
+        ? tr('local_rag_engine_local_model')
+        : tr('local_rag_engine_extractive');
+    const visionLabel = snap.ai.visionSearchSupported
+      ? tr('local_vision_source_kit')
+      : tr('local_vision_source_fallback');
+    const vaultLabel = snap.vault.mode === 'confidential_enclave'
+      ? tr('local_ai_vault_enclave')
+      : tr('local_ai_vault_asset_fallback');
+    return tr('local_ai_diagnostics_summary')
+      .replace('{rag}', ragLabel)
+      .replace('{vision}', visionLabel)
+      .replace('{vault}', vaultLabel);
+  }
+
+  private async loadOfflineQueueForCurrentChat(generation: number, scope: string, target: string): Promise<void> {
+    if (!this.profile.id || !this.selected.id || this.demo) {
+      if (this.owns(generation, scope) && this.target() === target) {
+        this.offlineQueueItems = [];
+        this.offlineQueueOptIn = false;
+      }
+      return;
+    }
+    try {
+      const state = await this.offlineOutbox.loadChat(scope, target);
+      if (!this.owns(generation, scope) || this.target() !== target) return;
+      this.offlineQueueItems = state.items;
+      this.offlineQueueOptIn = state.optIn;
+    } catch (_) {}
+  }
+
+  async setOfflineQueueOptIn(enabled: boolean): Promise<void> {
+    if (this.demo || !this.profile.id || !this.selected.id || !this.isChat()) return;
+    const generation = this.generation, scope = this.scope(), target = this.target();
+    try {
+      const state = await this.offlineOutbox.setOptIn(scope, target, enabled);
+      if (this.owns(generation, scope) && this.target() === target) {
+        this.offlineQueueOptIn = state.optIn;
+        this.offlineQueueItems = state.items;
+      }
+    } catch (_) {
+      if (this.owns(generation, scope) && this.target() === target) this.error = 'cache_unavailable';
+    }
+  }
+
+  async queueOfflineMessage(rawText: string, autoSendOnReconnect: boolean = false): Promise<boolean> {
+    const text = (rawText || '').trim();
+    if (!text || this.demo || !this.profile.id || !this.selected.id || !this.isChat() || !this.canCompose() || this.decisionBlocksMessage()) {
+      return false;
+    }
+    if (utf8Bytes(text) > 100000) {
+      this.error = 'chat_attachment_text_too_large';
+      return false;
+    }
+    const generation = this.generation, scope = this.scope(), target = this.target();
+    this.offlineQueueBusy = true;
+    try {
+      await this.offlineOutbox.stage(scope, target, util.generateRandomUUID(), text, autoSendOnReconnect);
+      const state = await this.offlineOutbox.loadChat(scope, target);
+      if (this.owns(generation, scope) && this.target() === target) {
+        this.offlineQueueItems = state.items;
+        this.offlineQueueOptIn = state.optIn;
+        if (this.draft === rawText || this.draft.trim() === text) {
+          this.cancelDraftTimer();
+          this.draft = '';
+          this.draftRevision = util.generateRandomUUID();
+          await this.persistDraft().catch(() => {});
+        }
+      }
+      return true;
+    } catch (error) {
+      if (this.owns(generation, scope) && this.target() === target) {
+        const msg = error instanceof Error ? error.message : 'cache_unavailable';
+        this.error = msg;
+      }
+      return false;
+    } finally {
+      if (this.owns(generation, scope) && this.target() === target) {
+        this.offlineQueueBusy = false;
+      }
+    }
+  }
+
+  async editOfflineQueueItem(id: string): Promise<boolean> {
+    const item = this.offlineQueueItems.find((entry: OfflineOutboxItem) => entry.id === id);
+    if (!item || item.status === 'sending' || item.receiptState === 'unknown' || item.dispatchedBefore) return false;
+    const mergedDraft = this.draft.trim() ? (item.text + '\n' + this.draft) : item.text;
+    if (utf8Bytes(mergedDraft) > 100000) {
+      this.error = 'chat_attachment_text_too_large';
+      return false;
+    }
+    const generation = this.generation, scope = this.scope(), target = this.target();
+    try {
+      const state = await this.offlineOutbox.remove(scope, target, id);
+      if (!this.owns(generation, scope) || this.target() !== target) return false;
+      this.offlineQueueItems = state.items;
+      if (state.items.some((entry: OfflineOutboxItem) => entry.id === id)) return false;
+      this.cancelDraftTimer();
+      this.draft = mergedDraft;
+      this.draftRevision = util.generateRandomUUID();
+      await this.persistDraft().catch(() => {});
+      return true;
+    } catch (_) {
+      if (this.owns(generation, scope) && this.target() === target) this.error = 'cache_unavailable';
+      return false;
+    }
+  }
+
+  async removeOfflineQueueItem(id: string): Promise<void> {
+    const item = this.offlineQueueItems.find((entry: OfflineOutboxItem) => entry.id === id);
+    if (!item || item.status === 'sending') return;
+    const generation = this.generation, scope = this.scope(), target = this.target();
+    try {
+      const state = await this.offlineOutbox.remove(scope, target, id);
+      if (this.owns(generation, scope) && this.target() === target) {
+        this.offlineQueueItems = state.items;
+      }
+    } catch (_) {
+      if (this.owns(generation, scope) && this.target() === target) this.error = 'cache_unavailable';
+    }
+  }
+
+  async toggleOfflineItemAutoSend(id: string, enabled: boolean): Promise<void> {
+    const generation = this.generation, scope = this.scope(), target = this.target();
+    try {
+      await this.offlineOutbox.setAutoSend(scope, target, id, enabled);
+      const state = await this.offlineOutbox.loadChat(scope, target);
+      if (this.owns(generation, scope) && this.target() === target) {
+        this.offlineQueueItems = state.items;
+      }
+    } catch (_) {}
+  }
+
+  private offlineMessagePath(row: ResourceRow): string {
+    return '/api/v1/sessions/' + segment(row.machine) + '/' + segment(row.session || row.id) + '/messages';
+  }
+
+  canSendOfflineQueuedNow(): boolean {
+    if (!this.canSend() || this.demo || !this.selected.id) return false;
+    if (['pending', 'unknown'].includes(this.operationState)) return false;
+    const msgPath = this.offlineMessagePath(this.selected);
+    if (this.operationBlocked(msgPath)) return false;
+    if (this.repository?.mutations?.blocked().some((r: MutationRecord) => r.path === msgPath && r.method === 'POST')) return false;
+    return true;
+  }
+
+  async sendOfflineQueueItemNow(id: string): Promise<boolean> {
+    if (!this.connected || this.demo || !this.canSendOfflineQueuedNow()) return false;
+    const item = this.offlineQueueItems.find((entry: OfflineOutboxItem) => entry.id === id);
+    if (!item || !canManualSendOfflineItem(item, this.connected)) return false;
+    const generation = this.generation, scope = this.scope(), target = this.target();
+    this.offlineQueueBusy = true;
+    try {
+      return await this.dispatchOfflineQueueItem(item, this.selected, generation, scope, target);
+    } finally {
+      if (this.owns(generation, scope) && this.target() === target) {
+        this.offlineQueueBusy = false;
+      }
+    }
+  }
+
+  private resolveOfflineTargetRow(targetKey: string): ResourceRow | undefined {
+    if (this.selected.id && this.target(this.selected) === targetKey) {
+      return this.selected;
+    }
+    try {
+      const parsed = JSON.parse(targetKey) as Object;
+      if (!Array.isArray(parsed) || parsed.length !== 4) return undefined;
+      const kind = typeof parsed[1] === 'string' ? parsed[1] : '';
+      const machine = typeof parsed[2] === 'string' ? parsed[2] : '';
+      const id = typeof parsed[3] === 'string' ? parsed[3] : '';
+      const pool = kind === 'session' ? this.sessions : this.conversations;
+      return pool.find((r: ResourceRow) => r.kind === kind && r.machine === machine && r.id === id);
+    } catch (_) {
+      return undefined;
+    }
+  }
+
+  private async dispatchOfflineQueueItem(
+    item: OfflineOutboxItem,
+    row: ResourceRow,
+    generation: number,
+    scope: string,
+    target: string
+  ): Promise<boolean> {
+    if (!this.connected || this.demo || !this.repository || !this.owns(generation, scope)) return false;
+    if (!this.capabilities(row).canSend || Wire.bool(row.data(), 'archived') || Wire.bool(row.data(), 'deleted')) return false;
+    if (target === this.target() && (this.decisionBlocksMessage() || !this.canSend() || ['pending', 'unknown'].includes(this.operationState))) return false;
+
+    const repo = this.repository;
+    const msgPath = this.offlineMessagePath(row);
+    if (this.operationBlocked(msgPath)) return false;
+    if (repo.mutations?.blocked().some((r: MutationRecord) => r.path === msgPath && r.method === 'POST')) return false;
+
+    const draftStore = new ChatDraftStore(this.local);
+    let draftEntries: ChatOutboxEntry[] = [];
+    try {
+      draftEntries = await draftStore.list(scope);
+    } catch (_) {
+      return false;
+    }
+    if (!this.owns(generation, scope) || !this.connected || this.repository !== repo) return false;
+    if (draftEntries.some((entry: ChatOutboxEntry) => entry.target === target && ['pending', 'unknown'].includes(entry.state))) {
+      return false;
+    }
+
+    const hasFailedAttempt =
+      draftEntries.some((entry: ChatOutboxEntry) => entry.id === item.id && entry.state === 'failed') ||
+      repo.mutations?.record(item.id)?.state === 'failed';
+    const dispatchId = hasFailedAttempt ? util.generateRandomUUID() : item.id;
+    if (hasFailedAttempt) {
+      await draftStore.discardEchoed(scope, [item.id]).catch(() => {});
+      if (this.owns(generation, scope) && this.target() === target) {
+        this.localMessages = this.localMessages.filter((entry: ChatOutboxEntry) => entry.id !== item.id);
+      }
+    }
+
+    const marked = await this.offlineOutbox.markSending(scope, target, item.id);
+    if (!marked) return false;
+    if (this.owns(generation, scope) && this.target() === target) {
+      const midState = await this.offlineOutbox.loadChat(scope, target);
+      if (this.owns(generation, scope) && this.target() === target) {
+        this.offlineQueueItems = midState.items;
+      }
+    }
+
+    let ok = false;
+    let unknownOutcome = false;
+    let errorCode = '';
+
+    if (target === this.target() && this.selected.id) {
+      ok = await this.dispatchMessage(
+        repo,
+        row,
+        item.text,
+        [],
+        generation,
+        scope,
+        target,
+        undefined,
+        '',
+        '',
+        (): boolean => this.owns(generation, scope) && this.connected && this.target() === target && this.canSend(),
+        dispatchId
+      );
+      if (!ok) {
+        errorCode = this.error || (this.lastDispatchUnknown ? 'result_unknown' : 'send_failed');
+        unknownOutcome = errorCode === 'pending_action' ? false : this.lastDispatchUnknown;
+      }
+    } else {
+      let dispatched = false;
+      try {
+        const currentRow = this.sessionRow(row);
+        const isAssistant = row.kind === 'conversation' || Wire.bool(currentRow.data(), 'assistant');
+        const applySwitch = !isAssistant && (!!Wire.text(Wire.object(currentRow.data(), 'pending_switch'), 'launcher') || !!Wire.text(Wire.object(row.data(), 'pending_switch'), 'launcher'));
+        dispatched = true;
+        await repo.send(
+          row,
+          item.text,
+          dispatchId,
+          '',
+          [],
+          (): boolean => this.owns(generation, scope) && this.connected && this.repository === repo && this.capabilities(row).canSend,
+          this.imageLimits(row).requestBytes,
+          '',
+          '',
+          '',
+          applySwitch
+        );
+        ok = true;
+      } catch (error) {
+        errorCode = error instanceof HttpFailure ? error.code : (error instanceof Error && error.message === 'pending_action' ? 'pending_action' : 'send_failed');
+        if (errorCode === 'pending_action') {
+          unknownOutcome = false;
+        } else {
+          unknownOutcome = error instanceof HttpFailure ? (error.resultUnknown || error.resultPending) : dispatched;
+        }
+      }
+    }
+
+    const nextState = await this.offlineOutbox.settleDispatchResult(
+      scope,
+      target,
+      item.id,
+      ok ? 'sent' : (unknownOutcome ? 'failed_unknown' : 'failed_pre_dispatch'),
+      errorCode
+    );
+    if (this.owns(generation, scope) && this.target() === target) {
+      this.offlineQueueItems = nextState.items;
+    }
+    return ok;
+  }
+
+  async drainAutoSendOfflineQueue(): Promise<void> {
+    if (!this.connected || this.demo || !this.profile.id || !this.repository || this.offlineDrainRunning) return;
+    const generation = this.generation, scope = this.scope();
+    this.offlineDrainRunning = true;
+    try {
+      const targets = await this.offlineOutbox.listScopeTargets(scope);
+      for (let t = 0; t < targets.length; t++) {
+        if (!this.owns(generation, scope) || !this.connected) return;
+        const target = targets[t];
+        const row = this.resolveOfflineTargetRow(target);
+        if (!row) continue;
+        const state = await this.offlineOutbox.loadChat(scope, target);
+        if (!this.owns(generation, scope) || !this.connected) return;
+        if (target === this.target()) {
+          this.offlineQueueItems = state.items;
+          this.offlineQueueOptIn = state.optIn;
+        }
+        for (let i = 0; i < state.items.length; i++) {
+          const item = state.items[i];
+          if (!canAutoSendOfflineItem(item)) continue;
+          if (!this.owns(generation, scope) || !this.connected) return;
+          await this.dispatchOfflineQueueItem(item, row, generation, scope, target);
+        }
+      }
+    } finally {
+      this.offlineDrainRunning = false;
     }
   }
 }

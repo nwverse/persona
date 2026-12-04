@@ -41,6 +41,7 @@ import (
 	"github.com/nwverse/persona/server/internal/streams"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type Node struct {
@@ -229,6 +230,7 @@ type Node struct {
 	agyParentSubs   *lru[string, agyParentSubagentInfo]
 	agyReports      map[string]agyHookReport  // pane -> what its agy hook last said (agyhooks.go)
 	agyBound        map[string]agyPaneBinding // herdr pane -> last accepted non-subagent agy conversation (agypane.go)
+	agyCleared      map[string]string         // pane -> previous conversation to ignore after a fresh start
 	agyRoots        agyRootsState             // agy data directories besides the default (agyroots.go)
 	agyTitles       *agyTitleBook             // agy's own conversation titles, as last read (agytitle.go)
 	// pumping: the shared watch pump runs (session_watch.go watchPump); it stops when watches is empty.
@@ -305,6 +307,8 @@ type Node struct {
 	codexQueues    *codexQueueCache          // short-TTL app-server queue text projection (#21867)
 	codexHooks     map[string]codexHookState // session -> last observation, under mu
 	codexHookPanes map[string]string         // pane -> observed Codex session, under mu
+
+	foregroundStall foregroundStallWatch
 
 	// Injectable daemon lifecycle command; nil uses the installed Codex CLI.
 	codexDaemonRestart func(context.Context, string) error
@@ -406,6 +410,9 @@ type Node struct {
 	// manager to take back; onPeer is told the connection's peer once it is made.
 	resumeWindow time.Duration
 	onPeer       func(*rpc.Peer)
+	// unread: what the connection this one replaced wrote that its manager may not have read, for a next manager
+	// that asks for it (unread_carry.go); nil without one.
+	unread *unreadCarry
 	// hookOut sends a resident node's hook events without holding the hooks (hook_outbox.go).
 	hookOut hookOutbox
 	// replayed is closed once what standby took while no manager was connected went to this one (spool_replay.go): new
@@ -1360,6 +1367,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			p.Text, params = noted, withParam(params, "text", noted)
 		}
 	}
+	clearPreviousID := wireids.SessionID(p.SessionID)
 	if isCodexWaitID(p.SessionID) && (strings.HasPrefix(method, "session.") || strings.HasPrefix(method, "terminal.")) {
 		// A Codex opened with no first message (codex_waiting.go): the thread it became since the client looked, or
 		// what its row answers while it waits.
@@ -1482,6 +1490,18 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 		}
 		ctx = withSessionRoute(ctx, route)
+	}
+	if method == nodeproto.MethodSessionClear {
+		var clear devicewire.SessionClearParams
+		if err := json.Unmarshal(params, &clear); err != nil {
+			return nil, err
+		}
+		result, err := n.clearSession(ctx, p.SessionID, clear.Title)
+		if err != nil {
+			return nil, err
+		}
+		result.PreviousSessionID = clearPreviousID
+		return result, nil
 	}
 	// A session a connected runtime lists is the runtime's, also when its thread is in this machine's own Codex inventory
 	// (a Codex CLI process the runtime hosts): its calls go on to the runtime below, unless a manager-leased route
@@ -1699,6 +1719,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if q.RouteEpochPrefix != "" {
 				n.noteRouteEpochPrefix(q.RouteEpochPrefix)
 			}
+			n.writeUnread(ctx, q.Replay) // before the answer: the last manager's unread events come first
 		}
 		return n.info(ctx), nil
 	case "herdr.server.start": // the "Start" button beside "herdr is not running" (herdrstart.go)

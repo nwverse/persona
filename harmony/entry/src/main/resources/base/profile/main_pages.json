@@ -3,6 +3,9 @@
     "pages/Index",
     "pages/AgentCardPage",
     "pages/LiveViewCardPage",
-    "pages/DetachedWindowPage"
+    "pages/LiveViewLockScreenPage",
+    "pages/LiveFormCardPage",
+    "pages/DetachedWindowPage",
+    "pages/ShareSheetPage"
   ]
 }
