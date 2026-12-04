@@ -215,7 +215,10 @@ func TestIMessagePackageAnswersLikeTheBuiltin(t *testing.T) {
 
 	h := &imessageParity{t: t, n: n, ph: ph, prog: prog, pkg: pkgBytes, start: start, results: map[string]imessageCaseResult{}}
 
-	// Package phase: every reader case while the real package runs under id imessage.
+	// Package phase: every reader case while the real package runs under id imessage. The T16271-2 list's
+	// list_not_mac case is not exercised here: on a darwin node both the package and localConnector answer the Mac
+	// list (the mac flag is runtime.GOOS == "darwin"), and the not-a-Mac empty list is covered by the imessage
+	// module's own TestLocalConnectorsOnlyOnAMac.
 	h.recordPackage("list", "connector.list", map[string]any{"id": imessagewire.ID})
 	h.recordPackage("chats_all", "connector.chats", map[string]any{"id": imessagewire.ID, "limit": 50})
 	var chatsAll struct {
