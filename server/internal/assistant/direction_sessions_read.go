@@ -166,6 +166,7 @@ func (s *Service) directionReadSessions(ctx context.Context, cfg Settings, id st
 		return nil, err
 	}
 	look := newDirectionLook(s, nil)
+	look.probeInfo = true
 	placed, err := s.directionPlacements(ctx, rules, records, func(d string) bool { return d == id }, look)
 	if err != nil {
 		return nil, err
@@ -177,7 +178,7 @@ func (s *Service) directionReadSessions(ctx context.Context, cfg Settings, id st
 	visible := rows[:0]
 	for _, row := range rows {
 		var live *proto.Session
-		if c, ok := look.rows[[2]string{row.MachineID, row.SessionID}]; ok {
+		if c, ok := look.liveOf(row.MachineID, row.SessionID); ok {
 			live = &c
 		}
 		if s.directionSessionHiddenFromExtension(ctx, row.MachineID, row.SessionID, live) {
@@ -282,7 +283,15 @@ func (s *Service) directionPlacements(ctx context.Context, rules directionRules,
 			continue
 		}
 		look.list(ctx, c.machine)
-		if rules.followers.follows(k, look.parentOf(c)) {
+		row, listed := look.rowOf(c.machine, c.session)
+		follows := false
+		for _, cid := range directionSessionIDsOf(c.session, listed, row) {
+			if rules.followers.follows([2]string{c.machine, cid}, look.parentOf(c)) {
+				follows = true
+				break
+			}
+		}
+		if follows {
 			continue
 		}
 		placed = append(placed, c)
@@ -332,11 +341,18 @@ func (s *Service) directionHeld(ctx context.Context, rules directionRules, recor
 // directionLook is what placing and standing ask of the computers, each computer once: its sessions as listed now
 // (shared with a tree build's), and how it stands (directionComputer).
 type directionLook struct {
-	s        *Service
-	rows     map[[2]string]proto.Session
-	listed   map[string]bool
-	failed   map[string]error
-	computer map[string]directionComputer
+	s          *Service
+	rows       map[[2]string]proto.Session
+	aliases    map[[2]string][2]string
+	aliasBuilt map[string]bool
+	listed     map[string]bool
+	failed     map[string]error
+	computer   map[string]directionComputer
+	// probeInfo allows an on-demand single-direction read to verify unlisted sessions on a connected computer through
+	// session.info (never while frozen, and never during background tree broadcasts).
+	probeInfo bool
+	info      map[[2]string]proto.Session
+	infoTried map[[2]string]bool
 	// frozen: asks no computer (a write holds the book's lock); one not asked yet is noted in missing instead.
 	frozen  bool
 	missing map[string]bool
@@ -381,6 +397,76 @@ func (l *directionLook) list(ctx context.Context, machine string) {
 	for _, row := range rows {
 		l.rows[[2]string{machine, row.SessionID}] = row
 	}
+	delete(l.aliasBuilt, machine)
+}
+
+func (l *directionLook) ensureAliases(machine string) {
+	if l.aliasBuilt[machine] {
+		return
+	}
+	if l.aliasBuilt == nil {
+		l.aliasBuilt = map[string]bool{}
+	}
+	if l.aliases == nil {
+		l.aliases = map[[2]string][2]string{}
+	}
+	for k, row := range l.rows {
+		if k[0] != machine {
+			continue
+		}
+		for _, alias := range row.Aliases() {
+			if alias == "" {
+				continue
+			}
+			ak := [2]string{machine, alias}
+			if _, exists := l.aliases[ak]; !exists {
+				l.aliases[ak] = k
+			}
+		}
+	}
+	l.aliasBuilt[machine] = true
+}
+
+// rowOf looks up a listed session on machine by exact SessionID first, then by alias (proto.Session.Aliases).
+func (l *directionLook) rowOf(machine, sid string) (proto.Session, bool) {
+	if row, ok := l.rows[[2]string{machine, sid}]; ok {
+		return row, true
+	}
+	l.ensureAliases(machine)
+	if canonical, ok := l.aliases[[2]string{machine, sid}]; ok {
+		row, ok := l.rows[canonical]
+		return row, ok
+	}
+	return proto.Session{}, false
+}
+
+func (l *directionLook) infoOf(ctx context.Context, machine, sid string) (proto.Session, bool) {
+	k := [2]string{machine, sid}
+	if l.infoTried[k] {
+		row, ok := l.info[k]
+		return row, ok
+	}
+	if l.infoTried == nil {
+		l.infoTried = map[[2]string]bool{}
+	}
+	l.infoTried[k] = true
+	row, _, ok := l.s.directionSessionInfo(ctx, machine, sid)
+	if !ok {
+		return proto.Session{}, false
+	}
+	if l.info == nil {
+		l.info = map[[2]string]proto.Session{}
+	}
+	l.info[k] = row
+	return row, true
+}
+
+func (l *directionLook) liveOf(machine, sid string) (proto.Session, bool) {
+	if row, ok := l.rowOf(machine, sid); ok {
+		return row, true
+	}
+	row, ok := l.info[[2]string{machine, sid}]
+	return row, ok
 }
 
 // wake is the earliest time after now a computer asked stops being shown as before (zero: none will): what places
@@ -399,7 +485,7 @@ func (l *directionLook) wake(now time.Time) time.Time {
 // filing kept.
 func (l *directionLook) parentOf(c directionCandidate) func(sid string) string {
 	return func(sid string) string {
-		if row, ok := l.rows[[2]string{c.machine, sid}]; ok {
+		if row, ok := l.rowOf(c.machine, sid); ok {
 			return row.ParentSessionID
 		}
 		return cond(sid == c.session, c.parent, "")
@@ -442,7 +528,7 @@ func (s *Service) computerState(machine string) directionComputer {
 // title), and whether its computer shows it deleted since, which leaves it out.
 func (l *directionLook) standing(ctx context.Context, c directionCandidate) (state string, row proto.Session, found, deleted bool) {
 	l.list(ctx, c.machine)
-	row, found = l.rows[[2]string{c.machine, c.session}]
+	row, found = l.rowOf(c.machine, c.session)
 	if found && row.IsDeleted() {
 		return "", row, found, true
 	}
@@ -457,7 +543,16 @@ func (l *directionLook) standing(ctx context.Context, c directionCandidate) (sta
 		return standingComputerOffline, row, found, false
 	case !found && !computer.listed:
 		return standingListUnknown, row, found, false
-	case !found || row.Archived:
+	}
+	if !found && l.probeInfo && !l.frozen {
+		if arch, ok, _ := l.s.archivedRow(ctx, c.machine, c.session); (ok && arch.Archived) || l.s.isArchived(c.session) {
+			return standingNotListed, row, false, false
+		}
+		if infoRow, ok := l.infoOf(ctx, c.machine, c.session); ok {
+			row, found = infoRow, true
+		}
+	}
+	if !found || row.Archived {
 		return standingNotListed, row, found, false
 	}
 	return triageStateOf(row), row, found, false
