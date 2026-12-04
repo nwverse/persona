@@ -27,6 +27,7 @@ function modPow(base, exp, mod) {
 
 registerHooks({
   resolve(specifier, context, next) {
+    if (specifier === 'libpersona_screen_video.so') return { url: 'w32b:native_video', shortCircuit: true };
     if (specifier === '@kit.ArkTS') return { url: 'w32b:arkts', shortCircuit: true };
     if (specifier === '@kit.CryptoArchitectureKit') return { url: 'w32b:crypto', shortCircuit: true };
     if (specifier === '@kit.BasicServicesKit') return { url: 'w32b:basic', shortCircuit: true };
@@ -58,6 +59,9 @@ registerHooks({
     return next(specifier, context);
   },
   load(url, context, next) {
+    if (url === 'w32b:native_video') {
+      return { format: 'module', shortCircuit: true, source: 'export default undefined;' };
+    }
     if (url === 'w32b:arkts') {
       return {
         format: 'module',
@@ -240,6 +244,8 @@ const { ScreenVideoLink } = await import('../entry/src/main/ets/models/ScreenVid
 const { ComputerScreen } = await import('../entry/src/main/ets/models/ComputerScreen.ets');
 const { ResourceRow } = await import('../entry/src/main/ets/models/Wire.ets');
 const { DemoRepository } = await import('../entry/src/main/ets/models/DemoRepository.ets');
+const { setNativeScreenVideoBackendForTest } = await import('../entry/src/main/ets/platform/NativeScreenVideo.ets');
+const { NativeScreenVideoSurfaceDecoder, registerNativeScreenVideoDecoder } = await import('../entry/src/main/ets/platform/NativeScreenVideoAdapter.ets');
 
 const unhex = (s) => Uint8Array.from(Buffer.from(s, 'hex'));
 const hex = (bytes) => Buffer.from(bytes).toString('hex');
@@ -1002,5 +1008,105 @@ test('screen_video_desktop.json exists across all 4 locales with identical keys 
   }
   for (let i = 1; i < keySets.length; i++) {
     assert.deepEqual(keySets[i], keySets[0], `${locales[i]} keys must match base`);
+  }
+});
+
+// =========================================================================
+// 7. Wave 32A NativeScreenVideo <-> ScreenVideoSurfaceDecoder Adapter
+// =========================================================================
+
+test('NativeScreenVideoAdapter bridges Wave 32A OH_VideoDecoder cleanly with host Node fallback', () => {
+  const entryAbilitySrc = readFileSync(new URL('../entry/src/main/ets/entryability/EntryAbility.ets', import.meta.url), 'utf8');
+  assert.match(entryAbilitySrc, /registerNativeScreenVideoDecoder\(\)/);
+
+  // Without native .so present in host Node, factory cleanly returns undefined
+  setNativeScreenVideoBackendForTest(undefined);
+  registerNativeScreenVideoDecoder();
+  assert.equal(proto.createScreenVideoSurfaceDecoder(), undefined);
+  const coldAdapter = new NativeScreenVideoSurfaceDecoder();
+  assert.equal(coldAdapter.isSupported(), false);
+  assert.equal(coldAdapter.openSurface('hevc', 1920, 1080, '12345'), false);
+
+  // With native backend registered, full lifecycle: codec normalization, Annex-B format+frame feed, flush, stats, close
+  const bridgeCalls = [];
+  setNativeScreenVideoBackendForTest({
+    probeHardwareCodecs() {
+      return { hevc: true, avc: true, hevcName: 'OMX.hisi.hevc.decoder', avcName: 'OMX.hisi.avc.decoder' };
+    },
+    createDecoder(codec, width, height, surfaceId) {
+      bridgeCalls.push({ op: 'createDecoder', codec, width, height, surfaceId });
+      return 77;
+    },
+    feedAccessUnit(handle, data, ptsUs, flags) {
+      bridgeCalls.push({ op: 'feedAccessUnit', handle, bytes: new Uint8Array(data), ptsUs, flags });
+      return true;
+    },
+    flushDecoder(handle) {
+      bridgeCalls.push({ op: 'flushDecoder', handle });
+      return true;
+    },
+    destroyDecoder(handle) {
+      bridgeCalls.push({ op: 'destroyDecoder', handle });
+      return true;
+    },
+    getDecoderStats(handle) {
+      return {
+        active: true, codecName: 'OMX.hisi.avc.decoder', mime: 'video/avc',
+        width: 1920, height: 1200, queuedInputBuffers: 0,
+        framesSubmitted: 2, framesRendered: 2, bytesSubmitted: 256,
+        droppedFrames: 0, decodeErrors: 0, eosCount: 0, streamChanges: 0, lastError: 0
+      };
+    },
+    xorMaskInPlace() {}
+  });
+
+  try {
+    registerNativeScreenVideoDecoder();
+    const decoder = proto.createScreenVideoSurfaceDecoder();
+    assert.ok(decoder);
+    assert.equal(decoder.isSupported(), true);
+
+    // Unsupported codec rejected safely
+    assert.equal(decoder.openSurface('vp9', 1920, 1200, '987654321'), false);
+
+    // 'h264' normalized to 'avc' for NativeScreenVideo.createSession
+    assert.equal(decoder.openSurface('h264', 1920, 1200, '987654321'), true);
+    assert.deepEqual(bridgeCalls[0], {
+      op: 'createDecoder', codec: 'avc', width: 1920, height: 1200, surfaceId: '987654321'
+    });
+
+    // Feed AVCC SPS+PPS+IDR -> converted to Annex-B, ptsMs -> ptsUs, SYNC_FRAME (2) flag (NOT EOS=1!)
+    const sps = unhex('6742001e');
+    const pps = unhex('68ce3c80');
+    const avccIdr = Uint8Array.from([0, 0, 0, 4, 0x65, 0x88, 0x84, 0x21]);
+    const combinedAnnexB = proto.combineFormatAndSampleToAnnexB([sps, pps], avccIdr);
+    assert.equal(decoder.feedFrame(combinedAnnexB, 123, proto.SCREEN_VIDEO_DECODER_FLAG_KEYFRAME), true);
+    assert.equal(bridgeCalls[1].op, 'feedAccessUnit');
+    assert.equal(bridgeCalls[1].handle, 77);
+    assert.equal(bridgeCalls[1].ptsUs, 123000);
+    assert.equal(bridgeCalls[1].flags, 2); // SCREEN_VIDEO_BUFFER_FLAG_SYNC_FRAME (bit 1), never EOS (bit 0)
+    assert.equal(hex(bridgeCalls[1].bytes), '000000016742001e0000000168ce3c800000000165888421');
+
+    // Feed raw AVCC P-frame directly -> adapter converts AVCC to Annex-B cleanly
+    const avccP = Uint8Array.from([0, 0, 0, 3, 0x41, 0x9a, 0x01]);
+    assert.equal(decoder.feedFrame(avccP, 140, 0), true);
+    assert.equal(hex(bridgeCalls[2].bytes), '00000001419a01');
+    assert.equal(bridgeCalls[2].ptsUs, 140000);
+    assert.equal(bridgeCalls[2].flags, 0);
+
+    const stats = decoder.stats();
+    assert.equal(stats.decodedFrames, 2);
+    assert.equal(stats.codec, 'OMX.hisi.avc.decoder');
+    assert.equal(stats.width, 1920);
+    assert.equal(stats.height, 1200);
+    assert.equal(stats.hardware, true);
+
+    decoder.flush();
+    assert.equal(bridgeCalls[3].op, 'flushDecoder');
+    decoder.close();
+    assert.equal(bridgeCalls[4].op, 'destroyDecoder');
+  } finally {
+    setNativeScreenVideoBackendForTest(undefined);
+    proto.registerScreenVideoDecoderFactory(() => undefined);
   }
 });
