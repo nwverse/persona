@@ -1228,7 +1228,8 @@ func (s *Service) todoRoutes() {
 	// Without parameters the answer is complete. ?closed_limit= bounds the closed rows for clients that opt in
 	// (todo_pagination.go). With ?limit or ?cursor it answers one page of the whole list and how to read the next.
 	s.handle("GET /api/v1/todos", func(w http.ResponseWriter, r *http.Request) {
-		limit, after, paged, err := todoListPageQuery(r.URL.Query())
+		query := r.URL.Query()
+		limit, after, paged, err := todoListPageQuery(query)
 		if err != nil {
 			code := "invalid_todo_limit"
 			if errors.Is(err, errTodoPageCursor) {
@@ -1240,20 +1241,31 @@ func (s *Service) todoRoutes() {
 		closedLimit := 0
 		boundedClosed := false
 		if !paged {
-			closedLimit, boundedClosed, err = todoClosedLimitQuery(r.URL.Query())
+			closedLimit, boundedClosed, err = todoClosedLimitQuery(query)
 			if err != nil {
 				apierr.WriteCode(w, http.StatusBadRequest, "invalid_todo_closed_limit", err)
 				return
 			}
 		}
-		filterConvID := strings.TrimSpace(r.URL.Query().Get("conversation_id"))
-		filterWaitingKind, err := todoWaitingKind(r.URL.Query().Get("waiting_kind"))
+		filterConvID := strings.TrimSpace(query.Get("conversation_id"))
+		filterWaitingKind, err := todoWaitingKind(query.Get("waiting_kind"))
 		if err != nil {
 			apierr.WriteCode(w, http.StatusBadRequest, "invalid_todo_waiting_kind", err)
 			return
 		}
+		listFields := false
+		for _, fields := range query["fields"] {
+			switch fields {
+			case "":
+			case "list":
+				listFields = true
+			default:
+				apierr.WriteCode(w, http.StatusBadRequest, "invalid_todo_fields", errors.New("fields must be list"))
+				return
+			}
+		}
 		filtered := filterConvID != "" || filterWaitingKind != ""
-		key := todoListQuery{closedLimit: closedLimit, limit: limit, paged: paged, conversation: filterConvID, waitingKind: filterWaitingKind}
+		key := todoListQuery{closedLimit: closedLimit, limit: limit, paged: paged, listFields: listFields, conversation: filterConvID, waitingKind: filterWaitingKind}
 		if after != nil {
 			key.after = *after
 		}
@@ -1328,7 +1340,7 @@ func (s *Service) todoRoutes() {
 				rejectTodoListCache(ctx)
 			}
 			if paged {
-				writeTodoPage(w, list, p, sharedBlockers, limit, after)
+				writeTodoPage(w, list, p, sharedBlockers, limit, after, listFields)
 				return
 			}
 			if !isExtension && !filtered && categoriesRead {
@@ -1337,7 +1349,7 @@ func (s *Service) todoRoutes() {
 					rejectTodoListCache(ctx)
 				}
 			}
-			apierr.WriteJSON(w, todosList{
+			response := todosList{
 				TodoReadMetadata: metadata,
 				TodoBoardRead: assistantwire.TodoBoardRead{
 					CountRevision: countRevision, SharedBlockers: sharedBlockers, Board: board,
@@ -1346,7 +1358,16 @@ func (s *Service) todoRoutes() {
 				Todos:            list,
 				Counts:           counts,
 				Partial:          partial,
-			})
+			}
+			if listFields {
+				rows := make([]todoListRow, len(list))
+				for i := range list {
+					rows[i] = list[i].listRow()
+				}
+				apierr.WriteJSON(w, projectedTodosList{todosList: response, Todos: rows})
+				return
+			}
+			apierr.WriteJSON(w, response)
 		})
 	})
 	s.handle("GET /api/v1/todos/revision", s.todoRevisionRead)

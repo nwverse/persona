@@ -280,6 +280,31 @@ func TestTodoListResponseCacheSeparatesQueriesAndVisibility(t *testing.T) {
 	}
 }
 
+func TestTodoListResponseCacheSeparatesSelectedFields(t *testing.T) {
+	store := &todoReadScopeStore{Store: repositorystore.New(todoTestDB(t))}
+	env := newTodoEnv(t, store)
+	todoViewClock(env)
+	setTodosV2Enabled(t, env.s, true)
+	env.must(http.MethodPost, "/api/v1/todos", `{"title":"Release checklist","notes":"Draft notes\nDetailed checks"}`)
+	for _, query := range []string{"closed_limit=50", "limit=5"} {
+		for range 2 {
+			full := env.must(http.MethodGet, "/api/v1/todos?"+query, "").Body.Bytes()
+			if !bytes.Contains(full, []byte(`"notes":"Draft notes\nDetailed checks"`)) || bytes.Contains(full, []byte(`"notes_preview"`)) {
+				t.Fatalf("full response lost its notes for %s", query)
+			}
+			compact := env.must(http.MethodGet, "/api/v1/todos?"+query+"&fields=list", "").Body.Bytes()
+			if !bytes.Contains(compact, []byte(`"notes_preview":"Draft notes"`)) || bytes.Contains(compact, []byte(`"notes"`)) {
+				t.Fatalf("fields=list reused the full response for %s", query)
+			}
+		}
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if got := len(store.displays); got != 4 {
+		t.Fatalf("eight reads built %d projections, want one for each of four variants", got)
+	}
+}
+
 func TestTodoListResponseCacheExpiresAtProjectionBoundary(t *testing.T) {
 	env := newTodoEnv(t, repositorystore.New(todoTestDB(t)))
 	fixed := time.Now().UTC().Truncate(time.Second)
