@@ -69,6 +69,8 @@ import { documentScanBridge } from '../platform/NativeVisionTools';
 import { nativeDesktopStatusBar } from '../platform/NativeDesktopStatusBar';
 import { nativeFloatWindow } from '../platform/NativeFloatWindow';
 import type { DesktopQuickMenuActionId } from '../core/MultiWindowState';
+import { extractShareHandoffTokenFromWant } from '../core/ShareExtensionFlow';
+import { consumePendingShareHandoff } from '../platform/ShareHandoffStore';
 
 class WidgetCallParcelable implements rpc.Parcelable {
   marshalling(_dataOut: rpc.MessageSequence): boolean { return true; }
@@ -90,6 +92,8 @@ export default class EntryAbility extends UIAbility {
   private visible: boolean = true;
   private pendingNotification: Record<string, Object> | undefined;
   private pendingXiaoYiRoute: string = '';
+  private pendingShareHandoffToken: string = '';
+  private consumingShareHandoff: boolean = false;
   private drainingWidgetToggles: boolean = false;
   private reconcilingBackgroundFlag: boolean = false;
   private lastColdStartMs: number = 0;
@@ -209,6 +213,7 @@ export default class EntryAbility extends UIAbility {
         client.appearance === 2 ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK : ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
       this.dispatchNotification();
       this.dispatchXiaoYiRoute();
+      this.consumeShareHandoffOnResume();
     }).catch(() => { client.error = 'failed'; client.ready = true; });
   }
   private reconcileBackgroundWorkOnResume(): void {
@@ -238,6 +243,12 @@ export default class EntryAbility extends UIAbility {
     if (phonePasswordLogin.receive(uri)) return;
     if (uri.length <= 16384 && isPairingLink(uri)) { client.pairingLink = uri; return; }
     if (want.action !== NOTIFICATION_ACTION) {
+      const handoffToken = extractShareHandoffTokenFromWant(uri, params);
+      if (handoffToken) {
+        this.shareGeneration++;
+        this.pendingShareHandoffToken = handoffToken;
+        return;
+      }
       if (ShareReceiver.isShareWant(want)) {
         const gen = ++this.shareGeneration;
         ShareReceiver.parseWant(want).then((shared) => {
@@ -298,6 +309,7 @@ export default class EntryAbility extends UIAbility {
     this.receiveContinuation(want, launchParam);
     if (want.action === NOTIFICATION_ACTION || want.action === LIVE_VIEW_ACTION) { this.pendingNotification = Wire.record(want.parameters); this.dispatchNotification(); }
     this.dispatchXiaoYiRoute();
+    this.consumeShareHandoffOnResume();
   }
   onContinue(wantParam: Record<string, Object>): AbilityConstant.OnContinueResult {
     if (!client.ready || (!client.demo && !client.connected && !client.profile.id)) {
@@ -337,6 +349,23 @@ export default class EntryAbility extends UIAbility {
     if (!this.visible || !client.ready || !this.pendingXiaoYiRoute) return;
     const route = this.pendingXiaoYiRoute; this.pendingXiaoYiRoute = '';
     client.openXiaoYiRoute(route);
+  }
+  private consumeShareHandoffOnResume(): void {
+    if (this.destroyed || !this.visible || !client.ready || this.consumingShareHandoff) return;
+    if (typeof consumePendingShareHandoff !== 'function') return;
+    this.consumingShareHandoff = true;
+    const expected = this.pendingShareHandoffToken;
+    consumePendingShareHandoff(this.context, expected).then((envelope): void => {
+      if (this.destroyed) return;
+      if (envelope) {
+        this.pendingShareHandoffToken = '';
+        if (typeof client.receiveShareHandoff === 'function') {
+          client.receiveShareHandoff(envelope);
+        }
+      }
+    }).catch(() => {}).finally((): void => {
+      this.consumingShareHandoff = false;
+    });
   }
   onWindowStageCreate(stage: window.WindowStage): void {
     nativeEnvironment.bindWindow(stage.getMainWindowSync());
@@ -546,6 +575,7 @@ export default class EntryAbility extends UIAbility {
       if (this.visible && epoch === this.lifecycle) {
         this.dispatchNotification();
         this.dispatchXiaoYiRoute();
+        this.consumeShareHandoffOnResume();
         this.reconcileBackgroundWorkOnResume();
         clipboardOfferWatcher.onForeground(this.context, client).catch(() => {});
         nativeDesktopStatusBar.syncFromModel(client, this.context).catch(() => {});

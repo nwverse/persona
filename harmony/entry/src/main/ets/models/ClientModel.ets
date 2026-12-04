@@ -1,4 +1,5 @@
 import { turnChangesFromWork } from '../core/WorkPresentation';
+import type { ShareHandoffEnvelope } from '../core/ShareExtensionFlow';
 import {
   emptyColdStartMetrics,
   executeColdStartStages,
@@ -391,8 +392,11 @@ export class ClientModel {
   @Trace pairingLink: string = '';
   @Trace notificationTarget: string = '';
   @Trace pendingXiaoYiRoute: string = '';
+  @Trace pendingShareHandoffRevision: number = 0;
   @Trace pendingContinuation: string = '';
   @Trace continuationWorkbenchTab: number = 0;
+  private pendingShareHandoff: ShareHandoffEnvelope | undefined = undefined;
+  private consumedShareHandoffTokens: Set<string> = new Set();
   private pendingContinuationDraft: PendingContinuationDraft | undefined = undefined;
   private pendingComposeDraft: PendingContinuationDraft | undefined = undefined;
   @Trace rememberedHubModules: string[] | null = null;
@@ -524,6 +528,26 @@ export class ClientModel {
   openXiaoYiRoute(routeJson: string): void {
     if (!routeJson || routeJson.length > 16384) return;
     this.pendingXiaoYiRoute = routeJson;
+  }
+  receiveShareHandoff(envelope: ShareHandoffEnvelope | undefined): boolean {
+    if (!envelope || !envelope.token || envelope.autoSend !== false) return false;
+    if (this.consumedShareHandoffTokens.has(envelope.token)) return false;
+    this.consumedShareHandoffTokens.add(envelope.token);
+    if (this.consumedShareHandoffTokens.size > 64) {
+      const oldest = Array.from(this.consumedShareHandoffTokens)[0];
+      if (oldest !== undefined) this.consumedShareHandoffTokens.delete(oldest);
+    }
+    this.pendingShareHandoff = envelope;
+    this.pendingShareHandoffRevision++;
+    return true;
+  }
+  hasPendingShareHandoff(): boolean {
+    return !!this.pendingShareHandoff;
+  }
+  consumePendingShareHandoff(): ShareHandoffEnvelope | undefined {
+    const current = this.pendingShareHandoff;
+    this.pendingShareHandoff = undefined;
+    return current;
   }
   queueContinuation(raw: Object | string | undefined): void {
     const decoded = decodeContinuationState(raw);

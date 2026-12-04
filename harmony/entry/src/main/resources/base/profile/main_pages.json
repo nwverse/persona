@@ -3,6 +3,7 @@
     "pages/Index",
     "pages/AgentCardPage",
     "pages/LiveViewCardPage",
-    "pages/DetachedWindowPage"
+    "pages/DetachedWindowPage",
+    "pages/ShareSheetPage"
   ]
 }

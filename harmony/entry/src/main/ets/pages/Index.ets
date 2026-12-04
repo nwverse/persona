@@ -2853,6 +2853,7 @@ struct Index {
     if (this.meetingServices.pendingOpen && this.model.ready) { this.consumeMeetingReminder(); return; }
     if (this.model.projectsRequested && this.model.ready) { this.consumeProjectLaunch(); return; }
     if (this.model.pendingXiaoYiRoute && this.model.ready) { this.consumeXiaoYiRoute(); return; }
+    if (this.model.ready && typeof this.model.hasPendingShareHandoff === 'function' && this.model.hasPendingShareHandoff()) { this.consumeShareHandoff(); return; }
     if (this.model.pendingContinuation && this.model.ready) { this.consumeContinuation(); return; }
     if (intent !== this.navigationIntent) this.savePath();
     if (this.model.section === 2 && !this.model.inboxPageVisible() || this.model.section === 5 && !this.model.todosPageVisible() || this.model.section === 6 && !this.model.knowledgePageVisible()) {
@@ -2973,6 +2974,52 @@ struct Index {
     if (state.workbenchTab > 0 && this.wide() && this.foldLayout.supportsInspector) {
       this.switchFoldWorkbenchTab(state.workbenchTab);
     }
+  }
+  @Monitor('model.pendingShareHandoffRevision', 'model.ready') shareHandoffChanged(): void { this.consumeShareHandoff(); }
+  private consumeShareHandoff(): void {
+    if (!this.model.ready || !this.model.hasPendingShareHandoff()) return;
+    if (this.model.profile.id && this.navigationRestoredScope !== this.model.scope()) return;
+    const handoff = this.model.consumePendingShareHandoff();
+    if (!handoff) return;
+    this.spacesShown = false;
+    this.phoneSettingsShown = false;
+    if (handoff.mode === 'todo' && (this.model.connected || this.model.demo) && (handoff.todoTitle || handoff.draftText)) {
+      this.model.createTodoFromText(
+        handoff.todoTitle || handoff.draftText,
+        handoff.title,
+        handoff.todoDueDate,
+        handoff.todoDueAt,
+        handoff.todoLocation,
+        tr('nlp_detected_location')
+      ).catch(() => {});
+      this.openSpace(this.model.todosPageVisible() ? 'todo' : 'persona');
+      return;
+    }
+    const stagedText = handoff.draftText || formatSharedDraftText(handoff.title, handoff.text, handoff.url);
+    if (!stagedText) return;
+    if (handoff.targetMachineId && handoff.targetSessionId) {
+      const targetProfile = handoff.targetProfileId || this.model.profile.id;
+      const targetManager = handoff.targetManagerId || this.model.profile.manager;
+      if (targetProfile) {
+        this.model.openNotification(
+          Wire.payload(['profile', 'manager', 'machine', 'session'], [targetProfile, targetManager, handoff.targetMachineId, handoff.targetSessionId])
+        ).then(() => {
+          const current = this.model.draft.trim();
+          const next = !current ? stagedText : current.includes(stagedText) ? this.model.draft : current + '\n\n' + stagedText;
+          this.model.updateDraft(next);
+        }).catch(() => {});
+        return;
+      }
+    }
+    this.openSpace('persona');
+    const owner = this.model, scope = owner.scope(), generation = owner.connectionGeneration();
+    this.openMain().then(() => {
+      if (this.model === owner && owner.owns(generation, scope)) {
+        const current = owner.draft.trim();
+        const next = !current ? stagedText : current.includes(stagedText) ? owner.draft : current + '\n\n' + stagedText;
+        owner.updateDraft(next);
+      }
+    }).catch(() => {});
   }
   @Monitor('model.pendingXiaoYiRoute', 'model.ready') xiaoYiRouteChanged(): void { this.consumeXiaoYiRoute(); }
   private consumeXiaoYiRoute(): void {
