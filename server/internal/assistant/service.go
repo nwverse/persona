@@ -189,6 +189,8 @@ type Service struct {
 	toolNodeWait map[string]time.Duration
 	// ext is the extensions' tools in this process (extensions.go SetExtensions); nil: none (tests).
 	ext ExtensionTools
+	// clubAgents follows personal Agent sessions tracked as to-do external runs (club_agent_runs.go).
+	clubAgents clubAgentRuns
 	// trackKindsExt supplies declarative domain-space kinds from enabled extensions.
 	trackKindsExt domainTrackKinds
 	// extOwners keeps the extensions the user marked as their own for the profile (extension_trust.go).
@@ -333,9 +335,10 @@ type Service struct {
 	stopping atomic.Bool
 	// shutdownDrain overrides defaultShutdownDrainTimeout in tests (0 uses the default).
 	shutdownDrain time.Duration
-	// onWriterLeaseLost is invoked at most once when a state write observes db.ErrWriterLeaseLost.
-	onWriterLeaseLost   atomic.Pointer[func()]
-	writerLeaseLostOnce sync.Once
+	// onWriterLeaseLost is invoked at most once when a state write's fence rejection confirms lease loss.
+	onWriterLeaseLost     atomic.Pointer[func()]
+	writerLeaseLostOnce   sync.Once
+	writerLeaseReclaiming atomic.Bool
 
 	// interrupts: the interrupted receipts re-sent when their tasks change (interruptions.go).
 	interrupts interruptBook
@@ -522,6 +525,7 @@ type Service struct {
 	quietRuns            quietRunBook              // scheduled runs with nothing to report (schedule_quiet.go)
 	nextSug              nextSuggestBook           // suggest_next.go: the hub-made next-message suggestions
 	askUp                escalationBook            // cards that reached the user through an escalation (ask_route.go), under fleet.mu
+	qTimeout             questionTimeoutBook       // due questions left waiting for the owner (ask_timeout.go)
 	// delegateHook stands in for Delegate in tests (fleet_delegate.go).
 	delegateHook func(context.Context, DelegateParams) (DelegateResult, error)
 	// fleetEnded, when set, sees every card's end the channels are told (tests).

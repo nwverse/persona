@@ -2379,6 +2379,7 @@ func (s *Service) Run(ctx context.Context) {
 	go s.runSuperviseLoop(ctx)             // immediate startup sweep, then periodic superviseLoop (supervise_signals.go)
 	go s.autopullIdleDirectionsLoop(ctx)   // opt-in model_led idle direction autopull (orchestration_autopull.go)
 	go s.runWorkLoop(ctx)                  // immediate startup sweep, then periodic workLoop (agents_work_tick.go)
+	go s.clubAgentRunLoop(ctx)             // personal Agent runs followed on to-dos (club_agent_runs.go)
 	go s.replyLoop(ctx)                    // questions the user looked at and left unanswered (agents_reply.go)
 	go s.nudgeLoop(ctx)                    // the Lark bot's cards left unanswered (the lark module's nudge.go)
 	go s.sourceReportLoop(ctx)             // the reports back to where a todo was asked (todo_source.go)
@@ -2390,6 +2391,7 @@ func (s *Service) Run(ctx context.Context) {
 	go s.knowledge.HistoryLoop(ctx)        // importing chats' older history into it, off by default (kbhistory/history.go)
 	go s.memoryDreamLoop(ctx)              // consolidating assistant memory, off by default
 	go s.mainAutoRotateLoop(ctx)           // archiving idle main chats with a summary handoff, off by default
+	go s.autoFreshSegmentLoop(ctx)         // opt-in idle fresh_segment rotation keeping logical IDs, off by default
 	go s.memoryMergeLoop(ctx)              // telling the user what the node merged into the one memory (memory_merge.go)
 	go s.viewActionLoop(ctx)               // durable card reply outbox
 	go s.pagesLoop(ctx)                    // the taps on pages and the pages' upkeep (pages_actions.go)
