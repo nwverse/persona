@@ -597,10 +597,7 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 		return
 	}
 	keep := r.Method == http.MethodGet && slices.Contains(extwire.KeptRoutes, r.URL.Path)
-	key := r.URL.Path + "?" + r.URL.RawQuery
-	if id != devicesOwner {
-		key = id + " " + key // each manager's own (the carrier's keys as before)
-	}
+	key := keptAnswerKey(r, id)
 	if h.busConnOf(id) == nil && (id != devicesOwner || !h.awaitManager(r.Context(), linkManagerWait)) {
 		if keep && h.writeKept(w, key) {
 			return
@@ -735,6 +732,20 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 		h.ext.kept[key] = keptAnswer{header: rec.Header().Clone(), body: rec.body}
 		h.ext.keptMu.Unlock()
 	}
+}
+
+func keptAnswerKey(r *http.Request, manager string) string {
+	key := r.URL.Path + "?" + r.URL.RawQuery
+	if manager != devicesOwner {
+		key = manager + " " + key
+	}
+	switch r.URL.Path {
+	case "/api/v1/extensions/-/ui", "/api/v1/extensions/-/widgets":
+		// The manager projects these lists for the client. Keep the legacy
+		// unfiltered answer separately from any negotiated platform.
+		key = requestClientOf(r.Context()).uiPlatform(r.URL.Query().Get("platform")) + " " + key
+	}
+	return key
 }
 
 // fromThisMachine says whether r carries the master token over loopback: installing runs code on this machine, so
