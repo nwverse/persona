@@ -357,6 +357,9 @@ private enum VoiceRouteResult {
     let key: SessionKey
     let surface: VoiceSurface
     let extensionID: String
+    /// The manager the extension runs on (`VoiceAvailability.manager(of:defaultID:)`): its use, its models and its socket
+    /// name it. nil for the default manager's, as before.
+    let manager: String?
     /// A meeting call's recording; nil for every other call.
     let meeting: VoiceMeeting?
 
@@ -488,10 +491,11 @@ private enum VoiceRouteResult {
     /// Told once it ended, after everything went (`VoiceCalls`: the background tunnels of its group may close).
     @ObservationIgnored var onEnded: (@MainActor (VoiceEnd) -> Void)?
 
-    init(key: SessionKey, extensionID: String, surface: VoiceSurface, recent: [VoiceLine] = [], meeting: VoiceMeeting? = nil,
-         deps: VoiceDeps) {
+    init(key: SessionKey, extensionID: String, manager: String? = nil, surface: VoiceSurface, recent: [VoiceLine] = [],
+         meeting: VoiceMeeting? = nil, deps: VoiceDeps) {
         self.key = key
         self.extensionID = extensionID
+        self.manager = manager
         self.surface = surface
         self.recent = recent
         self.meeting = meeting
@@ -565,7 +569,7 @@ private enum VoiceRouteResult {
                 return
             }
             guard isCurrent(epoch), let api = initialAPI else { return }
-            let pick = await Self.resolveModel(api, extensionID)
+            let pick = await Self.resolveModel(api.voiceManager(manager), extensionID)
             guard isCurrent(epoch) else { return }
             switch pick {
             case .unavailable(let why): return end(.modelUnavailable(why))
@@ -967,7 +971,7 @@ private enum VoiceRouteResult {
         if askingID != nil { askingID = nil }
         if notice != nil { notice = nil }
         think(false)
-        let socket = deps.socket(VoiceEndpoint.request(api, extensionID: extensionID), api)
+        let socket = deps.socket(VoiceEndpoint.request(api.voiceManager(manager), extensionID: extensionID), api)
         self.socket = socket
         socket.open { [weak self] event in self?.received(event, generation: generation) }
         let start = startFrame

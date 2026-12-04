@@ -3,10 +3,11 @@
 // tree, lib/direction-tree.ts, the counts come from too), each task in its state word and opening its to-do, each task
 // folding open to its agents, each agent to its own. Folded (the default, kept per leader on this device) the row is
 // #4610's own. A leader the tree does not list (an older hub, a leader made a moment ago) keeps the plain row.
-import { memo, useMemo, useSyncExternalStore } from "react";
+import { lazy, memo, Suspense, useMemo, useSyncExternalStore } from "react";
 import { t } from "../i18n";
 import { availableConversation } from "../lib/conversation-deleted";
 import { isAside } from "../lib/conversation-origins";
+import { useDirectionSessionsOn } from "../lib/direction-sessions-gate";
 import { useDirectionTree, type Direction, type DirectionTree, type ExternalDirection } from "../lib/direction-tree";
 import { directionTaskNode } from "../lib/direction-agent-tree";
 import { sidebarMainTasks, subscribeSidebarMainTasks } from "../lib/labs";
@@ -19,6 +20,9 @@ import { Icon } from "../ui/icons";
 import type { GoFn, RegFn } from "./SidebarParts";
 import { SubHeading } from "./SidebarRows";
 import { TreeTodoRows } from "./SidebarTree";
+
+// Loaded lazily when a direction row expands while `direction_sessions` is active, keeping the cold first screen lean.
+const SidebarDirectionFiled = lazy(() => import("./SidebarDirectionFiled").then((m) => ({ default: m.SidebarDirectionFiled })));
 
 export type SidebarDirectionEntry = {
   id: string;
@@ -115,6 +119,8 @@ type Props = {
   directionTree?: DirectionTree | null;
   /** Optional controlled agent sessions for shell hosts; when omitted, reads the shared sessions store. */
   agentSessions?: readonly Session[];
+  /** Optional controlled feature list for shell hosts/tests; when omitted, reads the hub store. */
+  features?: readonly string[];
 };
 
 /** A 常驻 row and, with the tree, its disclosure and its tasks. */
@@ -163,6 +169,8 @@ export type SidebarDirectionsSectionProps = {
   directionTree?: DirectionTree | null;
   /** Optional controlled agent sessions for reusable shell hosts. */
   agentSessions?: readonly Session[];
+  /** Optional controlled feature list for reusable shell hosts. */
+  features?: readonly string[];
 };
 
 /** Controlled pinned-directions section reusable across default sidebar and web_shells hosts. */
@@ -177,6 +185,7 @@ export function SidebarDirectionsSection({
   onNavigate,
   directionTree,
   agentSessions,
+  features,
 }: SidebarDirectionsSectionProps) {
   if (directions.length === 0) return null;
   return (
@@ -195,6 +204,7 @@ export function SidebarDirectionsSection({
             onNavigate={onNavigate}
             directionTree={directionTree}
             agentSessions={agentSessions}
+            features={features}
           />
         ))}
       </div>
@@ -214,16 +224,19 @@ function StoreDirectionTasks(p: DirectionTasksProps) {
   return <DirectionTasksView agentSessions={agentSessions} {...p} />;
 }
 
-const DirectionTasksView = memo(function DirectionTasksView({ id, name, row, node, reg, hover, go, onNavigate, agentSessions }: DirectionTasksProps & { agentSessions: readonly Session[] }) {
+const DirectionTasksView = memo(function DirectionTasksView({ id, name, row, node, reg, hover, go, onNavigate, agentSessions, features }: DirectionTasksProps & { agentSessions: readonly Session[] }) {
   // only the saved fold (or folded): an open agent under it does not unfold it. Its rows are copies of the Agents list's,
   // which owns the open row (highlight, scroll to it): these register under their own keys and are never the open one
   const [folded, toggle] = useFolded(`direction:${id}`, true);
+  const sessionsEnabled = useDirectionSessionsOn(features);
+  const canFile = !node.secretary && sessionsEnabled;
   const todos = useMemo(() => {
     const sessions = new Map(agentSessions.map((s) => [`${s.machine_id}/${s.session_id}`, s]));
     const placed = new Set<string>();
     return (node.tasks ?? []).map((td) => directionTaskNode(td, sessions, placed, { keyPrefix: "direction:task:", folded: true, standIns: true }));
   }, [agentSessions, node]);
   const tasks = todos.length;
+  const hasDisclosure = tasks > 0 || canFile;
   // leading, as every fold in the tree under it; small, so the row keeps #4610's width for its name, with a finger's
   // 44 on a touch screen (touch-hit) from a wider box that keeps that area inside the sidebar. The label says the
   // action in words (#6214): a bare glyph alone read as a dead "fork" icon.
@@ -232,7 +245,7 @@ const DirectionTasksView = memo(function DirectionTasksView({ id, name, row, nod
   return (
     <div data-direction={id}>
       <div className="flex items-center">
-        {tasks > 0 ? (
+        {hasDisclosure ? (
           <button type="button" aria-expanded={!folded} aria-label={foldLabel} title={foldLabel} onClick={toggle} className={chevron}>
             <Icon name="chevron" size={10} stroke={2.4} className="transition-transform" style={{ ...sidebarFoldMotion(!folded), transform: folded ? "rotate(-90deg)" : "none" }} />
           </button>
@@ -242,12 +255,26 @@ const DirectionTasksView = memo(function DirectionTasksView({ id, name, row, nod
         )}
         <div className="min-w-0 flex-1">{row}</div>
       </div>
-      {tasks > 0 && (
+      {hasDisclosure && (
         <Collapse open={!folded} sidebarFold>
           <div className="flex flex-col gap-px sidebar-indent" inert={folded || undefined}>
             {todos.map((td) => (
               <TreeTodoRows key={td.key} td={td} keyPrefix={`d:${id}:`} reg={reg} hover={hover} activeKey="" go={go} onNavigate={onNavigate} />
             ))}
+            {canFile && !folded && (
+              <Suspense fallback={null}>
+                <SidebarDirectionFiled
+                  directionId={id}
+                  directionName={name}
+                  hasTasks={tasks > 0}
+                  sessions={node.sessions ?? []}
+                  agentSessions={agentSessions}
+                  reg={reg}
+                  hover={hover}
+                  go={go}
+                />
+              </Suspense>
+            )}
           </div>
         </Collapse>
       )}

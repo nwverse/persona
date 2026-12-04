@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/extension/host"
 )
 
 func standbyHello(t *testing.T, standby bool) json.RawMessage {
@@ -52,7 +51,10 @@ func startHealthCountingVoiceSocket(t *testing.T) (string, *atomic.Int64) {
 	return sock, &healthHits
 }
 
-func TestStandbyStopsAndResumesBuiltinVoiceExtension(t *testing.T) {
+// TestStandbyKeepsBuiltinVoiceExtensionWarm verifies that an enabled built-in voice extension stays running and
+// ready across member standby transitions so the member hub can fall back to local voice immediately when the
+// primary hub is unreachable or its voice extension is unavailable (Refs #21994).
+func TestStandbyKeepsBuiltinVoiceExtensionWarm(t *testing.T) {
 	needsVoiceModule(t)
 	h := newTestManager(t)
 	h.store = newExtensionStore()
@@ -67,33 +69,32 @@ func TestStandbyStopsAndResumesBuiltinVoiceExtension(t *testing.T) {
 	if code, out := call(t, mux, "GET", "/api/v1/extensions/voice/info", master, ""); code != http.StatusOK {
 		t.Fatalf("GET /info while active = %d %v, want 200", code, out)
 	}
-	socketPath := h.extensions.get("voice").socket
+	procBefore := h.extensions.get("voice").proc
 
-	// Entering member standby must stop the local voice subprocess so it neither runs nor health-probes locally.
+	// Entering member standby keeps the enabled voice process warm and serving /info for fallback.
 	h.Hello(standbyHello(t, true))
-	waitLong(t, "built-in voice extension stopped on standby", func() bool {
-		hp := h.extensions.get("voice")
-		return hp != nil && hp.proc == nil && hp.status == host.StateStopped
-	})
-	if code, out := call(t, mux, "GET", "/api/v1/extensions/voice/info", master, ""); code != http.StatusNotFound {
-		t.Fatalf("GET /info while standby = %d %v, want 404", code, out)
+	hp := h.extensions.get("voice")
+	if hp == nil || hp.proc != procBefore || !hp.proc.Ready() {
+		t.Fatalf("built-in voice extension disturbed on standby: %+v", hp)
 	}
-	if _, err := os.Stat(socketPath); !os.IsNotExist(err) {
-		t.Fatalf("voice socket %s still present while standby (err=%v)", socketPath, err)
+	if code, out := call(t, mux, "GET", "/api/v1/extensions/voice/info", master, ""); code != http.StatusOK {
+		t.Fatalf("GET /info while standby = %d %v, want 200", code, out)
 	}
 
-	// Leaving standby must restore the local voice subprocess cleanly.
+	// Leaving standby keeps it running cleanly.
 	h.Hello(standbyHello(t, false))
-	waitLong(t, "built-in voice extension resumed after standby", func() bool {
-		hp := h.extensions.get("voice")
-		return hp != nil && hp.proc != nil && hp.proc.Ready()
-	})
+	hp = h.extensions.get("voice")
+	if hp == nil || hp.proc != procBefore || !hp.proc.Ready() {
+		t.Fatalf("built-in voice extension disturbed after leaving standby: %+v", hp)
+	}
 	if code, out := call(t, mux, "GET", "/api/v1/extensions/voice/info", master, ""); code != http.StatusOK {
 		t.Fatalf("GET /info after leaving standby = %d %v, want 200", code, out)
 	}
 }
 
-func TestStandbyStopsAndResumesHubJSONVoiceExtension(t *testing.T) {
+// TestStandbyKeepsHubJSONVoiceExtensionWarm verifies that enabled hub.json voice extensions stay warm across standby
+// transitions while explicitly disabled voice extensions remain disabled.
+func TestStandbyKeepsHubJSONVoiceExtensionWarm(t *testing.T) {
 	sock, healthHits := startHealthCountingVoiceSocket(t)
 	h := newTestManager(t)
 	h.store = newExtensionStore()
@@ -108,36 +109,30 @@ func TestStandbyStopsAndResumesHubJSONVoiceExtension(t *testing.T) {
 		hp := h.extensions.get("voice")
 		return hp != nil && hp.proc != nil && hp.proc.Ready() && healthHits.Load() > 0
 	})
-	if code, out := call(t, mux, "GET", "/api/v1/extensions/voice/info", master, ""); code != http.StatusOK {
-		t.Fatalf("GET /info active = %d %v, want 200", code, out)
-	}
 
-	// Entering standby stops the local voice proc (and its health probe loop); disabled voice stays disabled.
 	h.Hello(standbyHello(t, true))
-	waitLong(t, "hub.json voice extension stopped on standby", func() bool {
-		hp := h.extensions.get("voice")
-		return hp != nil && hp.proc == nil && hp.status == host.StateStopped
-	})
+	if hp := h.extensions.get("voice"); hp == nil || hp.proc == nil || !hp.proc.Ready() {
+		t.Fatalf("hub.json voice extension not ready in standby: %+v", hp)
+	}
+	if code, out := call(t, mux, "GET", "/api/v1/extensions/voice/info", master, ""); code != http.StatusOK {
+		t.Fatalf("GET /info while standby = %d %v, want 200", code, out)
+	}
 	if off := h.extensions.get("off"); off == nil || off.proc != nil || off.status != extensionDisabled {
 		t.Fatalf("disabled voice extension while standby = %+v, want disabled with nil proc", off)
 	}
-	hitsBeforeResume := healthHits.Load()
 
-	// Leaving standby resumes the enabled voice extension and keeps the disabled one disabled.
 	h.Hello(standbyHello(t, false))
-	waitLong(t, "hub.json voice extension resumed", func() bool {
-		hp := h.extensions.get("voice")
-		return hp != nil && hp.proc != nil && hp.proc.Ready() && healthHits.Load() > hitsBeforeResume
-	})
-	if code, out := call(t, mux, "GET", "/api/v1/extensions/voice/info", master, ""); code != http.StatusOK {
-		t.Fatalf("GET /info resumed = %d %v, want 200", code, out)
+	if hp := h.extensions.get("voice"); hp == nil || hp.proc == nil || !hp.proc.Ready() {
+		t.Fatalf("hub.json voice extension not ready after standby: %+v", hp)
 	}
 	if off := h.extensions.get("off"); off == nil || off.proc != nil || off.status != extensionDisabled {
-		t.Fatalf("disabled voice extension after resume = %+v, want disabled with nil proc", off)
+		t.Fatalf("disabled voice extension after standby = %+v, want disabled with nil proc", off)
 	}
 }
 
-func TestStandbyHoldsVoiceOnStartAndEnableUntilActive(t *testing.T) {
+// TestStandbyStartsVoiceOnStartAndEnable verifies that voice extensions configured or enabled while already in
+// standby start immediately so fallback is ready without a cold start.
+func TestStandbyStartsVoiceOnStartAndEnable(t *testing.T) {
 	t.Run("starts_in_standby", func(t *testing.T) {
 		sock, healthHits := startHealthCountingVoiceSocket(t)
 		h := newTestManager(t)
@@ -145,17 +140,7 @@ func TestStandbyHoldsVoiceOnStartAndEnableUntilActive(t *testing.T) {
 		h.isMemberNow.Store(true)
 		startTestExtensions(t, h, ExtensionConfig{ID: "voice", Name: "Voice", Kind: "voice", Socket: sock})
 
-		hp := h.extensions.get("voice")
-		if hp == nil || hp.proc != nil || hp.status != host.StateStopped {
-			t.Fatalf("voice started while already in standby: %+v", hp)
-		}
-		if got := healthHits.Load(); got != 0 {
-			t.Fatalf("health probes while started in standby = %d, want 0", got)
-		}
-
-		// Transitioning out of standby starts it.
-		h.Hello(standbyHello(t, false))
-		waitLong(t, "voice starts when leaving initial standby", func() bool {
+		waitLong(t, "voice ready while started in standby", func() bool {
 			cur := h.extensions.get("voice")
 			return cur != nil && cur.proc != nil && cur.proc.Ready() && healthHits.Load() > 0
 		})
@@ -171,30 +156,19 @@ func TestStandbyHoldsVoiceOnStartAndEnableUntilActive(t *testing.T) {
 		if err := h.extensions.reg.SetEnabled(context.Background(), voiceExtensionID, true, "test"); err != nil {
 			t.Fatal(err)
 		}
-		hp := h.extensions.get(voiceExtensionID)
-		if hp == nil || hp.proc != nil || hp.status != host.StateStopped {
-			t.Fatalf("voice enabled while in standby = %+v, want stopped with nil proc", hp)
+		waitLong(t, "voice starts when enabled in standby", func() bool {
+			cur := h.extensions.get(voiceExtensionID)
+			return cur != nil && cur.proc != nil && cur.proc.Ready()
+		})
+
+		// Rapid standby toggles keep the local voice extension running cleanly.
+		h.Hello(standbyHello(t, false))
+		h.Hello(standbyHello(t, true))
+		h.Hello(standbyHello(t, false))
+		h.Hello(standbyHello(t, true))
+		cur := h.extensions.get(voiceExtensionID)
+		if cur == nil || cur.proc == nil || !cur.proc.Ready() {
+			t.Fatalf("voice not ready after standby toggles: %+v", cur)
 		}
-
-		// Leaving standby starts the enabled built-in voice extension.
-		h.Hello(standbyHello(t, false))
-		waitLong(t, "voice starts after leaving standby", func() bool {
-			cur := h.extensions.get(voiceExtensionID)
-			return cur != nil && cur.proc != nil && cur.proc.Ready()
-		})
-
-		// Rapid standby toggles converge to the final standby role cleanly.
-		h.Hello(standbyHello(t, true))
-		h.Hello(standbyHello(t, false))
-		h.Hello(standbyHello(t, true))
-		waitLong(t, "voice converges to standby after rapid toggles", func() bool {
-			cur := h.extensions.get(voiceExtensionID)
-			return cur != nil && cur.proc == nil && cur.status == host.StateStopped
-		})
-		h.Hello(standbyHello(t, false))
-		waitLong(t, "voice converges to active after final toggle", func() bool {
-			cur := h.extensions.get(voiceExtensionID)
-			return cur != nil && cur.proc != nil && cur.proc.Ready()
-		})
 	})
 }
