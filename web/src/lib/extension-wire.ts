@@ -23,6 +23,8 @@ export interface Manifest {
    * instead.
    */
   tags?: string[];
+  /** Client platforms this extension's UI supports. Omitted means all platforms. */
+  clients?: Platform[];
   engines?: Engines;
   runtime?: Runtime;
   node?: NodeRuntime;
@@ -1272,6 +1274,13 @@ export interface UIItem {
   id: string;
   title: string;
   placement: Placement;
+  /**
+   * Client platforms this UI supports. Omitted inherits the extension's clients; an explicit list can only narrow
+   * them.
+   */
+  clients?: Platform[];
+  /** Full pages only. Another declarative full page in this extension to open when this page is unsupported. */
+  fallback_ui?: string;
   /** launcher_section only. */
   hosts?: string[];
   /** nav_page only. */
@@ -1294,6 +1303,48 @@ export interface UIItem {
    * l10n's groups.
    */
   group?: UIGroup;
+  /** An optional custom Web page for a full-page placement. A static-only page needs no RPC runtime. */
+  web_bundle?: WebBundle;
+}
+
+/**
+ * Static pages have no action bridge. Privileged pages may declare named extension actions.
+ */
+export type WebBundleTier = "static" | "privileged";
+export const WEB_BUNDLE_TIERS: readonly WebBundleTier[] = ["static", "privileged"];
+
+/** A WebBundleTier this app does not know, kept as it came. */
+export interface UnknownWebBundleTier {
+  unknown: string;
+}
+
+/** A raw WebBundleTier: one this app knows, or UnknownWebBundleTier with the raw value. */
+export function parseWebBundleTier(raw: string): WebBundleTier | UnknownWebBundleTier {
+  const known = WEB_BUNDLE_TIERS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownWebBundleTier = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Verified files for a full page, contained in web/<tier>/<page id>/ within the extension package.
+ */
+export interface WebBundle {
+  tier: WebBundleTier;
+  /** A listed .html or .htm entry relative to the page directory. */
+  entry: string;
+  /** Every file in the page directory, in ascending path order with each path listed once. */
+  files: WebBundleFile[];
+  /** Privileged only. Exact extension action names that the page may request. */
+  allowed_actions?: string[];
+}
+
+export interface WebBundleFile {
+  path: string;
+  sha256: string;
+  bytes: number;
 }
 
 /**
