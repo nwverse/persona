@@ -24,7 +24,7 @@ func TestCardLinksReviewPropagation(t *testing.T) {
 				want := []visualLink{{Label: "Search change", URL: "https://example.com/search"}, {Label: "API change", URL: "https://example.com/api"}, {Label: "Client patch", URL: "https://example.com/client"}}
 				if legacy {
 					args["link"] = want[0].URL
-					want = []visualLink{{Label: "example.com", URL: want[0].URL}}
+					want = nil
 				} else {
 					args["links"] = want
 				}
@@ -40,7 +40,7 @@ func TestCardLinksReviewPropagation(t *testing.T) {
 					if err := json.Unmarshal(data, &got); err != nil || !reflect.DeepEqual(got, want) {
 						t.Fatalf("listed links %s, want %+v: %v", data, want, err)
 					}
-					if listed["link"] != want[0].URL {
+					if listed["link"] != "https://example.com/search" {
 						t.Fatalf("old client primary URL lost: %v", listed["link"])
 					}
 				}
@@ -52,6 +52,9 @@ func TestCardLinksReviewPropagation(t *testing.T) {
 					if !strings.Contains(card, link.URL) || !strings.Contains(card, link.Label) {
 						t.Errorf("card missing %+v", link)
 					}
+				}
+				if !strings.Contains(card, "https://example.com/search") {
+					t.Fatal("legacy primary link missing from card")
 				}
 				// Reload the JSON persistence shape, including the durable review used for recovery.
 				raw, _ := json.Marshal(a)

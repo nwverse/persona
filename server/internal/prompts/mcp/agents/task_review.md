@@ -1,4 +1,4 @@
-Review per persona-work references/task-review.md. accepted: delivery gate, per-done_when checks; user_check awaits owner Pass. Confirm findings first. Uncovered scope: needs_user or deferred_scope+follow_up_todo_id. needs_user/parked require decision/wait evidence. Non-main: accept/cancel only.{{template "shared/mcp_language" .}}
+See persona-work references/task-review.md. accepted: delivery/done_when checks; user_check: Pass. Confirm findings. Defer via needs_user/deferred_scope+follow_up_todo_id. needs_user/parked: decision/wait evidence. Non-main accepts/cancels.{{template "shared/mcp_language" .}}
 
 ```json
 {

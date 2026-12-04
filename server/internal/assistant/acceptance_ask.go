@@ -57,7 +57,10 @@ func (s *Service) askAcceptanceRound(t Todo, machine, session, reply string, aga
 		a.How = clip(r.DeferredScope, 120)
 	}
 	if r := triageLatestReview(t.Supervision); r != nil && r.UserCheck {
-		a.Links = normalizedCardLinks(r.Link, r.Links)
+		a.Links = append([]visualLink(nil), r.Links...)
+		if r.Link != "" {
+			a.Link = r.Link
+		}
 		if len(a.Links) > 0 {
 			a.Link = a.Links[0].URL
 		}
@@ -274,7 +277,11 @@ func (s *Service) acceptCard(ctx context.Context, t Todo, a acceptAsk, again boo
 	}
 	bs := []botcard.Button{botcard.Btn(i18n.T(l, "assistant-reports.accept_pass"), botcard.Primary, map[string]any{"a": "accept", "id": t.ID})}
 	for _, item := range normalizedCardLinks(a.Link, a.Links) {
-		bs = append(bs, botcard.LinkBtn(item.Label, item.URL))
+		label := item.Label
+		if len(a.Links) == 0 {
+			label = i18n.T(l, "assistant-reports.accept_open")
+		}
+		bs = append(bs, botcard.LinkBtn(label, item.URL))
 	}
 	c.Buttons(bs...)
 	return c.Note(i18n.T(l, "assistant-reports.accept_reply_hint"))

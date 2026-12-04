@@ -170,15 +170,23 @@ func (s *Service) conclusionCard(ctx context.Context, t Todo, a acceptAsk) *botc
 	if line := notMetLine(l, s.resultOfTodo(t.ID)); line != "" {
 		c.Markdown(line)
 	}
-	for _, link := range normalizedCardLinks(a.Link, a.Links) {
-		c.Markdown("[" + botcard.EscapeMarkdown(link.Label) + "](" + link.URL + ")")
+	if len(a.Links) == 0 && a.Link != "" {
+		c.Markdown(i18n.T(l, "assistant-reports.verdict_link", i18n.Args{"link": "[" + botcard.EscapeMarkdown(clip(a.Link, 80)) + "](" + a.Link + ")"}))
+	} else {
+		for _, link := range normalizedCardLinks(a.Link, a.Links) {
+			c.Markdown("[" + botcard.EscapeMarkdown(link.Label) + "](" + link.URL + ")")
+		}
 	}
 	if !a.AcceptedAt.IsZero() {
 		return c.Note(acceptedNote(l, &a))
 	}
 	bs := []botcard.Button{botcard.Btn(i18n.T(l, "assistant-reports.verdict_ack"), botcard.Primary, map[string]any{"a": "accept", "id": t.ID})}
 	for _, link := range normalizedCardLinks(a.Link, a.Links) {
-		bs = append(bs, safeLinkButton(link.Label, link.URL))
+		label := link.Label
+		if len(a.Links) == 0 {
+			label = i18n.T(l, "assistant-reports.accept_open")
+		}
+		bs = append(bs, safeLinkButton(label, link.URL))
 	}
 	c.Buttons(bs...)
 	return c.Note(i18n.T(l, "assistant-reports.verdict_reply_hint"))
@@ -361,7 +369,11 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		dst.AppendToLinks(todoBtn)
 		for _, link := range normalizedCardLinks(a.Link, a.Links) {
 			if !sameWebURL(link.URL, todoURL) {
-				dst.AppendToLinks(safeLinkButton(link.Label, link.URL))
+				label := link.Label
+				if len(a.Links) == 0 {
+					label = i18n.T(l, "assistant-reports.accept_open")
+				}
+				dst.AppendToLinks(safeLinkButton(label, link.URL))
 			}
 		}
 	}
@@ -705,7 +717,10 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 	}
 	a := acceptAsk{Conclusion: true, Outcome: in.Outcome, Headline: headline, Reason: cleanedReason,
 		EvidenceDetail: evidenceDetail, Recommend: clipWordSafe(oneLine(in.Recommend), 120),
-		Link: s.conclusionLink(ctx, t, in), Links: normalizedCardLinks(in.Link, in.Links), AskedAt: askedAt, Earlier: earlier}
+		Link: s.conclusionLink(ctx, t, in), AskedAt: askedAt, Earlier: earlier}
+	if len(in.Links) > 0 {
+		a.Links = normalizedCardLinks(in.Link, in.Links)
+	}
 	if in.Outcome == outcomeDecide && a.Recommend != "" {
 		a.Deadline, a.Reversible = in.Deadline, in.Reversible
 	}
