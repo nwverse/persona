@@ -3,6 +3,8 @@ import type { NativeScreenVideoBridge } from 'libpersona_screen_video.so';
 import {
   emptyDecoderStats,
   emptyHardwareCodecCapabilities,
+  isArrayBufferDetached,
+  isValidFeedPayload,
   normalizeScreenVideoCodec,
   validateSessionConfig,
   xorMaskInPlaceFallback
@@ -57,7 +59,7 @@ export class ScreenVideoDecoderSession {
   }
 
   feedFrame(data: ArrayBuffer, ptsUs: number, flags: number = 0): boolean {
-    if (!this.isOpen()) {
+    if (!this.isOpen() || !isValidFeedPayload(data, ptsUs, flags)) {
       return false;
     }
     const backend = resolveNativeBackend();
@@ -218,11 +220,14 @@ export class NativeScreenVideo {
   }
 
   static fastXorMask(buffer: ArrayBuffer, maskKey: Uint8Array): void {
-    if (!(maskKey instanceof Uint8Array) || maskKey.length !== 4) {
+    if (!(maskKey instanceof Uint8Array) || isArrayBufferDetached(maskKey.buffer as ArrayBuffer)) {
+      throw new TypeError('maskKey must be a non-detached Uint8Array');
+    }
+    if (maskKey.length !== 4) {
       throw new RangeError('maskKey must be a 4-byte Uint8Array');
     }
-    if (!(buffer instanceof ArrayBuffer)) {
-      throw new TypeError('buffer must be an ArrayBuffer');
+    if (!(buffer instanceof ArrayBuffer) || isArrayBufferDetached(buffer)) {
+      throw new TypeError('buffer must be a non-detached ArrayBuffer');
     }
     const backend = resolveNativeBackend();
     if (backend && typeof backend.xorMaskInPlace === 'function') {

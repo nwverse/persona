@@ -53,6 +53,14 @@ napi_value XorMaskInPlace(napi_env env, napi_callback_info info) {
     return nullptr;
   }
 
+  bool isMaskDetached = false;
+  if (maskArrayBuffer &&
+      napi_is_detached_arraybuffer(env, maskArrayBuffer, &isMaskDetached) == napi_ok &&
+      isMaskDetached) {
+    napi_throw_type_error(env, "ERR_DETACHED_BUFFER", "maskKey backing ArrayBuffer is detached");
+    return nullptr;
+  }
+
   // Copy key onto stack before mutating target buffer in case maskKey aliases the same ArrayBuffer.
   uint8_t keyCopy[4] = {0, 0, 0, 0};
   std::memcpy(keyCopy, maskPtr, sizeof(keyCopy));
@@ -62,6 +70,11 @@ napi_value XorMaskInPlace(napi_env env, napi_callback_info info) {
 
   bool isArrayBuffer = false;
   if (napi_is_arraybuffer(env, args[0], &isArrayBuffer) == napi_ok && isArrayBuffer) {
+    bool isDetached = false;
+    if (napi_is_detached_arraybuffer(env, args[0], &isDetached) != napi_ok || isDetached) {
+      napi_throw_type_error(env, "ERR_DETACHED_BUFFER", "buffer ArrayBuffer is detached");
+      return nullptr;
+    }
     if (napi_get_arraybuffer_info(env, args[0], &data, &byteLength) != napi_ok) {
       napi_throw_error(env, "ERR_INVALID_BUFFER", "failed to inspect ArrayBuffer");
       return nullptr;
@@ -78,6 +91,11 @@ napi_value XorMaskInPlace(napi_env env, napi_callback_info info) {
     size_t elemOffset = 0;
     if (napi_get_typedarray_info(env, args[0], &bufType, &elemCount, &data, &backing, &elemOffset) != napi_ok) {
       napi_throw_error(env, "ERR_INVALID_BUFFER", "failed to inspect TypedArray");
+      return nullptr;
+    }
+    bool isDetached = false;
+    if (backing && napi_is_detached_arraybuffer(env, backing, &isDetached) == napi_ok && isDetached) {
+      napi_throw_type_error(env, "ERR_DETACHED_BUFFER", "TypedArray backing ArrayBuffer is detached");
       return nullptr;
     }
     size_t elemSize = TypedArrayElementSize(bufType);

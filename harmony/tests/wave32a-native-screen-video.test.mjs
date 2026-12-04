@@ -40,11 +40,14 @@ const bridgeModule = await import(new URL('../entry/src/main/ets/platform/Native
 
 const {
   SCREEN_VIDEO_BUFFER_FLAG_CODEC_DATA,
+  SCREEN_VIDEO_BUFFER_FLAG_EOS,
   SCREEN_VIDEO_BUFFER_FLAG_NONE,
   SCREEN_VIDEO_BUFFER_FLAG_SYNC_FRAME,
   classifyAnnexBFlags,
   isAnnexBAccessUnitValid,
+  isArrayBufferDetached,
   isValidDecoderDimensions,
+  isValidFeedPayload,
   isValidSurfaceId,
   normalizeScreenVideoCodec,
   parseAnnexBNalUnits,
@@ -258,10 +261,37 @@ test('NativeScreenVideo wraps mocked native backend lifecycle and guards destroy
     const session = NativeScreenVideo.createSession('hevc', 2560, 1440, '424242');
     assert.equal(session.isOpen(), true);
     assert.equal(NativeScreenVideo.feedFrame(session, new ArrayBuffer(128), 33333, SCREEN_VIDEO_BUFFER_FLAG_SYNC_FRAME), true);
+    // Empty payload is rejected unless EOS flag is set; negative flags and non-finite ptsUs are rejected.
+    assert.equal(NativeScreenVideo.feedFrame(session, new ArrayBuffer(0), 33334, SCREEN_VIDEO_BUFFER_FLAG_NONE), false);
+    assert.equal(NativeScreenVideo.feedFrame(session, new ArrayBuffer(16), 33335, -1), false);
+    assert.equal(NativeScreenVideo.feedFrame(session, new ArrayBuffer(16), Number.NaN, 0), false);
+    assert.equal(NativeScreenVideo.feedFrame(session, new ArrayBuffer(16), 12.5, 0), false);
+    assert.equal(NativeScreenVideo.feedFrame(session, new ArrayBuffer(0), 33336, SCREEN_VIDEO_BUFFER_FLAG_EOS), true);
+    assert.equal(calls.fed.length, 2);
+
+    // Detached ArrayBuffers are rejected across feedFrame, xorMaskInPlaceFallback, and fastXorMask.
+    const toDetachFeed = new ArrayBuffer(16);
+    structuredClone(toDetachFeed, { transfer: [toDetachFeed] });
+    assert.equal(isArrayBufferDetached(toDetachFeed), true);
+    assert.equal(isValidFeedPayload(toDetachFeed, 40000, SCREEN_VIDEO_BUFFER_FLAG_EOS), false);
+    assert.equal(NativeScreenVideo.feedFrame(session, toDetachFeed, 40000, SCREEN_VIDEO_BUFFER_FLAG_EOS), false);
+    assert.equal(calls.fed.length, 2);
+
+    const toDetachMaskTarget = new ArrayBuffer(16);
+    structuredClone(toDetachMaskTarget, { transfer: [toDetachMaskTarget] });
+    assert.throws(() => xorMaskInPlaceFallback(toDetachMaskTarget, new Uint8Array([1, 2, 3, 4])), TypeError);
+    assert.throws(() => NativeScreenVideo.fastXorMask(toDetachMaskTarget, new Uint8Array([1, 2, 3, 4])), TypeError);
+
+    const detachedMaskBacking = new ArrayBuffer(4);
+    const detachedMaskView = new Uint8Array(detachedMaskBacking);
+    structuredClone(detachedMaskBacking, { transfer: [detachedMaskBacking] });
+    assert.throws(() => xorMaskInPlaceFallback(new ArrayBuffer(16), detachedMaskView), TypeError);
+    assert.throws(() => NativeScreenVideo.fastXorMask(new ArrayBuffer(16), detachedMaskView), TypeError);
+
     assert.equal(NativeScreenVideo.flush(session), true);
     const stats = NativeScreenVideo.stats(session);
     assert.equal(stats.active, true);
-    assert.equal(stats.framesSubmitted, 1);
+    assert.equal(stats.framesSubmitted, 2);
     assert.equal(stats.width, 2560);
 
     assert.equal(NativeScreenVideo.destroy(session), true);

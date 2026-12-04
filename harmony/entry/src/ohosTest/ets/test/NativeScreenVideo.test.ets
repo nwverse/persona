@@ -2,9 +2,12 @@ import { describe, it, expect } from '@ohos/hypium';
 import nativeScreenVideo from 'libpersona_screen_video.so';
 import {
   SCREEN_VIDEO_BUFFER_FLAG_CODEC_DATA,
+  SCREEN_VIDEO_BUFFER_FLAG_EOS,
+  SCREEN_VIDEO_BUFFER_FLAG_NONE,
   SCREEN_VIDEO_BUFFER_FLAG_SYNC_FRAME,
   classifyAnnexBFlags,
   isAnnexBAccessUnitValid,
+  isValidFeedPayload,
   xorMaskInPlaceFallback
 } from '../../../main/ets/core/ScreenVideoNativeContract';
 import { NativeScreenVideo } from '../../../main/ets/platform/NativeScreenVideo';
@@ -90,6 +93,35 @@ export default function nativeScreenVideoTests(): void {
       const avcSps = new Uint8Array([0, 0, 1, 0x67, 0x42, 0x00, 0x1e]);
       expect(isAnnexBAccessUnitValid(avcSps, 'avc')).assertTrue();
       expect(classifyAnnexBFlags(avcSps, 'avc')).assertEqual(SCREEN_VIDEO_BUFFER_FLAG_CODEC_DATA);
+
+      expect(isValidFeedPayload(new ArrayBuffer(0), 1000, SCREEN_VIDEO_BUFFER_FLAG_NONE)).assertFalse();
+      expect(isValidFeedPayload(new ArrayBuffer(0), 1000, SCREEN_VIDEO_BUFFER_FLAG_EOS)).assertTrue();
+      expect(isValidFeedPayload(new ArrayBuffer(16), 1000, -1)).assertFalse();
+      expect(isValidFeedPayload(new ArrayBuffer(16), Number.NaN, 0)).assertFalse();
+
+      let emptyNonEosRejected = false;
+      try {
+        nativeScreenVideo.feedAccessUnit(999999, new ArrayBuffer(0), 1000, SCREEN_VIDEO_BUFFER_FLAG_NONE);
+      } catch (_) {
+        emptyNonEosRejected = true;
+      }
+      expect(emptyNonEosRejected).assertTrue();
+
+      let negativeFlagRejected = false;
+      try {
+        nativeScreenVideo.feedAccessUnit(999999, new ArrayBuffer(8), 1000, -1);
+      } catch (_) {
+        negativeFlagRejected = true;
+      }
+      expect(negativeFlagRejected).assertTrue();
+
+      let nonFinitePtsRejected = false;
+      try {
+        nativeScreenVideo.feedAccessUnit(999999, new ArrayBuffer(8), Number.NaN, 0);
+      } catch (_) {
+        nonFinitePtsRejected = true;
+      }
+      expect(nonFinitePtsRejected).assertTrue();
     });
   });
 }

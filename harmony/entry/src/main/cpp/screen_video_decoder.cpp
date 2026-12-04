@@ -88,6 +88,7 @@ struct CallbackGuard {
   ~CallbackGuard() {
     if (session) {
       if (session->activeCallbacks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        std::lock_guard<std::mutex> lock(session->queueMutex);
         session->callbackCv.notify_all();
       }
     }
@@ -173,6 +174,9 @@ void OnNeedInputBuffer(OH_AVCodec* codec, uint32_t index, OH_AVBuffer* buffer, v
     }
     if (guard.session->availableInputs.size() < kMaxQueuedInputBuffers) {
       guard.session->availableInputs.push_back(InputBufferSlot{index, buffer});
+    } else {
+      OH_LOG_WARN(LOG_APP, "Input buffer queue full (%{public}zu), dropping slot %{public}u",
+                  guard.session->availableInputs.size(), index);
     }
   }
   guard.session->inputCv.notify_one();
@@ -182,6 +186,10 @@ void OnNewOutputBuffer(OH_AVCodec* codec, uint32_t index, OH_AVBuffer* buffer, v
   CallbackGuard guard{AcquireSessionForCallback(userData)};
   if (!guard.session || guard.session->codec != codec ||
       guard.session->closing.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (guard.session->flushing.load(std::memory_order_acquire)) {
+    OH_VideoDecoder_FreeOutputBuffer(codec, index);
     return;
   }
 
@@ -241,6 +249,11 @@ bool ReadInt32(napi_env env, napi_value value, int32_t& out) {
 bool ReadInt64(napi_env env, napi_value value, int64_t& out) {
   napi_valuetype type = napi_undefined;
   if (napi_typeof(env, value, &type) != napi_ok || type != napi_number) {
+    return false;
+  }
+  double num = 0.0;
+  if (napi_get_value_double(env, value, &num) != napi_ok || !std::isfinite(num) ||
+      std::floor(num) != num || num < -9007199254740991.0 || num > 9007199254740991.0) {
     return false;
   }
   int64_t val = 0;
@@ -340,11 +353,20 @@ void SetNumberProperty(napi_env env, napi_value obj, const char* key, double val
   }
 }
 
-bool ExtractBinaryPayload(napi_env env, napi_value value, const uint8_t*& outPtr, size_t& outLen) {
+bool ExtractBinaryPayload(napi_env env, napi_value value, const uint8_t*& outPtr, size_t& outLen, bool& outDetached) {
+  outDetached = false;
   bool isArrayBuffer = false;
   if (napi_is_arraybuffer(env, value, &isArrayBuffer) == napi_ok && isArrayBuffer) {
+    bool isDetached = false;
+    if (napi_is_detached_arraybuffer(env, value, &isDetached) != napi_ok || isDetached) {
+      outDetached = true;
+      return false;
+    }
     void* raw = nullptr;
     if (napi_get_arraybuffer_info(env, value, &raw, &outLen) != napi_ok) {
+      return false;
+    }
+    if (outLen > static_cast<size_t>(INT32_MAX) || (outLen > 0 && raw == nullptr)) {
       return false;
     }
     outPtr = static_cast<const uint8_t*>(raw);
@@ -358,6 +380,11 @@ bool ExtractBinaryPayload(napi_env env, napi_value value, const uint8_t*& outPtr
     napi_value backing = nullptr;
     size_t offset = 0;
     if (napi_get_typedarray_info(env, value, &taType, &elemCount, &raw, &backing, &offset) != napi_ok) {
+      return false;
+    }
+    bool isDetached = false;
+    if (backing && napi_is_detached_arraybuffer(env, backing, &isDetached) == napi_ok && isDetached) {
+      outDetached = true;
       return false;
     }
     size_t elemSize = 0;
@@ -384,11 +411,25 @@ bool ExtractBinaryPayload(napi_env env, napi_value value, const uint8_t*& outPtr
       default:
         return false;
     }
+    if (elemCount > static_cast<size_t>(INT32_MAX) / elemSize) {
+      return false;
+    }
     outLen = elemCount * elemSize;
+    if (outLen > 0 && raw == nullptr) {
+      return false;
+    }
     outPtr = static_cast<const uint8_t*>(raw);
     return true;
   }
   return false;
+}
+
+void RequeueInputSlot(DecoderSession& session, const InputBufferSlot& slot) {
+  std::lock_guard<std::mutex> qLock(session.queueMutex);
+  if (!session.closing.load(std::memory_order_acquire) &&
+      !session.flushing.load(std::memory_order_acquire)) {
+    session.availableInputs.push_front(slot);
+  }
 }
 
 void CleanupFailedSession(const std::shared_ptr<DecoderSession>& session) {
@@ -569,12 +610,24 @@ napi_value FeedAccessUnit(napi_env env, napi_callback_info info) {
   int32_t flags = 0;
   const uint8_t* payload = nullptr;
   size_t payloadLen = 0;
+  bool payloadDetached = false;
 
   if (!ReadHandle(env, args[0], handle) ||
-      !ExtractBinaryPayload(env, args[1], payload, payloadLen) ||
+      !ExtractBinaryPayload(env, args[1], payload, payloadLen, payloadDetached) ||
       !ReadInt64(env, args[2], ptsUs) ||
-      (argc == 4 && !ReadInt32(env, args[3], flags))) {
-    napi_throw_error(env, "ERR_INVALID_ARGS", "invalid feedAccessUnit arguments");
+      (argc == 4 && (!ReadInt32(env, args[3], flags) || flags < 0))) {
+    if (payloadDetached) {
+      napi_throw_type_error(env, "ERR_DETACHED_BUFFER", "feedAccessUnit payload ArrayBuffer is detached");
+    } else {
+      napi_throw_error(env, "ERR_INVALID_ARGS", "invalid feedAccessUnit arguments");
+    }
+    return nullptr;
+  }
+
+  const uint32_t nativeFlags = static_cast<uint32_t>(flags);
+  const bool isEos = (nativeFlags & AVCODEC_BUFFER_FLAGS_EOS) != 0U;
+  if (payloadLen == 0 && !isEos) {
+    napi_throw_error(env, "ERR_INVALID_ARGS", "feedAccessUnit requires non-empty payload unless EOS flag is set");
     return nullptr;
   }
 
@@ -616,13 +669,7 @@ napi_value FeedAccessUnit(napi_env env, napi_callback_info info) {
         const bool canCopy = (payloadLen == 0) ||
           (dst != nullptr && payload != nullptr && capacity >= 0 && payloadLen <= static_cast<size_t>(capacity));
         if (!canCopy) {
-          {
-            std::lock_guard<std::mutex> qLock(session->queueMutex);
-            if (!session->closing.load(std::memory_order_acquire) &&
-                !session->flushing.load(std::memory_order_acquire)) {
-              session->availableInputs.push_front(slot);
-            }
-          }
+          RequeueInputSlot(*session, slot);
           session->droppedFrames.fetch_add(1, std::memory_order_relaxed);
         } else {
           if (payloadLen > 0) {
@@ -632,7 +679,7 @@ napi_value FeedAccessUnit(napi_env env, napi_callback_info info) {
           attr.pts = ptsUs;
           attr.size = static_cast<int32_t>(payloadLen);
           attr.offset = 0;
-          attr.flags = static_cast<uint32_t>(std::max<int32_t>(0, flags));
+          attr.flags = nativeFlags;
           if (OH_AVBuffer_SetBufferAttr(slot.buffer, &attr) == AV_ERR_OK) {
             const OH_AVErrCode err = OH_VideoDecoder_PushInputBuffer(session->codec, slot.index);
             if (err == AV_ERR_OK) {
@@ -644,6 +691,7 @@ napi_value FeedAccessUnit(napi_env env, napi_callback_info info) {
               session->decodeErrors.fetch_add(1, std::memory_order_relaxed);
             }
           } else {
+            RequeueInputSlot(*session, slot);
             session->decodeErrors.fetch_add(1, std::memory_order_relaxed);
           }
         }
@@ -824,8 +872,12 @@ napi_value InitScreenVideo(napi_env env, napi_value exports) {
     { "destroyDecoder", nullptr, DestroyDecoder, nullptr, nullptr, nullptr, napi_default, nullptr },
     { "getDecoderStats", nullptr, GetDecoderStats, nullptr, nullptr, nullptr, napi_default, nullptr },
   };
-  napi_define_properties(env, exports, sizeof(properties) / sizeof(properties[0]), properties);
-  RegisterWsFastMask(env, exports);
+  if (napi_define_properties(env, exports, sizeof(properties) / sizeof(properties[0]), properties) != napi_ok) {
+    return nullptr;
+  }
+  if (!RegisterWsFastMask(env, exports)) {
+    return nullptr;
+  }
   return exports;
 }
 

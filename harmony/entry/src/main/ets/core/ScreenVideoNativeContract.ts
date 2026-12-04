@@ -222,9 +222,36 @@ export function classifyAnnexBFlags(bytes: Uint8Array, codec: ScreenVideoCodec):
   return flags;
 }
 
+export function isArrayBufferDetached(buffer: ArrayBuffer): boolean {
+  try {
+    buffer.slice(0, 0);
+    return false;
+  } catch (_) {
+    return true;
+  }
+}
+
+export function isValidFeedPayload(
+  data: ArrayBuffer,
+  ptsUs: number,
+  flags: number = SCREEN_VIDEO_BUFFER_FLAG_NONE
+): boolean {
+  if (!(data instanceof ArrayBuffer) || isArrayBufferDetached(data)) {
+    return false;
+  }
+  if (!Number.isFinite(ptsUs) || Math.floor(ptsUs) !== ptsUs || Math.abs(ptsUs) > 9007199254740991) {
+    return false;
+  }
+  if (!Number.isInteger(flags) || flags < 0 || flags > 0x7fffffff) {
+    return false;
+  }
+  const isEos = (flags & SCREEN_VIDEO_BUFFER_FLAG_EOS) !== 0;
+  return isEos || data.byteLength > 0;
+}
+
 /**
  * Pure-TS fallback matching C++ `xorMaskInPlace` byte-for-byte.
- * Rejects mask keys whose length is not 4 and safely handles aliasing.
+ * Rejects mask keys whose length is not 4, detached buffers, and safely handles aliasing.
  */
 export function xorMaskInPlaceFallback(
   buffer: ArrayBuffer,
@@ -232,10 +259,13 @@ export function xorMaskInPlaceFallback(
   byteOffset: number = 0,
   byteLength?: number
 ): void {
-  if (!(buffer instanceof ArrayBuffer)) {
-    throw new TypeError('buffer must be an ArrayBuffer');
+  if (!(buffer instanceof ArrayBuffer) || isArrayBufferDetached(buffer)) {
+    throw new TypeError('buffer must be a non-detached ArrayBuffer');
   }
-  if (!(maskKey instanceof Uint8Array) || maskKey.length !== 4) {
+  if (!(maskKey instanceof Uint8Array) || isArrayBufferDetached(maskKey.buffer as ArrayBuffer)) {
+    throw new TypeError('maskKey must be a non-detached Uint8Array');
+  }
+  if (maskKey.length !== 4) {
     throw new RangeError('maskKey must be a 4-byte Uint8Array');
   }
   if (!Number.isInteger(byteOffset) || byteOffset < 0 || byteOffset > buffer.byteLength) {
