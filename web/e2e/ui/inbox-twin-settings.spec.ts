@@ -25,7 +25,10 @@ for (const width of [1280, 390]) {
       test.setTimeout(60_000);
       let enabled = false;
       const writes: boolean[] = [];
+      const largeText = process.env.PERSONA_INBOX_TWIN_LARGE_TEXT === "1";
+      if (largeText) await page.addInitScript(() => localStorage.setItem("persona.text-size", "large"));
       await openApp({ path: "/inbox", theme, viewport: { width, height: 844 }, inboxItems: [item] });
+      if (largeText) await expect(page.locator("html")).toHaveAttribute("data-text-size", "large");
       const dark = /(?:^|\s)dark(?:\s|$)/;
       if (theme === "dark") await expect(page.locator("html")).toHaveClass(dark);
       else await expect(page.locator("html")).not.toHaveClass(dark);
@@ -42,6 +45,10 @@ for (const width of [1280, 390]) {
       });
       await page.route(`**/api/v1/inbox/${item.id}`, (route) => route.fulfill({ json: item }));
       await page.route("**/api/v1/inbox/policies", (route) => route.fulfill({ json: { policies: [] } }));
+      await page.route("**/api/v1/machines/*/claude-dirs", (route) => route.fulfill({ json: { dirs: [], blocked: [], home: "/example" } }));
+      await page.route("**/api/v1/weekly-review/settings", (route) => route.fulfill({
+        json: { enabled: false, weekday: 1, time: "09:00", sources: {} },
+      }));
       await page.route("**/api/v1/model-config", (route) => route.fulfill({ json: { purposes: [agents, twin], providers } }));
       await page.route("**/api/v1/model-config/purposes/inbox.agent", (route) => route.fulfill({ json: { purpose: twin, providers } }));
       await page.route("**/api/v1/model-config/purposes/agent.new", (route) => route.fulfill({ json: { purpose: agents, providers } }));
@@ -70,6 +77,7 @@ for (const width of [1280, 390]) {
       await page.getByRole("button", { name: "More", exact: true }).last().click();
       await page.getByRole("menuitem", { name: /Rule for this sender/ }).click();
       await expect(dialog.getByRole("radio", { name: "AI twin first" })).toBeEnabled();
+      await expectInsideViewport(dialog.getByRole("radio", { name: "Collapsed" }));
       await openSettings("policy");
       await expect(page.getByText("Turning it off returns unfinished draft work", { exact: false })).toBeVisible();
       await expectNoHorizontalOverflow(page, '[data-settings-row="inbox-twin"]');

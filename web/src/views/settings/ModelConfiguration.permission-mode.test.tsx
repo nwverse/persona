@@ -198,6 +198,8 @@ beforeEach(async () => {
 it.each([false, true])("shows the switch link in the AI twin model and permission editors when enabled=%s", async (enabled) => {
   twinEnabled = enabled;
   await render("inbox.agent");
+  await act(async () => vi.dynamicImportSettled());
+  await flush();
   const link = () => dialog().querySelector<HTMLAnchorElement>('a[href$="#inbox-twin"]');
   const check = () => {
     if (enabled) expect(link()).toBeNull();

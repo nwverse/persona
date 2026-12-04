@@ -2,12 +2,12 @@ import { t } from "../../i18n";
 import { BASE } from "../../lib/base";
 import { navigate } from "../../lib/router";
 import { settingsHref } from "../../lib/settings-href";
-import { INBOX_TWIN_ANCHOR, useInboxTwin } from "../settings/inbox-twin";
+import { useInboxTwin } from "../settings/inbox-twin";
 
 export function InboxTwinNotice({ manager, onNavigate, className = "" }: { manager: string; onNavigate?: () => void; className?: string }) {
   const { state } = useInboxTwin(manager);
   if (state?.kind !== "ready" || state.enabled) return null;
-  const target = `${settingsHref("persona", null, false, manager)}#${INBOX_TWIN_ANCHOR}`;
+  const target = `${settingsHref("persona", null, false, manager)}#inbox-twin`;
   return (
     <div className={`flex flex-wrap items-center justify-between gap-x-2 rounded-control bg-inset px-3 py-2 text-label text-ink-2 ${className}`}>
       <span>{t("settings-inbox-twin.off")}</span>

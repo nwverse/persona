@@ -3,7 +3,6 @@ import { api, ApiError } from "../../lib/api";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
 
 const path = "/settings/inbox-twin";
-export const INBOX_TWIN_ANCHOR = "inbox-twin";
 
 type TwinView = { enabled?: boolean; writable?: boolean };
 type TwinState = { kind: "ready"; enabled: boolean; writable: boolean } | { kind: "legacy" } | { kind: "unavailable" };

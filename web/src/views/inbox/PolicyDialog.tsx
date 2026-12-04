@@ -6,13 +6,15 @@ import { saveInboxPolicy, type InboxItem, type InboxMuteOption, type InboxPolicy
 import { listInboxPolicies, muteLine, muteShortName, policySummary, policyTierName, policyTwinName, removeInboxPolicy } from "../../lib/inbox-page";
 import { errorText } from "../../lib/api";
 import { otherManager, useKnownDefault } from "../../lib/manager-choice";
+import { onDemand } from "../../lib/on-demand";
 import { type Manager } from "../../lib/managers";
 import { t } from "../../i18n";
 import { Button, Dialog, Loading, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { Segmented } from "../assistant/parts";
 import { useScope } from "../../lib/current-assistant";
-import { InboxTwinNotice } from "./InboxTwinNotice";
+
+const twinNotice = onDemand(() => import("./InboxTwinNotice"));
 
 /** What the dialog is about: a new rule from an item's option, or an existing one. Each manager keeps its own rules:
  *  the rule is the item's (or the rule's) manager's. */
@@ -57,6 +59,7 @@ export function PolicyDialog({ target, onClose }: { target: PolicyTarget; onClos
   const [tier, setTier] = useState<PolicyTier>(target.policy?.tier ?? "");
   const [twin, setTwin] = useState<PolicyTwin>(target.policy?.twin ?? "");
   const [busy, setBusy] = useState(false);
+  const Notice = twinNotice.useModule(loaded)?.InboxTwinNotice;
   useEffect(() => {
     if (target.policy) return;
     // the item's manager's rules: a rule of the same chat under another manager is not this one
@@ -94,14 +97,14 @@ export function PolicyDialog({ target, onClose }: { target: PolicyTarget; onClos
       ) : (
         <div className="flex flex-col gap-4">
           <p className="text-[12.5px] leading-relaxed text-ink-3">{t("inbox-policydialog.intro", { what: muteLine({ ...target.option, id: "", source: target.source, source_name: target.item?.account_name || policy?.source_name }) })}</p>
-          <InboxTwinNotice manager={ownerOf(target) ?? defaultManager} onNavigate={onClose} />
+          {Notice && <Notice manager={ownerOf(target) ?? defaultManager} onNavigate={onClose} />}
           <div className="flex flex-col gap-1.5">
             <span className="text-[12px] font-medium text-ink-2">{t("inbox-policydialog.tier")}</span>
-            <Segmented label={t("inbox-policydialog.tier")} value={tier} onChange={setTier} options={TIERS.map((v) => ({ v, label: policyTierName(v) }))} compact />
+            <Segmented label={t("inbox-policydialog.tier")} value={tier} onChange={setTier} options={TIERS.map((v) => ({ v, label: policyTierName(v) }))} compact wrap />
           </div>
           <div className="flex flex-col gap-1.5">
             <span className="text-[12px] font-medium text-ink-2">{t("inbox-policydialog.twin")}</span>
-            <Segmented label={t("inbox-policydialog.twin")} value={twin} onChange={setTwin} options={TWINS.map((v) => ({ v, label: policyTwinName(v) }))} compact />
+            <Segmented label={t("inbox-policydialog.twin")} value={twin} onChange={setTwin} options={TWINS.map((v) => ({ v, label: policyTwinName(v) }))} compact wrap />
             <p className="text-[11.5px] leading-relaxed text-ink-3">{t("inbox-policydialog.twin_note")}</p>
           </div>
         </div>

@@ -53,6 +53,7 @@ it("links the rule's manager to its switch while keeping rule editing available"
   twinEnabled = false;
   const onClose = vi.fn();
   act(() => root.render(<PolicyDialog target={{ option: chat, source: "lark", policy: policy({ tier: "fyi", manager: "example-manager" }) }} onClose={onClose} />));
+  await act(async () => vi.dynamicImportSettled());
   await flush();
   const link = document.querySelector<HTMLAnchorElement>('[role="dialog"] a[href$="#inbox-twin"]');
   expect(link?.getAttribute("href")).toContain("?tab=persona&manager=example-manager#inbox-twin");
