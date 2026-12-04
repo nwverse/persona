@@ -399,14 +399,16 @@ func TestRepliesAcrossLongAudio(t *testing.T) {
 
 The test skips unless `PERSONA_SLOW_TESTS=1`, and the skip message carries the reason.
 
-- **Who runs them**: the release build sets `PERSONA_SLOW_TESTS=1` for every server test it runs
-  (`scripts/release/build_hub_release.py`), and the test machine's canary sets it too. `scripts/test/server_test_env.py`
-  lets this one `PERSONA_*` variable through. Every other run (`go test ./...`, check-fast, CI shards, the deploy's
-  tests) skips them.
+- **Who runs them**: the hub's whole suite (`scripts/test/test-server.sh`, which deploys run) by default: its remote
+  command sets `PERSONA_SLOW_TESTS=${PERSONA_SLOW_TESTS:-1}`, written into the command because a local variable does not
+  travel over ssh, so a deploy needs no change and still runs everything (`PERSONA_SLOW_TESTS=0` leaves them out). The
+  release build sets it for every server test it runs (`scripts/release/build_hub_release.py`), and the test machine's
+  canary sets it too. `scripts/test/server_test_env.py` lets this one `PERSONA_*` variable through. Only `go test` run
+  directly (lanes, check-fast, CI shards) skips them.
 - **Running them yourself**: `PERSONA_SLOW_TESTS=1 go test -count=1 -run '<Test>' ./internal/<pkg>`, before merging
   a change to what a marked test covers.
 - **What stays in every run**: tests of a never-allowed failure (leaks, lost data, double sends, approval bypass) and
-  the best tests of each everyday path. Make those fast instead (fake time, smaller inputs).
+  the tests listed for each everyday path. Make those fast instead (fake time, smaller inputs).
 
 ## Bounded server package verification
 

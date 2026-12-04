@@ -50,6 +50,7 @@ type Node struct {
 	segmentAuth         segmentAuthLocks
 	runtimeUsage        runtimeUsageReports
 	runtimeItemsFlights runtimeItemsFlightGroup
+	runtimeBackfillGate runtimeReadGate // yields bulk runtime backfills to foreground reads/watches (runtime_read_sched.go)
 	// usageDirs resolves the directories the usage names, while this connection's manager keeps them (usage_dirs.go).
 	usageDirs usageDirsOn
 
@@ -279,14 +280,14 @@ type Node struct {
 	ttft                turnTTFTTracker
 	toolViews           toolViewTracker
 	// profileSeedMu orders a new/empty assistant profile's hook seed across concurrent starts of one launcher.
-	profileSeedMu   sync.Mutex
-	hooks           *hookTurns  // per-session turn counters from Persona's hooks (hookturn.go)
-	live            liveReplies // the replies Claude is showing, from its MessageDisplay hook (livereply.go)
-	bgWait          bgWatch     // whether background commands only wait (bgwait.go)
-	codices         *codexRegistry
-	codexQueues     *codexQueueCache          // short-TTL app-server queue text projection (#21867)
-	codexHooks      map[string]codexHookState // session -> last observation, under mu
-	codexHookPanes  map[string]string         // pane -> observed Codex session, under mu
+	profileSeedMu  sync.Mutex
+	hooks          *hookTurns  // per-session turn counters from Persona's hooks (hookturn.go)
+	live           liveReplies // the replies Claude is showing, from its MessageDisplay hook (livereply.go)
+	bgWait         bgWatch     // whether background commands only wait (bgwait.go)
+	codices        *codexRegistry
+	codexQueues    *codexQueueCache          // short-TTL app-server queue text projection (#21867)
+	codexHooks     map[string]codexHookState // session -> last observation, under mu
+	codexHookPanes map[string]string         // pane -> observed Codex session, under mu
 
 	// Injectable daemon lifecycle command; nil uses the installed Codex CLI.
 	codexDaemonRestart func(context.Context, string) error

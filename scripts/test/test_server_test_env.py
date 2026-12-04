@@ -426,8 +426,9 @@ class ServerTestEnvironmentTests(unittest.TestCase):
                                                for pattern in PARTITIONS.patterns(node_tests, PARTITIONS.PACKAGES[NODE])]
             for index, (args, expected, expected_listing, extra) in enumerate((
                 ([], whole, listing, {}),
+                # the slow tests run unless the caller turns them off
                 (["-run", "TestFixture", "./internal/example"],
-                 [[*flags, "-run", "TestFixture", "./internal/example"]], [], {}),
+                 [[*flags, "-run", "TestFixture", "./internal/example"]], [], {"PERSONA_SLOW_TESTS": "0"}),
                 ([], whole, listing, {"FAKE_GO_EXIT": "19"}),
             )):
                 runs = root / f"go-runs-{index}"
@@ -493,7 +494,9 @@ class ServerTestEnvironmentTests(unittest.TestCase):
                         # the pinned Bun lives in the hub user's ~/.local/bin, which a non-interactive shell may lack (#1947)
                         self.assertIn(str(remote / ".local/bin"), child["PATH"].split(os.pathsep))
                         self.assertEqual({key for key in child if key.startswith(("PERSONA_"))},
-                                         {"PERSONA_TEST_DATABASE_URL"})
+                                         {"PERSONA_TEST_DATABASE_URL", "PERSONA_SLOW_TESTS"})
+                        # the hub's whole suite includes the slow tests (testkit.Slow) by default
+                        self.assertEqual(child["PERSONA_SLOW_TESTS"], extra.get("PERSONA_SLOW_TESTS", "1"))
                         self.assertEqual(urlsplit(child["PERSONA_TEST_DATABASE_URL"]).path, "/persona_test")
                         self.assertEqual(urlsplit(child["PERSONA_TEST_DATABASE_URL"]).netloc,
                                          "user:synthetic@localhost")
@@ -503,7 +506,8 @@ class ServerTestEnvironmentTests(unittest.TestCase):
                         self.assertFalse(Path(child["HOME"]).exists())
                         self.assertFalse(any(str(profile) in value for value in child.values()))
                     cache_env = json.loads(cache_capture.read_text())
-                    self.assertFalse(any(key.startswith(("PERSONA_", "PG")) for key in cache_env))
+                    self.assertFalse(any(key.startswith(("PERSONA_", "PG")) and key not in ISOLATION.TEST_SWITCHES
+                                         for key in cache_env))
                     self.assertNotIn("synthetic-live-token", result.stdout + result.stderr)
                     self.assertNotIn("synthetic-live-password", result.stdout + result.stderr)
                     self.assertNotIn("postgres://", result.stdout + result.stderr)
