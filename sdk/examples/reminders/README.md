@@ -18,8 +18,10 @@ off it sends nothing, so the mute works even on a hub that does not yet enforce 
 `always_send` setting makes the runner call the hub anyway; a enforcing hub then answers
 `{"sent": false, "reason": "muted"}`, which the run line records. The `slow_seconds` setting makes both runners wait
 before their work; the end-to-end check uses a 20-second wait on the durable `check` job to interrupt a run and
-observe its retry with the same run id and attempt 2. These are ordinary configuration fields, not test knobs in
-product code.
+observe its retry with the same run id and attempt 2. If the run's context is cancelled during that wait (the host
+stops the program or cancels the call), the runner returns the context error before sending an alert or appending a
+line, so the host records the occurrence as interrupted and retries the durable job instead of treating it as a
+successful run. These are ordinary configuration fields, not test knobs in product code.
 
 ## runs.jsonl
 
@@ -35,7 +37,7 @@ are oldest first; the file holds at most the last 500 and is replaced through a 
 | `attempt` | always | The dispatch attempt, 1–3 for a durable job's retries. |
 | `received_at` | always | When the runner entered, before the `slow_seconds` wait. |
 | `finished_at` | always | When the run finished recording, after the alert handoff attempt. |
-| `notify_ms` | An alert was attempted | Milliseconds spent in `POST /api/v1/notify` (the alert handoff number). |
+| `notify_ms` | An alert was attempted | Milliseconds spent in `POST /api/v1/notify` (the alert handoff number). The key is always written on an attempted alert, including `0` for a handoff that took under a millisecond. |
 | `sent` | An alert was attempted | The hub's `sent` decision; `false` is written explicitly. |
 | `reason` | The hub gave one | The hub's decision reason, for example `muted`. |
 

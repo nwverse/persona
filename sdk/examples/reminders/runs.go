@@ -20,8 +20,9 @@ const maxRunLines = 500
 // identity, due time and attempt (a durable retry repeats Run with a higher Attempt). ReceivedAt is when the runner
 // entered, before the test-only slow wait; FinishedAt is after the alert handoff was attempted. NotifyMS is the
 // time spent in the hub's POST /api/v1/notify call (the alert handoff number, separate from the run's own duration).
-// Sent and Reason are the hub's decision when an alert was attempted: Sent is a pointer so a false decision is
-// written as `"sent":false`; Reason is the hub's reason, for example "muted".
+// It is a pointer so an attempted handoff that took under a millisecond still serializes `"notify_ms":0`; the key is
+// omitted only when no alert was attempted. Sent and Reason are the hub's decision when an alert was attempted:
+// Sent is a pointer so a false decision is written as `"sent":false`; Reason is the hub's reason, for example "muted".
 type RunRecord struct {
 	Job        string    `json:"job"`
 	Run        string    `json:"run"`
@@ -29,7 +30,7 @@ type RunRecord struct {
 	Attempt    int       `json:"attempt"`
 	ReceivedAt time.Time `json:"received_at"`
 	FinishedAt time.Time `json:"finished_at"`
-	NotifyMS   int64     `json:"notify_ms,omitempty"`
+	NotifyMS   *int64    `json:"notify_ms,omitempty"`
 	Sent       *bool     `json:"sent,omitempty"`
 	Reason     string    `json:"reason,omitempty"`
 }

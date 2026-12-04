@@ -136,7 +136,11 @@ func (r *reminders) runJob(ctx context.Context, hub *ext.Hub, p wire.ScheduleRun
 		Attempt:    p.Attempt,
 		ReceivedAt: time.Now().UTC(),
 	}
-	r.waitSlow(ctx)
+	// A cancelled or timed-out wait ends the occurrence as an interrupted run: return the context error before any
+	// alert handoff or run line, so the durable scheduler retries the same run id instead of recording a success.
+	if err := r.waitSlow(ctx); err != nil {
+		return wire.ScheduleRunResult{}, err
+	}
 
 	var alertErr error
 	if alert && r.alertAllowed() {
@@ -160,13 +164,14 @@ func (r *reminders) alertAllowed() bool {
 	return r.cfg.AlwaysSend || r.init.On(pointNotificationCategories, categoryStretch)
 }
 
-// sendStretchAlert times the hub handoff (POST /api/v1/notify) and returns the elapsed milliseconds together with
-// the hub's sent decision and reason. The SDK client uses the extension's scoped hub credentials delivered in the
-// process environment (PERSONA_HUB_URL / PERSONA_HUB_TOKEN).
-func (r *reminders) sendStretchAlert(ctx context.Context, hub *ext.Hub) (int64, *bool, string, error) {
+// sendStretchAlert times the hub handoff (POST /api/v1/notify) and returns the elapsed milliseconds as a pointer
+// (so a sub-millisecond call is recorded as `"notify_ms":0` rather than omitted), together with the hub's sent
+// decision and reason. The SDK client uses the extension's scoped hub credentials delivered in the process
+// environment (PERSONA_HUB_URL / PERSONA_HUB_TOKEN).
+func (r *reminders) sendStretchAlert(ctx context.Context, hub *ext.Hub) (*int64, *bool, string, error) {
 	client, err := hub.HTTPClient()
 	if err != nil {
-		return 0, nil, "", err
+		return nil, nil, "", err
 	}
 	start := time.Now()
 	res, err := client.SendNotify(ctx, ext.NotifyRequest{
@@ -176,23 +181,29 @@ func (r *reminders) sendStretchAlert(ctx context.Context, hub *ext.Hub) (int64, 
 	})
 	notifyMS := time.Since(start).Milliseconds()
 	if err != nil {
-		return notifyMS, nil, "", err
+		return &notifyMS, nil, "", err
 	}
 	sent := res.Sent
-	return notifyMS, &sent, res.Reason, nil
+	return &notifyMS, &sent, res.Reason, nil
 }
 
-// waitSlow sleeps the configured test-only delay, returning early when the run's context ends (the host stopping
-// the program or cancelling the call).
-func (r *reminders) waitSlow(ctx context.Context) {
+// waitSlow sleeps the configured test-only delay and returns nil when the full delay elapsed. It returns the
+// context error as soon as the run's context ends (the host stopping the program or cancelling the call), including
+// a context already cancelled before the run started; the caller stops without sending an alert or recording a run.
+func (r *reminders) waitSlow(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	seconds := r.cfg.SlowSeconds
 	if seconds <= 0 {
-		return
+		return nil
 	}
 	timer := time.NewTimer(time.Duration(seconds) * time.Second)
 	defer timer.Stop()
 	select {
 	case <-timer.C:
+		return nil
 	case <-ctx.Done():
+		return ctx.Err()
 	}
 }

@@ -2,14 +2,17 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -192,15 +195,31 @@ func TestScheduleRunsAppendLinesAndSendAlert(t *testing.T) {
 	if stretch.Sent == nil || !*stretch.Sent {
 		t.Fatalf("stretch sent decision: %+v", stretch.Sent)
 	}
-	if stretch.NotifyMS < 0 {
-		t.Fatalf("notify_ms negative: %d", stretch.NotifyMS)
+	if stretch.NotifyMS == nil {
+		t.Fatalf("stretch attempted an alert but notify_ms is absent: %+v", stretch)
+	}
+	if *stretch.NotifyMS < 0 {
+		t.Fatalf("notify_ms negative: %d", *stretch.NotifyMS)
+	}
+	// The raw JSON line must carry the notify_ms key whenever an alert was attempted, including a sub-millisecond
+	// handoff that serializes the value 0 (the struct round-trip alone cannot distinguish a missing key from 0).
+	rawStretch := rawRunLine(t, h.dataDir, stretch.Run)
+	if !strings.Contains(rawStretch, `"notify_ms":`) {
+		t.Fatalf("stretch raw line omits notify_ms: %s", rawStretch)
+	}
+	if !strings.Contains(rawStretch, `"sent":true`) {
+		t.Fatalf("stretch raw line omits the sent decision: %s", rawStretch)
 	}
 	check := recs[1]
 	if check.Job != jobCheck || check.Run != "20261205T090000Z-bbbbbb" || check.Attempt != 1 {
 		t.Fatalf("check line identity: %+v", check)
 	}
-	if check.Sent != nil || check.NotifyMS != 0 || check.Reason != "" {
+	if check.Sent != nil || check.NotifyMS != nil || check.Reason != "" {
 		t.Fatalf("check must not attempt an alert: %+v", check)
+	}
+	rawCheck := rawRunLine(t, h.dataDir, check.Run)
+	if strings.Contains(rawCheck, "notify_ms") || strings.Contains(rawCheck, `"sent"`) || strings.Contains(rawCheck, "reason") {
+		t.Fatalf("check raw line must omit alert handoff fields: %s", rawCheck)
 	}
 
 	calls := h.hub.notifyCalls()
@@ -232,7 +251,7 @@ func TestStretchCategoryMuteAndAlwaysSend(t *testing.T) {
 		if len(recs) != 1 {
 			t.Fatalf("want one line, got %d", len(recs))
 		}
-		if recs[0].Sent != nil || recs[0].NotifyMS != 0 {
+		if recs[0].Sent != nil || recs[0].NotifyMS != nil {
 			t.Fatalf("no alert must be attempted: %+v", recs[0])
 		}
 		if calls := h.hub.notifyCalls(); len(calls) != 0 {
@@ -261,8 +280,11 @@ func TestStretchCategoryMuteAndAlwaysSend(t *testing.T) {
 		if rec.Reason != "muted" {
 			t.Fatalf("reason %q, want muted", rec.Reason)
 		}
-		if rec.NotifyMS < 0 {
-			t.Fatalf("notify_ms negative: %d", rec.NotifyMS)
+		if rec.NotifyMS == nil {
+			t.Fatalf("forced alert attempted but notify_ms is absent: %+v", rec)
+		}
+		if *rec.NotifyMS < 0 {
+			t.Fatalf("notify_ms negative: %d", *rec.NotifyMS)
 		}
 		calls := h.hub.notifyCalls()
 		if len(calls) != 1 || calls[0].Body["category"] != "stretch" {
@@ -307,6 +329,123 @@ func TestSlowSecondsIsWaited(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed < 900*time.Millisecond {
 		t.Fatalf("slow_seconds=1 waited only %v", elapsed)
+	}
+}
+
+// A cancelled run must stop before the alert handoff and before appending a run line: the runner returns the
+// context error so the durable scheduler records the occurrence interrupted and retries the same run id, and the
+// sample leaves no runs.jsonl record or notify call. This holds the regression where waitSlow swallowed ctx.Done
+// and runJob fell through to append and returned success.
+func TestRunJobCancelledStopsBeforeSideEffects(t *testing.T) {
+	params := func(job, run string, attempt int) wire.ScheduleRunParams {
+		return wire.ScheduleRunParams{
+			Contribution: wire.ScheduleContributionID(job),
+			Run:          run,
+			Due:          time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC),
+			Attempt:      attempt,
+			Language:     "en",
+			TimeZone:     "Asia/Shanghai",
+		}
+	}
+
+	t.Run("already cancelled context writes no record and no alert", func(t *testing.T) {
+		dataDir := t.TempDir()
+		log := OpenRunLog(dataDir)
+		hub := newFakeHub(t, `{"sent":true}`)
+		r := &reminders{
+			cfg:  sampleConfig{SlowSeconds: maxSlowSeconds},
+			runs: log,
+			init: &ext.Init{InitializeParams: wire.InitializeParams{
+				Active: map[string][]string{"notification_categories": {categoryStretch}},
+			}},
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, err := r.runStretch(ctx, (*ext.Hub)(nil), params(jobStretch, "run-cancelled-already", 1))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled stretch run error = %v, want context.Canceled", err)
+		}
+		if recs, err := log.Records(); err != nil {
+			t.Fatal(err)
+		} else if len(recs) != 0 {
+			t.Fatalf("cancelled run wrote %d records: %+v", len(recs), recs)
+		}
+		if calls := hub.notifyCalls(); len(calls) != 0 {
+			t.Fatalf("cancelled run made %d notify calls: %+v", len(calls), calls)
+		}
+		if _, err := os.Stat(log.Path()); !os.IsNotExist(err) {
+			t.Fatalf("runs.jsonl should not be created for a cancelled run, stat error: %v", err)
+		}
+	})
+
+	t.Run("cancelled during the slow wait returns promptly with no record", func(t *testing.T) {
+		dataDir := t.TempDir()
+		log := OpenRunLog(dataDir)
+		r := &reminders{cfg: sampleConfig{SlowSeconds: maxSlowSeconds}, runs: log}
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			cancel()
+		}()
+
+		start := time.Now()
+		_, err := r.runCheck(ctx, nil, params(jobCheck, "run-cancelled-midwait", 2))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("mid-wait cancellation error = %v, want context.Canceled", err)
+		}
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("cancelled wait took %v to return", elapsed)
+		}
+		if recs, err := log.Records(); err != nil {
+			t.Fatal(err)
+		} else if len(recs) != 0 {
+			t.Fatalf("cancelled check wrote %d records: %+v", len(recs), recs)
+		}
+	})
+}
+
+// notify_ms is a pointer on RunRecord so an attempted alert whose handoff took under a millisecond still serializes
+// the key as 0; the key is absent only for runs that did not attempt an alert. The raw JSON is asserted because a
+// decode into the struct cannot tell a missing key from a zero value.
+func TestRunRecordNotifyMSKeyPresence(t *testing.T) {
+	zeroMS := int64(0)
+	sent := true
+	attempted, err := json.Marshal(RunRecord{
+		Job:        jobStretch,
+		Run:        "run-zero-notify-ms",
+		Due:        time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC),
+		Attempt:    1,
+		ReceivedAt: time.Date(2026, 12, 5, 9, 0, 1, 204_000_000, time.UTC),
+		FinishedAt: time.Date(2026, 12, 5, 9, 0, 1, 205_000_000, time.UTC),
+		NotifyMS:   &zeroMS,
+		Sent:       &sent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := string(attempted)
+	if !strings.Contains(raw, `"notify_ms":0`) {
+		t.Fatalf("an attempted alert with 0 ms must encode notify_ms: %s", raw)
+	}
+	if !strings.Contains(raw, `"sent":true`) {
+		t.Fatalf("the sent decision must be encoded: %s", raw)
+	}
+
+	check, err := json.Marshal(RunRecord{
+		Job:        jobCheck,
+		Run:        "run-check-no-alert",
+		Due:        time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC),
+		Attempt:    1,
+		ReceivedAt: time.Now().UTC(),
+		FinishedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRaw := string(check)
+	if strings.Contains(checkRaw, "notify_ms") || strings.Contains(checkRaw, `"sent"`) || strings.Contains(checkRaw, "reason") {
+		t.Fatalf("a run with no alert attempt must omit handoff fields: %s", checkRaw)
 	}
 }
 
@@ -523,4 +662,30 @@ func (h *sampleHarness) records() []RunRecord {
 		h.t.Fatalf("read runs.jsonl: %v", err)
 	}
 	return recs
+}
+
+// rawRunLine returns the raw runs.jsonl line for the given run id, so tests can assert on the exact JSON keys
+// (for example that a zero notify_ms is present) rather than only the decoded struct.
+func rawRunLine(t *testing.T, dataDir, runID string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dataDir, "runs.jsonl"))
+	if err != nil {
+		t.Fatalf("read runs.jsonl: %v", err)
+	}
+	for _, line := range bytes.Split(raw, []byte{'\n'}) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var head struct {
+			Run string `json:"run"`
+		}
+		if err := json.Unmarshal(line, &head); err != nil {
+			t.Fatalf("parse runs.jsonl line: %v", err)
+		}
+		if head.Run == runID {
+			return string(line)
+		}
+	}
+	t.Fatalf("no runs.jsonl line for run %q", runID)
+	return ""
 }
