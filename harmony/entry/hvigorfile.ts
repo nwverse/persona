@@ -30,9 +30,10 @@ function registerMainCoreWire(node: HvigorNode): void {
   const entry = node.getNodeDir().getPath();
   const wire = join(entry, 'src/main/ets/core/rustcore/Wire.ts');
   const generated = join(entry, 'src/main/ets/generated');
+  const postDeps = ['default@PreBuild', 'ohosTest@PreBuild'].filter(name => !!node.getTaskByName(name));
   node.registerTask({
     name: 'prepareMainCoreWire',
-    postDependencies: ['default@PreBuild'],
+    postDependencies: postDeps,
     input(input) {
       input.files([wire, join(entry, 'hvigorfile.ts')]);
     },
@@ -49,25 +50,23 @@ function registerNativeReplay(node: HvigorNode): void {
   const entry = node.getNodeDir().getPath();
   const root = resolve(entry, '../..');
   const wire = join(entry, 'src/main/ets/core/rustcore/Wire.ts');
-  const mainGenerated = join(entry, 'src/main/ets/generated');
   const generated = join(entry, 'src/ohosTest/ets/generated');
   const fixtures = join(root, 'spec/fixtures/continuity');
   const packager = join(root, 'native/app-core/scripts/package-ohos-fixtures.py');
   const resources = join(entry, 'src/ohosTest/resources/rawfile/core-fixtures');
   node.registerTask({
     name: 'prepareNativeCoreReplay',
+    dependencies: ['prepareMainCoreWire'],
     postDependencies: ['ohosTest@PreBuild'],
     input(input) {
       input.files([wire, packager, join(entry, 'hvigorfile.ts')]);
       input.files(readdirSync(fixtures).filter(file => file.endsWith('.json')).map(file => join(fixtures, file)));
     },
     output(output) {
-      output.files([join(mainGenerated, 'Wire.js'), join(mainGenerated, 'Wire.d.ts')]);
       output.files([join(generated, 'Wire.js'), join(generated, 'Wire.d.ts')]);
       output.files([join(resources, 'continuity.json'), join(resources, 'manifest.json')]);
     },
     run() {
-      emitCoreWireCodec(wire, mainGenerated);
       emitCoreWireCodec(wire, generated);
       execFileSync('python3', ['-I', packager, '--fixtures', fixtures, '--output', resources], { stdio: 'inherit' });
     },
@@ -78,7 +77,9 @@ const nativeReplay: HvigorPlugin = {
   pluginId: 'persona-native-core-replay',
   apply(node) {
     node.afterNodeEvaluate(target => {
-      if (target.getTaskByName('default@PreBuild')) registerMainCoreWire(target);
+      if (target.getTaskByName('default@PreBuild') || target.getTaskByName('ohosTest@PreBuild')) {
+        registerMainCoreWire(target);
+      }
       if (target.getTaskByName('ohosTest@PreBuild')) registerNativeReplay(target);
     });
   },

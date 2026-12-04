@@ -610,6 +610,460 @@ test('All 39 shared continuity fixtures (95 steps) pass through CoreContinuityDr
   });
 });
 
+test('Regression 1: fetch_after HTTP failure in rustcore mode releases fillRunning gate for subsequent gap recovery', { timeout: 60_000 }, async (context) => {
+  await withHostReplay(context, async (core, tracker) => {
+    const factory = createHostReplayContinuityFactory(core, tracker);
+    let failNextAfter = true;
+    const afterCalls = [];
+    const errors = [];
+    const published = [];
+
+    const model = new TranscriptModel(
+      { machine: 'm-fill', session: 's-fill', id: 's-fill' },
+      {
+        async call(path) {
+          if (path.includes('after_seq=')) {
+            afterCalls.push(path);
+            if (failNextAfter) {
+              failNextAfter = false;
+              throw new Error('fill_network_down');
+            }
+            return {
+              items: [
+                { id: '2#0', seq: 2, role: 'assistant', kind: 'text', text: 'filled 2' },
+                { id: '3#0', seq: 3, role: 'assistant', kind: 'text', text: 'filled 3' }
+              ],
+              history: 'h-fill',
+              from_seq: 1,
+              to_seq: 3
+            };
+          }
+          return {
+            items: [{ id: '1#0', seq: 1, role: 'user', kind: 'text', text: 'root 1' }],
+            history: 'h-fill',
+            to_seq: 1,
+            has_more: false
+          };
+        },
+        transport: { send() {} }
+      },
+      { async get() { return ''; }, async put() {} },
+      'fill-err-key',
+      (items) => published.push(items),
+      (err) => errors.push(err.message),
+      undefined,
+      undefined,
+      true,
+      { continuityCoreFactory: factory }
+    );
+
+    try {
+      await model.open();
+      assert.equal(model.continuityMode, 'rustcore');
+
+      // Gap push #1 -> fetch_after fails
+      model.receive({
+        type: 'items',
+        machine_id: 'm-fill',
+        session_id: 's-fill',
+        items: [{ id: '3#0', seq: 3, role: 'assistant', kind: 'text', text: 'gap 3' }],
+        history: 'h-fill',
+        from_seq: 2,
+        to_seq: 3
+      });
+      for (let i = 0; i < 30 && errors.length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.deepEqual(errors, ['fill_network_down']);
+      assert.equal(afterCalls.length, 1);
+
+      // Gap push #2 -> fetch_after MUST NOT be deadlocked by fillRunning
+      model.receive({
+        type: 'items',
+        machine_id: 'm-fill',
+        session_id: 's-fill',
+        items: [{ id: '4#0', seq: 4, role: 'assistant', kind: 'text', text: 'gap 4' }],
+        history: 'h-fill',
+        from_seq: 3,
+        to_seq: 4
+      });
+      for (let i = 0; i < 30 && !published.at(-1).some((item) => item.seq === 2); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(afterCalls.length, 2);
+      assert.deepEqual(published.at(-1).map((i) => i.seq), [1, 2, 3, 4]);
+    } finally {
+      await model.close();
+      await tracker.whenSettled();
+    }
+  });
+});
+
+test('Regression 2: WS items push arriving during async latest() ack window does not leave stale unanchoredReducer freezing future patches', { timeout: 60_000 }, async (context) => {
+  await withHostReplay(context, async (core, tracker) => {
+    const baseFactory = createHostReplayContinuityFactory(core, tracker);
+    let delayNextAck = false;
+    let releaseAck = null;
+
+    const delayingFactory = () => {
+      const inner = baseFactory();
+      let wrappedHost = null;
+      return {
+        open(host) {
+          wrappedHost = {
+            changed: (version) => {
+              if (delayNextAck) {
+                delayNextAck = false;
+                new Promise((resolve) => { releaseAck = resolve; }).then(() => host.changed(version));
+                return;
+              }
+              host.changed(version);
+            },
+            changedChat: host.changedChat,
+            run: (effect) => host.run(effect)
+          };
+          inner.open(wrappedHost);
+        },
+        dispatch: (action) => inner.dispatch(action),
+        drain: (chat) => inner.drain(chat),
+        flush: (ms) => inner.flush(ms),
+        close: () => inner.close()
+      };
+    };
+
+    const published = [];
+    const calls = [];
+    let latestResolved = false;
+
+    const model = new TranscriptModel(
+      { machine: 'm-win', session: 's-win', id: 's-win' },
+      {
+        async call(path) {
+          calls.push(path);
+          if (path.includes('after_seq=1')) {
+            return {
+              items: [{ id: '2#0', seq: 2, role: 'assistant', kind: 'text', text: 'filled 2' }],
+              history: 'h-win',
+              from_seq: 1,
+              to_seq: 2
+            };
+          }
+          delayNextAck = true;
+          latestResolved = true;
+          return {
+            items: [{ id: '1#0', seq: 1, role: 'user', kind: 'text', text: 'root 1' }],
+            history: 'h-win',
+            to_seq: 1,
+            has_more: false
+          };
+        },
+        transport: { send() {} }
+      },
+      { async get() { return ''; }, async put() {} },
+      'win-key',
+      (items) => published.push(items),
+      (err) => { throw err; },
+      undefined,
+      undefined,
+      true,
+      { continuityCoreFactory: delayingFactory }
+    );
+
+    try {
+      const openPromise = model.open();
+      for (let i = 0; i < 40 && !releaseAck; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(latestResolved, true);
+      assert.equal(model.anchored, false, 'still awaiting latest() ack');
+
+      // WS push arrives right during the async latest() ack window (creates unanchoredReducer)
+      model.receive({
+        type: 'items',
+        machine_id: 'm-win',
+        session_id: 's-win',
+        items: [{ id: '3#0', seq: 3, role: 'assistant', kind: 'text', text: 'during ack' }],
+        history: 'h-win',
+        from_seq: 2,
+        to_seq: 3
+      });
+
+      // Release latest() ack
+      releaseAck();
+      await openPromise;
+      for (let i = 0; i < 40 && !calls.some((p) => p.includes('after_seq=1')); i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(model.anchored, true);
+      assert.ok(calls.some((p) => p.includes('after_seq=1')), 'push during ack window triggers catch-up fill');
+
+      // Subsequent Rust ChatPatch (seq 4) MUST NOT be frozen by stale unanchoredReducer
+      model.receive({
+        type: 'items',
+        machine_id: 'm-win',
+        session_id: 's-win',
+        items: [{ id: '4#0', seq: 4, role: 'assistant', kind: 'text', text: 'live after 4' }],
+        history: 'h-win',
+        from_seq: 3,
+        to_seq: 4
+      });
+      await model.continuityDriver.ack();
+      assert.ok(published.at(-1).some((i) => i.seq === 4 && i.text === 'live after 4'), 'future patches publish cleanly');
+    } finally {
+      await model.close();
+      await tracker.whenSettled();
+    }
+  });
+});
+
+test('Regression 3: back-to-back WS frames on a new history before async drain keep FIFO order and never double-reset historyEpoch', { timeout: 60_000 }, async (context) => {
+  await withHostReplay(context, async (core, tracker) => {
+    const factory = createHostReplayContinuityFactory(core, tracker);
+    let latestCalls = 0;
+    const published = [];
+
+    const model = new TranscriptModel(
+      { machine: 'm-fifo', session: 's-fifo', id: 's-fifo' },
+      {
+        async call() {
+          latestCalls++;
+          return {
+            items: [{ id: '1#0', seq: 1, role: 'user', kind: 'text', text: 'h1 item' }],
+            history: 'h1',
+            to_seq: 1,
+            has_more: false
+          };
+        },
+        transport: { send() {} }
+      },
+      { async get() { return ''; }, async put() {} },
+      'fifo-key',
+      (items) => published.push(items),
+      (err) => { throw err; },
+      undefined,
+      undefined,
+      true,
+      { continuityCoreFactory: factory }
+    );
+
+    try {
+      await model.open();
+      assert.equal(model.history(), 'h1');
+
+      // Send two back-to-back WS frames for new history h2 synchronously before host_replay drains frame 1
+      model.receive({
+        type: 'items',
+        machine_id: 'm-fifo',
+        session_id: 's-fifo',
+        items: [{ id: '1#0', seq: 1, role: 'user', kind: 'text', text: 'h2 first' }],
+        history: 'h2',
+        from_seq: 0,
+        to_seq: 1
+      });
+      model.receive({
+        type: 'items',
+        machine_id: 'm-fifo',
+        session_id: 's-fifo',
+        items: [{ id: '2#0', seq: 2, role: 'assistant', kind: 'text', text: 'h2 second' }],
+        history: 'h2',
+        from_seq: 1,
+        to_seq: 2
+      });
+
+      for (let i = 0; i < 40 && published.at(-1).length < 2; i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await model.continuityDriver.ack();
+      assert.equal(model.history(), 'h2');
+      assert.deepEqual(published.at(-1).map((i) => i.text), ['h2 first', 'h2 second']);
+      assert.equal(latestCalls, 1, 'back-to-back h2 frames did not trigger spurious latest()');
+    } finally {
+      await model.close();
+      await tracker.whenSettled();
+    }
+  });
+});
+
+test('Regression 4: older() and unfold() wait cleanly when changed(ack) arrives before effects TSFN, and propagate HTTP rejections without unhandled rejections', { timeout: 60_000 }, async (context) => {
+  await withHostReplay(context, async (core, tracker) => {
+    const baseFactory = createHostReplayContinuityFactory(core, tracker);
+    let reorderNextStep = false;
+
+    const reorderedFactory = () => {
+      const inner = baseFactory();
+      let wrappedHost = null;
+      let deferredEffects = [];
+      return {
+        open(host) {
+          wrappedHost = {
+            changed: (version) => {
+              host.changed(version);
+              if (deferredEffects.length > 0) {
+                const toDeliver = deferredEffects.splice(0, deferredEffects.length);
+                setTimeout(() => {
+                  for (const eff of toDeliver) host.run(eff);
+                }, 15);
+              }
+            },
+            changedChat: host.changedChat,
+            run: (effect) => {
+              if (reorderNextStep) {
+                deferredEffects.push(effect);
+                return;
+              }
+              host.run(effect);
+            }
+          };
+          inner.open(wrappedHost);
+        },
+        dispatch: (action) => inner.dispatch(action),
+        drain: (chat) => inner.drain(chat),
+        flush: (ms) => inner.flush(ms),
+        close: () => inner.close()
+      };
+    };
+
+    let failOlder = false;
+    let failRange = false;
+    const published = [];
+    const model = new TranscriptModel(
+      { machine: 'm-ooo', session: 's-ooo', id: 's-ooo' },
+      {
+        async call(path) {
+          if (path.includes('before_seq=')) {
+            if (failOlder) throw new Error('older_boom');
+            return { items: [{ id: '1#0', seq: 1, role: 'user', kind: 'text', text: 'older 1' }], history: 'h-ooo', has_more: false };
+          }
+          if (path.includes('from_seq=')) {
+            if (failRange) throw new Error('range_boom');
+            return { items: [{ id: '2#0', seq: 2, kind: 'tool_use', tool_name: 'Read', tool_use_id: 'tu-2' }], more: false };
+          }
+          return {
+            items: [
+              { id: 'fold:2#0', seq: 2, kind: 'fold', fold: { through_seq: 2, through_id: '2#0', tools: 1, thoughts: 0 } },
+              { id: '3#0', seq: 3, role: 'assistant', kind: 'text', text: 'latest 3' }
+            ],
+            history: 'h-ooo',
+            to_seq: 3,
+            has_more: true
+          };
+        },
+        transport: { send() {} }
+      },
+      { async get() { return ''; }, async put() {} },
+      'ooo-key',
+      (items) => published.push(items),
+      (err) => { throw err; },
+      undefined,
+      undefined,
+      true,
+      { continuityCoreFactory: reorderedFactory }
+    );
+
+    try {
+      await model.open();
+
+      // 1. Reordered ack-before-effect older() failure -> MUST reject directly to caller (not return early!)
+      reorderNextStep = true;
+      failOlder = true;
+      await assert.rejects(model.older(), /older_boom/);
+      reorderNextStep = false;
+
+      // 2. Reordered ack-before-effect older() success -> MUST wait for late effect + HTTP before resolving
+      reorderNextStep = true;
+      failOlder = false;
+      await model.older();
+      reorderNextStep = false;
+      assert.deepEqual(published.at(-1).map((i) => i.seq), [1, 2, 3]);
+
+      // 3. Reordered ack-before-effect unfold() failure -> MUST reject directly to caller
+      reorderNextStep = true;
+      failRange = true;
+      await assert.rejects(model.unfold('fold:2#0'), /range_boom/);
+      reorderNextStep = false;
+
+      // 4. Reordered ack-before-effect unfold() success -> MUST wait for late effect + HTTP before resolving
+      reorderNextStep = true;
+      failRange = false;
+      await model.unfold('fold:2#0');
+      reorderNextStep = false;
+      assert.deepEqual(published.at(-1).map((i) => i.id), ['1#0', '2#0', '3#0']);
+    } finally {
+      await model.close();
+      await tracker.whenSettled();
+    }
+  });
+});
+
+test('Regression 5: CoreContinuityDriver ignores uninitialized patch.version===0 after chat switch and resolves/cleans ackWaiters on switch or dispatch throw', async () => {
+  let hostRef = null;
+  let drainCount = 0;
+  let throwOnSecondDispatch = false;
+  let dispatchCalls = 0;
+  let lastAckSeq = 0;
+  const stateChanges = [];
+
+  const driver = new CoreContinuityDriver('m-stale/s-stale', {
+    clientFactory: () => ({
+      open(host) { hostRef = host; },
+      dispatch(action) {
+        dispatchCalls++;
+        if (throwOnSecondDispatch && dispatchCalls === 2) {
+          throw new Error('synthetic_codec_error');
+        }
+        if (action.kind === 'ack') {
+          lastAckSeq = action.seq;
+          setTimeout(() => {
+            hostRef.changedChat(action.chat, lastAckSeq);
+          }, 5);
+        }
+        return true;
+      },
+      drain(_chat) {
+        drainCount++;
+        if (drainCount === 1) {
+          // Simulate stale global wake draining newly-switched activeChatId before OpenChat lands
+          return { version: 0, covered: 0, history: null, has_more: null, loaded_once: false, verified: false, acked: null, ops: [] };
+        }
+        return {
+          version: lastAckSeq || 1,
+          covered: 5,
+          history: 'h-real',
+          has_more: false,
+          loaded_once: true,
+          verified: false,
+          acked: lastAckSeq || 1,
+          ops: drainCount === 2 ? [{ kind: 'insert', index: 0, id: '5#0', json: '{"id":"5#0","seq":5,"kind":"text","text":"real"}' }] : []
+        };
+      },
+      flush() { return true; },
+      close() {}
+    }),
+    callbacks: {
+      onStateChanged: (state) => stateChanges.push(state)
+    }
+  });
+
+  const open1 = driver.openChat({ items: [], history: 'h-real', covered: 5, hasMore: false, loadedOnce: true });
+  // Fire stale global changed() BEFORE OpenChat drains (drain #1 returns patch.version === 0)
+  hostRef.changed(99);
+  assert.equal(stateChanges.length, 0, 'patch.version === 0 must be ignored');
+  assert.equal(driver.history, 'h-real', 'stale version===0 drain must not overwrite snapshot history');
+
+  // Switch activeChatId via a second openChat while open1 is pending -> open1 resolves false cleanly
+  const open2 = driver.openChat({ items: [], history: 'h-real', covered: 5, hasMore: false, loadedOnce: true });
+  await open1;
+  await open2;
+  assert.equal(stateChanges.length, 1);
+  assert.equal(driver.items[0].text, 'real');
+
+  // Synchronous dispatch throw must clean up ackWaiter without hanging
+  throwOnSecondDispatch = true;
+  dispatchCalls = 0;
+  await driver.latest({ items: [], history: 'h-real', toSeq: 5, hasMore: false });
+  driver.close();
+});
+
 test('Production wiring invariants: EntryAbility registers NativeCore continuity, CoreContinuityDriver stays NAPI-import-free and never calls flush()', () => {
   const readEts = (rel) => readFileSync(new URL('../entry/src/main/ets/' + rel, import.meta.url), 'utf8');
 

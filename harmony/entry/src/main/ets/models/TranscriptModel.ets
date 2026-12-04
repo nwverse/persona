@@ -77,6 +77,15 @@ interface OlderPage {
   turnStartedAt?: number;
 }
 
+interface EffectWaiter {
+  readonly epoch: number;
+  readonly gen: number;
+  attached: boolean;
+  readonly promise: Promise<void>;
+  resolve: () => void;
+  reject: (error: Error) => void;
+}
+
 // A visible conversation owns its subscription, paging and continuity state.
 export class TranscriptModel {
   /** Optional off-thread snapshot packer (bound to `packTranscriptSnapshot` in `EntryAbility`). */
@@ -88,19 +97,22 @@ export class TranscriptModel {
   private sync: TranscriptSync = new TranscriptSync(this.reducer);
   private readonly driver: CoreContinuityDriver;
   private unanchoredReducer: TranscriptReducer | null = null;
+  private pendingHistory: string | null = null;
+  private pendingAuthoritativeHistory: string | null = null;
   private historyEpoch: number = 0;
   private latestTailBranches: TailBranchSummary[] = [];
   private active: boolean = true;
   private historyReady: boolean = false;
   private fillRunning: boolean = false;
+  private fillOpId: number = 0;
   private bufferedOlder?: OlderPage;
   private warmedBefore: number = -1;
   private mergingOlder?: Promise<void>;
   private mergingEpoch: number = -1;
-  private activeOlderOp?: Promise<void>;
+  private receiveChain: Promise<void> = Promise.resolve();
+  private readonly pendingOlderWaiters: EffectWaiter[] = [];
+  private readonly activeFoldWaiters: Map<string, EffectWaiter> = new Map<string, EffectWaiter>();
   private readonly activeRangeOps: Map<string, Promise<void>> = new Map<string, Promise<void>>();
-  private nextEmitImmediate: boolean = true;
-  private suppressPendingHold: boolean = false;
   private refreshing: boolean = false;
   private opening: boolean = false;
   private lastVerifiedHistory: number = 0;
@@ -193,11 +205,38 @@ export class TranscriptModel {
           this.handleDriverEffect(request, foldId);
         },
         onRejected: (_reason: string): void => {
-          this.activeOlderOp = undefined;
-          this.activeRangeOps.clear();
+          this.settlePendingEffectWaiters();
         }
       }
     });
+  }
+  private effectiveHistory(): string | null {
+    return this.pendingHistory ?? this.currentHistory();
+  }
+  private createEffectWaiter(epoch: number, gen: number): EffectWaiter {
+    let resolveFn: () => void = () => {};
+    let rejectFn: (error: Error) => void = (_error: Error) => {};
+    const promise = new Promise<void>((resolve: () => void, reject: (error: Error) => void) => {
+      resolveFn = resolve;
+      rejectFn = reject;
+    });
+    return { epoch, gen, attached: false, promise, resolve: resolveFn, reject: rejectFn };
+  }
+  private settlePendingEffectWaiters(): void {
+    while (this.pendingOlderWaiters.length > 0) {
+      const waiter = this.pendingOlderWaiters.shift();
+      if (waiter) waiter.resolve();
+    }
+    this.activeFoldWaiters.forEach((waiter: EffectWaiter) => {
+      waiter.resolve();
+    });
+    this.activeFoldWaiters.clear();
+    this.activeRangeOps.clear();
+  }
+  private enqueueRustReceive(task: () => Promise<void>): Promise<void> {
+    const next = this.receiveChain.then(task);
+    this.receiveChain = next.catch(() => {});
+    return next;
   }
   private currentItems(): readonly TranscriptItem[] {
     return this.unanchoredReducer ? this.unanchoredReducer.items : this.driver.items;
@@ -235,12 +274,9 @@ export class TranscriptModel {
     this.unanchoredReducer = null;
   }
   private handleDriverStateChanged(): void {
-    if (!this.active) return;
-    if (this.unanchoredReducer !== null) return;
-    const immediate = this.nextEmitImmediate;
-    const bypassHold = this.suppressPendingHold;
-    if (this.historyReaders > 0 && !bypassHold) this.pendingItems = true;
-    else this.emit(immediate);
+    if (this.pendingHistory !== null && this.driver.history === this.pendingHistory) {
+      this.pendingHistory = null;
+    }
   }
   loadState(): TranscriptLoadState {
     return {
@@ -262,6 +298,7 @@ export class TranscriptModel {
   }
   private markAuthoritativeAnchored(): void {
     this.clearAutoRetryTimer();
+    this.clearUnanchoredOverlay();
     this._anchored = true;
     this.rewritingAnchoredHistory = false;
     this._partial = false;
@@ -479,12 +516,16 @@ export class TranscriptModel {
     return '/api/v1/sessions/' + segment(this.row.machine) + '/' + segment(this.row.session || this.row.id) + '/items?' + query;
   }
   private observeHistory(history?: string | null): boolean {
-    const current = this.currentHistory();
+    const current = this.effectiveHistory();
     if (!history || history === current) return false;
     if (current) this.clearLive();
+    this.pendingHistory = history;
+    this.pendingAuthoritativeHistory = null;
     this.publishedVersion = -1; this.cachedStamp = ''; this.publishedItems = []; this.bufferedOlder = undefined; this.warmedBefore = -1;
     this.unanchoredReducer = null;
     this.historyEpoch++;
+    this.fillOpId++;
+    this.settlePendingEffectWaiters();
     this.sync = new TranscriptSync(this.reducer);
     this.latestTailBranches = [];
     this.fillRunning = false;
@@ -511,15 +552,13 @@ export class TranscriptModel {
     return this.active && epoch === this.historyEpoch && gen === this.driver.generation;
   }
   private async cursorWasReplaced(batch: TranscriptBatch): Promise<boolean> {
-    const current = this.currentHistory();
+    const current = this.effectiveHistory();
     if (!current || !batch.history || batch.history === current) return false;
     if (!this.observeHistory(batch.history)) return false;
     // The cursor named a position in the old file. Clear its cache before attempting the replacement read.
     this.clearUnanchoredOverlay();
-    this.nextEmitImmediate = true;
-    this.suppressPendingHold = true;
     await this.driver.resetToHistory(batch.history ?? null);
-    this.suppressPendingHold = false;
+    this.pendingHistory = null;
     this.emit(true, true);
     return true;
   }
@@ -547,15 +586,12 @@ export class TranscriptModel {
         try {
           const snapshot = JSON.parse(cached) as TranscriptSnapshot;
           this.observeHistory(snapshot.history);
-          this.nextEmitImmediate = true;
-          this.suppressPendingHold = true;
           await this.driver.openChat(snapshot);
-          this.suppressPendingHold = false;
+          this.pendingHistory = null;
           this.lastPersistedPayload = cached;
           this.emit();
         } catch (_) {}
       } else if (this.currentRead(epoch, gen)) {
-        this.nextEmitImmediate = true;
         await this.driver.openChat(null);
       }
       if (!this.active) return;
@@ -576,7 +612,7 @@ export class TranscriptModel {
       const data = await this.repository.call(this.path('limit=80&lazy_images=1'));
       if (!this.active || gen !== this.driver.generation) return;
       // An unscoped latest page can still be current if a push established the same history in the meantime.
-      if (epoch !== this.historyEpoch && Wire.text(data, 'history') !== this.currentHistory()) { this.refreshAgain = true; return; }
+      if (epoch !== this.historyEpoch && Wire.text(data, 'history') !== this.effectiveHistory()) { this.refreshAgain = true; return; }
       const batch = this.batch(data);
       if (batch.fallback === true) {
         // Degraded fallback page: display items without anchoring, without clearing pageError,
@@ -590,17 +626,16 @@ export class TranscriptModel {
         this.scheduleAutoRetry();
         return;
       }
-      const hadUnanchoredGap = this.hasUnanchoredItemsAfter(batch.history ?? null, batch.toSeq ?? null);
+      const hadUnanchoredGapBefore = this.hasUnanchoredItemsAfter(batch.history ?? null, batch.toSeq ?? null);
       this.clearUnanchoredOverlay();
       this.observeHistory(batch.history);
       this.observeTailBranches(data, true);
       epoch = this.historyEpoch;
-      this.nextEmitImmediate = true;
-      this.suppressPendingHold = true;
       await this.driver.latest(batch);
-      this.suppressPendingHold = false;
-      if (hadUnanchoredGap) this.fillRequested = true;
       if (this.currentRead(epoch, gen)) {
+        this.pendingHistory = null;
+        const hadUnanchoredGapDuring = this.hasUnanchoredItemsAfter(batch.history ?? null, batch.toSeq ?? null);
+        if (hadUnanchoredGapBefore || hadUnanchoredGapDuring) this.fillRequested = true;
         this.lastVerifiedHistory = Date.now();
         this.historyReady = Wire.has(data, 'has_more');
         this.markAuthoritativeAnchored();
@@ -682,7 +717,10 @@ export class TranscriptModel {
     }
     const isReplace = Wire.text(data, 'type') === 'items_replace';
     const authoritativeReplay = isReplace || ((batch.backlog === true || batch.fromSeq === 0) && batch.moreAfter !== true);
-    if (!this._anchored && !authoritativeReplay) {
+    const followsInFlightReplay = !authoritativeReplay && !this._anchored &&
+      this.pendingAuthoritativeHistory !== null &&
+      batch.history === this.pendingAuthoritativeHistory;
+    if (!this._anchored && !authoritativeReplay && !followsInFlightReplay) {
       // Unanchored incremental WS push (whether cold or over cached history): display items without
       // clearing pageError, without stopping auto-retry, without advancing covered/loadedOnce,
       // without triggering fetch_after gap fill, and without disk persistence.
@@ -695,6 +733,9 @@ export class TranscriptModel {
     this.clearUnanchoredOverlay();
     const wasAnchored = this._anchored;
     const rewritten = this.observeHistory(batch.history);
+    if (authoritativeReplay) {
+      this.pendingAuthoritativeHistory = batch.history || this.effectiveHistory();
+    }
     if (rewritten) this.historyReady = batch.fromSeq === 0 || (batch.backlog === true && batch.hasMore !== undefined);
     if (wasAnchored && rewritten && batch.fromSeq === 0 && batch.moreAfter === true) {
       this.rewritingAnchoredHistory = true;
@@ -702,55 +743,59 @@ export class TranscriptModel {
     this.observeTailBranches(data, isReplace);
     const epoch = this.historyEpoch;
     const gen = this.driver.generation;
-    this.nextEmitImmediate = rewritten || isReplace;
-    this.suppressPendingHold = rewritten || isReplace;
     if (isReplace) {
       this.bufferedOlder = undefined; this.warmedBefore = -1;
       const done = this.driver.reloaded(batch.items, batch.history || null, batch.toSeq || null, batch.hasMore === true);
       if (this.driver.usesRustCore) {
-        done.then(() => {
-          this.suppressPendingHold = false;
+        void this.enqueueRustReceive(async (): Promise<void> => {
+          await done;
           if (!this.currentRead(epoch, gen)) return;
+          this.pendingHistory = null;
+          this.pendingAuthoritativeHistory = null;
+          if (this.hasUnanchoredItemsAfter(batch.history || null, batch.toSeq ?? null)) {
+            this.fillRequested = true;
+          }
           this.markAuthoritativeAnchored();
           this.clearLiveToolsIfTurnEnded(batch.items, batch.backlog === true, previouslyCovered);
           this.emit(true);
-        }).catch((error: Error) => { if (this.active) this.failure(error); });
+          if (this.fillRequested && !this.fillRunning) {
+            this.fillRequested = false;
+            this.driver.continueFill().catch((error: Error) => { if (this.currentRead(epoch, gen)) this.failure(error); });
+          }
+        }).catch((error: Error) => { if (this.currentRead(epoch, gen)) this.failure(error); });
       } else {
-        this.suppressPendingHold = false;
+        this.pendingHistory = null;
+        this.pendingAuthoritativeHistory = null;
         this.markAuthoritativeAnchored();
         this.clearLiveToolsIfTurnEnded(batch.items, batch.backlog === true, previouslyCovered);
         this.emit(true);
       }
       return;
     }
+    if (rewritten) {
+      void this.driver.fillFailed();
+      void this.driver.olderFailed();
+    }
+    const pushedDone = this.driver.pushed(batch);
     if (this.driver.usesRustCore) {
-      const dispatchDone = (async (): Promise<void> => {
-        if (rewritten) {
-          await this.driver.fillFailed();
-          await this.driver.olderFailed();
-        }
-        await this.driver.pushed(batch);
-      })();
-      dispatchDone.then(() => {
-        this.suppressPendingHold = false;
+      void this.enqueueRustReceive(async (): Promise<void> => {
+        await pushedDone;
         if (!this.currentRead(epoch, gen)) return;
+        this.pendingHistory = null;
         if (this.driver.hasItemsPastCovered()) this.fillRequested = true;
         if (authoritativeReplay && !this.fillRunning && !this.driver.hasItemsPastCovered() && !this.rewritingAnchoredHistory) {
+          this.pendingAuthoritativeHistory = null;
           this.markAuthoritativeAnchored();
         }
         this.clearLiveToolsIfTurnEnded(batch.items, batch.backlog === true, previouslyCovered);
         if (this.historyReaders > 0 && !rewritten) this.pendingItems = true;
         else this.emit(rewritten);
-      }).catch((error: Error) => { if (this.active) this.failure(error); });
+      }).catch((error: Error) => { if (this.currentRead(epoch, gen)) this.failure(error); });
     } else {
-      if (rewritten) {
-        void this.driver.fillFailed();
-        void this.driver.olderFailed();
-      }
-      void this.driver.pushed(batch);
-      this.suppressPendingHold = false;
+      this.pendingHistory = null;
       if (this.driver.hasItemsPastCovered()) this.fillRequested = true;
       if (authoritativeReplay && !this.fillRunning && !this.driver.hasItemsPastCovered() && !this.rewritingAnchoredHistory) {
+        this.pendingAuthoritativeHistory = null;
         this.markAuthoritativeAnchored();
       }
       this.clearLiveToolsIfTurnEnded(batch.items, batch.backlog === true, previouslyCovered);
@@ -823,12 +868,21 @@ export class TranscriptModel {
     if (!this.active) return;
     const epoch = this.historyEpoch;
     if (this.mergingOlder && this.mergingEpoch === epoch) return this.mergingOlder;
+    if (this.currentHasMore() !== true || this.currentFirstSeq() === null) return;
+    const gen = this.driver.generation;
     const operation = (this._partial && !this._anchored && this.unanchoredReducer?.hasMore === true)
-      ? this.runUnanchoredOlder(epoch, this.driver.generation)
+      ? this.runUnanchoredOlder(epoch, gen)
       : (async (): Promise<void> => {
-          this.activeOlderOp = undefined;
+          const waiter = this.createEffectWaiter(epoch, gen);
+          this.pendingOlderWaiters.push(waiter);
           await this.driver.loadOlder();
-          if (this.activeOlderOp) await this.activeOlderOp;
+          if (!this.driver.usesRustCore && !waiter.attached) {
+            const idx = this.pendingOlderWaiters.indexOf(waiter);
+            if (idx >= 0) this.pendingOlderWaiters.splice(idx, 1);
+            waiter.resolve();
+            return;
+          }
+          await waiter.promise;
         })();
     this.mergingOlder = operation; this.mergingEpoch = epoch;
     try { await operation; }
@@ -851,13 +905,27 @@ export class TranscriptModel {
   async unfold(id: string): Promise<void> {
     if (!this.active) return;
     const key = id || '';
-    await this.driver.openFold(id);
-    while (this.activeRangeOps.has(key)) {
-      const pending = this.activeRangeOps.get(key);
-      if (!pending) break;
-      await pending;
-      if (this.activeRangeOps.get(key) === pending) break;
+    const epoch = this.historyEpoch;
+    const gen = this.driver.generation;
+    const existing = this.activeFoldWaiters.get(key);
+    if (existing && existing.epoch === epoch && existing.gen === gen) {
+      return existing.promise;
     }
+    const hasFold = this.currentItems().some(
+      (item: TranscriptItem) => item.id === id && item.kind === 'fold' && item.fold !== undefined
+    );
+    if (!hasFold) return;
+    const waiter = this.createEffectWaiter(epoch, gen);
+    this.activeFoldWaiters.set(key, waiter);
+    await this.driver.openFold(id);
+    if (!this.driver.usesRustCore && !waiter.attached) {
+      if (this.activeFoldWaiters.get(key) === waiter) {
+        this.activeFoldWaiters.delete(key);
+      }
+      waiter.resolve();
+      return;
+    }
+    await waiter.promise;
   }
   private handleDriverEffect(request: Request, foldId: string | null): void {
     if (!this.active) return;
@@ -886,23 +954,52 @@ export class TranscriptModel {
     if (request.kind === 'fetch_after') {
       if (this.fillRunning) return;
       this.fillRunning = true;
-      const runFill = this.runFetchAfterEffect(request.after_seq, epoch, gen);
+      const fillId = ++this.fillOpId;
+      const runFill = this.runFetchAfterEffect(request.after_seq, epoch, gen, fillId);
       runFill.catch((error: Error) => {
         if (this.currentRead(epoch, gen)) this.failure(error);
       });
       return;
     }
     if (request.kind === 'fetch_older') {
-      this.activeOlderOp = this.runFetchOlderEffect(request.before_seq, epoch, gen);
+      const waiterIdx = this.pendingOlderWaiters.findIndex(
+        (w: EffectWaiter) => !w.attached && w.epoch === epoch && w.gen === gen
+      );
+      const waiter = waiterIdx >= 0 ? this.pendingOlderWaiters.splice(waiterIdx, 1)[0] : undefined;
+      if (waiter) waiter.attached = true;
+      const olderOp = this.runFetchOlderEffect(request.before_seq, epoch, gen);
+      olderOp.then(
+        () => { if (waiter) waiter.resolve(); },
+        (error: Error) => {
+          if (waiter) waiter.reject(error);
+          else if (this.currentRead(epoch, gen)) this.failure(error);
+        }
+      );
       return;
     }
     if (request.kind === 'fetch_range') {
       const key = foldId || request.fold_id || '';
-      const rangeOp = this.runFetchRangeEffect(foldId ?? request.fold_id, request.from_seq, request.through_seq, epoch, gen, key);
+      const existingWaiter = this.activeFoldWaiters.get(key);
+      const waiter = (existingWaiter && existingWaiter.epoch === epoch && existingWaiter.gen === gen)
+        ? existingWaiter
+        : undefined;
+      if (waiter) waiter.attached = true;
+      const rangeOp = this.runFetchRangeEffect(
+        foldId ?? request.fold_id,
+        request.from_seq,
+        request.through_seq,
+        epoch,
+        gen,
+        key,
+        waiter
+      );
       this.activeRangeOps.set(key, rangeOp);
+      rangeOp.catch((error: Error) => {
+        if (!waiter && this.currentRead(epoch, gen)) this.failure(error);
+      });
     }
   }
-  private async runFetchAfterEffect(afterSeq: number, epoch: number, gen: number): Promise<void> {
+  private async runFetchAfterEffect(afterSeq: number, epoch: number, gen: number, fillId: number): Promise<void> {
     const owner = this.sync;
     try {
       if (this.refreshing) {
@@ -915,13 +1012,11 @@ export class TranscriptModel {
       const batch = this.batch(data);
       if (await this.cursorWasReplaced(batch)) {
         await this.driver.fillFailed().catch(() => {});
-        this.fillRunning = false;
+        if (this.fillOpId === fillId) this.fillRunning = false;
         await this.latest();
         return;
       }
-      this.fillRunning = false;
-      this.nextEmitImmediate = false;
-      this.suppressPendingHold = false;
+      if (this.fillOpId === fillId) this.fillRunning = false;
       await this.driver.after(batch);
       if (!this.currentRead(epoch, gen)) return;
       if (this.rewritingAnchoredHistory && !this.fillRunning && !this.driver.hasItemsPastCovered() && batch.fallback !== true) {
@@ -937,8 +1032,7 @@ export class TranscriptModel {
       await this.driver.fillFailed().catch(() => {});
       throw error instanceof Error ? error : new Error('failed');
     } finally {
-      if (this.currentRead(epoch, gen) && !this.driver.usesRustCore) this.fillRunning = false;
-      else if (!this.currentRead(epoch, gen)) this.fillRunning = false;
+      if (this.fillOpId === fillId) this.fillRunning = false;
     }
   }
   private async runFetchOlderEffect(beforeSeq: number, epoch: number, gen: number): Promise<void> {
@@ -957,8 +1051,6 @@ export class TranscriptModel {
         await this.latest();
         return;
       }
-      this.nextEmitImmediate = true;
-      this.suppressPendingHold = false;
       await this.driver.older(batch.items, batch.hasMore === true);
       if (this.currentRead(epoch, gen)) {
         this.historyReady = Wire.has(data, 'has_more');
@@ -976,25 +1068,43 @@ export class TranscriptModel {
     throughSeq: number,
     epoch: number,
     gen: number,
-    key: string
+    key: string,
+    waiter?: EffectWaiter
   ): Promise<void> {
     let selfPromise: Promise<void> | undefined = undefined;
     selfPromise = (async (): Promise<void> => {
+      let failedError: Error | undefined = undefined;
+      let expectsMorePages = false;
       try {
         const data = await this.repository.call(this.path('from_seq=' + fromSeq + '&through_seq=' + throughSeq + '&lazy_images=1'));
         if (!this.currentRead(epoch, gen)) return;
         const batch = this.batch(data);
-        this.nextEmitImmediate = true;
-        this.suppressPendingHold = false;
-        await this.driver.range(foldId, batch.items, Wire.bool(data, 'more'));
+        const more = Wire.bool(data, 'more');
+        expectsMorePages = more && batch.items.length > 0;
+        await this.driver.range(foldId, batch.items, more);
         if (this.currentRead(epoch, gen)) this.emit();
       } catch (error) {
-        if (!this.currentRead(epoch, gen)) return;
-        await this.driver.rangeFailed(foldId).catch(() => {});
-        throw error instanceof Error ? error : new Error('failed');
+        if (this.currentRead(epoch, gen)) {
+          await this.driver.rangeFailed(foldId).catch(() => {});
+          failedError = error instanceof Error ? error : new Error('failed');
+          throw failedError;
+        }
       } finally {
-        if (this.activeRangeOps.get(key) === selfPromise) {
+        const isCurrentOp = this.activeRangeOps.get(key) === selfPromise;
+        if (isCurrentOp) {
           this.activeRangeOps.delete(key);
+        }
+        const awaitingAnotherPage = expectsMorePages && this.driver.usesRustCore && this.currentRead(epoch, gen);
+        if (failedError !== undefined) {
+          if (waiter && this.activeFoldWaiters.get(key) === waiter) {
+            this.activeFoldWaiters.delete(key);
+            waiter.reject(failedError);
+          }
+        } else if (isCurrentOp && !awaitingAnotherPage) {
+          if (waiter && this.activeFoldWaiters.get(key) === waiter) {
+            this.activeFoldWaiters.delete(key);
+            waiter.resolve();
+          }
         }
       }
     })();
@@ -1088,8 +1198,9 @@ export class TranscriptModel {
     const flushed = this.flush().catch(() => {});
     this.active = false;
     this.driver.close();
-    this.activeOlderOp = undefined;
-    this.activeRangeOps.clear();
+    this.settlePendingEffectWaiters();
+    this.pendingHistory = null;
+    this.pendingAuthoritativeHistory = null;
     this.unanchoredReducer = null;
     this.clearLive(); this.publishedItems = []; this.bufferedOlder = undefined;
     if (!this.liveSubscription) return flushed;

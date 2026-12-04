@@ -475,6 +475,7 @@ export class CoreContinuityDriver {
   private openChatInRust(snapshot?: TranscriptSnapshot | null): string {
     const core = this.core;
     if (!core || this._closed) return '';
+    this.resolveAllPending(false);
     if (this.chatOpened && this.activeChatId) {
       try {
         core.dispatch(closeChatAction(this.activeChatId));
@@ -491,7 +492,13 @@ export class CoreContinuityDriver {
     this._verified = false;
     this._version = 0;
     this._contentVersion++;
-    if (!core.dispatch(openChatAction(this.activeChatId, snapshot))) {
+    let dispatched = false;
+    try {
+      dispatched = core.dispatch(openChatAction(this.activeChatId, snapshot));
+    } catch (_) {
+      dispatched = false;
+    }
+    if (!dispatched) {
       this.chatOpened = false;
       this.activeChatId = '';
       return '';
@@ -515,12 +522,22 @@ export class CoreContinuityDriver {
     const promise = new Promise<boolean>((resolve: (acked: boolean) => void) => {
       this.ackWaiters.push({ seq, resolve });
     });
-    const dispatched = core.dispatch(action);
+    let dispatched = false;
+    try {
+      dispatched = core.dispatch(action);
+    } catch (_) {
+      dispatched = false;
+    }
     if (!dispatched || this._closed || gen !== this._generation) {
       this.removeAckWaiter(seq, false);
       return Promise.resolve(false);
     }
-    const acked = core.dispatch(ackAction(chat, seq));
+    let acked = false;
+    try {
+      acked = core.dispatch(ackAction(chat, seq));
+    } catch (_) {
+      acked = false;
+    }
     if (!acked) {
       this.removeAckWaiter(seq, false);
       return Promise.resolve(false);
@@ -586,7 +603,7 @@ export class CoreContinuityDriver {
     } catch (_) {
       return;
     }
-    if (!patch || this._closed || gen !== this._generation) return;
+    if (!patch || patch.version === 0 || this._closed || gen !== this._generation) return;
 
     const opsCount = patch.ops.length;
     const opsChanged = opsCount > 0;
@@ -650,7 +667,13 @@ export class CoreContinuityDriver {
       const promise = new Promise<boolean>((resolve: (acked: boolean) => void) => {
         this.ackWaiters.push({ seq, resolve });
       });
-      if (!core.dispatch(ackAction(chat, seq)) || this._closed || gen !== this._generation) {
+      let dispatched = false;
+      try {
+        dispatched = core.dispatch(ackAction(chat, seq));
+      } catch (_) {
+        dispatched = false;
+      }
+      if (!dispatched || this._closed || gen !== this._generation) {
         this.removeAckWaiter(seq, false);
         return;
       }
@@ -899,7 +922,13 @@ export class CoreContinuityDriver {
       const promise = new Promise<boolean>((resolve: (acked: boolean) => void) => {
         this.ackWaiters.push({ seq: targetSeq, resolve });
       });
-      if (!core.dispatch(ackAction(chat, targetSeq)) || this._closed || gen !== this._generation) {
+      let dispatched = false;
+      try {
+        dispatched = core.dispatch(ackAction(chat, targetSeq));
+      } catch (_) {
+        dispatched = false;
+      }
+      if (!dispatched || this._closed || gen !== this._generation) {
         this.removeAckWaiter(targetSeq, false);
       }
       await promise;
