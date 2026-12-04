@@ -69,6 +69,27 @@ func TestAssistantProseReplyNeverAsks(t *testing.T) {
 	}
 }
 
+// A scheduled patrol closed on this statement; the conversation_reply classifier of builds before #22124 read its
+// 要不要 as a question to the user, opened a card, and kept it through the next turn and after the conversation moved
+// on (#22188). It leaves the decision to someone else: no card, no question, then or after the next turn.
+func TestAssistantStatementLeavingTheDecisionToOthersNeverCards(t *testing.T) {
+	s, f := proseReplyRig(t, "它的独立验收判定是「不通过」，报告已经交给负责人。要不要返工，由负责人决定。")
+	ctx := context.Background()
+	s.TurnEnded(ctx, SessionRef{MachineID: "box", SessionID: "brief"})
+	time.Sleep(300 * time.Millisecond) // sleep-ok: a check that nothing happens; TurnEnded's hooks run on untracked goroutines and settle timers, with nothing to wait on
+	if cards, asks := s.workCards(), s.pendingQuestions(); len(cards) != 0 || len(asks) != 0 {
+		t.Fatalf("the statement became a card %+v or a question %+v", cards, asks)
+	}
+	s.workStarted(ctx, "box", "brief", time.Now()) // the next scheduled turn starts
+	f.mu.Lock()
+	f.sessions["box"][0].UpdatedAt = time.Now().Add(time.Minute) // and ends: the conversation moved on
+	f.mu.Unlock()
+	s.cardTick(ctx, s.newWorkView(ctx), [2]string{"box", "brief"}, time.Now())
+	if cards, asks := s.workCards(), s.pendingQuestions(); len(cards) != 0 || len(asks) != 0 {
+		t.Fatalf("after the next turn: card %+v, question %+v", cards, asks)
+	}
+}
+
 func TestAssistantStructuredAskStillReachesTheUser(t *testing.T) {
 	s, _ := proseReplyRig(t, "Here is what I found.")
 	ctx := context.Background()

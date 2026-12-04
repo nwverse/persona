@@ -484,7 +484,7 @@ export struct AssistantModelSheet {
                       .maxFontScale(Tokens.typeMaxScale('label'))
                       .fontColor(Colors.tertiary)
                   }.width('100%')
-                }, (unavail: AssistantLauncherOption) => 'unavail:' + unavail.name)
+                }, (unavail: AssistantLauncherOption) => 'unavail:' + unavail.name + ':' + unavail.displayName + ':' + unavail.unavailableReason)
               }
               .width('100%')
               .padding(Tokens.inset)

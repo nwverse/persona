@@ -1344,6 +1344,14 @@ export struct AgentListPage {
     const place=[value.spaceName,agent.tab !== value.spaceName ? agent.tab : ''].filter((part:string)=>!!part).join(' › ');
     return [place,this.mixedMachines ? value.metadata[1] : ''].filter((part:string)=>!!part).join(' · ');
   }
+  private unreadSideSpoken(row: ResourceRow): string {
+    const summary = this.workspace.sideUnreadSummary(row);
+    if (!summary || !summary.latestTitle) return '';
+    const countPart = summary.count === 1
+      ? tr('side_unread_count_one')
+      : tr('side_unread_count_other').replace('{count}', String(summary.count));
+    return countPart + ' · ' + tr('side_unread_reply').replace('{title}', summary.latestTitle);
+  }
   @Builder activitySession(binding:BoundAgentRow,groupId:string,depth:number,hasDisclosure:boolean) {
     Column() {
       AgentDirectoryRowContent({agent:binding.presentation.activity!,display:this.displayedAgentStyle,hasFamilyControl:hasDisclosure,muted:binding.presentation.muted,
@@ -1356,7 +1364,7 @@ export struct AgentListPage {
         onOpenUnreadSide:(sideKey: string) => this.onOpenUnreadSide(binding.bound.value, sideKey)})
     }.width('100%').accessibilityGroup(true)
       .accessibilityText([binding.presentation.provider,this.rowStatus(binding.presentation),this.rowTitle(binding),binding.presentation.rootTitle,
-        this.rowTime(binding.presentation),binding.presentation.recentContent,binding.presentation.activitySource ? tr(binding.presentation.activitySource) : '',
+        this.rowTime(binding.presentation),this.unreadSideSpoken(binding.bound.value),binding.presentation.recentContent,binding.presentation.activitySource ? tr(binding.presentation.activitySource) : '',
         this.activityPlace(binding,groupId),binding.presentation.activity?.model || '',binding.presentation.activity?.todoTitle || ''].filter((part:string)=>!!part).join(' · '))
       .onClick(()=>this.openRow(binding.bound.value)).bindContextMenu(this.rowMenu(binding),ResponseType.LongPress)
       .id('agent.'+binding.bound.value.group+'.'+binding.bound.value.manager+'.'+binding.bound.value.machine+'.'+binding.bound.value.id)

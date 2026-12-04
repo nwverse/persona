@@ -375,7 +375,6 @@ apple apple/Vision core
 
 apple apple/Persona/App core
 apple apple/Persona/Calls voice
-apple apple/Persona/CarPlay voice
 apple apple/Persona/Code code-viewer
 apple apple/Persona/Debug core
 apple apple/Persona/DesignSystem core

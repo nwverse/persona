@@ -692,6 +692,18 @@ function countLines(text: string): number {
 
 function estimateEditCounts(base: string, input: Record<string, Object>): { add: number; del: number; exact: boolean } {
   if (base === 'Edit') {
+    const diff = typeof input['diff'] === 'string' ? input['diff'] : '';
+    if (diff) {
+      const summary = summarizeUnifiedDiff(diff);
+      if (summary.hunks > 0) {
+        return { add: summary.additions, del: summary.deletions, exact: true };
+      }
+      const change = typeof input['change'] === 'string' ? input['change'] : '';
+      const count = countLines(diff.replace(/\n$/, ''));
+      return change === 'delete'
+        ? { add: 0, del: count, exact: true }
+        : { add: count, del: 0, exact: true };
+    }
     const oldStr = typeof input['old_string'] === 'string' ? input['old_string'] : '';
     const newStr = typeof input['new_string'] === 'string' ? input['new_string'] : '';
     if (oldStr || newStr) {
@@ -961,12 +973,82 @@ export function extractTurnChangesFromRaw(raw: string): TurnChangeSet | undefine
   return turnChangesFromItems(parseRawTranscriptItems(raw));
 }
 
-export function turnChangesFromWork(work: ToolTurnProjection): TurnChangeSet | undefined {
-  const uses: Record<string, Object>[] = [];
+export function turnChangesFromWork(work: ToolTurnProjection, cwd: string = ''): TurnChangeSet | undefined {
+  const byPath = new Map<string, { add: number; del: number; exact: boolean; created: boolean }>();
+  const resolveChangePath = (rawPath: string): string => {
+    const cleaned = (rawPath || '').trim();
+    if (!cleaned) return '';
+    if (cwd && !cleaned.startsWith('/') && !cleaned.startsWith('~') && !/^[A-Za-z]:[\\/]/.test(cleaned)) {
+      return cwd.replace(/\/+$/, '') + '/' + cleaned.replace(/^\.\//, '');
+    }
+    return cleaned;
+  };
+  const addEntry = (rawPath: string, add: number, del: number, exact: boolean, created: boolean): void => {
+    const resolved = resolveChangePath(rawPath);
+    if (!resolved) return;
+    const prev = byPath.get(resolved);
+    if (prev) {
+      prev.add += add;
+      prev.del += del;
+      prev.exact = prev.exact && exact;
+    } else {
+      byPath.set(resolved, { add, del, exact, created });
+    }
+  };
+
   for (const step of work.inspectionSteps) {
-    if (step.kind === 'tool') uses.push(step.use as unknown as Record<string, Object>);
+    if (step.kind === 'fold') {
+      const rawFold = step.item.fold as Record<string, Object> | undefined;
+      const changes = rawFold?.['changes'];
+      if (!Array.isArray(changes)) continue;
+      for (const ch of changes as Object[]) {
+        const rec = asRecord(ch);
+        const path = strField(rec, 'path');
+        if (!path) continue;
+        const add = typeof rec['add'] === 'number' && Number.isFinite(rec['add']) ? Math.max(0, Math.trunc(rec['add'] as number)) : 0;
+        const del = typeof rec['del'] === 'number' && Number.isFinite(rec['del']) ? Math.max(0, Math.trunc(rec['del'] as number)) : 0;
+        const exact = rec['exact'] !== false;
+        addEntry(path, add, del, exact, false);
+      }
+      continue;
+    }
+    if (step.kind !== 'tool' || step.failed) continue;
+    const item = step.use as unknown as Record<string, Object>;
+    const rawName = strField(item, 'tool_name') || strField(item, 'tool') || strField(item, 'name');
+    const base = toolBaseName(rawName);
+    if (base !== 'Edit' && base !== 'MultiEdit' && base !== 'Write' && base !== 'NotebookEdit') continue;
+    const input = asRecord(item['tool_input'] || item['input']);
+    const path = strField(input, 'file_path') || strField(input, 'path') || strField(input, 'notebook_path');
+    if (!path) continue;
+    const counts = estimateEditCounts(base, input);
+    addEntry(path, counts.add, counts.del, counts.exact, base === 'Write');
   }
-  return turnChangesFromItems(uses);
+
+  if (byPath.size === 0) return undefined;
+  const files: TurnChangedFile[] = [];
+  let totalAdd = 0;
+  let totalDel = 0;
+  let allExact = true;
+  byPath.forEach((stats, path) => {
+    totalAdd += stats.add;
+    totalDel += stats.del;
+    if (!stats.exact) allExact = false;
+    files.push({
+      path,
+      shown: compactDisplayPath(path),
+      additions: stats.add,
+      deletions: stats.del,
+      exact: stats.exact,
+      created: stats.created
+    });
+  });
+
+  return {
+    files,
+    totalAdditions: totalAdd,
+    totalDeletions: totalDel,
+    exact: allExact && (totalAdd > 0 || totalDel > 0)
+  };
 }
 
 function turnChangesFromItems(items: Record<string, Object>[]): TurnChangeSet | undefined {
@@ -974,7 +1056,31 @@ function turnChangesFromItems(items: Record<string, Object>[]): TurnChangeSet | 
 
   const byPath = new Map<string, { add: number; del: number; exact: boolean; created: boolean }>();
   for (const item of items) {
-    if (strField(item, 'kind') !== 'tool_use') continue;
+    const kind = strField(item, 'kind');
+    if (kind === 'work_fold') {
+      const rawFold = asRecord(item['fold']);
+      const changes = rawFold?.['changes'];
+      if (Array.isArray(changes)) {
+        for (const ch of changes as Object[]) {
+          const rec = asRecord(ch);
+          const path = strField(rec, 'path');
+          if (!path) continue;
+          const add = typeof rec?.['add'] === 'number' && Number.isFinite(rec['add']) ? Math.max(0, Math.trunc(rec['add'] as number)) : 0;
+          const del = typeof rec?.['del'] === 'number' && Number.isFinite(rec['del']) ? Math.max(0, Math.trunc(rec['del'] as number)) : 0;
+          const exact = rec?.['exact'] !== false;
+          const prev = byPath.get(path);
+          if (prev) {
+            prev.add += add;
+            prev.del += del;
+            prev.exact = prev.exact && exact;
+          } else {
+            byPath.set(path, { add, del, exact, created: false });
+          }
+        }
+      }
+      continue;
+    }
+    if (kind !== 'tool_use') continue;
     const rawName = strField(item, 'tool_name') || strField(item, 'tool') || strField(item, 'name');
     const base = toolBaseName(rawName);
     if (base !== 'Edit' && base !== 'MultiEdit' && base !== 'Write' && base !== 'NotebookEdit') continue;

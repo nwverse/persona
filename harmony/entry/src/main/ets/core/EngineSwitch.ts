@@ -2,11 +2,16 @@
 // `<persona-context kind="engine-switch" ...>` divider parsing, read-only stretch slicing,
 // and `ModelChangeDivider` exchange boundary analysis. Strict ArkTS compatible.
 import type { TranscriptItem } from './Domain';
+import { legacyContextTag } from './WireCompatibility';
 
 export const LAUNCHER_SWITCH_FEATURE: string = 'launcher_switch';
 export const ENGINE_SWITCH_FEATURE: string = 'engine_switch';
 export const ENGINE_SWITCH_KIND: string = 'engine-switch';
 export const SWITCH_SEND_WAIT_MS: number = 510000;
+
+const LEADING_CONTEXT_TAG_RE: RegExp = new RegExp(
+  '^<(persona-context|' + legacyContextTag + ')\\b([^>]*)>([\\s\\S]*?)<\\/(persona-context|' + legacyContextTag + ')>'
+);
 
 const SUPPORTED_ENGINES: readonly string[] = ['claude', 'codex', 'agy'];
 
@@ -183,7 +188,7 @@ export function parseEngineSwitchText(input: string): ParsedEngineSwitchText {
 
   for (let i = 0; i < 32; i++) {
     const trimmedStart = remaining.replace(/^\s+/, '');
-    const m = /^<(persona-context|jarvis-context)\b([^>]*)>([\s\S]*?)<\/(persona-context|jarvis-context)>/.exec(trimmedStart);
+    const m = LEADING_CONTEXT_TAG_RE.exec(trimmedStart);
     if (!m || m[1] !== m[4]) break;
     const tag = m[1];
     const attrs = m[2];
@@ -246,23 +251,13 @@ export function splitStretches(
   const matching = allWindows.filter((w: StretchSlice) => w.sessionId === targetSessionId);
   if (!matching.length) return result;
 
-  if (matching.length === 1 && !history.some((l: EngineLegInfo, idx: number) => idx > matching[0].legIndex && l.sessionId === targetSessionId)) {
-    // Common case where leg session wasn't resumed into another later stretch: filter strictly to `<= until` if later stretches exist.
-    const w = matching[0];
-    const filtered = items.filter((item: TranscriptItem) => {
-      const ts = atMs(typeof item['ts'] === 'string' ? (item['ts'] as string) : undefined);
-      if (ts === undefined) return true;
-      if (w.afterMs !== undefined && ts <= w.afterMs) return false;
-      if (w.beforeMs !== undefined && ts > w.beforeMs) return false;
-      return true;
-    });
-    result.set(w.legIndex, filtered);
-    return result;
-  }
-
   for (const w of matching) result.set(w.legIndex, []);
   let currentTs = items.map((item: TranscriptItem) => atMs(typeof item['ts'] === 'string' ? (item['ts'] as string) : undefined))
     .find((v: number | undefined) => v !== undefined);
+  if (currentTs === undefined && matching.length === 1) {
+    result.set(matching[0].legIndex, items.slice());
+    return result;
+  }
   for (const item of items) {
     const ts = atMs(typeof item['ts'] === 'string' ? (item['ts'] as string) : undefined);
     if (ts !== undefined) currentTs = ts;

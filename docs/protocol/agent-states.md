@@ -66,7 +66,11 @@ forgotten. So a stopped session carries `awaits_reply` (`state` is unchanged; ol
   first 200 runes, and the question is usually at the end) with `closeout.AskOf` (the words through `transcript.AskOf`), rules only, no model: one of the last three
   sentences ending in a question mark, or carrying a phrase that hands a decision over (要不要 / 要我 / 是否需要 / 请确认 / 选哪个 /
   告诉我 / 跟我说一声 / 选定后…, "Should I / Do you want / Let me know…", ますか / でしょうか…). Code blocks don't count, nor a
-  phrase when the close says there is nothing to decide (没有需要你拍板的问题; a real question mark before it still counts), nor a reply a newer message came after (the user already
+  phrase when the close says there is nothing to decide (没有需要你拍板的问题; a real question mark before it still counts), nor
+  要不要 / 是否… without a question mark in a sentence that names a decider other than the user (#22188: "要不要返工，由负责人决定。",
+  "是否回滚取决于监控数据。"; 由 / 等 … 决定, 交给 / 交由 / 留给 …, 取决于 …, `askDecider`): these words also make an indirect question
+  inside a statement; a 你 / 您 / 主人 / 用户 among the deciders still asks, as does a decider right after the whether-word,
+  which is what it asks ("要不要等明天再决定", "要不要由负责人来定"), nor a reply a newer message came after (the user already
   answered; a host's answer such as botmux's counts the same way when the host gives its time). Marks inside inline code and links end no sentence (`user?.name`,
   `…?w=1` ask nothing; the question keeps their words), an ASCII `?` only ends a sentence before a space or the line's end, and a Chinese sentence ending in
   吗 asks even without its question mark (not 么 / 呢: "…为什么。" is a statement). Quoted lines (`> …`), Markdown

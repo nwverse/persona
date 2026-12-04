@@ -184,7 +184,7 @@ const sideChat = await import('../entry/src/main/ets/core/SideChat.ts');
 const sideFold = await import('../entry/src/main/ets/core/SideFold.ts');
 const modelSwitchLogic = await import('../entry/src/main/ets/core/AssistantModelSwitchLogic.ts');
 const engineSwitch = await import('../entry/src/main/ets/core/EngineSwitch.ts');
-const { ResourceRow, Wire } = await import('../entry/src/main/ets/models/Wire.ets');
+const { ResourceRow, SessionLauncher, Wire } = await import('../entry/src/main/ets/models/Wire.ets');
 const { DemoRepository } = await import('../entry/src/main/ets/models/DemoRepository.ets');
 const { messageDisplay } = await import('../entry/src/main/ets/models/Compatibility.ets');
 const { SessionRelations } = await import('../entry/src/main/ets/models/SessionRelations.ets');
@@ -722,12 +722,322 @@ test('ClientModel.quoteSideReplyToParent quotes into live parent or cold stored 
     model.local.failOps = true;
     const okFailed = await model.quoteSideReplyToParent(parentRow, sideRow, 'Should not leak');
     assert.equal(okFailed, false);
+    assert.equal(model.error, 'cache_unavailable');
     assert.equal(model.sourceContext, '');
     assert.equal(sendCalls, 0);
+
+    // 4. Live parent persistDraft failure rolls back sourceContext & draftRevision and sets cache_unavailable
+    model.selected = parentRow;
+    model.sourceContext = '';
+    model.draftRevision = 'rev-before-fail';
+    model.error = '';
+    const okLivePersistFail = await model.quoteSideReplyToParent(parentRow, sideRow, 'Should rollback');
+    assert.equal(okLivePersistFail, false);
+    assert.equal(model.sourceContext, '');
+    assert.equal(model.draftRevision, 'rev-before-fail');
+    assert.equal(model.error, 'cache_unavailable');
     model.local.failOps = false;
+
+    // 5. 100 KB byte-size cap rejects oversized quote cleanly
+    model.error = '';
+    const okTooLarge = await model.quoteSideReplyToParent(parentRow, sideRow, 'x'.repeat(100100));
+    assert.equal(okTooLarge, false);
+    assert.equal(model.error, 'chat_attachment_request_too_large');
+    assert.equal(model.sourceContext, '');
   } finally {
     stopClientTimers(model);
   }
+});
+
+test('Review regressions (Blocking #1-#6 & Hygiene #7-#9): logical switch runtime/prepared/frozen retry, readingPrefix, aside writable, Codex switch/cancel, untimed stretches & sideViews interactions', async () => {
+  // #1 & #2: Logical switch omits runtime/channel for concrete aliases, keeps polling past 'prepared',
+  // replays frozen payload on uncertain retry, gates on chatSeg.enabled + assistant_segments,
+  // does not derive supervisionRequired from blocked_input.id, and passes purpose=assistant on /models.
+  assert.equal(modelSwitchLogic.isTerminalSwitchPhase('prepared'), false);
+  assert.equal(modelSwitchLogic.isSuccessSwitchPhase('prepared'), false);
+  assert.equal(modelSwitchLogic.isTerminalSwitchPhase('active'), true);
+  assert.equal(modelSwitchLogic.isSuccessSwitchPhase('active'), true);
+  assert.equal(modelSwitchLogic.isTerminalSwitchPhase('expired'), true);
+  assert.equal(modelSwitchLogic.isSuccessSwitchPhase('expired'), false);
+
+  const calls = [];
+  let switchAttempts = 0;
+  let pollStep = 0;
+  const fakeRepo = {
+    async call(path, method = 'GET', body = {}) {
+      calls.push({ path, method, body: body ? JSON.parse(JSON.stringify(body)) : {} });
+      if (path.includes('/launchers?purpose=assistant')) {
+        return {
+          launchers: [
+            { name: 'claude', display_name: 'Claude Code', agent_type: 'claude', source: 'builtin', assistant: true },
+            { name: 'codex', display_name: 'Codex', agent_type: 'codex', source: 'zshrc', assistant: true }
+          ],
+          unavailable: [],
+          default: { provider: 'claude', model: 'claude-sonnet-4-6', effort: 'medium' }
+        };
+      }
+      if (path.includes('/models?')) {
+        return { models: [{ id: 'gpt-5.3-codex', name: 'GPT-5.3 Codex', default: true }] };
+      }
+      if (path === '/api/v1/assistant/segments') {
+        return { enabled: true };
+      }
+      if (path.includes('/segments?machine_id=')) {
+        return { enabled: true, epoch: 4, supervision_required: false, blocked_input: { id: 'blk-1' } };
+      }
+      if (path.endsWith('/switch') && method === 'POST') {
+        switchAttempts += 1;
+        if (switchAttempts === 1) {
+          const err = new Error('uncertain');
+          err.resultUnknown = true;
+          throw err;
+        }
+        return { operation_id: body.operation_id, epoch: body.expected_epoch, phase: 'preparing' };
+      }
+      if (path.includes('/switch/') && method === 'GET') {
+        pollStep += 1;
+        return pollStep === 1
+          ? { phase: 'prepared', blocked_input: { id: 'blk-2' } }
+          : { phase: 'active' };
+      }
+      return {};
+    }
+  };
+  const fakeClient = {
+    connected: true,
+    demo: false,
+    mainId: 'conv-1',
+    mainMachineId: 'mac-1',
+    sidebarConfig: JSON.stringify({ background_supervisor: 'conv-1' }),
+    features: ['assistant_model_pick', 'assistant_segments'],
+    scope: () => 's',
+    connectionGeneration: () => 1,
+    repo: () => fakeRepo,
+    async refresh() {},
+    async loadChat() {}
+  };
+  const convRow = ResourceRow.from({ id: 'conv-1', session_id: 'conv-1', machine_id: 'mac-1', assistant: true, launcher: 'claude', agent: 'claude' }, 'conversation');
+  const ctrl = new AssistantModelSwitchController();
+  await ctrl.load(fakeClient, convRow, true);
+  // /models always uses purpose=assistant even for supervisor defaultRule
+  const modelCall = calls.find((c) => c.path.includes('/models?'));
+  assert.ok(modelCall && modelCall.path.includes('purpose=assistant') && !modelCall.path.includes('assistant.supervise'));
+  // blocked_input.id must NOT set supervisionRequired
+  assert.equal(ctrl.supervisionRequired, false);
+
+  // Stage cross-engine switch to codex (source: 'zshrc')
+  const staged = await ctrl.chooseModelOrStageSwitch(fakeClient, convRow, 'codex', 'gpt-5.3-codex', 'high');
+  assert.equal(staged, false);
+  assert.equal(ctrl.confirmSwitchOpen, true);
+  assert.equal(ctrl.pendingSwitchTargetRuntime, '', 'must never copy option.source into pendingSwitchTargetRuntime');
+
+  // Attempt 1 fails with resultUnknown -> becomes uncertain with frozen payload
+  const firstOk = await ctrl.submitSwitch(fakeClient, convRow, false);
+  assert.equal(firstOk, false);
+  assert.equal(ctrl.switchUncertain, true);
+  const firstPost = calls.filter((c) => c.path.endsWith('/switch') && c.method === 'POST')[0];
+  assert.equal(firstPost.body.runtime, undefined, 'must omit runtime on concrete launcher alias switch');
+  assert.equal(firstPost.body.channel, undefined, 'must omit channel on concrete launcher alias switch');
+  assert.equal(firstPost.body.launcher, 'codex');
+  assert.equal(firstPost.body.expected_epoch, 4);
+
+  // Mutate inspectedLauncher, pendingSwitchTargetLauncher, and segmentEpoch before retry
+  ctrl.inspectedLauncher = 'claude';
+  ctrl.pendingSwitchTargetLauncher = 'claude';
+  ctrl.segmentEpoch = 99;
+  const retryOk = await ctrl.submitSwitch(fakeClient, convRow, true);
+  assert.equal(retryOk, true);
+  const secondPost = calls.filter((c) => c.path.endsWith('/switch') && c.method === 'POST')[1];
+  assert.deepEqual(secondPost.body, firstPost.body, 'retryExisting must replay exact frozen payload');
+  assert.equal(pollStep, 2, 'must keep polling past prepared until active');
+  assert.equal(ctrl.supervisionRequired, false, 'poll blocked_input must not mutate supervisionRequired');
+
+  // Authoritative chatSeg.enabled=false overrides global enabled=true & gates chooseModelOrStageSwitch
+  const disabledRepo = {
+    async call(path) {
+      if (path.includes('/launchers?purpose=assistant')) {
+        return { launchers: [{ name: 'claude', agent_type: 'claude', source: 'builtin' }, { name: 'codex', agent_type: 'codex', source: 'builtin' }], unavailable: [] };
+      }
+      if (path.includes('/models?')) return { models: [] };
+      if (path === '/api/v1/assistant/segments') return { enabled: true };
+      if (path.includes('/segments?machine_id=')) return { enabled: false, epoch: 1 };
+      return {};
+    }
+  };
+  const ctrlDisabled = new AssistantModelSwitchController();
+  await ctrlDisabled.load({ ...fakeClient, repo: () => disabledRepo }, convRow, true);
+  assert.equal(ctrlDisabled.segmentsEnabled, false, 'chatSeg.enabled=false must override global enabled=true');
+  const blockedCross = await ctrlDisabled.chooseModelOrStageSwitch({ ...fakeClient, repo: () => disabledRepo }, convRow, 'codex', '');
+  assert.equal(blockedCross, false);
+  assert.equal(ctrlDisabled.confirmSwitchOpen, false);
+  assert.equal(ctrlDisabled.error, 'assistant_pick_409_other_kind');
+
+  // #3: readingPrefix unchanged — zero extra leading ListItem and zero engineStretches.project inside transcriptList()
+  const convSrc = readFileSync(new URL('../entry/src/main/ets/components/Conversation.ets', import.meta.url), 'utf8');
+  const listStart = convSrc.indexOf('List({ scroller: this.scroller }) {');
+  const repeatIdx = convSrc.indexOf('Repeat(this.lines)', listStart);
+  assert.ok(listStart > 0 && repeatIdx > listStart);
+  const listPrefixSrc = convSrc.slice(listStart, repeatIdx);
+  assert.equal((listPrefixSrc.match(/ListItem\(\)/g) || []).length, 4, 'must keep exact 4 prefix ListItems (loading, notice, conversation-welcome, load-more) matching readingPrefix()');
+  assert.equal(listPrefixSrc.includes('this.engineStretches.project('), false, 'must never call engineStretches.project() inside build()');
+  // EngineStretchesLoader exposes reactive @Trace hasMore & nextLegAgentLabel with actual engine display name
+  const stretchLoader = new EngineStretchesLoader();
+  const stretchRow = ResourceRow.from({
+    id: 'live-s', session_id: 'live-s', machine_id: 'mac-1', agent: 'claude',
+    engine_history: [{ session_id: 'old-codex', agent: 'codex', until: '2026-12-01T10:00:00Z' }]
+  }, 'session');
+  stretchLoader.sync({
+    scope: () => 'sc', connectionGeneration: () => 1,
+    repo: () => ({ async call() { return { items: [{ id: 'i1', seq: 1, role: 'user', kind: 'text', text: 'hi' }], has_more: true }; } })
+  }, stretchRow);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(stretchLoader.hasMore, true);
+  assert.equal(stretchLoader.nextLegAgentLabel, 'Codex');
+
+  // #4: Assistant aside chat is writable for follow-ups while keeping read-only-tools provenance
+  const asideClient = new ClientModel();
+  try {
+    asideClient.useDemo();
+    const asideResp = await asideClient.demoRepository.call('/api/v1/assistant/conversations/demo-main/aside', 'POST', { text: 'Initial aside Q' });
+    asideClient.refreshDemo();
+    const asideRow = asideClient.conversations.find((c) => c.id === asideResp.session_id);
+    assert.ok(asideRow);
+    asideClient.selected = asideRow;
+    assert.equal(asideClient.isAsideConversation(asideRow), true);
+    assert.equal(asideClient.isReadOnlySideSession(asideRow), true);
+    assert.equal(asideClient.canCompose(), true, 'origin===aside must remain writable for user follow-up questions');
+  } finally {
+    stopClientTimers(asideClient);
+  }
+  const sideViewsSrc = readFileSync(new URL('../entry/src/main/ets/components/SideSessionsViews.ets', import.meta.url), 'utf8');
+  assert.ok(sideViewsSrc.includes('isReadOnlyAsideTools()') && sideViewsSrc.includes('isNonWritableSession()'));
+
+  // #5: Codex Agent session loads /launchers even when modelCapable is false, respects per-flag filtering, and cancels pending switch
+  const modeCalls = [];
+  let currentPending = undefined;
+  const codexRow = ResourceRow.from({
+    id: 'codex-1', session_id: 'codex-1', machine_id: 'mac-1', manager: 'm', group: 'g',
+    agent: 'codex', launcher: 'codex', status: 'idle', state: 'idle',
+    capabilities: { read: true, send: true }
+  }, 'session');
+  const modeRepo = {
+    mutations: { blocked: () => [] },
+    async call(path, method = 'GET', body = {}) {
+      modeCalls.push({ path, method, body });
+      if (path.endsWith('/launchers')) {
+        return {
+          launchers: [
+            { name: 'codex', label: 'Codex', agent: 'codex' },
+            { name: 'codex-alt', label: 'Codex Alt', agent: 'codex' },
+            { name: 'claude', label: 'Claude Code', agent: 'claude' }
+          ]
+        };
+      }
+      if (path.endsWith('/modes') && method === 'POST') {
+        if (body.launcher === 'codex') {
+          currentPending = undefined;
+          return { ok: true };
+        }
+        currentPending = { launcher: body.launcher, agent: body.launcher === 'claude' ? 'claude' : 'codex', at: '2026-12-04T00:00:00Z' };
+        return { ok: true, pending_switch: currentPending };
+      }
+      return {};
+    }
+  };
+  const modeClient = {
+    connected: true,
+    profile: { id: 'g', manager: 'm' },
+    selected: codexRow,
+    sessions: [codexRow],
+    conversations: [],
+    features: ['engine_switch'],
+    decision: undefined,
+    mainMachineId: 'mac-1',
+    canCompose: () => true,
+    operationBlocked: () => false,
+    scope: () => 'g/m',
+    connectionGeneration: () => 1,
+    target: () => 'codex-1',
+    repo: () => modeRepo,
+    async refresh() {}
+  };
+  const modes = new SessionComposerModes();
+  assert.equal(modes.visible(modeClient), true, 'Codex session with engine_switch must show composer chip');
+  await modes.load(modeClient, true);
+  assert.equal(modeCalls.some((c) => c.path.endsWith('/launchers')), true, 'Codex session must still fetch /launchers even when modelCapable is false');
+  assert.equal(modeCalls.some((c) => c.path.includes('/models')), false);
+  // With engine_switch ONLY (no launcher_switch), cross-engine claude is visible while same-engine codex-alt is filtered out
+  assert.deepEqual(modes.switchableLaunchers(modeClient).map((l) => l.name), ['codex', 'claude']);
+  assert.equal(await modes.stageLauncherSwitch(modeClient, new SessionLauncher('codex-alt', 'codex', 'Codex Alt', true)), false);
+  assert.equal(await modes.stageLauncherSwitch(modeClient, new SessionLauncher('claude', 'claude', 'Claude Code', true)), true);
+  assert.equal(modes.pendingSwitch(modeClient)?.launcher, 'claude');
+  // Cancel pending switch by sending current launcher ('codex')
+  assert.equal(await modes.cancelPendingSwitch(modeClient), true);
+  assert.equal(modes.pendingSwitch(modeClient), undefined, 'cancelling pending switch must clear stagedSwitch');
+  // With launcher_switch ONLY (no engine_switch), same-engine codex-alt is visible while cross-engine claude is filtered out
+  modeClient.features = ['launcher_switch'];
+  assert.deepEqual(modes.switchableLaunchers(modeClient).map((l) => l.name), ['codex', 'codex-alt']);
+  assert.equal(await modes.stageLauncherSwitch(modeClient, new SessionLauncher('claude', 'claude', 'Claude Code', true)), false);
+
+  // #6: Live WS interaction event propagates refreshDecisions() to open Agent sideViews
+  const parentModel = new ClientModel();
+  try {
+    parentModel.connected = true;
+    parentModel.profile.id = 'hub-1';
+    parentModel.profile.hubId = 'hub-1';
+    parentModel.profile.manager = 'm1';
+    const sideRow = ResourceRow.from({ id: 'side-agent-1', session_id: 'side-agent-1', machine_id: 'mac-1', title: 'Side Agent', state: 'idle' }, 'session');
+    let sideDecisionsRefreshes = 0;
+    const sideView = new ClientModel();
+    sideView.selected = sideRow;
+    sideView.connected = true;
+    sideView.refreshDecisions = async () => { sideDecisionsRefreshes += 1; };
+    parentModel.sideViews.add(sideView);
+    parentModel.event(JSON.stringify({ type: 'interaction', id: 'ix-side-1', machine_id: 'mac-1', session_id: 'side-agent-1' }));
+    assert.equal(sideDecisionsRefreshes, 1, 'WS interaction event must refresh decisions on active Agent sideViews');
+    stopClientTimers(sideView);
+  } finally {
+    stopClientTimers(parentModel);
+  }
+  assert.ok(convSrc.includes('nextTarget !== this.sideContextTarget'), 'Conversation must clear side overlay state on target switch');
+  assert.ok(convSrc.includes("!this.model.features.includes('sessions_side_fold')"), 'Conversation must gate Agent sideSessionsState on sessions_side_fold');
+  const indexSrc = readFileSync(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
+  assert.ok(indexSrc.includes('this.model.viewFor(resolvedParent)') && indexSrc.includes('if (sameActiveOwner)'), 'openUnreadSideSession must resolve viewFor(parent) and skip duplicate push');
+
+  // #7: No literal jarvis / jarvis-context in Track 27A core files
+  const switchLogicSrc = readFileSync(new URL('../entry/src/main/ets/core/AssistantModelSwitchLogic.ts', import.meta.url), 'utf8');
+  const engineSwitchSrc = readFileSync(new URL('../entry/src/main/ets/core/EngineSwitch.ts', import.meta.url), 'utf8');
+  assert.equal(/['"]jarvis(?:-context)?['"]/.test(switchLogicSrc), false);
+  assert.equal(/jarvis-context/.test(engineSwitchSrc), false);
+  assert.ok(switchLogicSrc.includes('i18n-ignore'));
+
+  // #8: A -> B -> A single-matching-leg splitStretches must NOT leak untimed live-stretch items into leg 0
+  const abaHistory = [
+    { sessionId: 'sess-A', agent: 'claude', until: '2026-12-01T10:00:00Z' },
+    { sessionId: 'sess-B', agent: 'codex', until: '2026-12-01T11:00:00Z' }
+  ];
+  const abaItems = [
+    { id: 'a1', seq: 1, role: 'user', kind: 'text', text: 'first stretch', ts: '2026-12-01T09:30:00Z' },
+    { id: 'a1-untimed', seq: 2, role: 'assistant', kind: 'text', text: 'first stretch untimed' },
+    { id: 'a2', seq: 3, role: 'user', kind: 'text', text: 'live resumed stretch', ts: '2026-12-01T12:00:00Z' },
+    { id: 'a2-untimed', seq: 4, role: 'assistant', kind: 'text', text: 'live stretch untimed — must NOT leak to leg 0' }
+  ];
+  const splitA = engineSwitch.splitStretches(abaItems, abaHistory, 'sess-A');
+  assert.deepEqual((splitA.get(0) || []).map((it) => it.id), ['a1', 'a1-untimed']);
+  const liveA = engineSwitch.liveStretch(abaItems, abaHistory, 'sess-A');
+  assert.deepEqual((liveA || []).map((it) => it.id), ['a2', 'a2-untimed']);
+
+  // #9: UI hygiene checks
+  const modeChipSrc = readFileSync(new URL('../entry/src/main/ets/components/SessionComposerModeChip.ets', import.meta.url), 'utf8');
+  assert.ok(modeChipSrc.includes('builder: this.permissions'), 'SessionComposerModeChip must pass parameterless builder: this.permissions');
+  assert.ok(modeChipSrc.includes("tr('engine_switch_cancel_pending')"));
+  const dirRowSrc = readFileSync(new URL('../entry/src/main/ets/components/AgentDirectoryRowContent.ets', import.meta.url), 'utf8');
+  assert.ok(dirRowSrc.includes('!(this.showUnreadSideLine() && this.sideUnread!.replacesPreview)'));
+  const agentListSrc = readFileSync(new URL('../entry/src/main/ets/components/AgentListPage.ets', import.meta.url), 'utf8');
+  assert.ok(agentListSrc.includes('this.unreadSideSpoken(binding.bound.value)'));
+  const modelSheetSrc = readFileSync(new URL('../entry/src/main/ets/components/AssistantModelSheet.ets', import.meta.url), 'utf8');
+  assert.ok(modelSheetSrc.includes("unavail.displayName + ':' + unavail.unavailableReason"));
+  assert.ok(convSrc.includes("if (trimmed === '/switch' && !canSwitch) return false;"));
 });
 
 test('HubRepository sends apply_switch with 510s timeout, SessionComposerModes stages launcher switch, and SideSessions folds both aside and agent sides', async () => {

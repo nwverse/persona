@@ -13,7 +13,7 @@
     { "name": "side_chat_text_required", "value": "请先输入问题" },
     { "name": "side_chat_text_too_long", "value": "问题过长（最多 32,000 字）" },
     { "name": "side_read_only", "value": "只读旁路对话" },
-    { "name": "side_read_only_hint", "value": "此旁路对话只读，不能直接发送新消息或修改文件。点击“发送到主对话”可将回答带回主对话继续。" },
+    { "name": "side_read_only_hint", "value": "此旁路对话对 Persona 工具只读——你可以继续追问，但它不能替你修改状态或发起任务。点击“发送到主对话”可将回答带回主对话继续。" },
     { "name": "side_send_to_main", "value": "发送到主对话" },
     { "name": "side_send_to_parent", "value": "引用到主对话" },
     { "name": "side_sent_to_parent", "value": "已添加到主对话输入框" },

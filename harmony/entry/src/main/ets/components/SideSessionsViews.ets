@@ -490,11 +490,19 @@ export struct SideSessionPage {
     this.currentSideKey = '';
   }
 
-  private isReadOnly(): boolean {
+  private isReadOnlyAsideTools(): boolean {
     const data = this.sideRow.data();
     const isAsst = this.sideRow.kind === 'conversation' || Wire.bool(data, 'assistant');
-    return (isAsst && Wire.text(data, 'origin') === 'aside') ||
+    return (isAsst && Wire.text(data, 'origin').trim() === 'aside') ||
       Wire.bool(data, 'read_only', Wire.bool(data, 'readonly'));
+  }
+
+  private isNonWritableSession(): boolean {
+    const data = this.sideRow.data();
+    if (Wire.bool(data, 'read_only', Wire.bool(data, 'readonly'))) return true;
+    const caps = Wire.object(data, 'capabilities');
+    if (Wire.has(data, 'capabilities') && Wire.has(caps, 'send') && !Wire.bool(caps, 'send')) return true;
+    return this.sideModel ? !this.sideModel.canCompose() : false;
   }
 
   private isMissing(): boolean {
@@ -521,13 +529,15 @@ export struct SideSessionPage {
           Haptics.success();
           toastCenter.success(tr('side_sent_to_parent'));
           this.onSentToParent();
+        } else {
+          toastCenter.error(tr(this.parentModel.error || 'failed'));
         }
       })
       .catch(() => toastCenter.error(tr('failed')));
   }
 
   private sendFollowUp(): void {
-    if (!this.sideModel || this.isReadOnly() || this.sending || !this.replyDraft.trim()) return;
+    if (!this.sideModel || this.isNonWritableSession() || this.sending || !this.replyDraft.trim()) return;
     const text = this.replyDraft.trim();
     this.sending = true;
     this.sideModel.send(undefined, text)
@@ -606,7 +616,7 @@ export struct SideSessionPage {
             .layoutWeight(1)
         }
 
-        if (this.isReadOnly()) {
+        if (this.isReadOnlyAsideTools()) {
           Text(tr('read_only'))
             .fontSize(Tokens.typeSize('badge', nativeEnvironment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('badge'))
@@ -623,7 +633,7 @@ export struct SideSessionPage {
       .padding({ left: Tokens.inset, right: Tokens.page, top: Tokens.gap, bottom: Tokens.gap })
       .border({ width: { bottom: Tokens.divider }, color: Colors.divider })
 
-      if (this.isReadOnly()) {
+      if (this.isReadOnlyAsideTools()) {
         Row({ space: Tokens.gap }) {
           SymbolGlyph($r('sys.symbol.lock_shield')).fontSize('15vp').fontColor([Colors.secondary]).accessibilityLevel('no')
           Column({ space: 2 }) {
@@ -708,7 +718,7 @@ export struct SideSessionPage {
                       text: msg.text,
                       streaming: msg.running,
                       transcript: true,
-                      agentTranscript: !this.isReadOnly(),
+                      agentTranscript: this.sideRow.kind === 'session' && !Wire.bool(this.sideRow.data(), 'assistant'),
                       ownMessage: false,
                       messageId: msg.id
                     })
@@ -765,7 +775,7 @@ export struct SideSessionPage {
         .layoutWeight(1)
         .align(Alignment.Top)
 
-        if (!this.isReadOnly() && this.sideModel.selected.kind === 'session') {
+        if (!this.isNonWritableSession() && this.sideModel.selected.kind === 'session') {
           AgentPendingCards({
             model: this.sideModel,
             room: 220,
@@ -774,7 +784,7 @@ export struct SideSessionPage {
           }).padding({ left: Tokens.gap, right: Tokens.gap })
         }
 
-        if (!this.isReadOnly() && this.sideModel.canCompose()) {
+        if (!this.isNonWritableSession() && this.sideModel.canCompose()) {
           Row({ space: Tokens.gap }) {
             TextInput({ text: this.replyDraft, placeholder: tr('side_chat_placeholder') })
               .layoutWeight(1)

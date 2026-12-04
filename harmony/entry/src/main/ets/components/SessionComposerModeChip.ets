@@ -13,6 +13,7 @@ import { AssistantModelSheet } from './AssistantModelSheet';
 export struct SessionComposerModeChip {
   @Require @Param model: ClientModel;
   @Param active: boolean = false;
+  @Param openMenuRequest: number = 0;
   @Event onMenu: (open: boolean) => void = () => {};
   @Local modes: SessionComposerModes = new SessionComposerModes();
   @Local opened: boolean = false;
@@ -20,6 +21,7 @@ export struct SessionComposerModeChip {
   @Local assistantSheet: boolean = false;
   @Local typed: string = '';
   private owner: string = '';
+  private handledOpenMenuRequest: number = 0;
 
   private stamp(): string {
     return JSON.stringify([this.model.scope(), this.model.connectionGeneration(), this.model.target()]);
@@ -50,6 +52,14 @@ export struct SessionComposerModeChip {
 
   @Monitor('model.selected','model.sessions','model.conversations','model.connected','model.profile','active')
   changed(): void { this.update(); }
+
+  @Monitor('openMenuRequest')
+  openMenuRequested(): void {
+    if (this.openMenuRequest > this.handledOpenMenuRequest) {
+      this.handledOpenMenuRequest = this.openMenuRequest;
+      this.begin();
+    }
+  }
 
   private close(): void {
     if (this.opened) {
@@ -103,9 +113,23 @@ export struct SessionComposerModeChip {
     });
   }
 
+  private cancelLauncherSwitch(): void {
+    const key = this.owner;
+    if (!key || key !== this.stamp()) return;
+    void this.modes.cancelPendingSwitch(this.model).then((ok: boolean) => {
+      if (!ok && key === this.stamp() && this.modes.error) {
+        this.getUIContext().getPromptAction().showToast({ message: tr(this.modes.error) });
+      }
+    });
+  }
+
   private pickLauncherSwitch(target: SessionLauncher): void {
     const key = this.owner;
     if (!key || key !== this.stamp()) return;
+    if (target.name === this.modes.currentLauncher(this.model) && this.modes.hasPendingSwitch(this.model)) {
+      this.cancelLauncherSwitch();
+      return;
+    }
     const isCross = this.modes.isCrossEngineSwitchTarget(this.model, target);
     const execute = (): void => {
       void this.modes.stageLauncherSwitch(this.model, target).then((ok: boolean) => {
@@ -180,17 +204,23 @@ export struct SessionComposerModeChip {
             : tr('session_speed_applies_next_turn')
         }).enabled(false)
       }
-      if (this.modes.canSwitchLauncher(this.model) && this.modes.launchers.length > 0) MenuItemGroup({ header: tr('assistant_model_switch_action') }) {
-        ForEach(this.modes.launchers, (l: SessionLauncher) => {
+      if (this.modes.canSwitchLauncher(this.model) && (this.modes.switchableLaunchers(this.model).length > 1 || this.modes.hasPendingSwitch(this.model))) MenuItemGroup({ header: tr('assistant_model_switch_action') }) {
+        ForEach(this.modes.switchableLaunchers(this.model), (l: SessionLauncher) => {
           MenuItem({ content: l.label || l.name })
             .selectIcon(true)
             .selected(this.modes.pendingSwitch(this.model)?.launcher === l.name || (!this.modes.pendingSwitch(this.model) && this.modes.currentLauncher(this.model) === l.name))
-            .enabled(!this.modes.saving && l.name !== this.modes.currentLauncher(this.model))
+            .enabled(!this.modes.saving && (l.name !== this.modes.currentLauncher(this.model) || this.modes.hasPendingSwitch(this.model)))
             .id('chat.mode.launcher.' + l.name)
             .onClick(() => this.pickLauncherSwitch(l))
-        }, (l: SessionLauncher) => 'launcher:' + l.name)
+        }, (l: SessionLauncher) => 'launcher:' + l.name + ':' + (this.modes.pendingSwitch(this.model)?.launcher || '') + ':' + this.modes.currentLauncher(this.model))
+        if (this.modes.hasPendingSwitch(this.model)) {
+          MenuItem({ content: tr('engine_switch_cancel_pending') })
+            .enabled(!this.modes.saving)
+            .id('chat.mode.launcher.cancel_pending')
+            .onClick(() => this.cancelLauncherSwitch())
+        }
       }
-      if (this.modes.modeValues(this.model).length) MenuItem({ content: tr('permission_mode'), builder: (): void => this.permissions() }).id('chat.mode.permissions')
+      if (this.modes.modeValues(this.model).length) MenuItem({ content: tr('permission_mode'), builder: this.permissions }).id('chat.mode.permissions')
     }
   }
 

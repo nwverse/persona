@@ -2071,6 +2071,15 @@ A read-only session skips card creation, but must not skip evidence validation. 
 results with no grounded question or authorization link before storing them and when displaying old records.
 Otherwise a guess appears as "Awaiting your reply" with nothing in the chat to answer.
 
+## A whether-word is not a question to the user (#22188)
+
+要不要 and 是否… ask a yes-or-no question, but they also make an indirect one inside a statement: "要不要返工，由负责人决定。"
+says whether to redo the work is the person in charge's call. Read as a saying that hands a decision over, it put
+sessions that only reported someone else's decision in Awaiting Reply, and before #22124 the same words opened a card in
+an assistant conversation. Before a word marks a wait on the user, check that the sentence leaves the decision to the
+user (a question mark, a second-person hand-over, or no other decider named), and keep the user's own names
+(你 / 您 / 主人 / 用户) as asking, so narrowing one false positive does not drop a real question.
+
 ## A herdr pane's title is its terminal's, and agy sets none (#13639)
 
 herdr reports the title the program in a pane gives its terminal. agy gives none, so an agy pane's row kept the

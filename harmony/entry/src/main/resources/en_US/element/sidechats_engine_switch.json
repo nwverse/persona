@@ -13,7 +13,7 @@
     { "name": "side_chat_text_required", "value": "Enter a question first" },
     { "name": "side_chat_text_too_long", "value": "Question is too long (at most 32,000 characters)" },
     { "name": "side_read_only", "value": "Read-only side chat" },
-    { "name": "side_read_only_hint", "value": "This side chat can read but can't send messages, start work, or change anything. Use Send to main chat to bring a reply back." },
+    { "name": "side_read_only_hint", "value": "This side chat is read-only for Persona tools — you can ask follow-up questions, but it can't change state or start work on your behalf. Use Send to main chat to bring a reply back." },
     { "name": "side_send_to_main", "value": "Send to main chat" },
     { "name": "side_send_to_parent", "value": "Quote to main chat" },
     { "name": "side_sent_to_parent", "value": "Added to main chat composer" },

@@ -13,7 +13,7 @@
     { "name": "side_chat_text_required", "value": "質問を入力してください" },
     { "name": "side_chat_text_too_long", "value": "質問が長すぎます（最大 32,000 文字）" },
     { "name": "side_read_only", "value": "読み取り専用サイドチャット" },
-    { "name": "side_read_only_hint", "value": "このサイドチャットは閲覧専用で、返信やファイル変更はできません。回答を持ち帰るには「メインチャットへ送る」を使います。" },
+    { "name": "side_read_only_hint", "value": "このサイドチャットは Persona ツールに対して読み取り専用です。続けて質問はできますが、状態の変更や作業の開始はできません。回答を持ち帰るには「メインチャットへ送る」を使います。" },
     { "name": "side_send_to_main", "value": "メインチャットへ送る" },
     { "name": "side_send_to_parent", "value": "メインチャットへ引用" },
     { "name": "side_sent_to_parent", "value": "メインチャットの入力欄に追加しました" },

@@ -214,15 +214,19 @@ export struct AgentDirectoryRowContent {
         if (this.showUnreadSideLine()) {
           SideUnreadLine({ summary: this.sideUnread!, fontScale: this.fontScale, onOpenSide: (sideKey: string) => this.onOpenUnreadSide(sideKey) })
         }
-        Row({space:4}){
-          if(this.agent.state==='needs_you' && !this.hideState && !this.muted)this.needsReply()
-          Text(this.compactPreview()).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
-            .fontColor(Colors.secondary).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
-          if(this.muted)this.mutedMark()
-          if(this.showsSource)
-            Text(this.sourceTitle || tr('terminal')).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.ai)
-              .maxLines(1).padding({left:5,right:5,top:1,bottom:1}).backgroundColor(Colors.subtle).borderRadius(7)
-        }.width('100%')
+        if (!(this.showUnreadSideLine() && this.sideUnread!.replacesPreview) || (this.agent.state==='needs_you' && !this.hideState && !this.muted) || this.muted || this.showsSource) {
+          Row({space:4}){
+            if(this.agent.state==='needs_you' && !this.hideState && !this.muted)this.needsReply()
+            if (!(this.showUnreadSideLine() && this.sideUnread!.replacesPreview)) {
+              Text(this.compactPreview()).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
+            }
+            if(this.muted)this.mutedMark()
+            if(this.showsSource)
+              Text(this.sourceTitle || tr('terminal')).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.ai)
+                .maxLines(1).padding({left:5,right:5,top:1,bottom:1}).backgroundColor(Colors.subtle).borderRadius(7)
+          }.width('100%')
+        }
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
     }.width('100%').alignItems(VerticalAlign.Top).constraintSize({minHeight:this.previewRow?0:44})
       .padding({left:this.previewRow?0:this.leftInset,right:this.previewRow?0:20,top:this.previewRow?2:16,bottom:this.previewRow?2:17})

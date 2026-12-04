@@ -20,9 +20,12 @@ export class EngineStretchesLoader {
   @Trace revision: number = 0;
   @Trace loading: boolean = false;
   @Trace errorAgent: string = '';
+  @Trace hasMore: boolean = false;
+  @Trace nextLegAgentLabel: string = '';
 
   private targetKey: string = '';
   private historyKey: string = '';
+  private liveSessionId: string = '';
   private history: EngineLegInfo[] = [];
   private itemsBySession: Map<string, TranscriptItem[]> = new Map();
   private hasMoreBySession: Map<string, boolean> = new Map();
@@ -34,6 +37,7 @@ export class EngineStretchesLoader {
     this.sequence++;
     this.targetKey = '';
     this.historyKey = '';
+    this.liveSessionId = '';
     this.history = [];
     this.itemsBySession.clear();
     this.hasMoreBySession.clear();
@@ -41,6 +45,28 @@ export class EngineStretchesLoader {
     this.failedSessions.clear();
     this.loading = false;
     this.errorAgent = '';
+    this.hasMore = false;
+    this.nextLegAgentLabel = '';
+  }
+
+  private refreshSummary(): void {
+    let anyMore = false;
+    let loadingLabel = '';
+    let moreLabel = '';
+    let fallbackLabel = '';
+    for (let i = this.history.length - 1; i >= 0; i--) {
+      const leg = this.history[i];
+      if (!leg.sessionId || leg.sessionId === this.liveSessionId) continue;
+      const label = otherEngineName(leg.agent || 'claude');
+      if (!fallbackLabel) fallbackLabel = label;
+      if (!loadingLabel && this.loadingSessions.has(leg.sessionId)) loadingLabel = label;
+      if (this.hasMoreBySession.get(leg.sessionId) === true) {
+        anyMore = true;
+        if (!moreLabel) moreLabel = label;
+      }
+    }
+    this.hasMore = anyMore;
+    this.nextLegAgentLabel = loadingLabel || this.errorAgent || moreLabel || fallbackLabel;
   }
 
   sync(client: ClientModel, row: ResourceRow): void {
@@ -64,12 +90,14 @@ export class EngineStretchesLoader {
 
     this.targetKey = nextTargetKey;
     this.historyKey = nextHistoryKey;
+    this.liveSessionId = sid;
     this.history = history;
     this.itemsBySession.clear();
     this.hasMoreBySession.clear();
     this.loadingSessions.clear();
     this.failedSessions.clear();
     this.errorAgent = '';
+    this.refreshSummary();
     const seq = ++this.sequence;
     this.revision++;
 
@@ -98,6 +126,7 @@ export class EngineStretchesLoader {
     for (const leg of targets) {
       if (seq !== this.sequence) return;
       this.loadingSessions.add(leg.sessionId);
+      this.refreshSummary();
       try {
         const path = '/api/v1/sessions/' + segment(row.machine) + '/' + segment(leg.sessionId) +
           '/items?turns=4&fold_work=1&lazy_images=1';
@@ -114,11 +143,15 @@ export class EngineStretchesLoader {
         if (!this.errorAgent) this.errorAgent = label;
       } finally {
         this.loadingSessions.delete(leg.sessionId);
-        if (seq === this.sequence) this.revision++;
+        if (seq === this.sequence) {
+          this.refreshSummary();
+          this.revision++;
+        }
       }
     }
     if (seq === this.sequence) {
       this.loading = false;
+      this.refreshSummary();
       this.revision++;
     }
   }
@@ -144,6 +177,7 @@ export class EngineStretchesLoader {
       : 'turns=4&fold_work=1&lazy_images=1';
     this.loading = true;
     this.loadingSessions.add(targetLeg.sessionId);
+    this.refreshSummary();
     try {
       const path = '/api/v1/sessions/' + segment(row.machine) + '/' + segment(targetLeg.sessionId) + '/items?' + query;
       const data = await client.repo().call(path);
@@ -154,6 +188,7 @@ export class EngineStretchesLoader {
       this.hasMoreBySession.set(targetLeg.sessionId, Wire.bool(data, 'has_more'));
       this.failedSessions.delete(targetLeg.sessionId);
       this.errorAgent = this.firstFailureLabel();
+      this.refreshSummary();
       this.revision++;
       return true;
     } catch (_) {
@@ -161,6 +196,7 @@ export class EngineStretchesLoader {
         const label = otherEngineName(targetLeg.agent || 'claude');
         this.failedSessions.set(targetLeg.sessionId, label);
         this.errorAgent = label;
+        this.refreshSummary();
         this.revision++;
       }
       return false;
@@ -168,6 +204,7 @@ export class EngineStretchesLoader {
       this.loadingSessions.delete(targetLeg.sessionId);
       if (seq === this.sequence) {
         this.loading = false;
+        this.refreshSummary();
         this.revision++;
       }
     }

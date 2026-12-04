@@ -77,14 +77,19 @@ export function composerModelName(id: string): string {
 export function validComposerModelID(id: string): boolean {
   return !modelIDProblem(id, (key: string): string => key);
 }
-
 function liveRow(client: ClientModel): ResourceRow | undefined {
   const selected = client.selected, manager = client.profile.manager, group = client.profile.id;
+  if (!selected) return undefined;
+  const selectedId = selected.session || selected.id || '';
+  const selectedData: Fields = typeof selected.data === 'function' ? selected.data() : Wire.record(null);
+  if (selectedId.includes('@') || Wire.bool(selectedData, 'is_subagent') || Wire.text(selectedData, 'source_kind') === 'subagent_transcript') {
+    return undefined;
+  }
   if (!client.connected || !client.canCompose() || !['session', 'conversation'].includes(selected.kind) ||
     selected.manager && selected.manager !== manager || selected.group && selected.group !== group) return undefined;
   const pool = (client.sessions || []).concat(client.conversations || []);
   return pool.find((s: ResourceRow) => s.manager === manager && (!s.group || s.group === group) && s.machine === selected.machine &&
-    (s.session || s.id) === (selected.session || selected.id));
+    (s.session || s.id) === selectedId);
 }
 
 function claude(data: Fields): boolean {
@@ -169,6 +174,14 @@ export class SessionComposerModes {
     return this.isAssistant(client) && assistantPickerActive(client.features);
   }
 
+  private canSwitchSessionRow(client: ClientModel, row: ResourceRow): boolean {
+    if (!row || row.kind === 'conversation' || Wire.bool(row.data(), 'assistant') || !client.canCompose()) return false;
+    const d = row.data();
+    if (Wire.bool(d, 'deleted') || Wire.bool(d, 'is_subagent') || (row.session || row.id).includes('@')) return false;
+    const feats = client.features || [];
+    return feats.includes(LAUNCHER_SWITCH_FEAT) || feats.includes(ENGINE_SWITCH_FEAT);
+  }
+
   visible(client: ClientModel): boolean {
     const row = liveRow(client);
     if (!row) return false;
@@ -177,7 +190,7 @@ export class SessionComposerModes {
     if ((row.kind === 'conversation' || Wire.bool(d, 'assistant')) && assistantPickerActive(client.features)) {
       return true;
     }
-    return !!(Wire.text(d, 'model') || Wire.text(d, 'effort') || parseServiceTiers(d).length > 0 || readPendingSwitch(d));
+    return !!(Wire.text(d, 'model') || Wire.text(d, 'effort') || parseServiceTiers(d).length > 0 || readPendingSwitch(d) || this.canSwitchSessionRow(client, row));
   }
 
   data(client: ClientModel): Fields { return liveRow(client)?.data() || {}; }
@@ -202,15 +215,23 @@ export class SessionComposerModes {
 
   canSwitchLauncher(client: ClientModel): boolean {
     const row = this.current(client);
-    if (!row || this.isAssistant(client) || !client.canCompose()) return false;
-    const d = row.data();
-    if (Wire.bool(d, 'is_subagent') || (row.session || row.id).includes('@')) return false;
-    const feats = client.features || [];
-    return feats.includes(LAUNCHER_SWITCH_FEAT) || feats.includes(ENGINE_SWITCH_FEAT);
+    return !!row && this.canSwitchSessionRow(client, row);
   }
 
   isCrossEngineSwitchTarget(client: ClientModel, target: SessionLauncher): boolean {
     return normalizeEngineKind(this.currentEngine(client)) !== normalizeEngineKind(target.agent || target.name);
+  }
+
+  switchableLaunchers(client: ClientModel): SessionLauncher[] {
+    if (!this.canSwitchLauncher(client)) return [];
+    const feats = client.features || [];
+    const allowSameEngine = feats.includes(LAUNCHER_SWITCH_FEAT);
+    const allowCrossEngine = feats.includes(ENGINE_SWITCH_FEAT);
+    const curLauncher = this.currentLauncher(client);
+    return this.launchers.filter((entry: SessionLauncher) => {
+      if (entry.name === curLauncher) return true;
+      return this.isCrossEngineSwitchTarget(client, entry) ? allowCrossEngine : allowSameEngine;
+    });
   }
 
   engineDisplayName(raw: string): string {
@@ -284,25 +305,28 @@ export class SessionComposerModes {
     this.key = key;
     this.repo = client.repo();
     this.stagedSwitch = readPendingSwitch(row.data());
-    if (!models || !modelCapable(row.data()) || !launcher(row)) return;
+    const needModels = models && modelCapable(row.data()) && !!launcher(row);
+    const needLaunchers = this.canSwitchLauncher(client);
+    if (!needModels && !needLaunchers) return;
     const seq = this.sequence;
     this.loading = true;
     try {
       const mid = row.machine || client.mainMachineId;
-      const modelReqPath = '/api/v1/machines/' + encodeURIComponent(mid) + '/launchers/' + encodeURIComponent(launcher(row)) + '/models';
-      const launcherReqPath = '/api/v1/machines/' + encodeURIComponent(mid) + '/launchers';
-      const reqs: Promise<Fields>[] = [this.repo.call(modelReqPath)];
-      const feats = client.features || [];
-      if (!this.isAssistant(client) && (feats.includes(LAUNCHER_SWITCH_FEAT) || feats.includes(ENGINE_SWITCH_FEAT))) {
-        reqs.push(this.repo.call(launcherReqPath).catch((): Fields => Wire.payload([], [])));
-      }
-      const results = await Promise.all(reqs);
+      const modelPromise: Promise<Fields | undefined> = needModels
+        ? this.repo.call('/api/v1/machines/' + encodeURIComponent(mid) + '/launchers/' + encodeURIComponent(launcher(row)) + '/models')
+        : Promise.resolve(undefined);
+      const launcherPromise: Promise<Fields | undefined> = needLaunchers
+        ? this.repo.call('/api/v1/machines/' + encodeURIComponent(mid) + '/launchers').catch((): Fields => Wire.payload([], []))
+        : Promise.resolve(undefined);
+      const modelResult = await modelPromise;
+      const launcherResult = await launcherPromise;
       if (seq !== this.sequence || !this.current(client)) return;
-      const result = results[0];
-      this.locked = Wire.bool(result, 'locked');
-      this.catalog = Wire.rows(result, 'models').filter((m: Fields) => !!Wire.text(m, 'id') && !Wire.bool(m, 'disabled'));
-      if (results.length > 1) {
-        this.launchers = SessionLauncher.choices(Wire.rows(results[1], 'launchers'));
+      if (modelResult) {
+        this.locked = Wire.bool(modelResult, 'locked');
+        this.catalog = Wire.rows(modelResult, 'models').filter((m: Fields) => !!Wire.text(m, 'id') && !Wire.bool(m, 'disabled'));
+      }
+      if (launcherResult) {
+        this.launchers = SessionLauncher.choices(Wire.rows(launcherResult, 'launchers'));
       }
     } catch (_) {
       if (this.current(client) && seq === this.sequence) this.error = 'flow_models_offline';
@@ -319,14 +343,25 @@ export class SessionComposerModes {
     permissionMode: string = ''
   ): Promise<boolean> {
     const row = this.current(client), repo = this.repo;
-    if (!row || !repo || this.saving || !this.canSwitchLauncher(client) || !targetLauncher.name.trim()) return false;
-    const seq = this.sequence, op = util.generateRandomUUID(), path = modePath(row);
-    const body = Wire.payload(['launcher'], [targetLauncher.name.trim()]);
+    const targetName = targetLauncher.name.trim();
+    if (!row || !repo || this.saving || !this.canSwitchLauncher(client) || !targetName) return false;
     const from = this.currentLauncher(client);
+    const isCancel = !!from && targetName === from;
+    if (!isCancel) {
+      const feats = client.features || [];
+      const isCross = this.isCrossEngineSwitchTarget(client, targetLauncher);
+      if (isCross && !feats.includes(ENGINE_SWITCH_FEAT)) return false;
+      if (!isCross && !feats.includes(LAUNCHER_SWITCH_FEAT)) return false;
+    } else if (!this.hasPendingSwitch(client)) {
+      return false;
+    }
+
+    const seq = this.sequence, op = util.generateRandomUUID(), path = modePath(row);
+    const body = Wire.payload(['launcher'], [targetName]);
     if (from) body['from'] = from;
-    if (model.trim()) body['model'] = model.trim();
-    if (effort.trim()) body['effort'] = effort.trim();
-    if (permissionMode.trim()) body['permission_mode'] = permissionMode.trim();
+    if (!isCancel && model.trim()) body['model'] = model.trim();
+    if (!isCancel && effort.trim()) body['effort'] = effort.trim();
+    if (!isCancel && permissionMode.trim()) body['permission_mode'] = permissionMode.trim();
 
     this.saving = true;
     this.error = '';
@@ -334,13 +369,18 @@ export class SessionComposerModes {
     try {
       const res = await repo.call(path, 'POST', body, op, admit);
       if (!this.current(client) || this.sequence !== seq) return false;
-      this.stagedSwitch = readPendingSwitch(res) || {
-        launcher: targetLauncher.name.trim(),
-        model: model.trim(),
-        effort: effort.trim(),
-        agent: targetLauncher.agent,
-        at: new Date().toISOString()
-      };
+      const serverPending = readPendingSwitch(res);
+      if (isCancel && !serverPending) {
+        this.stagedSwitch = undefined;
+      } else {
+        this.stagedSwitch = serverPending || {
+          launcher: targetName,
+          model: model.trim(),
+          effort: effort.trim(),
+          agent: targetLauncher.agent,
+          at: new Date().toISOString()
+        };
+      }
       await client.refresh();
       return !!this.current(client) && this.sequence === seq;
     } catch (e) {
@@ -352,6 +392,14 @@ export class SessionComposerModes {
     } finally {
       if (this.current(client) && seq === this.sequence) this.saving = false;
     }
+  }
+
+  async cancelPendingSwitch(client: ClientModel): Promise<boolean> {
+    const cur = this.currentLauncher(client);
+    if (!cur || !this.hasPendingSwitch(client)) return false;
+    const match = this.launchers.find((entry: SessionLauncher) => entry.name === cur);
+    const target = match || new SessionLauncher(cur, this.currentEngine(client), cur, true);
+    return this.stageLauncherSwitch(client, target);
   }
 
   private allowed(client: ClientModel, field: string, value: string, ownOp: string = ''): boolean {

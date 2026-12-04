@@ -2,6 +2,8 @@
 // Ported from apple/Persona/Views/Chat/AssistantModelSheet.swift and web/src/lib/conversation-switch.ts.
 // Strict ArkTS compatible and host-testable.
 
+import { legacyProduct } from './WireCompatibility';
+
 export const ASSISTANT_MODEL_PICK_FEATURE: string = 'assistant_model_pick';
 export const ASSISTANT_SEGMENTS_FEATURE: string = 'assistant_segments';
 
@@ -186,7 +188,7 @@ export function switchNeeded(session: AssistantSessionSnapshot, target: Assistan
   if (normalizeAgentID(sessionEngine(session)) !== normalizeAgentID(launcherEngine(target))) return true;
   if (session.launcher.startsWith('persona_ext_') || target.name.startsWith('persona_ext_')) return true;
   const src = target.source || '';
-  const runtimeTarget = !['', 'persona', 'jarvis', 'zshrc', 'path', 'builtin'].includes(src);
+  const runtimeTarget = !['', 'persona', legacyProduct, 'zshrc', 'path', 'builtin'].includes(src);
   if (session.sourceKind === 'runtime') {
     return !runtimeTarget || session.sourceInstanceId !== src;
   }
@@ -196,7 +198,7 @@ export function switchNeeded(session: AssistantSessionSnapshot, target: Assistan
 export function launcherSupervisionPolicy(target: AssistantLauncherOption): boolean {
   if (!target.name.trim() || target.name.startsWith('persona_ext_')) return false;
   const src = target.source || '';
-  const isNative = !src || ['zshrc', 'path', 'builtin', 'persona', 'jarvis'].includes(src);
+  const isNative = !src || ['zshrc', 'path', 'builtin', 'persona', legacyProduct].includes(src);
   const rawAgent = target.runtimeAgent.trim();
   if (isNative) {
     if (!rawAgent) return true;
@@ -356,7 +358,7 @@ export function configuredFallback(
 ): ConfiguredModelFallback | undefined {
   if (visibleModels.length > 0) return undefined;
   const id = launcher.model.trim();
-  if (!id || id === '默认') return undefined;
+  if (!id || id === '默认') return undefined; // i18n-ignore: legacy wire value, never displayed
   return { id, sendsDefault: locked };
 }
 
@@ -400,13 +402,14 @@ export function buildStrictSwitchRequest(input: AssistantSwitchRequestInput): Re
 
 export function isTerminalSwitchPhase(phase: string): boolean {
   const p = (phase || '').trim().toLowerCase();
-  return p === 'prepared' || p === 'active' || p === 'done' || p === 'completed' || p === 'applied' ||
-    p === 'rejected' || p === 'failed' || p === 'error' || p === 'cancelled' || p === 'canceled' || p === 'in_doubt';
+  return p === 'active' || p === 'done' || p === 'completed' || p === 'applied' ||
+    p === 'rejected' || p === 'failed' || p === 'error' || p === 'cancelled' || p === 'canceled' ||
+    p === 'expired' || p === 'in_doubt';
 }
 
 export function isSuccessSwitchPhase(phase: string): boolean {
   const p = (phase || '').trim().toLowerCase();
-  return p === 'prepared' || p === 'active' || p === 'done' || p === 'completed' || p === 'applied';
+  return p === 'active' || p === 'done' || p === 'completed' || p === 'applied';
 }
 
 export function isUncertainSwitchPhase(phase: string): boolean {

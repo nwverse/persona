@@ -7,7 +7,7 @@ import { bundleManager } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { i18n } from '@kit.LocalizationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { AGENT_MESSAGE_HOLD, isAgentMessagePost, heldReceipt202, hubUserMessage, planOverlapRef, publicMutationError, writeResultUnknown } from '../core/TransportPolicy';
+import { AGENT_MESSAGE_HOLD, CLOSEOUT_MARKDOWN_FEATURE, isAgentMessagePost, heldReceipt202, hubUserMessage, planOverlapRef, publicMutationError, writeResultUnknown } from '../core/TransportPolicy';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { cert } from '@kit.DeviceCertificateKit';
 import { connection, socket } from '@kit.NetworkKit';
@@ -356,7 +356,11 @@ export class HubTransport {
   hello(features: string[]): boolean {
     const identity = JSON.parse(JSON.stringify(this.clientMetadata())) as Record<string, Object>;
     identity['type'] = 'client_hello';
-    identity['features'] = features.concat([AGENT_MESSAGE_HOLD, 'session_live', 'session_live_tools']);
+    const advertised: string[] = features.slice();
+    for (const flag of [AGENT_MESSAGE_HOLD, 'session_live', 'session_live_tools', CLOSEOUT_MARKDOWN_FEATURE]) {
+      if (!advertised.includes(flag)) advertised.push(flag);
+    }
+    identity['features'] = advertised;
     identity['locale'] = clientLocale(i18n.getSystemLanguage());
     identity['client_protocol'] = CLIENT_PROTOCOL;
     identity['min_hub_protocol'] = MIN_HUB_PROTOCOL;
@@ -421,6 +425,7 @@ export class HubTransport {
     }
     const messagePost = isAgentMessagePost(verb, path);
     if (messagePost) headers['X-Persona-Features'] = AGENT_MESSAGE_HOLD;
+    else if (verb === 'GET' && !headers['X-Persona-Features']) headers['X-Persona-Features'] = CLOSEOUT_MARKDOWN_FEATURE;
     if (body !== undefined) headers['Content-Type'] = contentType;
     if (opId) {
       if (!/^[A-Za-z0-9._:-]{1,128}$/.test(opId)) throw new Error('invalid_operation_id');

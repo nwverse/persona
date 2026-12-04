@@ -1,4 +1,5 @@
 import { turnChangesFromWork } from '../core/WorkPresentation';
+import type { BotmuxAttachmentMeta, BotmuxMessage } from '../core/BotmuxPresentation';
 import type { BackgroundRound } from '../core/BackgroundActivity';
 import { activityFeedRound, splitBackgroundRounds } from '../core/BackgroundActivity';
 import type { TailBranchSummary, ViewerRole } from '../core/RewindEdit';
@@ -118,6 +119,8 @@ import {
   serializeSidebarPagesForWire
 } from '../core/SidebarNavigation';
 import type { NavigationPatchOptions, NavigationSyncStatus, SidebarPagesConfig } from '../core/SidebarNavigation';
+
+const CLIENT_CLOSEOUT_MARKDOWN_FEATURE: string = 'closeout.markdown.v1';
 
 const TODOS_V2_AUTO_SEEN_CHOICES: string[] = ['off', 'subtasks', 'all_autonomous'];
 const TODOS_V2_REVIEW_SLA_CHOICES: number[] = [0, 12, 24, 48];
@@ -357,6 +360,7 @@ export class ClientModel {
     const features = nativeNotifications.features(includeNotify).slice();
     const extra: string[] = [
       COUNTS_VIEW_FEATURE,
+      CLIENT_CLOSEOUT_MARKDOWN_FEATURE,
       'sessions_side_fold',
       'assistant_model_pick',
       'launcher_switch',
@@ -1014,6 +1018,8 @@ export class ClientModel {
       }
       if (view.demo && view.isChat() && view.chatVisible) {
         void view.loadChat(view.selected);
+      } else if (view.isChat() && view.selected.kind === 'session' && (view.connected || view.demo)) {
+        view.refreshDecisions().catch(() => {});
       }
     });
   }
@@ -1958,6 +1964,21 @@ export class ClientModel {
         this.sideViews.forEach((sv: ClientModel) => {
           if (!sv.retired) sv.transcript?.receive(data);
         });
+      }
+      if (type === 'interaction' || type === 'interactions' || type === 'interaction_resolved') {
+        this.sideViews.forEach((sv: ClientModel) => {
+          if (!sv.retired && sv.isChat() && sv.selected.kind === 'session') {
+            sv.refreshDecisions().catch(() => {});
+          }
+        });
+      }
+      if (type === 'interaction_reanswered') {
+        const parsedRe = parseInteractionReansweredEvent(data);
+        if (parsedRe) {
+          this.sideViews.forEach((sv: ClientModel) => {
+            if (!sv.retired) sv.noteReanswered(parsedRe.id, parsedRe.answers);
+          });
+        }
       }
       if (type === 'hello') {
         this.publishedImageLimits = Wire.object(data, 'image_limits');
@@ -3267,8 +3288,43 @@ export class ClientModel {
   }
   private seenPending = new Set<string>();
 
+  private detailRefreshPending = new Set<string>();
+
+  async refreshSessionDetail(row: ResourceRow = this.selected): Promise<boolean> {
+    if (row.kind !== 'session' || !this.connected || !row.machine) return false;
+    const sid = row.session || row.id;
+    if (!sid || sid.includes('@')) return false;
+    const target = this.target(row), repo = this.repo(), generation = this.generation, scope = this.scope();
+    const key = JSON.stringify([generation, scope, target]);
+    if (this.detailRefreshPending.has(key)) return false;
+    this.detailRefreshPending.add(key);
+    try {
+      const path = '/api/v1/sessions/' + segment(row.machine) + '/' + segment(sid);
+      const result = await repo.call(path, 'GET', {}, '', (): boolean => this.owns(generation, scope) && this.repository === repo);
+      if (!this.owns(generation, scope) || this.repository !== repo) return false;
+      const detail = Wire.object(result, 'session');
+      if (!Object.keys(detail).length) return false;
+      const applyDetail = (item: ResourceRow): ResourceRow => {
+        if (this.target(item) !== target) return item;
+        const copy = item.copy(item.group, Wire.text(detail, 'state', item.state));
+        copy.title = Wire.text(detail, 'title', copy.title);
+        copy.path = Wire.text(detail, 'cwd', copy.path);
+        copy.raw = JSON.stringify(detail);
+        return copy;
+      };
+      this.sessions = this.sessions.map(applyDetail);
+      if (this.target() === target) this.selected = applyDetail(this.selected);
+      this.publishDirectory();
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      this.detailRefreshPending.delete(key);
+    }
+  }
+
   private async acknowledgeVisibleSession(row: ResourceRow): Promise<void> {
-    if (row.kind !== 'session' || !this.chatVisible || !this.connected || this.target(row) !== this.target()) return;
+    if (row.kind !== 'session' || (row.session || row.id).includes('@') || !this.chatVisible || !this.connected || this.target(row) !== this.target()) return;
     const session = this.sessionRow(row), raw = session.data();
     if (session.state !== 'unread' && !(session.state === 'idle' && Wire.bool(Wire.object(raw, 'work'), 'just_finished'))) return;
     const target = this.target(row), repo = this.repo(), generation = this.generation, scope = this.scope();
@@ -3378,20 +3434,65 @@ export class ClientModel {
   private projectMessages(items: readonly TranscriptItem[], running: boolean, historical: boolean = false): ChatMessage[] {
     const target = this.target();
     const session = this.sessionRow().data();
-    const delegated = Wire.text(session, 'source_kind') === 'subagent_transcript';
+    const cwd = Wire.text(session, 'cwd') || this.selected?.path || '';
+    const delegated = Wire.text(session, 'source_kind') === 'subagent_transcript' || (this.selected?.session || this.selected?.id || '').includes('@');
     const messages = projectTranscriptRows(items, !historical && (running || !!this.transcript?.liveActive), historical ? undefined : this.transcript?.liveTools, Wire.text(session, 'agent'),
       (action: string): string => tr('next_step_' + action),
       (): number => !historical && this.connected ? this.transcript?.turnStartedBefore(items[0]?.seq ?? 0) ?? 0 : 0).map((row): ChatMessage => {
       if (row.kind === 'work') {
         const summary = new ChatMessage(row.id, 'work');
         summary.historical = historical;
-        summary.work = row.work; summary.turnChanges = turnChangesFromWork(row.work); summary.ownerTarget = target;
+        summary.work = row.work; summary.turnChanges = turnChangesFromWork(row.work, cwd); summary.ownerTarget = target;
         summary.at = row.work.userMessages.length ? this.itemTime(row.work.userMessages[0]) : 0;
         summary.running = row.work.running; summary.toolCount = row.work.toolCount; summary.thoughtCount = row.work.thoughtCount;
         return summary;
       }
       const item = row.item;
       const message = new ChatMessage(row.id);
+      const rawBm = item['botmux'];
+      if (rawBm !== null && rawBm !== undefined && typeof rawBm === 'object' && !Array.isArray(rawBm)) {
+        const bmRec = rawBm as Record<string, Object>;
+        const bmKind = typeof bmRec['kind'] === 'string' ? (bmRec['kind'] as string).trim() : '';
+        if (bmKind) {
+          const bmMeta: BotmuxAttachmentMeta[] = [];
+          const rawMeta = bmRec['attachment_meta'];
+          if (Array.isArray(rawMeta)) {
+            for (const entryObj of rawMeta as Object[]) {
+              if (entryObj === null || entryObj === undefined || typeof entryObj !== 'object' || Array.isArray(entryObj)) continue;
+              const metaRec = entryObj as Record<string, Object>;
+              const mKind = typeof metaRec['kind'] === 'string' ? (metaRec['kind'] as string).trim() : '';
+              if (!mKind) continue;
+              const mName = typeof metaRec['name'] === 'string' ? (metaRec['name'] as string).trim() : '';
+              const mMime = typeof metaRec['mime_type'] === 'string' ? (metaRec['mime_type'] as string).trim() : '';
+              bmMeta.push({ kind: mKind, name: mName || undefined, mime_type: mMime || undefined });
+            }
+          }
+          const bmMentions: string[] = Array.isArray(bmRec['mentions'])
+            ? (bmRec['mentions'] as Object[]).filter((v: Object) => typeof v === 'string').map((v: Object) => (v as string).trim()).filter((v: string) => v.length > 0)
+            : [];
+          const bmCountRaw = typeof bmRec['attachments'] === 'number' && Number.isFinite(bmRec['attachments']) ? Math.max(0, Math.trunc(bmRec['attachments'] as number)) : 0;
+          const bmSender = typeof bmRec['sender'] === 'string' ? (bmRec['sender'] as string).trim() : '';
+          const bmSenderType = typeof bmRec['sender_type'] === 'string' ? (bmRec['sender_type'] as string).trim() : '';
+          const bmSource = typeof bmRec['source'] === 'string' ? (bmRec['source'] as string).trim() : '';
+          const decodedBm: BotmuxMessage = {
+            kind: bmKind,
+            text: typeof bmRec['text'] === 'string' ? bmRec['text'] as string : '',
+            sender: bmSender || undefined,
+            sender_type: bmSenderType || undefined,
+            quoted: bmRec['quoted'] === true,
+            topic_context: bmRec['topic_context'] === true,
+            thread: bmRec['thread'] === true,
+            attachments: bmCountRaw,
+            attachment_meta: bmMeta,
+            mentions: bmMentions,
+            source: bmSource || undefined,
+            final: bmRec['final'] === true,
+            voice: bmRec['voice'] === true,
+            truncated: bmRec['truncated'] === true
+          };
+          message.botmux = decodedBm;
+        }
+      }
       message.ownerTarget = target; message.itemId = item.id; message.at = this.itemTime(item);
       message.historical = historical;
       if (item.role === 'user') {
@@ -3668,6 +3769,10 @@ export class ClientModel {
     return this.dispatchMessage(prepared.repository, prepared.row, prepared.text, prepared.images, prepared.generation, prepared.scope, prepared.modelTarget, draft, context, JSON.stringify(prepared.snapshot), admit);
   }
   private async dispatchMessage(repo: HubRepository, row: ResourceRow, text: string, images: Object[], generation: number, scope: string, target: string, draft: string | undefined, context: string, attachmentSnapshot: string = '', admit?: () => boolean): Promise<boolean> {
+    if ((row.session || row.id).includes('@') || Wire.bool(this.sessionRow(row).data(), 'is_subagent')) {
+      this.error = 'relation_transcript_notice';
+      return false;
+    }
     const store = new ChatDraftStore(this.local), entry = new ChatOutboxEntry();
     const hub = this.profile.id, pairing = this.pairingRevision();
     const paired = (): boolean => (ClientModel.pairingEpochs.get(hub) || 0) === pairing && this.local.accepts('outbox:' + scope, entry.localEpoch);
@@ -4111,10 +4216,12 @@ export class ClientModel {
     const previous = this.lastComposerSession;
     if (previous && previous.row === row && previous.raw === row.raw) return previous;
     const data = row.data(), caps = Wire.object(data, 'capabilities');
-    const input: SessionCapabilityInput = { sourceKind: Wire.text(data, 'source_kind'),
-      readOnly: Wire.bool(data, 'read_only', Wire.bool(data, 'readonly')), readOnlyReason: Wire.text(data, 'read_only_reason'),
-      capabilities: { read: Wire.bool(caps, 'read'), send: Wire.bool(caps, 'send'), interrupt: Wire.bool(caps, 'interrupt'),
-        approve: Wire.bool(caps, 'approve'), terminal: Wire.bool(caps, 'terminal'), attach: Wire.bool(caps, 'attach') } };
+    const sid = row.session || row.id;
+    const subagent = sid.includes('@') || Wire.bool(data, 'is_subagent') || Wire.text(data, 'source_kind') === 'subagent_transcript';
+    const input: SessionCapabilityInput = { sourceKind: subagent ? 'subagent_transcript' : Wire.text(data, 'source_kind'),
+      readOnly: Wire.bool(data, 'read_only', Wire.bool(data, 'readonly')) || subagent, readOnlyReason: Wire.text(data, 'read_only_reason'),
+      capabilities: { read: Wire.bool(caps, 'read'), send: !subagent && Wire.bool(caps, 'send'), interrupt: !subagent && Wire.bool(caps, 'interrupt'),
+        approve: !subagent && Wire.bool(caps, 'approve'), terminal: !subagent && Wire.bool(caps, 'terminal'), attach: !subagent && Wire.bool(caps, 'attach') } };
     const next: ComposerSessionSnapshot = { row, raw: row.raw, data, capabilities: sessionCapabilities(input) };
     this.lastComposerSession = next;
     return next;
@@ -4193,7 +4300,7 @@ export class ClientModel {
     const source = Wire.text(data, 'source_kind'), status = Wire.text(data, 'status', row.state);
     if ((!source || source === 'codex_history') && ['offline', 'interrupted'].includes(status) &&
       Wire.bool(caps, 'read') && Wire.bool(caps, 'terminal') && !Wire.bool(caps, 'send')) return 'agent_stopped';
-    if (source === 'subagent_transcript') return 'relation_transcript_notice';
+    if (source === 'subagent_transcript' || Wire.bool(data, 'is_subagent') || (row.session || row.id).includes('@')) return 'relation_transcript_notice';
     if (Wire.bool(data, 'archived')) return 'read_only';
     if (Wire.bool(data, 'deleted') || this.coldHeldPlaceholder(row, data) || !snapshot.capabilities.canSend ||
       (Wire.has(data, 'capabilities') && !Wire.bool(caps, 'send'))) return 'read_only';
@@ -4214,10 +4321,6 @@ export class ClientModel {
   canCompose(): boolean {
     if (!this.isChat()) return false;
     const snapshot = this.composerSession();
-    if ((snapshot.row.kind === 'conversation' || Wire.bool(snapshot.data, 'assistant')) &&
-      Wire.text(snapshot.data, 'origin').trim() === 'aside') {
-      return false;
-    }
     const notice = this.agentInputNotice();
     return snapshot.capabilities.canSend && (!notice || notice === 'agent_computer_holds');
   }
@@ -4342,10 +4445,26 @@ export class ClientModel {
     );
     if (active.length > 0) {
       for (const viewer of active) {
+        const merged = this.appendContextEntries(viewer.sourceContext, jsonContext);
+        if (utf8Bytes(merged) > 100000) {
+          this.error = 'chat_attachment_request_too_large';
+          viewer.error = 'chat_attachment_request_too_large';
+          return false;
+        }
+        const prevContext = viewer.sourceContext;
+        const prevRevision = viewer.draftRevision;
         viewer.cancelDraftTimer();
-        viewer.sourceContext = this.appendContextEntries(viewer.sourceContext, jsonContext);
+        viewer.sourceContext = merged;
         viewer.draftRevision = util.generateRandomUUID();
-        try { await viewer.persistDraft(); } catch (_) {}
+        try {
+          await viewer.persistDraft();
+        } catch (_) {
+          viewer.sourceContext = prevContext;
+          viewer.draftRevision = prevRevision;
+          viewer.error = 'cache_unavailable';
+          this.error = 'cache_unavailable';
+          return false;
+        }
       }
       return true;
     }
@@ -4353,6 +4472,10 @@ export class ClientModel {
       const store = new ChatDraftStore(this.local);
       const existing = await store.read(target);
       const merged = this.appendContextEntries(existing.context, jsonContext);
+      if (utf8Bytes(merged) > 100000) {
+        this.error = 'chat_attachment_request_too_large';
+        return false;
+      }
       const draft = new ChatDraft();
       draft.text = existing.text;
       draft.context = merged;
@@ -4360,6 +4483,7 @@ export class ClientModel {
       await store.save(target, draft);
       return true;
     } catch (_) {
+      this.error = 'cache_unavailable';
       return false;
     }
   }
@@ -4675,8 +4799,10 @@ export class ClientModel {
   }
   canAutoRenameAgent(row: ResourceRow): boolean {
     if (!this.connected || row.kind !== 'session' || Wire.bool(row.data(), 'assistant')) return false;
-    if (!this.demo && !this.features.includes('agent_autoname')) return false;
+    const data = row.data();
     const sid = row.session || row.id;
+    if (sid.includes('@') || Wire.bool(data, 'is_subagent') || Wire.text(data, 'source_kind') === 'subagent_transcript') return false;
+    if (!this.demo && !this.features.includes('agent_autoname')) return false;
     return !!row.machine && !!sid;
   }
   isAutoRenamingRow(row: ResourceRow): boolean {

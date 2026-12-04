@@ -5,6 +5,7 @@ import type { NextStepProposal, ToolTurnProjection, TranscriptItem } from '../co
 import type { BranchGroupMeta } from '../core/RewindEdit';
 import type { ReplyTokenUsage } from '../core/ChatDiagnostics';
 import type { EngineSwitchContext } from '../core/EngineSwitch';
+import type { BotmuxMessage } from '../core/BotmuxPresentation';
 
 export class Wire {
   static readonly legacyStartedBy: string = 'started_by_jarvis';
@@ -252,6 +253,7 @@ export interface ConversationRecapItem {
 
 export class ChatMessage {
   turnChanges?: TurnChangeSet;
+  botmux?: BotmuxMessage;
   id: string = '';
   role: string = 'assistant';
   recaps: ConversationRecapItem[] = [];
