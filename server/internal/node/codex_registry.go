@@ -755,6 +755,7 @@ type codexListPass struct {
 	desktopRun       map[string]bool          // Codex home → desktop App process or bus running
 	own              string                   // assistantProject, once ownSet
 	ownSet           bool
+	persona          *ownPersona // ownPersonaOf, once asked
 	// runtimes is the runtime session each Codex thread is listed as (thread → session, runtimecodex.go): the list
 	// has that session's row, so the thread's own is left out and its subagents hang off the session.
 	runtimes map[string]codexClaim
@@ -956,6 +957,18 @@ func (p *codexListPass) knownNonTraexAgent(id string) bool {
 	}
 	kind := p.agentKinds[id]
 	return kind != "" && kind != traexAgent
+}
+
+// ownPersona is n.ownPersonaOf, built once per pass (it follows links).
+func (p *codexListPass) ownPersona(n *Node) ownPersona {
+	if p == nil {
+		return n.ownPersonaOf()
+	}
+	if p.persona == nil {
+		o := n.ownPersonaOf()
+		p.persona = &o
+	}
+	return *p.persona
 }
 
 func (p *codexListPass) assistantProject(n *Node) string {

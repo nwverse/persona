@@ -194,7 +194,7 @@ func (n *Node) claudeHistory(q sessionhistory.Query, ownedOnly bool) []sessionhi
 	n.mu.Lock()
 	forked := maps.Clone(n.forked)
 	n.mu.Unlock()
-	own := n.assistantProject()
+	own := n.ownPersonaOf()
 	persona := n.personaProjectDirs()
 	unlisted := n.runtimes.unlistedTranscripts()
 	newest := map[string]cand{} // an older copy in another config directory is the same session
@@ -210,7 +210,7 @@ func (n *Node) claudeHistory(q sessionhistory.Query, ownedOnly bool) []sessionhi
 		if err != nil || st.ModTime().UnixMilli() < q.Since.UnixMilli() || (st.Size() < 2048 && !forked[id] && !ownedOnly) {
 			continue // a record last written before the window was not used in it
 		}
-		if isAssistantProject(filepath.Base(filepath.Dir(p)), own) {
+		if own.assistantProject(filepath.Base(filepath.Dir(p))) {
 			continue
 		}
 		if !forked[id] && (n.agentFiltered("claude", p) || !unlisted[id] && n.oneShotRun(id, filepath.Base(filepath.Dir(p)), p, st, persona)) {
