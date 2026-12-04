@@ -446,14 +446,6 @@ func (s *Service) confirmOutbound(ctx context.Context, machine, self, tool, text
 // boundary; a source space whose default categories require confirmation (such as health) still confirms every time.
 func (s *Service) confirmOutboundTo(ctx context.Context, machine, self, targetMachine, targetSession string, newDescendant bool, tool, text, summary string, input json.RawMessage) (allowed bool, outcome string, err error) {
 	space, known := s.selfSpace(ctx, self)
-	home := machine
-	if home == "" && self != "" {
-		home = s.directionMachine(ctx, s.settings(ctx), self)
-	}
-	wasPresent := false
-	if self != "" && home != "" {
-		_, wasPresent = s.session(ctx, home, self)
-	}
 	if _, ok := ctx.Value(ownerConfirmedKey{}).(bool); ok && known && !s.trackPolicy(ctx, space).ConfirmOutbound {
 		return true, "", nil // fresh confirmation covers these words, never an isolated track boundary
 	}
@@ -464,6 +456,14 @@ func (s *Service) confirmOutboundTo(ctx context.Context, machine, self, targetMa
 	verdict, _ := s.privacyDecide(ctx, text, self, space, boundary)
 	if verdict.Allows() {
 		return true, "", nil
+	}
+	home := machine
+	if home == "" && self != "" {
+		home = s.directionMachine(ctx, s.settings(ctx), self)
+	}
+	wasPresent := false
+	if self != "" && home != "" {
+		_, wasPresent = s.session(ctx, home, self)
 	}
 	source := cardSecretForm
 	// Approval belongs to this exact proposal, track and decision authority, including cache hits.

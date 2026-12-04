@@ -279,9 +279,10 @@ func (s *Service) custodyAuthorize(ctx context.Context, callerMachine, callerSes
 	return facts.Authorize(main, caller, target, targetSpace, action)
 }
 
-// custodyIsDescendant says whether targetMachine/targetSession has a resolved custody chain that covers caller (it was
-// dispatched by caller, by an agent under caller, or by a conversation whose space caller leads). Unlike custodyCovers,
-// main does not match unowned agents that have no custody record.
+// custodyIsDescendant says whether targetMachine/targetSession is caller's own custody descendant: dispatched or
+// supervised by caller, by an agent under caller, or by a conversation in a space caller leads. Main only matches
+// agents dispatched or supervised directly by main (or an agent under main), never another conversation's agent via
+// main's global level-4 fallback.
 func (s *Service) custodyIsDescendant(ctx context.Context, callerMachine, callerSession, targetMachine, targetSession string) bool {
 	if callerSession == "" || targetMachine == "" || targetSession == "" {
 		return false
@@ -296,8 +297,25 @@ func (s *Service) custodyIsDescendant(ctx context.Context, callerMachine, caller
 		return false
 	}
 	caller := s.custodyCallerRecord(ctx, callerMachine, callerSession)
-	party, pf := kitoutcome.Unpack(custodyadapt.Party(caller))
-	return pf == nil && chain.Covers(party)
+	hasNonMainOwner := false
+	for _, lvl := range custodyadapt.Levels(chain) {
+		switch lvl.Kind {
+		case "agent":
+			if caller.Kind == db.CustodyParentAgent && caller.Machine == lvl.Machine && caller.Session == lvl.Session {
+				return true
+			}
+		case "session", "lead":
+			hasNonMainOwner = true
+			if caller.Kind == db.CustodyParentConversation && caller.Session == lvl.Session {
+				return true
+			}
+		case "main":
+			if !hasNonMainOwner && caller.Kind == db.CustodyParentConversation && caller.Session == lvl.Session {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // custodySpaceOfAgent returns the space of the dispatching conversation on machine/session's custody chain, or "" when

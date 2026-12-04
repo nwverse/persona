@@ -7,8 +7,8 @@ import (
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
 )
 
-// Action is an operation a caller wants to perform on a target agent session (design section 3.3.3). The zero Action
-// is invalid; only its constructors make one, and every method raises a defect on it.
+// Action is an operation a caller wants to perform on a target agent session (design section 3.3.3).
+// The zero Action is invalid; only its constructors make one, and every method raises a defect on it.
 type Action struct{ action uint8 }
 
 // ActionList lists agents.
@@ -193,8 +193,8 @@ func ReleaseAction(m Release) Action {
 	}
 }
 
-// Target identifies the agent session an Authorize check inspects, along with the space it runs in when known. The
-// zero Target is invalid; NewTarget never makes one, and Authorize raises a defect on it.
+// Target identifies the agent session an Authorize check inspects, along with the space it runs in when known.
+// The zero Target is invalid; NewTarget never makes one, and Authorize raises a defect on it.
 type Target struct {
 	agent agentref.Ref
 	space opt.Option[SpaceID]

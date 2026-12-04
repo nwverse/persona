@@ -140,16 +140,28 @@ func (s *Service) exitUseTagged(ctx context.Context, text, sid, space string) (i
 }
 
 // privacyDecide evaluates outbound text leaving conversation sid of space across boundary through privacy.Decide,
-// unifying the static trackPolicy (source default categories) and dynamic exitPolicy (text tags).
+// unifying the static trackPolicy (source default categories) and dynamic exitPolicy (text tags). When the source
+// space is registered with non-confirming defaults and the destination stays inside the caller's custody boundary,
+// privacy.Decide always allows without calling the text-tagging model.
 func (s *Service) privacyDecide(ctx context.Context, text, sid, space string, boundary privacy.Boundary) (privacy.Verdict, infoUse) {
+	floor, known := s.trackFloor(ctx, space)
+	defaultConfirm := privacy.ConfirmNone()
+	if s.trackPolicy(ctx, space).ConfirmOutbound {
+		defaultConfirm = privacy.ConfirmRequired()
+	}
+	if known && defaultConfirm == privacy.ConfirmNone() && boundary == privacy.BoundaryInside() {
+		info := infoUse{Categories: floor, Known: true, SourceTrack: space, Rules: s.trackRules(ctx, space)}
+		verdict := privacy.Decide(
+			privacy.NewText(privacy.TagTagged(), privacy.ConfirmNone()),
+			privacy.NewSource(privacy.TrackRegistered(), privacy.ConfirmNone()),
+			boundary,
+		)
+		return verdict, info
+	}
 	info, tagState := s.exitUseTagged(ctx, text, sid, space)
 	trackKnown := privacy.TrackUnknown()
 	if info.Known {
 		trackKnown = privacy.TrackRegistered()
-	}
-	defaultConfirm := privacy.ConfirmNone()
-	if s.trackPolicy(ctx, space).ConfirmOutbound {
-		defaultConfirm = privacy.ConfirmRequired()
 	}
 	tagConfirm := privacy.ConfirmNone()
 	if policyOf(info).ConfirmOutbound {

@@ -1153,7 +1153,11 @@ func (s *Service) planCapabilityCovers(ctx context.Context, machine, sessionID s
 			home = s.directionMachine(ctx, s.settings(ctx), sessionID)
 		}
 		if home != "" {
-			if c, ok := s.session(ctx, home, sessionID); ok && c.PermissionMode != "" {
+			c, ok := s.nodeSession(home, sessionID)
+			if !ok && !s.isMain(ctx, sessionID) {
+				c, ok = s.session(ctx, home, sessionID)
+			}
+			if ok && c.PermissionMode != "" {
 				switch c.PermissionMode {
 				case "bypassPermissions":
 					ceiling = capFull
@@ -1171,10 +1175,10 @@ func (s *Service) planCapabilityCovers(ctx context.Context, machine, sessionID s
 		}
 		need := capWorkspace
 		switch {
-		case t.Readonly || t.Permission == "plan":
-			need = capReadonly
 		case t.Permission == "bypassPermissions":
 			need = capFull
+		case t.Readonly || t.Permission == "plan":
+			need = capReadonly
 		}
 		if need > ceiling {
 			return false

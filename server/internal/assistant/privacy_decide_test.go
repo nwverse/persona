@@ -32,12 +32,13 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	s.recordSubagentLink("box", "child-plain", "qa-machine", "qa-plain-1", proto.SubagentOriginA2A)
 	s.recordSubagentLink("box", "child-health", "qa-machine", "qa-health-1", proto.SubagentOriginA2A)
 
-	// 1. Tagging failure/timeout in ordinary space -> uses default (general), no card, consistent across repeats.
+	// 1. Tagging failure/timeout in ordinary space -> uses default (general), no card, consistent across repeats
+	// (even outside the custody boundary).
 	f.mu.Lock()
 	f.infoTagFails = true
 	f.mu.Unlock()
 	for i := range 2 {
-		ok, outcome, err := s.confirmOutboundTo(ctx, "qa-machine", "qa-plain-1", "box", "child-plain", false,
+		ok, outcome, err := s.confirmOutboundTo(ctx, "qa-machine", "qa-plain-1", "box", "stranger-agent", false,
 			"agent_send", "Summarize the findings.", "summary", nil)
 		if err != nil || !ok || outcome != "" {
 			t.Fatalf("attempt %d: timeout in ordinary space got ok=%v outcome=%q err=%v", i+1, ok, outcome, err)
@@ -69,8 +70,7 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	if !gotCard || !card.OwnerProposal || card.ToolName != "agent_send" {
 		t.Fatalf("expected OwnerProposal card for sensitive text outside boundary, got ok=%v card=%+v", gotCard, card)
 	}
-	deny := false
-	if err := s.resolve(card.ID, proto.Resolution{Allow: &deny}); err != nil {
+	if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: json.RawMessage(`{"allow":false}`)}); err != nil {
 		t.Fatal(err)
 	}
 	if <-done {
@@ -88,7 +88,7 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	if !gotHCard || !hCard.OwnerProposal || hCard.SessionID != "qa-health-1" {
 		t.Fatalf("expected OwnerProposal card for health space to own child, got ok=%v card=%+v", gotHCard, hCard)
 	}
-	if err := s.resolve(hCard.ID, proto.Resolution{Allow: &deny}); err != nil {
+	if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: hCard.ID, Answer: json.RawMessage(`{"allow":false}`)}); err != nil {
 		t.Fatal(err)
 	}
 	if <-doneHealth {
@@ -123,7 +123,10 @@ func TestSpaceTaskPlanTimeoutAndCapabilityCeilingAutoStart(t *testing.T) {
 	)
 
 	// 1. Read-only task_plan from an ordinary space conversation auto-starts even when tagging fails/times out.
-	res, err := s.taskPlanFrom(ctx, "server", "space-member", planArgs(true), nil)
+	roArgs := planArgsWithOverrides(t, map[string]any{
+		"title": "Read space notes", "cwd": "/code/space-ro", "readonly": true, "permission": "plan",
+	})
+	res, err := s.taskPlanFrom(ctx, "server", "space-member", roArgs, nil)
 	if err != nil {
 		t.Fatalf("readonly space task_plan: %v", err)
 	}
@@ -136,7 +139,7 @@ func TestSpaceTaskPlanTimeoutAndCapabilityCeilingAutoStart(t *testing.T) {
 		"title":      "Edit space report",
 		"prompt":     "Update report draft",
 		"machine":    "box",
-		"cwd":        "/code/app",
+		"cwd":        "/code/space-ws",
 		"role":       "worker",
 		"readonly":   false,
 		"why":        "repository is on box",
@@ -154,7 +157,9 @@ func TestSpaceTaskPlanTimeoutAndCapabilityCeilingAutoStart(t *testing.T) {
 	}
 
 	// 3. Space lead whose attested ceiling is prompting (workspace) cannot auto-start a bypassPermissions plan.
-	bypassArgs := planArgsWithOverrides(t, map[string]any{"permission": "bypassPermissions"})
+	bypassArgs := planArgsWithOverrides(t, map[string]any{
+		"title": "Deploy service", "cwd": "/code/space-bypass", "readonly": false, "permission": "bypassPermissions",
+	})
 	promptingCtx := devicewire.WithSourcePermission(ctx, testSourcePermission("space-lead", "task_plan", bypassArgs, "prompting"))
 	res, err = s.taskPlanFrom(promptingCtx, "server", "space-lead", bypassArgs, nil)
 	if err != nil {
