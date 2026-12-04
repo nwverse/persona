@@ -11,7 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/domainkit/domaintest"
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
-	"github.com/nwverse/persona/server/internal/domainkit/outcome"
+	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -42,14 +42,15 @@ func launchCatalogFixture(t *testing.T) (*Service, *a2aTestHub, a2aCaller) {
 		models = append(models, cm)
 	}
 	ch := proto.ChannelConfig{
-		Name:        "gw-synth",
-		DisplayName: "Synth Gateway",
-		BaseURL:     "https://gateway.example.invalid",
-		APIKey:      "test-key-synthetic",
-		Endpoints:   []proto.ChannelEndpoint{{Protocol: proto.ProtocolAnthropicMessages}},
-		Models:      models,
-		ModelPolicy: &proto.ModelPolicy{Mode: proto.ModelPolicyFixed},
-		Machines:    []string{"mac", "box"},
+		Name:          "gw-synth",
+		DisplayName:   "Synth Gateway",
+		BaseURL:       "https://gateway.example.invalid",
+		APIKey:        "test-key-synthetic",
+		Endpoints:     []proto.ChannelEndpoint{{Protocol: proto.ProtocolAnthropicMessages}},
+		Models:        models,
+		ModelPolicy:   &proto.ModelPolicy{Mode: proto.ModelPolicyFixed},
+		Share:         "selected",
+		ScopeMachines: []string{"mac", "box"},
 	}
 	if err := s.saveChannel(ctx, ch, nil); err != nil {
 		t.Fatalf("saveChannel: %v", err)
@@ -226,7 +227,7 @@ func TestFormatLaunchFailureRefusalHelper(t *testing.T) {
 		WithAlternatives(launch.NewExecAlternativeList([]launch.ExecAlternative{alt})).
 		Build())
 
-	_, notFound := outcome.Unpack(launch.MatchModel(domaintest.Ok(t, launch.ParseModelQuery("nonexistent-model")), cands))
+	_, notFound := kitoutcome.Unpack(launch.MatchModel(domaintest.Ok(t, launch.ParseModelQuery("nonexistent-model")), opt.None[launch.Effort](), cands))
 	if notFound == nil {
 		t.Fatal("expected model_not_found failure")
 	}
@@ -245,7 +246,7 @@ func TestFormatLaunchFailureRefusalHelper(t *testing.T) {
 		t.Errorf("en refusal = %q", enErr)
 	}
 
-	_, ambigPrefix := outcome.Unpack(launch.MatchModel(domaintest.Ok(t, launch.ParseModelQuery("synth-model")), cands))
+	_, ambigPrefix := kitoutcome.Unpack(launch.MatchModel(domaintest.Ok(t, launch.ParseModelQuery("synth-model")), opt.None[launch.Effort](), cands))
 	if ambigPrefix == nil {
 		t.Fatal("expected model_ambiguous for prefix synth-model")
 	}

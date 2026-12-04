@@ -12,7 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launch"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/domainkit/outcome"
+	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -95,7 +95,7 @@ func (d execDecl) launchFacts() (launch.LaunchFacts, bool) {
 			f.AddPairCatalog(id, p.runtime, p.channel, known, pairSupply)
 		}
 	}
-	built, fail := outcome.Unpack(f.Build())
+	built, fail := kitoutcome.Unpack(f.Build())
 	return built, fail == nil
 }
 

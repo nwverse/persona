@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/domainkit/domaintest"
+	"github.com/nwverse/persona/server/internal/domainkit/opt"
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -107,7 +108,7 @@ func TestInspectFailureCapsAt8WithOverflow(t *testing.T) {
 		WithOffers(launch.NewModelOfferList(offers)).
 		Build())
 	query := domaintest.Ok(t, launch.ParseModelQuery("unknown-model"))
-	_, fail := outcome.Unpack(launch.MatchModel(query, cands))
+	_, fail := outcome.Unpack(launch.MatchModel(query, opt.None[launch.Effort](), cands))
 	if fail == nil {
 		t.Fatal("expected model_not_found failure")
 	}
