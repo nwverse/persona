@@ -41,6 +41,20 @@ func TestTodoProjectTitlesReuseLookup(t *testing.T) {
 	}
 }
 
+// A main handover moves only the replaced main conversation's tasks: those another conversation dispatched stay.
+func TestMainHandoverLeavesUnrelatedTodos(t *testing.T) {
+	s := newKBService(t, newFakeHub().withMachine())
+	s.todos.loaded = true
+	s.todos.todos = map[string]*Todo{}
+	for index := range 32 {
+		id := fmt.Sprintf("task-%d", index)
+		s.todos.todos[id] = &Todo{ID: id, Origin: "side", Supervision: &Supervision{Reviews: make([]TaskReview, 4)}}
+	}
+	if moved := s.handOverMainTasks(t.Context(), "former", "current"); moved != 0 {
+		t.Fatalf("handover moved %d unrelated tasks", moved)
+	}
+}
+
 func TestTreeTodosCopyReviewHistoryOnce(t *testing.T) {
 	if !isolated(t) {
 		return
