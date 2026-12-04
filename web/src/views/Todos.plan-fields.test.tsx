@@ -231,7 +231,7 @@ describe("the to-do page's date fields", () => {
     expect(safeISO("275761-01-01T00:00")).toBeUndefined();
     expect(safeISO("2026-02-30T10:00")).toBeUndefined();
     expect(safeISO("2026-12-05T25:00")).toBeUndefined();
-    expect(localParts(Date.parse("+010000-01-01T00:00:00.000Z"))).toEqual({ day: "", time: "" });
+    expect(localParts(Date.parse("+010000-01-02T00:00:00.000Z"))).toEqual({ day: "", time: "" });
     expect(localParts(NaN)).toEqual({ day: "", time: "" });
 
     // 1. Pure-date todo (no due_at / no due.time): 6-digit year typed in browser-like date field must not fire PATCH.
@@ -258,7 +258,7 @@ describe("the to-do page's date fields", () => {
     expect(remind.value).toBe("");
 
     // 3. Timed due date rejects out-of-range year and out-of-range persisted remind_at renders cleanly as "" (never "T...").
-    const timedTodo = { ...todo, due_at: "2026-12-05T09:30:00.000Z", remind_at: "+010000-01-01T00:00:00.000Z" } as unknown as Todo;
+    const timedTodo = { ...todo, due_at: "2026-12-05T09:30:00.000Z", remind_at: "+010000-01-02T00:00:00.000Z" } as unknown as Todo;
     seed({ todos: [timedTodo], todosLoaded: true });
     await act(async () => root.render(<TodosView selectedId="plan" />));
     await flush();

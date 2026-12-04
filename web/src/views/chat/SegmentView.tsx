@@ -44,7 +44,7 @@ import type { ContextRef } from "../../lib/links";
 import { useIsLatestMessage } from "./latest-message-time";
 import { QuoteStack } from "./Quote";
 import { PathText } from "../../ui/PathLinks";
-import { MessagePictures, Thumb } from "./Steps";
+import { MessagePictures } from "./Steps";
 import { useFoldScroll } from "./fold-scroll";
 import { useChatContext } from "./chat-context";
 import { useFreshWords } from "./fresh-words";
@@ -445,6 +445,8 @@ function LiveAnswerPosition({ target, children }: { target: RefObject<HTMLDivEle
   return ready ? createPortal(children, host) : null;
 }
 
+export type RenderTraceInput = (user: UserMessage, mid: string, sid: string) => ReactNode;
+
 export const SegmentView = memo(function SegmentView({
   seg,
   live,
@@ -455,6 +457,7 @@ export const SegmentView = memo(function SegmentView({
   expandFold,
   beforeWords,
   trace,
+  renderTraceInput,
   offscreen,
   busy,
   dockTurnClock,
@@ -471,8 +474,9 @@ export const SegmentView = memo(function SegmentView({
   expandFold: (f: Item) => Promise<boolean | void>;
   /** Drawn between the work and the agent's last words (the wakes chip, #3783); above the work while it is live. */
   beforeWords?: ReactNode;
-  /** An opened supervision round shows its original input instead of the injected hint. */
+  /** A supervision round draws its transcript without foreground reply extras. */
   trace?: boolean;
+  renderTraceInput?: RenderTraceInput;
   /** A finished exchange before the last two: off screen it is not drawn (the `seg-cv` class), and the chat watches its
    *  height through this (ChatView `watchSegment`, returning the unwatch) to keep the view still when it changes. */
   offscreen?: (section: HTMLElement) => () => void;
@@ -488,7 +492,7 @@ export const SegmentView = memo(function SegmentView({
   const own = useMemo(() => exchangeSteps(seg), [seg]);
   // A long chat creates every section and its estimate up front, but not every rich body. Once drawn (including while it
   // was live or among the final two) an exchange stays mounted: scrolling cannot throw away a menu, focus or selection.
-  const defer = offscreen && windowHistory && typeof IntersectionObserver !== "undefined";
+  const defer = !trace && offscreen && windowHistory && typeof IntersectionObserver !== "undefined";
   const revealIds = useMemo(() => segmentItemIds(seg), [seg]);
   const revealed = useReveal(scope, revealIds, () => {});
   const [near, setNear] = useState(false);
@@ -629,9 +633,9 @@ export const SegmentView = memo(function SegmentView({
   // `contain-intrinsic-block-size: auto`, and the later rich mount starts from a different height than the old body did.
   const placeholder = useMemo(() => {
     if (mounted) return "";
-    const user = trace && seg.user?.rawInput && !approvalResult ? seg.user.rawInput.map((i) => i.text) : seg.user?.promotedRelay ? [] : [seg.user?.text, ...(seg.user?.contexts.map((c) => c.text) ?? [])];
+    const user = seg.user?.promotedRelay ? [] : [seg.user?.text, ...(seg.user?.contexts.map((c) => c.text) ?? [])];
     return [...user, ...own.flatMap((s) => s.kind === "tool" ? [toolChip(s.use), s.result?.text] : [s.item.text])].filter(Boolean).join("\n");
-  }, [approvalResult, mounted, own, seg.user, trace]);
+  }, [mounted, own, seg.user]);
   const latestAnswer = (latestItem || streaming !== undefined) && (
     <Suspense key="latest-text" fallback={null}>
       <LatestAnswer item={streaming === undefined ? latestItem : undefined} streaming={streaming} mid={mid} sid={sid}
@@ -645,9 +649,8 @@ export const SegmentView = memo(function SegmentView({
       {mounted ? <Fragment>
       {/* the first message the conversation's new engine got (#5054): the switch divider above it, the user's words below */}
       {seg.engineSwitch && <EngineSwitchDivider sw={seg.engineSwitch} id={seg.id} item={switchItem(seg)} mid={mid} sid={sid} />}
-      {seg.user && (trace && seg.user.rawInput && !seg.user.promptHidden && !seg.user.sourceInTrace && !approvalResult
-        ? <RawInjectedInput items={seg.user.rawInput} mid={mid} sid={sid} />
-        : approvalResult || seg.user.injected?.kind === "extension_event"
+      {seg.user && (renderTraceInput?.(seg.user, mid, sid) ?? (
+          approvalResult || seg.user.injected?.kind === "extension_event"
           ? <InjectedHint msg={seg.user} mid={mid} sid={sid} />
           : seg.user.source ? <SourceMessage msg={seg.user} mid={mid} sid={sid} />
           : seg.user.injected ? <InjectedHint msg={seg.user} mid={mid} sid={sid} />
@@ -655,7 +658,7 @@ export const SegmentView = memo(function SegmentView({
           : seg.user.parts ? <MergedBubble msg={seg.user} mid={mid} sid={sid} />
           : seg.user.from ? <PeerMessage msg={seg.user} mid={mid} sid={sid} />
           : isLoopTick(seg.user) ? <LoopTick msg={seg.user} />
-          : <UserBubble msg={seg.user} mid={mid} sid={sid} />)}
+          : <UserBubble msg={seg.user} mid={mid} sid={sid} />))}
       {/* the reply below came from another model than the one before it (cindy: after the message that started it) */}
       {seg.modelChange && <ModelChangeDivider from={seg.modelChange.from} to={seg.modelChange.to} />}
       {live && <Fragment key="before-words">{beforeWords}</Fragment>}
@@ -694,23 +697,4 @@ function botmuxStep(s: Step): boolean {
 /** The message's transcript item that carried the switch's block (its rest is fetched from it when the hub cut it). */
 function switchItem(seg: Segment): Item | undefined {
   return seg.user?.rawInput?.find((i) => i.kind === "text" && i.text?.includes(`kind="${ENGINE_SWITCH_KIND}"`));
-}
-
-function RawInjectedInput({ items, mid, sid }: { items: Item[]; mid: string; sid: string }) {
-  return (
-    <div className="flex min-w-0 flex-col gap-1" data-supervision-input>
-      <span className="text-[length:var(--chat-secondary)] text-ink-3">{t("chat-lines.supervision_input")}</span>
-      {items.map((item) => item.kind === "image" ? <Thumb key={item.id} item={item} mid={mid} sid={sid} /> : <RawInjectedText key={item.id} item={item} mid={mid} sid={sid} />)}
-    </div>
-  );
-}
-
-function RawInjectedText({ item, mid, sid }: { item: Item; mid: string; sid: string }) {
-  const full = useFullText(item, mid, sid);
-  return (
-    <div data-items={item.id}>
-      <pre className="rounded-card bg-inset p-3 text-[length:var(--chat-secondary)] whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">{full.text}</pre>
-      {full.more}
-    </div>
-  );
 }
