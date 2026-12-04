@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -281,5 +282,114 @@ func TestEscalatedAnswerForTheUserIsNoDecision(t *testing.T) {
 	e.s.escalatedResolved(ctx, escalate("ixe2"), proto.Resolution{Allow: &yes}, "resolved")
 	if list, _ := database.ListTodoDecisions(ctx, e.todo.ID, false); len(list) != 1 || list[0].Source != db.DecisionCard || list[0].SourceMessage != "ixe2" {
 		t.Fatalf("the user's own approval: %+v", list)
+	}
+}
+
+// Who answered a card is kept on it once its answer is taken (#22663): the device the hub authenticated and named on the
+// relayed request, an extension, a credential with no device, or a chat channel; nothing for an answer given for the
+// user, and nothing for a second answer that came too late.
+func TestCardAnswererIsRecorded(t *testing.T) {
+	ctx := context.Background()
+	ft := newFleetTest(t)
+	ask := func(id string) (chan proto.Resolution, time.Time) {
+		t.Helper()
+		done := make(chan proto.Resolution, 1)
+		go func() {
+			r, err := ft.s.waitInteraction(ctx, proto.Interaction{ID: id, MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission,
+				OutwardWrite: true, ExpiresAt: time.Now().Add(time.Hour)})
+			if err != nil {
+				t.Errorf("%s: %v", id, err)
+			}
+			done <- r
+		}()
+		// Open once it is kept (a card being persisted takes no answer yet).
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			if ix, open := ft.s.openForAnswer(id); open {
+				return done, ix.CreatedAt
+			}
+			select {
+			case r := <-done:
+				t.Fatalf("%s ended before it was answered: %+v", id, r)
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s did not open (pending %d)", id, len(ft.s.pendingInteractions()))
+			}
+		}
+	}
+	resolve := func(id, body string, header map[string]string) int {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/interactions/"+id+"/resolve", strings.NewReader(body))
+		for k, v := range header {
+			req.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		ft.s.fleetHandler(http.NotFoundHandler()).ServeHTTP(w, req)
+		return w.Code
+	}
+	// An extension may only decline a card the owner decides (owner_only_cards.go): its case says no.
+	for _, tc := range []struct {
+		id     string
+		header map[string]string
+		want   db.CardAnswerer
+	}{
+		{"ix_browser", map[string]string{assistantwire.RoleHeader: roleFull, assistantwire.DeviceIDHeader: "dev_web",
+			assistantwire.DeviceNameHeader: "Work browser", assistantwire.ClientHeader: "web/1"},
+			db.CardAnswerer{Kind: db.AnsweredOnDevice, DeviceID: "dev_web", Device: "Work browser", Platform: "web", Role: roleFull, Owner: true}},
+		{"ix_watch", map[string]string{assistantwire.RoleHeader: roleAnswer, assistantwire.DeviceIDHeader: "dev_watch",
+			assistantwire.DeviceNameHeader: "Watch", assistantwire.ClientHeader: "watchos/2"},
+			db.CardAnswerer{Kind: db.AnsweredOnDevice, DeviceID: "dev_watch", Device: "Watch", Platform: "watchos", Role: roleAnswer, Owner: true}},
+		{"ix_extension", map[string]string{assistantwire.RoleHeader: roleExtension, assistantwire.ExtensionHeader: "ext.example"},
+			db.CardAnswerer{Kind: db.AnsweredByExtension, Extension: "ext.example", Role: roleExtension}},
+		{"ix_token", map[string]string{assistantwire.RoleHeader: roleFull},
+			db.CardAnswerer{Kind: db.AnsweredWithToken, Role: roleFull}},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			id := tc.id
+			done, created := ask(id)
+			body := `{"allow":true}`
+			if tc.want.Kind == db.AnsweredByExtension {
+				body = `{"allow":false}`
+			}
+			if code := resolve(id, body, tc.header); code != http.StatusOK {
+				t.Fatalf("resolve: %d", code)
+			}
+			<-done
+			got, at, ok := ft.st.answeredAs(id)
+			if !ok || got != tc.want || at == nil || !at.Equal(created) {
+				t.Fatalf("answered via %+v at %v (kept %v), want %+v at %v", got, at, ok, tc.want, created)
+			}
+		})
+	}
+
+	// A second answer comes too late (the route says how the card ended): the first answerer stays.
+	resolve("ix_browser", `{"allow":true}`, map[string]string{assistantwire.RoleHeader: roleFull, assistantwire.DeviceIDHeader: "dev_other"})
+	if got, _, _ := ft.st.answeredAs("ix_browser"); got.DeviceID != "dev_web" {
+		t.Fatalf("a late answer replaced the answerer: %+v", got)
+	}
+
+	// The assistant answering for the user: ended_by says so, and no one is named.
+	done, _ := ask("ix_for")
+	no := false
+	if err := ft.s.resolve("ix_for", proto.Resolution{Allow: &no, AnsweredBy: proto.AnsweredByAssistant}); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if got, _, ok := ft.st.answeredAs("ix_for"); ok {
+		t.Fatalf("an answer for the user names %+v", got)
+	}
+
+	// A chat channel's button.
+	ft.f.answerApp(AppInteractions, assistantwire.InteractionsOwnerAction, func(json.RawMessage) (any, error) {
+		return map[string]any{}, nil
+	})
+	done, created := ask("ix_chat")
+	yes := true
+	if _, err := ft.s.channelResolve(ctx, "lark", "ix_chat", proto.Resolution{Allow: &yes}, "act_chat"); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if got, at, ok := ft.st.answeredAs("ix_chat"); !ok || got != (db.CardAnswerer{Kind: db.AnsweredInChannel, Channel: "lark"}) || at == nil || !at.Equal(created) {
+		t.Fatalf("channel answer via %+v at %v (kept %v)", got, at, ok)
 	}
 }

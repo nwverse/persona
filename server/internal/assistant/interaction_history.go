@@ -22,7 +22,7 @@ import (
 //
 // An extension's token (agents.read) is never shown a private card (a Just me turn's), a card of a space hidden from
 // extensions, or one whose space cannot be told; the values filled into a card's fields (a password a permission asked for) are left
-// out of its resolution.
+// out of its resolution, and the answering device's id and name out of answered_via (#22663).
 
 // historyRecord is a record as the history answers it: Reanswerable says the user may still change the answer (one
 // the assistant gave on their behalf: POST /api/v1/interactions/{id}/reanswer).
@@ -93,6 +93,11 @@ func (s *Service) serveInteractionHistory(w http.ResponseWriter, r *http.Request
 			res := *rec.Resolution
 			res.Values = nil
 			rec.Resolution = &res
+		}
+		if ext && rec.AnsweredVia != nil {
+			via := *rec.AnsweredVia // which of the owner's devices answered is the owner's, not an extension's
+			via.DeviceID, via.Device = "", ""
+			rec.AnsweredVia = &via
 		}
 		list = append(list, historyRecord{InteractionRecord: rec, Reanswerable: reanswerable(rec)})
 	}

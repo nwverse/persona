@@ -399,8 +399,11 @@ type fleetMem struct {
 	recs   []db.InteractionRecord
 	// endedBy is who or what ended each interaction, as the history's ended_by keeps it (db.WithEndedBy).
 	endedBy map[string]string
-	always  map[string]map[string]bool // session → keys
-	seen    map[[2]string]time.Time
+	// answeredVia and answeredAt are who answered each interaction and the occurrence named (RecordInteractionAnswerer).
+	answeredVia map[string]db.CardAnswerer
+	answeredAt  map[string]*time.Time
+	always      map[string]map[string]bool // session → keys
+	seen        map[[2]string]time.Time
 	// insertGate, when set before the cards come, holds each interaction write until it is closed (a slow database).
 	insertGate chan struct{}
 	// resolvedInsert* controls the one-statement reversible-setting decision history write in failure and race tests.
@@ -708,6 +711,40 @@ func (m *fleetMem) endedAs(id string) string {
 	m.fmu.Lock()
 	defer m.fmu.Unlock()
 	return m.endedBy[id]
+}
+
+// RecordInteractionAnswerer is db.RecordInteractionAnswerer: the first answerer only, never on a card something else
+// ended.
+func (m *fleetMem) RecordInteractionAnswerer(_ context.Context, id string, occurrence *time.Time, a db.CardAnswerer) error {
+	m.fmu.Lock()
+	defer m.fmu.Unlock()
+	if _, kept := m.answeredVia[id]; kept {
+		return nil
+	}
+	switch m.endedBy[id] {
+	case "", db.EndedByDevice, db.EndedByExtension:
+	default:
+		return nil
+	}
+	if m.answeredVia == nil {
+		m.answeredVia, m.answeredAt = map[string]db.CardAnswerer{}, map[string]*time.Time{}
+	}
+	m.answeredVia[id], m.answeredAt[id] = a, occurrence
+	for i := range m.recs {
+		if m.recs[i].Interaction.ID == id {
+			via := a
+			m.recs[i].AnsweredVia = &via
+		}
+	}
+	return nil
+}
+
+// answeredAs is who answered interaction id and the occurrence named, as the history keeps it.
+func (m *fleetMem) answeredAs(id string) (db.CardAnswerer, *time.Time, bool) {
+	m.fmu.Lock()
+	defer m.fmu.Unlock()
+	a, ok := m.answeredVia[id]
+	return a, m.answeredAt[id], ok
 }
 
 func (m *fleetMem) InteractionOutcome(_ context.Context, id string) (string, *proto.Resolution, error) {

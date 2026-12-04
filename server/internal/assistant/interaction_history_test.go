@@ -24,6 +24,8 @@ type historyRow struct {
 	Status       string            `json:"status"`
 	Resolution   *proto.Resolution `json:"resolution"`
 	Reanswerable bool              `json:"reanswerable"`
+	EndedBy      string            `json:"ended_by"`
+	AnsweredVia  *db.CardAnswerer  `json:"answered_via"`
 }
 
 type historyAnswer struct {
@@ -219,5 +221,43 @@ func TestInteractionHistoryDecisionFieldsForExtensions(t *testing.T) {
 	}
 	if r := byID["form"].Resolution; r == nil || r.Values != nil {
 		t.Fatalf("the form's values reached the extension: %+v", r)
+	}
+}
+
+// The history says who answered a card (#22663): the owner sees which of their devices it was; an extension sees how it
+// was answered but not the device's id or name.
+func TestInteractionHistoryAnsweredVia(t *testing.T) {
+	ft := newFleetTest(t)
+	ft.sessions("mac", proto.Session{MachineID: "mac", SessionID: "s1", Cwd: "/work/project"})
+	card := permission("approved")
+	card.Cwd, card.CreatedAt = "/work/project", historyDay.Add(time.Minute)
+	ft.st.fmu.Lock()
+	ft.st.recs = append(ft.st.recs, db.InteractionRecord{Interaction: card, Status: "resolved", Resolution: &proto.Resolution{Allow: new(true)},
+		EndedBy: db.EndedByDevice, AnsweredVia: &db.CardAnswerer{Kind: db.AnsweredOnDevice, DeviceID: "dev_web", Device: "Work browser",
+			Platform: "web", Role: roleFull, Owner: true}})
+	ft.st.fmu.Unlock()
+	since := url.Values{"since": {historyDay.Format(time.RFC3339)}}
+
+	code, a := getHistory(t, ft, since, "")
+	if code != http.StatusOK || len(a.Interactions) != 1 {
+		t.Fatalf("owner: %d %s", code, a.ids())
+	}
+	if r := a.Interactions[0]; r.EndedBy != db.EndedByDevice || r.AnsweredVia == nil || r.AnsweredVia.DeviceID != "dev_web" ||
+		r.AnsweredVia.Device != "Work browser" || r.AnsweredVia.Platform != "web" || !r.AnsweredVia.Owner {
+		t.Fatalf("owner's row: %+v %+v", r.EndedBy, r.AnsweredVia)
+	}
+
+	code, a = getHistory(t, ft, since, roleExtension)
+	if code != http.StatusOK || len(a.Interactions) != 1 {
+		t.Fatalf("extension: %d %s", code, a.ids())
+	}
+	if r := a.Interactions[0]; r.AnsweredVia == nil || r.AnsweredVia.Kind != db.AnsweredOnDevice || r.AnsweredVia.DeviceID != "" || r.AnsweredVia.Device != "" {
+		t.Fatalf("the device reached the extension: %+v", r.AnsweredVia)
+	}
+	ft.st.fmu.Lock()
+	kept := ft.st.recs[len(ft.st.recs)-1].AnsweredVia.Device
+	ft.st.fmu.Unlock()
+	if kept != "Work browser" {
+		t.Fatalf("redacting for the extension changed the kept record: %q", kept)
 	}
 }
