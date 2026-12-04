@@ -47,7 +47,7 @@ import persona.core.contracts.api.HubConnection
 /** #4055 AC2: a transient, not-yet-restored false pairing is not an unpair event or permission to resume early. */
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(sdk = [35])
 class NotificationRuntimePairingRestoreTest {
     private lateinit var app: Application
     private val scopes = mutableListOf<CoroutineScope>()

@@ -497,6 +497,7 @@ web web/src/views/session/terminal core
 web web/src/views/settings core
 web web/src/views/settings/configuration core
 web web/src/views/settings/integrations core
+web web/src/views/settings/integrations/compat core
 web web/src/views/spaces core
 web web/src/views/subscriptions core
 web web/src/views/terminal core

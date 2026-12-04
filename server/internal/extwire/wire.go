@@ -267,6 +267,13 @@ type Report struct {
 	// and its hello carries the modules marker: On adds module.<id> to the features, !On removes the built-in module's
 	// flag of the same id (the installed provider decides). An older manager sends none, and an older hub ignores them.
 	Modules []ModuleProvider `json:"modules,omitempty"`
+	// InboxAgentPrefixesDeclared: InboxAgentPrefixes lists the active trigger prefixes configured on this manager's
+	// Lark extension (empty falls back to "/agent"). InboxAgentPrefixesUnreadable means extension settings could not
+	// be loaded or parsed, so restricted inbox replies targeting this manager fail closed. Older managers omit
+	// InboxAgentPrefixesDeclared and fall back to "/agent" at the hub.
+	InboxAgentPrefixesDeclared   bool     `json:"inbox_agent_prefixes_declared,omitempty"`
+	InboxAgentPrefixes           []string `json:"inbox_agent_prefixes,omitempty"`
+	InboxAgentPrefixesUnreadable bool     `json:"inbox_agent_prefixes_unreadable,omitempty"`
 }
 
 // ModuleID is a module's id (module.<id> is its flag).
