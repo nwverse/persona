@@ -42,6 +42,14 @@ class ServerTestEnvironmentTests(unittest.TestCase):
         child["HTTPS_PROXY"] = "http://fixture.example.invalid:8080"
         self.assertEqual(child["HTTPS_PROXY"], "http://fixture.example.invalid:8080")
 
+    def test_the_slow_tests_switch_passes_through_and_nothing_else_with_the_prefix(self):
+        parent = {"PATH": "/usr/bin", "PERSONA_SLOW_TESTS": "1", "PERSONA_SLOW_TESTS_EXTRA": "1",
+                  "JARVIS_SLOW_TESTS": "1", "PERSONA_HOME": "/example/live", "PERSONA_TOKEN": "synthetic"}
+        child = ISOLATION.clean_environment(parent)
+        self.assertEqual(child.get("PERSONA_SLOW_TESTS"), "1")
+        self.assertEqual(set(child), {"PATH", "PERSONA_SLOW_TESTS"})
+        self.assertNotIn("PERSONA_SLOW_TESTS", ISOLATION.clean_environment({"PATH": "/usr/bin"}))
+
     def test_database_url_targets_only_the_dedicated_test_database(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "hub.json"

@@ -156,6 +156,16 @@ class ManagerPackageScopeTests(unittest.TestCase):
         self.assertEqual(len(listings), 2)
         self.assertEqual(environments[0]['GOFLAGS'], '-trimpath')
 
+    def test_every_server_test_run_includes_the_slow_tests(self):
+        _, calls, _ = self.build()
+        tests = [env for args, env in calls if args[:2] == ['go', 'test'] and args[2:3] != ['-list']]
+        self.assertEqual(len(tests), 9)
+        for environment in tests:
+            self.assertEqual(environment['PERSONA_SLOW_TESTS'], '1')
+        builds = [env for args, env in calls if args[:2] == ['go', 'build']]
+        self.assertTrue(builds)
+        self.assertFalse([env for env in builds if 'PERSONA_SLOW_TESTS' in env])
+
     def test_partition_listing_and_runs_share_trimpath_and_existing_goflags(self):
         _, calls, _ = self.build(parent_environment={'GOFLAGS': '-mod=readonly'})
         listings = [env for args, env in calls if args[:3] == ['go', 'test', '-list']]

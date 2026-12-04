@@ -385,6 +385,29 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
   `scripts/test/apple_state_initial_values_baseline.json`, `scripts/test/apple_isolation_baseline.json`) still fail when a count falls
   below its baseline; they change in a separate PR verified on a Mac.
 
+## Slow server tests
+
+A server test that spends seconds of real time (it waits out a production timeout, plays audio at its real pace,
+walks or compiles a large tree) and guards neither a never-allowed failure nor an everyday path leaves the per-run
+suite: it runs per release and on the test machine instead. Mark it on its first line, with one line saying what
+makes it slow:
+
+```go
+func TestRepliesAcrossLongAudio(t *testing.T) {
+	testkit.Slow(t, "plays 20 s of audio in real time") // server/internal/testkit
+```
+
+The test skips unless `PERSONA_SLOW_TESTS=1`, and the skip message carries the reason.
+
+- **Who runs them**: the release build sets `PERSONA_SLOW_TESTS=1` for every server test it runs
+  (`scripts/release/build_hub_release.py`), and the test machine's canary sets it too. `scripts/test/server_test_env.py`
+  lets this one `PERSONA_*` variable through. Every other run (`go test ./...`, check-fast, CI shards, the deploy's
+  tests) skips them.
+- **Running them yourself**: `PERSONA_SLOW_TESTS=1 go test -count=1 -run '<Test>' ./internal/<pkg>`, before merging
+  a change to what a marked test covers.
+- **What stays in every run**: tests of a never-allowed failure (leaks, lost data, double sends, approval bypass) and
+  the best tests of each everyday path. Make those fast instead (fake time, smaller inputs).
+
 ## Bounded server package verification
 
 Since #6286, a plain `go -C server test` uses the node package's own partitions (see "Hosted CI" above).
