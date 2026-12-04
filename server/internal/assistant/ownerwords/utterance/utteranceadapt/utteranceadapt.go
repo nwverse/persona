@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentref"
-	"github.com/nwverse/persona/server/internal/assistant/utterance"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords/utterance"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/domainkit/fail"
 	"github.com/nwverse/persona/server/internal/domainkit/instant"
@@ -274,7 +274,7 @@ func Triage(s modapi.OwnerUtteranceSort) (Record, error) {
 func verdictFor(s modapi.OwnerUtteranceSort) (verdict utterance.Verdict, known bool, f utterance.Fail) {
 	switch s.Verdict {
 	case modapi.OwnerUtteranceVerdictTask, modapi.OwnerUtteranceVerdictNewTask:
-		task, tf := outcome.Unpack(utterance.ParseTaskID(string(s.Task)))
+		task, tf := outcome.Unpack(utterance.ParseTaskRef(string(s.Task)))
 		if tf != nil {
 			return nil, true, tf
 		}
@@ -303,8 +303,8 @@ func (w *triageRow) VisitTriage(verdict utterance.Verdict, reason utterance.Reas
 func (w *triageRow) VisitState(state utterance.State) { state.Accept(w) }
 func (w *triageRow) VisitPending()                    { w.row.State = storedPending }
 func (w *triageRow) VisitSorted()                     { w.row.State = storedSorted }
-func (w *triageRow) VisitTask(task utterance.TaskID)  { w.row.Triage = storedTask + task.Wire() }
-func (w *triageRow) VisitNewTask(task utterance.TaskID) {
+func (w *triageRow) VisitTask(task utterance.TaskRef) { w.row.Triage = storedTask + task.Wire() }
+func (w *triageRow) VisitNewTask(task utterance.TaskRef) {
 	w.row.Triage = storedNewTask + task.Wire()
 }
 func (w *triageRow) VisitNotTask() { w.row.Triage = storedNotTask }

@@ -1,4 +1,4 @@
-package assistant
+package ownerwords
 
 import (
 	"cmp"
@@ -12,10 +12,9 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/utterance/utteranceadapt"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords/utterance/utteranceadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -23,9 +22,9 @@ import (
 
 // The queue's backfill (`personad assistant owner-utterances backfill`, docs/assistant/owner-utterances.md): the
 // owner's lines of a fixed window, read from what the manager already stores, through the same rules and the same
-// checks as the writers at arrival (owner_utterances.go). It is also the queue's measurement: with --dry-run it opens
-// the database read-only, writes nothing, and prints what it would keep, per channel, source and rule, and with
-// --sample a spread of those lines for a hand check.
+// checks as the writers at arrival (words.go). It is also the queue's measurement: with --dry-run it opens the
+// database read-only, writes nothing, and prints what it would keep, per channel, source and rule, and with --sample a
+// spread of those lines for a hand check.
 //
 // What it reads: the chat search index's user lines (assistant_search_items, kept as the owner's by
 // chatsearch.IndexText when the index read them; their client message ids are not stored there, and conversation
@@ -33,21 +32,25 @@ import (
 // owner_input, kept 30 days; only the app's sends to an Agent, never the assistant's own conversations). Lines the
 // index or the record never had (a conversation the index has not read yet, a send from before #22076) are not found.
 
-// ownerUtteranceBackfillMax is the most lines read from each store in one run: a window holding more says so.
-const ownerUtteranceBackfillMax = 200_000
+// backfillMax is the most lines read from each store in one run: a window holding more says so.
+const backfillMax = 200_000
 
-// ownerUtteranceBackfillStore is what the backfill reads, and writes without --dry-run.
-type ownerUtteranceBackfillStore interface {
+// BackfillStore is what the backfill reads, and writes without --dry-run.
+type BackfillStore interface {
 	SearchUserItemsBetween(ctx context.Context, from, to time.Time, limit int) ([]db.SearchHitRow, error)
 	OwnerInputEventsBetween(ctx context.Context, kind string, from, to time.Time) ([]db.WorkEvent, error)
 	PutOwnerUtterance(ctx context.Context, r db.OwnerUtteranceRow) (bool, error)
 }
 
-var _ ownerUtteranceBackfillStore = (*db.DB)(nil)
+var _ BackfillStore = (*db.DB)(nil)
 
-// OwnerUtterancesCommand is `personad assistant owner-utterances backfill --since T --until T [--dry-run] [--sample
-// N]` against the built-in manager's database.
-func OwnerUtterancesCommand(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+// Open opens the manager's database for the backfill: read-only for a dry run, else for writing (and then it says so
+// when the database has no owner_utterances yet). Its close lets it go.
+type Open func(ctx context.Context, dryRun bool) (st BackfillStore, close func(), err error)
+
+// Command is `assistant owner-utterances backfill --since T --until T [--dry-run] [--sample N]`, on the database open
+// opens.
+func Command(ctx context.Context, args []string, stdout, stderr io.Writer, open Open) error {
 	if len(args) == 0 || args[0] != "backfill" {
 		return errors.New("usage: assistant owner-utterances backfill --since RFC3339 --until RFC3339 [--dry-run] [--sample N]")
 	}
@@ -77,32 +80,12 @@ func OwnerUtterancesCommand(ctx context.Context, args []string, stdout, stderr i
 	if *sample < 0 {
 		return errors.New("--sample cannot be negative")
 	}
-	cfg, err := readHubConfig()
+	st, closeStore, err := open(ctx, *dryRun)
 	if err != nil {
 		return err
 	}
-	url, err := builtinDatabaseNow(identity.HomeDir(), cfg.DatabaseURL)
-	if err != nil {
-		return err
-	}
-	var d *db.DB
-	if *dryRun {
-		d, err = attachReadOnly(ctx, url, db.ManagerSet)
-	} else {
-		d, err = db.Attach(ctx, url, db.ManagerSet)
-	}
-	if err != nil {
-		return fmt.Errorf("the built-in manager's database %s: %w", db.DatabaseName(url), err)
-	}
-	defer d.Close()
-	tables, err := d.Tables(ctx)
-	if err != nil {
-		return fmt.Errorf("the built-in manager's database %s: %w", db.DatabaseName(url), err)
-	}
-	if !*dryRun && !slices.Contains(tables, "owner_utterances") {
-		return fmt.Errorf("the built-in manager's database %s has no owner_utterances yet: run a build with the queue first", db.DatabaseName(url))
-	}
-	return ownerUtterancesBackfill(ctx, d, since.UTC(), until.UTC(), *dryRun, *sample, stdout)
+	defer closeStore()
+	return Backfill(ctx, st, since.UTC(), until.UTC(), *dryRun, *sample, stdout)
 }
 
 // backfillKey groups the lines a backfill counts.
@@ -113,16 +96,16 @@ type backfillKey struct{ channel, source, rule string }
 // already there.
 type backfillCount struct{ read, kept, refused, again, stored, present int }
 
-// ownerUtterancesBackfill reads the window [since, until) from st, keeps the owner's lines as the writers at arrival
+// Backfill reads the window [since, until) from st, keeps the owner's lines as the writers at arrival
 // would, writes them unless dryRun, and prints the counts and a sample of sample lines to out.
-func ownerUtterancesBackfill(ctx context.Context, st ownerUtteranceBackfillStore, since, until time.Time, dryRun bool, sample int, out io.Writer) error {
+func Backfill(ctx context.Context, st BackfillStore, since, until time.Time, dryRun bool, sample int, out io.Writer) error {
 	type candidate struct {
 		key      backfillKey
 		record   utteranceadapt.Record
 		evidence modapi.OwnerUtteranceEvidence
 	}
 	var candidates []candidate
-	lines, err := st.SearchUserItemsBetween(ctx, since, until, ownerUtteranceBackfillMax)
+	lines, err := st.SearchUserItemsBetween(ctx, since, until, backfillMax)
 	if err != nil {
 		return fmt.Errorf("read the chat search index: %w", err)
 	}
@@ -138,7 +121,7 @@ func ownerUtterancesBackfill(ctx context.Context, st ownerUtteranceBackfillStore
 	}
 	for _, l := range lines {
 		count(chatKey).read++
-		text, ok := ownerWordsLine(l.Body)
+		text, ok := OwnerWordsLine(l.Body)
 		if !ok || l.TS.IsZero() {
 			count(chatKey).refused++
 			continue
@@ -148,24 +131,24 @@ func ownerUtterancesBackfill(ctx context.Context, st ownerUtteranceBackfillStore
 			Item: l.ItemID, Text: text,
 		}, evidence: modapi.OwnerUtteranceEvidence{Rule: modapi.OwnerUtteranceRuleChatSearch, Backfill: true}})
 	}
-	events, err := st.OwnerInputEventsBetween(ctx, ownerAgentInputEvent, since, until)
+	events, err := st.OwnerInputEventsBetween(ctx, OwnerInputEvent, since, until)
 	if err != nil {
 		return fmt.Errorf("read the owner-input record: %w", err)
 	}
 	inputKey := backfillKey{string(modapi.OwnerUtteranceChannelPersona), string(modapi.OwnerUtteranceSourceOwnerApp), string(modapi.OwnerUtteranceRuleOwnerInput)}
 	for _, e := range events {
 		count(inputKey).read++
-		text := ownerAgentInputText(e.Detail)
+		text := OwnerInputText(e.Detail)
 		if text == "" {
 			count(inputKey).refused++
 			continue
 		}
-		id := ownerAgentInputClientMsgIDOf(e.Detail)
+		id := OwnerInputClientMsgID(e.Detail)
 		candidates = append(candidates, candidate{key: inputKey, record: utteranceadapt.Record{
 			At: e.At, Channel: inputKey.channel, Source: inputKey.source, Machine: e.MachineID, Session: e.SessionID,
-			Item: ownerAgentInputItem(id, e.At), Text: text,
+			Item: agentSendItem(id, e.At), Text: text,
 		}, evidence: modapi.OwnerUtteranceEvidence{Rule: modapi.OwnerUtteranceRuleOwnerInput, Route: assistantwire.OwnerInputApp,
-			Principal: ownerUtterancePrincipal, ClientMsgID: wireids.ClientMsgID(id), Backfill: true}})
+			Principal: principalFullDevice, ClientMsgID: wireids.ClientMsgID(id), Backfill: true}})
 	}
 
 	type kept struct {
@@ -175,7 +158,7 @@ func ownerUtterancesBackfill(ctx context.Context, st ownerUtteranceBackfillStore
 	var all []kept
 	seen := map[[3]string]bool{}
 	for _, c := range candidates {
-		row, err := ownerUtteranceArrival(c.record, c.evidence)
+		row, err := arrival(c.record, c.evidence)
 		if err != nil {
 			count(c.key).refused++
 			continue
@@ -207,9 +190,9 @@ func ownerUtterancesBackfill(ctx context.Context, st ownerUtteranceBackfillStore
 		mode = "dry run: read-only, nothing written"
 	}
 	fmt.Fprintf(out, "owner utterances in [%s, %s) (%s)\n", since.Format(time.RFC3339), until.Format(time.RFC3339), mode)
-	if len(lines) >= ownerUtteranceBackfillMax {
+	if len(lines) >= backfillMax {
 		fmt.Fprintf(out, "warning: the chat search index has more than %d lines in this window; only the first %d were read: narrow it\n",
-			ownerUtteranceBackfillMax, ownerUtteranceBackfillMax)
+			backfillMax, backfillMax)
 	}
 	keys := []backfillKey{chatKey, inputKey}
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)

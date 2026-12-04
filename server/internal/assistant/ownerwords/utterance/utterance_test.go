@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentref"
-	"github.com/nwverse/persona/server/internal/assistant/utterance"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords/utterance"
 	"github.com/nwverse/persona/server/internal/domainkit/instant"
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
 )
@@ -26,8 +26,8 @@ func TestValuesRefuseEmptyAndOverlongText(t *testing.T) {
 	ok("8,000 Chinese characters", utterance.ParseWords(strings.Repeat("字", 8000)), true)
 	ok("8,001 characters", utterance.ParseWords(strings.Repeat("字", 8001)), false)
 	ok("blank words", utterance.ParseWords(" \n"), false)
-	ok("a task", utterance.ParseTaskID("t1"), true)
-	ok("no task", utterance.ParseTaskID(""), false)
+	ok("a task", utterance.ParseTaskRef("t1"), true)
+	ok("no task", utterance.ParseTaskRef(""), false)
 	ok("a reason", utterance.ParseReason("it asks about the dentist task"), true)
 	ok("no reason", utterance.ParseReason(" "), false)
 	ok("a model", utterance.ParseModel("triage-model"), true)
@@ -98,7 +98,7 @@ func TestArrivalNeedsEveryPart(t *testing.T) {
 // triageSeen is what a Triage tells its visitor.
 type triageSeen struct {
 	verdict           string
-	task              utterance.TaskID
+	task              utterance.TaskRef
 	sorted, notOwner  bool
 	reason            utterance.Reason
 	model             utterance.Model
@@ -110,13 +110,13 @@ func (s *triageSeen) VisitTriage(v utterance.Verdict, r utterance.Reason, m utte
 	v.Accept(s)
 	s.reason, s.model, s.prompt = r, m, p
 }
-func (s *triageSeen) VisitState(st utterance.State)   { s.stateSet = true; st.Accept(s) }
-func (s *triageSeen) VisitPending()                   { s.pending = true }
-func (s *triageSeen) VisitSorted()                    { s.sorted = true }
-func (s *triageSeen) VisitTask(t utterance.TaskID)    { s.verdict, s.task = "task", t }
-func (s *triageSeen) VisitNewTask(t utterance.TaskID) { s.verdict, s.task = "new_task", t }
-func (s *triageSeen) VisitNotTask()                   { s.verdict = "not_task" }
-func (s *triageSeen) VisitUnsure()                    { s.verdict = "unsure" }
+func (s *triageSeen) VisitState(st utterance.State)    { s.stateSet = true; st.Accept(s) }
+func (s *triageSeen) VisitPending()                    { s.pending = true }
+func (s *triageSeen) VisitSorted()                     { s.sorted = true }
+func (s *triageSeen) VisitTask(t utterance.TaskRef)    { s.verdict, s.task = "task", t }
+func (s *triageSeen) VisitNewTask(t utterance.TaskRef) { s.verdict, s.task = "new_task", t }
+func (s *triageSeen) VisitNotTask()                    { s.verdict = "not_task" }
+func (s *triageSeen) VisitUnsure()                     { s.verdict = "unsure" }
 
 // VisitNotOwner is the verdict, then again the state it leaves.
 func (s *triageSeen) VisitNotOwner() {
@@ -133,7 +133,7 @@ func TestTriageSortsOrSetsNotOwner(t *testing.T) {
 	reason := outcome.Must("reason", utterance.ParseReason("it is about the dentist"))
 	model := outcome.Must("model", utterance.ParseModel("triage-model"))
 	prompt := outcome.Must("prompt", utterance.ParsePromptVersion(2))
-	task := outcome.Must("task", utterance.ParseTaskID("t1"))
+	task := outcome.Must("task", utterance.ParseTaskRef("t1"))
 	for _, c := range []struct {
 		verdict  utterance.Verdict
 		name     string

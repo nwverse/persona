@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -56,7 +57,7 @@ func (p weeklyReviewPort) OwnerWords(ctx context.Context, from, to time.Time, li
 	out := make([]modapi.WeeklyReviewWords, 0, min(len(rows), limit))
 	for _, r := range rows {
 		title, ok := titles[[2]string{r.MachineID, r.SessionID}]
-		text, words := ownerWordsLine(r.Body) // the queue of the owner's words reads them the same way
+		text, words := ownerwords.OwnerWordsLine(r.Body) // the queue of the owner's words reads them the same way
 		if !ok || !words {
 			continue
 		}

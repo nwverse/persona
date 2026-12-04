@@ -30,7 +30,7 @@ func (s *Service) modulePorts() modapi.Ports {
 		Prompts:  briefPromptPort{},
 
 		WeeklyReview:    weeklyReviewPort{s: s},
-		OwnerUtterances: ownerUtterancePort{s: s},
+		OwnerUtterances: s.ownerWords().Port(),
 	}
 }
 

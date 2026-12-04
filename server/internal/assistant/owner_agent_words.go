@@ -4,6 +4,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -20,12 +21,13 @@ import (
 // the time. The event therefore keeps the words, clipped, in session_work_events beside the Agents' own turn lines and
 // under the same 30-day pruning (db.PruneSessionWork).
 
-// ownerAgentInputEvent is the kind of the work event that records one such message.
-const ownerAgentInputEvent = "owner_input"
+// ownerAgentInputEvent is the kind of the work event that records one such message (ownerwords.OwnerInputEvent).
+const ownerAgentInputEvent = ownerwords.OwnerInputEvent
 
 // noteOwnerAgentInput records a message the owner sent an Agent from their own app, for the weekly review, and keeps
-// it in the queue of their words (owner_utterances.go). Anything else that reaches an Agent (another Agent through the
-// Agent-message route, Persona's own notices and relays, an extension) is not the owner's words and is not recorded.
+// it in the queue of their words (owner_utterances_wire.go, ownerwords). Anything else that reaches an Agent (another
+// Agent through the Agent-message route, Persona's own notices and relays, an extension) is not the owner's words and
+// is not recorded.
 // clientMsgID is the send's, "" when it has none; it is kept beside the words so the queue's backfill names the
 // message as its writer at arrival does.
 func (s *Service) noteOwnerAgentInput(ref SessionRef, text, source, clientMsgID string, at time.Time) {
@@ -45,26 +47,10 @@ func (s *Service) noteOwnerAgentInput(ref SessionRef, text, source, clientMsgID 
 		at = time.Now()
 	}
 	at = at.UTC()
-	detail := map[string]any{"text": textfmt.Clip(text, weeklyReviewWordsMax)}
-	if clientMsgID != "" {
-		detail[ownerAgentInputClientMsgID] = clientMsgID
-	}
+	detail := ownerwords.OwnerInputDetail(textfmt.Clip(text, weeklyReviewWordsMax), clientMsgID)
 	s.workEventAt(ref.MachineID, ref.SessionID, ownerAgentInputEvent, at, detail)
 	s.noteOwnerAgentUtterance(ref, text, clientMsgID, at)
 }
 
-// ownerAgentInputClientMsgID is the detail key of the send's client message id in an event of ownerAgentInputEvent.
-const ownerAgentInputClientMsgID = "client_msg_id"
-
-// ownerAgentInputClientMsgIDOf is the client message id an event of ownerAgentInputEvent holds; "" when it has none
-// (an event from before the queue, or a send without one).
-func ownerAgentInputClientMsgIDOf(detail map[string]any) string {
-	id, _ := detail[ownerAgentInputClientMsgID].(string)
-	return id
-}
-
 // ownerAgentInputText is the owner's words an event of ownerAgentInputEvent holds; "" for anything else.
-func ownerAgentInputText(detail map[string]any) string {
-	text, _ := detail["text"].(string)
-	return strings.TrimSpace(text)
-}
+func ownerAgentInputText(detail map[string]any) string { return ownerwords.OwnerInputText(detail) }

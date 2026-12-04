@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/chatsearch"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -719,5 +720,45 @@ func TestSearchSweepDropsDeletedWithoutPerCursorLockDBQueries(t *testing.T) {
 	}
 	if _, ok := s.search.cursors[searchKey{"server", "chat-00"}]; !ok {
 		t.Fatal("surviving offline cursor lost during searchSweep")
+	}
+}
+
+// The owner's lines of a Persona conversation join the queue of their words (ownerwords) as the chat search index reads
+// them, by its own rule: a reply, a notice or a command does not, nor a health conversation or an Agent's session; a
+// conversation the owner deletes takes its lines out of the queue.
+func TestSearchIndexKeepsTheOwnersWordsInTheQueue(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	f := newFakeHub().withMachine()
+	f.settings = &Settings{MachineID: "server", Main: "main"}
+	f.setSessions("server",
+		proto.Session{SessionID: "main", Title: "Main", Assistant: true, Rev: 1, UpdatedAt: now},
+		proto.Session{SessionID: "body", Title: "Sleep", Assistant: true, Space: SpaceHealth, Rev: 1, UpdatedAt: now},
+		proto.Session{SessionID: "agent", Title: "An agent's session", Rev: 1, UpdatedAt: now})
+	at := func(it proto.Item) proto.Item { it.TS = now.Add(time.Duration(it.Seq-10) * time.Minute); return it }
+	notice := prompts.MessageSourceText("The task is done.", &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"})
+	feed := &chatFeed{items: map[string][]proto.Item{
+		"main": {
+			at(msg(1, "user", "Book the dentist for Friday.", func(it *proto.Item) { it.ClientMsgID = "c-1" })),
+			at(msg(2, "assistant", "Booked for Friday at nine.")),
+			at(msg(3, "user", notice)),
+			at(msg(4, "user", "/compact")),
+		},
+		"body":  {at(msg(1, "user", "I slept badly."))},
+		"agent": {at(msg(1, "user", "An agent's own line."))},
+	}, history: map[string]string{}}
+	s, st := newWordsService(t, f)
+	s.search.fetch, s.search.store = feed.fetch, newMemSearch()
+
+	s.searchSweep(context.Background())
+	rows := st.Rows()
+	if len(rows) != 1 || rows[0].SessionID != "main" || rows[0].ItemID != "i1#0" || rows[0].Text != "Book the dentist for Friday." ||
+		rows[0].ConversationTitle != conversationName(proto.Session{SessionID: "main"}, "main") {
+		t.Fatalf("the queue holds %+v, want the owner's one line", rows)
+	}
+	if err := s.finishDeletedConversation(context.Background(), "server", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if rows := st.Rows(); len(rows) != 0 {
+		t.Fatalf("after the conversation was deleted the queue holds %+v", rows)
 	}
 }

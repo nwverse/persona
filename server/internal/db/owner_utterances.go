@@ -167,6 +167,13 @@ func (d *DB) SortOwnerUtterance(ctx context.Context, t OwnerUtteranceTriage) err
 	return nil
 }
 
+// DropOwnerUtterances deletes the lines of the session machine/session: a conversation the owner deleted takes their
+// words with it.
+func (d *DB) DropOwnerUtterances(ctx context.Context, machine, session string) error {
+	_, err := d.pool.Exec(ctx, `DELETE FROM owner_utterances WHERE machine_id = $1 AND session_id = $2`, machine, session)
+	return err
+}
+
 // PruneOwnerUtterances deletes the lines that arrived before before: they are kept as long as session_work_events
 // (PruneSessionWork), until the owner decides otherwise.
 func (d *DB) PruneOwnerUtterances(ctx context.Context, before time.Time) error {

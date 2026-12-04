@@ -61,26 +61,26 @@ func wordsRule(parts []fail.Invalid, raw string) []fail.Invalid {
 // Wire is the words as the wire carries them. Adapters only.
 func (w Words) Wire() string { return w.words }
 
-// TaskID is the task a triage put a line in, or the new task it opened for it. The zero TaskID is no task;
-// ParseTaskID never makes one.
-type TaskID struct{ task string }
+// TaskRef names the task a triage put a line in, or the new task it opened for it (a Task Kernel task id).
+// The zero TaskRef is no task; ParseTaskRef never makes one.
+type TaskRef struct{ taskRef string }
 
-// ParseTaskID is the task raw names; empty text, or more than 200 characters, is invalid.
-func ParseTaskID(raw string) (out outcome.Of[TaskID, Fail]) {
-	if parts := taskIDRule(nil, raw); len(parts) > 0 {
+// ParseTaskRef is the task raw names; empty text, or more than 200 characters, is invalid.
+func ParseTaskRef(raw string) (out outcome.Of[TaskRef, Fail]) {
+	if parts := taskRefRule(nil, raw); len(parts) > 0 {
 		return out.Err(invalidParts(parts))
 	}
-	return out.Ok(TaskID{task: raw})
+	return out.Ok(TaskRef{taskRef: raw})
 }
 
-// taskIDRule adds what is wrong with raw as a task to parts.
-func taskIDRule(parts []fail.Invalid, raw string) []fail.Invalid {
+// taskRefRule adds what is wrong with raw as a task to parts.
+func taskRefRule(parts []fail.Invalid, raw string) []fail.Invalid {
 	parts = wrong(parts, strings.TrimSpace(raw) != "", "utterance.task.empty", "task")
 	return wrong(parts, utf8.RuneCountInString(raw) <= taskMaxRunes, "utterance.task.too_long", "task")
 }
 
 // Wire is the task as the wire carries it. Adapters only.
-func (t TaskID) Wire() string { return t.task }
+func (t TaskRef) Wire() string { return t.taskRef }
 
 // Reason is why a triage sorted a line as it did, in the model's words. The zero Reason is no reason; ParseReason
 // never makes one.

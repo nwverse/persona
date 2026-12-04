@@ -113,6 +113,10 @@ go server/internal/assistant/kernel/seam core
 go server/internal/assistant/launch core
 go server/internal/assistant/launch/launchadapt core
 go server/internal/assistant/launch/launchtest core
+go server/internal/assistant/ownerwords core
+go server/internal/assistant/ownerwords/ownerwordstest core
+go server/internal/assistant/ownerwords/utterance core
+go server/internal/assistant/ownerwords/utterance/utteranceadapt core
 go server/internal/assistant/repository core
 go server/internal/assistant/repositorystore core
 go server/internal/assistant/saved core
@@ -135,8 +139,6 @@ go server/internal/assistant/todo/state/stateadapt core
 go server/internal/assistant/todo/statestore core
 go server/internal/assistant/todo/topology core
 go server/internal/assistant/todo/timeline core
-go server/internal/assistant/utterance core
-go server/internal/assistant/utterance/utteranceadapt core
 go server/internal/assistantskills core
 go server/internal/assistantwire core
 go server/internal/botcard core

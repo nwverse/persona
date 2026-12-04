@@ -103,6 +103,16 @@ func TestOwnerUtterancesQueue(t *testing.T) {
 		t.Fatal("a sorted line without a verdict was stored")
 	}
 
+	other := line("e", base.Add(3*time.Minute), UtteranceSourceOwnerApp)
+	other.SessionID = "trip"
+	put(other)
+	if err := d.DropOwnerUtterances(ctx, "hub", "trip"); err != nil {
+		t.Fatal(err)
+	}
+	if left, err := d.OwnerUtterances(ctx, all); err != nil || len(left) != 3 {
+		t.Fatalf("after dropping another conversation: %+v, %v", left, err)
+	}
+
 	if err := d.PruneOwnerUtterances(ctx, base.Add(90*time.Second)); err != nil {
 		t.Fatal(err)
 	}

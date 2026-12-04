@@ -70,18 +70,18 @@ type Verdict interface {
 
 // VerdictVisitor is told which verdict it is, with what it holds.
 type VerdictVisitor interface {
-	VisitTask(task TaskID)
-	VisitNewTask(task TaskID)
+	VisitTask(task TaskRef)
+	VisitNewTask(task TaskRef)
 	VisitNotTask()
 	VisitUnsure()
 	VisitNotOwner()
 }
 
 // verdictTask is the task verdict, with its task.
-type verdictTask struct{ task TaskID }
+type verdictTask struct{ task TaskRef }
 
 // verdictNewTask is the new task verdict, with its task.
-type verdictNewTask struct{ task TaskID }
+type verdictNewTask struct{ task TaskRef }
 
 // verdictNotTask is the not task verdict.
 type verdictNotTask struct{}
@@ -93,19 +93,19 @@ type verdictUnsure struct{}
 type verdictNotOwner struct{}
 
 // VerdictTask: the line belongs to task; no task is a defect.
-func VerdictTask(task TaskID) Verdict {
-	var noTaskID TaskID
-	if task == noTaskID {
-		defect.Raise("utterance.VerdictTask", "the zero TaskID")
+func VerdictTask(task TaskRef) Verdict {
+	var noTaskRef TaskRef
+	if task == noTaskRef {
+		defect.Raise("utterance.VerdictTask", "the zero TaskRef")
 	}
 	return verdictTask{task: task}
 }
 
 // VerdictNewTask: the line opened task, new until the owner has seen it; no task is a defect.
-func VerdictNewTask(task TaskID) Verdict {
-	var noTaskID TaskID
-	if task == noTaskID {
-		defect.Raise("utterance.VerdictNewTask", "the zero TaskID")
+func VerdictNewTask(task TaskRef) Verdict {
+	var noTaskRef TaskRef
+	if task == noTaskRef {
+		defect.Raise("utterance.VerdictNewTask", "the zero TaskRef")
 	}
 	return verdictNewTask{task: task}
 }

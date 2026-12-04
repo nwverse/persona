@@ -1,10 +1,14 @@
 package assistant
 
 import (
+	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords/ownerwordstest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -75,5 +79,67 @@ func TestOnlyTheOwnersAppSendsAreRecordedAsTheirWordsToAnAgent(t *testing.T) {
 	}
 	if n := len([]rune(ownerAgentInputText(got[0].Detail))); n > weeklyReviewWordsMax+1 {
 		t.Fatalf("a long message kept %d characters", n)
+	}
+}
+
+// memWords is the test service's database with the queue of the owner's words in memory (ownerwordstest).
+type memWords struct {
+	*memStore
+	*ownerwordstest.Store
+}
+
+// newWordsService is a test service whose database keeps the queue of the owner's words in memory.
+func newWordsService(t *testing.T, f *fakeHub) (*Service, *ownerwordstest.Store) {
+	t.Helper()
+	st := memWords{memStore: &memStore{}, Store: &ownerwordstest.Store{}}
+	return withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)})), st.Store
+}
+
+// What noteOwnerAgentInput records joins the queue of the owner's words too (ownerwords), named by the send's client
+// message id, which the work event keeps as well, with the Agent's tab, directory and title; a send through another
+// route, a command, or one to a health-space session does not.
+func TestOwnerAppSendsJoinTheQueue(t *testing.T) {
+	s, st := newWordsService(t, newFakeHub().withMachine())
+	devs := newFleetDevs()
+	devs.add("mbp", "MacBook")
+	devs.setSessions("mbp", []proto.Session{
+		{MachineID: "mbp", SessionID: "a-1", Title: "Fix the login", Cwd: "/work/app", SpaceKind: "herdr", TabID: "t1", SlotID: "t1", SlotName: "fix-login"},
+		{MachineID: "mbp", SessionID: "a-health", Title: "Sleep notes", Space: SpaceHealth},
+	})
+	s.devs = devs
+	at := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
+	ref := SessionRef{MachineID: "mbp", SessionID: "a-1"}
+
+	s.noteOwnerAgentInput(ref, "Make the sign-in button obvious.", assistantwire.OwnerInputApp, "c-9", at)
+	s.noteOwnerAgentInput(ref, "No id on this one.", assistantwire.OwnerInputApp, "", at.Add(time.Minute))
+	s.noteOwnerAgentInput(ref, "Another Agent wrote this.", assistantwire.InputAgentMessage, "c-10", at)
+	s.noteOwnerAgentInput(ref, "/compact", assistantwire.OwnerInputApp, "c-11", at)
+	s.noteOwnerAgentInput(SessionRef{MachineID: "mbp", SessionID: "a-health"}, "Note my sleep.", assistantwire.OwnerInputApp, "c-12", at)
+	s.waitWorkEvents()
+
+	rows := st.Rows()
+	slices.SortFunc(rows, func(a, b db.OwnerUtteranceRow) int { return a.At.Compare(b.At) })
+	if len(rows) != 2 {
+		t.Fatalf("the queue holds %d lines, want 2: %+v", len(rows), rows)
+	}
+	first, second := rows[0], rows[1]
+	if first.ItemID != "c-9" || first.SessionID != "a-1" || first.TabTitle != "fix-login" || first.Directory != "/work/app" ||
+		first.ConversationTitle != "Fix the login" || !first.At.Equal(at) || first.Source != db.UtteranceSourceOwnerApp {
+		t.Fatalf("the app send: %+v", first)
+	}
+	var evidence map[string]any
+	if err := json.Unmarshal(first.Evidence, &evidence); err != nil || evidence["rule"] != "owner_input" || evidence["client_msg_id"] != "c-9" {
+		t.Fatalf("its evidence: %s", first.Evidence)
+	}
+	if second.ItemID != "at:"+at.Add(time.Minute).Format(time.RFC3339Nano) || second.Text != "No id on this one." {
+		t.Fatalf("a send without a client message id: %+v", second)
+	}
+	// The work event keeps the client message id, so the backfill names the send the same way.
+	var ids []string
+	for _, e := range ownerInputEvents(s) {
+		ids = append(ids, ownerwords.OwnerInputClientMsgID(e.Detail))
+	}
+	if !slices.Contains(ids, "c-9") || !slices.Contains(ids, "") {
+		t.Fatalf("the events' client message ids: %q", ids)
 	}
 }
