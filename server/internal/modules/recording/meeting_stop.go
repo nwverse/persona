@@ -26,17 +26,15 @@ import (
 // a new socket and of audio past the end.
 const codeRecordingStopped = "recording_stopped"
 
-// stopState is what POST …/stop answers.
-type stopState string
-
+// What POST …/stop answers, its 200's "state".
 const (
-	stopStopping stopState = "stopping" // the recorder was told and ends itself (the hub ends it after stopGrace)
-	stopEnded    stopState = "ended"    // the meeting is over: it was, or the hub ended it now
+	stopStopping = "stopping" // the recorder was told and ends itself (the hub ends it after stopGrace)
+	stopEnded    = "ended"    // the meeting is over: it was, or the hub ended it now
 )
 
-// stopAnswer is POST …/stop's 200.
-type stopAnswer struct {
-	State stopState `json:"state"`
+// stopAnswer is POST …/stop's 200 saying state.
+func stopAnswer(w http.ResponseWriter, state string) {
+	apierr.WriteJSON(w, map[string]any{"state": state})
 }
 
 // stopRoute is POST /api/v1/recordings/{id}/stop. Refusals, as the other meeting routes: 403 forbidden, 503, 410
@@ -63,19 +61,19 @@ func (s *Recordings) stopRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if rec.Complete || rec.EndedAt != nil || rec.Stopped() {
-		apierr.WriteJSON(w, stopAnswer{State: stopEnded})
+		stopAnswer(w, stopEnded)
 		return
 	}
 	if run := s.hubRunOf(string(rec.ID)); run != nil && run.askStop() {
 		s.stopAfterGrace(e, run, string(rec.ID))
-		apierr.WriteJSON(w, stopAnswer{State: stopStopping})
+		stopAnswer(w, stopStopping)
 		return
 	}
 	if err := s.hubEnd(e, string(rec.ID)); err != nil {
 		writeMeetingError(w, err)
 		return
 	}
-	apierr.WriteJSON(w, stopAnswer{State: stopEnded})
+	stopAnswer(w, stopEnded)
 }
 
 // askStop sends the recorder's socket the stop frame, when one is up, answered ready and has not sent end: whether it
