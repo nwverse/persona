@@ -286,7 +286,7 @@ func (pl *plan) rewriteRest(name string) *fileEdit {
 		switch x := x.(type) {
 		case *ast.SelectorExpr:
 			sel := p.info.Selections[x]
-			if pl.serviceMember(sel) && sel.Kind() == types.MethodVal && pl.declaredInSet(sel.Obj()) {
+			if (pl.serviceMember(sel) || pl.promotedServiceMember(sel)) && sel.Kind() == types.MethodVal && pl.declaredInSet(sel.Obj()) {
 				if e, ok := pl.exported[sel.Obj()]; ok {
 					pl.replace(fe, x.Sel.Pos(), x.Sel.End(), pl.o.field+"."+e)
 					fe.handled[x.Sel] = true

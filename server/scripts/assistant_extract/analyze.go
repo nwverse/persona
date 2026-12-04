@@ -102,6 +102,21 @@ func (pl *plan) packageLevel(obj types.Object) bool {
 	return obj != nil && obj.Pkg() == pl.p.types && obj.Parent() == pl.p.types.Scope()
 }
 
+// promotedServiceMember is a Service method or field sel reaches through a type that embeds the Service (a test
+// harness's *Service field): h.kbEnd() of a struct h embedding *Service.
+func (pl *plan) promotedServiceMember(sel *types.Selection) bool {
+	if sel == nil || len(sel.Index()) < 2 {
+		return false
+	}
+	switch sel.Kind() {
+	case types.MethodVal:
+		return pl.isServiceMethod(sel.Obj())
+	case types.FieldVal:
+		return pl.fields[sel.Obj().Name()] == sel.Obj()
+	}
+	return false
+}
+
 // serviceMember is the Service method or field sel selects directly (not through an embedded field).
 func (pl *plan) serviceMember(sel *types.Selection) bool {
 	if sel == nil || (sel.Kind() != types.MethodVal && sel.Kind() != types.FieldVal) || len(sel.Index()) != 1 {
@@ -405,7 +420,7 @@ func (pl *plan) scanRest(name string) {
 				return true
 			}
 			member := sel.Obj()
-			if pl.serviceMember(sel) {
+			if pl.serviceMember(sel) || pl.promotedServiceMember(sel) {
 				switch {
 				case sel.Kind() == types.FieldVal && pl.state[member.Name()]:
 					count(pl.restState, member.Name(), member, p, x.Pos())

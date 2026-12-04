@@ -62,7 +62,7 @@ func TestReportNamesWhatTheSetNeedsAndGives(t *testing.T) {
 		"- field logf -> Base.Logf func(format string, args ...any): 2 uses in kb.go, kb_feed.go",
 		"- method recordingDays -> Host.RecordingDays func(n int) []string: 2 uses in kb.go, kb_feed.go",
 		"- var oneLine (service.go): 1 uses in kb.go; forwarder: textx.OneLine",
-		"- Service method kbAdd (kb.go) -> s.knowledge.Add: 1 uses in other.go",
+		"- Service method kbAdd (kb.go) -> s.knowledge.Add: 2 uses in other.go",
 		"- func kbDays (kb_days.go) -> knowledge.Days: 1 uses in other.go",
 		"- Service method kbSummary (kb.go) -> s.knowledge.Summary: 1 uses in service.go",
 		"left out on this platform (moved, package clause only): kb_other.go",
@@ -111,7 +111,7 @@ func TestRewriteMovesTheSetAndTheResultBuilds(t *testing.T) {
 		"svc/knowledge/kb_other.go": {"//go:build toyother\n\npackage knowledge\n", "func kbOther() string"},
 		"svc/knowledge/host.go":     {"\tplatform.Base\n", "RecordingDays(n int) []string", "kb   kbState", "kbMu sync.Mutex"},
 		"svc/knowledge_wire.go":     {"var _ knowledge.Host = knowledgeHost{}", "func (h knowledgeHost) RecordingDays(n int) []string { return h.recordingDays(n) }"},
-		"svc/other.go":              {"s.knowledge.Add(note)", "knowledge.Days([]string{oneLine(\"a\\nb\")})"},
+		"svc/other.go":              {"s.knowledge.Add(note)", `h.knowledge.Add("from the harness")`, "knowledge.Days([]string{oneLine(\"a\\nb\")})"},
 		"svc/service.go":            {"knowledge *knowledge.Component // the knowledge component (kb, kbMu)", "s.knowledge.Summary()"},
 	} {
 		got := read(file)

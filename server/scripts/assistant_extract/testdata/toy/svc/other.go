@@ -14,3 +14,8 @@ func (s *Service) recordingDays(n int) []string {
 }
 
 func days() string { return kbDays([]string{oneLine("a\nb")}) }
+
+// harness embeds the Service, as the root's test harnesses do: what it reaches through it is rewritten too.
+type harness struct{ *Service }
+
+func (h harness) add() { h.kbAdd("from the harness") }
