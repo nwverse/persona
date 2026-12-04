@@ -2225,6 +2225,19 @@ operation then read as accepted and the bubble waited for the transcript and wen
   the words: only the explicit argument decides. A `quote` (the owner's request) always wakes, so the two together are
   refused. While kept, a user-facing message shows above the composer (`queuedRelays`) and disappears once consumed.
   Internal-only relays (the card ledger and non-owner card routing notes) stay in the delivery state but are not listed.
+- **External quiet bookkeeping notes** (#22439, `server/internal/assistant/quiet_messages.go`). External sessions,
+  local scripts (`personad quiet-send` over `node.sock` `conversation.quiet_send`, `docs/integrations/script-cli.md`),
+  full devices, and extensions or scoped tokens explicitly granted `conversations.quiet_write` can leave short
+  bookkeeping notes on `POST /api/v1/assistant/conversations/{id}/quiet-messages` (supporting `"main"` as an alias for
+  the main conversation) without starting a model turn. Notes are written to the same `relayState.Later` queue with
+  `Tool = "external_quiet_note"`, so they inherit full owner-send and manager-send drain paths and the existing
+  composer queue strip, while enforcing strict external provenance (never owner authorship; rendered as untrusted
+  external data with `<persona-context>` escaping in `prompts/assistant/relay_later.md`), an external sub-quota
+  (`relayLaterExternalMax = 10` inside `relayLaterMax = 20`) that evicts only the oldest external note and never
+  crowds out internal `conversation_send` or `DeferredWake` messages, optional `idempotency_key` deduplication (both
+  while queued and across a bounded 10-minute post-consumption window), sliding-window rate limits (15 per
+  `(caller, target)` and 30 per caller per 10 minutes), honest `expires_at` receipts, and protected-space isolation for
+  scoped callers.
 - **Per-sender wake cap and deferred wakes** (#13888, #14352, `server/internal/assistant/conversation_fanout.go`,
   `server/internal/assistant/delayed_waits.go`). To keep one broadcast from waking every leader at once, a sender may
   immediately wake at most `fanoutWide - 1` (2) distinct conversations within `fanoutWindow` (10 min); a conversation
