@@ -114,6 +114,7 @@ type providerReader struct {
 	ai   atomic.Bool
 	poke chan struct{} // wakes the status loop early (a page read failed, or the Mac connected)
 	stop context.CancelFunc
+	done chan struct{} // closed when run returns (stopped on replacement/removal or manager shutdown)
 }
 
 var _ imessageSurface = (*providerReader)(nil)
@@ -125,10 +126,16 @@ var (
 	providerCheckRetry = time.Minute
 )
 
-// newProviderReader builds the bridge with the checking state and starts its status loop. The loop is stopped by
-// stop (on replacement/removal) or when its context is canceled.
+// newProviderReader builds the bridge with the checking state and starts its status loop. The loop's context is
+// parented to the manager's Run context (h.ctx, set by Manager.Run) so ending the manager cancels the loop even if
+// the bridge is not replaced first; the reader's own cancel (p.stop) stops it on replacement/removal. In tests that
+// never call Run h.ctx is nil and the loop lives on context.Background until the test cleanup stops it.
 func newProviderReader(h *Manager, machineID, name string) *providerReader {
-	ctx, cancel := context.WithCancel(context.Background())
+	parent := h.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
 	p := &providerReader{
 		machineID: machineID,
 		name:      name,
@@ -136,6 +143,7 @@ func newProviderReader(h *Manager, machineID, name string) *providerReader {
 		userLang:  h.userLang,
 		poke:      make(chan struct{}, 1),
 		stop:      cancel,
+		done:      make(chan struct{}),
 		status:    connectorwire.StateError,
 		errText: i18n.T(h.userLang(), "hub-imessage.checking",
 			i18n.Args{"name": name}),
@@ -170,6 +178,7 @@ func (p *providerReader) pokeCheck() {
 // run checks now and then until stopped: 5 minutes when the status is ok, 1 minute otherwise, and immediately when
 // poked by a failed page read or the Mac connecting. It reads status only, never message content.
 func (p *providerReader) run(ctx context.Context) {
+	defer close(p.done)
 	for {
 		p.Check(ctx)
 		wait := providerCheckOK

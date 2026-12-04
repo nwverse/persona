@@ -3,6 +3,8 @@ package extmgr
 import (
 	"context"
 
+	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/imessagewire"
 )
@@ -70,24 +72,58 @@ func (h *Manager) imessageSurface() imessageSurface {
 	return h.imessageSurfaceLocked()
 }
 
-// imessageSurfaceLocked is imessageSurface with imessageSettingsMu held by the caller. Selection prefers the
-// registered module Remote whenever the registry holds one: that is the built-in row's connector and it is also
-// retained atomically until the approved package's proc.Conn swaps it in the hand-off, so the routes never observe a
-// gap. With no module Remote registered, the providerReader serves only when it was filled for the current approved
-// official row (applyIMessageProvider stops and nils it for every other row or a missing Mac).
+// imessageSurfaceLocked is imessageSurface with imessageSettingsMu held by the caller. The arbitration is the slice
+// contract (#16271, T16271-6):
+//
+//   - the compiled-in module Remote serves only while the registry row that owns id imessage is the built-in row (or
+//     the row is absent on a build that includes the module);
+//   - the providerReader bridge serves only when the current row is an enabled, approved official package AND the
+//     connector actively registered under id imessage is that row's own package connector (found through
+//     extensions.ownerOf);
+//   - otherwise there is no surface and the routes answer 404 not_configured.
+//
+// Checking the live connector's owner rather than trusting the row plus the bridge pointer alone makes the
+// arbitration fail closed: a package registration that was rejected, never happened (a missing connector) or whose
+// connector contribution is disabled/absent must not expose direct provider reads, and a stale module Remote must
+// not keep serving after an installed package row owns the id. The atomic hand-off keeps exactly one connector at
+// every step; in the brief intermediate state where the installed row is committed but its package connector has not
+// replaced the retained Remote yet, neither branch selects a surface (the reconciliation is synchronous).
 func (h *Manager) imessageSurfaceLocked() imessageSurface {
-	if c := h.imessage(); c != nil {
-		return moduleIMessageSurface{r: c}
+	row := h.imessageRow()
+	var live connector.Connector
+	if h.connectors != nil {
+		live = h.connectors.Get(imessagewire.ID)
 	}
-	p := h.imessageProvider
-	if p == nil {
+	if row == nil || row.Record.Source == extension.SourceBuiltin {
+		if r, ok := live.(imessagewire.Remote); ok && r != nil {
+			return moduleIMessageSurface{r: r}
+		}
 		return nil
 	}
-	row := h.imessageRow()
-	if row == nil || !approvedIMessageProvider(row.Record, h.marketSpec) {
+	p := h.imessageProvider
+	if p == nil || !row.Record.Enabled || !approvedIMessageProvider(row.Record, h.marketSpec) {
+		return nil
+	}
+	// The approved row must own the connector that is actually live in the registry. ownerOf matches the exact
+	// registered pointer against the row's hubExtension connectors, so a retained module Remote (no extension
+	// owner) or no connector at all fails this check.
+	owner := h.extensions.ownerOf(live)
+	if owner == nil || owner.id != row.Record.ID {
 		return nil
 	}
 	return p
+}
+
+// stopIMessageProviderForShutdown cancels the host Messages bridge's status loop and clears the pointer when the
+// manager's Run ends. The loop is also parented to the Run context in newProviderReader; clearing here mirrors the
+// manager's other owned loops and releases the reader (and its call path to the Mac) with the manager instead of
+// letting the detached loop keep polling (#16271, T16271-6 round-1 lifecycle finding).
+func (h *Manager) stopIMessageProviderForShutdown() {
+	if err := h.imessageSettingsMu.lock(context.Background()); err != nil {
+		return
+	}
+	defer h.imessageSettingsMu.unlock()
+	h.replaceIMessageProviderLocked(nil)
 }
 
 // imessageProviderMachineOnline pokes the providerReader's status loop when the Mac it reads just connected, the same
