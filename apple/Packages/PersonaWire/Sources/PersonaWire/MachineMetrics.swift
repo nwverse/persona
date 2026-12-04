@@ -72,18 +72,35 @@ public nonisolated enum OSFamily: String, Sendable {
 /// What keeps a computer from running Agents now (#20496, docs/server/machines.md "Health problems"), in its latest
 /// sample: a disk nearly full (`used` and `limit` in bytes, like df), the user's processes or the node's open files near
 /// their limit (counts). A critical one refuses Agent starts there. Older nodes and hubs send none. Decoding never fails
-/// on one: a field of the wrong type reads as missing, and `MetricAlert.of` skips a kind or severity it does not know.
+/// on one: a field of the wrong type reads as missing, a kind or severity this app does not know reads as `.unknown`,
+/// and `MetricAlert.of` skips those.
 public nonisolated struct MachineProblem: Codable, Hashable, Sendable {
-    /// The kinds this app shows; the wire's `kind` may name others (newer nodes).
-    public enum Kind: String, Sendable {
-        case disk, processes
+    /// What it is about, as the server's `proto.MachineProblemKind`; a kind a newer node names reads as `.unknown`.
+    public enum Kind: String, Codable, Sendable {
+        /// A disk Persona or the Agents write to is nearly full.
+        case disk
+        /// The user's processes near their limit.
+        case processes
+        /// The node's open files near its limit.
         case openFiles = "open_files"
+        case unknown
+
+        public init(from decoder: Decoder) throws {
+            self = Kind(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+        }
     }
 
-    /// `disk`, `processes` or `open_files`.
-    public var kind: String
-    /// `warning` or `critical`.
-    public var severity: String
+    /// How bad it is: a warning says so; a critical one also refuses Agent starts. A newer one reads as `.unknown`.
+    public enum Severity: String, Codable, Sendable {
+        case warning, critical, unknown
+
+        public init(from decoder: Decoder) throws {
+            self = Severity(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+        }
+    }
+
+    public var kind: Kind
+    public var severity: Severity
     public var used: Int64
     public var limit: Int64
     /// A disk's mount point.
@@ -99,7 +116,7 @@ public nonisolated struct MachineProblem: Codable, Hashable, Sendable {
         case culpritCount = "culprit_count"
     }
 
-    public init(kind: String, severity: String, used: Int64, limit: Int64, mount: String? = nil, holds: [String]? = nil,
+    public init(kind: Kind, severity: Severity, used: Int64, limit: Int64, mount: String? = nil, holds: [String]? = nil,
                 culprit: String? = nil, culpritCount: Int? = nil) {
         self.kind = kind
         self.severity = severity
@@ -120,8 +137,8 @@ public nonisolated struct MachineProblem: Codable, Hashable, Sendable {
             if let v = try? c?.decodeIfPresent(Double.self, forKey: key), v.isFinite, abs(v) < 9.2e18 { return Int64(v) }
             return nil
         }
-        kind = (try? c?.decodeIfPresent(String.self, forKey: .kind)) ?? ""
-        severity = (try? c?.decodeIfPresent(String.self, forKey: .severity)) ?? ""
+        kind = (try? c?.decodeIfPresent(Kind.self, forKey: .kind)) ?? .unknown
+        severity = (try? c?.decodeIfPresent(Severity.self, forKey: .severity)) ?? .unknown
         used = count(.used) ?? 0
         limit = count(.limit) ?? 0
         mount = try? c?.decodeIfPresent(String.self, forKey: .mount)
@@ -130,15 +147,12 @@ public nonisolated struct MachineProblem: Codable, Hashable, Sendable {
         culpritCount = count(.culpritCount).map { Int(clamping: $0) }
     }
 
-    /// The kind as this app knows it; nil for a kind a newer node reports.
-    public var knownKind: Kind? { Kind(rawValue: kind) }
-
     /// The node's own word on how bad it is; nil for a severity this app does not know.
     public var level: MetricLevel? {
         switch severity {
-        case "critical": .critical
-        case "warning": .warning
-        default: nil
+        case .critical: .critical
+        case .warning: .warning
+        case .unknown: nil
         }
     }
 
@@ -321,14 +335,16 @@ public nonisolated struct MetricAlert: Hashable, Sendable {
     /// The alert for a machine problem the node reported; nil for a kind or severity this app does not know, or a
     /// problem without a limit.
     public init?(problem p: MachineProblem) {
-        guard let level = p.level, let kind = p.knownKind, p.limit > 0 else { return nil }
-        switch kind {
+        guard let level = p.level, p.limit > 0 else { return nil }
+        switch p.kind {
         case .processes:
             self.init(label: Self.title(.processes) + " · " + MetricFormat.ofLimit(p.used, p.limit), level: level, kind: .processes, problem: p)
         case .openFiles:
             self.init(label: Self.title(.openFiles) + " · " + MetricFormat.ofLimit(p.used, p.limit), level: level, kind: .openFiles, problem: p)
         case .disk:
             self.init(label: String(localized: "Disk almost full · \(MetricFormat.bytes(p.free)) free"), level: level, kind: .disk, problem: p)
+        case .unknown:
+            return nil
         }
     }
 

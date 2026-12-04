@@ -16,7 +16,8 @@ class MachineProblemContractTest {
           {"kind":"processes","severity":"warning","used":2410,"limit":2666,"culprit":"Helper","culprit_count":312},
           {"kind":"open_files","severity":"warning","used":9310,"limit":10240}
         ]""").problems!!
-        assertEquals(listOf("disk", "processes", "open_files"), problems.map { it.kind })
+        assertEquals(listOf(MachineProblemKind.Disk, MachineProblemKind.Processes, MachineProblemKind.OpenFiles), problems.map { it.kind })
+        assertEquals(listOf(MachineProblemSeverity.Critical, MachineProblemSeverity.Warning, MachineProblemSeverity.Warning), problems.map { it.severity })
         assertEquals("/", problems[0].mount)
         assertEquals(listOf("persona", "home", "system"), problems[0].holds)
         assertEquals(374_182_400L, problems[0].free)
@@ -32,10 +33,17 @@ class MachineProblemContractTest {
         assertEquals(emptyList<MachineProblem>(), sample("[]").problems)
         val problems = sample("""[
           {"kind":"inodes","severity":"warning","used":1,"limit":2,"extra":{"a":1}},
-          {"kind":"processes","severity":"dire","used":"many","limit":2666,"culprit":7,"culprit_count":"lots"}
+          {"kind":"processes","severity":"dire","used":"many","limit":2666,"culprit":7,"culprit_count":"lots"},
+          {"kind":7,"severity":{"level":"critical"},"used":1,"limit":2},
+          {"used":1,"limit":2}
         ]""").problems!!
-        assertEquals("inodes", problems[0].kind)
-        assertEquals("dire", problems[1].severity)
+        // A kind or severity this app does not know, of the wrong type or missing is the explicit unknown case.
+        assertEquals(MachineProblemKind.Unknown, problems[0].kind)
+        assertEquals(MachineProblemSeverity.Warning, problems[0].severity)
+        assertEquals(MachineProblemKind.Processes, problems[1].kind)
+        assertEquals(MachineProblemSeverity.Unknown, problems[1].severity)
+        assertEquals(listOf(MachineProblemKind.Unknown, MachineProblemKind.Unknown), problems.drop(2).map { it.kind })
+        assertEquals(listOf(MachineProblemSeverity.Unknown, MachineProblemSeverity.Unknown), problems.drop(2).map { it.severity })
         assertEquals(0L, problems[1].used)
         assertEquals(2666L, problems[1].limit)
         assertNull(problems[1].culprit)
@@ -48,8 +56,17 @@ class MachineProblemContractTest {
     }
 
     @Test fun shareAndFreeStayInRange() {
-        assertEquals(0f, MachineProblem(kind = "processes", used = 5, limit = 0).share)
-        assertEquals(1f, MachineProblem(kind = "processes", used = 3000, limit = 2666).share)
-        assertEquals(0L, MachineProblem(kind = "disk", used = 120, limit = 100).free)
+        assertEquals(0f, MachineProblem(kind = MachineProblemKind.Processes, used = 5, limit = 0).share)
+        assertEquals(1f, MachineProblem(kind = MachineProblemKind.Processes, used = 3000, limit = 2666).share)
+        assertEquals(0L, MachineProblem(kind = MachineProblemKind.Disk, used = 120, limit = 100).free)
+    }
+
+    /** The wire keeps the plain strings, the server's `proto.MachineProblemKind` values. */
+    @Test fun kindsAndSeveritiesKeepTheirWireStrings() {
+        assertEquals(listOf("disk", "processes", "open_files", "unknown"), MachineProblemKind.entries.map { it.wire })
+        assertEquals(listOf("warning", "critical", "unknown"), MachineProblemSeverity.entries.map { it.wire })
+        val json = JsonCodec.encodeToString(MachineProblem.serializer(),
+            MachineProblem(MachineProblemKind.OpenFiles, MachineProblemSeverity.Critical, used = 10040, limit = 10240))
+        assertTrue(json, json.contains(""""kind":"open_files"""") && json.contains(""""severity":"critical""""))
     }
 }

@@ -75,10 +75,10 @@ struct MachineMetricsTests {
 
     /// The sheet follows the latest sample while it is open, and keeps what was tapped once the problem has gone.
     @Test func limitSheetFollowsTheLatestSample() throws {
-        let tapped = try #require(MetricAlert(problem: MachineProblem(kind: "processes", severity: "warning", used: 2410, limit: 2666)))
+        let tapped = try #require(MetricAlert(problem: MachineProblem(kind: .processes, severity: .warning, used: 2410, limit: 2666)))
         let item = MachineLimitItem(ref: MachineRef(id: "office-mini"), name: "Office Mini", alert: tapped)
         var s = MetricSample(t: 0, memUsed: 1, memTotal: 100, swapUsed: 0, swapTotal: 0, diskUsed: 1, diskTotal: 100,
-                             problems: [MachineProblem(kind: "processes", severity: "critical", used: 2666, limit: 2666)])
+                             problems: [MachineProblem(kind: .processes, severity: .critical, used: 2666, limit: 2666)])
         let mm = MachineMetrics(machineID: "office-mini", online: true, latest: s, points: [])
         #expect(item.live(mm, cores: nil).level == .critical)
         #expect(item.live(mm, cores: nil).problem?.used == 2666)

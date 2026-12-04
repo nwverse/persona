@@ -22,7 +22,8 @@ import PersonaWire
     @Test func aMachineProblemIsAConcern() {
         func level(_ severity: String) -> MetricLevel {
             let s = MetricSample(t: 0, cpu: 5, memUsed: 1, memTotal: 100, swapUsed: 0, swapTotal: 0, diskUsed: 1, diskTotal: 100,
-                                 problems: [MachineProblem(kind: "processes", severity: severity, used: 2666, limit: 2666)])
+                                 problems: [MachineProblem(kind: .processes, severity: MachineProblem.Severity(rawValue: severity) ?? .unknown,
+                                                           used: 2666, limit: 2666)])
             return MetricAlert.of(s, cores: 8).first?.level ?? .normal
         }
         #expect(MachineConcern.of(machine("a"), alert: level("critical"), waiting: 1) == .critical)

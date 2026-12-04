@@ -70,9 +70,9 @@ class MachineProblemsShotsTest {
     private val build = Machine("build", name = "Build Box", kind = "ssh", online = true,
         system = MachineSystem(os = "linux", name = "Ubuntu 24.04", cores = 16, memory = 64L shl 30))
     private val problems = listOf(
-        MachineProblem("processes", "critical", 2666, 2666, culprit = "ExampleHelper", culpritCount = 912),
-        MachineProblem("open_files", "warning", 9310, 10240),
-        MachineProblem("disk", "warning", 459L shl 30, 460L shl 30, mount = "/System/Volumes/Data", holds = listOf("persona", "home", "temp")),
+        MachineProblem(MachineProblemKind.Processes, MachineProblemSeverity.Critical, 2666, 2666, culprit = "ExampleHelper", culpritCount = 912),
+        MachineProblem(MachineProblemKind.OpenFiles, MachineProblemSeverity.Warning, 9310, 10240),
+        MachineProblem(MachineProblemKind.Disk, MachineProblemSeverity.Warning, 459L shl 30, 460L shl 30, mount = "/System/Volumes/Data", holds = listOf("persona", "home", "temp")),
     )
     private val officeSample = MetricSample(now - 5, cpu = 9.0, load = 1.2, memUsed = 5L shl 30, memTotal = 16L shl 30, netRx = 2048.0,
         netTx = 512.0, diskUsed = 152L shl 30, diskTotal = 460L shl 30, problems = problems)

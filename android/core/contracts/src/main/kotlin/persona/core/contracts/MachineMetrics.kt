@@ -2,23 +2,28 @@
 
 package persona.core.contracts
 
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.KeepGeneratedSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 
 /**
  * What keeps a computer from running Agents now (#20496, docs/server/machines.md "Health problems"), in its latest sample:
  * a disk nearly full ([used] and [limit] in bytes, like df), the user's processes or the node's open files near their
  * limit (counts). A critical one refuses Agent starts there. Older nodes and hubs send none. A field of the wrong type
- * reads as its default, so a problem never breaks the sample; the app skips a kind or severity it does not know.
+ * reads as its default, so a problem never breaks the sample; a kind or severity this app does not know reads as
+ * `Unknown`, which the app skips.
  */
 @KeepGeneratedSerializer
 @Serializable(with = MachineProblemSerializer::class)
 data class MachineProblem(
-    /** `disk`, `processes` or `open_files`; newer nodes may name others. */
-    val kind: String = "",
-    /** `warning` or `critical`. */
-    val severity: String = "",
+    @WireEnum("disk", "processes", "open_files", "unknown") val kind: MachineProblemKind = MachineProblemKind.Unknown,
+    @WireEnum("warning", "critical", "unknown") val severity: MachineProblemSeverity = MachineProblemSeverity.Unknown,
     val used: Long = 0L,
     val limit: Long = 0L,
     /** A disk's mount point. */
@@ -35,6 +40,50 @@ data class MachineProblem(
     /** How much of the limit is used, 0..1. */
     val share: Float get() = if (limit > 0) (used.toDouble() / limit.toDouble()).coerceIn(0.0, 1.0).toFloat() else 0f
 }
+
+/** What a [MachineProblem] is about, as the server's `proto.MachineProblemKind`. A kind a newer node names reads as [Unknown]. */
+@Serializable(with = MachineProblemKindSerializer::class)
+enum class MachineProblemKind(val wire: String) {
+    /** A disk Persona or the Agents write to is nearly full. */
+    Disk("disk"),
+    /** The user's processes near their limit. */
+    Processes("processes"),
+    /** The node's open files near its limit. */
+    OpenFiles("open_files"),
+    Unknown("unknown"),
+    ;
+
+    companion object {
+        fun of(wire: String): MachineProblemKind = entries.firstOrNull { it.wire == wire } ?: Unknown
+    }
+}
+
+/** How bad a [MachineProblem] is: a warning says so; a critical one also refuses Agent starts. A newer one reads as [Unknown]. */
+@Serializable(with = MachineProblemSeveritySerializer::class)
+enum class MachineProblemSeverity(val wire: String) {
+    Warning("warning"),
+    Critical("critical"),
+    Unknown("unknown"),
+    ;
+
+    companion object {
+        fun of(wire: String): MachineProblemSeverity = entries.firstOrNull { it.wire == wire } ?: Unknown
+    }
+}
+
+/** A closed set kept as its plain string on the wire; a primitive descriptor so a non-string value reads as the default. */
+abstract class WireStringEnumSerializer<E : Enum<E>>(name: String, private val of: (String) -> E, private val wire: (E) -> String) :
+    KSerializer<E> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor(name, PrimitiveKind.STRING)
+    override fun deserialize(decoder: Decoder): E = of(decoder.decodeString())
+    override fun serialize(encoder: Encoder, value: E) = encoder.encodeString(wire(value))
+}
+
+object MachineProblemKindSerializer :
+    WireStringEnumSerializer<MachineProblemKind>("persona.core.contracts.MachineProblemKind", MachineProblemKind::of, { it.wire })
+
+object MachineProblemSeveritySerializer :
+    WireStringEnumSerializer<MachineProblemSeverity>("persona.core.contracts.MachineProblemSeverity", MachineProblemSeverity::of, { it.wire })
 
 @KeepGeneratedSerializer
 @Serializable(with = MetricSampleSerializer::class)

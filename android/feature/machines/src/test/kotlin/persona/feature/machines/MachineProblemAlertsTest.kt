@@ -8,12 +8,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import persona.core.contracts.Machine
 import persona.core.contracts.MachineProblem
+import persona.core.contracts.MachineProblemKind
+import persona.core.contracts.MachineProblemSeverity
 import persona.core.contracts.MetricSample
 
 /** The node's machine problems as the card's alerts (#20496, docs/server/machines.md "Health problems"). */
 class MachineProblemAlertsTest {
+    /** A problem as the wire reads it: a kind or severity this app does not know is the unknown case. */
     private fun problem(kind: String, severity: String, used: Long, limit: Long, culprit: String? = null) =
-        MachineProblem(kind, severity, used, limit, culprit = culprit, culpritCount = culprit?.let { 912 })
+        MachineProblem(MachineProblemKind.of(kind), MachineProblemSeverity.of(severity), used, limit, culprit = culprit,
+            culpritCount = culprit?.let { 912 })
 
     private fun sample(vararg problems: MachineProblem, cpu: Double? = null, diskUsed: Long = 10) =
         MetricSample(0, cpu = cpu, memUsed = 10, memTotal = 100, diskUsed = diskUsed, diskTotal = 100, problems = problems.toList())

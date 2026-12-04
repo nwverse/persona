@@ -63,13 +63,17 @@ internal data class MetricAlert(
 
 /** The alert for a machine problem the node reported; null for a kind or severity this app does not know, or no limit. */
 internal fun problemAlert(problem: MachineProblem): MetricAlert? {
-    val critical = when (problem.severity) { "critical" -> true; "warning" -> false; else -> return null }
+    val critical = when (problem.severity) {
+        MachineProblemSeverity.Critical -> true
+        MachineProblemSeverity.Warning -> false
+        MachineProblemSeverity.Unknown -> return null
+    }
     if (problem.limit <= 0) return null
     return when (problem.kind) {
-        "processes" -> MetricAlert(R.string.machines_alert_processes, critical, MetricAlertKind.Processes, problem)
-        "open_files" -> MetricAlert(R.string.machines_alert_open_files, critical, MetricAlertKind.OpenFiles, problem)
-        "disk" -> MetricAlert(R.string.machines_alert_disk, critical, MetricAlertKind.Disk, problem)
-        else -> null
+        MachineProblemKind.Processes -> MetricAlert(R.string.machines_alert_processes, critical, MetricAlertKind.Processes, problem)
+        MachineProblemKind.OpenFiles -> MetricAlert(R.string.machines_alert_open_files, critical, MetricAlertKind.OpenFiles, problem)
+        MachineProblemKind.Disk -> MetricAlert(R.string.machines_alert_disk, critical, MetricAlertKind.Disk, problem)
+        MachineProblemKind.Unknown -> null
     }
 }
 
