@@ -1738,6 +1738,19 @@ func (h *Manager) addExtensionConnector(ctx context.Context, c *proc.Conn, off b
 	// connectorChange(imessage).mu and must not take imessageSettingsMu (the lock order is the other way:
 	// imessageSettingsMu first, then this lock).
 	swapIMessageRemote := c.ID() == imessagewire.ID && h.imessage() != nil
+	// The Messages package ownership transition is fail-closed (the Round-1 hand-off finding). Every imessage
+	// package registration starts the replacement off below (Registry.Replace/Add inherit the id's off state),
+	// and for the fresh pre-bridge window — the approved official row with a picked Mac whose provider bridge is
+	// not published yet (the changed callback's applyRuntime runs before its tail applyIMessage; startup's attach
+	// apply loop runs before startConnectors' applyIMessage) — the restore cannot compute the Hand-to-Persona hold
+	// from a bridge that does not exist, so the switch is forced off again after the preference restore while the
+	// registration gate is still held. applyIMessageProvider then initializes the fence, publishes the bridge and
+	// applies the real stored generic AND AI value. On a restart the bridge is already live, so the ordinary
+	// restore computes the hold immediately and no extra force is needed; a non-approved / no-Mac row has no bridge
+	// hold and keeps the ordinary generic-switch restore. This path holds connectorChange(imessage).mu and must
+	// not take imessageSettingsMu (lock order is imessageSettingsMu first, then this lock).
+	imessageTransition := c.ID() == imessagewire.ID
+	imessagePreBridgeHold := imessageTransition && h.imessageProviderSnapshot() == nil && h.imessageApprovedProviderWithMac()
 	if off {
 		h.connectorsOff.Store(c.ID(), true)
 	}
@@ -1757,11 +1770,12 @@ func (h *Manager) addExtensionConnector(ctx context.Context, c *proc.Conn, off b
 	}
 	defer endRegistration()
 	h.yieldOwnConnector(c.ID())
-	// On the imessage hand-off the incumbent Remote is still registered, so the Get check below is non-nil and
-	// StartOff is skipped; the explicit guard keeps StartOff from marking or cancelling the incumbent before the
-	// swap. Registry.Replace inherits the id's persisted off state onto the new connector itself.
-	if !swapIMessageRemote && h.connectors.Get(c.ID()) == nil {
-		h.connectors.StartOff(c.ID()) // apply the saved preferences before it can run
+	// The imessage transition always registers off first: in the swap case StartOff marks the incumbent Remote and
+	// cancels its run before Registry.Replace inherits the off state onto the package connector (the Remote is
+	// replaced atomically immediately after). Every other id with no incumbent uses the same StartOff so its saved
+	// preferences apply before it can run.
+	if imessageTransition || (!swapIMessageRemote && h.connectors.Get(c.ID()) == nil) {
+		h.connectors.StartOff(c.ID())
 	}
 	var addErr error
 	if swapIMessageRemote {
@@ -1770,10 +1784,26 @@ func (h *Manager) addExtensionConnector(ctx context.Context, c *proc.Conn, off b
 		addErr = h.addConnector(c)
 	}
 	if addErr != nil {
+		if imessageTransition {
+			// The package registration was rejected after StartOff marked/cancelled the incumbent (the swap case):
+			// restore the incumbent's effective switch under this same connector lock (applyIMessageHold would
+			// re-lock ch.mu, so restore directly).
+			if incumbent := h.connectors.Get(c.ID()); incumbent != nil {
+				h.restoreConnectorPreferences(incumbent, cs, readErr, ch)
+			}
+		}
 		h.restoreOwnConnector(c.ID())
 		return addErr
 	}
 	h.restoreConnectorPreferences(c, cs, readErr, ch)
+	if imessagePreBridgeHold {
+		// Keep the freshly registered package off until applyIMessageProvider reconciles the fence and bridge and
+		// applyIMessageHold releases it to the stored choice. This runs before endRegistration unlocks the
+		// registration gate, so the program initialize reads the off switch.
+		if err := h.connectors.SetEnabled(c.ID(), false); err != nil {
+			h.logf("imessage: pre-bridge hold switch: %v", err)
+		}
+	}
 	endRegistration()
 	if c.ID() == "github" {
 		h.clearGitHubExtToken()

@@ -187,7 +187,16 @@ func (h *Manager) applyIMessage() {
 	// incumbent serving.
 	if err := h.replaceConnector(remote); err != nil {
 		h.logf("imessage connector: %v", err)
+		return
 	}
+	// Registry.Replace inherits the id's persisted off state (Registry.off): while the AI-off package was held the
+	// registry switch was off, so the fresh module Remote would otherwise start disabled and stay that way (the
+	// Round-1 AI-off rollback finding). The built-in enforces Hand-to-Persona inside its own Remote (its AI flag
+	// was just set from the stored choice), so its registry switch must be the stored generic switch with no
+	// package hold: the bridge is cleared and imessageHeld is false here. Re-apply under connectorChange(imessage).mu
+	// with the mandated lock order imessageSettingsMu (held by applyIMessage) -> connectorChange.mu. The startup
+	// path re-runs restoreConnectorSwitches afterwards; the rollback path does not, so this call is what restores it.
+	h.applyIMessageHold(context.Background())
 }
 
 // imessageRollbackRestoresBuiltin reports whether removing the current imessage package connector is the

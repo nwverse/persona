@@ -109,7 +109,9 @@ func (h *Manager) reconcileIMessageAI(ctx context.Context) {
 		}
 		s.SetAI(true)
 	} else {
-		s.SetAI(false)
+		// Fail closed: move the registry hold off before the fallible fence disable so a fence error returns with
+		// the package already stopped (the lock order imessageSettingsMu -> connectorChange.mu holds).
+		h.setIMessageAIOffAndHoldLocked(ctx, s)
 		if err := h.imessageArchive.disable(ctx); err != nil {
 			return
 		}
@@ -200,14 +202,18 @@ func (h *Manager) imessageRoutes(api *http.ServeMux) {
 			return
 		}
 		if *in.AI && h.inboxVisibilityBlocksSource(imessagewire.ID) {
-			s.SetAI(false)
+			// The enable is refused by the visibility policy; record the off state and apply the hold immediately so
+			// the registry cannot stay enabled while the block is active.
+			h.setIMessageAIOffAndHoldLocked(ctx, s)
 			writeErr(w, http.StatusConflict, errors.New("iMessage cannot preflight inbox_visibility; remove it from visibility.sources before enabling AI reads"))
 			return
 		}
 		h.imessageAIPending.Store(true)
 		if *in.AI {
 			if err := h.store.PutSetting(ctx, imessageAIKey, true); err != nil {
-				s.SetAI(false)
+				// The persisted enable failed: fail closed with the surface and registry held off before the
+				// best-effort archive retire and the error response.
+				h.setIMessageAIOffAndHoldLocked(ctx, s)
 				retireCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 				_, _ = h.imessageArchive.retire(retireCtx)
 				cancel()
@@ -220,7 +226,9 @@ func (h *Manager) imessageRoutes(api *http.ServeMux) {
 			}
 			s.SetAI(true)
 		} else {
-			s.SetAI(false)
+			// Apply the registry hold immediately after the AI flag flips, before the fallible archive retire, the
+			// settings write and the drain wait: any failure below must leave the package stopped (fail-closed).
+			h.setIMessageAIOffAndHoldLocked(ctx, s)
 			// Retire even an off write whose database acknowledgement is lost.
 			drained, err := h.imessageArchive.retire(ctx)
 			if putErr := h.store.PutSetting(ctx, imessageAIKey, false); putErr != nil {
@@ -311,15 +319,17 @@ func (h *Manager) deleteIMessage(w http.ResponseWriter, r *http.Request, archive
 		writeCode(w, http.StatusConflict, "ai_on", i18n.T(lang, "hub-imessage.ai_on"), nil)
 		return
 	}
-	s.SetAI(false)
+	// The stored choice is off; flip the surface and apply the registry hold before the fallible fence disable so
+	// a fence failure returns 503 with the package already stopped (fail-closed).
+	h.setIMessageAIOffAndHoldLocked(ctx, s)
 	if err := h.imessageArchive.disable(ctx); err != nil {
 		h.logf("imessage: archive disable did not finish: %v", err)
 		writeErrCode(w, http.StatusServiceUnavailable, "imessage_archive_pending", i18n.Err("hub-imessage.archive_pending"))
 		return
 	}
 	h.imessageAIPending.Store(false)
-	// Deletion is only reachable with the stored Hand-to-Persona choice off; make sure the registry hold is
-	// applied even if the in-memory surface state lagged the persisted choice.
+	// Deletion is only reachable with the stored Hand-to-Persona choice off; re-apply the hold after the fence
+	// succeeds (the immediate hold above already closed the error window).
 	h.applyIMessageHold(ctx)
 	if archiveOnly {
 		h.deleteConnectorArchive(w, r.Context(), imessagewire.ID)

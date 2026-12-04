@@ -43,8 +43,16 @@ func approvedIMessageProvider(rec extension.Record, specOf func(string) (string,
 // persona_core_only. Any row that is not an enabled approved official provider with exactly one picked Mac stops the
 // bridge and leaves h.imessageProvider nil; the routes then answer 404 not_configured as before.
 func (h *Manager) applyIMessageProvider(p *extension.Extension) {
+	ctx := context.Background()
+	// Every exit reconciles the registry switch after the bridge/fence state is settled. addExtensionConnector
+	// registers the Messages package off for the pre-bridge ownership window; this is the single point where the
+	// package is allowed to run again at the stored generic switch AND the Hand-to-Persona/visibility value. On
+	// the non-approved / no-Mac exits there is no bridge hold (imessageHeld is false for a nil bridge), so the
+	// ordinary stored generic switch is restored.
+	settle := func() { h.applyIMessageHold(ctx) }
 	if p == nil || !p.Record.Enabled || !approvedIMessageProvider(p.Record, h.marketSpec) {
 		h.replaceIMessageProviderLocked(nil)
+		settle()
 		return
 	}
 	var cfg struct {
@@ -53,6 +61,7 @@ func (h *Manager) applyIMessageProvider(p *extension.Extension) {
 	_ = json.Unmarshal(p.Record.Config, &cfg)
 	if len(cfg.Machines) == 0 || cfg.Machines[0] == "" {
 		h.replaceIMessageProviderLocked(nil)
+		settle()
 		return
 	}
 	machineID := cfg.Machines[0]
@@ -60,9 +69,9 @@ func (h *Manager) applyIMessageProvider(p *extension.Extension) {
 	if m := h.localMachine(machineID); m != nil {
 		name = m.name()
 	}
-	if cur := h.imessageProvider; cur != nil && cur.machineID == machineID {
+	if cur := h.imessageProvider.Load(); cur != nil && cur.machineID == machineID {
 		// The same Mac: keep the reader and its status loop; re-apply the saved Hand-to-Persona choice and fence.
-		on, err := h.imessageAI(context.Background())
+		on, err := h.imessageAI(ctx)
 		if err != nil {
 			on = false
 			h.imessageAIPending.Store(true)
@@ -71,49 +80,106 @@ func (h *Manager) applyIMessageProvider(p *extension.Extension) {
 		cur.SetAI(on)
 		// The bridge's AI state just changed (or was re-applied): move the registry switch to the held value. This
 		// runs under imessageSettingsMu (applyIMessage holds it), so the lock order to connectorChange.mu holds.
-		h.applyIMessageHold(context.Background())
+		settle()
 		return
 	}
 	reader := newProviderReader(h, machineID, name)
-	on, err := h.imessageAI(context.Background())
+	on, err := h.imessageAI(ctx)
 	if err != nil {
 		on = false
 		h.imessageAIPending.Store(true)
 	}
+	// Initialize the archive fence BEFORE the bridge is published and the transition hold is released: the package
+	// connector is registered off for the pre-bridge window (addExtensionConnector) until this fence generation
+	// matches the stored Hand-to-Persona choice, restoring the T16271-7 ordering that the Round-1 drift had
+	// weakened to "before the bridge is published".
 	h.imessageArchive.init(on, h.store)
 	reader.SetAI(on)
 	h.replaceIMessageProviderLocked(reader)
 	// Publish the bridge first so imessageHeld reads the new atomic AI state, then apply the registry hold (the
-	// package connector may already be registered by the generic path with its stored generic switch).
-	h.applyIMessageHold(context.Background())
+	// package connector may already be registered by the generic path with its fail-closed off state).
+	settle()
 }
 
-// replaceIMessageProviderLocked swaps the bridge under imessageSettingsMu (the caller holds it) and stops the old
-// reader's status loop so a replaced or removed provider never keeps polling the Mac.
+// imessageApprovedProviderWithMac reports whether the current imessage registry row is the enabled approved
+// official package with a picked Mac: exactly the row applyIMessageProvider will publish a bridge for. The
+// connector registration uses it to identify the brief pre-bridge ownership window where the package must stay
+// registered off until the fence and bridge are ready. A non-approved row or one without a Mac has no host bridge
+// hold and keeps the ordinary generic-switch restore.
+func (h *Manager) imessageApprovedProviderWithMac() bool {
+	row := h.imessageRow()
+	if row == nil || row.Record.Source == extension.SourceBuiltin || !row.Record.Enabled ||
+		!approvedIMessageProvider(row.Record, h.marketSpec) {
+		return false
+	}
+	var cfg struct {
+		Machines []string `json:"machines"`
+	}
+	_ = json.Unmarshal(row.Record.Config, &cfg)
+	return len(cfg.Machines) > 0 && cfg.Machines[0] != ""
+}
+
+// replaceIMessageProviderLocked swaps the bridge. Callers hold imessageSettingsMu (applyIMessage / the shutdown and
+// machine-online paths); the pointer itself is atomic so lock-free readers never see a torn or half-replaced value.
+// The old reader's status loop is stopped so a replaced or removed provider never keeps polling the Mac.
 func (h *Manager) replaceIMessageProviderLocked(next *providerReader) {
-	if old := h.imessageProvider; old != nil {
+	if old := h.imessageProvider.Load(); old != nil {
 		old.stop()
 	}
-	h.imessageProvider = next
+	h.imessageProvider.Store(next)
+}
+
+// imessageProviderSnapshot returns the currently published provider bridge in one atomic load (nil when no
+// approved package bridge is serving). Decision sites that need the pointer and its AI state use this single
+// snapshot instead of reading the field twice.
+func (h *Manager) imessageProviderSnapshot() *providerReader {
+	return h.imessageProvider.Load()
+}
+
+// setIMessageAIOffAndHoldLocked records Hand to Persona as off on the current Messages surface and immediately
+// applies the registry hold, BEFORE the caller runs any fallible store/fence operation or returns. Updating only
+// the surface's atomic AI flag is not enough: a failed settings write or archive fence would otherwise leave
+// Registry.Enabled("imessage") true with the package still running (the Round-1 fail-closed finding). Callers hold
+// imessageSettingsMu; applyIMessageHold takes connectorChange(imessage).mu, preserving the mandated lock order
+// imessageSettingsMu -> connectorChange.mu.
+func (h *Manager) setIMessageAIOffAndHoldLocked(ctx context.Context, s imessageSurface) {
+	s.SetAI(false)
+	h.applyIMessageHold(ctx)
 }
 
 // imessageHeld reports whether the host is holding the official Messages package's effective connector switch at
 // off even though the stored generic switch may be on: the provider bridge exists and its "Hand to Persona" atomic
 // choice is off, or Inbox visibility blocks the imessage source. It is the single predicate behind the registry
-// hold (the three switch sites), the nodes.call not_handed gate and the connectors-list presentation.
+// hold (the three switch sites) and the connectors-list presentation; the nodes.call gate uses
+// imessageNodesCallBlocked for its one-snapshot fail-closed nil check. The brief pre-bridge registration window is
+// closed directly in addExtensionConnector (the package is registered off and kept off until applyIMessageProvider
+// reconciles), not by this predicate.
 //
 // It reads only the provider's atomic AI flag and the static visibility configuration; it takes no lock. The
 // connector-preference call sites already hold connectorChange(imessage).mu, and taking imessageSettingsMu here
 // would invert the mandated lock order (imessageSettingsMu -> connectorChange.mu, see manager.go). The provider
-// pointer itself is published under imessageSettingsMu; the call sites that act on the hold either run in the same
-// reconciliation or under the per-id change lock, and the race test exercises the transitions under -race.
+// pointer is published atomically; the race test overlaps the reads with replacement and shutdown under -race.
 func (h *Manager) imessageHeld(id string) bool {
 	if id != imessagewire.ID {
 		return false
 	}
-	p := h.imessageProvider
+	p := h.imessageProvider.Load()
 	if p == nil {
 		return false
+	}
+	return !p.AI() || h.inboxVisibilityBlocksSource(imessagewire.ID)
+}
+
+// imessageNodesCallBlocked is the nodes.call content gate decision from ONE provider snapshot: a missing bridge
+// means the approved provider is not reconciled yet (or the caller is not the approved bridge) and content reads
+// are refused fail-closed; otherwise the block is the Hand-to-Persona AI flag or an Inbox visibility block. Loading
+// once keeps the nil-presence check and the AI/visibility decision from observing two different providers across a
+// replacement (the Round-1 TOCTOU finding). connector.list is not a content method and is gated only by
+// imessageNodeCallScope, so it stays allowed.
+func (h *Manager) imessageNodesCallBlocked() bool {
+	p := h.imessageProvider.Load()
+	if p == nil {
+		return true
 	}
 	return !p.AI() || h.inboxVisibilityBlocksSource(imessagewire.ID)
 }

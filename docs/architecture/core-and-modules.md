@@ -433,10 +433,16 @@ order. The effective registry switch is the stored generic switch AND NOT held, 
 `applyIMessageHold` after the Messages settings / delete / reconcile / visibility / provider transitions while
 `imessageSettingsMu` is held (order `imessageSettingsMu` → `connectorChange(imessage).mu`). A held connector is
 registry-disabled: its loops stop, it offers no `imessage_*` tool, an Inbox round marks it Off without calling
-`Collect`, and the id-keyed archive fence (initialized by `applyIMessageProvider` before the bridge is published and
-driven by the settings route's enable/retire/disable) refuses archive admissions. The `nodes.call` content gate
-answers the additive contract code `imessagewire.CodeNotHanded` (`"not_handed"`) for `connector.chats/older/changes/
-search` while held or without a bridge, while `connector.list` stays allowed. The connectors list re-presents the
+`Collect`, and the id-keyed archive fence (the package connector is registered off until `applyIMessageProvider`
+initializes the fence, publishes the `atomic.Pointer[providerReader]` bridge and applies the hold; the settings route
+drives enable/retire/disable exactly as for the built-in) refuses archive admissions. Every `SetAI(false)` applies
+the hold immediately, before the fallible settings write or fence call, so an error path never leaves the registry
+enabled with the AI flag already off. The live built-in → package hand-off registers the package off through the
+pre-bridge window and releases it only after that reconciliation; the package → built-in rollback re-applies the
+stored generic switch after the module Remote `Registry.Replace`, so the inherited off state cannot leave the
+built-in falsely disabled. The `nodes.call` content gate loads one atomic bridge snapshot and answers the additive
+contract code `imessagewire.CodeNotHanded` (`"not_handed"`) for `connector.chats/older/changes/search` while held
+or without a bridge, while `connector.list` stays allowed. The connectors list re-presents the
 stored generic switch as `enabled: true` with the provider reader's last status and the Mac name while only this
 hold applies, so the row never shows `disabled` because of Hand to Persona alone; the generic switch keeps its own
 meaning and the state survives a restart through `restoreConnectorSwitches`. The compiled-in module Remote path is

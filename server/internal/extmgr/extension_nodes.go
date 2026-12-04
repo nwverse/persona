@@ -1057,11 +1057,12 @@ func (h *Manager) nodesCall(ctx context.Context, id string, params json.RawMessa
 		if err := imessageNodeCallScope(p.Method, p.Params); err != nil {
 			return nil, err
 		}
-		// Hand to Persona is enforced by the host, not trusted to the package (design §5): while the Messages
-		// bridge is absent or its Hand-to-Persona choice is off / Inbox visibility blocks the source, content reads
-		// answer not_handed so the package cannot read message bodies. connector.list (status) stays allowed; the
-		// registry hold and the archive fence are the other two enforcement layers.
-		if imessageContentMethod(p.Method) && (h.imessageProvider == nil || h.imessageHeld(imessagewire.ID)) {
+		// Hand to Persona is enforced by the host, not trusted to the package (design §5): the gate loads the
+		// provider bridge once and refuses content reads with not_handed while the bridge is absent (ownership
+		// transition / not the approved bridge), its Hand-to-Persona choice is off, or Inbox visibility blocks the
+		// source. connector.list (status) stays allowed; the registry hold and the archive fence are the other two
+		// enforcement layers.
+		if imessageContentMethod(p.Method) && h.imessageNodesCallBlocked() {
 			return nil, &rpc.Error{Code: imessagewire.CodeNotHanded, Message: "Hand to Persona is off for Messages"}
 		}
 	}

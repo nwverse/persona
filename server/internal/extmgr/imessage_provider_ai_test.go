@@ -395,7 +395,7 @@ func TestIMessageProviderAIVisibilityBlocks(t *testing.T) {
 		t.Fatal("imessageHeld must be true while visibility blocks the source")
 	}
 	h.enforceIMessageVisibility()
-	if h.imessageProvider == nil || h.imessageProvider.AI() {
+	if p := h.imessageProviderSnapshot(); p == nil || p.AI() {
 		t.Error("enforceIMessageVisibility must set the provider surface AI off")
 	}
 	if h.connectors.Enabled(imessagewire.ID) {
