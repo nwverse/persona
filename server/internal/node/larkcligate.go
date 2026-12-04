@@ -84,6 +84,11 @@ var larkProfileRead = lazyre.New(`\$LARKSUITE_CLI_PROFILE|\$\{LARKSUITE_CLI_PROF
 // parseLarkCLI reads `lark-cli <words…> [flags]`: the words name the command (`im +messages-send`, `api POST
 // /open-apis/…`), the flags are its input. ok is false when the gate cannot tell what the command is.
 func parseLarkCLI(args []string, risk larkRisk, remote bool) (c larkCall, deny string, ok bool) {
+	return parseLarkCLIArgs(args, risk, remote, false)
+}
+
+// parseLarkCLIArgs skips shell-expansion heuristics only for actual runtime argv.
+func parseLarkCLIArgs(args []string, risk larkRisk, remote, actual bool) (c larkCall, deny string, ok bool) {
 	c = larkCall{Gate: -1, CLI: true, Method: "CLI", Args: args}
 	var words, flags []string
 	for _, f := range args {
@@ -115,7 +120,7 @@ func parseLarkCLI(args []string, risk larkRisk, remote bool) (c larkCall, deny s
 		}
 		words = append(words, a)
 	}
-	if strings.Contains(strings.Join(words, " "), "$") || larkCLIDynamicFlagsUnsafe(flags) {
+	if !actual && (strings.Contains(strings.Join(words, " "), "$") || larkCLIDynamicFlagsUnsafe(flags)) {
 		return c, "", false // a variable names the command, a sensitive flag, or a flag/positional slot: risk or actor is unknown
 	}
 	c.Path = "/" + strings.Join(words, "/")
@@ -657,5 +662,9 @@ func (n *Node) writeLarkCLIWrapper(dir string, c *proto.LarkCLI) {
 	}
 	wrapper := "#!/bin/sh\n# lark-cli as manager.json lark.cli says (node/larkcligate.go), on the assistant's PATH.\nPATH=" +
 		shellQuote(filepath.Dir(bin)) + ":\"$PATH\" exec " + shellQuote(bin) + args + " \"$@\"\n"
+	if n.bin != "" {
+		wrapper = "#!/bin/sh\n# lark-cli runtime approval; not a credential sandbox.\nexec " +
+			shellQuote(n.bin) + " lark-cli-run -- \"$@\"\n"
+	}
 	_ = os.WriteFile(path, []byte(wrapper), 0o755)
 }

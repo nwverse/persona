@@ -545,6 +545,20 @@ named denied tools are never callable; others request phone permission according
 
 An assistant conversation (the main one, a space's, a track's) reads and writes files in the directory it started in without a permission card, whatever its permission mode except plan: the node's `PermissionRequest` hook answers allow for Read, Edit, Write, MultiEdit, NotebookEdit, Glob and Grep on a path inside it (`node/assistant_workspace_allow.go`). Both sides are compared as they resolve (the longest existing ancestor, so a file not written yet compares too): the node starts the conversation in `~/.persona/assistant`, where `~/.persona` may be a link to an older install's state directory, and Claude Code names the files it writes by the resolved path. Still asked: the directory's own agent configuration (`.claude`, `.codex`, `.agents`, `.git`, `.mcp.json`), a link inside it that leads out, another space's files, a guest's conversation and the Inbox's. Deny rules (`node/healthdeny.go`) are Claude Code's and hold before the hook is asked. The health space's `reports/` allow rule names both spellings of the directory for the same reason.
 
+## Runtime Lark CLI approvals (#22473)
+
+Newly prepared Assistant processes with a configured lark-cli receive an argv-checking PATH shim. The script itself
+can run normally; each actual CLI invocation requests its own Lark decision. Reads run without a Lark card, ordinary
+writes run in trusted bypass, and unconfigured sends, deletion, high-risk and unknown actions still ask. Ordered
+explicit rules, space/remote mandatory write confirmation and Inbox restrictions remain. Runtime-native script
+permissions are separate. CLI-only commands in those prepared sessions defer their static Lark check; other command
+gates and unprepared processes retain the static behavior described above.
+
+This MVP is not credential isolation: absolute paths, changing PATH, same-user modifications and direct APIs can
+bypass the shim. Claude's shell snapshot may restore PATH; a remote shell need not inherit it. Inputs from files or
+stdin are not frozen by argv approval. The current limits and a future isolated execution-broker design are in
+`docs/plans/plan-lark-cli.md` ("Execution-time argv shim and future credential broker (#22473)").
+
 ## Always allow in this session (2026-11-06, #2202, #5867)
 
 Tapping "Always allow in this session" on an assistant permission card remains effective throughout the conversation, including process restarts and scheduled follow-ups. The card explains the scope before approval: Claude file tools grant that tool in the file's directory; Bash grants **all commands in this conversation**, not just the displayed command. Other Claude tools grant all calls to that tool. Codex command and file approvals retain their narrower command/path scopes; runtime-provided labels describe that runtime's scope.
