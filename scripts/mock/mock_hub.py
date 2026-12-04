@@ -595,6 +595,8 @@ def metric_latest(mid):
            "disk_used": v["disk"], "disk_total": {"nas": 4000, "studio": 2000}.get(mid, 1000) * GB}
     if mid == "server":
         out["cores"] = [round(min(100, max(1, v["cpu"] + 9 * ((i * 37) % 7 - 3))), 1) for i in range(sys_["cores"])]
+    if mid in machine_alerts.PROBLEMS:  # MOCK_MACHINE_PROBLEMS=1 (#20496)
+        out["problems"] = machine_alerts.PROBLEMS[mid]
     return out
 
 
@@ -2927,6 +2929,8 @@ def assistant_state(space="", archived=False):
     if meeting_transcription_on():
         out.update({k: cfg[k] for k in ("meeting_transcription_default", "meeting_glossary", "meeting_transcription_extension")})
         out["meeting_transcription_ready"] = transcription_ready()
+        # the reminders while a meeting records (#22603; recording_stop_mock.py checks and keeps them)
+        out.update({k: cfg[k] for k in ("meeting_quiet_minutes", "meeting_limit_minutes", "meeting_quiet_auto_end") if k in cfg})
     if MOCK_LEADERS and not space:
         out["leaders"] = MOCK_LEADERS
     return out
