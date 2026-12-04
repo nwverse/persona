@@ -15,11 +15,17 @@ var sideConversationContextRe = lazyre.New(`<persona-context\b[^>]*\bkind\s*=\s*
 var sideConversationMarkerRe = lazyre.New(`<persona-side-conversation\s*/>`)
 var relayTitleRe = lazyre.New(`\btitle="来自对话「(.*?)」"`)
 
-// relayBodyRe is the relay template's own sentence, exactly (assistant/relay.md). The product word is the one part
-// that may differ: a relay written before the cutover names the product as it was called then (#22100), and without
-// this a relay from before the rename would have no provenance at all and read as the owner's own words. Everything
-// else stays exact, so words a model wrote into its text cannot pass for a relay.
-var relayBodyRe = lazyre.New(`^这条消息不是用户本人发的，是 (?:Persona|` + compat.ProductName + `) 的另一段对话（([^\s（）]+)）用 (conversation_send|conversation_new) 发来的，第 ([0-9]+) 跳（最多 ([0-9]+) 跳）。\n按里面说的做。要把结果告诉那段对话就用 conversation_send 发回 ([^\s；]+)；只是确认收到就不要回，免得两段对话来回发。$`) // i18n-ignore: the exact template the conversations hold
+// relayBodyRe is the relay template's own sentence, exactly (assistant/relay.md). Two slots of it are open, because
+// the template fills both from its caller and the rest of the sentence already says what the text is:
+//
+//   - the product word: a relay written before the cutover names the product as it was called then (#22100);
+//   - the tool that sent it: every card and notice Persona delivers through the same envelope names its own tool
+//     there (agent_question, confirm_outbound, ask_answer…), and only conversation_send and conversation_new were
+//     read (#22266). An unread envelope has no provenance at all and read as the owner's own words.
+//
+// Everything else stays exact — both lines verbatim, and ParseRelaySource holds the two conversation ids to being
+// the same one — so words a model wrote into its text cannot pass for a relay.
+var relayBodyRe = lazyre.New(`^这条消息不是用户本人发的，是 (?:Persona|` + compat.ProductName + `) 的另一段对话（([^\s（）]+)）用 ([a-z][a-z0-9_]*) 发来的，第 ([0-9]+) 跳（最多 ([0-9]+) 跳）。\n按里面说的做。要把结果告诉那段对话就用 conversation_send 发回 ([^\s；]+)；只是确认收到就不要回，免得两段对话来回发。$`) // i18n-ignore: the exact template the conversations hold
 
 type messageSourceMetadata struct {
 	proto.MessageSource
@@ -114,8 +120,8 @@ func IsSideConversation(text string) bool {
 	return sideConversationContextRe.MatchString(text) || sideConversationMarkerRe.MatchString(text)
 }
 
-// ParseRelaySource recognizes only the complete canonical relay context. A title,
-// an emoji, or ordinary words alone never establish conversation provenance.
+// ParseRelaySource recognizes only the complete canonical relay context, whichever of Persona's tools sent it
+// (relayBodyRe). A title, an emoji, or ordinary words alone never establish conversation provenance.
 func ParseRelaySource(text string) *proto.MessageSource {
 	blocks, _ := compat.FindLeadingContextBlocks(text)
 	for _, b := range blocks {

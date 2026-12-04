@@ -16,6 +16,9 @@ import { AllChatGroup, allAssistantChatGroups, allChatDetail, assistantChatSourc
 import { ClientModel } from '../models/ClientModel';
 import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
 import { ResourceRow, Wire } from '../models/Wire';
+import { Symbols } from '../design/Symbols';
+import { PersonaEmptyState } from './PersonaEmptyState';
+import { PersonaSkeleton } from './PersonaSkeleton';
 
 @ComponentV2
 export struct PhoneAllChats {
@@ -261,13 +264,23 @@ export struct PhoneAllChats {
         ForEach(this.rows,(binding:BoundRow<ResourceRow>) => {
           this.listItem(binding,new ChatActionTarget(this.model,binding.value))
         },(binding:BoundRow<ResourceRow>) => binding.key)
-        if (!this.rows.length) ListItem() {
-          Column({space:Tokens.gap}) {
-            Text(tr('phone_all_chats_empty')).fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
-              .lineHeight(Tokens.typeLineHeightVp('bodyUi',this.env.fontScale,this.isCompact)).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
-            Text(tr('phone_all_chats_empty_detail')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
-              .lineHeight(Tokens.typeLineHeightVp('secondary',this.env.fontScale,this.isCompact)).fontColor(Colors.secondary).textAlign(TextAlign.Center)
-          }.width('100%').padding(Tokens.section)
+        if (!this.rows.length && !this.model.ready) {
+          ListItem() {
+            Column() {
+              PersonaSkeleton({ variant: 'list_row', rows: 4, identity: 'all_chats.skeleton' })
+            }.width('100%').padding({ left: Tokens.page, right: Tokens.page })
+          }
+        } else if (!this.rows.length) {
+          ListItem() {
+            PersonaEmptyState({
+              symbol: Symbols.persona,
+              title: this.filter === 'all' ? tr('phone_all_chats_empty') : tr('craft_empty_chats_title'),
+              message: this.filter === 'all' ? tr('phone_all_chats_empty_detail') : tr('craft_empty_chats_hint'),
+              actionLabel: this.filter !== 'all' ? tr('craft_empty_chats_show_all') : '',
+              identity: 'all_chats.empty',
+              onAction: () => { this.choose('all'); }
+            })
+          }
         }
       }.width('100%').layoutWeight(1).cachedCount(5)
     }.width('100%').height('100%').backgroundColor(Colors.canvas)
