@@ -1382,16 +1382,17 @@ always did. With any of them it pages back through the whole history by time:
 | `kind` | One kind: `question`, `plan`, `permission`, `screen`… |
 | `machine_id`, `session_id`, `limit` | As before; `limit` is 100 by default, at most 500 |
 
-The answer is `{"interactions": [{interaction, status, resolution?, resolved_at?, reanswerable?}], next_before?, next_before_id?}`,
+The answer is `{"interactions": [{interaction, status, resolution?, resolved_at?, reanswerable?, ended_by?, answered_via?}], next_before?, next_before_id?}`,
 newest first; the cursor is there while a page came back full. `interaction` carries the questions, their options and descriptions,
 and the plan or the permission asked for; `resolution` the answers (`answers`, keyed by question), who answered when it was not the
 user in an app (`answered_by`, with `reason`), and how a permission or plan ended. `reanswerable` marks an answer the assistant gave
-on the user's behalf that the user may still change ("Change answer"). A daily reader passes `since`; a first read walks back with the
-cursor.
+on the user's behalf that the user may still change ("Change answer"). `ended_by` and `answered_via` say who or what ended the card and
+how it was answered: on a device, by an extension, with a credential that names no device, or in a chat channel
+(`docs/protocol/protocol.md` "Who answered a card"). A daily reader passes `since`; a first read walks back with the cursor.
 
 An extension's token is never shown a private card, one of the health space, or one whose space cannot be told, and a card's
-`resolution.values` (what was filled into its fields on the phone, such as a password) is left out (see "Never shown to
-extensions"). A page may then hold fewer cards than `limit` while the cursor still says there is more.
+`resolution.values` (what was filled into its fields on the phone, such as a password) and the answering device's id and name in
+`answered_via` are left out (see "Never shown to extensions"). A page may then hold fewer cards than `limit` while the cursor still says there is more.
 
 #### Recommendations and who decided
 
@@ -2878,7 +2879,7 @@ The [source handler contract](source-api-handlers.md) defines the separate typed
 
 ### Assistant tools (`mcp_tools`, #13401)
 
-A package declares the tools its program serves to the assistant in `contributes.mcp_tools` (extension point version 1; the program must speak the extension protocol). Each item is one tool the model may call, using the same shape as a built-in module's `modapi.Info` `mcp_tools` slot. This slice only reads and checks the declaration while the manifest is parsed: nothing is listed on an install page, offered to a conversation or called yet; the install consent and the serving path land in the following #13401 PRs.
+A package declares the tools its program serves to the assistant in `contributes.mcp_tools` (extension point version 1; the program must speak the extension protocol). Each item is one tool the model may call, using the same shape as a built-in module's `modapi.Info` `mcp_tools` slot. The manifest is checked while it is parsed and the tools are shown and agreed to on the install page (see "Consent at install" below); offering the tools to a conversation and calling them land in the following #13401 PRs.
 
 ```json
 "contributes": {
@@ -2903,7 +2904,23 @@ A package declares the tools its program serves to the assistant in `contributes
 
 The limits are 16 tools per manifest, a 2000-character description per tool and a 16 KB `input_schema` per tool. Each item is decoded strictly, so an unknown field is refused: in particular there is no `output_schema` in v1 (Persona's MCP server answers with text and images, not structured content), and a manifest that names one does not parse.
 
-A manifest without `mcp_tools` is unchanged: it validates and digests exactly as before; the permission digest gains the tools in the next #13401 slice. An older hub that does not know the point installs the package with an unknown-point warning and no tools, as for any newer extension point (see the end of "Extension points" above); a package that needs the new hub can raise `engines.persona`.
+A manifest without `mcp_tools` is unchanged: it validates and digests exactly as before, because the digest's `mcp_tools` field is `omitempty` and empty for such a manifest. An older hub that does not know the point installs the package with an unknown-point warning and no tools, as for any newer extension point (see the end of "Extension points" above); a package that needs the new hub can raise `engines.persona`.
+
+#### Consent at install
+
+The declared tools are part of what the owner agrees to, with the same treatment `skills[].agents` got in #20470. The install page lists every tool by its name. When the manifest declares write tools, the `mcp_tools` line's detail names both the full tool list and the write ones and says Persona asks before each use of a write tool. A second line, keyed `mcp_tools_agents`, lists the read tools marked `agents` that the coding Agents on the owner's computers get too; its detail notes that only a package from the official marketplace gives tools to Agents. The lines are server-built and localized in `server/internal/i18n/locales/*/extension-permissions.json` under the `mcp_tools_*` keys, so every client's generic permission renderer shows them without a client change.
+
+The permission digest (`extension.Digest`, carried by the preview and checked against the preview when the install plan commits) holds `mcp_tools: ["<name>:<access>[:agents]", …]`: each tool's name, its `read` or `write` access and the optional `:agents` flag, sorted and de-duplicated. The field is appended after `agent_skills` with `omitempty`, so every digest of a manifest without tools is byte-identical to the digest before this point existed (a unit test pins one such fixture).
+
+An upgrade asks again exactly when the tool set widens: a tool is added, a tool changes from `read` to `write`, or a tool's `agents` flag turns on. Removing a tool, changing `write` to `read`, or clearing `agents` never asks again; the `Added` permission lines and `MorePermissions` encode the same widening test.
+
+The `agents` flag is honoured only for a package from the official marketplace or one run under `personad extension dev`, the same `agentSkillsAllowed` rule as `skills[].agents`. Any other package's tools reach the assistant conversations only and the ignored flag is logged. Write tools never go to coding Agents in v1.
+
+#### Names and reserved families
+
+Every tool name follows the prefix rule in the table above and matches `^[a-z][a-z0-9_]{0,63}$`. At install the hub refuses a name equal to one of its own assistant tool names: the manager reserves `prompts.ToolNames()` on the registry under the `mcp_tools` point while attaching the extension registry (`server/internal/extmgr/extensions.go`). It also refuses every name whose family is a built-in family. A tool's family is the name up to and including its first `_` (`kb_search` and `kb_newthing` are both family `kb_`; `ask_more` is family `ask_`, like the built-in `ask_user`), or the name plus `_` when it has no underscore. A name equal to a current or older hub tool name in `server/internal/compat` (`Tool`, `LegacyTool`, `MCPToolIdentity`) is refused at parse time as well. The family check runs in the preview conflict check (`conflictsCandidates`) and again when an install plan commits (`validatePlan`), so a reservation made after the preview is still refused.
+
+At run time, when serving lands in a following #13401 PR, a connector tool or a built-in assistant tool with the same name wins over an extension's tool and the extension's tool is dropped and logged; the install-time reservations and family checks mean a new extension cannot claim a built-in name or family in the first place.
 
 #### Calls
 
@@ -2917,9 +2934,9 @@ The program speaks the same JSON-lines extension protocol as the other plugin-si
 
 `mcp_tools.do` runs exactly once per `request_id`: the manager sends it only after the owner approves the `mcp_tools.describe` card, never retries a call, and never resends a `do` for the same `request_id`; an uncertain outcome is reported as uncertain instead of being retried. The three calls exist in the main assistant track only, so the schema has no `track` or `track_kind` field. Model-facing tool errors stay English code and message strings in the program, as connector errors do.
 
-Go authors prove a program answers the calls with `exttest.CheckMCPTools(t, manifest, exttest.Serve(t, program))` (`sdk/go/exttest`): it starts the in-process fake hub as `CheckConnectors` does, expects `no_contribution` from `mcp_tools.call` naming a tool the manifest does not declare, calls `mcp_tools.call` with `args` `{}` for every read tool and `mcp_tools.describe` with `{}` for every write tool, accepts any coded refusal except `unknown_method` and `no_contribution` (a backend that cannot run on the test machine is fine), holds every message to the generated schema, and never calls `mcp_tools.do`. The server-side method constants are `extwire.MCPToolsCallMethod`, `extwire.MCPToolsDescribeMethod` and `extwire.MCPToolsDoMethod`; the SDK namespace constant is `ext.MCPToolsNamespace`.
+Go authors prove a program answers the calls with `exttest.CheckMCPTools(t, manifest, exttest.Serve(t, program))` (`sdk/go/exttest`): it starts the in-process fake hub as `CheckConnectors` does, expects `no_contribution` from `mcp_tools.call` naming a tool the manifest does not declare (sent through `Host.Call`, so its parameters are held to the schema too), calls `mcp_tools.call` with `args` `{}` for every read tool and `mcp_tools.describe` with `{}` for every write tool, accepts a refusal with any non-empty code other than `unknown_method` and `no_contribution` (a backend that cannot run on the test machine is fine; an ordinary error that serializes to an empty code is rejected), holds every message to the generated schema via `Host.Call`, and never calls `mcp_tools.do`. The server-side method constants are `extwire.MCPToolsCallMethod`, `extwire.MCPToolsDescribeMethod` and `extwire.MCPToolsDoMethod`; the SDK namespace constant is `ext.MCPToolsNamespace`.
 
-Status: the manifest is declared and checked at install, and the three `mcp_tools` calls plus `exttest.CheckMCPTools` are the version-1 wire contract; the install consent page and the manager's listing, approval-card and `do`-once call path land in the following #13401 PRs.
+Status: the manifest is declared, checked and agreed to at install (the consent lines, digest widening and name/family reservations above are on `main`), and the three `mcp_tools` calls plus `exttest.CheckMCPTools` are the version-1 plugin-side wire contract; the manager's listing, approval-card and `do`-once serving path land in the following #13401 PRs.
 
 ### Programs in a skill (#16265)
 
