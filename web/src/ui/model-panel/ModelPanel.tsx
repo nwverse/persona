@@ -29,7 +29,7 @@ import type { PanelBlock } from "../../lib/model-families";
 import { navigate } from "../../lib/router";
 import { quotaReset, weeklyQuota, type LauncherQuotaAnswer } from "../../lib/quota";
 import { hasFinePointer, keyboardFrame } from "../../lib/viewport";
-import { settingsHref } from "../../views/settings/nav";
+import { settingsHref } from "../../lib/settings-href";
 import { Button, cx, Spinner } from "../atoms";
 import { Icon } from "../icons";
 import { NARROW_QUERY, returnFocus, SHEET_QUERY, useMedia } from "../overlay";
