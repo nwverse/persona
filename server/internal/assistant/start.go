@@ -403,6 +403,7 @@ func (s *Service) refreshInstructions(ctx context.Context) {
 // startOn starts a new conversation on machine: the directory prepared, the model configuration of p.Purpose ("" is
 // the main chat's) applied, then the node's assistant.send (headless: no herdr tab, streamed tokens, any launcher per message).
 func (s *Service) startOn(ctx context.Context, machine string, p StartParams, main bool) (proto.Session, error) {
+	preparing := time.Now()
 	p, err := s.projectConversationStart(ctx, machine, p)
 	if err != nil {
 		return proto.Session{}, refusePick(http.StatusBadRequest, err)
@@ -587,12 +588,19 @@ func (s *Service) startOn(ctx context.Context, machine string, p StartParams, ma
 	if main && p.Space == "" && p.GuestTools == nil {
 		ctx = context.WithValue(ctx, supervisionStartup{}, supervisionrole.RoleMain())
 	}
+	if ctx.Value(appStartTimingKey{}) != nil {
+		s.interactiveTurnTiming("prepare_start", used, preparing, nil)
+	}
+	runtimeStart := time.Now()
 	err = s.call(ctx, machine, DeviceAssistantSend, params, &res)
 	if fromSetting && (nodeOutdated(err) || profileRefused(err)) {
 		// A node too old to be told a profile starts it where it always has; a launcher running another agent than
 		// Claude Code, which alone has profiles, starts without one.
 		delete(params, "config_dir")
 		err = s.call(ctx, machine, DeviceAssistantSend, params, &res)
+	}
+	if ctx.Value(appStartTimingKey{}) != nil {
+		s.interactiveTurnTiming("start_runtime", used, runtimeStart, err)
 	}
 	s.startRefused(ctx, machine, used, err) // Claude Code or the launcher missing: the readiness's claude step
 	if err != nil {
@@ -1282,7 +1290,63 @@ func requestOpener(r *http.Request) string {
 	return r.Header.Get(ExtensionHeader)
 }
 
+type appStartTimingKey struct{}
+
+// appConversationStart keeps the authenticated input to the app's first turn.
+// Workspace mentions are resolved when it runs, including for a queued start.
+type appConversationStart struct {
+	Start       StartParams      `json:"start"`
+	Device      wireids.DeviceID `json:"device,omitempty"`
+	OpenedBy    string           `json:"opened_by,omitempty"`
+	Via         string           `json:"via,omitempty"`
+	Guest       bool             `json:"guest,omitempty"`
+	ReportTasks bool             `json:"report_tasks,omitempty"`
+	HumanStart  bool             `json:"human_start,omitempty"`
+	ReplyInput  bool             `json:"reply_input,omitempty"`
+}
+
+type appConversationStarted struct {
+	Session      proto.Session `json:"session"`
+	LauncherNote string        `json:"launcher_note,omitempty"`
+}
+
+func (s *Service) launchAppConversation(ctx context.Context, app appConversationStart) (appConversationStarted, error) {
+	ctx = context.WithValue(ctx, appStartTimingKey{}, true)
+	p := app.Start
+	ownerText := p.Text // before workspace mentions are filled in
+	own := false
+	if !app.Guest && app.Via != "handoff" {
+		p.Text, own = s.fillWorkspaces(ctx, p.Text)
+	}
+	p.OpenedBy, p.OriginDeviceID = app.OpenedBy, app.Device
+	p.Human = own && app.Via == "" && (app.HumanStart || app.ReplyInput)
+	ctx, note := withLauncherNote(ctx)
+	sess, err := s.Start(ctx, p)
+	if err != nil {
+		return appConversationStarted{}, err
+	}
+	if !app.Guest && p.Space == "" && own && app.Via == "" && app.HumanStart && (strings.TrimSpace(ownerText) != "" || len(p.Images) > 0) {
+		ref := SessionRef{MachineID: sess.MachineID, SessionID: sess.SessionID}
+		bound, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		err := s.projectReviewOwnerInput(bound, assistantwire.ProjectReviewOwnerInput{
+			SessionRef: ref, MessageID: assistantwire.ProjectReviewMessageID("first-assistant:" + sess.SessionID), At: sess.UpdatedAt, Unscoped: true,
+		})
+		cancel()
+		if err != nil {
+			s.logf("project review: record first assistant input: %v", err)
+		}
+	}
+	if p.Purpose == "" && !app.Guest && p.Main && strings.TrimSpace(p.Runtime) == "" && strings.TrimSpace(p.Channel) == "" {
+		s.keepStartPick(ctx, &sess, p.Launcher, p.Model, p.Effort, p.Main)
+	}
+	if app.ReportTasks && !p.Main {
+		s.markReporter(ctx, sess.MachineID, sess.SessionID)
+	}
+	return appConversationStarted{Session: sess, LauncherNote: *note}, nil
+}
+
 func (s *Service) startRoutes() {
+	s.handle(assistantwire.RouteInteractiveTurn, s.readInteractiveTurn)
 	s.handle("POST /api/v1/assistant/conversations", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Prompt         string                    `json:"prompt"`
@@ -1368,56 +1432,32 @@ func (s *Service) startRoutes() {
 			guestTools, in.ReportTasks = in.Guest.Tools, false // it hands nothing out
 		}
 		origin, ref := requestOrigin(r, in.Purpose)
-		// As the owner wrote it, before workspace mentions are filled in (project_review.go).
-		ownerText := in.Prompt
-		own := false // only the user's words in it, as filled in (workspace_mention.go fillWorkspaces)
-		if in.Guest == nil && in.Via != "handoff" {
-			in.Prompt, own = s.fillWorkspaces(ctx, in.Prompt) // as SendParams does for the next messages
-		}
 		originDevice := ""
 		if in.Guest == nil && r.Header.Get(RoleHeader) != roleExtension {
 			originDevice = sanitizeOriginDeviceID(r.Header.Get(assistantwire.DeviceIDHeader))
 		}
-		// The main conversation is the assistant's, on its machine.
-		ctx, note := withLauncherNote(ctx)
-		sess, err := s.Start(ctx, StartParams{Text: in.Prompt, Images: in.Images, Launcher: in.Launcher, Runtime: in.Runtime, Channel: in.Channel, Model: in.Model, PermissionMode: in.PermissionMode,
-			Effort: in.Effort, ServiceTier: in.ServiceTier, Orchestrator: in.Orchestrator, Purpose: in.Purpose, MachineID: in.MachineID, Main: in.Main, Space: in.Space, Origin: origin, OriginRef: ref,
-			OpenedBy: requestOpener(r), GuestTools: guestTools,
-			Human:          own && in.Via == "" && (assistantwire.HumanStartOf(r.Context()) || assistantwire.ReplyInputOf(r.Context())),
-			OriginDeviceID: wireids.DeviceID(originDevice)})
+		p := appConversationStart{
+			Start: StartParams{Text: in.Prompt, Images: in.Images, Launcher: in.Launcher, Runtime: in.Runtime, Channel: in.Channel, Model: in.Model,
+				PermissionMode: in.PermissionMode, Effort: in.Effort, ServiceTier: in.ServiceTier, Orchestrator: in.Orchestrator,
+				Purpose: in.Purpose, MachineID: in.MachineID, Main: in.Main, Space: in.Space, Origin: origin, OriginRef: ref, GuestTools: guestTools},
+			OpenedBy: requestOpener(r), Device: wireids.DeviceID(originDevice), Via: in.Via, Guest: in.Guest != nil, ReportTasks: in.ReportTasks,
+			HumanStart: assistantwire.HumanStartOf(r.Context()), ReplyInput: assistantwire.ReplyInputOf(r.Context()),
+		}
+		if id := r.URL.Query().Get("defer_start"); id != "" && fullRole(r) && in.Guest == nil && in.Purpose == "" && in.Space == "" && in.Via == "" {
+			if s.admitInteractiveTurn(w, r, id, interactiveTurnInput{Start: &p}) {
+				return
+			}
+		}
+		result, err := s.launchAppConversation(ctx, p)
 		var refused *pickError
 		switch {
 		case errors.As(err, &refused):
 			apierr.Write(w, refused.status, refused.err)
-			return
 		case err != nil:
 			apierr.Call(w, err)
-			return
+		default:
+			apierr.WriteJSON(w, result)
 		}
-		if in.Guest == nil && in.Space == "" && own && in.Via == "" &&
-			assistantwire.HumanStartOf(r.Context()) && (strings.TrimSpace(ownerText) != "" || len(in.Images) > 0) {
-			ref := SessionRef{MachineID: sess.MachineID, SessionID: sess.SessionID}
-			bound, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			err := s.projectReviewOwnerInput(bound, assistantwire.ProjectReviewOwnerInput{
-				SessionRef: ref, MessageID: assistantwire.ProjectReviewMessageID("first-assistant:" + sess.SessionID), At: sess.UpdatedAt, Unscoped: true,
-			})
-			cancel()
-			if err != nil {
-				s.logf("project review: record first assistant input: %v", err)
-			}
-		}
-		if in.Purpose == "" && in.Guest == nil && in.Main && strings.TrimSpace(in.Runtime) == "" && strings.TrimSpace(in.Channel) == "" {
-			// Legacy launcher-only starts keep a per-conversation pick only for the main conversation (#6911).
-			s.keepStartPick(ctx, &sess, in.Launcher, in.Model, in.Effort, in.Main)
-		}
-		if in.ReportTasks && !in.Main {
-			s.markReporter(ctx, sess.MachineID, sess.SessionID)
-		}
-		if *note != "" {
-			apierr.WriteJSON(w, map[string]any{"session": sess, "launcher_note": *note})
-			return
-		}
-		apierr.WriteJSON(w, map[string]any{"session": sess})
 	})
 	// What this hub's assistant can do that an extension asks before relying on it: an older hub answers 404 and
 	// would ignore what it does not know (a guest conversation started as an ordinary one).
