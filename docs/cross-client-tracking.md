@@ -19,7 +19,7 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| [agent-communication-grants](#agent-communication-grants) | `P1` | `api-migration` | `experiment` | `gap` | `gap` | `gap` | `gap` |
+| [agent-communication-grants](#agent-communication-grants) | `P1` | `api-migration` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
 | [tasks-kernel](#tasks-kernel) | `P1` | `api-migration` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
 | [todos-v2](#todos-v2) | `P1` | `api-migration` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [integrations-v2](#integrations-v2) | `P1` | `api-migration` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
@@ -50,7 +50,7 @@
 3. **Rollout**: Default off; exact-session grants enforce recipient, identity, deadline, task completion and revocation on the server. Delivery remains Draft pending owner acceptance and supervised deployment.
 4. **Client status**:
    - **Server** (`experiment`): Built-in default-off enforcement and auditable send/read through identity-aware connectors; topic is descriptive rather than semantic content classification.
-   - **Web** (`gap`): Separate supervised UI changes reuse outward-message settings and standing authorizations; integration and screenshot acceptance are pending.
+   - **Web** (`experiment`): Default-off switch in outward-message settings; task details and Agent session information show exact scope and owner-confirmed revocation. Local full-app light/dark desktop/phone verification uses synthetic APIs; deployed transport acceptance remains pending.
    - **iOS** (`gap`): Existing permission card can confirm a scope; dedicated switch and scoped grant panel are pending.
    - **Android** (`gap`): Existing permission card can confirm a scope; dedicated switch and scoped grant panel are pending.
    - **Harmony** (`gap`): Dedicated switch and scoped grant panel are pending.

@@ -14,8 +14,8 @@ items:
         status: experiment
         note: Built-in default-off enforcement and auditable send/read through identity-aware connectors; topic is descriptive rather than semantic content classification.
       web:
-        status: gap
-        note: Separate supervised UI changes reuse outward-message settings and standing authorizations; integration and screenshot acceptance are pending.
+        status: experiment
+        note: Default-off switch in outward-message settings; task details and Agent session information show exact scope and owner-confirmed revocation. Local full-app light/dark desktop/phone verification uses synthetic APIs; deployed transport acceptance remains pending.
       ios:
         status: gap
         note: Existing permission card can confirm a scope; dedicated switch and scoped grant panel are pending.

@@ -3593,7 +3593,9 @@ queries immediately before returning read results. Final authorization checks an
 purpose; it is not a semantic classifier or a guarantee that arbitrary model text stays on topic. The grant
 exposes only message sending and reading, never spending, deletion or approval actions.
 
-The planned Web surfaces reuse Outward messages and Standing authorizations, with applicable scopes and
-revocation on task and Agent pages. Those separately supervised UI changes are pending integration. The existing phone permission card confirms the complete scope. Other native settings
+Web Settings reuses Outward messages and Standing authorizations. Task details expose matching grants under
+Agent communication; an Agent's Session info exposes grants for its exact manager, computer and session. The
+scope lists recipients, topic, identity, deadline and group/everyone permission, with the existing confirmation
+before revocation. The switch stays off until the owner confirms and the effective setting is read back. The existing phone permission card confirms the complete scope. Other native settings
 surfaces do not yet have the new toggle or scope panel; the phone can still answer the existing approval card.
 Tests use fake recipients and transports; local test evidence does not establish deployed delivery.

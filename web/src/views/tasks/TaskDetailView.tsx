@@ -24,6 +24,7 @@ import { Icon, type IconName } from "../../ui/icons";
 import { Markdown } from "../../ui/Markdown";
 import type { MenuItem } from "../../ui/menu-model";
 import "./task-detail.css";
+import { AgentCommunicationScopes } from "../settings/AgentCommunicationScopes";
 import {
   acceptTask,
   addTaskGate,
@@ -1745,6 +1746,8 @@ export function TaskDetailView({
               onOpenTask={handleSlotOpenTask}
               onMutated={handleSlotMutated}
             />
+
+            <AgentCommunicationScopes key={`${owner}:${task.manager || effectiveManager}:${task.id}`} manager={task.manager || effectiveManager} todoId={task.id} />
 
             {/* Above-the-fold Deliverables & External Links (multi-PR / Issue / Doc entry points) */}
             {(links.length > 0 || linkFormOpen) && (
