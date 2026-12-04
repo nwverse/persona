@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/capability/capabilityadapt"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
+	"github.com/nwverse/persona/server/internal/assistant/readonlycmd"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -63,7 +64,7 @@ func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction) (p
 		if s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, false) || bashCommand(ix.ToolInput) == "" {
 			return proto.Resolution{}, false, nil
 		}
-		safe = readonlyTaskSafeBash(ix.ToolInput, ix.Cwd)
+		safe = readonlycmd.Safe(ix.ToolInput, ix.Cwd)
 	}
 	rule := capabilityadapt.Rule(level, ix.Kind, tool, persona, safe)
 	var r proto.Resolution

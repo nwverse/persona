@@ -9,9 +9,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Section 8 point 4 (the custody finding): a child's report waits behind its parent's owner turn, up to ownerTurnMax.
-// The parent sees it in that same turn, at its next Persona tool call, without the turn ending first; it is shown once,
-// and the delivery after the turn does not send it again.
+// Design section 8 point 4: a child's report held behind its parent's owner turn reaches the parent in that turn, at its
+// next Persona tool call, without the turn ending first; it is shown once, and not sent again after the turn.
 func TestChildReportReachesTheParentAtItsNextToolCallInTheTurn(t *testing.T) {
 	s, h, st, cfg, child, parent := a2aAssistantWakeFixture(t)
 	ctx := t.Context()
@@ -26,8 +25,7 @@ func TestChildReportReachesTheParentAtItsNextToolCallInTheTurn(t *testing.T) {
 	if err := json.Unmarshal([]byte(resultText(res)), &view); err != nil || view.ID == "" {
 		t.Fatalf("a2a_send view: %v (%s)", err, resultText(res))
 	}
-	// The child got the request and asks its parent a question.
-	task, err := decodeA2A(st.A2AGet(ctx, view.ID))
+	task, err := decodeA2A(st.A2AGet(ctx, view.ID)) // the child got the request and asks its parent a question
 	if err != nil || task == nil {
 		t.Fatalf("load task: %v %v", task, err)
 	}
@@ -39,8 +37,7 @@ func TestChildReportReachesTheParentAtItsNextToolCallInTheTurn(t *testing.T) {
 	}
 	seq := task.Events[len(task.Events)-1].Seq
 
-	// The owner is in a turn with the parent: the report cannot be delivered as a message now.
-	s.userSpoke(parent.Session)
+	s.userSpoke(parent.Session) // the owner is in a turn with the parent: no message can deliver the report now
 	sent := len(h.sentCalls())
 	task = processMemA2A(t, s, st, cfg, view.ID)
 	if got := task.Events[a2aEventIndex(task, seq)].Delivery; got != a2aQueued || len(h.sentCalls()) != sent {
@@ -50,8 +47,7 @@ func TestChildReportReachesTheParentAtItsNextToolCallInTheTurn(t *testing.T) {
 		t.Fatal("the owner's turn ended: the test must show the report inside it")
 	}
 
-	// The parent's next tool call in the same turn carries it.
-	out := s.a2aAttachInTurn(ctx, parent.Session, proto.TextResult("listed", false))
+	out := s.a2aAttachInTurn(ctx, parent.Session, proto.TextResult("listed", false)) // its next tool call carries it
 	if len(out.Content) != 2 || out.Content[0].Text != "listed" || !strings.Contains(out.Content[1].Text, "Which airport") {
 		t.Fatalf("the tool call did not carry the child's report: %+v", out.Content)
 	}

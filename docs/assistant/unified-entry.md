@@ -1392,7 +1392,7 @@ every way the Agent was started (the unified dispatch and supervision design, se
 1. **The session's level decides first** (`server/internal/assistant/capability`, `capabilityDecide` in
    `nodeInteraction`). A read-only task is `readonly`; an Agent a party dispatched runs at its permission mode's level
    (`plan`, `default`, `acceptEdits`, `auto`: `workspace`; `bypassPermissions`: `full`). A report, a read, a web read and a
-   strictly read-only command run without a card; at `readonly` a write or leaving plan mode is refused with the reason.
+   strictly read-only command (`server/internal/assistant/readonlycmd`) run without a card; at `readonly` a write or leaving plan mode is refused with the reason.
    Neither becomes a card. A session no party started (the owner's own) has no resolved level and keeps its cards.
    Standing authorizations answer next.
 2. **The owner's own card goes to the owner**: direction and goals, what only the owner knows, acting in the owner's

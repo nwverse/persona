@@ -37,9 +37,8 @@ func chainState(s *Service, p *pending) (at string, onChain, parked, told bool, 
 	return at, onChain, parked, p.told, reminders
 }
 
-// Step 3 and its hard boundary (design section 3.3.2, G3): a dispatched agent's card climbs its custody chain from the
-// conversation that dispatched it, through its space's lead, to main, and stops there. However many holds run out, it
-// waits with main, reminding it a bounded number of times, and never reaches the owner.
+// Step 3's hard boundary (design 3.3.2, G3): a dispatched agent's card climbs from its dispatching conversation through
+// its space's lead to main and stops there; however many holds run out, it waits with main and never reaches the owner.
 func TestChainCardClimbsToMainAndNeverReachesTheOwner(t *testing.T) {
 	s := custodyWorld(t)
 	ix := chainPermission("ix_chain", "by-research")
@@ -96,32 +95,14 @@ func TestChainCardClimbsToMainAndNeverReachesTheOwner(t *testing.T) {
 	s.fleet.mu.Unlock()
 }
 
-// A rung below main that hands the card on (ask_escalate) sends it one conversation up the chain, not to the owner.
-func TestChainCardEscalatesOneRungUp(t *testing.T) {
-	s := custodyWorld(t)
-	ix := chainPermission("ix_up", "by-research")
-	p := pendingCard(s, ix)
-	if !s.routeOnChain(ix) {
-		t.Fatal("not routed")
-	}
-	s.fleet.mu.Lock()
-	text, handled, err := s.escalateChainAskLocked(context.Background(), p, "research", escalation{})
-	if !handled || err != nil || !strings.Contains(text, "lead") {
-		t.Fatalf("escalate from research: %q handled=%v err=%v", text, handled, err)
-	}
-	if at, _, _, told, _ := chainState(s, p); at != "lead" || told {
-		t.Fatalf("after research handed it up: at %q told=%v, want lead", at, told)
-	}
-}
-
-// routedTo answers by custody (custody.Chain.Covers): the dispatching conversation covers its own agents, a space's
-// lead every agent in its space, main every agent; no other conversation answers.
+// routedTo answers by custody: the dispatcher covers its agents, a lead its space's, main every agent; no one else. A
+// rung below main that hands the card on goes one rung up.
 func TestRoutedToFollowsTheCustodyChain(t *testing.T) {
 	s := custodyWorld(t)
-	research := chainPermission("ix_research", "by-research")
-	loner := chainPermission("ix_loner", "by-loner")
+	research, loner := chainPermission("ix_research", "by-research"), chainPermission("ix_loner", "by-loner")
+	p := pendingCard(s, research)
+	pendingCard(s, loner)
 	for _, ix := range []proto.Interaction{research, loner} {
-		pendingCard(s, ix)
 		if !s.routeOnChain(ix) {
 			t.Fatalf("%s not routed", ix.ID)
 		}
@@ -143,10 +124,18 @@ func TestRoutedToFollowsTheCustodyChain(t *testing.T) {
 			t.Errorf("routedTo(%s, %s) = %v, want %v", tc.card, tc.self, ok, tc.want)
 		}
 	}
+	// A rung below main that hands the card on (ask_escalate) sends it one rung up, not to the owner.
+	s.fleet.mu.Lock()
+	if text, handled, err := s.escalateChainAskLocked(context.Background(), p, "research", escalation{}); !handled || err != nil ||
+		!strings.Contains(text, "lead") {
+		t.Fatalf("escalate from research: %q handled=%v err=%v", text, handled, err)
+	}
+	if at, _, _, told, _ := chainState(s, p); at != "lead" || told {
+		t.Fatalf("after research handed it up: at %q told=%v, want lead", at, told)
+	}
 }
 
-// Step 2: the owner's own card is not a chain card; stopping or closing an agent within the asker's own custody is not
-// "cannot be undone"; an agent no party started keeps its routes.
+// Step 2: the owner's own card is off the chain, closing an agent in the asker's custody is not; nor is a hand-started one.
 func TestOwnersOwnCardsStayOffTheChain(t *testing.T) {
 	s := custodyWorld(t)
 	ctx := context.Background()
@@ -186,9 +175,8 @@ func TestOwnersOwnCardsStayOffTheChain(t *testing.T) {
 	}
 }
 
-// Step 1 (G4): the session's level decides before any card exists. A dispatched agent at the workspace level runs a
-// report, a web read and a read-only inspection command without a card; its write and its plan go to the card's route.
-// An agent no party started has no level the hub resolved, so nothing is decided for it.
+// Step 1 (G4): a dispatched workspace agent's report, web read and read-only command need no card; its write and plan go
+// to the route, and an agent no party started has no resolved level.
 func TestCapabilityDecidesBeforeACard(t *testing.T) {
 	f := newFakeHub().withMachine()
 	d := newFleetDevs()
