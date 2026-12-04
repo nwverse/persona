@@ -152,7 +152,7 @@ function OwnedSentSettings({ owner, client, name }: { owner: string; client: Sco
     r.seq++;
     let fresh: SentItem | null = null;
     let error = "";
-    try { fresh = await recallSent(id, client); } catch (e) { error = recallProblem(e); }
+    try { fresh = await recallSent(client, id); } catch (e) { error = recallProblem(e); }
     if (!current()) return null;
     if (r.live && r === reading.current) {
       if (fresh) {
