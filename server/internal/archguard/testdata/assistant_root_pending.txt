@@ -2,7 +2,9 @@
 # "<key> <ref> <name>" per file or Service field a PR open the day the ratchet landed adds to server/internal/assistant
 # (ref its number), or that an issue reserved (issue-N). A row raises its key's limit by one only while its name is in
 # the tree. Rows come off: python3 scripts/test/assistant_root_pending.py fold --write. The only row added later is one
-# a PR numbered at most the cutoff (the highest number the day the ratchet landed) was granted on request in #7891.
+# a PR numbered at most the cutoff (the highest number the day the ratchet landed) was granted on request in #7891,
+# or one the owner granted in an issue comment: a fourth column grant-<issue>-<comment id> names
+# https://github.com/nwverse/persona/issues/<issue>#issuecomment-<comment id>.
 # Written by `pending --write` on 2026-12-04; drafts idle more than 14 days left out.
 cutoff 22588
 src_files 22471 a2a_inturn.go
@@ -41,12 +43,16 @@ src_files 12307 models_overview_purpose.go
 src_files 12042 models_permission.go
 src_files 12300 models_status.go
 src_files 12307 models_status.go
+src_files 22626 owner_messages_wire.go grant-22545-7410414641
+src_files issue-22405 owner_node_reports_wire.go grant-22545-7410414641
+src_files issue-22402 owner_utterances_wire.go grant-22545-7410414641
 src_files issue-22393 ownerwords_wire.go
 src_files 22510 promise_check.go
 src_files 22494 quiet_messages.go
 src_files 21300 relay_batch.go
 src_files 22458 relay_look_by.go
 src_files 18676 schedule_send_grant.go
+src_files 22599 session_presence.go grant-22545-7410414641
 src_files 21629 supervise_accept_gaps.go
 src_files 22458 supervise_custody_class.go
 src_files 19627 supervise_sentinel_recovery.go
@@ -154,6 +160,7 @@ test_files 12058 schedule_followup_consent_test.go
 test_files 12051 schedule_language_test.go
 test_files 12051 schedule_readback_language_test.go
 test_files 18676 schedule_send_grant_test.go
+test_files 22599 session_state_unknown_test.go grant-22545-7410414641
 test_files 21243 settings_web_approval_test.go
 test_files 21629 supervise_accept_gaps_test.go
 test_files 21629 supervise_accept_matrix_test.go
