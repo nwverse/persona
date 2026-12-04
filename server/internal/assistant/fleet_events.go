@@ -301,6 +301,15 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		}
 		view, err := s.writeDirectionProgress(ctx, strings.TrimSpace(in.ID), in.directionProgressInput)
 		return directionNodeReply(view, err), true, nil
+	case assistantwire.MethodConversationQuietSend:
+		if !s.fleetOn() {
+			return nil, false, nil
+		}
+		var in assistantwire.QuietSendRequest
+		if err := json.Unmarshal(params, &in); err != nil {
+			return quietSendNodeInvalidReply("arguments: " + err.Error()), true, nil
+		}
+		return s.quietMessageNode(ctx, machine, in), true, nil
 	case "direction.file":
 		if !s.fleetOn() {
 			return nil, false, nil
