@@ -175,9 +175,9 @@ func (n *Node) assistantLarkEnvWithLease(cwd, session string, sessionScoped bool
 			}
 		}
 	}
-	n.writeLarkCLIWrapper(bin, cfg.CLI)
+	shimReady := n.writeLarkCLIWrapper(bin, cfg.CLI)
 	// The capability belongs to the process/session, never to the shared wrapper directory.
-	if cfg.CLI != nil && n.larkCLIBin(cfg.CLI) != "" && n.bin != "" {
+	if shimReady {
 		if sessionScoped && session != "" {
 			if base, err := gp.openSession("lark-cli", session, inSpace, remote); err == nil {
 				env = append(env, "PERSONA_LARK_CLI_GATE="+base)

@@ -646,7 +646,7 @@ func larkCLIEnv(bin string) []string {
 
 // writeLarkCLIWrapper puts `lark-cli` on the assistant's PATH (dir): the configured binary with the configured
 // profile. Without lark-cli in the config, or when it cannot be found, there is none.
-func (n *Node) writeLarkCLIWrapper(dir string, c *proto.LarkCLI) {
+func (n *Node) writeLarkCLIWrapper(dir string, c *proto.LarkCLI) bool {
 	path := filepath.Join(dir, "lark-cli")
 	bin := ""
 	if c != nil {
@@ -654,7 +654,7 @@ func (n *Node) writeLarkCLIWrapper(dir string, c *proto.LarkCLI) {
 	}
 	if bin == "" || bin == path {
 		_ = os.Remove(path)
-		return
+		return false
 	}
 	args := ""
 	for _, a := range larkCLIProfile(c) {
@@ -666,5 +666,5 @@ func (n *Node) writeLarkCLIWrapper(dir string, c *proto.LarkCLI) {
 		wrapper = "#!/bin/sh\n# lark-cli runtime approval; not a credential sandbox.\nexec " +
 			shellQuote(n.bin) + " lark-cli-run -- \"$@\"\n"
 	}
-	_ = os.WriteFile(path, []byte(wrapper), 0o755)
+	return os.WriteFile(path, []byte(wrapper), 0o755) == nil && n.bin != ""
 }

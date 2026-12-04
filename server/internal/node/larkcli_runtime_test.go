@@ -259,3 +259,25 @@ func TestLarkCLIRuntimeKeepsIdentifiedStaticDeny(t *testing.T) {
 		t.Fatalf("identified deny lost before deferral: %q %v", decision, err)
 	}
 }
+
+func TestLarkCLIRuntimeFailedWrapperKeepsStaticGate(t *testing.T) {
+	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
+	n, _, _, _, _ := runtimeCLIRig(t, proto.ModeBypass, false, false)
+	n.gates().releaseSession(testThread)
+	cwd := t.TempDir()
+	// A directory at the wrapper path makes its installation fail without relying
+	// on chmod (the test can run as root). No deferred-check lease may be issued.
+	if err := os.MkdirAll(filepath.Join(n.assistantBin(cwd), "lark-cli"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env, release := n.assistantLarkEnv(cwd, testThread)
+	defer release()
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "PERSONA_LARK_CLI_GATE=") {
+			t.Fatal("failed wrapper received an argv-checking lease")
+		}
+	}
+	if n.larkCLIRuntimeSession(testThread) {
+		t.Fatal("failed wrapper disabled static CLI checks")
+	}
+}
