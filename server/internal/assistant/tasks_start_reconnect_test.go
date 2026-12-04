@@ -271,8 +271,8 @@ func TestPlannedStartRetryAfterKeyExpiry(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if key := proto.KeyOfStart(raw); key == "" || key == oldKey || todo.DoneAt != nil || len(todo.Agents) != 1 {
-					t.Fatalf("retry did not launch one Agent with a fresh key: key=%q todo=%+v", key, todo)
+				if key := proto.KeyOfStart(json.RawMessage(raw)); key == "" || key == oldKey || todo.DoneAt != nil || len(todo.Agents) != 1 {
+					t.Fatalf("retry did not launch one Agent with a fresh key: key=%q op_id=%v", key, h.starts[0]["op_id"])
 				}
 			} else if len(h.starts) != 0 {
 				t.Fatalf("retry dispatched %d unexpected starts", len(h.starts))
