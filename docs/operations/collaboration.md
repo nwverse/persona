@@ -240,22 +240,7 @@ git fetch origin
 
 ## Checking PRs with no linked issue
 
-`.github/workflows/pr-needs-issue.yml` runs only when an operator explicitly dispatches it from the default branch with `pr_number=<number>`; opening, editing or reopening a PR starts no workflow:
-
-- **Counts as linked** (case-insensitive): `fix` / `fixes` / `fixed` / `close` / `closes` / `closed` / `resolve` / `resolves` / `resolved` / `ref` / `refs`
-  followed by `#number` (a colon after the keyword is allowed, e.g. `Fixes: #12`), or `owner/repo#number` for this repository; or a link to an issue in this repository (`https://github.com/<owner>/<repo>/issues/<number>`).
-- **Doesn't count**: anything inside code blocks, inline code or HTML comments (the examples in the PR template); a bare `#12` with no keyword; issues in other repositories; PR links; links written only in the title,
-  or linked by hand only in the "Development" sidebar of the PR page.
-- No link: it leaves a comment explaining the rule, then closes the PR. **Once the author edits the description to add a link, the PR is reopened automatically** and the comment changes to "Reopened";
-  if automatic reopening fails (for example the branch was deleted), it posts another comment, and after adding the link you reopen it by hand (`gh pr reopen <PR number>`).
-- It only reopens PRs the Action itself closed; a PR closed by a person is not reopened even after adding a link. Editing an already closed PR that still has no link doesn't produce a duplicate comment.
-- PRs from bot accounts (dependabot and the like) are exempt.
-- Editing the description: `gh pr edit <PR number> --body-file <file>`, or edit it on the web.
-
-### Maintenance
-
-- Logic and flow tests: `node scripts/test/pr_needs_issue_test.mjs` (extracts the github-script script from the workflow and runs dozens of description samples and the close / reopen flow against a fake GitHub client);
-  after changing it, also run `actionlint .github/workflows/pr-needs-issue.yml`.
-- It uses a manually supplied PR number and the default branch's workflow with a token that has write permission, so it **never checks out or runs the PR's code**;
-  the PR's title and description are read only as data via the API and never put into `${{ }}` (that would inject them into the script). Permissions are limited to `pull-requests: write` and `issues: write`.
-- Also because it runs the default branch's version, a PR that changes this workflow doesn't use the new logic itself; it takes effect only after merging. Before merging, rely on the tests above.
+`.github/workflows/pr-needs-issue.yml` runs only when an operator dispatches it from the default branch with `pr_number=<number>`.
+What counts as a link, the close / reopen flow and the bot exemption are defined in that workflow's script and pinned by
+`node scripts/test/pr_needs_issue_test.mjs` (CI "Issue-link workflow tests"); after changing it, also run `actionlint` on it.
+A PR it closed is reopened on its next run once the description links an issue; otherwise `gh pr reopen <PR number>`.
