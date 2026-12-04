@@ -331,9 +331,9 @@ func (s *Service) routeOnChain(ix proto.Interaction) bool {
 	// the agent below it (chainCardToAgent); one with no such task cannot be asked and is passed over.
 	var ladder, tasks, agents []string
 	below := a2aRef{machine, ix.SessionID}
-	for _, r := range custodyadapt.Rungs(custodyadapt.Levels(chain), machine, ix.SessionID) {
+	for _, r := range custodyadapt.Rungs(chain, machine, ix.SessionID) {
 		task := ""
-		if r.Agent() {
+		if r.Machine != "" { // an agent's rung
 			if task, below = s.chainA2ATask(ctx, below, a2aRef{r.Machine, r.Session}), (a2aRef{r.Machine, r.Session}); task == "" {
 				continue
 			}

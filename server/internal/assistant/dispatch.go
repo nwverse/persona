@@ -510,9 +510,10 @@ func (s *Service) dispatchOverview(ctx context.Context, machine string, mine []d
 // itself has succeeded either way.
 func (s *Service) superviseDispatched(ctx context.Context, am Device, c proto.Session, prompt, from, fromMachine, callerMachine, callerSession string) string {
 	main := s.settings(ctx).Main
-	if conv := custodyadapt.Conversation(s.custodyLevels(ctx, callerMachine, callerSession)); conv != "" && conv != main &&
-		(s.isLeader(ctx, conv) || s.liveSideSupervisor(ctx, conv)) {
-		main = conv
+	if chain, ok := s.custodyChain(ctx, callerMachine, callerSession); ok {
+		if conv := custodyadapt.Conversation(chain); conv != "" && conv != main && (s.isLeader(ctx, conv) || s.liveSideSupervisor(ctx, conv)) {
+			main = conv
+		}
 	}
 	if main == "" || c.SessionID == "" {
 		return ""
