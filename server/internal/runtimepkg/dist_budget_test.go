@@ -191,7 +191,8 @@ func TestDistBudget(t *testing.T) {
 	// 388,508 B budget (392,331 B combined); verify the merged package size on the build machine.
 	// Antigravity persona-agy-* launch directory cleanup on child exit/SIGKILL with safe PID/lstat/UID startup orphan sweeping (acp.js) and bounded summary_behind status/context_tokens retention with lightweight DB catch-up retries (runtime.js, map.js, summary-db.js) bring the merged runtime packages to 395,611 B (392,331 B -> 395,611 B, +3,280 B).
 	// Keeping the Antigravity poll short-circuit across retry/dirty markers (#22070) adds 12 B (395,611 B -> 395,623 B).
-	const budget = 395_623
+	// Antigravity ALL_PROXY (socks5/socks5h) tunneling in integrations/antigravity/lib/provider.js (#22142) adds 1,762 B (395,623 B -> 397,385 B).
+	const budget = 397_385
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

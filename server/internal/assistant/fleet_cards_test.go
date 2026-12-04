@@ -162,6 +162,7 @@ func TestScreenCardWaitsOnlyForHooks(t *testing.T) {
 		{"started by Persona", proto.Session{SessionID: "s1", Agent: "claude", StartedByPersona: true}, false, 1400 * time.Millisecond, 3 * time.Second},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			productionWait(t, &screenCardHookWait)
 			ft, n := newCardFleet(t, false)
 			n.setScreen(pickModel)
 			if c.event {
@@ -177,6 +178,8 @@ func TestScreenCardWaitsOnlyForHooks(t *testing.T) {
 }
 
 func TestScreenCardWait(t *testing.T) {
+	productionWait(t, &screenCardCodexWait)
+	productionWait(t, &screenCardHookWait)
 	claude, codex := proto.Session{Agent: "claude"}, proto.Session{Agent: "codex"}
 	if screenCardWait(claude, false) != 0 || screenCardWait(claude, true) != 1500*time.Millisecond ||
 		screenCardWait(codex, false) != 3*time.Second {

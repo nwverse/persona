@@ -483,7 +483,7 @@ export const SegmentView = memo(function SegmentView({
   /** The chat's last exchange while its turn is still running. A pending next prompt does not make the
    *  completed previous exchange busy: its reply actions and displayed translation remain usable. */
   busy?: boolean;
-  /** The dock owns the live turn's elapsed clock; finished exchanges never receive this state. */
+  /** The dock already gives feedback for a foreground turn with no work to disclose. */
   dockTurnClock?: boolean;
   /** Semantic stage label for a live foreground turn summary, forwarded into WorkGroup. */
   liveLabel?: string;
@@ -515,8 +515,8 @@ export const SegmentView = memo(function SegmentView({
   const p = useMemo<WorkProps>(() => {
     const agent = (s: ToolStep) =>
       isNestedSubagentStep(s) ? nestedSubagentStatus(subagentFor(subagents, s.use)) : agentStatus(s.result, subagentFor(subagents, s.use), live, s.use.tool_use_id ? tasks.notes.get(s.use.tool_use_id) : undefined);
-    return { mid, sid, scope, expandFold, agentStatus: agent, segment: seg.id, workflowCalls, trace, lineStyle, turnLive: live, plan, hideClock: dockTurnClock, liveLabel: live ? liveLabel : undefined };
-  }, [mid, sid, scope, expandFold, subagents, tasks, live, seg.id, workflowCalls, trace, lineStyle, plan, dockTurnClock, liveLabel]);
+    return { mid, sid, scope, expandFold, agentStatus: agent, segment: seg.id, workflowCalls, trace, lineStyle, turnLive: live, plan, liveLabel: live ? liveLabel : undefined };
+  }, [mid, sid, scope, expandFold, subagents, tasks, live, seg.id, workflowCalls, trace, lineStyle, plan, liveLabel]);
   const identity = segmentIdentity(seg);
   const workOpen = useWorkGroupExpansion(live || seg.cut ? `${scope}${turnWorkId(identity)}` : undefined, live);
   const wasLive = useRef(live);
@@ -547,7 +547,7 @@ export const SegmentView = memo(function SegmentView({
   // block, and not at all when the block was all they said.
   const noCloseout = closeoutSegment === seg.id && streaming === undefined;
   const working = live && (streaming === undefined || batchedWords) && !nodes.some((n) => n.kind === "group" && n.live);
-  // When the dock bar already shows the foreground turn's Working… status and elapsed timer, skip the empty non-expandable
+  // When the dock bar already shows the foreground turn's status, skip the empty non-expandable
   // stream placeholder unless batched live text is streaming above it (#12380).
   const liveRow = working && (!dockTurnClock || streaming !== undefined) && <WorkGroup g={{ kind: "group", id: `work-live-${seg.id}`, children: [], live: true, startedAt: Date.parse(turnStart ?? "") || undefined }} p={p} />;
   const imageStrip = images.length > 0 && <LazyTurnImages images={images} mid={mid} sid={sid} cwd={getSession(mid, sid)?.cwd} />;

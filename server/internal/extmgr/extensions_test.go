@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/extension/sourcevalidate"
 )
@@ -190,6 +191,11 @@ func TestMain(m *testing.M) {
 	}
 	// The official market (#2351) is added only by the tests about it: the others' markets are their own.
 	extension.Official = extension.OfficialMarket{}
+	// A program that has not exited host.StopGrace after its stdin closed gets SIGTERM, and SIGKILL as long again
+	// after that. The built-in Volcengine program these tests run outlived the production 5 s on every stop, so a test
+	// that stops it a few times waited that long each time. No test here is about the grace (the host's own tests
+	// are, with a grace of their own), so it is short.
+	host.StopGrace = 100 * time.Millisecond
 	// The Lark user sync's tests here run the module's real sync against a fake open platform; its request rates
 	// (about one a second for searches) only made them wait. The rates have tests of their own in the module
 	// (internal/modules/lark/larksync, unthrottledEnv), which these tests cannot import.
