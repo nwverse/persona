@@ -42,10 +42,19 @@ func (k StartIdempotencyKey) IssuedAt() (time.Time, error) {
 	return time.Unix(unix, 0), nil
 }
 
-// KeyOfStart reads the optional field from a node relay's outbound parameters.
+// KeyOfStart reads either spelling of a durable start identity sent to a node.
 func KeyOfStart(params any) StartIdempotencyKey {
-	var p StartIdempotency
+	var p struct {
+		StartIdempotency
+		OpID StartIdempotencyKey `json:"op_id"`
+	}
 	raw, _ := json.Marshal(params)
 	_ = json.Unmarshal(raw, &p)
-	return p.IdempotencyKey
+	if p.IdempotencyKey != "" {
+		return p.IdempotencyKey
+	}
+	if _, err := p.OpID.IssuedAt(); err == nil {
+		return p.OpID
+	}
+	return ""
 }

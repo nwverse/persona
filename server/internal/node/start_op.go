@@ -182,14 +182,13 @@ func (n *Node) startStatus(ctx context.Context, raw json.RawMessage) (any, error
 	if opID == "" {
 		return nil, &rpc.Error{Code: "invalid_params", Message: "start.status: op_id is required"}
 	}
-	if key := proto.StartIdempotencyKey(opID); key != "" {
-		if issued, err := key.IssuedAt(); err == nil {
-			status, err := n.startRequestStatus(key)
-			if err != nil || status.State == proto.StartStatusUnknown && time.Since(issued) >= proto.StartIdempotencyKeep {
-				return proto.StartStatus{State: proto.StartStatusPending}, nil
-			}
-			return status, nil
+	key := proto.StartIdempotencyKey(opID)
+	if issued, err := key.IssuedAt(); err == nil {
+		status, err := n.startRequestStatus(key)
+		if err != nil || status.State == proto.StartStatusUnknown && time.Since(issued) >= proto.StartIdempotencyKeep {
+			return proto.StartStatus{State: proto.StartStatusPending}, nil
 		}
+		return status, nil
 	}
 	if err := n.state.loaded(ctx); err != nil {
 		return nil, err

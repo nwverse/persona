@@ -119,6 +119,10 @@ func (t PlanTask) reconnectQueued() bool {
 	return t.Queue != nil && t.Queue.Key == reconnectStartQueue
 }
 
+func reconnectStartPending(todo Todo, task *PlanTask) bool {
+	return task != nil && task.reconnectQueued() && !task.Queue.Claimed && todoWaitsForStart(todo, task.Queue.QueuedAt)
+}
+
 func startAttemptUnconfirmed(err error) bool {
 	return startResultUnknown(err) || errors.Is(err, apierr.ErrOffline) || errors.Is(err, apierr.ErrReconnecting) ||
 		refusedWith(err, devicewire.CodeNodeClosed) || refusedWith(err, devicewire.CodeDeadline) ||

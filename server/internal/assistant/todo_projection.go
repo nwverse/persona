@@ -179,7 +179,7 @@ func (s *Service) populateTodoStartWaits(ctx context.Context, rows []listedTodo,
 			}
 			task = queued[row.ID]
 		}
-		if task == nil || !task.reconnectQueued() || task.Queue.Claimed || !todoWaitsForStart(row.Todo, task.Queue.QueuedAt) {
+		if !reconnectStartPending(row.Todo, task) {
 			continue
 		}
 		row.StartWaiting = true

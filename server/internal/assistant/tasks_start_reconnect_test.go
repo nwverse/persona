@@ -144,7 +144,8 @@ func TestPlannedStartReconnectLeavesPermanentFailureAlone(t *testing.T) {
 	s, h := newTaskService(t)
 	reconnectDevice(s, h, true)
 	p := reconnectPlan(t, s)
-	h.failStart = &rpc.Error{Code: "permission_denied", Message: "The directory is not allowed."}
+	h.failStart = &rpc.Error{Code: "permission_denied", Message: "The directory is not allowed.",
+		Data: json.RawMessage(`{"idempotency_recorded":true}`)}
 	s.startPlanTask(p.ID, p.Conversation, 0, p.Tasks[0], false)
 	s.NodeConnected(ctx, "box")
 	s.sweepAdmissionQueue(ctx)
@@ -152,5 +153,18 @@ func TestPlannedStartReconnectLeavesPermanentFailureAlone(t *testing.T) {
 	todo := todoNow(s, p.Tasks[0].TodoID)
 	if todo.DoneAt == nil || todo.StartError == "" || loadedQueue(t, s, p.ID) != nil || len(taskStartMachines(h)) != 1 {
 		t.Fatalf("permanent refusal became a reconnect wait: %+v", todo)
+	}
+	h.mu.Lock()
+	h.failStart = nil
+	before := h.starts[0]["idempotency_key"]
+	h.mu.Unlock()
+	if _, err := s.retryTask(ctx, todo.ID); err != nil {
+		t.Fatal(err)
+	}
+	queueSettle(t, s)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.starts) != 2 || before == nil || h.starts[1]["idempotency_key"] == before {
+		t.Fatalf("Retry after a confirmed refusal did not start with a fresh key")
 	}
 }

@@ -19,9 +19,9 @@ export default function ReconnectStartWait({ todo, reason }: { todo: Todo; reaso
       setCanceling(false);
     }
   };
-  return <div className="min-w-0 space-y-1 text-xs text-ink-2" onClick={(event) => event.stopPropagation()}>
+  return <div className="min-w-0 space-y-1 text-xs text-ink-2">
     <div role="status" className="min-w-0 break-words">{reason}</div>
-    <div className={ROW_ACTIONS}>
+    <div className={ROW_ACTIONS} onClick={(event) => event.stopPropagation()}>
       <Button size="sm" icon="retry" busy={retrying} disabled={retrying || canceling} onClick={() => retryTaskNow(todo)}>
         {t("assistant-tasks.retry")}
       </Button>

@@ -77,6 +77,15 @@ func TestStartIdempotencyDeduplicatesLiveAndRestartedRPCs(t *testing.T) {
 	if got, err := start(restarted, key); err != nil || got != "runtime-1" {
 		t.Fatalf("key after restart: session=%q, err=%v", got, err)
 	}
+	status, err := nodeCall(t, restarted, proto.MethodStartStatus, proto.StartStatusParams{OpID: proto.StartOpID(key)})
+	var result proto.StartStatus
+	if err != nil || json.Unmarshal(status, &result) != nil || result.State != proto.StartStatusStarted || result.SessionID != "runtime-1" {
+		t.Fatalf("legacy status after restart: %s, %v", status, err)
+	}
+	legacy, err := nodeCall(t, restarted, "session.start", map[string]any{"op_id": key, "cwd": n.home, "launcher": "dsh"})
+	if err != nil || !json.Valid(legacy) {
+		t.Fatalf("legacy replay after restart: %s, %v", legacy, err)
+	}
 	if calls.Load() != 2 {
 		t.Fatalf("runtime starts = %d, want two distinct keys", calls.Load())
 	}
