@@ -70,6 +70,9 @@ func TestAskOfDecisionLeftToOthers(t *testing.T) {
 		{"whether they decide", "要不要由负责人来决定", "要不要由负责人来决定"},
 		{"whether to hand it over", "报告写好了。要不要我们先交给负责人", "要不要我们先交给负责人"},
 		{"whether, needed, to wait", "是否需要等评审结论出来再定", "是否需要等评审结论出来再定"},
+		{"whether to agree they decide", "是否同意由负责人决定", "是否同意由负责人决定"},
+		{"whether to keep waiting", "是否继续等评审结论出来再定", "是否继续等评审结论出来再定"},
+		{"whether to keep waiting, 要不要", "要不要继续等明天再决定", "要不要继续等明天再决定"},
 		{"question mark wins", "要不要先合并？负责人还没回。", "要不要先合并？"},
 	} {
 		if got := AskOf(c.text); got != c.want {

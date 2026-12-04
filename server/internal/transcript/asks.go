@@ -139,7 +139,7 @@ func leftToOthers(s string) bool {
 		}
 		switch {
 		case strings.HasPrefix(who, "于"):
-		case m[6] < 0 && asksAbout(s[:m[0]]):
+		case m[6] < 0 && asksAbout(s[:m[0]], s[m[0]:]):
 		case strings.ContainsAny(who, "你您") || strings.Contains(who, "主人") || strings.Contains(who, "用户"):
 			return false
 		default:
@@ -149,10 +149,15 @@ func leftToOthers(s string) bool {
 	return others
 }
 
-// asksAbout: before ends on a whether-word, a 先 / 再 or the agent itself (我 / 我们) aside: what follows it is what it asks.
-func asksAbout(before string) bool {
+// asksAbout: before, the text ahead of the decider clause rest, ends on a whether-word that takes rest as its object, a
+// 先 / 再 or the agent itself (我 / 我们) aside, and 继续 before a 等 ("是否继续等…再定": whether to keep waiting). 是否继续
+// before a 由 is whole: "是否继续由 PM 拍板" says who decides whether to go on.
+func asksAbout(before, rest string) bool {
 	before = strings.TrimRight(before, " 先再我们")
-	for _, w := range [...]string{"要不要", "是否", "是否需要", "是否要", "是否可以"} {
+	if strings.HasPrefix(rest, "等") {
+		before = strings.TrimRight(strings.TrimSuffix(before, "继续"), " 先再我们")
+	}
+	for _, w := range [...]string{"要不要", "是否", "是否需要", "是否要", "是否可以", "是否同意"} {
 		if strings.HasSuffix(before, w) {
 			return true
 		}
