@@ -595,3 +595,35 @@ func TestAskUserWithoutDeadlineCardUnchanged(t *testing.T) {
 		t.Fatalf("options %+v", ix.Questions[0].Options)
 	}
 }
+
+// A default whose direct send times out is queued for the asking conversation, so it counts as sent; what records
+// that (the decisions, the answer, closing the to-do) must not run on the send's spent context, or the store keeps the
+// question claimed but unanswered and a restart sends the default a second time (#22438).
+func TestTimedOutDefaultSendIsStillRecorded(t *testing.T) {
+	database := todoTestDB(t)
+	e := newAskTodoEnv(t, database)
+	e.expireWith(strings.Replace(strings.Replace(askDeadlineArgsJSON, "%s", "6h", 1), "%s", "true", 1))
+	todo := e.onlyAskTodo()
+	old := askDefaultSendWait
+	askDefaultSendWait = 300 * time.Millisecond
+	t.Cleanup(func() { askDefaultSendWait = old })
+	e.f.mu.Lock()
+	e.f.assistantSendHangs = true
+	e.f.mu.Unlock()
+	e.s.askTodoDue(context.Background(), todo.ID, false, time.Now().Add(7*time.Hour))
+	waitFor(t, "the to-do closed by its default", func() bool { cur := e.get(todo.ID); return cur != nil && cur.DoneAt != nil })
+	e.f.mu.Lock()
+	e.f.assistantSendHangs = false
+	e.f.mu.Unlock()
+	if rows, err := database.ListTodoDecisions(context.Background(), todo.ID, true); err != nil || len(rows) != 1 || rows[0].Source != db.DecisionAgent {
+		t.Fatalf("decisions after the timed-out send: %+v, %v", rows, err)
+	}
+	again := newAskTodoEnv(t, database)
+	if a, ok := again.s.askTodoOf(context.Background(), todo.ID); !ok || a.AnsweredAt.IsZero() {
+		t.Fatalf("stored after the timed-out send: %+v (found %v)", a, ok)
+	}
+	again.s.sweepAskDeadlines(time.Now().Add(8 * time.Hour))
+	if got := again.told("c1x1x1"); len(got) != 0 {
+		t.Fatalf("the default was sent again after a restart: %q", got)
+	}
+}
