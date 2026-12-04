@@ -186,18 +186,25 @@ func (s *Service) announce(ix proto.Interaction) {
 		s.tell(ix)
 		return
 	}
-	// The owner switched on "Agents' cards come straight to me" (#20354): announce an ordinary Agent's
-	// non-private card to the owner at once, stamping its subscribed ledger source for non-six-class cards.
-	if !ix.Private && s.ownerKeepsAgentCard(context.Background(), ix) {
+	// Ordinary Agents outside the active supervisor scope (Settings.AgentCardSupervision, #22285 / #20354)
+	// go straight to the owner instead of a supervisor, stamping their subscribed ledger source for non-six-class cards.
+	// When scope is "off" (legacy agent_cards_to_owner=true), opt-in agents.delegate is also skipped.
+	ownerKeeps := !ix.Private && s.ownerKeepsAgentCard(context.Background(), ix)
+	if ownerKeeps && s.agentCardsToOwner(context.Background()) {
 		s.stampOwnerAgentCard(ix)
 		s.tell(ix)
 		return
 	}
-	if s.routeAsk(ix) {
+	if !ownerKeeps && s.routeAsk(ix) {
 		return
 	}
 	if forget := s.delegable(ix); forget != nil {
 		s.delegate(ix, forget)
+		return
+	}
+	if ownerKeeps {
+		s.stampOwnerAgentCard(ix)
+		s.tell(ix)
 		return
 	}
 	if s.handNonOwnerCard(ix) {

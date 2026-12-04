@@ -90,6 +90,9 @@ func newRouteEnvBuilt(t *testing.T, st Store, leaders bool, server func(convs []
 	supervisor := "conv1"
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MachineID = "conv1", "server"
+		// Exercise the full supervisor routing paths (leader, side and standalone Agents);
+		// ask_owner_test.go clears this field to verify the production default (main_only).
+		v.AgentCardSupervision = agentCardSupervisionAll
 		if leaders {
 			v.Leaders, supervisor = []string{"lead1"}, "lead1"
 		} else {
