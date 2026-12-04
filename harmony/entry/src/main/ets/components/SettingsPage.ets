@@ -2228,7 +2228,7 @@ export struct SettingsPage {
   }
 
   private extensionTrustHeaders(owner: ClientModel): Record<string, string> | undefined {
-    const manager = owner.profile.manager.trim();
+    const manager = (owner.profile.manager || owner.rosterDefaultId || '').trim();
     if (!manager) return undefined;
     const headers: Record<string, string> = {};
     headers[INTEGRATIONS_MANAGER_HEADER] = manager;
@@ -4174,9 +4174,7 @@ export struct SettingsPage {
         model: this.model,
         active: this.active,
         onOpenLegacyTarget: (targetPage: string, targetId: string, targetTitle: string) => {
-          if (targetPage === 'phone_inbox_sources') {
-            this.openDetail('phone_inbox_sources', new ManagementRow(targetId, targetTitle));
-          } else if (targetPage) {
+          if (targetPage) {
             this.openDetail(targetPage, new ManagementRow(targetId, targetTitle));
           }
         }

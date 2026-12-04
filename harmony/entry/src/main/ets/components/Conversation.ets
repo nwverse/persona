@@ -5016,6 +5016,10 @@ export struct Conversation {
       }
     } catch (error) {
       if (!current()) return;
+      if (error instanceof Error && error.message === 'pending_action' || (error instanceof HttpFailure && error.resultUnknown)) {
+        model.reportError(error as Error);
+        return;
+      }
       const status = error instanceof HttpFailure ? error.status : 0;
       const code = error instanceof HttpFailure ? error.code : '';
       const info = classifyClaudeTakeoverError(status, code);

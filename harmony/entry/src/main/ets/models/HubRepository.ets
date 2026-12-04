@@ -46,7 +46,9 @@ export class HubRepository {
     // An earlier transcript page can make the Hub read a long file from the computer; it is prefetched, so waiting is unseen.
     const historyRead = method === 'GET' && /^\/api\/v1\/sessions\/[^?]+\/items\?(?:[^#]*&)?before_seq=/.test(path);
     const timeout = customTimeout !== undefined ? customTimeout
-      : catalogRead ? 75000 : historyRead ? 30000 : method === 'POST' && (path === '/api/v1/sessions' || path.endsWith('/takeover')) ? 110000 : undefined;
+      : catalogRead ? 75000 : historyRead ? 30000
+      : method === 'POST' && (path === '/api/v1/sessions' || path.endsWith('/takeover')) ? 110000
+      : method === 'POST' && path.endsWith('/fork') ? 100000 : undefined;
     if (method === 'GET' || !this.mutations) {
       if (admit && !admit()) throw new HttpFailure(0, 'request_updated', false);
       const result = Wire.parse(await this.transport.request(path, method, payload, op, messageRequestBytes, timeout, extraHeaders));
@@ -213,11 +215,11 @@ export class HubRepository {
       (reply: Record<string, Object>): boolean => !!Wire.text(Wire.object(reply, 'session'), 'session_id') &&
         Wire.text(Wire.object(reply, 'session'), 'machine_id', machineId) === machineId);
   }
-  async forkSession(machineId: string, sessionId: string, at: string = '', side: boolean = false, admit?: () => boolean): Promise<Record<string, Object>> {
+  async forkSession(machineId: string, sessionId: string, at: string = '', side: boolean = false, admit?: () => boolean, op: string = ''): Promise<Record<string, Object>> {
     const body: Record<string, Object> = {};
     if (at.trim()) body['at'] = at.trim();
     if (side) body['side'] = true;
-    return this.call('/api/v1/sessions/' + segment(machineId) + '/' + segment(sessionId) + '/fork', 'POST', body, '', admit);
+    return this.call('/api/v1/sessions/' + segment(machineId) + '/' + segment(sessionId) + '/fork', 'POST', body, op, admit, false, undefined, false, undefined, undefined, 100000);
   }
   async resource(row: ResourceRow): Promise<ResourceRow> {
     if (row.kind === 'knowledge_hit') return row;

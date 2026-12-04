@@ -277,11 +277,11 @@
    - **Web** (`n/a`): Web runs TypeScript in the browser/Electron renderer and does not embed the native mobile `native/app-core` FFI library.
    - **iOS** (`gap`): `ProductionContinuityShadow.swift` links `PersonaCore` in `#if DEBUG && os(iOS)` shadow mode only; Release builds remain on Swift continuity code.
    - **Android** (`gap`): `RustContinuityAdapter.kt` exists and runs in DEBUG/tests, but Release `ContinuityAdapters.kt` hardcodes `KotlinContinuityAdapter`.
-   - **Harmony** (`gap`): `PersonaCore.ts` and `AgentListAdapter.ts` drive production Agents sorting via `native/app-core`, while production chat continuity and recovery remain on native ArkTS state management.
+   - **Harmony** (`gap`): `CoreProjections.ts`, `NativeCore.ets`, `PersonaCore.ts`, and `AgentListAdapter.ts` consolidate 8 production projection entry points onto `native/app-core` (`libpersona_core_ohos.so`), while full chat continuity and cold recovery remain on native ArkTS (`TranscriptModel.ets`).
 5. **Exit bar**: iOS, Android, and Harmony Release builds drive production chat continuity and recovery through `native/app-core` with zero shadow parity regressions.
 6. **Evidence**:
    - Issues: [#6793](https://github.com/nwverse/persona/issues/6793)
-   - Paths: `native/app-core/Cargo.toml`, `apple/Persona/App/ProductionContinuityShadow.swift`, `apple/Packages/PersonaCore/Sources/PersonaCore/CoreContinuityShadow.swift`, `android/core/data/src/release/kotlin/persona/core/data/ContinuityAdapters.kt`, `android/core/data/src/main/kotlin/persona/core/data/RustContinuityAdapter.kt`, `harmony/entry/src/main/ets/core/PersonaCore.ts`, `docs/plans/plan-rust-core.md`
+   - Paths: `native/app-core/Cargo.toml`, `apple/Persona/App/ProductionContinuityShadow.swift`, `apple/Packages/PersonaCore/Sources/PersonaCore/CoreContinuityShadow.swift`, `android/core/data/src/release/kotlin/persona/core/data/ContinuityAdapters.kt`, `android/core/data/src/main/kotlin/persona/core/data/RustContinuityAdapter.kt`, `harmony/entry/src/main/ets/core/CoreProjections.ts`, `harmony/entry/src/main/ets/core/PersonaCore.ts`, `harmony/entry/src/main/ets/platform/NativeCore.ets`, `docs/plans/plan-rust-core.md`
 
 ### extension-compose-handoff
 

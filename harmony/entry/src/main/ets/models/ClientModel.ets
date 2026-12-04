@@ -2241,6 +2241,7 @@ export class ClientModel {
       this.sessionsReady = true;
       this.machines = ResourceRow.reconcile(this.machines, machines);
       this.managers = ResourceRow.reconcile(this.managers, managers);
+      this.rosterDefaultId = rosterDefault;
       this.syncIntegrationsProjectionCapability();
       if (managersReadOk) {
         this.applyCountsRosterReconcile(this.activeHubKey());
@@ -2249,7 +2250,7 @@ export class ClientModel {
         this.syncedGeneration = generation;
         hilog.info(0x0000, 'PersonaNet', 'initial_sync_complete %{public}s', this.features.includes('sessions_list') ? 'paged' : 'legacy');
       }
-      this.rosterDefaultId = rosterDefault; this.updateSendFeedbackSessions(sessions);
+      this.updateSendFeedbackSessions(sessions);
       this.notifyStatusHooks();
       if (owner.heldReceipts.length) owner.heldReceipts = owner.heldReceipts.filter((receipt: HeldActionReceipt) => {
         if (receipt.scope !== scope) return true;
@@ -2551,7 +2552,7 @@ export class ClientModel {
     if (!this.integrationsV2Supported) return false;
     const expected = this.integrationsV2;
     if (expected === value) return true;
-    const generation = this.generation, scope = this.scope(), repo = this.repository, manager = this.profile.manager;
+    const generation = this.generation, scope = this.scope(), repo = this.repository, manager = this.profile.manager || this.rosterDefaultId || '';
     const rev = ++this.assistantLabsRevision;
     const path = '/api/v1/assistant' + (manager ? '?manager=' + segment(manager) : '');
     const payload = buildIntegrationsV2TogglePayload(value, expected);
@@ -2623,7 +2624,7 @@ export class ClientModel {
   }
   async refreshAssistantSettings(): Promise<Record<string, Object>> {
     if ((!this.connected && !this.demo) || !this.repository) return {};
-    const generation = this.generation, scope = this.scope(), repo = this.repository, manager = this.profile.manager;
+    const generation = this.generation, scope = this.scope(), repo = this.repository, manager = this.profile.manager || this.rosterDefaultId || '';
     const rev = ++this.assistantSettingsReadRev;
     const path = '/api/v1/assistant' + (manager ? '?manager=' + segment(manager) : '');
     const result = await repo.call(path, 'GET', {}, '', undefined, false, undefined, false, undefined, managerHeaderMap(manager));
@@ -4552,6 +4553,8 @@ export class ClientModel {
   async prepareClaudeTakeover(admit: () => boolean): Promise<ClaudeTakeoverPlan | undefined> {
     if (!admit() || !this.claudeTakeoverOffered()) return undefined;
     const row = this.sessionRow(), generation = this.generation, scope = this.scope(), target = this.target(), repo = this.repo();
+    const path = '/api/v1/machines/' + segment(row.machine) + '/claude/' + segment(row.session || row.id) + '/takeover';
+    if (this.operationBlocked(path)) throw new Error('pending_action');
     const current = (): boolean => this.owns(generation, scope) && this.target() === target && this.repository === repo && admit();
     const raw = await repo.prepareClaudeTakeover(row.machine, row.session || row.id, current);
     if (!current()) return undefined;
@@ -4563,6 +4566,8 @@ export class ClientModel {
   async commitClaudeTakeover(token: string, confirmStop: boolean, admit: () => boolean): Promise<ResourceRow | undefined> {
     if (!admit() || !this.claudeTakeoverOffered()) return undefined;
     const row = this.sessionRow(), generation = this.generation, scope = this.scope(), target = this.target(), repo = this.repo();
+    const path = '/api/v1/machines/' + segment(row.machine) + '/claude/' + segment(row.session || row.id) + '/takeover';
+    if (this.operationBlocked(path)) throw new Error('pending_action');
     const owner = (): boolean => this.owns(generation, scope) && this.target() === target && this.repository === repo && admit();
     const result = await repo.commitClaudeTakeover(row.machine, row.session || row.id, token, confirmStop, owner);
     if (!owner()) return undefined;
@@ -4579,7 +4584,7 @@ export class ClientModel {
     if (!admit() || !this.claudeTakeoverCanForkFallback()) return undefined;
     const row = this.sessionRow(), generation = this.generation, scope = this.scope(), target = this.target(), repo = this.repo();
     const owner = (): boolean => this.owns(generation, scope) && this.target() === target && this.repository === repo && admit();
-    const result = await repo.forkSession(row.machine, row.session || row.id, at, side, owner);
+    const result = await repo.forkSession(row.machine, row.session || row.id, at, side, owner, util.generateRandomUUID());
     if (!owner()) return undefined;
     const sid = Wire.text(result, 'session_id');
     if (!sid) throw new Error('request_updated');

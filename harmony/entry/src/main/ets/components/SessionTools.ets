@@ -147,7 +147,8 @@ export struct SessionTools {
   @Local private codeIntelSymbolsBusy: boolean = false;
   @Local private codeIntelSymbolsNotice: string = '';
   @Local private codeIntelOutlineVisible: boolean = false;
-  private codeIntelSeq: number = 0;
+  private codeIntelStatusSeq: number = 0;
+  private codeIntelSymbolsSeq: number = 0;
   private stopCodeIntelEvents: (() => void) | undefined = undefined;
   private previewCopies: FilePreviewCopy[] = [];
   private folderScroller:Scroller = new Scroller();
@@ -202,10 +203,9 @@ export struct SessionTools {
     this.fileEditBusy = false; this.pickerBusy = false; this.previewBusy = false; this.transferError = '';
     this.previewPathDraft = '/'; this.previewInput = ''; this.terminalInput = '';
     this.previewPixels?.release(); this.previewPixels = undefined;
+    this.codeIntelStatusSeq++;
     this.codeIntelStatus = undefined;
-    this.codeIntelSymbols = [];
-    this.codeIntelSymbolsNotice = '';
-    this.codeIntelOutlineVisible = false;
+    this.resetCodeIntelOutline();
     this.onWorkspaceReady(this.workspace);
     void this.loadCodeIntelStatus();
   }
@@ -213,7 +213,8 @@ export struct SessionTools {
   aboutToDisappear(): void {
     this.stopCodeIntelEvents?.();
     this.stopCodeIntelEvents = undefined;
-    this.codeIntelSeq++;
+    this.codeIntelStatusSeq++;
+    this.codeIntelSymbolsSeq++;
     this.setToolInputFocus('path', false);
     this.setToolInputFocus('query', false);
     this.setToolInputFocus('terminal', false);
@@ -222,26 +223,36 @@ export struct SessionTools {
     this.onWorkspaceReady(undefined);
   }
 
+  private resetCodeIntelOutline(): void {
+    this.codeIntelSymbolsSeq++;
+    this.codeIntelSymbolsBusy = false;
+    this.codeIntelOutlineVisible = false;
+    this.codeIntelSymbols = [];
+    this.codeIntelSymbolsNotice = '';
+  }
+
   private async loadCodeIntelStatus(): Promise<void> {
     const owner = this.model;
     const machineId = owner.selected.machine || owner.mainMachineId;
     if (!machineId || (!owner.connected && !owner.demo)) {
+      this.codeIntelStatusSeq++;
       this.codeIntelStatus = undefined;
       return;
     }
     if (!owner.demo && !supportsCodeIntelligenceFeature(owner.features)) {
+      this.codeIntelStatusSeq++;
       this.codeIntelStatus = undefined;
       return;
     }
-    const seq = ++this.codeIntelSeq;
+    const seq = ++this.codeIntelStatusSeq;
     const generation = owner.connectionGeneration();
     const scope = owner.scope();
     try {
       const raw = await owner.repo().call(codeIntelStatusPath(machineId));
-      if (seq !== this.codeIntelSeq || owner !== this.model || !owner.owns(generation, scope)) return;
+      if (seq !== this.codeIntelStatusSeq || owner !== this.model || !owner.owns(generation, scope)) return;
       this.codeIntelStatus = parseHarmonyCodeIntelStatus(raw);
     } catch (_) {
-      if (seq === this.codeIntelSeq && owner === this.model && owner.owns(generation, scope)) {
+      if (seq === this.codeIntelStatusSeq && owner === this.model && owner.owns(generation, scope)) {
         this.codeIntelStatus = undefined;
       }
     }
@@ -249,7 +260,7 @@ export struct SessionTools {
 
   private async toggleFileSymbolsOutline(): Promise<void> {
     if (this.codeIntelOutlineVisible) {
-      this.codeIntelOutlineVisible = false;
+      this.resetCodeIntelOutline();
       return;
     }
     const owner = this.model;
@@ -260,13 +271,17 @@ export struct SessionTools {
     this.codeIntelSymbolsBusy = true;
     this.codeIntelSymbolsNotice = '';
     this.codeIntelSymbols = [];
-    const seq = ++this.codeIntelSeq;
+    const seq = ++this.codeIntelSymbolsSeq;
     const generation = owner.connectionGeneration();
     const scope = owner.scope();
     try {
-      const body = buildCodeIntelFileQueryBody(filePath, this.workspace.cwd || '');
-      const raw = await owner.repo().call(codeIntelQueryPath(machineId, 'symbols'), 'POST', body);
-      if (seq !== this.codeIntelSeq || owner !== this.model || !owner.owns(generation, scope)) return;
+      const body = buildCodeIntelFileQueryBody(
+        filePath,
+        this.workspace.cwd || '',
+        this.workspace.selectedFileRevision || ''
+      );
+      const raw = await owner.repo().requestDirect(codeIntelQueryPath(machineId, 'symbols'), 'POST', body, 35000);
+      if (seq !== this.codeIntelSymbolsSeq || owner !== this.model || !owner.owns(generation, scope) || this.workspace.selectedFile !== filePath) return;
       const reply = parseHarmonyCodeIntelSymbols(raw);
       this.codeIntelSymbols = reply.symbols;
       if (reply.warming) {
@@ -277,11 +292,11 @@ export struct SessionTools {
         this.codeIntelSymbolsNotice = tr('code_intel_symbols_empty');
       }
     } catch (error) {
-      if (seq === this.codeIntelSeq && owner === this.model && owner.owns(generation, scope)) {
+      if (seq === this.codeIntelSymbolsSeq && owner === this.model && owner.owns(generation, scope) && this.workspace.selectedFile === filePath) {
         this.codeIntelSymbolsNotice = trError(error instanceof Error ? error.message : 'failed');
       }
     } finally {
-      if (seq === this.codeIntelSeq && owner === this.model && owner.owns(generation, scope)) {
+      if (seq === this.codeIntelSymbolsSeq && owner === this.model && owner.owns(generation, scope)) {
         this.codeIntelSymbolsBusy = false;
       }
     }
@@ -297,13 +312,27 @@ export struct SessionTools {
     this.bindWorkspace();
   }
 
-  @Monitor('model.connected') connectionChanged(): void {
-    if (this.model.connected) this.workspace.onConnected();
-    else this.workspace.onDisconnected();
+  @Monitor('model.connected', 'model.features') connectionChanged(): void {
+    if (this.model.connected) {
+      this.workspace.onConnected();
+      void this.loadCodeIntelStatus();
+    } else {
+      this.workspace.onDisconnected();
+      this.codeIntelStatusSeq++;
+      this.codeIntelStatus = undefined;
+      this.resetCodeIntelOutline();
+    }
+  }
+
+  @Monitor('workspace.selectedFile') selectedFileChanged(): void {
+    this.resetCodeIntelOutline();
   }
 
   @Monitor('fileOpen') fileSheetChanged(): void {
-    if (!this.fileOpen) this.workspace.closeFile();
+    if (!this.fileOpen) {
+      this.resetCodeIntelOutline();
+      this.workspace.closeFile();
+    }
   }
 
   @Monitor('gitSheetOpen') gitSheetChanged(): void {

@@ -59,6 +59,9 @@ export struct IntegrationsV2Page {
   private mounted: boolean = false;
   private listSeq: number = 0;
   private detailSeq: number = 0;
+  private loadedScope: string = '';
+  private loadedGeneration: number = -1;
+  private loadedManager: string = '';
 
   aboutToAppear(): void {
     this.mounted = true;
@@ -71,17 +74,46 @@ export struct IntegrationsV2Page {
     this.detailSeq++;
   }
 
-  @Monitor('active', 'model.connected', 'model.profile', 'model.assistantSettingsRevision')
-  onScopeChanged(): void {
-    if (!this.mounted || !this.active) return;
+  private effectiveManager(owner: ClientModel): string {
+    return (owner.profile.manager || owner.rosterDefaultId || '').trim();
+  }
+
+  private resetForOwnerChange(): void {
+    this.listSeq++;
+    this.detailSeq++;
+    this.catalog = undefined;
+    this.codeIntelProviders = [];
     this.selectedItem = undefined;
     this.detail = undefined;
     this.detailError = '';
+    this.detailLoading = false;
+    this.loadError = '';
+    this.loading = false;
+    this.filter = 'all';
+    this.query = '';
+  }
+
+  @Monitor('active', 'model.connected', 'model.profile', 'model.assistantSettingsRevision')
+  onScopeChanged(): void {
+    const scope = this.model.scope();
+    const generation = this.model.connectionGeneration();
+    const manager = this.effectiveManager(this.model);
+    const ownerChanged = scope !== this.loadedScope || generation !== this.loadedGeneration || manager !== this.loadedManager;
+    if (ownerChanged) {
+      this.resetForOwnerChange();
+    }
+    if (!this.mounted || !this.active) return;
+    if (!ownerChanged) {
+      this.selectedItem = undefined;
+      this.detail = undefined;
+      this.detailError = '';
+      this.detailLoading = false;
+    }
     void this.loadCatalog();
   }
 
   private managerHeaders(owner: ClientModel): Record<string, string> | undefined {
-    const manager = owner.profile.manager.trim();
+    const manager = this.effectiveManager(owner);
     if (!manager) return undefined;
     const headers: Record<string, string> = {};
     headers[INTEGRATIONS_MANAGER_HEADER] = manager;
@@ -90,15 +122,23 @@ export struct IntegrationsV2Page {
 
   private async loadCatalog(): Promise<void> {
     const owner = this.model;
+    const generation = owner.connectionGeneration();
+    const scope = owner.scope();
+    const manager = this.effectiveManager(owner);
+    const ownerChanged = scope !== this.loadedScope || generation !== this.loadedGeneration || manager !== this.loadedManager;
+    if (ownerChanged) {
+      this.catalog = undefined;
+      this.codeIntelProviders = [];
+    }
+    this.loadedScope = scope;
+    this.loadedGeneration = generation;
+    this.loadedManager = manager;
     const seq = ++this.listSeq;
     if (!owner.connected && !owner.demo) {
       this.loading = false;
       this.loadError = tr('offline');
       return;
     }
-    const generation = owner.connectionGeneration();
-    const scope = owner.scope();
-    const manager = owner.profile.manager;
     const fresh = (): boolean => this.mounted && seq === this.listSeq && owner === this.model && owner.owns(generation, scope);
     this.loading = true;
     this.loadError = '';
@@ -119,6 +159,7 @@ export struct IntegrationsV2Page {
       const parsed = parseHarmonyIntegrationCatalog(raw, manager);
       if (!parsed) {
         this.catalog = undefined;
+        this.codeIntelProviders = [];
         this.loadError = tr('failed');
         return;
       }
@@ -127,6 +168,7 @@ export struct IntegrationsV2Page {
       void this.loadCodeIntelExtensionMetadata(owner, generation, scope, seq);
     } catch (err) {
       if (!fresh()) return;
+      this.codeIntelProviders = [];
       this.loadError = trError(err instanceof Error ? err.message : 'failed');
     } finally {
       if (fresh()) this.loading = false;
@@ -170,7 +212,7 @@ export struct IntegrationsV2Page {
     const seq = ++this.detailSeq;
     const generation = owner.connectionGeneration();
     const scope = owner.scope();
-    const manager = owner.profile.manager;
+    const manager = this.effectiveManager(owner);
     const fresh = (): boolean => this.mounted && seq === this.detailSeq && owner === this.model && owner.owns(generation, scope);
     this.detailLoading = true;
     try {

@@ -2328,14 +2328,33 @@ export class DemoRepository extends HubRepository {
       for (const cid of ids) {
         const conv = this.conversationsData.find((c: DemoRecord) => (Wire.text(c, 'session_id') || Wire.text(c, 'id')) === cid);
         if (!conv) {
-          items.push(demoRecord(['conversation_id', 'machine_id', 'target_machine_id', 'status', 'error'], [cid, sourceMachine, targetMachine, 'failed', 'not_found']));
+          items.push(demoRecord(
+            ['machine', 'conversation_id', 'expected_epoch', 'before', 'target', 'outcome', 'phase', 'reason', 'code'],
+            [
+              sourceMachine, cid, 1,
+              demoRecord(['machine', 'launcher'], [sourceMachine, '']),
+              demoRecord(['machine', 'launcher'], [targetMachine, launcher]),
+              'refused', 'rejected', 'conversation not found', 'not_found'
+            ]
+          ));
           continue;
         }
+        const beforeLauncher = Wire.text(conv, 'launcher', 'claude');
+        const beforeMachine = Wire.text(conv, 'machine_id', sourceMachine);
         if (!preview) {
           conv['machine_id'] = targetMachine;
           if (launcher) conv['launcher'] = launcher;
         }
-        items.push(demoRecord(['conversation_id', 'machine_id', 'target_machine_id', 'status'], [cid, sourceMachine, targetMachine, preview ? 'preview' : 'active']));
+        items.push(demoRecord(
+          ['machine', 'conversation_id', 'expected_epoch', 'before', 'target', 'outcome', 'phase'],
+          [
+            beforeMachine, cid, this.demoConversationEpochs.get(cid) || 1,
+            demoRecord(['machine', 'launcher'], [beforeMachine, beforeLauncher]),
+            demoRecord(['machine', 'launcher'], [targetMachine, launcher || beforeLauncher]),
+            preview ? 'ready' : 'switched',
+            preview ? '' : 'active'
+          ]
+        ));
       }
       const batchId = 'demo-switch-batch-' + (++this.counter);
       const report = demoRecord(['batch_id', 'preview', 'settled', 'items'], [batchId, preview, !preview, items]);

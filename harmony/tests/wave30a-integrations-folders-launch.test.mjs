@@ -439,10 +439,35 @@ test('#21107 multi-computer launch: eligible computers, create/switch payloads, 
     batch_id: 'batch-1',
     preview: true,
     settled: false,
-    items: [{ conversation_id: 'conv-1', machine_id: 'mac-1', target_machine_id: 'mac-2', status: 'preview' }]
+    items: [
+      {
+        machine: 'mac-1',
+        conversation_id: 'conv-1',
+        expected_epoch: 2,
+        before: { machine: 'mac-1', launcher: 'codex' },
+        target: { machine: 'mac-2', launcher: 'claude' },
+        outcome: 'ready',
+        phase: ''
+      },
+      {
+        machine: 'mac-1',
+        conversation_id: 'conv-2',
+        expected_epoch: 1,
+        before: { machine: 'mac-1', launcher: 'codex' },
+        target: { machine: 'mac-2', launcher: 'claude' },
+        outcome: 'refused',
+        phase: 'rejected',
+        reason: 'target computer offline',
+        code: 'machine_offline'
+      }
+    ]
   });
   assert.equal(report.batch_id, 'batch-1');
+  assert.equal(report.items[0].machine_id, 'mac-1');
   assert.equal(report.items[0].target_machine_id, 'mac-2');
+  assert.equal(report.items[0].status, 'ready');
+  assert.equal(report.items[1].status, 'refused');
+  assert.equal(report.items[1].error, 'target computer offline');
 });
 
 // ============================================================================
@@ -637,14 +662,20 @@ test('DemoRepository: exercises integrations-v2, expected_revision 409, inbox fo
   assert.equal(created.session.machine_id, 'demo-linux');
   const leaders = parseAssistantLeadersResponse(await repo.call('/api/v1/assistant/leaders'));
   assert.ok(leaders.every((l) => !!l.machine_id));
-  const switched = parseConversationSwitchReport(await repo.call('/api/v1/assistant/conversation-switches', 'POST', {
+  const switchedRaw = await repo.call('/api/v1/assistant/conversation-switches', 'POST', {
     conversation_ids: [created.session.session_id],
     machine_id: 'demo-linux',
     target_machine_id: 'demo-mac',
     launcher: 'claude'
-  }));
+  });
+  assert.equal(switchedRaw.items[0].machine, 'demo-linux');
+  assert.equal(switchedRaw.items[0].target.machine, 'demo-mac');
+  assert.equal(switchedRaw.items[0].outcome, 'switched');
+  const switched = parseConversationSwitchReport(switchedRaw);
   assert.equal(switched.settled, true);
+  assert.equal(switched.items[0].machine_id, 'demo-linux');
   assert.equal(switched.items[0].target_machine_id, 'demo-mac');
+  assert.equal(switched.items[0].status, 'switched');
 
   // External Claude takeover prepare & commit + confirmation_required / expired refusals
   const plan = parseClaudeTakeoverPlan(await repo.call('/api/v1/machines/demo-mac/claude/demo-agent-review/takeover'));
@@ -734,4 +765,50 @@ test('ArkUI V2 static guardrails & zero wire-schema type collisions across Wave 
     const match = declRe.exec(src);
     assert.equal(match, null, `${rel} must not redeclare wire-schema name ${match?.[1]}`);
   }
+});
+
+// ============================================================================
+// 8. Independent Review Regression Guards (B1-B6 & Polish #1-#6)
+// ============================================================================
+test('PR #22469 review regressions: B1 phoneSettings, B2 IntegrationsV2 reset, B3 InboxWorkspace reset, B5 code-intel isolation, B6 fork timeout', () => {
+  // B1: Index.ets phoneSettings handles 'integrations' directly
+  const indexSrc = readEts('pages/Index.ets');
+  assert.match(indexSrc, /import\s*\{\s*IntegrationsV2Page\s*\}\s*from\s*'\.\.\/components\/IntegrationsV2Page'/);
+  assert.match(indexSrc, /this\.phoneSettingsPage === 'integrations'[\s\S]{0,600}IntegrationsV2Page\(/);
+
+  // B2: IntegrationsV2Page resets cross-hub state before !this.active early return
+  const intPageSrc = readEts('components/IntegrationsV2Page.ets');
+  assert.match(intPageSrc, /resetForOwnerChange\(\)/);
+  assert.match(intPageSrc, /ownerChanged[\s\S]{0,200}this\.resetForOwnerChange\(\)[\s\S]{0,120}if \(!this\.mounted \|\| !this\.active\) return/);
+
+  // B3: InboxWorkspace.open() clears folder state & foldersBusy
+  const inboxWsSrc = readEts('models/InboxWorkspace.ets');
+  assert.match(inboxWsSrc, /this\.foldersEnabled = false; this\.folderRules = ''; this\.folders = \[\]; this\.foldersSupported = false; this\.foldersBusy = false;/);
+
+  // B5: SessionTools splits status/symbols seq, calls requestDirect(35000) with selectedFileRevision, resets on file change
+  const toolsSrc = readEts('components/SessionTools.ets');
+  assert.match(toolsSrc, /private codeIntelStatusSeq: number = 0;/);
+  assert.match(toolsSrc, /private codeIntelSymbolsSeq: number = 0;/);
+  assert.match(toolsSrc, /requestDirect\(codeIntelQueryPath\(machineId,\s*'symbols'\),\s*'POST',\s*body,\s*35000\)/);
+  assert.match(toolsSrc, /this\.workspace\.selectedFileRevision/);
+  assert.match(toolsSrc, /@Monitor\('workspace\.selectedFile'\)\s*selectedFileChanged/);
+
+  // B6: HubRepository fork timeout >= 100000 and ClientModel passes op UUID + checks operationBlocked
+  const hubRepoSrc = readEts('models/HubRepository.ets');
+  assert.match(hubRepoSrc, /path\.endsWith\('\/fork'\)\s*\?\s*100000/);
+  const clientSrc = readEts('models/ClientModel.ets');
+  assert.match(clientSrc, /this\.rosterDefaultId = rosterDefault;\s*this\.syncIntegrationsProjectionCapability\(\);/);
+  assert.match(clientSrc, /if \(this\.operationBlocked\(path\)\) throw new Error\('pending_action'\);/);
+  assert.match(clientSrc, /repo\.forkSession\(row\.machine,\s*row\.session \|\| row\.id,\s*at,\s*side,\s*owner,\s*util\.generateRandomUUID\(\)\)/);
+
+  // Polish #1-#6 spot checks
+  const mgmtSrc = readEts('models/ManagementModel.ets');
+  assert.match(mgmtSrc, /this\.extensionRevision = ''; this\.extensionConfigConflict = undefined;/);
+  assert.match(mgmtSrc, /this\.channelRevision = ''; this\.channelConflict = undefined; this\.pendingChannelPatch = undefined;/);
+  const swSrc = readEts('models/AssistantModelSwitch.ets');
+  assert.match(swSrc, /setTargetMachine\(machineId: string, client\?: ClientModel, row\?: ResourceRow\)/);
+  const dirSrc = readEts('components/DirectionsSheet.ets');
+  assert.match(dirSrc, /onModelChanged\(\): void \{\s*this\.leaderMachines = \{\};/);
+  const inboxPageSrc = readEts('components/InboxWorkspacePage.ets');
+  assert.match(inboxPageSrc, /folderSettingsDirty/);
 });

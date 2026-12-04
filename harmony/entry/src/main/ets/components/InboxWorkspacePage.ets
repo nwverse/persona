@@ -334,6 +334,7 @@ export struct InboxWorkspacePage {
   @Local folderSettingsOpen: boolean = false;
   @Local folderEnabledDraft: boolean = false;
   @Local folderRulesDraft: string = '';
+  @Local folderSettingsDirty: boolean = false;
   @Local activeSheet: string = '';
   @Local handoffText: string = '';
   @Local pickerBusy: boolean = false;
@@ -2308,9 +2309,10 @@ export struct InboxWorkspacePage {
     Haptics.tap();
     this.folderEnabledDraft = this.workspace.foldersEnabled;
     this.folderRulesDraft = this.workspace.folderRules;
+    this.folderSettingsDirty = false;
     this.folderSettingsOpen = true;
     void this.workspace.loadFolders().then(() => {
-      if (this.folderSettingsOpen) {
+      if (this.folderSettingsOpen && !this.folderSettingsDirty) {
         this.folderEnabledDraft = this.workspace.foldersEnabled;
         this.folderRulesDraft = this.workspace.folderRules;
       }
@@ -2608,7 +2610,7 @@ export struct InboxWorkspacePage {
         Toggle({ type: ToggleType.Switch, isOn: this.folderEnabledDraft })
           .selectedColor(Colors.positive)
           .enabled(!this.workspace.foldersBusy)
-          .onChange((isOn: boolean) => { this.folderEnabledDraft = isOn; })
+          .onChange((isOn: boolean) => { this.folderEnabledDraft = isOn; this.folderSettingsDirty = true; })
           .id('inbox.folder.settings.enabled')
       }
       .width('100%')
@@ -2629,7 +2631,7 @@ export struct InboxWorkspacePage {
         .constraintSize({ minHeight: Tokens.inputExpanded })
         .backgroundColor(Colors.control)
         .borderRadius(Tokens.radiusControl)
-        .onChange((v: string) => { this.folderRulesDraft = v; })
+        .onChange((v: string) => { this.folderRulesDraft = v; this.folderSettingsDirty = true; })
         .id('inbox.folder.settings.rules')
 
       Button(tr('save'), { type: ButtonType.Capsule })

@@ -842,7 +842,7 @@ export class InboxWorkspace {
     this.revision++; this.active = true; this.client = client; this.boundRepo = undefined;
     this.pendingRow = row ? this.cloneRow(row) : undefined;
     this.selected = new ResourceRow(); this.selectedKey = ''; this.detail = {}; this.items = [];
-    this.error = ''; this.writeState = ''; this.sourceFilter = 'all'; this.accountFilter = 'all'; this.kindFilter=''; this.folderFilter = ''; this.foldersError = ''; this.filterAddresses={}; this.statusFilter = 'action'; this.search = ''; this.beforeSearch = '';
+    this.error = ''; this.writeState = ''; this.sourceFilter = 'all'; this.accountFilter = 'all'; this.kindFilter=''; this.folderFilter = ''; this.foldersEnabled = false; this.folderRules = ''; this.folders = []; this.foldersSupported = false; this.foldersBusy = false; this.foldersError = ''; this.filterAddresses={}; this.statusFilter = 'action'; this.search = ''; this.beforeSearch = '';
     this.historyRevision++; this.historyBusy=false; this.historyEnded=false; this.historyBefore=''; this.historyBeforeID=''; this.doneItems=[]; this.waitingAgents=[]; this.haveDoneDays=false;
     this.triageStatus = null; this.listAsOf = ''; this.selecting = false; this.selectedIds = []; this.actionBusy = false;
     this.lastBulkUndoIds = []; this.lastMergeUndoId = ''; this.lastTodoUndoItems = [];
@@ -2255,6 +2255,8 @@ export class InboxWorkspace {
 
   private applyUpdatedInboxRecords(changed: Record<string, Object>[]): void {
     let nextItems = this.items.slice();
+    let nextDone = this.doneItems.slice();
+    let doneChanged = false;
     for (const raw of changed) {
       const id = Wire.text(raw, 'id');
       if (!id) continue;
@@ -2262,6 +2264,10 @@ export class InboxWorkspace {
       row.id = id;
       if (!row.manager && this.client) row.manager = this.client.profile.manager;
       nextItems = updateResourceList(nextItems, row);
+      if (nextDone.some((item: ResourceRow) => item.key() === row.key())) {
+        nextDone = updateResourceList(nextDone, row);
+        doneChanged = true;
+      }
       if (this.selected.kind === 'inbox' && this.selected.id === id) {
         const detail = this.detailRow(raw, this.selected);
         this.selected = detail;
@@ -2270,6 +2276,7 @@ export class InboxWorkspace {
       }
     }
     this.items = nextItems;
+    if (doneChanged) this.doneItems = nextDone;
   }
 
   async mergeItems(targets: InboxItemTarget[]): Promise<InboxMergeReply | null> {

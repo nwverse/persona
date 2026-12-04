@@ -92,6 +92,7 @@ export struct DirectionsSheet {
 
   @Monitor('model', 'model.connected', 'model.profile')
   onModelChanged(): void {
+    this.leaderMachines = {};
     void this.loadTree();
   }
 
@@ -102,6 +103,7 @@ export struct DirectionsSheet {
   private async loadTree(): Promise<void> {
     const owner = this.model;
     const rev = ++this.treeRevision;
+    this.leaderMachines = {};
     if (!owner.connected && !owner.demo) {
       this.loading = false;
       this.loadError = tr('offline');

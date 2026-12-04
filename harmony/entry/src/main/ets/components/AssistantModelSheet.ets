@@ -318,7 +318,7 @@ export struct AssistantModelSheet {
                       .enabled(!this.controller.saving)
                       .onClick(() => {
                         Haptics.selection();
-                        this.controller.setTargetMachine(comp.id);
+                        this.controller.setTargetMachine(comp.id, this.model, this.conversationRow);
                       })
                       .id('assistant.model.machine.' + comp.id)
                   }, (comp: AssistantLaunchComputer) => comp.id + ':' + (comp.isDefault ? '1' : '0'))

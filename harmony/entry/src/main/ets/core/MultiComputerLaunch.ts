@@ -247,12 +247,14 @@ export function parseConversationSwitchReport(raw: Record<string, Object>): Conv
     const rec = asRecord(entry);
     const cid = str(rec, 'conversation_id') || str(rec, 'id');
     if (!cid) continue;
+    const before = asRecord(rec['before']);
+    const target = asRecord(rec['target']);
     items.push({
       conversation_id: cid,
-      machine_id: str(rec, 'machine_id'),
-      target_machine_id: str(rec, 'target_machine_id'),
-      status: str(rec, 'status') || str(rec, 'phase'),
-      error: str(rec, 'error')
+      machine_id: str(rec, 'machine') || str(before, 'machine') || str(rec, 'machine_id'),
+      target_machine_id: str(target, 'machine') || str(rec, 'target_machine_id'),
+      status: str(rec, 'outcome') || str(rec, 'phase') || str(rec, 'status'),
+      error: str(rec, 'reason') || str(rec, 'code') || str(rec, 'error')
     });
   }
   return {

@@ -228,7 +228,7 @@ export class ManagementModel {
   /** Keep the native page lease through the durable journal's final dispatch boundary. */
   private async call(model: ClientModel, path: string, method: string = 'GET', body: Record<string, Object> = {},
     operation: string = '', admit?: () => boolean, completedAsAck: boolean = false): Promise<Record<string, Object>> {
-    const manager = model.profile.manager.trim();
+    const manager = (model.profile.manager || model.rosterDefaultId || '').trim();
     let extraHeaders: Record<string, string> | undefined = undefined;
     if (manager) {
       extraHeaders = {};
@@ -314,9 +314,10 @@ export class ManagementModel {
     this.error = ''; this.loading = true; this.saving = false; this.rows = []; this.data = {}; this.purpose = {}; this.providers = [];
     this.catalogPurposes = []; this.providerModels = []; this.selectedId = '';
     this.catalogRows = []; this.catalogMarkets = []; this.preview = {}; this.operation = {}; this.extensionDetail = {}; this.extensionDetailMissing = false;
+    this.extensionRevision = ''; this.extensionConfigConflict = undefined;
     this.extensionConfigFields = []; this.extensionSecretFields = []; this.extensionSecretUsers = []; this.extensionHandoffRules = []; this.auth = {}; this.authPrompt = {}; this.authFields = [];
     this.extensionSchemaSupported = true;
-    this.connectorPrompt = {}; this.connectorFields = []; this.channelDetail = {}; this.channelPrompt = {}; this.channelFields = [];
+    this.connectorPrompt = {}; this.connectorFields = []; this.channelDetail = {}; this.channelRevision = ''; this.channelConflict = undefined; this.pendingChannelPatch = undefined; this.channelPrompt = {}; this.channelFields = [];
     this.scheduleRuns = []; this.triageUnsupported = false;
     try {
       if (page === 'appearance' || page === 'notifications' || page === 'urgent_calls' || page === 'translation' || page === 'privacy' || page === 'diagnostics' || page === 'phone') return;
@@ -1101,7 +1102,14 @@ export class ManagementModel {
     if (!this.detailOwner(model, generation, scope, owner, 'channels', id)) return false;
     this.saving = true; this.error = '';
     try {
-      const body = buildChannelPutBody(patch, conflict.currentRevision || this.channelRevision);
+      let expectedRev = conflict.currentRevision;
+      if (!expectedRev) {
+        const fresh = await this.call(model, '/api/v1/channels/' + segment(id));
+        if (!this.detailOwner(model, generation, scope, owner, 'channels', id)) return false;
+        const nested = Wire.object(fresh, 'channel');
+        expectedRev = Wire.text(nested, 'revision', Wire.text(fresh, 'revision')) || this.channelRevision;
+      }
+      const body = buildChannelPutBody(patch, expectedRev);
       const received = await this.call(model, '/api/v1/channels/' + segment(id), 'PUT', body);
       if (!this.detailOwner(model, generation, scope, owner, 'channels', id)) return false;
       this.channelDetail = received;
@@ -1242,7 +1250,7 @@ export class ManagementModel {
       const result = await this.call(model, '/api/v1/channels/' + segment(id) + '/bind', 'POST', body);
       if (!this.detailOwner(model, generation, scope, owner, 'channels', id)) return false;
       this.channelPrompt = result; this.channelFields = this.promptInputs(result);
-      if (Wire.bool(result, 'done')) { const received = await this.call(model, '/api/v1/channels/' + segment(id)); if (!this.detailOwner(model, generation, scope, owner, 'channels', id)) return false; this.channelDetail = received; this.channelPrompt = {}; this.channelFields = []; }
+      if (Wire.bool(result, 'done')) { const received = await this.call(model, '/api/v1/channels/' + segment(id)); if (!this.detailOwner(model, generation, scope, owner, 'channels', id)) return false; this.channelDetail = received; this.syncChannelRevision(); this.channelPrompt = {}; this.channelFields = []; }
       return true;
     } catch (error) { if (this.detailOwner(model, generation, scope, owner, 'channels', id)) this.fail(error as Error); return false; }
     finally { if (this.detailOwner(model, generation, scope, owner, 'channels', id)) this.saving = false; }
@@ -1254,7 +1262,7 @@ export class ManagementModel {
     if (!this.detailOwner(model, generation, scope, owner, 'channels', id) || this.saving) return false;
     this.saving = true; this.error = '';
     try {
-      const received = await this.call(model, '/api/v1/channels/' + segment(id) + '/binding', 'DELETE'); if (!this.detailOwner(model, generation, scope, owner, 'channels', id)) return false; this.channelDetail = received;
+      const received = await this.call(model, '/api/v1/channels/' + segment(id) + '/binding', 'DELETE'); if (!this.detailOwner(model, generation, scope, owner, 'channels', id)) return false; this.channelDetail = received; this.syncChannelRevision();
       if (this.detailOwner(model, generation, scope, owner, 'channels', id)) { this.channelPrompt = {}; this.channelFields = []; }
       return true;
     } catch (error) { if (this.detailOwner(model, generation, scope, owner, 'channels', id)) this.fail(error as Error); return false; }
@@ -1269,7 +1277,7 @@ export class ManagementModel {
     try {
       await this.call(model, '/api/v1/channels/' + segment(id) + '/test', 'POST', Wire.payload([], []));
       if (!this.detailOwner(model, generation, scope, owner, 'channels', id)) return false;
-      const received = await this.call(model, '/api/v1/channels/' + segment(id)); if (!this.detailOwner(model, generation, scope, owner, 'channels', id)) return false; this.channelDetail = received; return true;
+      const received = await this.call(model, '/api/v1/channels/' + segment(id)); if (!this.detailOwner(model, generation, scope, owner, 'channels', id)) return false; this.channelDetail = received; this.syncChannelRevision(); return true;
     } catch (error) { if (this.detailOwner(model, generation, scope, owner, 'channels', id)) this.fail(error as Error); return false; }
     finally { if (this.detailOwner(model, generation, scope, owner, 'channels', id)) this.saving = false; }
   }
@@ -1433,14 +1441,20 @@ export class ManagementModel {
 
   async overwriteExtensionAfterConflict(model: ClientModel): Promise<boolean> {
     const conflict = this.extensionConfigConflict;
-    if (!conflict) return false;
+    if (!conflict || !this.active(model, this.generation, this.scope)) return false;
+    const id = this.selectedId, generation = this.generation, scope = model.scope(), owner = model.profile.manager;
+    if (!this.detailOwner(model, generation, scope, owner, 'extensions', id)) return false;
     let rev = conflict.currentRevision;
-    if (!rev && this.selectedId) {
+    if (!rev) {
       try {
-        const fresh = await this.call(model, '/api/v1/extensions/' + segment(this.selectedId) + '/-/');
+        const fresh = await this.call(model, '/api/v1/extensions/' + segment(id) + '/-/');
+        if (!this.detailOwner(model, generation, scope, owner, 'extensions', id)) return false;
         rev = Wire.text(fresh, 'revision');
-      } catch (_) {}
+      } catch (_) {
+        if (!this.detailOwner(model, generation, scope, owner, 'extensions', id)) return false;
+      }
     }
+    if (!this.detailOwner(model, generation, scope, owner, 'extensions', id)) return false;
     return this.saveExtensionConfig(model, rev || this.extensionRevision);
   }
 

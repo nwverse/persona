@@ -229,16 +229,17 @@ export class AssistantModelSwitchController {
     this.defaultRule = rule;
 
     const repo = client.repo();
+    const targetMachine = (this.targetMachineId || machineId).trim();
     const refreshSuffix = forceRefresh ? '&refresh=1' : '';
     try {
-      const sharedPath = '/api/v1/machines/' + segment(machineId) + '/launchers?purpose=assistant' + refreshSuffix;
-      const ownMainPath = '/api/v1/machines/' + segment(machineId) + '/launchers?purpose=assistant.main' + refreshSuffix;
+      const sharedPath = '/api/v1/machines/' + segment(targetMachine) + '/launchers?purpose=assistant' + refreshSuffix;
+      const ownMainPath = '/api/v1/machines/' + segment(targetMachine) + '/launchers?purpose=assistant.main' + refreshSuffix;
       const requests: Promise<Record<string, Object>>[] = [
         repo.call(sharedPath),
         repo.call(ownMainPath)
       ];
       if (rule === 'supervise') {
-        const supPath = '/api/v1/machines/' + segment(machineId) + '/launchers?purpose=assistant.supervise' + refreshSuffix;
+        const supPath = '/api/v1/machines/' + segment(targetMachine) + '/launchers?purpose=assistant.supervise' + refreshSuffix;
         requests.push(repo.call(supPath));
       }
       const results = await Promise.all(requests);
@@ -329,7 +330,7 @@ export class AssistantModelSwitchController {
     expectedSeq?: number
   ): Promise<void> {
     const seq = expectedSeq ?? ++this.sequence;
-    const machineId = row.machine || client.mainMachineId;
+    const machineId = (this.targetMachineId || row.machine || client.mainMachineId).trim();
     if (!machineId || !launcherName) return;
 
     this.inspectedLauncher = launcherName;
@@ -406,13 +407,19 @@ export class AssistantModelSwitchController {
     }
   }
 
-  setTargetMachine(machineId: string): void {
+  setTargetMachine(machineId: string, client?: ClientModel, row?: ResourceRow): void {
     const clean = (machineId || '').trim();
     if (!clean || clean === this.targetMachineId) return;
     this.targetMachineId = clean;
+    this.inspectedLauncher = '';
+    this.models = [];
+    this.visibleModels = [];
     this.frozenSwitchPayload = undefined;
     this.frozenSwitchOpId = '';
     this.error = '';
+    if (client && row) {
+      void this.load(client, row, true);
+    }
   }
 
   isCrossComputerSwitch(row: ResourceRow, client: ClientModel): boolean {
