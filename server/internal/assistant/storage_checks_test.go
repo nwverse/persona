@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/modapi"
 )
 
 // managerCheckValues is the list the manager migration's CHECK (column IN (...)) constraint named name allows, read
@@ -51,6 +53,11 @@ func TestStorageChecksMatchTheCode(t *testing.T) {
 		{"task_plans_state_check", []string{planOpen, planStarted, planDismissed}},
 		{"assistant_captures_kind_check", captureKinds},
 		{"assistant_captures_status_check", captureStatuses},
+		// the queue of the owner's words stores the port's own names (owner_utterances.go, utteranceadapt)
+		{"owner_utterances_channel_check", []string{string(modapi.OwnerUtteranceChannelPersona), string(modapi.OwnerUtteranceChannelTerminal)}},
+		{"owner_utterances_source_check", []string{string(modapi.OwnerUtteranceSourceOwnerApp), string(modapi.OwnerUtteranceSourceOwnerTyped)}},
+		{"owner_utterances_triage_state_check", []string{string(modapi.OwnerUtteranceStatePending),
+			string(modapi.OwnerUtteranceStateSorted), string(modapi.OwnerUtteranceStateNotOwner)}},
 	} {
 		got, want := slices.Clone(managerCheckValues(t, c.name)), slices.Clone(c.want)
 		slices.Sort(got)

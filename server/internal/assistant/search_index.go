@@ -382,6 +382,8 @@ func (s *Service) searchRead(ctx context.Context, st searchStore, c proto.Sessio
 		if err != nil {
 			return cur, false, err
 		}
+		// The owner's own lines among them join the queue of their words, by the same rule (owner_utterances.go).
+		s.noteOwnerConversationLines(ctx, c, rows, page.Items, time.Now())
 		cur, reset = searchCursor{history: history, afterSeq: after}, false
 		if !page.MoreAfter || len(page.Items) == 0 {
 			return cur, true, nil
