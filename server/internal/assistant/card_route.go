@@ -361,8 +361,9 @@ func (s *Service) routeOnChain(ix proto.Interaction) bool {
 	s.fleet.mu.Unlock()
 	s.show(shown)
 	s.workEvent(ix.MachineID, ix.SessionID, "ask_routed_chain", map[string]any{
-		"to": ladder[0], "kind": ix.Kind, "id": ix.ID, "chain": custodyadapt.Log(chain),
+		"to": ladder[0], "kind": ix.Kind, "id": ix.ID, "chain": strings.Join(ladder, " > "),
 	})
+	s.logf("card %s on its custody chain: %s", ix.ID, custodyadapt.Log(chain))
 	s.relayChainCard(ctx, ix, ladder[0], machines[0], now)
 	return true
 }

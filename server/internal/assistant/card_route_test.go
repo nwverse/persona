@@ -214,7 +214,8 @@ func TestCapabilityDecidesBeforeACard(t *testing.T) {
 		decided bool
 	}{
 		{"web read", card("by-main", proto.IxPermission, "WebFetch", `{"url":"https://example.com"}`), true},
-		{"report", card("by-main", proto.IxPermission, "mcp__persona__report_to_supervisor", `{}`), true},
+		{"report", card("by-main", proto.IxPermission, "mcp__persona__a2a_report", `{}`), true},
+		{"report with no supervisor", card("by-main", proto.IxPermission, "mcp__persona__report_to_supervisor", `{}`), false},
 		{"read-only command", card("by-main", proto.IxPermission, "Bash", `{"command":"ls"}`), true},
 		{"write", card("by-main", proto.IxPermission, "Edit", `{"file_path":"a.go"}`), false},
 		{"plan", card("by-main", proto.IxPlan, "ExitPlanMode", `{}`), false},
