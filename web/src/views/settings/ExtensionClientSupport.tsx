@@ -8,7 +8,7 @@ export function ExtensionClientSupport({ clients, compact }: { clients?: readonl
   const names = PLATFORMS.filter((platform) => clients.includes(platform)).map((platform) => t(`settings-extensions.client_${platform}`));
   const text = names.length === 1 && clients.length === 1
     ? t("settings-extensions.client_only", { platform: names[0] })
-    : formatList(names);
+    : formatList(names, { type: "unit", style: "short" });
   const badge = text ? <Pill wrap>{text}</Pill> : null;
   if (compact) return badge;
   return (
