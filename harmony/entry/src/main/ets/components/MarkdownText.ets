@@ -565,7 +565,7 @@ export struct MarkdownText {
     const rawSource = this.original || this.text;
     const extractSlots = this.extractTranslationSlots;
     const source = !this.ownMessage && !this.compact && !extractSlots ? rewriteMathMarkdown(rawSource) : rawSource;
-    const entries = this.streaming && !extractSlots ? this.cache.update(source) : undefined;
+    const entries = this.streaming && !extractSlots ? this.cache.update(source, true) : undefined;
     const parsed = entries ? entries.map((entry: KeyedMarkdownBlock) => entry.block) :
       this.documents ? this.documents.parse(source, extractSlots) : parseMarkdown(source, extractSlots);
     const keys = new Map<MarkdownBlock, string>();

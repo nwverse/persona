@@ -675,6 +675,7 @@ func New(o Options) *Service {
 	// saved's legacy untyped ports, until #15222 types them; a new module takes typed ports through its NewModule.
 	reg.Register(saved.NewModule(func() any { return s.store() }, s.event))
 	reg.Register(externalSourceRoutes{service: s})
+	reg.Register(externalWatchRoutes{service: s})
 	reg.Register(integrationRoutes{s: s})
 	s.resourceRoutes()
 	s.repositoryRoutes()

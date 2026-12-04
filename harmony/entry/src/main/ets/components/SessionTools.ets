@@ -36,6 +36,21 @@ import { FileEditSheet } from './FileEditSheet';
 import { RichFileContentView } from './RichFileContentView';
 import { PersonaEmptyState } from './PersonaEmptyState';
 import { defaultZipFileName, fileOperationProgressRatio } from '../core/RemoteFileEdit';
+import type {
+  HarmonyCodeIntelLanguage,
+  HarmonyCodeIntelStatus,
+  HarmonyCodeIntelSymbol
+} from '../core/CodeIntelligence';
+import {
+  buildCodeIntelFileQueryBody,
+  codeIntelQueryPath,
+  codeIntelStatusPath,
+  EVENT_CODE_INTELLIGENCE_CHANGED,
+  parseHarmonyCodeIntelStatus,
+  parseHarmonyCodeIntelSymbols,
+  summarizeHarmonyCodeIntelStatus,
+  supportsCodeIntelligenceFeature
+} from '../core/CodeIntelligence';
 
 const TRANSFER_LIMIT: number = 32 * 1024 * 1024;
 
@@ -126,6 +141,15 @@ export struct SessionTools {
   @Local previewInput: string = '';
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private pressedTerminalKey: string = '';
+  @Local private codeIntelStatus: HarmonyCodeIntelStatus | undefined = undefined;
+  @Local private codeIntelSheetOpen: boolean = false;
+  @Local private codeIntelSymbols: HarmonyCodeIntelSymbol[] = [];
+  @Local private codeIntelSymbolsBusy: boolean = false;
+  @Local private codeIntelSymbolsNotice: string = '';
+  @Local private codeIntelOutlineVisible: boolean = false;
+  private codeIntelStatusSeq: number = 0;
+  private codeIntelSymbolsSeq: number = 0;
+  private stopCodeIntelEvents: (() => void) | undefined = undefined;
   private previewCopies: FilePreviewCopy[] = [];
   private folderScroller:Scroller = new Scroller();
   private folderPlacement:string = '';
@@ -146,6 +170,14 @@ export struct SessionTools {
   }
 
   aboutToAppear(): void {
+    this.stopCodeIntelEvents = this.model.observeEvents((raw: string): void => {
+      try {
+        const event = Wire.parse(raw);
+        if (Wire.text(event, 'type') === EVENT_CODE_INTELLIGENCE_CHANGED) {
+          void this.loadCodeIntelStatus();
+        }
+      } catch (_) {}
+    });
     this.bindWorkspace();
     if (this.initialFile) { this.fileOpen = true; this.workspace.openFile(this.initialFile, this.initialFile.split('/').pop() || this.initialFile); }
   }
@@ -171,16 +203,103 @@ export struct SessionTools {
     this.fileEditBusy = false; this.pickerBusy = false; this.previewBusy = false; this.transferError = '';
     this.previewPathDraft = '/'; this.previewInput = ''; this.terminalInput = '';
     this.previewPixels?.release(); this.previewPixels = undefined;
+    this.codeIntelStatusSeq++;
+    this.codeIntelStatus = undefined;
+    this.resetCodeIntelOutline();
     this.onWorkspaceReady(this.workspace);
+    void this.loadCodeIntelStatus();
   }
 
   aboutToDisappear(): void {
+    this.stopCodeIntelEvents?.();
+    this.stopCodeIntelEvents = undefined;
+    this.codeIntelStatusSeq++;
+    this.codeIntelSymbolsSeq++;
     this.setToolInputFocus('path', false);
     this.setToolInputFocus('query', false);
     this.setToolInputFocus('terminal', false);
     this.workspace.hide();
     this.previewPixels?.release(); this.previewPixels = undefined;
     this.onWorkspaceReady(undefined);
+  }
+
+  private resetCodeIntelOutline(): void {
+    this.codeIntelSymbolsSeq++;
+    this.codeIntelSymbolsBusy = false;
+    this.codeIntelOutlineVisible = false;
+    this.codeIntelSymbols = [];
+    this.codeIntelSymbolsNotice = '';
+  }
+
+  private async loadCodeIntelStatus(): Promise<void> {
+    const owner = this.model;
+    const machineId = owner.selected.machine || owner.mainMachineId;
+    if (!machineId || (!owner.connected && !owner.demo)) {
+      this.codeIntelStatusSeq++;
+      this.codeIntelStatus = undefined;
+      return;
+    }
+    if (!owner.demo && !supportsCodeIntelligenceFeature(owner.features)) {
+      this.codeIntelStatusSeq++;
+      this.codeIntelStatus = undefined;
+      return;
+    }
+    const seq = ++this.codeIntelStatusSeq;
+    const generation = owner.connectionGeneration();
+    const scope = owner.scope();
+    try {
+      const raw = await owner.repo().call(codeIntelStatusPath(machineId));
+      if (seq !== this.codeIntelStatusSeq || owner !== this.model || !owner.owns(generation, scope)) return;
+      this.codeIntelStatus = parseHarmonyCodeIntelStatus(raw);
+    } catch (_) {
+      if (seq === this.codeIntelStatusSeq && owner === this.model && owner.owns(generation, scope)) {
+        this.codeIntelStatus = undefined;
+      }
+    }
+  }
+
+  private async toggleFileSymbolsOutline(): Promise<void> {
+    if (this.codeIntelOutlineVisible) {
+      this.resetCodeIntelOutline();
+      return;
+    }
+    const owner = this.model;
+    const machineId = owner.selected.machine || owner.mainMachineId;
+    const filePath = this.workspace.selectedFile;
+    if (!machineId || !filePath || this.codeIntelSymbolsBusy) return;
+    this.codeIntelOutlineVisible = true;
+    this.codeIntelSymbolsBusy = true;
+    this.codeIntelSymbolsNotice = '';
+    this.codeIntelSymbols = [];
+    const seq = ++this.codeIntelSymbolsSeq;
+    const generation = owner.connectionGeneration();
+    const scope = owner.scope();
+    try {
+      const body = buildCodeIntelFileQueryBody(
+        filePath,
+        this.workspace.cwd || '',
+        this.workspace.selectedFileRevision || ''
+      );
+      const raw = await owner.repo().requestDirect(codeIntelQueryPath(machineId, 'symbols'), 'POST', body, 35000);
+      if (seq !== this.codeIntelSymbolsSeq || owner !== this.model || !owner.owns(generation, scope) || this.workspace.selectedFile !== filePath) return;
+      const reply = parseHarmonyCodeIntelSymbols(raw);
+      this.codeIntelSymbols = reply.symbols;
+      if (reply.warming) {
+        this.codeIntelSymbolsNotice = tr('code_intel_warming');
+      } else if (reply.no_server) {
+        this.codeIntelSymbolsNotice = tr('code_intel_no_server').replace('{lang}', reply.no_server);
+      } else if (reply.symbols.length === 0) {
+        this.codeIntelSymbolsNotice = tr('code_intel_symbols_empty');
+      }
+    } catch (error) {
+      if (seq === this.codeIntelSymbolsSeq && owner === this.model && owner.owns(generation, scope) && this.workspace.selectedFile === filePath) {
+        this.codeIntelSymbolsNotice = trError(error instanceof Error ? error.message : 'failed');
+      }
+    } finally {
+      if (seq === this.codeIntelSymbolsSeq && owner === this.model && owner.owns(generation, scope)) {
+        this.codeIntelSymbolsBusy = false;
+      }
+    }
   }
 
   @Monitor('model.selected') selectedChanged(): void {
@@ -193,13 +312,27 @@ export struct SessionTools {
     this.bindWorkspace();
   }
 
-  @Monitor('model.connected') connectionChanged(): void {
-    if (this.model.connected) this.workspace.onConnected();
-    else this.workspace.onDisconnected();
+  @Monitor('model.connected', 'model.features') connectionChanged(): void {
+    if (this.model.connected) {
+      this.workspace.onConnected();
+      void this.loadCodeIntelStatus();
+    } else {
+      this.workspace.onDisconnected();
+      this.codeIntelStatusSeq++;
+      this.codeIntelStatus = undefined;
+      this.resetCodeIntelOutline();
+    }
+  }
+
+  @Monitor('workspace.selectedFile') selectedFileChanged(): void {
+    this.resetCodeIntelOutline();
   }
 
   @Monitor('fileOpen') fileSheetChanged(): void {
-    if (!this.fileOpen) this.workspace.closeFile();
+    if (!this.fileOpen) {
+      this.resetCodeIntelOutline();
+      this.workspace.closeFile();
+    }
   }
 
   @Monitor('gitSheetOpen') gitSheetChanged(): void {
@@ -1224,9 +1357,152 @@ export struct SessionTools {
     return {};
   }
 
+  @Builder codeIntelHeaderPill() {
+    if (this.codeIntelStatus) {
+      Row({ space: Tokens.spaceXs }) {
+        Button({ type: ButtonType.Capsule }) {
+          Row({ space: Tokens.spaceXs }) {
+            SymbolGlyph($r('sys.symbol.square_stack_3d'))
+              .fontSize('13vp')
+              .fontColor([this.codeIntelStatus.available ? Colors.ai : Colors.secondary])
+              .accessibilityLevel('no')
+            Text(
+              this.codeIntelStatus.available
+                ? tr('code_intel_pill_ready')
+                    .replace('{name}', summarizeHarmonyCodeIntelStatus(this.codeIntelStatus).providerLabel || tr('code_intel_badge'))
+                    .replace('{count}', String(summarizeHarmonyCodeIntelStatus(this.codeIntelStatus).readyLanguages))
+                : tr('code_intel_pill_unavailable')
+            )
+              .fontSize(Tokens.typeSize('caption', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontFeature(Tokens.tabularNumerals)
+              .fontColor(this.codeIntelStatus.available ? Colors.ai : Colors.secondary)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+        }
+        .constraintSize({ minHeight: Tokens.controlBar })
+        .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+        .backgroundColor(this.codeIntelStatus.available ? Colors.aiWash : Colors.control)
+        .onClick(() => {
+          Haptics.selection();
+          this.codeIntelSheetOpen = true;
+        })
+        .id('session.files.code_intel.pill')
+      }
+      .width('100%')
+      .padding({ left: this.paneHorizontalPadding(), right: this.paneHorizontalPadding(), bottom: Tokens.spaceXs })
+    }
+  }
+
+  @Builder codeIntelInfoSheet() {
+    Column({ space: Tokens.spaceM }) {
+      Row({ space: Tokens.spaceS }) {
+        Text(tr('code_intel_sheet_title'))
+          .fontSize(Tokens.typeSize('pageTitle', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('pageTitle'))
+          .maxFontScale(Tokens.typeMaxScale('pageTitle'))
+          .fontWeight(FontWeight.Bold)
+          .fontColor(Colors.ink)
+          .layoutWeight(1)
+        Button(tr('close'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .backgroundColor(Colors.control)
+          .fontColor(Colors.ink)
+          .fontSize(Tokens.typeSize('caption', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .onClick(() => { this.codeIntelSheetOpen = false; })
+          .id('session.files.code_intel.close')
+      }
+      .width('100%')
+
+      if (this.codeIntelStatus) {
+        if (!this.codeIntelStatus.available) {
+          Text(tr(summarizeHarmonyCodeIntelStatus(this.codeIntelStatus).reasonKey))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.secondary)
+            .width('100%')
+        } else {
+          Column({ space: Tokens.spaceXs }) {
+            Text(tr('code_intel_provider_label'))
+              .fontSize(Tokens.typeSize('caption', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontWeight(600)
+              .fontColor(Colors.secondary)
+            Text(summarizeHarmonyCodeIntelStatus(this.codeIntelStatus).providerLabel +
+              (this.codeIntelStatus.extension ? ' (' + this.codeIntelStatus.extension + ')' : ''))
+              .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('bodyUi'))
+              .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .fontColor(Colors.ink)
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+
+          if (this.codeIntelStatus.capabilities.length > 0) {
+            Column({ space: Tokens.spaceXs }) {
+              Text(tr('code_intel_capabilities_label'))
+                .fontSize(Tokens.typeSize('caption', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontWeight(600)
+                .fontColor(Colors.secondary)
+              Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+                ForEach(this.codeIntelStatus.capabilities, (cap: string) => {
+                  PersonaStatusPill({ label: cap, tone: 'ai' })
+                }, (cap: string) => cap)
+              }
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
+          }
+
+          if (this.codeIntelStatus.languages.length > 0) {
+            Column({ space: Tokens.spaceXs }) {
+              Text(tr('code_intel_languages_label'))
+                .fontSize(Tokens.typeSize('caption', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontWeight(600)
+                .fontColor(Colors.secondary)
+              ForEach(this.codeIntelStatus.languages, (lang: HarmonyCodeIntelLanguage) => {
+                Row({ space: Tokens.spaceS }) {
+                  Text(lang.lang + (lang.binary ? ' · ' + lang.binary : ''))
+                    .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('secondary'))
+                    .maxFontScale(Tokens.typeMaxScale('secondary'))
+                    .fontColor(Colors.ink)
+                    .layoutWeight(1)
+                  PersonaStatusPill({
+                    label: tr('code_intel_lang_' + lang.status),
+                    tone: lang.status === 'ok' ? 'unread' : lang.status === 'missing' ? 'working' : 'neutral'
+                  })
+                }
+                .width('100%')
+              }, (lang: HarmonyCodeIntelLanguage) => lang.lang + ':' + lang.status)
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
+          }
+        }
+      }
+    }
+    .width('100%')
+    .padding(Tokens.page)
+    .alignItems(HorizontalAlign.Start)
+    .id('session.files.code_intel.sheet')
+  }
+
   @Builder fileView() {
     Column() {
       this.folderBar()
+      this.codeIntelHeaderPill()
       if (this.workspace.trashUndo.length && this.workspace.canEditFiles()) Row({ space: Tokens.gap }) {
         Text(tr('session_tools_trashed_count').replace('{count}', String(this.workspace.trashUndo.length)))
           .fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
@@ -1399,6 +1675,15 @@ export struct SessionTools {
       Column() {}
         .width(0).height(0)
         .bindSheet($$this.textEditSheetOpen, this.textFileEditSheet(), { height: SheetSize.LARGE, showClose: false })
+
+      Column() {}
+        .width(0).height(0)
+        .bindSheet($$this.codeIntelSheetOpen, this.codeIntelInfoSheet(), {
+          height: SheetSize.MEDIUM,
+          showClose: false,
+          dragBar: true,
+          backgroundColor: Colors.sheetBackground
+        })
     }.width('100%').height('100%').backgroundColor(this.phoneSheetHeight !== SheetSize.LARGE ? Colors.listBackground : Colors.canvas)
   }
 
@@ -1558,6 +1843,18 @@ export struct SessionTools {
             })
             .id('session.files.viewer.cas_edit')
         }
+        if (this.codeIntelStatus?.available && this.codeIntelStatus.capabilities.includes('symbols') && this.workspace.selectedFileIsText && this.workspace.selectedFile) {
+          Button(tr('code_intel_symbols_action'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: Tokens.controlBar })
+            .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+            .backgroundColor(this.codeIntelOutlineVisible ? Colors.action : Colors.control)
+            .fontColor(this.codeIntelOutlineVisible ? Colors.onAction : Colors.ai)
+            .fontSize(Tokens.typeSize('caption', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .onClick(() => { Haptics.selection(); void this.toggleFileSymbolsOutline(); })
+            .id('session.files.viewer.symbols')
+        }
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('download')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('download', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('download')).bindTips(tr('download')).enabled(!!this.workspace.selectedFile).onClick(() => this.saveDownload())
         if (!this.workspace.selectedFileIsText && this.workspace.selectedFile && this.model.features.includes('file_download'))
           Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('session_tools_preview_file')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('session_tools_preview_file', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('session_tools_preview_file')).bindTips(tr('session_tools_preview_file')).enabled(!this.previewBusy && !this.pickerBusy)
@@ -1576,6 +1873,52 @@ export struct SessionTools {
         (this.workspace.selectedFileMime ? ' · ' + this.workspace.selectedFileMime : ''))
         .fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.isCompact)).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary).maxLines(2)
       if (this.workspace.fileError) Text(trError(this.workspace.fileError)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact)).fontColor(Colors.danger)
+      if (this.codeIntelOutlineVisible) {
+        Column({ space: Tokens.spaceXs }) {
+          Text(tr('code_intel_symbols_title'))
+            .fontSize(Tokens.typeSize('caption', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontWeight(600)
+            .fontColor(Colors.secondary)
+          if (this.codeIntelSymbolsBusy) {
+            LoadingProgress().width(20).height(20)
+          } else if (this.codeIntelSymbolsNotice) {
+            Text(this.codeIntelSymbolsNotice)
+              .fontSize(Tokens.typeSize('caption', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+          } else {
+            ForEach(this.codeIntelSymbols.slice(0, 30), (sym: HarmonyCodeIntelSymbol, idx: number) => {
+              Row({ space: Tokens.spaceXs }) {
+                Text('  '.repeat(Math.min(sym.depth, 4)) + sym.name)
+                  .fontSize(Tokens.typeSize('caption', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontFamily('monospace')
+                  .fontColor(Colors.ink)
+                  .layoutWeight(1)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text(sym.kind + ' :' + String(sym.line))
+                  .fontSize(Tokens.typeSize('badge', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('badge'))
+                  .maxFontScale(Tokens.typeMaxScale('badge'))
+                  .fontFeature(Tokens.tabularNumerals)
+                  .fontColor(Colors.secondary)
+              }
+              .width('100%')
+            }, (sym: HarmonyCodeIntelSymbol, idx: number) => sym.name + ':' + String(sym.line) + ':' + String(idx))
+          }
+        }
+        .width('100%')
+        .padding(Tokens.spaceM)
+        .backgroundColor(Colors.surface)
+        .borderRadius(Tokens.radiusControl)
+        .alignItems(HorizontalAlign.Start)
+        .id('session.files.viewer.symbols_panel')
+      }
       if (this.transferError) Text(this.transferError).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact)).fontColor(Colors.danger)
       if (this.workspace.fileReadBusy) LoadingProgress().layoutWeight(1).width(Tokens.touch).height(Tokens.touch)
       else {
