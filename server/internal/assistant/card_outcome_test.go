@@ -303,19 +303,23 @@ func TestCardAnswererIsRecorded(t *testing.T) {
 			done <- r
 		}()
 		// Open once it is kept (a card being persisted takes no answer yet).
-		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-			if ix, open := ft.s.openForAnswer(id); open {
-				return done, ix.CreatedAt
-			}
+		var created time.Time
+		var ended *proto.Resolution
+		waitForCondition(t, 10*time.Second, id+" to open", func() bool {
 			select {
 			case r := <-done:
-				t.Fatalf("%s ended before it was answered: %+v", id, r)
+				ended = &r
+				return true
 			default:
 			}
-			if time.Now().After(deadline) {
-				t.Fatalf("%s did not open (pending %d)", id, len(ft.s.pendingInteractions()))
-			}
+			ix, open := ft.s.openForAnswer(id)
+			created = ix.CreatedAt
+			return open
+		})
+		if ended != nil {
+			t.Fatalf("%s ended before it was answered: %+v", id, *ended)
 		}
+		return done, created
 	}
 	resolve := func(id, body string, header map[string]string) int {
 		t.Helper()
