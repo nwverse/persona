@@ -1,4 +1,4 @@
-Record a supervision verdict. accepted closes after delivery gate; user_check waits for owner Pass. accepted(done): list each done_when in checks (evidence/artifacts). Uncovered scope: needs_user or deferred_scope + follow_up_todo_id. Confirm findings(verdict=findings) first. needs_user: headline, recommend, why_owner, options, cost_of_waiting; parked: reason, waiting_on, evidence. Non-main reviewers: accept/cancel only. Rules: persona-work references/task-review.md.{{template "shared/mcp_language" .}}
+Review done_when. accepted: delivery gate, checks/evidence; user_check waits for owner Pass. Uncovered scope: needs_user or deferred_scope + follow_up_todo_id. Confirm findings first. needs_user: headline/recommend/why_owner/options/cost_of_waiting; parked: reason/waiting_on/evidence. Non-main: accept/cancel. Rules: persona-work references/task-review.md.{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
 
 ```json
 {

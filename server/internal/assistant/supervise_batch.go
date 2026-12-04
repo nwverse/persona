@@ -73,7 +73,7 @@ func supervisionBatchImmediate(g superviseSignal) bool {
 	case sigReview:
 		return g.TaskResultID != ""
 	case sigIdle:
-		return g.Handoff
+		return g.Handoff || g.supervisorFollowUp()
 	case sigStalled:
 		return g.reportedBlock()
 	case sigAgentSendReplies:

@@ -1401,3 +1401,7 @@ Pre-upgrade active parks lack a comparable snapshot and retain their old budget 
   authorizations and delegation can answer it, keep owner-only scope in the binding the reviewer cannot change, and put
   the direction, task, computer, exact command and wait on the card's first screen. `userApproval` scans the card's
   text, so a task's own words ("waiting for a reply") must not decide a command's scope.
+
+## Worker follow-up after owner verification
+
+Owner verification freezes acceptance, not new supervisor instructions. Use the persisted assignment ledger to identify fresh work, preserve the existing owner check, and keep its stopped-worker wake separate from routine reminders. A transport receipt must only acknowledge a worker report after durable admission; retry the same report identity across reconnects. The node-local transport spool is not authoritative task state and must be excluded from Hub rollback.
