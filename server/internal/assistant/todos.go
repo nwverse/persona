@@ -628,7 +628,7 @@ func (s *Service) todosPushSoon() {
 // linksChanged: which todo an agent works for changed (or a todo's title, or whether it is done): the hub is told
 // (the snapshot's TodoReport: it pushes the session lists that look different now) and the herdr marks follow.
 func (s *Service) linksChanged(ctx context.Context) {
-	s.mcpChanges.notify()
+	s.mcpChanges.Notify()
 	s.taskPlanApproval()
 	s.publish(context.WithoutCancel(ctx))
 	s.syncLinkedTodoTokens()
@@ -651,10 +651,18 @@ func (s *Service) quietTask(ctx context.Context, origin string) bool {
 // apps; db.ErrTodoNotFound when it is not there. The DELETE route and the code that must take back a todo it just
 // made (a topic that turned out to be taken, the lark module's thread_open.go) both go through it.
 func (s *Service) removeTodo(ctx context.Context, id string) error {
-	return s.removeTodoChecked(ctx, id, nil)
+	return s.removeTodoCheckedOpts(ctx, id, nil, true)
+}
+
+func (s *Service) removeTodoRollback(ctx context.Context, id string) error {
+	return s.removeTodoCheckedOpts(ctx, id, nil, false)
 }
 
 func (s *Service) removeTodoChecked(ctx context.Context, id string, check func(Todo) error) error {
+	return s.removeTodoCheckedOpts(ctx, id, check, true)
+}
+
+func (s *Service) removeTodoCheckedOpts(ctx context.Context, id string, check func(Todo) error, recordReplenishDelete bool) error {
 	var staleChecked []TodoAgent
 	var staleGone bool
 	if pre, ok := s.todoNow(id); ok {
@@ -717,6 +725,9 @@ func (s *Service) removeTodoChecked(ctx context.Context, id string, check func(T
 	if goneSnap != nil {
 		s.todoGonePersist(goneSnap)
 		s.forgetLocalTodoCategory(id)
+		if recordReplenishDelete {
+			s.recordAutopullReplenishTodoDeleted(ctx, *goneSnap, s.autopullNow())
+		}
 	}
 	s.dismissAgentSendReplyWaitsForTodo("", id, time.Now())
 	s.linksChanged(ctx)
