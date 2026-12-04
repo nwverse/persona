@@ -937,6 +937,7 @@ push.grading         POST /api/v1/push/grading/preview
 -                    POST /api/v1/recordings/{id}/photos
 -                    POST /api/v1/recordings/{id}/segments
 -                    POST /api/v1/recordings/{id}/speakers
+-                    POST /api/v1/recordings/{id}/stop
 -                    POST /api/v1/resources/{action}
 -                    POST /api/v1/saved-agent-searches
 agents.control       POST /api/v1/sessions

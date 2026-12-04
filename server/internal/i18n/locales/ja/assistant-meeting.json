@@ -44,6 +44,7 @@
   "not_hub": "この会議はデバイス上で文字起こししています。ハブに音声を送信することはできません。",
   "transcription_final": "この会議の最終的な文字起こしが始まったため、音声はこれ以上追加できません。",
   "audio_full": "この会議の音声が上限に達しました。音声は追加できません。",
+  "recording_stopped": "この会議は停止されたため、終了後の音声は追加できません。",
   "bad_audio": "音声が正しくありません。有効な開始時刻を指定し、16 kHzのモノラルPCM16音声を送信してください。",
   "bad_transcription_mode": "meeting_transcription_defaultはdeviceまたはhubにしてください。",
   "bad_glossary": "meeting_glossaryは文字列のリストにしてください。最大200語、各語は40文字以内です。",
