@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -214,6 +215,8 @@ type extensions struct {
 	dir      string      // the hub's data directory
 	root     string      // where the extensions are kept: <dir>/extensions (extensionsRoot)
 	reg      *extension.Registry
+	// loadFailed records that reg.Load failed at startup so installed extension settings cannot be trusted.
+	loadFailed atomic.Bool
 	// logf is the hub's log, each line about an extension kept with its log too; journal only the hub's (the host's
 	// lines reach the extension's log through its Observe).
 	logf, journal func(string, ...any)
@@ -623,6 +626,7 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 		reg.HoldModule(string(m.ID), !h.modules().On(string(m.ID)))
 	}
 	loadErr := reg.Load(ctx)
+	ps.loadFailed.Store(loadErr != nil)
 	if loadErr != nil {
 		h.logf("plugins: %v", loadErr)
 		// Without every extension read, the computers' Agents would lose the skills of those that were not: none are
