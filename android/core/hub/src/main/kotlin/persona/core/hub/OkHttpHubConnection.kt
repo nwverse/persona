@@ -149,6 +149,7 @@ class OkHttpHubConnection(
      * (Cancelling an emit that waits on a slow subscriber is not an option: it breaks the flow, the collector fails.)
      */
     private val deliveryBudget = BacklogBudget()
+    private val lastOverloadedSocket = AtomicLong()
     private data class Delivery(val socket: Long, val event: ServerEvent, val cost: Long)
     private val outgoing = Channel<Delivery>(Channel.UNLIMITED).also { queue ->
         scope.launch {
@@ -757,8 +758,11 @@ class OkHttpHubConnection(
                     }
                     val cost = (text.length * 2L).coerceAtLeast(16 * 1024L)
                     if (!inputBudget.reserve(cost)) {
-                        if (canReplayOverflow.get()) {
-                            if (inputFull.compareAndSet(false, true)) messages.trySend(Signal.Failed(HubFailure(HubError.Transport)))
+                        if (canReplayOverflow.get() && cost <= MAX_BACKLOG_COST / 2) {
+                            if (inputFull.compareAndSet(false, true)) {
+                                lastOverloadedSocket.accumulateAndGet(socketNumber, ::maxOf)
+                                messages.trySend(Signal.Failed(HubFailure(HubError.Transport)))
+                            }
                             return
                         }
                         readerWaiting.set(true)
@@ -933,6 +937,12 @@ class OkHttpHubConnection(
                 break
             }
         }
+        suspend fun refreshVisibleSnapshots() {
+            val cost = 16 * 1024L
+            deliveryWaiting.set(true)
+            try { deliveryBudget.awaitReserve(cost) } finally { deliveryWaiting.set(false); received() }
+            outgoing.trySend(Delivery(socketNumber, ErrorEvent(code = SocketSnapshot.RefreshVisible), cost)).getOrThrow()
+        }
         try {
             for (signal in messages) when (signal) {
                 Signal.Open -> {
@@ -967,6 +977,11 @@ class OkHttpHubConnection(
                         _failure.value = null
                         publishState(ConnectionState.Online)
                     }
+                    val previous = lastOverloadedSocket.get()
+                    if (previous in 1L until socketNumber) {
+                        refreshVisibleSnapshots()
+                        lastOverloadedSocket.compareAndSet(previous, 0)
+                    }
                 }
                 is Signal.ProbeResult -> {
                     _weakNetwork.value = !signal.timely
@@ -983,10 +998,7 @@ class OkHttpHubConnection(
                 Signal.Oversized -> {
                     if (!receivedHello) throw HubFailure(HubError.Protocol, code = SocketSnapshot.HelloTooLarge, retryable = false)
                     _failure.value = HubFailure(HubError.Protocol, code = SocketSnapshot.FrameUnavailable)
-                    val cost = 16 * 1024L
-                    deliveryWaiting.set(true)
-                    try { deliveryBudget.awaitReserve(cost) } finally { deliveryWaiting.set(false); received() }
-                    outgoing.trySend(Delivery(socketNumber, ErrorEvent(code = SocketSnapshot.RefreshVisible), cost)).getOrThrow()
+                    refreshVisibleSnapshots()
                     eventStream = null
                     freshStream = null
                     oversizedQueued.set(false)
@@ -996,7 +1008,8 @@ class OkHttpHubConnection(
                     val previousSeq = lastEventSeq.get()
                     suspend fun deliver(event: ServerEvent) {
                         if (!deliveryBudget.reserve(signal.cost)) {
-                            if (canReplayOverflow.get() && event !is Hello) {
+                            if (canReplayOverflow.get() && event !is Hello && signal.cost <= MAX_BACKLOG_COST / 2) {
+                                lastOverloadedSocket.accumulateAndGet(socketNumber, ::maxOf)
                                 lastEventSeq.set(previousSeq)
                                 throw HubFailure(HubError.Transport)
                             }

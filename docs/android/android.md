@@ -827,7 +827,9 @@ reports a non-retryable protocol failure.
 
 The two queue budgets are 8 MiB apiece. Overflow can restart a socket after the hub confirms per-device notification
 replay in its hello and Android sends its feature advertisement. A replay in progress uses backpressure through the
-advertised broadcast sequence, so a stalled subscriber can drain accepted events before replay continues. Legacy peers
+advertised broadcast sequence, so a stalled subscriber can drain accepted events before replay continues. A valid frame
+that needs more than half a stage's budget waits for room. After an overload, Android also refreshes the visible HTTP
+windows once to recover per-socket snapshots outside the broadcast log. Legacy peers
 also use backpressure. If an older hub nevertheless sends a text message larger than 4 MiB, OkHttp has already
 constructed that string; Android skips JSON parsing, clears resumability and requests refreshed visible state. The
 sender-side cap protects the allocation before OkHttp's callback when the hub supports the upgrade feature.

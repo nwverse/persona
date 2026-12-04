@@ -229,6 +229,7 @@ class HubRestartTest {
             val received = mutableListOf<Long>()
             var snapshot: String? = null
             var visible = 0L
+            var refreshes = 0
             val collector = CoroutineScope(StandardTestDispatcher(fixture.scheduler)).launch {
                 fixture.connection.events.collect {
                     if (it is persona.core.contracts.InteractionResolvedEvent) {
@@ -241,6 +242,7 @@ class HubRestartTest {
                         snapshot = restored
                         visible = restored.toLong()
                     }
+                    if (it is persona.core.contracts.ErrorEvent && it.code == "ws_refresh_visible") refreshes++
                 }
             }
             try {
@@ -270,6 +272,7 @@ class HubRestartTest {
                 assertEquals(2, fixture.sockets.size)
                 assertEquals(last, fixture.connection.resumePoint?.second)
                 assertEquals(last, visible)
+                assertEquals(1, refreshes)
                 if (gap == 400) {
                     assertTrue(fixture.connection.resumed)
                     assertEquals((1L..last).toList(), received)
@@ -308,6 +311,37 @@ class HubRestartTest {
                 assertEquals(ConnectionState.Online, fixture.connection.state.value)
                 assertEquals(1, types.count { it == "ItemsEvent" })
             } finally { watcher.cancel() }
+        }
+    }
+
+    @Test fun aLegalFrameAtTheLimitWaitsForEarlierDeliveryInsteadOfReconnecting() = runBlocking {
+        Fixture().use { fixture ->
+            fixture.replayHello { 0 }
+            val socket = fixture.start()
+            val resume = kotlinx.coroutines.CompletableDeferred<Unit>()
+            var snapshots = 0
+            val collector = CoroutineScope(StandardTestDispatcher(fixture.scheduler)).launch {
+                fixture.connection.events.collect {
+                    if (it is persona.core.contracts.TodosEvent) resume.await()
+                    if (it is persona.core.contracts.ItemsEvent) snapshots++
+                }
+            }
+            try {
+                fixture.scheduler.runCurrent()
+                repeat(2) {
+                    socket.receive("""{"type":"todos"}""")
+                    fixture.scheduler.runCurrent()
+                }
+                val prefix = """{"type":"items","machine_id":"m","session_id":"s","items":[],"padding":""""
+                socket.receive(prefix + "a".repeat(4 * 1024 * 1024 - prefix.length - 2) + "\"}")
+                fixture.scheduler.runCurrent()
+                assertFalse(socket.cancelled)
+                resume.complete(Unit)
+                fixture.pump(100)
+                assertEquals(1, snapshots)
+                assertEquals(1, fixture.sockets.size)
+                assertEquals(ConnectionState.Online, fixture.connection.state.value)
+            } finally { collector.cancel() }
         }
     }
 
