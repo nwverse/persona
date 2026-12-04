@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/cronrule"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -831,7 +832,7 @@ func nextRun(t Task, after time.Time, loc *time.Location) time.Time {
 	at := after.In(loc)
 	for i := 0; i < 8; i++ {
 		wall := time.Date(at.Year(), at.Month(), at.Day()+i, hh, mm, 0, 0, time.UTC)
-		d := wallInstant(wall, loc)
+		d := cronrule.WallInstant(wall, loc)
 		if !d.After(after) {
 			continue
 		}
@@ -1041,7 +1042,7 @@ func (s *Service) toolScheduleFollowup(ctx context.Context, machine, sessionID s
 		return "", errors.New("prompt is required")
 	}
 	loc, now := s.location(ctx), time.Now()
-	var rule cronRule
+	var rule cronrule.Rule
 	if strings.TrimSpace(a.Cron) != "" {
 		if a.At != "" || a.Every != "" {
 			return "", errors.New("cron replaces at and every: give only one of them")
@@ -1062,8 +1063,8 @@ func (s *Service) toolScheduleFollowup(ctx context.Context, machine, sessionID s
 	}
 	var at time.Time
 	switch {
-	case rule.spec != nil:
-		at = rule.next(now, loc)
+	case !rule.IsZero():
+		at = rule.Next(now, loc)
 	case a.At != "":
 		var err error
 		if at, err = parseWhen(a.At, now, loc); err != nil {
@@ -1093,9 +1094,9 @@ func (s *Service) toolScheduleFollowup(ctx context.Context, machine, sessionID s
 		MachineID: machine, Space: space, Delivery: delivery, CreatedBy: "assistant", Internal: s.isInternalScheduleCaller(ctx, machine, sessionID), CreatedAt: now.UTC(), WakeOn: wakeOn}
 	var end time.Time
 	var hasUntil, clearUntil bool
-	if every > 0 || rule.spec != nil {
-		if rule.spec != nil {
-			t.Repeat, t.Cron, t.At = repeatCron, rule.expr, time.Time{}
+	if every > 0 || !rule.IsZero() {
+		if !rule.IsZero() {
+			t.Repeat, t.Cron, t.At = repeatCron, rule.Expr(), time.Time{}
 			rearm(Task{}, &t, now)
 		} else {
 			t.Repeat, t.EveryMinutes = repeatInterval, every
@@ -1140,8 +1141,8 @@ func (s *Service) toolScheduleFollowup(ctx context.Context, machine, sessionID s
 		applyAt := at
 		if fromCard {
 			task.CreatedAt = applyNow.UTC()
-			if rule.spec != nil {
-				applyAt = rule.next(applyNow, loc)
+			if !rule.IsZero() {
+				applyAt = rule.Next(applyNow, loc)
 				rearm(Task{}, &task, applyNow)
 			} else if every > 0 && a.At == "" {
 				applyAt = applyNow.Add(time.Duration(every) * time.Minute)
@@ -1186,7 +1187,7 @@ func (s *Service) toolScheduleFollowup(ctx context.Context, machine, sessionID s
 			return "", saveErr
 		}
 		s.broadcastSchedule()
-		if rule.spec != nil {
+		if !rule.IsZero() {
 			return fmt.Sprintf("Scheduled %s on %s, the first %s; %s. It repeats by itself: don't schedule the next run from a run.",
 				task.ID, cronReply(rule, loc, applyNow), until(applyAt), pushText(task)) + stopsAt(task, loc), nil
 		}
@@ -1234,7 +1235,7 @@ func (s *Service) toolScheduleFollowup(ctx context.Context, machine, sessionID s
 // told so, nothing is scheduled (#4792), unless this conversation deleted it itself (#9090). A one-off given a cron rule (`cron`, zero spec for none) runs on it from now on (subject to owner consent). ok is false when this conversation's latest run isn't one of the task's
 // (rawPrompt is what was asked, before stripScheduleHeader), or the title and prompt are another task's. A one-off
 // given wakeOn waits for a reply again and stays a one-off; one asked without it no longer waits (schedule_wake_on.go).
-func (s *Service) scheduleOwn(ctx context.Context, machine, sessionID, title, rawPrompt, prompt, atArg string, at time.Time, every int, cron cronRule, userRequested bool, push, inbox *string, freshEachRun *bool, untilRaw json.RawMessage, launcher, model, effort, tier, todoID *string, delivery *TaskDelivery, hasDelivery bool, wakeOn *taskWakeOn) (string, bool, error) {
+func (s *Service) scheduleOwn(ctx context.Context, machine, sessionID, title, rawPrompt, prompt, atArg string, at time.Time, every int, cron cronrule.Rule, userRequested bool, push, inbox *string, freshEachRun *bool, untilRaw json.RawMessage, launcher, model, effort, tier, todoID *string, delivery *TaskDelivery, hasDelivery bool, wakeOn *taskWakeOn) (string, bool, error) {
 	if sessionID == "" {
 		return "", false, nil
 	}
@@ -1320,7 +1321,7 @@ func (s *Service) scheduleOwn(ctx context.Context, machine, sessionID, title, ra
 				t.ID, t.label(), ruleText(t, loc), next.In(loc).Format("01-02 15:04 Mon"), until(next))
 		default:
 			// Only within the app's range (checkTask); a longer one stays a one-off, and so does one waiting for a reply.
-			if d, ok := relative(atArg); effectiveEvery == 0 && cron.spec == nil && wakeOn == nil && ok && d >= minEvery*time.Minute && d <= maxEvery*time.Minute {
+			if d, ok := relative(atArg); effectiveEvery == 0 && cron.IsZero() && wakeOn == nil && ok && d >= minEvery*time.Minute && d <= maxEvery*time.Minute {
 				effectiveEvery = int(d.Minutes())
 			}
 			applyAt := at
@@ -1331,8 +1332,8 @@ func (s *Service) scheduleOwn(ctx context.Context, machine, sessionID, title, ra
 			}
 			t.At, t.Enabled = applyAt.UTC(), true
 			switch {
-			case cron.spec != nil:
-				t.Repeat, t.Cron, t.At = repeatCron, cron.expr, time.Time{}
+			case !cron.IsZero():
+				t.Repeat, t.Cron, t.At = repeatCron, cron.Expr(), time.Time{}
 				rearm(Task{}, &t, applyNow)
 				out = fmt.Sprintf("%s「%s」 now runs by itself on %s; the user sees it in Persona › 定时任务. "+ // i18n-ignore: model-facing, names the app's page as the replies beside it do
 					"Don't schedule its next run from now on.", t.ID, t.label(), cronReply(cron, loc, applyNow))
@@ -2281,10 +2282,10 @@ func checkTask(t *Task, now time.Time) error {
 			}
 			return err
 		}
-		if t.PageID != "" && r.gap() < pageRoutineMinMinutes {
+		if t.PageID != "" && r.Gap() < pageRoutineMinMinutes {
 			return errPageRoutineTooOften
 		}
-		t.Cron, t.Time, t.Weekdays, t.At, t.EveryMinutes = r.expr, "", nil, time.Time{}, 0
+		t.Cron, t.Time, t.Weekdays, t.At, t.EveryMinutes = r.Expr(), "", nil, time.Time{}, 0
 	default:
 		return fmt.Errorf("unknown repeat %q (once / daily / interval / cron)", t.Repeat)
 	}
@@ -2400,8 +2401,8 @@ func (s *Service) Run(ctx context.Context) {
 	go s.urgentLoop(ctx)                   // urgent calls' retries and reminders (urgent_call_loop.go)
 	go s.attentionLoop(ctx)                // the attention mode's end (attention.go)
 	go s.channelLoop(ctx)                  // the channels' runs that lost their watcher (channels.go)
-	go s.kbLoop(ctx)                       // the knowledge base (kb.go)
-	go s.kbHistoryLoop(ctx)                // importing chats' older history into it, off by default (kbhistory/history.go)
+	go s.knowledge.Loop(ctx)               // the knowledge base (kb.go)
+	go s.knowledge.HistoryLoop(ctx)        // importing chats' older history into it, off by default (kbhistory/history.go)
 	go s.memoryDreamLoop(ctx)              // consolidating assistant memory, off by default
 	go s.mainAutoRotateLoop(ctx)           // archiving idle main chats with a summary handoff, off by default
 	go s.memoryMergeLoop(ctx)              // telling the user what the node merged into the one memory (memory_merge.go)
@@ -2621,7 +2622,7 @@ func (s *Service) runDue(ctx context.Context, now time.Time) {
 			if t.ArmedAt.After(last) {
 				last = t.ArmedAt // switched on or given another expression since: a time before that was not missed
 			}
-			next := rule.next(last, loc)
+			next := rule.Next(last, loc)
 			if next.IsZero() || next.After(now) {
 				continue
 			}
@@ -2630,7 +2631,7 @@ func (s *Service) runDue(ctx context.Context, now time.Time) {
 			}
 			// The times missed while the hub was down count once, as the latest of them: a run every 30 minutes
 			// back after an hour runs once now rather than skip.
-			for n := rule.next(next, loc); !n.IsZero() && !n.After(now); n = rule.next(n, loc) {
+			for n := rule.Next(next, loc); !n.IsZero() && !n.After(now); n = rule.Next(n, loc) {
 				next = n
 			}
 			t.started(now) // saved before it starts, as a daily one
@@ -3001,7 +3002,7 @@ func (s *Service) runTaskTracked(t Task, due, now time.Time, manual, retried boo
 		}()
 	}
 	if kb {
-		t.kbDir = s.kb.dir // the hint names where the knowledge base is, not the default
+		t.kbDir = s.knowledge.Dir() // the hint names where the knowledge base is, not the default
 	}
 	t.wakeText = s.taskWakeText(ctx, t) // what answered in the chat it waited on (schedule_wake_on.go)
 	t, trainingDay := s.workoutPromptNow(ctx, t)
@@ -4275,9 +4276,9 @@ func (s *Service) tasksView(ctx context.Context, keep func(Task) bool) []Task {
 		t.SkipNextZone = "" // only the scheduler needs the zone in which the owner marked the skip
 		if t.Repeat == repeatCron {
 			if r, err := parseCron(t.Cron); err == nil {
-				t.CronText = r.text(lang)
+				t.CronText = r.Text(lang)
 				if t.Enabled {
-					t.NextRuns = r.nextRuns(now, loc, cronRuns)
+					t.NextRuns = r.NextRuns(now, loc, cronRuns)
 				}
 			}
 		}
@@ -4401,8 +4402,8 @@ func (s *Service) scheduleRoutes() {
 			return
 		}
 		loc := s.location(r.Context())
-		apierr.WriteJSON(w, map[string]any{"cron": rule.expr, "text": rule.text(s.requestLang(r)), "timezone": loc.String(),
-			"next_runs": rule.nextRuns(time.Now(), loc, cronRuns)})
+		apierr.WriteJSON(w, map[string]any{"cron": rule.Expr(), "text": rule.Text(s.requestLang(r)), "timezone": loc.String(),
+			"next_runs": rule.NextRuns(time.Now(), loc, cronRuns)})
 	})
 	s.handle("POST /api/v1/assistant/tasks", func(w http.ResponseWriter, r *http.Request) {
 		var raw map[string]json.RawMessage

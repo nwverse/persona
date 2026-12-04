@@ -14,13 +14,17 @@ import (
 
 // sessionPresence distinguishes a cached live row from an authoritatively confirmed
 // absence and an uncertain state (stale/unlisted connection, node probe failure, or
-// live node contradicting a lagging hub cache).
-type sessionPresence uint8
+// live node contradicting a lagging hub cache), as the facts it learned rather than a
+// numbered state. Neither fact, the zero value, is unknown.
+type sessionPresence struct {
+	listed bool // a live row for the session
+	absent bool // the session is confirmed gone
+}
 
-const (
-	sessionPresencePresent sessionPresence = iota
-	sessionPresenceMissing
-	sessionPresenceUnknown
+var (
+	sessionPresencePresent = sessionPresence{listed: true}
+	sessionPresenceMissing = sessionPresence{absent: true}
+	sessionPresenceUnknown = sessionPresence{}
 )
 
 // errAgentStateUnknown marks lookup and continuation errors where a session's presence

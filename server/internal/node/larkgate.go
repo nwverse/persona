@@ -26,10 +26,10 @@ import (
 //
 //   - only gated calls (and a few output filters): each call goes by its gate's rules (the first match: allow, confirm
 //     on the phone first with method, path and body on the card, or deny; none matching is confirmed); lark-cli's
-//     by its own risk level (larkcligate.go). Assistant bypass skips cards only for classified reads, ordinary
-//     writes, and calls allowed by configured or per-chat rules; explicit extension write confirmations,
-//     unconfigured Lark sends as the user, deletion and calls it cannot classify still ask. Non-Lark commands such as
-//     rm, git and tee remain outside this gate. Local redirect targets do not change a call's classification.
+//     by its own risk level (larkcligate.go). Assistant bypass skips cards only for classified reads and calls
+//     allowed by configured or per-chat rules; every other Lark write (#22539) and calls it cannot classify still
+//     ask. Non-Lark commands such as rm, git and tee remain outside this gate. Local redirect targets do not
+//     change a call's classification.
 //     Opaque execution requires confirmation when the
 //     command text names the CLI (including paths or interpreter code), or an expansion supplies
 //     a command name. A script file with no CLI name in the command text is outside this gate:
@@ -57,19 +57,22 @@ type larkCall struct {
 	relFile       bool // a relative @file body or query input, read from the conversation's directory (classifyLark, #8404)
 	queryUnknown  bool // execution-time stdin, expansion, or -G data cannot be bound to a query-confirmed grant
 	dataInQuery   bool // -G moved the parsed data argument to the query, leaving the actual request body empty
+	unverified    bool // call carried dynamic flags/paths, unsafe argument substitutions, or unverified remote/relative-file context
 }
 
 // larkVerdict: what the gate makes of a whole Bash command.
 type larkVerdict struct {
-	calls    []larkCall
-	deny     string // why the command is refused
-	other    bool   // something besides gated calls and filters: the usual permission flow decides
-	unsure   bool   // a command-word substitution prevents bypass and requires whole-command confirmation
-	unparsed bool   // the command could not be split into its parts at all
-	unknown  bool   // a CLI call or indirect execution could not be classified
-	dynamic  bool   // an expansion supplies an executable name
-	cliWrite bool   // a lark-cli call that is not a known read, even in a command the gate cannot follow
-	unread   []int  // gates (indexes in the config's Gates) called in a way the gate could not read
+	calls                    []larkCall
+	deny                     string // why the command is refused
+	other                    bool   // something besides gated calls and filters: the usual permission flow decides
+	unsure                   bool   // a command-word substitution prevents bypass and requires whole-command confirmation
+	unparsed                 bool   // the command could not be split into its parts at all
+	unknown                  bool   // a CLI call or indirect execution could not be classified
+	dynamic                  bool   // an expansion supplies an executable name
+	cliWrite                 bool   // a lark-cli call that is not a known read, even in a command the gate cannot follow
+	unread                   []int  // gates (indexes in the config's Gates) called in a way the gate could not read
+	nonCallMentionsGateOrCLI bool   // any non-call segment, assignment, redirect or wrapper mentions lark-cli or a gate
+	executableEnv            bool   // an untrusted executable-loading environment assignment (PATH, LD_*, etc.) appeared
 }
 
 // larkGate decides an assistant Bash call (see the top of the file); nil leaves it to the usual permission flow.
@@ -222,7 +225,7 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 					"或者用 -o 写到 /tmp。这样手机上能逐条确认，确认过的才发得出去。"}, nil
 			}
 		}
-		// Classified reads and ordinary writes can be mixed with non-Lark commands in bypass.
+		// Classified reads can be mixed with non-Lark commands in bypass; a write asks (#22539).
 		// Unknown CLI-related execution or an expanded command name must ask; ordinary
 		// interpreter calls and argument substitutions without a CLI name stay outside this gate.
 		// Proxy-authenticated writes above must remain standalone so their one-use grants cannot be lost.
@@ -232,7 +235,11 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 		g, write, knownGateWrite := gateWriteDepth(cfg.Gates, analysisCommand, 0)
 		// Text naming lark-cli in a command with no call is not one: classifyLark marks unknown what could run it
 		// (larkgate_text.go), so a grep pattern or a note written to a file is no card (#8119).
-		if write || boundary || v.cliWrite || v.unknown || larkCLIRe.MatchString(analysisCommand) && !classified {
+		needsCard := write || boundary || v.cliWrite || v.unknown || larkCLIRe.MatchString(analysisCommand) && !classified
+		if needsCard && canRelaxNonGatedBypassScript(effectivePolicy, cfg, v, command, analysisCommand, bypass, origin, write, boundary) {
+			return larkCheckOutcome{}, nil
+		}
+		if needsCard {
 			ix.Kind = proto.IxPermission
 			title := wholeCommandTitle(cfg.Gates, v, analysisCommand, g, write)
 			if title != "" {
@@ -264,7 +271,7 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 				bypassed = append(bypassed, c)
 				continue
 			}
-			decision = "confirm" // hard boundaries and explicit extension write confirmations still ask
+			decision = "confirm" // every Lark write asks the owner, whatever the permission mode (#22539)
 		}
 		if decision == "allow" && confirmWrites && !larkCallRead(cfg.Gates, c) {
 			decision = "confirm"
@@ -341,6 +348,45 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 // grantGateCalls lets calls larkCheck let through for session go once through the gate proxy: those of gates with
 // Auth (lark-cli and the others carry their own credentials). through is how they were let through, which the proxy
 // tells the manager once the API has taken one (the sent-as-user ledger).
+
+// canRelaxNonGatedBypassScript implements the opt-in file-only relax_non_gated_bypass_scripts policy.
+// It applies only to local, non-Inbox, non-space, non-remote, non-guest bypassPermissions assistant sessions
+// (and never while the node's gate cache is invalidated, where effectivePolicy is zeroed).
+// All four hard redlines remain strictly enforced: credential/config denials, outward writes and gate writes,
+// explicit deny/confirm rules, and origin:inbox boundaries are never relaxed.
+func canRelaxNonGatedBypassScript(
+	policy proto.CommandGatePolicy,
+	cfg proto.AssistantLark,
+	v larkVerdict,
+	rawCommand, analysisCommand string,
+	bypass bool,
+	origin string,
+	gateWriteFound, boundary bool,
+) bool {
+	if !policy.RelaxNonGatedBypassScripts || !bypass || origin == originInbox {
+		return false
+	}
+	if v.deny != "" || gateWriteFound || boundary || v.cliWrite || len(v.unread) > 0 {
+		return false
+	}
+	if len(v.calls) > 0 && v.executableEnv {
+		return false
+	}
+	for _, c := range v.calls {
+		if c.unverified || !larkCallRead(cfg.Gates, c) || larkDecision(cfg, c) != "allow" || !larkCallCanBypass(cfg.Gates, c) {
+			return false
+		}
+	}
+	if v.unparsed {
+		return !textMentionsGateOrCLI(cfg.Gates, rawCommand) &&
+			!textMentionsGateOrCLI(cfg.Gates, analysisCommand)
+	}
+	if len(v.calls) == 0 {
+		return !textMentionsGateOrCLI(cfg.Gates, rawCommand) &&
+			!textMentionsGateOrCLI(cfg.Gates, analysisCommand)
+	}
+	return !v.nonCallMentionsGateOrCLI && !strippedHeredocsMentionGateOrCLI(rawCommand, cfg.Gates)
+}
 func (n *Node) grantGateCalls(cfg proto.AssistantLark, session string, calls []larkCall, through proto.LarkLetThrough) {
 	for _, c := range calls {
 		if c.queryUnknown {
