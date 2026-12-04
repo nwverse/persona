@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { Colors } from '../design/Colors';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
@@ -141,7 +142,13 @@ export struct TodoKanbanBoard {
 
   @Builder boardToolbar() {
     Column({ space: Tokens.spaceXs }) {
-      Row({ space: Tokens.spaceS }) {
+      Flex({
+        wrap: FlexWrap.Wrap,
+        justifyContent: FlexAlign.SpaceBetween,
+        alignItems: ItemAlign.Center,
+        alignContent: FlexAlign.Center,
+        space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXs) }
+      }) {
         Row({ space: 2 }) {
           ForEach(['status', 'directions'], (mode: KanbanBoardMode) => {
             Button({ type: ButtonType.Capsule }) {
@@ -152,6 +159,7 @@ export struct TodoKanbanBoard {
                 .fontWeight(this.workspace.boardSubMode === mode ? FontWeight.Bold : FontWeight.Medium)
                 .fontColor(this.workspace.boardSubMode === mode ? Colors.ink : Colors.secondary)
                 .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
             }
             .constraintSize({ minHeight: Tokens.controlBar })
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
@@ -168,42 +176,42 @@ export struct TodoKanbanBoard {
         .backgroundColor(Colors.control)
         .borderRadius(Tokens.radiusCapsule)
 
-        Blank().layoutWeight(1)
+        Row({ space: Tokens.spaceS }) {
+          Button(tr('kanban_stale_filter'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: Tokens.controlBar })
+            .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+            .fontSize(Tokens.typeSize('label', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
+            .fontWeight(this.workspace.boardStaleOnly ? FontWeight.Bold : FontWeight.Medium)
+            .fontColor(this.workspace.boardStaleOnly ? Colors.working : Colors.secondary)
+            .backgroundColor(this.workspace.boardStaleOnly ? Colors.workingWash : Colors.control)
+            .onClick(() => {
+              Haptics.selection();
+              this.workspace.setBoardStaleOnly(!this.workspace.boardStaleOnly);
+            })
+            .id('kanban.filter.stale')
 
-        Button(tr('kanban_stale_filter'), { type: ButtonType.Capsule })
-          .constraintSize({ minHeight: Tokens.controlBar })
-          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-          .fontSize(Tokens.typeSize('label', this.isCompact))
-          .minFontScale(Tokens.typeMinScale('label'))
-          .maxFontScale(Tokens.typeMaxScale('label'))
-          .fontWeight(this.workspace.boardStaleOnly ? FontWeight.Bold : FontWeight.Medium)
-          .fontColor(this.workspace.boardStaleOnly ? Colors.working : Colors.secondary)
-          .backgroundColor(this.workspace.boardStaleOnly ? Colors.workingWash : Colors.control)
-          .onClick(() => {
-            Haptics.selection();
-            this.workspace.setBoardStaleOnly(!this.workspace.boardStaleOnly);
-          })
-          .id('kanban.filter.stale')
-
-        Button({ type: ButtonType.Circle }) {
-          if (this.workspace.boardLoading) {
-            LoadingProgress().width(16).height(16).color(Colors.link)
-          } else {
-            SymbolGlyph(Symbols.refresh).fontSize('16vp').fontColor([Colors.ink])
+          Button({ type: ButtonType.Circle }) {
+            if (this.workspace.boardLoading) {
+              LoadingProgress().width(16).height(16).color(Colors.link)
+            } else {
+              SymbolGlyph(Symbols.refresh).fontSize('16vp').fontColor([Colors.ink])
+            }
           }
+          .width(Tokens.controlBar)
+          .height(Tokens.controlBar)
+          .backgroundColor(Colors.control)
+          .accessibilityText(tr('refresh'))
+          .onClick(() => {
+            Haptics.tap();
+            this.workspace.refreshBoard().catch(() => undefined);
+          })
+          .id('kanban.refresh')
         }
-        .width(Tokens.controlBar)
-        .height(Tokens.controlBar)
-        .backgroundColor(Colors.control)
-        .accessibilityText(tr('refresh'))
-        .onClick(() => {
-          Haptics.tap();
-          this.workspace.refreshBoard().catch(() => undefined);
-        })
-        .id('kanban.refresh')
+        .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .alignItems(VerticalAlign.Center)
 
       Text(tr(this.workspace.boardSubMode === 'status' ? 'kanban_status_readonly_hint' : 'kanban_directions_move_hint'))
         .fontSize(Tokens.typeSize('label', this.isCompact))
@@ -249,30 +257,38 @@ export struct TodoKanbanBoard {
       }
 
       Row({ space: Tokens.spaceXs }) {
-        if (card.hasPendingDecision) {
-          PersonaStatusPill({ tone: 'needs', label: tr('kanban_pending_decision_badge') })
+        Flex({
+          wrap: FlexWrap.Wrap,
+          alignItems: ItemAlign.Center,
+          alignContent: FlexAlign.Center,
+          space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) }
+        }) {
+          if (card.hasPendingDecision) {
+            PersonaStatusPill({ tone: 'needs', label: tr('kanban_pending_decision_badge') })
+          }
+          if (card.childTotal > 0) {
+            Text(
+              tr('kanban_subtasks_progress')
+                .replace('{done}', String(card.childDone))
+                .replace('{total}', String(card.childTotal))
+            )
+              .fontSize(Tokens.typeSize('label', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
+              .fontColor(Colors.secondary)
+              .fontFeature(Tokens.tabularNumerals)
+          }
+          if (card.dueLabel) {
+            Text(card.dueLabel)
+              .fontSize(Tokens.typeSize('label', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
+              .fontColor(Colors.secondary)
+              .fontFeature(Tokens.tabularNumerals)
+          }
         }
-        if (card.childTotal > 0) {
-          Text(
-            tr('kanban_subtasks_progress')
-              .replace('{done}', String(card.childDone))
-              .replace('{total}', String(card.childTotal))
-          )
-            .fontSize(Tokens.typeSize('label', this.isCompact))
-            .minFontScale(Tokens.typeMinScale('label'))
-            .maxFontScale(Tokens.typeMaxScale('label'))
-            .fontColor(Colors.secondary)
-            .fontFeature(Tokens.tabularNumerals)
-        }
-        if (card.dueLabel) {
-          Text(card.dueLabel)
-            .fontSize(Tokens.typeSize('label', this.isCompact))
-            .minFontScale(Tokens.typeMinScale('label'))
-            .maxFontScale(Tokens.typeMaxScale('label'))
-            .fontColor(Colors.secondary)
-            .fontFeature(Tokens.tabularNumerals)
-        }
-        Blank().layoutWeight(1)
+        .layoutWeight(1)
+
         if (allowMove) {
           Button(tr('kanban_move_action'), { type: ButtonType.Capsule })
             .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
@@ -283,6 +299,7 @@ export struct TodoKanbanBoard {
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.link)
             .backgroundColor(Colors.needsWash)
+            .flexShrink(0)
             .enabled(!this.workspace.boardReorganizingId)
             .onClick(() => {
               Haptics.selection();
@@ -325,7 +342,7 @@ export struct TodoKanbanBoard {
           .maxFontScale(Tokens.typeMaxScale('cardTitle'))
           .fontWeight(FontWeight.Bold)
           .fontColor(Colors.ink)
-          .maxLines(1)
+          .maxLines(2)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
         Text(String(col.visibleCount))
