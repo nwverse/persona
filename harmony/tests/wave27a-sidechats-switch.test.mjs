@@ -1,18 +1,30 @@
+import { registerSnapshotTaskpool } from './support/session-snapshot-taskpool.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
+import { stopClientTimers } from './support/test-resources.mjs';
 
 registerHooks({
   resolve(specifier, context, next) {
     if (specifier === '@kit.ArkTS') return { url: 'w27a-stub:arkts', shortCircuit: true };
     if (specifier === '@kit.LocalizationKit') return { url: 'w27a-stub:i18n', shortCircuit: true };
-    if (specifier === '@kit.AbilityKit' || specifier === '@kit.ArkUI' || specifier === '@kit.NotificationKit' || specifier === '@kit.PerformanceAnalysisKit' || specifier === '@kit.BasicServicesKit' || specifier === '@kit.MediaLibraryKit' || specifier === '@kit.IMEKit' || specifier === '@kit.InputKit' || specifier.endsWith('.so')) {
+    if (specifier.startsWith('@kit.') || specifier.startsWith('@ohos.') || specifier.endsWith('.so')) {
       return { url: 'w27a-stub:empty:' + specifier, shortCircuit: true };
     }
+    if (specifier === '../design/Strings') return { url: 'w27a-stub:strings', shortCircuit: true };
+    if (specifier === '../platform/Haptics') return { url: 'w27a-stub:haptics', shortCircuit: true };
     if (specifier === '../platform/HubTransport') return { url: 'w27a-stub:transport', shortCircuit: true };
     if (specifier === '../platform/LocalStore') return { url: 'w27a-stub:localstore', shortCircuit: true };
     if (specifier === './MutationStore') return { url: 'w27a-stub:mutationstore', shortCircuit: true };
+    if (context.parentURL?.includes('/entry/src/main/ets/') && ['../platform/CredentialVault', '../platform/Pairing',
+      '../platform/NativeNotifications', '../platform/NativeLiveView', '../platform/DictationPreference',
+      '../platform/NativePreview', '../platform/NativeFormSync', './ToastCenter', './SshTunnel',
+      './KnowledgeRecording', './DeviceLook', './ConversationTopicsStore', './ChatAttachments',
+      './SessionWorkspace', './TranscriptModel', '../core/ContinuationState',
+      '../formability/PersonaFormAbility'].includes(specifier)) {
+      return { url: 'w27a-stub:clientmock:' + specifier, shortCircuit: true };
+    }
     if (context.parentURL?.includes('/entry/src/main/ets/') && specifier.startsWith('.')) {
       const base = new URL(specifier, context.parentURL);
       if (existsSync(new URL(base.href + '.ts'))) return { url: base.href + '.ts', shortCircuit: true };
@@ -25,11 +37,24 @@ registerHooks({
       return {
         format: 'module',
         shortCircuit: true,
-        source: 'export const util = { generateRandomUUID: () => "w27a-uuid-" + Math.random().toString(36).slice(2, 10), TextDecoder: { create: () => ({ decodeToString: () => "" }) } };'
+        source: `
+          export const url = { URL: { parseURL: v => new URL(v) } };
+          export const util = {
+            generateRandomUUID: () => "w27a-uuid-" + Math.random().toString(36).slice(2, 10),
+            TextEncoder: class { static create() { return new this(); } encodeInto(v) { return new TextEncoder().encode(v); } },
+            TextDecoder: { create: () => new TextDecoder() }
+          };
+        `
       };
     }
     if (url === 'w27a-stub:i18n') {
-      return { format: 'module', shortCircuit: true, source: 'export const i18n = { getSystemLanguage: () => "en-US" };' };
+      return { format: 'module', shortCircuit: true, source: 'export const i18n = { getSystemLanguage: () => "en-US", System: { setAppPreferredLanguage() {} } };' };
+    }
+    if (url === 'w27a-stub:strings') {
+      return { format: 'module', shortCircuit: true, source: 'export function tr(k) { return k; } export function trError(k) { return k; } export function loadStrings() {} export const Strings = { refresh() {} };' };
+    }
+    if (url === 'w27a-stub:haptics') {
+      return { format: 'module', shortCircuit: true, source: 'export const Haptics = { tap(){}, selection(){}, impactMedium(){}, success(){}, error(){} };' };
     }
     if (url === 'w27a-stub:transport') {
       return {
@@ -54,13 +79,96 @@ registerHooks({
       };
     }
     if (url === 'w27a-stub:localstore') {
-      return { format: 'module', shortCircuit: true, source: 'export class LocalStore {}' };
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: `
+          export class LocalStore {
+            data = new Map();
+            failOps = false;
+            accepts() { return true; }
+            revision() { return 0; }
+            async open() {}
+            async close() {}
+            async get(k) { if (this.failOps) throw new Error('store_unavailable'); return this.data.get(k) || ''; }
+            async put(k, v) { if (this.failOps) throw new Error('store_unavailable'); this.data.set(k, v); }
+            async remove(k) { if (this.failOps) throw new Error('store_unavailable'); this.data.delete(k); }
+            allowHub() {}
+            async purgeHub() {}
+          }
+        `
+      };
     }
     if (url === 'w27a-stub:mutationstore') {
-      return { format: 'module', shortCircuit: true, source: 'export class MutationRecord {} export class MutationStore { static shared() { return undefined; } }' };
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: `
+          export class MutationRecord {
+            constructor(path = '', method = 'GET', body = '', operationId = '') { Object.assign(this, { path, method, body, operationId, status: 'pending' }); }
+            known() { return true; }
+            pending() { return false; }
+          }
+          export class MutationStore {
+            static shared() { return new MutationStore(); }
+            record() { return undefined; }
+            blocked() { return []; }
+            all() { return []; }
+            async begin(path, method, body) { return new MutationRecord(path, method, body, 'op-' + Math.random()); }
+            async finish() {}
+            async purgeAll() {}
+          }
+        `
+      };
+    }
+    if (url.startsWith('w27a-stub:clientmock:')) {
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: `
+          export class CredentialVault { async get() { return null; } async put() {} async remove() {} }
+          export class SshTunnel { initialize(){} stop(){} async bind(){} async acquire(){return undefined;} async forget(){} }
+          export class KnowledgeRecording { static async forgetProfile(){} }
+          export const deviceLook = { current: { accentId: 'blue' }, async forgetHub(){} };
+          export class Pairing { static async reachable(p) { return p; } }
+          export class PairingTarget {}
+          export const dictationPreference = { choice: 'auto', last: '', load(){}, remember(){} };
+          export const conversationTopicsStore = { topicFor() { return ''; }, applyTopic() {}, forgetHub(){}, invalidate(){}, reconnect(){} };
+          export const nativeNotifications = { async initialize(){}, async clear(){}, clearAll(){}, update(){}, receive(){}, features(){ return []; } };
+          export const nativeLiveView = { async initialize(){}, async receiveFleetEvent(){}, async syncFromModel(){}, async stopNow(){}, setForeground(){}, sync(){}, clear(){} };
+          export function clearImagePreviews() {}
+          export function reportFormEvent() {}
+          export const toastCenter = { error(){}, success(){}, info(){} };
+          export class ChatAttachments { static allowHub(){} static async forgetHub(){} }
+          export class SessionWorkspace {}
+          export class TranscriptModel { async open(){} async latest(){} async older(){} close(){} }
+          export function decodeContinuationState() { return undefined; }
+          export const WIDGET_PREFS_NAME = 'persona_widget_store';
+          export const WIDGET_SNAPSHOT_KEY = 'snapshot';
+          export const WIDGET_FORM_IDS_KEY = 'form_ids';
+          export const WIDGET_FORM_DIMS_KEY = 'form_dims';
+          export class WidgetSnapshot { needsYouCount = 0; workingCount = 0; unreadCount = 0; topTitle = ''; todayTokens = 0; openTodos = 0; updatedAt = 0; demoMode = false; }
+          export async function publishWidgetSnapshotToPreferences() {}
+          export async function clearWidgetSnapshot() {}
+          export function scheduleWidgetSnapshotSync() {}
+          export function rememberSelectedWidgetScope() {}
+          export function buildWidgetSnapshotFromModel() { return new WidgetSnapshot(); }
+        `
+      };
     }
     if (url.startsWith('w27a-stub:empty:')) {
-      return { format: 'module', shortCircuit: true, source: 'export default {};' };
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: `
+          export const hilog = { info() {}, error() {} };
+          export const common = {};
+          export const bundleManager = { BundleFlag: { GET_BUNDLE_INFO_DEFAULT: 0 }, getBundleInfoForSelfSync: () => ({ name: 'com.nwverse.persona', versionCode: 1000000 }) };
+          export const preferences = { getPreferencesSync: () => ({ getSync: (_k, d) => d, putSync() {}, flush() {} }) };
+          export const deviceInfo = { marketName: 'StudioPhone' };
+          export default {};
+        `
+      };
     }
     if (url.endsWith('.ets')) {
       const source = readFileSync(new URL(url), 'utf8').replace(/@ObservedV2\s*/g, '').replace(/@Trace\s+/g, '');
@@ -69,6 +177,8 @@ registerHooks({
     return next(url, context);
   }
 });
+
+registerSnapshotTaskpool();
 
 const sideChat = await import('../entry/src/main/ets/core/SideChat.ts');
 const sideFold = await import('../entry/src/main/ets/core/SideFold.ts');
@@ -83,6 +193,8 @@ const { AssistantModelSwitchController } = await import('../entry/src/main/ets/m
 const { EngineStretchesLoader } = await import('../entry/src/main/ets/models/EngineStretches.ets');
 const { HubRepository } = await import('../entry/src/main/ets/models/HubRepository.ets');
 const { applySideFold, collectSidesForTarget } = await import('../entry/src/main/ets/models/SideSessions.ets');
+const { ClientModel } = await import('../entry/src/main/ets/models/ClientModel.ets');
+const { ChatDraftStore, ChatDraft } = await import('../entry/src/main/ets/models/ChatDraftStore.ets');
 
 test('SideChat gates assistant aside and agent side eligibility accurately and maps errors cleanly', () => {
   const features = [sideChat.ASSISTANT_ASIDE_FEATURE, sideChat.SIDE_CHAT_FEATURE];
@@ -531,10 +643,91 @@ test('Track 27A resources match across 4 locales and ArkTS UI files satisfy hygi
   assert.ok(convSrc.includes("name: '/model'") && convSrc.includes("name: '/switch'"));
   assert.ok(convSrc.includes('enableOutsideInteractive: true'));
 
+  // Zero chained .bindSheet() modifiers on any single node across Conversation / SideSessionsViews / AssistantModelSheet
+  for (const rel of ['Conversation.ets', 'SideSessionsViews.ets', 'AssistantModelSheet.ets']) {
+    const src = readFileSync(new URL(`../entry/src/main/ets/components/${rel}`, import.meta.url), 'utf8');
+    // Find each .bindSheet(...) call and confirm the immediately following modifier is not another .bindSheet(
+    let idx = src.indexOf('.bindSheet(');
+    while (idx >= 0) {
+      let depth = 0;
+      let cursor = idx + '.bindSheet'.length;
+      while (cursor < src.length) {
+        const ch = src[cursor];
+        if (ch === '(') depth += 1;
+        else if (ch === ')') {
+          depth -= 1;
+          if (depth === 0) { cursor += 1; break; }
+        }
+        cursor += 1;
+      }
+      const after = src.slice(cursor, cursor + 80);
+      assert.equal(/^\s*\.bindSheet\(/.test(after), false, `chained .bindSheet() detected in ${rel} near offset ${idx}`);
+      idx = src.indexOf('.bindSheet(', cursor);
+    }
+  }
+
   const indexSrc = readFileSync(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
   assert.ok(indexSrc.includes('chat.actions.ask_side'));
   assert.ok(indexSrc.includes('openUnreadSideSession'));
   assert.ok(indexSrc.includes('chat.actions.assistant_model'));
+});
+
+test('ClientModel.quoteSideReplyToParent quotes into live parent or cold stored draft without auto-sending', async () => {
+  const model = new ClientModel();
+  try {
+    model.useDemo();
+    let sendCalls = 0;
+    model.send = async () => { sendCalls += 1; return true; };
+
+    const parentRow = ResourceRow.from({ id: 'demo-main', session_id: 'demo-main', machine_id: 'demo-mac', title: 'Main conversation', assistant: true }, 'conversation');
+    const sideRow = ResourceRow.from({ id: 'demo-aside-1', session_id: 'demo-aside-1', machine_id: 'demo-mac', title: 'Quick check', assistant: true, origin: 'aside', folded_under: 'demo-main' }, 'conversation');
+
+    // 1. Live parent viewer selected: appends quote context, preserves existing draft, persists, never auto-sends
+    model.selected = parentRow;
+    model.draft = 'Keep existing parent text';
+    model.sourceContext = '';
+    model.draftLoading = false;
+    const okLive = await model.quoteSideReplyToParent(parentRow, sideRow, 'Side answer line 1');
+    assert.equal(okLive, true);
+    assert.equal(sendCalls, 0);
+    assert.equal(model.draft, 'Keep existing parent text');
+    const liveContexts = JSON.parse(model.sourceContext).contexts;
+    assert.equal(liveContexts.length, 1);
+    assert.equal(liveContexts[0].kind, 'quote');
+    assert.equal(liveContexts[0].text, 'Side answer line 1');
+    assert.equal(liveContexts[0].msg, 'demo-aside-1');
+
+    // 2. Cold parent (viewer currently on sideRow): appends quote into ChatDraftStore without mutating sideRow's sourceContext
+    const store = new ChatDraftStore(model.local);
+    const parentTarget = model.target(parentRow);
+    const seedDraft = new ChatDraft();
+    seedDraft.text = 'Cold parent draft';
+    seedDraft.context = '';
+    seedDraft.revision = 'rev-seed';
+    await store.save(parentTarget, seedDraft);
+
+    model.selected = sideRow;
+    model.sourceContext = '';
+    const okCold = await model.quoteSideReplyToParent(parentRow, sideRow, 'Cold quoted answer');
+    assert.equal(okCold, true);
+    assert.equal(sendCalls, 0);
+    assert.equal(model.sourceContext, '', 'side session sourceContext must stay untouched when quoting cold parent');
+    const savedCold = await store.read(parentTarget);
+    assert.equal(savedCold.text, 'Cold parent draft');
+    const coldContexts = JSON.parse(savedCold.context).contexts;
+    assert.equal(coldContexts.length, 1);
+    assert.equal(coldContexts[0].text, 'Cold quoted answer');
+
+    // 3. Storage failure on cold parent returns false and never corrupts unrelated active viewer
+    model.local.failOps = true;
+    const okFailed = await model.quoteSideReplyToParent(parentRow, sideRow, 'Should not leak');
+    assert.equal(okFailed, false);
+    assert.equal(model.sourceContext, '');
+    assert.equal(sendCalls, 0);
+    model.local.failOps = false;
+  } finally {
+    stopClientTimers(model);
+  }
 });
 
 test('HubRepository sends apply_switch with 510s timeout, SessionComposerModes stages launcher switch, and SideSessions folds both aside and agent sides', async () => {

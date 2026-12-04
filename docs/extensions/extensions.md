@@ -1501,8 +1501,9 @@ and the extensions' `agent.needs_you` / `agent.finished` / `agent.changed` event
   dropped once it is told in it (judged again as the events are; kept in the manager's settings across restarts, #12216,
   and a closed task's outcome stays in the to-do's decisions).
   A chat's feed (`assistant.ask`) leaves out the same: the items, plans and task cards of such a to-do, a plan with a task in
-  the space, every answered card, and the digests that gather many to-dos and cards at once (a routine's `brief`, the
-  Today card).
+  the space, and every answered card. A routine's `brief` and the Today card stay in a visible conversation's feed with
+  their rows filtered fail-closed by the same rule (hiding rows for hidden or untold to-dos, private or hidden-space
+  cards and sessions, hidden routines and provider contributions, #12216).
   A manager from before #10941 lists such a to-do as any other, and the hub cannot tell which manager it relays to.
 
 The apps' and devices' credentials are not affected.

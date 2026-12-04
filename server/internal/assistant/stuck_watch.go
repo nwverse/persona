@@ -310,12 +310,18 @@ func (s *Service) stuckParentWaiting(t Todo, dispatchedAt time.Time) bool {
 		})
 }
 
-// stuckWatch is one pass of the stuck watch (see above) at now, with the machines' lists read in this pass. It
+type stuckWatchReads struct {
+	lists   machineSessions
+	history func(context.Context) ([]*TaskPlan, error)
+}
+
+// stuckWatch is one pass of the stuck watch (see above) at now, with the reads shared by the supervision tick. It
 // returns the signals it raised.
-func (s *Service) stuckWatch(ctx context.Context, now time.Time, lists machineSessions) []superviseSignal {
-	if lists == nil {
-		lists = machineSessions{}
+func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWatchReads) []superviseSignal {
+	if reads == nil {
+		reads = &stuckWatchReads{lists: machineSessions{}, history: s.planHistoryOnce()}
 	}
+	lists := reads.lists
 	cfg, loc := s.settings(ctx), s.location(ctx)
 	tasks := s.todosWhere(ctx, "*", func(t *Todo) bool {
 		return t.Supervision != nil && (t.DoneAt == nil || t.failedStart())
@@ -328,7 +334,6 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, lists machineSe
 	var cases []found
 	open := map[string]bool{}
 	unread := map[string]bool{} // its machines could not be asked: its stretch, if any, is kept as it is
-	history := s.planHistoryOnce()
 	for _, t := range tasks {
 		open[t.ID] = true
 		var agents []proto.Session
@@ -350,7 +355,7 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, lists machineSe
 			}
 			agents = s.taskAgentsIn(ctx, t, lists)
 			if len(t.Agents) == 0 {
-				dispatchedAt, starting = s.stuckStart(ctx, t, history)
+				dispatchedAt, starting = s.stuckStart(ctx, t, reads.history)
 			} else {
 				starting = s.stuckStartQueued(ctx, t)
 			}

@@ -32157,6 +32157,86 @@ if os.environ.get("MOCK_EXTENSION_NOTIFICATIONS") == "1" and EXTENSIONS_API:
         return _plugins_route_without_notifications(handler, p, body)
 
 
+# ---------- MOCK_NOTIFICATIONS: the assistant's notification log (GET /api/v1/assistant/notifications, #22037) ----------
+# MOCK_NOTIFICATIONS=1: a log like a hub with a few daily scheduled tasks: runs synthesized from the run log (each still
+# unhandled, as hubs before #22038 list them), a pushed result, a failed run and a main-chat reminder. =raw-titles: the
+# titles as a hub before #22037 wrote them (the task conversation's prompt, the main chat's directory name "assistant").
+MOCK_HELP.append("MOCK_NOTIFICATIONS=1|raw-titles  The Notifications page lists scheduled-task runs, a pushed result, a failed run and a main-chat reminder (#22037); raw-titles: conversation titles as hubs before #22037 sent them")
+if os.environ.get("MOCK_NOTIFICATIONS"):
+    _notification_acks = {}
+    _plugins_route_without_assistant_notifications = plugins_route
+
+    def _assistant_notifications():
+        raw = os.environ.get("MOCK_NOTIFICATIONS") == "raw-titles"
+        now = datetime.now(timezone.utc)
+        machine, main = ASSISTANT_CONFIG["machine_id"], ASSISTANT_CONFIG["main"]
+
+        def at(hours):
+            return (now - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def task_chat(name, prompt):
+            return f"⏰ {name}（定时任务）{prompt}" if raw else name  # i18n-ignore: a task conversation's title as the hub sends it
+
+        tasks = [("r101", "晚间回顾", "把今天的日程、待办和消息整理成一页，先说要我做的", 3),  # i18n-ignore: mock data
+                 ("r102", "早报", "给我今天的早报，一屏以内，先说天气和第一个会", 9),  # i18n-ignore: mock data
+                 ("r103", "周报整理", "每周一把上周的提交和会议整理成周报草稿", 19),  # i18n-ignore: mock data
+                 ("r104", "晚间回顾", "把今天的日程、待办和消息整理成一页，先说要我做的", 27)]  # i18n-ignore: mock data
+        out = []
+        for run, name, prompt, hours in tasks:
+            out.append({"id": "run:" + run, "kind": "routine_push", "source": "schedule_run", "title": name, "at": at(hours),
+                        "machine_id": machine, "session_id": "task-" + run, "conversation_title": task_chat(name, prompt),
+                        "task_id": "task-" + run, "task_title": name, "run_id": run, "run_status": "ok"})
+        out.append({"id": "ntf_mock_result", "kind": "routine_push", "source": "routine_done", "title": "今天 3 件事做完，明天 2 个会",  # i18n-ignore: mock data
+                    "body": "明早 9:30 的评审要你先看一眼草稿。", "at": at(26), "machine_id": machine, "session_id": "task-r104",  # i18n-ignore: mock data
+                    "conversation_title": task_chat("晚间回顾", tasks[0][2]), "task_id": "task-r104", "task_title": "晚间回顾",  # i18n-ignore: mock data
+                    "run_id": "r104", "run_status": "ok"})
+        out.append({"id": "ntf_mock_flight", "kind": "notify_user", "source": "notify_user", "title": "航班出发提醒",  # i18n-ignore: mock data
+                    "body": "16:40 起飞，现在出发正好。", "at": at(30), "machine_id": machine, "session_id": main,  # i18n-ignore: mock data
+                    "conversation_title": "assistant" if raw else "主对话"})  # i18n-ignore: as the hub names the main chat
+        out.append({"id": "run:r105", "kind": "routine_push", "source": "schedule_run", "title": "周报整理", "at": at(43),  # i18n-ignore: mock data
+                    "body": "读不到日历：授权过期了，重新登录后下次按时再跑。", "machine_id": machine, "session_id": "task-r105",  # i18n-ignore: mock data
+                    "conversation_title": task_chat("周报整理", tasks[2][2]), "task_id": "task-r105", "task_title": "周报整理",  # i18n-ignore: mock data
+                    "run_id": "r105", "run_status": "failed"})
+        for rec in out:
+            handled = _notification_acks.get(rec["id"])
+            rec["ack"] = {"state": "handled", "at": handled} if handled else {"state": "unhandled"}
+        return out
+
+    def plugins_route(handler, p, body):
+        if p == "/api/v1/assistant/notifications" and body is None:
+            return handler.send_json({"notifications": _assistant_notifications()}) or True
+        if p.startswith("/api/v1/assistant/notifications/") and p.endswith("/ack") and body is not None:
+            nid = unquote(p[len("/api/v1/assistant/notifications/"):-len("/ack")])
+            state = (json.loads(body or b"{}") or {}).get("state") or "handled"
+            if state == "handled":
+                _notification_acks[nid] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            else:
+                _notification_acks.pop(nid, None)
+            rec = next((r for r in _assistant_notifications() if r["id"] == nid), None)
+            if rec is None:
+                return handler.send_json({"error": "notification not found"}, 404) or True
+            return handler.send_json({"notification": rec}) or True
+        return _plugins_route_without_assistant_notifications(handler, p, body)
+
+
+# MOCK_CONVERSATION_TOPICS=1: the hub offers Conversation Topics and every assistant conversation has five topics that
+# need the owner (GET /api/v1/assistant/conversations/{id}/topics): a conversation where the review has something.
+MOCK_HELP.append("MOCK_CONVERSATION_TOPICS=1  Every assistant conversation's Conversation Topics board has 5 topics that need action (#22037)")
+if os.environ.get("MOCK_CONVERSATION_TOPICS") == "1":
+    _features_without_conversation_topics = features
+    _plugins_route_without_conversation_topics = plugins_route
+
+    def features():
+        return _features_without_conversation_topics() + ["conversation_topics"]
+
+    def plugins_route(handler, p, body):
+        if body is None and p.startswith("/api/v1/assistant/conversations/") and p.endswith("/topics"):
+            board = {"logical_conversation_id": unquote(p.split("/")[5]), "version": 1, "freshness": "fresh", "persistent": True,
+                     "counts": {"needs_action": 5, "handed_off": 0, "resolved": 0, "total": 5}, "topics": []}
+            return handler.send_json({"capability": "available", "board": board}) or True
+        return _plugins_route_without_conversation_topics(handler, p, body)
+
+
 # ---------- MOCK_EXTENSION_AUTH: CLI tools and sign-in (docs/extensions/extensions.md "Command-line programs (tools)" "Sign-in (auth)", #4507) ----------
 # MOCK_EXTENSION_AUTH=1 (with MOCK_EXTENSIONS and MOCK_EXTENSION_OPS): the hub says extension_auth, and the first market lists
 # "Example queries", which installs two command-line programs (node: the machine's own; example-cli: downloaded in four

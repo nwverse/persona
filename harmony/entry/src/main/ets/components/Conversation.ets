@@ -75,6 +75,8 @@ import { DecisionPager } from '../models/DecisionPager';
 import { QuestionWorkspace, QuestionSheet, questionPrompt } from '../models/QuestionWorkspace';
 import { InteractionDecisionForm } from './InteractionDecisionForm';
 import { AgentPendingCards } from './AgentPendingCards';
+import { DelegatedCard, ReanswerSheet } from './DelegateViews';
+import type { DelegatedAnswer } from '../core/DelegateDecisions';
 import { AssistantFeedModel } from '../models/AssistantFeed';
 import { ChatAttachments, ChatAttachment } from '../models/ChatAttachments';
 import { AttachmentStrip } from './AttachmentStrip';
@@ -377,6 +379,7 @@ export struct Conversation {
   @Event onLongDraftHeader: (floating: boolean) => void = () => {};
   @Event onPrimaryStop: (shown: boolean) => void = () => {};
   @Event onOpenFile: (path: string) => void = () => {};
+  @Event onOpenTerminal: () => void = () => {};
   @Event onLink: (address: string) => void = () => {};
   @Event onRelated: (row: ResourceRow, anchor?: RelatedReadingPosition) => void = () => {};
   @Event takeReturnAnchor: () => RelatedReadingPosition | undefined = () => undefined;
@@ -1340,6 +1343,10 @@ export struct Conversation {
   @Local decisionPager: DecisionPager = new DecisionPager();
   @Local questions: QuestionWorkspace = new QuestionWorkspace();
   @Local questionInset: number = 0;
+  @Local private reanswerOpen: boolean = false;
+  @Local private reanswerTarget: DelegatedAnswer | undefined = undefined;
+  @Local private reanswerBusy: boolean = false;
+  @Local private reanswerError: string = '';
   private questionNodeId: string = 'chat.question.' + util.generateRandomUUID();
   private questionLayoutReady: boolean = false;
   private presentedQuestion: QuestionSheet | undefined;
@@ -3786,6 +3793,22 @@ export struct Conversation {
         if (this.model.style === 'beautiful') BeautifulSendStatus({phase:this.model.sendFeedbackPhase(),workHeader:this.model.sendFeedbackWorkHeader()})
         else ChatSendStatus({phase:this.model.sendFeedbackPhase(),reduced:this.environment.reduceMotion})
       }
+          if (!this.viewingHistory && this.model.delegatedForSelected().length > 0) {
+            ForEach(this.model.delegatedForSelected(), (answer: DelegatedAnswer) => {
+              ListItem() {
+                DelegatedCard({
+                  answer: answer,
+                  reanswered: this.model.reansweredFor(answer.id),
+                  onChangeAnswer: () => {
+                    this.reanswerTarget = answer;
+                    this.reanswerError = '';
+                    this.reanswerOpen = true;
+                  },
+                  onDismiss: () => { this.model.dropDelegated(answer.id); }
+                }).padding({ left: Tokens.page, right: Tokens.page, top: 4, bottom: 4 })
+              }.id('chat.delegated.' + answer.interactionId)
+            }, (answer: DelegatedAnswer) => answer.id + ':' + String(this.model.delegatedRevision))
+          }
           if (!this.viewingHistory && this.sessionIssue && !this.issueEchoId) ListItem() {
             AgentEventLine({ event: this.sessionIssue ?? EMPTY_AGENT_EVENT, identity: this.model.target() + (this.sessionIssue?.label ?? '') })
           }.padding({ left: Tokens.page, right: Tokens.page }).id('chat.turn.issue')
@@ -4689,16 +4712,47 @@ export struct Conversation {
       Button({ type: ButtonType.Circle }) { if (IconActions.busy(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending')) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol).color(Colors.link); else SymbolGlyph(IconActions.symbol(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending')).fontSize(Tokens.symbolFont).fontColor([IconActions.color(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending')).bindTips(tr(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending'))
         .enabled(this.active && this.model.canApprove() && entry.item.decision!.status === 'open').onClick(() => this.openQuestion(entry.item.decision!)).id('interaction.open.' + entry.item.decision!.id)
     }.width('100%').padding(Tokens.page).alignItems(VerticalAlign.Center).backgroundColor(Colors.question).borderRadius(Tokens.card)
-    else InteractionDecisionForm({ model: this.model, request: entry.item.decision!, readOnly: true, onLink: (address: string) => this.onLink(address) })
+    else InteractionDecisionForm({ model: this.model, request: entry.item.decision!, readOnly: true, onLink: (address: string) => this.onLink(address), onViewTerminal: () => this.onOpenTerminal() })
   }
   @Builder questionContent() {
     Column() {
       if (this.questions.sheet) ForEach([this.questions.sheet], (sheet: QuestionSheet) => {
         InteractionDecisionForm({ model: this.model, request: sheet.request, pinFooter: true, draft: sheet.draft, draftSession: sheet.id, admission: this.questions.ticket(sheet),
-          onLater: () => this.questions.close(sheet), onResolved: () => this.questions.close(sheet), onLink: this.questionLink(sheet) })
+          onLater: () => this.questions.close(sheet), onResolved: () => this.questions.close(sheet), onLink: this.questionLink(sheet),
+          onViewTerminal: () => { this.questions.close(sheet); this.onOpenTerminal(); } })
       }, (sheet: QuestionSheet) => sheet.id)
     }.width('100%').height('100%').padding({ bottom: this.questionInset + Tokens.page }).id(this.questionNodeId)
       .onAreaChange(() => this.measureQuestion())
+  }
+
+  private async submitReanswer(changed: Record<string, string>): Promise<void> {
+    if (!this.reanswerTarget || this.reanswerBusy) return;
+    this.reanswerBusy = true;
+    this.reanswerError = '';
+    const err = await this.model.reanswerDelegated(this.reanswerTarget, changed);
+    this.reanswerBusy = false;
+    if (err) {
+      this.reanswerError = err;
+      return;
+    }
+    this.reanswerOpen = false;
+    this.reanswerTarget = undefined;
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: tr('delegate_sent_toast') });
+    } catch (_) {}
+  }
+
+  @Builder reanswerSheetContent() {
+    if (this.reanswerTarget) {
+      ReanswerSheet({
+        answer: this.reanswerTarget,
+        reanswered: this.model.reansweredFor(this.reanswerTarget.id),
+        busy: this.reanswerBusy,
+        errorKey: this.reanswerError,
+        onSubmit: (changed: Record<string, string>) => { void this.submitReanswer(changed); },
+        onCancel: () => { this.reanswerOpen = false; }
+      })
+    }
   }
 
   // Shell ComposerRoundButton uses its own ink/canvas pair in every style.
@@ -5700,7 +5754,7 @@ export struct Conversation {
     Column({ space: Tokens.gap }) {
       if (this.model.selected.kind === 'session') {
         AgentPendingCards({ model: this.model, room: this.agentCardsRoom(), keyboard: this.environment.keyboardHeightPx > 0,
-          onCountHeight:(height:number) => { if (Math.abs(height-this.agentCountHeight)>.5) this.agentCountHeight=height; }, admission: () => this.sendCurrent(), onLink: (address: string) => this.onLink(address) })
+          onCountHeight:(height:number) => { if (Math.abs(height-this.agentCountHeight)>.5) this.agentCountHeight=height; }, admission: () => this.sendCurrent(), onLink: (address: string) => this.onLink(address), onViewTerminal: () => this.onOpenTerminal() })
           .padding({ left: 12, right: 12 })
         if (this.viewingHistory) Column() { this.branchReadOnlyComposer() }.width('100%').padding(this.controlsPadding()).animation(Motion.keyboard(this.environment))
         else if (this.composerAvailable()) Column() { this.composer() }.width('100%').padding(this.controlsPadding()).animation(Motion.keyboard(this.environment))
@@ -5914,12 +5968,25 @@ export struct Conversation {
         backgroundColor: Colors.sheetBackground,
         onDisappear: () => { this.assistantModelSheetOpen = false; }
       })
+      Column().width(0).height(0)
+        .bindSheet($$this.reanswerOpen, this.reanswerSheetContent(), {
+          title: { title: tr('delegate_change_answer') },
+          height: SheetSize.LARGE,
+          showClose: true,
+          onDisappear: () => {
+            this.reanswerTarget = undefined;
+            this.reanswerError = '';
+            this.reanswerBusy = false;
+          }
+        })
+      Column().width(0).height(0)
+        .bindSheet($$this.docScannerSheet, this.docScannerContent(), { title: { title: tr('vision_scan_document') }, height: SheetSize.LARGE, showClose: true, onDisappear: () => { this.docScannerSheet = false; } })
+      Column().width(0).height(0)
+        .bindSheet($$this.branchPickerOpen, this.branchHistorySheetContent(), { height: SheetSize.MEDIUM, showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground, onDisappear: () => { this.branchPickerOpen = false; this.branchPickerGroup = undefined; } })
     }.width('100%').height('100%')
       .backgroundColor(this.legacyInterface || Colors.stylePage ? Colors.canvas : this.environment.dark ? Color.Black : Color.White)
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
       .bindSheet($$this.attachmentSheet, this.attachmentContent(), { title: { title: tr(this.contextKind === 'knowledge' ? 'knowledge' : this.contextKind === 'todo' ? 'todos' : this.contextKind === 'inbox' ? 'inbox' : 'attach') }, height: SheetSize.LARGE, showClose: true, onAppear: () => { this.attachmentLayoutReady = true; this.measureAttachment(); }, onDisappear: () => this.attachmentLayoutReady = false })
-      .bindSheet($$this.docScannerSheet, this.docScannerContent(), { title: { title: tr('vision_scan_document') }, height: SheetSize.LARGE, showClose: true, onDisappear: () => { this.docScannerSheet = false; } })
-      .bindSheet($$this.branchPickerOpen, this.branchHistorySheetContent(), { height: SheetSize.MEDIUM, showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground, onDisappear: () => { this.branchPickerOpen = false; this.branchPickerGroup = undefined; } })
       .onAreaChange((_before: Area, area: Area): void => {
       const height = Number(area.height);
       const width = Number(area.width);

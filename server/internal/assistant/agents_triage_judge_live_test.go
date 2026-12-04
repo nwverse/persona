@@ -64,7 +64,7 @@ func (sc triageScenario) judgeInput() triageJudgeInput {
 		in.Others = append(in.Others, prompts.AgentTriageOther{ID: o.ID, Label: o.Label, Line: o.Line})
 		others[o.ID] = proto.WorkAgent{MachineID: "mac", SessionID: o.ID, Label: o.Label}
 	}
-	return triageJudgeInput{System: prompts.AgentTriage{Owner: "Alex"}, Input: in, Reply: sc.Reply, Others: others, Lang: i18n.ZhHans}
+	return triageJudgeInput{System: prompts.AgentTriage{Owner: "Alex"}, Input: in, Others: others, Lang: i18n.ZhHans}
 }
 
 // triageState is w as a case names it.
@@ -89,11 +89,8 @@ func (sc triageScenario) mismatch(w *proto.WorkState, same bool) string {
 	if w == nil {
 		return strings.Join(miss, "; ")
 	}
-	if sc.Question != "" && len(w.Questions) == 0 {
-		miss = append(miss, "the card asks nothing")
-	}
-	if sc.NoQuestion && len(w.Questions) > 0 {
-		miss = append(miss, fmt.Sprintf("the card asks %q", w.Questions[0].Question))
+	if len(w.Questions) > 0 { // question / no_question describe the reply: the model's reading of it is never a card
+		miss = append(miss, fmt.Sprintf("the reply's prose became a card asking %q", w.Questions[0].Question))
 	}
 	if sc.Link != "" && (w.Link == nil || w.Link.URL != sc.Link) {
 		miss = append(miss, "no link "+sc.Link)
@@ -228,12 +225,12 @@ func TestTriageScenariosAreWellFormed(t *testing.T) {
 	}
 }
 
-// judgeTriageWith asks the model with the turn as read, grounds its questions in the whole reply, and says the
-// wait is the approved step only when there is one.
+// judgeTriageWith asks the model with the turn as read, keeps none of the questions it reads off the reply, and says
+// the wait is the approved step only when there is one.
 func TestTriageJudgeModelInput(t *testing.T) {
 	ask := "I'll need your pick between the two palettes."
 	long := strings.Repeat("Before. ", 200) + ask + strings.Repeat(" After.", 250)
-	j := triageJudgeInput{System: prompts.AgentTriage{Owner: "Alex"}, Reply: long, Lang: i18n.En,
+	j := triageJudgeInput{System: prompts.AgentTriage{Owner: "Alex"}, Lang: i18n.En,
 		Input: prompts.AgentTriageInput{Now: "2026-11-10 10:00 Tue", Agent: "Copy", Machine: "mac", Reply: clipMiddleRunes(long, 1500)}}
 	if strings.Contains(j.Input.Reply, ask) {
 		t.Fatal("the request must sit outside the model's clipped reply")
@@ -250,7 +247,7 @@ func TestTriageJudgeModelInput(t *testing.T) {
 	if m.calls != 1 || m.system != prompts.RenderAgentTriage(j.System) || m.user != prompts.RenderAgentTriageInput(j.Input) {
 		t.Fatalf("the model was asked %d times with system %q user %q", m.calls, m.system, m.user)
 	}
-	if triageState(w) != "blocked/user" || len(w.Questions) != 1 || w.Questions[0].Question != ask {
+	if triageState(w) != "blocked/user" || len(w.Questions) != 0 {
 		t.Fatalf("got %+v", w)
 	}
 	if same {

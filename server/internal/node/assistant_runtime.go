@@ -527,9 +527,16 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	// it holds the instructions the runtime needs. Antigravity's own workflow commands are different: agy still needs
 	// them at byte 0, but they run with Persona context, which its runtime puts after the command body.
 	workflow := false
+	isInbox := origin == originInbox || (!originKnown && st.Origin == originInbox)
 	if h.agent() == agentprompt.Antigravity {
 		if ordered, ok := agentprompt.WorkflowCommand(text); ok {
-			text, workflow = ordered, true
+			// Keep workflow commands out of bare control-command handling (so Persona context, beforeSend, and
+			// ttft/working tracking remain intact even on restricted conversations), and promote to byte 0 only
+			// for trusted non-inbox, non-guest sessions.
+			workflow = true
+			if !isInbox && !isGuest {
+				text = ordered
+			}
 		}
 	}
 	command := runtimeCommandOnly(text, len(images)) && !st.AwaitingFirstMessage && !workflow

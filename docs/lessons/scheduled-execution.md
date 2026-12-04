@@ -40,6 +40,14 @@ Keep Task dispatch helpers in Task-owned modules and leave shared scheduler and 
   Keep an old run snapshot's runtime only as compatibility evidence so that task starts fresh; new Claude runs
   follow the CLI-only policy. Exercise stored-task reconstruction, outbound parameters and picker defaults, and
   adapt retry fixtures to the current fake CLI while retaining their same-model and no-fallback assertions.
+
+- A question the manager opens about a stopped conversation (`managerOwnedQuestion`) is not that conversation
+  waiting (#22136). Read as busy, a work card on a scheduled task's own conversation skipped every round until it
+  expired: only a new turn takes it down, and the busy guard kept that turn from starting. Read the row as it would be
+  without those cards, both for the busy guard and for the watch of the round that then goes in (a session review's
+  card stays up through later turns, and read as a wait it ended the round at its first poll). A running turn, a
+  terminal dialog, the owner's input that has not gone in and the conversation's own question still count; test each
+  beside the card.
 ## An old-node capability refusal happens before delivery (#6800)
 
 The device layer returns `node_outdated` before dispatching unsupported requests. A source-chat task may safely fall

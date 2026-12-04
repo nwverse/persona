@@ -544,6 +544,21 @@ describe("AssistantModelPanel with controlled props", () => {
 });
 
 describe("AssistantModelPanel default fallback compatibility", () => {
+  it("keeps all four execution dimensions in the save body and preserves the route when editing only effort", async () => {
+    const model = "claude-opus-5-5";
+    const route = { runtime: "claude", channel: "native:claude", model };
+    const session = makeSession({ launcher: "claude", model_pick: { launcher: "claude", ...route, effort: "high" } });
+    mocks.getSession.mockReturnValue(session);
+    mocks.assistantSetup.mockReturnValue({ provider: "claude", source: "pick", ...route, effort: "high" });
+    await mount({ chat: makeChat({ session }), canSwitch: false });
+
+    expect(mocks.panelProps!.state.current).toMatchObject(route);
+    await expect(mocks.panelProps!.onPick({ provider: "claude", ...route, effort: "high" })).resolves.toBe(true);
+    await expect(mocks.panelProps!.onApplyCurrent?.({ effort: "low" })).resolves.toBe(true);
+    const writes = mocks.api.mock.calls.filter(([path, opts]) => path === "/assistant/conversations/example-conv/model" && opts?.method === "PUT");
+    expect(writes.map(([, opts]) => opts?.json)).toEqual(["high", "low"].map((effort) => ({ launcher: "", machine_id: "example-machine", ...route, effort })));
+  });
+
   it("uses default store, manager, model lists, quotas, API, rollback, and toast paths when controlled props are omitted", async () => {
     const session = makeSession({
       model_pick: { launcher: "relay", model: "sonnet" },
