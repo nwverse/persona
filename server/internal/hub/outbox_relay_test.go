@@ -34,6 +34,7 @@ func TestTheOutboxIsDeliveredOnce(t *testing.T) {
 	c := &client{device: "test-device", out: make(chan []byte, 16)}
 	h := newTestHub(t)
 	h.clients, h.push = map[*client]struct{}{c: {}}, newPusher(t.TempDir(), nil, t.Logf)
+	disablePushGradingForTest(t, h.push)
 	h.onClientMessage(context.Background(), c, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
 	<-c.out
 	if err := h.push.setPrefs(c.device, NotifyPrefs{Input: false, Done: DoneOff}); err != nil {
@@ -337,6 +338,7 @@ func TestPausedOutboxSkipsDeliveryAndPreservesDurableDeduplication(t *testing.T)
 	st := &hookHandOver{seen: map[string]bool{"assistant/ntf_dup": true}}
 	h.store = st
 	h.clients, h.push = map[*client]struct{}{c: {}}, newPusher(t.TempDir(), nil, t.Logf)
+	disablePushGradingForTest(t, h.push)
 	h.onClientMessage(context.Background(), c, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
 	<-c.out
 	if err := h.push.setPrefs(c.device, NotifyPrefs{Input: false, Done: DoneOff}); err != nil {
