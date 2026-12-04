@@ -195,19 +195,12 @@ func TestExternalMergeRPCRejectsUnsupportedRuntimeBeforeFallback(t *testing.T) {
 			t.Run(method+"/"+runtime, func(t *testing.T) {
 				f, launcher, execution, _ := externalAssistantFixture(t, false)
 				id := execution.External.SessionID
-				// Since #22244 session.send resumes only a conversation in a directory the node owns: its own state
-				// directory's assistant, links resolved. Anywhere else it is a stopped Agent and send refuses it.
-				ownDir, err := filepath.EvalSymlinks(f.n.dir)
-				if err != nil {
-					t.Fatal(err)
-				}
-				f.n.dir = ownDir
-				t.Setenv("PERSONA_HOME", ownDir)
-				f.n.state.put(id, sessionState{Launcher: launcher, Cwd: filepath.Join(ownDir, "assistant"), IsMain: true})
+				// Since #22244 session.send resumes only a conversation in a directory the node owns.
+				f.n.state.put(id, sessionState{Launcher: launcher, Cwd: ownAssistantDir(t, f.n), IsMain: true})
 				execution.Runtime = runtime
 				params := externalMergeParams(launcher, execution, "must not be delivered")
 				delete(params, "launcher") // infer the external launcher from the conversation before runtime normalization
-				_, err = nodeCall(t, f.n, method, params)
+				_, err := nodeCall(t, f.n, method, params)
 				requireExternalCode(t, err, "adapter_runtime_unsupported")
 				if f.file("external-argv") != "" || f.file("start.json") != "" || f.file("cli-argv") != "" {
 					t.Fatal("unsupported runtime started a child or fell back to ordinary CLI")
