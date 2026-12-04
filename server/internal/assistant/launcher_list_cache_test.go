@@ -168,10 +168,17 @@ func TestLauncherListCacheServesStaleWhileRefreshing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFakeHub().withMachine()
 		f.launcherList = []proto.Launcher{{Name: "before"}}
-		s := New(Options{Hub: f, Logf: testLogf(t)})
+		h := &concurrentLauncherHub{fakeHub: f, onLaunchersList: func(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+			if ctx.Value(requestDeviceMemoKey{}) != nil || ctx.Value(settingsMemoKey{}) != nil {
+				t.Error("shared launcher list flight inherited a request memo")
+			}
+			return f.DeviceCall(ctx, call)
+		}}
+		s := New(Options{Hub: h, Logf: testLogf(t)})
 		advance := launcherListTestClock(s)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		ctx = withRequestDeviceMemo(ctx)
 		readLauncherListForTest(ctx, s).want(t, "before")
 
 		gate := make(chan struct{})
@@ -214,6 +221,35 @@ func TestLauncherListCacheServesStaleWhileRefreshing(t *testing.T) {
 	})
 }
 
+func TestLauncherBackgroundRefreshReadsFreshDevices(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeHub().withMachine()
+		f.devices = []Device{{ID: "server"}}
+		f.zshrc = map[string][]proto.Launcher{"server": {{Name: "fresh-launcher"}}}
+		st := &memStore{}
+		s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ctx = withRequestDeviceMemo(ctx)
+		if d, ok := s.device(ctx, "server"); !ok || d.Online {
+			t.Fatalf("request device = %+v, found = %v, want offline server", d, ok)
+		}
+		f.mu.Lock()
+		f.devices[0].Online = true
+		f.mu.Unlock()
+
+		s.refreshZshrcLaunchers(ctx, "server")
+		cancel()
+		synctest.Wait()
+
+		var snapshot map[string][]proto.Launcher
+		found, err := st.Setting(t.Context(), launchersZshrcKey, &snapshot)
+		if err != nil || !found || !slices.ContainsFunc(snapshot["server"], func(l proto.Launcher) bool { return l.Name == "fresh-launcher" }) {
+			t.Fatalf("saved background snapshot = %+v, found = %v, err = %v; want the newly online server's launchers", snapshot, found, err)
+		}
+	})
+}
+
 func TestLauncherListCacheStaleBoundaries(t *testing.T) {
 	for _, boundary := range []string{"age limit", "reconnect", "machine invalidation", "all invalidation"} {
 		t.Run(boundary, func(t *testing.T) {
@@ -221,7 +257,7 @@ func TestLauncherListCacheStaleBoundaries(t *testing.T) {
 				f := newFakeHub().withMachine()
 				f.launcherList = []proto.Launcher{{Name: "before"}}
 				s := New(Options{Hub: f, Logf: testLogf(t)})
-				devs := &stubConnectedAtDevices{conn: map[string]time.Time{"server": time.Now()}}
+				devs := &stubConnectedAtDevices{Devices: newFleetDevs(), conn: map[string]time.Time{"server": time.Now()}}
 				s.devs = devs
 				advance := launcherListTestClock(s)
 				ctx := context.Background()
@@ -521,9 +557,9 @@ func TestLauncherListCacheExplicitRefreshBypassesAndBackfills(t *testing.T) {
 }
 
 type stubConnectedAtDevices struct {
-	Devices
-	mu   sync.Mutex
-	conn map[string]time.Time
+	Devices // newFleetDevs(), never nil: NodeConnected's todo token sync calls CallNode in the background
+	mu      sync.Mutex
+	conn    map[string]time.Time
 }
 
 func (d *stubConnectedAtDevices) ConnectedAt(id string) time.Time {
@@ -532,16 +568,16 @@ func (d *stubConnectedAtDevices) ConnectedAt(id string) time.Time {
 	return d.conn[id]
 }
 
+// CallNode: no node answers; a background token sync (NodeConnected) still asks, and nil Devices panicked (#22915).
+func (d *stubConnectedAtDevices) CallNode(context.Context, string, string, json.RawMessage) (json.RawMessage, error) {
+	return nil, errors.New("stub devices: no node answers")
+}
 func (d *stubConnectedAtDevices) Canonical(id string) string { return id }
-
-func (d *stubConnectedAtDevices) Has(string) bool { return false }
-
-func (d *stubConnectedAtDevices) List() []devices.Summary { return nil }
-
+func (d *stubConnectedAtDevices) Has(string) bool            { return false }
+func (d *stubConnectedAtDevices) List() []devices.Summary    { return nil }
 func (d *stubConnectedAtDevices) Summary(string) (devices.Summary, bool) {
 	return devices.Summary{}, false
 }
-
 func (d *stubConnectedAtDevices) MachineResources(string) (*proto.Machine, *proto.MetricSample, *bool) {
 	return nil, nil, nil
 }
@@ -650,7 +686,7 @@ func TestLauncherListCacheInvalidatesOnChangeAndReconnect(t *testing.T) {
 		f.sessions["m1"], f.sessions["m2"] = nil, nil
 		s := newTestService(t, f)
 		conn1 := time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
-		devs := &stubConnectedAtDevices{conn: map[string]time.Time{"m1": conn1, "m2": conn1}}
+		devs := &stubConnectedAtDevices{Devices: newFleetDevs(), conn: map[string]time.Time{"m1": conn1, "m2": conn1}}
 		s.devs = devs
 		ctx := context.Background()
 
@@ -791,7 +827,7 @@ func TestLauncherListCacheFailureWindow(t *testing.T) {
 			f := newFakeHub().withMachine()
 			f.launcherList = nil
 			s := New(Options{Hub: f, Logf: testLogf(t)})
-			devs := &stubConnectedAtDevices{conn: map[string]time.Time{"server": time.Now()}}
+			devs := &stubConnectedAtDevices{Devices: newFleetDevs(), conn: map[string]time.Time{"server": time.Now()}}
 			s.devs = devs
 			advance := launcherListTestClock(s)
 			ctx := context.Background()

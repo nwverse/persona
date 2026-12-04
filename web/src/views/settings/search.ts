@@ -95,6 +95,7 @@ const SHARED_INDEX: SearchGroup[] = [
   // Advanced
   { tab: "advanced", group: t("approval-impact.setting"), hint: t("approval-impact.hint"), anchor: "outward-confirmation" },
   // the assistant's profile
+  { tab: "persona", group: t("settings-inbox-twin.title"), hint: t("settings-inbox-twin.search"), anchor: "inbox-twin" },
   { tab: "persona", group: t("settings-assistantsettings.routines"), hint: t("settings-assistantsettings.proactive_title"), anchor: "routines" },
   { tab: "persona", group: t("assistant-watches.title"), hint: t("settings-assistantsettings.proactive_title"), anchor: "watches" },
   { tab: "persona", group: t("settings-assistantsettings.quiet_tasks"), anchor: "quiet-tasks" },
@@ -102,6 +103,10 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "persona", group: t("settings-assistantsettings.relay_replies"), anchor: "relay-replies" },
   { tab: "persona", group: t("settings-assistantsettings.recent_task_chats"), anchor: "recent-task-chats" },
   { tab: "persona", group: t("settings-assistantsettings.next_suggestions"), anchor: "next-suggestions" },
+  { tab: "persona", group: t("settings-autocompact.main_title"), hint: words(t("settings-autocompact.title"), t("settings-autocompact.main_window")), anchor: "main-compact-window" },
+  { tab: "persona", group: t("settings-autocompact.idle_title"), hint: words(t("settings-autocompact.idle_enabled"), t("settings-autocompact.idle_minutes"), t("settings-autocompact.context_tokens")), anchor: "idle-auto-compact" },
+  { tab: "persona", group: t("settings-autocompact.agy_title"), hint: words(t("settings-autocompact.agy_enabled"), t("settings-autocompact.idle_minutes"), t("settings-autocompact.context_tokens")), anchor: "agy-idle-auto-compact" },
+  { tab: "persona", group: t("settings-autocompact.release_title"), hint: t("settings-autocompact.release_minutes"), anchor: "idle-release" },
   { tab: "persona", group: t("settings-assistantsettings.dashboards"), anchor: "dashboards" },
   { tab: "persona", group: t("settings-assistantsettings.start_requested"), hint: t("settings-assistantsettings.start_title"), anchor: "start-requested" },
   { tab: "persona", group: t("settings-assistantsettings.workspace_preference"), anchor: "workspace-preference" },

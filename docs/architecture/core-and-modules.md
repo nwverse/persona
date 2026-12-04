@@ -400,6 +400,29 @@ call, and a node whose hub announces no `module.imessage` answers as a computer 
 modules" in `scripts/ci/server.sh` runs with `persona_without_imessage` too, and `scripts/ci/core-only-smoke.py`
 checks that a core-only hub has no `imessage` extension.
 
+The same id is also the seam for the official Messages package (#16271): the manager keeps one connector of id
+`imessage` at a time, including during the hand-off. The module Remote (`imessagewire.Remote` through `imessageport`)
+is built only while the registry's `imessage` row is the compiled-in built-in or absent; the manager.json
+`imessage.machine` fallback applies only in that state. An installed row of the same id makes the generic extension
+path register the package's `*proc.Conn`; the module Remote is retained until that connector passes validation and is
+then swapped atomically by `addExtensionConnector` through `connector.Registry.Replace` (one registry lock covers the
+old entry's removal and the new entry's insertion), so concurrent readers never see zero or two connectors and a
+failed registration leaves the Remote serving; `applyIMessage`'s non-built-in branch leaves the Remote in place for
+the ordering where the row reconciliation runs before the package connector is built. The reverse package ->
+built-in rollback is the same atomic swap in the other direction: `removeExtensionConnector` keeps the package
+`*proc.Conn` registered for a restorable rollback (module present, built-in row, a Mac configured) and, after
+releasing the per-id connector lock, `applyIMessage` builds the module Remote and replaces the incumbent through
+`Registry.Replace` under one registry lock, so concurrent `All`/`Get` readers never observe zero connectors during
+the rollback (the concurrent `TestIMessageProviderConnectorRollbackNeverZeroOrTwo` sampler holds it under `-race`);
+removals that cannot restore the built-in use the ordinary `Registry.Remove`. Only the
+approved official provider (`approvedIMessageProvider` in `server/internal/extmgr/imessage_provider.go`: the official
+market with the current or retired official signing key) is admitted like the built-in — its connector is not marked
+as an extension-triage source, so its Inbox items enter as the built-in's did, and the connectors list and
+Integration reads label the row as the `imessage` extension with no account auth; a non-official row of the same id
+keeps the ordinary extension triage. The lock order is the Messages settings lock before the per-id connector
+change lock. The node-side hand-off of the reader and the scoped node calls are described in
+`docs/extensions/extensions.md` ("Programs running on computers").
+
 The `lark` module (#13404) is of the same kind as mail: code the manager runs in process, which the extension host
 drives. The core declares what it needs of the Feishu / Lark bot's client in `server/internal/botport` (the client's REST calls,
 the long connection, the device-code registration, as interfaces over the pure types of `server/internal/botcard`, a

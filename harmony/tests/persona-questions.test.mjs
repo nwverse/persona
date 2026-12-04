@@ -17,13 +17,13 @@ registerHooks({
     if (specifier === '../core/SessionSnapshot' || context.parentURL?.endsWith('/SessionSnapshot.ts') && specifier === './TranscriptCache') return {url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true};
     if (specifier === '@kit.ArkTS') return { url: 'persona-question-test:arkts', shortCircuit: true };
     if (context.parentURL?.endsWith('/ClientModel.ets')) {
-      if (['./Wire', './InteractionDecision', './ChatDraftStore', '../core/MessageImageGallery', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan', '../core/BackgroundActivity', '../core/ChatSendFeedback', '../core/DictationLanguage', './AgentAttention', './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubCompat', '../core/HubModules', '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/MultiComputerLaunch', '../core/ClaudeTakeover'].includes(specifier)) {
+      if (['./Wire', './ClientBootstrap', './InteractionDecision', './ChatDraftStore', '../core/MessageImageGallery', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan', '../core/BackgroundActivity', '../core/ChatSendFeedback', '../core/DictationLanguage', './AgentAttention', './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubCompat', '../core/HubModules', '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/MultiComputerLaunch', '../core/ClaudeTakeover', '../core/MeshPairing', '../core/AssistantWatches', '../core/SupervisionFleet', '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue'].includes(specifier)) {
         const base = new URL(specifier, context.parentURL);
         return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
       }
       return { url: 'persona-question-test:' + specifier, shortCircuit: true };
     }
-    if (context.parentURL?.endsWith('.ets') && (specifier === '../core/OutboundSenders' || specifier === '../core/ItemsLoadRecovery')) {
+    if (context.parentURL?.endsWith('.ets') && (specifier === '../core/OutboundSenders' || specifier === '../core/ItemsLoadRecovery' || specifier === '../core/SupervisionFleet')) {
       return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
     }
     if (context.parentURL?.endsWith('/SessionArchive.ets') || context.parentURL?.endsWith('/SessionRelations.ets') || context.parentURL?.endsWith('/AgentAttention.ets') || context.parentURL?.endsWith('/AgentViews.ets') || context.parentURL?.endsWith('/InteractionDecision.ets') || context.parentURL?.endsWith('/ChatDraftStore.ets')) {
@@ -87,6 +87,7 @@ registerHooks({
         export function scheduleWidgetSnapshotSync(){}
         export const conversationTopicsStore = { forgetHub(){}, invalidate(){}, reconnect(){} };
         export function parseReplyTokenUsage(){ return undefined; }
+        export class IndexedArchiveStore { allowHub(){} hubEpoch(){return 0;} scopeFor(h,m,e=0){return JSON.stringify([h,m,e]);} isOpen(){return false;} isScopeCurrent(){return true;} async open(){} async close(){} async purgeHub(){} async clearOnDemo(){} async search(){return [];} async indexConversations(){} async indexMessages(){} async indexKnowledge(){} }
       `
     };
     if (url.endsWith('.ets')) return {

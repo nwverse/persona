@@ -6,7 +6,7 @@ Callers only prepare data (machine lists, how to address the owner, collected co
 
 What counts as a prompt: system / user text sent to a model, CLAUDE.md written to the assistant directory, snapshots at the start of each message, the first message sent into a chat,
 and explanatory text that wraps data in a prompt (`<persona-context>` blocks, lines such as "类型：飞书私聊"—"Type: Lark direct message"). The user's own words, collected chat history, and document bodies are **data**, not template content.
-MCP tool descriptions and parameter explanations shown to models are also prompts, in `mcp/` (see "MCP tools" below). Tool-result text returned to models still lives in the respective code.
+MCP tool descriptions and parameter explanations shown to models are also prompts, in `mcp/` (see "MCP tools" below). Tool-result text returned to models still lives in the respective code; golden files lock it (see "Tool results" below).
 
 ## Language migration
 
@@ -256,6 +256,7 @@ localize Persona Link's client UI; they do not supply the language of model prom
 | `agents/closeout_ask.md` | The status question to an Agent nobody supervises whose turn did work and ended without a closeout: report where the work already done stands in the closeout form, start nothing new, no pushing, merging, deploying or messaging ([agent-work.md](agent-work.md) "Closeout") | `assistant/agents_closeout_ask.go` |
 | `agents/wake.md` | Wake a waiting Agent when due: what the last turn awaited, continue if ready, ask the user before pushing code / deploying / sending messages | `assistant/agents_triage.go` |
 | `agents/limit_continue.md` | Continue an Agent a subscription usage limit stopped, once the limit reset and its CLI does not go on by itself: pick up where it stopped, redo nothing finished | `assistant/agents_work_tick.go` |
+| `agents/question_timed_out.md` | The answer an Agent's question gets when nobody answered it within the owner's question timeout (#20507): nobody answered within N minutes, do not wait, go on with your best judgment and state the assumption made; en / zh-Hans / ja | `assistant/ask_timeout.go` |
 | `agents/a2a_message.md` | Agent-to-Agent request and update wrapper (`en` / `zh-Hans` / `ja`): names `a2a_report` / `a2a_send`, chat reply fallbacks, and, for terminal sessions without Persona MCP tools or non-Claude A2A / `dispatch_start` launches, the recipient node's verified executable from `node.info` encoded as a JSON string (#13893, [a2a.md](../integrations/a2a.md)) | `assistant/a2a_delivery.go`, `assistant/dispatch.go` |
 | `agents/limit_fallback_continue.md` | Continue an Assistant conversation a usage limit moved to a backup launcher, as the backup's first input after the switch summary: check the progress above, redo nothing finished, go on where it stopped. Every language starts with the standalone `<persona-limit-fallback />` marker, which the hub reads as the `limit_fallback` follow-up ([agent-work.md](agent-work.md) "Usage limits: a backup launcher") | `assistant/limit_fallback.go` |
 | `agents/dispatch_task.md` | First message of an Agent another Agent started on this computer (`dispatch_start`): who handed it the task, that its last reply is the result, no handing on, ask the user before pushing / deploying / sending messages ([plan-agent-dispatch.md](../plans/plan-agent-dispatch.md)) | `assistant/dispatch.go` |
@@ -385,6 +386,10 @@ Mail search, send and attachment-save descriptions are shorter to make room for 
 (#16742). Their argument shapes are unchanged. The move tool uses the UIDVALIDITY now returned by single-account
 search and requires confirmation before writing.
 
+An extension's `mcp_tools` tools are not prompt files: their definitions come from the extension manifest through
+`extmgr.Manager.AgentTools`, and `LocalizeTool` never translates them — the package's own `l10n/<lang>.json`
+`mcp_tools.<name>.description` chain does (docs/extensions/extensions.md "Assistant tools (`mcp_tools`, #13401)").
+
 Health tool discovery (#14713) keeps `health_intake` and `health_strength` out of the shared Assistant list. The first
 list before a session snapshot uses the node's attested `caller_cwd` (#14855). Without that evidence (older nodes,
 Windows and runtime-hosted sessions), a discovery heartbeat adds the tools within 30 seconds after the snapshot
@@ -498,6 +503,17 @@ On 2026-11-01, these goldens were generated from the original code before the mo
 When assistant business logic moved to `server/internal/assistant` on 2026-11-04 (`docs/assistant/assistant.md`, "Boundary with hub"), its prompt goldens moved unchanged to `assistant/testdata/prompts/`, without regeneration. After assistant settings, main chat, and chat creation moved there the same day, `assistant_claude_md.*` and `main_handoff*` goldens also moved unchanged to `assistant/testdata/prompts/` (`assistant/claude_md_test.go`), byte-for-byte identical. When Inbox moved to the manager the same day, `inbox_triage.*`, `inbox_draft.*`, `inbox_judge*`, `inbox_agent.*`, and `inbox_group.*` goldens moved unchanged to `assistant/testdata/prompts/` (`assistant/inbox_golden_test.go`), without regeneration and byte-for-byte identical. When translation followed, `translate_*` moved there unchanged too (`assistant/inbox_translate_test.go`), also byte-for-byte identical.
 
 A size ratchet watches the same goldens' weight (#6881, step P0 of `docs/design/proposals/assistant-instructions.md` 4a): `assistant/prompt_size_ratchet_test.go` measures the UTF-8 size of every `## ` section of the `assistant_claude_md.*` goldens (the part before the first heading counts as `#head`), of every tool object in the assistant's list (`hub/testdata/prompts/mcp_tools/`, rebuilt with `mcptoolgolden.Load`; the compact `json.Marshal` of the whole tool, description and input schema included, under the key `mcp_tools.assistant#<tool>`) of each `supervise.*` golden as a whole, and of the single `supervision_instructions.golden` fragment, and compares the numbers with the baseline `assistant/testdata/prompt_sizes.json`. Any piece growing past its baseline fails the test: growth is a decision made when the baseline is updated, never something a change slips in. The baseline's total only goes down, like the Apple token ratchet (`TokenRatchetTests` in `apple/PersonaTests`): instructions grow one rule at a time, so a rule that has to grow is shortened or moved elsewhere first. A single piece may still grow when text moves between prompts and the total falls by more (a move into the shared instructions shrinks the goldens it came from); such a PR says where the text moved to. `PROMPT_SIZE_UPDATE=1 go test ./internal/assistant -run PromptSizeRatchet` rewrites the baseline after a shrink or such a move — it adds new keys and drops removed ones (a renamed heading shows up as a removal plus an addition) and refuses to write a larger total. It also records each role's fixed prefix as `fixed_prefix.<role>` (`main`, `leader`, `side`, `background`): the `assistant_claude_md` golden the role runs on, its guided supervision policy as `supervisionPolicy` renders it, and every eager tool (`coreTools`, plus `leaderCoreTools` for a leader). These sums stay out of the total and never grow, not even by a move: text that only moves between one role's pieces must not make its requests heavier. Detailed tool rules that are not needed on every call (field edge cases of `task_plan` and `task_review`) live in the `persona-work` skill's references, which the tool description points to.
+
+### Tool results
+
+What a tool answers the model, and the error text of its refusals, are read like a prompt too (#22296). The text stays
+in the tool's code and is locked once, whole: `assistant/tool_result_golden_test.go` has one golden test per tool that
+drives it through its main outcomes and refusals and compares them with `assistant/testdata/prompts/tool_results/`
+(`task_review.golden`: one `## ` section per outcome, a refusal marked `[error]`, ids and clock times as placeholders;
+the file is compared only when every outcome ran). `UPDATE_GOLDEN=1 go test ./internal/assistant -run Golden` rewrites
+them. Behaviour tests do not quote a tool's answer or refusal: they assert what the tool did (the task's state, the ask,
+the cards and pushes that went out, a refused call that left the task as it was), so rewording an answer changes its
+golden and no behaviour test. A new outcome adds a case to its tool's golden test.
 
 ## Behaviour checks
 

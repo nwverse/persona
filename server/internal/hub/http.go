@@ -436,10 +436,11 @@ func (s *statusWriter) Lang() i18n.Lang { return s.lang }
 // Unwrap lets websocket.Accept reach the underlying Hijacker.
 func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 
-// logRequests logs failed and slow requests (method, path, status, time; never the query, body or token) under
+// logRequests logs failed and slow requests (method, path, query shape, status, time) under
 // a request id: the app's X-Client-Request-Id when it sent one, which it shows next to a server error, else a new
-// one. Every response carries it as X-Request-Id. A server error's line also says the code and the error the hub
-// answered with (loggedError): without them a 502 left nothing to go on (#13468).
+// one. The query shape shows parameter names and small scalars for allowlisted paging and read options.
+// Every response carries X-Request-Id. A server error's line also says the code and the error the hub answered with
+// (loggedError): without them a 502 left nothing to go on (#13468).
 func logRequests(h *Hub, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -458,7 +459,10 @@ func logRequests(h *Hub, next http.Handler) http.Handler {
 		next.ServeHTTP(sw, r)
 		// Auth and ingress refusals are logged by securityError (masked, rate limited), WebSocket ones included.
 		if !sw.securityFailure && (sw.status >= 400 || (!longLived(r) && time.Since(start) > 2*time.Second)) {
-			path := loggedPath(r.URL.Path)
+			path, hideQuery := requestLogPath(r.URL.Path)
+			if !hideQuery {
+				path += loggedQueryShape(r.URL.RawQuery)
+			}
 			why := ""
 			if sw.status >= 500 {
 				why = sw.why
@@ -513,11 +517,17 @@ func loggedError(body map[string]any) string {
 	return b.String()
 }
 
-// loggedPath is a request's path as the log may show it: an install code in /i/<code> (a credential) is masked.
+// loggedPath is a request's path as the log may show it, with share capabilities and install codes masked.
 func loggedPath(p string) string {
+	path, _ := requestLogPath(p)
+	return path
+}
+
+// requestLogPath also tells the request logger when to omit the query on a credential-bearing route.
+func requestLogPath(p string) (path string, hideQuery bool) {
 	for _, prefix := range []string{"/share/", publicSharePrefix} {
 		if strings.HasPrefix(p, prefix) {
-			return prefix + "<capability>"
+			return prefix + "<capability>", true
 		}
 	}
 	if rest, ok := strings.CutPrefix(p, installScriptPath); ok {
@@ -526,10 +536,11 @@ func loggedPath(p string) string {
 			if tail != "" {
 				tail = "/" + tail
 			}
-			return installScriptPath + "<code>" + tail
+			return installScriptPath + "<code>" + tail, true
 		}
+		return p, true
 	}
-	return p
+	return p, false
 }
 
 // longLived requests (WebSockets, a plugin's sockets and streams, a meeting's audio socket, a forwarded port's
@@ -1450,8 +1461,8 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	delete(params, "parent")
 	delete(params, "links")
 	name := "" // a local placeholder now; the manager names the returned session in the background
-	if p.TabName == "" && p.ResumeSessionID == "" {
-		name = nameFrom
+	if p.TabName == "" && p.ResumeSessionID == "" && p.Launcher != claudeDesktopLauncher {
+		name = nameFrom // Claude's desktop app has no tab: its manager names the session once the start has ended
 	}
 	// The manager says what it runs on (Models › Agents, a model picked for this start) and names its tab
 	// (agents_link.go).
@@ -1571,7 +1582,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 				return
 			}
 		}
-		h.startEnded(m.cfg.ID, p.ResumeSessionID, params, err)
+		h.startEnded(m.cfg.ID, p.ResumeSessionID, params, nil, err)
 		if re := (*rpc.Error)(nil); checkedResume && errors.As(err, &re) && re.Code == proto.CodeResumeUnknown {
 			// The answer the hub gives a conversation it lists in the space or does not know: the extension is not
 			// told which it was.
@@ -1587,7 +1598,14 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		params["launcher"] = res.Session.Launcher
 	}
 	if !async {
-		h.startEnded(m.cfg.ID, p.ResumeSessionID, params, nil)
+		var started *assistantwire.StartedSession
+		if p.ResumeSessionID == "" && res.Session.SessionID != "" && res.Session.SourceKind == proto.SourceClaudeDesktop {
+			// Seeded under a placeholder title (node/claudedesktop_new.go): the manager names it from what the start
+			// asked, off the start's path (assistant/desktop_start_naming.go, #13728).
+			started = &assistantwire.StartedSession{SessionID: assistantwire.AgentSessionID(res.Session.SessionID),
+				Title: res.Session.Title, NameFrom: cutNameFrom(nameFrom)}
+		}
+		h.startEnded(m.cfg.ID, p.ResumeSessionID, params, started, nil)
 	}
 	recordFirstInput := func() {
 		// Before the machine lists it, the returned session says where it runs.
@@ -1695,13 +1713,14 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 // startEnded tells the machine's manager how an app's start went, for launcher health (#1642,
 // assistant/launcher_health_starts.go): one that failed, or one the node ran before answering that worked; the manager
 // follows one answered at once (async) in the session list. A start whose outcome the hub does not know (the machine
-// away, the call timed out) is not told, nor a resume on the launcher it had (which one the node ran is its).
-func (h *Hub) startEnded(mid, resume string, params map[string]any, err error) {
+// away, the call timed out) is not told, nor a resume on the launcher it had (which one the node ran is its). started
+// is the new session a start made in Claude's desktop app, for the manager to name (nil for any other).
+func (h *Hub) startEnded(mid, resume string, params map[string]any, started *assistantwire.StartedSession, err error) {
 	launcher, _ := params["launcher"].(string)
 	if launcher == "" && resume != "" {
 		return
 	}
-	r := assistantwire.StartEnded{MachineID: mid, SessionID: resume, Launcher: launcher, OK: err == nil}
+	r := assistantwire.StartEnded{MachineID: mid, SessionID: resume, Launcher: launcher, OK: err == nil, Started: started}
 	if err != nil {
 		if code := apierr.NodeCode(err); code == "timeout" || code == "node_unreachable" || errors.Is(err, context.Canceled) {
 			return
@@ -1760,8 +1779,23 @@ func startBudget(async bool) time.Duration {
 	return 100 * time.Second
 }
 
+// claudeDesktopLauncher is the node's launcher that starts a session in Claude's desktop app (node/claudedesktop_new.go).
+const claudeDesktopLauncher = "claude-desktop"
+
+// cutNameFrom is what a started session is named from: the start of it, at most assistantwire.StartedNameFromRunes.
+func cutNameFrom(s string) string {
+	n := 0
+	for i := range s {
+		if n == assistantwire.StartedNameFromRunes {
+			return s[:i]
+		}
+		n++
+	}
+	return s
+}
+
 func desktopStartLauncher(launcher string) bool {
-	return launcher == "claude-desktop" || launcher == "codex-app"
+	return launcher == claudeDesktopLauncher || launcher == "codex-app"
 }
 
 func startBudgetForLauncher(async bool, launcher string) time.Duration {

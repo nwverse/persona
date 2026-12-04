@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -701,7 +702,7 @@ func TestUserApproval(t *testing.T) {
 			t.Errorf("%s %s %s: the user's = %v, want %v (%q)", tc.ix.ToolName, tc.ix.ToolInput, tc.ix.Plan, got, tc.user, userApproval(tc.ix))
 		}
 	}
-	for _, w := range userApprovalWords {
+	for _, w := range ownercard.ApprovalWords {
 		if !slices.Contains(riskyWords, w) {
 			t.Errorf("%q is not one of riskyWords", w)
 		}
@@ -1677,9 +1678,10 @@ func TestAskSideConversationFallbacksAndEdgeCases(t *testing.T) {
 			want:    []string{"conv1"},
 		},
 		{
-			name:    "non_main_space",
+			// Custody (design section 3.3.2): a conversation in a space supervises the tasks it dispatched.
+			name:    "space_conversation_supervises",
 			session: &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Space: "health", Status: proto.StatusIdle},
-			want:    []string{"conv1"},
+			want:    []string{"side1"},
 		},
 		{
 			name: "runtime_without_supervision_policy",

@@ -25,6 +25,8 @@ registerHooks({
    export const appMemoryOptimizer={async evictFilePages(files){s.evictedPages=(s.evictedPages||[]).concat(files);},async evictModuleFilePages(modules){s.evictedModules=(s.evictedModules||[]).concat(modules);}};
    export const nativeMemoryOptimizer={handleMemoryLevel(level,evictFiles,evictModules){if(level>=1 && evictFiles)evictFiles(['libpersona_core_ohos.so','libpersona_ssh.so','libpersona_ssh_core.so']).catch(()=>{});if(level>=2 && evictModules)evictModules(['entry']).catch(()=>{});}};
    export function registerNativeCoreProjections(){s.nativeCoreRegistered=(s.nativeCoreRegistered||0)+1;return [];}
+   export function registerNativeCoreContinuity(){s.nativeCoreContinuityRegistered=(s.nativeCoreContinuityRegistered||0)+1;return true;}
+   export function registerNativeScreenVideoDecoder(){s.nativeScreenVideoRegistered=(s.nativeScreenVideoRegistered||0)+1;}
    export function clearNativeCoreCaches(){s.nativeCoreCachesCleared=(s.nativeCoreCachesCleared||0)+1;}
    export const rpc={};
    export class UIAbility {context={config:{fontSizeScale:1},resourceManager:{},getApplicationContext:()=>({setColorMode(){}})};callee={on(m,cb){s.callees=s.callees||{};s.callees[m]=cb;},off(m){if(s.callees)delete s.callees[m];}};}
@@ -61,6 +63,8 @@ registerHooks({
    export const nativePushKit={async initialize(){return false;},shutdown(){}};
    export const deviceLook={async initialize(){},async bind(owner){if(owner===undefined)s.lookUnbinds++;}};
    export const nativeEnvironment={update(){},bindWindow(){},unbindWindow(){}};
+   export const nativeDesktopStatusBar={async initialize(){return false;},setActionHandler(){},async syncFromModel(){},async refreshForLocaleOrLock(){},async forgetProfile(){},async shutdown(){s.desktopStatusBarShutdowns=(s.desktopStatusBarShutdowns||0)+1;}};
+   export const nativeFloatWindow={bindAbilityContext(){},bindWindowStage(){},unbindWindowStage(){},setRestoreActionHandler(){},updatePulseSummary(){},syncFromModel(){},async focusMainWindow(){},async closeAllSubWindows(){},async forgetProfile(){},async shutdown(){s.floatWindowShutdowns=(s.floatWindowShutdowns||0)+1;}};
    export const AgentViewCore={fallback:null};export function nativeAgentViews(input){return input;}export function clearAgentListSortCaches(){}
    export const ClientModel={registerForgetHook(fn){s.forgetHooks=s.forgetHooks||[];s.forgetHooks.push(fn);s.forgetHook=async(id,ctx)=>{for(const h of s.forgetHooks)await h(id,ctx);};},registerStatusHook(fn){s.statusHooks=s.statusHooks||[];s.statusHooks.push(fn);s.statusHook=(p,w,ctx)=>{for(const h of s.statusHooks)h(p,w,ctx);};},registerMemoryTrimHook(fn){s.memoryTrimHooks=s.memoryTrimHooks||[];s.memoryTrimHooks.push(fn);},registerModelSyncHook(fn){s.modelSyncHooks=s.modelSyncHooks||[];s.modelSyncHooks.push(fn);}};
    export const client={get ready(){return s.ready;},set ready(value){s.ready=value;},appearance:0,get language(){return s.language;},announceLanguage(){s.localeAnnouncements++;},error:'',demo:false,connected:false,profile:{id:'',manager:''},profiles:[],initialize:()=>s.init,activateForeground(){s.activated++;},async foregrounded(){s.foregrounded++;},async background(){s.background++;},suspendBackgroundTransport(){},async shutdown(){s.background++;},async openNotification(target){s.notifications.push(target);},openXiaoYiRoute(route){s.xiaoYiRoutes.push(route);},async reconcileWrites(){},queueContinuation(){},setPushRouteRegistered(){},handleNetworkResilienceEvent(){},trimMemory(level){s.trimmedMemory=(s.trimmedMemory||[]);s.trimmedMemory.push(level);}};
@@ -174,6 +178,8 @@ test('EntryAbility registers XiaoYi forget/status hooks onCreate and resets sugg
  ability.onDestroy();
  assert.equal(state.suggestionsScheduleReset, 1);
  assert.equal(state.harmonyShareUnregistered, 1);
+ assert.equal(state.desktopStatusBarShutdowns >= 1, true);
+ assert.equal(state.floatWindowShutdowns >= 1, true);
 });
 
 test('EntryAbility suspends HarmonyShare onBackground, resumes onForeground, and unregisters onDestroy', () => {

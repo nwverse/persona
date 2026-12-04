@@ -106,6 +106,7 @@ func TestInboxReplyPolicyQueueGate(t *testing.T) {
 	for _, route := range []string{"owner_only", "bot", "no_reply"} {
 		t.Run(route, func(t *testing.T) {
 			h := agentHub(t)
+			h.enableTwin()
 			h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = legacyReplyPolicyTestConfig() })
 			it := actionItem("lark:queued:"+route, time.Now())
 			it.Source = "lark"
@@ -123,6 +124,7 @@ func TestInboxReplyPolicyQueueGate(t *testing.T) {
 	}
 	t.Run("unclassified waits for a later classification pass", func(t *testing.T) {
 		h := agentHub(t)
+		h.enableTwin()
 		h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = legacyReplyPolicyTestConfig() })
 		it := actionItem("lark:queued:unclassified", time.Now())
 		it.Source = "lark"
@@ -192,6 +194,7 @@ func TestInboxReplyPolicyRestrictedHandPassSkipsTaskSideEffectsLegacySchema(t *t
 
 func TestInboxReplyPolicyOverridesTwinFirstLegacySchema(t *testing.T) {
 	h := agentHub(t)
+	h.enableTwin()
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = legacyReplyPolicyTestConfig() })
 	it := actionItem("lark:queued:twin-first", time.Now())
 	it.Source = "lark"
@@ -241,6 +244,7 @@ func TestInboxReplyPolicyClassifiesTwinFirstFYIBeforeQueueLegacySchema(t *testin
 func TestInboxReplyPolicyFreshAdmissionAndHandbackLegacySchema(t *testing.T) {
 	t.Run("queue admission observes a newly enabled policy", func(t *testing.T) {
 		h := agentHub(t)
+		h.enableTwin()
 		h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = legacyReplyPolicyTestConfig() })
 		h.inbox.cfgMu.Lock()
 		h.inbox.cfg = assistantwire.InboxConfig{}
@@ -1683,6 +1687,7 @@ func TestInboxReplyPolicyClassificationFailClosedLegacySchema(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := agentHub(t)
+			h.enableTwin()
 			cfg := legacyReplyPolicyTestConfig()
 			cfg.RequireIndependentReview = tc.requireReview
 			h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = cfg })
@@ -1751,6 +1756,7 @@ func TestInboxReplyPolicyReviewRequirementChangeReclassifiesLegacySchema(t *test
 
 func TestInboxReplyPolicyIndependentReviewDisagreementFailsClosedLegacySchema(t *testing.T) {
 	h := agentHub(t)
+	h.enableTwin()
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		category := "ordinary_coordination"
@@ -2080,7 +2086,8 @@ func TestInboxReplyPolicyCompiledQueueGate(t *testing.T) {
 	}
 
 	t.Run("fails_closed_on_invalid_route_error_and_timeout", func(t *testing.T) {
-		for _, mode := range []string{"invalid_route", "http_error", "timeout"} {
+		// owner_draft_category_with_route_field: the schema violation keeps its owner-draft category and route, with an error.
+		for _, mode := range []string{"invalid_route", "http_error", "timeout", "owner_draft_category_with_route_field"} {
 			t.Run(mode, func(t *testing.T) {
 				cfg := assistantwire.InboxReplyPolicyConfig{Enabled: true, Revision: "q-err"}
 				if mode == "invalid_route" {
@@ -2088,7 +2095,7 @@ func TestInboxReplyPolicyCompiledQueueGate(t *testing.T) {
 				}
 				var model *ai.Client
 				switch mode {
-				case "invalid_route":
+				case "invalid_route", "owner_draft_category_with_route_field":
 					model, _ = replyPolicyClassifierModel(t, func(_ int, _, _ string, _ *http.Request) (int, string) {
 						return http.StatusOK, `{"category":"routine_reply","route":"owner_draft","reason":"try bypass"}`
 					})
@@ -2138,25 +2145,27 @@ func TestInboxReplyPolicyCompiledQueueGate(t *testing.T) {
 		}
 	})
 
-	t.Run("releases_prequeued_item_when_policy_revision_changes", func(t *testing.T) {
-		model, _ := replyPolicyClassifierModel(t, func(_ int, _, _ string, _ *http.Request) (int, string) {
+	// queuedUnderV1 queues an item with a current owner-draft snapshot under policy revision v1.
+	queuedUnderV1 := func(t *testing.T, id string) (*inboxHub, *InboxItem, func() int) {
+		model, calls := replyPolicyClassifierModel(t, func(_ int, _, _ string, _ *http.Request) (int, string) {
 			return http.StatusOK, `{"category":"routine_reply","reason":"normal"}`
 		})
 		h, _ := newReplyPolicyHub(t, assistantwire.InboxReplyPolicyConfig{Enabled: true, Revision: "v1"}, model)
-		it := replyPolicyTestItem("lark:q-stale:1", "1", "Please check this")
+		it := replyPolicyTestItem(id, "1", "Please check this")
 		h.inbox.mu.Lock()
 		h.inbox.items[it.ID] = it
 		specV1 := compileReplyPolicy(h.in.cfg.ReplyPolicy)
-		it.ReplyPolicy = &InboxReplyPolicySnapshot{
-			Category:       ReplyCategoryRoutineReply,
-			Route:          assistantwire.ReplyRouteOwnerDraft,
-			ContentVersion: replyPolicyContentVersion(it),
-			PolicyRevision: specV1.revision,
-		}
+		it.ReplyPolicy = &InboxReplyPolicySnapshot{Category: ReplyCategoryRoutineReply, Route: assistantwire.ReplyRouteOwnerDraft,
+			ContentVersion: replyPolicyContentVersion(it), PolicyRevision: specV1.revision}
 		h.inbox.mu.Unlock()
 		if ws := h.inbox.escalateWithPolicy(time.Now().Add(-time.Hour), time.Now(), specV1); len(ws) != 1 {
 			t.Fatalf("expected item to queue under v1, got %d", len(ws))
 		}
+		return h, it, calls
+	}
+
+	t.Run("releases_prequeued_item_when_policy_revision_changes", func(t *testing.T) {
+		h, it, _ := queuedUnderV1(t, "lark:q-stale:1")
 
 		// Policy revision changes before startInboxAgents runs; stale queued item must be released, not started.
 		h.setConfig(func(c *assistantwire.InboxConfig) {
@@ -2172,6 +2181,27 @@ func TestInboxReplyPolicyCompiledQueueGate(t *testing.T) {
 		h.inbox.mu.Unlock()
 		if state != AgentSkipped || handlingState != HandlingDone {
 			t.Fatalf("expected released queue item, got agent=%s handling=%s", state, handlingState)
+		}
+	})
+
+	t.Run("reclassifies_prequeued_item_before_starting_it_after_a_revision_change", func(t *testing.T) {
+		h, it, calls := queuedUnderV1(t, "lark:q-requeue:1")
+
+		// The next pass classifies the still-queued row under v2 before deciding whether to start or release it.
+		h.setConfig(func(c *assistantwire.InboxConfig) {
+			c.ReplyPolicy.Revision = "v2"
+		})
+		h.handPass(context.Background())
+		h.inbox.mu.Lock()
+		snap := it.ReplyPolicy
+		agent := *it.Agent
+		h.inbox.mu.Unlock()
+		if h.f.made != 1 {
+			t.Fatalf("queued item still allowed under v2 was not classified again and started: starts=%d agent=%s", h.f.made, agent.State)
+		}
+		wantRev := compileReplyPolicy(assistantwire.InboxReplyPolicyConfig{Enabled: true, Revision: "v2"}).revision
+		if calls() != 1 || snap == nil || snap.PolicyRevision != wantRev {
+			t.Fatalf("queued item started without a v2 classification: calls=%d snapshot=%+v", calls(), snap)
 		}
 	})
 
@@ -2750,6 +2780,38 @@ func TestInboxReplyPolicyDraftAndRetryGates(t *testing.T) {
 		}
 	})
 
+	t.Run("draftReply_refuses_owner_only_instruction_before_generating", func(t *testing.T) {
+		const instruction = "Tell them I approve the payout"
+		classifier, _ := replyPolicyClassifierModel(t, func(_ int, _, user string, _ *http.Request) (int, string) {
+			// The owner's instruction, judged as the reply text, commits to an approval; a generated reply that leaves
+			// the approval out would pass on its own.
+			if strings.HasSuffix(strings.TrimSpace(user), instruction) {
+				return http.StatusOK, `{"category":"approval_commitment","reason":"the instruction approves a payout"}`
+			}
+			return http.StatusOK, `{"category":"routine_reply","reason":"ok"}`
+		})
+		draftModel, draftCalls := replyPolicyClassifierModel(t, func(_ int, _, _ string, _ *http.Request) (int, string) {
+			return http.StatusOK, "Thanks, I will get back to you shortly."
+		})
+		h, _ := newReplyPolicyHub(t, assistantwire.InboxReplyPolicyConfig{Enabled: true, Revision: "draft-v1"}, classifier)
+		h.in.models[purposeDraft] = draftModel
+		it := replyPolicyTestItem("lark:draft-instruction:1", "1", "Can we go ahead with the payout?")
+		h.inbox.mu.Lock()
+		h.inbox.items[it.ID] = it
+		h.inbox.mu.Unlock()
+
+		got, err := h.draftReply(context.Background(), it.ID, instruction)
+		if !replyPolicyDenied(err) || got != "" {
+			t.Fatalf("an owner-only instruction produced a draft: text=%q err=%v", got, err)
+		}
+		h.inbox.mu.Lock()
+		g := currentSuggestion(it)
+		h.inbox.mu.Unlock()
+		if g != nil || draftCalls() != 0 {
+			t.Fatalf("an owner-only instruction reached the draft model or a card: draft calls=%d suggestion=%+v", draftCalls(), g)
+		}
+	})
+
 	t.Run("draftReply_returns_errNoInboxItem_when_removed_during_generation", func(t *testing.T) {
 		classifier, classifierCalls := replyPolicyClassifierModel(t, func(_ int, _, _ string, _ *http.Request) (int, string) {
 			return http.StatusOK, `{"category":"routine_reply","reason":"initial question"}`
@@ -2857,7 +2919,7 @@ func TestInboxReplyPolicyIndependentReviewReceivesClassificationInstructions(t *
 	it.Source = "lark"
 	it.Agent = &InboxAgent{State: AgentQueued}
 	h.inbox.items[it.ID] = it
-	h.classifyInboxReplyPolicies(t.Context(), cfg)
+	h.gateReplyPolicyQueue(t.Context(), compileReplyPolicy(cfg), time.Time{})
 
 	mu.Lock()
 	got := append([]capturedCall(nil), requests...)
@@ -2866,7 +2928,7 @@ func TestInboxReplyPolicyIndependentReviewReceivesClassificationInstructions(t *
 		t.Fatalf("independent review made %d model calls, want primary plus reviewer", len(got))
 	}
 	snap := it.ReplyPolicy
-	if snap == nil || snap.Category != "custom_owner_action" || snap.Route != ReplyRouteOwnerDraft || !snap.Reviewed || snap.ContentVersion == "" || snap.PolicyRevision != compileReplyPolicy(cfg).revision || snap.Error != "" || !replyPolicyClassificationCurrent(it, cfg) {
+	if snap == nil || snap.Category != "custom_owner_action" || snap.Route != ReplyRouteOwnerDraft || !snap.Reviewed || snap.ContentVersion != replyPolicyContentVersion(it) || snap.PolicyRevision != compileReplyPolicy(cfg).revision || snap.Error != "" {
 		t.Fatalf("fully instructed agreeing review did not produce a current reviewed snapshot: %+v", snap)
 	}
 	if got[0].System != classifierSystem || got[1].System != classifierSystem {
@@ -3143,6 +3205,55 @@ func TestInboxReplyPolicyMetadataOnlyMemberUpdateDoesNotReopenSurvivor(t *testin
 	}
 }
 
+// A survivor refresh that had to clip the retained member text keeps the row fail closed: a later refresh that fits
+// does not restore what the classifier never saw, so no draft is written for it.
+func TestInboxReplyPolicyClippedSurvivorRefreshStaysTruncated(t *testing.T) {
+	h := agentHub(t)
+	cfg := replyPolicyTestConfig()
+	cfg.Sources = []string{"synthetic"}
+	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = cfg })
+	classifier, classifierCalls := captureModel(t, `{"category":"ordinary_coordination"}`)
+	h.in.model = classifier
+	draftModel, draftCalls := captureModel(t, "Synthetic draft written from a clipped conversation")
+	h.in.models[purposeDraft] = draftModel
+	base := time.Now().Add(-time.Hour)
+	survivor := &InboxItem{ID: "synthetic:clip-survivor", Source: "synthetic", Kind: KindDM, Last: "survivor-1",
+		Context: "Original survivor context", Count: 2, UpdatedAt: base.Add(time.Minute), StartedAt: base,
+		Tier: TierAction, TriagedAt: "survivor-1", Connector: &InboxConnector{Thread: "survivor"},
+		MergedFrom: []InboxMergeRef{{ID: "synthetic:clip-member", Source: "synthetic"}}}
+	member := &InboxItem{ID: "synthetic:clip-member", Source: "synthetic", Kind: KindDM, Last: "member-1",
+		Context: strings.Repeat("m", mergeCtxMax-100), Count: 1, UpdatedAt: base, StartedAt: base,
+		Tier: TierAction, TriagedAt: "member-1", MergedInto: survivor.ID, Connector: &InboxConnector{Thread: "member"}}
+	h.inbox.mu.Lock()
+	h.inbox.items[survivor.ID], h.inbox.items[member.ID] = survivor, member
+	h.inbox.mu.Unlock()
+	refresh := func(last, context string, at time.Time) int {
+		t.Helper()
+		h.inbox.mu.Lock()
+		defer h.inbox.mu.Unlock()
+		h.inbox.applyConnector("synthetic", "", []connector.InboxThing{{Thread: "survivor", Kind: KindDM, Title: "Synthetic thread",
+			Sender: "Example contact", Preview: context, Context: context, At: at, Last: last}}, time.Now())
+		if survivor.Last != last || !strings.HasPrefix(survivor.Context, member.Context) {
+			t.Fatalf("test setup: the survivor was not refreshed to %s with its member text first: last=%s", last, survivor.Last)
+		}
+		return utf8.RuneCountInString(survivor.Context)
+	}
+	if n := refresh("survivor-2", strings.Repeat("s", 200), base.Add(2*time.Minute)); n != mergeCtxMax {
+		t.Fatalf("test setup: the first refresh was not clipped: %d runes", n)
+	}
+	if n := refresh("survivor-3", "Synthetic short follow-up", base.Add(3*time.Minute)); n >= mergeCtxMax {
+		t.Fatalf("test setup: the second refresh did not fit: %d runes", n)
+	}
+
+	text, err := h.draftReply(t.Context(), survivor.ID, "")
+	if !replyPolicyDenied(err) || text != "" {
+		t.Fatalf("a survivor whose refresh was clipped got a draft: text=%q err=%v", text, err)
+	}
+	if n, d := len(classifierCalls()), len(draftCalls()); n != 0 || d != 0 {
+		t.Fatalf("clipped survivor text reached a model: classifier calls=%d draft calls=%d", n, d)
+	}
+}
+
 func TestInboxReplyPolicyCompleteMailBodyWithHeadersIsNotTruncated(t *testing.T) {
 	h := agentHub(t)
 	now := time.Now().UTC()
@@ -3409,7 +3520,6 @@ func TestInboxReplyPolicyInitiallyOutOfScopeQueueStaysLegacy(t *testing.T) {
 	it := replyPolicyTestItem("lark:review13-out-of-scope-queue", "100", "Synthetic Lark request outside a mail-only policy")
 	it.Agent = &InboxAgent{State: AgentQueued}
 	h.inbox.items[it.ID] = it
-	h.classifyInboxReplyPolicies(t.Context(), cfg)
 	policy := compileReplyPolicy(cfg)
 	h.inbox.mu.Lock()
 	needs := h.inbox.needsReplyPolicyQueueCheckLocked(it, policy, time.Now().Add(-time.Hour))
@@ -3490,6 +3600,56 @@ func TestInboxReplyPolicyPostVetoConfigOutageIsRetryableKnownNone(t *testing.T) 
 	loaded := restarted.inbox.items[it.ID]
 	restarted.inbox.mu.Unlock()
 	assertReason("persisted", loaded)
+}
+
+// A retry is held to its attempt's own final-text classification: when the first confirmation's check said owner-only
+// but a configuration outage made the attempt retryable, the retry is refused even if the classifier now says ordinary.
+func TestInboxReplyPolicyRetryKeepsItsAttemptsOwnerOnlyResult(t *testing.T) {
+	h, lark, it := handledHub(t)
+	replyPolicyReview8OrdinaryItem(h, it)
+	if _, err := suggestOrdinaryReplyForFixture(t, h, `{"kind":"reply","text":"Synthetic reply first judged owner-only"}`); err != nil {
+		t.Fatal(err)
+	}
+	model, _ := replyPolicyClassifierModel(t, func(call int, _, _ string, _ *http.Request) (int, string) {
+		if call == 1 {
+			return http.StatusOK, `{"category":"approval_permission"}`
+		}
+		return http.StatusOK, `{"category":"ordinary_coordination"}`
+	})
+	h.in.setModel(model)
+	h.in.mu.Lock()
+	reads := 0
+	h.in.configHook = func() {
+		h.in.mu.Lock()
+		reads++
+		if reads == 2 {
+			h.in.configErr = errors.New("synthetic outage at the post-final-veto fresh read")
+		}
+		h.in.mu.Unlock()
+	}
+	h.in.mu.Unlock()
+	confirm := suggestionReq{Version: 1, Action: suggestConfirm, ClientID: recoveryFirstID}
+	if _, err := h.actOnSuggestion(t.Context(), it.ID, confirm, true); err == nil {
+		t.Fatal("test setup: the first confirmation did not fail")
+	}
+	h.inbox.mu.Lock()
+	a := suggestionAttempt(it, 1)
+	retryable := a != nil && a.Status == suggestionFailed && a.Retryable && a.Route == ReplyRouteOwnerOnly
+	h.inbox.mu.Unlock()
+	if !retryable || len(lark.got) != 0 {
+		t.Fatalf("test setup: want a retryable attempt carrying the owner-only result and no send, got %+v sent=%d", a, len(lark.got))
+	}
+
+	h.in.mu.Lock()
+	h.in.configHook, h.in.configErr = nil, nil
+	h.in.mu.Unlock()
+	_, err := h.actOnSuggestion(t.Context(), it.ID, confirm, true)
+	if len(lark.got) != 0 {
+		t.Fatalf("a retry sent a reply whose own final-text check said owner-only: %+v", lark.got)
+	}
+	if !replyPolicyDenied(err) {
+		t.Fatalf("retry of an owner-only attempt error = %v, want a reply-policy refusal", err)
+	}
 }
 
 func TestInboxReplyPolicyContentVersionIncludesSourcesAndTruncation(t *testing.T) {

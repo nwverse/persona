@@ -137,7 +137,8 @@ type Machine struct {
 	deployVersion        string
 	deployRun            *deployRun
 	deployWatch          *nodeDeployWatch
-	updateHandoff        bool // grace expired while waiting for idle: no new headless turns until the update settles
+	switching            switchingQueue // bounded session.send queue during switching handover window (deploy_rpc.go)
+	updateHandoff        bool           // grace expired while waiting for idle: no new headless turns until the update settles
 	// via is how the connection runs (local | ssh | tailcat | link | service | hub), path how tailcat's packets go.
 	via, path                  string
 	directFailed, switchedBack time.Time
@@ -814,6 +815,9 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 	if method == "session.switch" && !nodeHas(info, nodeproto.LauncherSwitchIdle) {
 		// An older node answers "unknown method", or would take it as another session call (the batch switch, #6008).
 		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "hub-machine.node_no_launcher_switch_now")}
+	}
+	if method == nodeproto.MethodSessionClear && !nodeHas(info, nodeproto.SessionClear) {
+		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "rpc-errors.node_outdated")}
 	}
 	if method == proto.MethodModelHTTP && !nodeHas(info, nodeproto.ModelHTTP) {
 		// An older node would answer "unknown method": an API connection that sends through it says to update it.

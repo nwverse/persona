@@ -18,6 +18,7 @@ const PAGES = [
   "./TerminalModeSetting.tsx",
   "./SidebarPages.tsx",
   "./AssistantSettings.tsx",
+  "./InboxTwinSettings.tsx",
   "./AgentAutoNaming.tsx",
   "./TaskTrust.tsx",
   "./StandingAuthorizations.tsx",
@@ -149,6 +150,26 @@ describe("the settings search's index", () => {
     finds(t("settings.device_tokens"), "devices", "devices");
     finds("API Key", "models", "settings-providers");
     if (lang !== "ja") finds("token", "devices", "devices");
+  });
+
+  it.each(languages)("finds the assistant compaction chapter and its four groups in $lang", ({ t, searchSettings }) => {
+    for (const [key, anchor] of [
+      ["title", "main-compact-window"],
+      ["main_title", "main-compact-window"],
+      ["idle_title", "idle-auto-compact"],
+      ["agy_title", "agy-idle-auto-compact"],
+      ["release_title", "idle-release"],
+    ]) {
+      const label = t(`settings-autocompact.${key}`);
+      expect(searchSettings(label).groups, label).toContainEqual(expect.objectContaining({ tab: "persona", anchor }));
+    }
+  });
+
+  it.each(languages)("finds the AI twin by name and related words in $lang", ({ lang, t, searchSettings }) => {
+    const queries: Record<string, string> = { en: "draft replies", "zh-Hans": "分身总开关", ja: "AI ツイン" };
+    for (const label of [t("settings-inbox-twin.title"), t("settings-inbox-twin.chapter"), queries[lang]]) {
+      expect(searchSettings(label).groups).toContainEqual(expect.objectContaining({ tab: "persona", anchor: "inbox-twin" }));
+    }
   });
 
   it.each(languages)("finds registered feature switches and their group in General in $lang", ({ t, searchSettings, registerModule, resetModulesForTest }) => {

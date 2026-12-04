@@ -432,7 +432,7 @@ func (in *fakeInbox) answer(ctx context.Context, p AppCall) (json.RawMessage, bo
 					ResolvedName:      opt.ResolvedName,
 					Disabled:          opt.Disabled,
 					UnavailableReason: opt.UnavailableReason,
-					Hint:              opt.Hint,
+					Hint:              sanitizeOutboundDisplay(opt.Hint, 200),
 				})
 			}
 			entries = append(entries, phase1Entry{
@@ -923,6 +923,11 @@ func (h *inboxHub) setConfig(fn func(*assistantwire.InboxConfig)) {
 	h.inbox.cfgMu.Lock()
 	h.inbox.cfgAt = time.Time{}
 	h.inbox.cfgMu.Unlock()
+}
+
+// enableTwin gives direct queue and start tests the live setting they would have in an enabled handling pass.
+func (h *inboxHub) enableTwin() {
+	h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled = true })
 }
 
 // The hub's rounds, by the names its tests used.

@@ -6,7 +6,8 @@
     "mainElement": "EntryAbility",
     "deviceTypes": [
       "phone",
-      "tablet"
+      "tablet",
+      "2in1"
     ],
     "deliveryWithInstall": true,
     "installationFree": false,
@@ -131,6 +132,20 @@
         "srcEntry": "./ets/liveview/PersonaLiveViewCardAbility.ets",
         "type": "liveViewCard",
         "description": "$string:live_view_card_ability_desc",
+        "exported": false
+      },
+      {
+        "name": "PersonaLiveViewLockScreenAbility",
+        "srcEntry": "./ets/liveview/PersonaLiveViewLockScreenAbility.ets",
+        "type": "liveViewLockScreen",
+        "description": "$string:xy2_lockscreen_ability_desc",
+        "exported": false
+      },
+      {
+        "name": "PersonaLiveFormExtensionAbility",
+        "srcEntry": "./ets/formability/PersonaLiveFormExtensionAbility.ets",
+        "type": "liveForm",
+        "description": "$string:xy2_liveform_ability_desc",
         "exported": false
       },
       {
@@ -280,6 +295,16 @@
       },
       {
         "name": "ohos.permission.ACCESS_BIOMETRIC"
+      },
+      {
+        "name": "ohos.permission.FLOAT_VIEW",
+        "reason": "$string:float_view_reason",
+        "usedScene": {
+          "abilities": [
+            "EntryAbility"
+          ],
+          "when": "inuse"
+        }
       }
     ],
     "metadata": [
