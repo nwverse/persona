@@ -5,6 +5,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/modules/engines-extra/rexcli"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -49,10 +50,18 @@ func (h *Host) applyProgramStatus(ctx context.Context, sessionID, blockID string
 	if agent == "" {
 		return
 	}
-	a.Agent, a.AgentStatus = agent, rexProgramState(selected.State())
+	state, status := rexProgramState(selected.State())
+	kind := dialogwire.OSC7501Kind(selected.Kind().String())
+	message := rexStatusMessage(selected.Message())
+	a.Agent, a.AgentStatus = agent, status
 	a.ForegroundPID = fg.Pid()
+	a.OSC7501 = &dialogwire.OSC7501Status{
+		App: selected.App(), State: state, Kind: kind, Message: message,
+		Authoritative: (agent == "claude" || agent == "codex") && status != proto.StatusUnknown &&
+			(state == dialogwire.OSC7501Blocked || kind == dialogwire.OSC7501KindUnknown),
+	}
 	if selected.State().Blocked() {
-		a.Attention = rexStatusMessage(selected.Message())
+		a.Attention = message
 		if a.Attention == "" {
 			a.Attention = selected.Kind().String()
 		}
@@ -86,18 +95,20 @@ func rexReportedAgent(app, foreground string) string {
 	return ""
 }
 
-func rexProgramState(state rexcli.ProgramState) string {
+func rexProgramState(state rexcli.ProgramState) (dialogwire.OSC7501State, string) {
 	switch {
 	case state.Idle():
-		return proto.StatusIdle
+		return dialogwire.OSC7501Idle, proto.StatusIdle
 	case state.Working():
-		return proto.StatusWorking
+		return dialogwire.OSC7501Working, proto.StatusWorking
 	case state.Blocked():
-		return proto.StatusBlocked
+		return dialogwire.OSC7501Blocked, proto.StatusBlocked
 	case state.Done():
-		return proto.StatusDone
+		return dialogwire.OSC7501Done, proto.StatusDone
+	case state.Failed():
+		return dialogwire.OSC7501Error, proto.StatusUnknown
 	default:
-		return proto.StatusUnknown // An error report says nothing about whether the program is still busy.
+		return dialogwire.OSC7501Unknown, proto.StatusUnknown
 	}
 }
 
