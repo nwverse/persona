@@ -4,6 +4,10 @@
   A text reader can decode several lines at once and raise before handing the bad line to the parser. Decode UTF-8
   inside the numbered row loop so both failures identify the damaged line without an incomplete report.
 
+- Validate explicit transcript selections against physical lines before publishing a redacted fixture (#23367).
+  A range may extend past the end if it starts inside the source. A selection entirely past the end is an input error,
+  even when an earlier source produced rows. Existing lines still count when their records are skipped.
+
 - A manager route's response contract is also asserted by hub relay tests (#13234). When making a closed plan's
   dismiss response idempotent, update both the manager's route test and the hub's end-to-end plan lifecycle test;
   verify the returned state and persisted state, rather than only replacing the expected HTTP status.
@@ -503,6 +507,7 @@ The `scripts/ci/` lanes are written for the hosted runners; on a Mac developer m
 - `server/internal/extension/denohost` needs `bun` on PATH at the version `.github/workflows/server-test.yml` pins (1.4.2); without it `TestTrustedAdapterMatchesOfficialSDK` fails with "Bun is required", and with another version the committed `adapter.mjs` looks stale. A pinned copy outside the global environment works: `npm install --prefix <dir> bun@1.4.2`.
 - `scripts/ci/scripts.sh` expects Python 3.11 or later with `scripts/ci/requirements.txt` (PyYAML, Pillow) and `actionlint` (CI: `go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12`). Xcode's `/usr/bin/python3` (3.9, no PyYAML) fails about twenty suites for reasons unrelated to the change; use a venv first on PATH.
 - `scripts/ci/apple.sh` refuses anything but Xcode 26.0.x (`DEVELOPER_DIR` defaults to `/Applications/Xcode_26.0.1.app`) and creates its own stock 26.0 simulator. On a Mac with only a newer Xcode, run a copy kept outside the repository that changes only those two things (drops the version check, picks the simulator runtime matching the selected Xcode's SDK) and sources the worktree's `common.sh`; every other step runs as written. Say in the PR which Xcode ran it.
+- The wire-types ratchet (`scripts/ci/wire_types_ratchet.py`) used to spawn `go test -count=1 -run ^TestEmit$ ./internal/archguard/wirecount/` from inside the Python comparison. Every local `merge-pr.sh` run (`merge_wire_types.py` counts the merge result and the base), every direct ratchet or `--update` run and every Python suite run on a Mac with Go on `PATH` therefore compiled the counter and rewrote the shared `go-build` cache (a cold rebuild is about 100 MiB for this package; after a cache cleanup the regeneration was visible several times a day). The Go counter already emitted its JSON document to `WIRE_COUNTS_OUT`; #23480 added the matching Python backend: `--counts-file` or `WIRE_COUNTS_FILE` reads that document and runs the identical comparison with no Go process. The Go backend stays the default for `guards.sh`, the scripts lane and the merge gate, so CI strictness is unchanged; a machine that must not compile Go produces the artifact on a Go-capable gate runner and points the ratchet at it. The Go-backed `CounterTests`/`MergeGateTests` still enable themselves when `go` is on `PATH`; on a Mac, check the no-Go path with `scripts/test/test_wire_ratchet_backend.py` and the `RatchetTests` under a `PATH` that has no Go.
 
 ## Test database setup (2026-11-10, #2786)
 

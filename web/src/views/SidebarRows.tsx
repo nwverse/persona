@@ -270,7 +270,7 @@ export const NavRow = memo(function NavRow({ k, reg, hover, active, to, go, icon
           const box = e.currentTarget.parentElement ?? e.currentTarget;
           onMenu({ anchor: box }, box, true);
         }}
-        className="absolute top-1/2 right-1 z-20 hidden size-6 -translate-y-1/2 items-center justify-center rounded-[6px] text-ink-3 hover:bg-hover-2 hover:text-ink group-hover/row:flex [@media(hover:none)]:right-0 [@media(hover:none)]:flex [@media(hover:none)]:size-11 [@media(hover:none)]:bg-transparent"
+        className="absolute top-1/2 right-1 z-20 hidden size-6 -translate-y-1/2 items-center justify-center rounded-chip text-ink-3 hover:bg-hover-2 hover:text-ink group-hover/row:flex [@media(hover:none)]:right-0 [@media(hover:none)]:flex [@media(hover:none)]:size-11 [@media(hover:none)]:bg-transparent"
       >
         <Icon name="more" size={14} />
       </button>
@@ -348,7 +348,7 @@ export const ShellRow = memo(function ShellRow({ k, reg, hover, active, to, go, 
           onMenu({ anchor: box }, box, true);
         }}
         className={cx(
-          "absolute top-1/2 right-1 z-20 size-6 -translate-y-1/2 items-center justify-center rounded-[6px] text-ink-3 hover:text-ink group-hover/row:flex [@media(hover:none)]:right-0 [@media(hover:none)]:flex [@media(hover:none)]:size-11 [@media(hover:none)]:bg-transparent",
+          "absolute top-1/2 right-1 z-20 size-6 -translate-y-1/2 items-center justify-center rounded-chip text-ink-3 hover:text-ink group-hover/row:flex [@media(hover:none)]:right-0 [@media(hover:none)]:flex [@media(hover:none)]:size-11 [@media(hover:none)]:bg-transparent",
           active ? "flex hover:bg-hover" : "hidden hover:bg-hover-2",
         )}
       >
@@ -882,7 +882,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
       className={inFlow
         ? cx("touch-hit relative z-20 flex size-5 shrink-0 items-center justify-center self-center rounded-[5px] text-ink-3 transition-[opacity,background-color,color] hover:text-ink [@media(hover:none)]:size-11",
           active ? "opacity-100 hover:bg-hover" : "opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 hover:bg-hover-2 [@media(hover:none)]:opacity-100")
-        : cx("absolute top-1/2 right-1 z-20 size-6 -translate-y-1/2 items-center justify-center rounded-[6px] text-ink-3 hover:text-ink group-hover/row:flex [@media(hover:none)]:right-0 [@media(hover:none)]:flex [@media(hover:none)]:size-11 [@media(hover:none)]:bg-transparent", active ? "flex hover:bg-hover" : "hidden hover:bg-hover-2")}
+        : cx("absolute top-1/2 right-1 z-20 size-6 -translate-y-1/2 items-center justify-center rounded-chip text-ink-3 hover:text-ink group-hover/row:flex [@media(hover:none)]:right-0 [@media(hover:none)]:flex [@media(hover:none)]:size-11 [@media(hover:none)]:bg-transparent", active ? "flex hover:bg-hover" : "hidden hover:bg-hover-2")}
     >
       <Icon name="more" size={14} />
     </button>
@@ -944,10 +944,9 @@ function agentViewItems(page: MenuPage, setPage: (p: MenuPage) => void, p: Agent
       label: t("sidebar.new_group"),
       icon: "plus",
       divider: true,
-      onSelect: () => {
-        const name = prompt(t("sidebar.group_name"))?.trim();
-        if (name) updateAgentPrefs((x) => addSection(x, name));
-      },
+      onSelect: () => {},
+      // the row turns into the name's input (Enter adds the group, Esc leaves it), not the browser's prompt()
+      rename: { value: "", placeholder: t("sidebar.group_name"), commit: (name) => updateAgentPrefs((x) => addSection(x, name)) },
     },
     { key: "reset", label: t("sidebar.reset_view"), divider: true, disabled: isDefaultView(p), onSelect: () => updateAgentPrefs(resetView) },
     { key: "all", label: t("sidebar.view_all"), onSelect: () => navigate({ name: "agents" }) },

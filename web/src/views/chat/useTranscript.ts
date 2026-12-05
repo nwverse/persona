@@ -300,7 +300,7 @@ function cachedPage(mid: string, sid: string, cache?: TranscriptCache): FeedCach
  *  ends it); otherwise it is an agent's message as Claude shows it, which the transcript replaces by its start. */
 const NO_TAIL_BRANCHES: BranchSummary[] = [];
 
-export function useTranscript(mid: string, sid: string, opts: { starting?: boolean; updatedAt?: string; rev?: number; cache?: TranscriptCache; assistant?: boolean; readOnly?: boolean; onFirstItemsRead?: () => void; isFollowing?: () => boolean } = {}): Transcript {
+export function useTranscript(mid: string, sid: string, opts: { starting?: boolean; updatedAt?: string; rev?: number; cache?: TranscriptCache; assistant?: boolean; readOnly?: boolean; onNewestItemsRequested?: () => void; onFirstItemsRead?: () => void; isFollowing?: () => boolean } = {}): Transcript {
   const [initial] = useState(() => cachedPage(mid, sid, opts.cache));
   const [items, setItems] = useState<Item[]>(initial?.items ?? []);
   const [loading, setLoading] = useState(!initial);
@@ -429,6 +429,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     let dead = false;
     let pageRequest = 0;
     let onFirstItemsRead = opts.onFirstItemsRead;
+    let onNewestItemsRequested = opts.onNewestItemsRequested;
     const finishFirstItemsRead = () => {
       if (dead || !onFirstItemsRead) return;
       const callback = onFirstItemsRead;
@@ -1671,7 +1672,12 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       pageHub.latestTicket = ticket;
       pageHub.reading.add(pageCtl.signal);
       try {
-        const p = await api<ItemsPage>(`${pageReadKey}/items?${PAGE}`, { signal: pageCtl.signal, dedupe: false });
+        // A foreground read without deduplication reaches fetch synchronously.
+        const page = api<ItemsPage>(`${pageReadKey}/items?${PAGE}`, { signal: pageCtl.signal, dedupe: false });
+        const requested = onNewestItemsRequested;
+        onNewestItemsRequested = undefined;
+        requested?.();
+        const p = await page;
         if (dead || version !== pageRequest) return;
         if (ticket <= pageHub.invalidThrough) {
           if (openWatch && !subscribed) subscribe();

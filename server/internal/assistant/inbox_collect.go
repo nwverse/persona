@@ -234,9 +234,7 @@ func (s *Service) ageOutInboxNoise(ctx context.Context, now time.Time) {
 			s.logf("inbox: read task links before aging out noise: %v", err)
 			return
 		}
-		for _, link := range links {
-			linked[link.InboxItem] = true
-		}
+		linked = inboxview.ActiveLinkedInboxItems(links)
 	}
 	var writes []*inboxFiling
 	b.mu.Lock()
@@ -321,7 +319,7 @@ func (s *Service) handleRecoveredInbox(ctx context.Context, moves []inboxMove) {
 // round's (those it names as failed; a round without mail keeps them, and they go with mail itself). It says whether
 // that changed.
 func (b *inboxBook) recordReads(r assistantwire.InboxRound) bool {
-	next, changed := inboxview.SourceReadErrors(b.readErrs, r)
+	next, changed := inboxview.ReadErrorsAfterRound(b.readErrs, r)
 	b.readErrs = next
 	mailChanged := b.recordMailReads(r)
 	return changed || mailChanged
