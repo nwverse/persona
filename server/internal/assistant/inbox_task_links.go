@@ -1,10 +1,8 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"errors"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,6 +10,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/links"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -46,7 +46,8 @@ func (s *Service) inboxTodoBacklinks(ctx context.Context, ids []string) ([]db.In
 	var links []db.InboxTodoLink
 	for _, todo := range s.todos.todos {
 		if wanted[todo.InboxItem] {
-			links = append(links, db.InboxTodoLink{InboxItem: todo.InboxItem, Todo: todo.ID, Backlink: true})
+			links = append(links, db.InboxTodoLink{InboxItem: todo.InboxItem, Todo: todo.ID, Backlink: true,
+				State: db.TaskLinkStateConfirmed, SourceKind: db.TaskLinkSourcePlan})
 		}
 	}
 	return links, nil
@@ -76,79 +77,25 @@ func (s *Service) inboxTodoSummaries(ctx context.Context, ids, backlinks map[str
 	return tasks, personal, nil
 }
 
-var (
-	inboxTaskURL = lazyre.New(`https?://[^\s<>"\x60]+`)
-	// inboxRepoRef: owner/repo#N written out, as GitHub shows a cross-repository reference.
-	inboxRepoRef = lazyre.New(`(?:^|[^\w./-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)\b`)
-	// inboxBareRef: a bare #N (not an anchor in a URL, not part of a word or of owner/repo#N).
-	inboxBareRef = lazyre.New(`(?:^|[^\w./#&-])#([1-9][0-9]*)\b`)
-	// inboxCloses: a pull request's own words that it closes an issue of its repository (GitHub's closing keywords).
-	inboxCloses = lazyre.New(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:https://github\.com/([\w.-]+/[\w.-]+)/issues/|([\w.-]+/[\w.-]+)?#)([1-9][0-9]*)\b`)
-)
+var inboxTaskURL = lazyre.New(`https?://[^\s<>"\x60]+`)
 
-// githubRef is the ref of number n in GitHub repository repo (owner/repo): GitHub numbers issues and pull requests in
-// one sequence, so the kind is left out and an issue's link and a bare #N meet a PR's.
-func githubRef(repo string, n uint64) string {
-	return "github.com/" + strings.ToLower(repo) + "#" + strconv.FormatUint(n, 10)
-}
+func githubRef(repo string, n uint64) string          { return taskapp.GitHubRef(repo, n) }
+func inboxLinkRef(raw string) (string, string)        { return taskapp.InboxLinkRef(raw) }
+func inboxRefs(text string, issuesOnly bool) []string { return taskapp.InboxRefs(text, issuesOnly) }
+func inboxBareRefs(text string) []uint64              { return taskapp.InboxBareRefs(text) }
 
-// inboxLinkRef normalizes a URL for matching. The kind is empty for a provider-specific URL.
-// Provider-specific URLs can still match a saved canonical binding. Queries and comment fragments are ignored.
-func inboxLinkRef(raw string) (string, string) {
-	u, err := url.Parse(strings.TrimRight(raw, ".,;:!?)]}，。；：！）》」』")) // i18n-ignore: URL punctuation, not displayed text
-	if err != nil || u.Host == "" || u.User != nil || u.Scheme != "http" && u.Scheme != "https" {
-		return "", ""
+func inboxItemLinkMeta(it *InboxItem) (source, title, rawURL string, provider assistantwire.ExternalProvider) {
+	if it == nil {
+		return "", "", "", ""
 	}
-	path := strings.Trim(u.EscapedPath(), "/")
-	parts := strings.Split(path, "/")
-	github := strings.EqualFold(u.Hostname(), "github.com")
-	if (len(parts) == 4 || github && len(parts) > 4) && parts[0] != "" && parts[1] != "" && (parts[2] == "pull" || parts[2] == "issues") {
-		if n, err := strconv.ParseUint(parts[3], 10, 64); err == nil && n != 0 {
-			kind := "issue"
-			if parts[2] == "pull" {
-				kind = "pull_request"
-			}
-			if github {
-				return githubRef(parts[0]+"/"+parts[1], n), kind
-			}
-			return strings.ToLower(u.Host) + "/" + strings.Join(parts[:3], "/") + "/" + strconv.FormatUint(n, 10), kind
-		}
+	source, title = it.Source, clipRunesTo(strings.TrimSpace(it.Title), 200)
+	if it.Connector != nil {
+		rawURL = firstNonEmpty(it.Connector.URL, it.Connector.OpenURL)
 	}
-	key := u.Scheme + "://" + strings.ToLower(u.Host) + "/" + path
-	if strings.Contains(path, "/merge_requests/") || strings.Contains(path, "/-/issues/") {
-		if _, link, err := repository.ParseTaskLink(key); err == nil {
-			return link.CanonicalURL, link.Kind
-		}
+	if len(it.ExternalPath) > 0 {
+		provider = it.ExternalPath[0].Provider
 	}
-	return key, ""
-}
-
-// inboxRefs reads links in Inbox content. Legacy task notes may name issue URLs and numbers, while PR URLs need a
-// saved delivery binding or an existing stage record.
-func inboxRefs(text string, issuesOnly bool) []string {
-	var refs []string
-	for _, raw := range inboxTaskURL.FindAllString(text, -1) {
-		if ref, kind := inboxLinkRef(raw); ref != "" && (!issuesOnly || kind == "issue") {
-			refs = append(refs, ref)
-		}
-	}
-	for _, m := range inboxRepoRef.FindAllStringSubmatch(text, -1) {
-		if n, err := strconv.ParseUint(m[2], 10, 64); err == nil {
-			refs = append(refs, githubRef(m[1], n))
-		}
-	}
-	return refs
-}
-
-// inboxBareRefs are the bare #N of text.
-func inboxBareRefs(text string) []uint64 {
-	var out []uint64
-	for _, m := range inboxBareRef.FindAllStringSubmatch(text, -1) {
-		if n, err := strconv.ParseUint(m[1], 10, 64); err == nil && !slices.Contains(out, n) {
-			out = append(out, n)
-		}
-	}
-	return out
+	return source, title, rawURL, provider
 }
 
 // inboxItemNumber is the number of a GitHub item's own issue or pull request (its thread owner/repo#N); 0 for none.
@@ -171,75 +118,23 @@ func taskText(t Todo) string {
 	return t.PRURL + "\n" + strings.Join(t.PRs, "\n") + "\n" + t.Title + "\n" + t.Notes
 }
 
-// inboxTaskIndex finds the open tasks an item's refs name (#5578, #6507).
-type inboxTaskIndex struct {
-	bound      map[string][]string        // canonical ref → open tasks with an authoritative link
-	stagePRs   map[string][]string        // PR ref → open tasks with a persisted stage PR
-	byRef      map[string][]string        // issue ref → open tasks naming it in legacy title/notes
-	bare       map[uint64][]Todo          // #N → open tasks naming it bare
-	references map[string]map[string]bool // task ID → refs excluded from routing to it
+func matchTaskOf(t Todo) taskapp.MatchTask {
+	return taskapp.NewMatchTask(t.ID, t.PRURL, t.PRs, t.Title, t.Notes, func(repo string) bool { return taskOfRepo(t, repo) })
 }
 
-func (x *inboxTaskIndex) addReferences(id string, rows []repository.TaskRepository) {
-	for _, row := range rows {
-		for _, link := range row.Links {
-			if role, _ := repository.NormalizeLinkRole(link.Role); role != repository.LinkRoleDelivery {
-				if ref, _ := inboxLinkRef(link.CanonicalURL); ref != "" {
-					if x.references[id] == nil {
-						x.references[id] = map[string]bool{}
-					}
-					x.references[id][ref] = true
-				}
-			}
-		}
+func matchItemOf(it *InboxItem) taskapp.MatchItem {
+	text := it.Title + " " + it.Preview + " " + it.Context
+	var rawURL string
+	if it.Connector != nil {
+		rawURL = it.Connector.URL
+		text += " " + rawURL
 	}
-}
-
-func (x *inboxTaskIndex) add(t Todo, rows []repository.TaskRepository) {
-	x.addReferences(t.ID, rows)
-	hasBinding := false
-	for _, row := range rows {
-		for _, link := range row.Links {
-			if role, _ := repository.NormalizeLinkRole(link.Role); role != repository.LinkRoleDelivery || link.Kind != "pull_request" && link.Kind != "issue" {
-				continue
-			}
-			if ref, _ := inboxLinkRef(link.CanonicalURL); ref != "" {
-				hasBinding = true
-				if !x.references[t.ID][ref] && !slices.Contains(x.bound[ref], t.ID) {
-					x.bound[ref] = append(x.bound[ref], t.ID)
-				}
-			}
-		}
+	own := inboxItemNumber(it)
+	repo := ""
+	if own != 0 {
+		repo = inboxScopeOf(it).repo
 	}
-	if hasBinding {
-		return
-	}
-	for _, raw := range append([]string{t.PRURL}, t.PRs...) {
-		if ref, kind := inboxLinkRef(raw); kind == "pull_request" && !x.references[t.ID][ref] && !slices.Contains(x.stagePRs[ref], t.ID) {
-			x.stagePRs[ref] = append(x.stagePRs[ref], t.ID)
-		}
-	}
-	for _, ref := range inboxRefs(t.Title+"\n"+t.Notes, true) {
-		if !x.references[t.ID][ref] && !slices.Contains(x.byRef[ref], t.ID) {
-			x.byRef[ref] = append(x.byRef[ref], t.ID)
-		}
-	}
-	for _, n := range inboxBareRefs(t.Title + "\n" + t.Notes) {
-		x.bare[n] = append(x.bare[n], t)
-	}
-}
-
-// legacyTasksOf includes a bare #N only within its task's repository and only if the ref is eligible for routing.
-func (x *inboxTaskIndex) legacyTasksOf(ref, repo string, n uint64) []string {
-	ids := slices.Concat(x.stagePRs[ref], x.byRef[ref])
-	if repo != "" && n != 0 {
-		for _, t := range x.bare[n] {
-			if !x.references[t.ID][ref] && !slices.Contains(ids, t.ID) && taskOfRepo(t, repo) {
-				ids = append(ids, t.ID)
-			}
-		}
-	}
-	return ids
+	return taskapp.NewMatchItem(text, repo, own, rawURL)
 }
 
 func inboxItemRefs(it *InboxItem, repo string, n uint64) (link, thread string) {
@@ -273,78 +168,6 @@ func (s *Service) inboxTaskDeliversPR(ctx context.Context, id, ref string) bool 
 	})
 }
 
-func (x *inboxTaskIndex) itemIsReference(id, link, thread string) bool {
-	refs := x.references[id]
-	return refs[link] || refs[thread]
-}
-
-func inboxBoundToRepo(rows []repository.TaskRepository, repo string) bool {
-	return slices.ContainsFunc(rows, func(row repository.TaskRepository) bool {
-		return slices.ContainsFunc(row.Links, func(link repository.TaskLink) bool {
-			ref, _ := inboxLinkRef(link.CanonicalURL)
-			role, _ := repository.NormalizeLinkRole(link.Role)
-			return role == repository.LinkRoleDelivery && strings.HasPrefix(ref, "github.com/"+repo+"#")
-		})
-	})
-}
-
-// match finds the one open task the item names. Saved links take precedence over legacy fields. When an issue
-// has no direct match, its repository's closing PRs can link it too.
-func (x *inboxTaskIndex) match(it *InboxItem, closes map[string][]uint64) string {
-	text := it.Title + " " + it.Preview + " " + it.Context
-	if it.Connector != nil {
-		text += " " + it.Connector.URL
-	}
-	repo, own := "", inboxItemNumber(it)
-	if own != 0 {
-		repo = inboxScopeOf(it).repo
-	}
-	link, thread := inboxItemRefs(it, repo, own)
-	bound, legacy := map[string]bool{}, map[string]bool{}
-	note := func(ref, repo string, n uint64, deliveryOnly bool) {
-		for _, id := range x.bound[ref] {
-			if !x.itemIsReference(id, link, thread) {
-				bound[id] = true
-			}
-		}
-		stage := x.stagePRs[ref]
-		if !deliveryOnly {
-			stage = x.legacyTasksOf(ref, repo, n)
-		}
-		for _, id := range stage {
-			if !x.itemIsReference(id, link, thread) {
-				legacy[id] = true
-			}
-		}
-	}
-	if pr := inboxItemPR(it); pr != "" {
-		note(pr, "", 0, true)
-	} else {
-		for _, ref := range inboxRefs(text, false) {
-			note(ref, "", 0, false)
-		}
-		if thread != "" {
-			note(thread, repo, own, false)
-			if len(bound) == 0 && len(legacy) == 0 {
-				for _, pr := range closes[thread] {
-					note(githubRef(repo, pr), "", 0, true)
-				}
-			}
-		}
-	}
-	found := bound
-	if len(found) == 0 {
-		found = legacy
-	}
-	if len(found) != 1 {
-		return ""
-	}
-	for id := range found {
-		return id
-	}
-	return ""
-}
-
 // inboxClosesIndex reads, off the GitHub pull request items the Inbox holds (open or done), which issues of their
 // repository each says it closes: issue ref → pull request numbers. Under b.mu.
 func inboxClosesIndex(items map[string]*InboxItem, excluded func(*InboxItem) bool) map[string][]uint64 {
@@ -357,16 +180,8 @@ func inboxClosesIndex(items map[string]*InboxItem, excluded func(*InboxItem) boo
 		if pr == 0 || it.Connector == nil || !strings.Contains(it.Connector.URL, "/pull/") {
 			continue
 		}
-		repo := inboxScopeOf(it).repo
-		for _, m := range inboxCloses.FindAllStringSubmatch(it.Title+"\n"+it.Preview+"\n"+it.Context, -1) {
-			if r := cmp.Or(m[1], m[2], repo); !strings.EqualFold(r, repo) {
-				continue // another repository's issue
-			}
-			n, err := strconv.ParseUint(m[3], 10, 64)
-			if err != nil || n == pr {
-				continue
-			}
-			if ref := githubRef(repo, n); !slices.Contains(out[ref], pr) {
+		for _, ref := range taskapp.ExtractClosingIssues(inboxScopeOf(it).repo, pr, it.Title+"\n"+it.Preview+"\n"+it.Context) {
+			if !slices.Contains(out[ref], pr) {
 				out[ref] = append(out[ref], pr)
 			}
 		}
@@ -401,10 +216,7 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 			providerAllowed[src] = s.inboxVisibilityProviderAllowed(visCfg, src)
 		}
 	}
-	idx := &inboxTaskIndex{
-		bound: map[string][]string{}, stagePRs: map[string][]string{}, byRef: map[string][]string{}, bare: map[uint64][]Todo{},
-		references: map[string]map[string]bool{},
-	}
+	idx := taskapp.NewInboxTaskIndex()
 	acceptedPRs := map[string]Todo{}
 	followAcceptedPRs := s.inboxSignalsOn(ctx)
 	var tasks []Todo
@@ -451,10 +263,10 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 		indexed[t.ID] = t
 		rows := repositories[t.ID]
 		if t.DoneAt != nil {
-			idx.addReferences(t.ID, rows)
+			idx.AddReferences(t.ID, rows)
 			for _, raw := range append(slices.Clone(t.PRs), t.PRURL) {
 				ref, _ := inboxLinkRef(raw)
-				if u := triageNormalizePRURL(raw); u != "" && !idx.references[t.ID][ref] {
+				if u := triageNormalizePRURL(raw); u != "" && !idx.ItemIsReference(t.ID, ref, "") {
 					if other, ok := acceptedPRs[u]; !ok || t.DoneAt.After(*other.DoneAt) {
 						acceptedPRs[u] = t
 					}
@@ -462,7 +274,7 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 			}
 			continue
 		}
-		idx.add(t, rows)
+		idx.Add(matchTaskOf(t), rows)
 	}
 	b := &s.inbox
 	linked := map[*InboxItem]bool{}
@@ -477,6 +289,16 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 		}
 		return inboxVisibilityWithMembersExcludedLocked(b, it, visCfg)
 	}
+	type urlCandidate struct {
+		it       *InboxItem
+		itemID   string
+		todoID   string
+		source   string
+		title    string
+		url      string
+		provider assistantwire.ExternalProvider
+	}
+	var candidates []urlCandidate
 	b.mu.Lock()
 	for _, it := range b.items {
 		if itemVisibilityExcludedLocked(it) || it.externallyRouted() || !inboxTaskLinkEligible(it) {
@@ -492,12 +314,12 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 			if t, ok := indexed[a.TodoID]; ok && t.InboxItem != it.ID && (it.TodoForward == nil || it.TodoForward.TodoID != a.TodoID) {
 				repo := inboxScopeOf(it).repo
 				link, thread := inboxItemRefs(it, repo, inboxItemNumber(it))
-				inRepo := t.DoneAt != nil || repo == "" || slices.Contains(idx.bound[link], t.ID) ||
-					taskOfRepo(t, repo) || inboxBoundToRepo(repositories[t.ID], repo)
+				inRepo := t.DoneAt != nil || repo == "" || idx.IsBound(link, t.ID) ||
+					taskOfRepo(t, repo) || taskapp.BoundToRepo(repositories[t.ID], repo)
 				if pr := inboxItemPR(it); pr != "" && t.DoneAt == nil {
-					inRepo = slices.Contains(idx.bound[pr], t.ID) || slices.Contains(idx.stagePRs[pr], t.ID)
+					inRepo = idx.IsBound(pr, t.ID) || idx.IsStagePR(pr, t.ID)
 				}
-				if idx.itemIsReference(t.ID, link, thread) || !inRepo {
+				if idx.ItemIsReference(t.ID, link, thread) || !inRepo {
 					w := beginWrite(it)
 					unlinked = append(unlinked, it.ID+" from "+a.TodoID)
 					a.TodoID = ""
@@ -511,25 +333,19 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 			if closes == nil {
 				closes = inboxClosesIndex(b.items, itemVisibilityExcludedLocked)
 			}
-			id := idx.match(it, closes)
+			id := idx.Match(matchItemOf(it), closes)
 			if id == "" {
 				if u := inboxOpenPR(it); u != "" {
 					repo, n := inboxScopeOf(it).repo, inboxItemNumber(it)
 					ref := githubRef(repo, n)
-					if n != 0 && len(idx.bound[ref]) == 0 && len(idx.stagePRs[ref]) == 0 {
+					if n != 0 && !idx.HasPRTarget(ref) {
 						id = acceptedPRs[u].ID
 					}
 				}
 			}
 			if id != "" {
-				w := beginWrite(it)
-				if it.Agent == nil {
-					it.Agent = &InboxAgent{State: AgentSkipped}
-				}
-				it.Agent.TodoID = id
-				b.settle(w)
-				writes = append(writes, w)
-				linked[it] = true
+				src, title, rawURL, prov := inboxItemLinkMeta(it)
+				candidates = append(candidates, urlCandidate{it: it, itemID: it.ID, todoID: id, source: src, title: title, url: rawURL, provider: prov})
 			}
 		}
 		if it.Agent != nil && it.Agent.TodoID != "" {
@@ -537,6 +353,44 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 		}
 	}
 	b.mu.Unlock()
+	now := time.Now().UTC()
+	var admitted []urlCandidate
+	for _, c := range candidates {
+		_, blocked, _, persistErr := taskapp.PersistGovernedInboxLink(ctx, s.store(), c.todoID, c.itemID, c.source, c.title, c.url, c.provider,
+			links.SourceKindURL(), links.AuthorityAutomatic(), links.ConfidenceNone(), now)
+		if persistErr != nil {
+			s.logf("inbox: persist URL task link %s -> %s: %v", c.itemID, c.todoID, persistErr)
+			continue
+		}
+		if blocked {
+			continue
+		}
+		admitted = append(admitted, c)
+	}
+	if len(admitted) > 0 {
+		b.mu.Lock()
+		for _, c := range admitted {
+			if b.items[c.itemID] != c.it || !c.it.open() || itemVisibilityExcludedLocked(c.it) || c.it.externallyRouted() || !inboxTaskLinkEligible(c.it) {
+				continue
+			}
+			if c.it.Agent != nil && c.it.Agent.TodoID != "" {
+				continue
+			}
+			w := beginWrite(c.it)
+			if c.it.Agent == nil {
+				c.it.Agent = &InboxAgent{State: AgentSkipped}
+			}
+			c.it.Agent.TodoID = c.todoID
+			c.it.Agent.TaskMatchOf, c.it.Agent.TaskMatchHigh = "", false
+			b.settle(w)
+			writes = append(writes, w)
+			linked[c.it] = true
+			if !slices.Contains(items, c.it) {
+				items = append(items, c.it)
+			}
+		}
+		b.mu.Unlock()
+	}
 	for _, u := range unlinked {
 		s.logf("inbox: unlinked %s: the item's repository link is outside the task's routing scope", u)
 	}
@@ -574,7 +428,7 @@ func (s *Service) fileTaskDone(ctx context.Context, items []*InboxItem) {
 			id = it.Agent.TodoID
 		}
 		b.mu.Unlock()
-		if id == "" {
+		if id == "" || !taskapp.InboxLinkAllowsAutomation(ctx, s.store(), id, it.ID, "") {
 			continue
 		}
 		t, ok := s.todoNow(id) // not under b.mu: todos.mu is taken on its own
@@ -598,11 +452,35 @@ func (s *Service) fileTaskDone(ctx context.Context, items []*InboxItem) {
 	s.saveWrites(ctx, writes, "its filing for a finished task")
 }
 
-// taskDoneFileable: an open item linked to a to-do that its finishing may file: no processing conversation of the AI
-// twin (that one decides, and its judge links the item to the task carrying the work on), nothing handling it, no
-// suggestion waiting, and not filed for this to-do before (reopened by hand, or by new messages, it stays). Under b.mu.
+// matchInboxTaskURL finds a unique deterministic URL/repository task match for one open item.
+func (s *Service) matchInboxTaskURL(ctx context.Context, target *InboxItem) string {
+	idx := taskapp.NewInboxTaskIndex()
+	var tasks []Todo
+	var ids []string
+	s.todos.mu.RLock()
+	for _, t := range s.todos.todos {
+		if !t.Cancelled() && t.DoneAt == nil && !isAskTodo(t.ID) {
+			tasks, ids = append(tasks, copyTodoLocked(t)), append(ids, t.ID)
+		}
+	}
+	s.todos.mu.RUnlock()
+	if len(tasks) == 0 {
+		return ""
+	}
+	repos := s.loadOpenTodoRepositories(ctx, ids)
+	for _, t := range tasks {
+		idx.Add(matchTaskOf(t), repos[t.ID])
+	}
+	s.inbox.mu.Lock()
+	closes := inboxClosesIndex(s.inbox.items, func(it *InboxItem) bool { return it.VisibilityExcluded })
+	s.inbox.mu.Unlock()
+	return idx.Match(matchItemOf(target), closes)
+}
+
+// taskDoneFileable: an open item with a confirmed task link that its finishing may file. Under b.mu.
 func taskDoneFileable(it *InboxItem) bool {
-	return !it.VisibilityExcluded && it.open() && it.Agent != nil && it.Agent.TodoID != "" && it.Agent.SessionID == "" && !it.handled() &&
+	return !it.VisibilityExcluded && it.open() && it.Agent != nil && it.Agent.TodoID != "" &&
+		it.Agent.SessionID == "" && !it.handled() &&
 		currentSuggestion(it) == nil && it.SettledOf != taskDoneEvidence(it.Agent.TodoID)
 }
 

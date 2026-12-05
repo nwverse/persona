@@ -475,17 +475,20 @@ func (s *Service) decisionStands(t Todo) string {
 	return clip(oneLine(stands), 200)
 }
 
+// outsideKind is the authenticated kind of an outside decision's caller as its card and its to-do say it: a script, an
+// extension, else an app.
+func outsideKind(a *acceptAsk) assistantwire.TodoDecisionOutsideKind {
+	if k := assistantwire.TodoDecisionOutsideKind(a.OutsideKind); k.Valid() {
+		return k
+	}
+	return assistantwire.TodoDecisionOutsideKindApp
+}
+
 // decisionOriginShort returns a concise source title + date reference without quoting brief.Request.Text.
 // Full request context and stands live in backgroundText (inside the card's collapsible panel).
 func decisionOriginShort(l i18n.Lang, loc *time.Location, a *acceptAsk) string {
 	if a.OutsideID != "" {
-		kind := a.OutsideKind
-		switch kind {
-		case "script", "extension":
-		default:
-			kind = "app"
-		}
-		return i18n.T(l, "assistant-reports.decision_outside_source_"+kind, i18n.Args{"source": a.OutsideSource})
+		return i18n.T(l, "assistant-reports.decision_outside_source_"+string(outsideKind(a)), i18n.Args{"source": a.OutsideSource})
 	}
 	f := a.From
 	if f == nil {
@@ -508,13 +511,7 @@ func decisionOriginShort(l i18n.Lang, loc *time.Location, a *acceptAsk) string {
 // an ask that has none (not a decision, or one from before #3804).
 func backgroundText(l i18n.Lang, loc *time.Location, a *acceptAsk) string {
 	if a.OutsideID != "" {
-		kind := a.OutsideKind
-		switch kind {
-		case "script", "extension":
-		default:
-			kind = "app"
-		}
-		line := i18n.T(l, "assistant-reports.decision_outside_source_"+kind, i18n.Args{"source": a.OutsideSource})
+		line := i18n.T(l, "assistant-reports.decision_outside_source_"+string(outsideKind(a)), i18n.Args{"source": a.OutsideSource})
 		if a.OutsideBackground != "" {
 			line += " · " + a.OutsideBackground
 		}
@@ -751,7 +748,8 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 	msg := i18n.T(l, "assistant-reports.decision_chosen_to_agent", i18n.Args{"option": label, "leads_to": fullOptionLeadsTo(a, i)})
 	var sendErr error
 	if a.Check == "" { // a recurring check's decision goes to the supervisor instead (checkDecided)
-		if _, err := s.relayToTask(ctx, t.Origin, id, msg, label, func(cur Todo) bool {
+		sendCtx := withTaskDecisionSend(ctx, a.AskedAt)
+		if _, err := s.relayToTask(sendCtx, t.Origin, id, msg, label, func(cur Todo) bool {
 			return cur.DoneAt == nil && !acceptAskStale(a, cur)
 		}); err != nil {
 			s.logf("task %s: decision to agent: %v", id, err)
@@ -914,7 +912,8 @@ func (s *Service) answerDecisionTextLocked(ctx context.Context, st todoStore, t 
 	var item FeedItem
 	var sendErr error
 	if a.Check == "" {
-		item, sendErr = s.routeToTaskChecked(ctx, t.Origin, id, text, func(cur Todo) bool {
+		sendCtx := withTaskDecisionSend(ctx, a.AskedAt)
+		item, sendErr = s.routeToTaskChecked(sendCtx, t.Origin, id, text, func(cur Todo) bool {
 			return cur.DoneAt == nil && !acceptAskStale(a, cur)
 		})
 		if sendErr != nil {

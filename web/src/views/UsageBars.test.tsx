@@ -8,6 +8,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { initI18n, t } from "../i18n";
 import { chooseManager } from "../lib/manager-choice";
 import { onDraftEvent, type DraftEvent } from "../lib/drafts";
+import { openFirstScreenGateForRoute } from "../lib/first-screen-gate";
 import { closePanel } from "../lib/panel";
 import { timelinePosition } from "../lib/usage-popover";
 import { createUsageAliasStore, resetUsageTimelineOpen, resetUsageViewMode, USAGE_TIMELINE_OPEN_KEY, USAGE_VIEW_MODE_KEY } from "../lib/usage-popover-model";
@@ -2072,17 +2073,22 @@ describe("Codex historical rollout readings", () => {
       count: host.querySelector('[data-usage-provider="codex"] > header')?.textContent?.match(/\d+ 个账号/)?.[0],
       resets: [...host.querySelectorAll("[data-timeline-row]")].map(row => row.getAttribute("data-timeline-row")),
     }).toEqual({ count: "1 个账号", resets: ["verified"] });
+    // the old sample is a fold (DisclosureSection) whose facts mount when it opens: drawn live to open it
     for (const mode of ["cards", "table"] as const) {
-      const view = panel([live, old], mode);
-      const source = view.querySelector("details")!;
-      expect(source.open).toBe(false);
-      source.querySelector("summary")!.click();
-      expect(source.open).toBe(true);
-      expect(source.textContent).toContain("Machine B");
+      const view = document.createElement("div");
+      const root = createRoot(view);
+      act(() => root.render(<UsagePopover accounts={[live, old]} defaultViewMode={mode} now={NOW} defaultTimelineOpen />));
+      const source = view.querySelector<HTMLElement>("[data-usage-historical-reading]")!;
+      const header = source.querySelector<HTMLButtonElement>(":scope > button[aria-expanded]")!;
+      expect(header.getAttribute("aria-expanded")).toBe("false");
+      expect(header.textContent).toContain("Machine B");
+      act(() => header.click());
+      expect(header.getAttribute("aria-expanded")).toBe("true");
       expect(source.querySelector("time")?.dateTime).toBe(iso(-H));
       expect(source.textContent).toContain("32%");
       expect(source.querySelector("dd time")?.getAttribute("datetime")).toBe(old.windows[0].resets_at);
       if (mode === "table") expect(view.querySelectorAll("[data-usage-table-row]")).toHaveLength(1);
+      act(() => root.unmount());
     }
   });
 
@@ -2093,7 +2099,7 @@ describe("Codex historical rollout readings", () => {
     expect(sidebar.querySelector('[role="progressbar"]')).toBeNull();
     for (const mode of ["cards", "table"] as const) {
       const host = panel([old], mode);
-      expect(host.querySelector("details")?.textContent).toContain("Machine B");
+      expect(host.querySelector("[data-usage-historical-reading]")?.textContent).toContain("Machine B");
       expect(host.querySelector("[data-timeline-row], [data-usage-table-row]")).toBeNull();
     }
   });
@@ -2104,12 +2110,20 @@ describe("Codex historical rollout readings", () => {
       const host = panel([live, other]);
       expect(host.querySelector('[data-usage-provider="codex"] > header')?.textContent).toContain("2 个账号");
       expect(host.querySelectorAll("[data-timeline-row]")).toHaveLength(2);
-      expect(host.querySelector("details")).toBeNull();
+      expect(host.querySelector("[data-usage-historical-reading]")).toBeNull();
     }
   });
 });
 
 describe("browser-local Codex account aliases", () => {
+  // the pencil turns the name into an inline field (#23695): type, then Enter saves or Esc cancels
+  const typeAlias = (input: HTMLInputElement, value: string, key: "Enter" | "Escape") => {
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => void input.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true })));
+  };
   it("keeps the second same-plan seat distinct in cards, table and timeline after reload, reordering and reset", () => {
     const plan = { name: "Codex Plus", plan: "plus" };
     const first = account("seat-a", 14, 20, plan);
@@ -2117,9 +2131,12 @@ describe("browser-local Codex account aliases", () => {
     const historical = account("old", 65, 72, { ...plan, reading_source: "rollout", stale: true });
     const host = document.createElement("div");
     const root = createRoot(host);
-    const prompt = vi.spyOn(window, "prompt").mockReturnValue(" 工作 ");
     const pin = () => host.querySelector<HTMLButtonElement>('[data-usage-pin="seat-b"]')!;
     const edit = () => host.querySelector<HTMLButtonElement>('[data-usage-alias="seat-b"] button');
+    const rename = (value: string) => {
+      act(() => edit()!.click());
+      typeAlias(host.querySelector<HTMLInputElement>("input[data-inline-rename]")!, value, "Enter");
+    };
     const headings = () => Array.from(host.querySelectorAll("section[aria-label] > header h3[title]"), (n) => n.textContent);
     const view = (accounts: UsageAccount[], key: number, mode: "cards" | "table") =>
       act(() => root.render(<UsagePopover key={key} accounts={accounts} now={NOW} defaultViewMode={mode} defaultTimelineOpen />));
@@ -2131,7 +2148,7 @@ describe("browser-local Codex account aliases", () => {
       expect(edit(), "the selected Codex account has a rename action").not.toBeNull();
       const resetTimes = () => Array.from(host.querySelectorAll("[data-timeline-row]"), (row) => row.getAttribute("title"));
       const beforeResetTimes = resetTimes();
-      act(() => edit()!.click());
+      rename(" 工作 ");
       expect(resetTimes()).toEqual(beforeResetTimes);
       expect(headings()).toEqual(["Codex Plus", "工作"]);
       expect(pin().getAttribute("aria-label")).toContain("工作");
@@ -2152,12 +2169,10 @@ describe("browser-local Codex account aliases", () => {
       expect(row.querySelector("[data-usage-plan]")?.textContent).toBe("Plus");
       expect(host.querySelector('[data-timeline-row="seat-b"] [data-timeline-account-name]')?.textContent).toBe("工作");
       expect(localStorage.getItem(PINNED_USAGE_ACCOUNTS_KEY)).toBe(pins);
-      prompt.mockReturnValue("  ");
-      act(() => edit()!.click());
+      rename("  ");
       expect(row.querySelector('[title="Codex Plus"]')?.textContent).toBe("Codex Plus");
       expect(host.querySelector('[data-timeline-row="seat-b"] [data-timeline-account-name]')?.textContent).toBe("Plus");
     } finally {
-      prompt.mockRestore();
       act(() => root.unmount());
       chooseManager(null);
       resetPinnedUsageAccounts();
@@ -2186,10 +2201,11 @@ describe("browser-local Codex account aliases", () => {
     const host = document.createElement("div");
     const root = createRoot(host);
     const a = account("single", 10, 20, { name: "Codex", plan: "plus" });
-    const prompt = vi.spyOn(window, "prompt");
+    // null: Esc, leaving the alias as it was
     const edit = (value: string | null) => {
-      prompt.mockReturnValue(value);
       act(() => host.querySelector<HTMLButtonElement>('[data-usage-alias="single"] button')!.click());
+      const input = host.querySelector<HTMLInputElement>("input[data-inline-rename]")!;
+      typeAlias(input, value ?? input.value, value === null ? "Escape" : "Enter");
     };
     try {
       act(() => root.render(<UsagePopover accounts={[a]} now={NOW} defaultTimelineOpen />));
@@ -2199,12 +2215,15 @@ describe("browser-local Codex account aliases", () => {
       expect(label()).toBe("Codex Studio");
       expect(host.querySelector("[data-usage-plan]")?.textContent).toBe("Plus");
       edit("a".repeat(33));
+      // refused where it is typed: the field stays, saying why
+      expect(host.querySelector("input[data-inline-rename]")?.getAttribute("aria-invalid")).toBe("true");
+      expect(host.querySelector('[role="alert"]')?.textContent).toBeTruthy();
       edit(null);
+      expect(host.querySelector("input[data-inline-rename]")).toBeNull();
       expect(label()).toBe("Codex Studio");
       edit("");
       expect(label()).toBe("Codex");
     } finally {
-      prompt.mockRestore();
       act(() => root.unmount());
     }
   });
@@ -2811,6 +2830,7 @@ it.each(["antigravity", "agy"])("offers quota checking for the unconnected %s ru
 
 
 it.each([false, true])("rechecks only AGY, re-reads its windows, and reports readback failure=%s", async (failReadback) => {
+  openFirstScreenGateForRoute({ name: "settings" });
   let checked = false;
   const calls: { path: string; method: string }[] = [];
   const before: UsageAccount = { id: "native-check", provider: "antigravity", name: "Native subscription", windows: [{ label: "5h", window_minutes: 300, used_percent: 20 }], sampled_at: new Date(NOW - 30 * 60_000).toISOString() };
