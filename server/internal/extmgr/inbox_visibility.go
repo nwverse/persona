@@ -62,8 +62,9 @@ func (h *Manager) inboxVisibilitySubscriptionAllowed(id, backing string) bool {
 // Collect is called. The user's stored Hand-to-Persona choice is not rewritten; the runtime source simply stays off.
 // The surface is whichever provider serves the id: the module Remote (built-in row) or the providerReader bridge
 // (approved official package row, #16271 T16271-6). For the package the visibility block is also a Hand-to-Persona
-// hold: the surface AI flag goes false and applyIMessageHold moves the registry switch off under the same lock order
-// (imessageSettingsMu -> connectorChange(imessage).mu, T16271-7).
+// hold: setIMessageAI flips the bridge AI flag false and reconciles the registry switch under the lock order
+// (imessageSettingsMu -> connectorChange(imessage).mu). For the module Remote it is only the in-module SetAI(false),
+// preserving the built-in path.
 func (h *Manager) enforceIMessageVisibility() {
 	if h == nil || h.connectors == nil || !h.inboxVisibilityBlocksSource(imessagewire.ID) {
 		return
@@ -74,9 +75,8 @@ func (h *Manager) enforceIMessageVisibility() {
 	}
 	defer h.imessageSettingsMu.unlock()
 	if s := h.imessageSurfaceLocked(); s != nil {
-		s.SetAI(false)
+		h.setIMessageAI(ctx, s, false)
 	}
-	h.applyIMessageHold(ctx)
 }
 
 // validateInboxVisibilityCapabilities closes the rolling-upgrade gap before an older provider can start its source

@@ -615,10 +615,10 @@ func (h *Manager) restoreConnectorSwitches(ctx context.Context) {
 		}
 		ch := h.connectorChange(c.ID())
 		ch.mu.Lock()
-		// Startup runs applyIMessage (which publishes the Messages bridge and applies its hold) before this restore
-		// (startConnectors order), so the ordinary imessageHeld predicate already computes the right value; no
-		// registration-only pre-bridge hold is needed here.
-		h.restoreConnectorPreferences(c, cs, err, ch, false)
+		// Startup runs applyIMessage (which publishes the Messages bridge and reconciles the switch) before this
+		// restore (startConnectors order); the single imessage derivation then applies the regime equation with
+		// readiness as an input.
+		h.restoreConnectorPreferences(c, cs, err, ch)
 		ch.mu.Unlock()
 	}
 }
@@ -648,11 +648,10 @@ func (h *Manager) connectorOn(cs connectorSettings, id string) bool {
 }
 
 // restoreSwitchesOf applies one registered connector's saved options and feeds, then its effective main switch.
-// registrationHoldOff is the addExtensionConnector pre-bridge hold for the approved official Messages package:
-// while its provider bridge is absent imessageHeld is false (a nil bridge), so the explicit term keeps the
-// StartOff state for the whole restore and prevents a transient SetEnabled(true) from starting the package's
-// Run/Watch workers before reconciliation.
-func (h *Manager) restoreSwitchesOf(c connector.Connector, cs connectorSettings, registrationHoldOff bool) {
+// For id imessage the switch is the single regime derivation imessageSwitchLocked (package equation with readiness
+// as an input; the built-in/other regimes keep the base stored-generic value), so every restore path computes the
+// same E and a pre-bridge package with no bridge stays off without a caller-supplied hold flag.
+func (h *Manager) restoreSwitchesOf(c connector.Connector, cs connectorSettings) {
 	if raw, ok := cs.Options[c.ID()]; ok {
 		if o, ok := connector.As[connector.Options](c); ok {
 			if err := o.SetOptions(raw); err != nil {
@@ -669,14 +668,10 @@ func (h *Manager) restoreSwitchesOf(c connector.Connector, cs connectorSettings,
 			}
 		}
 	}
-	// The effective switch is the stored generic choice AND the Hand-to-Persona hold for the official Messages
-	// package (imessageHeld: imessage.ai off or Inbox visibility blocking imessage, #16271 T16271-7) AND the
-	// explicit pre-bridge registration hold. While any hold is active the registry switch is off so the package
-	// connector runs no loop, offers no tool and feeds no Inbox, knowledge base or catalog; the stored generic
-	// switch is untouched and the connectors list re-presents it as on with the reader's last status
-	// (connectors_list.go). For the built-in module Remote h.imessageProvider is nil and no registration hold is
-	// passed, so imessageHeld is false and the built-in behaviour is byte-identical.
-	on := h.connectorOn(cs, c.ID()) && !h.imessageHeld(c.ID()) && !registrationHoldOff
+	on := h.connectorOn(cs, c.ID())
+	if c.ID() == imessagewire.ID {
+		on = h.imessageSwitchLocked(c, on, false)
+	}
 	if h.connectors.Enabled(c.ID()) != on {
 		_ = h.connectors.SetEnabled(c.ID(), on)
 	}

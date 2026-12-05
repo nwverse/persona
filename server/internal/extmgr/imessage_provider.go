@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/proc"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -45,10 +47,8 @@ func approvedIMessageProvider(rec extension.Record, specOf func(string) (string,
 func (h *Manager) applyIMessageProvider(p *extension.Extension) {
 	ctx := context.Background()
 	// Every exit reconciles the registry switch after the bridge/fence state is settled. addExtensionConnector
-	// registers the Messages package off for the pre-bridge ownership window; this is the single point where the
-	// package is allowed to run again at the stored generic switch AND the Hand-to-Persona/visibility value. On
-	// the non-approved / no-Mac exits there is no bridge hold (imessageHeld is false for a nil bridge), so the
-	// ordinary stored generic switch is restored.
+	// registers the Messages package off for the pre-bridge ownership window; this is the point where the package is
+	// allowed to run again at the derived value (stored generic switch AND Hand-to-Persona/visibility AND readiness).
 	settle := func() { h.applyIMessageHold(ctx) }
 	if p == nil || !p.Record.Enabled || !approvedIMessageProvider(p.Record, h.marketSpec) {
 		h.replaceIMessageProviderLocked(nil)
@@ -78,8 +78,6 @@ func (h *Manager) applyIMessageProvider(p *extension.Extension) {
 		}
 		h.imessageArchive.init(on, h.store)
 		cur.SetAI(on)
-		// The bridge's AI state just changed (or was re-applied): move the registry switch to the held value. This
-		// runs under imessageSettingsMu (applyIMessage holds it), so the lock order to connectorChange.mu holds.
 		settle()
 		return
 	}
@@ -89,34 +87,13 @@ func (h *Manager) applyIMessageProvider(p *extension.Extension) {
 		on = false
 		h.imessageAIPending.Store(true)
 	}
-	// Initialize the archive fence BEFORE the bridge is published and the transition hold is released: the package
-	// connector is registered off for the pre-bridge window (addExtensionConnector) until this fence generation
-	// matches the stored Hand-to-Persona choice, restoring the T16271-7 ordering that the Round-1 drift had
-	// weakened to "before the bridge is published".
+	// Initialize the archive fence BEFORE the bridge is published and the hold is released (I3: a runnable package
+	// implies the fence generation matches the stored Hand-to-Persona choice).
 	h.imessageArchive.init(on, h.store)
 	reader.SetAI(on)
 	h.replaceIMessageProviderLocked(reader)
-	// Publish the bridge first so imessageHeld reads the new atomic AI state, then apply the registry hold (the
-	// package connector may already be registered by the generic path with its fail-closed off state).
+	// Publish the bridge first so the derivation reads the new atomic AI state, then reconcile the registry switch.
 	settle()
-}
-
-// imessageApprovedProviderWithMac reports whether the current imessage registry row is the enabled approved
-// official package with a picked Mac: exactly the row applyIMessageProvider will publish a bridge for. The
-// connector registration uses it to identify the brief pre-bridge ownership window where the package must stay
-// registered off until the fence and bridge are ready. A non-approved row or one without a Mac has no host bridge
-// hold and keeps the ordinary generic-switch restore.
-func (h *Manager) imessageApprovedProviderWithMac() bool {
-	row := h.imessageRow()
-	if row == nil || row.Record.Source == extension.SourceBuiltin || !row.Record.Enabled ||
-		!approvedIMessageProvider(row.Record, h.marketSpec) {
-		return false
-	}
-	var cfg struct {
-		Machines []string `json:"machines"`
-	}
-	_ = json.Unmarshal(row.Record.Config, &cfg)
-	return len(cfg.Machines) > 0 && cfg.Machines[0] != ""
 }
 
 // replaceIMessageProviderLocked swaps the bridge. Callers hold imessageSettingsMu (applyIMessage / the shutdown and
@@ -129,89 +106,273 @@ func (h *Manager) replaceIMessageProviderLocked(next *providerReader) {
 	h.imessageProvider.Store(next)
 }
 
-// imessageProviderSnapshot returns the currently published provider bridge in one atomic load (nil when no
-// approved package bridge is serving). Decision sites that need the pointer and its AI state use this single
-// snapshot instead of reading the field twice.
-func (h *Manager) imessageProviderSnapshot() *providerReader {
-	return h.imessageProvider.Load()
+// Messages connector regimes classify which kind of connector currently holds id imessage, because the
+// package-only hold equation applies only to the approved package regime; the compiled-in module Remote keeps its
+// previous in-module Hand-to-Persona path and its registry switch is exactly the stored generic choice. They are
+// plain int constants (not a named primitive type) so the archguard app-named-primitive ratchet for this package
+// does not grow.
+const (
+	imessageRegimeNone     = iota // no connector registered under the id
+	imessageRegimeBuiltin         // the compiled-in imessagewire.Remote
+	imessageRegimePackage         // the approved official package's proc.Conn owned by the current row, enabled and with a picked Mac
+	imessageRegimeOther           // a proc.Conn owned by the current row, but the row is not an approved enabled provider with a Mac
+	imessageRegimeOutgoing        // a proc.Conn whose owner is no longer the current row (a rollback/restart swap in flight)
+)
+
+// imessageSwitchRecord is the single derived view of the Messages switch state. It is written only under
+// connectorChange(imessage).mu and read lock-free by the content gate, the owner switch and the list presentation.
+type imessageSwitchRecord struct {
+	regime    int
+	known     bool // the stored generic choice G was read and preferences are not unread
+	generic   bool // G: the owner's Settings › Connectors choice
+	unread    bool // the generic settings record could not be read
+	ready     bool // the provider bridge is published (package regime); a non-nil bridge implies the archive fence is initialized
+	effective bool // E: the value derived for connector.Registry's switch of id imessage
+	hostOff   bool // Registry.off["imessage"] was last written by the package/outgoing derivation and may differ from G
 }
 
-// setIMessageAIOffAndHoldLocked records Hand to Persona as off on the current Messages surface and immediately
-// applies the registry hold, BEFORE the caller runs any fallible store/fence operation or returns. Updating only
-// the surface's atomic AI flag is not enough: a failed settings write or archive fence would otherwise leave
-// Registry.Enabled("imessage") true with the package still running (the Round-1 fail-closed finding). Callers hold
-// imessageSettingsMu; applyIMessageHold takes connectorChange(imessage).mu, preserving the mandated lock order
-// imessageSettingsMu -> connectorChange.mu.
-func (h *Manager) setIMessageAIOffAndHoldLocked(ctx context.Context, s imessageSurface) {
-	s.SetAI(false)
-	h.applyIMessageHold(ctx)
+// imessageRowPickedMac returns the first picked Mac of the current imessage row's config ("" when the row or its
+// machines config is absent/empty).
+func (h *Manager) imessageRowPickedMac(row *extension.Extension) string {
+	if row == nil {
+		return ""
+	}
+	var cfg struct {
+		Machines []string `json:"machines"`
+	}
+	_ = json.Unmarshal(row.Record.Config, &cfg)
+	if len(cfg.Machines) == 0 {
+		return ""
+	}
+	return cfg.Machines[0]
 }
 
-// imessageHeld reports whether the host is holding the official Messages package's effective connector switch at
-// off even though the stored generic switch may be on: the provider bridge exists and its "Hand to Persona" atomic
-// choice is off, or Inbox visibility blocks the imessage source. It is the single predicate behind the registry
-// hold (the three switch sites) and the connectors-list presentation; the nodes.call gate uses
-// imessageNodesCallBlocked for its one-snapshot fail-closed nil check. The brief pre-bridge registration window is
-// closed directly in addExtensionConnector (the package is registered off and kept off until applyIMessageProvider
-// reconciles), not by this predicate.
-//
-// It reads only the provider's atomic AI flag and the static visibility configuration; it takes no lock. The
-// connector-preference call sites already hold connectorChange(imessage).mu, and taking imessageSettingsMu here
-// would invert the mandated lock order (imessageSettingsMu -> connectorChange.mu, see manager.go). The provider
-// pointer is published atomically; the race test overlaps the reads with replacement and shutdown under -race.
+// imessageRegimeOf classifies the live connector c under id imessage. The id's Registry.off map is shared by the
+// module Remote and the package proc.Conn, so every derivation must first know which regime owns the id.
+func (h *Manager) imessageRegimeOf(c connector.Connector) int {
+	if c == nil {
+		return imessageRegimeNone
+	}
+	if _, ok := c.(imessagewire.Remote); ok {
+		return imessageRegimeBuiltin
+	}
+	if _, ok := c.(*proc.Conn); !ok {
+		// Production registers only the module Remote or the package proc.Conn under the id; an unknown connector
+		// (test probes) follows the base generic-switch behaviour.
+		return imessageRegimeBuiltin
+	}
+	owner := h.extensions.ownerOf(c)
+	row := h.imessageRow()
+	if owner != nil && row != nil && owner.id == row.Record.ID {
+		if row.Record.Source != extension.SourceBuiltin && row.Record.Enabled &&
+			approvedIMessageProvider(row.Record, h.marketSpec) && h.imessageRowPickedMac(row) != "" {
+			return imessageRegimePackage
+		}
+		return imessageRegimeOther
+	}
+	// The proc.Conn is not in the current runtime's connector set: applyRuntime deleted the old hubExtension before
+	// removing its connectors (a package restart) or a rollback is swapping it for the built-in Remote.
+	return imessageRegimeOutgoing
+}
+
+// imessageHeldBy reports the package-only hold for one published bridge snapshot: its Hand-to-Persona atomic is
+// off, or Inbox visibility blocks the imessage source. It reads only the atomic and the static config and takes no
+// lock.
+func (h *Manager) imessageHeldBy(p *providerReader) bool {
+	return p != nil && (!p.AI() || h.inboxVisibilityBlocksSource(imessagewire.ID))
+}
+
+// imessageHeld reports whether the published Messages provider bridge is held (Hand to Persona off or an Inbox
+// visibility block). It is the slice predicate used by tests and the presentation; the registry derivation uses the
+// fuller regime equation in imessageSwitchLocked.
 func (h *Manager) imessageHeld(id string) bool {
 	if id != imessagewire.ID {
 		return false
 	}
-	p := h.imessageProvider.Load()
-	if p == nil {
-		return false
-	}
-	return !p.AI() || h.inboxVisibilityBlocksSource(imessagewire.ID)
+	return h.imessageHeldBy(h.imessageProvider.Load())
 }
 
-// imessageNodesCallBlocked is the nodes.call content gate decision from ONE provider snapshot: a missing bridge
-// means the approved provider is not reconciled yet (or the caller is not the approved bridge) and content reads
-// are refused fail-closed; otherwise the block is the Hand-to-Persona AI flag or an Inbox visibility block. Loading
-// once keeps the nil-presence check and the AI/visibility decision from observing two different providers across a
-// replacement (the Round-1 TOCTOU finding). connector.list is not a content method and is gated only by
-// imessageNodeCallScope, so it stays allowed.
-func (h *Manager) imessageNodesCallBlocked() bool {
-	p := h.imessageProvider.Load()
-	if p == nil {
-		return true
+// imessageSwitchLocked is the ONE derivation of the effective registry switch E for id imessage and the owner-facing
+// record S. Callers hold connectorChange(imessage).mu (restore, commit and the hold reconciler). It stores the
+// record atomically, invokes the test trace under the same lock and returns E. Every registry write for the id
+// comes from this result or from the base StartOff for an unread/registration state (invariant I1).
+//
+//	Package:          E = ¬U ∧ G ∧ B≠nil ∧ B.AI ∧ ¬V   (B≠nil implies the archive fence is initialized, I3)
+//	Outgoing:         E = false
+//	Builtin/Other/None: E = ¬U ∧ G                      (the base behaviour; the built-in enforces AI in-module, I4)
+func (h *Manager) imessageSwitchLocked(c connector.Connector, generic, unread bool) bool {
+	rec := imessageSwitchRecord{
+		regime:  h.imessageRegimeOf(c),
+		known:   !unread,
+		generic: generic && !unread,
+		unread:  unread,
 	}
-	return !p.AI() || h.inboxVisibilityBlocksSource(imessagewire.ID)
+	switch rec.regime {
+	case imessageRegimePackage:
+		p := h.imessageProvider.Load()
+		rec.ready = p != nil
+		rec.hostOff = true
+		rec.effective = !unread && generic && p != nil && !h.imessageHeldBy(p)
+	case imessageRegimeOutgoing:
+		if prev := h.imessageSwitch.Load(); prev != nil {
+			rec.known, rec.generic = prev.known, prev.generic
+		}
+		rec.hostOff = true
+		rec.effective = false
+	default:
+		rec.effective = !unread && generic
+	}
+	h.imessageSwitch.Store(&rec)
+	if h.imessageSwitchTrace != nil {
+		h.imessageSwitchTrace(rec)
+	}
+	return rec.effective
 }
 
-// applyIMessageHold re-applies the effective registry switch of the Messages connector after a Hand-to-Persona or
-// visibility transition: the stored generic switch (h.connectorOn, including its default) AND NOT imessageHeld. It
-// takes connectorChange(imessage).mu, the same per-id lock commitConnectorPreferences and addExtensionConnector
-// hold; every AI-path caller holds imessageSettingsMu first, so the lock order is the mandated
-// imessageSettingsMu -> connectorChange.mu and never the reverse. A settings read error keeps the connector off and
-// marks preferences unread with connectorSettingsPending, exactly as restoreConnectorPreferences does; the next
-// list or Inbox round retries the restore. When no imessage connector is registered yet there is nothing to hold.
+// imessageMarkHostOffLocked records that the id's registry switch is entering the package-derived host-off state
+// (addExtensionConnector StartOff's the id before registration). It preserves the last known owner choice so a
+// rejected registration or rollback can release exactly G without another store read. Callers hold
+// connectorChange(imessage).mu.
+func (h *Manager) imessageMarkHostOffLocked() {
+	rec := imessageSwitchRecord{}
+	if prev := h.imessageSwitch.Load(); prev != nil {
+		rec = *prev
+	}
+	rec.hostOff = true
+	rec.effective = false
+	h.imessageSwitch.Store(&rec)
+	if h.imessageSwitchTrace != nil {
+		h.imessageSwitchTrace(rec)
+	}
+}
+
+// connectorSettingsRead carries a settings read the caller already performed (addExtensionConnector reads once
+// before the registry mutation) so the reconciler does not read the store a second time under the lock.
+type connectorSettingsRead struct {
+	cs  connectorSettings
+	err error
+}
+
+// applyIMessageHold re-derives and applies the effective registry switch of the Messages connector after a
+// Hand-to-Persona, visibility, bridge or ownership transition. It takes connectorChange(imessage).mu; AI-path
+// callers hold imessageSettingsMu first, preserving the lock order imessageSettingsMu -> connectorChange.mu.
 func (h *Manager) applyIMessageHold(ctx context.Context) {
-	const id = imessagewire.ID
-	ch := h.connectorChange(id)
+	ch := h.connectorChange(imessagewire.ID)
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
-	if h.connectors == nil || h.connectors.Get(id) == nil {
+	h.applyIMessageHoldLocked(ctx, ch, nil)
+}
+
+// applyIMessageHoldLocked is the lock-held reconciler. The caller holds ch.mu (applyIMessageHold or a
+// registration/removal path that already locked the per-id change lock). read supplies the registration's own
+// settings read; nil means the reconciler uses the recorded G or reads the store.
+func (h *Manager) applyIMessageHoldLocked(ctx context.Context, ch *connectorChange, read *connectorSettingsRead) {
+	const id = imessagewire.ID
+	if h.connectors == nil {
 		return
 	}
-	cs, err := h.readConnectorSettings(ctx)
-	if err != nil {
-		ch.preferencesUnread = true
-		h.connectors.StartOff(id)
-		h.connectorSettingsPending.Store(true)
+	c := h.connectors.Get(id)
+	prev := h.imessageSwitch.Load()
+	if c == nil {
+		// No connector: the content gate fails closed on the missing Package record; keep the owner choice and
+		// hostOff marker for the next registration or rollback release.
+		rec := imessageSwitchRecord{regime: imessageRegimeNone, effective: false}
+		if prev != nil {
+			rec.known, rec.generic, rec.hostOff = prev.known, prev.generic, prev.hostOff
+		}
+		h.imessageSwitch.Store(&rec)
+		if h.imessageSwitchTrace != nil {
+			h.imessageSwitchTrace(rec)
+		}
 		return
+	}
+	regime := h.imessageRegimeOf(c)
+	if regime == imessageRegimeOutgoing {
+		// The departing package must stay off for the atomic Replace/Remove; the derive copies the recorded G.
+		h.imessageSwitchLocked(c, prevGeneric(prev), false)
+		if h.connectors.Enabled(id) {
+			if err := h.connectors.SetEnabled(id, false); err != nil {
+				h.logf("imessage: outgoing switch off: %v", err)
+			}
+		}
+		return
+	}
+	// A base regime (Builtin/Other) with no package hold recorded owns its switch through the ordinary restore and
+	// commit paths: no store read and no registry write here, so pure built-in flows are unchanged (I4).
+	if regime != imessageRegimePackage && (prev == nil || !prev.hostOff) {
+		return
+	}
+	var generic bool
+	switch {
+	case read != nil:
+		if read.err != nil {
+			h.imessageFailSettingsReadLocked(ch, c)
+			return
+		}
+		generic = h.connectorOn(read.cs, id)
+	case prev != nil && prev.known && !ch.preferencesUnread:
+		// The stored generic choice is already in the record (a commit/restore derived it): no extra store read.
+		// This keeps a rollback release working when the settings store is temporarily unreadable.
+		generic = prev.generic
+	default:
+		cs, err := h.readConnectorSettings(context.WithoutCancel(ctx))
+		if err != nil {
+			h.imessageFailSettingsReadLocked(ch, c)
+			return
+		}
+		ch.preferencesUnread = false
+		generic = h.connectorOn(cs, id)
 	}
 	ch.preferencesUnread = false
-	on := h.connectorOn(cs, id) && !h.imessageHeld(id)
+	on := h.imessageSwitchLocked(c, generic, false)
 	if h.connectors.Enabled(id) != on {
 		if err := h.connectors.SetEnabled(id, on); err != nil {
-			h.logf("imessage: Hand-to-Persona hold switch: %v", err)
+			h.logf("imessage: switch reconcile: %v", err)
 		}
+	}
+}
+
+// prevGeneric returns the last recorded owner generic choice for an Outgoing derive; the connector default is on.
+func prevGeneric(prev *imessageSwitchRecord) bool {
+	if prev != nil {
+		return prev.generic
+	}
+	return true
+}
+
+// imessageFailSettingsReadLocked fails closed exactly as restoreConnectorPreferences does: mark preferences
+// unread, StartOff the connector and arm the pending retry/list restore, and record the unread derivation.
+func (h *Manager) imessageFailSettingsReadLocked(ch *connectorChange, c connector.Connector) {
+	id := c.ID()
+	ch.preferencesUnread = true
+	h.connectors.StartOff(id)
+	h.connectorSettingsPending.Store(true)
+	h.imessageSwitchLocked(c, false, true)
+}
+
+// imessageContentHanded is the single-snapshot content gate for nodes.call: true only in the Package regime when the
+// derived effective switch E and the live registry switch are both on and the one bridge snapshot satisfies
+// B.AI ∧ ¬V. It is lock-free apart from atomic loads; an off AI flip closes the gate at the surface atomic before
+// its reconcile can acquire ch.mu (I5). connector.list is not a content method and is gated only by the scope check.
+func (h *Manager) imessageContentHanded() bool {
+	p := h.imessageProvider.Load()
+	if p == nil || h.imessageHeldBy(p) {
+		return false
+	}
+	rec := h.imessageSwitch.Load()
+	return rec != nil && rec.regime == imessageRegimePackage && rec.effective && h.connectors.Enabled(imessagewire.ID)
+}
+
+// setIMessageAI flips the Messages surface's Hand-to-Persona atomic and, only for the package providerReader
+// surface, immediately reconciles the registry switch before the caller's fallible store/fence steps. For the
+// compiled-in module surface this is exactly s.SetAI(on): the built-in enforces the choice inside its own Remote
+// and its registry switch remains the stored generic choice, so the built-in path is unchanged (I4). Callers hold
+// imessageSettingsMu on the route/transition paths; the reconcile takes connectorChange(imessage).mu in the
+// mandated order.
+func (h *Manager) setIMessageAI(ctx context.Context, s imessageSurface, on bool) {
+	s.SetAI(on)
+	if _, ok := s.(*providerReader); ok {
+		h.applyIMessageHold(context.WithoutCancel(ctx))
 	}
 }
 

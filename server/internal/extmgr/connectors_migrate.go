@@ -52,7 +52,7 @@ func (h *Manager) restoreOwnConnector(id string) {
 		return
 	}
 	// The user's switches and settings as they are now (changed while the plugin's held the id), and GitHub's source.
-	h.restoreConnectorPreferences(own, cs, readErr, h.connectorChange(id), false)
+	h.restoreConnectorPreferences(own, cs, readErr, h.connectorChange(id))
 	if id == "github" {
 		h.restoreGitHubSource(context.Background())
 	}
@@ -85,6 +85,22 @@ func (h *Manager) removeExtensionConnector(id string) {
 func (h *Manager) removeExtensionConnectorLocked(id string, atomicIMessageRollback bool) {
 	if id == "github" {
 		h.clearGitHubExtToken()
+	}
+	if id == imessagewire.ID {
+		ch := h.connectorChange(id) // the caller already holds ch.mu
+		if atomicIMessageRollback {
+			// The departing package conn is still registered but its runtime owner was deleted from ps.byID, so the
+			// regime is Outgoing: derive E=false and force the id off before applyIMessage atomically Replaces it
+			// with the module Remote. The built-in branch's deferred reconcile then restores the recorded G.
+			h.applyIMessageHoldLocked(context.Background(), ch, nil)
+			return
+		}
+		h.connectors.Remove(id)
+		// The id is empty: record regime None so the content gate closes immediately (C fails on the Package
+		// record), before restoreOwnConnector / the applyIMessage tail run.
+		h.applyIMessageHoldLocked(context.Background(), ch, nil)
+		h.restoreOwnConnector(id)
+		return
 	}
 	if atomicIMessageRollback {
 		return

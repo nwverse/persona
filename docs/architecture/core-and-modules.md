@@ -425,37 +425,9 @@ keeps the ordinary extension triage. The lock order is the Messages settings loc
 change lock. The node-side hand-off of the reader and the scoped node calls are described in
 `docs/extensions/extensions.md` ("Programs running on computers").
 
-For the official package the host also enforces **Hand to Persona** (`imessage.ai`, stored in the manager settings
-and defaulting to on) instead of trusting the package to honour it (#16271, T16271-7). `Manager.imessageHeld`
-(`server/internal/extmgr/imessage_provider.go`) is true only for id `imessage` with a live `providerReader` whose
-atomic AI flag is off or when the Inbox-visibility config blocks the source; it reads only atomics and config and
-takes no lock, so the connector-preference path (which holds `connectorChange(imessage).mu`) never inverts the lock
-order. The effective registry switch is the stored generic switch AND NOT held, folded at the three switch sites —
-`restoreSwitchesOf` at startup, `commitConnectorPreferences` for the generic connector settings route, and
-`applyIMessageHold` after the Messages settings / delete / reconcile / visibility / provider transitions while
-`imessageSettingsMu` is held (order `imessageSettingsMu` → `connectorChange(imessage).mu`). A held connector is
-registry-disabled: its loops stop, it offers no `imessage_*` tool, an Inbox round marks it Off without calling
-`Collect`, and the id-keyed archive fence (the package connector is registered off until `applyIMessageProvider`
-initializes the fence, publishes the `atomic.Pointer[providerReader]` bridge and applies the hold; the settings route
-drives enable/retire/disable exactly as for the built-in) refuses archive admissions. Every `SetAI(false)` applies
-the hold immediately, before the fallible settings write or fence call, so an error path never leaves the registry
-enabled with the AI flag already off. The live built-in → package hand-off `StartOff`s the package and passes an
-explicit pre-bridge hold into `restoreConnectorPreferences` → `restoreSwitchesOf`, so the main switch is computed
-off for the whole preference restore: with the bridge still nil `imessageHeld` is false, and without that term the
-default generic switch would `SetEnabled(true)` inside the restore and start the package's Run/Watch workers on an
-already-Started registry before the post-restore force-off (the Round-2 blocking finding;
-`TestIMessageProviderPreBridgeHoldNoWorkerDuringRestore` and
-`TestIMessageProviderPreBridgeHandOffNoPackageCall` guard the interval). The package is released only after
-`applyIMessageProvider` initializes the fence, publishes the bridge and applies the hold; the package → built-in
-rollback re-applies the stored generic switch after the module Remote `Registry.Replace`, so the inherited off
-state cannot leave the built-in falsely disabled. The `nodes.call` content gate loads one atomic bridge snapshot and answers the additive
-contract code `imessagewire.CodeNotHanded` (`"not_handed"`) for `connector.chats/older/changes/search` while held
-or without a bridge, while `connector.list` stays allowed. The connectors list re-presents the
-stored generic switch as `enabled: true` with the provider reader's last status and the Mac name while only this
-hold applies, so the row never shows `disabled` because of Hand to Persona alone; the generic switch keeps its own
-meaning and the state survives a restart through `restoreConnectorSwitches`. The compiled-in module Remote path is
-unchanged because it has no provider bridge (`imessageHeld` is false), and the existing `TestIMessageAISwitch` and
-`TestIMessageArchive` tests pass unchanged.
+For the official package the host also enforces **Hand to Persona** (`imessage.ai`, stored in the manager settings and defaulting to on) instead of trusting the package to honour it (#16271, T16271-7). The manager keeps one derived switch record (`Manager.imessageSwitch`, written only under `connectorChange(imessage).mu`) and classifies the live connector by regime (`imessageRegimeOf`: none / builtin `imessagewire.Remote` / approved package `*proc.Conn` with a picked Mac / other package conn / outgoing during a rollback-restart swap). The effective registry switch E is the single value written for the id: in the package regime `E = ¬U ∧ G ∧ B≠nil ∧ B.AI ∧ ¬V` (unread preferences U, the stored generic switch G, the atomic `providerReader` bridge B whose presence implies the archive fence is initialized, and the Inbox-visibility block V); outgoing is off; the built-in/other/none regimes keep the base `E = ¬U ∧ G` behaviour. The owner's switch S (`connectorSwitchShown`: the recorded G while `hostOff`, else the registry switch) is what the Settings row, the extension contribution toggle and the program's `active.connectors` read, and a generic-switch commit restarts the owning extension when S changes even while the package is held. One reconciler (`applyIMessageHoldLocked`) serves startup restore, unread retry, the settings commit, registration and removal/rollback; readiness is an input, so a transient settings-read failure during registration stays unread and every retry/commit before the fence and bridge exist derives off — the pre-bridge window is closed by the derivation rather than a caller flag. The lock order is `connectorChange(imessage).restart` → runtime lock → `imessageSettingsMu` → `connectorChange(imessage).mu` → `registering`.
+
+A held package is registry-disabled: its loops stop, it offers no `imessage_*` tool, an Inbox round marks it Off without calling `Collect`, and the id-keyed archive fence (initialized before the bridge is published) refuses archive admissions. Every `SetAI` transition on the `providerReader` surface reconciles immediately, before the fallible settings write or fence call; the module Remote surface goes through `setIMessageAI` as exactly `SetAI`, so the compiled-in path does no package hold or extra settings read. The `nodes.call` content gate (`imessageContentHanded`, one bridge/record/registry snapshot) answers the additive contract code `imessagewire.CodeNotHanded` (`"not_handed"`) for `connector.chats/older/changes/search` unless the Package record, E, the live registry switch and the live AI/visibility state all allow; `connector.list` stays allowed, and an off AI flip closes the gate before its reconcile acquires the per-id lock. In the reverse hand-off the departing package conn is derived outgoing and held off for the atomic Replace, and `applyIMessage`'s built-in branch defers the G restoration over every exit including the same-Mac fast path, using the recorded G with zero store reads when possible, so the inherited off state cannot leave the built-in falsely disabled (its own AI flag still carries the stored off choice and enforces Hand to Persona inside the module). The connectors list re-presents the stored generic switch as `enabled: true` with the provider reader's last status and the Mac name while only the package hold applies; a genuinely off G stays disabled, and the state survives a restart through `restoreConnectorSwitches`. The compiled-in module path is unchanged and the existing `TestIMessageAISwitch` and `TestIMessageArchive` tests pass unchanged; the Round-3 ordering, transient-read, rollback and generic-switch regressions are `TestIMessageProviderAIHandOffNeverEnabledBeforeBridge`, `TestIMessageProviderAIRetryAndCommitBeforeBridge`, `TestIMessageProviderAIGateClosesBeforeReconcile`, `TestIMessageProviderAIRollbackKeepsBuiltinEnabled` and `TestIMessageProviderAIGenericSwitchWhileHeld` in `server/internal/extmgr/imessage_provider_ai_test.go`, all race-clean.
 
 The `lark` module (#13404) is of the same kind as mail: code the manager runs in process, which the extension host
 drives. The core declares what it needs of the Feishu / Lark bot's client in `server/internal/botport` (the client's REST calls,
