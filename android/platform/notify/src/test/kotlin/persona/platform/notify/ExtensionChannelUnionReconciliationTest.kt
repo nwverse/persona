@@ -296,8 +296,13 @@ class ExtensionChannelUnionReconciliationTest {
             setOf("ext.hub-a.cat", "ext.hub-b.cat"),
             recording.reconciles.single().toSet(),
         )
-        // Each settled hub also produced a non-destructive upsert.
-        assertTrue(recording.upserts.any { it.toSet() == setOf("ext.hub-a.cat") })
+        // Each settled hub also produced a non-destructive upsert. The fetches run concurrently, so the first
+        // settlement is whichever hub answers first: the incremental single-hub upsert may be either hub, while
+        // the last upsert is always the complete union.
+        assertTrue(
+            recording.upserts.any { it.toSet() == setOf("ext.hub-a.cat") } ||
+                recording.upserts.any { it.toSet() == setOf("ext.hub-b.cat") },
+        )
         assertTrue(recording.upserts.any { it.toSet() == setOf("ext.hub-a.cat", "ext.hub-b.cat") })
     }
 
@@ -398,6 +403,54 @@ class ExtensionChannelUnionReconciliationTest {
             "the failing first-contact group must withhold the deleting reconcile for every hub",
             recording.reconciles.isEmpty(),
         )
+    }
+
+    @Test fun collectorStalledFirstHubDoesNotBlockConcurrentHealthyLaterHubUpsert() {
+        // Round-5 blocking finding on PR #23066: the sweep used to `for (key in toFetch)` and awaited each fetch
+        // serially. With the stalled hub listed FIRST (production connect/read timeouts are 10/15 seconds), the
+        // healthy hub after it never started fetching, so its naming/importance upsert was blocked behind the stall
+        // and the PR/KDoc claim "an offline hub never blocks healthy hubs" was false. The two earlier
+        // immediate-healthy tests order good first and their bad hub fails at once, so they never exercised a stall
+        // ahead of a healthy hub. Fetches must start concurrently; the later healthy hub's upsert must land while
+        // the first hub is still stalled and before the test releases it.
+        val keys = MutableStateFlow<List<ExtensionChannelConnection>>(emptyList())
+        val recording = Recording()
+        val badEntered = CountDownLatch(1)
+        val badRelease = CountDownLatch(1)
+        startCollector(keys, recording) { key ->
+            when (key.connectionId) {
+                "bad-hub" -> {
+                    badEntered.countDown()
+                    // Hold the first hub's fetch open like a slow connect/read. The test releases this only after
+                    // observing the later healthy hub's upsert, proving the healthy fetch ran concurrently.
+                    assertTrue(badRelease.await(10, TimeUnit.SECONDS))
+                    throw IOException("offline after stall")
+                }
+                "good-hub" -> ExtensionAlertCategories(listOf(
+                    category("good-ext", "p2", title = "P2 digest", priority = ExtensionAlertPriority.P2),
+                ))
+                else -> error("unexpected key $key")
+            }
+        }
+
+        // The stalled hub is deliberately FIRST in the live key set.
+        keys.value = listOf(key("bad-hub"), key("good-hub"))
+
+        // The first hub's fetch is in flight...
+        assertTrue(badEntered.await(5, TimeUnit.SECONDS))
+        // ...and the later healthy hub's union is upserted while bad-hub is still stalled (the release latch is
+        // still closed). On the old serial loop this await times out because good-hub's fetch never starts.
+        awaitUntil { recording.upserts.any { it == listOf("ext.good-ext.p2") } }
+        // The first generation has not settled, so the complete picture is not authoritative: no deleting reconcile.
+        Thread.sleep(150)
+        assertTrue(recording.reconciles.isEmpty())
+
+        // Release the stalled hub; its settled failure marks that current generation failed and withholds deletion,
+        // while the collector keeps running and the healthy hub's upsert remains recorded.
+        badRelease.countDown()
+        awaitUntil { recording.upserts.any { it == listOf("ext.good-ext.p2") } }
+        Thread.sleep(200)
+        assertTrue(recording.reconciles.isEmpty())
     }
 
     @Test fun collectorWaitsForGlobalAuthorityBeforeAnyReconcile() {

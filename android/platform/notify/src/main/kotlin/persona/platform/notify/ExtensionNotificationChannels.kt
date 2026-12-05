@@ -5,8 +5,11 @@ import android.app.NotificationChannelGroup
 import android.app.NotificationManager
 import android.content.Context
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 import persona.core.contracts.generated.ExtensionAlertCategory
 import persona.core.contracts.generated.ExtensionAlertCategories
 import persona.core.contracts.generated.ExtensionAlertPriority
@@ -349,18 +352,22 @@ internal class ExtensionChannelUnionTracker {
  * Drives per-extension channel reconciliation across EVERY connected hub group (#13402 multi-hub fix).
  *
  * Each emission of [connections] is the full live group-key set. The tracker decides which current generations
- * need a fetch; each is fetched through [fetchCategories] (production: that group's own
- * `HttpExtensionManagement.notificationCategories()`), failures are contained per key and keep the retained
- * snapshot. After EACH settled key the retained union is applied non-destructively through [applyUpsert]
- * (production: [ExtensionNotificationChannels.upsert]), so a healthy hub's creates/renames/importance land
- * immediately and are not blocked by another group that is still offline or failing. After the whole sweep, only
- * when [ExtensionChannelUnionTracker.deletionUnionIfAuthorized] holds is the complete union applied through
+ * need a fetch; every such key's [fetchCategories] is started CONCURRENTLY (production: that group's own
+ * `HttpExtensionManagement.notificationCategories()`), because a stalled first hub (production connect/read
+ * timeouts are 10/15 seconds) must not delay a healthy hub listed after it. Settlements are marshalled back to
+ * this collector coroutine through a [Channel] and recorded in arrival order, so the tracker stays driven from
+ * one coroutine and its generation fencing ([ExtensionChannelUnionTracker.recordResult]) is retained. After
+ * EACH settled key the retained union is applied non-destructively through [applyUpsert] (production:
+ * [ExtensionNotificationChannels.upsert]), so a healthy hub's creates/renames/importance land as soon as its own
+ * fetch settles and are not blocked by another group that is still offline or stalling. Only after EVERY fetch
+ * in the sweep has settled does the collector check
+ * [ExtensionChannelUnionTracker.deletionUnionIfAuthorized] and, when held, apply the complete union through
  * [applyReconcile] (production: [ExtensionNotificationChannels.sync]), whose `plan` deletes only `ext.*` ids
  * absent from a CURRENT successful union.
  *
- * `collectLatest` cancels a sweep superseded by a newer key set; the tracker fences late results by key equality.
- * Fetch/apply failures are contained because the resident service's other collectors must keep running;
- * cancellation is rethrown.
+ * `collectLatest` cancels a sweep superseded by a newer key set, which cancels every in-flight fetch child; the
+ * tracker fences late results by key equality. Fetch/apply failures are contained because the resident service's
+ * other collectors must keep running; cancellation is rethrown.
  */
 internal suspend fun collectExtensionChannelUnions(
     connections: Flow<List<ExtensionChannelConnection>>,
@@ -371,23 +378,44 @@ internal suspend fun collectExtensionChannelUnions(
     val tracker = ExtensionChannelUnionTracker()
     connections.collectLatest { keys ->
         val toFetch = tracker.updateKeys(keys)
-        for (key in toFetch) {
-            val answer = try {
-                fetchCategories(key)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                null
+        if (toFetch.isNotEmpty()) {
+            // Start every hub fetch at once. Outcomes are consumed in COMPLETION order, so a fast healthy hub is
+            // upserted immediately even when a hub earlier in the key list is still stalled. The channel funnels
+            // every settlement back to this coroutine, serializing tracker updates and upsert appliers.
+            val outcomes = Channel<FetchOutcome>(Channel.UNLIMITED)
+            coroutineScope {
+                toFetch.forEach { key ->
+                    launch {
+                        val categories = try {
+                            fetchCategories(key)?.categories
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            null
+                        }
+                        outcomes.send(FetchOutcome(key, categories))
+                    }
+                }
+                repeat(toFetch.size) {
+                    val outcome = outcomes.receive()
+                    tracker.recordResult(outcome.key, outcome.categories)
+                    // Non-destructive naming as soon as this hub settles; never gated on the other groups.
+                    applySafely { applyUpsert(tracker.union()) }
+                }
             }
-            tracker.recordResult(key, answer?.categories)
-            // Non-destructive naming as soon as this hub settles; never gated on the other groups.
-            applySafely { applyUpsert(tracker.union()) }
+            outcomes.close()
         }
         // Destructive reconciliation waits for the complete current successful live union.
         val deletable = tracker.deletionUnionIfAuthorized() ?: return@collectLatest
         applySafely { applyReconcile(deletable) }
     }
 }
+
+/** One settled per-hub fetch, marshalled to the single collector coroutine for ordered tracker updates. */
+private data class FetchOutcome(
+    val key: ExtensionChannelConnection,
+    val categories: List<ExtensionAlertCategory>?,
+)
 
 /** Runs one reconciliation applier, containing its failure so the resident collector keeps observing. */
 private suspend inline fun applySafely(action: suspend () -> Unit) {
