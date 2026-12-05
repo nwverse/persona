@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Regression tests for the fenced schedule-run dispatch described in docs/extensions/extensions.md
@@ -784,5 +785,146 @@ func TestScheduleRunTimedOutCallRetryFencedThroughLease(t *testing.T) {
 	if recs[1].Run != extwire.ExtensionScheduleRunID(runID) || recs[1].Attempt != 1 ||
 		recs[1].Status != extwire.ExtensionScheduleRunStatusInterrupted {
 		t.Fatalf("attempt-1 record = %+v, want interrupted attempt 1 of %s", recs[1], runID)
+	}
+}
+
+// TestScheduleRunDurableRetryFencedAcrossOffOnBoundary is the round-2 blocking regression for the finish-window
+// race on the in-memory store. The post-call F5 generation sample (finalReadiness) and the token-fenced Finish
+// used to be separate steps: with the Finish write gated, a disable→enable pair plus the loop's re-arm reconcile
+// could land between them. The change hook paused the row, the enable left it paused, reconcile's Arm cleared
+// paused_at and re-armed from the advanced clock (keeping the live lease's run id/token), and the delayed Finish
+// then overwrote next_due with the stale finished+30 s retry and kept the discarded run open at attempt 1; the
+// next due pass dispatched attempt 2 of the discarded occurrence after the job came back, breaking the
+// "back on: starts again from now, with no catch-up" invariant (design 7.2/12).
+//
+// The atomic opMu tail (finishWithOffFence) makes the final generation recheck and the Finish one critical
+// section with settleOff's Pause and reconcile's Arm. While the gated Finish is in flight the tail holds opMu
+// (pinned by the TryLock assertion), so the off→on sequence serializes behind it; after the gate releases the
+// pause/re-arm runs and the re-arm pointer from now wins. The test then drives the re-armed pointer due and
+// asserts the next dispatch is a FRESH run id at attempt 1, never attempt 2 of the discarded run.
+func TestScheduleRunDurableRetryFencedAcrossOffOnBoundary(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	const id = "sched-or2-offon-fence"
+	key := bindScheduleFixture(t, h, s, id,
+		`[{"id":"job","title":"Job","every_minutes":5,"durable":true}]`, scheduleRunFixtureOpts{})
+	base := clk.now()
+	forceMemScheduleNextDue(mem, key, base)
+
+	gate := &scheduleFinishGateStore{
+		scheduleStore: mem,
+		entered:       make(chan struct{}),
+		release:       make(chan struct{}),
+	}
+	s.setStore(gate)
+
+	var callMu sync.Mutex
+	var calls []wire.ScheduleRunParams
+	s.call = func(_ context.Context, _ *hubExtension, p wire.ScheduleRunParams) error {
+		callMu.Lock()
+		calls = append(calls, p)
+		n := len(calls)
+		callMu.Unlock()
+		// The first (discarded) occurrence ends as a dropped transport, which the planner would retry after
+		// +30 s; the re-armed fresh occurrence answers ok.
+		if n == 1 {
+			return rpc.ErrDropped
+		}
+		return nil
+	}
+
+	ctx := context.Background()
+	s.runDue(ctx)
+	select {
+	case <-gate.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the dispatch never entered the gated Finish")
+	}
+	// The atomic tail must own the operation lock across the generation recheck and the Finish write: the
+	// change hook's Pause and reconcile's Arm take the same lock, so the off→on sequence cannot interleave.
+	if s.opMu.TryLock() {
+		s.opMu.Unlock()
+		t.Fatal("the Finish tail must hold s.opMu across the off-generation recheck and the Finish write")
+	}
+	firstRunID := memScheduleRow(t, mem, key).RunID
+	if firstRunID == "" {
+		t.Fatal("the gated row must still carry the claimed run id")
+	}
+
+	// The exact verifier reproduction sequence (advance the clock one minute, disable, enable, reconcile) runs
+	// in a driver goroutine because with the fence the disable hook blocks on opMu until the gated tail releases.
+	// Release the gate immediately so the bounded Finish write lands and the serialized transition completes.
+	toggleErr := make(chan error, 1)
+	go func() {
+		clk.advance(time.Minute)
+		if err := h.extensions.reg.SetEnabled(ctx, id, false, "test"); err != nil {
+			toggleErr <- err
+			return
+		}
+		if err := h.extensions.reg.SetEnabled(ctx, id, true, "test"); err != nil {
+			toggleErr <- err
+			return
+		}
+		s.reconcile(ctx)
+		toggleErr <- nil
+	}()
+	close(gate.release)
+	select {
+	case err := <-toggleErr:
+		if err != nil {
+			t.Fatalf("off/on/reconcile sequence: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the disable→enable→reconcile sequence did not complete after releasing the Finish gate")
+	}
+	waitLong(t, "the fenced first dispatch to release its slot", func() bool { return s.scheduleInflight() == 0 })
+
+	// The re-arm from the advanced clock (10:01) plus the 5-minute cadence is 10:06 and must win over the stale
+	// finished+30 s (10:00:30) retry pointer; the discarded occurrence is cleared by the re-arm.
+	wantDue := base.Add(time.Minute).Add(5 * time.Minute)
+	row := memScheduleRow(t, mem, key)
+	if !row.PausedAt.IsZero() {
+		t.Fatalf("the re-armed row must be unpaused: %+v", row)
+	}
+	if !row.NextDue.Equal(wantDue) {
+		t.Fatalf("after the off→on boundary next_due=%v, want the re-arm from now %v; the stale finished+30s pointer must not win",
+			row.NextDue, wantDue)
+	}
+	if row.RunID != "" || row.Attempt != 0 {
+		t.Fatalf("the discarded run must not stay open after the re-arm: run=%q attempt=%d", row.RunID, row.Attempt)
+	}
+
+	// The re-armed pointer is due at 10:06; the next pass must dispatch a FRESH run id at attempt 1, never
+	// attempt 2 of the discarded run.
+	clk.advance(5 * time.Minute)
+	s.runDue(ctx)
+	row = waitScheduleRowRecords(t, s, mem, key, 2)
+	callMu.Lock()
+	gotCalls := append([]wire.ScheduleRunParams(nil), calls...)
+	callMu.Unlock()
+	if len(gotCalls) != 2 {
+		t.Fatalf("schedule.run calls = %d, want 2 (the discarded attempt 1 and the fresh re-armed attempt 1)", len(gotCalls))
+	}
+	if string(gotCalls[0].Run) != firstRunID || gotCalls[0].Attempt != 1 {
+		t.Fatalf("first call = run %q attempt %d, want the discarded run %s attempt 1",
+			gotCalls[0].Run, gotCalls[0].Attempt, firstRunID)
+	}
+	if string(gotCalls[1].Run) == firstRunID || gotCalls[1].Attempt != 1 {
+		t.Fatalf("the re-armed occurrence must be a fresh run at attempt 1, got run %q attempt %d (discarded run %s)",
+			gotCalls[1].Run, gotCalls[1].Attempt, firstRunID)
+	}
+	recs := scheduleDecodeRecords(t, row.Runs)
+	if len(recs) != 2 {
+		t.Fatalf("history = %s, want the two attempt-1 records", row.Runs)
+	}
+	if string(recs[0].Run) != gotCalls[1].Run || recs[0].Attempt != 1 ||
+		recs[0].Status != extwire.ExtensionScheduleRunStatusOk {
+		t.Fatalf("newest record = %+v, want the fresh re-armed run ok attempt 1", recs[0])
+	}
+	if recs[1].Run != extwire.ExtensionScheduleRunID(firstRunID) || recs[1].Attempt != 1 ||
+		recs[1].Status != extwire.ExtensionScheduleRunStatusInterrupted {
+		t.Fatalf("older record = %+v, want the discarded run interrupted attempt 1", recs[1])
 	}
 }

@@ -27,14 +27,19 @@
 //     margin skips the call.
 //   - F5 Off during the run (scheduler generation). The dispatcher records off0 := offGen[key] before the claim. If
 //     offGen moved by the call gate or the result, the call is skipped (before) or the outcome becomes interrupted
-//     with no retry (after).
+//     with no retry (after). The post-call generation recheck and the token-fenced Finish are committed as ONE opMu
+//     critical section (finishWithOffFence): settleOff's Pause pass and reconcile's Arm/pause phase hold the same
+//     opMu, so an off→on toggle plus the re-arm reconcile cannot land between the readiness sample and the Finish row
+//     lock. A generation move inside that section forces the record/log to interrupted and drops the retry even when
+//     the row has already been paused and re-armed unpaused with a fresh next_due; the stale retry can never
+//     overwrite the re-arm pointer and catch up the discarded occurrence (#23098 round-2 blocking finding).
 //
 // A claimed dispatch runs in its own goroutine (at most scheduleMostRunning across all extensions, at most one per
 // job) through the D0-D5 state machine: D0 an already-done context finalizes uncalled; D1 Start confirms F3+F4+F2 or
 // the attempt is finalized interrupted; D2 captures the ONE runtime target; D3 re-checks the mesh gate, F1 and F5
-// and the call deadline; D4 issues the bounded schedule.run; D5 classifies and finishes on a cancellation-detached
-// two-second context (F3). Every dispatch reaches Finish and the scheduler WaitGroup joins it, so Manager.Run cannot
-// return while a lease is still stored.
+// and the call deadline; D4 issues the bounded schedule.run; D5 classifies and commits through the opMu-fenced
+// tail on a cancellation-detached two-second context (F3+F5). Every dispatch reaches Finish and the scheduler
+// WaitGroup joins it, so Manager.Run cannot return while a lease is still stored.
 //
 // Mesh members never claim: the same isMember gate the assistant's schedule loop uses.
 package extmgr
@@ -387,33 +392,38 @@ func (s *scheduler) dispatch(ctx context.Context, job scheduleJob, row db.Extens
 	// replaced; the off-generation move means the job switched off/changed during the call (F5); finalReadiness is
 	// the semantic tri-state registry re-check. An ok that is definitively no longer runnable is accounted
 	// interrupted with no retry; an unknown readiness read keeps a durable interrupted retry alive instead of
-	// dropping the occurrence (#23098 blocking finding 2).
+	// dropping the occurrence (#23098 blocking finding 2). The record and retry are then committed through
+	// finishWithOffFence, which repeats the generation check inside the opMu section that serializes the change
+	// hook's Pause and reconcile's Arm, closing the finish-window off→on catch-up hole (#23098 round-2 blocking).
 	replaced := h.extensions.runtimeAt(job.ext) != hp
 	runnable, readinessUnknown := s.finalReadiness(ctx, job, off0)
 	status, skip, code := scheduleOutcome(err, replaced)
 	if status == extwire.ExtensionScheduleRunStatusOk && !runnable && !readinessUnknown {
 		status = extwire.ExtensionScheduleRunStatusInterrupted
 	}
-	retryAt := planFinish(job.trigger, status, skip, row.Attempt, runnable || readinessUnknown, finished)
-	// Finding 1's overlap tail: when schedule.run returned because the host per-call bound or the lease-derived
-	// deadline elapsed while waiting for the reply, the program's handler may still be running inside the extension
-	// process — the hub's client-side RPC timeout does not cancel an in-process handler (the Round-1 GPT fixture
-	// reproduced two concurrent attempts of one run id when a >60 s handler outlived the 30 s host timeout and the
-	// durable retry was due 30 s after that early return). Keep such a retry fenced behind THIS claim's original
-	// lease end (row.LeaseUntil on the store/DB clock): the Finish writes next_due there and clears the token, so no
-	// second claim/call is due inside the original three-minute lease window. Explicit cancellation (a planned
-	// stop, which stops the manager's programs), a dropped transport/exit and a program-reported coded timeout are
-	// decided ends with no orphaned handler and keep the ordinary 30 s retry.
-	if !retryAt.IsZero() && scheduleCallWaitTimedOut(err) && !row.LeaseUntil.IsZero() && row.LeaseUntil.After(retryAt) {
-		retryAt = row.LeaseUntil
-	}
-	record := scheduleRecord(row.RunID, row.RunDue, started, finished, status, row.Attempt, code, skip)
-
-	ok, finishErr := s.finishRun(ctx, ss, key, token, record, retryAt)
+	ok, finishErr, recordedStatus := s.finishWithOffFence(ctx, ss, key, token, off0, status,
+		func(eff extwire.ExtensionScheduleRunStatus) (json.RawMessage, time.Time) {
+			retryAt := planFinish(job.trigger, eff, skip, row.Attempt, runnable || readinessUnknown, finished)
+			// Finding 1's overlap tail: when schedule.run returned because the host per-call bound or the
+			// lease-derived deadline elapsed while waiting for the reply, the program's handler may still be
+			// running inside the extension process — the hub's client-side RPC timeout does not cancel an in-process
+			// handler (the Round-1 GPT fixture reproduced two concurrent attempts of one run id when a >60 s handler
+			// outlived the 30 s host timeout and the durable retry was due 30 s after that early return). Keep such
+			// a retry fenced behind THIS claim's original lease end (row.LeaseUntil on the store/DB clock): the
+			// Finish writes next_due there and clears the token, so no second claim/call is due inside the original
+			// three-minute lease window. Explicit cancellation (a planned stop, which stops the manager's programs),
+			// a dropped transport/exit and a program-reported coded timeout are decided ends with no orphaned
+			// handler and keep the ordinary 30 s retry.
+			if !retryAt.IsZero() && scheduleCallWaitTimedOut(err) && !row.LeaseUntil.IsZero() && row.LeaseUntil.After(retryAt) {
+				retryAt = row.LeaseUntil
+			}
+			record := scheduleRecord(row.RunID, row.RunDue, started, finished, eff, row.Attempt, code, skip)
+			return record, retryAt
+		})
 	if finishErr != nil {
 		h.logf("extension schedules: finish %s/%s run %s: %v", key.Extension, key.Contribution, row.RunID, finishErr)
 	}
-	logScheduleVerdict(h, job, row, status, row.Attempt, started, finished, true, ok)
+	logScheduleVerdict(h, job, row, recordedStatus, row.Attempt, started, finished, true, ok)
 }
 
 // finishUncalled closes a claimed occurrence whose schedule.run was deliberately never invoked (D0-D3): the run
@@ -434,17 +444,63 @@ func (s *scheduler) finishUncalled(ctx context.Context, ss scheduleStore, job sc
 	status := extwire.ExtensionScheduleRunStatusInterrupted
 	// A definitive off/readiness-not-ready suppresses the retry; an unknown readiness read (transient store
 	// failure) or a shutdown-canceled detached read keeps a durable occurrence open for its next attempt. The
-	// token-fenced Finish also forces retryAt zero when the row is paused, so a real off transition still owns it.
+	// atomic tail repeats the off-generation check under opMu and the token-fenced Finish also forces retryAt zero
+	// when the row is paused, so a real off transition (including an off→on→re-arm that cleared paused_at in the
+	// finish window) owns the occurrence and never lets a stale retry cross the boundary (#23098 round-2).
 	runnable, readinessUnknown := s.finalReadiness(ctx, job, off0)
-	retryAt := planFinish(job.trigger, status, "", row.Attempt, runnable || readinessUnknown, finished)
-	// No execution began: pass zero times so scheduleRecord omits every timing field. The claim's run identity and
-	// due are retained; the retry planner keeps the same run id at the next attempt when durable and runnable.
-	record := scheduleRecord(row.RunID, row.RunDue, time.Time{}, time.Time{}, status, row.Attempt, "", "")
-	ok, finishErr := s.finishRun(ctx, ss, key, token, record, retryAt)
+	ok, finishErr, recordedStatus := s.finishWithOffFence(ctx, ss, key, token, off0, status,
+		func(eff extwire.ExtensionScheduleRunStatus) (json.RawMessage, time.Time) {
+			retryAt := planFinish(job.trigger, eff, "", row.Attempt, runnable || readinessUnknown, finished)
+			// No execution began: pass zero times so scheduleRecord omits every timing field. The claim's run
+			// identity and due are retained; the retry planner keeps the same run id at the next attempt when
+			// durable and runnable.
+			record := scheduleRecord(row.RunID, row.RunDue, time.Time{}, time.Time{}, eff, row.Attempt, "", "")
+			return record, retryAt
+		})
 	if finishErr != nil {
 		h.logf("extension schedules: finish %s/%s run %s: %v", key.Extension, key.Contribution, row.RunID, finishErr)
 	}
-	logScheduleVerdict(h, job, row, status, row.Attempt, started, finished, false, ok)
+	logScheduleVerdict(h, job, row, recordedStatus, row.Attempt, started, finished, false, ok)
+}
+
+// finishWithOffFence is the atomic tail shared by dispatch (D5) and finishUncalled (D0-D3): it holds the
+// scheduler's operation lock across the final off-generation recheck and the token-fenced Finish write. The
+// registry Change hook's synchronous settleOff pause pass and reconcile's arm/pause phase (and the uninstall/
+// rename delete) all take the same opMu, so the generation verdict and the row write cannot be split by a
+// disable→enable toggle plus the re-arm reconcile. Without this section the sequence "read offGen in
+// finalReadiness → hook pauses → enable leaves it paused → reconcile Arm clears paused_at and re-arms from now →
+// delayed Finish sees an unpaused row with the matching token and overwrites next_due with the stale retry" let a
+// discarded occurrence be caught up after the job came back, breaking the no-catch-up invariant (design 7.2/12;
+// #23098 round-2 blocking finding).
+//
+// When offGen moved since off0 the key had a definitive off or identity transition during the run: the effective
+// status is forced to interrupted and retryAt is dropped even if the caller's semantic read still said runnable
+// and the planner computed a durable retry. The record is built from that effective status inside the section so
+// the stored history and the verdict log agree. The store's own paused-row rule in Finish is the second line of
+// defense for a pause that is still present at the row lock; this generation fence additionally covers the
+// off→on→Arm ordering that clears paused_at before the Finish. opMu is already held across bounded store writes
+// by reconcile/settleOff/delete; the Finish write stays bounded by scheduleFinishWriteBudget inside finishRun.
+// It returns the Finish ok/error and the status actually recorded/logged.
+func (s *scheduler) finishWithOffFence(ctx context.Context, ss scheduleStore, key db.ExtensionScheduleKey,
+	token string, off0 uint64, plannedStatus extwire.ExtensionScheduleRunStatus,
+	build func(status extwire.ExtensionScheduleRunStatus) (json.RawMessage, time.Time)) (bool, error, extwire.ExtensionScheduleRunStatus) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	status := plannedStatus
+	moved := s.offGenOf(key) != off0
+	if moved {
+		status = extwire.ExtensionScheduleRunStatusInterrupted
+	}
+	record, retryAt := build(status)
+	if moved {
+		// The off transition owns the occurrence: no durable retry may cross it. The following Arm re-arms a
+		// fresh occurrence from the current instant; if that Arm already landed, its next_due is preserved by the
+		// zero-retry Finish (which does not write next_due); if it lands after this Finish, the Pause clears the
+		// stale retry pointer and the Arm re-arms from now.
+		retryAt = time.Time{}
+	}
+	ok, err := s.finishRun(ctx, ss, key, token, record, retryAt)
+	return ok, err, status
 }
 
 // finishRun writes the run record fenced by token. The write ALWAYS runs on a context detached from the run's

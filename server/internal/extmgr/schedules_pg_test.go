@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // The Postgres-backed runner tests (#13402, slice T13402-9) exercise the real *db.DB lease store with two
@@ -451,4 +452,137 @@ func TestSchedulePGLeaseExpiredBeforeStartReclaimedNoOverlap(t *testing.T) {
 
 func containsSuffix(s, suffix string) bool {
 	return len(s) >= len(suffix) && s[len(s)-len(suffix):] == suffix
+}
+
+// TestSchedulePGDurableRetryFencedAcrossOffOnBoundary is the Postgres counterpart of
+// TestScheduleRunDurableRetryFencedAcrossOffOnBoundary: the same Finish-gated disable→enable→reconcile sequence
+// against the real extension_schedules table. The opMu atomic tail serializes the final generation recheck and
+// the token-fenced Finish with the change hook's Pause and reconcile's Arm; the re-arm from the current instant
+// wins over the stale finished+30 s retry and the discarded run is never redispatched at attempt 2.
+func TestSchedulePGDurableRetryFencedAcrossOffOnBoundary(t *testing.T) {
+	d := openSchedulePG(t)
+	ctx := context.Background()
+	const id = "pg-or2-offon-fence"
+	key := db.ExtensionScheduleKey{Extension: id, Contribution: "job"}
+
+	h, _ := extensionTestHub(t)
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
+	s := newScheduler(h)
+	s.now = time.Now
+	h.schedules = s
+
+	gate := &scheduleFinishGateStore{
+		scheduleStore: d,
+		entered:       make(chan struct{}),
+		release:       make(chan struct{}),
+	}
+	s.setStore(gate)
+	dir := scheduleRunPackageDir(t, id,
+		`[{"id":"job","title":"Job","every_minutes":5,"durable":true}]`, scheduleRunFixtureOpts{})
+	installForTest(t, h, dir)
+	s.reconcile(ctx)
+	schedulePGExec(t, `UPDATE extension_schedules SET next_due = now() - interval '1 minute'
+		WHERE extension = $1 AND contribution = $2`, key.Extension, key.Contribution)
+
+	var callMu sync.Mutex
+	var calls []wire.ScheduleRunParams
+	s.call = func(_ context.Context, _ *hubExtension, p wire.ScheduleRunParams) error {
+		callMu.Lock()
+		calls = append(calls, p)
+		n := len(calls)
+		callMu.Unlock()
+		if n == 1 {
+			return rpc.ErrDropped
+		}
+		return nil
+	}
+
+	s.runDue(ctx)
+	select {
+	case <-gate.entered:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the PG dispatch never entered the gated Finish")
+	}
+	if s.opMu.TryLock() {
+		s.opMu.Unlock()
+		t.Fatal("the PG Finish tail must hold s.opMu across the generation recheck and the Finish write")
+	}
+	firstRunID := schedulePGRow(t, d, key).RunID
+	if firstRunID == "" {
+		t.Fatal("the gated PG row must carry the claimed run id")
+	}
+
+	toggleErr := make(chan error, 1)
+	go func() {
+		if err := h.extensions.reg.SetEnabled(ctx, id, false, "test"); err != nil {
+			toggleErr <- err
+			return
+		}
+		if err := h.extensions.reg.SetEnabled(ctx, id, true, "test"); err != nil {
+			toggleErr <- err
+			return
+		}
+		s.reconcile(ctx)
+		toggleErr <- nil
+	}()
+	close(gate.release)
+	select {
+	case err := <-toggleErr:
+		if err != nil {
+			t.Fatalf("PG off/on/reconcile sequence: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the PG disable→enable→reconcile sequence did not complete after releasing the gate")
+	}
+	waitLong(t, "the PG fenced first dispatch to release its slot", func() bool { return s.scheduleInflight() == 0 })
+
+	row := schedulePGRow(t, d, key)
+	if !row.PausedAt.IsZero() {
+		t.Fatalf("the PG re-armed row must be unpaused: %+v", row)
+	}
+	// The reconcile armed next_due at the scheduler's current instant + 5 minutes; allow clock/ scheduling skew.
+	if row.NextDue.Before(time.Now().Add(4*time.Minute)) || row.NextDue.After(time.Now().Add(6*time.Minute)) {
+		t.Fatalf("PG re-arm next_due=%v, want about now+5m; the stale finished+30s pointer must not win", row.NextDue)
+	}
+	if row.RunID != "" || row.Attempt != 0 {
+		t.Fatalf("the discarded PG run must not stay open after the re-arm: run=%q attempt=%d", row.RunID, row.Attempt)
+	}
+
+	// Force the re-armed pointer due on the database clock and run the next pass: a fresh run id at attempt 1.
+	schedulePGExec(t, `UPDATE extension_schedules SET next_due = now() - interval '1 second'
+		WHERE extension = $1 AND contribution = $2`, key.Extension, key.Contribution)
+	s.runDue(ctx)
+	waitLong(t, "the PG fresh re-armed run to record", func() bool {
+		r := schedulePGRow(t, d, key)
+		return schedulePGRecordCount(t, r) >= 2 && r.LeaseToken == "" && s.scheduleInflight() == 0
+	})
+
+	callMu.Lock()
+	gotCalls := append([]wire.ScheduleRunParams(nil), calls...)
+	callMu.Unlock()
+	if len(gotCalls) != 2 {
+		t.Fatalf("PG schedule.run calls = %d, want 2 (the discarded attempt 1 and the fresh re-armed attempt 1)", len(gotCalls))
+	}
+	if string(gotCalls[0].Run) != firstRunID || gotCalls[0].Attempt != 1 {
+		t.Fatalf("PG first call = run %q attempt %d, want the discarded run %s attempt 1",
+			gotCalls[0].Run, gotCalls[0].Attempt, firstRunID)
+	}
+	if string(gotCalls[1].Run) == firstRunID || gotCalls[1].Attempt != 1 {
+		t.Fatalf("PG re-armed call = run %q attempt %d, want a fresh run attempt 1 (discarded run %s)",
+			gotCalls[1].Run, gotCalls[1].Attempt, firstRunID)
+	}
+	row = schedulePGRow(t, d, key)
+	recs := scheduleDecodeRecords(t, row.Runs)
+	if len(recs) != 2 {
+		t.Fatalf("PG history = %s, want the two attempt-1 records", row.Runs)
+	}
+	if string(recs[0].Run) != gotCalls[1].Run || recs[0].Attempt != 1 ||
+		recs[0].Status != extwire.ExtensionScheduleRunStatusOk {
+		t.Fatalf("PG newest record = %+v, want the fresh re-armed run ok attempt 1", recs[0])
+	}
+	if recs[1].Run != extwire.ExtensionScheduleRunID(firstRunID) || recs[1].Attempt != 1 ||
+		recs[1].Status != extwire.ExtensionScheduleRunStatusInterrupted {
+		t.Fatalf("PG older record = %+v, want the discarded run interrupted attempt 1", recs[1])
+	}
 }
