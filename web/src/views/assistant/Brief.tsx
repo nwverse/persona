@@ -383,6 +383,6 @@ function BriefDetail({ row }: { row: BriefRow }) {
     <div ref={clamp.ref} className={cx("text-label text-ink-2 [overflow-wrap:anywhere]", !row.outcome && "leading-relaxed", long && !expanded && "line-clamp-[30]")}>
       <DecisionContent text={row.detail ?? ""} mid={row.machine_id} />
     </div>
-    {long && (expanded || clamp.cut) && <button type="button" className="touch-hit text-label text-accent" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>{t(expanded ? "assistant-decisionrow.show_less" : "assistant-decisionrow.show_more")}</button>}
+    {long && (expanded || clamp.cut) && <button type="button" className="touch-hit text-label text-accent" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>{t(expanded ? "ui-disclosure.show_less" : "ui-disclosure.full_text")}</button>}
   </div>;
 }
