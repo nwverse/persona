@@ -54,18 +54,11 @@ nonisolated struct OverviewComputersSnapshot: Equatable, Sendable {
     var hasError: Bool
 
     static let empty = OverviewComputersSnapshot(
-        summary: OverviewSummary.Computers(
-            fleet: ResourcesFleetSummary(
-                online: 0,
-                total: 0,
-                cpuPercent: nil,
-                cores: nil,
-                memPercent: nil,
-                memUsed: nil,
-                memTotal: nil,
-                exceptions: []
-            ),
-            cpuTrend: []
+        summary: OverviewSummary.Computers.compute(
+            machines: [],
+            historyByMachine: [:],
+            now: .distantPast,
+            calendar: Calendar(identifier: .gregorian)
         ),
         machineRefs: [:],
         onlineText: "",
@@ -93,7 +86,7 @@ nonisolated struct OverviewTokensSnapshot: Equatable, Sendable {
     var hasError: Bool
 
     static let empty = OverviewTokensSnapshot(
-        summary: OverviewSummary.Tokens(today: nil, sevenDayAverage: nil, changePercent: nil, tightestQuota: nil),
+        summary: OverviewSummary.Tokens.compute(days: nil, todayFallback: nil, accounts: [], now: .distantPast),
         todayText: "—",
         deltaText: nil,
         deltaIsUp: false,
@@ -119,7 +112,7 @@ nonisolated struct OverviewKnowledgeSnapshot: Equatable, Sendable {
     var hasError: Bool
 
     static let empty = OverviewKnowledgeSnapshot(
-        summary: OverviewSummary.KnowledgeBase(totalEntries: nil, segments: [], recent: nil),
+        summary: OverviewSummary.KnowledgeBase.compute(stats: nil, activity: nil, now: .distantPast),
         totalText: "—",
         recentText: nil,
         statsUnsupported: false,
