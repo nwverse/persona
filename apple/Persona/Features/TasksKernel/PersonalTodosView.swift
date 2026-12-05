@@ -178,10 +178,12 @@ struct PersonalTodosView: View {
                         )
                         .themedRow()
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            Button(role: .destructive) {
-                                deletingItem = item
-                            } label: {
-                                Label(String(localized: "Delete [Tasks Kernel]"), systemImage: Theme.Icon.delete)
+                            if item.scheduleOnly != true {
+                                Button(role: .destructive) {
+                                    deletingItem = item
+                                } label: {
+                                    Label(String(localized: "Delete [Tasks Kernel]"), systemImage: Theme.Icon.delete)
+                                }
                             }
                             if item.doneAt == nil {
                                 let isSomeday = TasksKernelFormat.isPersonalSomeday(item)
@@ -246,11 +248,13 @@ struct PersonalTodosView: View {
                                     )
                                 }
                             }
-                            Divider()
-                            Button(role: .destructive) {
-                                deletingItem = item
-                            } label: {
-                                Label(String(localized: "Delete [Tasks Kernel]"), systemImage: Theme.Icon.delete)
+                            if item.scheduleOnly != true {
+                                Divider()
+                                Button(role: .destructive) {
+                                    deletingItem = item
+                                } label: {
+                                    Label(String(localized: "Delete [Tasks Kernel]"), systemImage: Theme.Icon.delete)
+                                }
                             }
                         }
                         .accessibilityIdentifier("tasksKernel.personal.row.\(item.id.rawValue)")
@@ -764,12 +768,14 @@ struct PersonalTodoDetailView: View {
                     RowProgress()
                 } else {
                     Menu {
-                        Button {
-                            showEdit = true
-                        } label: {
-                            Label(String(localized: "Edit [Tasks Kernel]"), systemImage: Theme.Icon.edit)
+                        if item.scheduleOnly != true {
+                            Button {
+                                showEdit = true
+                            } label: {
+                                Label(String(localized: "Edit [Tasks Kernel]"), systemImage: Theme.Icon.edit)
+                            }
+                            .accessibilityIdentifier("tasksKernel.personal.detail.menu.edit")
                         }
-                        .accessibilityIdentifier("tasksKernel.personal.detail.menu.edit")
 
                         if item.doneAt == nil {
                             let isSomeday = TasksKernelFormat.isPersonalSomeday(item)
@@ -799,12 +805,14 @@ struct PersonalTodoDetailView: View {
                             Label(String(localized: "Send to Main Chat [Tasks Kernel]"), systemImage: Theme.Icon.handoff)
                         }
 
-                        Divider()
+                        if item.scheduleOnly != true {
+                            Divider()
 
-                        Button(role: .destructive) {
-                            showDeleteConfirm = true
-                        } label: {
-                            Label(String(localized: "Delete [Tasks Kernel]"), systemImage: Theme.Icon.delete)
+                            Button(role: .destructive) {
+                                showDeleteConfirm = true
+                            } label: {
+                                Label(String(localized: "Delete [Tasks Kernel]"), systemImage: Theme.Icon.delete)
+                            }
                         }
                     } label: {
                         ThemedIcon(Theme.Icon.moreMenu)
@@ -944,22 +952,27 @@ struct PersonalTodoDetailView: View {
             if let checklist = item.checklist, !checklist.isEmpty {
                 Section(String(localized: "Checklist [Tasks Kernel]")) {
                     ForEach(checklist) { step in
-                        Button {
-                            Task { await toggleStep(step, in: item) }
-                        } label: {
-                            HStack(spacing: Theme.Space.s) {
-                                ThemedIcon(step.done ? Theme.Icon.checkedBox : Theme.Icon.uncheckedBox)
-                                    .foregroundStyle(step.done ? Theme.positive : .secondary)
-                                Text(step.title)
-                                    .font(Theme.Font.body)
-                                    .strikethrough(step.done)
-                                    .foregroundStyle(step.done ? .secondary : .primary)
-                                Spacer()
-                            }
-                            .contentShape(.rect)
+                        let row = HStack(spacing: Theme.Space.s) {
+                            ThemedIcon(step.done ? Theme.Icon.checkedBox : Theme.Icon.uncheckedBox)
+                                .foregroundStyle(step.done ? Theme.positive : .secondary)
+                            Text(step.title)
+                                .font(Theme.Font.body)
+                                .strikethrough(step.done)
+                                .foregroundStyle(step.done ? .secondary : .primary)
+                            Spacer()
                         }
-                        .buttonStyle(.plain)
-                        .themedRow()
+                        .contentShape(.rect)
+                        if item.scheduleOnly == true {
+                            row.themedRow()
+                        } else {
+                            Button {
+                                Task { await toggleStep(step, in: item) }
+                            } label: {
+                                row
+                            }
+                            .buttonStyle(.plain)
+                            .themedRow()
+                        }
                     }
                 }
             }
@@ -1048,6 +1061,7 @@ struct PersonalTodoDetailView: View {
     }
 
     private func toggleStep(_ step: PersonalTodoStep, in item: PersonalTodoItem) async {
+        guard item.scheduleOnly != true else { return }
         guard let steps = item.checklist else { return }
         actionError = nil
         let updated = steps.map {
