@@ -1021,6 +1021,9 @@ private fun ChatPageBodyHost(ctx: ChatPageContext) {
         LocalSubagentFolds provides pageSubagents.subagentFolds,
         LocalChatWorkflows provides pageSubagents.workflowCards,
         LocalChatTaskIndex provides ctx.projection.tasks,
+        // Pair running foreground subagent calls with the tool results in the displayed snapshot;
+        // ChatContent reads this local for the working-count label and its announcement.
+        LocalChatAnsweredCalls provides chatAnsweredCalls(ctx.viewSnapshot.items),
         LocalChatJumpToCall provides jumpToCall,
         LocalToolNames provides pageLinks.toolNames,
         LocalReplyUsage provides ctx.replyUsage,

@@ -42,6 +42,7 @@ import persona.core.contracts.ServerEvent
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.SessionsListEvent
+import persona.core.contracts.Subagent
 import persona.core.contracts.UndeliveredMessage
 import persona.core.contracts.UndeliveredReason
 import persona.core.contracts.api.ChatAction
@@ -487,5 +488,75 @@ class ChatDeliveryUiTest {
         renderStyle = ChatRenderStyle.Agent
         settle()
         rule.onNodeWithText("Claude 正在准备…").assertExists()
+    }
+
+    @Config(qualifiers = "zh-w400dp-h900dp")
+    @Test fun subagentWorkingCountIsWiredThroughTheProductionChatScreen() {
+        // The working-count label and its announcement read LocalChatAnsweredCalls from the
+        // composition root. The focused indicator test provides that local itself, so it stays
+        // green when ChatPageBodyHost stops providing it; drive the real ChatScreen instead with
+        // one foreground running subagent whose launch call has no tool_result yet.
+        val child = Subagent(
+            id = "agent-call-sub",
+            sessionId = "s-sub",
+            toolUseId = "call-sub",
+            running = true,
+            background = false,
+        )
+        val session = Session(key.machineId, key.sessionId, title = "主对话", assistant = true, status = "idle")
+            .copy(status = "working", state = "working", subagents = listOf(child))
+        val sessionsFlow = MutableStateFlow(listOf(session))
+        val sessionsRepo = object : SessionsRepository {
+            override val machines = MutableStateFlow(listOf(Machine(key.machineId, "Hub", online = true)))
+            override val sessions = sessionsFlow
+            override suspend fun refresh() = Unit
+        }
+        val chatFlow = MutableStateFlow(
+            ChatSnapshot(
+                items = listOf(
+                    Item("u1", 1, role = "user", kind = "text", text = "检查子 Agent"),
+                    Item("t1", 2, role = "assistant", kind = "tool_use", toolUseId = "call-sub", toolName = "Agent"),
+                ),
+                loading = false,
+            ),
+        )
+        val chats = object : ChatRepository {
+            override fun observe(session: SessionKey) = chatFlow
+            override suspend fun loadOlder(session: SessionKey) = Unit
+            override suspend fun expandFold(session: SessionKey, fromSeq: Int, toSeq: Int): List<Item> = emptyList()
+        }
+        val outboxFlow = MutableStateFlow<List<OutboxMessage>>(emptyList())
+        val receiptsFlow = MutableStateFlow<List<MessageSendReceipt>>(emptyList())
+        val sender = object : MessageSender {
+            override val outbox = outboxFlow
+            override val sendReceipts = receiptsFlow
+            override suspend fun send(session: SessionKey, text: String, clientMessageId: String, clearDraft: String?) = Unit
+        }
+        val interactions = object : InteractionCenter {
+            override val pending = MutableStateFlow(emptyList<Interaction>())
+            override suspend fun refresh() = Unit
+            override suspend fun resolve(id: String, resolution: Resolution) = Unit
+        }
+        val anchors = object : ChatAnchorStore {
+            override fun read(key: ChatReadingKey) = ChatReadingPosition()
+            override fun write(key: ChatReadingKey, position: ChatReadingPosition) = Unit
+        }
+        rule.mainClock.autoAdvance = false
+        rule.setContent {
+            PersonaTheme(reduceMotion = true, style = AppStyle.Glass) {
+                ChatScreen(
+                    key, chats, sender, interactions, sessionsRepo, onBack = {},
+                    renderStyle = ChatRenderStyle.Assistant,
+                    readingKey = ChatReadingKey("test", key.path),
+                    anchorStore = anchors,
+                    embedded = true,
+                    showTopBar = false,
+                )
+            }
+        }
+        Snapshot.sendApplyNotifications()
+        repeat(4) { rule.mainClock.advanceTimeByFrame() }
+        rule.waitForIdle()
+        rule.onNodeWithText("1 个子 Agent 正在工作").assertExists()
     }
 }
