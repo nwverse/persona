@@ -1,5 +1,6 @@
 {
   "title_promise_check": "检查后续承诺",
+  "change_promise_check": "「检查后续承诺」：{before} → {after}",
   "list_summary": "可以查看或请求更改的设置。",
   "list_categories": "分类：",
   "list_no_matches": "可用的设置目录中没有匹配项。",

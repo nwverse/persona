@@ -1,5 +1,6 @@
 {
   "title_promise_check": "Check follow-up promises",
+  "change_promise_check": "“Check follow-up promises”: {before} → {after}",
   "list_summary": "Settings you can read or request to change.",
   "list_categories": "Categories:",
   "list_no_matches": "No settings matched in the available catalogs.",

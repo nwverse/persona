@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedulewatch"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/cronrule"
 	"github.com/nwverse/persona/server/internal/db"
@@ -3903,7 +3904,7 @@ func retryCancelled(cur Task, found bool, failed ScheduleRun, runs []ScheduleRun
 // reuses the page also holds the previous run, whose reply would hide this run's silence (#8901).
 func silentRun(items []proto.Item, t Task, ran bool) bool {
 	_, items = splitLastTurn(items)
-	if !silentTurn(items) {
+	if !turnread.Silent(items) {
 		return false
 	}
 	if t.promptRunID != "" {
@@ -3916,7 +3917,7 @@ func silentRun(items []proto.Item, t Task, ran bool) bool {
 		}
 	} else {
 		_, body := t.promptParts()
-		if ask, _ := turnExchange(items); !runAsk(ask, body) {
+		if ask, _ := turnread.Exchange(items); !runAsk(ask, body) {
 			return false
 		}
 	}

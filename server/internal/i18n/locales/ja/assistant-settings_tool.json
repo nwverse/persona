@@ -1,5 +1,6 @@
 {
   "title_promise_check": "フォローの約束を確認",
+  "change_promise_check": "「フォローの約束を確認」：{before} → {after}",
   "list_summary": "確認や変更の依頼ができる設定です。",
   "list_categories": "カテゴリ：",
   "list_no_matches": "利用可能な設定に一致する項目がありません。",

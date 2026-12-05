@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -113,7 +114,7 @@ func placeholderTurn(t Todo, last proto.Session, items []proto.Item, text string
 	if _, source := taskTurnSource(t, items); source != "" {
 		return false // side conversations, peer messages and meetings never trigger task recovery
 	}
-	reply := taskReplyItem(items)
+	reply := turnread.ReplyItem(items)
 	if reply.ID == "" || reply.FullSize != 0 || !transcript.ReplyPlaceholder(reply.Text) {
 		return false
 	}

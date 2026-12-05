@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -183,7 +184,7 @@ func (s *Service) scheduledTodoSnapshot(ctx context.Context, task Task, run Sche
 			out.Unreadable[key] = true
 			continue
 		}
-		_, answer := turnExchange(items)
+		_, answer := turnread.Exchange(items)
 		if answer != "" && !apiErrorText(answer) {
 			// Hash the pair, not a NUL-delimited string that JSONB cannot store.
 			out.Answers[key] = evidenceHash(answer)
@@ -256,7 +257,7 @@ func (s *Service) scheduledRunReply(ctx context.Context, task Task, run Schedule
 		return reply
 	}
 	_, last := splitLastTurn(items)
-	_, reply := turnExchange(last)
+	_, reply := turnread.Exchange(last)
 	return reply
 }
 
