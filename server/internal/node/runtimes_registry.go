@@ -208,7 +208,11 @@ func (b *runtimeRegistry) withShell(runtime, shell []proto.Launcher) []proto.Lau
 		names[l.Name] = i
 	}
 	out := slices.Clone(shell)
+	agyAssistant := false
 	for _, l := range runtime {
+		if l.Source == agyAgent && l.Name == agyAgent && l.Agent == agyAgent && l.Assistant && b.discoveredAgyAssistant() != nil {
+			agyAssistant = true
+		}
 		if i, exists := names[l.Name]; exists {
 			if shell[i].RuntimeFallback {
 				out[i] = l
@@ -221,6 +225,13 @@ func (b *runtimeRegistry) withShell(runtime, shell []proto.Launcher) []proto.Lau
 			continue
 		}
 		out = append(out, l)
+	}
+	if agyAssistant {
+		for i, l := range out {
+			if l.Name != agyAgent && l.Agent == agyAgent && !l.RemoteAgent && !l.Assistant && hasDiscoveredAgyWrapperEnv(l.Name) {
+				out[i].Assistant = true
+			}
+		}
 	}
 	return out
 }
@@ -2007,18 +2018,25 @@ func (b *runtimeRegistry) unlistedRuntimeByPrefix(id string) (string, bool) {
 // hasListedRuntimePrefix reports whether any ready connected runtime using id's "<runtime>-" prefix has already
 // pushed its initial runtime.sessions list.
 func (b *runtimeRegistry) hasListedRuntimePrefix(id string) bool {
+	return len(b.listedByPrefix(id)) > 0
+}
+
+// listedByPrefix returns ready connected runtimes using id's "<runtime>-" prefix that have already pushed their
+// initial runtime.sessions list.
+func (b *runtimeRegistry) listedByPrefix(id string) []*runtimeConn {
 	if b == nil || id == "" {
-		return false
+		return nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	var out []*runtimeConn
 	for _, h := range b.conns {
 		h.mu.Lock()
 		listed := h.ready && h.sessionsListed && h.hello.Runtime != "" && strings.HasPrefix(id, h.hello.Runtime+"-")
 		h.mu.Unlock()
 		if listed {
-			return true
+			out = append(out, h)
 		}
 	}
-	return false
+	return out
 }

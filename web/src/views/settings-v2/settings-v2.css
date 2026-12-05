@@ -620,3 +620,371 @@
 .sv2-select-field:focus {
   box-shadow: inset 0 0 0 1px var(--accent);
 }
+
+/* Segmented radio group for compact inline choices (Notifications › When an agent finishes). */
+.sv2-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: var(--radius-control);
+  background: var(--inset);
+  padding: 2px;
+  box-shadow: var(--shadow-hairline);
+}
+
+.sv2-segment-btn {
+  display: inline-flex;
+  min-height: 28px;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  border-radius: var(--radius-chip);
+  padding: 4px 10px;
+  font-size: var(--text-label);
+  font-weight: 500;
+  color: var(--ink-2);
+  transition: background-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
+}
+
+.sv2-segment-btn:hover {
+  color: var(--ink);
+}
+
+.sv2-segment-btn[aria-checked="true"] {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-hairline);
+}
+
+@media (pointer: coarse) {
+  .sv2-segment-btn {
+    min-height: 36px;
+  }
+}
+
+.sv2-time-field {
+  min-width: 7.5rem;
+  width: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.sv2-picker-search {
+  display: flex;
+  height: 32px;
+  align-items: center;
+  gap: 8px;
+  border-radius: var(--radius-control);
+  background: var(--field);
+  padding: 0 10px;
+  box-shadow: var(--shadow-inset-field);
+}
+
+.sv2-picker-search:focus-within {
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.sv2-check-dot {
+  display: flex;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  box-shadow: inset 0 0 0 1.5px var(--line-strong);
+}
+
+.sv2-check-dot[data-checked="true"] {
+  background: var(--accent);
+  color: white;
+  box-shadow: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sv2-segment-btn {
+    transition: none;
+  }
+}
+
+/* Assistant identity summary card & Knowledge rule/action polish (#23508). */
+.sv2-assistant-hero {
+  margin-bottom: 20px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  padding: 12px 16px;
+  box-shadow: var(--shadow-card);
+}
+
+.sv2-kb-rule + .sv2-kb-rule {
+  border-top: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  padding-top: 12px;
+}
+
+.sv2-kb-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-radius: var(--radius-card);
+  background: color-mix(in srgb, var(--inset) 85%, transparent);
+  border: 1px solid var(--line);
+  padding: 10px 14px;
+}
+
+/* Models & Agents v2 polish (Refs #23508):
+ * - Unified 13.5px (0.84375rem) semibold L2 headings inside embedded legacy sections
+ * - High-cohesion flattened nested groups (zero double card shadows or gray filler gaps)
+ * - Compact single-line helper captions & mobile-safe controls at 390px */
+[data-settings-v2] .sv2-models-page [data-models-page] > p {
+  margin-top: 0.5rem;
+  margin-bottom: 1rem;
+  padding-inline: 0.25rem;
+  font-size: var(--text-submeta);
+  line-height: 1.375;
+  color: var(--ink-3);
+}
+
+[data-settings-v2] .sv2-models-page #settings-providers > div {
+  margin-bottom: 1.25rem;
+}
+
+[data-settings-v2] .sv2-models-page #settings-providers > div > h2,
+[data-settings-v2] .sv2-models-page #settings-model-config > h2 {
+  margin-bottom: 0.5rem;
+  font-size: 0.84375rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+[data-settings-v2] .sv2-models-page #settings-model-config > p {
+  margin-bottom: 1rem;
+  font-size: var(--text-submeta);
+  line-height: 1.375;
+  color: var(--ink-3);
+}
+
+[data-settings-v2] .sv2-models-page #settings-model-groups {
+  margin-bottom: 1.5rem;
+}
+
+[data-settings-v2] .sv2-models-page #settings-model-groups [data-group] {
+  margin-bottom: 0;
+}
+
+[data-settings-v2] .sv2-models-page [data-group-footer],
+[data-settings-v2] .sv2-agents-page [data-group-footer] {
+  margin-top: 0.375rem;
+  font-size: var(--text-submeta);
+  line-height: 1.375;
+  color: var(--ink-3);
+}
+
+.sv2-models-compaction {
+  margin-top: 1.5rem;
+}
+
+[data-settings-v2] .sv2-models-compaction [data-settings-chapter="auto-compaction"] > h2 {
+  display: none;
+}
+
+/* Flattened nested <Group> surfaces inside consolidated v2 cards (CLI Engines, Compaction, Named Sessions). */
+[data-settings-v2] .sv2-flat-groups [data-group] {
+  margin-bottom: 0;
+}
+
+[data-settings-v2] .sv2-flat-groups [data-group] + [data-group] {
+  border-top: 1px solid var(--line);
+}
+
+[data-settings-v2] .sv2-flat-groups [data-group] > div:first-child {
+  margin-bottom: 0;
+  background: color-mix(in srgb, var(--inset) 55%, transparent);
+  padding: 0.5rem 1rem;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
+}
+
+[data-settings-v2] .sv2-flat-groups [data-group-title] {
+  font-size: var(--text-submeta);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--ink-2);
+}
+
+[data-settings-v2] .sv2-flat-groups [data-group] > div.rounded-card {
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+[data-settings-v2] .sv2-flat-groups [data-group-footer] {
+  margin-top: 0;
+  border-top: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+  background: color-mix(in srgb, var(--inset) 35%, transparent);
+  padding: 0.5rem 1rem;
+  font-size: var(--text-submeta);
+  line-height: 1.375;
+  color: var(--ink-3);
+}
+
+[data-settings-v2] .sv2-models-compaction .sv2-flat-groups form > div:last-of-type {
+  border-top: 1px solid var(--line);
+  padding: 0.75rem 1rem;
+}
+
+/* CLI Engines tab bar inside AgentsPage. */
+.sv2-engine-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.75rem 1rem;
+  background: color-mix(in srgb, var(--inset) 45%, transparent);
+}
+
+.sv2-engine-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+}
+
+.sv2-engine-tab {
+  display: inline-flex;
+  min-height: 2rem;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-control);
+  padding: 0 0.75rem;
+  font-size: var(--text-label);
+  font-weight: 500;
+  white-space: nowrap;
+  color: var(--ink-2);
+  background: var(--surface);
+  box-shadow: var(--shadow-hairline);
+  transition: background-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
+}
+
+.sv2-engine-tab:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.sv2-engine-tab[aria-selected="true"] {
+  background: var(--accent-tint);
+  color: var(--accent-ink);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.sv2-engine-hint {
+  font-size: var(--text-submeta);
+  line-height: 1.375;
+  color: var(--ink-3);
+}
+
+/* Align HerdrSessions disclosure trigger inside consolidated card. */
+[data-settings-v2] .sv2-herdr-card > #settings-herdr-sessions > button {
+  padding: 0.625rem 1rem;
+  font-size: var(--text-meta);
+  font-weight: 500;
+  color: var(--ink);
+}
+
+[data-settings-v2] .sv2-herdr-card > #settings-herdr-sessions > button:hover {
+  background: var(--hover);
+}
+
+/* Prevent horizontal overflow on 390px narrow screens inside nested AgentSettings controls. */
+@media (width < 40rem) {
+  [data-settings-v2] .sv2-agents-page [data-settings-group="agent-preferences"] [data-row]:has([role="radiogroup"]) {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  [data-settings-v2] .sv2-agents-page .sv2-flat-groups input,
+  [data-settings-v2] .sv2-agents-page .sv2-flat-groups select {
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  [data-settings-v2] .sv2-agents-page .sv2-flat-groups input[aria-label] {
+    width: min(10rem, 42vw);
+  }
+
+  [data-settings-v2] .sv2-agents-page .sv2-flat-groups select[aria-label] {
+    max-width: 48vw;
+  }
+}
+
+/* Recovery subpage: SettingsV2Shell already renders the top ← Hub header. */
+[data-settings-v2] [data-recovery-page] > div:first-child {
+  display: none;
+}
+
+/* Multi-assistant explicit portable settings copy dialog (#23400, #23508). */
+.sv2-copy-section-head {
+  margin-bottom: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-label);
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.sv2-copy-list {
+  overflow: hidden;
+  border-radius: var(--radius-control);
+  background: var(--inset);
+  box-shadow: var(--shadow-hairline);
+}
+
+.sv2-copy-item,
+.sv2-copy-receipt {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+}
+
+.sv2-copy-item {
+  cursor: pointer;
+  transition: background-color 150ms ease;
+}
+
+.sv2-copy-item:hover {
+  background: var(--hover);
+}
+
+.sv2-copy-item + .sv2-copy-item,
+.sv2-copy-receipt + .sv2-copy-receipt {
+  border-top: 1px solid var(--line);
+}
+
+.sv2-copy-check {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  accent-color: var(--accent);
+}
+
+.sv2-copy-loading {
+  border-radius: var(--radius-control);
+  background: var(--inset);
+  padding: 16px;
+  box-shadow: var(--shadow-hairline);
+}
+
+.sv2-copy-alert {
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in srgb, var(--orange) 40%, transparent);
+  background: var(--orange-tint);
+  padding: 10px 12px;
+  font-size: var(--text-label);
+  line-height: 1.45;
+  color: var(--ink);
+}

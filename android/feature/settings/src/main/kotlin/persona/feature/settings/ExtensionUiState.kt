@@ -23,6 +23,7 @@ import persona.core.designsystem.JChartKind
 import persona.core.designsystem.JChartSeries
 import persona.core.designsystem.JStat
 import persona.core.designsystem.LocalizedFormats
+import persona.core.designsystem.PersonaGfmFlavourDescriptor
 import persona.core.designsystem.Tone
 import persona.core.designsystem.UiText
 import persona.core.designsystem.failureReasonText
@@ -41,7 +42,6 @@ import org.intellij.markdown.MarkdownElementTypes
 import org.intellij.markdown.MarkdownTokenTypes
 import org.intellij.markdown.ast.ASTNode
 import org.intellij.markdown.ast.findChildOfType
-import org.intellij.markdown.flavours.gfm.GFMFlavourDescriptor
 import org.intellij.markdown.flavours.gfm.GFMTokenTypes
 import org.intellij.markdown.html.entities.EntityConverter
 import org.intellij.markdown.parser.LinkMap
@@ -54,8 +54,8 @@ import kotlin.math.roundToLong
 // An extension's declarative UI (docs/extensions/extensions.md "Declarative UI"): drawing a view, its fields' values, its buttons. The
 // renderer is in ExtensionViewContent.kt; the pages that hold one are in ExtensionUiScreen.kt.
 
-/** Whether [ExtensionViewAction] triggers a server callback, a pushed page, or a validated local open target. */
-internal fun ExtensionViewAction.hasTarget(): Boolean = id.isNotEmpty() || push != null || !open.isNullOrEmpty()
+/** Whether [ExtensionViewAction] triggers a server callback, a pushed page, a validated local open target, or a local v14 `set`. */
+internal fun ExtensionViewAction.hasTarget(): Boolean = id.isNotEmpty() || push != null || !open.isNullOrEmpty() || !set.isNullOrEmpty()
 
 internal object ExtensionViewText {
     /** The four tones an extension may give, as the app's role colours; anything else is neutral. */
@@ -366,6 +366,12 @@ internal object ExtensionViewText {
         "scene" -> !item.alt.isNullOrBlank()
         // UI version 12: a map needs a viewport, markers, routes, or a text fallback.
         "map" -> item.viewport != null || !item.markers.isNullOrEmpty() || !item.routes.isNullOrEmpty() || !item.alt.isNullOrBlank()
+        // UI version 14: declarative visual primitives and reactive local controls.
+        "cell_strip" -> !item.cellStrip?.cells.isNullOrEmpty()
+        "matrix_grid" -> (item.matrixGrid?.columns ?: 0) in 1..16 && !item.matrixGrid?.cells.isNullOrEmpty()
+        "diagram" -> item.diagram != null && item.diagram!!.viewBox.size == 4 && item.diagram!!.nodes.isNotEmpty()
+        "formula" -> !item.formula?.terms.isNullOrEmpty()
+        "control_bar" -> item.controlBar != null && item.controlBar!!.bind.isNotBlank()
         else -> false
     }
 
@@ -409,7 +415,7 @@ internal object ExtensionViewText {
      */
     private object SafeMarkdown {
         private const val MAX_PASSES = 8
-        private val flavour = GFMFlavourDescriptor()
+        private val flavour = PersonaGfmFlavourDescriptor()
 
         fun sanitize(input: String, allowedUrl: (String?) -> Boolean): String {
             if (input.isEmpty()) return input

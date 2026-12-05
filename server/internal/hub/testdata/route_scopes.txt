@@ -242,6 +242,7 @@ machines.read        GET /api/v1/assistant/machine-resources
 -                    GET /api/v1/assistant/notifications
 -                    GET /api/v1/assistant/organization/snapshot
 -                    GET /api/v1/assistant/outbound-messages
+-                    GET /api/v1/assistant/overview-digest
 tasks.schedule       GET /api/v1/assistant/placement/audit
 tasks.schedule       GET /api/v1/assistant/placement/pending
 -                    GET /api/v1/assistant/places
@@ -492,6 +493,7 @@ machines.read        GET /api/v1/machines/{mid}/stat
 -                    GET /api/v1/modules/task-workspace/repositories/providers
 -                    GET /api/v1/modules/task-workspace/repositories/{id}
 -                    GET /api/v1/modules/task-workspace/tasks/{id}/trace
+-                    GET /api/v1/modules/task-workspace/triage/window
 -                    GET /api/v1/modules/task-workspace/workspace-profiles
 -                    GET /api/v1/modules/task-workspace/write-conflicts
 -                    GET /api/v1/mutes
@@ -568,6 +570,7 @@ todos.read           GET /api/v1/todos/{id}/decisions
 -                    GET /api/v1/todos/{id}/deliverables
 -                    GET /api/v1/todos/{id}/handoffs
 -                    GET /api/v1/todos/{id}/images/{image}
+-                    GET /api/v1/todos/{id}/journey
 todos.read           GET /api/v1/todos/{id}/repositories
 todos.read           GET /api/v1/todos/{id}/timeline
 -                    GET /api/v1/todos/{id}/trace
@@ -944,6 +947,8 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/modules/task-workspace/retitle
 -                    POST /api/v1/modules/task-workspace/tasks/{id}/merge
 -                    POST /api/v1/modules/task-workspace/tasks/{id}/split
+-                    POST /api/v1/modules/task-workspace/triage/corrections
+-                    POST /api/v1/modules/task-workspace/triage/window
 notify               POST /api/v1/notify
 -                    POST /api/v1/phone/runtime-cli
 -                    POST /api/v1/phone/write-queue/{id}/cancel
@@ -1015,6 +1020,8 @@ todos.write          POST /api/v1/tasks/{id}/decisions
 -                    POST /api/v1/tasks/{id}/inbox-entity-binding
 -                    POST /api/v1/tasks/{id}/inbox-items
 -                    POST /api/v1/tasks/{id}/inbox-items/undo
+-                    POST /api/v1/tasks/{id}/inbox-items/{inbox_id}/confirm
+-                    POST /api/v1/tasks/{id}/inbox-items/{inbox_id}/rebind
 -                    POST /api/v1/tasks/{id}/links
 -                    POST /api/v1/tasks/{id}/retry
 -                    POST /api/v1/tasks/{id}/start/answer

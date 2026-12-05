@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -9,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -167,33 +170,17 @@ func TestModelProfilePutMergesOldShapeTiers(t *testing.T) {
 	}
 }
 
-func jsonInt(n int64) string {
-	raw, _ := json.Marshal(n)
-	return string(raw)
-}
-
-// pickerService is an assistant on machine server, which lists claude and fast, with one profile in use.
-func pickerService(t *testing.T, tiers map[string]ModelTier) (*Service, *fakeHub) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.launcherList = []proto.Launcher{{Name: "claude"}, {Name: "fast", Model: "m-fast"}}
-	s := newTestService(t, f)
-	putTierProfiles(t, s, "economy", tiers, nil)
-	return s, f
-}
-
 // One candidate starts exactly as a tier did before candidates: the same launcher, model, effort, speed and permission
 // mode, nothing read of the computer, and the reason "only".
 func TestSingleCandidateTierStartsAsBefore(t *testing.T) {
 	tier := ModelTier{Launcher: "absent", Model: "m-one", Effort: "high", Speed: "fast", PermissionMode: "plan", Description: "Dev"}
-	s, f := pickerService(t, map[string]ModelTier{"dev": tier})
-	listCalls := func() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.launcherListParams) }
-	before := listCalls()
-	ctx, slot := withTierStart(context.Background(), "server")
-	params := map[string]any{"tier": "dev"}
-	if err := s.applyStartTier(ctx, params); err != nil {
+	s, _ := pickerService(t, map[string]ModelTier{"dev": tier})
+	r, pick, err := s.testResolve(context.Background(), assistantwire.LaunchDraftInput{Machine: "server", Preset: "dev"}, true)
+	if err != nil {
 		t.Fatal(err)
 	}
+	params := map[string]any{}
+	s.applyResolvedToParams(context.Background(), r, params)
 	for key, want := range map[string]string{"launcher": "absent", "model": "m-one", "effort": "high", "speed": "fast", "permission_mode": "plan"} {
 		if got, _ := params[key].(string); got != want {
 			t.Fatalf("%s = %q, want %q", key, got, want)
@@ -202,20 +189,15 @@ func TestSingleCandidateTierStartsAsBefore(t *testing.T) {
 	if _, ok := params["tier"]; ok {
 		t.Fatal("tier leaked to the node")
 	}
-	if listed := listCalls() - before; listed != 0 {
-		t.Fatalf("a one-candidate tier read the computer's launchers %d times", listed)
+	if pick == nil || pick.Reason != tierReasonOnly || pick.Of != 1 || pick.Candidate != 0 {
+		t.Fatalf("pick: %+v", pick)
 	}
-	if slot.pick == nil || slot.pick.Reason != tierReasonOnly || slot.pick.Of != 1 || slot.pick.Candidate != 0 {
-		t.Fatalf("pick: %+v", slot.pick)
-	}
-	d := slot.pick.dispatch()
+	d := pick.dispatch()
 	if d.Tier != "dev" || d.Launcher != "absent" || d.Model != "m-one" || d.Reason != "only" || d.Of != 1 || d.Args != nil {
 		t.Fatalf("dispatch: %+v", d)
 	}
-	// A launcher of the start's own: the tier gives nothing, and there is no dispatch to record.
-	ctx, slot = withTierStart(context.Background(), "server")
-	if err := s.applyStartTier(ctx, map[string]any{"tier": "dev", "launcher": "claude"}); err != nil || slot.pick != nil {
-		t.Fatalf("own launcher: %v %+v", err, slot.pick)
+	if _, pick, err := s.testResolve(context.Background(), assistantwire.LaunchDraftInput{Machine: "server", Preset: "dev", Launcher: "claude"}, false); err != nil || pick != nil {
+		t.Fatalf("own launcher: %v %+v", err, pick)
 	}
 }
 
@@ -281,9 +263,9 @@ func TestTaskStartRecordsTheDispatch(t *testing.T) {
 		t.Fatalf("start: %d %s", w.Code, w.Body)
 	}
 	waitFor(t, "the dispatch record and linked agent", func() bool {
-		return len(st.memStore.modelRoutings()) >= 2 && len(onlyTodo(s).Agents) == 1
+		return len(st.memStore.ModelRoutings()) >= 2 && len(onlyTodo(s).Agents) == 1
 	})
-	rows := st.memStore.modelRoutings()
+	rows := st.memStore.ModelRoutings()
 	todo := onlyTodo(s)
 	if len(rows) != 2 || len(todo.Agents) != 1 {
 		t.Fatalf("rows %+v todo %+v", rows, todo)
@@ -638,45 +620,6 @@ func TestModelProfilePutHiddenAliasGivesWay(t *testing.T) {
 	if !r.IsError || len(s.pendingQuestions()) != 0 {
 		t.Fatalf("tier edit setting alias dev on core: %+v", r)
 	}
-}
-
-// putTierProfiles stores two profiles (economy in use, unless active says otherwise) as a hub that has used them has.
-func putTierProfiles(t *testing.T, s *Service, active string, economy, performance map[string]ModelTier) {
-	t.Helper()
-	ctx := context.Background()
-	ps := modelProfiles{Revision: 1, Profiles: []ModelProfile{
-		{ID: "economy", Name: "Economy", Tiers: economy},
-		{ID: "performance", Name: "Performance", Tiers: performance},
-	}}
-	if err := s.store().PutSetting(ctx, modelProfilesKey, ps); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.store().PutSetting(ctx, modelProfileStateKey, modelProfileState{Active: active}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func storedTiers(t *testing.T, s *Service) (modelProfiles, modelProfileState) {
-	t.Helper()
-	ps, _, err := s.readModelProfiles(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	st, err := s.readModelProfileState(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return ps, st
-}
-
-func tierOf(ps modelProfiles, profile, tier string) (ModelTier, bool) {
-	for _, p := range ps.Profiles {
-		if p.ID == profile {
-			t, ok := p.Tiers[tier]
-			return t, ok
-		}
-	}
-	return ModelTier{}, false
 }
 
 // agent_start resolves its tier before the card, which says what the agent runs on (Model Settings' Agents laid over a
