@@ -2358,7 +2358,7 @@ onManagerChoice(() => {
     if (kept) restoredAssistant = { page, manager: kept.manager };
   }
   showAssistant(assistant ?? null, fetched);
-  void refreshAssistant().catch(() => {});
+  if (getToken()) void refreshAssistant().catch(() => {});
 });
 
 // The default's page read before the roster said which manager that is: it is that one's.
