@@ -1635,22 +1635,19 @@ func (s *Service) newlyLinkedAgent(t Todo, todoID string) (proto.Session, bool) 
 	return proto.Session{}, false
 }
 
-type taskSendClientMsgIDKey struct{}
+type taskDecisionSendKey struct{}
 
-func withTaskSendClientMsgID(ctx context.Context, id string) context.Context {
-	if id == "" {
-		return ctx
-	}
-	return context.WithValue(ctx, taskSendClientMsgIDKey{}, id)
+func withTaskDecisionSend(ctx context.Context, askedAt time.Time) context.Context {
+	return context.WithValue(ctx, taskDecisionSendKey{}, askedAt)
 }
 
-func taskSendClientMsgID(ctx context.Context) string {
-	id, _ := ctx.Value(taskSendClientMsgIDKey{}).(string)
-	return id
+func taskDecisionSend(ctx context.Context) (time.Time, bool) {
+	askedAt, ok := ctx.Value(taskDecisionSendKey{}).(time.Time)
+	return askedAt, ok
 }
 
-func decisionSendClientMsgID(todoID string, askedAt time.Time, text string) string {
-	return fmt.Sprintf("task-decision:%s:%s:%x", todoID, askedAt.UTC().Format(time.RFC3339Nano), sha256.Sum256([]byte(text)))
+func decisionSendClientMsgID(todoID string, askedAt time.Time, sessionID, text string) string {
+	return fmt.Sprintf("task-decision:%s:%s:%s:%x", todoID, askedAt.UTC().Format(time.RFC3339Nano), sessionID, sha256.Sum256([]byte(text)))
 }
 
 // sendToTaskAgent sends text to c, an agent of task todoID, and keeps it in conversation's feed (routeToTaskAs).
@@ -1683,8 +1680,9 @@ func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID stri
 		return FeedItem{}, i18n.Err("assistant-tasks.route_not_kept")
 	}
 	params := map[string]any{"session_id": c.SessionID, "text": text}
-	clientMsgID := taskSendClientMsgID(ctx)
-	if clientMsgID != "" {
+	var clientMsgID string
+	if askedAt, ok := taskDecisionSend(ctx); ok {
+		clientMsgID = decisionSendClientMsgID(todoID, askedAt, c.SessionID, text)
 		params["client_msg_id"] = clientMsgID
 	}
 	err = s.call(sctx, c.MachineID, DeviceSessionSend, params, nil)

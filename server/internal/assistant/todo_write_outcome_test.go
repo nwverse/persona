@@ -512,8 +512,9 @@ func TestDecisionRelaySendsStableClientMsgIDAndReconcilesEchoSeen(t *testing.T) 
 				if rec := send(); rec.Code != http.StatusOK {
 					t.Fatalf("retry attempt: %d %s", rec.Code, rec.Body)
 				}
-				if len(sentIDs) != 2 || !strings.HasPrefix(sentIDs[0], "task-decision:") || sentIDs[0] != sentIDs[1] {
-					t.Fatalf("client_msg_ids = %q, want two identical task-decision IDs", sentIDs)
+				if len(sentIDs) != 2 || !strings.HasPrefix(sentIDs[0], "task-decision:") ||
+					!strings.Contains(sentIDs[0], ":s1:") || sentIDs[0] != sentIDs[1] {
+					t.Fatalf("client_msg_ids = %q, want two identical session-scoped task-decision IDs", sentIDs)
 				}
 				s.waitWorkEvents()
 			})
@@ -632,6 +633,62 @@ func TestDecisionRelaySendsStableClientMsgIDAndReconcilesEchoSeen(t *testing.T) 
 		}
 		if listedAsk(t, s, todo.ID) != nil {
 			t.Fatal("ask still listed after free-text EchoSeen reconciliation")
+		}
+		s.waitWorkEvents()
+	})
+
+	t.Run("switched_session_gets_distinct_client_msg_id", func(t *testing.T) {
+		s, f, todo, _, _ := conclusionService(t, false)
+		waitsForReview(t, s, f, todo.ID, "Three ryokan fit the dates.")
+		reviewTask(t, s, todo.ID, ryokanDecision())
+		if err := s.linkTodoAgent(context.Background(), todo.ID, "box", "s2", "Backup", "/code/app", "claude"); err != nil {
+			t.Fatal(err)
+		}
+
+		type sendAttempt struct {
+			sessionID   string
+			clientMsgID string
+		}
+		var attempts []sendAttempt
+		failNext := true
+		f.answerNode(DeviceSessionSend, func(_ string, raw json.RawMessage) (any, error) {
+			var p struct {
+				SessionID   string `json:"session_id"`
+				ClientMsgID string `json:"client_msg_id"`
+			}
+			_ = json.Unmarshal(raw, &p)
+			attempts = append(attempts, sendAttempt{sessionID: p.SessionID, clientMsgID: p.ClientMsgID})
+			if failNext {
+				failNext = false
+				return nil, context.DeadlineExceeded
+			}
+			return map[string]any{"ok": true}, nil
+		})
+
+		if rec := answerAsk(s, todo.ID, map[string]string{}); rec.Code != http.StatusBadGateway {
+			t.Fatalf("first attempt to s1: %d %s", rec.Code, rec.Body)
+		}
+		f.setSessions("box", proto.Session{
+			SessionID: "s2", MachineID: "box", Cwd: "/code/app", Agent: "claude",
+			Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now(),
+			Capabilities: &proto.SessionCapabilities{Send: true, Read: true},
+		})
+		if rec := answerAsk(s, todo.ID, map[string]string{}); rec.Code != http.StatusOK {
+			t.Fatalf("retry attempt to s2: %d %s", rec.Code, rec.Body)
+		}
+		if len(attempts) != 2 {
+			t.Fatalf("attempts = %+v, want 2", attempts)
+		}
+		if attempts[0].sessionID != "s1" || attempts[1].sessionID != "s2" {
+			t.Fatalf("target sessions = %+v, want s1 then s2", attempts)
+		}
+		if attempts[0].clientMsgID == attempts[1].clientMsgID ||
+			!strings.Contains(attempts[0].clientMsgID, ":s1:") ||
+			!strings.Contains(attempts[1].clientMsgID, ":s2:") {
+			t.Fatalf("client_msg_ids across session switch = %+v, want distinct session-scoped IDs", attempts)
+		}
+		if got := listedAsk(t, s, todo.ID); got != nil {
+			t.Fatalf("ask still open after s2 delivery: %+v", got)
 		}
 		s.waitWorkEvents()
 	})

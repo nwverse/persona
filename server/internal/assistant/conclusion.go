@@ -918,7 +918,7 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptAsk
 	}
 	var sendErr error
 	if a.Check == "" && a.OutsideID == "" {
-		sendCtx := withTaskSendClientMsgID(ctx, decisionSendClientMsgID(id, a.AskedAt, msg))
+		sendCtx := withTaskDecisionSend(ctx, a.AskedAt)
 		if _, err := s.relayToTask(sendCtx, t.Origin, id, msg, a.Recommend, func(cur Todo) bool {
 			return cur.DoneAt == nil && !acceptAskStale(&a, cur)
 		}); err != nil {

@@ -250,7 +250,7 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 	}
 	sendCtx := ctx
 	if decideAsk(&ask) {
-		sendCtx = withTaskSendClientMsgID(ctx, decisionSendClientMsgID(id, ask.AskedAt, msg))
+		sendCtx = withTaskDecisionSend(ctx, ask.AskedAt)
 	}
 	if _, err := s.relayToTask(sendCtx, t.Origin, id, msg, text, nil); err != nil {
 		s.logf("task %s: acceptance to agent: %v", id, err)
