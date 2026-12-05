@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -225,7 +227,7 @@ func TestSupervisionReservationRollbackAndFailure(t *testing.T) {
 	if err != nil || len(out) != 1 {
 		t.Fatalf("failed delivery poisoned retry: %v, %v", out, err)
 	}
-	st.failKey(superviseDedupKey, errors.New("synthetic read failure"))
+	st.FailKey(superviseDedupKey, errors.New("synthetic read failure"))
 	_, kept, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []superviseSignal{g}, now.Add(time.Minute))
 	if err == nil || len(kept) != 1 {
 		t.Fatal("read failure was treated as an empty successful history")
@@ -318,7 +320,7 @@ func TestInternalAcceptedReviewDisposition(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			s, _, todo := newSupervisedService(t)
+			s, f, todo := newSupervisedService(t)
 			planID := "plan_" + todo.ID
 			s.todos.mu.Lock()
 			cur := s.todos.todos[todo.ID]
@@ -373,7 +375,8 @@ func TestInternalAcceptedReviewDisposition(t *testing.T) {
 					}
 				}
 			}
-			s.holdPushes(ctx, "conv1")
+			startHeldSupervision(t, s, f, "server", "conv1")
+			s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})
 			args := map[string]any{"verdict": tc.verdict, "user_check": tc.userCheck}
 			if tc.verdict == reviewNeedsUser {
 				args["reason"] = "Choose whether the internal result should be published"

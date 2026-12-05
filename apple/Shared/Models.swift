@@ -1426,6 +1426,10 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// The launcher / model / effort picked for this assistant conversation (#5033, `model_pick`); nil: it follows the
     /// Main chat default or keeps what it runs. Only the manager names it, on assistant conversations.
     var modelPick: ModelPick? = nil
+    /// Pending terminal launcher/engine switch scheduled to run on the next owner composer message (`pending_switch`).
+    var pendingSwitch: AgentPendingSwitchFields? = nil
+    /// Earlier engine legs for a terminal Agent that switched between Claude Code and Codex (`engine_history`).
+    var engineHistory: [AgentEngineLegFields]? = nil
     /// What the model saw in the agent's latest reply, and the model's window (#3289, node: `context_tokens` /
     /// `context_window`, #2430); nil while the node cannot tell (no reply yet, a window it does not know, an older node).
     var contextTokens: Int? = nil
@@ -1897,6 +1901,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case hiddenByDirectory = "hidden_by_directory"
         case serviceTier = "service_tier", serviceTiers = "service_tiers"
         case modelPick = "model_pick"
+        case pendingSwitch = "pending_switch", engineHistory = "engine_history"
         case canFork = "can_fork"
         case sourceKind = "source_kind", sourceThreadID = "source_thread_id", sourceInstanceID = "source_instance_id",
              parentThreadID = "parent_thread_id", readOnlyReason = "read_only_reason"
@@ -1985,6 +1990,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         serviceTiers = try c.decodeIfPresent([SessionServiceTier].self, forKey: .serviceTiers)
         // The conversation's own pick (#5033): an odd one never drops the session, which then follows its default.
         modelPick = (try? c.decodeIfPresent(ModelPick.self, forKey: .modelPick)).flatMap { $0 }
+        pendingSwitch = (try? c.decodeIfPresent(AgentPendingSwitchFields.self, forKey: .pendingSwitch)).flatMap { $0 }
+        engineHistory = (try? c.decodeIfPresent([AgentEngineLegFields].self, forKey: .engineHistory)).flatMap { $0.isEmpty ? nil : $0 }
         contextTokens = try? c.decodeIfPresent(Int.self, forKey: .contextTokens) // an odd one never drops the session
         contextWindow = try? c.decodeIfPresent(Int.self, forKey: .contextWindow)
         promptCache = (try? c.decodeIfPresent(PromptCache.self, forKey: .promptCache)).flatMap { $0 }
@@ -2567,7 +2574,30 @@ nonisolated extension Session {
         row.modelRestore = old.modelRestore
         row.compaction = old.compaction
         row.asks = old.asks
+        if row.pendingSwitch == nil { row.pendingSwitch = old.pendingSwitch }
+        if row.engineHistory == nil { row.engineHistory = old.engineHistory }
         return row
+    }
+
+    /// True when the row is a complete snapshot rather than a `summary=1` list summary.
+    nonisolated var isCompleteRow: Bool { listWaiting == nil }
+
+    /// Projection of this row onto the wire contract consumed by `PersonaAgentSwitch`.
+    nonisolated var agentSwitchFields: AgentSwitchSessionFields {
+        AgentSwitchSessionFields(
+            sessionId: SessionID(sessionID),
+            machineId: machineID.isEmpty ? nil : MachineID(machineID),
+            agent: agent.flatMap { $0.isEmpty ? nil : AgentSwitchEngine(rawValue: $0) },
+            launcher: launcher,
+            starting: starting,
+            pendingSwitch: pendingSwitch,
+            engineHistory: engineHistory,
+            paneId: paneID,
+            sourceKind: sourceKind,
+            assistant: assistant,
+            agentSurface: agentSurface,
+            host: host
+        )
     }
 }
 
@@ -3416,10 +3446,24 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     /// The terminal asks for a password: typed into a password field, not kept anywhere.
     var secret: Bool?
     var fields: [InteractionField]?
-    /// Something to fill in before it can be allowed: every quick Allow (lists, menus, Siri, the watch) is off. The
-    /// password card counts even without its field, so no path allows it without a password, and so does an MCP form or
-    /// link, answered only on its card, and a hand-off card, approved on its card alone.
-    var requiresInput: Bool { !(fields ?? []).isEmpty || isSecretRun || isSecretHandoff || kind == .elicitation }
+    /// Candidate outbound sender identities offered on outbound message permission cards.
+    var senderOptions: [SenderOption]? = nil
+    /// Server-chosen default sender key; empty or disabled requires an explicit user pick (Non-Auto-Promotion).
+    var defaultSender: String? = nil
+    /// Editable outbound message body offered on editable permission cards.
+    var editableText: String? = nil
+    /// True when the card offers explicit outbound sender identities to pick from.
+    var hasSenderOptions: Bool { !(senderOptions ?? []).isEmpty }
+    /// True when the card carries an editable outbound message body.
+    var hasEditableText: Bool { editableText != nil }
+    /// True when the permission card needs interactive review in the full form (sender choice and/or inline editing).
+    var requiresInteractiveApproval: Bool { kind == .permission && (hasSenderOptions || hasEditableText) }
+    /// Form fields or password-run inputs that route to `PermissionInputForm`.
+    var requiresFieldInput: Bool { !(fields ?? []).isEmpty || isSecretRun }
+    /// Something to fill in or confirm before it can be allowed: every quick Allow (lists, menus, Siri, notifications,
+    /// Live Activity, urgent call, and the watch) is off. The password card counts even without its field, so no path
+    /// allows it without a password, and so do MCP forms/links, hand-off cards, and interactive outbound approval cards.
+    var requiresInput: Bool { requiresFieldInput || isSecretHandoff || kind == .elicitation || requiresInteractiveApproval }
     /// Who asks when it is not Claude Code: "codex" / "traex" (a card read off a Codex TUI, docs/integrations/codex.md「Questions and approvals」).
     var agent: String?
     /// Why the agent asks for this permission, in its words.
@@ -3578,7 +3622,8 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
              foldedUnderMachineIDText = "folded_under_machine_id", foldedAsText = "folded_as",
              foldedSideText = "folded_side", approvalBatchID = "approval_batch_id", approvalItemID = "approval_item_id",
              ownerProposal = "owner_proposal", noExpiry = "no_expiry", ownerApprovalPhrases = "owner_approval_phrases",
-             noHandBack = "no_hand_back"
+             noHandBack = "no_hand_back", senderOptions = "sender_options", defaultSender = "default_sender",
+             editableText = "editable_text"
     }
 }
 
@@ -3643,6 +3688,9 @@ nonisolated extension Interaction {
         noExpiry = try c.decodeIfPresent(Bool.self, forKey: .noExpiry)
         ownerApprovalPhrases = try c.decodeIfPresent([String].self, forKey: .ownerApprovalPhrases)
         noHandBack = try c.decodeIfPresent(Bool.self, forKey: .noHandBack)
+        senderOptions = try c.decodeIfPresent([SenderOption].self, forKey: .senderOptions)
+        defaultSender = try c.decodeIfPresent(String.self, forKey: .defaultSender)
+        editableText = try c.decodeIfPresent(String.self, forKey: .editableText)
     }
 
     // Explicit rather than synthesized so created_at uses the occurrence box's exact RFC3339 text.
@@ -3701,6 +3749,36 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(noExpiry, forKey: .noExpiry)
         try c.encodeIfPresent(ownerApprovalPhrases, forKey: .ownerApprovalPhrases)
         try c.encodeIfPresent(noHandBack, forKey: .noHandBack)
+        try c.encodeIfPresent(senderOptions, forKey: .senderOptions)
+        try c.encodeIfPresent(defaultSender, forKey: .defaultSender)
+        try c.encodeIfPresent(editableText, forKey: .editableText)
+    }
+}
+
+/// One outbound sender identity offered by the hub on a permission card, inbox reply/suggestion, or messaging thread
+/// (`proto.SenderOption`, `GET /api/v1/inbox/{id}/senders`, `GET /api/v1/messaging/{source}/conversations/{id}/senders`).
+nonisolated struct SenderOption: Codable, Hashable, Sendable, Identifiable {
+    var key: String
+    var label: String
+    var detail: String? = nil
+    var connector: String
+    /// `"bot"` or `"user"`.
+    var identity: String
+    /// `"group"`, `"owner_dm"`, `"bot_dm"`, or `"unknown"`.
+    var chatScope: String? = nil
+    var disabled: Bool? = nil
+    var unavailableReason: String? = nil
+    var hint: String? = nil
+
+    var id: String { key }
+    var isDisabled: Bool { disabled == true || key.isEmpty }
+    var isAvailable: Bool { !isDisabled }
+    var isUserIdentity: Bool { identity == "user" }
+
+    enum CodingKeys: String, CodingKey {
+        case key, label, detail, connector, identity, disabled, hint
+        case chatScope = "chat_scope"
+        case unavailableReason = "unavailable_reason"
     }
 }
 
@@ -3778,16 +3856,73 @@ nonisolated struct Resolution: Codable, Sendable, Equatable {
     /// An MCP form or link (`Elicitation.resolution`): accept, decline or cancel, and with a form's accept what was filled in.
     var action: String?
     var content: [String: JSONValue]?
+    /// Chosen outbound sender key when `allow == true` on a `sender_options` card; never encoded on deny or Always.
+    var selectedSender: String? = nil
+    /// Edited outbound message body when `allow == true` and modified on an `editable_text` card; never encoded on deny or Always.
+    var editedText: String? = nil
     /// Runtime-only exact proposal reply. Excluded from CodingKeys so it can never become an ordinary resolution field.
     var ownerApprovalPhrase: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case answers, approve, mode, feedback, allow, always, message, keys, text, dismiss, cancel, option, options, values, reason, action, content
         case preKeys = "pre_keys", answeredBy = "answered_by"
+        case selectedSender = "selected_sender", editedText = "edited_text"
     }
 
     static let dismissed = Resolution(dismiss: true)
     static let cancelled = Resolution(cancel: true)
+
+    static func permissionAllow(always: Bool = false, selectedSender: String? = nil, editedText: String? = nil) -> Resolution {
+        let sender = (!always ? selectedSender?.trimmingCharacters(in: .whitespacesAndNewlines) : nil)
+        let edited = (!always ? editedText : nil)
+        let validEdited = edited.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        return Resolution(
+            allow: true,
+            always: always ? true : nil,
+            selectedSender: sender?.isEmpty == false ? sender : nil,
+            editedText: validEdited
+        )
+    }
+
+    static func permissionDeny(message: String? = nil) -> Resolution {
+        let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Resolution(allow: false, message: trimmed?.isEmpty == false ? trimmed : nil)
+    }
+}
+
+nonisolated extension Resolution {
+    /// Enforces wire protocol invariants on outbound permission fields: `selected_sender` and `edited_text` are encoded
+    /// only for a plain allow (`allow == true`, `always != true`), and never on deny, dismiss, cancel, or Always.
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(answers, forKey: .answers)
+        try c.encodeIfPresent(approve, forKey: .approve)
+        try c.encodeIfPresent(mode, forKey: .mode)
+        try c.encodeIfPresent(feedback, forKey: .feedback)
+        try c.encodeIfPresent(allow, forKey: .allow)
+        try c.encodeIfPresent(always, forKey: .always)
+        try c.encodeIfPresent(message, forKey: .message)
+        try c.encodeIfPresent(keys, forKey: .keys)
+        try c.encodeIfPresent(text, forKey: .text)
+        try c.encodeIfPresent(dismiss, forKey: .dismiss)
+        try c.encodeIfPresent(cancel, forKey: .cancel)
+        try c.encodeIfPresent(preKeys, forKey: .preKeys)
+        try c.encodeIfPresent(option, forKey: .option)
+        try c.encodeIfPresent(options, forKey: .options)
+        try c.encodeIfPresent(values, forKey: .values)
+        try c.encodeIfPresent(answeredBy, forKey: .answeredBy)
+        try c.encodeIfPresent(reason, forKey: .reason)
+        try c.encodeIfPresent(action, forKey: .action)
+        try c.encodeIfPresent(content, forKey: .content)
+        if allow == true, always != true, dismiss != true, cancel != true {
+            if let sender = selectedSender?.trimmingCharacters(in: .whitespacesAndNewlines), !sender.isEmpty {
+                try c.encode(sender, forKey: .selectedSender)
+            }
+            if let edited = editedText, !edited.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                try c.encode(edited, forKey: .editedText)
+            }
+        }
+    }
 }
 
 /// One device's push settings, kept by the hub per device (Settings › Notifications). The timings come back from the hub's

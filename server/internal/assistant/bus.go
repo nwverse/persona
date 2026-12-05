@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
@@ -183,22 +184,22 @@ func NewBusHub(o BusOptions) *BusHub {
 		// The hub's own manager (its child, or the built-in one's service dialing the hub's local address) is on the
 		// hub's machine: compressing its messages saves no network, and costs both ends the compressor's state.
 		Uncompressed: o.Deploy == "child" || o.Deploy == DeployService && id == assistantwire.AssistantID && loopbackHub(o.Hub),
-		HelloMethod:  assistantwire.MethodHello,
+		HelloMethod:  assistantwire.MethodHello, ManagerLanes: true,
 		HelloParams: func() any {
-			capabilities := []string{assistantwire.CapabilityConfigOwn, assistantwire.CapabilityAgentSessionArchives,
+			capabilities := []string{assistantwire.CapabilityConfigOwn, assistantwire.CapabilitySettingsCopy, assistantwire.CapabilityAgentSessionArchives,
 				assistantwire.CapabilityAgentSessionArchiveClose, assistantwire.CapabilityAgentSessionIdleArchive, assistantwire.CapabilityAgentNaming, assistantwire.CapabilityAgentAutoname, assistantwire.CapabilityMachinesOwn,
 				assistantwire.CapabilityMeetingAttendance, assistantwire.CapabilityMeetingConversation, assistantwire.CapabilityMeetingPhotos, assistantwire.CapabilityMeetingLiveView,
 				assistantwire.CapabilityMeetingHighlights, assistantwire.CapabilityMeetingNotes, assistantwire.CapabilityMeetingEcho, assistantwire.CapabilityMeetingTranscription, assistantwire.CapabilityMeetingSpeakers,
 				assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityExecutionPoolReserve,
-				assistantwire.CapabilityTaskInput, assistantwire.CapabilityRecordingDay, assistantwire.CapabilityAssistantSearch, assistantwire.CapabilityHealthIntake, assistantwire.CapabilityHealthItems, assistantwire.CapabilityHealthStrength, assistantwire.CapabilityHealthTell, assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantDirectionClear, assistantwire.CapabilityDirectionSessions, assistantwire.CapabilityHTTPBodyStream, assistantwire.CapabilityAssistantStartServiceTier,
+				assistantwire.CapabilityTaskInput, assistantwire.CapabilityRecordingDay, assistantwire.CapabilityAssistantSearch, assistantwire.CapabilityHealthIntake, assistantwire.CapabilityHealthItems, assistantwire.CapabilityHealthStrength, assistantwire.CapabilityHealthTell, assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantDirectionClear, assistantwire.CapabilityDirectionSessions, assistantwire.CapabilityExternalQuietMessages, assistantwire.CapabilityHTTPBodyStream, assistantwire.CapabilityAssistantStartServiceTier,
 				assistantwire.CapabilityMCPWait, assistantwire.CapabilitySessionsSideFold, assistantwire.CapabilitySessionsSpaceOrder, assistantwire.CapabilityCountsView, assistantwire.CapabilityRemoteImages, assistantwire.CapabilityTodoView,
 				assistantwire.CapabilityTodoRevision, assistantwire.CapabilityTodoPlaces, assistantwire.CapabilityTodoAsks, assistantwire.CapabilityCriterionReview, assistantwire.CapabilityTodoTimeline, assistantwire.CapabilityTodoImages, devicewire.SharingCapability, devicewire.DevelopmentPackagesCapability, devicewire.PublishedPackagesCapability,
-				assistantwire.CapabilityExtensionInfoAccessScoped, assistantwire.CapabilityConversationTopics, assistantwire.CapabilityTaskContracts,
-				assistantwire.CapabilityTaskReadRoutes, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityManagerRestart, devicewire.SSHProbeCapability}
+				assistantwire.CapabilityExtensionInfoAccessScoped, assistantwire.CapabilityConversationTopics, assistantwire.CapabilityManagerRestart, devicewire.SSHProbeCapability, assistantwire.CapabilityBusLanes}
+			capabilities = append(capabilities, taskCapabilities()...)
 			if reviewEnabled {
 				capabilities = append(capabilities, assistantwire.CapabilityProjectReview)
 			}
-			capabilities = append(capabilities, assistantwire.CapabilityIntegrationsProjection)
+			capabilities = append(capabilities, assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityFeedTail)
 			b.mu.Lock()
 			svc := b.svc
 			b.mu.Unlock()
@@ -280,7 +281,8 @@ func (b *BusHub) Run(ctx context.Context, svc *Service) error {
 	return err
 }
 
-// Serve is Run without svc's own work: the connection alone. It lets svc's knowledge base go for good when it ends.
+// Serve is Run without svc's own work: the connection alone. When it ends, svc's modules stop (kernel/seam: the
+// knowledge base lets its data directory go for good).
 func (b *BusHub) Serve(ctx context.Context, svc *Service) error {
 	if svc.devs != nil {
 		b.opts.Devices = svc.devs
@@ -298,7 +300,7 @@ func (b *BusHub) Serve(ctx context.Context, svc *Service) error {
 	b.mu.Lock()
 	b.svc, b.ctx = svc, ctx
 	b.mu.Unlock()
-	defer svc.kbEnd()
+	defer svc.kernel.Stopped()
 	defer svc.larkWait(2 * time.Second) // the Feishu agent messages' workers end with the connection's last calls
 	go b.takeEvents(ctx)
 	go b.runOutbox(ctx) // what was made while the hub was away, once it is back (outbox.go)
@@ -424,9 +426,9 @@ func (b *BusHub) onHello(res json.RawMessage) error {
 		}()
 		// The conversations the channels follow (channels_handler.go).
 		go svc.channelsReconnected(context.WithoutCancel(ctx))
-		// Turns the hub sent as it connected can be taken before this answer is kept (events come on their own
-		// goroutine): without the hub's kb settings they could not be filed and wait — now they can.
-		go svc.kbFileWaiting(context.WithoutCancel(ctx))
+		// The modules' hooks for a kept hello (kernel/seam: turns the hub sent as it connected can be taken before
+		// this answer is kept; without the hub's kb settings they could not be filed and wait — now they can).
+		go svc.kernel.Helloed(context.WithoutCancel(ctx))
 	}
 	return nil
 }
@@ -712,6 +714,8 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		return nil
 	}
 	switch method {
+	case assistantwire.MethodSettingsCopyTarget:
+		return handleBusRequest(ctx, assistantwire.SettingsCopyTargetMethod, decode, settings.CopyTargetHandler(settingsHost{s}))
 	case assistantwire.MethodOutboundPrivacy:
 		return handleBusRequest(ctx, assistantwire.OutboundPrivacyMethod, decode, func(ctx context.Context, p assistantwire.OutboundPrivacyParams) (assistantwire.OutboundPrivacyResult, error) {
 			return assistantwire.OutboundPrivacyResult{Clear: !s.outboundPrivacyNeedsOwner(ctx, p.Text)}, nil
@@ -731,7 +735,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			if err != nil {
 				return assistantwire.HTTPResponse{}, &rpc.Error{Code: assistantwire.CodeBodyIncomplete, Message: method + ": " + err.Error()}
 			}
-			p.Body, p.BodyStream = body, nil
+			p.Body, p.BodyStream, p.AcceptBodyGzip = body, nil, false
 			defer memtrim.AfterLarge(len(p.Body))
 			return serveHTTP(ctx, b.httpHandler(s), p, s.lang)
 		})
@@ -809,7 +813,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			return nil, err
 		}
 		return s.Rename(ctx, p)
-	case assistantwire.MethodAgentStartParams, assistantwire.MethodAgentResumeParams, assistantwire.MethodAgentTabName:
+	case assistantwire.MethodAgentStartParams, assistantwire.MethodAgentResumeParams, assistantwire.MethodAgentTabName, assistantwire.MethodAgentManualTitle:
 		return b.agentRequest(ctx, s, method, decode) // agents_bus.go
 	case assistantwire.MethodExecutionPoolResolve, assistantwire.MethodExecutionPoolReserve, assistantwire.MethodExecutionPoolRelease:
 		return s.handleExecPoolBus(ctx, method, decode)
@@ -887,9 +891,6 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 				return s.healthDeepReport(ctx, b.opts.Extensions), nil
 			})
 	}
-	if out, ok, err := s.kbRequest(ctx, method, params); ok { // the knowledge base's (kb_bus.go)
-		return out, err
-	}
 	if out, ok, err := s.conversationsRequest(ctx, method, params); ok { // extensions' assistant.read (conversations_rpc.go)
 		return out, err
 	}
@@ -899,7 +900,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 	if out, ok, err := s.extensionEventRequest(ctx, method, params); ok { // extensions' assistant.event (extension_event.go)
 		return out, err
 	}
-	if out, ok, err := s.kernel.Answer(ctx, method, params); ok { // the modules' (kernel/seam: the Inbox's)
+	if out, ok, err := s.kernel.Answer(ctx, method, params); ok { // the modules' (kernel/seam: the Inbox's, kb.*)
 		return out, err
 	}
 	if e := b.opts.Extensions; e != nil {
@@ -1115,7 +1116,7 @@ func serveHTTP(ctx context.Context, s http.Handler, p assistantwire.HTTPRequest,
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
-	return assistantwire.HTTPResponse{ShareAuthority: w.shareAuthority, Status: w.status, Header: w.header, Body: w.body.Bytes()}, nil
+	return assistantwire.HTTPResponse{ShareAuthority: w.shareAuthority, Status: w.status, Header: w.header, Body: w.body.Bytes()}.WithBodyGzip(p.AcceptBodyGzip), nil
 }
 
 // recorder keeps a response to send back whole.
@@ -1217,7 +1218,7 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 		}
 		if p.Source != "" {
 			s.noteOwnerInstruction(ctx, p.SessionRef, p.Text, p.Source, p.ClientMsgID.String(), p.At)
-			s.noteOwnerAgentInput(p.SessionRef, p.Text, p.Source, p.At)
+			s.noteOwnerAgentInput(p.SessionRef, p.Text, p.Source, p.ClientMsgID.String(), p.At)
 		}
 		s.userSpokeMessage(ctx, p.SessionRef, p.Text, p.ClientMsgID.String())
 	case assistantwire.EventUserStopped:
@@ -1380,7 +1381,7 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 		if s.FleetEvent(ctx, ev.name, ev.params) { // the hub's fleet.* (fleet_events.go)
 			return nil
 		}
-		if ok, err := s.kbEvent(ctx, ev.name, ev.params); ok { // the knowledge base's (kb_bus.go)
+		if ok, err := s.kernel.Event(ctx, ev.name, ev.params); ok { // the modules' (kernel/seam: kb.*)
 			return err
 		}
 		return fmt.Errorf("unknown event")

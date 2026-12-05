@@ -280,6 +280,7 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 		// Background work still running: the turn its reports start is this one's end (as settle holds it).
 		if !ok || sess.Status != proto.StatusWorking && !backgroundRunning(sess) {
 			s.clearAutopullQuietTurn(machine, id)
+			s.clearAutopullReplenishTurn(machine, id)
 			if start, dropped := s.turnsBook().drop(machine+"/"+id, gen); dropped {
 				s.reportTurn(id, start) // used up, as by a turn settle drops
 			}
@@ -292,15 +293,22 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	seen := agentState(sess, s.seenAt(machine, id)) == proto.StateIdle
 	start := s.turnsBook().startOf(machine + "/" + id)
 	verdict, took := s.turnsBook().settle(machine+"/"+id, gen, sess, seen, s.muted(machine, id), pushed, time.Now(), t.backgroundHold())
-	if verdict == finishStale || verdict == finishHold {
-		return // the turn goes on: its mark waits for how it ends
+	if verdict == finishHold {
+		s.holdAutopullQuietTurn(machine, id)
+		return // background work still running: its mark waits for how it ends
+	}
+	if verdict == finishStale {
+		s.clearAutopullStaleTurns(machine, id)
+		return // superseded by a newer turn or state change
 	}
 	// A supervision turn about a failed start ended: what it left of the start ends too (start_remedy.go, #2570).
 	if end.retained {
 		end.hold, _ = s.clearSupervisionHold(context.Background(), end.key, end.hold.At)
 	}
-	if !end.hold.At.IsZero() {
+	if s.endedSupervisionMatches(context.Background(), id, end) {
 		go s.remedyFinishedStarts(context.Background(), end)
+	} else {
+		end.hold = supervisionHold{}
 	}
 	// "Only long-running turns" is for turns the user started: a quick answer is read where it was asked. A morning briefing or a task notice
 	// has nobody waiting for it; a quick one was never pushed and the user had to go and look (#3438). The mark is
@@ -309,6 +317,7 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	report := s.reportTurn(id, start)
 	// A turn woken by internal idle-direction autopull during quiet hours suppresses every non-P0
 	// turn-end push and chat copy (normal finish, unconfirmed relay hold, or failed/cut-off turn).
+	s.clearAutopullReplenishTurn(machine, id)
 	if s.consumeAutopullQuietTurn(machine, id) {
 		return
 	}
@@ -370,6 +379,8 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	// Decided once on the words the push would carry (exitPolicy), for the push and its Feishu card alike.
 	bg, l, space := context.Background(), s.lang(context.Background()), spaceOf(sess)
 	head, text := doneAlertIn(l, sess, false)
+	// Marked before a redaction rewrites the words: a question, a cut-off (⚠️) or a blocked (⏳) turn is the owner's.
+	needsOwner := sess.AwaitsReply || sess.State == proto.StateNeedsYou || strings.HasPrefix(head, "⚠️") || strings.HasPrefix(head, "⏳")
 	if report && strings.HasPrefix(head, "⚠️") && s.briefOf(id) != nil && !s.trackPolicy(bg, space).Redact {
 		return // the scheduled-run watcher sends the one fixed-facts fallback, not this model error
 	}
@@ -419,6 +430,7 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 			space:      space,
 			spaceKnown: true, // the conversation is listed: its space is told
 			at:         time.Now(),
+			needsOwner: needsOwner,
 		}
 		if run, ok := s.scheduleRunForSession(bg, machine, id, start, time.Now().UTC()); ok {
 			entry.runID = run.ID
@@ -636,7 +648,7 @@ func (s *Service) kbAgentDone(machine string, sess proto.Session) {
 	if strings.TrimSpace(sess.LastText) == "" {
 		return
 	}
-	s.kbAgentTurn(context.Background(), assistantwire.KBAgentTurn{MachineID: machine, SessionID: sess.SessionID, Cwd: sess.Cwd,
+	s.knowledge.AgentTurn(context.Background(), assistantwire.KBAgentTurn{MachineID: machine, SessionID: sess.SessionID, Cwd: sess.Cwd,
 		Title: sess.Title, Line: workLogLine(sess)})
 }
 

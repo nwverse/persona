@@ -90,7 +90,9 @@ type Options struct {
 	// OnEvent sees each of the node's events before the hub does (handled: not passed on).
 	Own         func(ctx context.Context, machine string) map[string]json.RawMessage
 	OnConnected func(machine string)
-	OnEvent     func(machine, event string, params json.RawMessage) (handled bool)
+	// OnResumed is told when a previously lost transport becomes usable again.
+	OnResumed func(machine string)
+	OnEvent   func(machine, event string, params json.RawMessage) (handled bool)
 	// DialNode replaces every way to a machine's node with a connection to an in-process one (tests; nil for a
 	// machine: its own ways).
 	DialNode func(machine string) func(context.Context) (net.Conn, error)
@@ -144,6 +146,7 @@ type Devices struct {
 	net        netBridge     // tunnels between computers bridged in memory (net_bridge.go)
 	held       heldBook      // the owner's messages held for Agents whose computer is away (held.go)
 	heldStarts heldStartBook // the owner's new-Agent starts held while their computer is away (held_starts.go)
+	replay     replayBook    // where the nodes' events were read, handed to the next manager (replay.go)
 
 	mu    sync.Mutex
 	cfg   devicewire.Config
@@ -315,6 +318,11 @@ func (d *Devices) Run(ctx context.Context) error {
 	d.links.closeAll("manager stopping")
 	stopMachines()
 	d.workers.Wait()
+	// Every machine's connection ended now (Machine.detach noted where each was read): the next manager asks the
+	// nodes for what came after (replay.go).
+	rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	d.saveReplay(rctx)
+	rcancel()
 	d.closeTailcat()
 	return ctx.Err()
 }
@@ -1006,7 +1014,9 @@ func (d *Devices) summaryOf(m *Machine) Summary {
 	m.mu.Lock()
 	s := Summary{ID: m.cfg.ID, Name: m.name(), Kind: m.cfg.Kind, SSHHost: m.cfg.SSHHost, Home: m.info.Home,
 		HomeReal: m.info.HomeReal, DataDir: m.info.DataDir, Executable: m.info.Executable,
-		Online: m.online || m.warmLocked(time.Now())}
+		Online:                m.online || m.warmLocked(time.Now()),
+		RepoAdapters:          m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.RepoAdapters),
+		WebBundleReviewModels: m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.WebBundleReviewModels)}
 	m.mu.Unlock()
 	s.Reachable = m.reachable()
 	return s
@@ -1110,8 +1120,10 @@ type Summary struct {
 	// Executable is the file its node runs from (proto.NodeInfo.Executable), as the node.info its connection began with
 	// said: the same for as long as that connection lasts. "" from a node that does not say. The assistant names it to
 	// the Agents there without asking the node again (assistant/task_handoff.go, nodeExecutable).
-	Executable        string
-	Online, Reachable bool
+	Executable            string
+	Online, Reachable     bool
+	RepoAdapters          bool // the online node advertised a local repository adapter
+	WebBundleReviewModels bool
 }
 
 // Shown is how a machine's sessions are shown now, for a reader that takes them as the computer's word (the assistant's

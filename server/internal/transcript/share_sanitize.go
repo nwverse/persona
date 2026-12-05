@@ -26,6 +26,18 @@ const shareSecretName = `[A-Za-z0-9_.-]*(?:api[_-]?key|apikey|secret|passw(?:or)
 
 var shareAssignment = lazyre.New(`(?i)(^|[^A-Za-z0-9_.-])(` + shareSecretName + `)((?:\\?["'])?[ \t]*[:=][ \t]*)`)
 var shareCredential = lazyre.New(`\b(?:sk-[A-Za-z0-9_-]{16,}|(?:sk|rk|pk)_live_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,}|(?:AKIA|ASIA)[A-Z0-9]{16}|npm_[A-Za-z0-9]{30,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b`)
+
+// shareSecretWords matches a credential written the way people write it in Chinese (made-up examples: 密码 Zx9-made-up,
+// 口令是 abc12345, 密钥：sk_made_up, 验证码 482913, token 是 made-up-xyz): a Chinese credential word, or an English one
+// with a Chinese connector, then spaces, a colon or equals sign (full-width too: MaskSecrets does not normalise), 是 or
+// 为. Its last group is the value, a run of ASCII without spaces, so Chinese prose after the word stays as written.
+var shareSecretWords = lazyre.New(`(?i)((?:密码|口令|密钥|秘钥|私钥|验证码|校验码|令牌)` + shareSecretGap + `(?:(?:是|为|就是)` + shareSecretGap + `)?|` +
+	`(?:token|password|passwd|pwd|secret|api[ _-]?key)[ \t\x{3000}]*(?:是|为|就是)` + shareSecretGap + `)([A-Za-z0-9!@#$%^&*_+=./~?-]{4,})`)
+
+// shareSecretGap is what may stand between a credential word and its value: spaces (ideographic too) and at most one
+// colon or equals sign.
+const shareSecretGap = `[ \t\x{3000}]*(?:[:=：＝][ \t\x{3000}]*)?`
+
 var shareURL = lazyre.New(`(?i)\b[a-z][a-z0-9+.-]{1,15}://[^\s<>"']+`)
 var shareSensitiveKey = lazyre.New(`(?i)(?:api[_-]?key|apikey|secret|passw(?:or)?d|token|credential|private[_-]?key|access[_-]?key|session[_-]?key|authorization|cookie|signature|^sig$|x-amz-credential)`)
 var shareBasicUser = lazyre.New(`(?i)((?:^|\s)(?:-u|--user)[ =]+)("[^"\r\n]*"|'[^'\r\n]*'|\S+)`)
@@ -150,6 +162,12 @@ func SanitizeShareText(s string) (string, error) {
 		return "", ErrShareComponentLimit
 	}
 	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return redactCredentials(s, false), nil
+}
+
+// redactCredentials masks the credential shapes SanitizeShareText and MaskSecrets look for (mask_secrets.go). Every
+// URL is written again (its query in key order) unless keepURLs, which leaves one with nothing to mask as it was.
+func redactCredentials(s string, keepURLs bool) string {
 	for {
 		begin := privateKeyStart.FindStringIndex(s)
 		if begin == nil {
@@ -165,16 +183,22 @@ func SanitizeShareText(s string) (string, error) {
 	s = shareURL.ReplaceAllStringFunc(s, func(raw string) string {
 		u, err := url.Parse(raw)
 		if err != nil {
+			if keepURLs {
+				return raw // not a URL after all: the other patterns still look at it
+			}
 			return "[REDACTED URL]"
 		}
-		if u.User != nil {
-			u.User = nil
-		}
+		masked := u.User != nil
+		u.User = nil
 		q := u.Query()
 		for k := range q {
 			if shareSensitiveKey.MatchString(k) {
 				q.Set(k, "[REDACTED]")
+				masked = true
 			}
+		}
+		if keepURLs && !masked {
+			return raw
 		}
 		u.RawQuery = q.Encode()
 		return u.String()
@@ -182,8 +206,8 @@ func SanitizeShareText(s string) (string, error) {
 	s = shareBearer.ReplaceAllString(s, "Bearer [REDACTED]")
 	s = shareBasicUser.ReplaceAllString(s, "${1}[REDACTED]")
 	s = redactAssignments(s)
-	s = shareCredential.ReplaceAllString(s, "[REDACTED]")
-	return s, nil
+	s = shareSecretWords.ReplaceAllString(s, "${1}[REDACTED]")
+	return shareCredential.ReplaceAllString(s, "[REDACTED]")
 }
 
 // sanitizeShareSegments scans the entire logical text before choosing its final

@@ -9,7 +9,10 @@ import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
 import { ClientModel } from '../models/ClientModel';
-import { MachineReading, machineKey, machineOnline, machinePercent, osFamily } from '../models/MachineDashboard';
+import { MachineAlert, MachineReading, formatGpuSummaryText, machineAlerts, machineConcern, machineGpus, machineKey, machineOnline, machinePercent, osFamily } from '../models/MachineDashboard';
+import type { MachineGpuReading, MachineProblem } from '../models/MachineDashboard';
+import { MachineAlertChips } from './MachineOpsSections';
+import { MachineLimitSheet } from './MachineLimitSheet';
 import { SubscriptionAccount, SubscriptionWindow, usageProviderTitle } from '../models/MachineSubscriptionUsage';
 import { SessionWorkspace } from '../models/SessionWorkspace';
 import { ResourceRow, Wire } from '../models/Wire';
@@ -61,6 +64,12 @@ export struct FoldInspectorPanel {
   @Param isMaximized: boolean = false;
   @Param canDetachCode: boolean = false;
   @Param codeDetached: boolean = false;
+  @Param canPopOutWindow: boolean = false;
+  @Param canFloatPulse: boolean = false;
+  @Param floatPulseActive: boolean = false;
+  @Param codeWindowPoppedOut: boolean = false;
+  @Param screenWindowPoppedOut: boolean = false;
+  @Param screenWindowMachineId: string = '';
   @Param showShortcutHints: boolean = false;
   @Param paneFocused: boolean = false;
   @Param isTriFold: boolean = false;
@@ -81,6 +90,10 @@ export struct FoldInspectorPanel {
   @Event onResizeWidth: (width: number, commit: boolean) => void = () => {};
   @Event onToggleMaximize: () => void = () => {};
   @Event onToggleCodeDetach: () => void = () => {};
+  @Event onPopOutCodeWindow: () => void = () => {};
+  @Event onPopOutScreenWindow: (machine?: ResourceRow) => void = (_machine?: ResourceRow) => {};
+  @Event onOpenStorageMap: (machine: ResourceRow) => void = (_machine: ResourceRow) => {};
+  @Event onToggleFloatPulse: () => void = () => {};
   @Event onOpenShortcutsHud: () => void = () => {};
   @Event onFocusPane: () => void = () => {};
   @Local private env: NativeEnvironment = nativeEnvironment;
@@ -98,6 +111,11 @@ export struct FoldInspectorPanel {
   private dragStartWidth: number = 288;
   private lastDragWidth: number = 288;
   @Local private pressedActionId: string = '';
+  @Local private limitSheetOpen: boolean = false;
+  @Local private limitSheetMachineKey: string = '';
+  @Local private limitSheetMachineName: string = '';
+  @Local private limitSheetKind: 'processes' | 'open_files' = 'processes';
+  @Local private limitSheetFallback: MachineProblem | undefined = undefined;
   private telemetryRevision: number = 0;
 
   aboutToAppear(): void {
@@ -379,6 +397,75 @@ export struct FoldInspectorPanel {
     if (percent >= dangerAt) return Colors.danger;
     if (percent >= warnAt) return Colors.working;
     return Colors.positive;
+  }
+
+  private machineGpuList(machine: ResourceRow): MachineGpuReading[] {
+    if (!machineOnline(machine)) return [];
+    const key = machineKey(machine.group, machine.manager, machine.id);
+    return machineGpus(this.machineReadings.get(key));
+  }
+
+  private machineAlertsFor(machine: ResourceRow): MachineAlert[] {
+    if (!machineOnline(machine)) return [];
+    const key = machineKey(machine.group, machine.manager, machine.id);
+    const reading = this.machineReadings.get(key);
+    const sys = reading && Object.keys(reading.system).length ? reading.system : Wire.object(machine.data(), 'system');
+    return machineAlerts(reading, sys);
+  }
+
+  private orderedMachineRows(): ResourceRow[] {
+    return this.machineRows().slice().sort((a: ResourceRow, b: ResourceRow): number => {
+      const aAlerts = this.machineAlertsFor(a);
+      const bAlerts = this.machineAlertsFor(b);
+      const aKey = machineKey(a.group, a.manager, a.id);
+      const bKey = machineKey(b.group, b.manager, b.id);
+      const aPriority = machineConcern(a.data(), machineOnline(a), aAlerts, this.machineSummary(a).needsYou, this.machineReadings.get(aKey)?.latest);
+      const bPriority = machineConcern(b.data(), machineOnline(b), bAlerts, this.machineSummary(b).needsYou, this.machineReadings.get(bKey)?.latest);
+      return aPriority - bPriority;
+    });
+  }
+
+  private openLimitSheetFor(machine: ResourceRow, alert: MachineAlert): void {
+    if (!alert.problem || (alert.kind !== 'processes' && alert.kind !== 'open_files')) return;
+    this.limitSheetMachineKey = machineKey(machine.group, machine.manager, machine.id);
+    this.limitSheetMachineName = machine.title || machine.id || tr('machine');
+    this.limitSheetKind = alert.kind === 'open_files' ? 'open_files' : 'processes';
+    this.limitSheetFallback = alert.problem;
+    this.limitSheetOpen = true;
+  }
+
+  private liveLimitSample(): Record<string, Object> | undefined {
+    return this.machineReadings.get(this.limitSheetMachineKey)?.latest;
+  }
+
+  @Builder limitSheetBuilder() {
+    if (this.limitSheetFallback) {
+      MachineLimitSheet({
+        machineName: this.limitSheetMachineName,
+        kind: this.limitSheetKind,
+        fallbackProblem: this.limitSheetFallback,
+        liveSample: this.liveLimitSample(),
+        onClose: () => { this.limitSheetOpen = false; }
+      })
+    }
+  }
+
+  private machineCardKey(machine: ResourceRow): string {
+    const key = machineKey(machine.group, machine.manager, machine.id);
+    const reading = this.machineReadings.get(key);
+    const alerts = this.machineAlertsFor(machine);
+    const alertSig = alerts.map((a: MachineAlert): string =>
+      a.kind + ':' + String(a.severity) + ':' +
+      (a.problem ? String(a.problem.used) + '/' + String(a.problem.limit) + ':' + a.problem.culprit : '')
+    ).join('|');
+    const summary = this.machineSummary(machine);
+    const cpu = reading ? String(Wire.number(reading.latest, 'cpu', -1)) : '-';
+    const load = reading ? String(Wire.number(reading.latest, 'load', -1)) : '-';
+    const gpus = this.machineGpuList(machine).map((g: MachineGpuReading): string =>
+      String(g.index) + ':' + String(g.utilizationPercent) + ':' + String(g.memoryUsedBytes) + ':' + String(g.tempC)
+    ).join(',');
+    return machine.key() + ':' + machine.raw + ':' + String(summary.needsYou) + ':' + String(summary.working) +
+      ':' + cpu + ':' + load + ':' + alertSig + ':' + gpus;
   }
 
   private machineHardwareCaption(machine: ResourceRow): string {
@@ -726,6 +813,34 @@ export struct FoldInspectorPanel {
           .maxLines(2)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
+        if (this.canFloatPulse && !this.isCompactPane) {
+          Button({ type: ButtonType.Capsule }) {
+            Row({ space: Tokens.spaceXs }) {
+              SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right'))
+                .fontSize('11vp')
+                .fontColor([this.floatPulseActive ? Colors.onAction : Colors.link])
+              Text(tr(this.floatPulseActive ? 'workstation_float_pulse_stop' : 'workstation_float_pulse'))
+                .fontSize(Tokens.typeSize('label', this.isCompactPane))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.floatPulseActive ? Colors.onAction : Colors.link)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+          }
+          .constraintSize({ minHeight: 32 })
+          .padding({ left: 9, right: 9, top: 5, bottom: 5 })
+          .responseRegion(ButtonStyles.barTouchRegion(32))
+          .backgroundColor(this.floatPulseActive ? Colors.action : Colors.needsWash)
+          .accessibilityText(tr(this.floatPulseActive ? 'workstation_float_pulse_stop' : 'workstation_float_pulse'))
+          .bindTips(tr(this.floatPulseActive ? 'workstation_float_pulse_stop' : 'workstation_float_pulse'))
+          .onClick(() => {
+            Haptics.selection();
+            this.onToggleFloatPulse();
+          })
+          .id('fold.inspector.float_pulse')
+        }
         if (this.fleetCounts().total > 0) {
           PersonaStatusPill({ tone: 'neutral', label: String(this.fleetCounts().total) })
         }
@@ -1060,6 +1175,34 @@ export struct FoldInspectorPanel {
               })
               .id('fold.workbench.code.detach')
             }
+            if (this.canPopOutWindow && !this.isCompactPane) {
+              Button({ type: ButtonType.Capsule }) {
+                Row({ space: Tokens.spaceXs }) {
+                  SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right'))
+                    .fontSize('11vp')
+                    .fontColor([this.codeWindowPoppedOut ? Colors.onAction : Colors.link])
+                  Text(tr(this.codeWindowPoppedOut ? 'workstation_dock_window' : 'workstation_pop_out_window'))
+                    .fontSize(Tokens.typeSize('label', this.isCompactPane))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(this.codeWindowPoppedOut ? Colors.onAction : Colors.link)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+              }
+              .constraintSize({ minHeight: 32 })
+              .padding({ left: 9, right: 9, top: 5, bottom: 5 })
+              .responseRegion(ButtonStyles.barTouchRegion(32))
+              .backgroundColor(this.codeWindowPoppedOut ? Colors.action : Colors.needsWash)
+              .accessibilityText(tr(this.codeWindowPoppedOut ? 'workstation_dock_window' : 'workstation_pop_out_code_title'))
+              .bindTips(tr(this.codeWindowPoppedOut ? 'workstation_dock_window' : 'workstation_pop_out_code_title'))
+              .onClick(() => {
+                Haptics.selection();
+                this.onPopOutCodeWindow();
+              })
+              .id('fold.workbench.code.popout')
+            }
             Button({ type: ButtonType.Capsule }) {
               Row({ space: Tokens.spaceXs }) {
                 Text(tr('fold_workbench_expand_tools'))
@@ -1257,7 +1400,7 @@ export struct FoldInspectorPanel {
             })
           } else {
             Column({ space: Tokens.spaceS }) {
-              ForEach(this.machineRows(), (machine: ResourceRow) => {
+              ForEach(this.orderedMachineRows(), (machine: ResourceRow) => {
                 Column({ space: Tokens.spaceXs }) {
                   Row({ space: Tokens.spaceS }) {
                     Circle()
@@ -1284,6 +1427,24 @@ export struct FoldInspectorPanel {
                         label: String(this.machineSummary(machine).working) + ' ' + tr('working')
                       })
                     }
+                    if (this.canPopOutWindow && !this.isCompactPane && machineOnline(machine)) {
+                      Button({ type: ButtonType.Capsule }) {
+                        SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right'))
+                          .fontSize('11vp')
+                          .fontColor([this.screenWindowPoppedOut && this.screenWindowMachineId === machine.id ? Colors.onAction : Colors.link])
+                      }
+                      .constraintSize({ minWidth: 32, minHeight: 32 })
+                      .padding({ left: 8, right: 8 })
+                      .responseRegion(ButtonStyles.touchRegion(32))
+                      .backgroundColor(this.screenWindowPoppedOut && this.screenWindowMachineId === machine.id ? Colors.action : Colors.needsWash)
+                      .accessibilityText(tr(this.screenWindowPoppedOut && this.screenWindowMachineId === machine.id ? 'workstation_dock_window' : 'workstation_pop_out_screen_title'))
+                      .bindTips(tr(this.screenWindowPoppedOut && this.screenWindowMachineId === machine.id ? 'workstation_dock_window' : 'workstation_pop_out_screen_title'))
+                      .onClick(() => {
+                        Haptics.selection();
+                        this.onPopOutScreenWindow(machine);
+                      })
+                      .id('fold.workbench.machine.popout.' + machine.id)
+                    }
                   }.width('100%').alignItems(VerticalAlign.Center)
 
                   if (this.machineHardwareCaption(machine)) {
@@ -1296,6 +1457,16 @@ export struct FoldInspectorPanel {
                       .maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
                       .width('100%')
+                  }
+                  if (this.machineAlertsFor(machine).length > 0) {
+                    MachineAlertChips({
+                      alerts: this.machineAlertsFor(machine),
+                      compact: this.isCompactPane,
+                      machineId: machine.id,
+                      hasStorageMap: true,
+                      onSelectLimit: (a: MachineAlert) => this.openLimitSheetFor(machine, a),
+                      onSelectDisk: () => this.onOpenStorageMap(machine)
+                    })
                   }
                   if (this.formatLoadSummary(machine)) {
                     Text(this.formatLoadSummary(machine))
@@ -1342,13 +1513,29 @@ export struct FoldInspectorPanel {
                     .alignItems(HorizontalAlign.Start)
                     .padding({ top: Tokens.spaceXs })
                   }
+                  if (this.machineGpuList(machine).length > 0) {
+                    Column({ space: Tokens.spaceXs }) {
+                      ForEach(this.machineGpuList(machine), (gpu: MachineGpuReading) => {
+                        this.machineTelemetryGauge(
+                          gpu.name,
+                          formatGpuSummaryText(gpu) || '—',
+                          gpu.utilizationPercent >= 0 ? gpu.utilizationPercent : Math.max(0, gpu.memoryPercent),
+                          this.telemetryGaugeTint(gpu.utilizationPercent >= 0 ? gpu.utilizationPercent : Math.max(0, gpu.memoryPercent), 75, 90),
+                          'fold.workbench.machine.gpu.' + machine.id + '.' + String(gpu.index)
+                        )
+                      }, (gpu: MachineGpuReading) => String(gpu.index) + ':' + gpu.name + ':' + String(gpu.utilizationPercent) + ':' + String(gpu.memoryUsedBytes) + ':' + String(gpu.memoryTotalBytes) + ':' + String(gpu.tempC))
+                    }
+                    .width('100%')
+                    .alignItems(HorizontalAlign.Start)
+                    .padding({ top: Tokens.spaceXs })
+                  }
                 }
                 .width('100%')
                 .padding(10)
                 .backgroundColor(Colors.control)
                 .borderRadius(Tokens.radiusControl)
                 .id('fold.workbench.machine.' + machine.id)
-              }, (machine: ResourceRow) => machine.key() + ':' + machine.raw)
+              }, (machine: ResourceRow) => this.machineCardKey(machine))
             }.width('100%')
           }
         }
@@ -1584,6 +1771,14 @@ export struct FoldInspectorPanel {
         }
       }.height('100%').layoutWeight(1).backgroundColor(Colors.grouped)
         .onClick(() => this.onFocusPane())
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.limitSheetOpen, this.limitSheetBuilder(), {
+          height: SheetSize.LARGE,
+          showClose: false,
+          dragBar: true,
+          backgroundColor: Colors.sheetBackground,
+          onDisappear: () => { this.limitSheetOpen = false; }
+        })
     }
     .width(this.panelWidth)
     .height('100%')

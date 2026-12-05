@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -19,7 +21,7 @@ import (
 
 func enableCoreTaskReads(t *testing.T, s *Service) {
 	t.Helper()
-	setSettings(t, s, func(v *Settings) { v.TasksKernel = tasksKernelSetting{state: tasksKernelEnabled} })
+	setSettings(t, s, func(v *Settings) { v.TasksKernel = labsPreference{state: labsOn} })
 }
 
 func createLegacyTask(t *testing.T, e *todoEnv, title string) Todo {
@@ -426,6 +428,31 @@ func TestCoreTaskReadsUseTheStoredDetailAndLifecycle(t *testing.T) {
 		history.Events[1].Kind != assistantwire.TaskEventDelivered || history.Events[1].CauseRef == nil ||
 		*history.Events[1].CauseRef != (assistantwire.TaskCauseRef{Kind: assistantwire.TaskCauseExternalRun, ID: "workflow/sample-run"}) {
 		t.Fatalf("unexpected lifecycle: %+v", history.Events)
+	}
+}
+
+func TestCoreTaskDetailExposesOptionalStage(t *testing.T) {
+	e := newTodoEnv(t, nil)
+	todoViewClock(e)
+	enableCoreTaskReads(t, e.s)
+	task := createLegacyTask(t, e, "Example task")
+	path := "/api/v1/tasks/" + task.ID
+	readTask := func() map[string]json.RawMessage {
+		t.Helper()
+		return decodeTaskReply[struct {
+			Task map[string]json.RawMessage `json:"task"`
+		}](t, e.must(http.MethodGet, path, "")).Task
+	}
+
+	withoutStage := readTask()
+	if withoutStage["stage"] != nil || withoutStage["stage_kind"] != nil {
+		t.Fatalf("expected omitted stage fields, got stage=%s, stage_kind=%s", withoutStage["stage"], withoutStage["stage_kind"])
+	}
+
+	e.s.publishRuntimeStage(task.ID, todoStage{Stage: "develop", Kind: "code"})
+	withStage := readTask()
+	if string(withStage["stage"]) != `"develop"` || string(withStage["stage_kind"]) != `"code"` {
+		t.Fatalf("expected stage=develop and stage_kind=code, got stage=%s, stage_kind=%s", withStage["stage"], withStage["stage_kind"])
 	}
 }
 

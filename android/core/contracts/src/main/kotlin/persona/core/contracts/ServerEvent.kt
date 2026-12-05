@@ -105,6 +105,8 @@ data class ItemsEvent(
     @SerialName("has_more") val hasMore: Boolean? = null,
     @SerialName("more_after") val moreAfter: Boolean = false,
     @SerialName("tail_branches") val tailBranches: List<TailBranch>? = null,
+    /** True when the hub pushed a degraded fallback snapshot rather than an authoritative page. */
+    val fallback: Boolean = false,
 ) : ServerEvent
 
 @KeepGeneratedSerializer
@@ -245,6 +247,7 @@ data class NotifyEvent(
     val quiet: Boolean = false,
     /** An extension's page and declared notification buttons; absent on older hubs and ordinary alerts. */
     @SerialName("extension_notification") val extensionNotification: ExtensionNotification? = null,
+    @SerialName("delivery_id") val deliveryId: String? = null,
 ) : ServerEvent
 
 /**
@@ -488,6 +491,9 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             "assistant_view_block" -> input.json.decodeFromJsonElement<AssistantViewBlockEvent>(obj).also {
                 require(it.conversation.isNotEmpty() && it.key.isNotEmpty()) { "A block names its conversation and key" }
             }
+            "assistant_surface_stream" -> input.json.decodeFromJsonElement<AssistantSurfaceStreamEvent>(obj).also {
+                require(it.conversation.isNotEmpty() && it.surfaceId.isNotEmpty()) { "A surface stream names its conversation and surface_id" }
+            }
             "personas" -> input.json.decodeFromJsonElement<PersonasEvent>(obj)
             "look" -> input.json.decodeFromJsonElement<LookEvent>(obj).let {
                 it.copy(id = ProtocolCompatibility.canonicalBuiltin(it.id)!!, effective = ProtocolCompatibility.canonicalBuiltin(it.effective)!!)
@@ -556,6 +562,7 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is AssistantViewEvent -> "assistant_view" to output.json.encodeToJsonElement(value)
             is AssistantViewActionEvent -> "assistant_view_action" to output.json.encodeToJsonElement(value)
             is AssistantViewBlockEvent -> "assistant_view_block" to output.json.encodeToJsonElement(value)
+            is AssistantSurfaceStreamEvent -> "assistant_surface_stream" to output.json.encodeToJsonElement(value)
             is PersonasEvent -> "personas" to output.json.encodeToJsonElement(value)
             is LookEvent -> "look" to output.json.encodeToJsonElement(value)
             is DesktopsEvent -> "desktops" to output.json.encodeToJsonElement(value)

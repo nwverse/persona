@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -9,11 +11,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
-
-func paceAt(now time.Time, label string, minutes int, elapsed time.Duration, used float64, model string) proto.UsageWindow {
-	reset := now.Add(time.Duration(minutes)*time.Minute - elapsed)
-	return proto.UsageWindow{Label: label, WindowMinutes: minutes, UsedPercent: used, ResetsAt: &reset, Model: model}
-}
 
 func TestHeadroomPace(t *testing.T) {
 	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
@@ -122,12 +119,12 @@ func TestUsageWindowMinutes(t *testing.T) {
 func TestUsageAccountsComeFromTheDevices(t *testing.T) {
 	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
 	devs := &fleetDevs{accounts: []proto.UsageAccount{{ID: "a", Provider: "codex", Windows: []proto.UsageWindow{paceAt(now, "5h", 300, time.Hour, 0, "")}}}}
-	s := &Service{devs: devs}
+	s := withKnowledge(&Service{devs: devs})
 	got := headroomOf(s.usageAccounts(context.Background()), "codex", "", now)
 	if !got.Known || math.Abs(got.H-0.17) > 1e-9 {
 		t.Fatalf("headroom from the devices = %+v", got)
 	}
-	if (&Service{}).usageAccounts(context.Background()) != nil {
+	if (withKnowledge(&Service{})).usageAccounts(context.Background()) != nil {
 		t.Fatal("no fleet is no accounts")
 	}
 }

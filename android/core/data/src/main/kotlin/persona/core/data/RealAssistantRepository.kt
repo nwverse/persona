@@ -101,6 +101,8 @@ class RealAssistantRepository(
             todosV2 = data.strictBooleanOrNull("todos_v2"),
             timelineHighlights = data.strictBooleanOrNull("timeline_highlights"),
             agentsHighlights = data.strictBooleanOrNull("agents_highlights"),
+            visualAnswersDensity = (data["visual_answers_density"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull,
+            intelligentUiV1 = data.strictBooleanOrNull("intelligent_ui_v1"),
         )
     }
 
@@ -279,7 +281,7 @@ class RealAssistantRepository(
                     val next = before.copy(conversations = (before.conversations.map { prior ->
                         val incoming = byKey[prior.key] ?: return@map prior
                         val merged = incoming.keepingDetails(prior)
-                        val hadTransient = hasTransientDetail(prior) || !pendingOptimistic[prior.key].isNullOrEmpty()
+                        val hadTransient = hasTransientDetail(prior) || hasQueuedDetail(prior) || !pendingOptimistic[prior.key].isNullOrEmpty()
                         if (incoming.waiting != null && hadTransient && merged != prior) {
                             staleTransientDetail = true
                         }
@@ -312,8 +314,12 @@ class RealAssistantRepository(
      * another manager's page is shown. An id no conversation on the page has (a direction made elsewhere, or one this
      * list has not met) needs the conversations too, so the page refreshes.
      */
+    private fun hasQueuedDetail(session: Session): Boolean =
+        !session.queued.isNullOrEmpty() || (session.queuedRelayed ?: 0) > 0
+
     private fun hasTransientDetail(session: Session): Boolean =
-        session.compaction?.running == true || !session.undelivered.isNullOrEmpty()
+        session.compaction?.running == true || !session.undelivered.isNullOrEmpty() ||
+            (session.status == "working" && hasQueuedDetail(session))
 
     private suspend fun applyCompleteRow(row: Session) {
         if (row.waiting != null || row.isSpace) return
@@ -434,6 +440,8 @@ class RealAssistantRepository(
                 todosV2 = config.todosV2,
                 timelineHighlights = config.timelineHighlights,
                 agentsHighlights = config.agentsHighlights,
+                visualAnswersDensity = config.visualAnswersDensity ?: snapshot.visualAnswersDensity,
+                intelligentUiV1 = config.intelligentUiV1 ?: snapshot.intelligentUiV1,
             )
             cached[key] = updated
             if (isSelected) {

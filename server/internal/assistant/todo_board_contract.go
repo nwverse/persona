@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/mergetrain"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -62,8 +63,7 @@ func boardProjectGroups(list []listedTodo, repos map[string][]repository.TaskRep
 		} else if bindings := repos[row.ID]; len(bindings) > 0 {
 			repositories := make([]assistantwire.TodoBoardRepository, 0, len(bindings))
 			for _, b := range bindings {
-				label := cmp.Or(b.SourceSnapshot.Identity.Path, b.DirectoryAlias, b.RepoID)
-				repositories = append(repositories, assistantwire.TodoBoardRepository{RepoID: assistantwire.TodoRepositoryID(b.RepoID), Label: label})
+				repositories = append(repositories, assistantwire.TodoBoardRepository{RepoID: assistantwire.TodoRepositoryID(b.RepoID), Label: taskapp.WorkspaceRepositoryLabel(b)})
 			}
 			slices.SortFunc(repositories, func(a, b assistantwire.TodoBoardRepository) int { return cmp.Compare(a.RepoID, b.RepoID) })
 			group.Repositories = repositories
@@ -106,6 +106,9 @@ func (s *Service) pendingBoardDecisions(ctx context.Context, rows []listedTodo) 
 			continue
 		}
 		round, err := s.askRound(ctx, row.ID, row.Ask.AskedAt.Format(timeKeyLayout))
+		if err != nil {
+			rejectTodoListCache(ctx)
+		}
 		if err != nil || round == nil {
 			continue
 		}

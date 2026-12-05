@@ -1,5 +1,19 @@
 # Lessons: hub / node and networking
 
+## A manager without a memory limit takes its extensions down first (2026-12-05, #23433)
+
+- In a container with one memory limit, the extensions carry a 512 MiB `GOMEMLIMIT` and a higher OOM priority, and the
+  manager had neither: when the manager's heap ran away, the kernel killed every extension (each hit its crash breaker)
+  before it killed the manager, which came back and filled the cgroup again within minutes. `memguard` now gives the
+  manager a soft limit from the cgroup's at start; a soft limit only adds collection work, so a real leak still ends in
+  an OOM kill, just without the extensions as its first victims.
+- A process that was OOM-killed leaves nothing to profile, and attaching to a live one breaks a read-only investigation.
+  Evidence has to be written by the process itself before it dies: `memguard` writes a heap profile and goroutine
+  stacks past a threshold, rate-limited and capped in number.
+- A shared source read that hands every waiting reader the raw bytes still costs one full decode per reader; share the
+  decoded value and give each reader its own copy of only what it changes (`histguard.Reads`). Background writes that
+  retry against a database already timing out make it slower for the readers: hold them while the timeouts last.
+
 ## The usage poller shares the extension manager's startup (2026-12-02, #19908)
 
 The devices usage poller starts alongside the extension manager. Gate its discovery read on the extension manager's
@@ -1180,7 +1194,7 @@ On macOS the first lookup through libSystem opens `com.apple.netsrc`, an `AF_SYS
 
 ## A fixed name in the temp folder is shared on Linux (2026-11-07, #66)
 
-`os.TempDir()` is the per-user `$TMPDIR` on macOS but the shared `/tmp` on Linux, so a fixed name there (`persona-herdr-server.log`, `persona-orca-images`) looks private on a Mac and is not on a Linux node. Another local user can create the name first: a symlink makes the next `O_CREATE|O_TRUNC` open empty and write into a file of the node's user, and a world-writable folder receives every file written into it, since `MkdirAll` succeeds on an existing folder whatever its owner or mode. Keep such files under `privateCacheDir` (`internal/node/cachedir.go`: the user's cache folder, checked to be a private folder of this user; a per-process `os.MkdirTemp` folder when there is none).
+`os.TempDir()` is the per-user `$TMPDIR` on macOS but the shared `/tmp` on Linux, so a fixed name there (`persona-herdr-server.log`, `persona-orca-images`) looks private on a Mac and is not on a Linux node. Another local user can create the name first: a symlink makes the next `O_CREATE|O_TRUNC` open empty and write into a file of the node's user, and a world-writable folder receives every file written into it, since `MkdirAll` succeeds on an existing folder whatever its owner or mode. Use `privateCacheDir` (`internal/node/cachedir.go`) or `os.MkdirTemp`; `TestNoFixedNamesUnderTempDir` (`internal/archguard`) rejects new fixed names and lists the remaining ones.
 
 ## An expiry written by one clock and checked by another (2026-11-07, #6543, #6553)
 
@@ -2848,6 +2862,7 @@ A regular Git HEAD can block in open despite stat succeeding. Keep project label
 
 ## Hot paths: a merged list decoded to stamp one field, a whole inbox localized again on every GET (2026-11-10, #2807)
 
+- Capture Inbox association inputs only for rows that carry a source path or a task pointer. Read saved associations for the page by ID, add only rows with a projection, then hash the completed response for the delta. A full projection array for an unchanged page exceeded the allocation budget even when every projection was empty (`TestInboxListUnchangedAllocations`, #22810).
 - Go 1.27's `encoding/json` is built on json/v2 (`GOEXPERIMENT=jsonv2` is on by default), and its rules for raw bytes are not the classic ones: an `Encoder` with `SetEscapeHTML(false)` still escapes U+2028 and U+2029 inside a `json.RawMessage`, which the v1 encoder copied as they were. A hand-written JSON fast path therefore copies only what `encoding/json` itself would write unchanged (compact, no `<`, `>`, `&`, U+2028 or U+2029 in a string) and hands everything else to `encoding/json`, never escaping by hand. Pin it with a differential test against a copy of the old code over every edge (`TestWriteMergedMatchesDecoding`) and a short fuzz target (`FuzzWriteMerged`).
 - `writeMerged` decoded every manager's answer into a map, decoded each item into a map only to look for `manager`, and encoded everything again: 13 ms and 7 MB for 400 inbox items on every refetch. One `json.Valid`, then a structural scan that cuts out the top-level members and the items, writes the same bytes in 3 ms and 0.5 MB (`merged_scan.go`). Anything the scan cannot read the way decoding does goes to the old decoding, kept as `writeDecoded`: a top-level key that is escaped, non-ASCII or repeated (how a map keeps and sorts such keys is decoding's to say), a list that is neither an array nor null. Do the same for any other reader the scan replaces: `mergeList` takes the todos' ids from the scan only where a key cannot fold to `todos` or `id` (`encoding/json` matches struct fields regardless of case) and the id is plain ASCII, and decodes otherwise (`TestTodoOwnersMatchDecoding`).
 - `i18n.InboxJSON` decoded and marshaled the whole inbox list on every GET to change a few labels (17-22 ms, 4-7 MB for 400 items). What it does to a value depends on that value alone, so the hub localizes each item on its own and keeps the result by a 128-bit hash of the item's bytes, per list route, manager and language, for the items of the latest answer only (`inbox_forms.go`). Byte identity with the whole-body pass needs one more step: when anything in an answer changes, the whole answer is marshaled again, so every unchanged item and the top level are then written as `InboxReencoded` (decode with `UseNumber`, marshal) gives them. An answer whose top level is itself an item is localized whole, since `InboxJSON` then visits none of its list. Equal bytes do not show the per-item path ran, so the relay test also counts the slots kept (`TestInboxListsLocalizedAsWhole`).
@@ -3122,12 +3137,12 @@ computer every 2 s): the manager allocated 555 MB and used about 2.1 s of CPU a 
 
 ## A seal anywhere in the server is counted by the key rotation guard (2026-11-15, #7984)
 
-`internal/assistant`'s `TestPlacesThatSealAreKnown` (`keyrotate_guard_test.go`) counts every `.Seal(`, `sealKey(`,
+`internal/archguard`'s `TestPlacesThatSealAreKnown` (`seal_locations_test.go`) counts every `.Seal(`, `sealKey(`,
 `.encrypt(`, `SealWith(` and `secretkey.New` per file under `internal/` and `cmd/`, so nothing new seals with the
 manager's `secret.key` without the key rotation re-sealing it. It counts AEADs with keys of their own too, in packages
 that have nothing to do with the assistant: #7954 sealed the live screen's UDP packets in `internal/modules/screen-share/screenlink`, its
 tests and its importers passed, and the hub deploy failed on this guard. When code under `internal/` or `cmd/` seals,
-run `go test -run TestPlacesThatSealAreKnown ./internal/assistant` (no database needed) and record the file there:
+run `go test -run TestPlacesThatSealAreKnown ./internal/archguard` (no database needed) and record the file there:
 with `secret.key`, after putting where it keeps the sealed value into `db.sealedTables` or `db.sealedSettings`; with
 any other key, under "other keys" with where the key comes from. Never loosen the guard.
 
@@ -3513,3 +3528,41 @@ journal's verdict before restoring any bytes, even if the new program failed bef
 message. A damaged journal blocks the restore too. Keep the independent recovery checklist and its original
 material. The ordinary case is an absent journal. It takes a local existence check and follows the existing
 rollback path.
+
+## Deployment wake receipts and notification cooldowns (#22488)
+
+A phone notification cooldown can hide a task wake before the manager sees it. Report structured deployment failures
+before that early return, using the same local node socket with `--deployment-only` during the phone cooldown.
+Admit the task-scoped fingerprint and wake relay in one durable write; include the new map in relay CAS merging.
+A `queued` receipt proves admission, not execution: serving acceptance must also observe the supervisor's message and
+turn. A phone `sent` receipt from an older node cannot stand in for a missing deployment-wake receipt.
+
+## Relay head identity across CAS snapshots (#22713)
+
+A successful revision-CAS save JSON-clones relay state, including quoted requests and chat payloads. Compare relay
+values rather than nested pointer addresses, and compare timestamps as instants. Attempt progress is ignored only
+when deciding whether a delivered content generation still owns the head; attempt writes require the full value.
+Keep replacement-head retries delayed and distinguish transcript confirmation from a saved queue retirement. Test
+with a revision-CAS store: a PutSetting-only fake does not exercise the successful-save clone. On retirement write
+failure, reload before selecting again because a lost commit reply may already have removed the durable head.
+
+## A hot exit's handover never returns from its spawn stage (#22770)
+
+On Unix the next node replaces the old one by exec, so `handover.Coordinator.Run` called at the exit never gets past
+`Spawn`. Run it beside the exit and let the exit go on once `Spawn` is entered (`runnerHooks`); the stage's limit only
+matters for a process that went on, which then takes its sessions back from the same snapshot. Two more traps in the
+same path: build a session's adapter state after letting go of it at its exact cursor, never before (the answer being
+generated moves on meanwhile, and the next node would resume from a cursor the state does not match); and forget a
+conversation's input watermark before the runner's cleanup frees the conversation: forgotten after a new runner for it
+started, the numbering restarts under that runner, which drops every input up to its own watermark as already written.
+
+## A cancelled context does not end a read on stdin (#23087)
+
+`main` cancels a context on SIGTERM, and `personad node --stdio` handed it to `rpc.Peer.Serve`, whose loop ends only
+when its read does. Stdin from sshd is a blocking descriptor: Go's `Close` does not interrupt a read on it and it takes
+no read deadline. So a node sent SIGTERM stopped its background loops and its conversations, went on answering the hub,
+and never ran `Serve`'s cleanup; only a kill ended it, and a kill skips that cleanup. Where a descriptor cannot be
+interrupted, read it in a goroutine of its own and hand the bytes on through a reader that also fails when the context
+ends (`readUntilDone`, `server/internal/node/stdio_stop.go`): the read loop then sees the usual end of a connection, and
+the goroutine is left in its read until the process exits. Test it with a reader that has no `Close` and whose read
+does not return, cancelling once the node has answered a call, not after a sleep.
