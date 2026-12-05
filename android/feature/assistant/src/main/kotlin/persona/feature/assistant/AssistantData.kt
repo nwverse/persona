@@ -4,6 +4,7 @@ import androidx.annotation.StringRes
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
 import persona.core.contracts.Session
+import persona.core.contracts.Item
 import persona.core.contracts.AgentState
 import persona.core.contracts.SessionKey
 import persona.core.contracts.ExternalDirection
@@ -45,6 +46,8 @@ internal data class ConversationGroups(
     val background: String? = null,
     /** Presentation-only outside rows by opaque direction id; none is a real Persona conversation. */
     val externalDirections: Map<String, ExternalDirection> = emptyMap(),
+    /** Active leader session ids before query filtering on [directions], so search rows know leader state too. */
+    val leaderIds: Set<String> = directions.mapTo(HashSet()) { it.sessionId },
 )
 
 /** How many chats the drawer's Recent lists (#4922, the web's `RECENT_LIMIT`, iOS). */
@@ -151,6 +154,7 @@ internal fun conversationGroups(
             (it.sessionId in externalDirections && it.conversationTitle(words).contains(query.trim(), ignoreCase = true))
     }
     val shownExternal = externalDirections.filterKeys { id -> directions.any { it.sessionId == id } }
+    val leaderIds = filtered.leaders.filterTo(HashSet()) { it != background }
     val listed = directions.mapTo(HashSet()) { it.key }
     val others = orderConversations(
         matches.filter { it.key != filtered.mainSession && it.key !in listed }, filtered.conversationOrder,
@@ -162,6 +166,7 @@ internal fun conversationGroups(
         recent = if (query.isBlank()) recentConversations(filtered) else emptyList(),
         background = background,
         externalDirections = shownExternal,
+        leaderIds = leaderIds,
     )
 }
 
@@ -417,6 +422,8 @@ data class AssistantChatOptions(
     val readOnlyNote: String? = null,
     /** Known before the live session row arrives: ordinary files still upload to Health storage. */
     val healthChat: Boolean = false,
+    /** The shared chat's newest item drives the host's Thinking / Working face without a second transcript subscription. */
+    val onLatestItemChanged: ((Item?) -> Unit)? = null,
 )
 
 /**

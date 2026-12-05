@@ -20,6 +20,7 @@ import (
 	"log"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,6 +33,7 @@ import (
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
@@ -41,6 +43,7 @@ import (
 	"github.com/nwverse/persona/server/internal/secretkey"
 	"github.com/nwverse/persona/server/internal/subscriptions"
 	"github.com/nwverse/persona/server/internal/update"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Host is the bus connection to the hub (the manager's).
@@ -88,6 +91,9 @@ type Options struct {
 	Assistant func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error)
 	// AssistantEvent tells the assistant an event the hub used to send it (feishu.owner).
 	AssistantEvent func(event string, params json.RawMessage)
+	// The owner's isolated reviewers and one-shot selection on this manager.
+	WebBundleReviewOptions func(context.Context) []extwire.WebBundleReviewOption
+	WebBundleReviewer      func(context.Context, *extwire.WebBundleReviewerSelection) (wireids.MachineID, func(context.Context, extwire.WebBundleReviewRun) extwire.WebBundleReviewResult, error)
 	// AssistantSocket serves the assistant's WebSocket routes (assistantwire.SocketRoutes: a meeting's audio socket),
 	// which the hub relays here over a relay stream like the extensions' routes; nil: they are 404 (tests).
 	AssistantSocket http.HandlerFunc
@@ -96,6 +102,9 @@ type Options struct {
 	TranscriptionChanged func()
 	// TracksChanged invalidates the headless track registry after extension contributions change.
 	TracksChanged func()
+	// MCPToolsChanged tells the assistant its extensions' tools may have changed, so running personad mcp processes
+	// list them again (assistant_tools.go). It is invoked only when the offered tool set's key actually changes.
+	MCPToolsChanged func()
 	// DialRelay opens the hub's relay channel with query.
 	DialRelay func(ctx context.Context, query string) (*websocket.Conn, error)
 	// Connected says whether the bus is up now (nil: always), and Connection which connection it is: a comparable
@@ -143,9 +152,24 @@ type Manager struct {
 	browserBackends browserRegistry
 	// iphoneTurns: one iphone_do at a time per iPhone, across conversations (iphone.go, iphoneTurn).
 	iphoneTurns sync.Map
+	// iphoneFollowup: bounded follow-up status refreshes while a paired iPhone is "connecting" (iphone.go).
+	iphoneFollowup iphoneFollowup
 	// serving: the requests the hub relayed to the extensions being served now, a WebSocket (a voice call, an
 	// extension's live view) for as long as it is open (Serving).
 	serving atomic.Int64
+	// mcpToolsNotifyMu serializes the offered-key compute/compare/update in notifyAssistantToolsNow so concurrent
+	// deferred-startup and inline notifications cannot both observe the old key, both fire the callback, or let a
+	// stale computation overwrite a newer key (assistant_tools.go). The lock is taken BEFORE the key is computed, so
+	// computation itself is part of the serialized transition. mcpToolsLastKey is the last key whose change was
+	// notified and mcpToolsKeyKnown says whether any key has been committed (the initial key may be the empty set,
+	// which must still fire the first notification); the mutex guards both.
+	mcpToolsNotifyMu sync.Mutex
+	mcpToolsLastKey  string
+	mcpToolsKeyKnown bool
+	// mcpToolsKeyHook is a deterministic interleaving seam for the notification regression tests: when non-nil,
+	// assistantToolsKey invokes it with the assembled key while mcpToolsNotifyMu is held (key computation runs
+	// inside the locked transition). Production leaves it nil.
+	mcpToolsKeyHook func(key string)
 
 	opts          Options
 	cfg           *Config
@@ -156,7 +180,8 @@ type Manager struct {
 	sourceSyncNow func() time.Time // test clock for source observations
 	secret        *secretkey.Box
 
-	ctx context.Context
+	ctx           context.Context
+	webBundleUses webBundleUses
 
 	// cloud is the cloud hosts' bindings lock and start-and-reconnects (extension_cloud.go).
 	cloud cloudState
@@ -167,10 +192,47 @@ type Manager struct {
 	connectorSettingsPending atomic.Bool
 	larkCLIRefreshMu         sync.Mutex
 	larkCLIRecovery          larkCLIRecovery
-	imessageSettingsMu       imessageContextLock
-	imessageArchive          imessageArchiveFence
-	imessageAIPending        atomic.Bool
-	subs                     *subscriptions.Service // source subscriptions (subscriptions.go); nil until Run
+	larkDocs                 larkDocsProbe // whether lark-cli runs here, for the document reader (lark_docs.go)
+	// imessageSettingsMu serializes the Messages settings/delete transitions with applyIMessage. The documented
+	// lock order for the Messages switch machinery is:
+	//
+	//	connectorChange(imessage).restart -> runtime lock(id) (extensions.lockRuntime) -> imessageSettingsMu ->
+	//	connectorChange(imessage).mu -> connectorChange(imessage).registering -> the leaf locks
+	//	(extensions.ps.mu via ownerOf, connector.Registry.mu, the extension registry lock, the markets lock,
+	//	providerReader.mu, kbPostsMu).
+	//
+	// addExtensionConnector and removeExtensionConnector hold connectorChange(imessage).mu and deliberately do not
+	// take imessageSettingsMu; removeExtensionConnector re-runs applyIMessage only after releasing that lock. The
+	// preference reconciler (retryConnectorPreferences, listedConnectors) runs under ch.mu and never takes
+	// imessageSettingsMu, the runtime lock or ch.restart. AI paths never restart the extension, so they never take
+	// the runtime lock. Lock-free readers (the nodes.call content gate, imessageHeld, the connectors presentation,
+	// extension contributions) take no lock beyond connectorOnForProgram's registering.
+	imessageSettingsMu imessageContextLock
+	imessageArchive    imessageArchiveFence
+	imessageAIPending  atomic.Bool
+	// imessageProvider is the host-side reader bridge for the approved official imessage package row (#16271,
+	// T16271-6): it asks the picked Mac directly with the scoped list/chats/older reads and serves the same
+	// /api/v1/imessage routes as the module Remote. The pointer is published through atomic.Pointer so the
+	// lock-free decision reads (imessageHeld, the nodes.call gate, the route surface) each load one snapshot even
+	// while applyIMessage replaces or stops the bridge under imessageSettingsMu; the providerReader's own status
+	// fields have their mutex.
+	imessageProvider atomic.Pointer[providerReader]
+	// imessageSwitch is the single derived switch record for id imessage (#16271, T16271-7): the connector
+	// regime (none/builtin/package/other/outgoing), the owner's stored generic choice G and whether it is known,
+	// the preferences-unread flag, bridge readiness, the effective registry switch E, hostOff (the last registry
+	// write was the package derivation and may differ from G), the published Inbox-visibility capability bit and
+	// the sampled V. It is written only under connectorChange(imessage).mu by imessageSwitchLocked; lock-free
+	// readers (imessageHeld, imessageContentHanded, connectorSwitchShown, the list presentation) load one snapshot
+	// and read config/atomics only — they never call connector.Registry.Get/Enabled. imessageSwitchTrace is a test
+	// seam invoked under that same lock; production leaves it nil.
+	imessageSwitch      atomic.Pointer[imessageSwitchRecord]
+	imessageSwitchTrace func(imessageSwitchRecord)
+	// imessageRestartTrace is a test seam invoked whenever the Messages owning extension is restarted through the
+	// connector-switch path (connectorSwitched). Production leaves it nil; the generic-switch-while-held regression
+	// counts restarts through it because a held (effective-off) connector's replacement process does not initialize
+	// until the hold releases.
+	imessageRestartTrace func(id string)
+	subs                 *subscriptions.Service // source subscriptions (subscriptions.go); nil until Run
 	// subsLive is subs once it runs, for the connectors' events, which start before it (connectorChanged).
 	subsLive         atomic.Pointer[subscriptions.Service]
 	connectorsOff    sync.Map // connector ID -> true for connectors that default to off
@@ -226,6 +288,9 @@ type Manager struct {
 
 	started chan struct{} // closed once Run started everything
 
+	// schedules is the extension job arm/pause loop (#13402, schedules.go); created in New and started from Run.
+	schedules *scheduler
+
 	reportMu            sync.Mutex
 	reportSent          []byte
 	reportBotIdentities []extwire.BotIdentity
@@ -277,6 +342,7 @@ func New(opts Options) *Manager {
 	h.ruleStore = &settingRuleStore{h: h}
 	h.byID = map[string]*Machine{}
 	h.started = make(chan struct{})
+	h.schedules = newScheduler(h)
 	h.extTokens.dropped = h.tellHubDropped
 	h.droppedWait = time.Second
 	h.avatars = newAvatars(cfg.dir, h.avatarDoH, opts.Logf)
@@ -398,6 +464,19 @@ func notApproved(outcome string) proto.ToolResult {
 	return proto.TextResult(prompts.RenderOutboundUnanswered(prompts.OutboundUnanswered{Outcome: outcome, Nothing: "nothing was done"}), true)
 }
 
+// notApprovedResolution surfaces an explicit supervisor denial (with its reason, never claiming the user declined it)
+// while keeping notApproved's exact contract for user declines and unanswered outcomes.
+func notApprovedResolution(r proto.Resolution) proto.ToolResult {
+	if devicecontrol.SupervisorDenied(r) {
+		reason := strings.TrimSpace(r.Reason)
+		if reason != "" {
+			return proto.TextResult("The supervisor denied this device-control request (the user did NOT decline it): "+reason+". Nothing was done.", true)
+		}
+		return proto.TextResult("The supervisor denied this device-control request (the user did NOT decline it); nothing was done.", true)
+	}
+	return notApproved(r.Outcome())
+}
+
 // refusalWord is how the log says a card ended that did not let a call go: "declined" only for the user's own decline.
 func refusalWord(outcome string) string {
 	if outcome == proto.OutcomeDeclined {
@@ -445,7 +524,7 @@ func (h *Manager) waitInteraction(ctx context.Context, ix proto.Interaction) (pr
 		return proto.Resolution{}, errAssistantOffline
 	}
 	r, err := h.opts.Ask(ctx, ix)
-	if r.Allow != nil && *r.Allow && !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) {
+	if r.Allow != nil && *r.Allow && !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !devicecontrol.SupervisorAllowed(ix, r, time.Now()) {
 		r.Allow = nil
 	}
 	if proto.InternalMaintenanceApproval(ix) && r.Remembered {

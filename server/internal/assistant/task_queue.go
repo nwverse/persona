@@ -66,12 +66,13 @@ type TaskQueue struct {
 	// Retry: the start this record holds was itself a retry (the owner's Retry of a failed start, or task_retry), so
 	// its first failure was told already. The queue loop starts it again as the same kind of start; a first start
 	// that waited here and then fails is told as a first start's failure would be.
-	Retry     bool               `json:"retry,omitempty"`
-	Claimed   bool               `json:"claimed,omitempty"`
-	Blockers  []string           `json:"blockers,omitempty"`
-	Gateway   *taskGatewayWait   `json:"gateway_wait,omitempty"`
-	Workspace *taskWorkspaceWait `json:"workspace_wait,omitempty"`
-	Placement *taskPlacementWait `json:"placement_wait,omitempty"`
+	Retry            bool               `json:"retry,omitempty"`
+	Claimed          bool               `json:"claimed,omitempty"`
+	Blockers         []string           `json:"blockers,omitempty"`
+	Gateway          *taskGatewayWait   `json:"gateway_wait,omitempty"`
+	Workspace        *taskWorkspaceWait `json:"workspace_wait,omitempty"`
+	Placement        *taskPlacementWait `json:"placement_wait,omitempty"`
+	ReconnectMachine string             `json:"reconnect_machine,omitempty"`
 }
 
 // queueAdmissionRefusal parks a task the admission gate refused instead of failing it. The claim held by the start
@@ -126,7 +127,7 @@ func admissionQueueEntry(now time.Time, reason, key string, retry bool, before *
 	if before != nil && before.Key != requestGateKey && before.Key != workspaceQueueKey && before.Key != pendingPlacementQueueKey && before.Key != blockerWaitQueueKey {
 		q.QueuedAt, q.Attempt, q.Retry, q.Gateway = before.QueuedAt, before.Attempt+1, before.Retry, before.Gateway
 		// Group and quota waits have separate budgets. A new resource refusal starts a new stretch.
-		if before.Key == gatewayQuotaWaitKey || before.Key == admissionGroupFullKey && key != admissionGroupFullKey {
+		if before.Key == gatewayQuotaWaitKey || before.Key == runtimeBusyQueueKey || before.Key == admissionGroupFullKey && key != admissionGroupFullKey {
 			q.QueuedAt, q.Attempt = now, 1
 		}
 	}
@@ -272,11 +273,17 @@ func (s *Service) recoverAdmissionQueueClaimsIn(ctx context.Context, plans []*Ta
 				s.replaceTaskQueue(ctx, pt, nil, queueCAS)
 				continue
 			}
+			if pt.reconnectQueued() && pt.startAttempt == nil {
+				// No durable key means a legacy node may have received the
+				// claimed launch. A restart must not send that launch again.
+				s.failQueuedStart(ctx, p, i, pt, q)
+				continue
+			}
 			released := *q
 			released.Claimed = false
 			// Legacy in-flight claims pushed NextAt out by admissionQueueMaxWait; pull such stale deadlines back to
 			// now so the next sweep resumes retrying or expiring the entry instead of stalling up to max wait.
-			if released.NextAt.After(now) && (q.Key == blockerWaitQueueKey || released.NextAt.After(now.Add(admissionQueueInterval))) {
+			if !pt.reconnectQueued() && released.NextAt.After(now) && (q.Key == blockerWaitQueueKey || released.NextAt.After(now.Add(admissionQueueInterval))) {
 				released.NextAt = now
 			}
 			if s.replaceTaskQueue(ctx, pt, &released, queueCAS) {
@@ -307,6 +314,10 @@ func (s *Service) sweepAdmissionQueue(ctx context.Context) {
 			if q == nil {
 				continue
 			}
+			if pt.reconnectQueued() {
+				s.sweepReconnectStart(cctx, p, i, pt, now)
+				continue
+			}
 			if q.Key == workspaceQueueKey || q.Key == pendingPlacementQueueKey {
 				continue
 			}
@@ -329,6 +340,12 @@ func (s *Service) sweepAdmissionQueue(ctx context.Context) {
 				if err := s.patchPlanTask(cctx, p.ID, i, func(t *PlanTask) { t.Queue = nil }); err != nil {
 					s.logf("task %s: admission queue: clear ended task: %v", pt.TodoID, err)
 				}
+				continue
+			}
+			// A busy runtime's wait has its own budget whatever holds the task, a request gate included: the gate's
+			// branch below retries without ever reaching the bounds check.
+			if s.runtimeBusyExpired(cctx, q, now) {
+				s.failQueuedStart(cctx, p, i, pt, q)
 				continue
 			}
 			readiness, err := s.taskTodoReadiness(cctx, todo, pt)
@@ -376,7 +393,7 @@ func (s *Service) admissionLineClear(ctx context.Context, pt PlanTask, q *TaskQu
 		// A start-defaults rule with presets chooses a tier dynamically at dispatch time, so a task with no stored
 		// launcher, tier, model or pool cannot be matched to one launcher group here without rolling a preset.
 		if pt.Launcher == "" && pt.Tier == "" && pt.Model == "" && pt.Pool == "" {
-			if defaults, ok := s.taskStartDefaults(ctx, &pt); ok && len(defaults.Presets) > 0 {
+			if defaults, _, ok := s.taskStartDefaults(ctx, &pt); ok && len(defaults.Presets) > 0 {
 				return false
 			}
 		}
@@ -421,9 +438,11 @@ func directionLineClear(inFlight, limit int) bool {
 	return limit > 0 && inFlight < limit
 }
 
-// queueBounded says the generic attempt and time bounds apply. Group, prerequisite, quota, workspace, placement and blocker waits manage their own.
+// queueBounded says the generic attempt and time bounds apply. Group, prerequisite, quota, workspace, placement,
+// blocker and busy-runtime waits manage their own.
 func queueBounded(q *TaskQueue) bool {
-	return q.Key != admissionGroupFullKey && q.Key != requestGateKey && q.Key != gatewayQuotaWaitKey && q.Key != workspaceQueueKey && q.Key != pendingPlacementQueueKey && q.Key != blockerWaitQueueKey
+	return q.Key != admissionGroupFullKey && q.Key != requestGateKey && q.Key != gatewayQuotaWaitKey && q.Key != workspaceQueueKey &&
+		q.Key != pendingPlacementQueueKey && q.Key != blockerWaitQueueKey && q.Key != runtimeBusyQueueKey
 }
 
 func queueExpired(q *TaskQueue, now time.Time) bool {
@@ -484,7 +503,7 @@ func (s *Service) releaseOrphanedQueueClaim(pt PlanTask, prev TaskQueue, launchA
 // start failed for another reason.
 func (s *Service) clearAdmissionQueue(ctx context.Context, planID string, i int, todoID string) {
 	if err := s.patchPlanTask(ctx, planID, i, func(t *PlanTask) {
-		if t.Queue != nil {
+		if t.TodoID == todoID && t.Queue != nil {
 			t.Queue = nil
 		}
 	}); err != nil {
@@ -496,8 +515,18 @@ func (s *Service) clearAdmissionQueue(ctx context.Context, planID string, i int,
 // out once, naming the last gate reason so the owner knows what was full. A task_retry that waited here is given up
 // as the other failed starts give it up: its start reads failed, so a later task_retry reopens the task in a new tab.
 func (s *Service) failQueuedStart(ctx context.Context, p *TaskPlan, i int, pt PlanTask, q *TaskQueue) {
+	limit := admissionQueueMaxWait
+	if q.Key == runtimeBusyQueueKey {
+		limit = s.runtimeBusyMaxWait(ctx)
+	}
 	reason := i18n.T(s.lang(ctx), "assistant-tasks.admission_queue_timeout", i18n.Args{
-		"limit": admissionQueueMaxWait.Round(time.Minute).String(), "reason": q.Reason})
+		"limit": limit.Round(time.Minute).String(), "reason": q.Reason})
+	if q.Key == reconnectStartQueue {
+		reason = i18n.T(s.lang(ctx), "assistant-tasks.start_reconnect_expired")
+		if q.Claimed && time.Now().Before(q.NextAt) {
+			reason = i18n.T(s.lang(ctx), "assistant-tasks.start_interrupted")
+		}
+	}
 	remedied := pt.Start != nil && pt.Start.State == remedying
 	observed := pt.run
 	err := s.queuePlanTodo(ctx, &pt)

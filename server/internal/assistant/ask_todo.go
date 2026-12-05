@@ -11,7 +11,6 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -92,16 +91,9 @@ type askTodoBook struct {
 	making sync.Mutex
 }
 
-// askTodoPrefix starts the id of every to-do a question became.
-const askTodoPrefix = "todo_ask_"
-
-// askTodoID is the id of the to-do card ix becomes.
-func askTodoID(ix proto.Interaction) string {
-	return askTodoPrefix + strings.TrimPrefix(ix.ID, "ix_")
-}
-
-// isAskTodo: to-do id came from a question.
-func isAskTodo(id string) bool { return strings.HasPrefix(id, askTodoPrefix) }
+const askTodoPrefix = "todo_ask_"           // prefix of every to-do a question became; the lifecycle package owns the same convention
+func askTodoID(ix proto.Interaction) string { return askTodoPrefix + strings.TrimPrefix(ix.ID, "ix_") }
+func isAskTodo(id string) bool              { return strings.HasPrefix(id, askTodoPrefix) }
 
 // askExpiredResolution: r, the end of ask_user ix, is its card expiring unanswered. The manager says so
 // (proto.DismissedExpired, askOnPhone); a hub that keeps the cards itself sends a bare dismiss, which counts once the
@@ -163,7 +155,7 @@ func (s *Service) questionTodo(ctx context.Context, ix proto.Interaction, notes 
 		return t, nil
 	}
 	title := clip(oneLine(questions[0]), askTitleRunes)
-	t, err := s.newTodoAs(ctx, id, title, notes, "", "", false) // no origin: it is no task
+	t, err := s.insertTodo(ctx, db.TodoRow{ID: id, Title: title, Notes: notes, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), LifecycleProtected: ix.OutwardWrite || ix.DecisionClass == proto.DecisionIrreversible || ix.DecisionClass == proto.DecisionOutward || rec.CardSource == cardDecisionIrreversible || rec.CardSource == cardDecisionOutward || !rec.Deadline.IsZero() && !rec.Reversible}) // no origin: it is no task
 	var pg *pgconn.PgError
 	if errors.As(err, &pg) && pg.Code == "23505" { // another assistant on the store made it a moment ago
 		return Todo{ID: id, Title: title}, nil
@@ -171,52 +163,17 @@ func (s *Service) questionTodo(ctx context.Context, ix proto.Interaction, notes 
 	if err != nil {
 		return Todo{}, err
 	}
-	if _, queued, _ := s.laterQueue(ctx, id, ix.MachineID, ix.SessionID, questionLine(ix), time.Now()); !queued {
+	if _, queued, _ := s.laterQueue(ctx, id, ix.MachineID, ix.SessionID, prompts.QuestionLine(ix), time.Now()); !queued {
 		s.logf("ask_user %s: to-do %s is not in the briefing's queue (it is full or can't be written)", ix.ID, id)
 	}
 	s.logf("ask_user %s: now to-do %s", ix.ID, id)
 	return t, nil
 }
 
-// questionLine is what a briefing row quotes of ix: its questions.
-func questionLine(ix proto.Interaction) string {
-	var qs []string
-	for _, q := range ix.Questions {
-		qs = append(qs, strings.TrimSpace(q.Question))
-	}
-	return strings.Join(qs, " / ")
-}
-
 // askTodoNotes are the notes of the to-do ix becomes, in the owner's language: where and when it was asked, each question
 // with its options as written (so a "(Recommended)" stays), and how to answer.
 func (s *Service) askTodoNotes(ctx context.Context, ix proto.Interaction) string {
-	l := s.lang(ctx)
-	var b strings.Builder
-	b.WriteString(i18n.T(l, "assistant-ask_todo.notes_asked", i18n.Args{"conversation": ix.SessionTitle,
-		"when": ix.CreatedAt.In(s.location(ctx)).Format("01-02 15:04")}))
-	for _, q := range ix.Questions {
-		b.WriteString("\n\n")
-		if len(ix.Questions) > 1 {
-			b.WriteString(i18n.T(l, "assistant-ask_todo.notes_question", i18n.Args{"question": strings.TrimSpace(q.Question)}))
-			b.WriteString("\n")
-		}
-		key := "assistant-ask_todo.notes_options"
-		if q.MultiSelect {
-			key = "assistant-ask_todo.notes_options_multi"
-		}
-		b.WriteString(i18n.T(l, key))
-		for _, o := range q.Options {
-			b.WriteString("\n")
-			if d := strings.TrimSpace(o.Description); d != "" {
-				b.WriteString(i18n.T(l, "assistant-ask_todo.notes_option_described", i18n.Args{"label": strings.TrimSpace(o.Label), "description": d}))
-			} else {
-				b.WriteString(i18n.T(l, "assistant-ask_todo.notes_option", i18n.Args{"label": strings.TrimSpace(o.Label)}))
-			}
-		}
-	}
-	b.WriteString("\n\n")
-	b.WriteString(i18n.T(l, "assistant-ask_todo.notes_how"))
-	return b.String()
+	return prompts.AskTodoNotes(s.lang(ctx), s.location(ctx), ix)
 }
 
 // ---- the records ----
@@ -335,6 +292,7 @@ func (s *Service) claimAskTodoChecked(ctx context.Context, id string, answered, 
 		return askTodo{}, false, err
 	}
 	s.snapshotStale() // the turn the answer starts must not read "still waiting for the user's call"
+	s.directionTreeSoon()
 	return prev, true, nil
 }
 
@@ -351,6 +309,7 @@ func (s *Service) settleAskClaim(ctx context.Context, id string, sent bool) {
 		if err := s.saveAskTodosLocked(ctx); err != nil {
 			s.logf("ask_user to-do %s: save: %v", id, err)
 		}
+		s.directionTreeSoon()
 	}
 }
 
@@ -514,33 +473,20 @@ func (s *Service) askTodoClosed(ctx context.Context, id, title string) {
 	}()
 }
 
+// ownerDoneTodo closes through the normal owner edit path and returns store/validation failures to confirm retries.
+func (s *Service) ownerDoneTodo(ctx context.Context, id, reason string) error {
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return err
+	}
+	done := true
+	_, err := s.editTodo(ctx, id, db.TodoEdit{Done: &done, DoneReason: &reason})
+	return err
+}
+
 // closeAskTodo closes to-do id once its question's answer went to the conversation, as the owner's PATCH done would.
 func (s *Service) closeAskTodo(ctx context.Context, id string) {
-	s.todos.writing.Lock()
-	cur, ok := s.todoNow(id)
-	if !ok || cur.DoneAt != nil {
-		s.todos.writing.Unlock()
-		return
-	}
-	now := time.Now().UTC()
-	var row *db.TodoRow
-	if st := s.todoDB(); st != nil {
-		done := true
-		var err error
-		if row, err = st.UpdateTodo(ctx, id, nil, nil, &done, now); err != nil {
-			s.todos.writing.Unlock()
-			s.logf("ask_user to-do %s: close: %v", id, err)
-			return
-		}
-	} else {
-		row = &db.TodoRow{ID: cur.ID, Title: cur.Title, Notes: cur.Notes, DoneAt: &now, CreatedAt: cur.CreatedAt, UpdatedAt: now,
-			Origin: cur.Origin, PlanID: cur.PlanID, Quiet: cur.Quiet, ReopenedAt: cur.ReopenedAt}
-		cur.keepPlan(row)
-	}
-	_, doneKeys, applied := s.setTodoRow(id, *row, nil)
-	s.todos.writing.Unlock()
-	if applied {
-		s.todoRowSet(ctx, doneKeys)
+	if err := s.ownerDoneTodo(ctx, id, ""); err != nil {
+		s.logf("ask_user to-do %s: close: %v", id, err)
 	}
 }
 

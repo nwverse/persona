@@ -219,6 +219,7 @@ private fun PersonaRootContent(
                                 reconnect = displayed.connection::reconnect,
                             )
                         }
+                        val displayedAssistant by displayed.assistant.assistant.collectAsStateWithLifecycle()
                         CompositionLocalProvider(
                             LocalConnectionDetails provides connectionDetails,
                             persona.core.designsystem.LocalPersonaDesign provides if (demo) persona.core.designsystem.PersonaDesign.Default else persona.core.designsystem.LocalPersonaDesign.current,
@@ -232,12 +233,18 @@ private fun PersonaRootContent(
                             persona.feature.inbox.LocalTranslator provides if (demo) null else persona.feature.inbox.LocalTranslator.current,
                             // A reply's ```persona-view / ```persona-card drawn with the extensions' components (#1851).
                             persona.core.designsystem.LocalViewBlocks provides persona.feature.settings.PersonaViewBlocks.blocks,
+                            persona.core.designsystem.LocalAssistantVisualSettings provides persona.core.designsystem.AssistantVisualSettings(
+                                intelligentUiV1 = displayedAssistant.intelligentUiV1Enabled,
+                                density = displayedAssistant.effectiveVisualAnswersDensity,
+                            ),
                         ) {
                             SavedPromptsHost(displayed.savedPromptsConnection) {
                                 StarredMessagesHost(displayed.savedPromptsConnection) {
                                     OverviewPreferencesHost(displayed.savedPromptsConnection, displayed.identity) {
                                         WorkspaceBoardHost(displayed.savedPromptsConnection, displayed.identity) {
-                                            PersonaShell(displayed, openNavigation, services.copy(connection = displayed.connection, sessions = displayed.sessions, demo = displayed.demo != null), remember(shell) { AppShellHost(shell) })
+                                            CompareRunsHost(displayed) {
+                                                PersonaShell(displayed, openNavigation, services.copy(connection = displayed.connection, sessions = displayed.sessions, demo = displayed.demo != null), remember(shell) { AppShellHost(shell) })
+                                            }
                                         }
                                     }
                                 }

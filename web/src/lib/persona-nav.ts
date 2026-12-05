@@ -29,7 +29,8 @@ export function sidebarActiveKey(route: Route, main?: string, from?: string): st
     case "track":
       return spaceNavKey(r.slug);
     case "history":
-      return r.origin ? `auto:${r.origin}` : "history";
+      // /history/archived is the All chats page's own Archived view (#21060), not an automatic-origin group.
+      return !r.origin || r.origin === "archived" ? "history" : `auto:${r.origin}`;
     case "machine":
       return "machines";
     case "agents":
@@ -108,6 +109,6 @@ export function routeAfterSwitch(route: Route): Route | null {
  * Settings' editors, which pick their own target; the rest are no assistant's (the health space, Messages, the terminals).
  */
 export function reopensOnSwitch(route: Route): boolean {
-  return route.name === "history" || route.name === "profile" || route.name === "routines" || route.name === "notifications" || route.name === "kb"
+  return route.name === "history" || route.name === "profile" || route.name === "routines" || route.name === "kb"
     || (route.name === "extension" && !moduleExtensionAt(route.extension));
 }

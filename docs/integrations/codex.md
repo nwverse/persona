@@ -1,5 +1,46 @@
 # Codex support
 
+## Windows read-only task tools
+
+Windows AF_UNIX stream connections require `FILE_WRITE_DATA` on the socket
+object. A Codex read-only sandbox therefore cannot connect to `node.sock`, even
+when its permissions profile enables network access. Codex 0.173.0 also fails
+to apply an exact writable-file exception to an AF_UNIX reparse point.
+
+The Windows node grants non-inheriting connection access on `node.sock` alone to
+the read-only capability from each local, active Codex home's `cap_sid` and the
+Codex sandbox group. It opens and verifies the AF_UNIX reparse point itself;
+parent directories and project ACLs remain unchanged. Capability discovery runs
+asynchronously and excludes historical home inventories and UNC paths.
+
+Before interpreting any request, the node obtains the kernel peer PID and reads
+its restricted-token SIDs. Any restricted token, including an unknown or stale
+capability, can
+call only `report_to_supervisor`, `task_spawn`, `todo_decisions`, and
+`todo_decision_add`. HTTP, hooks, tunnels and other local node commands remain
+unavailable to that token. This boundary applies to all Windows restricted tokens,
+including workspace-write tokens that can already reach the socket. Unrestricted
+tokens and other platforms retain the existing protocol.
+The peer must descend from the discovered Codex process for the same pane and
+thread, with a matching process start mark. Caller-supplied identity fields and
+environment variables cannot establish ownership. Hub task and guest checks still
+apply. A failed peer/token query fails closed. Standby closes restricted or unverifiable
+Windows connections before accepting any protocol, including when it inherits a
+retained socket with a previously granted capability.
+
+New Windows read-only launches use the local Codex CLI, preserving the selected
+model, effort and permissions profile. They skip shared thread preparation and
+request `--no-daemon` when the executable advertises it. Explicit `--remote`
+read-only launches are refused before creating a terminal; start a new session
+with a local launcher. Existing shared-daemon sessions need a new local session.
+Other permission modes and platforms keep their existing launch behavior.
+
+The first sandbox command may create `cap_sid` after node startup. Coordination
+tool calls retry the same socket for up to five seconds while its ACL refreshes.
+A recreated socket receives the same exact-object grant on the next refresh.
+The opt-in `codexreadonlylive` test uses a real Codex Windows sandbox and an
+isolated node with a fake supervisor, including project write denial. It makes
+no model or live-hub calls.
 Agent renames use `thread/name/set` on a connected app-server for that Codex home, or `/rename` in a live terminal.
 They never write Claude's `custom-title` records into a Codex rollout. Worktree display names are separate host metadata.
 
@@ -659,7 +700,7 @@ Codex has no terminal hook that can answer on its behalf ("Research" below), so 
 
 Before answering, the node restores the TUI to an answerable state. If it cannot, it presses nothing and reports the reason to the answering user (same error codes as messaging: `input_draft` / `dialog_open` / `prompt_changed`).
 
-Codex 0.166's model/path/warning footer is not draft text, even without a blank separator or shortcuts row.
+Codex 0.166's model/path/warning footer is not draft text, even without a blank separator or shortcuts row. Codex 0.174 frames the composer between column-0 horizontal rules (`────`) above an indented or column-0 model/path status bar and optional footer hints; the screen parser treats the bottom rule as the draft boundary and reads active-turn queue hints from the recognized footer without matching conversation history or pickers.
 The blinking `[ . ]` / `[ ! ] Action Required | ` title prefix is also status, not part of the thread name. A named
 pane that cannot be identified uses neither a stale pane binding nor directory-based rollout guessing.
 The session id herdr reports for the pane stands under such a title while `session_index.jsonl` has no name for that
@@ -694,9 +735,21 @@ Even an exact match with earlier assistant text does not authorize submitting a 
 cannot prove ownership or that an earlier message was not already delivered. App-server and Botmux sends retain their
 own receipt paths; Botmux has no readable terminal composer.
 
+On Windows the terminal (ConPTY, under Orca and herdr alike) hands Codex a paste as key presses, and Codex gathers
+them into one paste only once they stop coming: an Enter among them goes into the paste instead of submitting it. The
+hosts' prompt presses Enter on a timer (150 ms plus 10 ms a line, at most 1 s), which a long message outlasts: a
+15-line message sat in the box unsent (#19710). So there a message to a Codex in a terminal goes in as its first
+message does: one bracketed paste, then one Enter once two looks in a row show it in the box: the text, or
+`[Pasted Content N chars]` chips adding up to it, or, in a box too short for it (Codex then shows its last rows), its
+end over at least 8 rows; a paste's end shows only once all of it is in. Orca's screen has no blank rows and Codex
+hides `? for shortcuts` while its box holds text, so the status row reads as the draft's last row; it is set aside only
+when everything above it is the message. A box that does not show the message within 2 seconds plus 2 ms a character
+(at most 30 seconds) gets no Enter, and the send is `delivered: "unknown"`. The confirmation above follows as before.
+Elsewhere the host's prompt goes in unchanged (`server/internal/node/codex_windows_send.go`).
+
 ### Tests
 
-- Unit tests: `screen/codex_test.go` (recorded screens, 0.153.4 / 0.163.0, `screen/testdata/codex-*`), `transcript/codexask_test.go` (rollout recognition, both schemas,
+- Unit tests: `screen/codex_test.go` (recorded screens, 0.153.4 / 0.163.0 / 0.174.0, `screen/testdata/codex-*`), `transcript/codexask_test.go` (rollout recognition, both schemas,
   partial answers, direct typing, old desktop replies, TRAE CLI), `node/codexask_test.go` (keys and input for every UI state on fake herdr, no keys on refusal),
   `node/codex_submit_test.go` (terminal submission confirmation, uncertain outcomes, retry deduplication and matching-draft preservation),
   `hub/codexcards_test.go` (list additions / removals, restoring cards after failed answers, silent reconnect, push titles).

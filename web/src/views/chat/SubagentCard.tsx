@@ -17,12 +17,14 @@ import type { Item, Subagent, TaskNote } from "../../lib/types";
 import { tsMs, workDuration, type AgentStatus, type ToolStep, type WorkLineStyle } from "../../lib/work-groups";
 import { agentName } from "../../lib/agent-kind";
 import { Collapse, cx, Spinner } from "../../ui/atoms";
+import { DisclosureButton } from "../../ui/Disclosure";
 import { Icon } from "../../ui/icons";
 import { useClamped } from "../../ui/use-clamped";
 import { useChatContext } from "./chat-context";
 import { useExpanded } from "./expanded";
 import { isHandbackText } from "./FoldedReport";
 import { useFullText } from "./FullText";
+import { liveToolLabel } from "../../lib/live-action";
 import { StepTelemetry } from "./StepTelemetry";
 import { ModelChip, RunningFor, TaskCard } from "./TaskCard";
 
@@ -199,8 +201,9 @@ function SubagentCardView({
   const meta = subagent !== undefined ? (subagent ?? undefined) : subagentFor(resolvedSubagents ?? [], use);
   const running = status === "running";
   const description = typeof inp.description === "string" ? inp.description : "";
+  const summary = typeof inp.toolSummary === "string" ? inp.toolSummary : description;
   const prompt = typeof inp.prompt === "string" ? inp.prompt : "";
-  const title = compactText(description || (meta ? subagentTitle(meta) : "") || prompt, 96) || t("chat-subagentcard.untitled_task");
+  const title = running ? liveToolLabel(use) : compactText(summary || (meta ? subagentTitle(meta) : "") || prompt, 96) || t("chat-subagentcard.untitled_task");
   const notes = controlledNotes ?? (use.tool_use_id ? resolvedTasks?.notes.get(use.tool_use_id) : undefined);
   const reportsList = controlledReports ?? (use.tool_use_id ? resolvedTasks?.reports.get(use.tool_use_id) : undefined);
   const reports = reportsList ?? [];
@@ -245,7 +248,9 @@ function SubagentCardView({
       <Collapse open={open} lazy>
         <div className="mt-2 border-l-2 border-tool-rail pl-3 text-[13px] leading-5 text-ink-2" data-subagent-details>
           <StepTelemetry items={stepItems} durationMs={tookMs} className="mb-1.5" />
-          {(prompt || description) && <p className="mb-1" data-subagent-prompt>{compactText(prompt || description, 260)}</p>}
+          {summary && prompt && summary !== prompt && <p className="mb-1 whitespace-pre-wrap [overflow-wrap:anywhere]">{summary}</p>}
+          {(prompt || summary) && <p className="mb-1 whitespace-pre-wrap [overflow-wrap:anywhere]" data-subagent-prompt>{prompt || summary}</p>}
+          {open && <SubagentArguments input={inp} />}
           <SubagentResult
             item={resultItem(result, reports)}
             fallback={running ? "" : reportOf(result, notes) || agentSummary(result, meta)}
@@ -271,6 +276,12 @@ function SubagentCardView({
       </Collapse>
     </TaskCard>
   );
+}
+
+function SubagentArguments({ input }: { input: Record<string, unknown> }) {
+  const { toolSummary, description, prompt: _prompt, ...args } = input;
+  if (typeof toolSummary === "string" && description !== toolSummary && description !== undefined) args.description = description;
+  return Object.keys(args).length > 0 ? <pre className="m-0 whitespace-pre-wrap [overflow-wrap:anywhere]">{JSON.stringify(args, null, 2)}</pre> : null;
 }
 
 function useControlledFullText(
@@ -393,9 +404,7 @@ function SubagentResultView({ item, fallback, fullText, fullMore }: { item: Item
     <div className="mb-1" data-subagent-summary data-items={item?.id}>
       <p ref={clamp.ref} className={cx("whitespace-pre-wrap [overflow-wrap:anywhere]", !whole && "line-clamp-4")}>{text}</p>
       {(clamp.cut || whole) && (
-        <button type="button" aria-expanded={whole} onClick={() => setWhole((w) => !w)} className="rounded-full text-[12px] text-accent-ink hover:underline">
-          {whole ? t("chat-subagentcard.hide_full_result") : t("chat-subagentcard.show_full_result")}
-        </button>
+        <DisclosureButton kind="full" open={whole} onToggle={() => setWhole((w) => !w)} className="-ml-2 self-start" />
       )}
       {fullMore}
     </div>

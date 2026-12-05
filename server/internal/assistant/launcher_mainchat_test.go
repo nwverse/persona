@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_launcher
+
 package assistant
 
 import (
@@ -10,46 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// The machine of these tests lists plain claude, a ~/.zshrc Codex alias, a Paseo provider, a runtime that runs the
-// assistant, TRAE CLI, and the managed launchers: one Claude, one Codex.
-func mainChatFixture(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.launcherList = []proto.Launcher{
-		{Name: "claude"},
-		{Name: "cx", Agent: "codex"},
-		{Name: "cc-relay", Source: "paseo"},
-		{Name: "agy-rt", Source: "agy", Agent: "agy", Assistant: true},
-		{Name: "traex", Agent: "traex", BaseURL: "(traex)"},
-	}
-	s := newTestService(t, f)
-	putLaunchers(t, s,
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: "https://gw.example", Model: "m1"}},
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "codex-gw", Agent: "codex", BaseURL: "https://gw.example/v1", Model: "gpt"}})
-	return s, f
-}
-
-func pickerNames(t *testing.T, s *Service, purpose string) []string {
-	t.Helper()
-	r := request(s, "GET", "/api/v1/machines/server/launchers?purpose="+purpose, "")
-	if r.Code != 200 {
-		t.Fatalf("%s: %d %s", purpose, r.Code, r.Body.String())
-	}
-	var out struct {
-		Launchers []ConfiguredLauncher `json:"launchers"`
-	}
-	if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil {
-		t.Fatal(err)
-	}
-	var names []string
-	for _, l := range out.Launchers {
-		names = append(names, l.Name)
-	}
-	return names
-}
 
 // The main chat's menu offers only what a message can run on; New Agent's keeps every launcher the machine starts.
 func TestMainChatPickerListsOnlyWhatRunsTheAssistant(t *testing.T) {
@@ -158,6 +123,7 @@ func TestMainChatPickerRetryUsesNodeSnapshot(t *testing.T) {
 
 func TestMainChatPickerUsesKnownProvidersDuringShellTimeout(t *testing.T) {
 	s, f := mainChatFixture(t)
+	advance := launcherListTestClock(s)
 	putLaunchers(t, s, storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", Model: "m1", OwnService: "skip"}})
 	old := launcherSyncTimeout
 	launcherSyncTimeout = 50 * time.Millisecond
@@ -198,6 +164,12 @@ func TestMainChatPickerUsesKnownProvidersDuringShellTimeout(t *testing.T) {
 	if ownServiceReads != 1 {
 		t.Fatalf("cold picker made %d own-service reads, want 1 even on an older node", ownServiceReads)
 	}
+	// The timed-out read is remembered for launcherlist.FailureTTL (#22271, #22409): a picker inside that window answers at
+	// once with what it knows, though the shell answers again, and the first picker past it asks the shell again.
+	if got := pickerNames(t, s, "assistant"); !slices.Equal(got, []string{"gw"}) {
+		t.Fatalf("picker inside the failure window = %v", got)
+	}
+	advance(launcherlist.FailureTTL)
 	if got := pickerNames(t, s, "assistant"); !slices.Equal(got, []string{"cached-alias", "connected-runtime", "gw"}) {
 		t.Fatalf("picker with live runtime = %v", got)
 	}
@@ -214,6 +186,7 @@ func TestMainChatPickerUsesKnownProvidersDuringShellTimeout(t *testing.T) {
 	f.slowLaunchers = nil
 	f.zshrc["server"] = []proto.Launcher{{Name: "live-alias", Source: "zshrc"}}
 	f.mu.Unlock()
+	advance(launcherlist.FailureTTL) // past the timed-out read's failure window
 	if got := pickerNames(t, s, "assistant"); !slices.Equal(got, []string{"live-alias", "gw"}) {
 		t.Fatalf("picker after shell recovery = %v", got)
 	}

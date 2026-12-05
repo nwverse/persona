@@ -37,6 +37,7 @@ type codexRegistry struct {
 	mu                sync.Mutex
 	index             codexHomeIndex
 	paneReads         codexPaneReads
+	assistantMisses   *lru[string, codexAssistantMiss]
 	lastRows          map[string]proto.Session // immutable last observations, reused when their home is inaccessible
 	listSeq, savedSeq uint64
 	config            proto.CodexConfig
@@ -80,13 +81,14 @@ type codexSource struct{ home, thread, path string }
 
 func newCodexRegistry() *codexRegistry {
 	return &codexRegistry{
-		threads:     map[string]codexSource{},
-		remotes:     map[string]*codexRemote{},
-		remoteDiags: map[string]codexRemoteDiag{},
-		scan:        scanCodexProcesses,
-		checked:     scanCodexProcessesChecked,
-		kick:        make(chan struct{}, 1),
-		reconnect:   make(chan struct{}, 1),
+		assistantMisses: newLRU[string, codexAssistantMiss](4096),
+		threads:         map[string]codexSource{},
+		remotes:         map[string]*codexRemote{},
+		remoteDiags:     map[string]codexRemoteDiag{},
+		scan:            scanCodexProcesses,
+		checked:         scanCodexProcessesChecked,
+		kick:            make(chan struct{}, 1),
+		reconnect:       make(chan struct{}, 1),
 	}
 }
 
@@ -281,6 +283,27 @@ func (n *Node) registerCodex(home, thread, path string) string {
 		return ""
 	}
 	return n.registerCanonicalCodex(canonicalCodexHome(home, n.home), thread, path)
+}
+
+func (n *Node) registerCodexAssistant(home, thread, path string) string {
+	if !rolloutUUID(thread) || path != "" && !codexAssistantRolloutIn(home, path) {
+		return ""
+	}
+	id := n.registerCanonicalCodex(home, thread, path)
+	if id == "" {
+		return ""
+	}
+	r := n.codices
+	r.mu.Lock()
+	discovered := !slices.Contains(r.config.Homes, home)
+	if discovered {
+		r.config.Homes = append(r.config.Homes, home)
+	}
+	r.mu.Unlock()
+	if discovered {
+		n.rememberCodex()
+	}
+	return id
 }
 
 // registerCanonicalCodex is registerCodex for a home canonicalCodexHome already resolved: the loops that register every
@@ -730,8 +753,7 @@ type codexListPass struct {
 	desktop          map[string]bool          // Codex home → codexDesktopBusAvailable
 	desktopQueue     map[string]string        // Codex home → queue CLI, including a missing route
 	desktopRun       map[string]bool          // Codex home → desktop App process or bus running
-	own              string                   // assistantProject, once ownSet
-	ownSet           bool
+	persona          *ownPersona              // ownPersonaOf, once asked (#22961)
 	// runtimes is the runtime session each Codex thread is listed as (thread → session, runtimecodex.go): the list
 	// has that session's row, so the thread's own is left out and its subagents hang off the session.
 	runtimes map[string]codexClaim
@@ -935,14 +957,16 @@ func (p *codexListPass) knownNonTraexAgent(id string) bool {
 	return kind != "" && kind != traexAgent
 }
 
-func (p *codexListPass) assistantProject(n *Node) string {
+// ownPersona is n.ownPersonaOf, built once per pass (it follows links).
+func (p *codexListPass) ownPersona(n *Node) ownPersona {
 	if p == nil {
-		return n.assistantProject()
+		return n.ownPersonaOf()
 	}
-	if !p.ownSet {
-		p.own, p.ownSet = n.assistantProject(), true
+	if p.persona == nil {
+		o := n.ownPersonaOf()
+		p.persona = &o
 	}
-	return p.own
+	return *p.persona
 }
 
 func (n *Node) lastCodexRow(id string) (proto.Session, bool) {

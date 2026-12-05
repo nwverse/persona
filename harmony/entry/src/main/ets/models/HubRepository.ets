@@ -1,4 +1,14 @@
-import { interactionResolution } from './InteractionDecision';
+import {
+  interactionHasEditableText,
+  interactionHasSenderOptions,
+  interactionRawData,
+  interactionResolution,
+  SECRET_HANDOFF_REFUSED_CODE,
+  SECRET_HANDOFF_TOOL,
+  SECRET_RUN_ENV_REFUSED_CODE,
+  SECRET_RUN_TOOL,
+  secretResolveFeaturesHeader
+} from './InteractionDecision';
 import { util } from '@kit.ArkTS';
 import { HubTransport, EndpointConfig, HttpFailure } from '../platform/HubTransport';
 import { ResourceRow, Wire, ChatMessage, Decision, DecisionField, SessionLauncher, SessionModelCatalog } from './Wire';
@@ -6,12 +16,21 @@ import { ResourceRow, Wire, ChatMessage, Decision, DecisionField, SessionLaunche
 import { LocalStore } from '../platform/LocalStore';
 import { MutationStore, MutationRecord } from './MutationStore';
 
+const REPO_FEED_FULL_FEATURE: string = 'feed_full';
+const HUB_SWITCH_SEND_WAIT_MS: number = 510000;
+
 export function segment(value: string): string { return encodeURIComponent(value); }
 
 function completeSessionRow(row: Record<string, Object>): boolean {
   if (!Wire.text(row, 'id') && !Wire.text(row, 'session_id')) return false;
   if (row['undelivered'] === undefined || row['undelivered'] === null) return true;
   return Array.isArray(row['undelivered']) && Wire.rows(row, 'undelivered').every((item: Record<string, Object>) => !!Wire.text(item, 'id'));
+}
+
+export interface HttpCallHeadersResponse {
+  status: number;
+  data: Record<string, Object>;
+  headers: Record<string, string>;
 }
 
 export class HubRepository {
@@ -28,17 +47,90 @@ export class HubRepository {
     this.transport = transport || new HubTransport(config); this.owner = config.managerId; this.changed = changed; this.defaultOwner = defaultOwner;
     if (local) this.mutations = MutationStore.shared(local, JSON.stringify([config.hubId, config.managerId]));
   }
+  private propagateCallFailure(error: Object): Error {
+    if (error instanceof HttpFailure) {
+      if (error.status !== 409) return error;
+      if (error.rawBody) {
+        const parsed = Wire.parse(error.rawBody);
+        const bodyMsg = Wire.text(parsed, 'user_message') || Wire.text(parsed, 'error') || Wire.text(parsed, 'message');
+        if (!error.userMessage && bodyMsg) {
+          return new HttpFailure(error.status, error.code, error.resultUnknown, error.resultPending, bodyMsg,
+            error.requestId, error.todoId, error.todoTitle, error.todoUrl, error.rawBody);
+        }
+        return error;
+      }
+      const errRec = error as Object as Record<string, Object>;
+      const flatKeys: string[] = [];
+      const flatVals: Object[] = [];
+      for (const k of ['code', 'reason', 'message', 'occupant', 'program', 'title', 'occupant_session_id', 'working', 'close_token']) {
+        if (errRec[k] !== undefined) {
+          flatKeys.push(k);
+          flatVals.push(errRec[k]);
+        }
+      }
+      if (flatKeys.length > 0) {
+        const synthesizedBody = JSON.stringify(Wire.payload(flatKeys, flatVals));
+        const msg = error.userMessage || Wire.text(errRec, 'message');
+        return new HttpFailure(409, error.code, error.resultUnknown, error.resultPending, msg,
+          error.requestId, error.todoId, error.todoTitle, error.todoUrl, synthesizedBody);
+      }
+      return error;
+    }
+    const rec = error as Record<string, Object>;
+    if (rec && Wire.number(rec, 'status') === 409) {
+      const code = Wire.text(rec, 'code', 'agent_busy');
+      const rawBody = Wire.text(rec, 'rawBody');
+      const msg = Wire.text(rec, 'userMessage', Wire.text(rec, 'user_message', Wire.text(rec, 'error', Wire.text(rec, 'message'))));
+      if (rawBody) {
+        return new HttpFailure(409, code, false, false, msg, '', '', '', '', rawBody);
+      }
+      const keys: string[] = ['code'];
+      const vals: Object[] = [code];
+      for (const k of ['reason', 'occupant', 'program', 'title', 'occupant_session_id', 'working', 'close_token']) {
+        if (rec[k] !== undefined) {
+          keys.push(k);
+          vals.push(rec[k]);
+        }
+      }
+      if (msg) {
+        keys.push('message');
+        vals.push(msg);
+      }
+      return new HttpFailure(409, code, false, false, msg, '', '', '', '', JSON.stringify(Wire.payload(keys, vals)));
+    }
+    return new HttpFailure(0, 'result_unknown', true);
+  }
+
   async call(path: string, method: string = 'GET', body: Record<string, Object> = {}, op: string = '', admit?: () => boolean, completedAsAck: boolean = false,
     acknowledged?: (result: Record<string, Object>) => boolean, emptyRequest: boolean = false,
-    messageRequestBytes?: number, extraHeaders?: Record<string, string>): Promise<Record<string, Object>> {
+    messageRequestBytes?: number, extraHeaders?: Record<string, string>, customTimeout?: number): Promise<Record<string, Object>> {
     const payload=method==='GET' || emptyRequest && !Object.keys(body).length ? '' : JSON.stringify(body);
     const catalogRead = method === 'GET' && /^\/api\/v1\/machines\/[^/]+\/launchers\/[^/]+\/models(?:\?|$)/.test(path);
     // An earlier transcript page can make the Hub read a long file from the computer; it is prefetched, so waiting is unseen.
     const historyRead = method === 'GET' && /^\/api\/v1\/sessions\/[^?]+\/items\?(?:[^#]*&)?before_seq=/.test(path);
-    const timeout = catalogRead ? 75000 : historyRead ? 30000 : method === 'POST' && (path === '/api/v1/sessions' || path.endsWith('/takeover')) ? 110000 : undefined;
+    const timeout = customTimeout !== undefined ? customTimeout
+      : catalogRead ? 75000 : historyRead ? 30000
+      : method === 'POST' && (path === '/api/v1/sessions' || path.endsWith('/takeover')) ? 110000
+      : method === 'POST' && path.endsWith('/fork') ? 100000 : undefined;
     if (method === 'GET' || !this.mutations) {
       if (admit && !admit()) throw new HttpFailure(0, 'request_updated', false);
-      const result = Wire.parse(await this.transport.request(path, method, payload, op, messageRequestBytes, timeout, extraHeaders));
+      let result: Record<string, Object>;
+      try {
+        result = Wire.parse(await this.transport.request(path, method, payload, op, messageRequestBytes, timeout, extraHeaders));
+      } catch (error) {
+        if (error instanceof HttpFailure && error.status !== 409) throw error;
+        const normalized = this.propagateCallFailure(error as Object);
+        if (normalized instanceof HttpFailure && normalized.code === 'result_unknown' && !(error instanceof HttpFailure)) {
+          throw error as Error;
+        }
+        throw normalized;
+      }
+      if (method !== 'GET') {
+        const state = Wire.text(result, 'state');
+        if (state === 'pending' || state === 'unknown' || Wire.text(result, 'delivered') === 'unknown') {
+          throw new HttpFailure(202, 'result_unknown', true, state === 'pending', '', '', '', '', '', JSON.stringify(result));
+        }
+      }
       if (acknowledged && !acknowledged(result)) throw new HttpFailure(0, 'result_unknown', true);
       return result;
     }
@@ -49,7 +141,8 @@ export class HubRepository {
       const result = Wire.parse(await this.transport.request(path, method, payload, record.id, messageRequestBytes, timeout, extraHeaders));
       const state = Wire.text(result, 'state');
       if (state === 'pending' || state === 'unknown' || Wire.text(result, 'delivered') === 'unknown') {
-        pendingReceipt = state === 'pending'; await this.mutations.finish(record, pendingReceipt ? 'pending' : 'unknown'); throw new HttpFailure(202, 'result_unknown', true, pendingReceipt);
+        pendingReceipt = state === 'pending'; await this.mutations.finish(record, pendingReceipt ? 'pending' : 'unknown');
+        throw new HttpFailure(202, 'result_unknown', true, pendingReceipt, '', '', '', '', '', JSON.stringify(result));
       }
       if (acknowledged && !acknowledged(result)) throw new HttpFailure(0, 'result_unknown', true);
       await this.mutations.finish(record, 'done'); return result;
@@ -57,9 +150,29 @@ export class HubRepository {
       if (completedAsAck && record.state === 'done') return Wire.payload(['state'], ['done']);
       if (record.state === 'pending' && !pendingReceipt) await this.mutations.finish(record, error instanceof HttpFailure && error.resultPending ? 'pending' : error instanceof HttpFailure && !error.resultUnknown ? 'failed' : 'unknown');
       if (completedAsAck && record.state === 'done') return Wire.payload(['state'], ['done']);
-      if (error instanceof HttpFailure) throw error;
-      throw new HttpFailure(0, 'result_unknown', true);
+      throw this.propagateCallFailure(error as Object);
     } finally { this.changed(); }
+  }
+  async callWithHeaders(
+    path: string,
+    method: string = 'GET',
+    body: Record<string, Object> = {},
+    op: string = '',
+    extraHeaders?: Record<string, string>,
+    allowNotModified: boolean = true
+  ): Promise<HttpCallHeadersResponse> {
+    const verb = method.toUpperCase();
+    const payload = verb === 'GET' || !Object.keys(body).length ? '' : JSON.stringify(body);
+    if (verb === 'GET' && typeof this.transport.requestWithResponse === 'function') {
+      const res = await this.transport.requestWithResponse(path, verb, payload, op, allowNotModified, undefined, extraHeaders);
+      return {
+        status: res.status,
+        data: res.status === 304 ? {} : Wire.parse(res.body),
+        headers: res.headers
+      };
+    }
+    const data = await this.call(path, verb, body, op, undefined, false, undefined, false, undefined, extraHeaders);
+    return { status: 200, data, headers: {} };
   }
   async requestDirect(
     path: string,
@@ -178,9 +291,35 @@ export class HubRepository {
     rows.forEach((row: ResourceRow) => row.path = kind); return rows;
   }
   async conversations(): Promise<ResourceRow[]> { return this.list('/api/v1/assistant', 'conversations', 'conversation'); }
-  async newConversation(main: boolean, op: string): Promise<ResourceRow> {
-    const data = await this.call('/api/v1/assistant/conversations', 'POST', Wire.payload(['main', 'prompt'], [main, '']), op);
-    const row = ResourceRow.from(Wire.object(data, 'session'), 'conversation'); row.session = row.id; row.manager = this.owner; return row;
+  async newConversation(main: boolean, op: string, machineId: string = ''): Promise<ResourceRow> {
+    const body = Wire.payload(['main', 'prompt'], [main, '']);
+    const cleanMachine = (machineId || '').trim();
+    if (cleanMachine) body['machine_id'] = cleanMachine;
+    const data = await this.call('/api/v1/assistant/conversations', 'POST', body, op);
+    const row = ResourceRow.from(Wire.object(data, 'session'), 'conversation');
+    if (cleanMachine && !row.machine) row.machine = cleanMachine;
+    row.session = row.id; row.manager = this.owner; return row;
+  }
+  async assistantLeaders(): Promise<Record<string, Object>> {
+    return this.call('/api/v1/assistant/leaders');
+  }
+  async switchConversationsBatch(body: Record<string, Object>, op: string = ''): Promise<Record<string, Object>> {
+    return this.call('/api/v1/assistant/conversation-switches', 'POST', body, op);
+  }
+  async prepareClaudeTakeover(machineId: string, sessionId: string, admit?: () => boolean): Promise<Record<string, Object>> {
+    return this.call('/api/v1/machines/' + segment(machineId) + '/claude/' + segment(sessionId) + '/takeover', 'GET', {}, '', admit);
+  }
+  async commitClaudeTakeover(machineId: string, sessionId: string, token: string, confirmStop: boolean, admit?: () => boolean): Promise<Record<string, Object>> {
+    const path = '/api/v1/machines/' + segment(machineId) + '/claude/' + segment(sessionId) + '/takeover';
+    return this.call(path, 'POST', Wire.payload(['token', 'confirm_stop'], [token, confirmStop]), '', admit, false,
+      (reply: Record<string, Object>): boolean => !!Wire.text(Wire.object(reply, 'session'), 'session_id') &&
+        Wire.text(Wire.object(reply, 'session'), 'machine_id', machineId) === machineId);
+  }
+  async forkSession(machineId: string, sessionId: string, at: string = '', side: boolean = false, admit?: () => boolean, op: string = ''): Promise<Record<string, Object>> {
+    const body: Record<string, Object> = {};
+    if (at.trim()) body['at'] = at.trim();
+    if (side) body['side'] = true;
+    return this.call('/api/v1/sessions/' + segment(machineId) + '/' + segment(sessionId) + '/fork', 'POST', body, op, admit, false, undefined, false, undefined, undefined, 100000);
   }
   async resource(row: ResourceRow): Promise<ResourceRow> {
     if (row.kind === 'knowledge_hit') return row;
@@ -207,29 +346,98 @@ export class HubRepository {
   async feed(row: ResourceRow): Promise<Record<string, Object>> {
     return this.call('/api/v1/sessions/' + segment(row.machine) + '/' + segment(row.session || row.id) + '/items?lines=80&fold_work=1&lazy_images=1');
   }
-  async cards(row: ResourceRow): Promise<Record<string, Object>> { return this.call('/api/v1/assistant/conversations/' + segment(row.id) + '/feed'); }
+  async cards(row: ResourceRow): Promise<Record<string, Object>> {
+    return this.call(
+      '/api/v1/assistant/conversations/' + segment(row.id) + '/feed',
+      'GET',
+      {},
+      '',
+      undefined,
+      false,
+      undefined,
+      false,
+      undefined,
+      { 'X-Persona-Features': REPO_FEED_FULL_FEATURE }
+    );
+  }
   async branch(row: ResourceRow, branchId: string, admit?: () => boolean): Promise<Record<string, Object>> {
     const path = '/api/v1/assistant/conversations/' + segment(row.machine) + '/' + segment(row.session || row.id) +
       '/branches/' + segment(branchId) + '?fold_work=1&lazy_images=1';
     return this.call(path, 'GET', {}, '', admit);
   }
   async send(row: ResourceRow, text: string, op: string, context: string, images: Object[] = [], admit?: () => boolean, messageRequestBytes?: number,
-    editGroupId: string = '', reuseImagesFromItemId: string = '', clearDraft: string = ''): Promise<Record<string, Object>> {
+    editGroupId: string = '', reuseImagesFromItemId: string = '', clearDraft: string = '', applySwitch: boolean = false): Promise<Record<string, Object>> {
+    const sid = row.session || row.id;
+    if (sid.includes('@') || Wire.bool(row.data(), 'is_subagent') || Wire.text(row.data(), 'source_kind') === 'subagent_transcript') {
+      throw new HttpFailure(409, 'subagent_read_only');
+    }
     const body = Wire.payload(['text', 'client_msg_id'], [text, op]);
     if (images.length) body['images'] = images;
     if (editGroupId) body['edit_group_id'] = editGroupId;
     if (reuseImagesFromItemId) body['reuse_images_from_item_id'] = reuseImagesFromItemId;
     if (clearDraft) body['clear_draft'] = clearDraft;
-    return this.call('/api/v1/sessions/' + segment(row.machine) + '/' + segment(row.session || row.id) + '/messages', 'POST', body, op, admit, true, undefined, false, messageRequestBytes);
+    if (applySwitch) body['apply_switch'] = true;
+    return this.call('/api/v1/sessions/' + segment(row.machine) + '/' + segment(sid) + '/messages', 'POST', body, op, admit, true, undefined, false, messageRequestBytes, undefined, applySwitch ? HUB_SWITCH_SEND_WAIT_MS : undefined);
+  }
+  async gitReview(machine: string, cwd: string, paths: readonly string[] = [], admit?: () => boolean): Promise<Record<string, Object>> {
+    const query: string[] = ['cwd=' + segment(cwd)];
+    for (const p of paths) {
+      const clean = (p || '').trim();
+      if (clean) query.push('path=' + segment(clean));
+    }
+    return this.call('/api/v1/machines/' + segment(machine) + '/git/review?' + query.join('&'), 'GET', {}, '', admit);
   }
 
   async stop(row: ResourceRow, admit?: () => boolean): Promise<void> { await this.call('/api/v1/sessions/' + segment(row.machine) + '/' + segment(row.session || row.id) + '/interrupt', 'POST', {}, '', admit); }
+  async closeSession(
+    machineId: string,
+    sessionId: string,
+    terminalToken: string = '',
+    admit?: () => boolean
+  ): Promise<Record<string, Object>> {
+    const cleanToken = (terminalToken || '').trim();
+    const body = cleanToken ? Wire.payload(['terminal_token'], [cleanToken]) : Wire.payload([], []);
+    return this.call('/api/v1/sessions/' + segment(machineId) + '/' + segment(sessionId) + '/close', 'POST', body, '', admit);
+  }
   async decisions(): Promise<Record<string, Object>[]> {
     const result = await this.call('/api/v1/interactions'); return Wire.rows(result, 'interactions');
   }
-  async resolve(request: Decision, option: string, values: Record<string, Object>, op: string, admit?: () => boolean): Promise<Record<string, Object>> {
+  async resolve(request: Decision, option: string, values: Record<string, Object>, op: string, admit?: () => boolean,
+    fromCard: boolean = false): Promise<Record<string, Object>> {
+    const raw = interactionRawData(request);
+    const tool = Wire.text(raw, 'tool_name');
+    const toolInput = Wire.object(raw, 'tool_input');
     const body = interactionResolution(request, option, values);
-    return this.call('/api/v1/interactions/' + segment(request.id) + '/resolve', 'POST', body, op, admit);
+    const allow = body['allow'] === true;
+    if (allow && !fromCard && tool === SECRET_HANDOFF_TOOL) {
+      throw new HttpFailure(403, SECRET_HANDOFF_REFUSED_CODE);
+    }
+    if (allow && !fromCard && tool === SECRET_RUN_TOOL) {
+      throw new HttpFailure(403, Wire.text(toolInput, 'delivery') === 'env' ? SECRET_RUN_ENV_REFUSED_CODE : 'secret_run_card_only');
+    }
+    if (allow && !fromCard && request.kind === 'permission' && (interactionHasSenderOptions(request) || interactionHasEditableText(request))) {
+      throw new HttpFailure(403, 'outbound_card_only');
+    }
+    const feature = secretResolveFeaturesHeader(request.kind, tool, toolInput, allow, fromCard);
+    let extraHeaders: Record<string, string> | undefined = undefined;
+    if (feature) {
+      extraHeaders = { 'X-Persona-Features': feature };
+    }
+    return this.call('/api/v1/interactions/' + segment(request.id) + '/resolve', 'POST', body, op, admit,
+      false, undefined, false, undefined, extraHeaders);
+  }
+  async reanswer(id: string, answers: Record<string, string>, manager: string = '', admit?: () => boolean): Promise<Record<string, Object>> {
+    const cleanManager = manager.trim();
+    const path = '/api/v1/interactions/' + segment(id) + '/reanswer' + (cleanManager ? '?manager=' + segment(cleanManager) : '');
+    let extraHeaders: Record<string, string> | undefined = undefined;
+    if (cleanManager) {
+      extraHeaders = { 'X-Persona-Manager': cleanManager };
+    }
+    return this.call(path, 'POST', Wire.payload(['answers'], [answers]), '', admit, false, undefined, false, undefined, extraHeaders);
+  }
+  async replyOwnerApproval(machine: string, session: string, body: Record<string, Object>, op: string,
+    admit?: () => boolean): Promise<Record<string, Object>> {
+    return this.call('/api/v1/sessions/' + segment(machine) + '/' + segment(session) + '/messages', 'POST', body, op, admit, true);
   }
   async saveKnowledge(row: ResourceRow, tags: string[], importance: string): Promise<void> {
     if (row.kind !== 'knowledge' || !row.id || !['projects','chats','people','docs','meetings','events','recordings'].includes(row.path)) throw new Error('unsupported');

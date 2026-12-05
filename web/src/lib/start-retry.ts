@@ -4,7 +4,8 @@
 // these (its Needs you row, the task panel, the to-do's page), all loaded after the first screen, so they are apart
 // from lib/feed.ts and lib/start-failure.ts (startup-preload's budget).
 import { t } from "../i18n";
-import { getFeedState, retryKey, retryTask, type PlanTask, type TaskPlan } from "./feed";
+import { getFeedState, type PlanTask, type TaskPlan } from "./feed";
+import { retryKey, retryTask } from "./feed-actions";
 import { getState, hubHas } from "./store";
 import type { Todo } from "./todos";
 
@@ -25,6 +26,12 @@ export function planTaskOf(todo: Todo, plans: Record<string, TaskPlan>): PlanTas
     if (task) return task;
   }
   return undefined;
+}
+
+/** The manager's description of the plan's current dispatch wait. */
+export function taskPlacementWait(task?: PlanTask): string | undefined {
+  const q = task?.queue;
+  return q?.key === "pending_placement" || q?.key === "machine_reconnect" && !q.claimed ? q.reason : undefined;
 }
 
 /** A failed start's coded refusal, as its plan task carries it (`error_code`, `error_args`). */

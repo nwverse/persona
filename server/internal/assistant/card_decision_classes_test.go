@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_cards_views
+
 package assistant
 
 import (
@@ -48,8 +50,9 @@ func TestAllAssistantPushesTagCardSource(t *testing.T) {
 			switch sel.Sel.Name {
 			case "push", "pushResult":
 				// Service.push(ctx, n) / pushResult(ctx, n) always take 2 arguments (excluding
-				// Service.push itself in service.go and unrelated 1-arg helpers like r.push(kind)).
-				if name == "service.go" || len(call.Args) != 2 {
+				// Service.push itself in service.go, the platform.Base forwarder Push in platform_host.go that hands
+				// on its caller's ctx, and unrelated 1-arg helpers like r.push(kind)).
+				if name == "service.go" || name == "platform_host.go" || len(call.Args) != 2 {
 					return true
 				}
 				if !isWithCardExpr(call.Args[0]) {
@@ -95,12 +98,6 @@ func isNotifyDoneExpr(expr ast.Expr) bool {
 		}
 	}
 	return false
-}
-
-func todayLedgerTally(t *testing.T, s *Service) cardTally {
-	t.Helper()
-	ctx := context.Background()
-	return tallyCards(s.cardsOn(ctx, time.Now().In(s.location(ctx)).Format(time.DateOnly)))
 }
 
 // TestUntaggedFixesSideHandoverAndHealthTell proves the two previously untagged push sites

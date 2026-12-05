@@ -1,4 +1,5 @@
 import {
+  ColorMetrics,
   LengthMetrics,
   SelectionContainer,
   SelectionContainerAttribute,
@@ -7,6 +8,7 @@ import {
   SelectionContainerInstance,
   Theme
 } from '@kit.ArkUI';
+import { image } from '@kit.ImageKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { tr } from '../design/Strings';
 import { IconActions } from '../design/IconActions';
@@ -33,7 +35,16 @@ import {
 } from '../core/StreamMarkdown';
 import { ClientModel } from '../models/ClientModel';
 import { ReplyTranslationEntry, ReplyTranslationSlot } from '../models/ReplyTranslationStore';
-import { ConversationCode } from './ConversationCode';
+import { chatCodeRuns } from '../core/ChatCode';
+import type { CodeInk, CodeRun } from '../core/ChatCode';
+import { formatMathFallback, renderCacheKey } from '../core/MarkdownRenderCache';
+import { rewriteMathMarkdown } from '../core/MathMarkdown';
+import {
+  createMarkdownRenderCancelHandle,
+  markdownRenderQueue
+} from '../platform/MarkdownRenderQueue';
+import type { MarkdownRenderRequestHandle } from '../platform/MarkdownRenderQueue';
+import { MarkdownDiagramView } from './MarkdownDiagramView';
 import { TranscriptImage } from './TranscriptImage';
 import { conversationImageKey, messageImageGalleryWindow } from '../core/MessageImageGallery';
 import type { ConversationPhotoRequest, LoadedMessageImage, MessageImageGalleryEntry } from '../core/MessageImageGallery';
@@ -51,6 +62,12 @@ interface CodeBlockMetrics {
 interface TableFitPlan {
   readonly widths: number[];
   readonly overflows: boolean;
+}
+
+interface InlineMathSlot {
+  readonly pixelMap: image.PixelMap;
+  readonly widthVp: number;
+  readonly heightVp: number;
 }
 
 const NOOP_SELECTION_ACTION: (text: string) => void = (_text: string): void => {};
@@ -175,6 +192,13 @@ struct MarkdownTranslationSlot {
     } else if (node.kind === 'link') {
       ForEach(node.children, (child: MarkdownInline) => this.slotInlineNode(child, bold, italic, node.url),
         (child: MarkdownInline, idx: number) => String(idx) + ':' + inlineNodeContentKey(child))
+    } else if (node.kind === 'math') {
+      Span(formatMathFallback(node.text))
+        .fontFamily('monospace')
+        .fontSize(this.slotCodeSizeVp())
+        .fontWeight(bold ? FontWeight.Bold : FontWeight.Normal)
+        .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+        .fontColor(url ? Colors.reference : Colors.inlineCode)
     } else if (node.kind === 'code') {
       if (node.gapBefore) Span('\u2009').fontSize(this.slotFontSizeVp())
       Span(node.text)
@@ -266,7 +290,7 @@ struct MarkdownTable {
                 .padding({ left: col === 0 ? 0 : 9, right: col === this.widths.length - 1 ? 0 : 9,
                   top: Tokens.gap, bottom: Tokens.gap })
                 .id('markdown.table.cell.' + rowIndex + '.' + col)
-            }, (_cell: MarkdownInline[], col: number) => String(col))
+            }, (cell: MarkdownInline[], col: number) => String(col) + ':' + markdownTableCellKey(cell) + ':' + (row.cellSlotIds ? (row.cellSlotIds[col] || '') : ''))
           }.width(this.total)
         }, (row: MarkdownTableRow, index: number) => String(index) + ':' + JSON.stringify(row.cells) + ':' + (row.cellSlotIds ? row.cellSlotIds.join(',') : ''))
       }.width(this.total).alignItems(HorizontalAlign.Start)
@@ -384,6 +408,10 @@ export struct MarkdownText {
   private attachedTranslation: ReplyTranslationEntry | undefined = undefined;
   private detachTranslation: (() => void) | undefined = undefined;
   private codeMetricsCache: Map<string, CodeBlockMetrics> = new Map();
+  private codeRunsCache: Map<string, CodeRun[]> = new Map();
+  @Local private inlineMathRevision: number = 0;
+  private inlineMathSlots: Map<string, InlineMathSlot> = new Map();
+  private inlineMathPending: Map<string, MarkdownRenderRequestHandle> = new Map();
   @Local foreground: ResourceColor = $r('sys.color.font_primary');
   @Local secondary: ResourceColor = $r('sys.color.font_secondary');
   @Local emphasize: ResourceColor = $r('sys.color.font_emphasize');
@@ -422,6 +450,7 @@ export struct MarkdownText {
   aboutToRecycle(): void {
     this.releaseTranslationAttachment();
     this.clearSelectionSafely();
+    this.releaseInlineMath();
     this.wrappedCodeKeys = [];
     this.copiedCodeKey = '';
     this.pressedCodeKey = '';
@@ -430,12 +459,14 @@ export struct MarkdownText {
     this.disposed = true; this.readSequence++; this.pending = false;
     this.releaseTranslationAttachment();
     this.clearSelectionSafely();
+    this.releaseInlineMath();
     this.prevText = '';
     this.prevExtractSlots = false;
     this.wrappedCodeKeys = [];
     this.copiedCodeKey = '';
     this.pressedCodeKey = '';
     this.codeMetricsCache.clear();
+    this.codeRunsCache.clear();
     if (this.copyResetTimer !== -1) {
       clearTimeout(this.copyResetTimer);
       this.copyResetTimer = -1;
@@ -443,6 +474,11 @@ export struct MarkdownText {
   }
   @Monitor('translation') translationChanged(): void {
     this.syncTranslationAttachment();
+  }
+  @Monitor('environment.fontScale') fontScaleChanged(): void {
+    if (!this.ownMessage && !this.compact && this.blocks.length > 0) {
+      this.prefetchInlineMath(this.blocks.map((b: BoundRow<MarkdownBlock>) => b.value));
+    }
   }
   @Monitor('text', 'messageId', 'extractTranslationSlots') textChanged(): void {
     const nextText = this.text;
@@ -526,9 +562,10 @@ export struct MarkdownText {
     return Math.max(0, this.readingPoints(Tokens.body) - Tokens.body) * 5 / (48 - Tokens.body);
   }
   private parseBlocks(): void {
-    const source = this.original || this.text;
+    const rawSource = this.original || this.text;
     const extractSlots = this.extractTranslationSlots;
-    const entries = this.streaming && !extractSlots ? this.cache.update(source) : undefined;
+    const source = !this.ownMessage && !this.compact && !extractSlots ? rewriteMathMarkdown(rawSource) : rawSource;
+    const entries = this.streaming && !extractSlots ? this.cache.update(source, true) : undefined;
     const parsed = entries ? entries.map((entry: KeyedMarkdownBlock) => entry.block) :
       this.documents ? this.documents.parse(source, extractSlots) : parseMarkdown(source, extractSlots);
     const keys = new Map<MarkdownBlock, string>();
@@ -537,6 +574,123 @@ export struct MarkdownText {
       keys.set(block, entries ? entries[index].key : String(index) + ':' + value + (extractSlots ? ':slotted' : ''));
     });
     this.blocks = reconcileBoundRows(this.blocks, parsed, (b: MarkdownBlock) => keys.get(b)!, this, this, 'text', 'text');
+    if (!this.ownMessage && !this.compact) {
+      this.prefetchInlineMath(parsed);
+    }
+  }
+
+  private releaseInlineMath(): void {
+    this.inlineMathPending.forEach((handle: MarkdownRenderRequestHandle): void => {
+      handle.cancel();
+    });
+    this.inlineMathPending.clear();
+    this.inlineMathSlots.forEach((slot: InlineMathSlot): void => {
+      try { void slot.pixelMap.release(); } catch (_) {}
+    });
+    this.inlineMathSlots.clear();
+  }
+
+  private collectInlineMathTex(nodes: MarkdownInline[], out: string[]): void {
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      if (node.kind === 'math' && node.text.trim()) {
+        if (!out.includes(node.text)) out.push(node.text);
+      } else if (node.children && node.children.length > 0) {
+        this.collectInlineMathTex(node.children, out);
+      }
+    }
+  }
+
+  private collectBlockMathTex(blocks: MarkdownBlock[], out: string[]): void {
+    for (let i = 0; i < blocks.length; i++) {
+      const block = blocks[i];
+      if (block.inlines.length > 0) this.collectInlineMathTex(block.inlines, out);
+      if (block.children.length > 0) this.collectBlockMathTex(block.children, out);
+      if (block.items.length > 0) this.collectBlockMathTex(block.items, out);
+      for (const row of block.rows) {
+        for (const cell of row.cells) {
+          this.collectInlineMathTex(cell, out);
+        }
+      }
+    }
+  }
+
+  private inlineMathPoints(): number {
+    const scale = this.fixedType ? 1 : Math.min(Tokens.typeMaxScale('bodyReading'), Math.max(0.85, this.environment.fontScale));
+    return Math.max(12, Math.round(this.proseSize * scale));
+  }
+
+  private inlineMathTargetVp(size: number): number {
+    if (this.fixedType) return size;
+    const scale = Math.min(Tokens.interfaceScaleFor(size), Math.max(Tokens.typeMinScaleFor(size), this.environment.fontScale));
+    return size * scale;
+  }
+
+  private prefetchInlineMath(blocks: MarkdownBlock[]): void {
+    if (this.disposed || this.ownMessage || this.compact) return;
+    const formulas: string[] = [];
+    this.collectBlockMathTex(blocks, formulas);
+    if (formulas.length === 0) return;
+    const dark = this.isDarkTheme();
+    const pts = this.inlineMathPoints();
+    const hostCtx = this.getUIContext().getHostContext();
+    for (let i = 0; i < formulas.length; i++) {
+      const tex = formulas[i];
+      const key = renderCacheKey('inlineMath', tex, dark, pts);
+      if (this.inlineMathSlots.has(key) || this.inlineMathPending.has(key)) continue;
+      const handle = createMarkdownRenderCancelHandle();
+      this.inlineMathPending.set(key, handle);
+      void markdownRenderQueue.render('inlineMath', tex, dark, pts, hostCtx, handle)
+        .then((entry): Promise<void> => markdownRenderQueue.decodePixelMap(entry).then((pm): void => {
+          this.inlineMathPending.delete(key);
+          if (this.disposed || handle.cancelled || !pm) {
+            try { void pm?.release(); } catch (_) {}
+            return;
+          }
+          const prev = this.inlineMathSlots.get(key);
+          if (prev) {
+            try { void prev.pixelMap.release(); } catch (_) {}
+          }
+          if (this.inlineMathSlots.size >= 48) {
+            const oldestKey = this.inlineMathSlots.keys().next().value as string | undefined;
+            if (oldestKey) {
+              const old = this.inlineMathSlots.get(oldestKey);
+              this.inlineMathSlots.delete(oldestKey);
+              try { void old?.pixelMap.release(); } catch (_) {}
+            }
+          }
+          this.inlineMathSlots.set(key, { pixelMap: pm, widthVp: entry.widthVp, heightVp: entry.heightVp });
+          this.inlineMathRevision++;
+        }))
+        .catch((): void => {
+          this.inlineMathPending.delete(key);
+        });
+    }
+  }
+
+  private inlineMathSlot(tex: string, sizeVp: number): InlineMathSlot | undefined {
+    void this.inlineMathRevision;
+    if (this.ownMessage || this.compact) return undefined;
+    const pts = this.inlineMathPoints();
+    const key = renderCacheKey('inlineMath', tex, this.isDarkTheme(), pts);
+    const slot = this.inlineMathSlots.get(key);
+    if (!slot) return undefined;
+    const ratio = sizeVp / pts;
+    return {
+      pixelMap: slot.pixelMap,
+      widthVp: Math.max(8, Math.round(slot.widthVp * ratio)),
+      heightVp: Math.max(10, Math.round(slot.heightVp * ratio))
+    };
+  }
+
+  private mathTintFilter(): ColorFilter {
+    const color = ColorMetrics.resourceColor(this.effectiveInk());
+    return new ColorFilter([
+      0, 0, 0, 0, color.red / 255,
+      0, 0, 0, 0, color.green / 255,
+      0, 0, 0, 0, color.blue / 255,
+      0, 0, 0, 1, 0
+    ]);
   }
   private async loadOriginal(): Promise<void> {
     if (!this.clipped || this.original || this.pending) return;
@@ -574,6 +728,44 @@ export struct MarkdownText {
     return markdownVisibleText(this.blocks.map(row => row.value));
   }
   @Computed get longUserMessage(): boolean { return !!this.userPreview && (this.clipped || this.overflows(this.userPreview, Tokens.userBody, 6)); }
+
+  private codeTokenInk(kind: CodeInk): ResourceColor {
+    if (this.forceTheme === 'light') {
+      if (kind === 'keyword') return Colors.exportCardLightCodeKeyword;
+      if (kind === 'string') return Colors.exportCardLightCodeString;
+      if (kind === 'literal') return Colors.exportCardLightCodeLiteral;
+      if (kind === 'comment') return Colors.exportCardLightSecondary;
+      if (kind === 'added') return Colors.exportCardLightPositive;
+      if (kind === 'removed') return Colors.exportCardLightDanger;
+      return Colors.exportCardLightInk;
+    }
+    if (this.forceTheme === 'dark') {
+      if (kind === 'keyword') return Colors.exportCardDarkCodeKeyword;
+      if (kind === 'string') return Colors.exportCardDarkCodeString;
+      if (kind === 'literal') return Colors.exportCardDarkCodeLiteral;
+      if (kind === 'comment') return Colors.exportCardDarkSecondary;
+      if (kind === 'added') return Colors.exportCardDarkPositive;
+      if (kind === 'removed') return Colors.exportCardDarkDanger;
+      return Colors.exportCardDarkInk;
+    }
+    if (kind === 'keyword') return Colors.codeKeyword;
+    if (kind === 'string') return Colors.codeString;
+    if (kind === 'literal') return Colors.codeLiteral;
+    if (kind === 'comment') return this.effectiveSecondary();
+    if (kind === 'added') return this.effectivePositive();
+    if (kind === 'removed') return Colors.danger;
+    return this.effectiveInk();
+  }
+
+  private codeBlockRuns(trimmed: string, language: string): CodeRun[] {
+    const cacheKey = language + '\u0000' + trimmed;
+    const hit = this.codeRunsCache.get(cacheKey);
+    if (hit) return hit;
+    const runs = chatCodeRuns(trimmed, language);
+    if (this.codeRunsCache.size >= 64) this.codeRunsCache.clear();
+    this.codeRunsCache.set(cacheKey, runs);
+    return runs;
+  }
 
   private isDarkTheme(): boolean {
     return this.forceTheme === 'auto' ? this.environment.dark : this.forceTheme === 'dark';
@@ -825,16 +1017,23 @@ export struct MarkdownText {
 
   private copyCode(text: string, key: string): void {
     try {
-      pasteboard.getSystemPasteboard().setDataSync(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, trimCodeForCopy(text)));
-      if (this.disposed) return;
-      Haptics.selection();
-      this.copiedCodeKey = key;
-      if (this.copyResetTimer !== -1) clearTimeout(this.copyResetTimer);
-      this.copyResetTimer = setTimeout(() => {
-        if (!this.disposed && this.copiedCodeKey === key) this.copiedCodeKey = '';
-        this.copyResetTimer = -1;
-      }, 1600);
-      toastCenter.show(tr('copied'));
+      const board = pasteboard.getSystemPasteboard();
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, trimCodeForCopy(text));
+      void board.setData(data).then(() => {
+        if (this.disposed) return;
+        Haptics.selection();
+        this.copiedCodeKey = key;
+        if (this.copyResetTimer !== -1) clearTimeout(this.copyResetTimer);
+        this.copyResetTimer = setTimeout(() => {
+          if (!this.disposed && this.copiedCodeKey === key) this.copiedCodeKey = '';
+          this.copyResetTimer = -1;
+        }, 1600);
+        toastCenter.show(tr('copied'));
+      }, () => {
+        if (this.disposed) return;
+        Haptics.error();
+        toastCenter.error(tr('failed'));
+      });
     } catch (_) {
       if (this.disposed) return;
       Haptics.error();
@@ -1032,7 +1231,7 @@ export struct MarkdownText {
             color: this.isCodeWrapped(blockKey) ? this.effectiveLink() : Color.Transparent,
             radius: Tokens.radiusCapsule
           })
-          .responseRegion({ x: -4, y: -9, width: 68, height: Tokens.controlBar })
+          .responseRegion({ x: 0, y: -9, width: '100%', height: Tokens.controlBar })
           .accessibilityText(tr(this.isCodeWrapped(blockKey) ? 'code_unwrap_lines' : 'code_wrap_lines'))
           .bindTips(tr(this.isCodeWrapped(blockKey) ? 'code_unwrap_lines' : 'code_wrap_lines'))
           .onClick(() => this.toggleCodeWrap(blockKey))
@@ -1087,7 +1286,11 @@ export struct MarkdownText {
         .alignItems(VerticalAlign.Center)
       Divider().strokeWidth(Tokens.divider).color(this.effectiveDivider())
       if (this.isCodeWrapped(blockKey)) {
-        Text(metrics.trimmed)
+        Text() {
+          ForEach(this.codeBlockRuns(metrics.trimmed, block.language), (run: CodeRun) => {
+            Span(run.text).fontColor(this.codeTokenInk(run.ink))
+          }, (run: CodeRun) => String(run.offset) + ':' + run.ink + ':' + run.text)
+        }
           .fontFamily('monospace')
           .fontSize(this.fixedType ? '12.5vp' : Tokens.typeSize('codeBlock', this.environment.isCompactSlab))
           .minFontScale(this.fixedType ? 1 : Tokens.typeMinScale('codeBlock'))
@@ -1103,7 +1306,11 @@ export struct MarkdownText {
           .width('100%')
       } else {
         Scroll() {
-          Text(metrics.trimmed)
+          Text() {
+            ForEach(this.codeBlockRuns(metrics.trimmed, block.language), (run: CodeRun) => {
+              Span(run.text).fontColor(this.codeTokenInk(run.ink))
+            }, (run: CodeRun) => String(run.offset) + ':' + run.ink + ':' + run.text)
+          }
             .fontFamily('monospace')
             .fontSize(this.fixedType ? '12.5vp' : Tokens.typeSize('codeBlock', this.environment.isCompactSlab))
             .minFontScale(this.fixedType ? 1 : Tokens.typeMinScale('codeBlock'))
@@ -1165,7 +1372,7 @@ export struct MarkdownText {
         .margin({right:3}).onClick(() => this.onLink(node.url))
     }
     ForEach(node.children, (child: MarkdownInline) => this.inlineNode(child, bold, italic, code, node.url, size),
-      (child: MarkdownInline, index: number) => String(index))
+      (child: MarkdownInline, index: number) => String(index) + ':' + inlineNodeContentKey(child))
   }
   @Builder inlineText(nodes: MarkdownInline[], size: number = Tokens.body, bold: boolean = false, alignment: TextAlign = TextAlign.Start, fillCell: boolean = false) {
     if (this.hasMediaOwner && this.replyImages.length) {
@@ -1195,7 +1402,8 @@ export struct MarkdownText {
   }
   @Builder prose(nodes: MarkdownInline[], size: number = Tokens.body, bold: boolean = false, alignment: TextAlign = TextAlign.Start, fillCell: boolean = false) {
     Text() {
-      ForEach(nodes, (node: MarkdownInline) => this.inlineNode(node, bold, false, false, '', size), (node: MarkdownInline, index: number) => String(index))
+      ForEach(nodes, (node: MarkdownInline) => this.inlineNode(node, bold, false, false, '', size),
+        (node: MarkdownInline, index: number) => String(index) + ':' + inlineNodeContentKey(node))
     }
       .fontSize(size).minFontScale(Tokens.typeMinScaleFor(size)).maxFontScale(Tokens.interfaceScaleFor(size)).fontColor(this.foreground).fontWeight(bold ? FontWeight.Bold : FontWeight.Normal)
       .lineHeight(this.transcript ? String(Math.round(size * (size > Tokens.body ? Tokens.replyHeadingLeading : this.replyProse && size === Tokens.body ? 1.52 : Tokens.replyBodyLeading))) + 'fp' : undefined)
@@ -1208,16 +1416,27 @@ export struct MarkdownText {
   @Builder inlineNode(node: MarkdownInline, bold: boolean = false, italic: boolean = false, code: boolean = false, url: string = '', size: number = Tokens.body) {
     if (node.kind === 'bold') {
       ForEach(node.children, (child: MarkdownInline) => this.inlineNode(child, true, italic, code, url, size),
-        (child: MarkdownInline, index: number) => String(index))
+        (child: MarkdownInline, index: number) => String(index) + ':' + inlineNodeContentKey(child))
     } else if (node.kind === 'italic') {
       ForEach(node.children, (child: MarkdownInline) => this.inlineNode(child, bold, true, code, url, size),
-        (child: MarkdownInline, index: number) => String(index))
+        (child: MarkdownInline, index: number) => String(index) + ':' + inlineNodeContentKey(child))
     } else if (url) {
       Span(node.text).fontFamily(node.kind === 'code' ? 'monospace' : undefined)
         .fontSize(node.kind === 'code' ? this.readingFont(this.chatReply ? 16 : Tokens.meta) : undefined)
         .fontWeight(bold ? FontWeight.Bold : FontWeight.Normal).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal).fontColor(this.emphasize)
         .textBackgroundStyle({ color: node.kind === 'code' && !this.chatReply ? this.codeFill : Color.Transparent, radius: Tokens.fine })
         .decoration({ type: TextDecorationType.Underline, color: this.emphasize }).onClick(() => this.onLink(url))
+    } else if (node.kind === 'math') {
+      if (this.inlineMathSlot(node.text, this.inlineMathTargetVp(size))) {
+        ImageSpan(this.inlineMathSlot(node.text, this.inlineMathTargetVp(size))!.pixelMap)
+          .width(String(this.inlineMathSlot(node.text, this.inlineMathTargetVp(size))!.widthVp) + 'vp')
+          .height(String(this.inlineMathSlot(node.text, this.inlineMathTargetVp(size))!.heightVp) + 'vp')
+          .verticalAlign(ImageSpanAlignment.CENTER)
+          .colorFilter(this.mathTintFilter())
+          .margin({ left: 2, right: 2 })
+      } else {
+        this.inlineLeaf(formatMathFallback(node.text), bold, italic, true, '', size, node.gapBefore, node.gapAfter)
+      }
     } else if (node.kind === 'code') {
       this.inlineLeaf(node.text, bold, italic, true, url, size, node.gapBefore, node.gapAfter)
     } else if (node.kind === 'image') {
@@ -1318,8 +1537,14 @@ export struct MarkdownText {
       } else {
         this.inlineText(block.inlines, this.compact ? Tokens.meta : this.headingSize(block.level), true)
       }
-    } else if (block.kind === 'code' && this.agentTranscript) {
-      ConversationCode({ code: block.text, language: block.language, onBodyTap: this.onBodyTap, hold: this.hold })
+    } else if (block.kind === 'code' && !this.ownMessage && !this.compact && (block.language === 'mermaid' || block.language === 'math')) {
+      MarkdownDiagramView({
+        kind: block.language === 'mermaid' ? 'mermaid' : 'displayMath',
+        source: block.text,
+        points: this.proseSize,
+        forceTheme: this.forceTheme,
+        inkColor: this.effectiveInk()
+      })
     } else if (block.kind === 'code') {
       this.codeBlockCard(block, path || 'code')
     } else if (block.kind === 'raw') {
@@ -1338,7 +1563,7 @@ export struct MarkdownText {
     } else if (block.kind === 'quote') {
       Column({ space: Tokens.gap }) {
         ForEach(block.children, (child: MarkdownBlock, i: number) => this.blockView(child, path + '.q' + i),
-          (child: MarkdownBlock, index: number) => 'quote.' + String(index))
+          (child: MarkdownBlock, index: number) => 'quote.' + String(index) + '.' + markdownBlockContentKey(child))
       }
         .padding(Tokens.inset).width('100%').alignItems(HorizontalAlign.Start)
         .backgroundColor(this.transcript ? Color.Transparent : this.codeFill)
@@ -1346,7 +1571,7 @@ export struct MarkdownText {
     } else if (block.kind === 'list') {
       Column({ space: this.replyProse ? Tokens.fine : Tokens.gap }) {
         ForEach(block.items, (item: MarkdownBlock, i: number) => this.listItem(item, path + '.l' + i),
-          (item: MarkdownBlock, index: number) => 'list.' + String(index))
+          (item: MarkdownBlock, index: number) => 'list.' + String(index) + '.' + markdownBlockContentKey(item))
       }.width('100%').alignItems(HorizontalAlign.Start)
         .padding({top:this.dockPlan && path !== '0' ? Math.max(0,this.readingPoints(Tokens.body)*0.2-6) : 0})
     } else if (block.kind === 'table') {
@@ -1360,7 +1585,7 @@ export struct MarkdownText {
       Text(item.marker).fontSize(this.proseSize).minFontScale(Tokens.typeMinScaleFor(this.proseSize)).maxFontScale(Tokens.interfaceScaleFor(this.proseSize)).fontColor(this.secondary)
       Column({ space: Tokens.gap }) {
         ForEach(item.children, (child: MarkdownBlock, i: number) => this.blockView(child, path + '.i' + i),
-          (child: MarkdownBlock, index: number) => 'item.' + String(index))
+          (child: MarkdownBlock, index: number) => 'item.' + String(index) + '.' + markdownBlockContentKey(child))
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
     }.width('100%').alignItems(VerticalAlign.Top).padding({left:this.dockPlan ? this.readingPoints(Tokens.body)*0.65 : 0})
   }
@@ -1411,6 +1636,20 @@ export struct MarkdownText {
         .fontWeight(weight).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal).fontColor(this.emphasize)
         .textBackgroundStyle({ color: node.kind === 'code' && !this.chatReply ? this.codeFill : Color.Transparent, radius: Tokens.fine })
         .decoration({ type: TextDecorationType.Underline, color: this.emphasize }).onClick(() => this.onLink(url))
+    } else if (node.kind === 'math') {
+      if (this.inlineMathSlot(node.text, this.inlineMathPoints())) {
+        ImageSpan(this.inlineMathSlot(node.text, this.inlineMathPoints())!.pixelMap)
+          .width(String(this.inlineMathSlot(node.text, this.inlineMathPoints())!.widthVp) + 'vp')
+          .height(String(this.inlineMathSlot(node.text, this.inlineMathPoints())!.heightVp) + 'vp')
+          .verticalAlign(ImageSpanAlignment.CENTER)
+          .colorFilter(this.mathTintFilter())
+          .margin({ left: 2, right: 2 })
+      } else {
+        Span(formatMathFallback(node.text)).fontFamily('monospace').fontSize(this.inlineCodeFontSize())
+          .fontWeight(weight).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+          .fontColor(this.effectiveInlineCodeInk())
+          .textBackgroundStyle({ color: this.effectiveInlineCodeBg(), radius: Tokens.radiusBadge - 1 })
+      }
     } else if (node.kind === 'code') {
       Span(node.text).fontFamily('monospace').fontSize(this.inlineCodeFontSize())
         .fontWeight(weight).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
@@ -1459,6 +1698,14 @@ export struct MarkdownText {
         }
       }.alignItems(HorizontalAlign.Start).width(this.fitContent ? undefined : '100%')
         .padding({ top: (this.chatReply || this.compactHeadings) && !first ? (block.level <= 1 ? 14 : block.level === 2 ? 12 : 10) : 0 })
+    } else if (block.kind === 'code' && !this.ownMessage && !this.compact && (block.language === 'mermaid' || block.language === 'math')) {
+      MarkdownDiagramView({
+        kind: block.language === 'mermaid' ? 'mermaid' : 'displayMath',
+        source: block.text,
+        points: Tokens.body,
+        forceTheme: this.forceTheme,
+        inkColor: this.effectiveInk()
+      })
     } else if (block.kind === 'code') {
       this.codeBlockCard(block, blockKey || 'code')
     } else if (block.kind === 'raw') {

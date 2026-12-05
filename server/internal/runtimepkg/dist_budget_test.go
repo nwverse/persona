@@ -1,3 +1,5 @@
+//go:build releasecheck
+
 package runtimepkg
 
 import (
@@ -6,7 +8,13 @@ import (
 )
 
 // TestDistBudget bounds what personad, persona-node and persona-manager embed of the runtime packages: every file
-// Generate writes from integrations/. The complete Antigravity package, including the image guard (#11790),
+// Generate writes from integrations/. It is a release check, not part of `go test ./...`: it builds only with the
+// releasecheck tag, and the release builds run it (scripts/release/publish.sh, scripts/release/build_hub_release.py):
+//
+//	cd server && go test -tags releasecheck -count=1 -run '^TestDistBudget$' -v ./internal/runtimepkg
+//
+// A release over the budget fails there. The budget only goes down, except by a deliberate raise of this check in its
+// own change. The complete Antigravity package, including the image guard (#11790),
 // measured 192,060 B; preserving delivered replies through a background wake (#11756) added 1,822 B. Claude Code
 // plugin 0.2.0 session settings overrides brought the total to 196,211 B; busy owner input queueing + turn interrupts
 // add 2,129 B on their branch. Main measured 196,937 B on 2026-11-21, and keeping an Antigravity send from rewriting
@@ -190,7 +198,31 @@ func TestDistBudget(t *testing.T) {
 	// measured 362,108 B against the 358,285 B baseline, adding 3,823 B. Reserve that delta above main's
 	// 388,508 B budget (392,331 B combined); verify the merged package size on the build machine.
 	// Antigravity persona-agy-* launch directory cleanup on child exit/SIGKILL with safe PID/lstat/UID startup orphan sweeping (acp.js) and bounded summary_behind status/context_tokens retention with lightweight DB catch-up retries (runtime.js, map.js, summary-db.js) bring the merged runtime packages to 395,611 B (392,331 B -> 395,611 B, +3,280 B).
-	const budget = 395_611
+	// Keeping the Antigravity poll short-circuit across retry/dirty markers (#22070) adds 12 B (395,611 B -> 395,623 B).
+	// Antigravity ALL_PROXY (socks5/socks5h) tunneling in integrations/antigravity/lib/provider.js (#22142) adds 1,762 B (395,623 B -> 397,385 B).
+	// Antigravity Desktop companion pre-filtered compact list caching, itemsCache clientMsgKey reuse, idle watch backoff,
+	// >16 MiB GetCascadeTrajectorySteps tailing/fallbacks, agy 1.5.22+ quiet empty-status handling, and Keychain cdat
+	// fallback (#22223) add 2,317 B (397,385 B -> 399,702 B).
+	// Antigravity mid-turn steer delivery via concurrent ACP session/prompt (integrations/antigravity/lib/runtime.js) adds 425 B (399,702 B -> 400,127 B).
+	// Antigravity large-transcript backfill priority scheduling, cooperative event-loop yielding, streaming chunked SHA-256/JSONL parsing, single-slot >64 MiB paging lease, expanded coldTailPage/cursor O(1) fast paths, and runtime-sdk signal/priority forwarding add 6,103 B (400,127 B -> 406,230 B).
+	// Antigravity quota through the zero-token `agy usage --json` (agy 1.5.22+) in place of a cold ACP worker, with the
+	// ACP fallback for older agy and the sign-in-stamped GetUserStatus cache (acp.js, usage.js, runtime.js) adds 1,489 B
+	// (406,230 B -> 407,719 B).
+	// Rereading the small files a session list reads only after they change, and keying a watched poll on its own
+	// conversation (#21676), add 586 B measured on that main (407,719 B -> 408,305 B).
+	// Antigravity zero-blackout queue-to-turn handoff flush and early turn preparation with setup-failure rollback (#22388) add 178 B (408,305 B -> 408,483 B).
+	// Antigravity unchanged-option mid-turn steer guard for interjection preemption (#22475) adds 267 B (408,483 B -> 408,750 B).
+	// Merged Antigravity updates since #22475 plus persisted steered inputs, non-destructive send_now steer, and targeted lookup fixes (#23266) bring the generated runtime packages from 408,750 B to 411,303 B.
+	// Leaving Antigravity print-mode (`agy -p`) conversations out of the companion's list, read from agy's interaction mode in the summary database (summary-db.js, runtime.js), adds 453 B (411,303 B -> 411,756 B).
+	// Skipping the Antigravity wake rescan of an unchanged transcript while a turn streams (wakeCleanKey) and ignoring
+	// zero-year native timestamps in session list times (parseValidMs) add 298 B (411,756 B -> 412,054 B).
+	// Failing closed on explicit falsy or malformed guest_policy across Antigravity runtime entry points (wantGuestOf, #23600) adds 42 B (412,054 B -> 412,096 B).
+	// Preserving worker-local connection_changed without pausing pool-wide NativeOAuthRecovery (#23650) adds 93 B (412,096 B -> 412,189 B).
+	// Checking worker-isolation/channel constraints on mid-turn steer and send_now, preserving setupPending steers on send_now,
+	// bounding steeredPromises drain, and hardening ACP prompt/cancel ordering (#23668) add 1,019 B (412,189 B -> 413,208 B).
+	// Including media items during Antigravity target_item_id rewind lookup, aligning rewind step/history with modeNotices,
+	// pruning stale auto-refusal notices on rewind, and clearing stale read flights (#23709) add 248 B (413,208 B -> 413,456 B).
+	const budget = 413_456
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

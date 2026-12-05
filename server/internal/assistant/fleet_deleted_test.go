@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -193,5 +195,66 @@ func TestHubDeletedSessionsHiddenAndUndeleted(t *testing.T) {
 	}
 	if _, ok := s.decoratedSession("mac", "s-del"); !ok {
 		t.Fatal("decoratedSession should show s-del after clearing deletion note")
+	}
+}
+
+// #21216: when hub deletion hides/unhides an idle no-space session with AwaitsReply while another
+// no-space row keeps the encoded FleetSessions payload unchanged, shownList must still update so
+// reply reminders do not fire for a hidden session or stay suppressed after undeletion.
+func TestHubDeletedSessionsRefreshShownListWhenPayloadUnchanged(t *testing.T) {
+	ctx := context.Background()
+	var wire bytes.Buffer
+	h := newLineHub(&wire, true)
+	d := newFleetDevs()
+	d.add("mac", "Mac")
+	s := New(Options{Hub: h, Logf: func(string, ...any) {}, Devices: d})
+
+	base := time.Date(2026, 12, 3, 8, 0, 0, 0, time.UTC)
+	delAt := base.Add(10 * time.Minute)
+	d.setSessions("mac", []proto.Session{
+		{SessionID: "s-del", Agent: "claude", PaneID: "p1", Status: proto.StatusIdle, Asks: "Ready to merge?", Title: "Deleted awaiting", UpdatedAt: base},
+		{SessionID: "s-other", Agent: "claude", PaneID: "p2", Status: proto.StatusIdle, Title: "Other no-space", UpdatedAt: base},
+	})
+	s.publishSessions("mac")
+
+	hasShown := func(id string) bool {
+		return slices.ContainsFunc(s.shownList("mac"), func(r proto.Session) bool { return r.SessionID == id })
+	}
+	if !hasShown("s-del") {
+		t.Fatalf("expected s-del in shownList before delete, got %+v", s.shownList("mac"))
+	}
+
+	sendDeleted := func(entries ...assistantwire.DeletedSession) {
+		t.Helper()
+		if entries == nil {
+			entries = []assistantwire.DeletedSession{}
+		}
+		raw, err := json.Marshal(assistantwire.FleetDeletedSessions{
+			Deleted: &assistantwire.DeletedSessions{Sessions: entries},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.FleetEvent(ctx, assistantwire.EventDeletedSessions, raw)
+	}
+
+	h.mu.Lock()
+	beforeCount := len(h.events)
+	h.mu.Unlock()
+
+	sendDeleted(assistantwire.DeletedSession{MachineID: "mac", SessionID: "s-del", DeletedAt: delAt})
+	h.mu.Lock()
+	afterDeleteCount := len(h.events)
+	h.mu.Unlock()
+	if afterDeleteCount != beforeCount {
+		t.Fatalf("test setup expected unchanged fleet.sessions payload (events %d -> %d)", beforeCount, afterDeleteCount)
+	}
+	if hasShown("s-del") {
+		t.Fatalf("shownList still contains hub-deleted s-del when fleet payload was unchanged: %+v", s.shownList("mac"))
+	}
+
+	sendDeleted()
+	if !hasShown("s-del") {
+		t.Fatalf("shownList did not restore s-del after clearing deletion note: %+v", s.shownList("mac"))
 	}
 }

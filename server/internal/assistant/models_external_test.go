@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -18,29 +20,6 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-func externalTestLauncher() proto.Launcher {
-	e := &proto.ExternalLauncher{AdapterID: "sample-adapter", ExternalTarget: proto.ExternalTarget{
-		ID: "sample-target", Name: "Sample connection", Engine: "claude-code", Revision: "recipe-one",
-		Capabilities:    proto.ExternalCapabilities{Contexts: []string{"main-chat"}, Runtimes: []string{"cli"}, Platforms: []string{"posix"}},
-		CredentialState: "configured",
-		Models:          []proto.AgentModel{{ID: "vendor/model-one", Name: "First model", Default: true}, {ID: "vendor/model-two", Name: "Second model"}},
-	}}
-	return proto.Launcher{Name: proto.ExternalLauncherName(e.AdapterID, e.ID), Source: proto.ExternalLauncherSource,
-		Agent: "claude", Assistant: true, External: e}
-}
-
-func externalPickFixture(t *testing.T) (*Service, *fakeHub, proto.Launcher) {
-	t.Helper()
-	s, f := pickFixture(t)
-	l := externalTestLauncher()
-	f.mu.Lock()
-	f.launcherList = append(f.launcherList, l)
-	f.devices = []Device{{ID: "server", Name: "Computer", Online: true, Reachable: true, ExternalInventory: true}}
-	f.agentModels = map[string][]proto.AgentModel{l.Name: l.External.Models}
-	f.mu.Unlock()
-	return s, f, l
-}
-
 func setExternalAdvertisement(f *fakeHub, l proto.Launcher) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -52,19 +31,6 @@ func setExternalAdvertisement(f *fakeHub, l proto.Launcher) {
 	}
 	f.launcherList = list
 	f.agentModels[l.Name] = l.External.Models
-}
-
-func pickExternal(t *testing.T, s *Service, l proto.Launcher, model string) modelPick {
-	t.Helper()
-	r := putPick(t, s, "main", fmt.Sprintf(`{"launcher":%q,"model":%q}`, l.Name, model))
-	if r.Code != 200 {
-		t.Fatalf("external pick: %d %s", r.Code, r.Body.String())
-	}
-	pick, ok := s.modelPickOf(t.Context(), "server", "main")
-	if !ok {
-		t.Fatal("external pick was not kept")
-	}
-	return pick
 }
 
 func requireExternalError(t *testing.T, err error, suffix string) {
@@ -1184,5 +1150,28 @@ func TestExternalFailureDoesNotTriggerHealthChecks(t *testing.T) {
 	defer cancel()
 	if err := s.applyPick(ctx, map[string]any{}, modelPick{MachineID: "server", Launcher: l.Name, Model: "vendor/model-one"}); err == nil {
 		t.Fatal("an arbitrary modelPick struct granted external scope")
+	}
+}
+
+func TestExternalSpaceConversationAllowedAndScoped(t *testing.T) {
+	s, f := spaceTrackService(t)
+	s.devs = spaceDevs{fleetDevs: newFleetDevs()}
+	l := externalTestLauncher()
+	f.mu.Lock()
+	f.launcherList, f.devices[0].Reachable, f.devices[0].ExternalInventory = append(f.launcherList, l), true, true
+	f.agentModels = map[string][]proto.AgentModel{l.Name: l.External.Models}
+	f.mu.Unlock()
+	sess, err := s.Start(t.Context(), StartParams{Space: "qa-plain", Launcher: l.Name, Model: "vendor/model-two", Text: "hi"})
+	if err != nil || sess.ModelPick == nil || sess.ModelPick.Launcher != l.Name || sess.ModelPick.Model != "vendor/model-two" {
+		t.Fatalf("space external start: sess=%+v err=%v", sess, err)
+	}
+	if _, err := send(t, s, sess.SessionID, map[string]any{}); err != nil {
+		t.Fatalf("space external follow-up send: %v", err)
+	}
+	if _, handled, err := s.NodeAnswer(t.Context(), "server", "assistant.model", json.RawMessage(fmt.Sprintf(`{"session_id":%q}`, sess.SessionID))); err != nil || !handled {
+		t.Fatalf("space assistant.model readback: handled=%v err=%v", handled, err)
+	}
+	if _, err := s.Start(t.Context(), StartParams{Space: SpaceHealth, Launcher: l.Name, Model: "vendor/model-one", Text: "hi"}); err == nil {
+		t.Fatal("health space acquired external adapter scope")
 	}
 }

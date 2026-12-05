@@ -57,6 +57,7 @@ import { SegmentedTrack } from "../ui/Segmented";
 import { Pill } from "./settings/SettingsParts";
 import { startBlocked, ultracodeStartOffered } from "../lib/ultracode";
 import { UltracodeStartRow } from "./chat/UltracodeControls";
+import { DisclosureBody, DisclosureHeader } from "../ui/DisclosureSection";
 import { Icon } from "../ui/icons";
 import { ProviderName } from "../ui/ProviderName";
 import { t } from "../i18n";
@@ -68,7 +69,7 @@ import { initialLauncher, launcherBlock } from "../lib/launcher-health";
 import { opensAsOrcaChat, type DefaultOpens } from "../lib/orca-chat";
 import { navigate } from "../lib/router";
 import { providersPath } from "../lib/readiness";
-import { settingsHref } from "./settings/nav";
+import { settingsHref } from "../lib/settings-href";
 import { LauncherBlockedHelp } from "./LauncherBlockedHelp";
 import { launcherTitle, namedLauncher, namesFromProviders, providerIdNote, providerLabel, providerTitle, type Named } from "../lib/provider-names";
 import { WorkSessionForm } from "./WorkSessionForm";
@@ -363,7 +364,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const carrying = useRef<ModelChoice | null>(null);
   const formTop = useRef<HTMLDivElement>(null);
   const firstMessage = useRef<HTMLTextAreaElement>(null);
-  const advancedOptions = useRef<HTMLDetailsElement>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const workspaceCardRef = useRef<HTMLDivElement>(null);
   const worktreeBranchRef = useRef<HTMLInputElement>(null);
@@ -860,9 +861,15 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const documentHost = opensIn ?? hostDefault;
   // An explicit launcher family must agree with the catalog. Older Claude entries use launcherAgent's default.
   const documentAgent = listEntry?.agent_type || listEntry?.agent || agent;
+  const [modelPanelOpen, setModelPanelOpen] = useState(false);
   const documentScope = picked && listEntry && !loadingModels && !workspace && !desktopStart
     && documentAgent === agent && (agent === "claude" || codex) && PROJECT_DOCUMENT_HOSTS.has(documentHost)
     ? JSON.stringify([credential, manager, mid, documentHost, listLauncher, agent]) : null;
+  // Keep ProjectDocumentSource's rendered visibility steady while ModelPanel is open so switching between terminal
+  // and non-terminal launchers never shifts the modal or anchored picker vertically mid-interaction (#22232).
+  const stableDocumentScope = useRef<string | null>(documentScope);
+  if (!modelPanelOpen) stableDocumentScope.current = documentScope;
+  const displayedDocumentScope = modelPanelOpen ? stableDocumentScope.current : documentScope;
   const documentContextCurrent = !projectDocument || (projectDocument.owner === credential && projectDocument.manager === manager);
   useLayoutEffect(() => {
     if (!documentPreparation.current) return;
@@ -1110,7 +1117,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // Every opening starts at the task, including a phone-width sheet and a reopen without a remount.
   useEffect(() => {
     if (!open) return;
-    if (advancedOptions.current) advancedOptions.current.open = false;
+    setAdvancedOpen(false);
     firstMessage.current?.focus({ preventScroll: true });
   }, [open]);
   const settled = launchersOf === mid && !loadingModels;
@@ -1188,10 +1195,12 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     }
     const key = `${mid}:${startBlocker?.code ?? ""}:${wtError ? "wt" : ""}`;
     if (autoExpandedKey.current === key) return;
-    autoExpandedKey.current = key;
-    if (advancedOptions.current && !advancedOptions.current.open) {
-      advancedOptions.current.open = true;
+    // its fields mount when it opens: the focus moves on the next pass, once they are there
+    if (!advancedOpen) {
+      setAdvancedOpen(true);
+      return;
     }
+    autoExpandedKey.current = key;
     if (advancedBlockerField === "folder") {
       if (document.activeElement !== folderInputRef.current) {
         folderInputRef.current?.focus({ preventScroll: true });
@@ -1203,7 +1212,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
       worktreeBranchRef.current?.focus({ preventScroll: true });
       worktreeBranchRef.current?.scrollIntoView?.({ block: "nearest" });
     }
-  }, [open, mid, advancedBlockerField, startBlocker?.code, wtError]);
+  }, [open, mid, advancedBlockerField, startBlocker?.code, wtError, advancedOpen]);
   const catalogFailed = catalog.owner === credential && catalog.manager === manager
     && (catalog.failedMachines === null || catalog.failedMachines?.includes(mid));
 
@@ -1388,7 +1397,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
 
   return (
     <ProjectDocumentContext value={{
-      open, scope: documentScope, busy: wtBusy, attached: projectDocument?.snapshot ?? null, blocked: documentBlocked,
+      open, scope: displayedDocumentScope, busy: wtBusy, attached: projectDocument?.snapshot ?? null, blocked: documentBlocked,
       onAttach: (snapshot) => {
         if (!open || !documentScope || submitted.current || credential !== credentialOwner()) return;
         setProjectDocument((current) => current ?? { snapshot, owner: credential, manager });
@@ -1458,7 +1467,6 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                 releaseAttachments(attachments.filter((a) => a.id === id));
                 setAttachments((current) => current.filter((a) => a.id !== id));
               }} /></div>}
-              <ProjectDocumentSource />
               <textarea
                 ref={firstMessage}
                 autoFocus={typeof document === "undefined" || !document.documentElement.classList.contains("is-spatial")}
@@ -1513,10 +1521,12 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                       dismiss();
                       navigate(settingsHref("models", null, false, null, "providers"));
                     }}
+                    onOpenChange={setModelPanelOpen}
                   />
                 </span>
               </div>
             </div>
+            <ProjectDocumentSource />
             {runs && launchersOf === mid && startIsOrchestrator && (
               <div className="mt-2" data-testid="new-agent-orchestrator">
                 <OrchestratorPickers
@@ -1656,16 +1666,16 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
           </Field>
 
           {catalogFailed && <p role="alert" className="text-submeta text-red">{t("newagent.workspace_load_failed")}</p>}
-          <details ref={advancedOptions} data-testid="new-agent-advanced" className="group rounded-card bg-inset shadow-hairline">
-            <summary aria-controls="new-agent-advanced-content" className="flex cursor-pointer list-none items-center gap-3 px-4 py-2.5 pointer-coarse:min-h-11">
+          <div data-testid="new-agent-advanced" className="rounded-card bg-inset shadow-hairline">
+            <DisclosureHeader open={advancedOpen} onToggle={() => setAdvancedOpen((o) => !o)} controls="new-agent-advanced-content" chevron="end" chevronClassName="text-ink-3"
+              className="flex w-full min-w-0 items-center gap-3 px-4 py-2.5 pointer-coarse:min-h-11">
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-meta text-ink">{t("newagent.advanced_options")}</span>
                 <span className="mt-0.5 block truncate text-submeta text-ink-3">{advancedSummary || t("newagent.advanced_summary")}</span>
               </span>
               {advancedSummary && <span className="shrink-0 text-submeta text-ink-3">{t("newagent.advanced_configured")}</span>}
-              <Icon name="chevron" size={12} stroke={2} className="shrink-0 -rotate-90 text-ink-3 transition-transform duration-150 group-open:rotate-0" />
-            </summary>
-            <div id="new-agent-advanced-content" className="border-t border-line bg-inset">
+            </DisclosureHeader>
+            <DisclosureBody open={advancedOpen} id="new-agent-advanced-content" className="border-t border-line bg-inset">
           <div className="flex flex-col gap-4 p-3">
           {workspace ? <Field label={t("newagent-workspace.destination")}>
             <div
@@ -1980,8 +1990,8 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
             </Field>
           )}
           </div>
-            </div>
-          </details>
+            </DisclosureBody>
+          </div>
 
 
         </div>

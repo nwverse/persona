@@ -68,6 +68,9 @@ type Hello struct {
 	// ApprovalMirrors: the hub validates deterministic display copies, normalizes their actions to the authoritative
 	// interaction and withdraws them with it. An older hub omits this; the manager then sends only authoritative cards.
 	ApprovalMirrors bool `json:"approval_mirrors,omitempty"`
+	// WebBundleReviewSelection means the Hub binds an optional reviewer choice
+	// to the owner request and supports jobs executed entirely by the manager.
+	WebBundleReviewSelection bool `json:"web_bundle_review_selection,omitempty"`
 	// QuietPush: the hub's push tiering switch (the low-distraction switch, docs/server/server.md) is on. The manager
 	// then holds back what is its own to send, by the same levels the hub filters pushes by: a supervised card is not
 	// handed to the owner on a timeout, a P1 escalation and conclusion / progress cards post nothing. An older hub never
@@ -126,6 +129,9 @@ type Placement struct {
 	TaskExecutionLegacyFallback *bool `json:"task_execution_legacy_fallback,omitempty"`
 	// NodeUpdateHandoffGraceSeconds bounds natural-idle update waits before new headless turns are refused (default 60).
 	NodeUpdateHandoffGraceSeconds *int `json:"node_update_handoff_grace_seconds,omitempty"`
+	// ClosedWorktreeTTLHours is manager.json's assistant.closed_worktree_ttl_hours (#23208): a closed task's own
+	// worktree is reclaimed this many hours after the task closed, when nothing in it would be lost. Nil or zero is off.
+	ClosedWorktreeTTLHours *int `json:"closed_worktree_ttl_hours,omitempty"`
 	// AssistantRewindOff disables Assistant conversation rewind and in-place editing when set to true via
 	// manager.json ("assistant_rewind_enabled": false). Default is enabled (false); never disables read-only viewing
 	// of already saved historical branches (#18238).
@@ -192,8 +198,11 @@ type Device struct {
 	ModelConfiguration bool   `json:"model_configuration,omitempty"`
 	// ExternalInventory is announced only by a node with an enabled, trusted local model adapter.
 	ExternalInventory bool `json:"external_inventory,omitempty"`
+	// RepoAdapters is announced by an online node with a local repository adapter registration.
+	RepoAdapters bool `json:"repo_adapters,omitempty"`
 	// TaskInstructions: this node preserves delegated instructions separately, including fallback/resume.
 	TaskInstructions bool `json:"task_instructions,omitempty"`
+	StartIdempotency bool `json:"start_idempotency,omitempty"`
 	// ScratchWorkspace: this node supports managed isolated scratch directories (workspace.scratch.prepare).
 	ScratchWorkspace bool `json:"scratch_workspace,omitempty"`
 	// ClaudeVersion is Claude Code's version there ("" when it has none or never said): 设置 › 模型供应商's built-in
@@ -307,15 +316,16 @@ type NotifyRequest struct {
 	Notification Notification `json:"notification"`
 }
 
-// NotifyResult is notify.request's answer. Held says the hub's low-distraction (ln) mode kept the push off the phone
-// (for the "Needs you" list / briefings); Reason is why, one of the hub's intercept reasons. For an assistant's push or
-// a finished turn the hub also says where it went: Devices, how many devices it was handed to now (a push route, a
-// ws_notify connection, a browser's Web Push; not a delivery receipt), and Kept, how many offline devices keep it for
-// their next connection. With Devices 0 and nothing held, Reason is "no_device" or "filtered" (every device that could
-// take it turned it off), as POST /api/v1/notify answers. Devices is nil from a hub that does not report it (older,
-// a card's push, or a notification handed over before). Queued is the manager's own: its outbox kept the push while
-// the hub is away (never on the wire). The assistant's notify_user tool tells the model what happened from it, so the
-// model never assumes the user was alerted when nobody was.
+// NotifyResult is notify.request's answer. Held says the hub's grading, attention or structured-dedup policy kept the
+// push off the phone; Reason says why. A session mute or keyless notify_user cooldown instead has Held=false and
+// Reason="muted" or "ln_notify_cooldown_10m": these delivery drops are not grading holds and create no held-push
+// intercept. For an assistant's push or a finished turn the hub also says where it went: Devices, how many device
+// routes it was handed to now (APNs, a ws_notify connection or a browser's Web Push; not a delivery receipt), and Kept,
+// how many offline devices keep it for their next connection. With Devices 0 and nothing held or dropped, Reason is
+// "no_device" or "filtered" (every device that could take it turned it off), as POST /api/v1/notify answers. Devices
+// is nil from a hub that does not report it (older, a card's push, or a notification handed over before). Queued is the
+// manager's own: its outbox kept the push while the hub is away (never on the wire). The assistant's notify_user tool
+// tells the model what happened from it, so the model never assumes the user was alerted when nobody was.
 type NotifyResult struct {
 	OK      bool   `json:"ok"`
 	Held    bool   `json:"held,omitempty"`

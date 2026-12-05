@@ -96,8 +96,9 @@ type Hub struct {
 	terms terminals  // the terminal tab's live streams (terminal.go)
 	fulls fullRelays // the web's full herdr views (herdrclient.go)
 
-	devices devicesState // the manager's machines as it reports them (devices_link.go)
-	trust   machineTrust // the computers waiting to be confirmed (machine_trust.go)
+	devices      devicesState     // the manager's machines as it reports them (devices_link.go)
+	backfillGate readPriorityGate // yields bulk history backfills to foreground reads/watches (read_priority.go)
+	trust        machineTrust     // the computers waiting to be confirmed (machine_trust.go)
 	// machineAdd: one computer is added for a pairing code at a time (machines_add.go), so two get different ids.
 	machineAdd sync.Mutex
 	// linkSwitch: the switches of ssh computers to Persona Link under way (link_switch.go).
@@ -331,6 +332,10 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 		slot: slot,
 	}
 	defer func() { h.flushTraffic(time.Now(), true) }()
+	h.bus.stats = newBusStats(h.logf)
+	if h.bus.stats != nil {
+		defer h.bus.stats.flush(true)
+	}
 	h.extLost.started = time.Now() // managers' extensions may call before their managers are back (extensions_proof.go)
 	h.teeErrors()                  // the log's error lines become reports while an extension takes them (error_reports.go)
 	h.builtinLooks = builtinPersonaFS()
@@ -454,7 +459,7 @@ func (h *Hub) closeDatabaseAfterWorkers(cancel context.CancelFunc, closeDatabase
 		h.stopHelloWriters()
 		return nil
 	})
-	nodes := h.shutdown.step(h, "node connections", func(context.Context) error {
+	nodes := h.shutdown.stepWithin(h, "node connections", shutdownWorkersTimeout, func(context.Context) error {
 		h.nodeWorkers.Wait()
 		return nil
 	})

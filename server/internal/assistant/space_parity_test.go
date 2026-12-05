@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -53,9 +55,14 @@ func TestSpacePrepareSendsSharedWorkGuide(t *testing.T) {
 		f.hello.Locale = locale
 		md := s.spaceClaudeMD(ctx, "server", e, false)
 		for _, rule := range []string{"`task_plan`", "`agent_start`", "`a2a_sessions`（`presets: true`）", "`a2a_send`", "不要自己在命令行里直接跑",
-			"不读、不联系别的空间和主对话的会话"} {
+			"用户点名的模型照原话写进 `model`", "不要换模型，也不要少派一路", "确需跨空间或联系主对话时说明理由", "call the read tools directly"} {
 			if !strings.Contains(md, rule) {
 				t.Errorf("locale %q: the space baseline lacks %q", locale, rule)
+			}
+		}
+		for _, legacy := range []string{"不要自己猜 `model` 的 ID", "不读、不联系别的空间和主对话的会话", "use the snapshot"} {
+			if strings.Contains(md, legacy) {
+				t.Errorf("locale %q: legacy rule %q still present", locale, legacy)
 			}
 		}
 		if strings.Contains(md, "persona-work") {

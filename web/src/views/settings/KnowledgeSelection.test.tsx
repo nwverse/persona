@@ -8,7 +8,8 @@ import { DOC_RULES, MESSAGE_RULES, type KBSelection } from "../../lib/kb-selecti
 import { KnowledgeSelectionEditor } from "./KnowledgeSelection";
 
 const events = vi.hoisted(() => new Map<string, (msg: Record<string, unknown>) => void>());
-vi.mock("../../lib/store", () => ({ onHubEvent: (type: string, callback: (msg: Record<string, unknown>) => void) => { events.set(type, callback); return () => events.delete(type); } }));
+const hello = vi.hoisted(() => ({ features: [] as string[] }));
+vi.mock("../../lib/store", () => ({ useStore: (select: (s: unknown) => unknown) => select({ features: hello.features, loaded: true }), onHubEvent: (type: string, callback: (msg: Record<string, unknown>) => void) => { events.set(type, callback); return () => events.delete(type); } }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const fixture = (): KBSelection => ({
   version: 1,
@@ -63,6 +64,7 @@ const render = async (manager = "assistant") => { await act(async () => root.ren
 beforeEach(async () => {
   await initI18n("en");
   setToken("fixture-token");
+  hello.features = ["modules", "module.knowledge-ui"];
   saved = []; readFails = false; writeFails = false; sourcesAnswer = undefined;
   vi.stubGlobal("fetch", vi.fn(fetcher));
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
@@ -262,4 +264,14 @@ it("clears its own change echo only after confirming the saved document through 
   expect(host.textContent).not.toContain(label("external_change"));
   expect(host.textContent).toContain(label("saved"));
   type(input(), "11"); expect(button("save").disabled).toBe(false);
+});
+
+it("offers the chat-history picker only while the knowledge-ui module is on; documents and chosen items stay", async () => {
+  for (const [features, chat] of [[["modules", "module.knowledge-ui"], true], [["modules"], false], [["other-feature"], true], [[], true]] as const) {
+    hello.features = [...features];
+    await render();
+    expect(Boolean(button("add_chat")), features.join()).toBe(chat);
+    expect(button("add_doc")).toBeTruthy();
+    expect(host.textContent).toContain("Same name");
+  }
 });

@@ -21,6 +21,17 @@ import { Haptics } from '../platform/Haptics';
 import { toastCenter } from '../models/ToastCenter';
 import { SavedPromptsSheet } from './SavedPromptsSheet';
 import { NavigationOrderSheet } from './NavigationOrderSheet';
+import type { OnboardingPersistenceState, OnboardingStepAction } from '../core/OnboardingReadiness';
+import {
+  defaultOnboardingPersistence,
+  ONBOARDING_VIEW_STORAGE_KEY,
+  parseOnboardingPersistence
+} from '../core/OnboardingReadiness';
+import {
+  ChecklistSettingsRow,
+  OnboardingChecklist,
+  saveOnboardingPersistence
+} from './OnboardingChecklist';
 
 const AGENT_OPTIONS:string[] = ['phone_agent_folders','phone_claude_config','phone_codex_config','phone_agy_config','triage'];
 const LOCAL_SEARCH_ROUTES:string[] = ['phone_agent_folders','launchers','engine','schedules','privacy','ssh','node_update','ledger','diagnostics'];
@@ -41,10 +52,13 @@ function settingIcon(id:string):Resource {
     case 'assistant': return Symbols.persona;
     case 'labs': return $r('sys.symbol.slider_horizontal_2');
     case 'standing_authorizations': return $r('sys.symbol.checkmark_shield');
+    case 'assistant_watches': return $r('sys.symbol.eye');
     case 'owner_approval': return $r('sys.symbol.checkmark_shield');
     case 'saved_prompts': return $r('sys.symbol.doc_plaintext');
+    case 'weekly_review': return Symbols.calendar;
     case 'assistant_notifications': return $r('sys.symbol.bell');
     case 'push_intercepts': return $r('sys.symbol.bell_slash');
+    case 'integrations': return Symbols.apps;
     case 'channels': return $r('sys.symbol.ellipsis_bubble');
     case 'connectors': return $r('sys.symbol.link');
     case 'extensions': return Symbols.apps;
@@ -108,8 +122,10 @@ function settingTint(id:string):ResourceColor {
     case 'assistant':
     case 'labs':
     case 'standing_authorizations':
+    case 'assistant_watches':
     case 'owner_approval':
     case 'saved_prompts':
+    case 'weekly_review':
     case 'privacy':
     case 'phone_xiaoyi':
       return Colors.ai;
@@ -117,6 +133,7 @@ function settingTint(id:string):ResourceColor {
     case 'phone_live_screen':
     case 'ssh':
       return Colors.teal;
+    case 'integrations':
     case 'channels':
     case 'phone_inbox_sources':
     case 'connectors':
@@ -161,9 +178,12 @@ function settingLabel(id:string, label:(page:string)=>string):string {
   if (id === 'models') return tr('phone_settings_models');
   if (id === 'assistant') return tr('phone_settings_profile');
   if (id === 'labs') return tr('labs_title');
+  if (id === 'integrations') return tr('integrations_v2_title');
   if (id === 'standing_authorizations') return tr('standing_auth_title');
+  if (id === 'assistant_watches') return tr('assistant_watches_title');
   if (id === 'owner_approval') return tr('owner_approval_title');
   if (id === 'saved_prompts') return tr('saved_prompts_title');
+  if (id === 'weekly_review') return tr('weekly_review_title');
   if (id === 'navigation_order') return tr('navigation_order_title');
   if (id === 'assistant_notifications') return tr('notif_center_title');
   if (id === 'push_intercepts') return tr('push_intercepts_title');
@@ -232,17 +252,38 @@ export struct SettingsDirectory {
   @Require @Param label: (page: string) => string;
   @Event onOpen: (page: string) => void = () => {};
   @Event onQueryChange: (query: string) => void = () => {};
+  @Event onStartFirstChat: () => void = () => {};
   private field: TextInputController = new TextInputController();
   private mounted: boolean = false;
   private statusRevision:number=0;
   @Local hubUpdate:Record<string,Object>={};
   @Local private savedPromptsOpen: boolean = false;
   @Local private navigationOrderOpen: boolean = false;
+  @Local private checklistOpen: boolean = false;
+  @Local private checklistRefreshRev: number = 0;
+  @Local private onboardingPersistence: OnboardingPersistenceState = defaultOnboardingPersistence();
   @Local private translationStore: ReplyTranslationStore = replyTranslationStore;
 
   aboutToAppear(): void { this.mounted=true; this.query=this.initialQuery; this.meeting.open(this.model); this.readHubStatus(); }
   aboutToDisappear():void { this.mounted=false; this.statusRevision++; this.meeting.close(); }
   @Monitor('model.profile','model.features','model.connected') meetingOwnerChanged():void { this.meeting.open(this.model);this.readHubStatus(); }
+  private loadOnboardingPersistence(): void {
+    this.onboardingPersistence = defaultOnboardingPersistence();
+    if (!this.model.profile?.id || typeof this.model.captureView !== 'function') {
+      return;
+    }
+    this.model.captureView(ONBOARDING_VIEW_STORAGE_KEY).read().then((raw: string) => {
+      if (this.mounted) this.onboardingPersistence = parseOnboardingPersistence(raw);
+    }).catch(() => {});
+  }
+  private handleChecklistAction(action: OnboardingStepAction): void {
+    this.checklistOpen = false;
+    if (action === 'hub') this.openEntry('phone_hubs');
+    else if (action === 'devices') this.openEntry('machines');
+    else if (action === 'notifications') this.openEntry('notifications');
+    else if (action === 'models') this.openEntry('models');
+    else if (action === 'first_chat') this.onStartFirstChat();
+  }
   private async readHubStatus():Promise<void> {
     const owner=this.model,revision=++this.statusRevision;
     this.hubUpdate={};
@@ -263,7 +304,11 @@ export struct SettingsDirectory {
   private account():string { return this.currentManager()?.title || this.ownerName || tr('persona'); }
   private subtitle(id:string):string {
     if (id==='phone_hubs') return tr(!this.model.connected ? 'offline' : this.model.ssh.phase==='connected' ? 'phone_hub_connected_ssh' : 'phone_hub_connected');
-    if (id==='labs') return this.model.labsSeen !== null && !this.model.labsSeen.includes('todos_v2') ? tr('labs_new_badge') : '';
+    if (id==='labs') {
+      const unseenTodos = this.model.labsSeen !== null && !this.model.labsSeen.includes('todos_v2');
+      const unseenIntegrations = this.model.integrationsV2Supported && this.model.labsSeen !== null && !this.model.labsSeen.includes('integrations_v2');
+      return (unseenTodos || unseenIntegrations) ? tr('labs_new_badge') : '';
+    }
     if (id==='hub_update' || id==='phone_settings_advanced') {
       const message=phoneHubUpdateMessage(Wire.text(this.hubUpdate,'state'),Wire.bool(Wire.object(this.hubUpdate,'latest'),'newer'),Wire.text(this.hubUpdate,'channel'));
       return message ? tr(message) : id==='hub_update' ? Wire.text(this.hubUpdate,'version') : '';
@@ -306,7 +351,7 @@ export struct SettingsDirectory {
         return Wire.bool(capability,'enabled') && Wire.bool(capability,'screen_sharing');
       });
     });
-    return phoneSettingsRows(this.advanced,group,this.model.features,!!this.model.profile.id&&!this.model.demo,screens,canIUse('SystemCapability.Notification.ReminderAgent'));
+    return phoneSettingsRows(this.advanced,group,this.model.features,!!this.model.profile.id&&!this.model.demo,screens,canIUse('SystemCapability.Notification.ReminderAgent'),this.model.useIntegrationsV2());
   }
   private restoreSearchFocus(): void {
     const query=this.initialQuery, scope=this.model.scope();
@@ -352,6 +397,29 @@ export struct SettingsDirectory {
       onClose: () => {
         this.navigationOrderOpen = false;
       }
+    })
+  }
+  @Builder onboardingChecklistSheetBuilder() {
+    OnboardingChecklist({
+      model: this.model,
+      fromSettings: true,
+      inlineDocked: false,
+      persistence: this.onboardingPersistence,
+      onStepAction: (action: OnboardingStepAction) => this.handleChecklistAction(action),
+      onDismiss: () => { this.checklistOpen = false; },
+      onComplete: () => {
+        const next: OnboardingPersistenceState = {
+          dismissed: true,
+          completedAt: Date.now(),
+          acknowledgedNotificationStep: true
+        };
+        this.onboardingPersistence = next;
+        this.checklistOpen = false;
+        saveOnboardingPersistence(this.model, next)
+          .then(() => { this.checklistRefreshRev++; })
+          .catch(() => {});
+      },
+      onClose: () => { this.checklistOpen = false; this.checklistRefreshRev++; }
     })
   }
   @Builder savedPromptsSheetBuilder() {
@@ -500,6 +568,17 @@ export struct SettingsDirectory {
       if (this.query.trim() && !this.advanced) {
         this.section(() => tr('settings_search_results'))
       } else {
+        if (!this.advanced) ListItem() {
+          ChecklistSettingsRow({
+            model: this.model,
+            elevated: this.elevated,
+            refreshRevision: this.checklistRefreshRev,
+            onOpen: () => {
+              this.loadOnboardingPersistence();
+              this.checklistOpen = true;
+            }
+          })
+        }
         if (!this.advanced) ListItem() { this.identity() }
         if (this.rows('assistant').length) this.section(() => this.advanced ? this.account() : '',this.rows('assistant'))
         if (!this.advanced && this.currentManager()) {
@@ -524,6 +603,12 @@ export struct SettingsDirectory {
         backgroundColor: Colors.sheetBackground
       })
     Column().width(0).height(0).bindSheet($$this.navigationOrderOpen, this.navigationOrderSheetBuilder(), {
+      height: SheetSize.LARGE,
+      showClose: false,
+      dragBar: true,
+      backgroundColor: Colors.sheetBackground
+    })
+    Column().width(0).height(0).bindSheet($$this.checklistOpen, this.onboardingChecklistSheetBuilder(), {
       height: SheetSize.LARGE,
       showClose: false,
       dragBar: true,

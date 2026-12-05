@@ -226,21 +226,25 @@ func (s *Service) mainChatFitState(ctx context.Context, machine, name string, re
 	return mainChatFitResult{fit: mainChatGone, transient: true, launchers: fits}
 }
 
+// A missing launcher's rediscovery waits its machine's recovery WaitSeconds (defaultLauncherRecoverySeconds without
+// one, never more than maxLauncherRecoverySeconds), each launcherRecoverySecond long, and looks again every
+// launcherRecoveryPoll. TestMain shortens the second and the poll, so a test that only passes a missing launcher does
+// not wait out whole seconds.
 const (
-	defaultLauncherRecoveryWait = 30 * time.Second
-	maxLauncherRecoveryWait     = 2 * time.Minute
+	defaultLauncherRecoverySeconds = 30
+	maxLauncherRecoverySeconds     = 120
 )
 
-var launcherRecoveryPoll = time.Second
+var launcherRecoveryPoll, launcherRecoverySecond = time.Second, time.Second
 
 func (s *Service) launcherRecovery(ctx context.Context, machine, name string) (time.Duration, []string) {
 	cfg := s.hello(ctx).Models.LauncherRecovery[machine]
-	wait := defaultLauncherRecoveryWait
+	wait := defaultLauncherRecoverySeconds * launcherRecoverySecond
 	if cfg.WaitSeconds > 0 {
-		wait = time.Duration(cfg.WaitSeconds) * time.Second
+		wait = time.Duration(cfg.WaitSeconds) * launcherRecoverySecond
 	}
-	if wait > maxLauncherRecoveryWait {
-		wait = maxLauncherRecoveryWait
+	if most := maxLauncherRecoverySeconds * launcherRecoverySecond; wait > most {
+		wait = most
 	}
 	return wait, cfg.Fallbacks[name]
 }

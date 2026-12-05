@@ -1,6 +1,6 @@
-Plan multi-step work. Main/lead, readonly, user_requested and preapproved tasks start now; others and owner_step wait for 开始. Queued = dispatched, not started. Reuse live Agents via agent_send; reminders/events aren't tasks. Writable tasks need done_when; read-only ones need goal. Edits need readonly=false + write permission. Respect org read-only refusals; only the owner closes terminals on acceptance. An explicit repository URL or path takes precedence. Non-repository tasks need no lookup (not a mandatory dispatch preflight). Use task_retry for failed starts. Field rules (placement, leads, overlap, continues, workspace, readonly launchers): persona-work references/task-plan.md.
+Plan work. Main/lead, readonly, user_requested, preapproved start now; others/owner_step wait for 开始. Queued≠started. Reuse live Agents via agent_send. Writable: done_when; readonly: goal. Edits: readonly=false + write mode. Honor org readonly; owner closes terminals. An explicit repository URL or path takes precedence. Non-repository tasks need no lookup (not a mandatory dispatch preflight). Retry failed starts via task_retry. Rules: persona-work references/task-plan.md.
 
-`wait_seconds` observes up to 50 seconds after dispatch. Inline observation: `completed` (this input's `reply`), `question` (pending `interaction_id`), or `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`. It records known input and session ids and never answers questions, accepts tasks, resends or cancels work. Normal supervision and `task_review` apply. Older nodes may time out instead of an unrelated reply. Only an immediately dispatchable single task waits.{{template "shared/mcp_language" .}}
+`wait_seconds` observes up to 50 seconds after dispatch. Inline observation: `completed` (this input's `reply`), `question` (pending `interaction_id`), or `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`. Observation records known input and session references; never answers questions, accepts tasks, resends, or cancels work; normal supervision and `task_review` still apply. Older nodes time out rather than return an unrelated reply. Only an immediately dispatchable single-task plan waits.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -86,9 +86,12 @@ Plan multi-step work. Main/lead, readonly, user_requested and preapproved tasks 
               { "type": "object", "required": ["new"], "additionalProperties": false, "properties": { "new": { "type": "object", "additionalProperties": false, "properties": { "branch": { "type": "string" } } } } }
             ]
           },
+          "runtime": {"type": "string", "description": "runtime"},
+          "channel": {"type": "string", "description": "channel"},
+          "capability": {"type": "string", "enum": ["readonly", "plan", "workspace", "full"], "description": "capability"},
           "launcher": {
             "type": "string",
-            "description": "listed launcher"
+            "description": "legacy alias"
           },
           "host": {
             "type": "string",
@@ -117,22 +120,27 @@ Plan multi-step work. Main/lead, readonly, user_requested and preapproved tasks 
           },
           "ultracode": {
             "type": "boolean",
-            "description": "large tasks only; never in prompt/title"
+            "description": "large tasks; not in prompt"
           },
-          "multi_issue_report": {"type":"boolean","description":"several-issue report; needs findings"},
+          "agy_mode": {
+            "type": "string",
+            "enum": ["boost", "goal", "teamwork"],
+            "description": "agy only; empty: none"
+          },
+          "multi_issue_report": {"type":"boolean","description":"multi-issue; needs findings"},
           "readonly": {
             "type": "boolean",
-            "description": "true: no edits, commits or outward writes"
+            "description": "true: no edits/writes"
           },
           "work_mode": {
             "type": "string",
             "enum": ["execute", "research", "coordinate"],
-            "description": "new task; default by readonly"
+            "description": "default by readonly"
           },
           "completion_mode": {
             "type": "string",
             "enum": ["inherit", "draft", "ready", "landed", "verified"],
-            "description": "new task; inherit: settings"
+            "description": "inherit: settings"
           },
           "user_requested": {
             "type": "boolean",
@@ -141,7 +149,7 @@ Plan multi-step work. Main/lead, readonly, user_requested and preapproved tasks 
           "owner_step": {"type": "string", "enum": ["money", "outward", "irreversible"], "description": "needs owner Start"},
           "why": {
             "type": "string",
-            "description": "{{if eq .Lang "en"}}One-line reason in English for machine, directory and model.{{else if eq .Lang "ja"}}コンピュータ・ディレクトリ・モデルの理由を日本語で一行。{{else}}One-line reason in Chinese for machine, directory and model.{{end}}"
+            "description": "{{if eq .Lang "en"}}English reason: machine, dir, model.{{else if eq .Lang "ja"}}コンピュータ・ディレクトリ・モデルの理由（日本語）。{{else}}Chinese reason: machine, dir, model.{{end}}"
           },
           "done_when": {
             "type": "array",
@@ -153,7 +161,7 @@ Plan multi-step work. Main/lead, readonly, user_requested and preapproved tasks 
           },
           "goal": {
             "type": "string",
-            "description": "{{if eq .Lang "en"}}One-line outcome in English; required for read-only tasks.{{else if eq .Lang "ja"}}得られる結果を日本語で一行。読み取り専用タスクは必須。{{else}}One-line outcome in Chinese; required for read-only tasks.{{end}}"
+            "description": "{{if eq .Lang "en"}}English outcome; read-only tasks.{{else if eq .Lang "ja"}}得られる結果（日本語）。読み取り専用タスクは必須。{{else}}Chinese outcome; read-only tasks.{{end}}"
           },
           "out_of_bounds": {
             "type": "array",
@@ -251,12 +259,12 @@ Plan multi-step work. Main/lead, readonly, user_requested and preapproved tasks 
           },
           "tier": {
             "type": "string",
-            "description": "preset from 模型档位; launcher/model/effort/speed override it"
+            "description": "optional preset; explicit launcher/model/effort/speed override"
           },
           "speed": {
             "type": "string",
             "enum": ["standard", "fast", "ultrafast"],
-            "description": "new-start speed; standard default; Codex fast/ultrafast, Claude Code fast"
+            "description": "speed: standard/fast/ultrafast"
           },
           "effort": {
             "type": "string",

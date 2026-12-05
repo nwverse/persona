@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { hubServes, moduleFeature } from "../../core/module-host";
 import { t } from "../../i18n";
 import { api, credentialOwner, enc, errorText, getToken, subscribeCredentialOwner } from "../../lib/api";
 import type { HubConnector } from "../../lib/connectors";
 import type { KBDetailResponse, KBList } from "../../lib/kb";
 import { groupSelectionRule, moveSelectionLevel, selectionItemKey, selectChatSources, isSelectionSources, validSelection, type KBSelection, type SelectionCandidates, type SelectionSources, type SelectionItem, type SelectionRules } from "../../lib/kb-selection";
 import { defaultManager, MANAGER_HEADER, messageManager } from "../../lib/manager-choice";
-import { onHubEvent } from "../../lib/store";
+import { onHubEvent, useStore } from "../../lib/store";
 import { Button, Loading } from "../../ui/atoms";
 import { ConfigurationManager } from "./ConfigurationManager";
 import { KnowledgeTopicsSwitch } from "./KnowledgeTopics";
@@ -24,6 +25,9 @@ export function KnowledgeSelection({ manager }: { manager?: string } = {}) {
 /** Exported for public-adapter tests; Settings uses the roster and credential keyed wrapper above. */
 export function KnowledgeSelectionEditor({ manager, owner }: { manager: string; owner: string }) {
   const [token] = useState(getToken);
+  // Chat history is the knowledge-ui module's: with it switched off the hub answers 404 for a source, so the
+  // picker is not offered (documents and items already chosen stay). An older hub without the marker shows it.
+  const historyModule = useStore((s) => hubServes(moduleFeature("knowledge-ui"), s));
   const [selection, setSelection] = useState<KBSelection | null>(null);
   const [saved, setSaved] = useState("");
   const [error, setError] = useState("");
@@ -138,7 +142,7 @@ export function KnowledgeSelectionEditor({ manager, owner }: { manager: string; 
             <p className="mt-2 text-[11.5px] leading-relaxed text-ink-3">{text(!item.read ? "not_read" : item.store ? item.kind === "doc" ? "store_all_doc" : "store_all" : item.kind === "chat" ? "chat_personal" : "doc_rules")}</p>
           </div>)}
           <div className="flex flex-wrap gap-2 px-4 py-3">
-            <Button onClick={() => setPicker(picker === "chat" ? null : "chat")}>{text("add_chat")}</Button>
+            {historyModule && <Button onClick={() => setPicker(picker === "chat" ? null : "chat")}>{text("add_chat")}</Button>}
             <Button onClick={() => setPicker(picker === "doc" ? null : "doc")}>{text("add_doc")}</Button>
           </div>
           {picker && <ItemPicker key={picker} kind={picker} request={request} current={current} items={selection.items ?? []} onAdd={add} manager={manager} />}

@@ -108,6 +108,10 @@ nonisolated struct InboxItem: Codable, Identifiable, Hashable, Sendable {
     var handoffs: [Handoff]?
     /// The rows merged into this one by hand (#6480); the hub hides them from every list.
     var mergedFrom: [MergeRef]?
+    /// Folder path (e.g. "work/alerts/engine") when filed; nil or empty when unfiled. Older hubs omit both.
+    var folder: String? = nil
+    /// Who last filed this item (model or user). Older hubs and untouched items omit it.
+    var folderBy: FolderBy? = nil
 
     /// One row merged into another: where it came from.
     nonisolated struct MergeRef: Codable, Hashable, Sendable {
@@ -369,12 +373,18 @@ nonisolated struct InboxItem: Codable, Identifiable, Hashable, Sendable {
         case id, source, kind, account, title, `where`, sender, avatar, preview, count, tier, summary, body, reason, read, lark, mail, doc, moment, context, agent, translations, connector, mutes, version, parent
         case status, urgent, recap, handling, suggestion, follow, now, chain, related, manager, handoffs
         case mergedFrom = "merged_from"
+        case folder
+        case folderBy = "folder_by"
         case mailBodyClipping = "mail_body_truncated"
         case accountName = "account_name", startedAt = "started_at", updatedAt = "updated_at", doneAt = "done_at", doneBy = "done_by"
         case chainCount = "chain_count"
     }
 
     var isDone: Bool { doneAt != nil }
+    /// Projection fields for `PersonaWire`'s `InboxFolders` tree, counts and suggestions.
+    var folderFields: InboxFolderItemFields {
+        InboxFolderItemFields(folder: folder, folderBy: folderBy, doneAt: doneAt)
+    }
     /// Listed with part of its chain: the rest is read when it opens.
     var chainCut: Bool { (chainCount ?? 0) > (chain?.count ?? 0) }
     var isLark: Bool { source == "lark" }
@@ -763,7 +773,17 @@ extension APIClient {
     func deleteInboxPolicy(_ id: String) async throws { try await delete("/api/v1/inbox/policies/" + id) }
 
     private struct InboxText: Codable { var text: String }
-    private struct InboxReplyBody: Encodable { var text: String; var changes: [InboxItem.DocChange]?; var card: String? }
+    private struct InboxReplyBody: Encodable {
+        var text: String
+        var changes: [InboxItem.DocChange]?
+        var card: String?
+        var selectedSender: String?
+
+        enum CodingKeys: String, CodingKey {
+            case text, changes, card
+            case selectedSender = "selected_sender"
+        }
+    }
     private struct InboxHandoffBody: Encodable { var text: String; var clientID: String
         enum CodingKeys: String, CodingKey { case text, clientID = "client_id" }
     }
@@ -802,11 +822,28 @@ extension APIClient {
         try await post("/api/v1/inbox/" + id + "/draft", body: InboxDraftBody(instruction: instruction), timeout: 90, as: InboxText.self).text
     }
 
+    /// Scope identifier isolating cached `/senders` responses by hub URL, manager, and messaging account.
+    var outboundSenderScope: String {
+        "\(config.url.absoluteString)#\(managerID ?? "")#\(larkAccount.map(String.init) ?? "")"
+    }
+
+    /// Queries the available outbound sender identities for an inbox reply/suggestion item (`GET /api/v1/inbox/{id}/senders`).
+    func inboxSenders(_ id: String, version: Int? = nil) async throws -> OutboundSendersResponse {
+        var query: [String: String] = [:]
+        if let version { query["version"] = String(version) }
+        let encodedID = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(["/"])) ?? id
+        let data = try await request("GET", "/api/v1/inbox/" + encodedID + "/senders", query: query)
+        return try JSON.decoder.decode(OutboundSendersResponse.self, from: data)
+    }
+
     /// Sends the user's reply (in the Feishu chat, as a mail reply, or as a comment in the document, moving the rows'
     /// status in `changes` first) and files the item as done. `card`: Send on that message card, which the hub sends once
     /// and refuses for an item handled since (409 `inbox_item_done`, #4797).
-    func inboxReply(_ id: String, text: String, changes: [InboxItem.DocChange] = [], card: String? = nil) async throws {
-        try await post("/api/v1/inbox/" + id + "/reply", body: InboxReplyBody(text: text, changes: changes.isEmpty ? nil : changes, card: card),
+    func inboxReply(_ id: String, text: String, changes: [InboxItem.DocChange] = [], card: String? = nil, selectedSender: String? = nil) async throws {
+        let sender = selectedSender?.trimmingCharacters(in: .whitespacesAndNewlines)
+        try await post("/api/v1/inbox/" + id + "/reply",
+                       body: InboxReplyBody(text: text, changes: changes.isEmpty ? nil : changes, card: card,
+                                            selectedSender: sender?.isEmpty == false ? sender : nil),
                        timeout: 60)
     }
 
@@ -838,6 +875,30 @@ extension APIClient {
     /// Moves one row's status in the document; the item comes back read again.
     func inboxDocStatus(_ id: String, _ change: InboxItem.DocChange) async throws -> InboxItem {
         try await post("/api/v1/inbox/" + id + "/doc/status", body: change, timeout: 60, as: InboxItem.self)
+    }
+
+    /// Runs a `PersonaWire` Inbox folder request through this authenticated client.
+    private func perform(_ folderRequest: InboxFolderRequest) async throws -> Data {
+        try await request(folderRequest.method.rawValue, folderRequest.percentEncodedPath,
+                          query: folderRequest.query, body: folderRequest.body)
+    }
+
+    /// Reads Inbox folder settings and exact-path counts (`GET /api/v1/inbox/folders`). Older hubs answer 404 or 405.
+    func inboxFolders(sources: InboxFolderRequest.Sources? = nil) async throws -> InboxFolderState {
+        try JSON.decoder.decode(InboxFolderState.self, from: try await perform(.get(sources: sources)))
+    }
+
+    /// Updates automatic folder filing and/or folder rules (`PUT /api/v1/inbox/folders`).
+    func updateInboxFolders(_ patch: InboxFolderSettingsPatch,
+                            sources: InboxFolderRequest.Sources? = nil) async throws -> InboxFolderState {
+        try JSON.decoder.decode(InboxFolderState.self, from: try await perform(.updateSettings(patch, sources: sources)))
+    }
+
+    /// Moves an Inbox item to a folder path, manual Unfiled (`.unfiled`), or hands it back to AI (`.letAIDecide`).
+    /// Answers with the updated `InboxItem`.
+    func moveInboxItem(_ id: String, to folder: InboxFolderMove) async throws -> InboxItem {
+        let data = try await perform(.move(InboxItemID(id), to: folder))
+        return try JSON.decoder.decode(InboxItem.self, from: data)
     }
 }
 

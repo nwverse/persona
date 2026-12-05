@@ -20,6 +20,7 @@ struct ShellHome: View {
     @Binding var mode: String
     @Binding var effort: String
     var openInbox: (InboxItem) -> Void
+    var onTokenUsage: (() -> Void)? = nil
     var resend: () -> Void = {}
     var delete: () -> Void = {}
     var send: (String, [ImagePayload]) -> Void
@@ -53,7 +54,7 @@ struct ShellHome: View {
             } else {
                 VStack(alignment: .leading, spacing: Theme.Space.xl) {
                     // Its errors stay over the composer, where the send was.
-                    AssistantWelcome(send: send, openHelp: { route = .help($0, machine: nil) }, cardRows: 2)
+                    AssistantWelcome(send: send, openHelp: { route = .help($0, machine: nil) }, onTokenUsage: onTokenUsage, cardRows: 2)
                 }
                 .padding(.horizontal, Theme.Space.l)
                 .frame(maxWidth: ChatView.readableWidth)
@@ -454,12 +455,19 @@ struct ShellDestinations: ViewModifier {
     var agentRoutes = true
     @StateObject private var accounts = InboxAccountState()
     @State private var pusher = SplitPush()
+    @Environment(\.foldNavigation) private var foldNav
+    @Environment(\.builtTree) private var builtTree
+    @Environment(\.shownTree) private var shownTree
 
     /// The explicit closure from Assistant, or this destination's own path in the unified Sidebar layout.
     private var routeChat: ((InboxChatRoute) -> Void)? {
         if let inboxChat { return inboxChat }
         guard enabled else { return nil }
-        return { path.append($0) }
+        return { route in
+            path.append(route)
+            foldNav?.recordAssistantAgent(key: route.key, manager: route.manager, depth: path.count,
+                                          tree: builtTree, shown: shownTree)
+        }
     }
 
     private var splitPush: SplitPush {
@@ -512,6 +520,10 @@ struct ShellDestinations: ViewModifier {
                         TodoDetailView(todoID: r.id, openDetail: { (route: TodoDetailRoute) in path.append(route) })
                             .modifier(InboxDestinationEnvironment(chat: chat, openFeishu: openFeishu))
                     }
+                    .navigationDestination(for: MachineListRoute.self) { r in
+                        MachinesView(initialSection: r.section)
+                            .modifier(InboxDestinationEnvironment(chat: chat, openFeishu: openFeishu))
+                    }
                     .navigationDestination(for: MachineDetailRoute.self) { r in
                         MachineDetailView(ref: r.ref)
                             .modifier(InboxDestinationEnvironment(chat: chat, openFeishu: openFeishu))
@@ -547,6 +559,7 @@ struct ShellDestinations: ViewModifier {
     /// A place's page: pushed here, or drawn as the Sidebar layout's root (#8359, `AssistantView.sidebarRootPage`).
     @ViewBuilder static func place(_ route: ShellRoute, path: Binding<NavigationPath>, accounts: InboxAccountState) -> some View {
         switch route {
+        case .overview: OverviewView(onNavigate: { OverviewNavigation.perform($0, path: path) })
         case .inbox: InboxPage(path: path, accountState: accounts, embedded: true)
         case .todos:
             #if os(iOS)
@@ -561,7 +574,6 @@ struct ShellDestinations: ViewModifier {
         case .knowledge: KnowledgeView()
         #if os(iOS)
         case .starred: StarredMessagesPage()
-        case .notifications: AssistantNotificationsPage()
         #endif
         case .recordings:
             #if os(iOS) || os(visionOS)
