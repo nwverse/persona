@@ -755,7 +755,7 @@ describe("a decision in the Needs you tray", () => {
     expect(posts).toEqual([]);
     const next = "2026-11-11T08:00:00Z";
     await act(async () => putTodo({ ...todo, supervision: { ...todo.supervision!, reviews: [{ at: next, verdict: "needs_user" }] }, decision_review: { review_at: next }, ask: { ...decision, asked_at: next } }));
-    expect(row()).not.toBeNull();
+    await vi.waitFor(() => expect(row()).not.toBeNull());
   });
 
   it("dismisses the exact review, never accepts an option or completes the task", async () => {
