@@ -328,6 +328,8 @@ struct ChatsView: View {
     /// The Sidebar layout (#6332): this list is the sidebar's, the Persona sidebar's rows over it, and the page beside it
     /// starts at the Persona conversation (`UnifiedSidebarColumn`); nil in the Separate layout.
     @Environment(\.unifiedSidebar) private var unified
+    /// Published by `RootTabs` only: this list and its detail share the Persona/Agents system tab bar's row (#2564).
+    @Environment(\.ipadOneRowToolbar) private var ipadOneRowToolbar
     @State private var path = NavigationPath()
     /// Which space page sits at which depth of `path` (only this view pushes them), so a chat opened from a space
     /// page goes back to it instead of stacking another copy.
@@ -347,6 +349,10 @@ struct ChatsView: View {
     /// The top on a phone: its own search field and layout (#2478).
     @State private var header = AgentsHeader()
     private var ownsTop: Bool { widthClass != .regular && unified == nil }
+    /// A regular-width iPad's split: the sidebar head and the detail controls share the iPadOS tab bar's row (#2564).
+    private var oneRowToolbar: Bool {
+        ipadOneRowToolbar
+    }
     #if os(iOS)
     /// The Separate layout's tab at regular width, the system's tab bar across the top: the split makes the tab bar's
     /// room once (`TabBarRoomOnce`, #8596). iOS only, as `TabBarRoomOnce` and the side bars are (#9310).
@@ -823,7 +829,7 @@ struct ChatsView: View {
         #if os(iOS)
         if let unified {
             UnifiedSidebarColumn(state: unified) { rows in agentsList(rows: rows.map { AnyView($0) }) }
-                .toolbarVisibility(.hidden, for: .navigationBar)
+                .toolbarVisibility(oneRowToolbar ? .visible : .hidden, for: .navigationBar)
         } else if ownsTop, listWaits {
             AgentsListPending { listBuilt = true }
         } else if let agentConsoleMode {
@@ -1008,6 +1014,7 @@ private struct AgentsList: View {
     @State private var deletingWorktree: WorktreeDeletionTarget?
     /// iPhone Duo's bars down the side: the shell's bar is the side rail, and the list needs no room for it at its top.
     @Environment(\.shellRailEdge) private var railEdge
+    @Environment(\.ipadOneRowToolbar) private var ipadOneRowToolbar
     static let emptyMessage = String(localized: "Start an agent on any of your computers, then follow it live and take over from your phone.")
     /// No computer yet (a hub with machines_add): as the machines page says it (docs/assistant/onboarding.md 4.5「空状态改写」).
     static let emptyNoComputerTitle = String(localized: "No computers yet")
@@ -1723,7 +1730,7 @@ private struct AgentsList: View {
             filterBar(base)
             if showsHerdrNotices { herdrNoticesAbove } // beside the split: over the list, not its first section
         })
-        .navigationTitle("Agents")
+        .navigationTitle(ipadOneRowToolbar ? "" : "Agents")
         // No title over the list (the tab says it); the name stays for the back button. The principal item (ChatsView)
         // takes the title's place: empty while all is well, Connecting… and the like while the hub is out of reach
         // (toolbar(removing: .title) would hide that too).

@@ -188,7 +188,13 @@ struct UnifiedSidebarColumn<Agents: View>: View {
     /// (`SplitDetail.drawer`): an iPad's sidebar column can read compact by its own width.
     @Environment(\.splitDetail) private var split
     @Environment(\.splitShowList) private var showList
+    /// Published by `RootTabs` only: the Persona/Agents system tab bar shares this row (#2564).
+    @Environment(\.ipadOneRowToolbar) private var ipadOneRowToolbar
     private var inDrawer: Bool { split?.drawer == true }
+    /// The head is a system toolbar item on a regular-width iPad, in the tab bar's row (#2564).
+    private var oneRowToolbar: Bool {
+        ipadOneRowToolbar
+    }
     let state: UnifiedSidebar
     /// The Agents list, given the Persona rows to hold above its own (none for the Agents tab's part).
     @ViewBuilder var list: (AssistantSidebar?) -> Agents
@@ -201,7 +207,9 @@ struct UnifiedSidebarColumn<Agents: View>: View {
             // The head and the main row take the column's width and no more (#12318): they stand on the rows' line
             // (`rowsLeading`), measured in the list below, so a head that could widen the column moved the list, which
             // moved the line, which moved the head, round and round inside one layout pass.
-            persona(.header).frame(minWidth: .zero, maxWidth: .infinity)
+            if !oneRowToolbar {
+                persona(.header).frame(minWidth: .zero, maxWidth: .infinity)
+            }
             switch state.part {
             case .whole:
                 persona(.main).frame(minWidth: .zero, maxWidth: .infinity)
@@ -227,6 +235,14 @@ struct UnifiedSidebarColumn<Agents: View>: View {
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .modifier(AssistantSidebarPresenters(ui: state.ui, open: open))
         .background { UnifiedSidebar.columnColor.ignoresSafeArea() }
+        .toolbar {
+            if oneRowToolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    persona(.header, inToolbar: true)
+                        .frame(minWidth: .zero, maxWidth: .infinity)
+                }
+            }
+        }
         // A container: on its own the identifier went onto every element in it, the rows' own lost.
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("unified-sidebar")
@@ -248,7 +264,7 @@ struct UnifiedSidebarColumn<Agents: View>: View {
     }
 
     /// A piece of the Persona sidebar, every place it lists opening beside the sidebar.
-    private func persona(_ part: AssistantSidebarPart) -> AssistantSidebar {
+    private func persona(_ part: AssistantSidebarPart, inToolbar: Bool = false) -> AssistantSidebar {
         AssistantSidebar(current: state.atRoot ? model.assistantCurrent : nil,
                          open: open,
                          newConversation: { show(.newConversation) },
@@ -268,7 +284,8 @@ struct UnifiedSidebarColumn<Agents: View>: View {
                          openMessages: MessagesPreference.shared.shows ? { show(.messages) } : nil,
                          openStarred: { show(.starred) },
                          part: part, shared: state.ui, shownPlace: state.shownPlace,
-                         foldColumn: inDrawer ? nil : showList?.hide)
+                         foldColumn: inDrawer ? nil : showList?.hide,
+                         inToolbar: inToolbar)
     }
 
     private func open(_ key: SessionKey) {
