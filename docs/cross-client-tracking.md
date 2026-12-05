@@ -22,7 +22,7 @@
 | [tasks-kernel](#tasks-kernel) | `P1` | `api-migration` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [todos-v2](#todos-v2) | `P1` | `api-migration` | `shipped` | `shipped` | `gap` | `shipped` | `shipped` |
 | [integrations-v2](#integrations-v2) | `P1` | `api-migration` | `shipped` | `shipped` | `gap` | `gap` | `shipped` |
-| [counts-view](#counts-view) | `P1` | `api-migration` | `shipped` | `shipped` | `gap` | `shipped` | `shipped` |
+| [counts-view](#counts-view) | `P1` | `api-migration` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [question-reads-sync](#question-reads-sync) | `P1` | `sync-fix` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [archived-agent-deeplink-search](#archived-agent-deeplink-search) | `P1` | `sync-fix` | `shipped` | `shipped` | `gap` | `gap` | `shipped` |
 | [remote-file-conflict-edit-zip](#remote-file-conflict-edit-zip) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
@@ -32,7 +32,7 @@
 | [inbox-folders](#inbox-folders) | `P1` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `shipped` |
 | [rust-core-continuity](#rust-core-continuity) | `P2` | `arch-migration` | `n/a` | `n/a` | `gap` | `gap` | `shipped` |
 | [extension-client-platforms](#extension-client-platforms) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `n/a` |
-| [extension-compose-handoff](#extension-compose-handoff) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `shipped` |
+| [extension-compose-handoff](#extension-compose-handoff) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [new-agent-pin-default-model](#new-agent-pin-default-model) | `P2` | `sync-fix` | `shipped` | `shipped` | `gap` | `gap` | `shipped` |
 | [reply-language-translate-button](#reply-language-translate-button) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [main-accept-all-verifications](#main-accept-all-verifications) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `shipped` |
@@ -109,20 +109,19 @@
 
 1. **Client changes** (`api-migration`):
    - Advertise `counts_view` in client capabilities and consume relayed per-manager `counts` WebSocket snapshots across primary tabs, sidebar badges, and summary counters.
-   - Retain local count fallbacks only for older hubs or managers that omit `counts_view`, keeping one count definition per `docs/protocol/counts.md`.
-   - Wire decoded `CountsWire` values into iOS primary navigation surfaces and add full `counts_view` ingestion on Harmony.
+   - Restore and save views by pairing credential on iOS. Use the whole legacy count only when every hub in scope omits `counts_view` from its authenticated hello.
 2. **Impact**: Clients computing badges locally disagree with Web and Android on Needs you, Inbox, and To-dos counts and block retiring legacy client-side count derivation code.
 3. **Rollout**: Additive capability `counts_view` advertised by hub and managers; clients without `counts_view` support continue falling back to legacy local derivation without wire breakage.
 4. **Client status**:
    - **Server** (`shipped`): Managers publish authoritative `counts_view` snapshots and the hub relays per-manager `counts` frames ahead of list payloads.
    - **Web** (`shipped`): Advertises `counts_view` in `CLIENT_FEATURES` and drives sidebar and tab counts from server `counts_view` snapshots.
-   - **iOS** (`gap`): `PersonaWire` defines `CountsWire` decoders and tests, but app navigation surfaces do not yet consume `counts_view` snapshots in production.
+   - **iOS** (`shipped`): iPhone and iPad read `agents_needs_you` and `persona_cards` for primary navigation, and `todos_needs_you` for the drawer and sidebar. The Inbox keeps its existing source. The app icon and assistant switcher withhold totals that require a missing Inbox field. Agent list headings, widgets, watch, and Siri are outside this rollout.
    - **Android** (`shipped`): `CountsViewRepository` and `ShellCounts` consume server `counts_view` snapshots across primary navigation surfaces with old-hub fallback.
    - **Harmony** (`shipped`): `CountsView.ts` and `ClientModel.ets` advertise `counts_view` and consume per-manager `counts` snapshots across primary navigation and summary counters with legacy fallback.
-5. **Exit bar**: iOS and Harmony consume authoritative `counts_view` snapshots for every surface listed in `docs/protocol/counts.md`, verified against shared count fixtures with fallback limited to old hubs.
+5. **Exit bar**: Primary navigation reads authoritative snapshots for the available count IDs. The iOS fallback requires an old-hub hello, and composite counts require every input.
 6. **Evidence**:
    - Issues: [#15397](https://github.com/nwverse/persona/issues/15397), [#18022](https://github.com/nwverse/persona/issues/18022)
-   - Paths: `server/internal/hub/counts_view.go`, `web/src/lib/counts-view.ts`, `apple/Packages/PersonaWire/Sources/PersonaWire/CountsWire.swift`, `android/core/data/src/main/kotlin/persona/core/data/CountsViewRepository.kt`, `android/app/src/main/java/persona/android/ui/ShellCounts.kt`, `harmony/entry/src/main/ets/core/CountsView.ts`, `harmony/entry/src/main/ets/models/ClientModel.ets`, `docs/protocol/counts.md`
+   - Paths: `server/internal/hub/counts_view.go`, `web/src/lib/counts-view.ts`, `apple/Packages/PersonaWire/Sources/PersonaWire/CountsViewStore.swift`, `apple/Persona/App/NavigationCounts.swift`, `apple/PersonaTests/NavigationCountsTests.swift`, `android/core/data/src/main/kotlin/persona/core/data/CountsViewRepository.kt`, `android/app/src/main/java/persona/android/ui/ShellCounts.kt`, `harmony/entry/src/main/ets/core/CountsView.ts`, `harmony/entry/src/main/ets/models/ClientModel.ets`, `docs/protocol/counts.md`
 
 ### question-reads-sync
 
@@ -313,18 +312,18 @@
 1. **Client changes** (`feature`):
    - Parse `persona://compose?prompt=<id>&text=<encoded>` results from extension actions with strict query validation and length bounds.
    - Route the handoff into the owning assistant's composer as an editable draft (creating no conversation and never auto-sending).
-2. **Impact**: Extension quick-prompt actions returning `persona://compose` links fail or drop drafts on iOS and Harmony instead of prefilling the assistant composer as on Web and Android.
+2. **Impact**: Extension quick-prompt actions prefill the owning assistant's composer across clients, leaving the user in control of sending.
 3. **Rollout**: Additive declarative extension `open_url` action target validated by Server (`compose_link.go`); unsupported clients ignore unknown URLs without side effects.
 4. **Client status**:
    - **Server** (`shipped`): `compose_link.go` validates `persona://compose?prompt=<id>&text=<text>` links emitted by extension actions.
    - **Web** (`shipped`): `extension-ui-app-stream.ts` and `extension-prompts.ts` prefill the scoped assistant composer draft without auto-sending.
-   - **iOS** (`gap`): Does not handle `persona://compose` extension action URLs into scoped editable composer drafts.
+   - **iOS** (`shipped`): Validates `persona://compose` action links and opens the owning assistant's main composer or new-conversation composer with an unsent draft.
    - **Android** (`shipped`): `ExtensionCompose.kt` routes `persona://compose` links into the owning assistant's composer draft without auto-sending.
    - **Harmony** (`shipped`): `ExtensionLinks.ts`, `ExtensionUI.ets`, and `Index.ets` validate `persona://compose?prompt=...&text=...` URLs and populate the owning assistant's editable composer draft without auto-sending.
-5. **Exit bar**: iOS and Harmony validate `persona://compose` action URLs, populate the owning assistant's editable composer draft, and prove zero automatic send in unit tests.
+5. **Exit bar**: Each client validates `persona://compose` action URLs and prefills the owning assistant's editable composer draft without sending.
 6. **Evidence**:
    - Issues: [#16714](https://github.com/nwverse/persona/issues/16714)
-   - Paths: `server/internal/extmgr/compose_link.go`, `web/src/lib/extension-ui-app-stream.ts`, `web/src/lib/extension-prompts.ts`, `android/app/src/main/java/persona/android/ui/ExtensionCompose.kt`, `harmony/entry/src/main/ets/core/ExtensionLinks.ts`, `harmony/entry/src/main/ets/models/ExtensionUI.ets`, `harmony/entry/src/main/ets/pages/Index.ets`, `docs/extensions/extensions.md`
+   - Paths: `server/internal/extmgr/compose_link.go`, `web/src/lib/extension-ui-app-stream.ts`, `web/src/lib/extension-prompts.ts`, `apple/Packages/PersonaWire/Sources/PersonaWire/ExtensionComposeLink.swift`, `apple/Persona/App/ExtensionSystemPresentation.swift`, `apple/PersonaTests/ExtensionComposeHandoffTests.swift`, `android/app/src/main/java/persona/android/ui/ExtensionCompose.kt`, `harmony/entry/src/main/ets/core/ExtensionLinks.ts`, `harmony/entry/src/main/ets/models/ExtensionUI.ets`, `harmony/entry/src/main/ets/pages/Index.ets`, `docs/extensions/extensions.md`
 
 ### new-agent-pin-default-model
 
