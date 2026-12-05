@@ -309,6 +309,29 @@ describe("a card that asked several questions (#23282)", () => {
   });
 });
 
+describe("where an answered card came from (#23839)", () => {
+  const rec = (over: Partial<Interaction>): InteractionHistoryRecord => ({
+    interaction: { id: "ix_from", kind: "permission", machine_id: "mac-1", tool_name: "Bash", created_at: "2026-12-01T09:00:00Z", ...over } as Interaction,
+    status: "resolved",
+    resolved_at: "2026-12-01T09:01:00Z",
+    resolution: { allow: true },
+  });
+  const build = (r: InteractionHistoryRecord) =>
+    buildUnifiedNotifications({ notifications: [], pendingInteractions: [], interactionHistory: [r], todos: [], conversations, agentSessions, machines })[0];
+
+  it("is the session's name as the record carries it when this client has not loaded that session", () => {
+    expect(build(rec({ session_id: "s-unknown", session_title: "Moving the blog to Astro" })).sourceLabel).toBe("Moving the blog to Astro");
+  });
+
+  it("is the machine's name when the record carries none", () => {
+    expect(build(rec({ session_id: "s-unknown" })).sourceLabel).toBe("Studio Mac");
+  });
+
+  it("prefers the conversation this client knows over the record's own name", () => {
+    expect(build(rec({ session_id: "chat-main", session_title: "Stale title" })).sourceLabel).toBe("Main chat");
+  });
+});
+
 describe("what a permission card asked for (#23839)", () => {
   it("is the tool's name over its input, for the details panel", () => {
     const rec: InteractionHistoryRecord = {

@@ -8,6 +8,7 @@ import { t } from "../../i18n";
 import { whenExact } from "../../lib/format";
 import { historyTone, type HistoryTone } from "../../lib/inbox-history";
 import { notificationHeldReasonKey, type UnifiedNotificationItem, type UnifiedNotificationLink } from "../../lib/notifications-timeline";
+import { permissionTitle } from "../../lib/permission-title";
 import { navigate } from "../../lib/router";
 import { Collapse, cx, IconButton, Menu } from "../../ui/atoms";
 import { contextMenuProps } from "../../ui/context-menu";
@@ -39,6 +40,11 @@ export function linkLabel(link: UnifiedNotificationLink): string {
 }
 
 export function itemTitle(item: UnifiedNotificationItem): string {
+  // a permission card says what it is about in the owner's words, not the tool's name (#23839)
+  if (item.interactionKind === "permission") {
+    const words = permissionTitle({ toolName: item.toolName, command: item.toolCommand });
+    if (words) return words;
+  }
   if (item.title) return item.title;
   switch (item.kind) {
     case "interaction":
@@ -136,10 +142,21 @@ function linkItems(item: UnifiedNotificationItem) {
     .map((l, i) => ({ key: `link${i}`, label: linkLabel(l), icon: (l.kind === "todo" ? "todo" : l.kind === "session" ? "agent" : "chat") as IconName, onSelect: () => navigate(l.route) }));
 }
 
-const ROW = "flex min-h-11 min-w-0 flex-1 items-center gap-3 py-2 pr-2 outline-none";
+const ROW = "flex min-h-11 min-w-0 flex-1 items-center gap-3 py-2 pr-2 outline-none max-sm:min-h-14";
+
+// A wide screen reads a row in one line: title, state word, summary, time, ›. A phone has room for two lines, so it
+// keeps the title and the time on the first and puts the state word and the summary on the second, which makes the
+// row about 56 px, as the approved design draws it (#23839); the tile and the › stay beside both lines. The two line
+// wrappers are `contents` on a wide screen, where their words are the row's own items again, and `sm:order-last`
+// moves the time back behind the summary there.
+const LINES = "flex min-w-0 flex-1 flex-col gap-y-0.5 sm:contents";
+const LINE = "flex min-w-0 items-baseline gap-2 sm:contents";
+const TITLE = "min-w-0 shrink truncate text-meta text-ink max-sm:flex-1 sm:max-w-[46%]";
+const TIME = "shrink-0 text-submeta tabular-nums text-ink-3 sm:order-last";
+const CHEVRON = "shrink-0 text-ink-3 sm:order-last";
 
 /** The row's shell: the whole row opens what the record says (the details panel), and carries its menu. */
-function RowFrame({ item, tone, focused, showTime, indent, onOpen, children }: { item: UnifiedNotificationItem; tone: HistoryTone; focused: boolean; showTime: boolean; indent?: boolean; onOpen: (item: UnifiedNotificationItem) => void; children: ReactNode }) {
+function RowFrame({ item, tone, focused, indent, onOpen, children }: { item: UnifiedNotificationItem; tone: HistoryTone; focused: boolean; indent?: boolean; onOpen: (item: UnifiedNotificationItem) => void; children: ReactNode }) {
   const [menu, setMenu] = useState<MenuAt | null>(null);
   const items = linkItems(item);
   return (
@@ -163,8 +180,7 @@ function RowFrame({ item, tone, focused, showTime, indent, onOpen, children }: {
         className={cx(ROW, indent ? "pl-13" : "pl-3", "text-left focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-inset")}
       >
         {children}
-        {showTime && <When at={item.at} className="shrink-0 text-submeta tabular-nums text-ink-3" />}
-        <Icon name="chevronRight" size={14} className="shrink-0 text-ink-3" />
+        <Icon name="chevronRight" size={14} className={CHEVRON} />
       </button>
       {items.length > 0 && (
         <IconButton
@@ -199,19 +215,24 @@ export function Tile({ tone, icon }: { tone: HistoryTone; icon: IconName }) {
   );
 }
 
-/** The title, the state word and the summary of one record. */
-function RowWords({ item, tone, indent }: { item: UnifiedNotificationItem; tone: HistoryTone; indent?: boolean }) {
+/** The title, the state word and the summary of one record, in the row's two lines. */
+function RowWords({ item, tone, showTime, indent }: { item: UnifiedNotificationItem; tone: HistoryTone; showTime: boolean; indent?: boolean }) {
   const word = stateWord(item);
   return (
-    <>
-      <span className={cx("min-w-0 max-w-[46%] shrink truncate text-meta text-ink", indent ? "font-normal" : "font-medium")}>{itemTitle(item)}</span>
-      {word && (
-        <span data-notification-state className={cx("shrink-0 text-label", WORD[tone])}>
-          {word}
-        </span>
-      )}
-      <Summary item={item} />
-    </>
+    <span className={LINES}>
+      <span className={LINE}>
+        <span className={cx(TITLE, indent ? "font-normal" : "font-medium")}>{itemTitle(item)}</span>
+        {showTime && <When at={item.at} className={TIME} />}
+      </span>
+      <span className={LINE}>
+        {word && (
+          <span data-notification-state className={cx("shrink-0 text-label", WORD[tone])}>
+            {word}
+          </span>
+        )}
+        <Summary item={item} />
+      </span>
+    </span>
   );
 }
 
@@ -220,9 +241,9 @@ function RowWords({ item, tone, indent }: { item: UnifiedNotificationItem; tone:
 export function HistoryRow({ item, focused, showTime, indent, onOpen }: { item: UnifiedNotificationItem; focused: boolean; showTime: boolean; indent?: boolean; onOpen: (item: UnifiedNotificationItem) => void }) {
   const tone = historyTone(item);
   return (
-    <RowFrame item={item} tone={tone} focused={focused} showTime={showTime} indent={indent} onOpen={onOpen}>
+    <RowFrame item={item} tone={tone} focused={focused} indent={indent} onOpen={onOpen}>
       {!indent && <Tile tone={tone} icon={itemIcon(item)} />}
-      <RowWords item={item} tone={tone} indent={indent} />
+      <RowWords item={item} tone={tone} showTime={showTime} indent={indent} />
     </RowFrame>
   );
 }
@@ -242,14 +263,20 @@ export function HistoryRunRow({ id, items, focus, showTime, defaultOpen, onOpen 
         className={cx(ROW, "w-full pl-3 text-left transition-colors duration-150 hover:bg-hover/40 focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-inset")}
       >
         <Tile tone="ok" icon="layers" />
-        {/* the scheduled task's own name, not what one of its runs said: the runs under it say that */}
-        <span className="min-w-0 max-w-[46%] shrink truncate text-meta font-medium text-ink">{first.sourceLabel?.trim() || itemTitle(first)}</span>
-        <span data-notification-state className="shrink-0 text-label text-green">
-          {t("notifications.run_all_done", { count: items.length })}
+        <span className={LINES}>
+          <span className={LINE}>
+            {/* the scheduled task's own name, not what one of its runs said: the runs under it say that */}
+            <span className={cx(TITLE, "font-medium")}>{first.sourceLabel?.trim() || itemTitle(first)}</span>
+            {showTime && <When at={first.at} className={TIME} />}
+          </span>
+          <span className={LINE}>
+            <span data-notification-state className="shrink-0 text-label text-green">
+              {t("notifications.run_all_done", { count: items.length })}
+            </span>
+            <span className="min-w-0 flex-1" />
+          </span>
         </span>
-        <span className="min-w-0 flex-1" />
-        {showTime && <When at={first.at} className="shrink-0 text-submeta tabular-nums text-ink-3" />}
-        <Icon name="chevron" size={14} className={cx("shrink-0 text-ink-3 transition-transform duration-150", open && "rotate-180")} />
+        <Icon name="chevron" size={14} className={cx(CHEVRON, "transition-transform duration-150", open && "rotate-180")} />
       </button>
       <Collapse open={open} lazy>
         <div id={panel} className="divide-y divide-line border-t border-line">

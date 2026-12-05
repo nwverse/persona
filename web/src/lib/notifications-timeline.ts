@@ -121,6 +121,10 @@ export interface UnifiedNotificationItem {
   answers?: { label: string; answer?: string }[];
   /** What a permission card asked for, as it came: the tool's name and its input (#23839), for the details panel. */
   raw?: string;
+  /** The tool a permission card names and the command it would run, which the clients turn into the card's title in
+   *  the owner's words (lib/permission-title.ts, spec/fixtures/permission-title/cases.json). */
+  toolName?: string;
+  toolCommand?: string;
   primaryLink?: UnifiedNotificationLink;
   secondaryLink?: UnifiedNotificationLink;
   ackId?: string;
@@ -456,9 +460,12 @@ export function buildUnifiedNotifications(input: BuildUnifiedNotificationsInput)
     seenHistoryIds.add(ix.id);
     const agentSession = findAgentSession(agentSessions, ix.machine_id, ix.session_id);
     const conv = findConversation(conversations, ix.session_id);
+    // where the card came from: the conversation or session as this client knows it, then the name the record itself
+    // carries (a session this client has not loaded, #23839, as iPhone reads it), then the machine's name
     const sourceLabel =
       (conv ? conversationTitle(conv) : undefined) ||
       (agentSession ? sessionTitle(agentSession) : undefined) ||
+      ix.session_title?.trim() ||
       machineLabel(machines, ix.machine_id);
     const outcome = interactionOutcome(rec, ix);
     items.push({
@@ -474,6 +481,8 @@ export function buildUnifiedNotifications(input: BuildUnifiedNotificationsInput)
       outcomeText: outcome.text,
       answers: answerPairs(rec.resolution, ix),
       raw: interactionRaw(ix),
+      toolName: ix.tool_name?.trim() || undefined,
+      toolCommand: typeof (ix.tool_input as Record<string, unknown> | undefined)?.command === "string" ? String((ix.tool_input as Record<string, string>).command).trim() : undefined,
       answeredVia: rec.answered_via,
       primaryLink: interactionLink(ix, false, conversations, agentSessions, assistantMainId, assistantMachineId, manager),
     });

@@ -222,6 +222,18 @@ describe("Inbox History tab", () => {
     expect(words("ix:ix_replied")).toBe(when(ago(3 * HOUR)));
     expect(row("ntf:run_failed").querySelector("time")).toBeNull();
 
+    // The row's words come in two halves, which a phone draws as its two lines (#23839): the title with the time, then
+    // the state word with the summary. A wide screen lays the same four out in one line.
+    const half = (id: string, pick: string) => row(id).querySelector(pick)!.parentElement!;
+    const titleLine = half("ix:ix_replied", "time");
+    const wordsLine = half("ix:ix_replied", "[data-notification-state]");
+    expect(titleLine).not.toBe(wordsLine);
+    expect(titleLine.textContent).toContain("Target branch");
+    expect(titleLine.textContent).not.toContain(t("notifications.state_answered"));
+    expect(wordsLine.textContent).toContain(t("notifications.state_answered"));
+    expect(wordsLine.querySelector("[data-notification-answered-via]")).not.toBeNull();
+    expect(wordsLine.querySelector("time")).toBeNull();
+
     // The tile's tone says the type and how it went; the word after the title says where it stands.
     expect(days[0].querySelectorAll("[data-notification-tone]").length).toBe(2);
     expect(row("ntf:ntf_alert").dataset.notificationTone).toBe("notice");
@@ -362,6 +374,10 @@ describe("Inbox History tab", () => {
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-notification-row="ix:ix_perm"] [data-notification-open]')!.click();
     });
+    // the row says what the card is about in the owner's words, not "todo_complete" (#23839)
+    expect(host.querySelector('[data-notification-row="ix:ix_perm"]')!.textContent).toContain(t("notifications.permission_todo_complete"));
+    expect(host.querySelector('[data-notification-row="ix:ix_perm"]')!.textContent).not.toContain("todo_complete");
+
     const panel = host.querySelector<HTMLElement>("[data-history-details]")!;
     expect(panel.querySelector("[data-history-raw]")?.textContent).toBe('todo_complete\n{\n  "id": "td_42"\n}');
     expect(panel.querySelector(`button[aria-label="${t("notifications.details_copy")}"]`)).not.toBeNull();
