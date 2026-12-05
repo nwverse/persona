@@ -95,6 +95,130 @@
         }
       }
     },
+    "All %lld runs done [History]": {
+      "comment": "Inbox History rows (#23228)",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "All %lld run done"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "All %lld runs done"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld回すべて完了"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 次都已完成"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Apple Watch [Meeting Device]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "手表"
+          }
+        }
+      }
+    },
+    "Computer [Meeting Device]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Computer"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンピュータ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑"
+          }
+        }
+      }
+    },
+    "Couldn't End the Meeting": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't End the Meeting"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会議を終了できませんでした"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没能结束会议"
+          }
+        }
+      }
+    },
+    "Couldn't end the meeting. Try again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't end the meeting. Try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会議を終了できませんでした。もう一度お試しください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没能结束会议，请再试一次。"
+          }
+        }
+      }
+    },
     "%lld more images, tap to view": {
       "comment": "VoiceOver label of the ninth picture of a message with more than nine (#23286): it shows +N and opens the viewer there.",
       "localizations": {
@@ -574,6 +698,118 @@
         }
       }
     },
+    "Done [History]": {
+      "comment": "Inbox History rows (#23228)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Done"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完了"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已完成"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "End Meeting [Meeting Reminder Push]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "End Meeting"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会議を終了"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "结束会议"
+          }
+        }
+      }
+    },
+    "End [Meeting Elsewhere]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "End"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "終了"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "结束"
+          }
+        }
+      }
+    },
+    "End [Meeting Reminder]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "End"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "終了"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "结束"
+          }
+        }
+      }
+    },
+    "Ending…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ending…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "終了しています…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在结束…"
+          }
+        }
+      }
+    },
     "Done [To-dos Select]": {
       "comment": "Selecting several to-dos in the To-dos list (#23288): Top bar while selecting to-dos: stop selecting. Not 完成 in Chinese: the bar's Complete is 完成.",
       "localizations": {
@@ -717,6 +953,30 @@
         }
       }
     },
+    "Failed [History]": {
+      "comment": "Inbox History rows (#23228)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "失敗"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "失败"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Files Persona has open": {
       "extractionState": "manual",
       "localizations": {
@@ -788,6 +1048,54 @@
       },
       "extractionState": "manual"
     },
+    "From [History]": {
+      "comment": "Inbox History details: where a line came from (#23228)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "From"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信元"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "来自"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Held [History]": {
+      "comment": "Inbox History rows (#23228)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Held"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保留"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已暂存"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "History [Inbox]": {
       "extractionState": "manual",
       "localizations": {
@@ -830,6 +1138,72 @@
           "stringUnit": {
             "state": "translated",
             "value": "收件箱或记录"
+          }
+        }
+      }
+    },
+    "It stops recording on that device, and the minutes are written.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "It stops recording on that device, and the minutes are written."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "そのデバイスでの録音が止まり、議事録の作成が始まります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "那台设备会停止录音，并开始整理纪要。"
+          }
+        }
+      }
+    },
+    "Keep Recording [Meeting Reminder]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep Recording"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "録音を続ける"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续录"
+          }
+        }
+      }
+    },
+    "No one has spoken for %lld minutes. Keep recording?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No one has spoken for %lld minutes. Keep recording?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 分間だれも話していません。録音を続けますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已经 %lld 分钟没人说话了，还要继续录吗？"
           }
         }
       }
@@ -881,29 +1255,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Nothing here is waiting on you. [Notifications]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nothing here is waiting on you."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "対応を待っているものはありません。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "这里没有在等你的事。"
-          }
-        }
-      }
     },
     "Output [Reply Usage]": {
       "comment": "A reply's cost card (#22903): the legend of the output tokens.",
@@ -971,6 +1322,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "这台电脑上的 Persona 给每个终端、连接和日志各开着一个文件，有个上限。到了上限就开不了新的：新的 Agent 和终端都会失败。"
+          }
+        }
+      }
+    },
+    "Phone [Meeting Device]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Phone"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スマートフォン"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "手机"
           }
         }
       }
@@ -1064,6 +1437,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "退出不用的程序，或者重启电脑。如果经常这样，调高这个用户或服务的上限。"
+          }
+        }
+      }
+    },
+    "Recording on Other Devices": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recording on Other Devices"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ほかのデバイスで録音中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "其他设备正在录"
           }
         }
       }
@@ -1426,6 +1821,30 @@
         }
       }
     },
+    "Skipped [History]": {
+      "comment": "Inbox History rows (#23228)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skipped"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スキップ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已跳过"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Start Fresh (/clear)": {
       "extractionState": "manual",
       "localizations": {
@@ -1560,6 +1979,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "确认已过期。请查看最新进展后重试。"
+          }
+        }
+      }
+    },
+    "The hub hasn't been updated yet, so it can't end this from here. End it on the device that's recording.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The hub hasn't been updated yet, so it can't end this from here. End it on the device that's recording."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ハブがまだ更新されていないため、ここからは終了できません。録音しているデバイスで終了してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "hub 还没更新，这里结束不了。请到正在录音的那台设备上结束。"
           }
         }
       }
@@ -2748,6 +3189,28 @@
       },
       "extractionState": "manual"
     },
+    "This iPhone isn't allowed to end meetings.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This iPhone isn't allowed to end meetings."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このiPhoneには会議を終了する権限がありません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台 iPhone 没有结束会议的权限。"
+          }
+        }
+      }
+    },
     "This is Persona, for your weekly review meeting: %@. I'll go a page at a time and pause after each. Say “next”, “back”, “again” or “stop”, or just ask me something.": {
       "comment": "Weekly review meeting call: the first thing Persona says; the review's title. The quoted words are the ones the call understands (next, back, again, stop).",
       "extractionState": "manual",
@@ -2768,6 +3231,50 @@
           "stringUnit": {
             "state": "translated",
             "value": "我是 Persona，来开周回顾会议：%@。我一页一页讲，每页讲完停一下。你可以说「下一页」「上一页」「再讲一遍」或「先到这」，也可以直接问我。"
+          }
+        }
+      }
+    },
+    "This meeting has been recording for %@. Keep recording?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This meeting has been recording for %@. Keep recording?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この会議は%@録音しています。録音を続けますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这场会议已经录了 %@，还要继续录吗？"
+          }
+        }
+      }
+    },
+    "This meeting was ended from another device or by the hub.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This meeting was ended from another device or by the hub."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この会議は別のデバイスまたはハブで終了しました。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这场会议已在其他设备上或由 hub 结束。"
           }
         }
       }
@@ -3007,6 +3514,30 @@
           }
         }
       }
+    },
+    "When [History]": {
+      "comment": "Inbox History details: when exactly it happened (#23228)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "日時"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "什么时候"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "When you book a time to go through a review, Persona calls your iPhone then. If you miss it, Persona doesn’t call again.": {
       "comment": "Settings › Weekly Review: the review meeting's call (#19127).",
@@ -259591,75 +260122,6 @@
       },
       "comment": "Generic plain-language fallback when a notification was held for an unknown reason."
     },
-    "Unhandled [Notifications]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unhandled"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "未処理"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "未处理"
-          }
-        }
-      }
-    },
-    "Handled [Notifications]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Handled"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "処理済み"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已处理"
-          }
-        }
-      }
-    },
-    "All [Notifications]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "All"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "すべて"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "全部"
-          }
-        }
-      }
-    },
     "Notifications Unavailable [Notifications]": {
       "extractionState": "manual",
       "localizations": {
@@ -259748,75 +260210,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "请检查连接后重试。"
-          }
-        }
-      }
-    },
-    "All Caught Up [Notifications]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "All Caught Up"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "未処理の通知はありません"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "全部已处理"
-          }
-        }
-      }
-    },
-    "No Handled Notifications [Notifications]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No Handled Notifications"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "処理済みの通知はありません"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "暂无已处理通知"
-          }
-        }
-      }
-    },
-    "Notifications you mark as handled will appear here. [Notifications]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Notifications you mark as handled will appear here."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "処理済みにした通知がここに表示されます。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你标记为已处理的通知会显示在这里。"
           }
         }
       }
@@ -259932,75 +260325,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "打开待办"
-          }
-        }
-      }
-    },
-    "Mark Handled [Notifications]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mark Handled"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "処理済みにする"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "标为已处理"
-          }
-        }
-      }
-    },
-    "Reopen [Notifications]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Reopen"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "未処理に戻す"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "重新打开"
-          }
-        }
-      }
-    },
-    "Couldn't update notification. [Notifications]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Couldn't update notification."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "通知を更新できませんでした。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "未能更新通知。"
           }
         }
       }
