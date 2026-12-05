@@ -104,7 +104,7 @@ export function CategoryContent({
       return (
         <MemoryPage
           manager={linkedManager}
-          onOpenPermissions={() => onNavigate("safety", { anchor: "default-permissions" })}
+          onOpenPermissions={() => onNavigate("safety", { anchor: "safety-approvals" })}
         />
       );
     case "knowledge":

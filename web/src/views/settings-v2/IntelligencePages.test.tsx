@@ -331,11 +331,15 @@ describe("Settings v2 MemoryPage", () => {
     await flush();
     expect(requests.some((r) => r.method === "PUT" && r.path.endsWith("/assistant") && (r.body as { memory_dreaming?: boolean })?.memory_dreaming === true)).toBe(true);
 
-    // Direction permissions link jumps to Permissions category
+    // Direction permissions link jumps to Permissions category and highlights the rendered safety-approvals anchor
     const permRow = host.querySelector<HTMLButtonElement>('[data-settings-row="direction-permissions"]')!;
     await act(async () => permRow.click());
     await flush();
     expect(location.search).toContain("tab=safety");
+    expect(location.hash).toBe("#safety-approvals");
+    const safetyApprovals = host.querySelector<HTMLElement>('[data-settings-group="safety-approvals"]');
+    expect(safetyApprovals).not.toBeNull();
+    expect(safetyApprovals!.querySelector<HTMLElement>(":scope > .rounded-card")?.style.boxShadow).toContain("var(--accent)");
   });
 });
 
