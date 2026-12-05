@@ -215,4 +215,62 @@ describe('agy acp MCP preload timeout detection and recovery', () => {
     assert.notEqual(client.loadedSessions.get('s-budget')?.mcpKey, JSON.stringify(MCP_SERVERS))
     assert.ok(logs.some((l) => l.includes('MCP preload recovery timed out for s-budget')))
   })
+
+  it('resets appliedModel/appliedMode/appliedEffort/appliedOrch after session/resume in ensureSessionLoaded and newSession recovery', TIMEOUT, async (t) => {
+    const { dir, client } = makeHarness(
+      t,
+      { warnOnNew: true, warnOnResumeCount: 0, sessionId: 'sess-reset-new' },
+      { mcpPreloadRetryLimit: 1 },
+    )
+    await client.ensureStarted()
+
+    // Case 1: ensureSessionLoaded succeeds (mcpLoaded === true) after a prior session entry had cached applied options.
+    client.loadedSessions.set('s-reset-ok', {
+      mcpKey: 'stale-mcp',
+      extraDirsKey: '[]',
+      appliedModel: 'm-old',
+      appliedMode: 'default',
+      appliedEffort: 'high',
+      appliedOrch: '{"x":1}',
+    })
+    await client.ensureSessionLoaded('s-reset-ok', dir, MCP_SERVERS)
+    const okEntry = client.loadedSessions.get('s-reset-ok')
+    assert.equal(okEntry?.mcpKey, JSON.stringify(MCP_SERVERS))
+    assert.equal(okEntry?.appliedModel, undefined)
+    assert.equal(okEntry?.appliedMode, undefined)
+    assert.equal(okEntry?.appliedEffort, undefined)
+    assert.equal(okEntry?.appliedOrch, undefined)
+
+    // Case 2: ensureSessionLoaded exhausts retries (mcpLoaded === false) with an existing loadedSessions entry.
+    const { dir: dir2, client: client2 } = makeHarness(
+      t,
+      { warnOnResumeCount: 5 },
+      { mcpPreloadRetryLimit: 1 },
+    )
+    await client2.ensureStarted()
+    client2.loadedSessions.set('s-reset-fail', {
+      mcpKey: 'stale-mcp',
+      extraDirsKey: '[]',
+      appliedModel: 'm-old',
+      appliedMode: 'default',
+      appliedEffort: 'high',
+      appliedOrch: '{"x":1}',
+    })
+    await client2.ensureSessionLoaded('s-reset-fail', dir2, MCP_SERVERS)
+    const failEntry = client2.loadedSessions.get('s-reset-fail')
+    assert.equal(failEntry?.mcpKey, '')
+    assert.equal(failEntry?.appliedModel, undefined)
+    assert.equal(failEntry?.appliedMode, undefined)
+    assert.equal(failEntry?.appliedEffort, undefined)
+    assert.equal(failEntry?.appliedOrch, undefined)
+
+    // Case 3: newSession preload recovery runs session/resume and resets applied* fields.
+    await client.newSession({ cwd: dir, mcpServers: MCP_SERVERS })
+    const newEntry = client.loadedSessions.get('sess-reset-new')
+    assert.equal(newEntry?.mcpKey, JSON.stringify(MCP_SERVERS))
+    assert.equal(newEntry?.appliedModel, undefined)
+    assert.equal(newEntry?.appliedMode, undefined)
+    assert.equal(newEntry?.appliedEffort, undefined)
+    assert.equal(newEntry?.appliedOrch, undefined)
+  })
 })

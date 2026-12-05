@@ -412,6 +412,7 @@ export interface Contributes {
   assistant?: AssistantItem[];
   mcp_servers?: MCPServerItem[];
   mcp_tools?: MCPToolItem[];
+  prompt_sections?: PromptSectionItem[];
   ui?: UIItem[];
   track_kinds?: TrackKindItem[];
   agent_sources?: AgentSourceItem[];
@@ -1349,6 +1350,35 @@ export interface MCPToolItem {
 }
 
 /**
+ * Identifies one prompt section within its extension.
+ */
+export type PromptSectionContributionID = string & { readonly __brand: "PromptSectionContributionID" };
+/** A PromptSectionContributionID from its raw string. */
+export function promptSectionContributionID(raw: string): PromptSectionContributionID {
+  return raw as PromptSectionContributionID;
+}
+
+/**
+ * A section of the assistant's instructions, static Markdown in one package file per language
+ * (docs/extensions/extensions.md "Assistant prompt sections (`prompt_sections`, #13401)"). At most 3 per extension;
+ * the manifest and its files are checked at install, and rendering into the assistant's instructions comes in a
+ * following #13401 PR.
+ */
+export interface PromptSectionItem {
+  id: PromptSectionContributionID;
+  /**
+   * The section's .md file in the package by language (zh-Hans, en, ja); zh-Hans or en is required. Each file is a
+   * regular UTF-8 file inside the package and at most 6 KB.
+   */
+  files: Record<string, string>;
+  /**
+   * Tools of this extension's mcp_tools the section is about: the section is included only while all of them are
+   * switched on. Every name must be one of this manifest's mcp_tools.
+   */
+  tools?: MCPToolName[];
+}
+
+/**
  * A place in the apps the extension draws (docs "UI slots").
  */
 export interface UIItem {
@@ -1420,6 +1450,15 @@ export interface WebBundle {
   files: WebBundleFile[];
   /** Privileged only. Exact extension action names that the page may request. */
   allowed_actions?: string[];
+  /** Privileged only. Optional confirmation requirements keyed by allowed action name. */
+  action_metadata?: Record<string, WebBundleActionMetadata>;
+}
+
+export interface WebBundleActionMetadata {
+  /** Persona asks the user for confirmation before invoking the action. */
+  confirm?: boolean;
+  /** Persona asks for destructive confirmation before invoking the action. */
+  destructive?: boolean;
 }
 
 export interface WebBundleFile {
@@ -2346,6 +2385,12 @@ export interface ExtensionNotification {
   ui?: string;
   state?: string;
   actions?: NotifyAction[];
+  /**
+   * The extension's notification category id (one of its manifest notification_categories), when the alert named one
+   * (#13402). Older hubs omit it and older apps ignore it. Declared after actions so the generated positional
+   * constructors keep the historical (extension, ui, state, actions) parameter order.
+   */
+  category?: NotificationCategoryID;
 }
 
 /**
@@ -10666,6 +10711,30 @@ export interface RoutineFactsResult {
   sections?: RoutineReportSection[];
 }
 
+export interface ScheduleRunParams {
+  contribution: ScheduleContributionID;
+  /**
+   * The occurrence's opaque identity, for example 20261204T070000Z-3fa9c1. A durable job's retry repeats the same run
+   * id with a higher attempt.
+   */
+  run: string;
+  /** The occurrence's due time as RFC 3339. */
+  due: string;
+  /** 1 for the first dispatch; a durable retry uses 2 or 3. */
+  attempt: number;
+  /** The owner's language for any words the run produces. */
+  language: string;
+  /** The owner's IANA time zone, for example Asia/Shanghai. */
+  time_zone: string;
+}
+
+/**
+ * Reserved for later additive fields. A successful run returns an empty object; a failed run returns a JSON-RPC error
+ * with a code instead.
+ */
+export interface ScheduleRunResult {
+}
+
 /**
  * A provider's own id of one of its scopes.
  */
@@ -10974,6 +11043,7 @@ export const CALLS: Record<string, Call> = {
   "code_intel.hover": { from: "hub", params: "CodeIntelPositionParams", result: "CodeIntelHoverResult" },
   "code_intel.symbols": { from: "hub", params: "CodeIntelFileParams", result: "CodeIntelSymbolsResult" },
   "routine_facts.collect": { from: "hub", params: "RoutineFactsParams", result: "RoutineFactsResult" },
+  "schedule.run": { from: "hub", params: "ScheduleRunParams", result: "ScheduleRunResult" },
   "inbox_scope.list": { from: "hub", params: "InboxScopeListParams", result: "InboxScopeListResult" },
   "inbox_scope.channels": { from: "hub", params: "InboxScopeChannelsParams", result: "InboxScopeChannelsResult" },
   "mcp_tools.call": { from: "hub", params: "MCPToolCallParams", result: "MCPToolCallResult" },

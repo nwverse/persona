@@ -179,7 +179,7 @@ func writePrivateFile(path string, data []byte) error {
 // CLI that ended) keeps the existing behavior.
 func (p *assistantProc) handoverCapable() bool {
 	r := p.runner
-	if r == nil || runnerRuntimes[r.runtime] == nil || r.client == nil || r.handedOff.Load() || r.childFinished() || p.stopped.Load() || !p.attributable() {
+	if r == nil || runnerRuntimeOf(r.runtime) == nil || r.client == nil || r.handedOff.Load() || r.childFinished() || p.stopped.Load() || !p.attributable() {
 		return false
 	}
 	select {
@@ -429,7 +429,7 @@ func (k *assistantKeeper) handOffRunners(procs []*assistantProc) []*assistantPro
 	host := &runnerExitHost{runnerSessionHost: runnerSessionHost{dataDir: dataDir}, procs: procs, gp: gp}
 	hooks := &runnerHooks{spawned: make(chan struct{})}
 	version, _ := residentVersion.Load().(string)
-	c, err := handover.New(handover.NewStore(runnerHandoverStoreDir(dataDir)), []sessionhost.Host{host}, hooks, hooks,
+	c, err := handover.New(handover.NewStore(runnerHandoverStoreDir(dataDir)), handoverWriteHosts(host, exitHandoverNode(procs)), hooks, hooks,
 		handover.WithInstance(version),
 		handover.WithLimit(sessionhost.StageSnapshot, runnerHandoverWithin+5*time.Second),
 		handover.WithLimit(sessionhost.StageSpawn, runnerExitWait))
@@ -710,6 +710,7 @@ func (h *runnerExitHost) List(ctx context.Context) ([]sessionhost.Hosted, error)
 			h.outcomes[p.id] = "stopped"
 		}
 	}
+	companions := handOffCompanions() // beside them (sessionhost_external.go)
 	// In parallel: each runner may take runnerHandoverWithin for its line readers to finish.
 	results := make([]handedOff, len(candidates))
 	var wg sync.WaitGroup
@@ -743,16 +744,17 @@ func (h *runnerExitHost) List(ctx context.Context) ([]sessionhost.Hosted, error)
 		p := x.p
 		h.handed[p] = true       // its reader stopped: this process never stops it
 		liveAssistants.Delete(p) // nothing of this process speaks for it any more
-		e, ok := byConv[sessionhost.ConvID(p.id)]
+		// By the runner's name: the session id, or an app-server conversation's process key (sessionhost_codex.go).
+		e, ok := byConv[sessionhost.ConvID(p.runner.conv)]
 		var blob []byte
 		err := fmt.Errorf("runner of %s not found", short(p.id))
 		if ok {
-			blob, err = runnerRuntimes[p.runner.runtime].handOff(h.dataDir, p, x.cursor, h.gp)
+			blob, err = runnerRuntimeOf(p.runner.runtime).handOff(h.dataDir, p, x.cursor, h.gp)
 		}
 		if err != nil {
 			log.Printf("node: runner conv=%s: not handed over: %v (it will be reclaimed)", short(p.id), err)
 			h.outcomes[p.id] = "stopped"
-			h.released = append(h.released, p.id)
+			h.released = append(h.released, p.runner.conv)
 			continue
 		}
 		cursor := sessionhost.Cursor{OutSeq: x.cursor, InSeq: runnerInputs.Written(e.Conv)}
@@ -763,7 +765,12 @@ func (h *runnerExitHost) List(ctx context.Context) ([]sessionhost.Hosted, error)
 		out = append(out, e)
 		log.Printf("node: runner conv=%s: handed over at seq %d", short(p.id), x.cursor)
 	}
-	return out, nil
+	entries, release := companions(byConv)
+	for _, e := range entries {
+		h.cursors[e.Conv] = e.Cursor()
+	}
+	h.released = append(h.released, release...)
+	return append(out, entries...), nil
 }
 
 func (h *runnerExitHost) Probe(ctx context.Context, ref sessionhost.Ref) (sessionhost.Health, error) {
@@ -1092,6 +1099,7 @@ func closeRunnerHandover(store handover.Store, logf func(string, ...any)) {
 // Resume leaves the generation for the image the update watchdog restores (confirmation is refused meanwhile); a
 // failed TakeBack is final (salvageRunnerHandover). Only a resident Node calls it, at the start of Serve.
 func (n *Node) installRunnerAdoptions() {
+	handoverNode.Store(n) // the Node whose herdr panes a later hot exit lists (sessionhost_herdr.go)
 	runnerHandover.Lock()
 	pending := runnerHandover.pending
 	runnerHandover.pending = nil
@@ -1107,7 +1115,7 @@ func (n *Node) installRunnerAdoptions() {
 	snap := pending.snap
 	report := sessionhost.Report{Update: snap.Update, Generation: snap.Generation, Outcome: sessionhost.OutcomeRefused}
 	var attached []sessionhost.Attached
-	c, err := handover.New(store, []sessionhost.Host{host}, hooks, hooks, handover.WithInstance(n.Version))
+	c, err := handover.New(store, handoverReadHosts(host, snap, n), hooks, hooks, handover.WithInstance(n.Version))
 	if err == nil {
 		if pending.resume {
 			report, attached, err = c.Resume(ctx, snap.Generation)
@@ -1126,8 +1134,13 @@ func (n *Node) installRunnerAdoptions() {
 		var lost []string
 		for _, a := range attached {
 			held[a.Entry.Conv] = true
-			if n.restoreRunner(ctx, host, a.Entry, a.Stream) {
+			if isPTYEntry(a.Entry) { // a herdr pane: verified alive, and herdr keeps it; nothing to rebuild
+				_ = a.Stream.Close()
 				accounted[string(a.Entry.Conv)] = true
+				continue
+			}
+			if n.restoreRunner(ctx, host, a.Entry, a.Stream) {
+				accounted[runnerEntrySession(a.Entry)] = true
 			} else {
 				report.Reattached--
 				report.Missing = append(report.Missing, a.Entry.Conv)
@@ -1150,10 +1163,10 @@ func (n *Node) installRunnerAdoptions() {
 			report.Cause = cause
 		}
 		for _, e := range append(slices.Clone(snap.Entries), snap.Companions...) {
-			if held[e.Conv] || slices.Contains(report.Missing, e.Conv) {
+			if held[e.Conv] || slices.Contains(report.Missing, e.Conv) || isPTYEntry(e) {
 				continue
 			}
-			accounted[string(e.Conv)] = true // finished with evidence
+			accounted[runnerEntrySession(e)] = true // finished with evidence
 			if s, err := host.Attach(ctx, e.Ref(), e.Cursor()); err == nil {
 				n.restoreRunner(ctx, host, e, s)
 				continue
@@ -1182,8 +1195,27 @@ func (n *Node) installRunnerAdoptions() {
 func (n *Node) salvageRunnerHandover(ctx context.Context, c *handover.Coordinator, store handover.Store, host runnerSessionHost, snap sessionhost.Snapshot, report sessionhost.Report, cause error) (sessionhost.Report, []sessionhost.Attached, sessionhost.Snapshot, error) {
 	n.logf("runner handover: take back of generation %d failed: %v; keeping what can be kept", snap.Generation, cause)
 	lost := map[sessionhost.ConvID]bool{}
-	for _, conv := range append(slices.Clone(report.Missing), report.Unexpected...) {
+	panes := map[sessionhost.ConvID]bool{} // herdr panes: herdr keeps them, so they are never released here
+	for _, e := range append(slices.Clone(snap.Entries), snap.Companions...) {
+		if isPTYEntry(e) {
+			panes[e.Conv] = true
+		}
+	}
+	// With herdr panes in the take back an unexpected entry may be a pane herdr holds: only the runners the stdio host
+	// lists are released.
+	runners := map[sessionhost.ConvID]bool{}
+	if len(panes) > 0 {
+		if listed, lerr := host.List(ctx); lerr == nil {
+			for _, h := range listed {
+				runners[h.Conv] = true
+			}
+		}
+	}
+	for i, conv := range append(slices.Clone(report.Missing), report.Unexpected...) {
 		lost[conv] = true
+		if panes[conv] || (len(panes) > 0 && i >= len(report.Missing) && !runners[conv]) {
+			continue
+		}
 		retireRunnerRecord(n.dir, string(conv))
 		if err := host.Release(ctx, sessionhost.Ref{Conv: conv, Impl: sessionhost.ImplNodeRunner}, "not accounted for"); err != nil {
 			n.logf("runner conv=%s: release: %v", short(string(conv)), err)
@@ -1193,15 +1225,26 @@ func (n *Node) salvageRunnerHandover(ctx context.Context, c *handover.Coordinato
 	// failed otherwise (a digest or generation mismatch, a host that could not be listed) would fail the same way again.
 	err := errors.New("nothing to leave out, so not tried again")
 	if len(lost) > 0 {
+		// The second try takes back the headless sessions alone: a herdr pane needs nothing taken back, and one the first
+		// try could not account for may still be listed by herdr, which would fail the second try the same way.
+		drop := func(e sessionhost.Hosted) bool { return lost[e.Conv] || panes[e.Conv] }
 		again := snap
-		again.Entries = slices.DeleteFunc(slices.Clone(snap.Entries), func(e sessionhost.Hosted) bool { return lost[e.Conv] })
-		again.Companions = slices.DeleteFunc(slices.Clone(snap.Companions), func(e sessionhost.Hosted) bool { return lost[e.Conv] })
+		again.Entries = slices.DeleteFunc(slices.Clone(snap.Entries), drop)
+		again.Companions = slices.DeleteFunc(slices.Clone(snap.Companions), drop)
+		retry := c
+		err = nil
+		if len(panes) > 0 {
+			hooks := &runnerHooks{}
+			retry, err = handover.New(store, []sessionhost.Host{host}, hooks, hooks, handover.WithInstance(n.Version))
+		}
 		var written sessionhost.Snapshot
-		written, err = store.Write(again)
+		if err == nil {
+			written, err = store.Write(again)
+		}
 		if err == nil {
 			var retried sessionhost.Report
 			var attached []sessionhost.Attached
-			retried, attached, err = c.TakeBack(ctx, written.Generation)
+			retried, attached, err = retry.TakeBack(ctx, written.Generation)
 			if err == nil {
 				retried.Missing = append(retried.Missing, report.Missing...)
 				retried.Unexpected = append(retried.Unexpected, report.Unexpected...)
@@ -1212,6 +1255,9 @@ func (n *Node) salvageRunnerHandover(ctx context.Context, c *handover.Coordinato
 		}
 	}
 	for _, e := range append(slices.Clone(snap.Entries), snap.Companions...) {
+		if panes[e.Conv] {
+			continue
+		}
 		retireRunnerRecord(n.dir, string(e.Conv))
 		if rerr := host.Release(ctx, e.Ref(), "take back failed"); rerr != nil {
 			n.logf("runner conv=%s: release: %v", short(string(e.Conv)), rerr)
@@ -1226,13 +1272,16 @@ func (n *Node) salvageRunnerHandover(ctx context.Context, c *handover.Coordinato
 // restoreRunner rebuilds one attached session through its runtime and puts it in the keeper. A session no runtime
 // can rebuild is released: nothing else would ever read it.
 func (n *Node) restoreRunner(ctx context.Context, host sessionhost.Host, e sessionhost.Hosted, s sessionhost.Stream) bool {
+	if e.Companion {
+		return n.restoreCompanion(ctx, host, e, s) // sessionhost_external.go
+	}
 	conv := string(e.Conv)
 	var p *assistantProc
 	err := fmt.Errorf("no runtime %q", e.Runtime)
 	rs, ok := s.(*runnerHostStream)
 	if !ok {
 		err = errors.New("not a runner stream")
-	} else if rt := runnerRuntimes[e.Runtime]; rt != nil {
+	} else if rt := runnerRuntimeOf(e.Runtime); rt != nil {
 		p, err = rt.restore(ctx, n, e, rs)
 	}
 	if err != nil {

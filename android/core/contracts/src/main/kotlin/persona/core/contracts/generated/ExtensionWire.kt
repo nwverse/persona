@@ -518,6 +518,7 @@ data class ExtensionContributes(
     val assistant: List<ExtensionAssistantItem>? = null,
     @SerialName("mcp_servers") val mcpServers: List<ExtensionMCPServerItem>? = null,
     @SerialName("mcp_tools") val mcpTools: List<ExtensionMCPToolItem>? = null,
+    @SerialName("prompt_sections") val promptSections: List<ExtensionPromptSectionItem>? = null,
     val ui: List<ExtensionUIItem>? = null,
     @SerialName("track_kinds") val trackKinds: List<ExtensionTrackKindItem>? = null,
     @SerialName("agent_sources") val agentSources: List<ExtensionAgentSourceItem>? = null,
@@ -567,6 +568,7 @@ private data class ExtensionContributesKnown(
     val assistant: List<ExtensionAssistantItem>? = null,
     @SerialName("mcp_servers") val mcpServers: List<ExtensionMCPServerItem>? = null,
     @SerialName("mcp_tools") val mcpTools: List<ExtensionMCPToolItem>? = null,
+    @SerialName("prompt_sections") val promptSections: List<ExtensionPromptSectionItem>? = null,
     val ui: List<ExtensionUIItem>? = null,
     @SerialName("track_kinds") val trackKinds: List<ExtensionTrackKindItem>? = null,
     @SerialName("agent_sources") val agentSources: List<ExtensionAgentSourceItem>? = null,
@@ -599,7 +601,7 @@ private data class ExtensionContributesKnown(
 
 object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
     private val known = ExtensionContributesKnown.serializer()
-    private val keys = setOf<String>("connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging")
+    private val keys = setOf<String>("connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging")
     override val descriptor: SerialDescriptor = known.descriptor
 
     override fun deserialize(decoder: Decoder): ExtensionContributes {
@@ -623,6 +625,7 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             assistant = fields.assistant,
             mcpServers = fields.mcpServers,
             mcpTools = fields.mcpTools,
+            promptSections = fields.promptSections,
             ui = fields.ui,
             trackKinds = fields.trackKinds,
             agentSources = fields.agentSources,
@@ -673,6 +676,7 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             assistant = value.assistant,
             mcpServers = value.mcpServers,
             mcpTools = value.mcpTools,
+            promptSections = value.promptSections,
             ui = value.ui,
             trackKinds = value.trackKinds,
             agentSources = value.agentSources,
@@ -1905,6 +1909,36 @@ data class ExtensionMCPToolItem(
 )
 
 /**
+ * Identifies one prompt section within its extension. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionPromptSectionContributionID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A section of the assistant's instructions, static Markdown in one package file per language
+ * (docs/extensions/extensions.md "Assistant prompt sections (`prompt_sections`, #13401)"). At most 3 per extension;
+ * the manifest and its files are checked at install, and rendering into the assistant's instructions comes in a
+ * following #13401 PR.
+ */
+@Serializable
+data class ExtensionPromptSectionItem(
+    val id: ExtensionPromptSectionContributionID = ExtensionPromptSectionContributionID(""),
+    /**
+     * The section's .md file in the package by language (zh-Hans, en, ja); zh-Hans or en is required. Each file is a
+     * regular UTF-8 file inside the package and at most 6 KB.
+     */
+    val files: Map<String, String> = emptyMap(),
+    /**
+     * Tools of this extension's mcp_tools the section is about: the section is included only while all of them are
+     * switched on. Every name must be one of this manifest's mcp_tools.
+     */
+    val tools: List<ExtensionMCPToolName>? = null,
+)
+
+/**
  * A place in the apps the extension draws (docs "UI slots").
  */
 @Serializable
@@ -2018,6 +2052,22 @@ data class ExtensionWebBundle(
      * Privileged only. Exact extension action names that the page may request.
      */
     @SerialName("allowed_actions") val allowedActions: List<String>? = null,
+    /**
+     * Privileged only. Optional confirmation requirements keyed by allowed action name.
+     */
+    @SerialName("action_metadata") val actionMetadata: Map<String, ExtensionWebBundleActionMetadata>? = null,
+)
+
+@Serializable
+data class ExtensionWebBundleActionMetadata(
+    /**
+     * Persona asks the user for confirmation before invoking the action.
+     */
+    val confirm: Boolean? = null,
+    /**
+     * Persona asks for destructive confirmation before invoking the action.
+     */
+    val destructive: Boolean? = null,
 )
 
 @Serializable
@@ -3204,6 +3254,12 @@ data class ExtensionNotification(
     val ui: String? = null,
     val state: String? = null,
     val actions: List<ExtensionNotifyAction>? = null,
+    /**
+     * The extension's notification category id (one of its manifest notification_categories), when the alert named
+     * one (#13402). Older hubs omit it and older apps ignore it. Declared after actions so the generated positional
+     * constructors keep the historical (extension, ui, state, actions) parameter order.
+     */
+    val category: ExtensionNotificationCategoryID? = null,
 )
 
 /**

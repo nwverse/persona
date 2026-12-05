@@ -377,10 +377,28 @@ async newSession({ cwd, mcpServers = [], additionalDirectories = [] }, { timeout
         });
         if (recovery.res?.models?.availableModels) this.availableModels = recovery.res.models.availableModels;
         if (recovery.recovered) {
-          this.loadedSessions.set(res.sessionId, { ...this.loadedSessions.get(res.sessionId), mcpKey, extraDirsKey });
+          this.loadedSessions.set(res.sessionId, {
+            ...this.loadedSessions.get(res.sessionId),
+            mcpKey,
+            extraDirsKey,
+            appliedModel: undefined,
+            appliedMode: undefined,
+            appliedEffort: undefined,
+            appliedOrch: undefined,
+          });
         } else {
           const prev = this.loadedSessions.get(res.sessionId);
-          if (prev) this.loadedSessions.set(res.sessionId, { ...prev, mcpKey: "", extraDirsKey });
+          if (prev) {
+            this.loadedSessions.set(res.sessionId, {
+              ...prev,
+              mcpKey: "",
+              extraDirsKey,
+              appliedModel: undefined,
+              appliedMode: undefined,
+              appliedEffort: undefined,
+              appliedOrch: undefined,
+            });
+          }
         }
       } catch (err) {
         if (signal?.aborted) rollbackLate(res.sessionId);
@@ -431,11 +449,30 @@ async ensureSessionLoaded(sessionId, cwd, mcpServers = [], additionalDirectories
   }
   if (signal?.aborted) throw abortError(signal);
   if (mcpLoaded) {
-    this.loadedSessions.set(sessionId, { ...this.loadedSessions.get(sessionId), mcpKey, extraDirsKey });
+    this.loadedSessions.set(sessionId, {
+      ...this.loadedSessions.get(sessionId),
+      mcpKey,
+      extraDirsKey,
+      appliedModel: undefined,
+      appliedMode: undefined,
+      appliedEffort: undefined,
+      appliedOrch: undefined,
+    });
   } else {
     const prev = this.loadedSessions.get(sessionId);
-    if (prev) this.loadedSessions.set(sessionId, { ...prev, mcpKey: "", extraDirsKey });
-    else this.loadedSessions.delete(sessionId);
+    if (prev) {
+      this.loadedSessions.set(sessionId, {
+        ...prev,
+        mcpKey: "",
+        extraDirsKey,
+        appliedModel: undefined,
+        appliedMode: undefined,
+        appliedEffort: undefined,
+        appliedOrch: undefined,
+      });
+    } else {
+      this.loadedSessions.delete(sessionId);
+    }
   }
   if (res?.models?.availableModels) this.availableModels = res.models.availableModels;
   return res;
