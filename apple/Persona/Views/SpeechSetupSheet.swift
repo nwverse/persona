@@ -39,13 +39,7 @@ struct SpeechSetupSheet: View {
             .themedGroupedPage()
             .safeAreaInset(edge: .bottom, spacing: 0) { footer }
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button { dismiss() } label: { ThemedIcon(Theme.Icon.close) }
-                        .accessibilityLabel(Text("Close"))
-                        .disabled(busy)
-                }
-            }
+            .toolbar { SheetClose(id: "speech-setup-close", disabled: busy) { dismiss() } }
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
