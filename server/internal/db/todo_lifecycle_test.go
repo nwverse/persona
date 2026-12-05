@@ -379,6 +379,59 @@ func TestEditTodoReopenPersistsLifecycleReset(t *testing.T) {
 	}
 }
 
+// TestEditTodoReopenClearsPastExpiry is the ma-review state-transition regression: reopening an expired ask whose
+// hard-expiry clock is already in the past must clear that expiry, otherwise the sweep's expiry branch re-marks the
+// reopened row expired within a minute. A future expiry is preserved.
+func TestEditTodoReopenClearsPastExpiry(t *testing.T) {
+	ctx := t.Context()
+	d := open(t)
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	doneAt := at.Add(-time.Hour)
+	pastExpiry := at.Add(-2 * time.Hour)
+	futureExpiry := at.Add(14 * 24 * time.Hour)
+	rows := []TodoRow{
+		{ID: "todo_ask_reopen_past_exp", Title: "past expiry", CreatedAt: at.Add(-48 * time.Hour), UpdatedAt: doneAt,
+			DoneAt: &doneAt, LifecycleState: ItemLifecycleExpired, ExpiresAt: &pastExpiry},
+		{ID: "todo_ask_reopen_future_exp", Title: "future expiry", CreatedAt: at.Add(-2 * time.Hour), UpdatedAt: doneAt,
+			DoneAt: &doneAt, LifecycleState: ItemLifecycleActive, ExpiresAt: &futureExpiry},
+	}
+	for _, row := range rows {
+		if err := d.CreateTodo(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := d.EditTodo(ctx, "todo_ask_reopen_past_exp", TodoEdit{Done: lcBool(false)}, at); err != nil {
+		t.Fatal(err)
+	}
+	past, err := d.GetTodo(ctx, "todo_ask_reopen_past_exp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if past.ExpiresAt != nil {
+		t.Fatalf("past expires_at survived reopen: %v", *past.ExpiresAt)
+	}
+	// The reopened row must not be claimable through the expiry branch at the same instant.
+	claims, err := d.ClaimDueLifecycleTodos(ctx, at, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range claims {
+		if c.ID == "todo_ask_reopen_past_exp" {
+			t.Fatal("reopened past-expiry row was re-claimed via expiry")
+		}
+	}
+	if _, err := d.EditTodo(ctx, "todo_ask_reopen_future_exp", TodoEdit{Done: lcBool(false)}, at); err != nil {
+		t.Fatal(err)
+	}
+	future, err := d.GetTodo(ctx, "todo_ask_reopen_future_exp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if future.ExpiresAt == nil || !future.ExpiresAt.Equal(futureExpiry) {
+		t.Fatalf("future expires_at changed on reopen: %+v", future.ExpiresAt)
+	}
+}
+
 // TestListAgedLifecycleAskTodos covers the briefing projection: only open question-to-dos in the two aged states are
 // returned, ordered oldest-review first and capped; work todos, other states and closed rows are excluded.
 func TestListAgedLifecycleAskTodos(t *testing.T) {

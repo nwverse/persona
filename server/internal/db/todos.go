@@ -582,6 +582,11 @@ func (e TodoEdit) Apply(cur *TodoRow, at time.Time) {
 				}
 				nextReviewAt := at.Add(reviewInterval)
 				cur.ReviewAt = &nextReviewAt
+				// A reopen starts a fresh round: a hard-expiry clock already in the past must not survive, or the
+				// sweep's expiry branch re-marks the reopened ask as expired within a minute. A future expiry is kept.
+				if cur.ExpiresAt != nil && cur.ExpiresAt.Before(at) {
+					cur.ExpiresAt = nil
+				}
 			}
 			cur.projectCompletion(nil, "", "", "")
 			cur.SomedayUntil = nil // reopened: the owner is on it again, not putting it off (#10226)

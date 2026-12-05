@@ -43,11 +43,13 @@ func WithProtectedAsk(protected bool) DefaultsOption {
 	return func(c *defaultsConfig) { c.protected = protected }
 }
 
-// DeterministicJitter spreads first reviews and expiries by ±10% without random state.
+// DeterministicJitter spreads first reviews and expiries by ±10% without random state. The FNV remainder is cast
+// to a signed int before subtracting 1000: evaluating `h.Sum64()%2001-1000` in uint64 underflows for the ~half of
+// ids whose remainder is below 1000, which clamped every such id to +1 and removed the negative half of the spread.
 func DeterministicJitter(id, clock string) float64 {
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(clock + "\x00" + id))
-	return float64(h.Sum64()%2001-1000) / 1000
+	return float64(int64(h.Sum64()%2001)-1000) / 1000
 }
 
 // ItemLifecycleDefaults fills the independent review clock for a new open to-do and, for an unprotected question, its
