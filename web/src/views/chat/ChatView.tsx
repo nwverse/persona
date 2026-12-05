@@ -4,7 +4,7 @@ import { useAssistantTitle, useManagerOffline } from "../ManagerParts";
 import { defaultManager, LinkManager, useShownManager } from "../../lib/manager-choice";
 import { decisionLaterKey } from "../../lib/assistant-entries";
 import { usePromptCacheExpired } from "../../lib/prompt-cache";
-import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { api, ApiError, errorText, sessionPath } from "../../lib/api";
 import type { TextAnchor } from "../../lib/comments";
 import { attentionReason, externalLink, failureReason, isStoppedAgent, resumeCommand, sessionCan, sessionCanRename, sessionDisplayTab, sessionHasRenameTitle, sessionMenuActions, sourceSubtitle, sessionTitle, sessionTitleDetail, shortPath, activityOf, stateOf, tabLabel, uuid, viewOf } from "../../lib/format";
@@ -112,7 +112,6 @@ import { doneOverviewSubagentsAsk, doneSubagentLink, doneSubagentPanelAsk, split
 import { childCall, childCardKey, childOfCall, childPlaces, childRefOfCall, exchangeStarts, placeChildren, type ChildPlace } from "../../lib/child-cards";
 import { useChildRow, useChildSessions } from "../../lib/use-child-sessions";
 import { openExpanded } from "./expanded";
-import { seekCall } from "./jump";
 import { containsInput } from "../../lib/user-input-index";
 import type { IndexedJump } from "./ChatNavRail";
 import { useChatScrollbar } from "./useChatScrollbar";
@@ -129,9 +128,9 @@ import type { ChatRowWithModes, ModeChanges } from "./mode-changes";
 import { DeleteSessionDialog, preloadSessionDialogs, RenameDialog, RenameSpaceDialog, renameTitle, SessionInfoDialog, SideChatDialog } from "./SessionDialogs";
 import { PermissionPicker, usePlanMode } from "./PermissionPicker";
 import { permissionsCommand } from "../../lib/permissions-command";
-import { agentMenuLayout, archiveCloseItems, closeItems, isSpatialUi, openAgentSpatial } from "../AgentMenus";
+import { agentMenuLayout, isSpatialUi, openAgentSpatial } from "../AgentMenus";
 import { ChatSidebarButton } from "../ShellSwitch";
-import { appArchiveDeps, offerSessionDelete, restoreAgent, useArchived } from "../../lib/agent-archives";
+import { useArchived } from "../../lib/agent-archives";
 import { UltracodeLostNote } from "./Ultracode";
 import { isUltracodeQueued, ultracodeQueueDone } from "../../lib/ultracode";
 import { ChatActionsContext, liveValue, type ChatActions } from "./chat-actions";
@@ -143,7 +142,8 @@ import { forgetReveals, undoReveals } from "./search-reveal";
 import { openForward, peekJump, takeJump, type ForwardChat, type ForwardPick } from "../../lib/forward";
 import { pickParts } from "./picking-parts";
 import type { MessagePick } from "../../lib/message-pick";
-import { lineItemIds, lineOfItem, loadEarlierForSearch, untilStill, type ChatSearchHit, type SearchLoadOutcome } from "../../lib/chat-search";
+import { lineItemIds, lineOfItem, loadEarlierForSearch, untilStill, type ChatSearchHit } from "../../lib/chat-search";
+import type { SearchLoadOutcome } from "../../lib/chat-search-history";
 import { chatFiles } from "../../lib/mentions";
 import { dedupeQueuedOutbox, OutboxBubbles } from "./OutboxBubbles";
 import { MainRuntimeSlot } from "../assistant/MainRuntimeSlot";
@@ -1746,7 +1746,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     };
   }, [follow, scrollEl, cancelNavigation, isMain, detached, setScrollTop]);
 
-  const loadEarlierNearTop = () => {
+  const firstPagePaint = useRef<"waiting" | "deferred">(undefined);
+  const loadEarlierNearTop = (scrollingUp = false) => {
     const el = scroller.current;
     if (!el) return;
     const saved = matchEarlierRead(el, scopeNow.current);
@@ -1764,6 +1765,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         hasPendingEarlierRead: Boolean(saved && (saved.readers > 0 || saved.pages.size > 0)),
       })
     ) {
+      return;
+    }
+    if (firstPagePaint.current && !scrollingUp && !earlier.projectedLivePage) {
+      firstPagePaint.current = "deferred";
       return;
     }
     if (!atEnd.current && !jumping.current && scrollMode.current !== "landing_target" && !kept.current.place && !pendingTarget.current && fitsViewport(el)) follow(true);
@@ -1798,16 +1803,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }
     if (returnPlace && !atEnd.current && delta < 0 && gap > CHAT_PLACE_BOTTOM_GAP) dismissReturnPlace();
     captureReadingAnchor(el);
-    loadEarlierNearTop();
+    loadEarlierNearTop(delta < 0);
   };
-
-  // Reaching the top only loads older pages through a scroll event, and a view that cannot scroll (a page shorter than
-  // it: the main conversation's newest rounds are often two folded background rounds) or a page that landed without
-  // moving it sends none. Each change asks again, so older pages load until the top is out of reach.
-  useEffect(() => {
-    loadEarlierNearTop();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tr.items, tr.loading, tr.replacing, earlier.stretches, earlier.hasMore, earlier.loadingEarlier, earlier.loadEarlier, earlier.due]);
 
   const toEnd = useCallback(() => {
     dismissReturnPlace();
@@ -2795,34 +2792,17 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const barClock = useRef(true);
   if (!outgoing) barClock.current = clocks === 0;
   // "Jump to the step that started it" (#2719): open the groups the call is folded in, stop following the end, bring its row to the middle
-  // and light it a moment; a call in a folded run of work is fetched first (jump.ts seekCall).
+  // and light it a moment; a call in a folded run of work is fetched first (jump-to-call.ts).
   const expandFold = tr.expandFold;
   const jumpToCall = useCallback(
     async (call: string) => {
       const current = beginNavigation();
       if (viewNow.current === "term") setView("chat");
-      const scope = `${mid}/${sid}:`;
-      const frame = () => new Promise<void>((r) => requestAnimationFrame(() => r()));
-      const found = await seekCall(scope, call, items.current, expandFold, frame);
-      if (!current()) return;
-      if (!found) return void toast(t("chat-chatview.call_not_loaded"));
-      follow(false);
-      // the groups just opened grow over the next frames (Collapse): move once the row holds still, the chat's own
-      // scroller only (scrollIntoView would also scroll the opening group's clipped box)
-      let row: HTMLElement | null = null;
-      let last = NaN;
-      for (let still = 0, n = 0; n < 40 && still < 3; n++) {
-        await frame();
-        if (!current()) return;
-        row = scroller.current?.querySelector<HTMLElement>(`[data-tool-use="${CSS.escape(call)}"]`) ?? null;
-        const top = row?.getBoundingClientRect().top ?? NaN;
-        still = row && Math.abs(top - last) < 0.5 ? still + 1 : 0;
-        last = top;
-      }
-      const sc = scroller.current;
-      if (!row || !sc) return void toast(t("chat-chatview.call_not_loaded"));
-      landRow(row, -(sc.clientHeight - row.getBoundingClientRect().height) / 2);
-      row.animate?.([{ backgroundColor: "var(--accent-tint)" }, { backgroundColor: "transparent" }], { duration: 1800, easing: "ease-out" });
+      const found = await import("./jump-to-call").then(({ landOnCall }) => landOnCall({
+        call, scope: `${mid}/${sid}:`, items: items.current, expand: expandFold, current,
+        scroller: () => scroller.current, start: () => follow(false), land: landRow,
+      }), () => false);
+      if (!found && current()) toast(t("chat-chatview.call_not_loaded"));
     },
     [mid, sid, follow, expandFold, landRow, setView, beginNavigation],
   );
@@ -3175,16 +3155,45 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const tailKey = tailError ? `${errorChat}|${errorKey(tailError)}` : "";
   const bannerError =
     tailError && !working && canCompose && !stoppedLine && !failureNote && errorKey(tailError) !== errorClosed && tailKey !== errorRetried ? tailError : undefined;
+  const hasVisibleMessage = useMemo(() => groupedAssistantLines.some((row) => {
+    if (row.kind !== "chat" || row.line.kind === "supervision" || row.line.id === bannerError?.id) return false;
+    // A page can hold just the folded steps of an exchange whose messages are on other pages.
+    return row.line.kind !== "segment" || row.line.seg.user || row.line.seg.answer ||
+      row.line.seg.steps.some((step) => step.kind === "image" || step.kind === "visualization");
+  }), [groupedAssistantLines, bannerError?.id]);
   const onFirstVisibleItems = live.onFirstVisibleItems;
   useEffect(() => {
-    if (!onFirstVisibleItems) return;
-    if (groupedAssistantLines.some((row) => {
-      if (row.kind !== "chat" || row.line.kind === "supervision" || row.line.id === bannerError?.id) return false;
-      // A page can hold just the folded steps of an exchange whose messages are on other pages.
-      return row.line.kind !== "segment" || row.line.seg.user || row.line.seg.answer ||
-        row.line.seg.steps.some((step) => step.kind === "image" || step.kind === "visualization");
-    })) onFirstVisibleItems();
-  }, [onFirstVisibleItems, groupedAssistantLines, bannerError?.id]);
+    if (hasVisibleMessage) onFirstVisibleItems?.();
+  }, [onFirstVisibleItems, hasVisibleMessage]);
+
+  const readEarlierAfterPaint = useEffectEvent(() => {
+    const deferred = firstPagePaint.current === "deferred";
+    firstPagePaint.current = undefined;
+    if (deferred) loadEarlierNearTop();
+  });
+  const waitForFirstPagePaint = useEffectEvent(() => {
+    if (!hasVisibleMessage || !earlier.hasMore) return;
+    firstPagePaint.current = "waiting";
+    // A frame callback runs before paint. Give the committed message a frame before paging.
+    let task = 0;
+    const frame = requestAnimationFrame(() => {
+      task = window.setTimeout(() => readEarlierAfterPaint(), 0);
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      clearTimeout(task);
+      firstPagePaint.current = undefined;
+    };
+  });
+  useLayoutEffect(() => {
+    if (live.firstRead) return waitForFirstPagePaint();
+  }, [sessionKey, live.firstRead]);
+
+  // Short pages may never produce a scroll event. Keep paging until the top is out of reach.
+  useEffect(() => {
+    loadEarlierNearTop();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tr.items, tr.loading, tr.replacing, earlier.stretches, earlier.hasMore, earlier.loadingEarlier, earlier.loadEarlier, earlier.due]);
   // the banner's buttons go with it: the keyboard goes back to the composer, not on a touch screen alone (that would raise
   // the keyboard). Called on a press, by when the composer's box (declared below) is there.
   const backToComposer = () => {
@@ -4609,6 +4618,7 @@ export const Header = memo(function Header({
 
   // Conversation tasks' button gives way on a phone: ⋯ has it there, also before the session is in
   const tasksItem: MenuItem[] = tasks && phone ? [{ key: "conversation-tasks", label: t("sidepanel.conversation_tasks"), icon: "todo", checked: tasks.open, onSelect: tasks.onToggle }] : [];
+  const menuLayout = agentMenuLayout.useModule(Boolean(session && menu.anchor));
   const own: MenuItem[] = session
     ? [
         ...(isAgentMenu && !chrome && (panelVisible || terminalVisible || overview?.open)
@@ -4718,19 +4728,12 @@ export const Header = memo(function Header({
         { key: "sid", label: t("chat-chatview.copy_session_id"), icon: "copy", onSelect: () => copyText(session.session_id) },
         ...(session.cwd ? [{ key: "cwd", label: t("chat-chatview.copy_folder"), icon: "folder" as const, onSelect: () => copyText(session.cwd) }] : []),
         ...(allowed.includes("resume") ? [{ key: "resume", label: t("chat-chatview.copy_resume_command"), icon: "terminal" as const, onSelect: () => copyText(resumeCommand(session)) }] : []),
-        // Archive and Close… as the row's menu has them (#7125); archived, Restore, and Close… while its agent is still open
-        ...(archived
-          ? [{ key: "restore", label: t("agents-archives.restore"), icon: "undo" as const, divider: true, onSelect: () => void restoreAgent(archived, appArchiveDeps) }, ...closeItems({ ...session, archived: true }, features)]
-          : archiveCloseItems(session, features)),
-        ...(!archived && offerSessionDelete(session, features) ? [{ key: "delete", label: t("chat-chatview.delete_chat"), icon: "trash" as const, danger: true, onSelect: () => setDialog("delete") }] : []),
+        ...(menuLayout?.chatArchiveItems(session, features, archived, () => setDialog("delete")) ?? []),
       ]
     : tasksItem;
   const panelItems = chrome?.items ?? [];
-  // a single Agent's menu is laid out by views/agent-menu-layout.ts, which comes with its first opening (#18057): the menu
-  // opens once it is in, never in the order before it. Grouped or not, it has items exactly when `own` has.
-  // a Persona conversation's too, in the phone's sections and order (groupAssistantMenu)
+  // The menu opens once its archive actions and layout arrive. Persona follows the phone's order and sections.
   const laidOut = isAgentMenu || Boolean(assistant && session);
-  const menuLayout = agentMenuLayout.useModule(laidOut && Boolean(menu.anchor));
   const sessionItems = !menuLayout ? own : isAgentMenu ? menuLayout.groupAgentMenu(own) : laidOut ? menuLayout.groupAssistantMenu(own) : own;
   const items = panelItems.length && sessionItems.length
     ? [...panelItems, { ...sessionItems[0], divider: true }, ...sessionItems.slice(1)]
@@ -4909,7 +4912,7 @@ export const Header = memo(function Header({
       {chrome?.page && <IconButton icon="chat" label={t("chat-chatview.open_agent_page")} onClick={openAgentPage} />}
       {chrome && <IconButton icon="x" label={t("sidepanel.close")} onClick={chrome.onClose} />}
       </div>
-      {menu.anchor && (menuLayout || !laidOut) && <Menu anchor={menu.anchor} onClose={menu.close} align={menuAlign} items={items} />}
+      {menu.anchor && (menuLayout || !session) && <Menu anchor={menu.anchor} onClose={menu.close} align={menuAlign} items={items} />}
       {tabs.anchor && (
         <Menu
           anchor={tabs.anchor}
