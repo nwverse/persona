@@ -94,7 +94,7 @@ nonisolated struct PersonalAgentCharge: Hashable, Sendable {
         var parts = [tone == .exhausted ? String(localized: "Allowance used up", comment: "A personal Agent's allowance at its service is used up")
                                         : String(localized: "\(percent)% left", comment: "What is left of a personal Agent's allowance at its service")]
         if tone == .stale { parts.append(String(localized: "Not current", comment: "A personal Agent's allowance figure is an old reading")) }
-        if let resetsAt { parts.append(String(localized: "Resets \(Fmt.relative(resetsAt))", comment: "When a personal Agent's allowance resets")) }
+        if let resetsAt { parts.append(String(localized: "Resets \(Fmt.relative(resetsAt))", comment: "When a personal Agent's allowance resets")) } // when-ok: a reset time ahead, which 5.8 does not cover
         return parts.joined(separator: " · ")
     }
 }

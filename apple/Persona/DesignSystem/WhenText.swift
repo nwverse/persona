@@ -53,6 +53,15 @@ enum WhenText {
         }
     }
 
+    /// `text` for a date that may be missing or a placeholder (the zero dates some rows carry): "" for those. The app's
+    /// rows, titles and lists say every past moment through this, not `Fmt.relative` ("Yesterday", a weekday, a clock
+    /// time: what 5.8 replaced), which stays only for the targets that cannot see this file (the watch, widgets, the
+    /// share extension, modules; `scripts/test/test_apple_when_text.py`).
+    static func text(of date: Date?, now: Date = AppClock.now) -> String {
+        guard let date, date.isMeaningful else { return "" }
+        return text(date, now: now)
+    }
+
     /// The exact time, to the minute ("Dec 4, 2026 at 2:41 PM"). The long-press shows it and VoiceOver reads it in place
     /// of the short text.
     static func exact(_ date: Date, calendar: Calendar = .autoupdatingCurrent, locale: Locale? = nil) -> String {

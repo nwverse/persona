@@ -3487,7 +3487,9 @@ mistake to fix.
 (`apple/Persona/DesignSystem/WhenText.swift`, `PersonaTests/WhenTextTests`) replays it, and so does the web's `when()`
 (`web/src/lib/format.ts`, drawn by `web/src/ui/When.tsx`; `web/src/lib/when.test.ts`, #23234). The Inbox History list
 uses it first (on the web also the Inbox list and its detail); the other time formats move over in batches, each with
-its own issue.
+its own issue. In the iPhone app every past moment that `Fmt.relative` said is now said through `WhenText.text(of:)` (#23844);
+`Fmt.relative` is left for the targets that cannot see `WhenText` (the share extension, modules, Shared) and for a time
+ahead marked `// when-ok:`, and `scripts/test/test_apple_when_text.py` keeps the rest of the app off it.
 
 ## 6. Dark mode, Dynamic Type, accessibility baseline
 
