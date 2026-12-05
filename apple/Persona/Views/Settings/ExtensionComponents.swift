@@ -22,7 +22,9 @@ struct ExtensionComponentRowLabel<Trailing: View>: View {
         HStack(spacing: Theme.Space.m) {
             leading
             if pinned {
-                pinnedLines
+                // First in line for the row's width, before the spacer: a short title offered less than it needs
+                // was drawn at its 0.8 minimum scale.
+                pinnedLines.layoutPriority(1)
             } else {
                 VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                     Text(row.title).font(Theme.Font.body).lineLimit(1).minimumScaleFactor(0.8)

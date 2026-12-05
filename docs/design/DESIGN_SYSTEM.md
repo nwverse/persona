@@ -3924,7 +3924,8 @@ conversation, while what it summarizes stays relevant until the next one. Its lo
 - **Tokens and components**: iPhone `Theme.ChatBox.persona`, `Theme.Radius.card`, `Theme.Space.page`,
   `Theme.Size.pinnedCardLead` and `pinnedCardShare`, `Theme.Font.secondaryStrong` and `label` (title and status),
   `title` (numbers), `sectionHeader`, `secondary`, `caption`, `Theme.Hue` through `pinnedInk`, `Theme.Icon.expand` /
-  `collapse`, `Theme.Motion.standard`, the bordered capsule button at `.large`. Web (`views/extensions/pinned-look.ts`, a
+  `collapse`, `Theme.Motion.standard`, the button a capsule of `Theme.accentTint` with the accent's words (the system's
+  bordered style draws a gray fill there, not the tint). Web (`views/extensions/pinned-look.ts`, a
   context the renderer reads only inside the pinned card): `bg-neutral-bubble`, `rounded-card`, `text-meta` /
   `text-label`, `text-xl` numbers, `pinnedInk` (the named `--hue-*` mixed 70% toward `--ink`, so words hold 4.5:1 on the
   gray), the button the accent's words on a 14% accent wash over `--surface`. Accessibility: the count row is one button named

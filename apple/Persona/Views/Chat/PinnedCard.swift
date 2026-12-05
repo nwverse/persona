@@ -59,7 +59,8 @@ private struct PinnedCardBreak: ViewModifier {
 
 extension View {
     /// Inside an open pinned card (`assistantCardPinned`), a card's button as the owner chose it (#23000): a tinted
-    /// capsule the card's width (its label takes the width), large; anywhere else the button as it is.
+    /// capsule the card's width (its label takes the width), the accent's words on a wash of it; anywhere else the button
+    /// as it is.
     func pinnedCardButton() -> some View { modifier(PinnedCardButton()) }
 }
 
@@ -69,14 +70,30 @@ private struct PinnedCardButton: ViewModifier {
     func body(content: Content) -> some View {
         if pinned {
             content
-                .font(Theme.Font.bodyStrong)
-                .buttonStyle(.bordered)
-                .buttonBorderShape(.capsule)
-                .controlSize(.large)
+                .buttonStyle(PinnedTintedButtonStyle())
                 .padding(.top, Theme.Space.xs)
         } else {
             content
         }
+    }
+}
+
+/// The pinned card's tinted capsule: the accent's words (semibold) on the accent's soft ground (`Theme.accentTint`),
+/// dimmed while pressed, at least a finger tall. The system's bordered style draws a gray fill here, not the tint the
+/// owner chose.
+private struct PinnedTintedButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(Theme.Font.bodyStrong)
+            .foregroundStyle(Theme.accent)
+            .padding(.horizontal, Theme.Space.m)
+            .frame(maxWidth: .infinity)
+            .scaledFrame(minHeight: Theme.Size.tapTarget)
+            .background(Theme.accentTint, in: Capsule())
+            .contentShape(Capsule())
+            .opacity((enabled ? 1 : 0.45) * (configuration.isPressed ? 0.7 : 1))
     }
 }
 
