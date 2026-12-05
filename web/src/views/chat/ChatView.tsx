@@ -167,7 +167,7 @@ import { codedFailure, knownAction, refreshReadiness, type CodedFailure } from "
 import { FALLBACK_UNAVAILABLE, recoveryExhausted } from "../../lib/model-fallback";
 import { BASE } from "../../lib/base";
 import { usageLimitLabel } from "../../lib/usage-limit";
-import { displayLines, getFeedState, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, routeTodoId, sendRouted, setFeedClearFloor, setRoute, startOfDay, useFeed, type DisplayLine, type FeedItem } from "../../lib/feed";
+import { displayLines, getFeedState, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, routeTodoId, sendRouted, setFeedClearFloor, setRoute, startOfDay, useEarlierFeed, useFeed, type DisplayLine, type FeedItem } from "../../lib/feed";
 import { splitBackgroundActivity } from "../../lib/quiet-activity";
 import { CardConversation } from "../../ui/AssistantCard";
 import { sessionMarkName } from "../../ui/AgentMark";
@@ -2372,7 +2372,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   );
   lastLines.current = allLines;
   // The timeline split and the assistant display use the same history boundary: one feed walk per items change.
-  const historyFrom = useMemo(() => (tr.hasMore ? loadedFrom(displayItems) : undefined), [tr.hasMore, displayItems]);
+  const oldestLoadedTime = useMemo(() => loadedFrom(displayItems), [displayItems]);
+  const historyFrom = tr.hasMore ? oldestLoadedTime : undefined;
+  // Scrolling, search and jump windows all project into these items. The layout effect below anchors added feed rows.
+  useEarlierFeed(assistant && live.firstRead && !live.beforeClear ? sid : undefined, oldestLoadedTime);
   // While an Assistant transcript is still loading its first page, tr.items is empty and historyFrom is undefined:
   // hold unanchored timelineFeed cards until items arrive or the first read settles so they do not push the centered <Loading /> out of view.
   const holdUnanchoredFeed = Boolean(assistant && tr.loading && !tr.firstRead && !displayItems.length);
@@ -3534,6 +3537,24 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     />
   );
 
+  // No room for a card (a short screen, the keyboard up): the decision folds to one line, as the card stack does. The
+  // line gives the room back the same way — dismissing the keyboard, or opening it where the screen is merely short.
+  const [decisionUnfolded, setDecisionUnfolded] = useState(false);
+  const noCardRoom = (short || keyboard) && !decisionUnfolded;
+  useEffect(() => {
+    if (!short && !keyboard) setDecisionUnfolded(false);
+  }, [short, keyboard, decisionTodo?.id, decisionTodo?.ask?.asked_at]);
+  const decisionSummary = showDecision && noCardRoom && (
+    <FoldRow
+      label={t("assistant-tasks.review_needs_user")}
+      detail={decisionAsk?.headline || decisionAsk?.question || decisionAsk?.verdict || ""}
+      onClick={() => {
+        if (keyboard) composerBox.current?.querySelector<HTMLElement>(COMPOSER_INPUT)?.blur();
+        else setDecisionUnfolded(true);
+      }}
+    />
+  );
+
   const overviewId = useId();
   const showOverview = !assistant && !embedded && Boolean(session);
   const overviewSubagentsAsk = useOverviewSubagentsAsk(mid, sid);
@@ -4054,7 +4075,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             <IconButton icon="x" label={t("assistant-assistantchat.close")} onClick={directionClear.dismissError} size={24} iconSize={13} />
           </div>
         )}
-        {showDecision && decisionTodo && (
+        {decisionSummary}
+        {showDecision && !noCardRoom && decisionTodo && (
           <Suspense fallback={null}>
             <TaskDecision key={`${decisionTodo.manager}/${decisionTodo.id}/${decisionTodo.ask?.asked_at}`} decision={decisionTodo} rowKey={`task:${decisionTodo.id}`} dock />
           </Suspense>
