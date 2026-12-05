@@ -30,7 +30,8 @@ final class InboxHistoryUITests: XCTestCase {
     @MainActor private func launch() -> XCUIApplication {
         let app = XCUIApplication()
         let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
-        app.launchArguments = ["-pairURL", pair, "-openChatsFresh", "YES", "-openShellPage", "inbox", "-showInboxHistory", "YES"]
+        app.launchArguments = ["-pairURL", pair, "-openChatsFresh", "YES", "-ui.scheme", "system", "-openShellPage", "inbox",
+                               "-showInboxHistory", "YES"]
         app.launchPinned(navigation: false)
         return app
     }

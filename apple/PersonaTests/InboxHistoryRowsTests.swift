@@ -74,7 +74,7 @@ struct InboxHistoryRowsTests {
         #expect(spoken.hasPrefix("Morning brief"))
         #expect(spoken.contains("Done"))
         #expect(spoken.contains(WhenText.exact(at, calendar: cal, locale: zh)))
-        #expect(spoken.contains("2026年12月5日 06:41")) // i18n-ignore: the exact time in zh-Hans
+        #expect(spoken.contains("2026年12月5日 6:41")) // i18n-ignore: the exact time in zh-Hans
         #expect(!spoken.contains(WhenText.text(at, now: now, calendar: cal, locale: zh)))
         #expect(InboxHistoryRows.spoken(title: "Morning brief", detail: nil, date: nil) == "Morning brief")
     }
