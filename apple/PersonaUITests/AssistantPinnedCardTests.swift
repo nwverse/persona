@@ -77,8 +77,11 @@ final class AssistantPinnedCardTests: XCTestCase {
         XCTAssertTrue(toggle.waitForExistence(timeout: 10), "the pinned card did not appear")
         XCTAssertEqual(app.otherElements.matching(identifier: "assistant-view-card").count, 0, "the pinned card stayed in the transcript")
         XCTAssertLessThan(toggle.frame.minY, app.windows.firstMatch.frame.height / 3, "the pinned card is not at the top")
+        // It says the hub's own status and counts, as the mock serves them (the sample's, or a recorded card's).
+        let expected = try await pinnedWords(at: hub)
+        XCTAssertFalse(expected.isEmpty, "the mock's pinned card has no status or counts: nothing to check")
         let value = toggle.value as? String ?? ""
-        for words in ["18:38 更新", "1 已完成", "2 剩余"] {
+        for words in expected {
             XCTAssertTrue(value.contains(words), "the folded card does not say \(words): \(value)")
         }
         XCTAssertFalse(app.descendants(matching: .any)["pinned-card-panel"].exists, "the pinned card arrived open")
@@ -151,6 +154,26 @@ final class AssistantPinnedCardTests: XCTestCase {
         await fulfillment(of: [gone], timeout: 10)
         XCTAssertTrue(toggle.waitForExistence(timeout: 5), "the newer card is not pinned")
         XCTAssertEqual(app.buttons.matching(identifier: "pinned-card-toggle").count, 1, "more than one pinned card")
+    }
+
+    /// What the mock's pinned card says folded, read from its feed as the app reads it: the text of its leading `status`
+    /// section and each count as "<count> <label>".
+    private func pinnedWords(at hub: URL) async throws -> [String] {
+        let url = hub.appendingPathComponent("api/v1/assistant/conversations/b2e4d6f8-0000-4000-8000-000000000001/feed")
+        let (data, _) = try await URLSession.shared.data(from: url)
+        let feed = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let views = try XCTUnwrap(feed["views"] as? [String: [String: Any]], "the feed has no views")
+        let card = try XCTUnwrap(views.values.first { $0["pin"] as? String == "top" }, "the feed has no pinned card")
+        let view = try XCTUnwrap(card["view"] as? [String: Any])
+        var words: [String] = []
+        if let first = (view["sections"] as? [[String: Any]])?.first, first["key"] as? String == "status",
+           let text = (first["items"] as? [[String: Any]])?.first?["text"] as? String {
+            words.append(text)
+        }
+        for count in view["counts"] as? [[String: Any]] ?? [] {
+            if let n = count["count"] as? Int, let label = count["label"] as? String { words.append("\(n) \(label)") }
+        }
+        return words
     }
 
     /// The conversation's lines on screen, outside the pinned card.
