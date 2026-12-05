@@ -1,3 +1,5 @@
+import PersonaWire
+
 #if os(iOS)
 import Foundation
 import Observation
@@ -87,6 +89,14 @@ nonisolated enum MeetingGuardPush {
     static func endRequest(category: String, action: String, info: [AnyHashable: Any]) -> UUID? {
         guard category == Self.category, action == endAction else { return nil }
         return MeetingTalk.recordingID(info)
+    }
+
+    /// The push's string fields (its hub and sealed group among them), for `AppModel.pushGroup` on the main actor: the
+    /// push's own payload isn't Sendable.
+    static func routing(_ info: [AnyHashable: Any]) -> [String: String] {
+        info.reduce(into: [:]) { out, field in
+            if let key = field.key as? String, let value = field.value as? String { out[key] = value }
+        }
     }
 
     /// End from the push: the meeting this phone records ends here; one another device records, through the hub of the

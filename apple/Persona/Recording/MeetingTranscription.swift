@@ -562,7 +562,7 @@ final class MeetingTranscription {
             return
         }
         switch MeetingTranscriptionRule.reaction(toClose: status) {
-        case .stop, .yield:
+        case .stop, .yield, .ended: // a close's status is never `ended` (that is the `recording_stopped` frame's)
             stopHub(id, code: "http_\(status ?? 0)", meeting: &m)
         case .retry, .uploadFirst:
             m.socket = .down

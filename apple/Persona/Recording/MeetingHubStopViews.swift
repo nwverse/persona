@@ -35,6 +35,7 @@ struct MeetingGuardReminderBanner: View {
             }
             .padding(.horizontal, Theme.Space.page)
             .padding(.bottom, Theme.Space.s)
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("meeting-reminder")
             .transition(.opacity)
         }
@@ -133,6 +134,7 @@ struct MeetingElsewhereRow: View {
                         .lineLimit(1)
                 }
             }
+            .accessibilityElement(children: .combine)
             .frame(maxWidth: .infinity, alignment: .leading)
             if ending {
                 HStack(spacing: Theme.Space.xs) {
@@ -156,8 +158,8 @@ struct MeetingElsewhereRow: View {
                 .accessibilityIdentifier("meeting-elsewhere-end")
             }
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityAction(named: Text("End [Meeting Elsewhere]"), end)
+        // Its words read together, End a button of its own (VoiceOver and the tests reach it).
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("meeting-elsewhere")
     }
 

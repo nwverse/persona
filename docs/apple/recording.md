@@ -1062,9 +1062,13 @@ quiet or ran long ([meeting-minutes.md](../assistant/meeting-minutes.md) "Stoppi
 Tests: `MeetingHubStopTests` (the frames, the rule, the reminder's words, the push's End, the list read leniently,
 End's states and refusals, an upload answered `"stop": true`), `MeetingTranscriptionStoreTests` (the stop, no socket
 after `recording_stopped`, a reminder until Keep Recording or the end), and the hub's
-`TestManagerPushCarriesItsRecording` (the category). Screenshots use the mock hub's `recording_stop_mock.py`
-(`POST /mock/meeting_reminder`, `MOCK_RECORDING_NOW`) with `-showMeetingSample room-hub`, or `-showMeetingElsewhere YES`
-without one.
+`TestManagerPushCarriesItsRecording` (the category). `MeetingHubStopUITests` runs it end to end against the mock hub
+(`TEST_RUNNER_PERSONA_MOCK_HUB`, `recording_stop_mock.py`) with `-showMeetingSample room-hub`: the Live Activity on the
+Lock Screen, the quiet and long reminders (`POST /mock/meeting_reminder`), Keep Recording, End asking, another
+device's End (`POST …/stop`) ending the meeting here with its toast, the Live Activity gone and the upload complete;
+and a meeting a computer uploads listed under Recording on Other Devices and ended from there. It needs the full build
+(the widgets, `ios-build.sh --full`); `TEST_RUNNER_PERSONA_SHOTS` keeps `meeting-stop-<appearance>-*.png`. Without a
+mock hub, `-showMeetingElsewhere YES` shows a made-up row for screenshots.
 
 ## A meeting's tape and its replay
 

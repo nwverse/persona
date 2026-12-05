@@ -657,6 +657,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         // End on a meeting's reminder (#22604): the meeting it is about ends (here, or through the hub).
         let endMeeting = MeetingGuardPush.endRequest(category: response.notification.request.content.categoryIdentifier,
                                                      action: action, info: info)
+        let endMeetingRouting = endMeeting == nil ? [:] : MeetingGuardPush.routing(info) // its hub, as Sendable strings
         #endif
         let pushedLink = PushLink.url(info) // the page the push opens (#19126)
         let noteID = response.notification.request.identifier
@@ -701,7 +702,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                 }
                 #if os(iOS)
                 if let endMeeting {
-                    let group = AppModel.shared.pushGroup(info)
+                    let group = AppModel.shared.pushGroup(endMeetingRouting)
                     AppDelegate.inBackground("meeting-reminder-end", done: done) { await MeetingGuardPush.end(endMeeting, group: group) }
                     return
                 }
