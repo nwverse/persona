@@ -28,5 +28,18 @@
   "manifest_voice_zh_female_xiaohe_uranus_bigtts": "小何（女性）",
   "manifest_voice_zh_male_m191_uranus_bigtts": "雲舟（男性）",
   "manifest_voice_zh_male_taocheng_uranus_bigtts": "小天（男性）",
-  "setup_key": "Volcengine の API Key"
+  "setup_action_key": "API Key を入力",
+  "setup_action_use": "オンにする",
+  "setup_key": "Volcengine の API Key",
+  "setup_meetings_summary": "Volcengine の API Key を 1 つ入れるだけで、会議の文字起こしがより正確に。中国語と英語が混ざっても聞き取れます。新規アカウントは無料で試せます。",
+  "setup_meetings_title": "Volcengine で会議を文字起こし",
+  "setup_meetings_use_summary": "Volcengine は設定済みです。「会議の文字起こしに使う」をオンにすると使えます。",
+  "setup_step_key_description": "API Key のページで既定のキーをコピー。",
+  "setup_step_key_link": "開く",
+  "setup_step_key_title": "API Key をコピー",
+  "setup_step_paste_description": "キーを貼り付けて保存し、「会議の文字起こしに使う」をオンに。",
+  "setup_step_paste_title": "Persona に貼り付ける",
+  "setup_step_service_description": "Doubao Speech コンソールにサインインして本人確認を済ませ、概要ページで「一键开通」をクリック。",
+  "setup_step_service_link": "コンソールを開く",
+  "setup_step_service_title": "音声サービスを有効にする"
 }

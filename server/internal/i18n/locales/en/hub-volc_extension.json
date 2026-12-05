@@ -28,5 +28,18 @@
   "manifest_voice_zh_female_xiaohe_uranus_bigtts": "Xiaohe (female)",
   "manifest_voice_zh_male_m191_uranus_bigtts": "Yunzhou (male)",
   "manifest_voice_zh_male_taocheng_uranus_bigtts": "Xiaotian (male)",
-  "setup_key": "Volcengine API Key"
+  "setup_action_key": "Add API Key",
+  "setup_action_use": "Turn On",
+  "setup_key": "Volcengine API Key",
+  "setup_meetings_summary": "Add one Volcengine API key for more accurate meeting transcripts, even with Chinese and English mixed. New accounts get a free trial.",
+  "setup_meetings_title": "Transcribe meetings with Volcengine",
+  "setup_meetings_use_summary": "Volcengine is set up. Turn on Use for Meeting Transcription to use it.",
+  "setup_step_key_description": "On the API keys page, copy the default key.",
+  "setup_step_key_link": "Open",
+  "setup_step_key_title": "Copy the API key",
+  "setup_step_paste_description": "Paste the key and save, then turn on Use for Meeting Transcription.",
+  "setup_step_paste_title": "Paste it into Persona",
+  "setup_step_service_description": "Sign in to the Doubao Speech console, verify your identity, then click 一键开通 (Enable all) on the overview.",
+  "setup_step_service_link": "Open console",
+  "setup_step_service_title": "Turn on the speech service"
 }

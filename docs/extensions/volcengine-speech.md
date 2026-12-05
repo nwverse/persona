@@ -83,6 +83,22 @@ owner turns everything on in one place and the switch can never disagree with Re
 - `meeting.transcription_choice` (`assistantwire.MeetingTranscriptionChoose`) is the manager's call to the assistant in its process,
   not on the extensions' allowlist.
 
+## Recommending it
+
+Where meetings are started without a speech service (#23457), the web and the iPhone recommend this extension with three short
+steps and one button. The hub decides it: `GET /api/v1/extensions/-/speech-setup` (`server/internal/extmgr/speech_setup.go`,
+full credentials only) answers `SpeechSetup` (`schema/wire/speech-setup.schema.json`, fixtures in `spec/fixtures/speech-setup`):
+
+- `meetings.ready` is the assistant's `meeting_transcription_ready`, read over `meeting.transcription_choice` (its `ready`).
+- `meetings.offer`, only while not ready: with no key saved, the steps (turn the speech service on in the console, copy the API key,
+  paste it and turn on **Use for Meeting Transcription**), the first two with the console page they happen on, and a button that asks
+  for the secret `key`; with a key saved and meetings on another service, only a button to the settings; nothing once meetings use
+  this extension with a key (then it is set up but failing, and the meeting's own words say why), and nothing in a build without it.
+  `enable_first` says the extension is off: the button turns it on first, since only a running extension checks a key before saving it.
+- `calls.ready`: a voice extension runs with an upstream. Calls have no offer until a voice upstream takes this key ("Relation to #1229").
+- The words come in the request's language (`hub-volc_extension.setup_*`). The console links open Volcengine's pages directly, so the
+  steps do not depend on its menu names.
+
 ## Connection test
 
 - **Saving a key or the settings** runs `settings.check` on the settings about to be saved: one recognition session given 0.6 s of
@@ -231,5 +247,8 @@ a quota gateway's key reaches the voice extension today, so the owner enters it 
   and handed over, the transcription's `/info`, speech through the apps' forward, the page's title in the request's language, the switch
   and the assistant's choice.
 - `server/internal/assistant` `TestMeetingTranscriptionChoice`.
+- `server/internal/extmgr` `TestSpeechSetupMeetingsOffer`, `TestSpeechSetupWithoutAssistantAndForExtensions`: the offer as the
+  extension and the choice change, in the request's language, and the route refused to extension tokens; `server/internal/extwire`
+  `TestSpeechSetupRoundTrip`: the fixtures.
 - Nothing here calls the real service. A real check (latency, errors, which contribution transcribed) is done on a device once the owner
   has saved a key.

@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "meetings_need_a_key_on_a_switched_off_extension",
+      "expected": {
+        "setup": {
+          "meetings": {
+            "ready": false,
+            "offer": {
+              "extension": "volc",
+              "name": "Volcengine Speech",
+              "title": "Transcribe meetings with Volcengine",
+              "summary": "Add one Volcengine API key for more accurate meeting transcripts, even with Chinese and English mixed. New accounts get a free trial.",
+              "steps": [
+                {
+                  "title": "Turn on the speech service",
+                  "description": "Sign in to the Doubao Speech console, verify your identity, then click 一键开通 (Enable all) on the overview.",
+                  "url": "https://console.volcengine.com/speech/new",
+                  "link_label": "Open console"
+                },
+                {
+                  "title": "Copy the API key",
+                  "description": "On the API keys page, copy the default key.",
+                  "url": "https://console.volcengine.com/speech/new/setting/apikeys?projectName=default",
+                  "link_label": "Open"
+                },
+                {
+                  "title": "Paste it into Persona",
+                  "description": "Paste the key and save, then turn on Use for Meeting Transcription."
+                }
+              ],
+              "action": "Add API Key",
+              "secret": "key",
+              "enable_first": true
+            }
+          },
+          "calls": {
+            "ready": true
+          }
+        }
+      }
+    },
+    {
+      "name": "key_saved_but_meetings_use_another_service",
+      "expected": {
+        "setup": {
+          "meetings": {
+            "ready": false,
+            "offer": {
+              "extension": "volc",
+              "name": "Volcengine Speech",
+              "title": "Transcribe meetings with Volcengine",
+              "summary": "Volcengine is set up. Turn on Use for Meeting Transcription to use it.",
+              "steps": [],
+              "action": "Turn On"
+            }
+          },
+          "calls": {
+            "ready": false
+          }
+        }
+      }
+    },
+    {
+      "name": "both_ready",
+      "expected": {
+        "setup": {
+          "meetings": {
+            "ready": true
+          },
+          "calls": {
+            "ready": true
+          }
+        }
+      }
+    }
+  ]
+}
