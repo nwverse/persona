@@ -5,7 +5,7 @@
 // dock and the tasks' questions are in TaskRows.tsx, which only lazy parts load: the chat reaches this file from the
 // first screen, so nothing here may import it.
 import { lazy, memo, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, Component, type ErrorInfo, type ReactNode } from "react";
-import { assistantEntries } from "../../lib/assistant-entries";
+import { assistantEntries, entryStatus } from "../../lib/assistant-entries";
 import {  type TaskCardMetadata } from "../../lib/task-cards";
 import { directUserInteraction, directUserWaiting, projectDirectWaiting, takeDirectWaitingRequest } from "../../lib/direct-waiting";
 import { useRestoredTodos } from "../../lib/todo-restore";
@@ -23,7 +23,6 @@ import {
   relayedAnswerSummary,
   sentByPersona,
   routeTodoId,
-  startFailure,
   setRoute,
   useFeed,
   type FeedItem,
@@ -32,7 +31,7 @@ import {
   type TodayBody,
 } from "../../lib/feed";
 import {} from "../../lib/plan-start-wire";
-import { mostUrgentAgent, taskNow, todoStatus, todoSupervisorLabel, type SessionLookup, type Todo, type TodoStatus, activeSubtaskStatus } from "../../lib/todos";
+import { mostUrgentAgent, taskNow, todoSupervisorLabel, type Todo, type TodoStatus, activeSubtaskStatus } from "../../lib/todos";
 import { hasActiveAgentWork } from "../../lib/todo-triage";
 import { openTask } from "../../lib/handoff";
 import {} from "../../lib/router";
@@ -60,7 +59,7 @@ export const NeedsYouPart = lazy(() => import("./TaskDecision"));
 const ruleLine = (of: RuleCard) => (of.suggestion || underCard.made?.has(of.id!)) && <Suspense fallback={null}><NeedsYouPart rule={of} /></Suspense>;
 underCard.line = ruleLine;
 import { SentLine } from "./Sent";
-import { feedWake, HandoffCard, HandoffCards, InboxForwardFeedLine, isInboxAutoForward, TASK_LINE_SLACK_MS, taskHandoffs } from "./Handoff";
+import { HandoffCard, HandoffFeedRun, InboxForwardFeedLine, isInboxAutoForward } from "./Handoff";
 import {  useShownManager } from "../../lib/manager-choice";
 import { underCard } from "../chat/under-card";
 import type { RuleCard } from "../../lib/rule-suggestion";
@@ -153,10 +152,7 @@ export function useTodo(id: string | undefined): Todo | undefined {
 }
 
 /** A task's status, failed too when a hub from before #1077 left it open and only its plan says the start failed. */
-export function statusOf(todo: Todo, lookup: SessionLookup, plans: Record<string, TaskPlan>): TodoStatus {
-  const st = todoStatus(todo, lookup);
-  return st === "not_started" && startFailure(todo, plans) ? "failed" : st;
-}
+export const statusOf = entryStatus;
 
 /** The task's state as an agent state, for its dot and tone. `starting`: a not-started task's Agent is being started
  *  (startInFlight); one nobody dispatched is still, as on the To-dos page (#7552). */
@@ -271,7 +267,6 @@ export const FeedLineView = memo(function FeedLineView({ item, simplified = fals
   const isLater = useFeed((s) => !!s.later[item.id]);
   const title = useStore((s) => s.todos.find((todo) => todo.id === item.ref)?.title) ?? t("assistant-tasks.task_fallback");
   const known = useStore((s) => s.todos.some((t) => t.id === item.ref));
-  const planned = useFeed((s) => item.kind === "task" && Object.values(s.plans).some((p) => p.conversation === item.conversation && p.tasks.some((task) => task.todo_id === item.ref)));
   // the computer of the Agent a message started for its task (#4754): from the hub's line, else (a hub before it said) the to-do's
   const newAgent = item.kind === "routed" ? field(item, "new_agent") : undefined;
   const newAgentMachine = useStore((s) => (newAgent ? s.todos.find((x) => x.id === item.ref)?.agents?.find((a) => a.session_id === newAgent)?.machine_id : undefined));
@@ -288,7 +283,7 @@ export const FeedLineView = memo(function FeedLineView({ item, simplified = fals
       if (!shown) return null;
       return shown.state === "started" ? <Suspense fallback={null}><PlanHandoffs plan={shown} since={item.at} groupKey={item.id} /></Suspense> : <PlanCard plan={shown} />;
     }
-    if (item.kind === "task") return planned ? null : <TaskHandoffs item={item} />;
+    if (item.kind === "task") return <HandoffFeedRun items={[item]} />;
     if (item.kind === "message" && !cardSent(item) && !cardFiled(item)) return null;
   }
   switch (item.kind) {
@@ -491,15 +486,6 @@ const TRAY_DOT: Record<AssistantTray, string> = { needs: "bg-status-needs", veri
 const EMPTY_FEED: FeedItem[] = [];
 const EMPTY_CARDS: TaskCardMetadata[] = [];
 
-/** A task the conversation dispatched on its own (agent_start), or one made of an Agent already running
- *  (`body.wake` "active": agent_supervise, agent_send with a task): its Agents' hand-off cards. */
-function TaskHandoffs({ item }: { item: FeedItem }) {
-  const plans = useFeed((s) => s.plans);
-  const wake = feedWake(field(item, "wake"));
-  const handoffs = useStoreRows((s) => (item.ref ? taskHandoffs(s.todos.find((x) => x.id === item.ref), { key: item.id, title: "", todoId: item.ref }, wake, plans, s.todosLoaded, item.at, TASK_LINE_SLACK_MS) : []));
-  return <HandoffCards handoffs={handoffs} groupKey={item.id} />;
-}
-
 /** The conversation's upward trays (#3387): Needs you, everything waiting on the user, and In progress, everything
  *  running that does not; each thing in one of them only (lib/assistant-entries). What finished in the last 24 hours is
  *  under Finished (#10922), everything finished on the board (All). */
@@ -621,7 +607,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
       window.removeEventListener("persona:task-start", needs);
     };
   }, [conversation]);
-  const labels: Record<AssistantTray, string> = { needs: t("assistant-tasks.tray_needs_you"), verify: t("assistant-tasks.tray_verify"), running: t("assistant-tasks.tray_running"), parked: t("todos.section_parked"), review: t("assistant-tasks.tray_review"), finished: t("assistant-tasks.tray_finished") };
+  const labels: Record<AssistantTray, string> = { needs: t("lib-state-labels.needs_you"), verify: t("assistant-tasks.tray_verify"), running: t("assistant-tasks.tray_running"), parked: t("todos.section_parked"), review: t("assistant-tasks.tray_review"), finished: t("assistant-tasks.tray_finished") };
   // Parked is a peer, not folded inside In progress; keep an emptied tray reachable until it closes. To verify
   // (`user_check`) sits beside In progress as a calm non-attention entry while present. Finished comes last, as what
   // just finished comes after the unfinished work on the To-dos page (#10922).
