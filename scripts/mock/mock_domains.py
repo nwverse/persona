@@ -119,6 +119,7 @@ DOMAINS = [
     "inbox_scopes_mock",  # connector items with channels and an extension's Inbox scopes (#21259), MOCK_INBOX_SCOPES
     "model_groups_mock",  # a gateway's own model IDs for the user's model groups (#21262), MOCK_MODEL_GROUP_RULES (with MOCK_MODEL_PICK)
     "watches_mock",  # Watching for You: list, pause, resume and delete (/api/v1/assistant/watches…, #21594), MOCK_WATCHES
+    "message_pictures_mock",  # a message of yours with n pictures, drawn as one block (#23286), MOCK_MESSAGE_PICTURES
 ]
 
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
