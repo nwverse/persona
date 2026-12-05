@@ -101,6 +101,7 @@ go server/internal/assistant/cardanswer core
 go server/internal/assistant/cardburst core
 go server/internal/assistant/cardpolicy core
 go server/internal/assistant/chatsearch core
+go server/internal/assistant/closedtasks core
 go server/internal/assistant/commandgate core
 go server/internal/assistant/conversationtopics core
 go server/internal/assistant/conversationtopics/conversationtopicsadapt core
@@ -156,8 +157,10 @@ go server/internal/assistant/repository core
 go server/internal/assistant/repositorystore core
 go server/internal/assistant/routinecheck core
 go server/internal/assistant/saved core
+go server/internal/assistant/screencard core
 go server/internal/assistant/segmentrotate core
 go server/internal/assistant/settingcard core
+go server/internal/assistant/settings core
 go server/internal/assistant/spaceorder core
 go server/internal/assistant/spaceorder/spaceorderadapt core
 go server/internal/assistant/spaceprofile core
@@ -453,6 +456,7 @@ apple apple/Persona/Views/Mail mail
 apple apple/Packages/BeautifulUI appearance-styles
 apple apple/Packages/PersonaCore core
 apple apple/Packages/PersonaInputKit core
+apple apple/Packages/PersonaIntegrations core
 apple apple/Packages/PersonaKit core
 apple apple/Packages/PersonaModuleAPI core
 apple apple/Packages/PersonaScreenCore screen-share
@@ -513,6 +517,7 @@ web web/src/lib core
 web web/src/lib/configuration core
 web web/src/lib/configuration/fixtures core
 web web/src/lib/html-runtime core
+web web/src/lib/settings core
 web web/src/lib/testdata core
 web web/src/modules core
 web web/src/sharing core
@@ -548,6 +553,7 @@ web web/src/views/session core
 web web/src/views/session/files core
 web web/src/views/session/terminal core
 web web/src/views/settings core
+web web/src/views/settings-v2 core
 web web/src/views/settings/configuration core
 web web/src/views/settings/integrations core
 web web/src/views/settings/integrations/compat core
