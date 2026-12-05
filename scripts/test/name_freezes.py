@@ -39,10 +39,10 @@ Code that moves between packages takes its lines along: `python3 scripts/test/na
 runs TestDomainLayers with DOMAIN_LAYERS_MOVES, which reads git's renames of .go files under server/ since the merge
 base with --base and rewrites the three domain lists along them (domainrules.Carried): undeclared.txt names the
 packages a frozen one's files moved to, legacy_edges.txt the frozen imports under their new names, and baseline.txt's
-counts of the packages files moved between become their counts now, as long as their total has not risen beyond the
-records the moves exported: a record a moved file declares in place of a struct type it declared with an unexported
-name or no exported field (exported by name, or renamed with the same fields) is carried, and the run prints which. It
-adds no other room: a total that rose beyond that keeps the lines and the test fails on it. With CI_BASE_SHA, which
+counts of the packages files moved between become their counts now, as long as their total has not risen beyond what
+the moves carried: the records they exported (struct types with an unexported name or no exported field that moved
+into another of those packages) less the records they unexported, which the run prints. It adds no other room: a
+total that rose beyond that, by a new record, keeps the lines and the test fails on it, naming the record. With CI_BASE_SHA, which
 check-fast's diff mode sets, TestDomainLayers then checks that each line it lacks at the merge base is one a move
 carried.
 
@@ -759,7 +759,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     moves = sub.add_parser("moves", help="carry the domain lists' lines along the packages moved since --base (the "
-                           "records a move exported included; a new record is not carried)")
+                           "records a move exported, less those it unexported, included; a new record is not carried)")
     moves.add_argument("--base", default="origin/main", help="the moves are read since HEAD's merge base with it "
                        "(default origin/main)")
     cmd = sub.add_parser("pending", help="the names open PRs add to the server's central lists")

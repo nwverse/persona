@@ -255,16 +255,17 @@ type limit struct {
 // Judge holds findings and counts to the lists: frozen names suppress what they name, and a count may not rise above
 // its count line plus its allowances whose types are in the tree. Given base (a merge base whose lists have landed),
 // a count may not rise above its count there either, plus the allowances the merge base's baseline lists whose types
-// it lacks; the packages files moved between are held together (Base), their record count raised by the records the
-// moves exported (Base.exports), which a notice names; and a list line the merge base's lists lack fails unless a
-// move carried it. Every other finding fails. pkgs names what exists, for the notices and the moved files' types.
-// scope limits it to one package, as the hook runs.
+// it lacks; the packages files moved between are held together (Base), their record count raised by what the moves
+// carried (Base.exports), which a notice names; and a list line the merge base's lists lack fails unless a move
+// carried it. A record count's failure in those packages names the records no move carried. Every other finding
+// fails. pkgs names what exists, for the notices and the moved files' types. scope limits it to one package, as the
+// hook runs.
 func Judge(findings []Finding, counts []Count, pkgs []*Pkg, lists Lists, base *Base, scope string) Verdict {
 	var v Verdict
 	in := func(key string) bool { return scope == "" || key == scope }
 	now := Measured(findings, counts)
 	var g groups
-	var carried map[string][]string
+	var carried map[string]carry
 	if base != nil {
 		g = newGroups(base.Moves)
 	}
@@ -366,8 +367,12 @@ func Judge(findings []Finding, counts []Count, pkgs []*Pkg, lists Lists, base *B
 		}
 		if c, ok := byID[id]; ok {
 			what := c.Key + " adds " + countWhat(rule) + " (count " + itoa(n) + " > " + itoa(top) + ")"
+			fresh := ""
+			if base != nil && scope == "" && g.moved(key) && rule == recordRule {
+				fresh = base.newRecords(now, g, []string{key}, carried)
+			}
 			v.Failures = append(v.Failures, c.Pos.Filename+":1: "+message(rule, what)+". Counted: "+
-				strings.Join(c.Names, ", ")+". If its code only moved here, "+movesHint+" carries its lines.")
+				strings.Join(c.Names, ", ")+"."+fresh+" If its code only moved here, "+movesHint+" carries its lines.")
 			continue
 		}
 		for _, f := range groupsByID[id] {

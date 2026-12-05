@@ -103,18 +103,18 @@ func Ratchets(pkgs []*Pkg, idx Index) ([]Count, error) {
 	return out, nil
 }
 
-// A Shape is a struct type as the moves read it (Base.exports): whether it is a record, an exported name with an
-// exported field, the shape app-exported-record counts; and its fields' names (an embedded one's type name), each
-// with its first letter lowered, sorted and joined by spaces.
-type Shape struct {
-	Record bool
-	Fields string
+// A Struct is a struct type a production file declares, as the moves read it (Base.exports).
+type Struct struct {
+	Name   string
+	Local  bool   // declared in a function
+	Record bool   // an exported name with an exported field: the shape app-exported-record counts
+	Fields string // its fields' names (an embedded one's type name), first letters lowered, sorted, joined by spaces
 }
 
-// structs is the struct types the production files of pkgs that keep selects declare at their top level, by file (its
-// path under the root), and their shapes. It parses the files.
-func structs(pkgs []*Pkg, keep func(rel string) bool) (map[string]map[string]Shape, error) {
-	out := map[string]map[string]Shape{}
+// structs is the struct types the production files of pkgs that keep selects declare, a function's included (an
+// alias declares none), by file (its path under the root). It parses the files.
+func structs(pkgs []*Pkg, keep func(rel string) bool) (map[string][]Struct, error) {
+	out := map[string][]Struct{}
 	for _, p := range pkgs {
 		for _, f := range p.Files {
 			if f.Test || !keep(f.Rel) {
@@ -123,27 +123,32 @@ func structs(pkgs []*Pkg, keep func(rel string) bool) (map[string]map[string]Sha
 			if err := f.parse(); err != nil {
 				return nil, err
 			}
-			names := map[string]Shape{}
+			top := map[*ast.TypeSpec]bool{}
 			for _, d := range f.ast.Decls {
-				gd, ok := d.(*ast.GenDecl)
-				if !ok || gd.Tok != token.TYPE {
-					continue
-				}
-				for _, spec := range gd.Specs {
-					x := spec.(*ast.TypeSpec)
-					if st, ok := x.Type.(*ast.StructType); ok && x.Assign == 0 {
-						names[x.Name.Name] = Shape{Record: exported(x.Name.Name) && exportedField(st), Fields: shapeFields(st)}
+				if gd, ok := d.(*ast.GenDecl); ok && gd.Tok == token.TYPE {
+					for _, spec := range gd.Specs {
+						top[spec.(*ast.TypeSpec)] = true
 					}
 				}
 			}
-			out[f.Rel] = names
+			var types []Struct
+			ast.Inspect(f.ast, func(n ast.Node) bool {
+				if x, ok := n.(*ast.TypeSpec); ok && x.Assign == 0 {
+					if st, ok := x.Type.(*ast.StructType); ok {
+						types = append(types, Struct{Name: x.Name.Name, Local: !top[x],
+							Record: exported(x.Name.Name) && exportedField(st), Fields: structFields(st)})
+					}
+				}
+				return true
+			})
+			out[f.Rel] = types
 		}
 	}
 	return out, nil
 }
 
-// shapeFields is a struct type's fields as a Shape names them.
-func shapeFields(st *ast.StructType) string {
+// structFields is a struct type's fields as a Struct names them.
+func structFields(st *ast.StructType) string {
 	var names []string
 	for _, f := range st.Fields.List {
 		for _, n := range fieldNames(f) {

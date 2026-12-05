@@ -30,9 +30,9 @@ const domainBaselineMoves = "DOMAIN_LAYERS_MOVES"
 // checked, the declared domain packages follow their layer's rules and carry the rules_test.go hook, and the code
 // that predates the rules stays within testdata/domain_layers' shrink-only counts and frozen imports. With a base
 // (CI_BASE_SHA, which check-fast's diff mode sets to its merge base), a count may not rise above its count at the
-// merge base either, code that moved carries its counts (the records a move exported included), and the lists take no
-// line the merge base's lack that no move carried. It prints the packages it checked per layer and the files it parsed in full, which is its budget,
-// and fails when it inspected nothing.
+// merge base either, code that moved carries its counts (the records a move exported, less those it unexported,
+// included), and the lists take no line the merge base's lack that no move carried. It prints the packages it checked
+// per layer and the files it parsed in full, which is its budget, and fails when it inspected nothing.
 func TestDomainLayers(t *testing.T) {
 	listDir, err := filepath.Abs("testdata")
 	if err != nil {
