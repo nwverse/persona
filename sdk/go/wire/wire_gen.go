@@ -10,6 +10,12 @@ import (
 	"time"
 )
 
+// ExprBindings maps JSON field or entry names to their raw $expr binding objects (UI version 14).
+type ExprBindings map[string]json.RawMessage
+
+// ExtraJSON holds additional JSON properties preserved at an object's top level on the wire.
+type ExtraJSON map[string]json.RawMessage
+
 // Values of ActivationEvent.
 const (
 	ActivationEventOnStartup = "on_startup"
@@ -383,7 +389,7 @@ type Contributes struct {
 	CodeIntelligence       []CodeIntelligenceItem     `json:"code_intelligence,omitempty"`
 	Messaging              []MessagingItem            `json:"messaging,omitempty"`
 	// Extra keys stay at this object's level on the wire; they cannot replace declared fields.
-	AdditionalProperties map[string]json.RawMessage `json:"-"`
+	AdditionalProperties ExtraJSON `json:"-"`
 }
 
 func (v *Contributes) UnmarshalJSON(data []byte) error {
@@ -649,7 +655,7 @@ var BuiltinLooks = []string{"persona"}
 // characters (the hub checks).
 type LookTexts struct {
 	// Extra keys stay at this object's level on the wire; they cannot replace declared fields.
-	AdditionalProperties map[string]json.RawMessage `json:"-"`
+	AdditionalProperties ExtraJSON `json:"-"`
 }
 
 func (v *LookTexts) UnmarshalJSON(data []byte) error {
@@ -2821,7 +2827,7 @@ type Component struct {
 	// Positive step size (> 0, checked by the hub).
 	Step *float64 `json:"step,omitempty"`
 	// Bindings holds $expr bindings decoded from Bindable* fields (UI version 14).
-	Bindings map[string]json.RawMessage `json:"-"`
+	Bindings ExprBindings `json:"-"`
 }
 
 // Component types.
@@ -3620,7 +3626,7 @@ type Action struct {
 	// component's values, these winning on a name they share. An older app sends none.
 	Values map[string]string `json:"values,omitempty"`
 	// ValueBindings holds $expr bindings decoded from map entries (UI version 14).
-	ValueBindings map[string]json.RawMessage `json:"-"`
+	ValueBindings ExprBindings `json:"-"`
 }
 
 func (v *Action) UnmarshalJSON(data []byte) error {
@@ -3791,7 +3797,7 @@ type Badge struct {
 	Tone  string `json:"tone,omitempty"`
 	Color string `json:"color,omitempty"`
 	// Bindings holds $expr bindings decoded from Bindable* fields (UI version 14).
-	Bindings map[string]json.RawMessage `json:"-"`
+	Bindings ExprBindings `json:"-"`
 }
 
 func (v *Badge) UnmarshalJSON(data []byte) error {
@@ -3885,7 +3891,7 @@ type Stat struct {
 	Tone   string `json:"tone,omitempty"`
 	Spark  *Spark `json:"spark,omitempty"`
 	// Bindings holds $expr bindings decoded from Bindable* fields (UI version 14).
-	Bindings map[string]json.RawMessage `json:"-"`
+	Bindings ExprBindings `json:"-"`
 }
 
 func (v *Stat) UnmarshalJSON(data []byte) error {
@@ -4044,7 +4050,7 @@ var ViewSensitivities = []string{"sensitive", "non_sensitive"}
 // recursively, max depth 4, max array length 256, leaf primitives only).
 type DataModel struct {
 	// Extra keys stay at this object's level on the wire; they cannot replace declared fields.
-	AdditionalProperties map[string]json.RawMessage `json:"-"`
+	AdditionalProperties ExtraJSON `json:"-"`
 }
 
 func (v *DataModel) UnmarshalJSON(data []byte) error {
@@ -4124,10 +4130,22 @@ const (
 // ExprOps are the values of ExprOp, in order.
 var ExprOps = []string{"add", "sub", "mul", "div", "mod", "round", "clamp", "min", "max", "eq", "ne", "lt", "lte", "gt", "gte", "and", "or", "not", "if", "fmt", "concat", "fixed", "percent", "get", "len", "map", "index", "lookup"}
 
+// ExprArg: one element of an $expr S-expression array (operator name, scalar literal, or nested $expr call) (UI
+// version 14).
+// It stays opaque: An $expr array holds an allowlisted operator name followed by JSON scalar literals or recursive
+// $expr AST nodes validated by CheckExpr.
+type ExprArg json.RawMessage
+
+// MarshalJSON writes the JSON as it is (null when empty).
+func (v ExprArg) MarshalJSON() ([]byte, error) { return json.RawMessage(v).MarshalJSON() }
+
+// UnmarshalJSON keeps a copy of the JSON as it is.
+func (v *ExprArg) UnmarshalJSON(data []byte) error { return (*json.RawMessage)(v).UnmarshalJSON(data) }
+
 // ExprCall: deterministic allowlisted expression call node (UI version 14): {"$expr": [op, ...args]} (array length
 // 1..16, max AST depth 8, max 200 nodes).
 type ExprCall struct {
-	Expr []json.RawMessage `json:"$expr"`
+	Expr []ExprArg `json:"$expr"`
 }
 
 // Deterministic allowlisted expression AST node (max AST depth 8, max 200 nodes). Form: {"$expr": [op, ...args]} or
@@ -4153,7 +4171,7 @@ type BindableColor = json.RawMessage
 // Hub roundtrip and never consumes persistent reply.
 type SetActionTarget struct {
 	// Extra keys stay at this object's level on the wire; they cannot replace declared fields.
-	AdditionalProperties map[string]json.RawMessage `json:"-"`
+	AdditionalProperties ExtraJSON `json:"-"`
 }
 
 func (v *SetActionTarget) UnmarshalJSON(data []byte) error {
@@ -4198,9 +4216,15 @@ func (v SetActionTarget) MarshalJSON() ([]byte, error) {
 	return json.Marshal(fields)
 }
 
+// CellID: stable identifier of a cell within a cell_strip or matrix_grid (UI version 14).
+type CellID string
+
+// String returns the ID as it is on the wire.
+func (v CellID) String() string { return string(v) }
+
 // CellItem: one cell of a cell_strip or matrix_grid (UI version 14).
 type CellItem struct {
-	ID         string           `json:"id,omitempty"`
+	ID         CellID           `json:"id,omitempty"`
 	Label      BindableString   `json:"label"`
 	Value      *BindableString  `json:"value,omitempty"`
 	Tone       *BindableTone    `json:"tone,omitempty"`
@@ -4210,17 +4234,29 @@ type CellItem struct {
 }
 
 // DiagramNodeKind: allowlisted vector primitive kind inside a diagram component (UI version 14).
+// A value this side does not know keeps its raw string and is not Valid.
+type DiagramNodeKind string
+
 const (
-	DiagramNodeKindRect   = "rect"
-	DiagramNodeKindCircle = "circle"
-	DiagramNodeKindLine   = "line"
-	DiagramNodeKindPath   = "path"
-	DiagramNodeKindText   = "text"
-	DiagramNodeKindGroup  = "group"
+	DiagramNodeKindRect   DiagramNodeKind = "rect"
+	DiagramNodeKindCircle DiagramNodeKind = "circle"
+	DiagramNodeKindLine   DiagramNodeKind = "line"
+	DiagramNodeKindPath   DiagramNodeKind = "path"
+	DiagramNodeKindText   DiagramNodeKind = "text"
+	DiagramNodeKindGroup  DiagramNodeKind = "group"
 )
 
 // DiagramNodeKinds are the values of DiagramNodeKind, in order.
-var DiagramNodeKinds = []string{"rect", "circle", "line", "path", "text", "group"}
+var DiagramNodeKinds = []DiagramNodeKind{DiagramNodeKindRect, DiagramNodeKindCircle, DiagramNodeKindLine, DiagramNodeKindPath, DiagramNodeKindText, DiagramNodeKindGroup}
+
+// Valid reports whether v is one of DiagramNodeKinds.
+func (v DiagramNodeKind) Valid() bool {
+	switch v {
+	case DiagramNodeKindRect, DiagramNodeKindCircle, DiagramNodeKindLine, DiagramNodeKindPath, DiagramNodeKindText, DiagramNodeKindGroup:
+		return true
+	}
+	return false
+}
 
 // DiagramTextAnchor: horizontal text alignment inside a diagram node (UI version 14).
 const (
@@ -4235,7 +4271,7 @@ var DiagramTextAnchors = []string{"start", "middle", "end"}
 // DiagramNode: one declarative vector node inside a diagram component (UI version 14). No scripts, external
 // href/url() or foreignObject.
 type DiagramNode struct {
-	Kind        string          `json:"kind"`
+	Kind        DiagramNodeKind `json:"kind"`
 	X           *BindableNumber `json:"x,omitempty"`
 	Y           *BindableNumber `json:"y,omitempty"`
 	X2          *BindableNumber `json:"x2,omitempty"`
@@ -4257,20 +4293,32 @@ type DiagramNode struct {
 }
 
 // FormulaTermKind: node kind inside a structured formula component (UI version 14).
+// A value this side does not know keeps its raw string and is not Valid.
+type FormulaTermKind string
+
 const (
-	FormulaTermKindSymbol   = "symbol"
-	FormulaTermKindOp       = "op"
-	FormulaTermKindValue    = "value"
-	FormulaTermKindFraction = "fraction"
-	FormulaTermKindGroup    = "group"
+	FormulaTermKindSymbol   FormulaTermKind = "symbol"
+	FormulaTermKindOp       FormulaTermKind = "op"
+	FormulaTermKindValue    FormulaTermKind = "value"
+	FormulaTermKindFraction FormulaTermKind = "fraction"
+	FormulaTermKindGroup    FormulaTermKind = "group"
 )
 
 // FormulaTermKinds are the values of FormulaTermKind, in order.
-var FormulaTermKinds = []string{"symbol", "op", "value", "fraction", "group"}
+var FormulaTermKinds = []FormulaTermKind{FormulaTermKindSymbol, FormulaTermKindOp, FormulaTermKindValue, FormulaTermKindFraction, FormulaTermKindGroup}
+
+// Valid reports whether v is one of FormulaTermKinds.
+func (v FormulaTermKind) Valid() bool {
+	switch v {
+	case FormulaTermKindSymbol, FormulaTermKindOp, FormulaTermKindValue, FormulaTermKindFraction, FormulaTermKindGroup:
+		return true
+	}
+	return false
+}
 
 // FormulaTerm: one structured term of a formula (UI version 14).
 type FormulaTerm struct {
-	Kind     string          `json:"kind"`
+	Kind     FormulaTermKind `json:"kind"`
 	Text     *BindableString `json:"text,omitempty"`
 	Sub      *BindableString `json:"sub,omitempty"`
 	Sup      *BindableString `json:"sup,omitempty"`
@@ -9467,12 +9515,19 @@ func (v UIPageSnapshot) MarshalJSON() ([]byte, error) {
 	})
 }
 
+// SurfaceID: opaque stable identifier of a stream protocol 2 surface (UI version 14). Never an authority claim or a
+// credential.
+type SurfaceID string
+
+// String returns the ID as it is on the wire.
+func (v SurfaceID) String() string { return string(v) }
+
 // SurfaceStreamFrame: one JSONL frame of stream protocol 2 (UI version 14) carrying surface_id and monotonic seq. One
 // struct for every variant: op says which fields mean something.
 type SurfaceStreamFrame struct {
 	Op            string     `json:"op"`
 	Protocol      int        `json:"protocol,omitempty"`
-	SurfaceID     string     `json:"surface_id,omitempty"`
+	SurfaceID     SurfaceID  `json:"surface_id,omitempty"`
 	Seq           int64      `json:"seq,omitempty"`
 	UIVersion     int        `json:"ui_version,omitempty"`
 	Title         string     `json:"title,omitempty"`
@@ -9511,11 +9566,31 @@ var SurfaceStreamFrameOps = []string{"surface_begin", "patch_model", "patch_sect
 // SurfaceStreamFrameSince is the UI version that brought each op.
 var SurfaceStreamFrameSince = map[string]int{"surface_begin": 14, "patch_model": 14, "patch_section": 14, "patch_item": 14, "surface_commit": 14, "surface_abort": 14}
 
+// SurfaceStreamEnvelopeType: webSocket event type of a stream protocol 2 surface envelope.
+// A value this side does not know keeps its raw string and is not Valid.
+type SurfaceStreamEnvelopeType string
+
+const (
+	SurfaceStreamEnvelopeTypeAssistantSurfaceStream SurfaceStreamEnvelopeType = "assistant_surface_stream"
+)
+
+// SurfaceStreamEnvelopeTypes are the values of SurfaceStreamEnvelopeType, in order.
+var SurfaceStreamEnvelopeTypes = []SurfaceStreamEnvelopeType{SurfaceStreamEnvelopeTypeAssistantSurfaceStream}
+
+// Valid reports whether v is one of SurfaceStreamEnvelopeTypes.
+func (v SurfaceStreamEnvelopeType) Valid() bool {
+	switch v {
+	case SurfaceStreamEnvelopeTypeAssistantSurfaceStream:
+		return true
+	}
+	return false
+}
+
 // SurfaceStreamEnvelope: hub-relayed WebSocket envelope for assistant stream protocol 2 surface updates.
 type SurfaceStreamEnvelope struct {
-	Type         string `json:"type"`
-	Conversation string `json:"conversation"`
-	SurfaceID    string `json:"surface_id"`
+	Type         SurfaceStreamEnvelopeType `json:"type"`
+	Conversation string                    `json:"conversation"`
+	SurfaceID    SurfaceID                 `json:"surface_id"`
 	// True while streaming or aborted; becomes false only on a Hub-verified surface_commit with registered: true.
 	Readonly bool                `json:"readonly"`
 	Frame    *SurfaceStreamFrame `json:"frame,omitempty"`

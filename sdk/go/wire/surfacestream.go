@@ -22,11 +22,14 @@ const (
 	SurfaceStateAborted   SurfaceState = "aborted"
 )
 
+// surfaceModelState holds the validated reactive DataModel entries while streaming.
+type surfaceModelState map[string]any
+
 // SurfaceReducer maintains the server-side or client-side authoritative state of one stream protocol 2 surface.
 // Persistent actions (reply, open) stay strictly read-only locked until surface_commit passes CheckAssistantView
 // and durable registration succeeds.
 type SurfaceReducer struct {
-	SurfaceID   string
+	SurfaceID   SurfaceID
 	State       SurfaceState
 	LastSeq     int64
 	Registered  bool
@@ -37,7 +40,7 @@ type SurfaceReducer struct {
 	title       string
 	fallback    string
 	displayMode string
-	model       map[string]any
+	model       surfaceModelState
 	sections    []surfaceSection
 	committed   *View
 }
@@ -50,7 +53,7 @@ type surfaceSection struct {
 }
 
 // NewSurfaceReducer constructs a fresh stream protocol 2 surface reducer in idle state.
-func NewSurfaceReducer(surfaceID string) *SurfaceReducer {
+func NewSurfaceReducer(surfaceID SurfaceID) *SurfaceReducer {
 	return &SurfaceReducer{
 		SurfaceID: surfaceID,
 		State:     SurfaceStateIdle,

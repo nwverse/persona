@@ -4028,11 +4028,18 @@ export type ExprOp = "add" | "sub" | "mul" | "div" | "mod" | "round" | "clamp" |
 export const EXPR_OPS = ["add", "sub", "mul", "div", "mod", "round", "clamp", "min", "max", "eq", "ne", "lt", "lte", "gt", "gte", "and", "or", "not", "if", "fmt", "concat", "fixed", "percent", "get", "len", "map", "index", "lookup"] as const;
 
 /**
+ * One element of an $expr S-expression array (operator name, scalar literal, or nested $expr call) (UI version 14).
+ * Opaque JSON: An $expr array holds an allowlisted operator name followed by JSON scalar literals or recursive $expr
+ * AST nodes validated by CheckExpr.
+ */
+export type ExprArg = unknown;
+
+/**
  * Deterministic allowlisted expression call node (UI version 14): {"$expr": [op, ...args]} (array length 1..16, max
  * AST depth 8, max 200 nodes).
  */
 export interface ExprCall {
-  $expr: unknown[];
+  $expr: ExprArg[];
 }
 
 /**
@@ -4076,10 +4083,19 @@ export interface SetActionTarget {
 }
 
 /**
+ * Stable identifier of a cell within a cell_strip or matrix_grid (UI version 14).
+ */
+export type CellID = string & { readonly __brand: "CellID" };
+/** A CellID from its raw string. */
+export function cellID(raw: string): CellID {
+  return raw as CellID;
+}
+
+/**
  * One cell of a cell_strip or matrix_grid (UI version 14).
  */
 export interface CellItem {
-  id?: string;
+  id?: CellID;
   label: BindableString;
   value?: BindableString;
   tone?: BindableTone;
@@ -4117,8 +4133,23 @@ export interface MatrixGridComponent {
 /**
  * Allowlisted vector primitive kind inside a diagram component (UI version 14).
  */
-export type DiagramNodeKind = "rect" | "circle" | "line" | "path" | "text" | "group" | (string & {});
-export const DIAGRAM_NODE_KINDS = ["rect", "circle", "line", "path", "text", "group"] as const;
+export type DiagramNodeKind = "rect" | "circle" | "line" | "path" | "text" | "group";
+export const DIAGRAM_NODE_KINDS: readonly DiagramNodeKind[] = ["rect", "circle", "line", "path", "text", "group"];
+
+/** A DiagramNodeKind this app does not know, kept as it came. */
+export interface UnknownDiagramNodeKind {
+  unknown: string;
+}
+
+/** A raw DiagramNodeKind: one this app knows, or UnknownDiagramNodeKind with the raw value. */
+export function parseDiagramNodeKind(raw: string): DiagramNodeKind | UnknownDiagramNodeKind {
+  const known = DIAGRAM_NODE_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownDiagramNodeKind = { unknown: raw };
+  return unknown;
+}
 
 /**
  * Horizontal text alignment inside a diagram node (UI version 14).
@@ -4167,8 +4198,23 @@ export interface DiagramComponent {
 /**
  * Node kind inside a structured formula component (UI version 14).
  */
-export type FormulaTermKind = "symbol" | "op" | "value" | "fraction" | "group" | (string & {});
-export const FORMULA_TERM_KINDS = ["symbol", "op", "value", "fraction", "group"] as const;
+export type FormulaTermKind = "symbol" | "op" | "value" | "fraction" | "group";
+export const FORMULA_TERM_KINDS: readonly FormulaTermKind[] = ["symbol", "op", "value", "fraction", "group"];
+
+/** A FormulaTermKind this app does not know, kept as it came. */
+export interface UnknownFormulaTermKind {
+  unknown: string;
+}
+
+/** A raw FormulaTermKind: one this app knows, or UnknownFormulaTermKind with the raw value. */
+export function parseFormulaTermKind(raw: string): FormulaTermKind | UnknownFormulaTermKind {
+  const known = FORMULA_TERM_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownFormulaTermKind = { unknown: raw };
+  return unknown;
+}
 
 /**
  * One structured term of a formula (UI version 14).
@@ -5270,13 +5316,22 @@ export interface UIPageSnapshot {
 }
 
 /**
+ * Opaque stable identifier of a stream protocol 2 surface (UI version 14). Never an authority claim or a credential.
+ */
+export type SurfaceID = string & { readonly __brand: "SurfaceID" };
+/** A SurfaceID from its raw string. */
+export function surfaceID(raw: string): SurfaceID {
+  return raw as SurfaceID;
+}
+
+/**
  * Opens a stream protocol 2 surface in read-only mode (persistent reply/open actions locked until surface_commit
  * passes CheckAssistantView and registration).
  */
 export interface SurfaceBeginFrame {
   op: "surface_begin";
   protocol: 2;
-  surface_id: string;
+  surface_id: SurfaceID;
   seq: number;
   ui_version: number;
   title?: string;
@@ -5292,7 +5347,7 @@ export interface SurfaceBeginFrame {
 export interface SurfacePatchModelFrame {
   op: "patch_model";
   protocol: 2;
-  surface_id: string;
+  surface_id: SurfaceID;
   seq: number;
   patch: DataModel;
 }
@@ -5303,7 +5358,7 @@ export interface SurfacePatchModelFrame {
 export interface SurfacePatchSectionFrame {
   op: "patch_section";
   protocol: 2;
-  surface_id: string;
+  surface_id: SurfaceID;
   seq: number;
   section_key: string;
   title?: string;
@@ -5319,7 +5374,7 @@ export interface SurfacePatchSectionFrame {
 export interface SurfacePatchItemFrame {
   op: "patch_item";
   protocol: 2;
-  surface_id: string;
+  surface_id: SurfaceID;
   seq: number;
   section_key: string;
   item_key: string;
@@ -5334,7 +5389,7 @@ export interface SurfacePatchItemFrame {
 export interface SurfaceCommitFrame {
   op: "surface_commit";
   protocol: 2;
-  surface_id: string;
+  surface_id: SurfaceID;
   seq: number;
   /**
    * Set true by the Hub only after CheckAssistantView and durable registration succeed, lifting the read-only lock on
@@ -5351,7 +5406,7 @@ export interface SurfaceCommitFrame {
 export interface SurfaceAbortFrame {
   op: "surface_abort";
   protocol: 2;
-  surface_id: string;
+  surface_id: SurfaceID;
   seq: number;
   reason?: string;
   fallback?: string;
@@ -5371,12 +5426,33 @@ export const SURFACE_STREAM_FRAME_OPS = ["surface_begin", "patch_model", "patch_
 export const SURFACE_STREAM_FRAME_SINCE: Record<string, number> = { surface_begin: 14, patch_model: 14, patch_section: 14, patch_item: 14, surface_commit: 14, surface_abort: 14 };
 
 /**
+ * WebSocket event type of a stream protocol 2 surface envelope.
+ */
+export type SurfaceStreamEnvelopeType = "assistant_surface_stream";
+export const SURFACE_STREAM_ENVELOPE_TYPES: readonly SurfaceStreamEnvelopeType[] = ["assistant_surface_stream"];
+
+/** A SurfaceStreamEnvelopeType this app does not know, kept as it came. */
+export interface UnknownSurfaceStreamEnvelopeType {
+  unknown: string;
+}
+
+/** A raw SurfaceStreamEnvelopeType: one this app knows, or UnknownSurfaceStreamEnvelopeType with the raw value. */
+export function parseSurfaceStreamEnvelopeType(raw: string): SurfaceStreamEnvelopeType | UnknownSurfaceStreamEnvelopeType {
+  const known = SURFACE_STREAM_ENVELOPE_TYPES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownSurfaceStreamEnvelopeType = { unknown: raw };
+  return unknown;
+}
+
+/**
  * Hub-relayed WebSocket envelope for assistant stream protocol 2 surface updates.
  */
 export type SurfaceStreamEnvelope = {
-  type: "assistant_surface_stream";
+  type: SurfaceStreamEnvelopeType;
   conversation: string;
-  surface_id: string;
+  surface_id: SurfaceID;
   /** True while streaming or aborted; becomes false only on a Hub-verified surface_commit with registered: true. */
   readonly: boolean;
 } & (

@@ -1409,6 +1409,11 @@
         "get", "len", "map", "index", "lookup"
       ]
     },
+    "ExprArg": {
+      "description": "One element of an $expr S-expression array (operator name, scalar literal, or nested $expr call) (UI version 14).",
+      "x-since": 14,
+      "x-opaque": "An $expr array holds an allowlisted operator name followed by JSON scalar literals or recursive $expr AST nodes validated by CheckExpr."
+    },
     "ExprCall": {
       "description": "Deterministic allowlisted expression call node (UI version 14): {\"$expr\": [op, ...args]} (array length 1..16, max AST depth 8, max 200 nodes).",
       "type": "object",
@@ -1420,7 +1425,7 @@
           "type": "array",
           "minItems": 1,
           "maxItems": 16,
-          "items": {}
+          "items": {"$ref": "#/$defs/ExprArg"}
         }
       }
     },
@@ -1496,12 +1501,20 @@
       "maxProperties": 16,
       "additionalProperties": {"$ref": "#/$defs/ExprNode"}
     },
+    "CellID": {
+      "description": "Stable identifier of a cell within a cell_strip or matrix_grid (UI version 14).",
+      "type": "string",
+      "x-id": "CellID",
+      "x-since": 14,
+      "minLength": 1,
+      "maxLength": 64
+    },
     "CellItem": {
       "description": "One cell of a cell_strip or matrix_grid (UI version 14).",
       "type": "object",
       "x-since": 14,
       "properties": {
-        "id": {"type": "string", "minLength": 1, "maxLength": 64},
+        "id": {"$ref": "#/$defs/CellID"},
         "label": {"$ref": "#/$defs/BindableString", "minLength": 1},
         "value": {"$ref": "#/$defs/BindableString"},
         "tone": {"$ref": "#/$defs/BindableTone"},
@@ -1543,6 +1556,7 @@
       "description": "Allowlisted vector primitive kind inside a diagram component (UI version 14).",
       "type": "string",
       "x-since": 14,
+      "x-enum": "closed",
       "enum": ["rect", "circle", "line", "path", "text", "group"]
     },
     "DiagramTextAnchor": {
@@ -1596,6 +1610,7 @@
       "description": "Node kind inside a structured formula component (UI version 14).",
       "type": "string",
       "x-since": 14,
+      "x-enum": "closed",
       "enum": ["symbol", "op", "value", "fraction", "group"]
     },
     "FormulaTerm": {

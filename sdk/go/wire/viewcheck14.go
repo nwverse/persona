@@ -199,7 +199,7 @@ func CheckMatrixGrid(e *Component) error {
 }
 
 func checkCellItem(c *CellItem) error {
-	if c.ID != "" && utf8.RuneCountInString(c.ID) > 64 {
+	if c.ID != "" && utf8.RuneCountInString(c.ID.String()) > 64 {
 		return errors.New("id: at most 64 characters")
 	}
 	if err := checkBindableStringRaw(c.Label, true); err != nil {

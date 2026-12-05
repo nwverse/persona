@@ -31,20 +31,20 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var in struct {
 		Settings
-		ConversationTagFilters     json.RawMessage `json:"conversation_tag_filters"`
-		ExpectedWorkGuide          *bool           `json:"expected_work_guide"`
-		ExpectedTodosV2            *bool           `json:"expected_todos_v2"`
-		ExpectedIntegrationsV2     *bool           `json:"expected_integrations_v2"`
+		ConversationTagFilters       json.RawMessage `json:"conversation_tag_filters"`
+		ExpectedWorkGuide            *bool           `json:"expected_work_guide"`
+		ExpectedTodosV2              *bool           `json:"expected_todos_v2"`
+		ExpectedIntegrationsV2       *bool           `json:"expected_integrations_v2"`
 		ExpectedAgentsHighlights     *bool           `json:"expected_agents_highlights"`
 		ExpectedTimelineHighlights   *bool           `json:"expected_timeline_highlights"`
 		ExpectedVisualAnswersDensity *string         `json:"expected_visual_answers_density"`
 		ExpectedIntelligentUIV1      *bool           `json:"expected_intelligent_ui_v1"`
 		ExpectedVisualAnswersLane2B  *bool           `json:"expected_visual_answers_lane2b"`
 		VisualAnswersDensityRaw      json.RawMessage `json:"visual_answers_density"`
-		WorkspaceRulesPatch        json.RawMessage `json:"workspace_rules"`
-		Permission                 json.RawMessage `json:"default_permission_mode"`
-		Readonly                   json.RawMessage `json:"readonly_mode"`
-		OrchestrationPolicyRaw     json.RawMessage `json:"orchestration_policy"`
+		WorkspaceRulesPatch          json.RawMessage `json:"workspace_rules"`
+		Permission                   json.RawMessage `json:"default_permission_mode"`
+		Readonly                     json.RawMessage `json:"readonly_mode"`
+		OrchestrationPolicyRaw       json.RawMessage `json:"orchestration_policy"`
 		// Supervision prompts are saved only after the persona_settings approval. Keep ignoring these keys here.
 		LeaderAcceptancePromptIgnored json.RawMessage `json:"leader_acceptance_prompt"`
 		AutoReviewFocusPromptIgnored  json.RawMessage `json:"auto_review_focus_prompt"`

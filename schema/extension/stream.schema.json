@@ -1401,6 +1401,14 @@
       ],
       "description": "Source-process native render revision, independent of manager-owned wire revisions. Validate original JSON before fitting; never trust source recipients or owners."
     },
+    "SurfaceID": {
+      "type": "string",
+      "x-id": "SurfaceID",
+      "x-since": 14,
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Opaque stable identifier of a stream protocol 2 surface (UI version 14). Never an authority claim or a credential."
+    },
     "SurfaceStreamSeq": {
       "type": "integer",
       "minimum": 1,
@@ -1422,7 +1430,7 @@
           "const": 2
         },
         "surface_id": {
-          "$ref": "#/$defs/UIStreamID"
+          "$ref": "#/$defs/SurfaceID"
         },
         "seq": {
           "$ref": "#/$defs/SurfaceStreamSeq"
@@ -1471,7 +1479,7 @@
           "const": 2
         },
         "surface_id": {
-          "$ref": "#/$defs/UIStreamID"
+          "$ref": "#/$defs/SurfaceID"
         },
         "seq": {
           "$ref": "#/$defs/SurfaceStreamSeq"
@@ -1502,7 +1510,7 @@
           "const": 2
         },
         "surface_id": {
-          "$ref": "#/$defs/UIStreamID"
+          "$ref": "#/$defs/SurfaceID"
         },
         "seq": {
           "$ref": "#/$defs/SurfaceStreamSeq"
@@ -1547,7 +1555,7 @@
           "const": 2
         },
         "surface_id": {
-          "$ref": "#/$defs/UIStreamID"
+          "$ref": "#/$defs/SurfaceID"
         },
         "seq": {
           "$ref": "#/$defs/SurfaceStreamSeq"
@@ -1591,7 +1599,7 @@
           "const": 2
         },
         "surface_id": {
-          "$ref": "#/$defs/UIStreamID"
+          "$ref": "#/$defs/SurfaceID"
         },
         "seq": {
           "$ref": "#/$defs/SurfaceStreamSeq"
@@ -1629,7 +1637,7 @@
           "const": 2
         },
         "surface_id": {
-          "$ref": "#/$defs/UIStreamID"
+          "$ref": "#/$defs/SurfaceID"
         },
         "seq": {
           "$ref": "#/$defs/SurfaceStreamSeq"
@@ -1677,13 +1685,22 @@
       ],
       "description": "One JSONL frame of stream protocol 2 (UI version 14) carrying surface_id and monotonic seq."
     },
+    "SurfaceStreamEnvelopeType": {
+      "type": "string",
+      "x-since": 14,
+      "x-enum": "closed",
+      "enum": [
+        "assistant_surface_stream"
+      ],
+      "description": "WebSocket event type of a stream protocol 2 surface envelope."
+    },
     "SurfaceStreamEnvelope": {
       "type": "object",
       "x-since": 14,
       "additionalProperties": false,
       "properties": {
         "type": {
-          "const": "assistant_surface_stream"
+          "$ref": "#/$defs/SurfaceStreamEnvelopeType"
         },
         "conversation": {
           "type": "string",
@@ -1691,7 +1708,7 @@
           "maxLength": 256
         },
         "surface_id": {
-          "$ref": "#/$defs/UIStreamID"
+          "$ref": "#/$defs/SurfaceID"
         },
         "readonly": {
           "type": "boolean",

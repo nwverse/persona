@@ -191,6 +191,29 @@ def gen_go(defs: dict[str, Def], calls: list[Call] | None = None, *, header: lis
                 "// called. Set it once, before decoding starts.",
                 f"var {hook} func(enum, raw string)", ""]
 
+    uses_expr_bindings = any(
+        f.legacy_type in ("string", "number", "map:string")
+        for d in defs.values()
+        if not d.union and not d.external and d.kind in ("struct", "union")
+        for f in (flat_fields(defs, d) if d.kind == "union" else d.fields)
+    )
+    if uses_expr_bindings:
+        out += [
+            "// ExprBindings maps JSON field or entry names to their raw $expr binding objects (UI version 14).",
+            "type ExprBindings map[string]json.RawMessage",
+            "",
+        ]
+    uses_extra_json = any(
+        d.kind == "struct" and d.extra and not d.union and not d.external
+        for d in defs.values()
+    )
+    if uses_extra_json:
+        out += [
+            "// ExtraJSON holds additional JSON properties preserved at an object's top level on the wire.",
+            "type ExtraJSON map[string]json.RawMessage",
+            "",
+        ]
+
     def bindable_codec(d: Def, fields: list[Field]) -> tuple[list[str], list[str]]:
         """Struct fields and custom JSON codec for legacy-compatible Bindable* fields and colliding union fields."""
         scalar_keys = [f.name for f in fields if f.legacy_type in ("string", "number")]
@@ -208,12 +231,12 @@ def gen_go(defs: dict[str, Def], calls: list[Call] | None = None, *, header: lis
         if scalar_keys:
             extra_fields += [
                 "\t// Bindings holds $expr bindings decoded from Bindable* fields (UI version 14).",
-                '\tBindings map[string]json.RawMessage `json:"-"`',
+                '\tBindings ExprBindings `json:"-"`',
             ]
         if map_fields:
             extra_fields += [
                 "\t// ValueBindings holds $expr bindings decoded from map entries (UI version 14).",
-                '\tValueBindings map[string]json.RawMessage `json:"-"`',
+                '\tValueBindings ExprBindings `json:"-"`',
             ]
         methods = [
             f"func (v *{d.name}) UnmarshalJSON(data []byte) error {{",
@@ -413,7 +436,7 @@ def gen_go(defs: dict[str, Def], calls: list[Call] | None = None, *, header: lis
             out += bind_fields
             if d.extra:
                 out += ["\t// Extra keys stay at this object's level on the wire; they cannot replace declared fields.",
-                        '\tAdditionalProperties map[string]json.RawMessage `json:"-"`']
+                        '\tAdditionalProperties ExtraJSON `json:"-"`']
             out += ["}", ""]
             if d.extra:
                 keys = ", ".join(json.dumps(k) for k in reserved_keys(defs, d))

@@ -13,7 +13,7 @@ import (
 // surfaceRelayKey scopes stream protocol 2 state to a single conversation and surface_id.
 type surfaceRelayKey struct {
 	conversation string
-	surfaceID    string
+	surfaceID    wire.SurfaceID
 }
 
 // SurfaceRegisterFunc persists a validated UI v14 View upon surface_commit and returns its durable card key and version.
@@ -90,7 +90,7 @@ func (sr *surfaceRelay) ProcessFrame(ctx context.Context, conversation string, r
 				Fallback:  fallback,
 			}
 			return wire.SurfaceStreamEnvelope{
-				Type:         "assistant_surface_stream",
+				Type:         wire.SurfaceStreamEnvelopeTypeAssistantSurfaceStream,
 				Conversation: conversation,
 				SurfaceID:    frame.SurfaceID,
 				Readonly:     true,
@@ -114,14 +114,14 @@ func (sr *surfaceRelay) ProcessFrame(ctx context.Context, conversation string, r
 			delete(sr.surfaces, key)
 			sr.mu.Unlock()
 			return wire.SurfaceStreamEnvelope{
-				Type:         "assistant_surface_stream",
+				Type:         wire.SurfaceStreamEnvelopeTypeAssistantSurfaceStream,
 				Conversation: conversation,
 				SurfaceID:    frame.SurfaceID,
 				Readonly:     true,
 				Frame:        &abort,
 			}, errors.New("surface stream: registration handler unavailable")
 		}
-		viewKey, version, regErr := register(ctx, conversation, frame.SurfaceID, committedView)
+		viewKey, version, regErr := register(ctx, conversation, frame.SurfaceID.String(), committedView)
 		if regErr != nil {
 			abort := wire.SurfaceStreamFrame{
 				Op:        wire.SurfaceStreamFrameSurfaceAbort,
@@ -135,7 +135,7 @@ func (sr *surfaceRelay) ProcessFrame(ctx context.Context, conversation string, r
 			delete(sr.surfaces, key)
 			sr.mu.Unlock()
 			return wire.SurfaceStreamEnvelope{
-				Type:         "assistant_surface_stream",
+				Type:         wire.SurfaceStreamEnvelopeTypeAssistantSurfaceStream,
 				Conversation: conversation,
 				SurfaceID:    frame.SurfaceID,
 				Readonly:     true,
@@ -152,7 +152,7 @@ func (sr *surfaceRelay) ProcessFrame(ctx context.Context, conversation string, r
 		frame.ViewKey = viewKey
 		frame.Version = version
 		return wire.SurfaceStreamEnvelope{
-			Type:         "assistant_surface_stream",
+			Type:         wire.SurfaceStreamEnvelopeTypeAssistantSurfaceStream,
 			Conversation: conversation,
 			SurfaceID:    frame.SurfaceID,
 			Readonly:     false,
@@ -167,7 +167,7 @@ func (sr *surfaceRelay) ProcessFrame(ctx context.Context, conversation string, r
 	}
 
 	return wire.SurfaceStreamEnvelope{
-		Type:         "assistant_surface_stream",
+		Type:         wire.SurfaceStreamEnvelopeTypeAssistantSurfaceStream,
 		Conversation: conversation,
 		SurfaceID:    frame.SurfaceID,
 		Readonly:     true,
@@ -179,6 +179,6 @@ func (sr *surfaceRelay) ProcessFrame(ctx context.Context, conversation string, r
 func (sr *surfaceRelay) CanExecutePersistentAction(conversation, surfaceID string) bool {
 	sr.mu.Lock()
 	defer sr.mu.Unlock()
-	red := sr.surfaces[surfaceRelayKey{conversation: conversation, surfaceID: surfaceID}]
+	red := sr.surfaces[surfaceRelayKey{conversation: conversation, surfaceID: wire.SurfaceID(surfaceID)}]
 	return red != nil && !red.ReadOnly()
 }

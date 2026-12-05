@@ -34,17 +34,17 @@ const (
 type MCPUIExecutionTier string
 
 const (
-	MCPUIExecutionTierNative  MCPUIExecutionTier = "tier_1"
-	MCPUIExecutionTierLane2A  MCPUIExecutionTier = "lane_2a"
-	MCPUIExecutionTierLane2B  MCPUIExecutionTier = "lane_2b"
-	MCPUIExecutionTierLane2C  MCPUIExecutionTier = "lane_2c"
+	MCPUIExecutionTierNative MCPUIExecutionTier = "tier_1"
+	MCPUIExecutionTierLane2A MCPUIExecutionTier = "lane_2a"
+	MCPUIExecutionTierLane2B MCPUIExecutionTier = "lane_2b"
+	MCPUIExecutionTierLane2C MCPUIExecutionTier = "lane_2c"
 )
 
 var allowedMCPUIMIMETypes = map[string]bool{
-	"text/html":     true,
-	"image/svg+xml": true,
+	"text/html":        true,
+	"image/svg+xml":    true,
 	"application/json": true,
-	"text/plain":    true,
+	"text/plain":       true,
 }
 
 // MCPUIResourceInput is a fetched MCP ui:// resource submitted to server-side proxy validation.
@@ -216,28 +216,28 @@ type mcpCSPSourcePolicy struct {
 }
 
 var mcpCSPSourceDirectives = map[string]mcpCSPSourcePolicy{
-	"default-src":     {allowWSS: true},
-	"script-src":      {allowInline: true, allowNonceHash: true},
-	"script-src-elem": {allowInline: true, allowNonceHash: true},
-	"script-src-attr": {allowInline: true},
-	"style-src":       {allowInline: true, allowNonceHash: true, allowDataBlob: true},
-	"style-src-elem":  {allowInline: true, allowNonceHash: true, allowDataBlob: true},
-	"style-src-attr":  {allowInline: true},
-	"img-src":         {allowDataBlob: true},
-	"font-src":        {allowDataBlob: true},
-	"media-src":       {allowDataBlob: true},
-	"connect-src":     {allowWSS: true},
-	"frame-src":       {},
-	"child-src":       {},
-	"worker-src":      {},
-	"manifest-src":    {},
-	"object-src":      {},
-	"prefetch-src":    {},
+	"default-src":      {allowWSS: true},
+	"script-src":       {allowInline: true, allowNonceHash: true},
+	"script-src-elem":  {allowInline: true, allowNonceHash: true},
+	"script-src-attr":  {allowInline: true},
+	"style-src":        {allowInline: true, allowNonceHash: true, allowDataBlob: true},
+	"style-src-elem":   {allowInline: true, allowNonceHash: true, allowDataBlob: true},
+	"style-src-attr":   {allowInline: true},
+	"img-src":          {allowDataBlob: true},
+	"font-src":         {allowDataBlob: true},
+	"media-src":        {allowDataBlob: true},
+	"connect-src":      {allowWSS: true},
+	"frame-src":        {},
+	"child-src":        {},
+	"worker-src":       {},
+	"manifest-src":     {},
+	"object-src":       {},
+	"prefetch-src":     {},
 	"fenced-frame-src": {},
-	"form-action":     {},
-	"base-uri":        {},
-	"frame-ancestors": {},
-	"navigate-to":     {},
+	"form-action":      {},
+	"base-uri":         {},
+	"frame-ancestors":  {},
+	"navigate-to":      {},
 }
 
 var mcpCSPReportDirectives = map[string]bool{

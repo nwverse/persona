@@ -5634,12 +5634,19 @@ object ExtensionExprOp {
 }
 
 /**
+ * One element of an $expr S-expression array (operator name, scalar literal, or nested $expr call) (UI version 14).
+ * Opaque JSON: An $expr array holds an allowlisted operator name followed by JSON scalar literals or recursive $expr
+ * AST nodes validated by CheckExpr.
+ */
+typealias ExtensionExprArg = JsonElement
+
+/**
  * Deterministic allowlisted expression call node (UI version 14): {"$expr": [op, ...args]} (array length 1..16, max
  * AST depth 8, max 200 nodes).
  */
 @Serializable
 data class ExtensionExprCall(
-    @SerialName("\$expr") val expr: List<JsonElement> = emptyList(),
+    @SerialName("\$expr") val expr: List<ExtensionExprArg> = emptyList(),
 )
 
 /**
@@ -5711,11 +5718,20 @@ object ExtensionSetActionTargetSerializer : KSerializer<ExtensionSetActionTarget
 }
 
 /**
+ * Stable identifier of a cell within a cell_strip or matrix_grid (UI version 14). It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionCellID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
  * One cell of a cell_strip or matrix_grid (UI version 14).
  */
 @Serializable
 data class ExtensionCellItem(
-    val id: String? = null,
+    val id: ExtensionCellID? = null,
     val label: ExtensionBindableString = JsonNull,
     val value: ExtensionBindableString? = null,
     val tone: ExtensionBindableTone? = null,
@@ -5753,16 +5769,50 @@ data class ExtensionMatrixGridComponent(
 ) : ExtensionComponent
 
 /**
- * Allowlisted vector primitive kind inside a diagram component (UI version 14).
+ * Allowlisted vector primitive kind inside a diagram component (UI version 14). A value this app does not know
+ * decodes to Unknown with the raw value, and encodes back as it came.
  */
-object ExtensionDiagramNodeKind {
-    const val RECT = "rect"
-    const val CIRCLE = "circle"
-    const val LINE = "line"
-    const val PATH = "path"
-    const val TEXT = "text"
-    const val GROUP = "group"
-    val ALL = listOf("rect", "circle", "line", "path", "text", "group")
+@Serializable(with = ExtensionDiagramNodeKindSerializer::class)
+sealed interface ExtensionDiagramNodeKind {
+    val raw: String
+
+    data object Rect : ExtensionDiagramNodeKind { override val raw: String = "rect" }
+    data object Circle : ExtensionDiagramNodeKind { override val raw: String = "circle" }
+    data object Line : ExtensionDiagramNodeKind { override val raw: String = "line" }
+    data object Path : ExtensionDiagramNodeKind { override val raw: String = "path" }
+    data object Text : ExtensionDiagramNodeKind { override val raw: String = "text" }
+    data object Group : ExtensionDiagramNodeKind { override val raw: String = "group" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionDiagramNodeKind
+
+    companion object {
+        val ALL: List<ExtensionDiagramNodeKind> = listOf(ExtensionDiagramNodeKind.Rect, ExtensionDiagramNodeKind.Circle, ExtensionDiagramNodeKind.Line, ExtensionDiagramNodeKind.Path, ExtensionDiagramNodeKind.Text, ExtensionDiagramNodeKind.Group)
+
+        fun of(raw: String): ExtensionDiagramNodeKind = when (raw) {
+            "rect" -> ExtensionDiagramNodeKind.Rect
+            "circle" -> ExtensionDiagramNodeKind.Circle
+            "line" -> ExtensionDiagramNodeKind.Line
+            "path" -> ExtensionDiagramNodeKind.Path
+            "text" -> ExtensionDiagramNodeKind.Text
+            "group" -> ExtensionDiagramNodeKind.Group
+            else -> ExtensionDiagramNodeKind.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionDiagramNodeKindSerializer : KSerializer<ExtensionDiagramNodeKind> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionDiagramNodeKind", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionDiagramNodeKind {
+        val raw = decoder.decodeString()
+        val value = ExtensionDiagramNodeKind.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionDiagramNodeKind) {
+        encoder.encodeString(value.raw)
+    }
 }
 
 /**
@@ -5781,7 +5831,7 @@ object ExtensionDiagramTextAnchor {
  */
 @Serializable
 data class ExtensionDiagramNode(
-    val kind: String = "",
+    val kind: ExtensionDiagramNodeKind = ExtensionDiagramNodeKind.Unknown(""),
     val x: ExtensionBindableNumber? = null,
     val y: ExtensionBindableNumber? = null,
     val x2: ExtensionBindableNumber? = null,
@@ -5816,15 +5866,48 @@ data class ExtensionDiagramComponent(
 ) : ExtensionComponent
 
 /**
- * Node kind inside a structured formula component (UI version 14).
+ * Node kind inside a structured formula component (UI version 14). A value this app does not know decodes to Unknown
+ * with the raw value, and encodes back as it came.
  */
-object ExtensionFormulaTermKind {
-    const val SYMBOL = "symbol"
-    const val OP = "op"
-    const val VALUE = "value"
-    const val FRACTION = "fraction"
-    const val GROUP = "group"
-    val ALL = listOf("symbol", "op", "value", "fraction", "group")
+@Serializable(with = ExtensionFormulaTermKindSerializer::class)
+sealed interface ExtensionFormulaTermKind {
+    val raw: String
+
+    data object Symbol : ExtensionFormulaTermKind { override val raw: String = "symbol" }
+    data object Op : ExtensionFormulaTermKind { override val raw: String = "op" }
+    data object Value : ExtensionFormulaTermKind { override val raw: String = "value" }
+    data object Fraction : ExtensionFormulaTermKind { override val raw: String = "fraction" }
+    data object Group : ExtensionFormulaTermKind { override val raw: String = "group" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionFormulaTermKind
+
+    companion object {
+        val ALL: List<ExtensionFormulaTermKind> = listOf(ExtensionFormulaTermKind.Symbol, ExtensionFormulaTermKind.Op, ExtensionFormulaTermKind.Value, ExtensionFormulaTermKind.Fraction, ExtensionFormulaTermKind.Group)
+
+        fun of(raw: String): ExtensionFormulaTermKind = when (raw) {
+            "symbol" -> ExtensionFormulaTermKind.Symbol
+            "op" -> ExtensionFormulaTermKind.Op
+            "value" -> ExtensionFormulaTermKind.Value
+            "fraction" -> ExtensionFormulaTermKind.Fraction
+            "group" -> ExtensionFormulaTermKind.Group
+            else -> ExtensionFormulaTermKind.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionFormulaTermKindSerializer : KSerializer<ExtensionFormulaTermKind> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionFormulaTermKind", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionFormulaTermKind {
+        val raw = decoder.decodeString()
+        val value = ExtensionFormulaTermKind.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionFormulaTermKind) {
+        encoder.encodeString(value.raw)
+    }
 }
 
 /**
@@ -5832,7 +5915,7 @@ object ExtensionFormulaTermKind {
  */
 @Serializable
 data class ExtensionFormulaTerm(
-    val kind: String = "",
+    val kind: ExtensionFormulaTermKind = ExtensionFormulaTermKind.Unknown(""),
     val text: ExtensionBindableString? = null,
     val sub: ExtensionBindableString? = null,
     val sup: ExtensionBindableString? = null,
@@ -8472,6 +8555,16 @@ object ExtensionUIPageSnapshotSerializer : KSerializer<ExtensionUIPageSnapshot> 
 }
 
 /**
+ * Opaque stable identifier of a stream protocol 2 surface (UI version 14). Never an authority claim or a credential.
+ * It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionSurfaceID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
  * Opens a stream protocol 2 surface in read-only mode (persistent reply/open actions locked until surface_commit
  * passes CheckAssistantView and registration).
  */
@@ -8479,7 +8572,7 @@ object ExtensionUIPageSnapshotSerializer : KSerializer<ExtensionUIPageSnapshot> 
 data class ExtensionSurfaceBeginFrame(
     override val op: String = "surface_begin",
     val protocol: Int = 0,
-    @SerialName("surface_id") val surfaceId: String = "",
+    @SerialName("surface_id") val surfaceId: ExtensionSurfaceID = ExtensionSurfaceID(""),
     val seq: Long = 0L,
     @SerialName("ui_version") val uiVersion: Int = 0,
     val title: String? = null,
@@ -8496,7 +8589,7 @@ data class ExtensionSurfaceBeginFrame(
 data class ExtensionSurfacePatchModelFrame(
     override val op: String = "patch_model",
     val protocol: Int = 0,
-    @SerialName("surface_id") val surfaceId: String = "",
+    @SerialName("surface_id") val surfaceId: ExtensionSurfaceID = ExtensionSurfaceID(""),
     val seq: Long = 0L,
     val patch: ExtensionDataModel = ExtensionDataModel(),
 ) : ExtensionSurfaceStreamFrame
@@ -8508,7 +8601,7 @@ data class ExtensionSurfacePatchModelFrame(
 data class ExtensionSurfacePatchSectionFrame(
     override val op: String = "patch_section",
     val protocol: Int = 0,
-    @SerialName("surface_id") val surfaceId: String = "",
+    @SerialName("surface_id") val surfaceId: ExtensionSurfaceID = ExtensionSurfaceID(""),
     val seq: Long = 0L,
     @SerialName("section_key") val sectionKey: String = "",
     val title: String? = null,
@@ -8525,7 +8618,7 @@ data class ExtensionSurfacePatchSectionFrame(
 data class ExtensionSurfacePatchItemFrame(
     override val op: String = "patch_item",
     val protocol: Int = 0,
-    @SerialName("surface_id") val surfaceId: String = "",
+    @SerialName("surface_id") val surfaceId: ExtensionSurfaceID = ExtensionSurfaceID(""),
     val seq: Long = 0L,
     @SerialName("section_key") val sectionKey: String = "",
     @SerialName("item_key") val itemKey: String = "",
@@ -8541,7 +8634,7 @@ data class ExtensionSurfacePatchItemFrame(
 data class ExtensionSurfaceCommitFrame(
     override val op: String = "surface_commit",
     val protocol: Int = 0,
-    @SerialName("surface_id") val surfaceId: String = "",
+    @SerialName("surface_id") val surfaceId: ExtensionSurfaceID = ExtensionSurfaceID(""),
     val seq: Long = 0L,
     /**
      * Set true by the Hub only after CheckAssistantView and durable registration succeed, lifting the read-only lock
@@ -8559,7 +8652,7 @@ data class ExtensionSurfaceCommitFrame(
 data class ExtensionSurfaceAbortFrame(
     override val op: String = "surface_abort",
     val protocol: Int = 0,
-    @SerialName("surface_id") val surfaceId: String = "",
+    @SerialName("surface_id") val surfaceId: ExtensionSurfaceID = ExtensionSurfaceID(""),
     val seq: Long = 0L,
     val reason: String? = null,
     val fallback: String? = null,
@@ -8622,13 +8715,50 @@ object ExtensionSurfaceStreamFrameSerializer : KSerializer<ExtensionSurfaceStrea
 }
 
 /**
+ * WebSocket event type of a stream protocol 2 surface envelope. A value this app does not know decodes to Unknown
+ * with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionSurfaceStreamEnvelopeTypeSerializer::class)
+sealed interface ExtensionSurfaceStreamEnvelopeType {
+    val raw: String
+
+    data object AssistantSurfaceStream : ExtensionSurfaceStreamEnvelopeType { override val raw: String = "assistant_surface_stream" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionSurfaceStreamEnvelopeType
+
+    companion object {
+        val ALL: List<ExtensionSurfaceStreamEnvelopeType> = listOf(ExtensionSurfaceStreamEnvelopeType.AssistantSurfaceStream)
+
+        fun of(raw: String): ExtensionSurfaceStreamEnvelopeType = when (raw) {
+            "assistant_surface_stream" -> ExtensionSurfaceStreamEnvelopeType.AssistantSurfaceStream
+            else -> ExtensionSurfaceStreamEnvelopeType.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionSurfaceStreamEnvelopeTypeSerializer : KSerializer<ExtensionSurfaceStreamEnvelopeType> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionSurfaceStreamEnvelopeType", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionSurfaceStreamEnvelopeType {
+        val raw = decoder.decodeString()
+        val value = ExtensionSurfaceStreamEnvelopeType.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionSurfaceStreamEnvelopeType) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
  * Hub-relayed WebSocket envelope for assistant stream protocol 2 surface updates.
  */
 @Serializable
 data class ExtensionSurfaceStreamEnvelope(
-    val type: String = "",
+    val type: ExtensionSurfaceStreamEnvelopeType = ExtensionSurfaceStreamEnvelopeType.Unknown(""),
     val conversation: String = "",
-    @SerialName("surface_id") val surfaceId: String = "",
+    @SerialName("surface_id") val surfaceId: ExtensionSurfaceID = ExtensionSurfaceID(""),
     /**
      * True while streaming or aborted; becomes false only on a Hub-verified surface_commit with registered: true.
      */
