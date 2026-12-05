@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -75,7 +74,7 @@ func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.Ra
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %w", err)
 	}
-	status := models.CmpOr(strings.ToLower(strings.TrimSpace(a.Status)), "open")
+	status := cmpOr(strings.ToLower(strings.TrimSpace(a.Status)), "open")
 	if status != "open" && status != "done" && status != "all" {
 		return "", fmt.Errorf("status must be open, done or all, not %q", a.Status)
 	}
@@ -263,9 +262,9 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 	}
 	if t.Stage != "" || t.PRURL != "" {
 		if _, canonical := s.store().(todoRepositoryStore); canonical {
-			fmt.Fprintf(&b, "stage %s\n", models.CmpOr(t.Stage, "-"))
+			fmt.Fprintf(&b, "stage %s\n", cmpOr(t.Stage, "-"))
 		} else {
-			fmt.Fprintf(&b, "stage %s %s\n", models.CmpOr(t.Stage, "-"), t.PRURL)
+			fmt.Fprintf(&b, "stage %s %s\n", cmpOr(t.Stage, "-"), t.PRURL)
 		}
 	}
 	if t.Phase != "" {

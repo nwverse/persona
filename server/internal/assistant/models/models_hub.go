@@ -95,7 +95,7 @@ func (c *Component) purposeModelUsability(ctx context.Context, p assistantwire.M
 	name := b.Provider
 	for _, v := range c.ModelProviders(ctx) {
 		if v.ID == b.Provider {
-			name = CmpOr(v.Name, v.ID)
+			name = cmpOr(v.Name, v.ID)
 			break
 		}
 	}

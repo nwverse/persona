@@ -16,7 +16,6 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
@@ -1613,7 +1612,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 	r.ModeActor = nil // provenance is never taken from an answer body
 	// Who answered, for the history (interactions.ended_by): the route the apps answer through says it came from a
 	// device (db.WithEndedBy); someone answering for the user, or a kept "Always", says so in the answer itself.
-	by := models.CmpOr(endedByOf("", &r), db.EndedBy(ctx))
+	by := cmpOr(endedByOf("", &r), db.EndedBy(ctx))
 	// A manager work card is answered in the manager, not by the stopped agent. Its local dismiss/defer choices remain
 	// valid, but an answer that would send text must be refused before the card is claimed and its answer is retried.
 	if ix, ok := s.pendingIx(id); ok && ix.ToolName == workCardTool && workResolutionSends(ix, r) {

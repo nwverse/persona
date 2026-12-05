@@ -4,7 +4,6 @@ import (
 	"context"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -84,7 +83,7 @@ func closeoutWork(c proto.Closeout, artifacts []proto.WorkArtifact, lang i18n.La
 	var wait string
 	switch {
 	case closeoutWaitsOnPerson(c):
-		wait = models.CmpOr(c.Waiting, c.Missing)
+		wait = cmpOr(c.Waiting, c.Missing)
 	case c.Status == proto.CloseoutBlocked:
 		wait = c.Waiting
 	}

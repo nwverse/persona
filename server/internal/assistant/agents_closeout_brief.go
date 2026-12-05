@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -96,7 +95,7 @@ func closeoutLine(c proto.Closeout, lang i18n.Lang) string {
 			return i18n.T(lang, "assistant-agents_triage.closeout_not_deployed")
 		}
 	}
-	text := models.CmpOr(c.Missing, c.Waiting)
+	text := cmpOr(c.Missing, c.Waiting)
 	if text == "" && len(c.Did) > 0 {
 		text = c.Did[0]
 	}

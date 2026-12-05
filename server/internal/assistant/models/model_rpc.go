@@ -269,7 +269,7 @@ func (s *Component) attemptModel(ctx context.Context, client *ai.Client, c Check
 		if reply.Truncated {
 			maxTokens = truncatedRetryMaxTokens(maxTokens)
 		}
-		turns = append(turns, ai.Message{Role: ai.RoleAssistant, Content: CmpOr(reply.Text, "(empty)")},
+		turns = append(turns, ai.Message{Role: ai.RoleAssistant, Content: cmpOr(reply.Text, "(empty)")},
 			ai.Message{Role: ai.RoleUser, Content: prompts.RenderJSONSchemaRetry(problem)})
 	}
 	out := assistantwire.ModelCompleteResult{Text: reply.Text, Model: reply.Model, StopReason: "end_turn", Usage: *usage}
@@ -295,7 +295,7 @@ func labelPart(label string) string {
 	return " (" + label + ")"
 }
 
-func CmpOr(s, fallback string) string {
+func cmpOr(s, fallback string) string {
 	if strings.TrimSpace(s) == "" {
 		return fallback
 	}

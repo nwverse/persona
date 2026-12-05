@@ -1,8 +1,8 @@
-// Package models is the assistant's model configuration and execution (docs/assistant/models.md): the providers and
-// launchers each computer runs, the model profiles and purposes, the launcher health and fit that pick a candidate,
-// the execution channels and declarations, key rotation and the launch catalog. It moved out of the root package as
-// one component (#23574): it reaches the rest of the assistant only through its Host, and the root reaches it only
-// through its exported methods.
+// Package models is the assistant's model configuration and execution (docs/assistant/model-config.md,
+// docs/integrations/launchers.md): the providers and launchers each computer runs, the model profiles and purposes, the
+// launcher health and fit that pick a candidate, the execution channels and declarations, key rotation and the launch
+// catalog. It moved out of the root package as one component (#23574): it reaches the rest of the assistant only
+// through its Host, and the root reaches it only through its exported methods.
 //
 //persona:layer application
 package models

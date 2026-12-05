@@ -574,7 +574,7 @@ func (s *Service) resolveOwnerProposalAt(ctx context.Context, ix proto.Interacti
 	if r.Reason == "" {
 		r.Reason = "exact owner-action decision " + ix.ApprovalBatchID
 	}
-	p, err := s.claimOwnerProposalBy(ix, r, expected, models.CmpOr(endedByOf("", &r), db.EndedBy(ctx)))
+	p, err := s.claimOwnerProposalBy(ix, r, expected, cmpOr(endedByOf("", &r), db.EndedBy(ctx)))
 	if err != nil {
 		return err
 	}
