@@ -406,17 +406,18 @@ func (s *Service) commitRelayLocked(ctx context.Context, candidate relayState) (
 		b.st = candidate
 		return candidate, nil
 	}
-	separateLater := s.relayLaterStore() != nil
+	ls := s.relayLaterStore()
 	savedLater, savedLaterSends := candidate.Later, candidate.LaterSends
-	if separateLater {
+	if ls != nil {
 		candidate.Later, candidate.LaterSends = nil, nil
 	}
-	restore := func(committed relayState) relayState {
-		if separateLater && (savedLater != nil || savedLaterSends != nil) {
-			committed.Later = savedLater
-			committed.LaterSends = savedLaterSends
+	finish := func(cur relayState) relayState {
+		b.persisted = cloneRelayState(cur)
+		if ls != nil {
+			cur.Later, cur.LaterSends = savedLater, savedLaterSends
 		}
-		return committed
+		b.st = cur
+		return cur
 	}
 	cas, ok := st.(settingRevisionCAS)
 	if !ok {
@@ -424,34 +425,42 @@ func (s *Service) commitRelayLocked(ctx context.Context, candidate relayState) (
 			s.observeStoreWriteErr(err)
 			return relayState{}, err
 		}
-		b.persisted = cloneRelayState(candidate)
-		out := restore(candidate)
-		b.st = out
-		return out, nil
+		return finish(candidate), nil
 	}
 	base := b.persisted
+	if ls != nil {
+		base.Later, base.LaterSends = nil, nil
+	}
 	target := cloneRelayState(candidate)
-	cur := target
+	cur, rev := target, b.rev
 	for range maxSettingCASAttempts {
-		newRev, saved, err := cas.CompareSettingRevision(ctx, relayKey, b.rev, cur)
+		newRev, saved, err := cas.CompareSettingRevision(ctx, relayKey, rev, cur)
 		if err != nil {
 			s.observeStoreWriteErr(err)
 			return relayState{}, err
 		}
 		if saved {
 			b.rev = newRev
-			b.persisted = cloneRelayState(cur)
-			out := restore(cur)
-			b.st = out
-			return out, nil
+			return finish(cur), nil
 		}
 		var fresh relayState
 		freshRev, _, err := cas.SettingWithRevision(ctx, relayKey, &fresh)
 		if err != nil {
 			return relayState{}, err
 		}
+		if ls != nil {
+			if len(fresh.Later) > 0 || len(fresh.LaterSends) > 0 {
+				if savedLater, savedLaterSends, err = importLegacyRelayLater(ctx, s, ls, fresh.Later, fresh.LaterSends, savedLater, savedLaterSends); err != nil {
+					return relayState{}, err
+				}
+			}
+			fresh.Later, fresh.LaterSends = nil, nil
+		}
 		cur = mergeRelayStateDelta(base, target, fresh)
-		b.rev = freshRev
+		if ls != nil {
+			cur.Later, cur.LaterSends = nil, nil
+		}
+		rev = freshRev
 	}
 	return relayState{}, errRelayCASConflict
 }

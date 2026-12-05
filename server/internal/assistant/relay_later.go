@@ -78,6 +78,11 @@ func relayMsgWakeSender(m relayMsg) string {
 	return ""
 }
 
+func importLegacyRelayLater(ctx context.Context, s *Service, ls keptwatch.LaterStore, legacyLater map[string][]relayMsg, legacySends map[string]relayLaterSend, curLater map[string][]relayMsg, curSends map[string]relayLaterSend) (map[string][]relayMsg, map[string]relayLaterSend, error) {
+	return keptwatch.ImportLegacy(ctx, ls, legacyLater, legacySends, curLater, curSends,
+		relayMsgLaterID, decodeRelayLaterRow, encodeRelayLaterRow, relayLaterSendAt, ownerLaterKeep, relayLaterKeep, s.observeStoreWriteErr, s.logf)
+}
+
 // loadRelayLaterLocked hydrates Later and LaterSends from the dedicated tables when supported, and performs a lossless,
 // idempotent online migration of any legacy Later/LaterSends still stored inside settings['assistant.relay'].
 func (s *Service) loadRelayLaterLocked(ctx context.Context, rs *relayState, rev *int64) bool {
@@ -85,6 +90,7 @@ func (s *Service) loadRelayLaterLocked(ctx context.Context, rs *relayState, rev 
 	if ls == nil {
 		return true
 	}
+	casLater, casSends := map[string][]relayMsg(nil), map[string]relayLaterSend(nil)
 	later, sends, ok := keptwatch.LoadAndMigrate(ctx, ls, rs.Later, rs.LaterSends,
 		decodeRelayLaterRow, encodeRelayLaterRow, relayLaterSendAt, ownerLaterKeep, relayLaterKeep,
 		func(cctx context.Context) (map[string][]relayMsg, map[string]relayLaterSend, error) {
@@ -96,14 +102,16 @@ func (s *Service) loadRelayLaterLocked(ctx context.Context, rs *relayState, rev 
 			if err != nil {
 				return nil, nil, err
 			}
+			casLater, casSends = keptwatch.MergeLoadedLater(casLater, casSends, committed.Later, committed.LaterSends, relayMsgLaterID)
+			committed.Later, committed.LaterSends = nil, nil
 			*rs = committed
 			*rev = s.relays.rev
-			return committed.Later, committed.LaterSends, nil
+			return nil, nil, nil
 		}, s.observeStoreWriteErr, s.logf)
 	if !ok {
 		return false
 	}
-	rs.Later, rs.LaterSends = later, sends
+	rs.Later, rs.LaterSends = keptwatch.MergeLoadedLater(later, sends, casLater, casSends, relayMsgLaterID)
 	return true
 }
 

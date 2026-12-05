@@ -388,6 +388,78 @@ func TestLoadAndMigrateLosslessIdempotentAndCrashSafe(t *testing.T) {
 	})
 }
 
+func TestImportLegacyAndMergeLoadedLater(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	idOf := func(m testItem) int64 { return m.ID }
+	sendAt := func(s testSend) time.Time { return s.At }
+
+	ms := newMemLaterStore()
+	seedRow, err := encodeTestItem("conv1", testItem{From: "lead", Tool: "conversation_send", Text: "already-in-table", QueuedAt: now}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedID, err := ms.AppendRelayLater(ctx, seedRow, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	curLater := map[string][]testItem{
+		"conv1": {{ID: seedID, From: "lead", Tool: "conversation_send", Text: "already-in-table", QueuedAt: now}},
+	}
+	curSends := map[string]testSend{
+		CarryKey("conv1", "existing"): {At: now, Text: "keep-existing"},
+	}
+	legacyLater := map[string][]testItem{
+		"conv1": {{From: "lead", Tool: "conversation_send", Text: "from-old-manager", QueuedAt: now}},
+		"conv2": {{From: "lead", Tool: "conversation_send", Text: "other-conv", QueuedAt: now}},
+	}
+	legacySends := map[string]testSend{
+		CarryKey("conv1", "existing"): {At: now.Add(time.Minute), Text: "must-not-overwrite"},
+		CarryKey("conv2", "old-once"): {At: now, Text: "from-old-send"},
+	}
+
+	// 1. Fail-closed on importer write error without mutating input maps.
+	ms.failImport = errors.New("db write error")
+	if _, _, err := ImportLegacy(ctx, ms, legacyLater, legacySends, curLater, curSends,
+		idOf, decodeTestItem, encodeTestItem, sendAt, 24*time.Hour, 7*24*time.Hour, nil, nil); err == nil {
+		t.Fatal("expected ImportLegacy to fail closed on store error")
+	}
+	if len(curLater["conv1"]) != 1 || len(curSends) != 1 {
+		t.Fatalf("failed ImportLegacy mutated inputs: later=%+v sends=%+v", curLater, curSends)
+	}
+	ms.failImport = nil
+
+	// 2. Successful import assigns positive row IDs, preserves existing entries, and does not mutate caller maps.
+	mergedLater, mergedSends, err := ImportLegacy(ctx, ms, legacyLater, legacySends, curLater, curSends,
+		idOf, decodeTestItem, encodeTestItem, sendAt, 24*time.Hour, 7*24*time.Hour, nil, nil)
+	if err != nil {
+		t.Fatalf("ImportLegacy: %v", err)
+	}
+	if len(curLater["conv1"]) != 1 || len(curSends) != 1 {
+		t.Fatalf("ImportLegacy mutated caller input maps: later=%+v sends=%+v", curLater, curSends)
+	}
+	if len(mergedLater["conv1"]) != 2 || mergedLater["conv1"][0].ID != seedID || mergedLater["conv1"][1].ID <= 0 {
+		t.Fatalf("conv1 merge missing positive ID: %+v", mergedLater["conv1"])
+	}
+	if len(mergedLater["conv2"]) != 1 || mergedLater["conv2"][0].ID <= 0 {
+		t.Fatalf("conv2 merge missing positive ID: %+v", mergedLater["conv2"])
+	}
+	if mergedSends[CarryKey("conv1", "existing")].Text != "keep-existing" || mergedSends[CarryKey("conv2", "old-once")].Text != "from-old-send" {
+		t.Fatalf("sends merge mismatch: %+v", mergedSends)
+	}
+
+	// 3. Re-importing the same legacy payload is idempotent and deduplicates by row ID.
+	reMergedLater, reMergedSends, err := ImportLegacy(ctx, ms, legacyLater, legacySends, mergedLater, mergedSends,
+		idOf, decodeTestItem, encodeTestItem, sendAt, 24*time.Hour, 7*24*time.Hour, nil, nil)
+	if err != nil {
+		t.Fatalf("re-ImportLegacy: %v", err)
+	}
+	if len(reMergedLater["conv1"]) != 2 || len(reMergedLater["conv2"]) != 1 || len(reMergedSends) != 2 || len(ms.items) != 3 {
+		t.Fatalf("re-import duplicated entries: conv1=%d conv2=%d sends=%d dbItems=%d",
+			len(reMergedLater["conv1"]), len(reMergedLater["conv2"]), len(reMergedSends), len(ms.items))
+	}
+}
+
 func TestApplyQuotaExternalSubQuotaIsolationAndOverflow(t *testing.T) {
 	isExt := func(m testItem) bool { return m.Tool == "external_quiet_note" }
 	idOf := func(m testItem) int64 { return m.ID }
