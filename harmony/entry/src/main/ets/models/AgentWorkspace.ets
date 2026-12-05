@@ -1074,7 +1074,7 @@ export class AgentWorkspace {
           this.terminalCloseOffers = next;
           this.lastCloseMessage = offer.message;
         } else {
-          this.lastCloseMessage = refusal ? refusal.message : '';
+          this.lastCloseMessage = refusal ? (refusal.message || 'occupied_close_plain_refusal') : '';
           this.fail(failure as Error);
         }
       }

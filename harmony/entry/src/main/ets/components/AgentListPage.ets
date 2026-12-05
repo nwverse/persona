@@ -821,26 +821,34 @@ export struct AgentListPage {
       } } });
   }
 
+  private presentOccupiedCloseOffer(row: ResourceRow, offer: OccupiedTerminalOffer): void {
+    this.wtCleanupRow = row;
+    this.wtCleanupAction = 'close';
+    this.wtCleanupStatus = undefined;
+    this.wtCleanupRemove = false;
+    this.wtCleanupDeleteBranch = false;
+    this.wtCleanupConfirmedLoss = false;
+    this.wtCleanupOccupiedOffer = offer;
+    this.wtCleanupError = '';
+    this.wtCleanupBusy = false;
+    this.wtCleanupSessionEnded = false;
+    this.wtCleanupOpen = true;
+  }
+
   private async executeQuickClose(row: ResourceRow): Promise<void> {
     const done = await this.workspace.close(row);
     if (done) return;
     const offer = this.workspace.terminalCloseOfferFor(row);
     if (offer) {
-      this.wtCleanupRow = row;
-      this.wtCleanupAction = 'close';
-      this.wtCleanupStatus = undefined;
-      this.wtCleanupRemove = false;
-      this.wtCleanupDeleteBranch = false;
-      this.wtCleanupConfirmedLoss = false;
-      this.wtCleanupOccupiedOffer = offer;
-      this.wtCleanupError = '';
-      this.wtCleanupBusy = false;
-      this.wtCleanupSessionEnded = false;
-      this.wtCleanupOpen = true;
+      this.presentOccupiedCloseOffer(row, offer);
       return;
     }
     const refusalMsg = this.workspace.lastCloseErrorMessage();
-    if (refusalMsg) toastCenter.error(refusalMsg);
+    if (refusalMsg) {
+      toastCenter.error(trError(refusalMsg));
+    } else if (this.workspace.error) {
+      toastCenter.error(trError(this.workspace.error));
+    }
   }
 
   private occupiedConsequenceText(offer: OccupiedTerminalOffer): string {
@@ -931,7 +939,8 @@ export struct AgentListPage {
             this.wtCleanupError = '';
           } else {
             this.wtCleanupOccupiedOffer = undefined;
-            this.wtCleanupError = this.workspace.lastCloseErrorMessage() || trError(this.workspace.error || 'failed');
+            const plainMsg = this.workspace.lastCloseErrorMessage();
+            this.wtCleanupError = plainMsg ? trError(plainMsg) : trError(this.workspace.error || 'failed');
           }
           return;
         }
@@ -1488,15 +1497,36 @@ export struct AgentListPage {
     if (!targets.length || this.batchBusy) return;
     this.batchBusy = true;
     let archived = 0;
+    let firstOfferRow: ResourceRow | undefined = undefined;
+    let firstOffer: OccupiedTerminalOffer | undefined = undefined;
+    let firstError: string = '';
     try {
       for (const row of targets) {
         const ok = await this.workspace.close(row);
-        if (ok) archived++;
+        if (ok) {
+          archived++;
+          continue;
+        }
+        const offer = this.workspace.terminalCloseOfferFor(row);
+        if (offer && !firstOffer) {
+          firstOffer = offer;
+          firstOfferRow = row;
+        }
+        const rawErr = this.workspace.lastCloseErrorMessage() || this.workspace.error;
+        if (!firstError && rawErr) {
+          firstError = trError(rawErr);
+        }
       }
       if (archived > 0) {
         Haptics.success();
         toastCenter.success(tr('batch_toast_agents_archived').replace('{count}', String(archived)));
         this.batchSelection = exitBatchSelection();
+      }
+      if (firstOffer && firstOfferRow) {
+        if (archived === 0) this.batchSelection = exitBatchSelection();
+        this.presentOccupiedCloseOffer(firstOfferRow, firstOffer);
+      } else if (firstError) {
+        toastCenter.error(firstError);
       }
     } finally {
       this.batchBusy = false;

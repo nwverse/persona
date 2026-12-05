@@ -516,11 +516,27 @@ test('5. HubRepository preserves 409 flat fields and sends terminal_token; Agent
   assert.equal(ws.terminalCloseOfferFor(row), undefined);
   assert.ok(listCalls >= 1);
 
-  // Plain 409 without close_token -> no override offer
+  // Plain 409 without close_token (with message) -> no override offer, preserves message
   mode = 'plain_409';
   assert.equal(await ws.close(row), false);
   assert.equal(ws.terminalCloseOfferFor(row), undefined);
   assert.equal(ws.lastCloseErrorMessage(), 'Uncertain terminal.');
+
+  // Plain 409 without close_token AND without user_message -> falls back to occupied_close_plain_refusal key
+  const plainEmptyTransport = {
+    async request() {
+      throw new HttpFailure(409, 'agent_busy', false, false, '', '', '', '', '', JSON.stringify({
+        code: 'agent_busy',
+        reason: 'terminal_changed'
+      }));
+    },
+    close() {}
+  };
+  const emptyRepo = new HubRepository({ hubId: 'h1', managerId: 'm1', baseUrl: 'https://hub.example/' }, undefined, () => {}, 'm1', plainEmptyTransport);
+  fakeClient.repo = () => emptyRepo;
+  assert.equal(await ws.close(row), false);
+  assert.equal(ws.terminalCloseOfferFor(row), undefined);
+  assert.equal(ws.lastCloseErrorMessage(), 'occupied_close_plain_refusal');
   ws.hide();
 });
 
@@ -587,10 +603,16 @@ test('8. MachineLimitSheet and problem/close UI wiring satisfy 4-Morph, a11y, ze
   const foldSrc = readEts('components/FoldInspectorPanel.ets');
   assert.match(foldSrc, /MachineLimitSheet\(/);
   assert.match(foldSrc, /MachineAlertChips\(/);
+  assert.match(foldSrc, /ForEach\(this\.orderedMachineRows\(\)[\s\S]*this\.machineCardKey\(machine\)/);
+  assert.match(foldSrc, /private machineCardKey\(machine: ResourceRow\): string[\s\S]*alertSig/);
+  assert.equal(/JSON\.stringify/.test(foldSrc.slice(foldSrc.indexOf('private machineCardKey('), foldSrc.indexOf('private machineHardwareCaption('))), false);
 
   const agentListSrc = readEts('components/AgentListPage.ets');
   assert.match(agentListSrc, /occupied_close_anyway/);
   assert.match(agentListSrc, /wtCleanupOccupiedOffer/);
   assert.match(agentListSrc, /agents\.close\.occupied\.error/);
   assert.match(agentListSrc, /agents\.close\.occupied\.note/);
+  assert.match(agentListSrc, /private async executeQuickClose[\s\S]*trError\(refusalMsg\)/);
+  assert.match(agentListSrc, /private async submitWorktreeCleanup[\s\S]*trError\(plainMsg\)/);
+  assert.match(agentListSrc, /private async runAgentBatchArchive[\s\S]*presentOccupiedCloseOffer\(firstOfferRow, firstOffer\)[\s\S]*toastCenter\.error\(firstError\)/);
 });

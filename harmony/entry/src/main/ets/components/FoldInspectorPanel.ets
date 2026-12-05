@@ -450,6 +450,24 @@ export struct FoldInspectorPanel {
     }
   }
 
+  private machineCardKey(machine: ResourceRow): string {
+    const key = machineKey(machine.group, machine.manager, machine.id);
+    const reading = this.machineReadings.get(key);
+    const alerts = this.machineAlertsFor(machine);
+    const alertSig = alerts.map((a: MachineAlert): string =>
+      a.kind + ':' + String(a.severity) + ':' +
+      (a.problem ? String(a.problem.used) + '/' + String(a.problem.limit) + ':' + a.problem.culprit : '')
+    ).join('|');
+    const summary = this.machineSummary(machine);
+    const cpu = reading ? String(Wire.number(reading.latest, 'cpu', -1)) : '-';
+    const load = reading ? String(Wire.number(reading.latest, 'load', -1)) : '-';
+    const gpus = this.machineGpuList(machine).map((g: MachineGpuReading): string =>
+      String(g.index) + ':' + String(g.utilizationPercent) + ':' + String(g.memoryUsedBytes) + ':' + String(g.tempC)
+    ).join(',');
+    return machine.key() + ':' + machine.raw + ':' + String(summary.needsYou) + ':' + String(summary.working) +
+      ':' + cpu + ':' + load + ':' + alertSig + ':' + gpus;
+  }
+
   private machineHardwareCaption(machine: ResourceRow): string {
     const key = machineKey(machine.group, machine.manager, machine.id);
     const reading = this.machineReadings.get(key);
@@ -1517,7 +1535,7 @@ export struct FoldInspectorPanel {
                 .backgroundColor(Colors.control)
                 .borderRadius(Tokens.radiusControl)
                 .id('fold.workbench.machine.' + machine.id)
-              }, (machine: ResourceRow) => machine.key() + ':' + machine.raw)
+              }, (machine: ResourceRow) => this.machineCardKey(machine))
             }.width('100%')
           }
         }
