@@ -39,8 +39,9 @@ var larkDocsTimeout = 30 * time.Second
 var larkDocsProbeEvery = 10 * time.Minute
 
 const (
-	larkDocsMaxNodes = 20000 // the reader stops at 10 000 blocks; a node is at most one block
-	larkDocsMaxDepth = 32    // the readers refuse a tree past 40 levels
+	larkDocsMaxNodes  = 20000 // every node, the text runs too: what one answer carries
+	larkDocsMaxBlocks = 9000  // block-level nodes: the Android reader refuses a tree past 10 000 (parseLarkDocument)
+	larkDocsMaxDepth  = 32    // the readers refuse a tree past 40 levels
 )
 
 var (
@@ -349,8 +350,9 @@ func larkDocsTree(content, origin string) (title string, root *larkDocsNode, par
 }
 
 type larkDocsConv struct {
-	nodes int
-	cut   bool
+	nodes      int
+	blockCount int
+	cut        bool
 	// origin is the read document's scheme and host, which a reference to another document links on.
 	origin string
 }
@@ -375,6 +377,20 @@ func (c *larkDocsConv) room() bool {
 		return false
 	}
 	c.nodes++
+	return true
+}
+
+// roomBlock counts one more block-level node (a node of its own for the readers, unlike a text run), false (and the
+// tree partial) past either limit.
+func (c *larkDocsConv) roomBlock() bool {
+	if c.blockCount >= larkDocsMaxBlocks {
+		c.cut = true
+		return false
+	}
+	if !c.room() {
+		return false
+	}
+	c.blockCount++
 	return true
 }
 
@@ -417,7 +433,7 @@ func (c *larkDocsConv) paragraph(inline []any, depth int) *larkDocsNode {
 			empty = false
 		}
 	}
-	if empty || !c.room() {
+	if empty || !c.roomBlock() {
 		return nil
 	}
 	return &larkDocsNode{Type: "paragraph", Content: content}
@@ -432,7 +448,7 @@ func (c *larkDocsConv) block(e *larkDocsElement, depth int) []*larkDocsNode {
 		return nil
 	}
 	container := func(typ string, attrs map[string]any) []*larkDocsNode {
-		if !c.room() {
+		if !c.roomBlock() {
 			return nil
 		}
 		return []*larkDocsNode{{Type: typ, Attrs: attrs, Content: c.blocks(e.children, depth+1)}}
@@ -446,12 +462,12 @@ func (c *larkDocsConv) block(e *larkDocsElement, depth int) []*larkDocsNode {
 	case "h1", "h2", "h3", "h4", "h5", "h6", "h7", "h8", "h9":
 		level, _ := strconv.Atoi(e.name[1:])
 		content := c.inline(e.children, nil, depth)
-		if len(content) == 0 || !c.room() {
+		if len(content) == 0 || !c.roomBlock() {
 			return nil
 		}
 		return []*larkDocsNode{{Type: "heading", Attrs: map[string]any{"level": min(level, 6)}, Content: content}}
 	case "ul", "ol":
-		if !c.room() {
+		if !c.roomBlock() {
 			return nil
 		}
 		list := &larkDocsNode{Type: "bulletList"}
@@ -468,7 +484,7 @@ func (c *larkDocsConv) block(e *larkDocsElement, depth int) []*larkDocsNode {
 					list.Attrs["start"] = n
 				}
 			}
-			if !c.room() {
+			if !c.roomBlock() {
 				break
 			}
 			list.Content = append(list.Content, &larkDocsNode{Type: "listItem", Content: c.blocks(li.children, depth+2)})
@@ -493,19 +509,19 @@ func (c *larkDocsConv) block(e *larkDocsElement, depth int) []*larkDocsNode {
 	case "column":
 		return container("column", nil)
 	case "table":
-		if !c.room() {
+		if !c.roomBlock() {
 			return nil
 		}
 		table := &larkDocsNode{Type: "table"}
 		c.tableRows(e, table, depth+1)
 		return []*larkDocsNode{table}
 	case "hr":
-		if !c.room() {
+		if !c.roomBlock() {
 			return nil
 		}
 		return []*larkDocsNode{{Type: "horizontalRule"}}
 	case "pre":
-		if !c.room() {
+		if !c.roomBlock() {
 			return nil
 		}
 		lang := firstNonEmpty(e.attr("lang"), e.attr("language"))
@@ -521,7 +537,7 @@ func (c *larkDocsConv) block(e *larkDocsElement, depth int) []*larkDocsNode {
 		return []*larkDocsNode{n}
 	case "img", "image":
 		// The picture itself is the gateway's media route, which lark-cli has no part of: the readers show the caption.
-		if !c.room() {
+		if !c.roomBlock() {
 			return nil
 		}
 		return []*larkDocsNode{{Type: "image", Attrs: map[string]any{"caption": e.attr("caption"), "alt": e.attr("alt")}}}
@@ -531,7 +547,7 @@ func (c *larkDocsConv) block(e *larkDocsElement, depth int) []*larkDocsNode {
 		return c.blocks(e.children, depth)
 	}
 	// Anything else (a whiteboard, a sheet, a Base, a synced block): its text, which the readers show as unsupported.
-	if !c.room() {
+	if !c.roomBlock() {
 		return nil
 	}
 	n := &larkDocsNode{Type: e.name}
@@ -552,13 +568,13 @@ func (c *larkDocsConv) tableRows(e *larkDocsElement, table *larkDocsNode, depth 
 		case "thead", "tbody", "tfoot":
 			c.tableRows(el, table, depth)
 		case "tr":
-			if !c.room() {
+			if !c.roomBlock() {
 				return
 			}
 			row := &larkDocsNode{Type: "tableRow"}
 			for _, cell := range el.children {
 				td, ok := cell.(*larkDocsElement)
-				if !ok || (td.name != "td" && td.name != "th") || !c.room() {
+				if !ok || (td.name != "td" && td.name != "th") || !c.roomBlock() {
 					continue
 				}
 				typ := "tableCell"

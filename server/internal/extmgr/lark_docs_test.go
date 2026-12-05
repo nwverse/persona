@@ -106,12 +106,17 @@ func TestLarkDocsTreeConvertsDocxXML(t *testing.T) {
 }
 
 func TestLarkDocsTreeStopsAtTheReadersLimits(t *testing.T) {
-	_, root, partial, err := larkDocsTree(strings.Repeat("<p>x</p>", larkDocsMaxNodes), "")
-	if err != nil || !partial || len(root.Content) >= larkDocsMaxNodes {
-		t.Fatalf("partial %v, %d blocks, err %v", partial, len(root.Content), err)
+	// Paragraphs (a block and a text run each) and dividers (a block alone): either way the tree stays within the
+	// Android reader's 10 000 blocks (parseLarkDocument), cut and marked partial, so the reader shows what came.
+	for _, xml := range []string{strings.Repeat("<p>x</p>", larkDocsMaxNodes), strings.Repeat("<hr/>", larkDocsMaxNodes)} {
+		_, root, partial, err := larkDocsTree(xml, "")
+		// The document root is a block for the reader too.
+		if blocks := larkDocsBlocks(root); err != nil || !partial || blocks != larkDocsMaxBlocks+1 || blocks > 10000 {
+			t.Fatalf("%s…: partial %v, %d blocks, err %v", xml[:8], partial, blocks, err)
+		}
 	}
 	deep := strings.Repeat("<blockquote>", 100) + "<p>bottom</p>" + strings.Repeat("</blockquote>", 100)
-	_, root, _, err = larkDocsTree(deep, "")
+	_, root, _, err := larkDocsTree(deep, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,6 +126,27 @@ func TestLarkDocsTreeStopsAtTheReadersLimits(t *testing.T) {
 	}
 	if depth > larkDocsMaxDepth+3 || !strings.Contains(string(larkDocsJSON(root)), "bottom") {
 		t.Fatalf("depth %d: %s", depth, larkDocsJSON(root))
+	}
+}
+
+// larkDocsBlocks counts the nodes the Android reader visits as blocks: all but text runs, mentions and line breaks.
+func larkDocsBlocks(n *larkDocsNode) int {
+	count := 0
+	if n.Type != "text" && n.Type != "mention" && n.Type != "hardBreak" {
+		count = 1
+	}
+	for _, ch := range n.Content {
+		count += larkDocsBlocks(ch)
+	}
+	return count
+}
+
+func TestLarkDocsTreeKeepsALineThatIsOnlyAMention(t *testing.T) {
+	_, root, _, err := larkDocsTree(`<p><cite type="user" user-id="ou_1" user-name="Example Person"></cite></p>`+
+		`<p><cite doc-id="D1" file-type="docx" title="Other doc" type="doc"></cite></p>`, "https://example.feishu.cn")
+	if err != nil || len(root.Content) != 2 || root.Content[0].Content[0].Attrs["kind"] != "user" ||
+		root.Content[1].Content[0].Attrs["kind"] != "doc" {
+		t.Fatalf("%s %v", larkDocsJSON(root), err)
 	}
 }
 
