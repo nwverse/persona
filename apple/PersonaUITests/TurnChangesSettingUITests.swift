@@ -104,7 +104,7 @@ final class TurnChangesSettingUITests: XCTestCase {
         XCTAssertEqual(toggle.value as? String, "0", "off by default")
         XCTAssertTrue(toggle.isEnabled)
         try shot(app, "settings-off")
-        (toggle.switches.firstMatch.exists ? toggle.switches.firstMatch : toggle).tap()
+        toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap() // the switch, not the label
         let on = expectation(for: NSPredicate(format: "value == '1'"), evaluatedWith: toggle)
         XCTAssertEqual(XCTWaiter.wait(for: [on], timeout: 15), .completed, "the switch did not turn on")
         try await hubShows(true)

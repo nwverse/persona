@@ -1,6 +1,5 @@
 """The Changed files card's switch in the mock hub (#23287; docs/protocol/protocol.md "Changed files after each reply"),
-a domain of scripts/mock/mock_domains.py: GET and PUT /api/v1/agents/turn-changes/settings, and the
-turn_changes_settings push after a save.
+a domain of scripts/mock/mock_domains.py: GET and PUT /api/v1/agents/turn-changes/settings (the hub pushes nothing).
 
 MOCK_TURN_CHANGES=on starts with the card on; =off with it off; =old plays a hub from before the switch (both routes
 404). With any of them, the finished blog migration (BLOG) edits three files before its answer, so its chat has a card
@@ -38,7 +37,6 @@ def save(h, req):
         return h.send_json({"error": "Send whether the Changed files card shows (shown: true or false)."}, 400)
     if not (body.get("only_if_unset") is True and STATE["configured"]):
         STATE.update(shown=shown, configured=True)
-    HUB.broadcast({"type": "turn_changes_settings", "shown": STATE["shown"]})
     return answer(h)
 
 
