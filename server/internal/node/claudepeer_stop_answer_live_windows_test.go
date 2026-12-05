@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -85,12 +86,16 @@ func TestClaudeOutsideStopAnswerLiveWindows(t *testing.T) {
 	// the stand-in model about each tool call.
 	c := openLiveArgv(t, work, env, claude, "--permission-mode", "default")
 	defer func() {
+		if t.Failed() { // what the claude showed when a wait ran out
+			t.Logf("the screen at the end:\n%s", lastScreenLines(c.screen(), 24))
+		}
 		c.close()
 		t.Logf("closed the throwaway claude's console (pid %d)", c.pid)
 	}()
 
 	// The claude comes up with an inbox, and the node lists it as a Claude in another terminal.
 	var proc claudeProc
+	dialogs := &startupDialogs{}
 	waitWithin(t, 90*time.Second, "the throwaway claude's session file with an inbox", func() bool {
 		for _, x := range n.liveClaudes() {
 			if x.pid == int(c.pid) && x.MessagingSocketPath != "" {
@@ -98,7 +103,7 @@ func TestClaudeOutsideStopAnswerLiveWindows(t *testing.T) {
 				return true
 			}
 		}
-		answerStartupDialogs(t, c)
+		dialogs.answer(t, c)
 		return false
 	})
 	id := proc.SessionID
@@ -107,14 +112,11 @@ func TestClaudeOutsideStopAnswerLiveWindows(t *testing.T) {
 	if n.outsideSource(proc) != proto.SourceClaudeTerminal {
 		t.Fatalf("not listed as a Claude in another terminal")
 	}
-	ready := time.Now().Add(90 * time.Second)
-	for s := c.screen(); !strings.Contains(s, "for shortcuts") && !strings.Contains(s, "shift+tab to cycle"); s = c.screen() {
-		if time.Now().After(ready) {
-			t.Fatalf("no input box within 90 s; the screen:\n%s", c.screen())
-		}
-		answerStartupDialogs(t, c)
-		time.Sleep(500 * time.Millisecond)
-	}
+	waitWithin(t, 90*time.Second, "the input box", func() bool {
+		dialogs.answer(t, c)
+		s := c.screen()
+		return strings.Contains(s, "for shortcuts") || strings.Contains(s, "shift+tab to cycle")
+	})
 
 	// 1. The person at the computer asks for something that makes Claude ask a question; the phone answers its card.
 	typeLive(t, c, "persona-ask: ask me which color to use, with AskUserQuestion")
@@ -147,7 +149,9 @@ func TestClaudeOutsideStopAnswerLiveWindows(t *testing.T) {
 	typeLive(t, c, "persona-slow: write a long story")
 	slow := api.waitFor(t, c, 60*time.Second, func(r stopAskRequest) bool { return r.main && r.slow })
 	waitWithin(t, 30*time.Second, "the session busy", func() bool { return outsideStatus(n, id) == "busy" })
-	time.Sleep(2 * time.Second) // a few words of the reply on the screen
+	// Stop while the reply is being written: a few of its words have gone out (Claude Code 2.1.337 draws a streamed
+	// reply only once it ends, so the screen cannot say).
+	waitWithin(t, 30*time.Second, "a few words of the reply sent", func() bool { return slow.words.Load() >= 5 })
 	stopped := time.Now()
 	if _, err := request(t, n, "session.interrupt", map[string]any{"session_id": id}); err != nil {
 		t.Fatalf("stop: %v", err)
@@ -165,14 +169,20 @@ func TestClaudeOutsideStopAnswerLiveWindows(t *testing.T) {
 	waitIdle(t, n, c, id, "after Stop")
 	t.Logf("screen after Stop:\n%s", lastScreenLines(c.screen(), 16))
 
-	// 3. At rest, a Stop sends nothing and succeeds.
+	// 3. At rest, a Stop sends nothing and succeeds. Shown by what follows it: a prompt typed afterwards reaches the
+	// model and its turn ends, and no request since the Stop carried the stop message (one the inbox took would have
+	// started a turn of its own, or gone in with that prompt's).
 	before := api.count()
 	if _, err := request(t, n, "session.interrupt", map[string]any{"session_id": id}); err != nil {
 		t.Errorf("stop at rest: %v", err)
 	}
-	time.Sleep(3 * time.Second)
-	if api.count() != before {
-		t.Errorf("a Stop at rest reached the model")
+	typeLive(t, c, "persona-last: reply with OK")
+	api.waitFor(t, c, 60*time.Second, func(r stopAskRequest) bool { return r.main && strings.Contains(r.prompt, "persona-last") })
+	waitIdle(t, n, c, id, "after the last prompt")
+	for _, r := range api.since(before) {
+		if strings.Contains(r.prompt, stopHead) {
+			t.Errorf("a Stop at rest reached the model: %q", lastScreenLines(r.prompt, 4))
+		}
 	}
 }
 
@@ -185,40 +195,43 @@ func outsideStatus(n *Node, id string) string {
 	return c.Status
 }
 
-// waitIdle waits up to a minute for session id to be at rest, and shows the screen when it is not.
+// waitIdle waits up to a minute for session id to be at rest (the deferred close shows the screen when it is not).
 func waitIdle(t *testing.T, n *Node, c *liveConsole, id, when string) {
 	t.Helper()
-	deadline := time.Now().Add(time.Minute)
-	for outsideStatus(n, id) != "idle" {
-		if time.Now().After(deadline) {
-			t.Fatalf("the session is not at rest %s (status %q); the screen:\n%s", when, outsideStatus(n, id), lastScreenLines(c.screen(), 20))
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
+	waitWithin(t, time.Minute, "the session at rest "+when, func() bool { return outsideStatus(n, id) == "idle" })
 }
 
-// answerStartupDialogs answers what a fresh claude may ask before its input box: the folder trust and a custom key.
-func answerStartupDialogs(t *testing.T, c *liveConsole) {
+// startupDialogs answers what a fresh claude may ask before its input box: the folder trust and a custom key. Each
+// dialog's screen is answered once: a key goes again only after the screen has changed.
+type startupDialogs struct{ answered string }
+
+func (d *startupDialogs) answer(t *testing.T, c *liveConsole) {
 	s := c.screen()
+	if s == d.answered {
+		return
+	}
 	switch {
 	case strings.Contains(s, "Do you trust the files in this folder"), strings.Contains(s, "Yes, I trust this folder"):
 		t.Logf("answering the folder trust dialog")
 		c.keys(t, "enter")
-		time.Sleep(time.Second)
+		d.answered = s
 	case strings.Contains(s, "Do you want to use this API key"):
 		t.Logf("answering the API key dialog")
 		c.keys(t, "up", "enter")
-		time.Sleep(time.Second)
+		d.answered = s
 	}
 }
 
-// typeLive types text into the console as a person would, then Enter.
+// typeLive types text into the console as a person would and presses Enter once the box shows it. The box is found by
+// the text's first word: the emulator may draw the box's spaces as its border.
 func typeLive(t *testing.T, c *liveConsole, text string) {
 	t.Helper()
+	word := strings.Fields(text)[0]
+	shown := strings.Count(c.screen(), word)
 	if _, err := c.in.WriteString(text); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(500 * time.Millisecond)
+	waitWithin(t, 10*time.Second, "the typed text in the input box", func() bool { return strings.Count(c.screen(), word) > shown })
 	c.keys(t, "enter")
 }
 
@@ -264,6 +277,7 @@ type stopAskRequest struct {
 	toolResult string // a tool result in it
 	slow       bool
 	cut        chan struct{} // closed when a slow reply's client went before its end
+	words      *atomic.Int32 // the words of a slow reply sent so far
 }
 
 func newStopAskAPI(t *testing.T) *stopAskAPI {
@@ -277,6 +291,13 @@ func (a *stopAskAPI) count() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return len(a.reqs)
+}
+
+// since is the requests from the i-th on.
+func (a *stopAskAPI) since(i int) []stopAskRequest {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]stopAskRequest(nil), a.reqs[min(i, len(a.reqs)):]...)
 }
 
 // waitFor waits for a request ok accepts and returns it.
@@ -330,7 +351,7 @@ func (a *stopAskAPI) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	raw, _ := io.ReadAll(r.Body)
 	_ = json.Unmarshal(raw, &body)
-	req := stopAskRequest{at: time.Now(), cut: make(chan struct{})}
+	req := stopAskRequest{at: time.Now(), cut: make(chan struct{}), words: &atomic.Int32{}}
 	for _, tool := range body.Tools {
 		req.main = req.main || tool.Name == askTool
 	}
@@ -428,6 +449,7 @@ func (a *stopAskAPI) serve(w http.ResponseWriter, r *http.Request) {
 				close(req.cut)
 				return
 			}
+			req.words.Add(1)
 		}
 		send("content_block_stop", map[string]any{"type": "content_block_stop", "index": 0})
 	default:
