@@ -492,4 +492,39 @@ struct ExtensionV14Tests {
         #expect(try ExtensionV14Expr.evaluate(.object(["$expr": .array([.string("get"), .string("arr"), .number(1.9)])]), model: model) == .string("b"))
         #expect(try ExtensionV14Expr.evaluate(.object(["$expr": .array([.string("index"), .array([.string("get"), .string("arr")]), .number(-0.5)])]), model: model) == .string("a"))
     }
+
+    @Test func roundOperatorUsesHalfAwayFromZeroMatchingGoMathRound() throws {
+        func evalRound(_ args: [JSONValue]) throws -> JSONValue {
+            try ExtensionV14Expr.evaluate(.object(["$expr": .array([.string("round")] + args)]), model: [:])
+        }
+
+        #expect(try evalRound([.number(2.5)]) == .number(3))
+        #expect(try evalRound([.number(-2.5)]) == .number(-3))
+        #expect(try evalRound([.number(0.25), .number(1)]) == .number(0.3))
+        #expect(try evalRound([.number(-0.25), .number(1)]) == .number(-0.3))
+    }
+
+    @Test func streamProtocol2PatchItemValidatesAndNormalizesComponentKey() throws {
+        var reducer = ExtensionSurfaceStreamReducer(surfaceID: "surf_key")
+        try reducer.applyJSON(Data(#"{"op":"surface_begin","protocol":2,"surface_id":"surf_key","seq":1,"ui_version":14,"fallback":"Key test","model":{"count":7}}"#.utf8))
+        try reducer.applyJSON(Data(#"{"op":"patch_section","protocol":2,"surface_id":"surf_key","seq":2,"section_key":"main","title":"Main"}"#.utf8))
+
+        // Conflicting embedded item.key must fail with .itemKeyMismatch without advancing seq.
+        #expect(throws: ExtensionSurfaceStreamError.itemKeyMismatch(expected: "expected_k", got: "other_k")) {
+            try reducer.applyJSON(Data(#"{"op":"patch_item","protocol":2,"surface_id":"surf_key","seq":3,"section_key":"main","item_key":"expected_k","item":{"type":"text","key":"other_k","text":"bad"}}"#.utf8))
+        }
+        #expect(reducer.lastSeq == 2)
+        #expect(reducer.sections[0].items.isEmpty)
+
+        // Omitting embedded item.key normalizes component.key to item_key so keyed $expr bindings resolve.
+        try reducer.applyJSON(Data(#"{"op":"patch_item","protocol":2,"surface_id":"surf_key","seq":3,"section_key":"main","item_key":"headline","item":{"type":"text","text":{"$expr":["fmt","Count={0}",["get","count"]]}}}"#.utf8))
+        let view = reducer.buildView()
+        guard case .text(let headline)? = view.sections.first?.items.first else {
+            Issue.record("Expected normalized text component in main section")
+            return
+        }
+        #expect(headline.key == "headline")
+        let expr = try #require(reducer.bindings.binding(componentKey: headline.key, field: "text"))
+        #expect(ExtensionV14Expr.evalString(expr, model: reducer.model) == "Count=7")
+    }
 }

@@ -259,28 +259,26 @@ public nonisolated struct ExtensionSurfaceStreamReducer: Equatable, Sendable {
             guard !f.sectionKey.isEmpty else { throw .missingKey("section_key") }
             guard !f.itemKey.isEmpty else { throw .missingKey("item_key") }
 
-            var secIdx = sections.firstIndex { $0.key == f.sectionKey }
-            if secIdx == nil {
-                if f.remove == true {
-                    lastSeq = f.seq
-                    return
-                }
-                sections.append(SectionSlot(key: f.sectionKey, title: nil, footer: nil, items: []))
-                secIdx = sections.count - 1
-            }
-            guard let sIdx = secIdx else { return }
-            let itemIdx = sections[sIdx].items.firstIndex { $0.key == f.itemKey }
             if f.remove == true {
-                if let itemIdx { sections[sIdx].items.remove(at: itemIdx) }
+                if let sIdx = sections.firstIndex(where: { $0.key == f.sectionKey }),
+                   let itemIdx = sections[sIdx].items.firstIndex(where: { $0.key == f.itemKey }) {
+                    sections[sIdx].items.remove(at: itemIdx)
+                }
                 bindings.keyedBindings.removeValue(forKey: f.itemKey)
                 bindings.keyedSubItemBindings.removeValue(forKey: f.itemKey)
                 lastSeq = f.seq
                 return
             }
-            guard let item = f.item else { throw .missingItem }
-            if case .unknown = item {
-                throw .unknownOp(item.type)
+            guard let rawItem = f.item else { throw .missingItem }
+            let item = try Self.normalizeComponentKey(rawItem, expectedKey: f.itemKey)
+
+            var secIdx = sections.firstIndex { $0.key == f.sectionKey }
+            if secIdx == nil {
+                sections.append(SectionSlot(key: f.sectionKey, title: nil, footer: nil, items: []))
+                secIdx = sections.count - 1
             }
+            guard let sIdx = secIdx else { return }
+            let itemIdx = sections[sIdx].items.firstIndex { $0.key == f.itemKey }
             let entry = (key: f.itemKey, component: item)
             if let itemIdx {
                 if let before = f.beforeItem, !before.isEmpty, before != f.itemKey,
@@ -383,6 +381,58 @@ public nonisolated struct ExtensionSurfaceStreamReducer: Equatable, Sendable {
         committedView = nil
         abortReason = reason
         if seq > lastSeq { lastSeq = seq }
+    }
+
+    /// Validates that any embedded component `key` matches `expectedKey` and normalizes missing/empty keys
+    /// to `expectedKey` (mirroring Go `sdk/go/wire/surfacestream.go`), keeping keyed `$expr` bindings consistent.
+    private static func normalizeComponentKey(
+        _ component: ExtensionComponent,
+        expectedKey: String
+    ) throws(ExtensionSurfaceStreamError) -> ExtensionComponent {
+        func checked(_ existing: String?) throws(ExtensionSurfaceStreamError) -> String {
+            if let existing, !existing.isEmpty, existing != expectedKey {
+                throw .itemKeyMismatch(expected: expectedKey, got: existing)
+            }
+            return expectedKey
+        }
+        switch component {
+        case .text(var c): c.key = try checked(c.key); return .text(c)
+        case .metric(var c): c.key = try checked(c.key); return .metric(c)
+        case .progress(var c): c.key = try checked(c.key); return .progress(c)
+        case .row(var c): c.key = try checked(c.key); return .row(c)
+        case .button(var c): c.key = try checked(c.key); return .button(c)
+        case .link(var c): c.key = try checked(c.key); return .link(c)
+        case .field(var c): c.key = try checked(c.key); return .field(c)
+        case .divider(var c): c.key = try checked(c.key); return .divider(c)
+        case .chart(var c): c.key = try checked(c.key); return .chart(c)
+        case .statGrid(var c): c.key = try checked(c.key); return .statGrid(c)
+        case .segmented(var c): c.key = try checked(c.key); return .segmented(c)
+        case .markdown(var c): c.key = try checked(c.key); return .markdown(c)
+        case .table(var c): c.key = try checked(c.key); return .table(c)
+        case .empty(var c): c.key = try checked(c.key); return .empty(c)
+        case .loading(var c): c.key = try checked(c.key); return .loading(c)
+        case .html(var c): c.key = try checked(c.key); return .html(c)
+        case .header(var c): c.key = try checked(c.key); return .header(c)
+        case .breadcrumb(var c): c.key = try checked(c.key); return .breadcrumb(c)
+        case .fileTree(var c): c.key = try checked(c.key); return .fileTree(c)
+        case .code(var c): c.key = try checked(c.key); return .code(c)
+        case .diff(var c): c.key = try checked(c.key); return .diff(c)
+        case .commentThread(var c): c.key = try checked(c.key); return .commentThread(c)
+        case .composer(var c): c.key = try checked(c.key); return .composer(c)
+        case .image(var c): c.key = try checked(c.key); return .image(c)
+        case .grid(var c): c.key = try checked(c.key); return .grid(c)
+        case .carousel(var c): c.key = try checked(c.key); return .carousel(c)
+        case .graph(var c): c.key = try checked(c.key); return .graph(c)
+        case .scene(var c): c.key = try checked(c.key); return .scene(c)
+        case .map(var c): c.key = try checked(c.key); return .map(c)
+        case .cellStrip(var c): c.key = try checked(c.key); return .cellStrip(c)
+        case .matrixGrid(var c): c.key = try checked(c.key); return .matrixGrid(c)
+        case .diagram(var c): c.key = try checked(c.key); return .diagram(c)
+        case .formula(var c): c.key = try checked(c.key); return .formula(c)
+        case .controlBar(var c): c.key = try checked(c.key); return .controlBar(c)
+        case .unknown(let type):
+            throw .unknownOp(type)
+        }
     }
 
     /// RFC 7396 Merge Patch subset: `.null` removes keys, nested objects merge recursively, arrays/scalars replace.

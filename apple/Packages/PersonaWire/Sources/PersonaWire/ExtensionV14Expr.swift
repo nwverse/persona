@@ -510,7 +510,7 @@ public nonisolated enum ExtensionV14Expr {
                 digits = Int(max(0, min(10, d.rounded(.towardZero))))
             }
             let factor = pow(10.0, Double(digits))
-            return finiteJSON((a * factor).rounded() / factor)
+            return finiteJSON((a * factor).rounded(.toNearestOrAwayFromZero) / factor)
 
         case ExtensionExprOp.clamp:
             guard vals.count >= 3, let v = toNumber(vals[0]), let lo = toNumber(vals[1]), let hi = toNumber(vals[2]) else {
