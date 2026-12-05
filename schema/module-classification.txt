@@ -118,6 +118,7 @@ go server/internal/assistant/fleetcount/fleetcountadapt core
 go server/internal/assistant/fleetcount/fleetcounttest core
 go server/internal/assistant/fleetview core
 go server/internal/assistant/handoffstats core
+go server/internal/assistant/histguard core
 go server/internal/assistant/inboxage core
 go server/internal/assistant/inboxoffer core
 go server/internal/assistant/inboxoffer/inboxofferadapt core
@@ -138,6 +139,7 @@ go server/internal/assistant/lifecycle core
 go server/internal/assistant/mcpdedup core
 go server/internal/assistant/memrecall core
 go server/internal/assistant/modeleval core
+go server/internal/assistant/overviewdigest core
 go server/internal/assistant/ownercard core
 go server/internal/assistant/ownerwords core
 go server/internal/assistant/ownerwords/ownerwordstest core
@@ -160,6 +162,7 @@ go server/internal/assistant/repositorystore core
 go server/internal/assistant/routinecheck core
 go server/internal/assistant/saved core
 go server/internal/assistant/schedulebackoff core
+go server/internal/assistant/schedulewatch core
 go server/internal/assistant/screencard core
 go server/internal/assistant/segmentrotate core
 go server/internal/assistant/settingcard core
@@ -186,6 +189,7 @@ go server/internal/assistant/todo/state/stateadapt core
 go server/internal/assistant/todo/statestore core
 go server/internal/assistant/todo/topology core
 go server/internal/assistant/todo/timeline core
+go server/internal/assistant/todocategory core
 go server/internal/assistant/todohandoff core
 go server/internal/assistant/turnchanges core
 go server/internal/assistant/webbundlereview core
@@ -293,6 +297,7 @@ go server/internal/mcpserver core
 go server/internal/mcptoolgolden core
 go server/internal/mcpwait core
 go server/internal/mdns core
+go server/internal/memguard core
 go server/internal/memtrim core
 go server/internal/modapi core
 go server/internal/modelhttp core
@@ -557,6 +562,7 @@ web web/src/views/machines core
 web web/src/views/messages core
 web web/src/views/overview core
 web web/src/views/overview/charts core
+web web/src/views/overview/digest core
 web web/src/views/palette core
 web web/src/views/session core
 web web/src/views/session/files core
