@@ -47,8 +47,8 @@ struct InboxHistoryAnsweredTests {
         let answers = InboxHistoryAnswered.answers(rows, pending: ["still-pending-here"])
         #expect(answers.map(\.id) == ["ix:allowed", "ix:declined", "ix:expired", "ix:cancelled", "ix:dismissed"])
         #expect(answers.map(\.outcome) == [.allowed, .declined, .expired, .cancelled, .dismissed])
-        #expect(answers[0].title == "Bash")
-        #expect(answers[0].summary == "npm run build")
+        #expect(answers[0].title == "npm run build")
+        #expect(answers[0].summary == nil)
         #expect(answers[0].destination == .conversation(machineID: "studio", sessionID: "s1"))
         #expect(answers[0].date == now - 600)
     }

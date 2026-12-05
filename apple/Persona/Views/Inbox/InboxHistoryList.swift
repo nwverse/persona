@@ -336,9 +336,10 @@ private extension InboxHistoryAnswer {
         }
     }
 
-    /// The second line: how it ended, the answer (or what it asked about), where it was answered.
+    /// The second line: how it ended, the answer, where it was answered. What it asked is the title (the question's
+    /// own text, under its header, is in the long-press).
     var detail: String {
-        [statusText, answer ?? summary, viaText].compactMap { $0 }.joined(separator: " · ")
+        [statusText, answer, viaText].compactMap { $0 }.joined(separator: " · ")
     }
 }
 

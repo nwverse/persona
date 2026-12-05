@@ -86,10 +86,11 @@ nonisolated enum InboxHistoryAnswered {
             let header = name(q)
             return (header, question.isEmpty || question == header ? nil : question)
         }
-        let tool = ix.toolName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let target = ix.permissionTarget?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !tool.isEmpty { return (tool, target?.isEmpty == false ? target : nil) }
-        return (ix.askLine(includeToolName: false) ?? "", nil)
+        // A permission: what it did (the hub's summary, else the command, path or address), not the tool's name.
+        if let target = ix.permissionTarget?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty {
+            return (target, nil)
+        }
+        return (ix.askLine(includeToolName: false) ?? ix.toolName ?? "", nil)
     }
 
     /// A question's name: its header, else its text.
