@@ -34,7 +34,7 @@ struct TodosPlacePage: View {
 
     var body: some View {
         Group {
-            if choice.v1 { TodoListView() } else { TodosView(openDetail: openDetail) }
+            if choice.v1 { TodoListView() } else { TasksKernelPlaceView(openLegacyDetail: openDetail) }
         }
         .onAppear { choice.shown() }
         #if DEBUG || PERF_SIGNPOST
