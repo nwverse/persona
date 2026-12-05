@@ -485,12 +485,18 @@ on-demand model panel, not the everyday Assistant home (#6887).
   share); that safety cap is not the old 22% cap that stopped an ordinary keyboard-sized phone at three or four lines.
   The existing phone-only full-screen editors are unchanged; their control colors and text placement were inspected,
   not redesigned in this correction.
-- Pictures and videos (iOS `mediaPicker`, `VideoAttachmentsBar`, `PasteImageChip`): + › Photos takes pictures and videos,
+- Pictures, videos, and clipboard paste (iOS `mediaPicker`, `VideoAttachmentsBar`, `ComposerPastePlaceholder`): + › Photos takes pictures and videos,
   four together. A video waits above the field as a row with the video mark, its name and, once on the computer, "size ·
-  length", and ✕. While the clipboard holds a picture not yet offered, the focused composer offers **Paste** (the accent's
-  capsule on iOS, a Secondary button on Android) and ✕ **Don't paste** at its top, once per copy; the field itself pastes
-  only text, while Android hardware `Ctrl+V` / `Meta+V` pastes a clipboard picture when present and otherwise passes through
-  to text paste. Android: the video row and the Paste chip in every style (`ComposerPaste.kt`).
+  length", and ✕. On iOS (#23470), there is no standalone paste banner above the composer: while the focused input field is
+  empty and the clipboard holds unconsumed content (detected solely through prompt-free `hasImages` / `hasStrings` / `hasURLs`
+  metadata off the main actor, with no passive content reads), the placeholder position shows a single muted inline row backed
+  by a surface-tinted system `PasteButton` (so one tap grants OS paste consent with no "Allow Paste?" alert) — "Paste
+  clipboard" for text/URLs, or a miniature photo badge + "Paste image" for images — with no background bar or close button,
+  across `ShellComposerBar`, `ComposerRow`, and `PromptComposer` (all styles including BeautifulUI). Tapping fills the text
+  or attaches the image(s) and consumes that copy; typing dismisses it immediately.
+  On Android, while the clipboard holds a picture not yet offered, the focused composer offers **Paste** (a Secondary button)
+  and ✕ **Don't paste** at its top, once per copy, and hardware `Ctrl+V` / `Meta+V` pastes a clipboard picture when present
+  and otherwise passes through to text paste (`ComposerPaste.kt`).
 - Web selection comments (#11585, #14518): selecting chat text opens a floating comment bar by the passage, or
   above the keyboard on a narrow or touch screen. Save leaves a numbered pin beside the passage. One compact
   chip above the composer lists draft comments and opens the same editor as the pin. A sent bubble folds its
@@ -652,7 +658,7 @@ on-demand model panel, not the everyday Assistant home (#6887).
 - User bubble: trailing, radius 20, padding 16 x 12, `ChatBox.user` fill in the unified layout, otherwise the theme's bubble gradient (`apple/Persona/DesignSystem/QuoteViews.swift:295-345`, `apple/Persona/Views/Chat/MessageViews.swift:151`).
 - Assistant text: unboxed in Agents chats; boxed in `ChatBox.persona` in Assistant chats. Streaming text re-parses only the tail.
 - Quotes sit above the words and jump to the original on tap.
-- A message's pictures (web `views/chat/PhotoGrid.tsx`, the owner 2026-12-02: thumbnails sized by their shape left rows of uneven heights, a hole under a short last row, and 25 pictures 1,248 px tall): one block on the user's side above the bubble that is always a rectangle. One picture keeps its shape, between 1:2 and 2:1, in a 240 px box (a 200 px square while its shape is unknown, as with `<attached_images>` paths); two side by side (130 px), three in a row, four 2 × 2, five to nine in rows of three (104 px) with the fuller rows first and every row as wide as the block (5 = 3 + 2); past nine, the ninth is dimmed under "+N" and opens the viewer there. 3 px seams, 3 px inner corners, the outer corners `--radius-card`; the block narrows with its column and keeps its shape, so it is at most 318 px tall. iOS (`SentPhotos`, `AttachedImages`: one row of squares, 140 alone) and Android still draw a row.
+- A message's pictures (web `views/chat/PhotoGrid.tsx`, the owner 2026-12-02: thumbnails sized by their shape left rows of uneven heights, a hole under a short last row, and 25 pictures 1,248 px tall): one block on the user's side above the bubble that is always a rectangle. One picture keeps its shape, between 1:2 and 2:1, in a 240 px box (a 200 px square while its shape is unknown, as with `<attached_images>` paths); two side by side (130 px), three in a row, four 2 × 2, five to nine in rows of three (104 px) with the fuller rows first and every row as wide as the block (5 = 3 + 2); past nine, the ninth is dimmed under "+N" and opens the viewer there. 3 px seams, 3 px inner corners, the outer corners `--radius-card`; the block narrows with its column and keeps its shape, so it is at most 318 px tall. iOS draws the same block with the same numbers (`apple/Persona/Views/Chat/MessagePictures.swift`, #23286): the pictures from the transcript (`SentPhotos`), the paths a message carries (`AttachedImages`) and the ones on a message being sent, no wider than a bubble can be (the bubble's 48 pt gutter on its left), the tiles' thumbnails decoded large enough to fill them; Android still draws a row.
 - Web inline references (#15410) help people reading their own messages in Assistant and Agents. A picked reference
   keeps its composer label and 14 px semantic icon in the prose. The label uses accent ink strengthened for the
   bubble's fill, with a subtle tint on hover or while open. Each reference is a focusable button that announces
