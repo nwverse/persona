@@ -30,6 +30,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -787,11 +788,56 @@ func TestIMessageModulesOffHoldsInstalledProvider(t *testing.T) {
 }
 
 // (h) module.imessage follows the approved registry row: the provider's own enabled switch and the
-// connectors/imessage contribution switch both turn the reported flag off; re-enabling restores it.
+// connectors/imessage contribution switch both turn the reported flag off; re-enabling restores it. The connector
+// toggle is redirected to the connector switch, so each flip must also push a fresh EventReport to the hub carrying
+// module.imessage with the new On value (the hub's nodes read the flag from hub_features).
 func TestIMessageProviderModuleFlagFollowsRegistry(t *testing.T) {
 	needsIMessageModule(t)
 	h, phone, _ := marketHub(t)
 	ctx := context.Background()
+	// Record the EventReports the manager pushes to its hub. Reading h.reportModules() in process only proves the
+	// derived flag; the connector-switch path must also push the changed module.imessage to the hub (the provider
+	// enable/disable path does via the registry OnChange -> sendReport, but the contribution toggle is redirected to
+	// changeConnectorSettings, which used to report only for wechat).
+	var reportMu sync.Mutex
+	var hubReports []extwire.Report
+	h.opts.Hub = &recordingHubNotify{onNotify: func(method string, params any) {
+		if method != extwire.EventReport {
+			return
+		}
+		raw, err := json.Marshal(params)
+		if err != nil {
+			return
+		}
+		var r extwire.Report
+		if json.Unmarshal(raw, &r) != nil {
+			return
+		}
+		reportMu.Lock()
+		hubReports = append(hubReports, r)
+		reportMu.Unlock()
+	}}
+	reportCount := func() int {
+		reportMu.Lock()
+		defer reportMu.Unlock()
+		return len(hubReports)
+	}
+	// waitForIMessageReport waits for a report at or after index since carrying module.imessage with On=wantOn.
+	waitForIMessageReport := func(since int, wantOn bool) {
+		t.Helper()
+		waitLong(t, fmt.Sprintf("EventReport carrying module.imessage on=%v after the connector switch", wantOn), func() bool {
+			reportMu.Lock()
+			defer reportMu.Unlock()
+			for _, r := range hubReports[since:] {
+				for _, m := range r.Modules {
+					if m.ID == "imessage" && m.On == wantOn {
+						return true
+					}
+				}
+			}
+			return false
+		})
+	}
 	key := newMarketKey(t)
 	useOfficialMarket(t, "github:example/plugins", key.text)
 	dir := imessagePackageDir(t, imessageTestVersion)
@@ -833,6 +879,9 @@ func TestIMessageProviderModuleFlagFollowsRegistry(t *testing.T) {
 	waitLong(t, "the package imessage connector for the contribution toggle", func() bool {
 		return h.connectors.Get(imessagewire.ID) != nil
 	})
+	// Snapshot the report stream so the new assertions name the reports caused by these connector toggles rather
+	// than the provider enable/disable reports earlier in the test.
+	reportsBeforeOff := reportCount()
 	code, out := call(t, h.routes(), "PUT", "/api/v1/extensions/imessage/-/contributions/connectors/imessage", phone, `{"enabled":false}`)
 	if code != 200 {
 		t.Fatalf("switch connectors/imessage off: %d %+v", code, out)
@@ -840,6 +889,8 @@ func TestIMessageProviderModuleFlagFollowsRegistry(t *testing.T) {
 	if got := flag(); got == nil || got.On {
 		t.Fatalf("switching connectors/imessage off must report imessage off: %+v", h.reportModules())
 	}
+	waitForIMessageReport(reportsBeforeOff, false)
+	reportsBeforeOn := reportCount()
 	code, out = call(t, h.routes(), "PUT", "/api/v1/extensions/imessage/-/contributions/connectors/imessage", phone, `{"enabled":true}`)
 	if code != 200 {
 		t.Fatalf("switch connectors/imessage on: %d %+v", code, out)
@@ -847,4 +898,5 @@ func TestIMessageProviderModuleFlagFollowsRegistry(t *testing.T) {
 	if got := flag(); got == nil || !got.On {
 		t.Fatalf("switching connectors/imessage back on must report imessage on: %+v", h.reportModules())
 	}
+	waitForIMessageReport(reportsBeforeOn, true)
 }

@@ -58,6 +58,21 @@ func (h *Manager) moduleProviderOn(m modapi.ExtensionModule, rec extension.Recor
 	return true
 }
 
+// moduleConnectorSwitch reports whether connector id is the own switch of a connectors/<id> contribution of a
+// host-owned module provider (today imessage -> module.imessage). Flipping that connector changes moduleProviderOn,
+// so the connector-settings path must push a fresh report to the hub, as it does for the wechat connector.
+func moduleConnectorSwitch(id string) bool {
+	for _, m := range modapi.ExtensionModules() {
+		for _, c := range m.Contributions {
+			point, cid, ok := strings.Cut(c, "/")
+			if ok && point == "connectors" && cid == id {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // approvedModuleProvider: rec is the official installation of module m. It is the extension of m's id, a package
 // installed on this machine (not the built-in, not a remote plugin installed from remote: without a package; an
 // installed package whose program is attached, Record.AttachedPackage, still is one), from a market whose spec is the
