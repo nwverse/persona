@@ -90,6 +90,9 @@ func (n *Node) listenOnce(ctx context.Context) (net.Listener, error) {
 	// of it while the file there is still it.
 	ln, fi, ok := keptView(path)
 	if !ok {
+		if err := prepareNodeSocketDir(path); err != nil {
+			return nil, err
+		}
 		_ = os.Remove(path)
 		raw, err := osproc.Listen("unix", path)
 		if err != nil {
@@ -98,6 +101,11 @@ func (n *Node) listenOnce(ctx context.Context) (net.Listener, error) {
 		// Never unlink on close: by then the path may belong to a newer node.
 		raw.(*osproc.UnixListener).SetUnlinkOnClose(false)
 		_ = os.Chmod(path, 0o600)
+		if err := verifyNodeSocketDACL(path); err != nil {
+			_ = raw.Close()
+			_ = os.Remove(path)
+			return nil, err
+		}
 		fi, _ = os.Stat(path)
 		ln = keepListener(path, raw, fi)
 	}
@@ -251,7 +259,7 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 			break
 		}
 		resp = n.handleNotify(ctx, req)
-	case "direction.create", "direction.progress": // personad create-direction / write-progress
+	case "direction.create", "direction.progress", "conversation.quiet_send": // personad create-direction / write-progress / quiet-send
 		if n.asideCaller(c) {
 			resp = map[string]any{"status": "unavailable", "error": asideScriptRefusal}
 			break
@@ -283,6 +291,10 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 	case "secret.env": // personad launch --ticket (secretenv.go)
 		resp = n.secretEnvFor(req)
 	case "mcp.tools":
+		if webBundleSessionReserved(req.SessionID) {
+			resp = map[string]any{"tools": []proto.Tool{}}
+			break
+		}
 		if req.A2AToken != "" {
 			resp = n.scopedA2AMCP(ctx, req)
 			break
@@ -336,6 +348,10 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 	case "cli.call": // personad tg: the node, not the caller, says whether it is the assistant (clicall.go)
 		resp = n.cliCall(ctx, c, req)
 	case "mcp.call":
+		if webBundleSessionReserved(req.SessionID) {
+			resp = proto.TextResult(errWebBundleReviewSession.Error(), true)
+			break
+		}
 		req.Name = compat.MCPToolIdentity(req.Name)
 		if req.A2AToken != "" {
 			resp = n.scopedA2AMCP(ctx, req)
@@ -407,7 +423,7 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 			mcpSID = n.guestMCPSessionID(sid)
 		}
 		params := map[string]any{"name": req.Name, "args": req.Args, "session_id": mcpSID,
-			"assistant": assistant, "guest": guest}
+			"assistant": assistant, "guest": guest, "op_id": mcpOpID(req.OpID)}
 		if req.Name == assistantwire.ExpandEventTool {
 			params["verified_event_caller"] = true
 		}

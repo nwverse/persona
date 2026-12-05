@@ -1,5 +1,34 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## A cache the session list sweeps must hold the whole sweep (Antigravity metadata, 2026-12-04)
+
+Every list rebuild, once a second, looks up the transcript metadata (`agyTranscriptMeta`) of every Antigravity row:
+Desktop and CLI conversations from two data directories, plus sub-agents' parents. The cache in front of it was an
+LRU of 256 entries. A computer with a few hundred conversations swept more keys than that, in the same order each
+time, so every lookup evicted an entry the same sweep needed again: every row read and parsed its whole transcript on
+every rebuild. One `personad node` held two cores for days, and its RPC answers slowed by seconds. Size such a cache
+from what one sweep asks for (`agyMetaCacheMax`), and test the second sweep over more rows than the old bound, not one
+hit after one put (`TestAgyTranscriptMetaSweepStaysCached`). A regexp with no literal prefix runs at every byte of the
+text, so check for a literal every match must contain before running it on large step content (`agyTaskEndIn`).
+
+## A runtime that pins rows bypasses the list's bounds (Antigravity assistants, 2026-12-04)
+
+The Antigravity companion pinned every conversation in the assistant's directory, so its 14-day, 80-row window never
+applied to them: a scheduled task that starts a fresh conversation each run left 520 Antigravity rows on one computer,
+97% of its whole `sessions` list, a third of that in `background_ended` that no list view reads. Bound pinned rows on
+the node with the keep the manager sends (`node.configure keep_sessions`), as the node's own lists do, and check that
+the keep accepts the ids the runtime uses: `setKept` took only hex ids and dropped every `agy-<uuid>`. Detail fields the
+protocol reserves for full session info stay out of whole lists and deltas even when the encoded row holds them.
+
+## Flush finished turns and pre-publish dequeued inputs before slow setup (#22388)
+
+Between turns in Antigravity's `runQueue` (`integrations/antigravity/lib/runtime.js`), deferring `syncTranscriptAppend` until after `queuedTurns` shifts—and waiting for
+`ensureStarted`, `loadSession`, and `applySessionOptions` before calling `beginLiveTurn`—holds back the previous turn's
+answer and hides the dequeued prompt for 5–10s on Assistant chats (which pass unchanged `supervision_instructions`).
+Flush `syncTranscriptAppend` immediately after each turn ends, start `beginLiveTurn` before ACP setup for queued turns
+whenever `(!hasPolicy || nextPolicy === prevPolicy)`, and roll back the synthetic `USER_INPUT` cleanly if setup fails
+before `acp.prompt` executes.
+
 ## A conversation a terminal ran and left is not done, it is offline (#21257)
 
 The Antigravity companion lists every recent conversation in agy's data directory, also those an agy CLI in a terminal
@@ -144,6 +173,12 @@ Before continuing an approved plan, confirm that its completed turn is still the
   claim unrelated handoffs, and continuations skip source inference. A strongly matching handoff is still inferred:
   retain its matching snapshot and recheck competing task ownership before admission. Explicit source selection is
   a separate contract.
+
+## Rex status records can outlive their foreground process (#22900)
+
+Rex keeps a completed OSC 7501 record after the shell regains the foreground. Compare both the record owner's PID
+and process name to the current foreground before using a report. A status event can raise refresh priority while
+the new snapshot decides whether the record still belongs to the pane's Agent.
 
 ## Persona's own agy hooks: report only, own one key, prove the pane (#13729)
 
@@ -308,6 +343,12 @@ Save the chosen commit and operation before dispatching a side effect. A missing
 can select the older checkout path. An uncertain prepare or start must retain the same operation.
 Use the same path check at preview and prepare so existing symlinks cannot pass one check
 and fail the other.
+
+Compare a task launch's returned directory with the prepared root using the same
+node-aware path identity as workspace claims (#22733), including reply-loss recovery.
+On Windows, Herdr can append a trailing separator to the directory it reports. The
+Node accepts that directory after cleaning it; a raw Manager string comparison then
+mislabels the running Agent as a failed start and leaves its workspace use retained.
 
 An Orca task terminal can use another worktree as its tab container while its Agent runs
 in the prepared checkout (#20991). Verify the process directory before handing the task
@@ -2115,17 +2156,31 @@ Calls that drive the conversation go to the pane, or are refused (`agy_in_termin
 run agy must list it as a pane and learn the pane's conversation: Orca did neither, and every message to an agy open in
 an Orca terminal was refused (#16531).
 
-### An agy in a terminal no engine runs cannot be reached (#22517)
+### An agy in a terminal no engine runs is reached through a token set at its start (#22517)
 
 agy's language server (`SendUserCascadeMessage`, #22029) takes a call only with its CSRF token. With agy 1.5.24 the token
-and the server's address are in no place a node can read for an agy outside its panes: not in the agy process's
+and the server's address are in no place a node can read for an agy it did not start: not in the agy process's
 environment (the server runs in-process), not in any hook's environment or input (`SessionStart`, `PreInvocation`,
-`Stop`, Persona's own included, so a hook's `ANTIGRAVITY_LS_ADDRESS` is always empty), only in the commands its model
-runs (a token scoped to `run_command`, which is enough to send a message: the TUI shows it as a user turn at once). And
-macOS 26 returns no environment for another process (`KERN_PROCARGS2`, `ps -E`), not even a child's, so the node cannot
-read even those. Without a token every call answers `401 missing CSRF token`. Do not make the agent hand its token
-over or read another process's memory: list such a conversation view only and say why (`agyexited.go`).
+`Stop`, Persona's own included, so a hook's `ANTIGRAVITY_LS_ADDRESS` is always empty), not in a plugin MCP server's
+(only `PLUGIN_ROOT`), not in a discovery file; only in the commands its model runs. Hooks cannot replace it either: they
+run only inside agy's own loop, so none fires while the conversation is idle. But agy reads the token its server asks
+for from `ANTIGRAVITY_SERVER_CSRF_TOKEN` when it starts, so `persona-node agy` starts it with a fresh one and the node
+reads it back from that agy's environment (`agyoutside.go`; docs/integrations/runtimes.md "agy in your own terminal").
+Reading another process's environment does work on macOS 26 for the same user (`ps -E` from the node's process tree
+read every agy started in Warp); an earlier note here said it did not. Still: do not make the agent hand its token over or
+read another process's memory. An agy started without the token stays view only (`agyexited.go`).
 `session.seen` drives nothing: leave it out of `agyDrives`, or every chat opened on such a row is refused.
+
+### The presence lock is not proof a terminal has nothing open (#23231)
+
+An agy that opens a conversation while another process holds its presence lock opens it anyway, without the lock, says
+nothing, and does not take the lock when the other process lets go; its own messages take none either. A Warp agy 1.5.24
+that resumed a conversation an older agy still had open ran it lockless for hours, the lock read free, and a phone
+message would have gone to the companion's `agy acp` and forked it. What every agy does keep is a descriptor on
+`brain/<id>` for each conversation it has opened (not `conversations/<id>.db`: that closes when idle and lags a switch).
+Count that as open, from agy processes outside the node's own tree only (the companion's `agy acp` opens brain
+directories too), and treat an unreadable process table as open: refuse rather than fork. Deliver into a terminal only
+when exactly one agy has the conversation open.
 
 ## First tool discovery can precede the session list (#14855)
 
@@ -2348,3 +2403,25 @@ take the ACP read that returns both. Detect an older agy by its refusal (`unexpe
 remember it, or every round on an old agy runs two processes. A fake agy used in tests must handle the new
 subcommand before its ACP argument parsing: a fake that looks up `--log-file` blindly writes to `argv[0]` when
 the flag is absent.
+
+## A session started outside Persona has its launcher only in its process (#22976)
+
+The launcher a session row shows for a Claude Code the user typed into a terminal (an alias or wrapper that sets
+`IS_SANDBOX`, a gateway, its own `CLAUDE_CONFIG_DIR`) is inferred from the running claude's environment
+(`inferLauncher`); `sessionState.Launcher` is empty. Anything that starts a new claude from such a session (a branch,
+a resume) must ask `resumeLauncher`, not copy the record, and must ask while the original still runs: a branch made
+from the record alone resumed on plain `claude` in the default profile, and its first message failed ("No
+conversation found", a root account's bypass refused, another account). Carry the transcript's profile as well, but
+never name Claude Code's own `~/.claude` as `CLAUDE_CONFIG_DIR` (a second `.claude.json`, another keychain login on a
+Mac). When such a start fails, return a coded refusal with the reason: an uncoded error reaches the apps as a 502
+"the computer could not do it", and the reason is lost.
+- A mark the node keeps only in memory is gone after every node deploy. The branch's "nothing has started it yet"
+  (`freshForks`) was one: a branch made before a deploy turned into a read-only stopped Agent (#23004). Anything a
+  later message depends on goes into `sessionState` and the hub's `node_sessions` (a new key in `PutNodeSession`'s
+  JSON and in `nodeModel`), and is cleared where the node sees the session run (`recordRunning`), not only on the
+  path that usually starts it.
+- Claude Code writes "No response requested." (model `<synthetic>`, zero usage) itself when a conversation it resumes
+  ends on a user line, a meta one included: a branch copied up to a reminder queued during the turn showed it before
+  the user's first message (#23005). End such a copy on the reply. Don't hide the line in the transcript reader: the
+  same placeholder text is a signal for a supervised turn that ended with only a placeholder (#18675) and for a
+  channel asking again.

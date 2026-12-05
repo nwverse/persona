@@ -840,7 +840,7 @@ private fun ChatPage(inputs: ChatPageInputs) {
     val forkRewind = rememberChatPageForkRewind(
         key, chrome, renderStyle, session, readOnly, historyReadOnly, pageSession.managerOffline,
         child == null && workflowAgent == null, canSend, rewindSending, rewindQueued, snapshot.items, composer, flags,
-        interactionController.notice, res, scope, sessions, snapshot.history, rewindEdit.branchView.viewingHistory,
+        interactionController.notice, res, scope, sessions, snapshot.history, rewindEdit.branchView.viewingHistory, viewSnapshot.canonicalItemIds,
     )
     val pageSubagents = rememberChatPageSubagents(key, chrome, readOnly, session, openBackground)
     val messageActions = rememberChatRowActionPreparation(
@@ -891,7 +891,7 @@ private fun ChatPage(inputs: ChatPageInputs) {
         viewSnapshot.items, pageProjection.projection.lines,
         persona = renderStyle == ChatRenderStyle.Assistant, hideAnswerId = liveAnswerId, catalog = chrome.actions,
     )
-    val starredChat = rememberStarredChat(key, renderStyle, session, personaName)
+    val starredChat = rememberStarredChat(key, renderStyle, session, personaName, viewSnapshot.canonicalItemIds)
     val ctx = ChatPageContext(
         inputs = inputs, actions = actions, saveables = saveables, flags = flags, pageSources = pageSources, pageSession = pageSession,
         snapshot = snapshot, liveItems = liveItems, pageCloseout = pageCloseout, canSend = canSend,
@@ -947,7 +947,7 @@ private fun ChatPage(inputs: ChatPageInputs) {
             pageHeaderFold.chatList.programmaticScroll || overlay || chromeOverlay || fullText != null ||
             linkVisible || statusSheet || terminalHelp || taskPageVisible || pushedDetail != null ||
             lifecycle != Lifecycle.State.RESUMED || !snapshot.verified,
-        currentLinesByKey = pageReader.currentLinesByKey, reportedSeen = pageReader.reportedSeen,
+        currentLinesByKey = pageReader.currentLinesByKey, reportedSeen = pageReader.reportedSeen, canonicalItemIds = viewSnapshot.canonicalItemIds,
     )
     ChatPageBodyHost(ctx)
 }
@@ -1007,6 +1007,7 @@ private fun ChatPageBodyHost(ctx: ChatPageContext) {
         LocalReplyUsage provides ctx.replyUsage,
         LocalLiveAnswerId provides ctx.liveAnswerId,
         LocalChatChildren provides ctx.childCards,
+        LocalCanonicalItemIds provides ctx.viewSnapshot.canonicalItemIds,
         LocalStarredChatContext provides ctx.starredChat,
         LocalChatSendFlight provides ctx.sendFlight,
         LocalInPlaceEdit provides rewindEdit.inPlaceEdit,
@@ -1437,7 +1438,7 @@ private fun ChatPageActiveFooter(
     var linkContexts by saveables.linkContexts
     if (renderStyle != ChatRenderStyle.Assistant && SlashCommand.suggestions(composer.value.text, clear = true).isEmpty()) {
         ChatQueueStrip(
-            session, chrome.actions, composer, actions.onNotice, inputs.sessions::refresh,
+            session, chrome.actions, composer, actions.onNotice, { refreshQueueState(inputs.sessions, ctx.pageSession.refreshDetail) },
             imageLimits = ctx.imageLimits,
             onRestoreContexts = { restored -> linkContexts = restored.fold(linkContexts, ::withQuote) },
         )
@@ -1559,7 +1560,7 @@ private fun ChatPageActiveFooter(
             resources = ctx.res,
         ).isEmpty()) {
         ChatQueueStrip(
-            session, chrome.actions, composer, actions.onNotice, inputs.sessions::refresh,
+            session, chrome.actions, composer, actions.onNotice, { refreshQueueState(inputs.sessions, ctx.pageSession.refreshDetail) },
             imageLimits = ctx.imageLimits,
             onRestoreContexts = { restored -> linkContexts = restored.fold(linkContexts, ::withQuote) },
         )
@@ -1946,3 +1947,10 @@ internal const val ERROR_ROW = "load-error"
 internal const val READY_ROW = "getting-ready"
 /** The day over a first message not in the transcript yet (Glass, Persona's conversation). */
 internal const val PENDING_DAY_ROW = "pending-day"
+
+private suspend fun refreshQueueState(sessions: SessionsRepository, refreshDetail: suspend () -> Unit) {
+    try { refreshDetail() }
+    catch (cancelled: CancellationException) { throw cancelled }
+    catch (_: Exception) { /* List refresh still runs below. */ }
+    sessions.refresh()
+}

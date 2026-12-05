@@ -1,10 +1,11 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -81,14 +82,14 @@ func TestConversationTopicsPreviouslyVerifiedHandoffSurvivesLinkChanges(t *testi
 	old.TodoID = "todo-missing-now"
 	old.SourceItemID = "item-old"
 	current := &db.AssistantConversationTopicSnapshot{Topics: []db.AssistantConversationTopicRow{old}}
-	proof := (&Service{}).conversationTopicProofFromItems(t.Context(), conversationTopicResolved{}, current, old, nil)
+	proof := (withKnowledge(&Service{})).conversationTopicProofFromItems(t.Context(), conversationTopicResolved{}, current, old, nil)
 	if proof != "todo" {
 		t.Fatalf("an already verified to-do handoff was rejudged by its later deletion: %q", proof)
 	}
 	old.TodoID = ""
 	old.TargetConversationID = "conversation-b"
 	current.Topics[0] = old
-	proof = (&Service{}).conversationTopicProofFromItems(t.Context(), conversationTopicResolved{}, current, old, nil)
+	proof = (withKnowledge(&Service{})).conversationTopicProofFromItems(t.Context(), conversationTopicResolved{}, current, old, nil)
 	if proof != "delivered" {
 		t.Fatalf("an already verified conversation handoff left the incremental page: %q", proof)
 	}
@@ -576,16 +577,7 @@ func TestConversationTopicsFailureKeepsTheOldHistoryGeneration(t *testing.T) {
 }
 
 func TestConversationTopicsModelRequestOptionsAndFailureCauses(t *testing.T) {
-	var (
-		logMu sync.Mutex
-		logs  []string
-	)
-	capture := func(format string, args ...any) {
-		logMu.Lock()
-		logs = append(logs, fmt.Sprintf(format, args...))
-		logMu.Unlock()
-	}
-	s, f, d, runtime, model := conversationTopicIntegrationFixtureWithLog(t, capture)
+	s, f, d, runtime, model := conversationTopicIntegrationFixture(t)
 	ctx := t.Context()
 	resolved, err := s.resolveConversationTopics(ctx, "server", "side-chat")
 	if err != nil {
@@ -661,15 +653,6 @@ func TestConversationTopicsModelRequestOptionsAndFailureCauses(t *testing.T) {
 	snap, err = d.AssistantConversationTopics(ctx, resolved.key)
 	if err != nil || snap.Board.LastError != string(assistantwire.ConversationTopicReadHistoryFailed) {
 		t.Fatalf("read_history board = %+v, %v", snap, err)
-	}
-
-	logMu.Lock()
-	joined := strings.Join(logs, "\n")
-	logMu.Unlock()
-	for _, want := range []string{"model_truncated", "max_tokens 8000", "model_error", "upstream 502", "invalid_source", "reconcile", "read_history"} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("failure logs missing %q:\n%s", want, joined)
-		}
 	}
 }
 
@@ -911,7 +894,7 @@ func TestConversationTopicsHistoryNotReadyClassification(t *testing.T) {
 }
 
 func TestConversationTopicsDeterministicLimitBackoff(t *testing.T) {
-	s := &Service{}
+	s := withKnowledge(&Service{})
 	now := conversationTopicTestAt
 	s.conversationTopicWorkers.now = func() time.Time { return now }
 	key := db.AssistantConversationTopicKey{MachineID: "server", Space: "", LogicalConversationID: "conv-pinned"}
@@ -996,5 +979,11 @@ func TestConversationTopicsDeterministicLimitBackoff(t *testing.T) {
 	}
 	if d2 := s.conversationTopicsRecordError(key, "sig-err", 0, false); d2 != 2*conversationTopicErrorBackoffBase {
 		t.Fatalf("second standard error delay = %s, want %s", d2, 2*conversationTopicErrorBackoffBase)
+	}
+}
+
+func TestConversationTopicsInvalidationIsConversationContent(t *testing.T) {
+	if !conversationContentEvent(string(assistantwire.ConversationTopicsChanged)) {
+		t.Fatal("a deleted conversation could replay its review invalidation")
 	}
 }

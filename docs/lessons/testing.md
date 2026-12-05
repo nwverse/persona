@@ -4,6 +4,10 @@
   A text reader can decode several lines at once and raise before handing the bad line to the parser. Decode UTF-8
   inside the numbered row loop so both failures identify the damaged line without an incomplete report.
 
+- Validate explicit transcript selections against physical lines before publishing a redacted fixture (#23367).
+  A range may extend past the end if it starts inside the source. A selection entirely past the end is an input error,
+  even when an earlier source produced rows. Existing lines still count when their records are skipped.
+
 - A manager route's response contract is also asserted by hub relay tests (#13234). When making a closed plan's
   dismiss response idempotent, update both the manager's route test and the hub's end-to-end plan lifecycle test;
   verify the returned state and persisted state, rather than only replacing the expected HTTP status.
@@ -873,6 +877,15 @@ first, and the old copy's state goes its own way.
   The app's terminate and relaunch are good anchors.
 - Body-count tests (`RenderBudgetTests`) wait for the page to settle before measurement (2026-11-03, #475). Launch still loads/layouts history, and the first measured `rev` push
   gets blamed for those bubbles, looking like "unchanged-screen push redraws 6 bubbles"; order changes or a second measurement remove it. Now wait for unchanged counts for 1 second (`settled()`).
+- **A UI test nobody can run keeps checking what used to be true** (2026-12-05, #22907). Three `MultiHubTests` cases waited for
+  `navigationBars["hub"]` for weeks after Settings › Hub Connection was renamed (and translated in zh-Hans), so they stopped at their
+  first line. Behind it were three more stale premises: the documented mocks' hub names had been translated (Home, Work) while the tests
+  still looked for the old Chinese ones, the second group's Disconnect row had moved below the screen, and the agent the relaunch looked
+  for had moved to another assistant in the mock. Every check that something was absent passed whatever the app did. Find a page by an
+  identifier on its list (`hubs.page`, like `connectors-list`), not by its title, and prove each changed check with a run that must fail:
+  a deliberately broken build, a mock that cannot merge the hubs, a step left out. Those runs also showed that a relaunch with
+  `-pairURL` pairs afresh, so it cannot show what a disconnect left (a cold launch without it does), and that `HubNoticeUITests`' check
+  that OK does not open the hub page did work: it failed on a broken build, since that page's title still is `hub`.
 
 ## Disconnection does not mean refusal logging finished (2026-11-05, #2243)
 
@@ -1524,3 +1537,15 @@ parts are still listed under it: the icon's image, and the `Text` as a static te
 that label finds two elements for one line, so a count of the matches said the words twice where the page draws them
 once (`FirstMessageFailedTests`, which checks that Persona's page says why once). To count the places a text is drawn,
 count the matches that have no match inside them (`places(saying:)`); to find one, any match does.
+
+## Making the web suite faster without changing what it runs (2026-12-05, #23131)
+
+Every Vitest file runs in a fresh worker process, so anything a worker does once is done ~2,300 times. Three traps came
+up while cutting that. Setting `NODE_COMPILE_CACHE` for the workers alone does nothing: Node writes the cache at a normal
+exit and Vitest stops each fork with `SIGTERM`, so the cache never received jsdom's files; `web/src/test-compile-cache.ts`
+writes it from an `afterAll`. `pool: "threads"` looked 6% faster in one run but failed 35 tests in 10 files: a test that
+sets `process.env.TZ` does not change the time zone inside a worker thread, so forks stay. And a module that holds a big
+string literal is not cheap because `JSON.parse` is fast: the 0.8 MB `client-rest` catalog cost about 70 ms per file to
+fetch from the Vitest process and compile before parsing, so the tests' catalogs are read from a file (#23152). To find
+such costs, time each step of the setup inside a worker and compare base, change, change, base on the same machine; the
+summary's `setup` / `environment` / `import` sums show where the time went.

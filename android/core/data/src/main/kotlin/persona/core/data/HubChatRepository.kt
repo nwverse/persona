@@ -269,11 +269,23 @@ class HubChatRepository(
                         requestSync(entry.key)
                     }
                     // The hub's own failure for the chat (a backlog it could not read): said, and a first page no longer awaited.
-                    is ErrorEvent -> event.sessionKey?.let { key -> update(key) {
-                        if (it.continuity.asynchronous) recordAsyncError(it, event.error.ifBlank { DataText.of(Key.UnknownError) })
-                        else it.eventError = event.error.ifBlank { DataText.of(Key.UnknownError) }
-                        firstPageIn(it)
-                    } }
+                    is ErrorEvent -> when (event.code) {
+                        SocketSnapshot.ItemsPageRequired, SocketSnapshot.RefreshVisible -> {
+                            val keys = synchronized(entries) {
+                                entries.values.filter {
+                                    (it.references > 0 || it.lingering || it.awaited) &&
+                                        (event.machineId == null || event.machineId == it.key.machineId) &&
+                                        (event.sessionKey == null || event.sessionKey == it.key)
+                                }.map { it.key }
+                            }
+                            keys.forEach(::requestSync)
+                        }
+                        else -> event.sessionKey?.let { key -> update(key) {
+                            if (it.continuity.asynchronous) recordAsyncError(it, event.error.ifBlank { DataText.of(Key.UnknownError) })
+                            else it.eventError = event.error.ifBlank { DataText.of(Key.UnknownError) }
+                            firstPageIn(it)
+                        } }
+                    }
                     is SessionsEvent -> retainedEntries().filter { it.key.machineId == event.machineId }.forEach { entry ->
                         entry.lock.withLock {
                             if (sessions !is HubSessionsRepository && connection.state.value == ConnectionState.Online)
@@ -768,8 +780,11 @@ class HubChatRepository(
         } }
     }
 
-    override suspend fun loadImage(session: SessionKey, itemId: String) =
-        images.get("${session.path}:$itemId") { transport.image(session, itemId) }
+    override suspend fun loadImage(session: SessionKey, itemId: String): ByteArray {
+        val entry = existing(session)
+        val canonical = entry?.lock?.withLock { entry.realtime.canonicalId(itemId) } ?: itemId
+        return images.get("${session.path}:$canonical") { transport.image(session, canonical) }
+    }
     override suspend fun fullText(session: SessionKey, itemId: String): String {
         val entry = existing(session)
         val canonical = entry?.lock?.withLock { entry.realtime.canonicalId(itemId) } ?: itemId
@@ -961,7 +976,8 @@ class HubChatRepository(
                         }
                     }
                 }
-                val overtaken = result.state.items.any { it.seq > result.state.covered }
+                // Lazy: an ordinary Ack settles nothing and must not walk the whole transcript (ContinuityWorkBudgetTest).
+                val overtaken by lazy(LazyThreadSafetyMode.NONE) { result.state.items.any { it.seq > result.state.covered } }
                 val hasFill = result.requests.any { it is Action.FetchAfter || it is Action.FetchLatest }
                 val authoritativeAfter = (result.afterApplied || hasNonFallbackAfter) &&
                     !hasFallbackPage && !hasMoreAfterPage && !hasFill && !overtaken &&
@@ -1660,6 +1676,7 @@ class HubChatRepository(
             history = entry.reducer.history,
             streamingItemIds = entry.realtime.streamingItemIds(),
             liveText = entry.realtime.liveText(),
+            canonicalItemIds = entry.realtime.canonicalItemIds(),
             hasOlder = entry.reducer.hasMore == true, olderBoundaryKnown = entry.reducer.hasMore != null,
             error = entry.eventError, verified = verified,
             lastSeenMessageId = lastSeen?.let(entry.realtime::displayId),

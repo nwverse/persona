@@ -20,6 +20,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -168,7 +169,7 @@ type fakeHub struct {
 	blocking map[string]bool // app methods whose answer runs outside the lock (answerAppBlocking)
 	appCalls []AppCall
 
-	inbox *fakeInbox // the inbox's sources (inbox_fake_test.go); nil: the hub has none
+	inbox *fakeInbox // the inbox's sources (testkit_inbox_test.go); nil: the hub has none
 	// The Agents business's models (agents_*.go): the triage's answer ("": it fails) and the tab names', what they
 	// were asked; the sessions whose pushes are off, by machine.
 	triage      string
@@ -1314,17 +1315,6 @@ func (m *memStore) PutPlacement(ctx context.Context, p db.PlacementRow) error {
 	return nil
 }
 
-func (m *memStore) placementRow(id string) (db.PlacementRow, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	row, ok := m.placements[id]
-	if !ok {
-		return db.PlacementRow{}, false
-	}
-	row.Decision = slices.Clone(row.Decision)
-	return row, true
-}
-
 func (m *memStore) ConfirmPendingPlacement(ctx context.Context, taskID, machine, sessionID string) (bool, error) {
 	if taskID == "" || machine == "" || sessionID == "" {
 		return false, nil
@@ -1396,7 +1386,8 @@ func (noPlans) CreateTaskPlan(context.Context, db.TaskPlanRow) error {
 func (noPlans) TaskPlan(context.Context, string) (*db.TaskPlanRow, error) {
 	return nil, errors.New("no task_plans here")
 }
-func (noPlans) TaskPlans(context.Context, string) ([]db.TaskPlanRow, error) {
+func (noPlans) TaskPlans(context.Context, string) ([]db.TaskPlanRow, error) { return nil, nil }
+func (noPlans) TaskPlansMadeSince(context.Context, time.Time) ([]db.TaskPlanRow, error) {
 	return nil, nil
 }
 func (noPlans) TaskPlansByID(context.Context, []string) ([]db.TaskPlanRow, error) {
@@ -1635,8 +1626,8 @@ func newKBService(t *testing.T, f *fakeHub) *Service {
 		f.hello.KB = &KBSettings{}
 	}
 	f.mu.Unlock()
-	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), KB: &KBOptions{Dir: t.TempDir()}}))
-	t.Cleanup(s.kbEnd)
+	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), KB: &knowledge.Options{Dir: t.TempDir()}}))
+	t.Cleanup(s.knowledge.End)
 	return s
 }
 
@@ -1648,15 +1639,15 @@ func newKBServiceOn(t *testing.T, f *fakeHub, st Store) *Service {
 		f.hello.KB = &KBSettings{}
 	}
 	f.mu.Unlock()
-	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), KB: &KBOptions{Dir: t.TempDir()}}))
-	t.Cleanup(s.kbEnd)
+	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), KB: &knowledge.Options{Dir: t.TempDir()}}))
+	t.Cleanup(s.knowledge.End)
 	return s
 }
 
 // kbEng is s's knowledge base, open now.
 func kbEng(t *testing.T, s *Service) *kb.Engine {
 	t.Helper()
-	e, err := s.kbGet(context.Background())
+	e, err := s.knowledge.Get(context.Background())
 	if err != nil {
 		t.Fatalf("the knowledge base did not open: %v", err)
 	}

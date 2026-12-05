@@ -70,14 +70,14 @@ files (up to `0561`) fails, whatever the base. Of two files of one set that shar
 (`docs/server/server.md`, "Migrations").
 The sleep (`scripts/ci/sleep_ratchet.py`; escape `// sleep-ok: <reason>`) and web font (`scripts/ci/web_font_ratchet.py`; use the
 named sizes of `docs/design/task-cards.md` section 4.1) ratchets are in "Count ratchets" below; their docstrings say what counts.
-Both ratchets also run when a PR merges (#7977): `scripts/hooks/merge-pr.sh` runs `scripts/ci/changed_ratchets.py --base <base sha> --head <head sha>`.
+Both ratchets, and the docs English-only one (#23256), also run when a PR merges (#7977): `scripts/hooks/merge-pr.sh` runs `scripts/ci/changed_ratchets.py --base <base sha> --head <head sha>`.
 It reads only the Go test files and `web/src` sources the PR changes and the baseline entries it edits, from Git objects and as the
 squash merge leaves them (`git merge-file` where `main` changed a file too), without a checkout. Each ratchet's own counting and
 messages apply, the sleep ratchet's never-raise check included, and the merge is refused only when a file ends further above its
 baseline than `main` has it; a file the PR leaves under its baseline merges, as the checkers pass it. A file `main` already fails is
 left to its own fix unless the PR moves it further; a file both sides change in conflicting ways is left to the merge, which refuses
 it. It does not hold a changed file to its count at the base the way the checkers' `--base` mode does. A new per-file ratchet goes
-into that script's `RATCHETS` too. It also refuses a merge that raises any count baseline the PR edits (#22564; its docstring has
+into that script's `RATCHETS` too. A PR that changes a Markdown file under `docs/`, a `CLAUDE.md` or an `AGENTS.md` also gets the checks that read the docs as a whole on its merge (`scripts/ci/merge_docs_checks.py`: `scripts/test/test_doc_paths.py`, `test_doc_sections.py`, `test_doc_go_paths.py`, `scripts/ci/claude_md_size_ratchet.py`; a check `main` already fails is left to its own fix). It also refuses a merge that raises any count baseline the PR edits (#22564; its docstring has
 the reading of each format, moves and new ratchets): no count may rise and no entry, line or list item may be added.
 With `lanes=auto`, the base defaults to `origin/main`; an explicit `base` is resolved to a commit once, in `changes`, and the guards use that commit.
 
@@ -101,6 +101,8 @@ PR watcher's report, still says what failed (`scripts/ci/server-shards.py`). The
 across two independently isolated jobs, scheduled one at a time; each has its own synthetic HOME and mock ports.
 
 The Web suite's default file-worker count is `min(8, max(availableParallelism() - 1, 1))` (`web/test-scheduling.ts`, #12458). Vitest otherwise starts one fork per host CPU; under a CPU quota that can leave dozens of processes initializing isolated module graphs at once. On main `c866b5a377`, Node 24.22.3 under a four-CPU quota and 8 GiB memory limit, the complete suite took 79.06 seconds with two concurrency-sensitive assertion failures at the default 63 workers, 448.08 seconds with three workers, and 175.31 seconds with eight workers. Eight preserved all 1,542 files / 17,295 assertions (one skip in each count) and reduced CPU time from 2,301.7 to 1,660.4 seconds. The cap does not remove or reuse isolated test environments, and explicit project or command-line `maxWorkers` settings still override it for diagnosis. Measure wall time, test counts and failures together when changing it; the 600-second Web test deadline stays unchanged.
+
+Each Web test file runs in a fresh worker process that loads jsdom, React and Vitest's own runtime again. The workers run with Node's compile cache (`NODE_COMPILE_CACHE`, set by `testCompileCacheEnv` in `web/test-scheduling.ts` to `node-compile-cache` in the web package's `node_modules/.cache` unless the caller chose a directory), so a file reuses the bytecode V8 compiled for those files in an earlier one instead of compiling it again. Node writes the cache when a process exits, but Vitest stops each worker with `SIGTERM`, so `web/src/test-compile-cache.ts` (a setup file) writes it as each file's tests end. The cache changes no code that runs, only how it is compiled; `NODE_DISABLE_COMPILE_CACHE=1` turns it off. Importing jsdom, which every jsdom file does, took about 370 ms in a fresh process and about 260 ms from the cache (#23131).
 
 `npm test` and check-fast's `vitest related` path run through `web/scripts/process-group.mjs`, which gives the test command a new process group on POSIX (an owned process tree on Windows) and starts an independent watchdog outside that group. The watchdog reaps the group after normal completion, on a deadline, or if the supervising parent disconnects, including after the parent's `SIGKILL`; the session also kills its own group if its watchdog disappears. The default deadline is 600,000 ms, and `PERSONA_WEB_TEST_TIMEOUT_MS` or `--timeout-ms` changes it (zero disables only the deadline, not exit cleanup). Cleanup escalates from `SIGTERM` to `SIGKILL` after 250 ms and reports failure unless the owned group is empty. `web/scripts/process-group.node-test.mjs` creates its own worker and control fixtures for normal exit, timeout and abrupt parent death; it never selects processes by command name or by an existing terminal, bot or Agent session.
 
@@ -164,10 +166,14 @@ tracked in #1214; cache-based test substitution is not allowed.
 
 To check the iOS deployment floor (#10261), dispatch **Apple CI** with lane **ios18**
 (`gh workflow run apple-test.yml -f lane=ios18`). The regular CI workflow continues to select `ios`.
-Selecting `lane=ios` runs both the main `apple` job (`scripts/ci/apple.sh ios`, 120-minute limit) and the parallel
-`ios-core-only` job (`scripts/ci/apple.sh ios-core-only`, 60-minute limit, building `PERSONA_CORE_ONLY=YES` without
-feature modules) under the same `apple` workflow call, so a failure in either blocks **CI required** (#14496);
-`gh workflow run apple-test.yml -f lane=ios-core-only` runs the core-only build on its own.
+Selecting `lane=ios` runs the main `apple` job (`scripts/ci/apple.sh ios`, 120-minute limit) and two parallel jobs under
+the same `apple` workflow call, so a failure in any of them blocks **CI required**: `ios-core-only`
+(`scripts/ci/apple.sh ios-core-only`, 60-minute limit, building `PERSONA_CORE_ONLY=YES` without feature modules, #14496)
+and `ios-build` (`scripts/ci/apple.sh ios-build`, 60-minute limit: the unsigned iphoneos build of the app with its Watch
+app and extensions, and the no-CallKit, stack-frame and AppleDomain checks on it, #11828). The `ios` lane itself no longer
+runs the device build; the local `all` lane runs everything. `gh workflow run apple-test.yml -f lane=ios-core-only` or
+`-f lane=ios-build` runs one of them on its own. The offline unit-test build passes CI-only settings (no debug info, no
+index store, `-driver-batch-size-limit 150`) that `apple/project.yml`, local and release builds do not use.
 The compatibility job uses the runner's installed iOS 18.6 image, or requests that exact version from Xcode.
 Each dispatch resolves packages, builds the ad-hoc test host, and runs the offline suites with the regular iOS fixture exclusions.
 The About version comparisons use their English visual configuration and disposable screenshot directories. The compact suite
@@ -325,7 +331,7 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
 | Web e2e waits | `networkidle` per browser end-to-end script (`scripts/test/*_e2e.py`, `web/e2e/`) | `scripts/ci/web_e2e_wait_baseline.json` | `scripts/ci/web_e2e_wait_ratchet.py` (guards) | `--update` |
 | Prompt language | CJK prompt templates without language handling | `scripts/ci/prompt_language_baseline.json` | `scripts/ci/prompt_language_ratchet.py` (guards) | `--update` |
 | Migration enums | columns the migrations leave unchecked, named `table.column` per set: a text column named `*status`, `*kind`, `*state`, `*role`, `*phase` or `*outcome` with no CHECK on it (one a later migration adds, `NOT VALID` included, counts), and a `json` / `jsonb` column with neither a CHECK on it nor an `opaque: <reason>` comment on its line, the lines just before it or `COMMENT ON COLUMN`; replayed from the SQL with no database, generated columns left out, no ignore marker (`docs/plans/plan-typed-core.md`, step P9) | `scripts/ci/migration_enum_baseline.json` | `scripts/ci/migration_enum_check.py` (guards) | `--update` |
-| Docs English only | lines with Chinese, Japanese or Korean text per Markdown file under `docs/` (`docs/archive/` excluded; a quoted string that must match real data carries `<!-- i18n-ignore -->` on its line) | `scripts/ci/docs_english_baseline.json` | `scripts/ci/docs_english_ratchet.py` (guards) | `--update` |
+| Docs English only | lines with Chinese, Japanese or Korean text per Markdown file under `docs/` (`docs/archive/` excluded; a quoted string that must match real data carries `<!-- i18n-ignore -->` on its line) | `scripts/ci/docs_english_baseline.json` | `scripts/ci/docs_english_ratchet.py` (guards, merge) | `--update` |
 | CLAUDE.md size | CLAUDE.md's lines and the bullets in `docs/lessons/common.md` "Most common pitfalls" | `scripts/ci/claude_md_size_baseline.json` | `scripts/ci/claude_md_size_ratchet.py` (guards) | `--update` |
 | Hub hard-coded text | CJK string literals per hub and command-line file | `server/internal/i18n/hardcoded-baseline.json`, `server/internal/i18n/hardcoded-terminal-baseline.json` | `TestHardcodedChineseBaseline`, `TestHardcodedTerminalBaseline` (server lane) | `UPDATE_I18N_BASELINE=1` |
 | Web hard-coded text | CJK strings per `web/src` file | `web/src/i18n/hardcoded-baseline.json` | `web/src/i18n/catalog.test.ts` (web lane) | `UPDATE_I18N_BASELINE=1` |
@@ -334,7 +340,7 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
 | Domain rules | the domain rules' findings per package in server code that predates them, and the application and library packages' exported-field records, named primitive types (adapters' too), `DoneAt` / `DoneBy` writes and uses of an adapter's `Wire` (`docs/server/architecture.md` "Domain model"; its strict rule `contract-bare-id` takes no count and reads the Wire types row's baseline instead: a bare `*ID` field of a contract package fails unless its name is in `scripts/ci/wire_types_baseline.json`) | `server/internal/archguard/testdata/domain_layers/baseline.txt` | `TestDomainLayers` (server lane; check-fast, with its merge base) and each declared package's `rules_test.go` | `DOMAIN_LAYERS_UPDATE=1`, which also takes an allowance whose type landed into its count; `scripts/test/name_freezes.py pending --write --only domain_layers_baseline`, on a checkout of `main`, drops one whose PRs closed; `scripts/test/name_freezes.py moves` carries a moved package's lines |
 | Wire types | weak types in the contract packages (`server/internal/archguard/testdata/contracts.txt`) and the hub's handlers: bare `string` enum and `*ID` fields, `map[string]any`, `json.RawMessage`, `*time.Time` / `*bool` / `*string` `*Error` fields, inline `map[string]any{"type": ...}` events, `writeJSON(map...)` calls, `.Call(ctx, "literal", ...)`; counted with `go/parser` by `server/internal/archguard/wirecount`, as names with an occurrence count and no package, so a type that moves between packages is neutral; the baseline's `wide` counts (the same field names over every non-test package under `server/internal`, modules included) also make a field lifted into a contract package from a Core package or a module neutral, while a field written anew raises both and fails; a rename is a new name (lower the old, add an exception) | `scripts/ci/wire_types_baseline.json` | `scripts/ci/wire_types_ratchet.py` (guards job); `scripts/hooks/merge-pr.sh` counts the merge result with `scripts/ci/merge_wire_types.py` and refuses a weak name the base does not already fail; with a base, both refuse an exception that adds room (an exception may only replace a name the change removed) | `--update`; an exception that must stay goes in the baseline's `exceptions` with a PR reference and a reason |
 | Apple design rules | per Swift file: `SecureField(` outside `SecretEntry.swift`, `AppStyle.current` outside `apple/Shared/Design` and `apple/Persona/DesignSystem`, `.launchPersona(` in the UI tests; the same file holds the zero-count rules (no direct glass, no branch on `AppStyle`, every UI-test launch pins a style) | `scripts/test/apple_design_rules_baseline.json` | `scripts/test/test_apple_design_rules.py` (scripts lane) | `--update` |
-| Assistant root package | source files, test files and `Service` fields (with the unexported fields of the root structs it holds) of the root package `server/internal/assistant` (hard), and its `Service` methods and source and test lines (printed only), counted from the source; the files and fields open PRs were adding the day it landed have a row each in `assistant_root_pending.txt` beside the baseline (`docs/server/architecture.md` "The assistant root package") | `server/internal/archguard/testdata/assistant_root.txt` | `TestAssistantRootOnlyShrinks` (server lane; check-fast, with its merge base) | `ASSISTANT_ROOT_UPDATE=1`; `scripts/test/assistant_root_pending.py fold --write`, on a checkout of `main`, takes a landed row into the baseline and drops a closed one |
+| Assistant root package | source files, test files, the fields declared in `Service`, and source and test lines of the root package `server/internal/assistant` (hard; the lines since the platform base and the knowledge component landed, #22547), and its `Service` methods (printed only), counted from the source; the files and fields open PRs were adding the day it landed have a row each in `assistant_root_pending.txt` beside the baseline (`docs/server/architecture.md` "The assistant root package") | `server/internal/archguard/testdata/assistant_root.txt` | `TestAssistantRootOnlyShrinks` (server lane; check-fast, with its merge base; `scripts/hooks/merge-pr.sh` on the merge result through `scripts/ci/merge_assistant_root.py`) | `ASSISTANT_ROOT_UPDATE=1`; `scripts/test/assistant_root_pending.py fold --write`, on a checkout of `main`, takes a landed row into the baseline and drops a closed one |
 | Android text | hard-coded Chinese / Japanese and English UI text per Kotlin file | each module's `i18n-baseline.json` and `i18n-english-baseline.json` | `scripts/app/android_i18n_check.py` (Android lane, check-fast) | `--update` |
 | Android tokens | hard-coded values and Material 3 components per file | `android/core/designsystem/tools/token-baseline.json` | `scripts/app/android_token_baseline.py` (Android lane, check-fast) | `--update-baseline` |
 | Android motion | literal animation specs per file | `android/core/designsystem/tools/motion-baseline.json` | `scripts/app/android_motion_baseline.py` (Android lane, check-fast) | `--update-baseline` |
@@ -387,6 +393,18 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
 - **Apple's ratchets** (`TokenRatchetTests` and the other PersonaTests baselines, `scripts/test/apple_perf_baseline.json`,
   `scripts/test/apple_state_initial_values_baseline.json`, `scripts/test/apple_isolation_baseline.json`) still fail when a count falls
   below its baseline; they change in a separate PR verified on a Mac.
+
+## Test files by feature
+
+A Go test goes into the test file of the feature it covers, not a file named for the review round that asked for it
+(#22918). One file per round (`*_review8_test.go`, `*_adversarial_r4_test.go`, `*_r6_fix_test.go`,
+`*_final_audit_test.go`, `*_hardening_test.go`, `*_regression_test.go`, `*_gaps_test.go`) left the same scenario tested
+in several places: in December 2026, 73 such files with 394 tests were folded back into their features' files, each
+overlap told from real coverage by a mutation check. `scripts/ci/changed_ratchets.py` (run by `scripts/hooks/merge-pr.sh`)
+refuses a `_test.go` file that a change adds, or renames to, under such a name: a segment `reviewN`, `roundN`, `rN_fix`,
+`adversarial` (with `_rN`), `final_audit` / `final_review` / `final_round`, `hardening`, `regression`, `gaps` or `fix`.
+The files the tree already has stay until someone folds them in. A feature's own name (`project_review`,
+`supervise_review_cards`) is no round.
 
 ## Slow server tests
 
@@ -450,6 +468,36 @@ their assertions. The normal node keeps its detached delivery lifetime and all p
 The Codex app-server fixture registers a reply waiter before sending each request and wakes it on the matching
 JSON-RPC response. Its five-second request budget, approval assertions and recorded responses remain intact;
 cancellation, transport errors and EOF remove pending waiters without leaving its reader blocked.
+
+### Shard tags for the assistant root package's tests (#22546)
+
+Compiling the test binary of `server/internal/assistant` builds every test file of the package, whatever `-run`
+selects. While the package is being split into components, the test files of its six largest clusters (todo,
+fleet, inbox, task, supervise, conversation) carry an opt-in, exclusive build tag:
+
+```go
+//go:build !assistant_shard || assistant_todo
+```
+
+A build without tags (CI, the pre-merge run, gopls, `go vet`, a plain `go test`) compiles every file, as before. A
+change that only touches one cluster's tests can compile the package's sources, the untagged tests and that
+cluster's tests only:
+
+```sh
+cd server
+go test -tags assistant_shard,assistant_todo -run 'TestTodo' ./internal/assistant
+```
+
+Helpers that tests outside a cluster also use live in `testkit_<cluster>_test.go` (and `fake_test.go`,
+`helpers_test.go`), which carry no tag, so every shard compiles them. `TestAssistantShardTags`
+(`server/internal/archguard/assistant_shard_test.go`) keeps testkit files untagged and free of Test, Benchmark,
+Fuzz and Example functions, and accepts only the clusters above in that form (after another constraint as
+`<constraint> && (!assistant_shard || assistant_<cluster>)`). A cluster is a set of file-name prefixes, not one
+prefix: `workspace_`, `decision_` and `plan_` files are todo tests, and some prefixes (`agent_`, `owner_`) are
+split between clusters. For a new test file, copy the tag of the existing test files that share the longest name
+prefix with it, or leave it untagged: every shard then compiles it, slower but complete. A shard build that fails because a test uses a helper from another
+cluster's file fails loudly at compile time; move the helper into that cluster's testkit file. The tags are
+temporary: remove them once the root package's tests are under 250,000 lines.
 
 ## Go build cache across worktrees
 
@@ -1805,7 +1853,7 @@ Long-scroll uses `XCTOSSignpostMetric`; simulator reports duration, not dropped 
 - Verify swipe actions, long-press menu, Working cancellation, failed close retaining tab/confirmation, current close switches neighbor, other close doesn't switch, last close returns.
   Run existing create/switch regressions too; inspect light/dark. `sibling-*` attachments in `.xcresult`,
   export `xcrun xcresulttool export attachments --path <result> --output-path <directory>`; don't swallow failures writing directly from test process to host `/tmp`.
-- `GET /mock/session_close` returns attempts/closed targets; `?fail=1` returns 503 unchanged. `/mock/reset` resets.
+- `GET /mock/session_close` returns attempts/closed targets; `?fail=1` returns 503 unchanged; `?occupied=agent|command|shell` refuses a close with what the stopped Agent's terminal holds now and a `close_token`, and closes it once that token comes back as `terminal_token` (#22965). `/mock/reset` resets.
   `python3 -I scripts/mock/test_session_close_mock.py` checks retained history, other Agents unchanged, failure/reset.
 - Never close real-hub sessions for tests; command exit 0 doesn't replace checking actual run/skip counts.
 
@@ -1950,12 +1998,12 @@ TEST_RUNNER_PERSONA_HUB_A=http://127.0.0.1:18760 TEST_RUNNER_PERSONA_HUB_B=http:
   `-tab dev` merged Agents, `-tab settings -openHubs YES`, `-tab settings -openMachines YES` grouped Machines,
   `-openHub <group id or index>` current hub. `-openSession` accepts `group id|machine/session`, otherwise finds by session.
   On Xcode 27.2 put `--` before direct `simctl launch` DEBUG arguments so they reach `UserDefaults`; `MultiHubTests` uses the same separator.
-- Same-group failover: Settings › hub shows In use; `GET /mock/down?s=40` or stop by port. Within ~10+ seconds another group member becomes In use, title unchanged.
+- Same-group failover: Settings › Hub Connection shows In use; `GET /mock/down?s=40` or stop by port. Within ~10+ seconds another group member becomes In use, title unchanged.
 - Rejected group: `GET /mock/reject?s=30` on every member drops its sockets and answers 401 to API handshakes (`s=0` clears). Apply it to every member so the group cannot fail over. `testRevokedGroupSaysPairingExpiredAndOffersPairAgain` verifies the caution dot, reason, Pair Again, and the other group staying In use; screenshots wait for the system icon-change alert to finish disappearing.
-- Member-only pairing (`testPairThroughMemberOnlyRoute`, #19592): start two `mock_hub.py` instances using the `mesh_pair_mock` domain (`scripts/mock/mesh_pair_mock.py`) and pass `TEST_RUNNER_PERSONA_PAIR_CENTER` and `TEST_RUNNER_PERSONA_PAIR_MEMBER`:
-  - Center: `PORT=18771 MOCK_HUB_ID=hub-center MOCK_HUB_NAME=Center MOCK_PAIR_TOKEN=jp_mockpair MOCK_MESH_CENTER=hub-center MOCK_MACHINE_NAMES='{"macbook":"中心 MacBook"}' python3 scripts/mock/mock_hub.py &`
+- Member-only pairing (`testPairThroughMemberOnlyRoute`, #19592): start two fresh `mock_hub.py` instances for every run (the pairing token trades once) using the `mesh_pair_mock` domain (`scripts/mock/mesh_pair_mock.py`) and pass `TEST_RUNNER_PERSONA_PAIR_CENTER` and `TEST_RUNNER_PERSONA_PAIR_MEMBER`:
+  - Center: `PORT=18771 MOCK_HUB_ID=hub-center MOCK_HUB_NAME=Center MOCK_PAIR_TOKEN=jp_mockpair MOCK_MESH_CENTER=hub-center MOCK_MACHINE_NAMES='{"server":"中心服务器"}' python3 scripts/mock/mock_hub.py &`
   - Member: `PORT=18772 MOCK_HUB_ID=hub-member MOCK_HUB_NAME=Member MOCK_MESH_CENTER=hub-center MOCK_MESH_FORWARD=http://127.0.0.1:18771 python3 scripts/mock/mock_hub.py &`
-  - Run `TEST_RUNNER_PERSONA_PAIR_CENTER=http://127.0.0.1:18771 TEST_RUNNER_PERSONA_PAIR_MEMBER=http://127.0.0.1:18772 xcodebuild test … -only-testing:PersonaUITests/MultiHubTests/testPairThroughMemberOnlyRoute` (the test marks direct center access down with `/mock/down?s=180` while `X-Mock-Via-Member: 1` forwarded traffic succeeds, verifies cold relaunch via the member, then clears `/mock/down?s=0` and verifies recovery to the center).
+  - Run `TEST_RUNNER_PERSONA_PAIR_CENTER=http://127.0.0.1:18771 TEST_RUNNER_PERSONA_PAIR_MEMBER=http://127.0.0.1:18772 xcodebuild test … -only-testing:PersonaUITests/MultiHubTests/testPairThroughMemberOnlyRoute` (the test marks direct center access down with `/mock/down?s=180` while `X-Mock-Via-Member: 1` forwarded traffic succeeds; confirms the engine step, which names the center's hub machine and saves with a `PUT` the member relays; checks the member's `/mock/hits` for the token trade, the WebSocket and that `PUT`; verifies cold relaunch via the member, then clears `/mock/down?s=0` and verifies recovery to the center). The mock center does not list its member in `hello.mesh`, so the test exercises the member candidate the app learns from `via`; once back on the center, the Member row is gone from Settings › Hub Connection, where a real center, which lists its members, keeps it.
 - One-group zero change: build DEBUG before in detached worktree, same mock/group args/status bar/clock, 14 pages × light/dark;
   repeat after, pixel compare. Repeated shots from same build identify noise (system spinner/Liquid Glass highlights vary per launch); exclude noise, inspect remaining differences.
   Only allowed change: hub row added to Settings Server section.

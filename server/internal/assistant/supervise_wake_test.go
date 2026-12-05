@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -90,9 +92,9 @@ func TestOverdueDedupAllowsANewScopeClock(t *testing.T) {
 func TestRoutineSignalsForOneConversationWaitOutTheCooldownTogether(t *testing.T) {
 	now := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
 	const cooldown = 10 * time.Minute
-	s := &Service{}
+	s := withKnowledge(&Service{})
 	s.supervise.init()
-	first := map[string][]superviseSignal{"lead": {{Todo: "todo_a", Kind: sigIdle, Key: "a1", At: now}}}
+	first := map[string][]superviseSignal{"lead": {{Todo: "todo_a", Kind: sigNoProgress, Key: "a1", At: now}}}
 	if order := s.gateDigestBatches([]string{"lead"}, first, now, 0, cooldown); !slices.Equal(order, []string{"lead"}) {
 		t.Fatalf("a conversation told nothing recently was held: %v", order)
 	}
@@ -100,14 +102,14 @@ func TestRoutineSignalsForOneConversationWaitOutTheCooldownTogether(t *testing.T
 
 	at := now.Add(2 * time.Minute)
 	groups := map[string][]superviseSignal{
-		"lead":  {{Todo: "todo_b", Kind: sigIdle, Key: "b1", At: at}},
+		"lead":  {{Todo: "todo_b", Kind: sigNoProgress, Key: "b1", At: at}},
 		"other": {{Todo: "todo_c", Kind: sigReport, Key: "c1", At: at}},
 	}
 	if order := s.gateDigestBatches([]string{"lead", "other"}, groups, at, 0, cooldown); !slices.Equal(order, []string{"other"}) {
 		t.Fatalf("released %v, want only the conversation not told recently", order)
 	}
 	at = at.Add(time.Minute)
-	groups = map[string][]superviseSignal{"lead": {{Todo: "todo_d", Kind: sigAllStopped, Key: "d1", At: at}}}
+	groups = map[string][]superviseSignal{"lead": {{Todo: "todo_d", Kind: sigStalled, Key: "d1", At: at}}}
 	if order := s.gateDigestBatches([]string{"lead"}, groups, at, 0, cooldown); len(order) != 0 {
 		t.Fatalf("a second routine signal within the cooldown went out: %v", order)
 	}
@@ -150,7 +152,7 @@ func TestRoutineCooldownDefault(t *testing.T) {
 }
 
 func TestRoutineBatchSchedulingPreservesDeliveryRetry(t *testing.T) {
-	s := &Service{}
+	s := withKnowledge(&Service{})
 	s.supervise.init()
 	g := superviseSignal{Todo: "todo_retry", Kind: sigIdle, Key: "idle", At: time.Now().Add(-time.Hour)}
 	s.supervise.pending[g.id()] = g
@@ -208,16 +210,16 @@ func TestRoutineSignalsMergeIntoOneWakeEndToEnd(t *testing.T) {
 	}
 }
 
-// Urgent signals: needs_you, failed, cards, the owner's decisions and a parked task whose time came never wait for
-// the cooldown, and release what waits for the same conversation with them.
+// Return and Decision signals (#22427): a done report, a stop, needs_you, failed, cards, the owner's decisions and a
+// parked task whose time came never wait for the cooldown, and release what waits for the same conversation with them.
 func TestDecisionSignalsBypassTheCooldown(t *testing.T) {
 	now := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
 	const cooldown = 10 * time.Minute
-	for _, kind := range []string{sigNeedsYou, sigFailed, sigAsk, sigDecide, sigDecisionReply, sigParkDecided, sigOwnerCannot, sigRecheck, sigUndecidable, sigEscalated, sigParkedDue} {
-		s := &Service{}
+	for _, kind := range []string{sigReview, sigIdle, sigAllStopped, sigTimedOut, sigInterrupted, sigNeedsYou, sigFailed, sigAsk, sigDecide, sigDecisionReply, sigParkDecided, sigOwnerCannot, sigRecheck, sigUndecidable, sigEscalated, sigParkedDue} {
+		s := withKnowledge(&Service{})
 		s.supervise.init()
 		s.toldRecipient("lead", now)
-		routine := map[string][]superviseSignal{"lead": {{Todo: "todo_routine", Kind: sigIdle, Key: "r", At: now.Add(time.Minute)}}}
+		routine := map[string][]superviseSignal{"lead": {{Todo: "todo_routine", Kind: sigNoProgress, Key: "r", At: now.Add(time.Minute)}}}
 		if order := s.gateDigestBatches([]string{"lead"}, routine, now.Add(time.Minute), 0, cooldown); len(order) != 0 {
 			t.Fatalf("%s: the routine signal was not held", kind)
 		}
@@ -231,8 +233,8 @@ func TestDecisionSignalsBypassTheCooldown(t *testing.T) {
 		for _, g := range urgent["lead"] {
 			kinds = append(kinds, g.Kind)
 		}
-		if !slices.Contains(kinds, kind) || !slices.Contains(kinds, sigIdle) {
-			t.Fatalf("%s: the message carries %v, want it and the held idle", kind, kinds)
+		if !slices.Contains(kinds, kind) || !slices.Contains(kinds, sigNoProgress) {
+			t.Fatalf("%s: the message carries %v, want it and the held notice", kind, kinds)
 		}
 		// Nor does the scheduler delay it.
 		g := superviseSignal{Todo: "todo_urgent", Kind: kind, At: at, batchUntil: at.Add(time.Hour)}
@@ -464,14 +466,6 @@ func TestQuietRelayCarrySaveFailureStopsBeforeTheNodeWrite(t *testing.T) {
 	if err == nil || f.sentTo("conv1") != 0 {
 		t.Fatalf("unreserved carry reached the node: err=%v sends=%d", err, f.sentTo("conv1"))
 	}
-}
-
-// laterFor is what is kept for conversation id (relay_later.go).
-func laterFor(s *Service, id string) []relayMsg {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return slices.Clone(b.st.Later[id])
 }
 
 // The block that carries kept messages, in each language (prompts/assistant/relay_later.md).

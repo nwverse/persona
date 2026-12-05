@@ -1625,7 +1625,15 @@ nonisolated struct APIClient: Sendable {
         if ansi { q["format"] = "ansi" }
         return try await get(sp(k) + "/screen", query: q)
     }
-    func close(_ k: SessionKey) async throws { try await post(sp(k) + "/close") }
+    /// `terminalToken`: the user confirmed closing what a refusal said the stopped Agent's terminal holds now (its
+    /// `close_token`, #22965); the computer closes it only while it still holds the same.
+    func close(_ k: SessionKey, terminalToken: String? = nil) async throws {
+        if let terminalToken {
+            try await post(sp(k) + "/close", body: ["terminal_token": terminalToken])
+        } else {
+            try await post(sp(k) + "/close")
+        }
+    }
     /// Closes a headless Persona conversation so its next start uses the configured model (#4489, docs/protocol/protocol.md
     /// 「Going back to the configured model」). Claims nothing: the session's `model_restore` says it is pending.
     func restoreModel(_ k: SessionKey) async throws { try await post(sp(k) + "/restore-model") }
@@ -1920,6 +1928,8 @@ nonisolated struct APIClient: Sendable {
         var orchestrationPolicy: String?
         /// Experimental Agents Highlights tab switch (#18803, #18885); off by default, nil from an older hub.
         var agentsHighlights: Bool?
+        /// Follow-up messages sent while the assistant is replying (#3278, #23266): false = queue (default), true = send immediately; nil from an older hub.
+        var interjectBackground: Bool?
         enum CodingKeys: String, CodingKey {
             case launcher, cwd, conversations, timezone, main, leaders, manager, dashboards
             case defaultPermissionMode = "default_permission_mode"
@@ -1942,6 +1952,7 @@ nonisolated struct APIClient: Sendable {
             case memoryDreaming = "memory_dreaming"
             case orchestrationPolicy = "orchestration_policy"
             case agentsHighlights = "agents_highlights"
+            case interjectBackground = "interject_background"
         }
 
         /// Whether conversation `id` is the built-in background supervisor (#5083): listed with the scheduled tasks'
@@ -2105,6 +2116,8 @@ nonisolated struct APIClient: Sendable {
         /// Experimental Agents Highlights Labs switch with optimistic lock (#18803, #18885).
         var agentsHighlights: Bool?
         var expectedAgentsHighlights: Bool?
+        /// Follow-up messages sent while the assistant is replying (#3278, #23266): false = queue (default), true = send immediately.
+        var interjectBackground: Bool?
         enum CodingKeys: String, CodingKey {
             case launcher, timezone, notes, dashboards
             case machineID = "machine_id", mainTasksQuiet = "main_tasks_quiet", meetingAttendanceDefault = "meeting_attendance_default"
@@ -2126,6 +2139,7 @@ nonisolated struct APIClient: Sendable {
             case orchestrationPolicy = "orchestration_policy"
             case agentsHighlights = "agents_highlights"
             case expectedAgentsHighlights = "expected_agents_highlights"
+            case interjectBackground = "interject_background"
         }
     }
     /// Server-ranked Agents Highlights projection (`GET /api/v1/agents/highlights`, #18803, #18885).

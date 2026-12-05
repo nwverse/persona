@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -22,10 +23,11 @@ import (
 // herdrCoreHost is herdr-core (hc), the runtime behind the Herdr desktop app (docs/integrations/herdr-core.md "herdr-core
 // host"). A pane is a terminal, its id the terminal's address ("t7"), which a core never gives to another terminal.
 // Listing, state, plain-text reads, prompts and keys, process → session, events, closing; starting and renaming through
-// the app's layout document (hostherdrcore_launch.go). No colors, no typing without submitting, no live stream.
+// the app's layout document (hostherdrcore_launch.go). Passive live/color viewing uses hostherdrcore_stream.go.
 type herdrCoreHost struct {
 	c         *herdrcore.Client
 	listProcs func(context.Context) (map[int]proc, error) // nil uses listProcs; overridden in tests
+	observer  atomic.Pointer[atomic.Bool]                 // the current event connection's capability
 
 	mu       sync.Mutex
 	failedAt time.Time // when the last terminal.list failed (failErr), for Agents right after a failed Snapshot
@@ -60,7 +62,7 @@ const dirSpace = "dir:"
 
 func (h *herdrCoreHost) Kind() string      { return host.HerdrCore }
 func (h *herdrCoreHost) PaneEnv() string   { return herdrCorePaneEnv }
-func (h *herdrCoreHost) PlainScreen() bool { return true }
+func (h *herdrCoreHost) PlainScreen() bool { return !h.CanObserve() }
 func (h *herdrCoreHost) CanTypeText() bool { return false }
 
 func (h *herdrCoreHost) Version(ctx context.Context) string { return h.c.Version(ctx) }
@@ -249,12 +251,25 @@ func (h *herdrCoreHost) Agent(ctx context.Context, pane host.PaneRef) (*host.Age
 	return &a, nil
 }
 
-// Read is terminal.read of the screen only (lines 0), as plain text with soft-wrapped rows joined: asking for history
+// Read uses a passive attach for ANSI, or terminal.read (lines 0) for plain text with soft wraps joined. Asking for history
 // makes herdr-core scroll a full-screen program with wheel events to stitch it, holding the user's keys meanwhile, so
 // "recent" reads the screen too. Lines cuts it to its last rows.
 func (h *herdrCoreHost) Read(ctx context.Context, pane host.PaneRef, o host.ReadOpts) (string, error) {
 	if o.ANSI {
-		return "", fmt.Errorf("%w: herdr-core reads screens as plain text only", host.ErrUnsupported)
+		if !h.CanObserve() {
+			return "", fmt.Errorf("%w: herdr-core observer size notifications unavailable", host.ErrUnsupported)
+		}
+		text, err := h.c.ReadANSI(ctx, pane.ID)
+		if err != nil {
+			return "", hcErr(err)
+		}
+		if o.Lines > 0 {
+			rows := strings.Split(text, "\r\n")
+			if len(rows) > o.Lines {
+				text = strings.Join(rows[len(rows)-o.Lines:], "\r\n")
+			}
+		}
+		return text, nil
 	}
 	text, err := h.c.Read(ctx, pane.ID, 0)
 	if err != nil {
@@ -269,7 +284,7 @@ func (h *herdrCoreHost) Read(ctx context.Context, pane host.PaneRef, o host.Read
 }
 
 // SendText: herdr-core cannot type text without submitting it (terminal.send always presses enter; raw input exists
-// only on an attach, which would take the terminal's size).
+// only on an active attach, which changes viewer size/focus; observer input is ignored).
 func (h *herdrCoreHost) SendText(context.Context, host.PaneRef, string) error {
 	return fmt.Errorf("%w: herdr-core cannot type text without submitting it", host.ErrUnsupported)
 }
@@ -353,8 +368,14 @@ func (h *herdrCoreHost) PaneProcesses(ctx context.Context, pane host.PaneRef) ([
 // so panes are not needed). Size and keep changes do not change a session. A status into or out of blocked is
 // urgent.
 func (h *herdrCoreHost) Watch(ctx context.Context, _ []host.PaneRef, changed func(urgent bool)) error {
+	support := new(atomic.Bool)
+	h.observer.Store(support)
+	defer h.observer.CompareAndSwap(support, nil)
 	var w waits
-	return h.c.Subscribe(ctx, func() { changed(false) }, func(ev herdrcore.Event) {
+	return h.c.SubscribeWithObserverSupport(ctx, func(canObserve bool) {
+		support.Store(canObserve)
+		changed(false)
+	}, func(ev herdrcore.Event) {
 		if ev.Type == "size" || ev.Type == "keep" || strings.Contains(ev.Terminal, "/") {
 			return
 		}
@@ -377,8 +398,27 @@ var hcAgents = map[string]string{
 
 // hcStatus maps OSC 7501 states to the node's; error has no counterpart (the program said something failed, not what
 // it does now). Keep blocked here: liveStatus cross-checks AGY hooks, summary and screen before healing it.
-var hcStatus = map[string]string{
-	"idle": proto.StatusIdle, "working": proto.StatusWorking, "blocked": proto.StatusBlocked, "done": proto.StatusDone,
+var hcStatus = map[host.OSC7501State]string{
+	host.OSC7501Idle: proto.StatusIdle, host.OSC7501Working: proto.StatusWorking,
+	host.OSC7501Blocked: proto.StatusBlocked, host.OSC7501Done: proto.StatusDone,
+}
+
+// hcProgramStatus keeps the protocol's closed values and maps newer ones to unknown.
+func hcProgramStatus(s *herdrcore.Status) *host.OSC7501Status {
+	if s == nil {
+		return nil
+	}
+	state := host.OSC7501State(s.State)
+	if hcStatus[state] == "" && state != host.OSC7501Error {
+		state = host.OSC7501Unknown
+	}
+	kind := host.OSC7501Kind(s.Kind)
+	switch kind {
+	case host.OSC7501Permission, host.OSC7501Question, host.OSC7501Auth:
+	default:
+		kind = host.OSC7501KindUnknown
+	}
+	return &host.OSC7501Status{App: s.App, State: state, Kind: kind, Message: s.Msg}
 }
 
 // fromTerminal is a terminal as an agent pane. Its agent is what its status names (claude, codex, agy, or traex), else
@@ -396,7 +436,7 @@ func fromTerminal(t herdrcore.Terminal) host.Agent {
 	if a.WorkspaceID == "" {
 		a.WorkspaceID, a.TabID = dirSpace+t.Cwd, ""
 	}
-	if t.Foreground == nil {
+	if t.State == "finished" || t.Foreground == nil {
 		return a // nothing runs (finished): a status left behind is not an agent
 	}
 	a.ForegroundCwd = t.Foreground.Cwd
@@ -416,6 +456,7 @@ func fromTerminal(t herdrcore.Terminal) host.Agent {
 	if fgAgent == "" && t.Foreground.Name != "" {
 		fgAgent = hcAgentProgram(t.Foreground.Name)
 	}
+	a.OSC7501 = hcProgramStatus(t.Status)
 	if t.Status != nil && t.Status.App != "" {
 		app := strings.ToLower(t.Status.App)
 		k, ok := hcAgents[app]
@@ -430,8 +471,17 @@ func fromTerminal(t herdrcore.Terminal) host.Agent {
 		if k == "codex" && fgAgent == traexAgent {
 			k = traexAgent
 		}
+		state := a.OSC7501.State
+		status := hcStatus[state]
+		a.OSC7501.Authoritative = t.Foreground.Pid > 0 && k == fgAgent && (k == "claude" || k == "codex") &&
+			status != "" && (state == host.OSC7501Blocked || t.Status.Kind == "")
+		if fgAgent != "" && fgAgent != k {
+			// A report can survive the program that emitted it while the pane's foreground changes.
+			a.Agent, a.AgentStatus = fgAgent, proto.StatusUnknown
+			return withAgyPresence(a, t.Foreground)
+		}
 		a.Agent = k
-		a.AgentStatus = hcStatus[t.Status.State]
+		a.AgentStatus = status
 		if a.AgentStatus == "" {
 			a.AgentStatus = proto.StatusUnknown
 		}

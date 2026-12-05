@@ -16,8 +16,10 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/execpoolhost"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
@@ -336,6 +338,12 @@ func reservedCoreToolNames() map[string]bool {
 		"resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel", expandEventTool) {
 		out[name] = true
 	}
+	// Names a provider seam serves are not a kernel module's to take: the knowledge-history module's four
+	// kb_history_* tools are declared in its module.json mcp_tools and listed through knowledgeuihost.Tools. In a
+	// build without the seam the list is empty.
+	for _, name := range knowledgeuihost.Tools(moduleswitch.Set{}) {
+		out[name] = true
+	}
 	return out
 }
 
@@ -492,6 +500,8 @@ func moduleStored(v Settings, key string) json.RawMessage {
 		return json.RawMessage(v.BriefingWaits)
 	case weeklyReviewSettingKey:
 		return json.RawMessage(v.WeeklyReview)
+	case modapi.OwnerWordsProgressAwayKey:
+		return json.RawMessage(v.ProgressAway)
 	}
 	return nil
 }
@@ -506,6 +516,9 @@ func moduleStore(v *Settings, key string, raw json.RawMessage) error {
 		return nil
 	case weeklyReviewSettingKey:
 		v.WeeklyReview = moduleValue(raw)
+		return nil
+	case modapi.OwnerWordsProgressAwayKey:
+		v.ProgressAway = moduleValue(raw)
 		return nil
 	}
 	return errors.New(key + " has no place in the assistant's settings")

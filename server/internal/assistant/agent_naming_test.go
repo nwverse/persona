@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -29,12 +31,12 @@ func TestBadAgentNames(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"请求重试机制", "请求限流", "请假审批"} {
-		if !validAgentName(name) {
+		if !ValidAgentName(name) {
 			t.Errorf("meaningful model name rejected: %q", name)
 		}
 	}
 	for _, name := range []string{"◐ 修复导出", "# 修复导出", "Claude Code", strings.Repeat("名", 41), "two\nlines", "<title>"} {
-		if validAgentName(name) {
+		if ValidAgentName(name) {
 			t.Errorf("invalid model name accepted: %q", name)
 		}
 	}
@@ -114,10 +116,6 @@ func namingFixture(t *testing.T, answer func(http.ResponseWriter, *http.Request)
 	}()}
 	f.items = []proto.Item{{Seq: 1, Role: "user", Kind: proto.KindText, Text: "用中文工作，最后用中文汇报。修复 PDF 导出时丢失图片的问题。"}, {Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "正在检查导出图片的路径。"}, {Seq: 3, Role: "user", Kind: proto.KindText, Text: "先保证导出文件里能看到图片。"}}
 	return newTestService(t, f), f, calls
-}
-
-func namingReply(w http.ResponseWriter, text string) {
-	_ = json.NewEncoder(w).Encode(map[string]any{"content": []map[string]string{{"type": "text", "text": text}}, "stop_reason": "end_turn", "usage": map[string]int{"input_tokens": 100, "output_tokens": 10}})
 }
 
 func TestAgentNameLedgerPersists(t *testing.T) {
@@ -411,16 +409,11 @@ func TestAgentNameSkipsAgentIntroducedAndSubagent(t *testing.T) {
 	}
 }
 
-// Regression test (#22224): no_dialogue must not burn permanent Failures or spam retries/logs while session
+// Regression test (#22224): no_dialogue must not burn permanent Failures or spam retries while session
 // activity is unchanged, and must name the session once new transcript activity and dialogue arrive.
 func TestAgentNameNoDialogueDefersUntilActivityWithoutBurningFailures(t *testing.T) {
 	s, f, calls := namingFixture(t, func(w http.ResponseWriter, r *http.Request) { namingReply(w, "Fix PDF export") })
 	f.items = nil // no user/assistant text dialogue yet
-
-	var logs []string
-	s.logf = func(format string, args ...any) {
-		logs = append(logs, format)
-	}
 
 	t0 := time.Now().Truncate(time.Second)
 	c := proto.Session{
@@ -434,15 +427,12 @@ func TestAgentNameNoDialogueDefersUntilActivityWithoutBurningFailures(t *testing
 	c.SetOutputTokens(0)
 	f.setSessions("server", c)
 
-	// 1. First pass sees no_dialogue: logs once, records activity marker, keeps Failures == 0.
+	// 1. First pass sees no_dialogue: records activity marker, keeps Failures == 0.
 	if !s.tryAgentName(context.Background(), "server", c, t0) {
 		t.Fatal("first attempt should have run")
 	}
 	if calls.Load() != 0 {
 		t.Fatalf("model should not be called on no_dialogue, calls=%d", calls.Load())
-	}
-	if len(logs) != 1 {
-		t.Fatalf("expected 1 log on initial no_dialogue, got %d", len(logs))
 	}
 	key := agentNameKey("server", c.SessionID)
 	s.agentNames.mu.Lock()
@@ -452,18 +442,15 @@ func TestAgentNameNoDialogueDefersUntilActivityWithoutBurningFailures(t *testing
 		t.Fatalf("unexpected ledger record after no_dialogue: %+v", rec)
 	}
 
-	// 2. Repeated polls with unchanged activity are deferred (even hours later) with zero retries or logs.
+	// 2. Repeated polls with unchanged activity are deferred (even hours later) with zero retries.
 	for i := 1; i <= 5; i++ {
 		if s.tryAgentName(context.Background(), "server", c, t0.Add(time.Duration(i)*time.Hour)) {
 			t.Fatalf("attempt %d retried without new session activity", i)
 		}
 	}
-	if len(logs) != 1 {
-		t.Fatalf("no_dialogue spammed logs while unchanged: %d", len(logs))
-	}
 
 	// 3. Even if activity advances > agentNamingFailureLimit times before dialogue appears, Failures stays 0
-	// (never permanently blacklisted) and repeated no_dialogue does not spam logs.
+	// (never permanently blacklisted).
 	for step := 2; step <= agentNamingFailureLimit+2; step++ {
 		c.Rev = int64(step)
 		c.UpdatedAt = t0.Add(time.Duration(step) * time.Minute)
@@ -477,9 +464,6 @@ func TestAgentNameNoDialogueDefersUntilActivityWithoutBurningFailures(t *testing
 	s.agentNames.mu.Unlock()
 	if rec.Failures != 0 {
 		t.Fatalf("no_dialogue burned permanent Failures: %+v", rec)
-	}
-	if len(logs) != 1 {
-		t.Fatalf("repeated no_dialogue spammed logs: got %d, want 1", len(logs))
 	}
 
 	// 4. Once real dialogue arrives alongside new activity, the session is named cleanly.

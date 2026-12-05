@@ -27,20 +27,23 @@ import { ownedAssistant } from "../../../lib/scoped-assistant-api";
 import { countsOf, useSubscriptionSummary } from "../../../lib/subscriptions";
 import { Button, cx, Dialog, Loading, Spinner, toast } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
-import { Feishu, LARK_USES_COUNT, LarkUsesRows, Mail, MailInboxSwitch, type LarkGatewaySnapshot } from "../Connectors";
-import { GitHubInbox, SignInSteps, useActions, useIMessageSettings } from "../HubConnector";
+import { GitHubInbox, useActions } from "./ConnectorControls";
+import { SignInSteps } from "./ConnectorSignIn";
 import { Group, Row, SettingsHint, Switch } from "../SettingsParts";
 import { useChannelController } from "./ChannelSection";
 import { showHubSideNote } from "./ConnectorSection";
 import {
   BuiltinMark, ConnectorReadError, IntegrationDetailShell, IntegrationSubscriptionsRow,
   KnowledgeScopeRow, KnowledgeScopeShortcut, LastChannelEvent, openSettingsTarget,
-  originBadgeLabel, ProjectedStatus, SavedRepositoriesRow, type IntegrationDetailSlots,
+  originBadgeLabel, IntegrationStatus, SavedRepositoriesRow, type IntegrationDetailSlots,
 } from "./DetailShell";
 import type { IntegrationTarget } from "./model";
-import { DangerZone, DisclosureRow, SectionHeading } from "./primitives";
-import { editableSection, projectedSections, type ProjectedDetail } from "./projectedDetail";
+import { DangerZone, DisclosureRow, INSET_BANNER_CLASS, SectionHeading } from "./primitives";
+import { withChannelAccess, type IntegrationDetailModel } from "./detailModel";
+import { LARK_USES_COUNT, LarkGatewaySettings, LarkUsesRows, type LarkGatewaySnapshot } from "./LarkGatewaySettings";
+import { Mail, MailInboxSwitch } from "./MailBridge";
 import { useDetailConnectors } from "./useDetailConnectors";
+import { useIMessageSettings } from "./useIMessageSettings";
 import { useScopedAssistant } from "./useScopedAssistant";
 
 const CONN_DOT: Record<ConnectorTone, string> = {
@@ -53,7 +56,7 @@ const CONN_DOT: Record<ConnectorTone, string> = {
 export interface BuiltinDetailCommonProps {
   resourceKey: string;
   target: Extract<IntegrationTarget, { kind: "builtin" }>;
-  projection?: ProjectedDetail;
+  model: IntegrationDetailModel;
   manager: string;
   onBack?: () => void;
   onSwitchAssistant?: () => void;
@@ -61,29 +64,23 @@ export interface BuiltinDetailCommonProps {
   onOpenSources?: (state?: string, manager?: string) => void;
 }
 
-function projectedChannel(ctl: ReturnType<typeof useChannelController>, projection?: ProjectedDetail) {
-  if (!projection || !ctl.detail) return ctl;
-  const section = projectedSections(projection, "conversation_and_push", "channel").find(({ ref }) => ref.id === ctl.detail?.id);
-  return section && editableSection(section) ? ctl : { ...ctl, detail: { ...ctl.detail, read_only: true } };
-}
-
 // ── 1. Persona (`kind === "app"` system built-in) ───────────────────────────────────────
 
 export function PersonaAppDetail({
   resourceKey,
   target,
-  projection,
+  model,
   manager,
   onBack,
   onSwitchAssistant,
   onSettings,
 }: BuiltinDetailCommonProps) {
   const channelId = target.channelId ?? target.id;
-  const channelCtl = projectedChannel(useChannelController(channelId, manager), projection);
+  const channelCtl = withChannelAccess(useChannelController(channelId, manager), model);
   const d: ChannelDetail | null = channelCtl.detail;
 
   const refreshAll = () => {
-    projection?.refresh();
+    model.refresh();
     void channelCtl.load();
   };
 
@@ -209,10 +206,10 @@ export function PersonaAppDetail({
       onBack={onBack}
       onSwitchAssistant={onSwitchAssistant}
       onRefresh={refreshAll}
-      refreshDisabled={channelCtl.loading || projection?.loading}
+      refreshDisabled={channelCtl.loading || model.loading}
       mark={<BuiltinMark id={target.id} channel={d} />}
       title={title}
-      badge={originBadgeLabel(projection?.detail.item.origin, "builtin")}
+      badge={originBadgeLabel(model.item?.origin, "builtin")}
       status={status}
       headerLoading={channelCtl.loading && !d}
       headerBody={description ? <p className="text-meta leading-relaxed text-ink-2">{description}</p> : undefined}
@@ -228,7 +225,7 @@ export function PersonaAppDetail({
           <SettingsHint alert>{t("settings-integrations.channel_unavailable", { error: channelCtl.error })}</SettingsHint>
         </Group>
       ) : undefined}
-      projection={projection}
+      model={model}
       slots={slots}
       sectionTitles={{
         management: "",
@@ -242,7 +239,7 @@ export function PersonaAppDetail({
 export function GitHubBuiltinDetail({
   resourceKey,
   target,
-  projection,
+  model,
   manager,
   onBack,
   onSwitchAssistant,
@@ -251,16 +248,16 @@ export function GitHubBuiltinDetail({
 }: BuiltinDetailCommonProps) {
   const { client } = useScopedAssistant(ownedAssistant(manager), "connector", "github");
   const { connectors, loaded: connectorsLoaded, load: loadConnector, loading: connectorLoading, error: connectorReadError, onSaved } =
-    useDetailConnectors(["github"], manager, !!projection);
+    useDetailConnectors(model.relatedIds("connection", "connector", ["github"]), manager, model.readConnectors);
   const connector: HubConnector | undefined = connectors[0];
   const connectorError = connectorReadError || (connectorsLoaded && !connector ? t("settings-hubconnector.not_on_hub") : "");
 
   const reloadFresh = useCallback(() => loadConnector({ fresh: true }), [loadConnector]);
-  const actions = useActions("github", reloadFresh, client);
+  const actions = useActions(reloadFresh, client);
 
-  const editConnection = !projection || projectedSections(projection, "connection", "connector").some(editableSection);
-  const editInbox = !projection || projectedSections(projection, "inbox_and_sync", "connector").some(editableSection);
-  const showExternalSources = !projection || projectedSections(projection, "external_sources").some(editableSection);
+  const editConnection = model.canEdit("connection", "connector", "github");
+  const editInbox = model.canEdit("inbox_and_sync", "connector", "github");
+  const showExternalSources = model.canEdit("external_sources");
 
   const [auth, setAuth] = useState<GitHubAuth | null>(null);
   const [authError, setAuthError] = useState("");
@@ -283,7 +280,7 @@ export function GitHubBuiltinDetail({
   const bindingSummary = useExternalBindingSummary(manager, "github");
 
   const refreshAll = () => {
-    projection?.refresh();
+    model.refresh();
     void loadConnector({ fresh: true });
     loadAuth();
   };
@@ -333,9 +330,7 @@ export function GitHubBuiltinDetail({
       <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", CONN_DOT[connectorTone(connector)])} />
       <span className="truncate">{statusParts.join(" · ")}</span>
     </>
-  ) : projection ? (
-    <ProjectedStatus projection={projection} />
-  ) : undefined;
+  ) : <IntegrationStatus status={model.status} />;
 
   const showMasterSwitch = Boolean(editConnection && connector && (signsInHere(connector) || undescribed(connector)));
   const heroControl = showMasterSwitch && connector ? (
@@ -441,7 +436,7 @@ export function GitHubBuiltinDetail({
   const hasSyncPolicyCard = Boolean(connector && (hasSyncPolicyOtherRows || showExternalSources));
   const showKnowledgeScope = Boolean(connector && (connector.archive !== undefined || connector.capabilities?.includes("history")));
   const showDanger = Boolean(editConnection && connector && (storesData(connector) || connector.archive !== undefined));
-  const readOnlyNotice = projection && !editConnection
+  const readOnlyNotice = model.canShow("connection", "connector") && !editConnection
     ? `${t("settings-integrations.projection_read_only")} · ${t("settings-integrations.read_only_admin_hint")}`
     : undefined;
 
@@ -493,7 +488,7 @@ export function GitHubBuiltinDetail({
     </>
   ) : null;
 
-  const inboxSlot = (!projection || projectedSections(projection, "inbox_and_sync").length > 0 || showExternalSources) ? (
+  const inboxSlot = (model.canShow("inbox_and_sync") || showExternalSources) ? (
     <>
       {hasSyncPolicyCard && connector && (
         <PolicySummaryGroup
@@ -695,17 +690,17 @@ export function GitHubBuiltinDetail({
       onBack={onBack}
       onSwitchAssistant={onSwitchAssistant}
       onRefresh={refreshAll}
-      refreshDisabled={connectorLoading || projection?.loading}
+      refreshDisabled={connectorLoading || model.loading}
       mark={<BuiltinMark id="github" />}
       title={target.name ?? connector?.name ?? "GitHub"}
-      badge={originBadgeLabel(projection?.detail.item.origin, "builtin")}
+      badge={originBadgeLabel(model.item?.origin, "builtin")}
       status={status}
       headerLoading={connectorLoading && !connector}
       heroControl={heroControl}
       heroActionStrip={heroActionStrip}
       heroActionTone={heroActionTone}
       readOnlyNotice={readOnlyNotice}
-      projection={projection}
+      model={model}
       slots={{
         connection: connectionSlot,
         inbox: inboxSlot,
@@ -729,18 +724,17 @@ export function GitHubBuiltinDetail({
 export function MailBuiltinDetail({
   resourceKey,
   target,
-  projection,
+  model,
   manager,
   onBack,
   onSwitchAssistant,
   onSettings,
   onOpenSources,
 }: BuiltinDetailCommonProps) {
-  const serviceConnection = projectedSections(projection, "connection", "service")[0];
-  const editService = !projection || (!!serviceConnection && editableSection(serviceConnection));
-  const serviceReadOnly = Boolean(serviceConnection && !editService);
-  const showExternalSources = !projection || projectedSections(projection, "external_sources").some(editableSection);
-  const showInboxSection = showExternalSources || projectedSections(projection, "inbox_and_sync").length > 0;
+  const editService = model.canEdit("connection", "service");
+  const serviceReadOnly = model.canShow("connection", "service") && !editService;
+  const showExternalSources = model.canEdit("external_sources");
+  const showInboxSection = showExternalSources || model.canShow("inbox_and_sync");
 
   const [reloadKey, setReloadKey] = useState(0);
   const [addOpen, setAddOpen] = useState(false);
@@ -761,7 +755,7 @@ export function MailBuiltinDetail({
   }, [accounts]);
 
   const refreshAll = () => {
-    projection?.refresh();
+    model.refresh();
     setReloadKey((k) => k + 1);
   };
 
@@ -780,9 +774,7 @@ export function MailBuiltinDetail({
       <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", heroDot)} />
       <span className="truncate">{heroStatusText}</span>
     </>
-  ) : projection ? (
-    <ProjectedStatus projection={projection} />
-  ) : undefined;
+  ) : <IntegrationStatus status={model.status} />;
 
   const title = target.name ?? t("settings-connectors.mail");
   const description = target.description ?? t("settings-integrations.mail_description");
@@ -847,10 +839,10 @@ export function MailBuiltinDetail({
       onBack={onBack}
       onSwitchAssistant={onSwitchAssistant}
       onRefresh={refreshAll}
-      refreshDisabled={projection?.loading}
+      refreshDisabled={model.loading}
       mark={<BuiltinMark id="mail" />}
       title={title}
-      badge={originBadgeLabel(projection?.detail.item.origin, "builtin")}
+      badge={originBadgeLabel(model.item?.origin, "builtin")}
       status={status}
       heroControl={editService ? (
         <Button
@@ -873,7 +865,7 @@ export function MailBuiltinDetail({
       ) : undefined}
       heroActionTone={mailState.error ? "danger" : undefined}
       readOnlyNotice={serviceReadOnly ? `${t("settings-integrations.projection_read_only")} · ${t("settings-integrations.read_only_admin_hint")}` : undefined}
-      projection={projection}
+      model={model}
       slots={slots}
       sectionTitles={{
         connection: t("settings-integrations.mail_accounts_section"),
@@ -888,18 +880,17 @@ export function MailBuiltinDetail({
 export function LarkGatewayDetail({
   resourceKey,
   target,
-  projection,
+  model,
   manager,
   onBack,
   onSwitchAssistant,
   onSettings,
   onOpenSources,
 }: BuiltinDetailCommonProps) {
-  const serviceConnection = projectedSections(projection, "connection", "service")[0];
-  const editService = !projection || (!!serviceConnection && editableSection(serviceConnection));
-  const serviceReadOnly = Boolean(serviceConnection && !editService);
-  const showInboxSection = !projection || projectedSections(projection, "inbox_and_sync").length > 0;
-  const showExternalSources = !projection || projectedSections(projection, "external_sources").some(editableSection);
+  const editService = model.canEdit("connection", "service");
+  const serviceReadOnly = model.canShow("connection", "service") && !editService;
+  const showInboxSection = model.canShow("inbox_and_sync");
+  const showExternalSources = model.canEdit("external_sources");
 
   const [reloadKey, setReloadKey] = useState(0);
   const [snapshot, setSnapshot] = useState<LarkGatewaySnapshot | null>(null);
@@ -922,7 +913,7 @@ export function LarkGatewayDetail({
   }, [accountList]);
 
   const refreshAll = () => {
-    projection?.refresh();
+    model.refresh();
     setReloadKey((k) => k + 1);
   };
 
@@ -950,22 +941,14 @@ export function LarkGatewayDetail({
       <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", dot)} />
       <span className="truncate">{statusParts.join(" · ")}</span>
     </>
-  ) : projection ? (
-    <ProjectedStatus projection={projection} />
-  ) : undefined;
+  ) : <IntegrationStatus status={model.status} />;
 
   const title = target.name ?? t("settings-connectors.lark");
   const description = target.description ?? t("settings-integrations.lark_gateway_description");
 
   const slots: IntegrationDetailSlots = {
     connection: editService ? (
-      <Feishu
-        manager={manager}
-        reloadKey={reloadKey}
-        hideExternalSources
-        embeddedInV2
-        onSnapshot={setSnapshot}
-      />
+      <LarkGatewaySettings manager={manager} reloadKey={reloadKey} onSnapshot={setSnapshot} />
     ) : undefined,
 
     inbox: showInboxSection ? (
@@ -1023,10 +1006,10 @@ export function LarkGatewayDetail({
       onBack={onBack}
       onSwitchAssistant={onSwitchAssistant}
       onRefresh={refreshAll}
-      refreshDisabled={snapshot?.loading || projection?.loading}
+      refreshDisabled={snapshot?.loading || model.loading}
       mark={<BuiltinMark id="lark" />}
       title={title}
-      badge={originBadgeLabel(projection?.detail.item.origin, "builtin")}
+      badge={originBadgeLabel(model.item?.origin, "builtin")}
       status={status}
       headerLoading={Boolean(snapshot?.loading && !st)}
       headerBody={description ? <p className="text-meta leading-relaxed text-ink-2">{description}</p> : undefined}
@@ -1038,7 +1021,7 @@ export function LarkGatewayDetail({
       ) : undefined}
       heroActionTone={gatewayError ? "danger" : undefined}
       readOnlyNotice={serviceReadOnly ? `${t("settings-integrations.projection_read_only")} · ${t("settings-integrations.read_only_admin_hint")}` : undefined}
-      projection={projection}
+      model={model}
       slots={slots}
       sectionTitles={{
         connection: t("settings-integrations.lark_accounts_display_section"),
@@ -1063,7 +1046,7 @@ export function LarkCLIIntegratedBanner({
   return (
     <div
       data-larkcli-integrated-hint
-      className="mb-6 flex flex-wrap items-center gap-2.5 rounded-card bg-inset px-4 py-2.5 shadow-hairline"
+      className={cx("mb-6 gap-2.5", INSET_BANNER_CLASS)}
     >
       <Icon name="info" size={14} className="shrink-0 text-ink-3" />
       <p className="min-w-0 flex-1 text-label leading-relaxed text-ink-2">
@@ -1091,7 +1074,7 @@ export function LarkCLIIntegratedBanner({
 export function IMessageBuiltinDetail({
   resourceKey,
   target,
-  projection,
+  model,
   manager,
   onBack,
   onSwitchAssistant,
@@ -1099,21 +1082,21 @@ export function IMessageBuiltinDetail({
 }: BuiltinDetailCommonProps) {
   const { client } = useScopedAssistant(ownedAssistant(manager), "connector", "imessage");
   const { connectors, loaded: connectorsLoaded, load: loadConnector, loading: connectorLoading, error: connectorReadError } =
-    useDetailConnectors(["imessage"], manager, !!projection);
+    useDetailConnectors(model.relatedIds("connection", "connector", ["imessage"]), manager, model.readConnectors);
   const connector: HubConnector | undefined = connectors[0];
   const connectorError = connectorReadError || (connectorsLoaded && !connector ? t("settings-hubconnector.not_on_hub") : "");
 
-  const editConnection = !projection || projectedSections(projection, "connection", "connector").some(editableSection);
-  const editInbox = !projection || projectedSections(projection, "inbox_and_sync", "connector").some(editableSection);
-  const showExternalSources = !projection || projectedSections(projection, "external_sources").some(editableSection);
+  const editConnection = model.canEdit("connection", "connector", "imessage");
+  const editInbox = model.canEdit("inbox_and_sync", "connector", "imessage");
+  const showExternalSources = model.canEdit("external_sources");
 
-  const messages = useIMessageSettings(client, editConnection, projection?.refresh);
+  const messages = useIMessageSettings(client, editConnection, model.refresh);
   const reloadFresh = useCallback(() => loadConnector({ fresh: true }), [loadConnector]);
-  const actions = useActions("imessage", reloadFresh, client);
+  const actions = useActions(reloadFresh, client);
   const bindingSummary = useExternalBindingSummary(manager, "imessage");
 
   const refreshAll = () => {
-    projection?.refresh();
+    model.refresh();
     void reloadFresh();
     messages.load(true);
   };
@@ -1131,9 +1114,7 @@ export function IMessageBuiltinDetail({
       <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", CONN_DOT[connectorTone(connector)])} />
       <span className="truncate">{statusParts.join(" · ")}</span>
     </>
-  ) : projection ? (
-    <ProjectedStatus projection={projection} />
-  ) : undefined;
+  ) : <IntegrationStatus status={model.status} />;
 
   const showMasterSwitch = Boolean(editConnection && connector && (signsInHere(connector) || undescribed(connector)));
   const heroControl = showMasterSwitch && connector ? (
@@ -1157,7 +1138,7 @@ export function IMessageBuiltinDetail({
     (editInbox && (connector.inbox !== undefined || connector.archive !== undefined)) ||
     showKnowledgeScope,
   );
-  const readOnlyNotice = projection && !editConnection
+  const readOnlyNotice = model.canShow("connection", "connector") && !editConnection
     ? `${t("settings-integrations.projection_read_only")} · ${t("settings-integrations.read_only_admin_hint")}`
     : undefined;
 
@@ -1224,10 +1205,10 @@ export function IMessageBuiltinDetail({
       onBack={onBack}
       onSwitchAssistant={onSwitchAssistant}
       onRefresh={refreshAll}
-      refreshDisabled={connectorLoading || projection?.loading}
+      refreshDisabled={connectorLoading || model.loading}
       mark={<BuiltinMark id="imessage" />}
       title={target.name ?? connector?.name ?? "Messages"}
-      badge={originBadgeLabel(projection?.detail.item.origin, "builtin")}
+      badge={originBadgeLabel(model.item?.origin, "builtin")}
       status={status}
       headerLoading={connectorLoading && !connector}
       headerBody={<p className="text-meta leading-relaxed text-ink-2">{t("settings-hubconnector.imessage_read_only")}</p>}
@@ -1243,7 +1224,7 @@ export function IMessageBuiltinDetail({
       ) : undefined}
       heroActionTone={connector?.error ? (connector.status === "starting" ? "neutral" : connector.status === "rate_limited" ? "caution" : "danger") : undefined}
       readOnlyNotice={readOnlyNotice}
-      projection={projection}
+      model={model}
       slots={{
         inbox: inboxSlot,
         externalSources: externalSourcesSlot,

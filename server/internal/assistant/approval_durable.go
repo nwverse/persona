@@ -1126,6 +1126,7 @@ func (s *Service) applyPreparedMessageSend(
 		sendText := finalEditableText
 		auditText := finalEditableText
 		editedFrom := prepared.editableText
+		sendMentions := survivingMentions
 		if chosen.Connector == "larkcli" {
 			sendText = finalWireText
 			auditText = finalWireText
@@ -1146,7 +1147,7 @@ func (s *Service) applyPreparedMessageSend(
 		actualChannel = chosen.Connector
 		actualTarget = dispatchTarget
 		actualIdentity = string(chosen.Identity)
-		already, sendErr = s.sendPreparedOutbound(applyCtx, chosen, in.Channel, dispatchTarget, sendText, auditText, meta.SendID, survivingMentions, sendReplyTo, sendReplyInThread, sendApproval)
+		already, sendErr = s.sendPreparedOutbound(applyCtx, chosen, in.Channel, dispatchTarget, sendText, auditText, meta.SendID, sendMentions, sendReplyTo, sendReplyInThread, sendApproval)
 	}
 	if sendErr != nil {
 		if edited {

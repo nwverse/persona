@@ -3,11 +3,11 @@
 // browser's switch, before the hub's hello), its routes and sidebar entries only while it is, and loading its strings,
 // then its code, only while it is on.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { parse } from "../lib/router";
+import { href, parse } from "../lib/router";
 import { getState, reset, subscribe } from "../lib/store";
 
 const setState = (patch: Partial<ReturnType<typeof getState>>) => Object.assign(getState(), patch);
-import { cardRendererOf, CHAT_SLOTS, chatSlotFillers, SHELL_SLOTS, shellSlotFillers, connectModuleHub, CORE_CARD_KINDS, enabledSettingsTabs, hubServes, loadedModule, MODULE_API, MODULES_FEATURE, moduleFeature, enabledNavItems, moduleExtensionAt, moduleKBKindAt, loadModule, moduleNavKey, moduleRouteAt, moduleState, moduleTitle, registeredModules, registerModule, resetModulesForTest, settingsRowFillers, standaloneAt, standaloneOn, subscribeModules, takeAnsweredCall, TASKS_SLOTS, tasksSlotFillers, type ModuleDescriptor } from "./module-host";
+import { cardRendererOf, CHAT_SLOTS, chatSlotFillers, SHELL_SLOTS, shellSlotFillers, connectModuleHub, CORE_CARD_KINDS, enabledSettingsContributions, enabledSettingsTabs, hubServes, loadedModule, MODULE_API, MODULES_FEATURE, moduleFeature, enabledNavItems, moduleExtensionAt, moduleKBKindAt, loadModule, moduleNavKey, moduleRouteAt, moduleState, moduleTitle, registeredModules, registerModule, resetModulesForTest, settingsRowFillers, standaloneAt, standaloneOn, subscribeModules, takeAnsweredCall, TASKS_SLOTS, tasksSlotFillers, type ModuleDescriptor } from "./module-host";
 import { forgetModuleSwitches, moduleSwitchedOff, setModuleSwitchedOff } from "./module-switch";
 
 const code = vi.fn(async () => ({ Page: () => null }));
@@ -302,6 +302,23 @@ describe("loading", () => {
     expect(code).not.toHaveBeenCalled();
   });
 
+  it("can open a manager-scoped route when the selected assistant does not offer that module", async () => {
+    connectModuleHub(getState, subscribe, {
+      read: (id) => id === "owner" ? [MODULES_FEATURE, "module.garden"] : [MODULES_FEATURE],
+      subscribe: () => () => {},
+    });
+    registerModule(garden({
+      routes: [{ base: "garden", title: () => "Garden", managerScoped: true }],
+    }));
+    const route = parse("/garden/items/one", "?manager=owner");
+    expect(route).toEqual({ name: "module", module: "garden", base: "garden", path: ["items", "one"], manager: "owner" });
+    expect(href(route)).toBe("/garden/items/one?manager=owner");
+    expect(enabledNavItems()).toEqual([]);
+    await expect(loadModule("garden")).rejects.toThrow(/not enabled/);
+    await expect(loadModule("garden", "owner")).resolves.toHaveProperty("Page");
+    await expect(loadModule("garden", "other")).rejects.toThrow(/not enabled/);
+  });
+
   it("loads an enabled module's strings, then its code, once", async () => {
     const order: string[] = [];
     strings.mockImplementationOnce(async () => (order.push("strings"), { default: { "garden.title": "Garden" }, fallbacks: {} }));
@@ -356,8 +373,9 @@ describe("chat slots, Settings categories and card renderers", () => {
     expect(code).not.toHaveBeenCalled();
     await loadModule("garden");
     for (const slot of SHELL_SLOTS) expect(shellSlotFillers(slot)).toEqual([{ id: "garden", Component: Part }]);
+    // #22594: what it keeps live outlives its switch (a meeting recording the module's page started)
     setModuleSwitchedOff("garden", true);
-    for (const slot of SHELL_SLOTS) expect(shellSlotFillers(slot)).toEqual([]);
+    for (const slot of SHELL_SLOTS) expect(shellSlotFillers(slot)).toEqual([{ id: "garden", Component: Part }]);
     setModuleSwitchedOff("garden", false);
     resetModulesForTest();
     code.mockImplementationOnce(async () => ({}) as never);
@@ -416,6 +434,32 @@ describe("chat slots, Settings categories and card renderers", () => {
     setState({ loaded: true, features: [MODULES_FEATURE] });
     expect(enabledSettingsTabs()).toEqual([]);
     expect(cardRendererOf("garden-card")).toBeUndefined();
+  });
+
+  it("projects the four Settings mounts from enabled descriptors without loading module code", () => {
+    const tab = { key: "garden", label: () => "Garden", hint: () => "Garden preferences", icon: "heart", group: "device" } as const;
+    const page = { key: "garden", label: tab.label, hint: tab.hint, anchors: ["garden-models"] } as const;
+    const entry = { tab: "models", group: tab.label, anchor: "garden-models", modelsPage: page.key } as const;
+    registerModule(garden({ settingsTabs: [tab], settingsRows: ["models.computers"], modelsPages: [page], settingsSearch: [entry] }));
+    const contributions = enabledSettingsContributions();
+    expect(contributions).toEqual([
+      { kind: "tab", module: "garden", tab },
+      { kind: "row", module: "garden", place: "models.computers" },
+      { kind: "models-page", module: "garden", page },
+      { kind: "search", module: "garden", entry },
+    ]);
+    const first = contributions[0];
+    expect(first?.kind === "tab" && first.tab).toBe(tab);
+    expect(code).not.toHaveBeenCalled();
+    expect(strings).not.toHaveBeenCalled();
+
+    setModuleSwitchedOff("garden", true);
+    expect(enabledSettingsContributions()).toEqual([]);
+    setModuleSwitchedOff("garden", false);
+    setState({ loaded: true, features: [MODULES_FEATURE] });
+    expect(enabledSettingsContributions()).toEqual([]);
+    setState({ features: [MODULES_FEATURE, moduleFeature("garden")] });
+    expect(enabledSettingsContributions()).toEqual(contributions);
   });
 
   it("keeps CORE_CARD_KINDS to the pending-card kinds lib/types.ts names", async () => {

@@ -51,7 +51,7 @@ import { OverlayBoundary } from "../LazyOverlay";
 import type { PlanMode } from "./PermissionPicker";
 import { useSendHistory } from "./useSendHistory";
 import { permissionsCommand, PERMISSIONS_COMMAND, requestPermissionPicker } from "../../lib/permissions-command";
-import { hasSlashSkillQuery, openPickerCommand, rankCommands } from "../../lib/composer-commands";
+import { hasSlashSkillQuery, openPickerCommand, rankCommands, SLASH_LIMIT } from "../../lib/composer-commands";
 import { escapeCountsForEdit, upStartsEdit, type EditLastBox } from "../../lib/edit-last-key";
 import { t } from "../../i18n";
 import type { ComposerAction } from "../../core/module-host";
@@ -152,6 +152,7 @@ export const Composer = memo(function Composer({
   trailing,
   suggestion,
   suggestionRisky,
+  suggestionHidden,
   mention,
   planMode,
   onFocusChange,
@@ -205,6 +206,9 @@ export const Composer = memo(function Composer({
   suggestion?: string;
   /** The suggestion is risky (Session.suggestion_risky): it is only filled in, with no one-tap send. */
   suggestionRisky?: boolean;
+  /** A card waits in the chat's dock (a question, an approval, a task decision): the suggestion is not offered, so the
+   *  card stays the one place to answer it (#23226). Unlike `needsYou` it changes nothing about sending. */
+  suggestionHidden?: boolean;
   /** Turns on the @ menu: the chat's files and folder, and other sessions. */
   mention?: MentionSource;
   /** The + / @ panel's Plan mode check row (#5324, PermissionPicker.tsx `usePlanMode`), where the session has modes. */
@@ -344,7 +348,7 @@ export const Composer = memo(function Composer({
 
   const quote = quotes.length > 0;
   // pictures being read for this box, counted against a message's pictures before they land (their size unknown yet)
-  const reading = useRef(0);
+  const reading = useMemo(() => ({ current: 0 }), [draftKey]);
   const commentReads = useMemo(() => new Set<object>(), [draftKey]);
   const limits = () => imageLimitsFor(agent);
   // whether a picture of `size` base64 characters fits beside those in the box and those being read (#12973)
@@ -357,8 +361,9 @@ export const Composer = memo(function Composer({
     void loadComposerOverlays().then((m) => m.showImageRoomError(why, limits()));
   const imageTarget = { draftKey, machineId, uploadDest, limits };
   const appendImage = (a: Attachment) => {
-    preloadComposerOverlay();
     setComposerImages(draftKey, [...getComposerImages(draftKey), a]);
+    if (!mounted.current || keyNow.current !== draftKey) return;
+    preloadComposerOverlay();
     setImagePreview((cur) => (cur && !cur.closing ? { ...cur, id: a.id } : cur));
   };
   const closeImagePreview = () => {
@@ -644,7 +649,7 @@ export const Composer = memo(function Composer({
     el.setSelectionRange(a, b);
   }, [expanded]);
 
-  const quickPrompts = useQuickPrompts();
+  const quickPrompts = useQuickPrompts(draft.startsWith("/"));
   // your saved prompts (#7329) after the chat's own commands, read once a box has the focus or a "/"
   const savedPrompts = useSavedPromptRows(focused || draft.startsWith("/"));
   const allCommands = useMemo(() => [...commands, ...savedPrompts, ...promptCommands(quickPrompts)], [commands, savedPrompts, quickPrompts]);
@@ -657,8 +662,30 @@ export const Composer = memo(function Composer({
   const menusShown = useRef({ slash: false, at: false });
   const slashOpen = !disabled && query !== null && (allCommands.length > 0 || slashSkillActive) && (!ime.composing || menusShown.current.slash);
   const closeSlash = useCallback(() => setDismissed(true), []);
-  const rows = useMemo(() => (slashOpen ? rankCommands(allCommands, query) : []), [slashOpen, query, allCommands]);
-  useEffect(() => setActive(0), [query]);
+  const [heldSlashRow, setHeldSlashRow] = useState<{ query: string; row: Command }>();
+  const rows = useMemo(() => {
+    const ranked = slashOpen ? rankCommands(allCommands, query) : [];
+    if (heldSlashRow?.query === query && ranked.length === SLASH_LIMIT && allCommands.includes(heldSlashRow.row) && !ranked.includes(heldSlashRow.row)) {
+      ranked[SLASH_LIMIT - 1] = heldSlashRow.row;
+    }
+    return ranked;
+  }, [slashOpen, query, allCommands, heldSlashRow]);
+  useEffect(() => { setActive(0); setHeldSlashRow(undefined); }, [query, draftKey]);
+  const [previousSlash, setPreviousSlash] = useState({ query, rows, quickPrompts });
+  if (rows !== previousSlash.rows) {
+    setPreviousSlash({ query, rows, quickPrompts });
+    // Keep the command selected before the command or skill palette sees the new ranking.
+    const selected = query === previousSlash.query && quickPrompts !== previousSlash.quickPrompts ? previousSlash.rows[active] : undefined;
+    if (selected) {
+      const index = rows.findIndex((row) => (row.key ?? row.word) === (selected.key ?? selected.word));
+      if (index >= 0 && index !== active) setActive(index);
+      // A late match can push the selected command past the cap.
+      if (index < 0 && query !== null && rows.length === SLASH_LIMIT && allCommands.includes(selected)) {
+        setHeldSlashRow({ query, row: selected });
+        setActive(SLASH_LIMIT - 1);
+      }
+    }
+  }
 
   // @: the token just before the caret (lib/mentions.ts)
   const atToken = !disabled && mention && focused && !dismissed && !recall && query === null && caret >= 0 && caret <= draft.length ? mentionAt(draft, caret) : null;
@@ -772,7 +799,7 @@ export const Composer = memo(function Composer({
     const files = Array.from(picked);
     const { addPickedFiles } = await loadComposerOverlays();
     await addPickedFiles(files, imageTarget, {
-      current: () => mounted.current && keyNow.current === draftKey && canWriteDraft(),
+      current: canWriteDraft,
       reading, roomForImage, attach: appendImage,
     });
   };
@@ -816,7 +843,7 @@ export const Composer = memo(function Composer({
   // Claude's suggested next message (iOS SuggestionPill): while the box is empty and the agent waits for a message
   // (not working, not on a card); a tap fills it
   // in, "Send now" sends it as it is (the node drops it once the agent works again)
-  const pill = suggestion && suggestion !== sentPill && !blocked && !draft && !pastedBlocks.length && !atts.length && !contexts.length && !quote && !working && !needsYou && !disabled ? suggestion : null;
+  const pill = suggestion && suggestion !== sentPill && !blocked && !draft && !pastedBlocks.length && !atts.length && !contexts.length && !quote && !working && !needsYou && !suggestionHidden && !disabled ? suggestion : null;
   const fillSuggestion = (text: string) => {
     setDraft([text]);
     setDismissed(true);

@@ -202,7 +202,8 @@ const (
 	EventUpdated             = "manager.updated" // Hello again: hub.json's assistant section or the machines changed
 	EventResync              = "manager.resync"  // {}: report the whole snapshot again
 
-	// EventStartEnded (StartEnded): how an app's start the node ran before answering went (POST /api/v1/sessions).
+	// EventStartEnded (StartEnded): how an app's start the node ran before answering went (POST /api/v1/sessions), and
+	// the session it made in Claude's desktop app, to name.
 	EventStartEnded = "session.start_ended"
 
 	// EventConversationSent (ConversationSent): how an app's message to one of the assistant's conversations went, as
@@ -287,13 +288,15 @@ type HTTPRequest struct {
 	Path       string              `json:"path"`
 	Query      string              `json:"query,omitempty"`
 	Header     map[string][]string `json:"header,omitempty"`
+	// AcceptBodyGzip is set by the hub for buffered replies it can pass through to a gzip-capable app.
+	AcceptBodyGzip bool `json:"accept_body_gzip,omitempty"`
 	// BodyStream is set on MethodHTTPStreamed only, in place of Body: where the body comes from.
 	BodyStream *BodyStream `json:"body_stream,omitempty"`
 	// Body stays the last field: hub/bus_forward.go httpParams appends it to the rest as written.
 	Body []byte `json:"body,omitempty"`
 }
 
-// HTTPResponse is http.request's answer, written back to the app unchanged.
+// HTTPResponse is http.request's answer. Body uses the coding declared in Header, if any.
 type HTTPResponse struct {
 	ShareAuthority *devicewire.ShareAuthority `json:"share_authority,omitempty"`
 	Status         int                        `json:"status"`

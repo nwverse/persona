@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -452,38 +454,54 @@ func TestCIWatchOldResultCannotWakeNewTurn(t *testing.T) {
 	}
 }
 
+// A CI watch's wake cannot overwrite a new turn that replaced its entry meanwhile: one written while the wake read the
+// computer offline, or while it read the session list with the wake switch turned off.
 func TestCIWatchGuardCannotOverwriteNewTurn(t *testing.T) {
-	ctx := context.Background()
-	s, f := workService(t)
-	c := stopped("ci", "PR #12 CI")
-	f.sessions["box"] = []proto.Session{c}
-	at := turnEnd.Add(time.Minute)
-	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at, CI: &proto.WorkCI{Number: 12}}}
-	s.putWork(ctx, e)
-	f.devices = []Device{{ID: "box", Online: false, Reachable: false}}
-	swapped := false
-	h := &ciSwapHub{fakeHub: f}
-	h.onDevice = func(p DeviceCall) {
-		if swapped || p.Method != DeviceDevicesList {
-			return
-		}
-		swapped = true
-		later := turnEnd.Add(time.Minute)
-		wake := later.Add(time.Minute)
-		next := e
-		next.TurnAt = later
-		next.WakeAt = &wake
-		next.Work.WakeAt = wake
-		next.Work.CI = &proto.WorkCI{Number: 13}
-		s.work.mu.Lock()
-		s.work.entries[[2]string{"box", "ci"}] = &next
-		s.work.mu.Unlock()
-	}
-	setHub(s, h)
-	s.workWake(ctx, s.newWorkView(ctx), [2]string{"box", "ci"}, at)
-	got := entryOf(t, s, "ci")
-	if !swapped || got.Work.CI == nil || got.Work.CI.Number != 13 || !got.TurnAt.Equal(turnEnd.Add(time.Minute)) {
-		t.Fatalf("new turn overwritten: %+v", got)
+	for _, tc := range []struct {
+		name     string
+		disabled bool
+	}{{"computer offline", false}, {"wake switched off", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			s, f := workService(t)
+			c := stopped("ci", "PR #12 CI")
+			f.sessions["box"] = []proto.Session{c}
+			at := turnEnd.Add(time.Minute)
+			e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at, CI: &proto.WorkCI{Number: 12}}}
+			s.putWork(ctx, e)
+			swapOn := DeviceSessionsList
+			if !tc.disabled {
+				f.devices = []Device{{ID: "box", Online: false, Reachable: false}}
+				swapOn = DeviceDevicesList
+			}
+			swapped := false
+			h := &ciSwapHub{fakeHub: f}
+			h.onDevice = func(p DeviceCall) {
+				if swapped || p.Method != swapOn {
+					return
+				}
+				swapped = true
+				later := turnEnd.Add(time.Minute)
+				wake := later.Add(time.Minute)
+				next := e
+				next.TurnAt = later
+				next.WakeAt = &wake
+				next.Work.WakeAt = wake
+				next.Work.CI = &proto.WorkCI{Number: 13}
+				s.work.mu.Lock()
+				s.work.entries[[2]string{"box", "ci"}] = &next
+				if tc.disabled {
+					s.work.switches.Wake = false
+				}
+				s.work.mu.Unlock()
+			}
+			setHub(s, h)
+			s.workWake(ctx, s.newWorkView(ctx), [2]string{"box", "ci"}, at)
+			got := entryOf(t, s, "ci")
+			if !swapped || got.Work.CI == nil || got.Work.CI.Number != 13 || !got.TurnAt.Equal(turnEnd.Add(time.Minute)) {
+				t.Fatalf("new turn overwritten: %+v", got)
+			}
+		})
 	}
 }
 
@@ -597,41 +615,6 @@ func TestCIWatchRetriesTransientConnectorFailure(t *testing.T) {
 	s.workWake(ctx, s.newWorkView(ctx), [2]string{"box", "ci"}, turnEnd.Add(4*time.Minute))
 	if calls != 3 || sends != 1 {
 		t.Fatalf("calls %d sends %d", calls, sends)
-	}
-}
-
-func TestCIWatchDisabledGuardCannotOverwriteNewTurn(t *testing.T) {
-	ctx := context.Background()
-	s, f := workService(t)
-	c := stopped("ci", "PR #12 CI")
-	f.sessions["box"] = []proto.Session{c}
-	at := turnEnd.Add(time.Minute)
-	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at, CI: &proto.WorkCI{Number: 12}}}
-	s.putWork(ctx, e)
-	swapped := false
-	h := &ciSwapHub{fakeHub: f}
-	h.onDevice = func(p DeviceCall) {
-		if swapped || p.Method != DeviceSessionsList {
-			return
-		}
-		swapped = true
-		later := turnEnd.Add(time.Minute)
-		wake := later.Add(time.Minute)
-		next := e
-		next.TurnAt = later
-		next.WakeAt = &wake
-		next.Work.WakeAt = wake
-		next.Work.CI = &proto.WorkCI{Number: 13}
-		s.work.mu.Lock()
-		s.work.entries[[2]string{"box", "ci"}] = &next
-		s.work.switches.Wake = false
-		s.work.mu.Unlock()
-	}
-	setHub(s, h)
-	s.workWake(ctx, s.newWorkView(ctx), [2]string{"box", "ci"}, at)
-	got := entryOf(t, s, "ci")
-	if !swapped || got.Work.CI == nil || got.Work.CI.Number != 13 || !got.TurnAt.Equal(turnEnd.Add(time.Minute)) {
-		t.Fatalf("new turn overwritten: %+v", got)
 	}
 }
 
@@ -1102,42 +1085,6 @@ func TestCICompletedTodoGuardsAfterRetirementWriteFailure(t *testing.T) {
 	if closed, _, err = restarted.ciClosedTodo(ctx, "box", "ci", "", proto.WorkState{}, time.Time{}); err != nil || closed {
 		t.Fatalf("reopened todo blocked: %v %v", closed, err)
 	}
-}
-
-// restoredTodoCIStore keeps the completed todo and its agent separately from
-// work-state writes, as the production database does across a restart.
-type restoredTodoCIStore struct {
-	failingDeferredWorkStore
-	todoStore
-	doneAt     time.Time
-	reopenedAt *time.Time
-	failTodo   bool
-}
-
-func (s *restoredTodoCIStore) ListTodos(context.Context) ([]db.TodoRow, error) {
-	if s.failTodo {
-		return nil, errors.New("todo database unavailable")
-	}
-	if s.doneAt.IsZero() {
-		return nil, nil
-	}
-	row := db.TodoRow{ID: "done", DoneAt: &s.doneAt, ReopenedAt: s.reopenedAt}
-	if s.reopenedAt != nil {
-		row.DoneAt = nil
-	}
-	return []db.TodoRow{row}, nil
-}
-func (*restoredTodoCIStore) ListAllTodoSpaces(context.Context) ([]db.TodoSpaceRow, error) {
-	return nil, nil
-}
-func (*restoredTodoCIStore) ListAllTodoAgents(context.Context) ([]db.TodoAgentRow, error) {
-	return []db.TodoAgentRow{{TodoID: "done", MachineID: "box", SessionID: "ci"}}, nil
-}
-func (*restoredTodoCIStore) ListTodoThreads(context.Context) (map[string]db.TodoThread, error) {
-	return nil, nil
-}
-func (*restoredTodoCIStore) ListTodoSources(context.Context) (map[string]db.TodoSource, error) {
-	return nil, nil
 }
 
 func TestCIWatchRetriesTriageAfterTodoReadFailure(t *testing.T) {

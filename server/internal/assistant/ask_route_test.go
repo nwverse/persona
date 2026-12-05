@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -701,7 +702,7 @@ func TestUserApproval(t *testing.T) {
 			t.Errorf("%s %s %s: the user's = %v, want %v (%q)", tc.ix.ToolName, tc.ix.ToolInput, tc.ix.Plan, got, tc.user, userApproval(tc.ix))
 		}
 	}
-	for _, w := range userApprovalWords {
+	for _, w := range ownercard.ApprovalWords {
 		if !slices.Contains(riskyWords, w) {
 			t.Errorf("%q is not one of riskyWords", w)
 		}
@@ -1574,10 +1575,10 @@ func TestAskRoutesNonScreenCardsToLiveSideConversation(t *testing.T) {
 		}
 		answerOf(t, escDone)
 
-		// Without leaders configured, noLeaderAskRoutable guards remain intact (plans & six-class owner cards stay out).
+		// Without leaders configured, an agent's plan still goes to its supervisor; six-class owner cards stay out.
 		plan := remoteAskPlan("ix_side_plan_nolead", "remote-worker-1")
-		if _, _, _, ok := e.s.askLadder(ctx, plan); ok {
-			t.Fatal("askLadder routed IxPlan when assistant.leaders is empty")
+		if ladder, _, _, ok := e.s.askLadder(ctx, plan); !ok || !slices.Equal(ladder, []string{"side1"}) {
+			t.Fatalf("askLadder(plan) without leaders = %v %v, want [side1]", ladder, ok)
 		}
 		delPerm := remoteAskPermission("ix_side_delete_nolead", "remote-worker-1")
 		delPerm.Summary = "delete production data"
@@ -1677,9 +1678,10 @@ func TestAskSideConversationFallbacksAndEdgeCases(t *testing.T) {
 			want:    []string{"conv1"},
 		},
 		{
-			name:    "non_main_space",
+			// Custody (design section 3.3.2): a conversation in a space supervises the tasks it dispatched.
+			name:    "space_conversation_supervises",
 			session: &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Space: "health", Status: proto.StatusIdle},
-			want:    []string{"conv1"},
+			want:    []string{"side1"},
 		},
 		{
 			name: "runtime_without_supervision_policy",

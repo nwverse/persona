@@ -603,6 +603,19 @@ final class AppModel {
     }
     /// An Inbox item a link asked to open (`HubPage.inboxItem`): the Inbox pushes it and clears this.
     var inboxToOpen: InboxOpenRequest?
+    /// The Inbox's History tab asked for (`openInboxHistory`): the Inbox shows it and clears this.
+    var inboxHistory: InboxHistoryRequest?
+
+    /// The Inbox's History tab (#22964), at `focus`'s record when one is named: what Persona told you, which had a
+    /// page of its own (Notifications) before. A link to that page, or `-openShellPage notifications`, lands here.
+    func openInboxHistory(focus: String? = nil) {
+        inboxHistory = InboxHistoryRequest(focus: focus)
+        #if os(iOS)
+        showShellPage(.inbox)
+        #else
+        selectedTab = .mail
+        #endif
+    }
     #if os(iOS)
     let pageVisibility = HubPageVisibility()
     @ObservationIgnored var deferredNavigationEntry: (page: HubPage, group: String)?
@@ -723,6 +736,9 @@ final class AppModel {
     private(set) var agentsHighlightsEnabled = false
     /// Bumped when `assistant_settings` arrives for the shown assistant so open settings pages (such as Labs) reload.
     private(set) var assistantSettingsRevision = 0
+    /// Moves on each `assistant_watches` push from the hub-level group's hub (#21594), naming the assistant whose watches
+    /// changed: an open Watching for You reads them again when they are the ones it shows.
+    private(set) var assistantWatchesEvent = AssistantWatchesEvent()
     /// Bumped on hub changes relevant to `GET /api/v1/agents/highlights` while Highlights is enabled.
     private(set) var highlightsInvalidationRevision = 0
     /// GET /api/v1/assistant failed while no settings are held: the new-conversation page shows Couldn't Load Settings with a retry
@@ -2289,6 +2305,33 @@ final class AppModel {
         }
     }
 
+    /// Settings › Assistant › Follow-up Messages (#3278, #23266): whether a message sent while Persona is still replying
+    /// interrupts immediately (`true`) or queues until the reply finishes (`false`, default). Shown at once, put back if
+    /// the hub refuses or does not confirm the write.
+    func setInterjectBackground(_ on: Bool) async {
+        guard let api, var shown = assistantConfig, shown.interjectBackground != nil, shown.interjectBackground != on else { return }
+        let was = shown.interjectBackground
+        let owner = shown.manager
+        shown.interjectBackground = on
+        assistantConfig = shown
+        do {
+            let st = try await api.setAssistant(APIClient.AssistantConfigBody(interjectBackground: on))
+            guard showsPage(of: api), (owner ?? "").isEmpty || assistantConfig?.manager == owner else { return }
+            let ownerMatches = (owner ?? "").isEmpty || st.manager == owner
+            if !ownerMatches || st.interjectBackground != on {
+                assistantConfig?.interjectBackground = ownerMatches ? (st.interjectBackground ?? was) : was
+                show(URLError(.badServerResponse))
+                return
+            }
+            assistantConfig?.interjectBackground = st.interjectBackground
+        } catch {
+            if showsPage(of: api), (owner ?? "").isEmpty || assistantConfig?.manager == owner {
+                assistantConfig?.interjectBackground = was
+            }
+            show(error)
+        }
+    }
+
     /// Change only the main conversation's relay policy. Apply it to the transcript after this hub confirms the write.
     func setRoutineRelayReplies(_ on: Bool) async {
         guard let api, let current = assistantConfig?.foldRoutineRelayReplies, current != on else { return }
@@ -2936,10 +2979,14 @@ final class AppModel {
         forgetAgentLive(key) // a delta that crossed the last unsubscribe
         Task { await refreshSessionDetail(key) }
         socket(key.group)?.send(subscribeMessage(key))
-        if socket(key.group)?.state != .connected && (!store.loadedOnce || !store.anchored) {
-            Task { await loadInitial(key) }
-        } else if !store.anchored, store.pageErrorKind != nil {
-            Task { await loadInitial(key) }
+        if (socket(key.group)?.state != .connected && (!store.loadedOnce || !store.anchored))
+            || (!store.anchored && store.pageErrorKind != nil) {
+            let generation = itemsLoadGenerations[key, default: 0]
+            Task {
+                // Unsubscribe invalidates this queued load before it can start a fresh retry cycle.
+                guard itemsLoadGenerations[key, default: 0] == generation else { return }
+                await loadInitial(key)
+            }
         }
     }
 
@@ -4307,6 +4354,8 @@ final class AppModel {
             #if os(iOS)
             if isHub { AssistantNotificationsStore.shared.invalidate(manager: manager) }
             #endif
+        case .assistantWatches(let manager):
+            if isHub { assistantWatchesEvent = assistantWatchesEvent.next(manager: manager) }
         case .pushGrading(let enabled):
             #if os(iOS)
             if isHub { AssistantNotificationsStore.shared.handlePushGradingChanged(enabled: enabled) }
@@ -4571,6 +4620,7 @@ final class AppModel {
         case .savedPrompts: "assistant_saved_prompts"
         case .starredMessages: "assistant_starred"
         case .assistantNotifications: "assistant_notifications"
+        case .assistantWatches: "assistant_watches"
         case .pushGrading: "push_grading"
         case .conversationTopics: "conversation_topics"
         case .assistantSettings: "assistant_settings"
@@ -5793,8 +5843,39 @@ final class AppModel {
         return try await routed.conversationBranch(key, branchID: branchID)
     }
 
+    /// A Stop and Close the computer refused because the stopped Agent's terminal holds something else now (#22965): the
+    /// hub's words for what it holds, and the token that closes exactly that once the user confirms (the close sheet's
+    /// Close This Terminal Anyway). Cleared by the next close of that Agent, and when its sheet goes.
+    struct TerminalCloseOffer: Equatable {
+        let message: String
+        let token: String
+        /// What the terminal holds, as the computer says it (`agent`, `command`, `shell`), and the program it runs.
+        let occupant: String
+        let program: String
+
+        /// What Close This Terminal Anyway ends, and whether that conversation's history stays.
+        var consequence: String {
+            switch occupant {
+            case "agent":
+                String(localized: "Closing it anyway quits that conversation and closes its terminal. Its chat history stays on the computer.")
+            case "command" where !program.isEmpty:
+                String(localized: "Closing it anyway stops \(program) and closes its terminal. Anything it hasn't saved is lost.")
+            case "shell":
+                String(localized: "Closing it anyway closes that idle command line. Nothing runs in it.")
+            default:
+                String(localized: "Closing it anyway ends what runs in that terminal now.")
+            }
+        }
+    }
+    private(set) var terminalCloseOffers: [SessionKey: TerminalCloseOffer] = [:]
+
+    func dropTerminalCloseOffer(_ key: SessionKey) {
+        if terminalCloseOffers[key] != nil { terminalCloseOffers[key] = nil }
+    }
+
     @discardableResult
-    func close(_ key: SessionKey) async -> Bool {
+    func close(_ key: SessionKey, terminalToken: String? = nil) async -> Bool {
+        dropTerminalCloseOffer(key)
         guard let session = latest(key), session.canClose else {
             toast = Toast(String(localized: "This agent can't be stopped and closed from the phone"), style: .error)
             return false
@@ -5804,7 +5885,7 @@ final class AppModel {
             return false
         }
         do {
-            try await api.close(key)
+            try await api.close(key, terminalToken: terminalToken)
             updateLiveStatus(key, nil, working: false, subscribed: isSubscribed(key))
             func ended(_ list: [Session]) -> [Session] {
                 list.map { item in
@@ -5824,6 +5905,12 @@ final class AppModel {
             Haptics.success()
             return true
         } catch {
+            if let refusal = error as? APIError, refusal.code == "agent_busy",
+               let token = refusal.fields["close_token"], !token.isEmpty {
+                terminalCloseOffers[key] = TerminalCloseOffer(message: error.localizedDescription, token: token,
+                                                              occupant: refusal.fields["occupant"] ?? "",
+                                                              program: refusal.fields["program"] ?? "")
+            }
             toast = Toast(error.isCancellation
                 ? String(localized: "Couldn't confirm the agent stopped. The tab was kept; check and try again.")
                 : String(localized: "Couldn't stop and close: \(error.localizedDescription)"), style: .error)

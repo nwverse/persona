@@ -79,7 +79,7 @@ func newScriptHub(t *testing.T, create func(ctx context.Context, ix proto.Intera
 			h.notified = append(h.notified, p)
 			h.mu.Unlock()
 			return notify()
-		case "direction.create", "direction.progress", "direction.file":
+		case "direction.create", "direction.progress", "direction.file", "conversation.quiet_send":
 			h.mu.Lock()
 			h.directionCalls = append(h.directionCalls, scriptDirectionCall{method: method, params: params})
 			h.mu.Unlock()
@@ -598,7 +598,7 @@ func TestDialSocketCancel(t *testing.T) {
 	t.Setenv("PERSONA_HOME", "")
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	_ = os.MkdirAll(filepath.Join(home, ".persona"), 0o700)
+	_ = os.MkdirAll(filepath.Dir(nodeclient.SocketPath()), 0o700)
 	ln, err := net.Listen("unix", nodeclient.SocketPath())
 	if err != nil {
 		t.Fatal(err)
