@@ -4,7 +4,7 @@ import { useAssistantTitle, useManagerOffline } from "../ManagerParts";
 import { defaultManager, LinkManager, useShownManager } from "../../lib/manager-choice";
 import { decisionLaterKey } from "../../lib/assistant-entries";
 import { usePromptCacheExpired } from "../../lib/prompt-cache";
-import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { api, ApiError, errorText, sessionPath } from "../../lib/api";
 import type { TextAnchor } from "../../lib/comments";
 import { attentionReason, externalLink, failureReason, isStoppedAgent, resumeCommand, sessionCan, sessionCanRename, sessionDisplayTab, sessionHasRenameTitle, sessionMenuActions, sourceSubtitle, sessionTitle, sessionTitleDetail, shortPath, activityOf, stateOf, tabLabel, uuid, viewOf } from "../../lib/format";
@@ -83,11 +83,12 @@ import { COMPOSER_INPUT, lostWith } from "../../lib/dock-focus";
 import { showsFailureNote } from "./failure-note-state";
 import { LazyCloseoutCard } from "./closeout-chunks";
 import { shownCloseout } from "../../lib/closeout";
-import { AWAIT_MS, awaitingTurn, COMMAND_DOCK_MAX, DOCK_MAX, isTaskNoticeStep, pickupStateForWait, RETRY_IDLE_GRACE_MS, turnStart } from "./dock";
+import { AWAIT_MS, awaitingTurn, cardLine, COMMAND_DOCK_MAX, DOCK_MAX, isTaskNoticeStep, pickupStateForWait, RETRY_IDLE_GRACE_MS, turnStart } from "./dock";
 const ChatEmptyState = lazyPage(() => import("./ChatEmptyState").then((m) => m.ChatEmptyState));
 // The cards waiting on the user (a question, a plan, an approval) and what was just answered: most chats have none, so
 // they load with a chat's first card, drawn the moment their chunk is in.
 const PendingCards = lazyPage(() => import("./Interactions").then((m) => m.PendingCards));
+import { FoldRow } from "./FoldRow";
 import { HEADER_SLOT, HEADER_SLOT_END, HEADER_SLOT_START } from "./header";
 import { AgentModelPill, AssistantModelPill, useAssistantTurnFix } from "./ModelPill";
 import { switchRefused } from "../../lib/session-models";
@@ -593,7 +594,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const answered = useStore((s) => Object.values(s.answered).filter((a) => ownCard(a.ix)));
   const delegated = useStore((s) => Object.values(s.delegated).filter((d) => ownCard(d.ix)));
   // the list as pushed: its updated_at and rev are what tell the page it fell behind (useTranscript)
-  const live = useTranscript(mid, sid, { starting: Boolean(launching), updatedAt: session?.updated_at, rev: session?.rev, cache: mainCache, assistant, onFirstItemsRead });
+  const atEnd = useRef(true);
+  const scrollMode = useRef<ScrollMode>("following");
+  const isFollowing = useCallback(() => atEnd.current && scrollMode.current === "following", []);
+  const live = useTranscript(mid, sid, { starting: Boolean(launching), updatedAt: session?.updated_at, rev: session?.rev, cache: mainCache, assistant, onFirstItemsRead, isFollowing });
   const hubFeatures = useStore((s) => s.features);
   const sessionClearScope = `${mid}/${sid}`;
   const sessionClearAvailable = Boolean(!assistant && !readOnlySession && !archivedHere && canClearTerminalSession(session, hubFeatures));
@@ -1138,8 +1142,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     scroller.current = el;
     if (el) setScrollEl(el);
   }, []);
-  const atEnd = useRef(true);
-  const scrollMode = useRef<ScrollMode>("following");
   const decisionScroll = useRef<DecisionScroll>(null);
   const scrollWriter = useRef(createScrollWriterState(0));
   const setScrollTop = useCallback((el: HTMLElement, nextTop: number) => writeScrollTop(el, nextTop, scrollWriter.current), []);
@@ -1744,7 +1746,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     };
   }, [follow, scrollEl, cancelNavigation, isMain, detached, setScrollTop]);
 
-  const loadEarlierNearTop = () => {
+  const firstPagePaint = useRef<"waiting" | "deferred">(undefined);
+  const loadEarlierNearTop = (scrollingUp = false) => {
     const el = scroller.current;
     if (!el) return;
     const saved = matchEarlierRead(el, scopeNow.current);
@@ -1762,6 +1765,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         hasPendingEarlierRead: Boolean(saved && (saved.readers > 0 || saved.pages.size > 0)),
       })
     ) {
+      return;
+    }
+    if (firstPagePaint.current && !scrollingUp && !earlier.projectedLivePage) {
+      firstPagePaint.current = "deferred";
       return;
     }
     if (!atEnd.current && !jumping.current && scrollMode.current !== "landing_target" && !kept.current.place && !pendingTarget.current && fitsViewport(el)) follow(true);
@@ -1796,16 +1803,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }
     if (returnPlace && !atEnd.current && delta < 0 && gap > CHAT_PLACE_BOTTOM_GAP) dismissReturnPlace();
     captureReadingAnchor(el);
-    loadEarlierNearTop();
+    loadEarlierNearTop(delta < 0);
   };
-
-  // Reaching the top only loads older pages through a scroll event, and a view that cannot scroll (a page shorter than
-  // it: the main conversation's newest rounds are often two folded background rounds) or a page that landed without
-  // moving it sends none. Each change asks again, so older pages load until the top is out of reach.
-  useEffect(() => {
-    loadEarlierNearTop();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tr.items, tr.loading, tr.replacing, earlier.stretches, earlier.hasMore, earlier.loadingEarlier, earlier.loadEarlier, earlier.due]);
 
   const toEnd = useCallback(() => {
     dismissReturnPlace();
@@ -2147,6 +2146,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
 
   const onSend = async (out: Outgoing): Promise<boolean> => {
     cancelCompactResend();
+    if (assistant) dockAbove.current?.dispatchEvent(new Event("persona:composer-send"));
     return sendMessage(out);
   };
   // the composer is memoized: one function, running the latest onSend
@@ -2285,12 +2285,25 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       // a worker's conversation in a Team panel, and an Agent's in a task's or an Agent's side panel, leave Esc to the
       // panel (it closes it) and to the page beside it
       if (embedded || inPanel) return;
-      if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229) {
-        if (e.target instanceof Element && e.target.closest("[data-session-overview]")) return;
-        if (foregroundWorking && view !== "term" && !document.querySelector('[role=dialog],[role=menu],[data-queue-wait-inspector="open"]')) {
-          e.preventDefault();
-          void interrupt();
-          return;
+      if (e.key === "Escape" && !e.repeat && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229) {
+        const target = e.target instanceof Element ? e.target : null;
+        if (target?.closest("[data-session-overview]")) return;
+        if (!document.querySelector('[role=dialog],[role=menu],[role=alertdialog],[data-queue-wait-inspector="open"]')) {
+          // While the tray chunk loads, its capsule can already close it; Escape must never stop the turn instead.
+          const tray = target?.closest("[data-chat-pane]")?.querySelector<HTMLButtonElement>("[data-tray-entry][aria-expanded=true]");
+          if (tray) {
+            if (target?.matches("[data-composer-input]")) {
+              e.preventDefault();
+              tray.click();
+              tray.focus({ preventScroll: true });
+            }
+            return;
+          }
+          if (foregroundWorking && view !== "term") {
+            e.preventDefault();
+            void interrupt();
+            return;
+          }
         }
       }
       // Type-anywhere auto-focus into composer (inspired by Moshi-Web)
@@ -3159,16 +3172,45 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const tailKey = tailError ? `${errorChat}|${errorKey(tailError)}` : "";
   const bannerError =
     tailError && !working && canCompose && !stoppedLine && !failureNote && errorKey(tailError) !== errorClosed && tailKey !== errorRetried ? tailError : undefined;
+  const hasVisibleMessage = useMemo(() => groupedAssistantLines.some((row) => {
+    if (row.kind !== "chat" || row.line.kind === "supervision" || row.line.id === bannerError?.id) return false;
+    // A page can hold just the folded steps of an exchange whose messages are on other pages.
+    return row.line.kind !== "segment" || row.line.seg.user || row.line.seg.answer ||
+      row.line.seg.steps.some((step) => step.kind === "image" || step.kind === "visualization");
+  }), [groupedAssistantLines, bannerError?.id]);
   const onFirstVisibleItems = live.onFirstVisibleItems;
   useEffect(() => {
-    if (!onFirstVisibleItems) return;
-    if (groupedAssistantLines.some((row) => {
-      if (row.kind !== "chat" || row.line.kind === "supervision" || row.line.id === bannerError?.id) return false;
-      // A page can hold just the folded steps of an exchange whose messages are on other pages.
-      return row.line.kind !== "segment" || row.line.seg.user || row.line.seg.answer ||
-        row.line.seg.steps.some((step) => step.kind === "image" || step.kind === "visualization");
-    })) onFirstVisibleItems();
-  }, [onFirstVisibleItems, groupedAssistantLines, bannerError?.id]);
+    if (hasVisibleMessage) onFirstVisibleItems?.();
+  }, [onFirstVisibleItems, hasVisibleMessage]);
+
+  const readEarlierAfterPaint = useEffectEvent(() => {
+    const deferred = firstPagePaint.current === "deferred";
+    firstPagePaint.current = undefined;
+    if (deferred) loadEarlierNearTop();
+  });
+  const waitForFirstPagePaint = useEffectEvent(() => {
+    if (!hasVisibleMessage || !earlier.hasMore) return;
+    firstPagePaint.current = "waiting";
+    // A frame callback runs before paint. Give the committed message a frame before paging.
+    let task = 0;
+    const frame = requestAnimationFrame(() => {
+      task = window.setTimeout(() => readEarlierAfterPaint(), 0);
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      clearTimeout(task);
+      firstPagePaint.current = undefined;
+    };
+  });
+  useLayoutEffect(() => {
+    if (live.firstRead) return waitForFirstPagePaint();
+  }, [sessionKey, live.firstRead]);
+
+  // Short pages may never produce a scroll event. Keep paging until the top is out of reach.
+  useEffect(() => {
+    loadEarlierNearTop();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tr.items, tr.loading, tr.replacing, earlier.stretches, earlier.hasMore, earlier.loadingEarlier, earlier.loadEarlier, earlier.due]);
   // the banner's buttons go with it: the keyboard goes back to the composer, not on a touch screen alone (that would raise
   // the keyboard). Called on a press, by when the composer's box (declared below) is there.
   const backToComposer = () => {
@@ -3485,6 +3527,27 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       reveal={commandInSlot && commandReveal?.pending === true}
       onDismissKeyboard={() => composerBox.current?.querySelector<HTMLElement>(COMPOSER_INPUT)?.blur()}
     /></Suspense>
+  );
+
+  // One card slot (#23417): the Agent's own cards block it from going on, so they lead; the task decision its linked
+  // task waits on opens from a row under them that says what it is. With only one of the two, no row and no extra press.
+  const decisionHere = Boolean(decisionTodo) && !decisionDeferred;
+  const [decisionOpen, setDecisionOpen] = useState(false);
+  const bothWait = Boolean(pendingCards) && decisionHere;
+  useEffect(() => {
+    if (!bothWait) setDecisionOpen(false);
+  }, [bothWait, decisionTodo?.id, decisionTodo?.ask?.asked_at]);
+  const showDecision = decisionHere && (!pendingCards || decisionOpen);
+  const decisionAsk = decisionTodo && openAsk(decisionTodo);
+  const swapRow = bothWait && (
+    <FoldRow
+      // the same words the stack's own folded row uses, so one row shape says one thing
+      label={t("chat-interactions.pending", { count: 1 })}
+      detail={decisionOpen
+        ? [...stacked].map(cardLine).join(" · ")
+        : `${t("assistant-tasks.review_needs_user")} · ${decisionAsk?.headline || decisionAsk?.question || decisionAsk?.verdict || ""}`}
+      onClick={() => setDecisionOpen((open) => !open)}
+    />
   );
 
   const overviewId = useId();
@@ -3960,10 +4023,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
 
       <div
         data-chat-dock
-        // What sits over the composer gives up its height first (#5375) and scrolls in
-        // its own box, the chat above shrinks by what the dock takes and is never drawn over. Should the composer alone
-        // need more (a keyboard leaving little room), it grows up over the chat (justify-end) instead of down off the screen.
-        className="mx-auto flex max-h-(--dock-max) w-full max-w-[880px] flex-col justify-end gap-2 px-4 pb-4 sm:px-7 [@media(max-height:500px)]:pb-2"
+        // The dock stays in normal flow: the upper box shrinks and scrolls before the composer; neither draws over the chat.
+        className="mx-auto flex min-h-0 max-h-(--dock-max) w-full max-w-[880px] flex-col gap-2 px-4 pb-4 sm:px-7 [@media(max-height:500px)]:pb-2"
         style={{ "--dock-max": compactDock && commandInSlot ? COMMAND_DOCK_MAX : DOCK_MAX } as React.CSSProperties}
         onInput={pendingRecap ? dismissRecap : undefined}
         onFocus={onDockFocus}
@@ -3994,7 +4055,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             {!takeover && isMain && <Suspense fallback={null}><LazyWrapUpChips conversation={sid} /></Suspense>}
           </>
         )}
-        {pendingCards}
+        {!showDecision && pendingCards}
+        {swapRow}
         {(directionClear.busy || sessionClearing) && <Loading label={t("assistant-assistantchat.direction_clear_working")} />}
         {directionClear.error && (
           <div
@@ -4008,9 +4070,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             <IconButton icon="x" label={t("assistant-assistantchat.close")} onClick={directionClear.dismissError} size={24} iconSize={13} />
           </div>
         )}
-        {decisionTodo && !decisionDeferred && (
+        {showDecision && decisionTodo && (
           <Suspense fallback={null}>
-            <TaskDecision key={`${decisionTodo.manager}/${decisionTodo.id}/${decisionTodo.ask?.asked_at}`} decision={decisionTodo} rowKey={`task:${decisionTodo.id}`} />
+            <TaskDecision key={`${decisionTodo.manager}/${decisionTodo.id}/${decisionTodo.ask?.asked_at}`} decision={decisionTodo} rowKey={`task:${decisionTodo.id}`} dock />
           </Suspense>
         )}
         {!assistant && session?.model_fallback && <Suspense fallback={null}><ModelFallbackCard session={session} headless={false} /></Suspense>}
@@ -4122,7 +4184,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         <Composer
           draftKey={draftKey}
           commentImagesRef={commentImagesRef}
-          placeholder={offlineLine ? offlineLine : waitsFirst ? t("chat-chatview.codex_first_placeholder") : refusedNoRow ? t(gone ? "chat-chatview.session_gone_placeholder" : "chat-chatview.connecting_placeholder") : viewOnlyRow(session) ? t("chat-chatview.view_only") : computerAway && awayLine ? awayLine : !compacting && heldBackground.length > 0 && (isAssistantMode || queuesWhileWorking(session)) ? t("chat-chatview.queue_placeholder_background") : compacting || (state === "working" && !backgroundEnded) || state === "needs_you" ? t("chat-chatview.queue_placeholder") : assistant ? askPlaceholder ?? (tr.items.length > 0 ? t("chat-chatview.reply_placeholder", { name: persona.name }) : t("chat-chatview.ask_placeholder", { name: persona.name })) : state === "offline" ? t("chat-chatview.resume_placeholder") : t("chat-chatview.agent_placeholder")}
+          placeholder={offlineLine ? offlineLine : waitsFirst ? t("chat-chatview.codex_first_placeholder") : refusedNoRow ? t(gone ? "chat-chatview.session_gone_placeholder" : "chat-chatview.connecting_placeholder") : viewOnlyRow(session) ? t("chat-chatview.view_only") : computerAway && awayLine ? awayLine : !compacting && heldBackground.length > 0 && (isAssistantMode || queuesWhileWorking(session)) ? t("chat-chatview.queue_placeholder_background") : cardWaits && state !== "offline" ? t("chat-chatview.card_waits_placeholder") : compacting || (state === "working" && !backgroundEnded) || state === "needs_you" ? t("chat-chatview.queue_placeholder") : assistant ? askPlaceholder ?? (tr.items.length > 0 ? t("chat-chatview.reply_placeholder", { name: persona.name }) : t("chat-chatview.ask_placeholder", { name: persona.name })) : state === "offline" ? t("chat-chatview.resume_placeholder") : t("chat-chatview.agent_placeholder")}
           machineId={mid}
           agent={session?.agent}
           uploadDest={session?.space === "health" ? "health" : undefined}

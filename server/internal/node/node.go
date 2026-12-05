@@ -1018,6 +1018,9 @@ func (n *Node) handle(ctx context.Context, method string, params json.RawMessage
 			defer done()
 		}
 	}
+	if method == "session.image" {
+		return n.handleSessionImage(ctx, params)
+	}
 	result, resultErr = n.handleMethod(ctx, method, params)
 	if resultErr == nil {
 		n.markHubServing(method)
@@ -1627,6 +1630,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return ok(n.setUltracode(ctx, p.SessionID, p.Ultracode, p.DismissLost))
 	}
 	if method == "session.fork" && p.Side { // a side chat (fork_side.go): before a runtime is asked to fork
+		if _, _, held := n.agyOpenCall(method, p.SessionID); held { // its native fork would load it in the companion's agy
+			return nil, refusal(codeAgyInTerminal, i18n.T(i18n.Default, "rpc-errors.agy_in_terminal"), nil)
+		}
 		var opts sendOpts
 		_ = json.Unmarshal(params, &opts)
 		return n.side(ctx, p.SessionID, p.Text, p.Lang, opts.ClientMsgID)
@@ -1645,6 +1651,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if hasSelectedSkills {
 			return nil, skillSelectionError(assistantskills.ErrReference)
 		}
+		if pane, a, held := n.agyOpenCall(method, targetSID); held { // a leased route never drives what a terminal agy has open
+			return n.agyHeldCall(ctx, method, targetSID, pane, a, params, paneMessage{Text: p.Text, Images: p.Images, Source: p.MessageSource})
+		}
 		cleanParams := cleanRuntimeRouteParams(params, targetSID)
 		if err := n.switchNowElsewhere(method, targetSID, cleanParams); err != nil {
 			return nil, err
@@ -1655,19 +1664,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	} else if hasRoute && (route.Kind == proto.SessionRouteAppServer || route.Kind == proto.SessionRouteTerminal) {
 		// Manager-leased app_server or terminal route bypasses runtime interception (#12604).
 	} else if pane, a, held := n.agyOpenCall(method, p.SessionID); held {
-		// The companion's agy-<conversation> while an agy in a terminal has it open (agypresence.go, #13603): a message
-		// or an interrupt goes to the pane running it; nothing else may drive it from the companion.
-		if pane != "" && (method == "session.send" || method == "session.interrupt") {
-			if res, err, handled := n.workAgentCalls(ctx, method, pane, a, params, paneMessage{Text: p.Text, Images: p.Images, Source: p.MessageSource}); handled {
-				return res, err
-			}
-		}
-		if pane == "" { // an agy in a terminal no engine runs, started with a token the node can read (agyoutside.go)
-			if res, err, handled := n.agyOutsideCall(ctx, method, p.SessionID, params, paneMessage{Text: p.Text, Images: p.Images, Source: p.MessageSource}); handled {
-				return res, err
-			}
-		}
-		return nil, refusal(codeAgyInTerminal, i18n.T(i18n.Default, "rpc-errors.agy_in_terminal"), nil)
+		return n.agyHeldCall(ctx, method, p.SessionID, pane, a, params, paneMessage{Text: p.Text, Images: p.Images, Source: p.MessageSource})
 	} else if h, err := n.runtimeFor(ctx, method, p.SessionID); err != nil {
 		return nil, err
 	} else if h != nil {
@@ -3583,6 +3580,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			WorkGuideMD       string                      `json:"work_guide_md"`
 			WorkGuideFeatures nodeproto.WorkGuideFeatures `json:"work_guide_features"`
 			ViewsGuideMD      string                      `json:"views_guide_md"`
+			SettingsV2        bool                        `json:"settings_v2"`
 			// Connectors are the hub's signed in: the built-in skills that need one go in the directory (Requires).
 			Connectors []string `json:"connectors"`
 			// CLIs are their command lines (name → connector id), on the assistant's PATH (node/clicall.go).
@@ -3632,7 +3630,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.assistantPrepared = map[string]assistantPrepareState{}
 		}
 		n.assistantPrepared[key] = assistantPrepareState{connectors: a.Connectors, clis: a.CLIs, workGuide: a.WorkGuideMD != "", workGuideFeatures: a.WorkGuideFeatures,
-			trackKind: trackKindValue(a.TrackKind), categories: prepCats, categoriesKnown: prepCatsKnown}
+			settingsV2: a.SettingsV2, trackKind: trackKindValue(a.TrackKind), categories: prepCats, categoriesKnown: prepCatsKnown}
 		n.mu.Unlock()
 		var need []string
 		if a.PluginSkills != nil {
