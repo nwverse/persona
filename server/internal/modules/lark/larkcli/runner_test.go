@@ -152,8 +152,8 @@ func TestRunnerWritesUseBotIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := string(b)
-	if !strings.Contains(got, "--as bot --format json") || !strings.Contains(got, "+messages-send --chat-id oc_example_dm --text hello --idempotency-key send-1") ||
-		!strings.Contains(got, "+messages-reply --message-id om_example_direct --text reply --idempotency-key send-2 --reply-in-thread") {
+	if !strings.Contains(got, "--as bot --format json") || !strings.Contains(got, "+messages-send --chat-id oc_example_dm --text - --idempotency-key send-1") ||
+		!strings.Contains(got, "+messages-reply --message-id om_example_direct --text - --idempotency-key send-2 --reply-in-thread") {
 		t.Fatalf("write args = %q", got)
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/cliwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/osproc"
 )
@@ -1177,11 +1178,11 @@ func (r *Runner) SendTextAs(ctx context.Context, identity, chatID, text, idempot
 	if text == "" {
 		return nil, errors.New("text is required")
 	}
-	args := []string{"im", "+messages-send", "--chat-id", chatID, "--text", text}
+	args := []string{"im", "+messages-send", "--chat-id", chatID, "--text", "-"}
 	if idempotencyKey != "" {
 		args = append(args, "--idempotency-key", idempotencyKey)
 	}
-	return r.RunAs(ctx, identity, args...)
+	return r.executeInput(ctx, args, outputJSON, identity, []byte(text))
 }
 
 // ReplyText replies to a known message as the bot identity. The caller may ask
@@ -1200,14 +1201,14 @@ func (r *Runner) ReplyTextAs(ctx context.Context, identity, messageID, text, ide
 	if text == "" {
 		return nil, errors.New("text is required")
 	}
-	args := []string{"im", "+messages-reply", "--message-id", messageID, "--text", text}
+	args := []string{"im", "+messages-reply", "--message-id", messageID, "--text", "-"}
 	if idempotencyKey != "" {
 		args = append(args, "--idempotency-key", idempotencyKey)
 	}
 	if inThread {
 		args = append(args, "--reply-in-thread")
 	}
-	return r.RunAs(ctx, identity, args...)
+	return r.executeInput(ctx, args, outputJSON, identity, []byte(text))
 }
 
 const (
@@ -1875,7 +1876,12 @@ func unwrapData(raw []byte) (json.RawMessage, error) {
 	return raw, nil
 }
 
-func classifyFailure(result commandResult) *Error {
+func classifyFailure(result commandResult) (failure *Error) {
+	defer func() {
+		if failure != nil {
+			failure.Diagnostic = cliwire.ParseDiagnostic(result.stdout, result.stderr)
+		}
+	}()
 	for _, raw := range [][]byte{result.stdout, result.stderr} {
 		if len(raw) == 0 {
 			continue
@@ -1893,6 +1899,10 @@ func classifyFailure(result commandResult) *Error {
 			} `json:"error"`
 		}
 		if json.Unmarshal(raw, &env) != nil {
+			continue
+		}
+		// Validation messages can quote the reply body; do not classify those words.
+		if env.Error.Type == "validation" {
 			continue
 		}
 		words := strings.ToLower(env.Msg + " " + env.Error.Message + " " + env.Error.Subtype)
@@ -1921,6 +1931,9 @@ func classifyFailure(result commandResult) *Error {
 			}
 			return cliError(KindNotLoggedIn, nil)
 		}
+	}
+	if d := cliwire.ParseDiagnostic(result.stdout, result.stderr); d != nil {
+		return &Error{Kind: KindOther, Diagnostic: d}
 	}
 	text := strings.ToLower(string(result.stdout) + "\n" + string(result.stderr))
 	switch {
