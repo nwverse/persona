@@ -17,14 +17,34 @@ public nonisolated struct KBStats: Decodable, Hashable, Sendable {
     /// A paired Hub without the stats route can still serve the individual knowledge lists.
     public static func isUnsupported(statusCode: Int) -> Bool { statusCode == 404 }
 
-    public enum EntryKind: String, CaseIterable, Sendable {
+    public enum EntryKind: String, CaseIterable, Hashable, Sendable {
         case projects, topics, chats, people, docs, meetings, events, recordings
+    }
+
+    public enum SegmentKind: Hashable, Sendable {
+        case known(EntryKind)
+        case unknown(String)
+
+        public init(wireValue: String) {
+            if let known = EntryKind(rawValue: wireValue) {
+                self = .known(known)
+            } else {
+                self = .unknown(wireValue)
+            }
+        }
+
+        public var rawValue: String {
+            switch self {
+            case .known(let kind): kind.rawValue
+            case .unknown(let value): value
+            }
+        }
     }
 
     public struct Entries: Decodable, Hashable, Sendable {
         public let total: Int?
-        /// Hub field names, including numeric counts for kinds added by newer hubs.
-        public let countsByKind: [String: Int]
+        /// Numeric counts keyed by typed entry kind, including unknown kinds added by newer hubs.
+        public let countsByKind: [SegmentKind: Int]
 
         private struct Key: CodingKey {
             let stringValue: String
@@ -38,10 +58,10 @@ public nonisolated struct KBStats: Decodable, Hashable, Sendable {
             let fields = try decoder.container(keyedBy: Key.self)
             let totalKey = Key(stringValue: "total")
             total = try fields.decodeIfPresent(Int.self, forKey: totalKey)
-            var counts: [String: Int] = [:]
+            var counts: [SegmentKind: Int] = [:]
             for key in fields.allKeys where key.stringValue != totalKey.stringValue {
                 if let count = try? fields.decode(Int.self, forKey: key), count >= 0 {
-                    counts[key.stringValue] = count
+                    counts[SegmentKind(wireValue: key.stringValue)] = count
                 }
             }
             countsByKind = counts
@@ -49,14 +69,21 @@ public nonisolated struct KBStats: Decodable, Hashable, Sendable {
 
         /// Positive counts in Hub kind order, followed by future kinds and any unclassified part of the total.
         public var segments: [Segment] {
-            let known = EntryKind.allCases.map(\.rawValue)
-            let keys = known + countsByKind.keys.filter { EntryKind(rawValue: $0) == nil }.sorted()
+            let known = EntryKind.allCases.map(SegmentKind.known)
+            let unknown = countsByKind.keys
+                .compactMap { kind -> String? in
+                    if case .unknown(let value) = kind { return value }
+                    return nil
+                }
+                .sorted()
+                .map(SegmentKind.unknown)
+            let keys = known + unknown
             let unclassified = countsByKind.values.reduce(max(0, total ?? 0)) { max(0, $0 - $1) }
             let denominator = countsByKind.values.reduce(Double(unclassified)) { $0 + Double($1) }
             guard denominator > 0 else { return [] }
-            var result = keys.compactMap { key -> Segment? in
-                guard let count = countsByKind[key], count > 0 else { return nil }
-                return Segment(kind: key, count: count, fraction: Double(count) / denominator)
+            var result = keys.compactMap { kind -> Segment? in
+                guard let count = countsByKind[kind], count > 0 else { return nil }
+                return Segment(kind: kind, count: count, fraction: Double(count) / denominator)
             }
             if unclassified > 0 {
                 result.append(Segment(kind: nil, count: unclassified, fraction: Double(unclassified) / denominator))
@@ -66,8 +93,8 @@ public nonisolated struct KBStats: Decodable, Hashable, Sendable {
     }
 
     public struct Segment: Hashable, Sendable {
-        /// A Hub kind key, or nil for the unclassified remainder of the Hub total.
-        public let kind: String?
+        /// A typed Hub kind (known or future unknown), or nil for the unclassified remainder of the Hub total.
+        public let kind: SegmentKind?
         public let count: Int
         /// Share of the bar in 0...1.
         public let fraction: Double

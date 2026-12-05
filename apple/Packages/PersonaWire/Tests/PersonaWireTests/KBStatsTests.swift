@@ -14,9 +14,13 @@ import PersonaWire
     let entries = try #require(stats.entries)
     #expect(entries.total == 16)
     #expect(entries.countsByKind == [
-        "projects": 2, "topics": 1, "chats": 3, "people": 4, "docs": 4, "meetings": 1, "events": 0, "recordings": 1
+        .known(.projects): 2, .known(.topics): 1, .known(.chats): 3, .known(.people): 4,
+        .known(.docs): 4, .known(.meetings): 1, .known(.events): 0, .known(.recordings): 1
     ])
-    #expect(entries.segments.map(\.kind) == ["projects", "topics", "chats", "people", "docs", "meetings", "recordings"])
+    #expect(entries.segments.map(\.kind) == [
+        .known(.projects), .known(.topics), .known(.chats), .known(.people),
+        .known(.docs), .known(.meetings), .known(.recordings)
+    ])
     #expect(entries.segments.first?.fraction == 0.125)
     #expect(entries.segments.reduce(0) { $0 + $1.fraction } == 1)
     #expect(stats.disk?.bytes == 4_294_967_296)
@@ -33,10 +37,10 @@ import PersonaWire
     """
     let stats = try JSONDecoder().decode(KBStats.self, from: Data(json.utf8))
     let entries = try #require(stats.entries)
-    #expect(entries.segments.map(\.kind) == ["docs", "notes", nil])
+    #expect(entries.segments.map(\.kind) == [.known(.docs), .unknown("notes"), nil])
     #expect(entries.segments.map(\.count) == [4, 2, 4])
     #expect(entries.segments.map(\.fraction) == [0.4, 0.2, 0.4])
-    #expect(entries.countsByKind["projects"] == nil)
+    #expect(entries.countsByKind[.known(.projects)] == nil)
     #expect(stats.disk?.bytes == 0)
     #expect(stats.disk?.indexBytes == nil)
     #expect(stats.disk?.measuredAt == nil)
