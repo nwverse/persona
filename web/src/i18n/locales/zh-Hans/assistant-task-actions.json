@@ -10,7 +10,7 @@
   "dismissed_not_sent": "已设为不处理，草稿未发送",
   "dismiss_failed": "无法设为不处理：{error}",
   "undo_dismiss": "撤销",
-  "dismiss_undone": "草稿已放回「待你处理」",
+  "dismiss_undone": "草稿已放回「需要你」",
   "undo_dismiss_failed": "无法恢复草稿：{error}",
   "filed_not_sent": "该事项此前已处理，未发送任何消息",
   "filed_title": "已处理",
@@ -22,5 +22,9 @@
   "auto_review_title": "独立评审",
   "auto_review_show": "展开报告",
   "auto_review_hide": "收起报告",
-  "use_launcher_instead": "改用 {launcher}"
+  "use_launcher_instead": "改用 {launcher}",
+  "later_detail": "先在这里收起，不发送任何内容",
+  "dismiss_decision_detail": "任务保持开着，不选任何选项；可以撤销",
+  "dismiss_draft_detail": "不发这条回复，任务保持开着",
+  "more_actions": "更多操作"
 }

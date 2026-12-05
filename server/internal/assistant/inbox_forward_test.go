@@ -1037,10 +1037,9 @@ func TestInboxTodoForwardMandatoryFallbackWorksWithoutInboxSignalsAndHandlesUnac
 
 	t.Run("default config (inbox_signals=false) and owner-waiting task still deliver fallback", func(t *testing.T) {
 		f := newFakeHub().withMachine()
+		f.settings = &Settings{MachineID: "server", Main: "conv1"}
+		f.known["conv1"] = true
 		s := newServiceOn(t, f, &memStore{})
-		if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Main = "conv1"; return nil }); err != nil {
-			t.Fatal(err)
-		}
 		if s.inboxSignalsOn(ctx) {
 			t.Fatal("expected assistant.inbox_signals to default to false")
 		}
@@ -1052,8 +1051,8 @@ func TestInboxTodoForwardMandatoryFallbackWorksWithoutInboxSignalsAndHandlesUnac
 		turnInboxTodoForwardOn(t, s)
 
 		// Put conv1 live as assistant session so fallback delivers directly via DeviceAssistantSend.
-		f.setSessions("box", proto.Session{
-			SessionID: "conv1", MachineID: "box", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now(),
+		f.setSessions("server", proto.Session{
+			SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now(),
 		})
 
 		todo := supervisedTodo(t, s, "Owner-waiting PR task")
@@ -1075,10 +1074,12 @@ func TestInboxTodoForwardMandatoryFallbackWorksWithoutInboxSignalsAndHandlesUnac
 		if it.TodoForward == nil || it.TodoForward.Status != TodoForwardFallback {
 			t.Fatalf("expected accepted mandatory fallback, got %+v", it.TodoForward)
 		}
-		if !hasFallbackDelivery(s, f, "conv1", it.ID) {
-			t.Fatal("expected mandatory fallback to reach conv1 even with inbox_signals=false and reviewNeedsUser")
+		assertSentSource(t, f, &proto.MessageSource{Kind: proto.SourceNotice, Title: "Task " + todo.Title})
+		send := f.lastSend(t)
+		wantID := namedClientID("inbox-todo-forward-fallback\n" + it.ID + "\n" + todo.ID + "\n" + it.Last)
+		if send["session_id"] != "conv1" || send["once_id"] != wantID {
+			t.Fatalf("fallback destination/identity = %v/%v, want conv1/%s", send["session_id"], send["once_id"], wantID)
 		}
-		// Must NOT rely on setting-gated sigInbox.
 		if _, ok := pendingInbox(s, todo.ID); ok {
 			t.Fatal("mandatory fallback must not reuse setting-gated sigInbox")
 		}
@@ -1268,73 +1269,6 @@ func TestInboxTodoForwardLedgerSerializedAndFailedLoadDoesNotClobber(t *testing.
 	for _, k := range []string{existingKey, inboxTodoForwardKey("github:a", "todo_a"), inboxTodoForwardKey("github:b", "todo_b")} {
 		if _, exists := persisted[k]; !exists {
 			t.Fatalf("persisted ledger lost concurrent/existing key %q: %+v", k, persisted)
-		}
-	}
-}
-
-func TestNormalizeTaskLinkURLMultiHost(t *testing.T) {
-	cases := []struct {
-		raw      string
-		wantURL  string
-		wantKind string
-		wantOK   bool
-	}{
-		{
-			raw:      "https://git.example.com/Team/App/merge_requests/881?tab=diff#note_12",
-			wantURL:  "https://git.example.com/team/app/merge_requests/881",
-			wantKind: todoForwardMatchPR,
-			wantOK:   true,
-		},
-		{
-			raw:      "https://git.example.com/Org/Sub/App/merge_requests/881/commits/abcdef)",
-			wantURL:  "https://git.example.com/org/sub/app/merge_requests/881",
-			wantKind: todoForwardMatchPR,
-			wantOK:   true,
-		},
-		{
-			raw:      "https://gitlab.com/Group/Sub/App/merge_requests/42/diffs#note_9",
-			wantURL:  "https://gitlab.com/group/sub/app/-/merge_requests/42",
-			wantKind: todoForwardMatchPR,
-			wantOK:   true,
-		},
-		{
-			raw:      "https://gitlab.example.com/Group/App/-/merge_requests/19/pipelines",
-			wantURL:  "https://gitlab.example.com/group/app/-/merge_requests/19",
-			wantKind: todoForwardMatchPR,
-			wantOK:   true,
-		},
-		{
-			raw:      "https://codeberg.org/Owner/Repo/pulls/12/files",
-			wantURL:  "https://codeberg.org/owner/repo/pulls/12",
-			wantKind: todoForwardMatchPR,
-			wantOK:   true,
-		},
-		{
-			raw:      "https://bitbucket.org/Workspace/Repo/pull-requests/9/diff",
-			wantURL:  "https://bitbucket.org/workspace/repo/pull-requests/9",
-			wantKind: todoForwardMatchPR,
-			wantOK:   true,
-		},
-		{
-			raw:      "https://git.example.com/Org/Team/App/issues/55#note_1",
-			wantURL:  "https://git.example.com/org/team/app/issues/55",
-			wantKind: todoForwardMatchIssue,
-			wantOK:   true,
-		},
-		{
-			raw:    "https://github.com/owner/repo/merge_requests/7",
-			wantOK: false,
-		},
-		{
-			raw:    "https://user:pass@git.example.com/team/app/merge_requests/7",
-			wantOK: false,
-		},
-	}
-	for _, tc := range cases {
-		gotURL, gotKind, gotOK := normalizeTaskLinkURL(tc.raw)
-		if gotOK != tc.wantOK || gotURL != tc.wantURL || gotKind != tc.wantKind {
-			t.Errorf("normalizeTaskLinkURL(%q) = (%q, %q, %v), want (%q, %q, %v)",
-				tc.raw, gotURL, gotKind, gotOK, tc.wantURL, tc.wantKind, tc.wantOK)
 		}
 	}
 }

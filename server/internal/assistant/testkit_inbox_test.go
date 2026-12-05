@@ -925,6 +925,11 @@ func (h *inboxHub) setConfig(fn func(*assistantwire.InboxConfig)) {
 	h.inbox.cfgMu.Unlock()
 }
 
+// enableTwin gives direct queue and start tests the live setting they would have in an enabled handling pass.
+func (h *inboxHub) enableTwin() {
+	h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled = true })
+}
+
 // The hub's rounds, by the names its tests used.
 const (
 	roundChats = assistantwire.RoundChats
@@ -942,7 +947,7 @@ func (h *inboxHub) routes() http.Handler { return h.Service }
 // the JSON object answered.
 func inboxCall(t *testing.T, h http.Handler, method, path, body string, role ...string) (int, map[string]any) {
 	t.Helper()
-	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req := asApp(httptest.NewRequest(method, path, strings.NewReader(body)))
 	if len(role) > 0 {
 		req.Header.Set(RoleHeader, role[0])
 	}
@@ -2602,4 +2607,10 @@ func (ct *callTest) report(id, body string) {
 	if w := serve(ct.s, "POST", "/api/v1/assistant/calls/"+id+"/state", body); w.Code != 200 {
 		ct.t.Fatalf("report %s: %d %s", body, w.Code, w.Body)
 	}
+}
+
+func keptFor(s *Service, to string) []relayMsg {
+	s.relays.mu.Lock()
+	defer s.relays.mu.Unlock()
+	return slices.Clone(s.relays.st.Later[to])
 }

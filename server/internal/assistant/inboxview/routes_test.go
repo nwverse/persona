@@ -77,10 +77,16 @@ func seedItems(t *testing.T, st *observedStore, items ...assistant.InboxItem) {
 }
 
 func newService(st *observedStore) *assistant.Service {
-	return assistant.New(assistant.Options{Hub: testHub{}, Store: func() assistant.Store { return st }, Modules: []modapi.Module{}})
+	return newServiceWithHub(st, testHub{})
 }
 
-type testHub struct{}
+func newServiceWithHub(st *observedStore, hub testHub) *assistant.Service {
+	return assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return st }, Modules: []modapi.Module{}})
+}
+
+type testHub struct {
+	onInboxChanged func(w.InboxChanged)
+}
 
 func (testHub) Hello(context.Context) (assistant.Hello, error) { return assistant.Hello{}, nil }
 func (testHub) AppCall(_ context.Context, call assistant.AppCall) (json.RawMessage, error) {
@@ -89,9 +95,13 @@ func (testHub) AppCall(_ context.Context, call assistant.AppCall) (json.RawMessa
 	}
 	return nil, fmt.Errorf("unexpected app call %s", call.Method)
 }
-func (testHub) Tell(string, any) error                                  { return nil }
-func (testHub) Broadcast(context.Context, assistant.Broadcast)          {}
-func (testHub) InboxChanged(context.Context, w.InboxChanged)            {}
+func (testHub) Tell(string, any) error                         { return nil }
+func (testHub) Broadcast(context.Context, assistant.Broadcast) {}
+func (h testHub) InboxChanged(_ context.Context, change w.InboxChanged) {
+	if h.onInboxChanged != nil {
+		h.onInboxChanged(change)
+	}
+}
 func (testHub) CredentialRevoked(context.Context, string) (bool, error) { return false, nil }
 func (testHub) DeviceCall(context.Context, assistant.DeviceCall) (json.RawMessage, error) {
 	return nil, errors.New("no devices in Inbox test")
@@ -327,5 +337,80 @@ func TestInboxListAndDetailProjectLiveAssociations(t *testing.T) {
 	}
 	if bytes.Contains(stored, []byte(`"linked_tasks"`)) || bytes.Contains(stored, []byte(`"external_entities"`)) || bytes.Contains(stored, []byte(`"linked_personal_todos"`)) {
 		t.Fatalf("response projection leaked into durable storage: %s", stored)
+	}
+}
+
+func TestInboxProjectionSuppressesRejectedTombstonesAndShowsSuggested(t *testing.T) {
+	st := openStore(t)
+	ctx, now := t.Context(), time.Now().UTC()
+	thread := w.ExternalRef{Provider: "lark", Channel: "2",
+		Container: w.ExternalRefNode{Kind: "chat", ID: "oc_gov"},
+		Item:      w.ExternalRefNode{Kind: "thread", ID: "omt_gov"}}
+	path, err := externalbindingadapt.Path(thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := newItem("inbox-gov", now)
+	item.ExternalPath = path
+	item.Agent = &assistant.InboxAgent{TodoID: "rejected-agent"}
+	item.TodoForward = &assistant.InboxTodoForward{TodoID: "rejected-forward"}
+	seedItems(t, st, item)
+	create := func(id, backlink string) {
+		t.Helper()
+		if err := st.CreateTodo(ctx, db.TodoRow{ID: id, InboxItem: backlink, ItemType: db.ItemTypeTask, Title: id + " title", CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	create("confirmed-keep", "")
+	create("entity-follow", "")
+	create("suggested-show", "")
+	create("rejected-backlink", item.ID)
+	create("rejected-agent", "")
+	create("rejected-forward", "")
+	binding, err := st.CreateExternalBinding(ctx, w.ExternalBindingInput{ExternalRef: thread, TargetKind: w.ExternalTargetTodo, TargetID: "entity-follow"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejectedAt := now
+	for _, row := range []db.TaskLinkRow{
+		{ID: "l-confirmed", TaskID: "confirmed-keep", Kind: "inbox_item", ExternalRef: "inbox:inbox-gov",
+			TaskLinkAttributes: db.TaskLinkAttributes{Role: db.TaskLinkContext(), MetaJSON: json.RawMessage(`{"inbox_item_id":"inbox-gov"}`)},
+			State: db.TaskLinkStateConfirmed, SourceKind: db.TaskLinkSourceManual, CreatedAt: now, UpdatedAt: now},
+		{ID: "l-rej-entity", TaskID: "entity-follow", Kind: "inbox_item", ExternalRef: "inbox:inbox-gov",
+			TaskLinkAttributes: db.TaskLinkAttributes{Role: db.TaskLinkContext(), MetaJSON: json.RawMessage(`{"inbox_item_id":"inbox-gov"}`)},
+			State: db.TaskLinkStateRejected, SourceKind: db.TaskLinkSourceManual, RejectedAt: &rejectedAt, CreatedAt: now, UpdatedAt: now},
+		{ID: "l-suggested", TaskID: "suggested-show", Kind: "inbox_item", ExternalRef: "inbox:inbox-gov",
+			TaskLinkAttributes: db.TaskLinkAttributes{Role: db.TaskLinkContext(), MetaJSON: json.RawMessage(`{"inbox_item_id":"inbox-gov"}`)},
+			State: db.TaskLinkStateSuggested, SourceKind: db.TaskLinkSourceJudge, Confidence: db.TaskLinkConfidenceHigh, CreatedAt: now, UpdatedAt: now},
+		{ID: "l-rej-backlink", TaskID: "rejected-backlink", Kind: "inbox_item", ExternalRef: "inbox:inbox-gov",
+			TaskLinkAttributes: db.TaskLinkAttributes{Role: db.TaskLinkContext(), MetaJSON: json.RawMessage(`{"inbox_item_id":"inbox-gov"}`)},
+			State: db.TaskLinkStateRejected, SourceKind: db.TaskLinkSourceManual, RejectedAt: &rejectedAt, CreatedAt: now, UpdatedAt: now},
+		{ID: "l-rej-agent", TaskID: "rejected-agent", Kind: "inbox_item", ExternalRef: "inbox:inbox-gov",
+			TaskLinkAttributes: db.TaskLinkAttributes{Role: db.TaskLinkContext(), MetaJSON: json.RawMessage(`{"inbox_item_id":"inbox-gov"}`)},
+			State: db.TaskLinkStateRejected, SourceKind: db.TaskLinkSourceManual, RejectedAt: &rejectedAt, CreatedAt: now, UpdatedAt: now},
+		{ID: "l-rej-forward", TaskID: "rejected-forward", Kind: "inbox_item", ExternalRef: "inbox:inbox-gov",
+			TaskLinkAttributes: db.TaskLinkAttributes{Role: db.TaskLinkContext(), MetaJSON: json.RawMessage(`{"inbox_item_id":"inbox-gov"}`)},
+			State: db.TaskLinkStateRejected, SourceKind: db.TaskLinkSourceManual, RejectedAt: &rejectedAt, CreatedAt: now, UpdatedAt: now},
+	} {
+		if _, err := st.TaskLinks().CreateLink(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := newService(st)
+	detail := request[assistant.InboxItem](t, s, "GET", "/api/v1/inbox/inbox-gov", "", "", 200)
+	want := []w.InboxLinkedTask{
+		{ID: "confirmed-keep", Title: "confirmed-keep title", Phase: w.CoreTaskPhaseIdle, Via: w.InboxTaskViaLink},
+		{ID: "entity-follow", Title: "entity-follow title", Phase: w.CoreTaskPhaseIdle, Via: w.InboxTaskViaEntity, Following: true, BindingID: binding.ID},
+		{ID: "suggested-show", Title: "suggested-show title", Phase: w.CoreTaskPhaseIdle, Via: w.InboxTaskViaLink},
+	}
+	if !reflect.DeepEqual(detail.LinkedTasks, want) {
+		t.Fatalf("linked_tasks with tombstones: got %+v, want %+v", detail.LinkedTasks, want)
+	}
+	type page struct {
+		Items []assistant.InboxItem `json:"items"`
+	}
+	listed := request[page](t, s, "GET", "/api/v1/inbox?chain=last&since=0", "", "", 200)
+	if len(listed.Items) != 1 || !reflect.DeepEqual(listed.Items[0].LinkedTasks, want) {
+		t.Fatalf("list projection mismatch with tombstones: %+v", listed.Items)
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 // APIError is Feishu's {code, msg} for a failed call.
@@ -25,8 +27,11 @@ func TokenGone(code int) bool { return code == 99991663 || code == 99991664 || c
 // Refused: Feishu will not take this message however often it is sent (the card's content refused, the bot not in
 // the chat or not allowed to reach the user, the app missing a permission); sending it again cannot help.
 func Refused(err error) bool {
+	if RecipientInvalid(err) {
+		return true
+	}
 	switch ErrorCode(err) {
-	case 230099, 230025, 200621, 200830, 230002, 230006, 230013, 99991672, 99991679:
+	case 230099, 230025, 200621, 200830, 230002, 230006, 230013, 311176, 99991672, 99991679, codeSensitiveAudit:
 		return true
 	}
 	return false
@@ -53,7 +58,7 @@ func MessageGone(err error) bool {
 // renewed. Any other answer is Feishu's word on that message or chat (deleted, past its edit period, not a card, not
 // allowed) and will not change.
 func Transient(err error) bool {
-	if err == nil {
+	if err == nil || RecipientInvalid(err) {
 		return false
 	}
 	c := ErrorCode(err)
@@ -65,6 +70,32 @@ func Transient(err error) bool {
 func ChatRefused(err error) bool {
 	c := ErrorCode(err)
 	return c == 230002 || c == 232009
+}
+
+// recipientInvalidCodeBoundary recognizes only permanent person-recipient failures in non-canonical wrappers. Word
+// boundaries keep request/message ids containing these digits from becoming evidence; chat-wide 230002/232009 are not
+// included because they do not prove that a person is gone or unreachable.
+var recipientInvalidCodeBoundary = lazyre.New(`\b(?:311176|230006|230013)\b`)
+
+// RecipientInvalid reports a permanent Feishu person-recipient failure: 311176 (the recipient is no longer active),
+// 230006 or 230013 (the recipient cannot receive this message). Rate limits, 5xx, timeouts and unknown errors are never
+// in this class. The classifier has no todo side effects; only the todo-bound Lark delivery path reports it upstream.
+func RecipientInvalid(err error) bool { return RecipientInvalidCode(err) != 0 }
+
+// RecipientInvalidCode is the exact permanent recipient code, including one recognized in a non-canonical wrapper.
+func RecipientInvalidCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	if code := ErrorCode(err); code != 0 {
+		if code == 311176 || code == 230006 || code == 230013 {
+			return code
+		}
+		return 0 // a structured non-recipient code wins over digits that happen to occur in its message
+	}
+	match := recipientInvalidCodeBoundary.FindString(err.Error())
+	code, _ := strconv.Atoi(match)
+	return code
 }
 
 // ErrorCode is an APIError's code, also when it came over the bus as text ("feishu <op>: <code> <msg>"); 0 if none.
@@ -101,7 +132,7 @@ func nonContentAPIError(e *APIError) bool {
 		return true
 	}
 	switch e.Code {
-	case 230006, 230013, 230027, 99991672, 99991679:
+	case 230006, 230013, 311176, 230027, 99991672, 99991679, codeSensitiveAudit:
 		return true
 	}
 	return false
@@ -158,4 +189,40 @@ func PostRejected(err error) bool {
 		return !isNonContentInvalidParam(lowerMsg)
 	}
 	return strings.Contains(lowerMsg, "post") || strings.Contains(lowerMsg, "markdown")
+}
+
+// codeSensitiveAudit is Feishu's content-audit rejection: the message/card does not pass the
+// audit because it contains sensitive data (the observed 2026-12-03 digest/board storm carried
+// "ext=contain sensitive data: EMAIL_ADDRESS"). The same body is refused on every retry and even
+// on the rich-text/plain fallbacks (they carry the same text), so callers must switch to a fixed
+// content-free fallback card instead of retrying or re-sending the original body.
+const codeSensitiveAudit = 230028
+
+// sensitiveCodeBoundary matches 230028 as a standalone code in non-canonical wrapped text
+// ("code: 230028", "code=230028", "feishu ... 230028 ..."). Word boundaries keep an occurrence
+// inside an opaque id such as "om_xxx230028xxx" or "om_230028_abc" from matching (underscores and
+// alphanumerics are word characters), so a message/request id that merely contains the digits
+// never triggers the sensitive fallback.
+var sensitiveCodeBoundary = lazyre.New(`\b230028\b`)
+
+// SensitiveContentRejected reports whether err is the 230028 content-audit / PII rejection class,
+// recognized from a structured APIError code or the canonical "feishu <op>: 230028 ..." text
+// (ErrorCode parses both), plus a word-boundary code match for other wrappers. The detector
+// markers EMAIL_ADDRESS / "sensitive data" / "do not pass the audit" are matched
+// case-insensitively so a future audit subtype with the same shape is still caught. A bare
+// substring "230028" is intentionally NOT matched: message_id/request_id values can contain it.
+func SensitiveContentRejected(err error) bool {
+	if err == nil {
+		return false
+	}
+	if ErrorCode(err) == codeSensitiveAudit {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	if sensitiveCodeBoundary.MatchString(msg) {
+		return true
+	}
+	return strings.Contains(msg, "email_address") ||
+		strings.Contains(msg, "contain sensitive data") ||
+		strings.Contains(msg, "do not pass the audit")
 }

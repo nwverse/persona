@@ -71,6 +71,10 @@ function drawDecision(row: BriefRow) {
   act(() => root.render(<AcceptRow row={row} stacked />));
 }
 const rows = (kind: string) => [...host.querySelectorAll(`[data-brief-row=${kind}]`)];
+const clickAccept = (button: HTMLButtonElement) => act(async () => {
+  button.click();
+  await vi.dynamicImportSettled();
+});
 
 describe("a brief item", () => {
   it("keeps changed delivery with its reason, blocks Pass and restores it only after fresh review", async () => {
@@ -185,7 +189,7 @@ describe("a brief item", () => {
   it("draws the sections: what waits, the last hours (failed first), what is to be verified", () => {
     draw(item());
     const text = host.textContent ?? "";
-    for (const want of ["早报", "待你处理（1）", "先发预发还是直接上线？", "已等待 1 小时 20 分", "已催促", "过去 12 小时：已完成 4 · 未成功 2", "修登录崩溃", "未能启动", "machine offline", "巡检", "已跳过", "整理周报", "待验收（1）", "改设置页", "设置页多了一个开关"]) {
+    for (const want of ["早报", "需要你（1）", "先发预发还是直接上线？", "已等待 1 小时 20 分", "已催促", "过去 12 小时：已完成 4 · 未成功 2", "修登录崩溃", "未能启动", "machine offline", "巡检", "已跳过", "整理周报", "待验收（1）", "改设置页", "设置页多了一个开关"]) {
       expect(text, want).toContain(want);
     }
     expect(text.indexOf("修登录崩溃")).toBeLessThan(text.indexOf("整理周报"));
@@ -221,12 +225,12 @@ describe("a brief item", () => {
 
   it("says so when nothing is there, and does not say that nothing waits when the cards were not read", () => {
     draw(item(body({ waiting: [], failed: [], failed_total: 0, done: [], done_total: 0, accept: [] })));
-    expect(host.textContent).toContain("待你处理（0）");
+    expect(host.textContent).toContain("需要你（0）");
     expect(host.querySelectorAll("[data-brief-section]")).toHaveLength(3);
     expect(host.textContent).not.toContain("还有");
     draw(item(body({ waiting: [], waiting_unknown: true })));
     expect(host.textContent).toContain("暂未读取待你处理的卡片");
-    expect(host.textContent).not.toContain("待你处理（0）");
+    expect(host.textContent).not.toContain("需要你（0）");
   });
 
   it("draws the questions that can wait after what is to be verified and before what is in progress, with how many more", () => {
@@ -326,7 +330,7 @@ describe("a brief item", () => {
   it("Accept posts the round it was made for, then shows the task as accepted", async () => {
     draw(item());
     const btn = [...host.querySelectorAll("button")].find((b) => b.textContent === "通过")!;
-    await act(async () => btn.click());
+    await clickAccept(btn);
     expect(api).toHaveBeenCalledWith("/todos/todo_v1/accept", { method: "POST", json: { asked_at: ASKED } });
     expect(host.querySelector("[data-brief-accepted=accepted]")?.textContent).toBe("已验收");
     expect([...host.querySelectorAll("button")].some((b) => b.textContent === "通过")).toBe(false);
@@ -337,7 +341,7 @@ describe("a brief item", () => {
     expect(getState().todos.some((todo) => todo.id === row.id)).toBe(false);
     draw(item(body({ accept: [row] })));
     if (status === 409) api.mockRejectedValueOnce(new ApiError(status, "Already handled", {}));
-    await act(async () => [...rows("accept")[0].querySelectorAll("button")].find((b) => b.textContent === t("assistant-brief.accept"))!.click());
+    await clickAccept([...rows("accept")[0].querySelectorAll("button")].find((b) => b.textContent === t("assistant-brief.accept"))!);
     expect(host.querySelector(`[data-brief-accepted=${status === 200 ? "accepted" : "handled"}]`)).not.toBeNull();
 
     act(() => root.unmount());
@@ -386,7 +390,7 @@ describe("a brief item", () => {
     noteConversation(conversation, "other");
     try {
       draw({ ...item(), conversation });
-      await act(async () => [...rows("accept")[0].querySelectorAll("button")].find((b) => b.textContent === t("assistant-brief.accept"))!.click());
+      await clickAccept([...rows("accept")[0].querySelectorAll("button")].find((b) => b.textContent === t("assistant-brief.accept"))!);
       expect(api).toHaveBeenCalledWith("/todos/todo_v1/accept", {
         method: "POST", headers: { "X-Persona-Manager": "other" }, json: { asked_at: ASKED },
       });
@@ -399,19 +403,19 @@ describe("a brief item", () => {
     api.mockResolvedValueOnce({ ok: true, delivered: "none" });
     drawDecision({ id: "todo_stopped", title: "Demo rollout", outcome: "decide", recommend: "Stage it", waited_s: 60, asked_at: ASKED });
     const take = [...rows("accept")[0].querySelectorAll("button")].find((b) => b.textContent === "采用推荐")!;
-    await act(async () => take.click());
+    await clickAccept(take);
     expect(host.querySelector("[data-brief-accepted=recorded]")?.textContent).toBe("已记录。没能送到 Agent，将由督办接手转交");
   });
 
   it("a round that is over (409) says it was handled; another failure keeps the button for a retry", async () => {
     draw(item());
     api.mockRejectedValueOnce(new ApiError(409, "已经处理过了", {}));
-    await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === "通过")!.click());
+    await clickAccept([...host.querySelectorAll("button")].find((b) => b.textContent === "通过")!);
     expect(host.querySelector("[data-brief-accepted=handled]")?.textContent).toBe("已处理过");
 
     draw(item(body({ accept: [{ id: "todo_v2", title: "另一件", waited_s: 60, asked_at: ASKED }] })));
     api.mockRejectedValueOnce(new ApiError(500, "boom", {}));
-    await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === "通过")!.click());
+    await clickAccept([...host.querySelectorAll("button")].find((b) => b.textContent === "通过")!);
     expect(host.querySelector("[data-brief-accepted]")).toBeNull();
     expect([...host.querySelectorAll("button")].some((b) => b.textContent === "通过" && !b.disabled)).toBe(true);
   });
@@ -432,7 +436,7 @@ describe("a brief item", () => {
     expect([...cannot.querySelectorAll("button")].map((b) => b.textContent)).toContain("知道了");
     expect(decide.textContent).toContain("推荐：先灰度 10%");
     const take = [...decide.querySelectorAll("button")].find((b) => b.textContent === "采用推荐")!;
-    await act(async () => take.click());
+    await clickAccept(take);
     expect(api).toHaveBeenCalledWith("/todos/todo_d1/accept", { method: "POST", json: { asked_at: ASKED } });
     expect(decide.querySelector("[data-brief-accepted=accepted]")?.textContent).toBe("已采用推荐方案");
     expect(none.textContent).toContain("用哪个库");
@@ -451,7 +455,7 @@ describe("a brief item", () => {
     expect(merged.textContent).not.toContain("已部署，按下面验收");
     expect(neutral.querySelector("[data-brief-verdict]")?.textContent).toBe("✅ 做完了：请验收结果");
     const pass = [...merged.querySelectorAll("button")].find((b) => b.textContent === "通过")!;
-    await act(async () => pass.click());
+    await clickAccept(pass);
     expect(api).toHaveBeenCalledWith("/todos/todo_m1/accept", { method: "POST", json: { asked_at: ASKED } });
   });
 
@@ -510,7 +514,7 @@ describe("a brief item", () => {
     api.mockImplementationOnce(() => new Promise(() => {}));
     const buttons = [...rows("accept")[0].querySelectorAll("button")];
     act(() => { buttons[2].click(); buttons[1].click(); });
-    expect(api.mock.calls).toEqual([["/todos/todo_finish/accept", { method: "POST", json: { asked_at: ASKED } }]]);
+    await vi.waitFor(() => expect(api.mock.calls).toEqual([["/todos/todo_finish/accept", { method: "POST", json: { asked_at: ASKED } }]]));
     expect(buttons[1].disabled).toBe(true);
   });
 
@@ -650,7 +654,7 @@ describe("NeedsYouBody open acceptance ask", () => {
     expect(wrap.textContent).toContain("验证懒加载验收卡");
     expect(wrap.textContent).toContain("✅ 做完了：请验收");
     const pass = [...wrap.querySelectorAll("button")].find((b) => b.textContent === "通过")!;
-    await act(async () => pass.click());
+    await clickAccept(pass);
     expect(api).toHaveBeenCalledWith("/todos/todo_lazy_ask/accept", { method: "POST", json: { asked_at: ASKED } });
     expect(wrap.querySelector("[data-brief-accepted=accepted]")?.textContent).toBe("已验收");
   });

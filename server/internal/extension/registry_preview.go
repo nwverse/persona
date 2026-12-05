@@ -301,7 +301,7 @@ func (r *Registry) previewIdentity(ctx context.Context, src Source, upgrade, ren
 		if err := m.Validate(); err != nil {
 			return nil, err
 		}
-		if len(m.WebBundleItems()) > 0 {
+		if len(m.WebBundleItems()) > 0 || len(m.WebSurfaces()) > 0 {
 			return nil, i18n.Err("extension-web.package_required")
 		}
 		if err := CheckTriageRules(m); err != nil {
@@ -471,6 +471,9 @@ func (r *Registry) checkPackageFiles(ctx context.Context, m *Manifest, root stri
 				return fmt.Errorf("assistant %s: the gate's script %s is not in its skills", a.ID, g.Script)
 			}
 		}
+	}
+	if err := checkPromptSectionFiles(m, root); err != nil {
+		return err
 	}
 	for _, l := range m.Looks() {
 		if err := CheckLookFiles(l, root); err != nil {

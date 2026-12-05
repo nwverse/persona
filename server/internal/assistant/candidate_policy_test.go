@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -67,9 +69,9 @@ func TestCandidatePolicyCanonicalAndSerialized(t *testing.T) {
 		{" ordered ", candidatePolicyOrdered, true},
 		{"fastest", "", false},
 	} {
-		got, ok := canonicalCandidatePolicy(c.in)
+		got, ok := assistantwire.CanonicalCandidatePolicy(c.in)
 		if got != c.want || ok != c.ok {
-			t.Errorf("canonicalCandidatePolicy(%q) = %q, %v; want %q, %v", c.in, got, ok, c.want, c.ok)
+			t.Errorf("CanonicalCandidatePolicy(%q) = %q, %v; want %q, %v", c.in, got, ok, c.want, c.ok)
 		}
 	}
 	raw, err := json.Marshal(ModelTier{Launcher: "claude"})
@@ -81,7 +83,7 @@ func TestCandidatePolicyCanonicalAndSerialized(t *testing.T) {
 		t.Fatalf("ordered tier serialization: %s (%v)", raw, err)
 	}
 	pace := policyTier(candidatePolicyPace)
-	pace.normalize()
+	pace.Normalize()
 	if pace.CandidatePolicy != "" {
 		t.Fatalf("pace was not canonicalized to the default: %+v", pace)
 	}
@@ -298,7 +300,7 @@ func TestOrderedProfileTrialRecordsPolicy(t *testing.T) {
 	}
 	active := db.ModelRoutingRow{ProfileID: "active", Tier: "dev", At: time.Now().UTC(), Detail: json.RawMessage(`{"machine":"server"}`)}
 	s.recordTrialRoutings(ctx, active)
-	rows := s.store().(*memStore).modelRoutings()
+	rows := s.store().(*memStore).ModelRoutings()
 	if len(rows) != 1 || rows[0].ProfileID != "trial" || rows[0].Candidate != 0 {
 		t.Fatalf("trial rows = %+v", rows)
 	}

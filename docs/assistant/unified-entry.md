@@ -1272,6 +1272,10 @@ permissions and questions go to its supervising conversation (the main conversat
   times, the card stays on the apps marked `delegating`, and only `ask_escalate` hands it to the user. A reminder
   records its work event and wakes the supervisor only. It constructs no owner notice, regardless of push grading
   or attention settings.
+  With `assistant.question_timeout_minutes` set (off by default), a parked agent question that nobody answers in that
+  time is answered instead: the agent is told to go on with its best judgment and state its assumption, as
+  `answered_by: timeout` (`docs/assistant/agent-work.md` "Unanswered questions: go on with best judgment"). Permissions,
+  plans, terminal dialogs and escalated cards keep waiting.
   `ask_escalate` takes `why_owner` and `p0`: with the switch on only `irreversible`, `visible_to_others`,
   `only_owner_knows` or `p0` push, the rest go to the Needs you list and the briefing without a push, bot card or
   channel message.
@@ -1400,25 +1404,77 @@ every way the Agent was started (the unified dispatch and supervision design, se
    name, spending, what cannot be undone, the owner's own action, and an owner proposal. Stopping or closing an agent
    within the asker's own custody (`agent_archive`, `agent_interrupt` on an agent it answers for) is not "cannot be
    undone".
-3. **Every other card of a dispatched Agent climbs its custody chain**: the conversation that dispatched it, its space's
-   lead, then main. Each rung gets the card as a relay and answers it with `interaction_answer`; a rung that lets its hold
-   run out, ends its turn without acting, or hands it up (`ask_escalate`) passes it one rung up. **The chain stops at
-   main**: there the card waits, reminded at most `askRemindMax` times, and no timeout hands it to the owner; only main's
-   explicit `ask_escalate` with `why_owner` does. Who may answer is custody (`custody.Chain.Covers`): the dispatching
-   conversation covers its own agents, a lead every agent in its space, main every agent. An open supervised to-do keeps
-   its own routes, ahead of step 2: its ladder (whose first rung is the dispatching conversation) delivers its cards, the
-   owner's own included, which its supervisor may refuse but only the owner allows (#3589); a card the ladder declines
-   (the task waits for the owner) keeps its earlier route. Conversations in a space supervise their own tasks like any
-   other.
+3. **Every other card of a dispatched Agent climbs its custody chain**: any Agent between the asker and its
+   conversation (an Agent that started a helper), the conversation that dispatched it, its space's supervisor, then main.
+   A conversation rung gets the card as a relay and answers it with `interaction_answer`; an Agent rung gets it as
+   `input_required` on the A2A task by which it started the Agent below it, and answers by replying on that task
+   (`allow` or `deny` and the reason, or a one-question card's answer); an Agent with no such task is passed over. A rung
+   that lets its hold run out, ends its turn without acting, or hands it up (`ask_escalate`) passes it one rung up. Each
+   rung's hold starts when the card is shown there, not when it was queued. **The chain stops at main**: there the card
+   waits, reminded at most `askRemindMax` times, and no timeout hands it to the owner; only main's explicit
+   `ask_escalate` with `why_owner` does. Who may answer is custody (`custody.Chain.Covers`): the dispatching
+   conversation covers its own agents, a space's supervisor every agent in its space, main every agent. An open
+   supervised to-do keeps its own routes, ahead of step 2: its ladder (whose first rung is the dispatching conversation,
+   then its space's supervisor and main) delivers its cards, the owner's own included; a card the ladder declines (the
+   task waits for the owner) keeps its earlier route. Conversations in a space supervise what they dispatch, a to-do
+   included (`task_plan`, `agent_start`): main still sees and may take it over.
+
+**The owner's own card: any rung may deny, only the owner allows.** A rung of the asker's chain (or main) may deny the
+owner's own permission or plan, or withdraw the owner's own question (`interaction_answer` with `allow: false`); the
+answer is recorded as that rung's (`ask_supervisor_answered`, `ask_owner_card_withdrawn`). Allowing one, on a to-do's
+ladder too, stays the owner's (`server/internal/assistant/ownercard`).
+
+**A space's supervisor** is the conversation its configuration names (`supervisor` in the space's override, under
+`Supervision`; `server/internal/assistant/spaceprofile`), never a direction lead; with none, a space's conversation's
+rung above is main. A space's conversation that hands its to-do's cards on with `ask_escalate` and no `why_owner` hands
+them one rung up, to its space's supervisor or main, never to the owner (the ladder keeps main after the space's
+supervisor, and a chain card goes on as a relay to its chain), and may report how it ends to either with
+`conversation_send`.
 
 The owner's switch "Agents' cards to me" (`agent_card_supervision` `off`, below) still hands every card to the owner; the
-other scopes now govern only open to-dos' Agents and Agents no party started. Not yet: an Agent between the asker and its conversation
-(an Agent that started a helper) is skipped as a rung, and standing authorizations still need a to-do.
+other scopes now govern only open to-dos' Agents and Agents no party started. Standing authorizations answer for an
+Agent a party dispatched without a to-do too: its session's title is the task, and no to-do decision is kept.
 
-**A child's report in the parent's turn.** An A2A child's report (a question, completion, progress) waits while its
-parent's owner is on a turn (up to `ownerTurnMax`) or the parent is busy. It is also kept for the parent's next Persona
-tool call in that turn, which carries it after the tool's result (its body budgeted as an `expand_event`), and is marked
-delivered then, so it is shown once (`server/internal/assistant/a2a_inturn.go`).
+**What reaches a conversation in its turn.** An A2A child's report (a question, completion, progress) waits while its
+parent's owner is on a turn (up to `ownerTurnMax`) or the parent is busy, and a card on its way up (a chain card's
+relay, a to-do card's supervision entry) waits for its rung's turn to end. All are also kept for the conversation's next Persona tool call in that turn, which carries them after the tool's
+result (a report's body budgeted as an `expand_event`), and are marked delivered then, so each is shown once: a card
+shown there leaves its relay or supervision entry, and its rung's hold starts then, though the turn goes on. Several
+kept for one conversation come together as one block, and a wake that delivers one report to an idle conversation
+carries the others kept for it (`server/internal/assistant/a2a_inturn.go`, `server/internal/assistant/inturn`). A
+dispatched task's end notice names the conversation supervising it.
+
+#### Repeated card burst coalescing and fail-closed circuit breaker
+
+**Audience: people who run long-lived Agents and supervisors through Persona.** When a looping Agent repeatedly triggers
+similar permission or ask cards within one task or session, `server/internal/assistant/cardburst` groups requests by
+`(task or session scope, interaction kind, risk/gate class, normalized tool/command pattern)`. Dynamic argument values
+(URLs, paths, numbers, IDs) are normalized into placeholders while preserving tool identity, command verbs, mutating or
+method flags (`-X DELETE`, `-rf`, `--force`, redirections, command substitutions), and gate markers (`DecisionClass`,
+`OutwardWrite`, `Secret`, `Fields`, `Private`, `GatedCommand`) so distinct or higher-risk actions are never conflated.
+
+- **Coalescing (3rd–5th matching card in a 5-minute window)**: the card still appears in the apps for manual review
+  (never auto-allowed), carrying a repeat note with the burst count, while duplicate phone pushes, channel alerts, and
+  repeated supervisor wake relays are suppressed (`card_burst_coalesced`).
+- **Fail-closed circuit breaker (6th+ matching card in a 5-minute window, 3-minute cooldown)**: hook-waited permission
+  and plan requests are immediately denied fail-closed (`Allow: false` / `Approve: false`) with a clear summary naming
+  the repeat count, normalized pattern, latest sample, and cooldown (`card_burst_tripped`), stopping card storms without
+  ever granting permission. Announce-only permission or plan ingresses (such as node-listed Codex cards) and question,
+  screen, or elicitation bursts keep notifications and supervisor wakes suppressed while remaining manually answerable
+  (never auto-allowed).
+- **Never refused on the owner's behalf (#23403)**: a permission or plan card only the owner may allow
+  (`ownercard.Approval`: it sends, replies or comments in their name, spends money, deletes, is an owner action, or asks
+  for a form or a secret) never trips the breaker. Past the threshold it stays coalesced: the card is shown with its
+  repeat note and duplicate alerts are folded, so the owner still decides it.
+- **Outward sends keep their recipient (#23404)**: the pattern of an outward-send permission card adds a hash of where
+  it goes, so sends to different chats or people never count as one repeated request and their repeat note and folded
+  pushes never mix recipients. The text stays out: repeated sends to one place still coalesce. The manager's own message
+  card names its recipient (channel, chat, sender, reply, mentions) in its summary around the editable text; any other
+  outward card in its tool-input fields except the content (text, body, subject, attachments) and per-call keys.
+- **Clean reset and non-interference**: different tools, different risk classes, different interaction kinds, and
+  different tasks or sessions are unaffected. Explicit approval or answering a card resets that pattern's burst state
+  immediately, and open breakers reset automatically once the cooldown window expires; denials, cancellations, and
+  expirations keep the burst count so sequential retry storms of denied commands still trip fail-closed.
 
 #### Agents' cards to the owner (#20354, #22285)
 
@@ -1428,16 +1484,21 @@ Agents go to a supervisor first" (`agent_card_supervision` in `GET/PUT /api/v1/a
 questions, tool permissions, plans and parsed terminal dialogs go to a supervising conversation before reaching the
 owner. Four scopes:
 
-- **`main_only` (default)**: only ordinary Agents on an open supervised to-do originated by Persona's main conversation
-  (including a task-leader worker whose parent task came from main; `Origin` follows main conversation handover) go to
-  a supervisor first. Manual standalone Agents and Agents started by other conversations go straight to the owner.
-- **`supervised`**: any ordinary Agent on an open supervised to-do (main, direction leads, live side conversations) goes
-  to its supervisor first; standalone Agents with no open supervised to-do go straight to the owner.
+- **`main_only` (default)**: of the Agents no party started, only those on an open supervised to-do originated by
+  Persona's main conversation (`Origin` follows main conversation handover) go to a supervisor first; the rest go
+  straight to the owner.
+- **`supervised`**: of the Agents no party started, any on an open supervised to-do goes to its supervisor first;
+  standalone Agents with no open supervised to-do go straight to the owner.
 - **`all`**: every ordinary Agent goes to a supervisor first (supervised tasks via `askLadder`, standalone Agents'
   ordinary permissions/questions via `handNonOwnerCard` to the main conversation).
 - **`off`**: no ordinary Agent goes to a supervisor first (`askLadder`, `handNonOwnerCard` and, with `agents.delegate`
   on, `delegable` all decline), so every ordinary Agent's card is announced to the owner at once and is never shown as
   `delegating`.
+
+In every scope but `off`, an Agent a party dispatched (a to-do's worker, a task leader's worker, an Agent a space's
+conversation started with `task_plan` or `agent_start`) has its cards climb its custody chain ("One route for every
+card"): the scope never sends them straight to the owner. Without configured leaders, a dispatched Agent's plan still
+goes to its to-do's supervisor. A space's conversation is told by its directory (`tracks/<slug>`), as its node lists it.
 
 The older boolean switch (`agent_cards_to_owner` / `assistant.agent_cards_to_owner`) stays supported for rolling
 upgrades: it reads `true` only when `agent_card_supervision` is `off`, and writing `true`/`false` maps to `off`/

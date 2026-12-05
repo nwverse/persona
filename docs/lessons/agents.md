@@ -174,6 +174,12 @@ Before continuing an approved plan, confirm that its completed turn is still the
   retain its matching snapshot and recheck competing task ownership before admission. Explicit source selection is
   a separate contract.
 
+## Rex status records can outlive their foreground process (#22900)
+
+Rex keeps a completed OSC 7501 record after the shell regains the foreground. Compare both the record owner's PID
+and process name to the current foreground before using a report. A status event can raise refresh priority while
+the new snapshot decides whether the record still belongs to the pane's Agent.
+
 ## Persona's own agy hooks: report only, own one key, prove the pane (#13729)
 
 - A herdr-core OSC 7501 blocked can outlive an AGY turn. Heal it only when matching hooks, an idle summary without
@@ -2165,6 +2171,17 @@ read every agy started in Warp); an earlier note here said it did not. Still: do
 read another process's memory. An agy started without the token stays view only (`agyexited.go`).
 `session.seen` drives nothing: leave it out of `agyDrives`, or every chat opened on such a row is refused.
 
+### The presence lock is not proof a terminal has nothing open (#23231)
+
+An agy that opens a conversation while another process holds its presence lock opens it anyway, without the lock, says
+nothing, and does not take the lock when the other process lets go; its own messages take none either. A Warp agy 1.5.24
+that resumed a conversation an older agy still had open ran it lockless for hours, the lock read free, and a phone
+message would have gone to the companion's `agy acp` and forked it. What every agy does keep is a descriptor on
+`brain/<id>` for each conversation it has opened (not `conversations/<id>.db`: that closes when idle and lags a switch).
+Count that as open, from agy processes outside the node's own tree only (the companion's `agy acp` opens brain
+directories too), and treat an unreadable process table as open: refuse rather than fork. Deliver into a terminal only
+when exactly one agy has the conversation open.
+
 ## First tool discovery can precede the session list (#14855)
 
 An assistant process can ask for MCP tools before its node publishes `sessions.changed`, even while the manager's
@@ -2386,3 +2403,25 @@ take the ACP read that returns both. Detect an older agy by its refusal (`unexpe
 remember it, or every round on an old agy runs two processes. A fake agy used in tests must handle the new
 subcommand before its ACP argument parsing: a fake that looks up `--log-file` blindly writes to `argv[0]` when
 the flag is absent.
+
+## A session started outside Persona has its launcher only in its process (#22976)
+
+The launcher a session row shows for a Claude Code the user typed into a terminal (an alias or wrapper that sets
+`IS_SANDBOX`, a gateway, its own `CLAUDE_CONFIG_DIR`) is inferred from the running claude's environment
+(`inferLauncher`); `sessionState.Launcher` is empty. Anything that starts a new claude from such a session (a branch,
+a resume) must ask `resumeLauncher`, not copy the record, and must ask while the original still runs: a branch made
+from the record alone resumed on plain `claude` in the default profile, and its first message failed ("No
+conversation found", a root account's bypass refused, another account). Carry the transcript's profile as well, but
+never name Claude Code's own `~/.claude` as `CLAUDE_CONFIG_DIR` (a second `.claude.json`, another keychain login on a
+Mac). When such a start fails, return a coded refusal with the reason: an uncoded error reaches the apps as a 502
+"the computer could not do it", and the reason is lost.
+- A mark the node keeps only in memory is gone after every node deploy. The branch's "nothing has started it yet"
+  (`freshForks`) was one: a branch made before a deploy turned into a read-only stopped Agent (#23004). Anything a
+  later message depends on goes into `sessionState` and the hub's `node_sessions` (a new key in `PutNodeSession`'s
+  JSON and in `nodeModel`), and is cleared where the node sees the session run (`recordRunning`), not only on the
+  path that usually starts it.
+- Claude Code writes "No response requested." (model `<synthetic>`, zero usage) itself when a conversation it resumes
+  ends on a user line, a meta one included: a branch copied up to a reminder queued during the turn showed it before
+  the user's first message (#23005). End such a copy on the reply. Don't hide the line in the transcript reader: the
+  same placeholder text is a signal for a supervised turn that ended with only a placeholder (#18675) and for a
+  channel asking again.

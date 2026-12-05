@@ -91,6 +91,8 @@ nonisolated struct APIError: LocalizedError, Sendable {
     var requestID: String?
     /// Structured error details the user has to confirm (e.g. the extensions that depend on it); not logged.
     var details: JSONValue?
+    /// Raw response bytes from non-2xx HTTP replies for callers that decode typed refusal envelopes.
+    var rawBody: Data? = nil
     /// Route context for the one pre-code knowledge refusal; never match diagnostics from unrelated endpoints.
     var requestPath: String?
     /// A node-menu action relays the computer's actionable refusal as 502 internal; keep those words, not a generic service error.
@@ -468,10 +470,73 @@ nonisolated struct APIClient: Sendable {
             throw APIError(status: status, message: APIError.message(in: data) ?? HTTPURLResponse.localizedString(forStatusCode: status),
                            fields: APIError.fields(in: data),
                            requestID: (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Request-Id") ?? requestID,
-                           details: try? JSON.decoder.decode(JSONValue.self, from: data), requestPath: path)
+                           details: try? JSON.decoder.decode(JSONValue.self, from: data), rawBody: data, requestPath: path)
         }
         return data
     }
+
+    /// POSTs a JSON payload and returns the raw HTTP status and response bytes (including 2xx and non-2xx refusal bodies).
+    /// Operation-receipt 202 responses (`{"state":"pending"|"unknown"}`) still throw `APIError` so `OpRetry` handles them.
+    nonisolated(nonsending) func postRawStatus(_ path: String, body: some Encodable, timeout: TimeInterval = 30, opID: UUID? = nil,
+                                               extraHeaders: [String: String] = [:]) async throws -> (status: Int, data: Data) {
+        let payload = try JSON.encoder.encode(AnyEncodable(body))
+        let routed = try await preparedForRequest()
+        return try await routed.sendPostRawStatus(path, payload: payload, timeout: timeout, opID: opID, extraHeaders: extraHeaders)
+    }
+
+    private func sendPostRawStatus(_ path: String, payload: Data, timeout: TimeInterval, opID: UUID?,
+                                   extraHeaders: [String: String]) async throws -> (status: Int, data: Data) {
+        let query = larkScoped(path, [:])
+        try Self.refuseReplayed(path, query)
+        let headers = clientMetadata.headers.merging(opID.map(HubNaming.operationHeaders) ?? [:]) { _, operation in operation }
+            .merging(routing(path, query)) { _, manager in manager }
+            .merging(extraHeaders) { _, extra in extra }
+        if let answer = transport ?? (config.isDemo ? Self.local : nil) {
+            do {
+                let data = try await answer(LocalRequest(method: "POST", path: path, query: query.filter { !$0.value.isEmpty },
+                                                         repeated: [], body: payload,
+                                                         headers: headers, timeout: timeout))
+                if opID != nil { try Self.checkReceipt(data, status: nil) }
+                let fields = try? JSON.decoder.decode(AgentSwitchReplyFields.self, from: data)
+                let inferredStatus = fields?.delivered == .later ? 202 : 200
+                return (inferredStatus, data)
+            } catch let error as APIError {
+                if error.status == 202, error.code == OpReceipt.pendingCode || error.code == OpReceipt.unknownCode {
+                    throw error
+                }
+                return (error.status, Self.encodedErrorBody(error))
+            }
+        }
+        if config.isDemo { throw APIError(status: 503, message: String(localized: "Demo mode isn't available")) }
+        var req = URLRequest(url: url(path, query: query, repeated: []), timeoutInterval: timeout)
+        req.httpMethod = "POST"
+        config.authorize(&req)
+        req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
+        clientMetadata.apply(to: &req)
+        let requestID = headers["X-Client-Request-Id"] ?? String(UUID().uuidString.prefix(8)).lowercased()
+        req.setValue(requestID, forHTTPHeaderField: "X-Client-Request-Id")
+        for (name, value) in headers { req.setValue(value, forHTTPHeaderField: name) }
+        req.httpBody = payload
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let (data, resp) = try await session.data(for: req, delegate: HubRedirects.shared)
+        try CloudflareAccessError.check(resp, body: data, access: config.access)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if (200..<300).contains(status), opID != nil {
+            try Self.checkReceipt(data, status: status)
+        }
+        return (status, data)
+    }
+
+    private nonisolated static func encodedErrorBody(_ error: APIError) -> Data {
+        if let raw = error.rawBody, !raw.isEmpty { return raw }
+        if let details = error.details, let encoded = try? JSON.encoder.encode(details) { return encoded }
+        var dict: [String: String] = error.fields
+        if dict["error"] == nil, !error.message.isEmpty { dict["error"] = error.message }
+        return (try? JSONSerialization.data(withJSONObject: dict)) ?? Data()
+    }
+
+    /// Escaped `/api/v1/sessions/{mid}/{sid}` path for sibling modules sending typed payloads.
+    nonisolated func sessionAPIPath(_ k: SessionKey) -> String { sp(k) }
 
     /// A GET that may answer 304 Not Modified: `data` is nil when the copy tagged `etag` is still current
     /// (`If-None-Match`), else the new bytes and their tag. The fake transport has no headers: the tag rides in the query
@@ -1625,7 +1690,15 @@ nonisolated struct APIClient: Sendable {
         if ansi { q["format"] = "ansi" }
         return try await get(sp(k) + "/screen", query: q)
     }
-    func close(_ k: SessionKey) async throws { try await post(sp(k) + "/close") }
+    /// `terminalToken`: the user confirmed closing what a refusal said the stopped Agent's terminal holds now (its
+    /// `close_token`, #22965); the computer closes it only while it still holds the same.
+    func close(_ k: SessionKey, terminalToken: String? = nil) async throws {
+        if let terminalToken {
+            try await post(sp(k) + "/close", body: ["terminal_token": terminalToken])
+        } else {
+            try await post(sp(k) + "/close")
+        }
+    }
     /// Closes a headless Persona conversation so its next start uses the configured model (#4489, docs/protocol/protocol.md
     /// 「Going back to the configured model」). Claims nothing: the session's `model_restore` says it is pending.
     func restoreModel(_ k: SessionKey) async throws { try await post(sp(k) + "/restore-model") }
@@ -1920,6 +1993,8 @@ nonisolated struct APIClient: Sendable {
         var orchestrationPolicy: String?
         /// Experimental Agents Highlights tab switch (#18803, #18885); off by default, nil from an older hub.
         var agentsHighlights: Bool?
+        /// Follow-up messages sent while the assistant is replying (#3278, #23266): false = queue (default), true = send immediately; nil from an older hub.
+        var interjectBackground: Bool?
         enum CodingKeys: String, CodingKey {
             case launcher, cwd, conversations, timezone, main, leaders, manager, dashboards
             case defaultPermissionMode = "default_permission_mode"
@@ -1942,6 +2017,7 @@ nonisolated struct APIClient: Sendable {
             case memoryDreaming = "memory_dreaming"
             case orchestrationPolicy = "orchestration_policy"
             case agentsHighlights = "agents_highlights"
+            case interjectBackground = "interject_background"
         }
 
         /// Whether conversation `id` is the built-in background supervisor (#5083): listed with the scheduled tasks'
@@ -2105,6 +2181,8 @@ nonisolated struct APIClient: Sendable {
         /// Experimental Agents Highlights Labs switch with optimistic lock (#18803, #18885).
         var agentsHighlights: Bool?
         var expectedAgentsHighlights: Bool?
+        /// Follow-up messages sent while the assistant is replying (#3278, #23266): false = queue (default), true = send immediately.
+        var interjectBackground: Bool?
         enum CodingKeys: String, CodingKey {
             case launcher, timezone, notes, dashboards
             case machineID = "machine_id", mainTasksQuiet = "main_tasks_quiet", meetingAttendanceDefault = "meeting_attendance_default"
@@ -2126,6 +2204,7 @@ nonisolated struct APIClient: Sendable {
             case orchestrationPolicy = "orchestration_policy"
             case agentsHighlights = "agents_highlights"
             case expectedAgentsHighlights = "expected_agents_highlights"
+            case interjectBackground = "interject_background"
         }
     }
     /// Server-ranked Agents Highlights projection (`GET /api/v1/agents/highlights`, #18803, #18885).
@@ -2246,6 +2325,8 @@ nonisolated struct APIClient: Sendable {
         static let pushFeature = "task_push"
         /// The hub feature that says it takes `inbox`; without it the editor leaves the setting out.
         static let inboxFeature = "task_inbox"
+        /// The hub feature that says it takes `repeat: "cron"` authoring and `GET /api/v1/assistant/tasks/cron`.
+        static let cronFeature = "task_cron"
         static let inboxWorthy = "worthy", inboxEvery = "every"
         /// Where the next run goes when the task isn't continuing the conversation it came from.
         var ownConversation: SessionKey? {

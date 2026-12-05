@@ -174,7 +174,9 @@ struct MaxWidthLayout: Layout {
 /// Trailing-aligns the user bubble within `width - gutterMinWidth` and places an optional status mark in the outer
 /// leading gutter aligned to the single-line center or multi-line last line, keeping bubble width and height invariant.
 struct UserBubbleGutterLayout: Layout {
-    var gutterMinWidth: CGFloat = 48
+    /// The room a bubble leaves on its left at least; a message's pictures leave it too (`MessagePictureBlock`).
+    static let gutter: CGFloat = 48
+    var gutterMinWidth: CGFloat = UserBubbleGutterLayout.gutter
     var lastLineAnchor: CGFloat = Theme.Space.l + Theme.Space.s
 
     nonisolated static func layoutFrames(
@@ -492,6 +494,9 @@ struct PendingBubble: View {
 
     var msg: PendingMessage
     var sendPhase: ChatSendFeedback.Phase? = nil
+    /// Standalone first-message views animate insertion; rows inside the flipped chat `LazyVStack` omit row-level
+    /// insertion transitions so SwiftUI does not destabilize adjacent lazy row layout during scrolling.
+    var animatesTransition = true
     var retry: () -> Void
     var discard: () -> Void
     @State private var showSendingClock = false
@@ -511,23 +516,17 @@ struct PendingBubble: View {
             let files = AttachedFile.parse(msg.text).files
             if !files.isEmpty { AttachedFileCards(files: files) }
             if !msg.images.isEmpty {
-                HStack(spacing: Theme.Space.sm) {
-                    Spacer(minLength: 48)
-                    ForEach(Array(msg.images.enumerated()), id: \.offset) { i, p in
-                        // The same viewer as a picture the transcript has (`SentPhotos`), while it is being sent.
-                        Button {
-                            viewImages?(ImageViewing(images: msg.images, index: i, conversation: chatImages, source: p.identity))
-                        } label: {
-                            Theme.Fill.chip
-                                .scaledFrame(width: msg.images.count == 1 ? Theme.Size.box120 : Theme.Size.box76, height: msg.images.count == 1 ? Theme.Size.box120 : Theme.Size.box76)
-                                .overlay { ChatThumbnail(payload: p) }
-                                .clipShape(.rect(cornerRadius: Theme.Radius.control, style: .continuous))
-                                .contentShape([.interaction, .accessibility], .rect) // its square only (`SentPhotos`)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(viewImages == nil)
-                        .accessibilityLabel("Image \(i + 1), tap to view full size")
+                // The same block and viewer as the pictures the transcript has (`SentPhotos`), while it is being sent.
+                MessagePictureBlock(shapes: msg.images.map(\.aspect)) { slot in
+                    let p = msg.images[slot.index]
+                    Button {
+                        viewImages?(ImageViewing(images: msg.images, index: slot.index, conversation: chatImages, source: p.identity))
+                    } label: {
+                        MessagePictureFace { ChatThumbnail(payload: p, side: slot.pixels) }
                     }
+                    .buttonStyle(.plain)
+                    .disabled(viewImages == nil)
+                    .accessibilityLabel(slot.label(Text("Image \(slot.index + 1), tap to view full size")))
                 }
             }
             UserBubbleGutterLayout {
@@ -606,7 +605,7 @@ struct PendingBubble: View {
         // The bar's last item on one only on this phone (#4626): what its mark's menu says, doing the same.
         .messageActionBar(id: msg.id.uuidString, text: shown, isUser: true, date: msg.createdAt, pending: true,
                           delete: .of(msg, run: discard))
-        .transition(.move(edge: .bottom).combined(with: .opacity))
+        .transition(animatesTransition ? .move(edge: .bottom).combined(with: .opacity) : .identity)
         .task(id: SendingClockTaskKey(id: msg.id, active: shouldRevealClock)) {
             showSendingClock = false
             guard shouldRevealClock else { return }
@@ -626,6 +625,9 @@ struct UndeliveredBubble: View {
     var message: UndeliveredMessage
     var canManage: Bool
     var retryDisabled = false
+    /// Rows inside the flipped chat `LazyVStack` omit row-level transitions so SwiftUI does not destabilize adjacent
+    /// lazy row layout during scrolling.
+    var animatesTransition = true
     var retry: () -> Void
     var discard: () -> Void
     @State private var confirmingDelete = false
@@ -717,11 +719,12 @@ struct UndeliveredBubble: View {
             Button("Delete", role: .destructive, action: discard)
             Button("Cancel", role: .cancel) {}
         }
-        .transition(.opacity)
+        .transition(animatesTransition ? .opacity : .identity)
     }
 }
 
-/// Photos that came with one of your messages (from the transcript): square thumbnails on your side, tap to view.
+/// Photos that came with one of your messages (from the transcript): one block on your side (`MessagePictureBlock`,
+/// #23286); a tap on one opens the viewer on it, with all of them.
 struct SentPhotos: View {
     @Environment(\.chatImages) private var chatImages
     @Environment(\.attachImage) private var attachImage
@@ -730,40 +733,30 @@ struct SentPhotos: View {
     @State private var viewer: Int?
 
     var body: some View {
-        HStack(spacing: Theme.Space.sm) {
-            Spacer(minLength: 48)
-            ForEach(Array(images.enumerated()), id: \.offset) { i, p in
-                let side: CGFloat = images.count == 1 ? 140 : 84
-                // A photo that did not load: the tap asks the hub again instead of opening an empty viewer (#559).
-                let again = ImageRetries.shared.canRetry(p)
-                Button {
-                    if ImageRetries.shared.retry(p) { return }
-                    if let viewImages {
-                        viewImages(ImageViewing(images: images, index: i, conversation: chatImages, source: p.identity))
-                    } else { viewer = i }
-                } label: {
-                    Theme.Fill.chip
-                        .frame(width: side, height: side)
-                        .overlay { ChatThumbnail(payload: p) }
-                        .clipShape(.rect(cornerRadius: Theme.Radius.control, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous).stroke(Color.primary.opacity(0.1), lineWidth: 0.5))
-                        // Taps and VoiceOver's frame on the square only: the photo filling it is laid out past it (a tall
-                        // or wide picture, by its whole length), and the clip hides that, not its taps (#18234).
-                        .contentShape([.interaction, .accessibility], .rect)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(again ? Text("Image didn't load. Tap to retry") : Text("Image \(i + 1), tap to view full size"))
-                .accessibilityIdentifier("sent-photo-\(i)")
+        MessagePictureBlock(shapes: images.map(\.aspect)) { slot in
+            let p = images[slot.index]
+            // A photo that did not load: the tap asks the hub again instead of opening an empty viewer (#559).
+            let again = ImageRetries.shared.canRetry(p)
+            Button {
+                if ImageRetries.shared.retry(p) { return }
+                if let viewImages {
+                    viewImages(ImageViewing(images: images, index: slot.index, conversation: chatImages, source: p.identity))
+                } else { viewer = slot.index }
+            } label: {
+                MessagePictureFace { ChatThumbnail(payload: p, side: slot.pixels) }
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel(again ? Text("Image didn't load. Tap to retry") : slot.label(Text("Image \(slot.index + 1), tap to view full size")))
+            .accessibilityIdentifier("sent-photo-\(slot.index)")
         }
-        .frame(maxWidth: .infinity, alignment: .trailing)
         .fullScreenCover(isPresented: Binding(get: { viewer != nil }, set: { if !$0 { viewer = nil } })) {
             if let i = viewer { ImageViewer(images: images, index: min(i, images.count - 1), conversation: chatImages, attach: attachImage) }
         }
     }
 }
 
-/// Photos sent with a message: a row of square thumbnails above the text; tap one to view them full screen.
+/// Photos sent with a message (its `<attached_images>` paths): one block above the text (`MessagePictureBlock`; their
+/// shapes are not known here, so one alone is a square); tap one to view them full screen.
 struct AttachedImages: View {
     @Environment(\.chatImages) private var chatImages
     @Environment(\.attachImage) private var attachImage
@@ -774,13 +767,10 @@ struct AttachedImages: View {
     @State private var viewer: Int?
 
     var body: some View {
-        HStack(spacing: Theme.Space.sm) {
-            Spacer(minLength: 48)
-            ForEach(Array(paths.enumerated()), id: \.element) { i, path in
-                Button { open(i) } label: { thumb(path) }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Image \(i + 1) [Composer Parts 0d2e3a]")
-            }
+        MessagePictureBlock(shapes: [CGFloat?](repeating: nil, count: paths.count)) { slot in
+            Button { open(slot.index) } label: { thumb(paths[slot.index], pixels: slot.pixels) }
+                .buttonStyle(.plain)
+                .accessibilityLabel(slot.label(Text("Image \(slot.index + 1) [Composer Parts 0d2e3a]")))
         }
         .task(id: paths) {
             // Cache hits show immediately; each miss is an independent request.
@@ -818,20 +808,14 @@ struct AttachedImages: View {
         viewImages(ImageViewing(images: images, index: at, conversation: chatImages, source: paths[i]))
     }
 
-    private func thumb(_ path: String) -> some View {
-        let side: CGFloat = paths.count == 1 ? 120 : 76
-        return Theme.Fill.chip
-            .frame(width: side, height: side)
-            .overlay { // the square sets the size; the photo fills and is cropped to it
-                if let p = loaded[path] {
-                    ChatThumbnail(payload: p)
-                } else {
-                    ProgressView().controlSize(.small)
-                }
+    private func thumb(_ path: String, pixels: CGFloat) -> some View {
+        MessagePictureFace { // the tile sets the size; the photo fills and is cropped to it
+            if let p = loaded[path] {
+                ChatThumbnail(payload: p, side: pixels)
+            } else {
+                ProgressView().controlSize(.small)
             }
-            .clipShape(.rect(cornerRadius: Theme.Radius.control, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous).stroke(Color.primary.opacity(0.1), lineWidth: 0.5))
-            .contentShape([.interaction, .accessibility], .rect) // its square only (`SentPhotos`)
+        }
     }
 }
 
@@ -1409,7 +1393,7 @@ struct RecapDrawer: View {
                                 Text(Self.written(ts, latest: n == 0 && items.count > 1))
                                     .font(Theme.Font.caption).foregroundStyle(.secondary)
                             }
-                            Markdown(Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(item.text ?? "")))))))
+                            Markdown(SingleTildeEscape.apply(Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(item.text ?? ""))))))))
                                 .markdownTheme(.persona)
                                 .readingContent()
                                 .markdownSoftBreakMode(.lineBreak)
@@ -1567,7 +1551,7 @@ nonisolated enum StreamTail {
         memo(tail) { tail in
             var shown = StreamRepair.repair(StreamRepair.plainOpenFence(tail) { RenderedFence.kind($0) != nil })
             if StreamRepair.end(of: tail) == .text { shown += " ▍" }
-            return MarkdownContent(Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(shown)))))))
+            return MarkdownContent(SingleTildeEscape.apply(Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(shown))))))))
         }
     }
 }
@@ -1598,7 +1582,7 @@ nonisolated enum WebLinks {
 /// Parsed Markdown per text: MarkdownUI parses (cmark) in `Markdown.init`, on every redraw of the row.
 nonisolated enum MarkdownMemo {
     private static let memo = TextMemo<MarkdownContent>(limit: 128)
-    static func content(_ text: String) -> MarkdownContent { memo(text) { MarkdownContent(Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply($0))))))) } }
+    static func content(_ text: String) -> MarkdownContent { memo(text) { MarkdownContent(SingleTildeEscape.apply(Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply($0)))))))) } }
 
     private static let pathsMemo = TextMemo<PathMarkdown>(limit: 128)
     /// Where the paths are in the same Markdown (`content`).
@@ -1645,11 +1629,11 @@ struct LinkedMarkdown: View {
         let paths = paths
         let there = Self.linkable(paths, model: model, scope: scope)
         guard !there.isEmpty else {
-            return copies ? Self.memo(key + "\u{1}") { _ in MarkdownContent(CodeCopyMarkdown.linked(paths.source)) } : plain
+            return copies ? Self.memo(key + "\u{1}") { _ in MarkdownContent(SingleTildeEscape.apply(CodeCopyMarkdown.linked(paths.source))) } : plain
         }
         return Self.memo(key + "\u{0}" + there.joined(separator: "\n")) { _ in
             let linked = paths.linked(plainCode: copies) { there.contains($0) }.markdown
-            return MarkdownContent(copies ? CodeCopyMarkdown.linked(linked) : linked)
+            return MarkdownContent(SingleTildeEscape.apply(copies ? CodeCopyMarkdown.linked(linked) : linked))
         }
     }
 }
@@ -1727,7 +1711,7 @@ nonisolated struct AssistantRowText {
         // Steps that go on at "5." under a line of text are a list (`ReplyBreaks`, #2088); bold next to CJK punctuation
         // closes (`CJKEmphasis`, #3863); links end where `Links` says, not at the next space; formulas as pictures.
         let source = Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(text))))))
-        markdown = MarkdownContent(source)
+        markdown = MarkdownContent(SingleTildeEscape.apply(source))
         let paths = PathMarkdown(source)
         self.paths = paths
         let files = FilePaths.find(in: text)
@@ -1764,7 +1748,11 @@ nonisolated struct UserRowText {
         let source = AssistantActionSource.parse(raw)
         cardSource = source
         let parsed = ContextRef.parse(source?.text ?? raw)
+        #if canImport(PersonaAgentSwitch)
+        refs = EngineHandoffExtract.split(parsed.refs).ordinary
+        #else
         refs = parsed.refs
+        #endif
         text = parsed.rest
         let shown = UserBubble.display(parsed.rest)
         self.shown = shown
