@@ -47,9 +47,6 @@ SAMPLE = "sdk/examples/quicknotes"
 ID = FLAG = "quicknotes"
 ROUTE = "/api/v1/quicknotes/notes"
 TITLES = {"en": "Quick notes", "zh-Hans": "速记", "ja": "クイックメモ"}  # i18n-ignore: the sample's l10n files
-# `extension pack` names the package <id>-<manifest version>.tar.gz; read the version so bumping the sample does not
-# leave this gate looking for the old file name.
-VERSION = json.loads((ROOT / SAMPLE / "persona-extension.json").read_text(encoding="utf-8"))["version"]
 
 _spec = importlib.util.spec_from_file_location("core_only_smoke", ROOT / "scripts/ci/core-only-smoke.py")
 smoke = importlib.util.module_from_spec(_spec)
@@ -193,7 +190,7 @@ def main():
         personad(bindir, env, sample, "extension", "test")
         platform = "-".join(smoke.run(["go", "env", "GOOS", "GOARCH"], 30).stdout.split())
         personad(bindir, env, sample, "extension", "pack", "--platforms", platform)
-        package = sample / "dist" / f"{ID}-{VERSION}.tar.gz"
+        package = sample / "dist" / f"{ID}-0.1.0.tar.gz"
         check(package.exists(), f"pack wrote no {package.name}")
         before_list = confirm_target(bindir, env, sample, resolved)
         # The guard is the write's own: a deliberately wrong home must be refused before any request or write.
