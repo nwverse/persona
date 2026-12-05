@@ -408,3 +408,124 @@ func TestScheduleWantedJobsPairsExactSnapshotWithEpoch(t *testing.T) {
 		t.Fatalf("the paused row must not be claimed: %+v", row)
 	}
 }
+
+// schedulePauseRaceGateStore wraps the in-memory schedule store and deterministically orders the atomic
+// pause/re-arm interleaving: the first target Arm after installation parks after signaling armEntered (the
+// reconcile holds opMu while parked); the wrapper's second full-list call is the disable hook's pre-lock
+// settleOff list, which closes settleListed while the Arm is still blocked and the row is still paused in the
+// store.
+type schedulePauseRaceGateStore struct {
+	*memScheduleStore
+	target        db.ExtensionScheduleKey
+	armOnce       sync.Once
+	armEntered    chan struct{}
+	releaseArm    chan struct{}
+	settleListed  chan struct{}
+	fullListCalls atomic.Int32
+}
+
+func (g *schedulePauseRaceGateStore) ExtensionSchedules(ctx context.Context, extension string) ([]db.ExtensionScheduleRow, error) {
+	rows, err := g.memScheduleStore.ExtensionSchedules(ctx, extension)
+	if extension == "" && g.fullListCalls.Add(1) == 2 {
+		close(g.settleListed)
+	}
+	return rows, err
+}
+
+func (g *schedulePauseRaceGateStore) ArmExtensionSchedule(ctx context.Context, row db.ExtensionScheduleRow) error {
+	if row.ExtensionScheduleKey == g.target {
+		g.armOnce.Do(func() {
+			close(g.armEntered)
+			<-g.releaseArm
+		})
+	}
+	return g.memScheduleStore.ArmExtensionSchedule(ctx, row)
+}
+
+// TestScheduleSettleOffPauseWinsBehindArmGate reproduces the Arm-gated disable→enable interleaving and pins the
+// persistent-off/no-catch-up contract end to end. settleOff used to read the rows before taking opMu and skip its
+// Pause when that stale snapshot showed the row already paused; a reconcile Arm blocked inside the store call
+// (holding opMu) could clear the pause first, after which the disable hook consumed the stale flag and returned
+// from SetEnabled(false) with the row unpaused. The hook now issues the idempotent pause unconditionally for every
+// off/identity-changed key under the opMu ordering.
+func TestScheduleSettleOffPauseWinsBehindArmGate(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	h.opts.Timezone = func() string { return "UTC" }
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	const id = "sched-pause-race"
+	key := bindScheduleFixture(t, h, s, id,
+		`[{"id":"job","title":"Job","every_minutes":5}]`, scheduleRunFixtureOpts{})
+	ctx := context.Background()
+
+	// Leave the row paused from a real disable, then enabled again so the next reconcile has a paused row to Arm.
+	if err := h.extensions.reg.SetEnabled(ctx, id, false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.extensions.reg.SetEnabled(ctx, id, true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if row := memScheduleRow(t, mem, key); row.PausedAt.IsZero() {
+		t.Fatalf("precondition: the disable hook must have paused the row: %+v", row)
+	}
+
+	gate := &schedulePauseRaceGateStore{
+		memScheduleStore: mem,
+		target:           key,
+		armEntered:       make(chan struct{}),
+		releaseArm:       make(chan struct{}),
+		settleListed:     make(chan struct{}),
+	}
+	s.setStore(gate)
+
+	reconcileDone := make(chan struct{})
+	go func() {
+		s.reconcile(ctx)
+		close(reconcileDone)
+	}()
+	select {
+	case <-gate.armEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the gated reconcile never entered Arm")
+	}
+
+	disableDone := make(chan error, 1)
+	go func() { disableDone <- h.extensions.reg.SetEnabled(ctx, id, false, "test") }()
+	select {
+	case <-gate.settleListed:
+		// The disable hook has snapshotted the still-paused row and is waiting for opMu behind the gated Arm.
+	case <-time.After(10 * time.Second):
+		t.Fatal("the disable hook did not list the paused row")
+	}
+	close(gate.releaseArm)
+	waitScheduleTestDone(t, reconcileDone, "the gated reconcile")
+	select {
+	case err := <-disableDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("SetEnabled(false) did not return after the racing settle pass")
+	}
+
+	row := memScheduleRow(t, mem, key)
+	if row.PausedAt.IsZero() {
+		t.Fatalf("the racing disable left the row unpaused after Arm cleared the pause: %+v", row)
+	}
+	if !row.NextDue.IsZero() {
+		t.Fatalf("the durable pause must clear next_due: %+v", row)
+	}
+
+	// A later enable must re-arm from the enable instant, never reuse the overdue/raced next_due.
+	clk.advance(10 * time.Minute)
+	if err := h.extensions.reg.SetEnabled(ctx, id, true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	s.reconcile(ctx)
+	row = memScheduleRow(t, mem, key)
+	if !row.PausedAt.IsZero() {
+		t.Fatalf("the re-enabled row must be armed (pause cleared) by reconcile: %+v", row)
+	}
+	if want := clk.now().Add(5 * time.Minute); !row.NextDue.Equal(want) {
+		t.Fatalf("enable did not re-arm from now: next_due=%v want=%v", row.NextDue, want)
+	}
+}

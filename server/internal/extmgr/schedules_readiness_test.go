@@ -1,20 +1,25 @@
 package extmgr
 
-// Regression tests for the round-controller blocking findings on PR #23098 (slice T13402-9):
+// Readiness tri-state and no-catch-up regressions for the extension schedule loop (#13402, PR #23098).
 //
-//   - TestScheduleSettleOffPauseWinsBehindArmGate: the atomic pause/re-arm fencing race. settleOff used to read the
-//     rows before taking opMu and skip its Pause when that stale snapshot showed the row already paused; a
-//     reconcile Arm blocked inside the store call (holding opMu) could clear the pause first, after which the
-//     disable hook consumed the stale flag and returned from SetEnabled(false) with the row unpaused. The hook now
-//     issues the idempotent pause unconditionally for every off/identity-changed key under the opMu ordering.
-//   - TestScheduleReadinessUnknownKeepsDurableRetry: a one-shot secret-store error during the post-call readiness
-//     read used to look like a non-empty Registry.Missing (not runnable), so planFinish dropped the durable retry
-//     and Finish cleared run_id/attempt. Readiness is now tri-state; unknown keeps the durable occurrence open and
-//     the next due claim re-dispatches the same run id at attempt 2.
+// The setup-readiness answer (Registry.MissingWithReadError, which may read secrets) is tri-state:
+// ready, definitively not ready (a concrete missing answer) and unknown (a transient store/read error).
+// The definitive schedule identity — the manifest's declared contribution keys with their trigger and
+// installed_at, after the extension-level enabled/problem/protocol gates and the effective manifest's
+// contribution switches — is derived independently of that readiness read. These tests pin:
+//
+//   - TestScheduleReadinessUnknownKeepsDurableRetry: a one-shot secret-store error during the post-call
+//     readiness read used to look like a non-empty Registry.Missing (not runnable), so planFinish dropped the
+//     durable retry and Finish cleared run_id/attempt. Readiness is now tri-state; unknown keeps the durable
+//     occurrence open and the next due claim re-dispatches the same run id at attempt 2.
 //   - TestScheduleReadinessUnknownBlocksPreCallClaim: an unknown readiness answer at the runDue fence skips the
 //     claim entirely (no call, no row mutation, no pause/close) and dispatch proceeds once readiness recovers.
 //   - TestScheduleReconcileUnknownReadinessLeavesRowsUntouched: reconcile must not pause or re-arm rows of an
 //     extension whose readiness read failed transiently; the next healthy reconcile rebinds.
+//   - TestScheduleOffOnDuringReadinessOutageRearmsFromNow: an off→on contribution pair that completes while the
+//     readiness store is failing still leaves durable pause/generation evidence derived from the manifest
+//     identity, so recovery re-arms from the recovery instant instead of reusing a stale overdue next_due and
+//     immediately catching the old occurrence up (the round-2 blocking data-correctness finding).
 
 import (
 	"context"
@@ -29,122 +34,6 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
-
-// schedulePauseRaceGateStore wraps the in-memory schedule store and deterministically orders the finding-1
-// interleaving: the first target Arm after installation parks after signaling armEntered (the reconcile holds
-// opMu while parked); the wrapper's second full-list call is the disable hook's pre-lock settleOff list, which
-// closes settleListed while the Arm is still blocked and the row is still paused in the store.
-type schedulePauseRaceGateStore struct {
-	*memScheduleStore
-	target        db.ExtensionScheduleKey
-	armOnce       sync.Once
-	armEntered    chan struct{}
-	releaseArm    chan struct{}
-	settleListed  chan struct{}
-	fullListCalls atomic.Int32
-}
-
-func (g *schedulePauseRaceGateStore) ExtensionSchedules(ctx context.Context, extension string) ([]db.ExtensionScheduleRow, error) {
-	rows, err := g.memScheduleStore.ExtensionSchedules(ctx, extension)
-	if extension == "" && g.fullListCalls.Add(1) == 2 {
-		close(g.settleListed)
-	}
-	return rows, err
-}
-
-func (g *schedulePauseRaceGateStore) ArmExtensionSchedule(ctx context.Context, row db.ExtensionScheduleRow) error {
-	if row.ExtensionScheduleKey == g.target {
-		g.armOnce.Do(func() {
-			close(g.armEntered)
-			<-g.releaseArm
-		})
-	}
-	return g.memScheduleStore.ArmExtensionSchedule(ctx, row)
-}
-
-// TestScheduleSettleOffPauseWinsBehindArmGate reproduces the Arm-gated disable→enable interleaving and pins the
-// persistent-off/no-catch-up contract end to end.
-func TestScheduleSettleOffPauseWinsBehindArmGate(t *testing.T) {
-	h, _ := extensionTestHub(t)
-	h.opts.Timezone = func() string { return "UTC" }
-	s, mem, clk := newTestScheduleScheduler(t, h)
-	const id = "sched-pause-race"
-	key := bindScheduleFixture(t, h, s, id,
-		`[{"id":"job","title":"Job","every_minutes":5}]`, scheduleRunFixtureOpts{})
-	ctx := context.Background()
-
-	// Leave the row paused from a real disable, then enabled again so the next reconcile has a paused row to Arm.
-	if err := h.extensions.reg.SetEnabled(ctx, id, false, "test"); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.extensions.reg.SetEnabled(ctx, id, true, "test"); err != nil {
-		t.Fatal(err)
-	}
-	if row := memScheduleRow(t, mem, key); row.PausedAt.IsZero() {
-		t.Fatalf("precondition: the disable hook must have paused the row: %+v", row)
-	}
-
-	gate := &schedulePauseRaceGateStore{
-		memScheduleStore: mem,
-		target:           key,
-		armEntered:       make(chan struct{}),
-		releaseArm:       make(chan struct{}),
-		settleListed:     make(chan struct{}),
-	}
-	s.setStore(gate)
-
-	reconcileDone := make(chan struct{})
-	go func() {
-		s.reconcile(ctx)
-		close(reconcileDone)
-	}()
-	select {
-	case <-gate.armEntered:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the gated reconcile never entered Arm")
-	}
-
-	disableDone := make(chan error, 1)
-	go func() { disableDone <- h.extensions.reg.SetEnabled(ctx, id, false, "test") }()
-	select {
-	case <-gate.settleListed:
-		// The disable hook has snapshotted the still-paused row and is waiting for opMu behind the gated Arm.
-	case <-time.After(10 * time.Second):
-		t.Fatal("the disable hook did not list the paused row")
-	}
-	close(gate.releaseArm)
-	waitScheduleTestDone(t, reconcileDone, "the gated reconcile")
-	select {
-	case err := <-disableDone:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("SetEnabled(false) did not return after the racing settle pass")
-	}
-
-	row := memScheduleRow(t, mem, key)
-	if row.PausedAt.IsZero() {
-		t.Fatalf("the racing disable left the row unpaused after Arm cleared the pause: %+v", row)
-	}
-	if !row.NextDue.IsZero() {
-		t.Fatalf("the durable pause must clear next_due: %+v", row)
-	}
-
-	// A later enable must re-arm from the enable instant, never reuse the overdue/raced next_due.
-	clk.advance(10 * time.Minute)
-	if err := h.extensions.reg.SetEnabled(ctx, id, true, "test"); err != nil {
-		t.Fatal(err)
-	}
-	s.reconcile(ctx)
-	row = memScheduleRow(t, mem, key)
-	if !row.PausedAt.IsZero() {
-		t.Fatalf("the re-enabled row must be armed (pause cleared) by reconcile: %+v", row)
-	}
-	if want := clk.now().Add(5 * time.Minute); !row.NextDue.Equal(want) {
-		t.Fatalf("enable did not re-arm from now: next_due=%v want=%v", row.NextDue, want)
-	}
-}
 
 // scheduleFlakySecretStore wraps the in-memory extension store and injects transient ExtensionSecrets failures.
 // failN fails the next failN reads (one-shot regression); failAll fails every read while armed (unknown fence and
@@ -354,5 +243,109 @@ func TestScheduleReconcileUnknownReadinessLeavesRowsUntouched(t *testing.T) {
 	row = memScheduleRow(t, mem, key)
 	if !row.PausedAt.IsZero() || !row.NextDue.Equal(clk.now().Add(5*time.Minute)) {
 		t.Fatalf("the recovered reconcile must keep the armed row: %+v", row)
+	}
+}
+
+// TestScheduleOffOnDuringReadinessOutageRearmsFromNow reproduces the round-2 blocking data-correctness regression
+// on PR #23098. The readiness store fails (unknown) while the row carries a forced stale overdue pointer
+// (10:04:59 against a 10:05 clock); the owner switches the job's contribution off and back on inside that outage.
+// The off transition is proven from the effective manifest identity (the switched-off item is removed by
+// Manifest.Without) and must still write the durable pause and bump the off generation even though setup
+// readiness is unknown. The on transition leaves the row paused; after readiness recovers the reconcile re-arms
+// from the recovery instant (10:05 + 5m = 10:10:00), so the stale overdue occurrence is never caught up.
+//
+// Reverting the manifest-identity derivation (so an unknown readiness walk contributes no identities and settleOff
+// skips the extension's rows) makes the off assertion fail: the row stays unpaused at the stale pointer with no
+// generation evidence, and the recovered reconcile reuses it for an immediate catch-up call.
+func TestScheduleOffOnDuringReadinessOutageRearmsFromNow(t *testing.T) {
+	h, s, mem, clk, flaky, key := newReadinessScheduler(t, "sched-ready-offon",
+		`[{"id":"job","title":"Job","every_minutes":5}]`)
+	ctx := context.Background()
+	const extID = "sched-ready-offon"
+	const contrib = "job"
+
+	// The fixture reconcile armed at the frozen 10:00 clock with next_due 10:05. Advance to 10:05 and force the
+	// stale overdue second the verifier's regression used (10:04:59).
+	clk.advance(5 * time.Minute)
+	staleDue := clk.now().Add(-time.Second)
+	forceMemScheduleNextDue(mem, key, staleDue)
+
+	// The setup-readiness store is down for every read.
+	flaky.armAll()
+
+	// A reconcile during the outage leaves the still-declared, unchanged row at its stale pointer (no guessed
+	// pause and no re-arm).
+	s.reconcile(ctx)
+	if row := memScheduleRow(t, mem, key); !row.PausedAt.IsZero() || !row.NextDue.Equal(staleDue) {
+		t.Fatalf("unknown readiness must leave the unchanged row at its stale pointer: %+v", row)
+	}
+
+	// Switch the contribution OFF during the outage. The effective manifest no longer declares the job, so the
+	// synchronous Change hook's settle pass must pause the row durably and record the off generation.
+	if err := h.extensions.reg.SetContribution(ctx, extID, "schedules", contrib, false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	row := memScheduleRow(t, mem, key)
+	if row.PausedAt.IsZero() {
+		t.Fatalf("off during a readiness outage must durably pause the proven-absent row: %+v", row)
+	}
+	if !row.NextDue.IsZero() {
+		t.Fatalf("the durable pause must clear next_due: %+v", row)
+	}
+	if gen := s.offGenOf(key); gen == 0 {
+		t.Fatal("the off transition during the outage must bump the off generation")
+	}
+	if !s.settled(key) {
+		t.Fatal("the pause write must settle the off generation")
+	}
+
+	// Switch the contribution back ON while readiness is still unknown. The restored manifest identity matches
+	// the paused row, so the hook must leave the durable pause in place (it never arms); no catch-up is possible.
+	if err := h.extensions.reg.SetContribution(ctx, extID, "schedules", contrib, true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	row = memScheduleRow(t, mem, key)
+	if row.PausedAt.IsZero() {
+		t.Fatalf("the on transition during the outage must not clear the durable pause: %+v", row)
+	}
+
+	// Readiness recovers; the next reconcile sees the paused, wanted job and re-arms from the current instant.
+	flaky.disarm()
+	s.reconcile(ctx)
+	row = memScheduleRow(t, mem, key)
+	if !row.PausedAt.IsZero() {
+		t.Fatalf("the recovery reconcile must arm the re-enabled job (clear pause): %+v", row)
+	}
+	wantDue := clk.now().Add(5 * time.Minute)
+	if !row.NextDue.Equal(wantDue) {
+		t.Fatalf("off→on during outage must re-arm from now: next_due=%v want=%v (stale pointer %v)",
+			row.NextDue, wantDue, staleDue)
+	}
+
+	// The re-armed occurrence is five minutes in the future at the frozen clock: runDue must not claim it, and
+	// the stale overdue occurrence must not be caught up. A counting transport replaces the real fixture call.
+	var calls atomic.Int32
+	s.call = func(context.Context, *hubExtension, wire.ScheduleRunParams) error {
+		calls.Add(1)
+		return nil
+	}
+	s.runDue(ctx)
+	if calls.Load() != 0 {
+		t.Fatalf("the re-armed future occurrence produced %d call(s) at the recovery instant (catch-up)", calls.Load())
+	}
+	if row := memScheduleRow(t, mem, key); row.LeaseToken != "" || row.RunID != "" || memScheduleRecordCount(t, row) != 0 {
+		t.Fatalf("the future re-armed row must not be claimed: %+v", row)
+	}
+
+	// At the re-armed due instant (10:10:00) the job runs exactly once at attempt 1 with an ok record.
+	clk.advance(5 * time.Minute)
+	s.runDue(ctx)
+	row = waitScheduleRowRecords(t, s, mem, key, 1)
+	if calls.Load() != 1 {
+		t.Fatalf("at the re-armed due time calls = %d, want 1", calls.Load())
+	}
+	recs := scheduleDecodeRecords(t, row.Runs)
+	if len(recs) != 1 || recs[0].Status != extwire.ExtensionScheduleRunStatusOk || recs[0].Attempt != 1 {
+		t.Fatalf("the re-armed occurrence record = %s", row.Runs)
 	}
 }
