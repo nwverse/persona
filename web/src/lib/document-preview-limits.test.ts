@@ -5,6 +5,32 @@ import { compareDocumentLines, workbookUnits } from "./compare";
 import { workbookSheets } from "./sheets";
 import { deckHTML } from "./pptx";
 
+it("shows the start of a 5000 by 12 workbook when its display text reaches the budget", async () => {
+  const { prepareWorkbookBytes } = await import("./document-archive");
+  const rows = Array.from({ length: 5000 }, (_, row) => Array.from({ length: 12 }, (_, column) => `Record ${row}, field ${column}`.padEnd(48, ".")));
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(rows), "Records");
+  const bytes = XLSX.write(workbook, { type: "array", bookType: "xlsx" });
+  const prepared = await prepareWorkbookBytes(bytes, "xlsx", new AbortController().signal);
+  const [preview] = workbookSheets(XLSX, XLSX.read(prepared, { type: "array", dense: true }));
+  expect(preview.cut).toBe(true);
+  expect(preview.rows[0]).toEqual(rows[0]);
+  expect(preview.rows.length).toBeLessThan(rows.length);
+  expect(preview.rows.length).toBeGreaterThan(3000);
+});
+
+it("keeps cells visible when columns, merges or sheet count exceed the display budget", () => {
+  const sheet = XLSX.utils.aoa_to_sheet([["Start"]]);
+  sheet["!ref"] = "A1:AMK4";
+  sheet["!merges"] = Array.from({ length: 2049 }, () => XLSX.utils.decode_range("A2:B2"));
+  const names = Array.from({ length: 129 }, (_, index) => `Tab ${index}`);
+  const previews = workbookSheets(XLSX, { SheetNames: names, Sheets: Object.fromEntries(names.map(name => [name, sheet])) });
+  expect(previews).toHaveLength(128);
+  expect(previews[0]).toMatchObject({ cut: true, cols: 1024 });
+  expect(previews[0].rows[0]).toEqual(["Start"]);
+  expect(previews[0].merges.length).toBeLessThanOrEqual(2048);
+});
+
 it("hands parsers only stored entries rebuilt from an ordinary compressed archive", async () => {
   const { prepareDocumentArchive } = await import("./document-archive");
   const zip = new JSZip();
@@ -32,17 +58,22 @@ it("counts a reused slide background each time it enters the rendered frame", ()
   expect(deckHTML(deck, one)).toHaveLength(one);
 });
 
-it("checks both the largest part and the sum of ordinary Office parts before extraction", async () => {
-  const { checkDocumentArchive } = await import("./document-archive");
+it("charges only requested parts, once per part, with individual and aggregate limits", async () => {
+  const { readDocumentZip } = await import("./document-archive");
   const zip = new JSZip();
   zip.file("report.xml", "<report/>");
   zip.file("notes.txt", "notes");
   const bytes = await zip.generateAsync({ type: "arraybuffer" });
   const limits = { entries: 2, partBytes: 9, totalBytes: 14 };
-  expect(() => checkDocumentArchive(bytes, limits)).not.toThrow();
-  for (const lower of [{ entries: 1 }, { partBytes: 8 }, { totalBytes: 13 }]) {
-    expect(() => checkDocumentArchive(bytes, { ...limits, ...lower })).toThrow();
-  }
+  const open = (overrides = {}) => readDocumentZip(bytes, new AbortController().signal, { ...limits, ...overrides });
+  await expect(open({ entries: 1 })).rejects.toThrow();
+  const individual = await open({ partBytes: 8 });
+  await expect(individual.file("notes.txt")!.async("string")).resolves.toBe("notes");
+  await expect(individual.file("report.xml")!.async("string")).rejects.toThrow();
+  const aggregate = await open({ totalBytes: 13 });
+  expect(await aggregate.file("report.xml")!.async("string")).toBe("<report/>");
+  expect(await aggregate.file("report.xml")!.async("string")).toBe("<report/>");
+  await expect(aggregate.file("notes.txt")!.async("string")).rejects.toThrow();
 });
 
 it("accounts for cells across sheets before CSV conversion", () => {

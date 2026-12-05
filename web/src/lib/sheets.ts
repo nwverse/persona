@@ -2,7 +2,7 @@
 // parsing into sheets of display text, column letters and widths, and what a selection copies. No DOM: the worker
 // (sheets.worker.ts) runs the parsing, SheetView.tsx draws; tested in sheets.test.ts.
 import type { WorkBook } from "xlsx";
-import { DOCUMENT_TEXT_CHARS, DocumentPreviewLimit, WORKBOOK_ROWS, WORKBOOK_SHEETS } from "./document-preview-limits";
+import { DOCUMENT_TEXT_CHARS, WORKBOOK_ROWS, WORKBOOK_SHEETS } from "./document-preview-limits";
 
 /** A merged block of cells, inclusive on both ends (0-based). */
 export interface Merge {
@@ -129,46 +129,50 @@ export function delimitedSheet(name: string, text: string): Sheet {
 
 /** A parsed workbook's sheets as display text (each cell's formatted value, as the spreadsheet app shows it). */
 export function workbookSheets(XLSX: typeof import("xlsx"), wb: WorkBook): Sheet[] {
-  if (wb.SheetNames.length > WORKBOOK_SHEETS) throw new DocumentPreviewLimit();
   const out: Sheet[] = [];
   let cells = 0;
   let chars = 0;
-  for (const name of wb.SheetNames) {
+  const omittedSheets = wb.SheetNames.length > WORKBOOK_SHEETS;
+  for (const name of wb.SheetNames.slice(0, WORKBOOK_SHEETS)) {
     const ws = wb.Sheets[name];
     if (!ws) continue;
     const ref = ws["!ref"];
     if (!ref) {
-      out.push({ name, rows: [], cols: 0, merges: [], widths: [], cut: Boolean(ws["!fullref"]) });
+      out.push({ name, rows: [], cols: 0, merges: [], widths: [], cut: omittedSheets || Boolean(ws["!fullref"]) });
       continue;
     }
     const range = XLSX.utils.decode_range(ref);
-    const cols = range.e.c + 1;
-    if (cols > 1024) throw new DocumentPreviewLimit();
+    const cols = Math.min(range.e.c + 1, 1024);
     const budget = Math.max(0, Math.min(WORKBOOK_ROWS, Math.floor((MAX_CELLS - cells) / Math.max(1, cols))));
     const all = range.e.r + 1;
     const keep = Math.min(all, budget);
     const rows: string[][] = [];
     const dense = (ws as unknown as { "!data"?: ({ w?: string; v?: unknown } | undefined)[][] })["!data"];
-    for (let r = 0; r < keep; r++) {
+    let textCut = false;
+    for (let r = 0; r < keep && !textCut; r++) {
       const line: string[] = [];
       let last = -1;
       for (let c = 0; c < cols; c++) {
         const cell = dense ? dense[r]?.[c] : (ws[XLSX.utils.encode_cell({ r, c })] as { w?: string; v?: unknown } | undefined);
         const text = cell ? (cell.w ?? (cell.v == null ? "" : String(cell.v))) : "";
-        chars += text.length;
-        if (chars > DOCUMENT_TEXT_CHARS) throw new DocumentPreviewLimit();
-        line.push(text);
-        if (text !== "") last = c;
+        const available = DOCUMENT_TEXT_CHARS - chars;
+        textCut = text.length > available;
+        const shown = textCut ? text.slice(0, available) : text;
+        chars += shown.length;
+        line.push(shown);
+        if (shown !== "") last = c;
+        if (textCut) break;
       }
       line.length = last + 1;
       rows.push(line);
     }
-    cells += keep * cols;
-    if ((ws["!merges"]?.length ?? 0) > 2048) throw new DocumentPreviewLimit();
-    const merges = (ws["!merges"] ?? []).filter(m => m.s.r < keep && m.s.c < cols)
-      .map(m => ({ r0: m.s.r, c0: m.s.c, r1: Math.min(m.e.r, keep - 1), c1: Math.min(m.e.c, cols - 1) }));
+    cells += rows.length * cols;
+    const allMerges = ws["!merges"] ?? [];
+    const merges = allMerges.slice(0, 2048).filter(m => m.s.r < rows.length && m.s.c < cols)
+      .map(m => ({ r0: m.s.r, c0: m.s.c, r1: Math.min(m.e.r, rows.length - 1), c1: Math.min(m.e.c, cols - 1) }));
     const widths = (ws["!cols"] ?? []).slice(0, cols).map((c) => (c?.wpx ? c.wpx : c?.wch ? Math.round(c.wch * 7 + 10) : undefined));
-    out.push({ name, rows, cols, merges, widths, cut: keep < all || Boolean(ws["!fullref"] && ws["!fullref"] !== ref) });
+    const cut = omittedSheets || textCut || keep < all || cols <= range.e.c || allMerges.length > 2048 || Boolean(ws["!fullref"] && ws["!fullref"] !== ref);
+    out.push({ name, rows, cols, merges, widths, cut });
   }
   return out;
 }

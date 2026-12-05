@@ -1,7 +1,7 @@
 // Comparing two versions of a document in the Git panel (docs/web/web.md "Compare", #1437; iOS / Mac: #1299): each side's text
 // by page / paragraph / slide / sheet, then a line diff like code. Pure apart from the readers' parsers, which are
 // passed in or imported lazily by the caller; tested in compare.test.ts.
-import type JSZip from "jszip";
+import type { DocumentParts } from "./document-archive";
 import type { WorkBook } from "xlsx";
 import { t } from "../i18n";
 import { diffLines, type Op } from "./diff-lines";
@@ -191,7 +191,7 @@ function cellText(tc: Element): string {
 }
 
 /** A Word document's paragraphs (tables' cells one per line), split into pages where the document breaks them. */
-export async function docxUnits(zip: JSZip, parse: ParseXML): Promise<Unit[]> {
+export async function docxUnits(zip: DocumentParts, parse: ParseXML): Promise<Unit[]> {
   const f = zip.file("word/document.xml");
   if (!f) throw new Error(t("lib-compare.invalid_docx"));
   const doc = parse(await f.async("string"));
@@ -251,7 +251,7 @@ export async function docxUnits(zip: JSZip, parse: ParseXML): Promise<Unit[]> {
 }
 
 /** A deck's text, slide by slide (notes after a marker). */
-export async function pptxUnits(zip: JSZip, parse: ParseXML, signal?: AbortSignal): Promise<Unit[]> {
+export async function pptxUnits(zip: DocumentParts, parse: ParseXML, signal?: AbortSignal): Promise<Unit[]> {
   const { readPptx } = await import("./pptx"); // with Office previews' own chunk, not the Git panel's
   const deck = await readPptx(zip, parse, { images: false, signal });
   return deck.slides.map((s, i) => {

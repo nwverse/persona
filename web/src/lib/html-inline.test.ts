@@ -7,6 +7,22 @@ import { INLINE_LIMITS, inlineSiblings, type ReadFile } from "./html-inline";
 const files = (entries: Record<string, string>): ReadFile => async (path) => (path in entries ? (new NodeBlob([entries[path]]) as unknown as Blob) : null);
 
 describe("a previewed page's style sheets beside it", () => {
+  it("overlaps up to four independent media reads and shares a repeated image", async () => {
+    let active = 0;
+    let peak = 0;
+    const read = vi.fn(async () => {
+      peak = Math.max(peak, ++active);
+      await Promise.resolve();
+      active--;
+      return new Blob(["image"], { type: "image/png" });
+    });
+    const page = [1, 2, 3, 1, 4, 5, 6].map(id => `<img src="${id}.png">`).join("");
+    const result = await inlineSiblings(page, "/site/index.html", read);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(4);
+    expect(read).toHaveBeenCalledTimes(6);
+    expect(result.html.match(/data:image\/png/g)).toHaveLength(7);
+  });
   it("aborts a pending image conversion when its preview closes", async () => {
     const closed = new AbortController();
     const abort = vi.spyOn(FileReader.prototype, "abort");

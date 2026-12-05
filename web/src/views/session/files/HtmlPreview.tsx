@@ -26,26 +26,28 @@ export function HtmlPreview({ html, title, mid, path }: { html: string; title: s
       return;
     }
     const closed = new AbortController();
-    const reads = new AbortController();
-    const timer = setTimeout(() => reads.abort(), READ_TIMEOUT_MS);
     void inlineSiblings(html, path, async (p, maxBytes) => {
-      if (reads.signal.aborted) return null;
-      const res = await fetch(fileDownloadURL(mid, p, ""), { signal: reads.signal });
-      if (!res.ok) {
-        await res.body?.cancel();
-        return null;
+      closed.signal.throwIfAborted();
+      const timeout = new AbortController();
+      const timer = setTimeout(() => timeout.abort(), READ_TIMEOUT_MS);
+      const signal = AbortSignal.any([closed.signal, timeout.signal]);
+      try {
+        const res = await fetch(fileDownloadURL(mid, p, ""), { signal });
+        if (!res.ok) {
+          await res.body?.cancel();
+          return null;
+        }
+        const mime = res.headers.get("Content-Type")?.split(";")[0].trim() ?? "";
+        return await boundedBlobReader({ maxBytes, mimeTypes: [mime] })(res, signal);
+      } finally {
+        clearTimeout(timer);
       }
-      const mime = res.headers.get("Content-Type")?.split(";")[0].trim() ?? "";
-      return boundedBlobReader({ maxBytes, mimeTypes: [mime] })(res, reads.signal);
     }, closed.signal)
       .catch(() => ({ html, loaded: 0, missing: local }))
-      .finally(() => clearTimeout(timer))
       .then((r) => live && setInlined(r));
     return () => {
       live = false;
       closed.abort();
-      reads.abort();
-      clearTimeout(timer);
     };
   }, [html, path, mid, local, reloads]);
   const srcDoc = useMemo(() => (inlined ? previewDocument(inlined.html, { scripts, network }) : ""), [inlined, scripts, network]);

@@ -91,9 +91,13 @@ describe("HtmlPreview sibling files", () => {
     await act(async () => { vi.advanceTimersByTime(1); });
     await flush();
     expect(signals[0].aborted).toBe(true);
-    expect(frame(), "page shown after the timeout").not.toBeNull();
+    expect(frame(), "the second stylesheet gets its own timeout").toBeNull();
+    expect(signals[1].aborted).toBe(false);
+    await act(async () => { vi.advanceTimersByTime(READ_TIMEOUT_MS); });
+    await flush();
+    expect(frame(), "page shown after both timeouts").not.toBeNull();
     expect(host.textContent).toContain(t("session-files-htmlpreview.missing", { count: 2 }));
-    expect(stalled).toHaveBeenCalledTimes(1);
+    expect(stalled).toHaveBeenCalledTimes(2);
   });
 
   it("aborts the pending read when the preview closes", async () => {

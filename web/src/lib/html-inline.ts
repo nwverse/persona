@@ -85,30 +85,30 @@ async function dataURL(blob: Blob, path: string, signal?: AbortSignal): Promise<
 /** The page with what it uses from beside it inlined; how many files that took and how many could not be read. */
 export async function inlineSiblings(html: string, pagePath: string, read: ReadFile, signal?: AbortSignal): Promise<{ html: string; loaded: number; missing: number }> {
   const doc = new DOMParser().parseFromString(html, "text/html");
-  const blobs = new Map<string, Blob | null>();
+  const blobs = new Map<string, Promise<Blob | null>>();
+  const placed = new Set<string>();
   let remaining = INLINE_LIMITS.totalBytes;
   let loaded = 0;
   let missing = 0;
   const forPlacement = async (path: string, binary: boolean): Promise<Blob | null> => {
     signal?.throwIfAborted();
     const limit = Math.min(INLINE_LIMITS.fileBytes, remaining);
-    const cached = blobs.get(path);
-    let blob = cached;
-    if (cached === undefined) {
+    let pending = blobs.get(path);
+    if (!pending) {
       if (!limit || blobs.size >= INLINE_LIMITS.files) { missing++; return null; }
-      blob = await read(path, limit).catch(() => null);
-      signal?.throwIfAborted();
-      if (blob && blob.size > limit) blob = null;
-      if (!blob) { blobs.set(path, null); missing++; }
+      pending = read(path, limit).then(blob => blob && blob.size <= limit ? blob : null).catch(() => null);
+      blobs.set(path, pending);
     }
-    if (!blob) return null;
+    const blob = await pending;
+    signal?.throwIfAborted();
+    if (!blob) { missing++; return null; }
     const cost = binary ? 4 * Math.ceil(blob.size / 3) + 13 + assetType(blob, path).length : Math.max(1, blob.size);
     if (cost > remaining) {
-      if (cached === undefined) blobs.set(path, null);
+      if (!placed.has(path)) blobs.set(path, Promise.resolve(null));
       missing++;
       return null;
     }
-    if (cached === undefined) { blobs.set(path, blob); loaded++; }
+    if (!placed.has(path)) { placed.add(path); loaded++; }
     remaining -= cost;
     return blob;
   };
@@ -155,9 +155,18 @@ export async function inlineSiblings(html: string, pagePath: string, read: ReadF
     if (data) el.setAttribute(name, data);
   };
   const relTokens = (el: Element) => (el.getAttribute("rel") ?? "").toLowerCase().trim().split(/\s+/);
-  for (const el of doc.querySelectorAll('img[src], source[src], video[src], audio[src], input[type="image" i][src]')) await inlineAttr(el, "src");
-  for (const el of doc.querySelectorAll("video[poster]")) await inlineAttr(el, "poster");
-  for (const el of doc.querySelectorAll("image[href]")) await inlineAttr(el, "href");
+  const media = async (selector: string, attr: string) => {
+    const elements = doc.querySelectorAll(selector);
+    for (let index = 0; index < elements.length;) {
+      const count = Math.max(1, Math.min(4, Math.floor(remaining / INLINE_LIMITS.fileBytes)));
+      const batch = [];
+      for (let slot = 0; slot < count && index < elements.length; slot++) batch.push(inlineAttr(elements[index++], attr));
+      await Promise.all(batch);
+    }
+  };
+  await media('img[src], source[src], video[src], audio[src], input[type="image" i][src]', "src");
+  await media("video[poster]", "poster");
+  await media("image[href]", "href");
   for (const img of doc.querySelectorAll("img[srcset], source[srcset]")) if (img.getAttribute("srcset")!.split(",").some((c) => isRelativeRef(c.trim().split(/\s+/)[0]))) img.removeAttribute("srcset");
   const styles = doc.querySelectorAll("style");
   for (const link of doc.querySelectorAll("link[rel][href]")) {

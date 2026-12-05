@@ -1,14 +1,48 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
+import { Blob as NodeBlob } from "node:buffer";
 import JSZip from "jszip";
 import { expect, it, vi } from "vitest";
 import { office } from "./module";
 import * as XLSX from "xlsx";
 import numbersTemplate from "xlsx/dist/xlsx.zahl";
 import { workbookSheets } from "../../lib/sheets";
+import { t } from "../../i18n";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+it("opens a text and photo Word document above 16 MiB and marks omitted media", async () => {
+  const zip = new JSZip();
+  const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const relationships = (id: string, type: string, target: string) => `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="${id}" Type="${rel}/${type}" Target="${target}"/></Relationships>`;
+  zip.file("[Content_Types].xml", '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
+  zip.file("_rels/.rels", relationships("doc", "officeDocument", "word/document.xml"));
+  zip.file("word/_rels/document.xml.rels", relationships("photo", "image", "media/photo.jpg"));
+  zip.file("word/document.xml", `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="${rel}" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body><w:p><w:r><w:t>Quarterly summary</w:t></w:r><w:r><w:drawing><wp:inline><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="photo"/></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p><w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:body></w:document>`);
+  zip.file("word/media/photo.jpg", new Uint8Array(9 << 20));
+  zip.file("word/embeddings/attachment.bin", new Uint8Array(12 << 20));
+  const data = await zip.generateAsync({ type: "uint8array" });
+  const { FilePreview } = await office.load();
+  if (!FilePreview) throw new Error("missing file preview");
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  vi.stubGlobal("fetch", () => Promise.resolve(new Response(data as Uint8Array<ArrayBuffer>)));
+  vi.stubGlobal("Blob", NodeBlob);
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  try {
+    const file = { name: "Review.docx", path: "/Review.docx", size: data.length, stream: true, is_dir: false, truncated: false };
+    await act(async () => root.render(<FilePreview mid="demo" file={file} onDownload={() => {}} />));
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(host.querySelector("iframe")?.getAttribute("srcdoc"), host.textContent ?? "").toContain("Quarterly summary");
+    });
+    expect(host.textContent).toContain(t("office.partial_preview"));
+  } finally {
+    act(() => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
 
 it("opens a two-row Numbers workbook in the interactive grid", async () => {
   const book = XLSX.utils.book_new();
