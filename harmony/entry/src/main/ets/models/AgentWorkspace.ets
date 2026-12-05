@@ -8,6 +8,7 @@ import { ResourceRow, Wire } from './Wire';
 import type { AgentListAdapter } from '../core/AgentListAdapter';
 import { sessionCapabilities } from '../core/Domain';
 import type { AgentListInput, AgentListRow, AgentListPreferences, CoreAgentListGroup, CoreAgentListProjection } from '../core/AgentListProjection';
+import { WorkingPeerOrder } from '../core/WorkingPeerOrder';
 import { CoreAgentListAdapter } from '../core/AgentListAdapter';
 import { phoneAgentGroups } from './AgentActivityGroups';
 
@@ -278,7 +279,7 @@ export class AgentWorkspace {
     this.client = client; this.scope = client.scope(); this.owner = client.profile.manager;
     this.viewScope = JSON.stringify([this.scope, this.owner]);
     this.openingView = true; this.loading = true; this.busy = false; this.error = '';
-    this.expandedFamilies = new Set<string>(); this.searchFamilyHits = undefined; this.relations = new SessionRelations([]);
+    this.workingOrder = undefined; this.expandedFamilies = new Set<string>(); this.searchFamilyHits = undefined; this.relations = new SessionRelations([]);
     this.externalSelection = undefined; this.groups = []; this.sourceRows = []; this.latestSourceRows = []; this.projectRows = undefined; this.historyRows = []; this.historyLoaded = false; this.frozenGroups = undefined;
     this.supervisorQueue = undefined;
     this.quickFilter = 'all'; this.filterCounts = {}; this.unpinnedRows = []; this.unreadShownRows = []; this.filterKept = [];
@@ -326,7 +327,7 @@ export class AgentWorkspace {
   }
 
   hide(): void {
-    this.expandedFamilies = new Set<string>(); this.searchFamilyHits = undefined; this.relations = new SessionRelations([]);
+    this.workingOrder = undefined; this.expandedFamilies = new Set<string>(); this.searchFamilyHits = undefined; this.relations = new SessionRelations([]);
     this.supervisorQueue = undefined; this.displayViews.clear();
     this.projectRows = undefined;
     this.filterCounts = {}; this.unpinnedRows = []; this.unreadShownRows = []; this.filterKept = [];
@@ -1066,6 +1067,82 @@ export class AgentWorkspace {
     return merged;
   }
 
+  private workingOrder: WorkingPeerOrder | undefined;
+
+  workingPriority(row: ResourceRow): number | undefined {
+    const view = this.familyView(row);
+    return viewPhase(view) === 'working' ? view.rank : undefined;
+  }
+
+  private stabilizeWorking(groups: CoreAgentListGroup[], unpinned: string[], byId: Map<string, ResourceRow>): string[] {
+    // Archived history keeps its date order. Entering Recent or changing filters starts a fresh projection;
+    // subsequent heartbeats preserve running peers within the chronological slots picked by that view.
+    if (this.history) { this.workingOrder = undefined; return unpinned; }
+    const scope = JSON.stringify([this.viewScope, this.groupingMode, this.quickFilter, this.machineFilter,
+      this.currentHubOnly, this.search]);
+    const next = new WorkingPeerOrder(scope, this.workingOrder);
+    const ranks = new Map<string, number>();
+    byId.forEach((row: ResourceRow, id: string) => {
+      const rank = this.workingPriority(row);
+      if (rank !== undefined) ranks.set(id, rank);
+    });
+    const workingRank = (id: string): number | undefined => ranks.get(id);
+    const idOf = (id: string): string => id;
+    const inventory = next.arrange('inventory', unpinned, idOf, workingRank);
+    const sectionPriority = (group: CoreAgentListGroup): number | undefined => {
+      const first = byId.get(group.rows[0]);
+      if (!first || group.id === 'pinned' || group.id.startsWith('state/') || this.isSpacePinned(first) || this.isSpaceMuted(first)) return undefined;
+      let priority = Number.MAX_SAFE_INTEGER;
+      for (const id of group.rows) {
+        const rank = ranks.get(id);
+        if (rank === undefined) return undefined;
+        priority = Math.min(priority, Math.floor(rank / 10));
+      }
+      return priority;
+    };
+    if (this.groupingMode === 'space') {
+      const ordered = next.arrange('spaces', groups, (group: CoreAgentListGroup): string => group.id,
+        (group: CoreAgentListGroup): number | undefined => group.parent ? undefined : sectionPriority(group));
+      if (ordered !== groups) ordered.forEach((group: CoreAgentListGroup, index: number) => { groups[index] = group; });
+    }
+    if (this.groupingMode === 'app') {
+      // Only the implicit recency tie between projects of the same app is sticky. Codex project
+      // indices and the catch-all bucket retain the explicit position given by the app projection.
+      for (let i = 0; i < groups.length; i++) {
+        if (groups[i].presentation !== 'app-project') continue;
+        const start = i, parent = groups[i].parent;
+        while (i + 1 < groups.length && groups[i + 1].presentation === 'app-project' && groups[i + 1].parent === parent) i++;
+        const siblings = groups.slice(start, i + 1);
+        const ordered = next.arrange('projects/' + parent, siblings, (group: CoreAgentListGroup): string => group.id,
+          (group: CoreAgentListGroup): number | undefined => {
+            if (!group.title || group.fixedProjectOrder) return undefined;
+            return sectionPriority(group);
+          });
+        if (ordered !== siblings) ordered.forEach((group: CoreAgentListGroup, index: number) => {
+          groups[start + index] = group;
+          group.firstProject = index === 0;
+          group.lastProject = index === ordered.length - 1;
+        });
+      }
+    }
+    // Harmony asks for ordinary rows from the core, not synthetic tab headers. Pin sections retain
+    // their chosen order. Filtering/folding/capping still admits the members selected by each layout.
+    for (const group of groups) {
+      if (group.id === 'pinned' || group.presentation === 'app-parent') continue;
+      const ordered = next.arrange(group.id, group.rows, idOf, workingRank);
+      if (ordered === group.rows) continue;
+      group.rows = ordered;
+      if (group.folded || !group.visible_rows.length) continue;
+      if (group.capped) group.visible_rows = ordered.slice(0, group.visible_rows.length);
+      else {
+        const visible = new Set(group.visible_rows);
+        group.visible_rows = ordered.filter((id: string) => visible.has(id));
+      }
+    }
+    this.workingOrder = next;
+    return inventory;
+  }
+
   private rebuild(): void {
     let groups: CoreAgentListGroup[];
     let counts: Record<string, Object>;
@@ -1144,6 +1221,7 @@ export class AgentWorkspace {
       }).filter((group) => group.rows.length > 0 || group.totalRowCount > 0);
       return;
     }
+    unpinned = this.stabilizeWorking(groups, unpinned, byId);
     this.unpinnedRows = unpinned.flatMap((id:string):ResourceRow[]=>{ const row=byId.get(id); return row ? [row] : []; });
     this.groups = groups.map((group) => {
       const native = new AgentWorkspaceGroup(group.id, '', group.title, '', '', '', '', '');

@@ -73,6 +73,13 @@ interface ExpandedAttachmentList {
   files: string[];
 }
 
+interface ComposerSessionSnapshot {
+  row: ResourceRow;
+  raw: string;
+  data: Record<string, Object>;
+  capabilities: EffectiveSessionCapabilities;
+}
+
 interface DirectoryCopy { row: ResourceRow; key: string; assistant: boolean; }
 interface DevicePreferenceChange { appearance?: number; style?: string; alerts?: boolean; }
 interface HeldActionReceipt { scope: string; pairing: number; target: string; expected: HeldAgentMessage; deleted: boolean; }
@@ -1556,9 +1563,14 @@ export class ClientModel {
     // Dedicated resource workspaces own their reads and endpoint-specific loading/error state.
   }
   updateDraft(text: string): void {
-    if (this.draftLoading) return;
-    if (utf8Bytes(text) > 100000) { this.error = 'chat_attachment_text_too_large'; return; }
-    if (text !== this.draft) this.draftRevision = util.generateRandomUUID();
+    if (this.draftLoading || text === this.draft) return;
+    const maxBytes = 100000;
+    // A UTF-16 code unit contributes at most three UTF-8 bytes. Only count exactly near the limit.
+    if (text.length > maxBytes || (text.length * 3 > maxBytes && utf8Bytes(text) > maxBytes)) {
+      this.error = 'chat_attachment_text_too_large';
+      return;
+    }
+    this.draftRevision = util.generateRandomUUID();
     this.draft = text;
     if (this.draftTimer !== -1) clearTimeout(this.draftTimer);
     const generation = this.generation, scope = this.scope(), target = this.target();
@@ -1592,8 +1604,36 @@ export class ClientModel {
     const blocking = entries.find((entry: ChatOutboxEntry) => ['pending', 'unknown'].includes(entry.state));
     this.operationState = blocking?.state || (entries.length ? entries[entries.length - 1].state : '');
   }
+  // Roster snapshots are replaced on refresh. Repeated composer reads usually resolve the
+  // same session and computer, but a replacement or a moved row must be looked up again.
+  private rosterSlots: WeakMap<ResourceRow[], number> = new WeakMap<ResourceRow[], number>();
+  private currentRosterRow(rows: ResourceRow[], matches: (row: ResourceRow) => boolean): ResourceRow | undefined {
+    const slot = this.rosterSlots.get(rows);
+    if (slot !== undefined && rows[slot] && matches(rows[slot])) return rows[slot];
+    const index = rows.findIndex(matches);
+    if (index < 0) return undefined;
+    this.rosterSlots.set(rows, index);
+    return rows[index];
+  }
+
   private sessionRow(row: ResourceRow = this.selected): ResourceRow {
-    return this.sessions.find((item: ResourceRow) => item.machine === row.machine && (item.session || item.id) === (row.session || row.id)) || row;
+    const machine = row.machine, session = row.session || row.id;
+    return this.currentRosterRow(this.sessions, (item: ResourceRow): boolean =>
+      item.machine === machine && (item.session || item.id) === session) || row;
+  }
+
+  private inputMachine(id: string): ResourceRow | undefined {
+    return this.currentRosterRow(this.machines, (item: ResourceRow): boolean => item.id === id);
+  }
+
+  private lastMachineRaw: string | undefined;
+  private lastMachineOnline: boolean = true;
+  private inputMachineOnline(machine: ResourceRow): boolean {
+    if (machine.raw !== this.lastMachineRaw) {
+      this.lastMachineOnline = Wire.bool(machine.data(), 'online', true);
+      this.lastMachineRaw = machine.raw;
+    }
+    return this.lastMachineOnline;
   }
   imageLimits(row: ResourceRow = this.selected): ImageLimits {
     // A conversation carries its agent under `launcher`; with only `agent` read, an assistant conversation running
@@ -2257,8 +2297,7 @@ export class ClientModel {
   /** A turn is running. A row the hub reports as working only because of background work (background_working) has
    *  ended its turn: its closing reply, next-step box and finished plan show as for an idle session. */
   turnWorking(): boolean {
-    const row = this.sessions.find((item: ResourceRow) => item.machine === this.selected.machine && (item.session || item.id) === (this.selected.session || this.selected.id)) || this.selected;
-    const data = row.data();
+    const snapshot = this.composerSession(), row = snapshot.row, data = snapshot.data;
     if (Wire.bool(data, 'background_working')) return false;
     return row.state === 'working' || Wire.text(data, 'status') === 'working' || Wire.bool(data, 'working') ||
       this.selected.kind === 'session' && Wire.text(data, 'status', row.state) === 'blocked';
@@ -2268,7 +2307,7 @@ export class ClientModel {
   stopPending(): boolean { return this.interruptPendingKey === this.interruptIdentity(); }
   private interruptibleTurn(): boolean {
     if (!this.isChat() || !this.canInterrupt()) return false;
-    const row = this.sessionRow(), data = row.data(), status = Wire.text(data, 'status', row.state);
+    const snapshot = this.composerSession(), row = snapshot.row, data = snapshot.data, status = Wire.text(data, 'status', row.state);
     if (status === 'offline' || Wire.bool(data, 'archived') || Wire.bool(data, 'deleted')) return false;
     return this.turnWorking() || status === 'blocked' ||
       (this.transcriptKey === this.target() && this.transcript?.liveActive === true);
@@ -2425,13 +2464,22 @@ export class ClientModel {
       await this.useEndpoint(config, target.name, current, route);
     } finally { route?.close(); }
   }
-  private capabilities(row: ResourceRow = this.sessionRow()): EffectiveSessionCapabilities {
+  private lastComposerSession: ComposerSessionSnapshot | undefined;
+  private composerSession(row: ResourceRow = this.sessionRow()): ComposerSessionSnapshot {
+    const previous = this.lastComposerSession;
+    if (previous && previous.row === row && previous.raw === row.raw) return previous;
     const data = row.data(), caps = Wire.object(data, 'capabilities');
     const input: SessionCapabilityInput = { sourceKind: Wire.text(data, 'source_kind'),
       readOnly: Wire.bool(data, 'read_only', Wire.bool(data, 'readonly')), readOnlyReason: Wire.text(data, 'read_only_reason'),
       capabilities: { read: Wire.bool(caps, 'read'), send: Wire.bool(caps, 'send'), interrupt: Wire.bool(caps, 'interrupt'),
         approve: Wire.bool(caps, 'approve'), terminal: Wire.bool(caps, 'terminal'), attach: Wire.bool(caps, 'attach') } };
-    return sessionCapabilities(input);
+    const next: ComposerSessionSnapshot = { row, raw: row.raw, data, capabilities: sessionCapabilities(input) };
+    this.lastComposerSession = next;
+    return next;
+  }
+
+  private capabilities(row: ResourceRow = this.sessionRow()): EffectiveSessionCapabilities {
+    return this.composerSession(row).capabilities;
   }
   takeoverOffered(): boolean {
     const row = this.sessionRow(), data = row.data();
@@ -2498,17 +2546,17 @@ export class ClientModel {
   }
   agentInputNotice(): string {
     if (this.selected.kind !== 'session') return '';
-    const row = this.sessionRow(), data = row.data(), caps = Wire.object(data, 'capabilities');
+    const snapshot = this.composerSession(), row = snapshot.row, data = snapshot.data, caps = Wire.object(data, 'capabilities');
     if (Wire.bool(data, 'assistant')) return '';
     const source = Wire.text(data, 'source_kind'), status = Wire.text(data, 'status', row.state);
     if ((!source || source === 'codex_history') && ['offline', 'interrupted'].includes(status) &&
       Wire.bool(caps, 'read') && Wire.bool(caps, 'terminal') && !Wire.bool(caps, 'send')) return 'agent_stopped';
     if (source === 'subagent_transcript') return 'relation_transcript_notice';
     if (Wire.bool(data, 'archived')) return 'read_only';
-    if (Wire.bool(data, 'deleted') || this.coldHeldPlaceholder(row, data) || !this.capabilities().canSend ||
+    if (Wire.bool(data, 'deleted') || this.coldHeldPlaceholder(row, data) || !snapshot.capabilities.canSend ||
       (Wire.has(data, 'capabilities') && !Wire.bool(caps, 'send'))) return 'read_only';
-    const machine = this.machines.find((item: ResourceRow) => item.id === row.machine);
-    if (this.connected && machine && !Wire.bool(machine.data(), 'online', true)) {
+    const machine = this.inputMachine(row.machine);
+    if (this.connected && machine && !this.inputMachineOnline(machine)) {
       return this.features.includes('agent_message_hold') ? 'agent_computer_holds' : 'agent_computer_offline';
     }
     return '';
@@ -2647,7 +2695,7 @@ export class ClientModel {
     return Wire.rows(data, 'contexts').map((item: Record<string, Object>) => Wire.text(item, 'title')).join(' · ') || Wire.text(data, 'title');
   }
   shortPath(path: string): string { return path.replace(/\\/g, '/').split('/').filter((part: string) => !!part).slice(-2).join('/'); }
-  machineName(id: string): string { return this.machines.find((row: ResourceRow) => row.id === id)?.title || id; }
+  machineName(id: string): string { return this.inputMachine(id)?.title || id; }
   async reconcileWrites(): Promise<void> {
     const repo = this.repo(), generation = this.generation, scope = this.scope();
     if (!this.features.includes('client_ops')) return;

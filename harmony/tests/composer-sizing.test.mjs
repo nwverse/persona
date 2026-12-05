@@ -288,9 +288,11 @@ test('draft wrapping uses the full text width and measures before reserving the 
     }})})});
   assert.equal(state.expandedFieldHeight(),64);
   assert.equal(calls.at(-1).constraintWidth,'346vp');
+  const measurements = calls.length;
   state.fieldFocused=true;
+  state.inlineDraftLines=2;
   assert.equal(state.expandedFieldHeight(),126);
-  assert.equal(calls.at(-1).constraintWidth,'278vp');
+  assert.equal(calls.length,measurements, 'focused editor uses the line count from its own layout');
   state.model.draft='核对照片\n';state.fieldFocused=false;
   assert.equal(state.offersDraftEditor(),true);
   state.expandedFieldHeight();assert.equal(calls.at(-1).textContent,'核对照片\n ');
@@ -358,4 +360,29 @@ test('empty chat prompts use one fitted shell line while the editable draft keep
   assert.equal(restingComposerSize(1).promptPoints, 56 / 3);
   assert.equal(restingComposerSize(3.2).promptPoints, 79 / 3);
   assert.equal(composerReadingSize(3.2).points, 53);
+});
+
+
+test('focused composer uses native line counts and releases its own observer on blur', () => {
+  const callback=source.match(/  private readonly readInlineLayout = [\s\S]*?\n  \};/)[0];
+  const Editor=new Function('return '+stripTypeScriptTypes('class Editor {'+callback+'\n'+
+    ['focusInlineEditor','releaseInlineLayout','expandedComposer','primaryStop'].map(method).join('\n')+'}'))();
+  const editor=new Editor();let count=1, listener, attach=0, detach=0;
+  const observer={on(event,cb){assert.equal(event,'didLayout');listener=cb;attach++;},
+    off(event,cb){assert.equal(event,'didLayout');assert.equal(cb,listener);listener=undefined;detach++;}};
+  Object.assign(editor,{active:true,fieldFocused:false,inlineDraftLines:1,model:{draft:'short'},inlineField:{getTextContentLineCount:()=>count},
+    getUIContext:()=>({getUIObserver:()=>observer}),
+    composerAvailable:()=>{throw new Error('focused layout must not inspect session capabilities');}});
+  editor.focusInlineEditor();editor.focusInlineEditor();
+  assert.equal(attach,1);
+  assert.equal(editor.expandedComposer(),true);assert.equal(editor.primaryStop(),false);
+  const parent=new Editor();let parentReads=0;
+  Object.assign(parent,{fieldFocused:false,active:false,inlineDraftLines:5,inlineField:{getTextContentLineCount:()=>{parentReads++;return 9;}}});
+  count=2;parent.readInlineLayout();listener();assert.equal(editor.inlineDraftLines,2);
+  count=1;listener();assert.equal(editor.inlineDraftLines,1);
+  assert.equal(parentReads,0);assert.equal(parent.inlineDraftLines,5);
+  count=28;listener();assert.equal(editor.inlineDraftLines,7);
+  editor.draftEditorOpen=true;count=3;listener();assert.equal(editor.inlineDraftLines,7);
+  editor.draftEditorOpen=false;count=0;listener();assert.equal(editor.inlineDraftLines,1);
+  editor.releaseInlineLayout();assert.equal(detach,1);
 });

@@ -18,7 +18,7 @@ import { deviceLookQuoteInk, DeviceLookColorSet } from '../core/DeviceLook';
 import { ConversationMarkdownCache, parseMarkdown, markdownInlineText, structuredBubble } from '../core/Markdown';
 import { ToolGlyph } from '../design/ToolGlyph';
 import { IconActions } from '../design/IconActions';
-import { Theme, SymbolGlyphModifier, FoldSplitContainer, HoverModeStatus, FrameCallback, LengthMetrics, window, promptAction } from '@kit.ArkUI';
+import { Theme, UIObserver, SymbolGlyphModifier, FoldSplitContainer, HoverModeStatus, FrameCallback, LengthMetrics, window, promptAction } from '@kit.ArkUI';
 import { ComposerOverlayWorkspace, ComposerOverlaySession } from '../models/ComposerOverlayWorkspace';
 import { composerPopupLayout, ComposerPopupLayout } from '../core/ComposerPopupLayout';
 import { util } from '@kit.ArkTS';
@@ -1175,6 +1175,30 @@ export struct Conversation {
   @Local modeMenuOpen:boolean=false;
   @Local draftEditorFocused: boolean = false;
   private inlineField: TextAreaController = new TextAreaController();
+  @Local private inlineDraftLines: number = 1;
+  private inlineLayoutObserver?: UIObserver;
+  private readonly readInlineLayout = (): void => {
+    if (!this.fieldFocused || this.draftEditorOpen || !this.active) return;
+    const count = this.inlineField.getTextContentLineCount();
+    if (Number.isFinite(count) && count >= 0) {
+      const lines = Math.max(1, Math.min(7, count));
+      if (lines !== this.inlineDraftLines) this.inlineDraftLines = lines;
+    }
+  };
+  private focusInlineEditor(): void {
+    this.fieldFocused = true;
+    if (!this.inlineLayoutObserver) {
+      // Nested conversation pages share the accessibility id. Read only this focused
+      // controller after the window's layout; never select a text field by that shared id.
+      this.inlineLayoutObserver = this.getUIContext().getUIObserver();
+      this.inlineLayoutObserver.on('didLayout', this.readInlineLayout);
+    }
+    this.readInlineLayout();
+  }
+  private releaseInlineLayout(): void {
+    this.inlineLayoutObserver?.off('didLayout', this.readInlineLayout);
+    this.inlineLayoutObserver = undefined;
+  }
   private composingReturn: boolean = false;
   private allowLineBreak: boolean = false;
   private returnKeyMode: string = '';
@@ -1228,15 +1252,16 @@ export struct Conversation {
   private inlineKeyboardAction(): boolean { return this.fieldFocused || this.environment.keyboardHeightPx > 0; }
   private leftActionWidth(size: number): number { return !this.model.demo || this.showContextMenu ? size : 0; }
   private hasComposerAction(): boolean {
-    return this.primaryStop() || this.sending || !!this.model.draft.trim() || this.attachments.attachments.length > 0 || !!this.model.sourceContext;
+    return this.sending || !!this.model.draft.trim() || this.attachments.attachments.length > 0 || !!this.model.sourceContext || this.primaryStop();
   }
   private trailingActionWidth(size: number): number { return size + (this.hasComposerAction() ? Tokens.touch : 0); }
   private expandedComposer(): boolean {
+    if (this.fieldFocused || this.modeMenuOpen || (!this.editorDismissed && this.model.draft.length > 0) ||
+      this.attachments.attachments.length > 0 || !!this.model.sourceContext) return true;
     const candidate = this.environment.keyboardHeightPx === 0 && this.composerAvailable() ? this.restingSize.target : Tokens.touch;
     const leading = this.leftActionWidth(candidate);
     const available = this.composerWidth - leading - this.trailingActionWidth(candidate) - (leading ? 2 : 1) * Tokens.gap;
-    return this.fieldFocused || this.modeMenuOpen || (!this.editorDismissed && this.model.draft.length > 0) || this.attachments.attachments.length > 0 ||
-      !!this.model.sourceContext || available < Tokens.minimumInput;
+    return available < Tokens.minimumInput;
   }
   private restingComposer(): boolean {
     return this.environment.keyboardHeightPx === 0 && !this.expandedComposer() && this.composerAvailable();
@@ -1313,9 +1338,13 @@ export struct Conversation {
       leading + (leading ? Tokens.gap : 0);
     return Math.ceil(width * this.composerColumns() / this.composerWidth);
   }
-  private primaryStop(): boolean { return this.composerAvailable() && this.model.canStop() && !this.model.draft.trim() && !this.model.hasSendableContext() && !this.attachments.attachments.length; }
-  @Monitor('active', 'model.selected', 'model.sessions', 'model.connected', 'model.draft', 'model.decision', 'attachments.attachments', 'model.interruptPendingKey')
-  primaryStopChanged(): void { this.onPrimaryStop(this.active && this.primaryStop()); }
+  private primaryStop(): boolean {
+    return !this.model.draft.trim() && !this.attachments.attachments.length && this.composerAvailable() &&
+      !this.model.hasSendableContext() && this.model.canStop();
+  }
+  @Computed get stopActionVisible(): boolean { return this.active && this.primaryStop(); }
+  @Monitor('stopActionVisible')
+  primaryStopChanged(): void { this.onPrimaryStop(this.stopActionVisible); }
   private maxControlsHeight(): number {
     // The shell already resizes this view to the top of the IME.
     if (this.environment.keyboardHeightPx > 0) return this.availableHeight;
@@ -1692,13 +1721,15 @@ export struct Conversation {
       letterSpacing: String(this.draftTracking) + 'vp', maxLines: 7, wordBreak: WordBreak.BREAK_WORD });
     return Math.max(1, Math.min(7, Math.round(ui.px2vp(Number(metrics.height)) / this.readingSize.advance)));
   }
-  @Computed get unreservedDraftLines(): number { return this.nativeDraftLines(this.composerWidth - 2 * Tokens.inset); }
+  @Computed get unreservedDraftLines(): number { return this.fieldFocused || this.draftEditorOpen ? this.inlineDraftLines : this.nativeDraftLines(this.composerWidth - 2 * Tokens.inset); }
   private offersDraftEditor(): boolean {
-    if (this.fieldFocused) return true;
+    if (this.fieldFocused || this.draftEditorOpen) return true;
     const text = this.model.draft;
     return !!text && (text.includes('\n') || this.unreservedDraftLines >= 6);
   }
   @Computed get visibleDraftLines(): number {
+    // The focused editor already lays out committed text and IME previews at the reserved width.
+    if (this.fieldFocused || this.draftEditorOpen) return this.inlineDraftLines;
     if (!this.offersDraftEditor()) return this.unreservedDraftLines;
     return this.nativeDraftLines(this.composerWidth - 2 * Tokens.inset - this.restingSize.target);
   }
@@ -2413,6 +2444,7 @@ export struct Conversation {
     this.syncWork();
   }
   aboutToDisappear(): void {
+    this.releaseInlineLayout();
     this.mounted = false; if (this.resumeHistory) this.releaseHistoryRendering();
     this.inspectionRevision++; this.inspectingWork = false;
     this.workView = undefined; this.workTarget = '';
@@ -3584,7 +3616,7 @@ export struct Conversation {
   }
   private inputChanged(value: string, preview?: PreviewText): void {
     this.observeComposition(preview);
-    if (!this.draftEditorOpen) this.model.updateDraft(value);
+    if (!this.draftEditorOpen && value !== this.model.draft) this.model.updateDraft(value);
   }
   private returnSend():void {
     if (!this.returnActive() || this.allowLineBreak || this.composingReturn || this.returnDispatching ||
@@ -3675,7 +3707,7 @@ export struct Conversation {
             .padding({left:6,right:6,top:Tokens.gap,bottom:Tokens.gap}).enabled(!this.sending && !this.model.draftLoading)
             .onFocus(() => this.draftEditorFocused=true).onBlur(() => this.draftEditorFocused=false)
             .onTextSelectionChange((start:number,end:number) => { if (this.draftEditorOpen && this.draftEditorCurrent()) this.rememberSelection(start,end); })
-            .onChange((text:string) => { if (this.draftEditorOpen && this.draftEditorCurrent()) this.model.updateDraft(text); })
+            .onChange((text:string) => { if (this.draftEditorOpen && text !== this.model.draft && this.draftEditorCurrent()) this.model.updateDraft(text); })
             .id('chat.editor.input')
         }.layoutWeight(1).width('100%').padding({left:Tokens.inset,right:Tokens.inset}).clip(true)
         Row() {
@@ -4030,8 +4062,8 @@ export struct Conversation {
                 .letterSpacing(this.expandedComposer() ? String(this.draftTracking) + 'vp' : 0).wordBreak(WordBreak.BREAK_WORD)
                 .padding(this.expandedComposer() ? 0 : { left: Tokens.gap, right: Tokens.gap, top: Tokens.inset, bottom: Tokens.inset })
                 .height(this.expandedComposer() ? this.expandedFieldHeight() : this.composerActionSize())
-                .enabled(!this.sending && !this.model.draftLoading).onFocus(() => this.fieldFocused = true)
-                .onBlur(() => { this.fieldFocused=false;this.composingReturn=false;this.returnKeyMode='';this.modifierRevision++;this.allowLineBreak=false;this.inputRevision++; })
+                .enabled(!this.sending && !this.model.draftLoading).onFocus(() => this.focusInlineEditor())
+                .onBlur(() => { this.releaseInlineLayout(); this.fieldFocused=false;this.composingReturn=false;this.returnKeyMode='';this.modifierRevision++;this.allowLineBreak=false;this.inputRevision++; })
                 .enterKeyType(this.look.returnSends ? EnterKeyType.Send : EnterKeyType.NEW_LINE).enablePreviewText(true)
                 .onKeyPreIme((event:KeyEvent) => this.observeReturnModifiers(event))
                 .onWillChange((change:EditableTextChangeValue) => { this.observeComposition(change.previewText); return true; })

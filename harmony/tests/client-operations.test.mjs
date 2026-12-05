@@ -595,6 +595,49 @@ test('held Agent late first receipt rechecks a cancellation already made on the 
   await model.restoreLocalDelivery(); assert.deepEqual(model.messages, []);
 });
 
+test('composer state reads reuse the current roster row and decoded metadata, and invalidate on changes', () => {
+  const model = new ClientModel();
+  model.profile = new HubProfile('composer-hub'); model.profile.manager = 'local'; model.connected = true;
+  function session(id, machine, send = true) {
+    return ResourceRow.from({session_id:id, machine_id:machine, source_kind:'codex_app_server',
+      status:'working', capabilities:{read:true,send,interrupt:true}}, 'session');
+  }
+  const writable = session('same', 'second'), other = session('same', 'first', false);
+  const laptop = ResourceRow.from({id:'second', online:true}, 'machine');
+  model.sessions = [other, writable]; model.machines = [laptop]; model.selected = writable;
+  model.decisionReadyTarget = model.target();
+  let decodes = 0, rosterSearches = 0;
+  for (const row of [writable, laptop]) {
+    const read = row.data.bind(row);
+    row.data = () => { decodes++; return read(); };
+  }
+  for (const roster of [model.sessions, model.machines]) {
+    for (const method of ['find', 'findIndex']) {
+      roster[method] = function (predicate) { rosterSearches++; return Array.prototype[method].call(this, predicate); };
+    }
+  }
+  assert.equal(model.canSend(), true);
+  assert.equal(model.turnWorking(), true);
+  for (let i = 0; i < 10; i++) {
+    assert.ok(model.canCompose()); assert.ok(model.canSend()); assert.ok(model.canStop());
+    assert.equal(model.agentInputNotice(), ''); assert.ok(model.agentQueuesMessages());
+  }
+  assert.equal(decodes, 2);
+  assert.equal(rosterSearches, 2);
+  writable.raw = JSON.stringify({source_kind:'codex_app_server', capabilities:{read:true,send:false}, background_working:true});
+  assert.equal(model.canSend(), false); assert.equal(model.turnWorking(), false);
+  const replacement = session('same', 'second'); model.sessions = [replacement, other];
+  assert.equal(model.canSend(), true); assert.equal(model.turnWorking(), true);
+  laptop.raw = JSON.stringify({online:false});
+  assert.equal(model.agentInputNotice(), 'agent_computer_offline'); assert.equal(model.canSend(), false);
+  model.features = ['agent_message_hold'];
+  assert.equal(model.agentInputNotice(), 'agent_computer_holds'); assert.equal(model.canSend(), true);
+  model.profile = new HubProfile('second-hub'); model.profile.manager = 'other';
+  model.sessions = [session('same', 'second', false)]; model.selected = model.sessions[0];
+  model.decisionReadyTarget = model.target();
+  assert.equal(model.canSend(), false);
+});
+
 test('held Agent input distinguishes the offline computer, a stopped Agent and view-only sources', () => {
   const {model, update} = heldFixture();
   assert.equal(model.canSend(), true);
@@ -1309,6 +1352,24 @@ test('a persisted outbox receipt can clear its original draft even when no opera
 });
 test('plain text and attachment composers enforce the same long-message bound before persistence or dispatch',async()=>{
  const {model,writes}=fixture(),old=model.draft;model.updateDraft('x'.repeat(100001));assert.equal(model.draft,old);assert.equal(model.error,'chat_attachment_text_too_large');model.draft='x'.repeat(100001);assert.equal(await model.send(),false);assert.equal(writes.length,0);
+});
+test('repeated editor callbacks preserve the pending draft and multibyte input respects the byte limit', () => {
+  const {model} = fixture();
+  const allowed = '界'.repeat(33332) + '🙂';
+  model.updateDraft(allowed);
+  try {
+    assert.equal(model.draft, allowed);
+    const revision = model.draftRevision;
+    const timer = model.draftTimer;
+    model.updateDraft(allowed);
+    assert.equal(model.draftRevision, revision);
+    assert.equal(model.draftTimer, timer);
+    model.updateDraft(allowed + 'a');
+    assert.equal(model.error, 'chat_attachment_text_too_large');
+    assert.equal(model.draft, allowed);
+  } finally {
+    model.cancelDraftTimer();
+  }
 });
 test('an exact photo-message echo before HTTP timeout proves delivery and returns a successful attachment ACK',async()=>{
  const {model}=fixture(),gate=deferred(),admitted=deferred();model.draft='';model.sourceContext='';let op;model.repository.send=async(row,text,id)=>{op=id;admitted.resolve();await gate.promise;};

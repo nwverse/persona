@@ -146,6 +146,62 @@ test('Needs You leaves out a waiting row whose every card its supervisor holds, 
   assert.equal(workspace.filterCounts.needsYou,4);
 });
 
+test('still-running roots keep their order on heartbeat while new work, priority changes and pins remain actionable', async () => {
+  const event = (id, minute, phase = 'working') => agent(id, {updated_at:'2026-11-15T10:' + minute + ':00Z',
+    view:{phase, reason:{kind:phase === 'working' ? 'turn' : 'terminal_dialog'}, rank:phase === 'working' ? 20 : 0}});
+  const { workspace, client } = await opened({ sessions:[event('one','02'), event('two','01')] });
+  const members = section => workspace.groups.find(group => group.id === section)?.rows.map(row => row.id) || [];
+  assert.deepEqual(members('state/working'), ['one','two']);
+  client.sessions = [event('new','07'), event('two','06'), event('one','02')]; workspace.update(client,false);
+  assert.deepEqual(members('state/working'), ['one','two','new']);
+  client.sessions = [event('one','09','needs_you'), event('new','08'), event('two','03')]; workspace.update(client,false);
+  assert.deepEqual(members('state/needs'), ['one']);
+  assert.deepEqual(members('state/working'), ['two','new']);
+  client.sessions = [event('one','12'),event('new','11'),event('two','10')]; workspace.update(client,false);
+  assert.deepEqual(members('state/working'), ['two','new','one']);
+  await workspace.togglePin(client.sessions[0]);
+  assert.deepEqual(members('pinned'), ['one']);
+  assert.deepEqual(members('state/working'), ['two','new']);
+  workspace.setGroupingMode('recent');
+  assert.equal(workspace.groups.find(group => group.presentation === 'recent').rows[0].id, 'new');
+});
+
+test('Recent anchors running peers during heartbeats, keeps other chronological slots, and reseeds after explicit filters', async () => {
+  const at = (id, minute, phase = 'working') => agent(id, {status: phase === 'done' ? 'done' : 'working',
+    state: phase === 'done' ? 'unread' : 'working', updated_at:'2026-11-15T10:'+minute+':00Z',
+    view:{ phase, reason:{kind:phase === 'working' ? 'turn' : 'unread'}, rank:phase === 'working' ? 20 : 30 }});
+  const {workspace,client}=await opened({sessions:[at('one','31'),at('done','29','done'),at('two','27'),at('other','22','done')]});
+  workspace.setGroupingMode('recent');
+  const ids=()=>workspace.groups.find(group=>group.presentation==='recent').rows.map(row=>row.id);
+  assert.deepEqual(ids(),['one','done','two','other']);
+  // Native chronological slots are two, other, one, done, new. Only the surviving running peers exchange slots.
+  client.sessions=[at('two','47'),at('other','44','done'),at('one','40'),at('done','36','done'),at('new','33')];
+  workspace.update(client,false);
+  assert.deepEqual(ids(),['one','other','two','done','new']);
+  workspace.setQuickFilter('working');
+  assert.deepEqual(ids(),['two','one','new']);
+  workspace.setQuickFilter('all');
+  assert.deepEqual(ids(),['two','other','one','done','new']);
+  await workspace.togglePin(client.sessions[2]);
+  assert.deepEqual(workspace.groups.find(group=>group.id==='pinned').rows.map(row=>row.id),['one']);
+  assert.deepEqual(ids(),['two','other','done','new']);
+});
+
+test('unprioritized heartbeat cannot reorder working spaces or siblings inside an app project', async () => {
+  const event = (id, space, minute) => agent(id,{space_id:'project-'+space,space_name:space,cwd:'/work/'+space,
+    agent:'codex',agent_surface:'desktop',space_kind:'codex_app',updated_at:'2026-11-15T10:'+minute+':00Z'});
+  const {workspace, client}=await opened({sessions:[event('one','Alpha','02'),event('two','Beta','01')]});
+  for (const mode of ['space','app']) {
+    client.sessions=[event('one','Alpha','02'),event('two','Beta','01')];workspace.update(client,false);
+    workspace.setGroupingMode(mode);
+    const groups=()=>workspace.groups.filter(group=>mode==='space' ? group.id!=='state/needs' : group.presentation==='app-project');
+    const original=groups().map(group=>group.id);assert.equal(original.length,2);
+    client.sessions=[event('two','Beta','08'),event('one','Alpha','02')];workspace.update(client,false);
+    assert.deepEqual(groups().map(group=>group.id),original);
+    if(mode==='app') {assert.equal(groups()[0].firstProject,true);assert.equal(groups()[1].lastProject,true);}
+  }
+});
+
 test('the Agents list reads the manager\'s view over the frozen state and cards', async () => {
   const view = (phase, reason, rank, counted) => ({ phase, reason, rank, ...(counted ? { counted } : {}) });
   const sessions = [
