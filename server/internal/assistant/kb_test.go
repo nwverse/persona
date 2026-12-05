@@ -31,11 +31,9 @@ import (
 // database down).
 type kbStore struct {
 	*memStore
-	mu      sync.Mutex
-	rows    map[string]string // "kind/id" → name
-	down    bool
-	reads   int // Setting calls
-	deleted []string
+	mu   sync.Mutex
+	rows map[string]string // "kind/id" → name
+	down bool
 }
 
 func newKBStore() *kbStore { return &kbStore{memStore: &memStore{}, rows: map[string]string{}} }
@@ -43,7 +41,6 @@ func newKBStore() *kbStore { return &kbStore{memStore: &memStore{}, rows: map[st
 func (k *kbStore) Setting(ctx context.Context, key string, out any) (bool, error) {
 	k.mu.Lock()
 	down := k.down
-	k.reads++
 	k.mu.Unlock()
 	if down {
 		return false, errors.New("database down")
@@ -63,7 +60,6 @@ func (k *kbStore) DeleteKBEntities(_ context.Context, kind string, ids []string)
 	defer k.mu.Unlock()
 	for _, id := range ids {
 		delete(k.rows, kind+"/"+id)
-		k.deleted = append(k.deleted, kind+"/"+id)
 	}
 	return nil
 }

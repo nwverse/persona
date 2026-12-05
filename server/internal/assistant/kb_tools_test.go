@@ -309,9 +309,10 @@ func TestKBProjectFreshnessTools(t *testing.T) {
 }
 
 // The grants the root gives by an extension's trust (extensionGrantOf, the component's ExtensionGrant) decide which
-// sensitive documents it reads, and the assistant's kb tools gate them by the reader: the owner's own assistant finds
-// and reads a sensitive document, an outward reader neither finds nor reads one. The writes and the gating over RPC
-// and HTTP are the component's (TestKBPutDocRPCAndHTTPAndSensitivityGating there).
+// sensitive documents it reads: a granted category and no more, and nothing explicitly sensitive without a category
+// (kbDocInfoUse, extension_trust.go). The assistant's kb tools gate them by the reader: the owner's own assistant
+// finds and reads a sensitive document, an outward reader neither finds nor reads one. The writes and the gating over
+// RPC and HTTP are the component's (TestKBPutDocRPCAndHTTPAndSensitivityGating there).
 func TestKBSensitiveDocsThroughTheRoot(t *testing.T) {
 	store := &trustMemStore{infoCategoryMemStore: &infoCategoryMemStore{trackRegistryStore: &trackRegistryStore{memStore: &memStore{}}}}
 	s := kbServiceOn(t, newFakeHub(), store, t.TempDir(), nil)
@@ -323,6 +324,7 @@ func TestKBSensitiveDocsThroughTheRoot(t *testing.T) {
 	for _, d := range []kb.DocWrite{
 		{ID: "whoop-weekly-2026-w48", Title: "WHOOP Weekly 2026-W48", Summary: "Recovery 81%", Body: "HealthTokenSecret HRV 72ms", Category: "health"},
 		{ID: "finance-2026-11", Title: "Monthly Bills 2026-11", Body: "FinanceTokenSecret total 1200", Category: "finance"},
+		{ID: "private-note", Title: "Private Reflection", Body: "PrivateTokenSecret personal reflection", Sensitive: true},
 		{ID: "public-notes", Title: "Team Notes", Body: "PublicTokenOpen sprint retro", Category: "notes"},
 	} {
 		if _, err := e.PutUserDoc(d, time.Now()); err != nil {
@@ -337,10 +339,12 @@ func TestKBSensitiveDocsThroughTheRoot(t *testing.T) {
 		}
 		return err == nil
 	}
+	// private-note is sensitive with no category (kbDocInfoUse: the information is not known): only an owner-trusted
+	// extension reads it, a granted third party no more than a plain one.
 	for ext, want := range map[string]map[string]bool{
-		"plain-reader":  {"whoop-weekly-2026-w48": false, "finance-2026-11": false, "public-notes": true},
-		"health-reader": {"whoop-weekly-2026-w48": true, "finance-2026-11": false, "public-notes": true},
-		"enkeep-memory": {"whoop-weekly-2026-w48": true, "finance-2026-11": true, "public-notes": true},
+		"plain-reader":  {"whoop-weekly-2026-w48": false, "finance-2026-11": false, "private-note": false, "public-notes": true},
+		"health-reader": {"whoop-weekly-2026-w48": true, "finance-2026-11": false, "private-note": false, "public-notes": true},
+		"enkeep-memory": {"whoop-weekly-2026-w48": true, "finance-2026-11": true, "private-note": true, "public-notes": true},
 	} {
 		for id, read := range want {
 			if got := reads(ext, id); got != read {
