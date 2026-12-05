@@ -36,8 +36,6 @@
   "answer_recorded": "已记录回复。",
   "open_link": "打开链接",
   "open_link_aria": "打开 {label}",
-  "details": "详情",
-  "show_less": "收起",
   "irreversible": "不可逆",
   "visible_to_others": "对外可见"
 }

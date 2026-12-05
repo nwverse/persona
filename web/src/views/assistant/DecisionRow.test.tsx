@@ -230,8 +230,8 @@ describe("a decision in the Needs you tray", () => {
     expect(row().querySelector("[data-decision-question]")!.textContent).toBe(decision.question);
     // the background is one Details press away, not on the card (#23243)
     expect(row().querySelector("[data-decision-background]")).toBeNull();
-    const details = row().querySelector<HTMLButtonElement>("[data-decision-expand]")!;
-    expect(details.textContent).toBe(t("assistant-decisionrow.details"));
+    const details = row().querySelector<HTMLButtonElement>('[data-testid="decision-expand"]')!;
+    expect(details.textContent).toBe(t("ui-disclosure.details"));
     act(() => details.click());
     expect(row().querySelector("[data-decision-background]")!.textContent).toBe(decision.background);
     act(() => details.click());
@@ -903,17 +903,17 @@ describe("a decision in the Needs you tray", () => {
       await mount();
       const questionEl = row().querySelector<HTMLElement>("[data-decision-question]")!;
       const leadsEl = row().querySelector<HTMLElement>("[data-decision-leads]")!;
-      const toggle = row().querySelector<HTMLButtonElement>("[data-decision-expand]")!;
+      const toggle = row().querySelector<HTMLButtonElement>('[data-testid="decision-expand"]')!;
       expect(toggle).not.toBeNull();
       expect(toggle.getAttribute("aria-expanded")).toBe("false");
-      expect(toggle.textContent).toBe(t("assistant-decisionrow.details"));
+      expect(toggle.textContent).toBe(t("ui-disclosure.details"));
       expect(questionEl.className).toContain("line-clamp-2");
       expect(row().querySelector("[data-decision-background]")).toBeNull();
       expect(leadsEl.className).toContain("line-clamp-1");
 
       act(() => toggle.click());
       expect(toggle.getAttribute("aria-expanded")).toBe("true");
-      expect(toggle.textContent).toBe(t("assistant-decisionrow.show_less"));
+      expect(toggle.textContent).toBe(t("ui-disclosure.hide"));
       expect(questionEl.className).not.toContain("line-clamp-2");
       expect(row().querySelector("[data-decision-background]")!.className).not.toContain("line-clamp");
       expect(leadsEl.className).not.toContain("line-clamp-1");

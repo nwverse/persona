@@ -555,7 +555,7 @@ describe("todos_v2 DecisionRow integration and HeldForBriefing dismissal (#18345
     expect(row.querySelector('[data-decision-question]')?.textContent).toBe(richAsk.question);
     // the background is under Details (#23243)
     expect(row.querySelector('[data-decision-background]')).toBeNull();
-    act(() => row.querySelector<HTMLButtonElement>("[data-decision-expand]")!.click());
+    act(() => row.querySelector<HTMLButtonElement>('[data-testid="decision-expand"]')!.click());
     expect(row.querySelector('[data-decision-background]')?.textContent).toBe(richAsk.background);
     expect(row.querySelector('[data-decision-cost]')?.textContent).toContain(richAsk.cost_of_waiting!);
     expect(row.querySelector('[data-decision-default="never"]')).not.toBeNull();

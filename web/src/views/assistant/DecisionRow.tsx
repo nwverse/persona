@@ -20,6 +20,7 @@ import { askOptions, type AskResponse, type Todo, type TodoAsk } from "../../lib
 import type { TodoDecisionOption } from "../../lib/todo-board-wire";
 import { Button, cx, IconButton, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { DisclosureButton } from "../../ui/Disclosure";
 import { useClamped } from "../../ui/use-clamped";
 import type { MenuItem } from "../../ui/menu-model";
 import { RecommendedTag } from "../../ui/RecommendedTag";
@@ -245,16 +246,8 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
             </span>
           )}
           {canExpand && (
-            <button
-              type="button"
-              data-decision-expand
-              aria-expanded={expanded}
-              onClick={() => setExpanded((v) => !v)}
-              className="touch-hit inline-flex shrink-0 items-center gap-0.5 rounded-control text-label font-medium text-ink-2 hover:text-ink"
-            >
-              {expanded ? t("assistant-decisionrow.show_less") : t("assistant-decisionrow.details")}
-              <Icon name={expanded ? "chevron" : "chevronRight"} size={12} className="shrink-0" />
-            </button>
+            // the one fold (ui/Disclosure): "Details", "Hide details" once open
+            <DisclosureButton kind="details" open={expanded} onToggle={() => setExpanded((v) => !v)} testId="decision-expand" className="shrink-0" />
           )}
         </div>
       )}
