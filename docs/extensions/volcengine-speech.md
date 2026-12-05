@@ -220,10 +220,12 @@ The iPhone's use of it (a meeting answer said in this voice before the voice ext
 
 ## Relation to #1229
 
-#1229 is Volcengine's full-duplex realtime dialogue (Seeduplex) as an upstream of the voice extension: calls and meeting calls. This
-extension does one-way speech only and never touches the voice extension. The new console's one key covers recognition, synthesis and
-Seeduplex: when #1229 is built, the voice extension's Volcengine dialect should take the key saved here, handed over by the manager as
-a quota gateway's key reaches the voice extension today, so the owner enters it once.
+#1229 is Volcengine's full-duplex realtime dialogue (Seeduplex) as an upstream of the voice extension: calls and meeting calls.
+The new console's one key covers recognition, synthesis and Seeduplex, so the voice extension takes the key saved here: while this
+extension is on with a new-console key, the manager hands it to the built-in voice extension as the `volc` upstream
+(`PERSONA_VOICE_VOLC_CONFIG`, [voice.md](../assistant/voice.md) "5.11 Volcengine upstream"), and a call connects with nothing else set
+up. An old console's App ID gives no upstream (its Access Token is not a realtime key). Saving another key, switching this extension
+off or on, or setting an App ID restarts the voice extension with what it now has. This extension itself still does one-way speech only.
 
 ## Privacy
 
