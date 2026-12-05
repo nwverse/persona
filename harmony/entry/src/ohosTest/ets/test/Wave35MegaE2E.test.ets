@@ -543,7 +543,7 @@ export default function wave35MegaE2ETests(): void {
     it('verifies_wave32_native_video_mask_ard4096_and_2in1_window', 0, async (): Promise<void> => {
       // 1. NativeScreenVideo N-API capability probe & fastXorMask roundtrip
       const nativeReady = NativeScreenVideo.isNativeAvailable();
-      expect(typeof nativeReady).assertEqual('boolean');
+      expect(nativeReady).assertTrue();
       const codecs = NativeScreenVideo.probeHardwareCodecs();
       expect(typeof codecs.hevc).assertEqual('boolean');
       expect(typeof codecs.avc).assertEqual('boolean');
@@ -701,40 +701,46 @@ export default function wave35MegaE2ETests(): void {
 
       const ctx = nativeTestContext();
       const statusBar = new NativeDesktopStatusBar();
-      const barInit = await statusBar.initialize(ctx);
-      expect(typeof barInit).assertEqual('boolean');
-      await statusBar.updateProjection({
-        hubId: 'hub-1',
-        scope: 'hub-1|assistant',
-        connected: true,
-        demo: false,
-        screenLocked: false,
-        needsYou: 1,
-        working: 0,
-        unread: 0
-      }, false);
-      statusBar.dispatchMenuCode('toggle_quick_command');
-      expect(statusBar.quickCommandSignal).assertEqual(1);
-      await statusBar.shutdown();
+      try {
+        const barInit = await statusBar.initialize(ctx);
+        expect(typeof barInit).assertEqual('boolean');
+        await statusBar.updateProjection({
+          hubId: 'hub-1',
+          scope: 'hub-1|assistant',
+          connected: true,
+          demo: false,
+          screenLocked: false,
+          needsYou: 1,
+          working: 0,
+          unread: 0
+        }, false);
+        statusBar.dispatchMenuCode('toggle_quick_command');
+        expect(statusBar.quickCommandSignal).assertEqual(1);
+      } finally {
+        await statusBar.shutdown();
+      }
 
       const floatWin = new NativeFloatWindow();
-      const floatSup = floatWin.refreshFloatSupport();
-      expect(typeof floatSup).assertEqual('boolean');
-      expect(typeof floatWin.isPCOrTablet()).assertEqual('boolean');
-      const noCtxOpen = await floatWin.openFloatPulse({
-        hubId: 'hub-1',
-        scope: 'hub-1|assistant',
-        connected: true,
-        needsYou: 1,
-        working: 0,
-        unread: 0,
-        topPendingTitle: 'Review',
-        topPendingMachine: 'm1',
-        topPendingSession: 's1'
-      });
-      expect(noCtxOpen).assertFalse();
-      expect(floatWin.lastErrorCode).assertEqual('float_no_context');
-      await floatWin.closeFloatPulse();
+      try {
+        const floatSup = floatWin.refreshFloatSupport();
+        expect(typeof floatSup).assertEqual('boolean');
+        expect(typeof floatWin.isPCOrTablet()).assertEqual('boolean');
+        const noCtxOpen = await floatWin.openFloatPulse({
+          hubId: 'hub-1',
+          scope: 'hub-1|assistant',
+          connected: true,
+          needsYou: 1,
+          working: 0,
+          unread: 0,
+          topPendingTitle: 'Review',
+          topPendingMachine: 'm1',
+          topPendingSession: 's1'
+        });
+        expect(noCtxOpen).assertFalse();
+        expect(floatWin.lastErrorCode).assertEqual('float_no_context');
+      } finally {
+        await floatWin.closeFloatPulse();
+      }
     });
 
     it('verifies_wave33_rustcore_continuity_backpressure_outbox_archive_and_bootstrap', 0, async (): Promise<void> => {
@@ -988,9 +994,9 @@ export default function wave35MegaE2ETests(): void {
       expect(extractive.citations.length).assertEqual(1);
       expect(extractive.answer.includes('secret-jwt-token-123456')).assertFalse();
 
+      const aiBridge = new LocalAiBridge();
       setLocalAiCapabilityProbeForTest((): boolean => false);
       try {
-        const aiBridge = new LocalAiBridge();
         const aiDiag = aiBridge.getDiagnostics();
         expect(aiDiag.activeRagEngine).assertEqual('extractive_fallback');
         const bridgedAnswer = await aiBridge.answerFromArchive({
@@ -1003,7 +1009,11 @@ export default function wave35MegaE2ETests(): void {
         expect(bridgedAnswer.engine).assertEqual('extractive_fallback');
         expect(bridgedAnswer.rejectedCrossScopeCount).assertEqual(1);
       } finally {
-        setLocalAiCapabilityProbeForTest(undefined);
+        try {
+          await aiBridge.release();
+        } finally {
+          setLocalAiCapabilityProbeForTest(undefined);
+        }
       }
 
       // 3. ConfidentialVault guarded probe
