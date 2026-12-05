@@ -1,7 +1,6 @@
-import type { ComponentProps } from "react";
-import { Settings as LegacySettings } from "../SettingsLegacy";
+import type { ReactNode } from "react";
 
 // Keep existing destinations available during the foundation rollout (#23352).
-export default function SettingsV2Entry(props: ComponentProps<typeof LegacySettings>) {
-  return <LegacySettings {...props} />;
+export default function SettingsV2Entry({ children }: { children: ReactNode }) {
+  return children;
 }

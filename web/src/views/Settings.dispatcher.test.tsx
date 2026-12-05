@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, Suspense } from "react";
+import { act, Suspense, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { Settings } from "./Settings";
@@ -19,7 +19,7 @@ vi.mock("./SettingsLegacy", () => ({
 }));
 vi.mock("./settings-v2/SettingsV2Entry", () => {
   loadV2();
-  return { default: ({ onToggleSidebar }: { onToggleSidebar: () => void }) => <button onClick={onToggleSidebar}>Settings v2</button> };
+  return { default: ({ children }: { children: ReactNode }) => <div data-settings-v2>{children}</div> };
 });
 
 it("loads v2 only on opt-in and goes back to the legacy entry when disabled", async () => {
@@ -42,7 +42,7 @@ it("loads v2 only on opt-in and goes back to the legacy entry when disabled", as
 
     profile.settings_v2 = true;
     await render();
-    await vi.waitFor(() => expect(host.textContent).toBe("Settings v2"));
+    await vi.waitFor(() => expect(host.querySelector("[data-settings-v2]")?.textContent).toBe("Legacy Settings"));
     expect(loadV2).toHaveBeenCalledOnce();
     act(() => host.querySelector("button")!.click());
     expect(toggleSidebar).toHaveBeenCalledOnce();
@@ -50,6 +50,7 @@ it("loads v2 only on opt-in and goes back to the legacy entry when disabled", as
     profile.settings_v2 = false;
     await render();
     expect(host.textContent).toBe("Legacy Settings");
+    expect(host.querySelector("[data-settings-v2]")).toBeNull();
   } finally {
     act(() => root.unmount());
     vi.unstubAllGlobals();

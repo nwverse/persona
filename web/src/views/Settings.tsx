@@ -8,5 +8,6 @@ const SettingsV2Entry = lazy(() => import("./settings-v2/SettingsV2Entry"));
 
 export function Settings(props: ComponentProps<typeof LegacySettings>) {
   const enabled = useStore((state) => state.assistant?.settings_v2 === true);
-  return enabled ? <SettingsV2Entry {...props} /> : <LegacySettings {...props} />;
+  const legacy = <LegacySettings {...props} />;
+  return enabled ? <SettingsV2Entry>{legacy}</SettingsV2Entry> : legacy;
 }
