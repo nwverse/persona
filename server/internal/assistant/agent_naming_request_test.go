@@ -36,12 +36,6 @@ func autoname(t *testing.T, s *Service, role, machine, sid string) (int, map[str
 	return rec.Code, body
 }
 
-func agentNameRecordOf(s *Service, machine, sid string) agentNameRecord {
-	s.agentNames.mu.Lock()
-	defer s.agentNames.mu.Unlock()
-	return s.agentNames.records[agentNameKey(machine, sid)]
-}
-
 func putAgentNameRecord(t *testing.T, s *Service, rec agentNameRecord) {
 	t.Helper()
 	s.agentNames.mu.Lock()

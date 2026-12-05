@@ -7,14 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
 
-	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -90,32 +87,6 @@ func TestAgentNameDue(t *testing.T) {
 	if agentNameKey("a/b", "c") == agentNameKey("a", "b/c") {
 		t.Fatal("opaque session keys collide")
 	}
-}
-
-func namingFixture(t *testing.T, answer func(http.ResponseWriter, *http.Request)) (*Service, *fakeHub, *atomic.Int32) {
-	t.Helper()
-	calls := &atomic.Int32{}
-	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && r.URL.Path == "/" { // a node's port probe (node/ports.go), not a naming call
-			http.NotFound(w, r)
-			return
-		}
-		calls.Add(1)
-		answer(w, r)
-	}))
-	t.Cleanup(model.Close)
-	f := newFakeHub().withMachine()
-	f.ownModels = true
-	// Different configured defaults prove that the sorting purpose is used, not title processing.
-	f.hello.Models.AI = ai.Config{BaseURL: model.URL, APIKey: "fixture", Model: "processing"}
-	f.hello.Models.TriageAI = &ai.Config{BaseURL: model.URL, APIKey: "fixture", Model: "sorting", ReasoningEffort: "off"}
-	f.sessions["server"] = []proto.Session{func() proto.Session {
-		c := proto.Session{SessionID: "s1", Title: "◐ Claude Code", TitleSource: proto.TitleSourcePrompt, Status: proto.StatusWorking, UpdatedAt: time.Now()}
-		c.SetOutputTokens(123)
-		return c
-	}()}
-	f.items = []proto.Item{{Seq: 1, Role: "user", Kind: proto.KindText, Text: "用中文工作，最后用中文汇报。修复 PDF 导出时丢失图片的问题。"}, {Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "正在检查导出图片的路径。"}, {Seq: 3, Role: "user", Kind: proto.KindText, Text: "先保证导出文件里能看到图片。"}}
-	return newTestService(t, f), f, calls
 }
 
 func TestAgentNameLedgerPersists(t *testing.T) {
