@@ -780,8 +780,11 @@ class HubChatRepository(
         } }
     }
 
-    override suspend fun loadImage(session: SessionKey, itemId: String) =
-        images.get("${session.path}:$itemId") { transport.image(session, itemId) }
+    override suspend fun loadImage(session: SessionKey, itemId: String): ByteArray {
+        val entry = existing(session)
+        val canonical = entry?.lock?.withLock { entry.realtime.canonicalId(itemId) } ?: itemId
+        return images.get("${session.path}:$canonical") { transport.image(session, canonical) }
+    }
     override suspend fun fullText(session: SessionKey, itemId: String): String {
         val entry = existing(session)
         val canonical = entry?.lock?.withLock { entry.realtime.canonicalId(itemId) } ?: itemId
@@ -1673,6 +1676,7 @@ class HubChatRepository(
             history = entry.reducer.history,
             streamingItemIds = entry.realtime.streamingItemIds(),
             liveText = entry.realtime.liveText(),
+            canonicalItemIds = entry.realtime.canonicalItemIds(),
             hasOlder = entry.reducer.hasMore == true, olderBoundaryKnown = entry.reducer.hasMore != null,
             error = entry.eventError, verified = verified,
             lastSeenMessageId = lastSeen?.let(entry.realtime::displayId),
