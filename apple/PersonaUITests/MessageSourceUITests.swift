@@ -26,7 +26,7 @@ final class MessageSourceUITests: XCTestCase {
         XCTAssertFalse(any.matching(NSPredicate(format: "label CONTAINS %@", "这条消息不是用户本人发的")).firstMatch.exists)
         let toggle = any["message-source-toggle-patrol"].firstMatch
         XCTAssertTrue(toggle.exists)
-        XCTAssertEqual(toggle.label, "展开")
+        XCTAssertEqual(toggle.label, "展开全文")
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = "message-sources-folded"
         attachment.lifetime = .keepAlways
@@ -36,6 +36,6 @@ final class MessageSourceUITests: XCTestCase {
         XCTAssertEqual(toggle.label, "收起")
         toggle.tap()
         XCTAssertTrue(patrol.descendants(matching: .any)["message-source-preview"].firstMatch.waitForExistence(timeout: 5))
-        XCTAssertEqual(toggle.label, "展开")
+        XCTAssertEqual(toggle.label, "展开全文")
     }
 }
