@@ -29,7 +29,8 @@
     <string name="settings_extension_alerts_toggle_failed">无法更改这类提醒：%1$s</string>
     <!-- Secondary line of an Extension alerts row: the extension name followed by the plain reason the switch is unavailable. -->
     <string name="settings_extension_alerts_row_subtitle">%1$s · %2$s</string>
-    <string name="settings_extension_alerts_reason_required">这类提醒为必需项，无法关闭</string>
+    <!-- can_disable=false means the extension is read-only (configured in the assistant's hub.json/manager.json, or an identity problem); the alert is not a required category. -->
+    <string name="settings_extension_alerts_reason_read_only">在这个助手的配置文件中设置，请到那里修改</string>
     <string name="settings_extension_alerts_reason_owner_only">只有所有者可以更改这类提醒</string>
     <string name="settings_ext_schedules_title">自动运行</string>
     <string name="settings_ext_schedules_footer">这些会在 hub 所在的机器上自动运行。要停止某一项，在上方列表中把它关掉。</string>

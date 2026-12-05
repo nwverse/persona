@@ -214,14 +214,15 @@ internal class ExtensionAlertsState(
 
     /**
      * The plain-language reason a dimmed row's switch cannot be used, drawn on the row's secondary line after the
-     * extension name (#23289 controller review: a disabled alert must say whether it is required, saving or only
-     * owner-changeable). Returns null when the switch is usable. The feature gate and the page-level busy state are
-     * handled by the section visibility and the row's `enabled` flag; the in-flight word reuses the shared
-     * `settings_saving` string.
+     * extension name (#23289 controller review: a disabled alert must say why it is unavailable — the extension is
+     * read-only because it is set in the assistant's configuration file, a save is in flight, or the session is
+     * scoped — using the same read-only state the extension page's Provides list shows). Returns null when the
+     * switch is usable. The feature gate and the page-level busy state are handled by the section visibility and the
+     * row's `enabled` flag; the in-flight word reuses the shared `settings_saving` string.
      */
     fun disabledReason(category: ExtensionAlertCategory): String? = when {
         key(category) in mutable.value.changing -> res.getString(R.string.settings_saving)
-        !category.canDisable -> res.getString(R.string.settings_extension_alerts_reason_required)
+        !category.canDisable -> res.getString(R.string.settings_extension_alerts_reason_read_only)
         !fullCredentials() -> res.getString(R.string.settings_extension_alerts_reason_owner_only)
         else -> null
     }

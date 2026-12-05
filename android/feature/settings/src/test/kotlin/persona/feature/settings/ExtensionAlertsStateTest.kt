@@ -117,13 +117,14 @@ class ExtensionAlertsStateTest {
         // ExtensionNotificationChannels.upsert (non-destructive); the sync/delete call site is pinned by
         // ExtensionAlertsChannelWiringTest and the all-hub coordinator tests.
         assertEquals(ui.categories, synced.single())
-        // A category the server marks cannot be disabled (a required/read-only one) has no usable switch.
+        // A category the server marks cannot be disabled is a read-only, config-managed extension (can_disable=false
+        // only for hub.json/manager.json-sourced extensions or an identity problem), not a required alert.
         val locked = ui.categories.first { it.id.raw == "medication" }
         val mutable = ui.categories.first { it.id.raw == "hydration" }
         assertFalse(alerts.canToggle(locked, feature))
         assertTrue(alerts.canToggle(mutable, feature))
-        // The dimmed required row carries the shared plain-language reason; a usable row carries none.
-        assertEquals(res.getString(R.string.settings_extension_alerts_reason_required), alerts.disabledReason(locked))
+        // The dimmed read-only row carries the shared plain-language config reason; a usable row carries none.
+        assertEquals(res.getString(R.string.settings_extension_alerts_reason_read_only), alerts.disabledReason(locked))
         assertNull(alerts.disabledReason(mutable))
     }
 

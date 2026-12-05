@@ -29,7 +29,8 @@
     <string name="settings_extension_alerts_toggle_failed">この通知を変更できませんでした：%1$s</string>
     <!-- Secondary line of an Extension alerts row: the extension name followed by the plain reason the switch is unavailable. -->
     <string name="settings_extension_alerts_row_subtitle">%1$s・%2$s</string>
-    <string name="settings_extension_alerts_reason_required">この通知は必須のためオフにできません</string>
+    <!-- can_disable=false means the extension is read-only (configured in the assistant's hub.json/manager.json, or an identity problem); the alert is not a required category. -->
+    <string name="settings_extension_alerts_reason_read_only">このアシスタントの設定ファイルで設定されているため、そこで変更してください</string>
     <string name="settings_extension_alerts_reason_owner_only">この通知を変更できるのはオーナーだけです</string>
     <string name="settings_ext_schedules_title">自動実行</string>
     <string name="settings_ext_schedules_footer">これらはハブのマシンで自動的に実行されます。止めるには、上の一覧でオフにします。</string>

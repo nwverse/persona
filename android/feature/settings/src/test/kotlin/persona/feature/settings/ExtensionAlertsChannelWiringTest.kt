@@ -22,6 +22,13 @@ import org.junit.Test
  * claiming the wording or the views are already shared with merged web/Apple rows; the new `:feature:settings` →
  * `:platform:notify` edge must be reflected in the Android module table.
  *
+ * Round-4 GPT finding corrects the locked-row cause: the server sets `can_disable=false` only for a read-only
+ * extension (`ReadOnly()`: sourced from hub.json/manager.json or an identity problem —
+ * `server/internal/extmgr/notification_categories.go` `CanDisable: !p.ReadOnly()`), never because a category is
+ * "required". The reason key is therefore `settings_extension_alerts_reason_read_only` with config-file wording in
+ * all three locales; the old `..._reason_required` key and its false "required" copy must stay gone from the
+ * resources, the state and the docs.
+ *
  * The behavioral reconciliation rules themselves are held by `ExtensionNotificationChannelsTest`,
  * `ExtensionChannelUnionReconciliationTest` (platform:notify) and `ExtensionAlertsStateTest`; the composed row is
  * rendered and pixel-checked by `ExtensionAlertsShotsTest`.
@@ -44,6 +51,21 @@ class ExtensionAlertsChannelWiringTest {
         "android/feature/settings/src/main/kotlin/persona/feature/settings/DeviceSettingsState.kt",
     ).readText()
 
+    private val stringsEn: String = File(
+        repoRoot,
+        "android/feature/settings/src/main/res/values/strings.xml",
+    ).readText()
+
+    private val stringsZh: String = File(
+        repoRoot,
+        "android/feature/settings/src/main/res/values-zh/strings.xml",
+    ).readText()
+
+    private val stringsJa: String = File(
+        repoRoot,
+        "android/feature/settings/src/main/res/values-ja/strings.xml",
+    ).readText()
+
     private val extensionsDoc: String = File(repoRoot, "docs/extensions/extensions.md").readText()
 
     private val androidDoc: String = File(repoRoot, "docs/android/android.md").readText()
@@ -62,8 +84,12 @@ class ExtensionAlertsChannelWiringTest {
 
     @Test fun lockedAlertRowAppendsTheLocalizedDisabledReasonToItsSecondaryLine() {
         assertTrue(
-            "the state must map a can_disable=false category to the shared required-alert reason string",
-            state.contains("R.string.settings_extension_alerts_reason_required"),
+            "the state must map a can_disable=false category to the read-only config reason string",
+            state.contains("R.string.settings_extension_alerts_reason_read_only"),
+        )
+        assertFalse(
+            "the state must not reference the renamed-away required reason key",
+            state.contains("settings_extension_alerts_reason_required"),
         )
         assertTrue(
             "the state must reuse the shared Saving word for an in-flight row",
@@ -80,6 +106,49 @@ class ExtensionAlertsChannelWiringTest {
         assertTrue(
             "the secondary line must compose the extension name with the reason through the row-subtitle format",
             pages.contains("R.string.settings_extension_alerts_row_subtitle"),
+        )
+    }
+
+    @Test fun lockedReasonTellsTheReadOnlyConfigCauseInEveryLocaleAndNeverCallsTheAlertRequired() {
+        // The key rename must be complete across the three locale files with identical key sets.
+        for ((locale, xml, expectedText) in listOf(
+            Triple("en", stringsEn, "Set in this assistant\\'s configuration file; change it there"),
+            Triple("zh-Hans", stringsZh, "在这个助手的配置文件中设置，请到那里修改"),
+            Triple("ja", stringsJa, "このアシスタントの設定ファイルで設定されているため、そこで変更してください"),
+        )) {
+            assertTrue(
+                "$locale strings must define settings_extension_alerts_reason_read_only",
+                xml.contains("name=\"settings_extension_alerts_reason_read_only\""),
+            )
+            assertTrue(
+                "$locale strings must carry the corrected read-only config wording",
+                xml.contains(expectedText),
+            )
+            assertFalse(
+                "$locale strings must not keep the renamed required-reason key",
+                xml.contains("settings_extension_alerts_reason_required"),
+            )
+        }
+        // The false "required category" copy must be gone from every locale's values.
+        assertFalse("en must not call the alert required", stringsEn.contains("This alert is required"))
+        assertFalse("zh-Hans must not call the alert a required item", stringsZh.contains("这类提醒为必需项"))
+        assertFalse("ja must not call the notification required", stringsJa.contains("この通知は必須のため"))
+        // The KDoc and both docs must state the real server cause (read-only config/identity), not a required alert.
+        assertTrue("the pages KDoc must explain can_disable=false as a read-only extension", pages.contains("read-only extension"))
+        assertTrue("android.md must name the renamed read-only reason key", androidDoc.contains("settings_extension_alerts_reason_read_only"))
+        assertTrue("extensions.md must name the renamed read-only reason key", extensionsDoc.contains("settings_extension_alerts_reason_read_only"))
+        assertFalse(
+            "android.md must not repeat the server-required can_disable=false claim",
+            androidDoc.contains("server-required `can_disable=false`"),
+        )
+        assertFalse(
+            "extensions.md must not repeat the required can_disable=false alert claim",
+            extensionsDoc.contains("a required `can_disable=false` alert"),
+        )
+        assertFalse(
+            "the docs must not reference the old required reason key",
+            androidDoc.contains("settings_extension_alerts_reason_required") ||
+                extensionsDoc.contains("settings_extension_alerts_reason_required"),
         )
     }
 

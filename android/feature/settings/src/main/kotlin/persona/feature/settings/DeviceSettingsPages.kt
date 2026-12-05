@@ -256,7 +256,9 @@ internal fun NotificationPreferences(
  * hub-wide push grading rows because the mute holds for every device. One [JSwitchRow] per category with the
  * server-localized title and the extension name beneath; the switch is enabled only when the category allows
  * disabling and this device has full owner credentials (plus the per-row in-flight guard). When a row is dimmed for
- * a stable reason — a server-required `can_disable=false` category, a write in flight ("Saving…"), or a scoped
+ * a stable reason — a read-only extension (`can_disable=false`: the server sets that only for an extension sourced
+ * from the assistant's hub.json/manager.json configuration or with an identity problem, so the alert is changed in
+ * that configuration file rather than being a required category), a write in flight ("Saving…"), or a scoped
  * credential — the secondary line appends the localized plain-language reason so owners can tell why the switch
  * cannot be used (#23289 controller review). This Android PR defines the exact en/zh-Hans/ja reason strings that
  * the still-open web (#23142) and iOS (#23141) sibling slices are expected to adopt; the wording is intended to be

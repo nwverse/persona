@@ -182,9 +182,10 @@ class ExtensionAlertsShotsTest {
         ) {
             rule.onNodeWithText("Water reminders").assertExists()
             rule.onNodeWithText("Medication reminders").assertExists()
-            // The can_disable=false Medication row is dimmed and must carry the plain-language required reason in
-            // its composed secondary line (extension name · reason), not only the extension name (#23289 review).
-            rule.onNodeWithText("This alert is required and can't be turned off", substring = true).assertExists()
+            // The can_disable=false Medication row is dimmed because its extension is read-only (set in the
+            // assistant's configuration file); its composed secondary line (extension name · reason) must carry the
+            // corrected plain-language read-only reason, never a false "required alert" claim (#23289 round 4).
+            rule.onNodeWithText("Set in this assistant's configuration file; change it there", substring = true).assertExists()
             rule.onNodeWithText("Turning an alert off stops it on all your devices.").assertExists()
         }
     }
