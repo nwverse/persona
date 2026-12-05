@@ -35,8 +35,12 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		ExpectedWorkGuide          *bool           `json:"expected_work_guide"`
 		ExpectedTodosV2            *bool           `json:"expected_todos_v2"`
 		ExpectedIntegrationsV2     *bool           `json:"expected_integrations_v2"`
-		ExpectedAgentsHighlights   *bool           `json:"expected_agents_highlights"`
-		ExpectedTimelineHighlights *bool           `json:"expected_timeline_highlights"`
+		ExpectedAgentsHighlights     *bool           `json:"expected_agents_highlights"`
+		ExpectedTimelineHighlights   *bool           `json:"expected_timeline_highlights"`
+		ExpectedVisualAnswersDensity *string         `json:"expected_visual_answers_density"`
+		ExpectedIntelligentUIV1      *bool           `json:"expected_intelligent_ui_v1"`
+		ExpectedVisualAnswersLane2B  *bool           `json:"expected_visual_answers_lane2b"`
+		VisualAnswersDensityRaw      json.RawMessage `json:"visual_answers_density"`
 		WorkspaceRulesPatch        json.RawMessage `json:"workspace_rules"`
 		Permission                 json.RawMessage `json:"default_permission_mode"`
 		Readonly                   json.RawMessage `json:"readonly_mode"`
@@ -93,7 +97,23 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
 		in.TodosV2QuietHoursPatch != nil || in.TodosV2DigestWindowMinutes != nil ||
 		in.IntegrationsV2 != nil || in.AgentsHighlights != nil || in.TimelineHighlights != nil || in.MemoryExtensionStandingBytes != nil ||
+		in.VisualAnswersDensityRaw != nil || in.IntelligentUIV1 != nil || in.VisualAnswersLane2B != nil ||
 		in.MemoryDreaming != nil || in.ApprovalPlainExplain != nil) && !s.explicitSettingsTarget(w, r) {
+		return
+	}
+	if in.VisualAnswersDensityRaw != nil {
+		var density string
+		if err := json.Unmarshal(in.VisualAnswersDensityRaw, &density); err != nil || !validVisualAnswersDensity(density) {
+			apierr.Write(w, http.StatusBadRequest, errors.New("visual_answers_density must be auto, compact or text_only"))
+			return
+		}
+		if density == "" {
+			density = VisualAnswersDensityAuto
+		}
+		in.VisualAnswersDensity = density
+	}
+	if in.ExpectedVisualAnswersDensity != nil && !validVisualAnswersDensity(*in.ExpectedVisualAnswersDensity) {
+		apierr.Write(w, http.StatusBadRequest, errors.New("expected_visual_answers_density must be auto, compact or text_only"))
 		return
 	}
 	if in.Readonly != nil {
@@ -404,6 +424,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	errTodosV2Changed := errors.New("todos_v2 setting changed")
 	errAgentsHighlightsChanged := errors.New("agents_highlights setting changed")
 	errTimelineHighlightsChanged := errors.New("timeline_highlights setting changed")
+	errVisualAnswersDensityChanged := errors.New("visual_answers_density setting changed")
+	errIntelligentUIV1Changed := errors.New("intelligent_ui_v1 setting changed")
+	errVisualAnswersLane2BChanged := errors.New("visual_answers_lane2b setting changed")
 	var labsSeenChanged bool
 	var beforeTodoSettings Settings
 	var save func(context.Context, Store, Settings) error
@@ -429,6 +452,21 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.TimelineHighlights != nil && in.ExpectedTimelineHighlights != nil && *in.ExpectedTimelineHighlights != v.timelineHighlightsOn() {
 			return errTimelineHighlightsChanged
+		}
+		if in.VisualAnswersDensityRaw != nil && in.ExpectedVisualAnswersDensity != nil {
+			expected := *in.ExpectedVisualAnswersDensity
+			if expected == "" {
+				expected = VisualAnswersDensityAuto
+			}
+			if expected != v.visualAnswersDensityMode() {
+				return errVisualAnswersDensityChanged
+			}
+		}
+		if in.IntelligentUIV1 != nil && in.ExpectedIntelligentUIV1 != nil && *in.ExpectedIntelligentUIV1 != v.intelligentUIV1On() {
+			return errIntelligentUIV1Changed
+		}
+		if in.VisualAnswersLane2B != nil && in.ExpectedVisualAnswersLane2B != nil && *in.ExpectedVisualAnswersLane2B != v.visualAnswersLane2BOn() {
+			return errVisualAnswersLane2BChanged
 		}
 		if len(in.WorkspaceRulesPatch) > 0 {
 			rules, err := workspacenaming.Patch(v.WorkspaceRules, in.WorkspaceRulesPatch)
@@ -607,6 +645,15 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.TimelineHighlights != nil {
 			v.TimelineHighlights = in.TimelineHighlights
 		}
+		if in.VisualAnswersDensityRaw != nil {
+			v.VisualAnswersDensity = in.VisualAnswersDensity
+		}
+		if in.IntelligentUIV1 != nil {
+			v.IntelligentUIV1 = in.IntelligentUIV1
+		}
+		if in.VisualAnswersLane2B != nil {
+			v.VisualAnswersLane2B = in.VisualAnswersLane2B
+		}
 		if in.MemoryExtensionStandingBytes != nil {
 			v.MemoryExtensionStandingBytes = in.MemoryExtensionStandingBytes
 		}
@@ -762,7 +809,8 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}, save)
 	if err != nil {
-		if errors.Is(err, errGuideChanged) || errors.Is(err, errTodosV2Changed) || errors.Is(err, errAgentsHighlightsChanged) || errors.Is(err, errTimelineHighlightsChanged) {
+		if errors.Is(err, errGuideChanged) || errors.Is(err, errTodosV2Changed) || errors.Is(err, errAgentsHighlightsChanged) || errors.Is(err, errTimelineHighlightsChanged) ||
+			errors.Is(err, errVisualAnswersDensityChanged) || errors.Is(err, errIntelligentUIV1Changed) || errors.Is(err, errVisualAnswersLane2BChanged) {
 			apierr.WriteCode(w, http.StatusConflict, "configuration_conflict", err)
 			return
 		}
@@ -787,6 +835,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		settingsV2Changed ||
 		saved.agentsHighlightsOn() != beforeTodoSettings.agentsHighlightsOn() ||
 		saved.timelineHighlightsOn() != beforeTodoSettings.timelineHighlightsOn() ||
+		saved.visualAnswersDensityMode() != beforeTodoSettings.visualAnswersDensityMode() ||
+		saved.intelligentUIV1On() != beforeTodoSettings.intelligentUIV1On() ||
+		saved.visualAnswersLane2BOn() != beforeTodoSettings.visualAnswersLane2BOn() ||
 		saved.supervisedTasksQuietUnreadOn() != beforeTodoSettings.supervisedTasksQuietUnreadOn() {
 		s.broadcastEvent(context.WithoutCancel(ctx), assistantwire.SettingsChangedEvent{
 			Type: assistantwire.SettingsChangedEventType, Manager: assistantwire.ManagerID(s.managerIdentity()),

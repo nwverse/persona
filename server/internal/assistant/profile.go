@@ -214,6 +214,15 @@ type Settings struct {
 	AgentsHighlights *bool `json:"agents_highlights,omitempty"`
 	// TimelineHighlights enables experimental important-turn markers on the chat timeline (#18813). nil is off (the default).
 	TimelineHighlights *bool `json:"timeline_highlights,omitempty"`
+	// VisualAnswersDensity controls visual card density in assistant replies: "auto" (default when empty),
+	// "compact" (collapse complex visuals to headline + expand), or "text_only" (prefer plain-text fallback).
+	VisualAnswersDensity string `json:"visual_answers_density,omitempty"`
+	// IntelligentUIV1 enables the Phase 1 borderless container and semantic theme token injection Lab experiment.
+	// nil is off (the default), preserving existing UI behavior 100%.
+	IntelligentUIV1 *bool `json:"intelligent_ui_v1,omitempty"`
+	// VisualAnswersLane2B enables the pure-Web Lane 2B opaque-origin srcdoc sandbox for explicitly non-sensitive
+	// technical visualizations. nil is off (the default).
+	VisualAnswersLane2B *bool `json:"visual_answers_lane2b,omitempty"`
 	// MemoryExtensionStandingBytes is how many bytes of the memory extension's standing (always-in-context) entries a
 	// standing channel carries when the extension states no budget, and the most it may state above 8192
 	// (memoryExtensionBatch.standingBudget, docs/assistant/health.md "Budgets"): 4096 (4 KB, the default when nil),
@@ -583,6 +592,38 @@ func (v Settings) agentsHighlightsOn() bool {
 }
 func (v Settings) timelineHighlightsOn() bool {
 	return v.TimelineHighlights != nil && *v.TimelineHighlights
+}
+
+const (
+	VisualAnswersDensityAuto     = "auto"
+	VisualAnswersDensityCompact  = "compact"
+	VisualAnswersDensityTextOnly = "text_only"
+)
+
+func validVisualAnswersDensity(mode string) bool {
+	switch mode {
+	case "", VisualAnswersDensityAuto, VisualAnswersDensityCompact, VisualAnswersDensityTextOnly:
+		return true
+	default:
+		return false
+	}
+}
+
+func (v Settings) visualAnswersDensityMode() string {
+	switch v.VisualAnswersDensity {
+	case VisualAnswersDensityCompact, VisualAnswersDensityTextOnly:
+		return v.VisualAnswersDensity
+	default:
+		return VisualAnswersDensityAuto
+	}
+}
+
+func (v Settings) intelligentUIV1On() bool {
+	return v.IntelligentUIV1 != nil && *v.IntelligentUIV1
+}
+
+func (v Settings) visualAnswersLane2BOn() bool {
+	return v.VisualAnswersLane2B != nil && *v.VisualAnswersLane2B
 }
 
 // labsPreference distinguishes an omitted Labs preference from an explicit opt-out.
@@ -1211,6 +1252,9 @@ type assistantView struct {
 	IntegrationsV2               bool     `json:"integrations_v2"`
 	AgentsHighlights             bool     `json:"agents_highlights"`
 	TimelineHighlights           bool     `json:"timeline_highlights"`
+	VisualAnswersDensity         string   `json:"visual_answers_density"`
+	IntelligentUIV1              bool     `json:"intelligent_ui_v1"`
+	VisualAnswersLane2B          bool     `json:"visual_answers_lane2b"`
 	LabsSeen                     []string `json:"labs_seen"`
 	// MemoryExtensionStandingBytes is in effect: 4096, 8192 or 16384.
 	MemoryExtensionStandingBytes int `json:"memory_extension_standing_bytes"`
@@ -1347,6 +1391,9 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		IntegrationsV2:                  integrationsV2CompatibilityValue,
 		AgentsHighlights:                v.agentsHighlightsOn(),
 		TimelineHighlights:              v.timelineHighlightsOn(),
+		VisualAnswersDensity:            v.visualAnswersDensityMode(),
+		IntelligentUIV1:                 v.intelligentUIV1On(),
+		VisualAnswersLane2B:             v.visualAnswersLane2BOn(),
 		MemoryExtensionStandingBytes:    v.memoryExtensionStandingBytes(),
 		LabsSeen:                        append([]string{}, v.LabsSeen...),
 		RecentTaskChats:                 v.RecentTaskChats != nil && *v.RecentTaskChats,

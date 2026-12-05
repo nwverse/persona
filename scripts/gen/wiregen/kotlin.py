@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import re
 
-from .model import DEFAULT_HEADER, Def, SchemaError, TypeRef, reserved_keys, unknown_doc
+from .model import DEFAULT_HEADER, Def, Field, SchemaError, TypeRef, legacy_type_ref, reserved_keys, unknown_doc
 from .names import camel, comment, lower_camel, plural, sentence, upper_snake
 
 
@@ -175,15 +175,16 @@ def gen_kotlin(defs: dict[str, Def], *, header: list[str] | None = None, prefix:
                 disc = defs[d.union].discriminator
                 params.append(f"    override val {kt_ident(lower_camel(disc))}: String = {json.dumps(d.tag)},")
             for f in d.fields:
+                ft = legacy_type_ref(f.legacy_type) if f.legacy_type else f.type
                 n = lower_camel(f.name)
                 ser = f'@SerialName("{f.name}") ' if n != f.name else ""
-                typ = ktype(f.type)
+                typ = ktype(ft)
                 params += kdoc(f.doc, "    ")
                 if f.required and d.strict:
                     # x-decode "strict": a missing required field fails to decode instead of taking its zero value.
                     params.append(f"    {ser}val {kt_ident(n)}: {typ},")
                 elif f.required:
-                    params.append(f"    {ser}val {kt_ident(n)}: {typ} = {zero(f.type)},")
+                    params.append(f"    {ser}val {kt_ident(n)}: {typ} = {zero(ft)},")
                 else:
                     params.append(f"    {ser}val {kt_ident(n)}: {typ}? = null,")
             suffix = f" : {kname(d.union)}" if d.union else ""

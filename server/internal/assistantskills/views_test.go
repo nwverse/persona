@@ -23,7 +23,11 @@ func TestPersonaViewSkillExamplesAreValid(t *testing.T) {
 			t.Fatalf("skill teaches an invalid view: %v", err)
 		}
 	}
-	for _, want := range []string{"view_show", "view_update", "view_get", "submit=true", "ask_user", "fallback", "自动运行", "getBoundingClientRect"} {
+	for _, want := range []string{
+		"view_show", "view_update", "view_get", "submit=true", "ask_user", "fallback", "自动运行", "getBoundingClientRect",
+		"## Module: chart", "## Module: diagram", "## Module: interactive", "## Module: matrix", "## Module: form", "## Module: html_fallback",
+		"--p-surface", "--p-ink", "--p-accent", "Seamless", "UI v14", "Action.set", "control_bar",
+	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("skill lost rich view guidance: %s", want)
 		}

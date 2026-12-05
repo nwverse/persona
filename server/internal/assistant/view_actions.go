@@ -386,6 +386,16 @@ func viewReplyMessage(root *wire.View, key string, in viewActionInput) (string, 
 		f := page.Filter
 		fields[f.Name] = wire.Component{Type: "field", Kind: "choice", Label: f.Title, Choices: f.Choices}
 	}
+	for name := range selected.Values {
+		if _, exists := fields[name]; !exists {
+			fields[name] = wire.Component{Type: "field", Kind: "text", Label: name}
+		}
+	}
+	for name := range selected.ValueBindings {
+		if _, exists := fields[name]; !exists {
+			fields[name] = wire.Component{Type: "field", Kind: "text", Label: name}
+		}
+	}
 	for name, value := range in.Values {
 		field, ok := fields[name]
 		if !ok {

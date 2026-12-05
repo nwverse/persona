@@ -47,7 +47,9 @@ func storedView(row db.AssistantViewRow) (wire.AssistantView, error) {
 	if err := json.Unmarshal(row.View, &v); err != nil {
 		return wire.AssistantView{}, err
 	}
-	return wire.AssistantView{ID: row.ID, Conversation: row.Conversation, Version: row.Version, View: v, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt}, nil
+	// Fail-closed default sensitivity classification on stored views unless explicitly classified non-sensitive.
+	sensitivity := ClassifyViewSensitivityForView(&v, ViewSensitivityContext{})
+	return wire.AssistantView{ID: row.ID, Conversation: row.Conversation, Version: row.Version, View: v, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, Sensitivity: sensitivity}, nil
 }
 
 func (s *Service) toolView(ctx context.Context, machine, conversation, name string, raw json.RawMessage) (string, error) {
