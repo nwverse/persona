@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"mime"
 	"net/url"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -183,9 +184,49 @@ func checkMCPHTMLStaticSafety(body []byte) error {
 	return nil
 }
 
+type mcpCSPSourcePolicy struct {
+	allowInline    bool
+	allowNonceHash bool
+	allowDataBlob  bool
+	allowWSS       bool
+}
+
+var mcpCSPSourceDirectives = map[string]mcpCSPSourcePolicy{
+	"default-src":     {allowWSS: true},
+	"script-src":      {allowInline: true, allowNonceHash: true},
+	"script-src-elem": {allowInline: true, allowNonceHash: true},
+	"script-src-attr": {allowInline: true},
+	"style-src":       {allowInline: true, allowNonceHash: true, allowDataBlob: true},
+	"style-src-elem":  {allowInline: true, allowNonceHash: true, allowDataBlob: true},
+	"style-src-attr":  {allowInline: true},
+	"img-src":         {allowDataBlob: true},
+	"font-src":        {allowDataBlob: true},
+	"media-src":       {allowDataBlob: true},
+	"connect-src":     {allowWSS: true},
+	"frame-src":       {},
+	"child-src":       {},
+	"worker-src":      {},
+	"manifest-src":    {},
+	"object-src":      {},
+	"prefetch-src":    {},
+	"fenced-frame-src": {},
+	"form-action":     {},
+	"base-uri":        {},
+	"frame-ancestors": {},
+	"navigate-to":     {},
+}
+
+var mcpCSPReportDirectives = map[string]bool{
+	"report-uri": true,
+	"report-to":  true,
+}
+
 func validateMCPUICSP(csp string, strictOffline bool) error {
 	if strings.IndexFunc(csp, unicode.IsControl) >= 0 {
 		return errors.New("mcp ui csp must not contain control characters")
+	}
+	if strings.Contains(csp, ",") {
+		return errors.New("mcp ui csp must not contain comma-separated policies")
 	}
 	low := strings.ToLower(csp)
 	for _, bad := range []string{"unsafe-eval", "wasm-unsafe-eval"} {
@@ -193,29 +234,151 @@ func validateMCPUICSP(csp string, strictOffline bool) error {
 			return fmt.Errorf("mcp ui csp forbids %q", bad)
 		}
 	}
-	directives := map[string]string{}
+	directives := map[string][]string{}
 	for _, part := range strings.Split(low, ";") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
 		}
 		fields := strings.Fields(part)
-		directives[fields[0]] = strings.Join(fields[1:], " ")
+		name := fields[0]
+		tokens := fields[1:]
+		if _, dup := directives[name]; dup {
+			return fmt.Errorf("mcp ui csp forbids duplicate directive %q", name)
+		}
+		if len(tokens) == 0 {
+			return fmt.Errorf("mcp ui csp directive %s requires at least one source", name)
+		}
+		_, isSource := mcpCSPSourceDirectives[name]
+		isReport := mcpCSPReportDirectives[name]
+		if !isSource && !isReport {
+			return fmt.Errorf("mcp ui csp forbids unknown directive %q", name)
+		}
+		directives[name] = tokens
 	}
 	if _, ok := directives["default-src"]; !ok {
 		return errors.New("mcp ui csp must declare default-src")
 	}
-	for _, d := range []string{"default-src", "script-src", "connect-src", "frame-ancestors"} {
-		val := directives[d]
-		for _, tok := range strings.Fields(val) {
-			if tok == "*" || tok == "http:" || tok == "https:" {
-				return fmt.Errorf("mcp ui csp directive %s forbids wildcard/scheme source %q", d, tok)
+	for name, tokens := range directives {
+		if mcpCSPReportDirectives[name] {
+			if strictOffline {
+				return fmt.Errorf("mcp ui csp forbids reporting directive %s in strict offline mode", name)
 			}
-			if strictOffline && (d == "connect-src" || d == "script-src" || d == "default-src") &&
-				(strings.HasPrefix(tok, "http://") || strings.HasPrefix(tok, "https://") || strings.HasPrefix(tok, "ws://") || strings.HasPrefix(tok, "wss://")) {
-				return fmt.Errorf("mcp ui csp directive %s forbids network origin %q in strict offline mode", d, tok)
+			if err := validateMCPUICSPReportDirective(name, tokens); err != nil {
+				return err
 			}
+			continue
+		}
+		spec := mcpCSPSourceDirectives[name]
+		if err := validateMCPUICSPSourceDirective(name, tokens, spec, strictOffline); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func validateMCPUICSPReportDirective(name string, tokens []string) error {
+	switch name {
+	case "report-uri":
+		for _, tok := range tokens {
+			if !isValidCSPOrigin(tok, false) {
+				return fmt.Errorf("mcp ui csp directive %s forbids source %q", name, tok)
+			}
+		}
+		return nil
+	case "report-to":
+		if len(tokens) != 1 || !isValidCSPToken(tokens[0]) {
+			return fmt.Errorf("mcp ui csp directive %s requires a single safe endpoint token", name)
+		}
+		return nil
+	default:
+		return fmt.Errorf("mcp ui csp forbids unknown directive %q", name)
+	}
+}
+
+func validateMCPUICSPSourceDirective(name string, tokens []string, spec mcpCSPSourcePolicy, strictOffline bool) error {
+	if slices.Contains(tokens, "'none'") && len(tokens) > 1 {
+		return fmt.Errorf("mcp ui csp directive %s must not combine 'none' with other sources", name)
+	}
+	for _, tok := range tokens {
+		switch {
+		case tok == "'none'":
+			continue
+		case tok == "'unsafe-inline'":
+			if !spec.allowInline {
+				return fmt.Errorf("mcp ui csp directive %s forbids %q", name, tok)
+			}
+		case isValidCSPNonceOrHash(tok):
+			if !spec.allowNonceHash {
+				return fmt.Errorf("mcp ui csp directive %s forbids nonce/hash source %q", name, tok)
+			}
+		case tok == "data:" || tok == "blob:":
+			if !spec.allowDataBlob {
+				return fmt.Errorf("mcp ui csp directive %s forbids scheme source %q", name, tok)
+			}
+		case tok == "'self'":
+			if strictOffline {
+				return fmt.Errorf("mcp ui csp directive %s forbids 'self' in strict offline mode", name)
+			}
+		case isValidCSPOrigin(tok, spec.allowWSS):
+			if strictOffline {
+				return fmt.Errorf("mcp ui csp directive %s forbids network origin %q in strict offline mode", name, tok)
+			}
+		default:
+			return fmt.Errorf("mcp ui csp directive %s forbids source %q", name, tok)
+		}
+	}
+	return nil
+}
+
+func isValidCSPNonceOrHash(tok string) bool {
+	if len(tok) < 4 || tok[0] != '\'' || tok[len(tok)-1] != '\'' {
+		return false
+	}
+	inner := tok[1 : len(tok)-1]
+	var payload string
+	for _, prefix := range []string{"nonce-", "sha256-", "sha384-", "sha512-"} {
+		if strings.HasPrefix(inner, prefix) {
+			payload = strings.TrimPrefix(inner, prefix)
+			break
+		}
+	}
+	if payload == "" {
+		return false
+	}
+	for _, r := range payload {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '+' || r == '/' || r == '=' || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidCSPOrigin(tok string, allowWSS bool) bool {
+	if strings.Contains(tok, "*") {
+		return false
+	}
+	if !strings.HasPrefix(tok, "https://") && !(allowWSS && strings.HasPrefix(tok, "wss://")) {
+		return false
+	}
+	u, err := url.Parse(tok)
+	if err != nil {
+		return false
+	}
+	if u.User != nil || u.Host == "" || u.Hostname() == "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	return true
+}
+
+func isValidCSPToken(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	for _, r := range tok {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.') {
+			return false
+		}
+	}
+	return true
 }
