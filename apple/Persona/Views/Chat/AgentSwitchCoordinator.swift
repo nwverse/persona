@@ -226,7 +226,7 @@ final class AgentSwitchStore {
     func clearUncertainSending(_ key: SessionKey, id: UUID) {
         guard let vs = entries[key]?.state.viewState,
               vs.sending?.rawValue.caseInsensitiveCompare(id.uuidString) == .orderedSame else { return }
-        _ = finishSend(key, id: id, result: .refused(.unavailable, restoreDraft: false))
+        _ = finishSend(key, id: id, result: .refused(SwitchFailure(), restoreDraft: false))
     }
 
     func hasActiveEntry(for key: SessionKey) -> Bool {

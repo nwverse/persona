@@ -512,7 +512,7 @@ struct AgentEngineSwitchTests {
         }
         _ = store.beginSend(scheduled.key, intent: initialIntent, session: scheduled, hubFeatures: features)
         // Non-restoring refusal (e.g. input_draft) clears `sending` while the outbox keeps the refused entry.
-        _ = store.finishSend(scheduled.key, id: firstID, result: .refused(.inputDraft, restoreDraft: false))
+        _ = store.finishSend(scheduled.key, id: firstID, result: .refused(SwitchFailure(code: "input_draft"), restoreDraft: false))
         #expect(!store.isBusy(for: scheduled.key))
 
         // Retry rotates the outbox UUID and re-encodes the persisted intent to the new ID.
