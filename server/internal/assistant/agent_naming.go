@@ -155,7 +155,6 @@ func badAgentName(title, cwd string) bool {
 	return strings.ContainsAny(title, "\r\n") || strings.HasPrefix(title, "## ")
 }
 
-// ValidAgentName reports whether title is a name the naming model may give an Agent (modeleval's live check uses it).
 func ValidAgentName(title string) bool {
 	if title == "" || utf8.RuneCountInString(title) > agentNamingTitleRunes || badAgentName(title, "") {
 		return false
