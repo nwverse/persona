@@ -200,7 +200,7 @@ import Testing
 
     @Test func explicitHiddenWinsOverShownAndDefaults() {
         let arrangement = NavigationArrangement(
-            order: [SidebarNavigationCatalog.routines, SidebarNavigationCatalog.inbox],
+            order: [SidebarNavigationCatalog.routines, SidebarNavigationCatalog.inbox, SidebarNavigationCatalog.todos],
             shown: [SidebarNavigationCatalog.inbox],
             hidden: [SidebarNavigationCatalog.inbox]
         )
@@ -214,6 +214,7 @@ import Testing
         let visible = SidebarNavigationCatalog.visiblePages(catalog, using: arrangement)
         #expect(!visible.contains { $0.id == SidebarNavigationCatalog.inbox })
         #expect(visible.first?.id == SidebarNavigationCatalog.routines)
+        #expect(visible.map(\.id).prefix(2) == [SidebarNavigationCatalog.routines, SidebarNavigationCatalog.todos])
     }
 
     private final class AsyncGate {

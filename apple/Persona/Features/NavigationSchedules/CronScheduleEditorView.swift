@@ -108,7 +108,7 @@ struct CronScheduleEditorView: View {
                     set: { apply(.monthly(time, day: $0)) }
                    )) {
                 ForEach(1...31, id: \.self) { candidate in
-                    Text(String(localized: "Day \(candidate) [Cron Month Day]", defaultValue: "Day \(candidate)", comment: "Day of month option in Cron editor"))
+                    Text(String(localized: "Day %lld [Cron Month Day]", defaultValue: "Day \(candidate)", comment: "Day of month option in Cron editor"))
                         .monospacedDigit()
                         .tag(candidate)
                 }

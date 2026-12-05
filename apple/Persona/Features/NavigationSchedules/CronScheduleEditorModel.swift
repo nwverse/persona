@@ -145,22 +145,22 @@ enum CronScheduleText {
     static func validationMessage(_ error: CronValidationError) -> String {
         switch error {
         case .empty:
-            String(localized: "Enter a Cron expression.")
+            return String(localized: "Enter a Cron expression.")
         case .embeddedTimeZone:
-            String(localized: "Remove the time zone prefix. Scheduled tasks always use your hub's time zone.")
+            return String(localized: "Remove the time zone prefix. Scheduled tasks always use your hub's time zone.")
         case .elapsedIntervalAlias:
-            String(localized: "Use the Interval tab for elapsed intervals instead of @every.")
+            return String(localized: "Use the Interval tab for elapsed intervals instead of @every.")
         case .unsupportedAlias:
-            String(localized: "That @ alias isn't supported. Use 5 fields or @daily, @weekly, @monthly, @hourly.")
+            return String(localized: "That @ alias isn't supported. Use 5 fields or @daily, @weekly, @monthly, @hourly.")
         case .fieldCount(let count):
-            String(localized: "A Cron expression needs 5 fields (found \(count)): minute, hour, day, month, weekday.")
+            return String(localized: "A Cron expression needs 5 fields (found \(count)): minute, hour, day, month, weekday.")
         case .invalidField(let field):
             let name = fieldName(field)
             return String(localized: "Check the \(name) field in the Cron expression.")
         case .tooFrequent(let gap, let minimum):
-            String(localized: "Runs every \(gap) minutes, which is shorter than the \(minimum)-minute minimum.")
+            return String(localized: "Runs every \(gap) minutes, which is shorter than the \(minimum)-minute minimum.")
         case .noMatchingDate:
-            String(localized: "This Cron expression doesn't match any upcoming calendar date.")
+            return String(localized: "This Cron expression doesn't match any upcoming calendar date.")
         }
     }
 
