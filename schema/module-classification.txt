@@ -94,6 +94,7 @@ go server/internal/assistant/approvalexplain core
 go server/internal/assistant/agentview core
 go server/internal/assistant/archiverecovery core
 go server/internal/assistant/asktimeout core
+go server/internal/assistant/askround core
 go server/internal/assistant/attentionmetrics core
 go server/internal/assistant/autopull core
 go server/internal/assistant/capability core
@@ -209,6 +210,7 @@ go server/internal/assistant/writerlease core
 go server/internal/assistantskills core
 go server/internal/assistantwire core
 go server/internal/botcard core
+go server/internal/botcard/overviewcard core
 go server/internal/botport core
 go server/internal/buildtags core
 go server/internal/buildtags/printtags core
