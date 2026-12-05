@@ -273,7 +273,13 @@ func (r *ResidentReload) Prepare(ctx context.Context) error {
 	if !graceSet {
 		grace = time.Duration(proto.DefaultNodeUpdateHandoffGraceSeconds) * time.Second
 	}
-	deadline := time.Now().Add(grace)
+	// grace == 0 is the documented "wait indefinitely for admitted work to drain" contract: the legacy deployment
+	// path passes HandoffGraceSeconds: 0 and relies on Prepare not switching while an RPC is in flight. Only a
+	// positive grace bounds the drain; a zero grace waits until active reaches zero or the context ends.
+	var deadline time.Time
+	if grace > 0 {
+		deadline = time.Now().Add(grace)
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			r.Resume()
@@ -286,10 +292,15 @@ func (r *ResidentReload) Prepare(ctx context.Context) error {
 		if ready {
 			break
 		}
-		if wait := time.Until(deadline); wait <= 0 {
-			break // the grace bounds the RPC drain; late RPCs meet the restarting admission below
+		var timer *time.Timer
+		if !deadline.IsZero() {
+			if wait := time.Until(deadline); wait <= 0 {
+				break // the positive grace bounds the RPC drain; late RPCs meet the restarting admission below
+			}
+			timer = time.NewTimer(min(time.Until(deadline), 200*time.Millisecond))
+		} else {
+			timer = time.NewTimer(200 * time.Millisecond) // grace 0: poll until the admitted RPCs drain
 		}
-		timer := time.NewTimer(min(time.Until(deadline), 200*time.Millisecond))
 		select {
 		case <-idle:
 			timer.Stop()

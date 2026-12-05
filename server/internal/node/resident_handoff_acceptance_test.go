@@ -57,6 +57,41 @@ func TestResidentReloadPrepareDoesNotWaitForBusyAssistant(t *testing.T) {
 	}
 }
 
+// SetGrace(0) keeps the documented indefinite natural-drain contract: Prepare must not return while an admitted
+// RPC is in flight (the legacy deployment path commits with handoff_grace_seconds=0), and must return promptly
+// once that RPC finishes.
+func TestResidentReloadZeroGraceWaitsForAdmittedRPC(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &ResidentReload{}
+		r.SetGrace(0)
+		finishRPC, err := r.enter()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prepared := make(chan error, 1)
+		go func() { prepared <- r.Prepare(context.Background()) }()
+		synctest.Wait() // let Prepare reach its wait with the RPC admitted
+		select {
+		case err := <-prepared:
+			t.Fatalf("Prepare returned under SetGrace(0) while an admitted RPC was in flight: %v", err)
+		default:
+		}
+		finishRPC()
+		synctest.Wait()
+		select {
+		case err := <-prepared:
+			if err != nil {
+				t.Fatalf("Prepare after the admitted RPC drained: %v", err)
+			}
+		default:
+			t.Fatal("Prepare did not return after the admitted RPC finished under SetGrace(0)")
+		}
+		if _, err := r.enter(); err == nil {
+			t.Fatal("new RPC admitted after Prepare paused admission")
+		}
+	})
+}
+
 func TestSessionsListUpdateHandoffControlsHeadlessAdmission(t *testing.T) {
 	n := assistantNode(t)
 	r := &ResidentReload{}

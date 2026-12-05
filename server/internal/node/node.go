@@ -3968,10 +3968,10 @@ func (n *Node) info(ctx context.Context) proto.NodeInfo {
 		Clipboard:          clipshare.Support(),
 		ClaudePlugin:       n.claudePluginStatus(),
 		Instance:           processInstance(),
-		Runners:            n.runnerInventory(), // runner_handover.go: only with node_runner_v1
+		Runners:            n.runnerInventory(), // runner_handover.go: the resident keeper's runner inventory
 		RunnersBefore:      before,
 		RunnersReattached:  reattached,
-		Handover:           n.handoverReport(), // runner_handover.go: only with session_host_v1
+		Handover:           n.handoverReport(), // runner_handover.go: reported with session_host_v1
 		Signing:            n.signingInfo(ctx), // darwin code-signing state for the signing-setup offer (#21415); nil off macOS
 	}
 }

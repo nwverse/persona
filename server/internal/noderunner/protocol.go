@@ -1,5 +1,6 @@
 // Package noderunner hosts a headless process independently of the node control plane. A node process adopts the
-// runners an earlier one handed over (adopt.go); the node announces node_runner_v1 only with runner hosting on.
+// runners an earlier one handed over (adopt.go); every resident node hosts its conversations in runners and announces
+// session_host_v1 for the verified hot handover.
 //
 //persona:layer application
 package noderunner
