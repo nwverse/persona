@@ -60,13 +60,28 @@ func TestAssistantSendRetriesWhileClaudeIsMissing(t *testing.T) {
 func TestAssistantSendSaysTheCommandIsMissing(t *testing.T) {
 	fakeClaudeHome(t, "exit 0\n")
 	shortStartRetries(t, 100*time.Millisecond)
-	if err := os.Remove(filepath.Join(os.Getenv("HOME"), "bin", "claude")); err != nil {
+	bin := filepath.Join(os.Getenv("HOME"), "bin")
+	if err := os.Remove(filepath.Join(bin, "claude")); err != nil {
 		t.Fatal(err)
 	}
-	// The launcher's shell keeps /usr/bin and /bin (fakeClaudeHome), where a system-wide install (npm install -g with
-	// the distribution's node) puts claude: there nothing is missing, and the send would run the real one (#6257).
+	// Nothing on PATH but the fake's emptied directory and the shells the launcher runs in. /usr/bin and /bin hold a
+	// claude wherever it is installed system-wide (npm install -g with the distribution's node), and macOS's login PATH
+	// may hold Homebrew's: this test would run that real one, with the machine's own credentials (#6257). So it fails,
+	// never skips or runs it, when a claude is still found, here or by the launcher's own shell.
+	shells := t.TempDir()
+	for _, name := range []string{"zsh", "bash", "sh"} {
+		if p, err := exec.LookPath(name); err == nil {
+			if err := os.Symlink(p, filepath.Join(shells, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+shells)
 	if p, err := exec.LookPath("claude"); err == nil {
-		t.Skipf("this machine's own claude is on the launcher's PATH: %s", p)
+		t.Fatalf("a claude is on the test's PATH (%s): this test must never run a real one", p)
+	}
+	if out, _ := loginShell(context.Background(), "command -v claude").Output(); len(strings.TrimSpace(string(out))) > 0 {
+		t.Fatalf("the launcher's shell finds a claude (%s): this test must never run a real one", strings.TrimSpace(string(out)))
 	}
 	n := codexTestNode(t)
 	withFakeHub(t, n)
@@ -76,7 +91,8 @@ func TestAssistantSendSaysTheCommandIsMissing(t *testing.T) {
 		t.Fatal("a launcher whose command is missing answered ok")
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, "没有启动起来") || !strings.Contains(msg, "command not found") || strings.Contains(msg, "file already closed") {
+	missing := strings.Contains(msg, "command not found: claude") || strings.Contains(msg, "claude: command not found")
+	if !strings.Contains(msg, "没有启动起来") || !missing || strings.Contains(msg, "file already closed") {
 		t.Fatalf("error: %q", msg)
 	}
 	// Coded, so the app is told Claude Code is missing on that machine (docs/assistant/onboarding.md 4.6); nothing was delivered.
