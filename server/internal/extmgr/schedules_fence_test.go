@@ -248,11 +248,14 @@ func TestScheduleRunLeaseExpiredBeforeStartReclaimedNoOverlap(t *testing.T) {
 func TestScheduleRunCallDeadlineEndsBeforeLease(t *testing.T) {
 	h, _ := extensionTestHub(t)
 	h.opts.Timezone = func() string { return "UTC" }
-	s, mem, _ := newTestScheduleScheduler(t, h)
+	s, mem, clk := newTestScheduleScheduler(t, h)
 	const id = "sched-b1-deadline"
 	key := bindScheduleFixture(t, h, s, id,
 		`[{"id":"job","title":"Job","every_minutes":5}]`, scheduleRunFixtureOpts{})
-	forceMemScheduleNextDue(mem, key, time.Now().Add(-time.Second))
+	// The scheduler and mem store share the frozen clock from newTestScheduleScheduler; the due
+	// instant must be set on that clock, not the real wall clock, or the row is never due once
+	// real time passes the frozen instant and runDue claims nothing.
+	forceMemScheduleNextDue(mem, key, clk.now().Add(-time.Second))
 
 	rem := &scheduleRemainingStore{scheduleStore: mem, remaining: scheduleLeaseMargin + 300*time.Millisecond}
 	s.setStore(rem)
@@ -302,11 +305,12 @@ func TestScheduleRunCallDeadlineEndsBeforeLease(t *testing.T) {
 // interrupted without calling.
 func TestScheduleRunStartRemainingBelowMarginMakesNoCall(t *testing.T) {
 	h, _ := extensionTestHub(t)
-	s, mem, _ := newTestScheduleScheduler(t, h)
+	s, mem, clk := newTestScheduleScheduler(t, h)
 	const id = "sched-b1-margin"
 	key := bindScheduleFixture(t, h, s, id,
 		`[{"id":"job","title":"Job","every_minutes":5}]`, scheduleRunFixtureOpts{})
-	forceMemScheduleNextDue(mem, key, time.Now().Add(-time.Second))
+	// Use the scheduler's frozen clock (shared with the mem store), as in the deadline test.
+	forceMemScheduleNextDue(mem, key, clk.now().Add(-time.Second))
 
 	rem := &scheduleRemainingStore{scheduleStore: mem, remaining: scheduleLeaseMargin - time.Millisecond}
 	s.setStore(rem)

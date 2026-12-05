@@ -1606,7 +1606,7 @@ func TestScheduleRunUpgradeDropInReconcileWindowMakesNoCall(t *testing.T) {
 func TestScheduleRunRenameInReconcileWindowMakesNoCall(t *testing.T) {
 	h, phone, _ := marketDevices(t)
 	mux := h.routes()
-	s, mem, _ := newTestScheduleScheduler(t, h)
+	s, mem, clk := newTestScheduleScheduler(t, h)
 
 	const oldID = "sched-window-rename-old"
 	const newID = "sched-window-rename-new"
@@ -1725,7 +1725,16 @@ func TestScheduleRunRenameInReconcileWindowMakesNoCall(t *testing.T) {
 	if !jobKnown {
 		t.Fatal("precondition: the stale reconcile job must still be in the map inside the window")
 	}
-	forceMemScheduleNextDue(mem, oldKey, time.Now().Add(-time.Second))
+	// Place the occurrence on the scheduler's frozen clock, which is shared with the mem store,
+	// not the real wall clock. Once real time passes the frozen instant, a real-clock due time is
+	// after s.now() and runDue claims nothing; this regression would then pass without exercising
+	// the rename-window fence at all.
+	forceMemScheduleNextDue(mem, oldKey, clk.now().Add(-time.Second))
+	dueRow := memScheduleRow(t, mem, oldKey)
+	if dueRow.NextDue.IsZero() || dueRow.NextDue.After(clk.now()) {
+		t.Fatalf("precondition: the stale old-id row must be due on the scheduler clock %s, got next_due %s",
+			clk.now().Format(time.RFC3339Nano), dueRow.NextDue.Format(time.RFC3339Nano))
+	}
 
 	var calls atomic.Int32
 	s.call = func(context.Context, *hubExtension, wire.ScheduleRunParams) error {
