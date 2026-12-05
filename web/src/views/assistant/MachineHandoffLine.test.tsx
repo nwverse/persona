@@ -30,8 +30,8 @@ it("keeps one collapsed summary and updates the expanded per-Agent outcomes in p
     expect(host.querySelector("details, summary")).toBeNull();
     expect(header.getAttribute("aria-expanded")).toBe("false");
     expect(header.textContent).toContain("Backup computer");
-    // the per-Agent outcomes mount when the fold opens
-    expect(details.querySelector("[data-handoff-state]")).toBeNull();
+    // folded, the per-Agent outcomes are there but inert
+    expect(details.querySelector("[data-handoff-state]")?.closest("[inert]")).not.toBeNull();
     act(() => header.click());
     expect(details.querySelector("[data-handoff-state=waiting_for_source]")?.textContent).toContain(t("machines-alerts.handoff_waiting"));
 

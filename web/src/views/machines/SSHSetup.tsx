@@ -31,7 +31,8 @@ export function SSHSetup({ open, onToggle, className, ...actions }: SSHSetupActi
       <DisclosureHeader open={open} onToggle={() => onToggle(!open)} className="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-control text-label font-medium text-ink">
         {t("machines-ssh.advanced")}
       </DisclosureHeader>
-      <DisclosureBody open={open}>
+      {/* lazy: the form's own chunk loads only once Advanced is opened */}
+      <DisclosureBody open={open} lazy>
         <OverlayBoundary open={open} onClose={() => onToggle(false)}>
           <Suspense fallback={<div className="pb-3" role="status" aria-label={t("machines-ssh.loading")}><Spinner /></div>}>
             <SSHSetupForm {...actions} />

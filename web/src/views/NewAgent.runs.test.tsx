@@ -130,8 +130,10 @@ describe("New agent's Runs (#8916)", () => {
     expect(document.querySelector('[data-testid="new-agent-model"]')).not.toBeNull();
     expect(document.querySelector(`[aria-label="${t("newagent.add_files")}"]`)).not.toBeNull();
     const content = () => document.getElementById(advancedButton().getAttribute("aria-controls")!);
-    expect(content()).toBeNull();
+    // folded, the fields stay mounted (inert), as they did in the <details> before: what was typed is kept
+    expect(content()?.closest("[inert]")).not.toBeNull();
     const folder = () => [...content()!.querySelectorAll<HTMLInputElement>("input")].find((input) => input.value === "/projects/demo");
+    expect(folder()).toBeDefined();
     await click(advancedButton());
     expect(advancedOpen()).toBe(true);
     expect(folder()).toBeDefined();

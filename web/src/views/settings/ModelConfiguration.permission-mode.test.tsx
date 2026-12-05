@@ -441,7 +441,8 @@ describe("Advanced overrides", () => {
     const advanced = host.querySelector<HTMLElement>('[data-testid="model-config-advanced-overrides"]')!;
     const header = advanced.querySelector<HTMLButtonElement>(":scope > button[aria-expanded]")!;
     expect(header.getAttribute("aria-expanded")).toBe("false");
-    expect(advanced.querySelectorAll("[data-model-purpose]")).toHaveLength(0); // folded, its rows are not mounted
+    // folded, its rows stay mounted but inert
+    expect(advanced.querySelector("[data-model-purpose]")?.closest("[inert]")).not.toBeNull();
     expect(host.querySelector('[data-testid="advanced-configured-count"]')?.textContent).toBe(t("settings-modelconfiguration.advanced_configured", { count: 4 }));
     await act(async () => header.click());
     await flush();

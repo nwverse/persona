@@ -24,14 +24,15 @@ const header = () => host.querySelector<HTMLButtonElement>("[data-section] > but
 const chevron = () => header().querySelector("svg")!;
 
 describe("DisclosureSection", () => {
-  it("keeps its own words on a button, not the browser's <details>, and mounts its body when it opens", () => {
+  it("keeps its own words on a button, not the browser's <details>, and keeps its folded body mounted but inert", () => {
     act(() => root.render(<DisclosureSection data-section="" header="Advanced options"><p data-inside>fields</p></DisclosureSection>));
     expect(host.querySelector("details, summary")).toBeNull();
     expect(header().getAttribute("type")).toBe("button");
     expect(header().getAttribute("aria-expanded")).toBe("false");
     expect(header().textContent).toBe("Advanced options");
     expect(chevron().style.transform).toBe("");
-    expect(host.querySelector("[data-inside]")).toBeNull();
+    // as <details> did: a folded form's fields keep what was typed
+    expect(host.querySelector("[data-inside]")?.closest("[inert]")).not.toBeNull();
     act(() => header().click());
     expect(header().getAttribute("aria-expanded")).toBe("true");
     expect(header().textContent).toBe("Advanced options");
@@ -49,5 +50,12 @@ describe("DisclosureSection", () => {
     expect(header().getAttribute("aria-controls")).toBe("section-body");
     expect(host.querySelector("#section-body [data-inside]")).not.toBeNull();
     expect(header().lastElementChild?.tagName.toLowerCase()).toBe("svg");
+  });
+
+  it("mounts a lazy body only once it opens", () => {
+    act(() => root.render(<DisclosureSection data-section="" lazy header="Output"><p data-inside>long output</p></DisclosureSection>));
+    expect(host.querySelector("[data-inside]")).toBeNull();
+    act(() => header().click());
+    expect(host.querySelector("[data-inside]")?.textContent).toBe("long output");
   });
 });

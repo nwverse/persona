@@ -32,11 +32,13 @@ export function DisclosureHeader({ open, onToggle, children, className, chevron 
   );
 }
 
-/** What a header folds: mounted when it opens (nothing folded turns up in the page's find), and unclipped once still,
- *  so a field's focus ring or a picker's menu inside is not cut off. `className` goes on the box inside. */
-export function DisclosureBody({ open, children, className, id }: { open: boolean; children: ReactNode; className?: string; id?: string }) {
+/** What a header folds, unclipped once still, so a field's focus ring or a picker's menu inside is not cut off.
+ *  Kept mounted while folded (inert), as the browser's own fold kept it: a form's folded fields keep what was typed
+ *  and their own state. `lazy`: mounted only once opened, for a long list or output nobody may open. `className` goes
+ *  on the box inside. */
+export function DisclosureBody({ open, children, className, id, lazy = false }: { open: boolean; children: ReactNode; className?: string; id?: string; lazy?: boolean }) {
   return (
-    <Collapse open={open} lazy unclipped>
+    <Collapse open={open} lazy={lazy} unclipped>
       <div id={id} className={className}>{children}</div>
     </Collapse>
   );
@@ -44,10 +46,12 @@ export function DisclosureBody({ open, children, className, id }: { open: boolea
 
 /** A header and the body it folds, folded at first unless `defaultOpen`. `bodyId` names the body for the header's
  *  aria-controls. */
-export function DisclosureSection({ header, children, defaultOpen = false, id, className, headerClassName, bodyClassName, bodyId, chevron, chevronSize, chevronClassName, testId, headerTestId, ...data }: {
+export function DisclosureSection({ header, children, defaultOpen = false, lazy = false, id, className, headerClassName, bodyClassName, bodyId, chevron, chevronSize, chevronClassName, testId, headerTestId, ...data }: {
   header: ReactNode;
   children: ReactNode;
   defaultOpen?: boolean;
+  /** Mount the body only once opened (DisclosureBody). */
+  lazy?: boolean;
   /** The outer box's id (a page's anchor). */
   id?: string;
   className?: string;
@@ -66,7 +70,7 @@ export function DisclosureSection({ header, children, defaultOpen = false, id, c
       <DisclosureHeader open={open} onToggle={() => setOpen((o) => !o)} className={headerClassName} chevron={chevron} chevronSize={chevronSize} chevronClassName={chevronClassName} controls={bodyId} testId={headerTestId}>
         {header}
       </DisclosureHeader>
-      <DisclosureBody open={open} className={bodyClassName} id={bodyId}>
+      <DisclosureBody open={open} className={bodyClassName} id={bodyId} lazy={lazy}>
         {children}
       </DisclosureBody>
     </div>

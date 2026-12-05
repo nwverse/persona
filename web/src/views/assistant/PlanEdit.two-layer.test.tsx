@@ -62,8 +62,8 @@ describe("Plan Edit two-layer form", () => {
     expect(document.activeElement).toBe(prompt());
     expect(prompt().compareDocumentPosition(advanced()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(advancedOpen()).toBe(false);
-    // folded, the controls are not mounted; the header still says what they hold
-    expect(document.querySelector("#plan-plan-0-cwd")).toBeNull();
+    // folded, the controls stay mounted but inert; the header still says what they hold
+    expect(document.querySelector("#plan-plan-0-cwd")?.closest("[inert]")).not.toBeNull();
     expect(advanced().textContent).toContain("/work/report");
     expect(document.querySelector<HTMLInputElement>("#plan-plan-0-title")!.value).toBe("Write a report");
     expect(document.querySelector<HTMLSelectElement>("#plan-plan-0-machine")!.value).toBe("computer");
