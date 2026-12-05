@@ -3523,8 +3523,10 @@ The owner's status response from `GET /api/v1/extensions/{id}/-/web-bundles/{pag
 automatic reviewer carries `default: true`. Persona uses the owner's Assistant model when it can review in
 isolation, then prefers a configured direct API connection, then a supported Claude Code, Codex or Antigravity
 CLI on the trusted Assistant computer. Every reviewer receives the same sealed evidence and must return a
-verdict from a single turn without tool calls. Antigravity CLI 1.5.24 can still declare its internal
-`manage_task` helper with the agent's tool list empty. A turn that uses it is rejected.
+verdict from a single turn without tool calls. Antigravity CLI can still declare its internal
+`manage_task` helper with the agent's tool list empty, as tracked in
+[google-antigravity/antigravity-cli#1015](https://github.com/google-antigravity/antigravity-cli/issues/1015).
+A turn that uses it is rejected.
 
 An empty `POST` to the same path with `/review` appended starts the automatic review for the current page.
 A JSON body can include a `reviewer` object with `provider` and optional `model` and `effort` overrides. Send

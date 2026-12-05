@@ -173,7 +173,8 @@ func (n *Node) webBundleReviewCommand(ctx context.Context, dir, agent string, re
 		input = agyModelRunInput(string(input))
 		env = webBundleReviewProcessEnv("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
 		env = append(env, "HOME="+home, "USERPROFILE="+home, "XDG_CONFIG_HOME="+filepath.Join(home, ".config"),
-			"XDG_DATA_HOME="+filepath.Join(home, ".local", "share"), "XDG_CACHE_HOME="+filepath.Join(home, ".cache"))
+			"XDG_DATA_HOME="+filepath.Join(home, ".local", "share"), "XDG_CACHE_HOME="+filepath.Join(home, ".cache"),
+			"AGY_CLI_DISABLE_AUTO_UPDATE=true")
 		env = withAgyFileSignIn(env, filepath.Join(home, ".gemini", "antigravity-cli"))
 	}
 	if !filepath.IsAbs(bin) {

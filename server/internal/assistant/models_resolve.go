@@ -427,13 +427,15 @@ func (s *Service) webBundleReviewCatalog(ctx context.Context, fleet webbundlerev
 	machine, trusted := webbundlereview.TrustedMachine(ctx, fleet, s.mainMachine(ctx))
 	directAllowed, lang := s.hello(ctx).WebBundleReviewSelection, s.requestCtxLang(ctx)
 	var launchers []zshrcLaunchers
+	var local zshrcLaunchers
 	if trusted {
-		launchers = slices.DeleteFunc(s.zshrcLaunchers(ctx, false), func(m zshrcLaunchers) bool { return m.MachineID != machine.ID })
+		list := s.zshrcLaunchers(ctx, false)
+		if i := slices.IndexFunc(list, func(m zshrcLaunchers) bool { return m.MachineID == machine.ID }); i >= 0 {
+			local, launchers = list[i], list[i:i+1]
+		}
 	}
 	providers, hidden := s.connectionProviders(ctx, launchers), s.hiddenLaunchers(ctx)
-	claude := slices.ContainsFunc(providers, func(p ModelProvider) bool {
-		return p.ID == "launcher.claude" && slices.Contains(p.Machines, machine.ID)
-	})
+	claude := local.webBundleClaudeLauncher()
 	for _, p := range providers {
 		name, _ := strings.CutPrefix(p.ID, "launcher.")
 		if p.Hidden || slices.Contains(hidden, name) || proto.IsExternalLauncher(name) {
@@ -456,7 +458,8 @@ func (s *Service) webBundleReviewCatalog(ctx context.Context, fleet webbundlerev
 		case trusted && p.Kind == "launcher":
 			agent := cmp.Or(p.Agent, "claude")
 			switch {
-			case agent == "claude" && claude && (name == "claude" || p.Source == "persona" && s.launcherScopeErr(ctx, machine.ID, name) == nil),
+			case agent == "claude" && name == "claude" && p.Source == "builtin" && claude,
+				agent == "claude" && p.Source == "persona" && (claude || local.ClaudeVersion != "") && s.launcherScopeErr(ctx, machine.ID, name) == nil,
 				machine.WebBundleReviewModels && (name == "codex" || name == "agy") && agent == name &&
 					slices.Contains(p.modelRunMachines, machine.ID):
 				catalog.Offer(option, false, func(b extwire.WebBundleReviewerSelection) (wireids.MachineID, webbundlereview.Run, error) {
@@ -466,6 +469,17 @@ func (s *Service) webBundleReviewCatalog(ctx context.Context, fleet webbundlerev
 		}
 	}
 	return catalog
+}
+
+// A runtime can offer a launcher named claude even when the computer has the
+// real CLI installed. The plain choice must refer to the local launcher.
+func (m zshrcLaunchers) webBundleClaudeLauncher() bool {
+	for _, l := range m.Launchers {
+		if l.Name == "claude" {
+			return !l.RemoteAgent && cmp.Or(l.Agent, "claude") == "claude" && !runtimeSource(l.Source)
+		}
+	}
+	return m.ClaudeVersion != ""
 }
 
 // purposeModel is purpose id's model, resolved at the start of every request.

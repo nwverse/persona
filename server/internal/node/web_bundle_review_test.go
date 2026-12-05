@@ -150,7 +150,8 @@ cp models.json ` + settings
 			} else {
 				stream = agyReviewStream(verdict, "")
 				flags = []string{"--agent", agyModelRunAgentName, "--disable-slash-commands", "--settings", "stream-json"}
-				instrument = `cp settings.json ` + settings + `
+				instrument = `test "$AGY_CLI_DISABLE_AUTO_UPDATE" = true
+cp settings.json ` + settings + `
 cat .agents/agents/persona-model-run/agent.md >> ` + settings + `
 printf '%s' "$HOME" > ` + home
 			}
