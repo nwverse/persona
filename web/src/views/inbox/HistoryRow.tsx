@@ -40,8 +40,10 @@ export function linkLabel(link: UnifiedNotificationLink): string {
 }
 
 export function itemTitle(item: UnifiedNotificationItem): string {
-  // a permission card says what it is about in the owner's words, not the tool's name (#23839)
-  if (item.interactionKind === "permission") {
+  // A permission card says what it is about in the owner's words, not the tool's name (#23839). Words someone wrote
+  // about this very card win: the sentence the hub will send with it (#20160), today the card's own header. The table
+  // only stands in for a bare tool name. iPhone orders them the same way (#23884).
+  if (item.interactionKind === "permission" && (!item.title?.trim() || item.title.trim() === item.toolName?.trim())) {
     const words = permissionTitle({ toolName: item.toolName, command: item.toolCommand });
     if (words) return words;
   }
@@ -156,7 +158,7 @@ const TIME = "shrink-0 text-submeta tabular-nums text-ink-3 sm:order-last";
 const CHEVRON = "shrink-0 text-ink-3 sm:order-last";
 
 /** The row's shell: the whole row opens what the record says (the details panel), and carries its menu. */
-function RowFrame({ item, tone, focused, indent, onOpen, children }: { item: UnifiedNotificationItem; tone: HistoryTone; focused: boolean; indent?: boolean; onOpen: (item: UnifiedNotificationItem) => void; children: ReactNode }) {
+function RowFrame({ item, tone, focused, selected, indent, onOpen, children }: { item: UnifiedNotificationItem; tone: HistoryTone; focused: boolean; selected?: boolean; indent?: boolean; onOpen: (item: UnifiedNotificationItem) => void; children: ReactNode }) {
   const [menu, setMenu] = useState<MenuAt | null>(null);
   const items = linkItems(item);
   return (
@@ -165,10 +167,13 @@ function RowFrame({ item, tone, focused, indent, onOpen, children }: { item: Uni
       data-notification-kind={item.kind}
       data-notification-tone={tone}
       data-notification-focused={focused || undefined}
+      data-notification-selected={selected || undefined}
       tabIndex={focused ? -1 : undefined}
       className={cx(
-        "group/row relative flex min-w-0 items-center transition-colors duration-150 hover:bg-hover/40",
-        indent && "bg-inset",
+        "group/row relative flex min-w-0 items-center transition-colors duration-150",
+        // the row whose details are on show stays marked while the panel is open (as the Inbox list marks its open item)
+        selected ? "bg-accent/10" : "hover:bg-hover/40",
+        indent && !selected && "bg-inset",
         focused && "ring-2 ring-accent ring-inset",
       )}
       {...(items.length ? contextMenuProps((at) => setMenu(at)) : {})}
@@ -176,6 +181,7 @@ function RowFrame({ item, tone, focused, indent, onOpen, children }: { item: Uni
       <button
         type="button"
         data-notification-open
+        aria-current={selected ? "true" : undefined}
         onClick={() => onOpen(item)}
         className={cx(ROW, indent ? "pl-13" : "pl-3", "text-left focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-inset")}
       >
@@ -238,10 +244,10 @@ function RowWords({ item, tone, showTime, indent }: { item: UnifiedNotificationI
 
 /** One record. `showTime`: today's rows say how long ago; an earlier day's sit under its date heading and keep the
  *  exact time for the menu (P1 of the 2026-12-06 redesign). */
-export function HistoryRow({ item, focused, showTime, indent, onOpen }: { item: UnifiedNotificationItem; focused: boolean; showTime: boolean; indent?: boolean; onOpen: (item: UnifiedNotificationItem) => void }) {
+export function HistoryRow({ item, focused, selected, showTime, indent, onOpen }: { item: UnifiedNotificationItem; focused: boolean; selected?: boolean; showTime: boolean; indent?: boolean; onOpen: (item: UnifiedNotificationItem) => void }) {
   const tone = historyTone(item);
   return (
-    <RowFrame item={item} tone={tone} focused={focused} indent={indent} onOpen={onOpen}>
+    <RowFrame item={item} tone={tone} focused={focused} selected={selected} indent={indent} onOpen={onOpen}>
       {!indent && <Tile tone={tone} icon={itemIcon(item)} />}
       <RowWords item={item} tone={tone} showTime={showTime} indent={indent} />
     </RowFrame>
@@ -249,7 +255,7 @@ export function HistoryRow({ item, focused, showTime, indent, onOpen }: { item: 
 }
 
 /** A run of one scheduled task's routine successes (newest first): one row that opens in place onto each run. */
-export function HistoryRunRow({ id, items, focus, showTime, defaultOpen, onOpen }: { id: string; items: UnifiedNotificationItem[]; focus?: string; showTime: boolean; defaultOpen: boolean; onOpen: (item: UnifiedNotificationItem) => void }) {
+export function HistoryRunRow({ id, items, focus, selected, showTime, defaultOpen, onOpen }: { id: string; items: UnifiedNotificationItem[]; focus?: string; selected?: string; showTime: boolean; defaultOpen: boolean; onOpen: (item: UnifiedNotificationItem) => void }) {
   const [open, setOpen] = useState(defaultOpen);
   const first = items[0];
   const panel = `${id}-runs`;
@@ -281,7 +287,7 @@ export function HistoryRunRow({ id, items, focus, showTime, defaultOpen, onOpen 
       <Collapse open={open} lazy>
         <div id={panel} className="divide-y divide-line border-t border-line">
           {items.map((item) => (
-            <HistoryRow key={item.id} item={item} focused={item.id === focus} showTime={showTime} indent onOpen={onOpen} />
+            <HistoryRow key={item.id} item={item} focused={item.id === focus} selected={item.id === selected} showTime={showTime} indent onOpen={onOpen} />
           ))}
         </div>
       </Collapse>

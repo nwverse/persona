@@ -2,7 +2,7 @@
 
 What a permission card says it is about, in the owner's words, on every client: "Add an event to your calendar"
 instead of "Bash · ol POST /calendar/events '{"summary":"…"}'" (the Inbox History redesign of 2026-12-06, web #23839,
-iPhone #23025). The Inbox History tab serves everyone using the Inbox, not only people who read shell commands.
+iPhone #23884). The Inbox History tab serves everyone using the Inbox, not only people who read shell commands.
 
 **This is a client-side stopgap.** A card should arrive from the hub with one sentence saying what it asks for, the
 way every other piece of shared product truth does (`docs/architecture/server-first-logic.md`; the hub-sent summary is
@@ -24,4 +24,8 @@ table, so they at least say the same thing. Nothing here guesses: an action the 
   values the key's text takes.
 - Each client holds the words themselves, in its own localization style and in `en`, `zh-Hans` and `ja`
   (`docs/protocol/i18n.md`). The table pins which key an input picks, not the letters.
-- Replayed by `web/src/lib/permission-title.test.ts`; iPhone replays it in #23025.
+- **What the table is for**: a card that names only a tool and a command. Words written about this very card win over
+  it, on every client: the sentence the hub will send with the card (#20160) first, then this table, then the client's
+  own title. The web keeps that order as "the table only stands in for a bare tool name"
+  (`web/src/views/inbox/HistoryRow.tsx`, `itemTitle`).
+- Replayed by `web/src/lib/permission-title.test.ts`; iPhone replays it in #23884.

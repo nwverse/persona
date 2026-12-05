@@ -1234,7 +1234,9 @@ where something needs you.
 - **A card says what it is about (#23839)**: a permission card's row and its details say the action in the owner's words -- "Add an
   event to your calendar", not "ol POST /calendar/events '{"summary":"..."}'" -- for the few actions Persona takes on your behalf;
   anything else falls back to the command, which is true of any of them. The words come from a table the clients share
-  (`spec/fixtures/permission-title/cases.json`, web `web/src/lib/permission-title.ts`, iPhone #23025) and nothing there guesses.
+  (`spec/fixtures/permission-title/cases.json`, web `web/src/lib/permission-title.ts`, iPhone #23884) and nothing there guesses.
+  Words written about the card itself win over the table, in the same order on every client: the sentence the hub will send with
+  the card (#20160), then the table, then the client's own title.
   This is a stopgap: a card should arrive from the hub with one sentence saying what it asks for (#20160), the way shared product
   truth does (`docs/architecture/server-first-logic.md`). The card itself, as it came, stays in the details panel.
 - **Details without leaving the list (#23839)**: a row opens what the record says — a panel at the right of the list on

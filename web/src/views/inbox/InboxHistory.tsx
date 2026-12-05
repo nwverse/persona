@@ -305,9 +305,9 @@ function HistoryPanel({ scope, focus, reload }: { scope: number; focus?: string;
                 <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
                   {day.entries.map((entry) =>
                     entry.kind === "row" ? (
-                      <HistoryRow key={entry.item.id} item={entry.item} focused={entry.item.id === target?.id} showTime={day.today} onOpen={(i) => setOpenId(i.id)} />
+                      <HistoryRow key={entry.item.id} item={entry.item} focused={entry.item.id === target?.id} selected={entry.item.id === openId} showTime={day.today} onOpen={(i) => setOpenId(i.id)} />
                     ) : (
-                      <HistoryRunRow key={entry.id} id={entry.id} items={entry.items} focus={target?.id} showTime={day.today} defaultOpen={openRun === entry.id} onOpen={(i) => setOpenId(i.id)} />
+                      <HistoryRunRow key={entry.id} id={entry.id} items={entry.items} focus={target?.id} selected={openId} showTime={day.today} defaultOpen={openRun === entry.id} onOpen={(i) => setOpenId(i.id)} />
                     ),
                   )}
                 </div>

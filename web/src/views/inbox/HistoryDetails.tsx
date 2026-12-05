@@ -96,11 +96,14 @@ function Ways({ item, onClose }: { item: UnifiedNotificationItem; onClose: () =>
 }
 
 function Body({ item }: { item: UnifiedNotificationItem }) {
-  const words = item.outcomeText && item.answers?.length ? undefined : item.summary || item.outcomeText;
+  const said = item.summary || item.outcomeText;
+  // Not the same words twice. A card's summary is read out of what it asked (the command, the path, the prompt), so
+  // the card as it came says it again right below; the answers say the outcome again the same way.
+  const words = (item.outcomeText && item.answers?.length) || (item.summary && item.raw) ? undefined : said;
   return (
     <div className="flex min-w-0 flex-col gap-3.5">
       <Facts item={item} />
-      {words && <p className="min-w-0 break-words text-meta text-ink">{words}</p>}
+      {words && <p data-history-said className="min-w-0 break-words text-meta text-ink">{words}</p>}
       <Answers item={item} />
       {item.raw && <Raw raw={item.raw} />}
     </div>
@@ -116,7 +119,7 @@ export function HistoryDetails({ item, onClose }: { item: UnifiedNotificationIte
   const head = (
     <span className="flex min-w-0 items-center gap-2.5">
       <Tile tone={tone} icon="history" />
-      <span className="min-w-0 flex-1 break-words text-card-title font-semibold text-ink">{title}</span>
+      <span className="line-clamp-2 min-w-0 flex-1 break-words text-card-title font-semibold text-ink">{title}</span>
       {word && <span data-history-state className={cx("shrink-0 rounded-chip bg-field px-1.5 py-0.5 text-label", tone === "failed" ? "text-red" : tone === "ok" ? "text-green" : "text-ink-3")}>{word}</span>}
     </span>
   );
@@ -135,7 +138,8 @@ export function HistoryDetails({ item, onClose }: { item: UnifiedNotificationIte
       aria-label={t("notifications.details_label")}
       className="absolute inset-y-0 right-0 z-20 flex w-95 flex-col border-l border-line bg-surface shadow-overlay"
     >
-      <header className="flex shrink-0 items-start gap-2 border-b border-line py-3 pr-2.5 pl-4">
+      {/* a page's top bar, by the one rule every header keeps: 56 px, px-3 (views/page-top-bar.lint.test.ts) */}
+      <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3">
         {head}
         <IconButton icon="x" label={t("common.close")} size={28} iconSize={15} onClick={onClose} />
       </header>

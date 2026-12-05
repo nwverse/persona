@@ -360,6 +360,35 @@ describe("Inbox History tab", () => {
         resolved_at: ago(39 * MIN),
         resolution: { allow: true },
       },
+      {
+        interaction: {
+          id: "ix_cmd",
+          kind: "permission",
+          machine_id: "mac-1",
+          session_id: "chat-main",
+          tool_name: "Bash",
+          tool_input: { command: "npm test" },
+          created_at: ago(55 * MIN),
+        },
+        status: "resolved",
+        resolved_at: ago(54 * MIN),
+        resolution: { allow: false },
+      },
+      {
+        interaction: {
+          id: "ix_own",
+          kind: "permission",
+          machine_id: "mac-1",
+          session_id: "chat-main",
+          tool_name: "todo_complete",
+          questions: [{ header: "Close the storage rollout to-do?" }],
+          tool_input: { id: "td_43" },
+          created_at: ago(50 * MIN),
+        },
+        status: "resolved",
+        resolved_at: ago(49 * MIN),
+        resolution: { allow: true },
+      },
     ];
     apiMock.mockImplementation(async (path: string) => {
       if (path.startsWith("/assistant/notifications")) return { notifications: [] };
@@ -378,12 +407,30 @@ describe("Inbox History tab", () => {
     expect(host.querySelector('[data-notification-row="ix:ix_perm"]')!.textContent).toContain(t("notifications.permission_todo_complete"));
     expect(host.querySelector('[data-notification-row="ix:ix_perm"]')!.textContent).not.toContain("todo_complete");
 
+    // words written about this card win over the table, as on iPhone (#23884): the hub's own sentence will come the
+    // same way (#20160). Only a bare tool name is stood in for.
+    const own = host.querySelector('[data-notification-row="ix:ix_own"]')!;
+    expect(own.textContent).toContain("Close the storage rollout to-do?");
+    expect(own.textContent).not.toContain(t("notifications.permission_todo_complete"));
+
+    // the row whose details are on show stays marked while the panel is open
+    expect(host.querySelector('[data-notification-row="ix:ix_perm"]')!.dataset.notificationSelected).toBe("true");
+    expect(host.querySelector('[data-notification-row="ix:ix_own"]')!.dataset.notificationSelected).toBeUndefined();
+
     const panel = host.querySelector<HTMLElement>("[data-history-details]")!;
     expect(panel.querySelector("[data-history-raw]")?.textContent).toBe('todo_complete\n{\n  "id": "td_42"\n}');
+
     expect(panel.querySelector(`button[aria-label="${t("notifications.details_copy")}"]`)).not.toBeNull();
     // a permission card answers no question, so where it stands is a fact of its own
     expect(panel.querySelector("[data-history-facts]")?.textContent).toContain(t("notifications.outcome_allowed"));
     expect(panel.querySelector("[data-history-answers]")).toBeNull();
+    // the command is in the card as it came: the panel does not also say it as the record's summary
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-notification-row="ix:ix_cmd"] [data-notification-open]')!.click();
+    });
+    const shown = host.querySelector<HTMLElement>("[data-history-details]")!;
+    expect(shown.querySelector("[data-history-raw]")?.textContent).toContain("npm test");
+    expect(shown.querySelector("[data-history-said]")).toBeNull();
   });
 
   it("opens the merged row that holds the record a link names", async () => {
