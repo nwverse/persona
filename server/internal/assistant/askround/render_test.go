@@ -28,6 +28,16 @@ func TestRenderAnswerGoldens(t *testing.T) {
 	}))
 	answerGolden(t, "assistant_snapshot.asked", prompts.RenderSnapshot(prompts.Snapshot{Now: at, Zone: "UTC",
 		Asked: []prompts.SnapshotAsked{{TodoID: "todo_ask_0a1b2c", Question: "Merge the release PR now?", At: at.Add(-3 * time.Hour)}}}))
+	answerGolden(t, "ask_todo.tool_result_default_later", prompts.RenderQuestionMovedToTodo(prompts.QuestionMovedToTodo{
+		TodoID: "todo_ask_0a1b2c", Title: "Merge the release PR now?", DefaultAt: "11-08 21:04",
+	}))
+	answerGolden(t, "ask_todo.tool_result_overdue", prompts.RenderQuestionMovedToTodo(prompts.QuestionMovedToTodo{
+		TodoID: "todo_ask_0a1b2c", Title: "Merge the release PR now?", Overdue: true,
+	}))
+	answerGolden(t, "ask_todo.tool_result_defaulted", prompts.RenderQuestionDefaulted(prompts.QuestionDefaulted{
+		Deadline: "11-08 16:04", TodoID: "todo_ask_0a1b2c",
+		Choices: []prompts.AskTodoChoice{{Question: "Merge the release PR now?", Choice: "Merge"}},
+	}))
 	plain := func(s string) string { return s }
 	question := "Merge the release PR now?"
 	answerGolden(t, "ask_todo.answer_manual", askround.RenderAnswer(prompts.AskTodoAnswer{

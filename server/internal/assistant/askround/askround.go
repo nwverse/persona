@@ -117,6 +117,26 @@ func DecisionTodo(ix proto.Interaction, r proto.Resolution, status string) (wire
 	return ix.TodoID, true
 }
 
+// ObserveRun reads an answer's originating run and reports a read failure without allowing delivery to continue.
+func ObserveRun(id string, read func() (*db.TodoRun, error), logf func(string, ...any)) (*db.TodoRun, bool) {
+	run, err := read()
+	if err != nil {
+		if logf != nil {
+			logf("ask_user to-do %s: read the answer's run: %v", id, err)
+		}
+		return nil, false
+	}
+	return run, true
+}
+
+// FirstRun prefers an explicitly observed run and otherwise uses the run persisted with the answer claim.
+func FirstRun(runs []*db.TodoRun, claimed *db.TodoRun) *db.TodoRun {
+	if len(runs) > 0 {
+		return runs[0]
+	}
+	return claimed
+}
+
 // OwnerDoneEdit constructs an owner close bound to the run observed before an asynchronous boundary.
 func OwnerDoneEdit(reason string, run *db.TodoRun) db.TodoEdit {
 	done := true
@@ -129,6 +149,26 @@ func OwnerDone(ensure func() error, edit func(db.TodoEdit) error, reason string,
 		return err
 	}
 	return edit(OwnerDoneEdit(reason, run))
+}
+
+// RunAware reports whether a store exposes reopen/run identity.
+func RunAware(store any) bool {
+	_, ok := store.(interface {
+		ReadTodoRun(context.Context, string) (db.TodoRun, error)
+	})
+	return ok
+}
+
+// Close applies a claimed run to an owner close and reports failures with the same diagnostic as direct callers.
+func Close(id string, claimed *db.TodoRun, runAware bool, done func(*db.TodoRun) error, logf func(string, ...any)) error {
+	err := db.ErrTodoRunChanged
+	if !runAware || claimed != nil {
+		err = done(claimed)
+	}
+	if err != nil && logf != nil {
+		logf("ask_user to-do %s: close: %v", id, err)
+	}
+	return err
 }
 
 // FinishAnswer records an answer, closes its observed round, and only then settles its delivery claim. A refused close

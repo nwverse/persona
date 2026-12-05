@@ -13,7 +13,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -411,15 +410,6 @@ func TestAskTodoWithoutDeadlineWaits(t *testing.T) {
 	if got := e.told("c1x1x1"); len(got) != 0 {
 		t.Fatalf("told %q", got)
 	}
-}
-
-func TestGoldenDecisionDeadline(t *testing.T) {
-	golden(t, "ask_todo.tool_result_default_later", prompts.RenderQuestionMovedToTodo(prompts.QuestionMovedToTodo{TodoID: "todo_ask_0a1b2c",
-		Title: "Merge the release PR now?", DefaultAt: "11-08 21:04"}))
-	golden(t, "ask_todo.tool_result_overdue", prompts.RenderQuestionMovedToTodo(prompts.QuestionMovedToTodo{TodoID: "todo_ask_0a1b2c",
-		Title: "Merge the release PR now?", Overdue: true}))
-	golden(t, "ask_todo.tool_result_defaulted", prompts.RenderQuestionDefaulted(prompts.QuestionDefaulted{Deadline: "11-08 16:04",
-		TodoID: "todo_ask_0a1b2c", Choices: []prompts.AskTodoChoice{{Question: "Merge the release PR now?", Choice: "Merge"}}}))
 }
 
 // The owner answering the decision's card with a choice of their own ends its deadline, even when that answer did not

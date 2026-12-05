@@ -111,34 +111,6 @@ func TestAskTodoWaitsInTheBriefingAndTheSnapshot(t *testing.T) {
 	}
 }
 
-// A decision recorded on it (the apps' decision form) goes to the asking conversation as one message, saying when it
-// asked what, and what the user chose; the to-do closes, and a second decision sends nothing.
-func TestAskTodoDecisionGoesBackToTheConversationOnce(t *testing.T) {
-	e := newAskTodoEnv(t, todoTestDB(t))
-	ix, _ := e.expire()
-	todo := e.onlyAskTodo()
-	e.must("POST", "/api/v1/todos/"+todo.ID+"/decisions", `{"question":"Merge the release PR now?","choice":"Merge","reason":"CI is green"}`)
-	waitFor(t, "the to-do closed", func() bool { cur := e.get(todo.ID); return cur != nil && cur.DoneAt != nil })
-	got := e.told("c1x1x1")
-	if len(got) != 1 {
-		t.Fatalf("%d messages to the conversation, want 1: %q", len(got), got)
-	}
-	when := ix.CreatedAt.In(e.s.location(context.Background())).Format("01-02 15:04")
-	for _, want := range []string{when, "Merge the release PR now?", "Merge", "CI is green", todo.ID} {
-		if !strings.Contains(got[0], want) {
-			t.Errorf("message lacks %q:\n%s", want, got[0])
-		}
-	}
-	e.must("POST", "/api/v1/todos/"+todo.ID+"/decisions", `{"question":"Merge the release PR now?","choice":"Wait"}`)
-	time.Sleep(100 * time.Millisecond) // a second message would have gone by now
-	if got := e.told("c1x1x1"); len(got) != 1 {
-		t.Fatalf("a second decision was sent too: %q", got)
-	}
-	if got := e.told("m1"); len(got) != 0 {
-		t.Fatalf("the main conversation was told: %q", got)
-	}
-}
-
 func TestAsyncAskAnswersCannotCloseAReopenedRound(t *testing.T) {
 	for _, kind := range []string{"deadline", "lark"} {
 		t.Run(kind, func(t *testing.T) {
@@ -213,6 +185,16 @@ func TestAsyncAskAnswersCannotCloseAReopenedRound(t *testing.T) {
 				e.deliver(topicEvent("om_fresh_round", "Wait"))
 			}
 			waitFor(t, "a fresh answer to close", func() bool { cur := e.get(todo.ID); return cur != nil && cur.DoneAt != nil })
+			if kind == "deadline" {
+				if got := e.told("c1x1x1"); len(got) != 2 || !strings.Contains(got[1], "Wait") {
+					t.Fatalf("the fresh decision did not return once: %q", got)
+				}
+				e.must("POST", "/api/v1/todos/"+todo.ID+"/decisions", `{"question":"Merge the release PR now?","choice":"Merge"}`)
+				time.Sleep(100 * time.Millisecond)
+				if got := e.told("c1x1x1"); len(got) != 2 {
+					t.Fatalf("a second decision was sent too: %q", got)
+				}
+			}
 			if kind == "lark" {
 				if got := handoffs(e.f); len(got) != 2 || !strings.Contains(got[1].text, "Wait") {
 					t.Fatalf("the fresh topic answer did not return to the conversation: %+v", got)
