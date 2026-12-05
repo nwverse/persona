@@ -217,9 +217,10 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     if (!streamActive) setSpiedCategory(null);
   }, [streamActive]);
 
+  const pinAssistantManager = effectiveAssistantScoped || streamActive;
   useLayoutEffect(() => {
-    if (effectiveAssistantScoped || streamActive) return pinManagerAt(ASSISTANT_PREFIXES, manager);
-  }, [effectiveAssistantScoped, streamActive, manager]);
+    if (pinAssistantManager) return pinManagerAt(ASSISTANT_PREFIXES, manager);
+  }, [pinAssistantManager, manager]);
 
   useLayoutEffect(() => {
     const host = scroller.current;
@@ -300,6 +301,7 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     if (streamActive && !opts?.sub && !opts?.view) {
       const to = buildV2Href(cat, opts?.anchor ? { anchor: opts.anchor } : undefined);
       history.replaceState(categoryState(history.state), "", BASE + to);
+      setLoc(readLoc());
       setSpiedCategory(cat);
       streamApiRef.current?.jumpTo(cat, opts?.anchor ? () => setScrollAnchor(opts.anchor!) : undefined);
       return;
@@ -513,8 +515,9 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
   const handleSpyCategory = (cat: V2CategoryId) => {
     setSpiedCategory(cat);
     const to = buildV2Href(cat);
-    if (stripBase(location.pathname) + location.search + location.hash !== to) {
+    if (stripBase(location.pathname) + location.search !== to) {
       history.replaceState(categoryState(history.state), "", BASE + to);
+      setLoc(readLoc());
     }
   };
 

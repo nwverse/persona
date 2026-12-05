@@ -454,4 +454,73 @@ describe("Settings v2 shell behavior", () => {
     expect(host.querySelector('[data-settings-v2-stream-section="shortcuts"]')?.getAttribute("data-settings-v2-mounted")).toBe("true");
     expect(host.querySelector('[data-settings-v2-tab="shortcuts"]')?.getAttribute("aria-current")).toBe("page");
   });
+
+  it("keeps rendered category, page title, sidebar selection, and URL in sync when returning from continuous scroll to paginated mode", async () => {
+    history.replaceState(null, "", "/settings?tab=appearance");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+
+    // Switch to continuous-scroll mode from Appearance.
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-settings-scroll-mode-toggle]")!.click());
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+    expect(host.querySelector("[data-settings-v2-stream]")).not.toBeNull();
+
+    // 1. Jump to Shortcuts via sidebar click, then switch back to paginated mode.
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-settings-v2-tab="shortcuts"]')!.click());
+    await flush();
+    expect(location.search).toBe("?tab=shortcuts");
+
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-settings-scroll-mode-toggle]")!.click());
+    await flush();
+    expect(host.querySelector("[data-settings-v2-stream]")).toBeNull();
+    expect(location.search).toBe("?tab=shortcuts");
+    expect(host.querySelector("[data-settings-page-title]")?.textContent).toBe("Shortcuts");
+    expect(host.querySelector('[data-settings-row="shortcuts-all"]')).not.toBeNull();
+    expect(host.querySelector('[data-settings-v2-tab="shortcuts"]')?.getAttribute("aria-current")).toBe("page");
+
+    // 2. Re-enter continuous-scroll mode, trigger scroll-spy onto Memory, and switch back to paginated mode.
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-settings-scroll-mode-toggle]")!.click());
+    await flush();
+    const scroller = host.querySelector<HTMLElement>('[role="region"]')!;
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 800 });
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 4000 });
+    Object.defineProperty(scroller, "scrollTop", { configurable: true, writable: true, value: 1200 });
+    vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue({ top: 0, bottom: 800, left: 0, right: 1000, width: 1000, height: 800, x: 0, y: 0, toJSON: () => ({}) });
+
+    const sections = [...host.querySelectorAll<HTMLElement>("[data-settings-v2-stream-section]")];
+    const memoryIndex = sections.findIndex((el) => el.dataset.settingsV2StreamSection === "memory");
+    sections.forEach((el, idx) => {
+      const top = idx <= memoryIndex ? -200 + idx * 40 : 400 + idx * 100;
+      vi.spyOn(el, "getBoundingClientRect").mockReturnValue({ top, bottom: top + 200, left: 0, right: 700, width: 700, height: 200, x: 0, y: top, toJSON: () => ({}) });
+    });
+
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(performance.now());
+      return 1;
+    });
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 2000);
+    await act(async () => {
+      scroller.dispatchEvent(new Event("scroll"));
+    });
+    await flush();
+    rafSpy.mockRestore();
+    nowSpy.mockRestore();
+
+    expect(location.search).toBe("?tab=memory");
+    expect(host.querySelector('[data-settings-v2-tab="memory"]')?.getAttribute("aria-current")).toBe("page");
+
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-settings-scroll-mode-toggle]")!.click());
+    await flush();
+    expect(host.querySelector("[data-settings-v2-stream]")).toBeNull();
+    expect(location.search).toBe("?tab=memory");
+    expect(host.querySelector("[data-settings-page-title]")?.textContent).toBe("Memory");
+    expect(host.querySelector('[data-settings-v2-tab="memory"]')?.getAttribute("aria-current")).toBe("page");
+  });
 });
