@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -91,11 +92,11 @@ func TestTimelineImportanceTurnSettledGatingCachingAndEvent(t *testing.T) {
 			return ai.Reply{Text: `{"marks":["decision","error"],"reason":"User locked in Hotel A and $800 budget."}`}, nil
 		},
 	}
-	s.setTimelineImportanceChat(stub)
+	s.viewsComp().SetTimelineImportanceChat(stub)
 
 	// 1. Toggle OFF: zero model calls.
-	s.timelineImportanceTurnSettled(ctx, "server", "asst-1")
-	s.waitTimelineImportance()
+	s.viewsComp().TimelineImportanceTurnSettled(ctx, "server", "asst-1")
+	s.viewsComp().WaitTimelineImportance()
 	if stub.callCount() != 0 {
 		t.Fatalf("expected 0 model calls when toggle is off, got %d", stub.callCount())
 	}
@@ -107,15 +108,15 @@ func TestTimelineImportanceTurnSettledGatingCachingAndEvent(t *testing.T) {
 	}
 
 	// 2. Agent session (non-Assistant): Phase A skips model calls.
-	s.timelineImportanceTurnSettled(ctx, "server", "agent-1")
-	s.waitTimelineImportance()
+	s.viewsComp().TimelineImportanceTurnSettled(ctx, "server", "agent-1")
+	s.viewsComp().WaitTimelineImportance()
 	if stub.callCount() != 0 {
 		t.Fatalf("expected 0 model calls for coding agent session in Phase A, got %d", stub.callCount())
 	}
 
 	// 3. Assistant session settled: calls model once, persists decision (filtering out "error").
-	s.timelineImportanceTurnSettled(ctx, "server", "asst-1")
-	s.waitTimelineImportance()
+	s.viewsComp().TimelineImportanceTurnSettled(ctx, "server", "asst-1")
+	s.viewsComp().WaitTimelineImportance()
 	if stub.callCount() != 1 {
 		t.Fatalf("expected 1 model call for assistant turn, got %d", stub.callCount())
 	}
@@ -132,8 +133,8 @@ func TestTimelineImportanceTurnSettledGatingCachingAndEvent(t *testing.T) {
 	}
 
 	// 4. Re-triggering on unchanged content hits cache with 0 additional calls.
-	s.timelineImportanceTurnSettled(ctx, "server", "asst-1")
-	s.waitTimelineImportance()
+	s.viewsComp().TimelineImportanceTurnSettled(ctx, "server", "asst-1")
+	s.viewsComp().WaitTimelineImportance()
 	if stub.callCount() != 1 {
 		t.Fatalf("expected cache hit (still 1 call), got %d", stub.callCount())
 	}
@@ -178,14 +179,14 @@ func TestTimelineImportanceOnDemandBackfillLast40Turns(t *testing.T) {
 
 	stub := &stubTimelineChatModel{
 		fn: func(_ int, req ai.Request) (ai.Reply, error) {
-			var in timelineBatchInput
+			var in views.TimelineBatchInput
 			if err := json.Unmarshal([]byte(req.Messages[0].Content), &in); err != nil {
 				return ai.Reply{}, err
 			}
-			if len(in.Turns) > timelineImportanceBatchSize {
-				t.Errorf("batch exceeded limit: got %d, max %d", len(in.Turns), timelineImportanceBatchSize)
+			if len(in.Turns) > views.TimelineImportanceBatchSize {
+				t.Errorf("batch exceeded limit: got %d, max %d", len(in.Turns), views.TimelineImportanceBatchSize)
 			}
-			var out timelineBatchOutput
+			var out views.TimelineBatchOutput
 			for _, turn := range in.Turns {
 				var marks []string
 				reason := ""
@@ -196,13 +197,13 @@ func TestTimelineImportanceOnDemandBackfillLast40Turns(t *testing.T) {
 					marks = []string{proto.MarkConclusion}
 					reason = "Final conclusion."
 				}
-				out.Results = append(out.Results, timelineBatchItemOutput{Turn: turn.Turn, Marks: marks, Reason: reason})
+				out.Results = append(out.Results, views.TimelineBatchItemOutput{Turn: turn.Turn, Marks: marks, Reason: reason})
 			}
 			raw, _ := json.Marshal(out)
 			return ai.Reply{Text: string(raw)}, nil
 		},
 	}
-	s.setTimelineImportanceChat(stub)
+	s.viewsComp().SetTimelineImportanceChat(stub)
 
 	b := NewBusHub(BusOptions{Hub: "http://127.0.0.1:1", Token: "test-only", Devices: &fakeDevices{}})
 	b.helloOnce.Do(func() { close(b.helloed) })
@@ -228,7 +229,7 @@ func TestTimelineImportanceOnDemandBackfillLast40Turns(t *testing.T) {
 	}
 
 	// Wait for background batched backfill to complete.
-	s.waitTimelineImportance()
+	s.viewsComp().WaitTimelineImportance()
 
 	if stub.callCount() != 5 {
 		t.Fatalf("expected 5 batches for 40 turns (8/batch), got %d calls", stub.callCount())
@@ -304,9 +305,9 @@ func TestTimelineImportanceRetriesDegradationAndRewindIsolation(t *testing.T) {
 			return ai.Reply{}, &ai.PausedError{Pause: ai.Pause{Reason: ai.ReasonQuota}}
 		},
 	}
-	s.setTimelineImportanceChat(pausedStub)
-	s.timelineImportanceTurnSettled(ctx, "server", "asst-r")
-	s.waitTimelineImportance()
+	s.viewsComp().SetTimelineImportanceChat(pausedStub)
+	s.viewsComp().TimelineImportanceTurnSettled(ctx, "server", "asst-r")
+	s.viewsComp().WaitTimelineImportance()
 	if pausedStub.callCount() != 1 {
 		t.Fatalf("paused error must stop immediately without retry, got %d calls", pausedStub.callCount())
 	}
@@ -320,9 +321,9 @@ func TestTimelineImportanceRetriesDegradationAndRewindIsolation(t *testing.T) {
 			return ai.Reply{Text: `{"marks":["conclusion"],"reason":"Identified root cause of timeout."}`}, nil
 		},
 	}
-	s.setTimelineImportanceChat(retryStub)
-	s.timelineImportanceTurnSettled(ctx, "server", "asst-r")
-	s.waitTimelineImportance()
+	s.viewsComp().SetTimelineImportanceChat(retryStub)
+	s.viewsComp().TimelineImportanceTurnSettled(ctx, "server", "asst-r")
+	s.viewsComp().WaitTimelineImportance()
 	if retryStub.callCount() != 2 {
 		t.Fatalf("expected 2 calls (1 invalid JSON + 1 retry), got %d", retryStub.callCount())
 	}
@@ -349,19 +350,19 @@ func TestTimelineImportanceRetriesDegradationAndRewindIsolation(t *testing.T) {
 			return ai.Reply{}, errors.New("bad request")
 		},
 	}
-	s.setTimelineImportanceChat(failStub)
+	s.viewsComp().SetTimelineImportanceChat(failStub)
 	if err := rich.PutConversationPage(ctx, db.ConversationPage{
 		MachineID: "server", SessionID: "asst-r", History: "h2", Revision: 11,
 		FromSeq: 0, ThroughSeq: 2, Tail: true, Items: items,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	s.timelineImportanceTurnSettled(ctx, "server", "asst-r")
-	s.waitTimelineImportance()
+	s.viewsComp().TimelineImportanceTurnSettled(ctx, "server", "asst-r")
+	s.viewsComp().WaitTimelineImportance()
 	if failStub.callCount() != 1 {
 		t.Fatalf("non-transient error must not retry, got %d calls", failStub.callCount())
 	}
-	if !s.timelineImportanceInCooldown(wireids.MachineID("server"), wireids.SessionID("asst-r"), time.Now()) {
+	if !s.viewsComp().TimelineImportanceInCooldown(wireids.MachineID("server"), wireids.SessionID("asst-r"), time.Now()) {
 		t.Fatalf("expected cooldown to be recorded after failure")
 	}
 
@@ -421,22 +422,22 @@ func TestTimelineImportanceBackfillDoesNotLoopOnUnreachableOrEmptyTurns(t *testi
 
 	stub := &stubTimelineChatModel{
 		fn: func(_ int, req ai.Request) (ai.Reply, error) {
-			var in timelineBatchInput
+			var in views.TimelineBatchInput
 			if err := json.Unmarshal([]byte(req.Messages[0].Content), &in); err != nil {
 				return ai.Reply{}, err
 			}
 			// Deliberately omit u3_omit#0 from the batch response and only return u4_ok#0.
-			var out timelineBatchOutput
+			var out views.TimelineBatchOutput
 			for _, turn := range in.Turns {
 				if turn.Turn == "u4_ok#0" {
-					out.Results = append(out.Results, timelineBatchItemOutput{Turn: turn.Turn, Marks: []string{proto.MarkConclusion}, Reason: "Confirmed root cause."})
+					out.Results = append(out.Results, views.TimelineBatchItemOutput{Turn: turn.Turn, Marks: []string{proto.MarkConclusion}, Reason: "Confirmed root cause."})
 				}
 			}
 			raw, _ := json.Marshal(out)
 			return ai.Reply{Text: string(raw)}, nil
 		},
 	}
-	s.setTimelineImportanceChat(stub)
+	s.viewsComp().SetTimelineImportanceChat(stub)
 
 	b := NewBusHub(BusOptions{Hub: "http://127.0.0.1:1", Token: "test-only", Devices: &fakeDevices{}})
 	b.helloOnce.Do(func() { close(b.helloed) })
@@ -460,7 +461,7 @@ func TestTimelineImportanceBackfillDoesNotLoopOnUnreachableOrEmptyTurns(t *testi
 	if !idx1.HighlightsPending {
 		t.Fatalf("expected highlights_pending=true on first read")
 	}
-	s.waitTimelineImportance()
+	s.viewsComp().WaitTimelineImportance()
 	if stub.callCount() != 1 {
 		t.Fatalf("expected 1 batch call, got %d", stub.callCount())
 	}
@@ -478,7 +479,7 @@ func TestTimelineImportanceBackfillDoesNotLoopOnUnreachableOrEmptyTurns(t *testi
 	if idx2.HighlightsPending {
 		t.Fatalf("expected highlights_pending=false after unreachable/empty/omitted turns are skipped, got true")
 	}
-	s.waitTimelineImportance()
+	s.viewsComp().WaitTimelineImportance()
 	if stub.callCount() != 1 {
 		t.Fatalf("second read must not trigger extra model calls, got %d", stub.callCount())
 	}
@@ -512,7 +513,7 @@ func TestTimelineImportanceBackfillSettlesWhenAllTurnsImageOnly(t *testing.T) {
 			return ai.Reply{Text: `{"results":[]}`}, nil
 		},
 	}
-	s.setTimelineImportanceChat(stub)
+	s.viewsComp().SetTimelineImportanceChat(stub)
 
 	b := NewBusHub(BusOptions{Hub: "http://127.0.0.1:1", Token: "test-only", Devices: &fakeDevices{}})
 	b.helloOnce.Do(func() { close(b.helloed) })
@@ -532,7 +533,7 @@ func TestTimelineImportanceBackfillSettlesWhenAllTurnsImageOnly(t *testing.T) {
 	if !idx1.HighlightsPending {
 		t.Fatal("expected highlights_pending=true on first read")
 	}
-	s.waitTimelineImportance()
+	s.viewsComp().WaitTimelineImportance()
 
 	out2, err := b.request(ctx, devicewire.MethodReadCall, hiReq)
 	if err != nil {

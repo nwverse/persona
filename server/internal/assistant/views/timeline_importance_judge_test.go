@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_cards_views
-
-package assistant
+package views
 
 import (
 	"slices"
@@ -67,8 +65,8 @@ func TestTimelineImportanceOmittedMarksTreatedAsEmpty(t *testing.T) {
 
 	// Production single & batch judges: omitted "marks" returns empty marks and caches both batch rows.
 	f := newFakeHub().withMachine()
-	s := newServiceOn(t, f, &highlightRichStore{memHistoryStore: newMemHistoryStore()})
-	s.setTimelineImportanceChat(&stubTimelineChatModel{
+	s := newComponent(t, f, nil)
+	s.SetTimelineImportanceChat(&stubTimelineChatModel{
 		fn: func(_ int, req ai.Request) (ai.Reply, error) {
 			if strings.Contains(req.Messages[0].Content, `"turns":[`) {
 				return ai.Reply{Text: `{"results":[{"id":"t1"},{"id":"t2","marks":["decision"],"reason":"Locked scope"}]}`}, nil

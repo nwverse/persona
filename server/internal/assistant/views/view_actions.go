@@ -1,4 +1,4 @@
-package assistant
+package views
 
 import (
 	"bytes"
@@ -21,14 +21,16 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/visualanswers"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
-type viewActionStore interface {
-	viewStore
+type ViewActionStore interface {
+	ViewStore
 	AssistantCard(context.Context, string, string) (*db.AssistantViewRow, error)
 	BeginAssistantViewAction(context.Context, db.AssistantViewActionRow, int64) (*db.AssistantViewActionRow, bool, error)
 	AssistantViewAction(context.Context, string, string) (*db.AssistantViewActionRow, error)
@@ -40,16 +42,16 @@ type viewActionStore interface {
 
 // viewActionInput and htmlActionInput are generated from schema/extension/view.schema.json (the apps share them).
 type (
-	viewActionInput = wire.ViewActionInput
+	ViewActionInput = wire.ViewActionInput
 	htmlActionInput = wire.AssistantHTMLActionInput
 )
 
 const viewActionKindHTML = "html"
 
-func wireViewAction(a db.AssistantViewActionRow) wire.ViewAction {
+func WireViewAction(a db.AssistantViewActionRow) wire.ViewAction {
 	values := map[string]string{}
 	_ = json.Unmarshal(a.Values, &values)
-	return wire.ViewAction{Key: a.Key, Action: a.Action, Page: a.Page, Values: values, ClientMsgID: a.ClientMsgID, Status: a.Status, At: a.At, Error: clip(a.Error, 2000), UpdatedAt: a.UpdatedAt, Revision: a.Revision,
+	return wire.ViewAction{Key: a.Key, Action: a.Action, Page: a.Page, Values: values, ClientMsgID: a.ClientMsgID, Status: a.Status, At: a.At, Error: textfmt.Clip(a.Error, 2000), UpdatedAt: a.UpdatedAt, Revision: a.Revision,
 		Kind: a.Kind, Version: a.Version, Text: a.Reply}
 }
 
@@ -73,12 +75,12 @@ func decodeViewBody(w http.ResponseWriter, r *http.Request, def string, into any
 
 // viewActionGate is what both card routes require: a full device and durable storage. Extension tokens never reach
 // here: the hub grants them no scope for these routes.
-func (s *Service) viewActionGate(w http.ResponseWriter, r *http.Request) (viewActionStore, bool) {
-	if !fullRole(r) {
+func (c *Component) viewActionGate(w http.ResponseWriter, r *http.Request) (ViewActionStore, bool) {
+	if !c.host.FullRole(r) {
 		apierr.WriteBody(w, http.StatusForbidden, apierr.Body(http.StatusForbidden, "permission_denied", errors.New("read-only role cannot reply from a card")))
 		return nil, false
 	}
-	st, ok := s.store().(viewActionStore)
+	st, ok := c.host.Store().(ViewActionStore)
 	if !ok {
 		apierr.Write(w, http.StatusServiceUnavailable, errors.New("durable card actions are unavailable"))
 		return nil, false
@@ -86,9 +88,9 @@ func (s *Service) viewActionGate(w http.ResponseWriter, r *http.Request) (viewAc
 	return st, true
 }
 
-// storedCard reads the card from this conversation; expected > 0 must be its version, or the client gets the
+// StoredCard reads the card from this conversation; expected > 0 must be its version, or the client gets the
 // current one to show and confirm again (never resubmitted for the user).
-func storedCard(w http.ResponseWriter, r *http.Request, st viewActionStore, conversation, key string, expected int64) (*db.AssistantViewRow, *wire.View, bool) {
+func StoredCard(w http.ResponseWriter, r *http.Request, st ViewActionStore, conversation, key string, expected int64) (*db.AssistantViewRow, *wire.View, bool) {
 	row, err := st.AssistantCard(r.Context(), conversation, key)
 	if errors.Is(err, db.ErrAssistantViewNotFound) {
 		apierr.Write(w, http.StatusNotFound, err)
@@ -120,8 +122,8 @@ func writeViewChanged(w http.ResponseWriter, row db.AssistantViewRow, v *wire.Vi
 	apierr.WriteBody(w, http.StatusConflict, body)
 }
 
-// viewChangedNow answers a commit whose version check lost to a concurrent update with the card as it is now.
-func viewChangedNow(w http.ResponseWriter, r *http.Request, st viewActionStore, conversation, key string) {
+// ViewChangedNow answers a commit whose version check lost to a concurrent update with the card as it is now.
+func ViewChangedNow(w http.ResponseWriter, r *http.Request, st ViewActionStore, conversation, key string) {
 	row, err := st.AssistantCard(r.Context(), conversation, key)
 	if err != nil {
 		apierr.Write(w, http.StatusConflict, errors.New("card changed; reload before submitting"))
@@ -131,26 +133,26 @@ func viewChangedNow(w http.ResponseWriter, r *http.Request, st viewActionStore, 
 	writeViewChanged(w, *row, v)
 }
 
-func (s *Service) viewActionRoutes() {
-	s.handle("POST /api/v1/assistant/conversations/{id}/views/{key}/actions", s.postViewAction)
-	s.handle("POST /api/v1/assistant/conversations/{id}/views/{key}/html-actions", s.postHTMLViewAction)
+func (c *Component) ViewActionRoutes() {
+	c.host.Handle("POST /api/v1/assistant/conversations/{id}/views/{key}/actions", c.postViewAction)
+	c.host.Handle("POST /api/v1/assistant/conversations/{id}/views/{key}/html-actions", c.postHTMLViewAction)
 }
 
-func (s *Service) postViewAction(w http.ResponseWriter, r *http.Request) {
-	st, ok := s.viewActionGate(w, r)
+func (c *Component) postViewAction(w http.ResponseWriter, r *http.Request) {
+	st, ok := c.viewActionGate(w, r)
 	if !ok {
 		return
 	}
-	var in viewActionInput
+	var in ViewActionInput
 	if !decodeViewBody(w, r, "ViewActionInput", &in) {
 		return
 	}
 	conversation, key := r.PathValue("id"), r.PathValue("key")
 	if strings.HasPrefix(key, healthhost.CardPrefix) {
-		s.healthCardAction(w, r, st, conversation, key, in)
+		c.host.HealthCardAction(w, r, st, conversation, key, in)
 		return
 	}
-	if serve, ours := s.ownerWordsProgress().Apply(conversation, key, in); ours {
+	if serve, ours := c.host.OwnerWordsProgress().Apply(conversation, key, in); ours {
 		serve(w, r) // the progress card's form (ownerwords/progress)
 		return
 	}
@@ -163,12 +165,12 @@ func (s *Service) postViewAction(w http.ResponseWriter, r *http.Request) {
 		writeViewAction(w, *old, in)
 		return
 	}
-	row, v, ok := storedCard(w, r, st, conversation, key, in.ExpectedVersion)
+	row, v, ok := StoredCard(w, r, st, conversation, key, in.ExpectedVersion)
 	if !ok {
 		return
 	}
-	text, values, err := viewReplyMessage(v, key, in)
-	if err != nil && pageOfferAction(in.Action) && s.pageOffer(r.Context(), key) {
+	text, values, err := ViewReplyMessage(v, key, in)
+	if err != nil && pageOfferAction(in.Action) && c.pageOffer(r.Context(), key) {
 		writeViewChanged(w, *row, v) // a draft no longer offered (expired, withdrawn): the card says so now
 		return
 	}
@@ -182,19 +184,19 @@ func (s *Service) postViewAction(w http.ResponseWriter, r *http.Request) {
 	}
 	a := db.AssistantViewActionRow{Conversation: conversation, Key: key, Action: in.Action, Page: in.Page, Values: values, ClientMsgID: in.ClientMsgID,
 		MessageID: "view-reply-" + randomHex(16), MachineID: row.MachineID, Text: text, At: time.Now().UTC()}
-	s.commitViewAction(w, r, st, a, version, func(stored db.AssistantViewActionRow) { writeViewAction(w, stored, in) })
+	c.commitViewAction(w, r, st, a, version, func(stored db.AssistantViewActionRow) { writeViewAction(w, stored, in) })
 }
 
 // commitViewAction stores the card's one selection with its outbox message, then delivers it.
-func (s *Service) commitViewAction(w http.ResponseWriter, r *http.Request, st viewActionStore, a db.AssistantViewActionRow, version int64, answer func(db.AssistantViewActionRow)) {
+func (c *Component) commitViewAction(w http.ResponseWriter, r *http.Request, st ViewActionStore, a db.AssistantViewActionRow, version int64, answer func(db.AssistantViewActionRow)) {
 	// A draft dashboard's Keep or Not now takes effect here, in the request, before the card's answer is stored and
 	// delivered in the background (pages_tool.go): the sidebar has the page even while the conversation's computer is off.
-	if s.applyPageOffer(w, r, st, a) {
+	if c.applyPageOffer(w, r, st, a) {
 		return
 	}
 	stored, first, err := st.BeginAssistantViewAction(r.Context(), a, version)
 	if errors.Is(err, db.ErrAssistantViewVersion) {
-		viewChangedNow(w, r, st, a.Conversation, a.Key)
+		ViewChangedNow(w, r, st, a.Conversation, a.Key)
 		return
 	}
 	if err != nil {
@@ -202,13 +204,13 @@ func (s *Service) commitViewAction(w http.ResponseWriter, r *http.Request, st vi
 		return
 	}
 	if first {
-		s.viewActionChanged(r.Context(), *stored)
-		go s.deliverViewAction(context.Background(), a.Conversation, a.Key)
+		c.viewActionChanged(r.Context(), *stored)
+		go c.DeliverViewAction(context.Background(), a.Conversation, a.Key)
 	}
 	answer(*stored)
 }
 
-func writeViewAction(w http.ResponseWriter, a db.AssistantViewActionRow, in viewActionInput) {
+func writeViewAction(w http.ResponseWriter, a db.AssistantViewActionRow, in ViewActionInput) {
 	values, _ := json.Marshal(in.Values)
 	if in.Values == nil {
 		values = []byte(`{}`)
@@ -220,10 +222,10 @@ func writeViewAction(w http.ResponseWriter, a db.AssistantViewActionRow, in view
 	oldJSON, _ := json.Marshal(old)
 	currentJSON, _ := json.Marshal(current)
 	if !same || string(oldJSON) != string(currentJSON) {
-		writeAlreadyAnswered(w, a)
+		WriteAlreadyAnswered(w, a)
 		return
 	}
-	apierr.WriteJSON(w, map[string]any{"action": wireViewAction(a)})
+	apierr.WriteJSON(w, map[string]any{"action": WireViewAction(a)})
 }
 
 // sameVersion: a retry carries the version of its first attempt; an action sent without one (no confirm) and a row
@@ -232,16 +234,16 @@ func sameVersion(stored, expected int64) bool {
 	return stored == 0 || expected == 0 || stored == expected
 }
 
-func writeAlreadyAnswered(w http.ResponseWriter, a db.AssistantViewActionRow) {
+func WriteAlreadyAnswered(w http.ResponseWriter, a db.AssistantViewActionRow) {
 	body := apierr.Body(http.StatusConflict, "already_answered", errors.New("card already answered"))
-	body["action"] = wireViewAction(a)
+	body["action"] = WireViewAction(a)
 	apierr.WriteBody(w, http.StatusConflict, body)
 }
 
 // postHTMLViewAction is the bridge of a keyed html component (persona.reply / persona.open), each call confirmed
 // natively by the user. A reply is the card's one selection, exclusive with its declared replies; open locks nothing.
-func (s *Service) postHTMLViewAction(w http.ResponseWriter, r *http.Request) {
-	st, ok := s.viewActionGate(w, r)
+func (c *Component) postHTMLViewAction(w http.ResponseWriter, r *http.Request) {
+	st, ok := c.viewActionGate(w, r)
 	if !ok {
 		return
 	}
@@ -269,7 +271,7 @@ func (s *Service) postHTMLViewAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	row, v, ok := storedCard(w, r, st, conversation, key, in.ExpectedVersion)
+	row, v, ok := StoredCard(w, r, st, conversation, key, in.ExpectedVersion)
 	if !ok {
 		return
 	}
@@ -289,7 +291,7 @@ func (s *Service) postHTMLViewAction(w http.ResponseWriter, r *http.Request) {
 	text := in.Text + "\n<persona-action view=\"" + html.EscapeString(key) + "\" action=\"" + html.EscapeString(in.ComponentKey) + "\">{\"html\":true,\"values\":{}}</persona-action>"
 	a := db.AssistantViewActionRow{Conversation: conversation, Key: key, Action: in.ComponentKey, Page: in.Page, ClientMsgID: in.ClientMsgID,
 		MessageID: "view-reply-" + randomHex(16), MachineID: row.MachineID, Text: text, At: time.Now().UTC(), Kind: viewActionKindHTML, Reply: in.Text}
-	s.commitViewAction(w, r, st, a, in.ExpectedVersion, func(stored db.AssistantViewActionRow) { writeHTMLAction(w, stored, in) })
+	c.commitViewAction(w, r, st, a, in.ExpectedVersion, func(stored db.AssistantViewActionRow) { writeHTMLAction(w, stored, in) })
 }
 
 func checkHTMLActionInput(in htmlActionInput) error {
@@ -339,13 +341,13 @@ func findHTMLComponent(root *wire.View, page, key string) error {
 
 func writeHTMLAction(w http.ResponseWriter, a db.AssistantViewActionRow, in htmlActionInput) {
 	if a.Kind != viewActionKindHTML || a.ClientMsgID != in.ClientMsgID || a.Action != in.ComponentKey || a.Page != in.Page || a.Reply != in.Text || !sameVersion(a.Version, in.ExpectedVersion) {
-		writeAlreadyAnswered(w, a)
+		WriteAlreadyAnswered(w, a)
 		return
 	}
-	apierr.WriteJSON(w, map[string]any{"action": wireViewAction(a)})
+	apierr.WriteJSON(w, map[string]any{"action": WireViewAction(a)})
 }
 
-func viewReplyMessage(root *wire.View, key string, in viewActionInput) (string, json.RawMessage, error) {
+func ViewReplyMessage(root *wire.View, key string, in ViewActionInput) (string, json.RawMessage, error) {
 	page := root
 	if in.Page != "" {
 		detail, ok := root.Pages[in.Page]
@@ -456,16 +458,16 @@ func sortedValueNames(values map[string]string) []string {
 	return out
 }
 
-func (s *Service) viewActionChanged(ctx context.Context, a db.AssistantViewActionRow) {
-	event := map[string]any{"type": "assistant_view_action", "conversation": a.Conversation, "action": wireViewAction(a)}
-	s.event(ctx, event)
+func (c *Component) viewActionChanged(ctx context.Context, a db.AssistantViewActionRow) {
+	event := map[string]any{"type": "assistant_view_action", "conversation": a.Conversation, "action": WireViewAction(a)}
+	c.host.Event(ctx, event)
 }
 
-// viewActionTick is how often pending view actions are retried without an idle/compaction wakeup.
-var viewActionTick = 20 * time.Second
+// ViewActionTick is how often pending view actions are retried without an idle/compaction wakeup.
+var ViewActionTick = 20 * time.Second
 
-// viewActionGiveUp is how long a pending view action retries transient refusals before settling as failed.
-var viewActionGiveUp = 24 * time.Hour
+// ViewActionGiveUp is how long a pending view action retries transient refusals before settling as failed.
+var ViewActionGiveUp = 24 * time.Hour
 
 type viewActionWakeBook struct {
 	mu      sync.Mutex
@@ -474,8 +476,8 @@ type viewActionWakeBook struct {
 	wake    chan struct{}
 }
 
-func (s *Service) viewActionWakeChan() chan struct{} {
-	b := &s.viewActions
+func (c *Component) viewActionWakeChan() chan struct{} {
+	b := &c.viewActions
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.wake == nil {
@@ -484,16 +486,16 @@ func (s *Service) viewActionWakeChan() chan struct{} {
 	return b.wake
 }
 
-func (s *Service) wakeViewActions() {
-	ch := s.viewActionWakeChan()
+func (c *Component) wakeViewActions() {
+	ch := c.viewActionWakeChan()
 	select {
 	case ch <- struct{}{}:
 	default:
 	}
 }
 
-func (s *Service) noteViewActionWaiting(conversation, key string) {
-	b := &s.viewActions
+func (c *Component) noteViewActionWaiting(conversation, key string) {
+	b := &c.viewActions
 	b.mu.Lock()
 	if b.waiting == nil {
 		b.waiting = map[string]map[string]struct{}{}
@@ -505,8 +507,8 @@ func (s *Service) noteViewActionWaiting(conversation, key string) {
 	b.mu.Unlock()
 }
 
-func (s *Service) clearViewActionWaiting(conversation, key string) {
-	b := &s.viewActions
+func (c *Component) clearViewActionWaiting(conversation, key string) {
+	b := &c.viewActions
 	b.mu.Lock()
 	if keys := b.waiting[conversation]; keys != nil {
 		delete(keys, key)
@@ -517,10 +519,10 @@ func (s *Service) clearViewActionWaiting(conversation, key string) {
 	b.mu.Unlock()
 }
 
-// viewActionsSeen wakes viewActionLoop when a conversation with a pending card action settles (leaves working or
+// ViewActionsSeen wakes viewActionLoop when a conversation with a pending card action settles (leaves working or
 // compacting), avoiding a 20s poll wait while not re-waking on steady-state heartbeats.
-func (s *Service) viewActionsSeen(d DeviceSessions) {
-	b := &s.viewActions
+func (c *Component) ViewActionsSeen(d assistantwire.DeviceSessions) {
+	b := &c.viewActions
 	b.mu.Lock()
 	if len(b.waiting) == 0 {
 		clear(b.seen)
@@ -558,14 +560,14 @@ func (s *Service) viewActionsSeen(d DeviceSessions) {
 	}
 	b.mu.Unlock()
 	if woke {
-		s.wakeViewActions()
+		c.wakeViewActions()
 	}
 }
 
-func (s *Service) deliverViewAction(parent context.Context, conversation, key string) {
+func (c *Component) DeliverViewAction(parent context.Context, conversation, key string) {
 	ctx, cancel := context.WithTimeout(parent, 3*time.Minute)
 	defer cancel()
-	st, ok := s.store().(viewActionStore)
+	st, ok := c.host.Store().(ViewActionStore)
 	if !ok {
 		return
 	}
@@ -573,10 +575,10 @@ func (s *Service) deliverViewAction(parent context.Context, conversation, key st
 	if err != nil || a == nil {
 		return
 	}
-	expired := !a.At.IsZero() && viewActionGiveUp > 0 && time.Since(a.At) > viewActionGiveUp
+	expired := !a.At.IsZero() && ViewActionGiveUp > 0 && time.Since(a.At) > ViewActionGiveUp
 	status, reason := "sent", ""
-	if session, known := s.session(ctx, a.MachineID, a.Conversation); !known || !session.Assistant {
-		reason = i18n.T(s.lang(ctx), "assistant-view_actions.waiting_machine")
+	if session, known := c.host.Session(ctx, a.MachineID, a.Conversation); !known || !session.Assistant {
+		reason = i18n.T(c.host.Lang(ctx), "assistant-view_actions.waiting_machine")
 		if expired {
 			status = "failed"
 		} else {
@@ -584,12 +586,12 @@ func (s *Service) deliverViewAction(parent context.Context, conversation, key st
 		}
 	} else {
 		var params map[string]any
-		if params, err = s.viewActionParams(ctx, *a); err == nil {
-			err = s.sendOnce(ctx, a.MachineID, params)
+		if params, err = c.ViewActionParams(ctx, *a); err == nil {
+			err = c.host.SendOnce(ctx, a.MachineID, params)
 		}
 		if err != nil {
 			status, reason = "failed", err.Error()
-			if retryable, waitReason := viewActionRetryable(s.lang(ctx), err); retryable && !expired {
+			if retryable, waitReason := c.host.ViewActionRetryable(c.host.Lang(ctx), err); retryable && !expired {
 				status, reason = "pending", waitReason
 			}
 		}
@@ -597,44 +599,44 @@ func (s *Service) deliverViewAction(parent context.Context, conversation, key st
 	finish, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancelFinish()
 	if err := st.SettleAssistantViewDelivery(finish, conversation, key, a.LeaseUntil, status, reason); err != nil {
-		s.logf("view action settle failed: %v", err)
+		c.host.Logf("view action settle failed: %v", err)
 		return
 	}
 	if status == "pending" {
-		s.noteViewActionWaiting(conversation, key)
+		c.noteViewActionWaiting(conversation, key)
 	} else {
-		s.clearViewActionWaiting(conversation, key)
+		c.clearViewActionWaiting(conversation, key)
 	}
 	updated, err := st.AssistantViewAction(finish, conversation, key)
 	if err == nil && updated != nil {
-		s.viewActionChanged(finish, *updated)
+		c.viewActionChanged(finish, *updated)
 	}
 }
 
-// viewActionParams are the session.send_once parameters of a view action's message: the owner's own, as one they
+// ViewActionParams are the session.send_once parameters of a view action's message: the owner's own, as one they
 // typed is (what it runs on, UserSpoke, and a round they did not start preempted: owner_preempt.go).
-func (s *Service) viewActionParams(ctx context.Context, a db.AssistantViewActionRow) (map[string]any, error) {
+func (c *Component) ViewActionParams(ctx context.Context, a db.AssistantViewActionRow) (map[string]any, error) {
 	params := map[string]any{"session_id": a.Conversation, "client_msg_id": a.MessageID, "text": a.Text, "resume_only": true}
-	if err := s.sendModel(ctx, a.MachineID, a.Conversation, params, s.lang(ctx)); err != nil {
+	if err := c.host.SendModel(ctx, a.MachineID, a.Conversation, params, c.host.Lang(ctx)); err != nil {
 		return nil, err
 	}
-	s.UserSpoke(ctx, SessionRef{MachineID: a.MachineID, SessionID: a.Conversation})
-	s.ownerInterjects(a.Conversation, params)
-	s.detachPendingApprovalsOnOwnerMessage(a.MachineID, a.Conversation)
+	c.host.UserSpoke(ctx, assistantwire.SessionRef{MachineID: a.MachineID, SessionID: a.Conversation})
+	c.host.OwnerInterjects(a.Conversation, params)
+	c.host.DetachPendingApprovalsOnOwnerMessage(a.MachineID, a.Conversation)
 	return params, nil
 }
 
-func (s *Service) viewActionLoop(ctx context.Context) {
-	wake := s.viewActionWakeChan()
-	ticker := time.NewTicker(viewActionTick)
+func (c *Component) ViewActionLoop(ctx context.Context) {
+	wake := c.viewActionWakeChan()
+	ticker := time.NewTicker(ViewActionTick)
 	defer ticker.Stop()
 	for {
-		if !s.hello(ctx).Assistant.Standby {
-			if st, ok := s.store().(viewActionStore); ok {
+		if !c.host.Hello(ctx).Assistant.Standby {
+			if st, ok := c.host.Store().(ViewActionStore); ok {
 				pending, err := st.PendingAssistantViewActions(ctx, 20)
 				if err == nil {
 					for _, a := range pending {
-						s.deliverViewAction(ctx, a.Conversation, a.Key)
+						c.DeliverViewAction(ctx, a.Conversation, a.Key)
 					}
 				}
 			}
@@ -648,9 +650,9 @@ func (s *Service) viewActionLoop(ctx context.Context) {
 	}
 }
 
-func (s *Service) conversationViewActions(ctx context.Context, conversation string) (map[string]wire.ViewAction, error) {
+func (c *Component) ConversationViewActions(ctx context.Context, conversation string) (map[string]wire.ViewAction, error) {
 	out := map[string]wire.ViewAction{}
-	st, ok := s.store().(viewActionStore)
+	st, ok := c.host.Store().(ViewActionStore)
 	if !ok {
 		return out, nil
 	}
@@ -659,7 +661,7 @@ func (s *Service) conversationViewActions(ctx context.Context, conversation stri
 		return nil, err
 	}
 	for _, a := range rows {
-		out[a.Key] = wireViewAction(a)
+		out[a.Key] = WireViewAction(a)
 	}
 	return out, nil
 }

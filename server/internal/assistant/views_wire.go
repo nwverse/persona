@@ -4,14 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"slices"
 	"sort"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/saved"
+	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
+	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -25,6 +30,224 @@ import (
 // The root's half of the views' boundary (cards, pages and timelines; #23800): what the views ask of the rest of the
 // assistant, answered here from the root's settings, fleet, task plans, schedule, conversation history and sends, so
 // the views' own code reads none of the root's types.
+
+// viewsComp is the Service's views component (internal/assistant/views; not views(): Service.views is the managed
+// rulebooks' copies, rulebook_materialize.go). New makes it; a Service a test builds as a literal gets one at its
+// first use, with the empty books the Service's own fields had before the move (#23800).
+func (s *Service) viewsComp() *views.Component {
+	if c := s.viewsComponent.Load(); c != nil {
+		return c
+	}
+	s.viewsComponent.CompareAndSwap(nil, views.New(viewsHost{s, s}))
+	return s.viewsComponent.Load()
+}
+
+// viewsHost is the views component's Host: the Service it forwards to, held in a field so that the compiler
+// writes the adapter no wrapper for each of the Service's methods.
+type viewsHost struct {
+	platform.Base
+	s *Service
+}
+
+var _ views.Host = viewsHost{}
+
+func (h viewsHost) AgentCallerSpace(ctx context.Context, machine string, self string) string {
+	return h.s.agentCallerSpace(ctx, machine, self)
+}
+
+func (h viewsHost) ArmPageRoutine(ctx context.Context, id string, routineID string, now time.Time) {
+	h.s.armPageRoutine(ctx, id, routineID, now)
+}
+
+func (h viewsHost) AssistantID() string { return h.s.id }
+
+func (h viewsHost) BroadcastFeedItem(ctx context.Context, conversation string, item FeedItem) {
+	h.s.broadcastFeedItem(ctx, conversation, item)
+}
+
+func (h viewsHost) BusyTaskRun(ctx context.Context, id string, err error) (proto.Session, bool) {
+	return h.s.busyTaskRun(ctx, id, err)
+}
+
+func (h viewsHost) CanonicalMachine(machine string) string { return h.s.canonicalMachine(machine) }
+
+func (h viewsHost) ConfirmOutboundOrErr(ctx context.Context, machine string, self string, targetMachine string, targetSession string, tool string, text string, summary string, args json.RawMessage, nothing string) error {
+	return h.s.confirmOutboundOrErr(ctx, machine, self, targetMachine, targetSession, tool, text, summary, args, nothing)
+}
+
+func (h viewsHost) ConversationAvailable(ctx context.Context, machine string, id string) error {
+	return h.s.conversationAvailable(ctx, machine, id)
+}
+
+func (h viewsHost) ConversationEvent(ctx context.Context, conversation string, ev any) {
+	h.s.conversationEvent(ctx, conversation, ev)
+}
+
+func (h viewsHost) ConversationSpace(ctx context.Context, id string) (string, bool) {
+	return h.s.conversationSpace(ctx, id)
+}
+
+func (h viewsHost) DashboardsSetting(ctx context.Context) bool { return h.s.dashboardsSetting(ctx) }
+
+func (h viewsHost) DecoratedSession(machine string, sid string) (proto.Session, bool) {
+	return h.s.decoratedSession(machine, sid)
+}
+
+func (h viewsHost) DenyMainRead(ctx context.Context, space string) bool {
+	return h.s.denyMainRead(ctx, space)
+}
+
+func (h viewsHost) DetachPendingApprovalsOnOwnerMessage(machine string, session string) {
+	h.s.detachPendingApprovalsOnOwnerMessage(machine, session)
+}
+
+func (h viewsHost) ExitRedacts(ctx context.Context, text string, sid string, space string) bool {
+	return h.s.exitRedacts(ctx, text, sid, space)
+}
+
+func (h viewsHost) GuestOf(ctx context.Context, machine string, session string) ([]string, bool, error) {
+	return h.s.guestOf(ctx, machine, session)
+}
+
+func (h viewsHost) Handle(pattern string, fn http.HandlerFunc) { h.s.handle(pattern, fn) }
+
+func (h viewsHost) HealthCardAction(w http.ResponseWriter, r *http.Request, st views.ViewActionStore, conversation string, key string, in wire.ViewActionInput) {
+	h.s.healthCardAction(w, r, st, conversation, key, in)
+}
+
+func (h viewsHost) IsBackground(ctx context.Context, id string) bool {
+	return h.s.isBackground(ctx, id)
+}
+
+func (h viewsHost) IsTimelineImportanceEligible(ctx context.Context, machine string, sid string) bool {
+	return h.s.isTimelineImportanceEligible(ctx, machine, sid)
+}
+
+func (h viewsHost) LastTurnAPIError(ctx context.Context, machine string, sid string) string {
+	return h.s.lastTurnAPIError(ctx, machine, sid)
+}
+
+func (h viewsHost) LoadHighlightItemMeta(ctx context.Context, machine string, session string, history string, inputs []proto.UserInputPosition, stars []saved.Star) map[string]db.ConversationItemSummary {
+	return h.s.loadHighlightItemMeta(ctx, machine, session, history, inputs, stars)
+}
+
+func (h viewsHost) MainChat(ctx context.Context) (string, string) { return h.s.mainChat(ctx) }
+
+func (h viewsHost) OpenTaskPlansForSession(ctx context.Context, session string) []time.Time {
+	return h.s.openTaskPlansForSession(ctx, session)
+}
+
+func (h viewsHost) OutwardReader(ctx context.Context, machine string, session string) bool {
+	return h.s.outwardReader(ctx, machine, session)
+}
+
+func (h viewsHost) OwnerInterjects(id string, params map[string]any) { h.s.ownerInterjects(id, params) }
+
+func (h viewsHost) OwnerWordsProgress() modapi.OwnerWordsProgressPort {
+	return h.s.ownerWordsProgress()
+}
+
+func (h viewsHost) PageRoutineDeleted(ctx context.Context, id string, routineID string) {
+	h.s.pageRoutineDeleted(ctx, id, routineID)
+}
+
+func (h viewsHost) PageRoutineGrant(ctx context.Context, machine string, session string, id string, routinePage string, action string, pageID string, listing bool) (*db.AssistantPageRow, string, string, error) {
+	return h.s.pageRoutineGrant(ctx, machine, session, id, routinePage, action, pageID, listing)
+}
+
+func (h viewsHost) PageRoutineOf(ctx context.Context, machine string, session string) (string, string, bool, error) {
+	return h.s.pageRoutineOf(ctx, machine, session)
+}
+
+func (h viewsHost) PageRoutineRemoved(ctx context.Context, id string, routineID string) {
+	h.s.pageRoutineRemoved(ctx, id, routineID)
+}
+
+func (h viewsHost) PageRoutineRestored(ctx context.Context, id string, routineID string) {
+	h.s.pageRoutineRestored(ctx, id, routineID)
+}
+
+func (h viewsHost) PageRoutineRule(ctx context.Context, id string, l i18n.Lang) string {
+	return h.s.pageRoutineRule(ctx, id, l)
+}
+
+func (h viewsHost) PageRoutineTimes(ctx context.Context, id string) (time.Time, time.Time, time.Time, bool) {
+	return h.s.pageRoutineTimes(ctx, id)
+}
+
+func (h viewsHost) PendingInteractionsForSession(machine string, session string) []proto.Interaction {
+	return h.s.pendingInteractionsForSession(machine, session)
+}
+
+func (h viewsHost) PushPageAlert(ctx context.Context, n Notification) { h.s.pushPageAlert(ctx, n) }
+
+func (h viewsHost) ReadTimelineImportanceItems(ctx context.Context, machine string, sid string, wantHistory string, wantTurns int, allowLiveFallback bool) (string, []proto.Item, bool) {
+	return h.s.readTimelineImportanceItems(ctx, machine, sid, wantHistory, wantTurns, allowLiveFallback)
+}
+
+func (h viewsHost) RedactedNotice(ctx context.Context, l i18n.Lang, space string) (string, string) {
+	return h.s.redactedNotice(ctx, l, space)
+}
+
+func (h viewsHost) RoutineConversation(ctx context.Context, machine string, session string) (bool, error) {
+	return h.s.routineConversation(ctx, machine, session)
+}
+
+func (h viewsHost) RunTaskNow(ctx context.Context, id string, now time.Time) (proto.Session, error) {
+	return h.s.runTaskNow(ctx, id, now)
+}
+
+func (h viewsHost) SameMachine(a string, b string) bool { return h.s.sameMachine(a, b) }
+
+func (h viewsHost) SendModel(ctx context.Context, machine string, sid string, p map[string]any, lang i18n.Lang) error {
+	return h.s.sendModel(ctx, machine, sid, p, lang)
+}
+
+func (h viewsHost) SendOnce(ctx context.Context, machine string, params map[string]any) error {
+	return h.s.sendOnce(ctx, machine, params)
+}
+
+func (h viewsHost) ShowInSidebar(ctx context.Context, keys []string) error {
+	return h.s.showInSidebar(ctx, keys)
+}
+
+func (h viewsHost) SupervisionHoldKey(ctx context.Context, self string) string {
+	return h.s.supervisionHoldKey(ctx, self)
+}
+
+func (h viewsHost) TimelineHighlightsEnabled(ctx context.Context) bool {
+	return h.s.timelineHighlightsEnabled(ctx)
+}
+
+func (h viewsHost) TimelineImportanceFingerprint(ctx context.Context) (string, error) {
+	return h.s.timelineImportanceFingerprint(ctx)
+}
+
+func (h viewsHost) TimelineImportancePurposeModel() *ai.Client {
+	return h.s.timelineImportancePurposeModel()
+}
+
+func (h viewsHost) UserSpoke(ctx context.Context, r SessionRef) { h.s.UserSpoke(ctx, r) }
+
+func (h viewsHost) WaitTurnEndTracked(ctx context.Context, machine string, sid string, onReady func(), rebuilt bool, baselines ...scheduledrun.Baseline) (bool, bool) {
+	return h.s.waitTurnEndTracked(ctx, machine, sid, onReady, rebuilt, baselines...)
+}
+
+func (h viewsHost) ZoneName(ctx context.Context) string { return h.s.zoneName(ctx) }
+
+// The root's rules the views apply as the rest of the assistant does (views/host.go).
+
+func (h viewsHost) FullRole(r *http.Request) bool { return fullRole(r) }
+
+func (h viewsHost) InfoTagFailure(err error) string { return infoTagFailure(err) }
+
+func (h viewsHost) ModelPaused(err error) (paused, quota bool) { return modelPaused(err) }
+
+func (h viewsHost) ScrubViewError(e string) string { return scrubViewError(e) }
+
+func (h viewsHost) ViewActionRetryable(l i18n.Lang, err error) (bool, string) {
+	return viewActionRetryable(l, err)
+}
 
 // mainChat is the main conversation and the computer it is routed to, as the settings name them.
 func (s *Service) mainChat(ctx context.Context) (machine, session string) {
@@ -51,7 +274,7 @@ func (s *Service) exitRedacts(ctx context.Context, text, sid, space string) bool
 	return s.exitPolicy(ctx, text, sid, space).Redact
 }
 
-// pushPageAlert pushes a watch page's alert, tagged as the card ledger's page_alert (pages_alert.go).
+// pushPageAlert pushes a watch page's alert, tagged as the card ledger's page_alert (views/pages_alert.go).
 func (s *Service) pushPageAlert(ctx context.Context, n Notification) {
 	s.push(withCard(ctx, cardPageAlert), n)
 }
@@ -79,7 +302,8 @@ func (s *Service) canonicalMachine(machine string) string {
 }
 
 // showInSidebar puts keys in the navigation record's shown (and takes them out of hidden), and tells the apps
-// (pages_events.go's showPagesInSidebar). Keys there already change nothing; the owner's later arrangement is theirs.
+// (views/pages_events.go's showPagesInSidebar). Keys there already change nothing; the owner's later arrangement is
+// theirs.
 func (s *Service) showInSidebar(ctx context.Context, keys []string) error {
 	st := s.store()
 	if st == nil {

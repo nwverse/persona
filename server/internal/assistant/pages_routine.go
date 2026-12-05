@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -159,10 +160,10 @@ func (s *Service) pageRoutineDeleted(ctx context.Context, id, routineID string) 
 
 // pageRoutineUnbound clears a page's routine binding and data grant after routineID is deleted from Scheduled tasks.
 func (s *Service) pageRoutineUnbound(ctx context.Context, routineID string) {
-	if routineID == "" || !s.pagesManager() {
+	if routineID == "" || !s.viewsComp().PagesManager() {
 		return
 	}
-	st, ok := s.pageStore()
+	st, ok := s.viewsComp().PageStore()
 	if !ok {
 		return
 	}
@@ -176,19 +177,19 @@ func (s *Service) pageRoutineUnbound(ctx context.Context, routineID string) {
 	}
 	if p.Status == db.AssistantPageDraft {
 		if full, err := st.AssistantPage(ctx, p.ID); err == nil {
-			s.redrawPageOffer(ctx, full, nil)
+			s.viewsComp().RedrawPageOffer(ctx, full, nil)
 		}
 		return
 	}
-	s.pageChanged(p.ID, pageContent)
+	s.viewsComp().PageChanged(p.ID, views.PageContent)
 }
 
 // cleanOrphanPageRoutines removes any page-bound routine whose dashboard page no longer exists. Called at hub start-up.
 func (s *Service) cleanOrphanPageRoutines(ctx context.Context) {
-	if !s.pagesManager() {
+	if !s.viewsComp().PagesManager() {
 		return
 	}
-	st, ok := s.pageStore()
+	st, ok := s.viewsComp().PageStore()
 	if !ok {
 		return
 	}
@@ -476,36 +477,36 @@ func (s *Service) latestPageRoutineRun(runs []ScheduleRun, sending bool, t Task)
 // page (when !listing), caller is the conversation of the routine's latest started run within 2 hours of start, the
 // page's routine_id equals the routine, the page is kept and not paused, and the data grant row exists.
 func (s *Service) pageRoutineCallerOf(ctx context.Context, machine, session, id, routinePage, action, pageID string, listing bool) (pageRoutineCaller, error) {
-	if !s.pagesManager() {
-		return pageRoutineCaller{}, refusePage("dashboards are the built-in assistant's; conversations of this manager do not use them.")
+	if !s.viewsComp().PagesManager() {
+		return pageRoutineCaller{}, views.RefusePage("dashboards are the built-in assistant's; conversations of this manager do not use them.")
 	}
-	st, ok := s.pageStore()
+	st, ok := s.viewsComp().PageStore()
 	if !ok {
-		return pageRoutineCaller{}, refusePage("dashboards need the assistant's database, which this process does not have.")
+		return pageRoutineCaller{}, views.RefusePage("dashboards need the assistant's database, which this process does not have.")
 	}
-	if !s.dashboardsOn(ctx) {
-		return pageRoutineCaller{}, refusePage("Dashboards are off. Only the owner turns them on, in Settings › Assistant.")
+	if !s.viewsComp().DashboardsOn(ctx) {
+		return pageRoutineCaller{}, views.RefusePage("Dashboards are off. Only the owner turns them on, in Settings › Assistant.")
 	}
 	if machine == "" || session == "" {
-		return pageRoutineCaller{}, refusePage("only a routine's assistant conversation may refresh a dashboard.")
+		return pageRoutineCaller{}, views.RefusePage("only a routine's assistant conversation may refresh a dashboard.")
 	}
 	if _, guest, err := s.guestOf(ctx, machine, session); err != nil || guest {
-		return pageRoutineCaller{}, refusePage("a meeting guest does not write dashboards.")
+		return pageRoutineCaller{}, views.RefusePage("a meeting guest does not write dashboards.")
 	}
 	if s.outwardReader(ctx, machine, session) {
-		return pageRoutineCaller{}, refusePage("a conversation that writes to other people does not write dashboards.")
+		return pageRoutineCaller{}, views.RefusePage("a conversation that writes to other people does not write dashboards.")
 	}
 	if s.isBackground(ctx, s.supervisionHoldKey(ctx, session)) {
-		return pageRoutineCaller{}, refusePage("the background supervisor does not write dashboards.")
+		return pageRoutineCaller{}, views.RefusePage("the background supervisor does not write dashboards.")
 	}
 	if !listing {
 		if c, ok := s.session(ctx, machine, session); !ok || !c.Assistant {
-			return pageRoutineCaller{}, refusePage("only an assistant conversation may refresh a dashboard.")
+			return pageRoutineCaller{}, views.RefusePage("only an assistant conversation may refresh a dashboard.")
 		}
 		if action != "get" && action != "patch" {
 			return pageRoutineCaller{}, fmt.Errorf("forbidden: a dashboard routine may only call page get and page patch on its own page (%s)", routinePage)
 		}
-		if !pageIDPattern.MatchString(pageID) {
+		if !views.PageIDPattern.MatchString(pageID) {
 			return pageRoutineCaller{}, errors.New("id: the pg_ id of this routine's page is required")
 		}
 		if pageID != routinePage {
@@ -538,18 +539,18 @@ func (s *Service) pageRoutineCallerOf(ctx context.Context, machine, session, id,
 
 	p, err := st.AssistantPage(ctx, cur.PageID)
 	if err != nil {
-		return pageRoutineCaller{}, pageWriteError(err)
+		return pageRoutineCaller{}, views.PageWriteError(err)
 	}
 	if p.RoutineID != cur.ID {
 		return pageRoutineCaller{}, errors.New("no_grant: this routine is not bound to this page")
 	}
 	switch {
 	case p.Status == db.AssistantPageDraft:
-		return pageRoutineCaller{}, pageWriteError(db.ErrAssistantPageNotKept)
+		return pageRoutineCaller{}, views.PageWriteError(db.ErrAssistantPageNotKept)
 	case p.Status == db.AssistantPageRemoved:
-		return pageRoutineCaller{}, pageWriteError(db.ErrAssistantPageRemoved)
+		return pageRoutineCaller{}, views.PageWriteError(db.ErrAssistantPageRemoved)
 	case p.Paused:
-		return pageRoutineCaller{}, pageWriteError(db.ErrAssistantPagePaused)
+		return pageRoutineCaller{}, views.PageWriteError(db.ErrAssistantPagePaused)
 	}
 	granted, err := st.HasAssistantPageDataGrant(ctx, p.ID, db.AssistantPageGrantRoutine, cur.ID)
 	if err != nil {
@@ -572,10 +573,10 @@ func (s *Service) pageRoutineCallerOf(ctx context.Context, machine, session, id,
 // When the page is a draft, paused, removed, missing, unbound, or lacks a grant, skipErr is non-nil and the run is
 // skipped in history without pushing.
 func (s *Service) preparePageRoutineRun(ctx context.Context, t Task) (header string, skipErr error) {
-	if !s.pagesManager() {
+	if !s.viewsComp().PagesManager() {
 		return "", i18n.Err("assistant-page-routine.skip_unavailable")
 	}
-	st, ok := s.pageStore()
+	st, ok := s.viewsComp().PageStore()
 	if !ok {
 		return "", i18n.Err("assistant-page-routine.skip_unavailable")
 	}
@@ -608,9 +609,9 @@ func (s *Service) preparePageRoutineRun(ctx context.Context, t Task) (header str
 		Language: string(s.lang(ctx)),
 		PageID:   p.ID,
 		Title:    p.Title,
-		HasView:  hasNonNullJSON(p.View) && !bytes.Equal(bytes.TrimSpace(p.View), []byte("{}")),
+		HasView:  views.HasNonNullJSON(p.View) && !bytes.Equal(bytes.TrimSpace(p.View), []byte("{}")),
 	}
-	if hasNonNullJSON(p.Watch) {
+	if views.HasNonNullJSON(p.Watch) {
 		if w, err := wire.ParsePageWatch(p.Watch); err == nil {
 			data.Question = w.Question
 			data.Display = string(w.Display)
@@ -638,7 +639,7 @@ func (s *Service) pageRoutineRule(ctx context.Context, id string, l i18n.Lang) s
 // pageWatchScheduleText formats a bound routine's rule in the owner's language, or "Not scheduled yet" when none is bound.
 func pageWatchScheduleText(t *Task, l i18n.Lang) string {
 	if t == nil {
-		return pageRoutineWord(l, "preview_not_scheduled")
+		return views.PageRoutineWord(l, "preview_not_scheduled")
 	}
 	switch t.Repeat {
 	case repeatCron:
@@ -648,15 +649,15 @@ func pageWatchScheduleText(t *Task, l i18n.Lang) string {
 		return t.Cron
 	case repeatInterval:
 		if t.EveryMinutes%60 == 0 {
-			return pageRoutineWord(l, "freq_every_hours", i18n.Args{"count": t.EveryMinutes / 60})
+			return views.PageRoutineWord(l, "freq_every_hours", i18n.Args{"count": t.EveryMinutes / 60})
 		}
-		return pageRoutineWord(l, "freq_every_minutes", i18n.Args{"count": t.EveryMinutes})
+		return views.PageRoutineWord(l, "freq_every_minutes", i18n.Args{"count": t.EveryMinutes})
 	case repeatDaily:
 		switch {
 		case len(t.Weekdays) == 0 || len(t.Weekdays) == 7:
-			return pageRoutineWord(l, "freq_daily", i18n.Args{"time": t.Time})
+			return views.PageRoutineWord(l, "freq_daily", i18n.Args{"time": t.Time})
 		case len(t.Weekdays) == 5 && !slices.Contains(t.Weekdays, 6) && !slices.Contains(t.Weekdays, 7):
-			return pageRoutineWord(l, "freq_weekdays", i18n.Args{"time": t.Time})
+			return views.PageRoutineWord(l, "freq_weekdays", i18n.Args{"time": t.Time})
 		default:
 			names := make([]string, 0, len(t.Weekdays))
 			for _, d := range t.Weekdays {
@@ -664,9 +665,9 @@ func pageWatchScheduleText(t *Task, l i18n.Lang) string {
 					names = append(names, i18n.T(l, fmt.Sprintf("assistant-page-routine.freq_day_%d", d)))
 				}
 			}
-			days := strings.Join(names, pageRoutineWord(l, "freq_day_sep"))
-			return pageRoutineWord(l, "freq_days_at", i18n.Args{"days": days, "time": t.Time})
+			days := strings.Join(names, views.PageRoutineWord(l, "freq_day_sep"))
+			return views.PageRoutineWord(l, "freq_days_at", i18n.Args{"days": days, "time": t.Time})
 		}
 	}
-	return pageRoutineWord(l, "preview_not_scheduled")
+	return views.PageRoutineWord(l, "preview_not_scheduled")
 }

@@ -1,4 +1,4 @@
-package assistant
+package views
 
 import (
 	"cmp"
@@ -16,26 +16,26 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-type highlightRequestParams struct {
+type HighlightRequestParams struct {
 	SessionID  string `json:"session_id"`
 	UserInputs bool   `json:"user_inputs"`
 	Highlights bool   `json:"highlights"`
 }
 
-func parseHighlightRequest(raw json.RawMessage) (highlightRequestParams, bool) {
+func ParseHighlightRequest(raw json.RawMessage) (HighlightRequestParams, bool) {
 	if !strings.Contains(string(raw), `"highlights"`) {
-		return highlightRequestParams{}, false
+		return HighlightRequestParams{}, false
 	}
-	var p highlightRequestParams
+	var p HighlightRequestParams
 	if json.Unmarshal(raw, &p) != nil || p.SessionID == "" || !p.UserInputs || !p.Highlights {
-		return highlightRequestParams{}, false
+		return HighlightRequestParams{}, false
 	}
 	return p, true
 }
 
-func (s *Service) prepareHighlightParams(ctx context.Context, machine string, hp highlightRequestParams, raw json.RawMessage) json.RawMessage {
-	pendingIDs := s.pendingToolUseIDsForSession(machine, hp.SessionID)
-	stars := s.loadSessionStars(ctx, machine, hp.SessionID)
+func (c *Component) PrepareHighlightParams(ctx context.Context, machine string, hp HighlightRequestParams, raw json.RawMessage) json.RawMessage {
+	pendingIDs := c.pendingToolUseIDsForSession(machine, hp.SessionID)
+	stars := c.loadSessionStars(ctx, machine, hp.SessionID)
 	var starredIDs []string
 	if len(stars) > 0 {
 		starredIDs = make([]string, 0, len(stars))
@@ -70,7 +70,7 @@ func (s *Service) prepareHighlightParams(ctx context.Context, machine string, hp
 	return encoded
 }
 
-func segmentStarredItemIDs(seg conversationlog.Segment, starred []string) []string {
+func SegmentStarredItemIDs(seg conversationlog.Segment, starred []string) []string {
 	if len(starred) == 0 {
 		return nil
 	}
@@ -94,8 +94,8 @@ func segmentStarredItemIDs(seg conversationlog.Segment, starred []string) []stri
 	return out
 }
 
-func (s *Service) pendingToolUseIDsForSession(machine, session string) []string {
-	pending := s.pendingInteractionsForSession(machine, session)
+func (c *Component) pendingToolUseIDsForSession(machine, session string) []string {
+	pending := c.host.PendingInteractionsForSession(machine, session)
 	if len(pending) == 0 {
 		return nil
 	}
@@ -108,8 +108,8 @@ func (s *Service) pendingToolUseIDsForSession(machine, session string) []string 
 	return out
 }
 
-func (s *Service) loadSessionStars(ctx context.Context, machine, session string) []saved.Star {
-	st := s.store()
+func (c *Component) loadSessionStars(ctx context.Context, machine, session string) []saved.Star {
+	st := c.host.Store()
 	if st == nil {
 		return nil
 	}
@@ -136,12 +136,12 @@ type highlightInteractionsStore interface {
 	Interactions(ctx context.Context, machine, session string, limit int) ([]db.InteractionRecord, error)
 }
 
-// overlayTimelineHighlights merges manager-owned signals (live owner-facing pending confirmations,
+// OverlayTimelineHighlights merges manager-owned signals (live owner-facing pending confirmations,
 // open owner-waiting task plans, starred messages, owner-answered historical decision cards, and
 // cached background importance judgments) onto a highlights=1 UserInputIndex, enforces the <=10%
 // combined decision/conclusion density cap, strips legacy Phase 1 noise marks from older nodes
 // during rolling upgrades, and schedules non-blocking on-demand backfill for recent turns.
-func (s *Service) overlayTimelineHighlights(ctx context.Context, machine, session string, raw json.RawMessage) json.RawMessage {
+func (c *Component) OverlayTimelineHighlights(ctx context.Context, machine, session string, raw json.RawMessage) json.RawMessage {
 	var index proto.UserInputIndex
 	if json.Unmarshal(raw, &index) != nil || len(index.Inputs) == 0 {
 		return raw
@@ -154,11 +154,11 @@ func (s *Service) overlayTimelineHighlights(ctx context.Context, machine, sessio
 		index.Inputs[i].ChangedFiles = 0
 	}
 
-	pending := s.pendingInteractionsForSession(machine, session)
-	openPlans := s.openTaskPlansForSession(ctx, session)
-	stars := s.loadSessionStars(ctx, machine, session)
+	pending := c.host.PendingInteractionsForSession(machine, session)
+	openPlans := c.host.OpenTaskPlansForSession(ctx, session)
+	stars := c.loadSessionStars(ctx, machine, session)
 
-	meta := s.loadHighlightItemMeta(ctx, machine, session, index.History, index.Inputs, stars)
+	meta := c.host.LoadHighlightItemMeta(ctx, machine, session, index.History, index.Inputs, stars)
 	turnTS := make([]time.Time, len(index.Inputs))
 	hasTurnTS := false
 	for i, pos := range index.Inputs {
@@ -301,7 +301,7 @@ func (s *Service) overlayTimelineHighlights(ctx context.Context, machine, sessio
 	ownerDecisionTurns := map[int]bool{}
 	nonOwnerDecisionTurns := map[int]bool{}
 	if hasTurnTS {
-		if ist, ok := s.store().(highlightInteractionsStore); ok {
+		if ist, ok := c.host.Store().(highlightInteractionsStore); ok {
 			if recs, err := ist.Interactions(ctx, machine, session, 200); err == nil {
 				for _, rec := range recs {
 					if isHighlightHistoricalDecision(rec) {
@@ -335,17 +335,17 @@ func (s *Service) overlayTimelineHighlights(ctx context.Context, machine, sessio
 	}
 
 	// 4. Cached background model importance judgments (decision / conclusion) + non-blocking 40-turn backfill.
-	if jst, ok := s.store().(timelineTurnJudgmentStore); ok && index.History != "" {
+	if jst, ok := c.host.Store().(timelineTurnJudgmentStore); ok && index.History != "" {
 		mid, sid := wireids.MachineID(machine), wireids.SessionID(session)
 		if judged, err := jst.TimelineTurnJudgments(ctx, mid, sid, index.History); err == nil {
 			for i, pos := range index.Inputs {
-				if row, hit := judged[proto.UserInputItemID(pos.ID)]; hit && row.PromptVersion == timelineImportancePromptVer {
+				if row, hit := judged[proto.UserInputItemID(pos.ID)]; hit && row.PromptVersion == TimelineImportancePromptVer {
 					for _, mark := range filterModelImportanceMarks(row.Marks) {
 						addMark(i, mark)
 					}
 				}
 			}
-			if s.timelineHighlightsEnabled(ctx) && s.isTimelineImportanceEligible(ctx, machine, session) {
+			if c.host.TimelineHighlightsEnabled(ctx) && c.host.IsTimelineImportanceEligible(ctx, machine, session) {
 				var tailIDs []proto.UserInputItemID
 				for _, pos := range index.Inputs {
 					if pos.Origin == "" && pos.ID != "" {
@@ -357,13 +357,13 @@ func (s *Service) overlayTimelineHighlights(ctx context.Context, machine, sessio
 				}
 				var missing []proto.UserInputItemID
 				for _, id := range tailIDs {
-					if row, hit := judged[id]; !hit || row.PromptVersion != timelineImportancePromptVer {
-						if !s.timelineImportanceWorkers.isSkipped(mid, sid, index.History, id) {
+					if row, hit := judged[id]; !hit || row.PromptVersion != TimelineImportancePromptVer {
+						if !c.timelineImportanceWorkers.isSkipped(mid, sid, index.History, id) {
 							missing = append(missing, id)
 						}
 					}
 				}
-				if len(missing) > 0 && s.maybeEnqueueTimelineBackfill(ctx, machine, session, index.History, missing) {
+				if len(missing) > 0 && c.maybeEnqueueTimelineBackfill(ctx, machine, session, index.History, missing) {
 					index.HighlightsPending = true
 				}
 			}
@@ -372,7 +372,7 @@ func (s *Service) overlayTimelineHighlights(ctx context.Context, machine, sessio
 
 	// 4.5. Cap combined decision/conclusion density to <=10% (at least 1 on short conversations),
 	// keeping needs_you and starred completely exempt.
-	capTimelineImportanceDensity(index.Inputs, ownerDecisionTurns)
+	CapTimelineImportanceDensity(index.Inputs, ownerDecisionTurns)
 
 	// 5. Drop non-user turns whose legacy or pruned marks leave no current importance mark.
 	filtered := index.Inputs[:0]
@@ -481,10 +481,10 @@ func stripDecisionAndConclusion(marks []string) []string {
 	return kept
 }
 
-// capTimelineImportanceDensity bounds combined decision/conclusion turns to at most 10% of
+// CapTimelineImportanceDensity bounds combined decision/conclusion turns to at most 10% of
 // the conversation (at least 1 turn on short conversations < 10 turns). needs_you and starred
 // are strictly exempt and never removed or counted against the budget.
-func capTimelineImportanceDensity(inputs []proto.UserInputPosition, ownerDecisions map[int]bool) {
+func CapTimelineImportanceDensity(inputs []proto.UserInputPosition, ownerDecisions map[int]bool) {
 	if len(inputs) == 0 {
 		return
 	}

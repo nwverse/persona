@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -254,7 +255,7 @@ func TestWatchPageDrawingAndFooter(t *testing.T) {
 		strings.Contains(pageItem(res.View, "persona.updated").Text, "next check") {
 		t.Fatalf("paused watch footer: %+v", res.View.Sections[2])
 	}
-	idx := mustPage(t, s, pagesIndex, wire.UIRequest{}).View
+	idx := mustPage(t, s, views.PagesIndex, wire.UIRequest{}).View
 	rentRow := pageItem(idx, "page:"+rent.ID)
 	if rentRow.Subtitle != "Updates paused" || rentRow.Value != "1,985.5 USD" || rentRow.Icon != "warning" || rentRow.IconColor != "amber" || rentRow.Badge != nil {
 		t.Fatalf("paused tripped index row: %+v", rentRow)
@@ -330,7 +331,7 @@ func TestWatchManualRefreshLifecycleRateLimitAndTiming(t *testing.T) {
 		t.Fatalf("second tap while checking: %+v", busy)
 	}
 	waitFor(t, "refresh run started", func() bool {
-		_, startAt, _, ok := s.pageRefreshOf(p.ID)
+		_, startAt, _, ok := s.viewsComp().PageRefreshOf(p.ID)
 		return ok && !startAt.IsZero()
 	})
 	// Reading lands -> clears "Checking now…" and DB RefreshAskedAt.
@@ -340,7 +341,7 @@ func TestWatchManualRefreshLifecycleRateLimitAndTiming(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.pageReadingWritten(ctx, updated)
+	s.viewsComp().PageReadingWritten(ctx, updated)
 	afterReading := mustPage(t, s, p.ID, wire.UIRequest{}).View
 	if pageItem(afterReading, "persona.status").Type != "" {
 		t.Fatalf("reading must clear Checking now…: %+v", pageItem(afterReading, "persona.status"))
@@ -366,7 +367,7 @@ func TestWatchManualRefreshLifecycleRateLimitAndTiming(t *testing.T) {
 		t.Fatalf("second refresh: %+v", res)
 	}
 	waitFor(t, "second refresh watcher ready", func() bool {
-		_, startAt, watching, ok := s.pageRefreshOf(p.ID)
+		_, startAt, watching, ok := s.viewsComp().PageRefreshOf(p.ID)
 		return ok && !startAt.IsZero() && watching
 	})
 	hub.fakeHub.mu.Lock()
@@ -402,14 +403,14 @@ func TestWatchManualRefreshLifecycleRateLimitAndTiming(t *testing.T) {
 	})
 
 	// 4. Rate limit: 3 manual refreshes used so far; 3 more succeed, 7th within an hour is rate-limited.
-	for i := 4; i <= pageRefreshLimit; i++ {
+	for i := 4; i <= views.PageRefreshLimit; i++ {
 		res = mustPage(t, s, p.ID, wire.UIRequest{Action: "persona.refresh"})
 		if res.Toast != "Checking now…" {
 			t.Fatalf("refresh #%d: %+v", i, res)
 		}
 		waitFor(t, fmt.Sprintf("refresh #%d settled", i), func() bool {
-			state, _, _, ok := s.pageRefreshOf(p.ID)
-			return !ok || state != refreshStateChecking
+			state, _, _, ok := s.viewsComp().PageRefreshOf(p.ID)
+			return !ok || state != views.RefreshStateChecking
 		})
 	}
 	limited := mustPage(t, s, p.ID, wire.UIRequest{Action: "persona.refresh"})
@@ -418,7 +419,7 @@ func TestWatchManualRefreshLifecycleRateLimitAndTiming(t *testing.T) {
 	}
 
 	// 5. Daily timing log separates tap->start and start->reading.
-	s.logPageRefreshes(ctx, time.Now().UTC().AddDate(0, 0, 1))
+	s.viewsComp().LogPageRefreshes(ctx, time.Now().UTC().AddDate(0, 0, 1))
 	logMu.Lock()
 	defer logMu.Unlock()
 	var line string

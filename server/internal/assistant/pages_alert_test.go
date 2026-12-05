@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -91,7 +92,7 @@ func TestWatchFixturePushesSequences(t *testing.T) {
 					if err != nil {
 						t.Fatalf("step %d AddAssistantPageReading: %v", i, err)
 					}
-					s.pageReadingWritten(ctx, updated)
+					s.viewsComp().PageReadingWritten(ctx, updated)
 				default:
 					t.Fatalf("step %d has no action", i)
 				}
@@ -109,7 +110,7 @@ func TestWatchFixturePushesSequences(t *testing.T) {
 					if n.Title != p.Title || n.Level != assistantwire.LevelP1 || n.RelatedKey != "page-alert:"+p.ID {
 						t.Fatalf("step %d push metadata: %+v", i, n)
 					}
-					wantReading := formatWatchValue(*step.Value, "USD")
+					wantReading := views.FormatWatchValue(*step.Value, "USD")
 					if !strings.Contains(n.Body, "Rent for a 1-bed on Elm Street") || !strings.Contains(n.Body, wantReading) {
 						t.Fatalf("step %d push body = %q, want question and %q", i, n.Body, wantReading)
 					}
@@ -137,7 +138,7 @@ func TestWatchAlertTextDeepLinkAndInvalidations(t *testing.T) {
 	watchJSON := `{"question":"Rent for a 1-bed on Elm Street","display":"number","unit":"USD","alert":{"when":"below","value":2000}}`
 	p := keptWatchPage(t, database, "Elm Street rent", "money", watchJSON, "", true, true, now.Add(-time.Hour))
 
-	if got := pageAlertDeepLink(p.ID); got != "/extension/-pages/"+p.ID {
+	if got := views.PageAlertDeepLink(p.ID); got != "/extension/-pages/"+p.ID {
 		t.Fatalf("deep link = %q, want /extension/-pages/%s", got, p.ID)
 	}
 
@@ -151,7 +152,7 @@ func TestWatchAlertTextDeepLinkAndInvalidations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.pageReadingWritten(ctx, updated)
+	s.viewsComp().PageReadingWritten(ctx, updated)
 
 	pushed := hub.fakeHub.pushed()
 	if len(pushed) != 1 {
@@ -163,9 +164,9 @@ func TestWatchAlertTextDeepLinkAndInvalidations(t *testing.T) {
 	}
 
 	// Verify invalidations queued for page, index, and Overview card g_<hex>.
-	pagePending, _ := s.pageEventWaiting(p.ID)
-	idxPending, _ := s.pageEventWaiting(pagesIndex)
-	ovPending, _ := s.pageEventWaiting(overviewCardID(p.ID))
+	pagePending, _ := s.viewsComp().PageEventWaiting(p.ID)
+	idxPending, _ := s.viewsComp().PageEventWaiting(views.PagesIndex)
+	ovPending, _ := s.viewsComp().PageEventWaiting(views.OverviewCardID(p.ID))
 	if !pagePending || !idxPending || !ovPending {
 		t.Fatalf("missing invalidations: page=%v index=%v overview=%v", pagePending, idxPending, ovPending)
 	}
@@ -209,7 +210,7 @@ func TestWatchNothingElsePushes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.pageReadingWritten(ctx, updated)
+	s.viewsComp().PageReadingWritten(ctx, updated)
 
 	// 4. Refresh + failed check.
 	saveTestRoutine(t, s, Task{

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -309,7 +310,7 @@ func TestDeliverViewActionRetriesBusyAndCompacting(t *testing.T) {
 			})
 
 			s := newServiceOn(t, f, st)
-			s.deliverViewAction(ctx, conv, key)
+			s.viewsComp().DeliverViewAction(ctx, conv, key)
 
 			got, err := st.AssistantViewAction(ctx, conv, key)
 			if err != nil || got == nil {
@@ -326,7 +327,7 @@ func TestDeliverViewActionRetriesBusyAndCompacting(t *testing.T) {
 			sendErr = nil
 			mu.Unlock()
 
-			s.deliverViewAction(ctx, conv, key)
+			s.viewsComp().DeliverViewAction(ctx, conv, key)
 
 			got, err = st.AssistantViewAction(ctx, conv, key)
 			if err != nil || got == nil {
@@ -377,9 +378,9 @@ func TestViewActionLoopWakesOnIdleAndCompactionSettled(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			oldTick := viewActionTick
-			viewActionTick = time.Hour
-			t.Cleanup(func() { viewActionTick = oldTick })
+			oldTick := views.ViewActionTick
+			views.ViewActionTick = time.Hour
+			t.Cleanup(func() { views.ViewActionTick = oldTick })
 
 			conv := "main-wake"
 			key := "view_wake"
@@ -416,7 +417,7 @@ func TestViewActionLoopWakesOnIdleAndCompactionSettled(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				s.viewActionLoop(loopCtx)
+				s.viewsComp().ViewActionLoop(loopCtx)
 			}()
 			t.Cleanup(func() {
 				cancel()
@@ -497,8 +498,8 @@ func TestDeliverViewActionTerminalFailuresAndGiveUp(t *testing.T) {
 			})
 
 			s := newServiceOn(t, f, st)
-			s.deliverViewAction(ctx, conv, key)
-			s.deliverViewAction(ctx, conv, key)
+			s.viewsComp().DeliverViewAction(ctx, conv, key)
+			s.viewsComp().DeliverViewAction(ctx, conv, key)
 
 			got, err := st.AssistantViewAction(ctx, conv, key)
 			if err != nil || got == nil {
@@ -526,7 +527,7 @@ func TestDeliverViewActionTerminalFailuresAndGiveUp(t *testing.T) {
 			MachineID:    "server",
 			Text:         "Trusted reply",
 			Status:       "pending",
-			At:           time.Now().UTC().Add(-viewActionGiveUp - time.Minute),
+			At:           time.Now().UTC().Add(-views.ViewActionGiveUp - time.Minute),
 		})
 		f := newFakeHub().withMachine()
 		f.setSessions("server", proto.Session{SessionID: conv, MachineID: "server", Assistant: true, Status: proto.StatusWorking})
@@ -535,7 +536,7 @@ func TestDeliverViewActionTerminalFailuresAndGiveUp(t *testing.T) {
 		})
 
 		s := newServiceOn(t, f, st)
-		s.deliverViewAction(ctx, conv, key)
+		s.viewsComp().DeliverViewAction(ctx, conv, key)
 
 		got, err := st.AssistantViewAction(ctx, conv, key)
 		if err != nil || got == nil {
@@ -559,11 +560,11 @@ func TestDeliverViewActionTerminalFailuresAndGiveUp(t *testing.T) {
 			MachineID:    "server",
 			Text:         "Trusted reply",
 			Status:       "pending",
-			At:           time.Now().UTC().Add(-viewActionGiveUp - time.Minute),
+			At:           time.Now().UTC().Add(-views.ViewActionGiveUp - time.Minute),
 		})
 		f := newFakeHub().withMachine()
 		s := newServiceOn(t, f, st)
-		s.deliverViewAction(ctx, conv, key)
+		s.viewsComp().DeliverViewAction(ctx, conv, key)
 
 		got, err := st.AssistantViewAction(ctx, conv, key)
 		if err != nil || got == nil {
@@ -633,14 +634,14 @@ func TestViewOutboxDeliveryAndSafeRetry(t *testing.T) {
 			if _, _, err := database.BeginAssistantViewAction(ctx, a, 1); err != nil {
 				t.Fatal(err)
 			}
-			s.deliverViewAction(ctx, conversation, id)
+			s.viewsComp().DeliverViewAction(ctx, conversation, id)
 			if tc.retry {
 				hub.lock.Lock()
 				hub.sendError = nil
 				hub.lock.Unlock()
-				s.deliverViewAction(ctx, conversation, id)
+				s.viewsComp().DeliverViewAction(ctx, conversation, id)
 			}
-			s.deliverViewAction(ctx, conversation, id)
+			s.viewsComp().DeliverViewAction(ctx, conversation, id)
 			got, err := database.AssistantViewAction(ctx, conversation, id)
 			if err != nil || got.Status != tc.want {
 				t.Fatalf("%+v %v", got, err)

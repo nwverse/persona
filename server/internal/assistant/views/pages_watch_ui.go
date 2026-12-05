@@ -1,4 +1,4 @@
-package assistant
+package views
 
 import (
 	"bytes"
@@ -28,11 +28,11 @@ import (
 const (
 	watchEmptyDash = "—"
 
-	pageRefreshLimit       = 6
+	PageRefreshLimit       = 6
 	pageRefreshWindow      = time.Hour
 	pageRefreshWatchWindow = 2 * time.Hour
 
-	refreshStateChecking  = "checking"
+	RefreshStateChecking  = "checking"
 	refreshStateNoReading = "no_reading"
 	refreshStateFailed    = "failed"
 
@@ -70,8 +70,8 @@ type pageRoutine struct {
 }
 
 // pageRoutineView is page routine id as the page shows it (pageRoutineTimes), nil when the schedule has no such task.
-func (s *Service) pageRoutineView(ctx context.Context, id string) *pageRoutine {
-	lastRun, nextRun, failedAt, ok := s.pageRoutineTimes(ctx, id)
+func (c *Component) pageRoutineView(ctx context.Context, id string) *pageRoutine {
+	lastRun, nextRun, failedAt, ok := c.host.PageRoutineTimes(ctx, id)
 	if !ok {
 		return nil
 	}
@@ -138,7 +138,7 @@ func formatWatchNumber(v float64) string {
 	return neg + intPart
 }
 
-func formatWatchValue(v float64, unit string) string {
+func FormatWatchValue(v float64, unit string) string {
 	s := formatWatchNumber(v)
 	if unit != "" {
 		return s + " " + unit
@@ -180,7 +180,7 @@ func watchReadingText(watch *wire.PageWatch, r *wire.PageWatchReading, l i18n.La
 		if r.Value == nil {
 			return watchEmptyDash
 		}
-		return formatWatchValue(*r.Value, watch.Unit)
+		return FormatWatchValue(*r.Value, watch.Unit)
 	case wire.PageWatchStatus:
 		if r.Text != "" {
 			return r.Text
@@ -203,9 +203,9 @@ func watchAlertRuleText(watch *wire.PageWatch, l i18n.Lang) string {
 	a := watch.Alert
 	switch a.When {
 	case wire.PageWatchAlertAbove:
-		return i18n.T(l, "assistant-page-watch.rule_above", i18n.Args{"value": formatWatchValue(a.Number, watch.Unit)})
+		return i18n.T(l, "assistant-page-watch.rule_above", i18n.Args{"value": FormatWatchValue(a.Number, watch.Unit)})
 	case wire.PageWatchAlertBelow:
-		return i18n.T(l, "assistant-page-watch.rule_below", i18n.Args{"value": formatWatchValue(a.Number, watch.Unit)})
+		return i18n.T(l, "assistant-page-watch.rule_below", i18n.Args{"value": FormatWatchValue(a.Number, watch.Unit)})
 	case wire.PageWatchAlertStatus:
 		if a.Status == wire.PageWatchStatusWarning {
 			return watchWord(l, "rule_status_warning")
@@ -401,7 +401,7 @@ func pageRefreshStatusItems(p *db.AssistantPageRow, status string, l i18n.Lang) 
 		return nil
 	}
 	switch status {
-	case refreshStateChecking:
+	case RefreshStateChecking:
 		return []wire.Component{{Type: wire.ComponentText, Key: "persona.status", Text: watchWord(l, "checking_now"), Style: "caption"}}
 	case refreshStateNoReading:
 		return []wire.Component{{Type: wire.ComponentText, Key: "persona.status", Text: watchWord(l, "check_no_update"), Style: "caption"}}
@@ -496,11 +496,11 @@ type pageRefreshSample struct {
 	startToReading time.Duration
 }
 
-func (s *Service) pageRefreshStatusFor(p *db.AssistantPageRow, readings []db.AssistantPageReadingRow, routine *pageRoutine, now time.Time) string {
+func (c *Component) pageRefreshStatusFor(p *db.AssistantPageRow, readings []db.AssistantPageReadingRow, routine *pageRoutine, now time.Time) string {
 	if p == nil || p.RoutineID == "" || p.Paused {
 		return ""
 	}
-	rs := &s.pages.events.refresh
+	rs := &c.pages.events.refresh
 	rs.mu.Lock()
 	entry := rs.active[p.ID]
 	var state string
@@ -524,7 +524,7 @@ func (s *Service) pageRefreshStatusFor(p *db.AssistantPageRow, readings []db.Ass
 			return refreshStateFailed
 		}
 		if now.Sub(asked) < pageRefreshWatchWindow {
-			return refreshStateChecking
+			return RefreshStateChecking
 		}
 	}
 	if routine != nil && !routine.failedAt.IsZero() {
@@ -535,8 +535,8 @@ func (s *Service) pageRefreshStatusFor(p *db.AssistantPageRow, readings []db.Ass
 	return ""
 }
 
-func (s *Service) beginPageRefresh(pageID string, now time.Time, cancel context.CancelFunc) (runID int64, busy, limited bool) {
-	rs := &s.pages.events.refresh
+func (c *Component) beginPageRefresh(pageID string, now time.Time, cancel context.CancelFunc) (runID int64, busy, limited bool) {
+	rs := &c.pages.events.refresh
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	if rs.active == nil {
@@ -545,7 +545,7 @@ func (s *Service) beginPageRefresh(pageID string, now time.Time, cancel context.
 	if rs.window == nil {
 		rs.window = map[string][]time.Time{}
 	}
-	if cur := rs.active[pageID]; cur != nil && cur.state == refreshStateChecking {
+	if cur := rs.active[pageID]; cur != nil && cur.state == RefreshStateChecking {
 		return 0, true, false
 	}
 	cutoff := now.Add(-pageRefreshWindow)
@@ -557,18 +557,18 @@ func (s *Service) beginPageRefresh(pageID string, now time.Time, cancel context.
 		}
 	}
 	rs.window[pageID] = keep
-	if len(keep) >= pageRefreshLimit {
+	if len(keep) >= PageRefreshLimit {
 		return 0, false, true
 	}
 	rs.window[pageID] = append(keep, now)
 	rs.seq++
 	id := rs.seq
-	rs.active[pageID] = &pageRefreshEntry{id: id, state: refreshStateChecking, tapAt: now, cancel: cancel}
+	rs.active[pageID] = &pageRefreshEntry{id: id, state: RefreshStateChecking, tapAt: now, cancel: cancel}
 	return id, false, false
 }
 
-func (s *Service) abortPageRefresh(pageID string, runID int64) {
-	rs := &s.pages.events.refresh
+func (c *Component) abortPageRefresh(pageID string, runID int64) {
+	rs := &c.pages.events.refresh
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	if cur := rs.active[pageID]; cur != nil && cur.id == runID {
@@ -582,8 +582,8 @@ func (s *Service) abortPageRefresh(pageID string, runID int64) {
 	}
 }
 
-func (s *Service) notePageRefreshStarted(pageID string, runID int64, startAt time.Time) {
-	rs := &s.pages.events.refresh
+func (c *Component) notePageRefreshStarted(pageID string, runID int64, startAt time.Time) {
+	rs := &c.pages.events.refresh
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	if cur := rs.active[pageID]; cur != nil && cur.id == runID {
@@ -591,8 +591,8 @@ func (s *Service) notePageRefreshStarted(pageID string, runID int64, startAt tim
 	}
 }
 
-func (s *Service) notePageRefreshWatching(pageID string, runID int64) {
-	rs := &s.pages.events.refresh
+func (c *Component) notePageRefreshWatching(pageID string, runID int64) {
+	rs := &c.pages.events.refresh
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	if cur := rs.active[pageID]; cur != nil && cur.id == runID {
@@ -600,12 +600,12 @@ func (s *Service) notePageRefreshWatching(pageID string, runID int64) {
 	}
 }
 
-func (s *Service) finishPageRefresh(ctx context.Context, pageID string, runID int64, state, outcome string, at time.Time) bool {
-	rs := &s.pages.events.refresh
-	loc := s.location(ctx)
+func (c *Component) finishPageRefresh(ctx context.Context, pageID string, runID int64, state, outcome string, at time.Time) bool {
+	rs := &c.pages.events.refresh
+	loc := c.host.Location(ctx)
 	rs.mu.Lock()
 	cur := rs.active[pageID]
-	if cur == nil || cur.id != runID || cur.state != refreshStateChecking {
+	if cur == nil || cur.id != runID || cur.state != RefreshStateChecking {
 		rs.mu.Unlock()
 		return false
 	}
@@ -625,15 +625,15 @@ func (s *Service) finishPageRefresh(ctx context.Context, pageID string, runID in
 	}
 	rs.days[day] = append(rs.days[day], sample)
 	rs.mu.Unlock()
-	s.logPageRefreshes(ctx, at)
+	c.LogPageRefreshes(ctx, at)
 	return true
 }
 
 // clearPageRefreshOnReading clears any pending manual refresh state for pageID when a reading lands, recording the
 // separated tap->start and start->reading timings.
-func (s *Service) clearPageRefreshOnReading(ctx context.Context, pageID string, readingAt time.Time) {
-	rs := &s.pages.events.refresh
-	loc := s.location(ctx)
+func (c *Component) clearPageRefreshOnReading(ctx context.Context, pageID string, readingAt time.Time) {
+	rs := &c.pages.events.refresh
+	loc := c.host.Location(ctx)
 	rs.mu.Lock()
 	cur := rs.active[pageID]
 	delete(rs.active, pageID)
@@ -641,7 +641,7 @@ func (s *Service) clearPageRefreshOnReading(ctx context.Context, pageID string, 
 		if cur.cancel != nil {
 			cur.cancel()
 		}
-		if cur.state == refreshStateChecking {
+		if cur.state == RefreshStateChecking {
 			sample := pageRefreshSample{outcome: refreshOutcomeUpdated}
 			if !cur.startAt.IsZero() {
 				sample.hasStart = true
@@ -660,12 +660,12 @@ func (s *Service) clearPageRefreshOnReading(ctx context.Context, pageID string, 
 		}
 	}
 	rs.mu.Unlock()
-	s.logPageRefreshes(ctx, readingAt)
+	c.LogPageRefreshes(ctx, readingAt)
 }
 
 // cancelPageRefresh drops any in-memory refresh state for pageID (pause, remove, delete).
-func (s *Service) cancelPageRefresh(pageID string) {
-	rs := &s.pages.events.refresh
+func (c *Component) cancelPageRefresh(pageID string) {
+	rs := &c.pages.events.refresh
 	rs.mu.Lock()
 	if cur := rs.active[pageID]; cur != nil {
 		if cur.cancel != nil {
@@ -676,12 +676,12 @@ func (s *Service) cancelPageRefresh(pageID string) {
 	rs.mu.Unlock()
 }
 
-// logPageRefreshes logs completed local days before now's day once each, separating tap-to-start and start-to-reading
+// LogPageRefreshes logs completed local days before now's day once each, separating tap-to-start and start-to-reading
 // latencies (Principle 7).
-func (s *Service) logPageRefreshes(ctx context.Context, now time.Time) {
-	loc := s.location(ctx)
+func (c *Component) LogPageRefreshes(ctx context.Context, now time.Time) {
+	loc := c.host.Location(ctx)
 	today := now.In(loc).Format(time.DateOnly)
-	rs := &s.pages.events.refresh
+	rs := &c.pages.events.refresh
 	rs.mu.Lock()
 	if len(rs.days) == 0 {
 		rs.mu.Unlock()
@@ -706,10 +706,8 @@ func (s *Service) logPageRefreshes(ctx context.Context, now time.Time) {
 		}
 	}
 	rs.mu.Unlock()
-	if s.logf != nil {
-		for _, line := range lines {
-			s.logf("%s", line)
-		}
+	for _, line := range lines {
+		c.host.Logf("%s", line)
 	}
 }
 
@@ -780,8 +778,8 @@ func (r *pageRequest) pageWatchAction(ctx context.Context, p *db.AssistantPageRo
 			_, _, _ = r.st.ClearAssistantPageRefresh(ctx, p.ID, r.now)
 		}
 		if changed {
-			r.s.pageChanged(p.ID, pageContent)
-			r.s.pageChanged(pagesIndex, pageContent)
+			r.s.PageChanged(p.ID, PageContent)
+			r.s.PageChanged(PagesIndex, PageContent)
 		}
 		p, err = r.st.AssistantPage(ctx, updated.ID)
 		if err != nil {
@@ -809,7 +807,7 @@ func (r *pageRequest) pageWatchAction(ctx context.Context, p *db.AssistantPageRo
 			return extension.ActionResult{}, err
 		}
 		if changed {
-			r.s.pageChanged(p.ID, pageContent)
+			r.s.PageChanged(p.ID, PageContent)
 		}
 		p, err = r.st.AssistantPage(ctx, updated.ID)
 		if err != nil {
@@ -837,9 +835,9 @@ func (r *pageRequest) pageWatchAction(ctx context.Context, p *db.AssistantPageRo
 			return extension.ActionResult{}, err
 		}
 		if changed {
-			r.s.pagesListChanged(ctx)
-			r.s.pageChanged(p.ID, pageContent)
-			r.s.pageChanged(overviewCardID(p.ID), pageContent)
+			r.s.PagesListChanged(ctx)
+			r.s.PageChanged(p.ID, PageContent)
+			r.s.PageChanged(OverviewCardID(p.ID), PageContent)
 		}
 		p, err = r.st.AssistantPage(ctx, updated.ID)
 		if err != nil {
@@ -865,7 +863,7 @@ func (r *pageRequest) pageRefresh(ctx context.Context, p *db.AssistantPageRow) (
 	}
 	readings, _ := r.st.AssistantPageReadings(ctx, p.ID, 1)
 	routine := r.s.pageRoutineView(ctx, p.RoutineID)
-	if r.s.pageRefreshStatusFor(p, readings, routine, r.now) == refreshStateChecking {
+	if r.s.pageRefreshStatusFor(p, readings, routine, r.now) == RefreshStateChecking {
 		return r.pageResult(ctx, p, r.state.P, watchWord(r.l, "already_checking"))
 	}
 	watchCtx, cancel := context.WithTimeout(context.Background(), pageRefreshWatchWindow)
@@ -886,21 +884,21 @@ func (r *pageRequest) pageRefresh(ctx context.Context, p *db.AssistantPageRow) (
 	pCopy := *p
 	pCopy.RefreshAskedAt = updated.RefreshAskedAt
 	pCopy.RefreshDevice = updated.RefreshDevice
-	r.s.pageChanged(p.ID, pageStatus)
+	r.s.PageChanged(p.ID, PageStatus)
 	go r.s.runPageRefresh(watchCtx, p.ID, p.RoutineID, runID, r.now)
 	return r.pageResult(ctx, &pCopy, r.state.P, watchWord(r.l, "checking_now"))
 }
 
 // runPageRefresh starts the routine bound to pageID and watches until a reading arrives, the turn ends without one,
 // or the run fails.
-func (s *Service) runPageRefresh(watchCtx context.Context, pageID, routineID string, runID int64, tapAt time.Time) {
+func (s *Component) runPageRefresh(watchCtx context.Context, pageID, routineID string, runID int64, tapAt time.Time) {
 	defer s.clearWatchCancel(pageID, runID)
 	runCtx, cancelRun := context.WithTimeout(watchCtx, 2*time.Minute)
-	sess, err := s.runTaskNow(runCtx, routineID, time.Now())
+	sess, err := s.host.RunTaskNow(runCtx, routineID, time.Now())
 	cancelRun()
 	startAt := time.Now()
 	if err != nil {
-		if run, ok := s.busyTaskRun(watchCtx, routineID, err); ok {
+		if run, ok := s.host.BusyTaskRun(watchCtx, routineID, err); ok {
 			sess, err = run, nil
 		}
 	}
@@ -910,35 +908,35 @@ func (s *Service) runPageRefresh(watchCtx context.Context, pageID, routineID str
 		}
 		s.clearPageRefreshDB(pageID)
 		if s.finishPageRefresh(context.Background(), pageID, runID, refreshStateFailed, refreshOutcomeFailed, time.Now()) {
-			s.pageChanged(pageID, pageStatus)
+			s.PageChanged(pageID, PageStatus)
 		}
 		return
 	}
 	s.notePageRefreshStarted(pageID, runID, startAt)
-	ended, _ := s.waitTurnEndTracked(watchCtx, sess.MachineID, sess.SessionID, func() {
+	ended, _ := s.host.WaitTurnEndTracked(watchCtx, sess.MachineID, sess.SessionID, func() {
 		s.notePageRefreshWatching(pageID, runID)
 	}, false)
 	if watchCtx.Err() != nil {
 		return // cleared by pageReadingWritten, pause, or remove
 	}
 	// Check whether a reading already landed right before waitTurnEnd returned.
-	if st, ok := s.pageStore(); ok {
+	if st, ok := s.PageStore(); ok {
 		checkCtx, cancelCheck := context.WithTimeout(context.Background(), 5*time.Second)
 		rows, rerr := st.AssistantPageReadings(checkCtx, pageID, 1)
 		cancelCheck()
 		if rerr == nil && len(rows) > 0 && !rows[0].At.Before(tapAt) {
 			s.clearPageRefreshOnReading(context.Background(), pageID, rows[0].At)
 			s.clearPageRefreshDB(pageID)
-			s.pageChanged(pageID, pageStatus)
+			s.PageChanged(pageID, PageStatus)
 			return
 		}
 	}
 	failed := !ended
 	if !failed {
 		checkCtx, cancelCheck := context.WithTimeout(context.Background(), 10*time.Second)
-		if s.lastTurnAPIError(checkCtx, sess.MachineID, sess.SessionID) != "" {
+		if s.host.LastTurnAPIError(checkCtx, sess.MachineID, sess.SessionID) != "" {
 			failed = true
-		} else if c, ok := s.session(checkCtx, sess.MachineID, sess.SessionID); ok && c.TurnError != "" {
+		} else if c, ok := s.host.Session(checkCtx, sess.MachineID, sess.SessionID); ok && c.TurnError != "" {
 			failed = true
 		} else if r := s.pageRoutineView(checkCtx, routineID); r != nil && !r.failedAt.IsZero() && !r.failedAt.Before(tapAt.Add(-time.Second)) {
 			failed = true
@@ -951,12 +949,12 @@ func (s *Service) runPageRefresh(watchCtx context.Context, pageID, routineID str
 		state, outcome = refreshStateFailed, refreshOutcomeFailed
 	}
 	if s.finishPageRefresh(context.Background(), pageID, runID, state, outcome, time.Now()) {
-		s.pageChanged(pageID, pageStatus)
+		s.PageChanged(pageID, PageStatus)
 	}
 }
 
-func (s *Service) clearPageRefreshDB(pageID string) {
-	st, ok := s.pageStore()
+func (c *Component) clearPageRefreshDB(pageID string) {
+	st, ok := c.PageStore()
 	if !ok {
 		return
 	}
@@ -965,8 +963,8 @@ func (s *Service) clearPageRefreshDB(pageID string) {
 	_, _, _ = st.ClearAssistantPageRefresh(ctx, pageID, time.Now())
 }
 
-func (s *Service) clearWatchCancel(pageID string, runID int64) {
-	rs := &s.pages.events.refresh
+func (c *Component) clearWatchCancel(pageID string, runID int64) {
+	rs := &c.pages.events.refresh
 	rs.mu.Lock()
 	if cur := rs.active[pageID]; cur != nil && cur.id == runID && cur.cancel != nil {
 		cur.cancel()
