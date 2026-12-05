@@ -115,7 +115,7 @@ func TestTaskViewResolvesOnlyRequestedTask(t *testing.T) {
 }
 
 func TestTasksViewMemoSkipsLauncherRecovery(t *testing.T) {
-	productionWait(t, &models.LauncherRecoverySecond)
+	productionWait(t, launcherRecoverySecond)
 	s, f, _ := taskViewFixture(t)
 	f.setHello(func(h *Hello) {
 		h.Models.LauncherRecovery = map[string]LauncherRecovery{

@@ -1200,11 +1200,11 @@ func (s *Service) sessionState(ctx context.Context, machine, id string) (proto.S
 	return proto.Session{}, s.probeUnlistedSession(ctx, machine, id, false), nil
 }
 
-// devices are the user's machines.
 // standalone: the assistant runs with neither a hub nor a devices layer (a test's, an embedder's), so there is no
 // computer to sync with.
 func (s *Service) standalone() bool { return s.hub == nil && s.devs == nil }
 
+// devices are the user's machines.
 func (s *Service) devices(ctx context.Context) []Device {
 	return slices.Clone(s.deviceInventory(ctx).Devices)
 }

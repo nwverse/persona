@@ -250,9 +250,9 @@ func pickerNames(t *testing.T, s *Service, purpose string) []string {
 
 func fastLauncherRecovery(t *testing.T) {
 	t.Helper()
-	old := models.LauncherRecoveryPoll
-	models.LauncherRecoveryPoll = 2 * time.Millisecond
-	t.Cleanup(func() { models.LauncherRecoveryPoll = old })
+	old := *launcherRecoveryPoll
+	*launcherRecoveryPoll = 2 * time.Millisecond
+	t.Cleanup(func() { *launcherRecoveryPoll = old })
 }
 
 func setLauncherRecovery(f *fakeHub, waitSeconds int, fallbacks map[string][]string) {

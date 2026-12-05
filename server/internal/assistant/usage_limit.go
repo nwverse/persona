@@ -19,7 +19,7 @@ import (
 const (
 	// limitContinueAfter / limitContinueSpread: the manager continues a turn its usage limit stopped this long after
 	// the reset, spread over limitContinueSpread so that the agents on one account do not all start in the same second.
-	limitContinueAfter  = time.Minute
+	limitContinueAfter  = models.LimitContinueAfter
 	limitContinueSpread = 30 * time.Second
 	// maxLimitContinues: how many times the manager continues after a usage limit with no turn that did any work in
 	// between (a reset read too early: each continuation is refused again at once).

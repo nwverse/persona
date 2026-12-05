@@ -238,15 +238,15 @@ const (
 	maxLauncherRecoverySeconds     = 120
 )
 
-var LauncherRecoveryPoll, LauncherRecoverySecond = time.Second, time.Second
+var launcherRecoveryPoll, launcherRecoverySecond = time.Second, time.Second
 
 func (c *Component) LauncherRecovery(ctx context.Context, machine, name string) (time.Duration, []string) {
 	cfg := c.host.Hello(ctx).Models.LauncherRecovery[machine]
-	wait := defaultLauncherRecoverySeconds * LauncherRecoverySecond
+	wait := defaultLauncherRecoverySeconds * launcherRecoverySecond
 	if cfg.WaitSeconds > 0 {
-		wait = time.Duration(cfg.WaitSeconds) * LauncherRecoverySecond
+		wait = time.Duration(cfg.WaitSeconds) * launcherRecoverySecond
 	}
-	if most := maxLauncherRecoverySeconds * LauncherRecoverySecond; wait > most {
+	if most := maxLauncherRecoverySeconds * launcherRecoverySecond; wait > most {
 		wait = most
 	}
 	return wait, cfg.Fallbacks[name]
@@ -260,7 +260,7 @@ func (c *Component) LauncherRecovery(ctx context.Context, machine, name string) 
 func (c *Component) WaitMainChatLauncher(ctx context.Context, machine, name string, wait time.Duration) MainChatFitResult {
 	wctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	ticker := time.NewTicker(LauncherRecoveryPoll)
+	ticker := time.NewTicker(launcherRecoveryPoll)
 	defer ticker.Stop()
 	last := MainChatFitResult{Fit: MainChatGone, Transient: true}
 	haveCatalog := false

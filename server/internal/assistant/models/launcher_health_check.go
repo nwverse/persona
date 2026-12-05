@@ -144,6 +144,10 @@ func (c *Component) StartLauncher(ctx context.Context, launcher string) string {
 }
 
 const transientHealthRetry = 5 * time.Minute
+
+// LimitContinueAfter is how long after a usage limit's reset the root continues the turn the limit stopped
+// (usage_limit.go's limitContinueAfter) and the health check retries the launcher it found at its limit.
+const LimitContinueAfter = time.Minute
 const maxTransientHealthRetries = 3
 
 type transientHealthMiss struct {
@@ -176,7 +180,7 @@ func (r LauncherHealth) TransientRetryAt(now time.Time, interval time.Duration) 
 
 func (r LauncherHealth) quotaResetRetryAt() time.Time {
 	if reset, ok := r.LimitReset(); ok && !r.AgyQuota() {
-		at := reset.Add(time.Minute)
+		at := reset.Add(LimitContinueAfter)
 		if r.CheckedAt.Before(at) {
 			return at
 		}

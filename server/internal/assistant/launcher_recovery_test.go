@@ -23,7 +23,7 @@ func launcherListCalls(f *fakeHub) []map[string]any {
 
 func TestMainChatLauncherRecoversWithFreshDiscovery(t *testing.T) {
 	fastLauncherRecovery(t)
-	productionWait(t, &models.LauncherRecoverySecond)
+	productionWait(t, launcherRecoverySecond)
 	s, f := kindFixture(t)
 	setLauncherRecovery(f, 1, nil)
 	f.launcherList = []proto.Launcher{{Name: "cx", Agent: "codex"}}
@@ -89,9 +89,9 @@ func TestMainChatLauncherRefreshFailureDoesNotCountAsRecovery(t *testing.T) {
 
 func TestMainChatLauncherRefreshFailurePreservedOnBudgetCutoff(t *testing.T) {
 	t.Run("preserves_earlier_error", func(t *testing.T) {
-		old := models.LauncherRecoveryPoll
-		models.LauncherRecoveryPoll = 20 * time.Millisecond
-		t.Cleanup(func() { models.LauncherRecoveryPoll = old })
+		old := *launcherRecoveryPoll
+		*launcherRecoveryPoll = 20 * time.Millisecond
+		t.Cleanup(func() { *launcherRecoveryPoll = old })
 		s, f := kindFixture(t)
 		f.launcherList = []proto.Launcher{{Name: "cx", Agent: "codex"}}
 		f.failLauncherRefresh = true
@@ -147,10 +147,10 @@ func TestMainChatLauncherIncompleteRefreshDoesNotCountAsRecovery(t *testing.T) {
 }
 
 func TestMainChatLauncherUsesCatalogFromWithinRecoveryBudget(t *testing.T) {
-	productionWait(t, &models.LauncherRecoverySecond)
-	old := models.LauncherRecoveryPoll
-	models.LauncherRecoveryPoll = 2 * time.Second
-	t.Cleanup(func() { models.LauncherRecoveryPoll = old })
+	productionWait(t, launcherRecoverySecond)
+	old := *launcherRecoveryPoll
+	*launcherRecoveryPoll = 2 * time.Second
+	t.Cleanup(func() { *launcherRecoveryPoll = old })
 	s, f := kindFixture(t)
 	setLauncherRecovery(f, 2, map[string][]string{"wrap": {"claude"}})
 	f.launcherList = []proto.Launcher{{Name: "cx", Agent: "codex"}}
@@ -312,7 +312,7 @@ func TestMainChatLauncherFallbackDiscoveryHonorsCancellation(t *testing.T) {
 }
 
 func TestLauncherRecoveryWaitDefaultsAndIsBounded(t *testing.T) {
-	productionWait(t, &models.LauncherRecoverySecond)
+	productionWait(t, launcherRecoverySecond)
 	s, f := kindFixture(t)
 	if wait, _ := s.models().LauncherRecovery(context.Background(), "server", "wrap"); wait != 30*time.Second {
 		t.Fatalf("default wait = %s", wait)
@@ -370,7 +370,7 @@ func TestTaskBaselineUsesOnlyConfiguredRemoteFallback(t *testing.T) {
 
 func TestTaskBaselineWaitsForRemoteLauncherRecovery(t *testing.T) {
 	fastLauncherRecovery(t)
-	productionWait(t, &models.LauncherRecoverySecond)
+	productionWait(t, launcherRecoverySecond)
 	f := newFakeHub().withMachine()
 	f.sessions["remote"] = nil
 	f.zshrc = map[string][]proto.Launcher{
