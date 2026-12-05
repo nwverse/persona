@@ -37,9 +37,16 @@ func (c *devAttachCapture) config() (json.RawMessage, []byte) {
 	return c.body["config"], c.raw
 }
 
+func (c *devAttachCapture) secrets() json.RawMessage {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.body["secrets"]
+}
+
 // TestDevHangConfigObject pins the CLI side of #23175: a directory without extension.dev.json has no dev settings,
 // so the attach body must carry "config": {} (an empty object). A nil json.RawMessage used to encode as JSON null,
-// which the hub's strict config-object validation rejects with 400. A present extension.dev.json is forwarded as is.
+// which the hub's strict config-object validation rejects with 400. A present extension.dev.json is forwarded as is:
+// the subtest asserts both its config object and its secrets object reach the attach request unchanged.
 func TestDevHangConfigObject(t *testing.T) {
 	t.Run("missing dev config sends an empty object", func(t *testing.T) {
 		dir := t.TempDir()
@@ -95,6 +102,10 @@ func TestDevHangConfigObject(t *testing.T) {
 		cfg, raw := capture.config()
 		if string(cfg) != `{"greeting":"hi"}` {
 			t.Fatalf("config = %s, want the dev file's object; raw body: %s", cfg, raw)
+		}
+		// The secrets map must be forwarded as the object from extension.dev.json, not dropped or encoded as null.
+		if sec := capture.secrets(); string(sec) != `{"api_key":"secret"}` {
+			t.Fatalf("secrets = %s, want {\"api_key\":\"secret\"}; raw body: %s", sec, raw)
 		}
 	})
 }
