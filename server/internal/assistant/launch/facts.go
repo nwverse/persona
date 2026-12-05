@@ -14,6 +14,7 @@ type RuntimeDecl struct {
 	protocols        ProtocolList
 	effortVia        EffortWire
 	efforts          EffortList
+	effortPolicy     EffortPolicy
 	families         ModelFamilyList
 	managed          Managed
 	fastSpeed        FastSpeed
@@ -29,6 +30,7 @@ func NewRuntimeDeclBuilder(name RuntimeName) RuntimeDeclBuilder {
 		runtimeDeclBuilder: RuntimeDecl{
 			name:             name,
 			effortVia:        EffortWireCLIFlag(),
+			effortPolicy:     EffortPolicyRefuseExplicit(),
 			managed:          ManagedNo(),
 			fastSpeed:        FastSpeedUnsupported(),
 			enforcesReadonly: ReadonlyEnforced(),
@@ -52,6 +54,13 @@ func (b RuntimeDeclBuilder) WithEfforts(via EffortWire, efforts EffortList) Runt
 	return RuntimeDeclBuilder{runtimeDeclBuilder: r}
 }
 
+// WithEffortPolicy sets how the runtime handles an unsupported thinking effort.
+func (b RuntimeDeclBuilder) WithEffortPolicy(policy EffortPolicy) RuntimeDeclBuilder {
+	r := b.runtimeDeclBuilder
+	r.effortPolicy = policy
+	return RuntimeDeclBuilder{runtimeDeclBuilder: r}
+}
+
 // WithCapabilities sets the runtime's native model families, fast speed support, and readonly enforcement level.
 func (b RuntimeDeclBuilder) WithCapabilities(
 	families ModelFamilyList,
@@ -71,6 +80,7 @@ func (b RuntimeDeclBuilder) Build() (out outcome.Of[RuntimeDecl, Fail]) {
 	var parts []fail.Invalid
 	parts = wrong(parts, r.name != (RuntimeName{}), "launch.runtime.no_name", "runtime")
 	parts = wrong(parts, r.effortVia != (EffortWire{}), "launch.runtime.no_effort_via", "effortVia")
+	parts = wrong(parts, r.effortPolicy != (EffortPolicy{}), "launch.runtime.no_effort_policy", "effortPolicy")
 	parts = wrong(parts, r.managed != (Managed{}), "launch.runtime.no_managed", "managed")
 	parts = wrong(parts, r.fastSpeed != (FastSpeed{}), "launch.runtime.no_fast_speed", "fastSpeed")
 	parts = wrong(parts, r.enforcesReadonly != (Readonly{}), "launch.runtime.no_readonly", "readonly")

@@ -440,6 +440,95 @@ func TestResolveEffortSuffixWireFoldingAndEffortValidation(t *testing.T) {
 	}
 }
 
+func TestResolveRuntimeEffortPolicyDeclarative(t *testing.T) {
+	buildFacts := func(t *testing.T, policy launch.EffortPolicy) launch.LaunchFacts {
+		t.Helper()
+		rt := domaintest.Ok(t, launch.NewRuntimeDeclBuilder(mustRuntime(t, "customrt")).
+			WithEfforts(launch.EffortWireNone(), launch.NewEffortList(nil)).
+			WithEffortPolicy(policy).
+			Build())
+		ch := domaintest.Ok(t, launch.NewChannelDeclBuilder(
+			mustChannel(t, "native:customrt"),
+			launch.ChannelKindNative(),
+			launch.ModelPolicyPassthrough(),
+		).WithRuntime(mustRuntime(t, "customrt")).Build())
+		m := domaintest.Ok(t, launch.NewMachineFactBuilder(mustMachine(t, "alpha"), launch.OnlineYes(), launch.ReadinessKnown()).
+			WithInventory(
+				launch.NewRuntimeNameList([]launch.RuntimeName{mustRuntime(t, "customrt")}),
+				launch.NewChannelNameList([]launch.ChannelName{mustChannel(t, "native:customrt")}),
+				launch.NewChannelNameList(nil),
+			).Build())
+		caller := domaintest.Ok(t, launch.NewCallerAuthority(
+			launch.CapabilityFull(),
+			opt.None[agentref.Ref](),
+			launch.OutboundAllowed(),
+			launch.PromptReadonlyDenied(),
+		))
+		modelDefaults := domaintest.Ok(t, launch.NewDefaultsLayerBuilder().
+			WithExecution(
+				opt.Some(mustRuntime(t, "customrt")),
+				opt.Some(mustChannel(t, "native:customrt")),
+				opt.None[launch.LauncherAlias](),
+				opt.None[launch.ModelQuery](),
+				opt.Some(launch.EffortHigh()),
+				opt.None[launch.Speed](),
+			).Build())
+		return domaintest.Ok(t, launch.NewLaunchFactsBuilder().
+			WithDeclarations(
+				launch.NewRuntimeDeclList([]launch.RuntimeDecl{rt}),
+				launch.NewChannelDeclList([]launch.ChannelDecl{ch}),
+				launch.NewLauncherBindingList(nil),
+			).
+			WithMachines(launch.NewMachineFactList([]launch.MachineFact{m})).
+			WithPresets(launch.NewPresetDeclList(nil)).
+			WithDefaults(domaintest.Ok(t, launch.NewDefaultsLayerBuilder().Build()), modelDefaults).
+			WithCaller(caller).
+			Build())
+	}
+
+	explicitDraft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+		WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+		WithExecution(domaintest.Ok(t, launch.NewExecutionDraftBuilder().
+			WithRuntime(mustRuntime(t, "customrt")).
+			WithEffort(launch.EffortLow()).
+			Build())).
+		Build())
+	defaultDraft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+		WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+		Build())
+
+	t.Run("refuse explicit and drop default", func(t *testing.T) {
+		facts := buildFacts(t, launch.EffortPolicyRefuseExplicit())
+		if code := domaintest.Fails(t, launch.Resolve(explicitDraft, facts)); code != "refused launch.effort.unsupported" {
+			t.Fatalf("explicit effort = %q, want refused launch.effort.unsupported", code)
+		}
+		got := launchtest.ReadResolved(domaintest.Ok(t, launch.Resolve(defaultDraft, facts)))
+		if got.Effort != "" || got.WireEffort != "" || len(got.Notices) != 1 || got.Notices[0].Kind != "default_effort_dropped" {
+			t.Fatalf("default effort got %+v", got)
+		}
+	})
+
+	t.Run("drop explicit and default without runtime name check", func(t *testing.T) {
+		facts := buildFacts(t, launch.EffortPolicyDrop())
+		got := launchtest.ReadResolved(domaintest.Ok(t, launch.Resolve(explicitDraft, facts)))
+		if got.Effort != "" || got.WireEffort != "" || len(got.Notices) != 1 || got.Notices[0].Kind != "default_effort_dropped" {
+			t.Fatalf("drop policy explicit got %+v", got)
+		}
+	})
+
+	t.Run("passthrough explicit and drop default", func(t *testing.T) {
+		facts := buildFacts(t, launch.EffortPolicyPassthroughExplicit())
+		gotExplicit := launchtest.ReadResolved(domaintest.Ok(t, launch.Resolve(explicitDraft, facts)))
+		if gotExplicit.Effort != "low" || gotExplicit.WireEffort != "low" || gotExplicit.Folded {
+			t.Fatalf("passthrough policy explicit got %+v", gotExplicit)
+		}
+		gotDefault := launchtest.ReadResolved(domaintest.Ok(t, launch.Resolve(defaultDraft, facts)))
+		if gotDefault.Effort != "" || gotDefault.WireEffort != "" || len(gotDefault.Notices) != 1 || gotDefault.Notices[0].Kind != "default_effort_dropped" {
+			t.Fatalf("passthrough policy default got %+v", gotDefault)
+		}
+	})
+}
+
 func TestResolveCapabilityCeilingInheritanceAndReadonlyEnforcement(t *testing.T) {
 	facts := syntheticFacts(t, launch.CapabilityWorkspace(), launch.PromptReadonlyDenied())
 

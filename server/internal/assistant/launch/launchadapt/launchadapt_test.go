@@ -230,3 +230,80 @@ func TestSameExplicitChoicesAllowsSameRuntimeStandIn(t *testing.T) {
 		t.Fatalf("expected non-stand-in explicit channel drift to be rejected")
 	}
 }
+
+func TestNoModeAndWorkRuntimeEffortPoliciesInBuildLaunchFacts(t *testing.T) {
+	baseFacts := func(host string, deferExplicit bool) assistantwire.LaunchFactsSnapshot {
+		return assistantwire.LaunchFactsSnapshot{
+			Runtimes: []proto.RuntimeCapability{
+				{Runtime: "omp", EffortVia: proto.EffortNone, Managed: true},
+				{Runtime: "pi"},
+			},
+			Channels: []proto.ChannelSupply{
+				{Name: proto.NativeChannel("omp"), Kind: proto.ChannelNative, Runtime: "omp"},
+				{Name: proto.NativeChannel("pi"), Kind: proto.ChannelNative, Runtime: "pi"},
+			},
+			Aliases: []proto.LauncherAlias{
+				{Launcher: "omp", Spec: proto.ExecutionSpec{Runtime: "omp", Channel: proto.NativeChannel("omp")}},
+				{Launcher: "pi", Spec: proto.ExecutionSpec{Runtime: "pi", Channel: proto.NativeChannel("pi")}},
+			},
+			Machines: []proto.MachineReadiness{{
+				Machine:  "box",
+				Name:     "box",
+				Online:   true,
+				Known:    true,
+				Runtimes: []string{"omp", "pi"},
+				Channels: []string{proto.NativeChannel("omp"), proto.NativeChannel("pi")},
+			}},
+			ModelDefaults:             assistantwire.LaunchDefaultsInput{Launcher: "omp", Model: "provider/settings-model", Effort: "high"},
+			Caller:                    assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+			EffectiveHost:             host,
+			DeferNoModeExplicitEffort: deferExplicit,
+		}
+	}
+
+	t.Run("omp on herdr defers explicit effort for direct app start and drops default", func(t *testing.T) {
+		gotExplicit := domaintest.Ok(t, launchadapt.ResolveDraft(launchadapt.DraftFromHTTPSession, assistantwire.LaunchResolveInput{
+			Draft: assistantwire.LaunchDraftInput{Machine: "box", Launcher: "omp", Effort: "low"},
+			Facts: baseFacts(proto.EngineHerdr, true),
+		}))
+		if gotExplicit.WireEffort != "low" {
+			t.Fatalf("explicit omp effort = %+v, want low", gotExplicit)
+		}
+		gotDefault := domaintest.Ok(t, launchadapt.ResolveDraft(launchadapt.DraftFromHTTPSession, assistantwire.LaunchResolveInput{
+			Draft: assistantwire.LaunchDraftInput{Machine: "box"},
+			Facts: baseFacts(proto.EngineHerdr, true),
+		}))
+		if gotDefault.WireEffort != "" || gotDefault.WireModel != "provider/settings-model" {
+			t.Fatalf("default omp on herdr = %+v, want dropped effort and settings model", gotDefault)
+		}
+	})
+
+	t.Run("omp on herdr refuses explicit effort for assistant tool calls", func(t *testing.T) {
+		if code := domaintest.Fails(t, launchadapt.ResolveDraft(launchadapt.DraftFromAgentStart, assistantwire.LaunchResolveInput{
+			Draft: assistantwire.LaunchDraftInput{Machine: "box", Launcher: "omp", Effort: "high"},
+			Facts: baseFacts(proto.EngineHerdr, false),
+		})); code != "refused launch.effort.unsupported" {
+			t.Fatalf("omp explicit effort on agent_start = %q", code)
+		}
+	})
+
+	t.Run("omp on tern keeps model settings effort", func(t *testing.T) {
+		got := domaintest.Ok(t, launchadapt.ResolveDraft(launchadapt.DraftFromHTTPSession, assistantwire.LaunchResolveInput{
+			Draft: assistantwire.LaunchDraftInput{Machine: "box", Launcher: "omp"},
+			Facts: baseFacts(proto.EngineTern, true),
+		}))
+		if got.WireEffort != "high" || got.WireModel != "provider/settings-model" {
+			t.Fatalf("omp on tern = %+v, want model+effort kept", got)
+		}
+	})
+
+	t.Run("work agent pi drops explicit effort without refusing", func(t *testing.T) {
+		got := domaintest.Ok(t, launchadapt.ResolveDraft(launchadapt.DraftFromAgentStart, assistantwire.LaunchResolveInput{
+			Draft: assistantwire.LaunchDraftInput{Machine: "box", Launcher: "pi", Effort: "high"},
+			Facts: baseFacts(proto.EngineHerdr, false),
+		}))
+		if got.WireEffort != "" {
+			t.Fatalf("pi explicit effort = %+v, want dropped", got)
+		}
+	})
+}

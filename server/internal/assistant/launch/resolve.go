@@ -446,20 +446,33 @@ func Resolve(draft LaunchDraft, facts LaunchFacts) (out outcome.Of[ResolvedLaunc
 			noEffortSupport := rtDecl.effortVia == EffortWireNone() && finalEffortWire != EffortWireModelSuffix()
 			unsupportedLevel := len(supported.effortList) > 0 && !containsEffort(supported.effortList, eff)
 			if noEffortSupport || unsupportedLevel {
-				if isExplicitSource(effortSrc) && rtDecl.name.runtimeName != "pi" && rtDecl.name.runtimeName != "cursor" {
-					return out.Err(effortUnsupportedFailure{
-						Refusal:   fail.NewRefusal(fail.NewCode("launch.effort.unsupported")),
-						runtime:   rtDecl.name,
-						effort:    eff,
-						supported: supported,
+				if isExplicitSource(effortSrc) {
+					switch rtDecl.effortPolicy {
+					case EffortPolicyRefuseExplicit():
+						return out.Err(effortUnsupportedFailure{
+							Refusal:   fail.NewRefusal(fail.NewCode("launch.effort.unsupported")),
+							runtime:   rtDecl.name,
+							effort:    eff,
+							supported: supported,
+						})
+					case EffortPolicyPassthroughExplicit():
+						// Keep explicit effort verbatim on the wire for downstream node validation.
+					default:
+						finalEffort = opt.None[Effort]()
+						wireEffort = opt.None[Effort]()
+						notices = append(notices, ResolutionNotice{
+							kind:          NoticeKindDefaultEffortDropped(),
+							droppedEffort: opt.Some(eff),
+						})
+					}
+				} else {
+					finalEffort = opt.None[Effort]()
+					wireEffort = opt.None[Effort]()
+					notices = append(notices, ResolutionNotice{
+						kind:          NoticeKindDefaultEffortDropped(),
+						droppedEffort: opt.Some(eff),
 					})
 				}
-				finalEffort = opt.None[Effort]()
-				wireEffort = opt.None[Effort]()
-				notices = append(notices, ResolutionNotice{
-					kind:          NoticeKindDefaultEffortDropped(),
-					droppedEffort: opt.Some(eff),
-				})
 			} else if finalEffortWire == EffortWireModelSuffix() && !finalWireModel.IsNone() && eff != EffortNone() {
 				baseWire := unwrapModelID(finalWireModel)
 				finalWireModel = opt.Some(ModelID{modelID: baseWire.modelID + "-" + eff.word()})
@@ -475,7 +488,7 @@ func Resolve(draft LaunchDraft, facts LaunchFacts) (out outcome.Of[ResolvedLaunc
 	if !merged.speed.val.IsNone() {
 		reqSpeed := unwrapSpeed(merged.speed.val)
 		speedSrc = merged.speed.src
-		if rtDecl.name.runtimeName != "unknown" && !rtDecl.fastSpeed.supportsSpeed(reqSpeed) {
+		if !rtDecl.name.isUnknown() && !rtDecl.fastSpeed.supportsSpeed(reqSpeed) {
 			if isExplicitSource(speedSrc) || (speedSrc == SourcePreset() && !isExplicitSource(rtSrc)) {
 				return out.Err(speedUnsupportedFailure{
 					Refusal: fail.NewRefusal(fail.NewCode("launch.speed.unsupported")),
@@ -1242,7 +1255,7 @@ func runnableAlternatives(
 			continue
 		}
 		for _, rt := range facts.runtimes.runtimeDeclList {
-			if rt.name.runtimeName == "unknown" || (rt.name == avoidRT && ch.name == avoidCH) {
+			if rt.name.isUnknown() || (rt.name == avoidRT && ch.name == avoidCH) {
 				continue
 			}
 			if machine.readiness == ReadinessKnown() && !machine.hasRuntime(rt.name) {
@@ -1304,7 +1317,7 @@ func readonlyAlternatives(
 			continue
 		}
 		for _, rt := range facts.runtimes.runtimeDeclList {
-			if rt.name.runtimeName == "unknown" || (rt.name == avoidRT && ch.name == avoidCH) {
+			if rt.name.isUnknown() || (rt.name == avoidRT && ch.name == avoidCH) {
 				continue
 			}
 			if rt.enforcesReadonly != ReadonlyEnforced() {

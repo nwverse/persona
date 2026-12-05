@@ -35,6 +35,9 @@ func ParseRuntimeName(raw string) (out outcome.Of[RuntimeName, Fail]) {
 // Wire is the runtime name as the wire carries it. Adapters and testkit only.
 func (r RuntimeName) Wire() string { return r.runtimeName }
 
+// isUnknown reports whether r is the placeholder runtime name used when a launcher's runtime could not be determined.
+func (r RuntimeName) isUnknown() bool { return r.runtimeName == "unknown" }
+
 // ChannelName is the upstream connection a runtime uses ("native:claude", a managed gateway name, or "shell:<name>").
 // The zero ChannelName is no channel; ParseChannelName never makes one.
 type ChannelName struct{ channelName string }
@@ -618,6 +621,40 @@ func (k EffortWire) Accept(v EffortWireVisitor) {
 		v.VisitEffortWireNone()
 	default:
 		defect.Raise("launch.EffortWire.Accept", "the zero EffortWire")
+	}
+}
+
+// EffortPolicy is how a runtime handles an unsupported thinking effort (EffortWireNone or an unlisted level).
+// The zero EffortPolicy is unset.
+type EffortPolicy struct{ effortPolicy uint8 }
+
+// EffortPolicyRefuseExplicit refuses an explicit unsupported effort while dropping non-explicit defaults.
+func EffortPolicyRefuseExplicit() EffortPolicy { return EffortPolicy{effortPolicy: 1} }
+
+// EffortPolicyDrop drops any unsupported effort (including explicit caller choices) without refusing the launch.
+func EffortPolicyDrop() EffortPolicy { return EffortPolicy{effortPolicy: 2} }
+
+// EffortPolicyPassthroughExplicit drops non-explicit defaults while keeping explicit effort verbatim for node validation.
+func EffortPolicyPassthroughExplicit() EffortPolicy { return EffortPolicy{effortPolicy: 3} }
+
+// EffortPolicyVisitor is told which unsupported-effort policy p holds.
+type EffortPolicyVisitor interface {
+	VisitEffortPolicyRefuseExplicit()
+	VisitEffortPolicyDrop()
+	VisitEffortPolicyPassthroughExplicit()
+}
+
+// Accept tells v which EffortPolicy p holds; the zero EffortPolicy is a defect.
+func (p EffortPolicy) Accept(v EffortPolicyVisitor) {
+	switch p.effortPolicy {
+	case 1:
+		v.VisitEffortPolicyRefuseExplicit()
+	case 2:
+		v.VisitEffortPolicyDrop()
+	case 3:
+		v.VisitEffortPolicyPassthroughExplicit()
+	default:
+		defect.Raise("launch.EffortPolicy.Accept", "the zero EffortPolicy")
 	}
 }
 

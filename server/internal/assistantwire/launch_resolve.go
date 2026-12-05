@@ -345,17 +345,19 @@ type LaunchMachineFlagInput struct {
 
 // LaunchFactsSnapshot carries all hub-gathered execution declarations and health facts into launchadapt.
 type LaunchFactsSnapshot struct {
-	Runtimes      []proto.RuntimeCapability `json:"runtimes,omitempty"`
-	Channels      []proto.ChannelSupply     `json:"channels,omitempty"`
-	Aliases       []proto.LauncherAlias     `json:"aliases,omitempty"`
-	Machines      []proto.MachineReadiness  `json:"machines,omitempty"`
-	NotLoggedIn   []LaunchMachineFlagInput  `json:"not_logged_in,omitempty"`
-	Unhealthy     []LaunchMachineFlagInput  `json:"unhealthy,omitempty"`
-	PairCatalogs  []LaunchPairCatalogInput  `json:"pair_catalogs,omitempty"`
-	Preset        *LaunchPresetInput        `json:"preset,omitempty"`
-	SpaceDefaults LaunchDefaultsInput       `json:"space_defaults"`
-	ModelDefaults LaunchDefaultsInput       `json:"model_defaults"`
-	Caller        LaunchCallerInput         `json:"caller"`
+	Runtimes                  []proto.RuntimeCapability `json:"runtimes,omitempty"`
+	Channels                  []proto.ChannelSupply     `json:"channels,omitempty"`
+	Aliases                   []proto.LauncherAlias     `json:"aliases,omitempty"`
+	Machines                  []proto.MachineReadiness  `json:"machines,omitempty"`
+	NotLoggedIn               []LaunchMachineFlagInput  `json:"not_logged_in,omitempty"`
+	Unhealthy                 []LaunchMachineFlagInput  `json:"unhealthy,omitempty"`
+	PairCatalogs              []LaunchPairCatalogInput  `json:"pair_catalogs,omitempty"`
+	Preset                    *LaunchPresetInput        `json:"preset,omitempty"`
+	SpaceDefaults             LaunchDefaultsInput       `json:"space_defaults"`
+	ModelDefaults             LaunchDefaultsInput       `json:"model_defaults"`
+	Caller                    LaunchCallerInput         `json:"caller"`
+	EffectiveHost             string                    `json:"effective_host,omitempty"`
+	DeferNoModeExplicitEffort bool                      `json:"defer_no_mode_explicit_effort,omitempty"`
 }
 
 // LaunchResolveInput carries everything launchadapt.ResolveDraft needs to run launch.Resolve and wire the result.

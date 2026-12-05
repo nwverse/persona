@@ -569,9 +569,10 @@ func (s *Service) resolveLaunch(ctx context.Context, req launchResolveReq) (assi
 			ompNative = true
 		}
 	}
+	defaultHost := proto.EngineHostsOf(targetDev.Engine).Default
 	modelDefs = launchadapt.AdjustModelDefaults(assistantwire.LaunchModelDefaultsAdjustInput{
 		SelectedLauncher: selLauncher, SelectedModel: selModel, DraftLauncher: draftIn.Launcher, DraftEffort: draftIn.Effort,
-		DraftHost: draftIn.Host, DefaultEngineHost: proto.EngineHostsOf(targetDev.Engine).Default,
+		DraftHost: draftIn.Host, DefaultEngineHost: defaultHost,
 		OmpIsNative: ompNative, LauncherDefaultEffort: req.LauncherDefaultEffort, ModelDefaults: modelDefs,
 	})
 
@@ -596,6 +597,7 @@ func (s *Service) resolveLaunch(ctx context.Context, req launchResolveReq) (assi
 	}
 
 	snap := d.factsSnapshot()
+	snap.EffectiveHost, snap.DeferNoModeExplicitEffort = cmp.Or(strings.TrimSpace(draftIn.Host), defaultHost), personStart(ctx)
 	snap.Preset, snap.SpaceDefaults, snap.ModelDefaults, snap.Caller = presetInput, spaceDefs, modelDefs, caller
 	wire, rf := kitoutcome.Unpack(launchadapt.ResolveDraft(req.DraftFn, assistantwire.LaunchResolveInput{
 		Draft: draftIn, Facts: snap, SwapNotes: swapNotes, PresetPerm: presetPerm,

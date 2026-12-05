@@ -32,8 +32,13 @@ type Facts struct {
 	hasCaller     bool
 }
 
-// AddRuntime adds one runtime capability declaration.
+// AddRuntime adds one runtime capability declaration with default host/policy context.
 func (f *Facts) AddRuntime(cap proto.RuntimeCapability) {
+	f.AddRuntimeFor(cap, "", false)
+}
+
+// AddRuntimeFor adds one runtime capability declaration using the effective target host and caller effort-refusal policy.
+func (f *Facts) AddRuntimeFor(cap proto.RuntimeCapability, effectiveHost string, deferNoModeExplicitEffort bool) {
 	rt, rf := outcome.Unpack(launch.ParseRuntimeName(cap.Runtime))
 	if rf != nil {
 		return
@@ -68,18 +73,30 @@ func (f *Facts) AddRuntime(cap proto.RuntimeCapability) {
 		fast = launch.FastSpeedUltrafast()
 	}
 	ro := launch.ReadonlyEnforced()
-	switch rt.Wire() {
-	case "agy", "pi", "cursor":
+	if rt.Wire() == "agy" || proto.IsWorkAgentType(rt.Wire()) {
 		ro = launch.ReadonlyPromptOnly()
 	}
 	effortVia := toEffortWire(cap.EffortVia)
-	if cap.EffortVia == "" && len(efforts) == 0 && (rt.Wire() == "pi" || rt.Wire() == "cursor") {
-		effortVia = launch.EffortWireNone()
+	effortPolicy := launch.EffortPolicyRefuseExplicit()
+	switch {
+	case proto.IsWorkAgentType(rt.Wire()):
+		if cap.EffortVia == "" && len(efforts) == 0 {
+			effortVia = launch.EffortWireNone()
+		}
+		effortPolicy = launch.EffortPolicyDrop()
+	case proto.IsNoModeAgentType(rt.Wire()) && effortVia == launch.EffortWireNone():
+		nonNativeHost := effectiveHost != "" && effectiveHost != proto.EngineHerdr && effectiveHost != proto.EngineOrca
+		if nonNativeHost {
+			effortVia = launch.EffortWireCLIFlag()
+		} else if deferNoModeExplicitEffort {
+			effortPolicy = launch.EffortPolicyPassthroughExplicit()
+		}
 	}
 	decl, df := outcome.Unpack(
 		launch.NewRuntimeDeclBuilder(rt).
 			WithProtocols(launch.NewProtocolList(protocols), managed).
 			WithEfforts(effortVia, launch.NewEffortList(efforts)).
+			WithEffortPolicy(effortPolicy).
 			WithCapabilities(launch.NewModelFamilyList(families), fast, ro).
 			Build(),
 	)

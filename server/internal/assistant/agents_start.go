@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -93,14 +92,6 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 			LauncherDefaultEffort: params["launcher_default_effort"] == true,
 		}
 		resolved, _, err := s.resolveLaunch(withPersonStart(ctx), req)
-		passthroughOmp := false
-		var lr *assistantwire.LaunchRefusalError
-		if err != nil && own.effort != "" && errors.As(err, &lr) && lr.Code == assistantwire.LaunchFailEffortUnsupported {
-			req.Draft.Effort = ""
-			if retryRes, _, rerr := s.resolveLaunch(withPersonStart(ctx), req); rerr == nil && retryRes.Runtime == "omp" {
-				resolved, err, passthroughOmp = retryRes, nil, true
-			}
-		}
 		if err != nil {
 			if code, _ := relayErrCode(err); code == proto.CodeLauncherOutOfScope || code == proto.CodeLauncherOwnService {
 				return nil, err
@@ -108,12 +99,6 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 			return nil, badRequest(err, s.appLang(ctx, p.Lang))
 		}
 		s.applyResolvedToParams(ctx, resolved, params)
-		if passthroughOmp {
-			params["effort"] = own.effort
-			if own.permission != "" {
-				params["permission_mode"] = own.permission
-			}
-		}
 		delete(params, "capability")
 		delete(params, "channel")
 		note := formatLaunchNotices(resolved, s.appLang(ctx, p.Lang))
@@ -121,11 +106,6 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 			agent.agent = resolved.Runtime
 		}
 		if m, ok := s.device(ctx, p.MachineID); ok {
-			if params["effort"] == nil && own.effort == "" && params["launcher_default_effort"] != true && resolved.Runtime == "omp" && m.Engine == proto.EngineTern {
-				if b, berr := s.resolveModel(ctx, "agent.new"); berr == nil && b.Effort != "" && b.Provider == launcherProvider(cmp.Or(resolved.LegacyLauncher, "omp")) {
-					params["effort"] = b.Effort
-				}
-			}
 			var routed string
 			agent, routed = s.routeOrcaChat(ctx, m, own, params, agent)
 			note = strings.TrimSpace(note + " " + routed)
