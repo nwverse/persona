@@ -21,7 +21,7 @@ items:
         note: Draft handwritten models and shared link rows; code and unit tests only, not run on macOS; runtime evidence is an accepted delivery gap.
       android:
         status: gap
-        note: Draft models and shared link actions cover task asks, stored briefings, decision queues and escalated cards; local tests are being verified, not deployed.
+        note: Draft models and shared link actions cover task asks, stored briefings, decision queues and escalated cards; focused contract, projection, Compose action and chat compilation tests pass on the merged tree, with no device or deployed acceptance.
       harmony:
         status: gap
         note: Generated link contract only; existing single-link rendering remains compatible but does not display all structured links.
