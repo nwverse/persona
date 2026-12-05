@@ -1943,3 +1943,12 @@ Bind the ledger, pagination, recall and chat rules to the same assistant as the 
 can name another assistant while the sidebar still shows the current one. Key the dialog and scoped requests by
 the visit as well as the assistant. After a switch away and back, an earlier write can finish and otherwise cancel
 the new visit's reads for the same resource.
+
+## Measure a fading-in block by layout, not by its box on screen (#23000)
+
+The open pinned card (`views/chat/PinnedCard.tsx`) ends its height at the bottom of one of its blocks, so no row is cut in
+half. Measured with `getBoundingClientRect`, the blocks read about 5 px off while the sections' 280 ms fade-up transform
+ran, and the card stopped through the wrong row. Sum `offsetTop` up the `offsetParent` chain to the scroller (make it
+`relative`) instead: layout alone, which neither a transform nor the scroller's own scrolling moves. Colored words on
+the card's gray are another trap: the named `--hue-*` colors are for marks (3:1) and read at about 3:1 as text there, so
+the card mixes them 70% toward `--ink` (`pinnedInk`, 4.5:1 or more in every theme, a test holds it).
