@@ -235,19 +235,26 @@ public nonisolated enum UsageWindows {
         (w.protectPercent ?? 100) - w.usedPercent
     }
 
-    /// The account's tightest relevant headroom, following the web's `tightestRemaining`: a per-model allowance does not
-    /// count while the plan's own windows exist. With only per-model pools, each pool takes its tightest window and the
-    /// account takes the least-constrained pool, so one exhausted model does not make the account look tight.
     public static func headroom(_ a: UsageAccount) -> Double {
-        guard !a.windows.isEmpty else { return 100 }
-        let plan = a.windows.filter { ($0.model ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        if !plan.isEmpty { return plan.map { headroom($0) }.min() ?? 100 }
-        var pools: [String: Double] = [:]
-        for window in a.windows {
-            let model = (window.model ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            pools[model] = min(pools[model] ?? headroom(window), headroom(window))
+        tightestWindow(a).map { headroom($0) } ?? 100
+    }
+
+    /// Plan windows take precedence. With only per-model pools, use the tightest window of the least-constrained pool.
+    /// The original window order breaks equal headroom ties.
+    public static func tightestWindow(_ a: UsageAccount) -> UsageWindow? {
+        var pools: [String: Int] = [:]
+        for (index, window) in a.windows.enumerated() {
+            let pool = (window.model ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let current = pools[pool], headroom(a.windows[current]) <= headroom(window) { continue }
+            pools[pool] = index
         }
-        return pools.values.max() ?? 100
+        if let plan = pools[""] { return a.windows[plan] }
+        let best = pools.values.max {
+            let left = headroom(a.windows[$0])
+            let right = headroom(a.windows[$1])
+            return left == right ? $0 > $1 : left < right
+        }
+        return best.map { a.windows[$0] }
     }
 
     /// Whether the sidebar should surface this account: one of its plan windows (or only a model's when there is no
