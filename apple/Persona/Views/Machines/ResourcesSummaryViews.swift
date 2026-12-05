@@ -67,7 +67,7 @@ struct ResourcesTodayTile: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            ResourcesTileCaption(title: String(localized: "resources.tile.today", defaultValue: "Today's tokens", comment: "Resources summary tile: tokens used today"))
+            ResourcesTileCaption(title: String(localized: "resources.tile.today", defaultValue: "Today's usage", comment: "Resources summary tile: tokens used today (said as usage: beginner copy names no tokens, #23679)"))
             Text(TokenFormat.count(today.used))
                 .font(Theme.Font.title.monospacedDigit())
                 .foregroundStyle(Color.primary)

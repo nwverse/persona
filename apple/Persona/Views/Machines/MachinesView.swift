@@ -131,7 +131,7 @@ struct MachinesView: View {
                                       onSelect: { section = $0 })
 
                 SegmentedChoice(String(localized: "resources.sections", defaultValue: "Section", comment: "Resources page: the segmented control's spoken name"),
-                                [(value: ResourcesSection.tokens, label: String(localized: "resources.segment.tokens", defaultValue: "Tokens", comment: "Resources segment: token usage")),
+                                [(value: ResourcesSection.tokens, label: String(localized: "Usage")), // no "token" in beginner copy (#23679)
                                  (value: .computers, label: String(localized: "Computers")),
                                  (value: .quotas, label: String(localized: "resources.segment.quotas", defaultValue: "Quotas", comment: "Resources segment: subscription quotas"))],
                                 selection: $section)
