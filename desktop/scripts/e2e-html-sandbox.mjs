@@ -269,11 +269,17 @@ async function runElectronChild() {
         <script>
           (async function () {
             var report = { rectW: 0, canvasDrawn: false, cookie: "", lsBlocked: false, parentBlocked: false, inlineImgOk: false };
+            if (document.readyState !== "complete") {
+              await new Promise(function (res) { window.addEventListener("load", res, { once: true }); setTimeout(res, 500); });
+            }
             report.rectW = Math.round(document.getElementById("box").getBoundingClientRect().width);
             try {
               var img = document.getElementById("inline-img");
               await new Promise(function (res) { if (img.complete) res(); else { img.onload = res; img.onerror = res; setTimeout(res, 500); } });
               report.inlineImgOk = img.naturalWidth === 1;
+              if (report.rectW === 0) {
+                report.rectW = Math.round(document.getElementById("box").getBoundingClientRect().width);
+              }
               var ctx = document.getElementById("c").getContext("2d");
               ctx.drawImage(img, 0, 0);
               report.canvasDrawn = true;
@@ -311,6 +317,7 @@ async function runElectronChild() {
         f1.style.cssText = "display:block;width:400px;height:300px;border:0;";
         f1.srcdoc = ${JSON.stringify(attackSrcdoc)};
         document.body.appendChild(f1);
+        void f1.offsetWidth;
 
         const f2 = document.createElement("iframe");
         f2.setAttribute("sandbox", "allow-scripts");
