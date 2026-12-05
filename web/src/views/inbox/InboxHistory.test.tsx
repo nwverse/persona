@@ -206,9 +206,8 @@ describe("Inbox History tab", () => {
     // Newest first. The waiting card (ix_live) and the open decision (todo_need) are Needs you's: not here (#22964).
     const rows = () => [...host.querySelectorAll<HTMLElement>("[data-notification-row]")].map((el) => el.dataset.notificationRow);
     expect(rows()).toEqual(["ntf:ntf_alert", "ix:ix_replied", "ntf:run_failed"]);
-    // No handled state and no filter for it any more (#23235), and no counts on the kind chips (#22964).
+    // No handled state and no filter for it any more (#23235).
     expect(host.querySelector("[data-filter-status]")).toBeNull();
-    for (const el of host.querySelectorAll<HTMLElement>("[data-filter-type]")) expect(el.textContent).not.toMatch(/\d/);
 
     // Every day has a heading: today's is named, an earlier day's is its date by the one time rule.
     const days = [...host.querySelectorAll<HTMLElement>("[data-history-day]")];
@@ -257,6 +256,53 @@ describe("Inbox History tab", () => {
     const menu = document.querySelector<HTMLElement>('[role="menu"]')!;
     expect(menu.textContent).toContain(whenExact(ago(DAY + 2 * HOUR)));
     expect([...menu.querySelectorAll('[role="menuitem"]')].map((el) => el.textContent)).toEqual([t("notifications.open_conversation")]);
+  });
+
+  it("filters by kind through one menu whose trigger says the kind on show, with no counts", async () => {
+    const notifications: AssistantNotification[] = [
+      { id: "ntf_alert", kind: "notify_user", title: "Canary finished", at: ago(10 * MIN), ack: { state: "unhandled" } },
+      { id: "run_ok", kind: "routine_push", title: "Daily summary", at: ago(2 * HOUR), task_title: "Daily summary", run_status: "ok", ack: { state: "handled", at: ago(2 * HOUR) } },
+    ];
+    apiMock.mockImplementation(async (path: string) => {
+      if (path.startsWith("/assistant/notifications")) return { notifications };
+      if (path.startsWith("/interactions/history")) return { interactions: [] };
+      throw new Error(`unexpected api call: ${path}`);
+    });
+    await act(async () => {
+      root.render(<InboxHistory />);
+    });
+    await flush();
+
+    const rows = () => [...host.querySelectorAll<HTMLElement>("[data-notification-row]")].map((el) => el.dataset.notificationRow);
+    const trigger = () => host.querySelector<HTMLButtonElement>("[data-history-filter]")!;
+    expect(trigger().dataset.historyFilter).toBe("all");
+    expect(trigger().textContent).toBe(t("notifications.type_all"));
+    expect(rows()).toEqual(["ntf:ntf_alert", "ntf:run_ok"]);
+    // the chips are gone: one menu now
+    expect(host.querySelectorAll("[data-filter-type]")).toHaveLength(0);
+
+    await act(async () => {
+      trigger().click();
+    });
+    const choices = [...document.querySelectorAll('[role="menu"] [role="menuitemradio"]')];
+    expect(choices.map((el) => el.textContent)).toEqual([
+      t("notifications.type_all"),
+      t("notifications.type_notify_user"),
+      t("notifications.type_needs_user"),
+      t("notifications.type_interaction"),
+      t("notifications.type_routine_push"),
+    ]);
+    // no counts on the choices (#22964)
+    for (const el of choices) expect(el.textContent).not.toMatch(/\d/);
+    expect(choices.map((el) => el.getAttribute("aria-checked"))).toEqual(["true", "false", "false", "false", "false"]);
+
+    await act(async () => {
+      (choices[4] as HTMLElement).click();
+    });
+    await flush();
+    expect(rows()).toEqual(["ntf:run_ok"]);
+    expect(trigger().dataset.historyFilter).toBe("routine_push");
+    expect(trigger().textContent).toBe(t("notifications.type_routine_push"));
   });
 
   it("opens the merged row that holds the record a link names", async () => {

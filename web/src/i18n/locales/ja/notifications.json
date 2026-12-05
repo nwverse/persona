@@ -6,7 +6,7 @@
   "type_all": "すべて",
   "type_notify_user": "通知",
   "type_needs_user": "判断",
-  "type_interaction": "承認・質問",
+  "type_interaction": "カード",
   "type_routine_push": "定期タスク",
   "badge_held": "保留",
   "held_reason_not_owner_action": "対応が不要なため鳴動しませんでした",
