@@ -5,9 +5,11 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 RUNTIME_PREFIXES = ("PERSONA_", "JARVIS_", "PG")
@@ -24,6 +26,9 @@ DATABASE_QUERY_DEFAULTS = {"passfile": "", "sslcert": "", "sslkey": "", "sslroot
 # The hub's production database and the test database next to it: persona, or jarvis on a hub set up before the rename
 # (#6149; scripts/deploy/db.sh keeps that database, and makes <database>_test in it).
 TEST_DATABASES = {"/persona": "/persona_test", "/jarvis": "/jarvis_test"}
+# Grace for the wrapped command's whole process group to exit after SIGTERM before SIGKILL. The outer shard reaper
+# allows a longer grace, so this wrapper always finishes its own tree first.
+CHILD_TERM_GRACE_SECONDS = 5.0
 PROFILE_VARIABLES = {
     "CLAUDE_CONFIG_DIR", "CODEX_HOME", "CODEX_CONFIG_DIR",
     "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
@@ -88,6 +93,62 @@ def with_trimpath(goflags):
     return (goflags + " -trimpath").strip()
 
 
+def run_managed_command(command, environment):
+    """Run the wrapped command (go test) in its own process group and forward termination to the whole tree.
+
+    The Go toolchain spawns compile/link workers as descendants of `go`. A plain subprocess.run left those workers
+    alive when this wrapper was killed by a timeout: the direct child died, `go`/`compile` were reparented to init
+    and kept consuming memory and the pst-* sandbox. On POSIX the command therefore starts with start_new_session
+    (its PGID is its PID), and SIGTERM/SIGINT handlers send SIGTERM to that group, wait a short grace, then SIGKILL
+    the group and reap. Handlers are restored and the child is waited for before this function returns, so the caller's
+    TemporaryDirectory is removed only after every descendant is gone. Non-POSIX hosts keep the plain foreground wait.
+    """
+    process = subprocess.Popen(command, env=environment, **({"start_new_session": True} if os.name == "posix" else {}))
+    if os.name != "posix":
+        return process.wait()
+    group_id = process.pid  # start_new_session makes the child a session leader with PGID == PID
+    state = {"terminating": False}
+
+    def forward_termination(signum, frame):
+        if state["terminating"]:
+            return
+        state["terminating"] = True
+        try:
+            os.killpg(group_id, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+    previous_handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    signal.signal(signal.SIGTERM, forward_termination)
+    signal.signal(signal.SIGINT, forward_termination)
+    kill_deadline = None
+    try:
+        while True:
+            try:
+                return process.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                if not state["terminating"]:
+                    continue
+                if kill_deadline is None:
+                    kill_deadline = time.monotonic() + CHILD_TERM_GRACE_SECONDS
+                elif time.monotonic() >= kill_deadline:
+                    try:
+                        os.killpg(group_id, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    return process.wait()
+    finally:
+        for sig, handler in previous_handlers.items():
+            signal.signal(sig, handler)
+        if process.poll() is None:
+            # Defensive backstop for any path that leaves the child alive: collect the group before the sandbox goes.
+            try:
+                os.killpg(group_id, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+
+
 def run_tests(config_file, command, environment=None):
     database = test_database_url(config_file)
     parent = os.environ if environment is None else environment
@@ -128,7 +189,9 @@ def run_tests(config_file, command, environment=None):
             temporary.mkdir()
             environment.update(HOME=str(home), TMPDIR=str(temporary), TMP=str(temporary), TEMP=str(temporary),
                                GOTMPDIR=str(temporary), PERSONA_TEST_DATABASE_URL=database, JARVIS_TEST_DATABASE_URL=database)
-            return subprocess.run(command, env=environment).returncode
+            # run_managed_command waits for the whole go/compile tree to be reaped (including signal-driven group
+            # kill) before returning, so leaving this context removes the pst-* sandbox with no live references.
+            return run_managed_command(command, environment)
     finally:
         os.umask(previous)
 
