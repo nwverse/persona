@@ -17,7 +17,7 @@ func nextAction(in Input, runs assistantwire.TodoJourneyRunCounts) assistantwire
 		return action(assistantwire.TodoJourneyActionRecipientInvalid, assistantwire.TodoJourneyReasonRecipientInvalid,
 			assistantwire.TodoJourneyTargetDecision, firstTime(t.LastReviewedAt, t.UpdatedAt, t.CreatedAt), now, "")
 	}
-	if open && t.LifecycleState == "expired" {
+	if open && (t.LifecycleState == "expired" || !now.IsZero() && !t.ExpiresAt.IsZero() && !now.Before(t.ExpiresAt)) {
 		return action(assistantwire.TodoJourneyActionExpired, assistantwire.TodoJourneyReasonExpired,
 			assistantwire.TodoJourneyTargetDecision, firstTime(t.ExpiresAt, t.LastReviewedAt, t.UpdatedAt, t.CreatedAt), now, "")
 	}
@@ -26,9 +26,16 @@ func nextAction(in Input, runs assistantwire.TodoJourneyRunCounts) assistantwire
 		return action(assistantwire.TodoJourneyActionVerifyWork, assistantwire.TodoJourneyReasonUserCheck,
 			assistantwire.TodoJourneyTargetVerification, firstTime(review.At, sv.UpdatedAt), now, "")
 	}
-	if open && sv != nil && sv.State == "needs_user" && review != nil && review.Verdict == "needs_user" && review.RecheckAt.IsZero() && review.RestateAt.IsZero() {
+	reviewWaiting := sv != nil && sv.State == "needs_user" && review != nil && review.Verdict == "needs_user" && review.RecheckAt.IsZero() && review.RestateAt.IsZero()
+	if open && (in.AskWaiting || reviewWaiting) {
+		since := in.AskAskedAt
+		ref := ""
+		if reviewWaiting {
+			since = firstTime(since, review.At, sv.UpdatedAt)
+			ref = review.Decided
+		}
 		return action(assistantwire.TodoJourneyActionAnswerDecision, assistantwire.TodoJourneyReasonDecision,
-			assistantwire.TodoJourneyTargetDecision, firstTime(review.At, sv.UpdatedAt), now, review.Decided)
+			assistantwire.TodoJourneyTargetDecision, since, now, ref)
 	}
 	if open {
 		if blocker, ok := earliestActiveBlocker(in.Blockers); ok {

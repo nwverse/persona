@@ -15,6 +15,7 @@ const DEFAULT_RELATIONS: Record<string, string> = {
   merged_into: "Merged",
   pr: "Pull request",
   session: "Session",
+  run: "Run",
 };
 
 /** Text, not Mermaid/HTML syntax. All metacharacters become numeric entities and line breaks become spaces. */

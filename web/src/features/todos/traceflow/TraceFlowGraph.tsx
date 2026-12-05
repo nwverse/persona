@@ -26,10 +26,13 @@ function TraceFlowNode({ item, column }: { item: TraceFlowPresentationNode; colu
   const label = traceFlowNodeLabel(node);
   const tone = TRACE_FLOW_STATUS_TOKENS[traceFlowStatusTone(node.status)];
   const isTodo = node.kind.trim().toLowerCase() === "todo";
-  const route: Route | null = isTodo ? { name: "todos", id: node.id } : null;
-  const deepLink = route ? undefined : safeDeepLink(node.deep_link);
+  const deepLink = safeDeepLink(node.deep_link);
   const deepLinkRoute = deepLink?.startsWith("/") ? routeAt(deepLink) : null;
-  const clickableDeepLink = deepLink && (!deepLink.startsWith("/") || deepLinkRoute !== null) ? deepLink : undefined;
+  // Backend todo ids are globally namespaced (todo:<id>); prefer its real /todos/<id> deep link, with a legacy-id fallback.
+  const route: Route | null = isTodo
+    ? deepLinkRoute?.name === "todos" ? deepLinkRoute : { name: "todos", id: node.id.replace(/^todo:/, "") }
+    : null;
+  const clickableDeepLink = !route && deepLink && (!deepLink.startsWith("/") || deepLinkRoute !== null) ? deepLink : undefined;
   const classes = cx(
     "block min-h-11 min-w-0 rounded-control border px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-accent",
     current ? "border-accent bg-accent-tint/40 ring-1 ring-accent/40" : "border-line bg-surface",

@@ -71,6 +71,20 @@ describe("trace-flow layering", () => {
     expect(fallback.current?.node.id).toBe("fallback");
   });
 
+  it("matches the backend's todo-prefixed current node before any fallback", () => {
+    const graph: TodoJourneyGraph = {
+      nodes: [
+        { id: "todo:parent", kind: "todo", label: "Parent", status: "done" },
+        { id: "todo:t", kind: "todo", label: "Current", status: "open" },
+      ],
+      edges: [{ from: "todo:parent", to: "todo:t", relation: "part_of" }],
+      truncated: false,
+    };
+    const layout = buildTraceFlowLayout(graph, "t");
+    expect(layout.current?.node.id).toBe("todo:t");
+    expect(layout.origin.map((item) => item.node.id)).toEqual(["todo:parent"]);
+  });
+
   it("deduplicates node definitions and keeps unknown future relations visible", () => {
     const graph: TodoJourneyGraph = {
       nodes: [
@@ -93,6 +107,8 @@ describe("status presentation", () => {
     expect(traceFlowStatusKind(" In-Progress ")).toBe("working");
     expect(traceFlowStatusKind("needs_user")).toBe("needs_you");
     expect(traceFlowStatusKind("completed")).toBe("done");
+    expect(traceFlowStatusKind("released")).toBe("done");
+    expect(traceFlowStatusKind("dismissed")).toBe("cancelled");
     expect(traceFlowStatusKind("something-new")).toBe("unknown");
     expect(traceFlowStatusKind(undefined)).toBe("unknown");
     expect(traceFlowStatusTone("blocked")).toBe("danger");

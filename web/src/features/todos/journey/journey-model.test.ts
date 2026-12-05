@@ -6,7 +6,7 @@ import ja from "../../../i18n/locales/ja/todo-journey.json";
 import zh from "../../../i18n/locales/zh-Hans/todo-journey.json";
 import { journeyEventFixture as event, journeyFixture } from "./journey-fixtures";
 import {
-  isMinimalJourney, journeyActionText, journeyAgeText, journeyEventText, journeyEventView, journeyReasonText, journeyStageSteps,
+  isMinimalJourney, journeyActionText, journeyAgeText, journeyEventText, journeyEventView, journeyReasonText, journeyStageSteps, journeyTarget,
 } from "./journey-model";
 
 beforeAll(async () => { await initI18n("en"); });
@@ -29,6 +29,7 @@ describe("todo journey presentation model", () => {
     expect(session.session).toEqual({ machineID: "m", sessionID: "s" });
     expect(journeyReasonText("accepted_user_check")).toContain("verification");
     expect(journeyActionText("verify_work")).toBe("Verify work");
+    expect(journeyTarget("agents")).toBe("todo-current-agents");
     expect(journeyAgeText(0)).toBe("now");
     expect(journeyAgeText(120)).toBe("2 min");
     expect(journeyAgeText(7200)).toBe("2 h");

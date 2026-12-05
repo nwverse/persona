@@ -92,6 +92,17 @@ describe("toMermaidFlowchart", () => {
     expect(toMermaidFlowchart(graph)).toContain('n0 -->|"Part of"| n1');
   });
 
+  it("uses the run vocabulary emitted by the backend", () => {
+    const graph: TodoJourneyGraph = {
+      nodes: [
+        { id: "todo:t", kind: "todo", label: "Current", status: "open" },
+        { id: "session:m/s1", kind: "session", label: "Worker", status: "released" },
+      ],
+      edges: [{ from: "todo:t", to: "session:m/s1", relation: "run" }],
+    };
+    expect(toMermaidFlowchart(graph)).toContain('n0 -->|"Run"| n1');
+  });
+
   it("ignores missing edge endpoints and duplicate node ids", () => {
     const graph: TodoJourneyGraph = {
       nodes: [

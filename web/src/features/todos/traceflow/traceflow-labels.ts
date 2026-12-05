@@ -10,6 +10,8 @@ export function traceFlowKindLabel(kind: string): string {
       return t("todo-traceflow.kind_pr");
     case "session":
       return t("todo-traceflow.kind_session");
+    case "conversation":
+      return t("todo-traceflow.kind_conversation");
     default:
       return t("todo-traceflow.kind_other");
   }
@@ -33,6 +35,8 @@ export function traceFlowRelationLabel(relation: string): string {
       return t("todo-traceflow.relation_pr");
     case "session":
       return t("todo-traceflow.relation_session");
+    case "run":
+      return t("todo-traceflow.relation_run");
     default:
       return t("todo-traceflow.relation_other");
   }

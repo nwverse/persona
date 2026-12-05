@@ -164,7 +164,7 @@ export function journeyTarget(target: TodoJourneyTarget): string | undefined {
     case "verification": return "todo-verification";
     case "decision": return "todo-ask-panel";
     case "blockers": return "todo-detail-focus-banner";
-    case "agents": return "todo-current-agent";
+    case "agents": return "todo-current-agents";
     case "plan": return "todo-plan";
     default: return undefined;
   }

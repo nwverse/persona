@@ -25,7 +25,7 @@ func TestBuildSynthesizesTypedOrderedEvents(t *testing.T) {
 		Now: t0.Add(time.Hour),
 		Todo: Todo{
 			ID: "todo-1", Title: "Ship journey", CreatedAt: t0, UpdatedAt: t3, ReopenedAt: t1,
-			LifecycleState: "active", LastReviewedAt: t2, ReviewCount: 3, ReviewAt: t3, ExpiresAt: t3, ReviewIntervalSec: 900,
+			LifecycleState: "active", LastReviewedAt: t2, ReviewCount: 3, ReviewAt: t3, ExpiresAt: t0.Add(2 * time.Hour), ReviewIntervalSec: 900,
 			Agents:      []Agent{{MachineID: "m1", SessionID: "s1", LinkedAt: t1, ReleasedAt: released}},
 			Supervision: &Supervision{State: "accepted", UpdatedAt: t3, Reviews: []Review{{At: t3, Verdict: "accepted", UserCheck: true, Note: "ready"}}},
 			PRStatus:    &PRStatus{URL: "https://github.com/o/r/pull/1", Title: "Journey", State: "merged", CheckedAt: t3},
@@ -124,11 +124,17 @@ func TestNextActionPrecedence(t *testing.T) {
 		{name: "expired before verification", action: assistantwire.TodoJourneyActionExpired, reason: "lifecycle_expired", age: 3600, mutate: func(in *Input) {
 			in.Todo.LifecycleState, in.Todo.ExpiresAt, in.Todo.Supervision, in.Blockers = "expired", now.Add(-time.Hour), accepted, activeBlocker
 		}},
+		{name: "past expiry before lifecycle sweep", action: assistantwire.TodoJourneyActionExpired, reason: "lifecycle_expired", age: 60, mutate: func(in *Input) {
+			in.Todo.ExpiresAt = now.Add(-time.Minute)
+		}},
 		{name: "verify before decision blocker and run", action: assistantwire.TodoJourneyActionVerifyWork, reason: "accepted_user_check", age: 7140, mutate: func(in *Input) {
 			in.Todo.Supervision, in.Todo.Agents, in.Blockers = accepted, activeAgent, activeBlocker
 		}},
 		{name: "decision before blocker", action: assistantwire.TodoJourneyActionAnswerDecision, reason: "owner_decision_pending", mutate: func(in *Input) {
 			in.Todo.Supervision, in.Blockers = needsUser, activeBlocker
+		}},
+		{name: "independent ask without supervision", action: assistantwire.TodoJourneyActionAnswerDecision, reason: "owner_decision_pending", age: 7140, mutate: func(in *Input) {
+			in.AskWaiting, in.AskAskedAt = true, t1
 		}},
 		{name: "blocker before recheck and run", action: assistantwire.TodoJourneyActionUnblock, reason: "active_blocker", mutate: func(in *Input) {
 			in.Todo.LifecycleState, in.Todo.Agents, in.Blockers = "needs_recheck", activeAgent, activeBlocker

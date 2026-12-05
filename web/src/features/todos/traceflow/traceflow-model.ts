@@ -30,9 +30,9 @@ const STATUS_ALIASES: Record<Exclude<TraceFlowStatusKind, "unknown">, readonly s
   working: ["working", "running", "in_progress", "active", "queued", "pending", "started"],
   blocked: ["blocked", "blocker", "stuck"],
   needs_you: ["needs_you", "needs_user", "needs_input", "waiting_for_user", "action_required"],
-  done: ["done", "completed", "complete", "closed", "resolved", "success", "succeeded", "passed"],
+  done: ["done", "completed", "complete", "closed", "resolved", "success", "succeeded", "passed", "released"],
   failed: ["failed", "failure", "error", "errored"],
-  cancelled: ["cancelled", "canceled"],
+  cancelled: ["cancelled", "canceled", "dismissed"],
   merged: ["merged"],
 };
 
@@ -98,7 +98,7 @@ export function buildTraceFlowLayout(graph: TodoJourneyGraph, currentTodoId: str
   const nodes = uniqueNodes(graph?.nodes ?? []);
   const edges = graph?.edges ?? [];
   const currentNode =
-    nodes.find((node) => node.id === currentTodoId) ??
+    nodes.find((node) => node.id === currentTodoId || node.id === "todo:" + currentTodoId) ??
     (nodes.length === 1 ? nodes[0] : undefined) ??
     nodes.find((node) => normalizeTraceFlowValue(node.kind) === "todo") ??
     nodes[0];
