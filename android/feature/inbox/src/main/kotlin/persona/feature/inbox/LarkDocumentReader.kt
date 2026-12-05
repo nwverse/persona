@@ -33,6 +33,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PhIcons
+import persona.core.designsystem.icons.PersonaIcons
 import persona.core.contracts.api.ConnectionState
 import persona.core.navigation.ConnectionSettingsRoute
 import androidx.compose.ui.draw.clip
@@ -509,7 +510,7 @@ private fun LarkDocumentTable(block: LarkDocumentBlock, source: LarkContentSourc
                     val cell = row.children.getOrNull(index)
                     val width = if (scrolls) Modifier.width(RichTextTokens.tableColumnMinimum) else Modifier.weight(1f)
                     Box(width.then(if (even) Modifier.fillMaxHeight() else Modifier)
-                        .background(if (cell?.kind == "tableHeader") palette.sunken else Color.Transparent)
+                        .then(if (cell?.kind == "tableHeader") Modifier.background(palette.sunken) else Modifier)
                         .drawBehind {
                             val stroke = line.toPx()
                             if (index < columns - 1) drawRect(palette.line, Offset(size.width - stroke, 0f), Size(stroke, size.height))
@@ -534,7 +535,7 @@ private fun LarkDocumentImagePlaceholder(caption: String) {
     Row(Modifier.fillMaxWidth().testTag("larkDoc.imagePlaceholder").clip(RoundedCornerShape(Tokens.Radius.card))
         .background(palette.sunken).padding(Tokens.Space.m), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-        JIcon(PhIcons.Image, null, tint = palette.ink3, decorative = true)
+        JIcon(PersonaIcons.photo, null, tint = palette.ink3, decorative = true)
         Text(caption.ifBlank { stringResource(R.string.inbox_lark_doc_image_unavailable) }, style = PersonaTheme.type.caption,
             color = palette.ink2, maxLines = 3, overflow = TextOverflow.Ellipsis)
     }
