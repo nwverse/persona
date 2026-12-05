@@ -296,6 +296,8 @@ struct ExtensionSectionItems: View {
                                     .environment(\.extensionItemLocation, ExtensionV14ItemLocation(page: "", sectionIndex: entry.sectionIndex, itemIndex: entry.itemIndex))
                                     .fixedSize(horizontal: false, vertical: true)
                                     .frame(maxWidth: .infinity, alignment: .leading)
+                                    // In an open pinned card, its scroll may rest below this row (#23000).
+                                    .pinnedCardRowEnd()
                             }
                         }
                     }

@@ -51,4 +51,14 @@ final class PinnedCardTests: XCTestCase {
         XCTAssertEqual(pinnedCardBodyHeight(content: 600, breaks: [500], most: 400, gap: 12), 400)
         XCTAssertEqual(pinnedCardBodyHeight(content: 600, breaks: [395], most: 400, gap: 12), 400, "a break whose gap does not fit is no stop")
     }
+
+    /// Its own scroll rests with its top at the start or at a block's end, so no line is cut in half under the count row;
+    /// the last stop is the first block end from which the rest fits (blank room under the end), or the plain end when
+    /// that would leave more than half of the open card blank. A card that fits does not scroll.
+    func testTheOpenCardRestsBetweenBlocks() {
+        XCTAssertEqual(pinnedCardScrollStops(content: 600, breaks: [100, 200, 290, 420, 590], visible: 296), [0, 100, 200, 290, 420])
+        XCTAssertEqual(pinnedCardScrollStops(content: 600, breaks: [100, 200, 290, 590], visible: 296), [0, 100, 200, 290, 304],
+                       "the first block end past the plain end (304) is 590, more than half the open card blank")
+        XCTAssertEqual(pinnedCardScrollStops(content: 300, breaks: [100, 200, 290], visible: 300), [])
+    }
 }

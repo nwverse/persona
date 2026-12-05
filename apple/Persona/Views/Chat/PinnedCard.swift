@@ -35,20 +35,36 @@ struct PinnedCardBreaks: PreferenceKey {
     static func reduce(value: inout [CGFloat], nextValue: () -> [CGFloat]) { value += nextValue() }
 }
 
+/// Where the open pinned card's own scroll may also rest: below each row of a block of rows (`pinnedCardRowEnd()`), in
+/// the body's coordinates. Its height still stops only at a block's end (`PinnedCardBreaks`).
+struct PinnedCardRowEnds: PreferenceKey {
+    static let defaultValue: [CGFloat] = []
+    static func reduce(value: inout [CGFloat], nextValue: () -> [CGFloat]) { value += nextValue() }
+}
+
 extension View {
     /// Inside an open pinned card (`assistantCardPinned`), says where this block of the card ends (`PinnedCardBreaks`);
     /// anywhere else nothing.
-    func pinnedCardBreak() -> some View { modifier(PinnedCardBreak()) }
+    func pinnedCardBreak() -> some View { modifier(PinnedCardBreak(row: false)) }
+    /// Inside an open pinned card, says where this row of a block of rows ends (`PinnedCardRowEnds`); anywhere else
+    /// nothing.
+    func pinnedCardRowEnd() -> some View { modifier(PinnedCardBreak(row: true)) }
 }
 
 private struct PinnedCardBreak: ViewModifier {
+    var row: Bool
     @Environment(\.assistantCardPinned) private var pinned
 
     func body(content: Content) -> some View {
         if pinned {
             content.background {
                 GeometryReader { g in
-                    Color.clear.preference(key: PinnedCardBreaks.self, value: [g.frame(in: .named(PinnedCardBreaks.space)).maxY])
+                    let end = g.frame(in: .named(PinnedCardBreaks.space)).maxY
+                    if row {
+                        Color.clear.preference(key: PinnedCardRowEnds.self, value: [end])
+                    } else {
+                        Color.clear.preference(key: PinnedCardBreaks.self, value: [end])
+                    }
                 }
             }
         } else {
@@ -105,13 +121,36 @@ func pinnedCardBodyHeight(content: CGFloat, breaks: [CGFloat], most: CGFloat, ga
     return stop + gap / 2
 }
 
+/// Where the open pinned card's own scroll may rest, as offsets of its top: the start and the end of each of its blocks
+/// (`breaks`), so the line under the count row is a whole section title or row, never one cut in half; the last is the
+/// first block end from which the rest of the card fits in `visible` (the scroll leaves blank room under the card's end
+/// to rest there), or the plain end when that would leave more than half of `visible` blank. None when it all fits.
+func pinnedCardScrollStops(content: CGFloat, breaks: [CGFloat], visible: CGFloat) -> [CGFloat] {
+    guard visible > 0, content > visible + 0.5 else { return [] }
+    let end = content - visible
+    let last = breaks.filter { $0 >= end && $0 - end <= visible / 2 }.min() ?? end
+    return [0] + breaks.filter { $0 > 0 && $0 < last }.sorted() + [last]
+}
+
+/// The open pinned card's scroll comes to rest at the stop nearest where it would have (`pinnedCardScrollStops`).
+nonisolated struct PinnedCardScrollStops: ScrollTargetBehavior {
+    var stops: [CGFloat]
+
+    func updateTarget(_ target: inout ScrollTarget, context: TargetContext) {
+        let y = target.rect.minY
+        guard let stop = stops.min(by: { abs($0 - y) < abs($1 - y) }) else { return }
+        target.rect.origin.y = stop
+    }
+}
+
 /// A live card pinned to the top of its conversation (#23000, AssistantView.pin "top"), drawn as the owner chose it
 /// (option B, 12-05): a card under the top bar in the assistant's bubble gray and the cards' radius, the card's title
 /// with its status under it on the left, its counts on the right (the hub's `View.counts`, at most four, each a number in
 /// its color over its label), and a chevron. A tap opens it in place: the card grows, at most
 /// `Theme.Size.pinnedCardShare` of the page and ending between two rows, and the conversation leaves the room free (its
 /// newest message stays over the composer), so nothing is drawn over the conversation: no dim, no shadow, no line. The
-/// count row stays on top as the open card's index and the card scrolls under it. The count row or the chevron folds it;
+/// count row stays on top as the open card's index and the card scrolls under it, coming to rest with a whole section
+/// title or row under the row (`pinnedCardScrollStops`). The count row or the chevron folds it;
 /// a newer card (a newer run's) starts folded. The progress summary ("While you were away",
 /// docs/assistant/owner-utterances.md "Progress") is the one the hub pins today. Without a pinned card it takes no room.
 struct PinnedCard: View {
@@ -126,6 +165,7 @@ struct PinnedCard: View {
     @State private var open = false
     @State private var bodyHeight: CGFloat = 0
     @State private var breaks: [CGFloat] = []
+    @State private var rowEnds: [CGFloat] = []
     @State private var headHeight: CGFloat = 0
     @Environment(AppModel.self) private var app
 
@@ -234,6 +274,8 @@ struct PinnedCard: View {
     private func openBody(_ card: ExtensionAssistantView) -> some View {
         let location = AssistantCardLocation(key: card.id, scope: scope)
         let most = max(page * Theme.Size.pinnedCardShare - headHeight, Theme.Size.tapTarget)
+        let visible = pinnedCardBodyHeight(content: bodyHeight, breaks: breaks, most: most, gap: Theme.Space.m)
+        let stops = pinnedCardScrollStops(content: bodyHeight, breaks: Array(Set(breaks + rowEnds)), visible: visible)
         return ScrollView {
             InteractiveAssistantViewCard(view: card.view, version: card.version,
                 registered: app.features(conversation.group).contains("assistant_views"),
@@ -244,11 +286,17 @@ struct PinnedCard: View {
                 .coordinateSpace(.named(PinnedCardBreaks.space))
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bodyHeight = $0 }
                 .onPreferenceChange(PinnedCardBreaks.self) { breaks = $0 }
+                .onPreferenceChange(PinnedCardRowEnds.self) { rowEnds = $0 }
         }
         .scrollBounceBehavior(.basedOnSize)
-        // A thin indicator says there is more below as it opens, as a list does.
+        // It rests with its top between two blocks, at its end too: the blank room that takes goes under its end.
+        .contentMargins(.bottom, max(0, (stops.last ?? 0) - (bodyHeight - visible)), for: .scrollContent)
+        .scrollTargetBehavior(PinnedCardScrollStops(stops: stops))
+        // A thin indicator says there is more below as it opens, as a list does: on its first opening the body is
+        // measured only after it appears, so it flashes again once its height is known.
         .scrollIndicatorsFlash(onAppear: true)
-        .frame(height: pinnedCardBodyHeight(content: bodyHeight, breaks: breaks, most: most, gap: Theme.Space.m))
+        .scrollIndicatorsFlash(trigger: visible)
+        .frame(height: visible)
         .accessibilityIdentifier("pinned-card-panel")
     }
 }

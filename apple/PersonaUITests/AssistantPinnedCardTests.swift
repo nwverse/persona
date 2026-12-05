@@ -4,7 +4,8 @@ import XCTest
 /// the shared progress card, then pins it with a status line and counts; the real app moves it from the transcript into
 /// a count card under the top bar (the title, the status, the hub's counts), which opens in place: the card grows and the
 /// conversation keeps its newest lines in view under it, never under the card; the open card ends between two rows and
-/// scrolls inside under the count row; the count row folds it, and a newer card arrives folded.
+/// scrolls inside under the count row, resting at its end with no line cut under the row; the count row folds it, and a
+/// newer card arrives folded.
 /// TEST_RUNNER_PERSONA_MOCK_HUB=http://127.0.0.1:<port> xcodebuild test … -only-testing:PersonaUITests/AssistantPinnedCardTests
 /// For dark, `xcrun simctl ui <udid> appearance dark` first and `TEST_RUNNER_PERSONA_LOOK=dark`.
 final class AssistantPinnedCardTests: XCTestCase {
@@ -95,6 +96,8 @@ final class AssistantPinnedCardTests: XCTestCase {
         toggle.tap()
         let panel = app.descendants(matching: .any)["pinned-card-panel"]
         XCTAssertTrue(panel.waitForExistence(timeout: 10), "the count card did not open")
+        // Right as it opens: its scroll indicator flashes when there is more below.
+        shot("open (as it opens)", scheme)
         let frame = settled(panel)
         let window = app.windows.firstMatch.frame
         XCTAssertGreaterThanOrEqual(frame.minY, toggle.frame.maxY - 1, "the count row is not on top of the open card")
@@ -109,10 +112,16 @@ final class AssistantPinnedCardTests: XCTestCase {
         XCTAssertTrue(moved.isHittable, "the conversation's newest line does not answer a tap with the card open")
         shot("open (top)", scheme)
 
-        // Its own scroll reaches the card's end under the count row, which stays.
+        // Its own scroll reaches the card's end under the count row, which stays, and rests with a whole line under it.
         let row = toggle.frame
-        for _ in 0..<4 where moreBelow(panel) { panel.swipeUp() }
+        for _ in 0..<4 {
+            rested(panel)
+            if !moreBelow(panel) { break }
+            panel.swipeUp()
+        }
+        rested(panel)
         XCTAssertFalse(moreBelow(panel), "the card's last line cannot be scrolled into the open card")
+        assertNoLineCutAtTop(panel, "open (bottom)")
         XCTAssertEqual(toggle.frame.minY, row.minY, accuracy: 1, "the count row moved with the card's scroll")
         XCTAssertTrue(toggle.isHittable, "the count row is hidden at the card's end")
         shot("open (bottom)", scheme)
@@ -146,8 +155,14 @@ final class AssistantPinnedCardTests: XCTestCase {
         assertNoRowCut(panel, frame, "long, open (top)")
         shot("long, open (top)", look)
 
-        for _ in 0..<6 where moreBelow(panel) { panel.swipeUp() }
+        for _ in 0..<6 {
+            rested(panel)
+            if !moreBelow(panel) { break }
+            panel.swipeUp()
+        }
+        rested(panel)
         XCTAssertFalse(moreBelow(panel), "the long card's last line cannot be scrolled into the open card")
+        assertNoLineCutAtTop(panel, "long, open (bottom)")
 
         try await post("mock/views/pin-new", at: hub)
         let gone = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: panel)
@@ -205,6 +220,26 @@ final class AssistantPinnedCardTests: XCTestCase {
     @MainActor private func moreBelow(_ panel: XCUIElement) -> Bool {
         let edge = panel.frame.maxY
         return panel.staticTexts.allElementsBoundByIndex.contains { $0.frame.maxY > edge + 1 }
+    }
+
+    /// The open card's lines once its scroll comes to rest (after a swipe it settles on a stop).
+    @MainActor private func rested(_ panel: XCUIElement) {
+        var last: [CGRect] = []
+        for _ in 0..<20 {
+            let now = panel.staticTexts.allElementsBoundByIndex.prefix(3).map(\.frame)
+            if now == last { return }
+            last = now
+            Thread.sleep(forTimeInterval: 0.15)
+        }
+    }
+
+    /// The open card's top, under its count row, runs between two lines once its scroll rests: none is cut there.
+    @MainActor private func assertNoLineCutAtTop(_ panel: XCUIElement, _ step: String) {
+        let top = panel.frame.minY
+        let cut = panel.staticTexts.allElementsBoundByIndex
+            .filter { $0.frame.minY < top - 1 && $0.frame.maxY > top + 1 }
+            .map(\.label)
+        XCTAssertEqual(cut, [], "a line of the open card is cut in half under its count row (\(step))")
     }
 
     /// The open card's lower edge runs between two rows: no line of it is cut there (part inside, part past it).
