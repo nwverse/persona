@@ -203,8 +203,8 @@ func windowForModel(w proto.UsageWindow, model string) bool {
 // modelGroupFiller are the words of a group window's name that name no model family.
 var modelGroupFiller = map[string]bool{"and": true, "models": true, "model": true, "the": true, "all": true, "other": true, "others": true}
 
-// CandidateHeadroom is a candidate's pace-based headroom (the contract's dispatch headroom).
-type CandidateHeadroom struct {
+// candidateHeadroom is a candidate's pace-based headroom (the contract's dispatch headroom).
+type candidateHeadroom struct {
 	// Known: at least one fresh account of the provider had a window that applies. Unknown headroom is neither full
 	// nor empty: it adds nothing to the score and excludes nothing.
 	Known bool `json:"known"`
@@ -237,14 +237,14 @@ func accountStale(a proto.UsageAccount, now time.Time) bool {
 
 // HeadroomOf is provider's pace-based headroom for model over the merged accounts at now. Pure. Accounts are
 // deduplicated by their row id (the merge already folds one account seen by several sources into one row).
-func HeadroomOf(accounts []proto.UsageAccount, provider, model string, now time.Time) CandidateHeadroom {
+func HeadroomOf(accounts []proto.UsageAccount, provider, model string, now time.Time) candidateHeadroom {
 	return HeadroomOfFor(accounts, provider, model, now, CandidatePolicyPace)
 }
 
 // HeadroomOfFor is headroomOf under policy.
-func HeadroomOfFor(accounts []proto.UsageAccount, provider, model string, now time.Time, policy string) CandidateHeadroom {
+func HeadroomOfFor(accounts []proto.UsageAccount, provider, model string, now time.Time, policy string) candidateHeadroom {
 	provider = canonicalHeadroomProvider(provider)
-	var out CandidateHeadroom
+	var out candidateHeadroom
 	if provider == "" {
 		return out
 	}
@@ -344,12 +344,12 @@ func (c *Component) UsageAccounts(ctx context.Context) []proto.UsageAccount {
 // they never become usage rows), the account-pool view that already decides detours answers instead: the pool's
 // inventory for a quota_pool launcher, or the provider's capacity (capacityHeadroom) for an unmatched custom-gateway
 // launcher.
-func (c *Component) CandidateHeadroomAt(ctx context.Context, accounts []proto.UsageAccount, machine, launcher, model string, now time.Time) CandidateHeadroom {
+func (c *Component) CandidateHeadroomAt(ctx context.Context, accounts []proto.UsageAccount, machine, launcher, model string, now time.Time) candidateHeadroom {
 	return c.CandidateHeadroomAtFor(ctx, accounts, machine, launcher, model, now, CandidatePolicyPace)
 }
 
 // CandidateHeadroomAtFor is candidateHeadroomAt under policy.
-func (c *Component) CandidateHeadroomAtFor(ctx context.Context, accounts []proto.UsageAccount, machine, launcher, model string, now time.Time, policy string) CandidateHeadroom {
+func (c *Component) CandidateHeadroomAtFor(ctx context.Context, accounts []proto.UsageAccount, machine, launcher, model string, now time.Time, policy string) candidateHeadroom {
 	pool, pooled := c.GatewayPoolFor(ctx, machine, launcher)
 	var provider string
 	customGateway := false
@@ -357,7 +357,7 @@ func (c *Component) CandidateHeadroomAtFor(ctx context.Context, accounts []proto
 		var ok bool
 		pool, model, ok = c.resolvePoolProvider(ctx, machine, launcher, model, pool)
 		if !ok {
-			return CandidateHeadroom{}
+			return candidateHeadroom{}
 		}
 		provider = pool.Provider
 		accounts = poolAccounts(accounts, pool.Source)
@@ -369,7 +369,7 @@ func (c *Component) CandidateHeadroomAtFor(ctx context.Context, accounts []proto
 		}
 	}
 	if provider == "" {
-		return CandidateHeadroom{}
+		return candidateHeadroom{}
 	}
 	h := HeadroomOfFor(accounts, provider, model, now, policy)
 	if h.Known || h.Stale || c.host.DeviceLayer() == nil {
@@ -655,8 +655,8 @@ var noReadingHeadroom = PaceShort.start * (1 - PaceShort.reserve)
 // Pure. Each fresh, enabled account of the pool's provider counts noReadingHeadroom when the gateway can schedule it
 // now, and nothing when it cannot (cooling down, exhausted), recovering at its cooldown end or nearest window reset.
 // Unknown when the pool has no such account or every one is stale.
-func inventoryHeadroom(inv proto.GatewayAccounts, pool GatewayQuotaPool, now time.Time) CandidateHeadroom {
-	var out CandidateHeadroom
+func inventoryHeadroom(inv proto.GatewayAccounts, pool GatewayQuotaPool, now time.Time) candidateHeadroom {
+	var out candidateHeadroom
 	matched, stale := 0, 0
 	var recovers *time.Time
 	for _, a := range inv.Accounts {
@@ -708,15 +708,15 @@ func inventoryRecovery(a proto.GatewayAccount, cooling bool, now time.Time) *tim
 // capacityHeadroom is a provider's headroom from the account-pool capacity view when no window says more. Pure.
 // Fresh and saturated: known, none, recovering at the nearest recovery. Fresh with schedulable accounts: each counts
 // noReadingHeadroom. Stale or not known: unknown.
-func capacityHeadroom(snap proto.CapacitySnapshot, provider string) CandidateHeadroom {
+func capacityHeadroom(snap proto.CapacitySnapshot, provider string) candidateHeadroom {
 	p, ok := snap.Provider(provider)
 	if !ok || p.Accounts == 0 {
-		return CandidateHeadroom{}
+		return candidateHeadroom{}
 	}
 	if p.Stale {
-		return CandidateHeadroom{Stale: true}
+		return candidateHeadroom{Stale: true}
 	}
-	out := CandidateHeadroom{Known: true, Accounts: p.Accounts, H: float64(p.Available) * noReadingHeadroom}
+	out := candidateHeadroom{Known: true, Accounts: p.Accounts, H: float64(p.Available) * noReadingHeadroom}
 	out.Percent = out.H * 100
 	if out.H <= 0 && p.EarliestRecovery != nil {
 		t := *p.EarliestRecovery

@@ -71,7 +71,7 @@ type ModelProvider struct {
 
 type ModelChoice = assistantwire.ModelChoice
 
-type ModelUse struct {
+type modelUse struct {
 	Name string `json:"name"`
 }
 
@@ -79,7 +79,7 @@ type ModelUse struct {
 type ModelPurpose struct {
 	ID         string     `json:"id"`
 	CategoryID string     `json:"category_id,omitempty"`
-	Uses       []ModelUse `json:"uses,omitempty"`
+	Uses       []modelUse `json:"uses,omitempty"`
 	Name       string     `json:"name"`
 	// Description is what the use is for, in a sentence in the request's language (#5086): wording only, it names no
 	// model and changes no binding. Built-in uses have one; a scheduled task's own, an extension's and a plugin's do not.
@@ -91,8 +91,8 @@ type ModelPurpose struct {
 	MachineID            string                     `json:"machine_id,omitempty"`
 	Override             assistantwire.ModelBinding `json:"override"`
 	Effective            assistantwire.ModelBinding `json:"effective"`
-	EffectiveResolved    *ResolvedBinding           `json:"effective_resolved,omitempty"`
-	EffectivePermission  *ResolvedPermission        `json:"effective_permission,omitempty"`
+	EffectiveResolved    *resolvedBinding           `json:"effective_resolved,omitempty"`
+	EffectivePermission  *resolvedPermission        `json:"effective_permission,omitempty"`
 	Revision             int64                      `json:"revision"`
 	InheritedFrom        string                     `json:"inherited_from,omitempty"`
 	APIWarning           string                     `json:"api_warning,omitempty"`
@@ -104,7 +104,7 @@ type ModelPurpose struct {
 	ConfigDirs           []string                   `json:"config_dirs,omitempty"` // assistant only: the profiles its new conversations can start in
 	// Candidates (an extension's purpose only, #10398): its candidate models as the extension sends them, and as the
 	// user keeps, switches off or replaces them (model_candidates.go).
-	Candidates *ModelCandidates `json:"candidates,omitempty"`
+	Candidates *modelCandidates `json:"candidates,omitempty"`
 	// Usage is what the purpose's calls of the last 7 days added up to (model_usage.go); the list only, none without calls.
 	Usage *db.ModelUsage `json:"usage,omitempty"`
 	// Circuit is the live sliding-window error-rate health of an API purpose (purpose_circuit.go), omitted when untouched.
@@ -192,14 +192,14 @@ const (
 // ModelPurposes are the uses; Name, Group and Uses hold catalog names (assistant-models), read in a language by
 // localized.
 var ModelPurposes = []ModelPurpose{
-	{ID: "assistant", Group: "group_default", Kind: "launcher", ConfigDirs: assistantConfigDirs, Uses: []ModelUse{{Name: "use_chat"}, {Name: "use_schedule"}, {Name: "use_meeting_room"}}},
-	{ID: "agent.new", Group: "group_default", Kind: "launcher", Uses: []ModelUse{{Name: "use_new_agent"}, {Name: "use_inbox_agent"}, {Name: "use_lark_agent"}}},
-	{ID: "kb", Group: "group_default", Kind: "api", Uses: []ModelUse{{Name: "use_draft"}, {Name: "use_knowledge"}, {Name: "use_projects"}, {Name: "use_titles"},
+	{ID: "assistant", Group: "group_default", Kind: "launcher", ConfigDirs: assistantConfigDirs, Uses: []modelUse{{Name: "use_chat"}, {Name: "use_schedule"}, {Name: "use_meeting_room"}}},
+	{ID: "agent.new", Group: "group_default", Kind: "launcher", Uses: []modelUse{{Name: "use_new_agent"}, {Name: "use_inbox_agent"}, {Name: "use_lark_agent"}}},
+	{ID: "kb", Group: "group_default", Kind: "api", Uses: []modelUse{{Name: "use_draft"}, {Name: "use_knowledge"}, {Name: "use_projects"}, {Name: "use_titles"},
 		{Name: "use_meeting_minutes"}, {Name: "use_meeting_answer"}}},
-	{ID: "inbox.triage", Group: "group_default", Kind: "api", Uses: []ModelUse{{Name: "use_triage"}, {Name: "use_importance"}, {Name: "use_reply_or_agent"}}},
+	{ID: "inbox.triage", Group: "group_default", Kind: "api", Uses: []modelUse{{Name: "use_triage"}, {Name: "use_importance"}, {Name: "use_reply_or_agent"}}},
 	// "Answering agents' questions" (delegate.go) is a category of its own, so it can run on a stronger model than the triage's (#3029).
-	{ID: "agent.delegate", Group: "group_default", Kind: "api", Uses: []ModelUse{{Name: "use_delegate"}}},
-	{ID: "translate", Group: "group_default", Kind: "api", Uses: []ModelUse{{Name: "use_translate"}}},
+	{ID: "agent.delegate", Group: "group_default", Kind: "api", Uses: []modelUse{{Name: "use_delegate"}}},
+	{ID: "translate", Group: "group_default", Kind: "api", Uses: []modelUse{{Name: "use_translate"}}},
 	{ID: "inbox.agent", Group: "group_agents", Kind: "launcher", Parent: "agent.new"},
 	{ID: "lark.agent", Group: "group_agents", Kind: "launcher", Parent: "agent.new"},
 	{ID: "inbox.judge", Group: "group_triage", Kind: "api", Parent: "inbox.triage"},
@@ -280,9 +280,9 @@ func PurposeDescription(l i18n.Lang, id string) string {
 func (p ModelPurpose) Localized(l i18n.Lang) ModelPurpose {
 	p.Name, p.Group, p.Description = PurposeName(l, p.ID), Mc(l, p.Group), PurposeDescription(l, p.ID)
 	if len(p.Uses) > 0 {
-		uses := make([]ModelUse, len(p.Uses))
+		uses := make([]modelUse, len(p.Uses))
 		for i, u := range p.Uses {
-			uses[i] = ModelUse{Name: Mc(l, u.Name)}
+			uses[i] = modelUse{Name: Mc(l, u.Name)}
 		}
 		p.Uses = uses
 	}

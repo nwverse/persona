@@ -94,18 +94,18 @@ func parseLink(t string) (res PasteResult, ok bool) {
 	_, frag, _ := strings.Cut(word, "#")
 	params, broken := linkQuery(frag)
 	var data string
-	var n PasteNote
+	var n pasteNote
 	switch {
 	case !cindy && !persona && params["import"] == nil:
 		return res, false
 	case word != t:
-		n = PasteNote{Code: noteLinkInvalid}
+		n = pasteNote{Code: noteLinkInvalid}
 	case cindy:
 		data, n = cindyLinkData(word[len("cindy://"):])
 	case persona:
 		data, n = cindyLinkData(word[len("persona://"):])
 	case len(frag) > linkMost:
-		n = PasteNote{Code: noteLinkTooLong}
+		n = pasteNote{Code: noteLinkTooLong}
 	default:
 		data, n = linkParams(params, broken, "import", false)
 	}
@@ -115,13 +115,13 @@ func parseLink(t string) (res PasteResult, ok bool) {
 		payload, obj, n = linkPayload(data)
 	}
 	if n.Code != "" {
-		return PasteResult{Format: "link", Notes: []PasteNote{n}}, true
+		return PasteResult{Format: "link", Notes: []pasteNote{n}}, true
 	}
 	res = parseCindy(payload)
 	res.Format = "link"
 	if !linkHasKey(obj) { // the usual link: whoever opens it types their own key, no_key would say so needlessly
 		for i := range res.Drafts {
-			res.Drafts[i].Notes = slices.DeleteFunc(res.Drafts[i].Notes, func(n PasteNote) bool { return n.Code == NoteNoKey })
+			res.Drafts[i].Notes = slices.DeleteFunc(res.Drafts[i].Notes, func(n pasteNote) bool { return n.Code == NoteNoKey })
 		}
 	}
 	return res, true
@@ -133,13 +133,13 @@ func hasPrefixFold(s, prefix string) bool {
 
 // cindyLinkData is the data of a cindy or persona link (rest: what follows the scheme), or why the link is refused:
 // anything but provider/import with v and data once each, nothing after them.
-func cindyLinkData(rest string) (string, PasteNote) {
+func cindyLinkData(rest string) (string, pasteNote) {
 	if len(rest) > linkMost {
-		return "", PasteNote{Code: noteLinkTooLong}
+		return "", pasteNote{Code: noteLinkTooLong}
 	}
 	path, query, found := strings.Cut(rest, "?")
 	if !found || path != "provider/import" || strings.Contains(rest, "#") {
-		return "", PasteNote{Code: noteLinkInvalid}
+		return "", pasteNote{Code: noteLinkInvalid}
 	}
 	params, broken := linkQuery(query)
 	return linkParams(params, broken, "data", true)
@@ -148,7 +148,7 @@ func cindyLinkData(rest string) (string, PasteNote) {
 // linkParams is a link's data (the parameter named data) when params (linkQuery's, not broken) have it once, v once
 // (or, unless needV, at most once: no v reads as 1) and nothing else, and v is 1; else the note why the link is refused
 // (link_version names a v that is a number).
-func linkParams(params url.Values, broken bool, data string, needV bool) (string, PasteNote) {
+func linkParams(params url.Values, broken bool, data string, needV bool) (string, pasteNote) {
 	v := params["v"]
 	invalid := broken || len(params[data]) != 1 || len(v) > 1 || needV && len(v) == 0
 	for k := range params {
@@ -156,15 +156,15 @@ func linkParams(params url.Values, broken bool, data string, needV bool) (string
 	}
 	switch {
 	case invalid:
-		return "", PasteNote{Code: noteLinkInvalid}
+		return "", pasteNote{Code: noteLinkInvalid}
 	case len(v) == 1 && v[0] != "1":
-		n := PasteNote{Code: noteLinkVersion}
+		n := pasteNote{Code: noteLinkVersion}
 		if linkVersionName.MatchString(v[0]) {
 			n.Name = v[0]
 		}
 		return "", n
 	}
-	return params[data][0], PasteNote{}
+	return params[data][0], pasteNote{}
 }
 
 // linkQuery reads q as a browser's URLSearchParams does (pairs split at &, a name from its value at the first =, + a
@@ -190,8 +190,8 @@ func linkQuery(q string) (params url.Values, broken bool) {
 // linkPayload is a link's data decoded and checked as cindy does (decodeBase64Url): base64url in its one canonical
 // form (no padding, no other alphabet, no stray bits) of at most linkJSONMost bytes of UTF-8 holding a JSON object
 // that v1 takes (checkLinkPayload), as bytes and as the object; else the note why it is refused.
-func linkPayload(data string) ([]byte, map[string]any, PasteNote) {
-	invalid := PasteNote{Code: noteLinkInvalid}
+func linkPayload(data string) ([]byte, map[string]any, pasteNote) {
+	invalid := pasteNote{Code: noteLinkInvalid}
 	if !linkData.MatchString(data) {
 		return nil, nil, invalid
 	}
@@ -200,7 +200,7 @@ func linkPayload(data string) ([]byte, map[string]any, PasteNote) {
 	case err != nil:
 		return nil, nil, invalid
 	case len(b) > linkJSONMost:
-		return nil, nil, PasteNote{Code: noteLinkTooLong}
+		return nil, nil, pasteNote{Code: noteLinkTooLong}
 	case !utf8.Valid(b):
 		return nil, nil, invalid
 	}
@@ -229,7 +229,7 @@ func linkHasKey(obj map[string]any) bool {
 // (fields in key order: a JSON object's keys come in no order), then cindy's checks in cindy's order. A path is the
 // field's: name, auth.apiKey, endpoints[0].models[1].id.
 
-func linkInvalid(path string) PasteNote { return PasteNote{Code: noteLinkInvalid, Name: path} }
+func linkInvalid(path string) pasteNote { return pasteNote{Code: noteLinkInvalid, Name: path} }
 
 func linkPath(path, key string) string {
 	if path == "" {
@@ -241,22 +241,22 @@ func linkPath(path, key string) string {
 // checkLinkUnknown is the note on obj's first field (in key order) not in fields, at path. It names the field only
 // when its key is a plain word that does not start like a service's key (secretValue): anything else may be a value,
 // even a key, typed into the wrong place.
-func checkLinkUnknown(obj map[string]any, path string, fields []string) PasteNote {
+func checkLinkUnknown(obj map[string]any, path string, fields []string) pasteNote {
 	for _, k := range slices.Sorted(maps.Keys(obj)) {
 		if !slices.Contains(fields, k) {
-			n := PasteNote{Code: noteLinkField}
+			n := pasteNote{Code: noteLinkField}
 			if linkFieldName.MatchString(k) && !secretValue(k) {
 				n.Name = linkPath(path, k)
 			}
 			return n
 		}
 	}
-	return PasteNote{}
+	return pasteNote{}
 }
 
 // checkLinkPayload checks a link's JSON object: the fields its kind has (a payload of no known kind: the fields any
 // kind has, so that a field nothing defines is what its note names), then the kind, then the kind's own rules.
-func checkLinkPayload(obj map[string]any) PasteNote {
+func checkLinkPayload(obj map[string]any) pasteNote {
 	kind, _ := obj["kind"].(string)
 	fields, known := linkKindFields[kind]
 	if !known {
@@ -285,12 +285,12 @@ func checkLinkPayload(obj map[string]any) PasteNote {
 	default:
 		return linkInvalid("kind") // unlike a pasted provider, where no kind reads as custom
 	}
-	return PasteNote{}
+	return pasteNote{}
 }
 
 // checkLinkCustom checks a custom provider: its name, id (Persona does not use it), auth and endpoints; keyless sign-in
 // only to this computer, credentials on an endpoint only with an API key, and no agent left between two endpoints.
-func checkLinkCustom(obj map[string]any) PasteNote {
+func checkLinkCustom(obj map[string]any) pasteNote {
 	if _, ok := linkText(obj["name"], 60); !ok {
 		return linkInvalid("name")
 	}
@@ -335,10 +335,10 @@ func checkLinkCustom(obj map[string]any) PasteNote {
 
 // checkLinkAuth checks a custom provider's auth (none: an API key, maybe in the endpoints) and answers its method.
 // OAuth is checked no further than its fields: Persona does not sign in that way (parseCindy's cindy_auth).
-func checkLinkAuth(obj map[string]any) (string, PasteNote) {
+func checkLinkAuth(obj map[string]any) (string, pasteNote) {
 	v, has := obj["auth"]
 	if !has {
-		return "apiKey", PasteNote{}
+		return "apiKey", pasteNote{}
 	}
 	auth, ok := v.(map[string]any)
 	if !ok {
@@ -369,7 +369,7 @@ func checkLinkAuth(obj map[string]any) (string, PasteNote) {
 	if key, has := auth["apiKey"]; has && !linkKey(key, linkKeyMost) {
 		return "", linkInvalid("auth.apiKey")
 	}
-	return method, PasteNote{}
+	return method, pasteNote{}
 }
 
 // linkEndpoint is what the provider's checks need of a checked endpoint: its protocol and targets (nil: its
@@ -382,7 +382,7 @@ type linkEndpoint struct {
 }
 
 // checkLinkEndpoint checks one endpoint (path: endpoints[i]) in cindy's order.
-func checkLinkEndpoint(v any, path string) (linkEndpoint, PasteNote) {
+func checkLinkEndpoint(v any, path string) (linkEndpoint, pasteNote) {
 	var e linkEndpoint
 	obj, ok := v.(map[string]any)
 	if !ok {
@@ -421,7 +421,7 @@ func checkLinkEndpoint(v any, path string) (linkEndpoint, PasteNote) {
 	}
 	_, e.key = obj["apiKey"]
 	_, e.headers = obj["headers"]
-	return e, PasteNote{}
+	return e, pasteNote{}
 }
 
 // linkDistinct is v as a list of strings from known, none twice (an endpoint's targets, a model's thinking levels).
@@ -442,9 +442,9 @@ func linkDistinct(v any, known []string) ([]string, bool) {
 }
 
 // checkLinkModels checks an endpoint's models (absent or null: none): at most linkModelsMost, no id twice.
-func checkLinkModels(v any, path string) PasteNote {
+func checkLinkModels(v any, path string) pasteNote {
 	if v == nil {
-		return PasteNote{}
+		return pasteNote{}
 	}
 	list, ok := v.([]any)
 	if !ok || len(list) > linkModelsMost {
@@ -461,18 +461,18 @@ func checkLinkModels(v any, path string) PasteNote {
 	if len(ids) != len(list) {
 		return linkInvalid(path)
 	}
-	return PasteNote{}
+	return pasteNote{}
 }
 
 // checkLinkModel checks one model, its id alone or an object, and answers its id. Of the object's other fields, cindy
 // checks these; the rest of its model metadata Persona does not read.
-func checkLinkModel(v any, path string) (string, PasteNote) {
+func checkLinkModel(v any, path string) (string, pasteNote) {
 	if _, ok := v.(string); ok {
 		id, ok := linkText(v, 256)
 		if !ok {
 			return "", linkInvalid(path)
 		}
-		return id, PasteNote{}
+		return id, pasteNote{}
 	}
 	m, ok := v.(map[string]any)
 	if !ok {
@@ -511,7 +511,7 @@ func checkLinkModel(v any, path string) (string, PasteNote) {
 		case hasDefault:
 			return "", linkInvalid(path + ".reasoningDefaultEffort")
 		}
-		return id, PasteNote{}
+		return id, pasteNote{}
 	}
 	var levels []string
 	if hasEfforts {
@@ -522,7 +522,7 @@ func checkLinkModel(v any, path string) (string, PasteNote) {
 	if s, _ := def.(string); hasDefault && !slices.Contains(levels, s) {
 		return "", linkInvalid(path + ".reasoningDefaultEffort")
 	}
-	return id, PasteNote{}
+	return id, pasteNote{}
 }
 
 // linkRequestPath: an endpoint's own request path, one /, no second one (that would name another host), no query,
@@ -589,7 +589,7 @@ func linkHeaders(v any) bool {
 // checkLinkCompeting refuses a provider whose two endpoints serve one agent equally well: which one it would use is
 // left unsaid, and cindy asks the link to name targets instead. An endpoint serves its targets, else the agents its
 // protocol suits (Messages and Google every agent, Chat and Responses codex and pi; with OAuth, pi none).
-func checkLinkCompeting(eps []linkEndpoint, method string) PasteNote {
+func checkLinkCompeting(eps []linkEndpoint, method string) pasteNote {
 	for _, agent := range linkAgents {
 		best, ties := -1, 0
 		for _, e := range eps {
@@ -607,7 +607,7 @@ func checkLinkCompeting(eps []linkEndpoint, method string) PasteNote {
 			return linkInvalid("endpoints")
 		}
 	}
-	return PasteNote{}
+	return pasteNote{}
 }
 
 // linkServes is the agents endpoint e serves.

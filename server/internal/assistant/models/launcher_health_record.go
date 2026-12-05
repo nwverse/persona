@@ -432,7 +432,7 @@ func (b *healthBook) wakeForRecovery() {
 // latest repair, one more round of this run of failures. Nothing changes once a check passed meanwhile, for a native
 // channel that is simply not logged in, nor for a usage limit met meanwhile: it is neither repaired nor blocked, its
 // reset clears it.
-func (c *Component) SetHealthState(ctx context.Context, machine, launcher, state, why string, fixed *LauncherFixed) {
+func (c *Component) SetHealthState(ctx context.Context, machine, launcher, state, why string, fixed *launcherFixed) {
 	target := c.ResolveHealthTarget(ctx, machine, launcher)
 	b := &c.health
 	b.Mu.Lock()
@@ -469,7 +469,7 @@ func (c *Component) SetHealthState(ctx context.Context, machine, launcher, state
 }
 
 // repairWorked marks launcher's latest repair on machine as the one that fixed it (its check passed after).
-func (c *Component) repairWorked(ctx context.Context, machine, launcher string, fixed LauncherFixed) {
+func (c *Component) repairWorked(ctx context.Context, machine, launcher string, fixed launcherFixed) {
 	target := c.ResolveHealthTarget(ctx, machine, launcher)
 	b := &c.health
 	b.Mu.Lock()

@@ -569,15 +569,15 @@ type execChannelState struct {
 	Points []execChannelPoint `json:"points,omitempty"`
 }
 
-// LedgerChannel is a channel of a rollback point.
-type LedgerChannel struct {
+// ledgerChannel is a channel of a rollback point.
+type ledgerChannel struct {
 	StoredChannel
 	// Point is the revision of the point it belongs to.
 	Point int64 `json:"point"`
 }
 
-// LedgerLauncher is a real launcher a rollback point brings back.
-type LedgerLauncher struct {
+// ledgerLauncher is a real launcher a rollback point brings back.
+type ledgerLauncher struct {
 	StoredLauncher
 	// Point is the revision of the point it belongs to.
 	Point int64 `json:"point"`
@@ -588,8 +588,8 @@ type execChannelRecords struct {
 	owned    []StoredLauncher
 	catalog  []StoredChannel
 	state    execChannelState
-	ledger   []LedgerChannel
-	launched []LedgerLauncher
+	ledger   []ledgerChannel
+	launched []ledgerLauncher
 }
 
 // readChannelRecords reads them all from the store, s.models.mu held; any failed read fails the change.
@@ -620,10 +620,10 @@ func (r *execChannelRecords) point(now time.Time, action, channel string, remove
 	p := execChannelPoint{Revision: r.state.Revision, At: now, Action: action, Channel: channel, Names: []string{}, Drop: drop}
 	for _, c := range r.catalog {
 		p.Names = append(p.Names, c.Name)
-		r.ledger = append(r.ledger, LedgerChannel{StoredChannel: c, Point: p.Revision})
+		r.ledger = append(r.ledger, ledgerChannel{StoredChannel: c, Point: p.Revision})
 	}
 	for _, l := range removed {
-		r.launched = append(r.launched, LedgerLauncher{StoredLauncher: l, Point: p.Revision})
+		r.launched = append(r.launched, ledgerLauncher{StoredLauncher: l, Point: p.Revision})
 	}
 	r.state.Points = append(r.state.Points, p)
 	if n := len(r.state.Points) - maxChannelPoints; n > 0 {
@@ -639,8 +639,8 @@ func (r *execChannelRecords) keepPoints() {
 	for _, p := range r.state.Points {
 		kept[p.Revision] = true
 	}
-	r.ledger = slices.DeleteFunc(r.ledger, func(c LedgerChannel) bool { return !kept[c.Point] })
-	r.launched = slices.DeleteFunc(r.launched, func(l LedgerLauncher) bool { return !kept[l.Point] })
+	r.ledger = slices.DeleteFunc(r.ledger, func(c ledgerChannel) bool { return !kept[c.Point] })
+	r.launched = slices.DeleteFunc(r.launched, func(l ledgerLauncher) bool { return !kept[l.Point] })
 }
 
 // restore is the catalog and real launchers of the point at index i, and the names of the real launchers it brought
@@ -689,10 +689,10 @@ func (c *Component) storeChannelRecords(ctx context.Context, r execChannelRecord
 		catalog = []StoredChannel{}
 	}
 	if ledger == nil {
-		ledger = []LedgerChannel{}
+		ledger = []ledgerChannel{}
 	}
 	if launched == nil {
-		launched = []LedgerLauncher{}
+		launched = []ledgerLauncher{}
 	}
 	more := map[string]any{ExecChannelsKey: catalog, execChannelStateKey: r.state, ExecChannelLedgerKey: ledger,
 		ExecChannelLedgerLaunchersKey: launched}

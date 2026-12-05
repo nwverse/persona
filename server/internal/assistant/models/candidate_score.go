@@ -116,7 +116,7 @@ type ScoreInput struct {
 	Model    string
 	// Usable: the launcher is on this computer and its health check does not rule it out.
 	Usable   bool
-	Headroom CandidateHeadroom
+	Headroom candidateHeadroom
 	Stats    CandidateStats
 }
 
@@ -142,7 +142,7 @@ type candidateScore struct {
 	Minutes   float64           `json:"minutes,omitempty"`    // shrunk T
 	FirstPass float64           `json:"first_pass,omitempty"` // shrunk FP
 	Stats     CandidateStats    `json:"stats"`
-	Headroom  CandidateHeadroom `json:"headroom"`
+	Headroom  candidateHeadroom `json:"headroom"`
 	// Skip is why it was passed over: unavailable (not on this computer or unhealthy) or quota (no headroom).
 	Skip string `json:"skip,omitempty"`
 }

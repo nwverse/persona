@@ -27,7 +27,7 @@ const DiscoveryMaxEfforts = 16
 // Discovery failures intentionally contain no upstream URLs, bodies, headers or credentials.
 var ErrModelDiscovery = i18n.Err("assistant-execution.err_discovery")
 
-type DiscoveredModel struct {
+type discoveredModel struct {
 	Canonical string              `json:"id"`
 	Name      string              `json:"display_name"`
 	Family    string              `json:"family"`
@@ -43,7 +43,7 @@ type DiscoveredModel struct {
 	} `json:"effort"`
 }
 
-func (m DiscoveredModel) Model() proto.ChannelModel {
+func (m discoveredModel) Model() proto.ChannelModel {
 	out := proto.ChannelModel{Canonical: strings.TrimSpace(m.Canonical), Name: m.Name, Family: m.Family,
 		ContextWindow: max(m.Input, 0), MaxOutputTokens: max(m.Output, 0), Caps: m.Caps}
 	for _, e := range m.Protocols {
@@ -147,7 +147,7 @@ func FetchDiscoveredModels(ctx context.Context, client *http.Client, address, ke
 		}
 		budget -= int64(len(body))
 		var result struct {
-			Data []DiscoveredModel `json:"data"`
+			Data []discoveredModel `json:"data"`
 			More bool              `json:"has_more"`
 			Last string            `json:"last_id"`
 		}
@@ -282,7 +282,7 @@ func DiscoveryEndpoint(c StoredChannel) (string, error) {
 	// Other explicitly configured paths are origin-relative. No credential ever goes to a different authority.
 	address := u.ResolveReference(path).String()
 	if path.Path == "/v1/models" {
-		target := (ProbeTarget{base: strings.TrimRight(strings.TrimSpace(base), "/"), Api: apiWord(d.Protocol)}).modelsEndpoint()
+		target := (probeTarget{base: strings.TrimRight(strings.TrimSpace(base), "/"), Api: apiWord(d.Protocol)}).modelsEndpoint()
 		targetURL, parseErr := url.Parse(target)
 		if parseErr != nil {
 			return "", ErrModelDiscovery

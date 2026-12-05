@@ -154,42 +154,6 @@ func TestOrderedWindowReserveAndExhaustion(t *testing.T) {
 	}
 }
 
-func TestOrderedScoreKeepsDeclaredOrder(t *testing.T) {
-	known := func(h float64) models.CandidateHeadroom {
-		return models.CandidateHeadroom{Known: true, H: h, Percent: h * 100}
-	}
-	slow := models.CandidateStats{N: 10, MinutesP50: 30, FirstPass: 0.5}
-	fast := models.CandidateStats{N: 10, MinutesP50: 10, FirstPass: 1}
-	in := []models.ScoreInput{
-		{Index: 0, Launcher: "claude", Model: "m0", Usable: true, Headroom: known(0.35), Stats: slow},
-		{Index: 1, Launcher: "codex", Model: "m1", Usable: true, Stats: fast},
-	}
-	if got := models.ScoreCandidates(in, models.CandidateStats{}, models.CandidatePolicyPace); got.Index != 1 {
-		t.Fatalf("pace chose %d, want the better score at 1: %+v", got.Index, got.Scores)
-	}
-	got := models.ScoreCandidates(in, models.CandidateStats{}, models.CandidatePolicyOrdered)
-	if got.Index != 0 || got.Reason != models.DispatchFirst {
-		t.Fatalf("ordered chose %d (%s), want candidate 0 first: %+v", got.Index, got.Reason, got.Scores)
-	}
-
-	in[0].Headroom = known(0)
-	if got := models.ScoreCandidates(in, models.CandidateStats{}, models.CandidatePolicyOrdered); got.Index != 1 || got.Reason != models.DispatchQuota {
-		t.Fatalf("reserve exhaustion chose %d (%s), want 1 (quota): %+v", got.Index, got.Reason, got.Scores)
-	}
-	in[0].Usable = false
-	if got := models.ScoreCandidates(in, models.CandidateStats{}, models.CandidatePolicyOrdered); got.Index != 1 || got.Reason != models.DispatchUnavailable {
-		t.Fatalf("unavailable candidate chose %d (%s), want 1 (unavailable): %+v", got.Index, got.Reason, got.Scores)
-	}
-	in[0].Usable, in[0].Headroom = true, models.CandidateHeadroom{}
-	if got := models.ScoreCandidates(in, models.CandidateStats{}, models.CandidatePolicyOrdered); got.Index != 0 || got.Reason != models.DispatchFirst {
-		t.Fatalf("unknown quota excluded candidate 0: %d (%s): %+v", got.Index, got.Reason, got.Scores)
-	}
-	in[0].Headroom, in[1].Headroom = known(0), known(0)
-	if got := models.ScoreCandidates(in, models.CandidateStats{}, models.CandidatePolicyOrdered); got.Index != 0 || got.Reason != models.DispatchOverPace {
-		t.Fatalf("all candidates exhausted chose %d (%s), want the first usable over pace: %+v", got.Index, got.Reason, got.Scores)
-	}
-}
-
 func TestOrderedTierPickAndRoutingRecords(t *testing.T) {
 	s, _, _ := policyService(t)
 	ctx := context.Background()

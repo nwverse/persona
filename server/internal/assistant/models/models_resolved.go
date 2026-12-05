@@ -14,10 +14,10 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// ResolvedBinding describes what a purpose, profile category, or tier actually resolves to after walking
+// resolvedBinding describes what a purpose, profile category, or tier actually resolves to after walking
 // explicit overrides -> parent category -> provider -> local CLI config file -> CLI/catalog native default.
 // All fields are additive so older clients ignore them cleanly.
-type ResolvedBinding struct {
+type resolvedBinding struct {
 	Provider       string                    `json:"provider,omitempty"`
 	ProviderName   string                    `json:"provider_name,omitempty"`
 	Model          string                    `json:"model,omitempty"`
@@ -35,9 +35,9 @@ type ResolvedBinding struct {
 	Orchestrator   *proto.OrchestratorConfig `json:"orchestrator,omitempty"`
 }
 
-// ResolvedPermission describes what permission mode a launcher-backed purpose actually resolves to and why,
+// resolvedPermission describes what permission mode a launcher-backed purpose actually resolves to and why,
 // making Global default fallback, parent inheritance breaks, and Safety boundaries visible in Settings › Safety & approvals.
-type ResolvedPermission struct {
+type resolvedPermission struct {
 	Mode                   string `json:"mode,omitempty"`
 	SourceKind             string `json:"source_kind"` // "explicit" | "parent" | "safety_boundary" | "global_default" | "implicit_fallback" | "launcher_default"
 	SourceLabel            string `json:"source_label"`
@@ -430,7 +430,7 @@ func (c *Component) resolveBindingFacts(
 	supportsEffort bool,
 	providers []ModelProvider,
 	stored []StoredLauncher,
-) *ResolvedBinding {
+) *resolvedBinding {
 	var effProvider *ModelProvider
 	for i := range providers {
 		if providers[i].ID == effective.Provider {
@@ -616,7 +616,7 @@ func (c *Component) resolveBindingFacts(
 		orchestrator = o.Normalized()
 	}
 
-	out := &ResolvedBinding{
+	out := &resolvedBinding{
 		Provider:     effective.Provider,
 		ProviderName: providerName,
 		Model:        model,
@@ -686,7 +686,7 @@ func (c *Component) resolveBindingFacts(
 	return out
 }
 
-func (c *Component) resolvePurposeBinding(ctx context.Context, l i18n.Lang, p ModelPurpose, base assistantwire.ModelBinding, from string, providers []ModelProvider) *ResolvedBinding {
+func (c *Component) resolvePurposeBinding(ctx context.Context, l i18n.Lang, p ModelPurpose, base assistantwire.ModelBinding, from string, providers []ModelProvider) *resolvedBinding {
 	return c.resolveBindingFacts(
 		ctx, l,
 		p.ID, p.Name, p.Kind, p.Parent, p.MachineID,
@@ -695,7 +695,7 @@ func (c *Component) resolvePurposeBinding(ctx context.Context, l i18n.Lang, p Mo
 	)
 }
 
-func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p ModelPurpose, base assistantwire.ModelBinding, providers []ModelProvider, stored []StoredLauncher) *ResolvedPermission {
+func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p ModelPurpose, base assistantwire.ModelBinding, providers []ModelProvider, stored []StoredLauncher) *resolvedPermission {
 	if p.Kind != "launcher" || p.ID == kb.PurposeMeetingRoom || !slices.Contains(p.Fields, "permission_mode") {
 		return nil
 	}
@@ -743,9 +743,9 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 		brokenParentID = p.Parent
 		brokenParentName = cmp.Or(PurposeName(l, p.Parent), p.Parent)
 	}
-	resolveUnpinned := func() ResolvedPermission {
+	resolveUnpinned := func() resolvedPermission {
 		if p.ID == PurposeAgent {
-			return ResolvedPermission{
+			return resolvedPermission{
 				Mode:        proto.ModeDefault,
 				SourceKind:  "safety_boundary",
 				SourceLabel: Mc(l, "perm_source_safety_boundary"),
@@ -754,7 +754,7 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 		// Human New Agent starts (agents_start.go) do not read Settings.DefaultPermissionMode; when agent.new has no
 		// explicit mode override, the chosen launcher/CLI default governs.
 		if p.ID == "agent.new" {
-			return ResolvedPermission{
+			return resolvedPermission{
 				SourceKind:  "launcher_default",
 				SourceLabel: Mc(l, "perm_source_launcher_default"),
 			}
@@ -762,7 +762,7 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 		if p.Parent != "" && base.PermissionMode != "" && (p.Override.Provider == "" || p.Override.Provider == base.Provider) {
 			if PermissionModeSupportedForPurpose(p.ID, agent, listed, base.PermissionMode) {
 				parentName := cmp.Or(PurposeName(l, p.Parent), p.Parent)
-				return ResolvedPermission{
+				return resolvedPermission{
 					Mode:            base.PermissionMode,
 					SourceKind:      "parent",
 					SourceLabel:     Mc(l, "perm_source_parent", i18n.Args{"parent": parentName}),
@@ -771,7 +771,7 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 			}
 		}
 		if len(permissionModesForAgent(agent, listed)) == 0 {
-			return ResolvedPermission{
+			return resolvedPermission{
 				SourceKind:       "launcher_default",
 				SourceLabel:      Mc(l, "perm_source_launcher_default"),
 				ParentBroken:     parentBroken,
@@ -781,7 +781,7 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 		}
 		if globalMode := s.host.Settings(ctx).DefaultPermissionMode; globalMode != "" {
 			if PermissionModeSupportedForPurpose(p.ID, agent, listed, globalMode) {
-				return ResolvedPermission{
+				return resolvedPermission{
 					Mode:             globalMode,
 					SourceKind:       "global_default",
 					SourceLabel:      Mc(l, "perm_source_global_default"),
@@ -790,7 +790,7 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 					BrokenParentName: brokenParentName,
 				}
 			}
-			return ResolvedPermission{
+			return resolvedPermission{
 				SourceKind:       "launcher_default",
 				SourceLabel:      Mc(l, "perm_source_launcher_default"),
 				ParentBroken:     parentBroken,
@@ -799,7 +799,7 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 			}
 		}
 		if PermissionModeSupportedForPurpose(p.ID, agent, listed, proto.ModeBypass) {
-			return ResolvedPermission{
+			return resolvedPermission{
 				Mode:             proto.ModeBypass,
 				SourceKind:       "implicit_fallback",
 				SourceLabel:      Mc(l, "perm_source_implicit_bypass"),
@@ -809,7 +809,7 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 				ImplicitBypass:   true,
 			}
 		}
-		return ResolvedPermission{
+		return resolvedPermission{
 			SourceKind:       "launcher_default",
 			SourceLabel:      Mc(l, "perm_source_launcher_default"),
 			ParentBroken:     parentBroken,
@@ -822,7 +822,7 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 	if p.Override.PermissionMode != "" {
 		if p.ID == PurposeAgent {
 			if PermissionModeSupportedForPurpose(PurposeAgent, agent, listed, p.Override.PermissionMode) {
-				return &ResolvedPermission{
+				return &resolvedPermission{
 					Mode:                   p.Override.PermissionMode,
 					SourceKind:             "explicit",
 					SourceLabel:            Mc(l, "perm_source_explicit", i18n.Args{"purpose": purposeDisplay}),
@@ -835,7 +835,7 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 			return &unpinned
 		}
 		if !PermissionModeSupportedForPurpose(p.ID, agent, listed, p.Override.PermissionMode) {
-			return &ResolvedPermission{
+			return &resolvedPermission{
 				SourceKind:             "launcher_default",
 				SourceLabel:            Mc(l, "perm_source_launcher_default"),
 				ParentBroken:           parentBroken,
@@ -847,7 +847,7 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 				FallbackImplicitBypass: unpinned.ImplicitBypass,
 			}
 		}
-		return &ResolvedPermission{
+		return &resolvedPermission{
 			Mode:                   p.Override.PermissionMode,
 			SourceKind:             "explicit",
 			SourceLabel:            Mc(l, "perm_source_explicit", i18n.Args{"purpose": purposeDisplay}),
@@ -872,10 +872,10 @@ func (c *Component) resolveProfilePurposeBinding(
 	recordCache map[string]ModelRecord,
 	providers []ModelProvider,
 	stored []StoredLauncher,
-) (ResolvedBinding, bool) {
+) (resolvedBinding, bool) {
 	p, err := c.ModelPurposeDef(ctx, id)
 	if err != nil {
-		return ResolvedBinding{}, false
+		return resolvedBinding{}, false
 	}
 	resolveDep := func(srv *Component, depCtx context.Context, depID string) (assistantwire.ModelBinding, error) {
 		depPurpose, err := srv.ModelPurposeDef(depCtx, depID)
@@ -908,7 +908,7 @@ func (c *Component) resolveProfilePurposeBinding(
 	}
 	base, from, err := c.modelBaselineWith(ctx, p, resolveDep)
 	if err != nil {
-		return ResolvedBinding{}, false
+		return resolvedBinding{}, false
 	}
 	effective := EffectiveModel(p, base, override)
 	inherited := inheritedLabel(l, p, base, from, providers)
@@ -929,7 +929,7 @@ func (c *Component) resolveProfilePurposeBinding(
 		supportsEffort, providers, stored,
 	)
 	if res == nil {
-		return ResolvedBinding{}, false
+		return resolvedBinding{}, false
 	}
 	return *res, true
 }
@@ -941,7 +941,7 @@ func (c *Component) resolveProfileTierBinding(
 	tier ModelTier,
 	providers []ModelProvider,
 	stored []StoredLauncher,
-) ResolvedBinding {
+) resolvedBinding {
 	cand := tier.First()
 	binding := assistantwire.ModelBinding{
 		Provider:     LauncherProvider(cand.Launcher),
@@ -956,7 +956,7 @@ func (c *Component) resolveProfileTierBinding(
 		true, providers, stored,
 	)
 	if res == nil {
-		return ResolvedBinding{}
+		return resolvedBinding{}
 	}
 	return *res
 }

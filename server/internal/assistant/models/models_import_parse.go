@@ -64,15 +64,15 @@ const (
 	noteLinkField     = "link_field"         // an import link with a field v1 does not define: nothing used (its path)
 )
 
-// PasteNote is something said about the pasted text or one draft: Line is 1-based, of the text with CRLF made LF.
-type PasteNote struct {
+// pasteNote is something said about the pasted text or one draft: Line is 1-based, of the text with CRLF made LF.
+type pasteNote struct {
 	Code string `json:"code"`
 	Line int    `json:"line,omitempty"`
 	Name string `json:"name,omitempty"`
 }
 
 // addNote adds n to notes once, up to pasteNotesMost.
-func addNote(notes *[]PasteNote, n PasteNote) {
+func addNote(notes *[]pasteNote, n pasteNote) {
 	if len(*notes) < PasteNotesMost && !slices.Contains(*notes, n) {
 		*notes = append(*notes, n)
 	}
@@ -85,8 +85,8 @@ const (
 	headerSkipUnsafe     = "unsafe"     // its value has a control character, a backslash or a $: no header line holds it as it is
 )
 
-// SkippedHeader is one header of a paste left out, and why.
-type SkippedHeader struct {
+// skippedHeader is one header of a paste left out, and why.
+type skippedHeader struct {
 	Name   string `json:"name"`
 	Reason string `json:"reason"`
 }
@@ -98,9 +98,9 @@ type PasteMatch struct {
 	SameKey     bool   `json:"same_key"`
 }
 
-// PastedProvider is a draft as POST /api/v1/launchers takes it, empty fields left out. Name, the startup ID, only for
+// pastedProvider is a draft as POST /api/v1/launchers takes it, empty fields left out. Name, the startup ID, only for
 // a shell alias's; DisplayName only for a cindy provider's.
-type PastedProvider struct {
+type pastedProvider struct {
 	Kind                   string                `json:"kind,omitempty"`
 	Agent                  string                `json:"agent,omitempty"`
 	API                    string                `json:"api,omitempty"`
@@ -132,27 +132,27 @@ type PastedProvider struct {
 	Env                    string                `json:"env,omitempty"`     // importEnv's lines
 }
 
-// PasteDraft is one provider a paste would add: what it came from (Label; Aliases for shell aliases), the provider,
+// pasteDraft is one provider a paste would add: what it came from (Label; Aliases for shell aliases), the provider,
 // the variables and headers it brings and leaves out, the stored providers on its base URL, and what it says.
-type PasteDraft struct {
+type pasteDraft struct {
 	Label          string          `json:"label,omitempty"`
 	Aliases        []string        `json:"aliases,omitempty"`
-	Provider       PastedProvider  `json:"provider"`
+	Provider       pastedProvider  `json:"provider"`
 	EnvNames       []string        `json:"env_names,omitempty"`
 	SkippedEnv     []SkippedEnv    `json:"skipped_env,omitempty"`
-	SkippedHeaders []SkippedHeader `json:"skipped_headers,omitempty"`
+	SkippedHeaders []skippedHeader `json:"skipped_headers,omitempty"`
 	Matches        []PasteMatch    `json:"matches,omitempty"`
-	Notes          []PasteNote     `json:"notes,omitempty"`
+	Notes          []pasteNote     `json:"notes,omitempty"`
 }
 
 // setKey puts the pasted key in the draft, or says why there is none: a shell expansion is no key, nor is a value
 // with a blank or a control character in it (no key has one; it could run on into other text).
-func (d *PasteDraft) setKey(key string) {
+func (d *pasteDraft) setKey(key string) {
 	switch {
 	case shellExpands(key):
-		addNote(&d.Notes, PasteNote{Code: NoteKeyShell})
+		addNote(&d.Notes, pasteNote{Code: NoteKeyShell})
 	case key == "" || strings.ContainsFunc(key, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }):
-		addNote(&d.Notes, PasteNote{Code: NoteNoKey})
+		addNote(&d.Notes, pasteNote{Code: NoteNoKey})
 	default:
 		d.Provider.APIKey = key
 	}
@@ -162,12 +162,12 @@ func (d *PasteDraft) setKey(key string) {
 // about the text as a whole in text order.
 type PasteResult struct {
 	Format string       `json:"format"`
-	Drafts []PasteDraft `json:"drafts"`
-	Notes  []PasteNote  `json:"notes"`
+	Drafts []pasteDraft `json:"drafts"`
+	Notes  []pasteNote  `json:"notes"`
 }
 
 func (res *PasteResult) note(code string, line int, name string) {
-	addNote(&res.Notes, PasteNote{Code: code, Line: line, Name: name})
+	addNote(&res.Notes, pasteNote{Code: code, Line: line, Name: name})
 }
 
 // ParsePaste reads text as what it looks like: an import link (models_import_link.go); JSON (starting with { or [),
@@ -189,13 +189,13 @@ func ParsePaste(text string) PasteResult {
 		}
 	}
 	if len(res.Drafts) == 0 && len(res.Notes) == 0 {
-		res = PasteResult{Notes: []PasteNote{{Code: NoteUnrecognized}}}
+		res = PasteResult{Notes: []pasteNote{{Code: NoteUnrecognized}}}
 	}
 	// Bounded: drafts past pasteMost (a reader stops at one past them, or says too_many itself), then notes in all.
-	tooMany := PasteNote{Code: NoteTooMany}
+	tooMany := pasteNote{Code: NoteTooMany}
 	cut := len(res.Drafts) > PasteMost || slices.Contains(res.Notes, tooMany)
 	res.Drafts = res.Drafts[:min(len(res.Drafts), PasteMost)]
-	res.Notes = slices.DeleteFunc(res.Notes, func(n PasteNote) bool { return n == tooMany })
+	res.Notes = slices.DeleteFunc(res.Notes, func(n pasteNote) bool { return n == tooMany })
 	if cut {
 		res.Notes = append(res.Notes[:min(len(res.Notes), PasteNotesMost-1)], tooMany)
 	}
@@ -210,10 +210,10 @@ func ParsePaste(text string) PasteResult {
 		}
 	}
 	if res.Drafts == nil {
-		res.Drafts = []PasteDraft{}
+		res.Drafts = []pasteDraft{}
 	}
 	if res.Notes == nil {
-		res.Notes = []PasteNote{}
+		res.Notes = []pasteNote{}
 	}
 	return res
 }
@@ -223,7 +223,7 @@ func ParsePaste(text string) PasteResult {
 func parsePasteJSON(data []byte) PasteResult {
 	var v any
 	if err := json.Unmarshal(data, &v); err != nil {
-		return PasteResult{Notes: []PasteNote{{Code: NoteInvalidJSON}}}
+		return PasteResult{Notes: []pasteNote{{Code: NoteInvalidJSON}}}
 	}
 	obj, _ := v.(map[string]any)
 	has := func(k string) bool { _, ok := obj[k]; return ok }
@@ -253,7 +253,7 @@ func pasteAPI(l StoredLauncher) string {
 // MatchPaste fills each draft's matches: every stored provider calling the draft's API at its base URL, the ones with
 // its key first. Only those providers' keys are opened (open), and only for a draft with a key; they are compared here
 // and never leave the manager. A key that is a reference never equals a pasted one.
-func MatchPaste(drafts []PasteDraft, stored []StoredLauncher, open func(sealed string) (string, error)) error {
+func MatchPaste(drafts []pasteDraft, stored []StoredLauncher, open func(sealed string) (string, error)) error {
 	for i := range drafts {
 		d := &drafts[i]
 		var same, other []PasteMatch
@@ -310,7 +310,7 @@ func (c *Component) parsePasteRoute(w http.ResponseWriter, r *http.Request) {
 			apierr.Write(w, http.StatusInternalServerError, err)
 			return
 		}
-		if slices.ContainsFunc(res.Drafts, func(d PasteDraft) bool { return d.Provider.Name != "" }) {
+		if slices.ContainsFunc(res.Drafts, func(d pasteDraft) bool { return d.Provider.Name != "" }) {
 			rc, _ := c.ZshrcLaunchersLastSeen(ctx)
 			taken := c.ImportTaken(ctx, rc, stored)
 			for i := range res.Drafts {

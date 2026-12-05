@@ -41,20 +41,20 @@ type CandidateSetting struct {
 	Custom []assistantwire.ModelBinding `json:"custom,omitempty"` // provider and model (empty: the provider's default)
 }
 
-// ModelCandidates is an extension purpose's candidates as Settings › Model configuration shows them.
-type ModelCandidates struct {
-	Mode      string           `json:"mode"`
-	Custom    []CandidateView  `json:"custom"`    // the user's list (mode custom)
-	Requested []RequestedChain `json:"requested"` // the lists the extension sent lately, newest first
-	Modes     []string         `json:"modes"`     // the modes the hub takes
-	Most      int              `json:"most"`      // how many candidates a list may have
+// modelCandidates is an extension purpose's candidates as Settings › Model configuration shows them.
+type modelCandidates struct {
+	Mode      string               `json:"mode"`
+	Custom    []candidateRow       `json:"custom"`    // the user's list (mode custom)
+	Requested []requestedChainView `json:"requested"` // the lists the extension sent lately, newest first
+	Modes     []string             `json:"modes"`     // the modes the hub takes
+	Most      int                  `json:"most"`      // how many candidates a list may have
 
 	DirectProviderIDs []string `json:"direct_provider_ids"` // callable providers permitted for this purpose
 }
 
-// CandidateView is one candidate and where it would run now: Provider is empty and Available false when no provider
+// candidateRow is one candidate and where it would run now: Provider is empty and Available false when no provider
 // the user configured offers it (or the user's pick cannot be called directly).
-type CandidateView struct {
+type candidateRow struct {
 	Model        string `json:"model"`
 	Provider     string `json:"provider,omitempty"`
 	ProviderName string `json:"provider_name,omitempty"`
@@ -65,10 +65,10 @@ type CandidateView struct {
 	ConfiguredModel *string `json:"configured_model,omitempty"`
 }
 
-// RequestedChain is one list the extension sent, with when it last did.
-type RequestedChain struct {
-	Models   []CandidateView `json:"models"`
-	LastUsed time.Time       `json:"last_used"`
+// requestedChainView is one list the extension sent, with when it last did.
+type requestedChainView struct {
+	Models   []candidateRow `json:"models"`
+	LastUsed time.Time      `json:"last_used"`
 }
 
 // requestedChain is how a list the extension sent is stored (model_candidates.requested.<id>).
@@ -409,9 +409,9 @@ func (c *Component) noteRequested(ctx context.Context, purpose string, models []
 }
 
 // purposeCandidates is what Settings shows of purpose's candidates (an extension's purpose only).
-func (s *Component) purposeCandidates(ctx context.Context, purpose string, setting *CandidateSetting, effective assistantwire.ModelBinding) *ModelCandidates {
+func (s *Component) purposeCandidates(ctx context.Context, purpose string, setting *CandidateSetting, effective assistantwire.ModelBinding) *modelCandidates {
 	lang := s.RequestCtxLang(ctx)
-	out := &ModelCandidates{Mode: candidatesExtension, DirectProviderIDs: []string{}, Custom: []CandidateView{}, Requested: []RequestedChain{},
+	out := &modelCandidates{Mode: candidatesExtension, DirectProviderIDs: []string{}, Custom: []candidateRow{}, Requested: []requestedChainView{},
 		Modes: []string{candidatesExtension, candidatesOff, CandidatesCustom}, Most: assistantwire.ModelCandidatesMost}
 	if setting != nil {
 		out.Mode = cmp.Or(setting.Mode, candidatesExtension)
@@ -425,7 +425,7 @@ func (s *Component) purposeCandidates(ctx context.Context, purpose string, setti
 		var list []requestedChain
 		if _, err := MemoSetting(ctx, st, requestedKey(purpose), &list); err == nil {
 			for _, r := range list {
-				chain := RequestedChain{Models: []CandidateView{}, LastUsed: r.LastUsed}
+				chain := requestedChainView{Models: []candidateRow{}, LastUsed: r.LastUsed}
 				for _, m := range r.Models {
 					c := s.offeredCandidate(ctx, effective, m, lang)
 					chain.Models = append(chain.Models, candidateView(c))
@@ -437,8 +437,8 @@ func (s *Component) purposeCandidates(ctx context.Context, purpose string, setti
 	return out
 }
 
-func candidateView(c modelCandidate) CandidateView {
-	return CandidateView{Model: c.model, Provider: c.id, ProviderName: c.provider, Available: c.problem == "", Problem: c.problem}
+func candidateView(c modelCandidate) candidateRow {
+	return candidateRow{Model: c.model, Provider: c.id, ProviderName: c.provider, Available: c.problem == "", Problem: c.problem}
 }
 
 // patchCandidates reads PATCH's candidates: null goes back to the extension's lists, an object is a mode and, for

@@ -81,8 +81,8 @@ type ModelProfileView struct {
 	// Trial: the last 7 days' dry-run counts for a profile not in use (#14702); omitted on the active profile.
 	Trial *ModelProfileTrial `json:"trial,omitempty"`
 	// PurposesResolved / TiersResolved carry concrete resolved defaults for display without changing stored bindings.
-	PurposesResolved map[string]ResolvedBinding `json:"purposes_resolved,omitempty"`
-	TiersResolved    map[string]ResolvedBinding `json:"tiers_resolved,omitempty"`
+	PurposesResolved map[string]resolvedBinding `json:"purposes_resolved,omitempty"`
+	TiersResolved    map[string]resolvedBinding `json:"tiers_resolved,omitempty"`
 }
 
 // ModelProfilesView is GET /api/v1/model-profiles.
@@ -91,14 +91,14 @@ type ModelProfilesView struct {
 	Active    string              `json:"active"`
 	At        *time.Time          `json:"at,omitempty"`
 	By        *ProfileActor       `json:"by,omitempty"`
-	Rollback  *ModelProfileUndo   `json:"rollback,omitempty"`
-	Rollbacks []ModelProfileUndo  `json:"rollbacks,omitempty"` // newest first, up to maxProfileRollbacks
+	Rollback  *modelProfileUndo   `json:"rollback,omitempty"`
+	Rollbacks []modelProfileUndo  `json:"rollbacks,omitempty"` // newest first, up to maxProfileRollbacks
 	Profiles  []ModelProfileView  `json:"profiles"`
 	Events    []ModelProfileEvent `json:"events"` // newest first
 }
 
-// ModelProfileUndo is what a rollback would do: back to profile To ("" none), changing Changes.
-type ModelProfileUndo struct {
+// modelProfileUndo is what a rollback would do: back to profile To ("" none), changing Changes.
+type modelProfileUndo struct {
 	ID      string    `json:"id,omitempty"`
 	To      string    `json:"to,omitempty"`
 	At      time.Time `json:"at"`
@@ -106,7 +106,7 @@ type ModelProfileUndo struct {
 	Redo    bool      `json:"redo,omitempty"`
 }
 
-func rollbackUndoPreview(stack []ModelProfileImage, targetIdx int) ModelProfileUndo {
+func rollbackUndoPreview(stack []ModelProfileImage, targetIdx int) modelProfileUndo {
 	prev := composeRollbackImage(stack, targetIdx)
 	changes := make([]string, 0, len(prev.Purposes))
 	changes = append(changes, slices.Sorted(maps.Keys(prev.Purposes))...)
@@ -118,7 +118,7 @@ func rollbackUndoPreview(stack []ModelProfileImage, targetIdx int) ModelProfileU
 			}
 		}
 	}
-	return ModelProfileUndo{ID: rollbackEntryID(prev), To: prev.Profile, At: prev.At, Changes: changes, Redo: prev.Redo}
+	return modelProfileUndo{ID: rollbackEntryID(prev), To: prev.Profile, At: prev.At, Changes: changes, Redo: prev.Redo}
 }
 
 func (c *Component) ModelProfilesView(ctx context.Context) (ModelProfilesView, error) {
@@ -142,7 +142,7 @@ func (c *Component) ModelProfilesView(ctx context.Context) (ModelProfilesView, e
 		v.At, v.By = &at, &by
 	}
 	if stack := state.RollbackStack(); len(stack) > 0 {
-		v.Rollbacks = make([]ModelProfileUndo, 0, len(stack))
+		v.Rollbacks = make([]modelProfileUndo, 0, len(stack))
 		for i := len(stack) - 1; i >= 0; i-- {
 			v.Rollbacks = append(v.Rollbacks, rollbackUndoPreview(stack, i))
 		}
@@ -199,7 +199,7 @@ func (c *Component) modelProfileViewsLocked(ctx context.Context, profiles []Mode
 		active := p.ID == activeID
 		pv := ModelProfileView{ModelProfile: p, Active: active, Changes: modelProfileChanges(p, normalizedRecords, stored)}
 		if len(p.Purposes) > 0 {
-			resolved := make(map[string]ResolvedBinding, len(p.Purposes))
+			resolved := make(map[string]resolvedBinding, len(p.Purposes))
 			for id, b := range p.Purposes {
 				if rb, ok := c.resolveProfilePurposeBinding(ctx, lang, id, b, p.Purposes, recordCache, providers, stored); ok {
 					resolved[id] = rb
@@ -210,7 +210,7 @@ func (c *Component) modelProfileViewsLocked(ctx context.Context, profiles []Mode
 			}
 		}
 		if len(p.Tiers) > 0 {
-			resolvedTiers := make(map[string]ResolvedBinding, len(p.Tiers))
+			resolvedTiers := make(map[string]resolvedBinding, len(p.Tiers))
 			for name, tier := range p.Tiers {
 				resolvedTiers[name] = c.resolveProfileTierBinding(ctx, lang, name, tier, providers, stored)
 			}

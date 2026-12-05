@@ -99,12 +99,12 @@ func (c *Component) LauncherModelQuotaView(ctx context.Context, machine, launche
 const AgyQuotaCooldownInitial = 5 * time.Minute
 const agyQuotaCooldownMax = 30 * time.Minute
 
-type ModelQuotaCooldown struct {
+type modelQuotaCooldown struct {
 	Failures  int       `json:"failures"`
 	CheckedAt time.Time `json:"checked_at"`
 }
 
-func (c ModelQuotaCooldown) Delay() time.Duration {
+func (c modelQuotaCooldown) Delay() time.Duration {
 	delay := AgyQuotaCooldownInitial
 	for n := 1; n < c.Failures && delay < agyQuotaCooldownMax; n++ {
 		delay *= 2
@@ -121,7 +121,7 @@ func (r LauncherHealth) AgyQuotaProbe(now time.Time) (model string, due bool) {
 		}
 		cooldown, ok := r.ModelCooldowns[key]
 		if !ok {
-			cooldown = ModelQuotaCooldown{Failures: 1, CheckedAt: r.CheckedAt}
+			cooldown = modelQuotaCooldown{Failures: 1, CheckedAt: r.CheckedAt}
 		}
 		next := cooldown.CheckedAt.Add(cooldown.Delay())
 		if model == "" || next.Before(earliest) {
@@ -130,7 +130,7 @@ func (r LauncherHealth) AgyQuotaProbe(now time.Time) (model string, due bool) {
 		}
 	}
 	if model == "" {
-		earliest = r.CheckedAt.Add((ModelQuotaCooldown{Failures: r.Fails}).Delay())
+		earliest = r.CheckedAt.Add((modelQuotaCooldown{Failures: r.Fails}).Delay())
 	}
 	return model, !now.Before(earliest)
 }
@@ -142,7 +142,7 @@ func (r *LauncherHealth) recordModelCooldown(result HealthResult, at time.Time) 
 	}
 	r.ModelCooldowns = maps.Clone(r.ModelCooldowns)
 	if r.ModelCooldowns == nil {
-		r.ModelCooldowns = map[string]ModelQuotaCooldown{}
+		r.ModelCooldowns = map[string]modelQuotaCooldown{}
 	}
 	key := "model:" + strings.ToLower(result.Model)
 	if result.Ok {
@@ -156,7 +156,7 @@ func (r *LauncherHealth) recordModelCooldown(result HealthResult, at time.Time) 
 		cooldown.CheckedAt = at
 		r.ModelCooldowns[key] = cooldown
 	}
-	maps.DeleteFunc(r.ModelCooldowns, func(key string, _ ModelQuotaCooldown) bool { return !slices.Contains(r.LimitModels, key) })
+	maps.DeleteFunc(r.ModelCooldowns, func(key string, _ modelQuotaCooldown) bool { return !slices.Contains(r.LimitModels, key) })
 	if len(r.ModelCooldowns) == 0 {
 		r.ModelCooldowns = nil
 	}
@@ -187,7 +187,7 @@ func (s *Component) HealthRoundDelay(now time.Time, interval time.Duration) time
 			if len(h.LimitFamilies()) > 0 {
 				failures = 1
 			}
-			consider(h.CheckedAt.Add((ModelQuotaCooldown{Failures: failures}).Delay()))
+			consider(h.CheckedAt.Add((modelQuotaCooldown{Failures: failures}).Delay()))
 		} else {
 			for _, c := range h.ModelCooldowns {
 				consider(c.CheckedAt.Add(c.Delay()))

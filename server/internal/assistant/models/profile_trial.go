@@ -29,28 +29,28 @@ type ModelProfileTrial struct {
 // ModelProfileCandidatesView is GET /api/v1/model-profiles/{id}/candidates.
 type ModelProfileCandidatesView struct {
 	Days  int                               `json:"days"`
-	Tiers map[string][]ModelCandidateStatus `json:"tiers"`
+	Tiers map[string][]modelCandidateStatus `json:"tiers"`
 }
 
-// ModelCandidateStatus is one candidate's current quota headroom and 14-day measured efficiency.
-type ModelCandidateStatus struct {
+// modelCandidateStatus is one candidate's current quota headroom and 14-day measured efficiency.
+type modelCandidateStatus struct {
 	Index    int                    `json:"index"`
 	Launcher string                 `json:"launcher"`
 	Model    string                 `json:"model,omitempty"`
-	Headroom ModelCandidateHeadroom `json:"headroom"`
-	Stats    ModelCandidateStats    `json:"stats"`
+	Headroom modelCandidateHeadroom `json:"headroom"`
+	Stats    modelCandidateStats    `json:"stats"`
 }
 
-// ModelCandidateStats is a candidate's last 14 days: minutes_p50 and first_pass are present exactly when n > 0, so a
+// modelCandidateStats is a candidate's last 14 days: minutes_p50 and first_pass are present exactly when n > 0, so a
 // measured 0 is still sent.
-type ModelCandidateStats struct {
+type modelCandidateStats struct {
 	N          int      `json:"n"`
 	MinutesP50 *float64 `json:"minutes_p50,omitempty"`
 	FirstPass  *float64 `json:"first_pass,omitempty"`
 }
 
-func candidateStatsView(c CandidateStats) ModelCandidateStats {
-	v := ModelCandidateStats{N: c.N}
+func candidateStatsView(c CandidateStats) modelCandidateStats {
+	v := modelCandidateStats{N: c.N}
 	if c.N > 0 {
 		minutes, firstPass := c.MinutesP50, c.FirstPass
 		v.MinutesP50, v.FirstPass = &minutes, &firstPass
@@ -58,8 +58,8 @@ func candidateStatsView(c CandidateStats) ModelCandidateStats {
 	return v
 }
 
-// ModelCandidateHeadroom is the contract shape for a candidate's headroom on GET /api/v1/model-profiles/{id}/candidates.
-type ModelCandidateHeadroom struct {
+// modelCandidateHeadroom is the contract shape for a candidate's headroom on GET /api/v1/model-profiles/{id}/candidates.
+type modelCandidateHeadroom struct {
 	Known      bool       `json:"known"`
 	Percent    float64    `json:"percent"`
 	Stale      bool       `json:"stale"`
@@ -192,20 +192,20 @@ func (s *Component) ModelProfileCandidates(ctx context.Context, id string) (Mode
 	machine := s.host.Settings(ctx).MachineID
 	view := ModelProfileCandidatesView{
 		Days:  candidateStatsDays,
-		Tiers: make(map[string][]ModelCandidateStatus, len(tiersCopy)),
+		Tiers: make(map[string][]modelCandidateStatus, len(tiersCopy)),
 	}
 	for _, tierName := range slices.Sorted(maps.Keys(tiersCopy)) {
 		t := tiersCopy[tierName]
 		list := t.List()
 		stats := s.CandidateTierStats(ctx, tierName, now)
-		items := make([]ModelCandidateStatus, len(list))
+		items := make([]modelCandidateStatus, len(list))
 		for i, c := range list {
 			h := s.CandidateHeadroomAtFor(ctx, accounts, machine, c.Launcher, c.Model, now, t.Policy())
-			items[i] = ModelCandidateStatus{
+			items[i] = modelCandidateStatus{
 				Index:    i,
 				Launcher: c.Launcher,
 				Model:    c.Model,
-				Headroom: ModelCandidateHeadroom{
+				Headroom: modelCandidateHeadroom{
 					Known:      h.Known,
 					Percent:    roundScore(h.Percent),
 					Stale:      h.Stale,

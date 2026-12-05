@@ -35,7 +35,7 @@ const (
 
 // keepFacts is what the re-pick rule reads about the kept candidate and the to-do.
 type keepFacts struct {
-	Headroom     CandidateHeadroom
+	Headroom     candidateHeadroom
 	ReworkRounds int
 	FailStreak   int
 }

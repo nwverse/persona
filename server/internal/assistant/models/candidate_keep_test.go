@@ -14,11 +14,11 @@ func TestKeepSwitch(t *testing.T) {
 		want string
 	}{
 		{name: "nothing known keeps", f: keepFacts{}, want: ""},
-		{name: "headroom keeps", f: keepFacts{Headroom: CandidateHeadroom{Known: true, H: 0.2}}, want: ""},
-		{name: "stale or unknown headroom keeps", f: keepFacts{Headroom: CandidateHeadroom{Stale: true}}, want: ""},
-		{name: "no headroom but back within two hours keeps", f: keepFacts{Headroom: CandidateHeadroom{Known: true, RecoversAt: at(90 * time.Minute)}}, want: ""},
-		{name: "no headroom for longer than two hours switches", f: keepFacts{Headroom: CandidateHeadroom{Known: true, RecoversAt: at(3 * time.Hour)}}, want: SwitchQuota},
-		{name: "no headroom and no recovery known switches", f: keepFacts{Headroom: CandidateHeadroom{Known: true}}, want: SwitchQuota},
+		{name: "headroom keeps", f: keepFacts{Headroom: candidateHeadroom{Known: true, H: 0.2}}, want: ""},
+		{name: "stale or unknown headroom keeps", f: keepFacts{Headroom: candidateHeadroom{Stale: true}}, want: ""},
+		{name: "no headroom but back within two hours keeps", f: keepFacts{Headroom: candidateHeadroom{Known: true, RecoversAt: at(90 * time.Minute)}}, want: ""},
+		{name: "no headroom for longer than two hours switches", f: keepFacts{Headroom: candidateHeadroom{Known: true, RecoversAt: at(3 * time.Hour)}}, want: SwitchQuota},
+		{name: "no headroom and no recovery known switches", f: keepFacts{Headroom: candidateHeadroom{Known: true}}, want: SwitchQuota},
 		{name: "one rework keeps", f: keepFacts{ReworkRounds: 1}, want: ""},
 		{name: "two reworks switch", f: keepFacts{ReworkRounds: 2}, want: SwitchRework},
 		{name: "two failed starts keep", f: keepFacts{FailStreak: 2}, want: ""},

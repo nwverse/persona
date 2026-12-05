@@ -65,7 +65,7 @@ func (c *Component) RepairMachine(ctx context.Context, d assistantwire.Device, c
 		rctx, cancel := context.WithTimeout(ctx, 6*time.Minute)
 		err := c.host.Call(rctx, d.ID, assistantwire.DeviceLaunchersRepair, map[string]any{"name": outdated[0], "action": LauncherRepairUpgrade}, &res)
 		cancel()
-		fixed := LauncherFixed{Action: LauncherRepairUpgrade, At: time.Now().UTC(), OK: err == nil && res.OK, Output: res.Output}
+		fixed := launcherFixed{Action: LauncherRepairUpgrade, At: time.Now().UTC(), OK: err == nil && res.OK, Output: res.Output}
 		if err != nil {
 			fixed.Output = textfmt.Clip(textfmt.OneLine(err.Error()), 400) // an older node has no launchers.repair
 		}
@@ -187,7 +187,7 @@ func (c *Component) StartRepairAgent(ctx context.Context, broken assistantwire.D
 	if err != nil {
 		c.host.Logf("launcher health: %s: repair todo: %v", broken.ID, err)
 	}
-	fixed := LauncherFixed{Action: "agent", At: time.Now().UTC(), Machine: am.ID, SessionID: sid, TodoID: todoID}
+	fixed := launcherFixed{Action: "agent", At: time.Now().UTC(), Machine: am.ID, SessionID: sid, TodoID: todoID}
 	for _, name := range names {
 		c.SetHealthState(ctx, broken.ID, name, HealthRepairing, "", &fixed)
 	}
@@ -242,7 +242,7 @@ func (s *Component) FollowRepairs(ctx context.Context, cfg HealthConfig) {
 				}
 				rec := s.RecordHealth(ctx, rep.Machine, name, res)
 				if rec.State == HealthOK {
-					s.repairWorked(ctx, rep.Machine, name, LauncherFixed{Action: "agent", At: rep.StartedAt, Machine: rep.AgentMachine,
+					s.repairWorked(ctx, rep.Machine, name, launcherFixed{Action: "agent", At: rep.StartedAt, Machine: rep.AgentMachine,
 						SessionID: rep.SessionID, TodoID: rep.TodoID, Output: strings.TrimPrefix(said, "; the repair agent said: ")})
 					continue
 				}

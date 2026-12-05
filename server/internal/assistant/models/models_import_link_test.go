@@ -20,7 +20,7 @@ type linkCase struct {
 	Text   string        `json:"text,omitempty"`
 	Format string        `json:"format"`
 	Drafts []linkCaseOut `json:"drafts"`
-	Notes  []PasteNote   `json:"notes"`
+	Notes  []pasteNote   `json:"notes"`
 }
 
 type linkCaseOut struct {
@@ -32,7 +32,7 @@ type linkCaseOut struct {
 	APIKey      string       `json:"api_key"`
 	Model       string       `json:"model"`
 	Models      []string     `json:"models"`
-	Notes       *[]PasteNote `json:"notes,omitempty"`
+	Notes       *[]pasteNote `json:"notes,omitempty"`
 }
 
 // linkCaseOf is res in want's shape.
@@ -46,7 +46,7 @@ func linkCaseOf(res PasteResult, want linkCase) linkCase {
 			out.Models = append(out.Models, m.ID)
 		}
 		if i < len(want.Drafts) && want.Drafts[i].Notes != nil {
-			notes := append([]PasteNote{}, d.Notes...)
+			notes := append([]pasteNote{}, d.Notes...)
 			out.Notes = &notes
 		}
 		got.Drafts = append(got.Drafts, out)
@@ -339,7 +339,7 @@ func TestParseCindyRequestPath(t *testing.T) {
 	for _, text := range []string{payload, webLink(payload)} {
 		res := ParsePaste(text)
 		b, _ := json.Marshal(res)
-		if len(res.Drafts) != 1 || !slices.Contains(res.Drafts[0].Notes, PasteNote{Code: noteCindyPath}) || strings.Contains(string(b), "secret-path") {
+		if len(res.Drafts) != 1 || !slices.Contains(res.Drafts[0].Notes, pasteNote{Code: noteCindyPath}) || strings.Contains(string(b), "secret-path") {
 			t.Fatalf("%s", b)
 		}
 	}

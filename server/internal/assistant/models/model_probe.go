@@ -277,7 +277,7 @@ func (c *Component) ToolModelProbe(ctx context.Context, args json.RawMessage) (s
 	return string(encoded), nil
 }
 
-func (t ProbeTarget) runModelProbeSample(ctx context.Context, sample modelProbeSample, index, maxTokens int, timeout time.Duration) (out modelProbeResult) {
+func (t probeTarget) runModelProbeSample(ctx context.Context, sample modelProbeSample, index, maxTokens int, timeout time.Duration) (out modelProbeResult) {
 	started := time.Now()
 	out = modelProbeResult{Index: index, ID: sample.ID, Label: sample.Label, BlockTypes: []string{}, Effort: t.effort}
 	defer func() { out.MS = time.Since(started).Milliseconds() }()
@@ -383,7 +383,7 @@ func (t ProbeTarget) runModelProbeSample(ctx context.Context, sample modelProbeS
 	return out
 }
 
-func modelProbeError(t ProbeTarget, ctx context.Context, err error, timeout time.Duration) string {
+func modelProbeError(t probeTarget, ctx context.Context, err error, timeout time.Duration) string {
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Sprintf("provider request timed out after %d seconds", int(timeout/time.Second))
 	}

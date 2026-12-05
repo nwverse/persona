@@ -129,7 +129,7 @@ type LauncherHealth struct {
 	MissingFails int `json:"missing_fails,omitempty"`
 	// Repairs are this run of failures' repair rounds; BlockedReason says why it was given up on.
 	Repairs       int            `json:"repairs,omitempty"`
-	Repair        *LauncherFixed `json:"repair,omitempty"`
+	Repair        *launcherFixed `json:"repair,omitempty"`
 	BlockedReason string         `json:"blocked_reason,omitempty"`
 	// ResetsAt: Kind is errKindUsageLimit and this is when the limit resets (read off the check's words when they name a
 	// time zone, or an agent's own record of the limit): the launcher counts as unusable until then, and no longer after.
@@ -140,7 +140,7 @@ type LauncherHealth struct {
 	// none: the limit names no family, and any model's answer shows it is over (recordHealth's merge rules).
 	LimitModels []string `json:"limit_models,omitempty"`
 	// ModelCooldowns keeps each AGY model's retry independent of other models and estimated resets.
-	ModelCooldowns map[string]ModelQuotaCooldown `json:"model_cooldowns,omitempty"`
+	ModelCooldowns map[string]modelQuotaCooldown `json:"model_cooldowns,omitempty"`
 	// LimitResets: when each of LimitModels resets, for those whose reset is known. Without it a known ResetsAt is every
 	// family's reset (limitResets: records from before it).
 	LimitResets map[string]time.Time `json:"limit_resets,omitempty"`
@@ -151,8 +151,8 @@ type LauncherHealth struct {
 	TransientMisses map[string]transientHealthMiss `json:"-"` // by launcher, including individual channel endpoints
 }
 
-// LauncherFixed is the latest repair of a launcher.
-type LauncherFixed struct {
+// launcherFixed is the latest repair of a launcher.
+type launcherFixed struct {
 	Action    string    `json:"action"` // upgrade_cli | agent
 	At        time.Time `json:"at"`
 	OK        bool      `json:"ok"`

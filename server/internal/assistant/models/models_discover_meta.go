@@ -298,7 +298,7 @@ func mergeModelMeta(first, next proto.ProviderModel) proto.ProviderModel {
 
 // CapabilityProtocol is the protocol a gateway's capability report is asked about: the one the provider's
 // requests go on (a Codex launcher's Responses whatever its stored api).
-func (t ProbeTarget) CapabilityProtocol() string {
+func (t probeTarget) CapabilityProtocol() string {
 	switch {
 	case t.Agent == "codex" || t.Api == "responses":
 		return "responses"
@@ -314,7 +314,7 @@ func (t ProbeTarget) CapabilityProtocol() string {
 // protocol) is left out. The report only adds: a gateway without one (404), any failure, an answer it can't read or
 // one past capabilitiesTimeout leaves the list as it was. Not asked when the list is empty, or read from an endpoint
 // other than the base's (DeepSeek's documented /models), where there is no such report.
-func (t *ProbeTarget) applyCapabilities(ctx context.Context, models []proto.ProviderModel, guessed map[string]bool) []proto.ProviderModel {
+func (t *probeTarget) applyCapabilities(ctx context.Context, models []proto.ProviderModel, guessed map[string]bool) []proto.ProviderModel {
 	if len(models) == 0 || t.modelsEndpoint() != t.endpoint("models") {
 		return models
 	}

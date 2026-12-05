@@ -82,17 +82,6 @@ func TestAGYQuotaCooldownBackoffIsBoundedAndModelSpecific(t *testing.T) {
 	}
 }
 
-func TestAGYQuotaCooldownChoosesDueModelWithoutUsingReset(t *testing.T) {
-	now := time.Now()
-	reset := now.Add(48 * time.Hour)
-	h := models.LauncherHealth{Launcher: "agy", Kind: models.ErrKindUsageLimit, State: models.HealthFailing, CheckedAt: now, ResetsAt: &reset,
-		LimitModels: []string{"model:carbon", "model:hydrogen"}, ModelCooldowns: map[string]models.ModelQuotaCooldown{
-			"model:carbon": {Failures: 4, CheckedAt: now}, "model:hydrogen": {Failures: 1, CheckedAt: now.Add(-16 * time.Minute)}}}
-	if model, due := h.AgyQuotaProbe(now); !due || model != "hydrogen" {
-		t.Fatalf("probe=%q due=%v", model, due)
-	}
-}
-
 func TestAGYSessionQuotaPastEstimateIsNotDiscarded(t *testing.T) {
 	s, _ := launcherHealthHub(t)
 	reset := time.Now().Add(-time.Hour)

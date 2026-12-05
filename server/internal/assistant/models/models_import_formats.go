@@ -53,9 +53,9 @@ func gatewayRefused(raw string) string {
 // On top of the import's rules (importEnv) it leaves out the variables named or valued like secrets (secretEnv), a
 // proxy with a query or fragment, arguments that may hold a secret (setArgs) and the headers setHeaders leaves out.
 // env is the launch's (its first alias's for a group: the group takes its settings). Name is left to the caller.
-func groupDraft(g ImportGroup, env map[string]string) PasteDraft {
+func groupDraft(g ImportGroup, env map[string]string) pasteDraft {
 	l := g.ManagedLauncher
-	d := PasteDraft{Provider: PastedProvider{
+	d := pasteDraft{Provider: pastedProvider{
 		Kind: "launcher", Agent: "claude", API: "messages", BaseURL: l.BaseURL, Auth: l.Auth, Model: l.Model, Models: l.Models,
 		OpusModel: l.OpusModel, SonnetModel: l.SonnetModel, HaikuModel: l.HaikuModel, FableModel: l.FableModel,
 		SmallModel: l.SmallModel, SubagentModel: l.SubagentModel, SubagentForce: l.SubagentForce,
@@ -89,10 +89,10 @@ func groupDraft(g ImportGroup, env map[string]string) PasteDraft {
 
 // envDraft is the draft of a claude command line's env and args, or of env alone (export lines, a .env, settings.json's
 // env), or the note code why there is none (launchGateway's).
-func envDraft(env map[string]string, args []string) (PasteDraft, string) {
+func envDraft(env map[string]string, args []string) (pasteDraft, string) {
 	base, code := launchGateway(env)
 	if code != "" {
-		return PasteDraft{}, code
+		return pasteDraft{}, code
 	}
 	return groupDraft(NewImportGroup("", ZshrcAlias{Env: env, Args: args}, base), env), ""
 }
@@ -181,7 +181,7 @@ var secretOptionWords = []string{"KEY", "APIKEY", "TOKEN", "AUTH", "SECRET", "PA
 // an option named for a secret (secretOptionWords: its value may be the secret), or a value (an argument, or an
 // option's after its =) with a { or an =, or that looks like a secret (secretValue). --permission-mode
 // bypassPermissions, --fork-session and --allowedTools "Bash(git:*)" stay.
-func (d *PasteDraft) setArgs(args []string) {
+func (d *pasteDraft) setArgs(args []string) {
 	risky := func(a string) bool {
 		value := a
 		if name, ok := strings.CutPrefix(a, "-"); ok {
@@ -193,7 +193,7 @@ func (d *PasteDraft) setArgs(args []string) {
 		return strings.ContainsAny(value, "{=") || secretValue(value)
 	}
 	if slices.ContainsFunc(args, risky) {
-		addNote(&d.Notes, PasteNote{Code: NoteArgsLeftOut})
+		addNote(&d.Notes, pasteNote{Code: NoteArgsLeftOut})
 		return
 	}
 	d.Provider.Args = args
@@ -236,11 +236,11 @@ func parseShell(lines []shellcmd.Line) PasteResult {
 	res := PasteResult{Format: "shell"}
 	type placed struct {
 		at   int
-		note PasteNote
+		note pasteNote
 	}
 	var told []placed
 	tell := func(at int, code string, line int, name string) {
-		told = append(told, placed{at, PasteNote{Code: code, Line: line, Name: name}})
+		told = append(told, placed{at, pasteNote{Code: code, Line: line, Name: name}})
 	}
 	env, baseAt := map[string]string{}, 0 // baseAt: the line setting ANTHROPIC_BASE_URL
 	var aliases, commands []shellLaunch
@@ -357,7 +357,7 @@ read:
 		}
 	}
 	slices.SortStableFunc(told, func(a, b placed) int { return a.at - b.at })
-	seen := map[PasteNote]bool{} // a line can say the same twice (two commands on it)
+	seen := map[pasteNote]bool{} // a line can say the same twice (two commands on it)
 	for _, t := range told {
 		if !seen[t.note] {
 			seen[t.note] = true
@@ -365,7 +365,7 @@ read:
 		}
 	}
 	if cut {
-		res.Notes = append(res.Notes, PasteNote{Code: NoteTooMany})
+		res.Notes = append(res.Notes, pasteNote{Code: NoteTooMany})
 	}
 	return res
 }
@@ -392,8 +392,8 @@ func parseSettings(obj map[string]any) PasteResult {
 		return res
 	}
 	if helper, _ := obj["apiKeyHelper"].(string); strings.TrimSpace(helper) != "" {
-		if i := slices.Index(d.Notes, PasteNote{Code: NoteNoKey}); i >= 0 {
-			d.Notes[i] = PasteNote{Code: NoteKeyHelper}
+		if i := slices.Index(d.Notes, pasteNote{Code: NoteNoKey}); i >= 0 {
+			d.Notes[i] = pasteNote{Code: NoteKeyHelper}
 		}
 	}
 	res.Drafts = append(res.Drafts, d)
@@ -420,13 +420,13 @@ func unsafeHeaderValue(v string) bool {
 // why: request basics (when protocol: a curl command's, a cindy endpoint's), credentials by name or value
 // (secretHeader), and values a line would not keep (unsafe). A name that is no plain token is neither kept nor named:
 // header_unreadable, once. At most pasteSkippedMost are named.
-func (d *PasteDraft) setHeaders(hs [][2]string, protocol bool) {
+func (d *pasteDraft) setHeaders(hs [][2]string, protocol bool) {
 	var lines []string
 	for _, h := range hs {
 		why := ""
 		switch {
 		case !headerToken.MatchString(h[0]):
-			addNote(&d.Notes, PasteNote{Code: noteHeaderUnread})
+			addNote(&d.Notes, pasteNote{Code: noteHeaderUnread})
 			continue
 		case protocol && slices.Contains(protocolHeaders, strings.ToLower(h[0])):
 			why = headerSkipProtocol
@@ -438,7 +438,7 @@ func (d *PasteDraft) setHeaders(hs [][2]string, protocol bool) {
 		if why == "" {
 			lines = append(lines, h[0]+": "+h[1])
 		} else if len(d.SkippedHeaders) < PasteSkippedMost {
-			d.SkippedHeaders = append(d.SkippedHeaders, SkippedHeader{Name: h[0], Reason: why})
+			d.SkippedHeaders = append(d.SkippedHeaders, skippedHeader{Name: h[0], Reason: why})
 		}
 	}
 	d.Provider.Headers = strings.Join(lines, "\n")
@@ -548,11 +548,11 @@ var curlEndpoints = []curlEndpoint{
 
 // endpointProvider is the provider calling api at base: Messages a Claude Code gateway (base as MessagesBaseURL makes
 // it), Responses or Chat Completions a direct API (base without a trailing /).
-func endpointProvider(api, base string) PastedProvider {
+func endpointProvider(api, base string) pastedProvider {
 	if api == "messages" {
-		return PastedProvider{Kind: "launcher", Agent: "claude", API: api, BaseURL: proto.MessagesBaseURL(base)}
+		return pastedProvider{Kind: "launcher", Agent: "claude", API: api, BaseURL: proto.MessagesBaseURL(base)}
 	}
-	return PastedProvider{Kind: "api", API: api, BaseURL: strings.TrimRight(base, "/")}
+	return pastedProvider{Kind: "api", API: api, BaseURL: strings.TrimRight(base, "/")}
 }
 
 // parseCurl reads a pasted curl command (args, the words after curl on the command line at line start; the other
@@ -570,53 +570,53 @@ func parseCurl(lines []shellcmd.Line, start int, args []string) PasteResult {
 	}
 	for _, l := range lines {
 		if t := strings.TrimSpace(l.Text); l.Start > start && t != "" && !strings.HasPrefix(t, "#") {
-			res.Notes = append(res.Notes, PasteNote{Code: NoteLineUnused, Line: l.Start}) // one per line: none twice
+			res.Notes = append(res.Notes, pasteNote{Code: NoteLineUnused, Line: l.Start}) // one per line: none twice
 		}
 	}
 	return res
 }
 
 // curlDraft is a curl request as a draft, or the note code why there is none (unrecognized: no URL that reads).
-func curlDraft(c curlRequest) (PasteDraft, string) {
+func curlDraft(c curlRequest) (pasteDraft, string) {
 	raw := c.url
 	switch {
 	case raw == "":
-		return PasteDraft{}, NoteUnrecognized
+		return pasteDraft{}, NoteUnrecognized
 	case shellExpands(raw):
-		return PasteDraft{}, NoteURLShell
+		return pasteDraft{}, NoteURLShell
 	case !strings.Contains(raw, "://"):
 		raw = "http://" + raw // as curl takes it
 	}
 	u, err := url.Parse(raw)
 	switch {
 	case urlWithUser(raw):
-		return PasteDraft{}, NoteURLUser
+		return pasteDraft{}, NoteURLUser
 	case err != nil || u.Host == "":
-		return PasteDraft{}, NoteUnrecognized
+		return pasteDraft{}, NoteUnrecognized
 	}
-	var d PasteDraft
+	var d pasteDraft
 	root, path := u.Scheme+"://"+u.Host, strings.TrimRight(u.EscapedPath(), "/")
 	if i := slices.IndexFunc(curlEndpoints, func(e curlEndpoint) bool { return strings.HasSuffix(path, e.path) }); i >= 0 {
 		e := curlEndpoints[i]
 		d.Provider = endpointProvider(e.api, root+strings.TrimSuffix(path, e.path))
 	} else {
 		d.Provider = endpointProvider("messages", root+path)
-		addNote(&d.Notes, PasteNote{Code: NoteCurlPath, Name: u.Path})
+		addNote(&d.Notes, pasteNote{Code: NoteCurlPath, Name: u.Path})
 	}
 	p := &d.Provider
 	api := p.Kind == "api"
 	for _, opt := range c.unused {
-		addNote(&d.Notes, PasteNote{Code: NoteCurlOption, Name: opt})
+		addNote(&d.Notes, pasteNote{Code: NoteCurlOption, Name: opt})
 	}
 	switch {
 	case c.proxyOpt == "":
 	case api || urlWithUser(c.proxy) || strings.ContainsAny(c.proxy, "?#"): // a direct API takes none; a proxy is kept in the clear
-		addNote(&d.Notes, PasteNote{Code: NoteCurlOption, Name: c.proxyOpt})
+		addNote(&d.Notes, pasteNote{Code: NoteCurlOption, Name: c.proxyOpt})
 	default:
 		p.Proxy = c.proxy
 	}
 	if api && c.noProxyOpt != "" {
-		addNote(&d.Notes, PasteNote{Code: NoteCurlOption, Name: c.noProxyOpt})
+		addNote(&d.Notes, pasteNote{Code: NoteCurlOption, Name: c.noProxyOpt})
 	} else {
 		p.NoProxy = c.noProxy
 	}
@@ -664,7 +664,7 @@ type cindyProvider struct {
 		APIKey string `json:"apiKey"`
 	} `json:"auth"`
 	Endpoints []cindyEndpoint `json:"endpoints"`
-	Models    []CindyModel    `json:"models"`
+	Models    []cindyModel    `json:"models"`
 }
 
 // cindyEndpoint is one of a cindy provider's endpoints: an API (protocol) at an address.
@@ -674,11 +674,11 @@ type cindyEndpoint struct {
 	RequestPath string         `json:"requestPath"`
 	APIKey      string         `json:"apiKey"`
 	Headers     map[string]any `json:"headers"`
-	Models      []CindyModel   `json:"models"`
+	Models      []cindyModel   `json:"models"`
 }
 
-// CindyModel is a model as cindy lists it: its id alone, or an object.
-type CindyModel struct {
+// cindyModel is a model as cindy lists it: its id alone, or an object.
+type cindyModel struct {
 	ID                     string   `json:"id"`
 	Name                   string   `json:"name"`
 	ContextWindow          int      `json:"contextWindow"`
@@ -690,11 +690,11 @@ type CindyModel struct {
 	SupportsToolCalls      *bool    `json:"supportsToolCalls"`
 }
 
-func (m *CindyModel) UnmarshalJSON(b []byte) error {
+func (m *cindyModel) UnmarshalJSON(b []byte) error {
 	if json.Unmarshal(b, &m.ID) == nil {
 		return nil
 	}
-	type plain CindyModel
+	type plain cindyModel
 	var typed *json.UnmarshalTypeError
 	if err := json.Unmarshal(b, (*plain)(m)); err != nil && !errors.As(err, &typed) {
 		return err
@@ -737,7 +737,7 @@ func parseCindy(data []byte) PasteResult {
 	}
 	var typed *json.UnmarshalTypeError
 	if err := json.Unmarshal(data, &batch); err != nil && !errors.As(err, &typed) {
-		return PasteResult{Notes: []PasteNote{{Code: NoteInvalidJSON}}}
+		return PasteResult{Notes: []pasteNote{{Code: NoteInvalidJSON}}}
 	}
 	if batch.Providers == nil {
 		batch.Providers = []json.RawMessage{data}
@@ -746,7 +746,7 @@ func parseCindy(data []byte) PasteResult {
 	for _, raw := range batch.Providers {
 		var p cindyProvider
 		if err := json.Unmarshal(raw, &p); err != nil && !errors.As(err, &typed) {
-			return PasteResult{Notes: []PasteNote{{Code: NoteInvalidJSON}}}
+			return PasteResult{Notes: []pasteNote{{Code: NoteInvalidJSON}}}
 		}
 		if res.cindyProvider(p); len(res.Drafts) > PasteMost {
 			break // too_many: the rest is not read
@@ -790,7 +790,7 @@ func (res *PasteResult) cindyProvider(p cindyProvider) {
 	if e.Protocol != cindyMessages {
 		api = strings.TrimPrefix(e.Protocol, "openai-")
 	}
-	d := PasteDraft{Label: p.Name, Provider: endpointProvider(api, raw)}
+	d := pasteDraft{Label: p.Name, Provider: endpointProvider(api, raw)}
 	pr := &d.Provider
 	pr.DisplayName = p.Name
 	if pr.Kind == "api" {
@@ -817,17 +817,17 @@ func (res *PasteResult) cindyProvider(p cindyProvider) {
 	}
 	d.setHeaders(hs, true)
 	if strings.TrimSpace(e.RequestPath) != "" { // a provider has no request path of its own: say so, never the path
-		addNote(&d.Notes, PasteNote{Code: noteCindyPath})
+		addNote(&d.Notes, pasteNote{Code: noteCindyPath})
 	}
 	if p.Auth.Method == "none" {
 		pr.Auth = ""
-		addNote(&d.Notes, PasteNote{Code: NoteCindyAuth, Name: p.Auth.Method})
+		addNote(&d.Notes, pasteNote{Code: NoteCindyAuth, Name: p.Auth.Method})
 	} else {
 		d.setKey(strings.TrimSpace(cmp.Or(e.APIKey, p.Auth.APIKey)))
 	}
 	for i, other := range p.Endpoints {
 		if i != pick {
-			addNote(&d.Notes, PasteNote{Code: NoteCindyEndpoint, Name: cindyNamed(other.Protocol, cindyProtocols)})
+			addNote(&d.Notes, pasteNote{Code: NoteCindyEndpoint, Name: cindyNamed(other.Protocol, cindyProtocols)})
 		}
 	}
 	res.Drafts = append(res.Drafts, d)
@@ -835,7 +835,7 @@ func (res *PasteResult) cindyProvider(p cindyProvider) {
 
 // CindyProviderModel is a cindy model as a provider's: only the thinking levels Persona knows, and the default only
 // when it is one of them.
-func CindyProviderModel(m CindyModel) proto.ProviderModel {
+func CindyProviderModel(m cindyModel) proto.ProviderModel {
 	pm := proto.ProviderModel{ID: strings.TrimSpace(m.ID), Name: strings.TrimSpace(m.Name), ContextWindow: max(m.ContextWindow, 0)}
 	for _, e := range m.ReasoningEfforts {
 		if slices.Contains(proto.EffortLevels, e) && !slices.Contains(pm.Efforts, e) {

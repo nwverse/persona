@@ -42,7 +42,7 @@ func TestTheComputersKeysAreReSealed(t *testing.T) {
 }
 
 // sealedJSONFields are the JSON names of typ's fields that say they hold a sealed value, embedded structs' too (their
-// fields are the object's in JSON). The root's helpers_test.go has the same.
+// fields are the object's in JSON).
 func sealedJSONFields(typ reflect.Type) []string {
 	var out []string
 	for i := range typ.NumField() {

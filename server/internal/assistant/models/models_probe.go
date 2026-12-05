@@ -72,8 +72,8 @@ func launchAuth(auth string) string {
 	return ProbeAuthAPIKey
 }
 
-// ProbeTarget is a resolved gateway: everything needed for one request.
-type ProbeTarget struct {
+// probeTarget is a resolved gateway: everything needed for one request.
+type probeTarget struct {
 	base, Key, Headers, model, effort, proxy, noProxy, Api, Kind, Via, sessionID string `json:"-"`
 	models                                                                       []proto.ProviderModel
 	// Agent is the agent the request names, else a stored provider's (AgentType); "" for neither.
@@ -138,8 +138,8 @@ func sameProbeGateway(stored proto.ManagedLauncher, override, reqAPI string, req
 	return false
 }
 
-func (c *Component) ProbeTarget(ctx context.Context, in ProbeInput) (ProbeTarget, error) {
-	var t ProbeTarget
+func (c *Component) ProbeTarget(ctx context.Context, in ProbeInput) (probeTarget, error) {
+	var t probeTarget
 	switch in.Auth {
 	case probeAuthBoth, ProbeAuthAPIKey, ProbeAuthBearer, ProbeAuthAuto:
 	default:
@@ -170,7 +170,7 @@ func (c *Component) ProbeTarget(ctx context.Context, in ProbeInput) (ProbeTarget
 		if err != nil {
 			return t, i18n.Err("assistant-models_probe.err_open_headers")
 		}
-		t = ProbeTarget{base: l.BaseURL, Key: key, Headers: headers, model: l.Model, effort: l.Effort, proxy: l.Proxy, noProxy: l.NoProxy, Api: l.API, Kind: l.Kind, Via: via,
+		t = probeTarget{base: l.BaseURL, Key: key, Headers: headers, model: l.Model, effort: l.Effort, proxy: l.Proxy, noProxy: l.NoProxy, Api: l.API, Kind: l.Kind, Via: via,
 			models: l.Models, Agent: l.AgentType()}
 		if l.Kind == "api" && l.API == "chat" {
 			t.chatAlias = &l
@@ -286,7 +286,7 @@ func (c *Component) ProbeTarget(ctx context.Context, in ProbeInput) (ProbeTarget
 
 // endpoint is <base>/v1/<path>, a base already ending in /v1 or a pasted endpoint path not doubled. A Messages base is
 // read as the node hands it to Claude Code (proto.MessagesBaseURL), so a test passes for the address Agents will call.
-func (t ProbeTarget) endpoint(path string) string {
+func (t probeTarget) endpoint(path string) string {
 	if MessagesAPI(t.Api) {
 		return proto.MessagesBaseURL(t.base) + "/v1/" + path
 	}
@@ -300,7 +300,7 @@ func (t ProbeTarget) endpoint(path string) string {
 // modelsEndpoint keeps discovery separate from the inference protocol. DeepSeek documents /models at the
 // official origin, not under its /anthropic Messages base (https://api-docs.deepseek.com/api/list-models/).
 // Only its known HTTPS bases qualify; custom gateway prefixes and authorities stay untouched.
-func (t ProbeTarget) modelsEndpoint() string {
+func (t probeTarget) modelsEndpoint() string {
 	if u, ok := officialDeepSeekURL(t.base); ok {
 		u.Path, u.RawPath = "/models", ""
 		return u.String()
@@ -329,7 +329,7 @@ func officialDeepSeekURL(base string) (*url.URL, bool) {
 // later requests (the next model page) send that one alone. When both are refused, the x-api-key answer stands,
 // except a 401 after Bearer's 403: the gateway knew the Bearer key and only forbade something, which says more than a
 // header it does not read.
-func (t *ProbeTarget) send(ctx context.Context, method, endpoint string, body []byte) (*http.Response, error) {
+func (t *probeTarget) send(ctx context.Context, method, endpoint string, body []byte) (*http.Response, error) {
 	if t.auth != ProbeAuthAuto {
 		return t.do(ctx, method, endpoint, body)
 	}
@@ -358,7 +358,7 @@ func credentialRefused(status int, raw []byte, anthropic bool) bool {
 
 // keyRefused: res is credentialRefused. A 401 / 403's body is read to tell (which also lets the retry reuse the
 // connection) and put back for failure.
-func (t ProbeTarget) keyRefused(res *http.Response) bool {
+func (t probeTarget) keyRefused(res *http.Response) bool {
 	if res.StatusCode != http.StatusUnauthorized && res.StatusCode != http.StatusForbidden {
 		return false
 	}
@@ -370,7 +370,7 @@ func (t ProbeTarget) keyRefused(res *http.Response) bool {
 
 // do sends one request with the custom headers first, then the version and the credential header(s) t.auth names
 // (send resolves auto before calling it).
-func (t ProbeTarget) do(ctx context.Context, method, endpoint string, body []byte) (*http.Response, error) {
+func (t probeTarget) do(ctx context.Context, method, endpoint string, body []byte) (*http.Response, error) {
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
@@ -432,7 +432,7 @@ func parseHeaders(raw string) [][2]string {
 }
 
 // redact takes the key and every header value out of a message about the gateway.
-func (t ProbeTarget) redact(s string) string {
+func (t probeTarget) redact(s string) string {
 	secrets := []string{t.Key}
 	for _, hd := range parseHeaders(t.Headers) {
 		secrets = append(secrets, hd[1])
@@ -456,7 +456,7 @@ const ProbeCodeRegionBlocked = "region_blocked"
 
 // failure is what went wrong, said for a person (in ctx's language): the status first, then what the gateway said
 // (redacted, clipped); code is set for the failures a client can do more about (probeCodeRegionBlocked).
-func (t ProbeTarget) failure(ctx context.Context, res *http.Response, err error) (msg, code string) {
+func (t probeTarget) failure(ctx context.Context, res *http.Response, err error) (msg, code string) {
 	l := i18n.From(ctx)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
@@ -510,7 +510,7 @@ func (t ProbeTarget) failure(ctx context.Context, res *http.Response, err error)
 }
 
 // atAnthropic: the target is Anthropic's own API (not a relay or another vendor).
-func (t ProbeTarget) atAnthropic() bool {
+func (t probeTarget) atAnthropic() bool {
 	return proto.AnthropicAPI(t.base)
 }
 

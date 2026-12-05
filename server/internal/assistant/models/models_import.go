@@ -74,8 +74,8 @@ func (g ImportGroup) preview() ImportedProvider {
 	return p
 }
 
-// KnownProvider is a stored provider as the merge sees it: name, base URL, opened key and where it came from.
-type KnownProvider struct {
+// knownProvider is a stored provider as the merge sees it: name, base URL, opened key and where it came from.
+type knownProvider struct {
 	Name, BaseURL, Key, source string `json:"-"`
 }
 
@@ -110,7 +110,7 @@ func envInt(env map[string]string, k string) int {
 // the first alias names it and gives its settings, every alias's ANTHROPIC_MODEL joins its models. A group of two or
 // more also has each alias as a provider of its own (variants) and says what they set differently (Differs). Aliases
 // without a base URL (plain Claude Code) and ones not running claude are skipped. known marks the ones already stored.
-func MergeZshrcAliases(machine string, aliases []ZshrcAlias, known []KnownProvider) []ImportGroup {
+func MergeZshrcAliases(machine string, aliases []ZshrcAlias, known []knownProvider) []ImportGroup {
 	var out []ImportGroup
 	for _, a := range aliases {
 		if a.Command != "" && a.Command != "claude" {
@@ -193,7 +193,7 @@ func importKey(env map[string]string) (key, auth string) {
 
 // existingFor is the stored provider an import lands in: the same base URL and key, and for one alias's own
 // provider (alias not ""), made from that alias on any computer (its source).
-func existingFor(known []KnownProvider, base, key, alias string) string {
+func existingFor(known []knownProvider, base, key, alias string) string {
 	for _, k := range known {
 		if k.BaseURL != base || k.Key != key {
 			continue
@@ -206,7 +206,7 @@ func existingFor(known []KnownProvider, base, key, alias string) string {
 }
 
 // landExisting sets where groups and their variants land (existingFor): a variant by its alias too.
-func landExisting(groups []ImportGroup, known []KnownProvider) {
+func landExisting(groups []ImportGroup, known []knownProvider) {
 	for i := range groups {
 		g := &groups[i]
 		g.Existing = existingFor(known, g.BaseURL, g.KeySecret, "")
@@ -312,7 +312,7 @@ func (c *Component) importGroups(ctx context.Context, machine, alias string) ([]
 }
 
 // StoredKnown is the stored providers (read under the models lock) and each as an import matches against it.
-func (c *Component) StoredKnown(ctx context.Context) ([]StoredLauncher, []KnownProvider, error) {
+func (c *Component) StoredKnown(ctx context.Context) ([]StoredLauncher, []knownProvider, error) {
 	c.models.Mu.Lock()
 	stored, err := c.ReadStoredLaunchers(ctx)
 	c.models.Mu.Unlock()
@@ -329,15 +329,15 @@ func (c *Component) StoredKnown(ctx context.Context) ([]StoredLauncher, []KnownP
 // knownProviders opens only the keys needed to match aliases against every stored provider.
 // A key failure cannot be treated as an absent provider; unrelated sealed headers and environment stay opaque.
 // A key that is a reference stays the reference (launcher_secrets.go): it matches no alias's key and is not resolved.
-func (c *Component) knownProviders(stored []StoredLauncher) ([]KnownProvider, error) {
-	known := make([]KnownProvider, 0, len(stored))
+func (c *Component) knownProviders(stored []StoredLauncher) ([]knownProvider, error) {
+	known := make([]knownProvider, 0, len(stored))
 	for _, l := range stored {
 		key, err := c.OpenKey(l.KeySealed)
 		if err != nil {
 			return nil, i18n.Err("assistant-models.err_key_decrypt")
 		}
 		// One stored before saving dropped a trailing /v1 is the same gateway.
-		known = append(known, KnownProvider{Name: l.Name, BaseURL: l.LaunchBaseURL(), Key: key, source: l.Source})
+		known = append(known, knownProvider{Name: l.Name, BaseURL: l.LaunchBaseURL(), Key: key, source: l.Source})
 	}
 	return known, nil
 }
