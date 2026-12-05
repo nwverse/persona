@@ -112,7 +112,7 @@ final class MeetingHubStopUITests: XCTestCase {
         app.descendants(matching: .any).matching(identifier: id).firstMatch
     }
 
-    /// The Lock Screen, shot as `name`: whether the meeting's Live Activity (its name, 产品周会) is on it as `shows` says,
+    /// The Lock Screen, shot as `name`: whether the meeting's Live Activity (its name, 「产品周会」) is on it as `shows` says,
     /// waiting up to 10 s for it to come or go. Unlocked again after (a locked simulator hangs the next test), back in the
     /// app.
     @MainActor private func lockScreen(_ app: XCUIApplication, _ name: String, shows: Bool) throws -> Bool {
