@@ -1229,8 +1229,9 @@ where something needs you.
   exact time and opens the same place. A scheduled task's successes in a row on one day fold into one line ("All 2 runs done") that
   opens in place. VoiceOver reads the title, the line under it and the exact time. A card you answered (#23025) is titled by what it
   asked (several questions: all of them, listed) or what it did, its second line how it ended, the answer and where it was answered,
-  only when the hub recorded a device name, an extension or a channel; its details pair each answer with its question and keep a
-  permission's call, as made, folded under Original. A decision you made is titled by its to-do, its second line how it went and the
+  only when the hub recorded a device name, an extension or a channel; its details pair each answer with its question and show a
+  permission's outcome and its call, as made, under Original (open, with a copy button). The details' buttons and the long-press
+  say Open Conversation / Open To-do, as the web's do. A decision you made is titled by its to-do, its second line how it went and the
   note it was asked with; its details open the to-do.
 - **No handled state**: History is a record, so it shows no handled / unhandled state and has no filter by it; what needs you is in
   Needs you. The web still has Unhandled · Handled · All and the kind chips until its redesign (#23235) lands; a held push cannot be

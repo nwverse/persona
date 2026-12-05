@@ -286,8 +286,8 @@ extension InboxHistoryLook.Status {
 enum InboxHistoryOpen {
     static func label(for destination: AssistantNotificationDestination) -> String {
         switch destination {
-        case .conversation, .session: String(localized: "Open Chat [Notifications]")
-        case .todo: String(localized: "Open To-do [Notifications]")
+        case .conversation, .session: String(localized: "Open Conversation [History]")
+        case .todo: String(localized: "Open To-do [History]")
         case .url: String(localized: "Open Link [Notifications]")
         }
     }
@@ -692,13 +692,15 @@ private struct InboxHistoryDecisionRow: View {
 /// with its answer; a permission's call as made under Original, folded, to copy.
 private struct InboxHistoryAnswerDetails: View {
     let answer: InboxHistoryAnswer
-    @State private var rawOpen = false
+    /// Open at first, as the mockup draws it: the details are where a permission's call is read.
+    @State private var rawOpen = true
 
     var body: some View {
         InboxHistoryDetailsHeader(icon: answer.icon, tone: answer.tone, title: answer.title, word: answer.statusText)
         InboxHistoryFacts(facts: [
             (String(localized: "When [History]"), answer.date.map { WhenText.exact($0) }),
             (String(localized: "Where [History]"), answer.viaText),
+            (String(localized: "Outcome"), answer.isQuestion ? nil : answer.statusText),
         ])
         ForEach(Array(answer.pairs.enumerated()), id: \.offset) { _, pair in
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
@@ -726,20 +728,26 @@ private struct InboxHistoryAnswerDetails: View {
         }
         if let raw = answer.raw {
             DisclosureGroup(isExpanded: $rawOpen) {
-                Text(raw)
-                    .font(Theme.Font.code)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(Theme.Space.sm)
-                    .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
-                    .contextMenu {
-                        Button {
-                            UIPasteboard.general.string = raw
-                        } label: {
-                            Label(String(localized: "Copy"), systemImage: Theme.Icon.copy)
-                        }
+                HStack(alignment: .top, spacing: Theme.Space.s) {
+                    Text(raw)
+                        .font(Theme.Font.code)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        Haptics.tap()
+                        UIPasteboard.general.string = raw
+                    } label: {
+                        ThemedIcon(Theme.Icon.copy)
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: Theme.Size.tapTarget, minHeight: Theme.Size.tapTarget, alignment: .topTrailing)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(String(localized: "Copy"))
+                }
+                .padding(Theme.Space.sm)
+                .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
             } label: {
                 Text("Original")
                     .font(Theme.Font.secondaryMedium)
@@ -766,7 +774,7 @@ private struct InboxHistoryDecisionDetails: View {
     }
 }
 
-/// The top of a line's details: its tile, its whole title and its outcome word.
+/// The top of a line's details: its tile, its whole title and its outcome word in a chip.
 struct InboxHistoryDetailsHeader: View {
     let icon: String
     let tone: InboxHistoryLook.Tone
@@ -777,16 +785,13 @@ struct InboxHistoryDetailsHeader: View {
         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.m) {
             InboxHistoryTile(icon: icon, tone: tone)
                 .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] }
-            VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                Text(title)
-                    .font(Theme.Font.heading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityAddTraits(.isHeader)
-                if let word {
-                    Text(word)
-                        .font(Theme.Font.secondaryMedium)
-                        .foregroundStyle(tone.word)
-                }
+            Text(title)
+                .font(Theme.Font.heading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityAddTraits(.isHeader)
+            if let word {
+                Chip(text: word, look: tone == .positive || tone == .danger ? .tint(tone.word) : .neutral)
             }
         }
     }
