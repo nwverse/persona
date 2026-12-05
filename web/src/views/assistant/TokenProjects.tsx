@@ -146,12 +146,13 @@ function RowCells({ parts, phone }: { parts: RowParts; phone: boolean }) {
   );
 }
 
-/** A row that is no project or model of its own, greyed and last: what is not split, a model nobody named. */
-function QuietRow({ name, tokens, share, top, phone }: { name: string; tokens: number; share: number; top: number; phone: boolean }) {
+/** A row that is no project or model of its own, greyed and last: what is not split, a model nobody named. note: what
+ *  it is, on hover. */
+function QuietRow({ name, tokens, share, top, phone, note }: { name: string; tokens: number; share: number; top: number; phone: boolean; note?: string }) {
   const color = groupColor("not_split");
   if (phone) {
     return (
-      <div className="py-1.5">
+      <div className="py-1.5" title={note}>
         <span className="flex items-center gap-2 text-meta text-ink-3">
           <span className="min-w-0 flex-1 truncate">{name}</span>
           <span className="shrink-0 text-label tabular-nums">{formatTokens(tokens)}</span>
@@ -163,7 +164,7 @@ function QuietRow({ name, tokens, share, top, phone }: { name: string; tokens: n
     );
   }
   return (
-    <div className="grid items-center gap-x-3 py-1.5 text-ink-3" style={{ gridTemplateColumns: COLUMNS }}>
+    <div className="grid items-center gap-x-3 py-1.5 text-ink-3" style={{ gridTemplateColumns: COLUMNS }} title={note}>
       <span />
       <span className="truncate text-meta">{name}</span>
       <Bar share={tokens / top} color={color} />
@@ -405,7 +406,14 @@ function ModelList({ data, range, phone }: { data: UsageProjects; range: UsagePr
       )}
       {open && others.map((m) => row(m, true))}
       {unknown && (
-        <QuietRow name={t("tokencalendar.project_unknown_model")} tokens={projectTotal(unknown.tokens)} share={unknown.share} top={top} phone={phone} />
+        <QuietRow
+          name={t("tokencalendar.project_unknown_model")}
+          note={t("tokencalendar.unknown_model_note")}
+          tokens={projectTotal(unknown.tokens)}
+          share={unknown.share}
+          top={top}
+          phone={phone}
+        />
       )}
     </div>
   );

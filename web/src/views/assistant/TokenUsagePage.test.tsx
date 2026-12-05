@@ -307,6 +307,8 @@ describe("By model (#23284)", () => {
     expect(text).not.toContain("acme/app");
     expect(section().querySelector('[title="claude-opus-5-5"]')?.textContent).toBe("Opus 5.5");
     for (const s of ["50%", "其他 2 个模型", "6%", "未知模型"]) expect(text).toContain(s);
+    // the unknown model's row says what it is on hover
+    expect(section().querySelector('[title="这部分用量的记录里没有写模型名"]')?.textContent).toContain("未知模型");
     // the five slots' colors, then Other's grey; kimi and glm only once Other opens
     expect(markOf("claude-opus-5-5").style.background).toBe("var(--series-1)");
     expect(markOf("gemini-3-pro").style.background).toBe("var(--model-5)");
