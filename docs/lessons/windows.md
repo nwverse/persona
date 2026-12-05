@@ -35,6 +35,13 @@ Read this before changing the Windows node (#1090), or developing or testing `pe
 
 ## Processes and shells
 
+- **Background Codex does not need an interactive shell** (#22272): build isolation flags as argv, use a native
+  working directory and file stdin, and keep source attribution and npm-shim resolution on the native path. A
+  system-file TOML value contains escaped backslashes even after ordinary paths use forward slashes; Go's MSVC
+  quoting can corrupt that value before Git Bash parses the script. Keep shell-defined launcher compatibility,
+  and apply `msysCmdLine` after process-group attributes are set. Tests must execute the native route without a
+  discoverable Bash or PowerShell and also exercise the shell route. Remove the two known no-terminal Bash
+  warnings before summarizing stderr: their `cannot` can hide a later unexpected-EOF diagnostic. Preserve exit status.
 - **`bash` may be WSL**: In the system PATH inherited by the service, `C:\Windows\System32\bash.exe` precedes Git. It runs commands inside WSL (another “Linux” machine, with its own claude and `~/.zshrc`).
   On Windows, node must always run shell scripts with Git for Windows bash (`loginShellProgram`, like Claude Code itself, honoring `CLAUDE_CODE_GIT_BASH_PATH`). If it cannot be found, fail to start the command; do not fall back to bare `bash`.
   Use `interactiveShell()` wherever a launcher is started. The assistant, Codex assistant, and launcher-model listing each once hardcoded “bash if zsh is missing.” On Windows, the assistant's claude entered WSL

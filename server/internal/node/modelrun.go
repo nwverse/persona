@@ -245,75 +245,90 @@ func tomlString(s string) string {
 	return string(b)
 }
 
+// modelRunCodexCommand keeps native Windows CLI launches out of the interactive shell. Shell-defined launchers
+// retain their rc files and final-command source wrapper on every platform.
+func (n *Node) modelRunCodexCommand(ctx context.Context, launcher string, args []string, dir string, input *os.File) (*exec.Cmd, error) {
+	if cmd, handled, err := n.nativeModelRunCodexCommand(ctx, launcher, args, dir, input); handled {
+		return cmd, err
+	}
+	var flags strings.Builder
+	for _, arg := range args {
+		flags.WriteString(" " + shellQuote(arg))
+	}
+	cmd := loginShell(ctx, "cd "+scriptPath(dir)+" && "+codexShellWith(n.launcherForScript(launcher)+flags.String(), "")+" < "+scriptPath(input.Name()))
+	cmd.Env = append(cmd.Environ(), modelSourceEnvironment(modelhttp.Source{Role: "background"}, n.bin)...)
+	return cmd, nil
+}
+
 // modelRunCodex executes a single isolated turn via `codex exec`.
 func (n *Node) modelRunCodex(ctx context.Context, p proto.ModelRunParams, dir string, timedOut error) (proto.ModelRunAnswer, error) {
-	var b strings.Builder
+	var args []string
 	// exec: non-interactive single-task execution subcommand.
-	b.WriteString(" exec")
+	args = append(args, "exec")
 	// --ephemeral: disables writing rollout/session files to $CODEX_HOME/sessions so runs leave no persisted session
 	// history (and also prevents sub-agent spawning, which requires a persisted rollout).
-	b.WriteString(" --ephemeral")
+	args = append(args, "--ephemeral")
 	// --ignore-user-config: skips $CODEX_HOME/config.toml (while still using $CODEX_HOME auth) so user-configured MCP
 	// servers, custom tools, instructions, and hooks are never inherited into an untrusted background request.
-	b.WriteString(" --ignore-user-config")
+	args = append(args, "--ignore-user-config")
 	// --ignore-rules: skips user and project execpolicy `.rules` files so no pre-approved command rules apply.
-	b.WriteString(" --ignore-rules")
+	args = append(args, "--ignore-rules")
 	// --skip-git-repo-check: permits running inside the empty isolated temp workspace outside any Git repository.
-	b.WriteString(" --skip-git-repo-check")
+	args = append(args, "--skip-git-repo-check")
 	// -s read-only: OS/policy-level read-only sandbox defense-in-depth, blocking file writes even if a patch tool were
 	// somehow invoked.
-	b.WriteString(" -s read-only")
+	args = append(args, "-s", "read-only")
 	// --color never: suppresses ANSI color escape sequences in diagnostic output.
-	b.WriteString(" --color never")
+	args = append(args, "--color", "never")
 	// --json: prints structured JSONL events (item.completed, turn.completed, turn.failed, error) to stdout for
 	// reliable extraction of the final answer, token usage, and terminal errors.
-	b.WriteString(" --json")
+	args = append(args, "--json")
 	// -c approval_policy="never": prevents interactive approval stalls in headless mode and causes any restricted
 	// operation (such as apply_patch under read-only sandbox) to be rejected immediately.
-	b.WriteString(" -c " + shellQuote(`approval_policy="never"`))
+	args = append(args, "-c", `approval_policy="never"`)
 	// -c mcp_servers={}: clears MCP server definitions as defense-in-depth alongside --ignore-user-config.
-	b.WriteString(" -c " + shellQuote(`mcp_servers={}`))
+	args = append(args, "-c", `mcp_servers={}`)
 	// -c web_search="disabled": disables the native Responses web_search tool so prompts cannot make outbound web queries.
-	b.WriteString(" -c " + shellQuote(`web_search="disabled"`))
+	args = append(args, "-c", `web_search="disabled"`)
 	// -c agents.max_depth=0: forbids nested sub-agent delegation as defense-in-depth alongside --disable multi_agent*.
-	b.WriteString(" -c " + shellQuote(`agents.max_depth=0`))
+	args = append(args, "-c", `agents.max_depth=0`)
 	// -c include_apply_patch_tool=false: suppresses file-patching tool declarations in addition to the read-only sandbox.
-	b.WriteString(" -c " + shellQuote(`include_apply_patch_tool=false`))
+	args = append(args, "-c", `include_apply_patch_tool=false`)
 	// --disable shell_tool: removes the built-in shell execution tool so the model cannot execute commands or read local files.
-	b.WriteString(" --disable shell_tool")
+	args = append(args, "--disable", "shell_tool")
 	// --disable unified_exec: disables the unified PTY/exec backend paired with shell_tool.
-	b.WriteString(" --disable unified_exec")
+	args = append(args, "--disable", "unified_exec")
 	// --disable apps: disables ChatGPT Apps / external connector tools.
-	b.WriteString(" --disable apps")
+	args = append(args, "--disable", "apps")
 	// --disable plugins: disables Codex plugins and plugin-supplied tools.
-	b.WriteString(" --disable plugins")
+	args = append(args, "--disable", "plugins")
 	// --disable hooks: disables Codex lifecycle hooks so no external hook commands execute.
-	b.WriteString(" --disable hooks")
+	args = append(args, "--disable", "hooks")
 	// --disable multi_agent_v2 / multi_agent: disables multi-agent orchestration and sub-agent spawning features.
-	b.WriteString(" --disable multi_agent_v2")
-	b.WriteString(" --disable multi_agent")
+	args = append(args, "--disable", "multi_agent_v2")
+	args = append(args, "--disable", "multi_agent")
 	// --disable sleep_tool: disables the sleep/wait tool.
-	b.WriteString(" --disable sleep_tool")
+	args = append(args, "--disable", "sleep_tool")
 	// --disable view_image: disables local image file inspection so untrusted prompts cannot read local image paths.
-	b.WriteString(" --disable view_image")
+	args = append(args, "--disable", "view_image")
 	// --disable goals: disables persistent goal-management tools (create_goal/get_goal/update_goal).
-	b.WriteString(" --disable goals")
+	args = append(args, "--disable", "goals")
 	// --disable code_mode_host: disables the code-mode JS tool-orchestration host when supported.
-	b.WriteString(" --disable code_mode_host")
+	args = append(args, "--disable", "code_mode_host")
 	// --disable browser_use / computer_use / image_generation / memories: disables browser automation, desktop control,
 	// image generation, and cross-session memory persistence.
-	b.WriteString(" --disable browser_use")
-	b.WriteString(" --disable computer_use")
-	b.WriteString(" --disable image_generation")
-	b.WriteString(" --disable memories")
+	args = append(args, "--disable", "browser_use")
+	args = append(args, "--disable", "computer_use")
+	args = append(args, "--disable", "image_generation")
+	args = append(args, "--disable", "memories")
 
 	if p.Model != "" {
 		// -m: selects the explicit model slug for this request.
-		b.WriteString(" -m " + shellQuote(p.Model))
+		args = append(args, "-m", p.Model)
 	}
 	if p.Effort != "" {
 		// -c model_reasoning_effort=...: maps Persona's effort level onto Codex's reasoning effort config.
-		b.WriteString(" -c " + shellQuote("model_reasoning_effort="+tomlString(p.Effort)))
+		args = append(args, "-c", "model_reasoning_effort="+tomlString(p.Effort))
 	}
 	if p.System != "" {
 		// -c model_instructions_file=...: passes the system prompt through a 0600 temp file so it never appears on argv
@@ -322,18 +337,25 @@ func (n *Node) modelRunCodex(ctx context.Context, p proto.ModelRunParams, dir st
 		if err != nil {
 			return proto.ModelRunAnswer{}, err
 		}
-		b.WriteString(" -c " + shellQuote("model_instructions_file="+tomlString(sysPath)))
+		args = append(args, "-c", "model_instructions_file="+tomlString(sysPath))
 	}
 	// Final positional `-`: instructs `codex exec` to read the user prompt from stdin (0600 temp file) so prompt text
 	// never appears on argv or in process listings.
-	b.WriteString(" -")
+	args = append(args, "-")
 
 	in, err := writeTempFile(dir, "prompt.md", p.Prompt)
 	if err != nil {
 		return proto.ModelRunAnswer{}, err
 	}
-	cmd := loginShell(ctx, "cd "+scriptPath(dir)+" && "+codexShellWith(n.launcherForScript(p.Launcher)+b.String(), "")+" < "+scriptPath(in))
-	cmd.Env = append(cmd.Environ(), modelSourceEnvironment(modelhttp.Source{Role: "background"}, n.bin)...)
+	input, err := os.Open(in)
+	if err != nil {
+		return proto.ModelRunAnswer{}, err
+	}
+	defer input.Close()
+	cmd, err := n.modelRunCodexCommand(ctx, p.Launcher, args, dir, input)
+	if err != nil {
+		return proto.ModelRunAnswer{}, err
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	killGroupOnCancel(cmd)
@@ -364,6 +386,8 @@ func (n *Node) modelRunCodex(ctx context.Context, p proto.ModelRunParams, dir st
 	}
 	if msg == "" {
 		msg = "incomplete codex output"
+	} else if runErr != nil && errText != "" {
+		msg += " (" + clipText(redactCheck(runErr.Error()), 100) + ")"
 	}
 	if code != "" {
 		return proto.ModelRunAnswer{}, &rpc.Error{Code: code, Message: "model.run: " + msg}
@@ -465,6 +489,12 @@ func codexStderrText(out string) string {
 	var lines []string
 	for line := range strings.SplitSeq(textfmt.StripTerminalEscapes(out), "\n") {
 		line = strings.TrimSpace(line)
+		// An interactive launcher shell with redirected IO has no controlling terminal. These startup
+		// warnings also occur on successful runs and must not hide the actual failure in checkOutput.
+		if line == "bash: no job control in this shell" ||
+			(strings.HasPrefix(line, "bash: cannot set terminal process group (") && strings.HasSuffix(line, "): Inappropriate ioctl for device")) {
+			continue
+		}
 		if line != "" && !json.Valid([]byte(line)) {
 			lines = append(lines, line)
 		}

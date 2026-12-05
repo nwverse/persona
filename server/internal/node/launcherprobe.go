@@ -448,4 +448,8 @@ func killGroupOnCancel(cmd *exec.Cmd) {
 		return osproc.StopGroup(cmd.Process.Pid, true)
 	}
 	cmd.WaitDelay = 2 * time.Second
+	prepareDesktopChild(cmd) // redirected background work must not create a console window on Windows
+	// Set quoting after the process attributes: Windows Git Bash uses MSYS, not MSVC argument splitting.
+	// Claude and agy background scripts can carry the same quoted Windows paths as Codex model.run.
+	msysCmdLine(cmd)
 }
