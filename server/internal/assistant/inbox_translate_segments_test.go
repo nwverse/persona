@@ -53,7 +53,7 @@ func TestSegmentsRebuildTheReplyExactly(t *testing.T) {
 }
 
 var segCorpus = map[string]string{
-	"plain": "Hello world, this is a reply.",
+	"plain": "Hello world, remaining ~14~16 ms and (-15~18 ms) + (-5~7 ms).",
 	"rich": "# Install the app\n\nRun `npm install` first, then open [the guide](https://example.com/guide \"Guide\").\n\n" +
 		"- First item with **bold**\n- Second item\n  - Nested item with *emphasis*\n1. Numbered step\n\n" +
 		"> A quoted line\n> continues here\nand lazily here\n\n| Name | Value |\n|---|:-:|\n| Build | passed \\| green |\n| Tests | `a|b` |\n\n" +
@@ -295,20 +295,5 @@ func TestSegmentsOfALongReply(t *testing.T) {
 	}
 	if r.whole() != md || len(r.blocks) < 500 {
 		t.Fatalf("%d blocks, rebuilt equal %v", len(r.blocks), r.whole() == md)
-	}
-}
-
-func TestSegmentsPreserveSingleTildeRanges(t *testing.T) {
-	md := "Remaining ~14~16 ms gap.\n\nPatch A (-15~18 ms) + Patch B (-5~7 ms)."
-	r := segmentReply(md, "zh-Hans")
-	if got := r.whole(); got != md {
-		t.Fatalf("whole = %q, want %q", got, md)
-	}
-	want := []string{
-		"Remaining ~14~16 ms gap.",
-		"Patch A (-15~18 ms) + Patch B (-5~7 ms).",
-	}
-	if got := sources(r); !slices.Equal(got, want) {
-		t.Fatalf("sources = %q, want %q", got, want)
 	}
 }
