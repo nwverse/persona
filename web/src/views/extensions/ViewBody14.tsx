@@ -85,11 +85,15 @@ function resolveSvgPaint(tone?: unknown, color?: unknown, fallback = "none"): st
 interface ResolvedCell {
   id?: string;
   label: string;
-  value?: string;
+  value?: unknown;
   tone?: string;
   color?: string;
   active?: boolean;
   width_ratio?: number;
+}
+
+function formatCellValue(value: unknown): string {
+  return value == null ? "" : String(value);
 }
 
 export function CellStrip({ item }: { item: UIItem }) {
@@ -110,6 +114,7 @@ export function CellStrip({ item }: { item: UIItem }) {
           const swatch = resolveSeriesFill(i, cell);
           const rawRatio = typeof cell.width_ratio === "number" && Number.isFinite(cell.width_ratio) && cell.width_ratio > 0 ? cell.width_ratio : 1;
           const pct = ratioSum > 0 ? (rawRatio / ratioSum) * 100 : 100 / cells.length;
+          const valText = formatCellValue(cell.value);
           const style: CSSProperties = {
             flexGrow: hasRatios ? Math.max(0.015, rawRatio) : 1,
             flexBasis: `${Math.max(1.5, pct).toFixed(2)}%`,
@@ -122,7 +127,7 @@ export function CellStrip({ item }: { item: UIItem }) {
               data-v14-cell={cell.id ?? String(i)}
               data-active={cell.active ? "true" : "false"}
               style={style}
-              title={cell.value ? `${cell.label}: ${cell.value}` : cell.label}
+              title={valText ? `${cell.label}: ${valText}` : cell.label}
               className="p-v14-strip-seg"
             />
           );
@@ -133,7 +138,8 @@ export function CellStrip({ item }: { item: UIItem }) {
           const swatch = resolveSeriesFill(i, cell);
           const rawRatio = typeof cell.width_ratio === "number" && Number.isFinite(cell.width_ratio) && cell.width_ratio > 0 ? cell.width_ratio : 0;
           const pctText = hasRatios && ratioSum > 0 && rawRatio > 0 ? `${((rawRatio / ratioSum) * 100).toFixed(1)}%` : "";
-          const showPct = pctText && !(cell.value ?? "").includes("%");
+          const valText = formatCellValue(cell.value);
+          const showPct = pctText && !valText.includes("%");
           return (
             <div key={cell.id ?? i} className="p-v14-strip-legend-item">
               <span
@@ -143,9 +149,9 @@ export function CellStrip({ item }: { item: UIItem }) {
               />
               <span style={{ color: "var(--v14-ink-2)" }}>{cell.label}</span>
               {showPct && <span className="font-mono text-submeta tabular-nums" style={{ color: "var(--v14-ink-3)" }}>{pctText}</span>}
-              {cell.value !== undefined && cell.value !== "" && (
-                <span className="font-mono text-label font-semibold tabular-nums" style={{ color: "var(--v14-ink)" }} title={cell.value}>
-                  {cell.value}
+              {valText !== "" && (
+                <span className="font-mono text-label font-semibold tabular-nums" style={{ color: "var(--v14-ink)" }} title={valText}>
+                  {valText}
                 </span>
               )}
             </div>
@@ -246,13 +252,14 @@ function MatrixRow({
         const active = cell.active === true;
         const flatIdx = rowIndex * cols + c;
         const heat = active ? heatByIndex.get(flatIdx) : undefined;
+        const valText = formatCellValue(cell.value);
         return (
           <div
             key={cell.id ?? `${rowIndex}-${c}`}
             data-v14-matrix-cell={cell.id ?? `${rowIndex}-${c}`}
             data-active={active ? "true" : "false"}
             data-heat={heat !== undefined ? String(heat) : undefined}
-            title={cell.value ? `${cell.label}: ${cell.value}` : cell.label}
+            title={valText ? `${cell.label}: ${valText}` : cell.label}
             className="p-v14-matrix-tile"
           >
             <span
@@ -261,12 +268,12 @@ function MatrixRow({
             >
               {cell.label}
             </span>
-            {cell.value !== undefined && cell.value !== "" && (
+            {valText !== "" && (
               <span
                 className={cx("mt-1 truncate font-mono text-submeta leading-tight tabular-nums", active ? "font-medium" : "font-normal")}
                 style={{ color: active ? "var(--v14-indigo-tile-sub)" : "var(--v14-ink-3)", opacity: active ? 1 : 0.72 }}
               >
-                {cell.value}
+                {valText}
               </span>
             )}
           </div>

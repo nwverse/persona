@@ -183,16 +183,28 @@ export class SurfaceStreamReducer {
           return { ok: true };
         }
         if (idx >= 0) {
-          this.sections[idx] = {
+          const updated: SurfaceSection = {
             ...this.sections[idx],
-            ...(frame.title !== undefined ? { title: frame.title } : {}),
-            ...(frame.footer !== undefined ? { footer: frame.footer } : {}),
+            ...(frame.title ? { title: frame.title } : {}),
+            ...(frame.footer ? { footer: frame.footer } : {}),
           };
+          if (frame.before_section && frame.before_section !== frame.section_key) {
+            const targetIdx = this.sections.findIndex((s) => s.key === frame.before_section);
+            if (targetIdx >= 0) {
+              this.sections.splice(idx, 1);
+              const pos = this.sections.findIndex((s) => s.key === frame.before_section);
+              this.sections.splice(pos, 0, updated);
+            } else {
+              this.sections[idx] = updated;
+            }
+          } else {
+            this.sections[idx] = updated;
+          }
         } else {
           const sec: SurfaceSection = {
             key: frame.section_key,
-            ...(frame.title !== undefined ? { title: frame.title } : {}),
-            ...(frame.footer !== undefined ? { footer: frame.footer } : {}),
+            ...(frame.title ? { title: frame.title } : {}),
+            ...(frame.footer ? { footer: frame.footer } : {}),
             items: [],
           };
           if (frame.before_section) {
@@ -242,6 +254,14 @@ export class SurfaceStreamReducer {
         const normalized: Record<string, unknown> = { ...rawItem, key: frame.item_key };
         if (itemIdx >= 0) {
           items[itemIdx] = normalized;
+          if (frame.before_item && frame.before_item !== frame.item_key) {
+            const targetIdx = items.findIndex((it) => it.key === frame.before_item);
+            if (targetIdx >= 0) {
+              items.splice(itemIdx, 1);
+              const pos = items.findIndex((it) => it.key === frame.before_item);
+              items.splice(pos, 0, normalized);
+            }
+          }
         } else if (frame.before_item) {
           const pos = items.findIndex((it) => it.key === frame.before_item);
           if (pos >= 0) items.splice(pos, 0, normalized);

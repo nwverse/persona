@@ -75,13 +75,26 @@ export interface McpAppsHostBridge {
 
 const SENSITIVE_KEY_PATTERN = /(cookie|authorization|hub_token|access_token|secret|password)/i;
 
+function sanitizeToolValue(value: unknown, depth: number): unknown {
+  if (Array.isArray(value)) {
+    if (depth > 6) return [];
+    return value.map((item) => sanitizeToolValue(item, depth + 1));
+  }
+  if (value && typeof value === "object") {
+    return sanitizeToolInput(value as Record<string, unknown>, depth);
+  }
+  return value;
+}
+
 /** Strips sensitive credential-like keys before forwarding tool input to a guest MCP App. */
 export function sanitizeToolInput(input: Record<string, unknown>, depth = 0): Record<string, unknown> {
   if (depth > 6) return {};
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(input)) {
     if (SENSITIVE_KEY_PATTERN.test(k)) continue;
-    if (v && typeof v === "object" && !Array.isArray(v)) {
+    if (Array.isArray(v)) {
+      out[k] = sanitizeToolValue(v, depth + 1);
+    } else if (v && typeof v === "object") {
       out[k] = sanitizeToolInput(v as Record<string, unknown>, depth + 1);
     } else {
       out[k] = v;

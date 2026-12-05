@@ -194,4 +194,121 @@ describe("stream protocol 2 (assistant_surface_stream) consumer", () => {
     expect(res.ok).toBe(true);
     expect(getConversationSurfaces("conv-1")["surf-ws"]?.readonly).toBe(true);
   });
+
+  it("preserves existing section title/footer on empty patch and reorders existing sections and items via before_*", () => {
+    const r = new SurfaceStreamReducer("surf-order");
+    const sid = surfaceID("surf-order");
+    expect(
+      r.applyFrame({
+        op: "surface_begin",
+        protocol: 2,
+        surface_id: sid,
+        seq: 1,
+        ui_version: 14,
+        fallback: "Order fallback",
+      }).ok,
+    ).toBe(true);
+
+    expect(
+      r.applyFrame({
+        op: "patch_section",
+        protocol: 2,
+        surface_id: sid,
+        seq: 2,
+        section_key: "sec-a",
+        title: "Section A",
+        footer: "Footer A",
+      }).ok,
+    ).toBe(true);
+    expect(
+      r.applyFrame({
+        op: "patch_section",
+        protocol: 2,
+        surface_id: sid,
+        seq: 3,
+        section_key: "sec-b",
+        title: "Section B",
+      }).ok,
+    ).toBe(true);
+
+    // Patch existing sec-a with empty title/footer + move sec-b before sec-a
+    expect(
+      r.applyFrame({
+        op: "patch_section",
+        protocol: 2,
+        surface_id: sid,
+        seq: 4,
+        section_key: "sec-a",
+        title: "",
+        footer: "",
+      }).ok,
+    ).toBe(true);
+    expect(
+      r.applyFrame({
+        op: "patch_section",
+        protocol: 2,
+        surface_id: sid,
+        seq: 5,
+        section_key: "sec-b",
+        before_section: "sec-a",
+      }).ok,
+    ).toBe(true);
+
+    let snap = r.snapshot();
+    expect(snap.sections.map((s) => s.key)).toEqual(["sec-b", "sec-a"]);
+    expect(snap.sections[1].title).toBe("Section A");
+    expect(snap.sections[1].footer).toBe("Footer A");
+
+    // Add items i1, i2, i3 then reorder existing i3 before i1
+    expect(
+      r.applyFrame({
+        op: "patch_item",
+        protocol: 2,
+        surface_id: sid,
+        seq: 6,
+        section_key: "sec-a",
+        item_key: "i1",
+        item: { type: "text", key: "i1", text: "One" } as never,
+      }).ok,
+    ).toBe(true);
+    expect(
+      r.applyFrame({
+        op: "patch_item",
+        protocol: 2,
+        surface_id: sid,
+        seq: 7,
+        section_key: "sec-a",
+        item_key: "i2",
+        item: { type: "text", key: "i2", text: "Two" } as never,
+      }).ok,
+    ).toBe(true);
+    expect(
+      r.applyFrame({
+        op: "patch_item",
+        protocol: 2,
+        surface_id: sid,
+        seq: 8,
+        section_key: "sec-a",
+        item_key: "i3",
+        item: { type: "text", key: "i3", text: "Three" } as never,
+      }).ok,
+    ).toBe(true);
+    expect(
+      r.applyFrame({
+        op: "patch_item",
+        protocol: 2,
+        surface_id: sid,
+        seq: 9,
+        section_key: "sec-a",
+        item_key: "i3",
+        before_item: "i1",
+        item: { type: "text", key: "i3", text: "Three moved" } as never,
+      }).ok,
+    ).toBe(true);
+
+    snap = r.snapshot();
+    const secA = snap.sections.find((s) => s.key === "sec-a")!;
+    expect(secA.items.map((it) => it.key)).toEqual(["i3", "i1", "i2"]);
+    expect(secA.items[0].text).toBe("Three moved");
+  });
 });

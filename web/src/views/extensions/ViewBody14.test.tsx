@@ -6,7 +6,7 @@ import { CardExportMode } from "../../ui/AssistantCard";
 import { CardBody } from "../../ui/AssistantCardBody";
 import { resetCards } from "../../lib/assistant-views";
 import { loadPages } from "../../lib/lazy-page";
-import { Diagram } from "./ViewBody14";
+import { CellStrip, Diagram } from "./ViewBody14";
 
 vi.hoisted(() => {
   if (typeof window !== "undefined" && typeof window.matchMedia !== "function") {
@@ -302,5 +302,37 @@ describe("UI v14 native components, reactivity, and export mode", () => {
     expect(svg.querySelector("script")).toBeNull();
     expect(svg.querySelector("foreignObject")).toBeNull();
     expect(svg.querySelector("image")).toBeNull();
+  });
+
+  it("coerces non-string cell.value (numbers, booleans, null) safely in CellStrip with width_ratio", () => {
+    act(() => {
+      root.render(
+        <CellStrip
+          item={{
+            type: "cell_strip",
+            title: "Mixed Values",
+            cells: [
+              { id: "num", label: "Count", value: 42, width_ratio: 0.5 },
+              { id: "zero", label: "Zero", value: 0, width_ratio: 0.25 },
+              { id: "bool", label: "Enabled", value: true, width_ratio: 0.15 },
+              { id: "nil", label: "Empty", value: null, width_ratio: 0.1 },
+            ],
+          } as never}
+        />,
+      );
+    });
+    const strip = host.querySelector('[data-v14-component="cell_strip"]');
+    expect(strip).not.toBeNull();
+    expect(strip?.textContent).toContain("Count");
+    expect(strip?.textContent).toContain("50.0%");
+    expect(strip?.textContent).toContain("42");
+    expect(strip?.textContent).toContain("Zero");
+    expect(strip?.textContent).toContain("25.0%");
+    expect(strip?.textContent).toContain("0");
+    expect(strip?.textContent).toContain("Enabled");
+    expect(strip?.textContent).toContain("true");
+    expect(host.querySelector('[data-v14-cell="num"]')?.getAttribute("title")).toBe("Count: 42");
+    expect(host.querySelector('[data-v14-cell="zero"]')?.getAttribute("title")).toBe("Zero: 0");
+    expect(host.querySelector('[data-v14-cell="nil"]')?.getAttribute("title")).toBe("Empty");
   });
 });

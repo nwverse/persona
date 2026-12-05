@@ -290,6 +290,34 @@ describe("Phase 3: SEP-1865 JSON-RPC 2.0 Host Bridge Adapter", () => {
     expect(doc).toContain("--p-accent:");
     expect(doc).toContain('bridgeVersion:"1.1"');
   });
+
+  it("recursively redacts sensitive keys inside arrays and enforces depth cap", () => {
+    expect(
+      sanitizeToolInput({
+        accounts: [
+          { user: "alice", password: "p1", nested: { access_token: "t1", role: "reader" } },
+          { user: "bob", secret: "s2", tags: ["ops", { authorization: "Bearer x", ok: 1 }] },
+        ],
+        matrix: [[{ cookie: "c=1", label: "cell" }]],
+        primitives: [1, "two", false, null],
+      }),
+    ).toEqual({
+      accounts: [
+        { user: "alice", nested: { role: "reader" } },
+        { user: "bob", tags: ["ops", { ok: 1 }] },
+      ],
+      matrix: [[{ label: "cell" }]],
+      primitives: [1, "two", false, null],
+    });
+
+    // Deeply nested arrays beyond depth cap never leak raw secrets
+    const deep = {
+      l1: { l2: { l3: { l4: { l5: { l6: [{ password: "leak", keep: 1 }] } } } } },
+    };
+    const sanitized = sanitizeToolInput(deep);
+    expect(JSON.stringify(sanitized)).not.toContain("leak");
+    expect(JSON.stringify(sanitized)).not.toContain("password");
+  });
 });
 
 describe("Phase 1: Settings › Labs visualAnswersLabsSource", () => {
