@@ -202,33 +202,41 @@ export function catalogJSONFile(json: string): string {
 /** Whether Vite is building (not serving): set by configResolved. */
 let building = false;
 
-export const i18nCatalogs: Plugin = {
-  name: "i18n-resource-catalogs",
-  enforce: "pre",
-  configResolved(config) {
-    building = config.command === "build";
-  },
-  resolveId(source, importer) {
-    const [path, query] = source.split("?");
-    if (!path.endsWith("/_meta.json")) return;
-    const kind = new URLSearchParams(query).get("catalog");
-    const absolute = path.startsWith(".") && importer ? join(dirname(importer.split("?")[0]), path) : path;
-    if (kind && isKind(kind)) return `\0i18n-catalog:${kind}:${absolute}.js`;
-  },
-  load(id) {
-    const match = /^\0i18n-catalog:([a-z0-9-]+):(.+)\.js$/.exec(id);
-    if (!match) return;
-    const [, kind, path] = match;
-    this.addWatchFile(path);
-    if (kind.startsWith("client-")) this.addWatchFile(startupNamespacesFile(path));
-    const inline = building || (process.env.VITEST ? "file" : false);
-    // Inlined JSON is no longer an import, so watch each file for Vitest's (and vite build --watch's) watch mode to
-    // rerun on an edit.
-    if (inline) for (const file of catalogFiles(path, kind as Kind)) this.addWatchFile(file);
-    // `fallbacks` reads the fallback languages' files: editing one rebuilds this module too. (Vite treats a watched
-    // path as an import of the module, so only files: a directory would fail import analysis.)
-    const dir = dirname(path);
-    for (const l of fallbackLangs(dir)) for (const file of catalogFiles(join(dirname(dir), l, "_meta.json"), kind as Kind)) this.addWatchFile(file);
-    return catalogModule(path, kind as Kind, inline);
-  },
-};
+/** The plugin for the build, the dev server and any server a test starts for a real browser. */
+export const i18nCatalogs: Plugin = catalogsPlugin(false);
+
+/** vite.config.ts's plugin when Vitest loads it: Vitest's own module runner, in Node, takes the file form. */
+export const i18nTestCatalogs: Plugin = catalogsPlugin(true);
+
+function catalogsPlugin(testRunner: boolean): Plugin {
+  return {
+    name: "i18n-resource-catalogs",
+    enforce: "pre",
+    configResolved(config) {
+      building = config.command === "build";
+    },
+    resolveId(source, importer) {
+      const [path, query] = source.split("?");
+      if (!path.endsWith("/_meta.json")) return;
+      const kind = new URLSearchParams(query).get("catalog");
+      const absolute = path.startsWith(".") && importer ? join(dirname(importer.split("?")[0]), path) : path;
+      if (kind && isKind(kind)) return `\0i18n-catalog:${kind}:${absolute}.js`;
+    },
+    load(id) {
+      const match = /^\0i18n-catalog:([a-z0-9-]+):(.+)\.js$/.exec(id);
+      if (!match) return;
+      const [, kind, path] = match;
+      this.addWatchFile(path);
+      if (kind.startsWith("client-")) this.addWatchFile(startupNamespacesFile(path));
+      const inline = building || (process.env.VITEST ? (testRunner ? "file" : true) : false);
+      // Inlined JSON is no longer an import, so watch each file for Vitest's (and vite build --watch's) watch mode to
+      // rerun on an edit.
+      if (inline) for (const file of catalogFiles(path, kind as Kind)) this.addWatchFile(file);
+      // `fallbacks` reads the fallback languages' files: editing one rebuilds this module too. (Vite treats a watched
+      // path as an import of the module, so only files: a directory would fail import analysis.)
+      const dir = dirname(path);
+      for (const l of fallbackLangs(dir)) for (const file of catalogFiles(join(dirname(dir), l, "_meta.json"), kind as Kind)) this.addWatchFile(file);
+      return catalogModule(path, kind as Kind, inline);
+    },
+  };
+}

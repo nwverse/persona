@@ -5,7 +5,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { catalogFallbacks, catalogFiles, catalogModule, i18nCatalogs } from "./i18n-catalogs";
+import { catalogFallbacks, catalogFiles, catalogModule, i18nCatalogs, i18nTestCatalogs } from "./i18n-catalogs";
 import { flatten } from "./src/i18n/locales/flatten";
 import startupNamespaces from "./src/i18n/startup-namespaces.json";
 import { startupMatcher } from "./src/i18n/startup-keys";
@@ -148,14 +148,24 @@ describe("catalogModule", () => {
     expect(code.split("\n").at(-1)).toBe(inline.split("\n").at(-1));
   });
 
-  it("uses the file form under Vitest and watches every namespace file, the fallback languages' too", () => {
+  it("inlines under Vitest and watches every namespace file, the fallback languages' too", () => {
     const watched: string[] = [];
     const load = i18nCatalogs.load as (this: { addWatchFile(file: string): void }, id: string) => string;
     const code = load.call({ addWatchFile: (file) => watched.push(file) }, `\0i18n-catalog:client:${meta}.js`);
-    expect(code).toBe(catalogModule(meta, "client", "file"));
+    // a server a test starts for a real browser (ResourcesPanel.browser.test.ts) must still serve what a browser runs
+    expect(code).toBe(catalogModule(meta, "client", true));
     // en falls back only to zh-Hans: its files feed `fallbacks`
     const zh = fileURLToPath(new URL("./src/i18n/locales/zh-Hans/_meta.json", import.meta.url));
     expect(watched).toEqual([meta, ...catalogFiles(meta, "client"), ...catalogFiles(zh, "client")]);
+  });
+
+  it("gives Vitest's own module runner the file form, watching the same files", () => {
+    const watched: string[][] = [[], []];
+    const load = (plugin: unknown, into: string[]) =>
+      ((plugin as { load: (this: { addWatchFile(file: string): void }, id: string) => string }).load).call({ addWatchFile: (file) => into.push(file) }, `\0i18n-catalog:client:${meta}.js`);
+    expect(load(i18nTestCatalogs, watched[0])).toBe(catalogModule(meta, "client", "file"));
+    load(i18nCatalogs, watched[1]);
+    expect(watched[0]).toEqual(watched[1]);
   });
 
   it("inlines in the build, with the strings and fallbacks the import form gives, and imports when serving", () => {
