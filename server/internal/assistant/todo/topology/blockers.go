@@ -101,7 +101,7 @@ func (w Write) checkDependency(ctx context.Context, owner, target string) error 
 // Remove cancels an active binding. An explicitly detached, previously satisfied binding leaves the graph.
 func (w Write) Remove(ctx context.Context, edge db.TodoBlockerRow, wake bool) (*db.TodoBlockerRow, error) {
 	if edge.State == db.TodoBlockerStateSatisfied {
-		_, err := w.tx.Exec(ctx, `DELETE FROM todo_blockers WHERE id = $1 AND state = 'satisfied' AND edge_epoch = $2`,
+		_, err := w.tx.Exec(ctx, `DELETE FROM todo_blockers WHERE id = $1 AND state IN ('satisfied', 'resolved') AND edge_epoch = $2`,
 			edge.ID, edge.EdgeEpoch)
 		return nil, err
 	}
