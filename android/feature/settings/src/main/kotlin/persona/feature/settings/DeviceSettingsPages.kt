@@ -13,6 +13,7 @@ import persona.core.designsystem.*
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcons
 import persona.core.contracts.api.*
+import persona.platform.notify.ExtensionNotificationChannels
 import kotlinx.coroutines.launch
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -135,10 +136,25 @@ internal fun NotificationPreferences(
     assistant: CurrentAssistant = currentAssistant(),
     assistantRepository: AssistantRepository? = null,
     onNavigate: ((androidx.navigation3.runtime.NavKey) -> Unit)? = null,
+    /** The paired hub's extension API (#13402): the Extension alerts category list and its contribution toggles. */
+    extensions: ExtensionManagement? = null,
 ): LazyListScope.() -> Unit {
     val state by controller.state.collectAsState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val hubFeatures = LocalHubFeatures.current
+    // Extension alerts (#13402): one owner-wide mute switch per declared category, gated by the hub feature and a
+    // non-empty list. A successful load also syncs the per-category notification channels (T16).
+    val alerts = remember(extensions) {
+        ExtensionAlertsState(
+            extensions = extensions,
+            res = context.resources,
+            onLoaded = { categories ->
+                ExtensionNotificationChannels.sync(context.applicationContext, categories)
+            },
+        )
+    }
+    val alertsUi by alerts.state.collectAsState()
     val pushGradingHost = rememberPushGradingHost(
         available = available,
         pushGradingApi = pushGrading,
@@ -152,6 +168,9 @@ internal fun NotificationPreferences(
         if (available) {
             controller.loadPreferences()
         }
+    }
+    LaunchedEffect(alerts, hubFeatures, available) {
+        if (available) alerts.load(hubFeatures)
     }
     // The system's switch for the whole app (iOS: "Notifications are off" first): read again whenever the page comes back.
     var systemOff by remember { mutableStateOf(false) }
@@ -217,10 +236,59 @@ internal fun NotificationPreferences(
         urgentCallRingItems(pushGradingHost, available)
         // The hub's push grading switch, held pushes browser, and attention mode: after this phone's own rows.
         pushGradingItems(pushGradingHost, available)
+        // Extension alerts (#13402): the last section, owner-wide like push grading; renders nothing without the
+        // hub feature or a non-empty category list.
+        extensionAlertsItems(alerts, alertsUi, hubFeatures, enabled, scope)
         if (available && state.preferences == null) item {
             Action(stringResource(if (state.busy) R.string.settings_reading else R.string.settings_retry_read), enabled = !state.busy) { scope.launch { controller.loadPreferences() } }
         }
         if (state.busy && state.preferences != null) item { SettingsCaption(stringResource(R.string.settings_saving)) }
+    }
+}
+
+/**
+ * Settings › Notifications › Extension alerts (#13402, design sections 9 and 14): the final section, after the
+ * hub-wide push grading rows because the mute holds for every device. One [JSwitchRow] per category with the
+ * server-localized title and the extension name beneath; the switch is enabled only when the category allows
+ * disabling and this device has full owner credentials (plus the per-row in-flight guard). The section renders nothing
+ * when the hub lacks `extension_notify_categories` or the loaded list is empty. A refused toggle is reverted by
+ * [ExtensionAlertsState] and its composed message is drawn here as a failed inline status above the footer.
+ */
+private fun LazyListScope.extensionAlertsItems(
+    alerts: ExtensionAlertsState,
+    ui: ExtensionAlertsUiState,
+    features: Set<String>,
+    pageEnabled: Boolean,
+    scope: kotlinx.coroutines.CoroutineScope,
+) {
+    if (!alerts.showsSection(features)) return
+    item("extension-alerts-title") {
+        JSectionHeader(stringResource(R.string.settings_extension_alerts_title))
+    }
+    itemsIndexed(ui.categories, key = { _, category ->
+        "extension-alert-${category.extension.raw}-${category.id.raw}"
+    }) { index, category ->
+        JGroupItem(GroupPosition.of(index, ui.categories.size)) {
+            val checked = ui.categories.firstOrNull {
+                it.extension == category.extension && it.id == category.id
+            }?.enabled ?: category.enabled
+            JSwitchRow(
+                title = category.title.ifBlank { category.id.raw },
+                checked = checked,
+                onCheckedChange = { on -> scope.launch { alerts.toggle(category, on, features) } },
+                subtitle = category.extensionName.ifBlank { category.extension.raw },
+                enabled = pageEnabled && alerts.canToggle(category, features),
+            )
+        }
+    }
+    item("extension-alerts-footer") {
+        Column(
+            Modifier.padding(horizontal = Tokens.Space.xs, vertical = Tokens.Space.s),
+            verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+        ) {
+            ui.error?.let { error -> JInlineStatus(error, tone = InlineTone.Failed) }
+            SettingsCaption(stringResource(R.string.settings_extension_alerts_footer))
+        }
     }
 }
 
