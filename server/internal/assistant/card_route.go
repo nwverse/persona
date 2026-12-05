@@ -41,8 +41,8 @@ import (
 // The owner's switch "Agents' cards to me" (Settings.AgentCardSupervision "off") short-cuts step 3 to the owner; it is
 // the owner's choice, never a timeout's. A supervised to-do's agent still has its cards delivered through its to-do's
 // supervision ladder (routeAsk), whose supervisor is the chain's first conversation; any card that ladder does not take
-// (a task leader's worker) climbs the chain. A card of a conversation itself, or of an Agent no
-// party started, keeps the routes it had (an assistant conversation's own reviewer, the owner).
+// (a task leader's worker) climbs the chain. A card of a conversation itself, or of an Agent no party started, keeps
+// the routes it had (an assistant conversation's own reviewer, the owner).
 
 // capabilityDecide is step 1 for a permission or plan card ix: the level of the session that raised it settles it when
 // the hub resolved one (sessionLevel). It returns the answer and true when the level settled the card, so no card is
@@ -64,29 +64,26 @@ func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction) (p
 		return proto.Resolution{}, false, nil
 	}
 	safe := false
-	switch {
-	case ix.Kind == proto.IxPermission && !persona && tool == "Bash":
+	if ix.Kind == proto.IxPermission && !persona && tool == "Bash" {
 		// A command from the inbox, or one with no text, is not the level's to settle: whoever answers the card
 		// sees where it came from and what it is.
 		if s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, false) || bashCommand(ix.ToolInput) == "" {
 			return proto.Resolution{}, false, nil
 		}
 		safe = readonlycmd.Safe(ix.ToolInput, ix.Cwd)
-	case ix.Kind == proto.IxPlan:
-		safe = !s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, false) && readonlycmd.Plan(ix.Plan, ix.Cwd)
 	}
 	rule := capabilityadapt.Rule(level, ix.Kind, tool, persona, safe)
 	var r proto.Resolution
 	switch {
-	case rule.Verdict == "allow" && ix.Kind == proto.IxPlan:
-		// A plan that only reads goes on under the ordinary rules, so anything it then writes is a card again.
-		r = proto.Resolution{Approve: new(true), Mode: proto.ModeDefault}
 	case rule.Verdict == "allow":
-		r = proto.Resolution{Allow: new(true)}
+		allow := true
+		r = proto.Resolution{Allow: &allow}
 	case rule.Verdict == "deny" && ix.Kind == proto.IxPlan:
-		r = proto.Resolution{Approve: new(false), Feedback: prompts.RenderReadonlyTaskPlanExit()}
+		approve := false
+		r = proto.Resolution{Approve: &approve, Feedback: prompts.RenderReadonlyTaskPlanExit()}
 	case rule.Verdict == "deny":
-		r = proto.Resolution{Allow: new(false), Message: prompts.RenderReadonlyTaskPlanExit()}
+		allow := false
+		r = proto.Resolution{Allow: &allow, Message: prompts.RenderReadonlyTaskPlanExit()}
 	default:
 		return proto.Resolution{}, false, nil
 	}

@@ -2,8 +2,7 @@ package capability
 
 // Interaction is what a card asks to do, as capability tells it apart: inspect (read a file, search, or run a command a
 // read-only check found safe), read the network, report to the party that started the session, write (change a file,
-// or run a command no read-only check found safe), leave plan mode, leave it for a plan a read-only check found only
-// reads, or something else (a question, a tool that acts,
+// or run a command no read-only check found safe), leave plan mode, or something else (a question, a tool that acts,
 // any tool capability does not know). It is comparable. The zero Interaction is no interaction; only its constructors
 // make one, and Decide raises a defect on it.
 type Interaction struct{ interaction uint8 }
@@ -25,6 +24,3 @@ func InteractionLeavePlan() Interaction { return Interaction{interaction: 5} }
 
 // InteractionOther is anything else: a question, a tool that acts, a tool capability does not know.
 func InteractionOther() Interaction { return Interaction{interaction: 6} }
-
-// InteractionLeaveReadonlyPlan asks to leave plan mode for a plan a read-only check found only reads.
-func InteractionLeaveReadonlyPlan() Interaction { return Interaction{interaction: 7} }

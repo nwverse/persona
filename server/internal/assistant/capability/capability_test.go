@@ -37,8 +37,7 @@ func said(v capability.Verdict) string {
 }
 
 // G4: the level alone settles a card. Reads, the network and reports are within every level and never become a card;
-// a read-only session's write or plan exit is refused and never becomes one; past it, a plan that only reads is allowed
-// to leave plan mode; everything else goes to the card's route.
+// a read-only session's write or plan exit is refused and never becomes one; everything else goes to the card's route.
 func TestDecideSettlesACardFromTheLevelAlone(t *testing.T) {
 	readonly, workspace, full := capability.LevelReadonly(), capability.LevelWorkspace(), capability.LevelFull()
 	for _, tc := range []struct {
@@ -52,14 +51,11 @@ func TestDecideSettlesACardFromTheLevelAlone(t *testing.T) {
 		{"a read-only session reports", readonly, capability.InteractionReport(), "allow"},
 		{"a read-only session writes", readonly, capability.InteractionWrite(), "deny write"},
 		{"a read-only session leaves plan mode", readonly, capability.InteractionLeavePlan(), "deny plan"},
-		{"a read-only session leaves plan mode for a read-only plan", readonly, capability.InteractionLeaveReadonlyPlan(), "deny plan"},
 		{"a read-only session asks something else", readonly, capability.InteractionOther(), "defer"},
 		{"a workspace session inspects", workspace, capability.InteractionInspect(), "allow"},
 		{"a workspace session reads the network", workspace, capability.InteractionNetRead(), "allow"},
 		{"a workspace session writes", workspace, capability.InteractionWrite(), "defer"},
 		{"a workspace session leaves plan mode", workspace, capability.InteractionLeavePlan(), "defer"},
-		{"a workspace session leaves plan mode for a read-only plan", workspace, capability.InteractionLeaveReadonlyPlan(), "allow"},
-		{"a full session leaves plan mode for a read-only plan", full, capability.InteractionLeaveReadonlyPlan(), "allow"},
 		{"a workspace session asks something else", workspace, capability.InteractionOther(), "defer"},
 		{"a full session reports", full, capability.InteractionReport(), "allow"},
 		{"a full session writes", full, capability.InteractionWrite(), "defer"},
