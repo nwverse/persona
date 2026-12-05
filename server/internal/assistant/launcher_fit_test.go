@@ -1,49 +1,20 @@
+//go:build !assistant_shard || assistant_launcher
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // A new Agent's launcher on the computer it starts on (#2640, launcher_fit.go).
-
-// launcherFitHub: Model configuration › Agents runs "gateway", which only box has (a ~/.zshrc function there); l4 has
-// Claude Code and a launcher of its own; the hub machine's list can't be read.
-func launcherFitHub(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.sessions["l4"], f.sessions["box"] = nil, nil
-	f.devices = []Device{
-		{ID: "server", Name: "server", Home: "/home/me", Online: true, Reachable: true},
-		{ID: "l4", Name: "l4", Home: "/home/me", Online: true, Reachable: true, ClaudeVersion: "2.1.0"},
-		{ID: "box", Name: "box", Home: "/Users/me", Online: true, Reachable: true, ClaudeVersion: "2.1.0"},
-	}
-	f.zshrc = map[string][]proto.Launcher{
-		"l4":  {{Name: "other", Source: "zshrc"}},
-		"box": {{Name: "gateway", Source: "zshrc"}},
-	}
-	s := newServiceOn(t, f, &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}) // plans and settings
-	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.gateway", Model: "gw-model", Effort: "high"})
-	return s, f
-}
-
-func planID(t *testing.T, res string) string {
-	t.Helper()
-	id := regexp.MustCompile(`plan_[0-9a-f]+`).FindString(res)
-	if id == "" {
-		t.Fatalf("no plan in %q", res)
-	}
-	return id
-}
 
 func scopedLauncherFitHub(t *testing.T) (*Service, *fakeHub) {
 	t.Helper()
@@ -551,35 +522,6 @@ func TestLauncherInstead(t *testing.T) {
 	if got := strings.Join(launcherNamesOn(Device{ClaudeVersion: "2.1.0"}, []proto.Launcher{codex, {Name: "claude"}}), ", "); got != "claude, codex" {
 		t.Errorf("names: %s", got)
 	}
-}
-
-// unset: a start param that says nothing (absent, or "" as the node takes it).
-func unset(v any) bool {
-	s, _ := v.(string)
-	return s == ""
-}
-
-// saveTier makes a model profile with tier name in use.
-func saveTier(t *testing.T, s *Service, name string, tier ModelTier) {
-	t.Helper()
-	ctx := context.Background()
-	ps := modelProfiles{Revision: 1, Profiles: []ModelProfile{{ID: "p", Name: "P", Tiers: map[string]ModelTier{name: tier}}}}
-	if err := s.store().PutSetting(ctx, modelProfilesKey, ps); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.store().PutSetting(ctx, modelProfileStateKey, modelProfileState{Active: "p"}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// todoIDOfPlan is the todo the first task of started plan id became.
-func todoIDOfPlan(t *testing.T, s *Service, id string) string {
-	t.Helper()
-	p, err := s.loadPlan(context.Background(), id)
-	if err != nil || p.Tasks[0].TodoID == "" {
-		t.Fatalf("plan %s: %+v %v", id, p, err)
-	}
-	return p.Tasks[0].TodoID
 }
 
 func TestFitLauncherPrefersConfiguredDefaultFamily(t *testing.T) {

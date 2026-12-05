@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_launcher
+
 package assistant
 
 import (
@@ -61,43 +63,6 @@ func TestOnboardingFailureNeverRepairs(t *testing.T) {
 	if r.repairNow() {
 		t.Fatal("an upstream pool outage must not trigger local launcher repair")
 	}
-}
-
-// launcherHealthHub is a hub with three machines (the assistant's "server", a broken "l4", a healthy "box") that all run the
-// launcher "work", which model settings › Agents starts with.
-func launcherHealthHub(t *testing.T) (*Service, *fakeHub) {
-	return launcherHealthHubOn(t, newTestService)
-}
-
-// launcherHealthHubOn is launcherHealthHub with the service made by mk (newStorelessService keeps plans in memory;
-// with no database the model settings stay as it is, so tasks name the launcher).
-func launcherHealthHubOn(t *testing.T, mk func(*testing.T, *fakeHub) *Service) (*Service, *fakeHub) {
-	t.Helper()
-	wasStagger := healthStagger
-	healthStagger = 40 * time.Millisecond // the real one would add half a minute to every round here
-	t.Cleanup(func() { healthStagger = wasStagger })
-	f := newFakeHub().withMachine()
-	f.sessions["l4"], f.sessions["box"] = nil, nil
-	f.devices = []Device{
-		{ID: "server", Name: "server", Home: "/home/me", Online: true, Reachable: true},
-		{ID: "l4", Name: "l4", Home: "/home/me", SSHHost: "l4-ssh", Online: true, Reachable: true},
-		{ID: "box", Name: "box", Home: "/Users/me", Online: true, Reachable: true},
-	}
-	f.launcherList = []proto.Launcher{{Name: "work"}}
-	f.checks = map[string]proto.LauncherCheck{
-		"l4/work": {Agent: "claude", Error: `API Error: 400 Bare Claude model name cannot be routed`},
-	}
-	f.hello.Agents.LauncherHealth.Enabled = new(true) // off unless hub.json says so
-	s := mk(t, f)
-	if s.store() != nil {
-		setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.work"})
-	}
-	return s, f
-}
-
-func healthState(s *Service, machine, launcher string) LauncherHealth {
-	r, _ := s.launcherHealth(context.Background(), machine, launcher)
-	return r
 }
 
 // A round checks every launcher once per interval; one that fails a known way, with no repair configured, is blocked;
@@ -304,23 +269,6 @@ func TestUnhealthyUnavailableWordsEachClass(t *testing.T) {
 			}
 		}
 	}
-}
-
-// launcherNamesAt is what GET path offers, in order.
-func launcherNamesAt(t *testing.T, s *Service, path string) []string {
-	t.Helper()
-	var body struct {
-		Launchers []launcherWithHealth `json:"launchers"`
-	}
-	raw := getJSON(t, s, path)
-	if err := json.Unmarshal(raw, &body); err != nil {
-		t.Fatalf("%s: %v", path, err)
-	}
-	names := make([]string, 0, len(body.Launchers))
-	for _, l := range body.Launchers {
-		names = append(names, l.Name)
-	}
-	return names
 }
 
 // A launcher never checked is offered as before (#4437): no result is not a failure, and the checks are off unless the
@@ -823,15 +771,6 @@ func TestLauncherHealthRecheckSingleFlight(t *testing.T) {
 	}
 }
 
-func getJSON(t *testing.T, s *Service, path string) []byte {
-	t.Helper()
-	w := serve(s, "GET", path, "")
-	if w.Code != 200 {
-		t.Fatalf("GET %s: %d %s", path, w.Code, w.Body)
-	}
-	return w.Body.Bytes()
-}
-
 func postJSON(t *testing.T, s *Service, path string) []byte {
 	t.Helper()
 	w := serve(s, "POST", path, "")
@@ -962,5 +901,46 @@ func TestAssistantPickerListsExhaustedLauncherWithReset(t *testing.T) {
 		if slices.Contains(launcherNamesAt(t, s, path), "work") {
 			t.Fatalf("default %s: exhausted launcher is selectable", configured)
 		}
+	}
+}
+
+// stuckHealthStore is a database whose launcher health setting never answers a write.
+type stuckHealthStore struct{ *fleetMem }
+
+func (s stuckHealthStore) PutSetting(ctx context.Context, key string, v any) error {
+	if key == launchersHealthKey {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return s.fleetMem.PutSetting(ctx, key, v)
+}
+
+// A launcher health save that the database does not answer gives up at historyTimeout: the health lock, which every
+// start and readiness check takes, is not held for good (#5467).
+func TestLauncherHealthSaveIsBounded(t *testing.T) {
+	shortHistoryTimeout(t, 100*time.Millisecond)
+	ft := newFleetTestOn(t, stuckHealthStore{newFleetMem()})
+	s := ft.s
+	done := make(chan LauncherHealth, 1)
+	go func() {
+		done <- s.recordHealth(context.Background(), "mac", "claude", healthResult{ok: true, source: "check"})
+	}()
+	select {
+	case r := <-done:
+		if r.State != healthOK {
+			t.Fatalf("record = %+v", r)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("recording a launcher's health waits for the database for good")
+	}
+	got := make(chan bool, 1)
+	go func() { _, ok := s.launcherHealth(context.Background(), "mac", "claude"); got <- ok }()
+	select {
+	case ok := <-got:
+		if !ok {
+			t.Fatal("the record is not kept in memory when it could not be saved")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("reading launcher health waits behind the stuck save")
 	}
 }

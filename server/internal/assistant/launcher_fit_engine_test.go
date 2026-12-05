@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_launcher
+
 package assistant
 
 import (
@@ -11,33 +13,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // A new Agent on a computer whose engine is Paseo, which runs only its own providers (#8140, launcher_fit_engine.go).
-
-// paseoFitHub: pbox's engine is Paseo, whose providers are claude-sub, codex-cpa and krcc (a name its login shell has
-// too); its own list (Settings, the main chat) is the shell's codex, krcc and traex. Model configuration › Agents runs
-// the shell's codex.
-func paseoFitHub(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.sessions["pbox"] = nil
-	f.devices = []Device{
-		{ID: "server", Name: "server", Home: "/home/me", Online: true, Reachable: true},
-		{ID: "pbox", Name: "pbox", Home: "/home/me", Online: true, Reachable: true, ClaudeVersion: "2.1.0", Engine: proto.EnginePaseo},
-	}
-	f.zshrc = map[string][]proto.Launcher{"pbox": {{Name: "codex", Agent: "codex", Source: "zshrc"}, {Name: "krcc", Source: "zshrc"}, {Name: "traex", Agent: "traex", Source: "zshrc"}}}
-	f.hostLaunchers = map[string][]proto.Launcher{"pbox": {
-		{Name: "claude-sub", Source: "paseo"}, {Name: "codex-cpa", Source: "paseo", Agent: "codex", PromptOptional: true}, {Name: "krcc", Source: "paseo"},
-	}}
-	f.agentModels = map[string][]proto.AgentModel{"codex-cpa": {{ID: "gpt-x", Default: true}}}
-	s := newServiceOn(t, f, &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}})
-	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.codex", Model: "gpt-6", Effort: "xhigh"})
-	return s, f
-}
 
 // A task on pbox whose launcher Paseo does not have runs on Paseo's provider of the same kind: the card names it and its
 // why says so before anything starts; the model the default named is the shell codex's, which codex-cpa does not offer,
@@ -207,16 +187,6 @@ func TestPaseoListUnansweredKeepsTheOldRule(t *testing.T) {
 	if !errors.As(error(refused), new(*rpc.Error)) {
 		t.Fatal("not an rpc error")
 	}
-}
-
-// containsAll: every one of words is in text (the notes are in the user's language; the names and values are not).
-func containsAll(text string, words ...string) bool {
-	for _, w := range words {
-		if !strings.Contains(text, w) {
-			return false
-		}
-	}
-	return true
 }
 
 func TestFitRequiredPoolLauncher(t *testing.T) {
