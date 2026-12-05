@@ -90,6 +90,7 @@ go server/internal/assistant/agenthighlights/agenthighlightsadapt core
 go server/internal/assistant/agenthighlights/agenthighlightstest core
 go server/internal/assistant/agentlistview core
 go server/internal/assistant/agentlistview/agentlistviewadapt core
+go server/internal/assistant/approvalexplain core
 go server/internal/assistant/agentview core
 go server/internal/assistant/archiverecovery core
 go server/internal/assistant/asktimeout core
@@ -151,6 +152,7 @@ go server/internal/assistant/privacy core
 go server/internal/assistant/readonlycmd core
 go server/internal/assistant/repository core
 go server/internal/assistant/repositorystore core
+go server/internal/assistant/routinecheck core
 go server/internal/assistant/saved core
 go server/internal/assistant/segmentrotate core
 go server/internal/assistant/settingcard core
