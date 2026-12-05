@@ -621,7 +621,6 @@
   box-shadow: inset 0 0 0 1px var(--accent);
 }
 
-<<<<<<< HEAD
 /* Segmented radio group for compact inline choices (Notifications › When an agent finishes). */
 .sv2-segmented {
   display: inline-flex;
