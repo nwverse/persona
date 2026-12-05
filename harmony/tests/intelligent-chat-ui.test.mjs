@@ -172,11 +172,108 @@ test('Phase 1: buildSandboxedHTMLDocument injects all 25 --p-* semantic tokens f
   assert.equal(customTokens.border, '#DDDDDD');
   assert.equal(customTokens.accent, '#7A5AF8');
 
-  // CSS injection attempt is sanitized back to safe fallback
+  // CSS injection attempt is sanitized back to safe v3.5 light page fallback
   const injected = htmlCard.resolveHTMLCardThemeTokens(false, {
     stylePage: 'red;}body{display:none'
   });
-  assert.equal(injected.page, '#F2F2F7');
+  assert.equal(injected.page, '#FFFFFF');
+});
+
+test('v3.5 Borderless Seamless Flat + 90/8/2 Semantic Color contract across tokens, renderers, Colors.ets, and ArkUI v14 components', () => {
+  assert.equal(htmlCard.HTML_SANDBOX_VERIFIED, false, 'HTML_SANDBOX_VERIFIED must remain strictly false');
+
+  // 1. All 25 --p-* CSS variables match canonical v3.5 Light & Dark defaults
+  const lightTokens = htmlCard.resolveHTMLCardThemeTokens(false);
+  assert.equal(lightTokens.page, '#FFFFFF');
+  assert.equal(lightTokens.canvas, '#FFFFFF');
+  assert.equal(lightTokens.surface, '#F6F6F4');
+  assert.equal(lightTokens.inset, '#ECECE8');
+  assert.equal(lightTokens.ink, '#18181B');
+  assert.equal(lightTokens.ink2, '#6E6E75');
+  assert.equal(lightTokens.ink3, '#9A9AA2');
+  assert.equal(lightTokens.accent, '#3B6399');
+  assert.equal(lightTokens.accentInk, '#FFFFFF');
+  assert.equal(lightTokens.green, '#397867');
+  assert.equal(lightTokens.greenTint, 'rgba(57,120,103,0.09)');
+  assert.equal(lightTokens.orange, '#C98A55');
+  assert.equal(lightTokens.red, '#BF6550');
+  assert.equal(lightTokens.ai, '#6D62A6');
+  assert.equal(lightTokens.radiusCard, '20px');
+  assert.equal(lightTokens.radiusControl, '12px');
+
+  const darkTokens = htmlCard.resolveHTMLCardThemeTokens(true);
+  assert.equal(darkTokens.page, '#0F0F11');
+  assert.equal(darkTokens.canvas, '#0F0F11');
+  assert.equal(darkTokens.surface, '#18181B');
+  assert.equal(darkTokens.inset, '#222226');
+  assert.equal(darkTokens.ink, '#F0F0F2');
+  assert.equal(darkTokens.ink2, '#A1A1AA');
+  assert.equal(darkTokens.ink3, '#6C6C74');
+  assert.equal(darkTokens.accent, '#729AD1');
+  assert.equal(darkTokens.accentInk, '#111113');
+  assert.equal(darkTokens.green, '#5DA590');
+  assert.equal(darkTokens.greenTint, 'rgba(93,165,144,0.13)');
+  assert.equal(darkTokens.orange, '#D89F6E');
+  assert.equal(darkTokens.red, '#DC8671');
+  assert.equal(darkTokens.ai, '#9C92D4');
+  assert.equal(darkTokens.radiusCard, '20px');
+  assert.equal(darkTokens.radiusControl, '12px');
+
+  assert.equal(Object.keys(htmlCard.themeTokensToRecord(lightTokens)).length, 25);
+  assert.equal(Object.keys(htmlCard.themeTokensToRecord(darkTokens)).length, 25);
+
+  // 2. ViewV14Render v3.5 semantic palette & metric splitting
+  assert.equal(v14Render.resolveV14StripSegmentHex(0, '', 'blue', false), '#3B6399');
+  assert.equal(v14Render.resolveV14StripSegmentHex(0, '', 'blue', true), '#729AD1');
+  assert.equal(v14Render.resolveV14StripSegmentHex(1, '', 'amber', false), '#C98A55');
+  assert.equal(v14Render.resolveV14StripSegmentHex(1, '', 'amber', true), '#D89F6E');
+
+  const activeTileLight = v14Render.resolveV14MatrixTileColors(true, 4, 16, false);
+  assert.equal(activeTileLight.valueHex, '#355786');
+  assert.match(activeTileLight.backgroundHex, /^rgba\(59,99,153,0\.(08[5-9]|09\d|1[0-3]\d|14[0-5])\)$/);
+  const activeTileDark = v14Render.resolveV14MatrixTileColors(true, 8, 16, true);
+  assert.equal(activeTileDark.valueHex, '#98B8E3');
+  assert.match(activeTileDark.backgroundHex, /^rgba\(114,154,209,0\.(1[2-9]\d|200)\)$/);
+
+  const numLight = v14Render.resolveV14FormulaTermColors('numerator', '', 'blue', false);
+  assert.deepEqual(numLight, { inkHex: '#33578A', washHex: '' });
+  const numDark = v14Render.resolveV14FormulaTermColors('numerator', '', 'blue', true);
+  assert.deepEqual(numDark, { inkHex: '#84A8DC', washHex: '' });
+
+  const denLight = v14Render.resolveV14FormulaTermColors('denominator', '', 'amber', false);
+  assert.deepEqual(denLight, { inkHex: '#9F6634', washHex: '' });
+  const denDark = v14Render.resolveV14FormulaTermColors('denominator', '', 'amber', true);
+  assert.deepEqual(denDark, { inkHex: '#E2B287', washHex: '' });
+
+  const resLight = v14Render.resolveV14FormulaTermColors('result', 'positive', '', false);
+  assert.deepEqual(resLight, { inkHex: '#2D6455', washHex: 'rgba(57,120,103,0.09)' });
+  const resDark = v14Render.resolveV14FormulaTermColors('result', 'caution', '', true);
+  assert.deepEqual(resDark, { inkHex: '#7AC0AB', washHex: 'rgba(93,165,144,0.13)' });
+
+  assert.equal(v14Render.resolveV14DiagramPaintHex('rect', 'positive', '', false), '#397867');
+  assert.equal(v14Render.resolveV14DiagramPaintHex('rect', 'caution', '', true), '#5DA590');
+  assert.equal(v14Render.resolveV14DiagramPaintHex('line', '', 'red', false), '#BF6550');
+  assert.equal(v14Render.resolveV14DiagramPaintHex('line', '', 'red', true), '#DC8671');
+
+  assert.deepEqual(v14Render.splitMetricValueUnit('30.87 FLOP/B'), { main: '30.87', sep: ' ', unit: 'FLOP/B' });
+  assert.deepEqual(v14Render.splitMetricValueUnit('19.8%'), { main: '19.8', sep: '', unit: '%' });
+  assert.equal(v14Render.splitMetricValueUnit('Memory-Bound'), undefined);
+
+  // 3. ArkUI v14 primitives & AssistantViewCard remain borderless and divider-free
+  const primSrc = readFileSync(new URL('../entry/src/main/ets/components/AssistantV14Primitives.ets', import.meta.url), 'utf8');
+  const viewCardSrc = readFileSync(new URL('../entry/src/main/ets/components/AssistantViewCard.ets', import.meta.url), 'utf8');
+  const extViewSrc = readFileSync(new URL('../entry/src/main/ets/components/ExtensionView.ets', import.meta.url), 'utf8');
+  assert.doesNotMatch(primSrc, /\.border\(/, 'v14 primitives must have zero tile/card strokes');
+  assert.doesNotMatch(primSrc, /\bDivider\(/, 'v14 primitives must have zero Divider components');
+  assert.match(primSrc, /\.selectedColor\(Colors\.v35SlateIndigo\)/);
+  assert.match(primSrc, /\.blockColor\(Colors\.v35SlateIndigo\)/);
+  assert.match(primSrc, /isRidgeTick \? 1\.5/);
+  assert.match(viewCardSrc, /\.backgroundColor\(Colors\.v35Card\)/);
+  assert.match(viewCardSrc, /\.borderRadius\(Tokens\.radiusSheetCard\)/);
+  assert.match(viewCardSrc, /unified: true/);
+  assert.doesNotMatch(viewCardSrc, /\.border\(|\.shadow\(/);
+  assert.match(extViewSrc, /splitMetricValueUnit/);
+  assert.match(extViewSrc, /v35InlineButton/);
 });
 
 test('Phase 1: debounced ResizeObserver adaptive height clamps [44..640], caps CONTENT_MOST=100_000, and rejects bad frames', () => {

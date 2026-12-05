@@ -138,7 +138,7 @@ export struct AssistantHTMLCard {
       stylePage: Colors.stylePage,
       styleCard: Colors.styleCard,
       styleEdge: Colors.styleEdge,
-      interfaceAccent: Colors.interfaceAccent
+      interfaceAccent: Colors.hasCustomAccent ? Colors.interfaceAccent : undefined
     });
   }
 
@@ -584,7 +584,7 @@ export struct AssistantHTMLCard {
       })
       .width('100%')
       .height(heightValue)
-      .borderRadius(Tokens.radiusControl)
+      .borderRadius(inline && this.isDenoised() ? Tokens.radiusSheetCard : 12)
       .clip(true)
   }
 
@@ -592,23 +592,22 @@ export struct AssistantHTMLCard {
   private floatingControls() {
     Row({ space: Tokens.fine }) {
       Text(tr('html_card_sandbox_badge'))
-        .fontSize(Tokens.typeSize('caption', true))
-        .minFontScale(Tokens.typeMinScale('caption'))
-        .maxFontScale(Tokens.typeMaxScale('caption'))
-        .fontColor(Colors.secondary)
-        .opacity(0.85)
-        .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-        .backgroundColor(Colors.elevatedGlass)
+        .fontSize(Tokens.typeSize('label', true))
+        .minFontScale(Tokens.typeMinScale('label'))
+        .maxFontScale(Tokens.typeMaxScale('label'))
+        .fontColor(Colors.v35InkTertiary)
+        .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+        .backgroundColor(Colors.v35Wash)
         .borderRadius(Tokens.radiusCapsule)
         .id('assistant.html.badge')
       if (this.isExecuting()) {
         Button({ type: ButtonType.Circle }) {
-          SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right')).fontSize('15vp').fontColor([Colors.link])
+          SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right')).fontSize('15vp').fontColor([Colors.v35InkSecondary])
         }
         .width(28)
         .height(28)
         .padding(0)
-        .backgroundColor(Colors.elevatedGlass)
+        .backgroundColor(Colors.v35Wash)
         .responseRegion(ButtonStyles.touchRegion(28))
         .accessibilityText(tr('html_card_expand'))
         .bindTips(tr('html_card_expand'))
@@ -620,12 +619,12 @@ export struct AssistantHTMLCard {
         .id('assistant.html.expand')
 
         Button({ type: ButtonType.Circle }) {
-          SymbolGlyph(IconActions.symbol('knowledge_recording_stop')).fontSize('15vp').fontColor([Colors.ink])
+          SymbolGlyph(IconActions.symbol('knowledge_recording_stop')).fontSize('15vp').fontColor([Colors.v35Ink])
         }
         .width(28)
         .height(28)
         .padding(0)
-        .backgroundColor(Colors.elevatedGlass)
+        .backgroundColor(Colors.v35Wash)
         .responseRegion(ButtonStyles.touchRegion(28))
         .accessibilityText(tr('html_card_stop'))
         .bindTips(tr('html_card_stop'))
@@ -636,26 +635,27 @@ export struct AssistantHTMLCard {
       }
     }
     .alignItems(VerticalAlign.Center)
-    .padding(Tokens.fine)
+    .padding(6)
   }
 
   @Builder
   private expandedModal() {
-    Column({ space: Tokens.gap }) {
+    Column({ space: 14 }) {
       Row({ space: Tokens.gap }) {
         Text(this.cardTitle() || tr('html_card_sandbox_badge'))
           .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('cardTitle'))
           .maxFontScale(Tokens.typeMaxScale('cardTitle'))
           .fontWeight(FontWeight.Medium)
-          .fontColor(Colors.ink)
+          .fontColor(Colors.v35Ink)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
         Button({ type: ButtonType.Circle }) {
-          SymbolGlyph(IconActions.symbol('close')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('close', false)])
+          SymbolGlyph(IconActions.symbol('close')).fontSize(Tokens.symbolFont).fontColor([Colors.v35Ink])
         }
         .attributeModifier(ButtonStyles.icon)
+        .backgroundColor(Colors.v35ButtonBg)
         .accessibilityText(tr('close'))
         .bindTips(tr('close'))
         .onClick((): void => {
@@ -671,7 +671,7 @@ export struct AssistantHTMLCard {
         .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('caption'))
         .maxFontScale(Tokens.typeMaxScale('caption'))
-        .fontColor(Colors.secondary)
+        .fontColor(Colors.v35InkTertiary)
         .width('100%')
 
       if (this.isExecuting()) {
@@ -681,18 +681,18 @@ export struct AssistantHTMLCard {
     .padding(Tokens.page)
     .width('100%')
     .height('100%')
-    .backgroundColor(Colors.surface)
+    .backgroundColor(Colors.v35Page)
   }
 
   build() {
-    Column({ space: this.isDenoised() ? Tokens.fine : Tokens.gap }) {
+    Column({ space: this.isDenoised() ? 8 : 12 }) {
       if (this.cardTitle()) {
         Text(this.cardTitle())
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary'))
           .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontWeight(FontWeight.Medium)
-          .fontColor(Colors.ink)
+          .fontColor(Colors.v35Ink)
           .maxLines(2)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
@@ -703,21 +703,21 @@ export struct AssistantHTMLCard {
             .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption'))
             .maxFontScale(Tokens.typeMaxScale('caption'))
-            .fontColor(Colors.secondary)
+            .fontColor(Colors.v35InkTertiary)
             .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-            .backgroundColor(Colors.control)
+            .backgroundColor(Colors.v35Inset)
             .borderRadius(Tokens.radiusCapsule)
             .flexShrink(0)
             .id('assistant.html.badge')
           Blank().layoutWeight(1)
           if (this.isExecuting()) {
             Button({ type: ButtonType.Circle }) {
-              SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right')).fontSize('17vp').fontColor([Colors.link])
+              SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right')).fontSize('17vp').fontColor([Colors.v35InkSecondary])
             }
             .width(32)
             .height(32)
             .padding(0)
-            .backgroundColor(Colors.control)
+            .backgroundColor(Colors.v35ButtonBg)
             .responseRegion(ButtonStyles.touchRegion(32))
             .accessibilityText(tr('html_card_expand'))
             .bindTips(tr('html_card_expand'))
@@ -729,12 +729,12 @@ export struct AssistantHTMLCard {
             .id('assistant.html.expand')
 
             Button({ type: ButtonType.Circle }) {
-              SymbolGlyph(IconActions.symbol('knowledge_recording_stop')).fontSize('17vp').fontColor([Colors.ink])
+              SymbolGlyph(IconActions.symbol('knowledge_recording_stop')).fontSize('17vp').fontColor([Colors.v35Ink])
             }
             .width(32)
             .height(32)
             .padding(0)
-            .backgroundColor(Colors.control)
+            .backgroundColor(Colors.v35ButtonBg)
             .responseRegion(ButtonStyles.touchRegion(32))
             .accessibilityText(tr('html_card_stop'))
             .bindTips(tr('html_card_stop'))
@@ -763,24 +763,29 @@ export struct AssistantHTMLCard {
           .width('100%')
         }
       } else {
-        Column({ space: Tokens.gap }) {
+        Column({ space: 10 }) {
           if (this.fallbackText()) {
             Text(this.fallbackText())
               .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('secondary'))
               .maxFontScale(Tokens.typeMaxScale('secondary'))
-              .fontColor(Colors.secondary)
+              .fontColor(Colors.v35InkSecondary)
               .maxLines(this.isExecutionEnabled() ? 4 : 20)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .width('100%')
               .id('assistant.html.fallback')
           }
           if (this.isExecutionEnabled()) {
-            Button(tr(this.autoRun ? 'html_card_retry' : 'html_card_run'), { buttonStyle: ButtonStyleMode.EMPHASIZED })
+            Button(tr(this.autoRun ? 'html_card_retry' : 'html_card_run'), { type: ButtonType.Capsule, stateEffect: true })
               .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('buttonSecondary'))
               .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-              .constraintSize({ minHeight: Tokens.touch })
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Colors.v35InkInverse)
+              .backgroundColor(Colors.v35Ink)
+              .constraintSize({ minHeight: 38 })
+              .responseRegion(ButtonStyles.barTouchRegion(38))
+              .padding({ left: 16, right: 16, top: 8, bottom: 8 })
               .onClick((): void => {
                 this.startExecution();
               })
@@ -791,7 +796,7 @@ export struct AssistantHTMLCard {
               .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
-              .fontColor(Colors.secondary)
+              .fontColor(Colors.v35InkTertiary)
               .width('100%')
           }
         }
@@ -800,9 +805,9 @@ export struct AssistantHTMLCard {
       }
     }
     .width('100%')
-    .padding(this.isDenoised() ? Tokens.fine : Tokens.spaceS)
-    .backgroundColor(this.isDenoised() ? Colors.surface : Colors.codeSurface)
-    .borderRadius(this.isDenoised() ? Tokens.radiusCard : Tokens.radiusControl)
+    .padding(this.isDenoised() ? 0 : 12)
+    .backgroundColor(Colors.v35Card)
+    .borderRadius(Tokens.radiusSheetCard)
     .id('assistant.html.card')
     .onAreaChange((_old: Area, area: Area): void => {
       const w = Number(area.width);

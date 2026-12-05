@@ -162,38 +162,39 @@ export struct AssistantViewCard {
   }
 
   build() {
-    Column({ space: Tokens.gap }) {
+    Column({ space: 18 }) {
       if (!this.presentation) {
         Text(tr('assistant_feed_view_unavailable'))
           .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('bodyUi'))
           .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-          .fontColor($r('sys.color.font_secondary'))
+          .fontColor(Colors.v35InkSecondary)
       } else {
         if (this.showTitle && this.presentation.pageTitle) Row({ space: Tokens.gap }) {
-          if (this.presentation.pageStack.length > 0) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('back')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('back', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('back')).bindTips(tr('back')).onClick(() => this.presentation?.back())
+          if (this.presentation.pageStack.length > 0) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('back')).fontSize(Tokens.symbolFont).fontColor([Colors.v35Ink]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('back')).bindTips(tr('back')).onClick(() => this.presentation?.back())
           Text(this.presentation.pageTitle)
             .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('cardTitle'))
             .maxFontScale(Tokens.typeMaxScale('cardTitle'))
             .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.v35Ink)
             .layoutWeight(1).accessibilityLevel('yes')
         }.width('100%')
         if (this.presentation.error) Text(tr(this.presentation.error))
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary'))
           .maxFontScale(Tokens.typeMaxScale('secondary'))
-          .fontColor($r('sys.color.font_secondary')).width('100%')
+          .fontColor(Colors.v35InkSecondary).width('100%')
         if (this.presentation.selectedSummaryKey) Text(tr(this.presentation.selectedSummaryKey))
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary'))
           .maxFontScale(Tokens.typeMaxScale('secondary'))
-          .fontColor($r('sys.color.font_secondary')).width('100%')
+          .fontColor(Colors.v35InkSecondary).width('100%')
         if (this.presentation.actionRecordText) Text(this.presentation.actionRecordText)
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary'))
           .maxFontScale(Tokens.typeMaxScale('secondary'))
-          .fontColor(Colors.ink).width('100%')
+          .fontColor(Colors.v35Ink).width('100%')
           .copyOption(CopyOptions.LocalDevice)
         if (this.presentation.actionRecordEntries.length > 0) Column({ space: Tokens.fine }) {
           ForEach(this.presentation.actionRecordEntries, (entry: AssistantActionDisplayEntry) => {
@@ -201,15 +202,15 @@ export struct AssistantViewCard {
               .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('secondary'))
               .maxFontScale(Tokens.typeMaxScale('secondary'))
-              .fontColor($r('sys.color.font_secondary')).width('100%')
+              .fontColor(Colors.v35InkSecondary).width('100%')
           }, (entry: AssistantActionDisplayEntry) => entry.label + ':' + entry.value)
         }.width('100%').alignItems(HorizontalAlign.Start)
         if (this.presentation.actionError) Text(tr('assistant_view_submit_failed'))
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary'))
           .maxFontScale(Tokens.typeMaxScale('secondary'))
-          .fontColor($r('app.color.persona_danger')).width('100%')
-        if (this.presentation.canRetryOriginal) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('assistant_view_retry_original')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('assistant_view_retry_original', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('assistant_view_retry_original')).bindTips(tr('assistant_view_retry_original'))
+          .fontColor(Colors.v35Terracotta).width('100%')
+        if (this.presentation.canRetryOriginal) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('assistant_view_retry_original')).fontSize(Tokens.symbolFont).fontColor([Colors.v35Ink]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('assistant_view_retry_original')).bindTips(tr('assistant_view_retry_original'))
           .enabled(this.effectiveActive() && !this.presentation.busy)
           .onClick(() => this.presentation?.retryOriginal().catch(() => {}))
         if (!this.presentation.valid || !this.presentation.complete || this.densityTextOnly()) {
@@ -217,25 +218,30 @@ export struct AssistantViewCard {
             .fontSize(Tokens.typeSize('bodyReading', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('bodyReading'))
             .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+            .fontColor(Colors.v35Ink)
             .width('100%')
         } else if (this.densityCollapsed()) {
-          Column({ space: Tokens.fine }) {
+          Column({ space: 10 }) {
             if (this.presentation.fallbackText) {
               Text(this.presentation.fallbackText)
                 .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('secondary'))
                 .maxFontScale(Tokens.typeMaxScale('secondary'))
-                .fontColor(Colors.secondary)
+                .fontColor(Colors.v35InkSecondary)
                 .maxLines(3)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .width('100%')
             }
-            Button(tr('html_card_expand'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+            Button(tr('html_card_expand'), { type: ButtonType.Capsule, stateEffect: true })
               .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('buttonSecondary'))
               .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-              .fontColor(Colors.link)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Colors.v35Ink)
+              .backgroundColor(Colors.v35ButtonBg)
               .constraintSize({ minHeight: 36 })
+              .responseRegion(ButtonStyles.barTouchRegion(36))
+              .padding({ left: 16, right: 16, top: 8, bottom: 8 })
               .onClick((): void => {
                 this.compactExpanded = true;
               })
@@ -243,19 +249,21 @@ export struct AssistantViewCard {
           }.width('100%').alignItems(HorizontalAlign.Start)
         } else {
           ExtensionView({ model: this.presentation, compact: true, active: this.effectiveActive(), showTitle: false,
-            onLink: (address: string) => this.onLink(address) })
+            unified: true, onLink: (address: string) => this.onLink(address) })
           if (!this.hasContent(this.presentation.view) && this.presentation.fallbackText) {
             Text(this.presentation.fallbackText)
               .fontSize(Tokens.typeSize('bodyReading', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('bodyReading'))
               .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+              .fontColor(Colors.v35Ink)
               .width('100%')
           }
         }
       }
-    }.width('100%').alignItems(HorizontalAlign.Start).padding(this.isDenoised() ? Tokens.spaceS : Tokens.page)
-      .backgroundColor(this.isDenoised() ? Colors.surface : $r('sys.color.comp_background_tertiary'))
-      .borderRadius(this.isDenoised() ? Tokens.radiusCard : Tokens.gap)
+    }.width('100%').alignItems(HorizontalAlign.Start)
+      .padding(this.isDenoised() ? (this.env.isCompactSlab ? 16 : 22) : (this.env.isCompactSlab ? 16 : 20))
+      .backgroundColor(Colors.v35Card)
+      .borderRadius(Tokens.radiusSheetCard)
       .onVisibleAreaChange([0, 1], (visible: boolean, ratio: number) => this.visibleAreaChanged(visible, ratio))
   }
 }

@@ -143,7 +143,9 @@ function hexAlphaTint(hex: string, alphaHex: string, fallback: string): string {
 }
 
 /**
- * Resolves all 25 `--p-*` semantic CSS variables from HarmonyOS `Colors` resources and `NativeLookTheme` palettes.
+ * Resolves all 25 `--p-*` semantic CSS variables following the canonical v3.5
+ * Borderless Seamless Flat + 90/8/2 Semantic Color palette, while still honoring
+ * explicit HarmonyOS `Colors` / `NativeLookTheme` surface & custom accent overrides.
  */
 export function resolveHTMLCardThemeTokens(dark: boolean, overrides?: HTMLCardThemeOverrides): HTMLCardThemeTokens {
   const styleId = (overrides?.styleId || 'glass').trim() || 'glass';
@@ -152,35 +154,50 @@ export function resolveHTMLCardThemeTokens(dark: boolean, overrides?: HTMLCardTh
   const lookColors = dark ? palette.dark : palette.light;
   const lookSurface = deviceLookSurface(styleId, accentId, dark, palette);
 
-  const pageDefault = dark ? '#000000' : '#F2F2F7';
-  const canvasDefault = dark ? '#101012' : '#FFFFFF';
-  const surfaceDefault = dark ? '#1C1C1E' : '#FFFFFF';
-  const insetDefault = dark ? '#2C2C2E' : '#E7E7ED';
-  const hoverDefault = dark ? '#28282A' : '#EEEEEF';
-  const inkDefault = dark ? '#F5F5F7' : '#19191D';
-  const ink2Default = dark ? '#ACACB3' : '#62636C';
-  const ink3Default = dark ? 'rgba(235,235,245,0.30)' : 'rgba(60,60,67,0.30)';
-  const borderDefault = dark ? '#39393D' : '#E5E5EA';
-  const borderStrongDefault = dark ? '#545458' : '#C7C7CC';
+  // 90% Borderless Neutral Surfaces (v3.5 Editorial Flat)
+  const pageDefault = dark ? '#0F0F11' : '#FFFFFF';
+  const canvasDefault = dark ? '#0F0F11' : '#FFFFFF';
+  const surfaceDefault = dark ? '#18181B' : '#F6F6F4';
+  const insetDefault = dark ? '#222226' : '#ECECE8';
+  const hoverDefault = dark ? '#27272B' : '#E4E4DF';
+  const inkDefault = dark ? '#F0F0F2' : '#18181B';
+  const ink2Default = dark ? '#A1A1AA' : '#6E6E75';
+  const ink3Default = dark ? '#6C6C74' : '#9A9AA2';
+  const borderDefault = dark ? 'rgba(255,255,255,0.08)' : 'rgba(24,24,27,0.07)';
+  const borderStrongDefault = dark ? 'rgba(255,255,255,0.15)' : 'rgba(24,24,27,0.14)';
 
   const page = sanitizeCssValue(overrides?.stylePage || lookSurface.page || pageDefault, pageDefault);
   const canvas = sanitizeCssValue(overrides?.stylePage || lookSurface.page || canvasDefault, canvasDefault);
   const surface = sanitizeCssValue(overrides?.styleCard || lookSurface.card || surfaceDefault, surfaceDefault);
   const border = sanitizeCssValue(overrides?.styleEdge || lookSurface.edge || borderDefault, borderDefault);
 
-  const accentCandidate = normalizeHex(overrides?.interfaceAccent || '') || lookColors.brand;
-  const accent = sanitizeCssValue(accentCandidate, dark ? '#0A84FF' : '#007AFF');
-  const accentInk = sanitizeCssValue(deviceLookAccentText(accent), '#FFFFFF');
-  const accentTint = hexAlphaTint(accent, dark ? '29' : '1F', dark ? '#1F3551' : '#E5EEFC');
+  // 8% Harmonized Semantic Palette + 2% Threshold Tick
+  // Default accent: Muted Slate-Indigo (#3B6399 light / #729AD1 dark)
+  const accentDefault = dark ? '#729AD1' : '#3B6399';
+  const accentInkDefault = dark ? '#111113' : '#FFFFFF';
+  const accentTintDefault = dark ? 'rgba(114,154,209,0.16)' : 'rgba(59,99,153,0.12)';
+  const explicitAccent = normalizeHex(overrides?.interfaceAccent || '');
+  const accentCandidate = explicitAccent || (accentId !== 'style' ? lookColors.brand : accentDefault);
+  const accent = sanitizeCssValue(accentCandidate, accentDefault);
+  const accentInk = accent === accentDefault
+    ? accentInkDefault
+    : sanitizeCssValue(deviceLookAccentText(accent), accentInkDefault);
+  const accentTint = accent === accentDefault
+    ? accentTintDefault
+    : hexAlphaTint(accent, dark ? '29' : '1F', accentTintDefault);
 
-  const green = dark ? '#30D158' : '#1D7A4C';
-  const greenTint = dark ? 'rgba(48,209,88,0.16)' : 'rgba(29,122,76,0.12)';
-  const orange = dark ? '#FFB224' : '#9B5500';
-  const orangeTint = dark ? 'rgba(255,178,36,0.16)' : 'rgba(155,85,0,0.12)';
-  const red = dark ? '#FFB4AB' : '#BA1A1A';
-  const redTint = dark ? 'rgba(255,99,105,0.16)' : 'rgba(186,26,26,0.12)';
-  const ai = dark ? '#9C94FF' : '#5B4FD6';
-  const aiTint = dark ? 'rgba(156,148,255,0.16)' : 'rgba(91,79,214,0.12)';
+  // Muted Botanical Teal-Sage (healthy dot, Roofline fill bar, formula result)
+  const green = dark ? '#5DA590' : '#397867';
+  const greenTint = dark ? 'rgba(93,165,144,0.13)' : 'rgba(57,120,103,0.09)';
+  // Warm Ochre-Sand (Seg 2 KV Cache, formula denominator, caution dot)
+  const orange = dark ? '#D89F6E' : '#C98A55';
+  const orangeTint = dark ? 'rgba(216,159,110,0.16)' : 'rgba(201,138,85,0.12)';
+  // Muted Terracotta (Roofline 1.5vp vertical ridge tick, danger)
+  const red = dark ? '#DC8671' : '#BF6550';
+  const redTint = dark ? 'rgba(220,134,113,0.16)' : 'rgba(191,101,80,0.12)';
+  // Muted Iris (--p-ai)
+  const ai = dark ? '#9C92D4' : '#6D62A6';
+  const aiTint = dark ? 'rgba(156,146,212,0.16)' : 'rgba(109,98,166,0.12)';
 
   return {
     page: page,
@@ -206,8 +223,8 @@ export function resolveHTMLCardThemeTokens(dark: boolean, overrides?: HTMLCardTh
     aiTint: aiTint,
     fontSans: 'HarmonyOS Sans,system-ui,-apple-system,sans-serif',
     fontMono: 'ui-monospace,SFMono-Regular,Menlo,monospace',
-    radiusCard: '16px',
-    radiusControl: '10px'
+    radiusCard: '20px',
+    radiusControl: '12px'
   };
 }
 
