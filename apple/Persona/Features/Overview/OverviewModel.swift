@@ -1026,7 +1026,7 @@ nonisolated enum OverviewScheduleNormalizer {
 
 /// Pure builder converting existing Hub owner-waiting interactions and todos into `OverviewNeedsYouItem` rows.
 /// Does NOT implement recap/ranking/headline heuristics (server-owned projection per #23192).
-nonisolated enum OverviewNeedsYouBuilder {
+@MainActor enum OverviewNeedsYouBuilder {
     static func build(interactions: [Interaction], todos: [TodoItem]) -> [OverviewNeedsYouItem] {
         var items: [OverviewNeedsYouItem] = []
 

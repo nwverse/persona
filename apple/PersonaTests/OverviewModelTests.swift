@@ -21,7 +21,7 @@ struct OverviewModelTests {
 
     private static func machine(_ id: String, name: String, online: Bool = true, cores: Int = 8) throws -> Machine {
         let json = """
-        {"id":"\(id)","name":"\(name)","kind":"local","online":\(online ? "true" : "false"),"system":{"cores":\(cores),"memory":17179869184}}
+        {"id":"\(id)","name":"\(name)","kind":"local","online":\(online ? "true" : "false"),"system":{"os":"darwin","distro":"macos","name":"macOS","cores":\(cores),"memory":17179869184}}
         """
         return try JSON.decoder.decode(Machine.self, from: Data(json.utf8))
     }
@@ -35,8 +35,8 @@ struct OverviewModelTests {
         // Computers metrics succeed and include a UsageCard (12_000 tokens today) for todayFallback.
         hub.on("GET", "/api/v1/metrics", json: """
         {"machines":[
-          {"machine_id":"mac-1","online":true,"system":{"cores":8,"memory":17179869184},
-           "latest":{"t":\(nowUnix),"cpu":45,"mem_used":8589934592,"mem_total":17179869184},
+          {"machine_id":"mac-1","online":true,"system":{"os":"darwin","distro":"macos","name":"macOS","cores":8,"memory":17179869184},
+           "latest":{"t":\(nowUnix),"cpu":45,"mem_used":8589934592,"mem_total":17179869184,"swap_used":0,"swap_total":0,"disk_used":0,"disk_total":0},
            "points":[],
            "usage":{"today":{"in":5000,"out":2000,"cache_write":1000,"cache_read":4000,"req":12},"per_minute":100,"recent":[]}}
         ]}
