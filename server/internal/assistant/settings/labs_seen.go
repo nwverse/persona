@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -74,8 +73,8 @@ func PutLabsSeen(ctx context.Context, h labsHost, ids []string) error {
 }
 
 // PublishLabsSeen reports the committed receipt set to connected clients.
-func PublishLabsSeen(ctx context.Context, h platform.Base, ids []string) {
-	h.Event(context.WithoutCancel(ctx), map[string]any{
-		"type": assistantwire.LabsSeenEventType, "labs_seen": ids,
+func PublishLabsSeen(ctx context.Context, h labsHost, ids []string) {
+	h.BroadcastLabsSeen(context.WithoutCancel(ctx), assistantwire.LabsSeenEvent{
+		Type: assistantwire.LabsSeenEventType, LabsSeen: ids,
 	})
 }

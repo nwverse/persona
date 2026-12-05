@@ -63,6 +63,10 @@ func (h settingsHost) UpdateLabsSeen(ctx context.Context, update func([]string) 
 	return saved.LabsSeen, err
 }
 
+func (h settingsHost) BroadcastLabsSeen(ctx context.Context, event assistantwire.LabsSeenEvent) {
+	h.broadcastEvent(ctx, event)
+}
+
 func (h settingsHost) ReadTierProfiles(ctx context.Context) (int64, []assistantwire.ModelProfile, error) {
 	h.models.mu.Lock()
 	defer h.models.mu.Unlock()

@@ -19,9 +19,9 @@ type Host interface {
 }
 
 type labsHost interface {
-	platform.Base
 	EnsureSettingsReadable(context.Context) error
 	UpdateLabsSeen(context.Context, func([]string) ([]string, error)) ([]string, error)
+	BroadcastLabsSeen(context.Context, assistantwire.LabsSeenEvent)
 }
 
 type tierHost interface {

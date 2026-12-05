@@ -14,11 +14,12 @@ import (
 
 type labsTestHost struct {
 	*platformtest.FakeBase
+	broadcasts []assistantwire.LabsSeenEvent
 }
 
-func (h labsTestHost) EnsureSettingsReadable(context.Context) error { return nil }
+func (h *labsTestHost) EnsureSettingsReadable(context.Context) error { return nil }
 
-func (h labsTestHost) UpdateLabsSeen(ctx context.Context, update func([]string) ([]string, error)) ([]string, error) {
+func (h *labsTestHost) UpdateLabsSeen(ctx context.Context, update func([]string) ([]string, error)) ([]string, error) {
 	var seen []string
 	if _, err := h.Store().Setting(ctx, "labs_seen", &seen); err != nil {
 		return nil, err
@@ -28,6 +29,10 @@ func (h labsTestHost) UpdateLabsSeen(ctx context.Context, update func([]string) 
 		return nil, err
 	}
 	return seen, h.Store().PutSetting(ctx, "labs_seen", seen)
+}
+
+func (h *labsTestHost) BroadcastLabsSeen(_ context.Context, event assistantwire.LabsSeenEvent) {
+	h.broadcasts = append(h.broadcasts, event)
 }
 
 func TestLabsSeenValidation(t *testing.T) {
@@ -43,7 +48,7 @@ func TestLabsSeenValidation(t *testing.T) {
 	if _, err := NormalizeLabsSeen(ids); !errors.Is(err, ErrLabsSeenLimit) {
 		t.Fatalf("oversized patch: %v", err)
 	}
-	h := labsTestHost{FakeBase: platformtest.NewBase(t)}
+	h := &labsTestHost{FakeBase: platformtest.NewBase(t)}
 	receipts, err := NormalizeLabsSeen(ids[:maxLabsSeen])
 	if err != nil {
 		t.Fatal(err)
@@ -54,13 +59,13 @@ func TestLabsSeenValidation(t *testing.T) {
 	if err := PutLabsSeen(t.Context(), h, []string{ids[0], ids[maxLabsSeen]}); !errors.Is(err, ErrLabsSeenLimit) {
 		t.Fatalf("oversized union: %v", err)
 	}
-	if err := PutLabsSeen(t.Context(), h, ids[:1]); err != nil || len(h.Events()) != 1 {
-		t.Fatalf("a duplicate receipt at the limit changed the set: %v, events %v", err, h.Events())
+	if err := PutLabsSeen(t.Context(), h, ids[:1]); err != nil || len(h.broadcasts) != 1 {
+		t.Fatalf("a duplicate receipt at the limit changed the set: %v, events %v", err, h.broadcasts)
 	}
 }
 
 func TestLabsSeenOnlyBroadcastsCommittedAdditions(t *testing.T) {
-	h := labsTestHost{FakeBase: platformtest.NewBase(t)}
+	h := &labsTestHost{FakeBase: platformtest.NewBase(t)}
 	for _, patch := range [][]string{{" work_guide ", "terminal", "work_guide"}, {"terminal"}, {}} {
 		ids, err := NormalizeLabsSeen(patch)
 		if err != nil {
@@ -70,12 +75,11 @@ func TestLabsSeenOnlyBroadcastsCommittedAdditions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	events := h.Events()
-	if len(events) != 1 || events[0]["type"] != assistantwire.LabsSeenEventType {
+	events := h.broadcasts
+	if len(events) != 1 || events[0].Type != assistantwire.LabsSeenEventType {
 		t.Fatalf("events = %v", events)
 	}
-	seen, ok := events[0]["labs_seen"].([]string)
-	if !ok || !slices.Equal(seen, []string{"terminal", "work_guide"}) {
-		t.Fatalf("receipts = %v", events[0]["labs_seen"])
+	if seen := events[0].LabsSeen; !slices.Equal(seen, []string{"terminal", "work_guide"}) {
+		t.Fatalf("receipts = %v", seen)
 	}
 }

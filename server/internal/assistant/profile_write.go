@@ -770,7 +770,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if labsSeenChanged {
-		settings.PublishLabsSeen(ctx, s, saved.LabsSeen)
+		settings.PublishLabsSeen(ctx, settingsHost{s}, saved.LabsSeen)
 	}
 	if guideChanged || saved.tasksKernelOn() != beforeTodoSettings.tasksKernelOn() {
 		s.mcpChanges.Notify()
