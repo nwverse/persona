@@ -81,7 +81,7 @@ describe("ModelFallbackCard in a Persona conversation", () => {
   it("names the cause the node's recovery gives, and falls back to the configured-model wording without an original", () => {
     expect(card({ model_fallback: { ...fallback, category: "rate_limited" } })).toContain("已自动从 primary-model 换用 fallback-model（触发限流）。");
     const unknown = card({ model_fallback: { ...fallback, original_model: undefined } } as Partial<Session>);
-    expect(unknown).toContain("上游拒绝了上一条请求，已自动换用 fallback-model。");
+    expect(unknown).toContain("上一条请求被拒绝了，已自动换用 fallback-model。");
     expect(buttons(unknown)[0]).toBe("恢复已配置模型");
   });
   it("once a probe was answered: the model is available again and the next message goes back by itself", () => {
@@ -168,12 +168,12 @@ describe("a refusal notice", () => {
     const html = render(claudeItems, true);
     expect(html).toContain('role="separator"');
     expect(html).toContain("data-model-refusal");
-    expect(html).toContain('aria-label="模型已从 Opus 5.5 切换到 Opus 5 · 上游拒绝"');
+    expect(html).toContain('aria-label="模型已从 Opus 5.5 切换到 Opus 5 · 被拒绝"');
     expect(html).toContain("Opus 5.5 → Opus 5");
     expect(html).not.toContain("bg-orange-tint");
     expect(html).not.toContain(escaped(words));
     const plain = render(items.map((i) => (i.id === "r1" ? { ...i, model_refusal: { subtype: "model_refusal_future", text: "future words" } } : i)), true);
-    expect(plain).toContain("上游拒绝了此请求<");
+    expect(plain).toContain("这条请求被拒绝了<");
     expect(plain).not.toContain("future words");
     expect(render(items)).toContain(escaped(words)); // an Agents conversation shows it all
   });
@@ -202,11 +202,12 @@ describe("a refusal notice with the node's recovery marker (#7824)", () => {
     });
     expect(html).toContain("Opus 5.5 → Sonnet 5.5");
     expect(html).toContain("额度已用尽");
-    expect(html).not.toContain("上游拒绝");
+    expect(html).not.toContain("被拒绝");
   });
-  it("says Upstream refused for a runtime-written record", () => {
+  it("says Refused for a runtime-written record", () => {
     const html = render({ subtype: "model_refusal_fallback", original_model: "claude-opus-5-5", fallback_model: "claude-sonnet-5-5", category: "cat-z", scope: "session", text: words });
-    expect(html).toContain("上游拒绝");
+    expect(html).toContain("被拒绝");
+    expect(html).not.toContain("上游");
     expect(html).not.toContain("cat-z");
   });
 });

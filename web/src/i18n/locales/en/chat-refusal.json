@@ -24,7 +24,7 @@
   "card_title": "{model} is answering this conversation for now",
   "card_reason": "{from} refused the last request, so it switched to {model} on its own.",
   "card_reason_cause": "It switched from {from} to {model} on its own: {cause}.",
-  "card_reason_unknown": "The upstream refused the last request, so it switched to {model} on its own.",
+  "card_reason_unknown": "The last request was refused, so it switched to {model} on its own.",
   "card_next": "Your next message goes back to {model}",
   "card_returning": "{model} is available again",
   "card_next_auto": "Your next message switches back to {model} by itself.",
@@ -32,5 +32,6 @@
   "label_original": "Original model",
   "label_now": "Answering now",
   "label_effect": "What happens",
-  "dismiss": "Dismiss"
+  "dismiss": "Dismiss",
+  "plain_refused": "This request was refused"
 }

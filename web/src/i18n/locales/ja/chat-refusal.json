@@ -24,7 +24,7 @@
   "card_title": "この会話はしばらく {model} が返信します",
   "card_reason": "{from} が直前のリクエストを拒否したため、自動で {model} に切り替えました。",
   "card_reason_cause": "{from} から {model} に自動で切り替えました（{cause}）。",
-  "card_reason_unknown": "上流が直前のリクエストを拒否したため、自動で {model} に切り替えました。",
+  "card_reason_unknown": "直前のリクエストが拒否されたため、自動で {model} に切り替えました。",
   "card_next": "次のメッセージから {model} に戻ります",
   "card_returning": "{model} がまた使えるようになりました",
   "card_next_auto": "次のメッセージから自動で {model} に戻ります。",
@@ -32,5 +32,6 @@
   "label_original": "元のモデル",
   "label_now": "いま返信中",
   "label_effect": "どうなるか",
-  "dismiss": "閉じる"
+  "dismiss": "閉じる",
+  "plain_refused": "このリクエストは拒否されました"
 }

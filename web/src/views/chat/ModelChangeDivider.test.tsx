@@ -18,11 +18,12 @@ describe("ModelChangeDivider", () => {
     expect(html).not.toContain("<button");
   });
 
-  it("says a refusal's reason after the models: Upstream refused, or the node's recovery cause (#23233)", () => {
+  it("says a refusal's reason after the models: Refused, or the node's recovery cause (#23233)", () => {
     const html = renderToStaticMarkup(<ModelChangeDivider from="claude-opus-5-5" to="claude-opus-5" refusal={{ category: "frontier_llm" }} />);
-    expect(html).toContain('aria-label="模型已从 Opus 5.5 切换到 Opus 5 · 上游拒绝"');
+    expect(html).toContain('aria-label="模型已从 Opus 5.5 切换到 Opus 5 · 被拒绝"');
     expect(html).toContain("data-model-refusal");
-    expect(html).toContain("上游拒绝");
+    expect(html).toContain("被拒绝");
+    expect(html).not.toContain("上游");
     expect(renderToStaticMarkup(<ModelChangeDivider from="claude-opus-5-5" to="claude-opus-5" refusal={{ category: "quota_exhausted" }} />)).toContain("额度已用尽");
     expect(renderToStaticMarkup(<ModelChangeDivider from="claude-opus-5-5" to="claude-opus-5" />)).not.toContain("data-model-refusal");
   });

@@ -24,7 +24,7 @@
   "card_title": "这段对话暂时由 {model} 回复",
   "card_reason": "{from} 拒绝了上一条请求，已自动换用 {model}。",
   "card_reason_cause": "已自动从 {from} 换用 {model}（{cause}）。",
-  "card_reason_unknown": "上游拒绝了上一条请求，已自动换用 {model}。",
+  "card_reason_unknown": "上一条请求被拒绝了，已自动换用 {model}。",
   "card_next": "下一条消息会换回 {model}",
   "card_returning": "{model} 恢复可用了",
   "card_next_auto": "下一条消息会自动换回 {model}。",
@@ -32,5 +32,6 @@
   "label_original": "原来的模型",
   "label_now": "现在回复的",
   "label_effect": "会怎样",
-  "dismiss": "关闭提示"
+  "dismiss": "关闭提示",
+  "plain_refused": "这条请求被拒绝了"
 }
