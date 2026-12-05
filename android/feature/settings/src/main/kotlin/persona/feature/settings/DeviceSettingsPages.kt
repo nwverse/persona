@@ -257,10 +257,12 @@ internal fun NotificationPreferences(
  * server-localized title and the extension name beneath; the switch is enabled only when the category allows
  * disabling and this device has full owner credentials (plus the per-row in-flight guard). When a row is dimmed for
  * a stable reason — a server-required `can_disable=false` category, a write in flight ("Saving…"), or a scoped
- * credential — the same secondary line appends the shared localized plain-language reason so owners can tell why the
- * switch cannot be used (#23289 controller review; the wording is shared with the web and Apple rows). The section
- * renders nothing when the hub lacks `extension_notify_categories` or the loaded list is empty. A refused toggle is
- * reverted by [ExtensionAlertsState] and its composed message is drawn here as a failed inline status above the footer.
+ * credential — the secondary line appends the localized plain-language reason so owners can tell why the switch
+ * cannot be used (#23289 controller review). This Android PR defines the exact en/zh-Hans/ja reason strings that
+ * the still-open web (#23142) and iOS (#23141) sibling slices are expected to adopt; the wording is intended to be
+ * shared across clients but is not shipped there yet. The section renders nothing when the hub lacks
+ * `extension_notify_categories` or the loaded list is empty. A refused toggle is reverted by [ExtensionAlertsState]
+ * and its composed message is drawn here as a failed inline status above the footer.
  */
 private fun LazyListScope.extensionAlertsItems(
     alerts: ExtensionAlertsState,
