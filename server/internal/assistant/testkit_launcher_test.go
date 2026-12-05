@@ -197,7 +197,7 @@ func countLauncherListRPCs(f *fakeHub, machine string) int {
 func launcherListTestClock(s *Service) func(time.Duration) {
 	var mu sync.Mutex
 	now := time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
-	s.models.launcherLists.UseClock(func() time.Time {
+	s.modelsConfigState().launcherLists.UseClock(func() time.Time {
 		mu.Lock()
 		defer mu.Unlock()
 		return now

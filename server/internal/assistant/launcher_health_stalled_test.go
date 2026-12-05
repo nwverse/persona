@@ -117,10 +117,10 @@ func TestStartFailureAndDetourShareOneProbe(t *testing.T) {
 					go func() { _, _, moved := s.healthDetour(ctx, Device{ID: "l4"}, "work"); done <- moved }()
 					if !completed {
 						synctest.Wait()
-						s.health.mu.Lock()
-						rc := s.health.recheck[healthKey("l4", "work")]
+						s.healthState().mu.Lock()
+						rc := s.healthState().recheck[healthKey("l4", "work")]
 						joined := rc != nil && rc.waiters == 1
-						s.health.mu.Unlock()
+						s.healthState().mu.Unlock()
 						if !joined {
 							t.Fatal("detour did not join the start's reserved probe")
 						}

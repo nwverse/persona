@@ -327,8 +327,8 @@ func discoveredTestService(t *testing.T) (*Service, *fakeHub) {
 		"box-b": boxBLaunchers,
 	}
 	s := newServiceOn(t, f, &memStore{})
-	s.discoveredAllowAll = false // exercise production opt-in gate
-	if New(Options{}).discoveredAllowAll {
+	s.allowAllDiscovered(false) // exercise production opt-in gate
+	if New(Options{}).discoveredAllowsAll() {
 		t.Fatal("production Service must enforce discovered opt-in by default")
 	}
 	ctx := context.Background()

@@ -132,9 +132,9 @@ func TestFixedTaskUsageLimitRecoversOnRetryBeforeReset(t *testing.T) {
 	delete(f.checks, "l4/work")
 	f.mu.Unlock()
 	editHealth(s, "l4", "work", func(r *LauncherHealth) { r.CheckedAt = time.Now().Add(-healthRecheckThrottle - time.Second) })
-	s.health.mu.Lock()
-	s.health.recheckAt[healthKey("l4", "work")] = time.Now().Add(-healthRecheckThrottle - time.Second)
-	s.health.mu.Unlock()
+	s.healthState().mu.Lock()
+	s.healthState().recheckAt[healthKey("l4", "work")] = time.Now().Add(-healthRecheckThrottle - time.Second)
+	s.healthState().mu.Unlock()
 	if _, err := s.retryTask(ctx, todoID); err != nil {
 		t.Fatal(err)
 	}

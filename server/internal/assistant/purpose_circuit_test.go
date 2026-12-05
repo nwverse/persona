@@ -283,7 +283,7 @@ func TestPurposeCircuitTrippedFallbackRecoversAndStaleFallbackClears(t *testing.
 		clockMu sync.Mutex
 		now     = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	)
-	s.purposeHealth.now = func() time.Time {
+	s.purposeHealthState().now = func() time.Time {
 		clockMu.Lock()
 		defer clockMu.Unlock()
 		return now
@@ -340,7 +340,7 @@ func TestPurposeCircuitTrippedFallbackRecoversAndStaleFallbackClears(t *testing.
 		t.Fatalf("initial fallback = %q, %v", got, err)
 	}
 	primaryKey := purposeHealthKey{Purpose: "kb.project", Provider: "launcher.primary-a", Model: "primary-m"}
-	if snap := s.purposeHealth.purposeSnapshot(primaryKey.Purpose, primaryKey.Provider, primaryKey.Model); snap == nil || snap.ActiveFallback != "launcher.backup-b/backup-m" {
+	if snap := s.purposeHealthState().purposeSnapshot(primaryKey.Purpose, primaryKey.Provider, primaryKey.Model); snap == nil || snap.ActiveFallback != "launcher.backup-b/backup-m" {
 		t.Fatalf("expected activeFallback set, got %+v", snap)
 	}
 
@@ -353,7 +353,7 @@ func TestPurposeCircuitTrippedFallbackRecoversAndStaleFallbackClears(t *testing.
 		_, _ = client.Complete(ctx, "", "x", 16)
 	}
 	backupKey := purposeHealthKey{Purpose: "kb.project", Provider: "launcher.backup-b", Model: "backup-m"}
-	if !s.purposeHealth.isTripped(backupKey) {
+	if !s.purposeHealthState().isTripped(backupKey) {
 		t.Fatal("expected backup-b circuit to trip open")
 	}
 
@@ -363,7 +363,7 @@ func TestPurposeCircuitTrippedFallbackRecoversAndStaleFallbackClears(t *testing.
 	if backupHits.Load() != backupBefore {
 		t.Fatalf("tripped backup-b called while cooling down: %d -> %d", backupBefore, backupHits.Load())
 	}
-	if snap := s.purposeHealth.purposeSnapshot(primaryKey.Purpose, primaryKey.Provider, primaryKey.Model); snap == nil || snap.ActiveFallback != "" {
+	if snap := s.purposeHealthState().purposeSnapshot(primaryKey.Purpose, primaryKey.Provider, primaryKey.Model); snap == nil || snap.ActiveFallback != "" {
 		t.Fatalf("stale activeFallback was not cleared on degradedPassthrough: %+v", snap)
 	}
 
@@ -384,10 +384,10 @@ func TestPurposeCircuitTrippedFallbackRecoversAndStaleFallbackClears(t *testing.
 	if err != nil || got != "from-recovered-backup" {
 		t.Fatalf("backup-b half-open recovery failed: got %q, %v", got, err)
 	}
-	if s.purposeHealth.isTripped(backupKey) {
+	if s.purposeHealthState().isTripped(backupKey) {
 		t.Fatal("backup-b stayed tripped after successful half-open recovery probe")
 	}
-	if snap := s.purposeHealth.purposeSnapshot(primaryKey.Purpose, primaryKey.Provider, primaryKey.Model); snap == nil || snap.ActiveFallback != "launcher.backup-b/backup-m" {
+	if snap := s.purposeHealthState().purposeSnapshot(primaryKey.Purpose, primaryKey.Provider, primaryKey.Model); snap == nil || snap.ActiveFallback != "launcher.backup-b/backup-m" {
 		t.Fatalf("expected activeFallback restored after backup-b recovery: %+v", snap)
 	}
 }
@@ -402,7 +402,7 @@ func TestPurposeCircuitDefersProbeWhenPrimaryIsAIHeld(t *testing.T) {
 		clockMu sync.Mutex
 		now     = time.Now().UTC()
 	)
-	s.purposeHealth.now = func() time.Time {
+	s.purposeHealthState().now = func() time.Time {
 		clockMu.Lock()
 		defer clockMu.Unlock()
 		return now
@@ -499,7 +499,7 @@ func TestPurposeCircuitModelRPCExtensionAndTodoTitleAndDefaultRecovery(t *testin
 		clockMu sync.Mutex
 		now     = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	)
-	s.purposeHealth.now = func() time.Time {
+	s.purposeHealthState().now = func() time.Time {
 		clockMu.Lock()
 		defer clockMu.Unlock()
 		return now
@@ -632,16 +632,16 @@ func TestPurposeCircuitModelRPCExtensionAndTodoTitleAndDefaultRecovery(t *testin
 	// Subtest C: default branch defensive recovery closes expired open circuit on direct success.
 	defKey := purposeHealthKey{Purpose: "agent.title", Provider: "launcher.p-main", Model: "m-primary"}
 	for range 10 {
-		s.purposeHealth.record(defKey, errors.New("500"), false, 0, false, nil)
+		s.purposeHealthState().record(defKey, errors.New("500"), false, 0, false, nil)
 	}
-	if !s.purposeHealth.isTripped(defKey) {
+	if !s.purposeHealthState().isTripped(defKey) {
 		t.Fatal("expected defKey open")
 	}
 	clockMu.Lock()
 	now = now.Add(purposeCircuitCooldown + time.Second)
 	clockMu.Unlock()
-	s.purposeHealth.record(defKey, nil, false, 0, false, nil)
-	if s.purposeHealth.isTripped(defKey) {
+	s.purposeHealthState().record(defKey, nil, false, 0, false, nil)
+	if s.purposeHealthState().isTripped(defKey) {
 		t.Fatal("default record branch failed to close expired open circuit on success")
 	}
 }
@@ -774,7 +774,7 @@ func TestPurposeCircuitRoutesToConfiguredHealthyFallbackAndNeverCLI(t *testing.T
 		clockMu sync.Mutex
 		now     = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	)
-	s.purposeHealth.now = func() time.Time {
+	s.purposeHealthState().now = func() time.Time {
 		clockMu.Lock()
 		defer clockMu.Unlock()
 		return now
@@ -916,7 +916,7 @@ func TestPurposeCircuitRoutesToConfiguredHealthyFallbackAndNeverCLI(t *testing.T
 	clockMu.Lock()
 	now = now.Add(purposeCircuitCooldown + time.Second)
 	clockMu.Unlock()
-	dec, tok := s.purposeHealth.acquire(kbKey)
+	dec, tok := s.purposeHealthState().acquire(kbKey)
 	if dec != purposeRouteProbe {
 		t.Fatalf("expected half-open probe, got %v", dec)
 	}
@@ -937,7 +937,7 @@ func TestPurposeCircuitRoutesToConfiguredHealthyFallbackAndNeverCLI(t *testing.T
 			}
 		}
 	}
-	s.purposeHealth.releaseProbe(kbKey, tok)
+	s.purposeHealthState().releaseProbe(kbKey, tok)
 
 	// Half-open probe with primary healthy again -> succeeds and restores primary!
 	primaryFail.Store(false)
@@ -1015,7 +1015,7 @@ func TestPurposeCircuitLimitFallbacksSkipsCLIUsesDirectAPI(t *testing.T) {
 	// Pre-trip tripped-gw on info.tag so it must also be skipped when selecting a healthy fallback.
 	trippedKey := purposeHealthKey{Purpose: "info.tag", Provider: "launcher.tripped-gw", Model: "m-bad"}
 	for range 10 {
-		s.purposeHealth.record(trippedKey, errors.New("upstream 500"), false, 0, false, nil)
+		s.purposeHealthState().record(trippedKey, errors.New("upstream 500"), false, 0, false, nil)
 	}
 	// Put CLI launcher "claude" first, tripped API "tripped-gw" second, healthy direct API "backup-gw" third.
 	// Must skip both "claude" (CLI) and "tripped-gw" (open circuit) and pick "backup-gw".

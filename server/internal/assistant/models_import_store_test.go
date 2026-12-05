@@ -148,16 +148,16 @@ func TestHideAndRestoreTakeTheConfigurationLock(t *testing.T) {
 		{"DELETE", "/api/v1/launchers/acc", "acc"},
 		{"POST", "/api/v1/launchers/acc/restore", ""},
 	} {
-		s.models.mu.Lock()
+		s.lockModels()
 		done := make(chan int, 1)
 		go func() { done <- request(s, c.method, c.path, "").Code }()
 		select {
 		case code := <-done:
-			s.models.mu.Unlock()
+			s.unlockModels()
 			t.Fatalf("%s %s answered %d without the lock", c.method, c.path, code)
 		case <-time.After(150 * time.Millisecond):
 		}
-		s.models.mu.Unlock()
+		s.unlockModels()
 		if code := <-done; code != 200 {
 			t.Fatalf("%s %s: %d", c.method, c.path, code)
 		}

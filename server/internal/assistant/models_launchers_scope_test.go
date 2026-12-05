@@ -258,9 +258,9 @@ func TestPickerOwnServiceKeepsTheLastAnswerWhenTimeRunsOut(t *testing.T) {
 	s, f := scopeService(t)
 	s.hub = blockedOwnServiceHub{Hub: f}
 	previous := proto.OwnServiceState{Agent: "claude", Known: true, Own: true, Via: "login"}
-	s.models.ownMu.Lock()
-	s.models.own = map[string]ownSeen{"mac/claude": {st: previous, at: time.Now().Add(-2 * ownServiceFresh)}}
-	s.models.ownMu.Unlock()
+	s.modelsConfigState().ownMu.Lock()
+	s.modelsConfigState().own = map[string]ownSeen{"mac/claude": {st: previous, at: time.Now().Add(-2 * ownServiceFresh)}}
+	s.modelsConfigState().ownMu.Unlock()
 	for _, tc := range []struct {
 		name   string
 		budget time.Duration
@@ -364,8 +364,8 @@ func TestAFailedCheckDoesNotChangeTheOwnServiceReason(t *testing.T) {
 	failed := func(machine string) *LauncherHealth {
 		return &LauncherHealth{Machine: machine, Launcher: "fill", State: healthFailing, Error: "exit status 1", CheckedAt: time.Now()}
 	}
-	s.health.loaded = true
-	s.health.recs = map[string]*LauncherHealth{healthKey("mac", "fill"): failed("mac"), healthKey("server", "fill"): failed("server")}
+	s.healthState().loaded = true
+	s.healthState().recs = map[string]*LauncherHealth{healthKey("mac", "fill"): failed("mac"), healthKey("server", "fill"): failed("server")}
 	fill := func(p picker) (unavailableLauncher, bool) {
 		i := slices.IndexFunc(p.Unavailable, func(u unavailableLauncher) bool { return u.Name == "fill" })
 		if i < 0 {
@@ -385,7 +385,7 @@ func TestAFailedCheckDoesNotChangeTheOwnServiceReason(t *testing.T) {
 		}
 	}
 	// The check passing again: the server lists it, the mac still says why not.
-	s.health.recs = map[string]*LauncherHealth{}
+	s.healthState().recs = map[string]*LauncherHealth{}
 	if server := pickerOf(t, s, "server", ""); !slices.Contains(server.names(), "fill") {
 		t.Fatalf("server after the check passed: %v", server.names())
 	}

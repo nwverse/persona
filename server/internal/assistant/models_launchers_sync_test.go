@@ -147,9 +147,9 @@ func TestRestoredLauncherListKeepsOfflineStale(t *testing.T) {
 	f.sessions["away"] = nil
 	f.mu.Unlock()
 	_ = s.zshrcLaunchers(t.Context(), true)
-	s.models.zshrcMu.Lock()
-	s.models.zshrc, s.models.zshrcSync = nil, nil
-	s.models.zshrcMu.Unlock()
+	s.modelsConfigState().zshrcMu.Lock()
+	s.modelsConfigState().zshrc, s.modelsConfigState().zshrcSync = nil, nil
+	s.modelsConfigState().zshrcMu.Unlock()
 	f.mu.Lock()
 	f.devices = []Device{{ID: "away", Name: "Away"}}
 	f.mu.Unlock()
@@ -182,9 +182,9 @@ func TestLauncherListAnswersLastSeenWhileRefreshRuns(t *testing.T) {
 	}
 	f.mu.Unlock()
 	_ = s.zshrcLaunchers(t.Context(), true) // prime the last-seen snapshot without the route under test
-	s.models.zshrcMu.Lock()
-	s.models.zshrc, s.models.zshrcSync = nil, nil // a restart keeps the persisted snapshot, not the memory
-	s.models.zshrcMu.Unlock()
+	s.modelsConfigState().zshrcMu.Lock()
+	s.modelsConfigState().zshrc, s.modelsConfigState().zshrcSync = nil, nil // a restart keeps the persisted snapshot, not the memory
+	s.modelsConfigState().zshrcMu.Unlock()
 
 	gate := make(chan struct{})
 	var releaseOnce sync.Once

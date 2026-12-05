@@ -361,7 +361,7 @@ func TestPlacementAssignNodeRPCTimeoutLeavesTaskImmediatelyReassignable(t *testi
 		e.s.placementSched.assignRPCBudget = time.Second
 		_ = e.doReq(http.MethodGet, "/api/v1/assistant/placement/pending", roleExtension, "sched-ext", "")
 		planID, todoID := placementGuardrailPendingTask(t, e, "Hung node assignment")
-		e.s.health.recs = map[string]*LauncherHealth{}
+		e.s.healthState().recs = map[string]*LauncherHealth{}
 		e.s.recordHealth(context.Background(), "linux-idle", "codex", healthResult{err: "previous failure", source: healthSourceCheck})
 		e.f.mu.Lock()
 		e.f.checkWait = func(ctx context.Context) error {

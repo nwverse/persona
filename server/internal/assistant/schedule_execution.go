@@ -496,8 +496,8 @@ func mergeTaskEditRuntime(task *Task, before, current Task) error {
 
 // commitTaskExecutionEdit commits the validated configuration with the scheduler's latest runtime state.
 func (s *Service) commitTaskExecutionEdit(ctx context.Context, before *Task, task Task, edit taskExecutionEdit) error {
-	s.models.mu.Lock()
-	defer s.models.mu.Unlock()
+	s.lockModels()
+	defer s.unlockModels()
 	sc, err := s.lockedSchedule(ctx)
 	if err != nil {
 		return err
@@ -632,8 +632,8 @@ func (s *Service) taskRunSnapshot(ctx context.Context, t Task) (Task, taskRunMod
 }
 
 func (s *Service) taskRecordSnapshot(ctx context.Context, t Task) (Task, taskRunModel, error) {
-	s.models.mu.Lock()
-	defer s.models.mu.Unlock()
+	s.lockModels()
+	defer s.unlockModels()
 	sc, err := s.lockedSchedule(ctx)
 	if err != nil {
 		return t, taskRunModel{}, err

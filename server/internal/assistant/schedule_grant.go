@@ -152,8 +152,8 @@ func (s *Service) grantScheduleKind(ctx context.Context, id string, t PlanTask) 
 	if t.ScheduleBasis == "" {
 		return
 	}
-	s.models.mu.Lock()
-	defer s.models.mu.Unlock()
+	s.lockModels()
+	defer s.unlockModels()
 	sc, err := s.lockedSchedule(ctx)
 	if err != nil {
 		s.logf("schedule grant: task %s: %v", id, err)

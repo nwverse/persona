@@ -201,7 +201,7 @@ func TestFoldKeepsHubHeldKey(t *testing.T) {
 	if err := s.store().PutSetting(ctx, execChannelsKey, []storedChannel{c}); err != nil {
 		t.Fatal(err)
 	}
-	s.execChannels.set([]storedChannel{c})
+	s.execChannelState().set([]storedChannel{c})
 	v, err := s.channelCatalogView(ctx)
 	if err != nil || len(v.Channels) != 1 || v.Channels[0].KeySource != channelKeyManual ||
 		v.Channels[0].KeyFingerprintShort != s.channelKeyFingerprint(fakeKey) {

@@ -20,9 +20,9 @@ func threeAliasChannel(keyFields string) string {
 
 // forgetCaches is a manager restart as far as the channel's key goes: nothing read is remembered.
 func forgetCaches(s *Service) {
-	s.execChannels.mu.Lock()
-	s.execChannels.at, s.execChannels.list = time.Time{}, nil
-	s.execChannels.mu.Unlock()
+	s.execChannelState().mu.Lock()
+	s.execChannelState().at, s.execChannelState().list = time.Time{}, nil
+	s.execChannelState().mu.Unlock()
 	s.invalidateLauncherListCache("")
 }
 

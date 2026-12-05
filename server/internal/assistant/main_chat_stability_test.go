@@ -256,9 +256,9 @@ func TestBeginLogicalSwitchRefusesUnhealthyTargetLauncher(t *testing.T) {
 	})
 
 	now := time.Now().UTC()
-	s.health.mu.Lock()
-	s.health.loaded = true
-	s.health.recs = map[string]*LauncherHealth{
+	s.healthState().mu.Lock()
+	s.healthState().loaded = true
+	s.healthState().recs = map[string]*LauncherHealth{
 		healthKey("server", "broken-codex"): {
 			Machine:   "server",
 			Launcher:  "broken-codex",
@@ -276,7 +276,7 @@ func TestBeginLogicalSwitchRefusesUnhealthyTargetLauncher(t *testing.T) {
 			CheckedAt: now,
 		},
 	}
-	s.health.mu.Unlock()
+	s.healthState().mu.Unlock()
 
 	_, err := s.beginLogicalSwitch(t.Context(), "server", "switch-chat", logicalSwitchRequest{
 		MachineID:     "server",

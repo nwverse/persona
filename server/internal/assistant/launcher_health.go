@@ -603,6 +603,33 @@ func (s *Service) healthRecordsFor(ctx context.Context, state, machine, channel 
 }
 
 // launcherHealth is launcher's (or channel's) record on machine.
+// launcherHealthSnapshot is a copy of every launcher's health record and of the accounts' quota limits (the
+// orchestration's autopull reads them).
+func (s *Service) launcherHealthSnapshot(ctx context.Context) ([]LauncherHealth, []accountQuotaLimit) {
+	b := &s.health
+	b.mu.Lock()
+	s.healthLoadLocked(ctx)
+	recs := make([]LauncherHealth, 0, len(b.recs))
+	for _, r := range b.recs {
+		if r != nil {
+			recs = append(recs, *r)
+		}
+	}
+	limits := make([]accountQuotaLimit, 0, len(b.quotaLimits))
+	for _, limit := range b.quotaLimits {
+		limits = append(limits, limit)
+	}
+	b.mu.Unlock()
+	return recs, limits
+}
+
+// healthLoaded: the launchers' health records were read from the store.
+func (s *Service) healthLoaded() bool {
+	s.health.mu.Lock()
+	defer s.health.mu.Unlock()
+	return s.health.loaded
+}
+
 func (s *Service) launcherHealth(ctx context.Context, machine, launcher string) (LauncherHealth, bool) {
 	target := s.resolveHealthTarget(ctx, machine, launcher)
 	b := &s.health
@@ -967,4 +994,27 @@ func (s *Service) launcherHealthRoutes() {
 		}
 		apierr.WriteJSON(w, executionHealthResponse{Records: out})
 	})
+}
+
+func (s *Service) healthyLauncherAlternatives(ctx context.Context, machine, exclude string) []string {
+	b := &s.health
+	b.mu.Lock()
+	s.healthLoadLocked(ctx)
+	var names []string
+	seen := map[string]bool{exclude: true}
+	for _, r := range b.recs {
+		if r == nil || r.Machine != machine || r.Launcher == "" || seen[r.Launcher] {
+			continue
+		}
+		if r.State == healthOK && !r.unusable() {
+			seen[r.Launcher] = true
+			names = append(names, r.Launcher)
+		}
+	}
+	b.mu.Unlock()
+	slices.Sort(names)
+	if len(names) > 3 {
+		names = names[:3]
+	}
+	return names
 }

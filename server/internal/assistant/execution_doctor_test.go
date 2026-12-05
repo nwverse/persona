@@ -125,14 +125,14 @@ func TestMachineDoctorChecksStaleSnapshotAndFixRefresh(t *testing.T) {
 			{Name: "fresh-alias", BaseURL: "https://gw2.example.com", Source: "zshrc"},
 		},
 	}
-	s.models.zshrcMu.Lock()
-	s.models.zshrc = map[string][]proto.Launcher{
+	s.modelsConfigState().zshrcMu.Lock()
+	s.modelsConfigState().zshrc = map[string][]proto.Launcher{
 		"box": {{Name: "work", BaseURL: "https://gw.example.com", Source: "zshrc"}},
 	}
-	s.models.zshrcSync = map[string]LauncherSync{
+	s.modelsConfigState().zshrcSync = map[string]LauncherSync{
 		"box": {Machine: "box", Name: "Workstation", State: "ok", SyncedAt: &now},
 	}
-	s.models.zshrcMu.Unlock()
+	s.modelsConfigState().zshrcMu.Unlock()
 
 	// Read-only check catches the stale snapshot gap (fresh-alias is in picker but not yet in execution catalog).
 	checks := s.machineDoctorChecks(ctx, "box", i18n.En, false)

@@ -19,25 +19,25 @@ func TestExternalHistoricalHealthCannotRepairOrRelocate(t *testing.T) {
 	if !ok {
 		t.Fatal("missing fixture computer")
 	}
-	s.health.mu.Lock()
+	s.healthState().mu.Lock()
 	s.healthLoadLocked(ctx)
-	s.health.recs[healthKey(d.ID, launcher.Name)] = &LauncherHealth{
+	s.healthState().recs[healthKey(d.ID, launcher.Name)] = &LauncherHealth{
 		Machine: d.ID, Launcher: launcher.Name, Agent: "claude", State: healthFailing,
 		Kind: errKindAuth, Fails: 3, CheckedAt: time.Now(),
 	}
-	s.health.mu.Unlock()
+	s.healthState().mu.Unlock()
 	s.repairMachine(ctx, d, healthConfig{}, []string{launcher.Name})
 	if record, ok := s.launcherHealth(ctx, d.ID, launcher.Name); !ok || record.State != healthFailing || record.Repairs != 0 {
 		t.Fatalf("historical external record entered automatic repair: %+v", record)
 	}
 
-	s.health.mu.Lock()
-	s.health.recs[healthKey(d.ID, launcher.Name)].State = healthOK
-	s.health.recs[healthKey(d.ID, "broken")] = &LauncherHealth{
+	s.healthState().mu.Lock()
+	s.healthState().recs[healthKey(d.ID, launcher.Name)].State = healthOK
+	s.healthState().recs[healthKey(d.ID, "broken")] = &LauncherHealth{
 		Machine: d.ID, Launcher: "broken", Agent: "claude", State: healthFailing,
 		Kind: errKindAuth, Fails: 3, CheckedAt: time.Now(),
 	}
-	s.health.mu.Unlock()
+	s.healthState().mu.Unlock()
 	cfg := healthConfig{}
 	cfg.repair.Machine, cfg.repair.Launcher = d.ID, "broken"
 	err := s.startRepairAgent(ctx, d, []LauncherHealth{{Machine: d.ID, Launcher: "broken"}}, cfg)

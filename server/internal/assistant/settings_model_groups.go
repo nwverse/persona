@@ -211,9 +211,9 @@ func (s *Service) setModelGroupProvider(ctx context.Context, id string, v json.R
 	if err != nil {
 		return nil, err
 	}
-	s.models.mu.Lock()
+	s.lockModels()
 	prep, err := s.prepareModelGroupProviderLocked(ctx, id, providerID)
-	s.models.mu.Unlock()
+	s.unlockModels()
 	if err != nil {
 		return nil, err
 	}
@@ -240,18 +240,18 @@ func (s *Service) setModelGroupProvider(ctx context.Context, id string, v json.R
 // applyModelGroupProvider revalidates the exact approved card under the model-configuration lock. A record revision
 // or approved effective-binding change invalidates the approval instead of rebasing it onto something else.
 func (s *Service) applyModelGroupProvider(ctx context.Context, id, providerID string, revision int64, l i18n.Lang, approved string) (string, error) {
-	s.models.mu.Lock()
+	s.lockModels()
 	fresh, err := s.prepareModelGroupProviderLocked(ctx, id, providerID)
 	if err != nil {
-		s.models.mu.Unlock()
+		s.unlockModels()
 		return "", fmt.Errorf("%w: revalidate the approved model-group provider: %v", approvalops.ErrNotApplied, err)
 	}
 	if fresh.unchanged || fresh.purpose.Revision != revision || fresh.card(l) != approved {
-		s.models.mu.Unlock()
+		s.unlockModels()
 		return "", fmt.Errorf("the model group or its providers changed after the card was shown, so nothing was saved: %w", approvalops.ErrStale)
 	}
 	err = s.writeModelRecord(ctx, id, fresh.purpose.Revision, fresh.binding, nil, false)
-	s.models.mu.Unlock()
+	s.unlockModels()
 	if err != nil {
 		return "", err
 	}

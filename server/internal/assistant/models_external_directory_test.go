@@ -231,9 +231,9 @@ func TestExternalDirectoryDoesNotWaitForOrReplaceTheOrdinarySource(t *testing.T)
 			<-started
 			close(release)
 			waitFor(t, "the ordinary source refresh", func() bool {
-				s.models.zshrcMu.Lock()
-				defer s.models.zshrcMu.Unlock()
-				return !s.models.zshrcRefreshing
+				s.modelsConfigState().zshrcMu.Lock()
+				defer s.modelsConfigState().zshrcMu.Unlock()
+				return !s.modelsConfigState().zshrcRefreshing
 			})
 			seen, _ := s.zshrcLaunchersLastSeen(t.Context())
 			for _, machine := range seen {
@@ -291,9 +291,9 @@ func TestExternalDirectoryFailureIsNotAHealthyEmptySnapshot(t *testing.T) {
 	if err := s.syncExternalDirectory(t.Context(), f.devices[0], true); err == nil || strings.Contains(err.Error(), "private") {
 		t.Fatalf("source error was hidden or leaked diagnostics: %v", err)
 	}
-	s.models.zshrcMu.Lock()
-	list := slices.Clone(s.models.zshrc["server"])
-	s.models.zshrcMu.Unlock()
+	s.modelsConfigState().zshrcMu.Lock()
+	list := slices.Clone(s.modelsConfigState().zshrc["server"])
+	s.modelsConfigState().zshrcMu.Unlock()
 	if !slices.ContainsFunc(list, func(x proto.Launcher) bool { return x.Name == ordinary.Name }) {
 		t.Fatal("a failed external source removed the ordinary last-seen provider")
 	}
@@ -326,7 +326,7 @@ func TestExternalLaunchersChangedDoesNotWaitForConversationReads(t *testing.T) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	defer st.Stall()()
-	s.models.zshrcRefreshing = true // the existing refresher owns the next inventory pass
+	s.modelsConfigState().zshrcRefreshing = true // the existing refresher owns the next inventory pass
 	done := make(chan bool, 1)
 	go func() {
 		done <- s.NodeEvent("server", "launchers.changed", json.RawMessage(`{}`))
@@ -339,9 +339,9 @@ func TestExternalLaunchersChangedDoesNotWaitForConversationReads(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("directory invalidation waited for an unrelated conversation read")
 	}
-	s.models.zshrcMu.Lock()
-	again := s.models.zshrcRefreshAgain
-	s.models.zshrcMu.Unlock()
+	s.modelsConfigState().zshrcMu.Lock()
+	again := s.modelsConfigState().zshrcRefreshAgain
+	s.modelsConfigState().zshrcMu.Unlock()
 	if !again {
 		t.Fatal("directory invalidation did not schedule another inventory pass")
 	}
@@ -352,9 +352,9 @@ func TestExternalDirectoryInvalidationKeepsDeletedSessionEventsBlocked(t *testin
 	if err := s.deleteConversation(t.Context(), "server", "side"); err != nil {
 		t.Fatal(err)
 	}
-	s.models.zshrcMu.Lock()
-	s.models.zshrcRefreshing = true
-	s.models.zshrcMu.Unlock()
+	s.modelsConfigState().zshrcMu.Lock()
+	s.modelsConfigState().zshrcRefreshing = true
+	s.modelsConfigState().zshrcMu.Unlock()
 	if s.NodeEvent("server", "launchers.changed", json.RawMessage(`{}`)) {
 		t.Fatal("manager-owned launcher event was forwarded")
 	}
@@ -374,10 +374,10 @@ func TestExternalLaunchersChangedRefreshesColdDirectoryWithoutBlocking(t *testin
 	f.launcherList = []proto.Launcher{{Name: "claude"}}
 	f.mu.Unlock()
 	_ = s.zshrcLaunchers(t.Context(), true)
-	s.models.cacheMu.Lock()
-	s.models.cacheAt = map[string]time.Time{"server\x00" + l.Name: time.Now(), "other\x00" + l.Name: time.Now()}
-	s.models.have = map[string]map[string]bool{"server\x00" + l.Name: {"old": true}, "other\x00" + l.Name: {"keep": true}}
-	s.models.cacheMu.Unlock()
+	s.modelsConfigState().cacheMu.Lock()
+	s.modelsConfigState().cacheAt = map[string]time.Time{"server\x00" + l.Name: time.Now(), "other\x00" + l.Name: time.Now()}
+	s.modelsConfigState().have = map[string]map[string]bool{"server\x00" + l.Name: {"old": true}, "other\x00" + l.Name: {"keep": true}}
+	s.modelsConfigState().cacheMu.Unlock()
 	gate := make(chan struct{})
 	f.mu.Lock()
 	f.launcherGate = gate
@@ -390,26 +390,26 @@ func TestExternalLaunchersChangedRefreshesColdDirectoryWithoutBlocking(t *testin
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("node read loop waited for the directory: %v", elapsed)
 	}
-	s.models.cacheMu.Lock()
-	_, invalidated := s.models.cacheAt["server\x00"+l.Name]
-	_, untouched := s.models.cacheAt["other\x00"+l.Name]
-	s.models.cacheMu.Unlock()
+	s.modelsConfigState().cacheMu.Lock()
+	_, invalidated := s.modelsConfigState().cacheAt["server\x00"+l.Name]
+	_, untouched := s.modelsConfigState().cacheAt["other\x00"+l.Name]
+	s.modelsConfigState().cacheMu.Unlock()
 	if invalidated || !untouched {
 		t.Fatal("model-cache invalidation was not machine-scoped")
 	}
 	// A second event arriving while the first refresh runs must schedule another pass.
 	s.NodeEvent("server", "launchers.changed", json.RawMessage(`{}`))
-	s.models.zshrcMu.Lock()
-	again := s.models.zshrcRefreshAgain
-	s.models.zshrcMu.Unlock()
+	s.modelsConfigState().zshrcMu.Lock()
+	again := s.modelsConfigState().zshrcRefreshAgain
+	s.modelsConfigState().zshrcMu.Unlock()
 	if !again {
 		t.Fatal("a directory change during a refresh was dropped")
 	}
 	close(gate)
 	waitFor(t, "the external directory refresh", func() bool {
-		s.models.zshrcMu.Lock()
-		defer s.models.zshrcMu.Unlock()
-		return !s.models.zshrcRefreshing
+		s.modelsConfigState().zshrcMu.Lock()
+		defer s.modelsConfigState().zshrcMu.Unlock()
+		return !s.modelsConfigState().zshrcRefreshing
 	})
 	seen, _ := s.zshrcLaunchersLastSeen(context.Background())
 	if !slices.ContainsFunc(seen, func(x zshrcLaunchers) bool {

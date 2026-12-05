@@ -512,11 +512,11 @@ func TestChatSaveTierAliasProfileEventOutsideModelLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.onBroadcast = func() {
-		if !s.models.mu.TryLock() {
+		if !s.modelsConfigState().mu.TryLock() {
 			t.Error("model_profile broadcast holds models.mu")
 			return
 		}
-		s.models.mu.Unlock()
+		s.unlockModels()
 	}
 	if code, body := clearChatAliasTiers(t, s); code != 200 {
 		t.Fatalf("save: %d %s", code, body)

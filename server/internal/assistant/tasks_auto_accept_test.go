@@ -132,9 +132,9 @@ func TestTaskOnSlowListKeepsAutoAccept(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, f := readonlyTaskService(t)
 		f.launcherList = nil // the live list can't be read
-		s.models.zshrcMu.Lock()
-		s.models.zshrc = map[string][]proto.Launcher{"box": paseoLaunchers()}
-		s.models.zshrcMu.Unlock()
+		s.modelsConfigState().zshrcMu.Lock()
+		s.modelsConfigState().zshrc = map[string][]proto.Launcher{"box": paseoLaunchers()}
+		s.modelsConfigState().zshrcMu.Unlock()
 		task := readonlyTestTask("plan")
 		task.Launcher = "grok"
 		if _, err := s.toolTaskPlan(context.Background(), "slow-chat", readonlyTaskArgs(t, task)); err != nil {

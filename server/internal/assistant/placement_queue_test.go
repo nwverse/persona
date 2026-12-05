@@ -289,14 +289,14 @@ func TestPlacementAssignEnforcesHardConstraintsAdmissionAndCAS(t *testing.T) {
 	}
 
 	// 4. Failing launcher on target machine returns 422 launcher_unavailable.
-	e.s.health.recs = map[string]*LauncherHealth{
+	e.s.healthState().recs = map[string]*LauncherHealth{
 		"linux-idle/codex": {Machine: "linux-idle", Launcher: "codex", State: healthFailing, Kind: errKindUsageLimit, Error: "usage limit reached", CheckedAt: time.Now()},
 	}
 	rec = e.doReq(http.MethodPost, "/api/v1/assistant/placement/"+todoID+"/assign", roleExtension, "sched-ext", `{"machine":"linux-idle","reason":"try broken launcher","version":1}`)
 	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "launcher_unavailable") {
 		t.Fatalf("unhealthy launcher assign = %d %s, want 422 launcher_unavailable", rec.Code, rec.Body.String())
 	}
-	e.s.health.recs = nil
+	e.s.healthState().recs = nil
 
 	// 4b. Missing target directory returns 422 directory_missing.
 	e.f.mu.Lock()
@@ -1066,7 +1066,7 @@ func TestPlacementFallbackChecksResolvedLauncherHealthAndPresence(t *testing.T) 
 		e := newPlacementTestEnv(t)
 		ctx := context.Background()
 		// pt.Launcher == "" resolves to claude; the lowest-load linux-idle has it failing.
-		e.s.health.recs = map[string]*LauncherHealth{"linux-idle/claude": failingUsageLimit("linux-idle", "claude")}
+		e.s.healthState().recs = map[string]*LauncherHealth{"linux-idle/claude": failingUsageLimit("linux-idle", "claude")}
 		planID := createFallbackPlan(t, e, queuedFallbackTask(t, nil))
 
 		e.s.sweepPendingPlacement(ctx)
@@ -1106,7 +1106,7 @@ func TestPlacementFallbackChecksResolvedLauncherHealthAndPresence(t *testing.T) 
 		e := newPlacementTestEnv(t)
 		ctx := context.Background()
 		saveTier(t, e.s, "dev", ModelTier{Launcher: "codex", Model: "m1"})
-		e.s.health.recs = map[string]*LauncherHealth{"linux-idle/codex": failingUsageLimit("linux-idle", "codex")}
+		e.s.healthState().recs = map[string]*LauncherHealth{"linux-idle/codex": failingUsageLimit("linux-idle", "codex")}
 		planID := createFallbackPlan(t, e, queuedFallbackTask(t, map[string]any{"tier": "dev"}))
 
 		e.s.sweepPendingPlacement(ctx)
@@ -1129,7 +1129,7 @@ func TestPlacementFallbackChecksResolvedLauncherHealthAndPresence(t *testing.T) 
 		})
 		// The default claude launcher fails on the lowest-load machine, but the tier's first candidate codex is fine:
 		// filtering the default launcher instead of the tier-resolved one would wrongly skip this machine.
-		e.s.health.recs = map[string]*LauncherHealth{"linux-idle/claude": failingUsageLimit("linux-idle", "claude")}
+		e.s.healthState().recs = map[string]*LauncherHealth{"linux-idle/claude": failingUsageLimit("linux-idle", "claude")}
 		planID := createFallbackPlan(t, e, queuedFallbackTask(t, map[string]any{"tier": "dev"}))
 
 		e.s.sweepPendingPlacement(ctx)
@@ -1172,7 +1172,7 @@ func TestPlacementFallbackChecksResolvedLauncherHealthAndPresence(t *testing.T) 
 		ctx := context.Background()
 		// The fake node answers a passing launchers.check, so launcherUnusableNow clears the stale record instead of
 		// requeuing a task this healthy machine can start.
-		e.s.health.recs = map[string]*LauncherHealth{"linux-idle/claude": failingOther("linux-idle", "claude")}
+		e.s.healthState().recs = map[string]*LauncherHealth{"linux-idle/claude": failingOther("linux-idle", "claude")}
 		_ = createFallbackPlan(t, e, queuedFallbackTask(t, nil))
 
 		e.s.sweepPendingPlacement(ctx)
@@ -1188,7 +1188,7 @@ func TestPlacementFallbackChecksResolvedLauncherHealthAndPresence(t *testing.T) 
 	t.Run("all machines unusable keeps the safe queue-and-retry behavior without starting", func(t *testing.T) {
 		e := newPlacementTestEnv(t)
 		ctx := context.Background()
-		e.s.health.recs = map[string]*LauncherHealth{
+		e.s.healthState().recs = map[string]*LauncherHealth{
 			"linux-idle/claude":  failingUsageLimit("linux-idle", "claude"),
 			"linux-heavy/claude": failingUsageLimit("linux-heavy", "claude"),
 		}
@@ -1222,7 +1222,7 @@ func TestPlacementAssignUnhealthyDefaultLauncherNamesResolvedLauncher(t *testing
 	planID := createFallbackPlan(t, e, queuedFallbackTask(t, nil))
 	p, _ := e.s.loadPlan(ctx, planID)
 	todoID := p.Tasks[0].TodoID
-	e.s.health.recs = map[string]*LauncherHealth{"linux-idle/claude": failingUsageLimit("linux-idle", "claude")}
+	e.s.healthState().recs = map[string]*LauncherHealth{"linux-idle/claude": failingUsageLimit("linux-idle", "claude")}
 
 	rec := e.doReq(http.MethodPost, "/api/v1/assistant/placement/"+todoID+"/assign", roleExtension, "sched-ext",
 		`{"machine":"linux-idle","reason":"unhealthy default","version":1}`)

@@ -135,8 +135,8 @@ func (h settingsHost) BroadcastLabsSeen(ctx context.Context, event assistantwire
 }
 
 func (h settingsHost) ReadTierProfiles(ctx context.Context) (int64, []assistantwire.ModelProfile, error) {
-	h.models.mu.Lock()
-	defer h.models.mu.Unlock()
+	h.lockModels()
+	defer h.unlockModels()
 	ps, err := h.modelProfilesLocked(ctx)
 	return ps.Revision, ps.Profiles, err
 }

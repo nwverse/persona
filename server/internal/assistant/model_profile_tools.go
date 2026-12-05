@@ -123,8 +123,8 @@ func (s *Service) toolModelProfileRemoval(ctx context.Context, call ToolCall, to
 }
 
 func (s *Service) prepareModelProfileRemoval(ctx context.Context, tool string) (modelProfileApproval, error) {
-	s.models.mu.Lock()
-	defer s.models.mu.Unlock()
+	s.lockModels()
+	defer s.unlockModels()
 	return s.modelProfileRemovalApprovalLocked(ctx, tool)
 }
 
@@ -165,7 +165,7 @@ func (s *Service) modelProfileRemovalApprovalLocked(ctx context.Context, tool st
 }
 
 func (s *Service) applyApprovedModelProfileRemoval(ctx context.Context, tool string, approved modelProfileApproval) (string, error) {
-	s.models.mu.Lock()
+	s.lockModels()
 	fresh, err := s.modelProfileRemovalApprovalLocked(ctx, tool)
 	if err == nil && fresh != approved {
 		err = approvalops.ErrStale
@@ -180,7 +180,7 @@ func (s *Service) applyApprovedModelProfileRemoval(ctx context.Context, tool str
 			changed, err = s.deactivateModelProfileLocked(ctx, by)
 		}
 	}
-	s.models.mu.Unlock()
+	s.unlockModels()
 	if err != nil {
 		return "", err
 	}
@@ -202,9 +202,9 @@ func (s *Service) applyApprovedModelProfileRemoval(ctx context.Context, tool str
 // modelProfileContext is the snapshot's model profile line: read outside the ordinary source cache so every turn
 // observes a switch, including a rollback to no profile, and a tier edited in the profile in use.
 func (s *Service) modelProfileContext(ctx context.Context) *prompts.SnapshotProfile {
-	s.models.mu.Lock() // the profiles and the state of one switch, not one from either side of it
+	s.lockModels() // the profiles and the state of one switch, not one from either side of it
 	p, active, err := s.activeModelProfile(ctx)
-	s.models.mu.Unlock()
+	s.unlockModels()
 	switch {
 	case err != nil:
 		return &prompts.SnapshotProfile{Unreadable: true}

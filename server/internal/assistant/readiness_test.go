@@ -164,8 +164,8 @@ func TestReadinessClaudeHealthMissWhileUpdating(t *testing.T) {
 	f.devices = []Device{{ID: "server", Name: "server", Online: true, Reachable: true, ClaudeVersion: "2.1.308"}}
 	record := LauncherHealth{Machine: "server", Launcher: "claude", State: healthFailing, Kind: classifyLauncherError("zsh:1: command not found: claude"),
 		Error: "zsh:1: command not found: claude", CheckedAt: time.Now(), Source: healthSourceCheck, Fails: 1, MissingFails: 1}
-	s.health.loaded = true
-	s.health.recs = map[string]*LauncherHealth{healthKey("server", "claude"): &record}
+	s.healthState().loaded = true
+	s.healthState().recs = map[string]*LauncherHealth{healthKey("server", "claude"): &record}
 	r := getReadiness(t, s, "", "")
 	if cl := readinessStep(t, r, StepClaude); cl.State != StepOK || r.Mode != ReadinessFull {
 		t.Fatalf("one miss: claude = %+v (%s)", cl, r.Mode)
@@ -726,8 +726,8 @@ func TestReadinessFailureOccurrence(t *testing.T) {
 	_, healthService, _ := readyMachine(t)
 	record := LauncherHealth{Machine: "server", Launcher: "claude", State: healthFailing, Kind: errKindUsageLimit,
 		Error: "API Error: 429", CheckedAt: time.Now().Add(-time.Minute), ResetsAt: &reset}
-	healthService.health.loaded = true
-	healthService.health.recs = map[string]*LauncherHealth{healthKey("server", "claude"): &record}
+	healthService.healthState().loaded = true
+	healthService.healthState().recs = map[string]*LauncherHealth{healthKey("server", "claude"): &record}
 	if got, want := occurrence(getReadiness(t, healthService, "", "")), reset.Format(time.RFC3339Nano); got != want {
 		t.Fatalf("health occurrence = %q, want reset window %q", got, want)
 	}
@@ -749,8 +749,8 @@ func TestReadinessFailureOccurrence(t *testing.T) {
 	beforeHealth := occurrence(getReadiness(t, turnService, "", ""))
 	settled := LauncherHealth{Machine: "server", Launcher: "claude", State: healthFailing, Kind: errKindUsageLimit,
 		Error: limitText, CheckedAt: firstAt.Add(time.Minute), ResetsAt: &turnReset}
-	turnService.health.loaded = true
-	turnService.health.recs = map[string]*LauncherHealth{healthKey("server", "claude"): &settled}
+	turnService.healthState().loaded = true
+	turnService.healthState().recs = map[string]*LauncherHealth{healthKey("server", "claude"): &settled}
 	if got := occurrence(getReadiness(t, turnService, "", "")); got != beforeHealth {
 		t.Fatalf("settling the same turn changed its occurrence from %q to %q", beforeHealth, got)
 	}
@@ -760,7 +760,7 @@ func TestReadinessFailureOccurrence(t *testing.T) {
 	laterTurnReset := turnReset.Add(time.Hour)
 	turn.TurnErrorResetsAt, turn.UpdatedAt = &laterTurnReset, firstAt.Add(time.Minute)
 	turnHub.setSessions("server", turn)
-	turnService.health.recs = nil
+	turnService.healthState().recs = nil
 	if got, want := occurrence(getReadiness(t, turnService, "", "")), firstAt.Add(time.Minute).Format(time.RFC3339Nano); got != want {
 		t.Fatalf("a later turn occurrence = %q, want %q", got, want)
 	}

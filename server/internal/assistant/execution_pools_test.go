@@ -418,9 +418,9 @@ func TestExecutionPoolStickyContinuesAndAdmissionCap(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	s.models.zshrcMu.Lock()
-	s.models.zshrc = nil
-	s.models.zshrcMu.Unlock()
+	s.modelsConfigState().zshrcMu.Lock()
+	s.modelsConfigState().zshrc = nil
+	s.modelsConfigState().zshrcMu.Unlock()
 	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/pools/auto-rt", `{
 		"name":"Auto Runtime Gateway",
 		"kind":"node",

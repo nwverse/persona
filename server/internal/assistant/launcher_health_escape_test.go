@@ -47,12 +47,12 @@ func TestHealthRecordsCleanStoredRecords(t *testing.T) {
 	s := newStorelessService(t, newFakeHub())
 	raw := "\x1b[31mError: upstream refused\x1b[0m\n"
 	reason := "\x1b[33mwhy it is blocked\x1b[0m\nsecond"
-	s.health.mu.Lock()
-	s.health.loaded = true // the record is already there: nothing to load from a store
-	s.health.recs = map[string]*LauncherHealth{
+	s.healthState().mu.Lock()
+	s.healthState().loaded = true // the record is already there: nothing to load from a store
+	s.healthState().recs = map[string]*LauncherHealth{
 		healthKey("dev", "work"): {Machine: "dev", Launcher: "work", State: healthBlocked, Kind: errKindOther, Error: raw, BlockedReason: reason},
 	}
-	s.health.mu.Unlock()
+	s.healthState().mu.Unlock()
 	got := s.healthRecords(context.Background(), "", "dev")
 	if len(got) != 1 {
 		t.Fatalf("records: %d", len(got))
@@ -66,7 +66,7 @@ func TestHealthRecordsCleanStoredRecords(t *testing.T) {
 	if one, _ := s.launcherHealth(context.Background(), "dev", "work"); one.Error != "Error: upstream refused" {
 		t.Fatalf("launcherHealth error = %q", one.Error)
 	}
-	stored := s.health.recs[healthKey("dev", "work")]
+	stored := s.healthState().recs[healthKey("dev", "work")]
 	if stored.Error != raw || stored.BlockedReason != reason {
 		t.Fatalf("the stored record was changed: %+v", stored)
 	}

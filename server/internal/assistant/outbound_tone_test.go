@@ -415,19 +415,19 @@ func TestOutboundToneAdaptAvailabilityAndCircuitBreaker(t *testing.T) {
 			t.Fatal(err)
 		}
 		key := purposeHealthKey{Purpose: outboundTonePurpose, Provider: "launcher.claude", Model: "sonnet"}
-		s.purposeHealth.mu.Lock()
-		s.purposeHealth.entries = map[purposeHealthKey]*purposeHealthEntry{
+		s.purposeHealthState().mu.Lock()
+		s.purposeHealthState().entries = map[purposeHealthKey]*purposeHealthEntry{
 			key: {state: assistantwire.PurposeCircuitOpen, openUntil: time.Now().Add(-time.Minute)},
 		}
-		s.purposeHealth.mu.Unlock()
+		s.purposeHealthState().mu.Unlock()
 
 		rec, out := postToneAdapt(t, s, payload, fullHeaders)
 		if rec.Code != http.StatusServiceUnavailable || out["code"] != assistantwire.CodeToneAdaptUnavailable {
 			t.Fatalf("status=%d out=%v, want 503 %s", rec.Code, out, assistantwire.CodeToneAdaptUnavailable)
 		}
-		s.purposeHealth.mu.Lock()
-		leaked := s.purposeHealth.entries[key].probing
-		s.purposeHealth.mu.Unlock()
+		s.purposeHealthState().mu.Lock()
+		leaked := s.purposeHealthState().entries[key].probing
+		s.purposeHealthState().mu.Unlock()
 		if leaked {
 			t.Fatal("leaked half-open probe for CLI launcher binding")
 		}
@@ -467,15 +467,15 @@ func TestOutboundToneAdaptAvailabilityAndCircuitBreaker(t *testing.T) {
 		}
 
 		key := purposeHealthKey{Purpose: outboundTonePurpose, Provider: "launcher.tone-primary", Model: "primary-model"}
-		s.purposeHealth.mu.Lock()
-		s.purposeHealth.entries = map[purposeHealthKey]*purposeHealthEntry{
+		s.purposeHealthState().mu.Lock()
+		s.purposeHealthState().entries = map[purposeHealthKey]*purposeHealthEntry{
 			key: {
 				ring:      make([]bool, purposeCircuitWindow),
 				state:     assistantwire.PurposeCircuitOpen,
 				openUntil: time.Now().Add(10 * time.Minute),
 			},
 		}
-		s.purposeHealth.mu.Unlock()
+		s.purposeHealthState().mu.Unlock()
 
 		rec, out := postToneAdapt(t, s, payload, fullHeaders)
 		if rec.Code != http.StatusServiceUnavailable || out["code"] != assistantwire.CodeToneAdaptUnavailable {
@@ -523,15 +523,15 @@ func TestOutboundToneAdaptAvailabilityAndCircuitBreaker(t *testing.T) {
 		}
 
 		key := purposeHealthKey{Purpose: outboundTonePurpose, Provider: "launcher.tone-primary", Model: "primary-model"}
-		s.purposeHealth.mu.Lock()
-		s.purposeHealth.entries = map[purposeHealthKey]*purposeHealthEntry{
+		s.purposeHealthState().mu.Lock()
+		s.purposeHealthState().entries = map[purposeHealthKey]*purposeHealthEntry{
 			key: {
 				ring:      make([]bool, purposeCircuitWindow),
 				state:     assistantwire.PurposeCircuitOpen,
 				openUntil: time.Now().Add(10 * time.Minute),
 			},
 		}
-		s.purposeHealth.mu.Unlock()
+		s.purposeHealthState().mu.Unlock()
 
 		rec, out := postToneAdapt(t, s, payload, fullHeaders)
 		if rec.Code != http.StatusOK || out["text"] != "I will send it shortly." {

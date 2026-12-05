@@ -87,9 +87,9 @@ func (s *Service) orphanTaskRecordLocked(ctx context.Context, id string) (modelR
 }
 
 func (s *Service) prepareOrphanTaskClear(ctx context.Context, id string) (*ownChange, error) {
-	s.models.mu.Lock()
+	s.lockModels()
 	record, err := s.orphanTaskRecordLocked(ctx, id)
-	s.models.mu.Unlock()
+	s.unlockModels()
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +100,7 @@ func (s *Service) prepareOrphanTaskClear(ctx context.Context, id string) (*ownCh
 			"task": id, "before": modelGroupCardBinding(l, record.Binding),
 			"after": i18n.T(l, "assistant-settings_tool.orphan_task_inherit")})
 	}, apply: func(ctx context.Context) (string, error) {
-		s.models.mu.Lock()
+		s.lockModels()
 		current, err := s.orphanTaskRecordLocked(ctx, id)
 		if err == nil && (current.Revision != revision || current.Binding != record.Binding) {
 			err = fmt.Errorf("the orphaned task override changed after the card was shown: %w", approvalops.ErrStale)
@@ -108,7 +108,7 @@ func (s *Service) prepareOrphanTaskClear(ctx context.Context, id string) (*ownCh
 		if err == nil {
 			err = s.saveModelRecord(ctx, id, revision, ModelBinding{})
 		}
-		s.models.mu.Unlock()
+		s.unlockModels()
 		if err != nil {
 			return "", err
 		}

@@ -741,9 +741,9 @@ func TestIssue11075DirectAPIHeadersSendThrough(t *testing.T) {
 			s, _, _ := modelService(t)
 			devs := &viaDevs{}
 			waitFor(t, "the launcher refresh", func() bool {
-				s.models.zshrcMu.Lock()
-				defer s.models.zshrcMu.Unlock()
-				return !s.models.zshrcRefreshing
+				s.modelsConfigState().zshrcMu.Lock()
+				defer s.modelsConfigState().zshrcMu.Unlock()
+				return !s.modelsConfigState().zshrcRefreshing
 			})
 			s.devs = devs
 			t.Cleanup(func() { s.devs = nil })

@@ -727,10 +727,10 @@ func TestCatalogHydratesNativeModelsAndAssistantPurpose(t *testing.T) {
 	ctx := context.Background()
 	f.devices = []Device{{ID: "server", Name: "Mac Studio", Online: true, Reachable: true, ClaudeVersion: "2.1.0"}}
 	setSeen := func(ls []proto.Launcher) {
-		s.models.zshrcMu.Lock()
-		s.models.zshrc = map[string][]proto.Launcher{"server": ls}
-		s.models.zshrcSync = map[string]LauncherSync{"server": {Machine: "server", Name: "Mac Studio"}}
-		s.models.zshrcMu.Unlock()
+		s.modelsConfigState().zshrcMu.Lock()
+		s.modelsConfigState().zshrc = map[string][]proto.Launcher{"server": ls}
+		s.modelsConfigState().zshrcSync = map[string]LauncherSync{"server": {Machine: "server", Name: "Mac Studio"}}
+		s.modelsConfigState().zshrcMu.Unlock()
 	}
 	setSeen([]proto.Launcher{
 		{Name: "claude", Agent: "claude", Assistant: true},
@@ -995,9 +995,9 @@ func TestExecutionRecommendationsRespectOwnServiceSkip(t *testing.T) {
 		for _, own := range []proto.OwnServiceState{{Known: true, Own: true}, {Known: true}, {}} {
 			l := proto.ManagedLauncher{Name: "gw", OwnService: setting, OpusModel: model, Models: []proto.ProviderModel{{ID: model}}}
 			putLaunchers(t, s, storedLauncher{ManagedLauncher: l})
-			s.models.ownMu.Lock()
-			s.models.own = map[string]ownSeen{"server/claude": {st: own, at: time.Now()}}
-			s.models.ownMu.Unlock()
+			s.modelsConfigState().ownMu.Lock()
+			s.modelsConfigState().own = map[string]ownSeen{"server/claude": {st: own, at: time.Now()}}
+			s.modelsConfigState().ownMu.Unlock()
 			d := s.execDeclFor(ctx, "assistant")
 			recommended := func(machine string) bool {
 				return slices.ContainsFunc(d.verdicts(machine, i18n.Lang("en")), func(v proto.CombinationVerdict) bool {
@@ -1049,20 +1049,20 @@ func TestNativeClaudeChannelFromClaudeVersion(t *testing.T) {
 			{Name: "claude", Agent: "claude", Model: "claude-sonnet-4-6"},
 		},
 	}
-	s.models.zshrcMu.Lock()
-	s.models.zshrc = map[string][]proto.Launcher{
+	s.modelsConfigState().zshrcMu.Lock()
+	s.modelsConfigState().zshrc = map[string][]proto.Launcher{
 		"box-alias":        f.zshrc["box-alias"],
 		"box-no-version":   f.zshrc["box-no-version"],
 		"box-empty-synced": {},
 		"box-listed":       f.zshrc["box-listed"],
 	}
-	s.models.zshrcSync = map[string]LauncherSync{
+	s.modelsConfigState().zshrcSync = map[string]LauncherSync{
 		"box-alias":        {Machine: "box-alias", Name: "Workstation", State: "ok", SyncedAt: &now},
 		"box-no-version":   {Machine: "box-no-version", Name: "No Claude", State: "ok", SyncedAt: &now},
 		"box-empty-synced": {Machine: "box-empty-synced", Name: "Fresh Synced", State: "ok", SyncedAt: &now},
 		"box-listed":       {Machine: "box-listed", Name: "Plain Listed", State: "ok", SyncedAt: &now},
 	}
-	s.models.zshrcMu.Unlock()
+	s.modelsConfigState().zshrcMu.Unlock()
 
 	f.answerNode(assistantwire.DeviceLaunchersModels, func(machine string, raw json.RawMessage) (any, error) {
 		var req struct{ Name string }
@@ -1210,14 +1210,14 @@ func TestNativeClaudeAbsentWithoutClaudeVersion(t *testing.T) {
 	f.devices = []Device{
 		{ID: "box", Name: "Workstation", Online: true, Reachable: true},
 	}
-	s.models.zshrcMu.Lock()
-	s.models.zshrc = map[string][]proto.Launcher{
+	s.modelsConfigState().zshrcMu.Lock()
+	s.modelsConfigState().zshrc = map[string][]proto.Launcher{
 		"box": {{Name: "work-claude", BaseURL: "https://gw.example.com", Source: "zshrc"}},
 	}
-	s.models.zshrcSync = map[string]LauncherSync{
+	s.modelsConfigState().zshrcSync = map[string]LauncherSync{
 		"box": {Machine: "box", Name: "Workstation", State: "ok", SyncedAt: &now},
 	}
-	s.models.zshrcMu.Unlock()
+	s.modelsConfigState().zshrcMu.Unlock()
 
 	d := s.execDecl(ctx)
 	if _, ok := d.channels[proto.NativeChannel("claude")]; ok {
@@ -1241,14 +1241,14 @@ func TestWithBindingTurnPlainClaudeWithShellAliasOnly(t *testing.T) {
 	f.devices = []Device{
 		{ID: "box", Name: "Workstation", Online: true, Reachable: true, ClaudeVersion: "2.1.322"},
 	}
-	s.models.zshrcMu.Lock()
-	s.models.zshrc = map[string][]proto.Launcher{
+	s.modelsConfigState().zshrcMu.Lock()
+	s.modelsConfigState().zshrc = map[string][]proto.Launcher{
 		"box": {{Name: "work-claude", BaseURL: "https://gw.example.com", Source: "zshrc"}},
 	}
-	s.models.zshrcSync = map[string]LauncherSync{
+	s.modelsConfigState().zshrcSync = map[string]LauncherSync{
 		"box": {Machine: "box", Name: "Workstation", State: "ok", SyncedAt: &now},
 	}
-	s.models.zshrcMu.Unlock()
+	s.modelsConfigState().zshrcMu.Unlock()
 
 	params := map[string]any{}
 	s.withBindingTurn(ctx, params, "claude", "", "")

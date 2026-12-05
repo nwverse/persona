@@ -70,7 +70,7 @@ func a2aExecFixture(t *testing.T) (*Service, *a2aExecTestHub, *memA2AStore) {
 		},
 	}
 	s := New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)})
-	s.discoveredAllowAll = true
+	s.allowAllDiscovered(true)
 	return s, h, st
 }
 
@@ -440,9 +440,9 @@ func TestA2ALaunchAndDispatchStartExecutable(t *testing.T) {
 			name:     "runtime launcher from last-seen snapshot (Paseo)",
 			launcher: "codex-cpa",
 			setup: func(_ *testing.T, s *Service, _ *a2aExecTestHub) context.Context {
-				s.models.zshrcMu.Lock()
-				s.models.zshrc = map[string][]proto.Launcher{"box": {{Name: "codex-cpa", Agent: "codex", Source: proto.EnginePaseo}}}
-				s.models.zshrcMu.Unlock()
+				s.modelsConfigState().zshrcMu.Lock()
+				s.modelsConfigState().zshrc = map[string][]proto.Launcher{"box": {{Name: "codex-cpa", Agent: "codex", Source: proto.EnginePaseo}}}
+				s.modelsConfigState().zshrcMu.Unlock()
 				return t.Context()
 			},
 			wantExec: false, wantInfo: false,

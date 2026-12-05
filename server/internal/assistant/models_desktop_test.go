@@ -230,9 +230,9 @@ func TestDesktopAppDefaultOnAnUnreadableList(t *testing.T) {
 	delete(f.zshrc, "mac")
 	f.launcherList = nil // mac's live list can't be read
 	f.mu.Unlock()
-	s.models.zshrcMu.Lock()
-	s.models.zshrc = map[string][]proto.Launcher{"mac": {{Name: claudeDesktopLauncher, Source: proto.SourceClaudeDesktop, Agent: "claude"}}}
-	s.models.zshrcMu.Unlock()
+	s.modelsConfigState().zshrcMu.Lock()
+	s.modelsConfigState().zshrc = map[string][]proto.Launcher{"mac": {{Name: claudeDesktopLauncher, Source: proto.SourceClaudeDesktop, Agent: "claude"}}}
+	s.modelsConfigState().zshrcMu.Unlock()
 
 	params, err := s.AgentStartParams(ctx, AgentStartParams{MachineID: "mac", Params: map[string]any{"cwd": "", "launcher": ""}})
 	if err != nil || params["launcher"] != claudeDesktopLauncher {

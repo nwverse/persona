@@ -106,17 +106,17 @@ func limitFallbackState(t *testing.T, s *Service) conversationSwitchState {
 // setLimitHealth records that launcher on "server" stopped on a usage limit resetting at reset, as launcher health
 // would after a check.
 func setLimitHealth(s *Service, launcher string, reset time.Time) {
-	s.health.mu.Lock()
-	defer s.health.mu.Unlock()
+	s.healthState().mu.Lock()
+	defer s.healthState().mu.Unlock()
 	s.healthLoadLocked(context.Background())
-	s.health.recs[healthKey("server", launcher)] = &LauncherHealth{Machine: "server", Launcher: launcher, State: healthFailing,
+	s.healthState().recs[healthKey("server", launcher)] = &LauncherHealth{Machine: "server", Launcher: launcher, State: healthFailing,
 		Kind: errKindUsageLimit, ResetsAt: &reset, CheckedAt: time.Now()}
 }
 
 func clearLimitHealth(s *Service, launcher string) {
-	s.health.mu.Lock()
-	defer s.health.mu.Unlock()
-	delete(s.health.recs, healthKey("server", launcher))
+	s.healthState().mu.Lock()
+	defer s.healthState().mu.Unlock()
+	delete(s.healthState().recs, healthKey("server", launcher))
 }
 
 // forceLimitRestoreDue moves fallback batch id's restore time into the past, as the reset passing would.

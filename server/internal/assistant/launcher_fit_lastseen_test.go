@@ -25,9 +25,9 @@ func TestTaskOnSlowListUsesLastSeenAgent(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s, f := readonlyTaskService(t)
 				f.launcherList = nil // the live list can't be read
-				s.models.zshrcMu.Lock()
-				s.models.zshrc = map[string][]proto.Launcher{"box": {{Name: tc.name, Agent: tc.agent, Source: "path"}}}
-				s.models.zshrcMu.Unlock()
+				s.modelsConfigState().zshrcMu.Lock()
+				s.modelsConfigState().zshrc = map[string][]proto.Launcher{"box": {{Name: tc.name, Agent: tc.agent, Source: "path"}}}
+				s.modelsConfigState().zshrcMu.Unlock()
 				task := readonlyTestTask("plan")
 				task.Launcher = tc.name
 				if _, err := s.toolTaskPlan(context.Background(), "slow-chat", readonlyTaskArgs(t, task)); err != nil {
@@ -45,9 +45,9 @@ func TestTaskOnSlowListUsesLastSeenAgent(t *testing.T) {
 // Nothing is guessed when the snapshot does not name the launcher either.
 func TestLastSeenAgentUnknownLauncher(t *testing.T) {
 	s, _ := readonlyTaskService(t)
-	s.models.zshrcMu.Lock()
-	s.models.zshrc = map[string][]proto.Launcher{"box": {{Name: "relay"}}}
-	s.models.zshrcMu.Unlock()
+	s.modelsConfigState().zshrcMu.Lock()
+	s.modelsConfigState().zshrc = map[string][]proto.Launcher{"box": {{Name: "relay"}}}
+	s.modelsConfigState().zshrcMu.Unlock()
 	if got := s.lastSeenAgent(context.Background(), "box", "other"); got != (startAgent{}) {
 		t.Fatalf("lastSeenAgent(other) = %+v, want nothing", got)
 	}

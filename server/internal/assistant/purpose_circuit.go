@@ -610,6 +610,11 @@ func (b *purposeHealthBook) isTripped(key purposeHealthKey) bool {
 	return e != nil && (e.state == assistantwire.PurposeCircuitOpen || e.state == assistantwire.PurposeCircuitHalfOpen)
 }
 
+// purposeHealthSnapshots are every API purpose's circuit as it stands (the self-check reads them).
+func (s *Service) purposeHealthSnapshots() []assistantwire.PurposeModelHealth {
+	return s.purposeHealth.snapshots("")
+}
+
 func (b *purposeHealthBook) snapshots(purposeFilter string) []assistantwire.PurposeModelHealth {
 	b.mu.Lock()
 	out := make([]assistantwire.PurposeModelHealth, 0, len(b.entries))

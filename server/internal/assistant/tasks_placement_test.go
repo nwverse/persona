@@ -409,9 +409,9 @@ func TestFixedTaskRechecksAStaleRecordBeforeRefusing(t *testing.T) {
 	}
 
 	delete(f.checks, "l4/work") // the launcher works now; the record is what is stale
-	s.health.mu.Lock()
-	delete(s.health.recheckAt, healthKey("l4", "work"))
-	s.health.mu.Unlock()
+	s.healthState().mu.Lock()
+	delete(s.healthState().recheckAt, healthKey("l4", "work"))
+	s.healthState().mu.Unlock()
 	mid, _, err := s.startTaskAgent(ctx, &PlanTask{Machine: "l4", Cwd: "/work", Launcher: "work", MachinePolicy: machineFixed}, false)
 	if err != nil || mid != "l4" {
 		t.Fatalf("stale record refused the start: %s, %v", mid, err)

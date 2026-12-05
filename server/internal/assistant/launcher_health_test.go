@@ -470,9 +470,9 @@ func TestLauncherHealthRepairAgent(t *testing.T) {
 		if healthState(s, "l4", "work").State != healthRepairing {
 			t.Fatal("followed too early")
 		}
-		s.health.mu.Lock()
-		s.health.repairs["l4"].StartedAt = time.Now().Add(-3 * time.Minute)
-		s.health.mu.Unlock()
+		s.healthState().mu.Lock()
+		s.healthState().repairs["l4"].StartedAt = time.Now().Add(-3 * time.Minute)
+		s.healthState().mu.Unlock()
 		s.followRepairs(ctx, s.healthConfig(ctx))
 		if healthState(s, "l4", "work").State != healthRepairing {
 			t.Fatal("followed while it works")
@@ -491,8 +491,8 @@ func TestLauncherHealthRepairAgent(t *testing.T) {
 		if !fixed && (r.State != healthBlocked || !strings.Contains(r.BlockedReason, "reconfigured the gateway")) {
 			t.Fatalf("not fixed: %+v", r)
 		}
-		if len(s.health.repairs) != 0 || len(f.pushes) != 0 {
-			t.Fatalf("repairs left %v, pushes %v", s.health.repairs, f.pushes)
+		if len(s.healthState().repairs) != 0 || len(f.pushes) != 0 {
+			t.Fatalf("repairs left %v, pushes %v", s.healthState().repairs, f.pushes)
 		}
 	}
 }
@@ -657,9 +657,9 @@ func TestLauncherHealthRecheckThrottleAndFailure(t *testing.T) {
 	f.mu.Lock()
 	delete(f.sessions, "l4")
 	f.mu.Unlock()
-	s.health.mu.Lock()
-	delete(s.health.recheckAt, healthKey("l4", "work"))
-	s.health.mu.Unlock()
+	s.healthState().mu.Lock()
+	delete(s.healthState().recheckAt, healthKey("l4", "work"))
+	s.healthState().mu.Unlock()
 	if _, got, checked := s.recheckLauncherNow(ctx, "l4", "work"); !checked || got {
 		t.Fatalf("want no answer from the gone machine, got checked=%v got=%v", checked, got)
 	}
@@ -724,9 +724,9 @@ func TestLauncherHealthRecheckSingleFlight(t *testing.T) {
 	}()
 	<-entered
 	waitFor(t, "the in-flight probe", func() bool {
-		s.health.mu.Lock()
-		n := len(s.health.recheck)
-		s.health.mu.Unlock()
+		s.healthState().mu.Lock()
+		n := len(s.healthState().recheck)
+		s.healthState().mu.Unlock()
 		return n == 1
 	})
 	wg.Add(1)
@@ -738,10 +738,10 @@ func TestLauncherHealthRecheckSingleFlight(t *testing.T) {
 	// Both callers must be parked in recheckLauncherNow before the probe is allowed to finish, or the second one
 	// could arrive after the cleanup and take the throttle branch instead of joining the probe.
 	waitFor(t, "the second caller to join the probe", func() bool {
-		s.health.mu.Lock()
-		rc := s.health.recheck[healthKey("l4", "work")]
+		s.healthState().mu.Lock()
+		rc := s.healthState().recheck[healthKey("l4", "work")]
 		joined := rc != nil && rc.waiters >= 1
-		s.health.mu.Unlock()
+		s.healthState().mu.Unlock()
 		return joined
 	})
 	close(release)
@@ -752,9 +752,9 @@ func TestLauncherHealthRecheckSingleFlight(t *testing.T) {
 			t.Fatalf("caller %d got %+v", i, a)
 		}
 	}
-	s.health.mu.Lock()
-	left := len(s.health.recheck)
-	s.health.mu.Unlock()
+	s.healthState().mu.Lock()
+	left := len(s.healthState().recheck)
+	s.healthState().mu.Unlock()
 	if left != 0 {
 		t.Fatalf("in-flight entries left: %d", left)
 	}
@@ -1155,7 +1155,7 @@ func TestMultiProtocolChannelEndpointsAndInstalledRuntimeFiltering(t *testing.T)
 	if err := s.putSetting(ctx, execChannelsKey, catalog); err != nil {
 		t.Fatal(err)
 	}
-	s.execChannels.set(catalog)
+	s.execChannelState().set(catalog)
 
 	// Trigger POST /api/v1/execution/health/check for channel=relay on worker.
 	raw := postJSON(t, s, "/api/v1/execution/health/check?machine=worker&channel=relay")

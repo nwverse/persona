@@ -140,9 +140,9 @@ func TestUsageLimitRuleBareFailureKeepsEarlyRecovery(t *testing.T) {
 
 func expireRecheckThrottle(s *Service, machine string) {
 	editHealth(s, machine, "work", func(r *LauncherHealth) { r.CheckedAt = time.Now().Add(-healthRecheckThrottle - time.Second) })
-	s.health.mu.Lock()
-	s.health.recheckAt[healthKey(machine, "work")] = time.Now().Add(-healthRecheckThrottle - time.Second)
-	s.health.mu.Unlock()
+	s.healthState().mu.Lock()
+	s.healthState().recheckAt[healthKey(machine, "work")] = time.Now().Add(-healthRecheckThrottle - time.Second)
+	s.healthState().mu.Unlock()
 }
 
 // A limit with a known reset: quota that came back is found and cleared early; quota still used up keeps refusing.
@@ -609,11 +609,11 @@ func TestUsageLimitRuleUnknownResetTurnLifetime(t *testing.T) {
 		settle := func(sid string) LauncherHealth {
 			t.Helper()
 			target := s.resolveHealthTarget(ctx, "l4", "work")
-			s.health.mu.Lock()
-			if r, _ := s.health.recordFor("l4", "work", target); r != nil {
+			s.healthState().mu.Lock()
+			if r, _ := s.healthState().recordFor("l4", "work", target); r != nil {
 				r.State = healthOK // the limit before is over: the turn starts a record of its own
 			}
-			s.health.mu.Unlock()
+			s.healthState().mu.Unlock()
 			s.launcherLimitTurnSettled(ctx, "l4", sid)
 			return healthState(s, "l4", "work")
 		}

@@ -1473,14 +1473,14 @@ func newPlacementTestEnv(t *testing.T) *placementTestEnv {
 		Logf:  func(string, ...any) {},
 	})
 	env.s = s
-	s.discoveredAllowAll = true
+	s.allowAllDiscovered(true)
 	t.Cleanup(func() {
 		waitFor(t, "task starts settle", func() bool { return s.taskStarting.Load() == 0 })
 	})
 	s.devs = d
-	s.health.loaded = true
-	s.health.recheck = map[string]*healthRecheck{}
-	s.health.recheckAt = map[string]time.Time{}
+	s.healthState().loaded = true
+	s.healthState().recheck = map[string]*healthRecheck{}
+	s.healthState().recheckAt = map[string]time.Time{}
 	on := true
 	s.admission.cached = &AdmissionSettings{Enabled: &on}
 	s.admission.at = time.Now()

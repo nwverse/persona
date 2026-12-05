@@ -99,8 +99,8 @@ func TestMachineResourcesSummaryFieldsAndPrivacy(t *testing.T) {
 
 	s := newTestService(t, f)
 	s.devs = d
-	s.health.loaded = true
-	s.health.recs = map[string]*LauncherHealth{
+	s.healthState().loaded = true
+	s.healthState().recs = map[string]*LauncherHealth{
 		"worker-a/codex":  {Machine: "worker-a", Launcher: "codex", State: healthFailing, Error: "secret oauth error token", CheckedAt: time.Now()},
 		"worker-a/claude": {Machine: "worker-a", Launcher: "claude", State: healthFailing, Error: "rate limited", CheckedAt: time.Now()},
 		"worker-a/old":    {Machine: "worker-a", Launcher: "old", State: healthFailing, CheckedAt: time.Now().Add(-24 * time.Hour)},

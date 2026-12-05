@@ -445,9 +445,9 @@ func TestTaskHandoffLastSeenLauncherRetainsSource(t *testing.T) {
 		t.Run(source, func(t *testing.T) {
 			s, f, h := taskHandoffTestFixture(t, "codex")
 			f.launcherList = nil
-			s.models.zshrcMu.Lock()
-			s.models.zshrc = map[string][]proto.Launcher{"box": {{Name: "test-runner", Agent: "codex", Source: source}}}
-			s.models.zshrcMu.Unlock()
+			s.modelsConfigState().zshrcMu.Lock()
+			s.modelsConfigState().zshrc = map[string][]proto.Launcher{"box": {{Name: "test-runner", Agent: "codex", Source: source}}}
+			s.modelsConfigState().zshrcMu.Unlock()
 			prompt := taskHandoffTestStart(t, s, f, "agent_start")
 			if (source == "path") != (taskHandoffTestExecutable(t, prompt) == h.info["box"].Executable) ||
 				(source == "paseo") != strings.Contains(prompt, "use `task_spawn`") {

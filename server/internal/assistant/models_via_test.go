@@ -56,9 +56,9 @@ func TestAPIConnectionSendsThroughAComputer(t *testing.T) {
 	// the lock it ends under, before s.devs is changed.
 	settle := func() {
 		waitFor(t, "the launcher refresh", func() bool {
-			s.models.zshrcMu.Lock()
-			defer s.models.zshrcMu.Unlock()
-			return !s.models.zshrcRefreshing
+			s.modelsConfigState().zshrcMu.Lock()
+			defer s.modelsConfigState().zshrcMu.Unlock()
+			return !s.modelsConfigState().zshrcRefreshing
 		})
 	}
 	save := func(method, path string, body map[string]any) (int, string) {

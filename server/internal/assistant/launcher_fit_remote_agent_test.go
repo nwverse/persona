@@ -31,7 +31,7 @@ func TestLauncherReplacementSkipsRemoteAgentLaunchers(t *testing.T) {
 // discovered agy wrapper, the row is shown only once the user turns it on; the test turns everything on.)
 func TestLauncherViewsKeepRemoteAgentOutOfModelRuns(t *testing.T) {
 	s, _ := discoveredTestService(t)
-	s.discoveredAllowAll = true
+	s.allowAllDiscovered(true)
 	zshrc := []zshrcLaunchers{{MachineID: "box-a", Launchers: []proto.Launcher{
 		{Name: "agy", Source: "zshrc", Agent: "agy", DisplayName: "Antigravity CLI"},
 		{Name: "agy-remote-cli", Source: "zshrc", Agent: "agy", DisplayName: "Antigravity CLI (remote)", RemoteAgent: true},

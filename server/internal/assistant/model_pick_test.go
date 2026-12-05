@@ -1015,7 +1015,7 @@ func TestModelPickErrorsAreTranslated(t *testing.T) {
 	}
 	st := s.store().(*memStore)
 	st.FailKey(modelPicksKey, errors.New("database down"))
-	s.modelPicks = modelPickBook{}
+	*s.modelPickState() = modelPickBook{}
 	if r := appRequest(t, s, "PUT", "/api/v1/assistant/conversations/main/model", `{"launcher":"claude"}`, "zh-Hans"); r.Code != http.StatusInternalServerError || !strings.Contains(r.Body.String(), "模型") {
 		t.Fatalf("unreadable book: %d %s", r.Code, r.Body.String())
 	}
@@ -1173,9 +1173,9 @@ type writeWatch struct {
 
 func (h *writeWatch) Snapshot(ctx context.Context, snap Snapshot) (SnapshotResult, error) {
 	if h.s != nil {
-		free := h.s.modelPicks.write.TryLock()
+		free := h.s.modelPickState().write.TryLock()
 		if free {
-			h.s.modelPicks.write.Unlock()
+			h.s.modelPickState().write.Unlock()
 		}
 		h.fakeHub.mu.Lock()
 		h.held = append(h.held, !free)

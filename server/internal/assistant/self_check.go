@@ -276,7 +276,7 @@ func (s *Service) collectSelfCheckPurposes(ctx context.Context, until time.Time,
 	byPurpose := map[string]assistantwire.SelfCheckPurposeFailure{}
 	liveHealthy := map[string]bool{}
 
-	for _, snap := range s.purposeHealth.snapshots("") {
+	for _, snap := range s.purposeHealthSnapshots() {
 		if snap.State == assistantwire.PurposeCircuitClosed && snap.WindowCalls >= purposeCircuitMinSamples && snap.WindowFailures == 0 {
 			liveHealthy[snap.Purpose] = true
 			continue

@@ -40,7 +40,7 @@ func holdLaunchers(t *testing.T, s *Service, f *fakeHub) (release func()) {
 	f.mu.Lock()
 	f.launcherGate = gate
 	f.mu.Unlock()
-	s.models.launcherLists.Invalidate("")
+	s.modelsConfigState().launcherLists.Invalidate("")
 	var once sync.Once
 	release = func() { once.Do(func() { close(gate) }) }
 	t.Cleanup(release)

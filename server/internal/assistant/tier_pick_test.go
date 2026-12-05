@@ -230,16 +230,16 @@ func TestTierCandidatesFilterInOrder(t *testing.T) {
 		t.Fatalf("none usable: %+v", pick)
 	}
 	// The ranker (#14701) may take another usable one, never an unusable or unlisted one.
-	s.tierRank = func(_ context.Context, in tierRankInput) (int, string, bool) { return 0, "score", true }
+	s.setTierRank(func(_ context.Context, in tierRankInput) (int, string, bool) { return 0, "score", true })
 	if pick, _ = s.pickTierCandidate(ctx, "dev", tierFacts{Machine: "server"}); pick.Candidate != 2 {
 		t.Fatalf("the ranker took an unusable candidate: %+v", pick)
 	}
-	s.tierRank = func(_ context.Context, in tierRankInput) (int, string, bool) { return 2, "score", true }
+	s.setTierRank(func(_ context.Context, in tierRankInput) (int, string, bool) { return 2, "score", true })
 	s.recordStartSuccess(ctx, "server", "fast")
 	if pick, _ = s.pickTierCandidate(ctx, "dev", tierFacts{Machine: "server"}); pick.Candidate != 2 || pick.Reason != "score" {
 		t.Fatalf("the ranker's pick: %+v", pick)
 	}
-	s.tierRank = nil
+	s.setTierRank(nil)
 	// The start-defaults source and the New Agent form take the same first usable candidate.
 	got, err := s.candidateSource().candidates(ctx, "server", []string{"dev", "none"})
 	if err != nil || !got["dev"].Available || got["dev"].Launcher != "fast" || got["none"].Available || got["none"].Launcher != "gone" {

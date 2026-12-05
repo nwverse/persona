@@ -241,8 +241,8 @@ func TestLauncherImportToolCommitFailuresAreSpecificRedactedAndUnlocked(t *testi
 			}
 			unlocked := make(chan struct{})
 			go func() {
-				s.models.mu.Lock()
-				s.models.mu.Unlock()
+				s.lockModels()
+				s.unlockModels()
 				close(unlocked)
 			}()
 			select {

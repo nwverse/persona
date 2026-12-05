@@ -25,9 +25,9 @@ func TestAGYManualQuotaBypassesCooldownAndDebouncesBothSurfaces(t *testing.T) {
 	if n := checkedCount(f, "l4/agy"); n != 1 {
 		t.Fatalf("30-second duplicate checks: %d", n)
 	}
-	s.health.mu.Lock()
-	s.health.manualQuota[healthKey("l4", "agy")].at = time.Now().Add(-31 * time.Second)
-	s.health.mu.Unlock()
+	s.healthState().mu.Lock()
+	s.healthState().manualQuota[healthKey("l4", "agy")].at = time.Now().Add(-31 * time.Second)
+	s.healthState().mu.Unlock()
 	postJSON(t, s, "/api/v1/launchers/health/quota/check?machine=l4&launcher=agy")
 	if n := checkedCount(f, "l4/agy"); n != 2 {
 		t.Fatalf("manual check not enabled after debounce: %d", n)

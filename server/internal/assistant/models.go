@@ -143,6 +143,16 @@ func agentsOverride(id string) bool { return id == purposeAgent || id == purpose
 
 const purposeMain = "assistant.main"
 
+// lockModels takes the model configuration's lock (models.mu): the settings tool's model entries, the entity graph and
+// the schedule's model edits hold it while they read and write the configuration with the models' Locked methods.
+func (s *Service) lockModels() { s.models.mu.Lock() }
+
+// unlockModels releases lockModels.
+func (s *Service) unlockModels() { s.models.mu.Unlock() }
+
+// setModelsSecret is the key the models seal launcher keys and derive channel key fingerprints with (secret.key).
+func (s *Service) setModelsSecret(k *secretkey.Box) { s.models.secret = k }
+
 // settingsView is what the models read of the assistant's settings (the root's Settings, in effect): the root fills it
 // (modelSettings).
 type settingsView struct {

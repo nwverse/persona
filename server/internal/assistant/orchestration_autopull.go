@@ -612,20 +612,7 @@ func (s *Service) autopullUsageLimitActive(ctx context.Context, now time.Time, s
 		}
 	}
 
-	b := &s.health
-	b.mu.Lock()
-	s.healthLoadLocked(ctx)
-	recs := make([]LauncherHealth, 0, len(b.recs))
-	for _, r := range b.recs {
-		if r != nil {
-			recs = append(recs, *r)
-		}
-	}
-	limits := make([]accountQuotaLimit, 0, len(b.quotaLimits))
-	for _, limit := range b.quotaLimits {
-		limits = append(limits, limit)
-	}
-	b.mu.Unlock()
+	recs, limits := s.launcherHealthSnapshot(ctx)
 
 	for _, r := range recs {
 		if r.Kind != errKindUsageLimit || r.State == "" || r.State == healthOK || r.State == healthNotLoggedIn || r.agyQuota() {

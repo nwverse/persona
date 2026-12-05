@@ -584,9 +584,9 @@ func hideTestHubOn(t *testing.T, st Store, aliases []zshrcAlias, rc map[string][
 			return aliases, nil
 		}
 		// No node is asked while the configuration lock is held (the import asks before it takes the lock).
-		free := s.models.mu.TryLock()
+		free := s.modelsConfigState().mu.TryLock()
 		if free {
-			s.models.mu.Unlock()
+			s.unlockModels()
 		}
 		mu.Lock()
 		asked = append(asked, machine)

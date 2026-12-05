@@ -305,8 +305,8 @@ func (s *Service) prepareLauncherImportCommit(ctx context.Context, in launcherIm
 			committed = true
 			var list []storedLauncher
 			func() {
-				s.models.mu.Lock()
-				defer s.models.mu.Unlock()
+				s.lockModels()
+				defer s.unlockModels()
 				list, err = s.readStoredLaunchers(ctx)
 			}()
 			if err != nil {

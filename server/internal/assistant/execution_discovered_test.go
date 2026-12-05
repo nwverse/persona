@@ -332,8 +332,8 @@ func TestDiscoveredPrunesLegacyHealthRecordsAndRoutes(t *testing.T) {
 		t.Fatalf("expected opted-in box-b/pi health record to exist")
 	}
 	// Populate launcher list cache to verify PUT invalidates it.
-	s.models.launcherLists.Invalidate("")
-	s.models.launcherLists.Seed(launcherlist.KeyOf("box-b", ""), json.RawMessage(`{"launchers":[]}`), time.Now(), time.Time{})
+	s.modelsConfigState().launcherLists.Invalidate("")
+	s.modelsConfigState().launcherLists.Seed(launcherlist.KeyOf("box-b", ""), json.RawMessage(`{"launchers":[]}`), time.Now(), time.Time{})
 
 	rec = request(s, http.MethodPut, "/api/v1/execution/discovered", `{"machine":"box-b","source":"zshrc","launcher":"pi","enabled":false}`)
 	if rec.Code != http.StatusOK {
@@ -342,7 +342,7 @@ func TestDiscoveredPrunesLegacyHealthRecordsAndRoutes(t *testing.T) {
 	if _, ok := s.launcherHealth(ctx, "box-b", "pi"); ok {
 		t.Fatalf("disabling box-b/pi must prune its health record immediately")
 	}
-	cacheLen := s.models.launcherLists.Len()
+	cacheLen := s.modelsConfigState().launcherLists.Len()
 	if cacheLen != 0 {
 		t.Errorf("PUT /api/v1/execution/discovered did not invalidate launcher cache (entries=%d)", cacheLen)
 	}

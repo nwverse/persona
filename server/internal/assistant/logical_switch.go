@@ -1689,29 +1689,6 @@ func logicalNodeOperation(c *db.LogicalConversation, operation string) string {
 	return "segment-" + hex.EncodeToString(digest[:])
 }
 
-func (s *Service) healthyLauncherAlternatives(ctx context.Context, machine, exclude string) []string {
-	b := &s.health
-	b.mu.Lock()
-	s.healthLoadLocked(ctx)
-	var names []string
-	seen := map[string]bool{exclude: true}
-	for _, r := range b.recs {
-		if r == nil || r.Machine != machine || r.Launcher == "" || seen[r.Launcher] {
-			continue
-		}
-		if r.State == healthOK && !r.unusable() {
-			seen[r.Launcher] = true
-			names = append(names, r.Launcher)
-		}
-	}
-	b.mu.Unlock()
-	slices.Sort(names)
-	if len(names) > 3 {
-		names = names[:3]
-	}
-	return names
-}
-
 func (s *Service) logicalUnhealthyTargetRefusal(ctx context.Context, machine, launcher string, health LauncherHealth) error {
 	lang := i18n.From(ctx)
 	reason := ""

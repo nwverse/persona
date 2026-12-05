@@ -254,7 +254,7 @@ func TestLauncherListCacheSingleflightDeduplicatesConcurrentRequests(t *testing.
 	const callers = 10
 	var entered atomic.Int32
 	allEntered := make(chan struct{})
-	s.models.launcherLists.OnFlightEnter(func(launcherlist.Key) {
+	s.modelsConfigState().launcherLists.OnFlightEnter(func(launcherlist.Key) {
 		if entered.Add(1) == callers {
 			close(allEntered)
 		}
@@ -318,7 +318,7 @@ func TestLauncherListCacheSingleflightCancelIsolation(t *testing.T) {
 
 		var entered atomic.Int32
 		bothEntered := make(chan struct{})
-		s.models.launcherLists.OnFlightEnter(func(launcherlist.Key) {
+		s.modelsConfigState().launcherLists.OnFlightEnter(func(launcherlist.Key) {
 			if entered.Add(1) == 2 {
 				close(bothEntered)
 			}
@@ -559,7 +559,7 @@ func TestLauncherListCacheInvalidatesOnChangeAndReconnect(t *testing.T) {
 		s := newTestService(t, f)
 
 		entered := make(chan struct{})
-		s.models.launcherLists.OnFlightEnter(func(launcherlist.Key) { close(entered) })
+		s.modelsConfigState().launcherLists.OnFlightEnter(func(launcherlist.Key) { close(entered) })
 
 		firstDone := make(chan error, 1)
 		go func() {
@@ -578,7 +578,7 @@ func TestLauncherListCacheInvalidatesOnChangeAndReconnect(t *testing.T) {
 			return countLauncherListRPCs(f, "server") >= 1
 		})
 
-		s.models.launcherLists.OnFlightEnter(nil)
+		s.modelsConfigState().launcherLists.OnFlightEnter(nil)
 		// Node state changes and reconnect/invalidation arrives while the first RPC is in flight.
 		s.NodeConnected(context.Background(), "server")
 		f.mu.Lock()

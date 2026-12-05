@@ -627,7 +627,7 @@ func New(o Options) *Service {
 	s.commandGate = commandgate.New(commandGateHost{s})
 	s.expireSupervisionHolds(context.Background(), time.Now())
 	// The kept old keys too while a rotation keeps them (keyrotate.go).
-	s.models.secret = secretkey.NewWithFallback(o.SecretKey)
+	s.setModelsSecret(secretkey.NewWithFallback(o.SecretKey))
 	s.archiveRoutes()
 	s.conversationTagRoutes()
 	s.conversationTopicRoutes()

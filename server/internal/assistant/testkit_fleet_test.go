@@ -1214,7 +1214,7 @@ func memA2AFixture(t *testing.T) (*Service, *a2aTestHub, *memA2AStore, a2aCaller
 	f.sessions[peer.Machine] = []proto.Session{{SessionID: peer.Session, Status: proto.StatusIdle, Agent: "pi",
 		SourceKind: "runtime", Capabilities: &proto.SessionCapabilities{Send: true, Read: true}}}
 	s := New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)})
-	s.discoveredAllowAll = true
+	s.allowAllDiscovered(true)
 	return s, h, st, a2aSessionCaller(from), peer
 }
 
@@ -2578,10 +2578,10 @@ func failAgain(t *testing.T, s *Service, f *fakeHub, i int, errText string) {
 }
 
 func setGatewayHealth(s *Service, machine, launcher string) {
-	s.health.mu.Lock()
-	defer s.health.mu.Unlock()
+	s.healthState().mu.Lock()
+	defer s.healthState().mu.Unlock()
 	s.healthLoadLocked(context.Background())
-	s.health.recs[healthKey(machine, launcher)] = &LauncherHealth{Machine: machine, Launcher: launcher,
+	s.healthState().recs[healthKey(machine, launcher)] = &LauncherHealth{Machine: machine, Launcher: launcher,
 		State: healthFailing, Kind: errKindTimeout, CheckedAt: time.Now()}
 }
 
@@ -4848,7 +4848,7 @@ func spaceA2AFixture(t *testing.T) (s *Service, h *a2aTestHub, st *spaceA2AStore
 	f.sessions["box"] = []proto.Session{{SessionID: peer.Session, Status: proto.StatusIdle, Agent: "pi",
 		SourceKind: "runtime", Capabilities: &proto.SessionCapabilities{Send: true, Read: true}}}
 	s = New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)})
-	s.discoveredAllowAll = true
+	s.allowAllDiscovered(true)
 	installTestTrackKinds(s)
 	setSettings(t, s, func(v *Settings) { v.MachineID = "mac" })
 	return s, h, st, space, other, main, peer

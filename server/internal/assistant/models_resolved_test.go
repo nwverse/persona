@@ -136,10 +136,10 @@ func TestModelsResolvedChainWarningsAndDeduplicatedProbe(t *testing.T) {
 	}
 
 	// Once launchers.models populates the cache with a clean LocalDefault & model rows, model_efforts & model_name resolve cleanly.
-	s.models.cacheMu.Lock()
-	s.models.localDefaults = nil
-	s.models.localDefaultsAt = nil
-	s.models.cacheMu.Unlock()
+	s.modelsConfigState().cacheMu.Lock()
+	s.modelsConfigState().localDefaults = nil
+	s.modelsConfigState().localDefaultsAt = nil
+	s.modelsConfigState().cacheMu.Unlock()
 	mr := request(s, http.MethodGet, "/api/v1/model-config/providers/launcher.codex/models", "")
 	if mr.Code != http.StatusOK {
 		t.Fatalf("GET provider models = %d %s", mr.Code, mr.Body.String())
@@ -296,10 +296,10 @@ func TestModelsResolvedAgyModelEffortIgnoresLocalDefaultFromOtherModel(t *testin
 	}
 
 	// Cold model-row cache: agy model suffix still wins over local.Model's xhigh effort.
-	s.models.cacheMu.Lock()
-	s.models.rows = nil
-	s.models.rowsAt = nil
-	s.models.cacheMu.Unlock()
+	s.modelsConfigState().cacheMu.Lock()
+	s.modelsConfigState().rows = nil
+	s.modelsConfigState().rowsAt = nil
+	s.modelsConfigState().cacheMu.Unlock()
 	for id, want := range wantEfforts {
 		p := purposeOf(t, s, id)
 		if p.EffectiveResolved == nil || p.EffectiveResolved.Effort != want {

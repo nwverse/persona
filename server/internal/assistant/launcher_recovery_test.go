@@ -459,10 +459,10 @@ func TestMissingShellCodexUsesLastSeenAgentKindForFallback(t *testing.T) {
 	s, f := kindFixture(t)
 	setLauncherRecovery(f, 1, map[string][]string{"shell-codex": {"custom-b", "cx"}})
 	f.launcherList = []proto.Launcher{{Name: "custom-b"}, {Name: "cx", Agent: "codex"}}
-	s.models.zshrcMu.Lock()
-	s.models.zshrc = map[string][]proto.Launcher{"server": {{Name: "shell-codex", Agent: "codex", Source: "zshrc"}}}
-	s.models.zshrcSync = map[string]LauncherSync{}
-	s.models.zshrcMu.Unlock()
+	s.modelsConfigState().zshrcMu.Lock()
+	s.modelsConfigState().zshrc = map[string][]proto.Launcher{"server": {{Name: "shell-codex", Agent: "codex", Source: "zshrc"}}}
+	s.modelsConfigState().zshrcSync = map[string]LauncherSync{}
+	s.modelsConfigState().zshrcMu.Unlock()
 	params := map[string]any{"launcher": "shell-codex", "model": "gpt-5"}
 	note, err := s.finishMainChatModel(context.Background(), "server", "assistant", params, false)
 	if err != nil || params["launcher"] != "cx" || !strings.Contains(note, "cx") {
@@ -473,10 +473,10 @@ func TestMissingShellCodexUsesLastSeenAgentKindForFallback(t *testing.T) {
 func TestMissingLauncherWithUnknownKindDoesNotUseFallback(t *testing.T) {
 	fastLauncherRecovery(t)
 	s, f := kindFixture(t)
-	s.models.zshrcMu.Lock()
-	s.models.zshrc = nil // no successful discovery has established the disappeared launcher's agent
-	s.models.zshrcSync = nil
-	s.models.zshrcMu.Unlock()
+	s.modelsConfigState().zshrcMu.Lock()
+	s.modelsConfigState().zshrc = nil // no successful discovery has established the disappeared launcher's agent
+	s.modelsConfigState().zshrcSync = nil
+	s.modelsConfigState().zshrcMu.Unlock()
 	setLauncherRecovery(f, 1, map[string][]string{"wrap": {"claude", "cx"}})
 	f.launcherList = []proto.Launcher{{Name: "custom-b"}, {Name: "cx", Agent: "codex"}}
 	params := map[string]any{"launcher": "wrap", "model": "claude-opus-5-5"}

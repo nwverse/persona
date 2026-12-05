@@ -19,7 +19,7 @@ func TestPlacementForcedHealthRerouteAuditsFinalTarget(t *testing.T) {
 	healthyIdle(d)
 	d.machines["busy"] = admissionMachine(8)
 	d.samples["busy"] = admissionSample(0.5, 16*1024*1024*1024, 6*1024*1024*1024, 2)
-	s.health.recs = map[string]*LauncherHealth{}
+	s.healthState().recs = map[string]*LauncherHealth{}
 	s.recordHealth(context.Background(), "busy", "work", healthResult{
 		err: "terminal launcher is unavailable", kind: errKindNotInTerminal, source: healthSourceStart,
 	})
@@ -109,7 +109,7 @@ func TestPlacementGuardrailFlexibleHealthRerouteCannotBypassBlocked(t *testing.T
 	if rec := placementGuardrailPutVerdict(t, e, "blocked", "requested machine is under maintenance", e.clockNow().Add(time.Minute)); rec.Code != http.StatusOK {
 		t.Fatalf("PUT blocked = %d %s", rec.Code, rec.Body.String())
 	}
-	e.s.health.recs = map[string]*LauncherHealth{}
+	e.s.healthState().recs = map[string]*LauncherHealth{}
 	e.s.recordHealth(context.Background(), "linux-idle", "codex", healthResult{
 		err: "terminal launcher is unavailable", kind: errKindNotInTerminal, source: healthSourceStart,
 	})

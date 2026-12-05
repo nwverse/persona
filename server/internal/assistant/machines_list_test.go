@@ -37,8 +37,8 @@ func TestMachinesListFacts(t *testing.T) {
 	d.add("stale", "Stale")
 	s := newTestService(t, f)
 	s.devs = d
-	s.health.loaded = true
-	s.health.recs = map[string]*LauncherHealth{
+	s.healthState().loaded = true
+	s.healthState().recs = map[string]*LauncherHealth{
 		"active/broken": {Machine: "active", Launcher: "broken", State: healthFailing, CheckedAt: time.Now()},
 		"active/old":    {Machine: "active", Launcher: "old", State: healthFailing, CheckedAt: time.Now().Add(-24 * time.Hour)},
 	}
@@ -195,7 +195,7 @@ func TestMachinesListSilentNodeIsNotOnline(t *testing.T) {
 	d.mu.Unlock()
 	s := newTestService(t, f)
 	s.devs = d
-	s.health.loaded = true
+	s.healthState().loaded = true
 	text, err := s.runTool(context.Background(), "", "", "machines_list", json.RawMessage(`{}`))
 	if err != nil {
 		t.Fatal(err)

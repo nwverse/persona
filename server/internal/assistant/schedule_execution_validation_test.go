@@ -120,8 +120,8 @@ func TestTaskPickerDefaultDoesNotChangeAssistantPicker(t *testing.T) {
 	}
 	s := newTestService(t, f)
 	// The last successful discovery on the source computer establishes the inherited launcher's agent kind.
-	s.models.zshrc = map[string][]proto.Launcher{"server": {{Name: "main", Source: "zshrc"}}}
-	s.models.zshrcSync = map[string]LauncherSync{}
+	s.modelsConfigState().zshrc = map[string][]proto.Launcher{"server": {{Name: "main", Source: "zshrc"}}}
+	s.modelsConfigState().zshrcSync = map[string]LauncherSync{}
 	f.hello.Models.LauncherRecovery = map[string]LauncherRecovery{
 		"remote": {WaitSeconds: 1, Fallbacks: map[string][]string{"main": {"remote"}}},
 	}

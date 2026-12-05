@@ -117,8 +117,8 @@ func (s *Service) prepareModelProfileProposal(ctx context.Context, id string, ca
 	if id == "" {
 		return nil, errors.New("profile id is required; use model_profiles_list")
 	}
-	s.models.mu.Lock()
-	defer s.models.mu.Unlock()
+	s.lockModels()
+	defer s.unlockModels()
 	ps, err := s.modelProfilesLocked(ctx)
 	if err != nil {
 		return nil, err

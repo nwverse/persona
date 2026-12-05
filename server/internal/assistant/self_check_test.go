@@ -204,17 +204,17 @@ func TestSelfCheckSummaryAnswersAllThreeQuestionsAndLocales(t *testing.T) {
 		},
 	}, nil)
 	s := newServiceOn(t, f, st)
-	s.purposeHealth.now = func() time.Time { return now }
+	s.purposeHealthState().now = func() time.Time { return now }
 
 	// Trip kb.project circuit breaker (5/20 = 25%) with active fallback.
 	kbKey := purposeHealthKey{Purpose: "kb.project", Provider: "launcher.flaky", Model: "weak-model"}
 	for range 15 {
-		s.purposeHealth.record(kbKey, nil, false, 0, false, nil)
+		s.purposeHealthState().record(kbKey, nil, false, 0, false, nil)
 	}
 	for range 5 {
-		s.purposeHealth.record(kbKey, context.DeadlineExceeded, false, 0, false, nil)
+		s.purposeHealthState().record(kbKey, context.DeadlineExceeded, false, 0, false, nil)
 	}
-	s.purposeHealth.noteFallbackRouted(kbKey, "launcher.stable/good-model", nil)
+	s.purposeHealthState().noteFallbackRouted(kbKey, "launcher.stable/good-model", nil)
 
 	// Record card ledger entries for today.
 	s.countCard(ctx, now, cardCount{Source: cardAgentPermission, Category: cardCatNone, Owner: "lead-1", N: 3})
@@ -550,18 +550,18 @@ func TestSelfCheckPurposeAttributionAndCardLedgerReadError(t *testing.T) {
 		},
 	}
 	s := newServiceOn(t, newFakeHub().withMachine(), st)
-	s.purposeHealth.now = func() time.Time { return now }
+	s.purposeHealthState().now = func() time.Time { return now }
 
 	// kb.project switched to healthy new provider and completed 10/10 successes.
 	kbNew := purposeHealthKey{Purpose: "kb.project", Provider: "launcher.new-good", Model: "m-good"}
 	for range 10 {
-		s.purposeHealth.record(kbNew, nil, false, 0, false, nil)
+		s.purposeHealthState().record(kbNew, nil, false, 0, false, nil)
 	}
 	// agent.title has a small closed window (1/3) on launcher.new-title while DB has larger historical totals.
 	titleNew := purposeHealthKey{Purpose: "agent.title", Provider: "launcher.new-title", Model: "m-title"}
-	s.purposeHealth.record(titleNew, nil, false, 0, false, nil)
-	s.purposeHealth.record(titleNew, nil, false, 0, false, nil)
-	s.purposeHealth.record(titleNew, errors.New("transient"), false, 0, false, nil)
+	s.purposeHealthState().record(titleNew, nil, false, 0, false, nil)
+	s.purposeHealthState().record(titleNew, nil, false, 0, false, nil)
+	s.purposeHealthState().record(titleNew, errors.New("transient"), false, 0, false, nil)
 
 	rep := s.selfCheckAt(ctx, now, time.UTC, i18n.En, 24)
 	if !rep.Interventions.CardsUnknown {
@@ -701,10 +701,10 @@ func TestSelfCheckHTTPRouteBriefingAndCardLedgerIntegration(t *testing.T) {
 	s.todos.mu.Unlock()
 	kbKey := purposeHealthKey{Purpose: "kb.project", Provider: "launcher.p1", Model: "m1"}
 	for range 7 {
-		s.purposeHealth.record(kbKey, nil, false, 0, false, nil)
+		s.purposeHealthState().record(kbKey, nil, false, 0, false, nil)
 	}
 	for range 3 {
-		s.purposeHealth.record(kbKey, context.DeadlineExceeded, false, 0, false, nil)
+		s.purposeHealthState().record(kbKey, context.DeadlineExceeded, false, 0, false, nil)
 	}
 
 	// 1. HTTP route: full role gets 200 JSON in requested locale; invalid hours gets 400; guest gets 403.

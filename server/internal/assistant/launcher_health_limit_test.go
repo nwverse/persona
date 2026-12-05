@@ -23,9 +23,9 @@ func sessionLimitLine(in time.Duration) (string, time.Time) {
 // editHealth changes launcher's record on machine in place, as time passing would.
 func editHealth(s *Service, machine, launcher string, edit func(*LauncherHealth)) {
 	target := s.resolveHealthTarget(context.Background(), machine, launcher)
-	s.health.mu.Lock()
-	defer s.health.mu.Unlock()
-	r, _ := s.health.recordFor(machine, launcher, target)
+	s.healthState().mu.Lock()
+	defer s.healthState().mu.Unlock()
+	r, _ := s.healthState().recordFor(machine, launcher, target)
 	edit(r)
 }
 
@@ -234,13 +234,13 @@ func TestLauncherHealthRepairRecheckMeetsAUsageLimit(t *testing.T) {
 	f.checks["l4/work"] = proto.LauncherCheck{Agent: "claude", Error: line}
 	f.sessions["server"] = []proto.Session{{SessionID: "s1", MachineID: "server", State: proto.StateUnread, Status: proto.StatusIdle, LastText: "reconfigured the gateway"}}
 	f.mu.Unlock()
-	s.health.mu.Lock()
-	s.health.repairs["l4"].StartedAt = time.Now().Add(-3 * time.Minute)
-	s.health.mu.Unlock()
+	s.healthState().mu.Lock()
+	s.healthState().repairs["l4"].StartedAt = time.Now().Add(-3 * time.Minute)
+	s.healthState().mu.Unlock()
 	s.followRepairs(ctx, s.healthConfig(ctx))
 	r := healthState(s, "l4", "work")
-	if r.State != healthFailing || r.Kind != errKindUsageLimit || r.BlockedReason != "" || r.ResetsAt == nil || !r.ResetsAt.Equal(reset) || len(s.health.repairs) != 0 {
-		t.Fatalf("after the recheck: %+v, repairs %v", r, s.health.repairs)
+	if r.State != healthFailing || r.Kind != errKindUsageLimit || r.BlockedReason != "" || r.ResetsAt == nil || !r.ResetsAt.Equal(reset) || len(s.healthState().repairs) != 0 {
+		t.Fatalf("after the recheck: %+v, repairs %v", r, s.healthState().repairs)
 	}
 	s.setHealthState(ctx, "l4", "work", healthBlocked, "still failing", nil)
 	if r := healthState(s, "l4", "work"); r.State != healthFailing {

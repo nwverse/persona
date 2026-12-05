@@ -585,9 +585,9 @@ func TestAutopullQuotaUsageLimitAndHeadroomFailClosed(t *testing.T) {
 		s, f, _, now := newAutopullFixture(t, base, "lead1")
 		putTestTodo(s, &Todo{ID: "t_ready", Title: "Add parser tests", DirectionID: "lead1", CreatedAt: base})
 		resetAt := base.Add(15 * time.Minute)
-		s.health.mu.Lock()
-		s.health.loaded = true
-		s.health.recs = map[string]*LauncherHealth{
+		s.healthState().mu.Lock()
+		s.healthState().loaded = true
+		s.healthState().recs = map[string]*LauncherHealth{
 			channelHealthKey("server", proto.NativeChannel("claude")): {
 				Machine:   "server",
 				Launcher:  "claude",
@@ -598,7 +598,7 @@ func TestAutopullQuotaUsageLimitAndHeadroomFailClosed(t *testing.T) {
 				ResetsAt:  &resetAt,
 			},
 		}
-		s.health.mu.Unlock()
+		s.healthState().mu.Unlock()
 		if got := s.autopullIdleDirectionsTick(ctx); got != 0 || f.sent() != 0 {
 			t.Fatalf("launcher health usage limit: woken=%d sends=%d", got, f.sent())
 		}
@@ -1181,9 +1181,9 @@ func TestAutopullQuotaEdgeCasesClockSkewAGYAndRecovery(t *testing.T) {
 			Agent: "agy", Launcher: "agy", TurnErrorKind: proto.TurnErrorUsageLimit,
 			TurnErrorResetsAt: &resetAt, UpdatedAt: base.Add(-time.Minute),
 		})
-		s.health.mu.Lock()
-		s.health.loaded = true
-		s.health.recs = map[string]*LauncherHealth{
+		s.healthState().mu.Lock()
+		s.healthState().loaded = true
+		s.healthState().recs = map[string]*LauncherHealth{
 			channelHealthKey("server", proto.NativeChannel("agy")): {
 				Machine: "server", Launcher: "agy", Agent: "agy", State: healthFailing, Kind: errKindUsageLimit,
 				CheckedAt: base.Add(-time.Minute), ResetsAt: &resetAt,
@@ -1193,34 +1193,34 @@ func TestAutopullQuotaEdgeCasesClockSkewAGYAndRecovery(t *testing.T) {
 				CheckedAt: base.Add(-time.Minute),
 			},
 		}
-		s.health.quotaLimits = map[accountQuotaKey]accountQuotaLimit{
+		s.healthState().quotaLimits = map[accountQuotaKey]accountQuotaLimit{
 			{Machine: "server", Scope: "acct1"}: {
 				accountQuotaKey: accountQuotaKey{Machine: "server", Scope: "acct1"},
 				Launcher:        "claude", At: base.Add(-5 * time.Minute), Reset: resetAt,
 			},
 		}
-		s.health.mu.Unlock()
+		s.healthState().mu.Unlock()
 		if got := s.autopullIdleDirectionsTick(ctx); got != 1 || f.sent() != 1 {
 			t.Fatalf("AGY limit + recovered quotaLimit should not lock Claude direction: woken=%d sends=%d", got, f.sent())
 		}
 
 		s2, f2, _, _ := newAutopullFixture(t, base, "lead1")
 		putTestTodo(s2, &Todo{ID: "t_ready", Title: "Add parser tests", DirectionID: "lead1", CreatedAt: base})
-		s2.health.mu.Lock()
-		s2.health.loaded = true
-		s2.health.recs = map[string]*LauncherHealth{
+		s2.healthState().mu.Lock()
+		s2.healthState().loaded = true
+		s2.healthState().recs = map[string]*LauncherHealth{
 			channelHealthKey("server", proto.NativeChannel("claude")): {
 				Machine: "server", Launcher: "claude", QuotaScope: "acct1", State: healthOK,
 				CheckedAt: base.Add(-10 * time.Minute),
 			},
 		}
-		s2.health.quotaLimits = map[accountQuotaKey]accountQuotaLimit{
+		s2.healthState().quotaLimits = map[accountQuotaKey]accountQuotaLimit{
 			{Machine: "server", Scope: "acct1"}: {
 				accountQuotaKey: accountQuotaKey{Machine: "server", Scope: "acct1"},
 				Launcher:        "claude", At: base.Add(-2 * time.Minute), Reset: resetAt,
 			},
 		}
-		s2.health.mu.Unlock()
+		s2.healthState().mu.Unlock()
 		if got := s2.autopullIdleDirectionsTick(ctx); got != 0 || f2.sent() != 0 {
 			t.Fatalf("unrecovered quotaLimit must block: woken=%d sends=%d", got, f2.sent())
 		}

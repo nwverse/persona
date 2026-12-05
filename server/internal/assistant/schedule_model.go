@@ -32,8 +32,8 @@ func (s *Service) taskModel(ctx context.Context, taskID string, launcher, model,
 	}
 	ctx = withSettingsMemo(ctx)
 	id := "task." + taskID
-	s.models.mu.Lock()
-	defer s.models.mu.Unlock()
+	s.lockModels()
+	defer s.unlockModels()
 	if save {
 		// An owner save takes the same model lock before changing the schedule.
 		// Recheck the current task after the tool's earlier schedule write.
@@ -110,8 +110,8 @@ func (s *Service) validateTaskModel(ctx context.Context, taskID string, launcher
 // inherit it. Best effort: a task without a record writes nothing.
 func (s *Service) forgetTaskModel(ctx context.Context, taskID string) {
 	id := "task." + taskID
-	s.models.mu.Lock()
-	defer s.models.mu.Unlock()
+	s.lockModels()
+	defer s.unlockModels()
 	r, err := s.modelRecord(ctx, id)
 	if err != nil || (r.Revision == 0 && r.Binding == (ModelBinding{})) {
 		return

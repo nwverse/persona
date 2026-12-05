@@ -160,7 +160,7 @@ func TestTierGivesNothingLeavesTheCallersModelAlone(t *testing.T) {
 			{Launcher: "fast", Model: "m0"}, {Launcher: "claude", Model: "m1"},
 		}},
 	})
-	s.tierRank = func(context.Context, tierRankInput) (int, string, bool) { return 1, "score", true }
+	s.setTierRank(func(context.Context, tierRankInput) (int, string, bool) { return 1, "score", true })
 	r, _, err := s.testResolve(context.Background(), assistantwire.LaunchDraftInput{Machine: "server", Preset: "dev", Launcher: "fast", Model: "m0[1m]"}, true)
 	if err != nil {
 		t.Fatal(err)

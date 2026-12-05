@@ -64,9 +64,9 @@ func launchCatalogFixture(t *testing.T) (*Service, *a2aTestHub, a2aCaller) {
 	}); err != nil {
 		t.Fatalf("put launchersZshrcKey: %v", err)
 	}
-	s.models.zshrcMu.Lock()
-	s.models.zshrc = nil
-	s.models.zshrcMu.Unlock()
+	s.modelsConfigState().zshrcMu.Lock()
+	s.modelsConfigState().zshrc = nil
+	s.modelsConfigState().zshrcMu.Unlock()
 	return s, h, parent
 }
 

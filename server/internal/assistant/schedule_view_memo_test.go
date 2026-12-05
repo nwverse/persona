@@ -60,7 +60,7 @@ func TestTasksViewMemoSharesDiscovery(t *testing.T) {
 	s, _, tasks := taskViewFixture(t)
 	// Expire the manager cache between reads to exercise the request's reuse (#22219).
 	now := time.Now()
-	s.models.launcherLists.UseClock(func() time.Time {
+	s.modelsConfigState().launcherLists.UseClock(func() time.Time {
 		now = now.Add(2 * launcherlist.CacheTTL)
 		return now
 	})

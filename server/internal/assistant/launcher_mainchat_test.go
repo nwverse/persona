@@ -666,9 +666,9 @@ func TestMainChatStatusAsksNoNodeAboutItsOwnService(t *testing.T) {
 			putLaunchers(t, s, storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: "https://gw.example", Model: "m1", OwnService: proto.OwnServiceSkip}})
 			setModel(t, s, "assistant", ModelBinding{Provider: "launcher.dsh-rt"})
 			if stale {
-				s.models.ownMu.Lock()
-				s.models.own = map[string]ownSeen{"server/claude": {st: proto.OwnServiceState{Agent: "claude", Known: true, Own: true}, at: time.Now().Add(-2 * ownServiceFresh)}}
-				s.models.ownMu.Unlock()
+				s.modelsConfigState().ownMu.Lock()
+				s.modelsConfigState().own = map[string]ownSeen{"server/claude": {st: proto.OwnServiceState{Agent: "claude", Known: true, Own: true}, at: time.Now().Add(-2 * ownServiceFresh)}}
+				s.modelsConfigState().ownMu.Unlock()
 			}
 			asked := func() int {
 				f.mu.Lock()

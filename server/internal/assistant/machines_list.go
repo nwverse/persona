@@ -314,9 +314,7 @@ func (s *Service) collectMachineSnapshots(ctx context.Context, excludeSpaceSessi
 			}
 		}
 		recs := s.healthRecords(ctx, "", d.ID)
-		s.health.mu.Lock()
-		loaded := s.health.loaded
-		s.health.mu.Unlock()
+		loaded := s.healthLoaded()
 		if loaded {
 			failed := make([]LauncherHealth, 0)
 			names := make([]string, 0)

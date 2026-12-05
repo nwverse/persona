@@ -15,8 +15,8 @@ import (
 func newPlacementLifecycleEnv(t *testing.T) *placementTestEnv {
 	t.Helper()
 	e := newPlacementTestEnv(t)
-	e.s.health.loaded = true
-	e.s.health.recs = map[string]*LauncherHealth{}
+	e.s.healthState().loaded = true
+	e.s.healthState().recs = map[string]*LauncherHealth{}
 	return e
 }
 

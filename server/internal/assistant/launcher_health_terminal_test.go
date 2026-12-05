@@ -218,9 +218,9 @@ func TestLauncherHealthCountsAnAppStartOnceAcrossARestart(t *testing.T) {
 	}
 	s.StartEnded(ctx, StartEnded{MachineID: "l4", Launcher: "work", OK: true}) // the user fixed the rc file
 	// A restart: what memory had is gone, the store keeps the rest.
-	s.health.mu.Lock()
-	s.health.loaded, s.health.recs, s.health.repairs, s.health.counted, s.health.starting = false, nil, nil, nil, nil
-	s.health.mu.Unlock()
+	s.healthState().mu.Lock()
+	s.healthState().loaded, s.healthState().recs, s.healthState().repairs, s.healthState().counted, s.healthState().starting = false, nil, nil, nil, nil
+	s.healthState().mu.Unlock()
 	s.followStarts(ctx, DeviceSessions{MachineID: "l4", Sessions: []proto.Session{failed}})
 	if h := healthState(s, "l4", "work"); h.State != healthOK {
 		t.Fatalf("counted again after a restart: %+v", h)
