@@ -113,6 +113,7 @@ func (r *reading) legacyOwn() placement {
 	}
 	for _, row := range []func() (placement, bool){
 		r.runAsks,           // row 2
+		r.externalRunAsks,   // row 2, for a bound external run that waits on the owner
 		r.ownerDecides,      // row 3
 		r.stoppedUnfinished, // row 2's unattended-stop fallback; explicit owner asks keep their own reason
 		r.canWait,           // row 4
@@ -580,6 +581,17 @@ func (r *reading) canWait() (placement, bool) {
 		return p, true
 	}
 	return placement{}, false
+}
+
+// externalRunAsks: the bound external run waits on the owner (#16160 status waiting), after the to-do's own runs'
+// asks. Needs you · agent_asks with the runner's summary as its line; the card itself is answered in the runner.
+func (r *reading) externalRunAsks() (placement, bool) {
+	if !externalRunWaits(r.f) {
+		return placement{}, false
+	}
+	p := r.at(assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonAgentAsks)
+	r.externalRunAsk(&p)
+	return p, true
 }
 
 // ---- row 5: someone works on it ----
