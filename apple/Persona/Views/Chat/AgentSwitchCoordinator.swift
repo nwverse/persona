@@ -189,6 +189,46 @@ final class AgentSwitchStore {
         return vs.isCancelling || vs.isReconciling || vs.sending != nil
     }
 
+    /// Blocks unrelated outbox messages while a switch mutation or handoff send is active,
+    /// while letting the specific waiting handoff message that owns `sending` re-enter
+    /// `sendSwitchHandoff` after an offline/timeout drop so receipt lookup can recover it.
+    func blocksOutboxFlush(for key: SessionKey, firstWaitingID: UUID?) -> Bool {
+        guard let vs = entries[key]?.state.viewState else { return false }
+        if case .pending = vs.phase { return true }
+        if vs.isCancelling || vs.isReconciling { return true }
+        guard let sending = vs.sending else { return false }
+        guard let firstWaitingID else { return true }
+        return sending.rawValue.caseInsensitiveCompare(firstWaitingID.uuidString) != .orderedSame
+    }
+
+    /// True when the store still holds `sending` for this exact `intent` and the live session
+    /// still matches the same scheduled switch, allowing an idempotent retry with the same opID
+    /// after `opState` confirms the hub has no active or completed receipt for it.
+    func isResumingSameSend(
+        _ key: SessionKey,
+        intent: SwitchSendIntent,
+        session: Session?,
+        hubFeatures: Set<String>
+    ) -> Bool {
+        guard hubFeatures.contains(SwitchAccess.feature),
+              let session, session.isCompleteRow,
+              let vs = entries[key]?.state.viewState,
+              let sending = vs.sending,
+              sending == intent.clientMessageID,
+              case .scheduled(let scheduled) = vs.phase,
+              scheduled == intent.scheduled,
+              vs.session == intent.session else { return false }
+        return AgentSwitchAdapter.session(session).scheduled == intent.scheduled
+    }
+
+    /// Clears a held uncertain `sending` slot when the user explicitly retries under a fresh message ID
+    /// after `opState` confirms the previous attempt did not complete.
+    func clearUncertainSending(_ key: SessionKey, id: UUID) {
+        guard let vs = entries[key]?.state.viewState,
+              vs.sending?.rawValue.caseInsensitiveCompare(id.uuidString) == .orderedSame else { return }
+        _ = finishSend(key, id: id, result: .refused(.unavailable, restoreDraft: false))
+    }
+
     func hasActiveEntry(for key: SessionKey) -> Bool {
         entries[key] != nil
     }
@@ -580,6 +620,8 @@ final class AgentSwitchStore {
     func updateHubFeatures(_ group: String, features: Set<String>) {}
     func clearGroup(_ group: String) {}
     func isBusy(for key: SessionKey) -> Bool { false }
+    func blocksOutboxFlush(for key: SessionKey, firstWaitingID: UUID?) -> Bool { false }
+    func clearUncertainSending(_ key: SessionKey, id: UUID) {}
     func noteSendEchoed(_ key: SessionKey, id: UUID) {}
     func noteTranscriptClientMessageIDs(_ key: SessionKey, ids: [String]) {}
 }

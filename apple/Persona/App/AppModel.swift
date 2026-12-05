@@ -5252,8 +5252,11 @@ final class AppModel {
                 // Saved before it goes: an app killed meanwhile sends it again under the id it went with.
                 store.pending[i].id = UUID()
                 store.pending[i].refused = nil
+                #if canImport(PersonaAgentSwitch)
+                rebindSwitchIntentForRotatedID(&store.pending[i])
+                #endif
             }
-            let retryingSwitch = store.pending[i].switchDispatched != true && (store.pending[i].switchIntent != nil || store.pending[i].waitsForSwitch == true)
+            let retryingSwitch = !refused && store.pending[i].switchDispatched != true && (store.pending[i].switchIntent != nil || store.pending[i].waitsForSwitch == true)
             if retryingSwitch {
                 store.pending[i].switchIntent = nil
                 store.pending[i].waitsForSwitch = nil
@@ -5287,8 +5290,12 @@ final class AppModel {
                 deliver(key, chat(key).pending[j], clearDraft: clearDraft)
                 return
             }
+            agentSwitch.clearUncertainSending(key, id: msg.id)
             chat(key).pending[j].id = UUID()
             chat(key).pending[j].mayHaveArrived = nil
+            #if canImport(PersonaAgentSwitch)
+            rebindSwitchIntentForRotatedID(&chat(key).pending[j])
+            #endif
             saveOutbox()
             deliver(key, chat(key).pending[j], clearDraft: clearDraft)
         }

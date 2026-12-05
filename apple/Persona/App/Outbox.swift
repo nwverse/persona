@@ -189,6 +189,9 @@ extension AppModel {
                             }
                             store.pending[i].id = UUID()
                             store.pending[i].refused = nil
+                            #if canImport(PersonaAgentSwitch)
+                            rebindSwitchIntentForRotatedID(&store.pending[i])
+                            #endif
                             saveOutbox()
                         }
                         store.pending[i].state = .sending
@@ -245,9 +248,9 @@ extension AppModel {
     }
 
     private func outboxCanFlush(_ key: SessionKey, _ store: ChatStore) -> Bool {
-        guard store.pending.contains(where: { $0.state == .waiting }),
+        guard let firstWaiting = store.pending.first(where: { $0.state == .waiting }),
               effortRequests[key] == nil, latest(key)?.pendingEffort == nil,
-              !agentSwitch.isBusy(for: key) else { return false }
+              !agentSwitch.blocksOutboxFlush(for: key, firstWaitingID: firstWaiting.id) else { return false }
         return !store.pending.contains { $0.state == .sending && $0.requiredEffort != nil }
     }
 

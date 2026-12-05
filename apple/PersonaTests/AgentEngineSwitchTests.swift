@@ -481,5 +481,96 @@ struct AgentEngineSwitchTests {
         #expect(ids[0].hasPrefix("eh-0-s-claude/"))
         #expect(ids[1] == "shared-1")
     }
+
+    // MARK: - Recovery after refused retry rotation and uncertain offline drops
+
+    @Test func rotatedSwitchIntentRebindsClientMessageIDAndReleasesSlotOnCompletion() throws {
+        let scheduled = try decodeSession("""
+        {
+          "machine_id": "m1",
+          "session_id": "s-claude",
+          "title": "Feature",
+          "cwd": "/repo",
+          "status": "idle",
+          "agent": "claude",
+          "launcher": "claude",
+          "pane_id": "herdr:1",
+          "capabilities": {"read": true, "send": true, "model": true},
+          "pending_switch": {"launcher": "codex", "agent": "codex", "at": "2026-11-12T10:00:00Z"}
+        }
+        """)
+        let store = AgentSwitchStore()
+        let features: Set<String> = [SwitchAccess.feature]
+        store.reopen(scheduled.key, session: scheduled, hubFeatures: features)
+
+        let firstID = UUID()
+        guard case .handoff(let initialIntent) = store.planSend(
+            scheduled.key, origin: .ownerComposer, id: firstID, session: scheduled, hubFeatures: features
+        ) else {
+            Issue.record("Expected initial handoff plan")
+            return
+        }
+        _ = store.beginSend(scheduled.key, intent: initialIntent, session: scheduled, hubFeatures: features)
+        // Non-restoring refusal (e.g. input_draft) clears `sending` while the outbox keeps the refused entry.
+        _ = store.finishSend(scheduled.key, id: firstID, result: .refused(.inputDraft, restoreDraft: false))
+        #expect(!store.isBusy(for: scheduled.key))
+
+        // Retry rotates the outbox UUID and re-encodes the persisted intent to the new ID.
+        let rotatedID = UUID()
+        let reboundIntent = initialIntent.rebinding(clientMessageID: ClientMsgID(rotatedID.uuidString))
+        #expect(reboundIntent.clientMessageID == ClientMsgID(rotatedID.uuidString))
+        #expect(reboundIntent.scheduled == initialIntent.scheduled)
+
+        let begin = store.beginSend(scheduled.key, intent: reboundIntent, session: scheduled, hubFeatures: features)
+        #expect(begin == .postHandoff(reboundIntent))
+        #expect(store.viewState(for: scheduled.key)?.sending == ClientMsgID(rotatedID.uuidString))
+
+        _ = store.finishSend(scheduled.key, id: rotatedID, result: .accepted(queued: false, waitsOnComputer: false))
+        #expect(!store.isBusy(for: scheduled.key))
+        #expect(store.viewState(for: scheduled.key)?.sending == nil)
+    }
+
+    @Test func uncertainOfflineHandoffLetsOwnerMessageBypassFlushGateAndResume() throws {
+        let scheduled = try decodeSession("""
+        {
+          "machine_id": "m1",
+          "session_id": "s-claude",
+          "title": "Feature",
+          "cwd": "/repo",
+          "status": "idle",
+          "agent": "claude",
+          "launcher": "claude",
+          "pane_id": "herdr:1",
+          "capabilities": {"read": true, "send": true, "model": true},
+          "pending_switch": {"launcher": "codex", "agent": "codex", "at": "2026-11-12T10:00:00Z"}
+        }
+        """)
+        let store = AgentSwitchStore()
+        let features: Set<String> = [SwitchAccess.feature]
+        store.reopen(scheduled.key, session: scheduled, hubFeatures: features)
+
+        let handoffID = UUID()
+        let laterMessageID = UUID()
+        guard case .handoff(let intent) = store.planSend(
+            scheduled.key, origin: .ownerComposer, id: handoffID, session: scheduled, hubFeatures: features
+        ) else {
+            Issue.record("Expected handoff plan")
+            return
+        }
+        _ = store.beginSend(scheduled.key, intent: intent, session: scheduled, hubFeatures: features)
+        _ = store.finishSend(scheduled.key, id: handoffID, result: .uncertain)
+
+        // Slot stays held for unrelated messages, but the owning waiting handoff message can re-enter flushOutbox.
+        #expect(store.isBusy(for: scheduled.key))
+        #expect(store.blocksOutboxFlush(for: scheduled.key, firstWaitingID: laterMessageID))
+        #expect(store.blocksOutboxFlush(for: scheduled.key, firstWaitingID: nil))
+        #expect(!store.blocksOutboxFlush(for: scheduled.key, firstWaitingID: handoffID))
+        #expect(store.isResumingSameSend(scheduled.key, intent: intent, session: scheduled, hubFeatures: features))
+
+        // Receipt `done` clears the held slot via noteSendEchoed; explicit user retry clears it via clearUncertainSending.
+        store.clearUncertainSending(scheduled.key, id: handoffID)
+        #expect(!store.isBusy(for: scheduled.key))
+        #expect(!store.blocksOutboxFlush(for: scheduled.key, firstWaitingID: laterMessageID))
+    }
 }
 #endif

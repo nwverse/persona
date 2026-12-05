@@ -142,6 +142,16 @@ extension AppModel {
         }
     }
 
+    /// Re-encodes a persisted `SwitchSendIntent` after a retry rotates `msg.id`, and clears `switchDispatched`
+    /// because the rotated UUID has not been posted to the hub yet.
+    func rebindSwitchIntentForRotatedID(_ msg: inout PendingMessage) {
+        guard let data = msg.switchIntent,
+              let intent = AgentSwitchAdapter.decodeIntent(data) else { return }
+        let rebound = intent.rebinding(clientMessageID: ClientMsgID(msg.id.uuidString))
+        msg.switchIntent = AgentSwitchAdapter.encodeIntent(rebound)
+        msg.switchDispatched = nil
+    }
+
     /// Re-evaluates a waiting message that was held locally for `.waitForSwitch` before dispatching.
     /// Returns `true` when the message is ready to dispatch now, `false` when the outbox loop should stop for this chat.
     func prepareWaitingSwitchMessage(_ key: SessionKey, at index: Int) async -> Bool {
@@ -196,8 +206,10 @@ extension AppModel {
         guard let session = latest(key) else { return .waiting }
 
         // Consult an existing receipt before retrying an already-dispatched uncertain handoff.
+        var receiptConfirmedMissingOrFailed = false
         if msg.switchDispatched == true {
-            if let state = try? await api.opState(msg.id) {
+            do {
+                let state = try await api.opState(msg.id)
                 if state == "done" {
                     agentSwitch.noteSendEchoed(key, id: msg.id)
                     return .sent
@@ -205,15 +217,30 @@ extension AppModel {
                 if state == "pending" {
                     return .waiting
                 }
+                receiptConfirmedMissingOrFailed = true
+            } catch where error.isOffline || error.isTimeout || error.isGap {
+                return .waiting
+            } catch {
+                // Hub did not answer `/api/v1/ops`: avoid a blind resend while the slot is uncertain.
+                return .waiting
             }
         }
 
-        let beginEffect = agentSwitch.beginSend(
-            key,
-            intent: intent,
-            session: session,
-            hubFeatures: features(key.group)
-        )
+        let resumingSameSend = receiptConfirmedMissingOrFailed
+            && agentSwitch.isResumingSameSend(
+                key,
+                intent: intent,
+                session: session,
+                hubFeatures: features(key.group)
+            )
+        let beginEffect: SwitchState.Effect? = resumingSameSend
+            ? .postHandoff(intent)
+            : agentSwitch.beginSend(
+                key,
+                intent: intent,
+                session: session,
+                hubFeatures: features(key.group)
+            )
         guard case .postHandoff = beginEffect else {
             if agentSwitch.isBusy(for: key) { return .waiting }
             if msg.switchDispatched == true {
@@ -342,6 +369,10 @@ extension AppModel {
                 let epoch = agentSwitch.currentEpoch(for: rk)
                 Task { await self.refreshSwitchSessionRow(rk, expectedEpoch: epoch) }
             }
+            if let i = chat(key).pending.firstIndex(where: { $0.id == msg.id }) {
+                chat(key).pending[i].mayHaveArrived = true
+            }
+            saveOutbox()
             noteFailure(key, msg.id, error.shown ?? error.localizedDescription)
             show(error)
             return .failed
