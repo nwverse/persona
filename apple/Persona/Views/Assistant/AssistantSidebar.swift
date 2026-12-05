@@ -826,6 +826,9 @@ struct AssistantSidebar: View {
     /// The one sidebar's column beside a page (#4206): its head's button folds it away, at the head's trailing end, as
     /// the earlier one sidebar's header had it; the page's own button then only brings it back. nil in the drawer.
     var foldColumn: (() -> Void)? = nil
+    /// The Sidebar layout's head is a regular-width iPad's system toolbar item (#2564): no outer vertical padding, so it
+    /// shares the tab bar's row with the detail column.
+    var inToolbar = false
     /// The Sidebar layout's folds (the rows part): the places and Persona's chats, remembered on this device.
     @StoredValue("sidebar.fold.places") private var placesFolded = false
     @StoredValue("sidebar.fold.chats") private var chatsFolded = false
@@ -937,8 +940,9 @@ struct AssistantSidebar: View {
         topBar
             .padding(.leading, ui.rowsLeading.map { $0 + Self.headShift } ?? Theme.Space.xl)
             .padding(.trailing, Theme.Space.xl)
-            .padding(.top, besideBar ? AssistantTopBar.topInset : Theme.Space.s)
-            .padding(.bottom, Theme.Space.s)
+            .padding(.top, inToolbar ? 0 : (besideBar ? AssistantTopBar.topInset : Theme.Space.s))
+            .padding(.bottom, inToolbar ? 0 : Theme.Space.s)
+            .frame(maxWidth: inToolbar ? CGFloat.infinity : nil)
     }
 
     /// The main conversation, held over the list as the web's is (#5581): it never scrolls away. A line under it.

@@ -191,6 +191,8 @@ struct ChatView: View {
     /// The Persona conversation in the shell (docs/apple/ios.md「New shell」).
     @Environment(\.shellChat) private var shellChat
     @Environment(\.shell) private var shell
+    /// Published by `RootTabs` only: the Persona/Agents tabs own the top system tab bar this chat shares (#2564).
+    @Environment(\.ipadOneRowToolbar) private var ipadOneRowToolbar
     /// iPhone Duo's bars down the side: the shell's bar over the Persona conversation is the side rail (`ShellSideRail`).
     @Environment(\.shellRailEdge) private var railEdge
     /// Room under the assistant's top bar for what the page draws there (a space conversation's categories, #13500).
@@ -216,6 +218,8 @@ struct ChatView: View {
     /// Safari-style chrome (title row, agent strip, tabs): it follows the finger as the list scrolls and settles
     /// open or folded when the finger lifts. Its own object so the per-frame updates only redraw the header.
     @State private var chrome = ChatChrome()
+    /// The contextual rows under a regular-width iPad's system toolbar title/actions (goal, workflows, space tabs, …).
+    @State private var oneRowContextHeight: CGFloat = 0
     /// The page's height, read by the pending cards only (#926).
     @State private var footerRoom = FooterRoom()
     /// Where each pending card's message is in the chat, for its View in Chat (#9392).
@@ -232,6 +236,13 @@ struct ChatView: View {
     /// A Persona conversation's own model picker, shared by its composer (Main chat) and model-route remedy (#10365).
     @State private var showAssistantModel = false
     @State private var assistantPanel: AssistantModelPanelModel?
+    /// A regular-width iPad's split detail has its page controls in the tab bar's row, so neither page leaves room for a
+    /// floating bar (#2564).
+    private var oneRowChrome: Bool {
+        host == nil && ipadOneRowToolbar
+    }
+    /// The Agents chat's title and actions are system toolbar items in that row, and its custom header is gone.
+    private var oneRowToolbar: Bool { style == .dev && oneRowChrome }
     /// The image viewer, shown by the page rather than the row it was opened from (`viewImages`).
     @State private var viewingImages: ImageViewing?
     @Namespace private var imageZoom
@@ -462,18 +473,20 @@ struct ChatView: View {
             }
         }
         .stackSegment()
-        .navigationTitle(title)
+        .navigationTitle(oneRowChrome && !backgroundActivity ? "" : title)
         .navigationBarTitleDisplayMode(.inline)
         // Agents chats draw their own header (devChrome) so it can follow the scroll; the assistant's floats over the
         // chat (AssistantTopBar, drawn by AssistantView over this page and the new-conversation page). Where the system
         // puts bars down the side (iPhone Duo), an Agents chat hands its actions to it instead: they go in that column.
-        .toolbarVisibility(backgroundActivity || sideBars ? .visible : .hidden, for: .navigationBar)
-        .navigationBarBackButtonHidden(backgroundActivity || (sideBars && !systemBack))
-        .pageToolbar { if sideBars { sideBarItems } }
+        .toolbarVisibility(backgroundActivity || sideBars || oneRowToolbar ? .visible : .hidden, for: .navigationBar)
+        .navigationBarBackButtonHidden(backgroundActivity || ((sideBars || oneRowToolbar) && !systemBack))
+        .pageToolbar {
+            if sideBars { sideBarItems } else if oneRowToolbar { oneRowToolbarItems }
+        }
         // The system draws that bar's title over the content, not in the column: a second title right above the
         // header's own. Removed while the header shows its title; while typing the header is only fog, and the
         // system's title names the session.
-        .toolbar(removing: sideBars && !composerTyping ? .title : nil)
+        .toolbar(removing: oneRowToolbar ? .sidebarToggle : (sideBars && !composerTyping ? .title : nil))
         .readsVerticalBars($barsVertical)
         // Here, not on the header: a pick from the composer's model menu asks too, and the folded header leaves the tree.
         .alert(modeConfirm.map(modeConfirmTitle) ?? "", isPresented: Binding(get: { modeConfirm != nil }, set: { if !$0 { modeConfirm = nil } }),
@@ -487,7 +500,11 @@ struct ChatView: View {
         // two longer at its end, where each slot holds all before it.
         .stackSegment()
         .overlay(alignment: .top) {
-            if style == .dev { if sideBars { sideHeader } else { devChrome } }
+            if style == .dev {
+                if oneRowToolbar { oneRowContext }
+                else if sideBars { sideHeader }
+                else { devChrome }
+            }
         }
         #if os(iOS)
         // The page's top under side bars in a split is the chat's own, not its navigation bar's (`pinsSideTop`).
@@ -2091,7 +2108,9 @@ struct ChatView: View {
                 try? await Task.sleep(for: .milliseconds(60))
                 if n == 1 { hideChrome() } // once the header has measured itself
                 guard let bottom = scratch.landingMaxY, scratch.listFrame.height > 0 else { continue }
-                let want = scratch.listFrame.minY + (style == .dev ? (sideBars ? sideHeaderHeight : chrome.settledHeight) : AssistantTopBar.room(railEdge) + topExtra) + Self.inputTail
+                let want = scratch.listFrame.minY + (style == .dev
+                    ? (oneRowToolbar ? oneRowContextHeight : sideBars ? sideHeaderHeight : chrome.settledHeight)
+                    : (oneRowChrome ? topExtra : AssistantTopBar.room(railEdge) + topExtra)) + Self.inputTail
                 let off = want - bottom // > 0: too high; the flipped list scrolls toward older to lower it
                 if abs(off) < 1 { break }
                 scrollList(to: chrome.offset + off)
@@ -2448,7 +2467,9 @@ struct ChatView: View {
     /// list scrolls under it.
     private var headerRoom: CGFloat {
         if backgroundActivity { return 0 }
-        return style == .dev ? (sideBars ? sideHeaderHeight : chrome.height) : AssistantTopBar.room(railEdge) + topExtra
+        return style == .dev
+            ? (oneRowToolbar ? oneRowContextHeight : sideBars ? sideHeaderHeight : chrome.height)
+            : (oneRowChrome ? topExtra : AssistantTopBar.room(railEdge) + topExtra)
     }
 
     /// Git only for repositories, files only when we know the directory; the assistant has neither.
@@ -2582,7 +2603,7 @@ struct ChatView: View {
         .onChange(of: headerRoom, initial: true) { _, h in
             footerRoom.listFloor = Theme.Size.line + Theme.Space.s // and a gap over 「N 个待处理」
             footerRoom.fixedHeader = h
-            footerRoom.chrome = style == .dev && !sideBars ? chrome : nil
+            footerRoom.chrome = style == .dev && !sideBars && !oneRowToolbar ? chrome : nil
             pin.riseTop = scratch.listFrame.minY + h + Theme.Space.l // `riseTop`, with the header's new height
         }
         .onChange(of: session?.awaitingFirstMessage == true ? session?.paneID : nil, initial: true) { _, pane in
@@ -4623,6 +4644,55 @@ struct ChatView: View {
         return AnyView(header).modifier(SideSessionsPresentation(parent: key, on: host == nil, ui: sideUI))
     }
 
+    /// The rows that belong to this Agent's work, not to page chrome: they stay under the system toolbar in the tab
+    /// bar's row, so goals, workflows, space tabs and pending state do not disappear with the old title row (#2564).
+    private var oneRowContext: some View {
+        VStack(spacing: 0) {
+            let hasActivity = session?.loop != nil || !(session?.background ?? []).isEmpty
+            let tabs = session?.spaceKey != nil
+            let mode = headerModeSession
+            let sides = self.sides
+            if tabs || hasActivity || mode != nil || !sides.isEmpty {
+                contextRow(tabs: tabs, activity: hasActivity, mode: mode, sides: sides)
+                    .padding(.horizontal, Theme.Space.l)
+                    .padding(.bottom, Theme.Space.s)
+            }
+            if let goal = session?.goal {
+                GoalBar(goal: goal)
+                    .padding(.horizontal, Theme.Space.l)
+                    .padding(.bottom, Theme.Space.s)
+            }
+            if hasWorkflows {
+                workflowBar
+                    .padding(.horizontal, Theme.Space.l)
+                    .padding(.bottom, Theme.Space.s)
+            }
+            if shownCloseout != nil {
+                closeoutCard
+                    .padding(.horizontal, Theme.Space.l)
+                    .padding(.bottom, Theme.Space.s)
+            }
+            if let ports = session?.ports, !ports.isEmpty {
+                SessionPortChips(machine: key.machineRef, ports: ports)
+                    .padding(.horizontal, Theme.Space.l)
+                    .padding(.bottom, Theme.Space.s)
+            }
+            if pane == .chat {
+                statusLine
+                    .padding(.horizontal, Theme.Space.page)
+                    .padding(.bottom, Theme.Space.sm)
+            }
+        }
+        .padding(.top, Theme.Space.xxs)
+        .frame(maxWidth: .infinity)
+        .background(Theme.pageBackground)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { oneRowContextHeight = $0 }
+        #if os(iOS)
+        .sheet(item: $reviewRequest, onDismiss: handleReviewDismiss) { r in reviewPage(r) }
+        #endif
+        .modifier(SideSessionsPresentation(parent: key, on: host == nil, ui: sideUI))
+    }
+
     /// Back: out of files / Git to the chat first, then off the page.
     /// The widest the conversation gets: lines longer than this are hard to read.
     static let readableWidth: CGFloat = 760
@@ -4697,6 +4767,42 @@ struct ChatView: View {
         return split?.isFirstPage != true
     }
 
+    /// The regular-width iPad's Agents chat in the tab bar's row: the session's title follows the same leading Back /
+    /// Sidebar, and the trailing panes, terminal and ⋯ are the side column's.
+    @ToolbarContentBuilder private var oneRowToolbarItems: some ToolbarContent {
+        sideBarItems
+        ToolbarItem(placement: .topBarLeading) { oneRowTitleButton }
+    }
+
+    private var oneRowTitleButton: some View {
+        let link = model.connection.shown
+        let title = Button {
+            Haptics.tap()
+            if link != .online { showLink = true } else { overviewUI.openOverview() }
+        } label: {
+            HStack(spacing: Theme.Space.xs) {
+                if let session, !session.assistant {
+                    AgentMark(session, side: Theme.Size.markXS)
+                    StatusDot(state: session.state, size: Theme.Size.dotS, waiting: session.waitsInBackground)
+                }
+                Text(compactTitle).font(Theme.Font.bodyStrong).lineLimit(1).truncationMode(.tail)
+            }
+            .foregroundStyle(.primary)
+            .scaledFrame(maxWidth: Theme.Size.box200)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(link != .online
+            ? String(localized: "\(compactTitle), \(ConnectionLabel.text(link, hubRestarting: model.hubUpdate?.restarting == true)), view connection details")
+            : String(localized: "\(compactTitle), view session info"))
+        .accessibilityIdentifier("chat.title")
+        .connectionDetails($showLink)
+        .titleSaysLink()
+        #if DEBUG
+        .modifier(UITestSessionProof(session: key.path))
+        #endif
+        return titleMenu(title)
+    }
+
     /// The header's actions as system toolbar items, for the side column: back on top (a custom one, so it leaves files /
     /// Git for the chat first), then the panes, the terminal and ⋯. Each has a title as well as a symbol: the column
     /// shows the symbol, the overflow menu both. A root picked in the sidebar, with the sidebar folded, has the sidebar's
@@ -4724,7 +4830,7 @@ struct ChatView: View {
                     }
                 }
             }
-            Menu { moreMenuItems } label: { Label("More", systemImage: Theme.Icon.more) }
+            moreMenu { Label("More", systemImage: Theme.Icon.more) }
         }
     }
 

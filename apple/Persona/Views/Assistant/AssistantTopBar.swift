@@ -38,6 +38,9 @@ struct AssistantTopBar: View {
     /// Duo, the iPad's Persona column): its one entry (#4206, the owner), so the page has none, the column out or away.
     /// A phone keeps this one.
     var newChatInSidebar = false
+    /// A regular-width iPad's split detail: the controls are system toolbar items beside the iPadOS tab bar, and the
+    /// page draws no floating bar or top margin (`IPadOneRowToolbar`).
+    var inOneRowToolbar = false
     var openSidebar: () -> Void
     var newConversation: () -> Void
     var openKnowledge: () -> Void
@@ -83,7 +86,13 @@ struct AssistantTopBar: View {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("AssistantTopBar")
         #endif
-        bar
+        Group {
+            #if os(iOS)
+            if inOneRowToolbar { oneRowToolbar } else { bar }
+            #else
+            bar
+            #endif
+        }
             #if os(iOS)
             .onChange(of: showInfo || showDefaultPermissions || showBackgroundActivity || showLink || typingFor != nil || showModelSheet,
                       initial: true) { _, open in replySpeechContext?.titleSheetOpen = open }
@@ -151,6 +160,76 @@ struct AssistantTopBar: View {
             await loadModelOptions()
         }
     }
+
+    #if os(iOS)
+    /// iPadOS lays these out beside the tab bar, so the Persona page keeps one top row. The menu and both actions keep
+    /// the floating bar's identifiers and behavior for VoiceOver and the UI tests.
+    private var oneRowToolbar: some View {
+        Color.clear
+            .frame(width: Theme.Size.hairline, height: Theme.Size.hairline)
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarLeading) {
+                    if !(sidebarCounts && sidebarIsColumn && sidebarShown) {
+                        sidebarToolbarButton
+                    }
+                    if faceInColumn { personaToolbarMenu } else { face }
+                }
+                if !newChatInSidebar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            Haptics.tap()
+                            newConversation()
+                        } label: {
+                            Label(String(localized: "New Chat [Quick Actions ea4b29]"), systemImage: Theme.Icon.compose)
+                        }
+                        .disabled(key == nil)
+                        .accessibilityIdentifier("assistant-new")
+                    }
+                }
+            }
+    }
+
+    private var sidebarToolbarButton: some View {
+        Button {
+            Haptics.tap()
+            openSidebar()
+        } label: {
+            Label(String(localized: "Chat History [Shell Components 60636b]"), systemImage: Theme.Icon.sidebar)
+        }
+        .overlay(alignment: .topTrailing) {
+            if sidebarCounts && !sidebarShown { SidebarWaitingBadge() }
+        }
+        .accessibilityIdentifier("assistant-sidebar-button")
+    }
+
+    private var personaToolbarMenu: some View {
+        let link = model.connection.shown
+        return Menu {
+            menuItems(link)
+        } label: {
+            HStack(spacing: Theme.Space.xs) {
+                if let hint {
+                    ThemedIcon(Theme.Icon.successFilled).foregroundStyle(Theme.positive)
+                    Text(hint).lineLimit(1)
+                } else if link != .online {
+                    ConnectionLabel(phase: link, compact: true)
+                } else {
+                    Text(name).foregroundStyle(.primary).lineLimit(1)
+                }
+            }
+            .font(Theme.Font.bodyStrong)
+            .scaledFrame(maxWidth: Theme.Size.box200)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .accessibilityLabel(link != .online ? String(localized: "\(name), \(ConnectionLabel.text(link, hubRestarting: model.hubUpdate?.restarting == true))") : name)
+        .accessibilityHint("Knowledge, details, copy directory and chat info")
+        .accessibilityIdentifier("persona-avatar")
+        .connectionDetails($showLink)
+        .animation(Theme.Motion.standard, value: hint)
+        .task(id: hint) { await clearHint() }
+    }
+    #endif
 
     @ViewBuilder private var bar: some View {
         #if os(iOS)
