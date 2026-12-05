@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -388,8 +389,8 @@ func (s *Service) reportPlacement(ctx context.Context, p *placement, machine, la
 			launcher = row.Launcher
 		}
 	}
-	launcher = s.startLauncher(ctx, launcher)
-	if h, bad := s.launcherUnusable(ctx, machine, launcher); bad {
+	launcher = s.models().StartLauncher(ctx, launcher)
+	if h, bad := s.models().LauncherUnusable(ctx, machine, launcher); bad {
 		p.hit(machine, "launcher_unhealthy", i18n.Args{"launcher": launcher, "kind": h.Kind})
 	}
 	if m, ok := s.devs.Summary(machine); ok && !m.Reachable {
@@ -465,7 +466,7 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 	}
 	cfg := s.admissionSettings(ctx)
 	direction := s.taskDirection(ctx, t)
-	launcher := s.startLauncher(ctx, t.Launcher)
+	launcher := s.models().StartLauncher(ctx, t.Launcher)
 	lim := s.withPoolLimit(ctx, s.limitsFor(ctx, t.Machine, direction, t.Project, cfg).withLauncher(cfg, launcher), t.Pool, launcher)
 	if stage == placementReport {
 		s.placementViolation(ctx, t.Machine, direction, lim)
@@ -533,11 +534,11 @@ func (s *Service) admissionRerouteCompatible(ctx context.Context, task PlanTask,
 	if !s.taskRerouteWorkspace(ctx, task, from, alt) {
 		return false
 	}
-	if !s.launcherOn(ctx, alt.ID, launcher) {
+	if !s.models().LauncherOn(ctx, alt.ID, launcher) {
 		p.hit(alt.ID, "launcher_missing", nil)
 		return false
 	}
-	if health, bad := s.launcherUnusableNow(ctx, alt.ID, launcher); bad {
+	if health, bad := s.models().LauncherUnusableNow(ctx, alt.ID, launcher); bad {
 		p.hit(alt.ID, "launcher_unhealthy", i18n.Args{"launcher": launcher, "kind": health.Kind})
 		return false
 	}
@@ -591,7 +592,7 @@ func (s *Service) previewHealthPlacement(ctx context.Context, t *PlanTask) bool 
 
 // placePlanStart runs after the owner's gate. A quota wait leaves before any
 // claim. The existing admission and workspace queues retain ownership of retries.
-func (s *Service) placePlanStart(ctx context.Context, t *PlanTask, own startPick, params map[string]any, retry bool) (Device, error) {
+func (s *Service) placePlanStart(ctx context.Context, t *PlanTask, own models.StartPick, params map[string]any, retry bool) (Device, error) {
 	// A reachable explicit target must not be replaced by health placement before its scheduler verdict is checked.
 	// Unknown and offline targets keep their existing errors and detours. With no verdict table held no verdict can
 	// apply, so the start skips the machine lookup (#19131 added it to every start).

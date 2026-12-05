@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -42,7 +43,7 @@ func durableQuestion(ix proto.Interaction) bool {
 // survive that reconstruction before the owner is allowed to act on it.
 func (s *Service) persistQuestion(p *pending, status string, resolution proto.Resolution) error {
 	s.fleet.mu.Lock()
-	by := cmpOr(p.endedBy, endedByOf(status, &resolution))
+	by := models.CmpOr(p.endedBy, endedByOf(status, &resolution))
 	s.fleet.mu.Unlock()
 	return s.finishQuestionPersistence(p, s.writeQuestionOutcome(p.ix, status, by, resolution))
 }

@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -200,7 +201,7 @@ func (s *Service) makeSuggestion(ctx context.Context, machine, sid string, model
 		return suggestedReply{}
 	}
 	system := prompts.RenderNextMessage(prompts.NextMessage{Language: answerLanguage(s.hello(ctx).Locale)})
-	r, err := s.purposeModel(purposeSuggestNext).Chat(ctx, ai.Request{System: system,
+	r, err := s.models().PurposeModel(models.PurposeSuggestNext).Chat(ctx, ai.Request{System: system,
 		Messages: []ai.Message{{Role: ai.RoleUser, Content: prompts.RenderNextMessageInput(turns)}}, MaxTokens: suggestMaxTokens})
 	if err != nil {
 		if ctx.Err() == nil && !ai.IsPaused(err) {

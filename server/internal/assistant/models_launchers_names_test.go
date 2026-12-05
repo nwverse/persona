@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,21 +29,21 @@ func TestLauncherSlug(t *testing.T) {
 		// Cut to 40 bytes, and the - the cut leaves at the end goes too.
 		"abcdefghij abcdefghij abcdefghij abcdef xyz": "abcdefghij-abcdefghij-abcdefghij-abcdef",
 	} {
-		got := launcherSlug(in)
+		got := models.LauncherSlug(in)
 		if got != want {
 			t.Errorf("%q: %q, want %q", in, got, want)
 		}
-		if got != "" && (!managedLauncherName.MatchString(got) || len(got) > 42) {
+		if got != "" && (!models.ManagedLauncherName.MatchString(got) || len(got) > 42) {
 			t.Errorf("%q: %q breaks the name rule", in, got)
 		}
 	}
 }
 
 // addCustom is POST /api/v1/launchers without a preset, with a model so the rest of the checks pass.
-func addCustom(t *testing.T, s *Service, fields string) (int, LauncherView) {
+func addCustom(t *testing.T, s *Service, fields string) (int, models.LauncherView) {
 	t.Helper()
 	code, out := postLauncher(t, s, "en", `{`+fields+`,"model":"m"}`)
-	var v LauncherView
+	var v models.LauncherView
 	if code == 200 {
 		if err := json.Unmarshal(out["launcher"], &v); err != nil {
 			t.Fatal(err)
@@ -101,10 +102,10 @@ func TestAddWithoutAPresetGetsAName(t *testing.T) {
 	}
 }
 
-func managedView(t *testing.T, s *Service, name string) LauncherView {
+func managedView(t *testing.T, s *Service, name string) models.LauncherView {
 	t.Helper()
 	var out struct {
-		Launcher LauncherView `json:"launcher"`
+		Launcher models.LauncherView `json:"launcher"`
 	}
 	if err := json.Unmarshal(getJSON(t, s, "/api/v1/launchers/"+name), &out); err != nil {
 		t.Fatal(err)

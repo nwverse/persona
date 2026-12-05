@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -78,7 +79,7 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 	}
 	p.claimed = true
 	p.resolution = &r
-	p.endedBy = cmpOr(endedByOf("", &r), db.EndedBy(ctx)) // for the history: who answered (recordEndBy)
+	p.endedBy = models.CmpOr(endedByOf("", &r), db.EndedBy(ctx)) // for the history: who answered (recordEndBy)
 	if p.resolved == nil {
 		p.resolved = make(chan struct{})
 	}
@@ -91,12 +92,12 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 
 	status := endStatus(r)
 	a.reportStatus = status
-	text := cmpOr(a.op.Unanswered, prompts.RenderSettingUnanswered())
+	text := models.CmpOr(a.op.Unanswered, prompts.RenderSettingUnanswered())
 	var applyErr error
 	switch {
 	case r.UserDenied():
 		a.reportStatus = "denied"
-		text = cmpOr(a.op.Denied, "The user declined the change: nothing changed.")
+		text = models.CmpOr(a.op.Denied, "The user declined the change: nothing changed.")
 		if note := sanitizeOwnerDenyNote(r.Message); note != "" {
 			text += " Owner note: " + note
 		}
@@ -168,7 +169,7 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 		// An assistant/supervisor-attributed Allow is neither an owner Allow nor
 		// an owner Deny. It ends without executing the retained operation.
 		a.reportStatus = "cancelled"
-		text = cmpOr(a.op.Unanswered, "The approval ended without a fresh owner Allow; nothing changed.")
+		text = models.CmpOr(a.op.Unanswered, "The approval ended without a fresh owner Allow; nothing changed.")
 		s.finishPreparedApprovalStore(ctx, p.ix, a.durable, db.PreparedApprovalCancelled)
 	default:
 		s.finishPreparedApprovalStore(ctx, p.ix, a.durable, db.PreparedApprovalCancelled)
@@ -248,7 +249,7 @@ func (s *Service) endPreparedIfBy(p *pending, status, text string, guard func(*p
 			if status == "expired" {
 				text = "The approval window ended before the owner answered; nothing was executed."
 			} else {
-				text = cmpOr(a.op.Unanswered, prompts.RenderSettingUnanswered())
+				text = models.CmpOr(a.op.Unanswered, prompts.RenderSettingUnanswered())
 			}
 		}
 		if by != "" {

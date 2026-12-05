@@ -5,8 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -17,25 +17,15 @@ import (
 // capabilities; if the companion disconnects before start, writable starts retry on the default host while read-only
 // starts fail with the node's reason. Explicit hosts (agy or engine hosts) are preserved.
 
-// checkStartHostName refuses a host no start can name: agy, the Antigravity companion, or an engine host. "" is the
-// computer's default host.
-func checkStartHostName(host string) error {
-	if host == "" || host == proto.HostAgy || proto.IsEngineHost(host) {
-		return nil
-	}
-	return fmt.Errorf("host %q is not where an Agent can start: name agy (the Antigravity companion) or an engine host (%s), "+
-		"or leave it out", host, strings.Join(proto.EngineHostIDs, ", "))
-}
-
 // checkHostLauncher refuses a start that names the companion for a launcher that does not start the Antigravity CLI:
 // the companion runs nothing else. An agent the hub could not tell ("") is the node's to judge.
-func checkHostLauncher(params map[string]any, fit startAgent) error {
-	if host, _ := params["host"].(string); host != proto.HostAgy || fit.agent == "" || fit.agent == "agy" {
+func checkHostLauncher(params map[string]any, fit models.StartAgent) error {
+	if host, _ := params["host"].(string); host != proto.HostAgy || fit.Agent == "" || fit.Agent == "agy" {
 		return nil
 	}
 	launcher, _ := params["launcher"].(string)
 	return fmt.Errorf("host agy (the Antigravity companion) runs only the Antigravity CLI, and launcher %s runs %s: "+
-		"leave host out or pick an agy launcher", launcher, kindName(fit.agent))
+		"leave host out or pick an agy launcher", launcher, models.KindName(fit.Agent))
 }
 
 // companionAway: err is the node's refusal of a start the hub sent to the companion by itself (chosen), because no
@@ -49,9 +39,9 @@ type launchCustodyMeta struct {
 }
 
 func (s *Service) startResolved(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, custody launchCustodyMeta) (proto.Session, error) {
-	s.applyResolvedToParams(ctx, r, params)
+	s.models().ApplyResolvedToParams(ctx, r, params)
 	mid, companion := string(r.Machine), r.Host == "companion"
-	if r.Runtime == "agy" && params["host"] == nil && s.hasAgyCompanion(ctx, mid) {
+	if r.Runtime == "agy" && params["host"] == nil && s.models().HasAgyCompanion(ctx, mid) {
 		params["host"], companion = proto.HostAgy, true
 	}
 	var res struct {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -95,7 +96,7 @@ func (s *Service) sendCloseoutAsk(ctx context.Context, e db.SessionWork, c proto
 		s.putWork(ctx, e)
 		return
 	}
-	s.logf("work %s/%s: asked for its status (no closeout, %s)", k[0], short(k[1]), cmpOr(string(e.Work.Phase), "unsure"))
+	s.logf("work %s/%s: asked for its status (no closeout, %s)", k[0], short(k[1]), models.CmpOr(string(e.Work.Phase), "unsure"))
 	s.workEvent(k[0], k[1], closeoutAskSentEvent, map[string]any{"after": now.Sub(e.TurnAt).Seconds(), "phase": string(e.Work.Phase)})
 }
 

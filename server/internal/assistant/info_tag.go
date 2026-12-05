@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -227,7 +228,7 @@ func infoTagFailure(err error) string {
 // is tagged once.
 func (s *Service) infoTag(ctx context.Context, text string, focus []string, timeout time.Duration) ([]string, error) {
 	focus, _ = normalCategories(focus)
-	fp, err := s.modelFingerprint(ctx, purposeInfoTag)
+	fp, err := s.models().ModelFingerprint(ctx, models.PurposeInfoTag)
 	if err != nil {
 		return nil, err
 	}
@@ -236,7 +237,7 @@ func (s *Service) infoTag(ctx context.Context, text string, focus []string, time
 		return cats, nil
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
-	cats, err := tagInfoWith(cctx, s.purposeModel(purposeInfoTag), text, focus)
+	cats, err := tagInfoWith(cctx, s.models().PurposeModel(models.PurposeInfoTag), text, focus)
 	cancel()
 	if err != nil {
 		return nil, err

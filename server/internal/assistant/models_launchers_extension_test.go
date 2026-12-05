@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -38,8 +39,8 @@ var strippedLauncherKeys = []string{
 
 // richLauncherView fills every sensitive field LauncherView carries, so the whitelist test below fails when a new
 // field leaks into the extension's answer.
-func richLauncherView() LauncherView {
-	return LauncherView{
+func richLauncherView() models.LauncherView {
+	return models.LauncherView{
 		Kind:        "launcher",
 		Agent:       "claude",
 		API:         "messages",
@@ -88,7 +89,7 @@ func richLauncherView() LauncherView {
 // The redaction function's output is a whitelist, not a filtered view: a fully loaded LauncherView keeps only the
 // selector fields, and each model keeps only id and name.
 func TestLaunchersForExtensionWhitelist(t *testing.T) {
-	got := launchersForExtension([]LauncherView{richLauncherView()})
+	got := models.LaunchersForExtension([]models.LauncherView{richLauncherView()})
 	if len(got) != 1 {
 		t.Fatalf("one launcher in, %d out", len(got))
 	}
@@ -149,7 +150,7 @@ func extensionListRequest(t *testing.T, s *Service) *httptest.ResponseRecorder {
 // seedRedactionProvider stores a launcher carrying every kind of sensitive field through the service's own path.
 func seedRedactionProvider(t *testing.T, s *Service) {
 	t.Helper()
-	putLaunchers(t, s, storedLauncher{
+	putLaunchers(t, s, models.StoredLauncher{
 		ManagedLauncher: proto.ManagedLauncher{
 			Name:       "gw",
 			BaseURL:    "https://gw.example.com",

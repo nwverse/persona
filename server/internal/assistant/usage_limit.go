@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -39,7 +40,7 @@ func usageLimitTurnText(text string) bool {
 	if kind, _ := proto.CLIErrorKind(text); kind != "" {
 		return kind == proto.CLIErrorQuota
 	}
-	return classifyLauncherError(text) == errKindUsageLimit
+	return models.ClassifyLauncherError(text) == models.ErrKindUsageLimit
 }
 
 // decorateLimit completes what the session list says of a usage limit (sess decorated with its turn error): Claude
@@ -59,7 +60,7 @@ func decorateLimit(sess *proto.Session) {
 		return
 	}
 	if sess.TurnErrorResetsAt == nil {
-		if t, ok := usageLimitResetText(sess.TurnError, sess.UpdatedAt); ok {
+		if t, ok := models.UsageLimitResetText(sess.TurnError, sess.UpdatedAt); ok {
 			sess.TurnErrorResetsAt = &t
 		}
 	}

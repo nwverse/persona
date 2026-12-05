@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -131,7 +132,7 @@ func TestProviderTestClassifiesSyntheticGatewayFailures(t *testing.T) {
 			}))
 			t.Cleanup(gw.Close)
 			s, _ := launcherTestService(t)
-			out := s.providerTest(i18n.With(context.Background(), i18n.En), probeInput{BaseURL: gw.URL, APIKey: fakeKey, Model: "synthetic-model"})
+			out := s.models().ProviderTest(i18n.With(context.Background(), i18n.En), models.ProbeInput{BaseURL: gw.URL, APIKey: fakeKey, Model: "synthetic-model"})
 			code, _ := out["code"].(string)
 			msg, _ := out["error"].(string)
 			if out["ok"] != false || code != tc.wantCode || !strings.Contains(msg, tc.wantHead) || !strings.Contains(msg, tc.wantDetail) {
@@ -154,7 +155,7 @@ func TestProviderDiscoverKeepsMissingEndpointClassification(t *testing.T) {
 	}))
 	t.Cleanup(gw.Close)
 	s, _ := launcherTestService(t)
-	out := s.providerDiscover(i18n.With(context.Background(), i18n.En), probeInput{BaseURL: gw.URL, APIKey: fakeKey})
+	out := s.models().ProviderDiscover(i18n.With(context.Background(), i18n.En), models.ProbeInput{BaseURL: gw.URL, APIKey: fakeKey})
 	msg, _ := out["error"].(string)
 	if out["code"] != "not_found" || !strings.Contains(msg, "Model-list endpoint not found (404)") || strings.Contains(msg, "synthetic model missing") {
 		t.Fatalf("providerDiscover() = %v, want the established missing model-list endpoint result", out)
@@ -163,7 +164,7 @@ func TestProviderDiscoverKeepsMissingEndpointClassification(t *testing.T) {
 
 func syntheticModelCall(ctx context.Context, s *Service) error {
 	raw, _ := json.Marshal(assistantwire.ExtensionComplete{Extension: "kb-curator", Params: json.RawMessage(`{"messages":[{"role":"user","content":"x"}]}`)})
-	_, ok, err := s.modelsRequest(ctx, assistantwire.MethodModelsExtensionComplete, raw)
+	_, ok, err := s.models().ModelsRequest(ctx, assistantwire.MethodModelsExtensionComplete, raw)
 	if !ok {
 		return errors.New("model call not answered")
 	}
@@ -264,14 +265,14 @@ func TestManagerDirectCallKeepsPauseAndRefusalMappings(t *testing.T) {
 
 func TestModelCallErrorKeepsNotConfiguredAndTimeoutMappings(t *testing.T) {
 	_, notConfigured := ai.New(ai.Config{}).Chat(context.Background(), ai.Request{})
-	err := modelCallError(context.Background(), i18n.En, notConfigured)
+	err := models.ModelCallError(context.Background(), i18n.En, notConfigured)
 	var re *rpc.Error
 	if !errors.As(err, &re) || re.Code != assistantwire.CodeModelUnavailable || re.Message != "model.complete: "+notConfigured.Error() {
 		t.Fatalf("not-configured error = %v, want its established code and text", err)
 	}
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
-	err = modelCallError(ctx, i18n.En, errors.New("synthetic upstream failure"))
+	err = models.ModelCallError(ctx, i18n.En, errors.New("synthetic upstream failure"))
 	if !errors.As(err, &re) || re.Code != assistantwire.CodeModelTimeout || re.Message != "model.complete: timed out" {
 		t.Fatalf("timeout error = %v, want its established code and text", err)
 	}
@@ -367,7 +368,7 @@ func TestChatProbeCompatibilityRequestAllowedWithNoRetryHeader(t *testing.T) {
 			}))
 			t.Cleanup(gw.Close)
 			s, _ := launcherTestService(t)
-			out := s.providerTest(i18n.With(context.Background(), i18n.En), probeInput{BaseURL: gw.URL, Model: "synthetic-model", API: "chat", Effort: tc.effort})
+			out := s.models().ProviderTest(i18n.With(context.Background(), i18n.En), models.ProbeInput{BaseURL: gw.URL, Model: "synthetic-model", API: "chat", Effort: tc.effort})
 			if calls != 2 || out["ok"] != true || out["error"] != nil || tc.wantEffortNone && out["effort"] != "" {
 				t.Fatalf("calls = %d, providerTest() = %v, want the corrected second request to succeed", calls, out)
 			}
@@ -413,7 +414,7 @@ func TestGatewayMessagePrecedenceAndBoundedFallback(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := gatewayMessage([]byte(tc.raw)); got != tc.want {
+			if got := models.GatewayMessage([]byte(tc.raw)); got != tc.want {
 				t.Fatalf("gatewayMessage() = %q, want %q", got, tc.want)
 			}
 		})

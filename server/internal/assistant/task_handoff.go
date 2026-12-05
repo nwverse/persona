@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -12,19 +13,19 @@ import (
 
 // taskHandoff is rendered after placement and launcher fitting. An optional node.info read must never turn a
 // usable assignment into a failed or indefinitely waiting start merely because its handoff hint is unavailable.
-func (s *Service) taskHandoff(ctx context.Context, machine string, fit startAgent) string {
+func (s *Service) taskHandoff(ctx context.Context, machine string, fit models.StartAgent) string {
 	return prompts.RenderTaskHandoff(s.taskEntry(ctx, machine, fit))
 }
 
 // taskEntry is the verified way the fitted Agent reaches its own Persona tools: the MCP tools, the terminal entry
 // (the node's executable), or none. The handoff note names it, and a task leader's note follows it (#12136).
-func (s *Service) taskEntry(ctx context.Context, machine string, fit startAgent) prompts.TaskHandoff {
-	source := compat.Source(fit.source)
+func (s *Service) taskEntry(ctx context.Context, machine string, fit models.StartAgent) prompts.TaskHandoff {
+	source := compat.Source(fit.Source)
 	// A runtime or app's same-family agent does not establish terminal caller identity.
 	// Paseo injects the existing Persona MCP server into its Claude and Codex providers.
-	terminal := isTerminalLauncherSource(source, fit.agent)
-	mcp := terminal && fit.agent == "claude" || source == proto.EnginePaseo && (fit.agent == "claude" || fit.agent == "codex")
-	return s.taskEntryFor(ctx, machine, fit.agent, mcp, terminal)
+	terminal := models.IsTerminalLauncherSource(source, fit.Agent)
+	mcp := terminal && fit.Agent == "claude" || source == proto.EnginePaseo && (fit.Agent == "claude" || fit.Agent == "codex")
+	return s.taskEntryFor(ctx, machine, fit.Agent, mcp, terminal)
 }
 
 // adoptedTaskEntry uses the running session's provenance. A Codex app-server thread

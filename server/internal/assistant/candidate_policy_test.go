@@ -13,19 +13,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func policyTier(policy string) ModelTier {
-	return ModelTier{
+func policyTier(policy string) models.ModelTier {
+	return models.ModelTier{
 		Launcher:        "claude",
 		Model:           "m0",
 		Description:     "Development",
 		CandidatePolicy: policy,
-		Candidates: []TierCandidate{
+		Candidates: []models.TierCandidate{
 			{Launcher: "claude", Model: "m0"},
 			{Launcher: "codex", Model: "m1"},
 		},
@@ -47,10 +48,10 @@ func policyService(t *testing.T) (*Service, *fleetDevs, *fakeHub) {
 		},
 	}}
 	s.devs = d
-	s.recordHealth(context.Background(), "server", "claude", healthResult{ok: true, agent: "claude", source: healthSourceCheck})
-	s.recordHealth(context.Background(), "server", "codex", healthResult{ok: true, agent: "codex", source: healthSourceCheck})
-	putTierProfiles(t, s, "economy", map[string]ModelTier{
-		"ordered": policyTier(candidatePolicyOrdered),
+	s.models().RecordHealth(context.Background(), "server", "claude", models.HealthResult{Ok: true, Agent: "claude", Source: models.HealthSourceCheck})
+	s.models().RecordHealth(context.Background(), "server", "codex", models.HealthResult{Ok: true, Agent: "codex", Source: models.HealthSourceCheck})
+	putTierProfiles(t, s, "economy", map[string]models.ModelTier{
+		"ordered": policyTier(models.CandidatePolicyOrdered),
 		"pace":    policyTier(""),
 	}, nil)
 	return s, d, f
@@ -65,8 +66,8 @@ func TestCandidatePolicyCanonicalAndSerialized(t *testing.T) {
 		{"", "", true},
 		{"pace", "", true},
 		{" pace ", "", true},
-		{"ordered", candidatePolicyOrdered, true},
-		{" ordered ", candidatePolicyOrdered, true},
+		{"ordered", models.CandidatePolicyOrdered, true},
+		{" ordered ", models.CandidatePolicyOrdered, true},
 		{"fastest", "", false},
 	} {
 		got, ok := assistantwire.CanonicalCandidatePolicy(c.in)
@@ -74,15 +75,15 @@ func TestCandidatePolicyCanonicalAndSerialized(t *testing.T) {
 			t.Errorf("CanonicalCandidatePolicy(%q) = %q, %v; want %q, %v", c.in, got, ok, c.want, c.ok)
 		}
 	}
-	raw, err := json.Marshal(ModelTier{Launcher: "claude"})
+	raw, err := json.Marshal(models.ModelTier{Launcher: "claude"})
 	if err != nil || strings.Contains(string(raw), "candidate_policy") {
 		t.Fatalf("default tier serialization changed: %s (%v)", raw, err)
 	}
-	raw, err = json.Marshal(policyTier(candidatePolicyOrdered))
+	raw, err = json.Marshal(policyTier(models.CandidatePolicyOrdered))
 	if err != nil || !strings.Contains(string(raw), `"candidate_policy":"ordered"`) {
 		t.Fatalf("ordered tier serialization: %s (%v)", raw, err)
 	}
-	pace := policyTier(candidatePolicyPace)
+	pace := policyTier(models.CandidatePolicyPace)
 	pace.Normalize()
 	if pace.CandidatePolicy != "" {
 		t.Fatalf("pace was not canonicalized to the default: %+v", pace)
@@ -98,11 +99,11 @@ func TestOrderedHeadroomUsesRemainingReserveNotLinearPace(t *testing.T) {
 			paceAt(now, "7d", 10080, 4*24*time.Hour, 55, ""),
 		},
 	}
-	pace := headroomOfFor([]proto.UsageAccount{account}, "claude", "", now, candidatePolicyPace)
+	pace := models.HeadroomOfFor([]proto.UsageAccount{account}, "claude", "", now, models.CandidatePolicyPace)
 	if !pace.Known || pace.H != 0 || pace.RecoversAt == nil {
 		t.Fatalf("pace headroom = %+v, want known zero with a recovery time", pace)
 	}
-	ordered := headroomOfFor([]proto.UsageAccount{account}, "claude", "", now, candidatePolicyOrdered)
+	ordered := models.HeadroomOfFor([]proto.UsageAccount{account}, "claude", "", now, models.CandidatePolicyOrdered)
 	if !ordered.Known || math.Abs(ordered.H-0.35) > 1e-9 || ordered.RecoversAt != nil {
 		t.Fatalf("ordered headroom = %+v, want 35 points from the weekly reserve", ordered)
 	}
@@ -126,7 +127,7 @@ func TestOrderedWindowReserveAndExhaustion(t *testing.T) {
 		{name: "used without reset stays unknown", w: proto.UsageWindow{Label: "5h", WindowMinutes: 300, UsedPercent: 1}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			pp, at, ok := windowHeadroomFor(c.w, now, candidatePolicyOrdered)
+			pp, at, ok := models.WindowHeadroomFor(c.w, now, models.CandidatePolicyOrdered)
 			if ok != c.ok {
 				t.Fatalf("ok = %v, want %v", ok, c.ok)
 			}
@@ -148,41 +149,43 @@ func TestOrderedWindowReserveAndExhaustion(t *testing.T) {
 	stale := proto.UsageAccount{ID: "stale", Provider: "claude", Stale: true, Windows: []proto.UsageWindow{
 		paceAt(now, "5h", 300, time.Hour, 0, ""),
 	}}
-	if got := headroomOfFor([]proto.UsageAccount{stale}, "claude", "", now, candidatePolicyOrdered); got.Known || !got.Stale {
+	if got := models.HeadroomOfFor([]proto.UsageAccount{stale}, "claude", "", now, models.CandidatePolicyOrdered); got.Known || !got.Stale {
 		t.Fatalf("stale ordered quota = %+v, want unknown and stale", got)
 	}
 }
 
 func TestOrderedScoreKeepsDeclaredOrder(t *testing.T) {
-	known := func(h float64) candidateHeadroom { return candidateHeadroom{Known: true, H: h, Percent: h * 100} }
-	slow := candidateStats{N: 10, MinutesP50: 30, FirstPass: 0.5}
-	fast := candidateStats{N: 10, MinutesP50: 10, FirstPass: 1}
-	in := []scoreInput{
+	known := func(h float64) models.CandidateHeadroom {
+		return models.CandidateHeadroom{Known: true, H: h, Percent: h * 100}
+	}
+	slow := models.CandidateStats{N: 10, MinutesP50: 30, FirstPass: 0.5}
+	fast := models.CandidateStats{N: 10, MinutesP50: 10, FirstPass: 1}
+	in := []models.ScoreInput{
 		{Index: 0, Launcher: "claude", Model: "m0", Usable: true, Headroom: known(0.35), Stats: slow},
 		{Index: 1, Launcher: "codex", Model: "m1", Usable: true, Stats: fast},
 	}
-	if got := scoreCandidates(in, candidateStats{}, candidatePolicyPace); got.Index != 1 {
+	if got := models.ScoreCandidates(in, models.CandidateStats{}, models.CandidatePolicyPace); got.Index != 1 {
 		t.Fatalf("pace chose %d, want the better score at 1: %+v", got.Index, got.Scores)
 	}
-	got := scoreCandidates(in, candidateStats{}, candidatePolicyOrdered)
-	if got.Index != 0 || got.Reason != dispatchFirst {
+	got := models.ScoreCandidates(in, models.CandidateStats{}, models.CandidatePolicyOrdered)
+	if got.Index != 0 || got.Reason != models.DispatchFirst {
 		t.Fatalf("ordered chose %d (%s), want candidate 0 first: %+v", got.Index, got.Reason, got.Scores)
 	}
 
 	in[0].Headroom = known(0)
-	if got := scoreCandidates(in, candidateStats{}, candidatePolicyOrdered); got.Index != 1 || got.Reason != dispatchQuota {
+	if got := models.ScoreCandidates(in, models.CandidateStats{}, models.CandidatePolicyOrdered); got.Index != 1 || got.Reason != models.DispatchQuota {
 		t.Fatalf("reserve exhaustion chose %d (%s), want 1 (quota): %+v", got.Index, got.Reason, got.Scores)
 	}
 	in[0].Usable = false
-	if got := scoreCandidates(in, candidateStats{}, candidatePolicyOrdered); got.Index != 1 || got.Reason != dispatchUnavailable {
+	if got := models.ScoreCandidates(in, models.CandidateStats{}, models.CandidatePolicyOrdered); got.Index != 1 || got.Reason != models.DispatchUnavailable {
 		t.Fatalf("unavailable candidate chose %d (%s), want 1 (unavailable): %+v", got.Index, got.Reason, got.Scores)
 	}
-	in[0].Usable, in[0].Headroom = true, candidateHeadroom{}
-	if got := scoreCandidates(in, candidateStats{}, candidatePolicyOrdered); got.Index != 0 || got.Reason != dispatchFirst {
+	in[0].Usable, in[0].Headroom = true, models.CandidateHeadroom{}
+	if got := models.ScoreCandidates(in, models.CandidateStats{}, models.CandidatePolicyOrdered); got.Index != 0 || got.Reason != models.DispatchFirst {
 		t.Fatalf("unknown quota excluded candidate 0: %d (%s): %+v", got.Index, got.Reason, got.Scores)
 	}
 	in[0].Headroom, in[1].Headroom = known(0), known(0)
-	if got := scoreCandidates(in, candidateStats{}, candidatePolicyOrdered); got.Index != 0 || got.Reason != dispatchOverPace {
+	if got := models.ScoreCandidates(in, models.CandidateStats{}, models.CandidatePolicyOrdered); got.Index != 0 || got.Reason != models.DispatchOverPace {
 		t.Fatalf("all candidates exhausted chose %d (%s), want the first usable over pace: %+v", got.Index, got.Reason, got.Scores)
 	}
 }
@@ -190,27 +193,27 @@ func TestOrderedScoreKeepsDeclaredOrder(t *testing.T) {
 func TestOrderedTierPickAndRoutingRecords(t *testing.T) {
 	s, _, _ := policyService(t)
 	ctx := context.Background()
-	pick, err := s.pickTierCandidate(ctx, "ordered", tierFacts{Machine: "server"})
+	pick, err := s.models().PickTierCandidate(ctx, "ordered", models.TierFacts{Machine: "server"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pick.Candidate != 0 || pick.Reason != dispatchFirst || pick.Policy != candidatePolicyOrdered ||
+	if pick.Candidate != 0 || pick.Reason != models.DispatchFirst || pick.Policy != models.CandidatePolicyOrdered ||
 		len(pick.Scores) != 2 || math.Abs(pick.Scores[0].Headroom.Percent-35) > 1e-9 {
 		t.Fatalf("ordered pick = %+v", pick)
 	}
-	dispatch := pick.dispatch()
-	if dispatch.Args["policy"] != candidatePolicyOrdered {
+	dispatch := pick.Dispatch()
+	if dispatch.Args["policy"] != models.CandidatePolicyOrdered {
 		t.Fatalf("dispatch args = %+v, want policy ordered", dispatch.Args)
 	}
-	var detail modelRoutingDetail
-	if err := json.Unmarshal(modelRoutingOf(pick, "server").Detail, &detail); err != nil {
+	var detail models.ModelRoutingDetail
+	if err := json.Unmarshal(models.ModelRoutingOf(pick, "server").Detail, &detail); err != nil {
 		t.Fatal(err)
 	}
-	if detail.Policy != candidatePolicyOrdered {
+	if detail.Policy != models.CandidatePolicyOrdered {
 		t.Fatalf("model_routing detail policy = %q, want ordered", detail.Policy)
 	}
 
-	view, err := s.modelProfileCandidates(ctx, "economy")
+	view, err := s.models().ModelProfileCandidates(ctx, "economy")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,12 +233,12 @@ func TestOrderedTierPickSkipsUnhealthyAndCoolingCandidates(t *testing.T) {
 	t.Run("unhealthy", func(t *testing.T) {
 		s, _, _ := policyService(t)
 		ctx := context.Background()
-		s.recordHealth(ctx, "server", "claude", healthResult{err: "401 invalid key", source: healthSourceCheck})
-		pick, err := s.pickTierCandidate(ctx, "ordered", tierFacts{Machine: "server"})
+		s.models().RecordHealth(ctx, "server", "claude", models.HealthResult{Err: "401 invalid key", Source: models.HealthSourceCheck})
+		pick, err := s.models().PickTierCandidate(ctx, "ordered", models.TierFacts{Machine: "server"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if pick.Candidate != 1 || pick.Reason != dispatchUnavailable {
+		if pick.Candidate != 1 || pick.Reason != models.DispatchUnavailable {
 			t.Fatalf("unhealthy candidate pick = %+v, want candidate 1 unavailable", pick)
 		}
 	})
@@ -248,17 +251,17 @@ func TestOrderedTierPickSkipsUnhealthyAndCoolingCandidates(t *testing.T) {
 		d.gateways = proto.GatewayAccounts{Accounts: []proto.GatewayAccount{{
 			Source: "pool-a", AccountID: "1", Provider: "claude", Status: "cooldown", CooldownUntil: &cool,
 		}}}
-		withLauncherGroups(s, LauncherGroup{Name: "gateway", Launchers: []string{"gw-claude"}, Cap: 2,
-			QuotaPool: &GatewayQuotaPool{Source: "pool-a", Provider: "claude"}})
-		putTierProfiles(t, s, "economy", map[string]ModelTier{"ordered": {
-			Launcher: "gw-claude", Model: "m0", CandidatePolicy: candidatePolicyOrdered,
-			Candidates: []TierCandidate{{Launcher: "gw-claude", Model: "m0"}, {Launcher: "codex", Model: "m1"}},
+		withLauncherGroups(s, models.LauncherGroup{Name: "gateway", Launchers: []string{"gw-claude"}, Cap: 2,
+			QuotaPool: &models.GatewayQuotaPool{Source: "pool-a", Provider: "claude"}})
+		putTierProfiles(t, s, "economy", map[string]models.ModelTier{"ordered": {
+			Launcher: "gw-claude", Model: "m0", CandidatePolicy: models.CandidatePolicyOrdered,
+			Candidates: []models.TierCandidate{{Launcher: "gw-claude", Model: "m0"}, {Launcher: "codex", Model: "m1"}},
 		}}, nil)
-		pick, err := s.pickTierCandidate(context.Background(), "ordered", tierFacts{Machine: "server"})
+		pick, err := s.models().PickTierCandidate(context.Background(), "ordered", models.TierFacts{Machine: "server"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if pick.Candidate != 1 || pick.Reason != dispatchQuota || len(pick.Scores) != 2 ||
+		if pick.Candidate != 1 || pick.Reason != models.DispatchQuota || len(pick.Scores) != 2 ||
 			pick.Scores[0].Headroom.H != 0 || pick.Scores[0].Headroom.RecoversAt == nil {
 			t.Fatalf("cooling pool pick = %+v, want candidate 1 quota", pick)
 		}
@@ -268,21 +271,21 @@ func TestOrderedTierPickSkipsUnhealthyAndCoolingCandidates(t *testing.T) {
 func TestOrderedContinuationKeepsTheReserveCandidate(t *testing.T) {
 	s, _, _ := policyService(t)
 	ctx := context.Background()
-	keep := func(tier string) *tierKeep {
-		return &tierKeep{Prev: TaskDispatch{Tier: tier, Candidate: 0, Of: 2, Launcher: "claude", Model: "m0", Reason: dispatchFirst}}
+	keep := func(tier string) *models.TierKeep {
+		return &models.TierKeep{Prev: models.TaskDispatch{Tier: tier, Candidate: 0, Of: 2, Launcher: "claude", Model: "m0", Reason: models.DispatchFirst}}
 	}
-	ordered, err := s.pickTierCandidate(ctx, "ordered", tierFacts{Machine: "server", Keep: keep("ordered")})
+	ordered, err := s.models().PickTierCandidate(ctx, "ordered", models.TierFacts{Machine: "server", Keep: keep("ordered")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ordered.Candidate != 0 || ordered.Reason != dispatchKept {
+	if ordered.Candidate != 0 || ordered.Reason != models.DispatchKept {
 		t.Fatalf("ordered continuation = %+v, want candidate 0 kept", ordered)
 	}
-	pace, err := s.pickTierCandidate(ctx, "pace", tierFacts{Machine: "server", Keep: keep("pace")})
+	pace, err := s.models().PickTierCandidate(ctx, "pace", models.TierFacts{Machine: "server", Keep: keep("pace")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pace.Candidate != 1 || pace.Reason != dispatchSwitched || pace.Args["rule"] != switchQuota {
+	if pace.Candidate != 1 || pace.Reason != models.DispatchSwitched || pace.Args["rule"] != models.SwitchQuota {
 		t.Fatalf("pace continuation = %+v, want candidate 1 switched for quota", pace)
 	}
 }
@@ -290,25 +293,25 @@ func TestOrderedContinuationKeepsTheReserveCandidate(t *testing.T) {
 func TestOrderedProfileTrialRecordsPolicy(t *testing.T) {
 	s, _, _ := policyService(t)
 	ctx := context.Background()
-	ordered := policyTier(candidatePolicyOrdered)
-	ps := modelProfiles{Revision: 2, Profiles: []ModelProfile{
-		{ID: "active", Name: "Active", Tiers: map[string]ModelTier{"dev": {Launcher: "claude", Model: "m0"}}},
-		{ID: "trial", Name: "Trial", Tiers: map[string]ModelTier{"dev": ordered}},
+	ordered := policyTier(models.CandidatePolicyOrdered)
+	ps := models.ModelProfiles{Revision: 2, Profiles: []models.ModelProfile{
+		{ID: "active", Name: "Active", Tiers: map[string]models.ModelTier{"dev": {Launcher: "claude", Model: "m0"}}},
+		{ID: "trial", Name: "Trial", Tiers: map[string]models.ModelTier{"dev": ordered}},
 	}}
-	if err := s.store().PutSetting(ctx, modelProfilesKey, ps); err != nil {
+	if err := s.store().PutSetting(ctx, models.ModelProfilesKey, ps); err != nil {
 		t.Fatal(err)
 	}
 	active := db.ModelRoutingRow{ProfileID: "active", Tier: "dev", At: time.Now().UTC(), Detail: json.RawMessage(`{"machine":"server"}`)}
-	s.recordTrialRoutings(ctx, active)
+	s.models().RecordTrialRoutings(ctx, active)
 	rows := s.store().(*memStore).ModelRoutings()
 	if len(rows) != 1 || rows[0].ProfileID != "trial" || rows[0].Candidate != 0 {
 		t.Fatalf("trial rows = %+v", rows)
 	}
-	var detail modelRoutingDetail
+	var detail models.ModelRoutingDetail
 	if err := json.Unmarshal(rows[0].Detail, &detail); err != nil {
 		t.Fatal(err)
 	}
-	if detail.Policy != candidatePolicyOrdered {
+	if detail.Policy != models.CandidatePolicyOrdered {
 		t.Fatalf("trial detail policy = %q, want ordered", detail.Policy)
 	}
 }
@@ -316,13 +319,13 @@ func TestOrderedProfileTrialRecordsPolicy(t *testing.T) {
 func TestCandidatePolicyPutPreservesOmissionAndResetsExplicitly(t *testing.T) {
 	s, _, st := modelService(t)
 	ctx := context.Background()
-	storeProfiles(t, st, ModelProfile{ID: "custom", Name: "Custom", Tiers: map[string]ModelTier{"dev": {
-		Launcher: "claude", Model: "m0", Description: "Development", CandidatePolicy: candidatePolicyOrdered,
-		Candidates: []TierCandidate{{Launcher: "claude", Model: "m0"}, {Launcher: "codex", Model: "m1"}},
+	storeProfiles(t, st, models.ModelProfile{ID: "custom", Name: "Custom", Tiers: map[string]models.ModelTier{"dev": {
+		Launcher: "claude", Model: "m0", Description: "Development", CandidatePolicy: models.CandidatePolicyOrdered,
+		Candidates: []models.TierCandidate{{Launcher: "claude", Model: "m0"}, {Launcher: "codex", Model: "m1"}},
 	}}})
-	read := func() (ModelTier, int64) {
+	read := func() (models.ModelTier, int64) {
 		t.Helper()
-		ps, _, err := s.readModelProfiles(ctx)
+		ps, _, err := s.models().ReadModelProfiles(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -342,24 +345,24 @@ func TestCandidatePolicyPutPreservesOmissionAndResetsExplicitly(t *testing.T) {
 	tier, revision := read()
 	put(fmt.Sprintf(`{"revision":%d,"name":"Custom","tiers":{"dev":{"launcher":"claude","model":"m2","description":"Development"}}}`, revision), http.StatusOK)
 	tier, revision = read()
-	if tier.CandidatePolicy != candidatePolicyOrdered || tier.Model != "m2" || len(tier.Candidates) != 2 || tier.Candidates[0].Model != "m2" {
+	if tier.CandidatePolicy != models.CandidatePolicyOrdered || tier.Model != "m2" || len(tier.Candidates) != 2 || tier.Candidates[0].Model != "m2" {
 		t.Fatalf("older flat PUT lost hidden candidates or policy: %+v", tier)
 	}
 
 	// The older flat-shape rename path preserves the same hidden field.
 	put(fmt.Sprintf(`{"revision":%d,"name":"Custom","tiers":{"coding":{"launcher":"claude","model":"m2","description":"Development"}}}`, revision), http.StatusOK)
-	all, _, err := s.readModelProfiles(ctx)
+	all, _, err := s.models().ReadModelProfiles(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	renamed, ok := all.Profiles[0].Tiers["coding"]
-	if !ok || renamed.CandidatePolicy != candidatePolicyOrdered || len(renamed.Candidates) != 2 {
+	if !ok || renamed.CandidatePolicy != models.CandidatePolicyOrdered || len(renamed.Candidates) != 2 {
 		t.Fatalf("rename lost policy or candidates: %+v", all.Profiles[0].Tiers)
 	}
 	revision = all.Revision
 
 	put(fmt.Sprintf(`{"revision":%d,"name":"Custom","tiers":{"coding":{"launcher":"claude","model":"m2","description":"Development","candidate_policy":"pace"}}}`, revision), http.StatusOK)
-	all, _, err = s.readModelProfiles(ctx)
+	all, _, err = s.models().ReadModelProfiles(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,13 +372,13 @@ func TestCandidatePolicyPutPreservesOmissionAndResetsExplicitly(t *testing.T) {
 	revision = all.Revision
 
 	put(fmt.Sprintf(`{"revision":%d,"name":"Custom","tiers":{"coding":{"launcher":"claude","model":"m2","description":"Development","candidate_policy":"ordered"}}}`, revision), http.StatusOK)
-	all, _, err = s.readModelProfiles(ctx)
+	all, _, err = s.models().ReadModelProfiles(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	revision = all.Revision
 	put(fmt.Sprintf(`{"revision":%d,"name":"Custom","tiers":{"coding":{"launcher":"claude","model":"m2","description":"Development","candidate_policy":""}}}`, revision), http.StatusOK)
-	all, _, err = s.readModelProfiles(ctx)
+	all, _, err = s.models().ReadModelProfiles(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -393,7 +396,7 @@ func TestCandidatePolicyPutPreservesOmissionAndResetsExplicitly(t *testing.T) {
 
 func TestCandidatePolicyInvalidPutIsLocalized(t *testing.T) {
 	s, _, st := modelService(t)
-	storeProfiles(t, st, ModelProfile{ID: "custom", Name: "Custom", Tiers: map[string]ModelTier{"dev": {Launcher: "claude"}}})
+	storeProfiles(t, st, models.ModelProfile{ID: "custom", Name: "Custom", Tiers: map[string]models.ModelTier{"dev": {Launcher: "claude"}}})
 	revision := profilesOf(t, s).Revision
 	for _, lang := range i18n.Langs {
 		body := fmt.Sprintf(`{"revision":%d,"name":"Custom","tiers":{"dev":{"launcher":"claude","candidate_policy":"fastest"}}}`, revision)
@@ -427,7 +430,7 @@ func TestCandidatePolicyPersonaSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	after := change.profileAfter["economy"].Tiers["pace"]
-	if after.CandidatePolicy != candidatePolicyOrdered || !strings.Contains(change.cardText(i18n.En), i18n.T(i18n.En, "assistant-model_profiles.candidate_policy_ordered")) {
+	if after.CandidatePolicy != models.CandidatePolicyOrdered || !strings.Contains(change.cardText(i18n.En), i18n.T(i18n.En, "assistant-model_profiles.candidate_policy_ordered")) {
 		t.Fatalf("persona_settings proposal = %+v, card %q", after, change.cardText(i18n.En))
 	}
 	reset, err := s.setModelTiers(ctx, json.RawMessage(`{"tier":"ordered","candidate_policy":"pace","profiles":["economy"]}`))
@@ -449,12 +452,12 @@ func TestOrderedCandidatePolicyConcurrentPicks(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			pick, err := s.pickTierCandidate(context.Background(), "ordered", tierFacts{Machine: "server"})
+			pick, err := s.models().PickTierCandidate(context.Background(), "ordered", models.TierFacts{Machine: "server"})
 			if err != nil {
 				errs <- err.Error()
 				return
 			}
-			if pick.Candidate != 0 || pick.Reason != dispatchFirst || pick.Policy != candidatePolicyOrdered {
+			if pick.Candidate != 0 || pick.Reason != models.DispatchFirst || pick.Policy != models.CandidatePolicyOrdered {
 				errs <- fmt.Sprintf("pick = %+v", pick)
 			}
 		}()

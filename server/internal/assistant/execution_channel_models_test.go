@@ -8,12 +8,13 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func syntheticMultiProtocolChannel() storedChannel {
-	return storedChannel{
+func syntheticMultiProtocolChannel() models.StoredChannel {
+	return models.StoredChannel{
 		Name:        "relaygate",
 		DisplayName: "RelayGate",
 		BaseURL:     "https://relaygate.example.test",
@@ -69,7 +70,7 @@ func syntheticMultiProtocolChannel() storedChannel {
 				Edges:     []proto.ChannelEdge{{Protocol: proto.ProtocolGeminiNative, Tier: proto.EdgeNative}},
 			},
 		},
-		AliasNames: []channelAliasName{
+		AliasNames: []models.ChannelAliasName{
 			{Runtime: "claude", Name: "relaygate"},
 			{Runtime: "codex", Name: "relaygate-codex"},
 			{Runtime: "agy", Name: "agy-relaygate"},
@@ -80,10 +81,10 @@ func syntheticMultiProtocolChannel() storedChannel {
 
 func TestStoredChannelAliasFiltersProviderModelsByProtocol(t *testing.T) {
 	ch := syntheticMultiProtocolChannel()
-	caps := mergeRuntimeCaps(builtinRuntimeCaps(), nil)
+	caps := models.MergeRuntimeCaps(models.BuiltinRuntimeCaps(), nil)
 	byAlias := map[string][]string{}
-	for _, run := range ch.runs(caps) {
-		al := ch.alias(run)
+	for _, run := range ch.Runs(caps) {
+		al := ch.Alias(run)
 		ids := make([]string, 0, len(al.Models))
 		for _, m := range al.Models {
 			ids = append(ids, m.ID)
@@ -108,7 +109,7 @@ func TestAskLauncherModelsFiltersAndMarksChannelEdges(t *testing.T) {
 	s, f, _ := modelService(t)
 	ctx := context.Background()
 	ch := syntheticMultiProtocolChannel()
-	if err := s.store().PutSetting(ctx, execChannelsKey, []storedChannel{ch}); err != nil {
+	if err := s.store().PutSetting(ctx, models.ExecChannelsKey, []models.StoredChannel{ch}); err != nil {
 		t.Fatalf("seed channel catalog: %v", err)
 	}
 
@@ -145,7 +146,7 @@ func TestAskLauncherModelsFiltersAndMarksChannelEdges(t *testing.T) {
 		}
 	})
 
-	claudeRes, err := s.askLauncherModels(ctx, "server", "relaygate", false)
+	claudeRes, err := s.models().AskLauncherModels(ctx, "server", "relaygate", false)
 	if err != nil {
 		t.Fatalf("askLauncherModels(relaygate): %v", err)
 	}
@@ -169,7 +170,7 @@ func TestAskLauncherModelsFiltersAndMarksChannelEdges(t *testing.T) {
 		t.Errorf("default entry should be preserved")
 	}
 
-	codexRes, err := s.askLauncherModels(ctx, "server", "relaygate-codex", false)
+	codexRes, err := s.models().AskLauncherModels(ctx, "server", "relaygate-codex", false)
 	if err != nil {
 		t.Fatalf("askLauncherModels(relaygate-codex): %v", err)
 	}
@@ -193,7 +194,7 @@ func TestAskLauncherModelsFiltersAndMarksChannelEdges(t *testing.T) {
 func TestApplyChannelModelEdgesUpgradesLegacyBindingsChannel(t *testing.T) {
 	s, _, _ := modelService(t)
 	ctx := context.Background()
-	legacy := storedChannel{
+	legacy := models.StoredChannel{
 		Name:        "legacy-relay",
 		DisplayName: "Legacy Relay",
 		BaseURL:     "https://legacy-relay.example.invalid",
@@ -204,10 +205,10 @@ func TestApplyChannelModelEdgesUpgradesLegacyBindingsChannel(t *testing.T) {
 			{Canonical: "claude-opus-5-5", Name: "Claude Opus 5.5", Family: "claude"},
 		},
 	}
-	if err := s.store().PutSetting(ctx, execChannelsKey, []storedChannel{legacy}); err != nil {
+	if err := s.store().PutSetting(ctx, models.ExecChannelsKey, []models.StoredChannel{legacy}); err != nil {
 		t.Fatalf("seed legacy channel catalog: %v", err)
 	}
-	res := s.applyChannelModelEdges(ctx, "legacy-relay", proto.LauncherModels{
+	res := s.models().ApplyChannelModelEdges(ctx, "legacy-relay", proto.LauncherModels{
 		Agent: "claude",
 		Models: []proto.AgentModel{
 			{ID: "default", Name: "Default (recommended)", Resolved: "claude-opus-5-5", Default: true},

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -15,10 +16,10 @@ const gatewayQuotaWaitKey = "assistant-tasks.gateway_quota_wait"
 const gatewayQuotaMaxWait = 30 * time.Minute
 
 type taskGatewayWait struct {
-	Pool     GatewayQuotaPool `json:"pool"`
-	Launcher string           `json:"launcher"`
-	Since    time.Time        `json:"since"`
-	Deadline time.Time        `json:"deadline"`
+	Pool     models.GatewayQuotaPool `json:"pool"`
+	Launcher string                  `json:"launcher"`
+	Since    time.Time               `json:"since"`
+	Deadline time.Time               `json:"deadline"`
 }
 
 type gatewayQuotaWaitError struct {
@@ -46,21 +47,21 @@ func (t PlanTask) startWithoutReplay() bool {
 	return t.RequestGate != "" || t.claimedGatewayStart() || t.HandoffID != ""
 }
 
-func (s *Service) gatewayPool(ctx context.Context, launcher string) (GatewayQuotaPool, bool) {
+func (s *Service) gatewayPool(ctx context.Context, launcher string) (models.GatewayQuotaPool, bool) {
 	cfg := s.admissionSettings(ctx)
 	if cfg.Enabled != nil && !*cfg.Enabled {
-		return GatewayQuotaPool{}, false
+		return models.GatewayQuotaPool{}, false
 	}
-	if group, ok := cfg.launcherGroup(launcher); ok && group.QuotaPool != nil && group.QuotaPool.valid() {
+	if group, ok := cfg.launcherGroup(launcher); ok && group.QuotaPool != nil && group.QuotaPool.Valid() {
 		return *group.QuotaPool, true // an admission group's own pool wins over its channel's
 	}
-	return s.channelQuotaOf(ctx, launcher)
+	return s.models().ChannelQuotaOf(ctx, launcher)
 }
 
 // deferGatewayStart runs for the first background launch only. When quota
 // evidence suffices, confirm the launcher's actual fit without changing the
 // selected machine, launcher or model, and before taking any admission claim.
-func (s *Service) deferGatewayStart(ctx context.Context, task *PlanTask, m Device, own startPick, params map[string]any, retry bool) error {
+func (s *Service) deferGatewayStart(ctx context.Context, task *PlanTask, m Device, own models.StartPick, params map[string]any, retry bool) error {
 	if s.devs == nil || retry || task.planID == "" || task.RequestGate != "" || task.ReuseTodo != "" || task.Queue != nil {
 		return nil
 	}
@@ -78,11 +79,11 @@ func (s *Service) deferGatewayStart(ctx context.Context, task *PlanTask, m Devic
 	}
 	resolvedPool := pool
 	if resolvedPool.Provider == "auto" {
-		if agent.snapshot == "" {
+		if agent.Snapshot == "" {
 			return nil
 		}
-		resolvedPool.Provider = agent.snapshot
-	} else if agent.snapshot != resolvedPool.Provider {
+		resolvedPool.Provider = agent.Snapshot
+	} else if agent.Snapshot != resolvedPool.Provider {
 		return nil
 	}
 	wait := &taskGatewayWait{Pool: resolvedPool, Launcher: launcher, Since: now, Deadline: now.Add(gatewayQuotaMaxWait)}

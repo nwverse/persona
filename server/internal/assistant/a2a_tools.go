@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -216,7 +217,7 @@ func (s *Service) a2aToolCall(ctx context.Context, st a2aStore, cfg assistantwir
 	}
 	view := t.view()
 	if t != nil && t.Launch != nil && t.Launch.Resolved != nil {
-		view.LaunchNote = formatLaunchNotices(*t.Launch.Resolved, s.lang(ctx))
+		view.LaunchNote = models.FormatLaunchNotices(*t.Launch.Resolved, s.lang(ctx))
 	}
 	return view, nil
 }
@@ -453,7 +454,7 @@ func (s *Service) resolveA2ALaunch(ctx context.Context, cfg assistantwire.A2ACon
 	if row, ok := s.a2aSessionRow(ctx, caller); ok {
 		callerSpace = runSpace(row)
 	}
-	resolved, _, err := s.resolveLaunch(ctx, launchResolveReq{
+	resolved, _, err := s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
 		Draft: assistantwire.LaunchDraftInput{
 			Machine: to.Machine, Workdir: launch.CWD, Branch: launch.Branch, Preset: launch.Tier,
 			Runtime: launch.Runtime, Channel: launch.Channel, Launcher: launch.Launcher, Model: launch.Model,

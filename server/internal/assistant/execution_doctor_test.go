@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -16,13 +17,13 @@ import (
 func TestCheckExecutionChannelsDetectsPickerExecutionMismatch(t *testing.T) {
 	// 1. Exact bug class: picker offers built-in "claude", execution catalog has native:claude on another
 	// computer, but this computer's readiness lacks native:claude -> judge returns reason_channel_not_ready.
-	d := execDecl{
-		runtimes: mergeRuntimeCaps(builtinRuntimeCaps(), nil),
-		channels: map[string]proto.ChannelSupply{
+	d := models.ExecDecl{
+		Runtimes: models.MergeRuntimeCaps(models.BuiltinRuntimeCaps(), nil),
+		Channels: map[string]proto.ChannelSupply{
 			proto.NativeChannel("claude"): {Name: proto.NativeChannel("claude"), Kind: proto.ChannelNative, Runtime: "claude"},
 			proto.ShellChannel("work"):    {Name: proto.ShellChannel("work"), Kind: proto.ChannelExternalShell, Runtime: "claude"},
 		},
-		machines: map[string]proto.MachineReadiness{
+		Machines: map[string]proto.MachineReadiness{
 			"box": {
 				Machine:  "box",
 				Name:     "Workstation",
@@ -32,12 +33,12 @@ func TestCheckExecutionChannelsDetectsPickerExecutionMismatch(t *testing.T) {
 				Channels: []string{proto.ShellChannel("work")},
 			},
 		},
-		aliases: []execAlias{
-			{name: "claude", spec: proto.ExecutionSpec{Runtime: "claude", Channel: proto.NativeChannel("claude")}},
-			{name: "work", spec: proto.ExecutionSpec{Runtime: "claude", Channel: proto.ShellChannel("work")}},
+		Aliases: []models.ExecAlias{
+			{Name: "claude", Spec: proto.ExecutionSpec{Runtime: "claude", Channel: proto.NativeChannel("claude")}},
+			{Name: "work", Spec: proto.ExecutionSpec{Runtime: "claude", Channel: proto.ShellChannel("work")}},
 		},
 	}
-	d.channels = runnableRuntimes(d.channels, d.runtimes)
+	d.Channels = models.RunnableRuntimes(d.Channels, d.Runtimes)
 
 	picker := []proto.Launcher{
 		{Name: "work", Source: "zshrc", BaseURL: "https://gw.example.com"},
@@ -53,8 +54,8 @@ func TestCheckExecutionChannelsDetectsPickerExecutionMismatch(t *testing.T) {
 		{i18n.ZhHans, "claude", "模型设置"},
 		{i18n.Ja, "claude", "モデル設定"},
 	} {
-		chk := checkExecutionChannels(d, "box", picker, tc.lang)
-		if chk.Name != doctorExecutionChannelsCheck || chk.Status != devicewire.DoctorStatusWarn || chk.State != devicewire.DoctorStateNone {
+		chk := models.CheckExecutionChannels(d, "box", picker, tc.lang)
+		if chk.Name != models.DoctorExecutionChannelsCheck || chk.Status != devicewire.DoctorStatusWarn || chk.State != devicewire.DoctorStateNone {
 			t.Fatalf("%s: check = %+v, want warn with empty state", tc.lang, chk)
 		}
 		if !strings.Contains(chk.Detail, tc.wantDetail) || !strings.Contains(chk.Hint, tc.wantHint) || !strings.Contains(chk.Hint, "claude") {
@@ -66,7 +67,7 @@ func TestCheckExecutionChannelsDetectsPickerExecutionMismatch(t *testing.T) {
 	}
 
 	// 2. Missing alias altogether (picker offers a launcher that execDecl does not declare at all).
-	chkNoAlias := checkExecutionChannels(d, "box", []proto.Launcher{
+	chkNoAlias := models.CheckExecutionChannels(d, "box", []proto.Launcher{
 		{Name: "work", Source: "zshrc"},
 		{Name: "unmapped", Source: "zshrc"},
 	}, i18n.En)
@@ -75,21 +76,21 @@ func TestCheckExecutionChannelsDetectsPickerExecutionMismatch(t *testing.T) {
 	}
 
 	// 3. Managed channel scoped to this computer whose second runtime is not installed yet is NOT a mismatch.
-	d.channels["gw"] = proto.ChannelSupply{
+	d.Channels["gw"] = proto.ChannelSupply{
 		Name:      "gw",
 		Kind:      proto.ChannelManaged,
 		Endpoints: []proto.WireProtocol{proto.ProtocolAnthropicMessages, proto.ProtocolOpenAIResponses},
 	}
-	d.channels = runnableRuntimes(d.channels, d.runtimes)
-	d.aliases = append(d.aliases,
-		execAlias{name: "gw-claude", spec: proto.ExecutionSpec{Runtime: "claude", Channel: "gw"}},
-		execAlias{name: "gw-codex", spec: proto.ExecutionSpec{Runtime: "codex", Channel: "gw"}},
+	d.Channels = models.RunnableRuntimes(d.Channels, d.Runtimes)
+	d.Aliases = append(d.Aliases,
+		models.ExecAlias{Name: "gw-claude", Spec: proto.ExecutionSpec{Runtime: "claude", Channel: "gw"}},
+		models.ExecAlias{Name: "gw-codex", Spec: proto.ExecutionSpec{Runtime: "codex", Channel: "gw"}},
 	)
-	mr := d.machines["box"]
+	mr := d.Machines["box"]
 	mr.Channels = append(mr.Channels, "gw")
-	d.machines["box"] = mr
+	d.Machines["box"] = mr
 
-	chkManagedOK := checkExecutionChannels(d, "box", []proto.Launcher{
+	chkManagedOK := models.CheckExecutionChannels(d, "box", []proto.Launcher{
 		{Name: "work", Source: "zshrc"},
 		{Name: "gw-claude", Source: "persona", Agent: "claude"},
 		{Name: "gw-codex", Source: "persona", Agent: "codex"},
@@ -101,8 +102,8 @@ func TestCheckExecutionChannelsDetectsPickerExecutionMismatch(t *testing.T) {
 
 	// 4. Managed launcher offered in picker while out of scope in execution layer IS flagged.
 	mr.Channels = []string{proto.ShellChannel("work")}
-	d.machines["box"] = mr
-	chkScope := checkExecutionChannels(d, "box", []proto.Launcher{
+	d.Machines["box"] = mr
+	chkScope := models.CheckExecutionChannels(d, "box", []proto.Launcher{
 		{Name: "gw-claude", Source: "persona", Agent: "claude"},
 	}, i18n.En)
 	if chkScope.Status != devicewire.DoctorStatusWarn || len(chkScope.Items) != 1 || !strings.Contains(chkScope.Items[0], "gw-claude") {
@@ -125,18 +126,18 @@ func TestMachineDoctorChecksStaleSnapshotAndFixRefresh(t *testing.T) {
 			{Name: "fresh-alias", BaseURL: "https://gw2.example.com", Source: "zshrc"},
 		},
 	}
-	s.modelsConfigState().zshrcMu.Lock()
-	s.modelsConfigState().zshrc = map[string][]proto.Launcher{
+	s.models().ModelsConfigState().ZshrcMu.Lock()
+	s.models().ModelsConfigState().Zshrc = map[string][]proto.Launcher{
 		"box": {{Name: "work", BaseURL: "https://gw.example.com", Source: "zshrc"}},
 	}
-	s.modelsConfigState().zshrcSync = map[string]LauncherSync{
+	s.models().ModelsConfigState().ZshrcSync = map[string]models.LauncherSync{
 		"box": {Machine: "box", Name: "Workstation", State: "ok", SyncedAt: &now},
 	}
-	s.modelsConfigState().zshrcMu.Unlock()
+	s.models().ModelsConfigState().ZshrcMu.Unlock()
 
 	// Read-only check catches the stale snapshot gap (fresh-alias is in picker but not yet in execution catalog).
-	checks := s.machineDoctorChecks(ctx, "box", i18n.En, false)
-	if len(checks) != 1 || checks[0].Name != doctorExecutionChannelsCheck || checks[0].Status != devicewire.DoctorStatusWarn {
+	checks := s.models().MachineDoctorChecks(ctx, "box", i18n.En, false)
+	if len(checks) != 1 || checks[0].Name != models.DoctorExecutionChannelsCheck || checks[0].Status != devicewire.DoctorStatusWarn {
 		t.Fatalf("read-only doctor checks = %+v, want warn for fresh-alias", checks)
 	}
 	if !strings.Contains(checks[0].Detail, "fresh-alias") || !strings.Contains(checks[0].Hint, "fresh-alias") {
@@ -144,8 +145,8 @@ func TestMachineDoctorChecksStaleSnapshotAndFixRefresh(t *testing.T) {
 	}
 
 	// Fix refreshes the computer's launcher snapshot and clears the stale-snapshot mismatch (plain claude is also ready).
-	fixedChecks := s.machineDoctorChecks(ctx, "box", i18n.En, true)
-	if len(fixedChecks) != 1 || fixedChecks[0].Name != doctorExecutionChannelsCheck || fixedChecks[0].Status != devicewire.DoctorStatusOK {
+	fixedChecks := s.models().MachineDoctorChecks(ctx, "box", i18n.En, true)
+	if len(fixedChecks) != 1 || fixedChecks[0].Name != models.DoctorExecutionChannelsCheck || fixedChecks[0].Status != devicewire.DoctorStatusOK {
 		t.Fatalf("post-fix doctor checks = %+v, want ok", fixedChecks)
 	}
 }

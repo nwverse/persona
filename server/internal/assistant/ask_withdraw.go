@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -243,7 +244,7 @@ func (s *Service) toolAskUserWithdraw(ctx context.Context, machine, self string,
 		}
 		if err := s.resolve(id, withdrawResolution(ix)); err != nil {
 			if errors.Is(err, errNotPending) {
-				ended := cmpOr(s.endedStatus(ctx, id, err), "cancelled")
+				ended := models.CmpOr(s.endedStatus(ctx, id, err), "cancelled")
 				s.questions.mu.Lock()
 				s.questions.recordTerminalLocked(ix, ended, "")
 				s.questions.mu.Unlock()

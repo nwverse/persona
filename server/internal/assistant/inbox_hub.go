@@ -28,14 +28,14 @@ const (
 // maxTokens is the room the answer needs (0: the model's default). ctx's deadline bounds the call.
 func (s *Service) inboxModelJSON(ctx context.Context, purpose, system, input string, maxTokens int, out any) error {
 	if maxTokens > 0 {
-		return s.purposeModel(purpose).JSONMax(ctx, system, input, maxTokens, out)
+		return s.models().PurposeModel(purpose).JSONMax(ctx, system, input, maxTokens, out)
 	}
-	return s.purposeModel(purpose).JSON(ctx, system, input, out)
+	return s.models().PurposeModel(purpose).JSON(ctx, system, input, out)
 }
 
 // inboxModelComplete asks purpose's model for text (ctx with a deadline, like inboxModelJSON).
 func (s *Service) inboxModelComplete(ctx context.Context, purpose, system, input string, maxTokens int) (string, error) {
-	return s.purposeModel(purpose).Complete(ctx, system, input, maxTokens)
+	return s.models().PurposeModel(purpose).Complete(ctx, system, input, maxTokens)
 }
 
 // modelUnconfigured: nothing is set up for the purpose.

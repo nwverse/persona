@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -28,7 +29,7 @@ func TestClaudeAPIWarningHeuristic(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-				got := claudeAPIWarning(lang, tc.base, tc.model)
+				got := models.ClaudeAPIWarning(lang, tc.base, tc.model)
 				if (got != "") != tc.want {
 					t.Fatalf("warning=%q want=%v", got, tc.want)
 				}
@@ -39,15 +40,15 @@ func TestClaudeAPIWarningHeuristic(t *testing.T) {
 
 func TestClaudeAPIWarningExcludesClientAndPreviewsWithoutCredentials(t *testing.T) {
 	s, _, _ := modelService(t)
-	putLaunchers(t, s, storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "proxy", Kind: "launcher", BaseURL: "http://localhost:12345", Model: "claude-example"}, KeySealed: "invalid-must-not-be-opened"})
+	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "proxy", Kind: "launcher", BaseURL: "http://localhost:12345", Model: "claude-example"}, KeySealed: "invalid-must-not-be-opened"})
 	ctx := context.Background()
-	if got := s.bindingAPIWarning(ctx, "launcher", ModelBinding{Provider: "launcher.proxy"}); got != "" {
+	if got := s.models().BindingAPIWarning(ctx, "launcher", ModelBinding{Provider: "launcher.proxy"}); got != "" {
 		t.Fatal(got)
 	}
-	if got := s.bindingAPIWarning(ctx, "api", ModelBinding{Provider: "launcher.claude", Model: "claude-example"}); got != "" {
+	if got := s.models().BindingAPIWarning(ctx, "api", ModelBinding{Provider: "launcher.claude", Model: "claude-example"}); got != "" {
 		t.Fatal(got)
 	}
-	if got := s.bindingAPIWarning(ctx, "api", ModelBinding{Provider: "launcher.proxy"}); got == "" {
+	if got := s.models().BindingAPIWarning(ctx, "api", ModelBinding{Provider: "launcher.proxy"}); got == "" {
 		t.Fatal("background Messages launcher lost warning")
 	}
 	for _, body := range []string{`{"name":"proxy"}`, `{"base_url":"https://api.anthropic.com","model":"alias"}`, `{"purpose":"kb","binding":{"provider":"launcher.proxy"}}`} {

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -24,12 +25,12 @@ const (
 )
 
 // gateway is a Claude Code gateway draft's provider.
-func gateway(base, auth, key string) pastedProvider {
-	return pastedProvider{Kind: "launcher", Agent: "claude", API: "messages", BaseURL: base, Auth: auth, APIKey: key}
+func gateway(base, auth, key string) models.PastedProvider {
+	return models.PastedProvider{Kind: "launcher", Agent: "claude", API: "messages", BaseURL: base, Auth: auth, APIKey: key}
 }
 
 // withModels is p with models (the first is its model).
-func withModels(p pastedProvider, ids ...string) pastedProvider {
+func withModels(p models.PastedProvider, ids ...string) models.PastedProvider {
 	for _, id := range ids {
 		p.Models = append(p.Models, proto.ProviderModel{ID: id})
 	}
@@ -39,9 +40,9 @@ func withModels(p pastedProvider, ids ...string) pastedProvider {
 	return p
 }
 
-func checkPaste(t *testing.T, text string, want pasteResult) {
+func checkPaste(t *testing.T, text string, want models.PasteResult) {
 	t.Helper()
-	got := parsePaste(text)
+	got := models.ParsePaste(text)
 	if !reflect.DeepEqual(got, want) {
 		gj, _ := json.MarshalIndent(got, "", " ")
 		wj, _ := json.MarshalIndent(want, "", " ")
@@ -49,7 +50,7 @@ func checkPaste(t *testing.T, text string, want pasteResult) {
 	}
 }
 
-func notes(n ...pasteNote) []pasteNote { return n }
+func notes(n ...models.PasteNote) []models.PasteNote { return n }
 
 func TestParsePasteShell(t *testing.T) {
 	kimi := gateway("https://gw.example.com", "bearer", pasteKeyA)
@@ -57,30 +58,30 @@ func TestParsePasteShell(t *testing.T) {
 	kimi.Models = []proto.ProviderModel{{ID: "kimi-k3", ContextWindow: 1000000}}
 	cases := []struct {
 		name, text string
-		want       pasteResult
+		want       models.PasteResult
 	}{
 		{
 			name: "a single-quoted alias with a /v1 address",
 			text: `alias kimi='ANTHROPIC_BASE_URL=https://gw.example.com/v1/ ANTHROPIC_AUTH_TOKEN="Bearer ` + pasteKeyA + `" ANTHROPIC_MODEL=kimi-k3[1m] claude --dangerously-skip-permissions'`,
-			want: pasteResult{Format: "shell", Notes: []pasteNote{}, Drafts: []pasteDraft{{Label: "kimi", Aliases: []string{"kimi"}, Provider: kimi}}},
+			want: models.PasteResult{Format: "shell", Notes: []models.PasteNote{}, Drafts: []models.PasteDraft{{Label: "kimi", Aliases: []string{"kimi"}, Provider: kimi}}},
 		},
 		{
 			name: "double quotes, no quotes, an alias without a key",
 			text: "alias a=\"ANTHROPIC_BASE_URL=https://a.example.com ANTHROPIC_API_KEY=" + pasteKeyA + " claude\"\n" +
 				`alias b=ANTHROPIC_BASE_URL=https://b.example.com\ claude`,
-			want: pasteResult{Format: "shell", Notes: []pasteNote{}, Drafts: []pasteDraft{
-				{Label: "a", Aliases: []string{"a"}, Provider: pastedProvider{Kind: "launcher", Agent: "claude", API: "messages", Name: "a",
+			want: models.PasteResult{Format: "shell", Notes: []models.PasteNote{}, Drafts: []models.PasteDraft{
+				{Label: "a", Aliases: []string{"a"}, Provider: models.PastedProvider{Kind: "launcher", Agent: "claude", API: "messages", Name: "a",
 					BaseURL: "https://a.example.com", Auth: "api_key", APIKey: pasteKeyA, Args: []string{}}},
-				{Label: "b", Aliases: []string{"b"}, Provider: pastedProvider{Kind: "launcher", Agent: "claude", API: "messages", Name: "b",
-					BaseURL: "https://b.example.com", Auth: "api_key", Args: []string{}}, Notes: notes(pasteNote{Code: noteNoKey})},
+				{Label: "b", Aliases: []string{"b"}, Provider: models.PastedProvider{Kind: "launcher", Agent: "claude", API: "messages", Name: "b",
+					BaseURL: "https://b.example.com", Auth: "api_key", Args: []string{}}, Notes: notes(models.PasteNote{Code: models.NoteNoKey})},
 			}},
 		},
 		{
 			name: "exports and a command line with its own variables",
 			text: "export ANTHROPIC_BASE_URL=https://gw.example.com\nexport ANTHROPIC_AUTH_TOKEN=\"" + pasteKeyA + "\" DISABLE_TELEMETRY=1\n" +
 				"ANTHROPIC_MODEL=glm-5 claude -c",
-			want: pasteResult{Format: "shell", Notes: []pasteNote{}, Drafts: []pasteDraft{{
-				Provider: func() pastedProvider {
+			want: models.PasteResult{Format: "shell", Notes: []models.PasteNote{}, Drafts: []models.PasteDraft{{
+				Provider: func() models.PastedProvider {
 					p := withModels(gateway("https://gw.example.com", "bearer", pasteKeyA), "glm-5")
 					p.Args, p.Env = []string{"-c"}, "DISABLE_TELEMETRY=1"
 					return p
@@ -92,20 +93,20 @@ func TestParsePasteShell(t *testing.T) {
 			name: ".env lines with quotes and comments",
 			text: "# the team's gateway\nANTHROPIC_BASE_URL=\"https://gw.example.com/anthropic\"  # it's ours\n" +
 				"export ANTHROPIC_API_KEY='" + pasteKeyA + "'\nAPI_TIMEOUT_MS=600000\nGATEWAY_LABEL=\"team blue\"\nAWS_SECRET_ACCESS_KEY=sk-example-aws\n",
-			want: pasteResult{Format: "shell", Notes: []pasteNote{}, Drafts: []pasteDraft{{
-				Provider: func() pastedProvider {
+			want: models.PasteResult{Format: "shell", Notes: []models.PasteNote{}, Drafts: []models.PasteDraft{{
+				Provider: func() models.PastedProvider {
 					p := gateway("https://gw.example.com/anthropic", "api_key", pasteKeyA)
 					p.TimeoutMS, p.Env = 600000, `GATEWAY_LABEL="team blue"`
 					return p
 				}(),
-				EnvNames: []string{"GATEWAY_LABEL"}, SkippedEnv: []skippedEnv{{Name: "AWS_SECRET_ACCESS_KEY", Reason: "credential"}},
+				EnvNames: []string{"GATEWAY_LABEL"}, SkippedEnv: []models.SkippedEnv{{Name: "AWS_SECRET_ACCESS_KEY", Reason: "credential"}},
 			}}},
 		},
 		{
 			name: "line continuations, CRLF",
 			text: "ANTHROPIC_BASE_URL=https://gw.example.com \\\r\n  ANTHROPIC_AUTH_TOKEN=" + pasteKeyA + " \\\r\n  claude --model x\r\nfi\r\n",
-			want: pasteResult{Format: "shell", Notes: notes(pasteNote{Code: noteNotClaude, Line: 4}), Drafts: []pasteDraft{{
-				Provider: func() pastedProvider {
+			want: models.PasteResult{Format: "shell", Notes: notes(models.PasteNote{Code: models.NoteNotClaude, Line: 4}), Drafts: []models.PasteDraft{{
+				Provider: func() models.PastedProvider {
 					p := gateway("https://gw.example.com", "bearer", pasteKeyA)
 					p.Args = []string{"--model", "x"}
 					return p
@@ -117,13 +118,13 @@ func TestParsePasteShell(t *testing.T) {
 			text: "alias k1='ANTHROPIC_BASE_URL=https://gw.example.com ANTHROPIC_AUTH_TOKEN=" + pasteKeyA + " ANTHROPIC_MODEL=m1 claude'\n" +
 				"alias k2='ANTHROPIC_BASE_URL=https://gw.example.com/ ANTHROPIC_AUTH_TOKEN=" + pasteKeyA + " ANTHROPIC_MODEL=m2 claude'\n" +
 				"alias k3='ANTHROPIC_BASE_URL=https://gw.example.com ANTHROPIC_AUTH_TOKEN=" + pasteKeyB + " ANTHROPIC_MODEL=m1 claude'\n",
-			want: pasteResult{Format: "shell", Notes: []pasteNote{}, Drafts: []pasteDraft{
-				{Label: "k1, k2", Aliases: []string{"k1", "k2"}, Provider: func() pastedProvider {
+			want: models.PasteResult{Format: "shell", Notes: []models.PasteNote{}, Drafts: []models.PasteDraft{
+				{Label: "k1, k2", Aliases: []string{"k1", "k2"}, Provider: func() models.PastedProvider {
 					p := withModels(gateway("https://gw.example.com", "bearer", pasteKeyA), "m1", "m2")
 					p.Name, p.Args = "k1", []string{}
 					return p
 				}()},
-				{Label: "k3", Aliases: []string{"k3"}, Provider: func() pastedProvider {
+				{Label: "k3", Aliases: []string{"k3"}, Provider: func() models.PastedProvider {
 					p := withModels(gateway("https://gw.example.com", "bearer", pasteKeyB), "m1")
 					p.Name, p.Args = "k3", []string{}
 					return p
@@ -134,13 +135,13 @@ func TestParsePasteShell(t *testing.T) {
 			name: "aliases that differ in more than the model are a draft each",
 			text: "export ANTHROPIC_BASE_URL=https://gw.example.com ANTHROPIC_AUTH_TOKEN=" + pasteKeyA + "\n" +
 				"alias d1='ANTHROPIC_MODEL=m1 claude'\nalias d2='CLAUDE_CODE_EFFORT_LEVEL=high ANTHROPIC_MODEL=m2 claude'\n",
-			want: pasteResult{Format: "shell", Notes: []pasteNote{}, Drafts: []pasteDraft{
-				{Label: "d1", Aliases: []string{"d1"}, Provider: func() pastedProvider {
+			want: models.PasteResult{Format: "shell", Notes: []models.PasteNote{}, Drafts: []models.PasteDraft{
+				{Label: "d1", Aliases: []string{"d1"}, Provider: func() models.PastedProvider {
 					p := withModels(gateway("https://gw.example.com", "bearer", pasteKeyA), "m1")
 					p.Name, p.Args = "d1", []string{}
 					return p
 				}()},
-				{Label: "d2", Aliases: []string{"d2"}, Provider: func() pastedProvider {
+				{Label: "d2", Aliases: []string{"d2"}, Provider: func() models.PastedProvider {
 					p := withModels(gateway("https://gw.example.com", "bearer", pasteKeyA), "m2")
 					p.Name, p.Args, p.Effort = "d2", []string{}, "high"
 					return p
@@ -153,61 +154,61 @@ func TestParsePasteShell(t *testing.T) {
 				"alias v='ANTHROPIC_BASE_URL=$GATEWAY claude'\nalias u='ANTHROPIC_BASE_URL=https://user:pw-example@gw.example.com claude'\n" +
 				"alias w='ANTHROPIC_BASE_URL=https://gw.example.com ANTHROPIC_AUTH_TOKEN=$(cat ~/.key) claude'\n" +
 				"claude\nf() { claude; }\nalias -g\nsource ~/.zshrc.local\n",
-			want: pasteResult{Format: "shell", Notes: notes( // in text order
-				pasteNote{Code: noteNotClaude, Name: "ll"}, pasteNote{Code: noteNotClaude, Name: "cx"},
-				pasteNote{Code: noteNoGateway, Name: "plain"}, pasteNote{Code: noteURLShell, Name: "v"}, pasteNote{Code: noteURLUser, Name: "u"},
-				pasteNote{Code: noteNoGateway, Line: 7}, pasteNote{Code: noteLineUnused, Line: 8}, pasteNote{Code: noteLineUnused, Line: 9},
-				pasteNote{Code: noteNotClaude, Line: 10},
-			), Drafts: []pasteDraft{{Label: "w", Aliases: []string{"w"}, Provider: func() pastedProvider {
+			want: models.PasteResult{Format: "shell", Notes: notes( // in text order
+				models.PasteNote{Code: models.NoteNotClaude, Name: "ll"}, models.PasteNote{Code: models.NoteNotClaude, Name: "cx"},
+				models.PasteNote{Code: models.NoteNoGateway, Name: "plain"}, models.PasteNote{Code: models.NoteURLShell, Name: "v"}, models.PasteNote{Code: models.NoteURLUser, Name: "u"},
+				models.PasteNote{Code: models.NoteNoGateway, Line: 7}, models.PasteNote{Code: models.NoteLineUnused, Line: 8}, models.PasteNote{Code: models.NoteLineUnused, Line: 9},
+				models.PasteNote{Code: models.NoteNotClaude, Line: 10},
+			), Drafts: []models.PasteDraft{{Label: "w", Aliases: []string{"w"}, Provider: func() models.PastedProvider {
 				p := gateway("https://gw.example.com", "bearer", "")
 				p.Name, p.Args = "w", []string{}
 				return p
-			}(), Notes: notes(pasteNote{Code: noteKeyShell})}}},
+			}(), Notes: notes(models.PasteNote{Code: models.NoteKeyShell})}}},
 		},
 		{
 			name: "aliases see every export, a command line only the ones before it",
 			text: "alias late='claude'\nclaude\nexport ANTHROPIC_BASE_URL=https://gw.example.com\n",
-			want: pasteResult{Format: "shell", Notes: notes(pasteNote{Code: noteNoGateway, Line: 2}), Drafts: []pasteDraft{{
-				Label: "late", Aliases: []string{"late"}, Provider: func() pastedProvider {
+			want: models.PasteResult{Format: "shell", Notes: notes(models.PasteNote{Code: models.NoteNoGateway, Line: 2}), Drafts: []models.PasteDraft{{
+				Label: "late", Aliases: []string{"late"}, Provider: func() models.PastedProvider {
 					p := gateway("https://gw.example.com", "api_key", "")
 					p.Name, p.Args = "late", []string{}
 					return p
-				}(), Notes: notes(pasteNote{Code: noteNoKey})}}},
+				}(), Notes: notes(models.PasteNote{Code: models.NoteNoKey})}}},
 		},
 		{
 			name: "an alias defined again counts where its last definition is",
 			text: "alias k='ANTHROPIC_BASE_URL=https://old.example.com claude'\nalias j='ANTHROPIC_BASE_URL=https://j.example.com claude'\n" +
 				"alias k='ANTHROPIC_BASE_URL=https://new.example.com claude'\n",
-			want: pasteResult{Format: "shell", Notes: []pasteNote{}, Drafts: []pasteDraft{
-				{Label: "j", Aliases: []string{"j"}, Provider: func() pastedProvider {
+			want: models.PasteResult{Format: "shell", Notes: []models.PasteNote{}, Drafts: []models.PasteDraft{
+				{Label: "j", Aliases: []string{"j"}, Provider: func() models.PastedProvider {
 					p := gateway("https://j.example.com", "api_key", "")
 					p.Name, p.Args = "j", []string{}
 					return p
-				}(), Notes: notes(pasteNote{Code: noteNoKey})},
-				{Label: "k", Aliases: []string{"k"}, Provider: func() pastedProvider {
+				}(), Notes: notes(models.PasteNote{Code: models.NoteNoKey})},
+				{Label: "k", Aliases: []string{"k"}, Provider: func() models.PastedProvider {
 					p := gateway("https://new.example.com", "api_key", "")
 					p.Name, p.Args = "k", []string{}
 					return p
-				}(), Notes: notes(pasteNote{Code: noteNoKey})},
+				}(), Notes: notes(models.PasteNote{Code: models.NoteNoKey})},
 			}},
 		},
 		{
 			name: "an alias defined again as something else is no longer a claude alias",
 			text: "alias k='ANTHROPIC_BASE_URL=https://gw.example.com claude'\nalias k='ls -la'\n",
-			want: pasteResult{Format: "shell", Notes: notes(pasteNote{Code: noteNotClaude, Name: "k"}), Drafts: []pasteDraft{}},
+			want: models.PasteResult{Format: "shell", Notes: notes(models.PasteNote{Code: models.NoteNotClaude, Name: "k"}), Drafts: []models.PasteDraft{}},
 		},
 		{
 			name: "variables without a gateway",
 			text: "export ANTHROPIC_MODEL=opus\n",
-			want: pasteResult{Format: "shell", Notes: notes(pasteNote{Code: noteNoGateway}), Drafts: []pasteDraft{}},
+			want: models.PasteResult{Format: "shell", Notes: notes(models.PasteNote{Code: models.NoteNoGateway}), Drafts: []models.PasteDraft{}},
 		},
 		{
 			name: "an address set to an expansion",
 			text: "export ANTHROPIC_BASE_URL=\"${GATEWAY}\"\n",
-			want: pasteResult{Format: "shell", Notes: notes(pasteNote{Code: noteURLShell, Line: 1}), Drafts: []pasteDraft{}},
+			want: models.PasteResult{Format: "shell", Notes: notes(models.PasteNote{Code: models.NoteURLShell, Line: 1}), Drafts: []models.PasteDraft{}},
 		},
-		{name: "variables of something else", text: "DATABASE_URL=postgres://db.example.com\n", want: pasteResult{Notes: notes(pasteNote{Code: noteUnrecognized}), Drafts: []pasteDraft{}}},
-		{name: "prose", text: "hello there\nit's a key\n", want: pasteResult{Notes: notes(pasteNote{Code: noteUnrecognized}), Drafts: []pasteDraft{}}},
+		{name: "variables of something else", text: "DATABASE_URL=postgres://db.example.com\n", want: models.PasteResult{Notes: notes(models.PasteNote{Code: models.NoteUnrecognized}), Drafts: []models.PasteDraft{}}},
+		{name: "prose", text: "hello there\nit's a key\n", want: models.PasteResult{Notes: notes(models.PasteNote{Code: models.NoteUnrecognized}), Drafts: []models.PasteDraft{}}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) { checkPaste(t, c.text, c.want) })
@@ -217,7 +218,7 @@ func TestParsePasteShell(t *testing.T) {
 func TestParsePasteSettings(t *testing.T) {
 	cases := []struct {
 		name, text string
-		want       pasteResult
+		want       models.PasteResult
 	}{
 		{
 			name: "env, model, headers, values that are no strings; with a key in env, apiKeyHelper says nothing",
@@ -225,34 +226,34 @@ func TestParsePasteSettings(t *testing.T) {
 				"ANTHROPIC_CUSTOM_HEADERS": "X-Team: blue\nX-Api-Key: sk-example-hdr\nAuthorization: Basic sk-example-basic",
 				"API_TIMEOUT_MS": 600000, "DISABLE_TELEMETRY": "1", "ENABLE_X": true},
 				"model": "glm-5", "apiKeyHelper": "~/bin/key.sh", "permissions": {"allow": []}}`,
-			want: pasteResult{Format: "settings", Notes: []pasteNote{}, Drafts: []pasteDraft{{
-				Provider: func() pastedProvider {
+			want: models.PasteResult{Format: "settings", Notes: []models.PasteNote{}, Drafts: []models.PasteDraft{{
+				Provider: func() models.PastedProvider {
 					p := withModels(gateway("https://gw.example.com", "bearer", pasteKeyA), "glm-5")
 					p.Headers, p.Env = "X-Team: blue", "DISABLE_TELEMETRY=1"
 					return p
 				}(),
 				EnvNames:       []string{"DISABLE_TELEMETRY"},
-				SkippedHeaders: []skippedHeader{{Name: "X-Api-Key", Reason: "credential"}, {Name: "Authorization", Reason: "credential"}},
+				SkippedHeaders: []models.SkippedHeader{{Name: "X-Api-Key", Reason: "credential"}, {Name: "Authorization", Reason: "credential"}},
 			}}},
 		},
 		{
 			name: "no key in env: apiKeyHelper says why",
 			text: `{"env": {"ANTHROPIC_BASE_URL": "https://gw.example.com"}, "apiKeyHelper": "~/bin/key.sh"}`,
-			want: pasteResult{Format: "settings", Notes: []pasteNote{}, Drafts: []pasteDraft{{
-				Provider: gateway("https://gw.example.com", "api_key", ""), Notes: notes(pasteNote{Code: noteKeyHelper}),
+			want: models.PasteResult{Format: "settings", Notes: []models.PasteNote{}, Drafts: []models.PasteDraft{{
+				Provider: gateway("https://gw.example.com", "api_key", ""), Notes: notes(models.PasteNote{Code: models.NoteKeyHelper}),
 			}}},
 		},
 		{
 			name: "env's model wins; no key",
 			text: `{"env": {"ANTHROPIC_BASE_URL": "https://gw.example.com", "ANTHROPIC_MODEL": "m-env"}, "model": "m-top"}`,
-			want: pasteResult{Format: "settings", Notes: []pasteNote{}, Drafts: []pasteDraft{{
-				Provider: withModels(gateway("https://gw.example.com", "api_key", ""), "m-env"), Notes: notes(pasteNote{Code: noteNoKey}),
+			want: models.PasteResult{Format: "settings", Notes: []models.PasteNote{}, Drafts: []models.PasteDraft{{
+				Provider: withModels(gateway("https://gw.example.com", "api_key", ""), "m-env"), Notes: notes(models.PasteNote{Code: models.NoteNoKey}),
 			}}},
 		},
-		{name: "Claude Code's own sign-in", text: `{"model": "opus"}`, want: pasteResult{Format: "settings", Notes: notes(pasteNote{Code: noteNoGateway}), Drafts: []pasteDraft{}}},
-		{name: "invalid JSON", text: `{"env": {"ANTHROPIC_BASE_URL": "https://gw.example.com",`, want: pasteResult{Notes: notes(pasteNote{Code: noteInvalidJSON}), Drafts: []pasteDraft{}}},
-		{name: "other JSON", text: `[{"env": {}}]`, want: pasteResult{Notes: notes(pasteNote{Code: noteUnrecognized}), Drafts: []pasteDraft{}}},
-		{name: "an object of something else", text: `{"name": "x"}`, want: pasteResult{Notes: notes(pasteNote{Code: noteUnrecognized}), Drafts: []pasteDraft{}}},
+		{name: "Claude Code's own sign-in", text: `{"model": "opus"}`, want: models.PasteResult{Format: "settings", Notes: notes(models.PasteNote{Code: models.NoteNoGateway}), Drafts: []models.PasteDraft{}}},
+		{name: "invalid JSON", text: `{"env": {"ANTHROPIC_BASE_URL": "https://gw.example.com",`, want: models.PasteResult{Notes: notes(models.PasteNote{Code: models.NoteInvalidJSON}), Drafts: []models.PasteDraft{}}},
+		{name: "other JSON", text: `[{"env": {}}]`, want: models.PasteResult{Notes: notes(models.PasteNote{Code: models.NoteUnrecognized}), Drafts: []models.PasteDraft{}}},
+		{name: "an object of something else", text: `{"name": "x"}`, want: models.PasteResult{Notes: notes(models.PasteNote{Code: models.NoteUnrecognized}), Drafts: []models.PasteDraft{}}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) { checkPaste(t, c.text, c.want) })
@@ -262,7 +263,7 @@ func TestParsePasteSettings(t *testing.T) {
 func TestParsePasteCurl(t *testing.T) {
 	cases := []struct {
 		name, text string
-		want       pasteResult
+		want       models.PasteResult
 	}{
 		{
 			name: "Messages: x-api-key, headers, a proxy, a JSON body over several lines",
@@ -270,87 +271,87 @@ func TestParsePasteCurl(t *testing.T) {
 				"  -H 'anthropic-version: 2023-06-01' -H \"content-type: application/json\" \\\n" +
 				"  -H \"X-Team: blue\" -H \"X-Org-Token: sk-example-org\" -x http://proxy.example.com:8080 --noproxy localhost \\\n" +
 				"  -u user:pw-example -k -sS -X POST --cert /tmp/c.pem \\\n  -d '{\n    \"model\": \"claude-x\",\n    \"max_tokens\": 10\n  }'\n",
-			want: pasteResult{Format: "curl", Notes: []pasteNote{}, Drafts: []pasteDraft{{
-				Provider: func() pastedProvider {
+			want: models.PasteResult{Format: "curl", Notes: []models.PasteNote{}, Drafts: []models.PasteDraft{{
+				Provider: func() models.PastedProvider {
 					p := withModels(gateway("https://gw.example.com", "api_key", pasteKeyA), "claude-x")
 					p.Headers, p.Proxy, p.NoProxy = "X-Team: blue", "http://proxy.example.com:8080", "localhost"
 					return p
 				}(),
-				SkippedHeaders: []skippedHeader{{Name: "anthropic-version", Reason: "protocol"}, {Name: "content-type", Reason: "protocol"},
+				SkippedHeaders: []models.SkippedHeader{{Name: "anthropic-version", Reason: "protocol"}, {Name: "content-type", Reason: "protocol"},
 					{Name: "X-Org-Token", Reason: "credential"}},
-				Notes: notes(pasteNote{Code: noteCurlOption, Name: "-u"}, pasteNote{Code: noteCurlOption, Name: "-k"},
-					pasteNote{Code: noteCurlOption, Name: "--cert"}),
+				Notes: notes(models.PasteNote{Code: models.NoteCurlOption, Name: "-u"}, models.PasteNote{Code: models.NoteCurlOption, Name: "-k"},
+					models.PasteNote{Code: models.NoteCurlOption, Name: "--cert"}),
 			}}},
 		},
 		{
 			name: "Chat Completions: Bearer and custom headers, proxy options noted",
 			text: "KEY=1 curl -sSL https://api.example.com/v1/chat/completions -H \"Authorization: Bearer " + pasteKeyB + "\" -H \"X-Team: blue\" " +
 				"-x http://proxy.example.com:1 --noproxy localhost --json '{\"model\":\"gpt-x\"}'\necho done\n",
-			want: pasteResult{Format: "curl", Notes: notes(pasteNote{Code: noteLineUnused, Line: 2}), Drafts: []pasteDraft{{
-				Provider: func() pastedProvider {
-					p := withModels(pastedProvider{Kind: "api", API: "chat", BaseURL: "https://api.example.com/v1", Auth: "bearer", APIKey: pasteKeyB}, "gpt-x")
+			want: models.PasteResult{Format: "curl", Notes: notes(models.PasteNote{Code: models.NoteLineUnused, Line: 2}), Drafts: []models.PasteDraft{{
+				Provider: func() models.PastedProvider {
+					p := withModels(models.PastedProvider{Kind: "api", API: "chat", BaseURL: "https://api.example.com/v1", Auth: "bearer", APIKey: pasteKeyB}, "gpt-x")
 					p.Headers = "X-Team: blue"
 					return p
 				}(),
-				Notes: notes(pasteNote{Code: noteCurlOption, Name: "-x"}, pasteNote{Code: noteCurlOption, Name: "--noproxy"}),
+				Notes: notes(models.PasteNote{Code: models.NoteCurlOption, Name: "-x"}, models.PasteNote{Code: models.NoteCurlOption, Name: "--noproxy"}),
 			}}},
 		},
 		{
 			name: "Responses, the key a variable",
 			text: `curl https://api.example.com/prefix/v1/responses/ -H 'Authorization: Bearer $OPENAI_API_KEY'`,
-			want: pasteResult{Format: "curl", Notes: []pasteNote{}, Drafts: []pasteDraft{{
-				Provider: pastedProvider{Kind: "api", API: "responses", BaseURL: "https://api.example.com/prefix/v1", Auth: "bearer"},
-				Notes:    notes(pasteNote{Code: noteKeyShell}),
+			want: models.PasteResult{Format: "curl", Notes: []models.PasteNote{}, Drafts: []models.PasteDraft{{
+				Provider: models.PastedProvider{Kind: "api", API: "responses", BaseURL: "https://api.example.com/prefix/v1", Auth: "bearer"},
+				Notes:    notes(models.PasteNote{Code: models.NoteKeyShell}),
 			}}},
 		},
 		{
 			name: "Chat Completions without /v1",
 			text: `curl https://api.example.com/chat/completions -H 'Authorization: Bearer ` + pasteKeyB + `' -d '{"model":"chat-x"}'`,
-			want: pasteResult{Format: "curl", Notes: []pasteNote{}, Drafts: []pasteDraft{{
-				Provider: withModels(pastedProvider{Kind: "api", API: "chat", BaseURL: "https://api.example.com", Auth: "bearer", APIKey: pasteKeyB}, "chat-x"),
+			want: models.PasteResult{Format: "curl", Notes: []models.PasteNote{}, Drafts: []models.PasteDraft{{
+				Provider: withModels(models.PastedProvider{Kind: "api", API: "chat", BaseURL: "https://api.example.com", Auth: "bearer", APIKey: pasteKeyB}, "chat-x"),
 			}}},
 		},
 		{
 			name: "Chat Completions under another version prefix",
 			text: `curl "https://api.example.com/v1beta/openai/chat/completions" -H "Authorization: Bearer ` + pasteKeyB + `"`,
-			want: pasteResult{Format: "curl", Notes: []pasteNote{}, Drafts: []pasteDraft{{
-				Provider: pastedProvider{Kind: "api", API: "chat", BaseURL: "https://api.example.com/v1beta/openai", Auth: "bearer", APIKey: pasteKeyB},
+			want: models.PasteResult{Format: "curl", Notes: []models.PasteNote{}, Drafts: []models.PasteDraft{{
+				Provider: models.PastedProvider{Kind: "api", API: "chat", BaseURL: "https://api.example.com/v1beta/openai", Auth: "bearer", APIKey: pasteKeyB},
 			}}},
 		},
 		{
 			name: "Responses without /v1",
 			text: `curl https://gw.example.com/openai/responses -H "Authorization: Bearer ` + pasteKeyB + `"`,
-			want: pasteResult{Format: "curl", Notes: []pasteNote{}, Drafts: []pasteDraft{{
-				Provider: pastedProvider{Kind: "api", API: "responses", BaseURL: "https://gw.example.com/openai", Auth: "bearer", APIKey: pasteKeyB},
+			want: models.PasteResult{Format: "curl", Notes: []models.PasteNote{}, Drafts: []models.PasteDraft{{
+				Provider: models.PastedProvider{Kind: "api", API: "responses", BaseURL: "https://gw.example.com/openai", Auth: "bearer", APIKey: pasteKeyB},
 			}}},
 		},
 		{
 			name: "models, -H run together",
 			text: `curl "https://gw.example.com/anthropic/v1/models" -H"x-api-key: ` + pasteKeyA + `"`,
-			want: pasteResult{Format: "curl", Notes: []pasteNote{}, Drafts: []pasteDraft{{
+			want: models.PasteResult{Format: "curl", Notes: []models.PasteNote{}, Drafts: []models.PasteDraft{{
 				Provider: gateway("https://gw.example.com/anthropic", "api_key", pasteKeyA),
 			}}},
 		},
 		{
 			name: "messages without /v1, no key",
 			text: `curl --url https://gw.example.com/api/messages -d @body.json`,
-			want: pasteResult{Format: "curl", Notes: []pasteNote{}, Drafts: []pasteDraft{{
-				Provider: gateway("https://gw.example.com/api", "", ""), Notes: notes(pasteNote{Code: noteNoKey}),
+			want: models.PasteResult{Format: "curl", Notes: []models.PasteNote{}, Drafts: []models.PasteDraft{{
+				Provider: gateway("https://gw.example.com/api", "", ""), Notes: notes(models.PasteNote{Code: models.NoteNoKey}),
 			}}},
 		},
 		{
 			name: "another path",
 			text: `curl "https://gw.example.com/proxy/run/?debug=1#x" -H "x-api-key: ` + pasteKeyA + `"`,
-			want: pasteResult{Format: "curl", Notes: []pasteNote{}, Drafts: []pasteDraft{{
+			want: models.PasteResult{Format: "curl", Notes: []models.PasteNote{}, Drafts: []models.PasteDraft{{
 				Provider: gateway("https://gw.example.com/proxy/run", "api_key", pasteKeyA),
-				Notes:    notes(pasteNote{Code: noteCurlPath, Name: "/proxy/run/"}),
+				Notes:    notes(models.PasteNote{Code: models.NoteCurlPath, Name: "/proxy/run/"}),
 			}}},
 		},
 		{name: "the URL a variable", text: "# call it\ncurl $GATEWAY/v1/messages -H \"x-api-key: " + pasteKeyA + "\"",
-			want: pasteResult{Format: "curl", Notes: notes(pasteNote{Code: noteURLShell, Line: 2}), Drafts: []pasteDraft{}}},
+			want: models.PasteResult{Format: "curl", Notes: notes(models.PasteNote{Code: models.NoteURLShell, Line: 2}), Drafts: []models.PasteDraft{}}},
 		{name: "a user in the URL", text: "curl https://user:pw-example@gw.example.com/v1/messages",
-			want: pasteResult{Format: "curl", Notes: notes(pasteNote{Code: noteURLUser, Line: 1}), Drafts: []pasteDraft{}}},
-		{name: "no URL", text: "curl -sS", want: pasteResult{Notes: notes(pasteNote{Code: noteUnrecognized}), Drafts: []pasteDraft{}}},
+			want: models.PasteResult{Format: "curl", Notes: notes(models.PasteNote{Code: models.NoteURLUser, Line: 1}), Drafts: []models.PasteDraft{}}},
+		{name: "no URL", text: "curl -sS", want: models.PasteResult{Notes: notes(models.PasteNote{Code: models.NoteUnrecognized}), Drafts: []models.PasteDraft{}}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) { checkPaste(t, c.text, c.want) })
@@ -360,7 +361,7 @@ func TestParsePasteCurl(t *testing.T) {
 func TestParsePasteCindy(t *testing.T) {
 	cases := []struct {
 		name, text string
-		want       pasteResult
+		want       models.PasteResult
 	}{
 		{
 			name: "one provider: its Messages endpoint, models as strings and objects, the other endpoint noted",
@@ -371,22 +372,22 @@ func TestParsePasteCindy(t *testing.T) {
 						"models": ["m1", {"id": "m2", "name": "M Two", "contextWindow": 1000000, "reasoningEfforts": ["low", "high", "turbo"],
 							"reasoningDefaultEffort": "high"}, {"id": "m3", "reasoningEfforts": ["low"], "reasoningDefaultEffort": "max"}, "m1"]}
 				]}`,
-			want: pasteResult{Format: "cindy", Notes: []pasteNote{}, Drafts: []pasteDraft{{
+			want: models.PasteResult{Format: "cindy", Notes: []models.PasteNote{}, Drafts: []models.PasteDraft{{
 				Label: "Example AI",
-				Provider: pastedProvider{Kind: "launcher", Agent: "claude", API: "messages", DisplayName: "Example AI",
+				Provider: models.PastedProvider{Kind: "launcher", Agent: "claude", API: "messages", DisplayName: "Example AI",
 					BaseURL: "https://example.invalid/anthropic", APIKey: pasteKeyA, Model: "m1", Headers: "X-Tenant: example",
 					Models: []proto.ProviderModel{{ID: "m1"}, {ID: "m2", Name: "M Two", ContextWindow: 1000000, Efforts: []string{"low", "high"},
 						DefaultEffort: "high"}, {ID: "m3", Efforts: []string{"low"}}}},
-				Notes: notes(pasteNote{Code: noteCindyEndpoint, Name: "openai-responses"}),
+				Notes: notes(models.PasteNote{Code: models.NoteCindyEndpoint, Name: "openai-responses"}),
 			}}},
 		},
 		{
 			name: "Responses only: a direct API, the provider's models",
 			text: `{"name": "R", "auth": {"apiKey": "` + pasteKeyB + `"}, "models": ["r1"],
 				"endpoints": [{"protocol": "openai-responses", "baseUrl": "https://example.invalid/v1/"}]}`,
-			want: pasteResult{Format: "cindy", Notes: []pasteNote{}, Drafts: []pasteDraft{{
+			want: models.PasteResult{Format: "cindy", Notes: []models.PasteNote{}, Drafts: []models.PasteDraft{{
 				Label:    "R",
-				Provider: withModels(pastedProvider{Kind: "api", API: "responses", DisplayName: "R", BaseURL: "https://example.invalid/v1", Auth: "bearer", APIKey: pasteKeyB}, "r1"),
+				Provider: withModels(models.PastedProvider{Kind: "api", API: "responses", DisplayName: "R", BaseURL: "https://example.invalid/v1", Auth: "bearer", APIKey: pasteKeyB}, "r1"),
 			}}},
 		},
 		{
@@ -395,11 +396,11 @@ func TestParsePasteCindy(t *testing.T) {
 				{"protocol": "google-generative-ai", "baseUrl": "https://example.invalid/google"},
 				{"protocol": "openai-chat", "baseUrl": "http://127.0.0.1:4000/v1", "headers": {"X-Tenant": "example", "X-Api-Key": "sk-example-h",
 					"Content-Type": "application/json", "X-Count": 3}}]}`,
-			want: pasteResult{Format: "cindy", Notes: []pasteNote{}, Drafts: []pasteDraft{{
+			want: models.PasteResult{Format: "cindy", Notes: []models.PasteNote{}, Drafts: []models.PasteDraft{{
 				Label:          "C",
-				Provider:       pastedProvider{Kind: "api", API: "chat", DisplayName: "C", BaseURL: "http://127.0.0.1:4000/v1", Headers: "X-Tenant: example"},
-				SkippedHeaders: []skippedHeader{{Name: "Content-Type", Reason: "protocol"}, {Name: "X-Api-Key", Reason: "credential"}},
-				Notes:          notes(pasteNote{Code: noteCindyAuth, Name: "none"}, pasteNote{Code: noteCindyEndpoint, Name: "google-generative-ai"}),
+				Provider:       models.PastedProvider{Kind: "api", API: "chat", DisplayName: "C", BaseURL: "http://127.0.0.1:4000/v1", Headers: "X-Tenant: example"},
+				SkippedHeaders: []models.SkippedHeader{{Name: "Content-Type", Reason: "protocol"}, {Name: "X-Api-Key", Reason: "credential"}},
+				Notes:          notes(models.PasteNote{Code: models.NoteCindyAuth, Name: "none"}, models.PasteNote{Code: models.NoteCindyEndpoint, Name: "google-generative-ai"}),
 			}}},
 		},
 		{
@@ -416,13 +417,13 @@ func TestParsePasteCindy(t *testing.T) {
 				{"kind": "custom", "name": "Good", "auth": {"apiKey": "` + pasteKeyA + `"},
 					"endpoints": [{"protocol": "anthropic-messages", "baseUrl": "https://example.invalid/good", "apiKey": "` + pasteKeyB + `"}]}
 			]}`,
-			want: pasteResult{Format: "cindy", Notes: notes(pasteNote{Code: noteCindyEndpoint, Name: "google-generative-ai"},
-				pasteNote{Code: noteCindyKind, Name: "preset"}, pasteNote{Code: noteCindyKind, Name: "builtin"},
-				pasteNote{Code: noteCindyAuth, Name: "oauth"}, pasteNote{Code: noteURLUser, Name: "U"}),
-				Drafts: []pasteDraft{{Label: "Good", Provider: pastedProvider{Kind: "launcher", Agent: "claude", API: "messages", DisplayName: "Good",
+			want: models.PasteResult{Format: "cindy", Notes: notes(models.PasteNote{Code: models.NoteCindyEndpoint, Name: "google-generative-ai"},
+				models.PasteNote{Code: models.NoteCindyKind, Name: "preset"}, models.PasteNote{Code: models.NoteCindyKind, Name: "builtin"},
+				models.PasteNote{Code: models.NoteCindyAuth, Name: "oauth"}, models.PasteNote{Code: models.NoteURLUser, Name: "U"}),
+				Drafts: []models.PasteDraft{{Label: "Good", Provider: models.PastedProvider{Kind: "launcher", Agent: "claude", API: "messages", DisplayName: "Good",
 					BaseURL: "https://example.invalid/good", APIKey: pasteKeyB}}}},
 		},
-		{name: "invalid JSON", text: `{"kind": "custom", "endpoints": [}`, want: pasteResult{Notes: notes(pasteNote{Code: noteInvalidJSON}), Drafts: []pasteDraft{}}},
+		{name: "invalid JSON", text: `{"kind": "custom", "endpoints": [}`, want: models.PasteResult{Notes: notes(models.PasteNote{Code: models.NoteInvalidJSON}), Drafts: []models.PasteDraft{}}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) { checkPaste(t, c.text, c.want) })
@@ -433,15 +434,15 @@ func TestParsePasteCindy(t *testing.T) {
 func TestParsePasteTooMany(t *testing.T) {
 	var b strings.Builder
 	var providers []string
-	for i := range pasteMost + 1 {
+	for i := range models.PasteMost + 1 {
 		fmt.Fprintf(&b, "alias a%d='ANTHROPIC_BASE_URL=https://gw%d.example.com claude'\n", i, i)
 		providers = append(providers, fmt.Sprintf(`{"name": "p%d", "endpoints": [{"protocol": "openai-chat", "baseUrl": "https://p%d.example.com/v1"}]}`, i, i))
 	}
 	providers = append(providers, `{"kind": "preset"}`) // past the one past pasteMost drafts, not read: no cindy_kind
 	for _, text := range []string{b.String(), `{"providers": [` + strings.Join(providers, ",") + `]}`} {
-		res := parsePaste(text)
-		if len(res.Drafts) != pasteMost || res.Drafts[pasteMost-1].Provider.BaseURL == "" ||
-			!reflect.DeepEqual(res.Notes, notes(pasteNote{Code: noteTooMany})) {
+		res := models.ParsePaste(text)
+		if len(res.Drafts) != models.PasteMost || res.Drafts[models.PasteMost-1].Provider.BaseURL == "" ||
+			!reflect.DeepEqual(res.Notes, notes(models.PasteNote{Code: models.NoteTooMany})) {
 			t.Fatalf("%d drafts, notes %+v", len(res.Drafts), res.Notes)
 		}
 	}
@@ -541,7 +542,7 @@ func TestParsePasteLeavesSecretsOut(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			b, _ := json.Marshal(parsePaste(c.text))
+			b, _ := json.Marshal(models.ParsePaste(c.text))
 			if strings.Contains(string(b), s) {
 				t.Fatalf("the answer carries the secret: %s", b)
 			}
@@ -575,21 +576,21 @@ func TestParsePasteIsBounded(t *testing.T) {
 	for _, c := range []struct {
 		name, text   string
 		drafts       int
-		top          []pasteNote // nil: any, pasteNotesMost at most
-		skipped      int         // variables and headers each draft names as left out
+		top          []models.PasteNote // nil: any, pasteNotesMost at most
+		skipped      int                // variables and headers each draft names as left out
 		skippedFirst string
 	}{
-		{"variables past the bound", cmds.String(), 1, notes(pasteNote{Code: noteTooMany}), pasteSkippedMost, "V143"},
-		{"launches past the bound", gw + strings.Repeat("claude\n", pasteLaunchMost+1) + "fi\n", pasteMost, notes(pasteNote{Code: noteTooMany}), 0, ""},
-		{"curl options", "curl https://gw.example.com/v1/messages" + opts.String(), 1, []pasteNote{}, 0, ""},
-		{"curl headers", "curl https://gw.example.com/v1/messages" + headers.String(), 1, []pasteNote{}, pasteSkippedMost, "X-Key-0"},
+		{"variables past the bound", cmds.String(), 1, notes(models.PasteNote{Code: models.NoteTooMany}), models.PasteSkippedMost, "V143"},
+		{"launches past the bound", gw + strings.Repeat("claude\n", models.PasteLaunchMost+1) + "fi\n", models.PasteMost, notes(models.PasteNote{Code: models.NoteTooMany}), 0, ""},
+		{"curl options", "curl https://gw.example.com/v1/messages" + opts.String(), 1, []models.PasteNote{}, 0, ""},
+		{"curl headers", "curl https://gw.example.com/v1/messages" + headers.String(), 1, []models.PasteNote{}, models.PasteSkippedMost, "X-Key-0"},
 		{"aliases of something else", aliases.String(), 0, nil, 0, ""},
-		{"notes, then too many", aliases.String() + "export ANTHROPIC_BASE_URL=https://gw.example.com\n" + strings.Repeat("claude\n", pasteMost+1),
-			pasteMost, nil, 0, ""},
-		{"variables", vars.String(), 1, []pasteNote{}, pasteSkippedMost, "V143"},
+		{"notes, then too many", aliases.String() + "export ANTHROPIC_BASE_URL=https://gw.example.com\n" + strings.Repeat("claude\n", models.PasteMost+1),
+			models.PasteMost, nil, 0, ""},
+		{"variables", vars.String(), 1, []models.PasteNote{}, models.PasteSkippedMost, "V143"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			res := parsePaste(c.text)
+			res := models.ParsePaste(c.text)
 			all := len(res.Notes)
 			for _, d := range res.Drafts {
 				all += len(d.Notes)
@@ -603,8 +604,8 @@ func TestParsePasteIsBounded(t *testing.T) {
 					t.Fatalf("%d named as left out, the first %q", skipped, first)
 				}
 			}
-			tooMany := len(res.Drafts) == pasteMost && res.Notes[len(res.Notes)-1] != pasteNote{Code: noteTooMany} // kept past the cap
-			if tooMany || len(res.Drafts) != c.drafts || all > pasteNotesMost || c.top != nil && !reflect.DeepEqual(res.Notes, c.top) {
+			tooMany := len(res.Drafts) == models.PasteMost && res.Notes[len(res.Notes)-1] != models.PasteNote{Code: models.NoteTooMany} // kept past the cap
+			if tooMany || len(res.Drafts) != c.drafts || all > models.PasteNotesMost || c.top != nil && !reflect.DeepEqual(res.Notes, c.top) {
 				t.Fatalf("%d drafts, %d notes, top %v", len(res.Drafts), all, res.Notes[:min(len(res.Notes), 3)])
 			}
 		})
@@ -634,9 +635,9 @@ func TestParsePasteArgs(t *testing.T) {
 		{"--append=plain --x=a=b", nil}, // a value with an = (KEY=value) may set anything
 		{"--append=plain", []string{"--append=plain"}},
 	} {
-		res := parsePaste("export ANTHROPIC_BASE_URL=https://gw.example.com\nclaude " + c.args)
+		res := models.ParsePaste("export ANTHROPIC_BASE_URL=https://gw.example.com\nclaude " + c.args)
 		d := res.Drafts[0]
-		if !slices.Equal(d.Provider.Args, c.kept) || (c.kept == nil) != slices.Contains(d.Notes, pasteNote{Code: noteArgsLeftOut}) {
+		if !slices.Equal(d.Provider.Args, c.kept) || (c.kept == nil) != slices.Contains(d.Notes, models.PasteNote{Code: models.NoteArgsLeftOut}) {
 			t.Errorf("%s: args %q, notes %v", c.args, d.Provider.Args, d.Notes)
 		}
 	}
@@ -647,7 +648,7 @@ func TestNameWords(t *testing.T) {
 		"XApiKey": {"X", "API", "KEY"}, "bypassPermissions": {"BYPASS", "PERMISSIONS"}, "X-Org-Id": {"X", "ORG", "ID"},
 		"HTTPReferer": {"HTTP", "REFERER"}, "sha256Sig": {"SHA256", "SIG"}, "x.api key": {"X", "API", "KEY"}, "--": nil,
 	} {
-		if got := nameWords(name); !slices.Equal(got, want) {
+		if got := models.NameWords(name); !slices.Equal(got, want) {
 			t.Errorf("%s: %q, want %q", name, got, want)
 		}
 	}
@@ -661,7 +662,7 @@ func TestParsePasteManyAliases(t *testing.T) {
 		fmt.Fprintf(&b, "alias m%d='ANTHROPIC_MODEL=model-%d claude'\n", i, i)
 	}
 	b.WriteString("export ANTHROPIC_BASE_URL=https://gw.example.com ANTHROPIC_AUTH_TOKEN=" + pasteKeyA + "\n")
-	res := parsePaste(b.String())
+	res := models.ParsePaste(b.String())
 	if len(res.Drafts) != 1 || len(res.Drafts[0].Provider.Models) != 60 || res.Drafts[0].Provider.APIKey != pasteKeyA || len(res.Notes) != 0 {
 		t.Fatalf("%d drafts, notes %v", len(res.Drafts), res.Notes)
 	}
@@ -700,21 +701,21 @@ func TestParsePasteRouteMatchesAndNames(t *testing.T) {
 	s, _, _ := modelService(t)
 	ctx := context.Background()
 	seal := func(key string) string {
-		sealed, err := s.sealKey(key)
+		sealed, err := s.models().SealKey(key)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return sealed
 	}
 	ref := extension.SealedReference("op://vault/item/key")
-	stored := []storedLauncher{
+	stored := []models.StoredLauncher{
 		{KeySealed: seal(pasteKeyB), ManagedLauncher: proto.ManagedLauncher{Name: "other_key", BaseURL: "https://gw.example.com", Model: "x"}},
 		{KeySealed: seal(ref), ManagedLauncher: proto.ManagedLauncher{Name: "by_ref", BaseURL: "https://gw.example.com", Model: "x"}},
 		{KeySealed: seal(pasteKeyA), DisplayName: "Team gateway", ManagedLauncher: proto.ManagedLauncher{Name: "kimi", BaseURL: "https://gw.example.com/v1", Model: "x"}},
 		{KeySealed: seal(pasteKeyA), ManagedLauncher: proto.ManagedLauncher{Name: "elsewhere", BaseURL: "https://other.example.com", Model: "x"}},
 		{ManagedLauncher: proto.ManagedLauncher{Name: "keyless", BaseURL: "https://gw.example.com", Model: "x"}},
 	}
-	if err := s.putSetting(ctx, launchersManagedKey, stored); err != nil {
+	if err := s.models().PutSetting(ctx, models.LaunchersManagedKey, stored); err != nil {
 		t.Fatal(err)
 	}
 	text := "alias kimi='ANTHROPIC_BASE_URL=https://gw.example.com ANTHROPIC_AUTH_TOKEN=" + pasteKeyA + " claude'\n" +
@@ -724,17 +725,17 @@ func TestParsePasteRouteMatchesAndNames(t *testing.T) {
 	for _, c := range []struct {
 		text  string
 		names []string
-		want  [][]pasteMatch
+		want  [][]models.PasteMatch
 	}{
-		{text, []string{"kimi-2", "kimi_2"}, [][]pasteMatch{
+		{text, []string{"kimi-2", "kimi_2"}, [][]models.PasteMatch{
 			{{Name: "kimi", DisplayName: "Team gateway", SameKey: true}, {Name: "other_key"}, {Name: "by_ref"}, {Name: "keyless"}},
 			{{Name: "other_key"}, {Name: "by_ref"}, {Name: "kimi", DisplayName: "Team gateway"}, {Name: "keyless"}},
 		}},
-		{cindy, []string{""}, [][]pasteMatch{{{Name: "other_key"}, {Name: "by_ref"}, {Name: "kimi", DisplayName: "Team gateway"}, {Name: "keyless"}}}},
+		{cindy, []string{""}, [][]models.PasteMatch{{{Name: "other_key"}, {Name: "by_ref"}, {Name: "kimi", DisplayName: "Team gateway"}, {Name: "keyless"}}}},
 	} {
 		body, _ := json.Marshal(map[string]string{"text": c.text})
 		r := pasteRequest(s, string(body))
-		var out pasteResult
+		var out models.PasteResult
 		if err := json.Unmarshal(r.Body.Bytes(), &out); r.Code != 200 || err != nil || len(out.Drafts) != len(c.want) {
 			t.Fatalf("%d %s", r.Code, r.Body.String())
 		}
@@ -753,7 +754,7 @@ func TestParsePasteRouteMatchesAndNames(t *testing.T) {
 // API), and only their keys are opened, only for a draft with a key.
 func TestMatchPasteByAPI(t *testing.T) {
 	const base, v1 = "https://gw.example.com", "https://gw.example.com/v1"
-	stored := []storedLauncher{
+	stored := []models.StoredLauncher{
 		{KeySealed: "claude", ManagedLauncher: proto.ManagedLauncher{Name: "claude_gw", BaseURL: v1}}, // a Messages base: /v1 dropped
 		{KeySealed: "omp", ManagedLauncher: proto.ManagedLauncher{Name: "omp_gw", Agent: "omp", BaseURL: base}},
 		{KeySealed: "msg", ManagedLauncher: proto.ManagedLauncher{Name: "msg_api", Kind: "api", API: "messages", BaseURL: base}},
@@ -770,16 +771,16 @@ func TestMatchPasteByAPI(t *testing.T) {
 		opened = append(opened, sealed)
 		return keys[sealed], nil
 	}
-	drafts := []pasteDraft{
-		{Provider: pastedProvider{Kind: "launcher", Agent: "claude", API: "messages", BaseURL: base, APIKey: pasteKeyA}},
-		{Provider: pastedProvider{Kind: "api", API: "responses", BaseURL: v1, APIKey: pasteKeyB}},
-		{Provider: pastedProvider{Kind: "api", API: "chat", BaseURL: v1, APIKey: pasteKeyA}},
-		{Provider: pastedProvider{Kind: "api", API: "chat", BaseURL: v1}}, // no key: nothing opened for it
+	drafts := []models.PasteDraft{
+		{Provider: models.PastedProvider{Kind: "launcher", Agent: "claude", API: "messages", BaseURL: base, APIKey: pasteKeyA}},
+		{Provider: models.PastedProvider{Kind: "api", API: "responses", BaseURL: v1, APIKey: pasteKeyB}},
+		{Provider: models.PastedProvider{Kind: "api", API: "chat", BaseURL: v1, APIKey: pasteKeyA}},
+		{Provider: models.PastedProvider{Kind: "api", API: "chat", BaseURL: v1}}, // no key: nothing opened for it
 	}
-	if err := matchPaste(drafts, stored, open); err != nil {
+	if err := models.MatchPaste(drafts, stored, open); err != nil {
 		t.Fatal(err)
 	}
-	want := [][]pasteMatch{
+	want := [][]models.PasteMatch{
 		{{Name: "claude_gw", SameKey: true}, {Name: "msg_api", SameKey: true}, {Name: "omp_gw"}, {Name: "keyless"}},
 		{{Name: "resp_api", SameKey: true}},
 		{{Name: "chat_api", SameKey: true}},
@@ -794,7 +795,7 @@ func TestMatchPasteByAPI(t *testing.T) {
 		t.Fatalf("opened %v, want %v", opened, want)
 	}
 	failing := func(string) (string, error) { return "", errors.New("sealed with another key") }
-	if err := matchPaste(drafts[:1], stored, failing); err == nil {
+	if err := models.MatchPaste(drafts[:1], stored, failing); err == nil {
 		t.Fatal("a key that does not open matched")
 	}
 }
@@ -831,12 +832,12 @@ func TestParsePasteRouteKeepsSecrets(t *testing.T) {
 // alias on the import reads only that alias of the machine: one it does not have previews nothing and imports nothing.
 func TestLauncherImportOneAlias(t *testing.T) {
 	s, mux := importTestHub(t, importAliases, nil)
-	get := func(alias string) []importedProvider {
+	get := func(alias string) []models.ImportedProvider {
 		t.Helper()
 		r := httptest.NewRecorder()
 		mux.ServeHTTP(r, httptest.NewRequest("GET", "/api/v1/launchers/import?machine=m1&alias="+alias, nil))
 		var out struct {
-			Providers []importedProvider `json:"providers"`
+			Providers []models.ImportedProvider `json:"providers"`
 		}
 		if err := json.Unmarshal(r.Body.Bytes(), &out); r.Code != 200 || err != nil || out.Providers == nil {
 			t.Fatalf("%d %s", r.Code, r.Body.String())
@@ -859,7 +860,7 @@ func TestLauncherImportOneAlias(t *testing.T) {
 	if r.Code != 200 || strings.TrimSpace(r.Body.String()) != `{"created":["gcc2"],"updated":[],"hidden":[],"kept":[]}` {
 		t.Fatalf("%d %s", r.Code, r.Body.String())
 	}
-	if list := s.storedLaunchers(context.Background()); len(list) != 1 || len(list[0].Models) != 1 || list[0].Models[0].ID != "glm-air" {
+	if list := s.models().StoredLaunchers(context.Background()); len(list) != 1 || len(list[0].Models) != 1 || list[0].Models[0].ID != "glm-air" {
 		t.Fatalf("%+v", list)
 	}
 }
@@ -870,7 +871,7 @@ func TestParsePasteShellEnvironmentReset(t *testing.T) {
 		"alias clean='env --ignore-environment ANTHROPIC_BASE_URL=https://explicit.example.com claude'",
 		"alias clean='export ANTHROPIC_MODEL=old; env - ANTHROPIC_BASE_URL=https://explicit.example.com claude'",
 	} {
-		got := parsePaste("export ANTHROPIC_BASE_URL=https://old.example.com ANTHROPIC_API_KEY=" + pasteKeyA + " ANTHROPIC_MODEL=old\n" + launch)
+		got := models.ParsePaste("export ANTHROPIC_BASE_URL=https://old.example.com ANTHROPIC_API_KEY=" + pasteKeyA + " ANTHROPIC_MODEL=old\n" + launch)
 		if len(got.Drafts) != 1 {
 			t.Fatalf("%s: got %d drafts", launch, len(got.Drafts))
 		}

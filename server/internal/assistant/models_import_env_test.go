@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant/models"
 )
 
 // Every variable of an alias either fills a field, goes into the provider's env, or is named as left out with why.
@@ -17,7 +19,7 @@ func TestImportEnvRules(t *testing.T) {
 		env     map[string]string
 		lines   string
 		names   []string
-		skipped []skippedEnv
+		skipped []models.SkippedEnv
 	}{
 		{
 			name: "kept, sorted, quoted where needed",
@@ -44,10 +46,10 @@ func TestImportEnvRules(t *testing.T) {
 			env: map[string]string{"AWS_SECRET_ACCESS_KEY": "x", "CLAUDE_CODE_OAUTH_TOKEN": "x", "OPENAI_API_KEY": "x", "MY_APIKEY": "x",
 				"SESSION_COOKIES": "x", "DB_PASSWORD": "x", "X_PASSWD": "x", "GOOGLE_APPLICATION_CREDENTIALS": "x", "gh_token": "x",
 				"VAULT_SECRETS": "x", "SSH_KEYS": "x", "A_CREDENTIAL": "x", "COOKIE": "x"},
-			skipped: []skippedEnv{{"AWS_SECRET_ACCESS_KEY", "credential"}, {"A_CREDENTIAL", "credential"}, {"CLAUDE_CODE_OAUTH_TOKEN", "credential"},
-				{"COOKIE", "credential"}, {"DB_PASSWORD", "credential"}, {"GOOGLE_APPLICATION_CREDENTIALS", "credential"},
-				{"MY_APIKEY", "credential"}, {"OPENAI_API_KEY", "credential"}, {"SESSION_COOKIES", "credential"}, {"SSH_KEYS", "credential"},
-				{"VAULT_SECRETS", "credential"}, {"X_PASSWD", "credential"}, {"gh_token", "credential"}},
+			skipped: []models.SkippedEnv{{Name: "AWS_SECRET_ACCESS_KEY", Reason: "credential"}, {Name: "A_CREDENTIAL", Reason: "credential"}, {Name: "CLAUDE_CODE_OAUTH_TOKEN", Reason: "credential"},
+				{Name: "COOKIE", Reason: "credential"}, {Name: "DB_PASSWORD", Reason: "credential"}, {Name: "GOOGLE_APPLICATION_CREDENTIALS", Reason: "credential"},
+				{Name: "MY_APIKEY", Reason: "credential"}, {Name: "OPENAI_API_KEY", Reason: "credential"}, {Name: "SESSION_COOKIES", Reason: "credential"}, {Name: "SSH_KEYS", Reason: "credential"},
+				{Name: "VAULT_SECRETS", Reason: "credential"}, {Name: "X_PASSWD", Reason: "credential"}, {Name: "gh_token", Reason: "credential"}},
 		},
 		{
 			name: "a value with a user is a credential, a proxy one too, whether Go parses it or not",
@@ -57,8 +59,8 @@ func TestImportEnvRules(t *testing.T) {
 				"AT_IN_PATH": "https://mirror.example.com/@team?x=a@b"},
 			lines: "AT_IN_PATH=https://mirror.example.com/@team?x=a@b\nPLAIN=https://mirror.example.com",
 			names: []string{"AT_IN_PATH", "PLAIN"},
-			skipped: []skippedEnv{{"ALL_PROXY", "credential"}, {"BARE", "credential"}, {"MAIL", "credential"}, {"MIRROR", "credential"},
-				{"ODD", "credential"}, {"RELATIVE", "credential"}, {"http_proxy", "credential"}},
+			skipped: []models.SkippedEnv{{Name: "ALL_PROXY", Reason: "credential"}, {Name: "BARE", Reason: "credential"}, {Name: "MAIL", Reason: "credential"}, {Name: "MIRROR", Reason: "credential"},
+				{Name: "ODD", Reason: "credential"}, {Name: "RELATIVE", Reason: "credential"}, {Name: "http_proxy", Reason: "credential"}},
 		},
 		{
 			name: "what the shell would expand, or no line holds",
@@ -66,24 +68,24 @@ func TestImportEnvRules(t *testing.T) {
 				"NUL": "a\x00b", "BOTH": `say "it's"`, "CR": "a\rb", "MIDDLE_TILDE": "a~b"},
 			lines: "MIDDLE_TILDE=a~b",
 			names: []string{"MIDDLE_TILDE"},
-			skipped: []skippedEnv{{"BOTH", "shell"}, {"BRACED", "shell"}, {"CMD", "shell"}, {"CR", "shell"}, {"FROM_HOME", "shell"},
-				{"LINES", "shell"}, {"NUL", "shell"}, {"TILDE", "shell"}},
+			skipped: []models.SkippedEnv{{Name: "BOTH", Reason: "shell"}, {Name: "BRACED", Reason: "shell"}, {Name: "CMD", Reason: "shell"}, {Name: "CR", Reason: "shell"}, {Name: "FROM_HOME", Reason: "shell"},
+				{Name: "LINES", Reason: "shell"}, {Name: "NUL", Reason: "shell"}, {Name: "TILDE", Reason: "shell"}},
 		},
 		{
 			name: "names of one computer",
 			env: map[string]string{"PATH": "/usr/bin", "HOME": "/home/me", "PWD": "/", "OLDPWD": "/", "SHELL": "/bin/zsh", "USER": "me",
 				"LOGNAME": "me", "TMPDIR": "/tmp", "CLAUDE_CONFIG_DIR": "/home/me/.claude-work"},
-			skipped: []skippedEnv{{"CLAUDE_CONFIG_DIR", "computer"}, {"HOME", "computer"}, {"LOGNAME", "computer"}, {"OLDPWD", "computer"},
-				{"PATH", "computer"}, {"PWD", "computer"}, {"SHELL", "computer"}, {"TMPDIR", "computer"}, {"USER", "computer"}},
+			skipped: []models.SkippedEnv{{Name: "CLAUDE_CONFIG_DIR", Reason: "computer"}, {Name: "HOME", Reason: "computer"}, {Name: "LOGNAME", Reason: "computer"}, {Name: "OLDPWD", Reason: "computer"},
+				{Name: "PATH", Reason: "computer"}, {Name: "PWD", Reason: "computer"}, {Name: "SHELL", Reason: "computer"}, {Name: "TMPDIR", Reason: "computer"}, {Name: "USER", Reason: "computer"}},
 		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			lines, names, skipped := importEnv(c.env)
+			lines, names, skipped := models.ImportEnv(c.env)
 			if lines != c.lines || !slices.Equal(names, c.names) || !reflect.DeepEqual(skipped, c.skipped) {
 				t.Fatalf("got %q %v %v\nwant %q %v %v", lines, names, skipped, c.lines, c.names, c.skipped)
 			}
-			if err := checkEnv(lines); err != nil {
+			if err := models.CheckEnv(lines); err != nil {
 				t.Fatalf("checkEnv: %v", err)
 			}
 		})
@@ -96,12 +98,12 @@ func TestImportEnvLimit(t *testing.T) {
 	for i := range 55 {
 		env[fmt.Sprintf("VAR_%02d", i)] = "1"
 	}
-	lines, names, skipped := importEnv(env)
-	if len(names) != 50 || names[49] != "VAR_49" || len(skipped) != 5 || skipped[0] != (skippedEnv{"VAR_50", "limit"}) ||
-		skipped[4] != (skippedEnv{"VAR_54", "limit"}) {
+	lines, names, skipped := models.ImportEnv(env)
+	if len(names) != 50 || names[49] != "VAR_49" || len(skipped) != 5 || skipped[0] != (models.SkippedEnv{Name: "VAR_50", Reason: "limit"}) ||
+		skipped[4] != (models.SkippedEnv{Name: "VAR_54", Reason: "limit"}) {
 		t.Fatalf("%v %v", names, skipped)
 	}
-	if err := checkEnv(lines); err != nil {
+	if err := models.CheckEnv(lines); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -123,16 +125,16 @@ func TestImportEnvLine(t *testing.T) {
 		{"EQUALS", "a=b", "EQUALS=a=b"},
 		{"URL", "https://example.com/x?y=1", "URL=https://example.com/x?y=1"},
 	} {
-		line, ok := importEnvLine(c.name, c.value)
+		line, ok := models.ImportEnvLine(c.name, c.value)
 		if !ok || line != c.line {
 			t.Errorf("%s=%q: %q %v, want %q", c.name, c.value, line, ok, c.line)
 		}
-		if err := checkEnv(line); err != nil {
+		if err := models.CheckEnv(line); err != nil {
 			t.Errorf("%s: checkEnv: %v", line, err)
 		}
 	}
 	for _, c := range [][2]string{{"LINES", "a\nb"}, {"RETURN", "a\rb"}, {"NUL", "a\x00b"}, {"BOTH", `"it's"`}, {"BAD-NAME", "x"}, {"1X", "x"}} {
-		if line, ok := importEnvLine(c[0], c[1]); ok {
+		if line, ok := models.ImportEnvLine(c[0], c[1]); ok {
 			t.Errorf("%s=%q written as %q", c[0], c[1], line)
 		}
 	}
@@ -147,21 +149,21 @@ func TestImportProxyCredentialsGoCannotParse(t *testing.T) {
 		{"user:Sch3m3less-pw@proxy.example:8080", "Sch3m3less-pw"},
 		{"//user:Rel4tive-pw@proxy.example:8080", "Rel4tive-pw"},
 	} {
-		spelling := importProxyEnv[i%len(importProxyEnv)]
-		alias := zshrcAlias{Alias: "pcc", Command: "claude", Env: map[string]string{"ANTHROPIC_BASE_URL": "https://gw.example.com",
+		spelling := models.ImportProxyEnv[i%len(models.ImportProxyEnv)]
+		alias := models.ZshrcAlias{Alias: "pcc", Command: "claude", Env: map[string]string{"ANTHROPIC_BASE_URL": "https://gw.example.com",
 			"ANTHROPIC_API_KEY": importKeyA, "ANTHROPIC_MODEL": "m", spelling: c.value}}
-		g := newImportGroup("m1", alias, "https://gw.example.com")
-		if g.Proxy != "" || g.env != "" || !reflect.DeepEqual(g.SkippedEnv, []skippedEnv{{spelling, "credential"}}) {
-			t.Fatalf("%s=%s: proxy %q env %q skipped %+v", spelling, c.value, g.Proxy, g.env, g.SkippedEnv)
+		g := models.NewImportGroup("m1", alias, "https://gw.example.com")
+		if g.Proxy != "" || g.EnvSecret != "" || !reflect.DeepEqual(g.SkippedEnv, []models.SkippedEnv{{Name: spelling, Reason: "credential"}}) {
+			t.Fatalf("%s=%s: proxy %q env %q skipped %+v", spelling, c.value, g.Proxy, g.EnvSecret, g.SkippedEnv)
 		}
-		_, mux := importTestHub(t, []zshrcAlias{alias}, nil)
+		_, mux := importTestHub(t, []models.ZshrcAlias{alias}, nil)
 		r := importRequest(mux, "GET", "")
 		if r.Code != 200 || strings.Contains(r.Body.String(), c.password) || !strings.Contains(r.Body.String(), `"name":"`+spelling+`","reason":"credential"`) {
 			t.Fatalf("%s: %d %s", c.value, r.Code, r.Body.String())
 		}
 	}
-	plain := zshrcAlias{Alias: "pcc", Command: "claude", Env: map[string]string{"HTTPS_PROXY": "http://proxy.example:8080"}}
-	if g := newImportGroup("m1", plain, "https://gw.example.com"); g.Proxy != "http://proxy.example:8080" || g.SkippedEnv != nil {
+	plain := models.ZshrcAlias{Alias: "pcc", Command: "claude", Env: map[string]string{"HTTPS_PROXY": "http://proxy.example:8080"}}
+	if g := models.NewImportGroup("m1", plain, "https://gw.example.com"); g.Proxy != "http://proxy.example:8080" || g.SkippedEnv != nil {
 		t.Fatalf("plain proxy: %q %+v", g.Proxy, g.SkippedEnv)
 	}
 }

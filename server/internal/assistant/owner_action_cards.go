@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -166,7 +167,7 @@ func (s *Service) toolOwnerActionPrepare(ctx context.Context, machine, self stri
 		return "", errors.New("owner_action_prepare accepts exactly one JSON object")
 	}
 	drafts := make([]ownerActionDraft, 0, len(in.Items))
-	ctx = withOwnerProfilePlan(ctx)
+	ctx = models.WithOwnerProfilePlan(ctx)
 	for _, item := range in.Items {
 		canonical, err := canonicalOwnerAction(item.Input)
 		if err != nil {
@@ -573,7 +574,7 @@ func (s *Service) resolveOwnerProposalAt(ctx context.Context, ix proto.Interacti
 	if r.Reason == "" {
 		r.Reason = "exact owner-action decision " + ix.ApprovalBatchID
 	}
-	p, err := s.claimOwnerProposalBy(ix, r, expected, cmpOr(endedByOf("", &r), db.EndedBy(ctx)))
+	p, err := s.claimOwnerProposalBy(ix, r, expected, models.CmpOr(endedByOf("", &r), db.EndedBy(ctx)))
 	if err != nil {
 		return err
 	}

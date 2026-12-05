@@ -2,6 +2,8 @@ package assistant
 
 import (
 	"context"
+
+	"github.com/nwverse/persona/server/internal/assistant/models"
 )
 
 // startCandidate is one preset a start-defaults rule may choose on a machine: whether it can start there now, and
@@ -55,7 +57,7 @@ type profileCandidateSource struct{ s *Service }
 // pace policy it matches pickTierCandidate's default priority (agy > Claude family > other non-Codex > Codex fallback).
 // With none available it says why its first is not.
 func (p profileCandidateSource) candidates(ctx context.Context, machine string, names []string) (map[string]startCandidate, error) {
-	prof, _, err := p.s.activeModelProfile(ctx)
+	prof, _, err := p.s.models().ActiveModelProfile(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -64,7 +66,7 @@ func (p profileCandidateSource) candidates(ctx context.Context, machine string, 
 	}
 	// Read the ordinary inventory once. Explicitly requested hidden launchers still start (#4661); cache each
 	// unhidden probe and its metadata, including a false result, so repeated tiers never repeat its launcher-list RPC.
-	avail := p.s.availabilityOn(machine)
+	avail := p.s.models().AvailabilityOn(machine)
 	out := make(map[string]startCandidate, len(names))
 	for _, name := range names {
 		own, ok := prof.LookupTier(name)
@@ -72,11 +74,11 @@ func (p profileCandidateSource) candidates(ctx context.Context, machine string, 
 			continue
 		}
 		tier := prof.Tiers[own]
-		list := p.s.reprojectCandidates(ctx, tier.List())
-		if tier.Policy() == candidatePolicyOrdered || len(list) <= 1 {
+		list := p.s.models().ReprojectCandidates(ctx, tier.List())
+		if tier.Policy() == models.CandidatePolicyOrdered || len(list) <= 1 {
 			var c startCandidate
 			for i, cand := range list {
-				available, reason, agent := avail.check(ctx, cand.Launcher, cand.Model)
+				available, reason, agent := avail.Check(ctx, cand.Launcher, cand.Model)
 				if i == 0 || available {
 					c = startCandidate{Name: name, Launcher: cand.Launcher, Agent: agent, Available: available, Reason: reason}
 				}
@@ -90,7 +92,7 @@ func (p profileCandidateSource) candidates(ctx context.Context, machine string, 
 		var first startCandidate
 		var availableList []startCandidate
 		for i, cand := range list {
-			available, reason, agent := avail.check(ctx, cand.Launcher, cand.Model)
+			available, reason, agent := avail.Check(ctx, cand.Launcher, cand.Model)
 			row := startCandidate{Name: name, Launcher: cand.Launcher, Agent: agent, Available: available, Reason: reason}
 			if i == 0 {
 				first = row
@@ -103,9 +105,9 @@ func (p profileCandidateSource) candidates(ctx context.Context, machine string, 
 			out[name] = first
 			continue
 		}
-		ordered := selectReplacementCandidates(availableList, func(c startCandidate) (string, string) {
+		ordered := models.SelectReplacementCandidates(availableList, func(c startCandidate) (string, string) {
 			return c.Launcher, c.Agent
-		}, isRunbookOpsTier(own, tier.Description))
+		}, models.IsRunbookOpsTier(own, tier.Description))
 		out[name] = ordered[0]
 	}
 	return out, nil

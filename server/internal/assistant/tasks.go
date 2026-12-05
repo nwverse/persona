@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -104,7 +105,7 @@ type PlanTask struct {
 	Permission string `json:"permission,omitempty"`
 	// Dispatch is the hub's record of the candidate the tier gave the task's latest start (tier_pick.go, #14700):
 	// written when it starts, never taken from a tool call, and never read back as the task's own launch (storedLaunch).
-	Dispatch *TaskDispatch `json:"dispatch,omitempty"`
+	Dispatch *models.TaskDispatch `json:"dispatch,omitempty"`
 	// Host: where the task's Agent starts, as task_plan named it: agy (the computer's Antigravity companion, which has
 	// no terminal) or one of the computer's engine hosts. "" lets the hub choose: the companion for an agy launcher it
 	// runs, else the computer's default host (start_host.go, #13447).
@@ -312,15 +313,15 @@ type PlanTask struct {
 	// first start try in this process, so every try starts from them again whichever start-defaults rule fits it.
 	// Never serialized: the task as stored keeps its own launch, not what a tier, Model configuration › Agents or a
 	// policy filled in for a start (storedLaunch, #12618).
-	callerPick *startPick
+	callerPick *models.StartPick
 	// startFilled: what the start-defaults policy filled in on this start try (start_defaults.go): the next try goes
 	// back to callerPick first, and the plan keeps the task's own value for exactly those. Never serialized.
-	startFilled startFill
+	startFilled models.StartFill
 	// startNamed: what this start try put in place of the launch resolved for the task, which the task names from then
 	// on as its card shows it (storedLaunch). Never serialized; this try only.
-	startNamed startNamed
+	startNamed models.StartNamed
 	// tierChoice: the tier's pick on this start try; never serialized (Dispatch is its record).
-	tierChoice *tierPick
+	tierChoice *models.TierPick
 	// startedAgent is the kind this start's answer reported, or the explicitly resolved launcher kind when that answer omitted it.
 	// Kept only until the Agent is linked; never serialized.
 	startedAgent string
@@ -1681,10 +1682,10 @@ func (s *Service) taskRoutes() {
 }
 
 // launchPick is what task t holds of its launch now, as pickOf reads it from a start's params, with its ultracode and agy_mode.
-func (t *PlanTask) launchPick() startPick {
-	return startPick{launcher: strings.TrimSpace(t.Launcher), effort: strings.TrimSpace(t.Effort),
-		model: strings.TrimSpace(t.Model), speed: strings.TrimSpace(t.Speed), tier: strings.TrimSpace(t.Tier), permission: strings.TrimSpace(t.Permission),
-		ultracode: copyBool(t.Ultracode), agyMode: copyString(t.AgyMode)}
+func (t *PlanTask) launchPick() models.StartPick {
+	return models.StartPick{Launcher: strings.TrimSpace(t.Launcher), Effort: strings.TrimSpace(t.Effort),
+		Model: strings.TrimSpace(t.Model), Speed: strings.TrimSpace(t.Speed), Tier: strings.TrimSpace(t.Tier), Permission: strings.TrimSpace(t.Permission),
+		Ultracode: models.CopyBool(t.Ultracode), AgyMode: models.CopyString(t.AgyMode)}
 }
 
 // storedLaunch is the launch task t keeps in its plan: the task's own launcher, model, effort, speed and tier
@@ -1697,36 +1698,36 @@ func (t *PlanTask) launchPick() startPick {
 // so a changed tier or profile still decides once the candidate is gone. What this try put in place of the resolved launch (startNamed) is kept, as the card
 // shows it, unless a policy's preset (or, for the effort, the policy's effort) decided it. The permission mode is the
 // one this try settled, except one a policy's preset brought. CallerPermission separately drives the next start.
-func (t PlanTask) storedLaunch() startPick {
+func (t PlanTask) storedLaunch() models.StartPick {
 	kept := t.launchPick()
 	if t.callerPick == nil {
 		return kept
 	}
 	own := *t.callerPick
 	ran := kept
-	kept.launcher, kept.model, kept.effort, kept.speed, kept.tier = own.launcher, own.model, own.effort, own.speed, own.tier
-	if t.startFilled.preset {
-		kept.permission = own.permission
+	kept.Launcher, kept.Model, kept.Effort, kept.Speed, kept.Tier = own.Launcher, own.Model, own.Effort, own.Speed, own.Tier
+	if t.startFilled.Preset {
+		kept.Permission = own.Permission
 		if t.CallerPermission != nil && *t.CallerPermission == "" {
-			kept.permission = ran.permission
+			kept.Permission = ran.Permission
 		}
 	}
-	if named := t.startNamed; !t.startFilled.preset {
-		if named.launcher {
-			kept.launcher, kept.tier = ran.launcher, ""
+	if named := t.startNamed; !t.startFilled.Preset {
+		if named.Launcher {
+			kept.Launcher, kept.Tier = ran.Launcher, ""
 		}
-		if named.noModel {
-			kept.model = ""
+		if named.NoModel {
+			kept.Model = ""
 		}
-		if named.effort && !t.startFilled.effort {
-			kept.effort = ran.effort
+		if named.Effort && !t.startFilled.Effort {
+			kept.Effort = ran.Effort
 		}
 	}
-	if t.startFilled.ultracode {
-		kept.ultracode = copyBool(own.ultracode)
+	if t.startFilled.Ultracode {
+		kept.Ultracode = models.CopyBool(own.Ultracode)
 	}
-	if t.startFilled.agyMode {
-		kept.agyMode = copyString(own.agyMode)
+	if t.startFilled.AgyMode {
+		kept.AgyMode = models.CopyString(own.AgyMode)
 	}
 	return kept
 }

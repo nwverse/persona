@@ -6,36 +6,37 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A gateway that serves a model only as its effort-suffixed ids ("m-low", "m-high", no "m") declares one model with
 // those efforts, sent as the suffix: the picker shows it once, and its effort is not lost.
 func TestChannelModelsFoldVariantsWithoutTheirBase(t *testing.T) {
-	models := channelModels([]proto.ProviderModel{{ID: "g-low", Name: "G (low)", ContextWindow: 1 << 20}, {ID: "g-high"},
+	modelList := models.ChannelModels([]proto.ProviderModel{{ID: "g-low", Name: "G (low)", ContextWindow: 1 << 20}, {ID: "g-high"},
 		{ID: "g-xhigh"}, {ID: "solo-high"}}, "")
-	if len(models) != 2 {
-		t.Fatalf("models = %+v", models)
+	if len(modelList) != 2 {
+		t.Fatalf("models = %+v", modelList)
 	}
-	g := models[0]
+	g := modelList[0]
 	if g.Canonical != "g" || g.Name != "G" || g.ContextWindow != 1<<20 || !slices.Equal(g.Efforts, []string{"low", "high", "xhigh"}) ||
 		g.DefaultEffort != "high" || g.EffortWire == nil || g.EffortWire.Via != proto.EffortModelSuffix {
 		t.Fatalf("folded = %+v", g)
 	}
-	if models[1].Canonical != "solo-high" {
-		t.Fatalf("one level-like id alone is a model of its own: %+v", models[1])
+	if modelList[1].Canonical != "solo-high" {
+		t.Fatalf("one level-like id alone is a model of its own: %+v", modelList[1])
 	}
-	d := execDecl{runtimes: mergeRuntimeCaps(builtinRuntimeCaps(), nil), channels: map[string]proto.ChannelSupply{},
-		machines: map[string]proto.MachineReadiness{}}
-	d.channels["gw"] = proto.ChannelSupply{Name: "gw", Kind: proto.ChannelManaged, Runtime: "claude",
-		Endpoints: []proto.WireProtocol{proto.ProtocolAnthropicMessages}, Models: models}
-	d.aliases = []execAlias{{name: "gw", spec: proto.ExecutionSpec{Runtime: "claude", Channel: "gw"}}}
-	v := d.judge(proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "g", Effort: "xhigh"}, "")
-	if v.blocked() || v.wireModel != "g-xhigh" || v.wireEffort != "" || !v.folded {
+	d := models.ExecDecl{Runtimes: models.MergeRuntimeCaps(models.BuiltinRuntimeCaps(), nil), Channels: map[string]proto.ChannelSupply{},
+		Machines: map[string]proto.MachineReadiness{}}
+	d.Channels["gw"] = proto.ChannelSupply{Name: "gw", Kind: proto.ChannelManaged, Runtime: "claude",
+		Endpoints: []proto.WireProtocol{proto.ProtocolAnthropicMessages}, Models: modelList}
+	d.Aliases = []models.ExecAlias{{Name: "gw", Spec: proto.ExecutionSpec{Runtime: "claude", Channel: "gw"}}}
+	v := d.Judge(proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "g", Effort: "xhigh"}, "")
+	if v.Blocked() || v.WireModel != "g-xhigh" || v.WireEffort != "" || !v.Folded {
 		t.Fatalf("judge = %+v", v)
 	}
 	// a session that ran the suffixed id reads back as the model at that effort
-	if got := d.judge(proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "g-high"}, "").spec; got.Model != "g" || got.Effort != "high" {
+	if got := d.Judge(proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "g-high"}, "").Spec; got.Model != "g" || got.Effort != "high" {
 		t.Fatalf("canonical = %+v", got)
 	}
 }
@@ -48,7 +49,7 @@ func TestFoldEffortVariantsOneRowPerModel(t *testing.T) {
 	list := []proto.AgentModel{{ID: "default", Default: true}, {ID: "gemini-4-neon-low", Name: "gemini-4-neon-low"},
 		{ID: "claude-opus-5-5", Name: "Opus 5.5"}, {ID: "gemini-4-neon", Name: "Gemini 4 Neon", Efforts: []string{"low", "high"}},
 		{ID: "gemini-4-neon-high"}, {ID: "gemini-4-neon-xhigh"}}
-	got := foldEffortVariants(list, declared)
+	got := models.FoldEffortVariants(list, declared)
 	var ids []string
 	for _, m := range got {
 		ids = append(ids, m.ID)
@@ -62,14 +63,14 @@ func TestFoldEffortVariantsOneRowPerModel(t *testing.T) {
 		t.Fatalf("folded row = %+v", g)
 	}
 	// only its variants listed: a row of its own, at high when none is picked
-	only := foldEffortVariants([]proto.AgentModel{{ID: "x"}, {ID: "g-low"}, {ID: "g-xhigh", Name: "G XHigh"}},
+	only := models.FoldEffortVariants([]proto.AgentModel{{ID: "x"}, {ID: "g-low"}, {ID: "g-xhigh", Name: "G XHigh"}},
 		[]proto.ProviderModel{{ID: "g-low"}, {ID: "g-xhigh"}})
 	if len(only) != 2 || only[1].ID != "g" || only[1].Name != "G" || only[1].DefaultEffort != "xhigh" ||
 		!slices.Equal(only[1].Efforts, []string{"low", "xhigh"}) {
 		t.Fatalf("variants only = %+v", only)
 	}
 	// nothing declared, or a lone level-like id: the list as it is
-	if l := []proto.AgentModel{{ID: "a-high"}, {ID: "b"}}; !slices.EqualFunc(foldEffortVariants(l, []proto.ProviderModel{{ID: "a-high"}}), l,
+	if l := []proto.AgentModel{{ID: "a-high"}, {ID: "b"}}; !slices.EqualFunc(models.FoldEffortVariants(l, []proto.ProviderModel{{ID: "a-high"}}), l,
 		func(a, b proto.AgentModel) bool { return a.ID == b.ID }) {
 		t.Fatal("a lone suffixed id was folded")
 	}
@@ -79,43 +80,43 @@ func TestFoldEffortVariantsOneRowPerModel(t *testing.T) {
 // (e.g. Gemini served over Anthropic Messages for Claude Code) are bridged_experimental, while same-family models stay
 // native; neither is blocked from running.
 func TestChannelModelsCrossFamilyFoldedEdgeTier(t *testing.T) {
-	models := channelModels([]proto.ProviderModel{
+	modelList := models.ChannelModels([]proto.ProviderModel{
 		{ID: "gemini-4-neon-high", ContextWindow: 1 << 20},
 		{ID: "gemini-4-neon-xhigh", ContextWindow: 1 << 20},
 		{ID: "claude-sonnet-5-5-low"},
 		{ID: "claude-sonnet-5-5-high"},
 	}, proto.ProtocolAnthropicMessages)
-	if len(models) != 2 {
-		t.Fatalf("models = %+v", models)
+	if len(modelList) != 2 {
+		t.Fatalf("models = %+v", modelList)
 	}
-	if models[0].Canonical != "gemini-4-neon" || len(models[0].Edges) != 1 || models[0].Edges[0].Tier != proto.EdgeBridgedExperimental {
-		t.Fatalf("cross-family folded model = %+v, want bridged_experimental edge", models[0])
+	if modelList[0].Canonical != "gemini-4-neon" || len(modelList[0].Edges) != 1 || modelList[0].Edges[0].Tier != proto.EdgeBridgedExperimental {
+		t.Fatalf("cross-family folded model = %+v, want bridged_experimental edge", modelList[0])
 	}
-	if models[1].Canonical != "claude-sonnet-5-5" || len(models[1].Edges) != 1 || models[1].Edges[0].Tier != proto.EdgeNative {
-		t.Fatalf("same-family folded model = %+v, want native edge", models[1])
+	if modelList[1].Canonical != "claude-sonnet-5-5" || len(modelList[1].Edges) != 1 || modelList[1].Edges[0].Tier != proto.EdgeNative {
+		t.Fatalf("same-family folded model = %+v, want native edge", modelList[1])
 	}
-	d := execDecl{runtimes: mergeRuntimeCaps(builtinRuntimeCaps(), nil), channels: map[string]proto.ChannelSupply{},
-		machines: map[string]proto.MachineReadiness{}}
-	d.channels["gw"] = proto.ChannelSupply{Name: "gw", Kind: proto.ChannelManaged, Runtime: "claude",
-		Endpoints: []proto.WireProtocol{proto.ProtocolAnthropicMessages}, Models: models}
-	d.aliases = []execAlias{{name: "gw", spec: proto.ExecutionSpec{Runtime: "claude", Channel: "gw"}}}
+	d := models.ExecDecl{Runtimes: models.MergeRuntimeCaps(models.BuiltinRuntimeCaps(), nil), Channels: map[string]proto.ChannelSupply{},
+		Machines: map[string]proto.MachineReadiness{}}
+	d.Channels["gw"] = proto.ChannelSupply{Name: "gw", Kind: proto.ChannelManaged, Runtime: "claude",
+		Endpoints: []proto.WireProtocol{proto.ProtocolAnthropicMessages}, Models: modelList}
+	d.Aliases = []models.ExecAlias{{Name: "gw", Spec: proto.ExecutionSpec{Runtime: "claude", Channel: "gw"}}}
 
-	vGem := d.judge(proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "gemini-4-neon", Effort: "high"}, "")
-	if vGem.blocked() || vGem.level() != proto.CombinationNotice || vGem.tier != proto.EdgeBridgedExperimental ||
-		vGem.recommended() || vGem.wireModel != "gemini-4-neon-high" || vGem.wireEffort != "" ||
+	vGem := d.Judge(proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "gemini-4-neon", Effort: "high"}, "")
+	if vGem.Blocked() || vGem.Level() != proto.CombinationNotice || vGem.Tier != proto.EdgeBridgedExperimental ||
+		vGem.Recommended() || vGem.WireModel != "gemini-4-neon-high" || vGem.WireEffort != "" ||
 		!slices.Contains(reasonCodes(vGem), proto.ReasonBridgedExperimental) {
 		t.Fatalf("claude + gemini verdict = %+v", vGem)
 	}
-	vClaude := d.judge(proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "claude-sonnet-5-5", Effort: "high"}, "")
-	if vClaude.blocked() || vClaude.level() != proto.CombinationAllowed || vClaude.tier != proto.EdgeNative || !vClaude.recommended() {
+	vClaude := d.Judge(proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "claude-sonnet-5-5", Effort: "high"}, "")
+	if vClaude.Blocked() || vClaude.Level() != proto.CombinationAllowed || vClaude.Tier != proto.EdgeNative || !vClaude.Recommended() {
 		t.Fatalf("claude + claude verdict = %+v", vClaude)
 	}
 	// Same family on Gemini native stays native; cross-family Claude on OpenAI Responses is bridged_experimental.
-	gemNative := channelModels([]proto.ProviderModel{{ID: "gemini-4-neon-high"}, {ID: "gemini-4-neon-xhigh"}}, proto.ProtocolGeminiNative)
+	gemNative := models.ChannelModels([]proto.ProviderModel{{ID: "gemini-4-neon-high"}, {ID: "gemini-4-neon-xhigh"}}, proto.ProtocolGeminiNative)
 	if gemNative[0].Edges[0].Tier != proto.EdgeNative {
 		t.Fatalf("gemini on gemini_native = %+v", gemNative[0].Edges)
 	}
-	claudeOnResp := channelModels([]proto.ProviderModel{{ID: "claude-sonnet-5-5-low"}, {ID: "claude-sonnet-5-5-high"}}, proto.ProtocolOpenAIResponses)
+	claudeOnResp := models.ChannelModels([]proto.ProviderModel{{ID: "claude-sonnet-5-5-low"}, {ID: "claude-sonnet-5-5-high"}}, proto.ProtocolOpenAIResponses)
 	if claudeOnResp[0].Edges[0].Tier != proto.EdgeBridgedExperimental {
 		t.Fatalf("claude on openai_responses = %+v", claudeOnResp[0].Edges)
 	}

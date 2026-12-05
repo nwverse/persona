@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -33,7 +34,7 @@ func TestDiscoveryPagesAndContract(t *testing.T) {
 		}
 	}))
 	defer gateway.Close()
-	models, err := fetchDiscoveredModels(t.Context(), gateway.Client(), gateway.URL+"/v1/models", "test-key", "bearer", "")
+	models, err := models.FetchDiscoveredModels(t.Context(), gateway.Client(), gateway.URL+"/v1/models", "test-key", "bearer", "")
 	if err != nil || calls != 2 || len(models) != 2 {
 		t.Fatalf("calls=%d models=%+v err=%v", calls, models, err)
 	}
@@ -56,12 +57,12 @@ func TestDiscoveryBoundaries(t *testing.T) {
 		{"missing_data", `{}`, 200},
 		{"no_cursor", `{"data":[{"id":"m"}],"has_more":true}`, 200},
 		{"cycle", `{"data":[{"id":"m"}],"has_more":true,"last_id":"same"}`, 200},
-		{"size", `{"data":[],"padding":"` + strings.Repeat("x", discoveryMaxBytes) + `"}`, 200},
+		{"size", `{"data":[],"padding":"` + strings.Repeat("x", models.DiscoveryMaxBytes) + `"}`, 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(tc.status); fmt.Fprint(w, tc.body) }))
 			defer gateway.Close()
-			if _, err := fetchDiscoveredModels(t.Context(), gateway.Client(), gateway.URL, "secret", "", ""); err != errModelDiscovery {
+			if _, err := models.FetchDiscoveredModels(t.Context(), gateway.Client(), gateway.URL, "secret", "", ""); err != models.ErrModelDiscovery {
 				t.Fatalf("got %v", err)
 			}
 		})
@@ -70,10 +71,10 @@ func TestDiscoveryBoundaries(t *testing.T) {
 		calls := 0
 		gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			calls++
-			fmt.Fprintf(w, `{"data":[{"id":"m%d"}],"has_more":%t,"last_id":"m%d","padding":"%s"}`, calls, calls == 1, calls, strings.Repeat("x", discoveryMaxBytes/2))
+			fmt.Fprintf(w, `{"data":[{"id":"m%d"}],"has_more":%t,"last_id":"m%d","padding":"%s"}`, calls, calls == 1, calls, strings.Repeat("x", models.DiscoveryMaxBytes/2))
 		}))
 		defer gateway.Close()
-		if _, err := fetchDiscoveredModels(t.Context(), gateway.Client(), gateway.URL, "", "", ""); err != errModelDiscovery || calls != 2 {
+		if _, err := models.FetchDiscoveredModels(t.Context(), gateway.Client(), gateway.URL, "", "", ""); err != models.ErrModelDiscovery || calls != 2 {
 			t.Fatalf("cumulative response budget: calls=%d err=%v", calls, err)
 		}
 	})
@@ -82,7 +83,7 @@ func TestDiscoveryBoundaries(t *testing.T) {
 		defer gateway.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 		defer cancel()
-		if _, err := fetchDiscoveredModels(ctx, gateway.Client(), gateway.URL, "secret", "", ""); err != errModelDiscovery {
+		if _, err := models.FetchDiscoveredModels(ctx, gateway.Client(), gateway.URL, "secret", "", ""); err != models.ErrModelDiscovery {
 			t.Fatal(err)
 		}
 	})
@@ -92,7 +93,7 @@ func TestDiscoveryBoundaries(t *testing.T) {
 		defer target.Close()
 		gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, target.URL, 302) }))
 		defer gateway.Close()
-		_, err := fetchDiscoveredModels(t.Context(), gateway.Client(), gateway.URL, "secret", "", "")
+		_, err := models.FetchDiscoveredModels(t.Context(), gateway.Client(), gateway.URL, "secret", "", "")
 		if err == nil || reached {
 			t.Fatal("followed redirect")
 		}
@@ -104,8 +105,8 @@ func TestDiscoveryBoundaries(t *testing.T) {
 			fmt.Fprintf(w, `{"data":[{"id":"m%d"}],"has_more":true,"last_id":"m%d"}`, calls, calls)
 		}))
 		defer gateway.Close()
-		_, err := fetchDiscoveredModels(t.Context(), gateway.Client(), gateway.URL, "", "", "")
-		if err == nil || calls != discoveryMaxPages {
+		_, err := models.FetchDiscoveredModels(t.Context(), gateway.Client(), gateway.URL, "", "", "")
+		if err == nil || calls != models.DiscoveryMaxPages {
 			t.Fatalf("calls=%d err=%v", calls, err)
 		}
 	})
@@ -114,14 +115,14 @@ func TestDiscoveryBoundaries(t *testing.T) {
 func TestDiscoveryManualFieldsWin(t *testing.T) {
 	current := []proto.ChannelModel{{Canonical: "m", Name: "My name", Caps: &proto.ModelCaps{Tools: true}}}
 	upstream := []proto.ChannelModel{{Canonical: "m", Name: "Gateway", ContextWindow: 100, Caps: &proto.ModelCaps{Tools: false, Images: true}}, {Canonical: "new"}}
-	got, owned := mergeOwnedDiscovery(current, nil, upstream, nil)
+	got, owned := models.MergeOwnedDiscovery(current, nil, upstream, nil)
 	if len(got) != 2 || got[0].Name != "My name" || got[0].ContextWindow != 100 || !got[0].Caps.Tools || got[0].Caps.Images {
 		t.Fatalf("first merge %+v", got)
 	}
 	got[0].ContextWindow = 200 // owner overrides discovered field
 	got[0].Caps.Images = false // owner removes discovered field
 	next := []proto.ChannelModel{{Canonical: "m", Name: "Renamed", ContextWindow: 300, MaxOutputTokens: 50, Caps: &proto.ModelCaps{Tools: false, Images: true}}}
-	got, _ = mergeOwnedDiscovery(got, upstream, next, owned)
+	got, _ = models.MergeOwnedDiscovery(got, upstream, next, owned)
 	if got[0].Name != "My name" || got[0].ContextWindow != 200 || got[0].MaxOutputTokens != 50 || got[0].Caps.Images {
 		t.Fatalf("refresh overwrote owner: %+v %+v", got[0], got[0].Caps)
 	}
@@ -143,29 +144,29 @@ func TestChannelDiscoveryUsesStoredKeyAndKeepsProcRev(t *testing.T) {
 		t.Fatal(code, raw)
 	}
 	before := storedChannelNamed(t, s, "gw")
-	aliases := withChannelAliases(nil, []storedChannel{before}, s.runtimeCaps(t.Context()))
+	aliases := models.WithChannelAliases(nil, []models.StoredChannel{before}, s.models().RuntimeCaps(t.Context()))
 	if len(aliases) == 0 {
 		t.Fatal("no aliases")
 	}
-	proc := aliases[0].procRev(aliases[0].KeySealed)
+	proc := aliases[0].ProcRevFor(aliases[0].KeySealed)
 	if code, raw := launcherCall(t, mux, "POST", "/api/v1/execution/channels/gw/refresh-models", `{}`); code != 200 {
 		t.Fatal(code, raw)
 	}
 	after := storedChannelNamed(t, s, "gw")
-	aliases = withChannelAliases(nil, []storedChannel{after}, s.runtimeCaps(t.Context()))
-	if calls != 1 || after.ModelPolicy == nil || after.ModelPolicy.DiscoveredAt.IsZero() || after.rev() == before.rev() || aliases[0].procRev(aliases[0].KeySealed) != proc {
+	aliases = models.WithChannelAliases(nil, []models.StoredChannel{after}, s.models().RuntimeCaps(t.Context()))
+	if calls != 1 || after.ModelPolicy == nil || after.ModelPolicy.DiscoveredAt.IsZero() || after.Rev() == before.Rev() || aliases[0].ProcRevFor(aliases[0].KeySealed) != proc {
 		t.Fatalf("refresh changed process or missed catalog: %+v", after)
 	}
 	// Reading declarations, validating and projecting never refetches discovery.
-	_ = s.execDecl(t.Context())
-	pick, err := s.projectPick(t.Context(), "", "", proto.ModelPick{Runtime: "codex", Channel: "gw", Model: "default"})
+	_ = s.models().ExecDecl(t.Context())
+	pick, err := s.models().ProjectPick(t.Context(), "", "", proto.ModelPick{Runtime: "codex", Channel: "gw", Model: "default"})
 	if err != nil || pick.Model != "" {
 		t.Fatalf("projectPick forwarded placeholder: %+v %v", pick, err)
 	}
 	if calls != 1 {
 		t.Fatal("discovery on execution")
 	}
-	b, _ := json.Marshal(after.view(s.runtimeCaps(t.Context())))
+	b, _ := json.Marshal(after.View(s.models().RuntimeCaps(t.Context())))
 	if strings.Contains(string(b), fakeKey) || strings.Contains(string(b), "discovered_models") {
 		t.Fatal("private state in view")
 	}
@@ -173,26 +174,26 @@ func TestChannelDiscoveryUsesStoredKeyAndKeepsProcRev(t *testing.T) {
 
 func TestProjectSpecNormalizesDefaultPlaceholder(t *testing.T) {
 	d := testDecl()
-	ch := d.channels["gw"]
+	ch := d.Channels["gw"]
 	ch.Models = nil
-	d.channels["gw"] = ch
+	d.Channels["gw"] = ch
 	for _, launcher := range []string{"", "gw-codex", "unreported-codex"} {
 		spec := proto.ExecutionSpec{Model: "default"}
 		if launcher == "" {
 			spec.Runtime = "codex"
 			spec.Channel = "gw"
 		}
-		p, err := d.projectSpec(launcher, spec, "")
-		if err != nil || p.spec.Model != "" {
+		p, err := d.ProjectSpec(launcher, spec, "")
+		if err != nil || p.Spec.Model != "" {
 			t.Fatalf("placeholder escaped projection: %+v %v", p, err)
 		}
 	}
-	if v := d.resolve(proto.ExecutionSpec{Runtime: "codex", Channel: "gw", Model: "default"}, ""); v.blocked() || v.spec.Model != "" {
+	if v := d.Resolve(proto.ExecutionSpec{Runtime: "codex", Channel: "gw", Model: "default"}, ""); v.Blocked() || v.Spec.Model != "" {
 		t.Fatalf("validation: %+v", v)
 	}
 	ch.Models = []proto.ChannelModel{{Canonical: "default"}}
-	d.channels["gw"] = ch
-	if v := d.judge(proto.ExecutionSpec{Runtime: "codex", Channel: "gw", Model: "default"}, ""); v.spec.Model != "default" {
+	d.Channels["gw"] = ch
+	if v := d.Judge(proto.ExecutionSpec{Runtime: "codex", Channel: "gw", Model: "default"}, ""); v.Spec.Model != "default" {
 		t.Fatal("explicit listed ID was lost")
 	}
 
@@ -222,15 +223,15 @@ func TestDiscoverySaveFailureAndRevisionConflict(t *testing.T) {
 		t.Fatal(code, raw)
 	}
 	after := storedChannelNamed(t, s, "gw")
-	if before.rev() != after.rev() || !before.ModelPolicy.DiscoveredAt.Equal(after.ModelPolicy.DiscoveredAt) {
+	if before.Rev() != after.Rev() || !before.ModelPolicy.DiscoveredAt.Equal(after.ModelPolicy.DiscoveredAt) {
 		t.Fatal("failure changed saved channel")
 	}
 	status = 200
 	revision := int64(-1)
-	if err := s.refreshChannelModels(t.Context(), "gw", &revision); err != errChannelRevision {
+	if err := s.models().RefreshChannelModels(t.Context(), "gw", &revision); err != models.ErrChannelRevision {
 		t.Fatalf("stale refresh: %v", err)
 	}
-	if storedChannelNamed(t, s, "gw").rev() != before.rev() {
+	if storedChannelNamed(t, s, "gw").Rev() != before.Rev() {
 		t.Fatal("stale refresh wrote")
 	}
 	if code, raw := launcherCall(t, mux, "POST", "/api/v1/execution/channels/missing/refresh-models", `{}`); code != 404 {
@@ -240,8 +241,8 @@ func TestDiscoverySaveFailureAndRevisionConflict(t *testing.T) {
 
 func TestDiscoveryPreservesMatchingManualValue(t *testing.T) {
 	first := []proto.ChannelModel{{Canonical: "m", Name: "Same"}}
-	got, owned := mergeOwnedDiscovery(first, nil, first, nil)
-	got, _ = mergeOwnedDiscovery(got, first, []proto.ChannelModel{{Canonical: "m", Name: "Changed"}}, owned)
+	got, owned := models.MergeOwnedDiscovery(first, nil, first, nil)
+	got, _ = models.MergeOwnedDiscovery(got, first, []proto.ChannelModel{{Canonical: "m", Name: "Changed"}}, owned)
 	if got[0].Name != "Same" {
 		t.Fatal("matching manual field lost ownership")
 	}
@@ -253,11 +254,11 @@ func TestDiscoveryConfigurationValidation(t *testing.T) {
 		{Path: "//other.example.com/v1/models"}, {Path: "https://other.example.com/v1/models"},
 		{Path: "/v1/models", Refresh: "1h"}, {Path: "/v1/models", Protocol: proto.ProtocolAnthropicMessages},
 	} {
-		if validModelDiscover(d, endpoints) {
+		if models.ValidModelDiscover(d, endpoints) {
 			t.Fatalf("accepted unsafe discovery: %+v", d)
 		}
 	}
-	if !validModelDiscover(&proto.ModelDiscover{Refresh: "manual"}, endpoints) {
+	if !models.ValidModelDiscover(&proto.ModelDiscover{Refresh: "manual"}, endpoints) {
 		t.Fatal("default path rejected")
 	}
 }
@@ -283,7 +284,7 @@ func TestDiscoverySelectedEndpointAndNoProviderCall(t *testing.T) {
 		t.Fatal("manual discovery ran on save")
 	}
 	s.refs = nil
-	if err := s.refreshChannelModels(t.Context(), "gw", nil); err != nil {
+	if err := s.models().RefreshChannelModels(t.Context(), "gw", nil); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 1 || vault.channelAsks != 1 {
@@ -305,18 +306,18 @@ func TestDiscoveryDoesNotHoldMutationLockAndRejectsConcurrentSave(t *testing.T) 
 			releaseOnce := sync.OnceFunc(func() { close(release) })
 			defer releaseOnce()
 			cfg := proto.ChannelConfig{Name: "gw", BaseURL: gateway.URL, APIKey: fakeKey, Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolOpenAIResponses}}}
-			if err := s.saveChannel(t.Context(), cfg, nil); err != nil {
+			if err := s.models().SaveChannel(t.Context(), cfg, nil); err != nil {
 				t.Fatal(err)
 			}
 			done := make(chan error, 1)
 			go func() {
 				if trigger == "refresh" {
-					done <- s.refreshChannelModels(t.Context(), "gw", nil)
+					done <- s.models().RefreshChannelModels(t.Context(), "gw", nil)
 					return
 				}
 				discovering := cfg
 				discovering.ModelPolicy = &proto.ModelPolicy{Mode: proto.ModelPolicyPassthrough, Discover: &proto.ModelDiscover{Path: "/v1/models", Refresh: "save"}}
-				done <- s.saveChannel(t.Context(), discovering, nil)
+				done <- s.models().SaveChannel(t.Context(), discovering, nil)
 			}()
 			select {
 			case <-started:
@@ -326,7 +327,7 @@ func TestDiscoveryDoesNotHoldMutationLockAndRejectsConcurrentSave(t *testing.T) 
 			edited := cfg
 			edited.DisplayName = "Manual edit"
 			saved := make(chan error, 1)
-			go func() { saved <- s.saveChannel(t.Context(), edited, nil) }()
+			go func() { saved <- s.models().SaveChannel(t.Context(), edited, nil) }()
 			select {
 			case err := <-saved:
 				if err != nil {
@@ -338,7 +339,7 @@ func TestDiscoveryDoesNotHoldMutationLockAndRejectsConcurrentSave(t *testing.T) 
 			releaseOnce()
 			select {
 			case err := <-done:
-				if err != errChannelRevision {
+				if err != models.ErrChannelRevision {
 					t.Fatalf("stale discovery: %v", err)
 				}
 			case <-time.After(time.Second):
@@ -357,24 +358,24 @@ func TestDiscoveryTimestampIsReadOnly(t *testing.T) {
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"data":[]}`) }))
 	defer gateway.Close()
 	cfg := proto.ChannelConfig{Name: "gw", BaseURL: gateway.URL, Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolOpenAIResponses}}, ModelPolicy: &proto.ModelPolicy{Mode: proto.ModelPolicyPassthrough, DiscoveredAt: time.Unix(1, 0)}}
-	if err := s.saveChannel(t.Context(), cfg, nil); err != nil {
+	if err := s.models().SaveChannel(t.Context(), cfg, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !storedChannelNamed(t, s, "gw").ModelPolicy.DiscoveredAt.IsZero() {
 		t.Fatal("client forged a discovery timestamp")
 	}
-	if err := s.refreshChannelModels(t.Context(), "gw", nil); err != nil {
+	if err := s.models().RefreshChannelModels(t.Context(), "gw", nil); err != nil {
 		t.Fatal(err)
 	}
 	discoveredAt := storedChannelNamed(t, s, "gw").ModelPolicy.DiscoveredAt
-	if err := s.saveChannel(t.Context(), cfg, nil); err != nil {
+	if err := s.models().SaveChannel(t.Context(), cfg, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !storedChannelNamed(t, s, "gw").ModelPolicy.DiscoveredAt.Equal(discoveredAt) {
 		t.Fatal("client overwrote the successful timestamp")
 	}
 	cfg.ModelPolicy = nil // an older client does not send the policy
-	if err := s.saveChannel(t.Context(), cfg, nil); err != nil {
+	if err := s.models().SaveChannel(t.Context(), cfg, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := storedChannelNamed(t, s, "gw").ModelPolicy; got == nil || !got.DiscoveredAt.Equal(discoveredAt) {
@@ -388,17 +389,17 @@ func TestDiscoveryKeepsImplicitPassthrough(t *testing.T) {
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"data":[{"id":"recommended"}]}`) }))
 	defer gateway.Close()
 	cfg := proto.ChannelConfig{Name: "gw", BaseURL: gateway.URL, Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolOpenAIResponses}}}
-	if err := s.saveChannel(t.Context(), cfg, nil); err != nil {
+	if err := s.models().SaveChannel(t.Context(), cfg, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.refreshChannelModels(t.Context(), "gw", nil); err != nil {
+	if err := s.models().RefreshChannelModels(t.Context(), "gw", nil); err != nil {
 		t.Fatal(err)
 	}
 	c := storedChannelNamed(t, s, "gw")
 	if len(c.Models) != 1 || c.ModelPolicy.Mode != proto.ModelPolicyPassthrough {
 		t.Fatalf("discovery changed channel policy: %+v", c)
 	}
-	if v := s.execDecl(t.Context()).judge(proto.ExecutionSpec{Runtime: "codex", Channel: "gw", Model: "custom-unlisted"}, ""); v.blocked() {
+	if v := s.models().ExecDecl(t.Context()).Judge(proto.ExecutionSpec{Runtime: "codex", Channel: "gw", Model: "custom-unlisted"}, ""); v.Blocked() {
 		t.Fatal("discovery blocked custom models")
 	}
 }
@@ -426,7 +427,7 @@ func TestAgentStartCarriesSpecWithoutClientAliases(t *testing.T) {
 			t.Fatal("new execution runtime leaked into the legacy SDK runtime hint")
 		}
 	}
-	pick, err := s.projectPick(t.Context(), "", "", proto.ModelPick{Launcher: proto.ExternalLauncherName("example", "old"), Runtime: "codex", Channel: "gw", Model: "default"})
+	pick, err := s.models().ProjectPick(t.Context(), "", "", proto.ModelPick{Launcher: proto.ExternalLauncherName("example", "old"), Runtime: "codex", Channel: "gw", Model: "default"})
 	if err != nil || pick.Launcher != "gw-codex" || pick.Model != "" {
 		t.Fatalf("legacy launcher overrode explicit dimensions: %+v %v", pick, err)
 	}
@@ -436,12 +437,12 @@ func TestAgentStartCarriesSpecWithoutClientAliases(t *testing.T) {
 }
 
 func TestDiscoveryBoundsExpandedEffortMetadata(t *testing.T) {
-	var raw discoveredModel
+	var raw models.DiscoveredModel
 	body := fmt.Sprintf(`{"id":"model","effort":{"levels":["high","xhigh"],"via":"model_suffix","suffix_format":%q}}`, strings.Repeat("{id}", proto.MaxModelIDLen))
 	if err := json.Unmarshal([]byte(body), &raw); err != nil {
 		t.Fatal(err)
 	}
-	m := raw.model()
+	m := raw.Model()
 	if m.EffortWire == nil || len(m.EffortWire.Map) != 0 {
 		t.Fatal("expanded an oversized suffix template")
 	}
@@ -450,7 +451,7 @@ func TestDiscoveryBoundsExpandedEffortMetadata(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		raw.Effort.Levels = append(raw.Effort.Levels, fmt.Sprintf("level%d", i))
 	}
-	if got := raw.model(); len(got.Efforts) != discoveryMaxEfforts || len(got.EffortWire.Map) != discoveryMaxEfforts {
+	if got := raw.Model(); len(got.Efforts) != models.DiscoveryMaxEfforts || len(got.EffortWire.Map) != models.DiscoveryMaxEfforts {
 		t.Fatal("effort metadata was not bounded")
 	}
 }
@@ -461,12 +462,12 @@ func TestSavedDefaultPlaceholderDoesNotReachExecutionWire(t *testing.T) {
 		t.Fatal(code, raw)
 	}
 	params := map[string]any{"model": "default"}
-	pick := s.withExecTurn(t.Context(), params, modelPick{Launcher: "gw-codex", Runtime: "codex", Channel: "gw", Model: "default"})
+	pick := s.models().WithExecTurn(t.Context(), params, models.ModelPick{Launcher: "gw-codex", Runtime: "codex", Channel: "gw", Model: "default"})
 	if pick.Model != "" || params["model"] != nil {
 		t.Fatalf("saved placeholder reached send: %+v %+v", pick, params)
 	}
 	params = map[string]any{"model": "default"}
-	s.withBindingTurn(t.Context(), params, "gw-codex", "default", "")
+	s.models().WithBindingTurn(t.Context(), params, "gw-codex", "default", "")
 	if params["model"] != nil {
 		t.Fatal("legacy binding forwarded a placeholder")
 	}
@@ -486,10 +487,10 @@ func TestLegacyClientSavePreservesPassthroughAndDiscoverWithDiscoveredModels(t *
 		BaseURL:   gateway.URL,
 		Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolOpenAIResponses}},
 	}
-	if err := s.saveChannel(t.Context(), implicit, nil); err != nil {
+	if err := s.models().SaveChannel(t.Context(), implicit, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.refreshChannelModels(t.Context(), "gw-implicit", nil); err != nil {
+	if err := s.models().RefreshChannelModels(t.Context(), "gw-implicit", nil); err != nil {
 		t.Fatal(err)
 	}
 	before := storedChannelNamed(t, s, "gw-implicit")
@@ -500,14 +501,14 @@ func TestLegacyClientSavePreservesPassthroughAndDiscoverWithDiscoveredModels(t *
 	legacySave.DisplayName = "Legacy Edit"
 	legacySave.Models = before.Models
 	legacySave.ModelPolicy = nil
-	if err := s.saveChannel(t.Context(), legacySave, nil); err != nil {
+	if err := s.models().SaveChannel(t.Context(), legacySave, nil); err != nil {
 		t.Fatal(err)
 	}
 	after := storedChannelNamed(t, s, "gw-implicit")
 	if after.ModelPolicy == nil || after.ModelPolicy.Mode != proto.ModelPolicyPassthrough || !after.ModelPolicy.DiscoveredAt.Equal(before.ModelPolicy.DiscoveredAt) {
 		t.Fatalf("legacy save flipped or cleared policy: %+v", after.ModelPolicy)
 	}
-	if v := s.execDecl(t.Context()).judge(proto.ExecutionSpec{Runtime: "codex", Channel: "gw-implicit", Model: "custom-unlisted"}, ""); v.blocked() {
+	if v := s.models().ExecDecl(t.Context()).Judge(proto.ExecutionSpec{Runtime: "codex", Channel: "gw-implicit", Model: "custom-unlisted"}, ""); v.Blocked() {
 		t.Fatalf("legacy save blocked custom passthrough model: %+v", v)
 	}
 
@@ -521,10 +522,10 @@ func TestLegacyClientSavePreservesPassthroughAndDiscoverWithDiscoveredModels(t *
 			Discover: &proto.ModelDiscover{Path: "/custom/models", Protocol: proto.ProtocolOpenAIResponses, Refresh: "manual"},
 		},
 	}
-	if err := s.saveChannel(t.Context(), explicit, nil); err != nil {
+	if err := s.models().SaveChannel(t.Context(), explicit, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.refreshChannelModels(t.Context(), "gw-explicit", nil); err != nil {
+	if err := s.models().RefreshChannelModels(t.Context(), "gw-explicit", nil); err != nil {
 		t.Fatal(err)
 	}
 	beforeExp := storedChannelNamed(t, s, "gw-explicit")
@@ -532,7 +533,7 @@ func TestLegacyClientSavePreservesPassthroughAndDiscoverWithDiscoveredModels(t *
 	legacyExp.DisplayName = "Legacy Edit 2"
 	legacyExp.Models = beforeExp.Models
 	legacyExp.ModelPolicy = nil
-	if err := s.saveChannel(t.Context(), legacyExp, nil); err != nil {
+	if err := s.models().SaveChannel(t.Context(), legacyExp, nil); err != nil {
 		t.Fatal(err)
 	}
 	afterExp := storedChannelNamed(t, s, "gw-explicit")
@@ -548,12 +549,12 @@ func TestLegacyClientSavePreservesPassthroughAndDiscoverWithDiscoveredModels(t *
 func TestDiscoveryEndpointDeepSeekOfficialMessagesBase(t *testing.T) {
 	cases := []struct {
 		name     string
-		channel  storedChannel
+		channel  models.StoredChannel
 		expected string
 	}{
 		{
 			name: "deepseek anthropic default path",
-			channel: storedChannel{
+			channel: models.StoredChannel{
 				BaseURL:   "https://api.deepseek.com/anthropic",
 				Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolAnthropicMessages}},
 			},
@@ -561,7 +562,7 @@ func TestDiscoveryEndpointDeepSeekOfficialMessagesBase(t *testing.T) {
 		},
 		{
 			name: "deepseek anthropic v1 default path",
-			channel: storedChannel{
+			channel: models.StoredChannel{
 				BaseURL:   "https://api.deepseek.com/anthropic/v1",
 				Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolAnthropicMessages}},
 			},
@@ -569,7 +570,7 @@ func TestDiscoveryEndpointDeepSeekOfficialMessagesBase(t *testing.T) {
 		},
 		{
 			name: "deepseek anthropic trailing slash with query",
-			channel: storedChannel{
+			channel: models.StoredChannel{
 				BaseURL:     "https://api.deepseek.com/anthropic/",
 				Endpoints:   []proto.ChannelEndpoint{{Protocol: proto.ProtocolAnthropicMessages}},
 				ModelPolicy: &proto.ModelPolicy{Mode: proto.ModelPolicyPassthrough, Discover: &proto.ModelDiscover{Path: "/v1/models?limit=50"}},
@@ -578,7 +579,7 @@ func TestDiscoveryEndpointDeepSeekOfficialMessagesBase(t *testing.T) {
 		},
 		{
 			name: "deepseek explicit custom path stays origin-relative",
-			channel: storedChannel{
+			channel: models.StoredChannel{
 				BaseURL:     "https://api.deepseek.com/anthropic",
 				Endpoints:   []proto.ChannelEndpoint{{Protocol: proto.ProtocolAnthropicMessages}},
 				ModelPolicy: &proto.ModelPolicy{Mode: proto.ModelPolicyPassthrough, Discover: &proto.ModelDiscover{Path: "/custom/models"}},
@@ -587,7 +588,7 @@ func TestDiscoveryEndpointDeepSeekOfficialMessagesBase(t *testing.T) {
 		},
 		{
 			name: "other gateway anthropic prefix stays untouched",
-			channel: storedChannel{
+			channel: models.StoredChannel{
 				BaseURL:   "https://gateway.example.com/anthropic",
 				Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolAnthropicMessages}},
 			},
@@ -596,7 +597,7 @@ func TestDiscoveryEndpointDeepSeekOfficialMessagesBase(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := discoveryEndpoint(tc.channel)
+			got, err := models.DiscoveryEndpoint(tc.channel)
 			if err != nil {
 				t.Fatalf("discoveryEndpoint(%s): %v", tc.name, err)
 			}
@@ -615,7 +616,7 @@ func TestStartOnWritesModelPickOnlyWithoutPurposeOrGuestTools(t *testing.T) {
 		wantPick   bool
 	}{
 		{name: "main conversation writes pick", wantPick: true},
-		{name: "purpose conversation skips pick", purpose: purposeAgent, wantPick: false},
+		{name: "purpose conversation skips pick", purpose: models.PurposeAgent, wantPick: false},
 		{name: "guest conversation skips pick", guestTools: []string{"web_search"}, wantPick: false},
 	}
 	for _, tc := range cases {
@@ -623,7 +624,7 @@ func TestStartOnWritesModelPickOnlyWithoutPurposeOrGuestTools(t *testing.T) {
 			s, f := mainChatFixture(t)
 			ctx := t.Context()
 			f.devices = []Device{{ID: "server", Name: "Server", Online: true, Reachable: true, ClaudeVersion: "2.1.322"}}
-			_ = s.modelProviders(ctx)
+			_ = s.models().ModelProviders(ctx)
 			sess, err := s.startOn(ctx, "server", StartParams{
 				Text:       "hello",
 				Runtime:    "claude",
@@ -634,7 +635,7 @@ func TestStartOnWritesModelPickOnlyWithoutPurposeOrGuestTools(t *testing.T) {
 			if err != nil {
 				t.Fatalf("startOn: %v", err)
 			}
-			got, ok, err := s.readModelPick(ctx, "server", sess.SessionID)
+			got, ok, err := s.models().ReadModelPick(ctx, "server", sess.SessionID)
 			if err != nil {
 				t.Fatalf("readModelPick: %v", err)
 			}

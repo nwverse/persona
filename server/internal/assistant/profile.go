@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -52,9 +53,9 @@ func (s *Service) assistantRel() string {
 const settingsFresh = 5 * time.Second
 
 // modelSettings are the settings in effect as the models read them (settingsView).
-func (s *Service) modelSettings(ctx context.Context) settingsView {
+func (s *Service) modelSettings(ctx context.Context) models.SettingsView {
 	v := s.settings(ctx)
-	return settingsView{MachineID: v.MachineID, Main: v.Main, MainRouteMachine: v.mainRouteMachine(), Launcher: v.Launcher,
+	return models.SettingsView{MachineID: v.MachineID, Main: v.Main, MainRouteMachine: v.mainRouteMachine(), Launcher: v.Launcher,
 		DefaultPermissionMode: v.DefaultPermissionMode, LimitFallbacks: v.LimitFallbacks}
 }
 
@@ -1003,7 +1004,7 @@ func (s *Service) kbTopicsNow() bool {
 
 // launcherNow is the launcher new conversations start with: Model configuration › Main chat's, else the assistant's own.
 func (s *Service) launcherNow(ctx context.Context) string {
-	if rec, err := s.modelRecord(ctx, "assistant"); err == nil && rec.Binding.Provider != "" {
+	if rec, err := s.models().ModelRecord(ctx, "assistant"); err == nil && rec.Binding.Provider != "" {
 		return strings.TrimPrefix(rec.Binding.Provider, "launcher.")
 	}
 	return s.settings(ctx).Launcher
@@ -1012,7 +1013,7 @@ func (s *Service) launcherNow(ctx context.Context) string {
 // mainLauncherNow resolves the main-only binding without changing new-chat defaults.
 // An unreadable main override must not become permission to probe another launcher.
 func (s *Service) mainLauncherNow(ctx context.Context) string {
-	binding, err := s.resolveModel(ctx, purposeMain)
+	binding, err := s.models().ResolveModel(ctx, models.PurposeMain)
 	if err != nil {
 		return ""
 	}
@@ -1613,12 +1614,12 @@ func (s *Service) warm(launcher string) {
 	defer cancel()
 	cfg := s.settings(ctx)
 	machine := cfg.MachineID
-	pick, picked := modelPick{}, false
+	pick, picked := models.ModelPick{}, false
 	switch {
 	case launcher != "":
 	case cfg.Main != "":
 		// Kept under the main conversation's machine, where its next message runs: that one is warmed then.
-		if pick, picked = s.modelPickOf(ctx, cfg.mainRouteMachine(), cfg.Main); picked {
+		if pick, picked = s.models().ModelPickOf(ctx, cfg.mainRouteMachine(), cfg.Main); picked {
 			machine = cfg.mainRouteMachine()
 		}
 	default: // after /clear: the next main conversation starts on the assistant's machine with the carried pick
@@ -1641,9 +1642,9 @@ func (s *Service) warm(launcher string) {
 	}
 	params := map[string]any{"cwd": cwd, "launcher": launcher, "is_main": true}
 	if picked {
-		err = s.applyPickFor(ctx, purposeMain, params, pick)
+		err = s.models().ApplyPickFor(ctx, models.PurposeMain, params, pick)
 	} else {
-		err = s.applyModel(ctx, purposeMain, params)
+		err = s.models().ApplyModel(ctx, models.PurposeMain, params)
 	}
 	if err != nil {
 		s.logf("warm model: %v", err)
@@ -1651,7 +1652,7 @@ func (s *Service) warm(launcher string) {
 	}
 	// The spare is adopted only by a new conversation in the same profile (node/assistant_spare.go), and a new one is
 	// started in the main chat's, on a carried pick too (startMain, startOn).
-	profiled := s.withNewConversationProfile(ctx, machine, params)
+	profiled := s.models().WithNewConversationProfile(ctx, machine, params)
 	ctx = context.WithValue(ctx, supervisionStartup{}, supervisionrole.RoleMain())
 	err = s.call(ctx, machine, DeviceAssistantWarm, params, nil)
 	if profiled && (nodeOutdated(err) || profileRefused(err)) { // as startOn: an old node, or another agent than Claude Code

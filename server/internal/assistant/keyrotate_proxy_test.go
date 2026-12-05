@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/secretkey"
 )
@@ -140,7 +141,7 @@ func TestACommitWhoseConnectionBreaks(t *testing.T) {
 			}
 			defer via.Close()
 			p.armed.Store(true)
-			_, err = rotateSecretKey(context.Background(), via, r.home, r.key, r.logf)
+			_, err = models.RotateSecretKey(context.Background(), via, r.home, r.key, r.logf)
 			if !p.hit.Load() {
 				t.Fatalf("the proxy saw no COMMIT (%v): %v", err, r.logs)
 			}
