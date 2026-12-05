@@ -6,7 +6,7 @@
 
 ## 链接协议（2026-11-02 按主线旧 App 补齐，`ChatLinks.kind`）
 
-- `http(s)`：在卡片里打开。飞书链接（`feishu.cn`、`larksuite.com`、`larkoffice.com` 及子域，`isLarkUrl`）例外：卡片里的网页没有飞书登录态，飞书会弹安全校验，所以没有原生视图的飞书链接直接拉起已安装的飞书 / Lark App（`launchLarkApp`，`feature/inbox` 的 `LarkAppLauncher.kt`）；原生文档阅读器和公司圈帖子本该切到网页时（「切换网页」、读取失败、没有阅读源）也改为拉起 App 并收起卡片。没装 App 或 App 都不接时照旧在卡片里开网页。候选顺序和回退见 `docs/android/android.md`「Lark through extensions」。
+- `http(s)`：在卡片里打开。飞书链接（`feishu.cn`、`larksuite.com`、`larkoffice.com` 及子域，`isLarkUrl`）例外：卡片里的网页没有飞书登录态，飞书会弹安全校验，所以没有原生视图的飞书链接直接拉起已安装的飞书 / Lark App（`launchLarkApp`，`feature/inbox` 的 `LarkAppLauncher.kt`）；原生文档阅读器和公司圈帖子本该切到网页时（点了「切换网页」，或阅读源已就绪但读取失败）也改为拉起 App 并收起卡片；阅读源还没到（连接还在建立）时阅读器停在「正在读取」等它，不切网页也不拉起 App（`LarkDocumentLink` 的 `awaitSource`）。没装 App 或 App 都不接时照旧在卡片里开网页。候选顺序和回退见 `docs/android/android.md`「Lark through extensions」。
 - `persona://session/<机器>/<会话>`、`persona://tab/persona|agents|inbox`（`assistant` 当 persona）、`persona://assistant`、`persona://inbox`：只做跳转（打开那个对话 / 切 tab，开着的卡片先收起），由外壳经 `LocalChatAppLinks` 接到导航。`persona://pair`、`persona://open` 在对话里点了不认（外部打开时才配对 / 直达）。
 - `mailto:`、`tel:`、其他 App 的协议、`intent:`：先确认（「写邮件？」「拨打电话？」「用其他 App 打开？」），再交给系统；`intent:` 去掉 component、selector、clip data 和所有 URI 授权标志，数据是 `persona:` / `intent:` / `content:` / `file:` 等或目标是本 App 的一律丢掉（`externalIntent`）。没有能打开的 App 时提示。
 - `content:` `file:` `javascript:` `data:` `about:` `blob:` `vbscript:`：不打开，弹「无法打开链接」。

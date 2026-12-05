@@ -109,6 +109,26 @@ class ChatLarkAppLinkTest {
         assertTrue(rule.runOnIdle { webViews().isEmpty() })
     }
 
+    @Test fun aSourceArrivingLateKeepsTheDocumentInTheReaderWithoutTheFeishuApp() {
+        installFeishu()
+        // The pairing's source is not there yet when the card opens (the connection is still coming up).
+        val repository = ChatLinkReopenTest.LinkRepository()
+        val ready = requireNotNull(repository.snapshot.value.contentSource)
+        repository.snapshot.value = repository.snapshot.value.copy(contentSource = null)
+        setHost(document, repository)
+        openLink()
+        rule.onNodeWithText("Loading the document").assertExists()
+        assertNull(shadowOf(app).nextStartedActivity)
+        rule.onNodeWithTag("chat_link_card").assertExists()
+        assertTrue(rule.runOnIdle { webViews().isEmpty() })
+
+        rule.runOnIdle { repository.snapshot.value = repository.snapshot.value.copy(contentSource = ready) }
+        rule.waitUntil(5_000) { rule.onAllNodesWithText("Native document body").fetchSemanticsNodes().isNotEmpty() }
+        assertNull(shadowOf(app).nextStartedActivity)
+        rule.onNodeWithTag("chat_link_card").assertExists()
+        assertTrue(rule.runOnIdle { webViews().isEmpty() })
+    }
+
     private fun installFeishu() =
         shadowOf(app.packageManager).installPackage(PackageInfo().apply { packageName = LarkApps.FEISHU })
 
@@ -119,11 +139,11 @@ class ChatLarkAppLinkTest {
         assertEquals(url, started.dataString)
     }
 
-    private fun setHost(target: String) {
+    private fun setHost(target: String, repository: ChatLinkReopenTest.LinkRepository = ChatLinkReopenTest.LinkRepository()) {
         rule.setContent {
             composeView = LocalView.current
             PersonaTheme(reduceMotion = true) {
-                CompositionLocalProvider(LocalInboxRepository provides ChatLinkReopenTest.LinkRepository(),
+                CompositionLocalProvider(LocalInboxRepository provides repository,
                     LocalChatWebFeatures provides NoWebFeatures) {
                     ChatLinkHost(onContext = {}) { _ ->
                         val uri = LocalUriHandler.current

@@ -135,7 +135,10 @@ fun LarkDocumentLink(url: String, modifier: Modifier = Modifier, picks: LarkLink
     manager: String? = null, webpageContent: @Composable () -> Unit) {
     val repository = LocalInboxRepository.current ?: injectedInboxRepository()
     val snapshot by repository.snapshot.collectAsStateWithLifecycle()
-    LarkDocumentReader(url, snapshot.contentSource?.forManager(manager), repository, modifier, webpageContent, picks = picks, refresh = refresh)
+    // The pairing's source may arrive after the card opens (the connection is still coming up): the reader waits for it
+    // rather than reporting the web page, which the card would turn into a hand-off to the Feishu app.
+    LarkDocumentReader(url, snapshot.contentSource?.forManager(manager), repository, modifier, webpageContent, picks = picks, refresh = refresh,
+        awaitSource = true)
 }
 
 /**
@@ -150,7 +153,10 @@ fun LarkDocumentPrefetch(urls: List<String>, manager: String? = null) {
     LaunchedEffect(urls, source.scope) { urls.take(3).forEach { LarkDocumentCache.shared.prefetch(source, it) } }
 }
 
-/** Reusable native reader for a pairing-bound source; every read failure falls back to the original webpage. */
+/**
+ * Reusable native reader for a pairing-bound source; every read failure falls back to the original webpage. With no
+ * [source] it shows the web page, unless [awaitSource]: then it stays on "Reading…" until a source comes.
+ */
 @Composable
 fun LarkDocumentReader(url: String, source: LarkContentSource?, repository: InboxRepository, modifier: Modifier = Modifier,
     webpageContent: (@Composable () -> Unit)? = null,
@@ -158,10 +164,11 @@ fun LarkDocumentReader(url: String, source: LarkContentSource?, repository: Inbo
     picks: LarkLinkPicks? = null,
     refresh: Int = 0,
     cache: LarkDocumentCache = LarkDocumentCache.shared,
+    awaitSource: Boolean = false,
 ) {
     var document by remember(url, source?.scope) { mutableStateOf<LarkDocument?>(null) }
     var details by remember(url, source?.scope) { mutableStateOf(LarkDocumentDetails()) }
-    var webpage by remember(url, source?.scope) { mutableStateOf(!isLarkDocumentUrl(url) || source == null) }
+    var webpage by remember(url, source?.scope) { mutableStateOf(!isLarkDocumentUrl(url) || (source == null && !awaitSource)) }
     // The first read may come from the cache; a "Refresh" after it reads again.
     val firstRefresh = remember(url, source?.scope) { refresh }
     LaunchedEffect(url, source?.scope, refresh) {
