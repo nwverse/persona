@@ -118,4 +118,68 @@ describe("Assistant background supervision composer (#21177)", () => {
     expect(fetchMock.mock.calls.some((args) => String(args[0]).endsWith("/interrupt"))).toBe(true);
   });
 
+  it("keeps supervision previews off the main timeline while the user queues a message", async () => {
+    const preview = "Private background working notes.";
+    captured.session = {
+      ...captured.session, status: "working", state: "working", assistant: true,
+      capabilities: { send: true, interrupt: true },
+    };
+    transcript.items.push(
+      { id: "prior#0", seq: 2, role: "assistant", kind: "text", text: "The previous result." },
+      { id: "bg#0", seq: 3, role: "user", kind: "text", text: "Background check", source: { kind: "supervision" } },
+    );
+    transcript.streaming = preview;
+    const render = () => act(() => root.render(<ChatView mid="hub" sid="c1" assistant mainCache={{ scope: "test" }} />));
+    render();
+    await flush();
+    const chat = host.querySelector("[data-chat-scroll]")!;
+    expect(chat.textContent).toContain("The previous result.");
+    expect(chat.querySelector("[data-supervision]")).toBeNull();
+    expect(chat.textContent).not.toContain(preview);
+
+    const box = composerInput()!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box, "My next request.");
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const send = host.querySelector<HTMLButtonElement>('[data-testid="composer-send"]')!;
+    act(() => send.click());
+    await flush();
+    expect(chat.textContent).toContain("My next request.");
+    expect(chat.textContent).not.toContain(preview);
+
+    transcript.streamEnded = true;
+    transcript.streamEndedThrough = 3;
+    captured.session = { ...captured.session, status: "done", state: "idle" };
+    render();
+    await flush();
+    expect(chat.querySelector("[data-supervision]")).toBeNull();
+    expect(chat.textContent).not.toContain(preview);
+  });
+
+  it("keeps the previous finished reply's action bar while a supervision round runs (#todo)", async () => {
+    transcript.items = [
+      { id: "u1#0", seq: 1, role: "user", kind: "text", text: "Explain the deployment layers", ts: "2026-12-03T12:00:00Z" },
+      { id: "a2#0", seq: 2, role: "assistant", kind: "text", text: "REPLY_BAR_MARKER the hub routes and the node runs.", ts: "2026-12-03T12:00:30Z" },
+      { id: "u3#0", seq: 3, role: "user", kind: "text", text: "Running background inspection.", injected: { kind: "system", state: "supervise", level: "triage", line: "@supervision-inspection" }, ts: "2026-12-03T12:01:00Z" } as Item,
+      { id: "t4#0", seq: 4, role: "assistant", kind: "tool_use", tool_use_id: "call4", tool_name: "Exec", tool_input: {}, ts: "2026-12-03T12:01:05Z" } as Item,
+    ];
+    transcript.streaming = "";
+    captured.session = {
+      machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code",
+      status: "working", state: "working", assistant: true,
+      capabilities: { send: true, interrupt: true },
+    } as Session;
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flush();
+
+    // The finished reply keeps its whole action row (copy, translate, more) even though the session is working:
+    // that work belongs to the folded background supervision round, not to this reply's exchange.
+    const bar = host.querySelector("[data-reply-bar]");
+    expect(bar, "previous reply action bar").not.toBeNull();
+    expect(bar?.querySelector("button[aria-pressed]"), "translate button").not.toBeNull();
+  });
+
 });

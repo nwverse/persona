@@ -415,6 +415,9 @@ type Snapshot struct {
 	// title: so it does not tell the same thing again in other words (assistant/notified_snapshot.go).
 	Notified      []SnapshotNotified
 	NotifiedTotal int // all of them in the window (Notified is the newest few)
+	// NotifiedUnavailable: the log could not be read just now. The line says so instead of leaving it out, which the
+	// node would report as "no longer there" (an empty window is the same, no line).
+	NotifiedUnavailable bool
 	// Asked: the assistant's ask_user questions nobody answered in time, now to-dos waiting for the user's call (#1617),
 	// oldest first.
 	Asked []SnapshotAsked
@@ -438,7 +441,7 @@ type Snapshot struct {
 // and count with where to see the rows (a tool, or the App for Inbox follow-ups), never as empty: the node sends only
 // what changed, so a section that went missing would read as gone, and one rendered without its items as "none".
 type SnapshotOmit struct {
-	Notified, Waiting, Routines, Following, Followups, Asked, KB, Unaccepted, OpenTodos, Tasks, Approvals bool
+	Notified, NotifiedAll, Waiting, Routines, Following, Followups, Asked, KB, Unaccepted, OpenTodos, Tasks, Approvals bool
 }
 
 // SnapshotCut is the line a snapshot cut short ends with (assistant/snapshot_cut).
@@ -681,12 +684,15 @@ type SpawnNotice struct {
 
 func RenderSpawnNotice(n SpawnNotice) string { return render("assistant/spawn_notice", n) }
 
-// TaskEnded tells a conversation that is not the main one that a task it handed out with task_plan, supervised by the
-// main conversation, ended (#4669): accepted or cancelled, with the task's link (or its id without one).
+// TaskEnded tells a conversation that a task it handed out with task_plan, supervised by another conversation, ended
+// (#4669): accepted or cancelled, with the task's link (or its id without one). Supervisor is that conversation's name
+// ("" for the main conversation, which the text names itself); Language is the owner's.
 type TaskEnded struct {
 	ID, Title, Link string
 	Verdict         string // accepted | cancelled
 	Note            string
+	Supervisor      string
+	Language        string
 }
 
 func RenderTaskEnded(n TaskEnded) string { return render("assistant/task_ended", n) }
@@ -722,9 +728,11 @@ type RelayLater struct {
 	Items    []RelayLaterItem
 }
 
-// RelayLaterItem is one kept message: the sending conversation, when it was sent (the owner's local time) and its words.
+// RelayLaterItem is one kept message: the sending conversation (or external source when External is true),
+// when it was sent (the owner's local time) and its words.
 type RelayLaterItem struct {
 	FromID, FromTitle, At, Text string
+	External                    bool
 }
 
 func RenderRelayLater(d RelayLater) string { return render("assistant/relay_later", d) }

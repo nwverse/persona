@@ -1,5 +1,6 @@
 {
   "answer_delivery_failed": "发给 {session} 的问题卡片 {card} 回答未能确认送达：{error}。回答未被标记为已送达。请先核实投递再决定是否重发，不能把回答视为已送达 Agent。",
+  "question_timed_out": "{minutes} 分钟内无人回答，已让 Agent 按自己的最佳判断继续，并说明所做的假设。",
   "tool_loop_question": "这个 Agent 似乎陷入了循环。",
   "tool_loop_interrupt": "中断",
   "tool_loop_continue": "继续运行",
@@ -63,7 +64,5 @@
   "relay_why_not_in_session": "\n（这个链接不是它自己的命令打印出来的，Persona 不替你授权）",
   "relay_why_failed": "\n（Persona 试着替你授权，没有成功）",
   "relay_why_done": "\n（Persona 已经替你授权了，但没能告诉它：点「已授权，继续」）",
-  "conversation_invalid": "此会话已失效：压缩上下文属于另一个账号。请换新会话接着做。",
-  "conversation_reply": "对话里在等你回复",
-  "conversation_reply_question": "对话里在等你回复：\n{question}"
+  "conversation_invalid": "此会话已失效：压缩上下文属于另一个账号。请换新会话接着做。"
 }

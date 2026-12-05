@@ -2,7 +2,7 @@
 // Shown whenever no specific task is selected (default, "All workspace", or any direction scope).
 // Houses the 5 governance tabs (Overview | Decisions | Conflicts | Merge train | Organize) in a
 // breathable top tab bar and automatically scopes every tab to the selected direction.
-import { useMemo } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { getCachedTaskDetail, type TaskSummary } from "../../features/tasks";
 import { formatDate, t } from "../../i18n";
 import { ago } from "../../lib/format";
@@ -14,6 +14,12 @@ import type {
   WorkspaceWriteConflict,
 } from "./api";
 import {
+  type DirectionKanbanNestingMode,
+  readKanbanNestingModePref,
+  TaskWorkspaceDirectionKanban,
+  writeKanbanNestingModePref,
+} from "./TaskWorkspaceDirectionKanban";
+import {
   WorkspaceConflictsPanel,
   WorkspaceDecisionsPanel,
   WorkspaceMaintenancePanel,
@@ -21,8 +27,29 @@ import {
   type WorkspaceTaskOption,
 } from "./TaskWorkspaceGovernance";
 import type { HydratedTaskMeta } from "./useTaskTitleHydration";
+import type { WorkspaceSidebarTask } from "./workspace-tree";
 
 export type WorkspaceCanvasTab = "overview" | "decisions" | "conflicts" | "mergetrain" | "maintenance";
+export type WorkspaceOverviewMode = "summary" | "board";
+
+const OVERVIEW_MODE_STORAGE_KEY = "persona.task-workspace.overview-mode";
+
+function readOverviewModePref(): WorkspaceOverviewMode {
+  try {
+    return localStorage.getItem(OVERVIEW_MODE_STORAGE_KEY) === "board" ? "board" : "summary";
+  } catch {
+    return "summary";
+  }
+}
+
+function writeOverviewModePref(mode: WorkspaceOverviewMode): void {
+  try {
+    if (mode === "summary") localStorage.removeItem(OVERVIEW_MODE_STORAGE_KEY);
+    else localStorage.setItem(OVERVIEW_MODE_STORAGE_KEY, mode);
+  } catch {
+    // ignore storage failures in private browsing
+  }
+}
 
 const CLOSED_BUCKETS: ReadonlySet<string> = new Set(["done", "cancelled"]);
 const MAX_OVERVIEW_TASKS = 12;
@@ -90,9 +117,11 @@ export interface TaskWorkspaceCanvasProps {
   pendingDecisionCount: number;
   mergeTrainCount: number | null;
   refreshTick: number;
+  openTaskById?: ReadonlyMap<string, WorkspaceSidebarTask>;
   taskById: ReadonlyMap<string, TaskSummary>;
   hydratedTitles: Readonly<Record<string, HydratedTaskMeta>>;
   directionByTask: ReadonlyMap<string, { id: string; label: string }>;
+  directionLabelById?: ReadonlyMap<string, string>;
   directionOptions: readonly WorkspaceFilterOption[];
   workspaceTaskOptions: readonly WorkspaceTaskOption[];
   resolveTitle: (id: string) => string;
@@ -103,6 +132,8 @@ export interface TaskWorkspaceCanvasProps {
   onMergeTrainCountChange: (count: number) => void;
   onBack?: () => void;
   onNewTask?: () => void;
+  railCollapsed?: boolean;
+  onToggleRail?: () => void;
 }
 
 export function TaskWorkspaceCanvas({
@@ -123,9 +154,11 @@ export function TaskWorkspaceCanvas({
   pendingDecisionCount,
   mergeTrainCount,
   refreshTick,
+  openTaskById,
   taskById,
   hydratedTitles,
   directionByTask,
+  directionLabelById,
   directionOptions,
   workspaceTaskOptions,
   resolveTitle,
@@ -136,8 +169,27 @@ export function TaskWorkspaceCanvas({
   onMergeTrainCountChange,
   onBack,
   onNewTask,
+  railCollapsed = false,
+  onToggleRail,
 }: TaskWorkspaceCanvasProps) {
   const isDirectionScoped = Boolean(directionFilter);
+  const [overviewMode, setOverviewMode] = useState<WorkspaceOverviewMode>(readOverviewModePref);
+  const [kanbanNestingMode, setKanbanNestingMode] = useState<DirectionKanbanNestingMode>(readKanbanNestingModePref);
+  const [showEmptyDirections, setShowEmptyDirections] = useState(false);
+  const [emptyDirectionCount, setEmptyDirectionCount] = useState(0);
+  const chooseOverviewMode = useCallback((next: WorkspaceOverviewMode) => {
+    setOverviewMode(next);
+    writeOverviewModePref(next);
+  }, []);
+  const toggleKanbanNestingMode = useCallback(() => {
+    setKanbanNestingMode((prev) => {
+      const next: DirectionKanbanNestingMode = prev === "auto" ? "grouped" : "auto";
+      writeKanbanNestingModePref(next);
+      return next;
+    });
+  }, []);
+  const showDirectionKanban = !isDirectionScoped && activeTab === "overview" && overviewMode === "board";
+  const showRailToggle = Boolean(!onBack && onToggleRail && (showDirectionKanban || railCollapsed));
   const scopeTitle = isDirectionScoped
     ? directionLabel || directionFilter
     : t("task-workspace.scope_all");
@@ -200,12 +252,14 @@ export function TaskWorkspaceCanvas({
     cancelled: 0,
     open_total: 0,
   };
+  const attentionCount = Math.max(counts.needs_you + counts.can_wait, pendingDecisionCount);
 
   return (
     <section
-      className="tw-canvas-pane @container"
+      className="tw-canvas-pane tw-pane-enter @container"
       data-testid="tw-workspace-canvas"
       data-workspace-scope={directionFilter || "all"}
+      data-rail-collapsed={railCollapsed ? "true" : "false"}
       aria-label={scopeTitle}
     >
       <header className="tw-canvas-header">
@@ -215,6 +269,19 @@ export function TaskWorkspaceCanvas({
               <Button tone="quiet" size="sm" icon="arrowLeft" testId="tw-canvas-back" onClick={onBack}>
                 {t("task-workspace.back_to_board")}
               </Button>
+            )}
+            {showRailToggle && onToggleRail && (
+              <button
+                type="button"
+                data-testid="tw-toggle-rail"
+                aria-label={t(railCollapsed ? "task-workspace.expand_sidebar" : "task-workspace.collapse_sidebar")}
+                title={t(railCollapsed ? "task-workspace.expand_sidebar" : "task-workspace.collapse_sidebar")}
+                aria-pressed={railCollapsed}
+                onClick={onToggleRail}
+                className="tw-rail-toggle-btn touch-hit"
+              >
+                <Icon name="sidebar" size={15} />
+              </button>
             )}
             {isDirectionScoped && (
               <nav aria-label={t("task-workspace.scope_breadcrumb_label")} className="flex min-w-0 items-center gap-1.5 text-label text-ink-3">
@@ -242,103 +309,174 @@ export function TaskWorkspaceCanvas({
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
-            <IconButton icon="retry" label={t("task-workspace.refresh")} onClick={onRefresh} />
-            {canWrite && onNewTask && (
-              <Button tone="secondary" size="sm" icon="plus" onClick={onNewTask}>
-                {t("task-workspace.new_task")}
-              </Button>
-            )}
-          </div>
+          {onBack && (
+            <div className="flex shrink-0 items-center gap-1.5" data-testid="tw-canvas-narrow-actions">
+              <IconButton icon="retry" label={t("task-workspace.refresh")} onClick={onRefresh} />
+              {canWrite && onNewTask && (
+                <Button tone="secondary" size="sm" icon="plus" onClick={onNewTask}>
+                  {t("task-workspace.new_task")}
+                </Button>
+              )}
+            </div>
+          )}
         </div>
 
-        <nav
-          className="tw-canvas-tabs"
-          role="tablist"
-          aria-label={t("task-workspace.cockpit_nav_label")}
-          data-testid="tw-cockpit-bar"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "overview"}
-            data-testid="tw-tab-overview"
-            onClick={() => onSelectTab("overview")}
-            className="tw-canvas-tab"
+        <div className="tw-canvas-nav-row">
+          <nav
+            className="tw-canvas-tabs"
+            role="tablist"
+            aria-label={t("task-workspace.cockpit_nav_label")}
+            data-testid="tw-cockpit-bar"
           >
-            <Icon name="grid" size={13} className="shrink-0" />
-            <span>{t("task-workspace.tab_overview")}</span>
-          </button>
-
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "decisions"}
-            data-testid="tw-tab-decisions"
-            onClick={() => onSelectTab("decisions")}
-            className="tw-canvas-tab"
-          >
-            <Icon name="checklist" size={13} className="shrink-0" />
-            <span>{t("task-workspace.tab_decisions")}</span>
-            {pendingDecisionCount > 0 && (
-              <span className="tw-tab-badge" data-tone="attention" data-testid="tw-tab-decisions-count">
-                {pendingDecisionCount}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "conflicts"}
-            data-testid="tw-tab-conflicts"
-            onClick={() => onSelectTab("conflicts")}
-            className="tw-canvas-tab"
-          >
-            <Icon name="warning" size={13} className="shrink-0" />
-            <span>{t("task-workspace.tab_conflicts")}</span>
-            {scopedConflicts.length > 0 && (
-              <span className="tw-tab-badge" data-tone="orange" data-testid="tw-tab-conflicts-count">
-                {scopedConflicts.length}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "mergetrain"}
-            data-testid="tw-tab-mergetrain"
-            onClick={() => onSelectTab("mergetrain")}
-            className="tw-canvas-tab"
-          >
-            <Icon name="merge" size={13} className="shrink-0" />
-            <span>{t("task-workspace.tab_mergetrain")}</span>
-            {mergeTrainCount !== null && mergeTrainCount > 0 && (
-              <span className="tw-tab-badge" data-testid="tw-tab-mergetrain-count">
-                {mergeTrainCount}
-              </span>
-            )}
-          </button>
-
-          {canWrite && (
             <button
               type="button"
               role="tab"
-              aria-selected={activeTab === "maintenance"}
-              data-testid="tw-tab-maintenance"
-              onClick={() => onSelectTab("maintenance")}
+              aria-selected={activeTab === "overview"}
+              data-testid="tw-tab-overview"
+              onClick={() => onSelectTab("overview")}
               className="tw-canvas-tab"
             >
-              <Icon name="sliders" size={13} className="shrink-0" />
-              <span>{t("task-workspace.tab_maintenance")}</span>
+              <Icon name="grid" size={13} className="shrink-0" />
+              <span>{t("task-workspace.tab_overview")}</span>
             </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "decisions"}
+              data-testid="tw-tab-decisions"
+              onClick={() => onSelectTab("decisions")}
+              className="tw-canvas-tab"
+            >
+              <Icon name="checklist" size={13} className="shrink-0" />
+              <span>{t("task-workspace.tab_decisions")}</span>
+              {pendingDecisionCount > 0 && (
+                <span className="tw-tab-badge" data-tone="attention" data-testid="tw-tab-decisions-count">
+                  {pendingDecisionCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "conflicts"}
+              data-testid="tw-tab-conflicts"
+              onClick={() => onSelectTab("conflicts")}
+              className="tw-canvas-tab"
+            >
+              <Icon name="warning" size={13} className="shrink-0" />
+              <span>{t("task-workspace.tab_conflicts")}</span>
+              {scopedConflicts.length > 0 && (
+                <span className="tw-tab-badge" data-tone="orange" data-testid="tw-tab-conflicts-count">
+                  {scopedConflicts.length}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "mergetrain"}
+              data-testid="tw-tab-mergetrain"
+              onClick={() => onSelectTab("mergetrain")}
+              className="tw-canvas-tab"
+            >
+              <Icon name="merge" size={13} className="shrink-0" />
+              <span>{t("task-workspace.tab_mergetrain")}</span>
+              {mergeTrainCount !== null && mergeTrainCount > 0 && (
+                <span className="tw-tab-badge" data-testid="tw-tab-mergetrain-count">
+                  {mergeTrainCount}
+                </span>
+              )}
+            </button>
+
+            {canWrite && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "maintenance"}
+                data-testid="tw-tab-maintenance"
+                onClick={() => onSelectTab("maintenance")}
+                className="tw-canvas-tab"
+              >
+                <Icon name="sliders" size={13} className="shrink-0" />
+                <span>{t("task-workspace.tab_maintenance")}</span>
+              </button>
+            )}
+          </nav>
+
+          {/* Restrained Overview view switcher + kanban controls: ONLY under Global Workspace Overview */}
+          {!isDirectionScoped && activeTab === "overview" && (
+            <div className="flex shrink-0 items-center gap-2">
+              {showDirectionKanban && (
+                <button
+                  type="button"
+                  data-testid="tw-kanban-nesting-toggle"
+                  data-nesting-mode={kanbanNestingMode}
+                  aria-pressed={kanbanNestingMode === "grouped"}
+                  title={t(
+                    kanbanNestingMode === "grouped"
+                      ? "task-workspace.kanban_nesting_switch_to_auto"
+                      : "task-workspace.kanban_nesting_switch_to_grouped",
+                  )}
+                  onClick={toggleKanbanNestingMode}
+                  className="tw-kanban-empty-toggle touch-hit"
+                >
+                  <Icon name="layers" size={12} className="shrink-0" />
+                  <span>{t("task-workspace.kanban_group_by_parent")}</span>
+                </button>
+              )}
+              {showDirectionKanban && emptyDirectionCount > 0 && (
+                <button
+                  type="button"
+                  data-testid="tw-kanban-toggle-empty"
+                  aria-pressed={showEmptyDirections}
+                  onClick={() => setShowEmptyDirections((v) => !v)}
+                  className="tw-kanban-empty-toggle touch-hit"
+                >
+                  <Icon name={showEmptyDirections ? "eye" : "eyeOff"} size={12} className="shrink-0" />
+                  <span>
+                    {showEmptyDirections
+                      ? t("task-workspace.kanban_hide_empty_directions", { count: emptyDirectionCount })
+                      : t("task-workspace.kanban_show_empty_directions", { count: emptyDirectionCount })}
+                  </span>
+                </button>
+              )}
+              <div
+                role="group"
+                aria-label={t("task-workspace.overview_mode_label")}
+                data-testid="tw-overview-mode-switch"
+                className="tw-segmented shrink-0"
+              >
+                <button
+                  type="button"
+                  aria-pressed={overviewMode === "summary"}
+                  data-testid="tw-overview-mode-summary"
+                  data-active={overviewMode === "summary" ? "true" : "false"}
+                  onClick={() => chooseOverviewMode("summary")}
+                  className="tw-segmented-btn"
+                >
+                  {t("task-workspace.overview_mode_summary")}
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={overviewMode === "board"}
+                  data-testid="tw-overview-mode-board"
+                  data-active={overviewMode === "board" ? "true" : "false"}
+                  onClick={() => chooseOverviewMode("board")}
+                  className="tw-segmented-btn"
+                >
+                  {t("task-workspace.overview_mode_board")}
+                </button>
+              </div>
+            </div>
           )}
-        </nav>
+        </div>
       </header>
 
-      <div className="tw-canvas-scroll">
-        <div className="tw-canvas-inner">
+      <div className="tw-canvas-scroll" data-wide={showDirectionKanban ? "true" : "false"}>
+        <div className={cx("tw-canvas-inner", showDirectionKanban && "tw-canvas-inner-board")}>
           {activeTab === "decisions" ? (
             <WorkspaceDecisionsPanel
               manager={manager}
@@ -386,6 +524,26 @@ export function TaskWorkspaceCanvas({
             <div className="flex h-48 items-center justify-center">
               <Loading />
             </div>
+          ) : showDirectionKanban ? (
+            <TaskWorkspaceDirectionKanban
+              manager={manager}
+              owner={owner}
+              canWrite={canWrite}
+              board={board}
+              openTaskById={openTaskById}
+              taskById={taskById}
+              hydratedTitles={hydratedTitles}
+              directionByTask={directionByTask}
+              directionOptions={directionOptions}
+              directionLabelById={directionLabelById}
+              resolveTitle={resolveTitle}
+              showEmptyDirections={showEmptyDirections}
+              nestingMode={kanbanNestingMode}
+              onEmptyCountChange={setEmptyDirectionCount}
+              onSelectDirection={onSelectDirection}
+              onSelectTask={onSelectTask}
+              onRefresh={onRefresh}
+            />
           ) : (
             <div className="flex flex-col gap-6" data-testid="tw-overview-panel">
               {/* Calm 4-metric summary strip */}
@@ -393,7 +551,8 @@ export function TaskWorkspaceCanvas({
                 <button
                   type="button"
                   className="tw-metric-card"
-                  data-tone={counts.needs_you > 0 ? "attention" : "muted"}
+                  data-testid="tw-metric-needs-you"
+                  data-tone={attentionCount > 0 ? "attention" : "muted"}
                   onClick={() => {
                     if (pendingDecisionCount > 0) onSelectTab("decisions");
                   }}
@@ -403,10 +562,10 @@ export function TaskWorkspaceCanvas({
                   <span
                     className={cx(
                       "text-xl font-semibold tabular-nums",
-                      counts.needs_you > 0 ? "text-attention" : "text-ink",
+                      attentionCount > 0 ? "text-attention" : "text-ink",
                     )}
                   >
-                    {counts.needs_you}
+                    {attentionCount}
                   </span>
                 </button>
 

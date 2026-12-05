@@ -23,8 +23,8 @@ class LauncherRetryUnsupportedException : UnsupportedOperationException("Launche
 
 /** Tasks dispatched from an assistant conversation (docs/assistant/unified-entry.md; docs/protocol/protocol.md "Tasks and the chat feed"). */
 interface TasksApi {
-    /** Low-distraction mode and today's held pushes; demo/older test hubs keep the entry hidden. */
-    suspend fun lnMode(): LnModeResponse = LnModeResponse(false)
+    /** Low-distraction mode as reported by the hub; null when there is no answer. */
+    suspend fun lnMode(): LnModeResponse? = null
     suspend fun pushIntercepts(): PushInterceptsResponse = PushInterceptsResponse(emptyList())
     /** Exact metadata for a bound agent, independent of the Agents list filter and page. */
     suspend fun taskAgent(key: persona.core.contracts.SessionKey): persona.core.contracts.Session? = null
@@ -57,6 +57,11 @@ interface TasksApi {
      * Returns null when the hub does not expose the trace route (older hub 404) or when `todos_v2` is disabled (409).
      */
     suspend fun todoCausalTrace(todoId: String, manager: String? = null): persona.core.contracts.TodoCausalTraceResponse? = null
+    /**
+     * Reads the server-owned v2 to-do board projection (`GET /api/v1/todos?closed_limit=50`, #18465).
+     * Returns null on older hubs, when `todos_v2` is disabled, or when the route is unavailable.
+     */
+    suspend fun todoBoard(manager: String? = null): persona.core.contracts.generated.TodoBoardRead? = null
     suspend fun patchTodo(id: String, title: String? = null, notes: String? = null, done: Boolean? = null): Todo = error("patchTodo not implemented")
     /** Files a Just finished to-do under Done, or removes only that seen mark for Undo (`PUT` / `DELETE …/{id}/seen`). */
     suspend fun setTodoSeen(id: String, seen: Boolean): Todo = error("setTodoSeen not implemented")

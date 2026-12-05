@@ -7,6 +7,7 @@ package node
 // (larkgate.go; Auth-held credentials never leave the node). Nothing in this file is any one runtime's.
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -146,6 +147,20 @@ func withRuntimeOrchestrator(ctx context.Context, orch *proto.OrchestratorConfig
 func runtimeOrchestratorFrom(ctx context.Context) *proto.OrchestratorConfig {
 	orch, _ := ctx.Value(runtimeOrchestratorKey{}).(*proto.OrchestratorConfig)
 	return orch
+}
+
+type runtimeInterjectKey struct{}
+
+func withRuntimeInterject(ctx context.Context, interject bool) context.Context {
+	if !interject {
+		return ctx
+	}
+	return context.WithValue(ctx, runtimeInterjectKey{}, true)
+}
+
+func runtimeInterjectFrom(ctx context.Context) bool {
+	interject, _ := ctx.Value(runtimeInterjectKey{}).(bool)
+	return interject
 }
 
 // assistantSendRuntime is assistantSend on a runtime (h, nil when it is not connected): a new conversation is started
@@ -445,7 +460,11 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			if isGuest && n.state != nil {
 				if roomID := newIDFrom(ctx); roomID != "" {
 					st.GuestRoomID = roomID
-					n.state.put(id, st)
+					n.state.updateOrCreate(id, sessionState{Cwd: cwd, Launcher: launcher}, func(v *sessionState) bool {
+						v.GuestRoomID = roomID
+						v.Cwd = cmp.Or(v.Cwd, cwd)
+						return true
+					})
 					n.state.setProvisionalGuestRoom(id, "")
 				}
 			}
@@ -511,6 +530,11 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		awaitList(n.notifySessionsSoon())
 		return id, nil
 	}
+	if isAgy && id != "" && !isGuest && !originChanged {
+		// Warm the hub MCP snapshot while context building and agy ACP startup run,
+		// so session/resume's 5s preload timer hits the local cache or joins the in-flight RPC.
+		n.prewarmMCPDiscovery(id, true)
+	}
 	if !startedNew && !originChanged && isAgy {
 		if err := n.agyIdleCompactBeforeInput(ctx, h, id, text, images, true, true); err != nil {
 			return "", err
@@ -527,9 +551,16 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	// it holds the instructions the runtime needs. Antigravity's own workflow commands are different: agy still needs
 	// them at byte 0, but they run with Persona context, which its runtime puts after the command body.
 	workflow := false
+	isInbox := origin == originInbox || (!originKnown && st.Origin == originInbox)
 	if h.agent() == agentprompt.Antigravity {
 		if ordered, ok := agentprompt.WorkflowCommand(text); ok {
-			text, workflow = ordered, true
+			// Keep workflow commands out of bare control-command handling (so Persona context, beforeSend, and
+			// ttft/working tracking remain intact even on restricted conversations), and promote to byte 0 only
+			// for trusted non-inbox, non-guest sessions.
+			workflow = true
+			if !isInbox && !isGuest {
+				text = ordered
+			}
 		}
 	}
 	command := runtimeCommandOnly(text, len(images)) && !st.AwaitingFirstMessage && !workflow
@@ -582,6 +613,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		params["a2a_wake_on_send"] = true
 	}
 	var resumePendingOrigin *pendingOriginStart
+	var resumeToken string
 	if origin == originInbox && !isGuest {
 		params["origin"] = originInbox
 		if inboxPolicy != nil {
@@ -590,14 +622,22 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		// Always issue a fresh one-time origin_token on inbox session.send (including right after session.start)
 		// so that if the worker crashed and respawned before session.send, the companion can synchronously
 		// re-attest the new worker PID before loadSession.
-		resumeToken := randHex(16)
-		resumePendingOrigin = n.runtimes.beginOriginStart(h, resumeToken, originInbox, launcher, cwd, id)
-		defer n.runtimes.endOriginStart(resumeToken)
-		params["origin_token"] = resumeToken
+		resumeToken = randHex(16)
 		if !startedNew && originChanged {
+			resumePendingOrigin = n.runtimes.beginOriginStartTransition(h, resumeToken, originInbox, launcher, cwd, id)
+			defer n.runtimes.endOriginStart(resumeToken)
 			params["restart_worker"] = true
+		} else {
+			resumePendingOrigin = n.runtimes.beginOriginStart(h, resumeToken, originInbox, launcher, cwd, id)
+			defer func() {
+				if resumeToken != "" {
+					n.runtimes.endOriginStart(resumeToken)
+				}
+			}()
 		}
+		params["origin_token"] = resumeToken
 	} else if originChanged && !isGuest {
+		n.runtimes.revokeOriginStartsForSession(h, id)
 		params["origin"] = ""
 		params["restart_worker"] = true
 	}
@@ -617,7 +657,16 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			beforeSend = &row
 		}
 	}
-	cctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
+	if runtimeInterjectFrom(ctx) && !command && h.agent() == agyAgent && !isGuest && !isInbox && !originChanged && beforeSend != nil && beforeSend.Status == proto.StatusWorking {
+		params["steer"] = true
+		wrappedNote := "<persona-context>\n" + strings.TrimSpace(prompts.RenderInterject(prompts.Interject{Background: false})) + "\n</persona-context>"
+		if existing, _ := params["context"].(string); existing != "" {
+			params["context"] = strings.TrimSpace(existing + "\n\n" + wrappedNote)
+		} else {
+			params["context"] = wrappedNote
+		}
+	}
+	cctx, cancel := context.WithTimeout(ctx, runtimeSendCallTimeout(h))
 	defer cancel()
 	var said json.RawMessage
 	sentAt := time.Now()
@@ -638,7 +687,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			n.persistModes(id, mode, pickedEffort, modeExplicit)
 			n.setAutoDegraded(id, true)
 		}
-		rctx, rcancel := context.WithTimeout(ctx, runtimeCallTimeout)
+		rctx, rcancel := context.WithTimeout(ctx, runtimeSendCallTimeout(h))
 		err = h.peer.Call(rctx, "session.send", params, &said)
 		rcancel()
 	} else if err == nil && origin != originInbox && h.agent() == agyAgent && requestedSendMode == "auto" && len(said) > 0 {
@@ -656,6 +705,10 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		}
 	}
 	finishAgy(err, false)
+	if resumeToken != "" && (startedNew || !originChanged) {
+		n.runtimes.releaseOriginStartForCall(resumeToken, err == nil && runtimeAnswerFlag(said, "queued"), err)
+		resumeToken = ""
+	}
 	n.runtimeItemsFlights.invalidate(id)
 	if err == nil && origin == originInbox && !startedNew && originChanged && resumePendingOrigin != nil {
 		if attestedID, attested := n.runtimes.attestedSessionOf(resumePendingOrigin); !attested || attestedID != id {
@@ -678,16 +731,13 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		return "", fmt.Errorf("%s: %w", h.label(), err)
 	}
 	if deferOriginPersist {
-		cur, _ := n.state.get(id)
-		cur.Origin, cur.OriginKnown = origin, originKnown
-		if cur.Launcher == "" {
-			cur.Launcher = launcher
-		}
-		if cur.Cwd == "" {
-			cur.Cwd = cwd
-		}
-		cur.RuntimeAssistant = true
-		n.state.put(id, cur)
+		n.state.updateOrCreate(id, sessionState{Cwd: cwd, Launcher: launcher}, func(cur *sessionState) bool {
+			cur.Origin, cur.OriginKnown = origin, originKnown
+			cur.Launcher = cmp.Or(cur.Launcher, launcher)
+			cur.Cwd = cmp.Or(cur.Cwd, cwd)
+			cur.RuntimeAssistant = true
+			return true
+		})
 		n.noteModes(id, mode, pickedEffort)
 		n.persistModes(id, mode, pickedEffort, modeExplicit && origin != originInbox)
 		if sendAutoDegraded {
@@ -713,9 +763,10 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		n.noteRuntimeWorking(h, id, beforeSend)
 	}
 	if supportsPolicy && st.SupervisionInstructions != policy {
-		cur, _ := n.state.get(id)
-		cur.SupervisionInstructions = policy
-		n.state.put(id, cur)
+		n.state.update(id, func(cur *sessionState) bool {
+			cur.SupervisionInstructions = policy
+			return true
+		})
 	}
 	commit()
 	if compactCommand {
@@ -820,6 +871,9 @@ func (n *Node) assistantInterruptRuntime(ctx context.Context, id string) error {
 	finishAgy := n.runtimes.agyWorkBegin(h, "session.interrupt", id)
 	err := h.peer.Call(cctx, "session.interrupt", map[string]any{"session_id": id}, &out)
 	finishAgy(err, runtimeAnswerFlag(out, "settled"))
+	if err == nil {
+		n.runtimes.revokeOriginStartsForSession(h, id)
+	}
 	return err
 }
 

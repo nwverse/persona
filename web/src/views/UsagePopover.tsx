@@ -39,6 +39,7 @@ import { canAliasUsageAccount, canonicalUsageProvider, isBalanceAccount, isPinna
 import { mediaMatches, NARROW } from "../lib/viewport";
 import { AgentMark } from "../ui/AgentMark";
 import { Collapse, cx, IconButton, toast } from "../ui/atoms";
+import { DisclosureSection } from "../ui/DisclosureSection";
 import { Icon } from "../ui/icons";
 import { reducedMotion } from "../ui/motion";
 import { NARROW_QUERY, returnFocus, useMedia } from "../ui/overlay";
@@ -951,6 +952,22 @@ export function UsagePopover({
                 <UnconnectedSection providers={unconnected} collapsible={accounts.length > 0} open={unconnectedOpen} onToggle={toggleUnconnected} onConnect={askAssistant} />
               </div>
             )}
+            {accounts.length > 0 && (
+              <div className="usage-popover-span flex justify-end">
+                {/* the same cards on the Resources page's quota section, beside the tokens and the computers (#21789) */}
+                <button
+                  type="button"
+                  data-usage-view-in-resources
+                  className="text-submeta font-medium text-accent-ink hover:underline"
+                  onClick={() => {
+                    onClose?.();
+                    navigate({ name: "machines" }, false, { resourcesSection: "quotas" });
+                  }}
+                >
+                  {tr("usage.view_in_resources")} ›
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -1107,8 +1124,11 @@ export function UsagePanel({
   defaultTimelineOpen,
   defaultUnconnectedOpen,
   refreshable = usageCanRefresh(),
+  inPage,
 }: {
   onClose: () => void;
+  /** On the Resources page (#21789): its section's own, no panel header (its actions on a row of their own) and no scroll of its own. */
+  inPage?: boolean;
   accounts?: UsageAccount[];
   unconnected?: readonly UnconnectedProvider[];
   now?: number;
@@ -1196,15 +1216,12 @@ export function UsagePanel({
   const effectiveViewMode: UsageViewMode = accounts.length > 0 ? viewMode : "cards";
 
   return (
-    <div data-usage-panel data-view={effectiveViewMode} className="flex min-h-0 flex-1 flex-col bg-surface">
+    <div data-usage-panel data-view={effectiveViewMode} data-in-page={inPage || undefined} className={inPage ? undefined : "flex min-h-0 flex-1 flex-col bg-surface"}>
       {controlledUnconnected === undefined && (
         <UsageUnconnectedLoader accounts={controlledAccounts ?? storeAccounts} onChange={setLoadedUnconnected} />
       )}
-      <PanelHeader
-        icon="activity"
-        title={tr("usage.title")}
-        subtitle={hasAnyWindows ? tr("usage.card_sort_subtitle") : (!accounts.length && unconnected.length > 0 ? tr("usage.unconnected_title") : undefined)}
-        actions={
+      {(() => {
+        const actions = (
           <div className="flex shrink-0 items-center gap-1.5">
             {(accounts.some((a) => canonicalUsageProvider(a.provider) === "antigravity") || unconnected.some((p) => canonicalUsageProvider(p.agent ?? "") === "antigravity" || canonicalUsageProvider(p.id) === "antigravity")) && <QuotaRecheckButton onCheck={queryAGYQuota} />}
             {accounts.length > 0 && refreshable && (
@@ -1214,10 +1231,19 @@ export function UsagePanel({
             )}
             {accounts.length > 0 && <UsageViewToggle viewMode={viewMode} onPick={pickViewMode} />}
           </div>
-        }
-        onClose={onClose}
-      />
-      <div data-usage-panel-body className="@container min-h-0 flex-1 overflow-y-auto p-3">
+        );
+        if (inPage) return <div className="flex items-center justify-end gap-1.5 pb-2">{actions}</div>;
+        return (
+          <PanelHeader
+            icon="activity"
+            title={tr("usage.title")}
+            subtitle={hasAnyWindows ? tr("usage.card_sort_subtitle") : (!accounts.length && unconnected.length > 0 ? tr("usage.unconnected_title") : undefined)}
+            actions={actions}
+            onClose={onClose}
+          />
+        );
+      })()}
+      <div data-usage-panel-body className={inPage ? "@container" : "@container min-h-0 flex-1 overflow-y-auto p-3"}>
         <div className="flex flex-col gap-2.5">
           {(refreshStatus || detailsUnavailable) && (
             <div className="flex flex-col gap-0.5">
@@ -1357,10 +1383,8 @@ function PinToggle({
 /** A file sample is inspectable even when the hub has no current subscription reading. */
 function HistoricalReading({ a, now }: { a: UsageAccount; now: number }) {
   return (
-    <details className="rounded-control bg-inset px-2.5 text-submeta text-ink-2">
-      <summary className="min-h-11 cursor-pointer break-words py-3.5 font-medium">
-        {[tr("usage.codex_local_reading"), sourceNames(a).join(" · "), sampleAge(a.sampled_at, now)].filter(Boolean).join(" · ")}
-      </summary>
+    <DisclosureSection data-usage-historical-reading className="rounded-control bg-inset px-2.5 text-submeta text-ink-2" headerClassName="flex min-h-11 w-full min-w-0 items-center gap-2 py-3.5 font-medium"
+      header={<span className="min-w-0 break-words">{[tr("usage.codex_local_reading"), sourceNames(a).join(" · "), sampleAge(a.sampled_at, now)].filter(Boolean).join(" · ")}</span>}>
       <p className="mt-1 leading-snug">{tr("usage.codex_local_explanation")}</p>
       <time dateTime={a.sampled_at} className="text-ink-3">{formatDate(a.sampled_at, { dateStyle: "medium", timeStyle: "short" })}</time>
       <dl className="mt-1 flex flex-col gap-1 pb-2">
@@ -1378,7 +1402,7 @@ function HistoricalReading({ a, now }: { a: UsageAccount; now: number }) {
           </div>
         ))}
       </dl>
-    </details>
+    </DisclosureSection>
   );
 }
 

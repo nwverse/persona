@@ -77,9 +77,13 @@ sealed interface HubNotice {
 
             if (status.working) {
                 val what = when (status.state) {
+                    "resolving" -> CoreText.of(Key.HubChecking)
+                    "building" -> CoreText.of(Key.HubBuilding)
+                    "backing_up" -> CoreText.of(Key.HubBackingUp)
+                    "applying_backup" -> CoreText.of(Key.HubApplyingBackup)
                     "downloading" -> CoreText.of(Key.HubDownloading)
                     "waiting_idle" -> if (status.busy.isEmpty()) CoreText.of(Key.HubWaitingIdle) else CoreText.of(Key.HubWaitingBusy, status.busy.size)
-                    "restarting" -> CoreText.of(Key.HubRestarting)
+                    "installing", "restarting" -> CoreText.of(Key.HubRestarting)
                     "confirming" -> CoreText.of(Key.HubConfirming)
                     else -> CoreText.plain(status.state)
                 }

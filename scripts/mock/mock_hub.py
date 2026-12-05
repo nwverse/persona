@@ -595,6 +595,8 @@ def metric_latest(mid):
            "disk_used": v["disk"], "disk_total": {"nas": 4000, "studio": 2000}.get(mid, 1000) * GB}
     if mid == "server":
         out["cores"] = [round(min(100, max(1, v["cpu"] + 9 * ((i * 37) % 7 - 3))), 1) for i in range(sys_["cores"])]
+    if mid in machine_alerts.PROBLEMS:  # MOCK_MACHINE_PROBLEMS=1 (#20496)
+        out["problems"] = machine_alerts.PROBLEMS[mid]
     return out
 
 
@@ -609,6 +611,7 @@ def machine_metrics(mid, span, step):
 # (the Machines page's share bar with minimum-width parts). The studio's node is an older one (its usage
 # names no launcher), the NAS is offline (its monitoring stops 3 hours ago, and so does its usage).
 MOCK_TOKENS = os.environ.get("MOCK_TOKENS", "")
+MOCK_BUSY_TODAY = os.environ.get("MOCK_BUSY_TODAY") == "1"
 USAGE_MIX = {  # machine: [(model, launcher, share)]
     "server": [("claude-opus-5-5", "claude", 0.62), ("gpt-5.5", "codex", 0.3), ("claude-haiku-5-5", "claude", 0.08)],
     "macbook": [("claude-opus-5-5", "claude", 0.7), ("claude-sonnet-5-5", "sonnetcc", 0.3)],
@@ -700,6 +703,8 @@ def usage_history_day(day, part=1.0):
     days off, busier lately, cache reads most of it; part: how much of the day has passed (today)."""
     import datetime
     h = int(hashlib.md5(f"day{day.isoformat()}".encode()).hexdigest()[:6], 16) / 0xFFFFFF
+    if MOCK_BUSY_TODAY and day == datetime.date.fromtimestamp(time.time()):
+        h = 0.62  # MOCK_BUSY_TODAY=1: today is a working day, whatever its date draws (shots of today's pace)
     if MOCK_TOKENS == "empty" or h < 0.08:
         return {"in": 0, "cache_write": 0, "cache_read": 0, "out": 0, "req": 0}
     ago = (datetime.date.fromtimestamp(T0) - day).days
@@ -734,11 +739,7 @@ def usage_history_hours(n):
     while t <= now:
         l = time.localtime(t)
         day = datetime.date(l.tm_year, l.tm_mon, l.tm_mday)
-        whole = usage_history_day(day)
-        shape = max(0.0, math.sin(math.pi * (l.tm_hour - 8) / 16)) if 8 <= l.tm_hour <= 24 else 0.03
-        h = int(hashlib.md5(f"hr{t}".encode()).hexdigest()[:6], 16) / 0xFFFFFF
-        f = shape * (0.6 + 0.8 * h) / 11
-        row = {k: int(v * f) for k, v in whole.items()}
+        row = usage_history_hour(t)
         hours.append({"t": t, "date": day.isoformat(), "hour": l.tm_hour, **row})
         for k in total:
             total[k] += row[k]
@@ -754,7 +755,43 @@ def usage_history_hours(n):
     agents = [{"agent": a, **{k: int(v * f) for k, v in total.items()}}
               for a, f in (("claude", 0.62), ("codex", 0.21), ("opencode", 0.08), ("pi", 0.05), ("", 0.04))]
     return {"zone": time.strftime("%Z") or "UTC", "hours": hours, "machines": machines, "agents": agents, "total": total,
-            "stored": True}
+            "stored": True, **({"pace": pace} if (pace := usage_pace(now)) else {})}
+
+
+def usage_history_hour(t):
+    """One hour's made-up tokens (the hour starting at t): its day's, shaped by the hour on the clock."""
+    import datetime
+    import math
+    l = time.localtime(t)
+    whole = usage_history_day(datetime.date(l.tm_year, l.tm_mon, l.tm_mday))
+    shape = max(0.0, math.sin(math.pi * (l.tm_hour - 8) / 16)) if 8 <= l.tm_hour <= 24 else 0.03
+    h = int(hashlib.md5(f"hr{t}".encode()).hexdigest()[:6], 16) / 0xFFFFFF
+    f = shape * (0.6 + 0.8 * h) / 11
+    return {k: int(v * f) for k, v in whole.items()}
+
+
+def usage_pace(now):
+    """The hours' pace (#21788): today so far against the 7 days before it, up to this time of day and whole, by the
+    hour on the clock (the hour under way counts in part); None with nothing used in those days."""
+    lt = time.localtime(now)
+    midnight = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+    into = now - midnight
+    tot = lambda r: r["in"] + r["cache_write"] + r["cache_read"] + r["out"]
+    before = after = 0
+    usual = [0] * 24
+    for d in range(1, 8):
+        start = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday - d, 0, 0, 0, 0, 0, -1))
+        for hr in range(24):
+            v = tot(usage_history_hour(int(start) + hr * 3600))
+            usual[hr] += v
+            part = min(1.0, max(0.0, (into - hr * 3600) / 3600))
+            before += v * part
+            after += v * (1 - part)
+    if before + after == 0:
+        return None
+    today = sum(tot(usage_history_hour(int(midnight) + hr * 3600)) * min(1.0, max(0.0, (into - hr * 3600) / 3600)) for hr in range(24))
+    return {"today": int(today), "usual_by_now": int(before / 7), "usual_day": int((before + after) / 7),
+            "projected": int(today + after / 7), "days": 7, "usual_hours": [int(v / 7) for v in usual]}
 
 
 # Token usage by project (#16530): the calendar's days (usage_history_day) split into made-up projects, each range's
@@ -819,7 +856,72 @@ def usage_projects():
                     for key, kind, group, name, host, _, machines in MOCK_PROJECTS if mock_tokens_total(per[key]) > 0]
         projects.sort(key=lambda x: -mock_tokens_total(x["tokens"]))
         ranges.append({"days": n, "total": total, "projects": projects, "not_split": not_split})
-    return {"zone": time.strftime("%Z") or "UTC", "ranges": ranges, "stored": True}
+    out = {"zone": time.strftime("%Z") or "UTC", "ranges": ranges, "stored": True}
+    if USAGE_MODELS:
+        usage_models(out, days)
+    return out
+
+
+# Token usage by model (#23284): the same days split into made-up models, the work moving from one model to another
+# over the week; the week's five largest named models have a slot (1-5), the rest and "" are Other (0).
+# usage_models_mock.py turns this off for a hub before them (By project alone).
+USAGE_MODELS = True
+MOCK_MODELS = [  # key, share of a day at the week's start, at its end
+    ("claude-opus-5-5", 0.62, 0.36),
+    ("gpt-5.5-codex", 0.14, 0.44),
+    ("claude-sonnet-5-5", 0.11, 0.09),
+    ("claude-haiku-5-5", 0.04, 0.04),
+    ("gemini-3-pro", 0.03, 0.02),
+    ("kimi-k3", 0.02, 0.02),
+    ("glm-5", 0.015, 0.01),
+    ("", 0.025, 0.02),
+]
+
+
+def mock_model_split(tokens, i):
+    """tokens (a day's or an hour's) by model, i: the day of the week, 0 oldest; Codex reads less from the cache."""
+    shares = {k: a + (b - a) * i / 6 for k, a, b in MOCK_MODELS}
+    whole = sum(shares.values())
+    per = {}
+    for k, f in shares.items():
+        t = mock_scaled(tokens, f / whole)
+        if k == "gpt-5.5-codex":
+            moved = int(t["cache_read"] * 0.08)
+            t["cache_read"] -= moved
+            t["in"] += moved
+        per[k] = t
+    return per
+
+
+def usage_models(out, days):
+    """Each range's models, the week's columns by slot and today's hours (#23284), into the projects' answer."""
+    per_day = [mock_model_split(day, i) for i, (_, day) in enumerate(days)]
+    week = {}
+    for per in per_day:
+        for k, t in per.items():
+            week[k] = mock_tokens_total(t) + week.get(k, 0)
+    named = sorted((k for k in week if k and week[k] > 0), key=lambda k: -week[k])
+    slot = {k: i + 1 for i, k in enumerate(named[:5])}
+    for r in out["ranges"]:
+        sums = {}
+        for per in per_day[7 - r["days"]:]:
+            for k, t in per.items():
+                sums[k] = mock_add(sums.get(k, {}), t)
+        all_ = max(1, sum(mock_tokens_total(t) for t in sums.values()))
+        r["models"] = sorted(({"key": k, "slot": slot.get(k, 0), "share": mock_tokens_total(t) / all_, "tokens": t}
+                              for k, t in sums.items() if mock_tokens_total(t) > 0), key=lambda m: -mock_tokens_total(m["tokens"]))
+
+    def by_slot(per):
+        slots = [0] * 6
+        for k, t in per.items():
+            slots[slot.get(k, 0)] += mock_tokens_total(t)
+        return slots
+
+    out["model_days"] = [{"date": date.isoformat(), "slots": by_slot(per)} for (date, _), per in zip(days, per_day)]
+    lt = time.localtime()
+    midnight = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+    out["model_hours"] = [{"t": midnight + hr * 3600, "hour": hr, "slots": by_slot(mock_model_split(usage_history_hour(midnight + hr * 3600), 6))}
+                          for hr in range(lt.tm_hour + 1)]
 
 
 def usage_project_detail(key):
@@ -2214,7 +2316,22 @@ ORIG_STATE = {s["session_id"]: (s["state"], s["status"]) for s in SESSIONS}
 # Just finished rows (#9751) as they started, so /mock/reset brings back a mark a seen took off
 ORIG_JUST_FINISHED = {s["session_id"] for s in SESSIONS if (s.get("work") or {}).get("just_finished")}
 SEEN = []  # session ids marked seen (GET /mock/seen)
-SESSION_CLOSE = {"fail": False, "attempts": [], "closed": [], "interactions": []}
+SESSION_CLOSE = {"fail": False, "occupied": "", "attempts": [], "closed": [], "interactions": []}
+# ?occupied=agent|command|shell: a stopped Agent's terminal holds something else now (#22965, node/close_occupant.go):
+# its close is refused (409 agent_busy, terminal_changed) with what it holds and a close_token; a close that sends that
+# token back as terminal_token closes it.
+SESSION_CLOSE_TOKEN = "mock-close-token-22965"
+SESSION_CLOSE_WORDS = {  # the hub's rpc-errors words (server/internal/i18n/locales)
+    "agent": {"en": "This Agent’s terminal now runs a different Claude Code conversation, “Crash analysis”, so it wasn’t closed.",
+              "zh-Hans": "这个 Agent 的终端里现在是另一个 Claude Code 对话「Crash analysis」，所以没有关闭。",
+              "ja": "この Agent のターミナルでは別の Claude Code の会話「Crash analysis」が動いているため、閉じていません。"},
+    "command": {"en": "This Agent’s terminal is running vim in “api” now, so it wasn’t closed.",
+                "zh-Hans": "这个 Agent 的终端现在正在「api」里运行 vim，所以没有关闭。",
+                "ja": "この Agent のターミナルでは今「api」で vim が動いているため、閉じていません。"},
+    "shell": {"en": "This Agent’s terminal is now an idle command line in “api” that no longer belongs to it, so it wasn’t closed.",
+              "zh-Hans": "这个 Agent 的终端现在是「api」里一个空闲的命令行，已经不属于它了，所以没有关闭。",
+              "ja": "この Agent のターミナルは「api」の空いたコマンドラインになっていて、もうこの Agent のものではないため、閉じていません。"},
+}
 # GET /mock/send-fail?on=1: sends to sessions fail (502) until ?on=0, as MOCK_SEND_FAIL=1 makes them for the whole run.
 SEND_FAIL = {"on": False}
 # Low-distraction mode (#7782): MOCK_LN=1 starts it on; GET /mock/ln?on=0|1 switches it until /mock/reset.
@@ -2224,7 +2341,19 @@ SESSION_DELETED = []
 PINS = {"spaces": ["macbook/weather"], "sessions": []}  # GET / PUT /api/v1/pins: what the Agents list keeps on top
 # GET / PUT /api/v1/agents/display-settings (server/internal/assistant/agents_display.go): both new switches are off by default
 AGENTS_DISPLAY = {"show_botmux": True, "configured": False, "use_herdr_tab_name": False, "sort_by_activity": False, "show_filter": False,
-                  "botmux_owner_union_id": ""}
+                  "botmux_owner_union_id": "", "grouping": "", "sort": "", "row_style": ""}
+# The Agents list's grouping, sort and row style (#18750, #18851) as the hub keeps them: "" while nobody chose one.
+# MOCK_AGENTS_SORT=<word> is a saved sort; MOCK_AGENTS_SORT_BY_ACTIVITY=0|1 a saved older switch, which without a saved
+# sort stands for one: updated on, the default priority off (agentlistviewadapt.OrderOfActivity, #21940).
+AGENTS_SORTS = ("priority", "updated", "structural")
+AGENTS_GROUPINGS = ("repo", "space", "todo", "state", "machine", "app", "recent", "direction")
+AGENTS_ROW_STYLES = ("avatar", "compact", "cards", "list")
+if os.environ.get("MOCK_AGENTS_SORT_BY_ACTIVITY") in ("0", "1"):
+    AGENTS_DISPLAY["sort_by_activity"] = os.environ["MOCK_AGENTS_SORT_BY_ACTIVITY"] == "1"
+    AGENTS_DISPLAY["sort"] = "updated" if AGENTS_DISPLAY["sort_by_activity"] else "priority"
+if os.environ.get("MOCK_AGENTS_SORT") in AGENTS_SORTS:
+    AGENTS_DISPLAY["sort"] = os.environ["MOCK_AGENTS_SORT"]
+    AGENTS_DISPLAY["sort_by_activity"] = AGENTS_DISPLAY["sort"] == "updated"
 # GET /api/v1/agents/botmux-owner-candidates (server/internal/assistant/agents_botmux_owner.go): made-up union_ids only
 BOTMUX_OWNER_CANDIDATES = [{"union_id": "on_0123456789abcdef0123456789abcdef", "bots": 3, "sole": 3, "machines": 1}]
 
@@ -2783,6 +2912,7 @@ SCHEDULE_RAN = []  # what "Run now" started (UI tests read it back at /mock/sche
 ASSISTANT_HUB_NOTES = "代码都在 ~/code 下，平时用 MacBook 开发。\n周报每周五下班前先给我草稿，不要直接发。\n服务器上的 /srv 目录不要动。"
 ASSISTANT_CONFIG = {"machine_id": "server", "launcher": "claude", "timezone": "Asia/Shanghai", "notes": None, "main": ASK1,
                     "main_tasks_quiet": True,  # Notify tasks dispatched from the main chat only in that chat (#1731), on by default
+                    "interject_background": False,  # Follow-up messages while replying (#3278, #23266): queue by default
                     # Every agent Persona starts is a supervised task (#3617), off by default; new Inbox messages on a
                     # supervised task reach its supervisor (#4293), off by default; closed sessions archive themselves
                     # after this many idle days (#3618), 0 is never. Left out with MOCK_LEGACY_HUB.
@@ -2864,6 +2994,7 @@ def assistant_state(space="", archived=False):
                    claude_interactive=cfg["claude_interactive"],
                    start_requested_tasks=cfg["start_requested_tasks"], task_workspace_preference=cfg["task_workspace_preference"],
                    default_permission_mode=cfg["default_permission_mode"],
+                   interject_background=cfg["interject_background"],
                    agent_auto_naming=cfg["agent_auto_naming"], agent_auto_naming_max=cfg["agent_auto_naming_max"],
                    agent_auto_naming_interval_hours=cfg["agent_auto_naming_interval_hours"],
                    **({} if os.environ.get("MOCK_RECENT_TASK_CHATS") == "absent" else {"recent_task_chats": cfg["recent_task_chats"]}))
@@ -2880,6 +3011,8 @@ def assistant_state(space="", archived=False):
     if meeting_transcription_on():
         out.update({k: cfg[k] for k in ("meeting_transcription_default", "meeting_glossary", "meeting_transcription_extension")})
         out["meeting_transcription_ready"] = transcription_ready()
+        # the reminders while a meeting records (#22603; recording_stop_mock.py checks and keeps them)
+        out.update({k: cfg[k] for k in ("meeting_quiet_minutes", "meeting_limit_minutes", "meeting_quiet_auto_end") if k in cfg})
     if MOCK_LEADERS and not space:
         out["leaders"] = MOCK_LEADERS
     return out
@@ -5099,7 +5232,7 @@ def managers_route(h, method, p):
     """GET/POST /api/v1/managers, POST …/{id}/code, PATCH / DELETE …/{id} (hub/managers.go)."""
     if not (p == "/api/v1/managers" or p.startswith("/api/v1/managers/")): return False
     if os.environ.get("MOCK_MANAGERS") == "0":
-        return h.send_json({"error": "not found"}, 404) or True
+        return h.send_json({"error": "not found"}, 404, add_error_code=False) or True
     # As the hub: a manager never installed stays (its code expired: installing in the past) until 7 days after
     # its last code expired, then leaves the roster (db.ManagerInstallKept).
     MANAGERS["list"] = [m for m in MANAGERS["list"] if not m.get("installing") or
@@ -9048,6 +9181,10 @@ if MOCK_TASKS:
             # a model Persona picked: "Edit"'s model field says an empty one keeps it (#2975)
             dict(_ptask("处理 PR #42 的 review 意见", False, "PR #42 在 weather 仓库；review 类的活你常用 Codex。"), model="gpt-5.5")]),
     })
+    # MOCK_TASK_BATCH=1: one reply started three tasks, so their hand-offs are a group (HandoffGroup.tsx, three or more):
+    # plan_mock_1 also starts the release notes.
+    if os.environ.get("MOCK_TASK_BATCH") == "1":
+        TASK_PLANS["plan_mock_1"]["tasks"].append(_ptask("整理发布说明", True, "只读：只看这周合并的 PR。", "todo_task_release"))
 
     def _feed(fid, minutes, kind, ref, body=None):
         return {"id": fid, "conversation": ASK1, "at": ago(minutes=minutes), "kind": kind, "ref": ref, "body": body or {}}
@@ -10325,6 +10462,9 @@ INTERACTION_HISTORY = [  # GET /api/v1/interactions/history: requests already an
      "cwd": "/Users/me/code/blog", "kind": "permission", "created_at": ago(hours=6), "tool_name": "Bash",
      "tool_input": {"command": "npm run build", "description": "构建站点"}, "resolution": "allow", "resolved_at": ago(hours=6)},
 ]
+# Answered cards saying where each was answered (#22663): answered_via_mock.py fills this for MOCK_ANSWERED_VIA=1;
+# GET /api/v1/interactions/history appends it.
+ANSWERED_VIA_HISTORY = []
 INTERACTIONS = [
     {"id": "ix_tests", "machine_id": "macbook", "session_id": TESTS, "session_title": "补齐网络层的单元测试",
      "cwd": "/Users/me/code/weather", "kind": "question", "created_at": ago(minutes=2), "expires_at": later(minutes=28),
@@ -21248,6 +21388,29 @@ def search_card_text(text):
     return _SEARCH_CARD.sub(one, text)
 
 
+_SEARCH_LEADING_CONTEXT = re.compile(r"\s*<persona-context\b([^>]*)>(.*?)</persona-context>", re.S)
+
+
+def search_delivered(text):
+    """A message Persona delivered for someone else (#22046), as prompts.DeliveredSource reads it: a leading
+    message-source block that is not the owner's mark, or another conversation's relay envelope."""
+    at = 0
+    while True:
+        m = _SEARCH_LEADING_CONTEXT.match(text, at)
+        if not m:
+            return False
+        attrs, body = m.group(1), m.group(2).strip()
+        if 'kind="message-source"' in attrs:
+            try:
+                meta = json.loads(body)
+            except ValueError:
+                return False
+            return isinstance(meta, dict) and meta.get("author") != "user" and bool(meta.get("kind"))
+        if 'kind="context"' in attrs and 'title="来自对话「' in attrs and body.startswith("这条消息不是用户本人发的"):  # i18n-ignore: the relay envelope's exact words
+            return True
+        at = m.end()
+
+
 def search_index_text(item):
     """What the manager's index keeps of an item (spec/fixtures/chat-search "index"); None for nothing."""
     if item.get("kind") != "text":
@@ -21256,7 +21419,7 @@ def search_index_text(item):
     if item.get("role") == "assistant":
         text = search_plain(search_card_text(text))
     elif item.get("role") == "user":
-        if item.get("from") or item.get("injected"):
+        if item.get("from") or item.get("injected") or item.get("source") or search_delivered(text):
             return None
         for r in _SEARCH_DROP:
             text = r.sub("", text)
@@ -23452,7 +23615,7 @@ def churn(rounds, ms, steps=1, final=False, inbox=False, waiting=False, real=Fal
 
 # ---------- truth and single changes (ScreenTruthTests, RenderBudgetTests; docs/apple/ios-state.md) ----------
 # GET /mock/truth: what the hub holds now, shaped like the app's probe.agents-list (`states` and `last` by
-# "<machine>/<session>", `asks` the questions about agents): the tests compare the screen with it.
+# "<machine>/<session>", `asks` the questions about agents, `needs_you` the agents that need the user).
 # GET /mock/bump?what=rev|last|needs|ask|resolve: one change, pushed like the real hub (the machine's whole session list,
 # or one interaction): `rev` a working agent's transcript grew (rev, updated_at: most real pushes), `last` its last line, `needs` a working agent starts needing the user, `ask` a
 # question comes for an agent, `resolve` it is answered. Returns what changed. /mock/reset undoes them.
@@ -23462,10 +23625,15 @@ BUMPED = {"asks": [], "n": 0}
 def truth():
     agents = [s for s in out_by_machine(all_sessions()) if not s.get("assistant")]
     keys = {s["session_id"]: s["machine_id"] + "/" + s["session_id"] for s in agents}
+    interactions = mock_interactions()
+    asking = {(ix.get("machine_id"), ix["session_id"]) for ix in interactions}
     return {"states": {keys[s["session_id"]]: s["state"] for s in agents},
             "last": {keys[s["session_id"]]: s.get("last_text") or "" for s in agents},
             # What GET /api/v1/interactions serves (the expanded inbox too), not only INTERACTIONS: the app shows those.
-            "asks": sorted(ix["id"] for ix in mock_interactions() if ix["session_id"] in keys),
+            "asks": sorted(ix["id"] for ix in interactions if ix["session_id"] in keys),
+            # The badge counts each Agent once, including terminal waits without a card (#22027).
+            "needs_you": sorted(s["machine_id"] + "/" + s["session_id"] for s in agents
+                                if s["state"] == "needs_you" or (s["machine_id"], s["session_id"]) in asking),
             "titles": {keys[s["session_id"]]: s.get("title") or "" for s in agents}}
 
 
@@ -26539,6 +26707,7 @@ VOICE_VOICES = {
 # What --help lists after the options.
 MOCK_HELP = [
     "MOCK_TURN_USAGE=1|multi|unpriced  What a finished exchange cost, after the reply's time: \"菜谱搜索按用时排序\" on Opus 5.5 (1), with a Sonnet 5.5 subagent (multi), or on Haiku 5.5 without a price (unpriced: its tokens); the main conversation's last exchange the same (#5426)",
+    "MOCK_BUSY_TODAY=1  Today a working day in the token history whatever its date draws, so usage/hours' pace (#21788) and the Resources page's first card have a today to show",
     "MOCK_CF_ACCESS=<client id>:<client secret>  The hub behind Cloudflare Access: /api/ requests without those two CF-Access-Client-* headers get a 302 to an Access login (no token) or Access's 403 page (wrong token) (#3502)",
     "MOCK_TODO_PROJECTS=1  To-dos filed under the example knowledge-base projects (#7077: the detail's Project, Group By › Project)",
     "MOCK_TODO_SEEN_OPEN=1  (with MOCK_TODO_LIST) One more to-do: its Agent finished a turn the owner has seen, and nobody closed it (Check and close, #19378)",
@@ -27388,7 +27557,7 @@ class H(BaseHTTPRequestHandler):
         if p == "/api/v1/fleet":
             return self.send_json({"fleet": mock_fleet() if MOCK_FLEET else {"phase": "", "needsYou": 0, "working": 0, "unread": 0, "items": []}})
         if p == "/api/v1/interactions/history":
-            return self.send_json({"interactions": out_by_machine(INTERACTION_HISTORY) + delegate_history(q)})
+            return self.send_json({"interactions": out_by_machine(INTERACTION_HISTORY) + delegate_history(q) + ANSWERED_VIA_HISTORY})
         if p == "/mock/delegate": return self.send_json(*mock_delegate(q))
         if p == "/mock/reanswered": return self.send_json({"reanswered": REANSWERED})
         if p == "/mock/resolved": return self.send_json({"resolved": RESOLVED})
@@ -27478,7 +27647,7 @@ class H(BaseHTTPRequestHandler):
                            for x in SESSIONS]
             del RECONNECTS[:], STARTED[:], SEEN[:], PLAN_START_LOG[:]
             INTERACTIONS.extend(SESSION_CLOSE["interactions"])
-            SESSION_CLOSE.update(fail=False, attempts=[], closed=[], interactions=[])
+            SESSION_CLOSE.update(fail=False, occupied="", attempts=[], closed=[], interactions=[])
             SESSIONS.extend(SESSION_DELETED); del SESSION_DELETED[:]
             ARCHIVE_CLOSE["mode"] = os.environ.get("MOCK_ARCHIVE_CLOSE", "")
             reset_agent_archives()  # MOCK_AGENT_ARCHIVES: the two archived agents again, the rest back in the list as they were
@@ -27518,7 +27687,8 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"ok": True})
         if p == "/mock/session_close":
             if "fail" in q: SESSION_CLOSE["fail"] = q["fail"][0] == "1"
-            return self.send_json({k: SESSION_CLOSE[k] for k in ("fail", "attempts", "closed")})
+            if "occupied" in q: SESSION_CLOSE["occupied"] = q["occupied"][0] if q["occupied"][0] in SESSION_CLOSE_WORDS else ""
+            return self.send_json({k: SESSION_CLOSE[k] for k in ("fail", "occupied", "attempts", "closed")})
         if p == "/mock/subagent-step" and os.environ.get("MOCK_SUBAGENT_CARDS") == "1":
             return self.send_json(subagent_step())
         if p == "/mock/monitor_event":
@@ -29616,6 +29786,17 @@ class H(BaseHTTPRequestHandler):
             if SESSION_CLOSE["fail"]: return self.send_json({"error": "节点离线，停止失败，标签已保留"}, 503)
             s = next((s for s in SESSIONS if s["machine_id"] == mid and s["session_id"] == sid), None)
             if s is None: return self.send_json({"error": "没有这个 Agent"}, 404)
+            occupied = SESSION_CLOSE["occupied"]
+            if occupied and json.loads(self.last_body or b"{}").get("terminal_token") != SESSION_CLOSE_TOKEN:
+                refusal = {"error": SESSION_CLOSE_WORDS[occupied][cron_lang(self.headers.get("Accept-Language"))],
+                           "code": "agent_busy", "delivered": "none", "reason": "terminal_changed", "occupant": occupied,
+                           "folder": "api", "close_token": SESSION_CLOSE_TOKEN}
+                if occupied == "agent":
+                    refusal.update(program="Claude Code", title="Crash analysis", working=False,
+                                   occupant_session_id="0d000000-0000-4000-8000-000000022965")
+                elif occupied == "command":
+                    refusal["program"] = "vim"
+                return self.send_json(refusal, 409)
             s.update(state="offline", status="offline")
             SESSION_CLOSE["closed"].append(key)
             ended = [x for x in INTERACTIONS if x["machine_id"] == mid and x["session_id"] == sid]
@@ -29661,8 +29842,15 @@ class H(BaseHTTPRequestHandler):
         if p == "/api/v1/agents/display-settings" and self.command == "PUT":  # exactly one boolean per request
             body = json.loads(self.last_body or b"{}")
             sent = [k for k in ("show_botmux", "use_herdr_tab_name", "sort_by_activity", "show_filter") if isinstance(body.get(k), bool)]
-            if isinstance(body.get("botmux_owner_union_id"), str): sent.append("botmux_owner_union_id")
+            sent += [k for k in ("botmux_owner_union_id", "grouping", "sort", "row_style") if isinstance(body.get(k), str)]
             if len(sent) != 1: return self.send_json({"error": "send exactly one switch"}, 400)
+            words = {"grouping": AGENTS_GROUPINGS, "sort": AGENTS_SORTS, "row_style": AGENTS_ROW_STYLES}.get(sent[0])
+            if words is not None and body[sent[0]] not in words:
+                return self.send_json({"error": f"{sent[0]} must be one of {', '.join(words)}"}, 400)
+            if sent[0] in ("sort", "sort_by_activity"):  # saved together: the switch on is updated, off the default priority
+                sort = body["sort"] if sent[0] == "sort" else ("updated" if body["sort_by_activity"] else "priority")
+                AGENTS_DISPLAY["sort"], AGENTS_DISPLAY["sort_by_activity"] = sort, sort == "updated"
+                return self.send_json(AGENTS_DISPLAY)
             if sent[0] == "botmux_owner_union_id":
                 owner = body["botmux_owner_union_id"].strip()
                 if owner and not re.fullmatch(r"on_[A-Za-z0-9_-]{1,125}", owner):
@@ -29798,6 +29986,8 @@ class H(BaseHTTPRequestHandler):
                 ASSISTANT_CONFIG["main"] = "" if body["main"] == "-" else body["main"]
             if isinstance(body.get("main_tasks_quiet"), bool):
                 ASSISTANT_CONFIG["main_tasks_quiet"] = body["main_tasks_quiet"]
+            if isinstance(body.get("interject_background"), bool) and not os.environ.get("MOCK_LEGACY_HUB"):
+                ASSISTANT_CONFIG["interject_background"] = body["interject_background"]
             if isinstance(body.get("recent_task_chats"), bool) and not os.environ.get("MOCK_LEGACY_HUB") \
                     and os.environ.get("MOCK_RECENT_TASK_CHATS") != "absent":
                 ASSISTANT_CONFIG["recent_task_chats"] = body["recent_task_chats"]
@@ -32077,6 +32267,91 @@ if os.environ.get("MOCK_EXTENSION_NOTIFICATIONS") == "1" and EXTENSIONS_API:
     def plugins_route(handler, p, body):
         if _extension_notifications.route(handler, p, body): return True
         return _plugins_route_without_notifications(handler, p, body)
+
+
+# ---------- MOCK_NOTIFICATIONS: the assistant's notification log (GET /api/v1/assistant/notifications, #22037) ----------
+# MOCK_NOTIFICATIONS=1: a log like a hub with a few daily scheduled tasks: runs synthesized from the run log, a pushed
+# result, a failed run and a main-chat reminder. Each starts as the hub's startingAck has it since #22089: a scheduled
+# task's record unhandled only when its run failed, a reminder (notify_user) always; the rest handled at its own time.
+# =raw-titles: the titles as a hub before #22037 wrote them (the task conversation's prompt, the main chat's directory
+# name "assistant").
+MOCK_HELP.append("MOCK_NOTIFICATIONS=1|raw-titles  The Inbox's History tab lists scheduled-task runs, a pushed result, a failed run and a main-chat reminder (#22037), unhandled only for the failed run and the reminder (#22089); raw-titles: conversation titles as hubs before #22037 sent them")
+if os.environ.get("MOCK_NOTIFICATIONS"):
+    _notification_acks = {}
+    _plugins_route_without_assistant_notifications = plugins_route
+
+    def _assistant_notifications():
+        raw = os.environ.get("MOCK_NOTIFICATIONS") == "raw-titles"
+        now = datetime.now(timezone.utc)
+        machine, main = ASSISTANT_CONFIG["machine_id"], ASSISTANT_CONFIG["main"]
+
+        def at(hours):
+            return (now - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def task_chat(name, prompt):
+            return f"⏰ {name}（定时任务）{prompt}" if raw else name  # i18n-ignore: a task conversation's title as the hub sends it
+
+        tasks = [("r101", "晚间回顾", "把今天的日程、待办和消息整理成一页，先说要我做的", 3),  # i18n-ignore: mock data
+                 ("r102", "早报", "给我今天的早报，一屏以内，先说天气和第一个会", 9),  # i18n-ignore: mock data
+                 ("r103", "周报整理", "每周一把上周的提交和会议整理成周报草稿", 19),  # i18n-ignore: mock data
+                 ("r104", "晚间回顾", "把今天的日程、待办和消息整理成一页，先说要我做的", 27)]  # i18n-ignore: mock data
+        out = []
+        for run, name, prompt, hours in tasks:
+            out.append({"id": "run:" + run, "kind": "routine_push", "source": "schedule_run", "title": name, "at": at(hours),
+                        "machine_id": machine, "session_id": "task-" + run, "conversation_title": task_chat(name, prompt),
+                        "task_id": "task-" + run, "task_title": name, "run_id": run, "run_status": "ok"})
+        out.append({"id": "ntf_mock_result", "kind": "routine_push", "source": "routine_done", "title": "今天 3 件事做完，明天 2 个会",  # i18n-ignore: mock data
+                    "body": "明早 9:30 的评审要你先看一眼草稿。", "at": at(26), "machine_id": machine, "session_id": "task-r104",  # i18n-ignore: mock data
+                    "conversation_title": task_chat("晚间回顾", tasks[0][2]), "task_id": "task-r104", "task_title": "晚间回顾",  # i18n-ignore: mock data
+                    "run_id": "r104", "run_status": "ok"})
+        out.append({"id": "ntf_mock_flight", "kind": "notify_user", "source": "notify_user", "title": "航班出发提醒",  # i18n-ignore: mock data
+                    "body": "16:40 起飞，现在出发正好。", "at": at(30), "machine_id": machine, "session_id": main,  # i18n-ignore: mock data
+                    "conversation_title": "assistant" if raw else "主对话"})  # i18n-ignore: as the hub names the main chat
+        out.append({"id": "run:r105", "kind": "routine_push", "source": "schedule_run", "title": "周报整理", "at": at(43),  # i18n-ignore: mock data
+                    "body": "读不到日历：授权过期了，重新登录后下次按时再跑。", "machine_id": machine, "session_id": "task-r105",  # i18n-ignore: mock data
+                    "conversation_title": task_chat("周报整理", tasks[2][2]), "task_id": "task-r105", "task_title": "周报整理",  # i18n-ignore: mock data
+                    "run_id": "r105", "run_status": "failed"})
+        for rec in out:
+            if rec["id"] in _notification_acks:  # the owner's own mark: a time when handled, None when reopened
+                handled = _notification_acks[rec["id"]]
+            else:  # the hub's startingAck (#22089); the mock's records never fail delivery or ask the owner
+                handled = None if rec["kind"] != "routine_push" or rec.get("run_status") == "failed" else rec["at"]
+            rec["ack"] = {"state": "handled", "at": handled} if handled else {"state": "unhandled"}
+        return out
+
+    def plugins_route(handler, p, body):
+        if p == "/api/v1/assistant/notifications" and body is None:
+            return handler.send_json({"notifications": _assistant_notifications()}) or True
+        if p.startswith("/api/v1/assistant/notifications/") and p.endswith("/ack") and body is not None:
+            nid = unquote(p[len("/api/v1/assistant/notifications/"):-len("/ack")])
+            state = (json.loads(body or b"{}") or {}).get("state") or "handled"
+            if state == "handled":
+                _notification_acks[nid] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            else:
+                _notification_acks[nid] = None
+            rec = next((r for r in _assistant_notifications() if r["id"] == nid), None)
+            if rec is None:
+                return handler.send_json({"error": "notification not found"}, 404) or True
+            return handler.send_json({"notification": rec}) or True
+        return _plugins_route_without_assistant_notifications(handler, p, body)
+
+
+# MOCK_CONVERSATION_TOPICS=1: the hub offers Conversation Topics and every assistant conversation has five topics that
+# need the owner (GET /api/v1/assistant/conversations/{id}/topics): a conversation where the review has something.
+MOCK_HELP.append("MOCK_CONVERSATION_TOPICS=1  Every assistant conversation's Conversation Topics board has 5 topics that need action (#22037)")
+if os.environ.get("MOCK_CONVERSATION_TOPICS") == "1":
+    _features_without_conversation_topics = features
+    _plugins_route_without_conversation_topics = plugins_route
+
+    def features():
+        return _features_without_conversation_topics() + ["conversation_topics"]
+
+    def plugins_route(handler, p, body):
+        if body is None and p.startswith("/api/v1/assistant/conversations/") and p.endswith("/topics"):
+            board = {"logical_conversation_id": unquote(p.split("/")[5]), "version": 1, "freshness": "fresh", "persistent": True,
+                     "counts": {"needs_action": 5, "handed_off": 0, "resolved": 0, "total": 5}, "topics": []}
+            return handler.send_json({"capability": "available", "board": board}) or True
+        return _plugins_route_without_conversation_topics(handler, p, body)
 
 
 # ---------- MOCK_EXTENSION_AUTH: CLI tools and sign-in (docs/extensions/extensions.md "Command-line programs (tools)" "Sign-in (auth)", #4507) ----------

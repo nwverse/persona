@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_repo_pr
+
 package assistant
 
 import (
@@ -409,8 +411,8 @@ func TestVisualEvidenceDecisionCardEndToEndAllLocales(t *testing.T) {
 			}
 			q, _ := listed["question"].(string)
 			for _, want := range []string{"LCP (p95)", "https://preview.example.com/staging", "Overview (pre-uploaded)"} {
-				if !strings.Contains(q, want) {
-					t.Errorf("todoAsk.question missing visual plain summary %q:\n%s", want, q)
+				if head, _ := listed["headline"].(string); !strings.Contains(q, want) || head == "" || strings.Contains(head, want) || listed["detail"] != nil {
+					t.Errorf("todoAsk question %q, headline %q, detail %v: want visual plain summary %q in the question alone (#23229)", q, head, listed["detail"], want)
 				}
 			}
 		})
@@ -706,13 +708,15 @@ func TestVisualEvidencePostAskPreparedNoDataRace(t *testing.T) {
 	needsLarkLayer(t)
 	pngBytes := visualTestPNG(t)
 
-	s, f, todo, _, _ := conclusionService(t, true)
-	gh := &uploadGateHub{
-		fakeHub: f,
-		entered: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	setHub(s, gh)
+	var gh *uploadGateHub
+	s, _, todo, _, _ := conclusionServiceWithHub(t, nil, true, func(f *fakeHub) Hub {
+		gh = &uploadGateHub{
+			fakeHub: f,
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		return gh
+	})
 
 	root := t.TempDir()
 	s.visualEvidenceRoot = root
@@ -1062,10 +1066,12 @@ func TestVisualEvidenceValidationAndSecurityNegativeCases(t *testing.T) {
 			visualEvidenceTotalTimeout = prevTotal
 		})
 
-		s, f, todo, posts, _ := conclusionService(t, false)
+		var th *uploadTimeoutHub
+		s, f, todo, posts, _ := conclusionServiceWithHub(t, nil, false, func(f *fakeHub) Hub {
+			th = &uploadTimeoutHub{fakeHub: f}
+			return th
+		})
 		f.setLocale(string(i18n.En))
-		th := &uploadTimeoutHub{fakeHub: f}
-		setHub(s, th)
 
 		root := t.TempDir()
 		s.visualEvidenceRoot = root

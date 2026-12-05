@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -34,12 +36,6 @@ func (c *wakeChat) add(msgs ...connector.ThreadMessage) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.page.Messages = append(c.page.Messages, msgs...)
-}
-
-func (c *wakeChat) readCount() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.reads)
 }
 
 // answer makes f read the chat from c.

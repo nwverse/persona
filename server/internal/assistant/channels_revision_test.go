@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
@@ -103,7 +105,6 @@ func TestChannelRevisionStableAcrossLocaleAndStorageOrder(t *testing.T) {
 	st := &memStore{}
 	st.setRawSetting(channelsKey, []byte(`{"examplechat":{"target":{"kind":"main","title":"Old title"},"features":{"asks":false,"pushes":true}}}`))
 	s := newServiceOn(t, f, st)
-	setIntegrationsV2(t, s, true)
 	var english channel.Detail
 	get(s, "/api/v1/channels/examplechat", "en", &english)
 	if english.Revision == "" || english.ThreadMode != channel.ThreadModePerTopic || len(english.Features) == 0 {
@@ -113,7 +114,6 @@ func TestChannelRevisionStableAcrossLocaleAndStorageOrder(t *testing.T) {
 	// Reload the same saved routing with the features in a different order and different display data.
 	st.setRawSetting(channelsKey, []byte(`{"examplechat":{"features":{"pushes":true,"asks":false},"target":{"title":"New title","kind":"main"},"recent":[{"machine_id":"machine","session_id":"conversation"}]}}`))
 	reloaded := newServiceOn(t, f, st)
-	setIntegrationsV2(t, reloaded, false)
 	var japanese channel.Detail
 	get(reloaded, "/api/v1/channels/examplechat", "ja", &japanese)
 	var list struct {
@@ -123,9 +123,9 @@ func TestChannelRevisionStableAcrossLocaleAndStorageOrder(t *testing.T) {
 	if japanese.Revision != english.Revision || len(list.Channels) != 1 || list.Channels[0].Revision != english.Revision {
 		t.Fatalf("revision differed across list/detail, language or reload: en=%q ja=%q list=%+v", english.Revision, japanese.Revision, list.Channels)
 	}
-	if japanese.ThreadMode != channel.ThreadModeChannelDefault || len(japanese.Features) == 0 ||
+	if japanese.ThreadMode != channel.ThreadModePerTopic || len(japanese.Features) == 0 ||
 		japanese.Features[0].Title == english.Features[0].Title || len(japanese.Conversations) != 1 {
-		t.Fatalf("fixture did not vary the routing suggestion, feature labels and recent conversations: %+v", japanese)
+		t.Fatalf("reload changed the routing suggestion or missed localized labels or recent conversations: %+v", japanese)
 	}
 }
 
@@ -361,7 +361,7 @@ func TestChannelRevisionSeparatesSavedAndEffectiveRouting(t *testing.T) {
 			"target_overrides": map[string]*channel.TargetOverride{},
 		}, nil
 	})
-	setIntegrationsV2(t, s, true)
+	seedIntegrationsV2Preference(t, s, false)
 	const path = "/api/v1/channels/examplechat"
 	before := getChannelDetail(t, s, "examplechat")
 	saved := channelUpdateDetail(t, channelAPIRequest(t, s, http.MethodPut, path, "full",
@@ -382,29 +382,4 @@ func TestChannelRevisionSeparatesSavedAndEffectiveRouting(t *testing.T) {
 	if current.TargetOverride == nil || current.TargetOverride.Mode != saved.TargetOverride.Mode {
 		t.Fatalf("GET effective route = %+v, PUT effective route = %+v", current.TargetOverride, saved.TargetOverride)
 	}
-	setIntegrationsV2(t, s, false)
-	current = getChannelDetail(t, s, "examplechat")
-	assertSaved(current)
-	if current.TargetOverride != nil {
-		t.Fatalf("Labs off with no transport override returned %+v", current.TargetOverride)
-	}
-}
-
-func assertChannelUpdateStatus(t *testing.T, rec *httptest.ResponseRecorder, status int, code string) {
-	t.Helper()
-	var out struct {
-		Code string `json:"code"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); rec.Code != status || err != nil || out.Code != code {
-		t.Fatalf("PUT = %d %s (decode: %v), want %d %s", rec.Code, rec.Body, err, status, code)
-	}
-}
-
-func channelUpdateDetail(t *testing.T, rec *httptest.ResponseRecorder) channel.Detail {
-	t.Helper()
-	var out channel.Detail
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); rec.Code != http.StatusOK || err != nil || out.Revision == "" {
-		t.Fatalf("PUT = %d %s (decode: %v), want a detail with revision", rec.Code, rec.Body, err)
-	}
-	return out
 }

@@ -10,6 +10,7 @@ import { lazyPage } from "../../lib/lazy-page";
 import { reloadCardChunk } from "../../lib/card-chunk-reload";
 import { mergeRefs } from "../../lib/tap-guard";
 import { delegateLines, isDelegating, recommendedLabels, type DelegatedAnswer } from "../../lib/delegate";
+import { timeMs } from "../../lib/times";
 import { supervisorHeld } from "../../lib/supervisor-held";
 import { Choice, DigitHint } from "./Choice";
 import { BUSY_MOTION, spinStyle } from "../../lib/busy-motion";
@@ -18,7 +19,7 @@ import { isSessionReview } from "../../lib/types";
 import type { Interaction } from "../../lib/types";
 import type { TurnAsk } from "../../lib/turn-asks";
 import { answerLines } from "../../lib/answered";
-import { answerBlock, sessionTitle } from "../../lib/format";
+import { answerBlock } from "../../lib/format";
 import { modeTitle, PERMISSION_MODES } from "../../lib/session-actions";
 import { interactionAsk } from "../../lib/inbox";
 import { plainMarkdown } from "../../lib/plain-markdown";
@@ -28,28 +29,33 @@ import { RecommendedTag } from "../../ui/RecommendedTag";
 import { dropAnswered, getSession, useStore, type AnsweredCard as Answered } from "../../lib/store";
 import { useChildRow } from "../../lib/use-child-sessions";
 import { isSide } from "../../lib/side-fold";
-import { Button, Collapse, cx, EASE, Kbd, Loading, Menu, SECRET_INPUT, toast, useMenu } from "../../ui/atoms";
+import { Button, Collapse, cx, EASE, IconButton, Kbd, Loading, Menu, SECRET_INPUT, toast, useMenu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { Markdown } from "../../ui/Markdown";
 import { ANSWERED_LIST_MAX, cardFold, cardLine, nextWaiting, PLAN_MAX, showsAnswered } from "./dock";
 import { useCardCut } from "./card-cut";
+import { FoldRow } from "./FoldRow";
 import { answeredShown, answeredTally, keptAnswers, latestAnswer, nextRun, runPosition, tallyDetail, answeredHideAt } from "./card-stack";
 import { ScrollFold } from "./fold-scroll";
 import { agentName, sessionAgent } from "../../lib/agent-kind";
 import { conversationRoute } from "../../lib/conversation-page";
 import { cardState, requestRoute } from "../../lib/card-focus";
+import { useDirectionName } from "../../lib/direction-names";
+import { displayInteractionTitle, resolveInteractionFallbackTitle } from "../../lib/interaction-title";
+import { sameManager } from "../../lib/manager-choice";
 import { href, navigate, onLinkClick, type Route } from "../../lib/router";
 import { t } from "../../i18n";
 import { StatusMark } from "../../ui/StatusMark";
 import { InteractionMarks, ModuleCard, useCardRenderer } from "../../core/ChatSlots";
 import { useComposition } from "../../lib/ime";
 import { ErrorNotice } from "../../ui/ErrorNotice";
-import { reportBoundary } from "../../lib/error-reports";
+import { reportBoundary } from "../../lib/error-hook";
 import { isChunkError } from "../PageBoundary";
 import { useChatCardTapGuard, useChatTapGuardView } from "./card-tap-guard";
 import { decisionKey } from "../../lib/decision-pager";
+import { isConversationReplyCard } from "../../lib/decision-details";
 import { ApprovalHostChat } from "./chat-context";
-import { DecisionCardContext } from "./decision-card";
+import { DecisionCardContext, useDecisionEditor } from "./decision-card";
 import { underCard } from "./under-card";
 
 /** Answers a card: the chat's cards and the overview's quick answers (Home, #4090) send through this. */
@@ -135,7 +141,7 @@ const StackCount = createContext(0);
  *  which opens them all; opened, "Show first only" in the same place, which folds them back. */
 const QueueSlot = createContext<{ position: number; total: number; open: boolean; onToggle: () => void } | null>(null);
 
-export function Card({ title, titleContent, kicker, onDismiss, skip, busy, children, footer, looking = false, cardKeys, tapGuard, previewWhenTitleHidden }: { title: string; titleContent?: React.ReactNode; kicker: string; onDismiss?: () => void; skip?: { run: () => void; error?: string }; busy?: boolean; children: React.ReactNode; footer: React.ReactNode; looking?: boolean; cardKeys?: CardKeys; tapGuard?: { ref: RefObject<HTMLDivElement | null> }; previewWhenTitleHidden?: boolean }) {
+export function Card({ title, titleContent, subtitle, subtitleRole, kicker, onDismiss, headerHandBack = false, skip, busy, children, footer, looking = false, compact = false, dotTone = "warm", cardKeys, tapGuard, previewWhenTitleHidden }: { title: string; titleContent?: React.ReactNode; subtitle?: React.ReactNode; subtitleRole?: "status"; kicker: string; onDismiss?: () => void; headerHandBack?: boolean; skip?: { run: () => void; error?: string }; busy?: boolean; children: React.ReactNode; footer: React.ReactNode; looking?: boolean; compact?: boolean; dotTone?: "warm" | "needs"; cardKeys?: CardKeys; tapGuard?: { ref: RefObject<HTMLDivElement | null> }; previewWhenTitleHidden?: boolean }) {
   const marks = useContext(CardMarks);
   const sending = useContext(SendingAnswer);
   const from = useContext(AskedFrom);
@@ -165,6 +171,10 @@ export function Card({ title, titleContent, kicker, onDismiss, skip, busy, child
   const queue = useContext(QueueSlot);
   const decision = useContext(DecisionCardContext);
   const noSkip = decision?.skipHint;
+  const bottomHandBack = !decision || (decision.task && decision.interaction.kind === "question");
+  const decisionHandBack = Boolean(decision) && !skip && !bottomHandBack;
+  const handBackInHeader = headerHandBack && !compact && Boolean(onDismiss) && (bottomHandBack || decisionHandBack);
+  const handBackHint = handBackInHeader ? t("chat-interactions.hand_back_hint") : undefined;
   // Hand back leaves the request to the computer's terminal.
   const handBack = onDismiss && (
     <button
@@ -173,71 +183,137 @@ export function Card({ title, titleContent, kicker, onDismiss, skip, busy, child
       onClick={onDismiss}
       disabled={busy}
       data-card-answer
-      className="touch-hit -ml-1.5 rounded-[6px] px-1.5 py-0.5 text-[12px] font-medium whitespace-nowrap text-ink-3 transition-colors enabled:hover:bg-hover enabled:hover:text-ink disabled:opacity-40"
+      title={handBackHint}
+      aria-description={handBackHint}
+      className={handBackInHeader
+        ? "touch-hit inline-flex shrink-0 items-center gap-1.5 rounded-control px-2 py-1 text-[length:var(--chat-secondary)] leading-snug whitespace-nowrap text-ink-3 enabled:hover:bg-hover enabled:hover:text-ink-2 disabled:opacity-40"
+        : "touch-hit -ml-1.5 rounded-[6px] px-1.5 py-0.5 text-[12px] font-medium whitespace-nowrap text-ink-3 transition-colors enabled:hover:bg-hover enabled:hover:text-ink disabled:opacity-40"}
     >
+      {handBackInHeader && <Icon name="monitor" size={14} className="shrink-0" />}
       {t("chat-interactions.hand_back")}
     </button>
   );
-  const bottomHandBack = !decision || (decision.task && decision.interaction.kind === "question");
-  const decisionHandBack = Boolean(decision) && !skip && !bottomHandBack;
+  const handBackInDecisionActions = decisionHandBack && !handBackInHeader;
+  const hasDecisionActions = Boolean(decision && (decision.navigation || (handBackInDecisionActions && handBack) || skip || noSkip));
+  const dotClass = dotTone === "warm" ? "bg-attention" : "bg-status-needs";
+  const kickerLine = (
+    <div className={cx("flex min-w-0 items-center gap-1.5 text-[11px] font-medium", !handBackInHeader && "mb-0.5", looking ? "text-ink-3" : "text-status-needs-ink")}>
+      <StatusMark state={looking ? "working" : "needs_you"} size="sm" label={false} />
+      {kicker}
+      {marks}
+    </div>
+  );
+  const headerControls = (
+    <>
+      {stack > 1 && (
+        <span data-chat-cards-count className="flex shrink-0 items-center gap-1 text-xs whitespace-nowrap text-ink-2">
+          {t("chat-interactions.pending", { count: stack })}
+          <Icon name="arrowDown" size={12} stroke={2.2} className="text-ink-3" />
+        </span>
+      )}
+      {/* The queue chip opens or folds the cards waiting behind this one. */}
+      {queue && (
+        <button
+          type="button"
+          data-chat-cards-position
+          onClick={queue.onToggle}
+          aria-expanded={queue.open}
+          aria-label={queue.open ? t("chat-interactions.first_only") : t("chat-interactions.queue_position_label", { position: queue.position, total: queue.total })}
+          title={queue.open ? undefined : t("chat-interactions.queue_show_all")}
+          className="touch-hit shrink-0 rounded-full bg-inset px-2 py-0.5 text-submeta font-medium whitespace-nowrap text-ink-2 tabular-nums shadow-hairline transition-colors hover:text-ink"
+        >
+          {queue.open ? t("chat-interactions.first_only") : t("chat-interactions.queue_position", { position: queue.position, total: queue.total })}
+        </button>
+      )}
+      {decision?.onCollapse && (
+        <IconButton
+          icon="chevron"
+          label={t("chat-interactions.decision_collapse")}
+          onClick={decision.onCollapse}
+          size={28}
+          iconSize={15}
+          className="-mt-1 -mr-1.5"
+        />
+      )}
+    </>
+  );
   return (
     <div {...(cardKeys?.root ?? { tabIndex: -1 })} ref={tapGuard ? mergeRefs(tapGuard.ref, cardKeys?.root?.ref) : cardKeys?.root?.ref} data-pending-card aria-label={title} className="shrink-0 overflow-clip rounded-card bg-surface shadow-card outline-none focus-visible:ring-2 focus-visible:ring-accent" style={{ animation: `fade-up 350ms ${EASE} both` }}>
-      <div className="px-3.5 pt-3 pb-2.5">
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <div className={cx("mb-0.5 flex items-center gap-1.5 text-[11px] font-medium", looking ? "text-ink-3" : "text-status-needs-ink")}>
-              <StatusMark state={looking ? "working" : "needs_you"} size="sm" label={false} />
-              {kicker}
-              {marks}
-            </div>
-            <div ref={head} className="text-[13.5px] font-medium text-ink">{titleContent ?? title}</div>
+      <div className={compact ? "px-3.5 pt-3 pb-2" : "px-3.5 pt-3 pb-2.5"}>
+        <div className="flex items-start justify-between gap-2.5">
+          <div className="min-w-0 flex-1">
+            {compact ? (
+              <>
+                <div ref={head} className="flex items-center gap-2 text-[14px] font-medium leading-snug text-ink">
+                  <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", dotClass)} />
+                  <span className="min-w-0">{titleContent ?? title}</span>
+                  {marks}
+                </div>
+                {subtitle && (
+                  <p role={subtitleRole} className="mt-0.5 pl-3.5 text-label leading-snug text-ink-2">
+                    {subtitle}
+                  </p>
+                )}
+              </>
+            ) : (
+              <>
+                {handBackInHeader ? (
+                  <div data-card-kicker-row className="mb-0.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                    {kickerLine}
+                    <div className="ml-auto flex flex-wrap items-center justify-end gap-x-2 gap-y-1">
+                      {headerControls}
+                      {handBack}
+                    </div>
+                  </div>
+                ) : kickerLine}
+                <div ref={head} className="text-[13.5px] font-medium text-ink">{titleContent ?? title}</div>
+              </>
+            )}
           </div>
-          {stack > 1 && (
-            <span data-chat-cards-count className="flex shrink-0 items-center gap-1 text-xs whitespace-nowrap text-ink-2">
-              {t("chat-interactions.pending", { count: stack })}
-              <Icon name="arrowDown" size={12} stroke={2.2} className="text-ink-3" />
-            </span>
-          )}
-          {/* folded, where this card stands among those waiting, which opens them all; opened, "Show first only" in the same
-              place (never an answer: the tap guard leaves it alone, and the card's keys do not take it) */}
-          {queue && (
-            <button
-              type="button"
-              data-chat-cards-position
-              onClick={queue.onToggle}
-              aria-expanded={queue.open}
-              aria-label={queue.open ? t("chat-interactions.first_only") : t("chat-interactions.queue_position_label", { position: queue.position, total: queue.total })}
-              title={queue.open ? undefined : t("chat-interactions.queue_show_all")}
-              className="touch-hit shrink-0 rounded-full bg-inset px-2 py-0.5 text-submeta font-medium whitespace-nowrap text-ink-2 tabular-nums shadow-hairline transition-colors hover:text-ink"
-            >
-              {queue.open ? t("chat-interactions.first_only") : t("chat-interactions.queue_position", { position: queue.position, total: queue.total })}
-            </button>
-          )}
+          {!handBackInHeader && <div className="flex shrink-0 items-center gap-1.5">{headerControls}</div>}
         </div>
-        {decision && (
+        {hasDecisionActions && decision && (
           <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-label text-ink-2" data-decision-actions>
             {decision.navigation}
-            {decisionHandBack && handBack}
+            {handBackInDecisionActions && handBack}
             {skip && <button type="button" data-card-answer="" disabled={busy}
               onClick={skip.run} className="touch-hit enabled:hover:text-ink disabled:opacity-45">{t(skip.error ? "assistant-tasks.retry" : "chat-interactions.decision_skip_label")}</button>}
             {noSkip && <span className="basis-full text-ink-3">{noSkip}</span>}
             {skip?.error && <span role="alert" className="basis-full text-attention">{skip.error}</span>}
           </div>
         )}
-        <div className="mt-2">
+        <div className={compact ? "mt-2.5" : "mt-2"}>
           {from && <p data-permission-from title={from} className="mb-2 truncate text-[12px] leading-snug text-ink-3">{from}</p>}
           {children}
         </div>
-        {handBack && bottomHandBack && (
-          <div className="mt-2 flex">{handBack}</div>
+        {/* out of To decide (where the decision actions row says it), Skip sits beside Hand back, drawn the same way */}
+        {((handBack && bottomHandBack && !handBackInHeader) || (skip && !decision)) && (
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
+            {bottomHandBack && !handBackInHeader && handBack}
+            {skip && !decision && (
+              <button type="button" data-card-answer="" data-card-skip="" disabled={busy} onClick={skip.run}
+                className="touch-hit -ml-1.5 rounded-[6px] px-1.5 py-0.5 text-[12px] font-medium whitespace-nowrap text-ink-3 transition-colors enabled:hover:bg-hover enabled:hover:text-ink disabled:opacity-40">
+                {t(skip.error ? "assistant-tasks.retry" : "chat-interactions.decision_skip_label")}
+              </button>
+            )}
+            {skip?.error && !decision && <span role="alert" className="basis-full text-label text-attention">{skip.error}</span>}
+          </div>
         )}
         <div ref={end} aria-hidden className="h-0" />
       </div>
-      {/* data-card-actions: what answers the card (with hand back above), for the sync scenarios (spec/fixtures/sync) */}
-      {/* while cut, the line saying what it answers sits in the row before its main answers (the row's last group), so
-          the row keeps its height where it fits: a row as tall as before is in view as before */}
-      {/* its tooltip is the whole of what it says (the line truncates a long command); its icon is not the send arrow */}
-      <div ref={row} data-card-actions className={cx("sticky -bottom-1 flex items-center justify-between gap-2 border-t border-line bg-inset px-3 py-2", (sending || says) && "flex-wrap", says && "[&>:last-child]:order-2")}>
+      {/* When cut, the preview goes before the main answers, fitting on their row when there is room. */}
+      <div
+        ref={row}
+        data-card-actions
+        className={cx(
+          "sticky -bottom-1 flex items-center justify-between gap-2",
+          compact
+            ? cx("bg-surface px-3.5 pt-1 pb-3", cut && "border-t border-line pt-2")
+            : cx("border-t border-line bg-inset px-3", headerHandBack ? "py-1" : "py-2"),
+          (sending || says) && "flex-wrap",
+          says && "[&>:last-child]:order-2",
+        )}
+      >
         {says && (
           <button type="button" data-card-answers onClick={reveal} title={answers} aria-label={`${t("chat-interactions.show_card")}: ${answers}`} className="touch-hit order-1 flex min-w-0 flex-1 basis-40 items-center gap-1.5 text-left text-xs text-ink-2 transition-colors hover:text-ink max-sm:order-first max-sm:basis-full">
             <Icon name="unfold" size={12} stroke={2.2} className="shrink-0 text-ink-3" />
@@ -319,6 +395,123 @@ function ToolLoopCard({ ix }: { ix: Interaction }) {
 
 const SessionReviewCard = lazyPage(() => import("./SessionReviewCard").then((m) => m.SessionReviewCard));
 
+/** Safely renders inline backtick code spans inside plain-text question titles without full markdown parsing. */
+function renderInlineCode(text: string): ReactNode {
+  const parts = text.split(/(`[^`\n]+`)/g);
+  if (parts.length === 1) return text;
+  return parts.map((part, i) =>
+    part.startsWith("`") && part.endsWith("`") && part.length > 2 ? (
+      <code key={i} className="rounded bg-inset px-1 py-0.5 font-mono text-[0.9em] font-normal text-ink">
+        {part.slice(1, -1)}
+      </code>
+    ) : (
+      <Fragment key={i}>{part}</Fragment>
+    ),
+  );
+}
+
+const DELEGATING_SLOW_SECONDS = 60;
+
+function formatElapsed(seconds: number): string {
+  const clamped = Math.max(0, Math.floor(seconds));
+  const m = Math.floor(clamped / 60);
+  const s = clamped % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function DelegatingBanner({ ix }: { ix: Interaction }) {
+  const createdMs = timeMs(ix.created_at);
+  const fallbackStart = useRef<number>(Date.now());
+  const startMs = createdMs || fallbackStart.current;
+  const [elapsed, setElapsed] = useState(() => Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+  useEffect(() => {
+    const update = () => setElapsed(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [startMs]);
+
+  const supervisorSid = ix.folded_under;
+  const supervisorMid = ix.folded_under_machine_id || ix.machine_id;
+  const reviewerRoute: Route = supervisorSid
+    ? { name: "session", mid: supervisorMid, sid: supervisorSid, ...(ix.manager ? { manager: ix.manager } : {}) }
+    : { name: "persona", ...(ix.manager ? { manager: ix.manager } : {}) };
+  const reviewerLabel = supervisorSid ? t("chat-delegate.looking_reviewer_supervisor") : t("chat-delegate.looking_reviewer_main");
+  const slow = elapsed >= DELEGATING_SLOW_SECONDS;
+
+  return (
+    <div data-delegating className="mb-2 flex items-start gap-2 rounded-control bg-inset px-2.5 py-2 text-[12px] leading-snug shadow-hairline">
+      <span className="mt-0.5 shrink-0"><StatusMark state="working" size="sm" label={false} /></span>
+      <span className="min-w-0 flex-1">
+        <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+          <span className="font-medium text-ink">{t("chat-delegate.looking")}</span>
+          <span data-delegating-elapsed className="text-[11px] text-ink-3 tabular-nums">{formatElapsed(elapsed)}</span>
+          <a
+            href={href(reviewerRoute)}
+            onClick={(e) => onLinkClick(e, reviewerRoute)}
+            data-delegating-reviewer
+            className="ml-auto text-[11px] font-medium text-accent-ink hover:underline"
+          >
+            {reviewerLabel} · {t("chat-delegate.looking_view_reviewer")}
+          </a>
+        </span>
+        <span className="block pt-0.5 text-ink-3">{t("chat-delegate.looking_hint")}</span>
+        {slow && <span data-delegating-slow className="block pt-0.5 text-orange">{t("chat-delegate.looking_slow_hint")}</span>}
+      </span>
+    </div>
+  );
+}
+
+function QuestionPager({ page, total, answered, goTo }: {
+  page: number;
+  total: number;
+  answered: (page: number) => boolean;
+  goTo: (page: number) => void;
+}) {
+  const menu = useMenu();
+  const pages = Array.from({ length: total }, (_, i) => i);
+  const progress = t("chat-interactions.questions_answered", { count: pages.filter(answered).length });
+  const position = t("chat-interactions.question_position", { position: page + 1, total });
+  const arrow = "flex size-7 shrink-0 items-center justify-center rounded-control text-ink-2 enabled:hover:bg-hover disabled:opacity-35 [@media(pointer:coarse)]:size-11";
+  return (
+    <>
+      <span role="group" aria-label={t("chat-interactions.question_navigation")} className="flex shrink-0 items-center">
+        <button type="button" aria-label={t("chat-interactions.previous_question")} disabled={page === 0} onClick={() => goTo(page - 1)} className={arrow}>
+          <Icon name="chevronLeft" size={15} stroke={2.2} />
+        </button>
+        <button
+          type="button"
+          aria-haspopup="menu"
+          aria-expanded={Boolean(menu.anchor)}
+          onClick={menu.open}
+          className="flex min-h-7 min-w-11 items-center justify-center rounded-control px-1 text-label leading-snug whitespace-nowrap text-ink hover:bg-hover [@media(pointer:coarse)]:min-h-11"
+        >
+          <span aria-live="polite" aria-atomic="true" className="tabular-nums">
+            <span className="sr-only">{position}</span>
+            <span aria-hidden className="flex items-center gap-1 font-semibold">
+              {page + 1} / {total}
+              <Icon name="chevron" size={12} className="text-ink-2" />
+            </span>
+          </span>
+        </button>
+        <button type="button" aria-label={t("chat-interactions.next_question")} disabled={page === total - 1} onClick={() => goTo(page + 1)} className={arrow}>
+          <Icon name="chevronRight" size={15} stroke={2.2} />
+        </button>
+      </span>
+      <span role="status" className="text-submeta whitespace-nowrap text-ink-3 tabular-nums">{progress}</span>
+      {menu.anchor && (
+        <Menu anchor={menu.anchor} onClose={menu.close} side="top" items={pages.map((i) => ({
+          key: String(i),
+          label: t("chat-interactions.question_n", { n: i + 1 }),
+          current: i === page,
+          hint: answered(i) ? t("chat-interactions.question_answered") : undefined,
+          onSelect: () => goTo(i),
+        }))} />
+      )}
+    </>
+  );
+}
+
 export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; canApprove: boolean; onAnswer?: (answers: Record<string, string>) => Promise<boolean> }) {
   const ime = useComposition();
   const qs = ix.questions ?? [];
@@ -398,6 +591,15 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
     return () => window.removeEventListener("keydown", onKey);
   }, [q, busy, canApprove, localOnly, keys.root.ref]);
 
+  const fallbackSourceRoute = useStore((s) => {
+    if (decision || !isConversationReplyCard(ix) || !ix.session_id) return undefined;
+    const row = getSession(ix.machine_id, ix.session_id);
+    if (row?.deleted) return undefined;
+    const route = conversationRoute(ix.machine_id, ix.session_id, s.sessions, s.assistant, row);
+    if (route.name === "session") return { ...route, view: "chat" } as const;
+    return route.name === "persona" && s.assistant?.machine_id !== ix.machine_id ? { ...route, mid: ix.machine_id } : route;
+  });
+  const fallbackSourceHref = fallbackSourceRoute && href(fallbackSourceRoute);
   if (!q) return null;
   const looking = isDelegating(ix);
   const picks = recommendedLabels(qs, ix.delegate?.recommend);
@@ -437,7 +639,9 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
     }
   };
 
-  const canSkip = Boolean(decision && ix.can_cancel && canApprove && !onAnswer);
+  // Skip wherever the request can be cancelled, as iOS offers it (can_cancel, not where the card sits): a question the
+  // manager asks itself has no terminal behind it to hand back to, so out of To decide this is how it is put aside
+  const canSkip = Boolean(ix.can_cancel && canApprove && !onAnswer);
   const skip = async () => {
     if (!canSkip || submitting.current) return;
     submitting.current = true;
@@ -468,14 +672,17 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
     else if (!q.multi_select && !last) slide.current = window.setTimeout(() => setQi((i) => Math.min(qs.length - 1, i + 1)), 380);
   };
   toggleRef.current = toggle;
-  return (
+  const singleChoiceAutoSubmit = qs.length === 1 && !q.multi_select && Boolean(q.options?.length) && !localOnly;
+  const showSendArrow = !singleChoiceAutoSubmit || answered(qi) || busy;
+  const card = (
     <Card
       kicker={q.header || t("chat-interactions.question")}
       title={q.question}
-      titleContent={ix.format === "markdown" ? <Markdown text={q.question} small compact /> : undefined}
+      titleContent={ix.format === "markdown" ? <Markdown text={q.question} small compact /> : q.question.includes("`") ? renderInlineCode(q.question) : undefined}
       looking={looking}
       cardKeys={keys}
       tapGuard={tapGuard}
+      headerHandBack
       onDismiss={onAnswer || ix.no_hand_back ? undefined : () => {
         clearSlide();
         void resolve(ix, { dismiss: true });
@@ -484,44 +691,23 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
       busy={busy}
       footer={
         <>
-          <span className="flex items-center gap-2">
-            {qs.length > 1 && (
-              <>
-                <button type="button" aria-label={t("chat-interactions.previous_question")} disabled={qi === 0} onClick={() => goTo(qi - 1)} className="touch-hit flex size-6 items-center justify-center rounded-[5px] text-ink-3 enabled:hover:bg-hover disabled:opacity-35">
-                  <Icon name="chevronLeft" size={14} stroke={2.2} />
-                </button>
-                <span className="flex items-center gap-1">
-                  {qs.map((_, i) => (
-                    <button
-                      key={i}
-                      type="button"
-                      aria-label={t("chat-interactions.question_n", { n: i + 1 })}
-                      onClick={() => goTo(i)}
-                      className="rounded-full transition-all duration-300"
-                      style={i === qi ? { width: 9, height: 9, border: "2.5px solid var(--ink)" } : answered(i) ? { width: 7, height: 7, background: "var(--ink-3)" } : { width: 7, height: 7, border: "1.5px solid var(--ink-3)" }}
-                    />
-                  ))}
-                </span>
-                <button type="button" aria-label={t("chat-interactions.next_question")} disabled={last} onClick={() => goTo(qi + 1)} className="touch-hit flex size-6 items-center justify-center rounded-[5px] text-ink-3 enabled:hover:bg-hover disabled:opacity-35">
-                  <Icon name="chevronRight" size={14} stroke={2.2} />
-                </button>
-              </>
-            )}
+          <span className="flex min-w-0 flex-wrap items-center gap-x-2">
+            {qs.length > 1 && <QuestionPager page={qi} total={qs.length} answered={answered} goTo={goTo} />}
             {q.multi_select && <span className="text-submeta text-ink-3">{t("chat-interactions.multi_select")}</span>}
+            {!showSendArrow && <span data-single-choice-hint className="text-submeta text-ink-3">{t("chat-interactions.single_choice_hint")}</span>}
           </span>
-          <SendArrow ready={last ? all : answered(qi) && allowed(qi)} busy={busy} kbd={keys.focused} label={last ? t("chat-interactions.send_answer") : t("chat-interactions.next_question")} onClick={() => (last ? void send() : advance())} />
+          {showSendArrow && <SendArrow ready={last ? all : answered(qi) && allowed(qi)} busy={busy} kbd={keys.focused} label={last ? t("chat-interactions.send_answer") : t("chat-interactions.next_question")} onClick={() => (last ? void send() : advance())} />}
         </>
       }
     >
-      {looking && (
-        <div data-delegating className="mb-2 flex items-start gap-2 rounded-control bg-inset px-2.5 py-2 text-[12px] leading-snug shadow-hairline">
-          <Icon name="eye" size={13} stroke={2.2} className="mt-px shrink-0 text-ink-3" />
-          <span className="min-w-0">
-            <span className="block font-medium text-ink">{t("chat-delegate.looking")}</span>
-            <span className="block text-ink-3">{t("chat-delegate.looking_hint")}</span>
-          </span>
+      {fallbackSourceRoute && fallbackSourceHref && (
+        <div className="mb-2 flex items-center gap-3 text-label text-ink-2" data-conversation-reply-source>
+          <a href={fallbackSourceHref} onClick={(e) => onLinkClick(e, fallbackSourceRoute)} className="touch-hit hover:text-ink">
+            {t("chat-interactions.decision_view_source")}
+          </a>
         </div>
       )}
+      {looking && <DelegatingBanner ix={ix} />}
       {context.length > 0 && (
         <div data-delegate-context className="mb-2 rounded-control bg-inset px-2.5 py-2 shadow-hairline">
           <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-ink-3">
@@ -565,6 +751,8 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
       </div>
     </Card>
   );
+  // The sticky row previews the current question. The stack's summary always names the first one.
+  return <CardAbout.Provider value="">{card}</CardAbout.Provider>;
 }
 
 const MODES = [
@@ -575,14 +763,16 @@ const MODES = [
 
 function PlanCard({ ix }: { ix: Interaction }) {
   const ime = useComposition();
-  const [feedback, setFeedback] = useState("");
-  const [rejecting, setRejecting] = useState(false);
+  const { value: draft, change } = useDecisionEditor(ix.plan ?? "");
+  const { text: feedback, open: rejecting } = draft;
+  const setFeedback = (text: string) => change({ ...draft, text });
+  const setRejecting = (open: boolean) => change({ ...draft, open });
   const [busy, setBusy] = useState(false);
   const menu = useMenu();
   const planThen = ix.plan_then && ix.plan_then !== "plan" && PERMISSION_MODES.some((m) => m.id === ix.plan_then) ? ix.plan_then : undefined;
   const go = async (body: Record<string, unknown>) => {
     setBusy(true);
-    await resolve(ix, body);
+    if (await resolve(ix, body)) change(undefined, draft);
     setBusy(false);
   };
   // Enter approves in the recorded following mode, else with edits (the Approve button); rejecting's Enter is its field's
@@ -753,7 +943,17 @@ const FROM_MAX = 48;
 /** "From subagent · <type>" for a subagent's card, its type on one line and cut to FROM_MAX; for a child session's card
  *  on its parent's page (#5120, `folded_under`), the child's title the same way, "From worker · <title>" for a lead's
  *  worker's (#5180, `folded_as`) and "From side session · <title>" for a side session's (#7944); empty otherwise. */
-export function permissionFrom(ix: Pick<Interaction, "agent_id" | "agent_type" | "folded_under" | "folded_as" | "session_title">): string {
+export function permissionFrom(ix: Pick<Interaction, "agent_id" | "agent_type" | "folded_under" | "folded_as" | "session_title"> & Partial<Pick<Interaction, "kind" | "tool_name" | "tool_use_id" | "folded_side" | "questions">>): string {
+  if (ix.kind && isConversationReplyCard({
+    kind: ix.kind,
+    tool_name: ix.tool_name,
+    tool_use_id: ix.tool_use_id,
+    folded_as: ix.folded_as,
+    folded_side: ix.folded_side,
+    questions: ix.questions,
+  })) {
+    return "";
+  }
   const oneLine = (s: string | undefined) => (s ?? "").replace(/\s+/g, " ").trim();
   const name = ix.folded_under ? oneLine(ix.session_title) || t("chat-subagentcard.untitled_task") : ix.agent_id?.trim() ? oneLine(ix.agent_type) : "";
   if (!name || (!ix.folded_under && name.toLowerCase() === "main")) return "";
@@ -771,7 +971,16 @@ function BashPermissionCard({ ix: card }: { ix: Interaction }) {
   const ix = original ?? card;
   const host = useContext(ApprovalHostChat);
   const child = useChildRow(ix.machine_id, ix.session_id);
-  const session = useStore(() => getSession(ix.machine_id, ix.session_id)) ?? child;
+  const session = useStore((s) => {
+    const matched = (s.sessions[ix.machine_id] ?? []).find((x) => x.session_id === ix.session_id && sameManager(x.manager, ix.manager))
+      ?? (s.assistant && sameManager(s.assistant.manager, ix.manager)
+        ? s.assistant.conversations.find((c) => c.machine_id === ix.machine_id && c.session_id === ix.session_id)
+        : undefined)
+      ?? s.sessionSummaries.find((x) => x.machine_id === ix.machine_id && x.session_id === ix.session_id && sameManager(x.manager, ix.manager));
+    if (matched) return matched;
+    const fallback = getSession(ix.machine_id, ix.session_id);
+    return fallback && sameManager(fallback.manager, ix.manager) ? fallback : undefined;
+  }) ?? (child && sameManager(child.manager, ix.manager) ? child : undefined);
   const machine = useStore((s) => s.machines.find((m) => m.id === ix.machine_id)?.name);
   const home = requestRoute(ix);
   const to = useStore((s) => {
@@ -782,19 +991,23 @@ function BashPermissionCard({ ix: card }: { ix: Interaction }) {
     if (route.name === "session") return { ...route, view: "chat" } as const;
     return route.name === "persona" && s.assistant?.machine_id !== home.mid ? { ...route, mid: home.mid } : route;
   });
+  const directionName = useDirectionName(ix.session_id);
+  const fallbackTitle = useStore((s) => resolveInteractionFallbackTitle(ix, {
+    sessions: s.sessions, sessionSummaries: s.sessionSummaries, assistant: s.assistant, todos: s.todos, directionName, session,
+  }));
   const reported = session && sessionAgent(session);
   const engine = ix.agent?.trim() || reported?.agent;
   const label = ix.agent_label?.trim() || reported?.label;
   const agent = session?.agent_name?.trim() || (engine ? agentName(engine, label) : label);
   const origin = [agent, machine].filter(Boolean).join(" · ") || ix.machine_id;
-  const title = ix.session_title?.trim() || (session ? sessionTitle(session) : t("lib-format.untitled_session"));
+  const title = displayInteractionTitle(ix, fallbackTitle, t("lib-format.untitled_session"));
   const sameChat = host?.mid === ix.machine_id && host?.sid === ix.session_id;
   const childLabel = permissionFrom(ix);
   const sessionLabel = [title, childLabel].filter(Boolean).join(" · ");
   const sourceLabel = sameChat || ix.folded_under ? childLabel
     : origin ? t("chat-interactions.bash_source", { origin, session: sessionLabel }) : sessionLabel;
   const sourceHref = to && href(to);
-  return <PermissionCard ix={card} sourceLabel={original ? sourceLabel : card.session_title} sourceHref={sourceHref} onOpenSource={to && (() => {
+  return <PermissionCard ix={card} sourceLabel={original ? sourceLabel : displayInteractionTitle(card, fallbackTitle)} sourceHref={sourceHref} onOpenSource={to && (() => {
     const samePage = sourceHref === location.pathname + location.search;
     navigate(to, samePage, { ...(samePage ? history.state : null), ...cardState(ix.id) });
   })} />;
@@ -1227,8 +1440,17 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
           <AskedFrom.Provider value={from}>
             <CardAbout.Provider value={about}>
             {/* a question a supervisor passed up may carry a suggested rule: its line goes under the card (#5802) */}
-            {separateNavigation && <div className="mb-1 flex items-center gap-3 px-1 text-label text-ink-2">{decision.navigation}</div>}
-            <DecisionCardContext.Provider value={separateNavigation ? { ...decision, navigation: undefined } : decision}>
+            {separateNavigation && (decision.navigation || decision.onCollapse) && (
+              <div className="mb-1 flex items-center gap-3 px-1 text-label text-ink-2">
+                {decision.navigation}
+                {decision.onCollapse && (
+                  <button type="button" onClick={decision.onCollapse} className="touch-hit hover:text-ink">
+                    {t("chat-interactions.decision_collapse")}
+                  </button>
+                )}
+              </div>
+            )}
+            <DecisionCardContext.Provider value={separateNavigation ? { ...decision, navigation: undefined, onCollapse: undefined } : decision}>
               <fieldset disabled={disabled} className={canApprove ? "contents" : undefined}>{card}</fieldset>
             </DecisionCardContext.Provider>
             {!held && canApprove && ix.answer_delivery === "queued" && ix.can_interrupt_answer && <QueuedAnswerAction ix={ix} />}
@@ -1249,6 +1471,32 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
 export function TurnCards({ asks }: { asks: readonly TurnAsk[] }) {
   // their own box, which gives up its height first and scrolls (as the stack's does): the capsules under them stay in view
   return asks.length > 0 && <div data-turn-asks data-scroll-box className="-m-1 flex min-h-0 shrink flex-col gap-2 overflow-y-auto overscroll-contain p-1 empty:hidden">{asks.map((ix) => <InteractionCard key={ix.id} ix={ix} />)}</div>;
+}
+
+/** Reveal a waiting card in the stack. A short viewport first needs the whole stack opened, then its position chip. */
+export function revealPendingCard(bar: HTMLElement, id: string, keepBar: boolean) {
+  if (!bar.isConnected) return;
+  const dock = bar.closest("[data-chat-dock]");
+  const scroll = () => {
+    const card = [...(dock ?? document).querySelectorAll<HTMLElement>("[data-card]")].find((el) => el.dataset.card === id);
+    if (!card) return false;
+    card.firstElementChild?.scrollIntoView?.({ block: "nearest" });
+    // Showing another card can scroll the capsule row out of the dock. Keep Next ready to cycle again (#10347).
+    if (keepBar) bar.scrollIntoView?.({ block: "nearest" });
+    return true;
+  };
+  const closedStack = "[data-chat-cards-position][aria-expanded='false']";
+  requestAnimationFrame(() => {
+    if (scroll()) return;
+    dock?.querySelector<HTMLButtonElement>(closedStack + ", [data-chat-cards-fold]")?.click();
+    requestAnimationFrame(() => {
+      if (scroll()) return;
+      const queue = dock?.querySelector<HTMLButtonElement>(closedStack);
+      if (!queue) return;
+      queue.click();
+      requestAnimationFrame(scroll);
+    });
+  });
 }
 
 /**
@@ -1409,34 +1657,20 @@ function useSlotFocus(first: string | undefined) {
 }
 
 /** One line in place of folded cards: how many, what they are, ›. */
-function FoldRow({ label, detail, onClick }: { label: string; detail: string; onClick: () => void }) {
-  return (
-    <button
-      type="button"
-      data-chat-cards-fold
-      // the composer keeps its focus until the click (Android): the row must not move out from under the finger first
-      onMouseDown={(e) => e.preventDefault()}
-      onClick={onClick}
-      className="flex h-11 shrink-0 items-center gap-2 rounded-card bg-surface px-3.5 text-left shadow-card transition-colors hover:bg-hover"
-      style={{ animation: `fade-up 250ms ${EASE} both` }}
-    >
-      <span className="size-1.5 shrink-0 rounded-full bg-status-needs" />
-      <span className="shrink-0 text-[13px] font-medium whitespace-nowrap text-ink">{label}</span>
-      <span className="min-w-0 flex-1 truncate text-[12.5px] text-ink-3">{detail}</span>
-      <Icon name="chevronRight" size={14} stroke={2.2} className="shrink-0 text-ink-3" />
-    </button>
-  );
-}
 
 /** "N more need you · Next: <agent> · <what it asks> ›", opening that chat with that card first (lib/card-focus.ts).
  *  Mounted only right after an answer here: the cards of other chats coming and going redraw this, not the chat. */
 function NextWaitingRow({ mid, sid }: { mid: string; sid: string }) {
   const next = useStore((s) => nextWaiting(s.interactions, mid, sid));
-  const session = useStore((s) => (next ? (s.sessions[next.ix.machine_id] ?? []).find((x) => x.session_id === next.ix.session_id) : undefined));
+  const session = useStore((s) => (next ? (s.sessions[next.ix.machine_id] ?? []).find((x) => x.session_id === next.ix.session_id && sameManager(x.manager, next.ix.manager)) : undefined));
+  const directionName = useDirectionName(next?.ix.session_id ?? "");
+  const fallbackTitle = useStore((s) => (next ? resolveInteractionFallbackTitle(next.ix, {
+    sessions: s.sessions, sessionSummaries: s.sessionSummaries, assistant: s.assistant, todos: s.todos, directionName, session,
+  }) : ""));
   if (!next) return null;
   const { ix, count } = next;
   // named as "Overview"'s "Needs you" row names it, worded as the folded cards' line (cardLine)
-  const title = ix.session_title?.trim() || (session ? sessionTitle(session) : ix.cwd || t("home.session"));
+  const title = displayInteractionTitle(ix, fallbackTitle, t("home.session"));
   const ask = plainMarkdown(cardLine(ix)).replace(/\s+/g, " ").trim();
   const to: Route = { name: "session", mid: ix.machine_id, sid: ix.session_id };
   return (

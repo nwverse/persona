@@ -814,7 +814,6 @@ struct AssistantSidebar: View {
     /// it is turned on; nil leaves it out.
     var openMessages: (() -> Void)? = nil
     var openStarred: (() -> Void)? = nil
-    var openNotifications: (() -> Void)? = nil
     private var isShell: Bool { openInbox != nil }
     /// Which part this draws (#6332): the whole sidebar, or one piece of the Sidebar layout's column, which lays the
     /// rows inside the Agents list and puts the head, the main conversation and the foot around it
@@ -993,10 +992,10 @@ struct AssistantSidebar: View {
     @ViewBuilder private var placesTally: some View {
         if placesFolded {
             let inbox = showsInbox ? InboxStore.shared.unreadCount : 0
-            let todos = showsTodos ? TodoStore.shared.sidebarCount : 0
+            let todos = showsTodos ? model.todoNavigationCount : nil
             HStack(spacing: Theme.Space.xs) {
                 if inbox > 0 { CountBadge(count: inbox, look: .needs, label: String(localized: "Inbox")) }
-                if todos > 0 {
+                if let todos, todos > 0 {
                     if TodosV1.shared.isOn {
                         // The V1 list's N, readable by its tests (#10465); today's tally stays as it was.
                         CountBadge(count: todos, look: .needs, label: String(localized: "To-dos"))
@@ -1413,7 +1412,6 @@ extension AssistantSidebar {
                     action(String(localized: "Inbox"), Theme.Icon.inbox, id: "sidebar-inbox", count: InboxStore.shared.unreadCount,
                            badgeLook: .needs, place: .inbox, run: openInbox)
                 }
-                notificationsRow
                 if let openMessages {
                     action(String(localized: "Messages [Quote Views 4da199]"), Theme.Icon.messages, id: "sidebar-messages", place: .messages, run: openMessages)
                 }
@@ -1426,7 +1424,7 @@ extension AssistantSidebar {
                 }
                 action(String(localized: "Knowledge"), Theme.Icon.knowledge, place: .knowledge, run: openKnowledge)
                 if let openHealth, hasHealth { action(String(localized: "Health"), Theme.Icon.health, id: "sidebar-health", place: .health, run: openHealth) }
-                action(String(localized: "Machines"), Theme.Icon.machines, id: "sidebar-machines", place: .machines, run: onMachines)
+                action(String(localized: "Resources"), Theme.Icon.machines, id: "sidebar-machines", place: .machines, run: onMachines)
                 extensionRows
             }
         } else {
@@ -1438,7 +1436,6 @@ extension AssistantSidebar {
         VStack(alignment: .leading, spacing: 0) {
             action(String(localized: "New Chat [Quick Actions ea4b29]"), Theme.Icon.conversation, id: "sidebar-new", run: newConversation)
             meetingRow
-            notificationsRow
             starredRow
             if showsRoutines {
                 action(String(localized: "Scheduled Tasks"), Theme.Icon.schedule, run: openRoutines)
@@ -1447,18 +1444,6 @@ extension AssistantSidebar {
             if let openHealth, hasHealth { action(String(localized: "Health"), Theme.Icon.health, id: "sidebar-health", run: openHealth) }
             extensionRows
         }
-    }
-
-    @ViewBuilder private var notificationsRow: some View {
-        #if os(iOS)
-        if let openNotifications {
-            let selected = shownPlace == .notifications
-            actionWithBadge(String(localized: "Notifications"), Theme.Icon.notification, id: "sidebar-notifications",
-                            selected: selected, run: openNotifications) {
-                AssistantNotificationsSidebarBadge()
-            }
-        }
-        #endif
     }
 
     @ViewBuilder private var starredRow: some View {
@@ -1600,11 +1585,11 @@ extension AssistantSidebar {
                 todoPlaceRow(item)
             }
         } else {
-            action(String(localized: "To-dos"), Theme.Icon.todo, id: "sidebar-todos", count: TodoStore.shared.sidebarCount,
+            action(String(localized: "To-dos"), Theme.Icon.todo, id: "sidebar-todos", count: model.todoNavigationCount,
                    badgeLook: .needs, place: .todos, run: run)
         }
         #else
-        action(String(localized: "To-dos"), Theme.Icon.todo, id: "sidebar-todos", count: TodoStore.shared.sidebarCount,
+        action(String(localized: "To-dos"), Theme.Icon.todo, id: "sidebar-todos", count: model.todoNavigationCount,
                badgeLook: .needs, place: .todos, run: run)
         #endif
     }
@@ -1615,11 +1600,11 @@ extension AssistantSidebar {
     /// row's end, where the row keeps room for it, so the row keeps its siblings' height.
     @ViewBuilder private func todosHead(selected: Bool, run: @escaping () -> Void, fold: TodoPlacesFold?) -> some View {
         let title = String(localized: "To-dos")
-        let count = TodoStore.shared.sidebarCount
+        let count = model.todoNavigationCount
         if let fold {
             if AppStyle.current.usesBeautifulUI {
                 BUISidebarRow(title, symbol: Theme.Icon.styled(Theme.Icon.todo), isActive: selected, action: run) {
-                    if count > 0 { CountBadge(count: count, look: .needs) }
+                    if let count, count > 0 { CountBadge(count: count, look: .needs) }
                     Color.clear.scaledFrame(width: Theme.Size.tapTarget)
                 }
                 .accessibilityIdentifier("sidebar-todos")
@@ -1665,12 +1650,12 @@ extension AssistantSidebar {
     #endif
 
     /// A place to go; `place`: what it shows beside the Sidebar layout's sidebar, its row shaded while it does.
-    @ViewBuilder private func action(_ title: String, _ symbol: String, id: String? = nil, count: Int = 0,
+    @ViewBuilder private func action(_ title: String, _ symbol: String, id: String? = nil, count: Int? = nil,
                                      badgeLook: CountBadge.Look = .neutral, place: ShellPage? = nil,
                                      run: @escaping () -> Void) -> some View {
         let selected = place != nil && place == shownPlace
         actionWithBadge(title, symbol, id: id, selected: selected, run: run) {
-            if count > 0 { CountBadge(count: count, look: badgeLook) }
+            if let count, count > 0 { CountBadge(count: count, look: badgeLook) }
         }
     }
 
@@ -1688,11 +1673,11 @@ extension AssistantSidebar {
         }
     }
 
-    private func plainAction(_ title: String, _ symbol: String, id: String? = nil, count: Int = 0,
+    private func plainAction(_ title: String, _ symbol: String, id: String? = nil, count: Int? = nil,
                              badgeLook: CountBadge.Look, selected: Bool = false,
                              run: @escaping () -> Void) -> some View {
         plainActionWithBadge(title, symbol, id: id, selected: selected, run: run) {
-            if count > 0 { CountBadge(count: count, look: badgeLook) }
+            if let count, count > 0 { CountBadge(count: count, look: badgeLook) }
         }
     }
 

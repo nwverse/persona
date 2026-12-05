@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -85,7 +86,6 @@ func (s *Service) askLaterStart(ctx context.Context, ix proto.Interaction) (stri
 	}
 	s.questions.m[ix.ID] = &question{ix: ix, later: true}
 	s.questions.mu.Unlock()
-	s.clearConversationReply(ctx, ix.MachineID, ix.SessionID)
 	s.publish(context.WithoutCancel(ctx))
 	s.logf("ask_user %s: asked without waiting (%s)", ix.ID, short(ix.SessionID))
 	return prompts.RenderQuestionAskedLater(prompts.QuestionAskedLater{ID: ix.ID,
@@ -223,7 +223,11 @@ func (s *Service) askLaterEnded(ctx context.Context, q *question, r proto.Resolu
 	// The owner's answer goes in though they are talking in the conversation (relayMsg.Owner); a card that closed or
 	// ran out is the system's to tell and waits for them as any late answer does (relay_presence.go).
 	answered := r.AnsweredBy == "" && !r.Cancel && !r.Dismiss && len(r.Answers) > 0
-	if err := s.relayToAsker(ctx, a, title, text, answered); err != nil {
+	msg := relayMsg{From: a.TodoID, FromTitle: title, Tool: askAnswerTool, Text: text, At: time.Now().UTC(), Owner: answered}
+	if answered {
+		msg.CardQuestion, msg.CardAnswer = askAnswerSummary(ix, r)
+	}
+	if err := s.relayToAskerMsg(ctx, a, msg); err != nil {
 		if time.Since(ix.ExpiresAt) < askLaterKeep {
 			return err
 		}
@@ -278,8 +282,21 @@ func (s *Service) renderAskLater(ctx context.Context, ix proto.Interaction, r pr
 	m := prompts.AskLater{Internal: questionOwnerSource(ix) == "", When: ix.CreatedAt.In(s.location(ctx)).Format("01-02 15:04")}
 	if ix.ToolName == "park_watch" && ix.Kind == proto.IxPermission {
 		m.Questions = []string{ix.Summary}
-		if r.UserAllowed() || r.UserDenied() {
+		switch {
+		case r.UserAllowed() || r.UserDenied():
+			m.Internal = false // the owner decided it, whoever saw it first
 			m.Answers = []prompts.AskTodoChoice{{Question: ix.Summary, Choice: r.Outcome()}}
+		case r.AnsweredBy == proto.AnsweredByAssistant && r.Allow != nil && !r.Late && !r.Dismiss && !r.Cancel:
+			// The internal reviewer's own decision (park_watch_route.go), never the owner's.
+			choice := proto.OutcomeDeclined
+			if *r.Allow {
+				choice = proto.OutcomeAllowed
+			}
+			if why := clip(oneLine(cmp.Or(r.Message, r.Reason)), 200); why != "" {
+				choice += " — " + why
+			}
+			m.Internal = true
+			m.Answers = []prompts.AskTodoChoice{{Question: ix.Summary, Choice: choice}}
 		}
 		return prompts.RenderAskLater(m)
 	}

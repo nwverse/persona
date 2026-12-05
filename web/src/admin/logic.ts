@@ -416,9 +416,24 @@ export function canUpgrade(p: AdminExtension): boolean {
   return p.source === "installed";
 }
 
-// canRollBack: an installed package with the version before its last upgrade still kept (a remote extension has none).
+// canRollBack: whether the admin UI offers Roll back. Newer hubs send the server-computed
+// `rollback` affordance, computed with the rollback endpoint's own acceptance — including the
+// anchor-less built-in predecessor state where previous_version is empty but rollback restores
+// the yielded compiled-in built-in (#21926, Observation 4 of #16263). Older hubs and fixtures
+// without the object keep the previous-version proxy: an installed package with the version before
+// its last upgrade still kept, and no `remote:` source (the API refuses those).
 export function canRollBack(p: AdminExtension): boolean {
+  if (p.rollback) {
+    return p.rollback.available === true;
+  }
   return p.source === "installed" && Boolean(p.previous_version) && !(p.origin ?? "").startsWith("remote:");
+}
+
+// rollbackTargetVersion is the version the Roll back dialog names as the destination: the
+// server affordance's target when the hub sends one (a previous package or the built-in), else
+// the record's previous_version for older hubs.
+export function rollbackTargetVersion(p: AdminExtension): string {
+  return p.rollback?.version || p.previous_version || "";
 }
 
 // sourceProblem says what is wrong with a typed source before asking the hub, "" when it may be right (the hub checks

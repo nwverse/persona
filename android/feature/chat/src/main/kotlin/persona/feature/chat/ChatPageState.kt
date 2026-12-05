@@ -211,8 +211,16 @@ internal fun rememberChatPageLinks(key: SessionKey, chrome: ChatChromeBindings, 
     val mentions = if (readOnly || !canSend) null
         else ComposerMentions(mentionFiles, session?.cwd.orEmpty(), sessionList, key, taskMentions, mentionFolders)
     // An assistant conversation's cards answer through its hub's store (docs/assistant/assistant-views.md); elsewhere they only draw.
-    val cardsHost = remember(tasks, key.sessionId, readOnly, canSend) {
-        tasks?.let { persona.core.domain.views.AssistantCardsHost(key.sessionId, it.cards, it.cardActions, interactive = !readOnly && canSend) }
+    val cardsHost = remember(tasks, key.sessionId, readOnly, canSend, chrome.onOpenMachineFile) {
+        tasks?.let {
+            persona.core.domain.views.AssistantCardsHost(
+                key.sessionId,
+                it.cards,
+                it.cardActions,
+                interactive = !readOnly && canSend,
+                openFile = chrome.onOpenMachineFile,
+            )
+        }
     }
     // A task's notice jumps to the call that started it through the task bar's navigation (ChatTasks).
     val callJumps = remember(key) { ChatCallJumps() }
@@ -345,8 +353,9 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
     // Glass draws the hub's task records among the lines, as iOS does (#4339 C13), and folds a supervision round into one
     // line there rather than moving it to the background record; Brief and Board keep both behind the trays.
     val inlineRecords = PersonaTheme.style == AppStyle.Glass
+    val resolvedJumpItem = jumpItem?.let(snapshot.canonicalItemIds::displayItemId)
     val backgroundFolding = if (foldsBackground || ((inlineRecords || !supervisingConversation) && renderStyle.compactToolSummary))
-        persona.core.domain.tasks.BackgroundFolding(openWork, search.selected?.itemId ?: jumpItem, rounds = foldsBackground) else null
+        persona.core.domain.tasks.BackgroundFolding(openWork, search.selected?.itemId ?: resolvedJumpItem, rounds = foldsBackground) else null
     val assistantPresentation = remember(projection, snapshot.items, feed, renderStyle, backgroundFolding, inlineRecords, supervisingConversation) {
         if (renderStyle.compactToolSummary) {
             val presentation = persona.core.domain.tasks.AssistantConversation.project(projection.lines, snapshot.items, backgroundFolding,
@@ -366,9 +375,9 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
     val childPlaces = remember(key) { persona.core.domain.lines.ChildSessionPlaces() }
     val places = remember(children) { childPlaces.places(children) }
     val earliest = remember(snapshot.hasOlder, snapshot.items) { loadedEarliest(snapshot.items, snapshot.hasOlder) }
-    val baseLines = remember(assistantPresentation, search.selected, jumpItem, feed, tasks, taskPlans, taskTodos,
+    val baseLines = remember(assistantPresentation, search.selected, resolvedJumpItem, feed, tasks, taskPlans, taskTodos,
         taskCardProjection, renderStyle, inlineRecords, nestedSubagents, viewedStrips, modelChanges, places, snapshot.hasOlder, earliest, openWork) {
-        searchVisibleLines(assistantPresentation.foreground, search.selected?.itemId ?: jumpItem)
+        searchVisibleLines(assistantPresentation.foreground, search.selected?.itemId ?: resolvedJumpItem)
             .let {
                 when {
                     tasks == null -> it
@@ -655,20 +664,37 @@ internal fun rememberChatPageSession(key: SessionKey, chrome: ChatChromeBindings
         (AgentModelPanel.LAUNCHER_SWITCH in features || AgentModelPanel.ENGINE_SWITCH in features)
     val exact = "sessions_lookup" in features
     val listed = remember(listedSessions, key) { listedSessions.firstOrNull { it.key == key && it.waiting == null } }
+    val needsSummaryDetail = !readOnly && row?.waiting != null
     val needsOptimisticReconcile = !readOnly && exact && optimisticUndelivered.isNotEmpty() && listed == null
     val refreshDetail: suspend () -> Unit = {
         val actions = chrome.actions
         if (actions != null && row != null && exact &&
-            (trackSwitch || renderStyle == ChatRenderStyle.Assistant && row.waiting != null || needsOptimisticReconcile)) {
+            (trackSwitch || needsSummaryDetail || needsOptimisticReconcile)) {
             details.read(row, actions, trackSwitch, sessions)
         }
     }
     val refreshLatest by rememberUpdatedState(refreshDetail)
-    val observeComplete = trackSwitch || (!readOnly && exact && (renderStyle == ChatRenderStyle.Assistant || optimisticUndelivered.isNotEmpty()))
+    val observeComplete = trackSwitch ||
+        (!readOnly && exact && (row?.waiting != null || renderStyle == ChatRenderStyle.Assistant || optimisticUndelivered.isNotEmpty()))
     LaunchedEffect(details, trackSwitch, exact, listed) {
-        if (trackSwitch && !exact && listed != null) details.pushed(listed, trackSwitch = true)
+        if (listed != null && (!exact || !trackSwitch)) details.pushed(listed, trackSwitch = trackSwitch && !exact)
     }
-    LaunchedEffect(details, row?.key, row?.waiting != null, row?.rev, exact, trackSwitch, keptReceipts) {
+    val lastReadProgress = remember(details) { arrayOfNulls<Pair<String?, String?>>(1) }
+    LaunchedEffect(
+        details, row?.key, row?.waiting != null, row?.rev, row?.status, row?.state, row?.queuedRelayed,
+        exact, trackSwitch, keptReceipts,
+    ) {
+        lastReadProgress[0] = row?.let { it.updatedAt to it.lastText }
+        try { refreshLatest() }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { /* Until a complete read arrives, keep what the chat last saw. */ }
+    }
+    LaunchedEffect(details, row?.updatedAt, row?.lastText) {
+        val progress = row?.takeIf { it.waiting != null }?.let { it.updatedAt to it.lastText } ?: return@LaunchedEffect
+        val previous = lastReadProgress[0]
+        lastReadProgress[0] = progress
+        if (previous == null || previous == progress) return@LaunchedEffect
+        if (details.completeRow?.queued.isNullOrEmpty() && lastSession?.queued.isNullOrEmpty()) return@LaunchedEffect
         try { refreshLatest() }
         catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { /* Until a complete read arrives, keep what the chat last saw. */ }
@@ -961,10 +987,11 @@ internal class ChatPageListKeys(
 @Composable
 internal fun rememberChatPageForkRewind(key: SessionKey, chrome: ChatChromeBindings, renderStyle: ChatRenderStyle,
     session: Session?, readOnly: Boolean, historyReadOnly: Boolean, managerOffline: Boolean, ownPage: Boolean,
-    canSend: Boolean, sending: Boolean, messages: List<OutboxMessage>, items: List<Item>, composer: ChatComposerState,
+    canSend: Boolean, localSending: Boolean, localQueued: Boolean, items: List<Item>, composer: ChatComposerState,
     flags: ChatPageFlags, notice: MutableState<String?>, res: android.content.res.Resources,
     scope: kotlinx.coroutines.CoroutineScope, sessions: SessionsRepository,
-    history: String? = null, viewingHistory: Boolean = false): ChatPageForkRewind {
+    history: String? = null, viewingHistory: Boolean = false,
+    canonicalItemIds: Map<String, String> = emptyMap()): ChatPageForkRewind {
     var forking by flags.forking
     var rewindBusy by flags.rewindBusy
     var shownNotice by notice
@@ -978,7 +1005,7 @@ internal fun rememberChatPageForkRewind(key: SessionKey, chrome: ChatChromeBindi
             forking = true
             scope.launch {
                 try {
-                    val id = forkService.fork(from, itemId)
+                    val id = forkService.fork(from, canonicalItemIds.canonicalItemId(itemId))
                     shownNotice = res.getString(R.string.chat_menu_forked)
                     try { sessions.refresh() } catch (e: CancellationException) { throw e } catch (_: Exception) { }
                     openFork(SessionKey(from.machineId, id))
@@ -988,18 +1015,20 @@ internal fun rememberChatPageForkRewind(key: SessionKey, chrome: ChatChromeBindi
             }
         }
     } else null
-    val rewindBlock = Rewind.block(session, busy = sending || Rewind.outgoing(messages.map { it.state }) || rewindBusy)
     val isAssistant = renderStyle == ChatRenderStyle.Assistant || session?.assistant == true
+    val rewindBlock = Rewind.block(session, busy = localSending, assistant = isAssistant, localQueued = localQueued)
     val rewindMenu = if (actionsService != null && canSend && !readOnly && !viewingHistory) RewindMenu(
         block = rewindBlock?.let { res.getString(when (it) {
             Rewind.Block.ClaudeOnly -> R.string.chat_rewind_block_claude_only
             Rewind.Block.Unsupported -> R.string.chat_rewind_block_unsupported
             Rewind.Block.Offline -> R.string.chat_rewind_block_offline
+            Rewind.Block.Switching -> R.string.chat_rewind_block_switching
             Rewind.Block.NeedsYou -> R.string.chat_rewind_block_needs_you
             Rewind.Block.Working -> R.string.chat_rewind_block_working
+            Rewind.Block.Queued -> R.string.chat_rewind_block_queued
         }) },
         // "Code and conversation" only where the node says it puts files back too (#6294), or says nothing (a Claude terminal); never on Assistant (#18238).
-        code = Rewind.restoresCode(session),
+        code = !isAssistant && Rewind.restoresCode(session),
         assistant = isAssistant,
         run = { target, restore ->
             val on = session
@@ -1019,13 +1048,13 @@ internal fun rememberChatPageForkRewind(key: SessionKey, chrome: ChatChromeBindi
                         val done = actionsService.rewind(on, at, restore)
                         // Legacy terminal Claude puts the message back into the composer; modern edit-in-place / Assistant
                         // rewinds keep any unsent composer draft untouched and fold rewound turns into history (#18238).
-                        if (done.inputCleared && !on.assistant && on.capabilities?.editInPlace != true) {
+                        if (done.inputCleared && !isAssistant && on.capabilities?.editInPlace != true) {
                             composer.edit(target.editText)
                         }
                         shownNotice = res.getString(when {
                             // Claude's own box on the computer: only Claude's /rewind in its terminal (a session whose node
                             // declares no rewind of its own) has one to say this of; a runtime or Codex goes back itself (#6294).
-                            !done.inputCleared && !on.assistant && on.capabilities?.rewind != true -> R.string.chat_rewind_input_kept
+                            !done.inputCleared && !isAssistant && on.capabilities?.rewind != true -> R.string.chat_rewind_input_kept
                             restore == RewindRestore.CodeAndConversation && !done.codeRestored -> R.string.chat_rewind_done_no_code_changes
                             done.codeRestored -> R.string.chat_rewind_done_code_and_conversation
                             else -> R.string.chat_rewind_done_conversation

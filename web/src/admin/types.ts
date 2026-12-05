@@ -240,6 +240,21 @@ export interface PermissionLine {
   detail?: string;
 }
 
+/**
+ * Server-computed rollback affordance on an extension detail (the `rollback` object). The hub
+ * decides whether POST …/rollback accepts the current state and which version it restores, so the
+ * admin UI follows this instead of inferring the action from `previous_version` (which is empty in
+ * the anchor-less built-in predecessor state even though rollback to the built-in works, #21926).
+ * Older hubs omit the object; callers fall back to the `previous_version` proxy.
+ */
+export interface ExtensionRollbackAffordance {
+  available: boolean;
+  /** The version rollback restores: the previous package version, or the built-in's version. */
+  version?: string;
+  /** `previous`: the prior package version; `builtin`: the compiled-in predecessor. */
+  target?: "previous" | "builtin" | string;
+}
+
 export interface AdminExtension {
   id: string;
   name: string;
@@ -257,6 +272,8 @@ export interface AdminExtension {
   homepage?: string;
   origin?: string;
   previous_version?: string;
+  /** Server-computed rollback affordance (newer hubs); absent on older hubs and fixtures. */
+  rollback?: ExtensionRollbackAffordance;
   read_only?: boolean;
   secrets?: { name: string; title: string; required?: boolean; set: boolean }[];
   permissions: PermissionLine[];

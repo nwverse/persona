@@ -46,7 +46,7 @@ data class HubUpdateStatus(
     @SerialName("can_update") val canUpdate: Boolean = false,
     @SerialName("why_not") val whyNot: String? = null,
     val latest: HubRelease? = null,
-    /** idle | checking | available | downloading | waiting_idle | restarting | confirming | updated | rolled_back | failed */
+    /** idle | checking | available | resolving | building | applying_backup | backing_up | downloading | waiting_idle | installing | restarting | confirming | updated | rolled_back | failed */
     val state: String = "idle",
     val progress: String? = null,
     val busy: List<HubUpdateBusy> = emptyList(),
@@ -57,12 +57,51 @@ data class HubUpdateStatus(
     val confirmed: Boolean = true,
     /** A Docker hub's image. */
     val image: HubImage? = null,
+    /** release | beta | web-dev */
+    val source: String? = null,
+    /** Development update & backup configuration when the hub supports web-dev backups. */
+    val development: HubUpdateDevelopment? = null,
+    /** Latest backup snapshot summary created by the hub. */
+    val backup: HubUpdateBackupSummary? = null,
 ) {
     /** Doing something the page shows progress for (no buttons meanwhile). */
     val working: Boolean get() = state in WorkingStates
 }
 
-private val WorkingStates = setOf("downloading", "waiting_idle", "restarting", "confirming")
+private val WorkingStates = setOf(
+    "resolving",
+    "building",
+    "applying_backup",
+    "backing_up",
+    "downloading",
+    "waiting_idle",
+    "installing",
+    "restarting",
+    "confirming",
+)
+
+/** Development update and pre-upgrade backup settings reported on `GET /api/v1/hub/update`. */
+@Serializable
+data class HubUpdateDevelopment(
+    val configured: Boolean = false,
+    val why: String? = null,
+    val branch: String = "",
+    @SerialName("current_commit") val currentCommit: String? = null,
+    @SerialName("current_updated_at") val currentUpdatedAt: String? = null,
+    @SerialName("backup_directory") val backupDirectory: String? = null,
+    @SerialName("backup_default_directory") val backupDefaultDirectory: String? = null,
+    @SerialName("backup_directory_is_default") val backupDirectoryIsDefault: Boolean? = null,
+    @SerialName("backup_retain") val backupRetain: Int? = null,
+    @SerialName("builtin_quiesce") val builtinQuiesce: Boolean = false,
+)
+
+/** Summary of the most recent backup snapshot recorded on [HubUpdateStatus]. */
+@Serializable
+data class HubUpdateBackupSummary(
+    val id: String = "",
+    val retained: Int = 0,
+    val pruned: List<String>? = null,
+)
 
 /** The newest release (or a Docker hub's newest image tag). */
 @Serializable

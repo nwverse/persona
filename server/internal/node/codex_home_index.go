@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -398,9 +399,24 @@ func (n *Node) unavailableCodexRow(s proto.Session) proto.Session {
 		Title: s.Title, Cwd: s.Cwd, WorkspaceCwd: s.WorkspaceCwd, RepoRoot: s.RepoRoot, Worktree: s.Worktree,
 		Branch: s.Branch, Model: s.Model, Effort: s.Effort, UpdatedAt: s.UpdatedAt, Rev: s.Rev,
 		ContextTokens: s.ContextTokens, ContextWindow: s.ContextWindow,
+		// A scan gap is not consumption; keep the last confirmed native queue for reloads.
+		Queued: s.Queued, QueuedRelayed: s.QueuedRelayed,
 		SourceKind: s.SourceKind, SourceInstanceID: s.SourceInstanceID, SourceThreadID: s.SourceThreadID,
 		ParentThreadID: s.ParentThreadID, ParentSessionID: s.ParentSessionID, RootSessionID: s.RootSessionID,
 		IsSubagent: s.IsSubagent, Status: proto.StatusUnknown, Capabilities: &proto.SessionCapabilities{},
+	}
+	// A history gap does not remove a live native pane. Only a healthy row for the
+	// same pane can retain its controls; a failed revalidation removes that evidence.
+	if agent, live := n.agent(s.SessionID); live && agent.Agent == "codex" && s.PaneID != "" && s.PaneID == agent.PaneID {
+		kind := host.ParsePane(agent.PaneID).Kind
+		if kind == host.Herdr || kind == host.HerdrCore {
+			row.PaneID, row.TabID, row.WorkspaceID = agent.PaneID, agent.TabID, agent.WorkspaceID
+			row.Status = s.Status
+			if agent.AgentStatus != "" {
+				row.Status = agent.AgentStatus
+			}
+			row.Capabilities = nativeCodexPaneCapabilities()
+		}
 	}
 	// History I/O and a live turn are separate sources. A unique connected owner
 	// still knows the current turn even when its rollout directory cannot be read.
@@ -426,6 +442,16 @@ func (n *Node) unavailableCodexRow(s proto.Session) proto.Session {
 			row.Effort = thread.effort
 		}
 		row.ParentThreadID = firstNonEmpty(thread.parent, row.ParentThreadID)
+	}
+	// Preserve explicit queue denials without restoring cached operation authority.
+	// A missing flag enables legacy client defaults; current owner flags take precedence.
+	if s.Capabilities != nil {
+		if row.Capabilities.QueueEdit == nil && s.Capabilities.QueueEdit != nil && !*s.Capabilities.QueueEdit {
+			row.Capabilities.QueueEdit = s.Capabilities.QueueEdit
+		}
+		if row.Capabilities.QueueSendNow == nil && s.Capabilities.QueueSendNow != nil && !*s.Capabilities.QueueSendNow {
+			row.Capabilities.QueueSendNow = s.Capabilities.QueueSendNow
+		}
 	}
 	return row
 }

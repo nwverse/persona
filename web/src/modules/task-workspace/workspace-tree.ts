@@ -1,6 +1,6 @@
-// Pure tree & grouping projections for the Task Workspace left sidebar (#19908 P4-14c).
-// Aligns with todos_v2's calm Direction tree: active parent/child nesting via `part_of`,
-// Uncategorized at the bottom, and unified Completed/Cancelled history folds.
+// Pure tree & grouping projections for the Task Workspace left sidebar (#19908 P4-14c / P4-16b).
+// Aligns with the Direction Kanban: Uncategorized pinned first as the triage inbox,
+// active parent/child nesting via `part_of`, and unified Completed/Cancelled history folds.
 import type { TodoBoardEntry, TodoBoardProjection, TodoBoardSectionKey } from "../../lib/todo-board-wire";
 
 export type WorkspaceGrouping = "direction" | "status" | "project";
@@ -251,8 +251,8 @@ export function findAncestorTaskIds(
 
 /**
  * Builds the default Direction-grouped sidebar sections:
- * - Named directions first in server order, each with an in-place indented active parent/child tree.
- * - Uncategorized direction (`direction_id === ""`) always tucked at the very bottom.
+ * - Uncategorized direction (`direction_id === ""`) pinned first as the triage inbox (matching Direction Kanban).
+ * - Named directions follow in server order, each with an in-place indented active parent/child tree.
  */
 export function buildDirectionSections({
   board,
@@ -351,6 +351,7 @@ export function buildDirectionSections({
   const uncatOpenCount = uncatOpenIds.size;
   const uncatDone = normalizedQuery ? 0 : uncategorizedDoneCount;
 
+  let uncatSection: WorkspaceDirectionSectionModel | null = null;
   if (uncatOpenCount > 0 || (!normalizedQuery && uncatDone > 0)) {
     let needsYouCount = 0;
     let hasRunning = false;
@@ -360,7 +361,7 @@ export function buildDirectionSections({
       if (task.bucket === "needs_you") needsYouCount++;
       if (task.bucket === "in_progress") hasRunning = true;
     }
-    namedSections.push({
+    uncatSection = {
       id: UNCATEGORIZED_DIRECTION_KEY,
       label: uncategorizedLabel,
       uncategorized: true,
@@ -370,10 +371,10 @@ export function buildDirectionSections({
       hasRunning,
       roots: uncatRoots,
       openTaskIds: uncatOpenIds,
-    });
+    };
   }
 
-  return namedSections;
+  return uncatSection ? [uncatSection, ...namedSections] : namedSections;
 }
 
 /**
@@ -487,7 +488,9 @@ export function buildOpenStatusSections({
 }
 
 /**
- * Groups completed tasks by direction for the bottom Completed fold's optional direction filter chips.
+ * Groups completed task counts and local fallback entries by direction for the bottom Completed fold's
+ * compact direction selector. Always includes directions with server-reported completed counts (including
+ * folded completed subtasks) so selecting any direction works both with and without search active.
  */
 export function buildDoneDirectionBuckets({
   board,
@@ -504,23 +507,21 @@ export function buildDoneDirectionBuckets({
 }): WorkspaceDoneDirectionBucket[] {
   const byDir = new Map<string, WorkspaceDoneDirectionBucket>();
 
-  if (!normalizedQuery) {
-    for (const dg of board?.direction_groups ?? []) {
-      if (dg.counts.done <= 0) continue;
-      const rawId = dg.direction_id?.trim() ?? "";
-      const id = rawId || UNCATEGORIZED_DIRECTION_KEY;
-      const existing = byDir.get(id);
-      if (existing) {
-        existing.count += dg.counts.done;
-      } else {
-        byDir.set(id, {
-          id,
-          label: rawId ? (dg.label?.trim() || directionLabelById.get(rawId) || rawId) : uncategorizedLabel,
-          uncategorized: !rawId,
-          count: dg.counts.done,
-          tasks: [],
-        });
-      }
+  for (const dg of board?.direction_groups ?? []) {
+    if (dg.counts.done <= 0) continue;
+    const rawId = dg.direction_id?.trim() ?? "";
+    const id = rawId || UNCATEGORIZED_DIRECTION_KEY;
+    const existing = byDir.get(id);
+    if (existing) {
+      existing.count += dg.counts.done;
+    } else {
+      byDir.set(id, {
+        id,
+        label: rawId ? (dg.label?.trim() || directionLabelById.get(rawId) || rawId) : uncategorizedLabel,
+        uncategorized: !rawId,
+        count: dg.counts.done,
+        tasks: [],
+      });
     }
   }
 
@@ -529,7 +530,7 @@ export function buildDoneDirectionBuckets({
     const existing = byDir.get(id);
     if (existing) {
       existing.tasks.push(task);
-      if (normalizedQuery || existing.tasks.length > existing.count) {
+      if (!normalizedQuery && existing.tasks.length > existing.count) {
         existing.count = existing.tasks.length;
       }
     } else {

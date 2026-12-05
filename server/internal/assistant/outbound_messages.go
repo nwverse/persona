@@ -31,6 +31,7 @@ const outboundIdentityKey = "assistant.outbound_identity"
 // can tighten it for deterministic timeout fallback verification.
 var (
 	outboundChatTitleTimeout = 1500 * time.Millisecond
+	outboundReplyChatTimeout = 5 * time.Second
 	outboundPrepareWait      = 5 * time.Second
 )
 
@@ -479,6 +480,29 @@ func (s *Service) lookupOutboundChatTitle(ctx context.Context, channel, target s
 	return sanitizeOutboundDisplay(res.Title, maxOutboundChatTitleRunes)
 }
 
+// verifyOutboundReplyTarget checks via the connector's read-only message-chat
+// lookup that replyTo genuinely belongs to target. It is strictly fail-closed:
+// unsupported connectors, RPC errors, timeouts, unfound messages, empty or
+// invalid chat IDs, and cross-chat mismatches all return false so standing-grant
+// sends fall back to manual owner approval.
+func (s *Service) verifyOutboundReplyTarget(ctx context.Context, channel, identity, target, replyTo string) bool {
+	if channel != "larkcli" || identity != "bot" || !validMessageChat(target) || !validLarkReplyMessageID(replyTo) {
+		return false
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, outboundReplyChatTimeout)
+	defer cancel()
+	var res assistantwire.InboxMessageChatResult
+	if err := s.appCall(lookupCtx, AppInbox, assistantwire.InboxMessageChat,
+		assistantwire.InboxMessageChatParams{
+			Source:   channel,
+			Identity: connectorwire.OutboundIdentity(identity),
+			ReplyTo:  replyTo,
+		}, &res); err != nil {
+		return false
+	}
+	return res.Found && validMessageChat(res.Target) && res.Target == target
+}
+
 func formatOutboundTarget(l i18n.Lang, target, title string) string {
 	title = sanitizeOutboundDisplay(title, maxOutboundChatTitleRunes)
 	if title == "" || strings.EqualFold(title, strings.TrimSpace(target)) {
@@ -488,13 +512,69 @@ func formatOutboundTarget(l i18n.Lang, target, title string) string {
 }
 
 type outboundSendCardContext struct {
-	channel       string
-	targetDisplay string
-	scopeDisplay  string
-	senderDisplay string
-	replyTo       string
-	replyInThread bool
-	replyPreview  string
+	channel           string
+	targetDisplay     string
+	scopeDisplay      string
+	senderDisplay     string
+	replyTo           string
+	replyInThread     bool
+	replyPreview      string
+	boundMentions     []string
+	plainTextMentions []string
+}
+
+func larkCLIOptionPreviewMentions(opt assistantwire.InboxOutboundOption, bindings []outboundMentionBinding) (boundLabels, plainLabels []string) {
+	list, hasHint, truncated := parseLarkCLIDegradedHint(opt.Hint)
+	if !hasHint {
+		return outboundMentionPreviewLabels(bindings, false)
+	}
+	isDM := opt.ChatScope == connectorwire.OutboundChatScopeOwnerDM || opt.ChatScope == connectorwire.OutboundChatScopeBotDM
+	for _, b := range bindings {
+		label := "@" + b.token
+		sanitized := "@" + strings.TrimPrefix(sanitizeOutboundDisplay(b.token, maxOutboundMentionNameRunes), "@")
+		if mentionListContainsLabel(list, label) || mentionListContainsLabel(list, sanitized) ||
+			(truncated && (!b.supportsLarkAt || (isDM && b.isAll))) {
+			plainLabels = append(plainLabels, label)
+		} else {
+			boundLabels = append(boundLabels, label)
+		}
+	}
+	return boundLabels, plainLabels
+}
+
+func effectiveOutboundPreviewMentions(channel string, options []assistantwire.InboxOutboundOption, defaultSender proto.SenderKey, bindings []outboundMentionBinding) (boundLabels, plainLabels []string) {
+	if len(bindings) == 0 {
+		return nil, nil
+	}
+	if len(options) == 0 {
+		return outboundMentionPreviewLabels(bindings, channel == "larkcli")
+	}
+	if defaultSender != "" {
+		for _, opt := range options {
+			if opt.Key == defaultSender && !opt.Disabled {
+				if opt.Connector == "larkcli" {
+					return larkCLIOptionPreviewMentions(opt, bindings)
+				}
+				return outboundMentionPreviewLabels(bindings, false)
+			}
+		}
+	}
+	var firstLarkCLI *assistantwire.InboxOutboundOption
+	for i := range options {
+		if options[i].Disabled {
+			continue
+		}
+		if options[i].Connector != "larkcli" {
+			return outboundMentionPreviewLabels(bindings, false)
+		}
+		if firstLarkCLI == nil {
+			firstLarkCLI = &options[i]
+		}
+	}
+	if firstLarkCLI != nil {
+		return larkCLIOptionPreviewMentions(*firstLarkCLI, bindings)
+	}
+	return outboundMentionPreviewLabels(bindings, false)
 }
 
 func formatOutboundSendSummary(l i18n.Lang, cardCtx outboundSendCardContext, msg parsedOutboundMessage) string {
@@ -532,10 +612,23 @@ func formatOutboundSendSummary(l i18n.Lang, cardCtx outboundSendCardContext, msg
 			}))
 		}
 	}
-	if len(msg.mentionLabels) > 0 {
+	boundMentions := cardCtx.boundMentions
+	plainMentions := cardCtx.plainTextMentions
+	if boundMentions == nil && plainMentions == nil && len(msg.bindings) > 0 {
+		boundMentions, plainMentions = outboundMentionPreviewLabels(msg.bindings, cardCtx.channel == "larkcli")
+	} else if boundMentions == nil && plainMentions == nil && len(msg.mentionLabels) > 0 {
+		boundMentions = msg.mentionLabels
+	}
+	if len(boundMentions) > 0 {
 		b.WriteByte('\n')
 		b.WriteString(i18n.T(l, "assistant-outbound.send_mentions", i18n.Args{
-			"mentions": strings.Join(msg.mentionLabels, ", "),
+			"mentions": strings.Join(boundMentions, ", "),
+		}))
+	}
+	if len(plainMentions) > 0 {
+		b.WriteByte('\n')
+		b.WriteString(i18n.T(l, "assistant-outbound.send_mentions_plain_text", i18n.Args{
+			"mentions": strings.Join(plainMentions, ", "),
 		}))
 	}
 	b.WriteString("\n\n")
@@ -711,7 +804,7 @@ func isOutboundPreTransportError(err error) bool {
 }
 
 func (s *Service) prepareOutboundRequest(ctx context.Context, params assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error) {
-	prepCtx, cancel := context.WithTimeout(ctx, outboundPrepareWait)
+	prepCtx, cancel := context.WithTimeout(i18n.With(ctx, s.lang(ctx)), outboundPrepareWait)
 	defer cancel()
 	var res assistantwire.InboxOutboundPrepareResult
 	err := s.appCall(prepCtx, AppInbox, assistantwire.InboxOutboundPrepare, params, &res)
@@ -1038,6 +1131,9 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 	}
 	plainBotGroupRequest := in.Channel == "larkcli" && validMessageChat(in.Target) &&
 		in.ReplyTo == "" && !in.ReplyInThread && in.SourceAccount == ""
+	standingBotGroupReply := in.Channel == "larkcli" && validMessageChat(in.Target) &&
+		in.ReplyTo != "" && validLarkReplyMessageID(in.ReplyTo) && in.SourceAccount == ""
+	standingBotGroupRequest := plainBotGroupRequest || standingBotGroupReply
 
 	sendID := "outbound:" + namedClientID(machine+"\n"+session+"\n"+in.Key)
 	// Read the default under the same lock as identity changes and the grant.
@@ -1051,7 +1147,7 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 	// Serialize revocation and identity changes with the final grant check and send.
 	// Never hold this lock while waiting for a manual approval.
 	var grant *StandingAuthorization
-	if plainBotGroupRequest && identity == "bot" {
+	if standingBotGroupRequest && identity == "bot" {
 		grant, err = s.messageGrant(ctx, in.Channel, in.Target, a.Scenario, identity)
 		if err != nil {
 			s.standingMu.Unlock()
@@ -1093,11 +1189,18 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 			Text:            prepared.editableText,
 			Mentions:        preparedOutboundMentions(prepared.bindings),
 			DefaultIdentity: connectorwire.OutboundIdentityBot,
+			ReplyTo:         in.ReplyTo,
+			ReplyInThread:   in.ReplyInThread,
 		})
 		switch {
 		case botPrepErr != nil:
 			// Fail closed out of automatic standing send into manual approval.
 		case !botPrep.HasCapOutboundSend && len(botPrep.Options) == 0:
+			if in.ReplyTo != "" || in.ReplyInThread {
+				// Legacy connectorReply cannot carry native reply_to/reply_in_thread
+				// or verify reply_to ownership; fail closed out of standing send.
+				break
+			}
 			if visCfg != nil && visCfg.DirectChats && visCfg.AppliesTo("larkcli") {
 				return "", i18n.Err("assistant-outbound.larkcli_chat_excluded")
 			}
@@ -1123,6 +1226,16 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 					outboundTargetExcludedByVisibility(visCfg, in.Channel, chosenBot.Connector, in.Target, chosenBot.DispatchTarget, chosenBot.ResolvedTarget, chosenBot.ChatScope) {
 					return "", i18n.Err("assistant-outbound.larkcli_chat_excluded")
 				}
+				if in.ReplyTo != "" {
+					// Lark's reply API delivers to the chat owning reply_to rather than
+					// in.Target. Positively verify outside standingMu that reply_to
+					// belongs to in.Target; any mismatch or lookup failure fails closed
+					// into manual approval (never auto-send, never drop reply_to).
+					if !optionSupportsNativeReply(*chosenBot, in.Target, in.ReplyTo) ||
+						!s.verifyOutboundReplyTarget(ctx, in.Channel, "bot", in.Target, in.ReplyTo) {
+						break
+					}
+				}
 				s.standingMu.Lock()
 				if s.outboundSendBlocked(ctx, machine, session) {
 					s.standingMu.Unlock()
@@ -1144,11 +1257,13 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 					sendApproval.Kind = "standing_authorization"
 					sendApproval.Identity = "bot"
 					sendApproval.SelectedSender = string(chosenBot.Key)
+					sendApproval.ReplyTo = in.ReplyTo
+					sendApproval.ReplyInThread = in.ReplyInThread
 					dispatchTarget := chosenBot.DispatchTarget
 					if dispatchTarget == "" {
 						dispatchTarget = in.Target
 					}
-					already, sendErr := s.sendPreparedOutbound(ctx, chosenBot, in.Channel, dispatchTarget, prepared.wireText, prepared.wireText, sendID, preparedOutboundMentions(prepared.bindings), "", false, sendApproval)
+					already, sendErr := s.sendPreparedOutbound(ctx, chosenBot, in.Channel, dispatchTarget, prepared.wireText, prepared.wireText, sendID, preparedOutboundMentions(prepared.bindings), in.ReplyTo, in.ReplyInThread, sendApproval)
 					s.standingMu.Unlock()
 					if sendErr != nil {
 						return "", sendErr
@@ -1381,14 +1496,17 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 	targetDisplay := formatOutboundTarget(lang, in.Target, chatTitle)
 	scopeDisplay := preparedOutboundScopeDisplay(lang, prepOptions, defaultSender, chatTitle)
 	senderDisplay := preparedOutboundSenderDisplay(lang, prepOptions, defaultSender, identity)
+	boundMentions, plainMentions := effectiveOutboundPreviewMentions(in.Channel, prepOptions, defaultSender, prepared.bindings)
 	summary := formatOutboundSendSummary(lang, outboundSendCardContext{
-		channel:       in.Channel,
-		targetDisplay: targetDisplay,
-		scopeDisplay:  scopeDisplay,
-		senderDisplay: senderDisplay,
-		replyTo:       in.ReplyTo,
-		replyInThread: in.ReplyInThread,
-		replyPreview:  replyPreview,
+		channel:           in.Channel,
+		targetDisplay:     targetDisplay,
+		scopeDisplay:      scopeDisplay,
+		senderDisplay:     senderDisplay,
+		replyTo:           in.ReplyTo,
+		replyInThread:     in.ReplyInThread,
+		replyPreview:      replyPreview,
+		boundMentions:     boundMentions,
+		plainTextMentions: plainMentions,
 	}, prepared)
 	if needsPrivacyReview {
 		summary = i18n.T(lang, "assistant-outbound.privacy_review") + "\n\n" + summary

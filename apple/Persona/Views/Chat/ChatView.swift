@@ -867,7 +867,14 @@ struct ChatView: View {
         // Going to the background is the last chance before iOS may end the app: a cold relaunch (the dev chat is
         // restored, AppModel.rememberChat) then opens at the same line, not only after leaving the chat.
         .onChange(of: scenePhase) { _, phase in if !backgroundActivity, phase == .background { rememberReadPosition() } }
+        #if os(iOS)
+        .onChange(of: questionReadRoute) { _, _ in updateQuestionReads() }
+        #endif
         .onDisappear {
+            scratch.startMendTask?.cancel()
+            scratch.startMendTask = nil
+            scratch.missingRowTask?.cancel()
+            scratch.missingRowTask = nil
             ChatTrace.shared.note(shownKey, "close")
             #if DEBUG
             ShellTrace.shared.note("chat disappeared \(style == .assistant ? "assistant" : "agents")")
@@ -885,14 +892,20 @@ struct ChatView: View {
                 model.markSeen(key)
             }
             #if os(iOS)
+            updateQuestionReads(shown: true)
             if !backgroundActivity {
                 fullPage.document = { fullPageDocument() }
                 fullPage.setShown(true)
             }
             #endif
         }, disappear: {
+            scratch.startMendTask?.cancel()
+            scratch.startMendTask = nil
+            scratch.missingRowTask?.cancel()
+            scratch.missingRowTask = nil
             if !backgroundActivity { rememberReadPosition() }
             #if os(iOS)
+            updateQuestionReads(shown: false)
             earlierHistoryRequest = 0
             directionLinkRequest = nil
             store.hideEarlierHistory()
@@ -928,6 +941,31 @@ struct ChatView: View {
         }
         .stackSegment()
     }
+
+    private var questionReadOpening: ChatQuestionReadDisplay.Opening? {
+        #if os(iOS)
+        scratch.questionReadDisplay.opening(for: shownKey)
+        #else
+        nil
+        #endif
+    }
+
+    #if os(iOS)
+    private var questionReadsHub: ChatQuestionReads? {
+        guard pane == .chat, !backgroundActivity else { return nil }
+        return model.link(shownKey.group)?.questionReads
+    }
+
+    private var questionReadRoute: ChatQuestionReadRoute {
+        .init(key: shownKey, hub: questionReadsHub?.id, isActive: scenePhase == .active)
+    }
+
+    private func updateQuestionReads(shown: Bool? = nil) {
+        let key = shownKey
+        scratch.questionReadDisplay.update(shown: shown, key: key, hub: questionReadsHub, isActive: scenePhase == .active)
+        if let layout = scratch.questionReadList?.layout { scratch.observeQuestionReads(layout) }
+    }
+    #endif
 
     #if os(iOS)
     /// What Full Page draws (#1609): the loaded lines, oldest first, as the list draws them; where the screen was.
@@ -972,7 +1010,8 @@ struct ChatView: View {
             loadedOnce: store.loadedOnce,
             hasMore: store.hasMore,
             reloadingHistory: store.isReloadingHistory,
-            items: visibleItems
+            items: visibleItems,
+            anchored: store.anchored
         )
         let allFeed: [FeedItem]
         if feedWindow.holdUnanchored {
@@ -1006,7 +1045,7 @@ struct ChatView: View {
         var blocks = store.blocks
         if branchView != nil {
             blocks = ChatStore.rebuild(items, settled: nil).blocks
-        } else if frozen != nil {
+        } else if frozen != nil, cut < items.count || store.isRebuilding {
             let built = ChatStore.rebuild(Array(items[..<cut]), settled: scratch.frozenSettled)
             scratch.frozenSettled = built.settled
             blocks = built.blocks
@@ -1800,7 +1839,7 @@ struct ChatView: View {
             // A hub link's or a search result's message (#6284): brought to the middle and lit up as a quote's is, a
             // little longer, as the chat has just opened (`landingHold`); further up than what is loaded, older pages
             // the same way as for a saved place; not found, the chat stays at the newest.
-            if jumpToMessage(item, hold: Theme.Quote.landingHold) {
+            if jumpToMessage(item, hold: Theme.Quote.landingHold, opening: questionReadOpening) {
                 entry = nil
             } else if store.backlogBuilt {
                 #if os(iOS)
@@ -1839,7 +1878,7 @@ struct ChatView: View {
                     model.toast = Toast(String(localized: "The original message is unavailable."))
                     return
                 }
-                if jumpToMessage(source.item, hold: Theme.Quote.landingHold, stillMatches: {
+                if jumpToMessage(source.item, hold: Theme.Quote.landingHold, opening: questionReadOpening, stillMatches: {
                     shownKey == jump.key && store.items.contains(where: source.matches)
                 }) { entry = nil; return }
             }
@@ -1922,6 +1961,7 @@ struct ChatView: View {
     private func landed() {
         setFollow { $0.landed() }
         mendMisplacedStartSoon()
+        mendMissingRowSoon()
     }
 
     /// The end sentinel (`bottomID`), the lazy stack's first row, was laid out `y` from the stack's top: 0 when the stack
@@ -1932,27 +1972,101 @@ struct ChatView: View {
         mendMisplacedStartSoon()
     }
 
-    /// The newest line was laid out `y` from the stack's top: past the sentinel by the rows' spacing at least.
-    private func newestPlaced(_ id: String, at y: CGFloat) {
-        if let last = scratch.newestLineY, last.id == id, abs(last.y - y) <= 0.5 { return }
-        scratch.newestLineY = (id, y)
+    /// The newest line was laid out with vertical span `span` in `ChatPin.space`.
+    private func newestPlaced(_ span: ChatRowSpan) {
+        if let last = scratch.newestLineSpan, last.id == span.id,
+           abs(last.minY - span.minY) <= 0.5, abs(last.maxY - span.maxY) <= 0.5 { return }
+        scratch.newestLineSpan = span
         mendMisplacedStartSoon()
     }
 
-    /// The stack placed its newest end by estimate (#7382): the sentinel off the stack's top, the newest line over it, or,
-    /// with nothing drawn between them, the newest line further than the rows' spacing past it.
-    private var startMisplaced: Bool {
-        if abs(scratch.startY) > Self.startSlack { return true }
-        guard let newest = scratch.newestLineY, newest.id == scratch.lines.last?.id else { return false } // the lines last built
-        let after = newest.y - scratch.startY - Theme.Space.l
-        return after < -Self.startSlack || (after > Self.startSlack && newestAlone)
+    /// The pending/undelivered row sitting directly before the newest line was laid out with `span` in `ChatPin.space`.
+    private func beforeNewestPlaced(_ span: ChatRowSpan) {
+        if let last = scratch.beforeNewestSpan, last.id == span.id,
+           abs(last.minY - span.minY) <= 0.5, abs(last.maxY - span.maxY) <= 0.5 { return }
+        scratch.beforeNewestSpan = span
+        mendMisplacedStartSoon()
+    }
+
+    /// Nothing is drawn between the end sentinel (`bottomID`) and the first row of `stackRows`: no rewound-tail banner,
+    /// voice captions, error label, live streamed text, or typing indicator.
+    private var nothingBeforeStackRows: Bool {
+        (editBranches.viewingHistory || branchProjection.tailDisclosure == nil || store.tailBranches.isEmpty)
+            && !(viewing == nil && !editBranches.viewingHistory && (model.voice?.isBound(to: key) ?? false))
+            && (store.error == nil || store.shouldShowItemsLoadError)
+            && (editBranches.viewingHistory || !drawsLive || (frozen?.text ?? store.liveText).isEmpty)
+            && (editBranches.viewingHistory || frozen != nil || (sendPhase == nil && !startingTurn(shownPending)))
     }
 
     /// Nothing is drawn between the end sentinel and the newest line (`chatRows`): no streamed words, typing line,
     /// unsent message, error or call captions. Read loosely: anything that might be there counts.
     private var newestAlone: Bool {
-        shownPending.isEmpty && sendPhase == nil && store.error == nil && (frozen?.text ?? store.liveText).isEmpty
-            && !(viewing == nil && (model.voice?.isBound(to: key) ?? false))
+        shownPending.isEmpty && (editBranches.viewingHistory || keptUndelivered.isEmpty) && nothingBeforeStackRows
+    }
+
+    /// The stack placed its newest end by estimate (#7382) or mislaid the pending/newest boundary (#22618): the sentinel
+    /// off the stack's top, the newest line overlapping the sentinel or its preceding pending bubble, a blank gap past
+    /// them, or a drawn newest line collapsed to <= 1 pt.
+    private var startMisplaced: Bool {
+        let newestID = scratch.lines.last?.id
+        let newestExpected = scratch.lines.last.map { ChatStackRow.line($0).expectsVisibleBox(assistantStyle: style == .assistant) } ?? false
+        let newestDrawn = newestID.map { scratch.drawnLines.contains($0) } ?? false
+        let beforeID = scratch.beforeNewestID
+        let beforeIsFirst = beforeID != nil && nothingBeforeStackRows && scratch.stackRows.first?.id == beforeID
+        return ChatLines.isStartMisplaced(
+            startY: scratch.startY,
+            newestLine: scratch.newestLineSpan,
+            newestLineID: newestID,
+            beforeNewest: scratch.beforeNewestSpan,
+            beforeNewestID: beforeID,
+            beforeNewestIsFirst: beforeIsFirst,
+            newestAlone: newestAlone,
+            newestDrawn: newestDrawn,
+            newestExpectedVisible: newestExpected,
+            spacing: Theme.Space.l,
+            slack: Self.startSlack
+        )
+    }
+
+    /// Expected-visible row missing from `scratch.drawnLines` while rows on both sides of it are drawn (an unmaterialized
+    /// interior hole in the flipped `LazyVStack`), or the newest line absent above a drawn pending bubble despite ample
+    /// open viewport space above it (#22618).
+    private func missingVisibleRowID() -> String? {
+        let rows = scratch.stackRows
+        guard !rows.isEmpty else { return nil }
+        var drawn = Set(scratch.drawnLines)
+        #if DEBUG
+        if Self.simulateMissingRow, scratch.missingRowMends == 0,
+           !shownPending.isEmpty,
+           (pin.measuredNewestGap ?? scratch.newestGap) > 80,
+           let newestID = scratch.lines.last?.id,
+           drawn.contains(newestID) {
+            drawn.remove(newestID)
+        }
+        #endif
+        let assistant = style == .assistant
+        if let hole = ChatLines.missingVisibleRowID(in: rows, drawn: drawn, assistantStyle: assistant) {
+            return hole
+        }
+        if let beforeID = scratch.beforeNewestID,
+           let before = scratch.beforeNewestSpan, before.id == beforeID {
+            let gap = max(0, pin.measuredNewestGap ?? scratch.newestGap)
+            let visibleHeight = max(0, scratch.listFrame.height - Self.endRoom - headerRoom - 10)
+            let knownNextHeight = scratch.newestLineSpan.flatMap { $0.id == scratch.lines.last?.id ? $0.height : nil }
+            if let blank = ChatLines.blankRowAboveAnchorID(
+                in: rows,
+                drawn: drawn,
+                anchorID: beforeID,
+                anchorMaxY: before.maxY,
+                visibleMaxY: gap + visibleHeight,
+                spacing: Theme.Space.l,
+                knownNextHeight: knownNextHeight,
+                assistantStyle: assistant
+            ) {
+                return blank
+            }
+        }
+        return nil
     }
 
     /// How far off the newest end may be placed before the list is built again (rounding, a pixel).
@@ -1962,39 +2076,119 @@ struct ChatView: View {
     /// end are placed over a few frames.
     private func mendMisplacedStartSoon() {
         guard startMisplaced else { return }
-        Task { @MainActor in
+        scratch.startMendTask?.cancel()
+        scratch.startMendTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
             mendMisplacedStart()
         }
     }
 
-    /// The lazy stack placed its newest rows away from where its content starts (#7382, #1942). After a landing far from
-    /// the newest end (a saved place, a search hit, a quote), SwiftUI places what is between there and the newest end by
-    /// estimated heights, and a finger that then scrolls back to the newest end gets those rows where the estimates put
-    /// them, never corrected: rows taller than estimated (a long Markdown answer) put the newest line over the sentinel,
-    /// before the scroll view's end, so the answer's last lines stayed under the capsules and the composer and a drag
-    /// there sprang back (590 pt of it, measured); shorter ones left thousands of points of blank room before it, and
-    /// rows out of order. ↓ was gone (the offset said the list was at its end), and only building the list again places
-    /// the rows from its start. Done once the newest line is on screen (the list was taken to the newest end, so it goes
-    /// there) and nothing moves the list: not under a finger, in a glide, a jump, a landing or a held row; otherwise the
-    /// next time the list comes to rest. Logged (category `chat-landing`) with numbers only.
+    /// `mendMissingRow` a moment later if an interior row or the newest reply above a pending bubble stays missing from
+    /// `drawnLines` once the list comes to rest (#22618).
+    private func mendMissingRowSoon() {
+        guard missingVisibleRowID() != nil else {
+            scratch.missingRowTask?.cancel()
+            scratch.missingRowTask = nil
+            return
+        }
+        scratch.missingRowTask?.cancel()
+        scratch.missingRowTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            mendMissingRow()
+        }
+    }
+
+    /// The lazy stack placed its newest rows away from where its content starts (#7382, #1942, #22618). After a landing
+    /// far from the newest end or after queuing an offline bubble above a long reply, SwiftUI can leave rows placed by
+    /// estimated heights, never corrected: rows taller than estimated overlap the sentinel or pending bubble, while shorter
+    /// estimates leave blank room. Done once the newest line (or its preceding pending bubble) is on screen and nothing
+    /// moves the list: not under a finger, in a glide, a jump, a landing or a held row; otherwise the next time the list
+    /// comes to rest. Logged (category `chat-landing`) with numbers only.
     private func mendMisplacedStart() {
         guard startMisplaced, !scratch.userDragging, entry == nil, landing == nil, !pin.holding,
-              let newest = currentLines().last, scratch.drawnLines.contains(newest.id) else { return }
+              let newest = currentLines().last else { return }
+        let newestOrPendingDrawn = scratch.drawnLines.contains(newest.id)
+            || (scratch.beforeNewestID.map { scratch.drawnLines.contains($0) } ?? false)
+        guard newestOrPendingDrawn else { return }
         if let list = pin.list, list.isTracking || list.isDecelerating || jumpRun.running { return }
         // A list that keeps reporting a misplaced start is left alone after one try a second: never a loop of builds.
         guard Date.now.timeIntervalSince(scratch.startMendedAt) > 1 else { return }
         scratch.startMendedAt = .now
-        let start = Int(scratch.startY), placed = Int(scratch.newestLineY?.y ?? 0)
-        scratch.startY = 0
-        scratch.newestLineY = nil
+        let start = Int(scratch.startY), placed = Int(scratch.newestLineSpan?.minY ?? 0)
         #if DEBUG
         scratch.startMends += 1
         #endif
-        Self.landingLog.notice("misplaced newest end: sentinel at \(start, privacy: .public), newest line at \(placed, privacy: .public) pt; built again")
+        rebuildListPreservingPosition(
+            anchorID: newest.id,
+            reason: "misplaced newest end: sentinel at \(start), newest line at \(placed) pt"
+        )
+    }
+
+    /// Rebuilds the flipped lazy stack when SwiftUI leaves an expected-visible row unmaterialized in the middle of the
+    /// viewport (or leaves blank space above a drawn pending bubble), restoring the user's scrolled reading spot (#22618).
+    private func mendMissingRow() {
+        guard !scratch.userDragging, entry == nil, landing == nil, !pin.holding,
+              let missingID = missingVisibleRowID() else { return }
+        if let list = pin.list, list.isTracking || list.isDecelerating || jumpRun.running { return }
+        guard Date.now.timeIntervalSince(scratch.startMendedAt) > 1 else { return }
+        scratch.startMendedAt = .now
+        let drawnCount = scratch.drawnLines.count
+        let rowCount = scratch.stackRows.count
+        #if DEBUG
+        scratch.missingRowMends += 1
+        #endif
+        rebuildListPreservingPosition(
+            anchorID: missingID,
+            reason: "missing visible row in flipped stack (drawn \(drawnCount)/\(rowCount))"
+        )
+    }
+
+    /// Rebuilds the flipped `LazyVStack` (`listBuild += 1`) to clear corrupted lazy layout/eviction state, then restores
+    /// the user's reading position on the newly attached `UIScrollView` (or returns to the newest end when already there).
+    private func rebuildListPreservingPosition(anchorID: String?, reason: String) {
+        let key = shownKey
+        let oldList = pin.list
+        let savedGap = max(0, pin.measuredNewestGap ?? scratch.newestGap)
+        let wasFollowing = follow.follows
+        let viewportHeight = max(oldList?.bounds.height ?? 0, scratch.listFrame.height)
+        scratch.startY = 0
+        scratch.newestLineSpan = nil
+        scratch.beforeNewestSpan = nil
+        scratch.drawnLines = []
+        Self.landingLog.notice("\(reason, privacy: .public); built again (gap \(Int(savedGap.rounded()), privacy: .public) pt)")
         listBuild += 1
-        setFollow { $0.follow() }
-        position.scrollTo(edge: .top)
+        if savedGap <= 5 || wasFollowing {
+            setFollow { $0.follow() }
+            position.scrollTo(edge: .top)
+            return
+        }
+        Task { @MainActor in
+            for _ in 0..<10 {
+                try? await Task.sleep(for: .milliseconds(30))
+                guard shownKey == key, !scratch.userDragging, entry == nil, landing == nil else { return }
+                if let newList = pin.list, newList !== oldList {
+                    try? await Task.sleep(for: .milliseconds(30))
+                    guard shownKey == key, pin.list === newList, !scratch.userDragging,
+                          !newList.isTracking, !newList.isDecelerating else { return }
+                    if savedGap <= max(viewportHeight, 400) {
+                        position = ScrollPosition(idType: String.self)
+                        let target = min(ChatJumpRun.newest(newList) + savedGap, ChatJumpRun.oldest(newList))
+                        newList.setContentOffset(CGPoint(x: newList.contentOffset.x, y: target), animated: false)
+                        reconcileNewestGeometry()
+                    } else if let anchorID {
+                        setFollow { $0.read() }
+                        position.scrollTo(id: anchorID, anchor: .center)
+                    }
+                    return
+                }
+            }
+            if let anchorID, shownKey == key, !scratch.userDragging {
+                setFollow { $0.read() }
+                position.scrollTo(id: anchorID, anchor: .center)
+            }
+        }
     }
 
     /// Opened again at the place it was left, a chat on a phone showed only its header, ↓ and the composer, no line
@@ -2197,6 +2391,11 @@ struct ChatView: View {
         #endif
         Haptics.tap()
         setFollow { $0.follow() }
+        if style == .assistant, dock.canReexpandOnJumpToBottom {
+            withAnimation(Theme.Motion.state) {
+                _ = dock.handleJumpToBottom()
+            }
+        }
         if let list = pin.list {
             if pin.holding { pin.release() } // a tapped header held in place would put the list back each frame
             // SwiftUI's stored position still says where the user's own scrolling left the list. The jump moves the
@@ -2489,6 +2688,14 @@ struct ChatView: View {
                     onRetry: { editBranches.retrySelectedBranch(key: shownKey, model: model) },
                     onReturn: { editBranches.returnToCurrent() }
                 )
+            } else if store.shouldShowItemsLoadError {
+                ItemsLoadErrorBanner(
+                    kind: store.pageErrorKind ?? .failed,
+                    detail: store.pageError,
+                    retrying: store.retryingItems,
+                    autoRetryPending: store.autoRetryPending,
+                    onRetry: { model.retryLoadItems(shownKey) }
+                )
             }
             ChatRegion(name: "ChatTranscript.body") {
                 chatScroll()
@@ -2707,6 +2914,7 @@ struct ChatView: View {
     private func jumpToInput(_ mark: EdgeMark) async {
         let key = shownKey, store = store, history = store.history
         guard let api = model.api(key.group) else { return }
+        let opening = questionReadOpening
         defer { if navigationJump == mark { navigationJump = nil } }
         let deadline = ContinuousClock.now + .seconds(60)
         for _ in 0...Self.entryPageLimit {
@@ -2716,8 +2924,11 @@ struct ChatView: View {
                 try? await Task.sleep(for: .milliseconds(20))
             }
             guard !Task.isCancelled, shownKey == key, store.history == history, ContinuousClock.now < deadline else { return }
-            if let line = ChatUserNavigation.lineID(for: mark, lines: currentLines()) {
-                jumpToLine(line)
+            if let line = ChatUserNavigation.line(for: mark, lines: currentLines()) {
+                #if os(iOS)
+                if let receipt = line.questionRead, let (hub, conversation) = opening { hub.jump(receipt, in: conversation) }
+                #endif
+                jumpToLine(line.id)
                 return
             }
             #if os(iOS)
@@ -2786,7 +2997,8 @@ struct ChatView: View {
         if ref.isForward { return openForwarded(ref) }
         if openContextLink(ref) { return true }
         guard ref.kind == "quote", !ref.msg.isEmpty else { return false }
-        if jumpToMessage(ref.msg, hold: hold) { return true }
+        let opening = questionReadOpening
+        if jumpToMessage(ref.msg, hold: hold, opening: opening) { return true }
         #if os(iOS)
         if store.clearFloorSeq != nil {
             directionLinkRequest = ref.msg
@@ -2797,7 +3009,7 @@ struct ChatView: View {
         Task { @MainActor in
             if await editBranches.openArchivedItemIfFound(key: shownKey, itemID: msgID, model: model) {
                 try? await Task.sleep(for: .milliseconds(120))
-                _ = jumpToMessage(msgID, hold: hold)
+                _ = jumpToMessage(msgID, hold: hold, opening: opening)
             }
         }
         return false
@@ -2807,26 +3019,37 @@ struct ChatView: View {
     private func findCardSources() {
         let items = store.items
         var found: [String: String] = [:]
-        for card in pendingCards { found[card.id] = CardSource.item(for: card.interaction, in: items) }
+        for card in pendingCards where card.interaction.sessionKey == shownKey {
+            found[card.id] = CardSource.item(for: card.interaction, in: items)
+        }
         if cardSources.items != found { cardSources.items = found }
         // After the card has folded (`InteractionPanel`): the list's new height first, then the jump, which lands where
         // the list measured it.
         cardSources.open = { id in
+            let opening = questionReadOpening
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(400))
-                _ = jumpToMessage(id)
+                _ = jumpToMessage(id, opening: opening)
             }
         }
     }
 
     /// Brings message `msg` (an item's id) of the loaded chat to the middle of the list and lights it up for `hold`, opening
     /// the work line it is folded in; the list stops following the newest. False when it is not in the loaded chat.
-    private func jumpToMessage(_ msg: String, hold: Duration = Theme.Quote.flashHold, stillMatches: (() -> Bool)? = nil) -> Bool {
+    private func jumpToMessage(_ msg: String, hold: Duration = Theme.Quote.flashHold,
+                               opening: ChatQuestionReadDisplay.Opening?, stillMatches: (() -> Bool)? = nil) -> Bool {
         var target: String?
         for line in currentLines() {
             switch line.content {
             case .row, .recaps, .answerPart:
-                if line.holds(msg) { target = line.id }
+                if line.holds(msg) {
+                    target = line.id
+                    #if os(iOS)
+                    if let receipt = line.questionReadPart?.target, let (hub, conversation) = opening, stillMatches?() != false {
+                        hub.jump(receipt, in: conversation)
+                    }
+                    #endif
+                }
             case .work(let wid, let items, let live, _, _):
                 // The agent's words before its last ones are in the work line: open it, go to that step.
                 if let item = items.first(where: { if case .text(let i) = $0 { i.id == msg } else { false } }) {
@@ -3026,8 +3249,9 @@ struct ChatView: View {
                                            dragging: scratch.userDragging, held: pin.holding, blank: scratch.blankLandings,
                                            glideTaps: scratch.glideTaps, jumpMs: scratch.jumpMs, slips: scratch.jumpSlips,
                                            listGap: listGap, lastShown: lastShown, storedRow: position.viewID(type: String.self) != nil,
-                                           newestY: scratch.newestLineY.flatMap { $0.id == order.last ? Int($0.y.rounded()) : nil },
-                                           startMends: scratch.startMends))
+                                           newestY: scratch.newestLineSpan.flatMap { $0.id == order.last ? Int($0.minY.rounded()) : nil },
+                                           startMends: scratch.startMends,
+                                           missingRowMends: scratch.missingRowMends))
         }
     }
 
@@ -3163,6 +3387,12 @@ struct ChatView: View {
                     interaction: ix, enabled: enabled, localOnly: localOnly, blocked: blocked,
                     from: Self.sideCardSource(side, ix, model))
             }
+            if style == .assistant, ix.sessionKey != key,
+               ix.isConversationReplyFallback || model.session(ix.sessionKey)?.assistant == true {
+                return PendingCards.Card(
+                    interaction: ix, enabled: enabled, localOnly: localOnly, blocked: blocked,
+                    from: Self.conversationCardSource(ix, model))
+            }
             return PendingCards.Card(interaction: ix, enabled: enabled, localOnly: localOnly, blocked: blocked)
         }
         // A card answered in a terminal dialog of several questions stays, greyed, until the next one comes (#2970).
@@ -3201,6 +3431,14 @@ struct ChatView: View {
     static func sideCardSource(_ side: SessionKey, _ ix: Interaction, _ model: AppModel) -> String {
         let title = model.session(side)?.displayTitle ?? ix.sessionTitle ?? ""
         return String(localized: "From Side Session · \(title)")
+    }
+
+    /// "From conversation “<title>”": the line a cross-conversation card carries when folded under Main.
+    static func conversationCardSource(_ ix: Interaction, _ model: AppModel) -> String? {
+        let title = (model.session(ix.sessionKey)?.displayTitle ?? ix.sessionTitle ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return nil }
+        return String(localized: "From conversation “\(title)” [Message Source]")
     }
 
     /// The conversation the post-resolution entry points at: another one, still needing you, not muted or quiet (#4348).
@@ -3390,7 +3628,8 @@ struct ChatView: View {
     }
 
     /// The list's rows, newest first: apart from `chatScroll`, which as one expression Swift 6.2 could not type-check in time.
-    private func chatRows(store: ChatStore, lines: [ChatLine], pending: [PendingMessage]) -> some View {
+    private func chatRows(store: ChatStore, lines: [ChatLine], pending: [PendingMessage],
+                          questionLayout: ChatQuestionReadLayout?) -> some View {
         let rows = store.rows
         let newestID = lines.last?.id
         return LazyVStack(alignment: .leading, spacing: Theme.Space.l) {
@@ -3416,7 +3655,7 @@ struct ChatView: View {
                     .flippedBack()
                     .id("voice-tail")
             }
-            if let err = store.error {
+            if let err = store.error, !store.shouldShowItemsLoadError {
                 Label(err, systemImage: Theme.Icon.error).font(Theme.Font.label).foregroundStyle(Theme.danger).flippedBack()
             }
             // Streamed text, the typing line and unsent messages sit at the newest end too: while you read
@@ -3443,64 +3682,31 @@ struct ChatView: View {
             // Sent from here, not in the transcript yet (ones Claude queued show in the queue strip instead). One that
             // failed with messages sent after it sits before the first of them, among the lines below (#6023). While
             // history is read (`Frozen`) each stays where it was drawn when the freeze began: nothing moves under the
-            // reader then (#1243).
+            // reader then (#1243). Pending, undelivered, and transcript rows share one flat `ForEach` keyed by matching
+            // `String` scroll-target IDs so inserting a queued bubble above a long reply does not shift separate `ForEach`
+            // containers or mix UUID and String identities inside the flipped `LazyVStack` (#22618).
             let activePending = editBranches.viewingHistory ? [] : pending
             let placed = frozen.map { f in
                 ChatLines.placeFrozen(lines, activePending.filter { f.pending.contains(ChatLines.frozenKey($0)) }, at: f.failedAt)
             }
                 ?? ChatLines.placeFailed(lines, activePending, writtenAt: store.writtenAt)
-            ForEach(placed.rest.reversed()) { msg in
-                pendingBubble(msg)
-                    #if os(iOS)
-                    .allowsHitTesting(!pick.on)
-                    #endif
-            }
-            // The row carries kept messages to every device, even when the transcript has no earlier turns.
             let kept = editBranches.viewingHistory ? [] : keptUndelivered
-            ForEach(kept.reversed()) { m in
-                let target = m.heldForComputer ? model.heldTarget(key, m.id, row: session) : nil
-                let offer = HeldRetryOffer(target, m)
-                UndeliveredBubble(message: m, canManage: !m.heldForComputer || target != nil, retryDisabled: model.heldRetryDisabled(offer),
-                                  retry: { Task { await model.retryUndelivered(key, m.id, shown: offer) } },
-                                  discard: { Task { await model.deleteUndelivered(key, m.id, target: target) } })
-                    .chatMark("chat.undelivered.\(m.state).\(m.id)")
-                    #if os(iOS)
-                    .allowsHitTesting(!pick.on) // not sent yet: never picked, and quiet while selecting
-                    #endif
-                    .flippedBack()
-                    .id("undelivered-" + m.id)
+            let stackRows = ChatLines.stackRows(lines: lines, placed: placed, kept: kept)
+            let beforeNewestID = ChatLines.rowBeforeNewestID(in: stackRows, newestLineID: newestID)
+            let _ = {
+                scratch.stackRows = stackRows
+                scratch.beforeNewestID = beforeNewestID
+            }()
+            // Every message, timer line, tool count and answer is its own lazy row (a running turn can hold
+            // hundreds of steps; one stack of them froze the page).
+            let openRecap = ChatLines.openRecap(lines, pending: viewing == nil ? pendingRecap : nil)
+            ForEach(stackRows) { row in
+                stackRowView(row, openRecap: openRecap, newestID: newestID, beforeNewestID: beforeNewestID,
+                             questionLayout: questionLayout)
             }
             // The first message of a conversation, not in the transcript yet: its day over it, as the new-conversation
             // page drew it (`FirstMessagePending`) and the transcript's lines will (#1911).
             if style == .assistant, lines.isEmpty, !pending.isEmpty { DayLine(date: .now).flippedBack() }
-            // Every message, timer line, tool count and answer is its own lazy row (a running turn can hold
-            // hundreds of steps; one stack of them froze the page).
-            let openRecap = ChatLines.openRecap(lines, pending: viewing == nil ? pendingRecap : nil)
-            ForEach(lines.reversed()) { line in
-                Group {
-                    if let openRecap, openRecap.line == line.id { recapInFlow(openRecap) } else { lineView(line) }
-                }
-                    #if os(iOS)
-                    .pickable(Self.pickBar(line), mark: Self.pickMark(line), pick: pick, selecting: pick.on, refused: pickRefused)
-                    #endif
-                    .background { if let flash = quoteFlash, flash.line == line.id { QuoteFlash(hold: flash.hold).id(flash.id) } }
-                    .flippedBack()
-                    .debugLineY(line.id, scratch)
-                    // In the list's content, which scrolling does not change: reported only when the stack places it.
-                    .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .named(ChatPin.space)).minY }) { y in
-                        if line.id == newestID { newestPlaced(line.id, at: y) }
-                    }
-                    .landingFrame(line.id == landing, scratch)
-                    .id(line.id)
-                    .zIndex(menu.selected != nil && line.holds(menu.selected) ? 1 : 0)
-                // Upside down: drawn after the line is drawn above it, where it was written.
-                ForEach((placed.before[line.id] ?? []).reversed()) { msg in
-                    pendingBubble(msg)
-                        #if os(iOS)
-                        .allowsHitTesting(!pick.on) // not sent yet: never picked, and quiet while selecting
-                        #endif
-                }
-            }
             switch ChatLines.placeholder(lines: lines, hasTranscript: !backgroundActivity && (!rows.isEmpty || !store.tailBranches.isEmpty || editBranches.viewingHistory),
                                          hasPending: !kept.isEmpty || !pending.isEmpty || !store.pending.isEmpty || !store.arriving.isEmpty,
                                          hasLiveText: drawsLive && !(frozen?.text ?? store.liveText).isEmpty,
@@ -3557,17 +3763,103 @@ struct ChatView: View {
         .background { ChatPin.Finder(pin: pin) }
     }
 
+    /// One direct row inside the flipped transcript `LazyVStack`. Split out of `chatRows` to keep `chatRows` small
+    /// for Swift type-checking and Debug stack depth (`MainPagesStackTests`).
+    @ViewBuilder private func stackRowView(
+        _ row: ChatStackRow,
+        openRecap: ChatLines.OpenRecap?,
+        newestID: String?,
+        beforeNewestID: String?,
+        questionLayout: ChatQuestionReadLayout?
+    ) -> some View {
+        switch row {
+        case .pending(let msg):
+            pendingBubble(msg)
+                #if os(iOS)
+                .allowsHitTesting(!pick.on) // not sent yet: never picked, and quiet while selecting
+                #endif
+                .background {
+                    if row.id == beforeNewestID {
+                        rowSpanProbe(id: row.id, onSpan: beforeNewestPlaced)
+                    }
+                }
+        case .undelivered(let m):
+            undeliveredBubble(m)
+                #if os(iOS)
+                .allowsHitTesting(!pick.on) // not sent yet: never picked, and quiet while selecting
+                #endif
+                .background {
+                    if row.id == beforeNewestID {
+                        rowSpanProbe(id: row.id, onSpan: beforeNewestPlaced)
+                    }
+                }
+        case .line(let line):
+            Group {
+                if let openRecap, openRecap.line == line.id { recapInFlow(openRecap) } else { lineView(line) }
+            }
+                #if os(iOS)
+                .pickable(Self.pickBar(line), mark: Self.pickMark(line), pick: pick, selecting: pick.on, refused: pickRefused)
+                #endif
+                .background { if let flash = quoteFlash, flash.line == line.id { QuoteFlash(hold: flash.hold).id(flash.id) } }
+                .flippedBack()
+                .debugLineY(line.id, scratch)
+                // In the list's content, which scrolling does not change: reported only on the newest line when laid out.
+                .background {
+                    if line.id == newestID {
+                        rowSpanProbe(id: line.id, onSpan: newestPlaced)
+                    }
+                }
+                #if os(iOS)
+                .background {
+                    if let questionLayout, let part = line.questionReadPart {
+                        ChatQuestionReadBounds(layout: questionLayout, id: line.id, part: part)
+                    }
+                }
+                #endif
+                .landingFrame(line.id == landing, scratch)
+                .zIndex(menu.selected != nil && line.holds(menu.selected) ? 1 : 0)
+        }
+    }
+
+    /// Zero-draw content-space span observer placed in a row's `.background` so only boundary rows (`newestID` and
+    /// `beforeNewestID`) observe layout geometry without altering the row's structural identity.
+    private func rowSpanProbe(id: String, onSpan: @escaping (ChatRowSpan) -> Void) -> some View {
+        Color.clear
+            .onGeometryChange(for: ChatRowSpan.self, of: { g in
+                let f = g.frame(in: .named(ChatPin.space))
+                return ChatRowSpan(id: id, minY: f.minY, maxY: f.maxY)
+            }) { span in
+                onSpan(span)
+            }
+    }
+
     /// A message sent from here, not in the transcript yet: its bubble with Retry / Discard when it failed.
     private func pendingBubble(_ msg: PendingMessage) -> some View {
         PendingBubble(
             msg: msg,
             sendPhase: PendingBubble.scopedSendPhase(for: msg.id, feedbackID: store.sendFeedback?.id, phase: sendPhase),
+            animatesTransition: false,
             retry: { model.retry(key, msg) },
             discard: { model.discard(key, msg) }
         )
             .chatMark("chat.outbox.\(msg.state).\(msg.id.uuidString)")
             .flippedBack()
-            .id(msg.id.uuidString)
+    }
+
+    /// A message kept by the hub after it could not be delivered yet, shown across devices.
+    private func undeliveredBubble(_ m: UndeliveredMessage) -> some View {
+        let target = m.heldForComputer ? model.heldTarget(key, m.id, row: session) : nil
+        let offer = HeldRetryOffer(target, m)
+        return UndeliveredBubble(
+            message: m,
+            canManage: !m.heldForComputer || target != nil,
+            retryDisabled: model.heldRetryDisabled(offer),
+            animatesTransition: false,
+            retry: { Task { await model.retryUndelivered(key, m.id, shown: offer) } },
+            discard: { Task { await model.deleteUndelivered(key, m.id, target: target) } }
+        )
+            .chatMark("chat.undelivered.\(m.state).\(m.id)")
+            .flippedBack()
     }
 
     private func chatScroll() -> some View {
@@ -3575,9 +3867,16 @@ struct ChatView: View {
         let lines = currentLines()
         let pending = shownPending
         let under = underFooter
+        #if os(iOS)
+        let questionLayout = scratch.questionReadLayout(for: shownKey, build: listBuild)
+        let drawnThreshold = Double.ulpOfOne
+        #else
+        let questionLayout: ChatQuestionReadLayout? = nil
+        let drawnThreshold = 0.01
+        #endif
         // Two statements: as one expression Swift 6.2 could not type-check it in time.
         let list = ScrollView {
-            chatRows(store: store, lines: lines, pending: pending)
+            chatRows(store: store, lines: lines, pending: pending, questionLayout: questionLayout)
         }
         .id(listBuild) // built again after a fold that left it drawing nothing (`listBuild`)
         // Side margins as scroll content margins, not padding: jumping to a row aligns its leading edge with the
@@ -3590,12 +3889,16 @@ struct ChatView: View {
         }
         // Any part of a row on screen: `visibleLines` counts a row once half of it is, and a line taller than two
         // screens never is. None at all after a landing is a blank page (`mendBlankLanding`).
-        .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.01) { ids in
+        .onScrollTargetVisibilityChange(idType: String.self, threshold: drawnThreshold) { ids in
             scratch.drawnLines = ids
             // The oldest dozen lines start loading the page before them: by the time you reach the top it is usually
             // there (pages with screenshots run to megabytes and take seconds). Here, not an `onAppear` on every row:
             // each row the lazy list made while scrolling then ran an action and an update of the page for nothing.
             if lines.prefix(12).contains(where: { ids.contains($0.id) }) { prefetchOlder() }
+            mendMissingRowSoon()
+            #if os(iOS)
+            scratch.observeQuestionReads(questionLayout)
+            #endif
         }
         .flippedBack() // the scroll view itself upside down; every row above is flipped back
         // Safe areas would land on the wrong ends of a flipped scroll view: ignore them and add the room ourselves.
@@ -3627,11 +3930,17 @@ struct ChatView: View {
             // it, and going by the list's height the pin moved a work line's header 40 pt by itself (`UnfoldTests`).
             // Not for the keyboard: the newest stays above it, as it always has.
             if old.height > 0, !KeyboardState.shared.isUp { pin.resized(by: rect.maxY - old.maxY) }
+            #if os(iOS)
+            scratch.observeQuestionReads(questionLayout)
+            #endif
         }
         .scrollDismissesKeyboard(.interactively)
         .simultaneousGesture(TapGesture().onEnded { menu.dismiss(); Keyboard.dismiss() })
         // Only the user's own scrolling closes the bar; content streaming in also moves the offset (.animating).
         .onScrollGeometryChange(for: ListScroll.self, of: { ListScroll(offset: $0.contentOffset.y, height: $0.containerSize.height - under, x: $0.contentOffset.x, top: $0.contentInsets.top, content: $0.contentSize.height) }) { old, new in
+            #if os(iOS)
+            scratch.observeQuestionReads(questionLayout)
+            #endif
             scratch.offsetX = new.x
             #if DEBUG
             scratch.scrollY = new.offset
@@ -3650,6 +3959,7 @@ struct ChatView: View {
             scratch.atNewest = new.offset <= -new.top + 0.5
             scratch.newestGap = new.offset + new.top
             setFollow { $0.scrolled(gap: scratch.newestGap) }
+            handleAssistantDockScroll(heightChanged: abs(old.height - new.height) >= 0.5, userDragging: scratch.userDragging)
             chrome.offset = new.offset
             // A height change (keyboard) moves the offset too: that is not the user scrolling.
             if old.height != new.height { return }
@@ -3673,7 +3983,9 @@ struct ChatView: View {
                 // Where the user's scrolling stopped decides (nothing if it was the app's). A tap (down and up, the list
                 // never scrolled) is no scrolling: deciding there ended the hold on a row just opened (#3005).
                 setFollow { if old == .tracking { $0.tapped() } else { $0.released() } }
+                handleAssistantDockScroll(heightChanged: false, userDragging: false)
                 mendMisplacedStartSoon()
+                mendMissingRowSoon()
             }
             // On this upside-down list (`flippedBack`) `.scrollDismissesKeyboard(.interactively)` never put the keyboard
             // away while scrolling (#1823). A real drag does it; a touch that may still be a tap (.tracking) does not, so
@@ -3935,6 +4247,13 @@ struct ChatView: View {
     static var somethingPresented: Bool {
         UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
             .contains { $0.isKeyWindow && $0.rootViewController?.presentedViewController != nil }
+    }
+
+    @inline(never) private func handleAssistantDockScroll(heightChanged: Bool, userDragging: Bool) {
+        guard style == .assistant, !(model.voice?.isLive(on: key) ?? false) else { return }
+        if let action = dock.evaluateScroll(gap: scratch.newestGap, userDragging: userDragging, heightChanged: heightChanged) {
+            withAnimation(Theme.Motion.state) { dock.apply(action) }
+        }
     }
 
     private func scrolled(by delta: CGFloat) {
@@ -4604,11 +4923,22 @@ struct ChatView: View {
 
     /// How far the list runs on behind the top of the footer (#3696). In Persona's chats, behind the capsule row over the
     /// composer, so the chat fades out behind the capsules instead of ending in a band of page above them; the newest end
-    /// has that much more room, so at rest nothing is behind them. None where the footer starts with the composer itself
-    /// (Agents chats, a subagent's transcript, a voice call, which puts the capsules away): there the chat is gone by the
-    /// composer's top edge.
+    /// has that much more room, so at rest nothing is behind them. Returns 0 whenever `QuestionDock` or an expanded
+    /// action-bar tray is showing (#22140), or where the footer starts with the composer itself (Agents chats, a
+    /// subagent's transcript, a voice call), so neither the transcript bottom nor `↓` is occluded by a card.
+    static func underFooterHeight(isAssistant: Bool, backgroundActivity: Bool, viewing: Bool,
+                                  inVoiceCall: Bool, dockShowing: Bool, trayOpen: Bool) -> CGFloat {
+        guard isAssistant, !backgroundActivity, !viewing, !inVoiceCall, !dockShowing, !trayOpen else { return 0 }
+        return Self.underDock
+    }
+
     private var underFooter: CGFloat {
-        style == .assistant && !backgroundActivity && viewing == nil && !(model.voice?.isLive(on: key) ?? false) ? Self.underDock : 0
+        Self.underFooterHeight(isAssistant: style == .assistant,
+                               backgroundActivity: backgroundActivity,
+                               viewing: viewing != nil,
+                               inVoiceCall: model.voice?.isLive(on: key) ?? false,
+                               dockShowing: dock.isShowingCard,
+                               trayOpen: dock.trayOpen)
     }
 
     /// The fog over the list's end: clear `newestGap` above the footer, where the newest message rests, and solid from
@@ -4619,7 +4949,9 @@ struct ChatView: View {
     }
 
     /// An Agents chat whose actions are in the system's side column (no header of its own).
-    private var sideBars: Bool { style == .dev && barsVertical }
+    /// Including `split?.sideBars == true` keeps `sideBars` and `pinsSideTop` settled from the first frame inside a
+    /// vertical-bar split and prevents transient flips if `toolbarVerticalEdge` resets during interactive transitions (#12777).
+    private var sideBars: Bool { style == .dev && (barsVertical || split?.sideBars == true) }
 
     /// Under side bars in a split (the open Duo on its side) the page starts `Theme.Space.xl` from the top whatever its
     /// navigation bar holds. The bar holds nothing across the top (its actions are in the side column, its title is
@@ -5377,6 +5709,9 @@ struct ChatView: View {
     /// as on the page of #1386, for `mendBlankLanding` to bring back (`ChatReenterTests`). (Thrown alone, the list comes
     /// back inside its content by itself, somewhere else, with rows drawn.)
     static let blankLanding = UserDefaults.standard.bool(forKey: "showBlankLanding")
+    /// `-showMissingRow YES`: drops the newest reply once from the drawn-row check after scrolling away from an offline
+    /// queued message so UI tests can deterministically verify `mendMissingRow` rebuild and reading-position restoration (#22618).
+    static let simulateMissingRow = UserDefaults.standard.bool(forKey: "showMissingRow")
     /// `-showAsUnread YES`: open the chat as if its answer had not been seen (where it lands).
     static let debugAsUnread = UserDefaults.standard.bool(forKey: "showAsUnread")
     /// `-showSwiftUIJumps YES`: the chat's jumps animate SwiftUI's scroll position, as before #5076, to measure the two
@@ -5538,14 +5873,16 @@ struct ChatView: View {
             let chatStore = model.chat(key)
             let items = chatStore.itemsWithBranchGroups
             guard let item = items.first(where: { $0.id == itemID }) else { return nil }
-            let localSending = chatStore.pending.contains { $0.state == .sending || $0.state == .waiting }
-                || model.rewinding.contains(key)
+            // Sending now (or rewinding) is Working; a message waiting in this phone's outbox is Queued (#22457, the web's rule).
+            let localSending = chatStore.pending.contains { $0.state == .sending } || model.rewinding.contains(key)
+            let localQueued = chatStore.pending.contains { $0.state == .waiting }
             return RewindEditEligibility.evaluate(
                 session: model.session(key),
                 item: item,
                 items: items,
                 viewerRole: "full",
-                localSending: localSending
+                localSending: localSending,
+                localQueued: localQueued
             )
         }
         menu.editEligibility = eligibilityForItem
@@ -7824,6 +8161,9 @@ struct ChatLine: Identifiable {
     var startsExchange = false
     /// A child revealed from a folded supervision/background round; still not a visible reply for model comparison.
     var inFoldedRound = false
+    #if os(iOS)
+    var questionRead: ChatQuestionReadTarget?
+    #endif
 
     indirect enum Content {
         /// One compact header for the entire quiet round; children are flattened only when it is opened. `source`: the
@@ -7891,7 +8231,7 @@ struct ChatLine: Identifiable {
             case .viewed(let id, _): id
             case .turnChanges(let id, _): id
             case .toolViews(let id, _): id
-            case .answerPart(let item, _, let index, _): index == 0 ? item.id : item.id + "/part-\(index)"
+            case .answerPart(let item, _, let index, _): ChatLine.answerPartID(item.id, index: index)
             case .modeChange(let id, _): id
             case .modelChange(let id, _, _): id
             }
@@ -7909,7 +8249,13 @@ struct ChatLine: Identifiable {
     }
 
     /// `line` drawn as `row` under its own id: the list keeps its place (`ChatLines.hidingCloseout`).
-    static func replacing(_ line: ChatLine, with row: ChatRow) -> Self { Self(id: line.id, content: .row(row)) }
+    static func replacing(_ line: ChatLine, with row: ChatRow) -> Self {
+        var replaced = Self(id: line.id, content: .row(row))
+        #if os(iOS)
+        replaced.questionRead = line.questionRead
+        #endif
+        return replaced
+    }
 
     static func supervision(id: String, lines: [ChatLine], live: Bool, source: MessageSource? = nil) -> Self {
         Self(.supervision(id: id, lines: lines, live: live, source: source))
@@ -7947,6 +8293,9 @@ struct ChatLine: Identifiable {
     static func toolViews(id: String, views: [ExtensionView]) -> Self { Self(.toolViews(id: id, views: views)) }
     static func answerPart(item: Item, part: AnswerParts.Part, index: Int, count: Int) -> Self {
         Self(.answerPart(item: item, part: part, index: index, count: count))
+    }
+    static func answerPartID(_ id: String, index: Int) -> String {
+        index == 0 ? id : id + "/part-\(index)"
     }
     static func toolRun(id: String, calls: [ToolCall], open: Bool, first: Bool) -> Self {
         Self(.toolRun(id: id, calls: calls, open: open, first: first))
@@ -8930,16 +9279,45 @@ final class ChatScratch {
     var visibleLines: [String] = []
     /// Rows with any part on screen (`ChatView.mendBlankLanding`).
     var drawnLines: [String] = []
+    #if os(iOS)
+    let questionReadDisplay = ChatQuestionReadDisplay()
+    private(set) var questionReadList: (key: SessionKey, build: Int, layout: ChatQuestionReadLayout)?
+
+    func questionReadLayout(for key: SessionKey, build: Int) -> ChatQuestionReadLayout {
+        if let list = questionReadList, list.key == key, list.build == build { return list.layout }
+        let layout = ChatQuestionReadLayout { [weak self] in self?.observeQuestionReads($0) }
+        questionReadList = (key, build, layout)
+        return layout
+    }
+
+    func observeQuestionReads(_ layout: ChatQuestionReadLayout) {
+        guard let list = questionReadList, list.layout === layout,
+              let (hub, opening) = questionReadDisplay.opening(for: list.key) else { return }
+        layout.observe(drawnLines, hub: hub, in: opening) { [weak self, weak layout] in
+            guard let self, let layout, questionReadList?.layout === layout else { return nil }
+            return (drawnLines, listFrame)
+        }
+    }
+    #endif
     /// When a work line was last folded (the list may follow again if that leaves it at the newest end).
     var foldedAt = Date.distantPast
     /// Where the lazy stack last placed its first row, the end sentinel, from the stack's top (0 when laid out right;
     /// `ChatView.mendMisplacedStart`), and when the list was last built again for it.
     var startY: CGFloat = 0
-    /// Where it placed the newest line, from the stack's top (`Theme.Space.l` past the sentinel, or more).
-    var newestLineY: (id: String, y: CGFloat)?
+    /// Content-space span of the newest transcript line (`Theme.Space.l` past the sentinel or preceding pending row).
+    var newestLineSpan: ChatRowSpan?
+    /// Content-space span of the pending/undelivered row immediately preceding the newest transcript line, if any.
+    var beforeNewestSpan: ChatRowSpan?
+    /// Latest flattened row order built for `chatRows` (newest first), used by missing-row hole detection (#22618).
+    var stackRows: [ChatStackRow] = []
+    /// ID of the pending/undelivered row directly before `lines.last`, if any.
+    var beforeNewestID: String?
     var startMendedAt = Date.distantPast
+    var startMendTask: Task<Void, Never>?
+    var missingRowTask: Task<Void, Never>?
     #if DEBUG
     var startMends = 0 // lists built again for a misplaced newest end (#7382), for the scroll probe
+    var missingRowMends = 0 // lists built again for a missing visible row hole (#22618), for the scroll probe
     #endif
     #if DEBUG
     /// Landings that left nothing drawn (`ChatView.mendBlankLanding`, `probe.chat-rows`).
@@ -9107,7 +9485,9 @@ private struct VerticalBarsEdgeReader: ViewModifier {
     @Binding var vertical: Bool
 
     func body(content: Content) -> some View {
-        content.onChange(of: edge != nil, initial: true) { _, v in vertical = v }
+        content.onChange(of: edge != nil, initial: true) { _, v in
+            if vertical != v { vertical = v }
+        }
     }
 }
 #endif
@@ -9169,6 +9549,8 @@ nonisolated struct ChatRowsShown: Encodable, Equatable {
     var newestY: Int?
     /// Lists built again because the stack had placed its newest end elsewhere (`ChatView.mendMisplacedStart`).
     var startMends: Int
+    /// Lists built again because an expected visible row went missing from `drawnLines` (`ChatView.mendMissingRow`).
+    var missingRowMends: Int
 }
 #endif
 

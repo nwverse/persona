@@ -17,7 +17,7 @@ import { Button, cx, Dialog } from "../../ui/atoms";
 import { ErrorDetailsText, ErrorNotice } from "../../ui/ErrorNotice";
 import { Icon } from "../../ui/icons";
 import { Markdown } from "../../ui/Markdown";
-import { SegmentView } from "./SegmentView";
+import { SegmentView, type RenderTraceInput } from "./SegmentView";
 import { LatestReplyId } from "./latest-message-time";
 import { CompactDivider } from "./Steps";
 import { t } from "../../i18n";
@@ -29,6 +29,7 @@ import { OverlayBoundary } from "../LazyOverlay";
 export const APIErrorDetails = lazyPage(() => import("./APIErrorDetails").then((m) => m.APIErrorDetails));
 export const RefusalNotice = lazyPage(() => import("./RefusalNotice").then((m) => m.RefusalNotice));
 const EmptyResponse = lazy(() => import("./EmptyResponse"));
+const SupervisionTrace = lazy(() => import("./SupervisionTrace"));
 
 export interface LineProps {
   line: ChatLine;
@@ -52,6 +53,7 @@ export interface LineProps {
   exhausted?: RecoveryExhaustedView | null;
   /** Inside an opened supervision trace, show complete injected inputs. */
   trace?: boolean;
+  renderTraceInput?: RenderTraceInput;
   /** A finished exchange before the last two may skip drawing off screen (SegmentView `offscreen`). */
   offscreen?: (section: HTMLElement) => () => void;
   /** The latest finished reply, when this line contains it. */
@@ -77,7 +79,7 @@ export const ChatLineView = memo(function ChatLineView(props: LineProps) {
   );
 });
 
-function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, fix, turnErrorCode, limit, exhausted, trace, offscreen, busy, retryEmpty, dockTurnClock, liveLabel }: LineProps) {
+function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, fix, turnErrorCode, limit, exhausted, trace, renderTraceInput, offscreen, busy, retryEmpty, dockTurnClock, liveLabel }: LineProps) {
   switch (line.kind) {
     case "supervision":
       return <SupervisionLine line={line} mid={mid} sid={sid} streaming={streaming} expandFold={expandFold} assistant={assistant} dockTurnClock={dockTurnClock} liveLabel={liveLabel} />;
@@ -86,6 +88,7 @@ function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, 
         <SegmentView
           seg={line.seg}
           trace={trace}
+          renderTraceInput={renderTraceInput}
           live={line.live}
           mid={mid}
           sid={sid}
@@ -102,7 +105,7 @@ function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, 
         />
       );
     case "notice":
-      return <LineNotice item={line.item} assistant={assistant} />;
+      return <LineNotice item={line.item} assistant={assistant} onDivider={line.onDivider} />;
     case "compact":
       return <CompactDivider item={line.item} />;
     case "recaps":
@@ -142,17 +145,19 @@ function SupervisionLine({ line, ...props }: LineProps & { line: Extract<ChatLin
         <span className="min-w-0 truncate">{t(line.source ? (line.live ? "chat-lines.background_running" : "chat-lines.background_done") : line.live ? "chat-lines.supervision_running" : "chat-lines.supervision_done")}</span>
         <Icon name="chevronRight" size={14} className="shrink-0" style={{ transform: open ? "rotate(90deg)" : undefined }} />
       </button>
-      {open && <div className="flex min-w-0 flex-col gap-3 border-l-2 border-tool-rail pl-3" data-supervision-trace>
-        {line.lines.map((child) => <LineBody key={child.id} {...props} line={child} dockTurnClock={("live" in child && child.live && props.dockTurnClock) || undefined} liveLabel={("live" in child && child.live && props.liveLabel) || undefined} streaming={child === line.lines.at(-1) || (child.kind === "segment" && child.live) ? props.streaming : undefined} trace />)}
-      </div>}
+      {open && <Suspense fallback={null}><SupervisionTrace line={line} {...props} renderLine={LineBody} /></Suspense>}
     </section>
   );
 }
 
 /** A notice on a line of its own: a wake opening new work (a hairline divider), "Interrupted", or a long local command's output. */
-function LineNotice({ item, assistant }: { item: Item; assistant?: boolean }) {
+function LineNotice({ item, assistant, onDivider }: { item: Item; assistant?: boolean; onDivider?: boolean }) {
   const [open, setOpen] = useState(false);
-  if (item.model_refusal) return <Suspense fallback={null}><RefusalNotice item={item} plain={assistant} /></Suspense>;
+  if (item.model_refusal) {
+    // a Persona conversation's refusal whose switch the exchange's model divider already says, with its reason (#23233)
+    if (assistant && onDivider) return null;
+    return <Suspense fallback={null}><RefusalNotice item={item} plain={assistant} /></Suspense>;
+  }
   if (item.wake) {
     const w = wakeSummary(item);
     return (
@@ -270,7 +275,7 @@ const CLOSED_RECAPS = "persona.closedRecaps";
 const DISMISSED_ERRORS = "persona.dismissedErrors";
 
 /** What was closed in one conversation (`key`), by id, kept in this browser: the newest 200 or so conversations. */
-function closedIn(store: string, key: string): string | undefined {
+export function closedIn(store: string, key: string): string | undefined {
   try {
     return (JSON.parse(localStorage.getItem(store) ?? "{}") as Record<string, string>)[key];
   } catch {
@@ -278,7 +283,7 @@ function closedIn(store: string, key: string): string | undefined {
   }
 }
 
-function closeIn(store: string, key: string, id: string) {
+export function closeIn(store: string, key: string, id: string) {
   let all: Record<string, string> = {};
   try {
     all = JSON.parse(localStorage.getItem(store) ?? "{}");

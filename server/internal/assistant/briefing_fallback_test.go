@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -78,19 +80,6 @@ func briefFallbackFacts() *briefFacts {
 
 func attachBriefFallback(s *Service, session, label string, fallbackOnly bool) {
 	s.briefSetSessionRun(session, &briefRun{Facts: briefFallbackFacts(), Label: label, FallbackOnly: fallbackOnly})
-}
-
-func initBriefFallbackState(s *Service) {
-	s.fleet.mu.Lock()
-	s.fleet.interactions = map[string]*pending{}
-	s.fleet.mu.Unlock()
-	s.todos.mu.Lock()
-	s.todos.loaded, s.todos.todos, s.todos.activeBySession = true, map[string]*Todo{}, map[[2]string]string{}
-	s.todos.mu.Unlock()
-	s.accept.mu.Lock()
-	s.accept.loaded, s.accept.asks = true, map[string]*acceptAsk{}
-	s.accept.mu.Unlock()
-	s.fleetUp.Store(true)
 }
 
 // One routine at one scheduled due has one receipt, independent of the run id and of the bounded display history. A
@@ -462,7 +451,7 @@ func briefRetryRun(t *testing.T, succeedRetry bool) (*Service, *fakeHub, *briefF
 				if f.sessions["server"][i].SessionID == "s1" {
 					f.sessions["server"][i].Status, f.sessions["server"][i].State = proto.StatusIdle, proto.StateIdle
 					if step == 1 || !succeedRetry {
-						f.sessions["server"][i].TurnError = "API Error: 401 invalid API key"
+						f.sessions["server"][i].TurnError = "API Error: 400 invalid_request_error"
 					}
 				}
 			}

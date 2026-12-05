@@ -46,13 +46,12 @@ import { ComposerDictation } from "./ComposerDictation";
 import { ComposerField, preloadInlineField } from "./ComposerField";
 import type { ComposerImageStageHandle } from "./ComposerImageStage";
 import type { InlineMentionInputHandle } from "./InlineMentionInput";
-import { QuoteBars } from "./Quote";
 import type { ComposerPanelHandle, MentionRow, MentionSource, PanelPick } from "./ComposerPanel";
 import { OverlayBoundary } from "../LazyOverlay";
 import type { PlanMode } from "./PermissionPicker";
 import { useSendHistory } from "./useSendHistory";
 import { permissionsCommand, PERMISSIONS_COMMAND, requestPermissionPicker } from "../../lib/permissions-command";
-import { hasSlashSkillQuery, openPickerCommand, rankCommands } from "../../lib/composer-commands";
+import { hasSlashSkillQuery, openPickerCommand, rankCommands, SLASH_LIMIT } from "../../lib/composer-commands";
 import { escapeCountsForEdit, upStartsEdit, type EditLastBox } from "../../lib/edit-last-key";
 import { t } from "../../i18n";
 import type { ComposerAction } from "../../core/module-host";
@@ -60,6 +59,8 @@ import type { ComposerAction } from "../../core/module-host";
 // The + / @ panel loads on picker intent.
 const ComposerPanel = lazyPage(() => import("./ComposerPanel").then((m) => m.ComposerPanel));
 const AssistantComposerPanel = lazyPage(() => import("./AssistantComposerPanel").then((m) => m.AssistantComposerPanel));
+// The quote tray and its labels only load for a draft that has a quote or comment.
+const QuoteBars = lazyPage(() => import("./ComposerQuoteBars").then((m) => m.QuoteBars));
 const loadComposerOverlays = () => import("./ComposerOverlays");
 const ComposerOverlay = lazyPage(() => loadComposerOverlays().then((m) => m.ComposerOverlay));
 const preloadComposerOverlay = () => void ComposerOverlay.preload().catch(() => {});
@@ -151,6 +152,7 @@ export const Composer = memo(function Composer({
   trailing,
   suggestion,
   suggestionRisky,
+  suggestionHidden,
   mention,
   planMode,
   onFocusChange,
@@ -204,6 +206,9 @@ export const Composer = memo(function Composer({
   suggestion?: string;
   /** The suggestion is risky (Session.suggestion_risky): it is only filled in, with no one-tap send. */
   suggestionRisky?: boolean;
+  /** A card waits in the chat's dock (a question, an approval, a task decision): the suggestion is not offered, so the
+   *  card stays the one place to answer it (#23226). Unlike `needsYou` it changes nothing about sending. */
+  suggestionHidden?: boolean;
   /** Turns on the @ menu: the chat's files and folder, and other sessions. */
   mention?: MentionSource;
   /** The + / @ panel's Plan mode check row (#5324, PermissionPicker.tsx `usePlanMode`), where the session has modes. */
@@ -307,6 +312,22 @@ export const Composer = memo(function Composer({
     split.skills.forEach((r) => addContext(draftKey, r));
     return readInlineDraft(split.text);
   };
+  const storedText = useMemo(() => skillDraft(contexts, writeInlineDraft(doc)), [contexts, doc]);
+  const history = useSendHistory({
+    draftKey,
+    draft: storedText,
+    doc,
+    editorText: draft,
+    replaceDraft: (text) => {
+      const next = restoreSkills(text);
+      setDraft(next);
+      return next;
+    },
+    setCaret,
+    input,
+    disabled: disabled || !!editor,
+  });
+  const recall = history.recall;
   const skillEnvironment = editingPrompt && !mention ? "" : JSON.stringify([machineId, mention?.cwd, mention?.skills]);
   const catalogMemory = useMemo<import("./useSkillCatalog").CatalogMemory>(() => ({}), [skillEnvironment, draftKey]);
   const previousSkillEnvironment = useRef(skillEnvironment);
@@ -327,7 +348,7 @@ export const Composer = memo(function Composer({
 
   const quote = quotes.length > 0;
   // pictures being read for this box, counted against a message's pictures before they land (their size unknown yet)
-  const reading = useRef(0);
+  const reading = useMemo(() => ({ current: 0 }), [draftKey]);
   const commentReads = useMemo(() => new Set<object>(), [draftKey]);
   const limits = () => imageLimitsFor(agent);
   // whether a picture of `size` base64 characters fits beside those in the box and those being read (#12973)
@@ -340,8 +361,9 @@ export const Composer = memo(function Composer({
     void loadComposerOverlays().then((m) => m.showImageRoomError(why, limits()));
   const imageTarget = { draftKey, machineId, uploadDest, limits };
   const appendImage = (a: Attachment) => {
-    preloadComposerOverlay();
     setComposerImages(draftKey, [...getComposerImages(draftKey), a]);
+    if (!mounted.current || keyNow.current !== draftKey) return;
+    preloadComposerOverlay();
     setImagePreview((cur) => (cur && !cur.closing ? { ...cur, id: a.id } : cur));
   };
   const closeImagePreview = () => {
@@ -394,11 +416,14 @@ export const Composer = memo(function Composer({
     if (from !== draftKey) closeConfirmation();
     if (carryDraft && from !== draftKey && (doc.length || getComposerImages(from).length || getComposerPasted(from).length)) {
       // the same conversation re-addressed: what is being typed stays, saved under its new key only
-      storeDraft(draftKey, skillDraft(getContexts(from), writeInlineDraft(doc)));
-      storeDraft(from, "");
+      const previous = history.previousDraft(doc);
+      if (previous !== "") {
+        storeDraft(draftKey, previous ?? skillDraft(getContexts(from), writeInlineDraft(doc)));
+        storeDraft(from, "");
+      }
       moveComposerImages(from, draftKey);
       moveComposerPasted(from, draftKey);
-      return;
+      if (previous === undefined) return;
     }
     setDraft(restoreSkills(storedValue(`draft:${draftKey}`) ?? ""));
     setPlusOpen(false);
@@ -416,6 +441,12 @@ export const Composer = memo(function Composer({
   // "Quote" / "Edit" / a queued message pulled back / an edited picture, from the chat (lib/drafts.ts)
   const draftNow = useRef(doc);
   draftNow.current = doc;
+  const recoverUnsent = (value: InlineDocument) => {
+    const shown = draftNow.current;
+    const previous = history.previousDraft(shown);
+    const kept = previous === undefined ? shown : restoreSkills(previous);
+    setDraft((cur) => joinDrafts(value, cur === shown ? kept : cur));
+  };
   useEffect(() => {
     if (editingPrompt) return;
     let lastReplace = 0;
@@ -424,8 +455,8 @@ export const Composer = memo(function Composer({
       // a send from an earlier box of this conversation failed: its words come back even while sending is off
       if (e.type === "unsent") {
         const split = splitSkillDraft(e.text);
+        recoverUnsent(readInlineDraft(split.text));
         split.skills.forEach((r) => addContext(draftKey, r));
-        setDraft((cur) => joinDrafts(readInlineDraft(split.text), cur));
         return;
       }
       if (!canTake.current) return;
@@ -531,7 +562,7 @@ export const Composer = memo(function Composer({
     const u = unsaved.current;
     if (!u) return;
     unsaved.current = null;
-    if (u.current()) storeDraft(u.key, skillDraft(getContexts(u.key), u.text));
+    if (u.current()) storeDraft(u.key, u.text);
   }, []);
   // The render that moves the box to another conversation still holds the old words: they are not that one's draft
   // (the box reads its own next, and this runs again if it differs).
@@ -542,10 +573,12 @@ export const Composer = memo(function Composer({
       savedFor.current = draftKey;
       return;
     }
-    unsaved.current = { key: draftKey, text: writeInlineDraft(doc), current: canWriteDraft };
+    // A recall leaves any pending real draft intact, including one Ctrl+R temporarily replaced.
+    if (recall) return saveDraft();
+    unsaved.current = { key: draftKey, text: storedText, current: canWriteDraft };
     const t = setTimeout(saveDraft, 250);
     return () => clearTimeout(t);
-  }, [doc, draftKey, saveDraft, contexts, canWriteDraft, editingPrompt]);
+  }, [doc, draftKey, saveDraft, storedText, recall, canWriteDraft, editingPrompt]);
   useEffect(() => {
     // visibilitychange to hidden reaches mobile WebViews that never fire pagehide; saveDraft is a no-op without unsaved words
     const flushOnHidden = () => {
@@ -616,11 +649,11 @@ export const Composer = memo(function Composer({
     el.setSelectionRange(a, b);
   }, [expanded]);
 
-  const quickPrompts = useQuickPrompts();
+  const quickPrompts = useQuickPrompts(draft.startsWith("/"));
   // your saved prompts (#7329) after the chat's own commands, read once a box has the focus or a "/"
   const savedPrompts = useSavedPromptRows(focused || draft.startsWith("/"));
   const allCommands = useMemo(() => [...commands, ...savedPrompts, ...promptCommands(quickPrompts)], [commands, savedPrompts, quickPrompts]);
-  const query = dismissed || hasInline ? null : parseSlash(draft);
+  const query = dismissed || hasInline || recall ? null : parseSlash(draft);
   // A /loop draft gets a line under the box saying what it will do (only where the menu offers /loop: Claude agents).
   const loop = commands.some((c) => c.text === LOOP_TEXT) ? loopHint(draft) : null;
   // Keep bare "/" focused on commands; a non-empty "/<keyword>" also matches against the active skill catalog.
@@ -629,11 +662,33 @@ export const Composer = memo(function Composer({
   const menusShown = useRef({ slash: false, at: false });
   const slashOpen = !disabled && query !== null && (allCommands.length > 0 || slashSkillActive) && (!ime.composing || menusShown.current.slash);
   const closeSlash = useCallback(() => setDismissed(true), []);
-  const rows = useMemo(() => (slashOpen ? rankCommands(allCommands, query) : []), [slashOpen, query, allCommands]);
-  useEffect(() => setActive(0), [query]);
+  const [heldSlashRow, setHeldSlashRow] = useState<{ query: string; row: Command }>();
+  const rows = useMemo(() => {
+    const ranked = slashOpen ? rankCommands(allCommands, query) : [];
+    if (heldSlashRow?.query === query && ranked.length === SLASH_LIMIT && allCommands.includes(heldSlashRow.row) && !ranked.includes(heldSlashRow.row)) {
+      ranked[SLASH_LIMIT - 1] = heldSlashRow.row;
+    }
+    return ranked;
+  }, [slashOpen, query, allCommands, heldSlashRow]);
+  useEffect(() => { setActive(0); setHeldSlashRow(undefined); }, [query, draftKey]);
+  const [previousSlash, setPreviousSlash] = useState({ query, rows, quickPrompts });
+  if (rows !== previousSlash.rows) {
+    setPreviousSlash({ query, rows, quickPrompts });
+    // Keep the command selected before the command or skill palette sees the new ranking.
+    const selected = query === previousSlash.query && quickPrompts !== previousSlash.quickPrompts ? previousSlash.rows[active] : undefined;
+    if (selected) {
+      const index = rows.findIndex((row) => (row.key ?? row.word) === (selected.key ?? selected.word));
+      if (index >= 0 && index !== active) setActive(index);
+      // A late match can push the selected command past the cap.
+      if (index < 0 && query !== null && rows.length === SLASH_LIMIT && allCommands.includes(selected)) {
+        setHeldSlashRow({ query, row: selected });
+        setActive(SLASH_LIMIT - 1);
+      }
+    }
+  }
 
   // @: the token just before the caret (lib/mentions.ts)
-  const atToken = !disabled && mention && focused && !dismissed && query === null && caret >= 0 && caret <= draft.length ? mentionAt(draft, caret) : null;
+  const atToken = !disabled && mention && focused && !dismissed && !recall && query === null && caret >= 0 && caret <= draft.length ? mentionAt(draft, caret) : null;
   const token = atToken && (!ime.composing || menusShown.current.at) ? atToken : null;
   const mOpen = Boolean(token);
   menusShown.current = { slash: slashOpen, at: mOpen };
@@ -645,17 +700,6 @@ export const Composer = memo(function Composer({
 
   const trackCaret = ([from, to]: InlineSelection) => setCaret(from === to ? from : -1);
 
-  const historyDraft = useMemo(() => skillDraft(contexts, writeInlineDraft(doc)), [contexts, doc]);
-  // ↑ / ↓ recall and Ctrl+R search of what was sent (useSendHistory.ts); desktop only
-  const history = useSendHistory({
-    draftKey,
-    draft: historyDraft,
-    editorText: draft,
-    setDraft: (text) => setDraft(restoreSkills(text)),
-    setCaret,
-    input,
-    disabled: disabled || !!editor,
-  });
   // what ↑ and Esc Esc may start an edit from (lib/edit-last-key.ts); the page's dialogs are looked up only for those keys
   const editBox = (): EditLastBox => ({
     offered: Boolean(onEditLastMessage),
@@ -755,7 +799,7 @@ export const Composer = memo(function Composer({
     const files = Array.from(picked);
     const { addPickedFiles } = await loadComposerOverlays();
     await addPickedFiles(files, imageTarget, {
-      current: () => mounted.current && keyNow.current === draftKey && canWriteDraft(),
+      current: canWriteDraft,
       reading, roomForImage, attach: appendImage,
     });
   };
@@ -799,7 +843,7 @@ export const Composer = memo(function Composer({
   // Claude's suggested next message (iOS SuggestionPill): while the box is empty and the agent waits for a message
   // (not working, not on a card); a tap fills it
   // in, "Send now" sends it as it is (the node drops it once the agent works again)
-  const pill = suggestion && suggestion !== sentPill && !blocked && !draft && !pastedBlocks.length && !atts.length && !contexts.length && !quote && !working && !needsYou && !disabled ? suggestion : null;
+  const pill = suggestion && suggestion !== sentPill && !blocked && !draft && !pastedBlocks.length && !atts.length && !contexts.length && !quote && !working && !needsYou && !suggestionHidden && !disabled ? suggestion : null;
   const fillSuggestion = (text: string) => {
     setDraft([text]);
     setDismissed(true);
@@ -924,7 +968,7 @@ export const Composer = memo(function Composer({
       // the box closed or shows another conversation now: the words go back to this conversation's draft (its open
       // box, or the stored one).
       if (mounted.current && keyNow.current === draftKey) {
-        setDraft((cur) => joinDrafts(value, cur));
+        recoverUnsent(value);
       } else {
         if (value.length) sendDraft(draftKey, { type: "unsent", text: writeInlineDraft(value) });
       }
@@ -1090,15 +1134,17 @@ export const Composer = memo(function Composer({
         {editor ? <ContextChipList refs={contexts} onRemove={(id) => editor.onChange(editor.text, contexts.filter((r) => r.id !== id))} /> : <ContextChips draftKey={draftKey} />}
         <ForwardBars draftKey={draftKey} onRemove={() => input.current?.focus()} />
         {quote && (
-          <QuoteBars
-            draftKey={draftKey}
-            quotes={quotes}
-            onAddCommentImages={disabled || editor || loadingDraft ? undefined : addCommentImages}
-            onRemove={(id) => {
-              removeQuote(draftKey, id);
-              input.current?.focus();
-            }}
-          />
+          <Suspense fallback={null}>
+            <QuoteBars
+              draftKey={draftKey}
+              quotes={quotes}
+              onAddCommentImages={disabled || editor || loadingDraft ? undefined : addCommentImages}
+              onRemove={(id) => {
+                removeQuote(draftKey, id);
+                input.current?.focus();
+              }}
+            />
+          </Suspense>
         )}
         {(atts.length > 0 || files.length > 0) && (
           // on the card's 6 px padding, so a tile's control radius (8) is concentric with the card's (14)
@@ -1261,6 +1307,7 @@ export const Composer = memo(function Composer({
               }
               return;
             }
+            if (e.key === "Escape" && !innerOverlay && !dictating && !document.querySelector("[role=dialog],[role=menu]") && history.dismissOnEscape(e)) return;
             if (e.key === "Escape" && onEditLastMessage && escapeCountsForEdit(e, editBox())) {
               e.preventDefault();
               e.stopPropagation();
@@ -1288,7 +1335,6 @@ export const Composer = memo(function Composer({
           }}
           placeholder={pill && hasFinePointer() ? t("chat-composer.suggestion", { suggestion: pill }) : placeholder}
           label={editor?.label ?? t("chat-composer.message")}
-          title={!editor && hasFinePointer() ? (onEditLastMessage ? t("composer.history_hint_edit") : t("composer.history_hint")) : undefined}
           style={{
             minHeight: imageExpanded ? (compact ? 44 : 64) : undefined,
             maxHeight: imageExpanded ? "min(240px, calc(var(--kb-h) * 0.28))" : grow.cap ? `min(${grow.cap}px, ${INPUT_MAX})` : INPUT_MAX,
@@ -1316,6 +1362,16 @@ export const Composer = memo(function Composer({
             <span className="min-w-0 truncate">{loop.text}</span>
           </div>
         )}
+        <div className={cx("flex items-center justify-between gap-2 px-2 text-xs text-ink-2", !recall && "sr-only")}>
+          {recall && (
+            <span role="status">{t("composer.history_list")}{recall.count > 0 && ` · ${recall.position}/${recall.count}`}</span>
+          )}
+          {recall && (
+            <button type="button" aria-label={t("composer.recall_clear")} onClick={history.clear} onKeyDown={history.dismissOnEscape} className={TOOL}>
+              <Icon name="x" size={14} />
+            </button>
+          )}
+        </div>
         {nudge > 0 && blocked && (
           <div role="status" data-testid="composer-nudge" className="flex items-center gap-1.5 px-2 text-[11.5px] text-ink-2" style={{ animation: "fade-in 160ms ease-out both" }}>
             <Icon name="info" size={12} stroke={2.2} className="shrink-0 text-accent-ink" />
@@ -1372,9 +1428,9 @@ export const Composer = memo(function Composer({
                 apply: (next) => {
                   draftNow.current = next;
                   setDraft(next);
-                  const text = writeInlineDraft(next);
+                  const text = history.previousDraft(next) ?? skillDraft(getContexts(draftKey), writeInlineDraft(next));
                   unsaved.current = { key: draftKey, text, current: canWriteDraft };
-                  storeDraft(draftKey, skillDraft(getContexts(draftKey), text));
+                  storeDraft(draftKey, text);
                 },
               }}
             />

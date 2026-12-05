@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -37,7 +38,7 @@ func TestTaskWorkspaceRouteScopes(t *testing.T) {
 	for _, pattern := range assistantwire.Routes {
 		method, path, _ := strings.Cut(pattern, " ")
 		suffix, ok := strings.CutPrefix(path, taskWorkspacePrefix)
-		if !ok || slices.Contains([]string{"/board", "/health", "/capabilities"}, suffix) {
+		if !ok || slices.Contains([]string{"/board", "/history", "/health", "/capabilities"}, suffix) {
 			continue
 		}
 		t.Run(pattern, func(t *testing.T) {
@@ -89,8 +90,8 @@ func TestTaskWorkspaceConfigUsesTheExistingStoresPostgres(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.hello.KB = &KBSettings{}
 	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t),
-		KB: &KBOptions{Dir: t.TempDir()}, ModulesOff: ReadModuleSwitch(t.Context(), st, t.Logf)}))
-	t.Cleanup(s.kbEnd)
+		KB: &knowledge.Options{Dir: t.TempDir()}, ModulesOff: ReadModuleSwitch(t.Context(), st, t.Logf)}))
+	t.Cleanup(s.knowledge.End)
 	e := &todoEnv{t: t, s: s, f: f}
 	const target = "?manager=assistant"
 

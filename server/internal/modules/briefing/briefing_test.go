@@ -183,6 +183,7 @@ func (h *fakeHost) Feed() modapi.FeedPort                                      {
 func (h *fakeHost) Delivery() modapi.DeliveryPort                              { return h.delivery }
 func (h *fakeHost) DayRecap() modapi.DayRecapPort                              { return h.dayRecap }
 func (h *fakeHost) WeeklyReview() modapi.WeeklyReviewPort                      { return nil }
+func (h *fakeHost) OwnerUtterances() modapi.OwnerUtterancePort                 { return nil }
 func (h *fakeHost) Prompts() modapi.PromptPort                                 { return h.prompts }
 
 type fakeTasks struct {
@@ -200,6 +201,7 @@ type fakeTasks struct {
 	setup        *modapi.BriefSetup
 	setupTold    int
 	digestMarked bool
+	digest       []modapi.BriefTask
 }
 
 func (f *fakeTasks) BotLang(context.Context) string          { return f.lang }
@@ -235,7 +237,7 @@ func (f *fakeTasks) TaskBriefDigest(_ context.Context, _ time.Time, _ *time.Loca
 	if mark {
 		f.digestMarked = true
 	}
-	return nil, nil
+	return f.digest, nil
 }
 func (f *fakeTasks) SetupFor(context.Context, time.Time, *time.Location, string, string) *modapi.BriefSetup {
 	return f.setup

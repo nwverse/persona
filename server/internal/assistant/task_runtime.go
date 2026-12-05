@@ -18,6 +18,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+var errRuntimeDeliveryAssociation = errors.New("delivery_pr association failed")
+
 const unobservedExternalWait = 2 * time.Hour
 
 // Match an explicit next actor. A mention such as "the supervisor said to wait for CI" is not a handoff.
@@ -106,7 +108,7 @@ func sameTaskRuntime(a, b Todo) bool {
 func taskRuntimeWork(t Todo, lang i18n.Lang) *proto.WorkState {
 	switch t.Phase {
 	case assistantwire.TaskPhaseDone:
-		return &proto.WorkState{Phase: proto.WorkDone, Line: workT(lang, "done")}
+		return &proto.WorkState{Phase: proto.WorkDone, Line: i18n.T(lang, "assistant-agents_triage.done")}
 	case assistantwire.TaskPhaseWaiting:
 		if w := t.WaitState; w != nil && w.WaitingOn.Valid() {
 			on := proto.WaitExternal
@@ -262,7 +264,7 @@ func (s *Service) reportedRuntimeDeliveryPR(ctx context.Context, t Todo, machine
 	if err != nil || link.Kind != "pull_request" {
 		// Extension providers can define custom review paths; accept them when
 		// already saved on this to-do as a pull_request link.
-		if linkShape(repository.LinkInput{URL: raw}) == nil {
+		if repository.CheckLinkInput(repository.LinkInput{URL: raw}) == nil {
 			if rows, ok := s.replyRepositoryBindings(ctx, t.ID); ok {
 				for _, row := range rows {
 					for _, saved := range row.Links {
@@ -274,13 +276,13 @@ func (s *Service) reportedRuntimeDeliveryPR(ctx context.Context, t Todo, machine
 						case repository.LinkRoleDelivery:
 							return saved.CanonicalURL, nil
 						case repository.LinkRoleReference:
-							return "", errors.New("delivery_pr is recorded as a reference")
+							return "", fmt.Errorf("%w: delivery_pr is recorded as a reference", errRuntimeDeliveryAssociation)
 						}
 					}
 				}
 			}
 		}
-		return "", errors.New("delivery_pr must be a full pull request URL")
+		return "", fmt.Errorf("%w: delivery_pr must be a full pull request URL", errRuntimeDeliveryAssociation)
 	}
 	pr := link.CanonicalURL
 	rows, ok := s.replyRepositoryBindings(ctx, t.ID)
@@ -297,7 +299,7 @@ func (s *Service) reportedRuntimeDeliveryPR(ctx context.Context, t Todo, machine
 			case repository.LinkRoleDelivery:
 				return saved.CanonicalURL, nil
 			case repository.LinkRoleReference:
-				return "", errors.New("delivery_pr is recorded as a reference")
+				return "", fmt.Errorf("%w: delivery_pr is recorded as a reference", errRuntimeDeliveryAssociation)
 			}
 		}
 	}
@@ -311,7 +313,7 @@ func (s *Service) reportedRuntimeDeliveryPR(ctx context.Context, t Todo, machine
 	if accepted := taskReplyAcceptedPR(pr, links); accepted.canonical != "" {
 		return accepted.canonical, nil
 	}
-	return "", errors.New("delivery_pr needs a bound delivery link or proof from the Agent's checkout")
+	return "", fmt.Errorf("%w: delivery_pr needs a bound delivery link or proof from the Agent's checkout", errRuntimeDeliveryAssociation)
 }
 
 func (st *todoStage) advanceRuntimeStage() {

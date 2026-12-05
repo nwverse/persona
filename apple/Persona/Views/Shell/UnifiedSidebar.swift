@@ -141,8 +141,7 @@ struct SidebarWaitingBadge: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        let waiting = model.agentsWaiting
-        if waiting > 0 {
+        if let waiting = model.agentsWaiting, waiting > 0 {
             CountBadge(count: waiting, look: .needs, label: StateName.count(.needsYou, waiting))
                 .offset(x: Theme.Space.xs, y: -Theme.Space.xs)
                 .allowsHitTesting(false)
@@ -169,7 +168,7 @@ nonisolated extension ShellPage {
         switch self {
         case .inbox, .todos, .routines, .knowledge, .machines, .health, .recordings, .extensionPage, .messages, .space, .newSpace: true
         #if os(iOS)
-        case .starred, .notifications: true
+        case .starred: true
         #endif
         case .newConversation, .profile, .conversation: false
         }
@@ -267,7 +266,6 @@ struct UnifiedSidebarColumn<Agents: View>: View {
                          openRecordingsPage: { show(.recordings) },
                          openMessages: MessagesPreference.shared.shows ? { show(.messages) } : nil,
                          openStarred: { show(.starred) },
-                         openNotifications: { show(.notifications) },
                          part: part, shared: state.ui, shownPlace: state.shownPlace,
                          foldColumn: inDrawer ? nil : showList?.hide)
     }
@@ -297,8 +295,7 @@ struct SidebarNeedsJump: View {
     let state: UnifiedSidebar
 
     var body: some View {
-        let waiting = model.agentsWaiting
-        if waiting > 0 {
+        if let waiting = model.agentsWaiting, waiting > 0 {
             Button {
                 Haptics.tap()
                 state.scrollToNeeds?()
