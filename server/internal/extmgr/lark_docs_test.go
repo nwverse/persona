@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/lark"
 )
 
 func TestLarkDocsLinkReadsTheWholeDocxOrWiki(t *testing.T) {
@@ -322,6 +324,27 @@ func TestLarkDocsFeatureFollowsLarkCLI(t *testing.T) {
 	}
 	if raw, _ := os.ReadFile(calls); strings.TrimSpace(string(raw)) != "--version" {
 		t.Fatalf("the probe ran %q", raw)
+	}
+}
+
+// A configured lark.cli.bin (a command name or an absolute path) is the lark-cli lark_docs probes and reads with, as the
+// manager's other lark-cli calls do.
+func TestLarkDocsRunsTheConfiguredLarkCLI(t *testing.T) {
+	needsLarkCLI(t)
+	h := newTestManager(t)
+	larkDocsUse(t, "lark-cli-not-installed-for-this-test")
+	bin, calls := larkDocsFakeCLI(t, larkDocsSmallAnswer)
+	h.cfg.Lark.CLI = &lark.CLIConfig{Bin: bin}
+	h.probeLarkDocs(t.Context())
+	if !slices.Contains(h.features(), larkDocsFeature) {
+		t.Fatalf("features %v without the configured lark-cli", h.features())
+	}
+	if rec := larkDocsGet(h, "format=json&url="+url.QueryEscape("https://example.feishu.cn/docx/A1")); rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), `"title":"T"`) {
+		t.Fatalf("read: %d %s", rec.Code, rec.Body)
+	}
+	if raw, _ := os.ReadFile(calls); !strings.Contains(string(raw), "docs +fetch") {
+		t.Fatalf("the configured lark-cli ran %q", raw)
 	}
 }
 

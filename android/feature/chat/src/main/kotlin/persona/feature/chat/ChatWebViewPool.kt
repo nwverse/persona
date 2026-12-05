@@ -19,11 +19,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.webkit.*
 import java.util.concurrent.Executors
-import persona.core.inbox.WebLinkKind
-import persona.core.inbox.webLinkKind
 import persona.feature.inbox.WebHandoff
 import persona.feature.inbox.handOff
-import persona.feature.inbox.handOffWebNavigation
 import org.json.JSONTokener
 import kotlinx.coroutines.CompletableDeferred
 
@@ -328,12 +325,11 @@ internal class ChatWebViewPool(
                 popups.add(popup)
                 popup.webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                        // A page opens here; another app's link goes to that app as above (the window came from a tap).
-                        val target = request.url.toString()
-                        when (val handoff = if (webLinkKind(target) == WebLinkKind.Page) WebHandoff.Load else handOffWebNavigation(context, target)) {
-                            WebHandoff.Load -> ChatLinks.webUrl(target)?.let { this@apply.loadUrl(it) }
-                            is WebHandoff.Fallback -> this@apply.loadUrl(handoff.url)
-                            WebHandoff.Started, WebHandoff.Stay -> Unit
+                        // A page opens here; another app's link goes to that app under the same rule as above: a tap (or
+                        // its redirect) on the page on screen, so a script steering the window later cannot start an app.
+                        // handOff on this view loads a fallback here too.
+                        if (this@apply.handOff(request, appsAllowed = this@apply.parent != null && active === page) == WebHandoff.Load) {
+                            ChatLinks.webUrl(request.url.toString())?.let { this@apply.loadUrl(it) }
                         }
                         popup.post { if (popups.remove(popup)) popup.destroy() }
                         return true

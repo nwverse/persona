@@ -2,6 +2,7 @@ package extmgr
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"encoding/xml"
@@ -50,7 +51,8 @@ var (
 	larkDocsOther   = regexp.MustCompile(`^/(docs|doc|sheets|base|mindnotes|slides|file)/[^/]+`)
 )
 
-// larkDocsBin is the lark-cli the read runs (looked up as lark.cli's bin is); tests point it at a fake.
+// larkDocsBin is the lark-cli the read runs when lark.cli.bin names none (looked up as that bin is); tests point it at a
+// fake.
 var larkDocsBin = "lark-cli"
 
 // larkDocsEnabled reports whether documents may be read through lark-cli: the lark module is on.
@@ -92,8 +94,16 @@ type larkDocsProbe struct {
 
 // probeLarkDocs asks lark-cli for its version and keeps whether it answered.
 func (h *Manager) probeLarkDocs(ctx context.Context) {
-	_, err := cliport.NewRunner(cliwire.Config{Bin: larkDocsBin, Timeout: 15 * time.Second}).Version(ctx)
+	_, err := cliport.NewRunner(cliwire.Config{Bin: h.larkDocsCLI(), Timeout: 15 * time.Second}).Version(ctx)
 	h.larkDocsFound(err == nil)
+}
+
+// larkDocsCLI is the lark-cli the manager's other lark-cli calls run: lark.cli.bin, or larkDocsBin when none is configured.
+func (h *Manager) larkDocsCLI() string {
+	if c := h.cfg.Lark.CLI; c != nil {
+		return cmp.Or(c.Bin, larkDocsBin)
+	}
+	return larkDocsBin
 }
 
 // larkDocsFound keeps whether lark-cli runs here and tells the hub when that changed.
@@ -188,7 +198,7 @@ func larkDocsLink(raw string) (link, kind, token string, err error) {
 
 // fetchLarkDocument runs `docs +fetch` on link as lark-cli's default user and returns its JSON output.
 func (h *Manager) fetchLarkDocument(ctx context.Context, link string) ([]byte, error) {
-	return cliport.NewRunner(cliwire.Config{Bin: larkDocsBin, Timeout: larkDocsTimeout}).
+	return cliport.NewRunner(cliwire.Config{Bin: h.larkDocsCLI(), Timeout: larkDocsTimeout}).
 		Run(ctx, "docs", "+fetch", "--doc="+link, "--doc-format=xml")
 }
 
