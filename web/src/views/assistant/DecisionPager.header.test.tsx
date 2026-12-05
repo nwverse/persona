@@ -32,7 +32,7 @@ const question = {
 
 let host: HTMLDivElement;
 let root: Root;
-let openSource: ReturnType<typeof vi.fn>;
+let openSource: ReturnType<typeof vi.fn<(card: DecisionCard, target?: string) => void>>;
 
 function Pager({ cards }: { cards: DecisionCard[] }) {
   const pager = useDecisionPager(cards);
@@ -42,7 +42,7 @@ function Pager({ cards }: { cards: DecisionCard[] }) {
 const session = (approve: boolean) => upsertSession({ machine_id: "box", session_id: "agent", title: "Deploy agent", status: "idle", state: "needs_you", capabilities: { read: true, send: true, approve } } as Session);
 
 beforeEach(() => {
-  openSource = vi.fn();
+  openSource = vi.fn<(card: DecisionCard, target?: string) => void>();
   session(true);
   host = document.createElement("div");
   document.body.append(host);
