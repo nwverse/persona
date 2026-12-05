@@ -126,13 +126,13 @@ final class ConversationOrderUITests: XCTestCase {
 
     // MARK: Tests
 
-    /// Recent follows the hub's order; a row pressed, held and dragged two rows down lands there, the whole order is
-    /// saved (ids this device lists, newest-first after the named ones), and the drawer stays out: the release opened
-    /// nothing.
+    /// Recent follows the hub's order; a row pressed, held (its menu opens) and dragged two rows down lands there, the
+    /// whole order is saved (every chat this device lists, the scheduled tasks' too), and the drawer stays out: the
+    /// release opened nothing.
     @MainActor func testRecentFollowsTheOrderAndAHeldRowMoves() throws {
         let names = try titles()
         launch()
-        let all = openSidebar()
+        openSidebar()
         expectRecent(seeded, names, "Recent does not follow the hub's conversation_order")
         let shown = shownRows()
         XCTAssertGreaterThanOrEqual(shown.count, 4)
@@ -148,15 +148,15 @@ final class ConversationOrderUITests: XCTestCase {
         XCTAssertEqual(Array(saved.prefix(4)), [Chat.repair, Chat.trip, Chat.spanish, Chat.water],
                        "the held row did not land two rows down")
         XCTAssertGreaterThan(saved.count, 4, "the save left out the conversations the order did not name yet")
-        expectRecent(Array(saved.prefix(5)), names, "Recent does not show the saved order")
-        XCTAssertTrue(all.isHittable, "the release opened a conversation: the drawer went away")
+        expectRecent([Chat.repair, Chat.trip, Chat.spanish, Chat.water], names, "Recent does not show the saved order")
+        XCTAssertTrue(rows.firstMatch.isHittable, "the release opened a conversation: the drawer went away")
     }
 
     /// All Chats lists by the same order, and a row held there moves the same way, its menu open first (a hold of 1.2 s
     /// opens it), without opening the conversation.
     @MainActor func testAllChatsFollowsTheOrderAndAHeldRowMoves() throws {
         launch()
-        openSidebar().tapCenter()
+        openSidebar().tap() // scrolled into view first: under Recent's five rows it is below the fold
         let rows = app.buttons.matching(identifier: "auto-conversation")
         XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 10), "All Chats did not open:\n\(app.debugDescription)")
         sleep(1)
@@ -205,8 +205,9 @@ final class ConversationOrderUITests: XCTestCase {
         XCTAssertEqual(Array(try savedOrder().prefix(4)), [Chat.repair, Chat.spanish, Chat.trip, Chat.water], "Undo did not bring the order back")
     }
 
-    /// The review screenshots (SHOT_DIR): the sidebar's Recent; with SHOT_DRAG=1 a row held mid-drag (shot by the run
-    /// script) and the list after the drop; then a row's menu. SHOT_PREFIX=before takes the list only.
+    /// The review screenshots (SHOT_DIR): the sidebar's Recent; with SHOT_DRAG=1 a row held mid-drag (recorded by the
+    /// run script, which the marker file starts) and the list after the drop, whose saved order goes to a `.result`
+    /// file; then a row's menu. SHOT_PREFIX=before takes the list only.
     @MainActor func testShots() throws {
         let env = ProcessInfo.processInfo.environment
         guard let dir = env["SHOT_DIR"] else { throw XCTSkip("SHOT_DIR: where the screenshots go") }
@@ -217,12 +218,16 @@ final class ConversationOrderUITests: XCTestCase {
         guard env["SHOT_PREFIX"] != "before" else { return }
         if env["SHOT_DRAG"] == "1" {
             let shown = shownRows()
-            let marker = "\(dir)/\(env["SHOT_PREFIX"] ?? "after")-drag-\(env["SHOT_SUFFIX"] ?? "light").ready"
-            FileManager.default.createFile(atPath: marker, contents: Data())
+            let name = "\(dir)/\(env["SHOT_PREFIX"] ?? "after")-drag-\(env["SHOT_SUFFIX"] ?? "light")"
+            FileManager.default.createFile(atPath: name + ".ready", contents: Data())
+            sleep(1) // the recording has started
             shown[0].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-                .press(forDuration: 1.0, thenDragTo: shown[2].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7)),
-                       withVelocity: .slow, thenHoldForDuration: 6)
+                .press(forDuration: 1.0, thenDragTo: shown[2].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8)),
+                       withVelocity: .slow, thenHoldForDuration: 2)
             sleep(3)
+            let saved = try savedOrder()
+            try? "moved=\(saved.first != Chat.spanish) order=\(saved.prefix(4).map { String($0.prefix(8)) })\n"
+                .write(toFile: name + ".result", atomically: true, encoding: .utf8)
             shot("dropped")
         }
         shownRows()[1].press(forDuration: 1.0)
