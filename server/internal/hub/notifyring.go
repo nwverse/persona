@@ -199,8 +199,22 @@ func (h *Hub) notifyRingCandidates(capability string, replaySockets map[string]b
 	r := &h.rings
 	pending := make(map[string]ringedNotify, len(r.devices))
 	now := r.clock()
+	var routed map[string]bool
 	for device, d := range r.devices {
-		if capability != "" && !d.features[capability] && !replaySockets[device] || h.push.routed(device) {
+		if capability != "" && !d.features[capability] && !replaySockets[device] {
+			continue
+		}
+		if p := h.push; p != nil && routed == nil {
+			routed = make(map[string]bool)
+			p.mu.Lock()
+			for _, route := range p.devices {
+				if p.reachable(route) {
+					routed[route.DeviceID], routed[route.CredentialID] = true, true
+				}
+			}
+			p.mu.Unlock()
+		}
+		if device != "" && routed[device] {
 			continue
 		}
 		ok, quiet := wantsOn(device)
