@@ -11,14 +11,17 @@
 // token / pairing epoch, including another tab replacing the token). The loaded snapshot carries the owner generation
 // AND the exact token read at load. On a generation change the loaded rows are hidden in the same render, the previous
 // list read is aborted and its late answer fenced out, pending switch state is cleared, and the list is read again under
-// the new credential. A toggle first re-verifies the generation and token SYNCHRONOUSLY before the optimistic mutation
-// or the request, so a token written to localStorage by another tab but whose `storage` event is still queued retires the
-// click with no PUT; a click that passes pins the token/generation onto the PUT via an explicit auth context. A write
-// started under the old generation is fenced too: its late success or failure never optimistically mutates, reverts or
-// toasts into the replacement login, so a retained old category can never be applied through the new credential. This is
-// the same mounted-control rule NotificationConsumers follows (NotificationConsumers.credential.test.tsx,
-// ExtensionAlertSettings.credential-race.test.tsx, notify-credential-order.test.ts "detects a credential replaced
-// directly in storage before dispatch", docs/web/web.md "Notification settings").
+// the new credential. A toggle builds ONE synchronous live-context predicate (`credentialOwner() === gen` and
+// `getToken() === snapshot.token`, both re-read from storage on every call): it gates the optimistic mutation and the
+// dispatch (so a token written to localStorage by another tab but whose `storage` event is still queued retires the
+// click with no PUT), is pinned onto the PUT as its `isAuthContextCurrent` fence, and is re-run in catch/finally
+// before any revert, toast or pending change. Thus a write already in flight under the old login whose ordinary failure
+// (for example HTTP 500, which api does not fence through `isAuthContextCurrent`) lands inside the storage-event window
+// is dropped wholesale and can never revert or toast into the replacement login. This is the same mounted-control rule
+// KnowledgeSelection/NotificationConsumers follow (ExtensionAlertSettings.credential-race.test.tsx covers both the
+// pre-dispatch and the in-flight 500 direct-storage races with the real component and api chain;
+// notify-credential-order.test.ts "detects a credential replaced directly in storage before dispatch";
+// docs/web/web.md "Notification settings").
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
 import { credentialOwner, errorText, getToken, isAbort, subscribeCredentialOwner } from "../../lib/api";
@@ -97,23 +100,25 @@ export function ExtensionAlertSettings() {
     const snapshot = loaded;
     if (!snapshot) return;
     const key = categoryKey(category);
-    // Synchronous credential verification BEFORE any optimistic mutation or dispatch. credentialOwner() re-reads the
-    // token from storage and advances the owner generation when another tab replaced the credential directly (the
-    // cross-tab `storage` event can still be queued), so a stale row whose credential is no longer current is retired
-    // here: no optimistic flip and no PUT that could submit the old category through the replacement login's token.
-    // This is the direct-storage detection notify.ts performs before every save.
-    const currentOwner = credentialOwner();
-    const currentToken = getToken();
-    if (currentOwner !== snapshot.gen || currentToken !== snapshot.token) {
+    const gen = snapshot.gen;
+    // One synchronous live-context predicate for this write. Every call re-reads the opaque owner generation AND the
+    // exact bearer token from storage, so a token written directly to localStorage by another tab but whose `storage`
+    // event is still queued (or a same-document write that fires no event) is detected immediately — without waiting
+    // for a React re-render to refresh `credentialRef`. The same predicate is pinned onto the request (api consults
+    // it for the redirect/401 fencing) and re-run in catch/finally before any UI effect (#23142).
+    const isCurrentContext = () => credentialOwner() === gen && getToken() === snapshot.token;
+    // Synchronous credential verification BEFORE the optimistic mutation or dispatch. A stale row whose credential is
+    // no longer current is retired here: no optimistic flip and no PUT that could submit the old category through the
+    // replacement login's token. This is the direct-storage detection notify.ts performs before every save.
+    if (!isCurrentContext()) {
       return;
     }
-    const gen = snapshot.gen;
     // Pin the verified credential onto the request: the PUT's Authorization header and the 401/redirect fencing use
     // this exact token and owner generation instead of re-reading the ambient credential when the fetch is built.
     const auth: ExtensionWriteAuth = {
       token: snapshot.token || undefined,
       tokenOwner: gen,
-      isAuthContextCurrent: () => credentialOwner() === gen && getToken() === snapshot.token,
+      isAuthContextCurrent: isCurrentContext,
     };
     // Optimistic: the switch follows the click before the PUT answers (principle 7, fast feedback). The update is
     // gated to the generation that owns the rows this click came from.
@@ -126,9 +131,12 @@ export function ExtensionAlertSettings() {
     try {
       await setAlertCategory(category, on, auth);
     } catch (e) {
-      // A credential replacement retired this write: its late result belongs to the old login and must not touch the
-      // new generation's rows, revert the optimistic value or show a toast.
-      if (credentialRef.current !== gen) return;
+      // Re-run the LIVE predicate before touching any UI. The render-time `credentialRef` can still name this
+      // generation inside the cross-tab storage-event window (a direct localStorage replacement has not yet notified
+      // this tab), so fencing the catch on `credentialRef` alone would let a retired A-login failure revert the row
+      // and toast into the replacement B login. A result whose context is no longer current is dropped wholesale:
+      // no revert, no toast and no pending-state change here (the new generation's effect resets its own pending set).
+      if (!isCurrentContext()) return;
       if (isAbort(e)) return;
       setLoaded((current) =>
         current && current.gen === gen
@@ -137,7 +145,9 @@ export function ExtensionAlertSettings() {
       );
       toast(t("settings-notifications.extension_alerts_failed", { error: errorText(e) }), "error");
     } finally {
-      if (credentialRef.current === gen) {
+      // Only the write whose credential is still current may clear its pending key; a retired write leaves pending to
+      // the replacement generation's own effect reset.
+      if (isCurrentContext()) {
         setPending((keys) => {
           const next = new Set(keys);
           next.delete(key);
