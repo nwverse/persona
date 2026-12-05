@@ -39,6 +39,18 @@ final class InboxHistoryUITests: XCTestCase {
 
     private func element(_ app: XCUIApplication, _ id: String) -> XCUIElement { app.descendants(matching: .any)[id].firstMatch }
 
+    /// The minute a record's exact time shows (":41"), and the next one: the mock dates its records hours before each
+    /// request, so the app's read a moment after the test's may land a minute later.
+    private func minutes(_ at: Date) -> [String] {
+        [at, at.addingTimeInterval(60)].map { String(format: ":%02d", Calendar.current.component(.minute, from: $0)) }
+    }
+
+    /// Elements whose label carries one of `minutes`.
+    private func labelled(_ app: XCUIApplication, _ minutes: [String], in query: XCUIElementQuery? = nil) -> XCUIElementQuery {
+        (query ?? app.descendants(matching: .any))
+            .matching(NSPredicate(format: "label CONTAINS %@ OR label CONTAINS %@", minutes[0], minutes[1]))
+    }
+
     @MainActor private func shot(_ app: XCUIApplication, _ name: String) throws {
         let env = ProcessInfo.processInfo.environment
         let image = app.screenshot()
@@ -56,17 +68,17 @@ final class InboxHistoryUITests: XCTestCase {
     @MainActor func testTheExactTimeIsInTheLabelAndTheLongPress() async throws {
         let flight = try await record("ntf_mock_flight")
         let at = try XCTUnwrap(ISO8601DateFormatter().date(from: try XCTUnwrap(flight["at"] as? String)))
-        let minute = String(format: ":%02d", Calendar.current.component(.minute, from: at))
+        let minute = minutes(at)
         let app = launch()
         let row = element(app, "notifications.row.ntf_mock_flight")
         XCTAssertTrue(row.waitForExistence(timeout: 30), "no flight row:\n\(app.debugDescription)")
-        XCTAssertTrue(row.label.contains(minute), "the row's label has no exact time: \(row.label)")
+        XCTAssertTrue(minute.contains { row.label.contains($0) }, "the row's label has no exact time: \(row.label)")
         try shot(app, "list")
 
         row.press(forDuration: 1.2)
         let open = app.buttons["notifications.row.source.ntf_mock_flight"].firstMatch
         XCTAssertTrue(open.waitForExistence(timeout: 5), "no long-press menu:\n\(app.debugDescription)")
-        let exact = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", minute))
+        let exact = labelled(app, minute)
         XCTAssertGreaterThan(exact.count, 0, "the long-press shows no exact time:\n\(app.debugDescription)")
         try shot(app, "long-press")
     }
@@ -75,13 +87,13 @@ final class InboxHistoryUITests: XCTestCase {
     @MainActor func testTappingARowShowsItsDetails() async throws {
         let flight = try await record("ntf_mock_flight")
         let at = try XCTUnwrap(ISO8601DateFormatter().date(from: try XCTUnwrap(flight["at"] as? String)))
-        let minute = String(format: ":%02d", Calendar.current.component(.minute, from: at))
+        let minute = minutes(at)
         let app = launch()
         let row = element(app, "notifications.row.ntf_mock_flight")
         XCTAssertTrue(row.waitForExistence(timeout: 30), "no flight row:\n\(app.debugDescription)")
         row.tap()
         XCTAssertTrue(element(app, "notifications.details").waitForExistence(timeout: 5), "no details:\n\(app.debugDescription)")
-        let exact = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", minute))
+        let exact = labelled(app, minute, in: app.staticTexts)
         XCTAssertGreaterThan(exact.count, 0, "the details show no exact time:\n\(app.debugDescription)")
         if flight["session_id"] != nil || flight["todo_id"] != nil {
             XCTAssertTrue(app.buttons["notifications.details.open"].exists, "no way to where it came from")
