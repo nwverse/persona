@@ -1620,6 +1620,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return ok(n.setUltracode(ctx, p.SessionID, p.Ultracode, p.DismissLost))
 	}
 	if method == "session.fork" && p.Side { // a side chat (fork_side.go): before a runtime is asked to fork
+		if _, _, held := n.agyOpenCall(method, p.SessionID); held { // its native fork would load it in the companion's agy
+			return nil, refusal(codeAgyInTerminal, i18n.T(i18n.Default, "rpc-errors.agy_in_terminal"), nil)
+		}
 		var opts sendOpts
 		_ = json.Unmarshal(params, &opts)
 		return n.side(ctx, p.SessionID, p.Text, p.Lang, opts.ClientMsgID)

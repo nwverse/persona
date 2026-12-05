@@ -15,7 +15,8 @@ func withAgyBrainOpen(t *testing.T, open map[string][]int, ok bool) {
 	t.Helper()
 	old := agyBrainOpen
 	agyBrainOpen = func(context.Context) (map[string][]int, bool) { return open, ok }
-	t.Cleanup(func() { agyBrainOpen = old })
+	agyBrainRead.invalidate()
+	t.Cleanup(func() { agyBrainOpen = old; agyBrainRead.invalidate() })
 }
 
 // An agy that opened a conversation whose lock another process held keeps none, only that conversation's brain
@@ -57,45 +58,57 @@ func TestAgyPresenceProbeBrain(t *testing.T) {
 	if got := agyPresenceLockProbe(lock); got != agyLockHeld {
 		t.Fatalf("processes unreadable: %v, want held", got)
 	}
-	agyBrainSweep = agyBrainCache{}
-	t.Cleanup(func() { agyBrainSweep = agyBrainCache{} })
 	withAgyBrainOpen(t, map[string][]int{agyTestID: {7}}, true)
 	other := filepath.Join(dir, "presence", agyOtherTestID+".lock")
 	if got := agyPresenceLockSweep([]string{lock, other}); got[0] != agyLockHeld || got[1] != agyLockMissing {
 		t.Fatalf("sweep: %v", got)
 	}
+	// A lock the node cannot read (no /proc/locks): held when an agy has the conversation open, else still unknown,
+	// for the transcript fallback, also when the processes cannot be read.
+	if got := agyBrainState(agyLockUnknown, lock, map[string][]int{agyTestID: {7}}, true); got != agyLockHeld {
+		t.Fatalf("unknown lock, brain open: %v", got)
+	}
+	if got := agyBrainState(agyLockUnknown, lock, nil, false); got != agyLockUnknown {
+		t.Fatalf("unknown lock, processes unreadable: %v", got)
+	}
 }
 
-// The agy processes the node started (the companion's agy acp under it) open brain directories as well: only the
-// others count, and a process gone while it was read is skipped.
+// The agy processes the node started (the companion's agy acp under it) open brain directories as well, and so does an
+// external companion's agy acp, which is not under it: only the others count. A process gone while it was read is
+// skipped; a live one that cannot be read leaves the whole read unknown.
 func TestAgyBrainHolders(t *testing.T) {
-	self := os.Getpid()
-	oldProcs, oldFiles := agyListProcs, agyProcFiles
-	t.Cleanup(func() { agyListProcs, agyProcFiles = oldProcs, oldFiles })
+	self, live := os.Getpid(), os.Getppid() // live: a process of this user that runs, outside this test's tree
+	oldProcs, oldFiles, oldACP := agyListProcs, agyProcFiles, agyIsACP
+	t.Cleanup(func() { agyListProcs, agyProcFiles, agyIsACP = oldProcs, oldFiles, oldACP })
 	agyListProcs = func(context.Context) (map[int]proc, error) {
 		return map[int]proc{
-			100: {ppid: 1, cmd: "agy"},     // a terminal's agy
-			200: {ppid: self, cmd: "node"}, // the companion
-			201: {ppid: 200, cmd: "agy"},   // its agy acp
-			300: {ppid: 1, cmd: "zsh"},
+			live: {ppid: 1, cmd: "agy"},     // a terminal's agy
+			200:  {ppid: self, cmd: "node"}, // the built-in companion
+			201:  {ppid: 200, cmd: "agy"},   // its agy acp
+			202:  {ppid: 1, cmd: "agy"},     // an external companion's agy acp
+			300:  {ppid: 1, cmd: "zsh"},
 		}, nil
 	}
+	agyIsACP = func(pid int) bool { return pid == 201 || pid == 202 }
 	agyProcFiles = func(_ context.Context, pid int) ([]string, bool) {
-		switch pid {
-		case 100:
-			return []string{"/a/brain/" + agyTestID, "/a/brain/" + agyOtherTestID + "/x"}, true
-		case 201:
-			t.Errorf("read the companion's agy acp")
+		if pid != live {
+			t.Errorf("read the files of pid %d", pid)
 		}
-		return nil, false
+		return []string{"/a/brain/" + agyTestID, "/a/brain/" + agyOtherTestID + "/x"}, true
 	}
 	open, ok := agyBrainHolders(t.Context())
-	if !ok || len(open[agyTestID]) != 1 || open[agyTestID][0] != 100 || len(open[agyOtherTestID]) != 1 || len(open) != 2 {
+	if !ok || len(open[agyTestID]) != 1 || open[agyTestID][0] != live || len(open[agyOtherTestID]) != 1 || len(open) != 2 {
 		t.Fatalf("open %v ok %v", open, ok)
 	}
-	agyProcFiles = func(context.Context, int) ([]string, bool) { return nil, false } // 100 is alive: cannot tell
-	if _, ok := agyBrainHolders(t.Context()); ok && alive(100) {
-		t.Fatal("an unreadable live agy read as nothing open")
+	agyProcFiles = func(context.Context, int) ([]string, bool) { return nil, false }
+	if _, ok := agyBrainHolders(t.Context()); ok {
+		t.Fatal("a live agy whose files cannot be read read as nothing open")
+	}
+	agyListProcs = func(context.Context) (map[int]proc, error) {
+		return map[int]proc{1 << 30: {ppid: 1, cmd: "agy"}}, nil // gone by the time it is read
+	}
+	if open, ok := agyBrainHolders(t.Context()); !ok || len(open) != 0 {
+		t.Fatalf("a gone agy: open %v ok %v", open, ok)
 	}
 }
 
@@ -124,6 +137,16 @@ func TestAgyTerminalWithoutLockRefusesNotForks(t *testing.T) {
 			t.Fatalf("%s: %v, want %s", method, err, codeAgyInTerminal)
 		}
 	}
+	// Nor through a route the manager leased to the companion, nor as a side chat (its native fork loads it).
+	route := proto.SessionRouteRef{Kind: proto.SessionRouteRuntime, ID: runtimeRouteID(agyAgent, row)}
+	_, err := request(t, n, "session.send", map[string]any{"session_id": row, "text": "hi", "client_msg_id": "c-route", "route": route})
+	if code, _ := refusalOf(t, err); code != codeAgyInTerminal {
+		t.Fatalf("routed send: %v, want %s", err, codeAgyInTerminal)
+	}
+	_, err = request(t, n, "session.fork", map[string]any{"session_id": row, "text": "aside?", "side": true, "client_msg_id": "c-side"})
+	if code, _ := refusalOf(t, err); code != codeAgyInTerminal {
+		t.Fatalf("side chat: %v, want %s", err, codeAgyInTerminal)
+	}
 }
 
 // The same agy, started through persona-node agy, takes the message in its one conversation; a second agy with the
@@ -139,6 +162,10 @@ func TestAgyTerminalWithoutLockTakesTheMessage(t *testing.T) {
 		t.Fatalf("the language server was asked %+v", got)
 	}
 	withAgyBrainOpen(t, map[string][]int{agyTestID: {4242, 5555}}, true)
+	n.agyOutside = agyOutsideCache{} // the list's last scan
+	if n.agyOutsideReachable(agyTestID) {
+		t.Fatal("listed sendable while a second agy has it open")
+	}
 	_, err := request(t, n, "session.send", map[string]any{"session_id": row, "text": "again", "client_msg_id": "c2"})
 	if code, _ := refusalOf(t, err); code != codeAgyInTerminal {
 		t.Fatalf("two agy with it open: %v", err)

@@ -29,7 +29,7 @@ func agyPresenceLocks(ctx context.Context, pid int) string {
 
 // agyOpenFiles are the paths pid has open, from lsof; false when lsof cannot tell (it exits 1 for a process gone too).
 func agyOpenFiles(ctx context.Context, pid int) ([]string, bool) {
-	out, code, err := agyRunLsof(ctx, "-p", strconv.Itoa(pid), "-Fn")
+	out, code, err := agyRunLsof(ctx, "-n", "-P", "-p", strconv.Itoa(pid), "-Fn")
 	if err != nil || code != 0 {
 		return nil, false
 	}

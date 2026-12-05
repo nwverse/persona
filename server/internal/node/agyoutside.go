@@ -60,7 +60,8 @@ var (
 )
 
 // agyOutsideHolders scans the agy processes started with a token of their own, by the conversation whose presence lock
-// each holds. A conversation two of them claim is left out: which one has it open cannot be told.
+// each holds (or, holding none, its only open brain directory). A conversation two of them claim, or that another agy
+// has open as well (agyBrainOpen), is left out: which one shows it cannot be told, and a message would fork it.
 func agyOutsideHolders(ctx context.Context) map[string]agyHolder {
 	procs, err := agyListProcs(ctx)
 	if err != nil {
@@ -88,6 +89,21 @@ func agyOutsideHolders(ctx context.Context) map[string]agyHolder {
 	for conversation := range twice {
 		delete(out, conversation)
 	}
+	if len(out) == 0 {
+		return out
+	}
+	open, ok := agyBrainRead.get()
+	if !ok {
+		return nil
+	}
+	for conversation, h := range out {
+		for _, pid := range open[conversation] {
+			if pid != h.pid {
+				delete(out, conversation)
+				break
+			}
+		}
+	}
 	return out
 }
 
@@ -111,21 +127,11 @@ func (n *Node) agyOutsideReachable(conversation string) bool {
 }
 
 // agyOutsideLS is the language server of the agy in a terminal that holds conversation now, when it was started with a
-// token of its own: the loopback address its own process serves it on, and that token. Not when another agy has the
-// conversation open as well (agyBrainOpen): which of them shows it cannot be told, and the message would fork it.
+// token of its own: the loopback address its own process serves it on, and that token.
 func agyOutsideLS(ctx context.Context, conversation string) (agyLS, bool) {
 	h, ok := agyOutsideHolders(ctx)[conversation]
 	if !ok {
 		return agyLS{}, false
-	}
-	open, ok := agyBrainOpen(ctx)
-	if !ok {
-		return agyLS{}, false
-	}
-	for _, pid := range open[conversation] {
-		if pid != h.pid {
-			return agyLS{}, false
-		}
 	}
 	for _, l := range agyListeners(ctx, h.pid) {
 		if l.pid != h.pid {

@@ -722,11 +722,12 @@ the token agy's language server asks every call for; an agy started from such a 
 A terminal agy does not always hold the presence lock of the conversation it has open: one that opens a conversation
 while another process holds that lock runs it without one and never takes it later (agy 1.5.24, #23231). Every agy
 keeps `brain/<id>` open for each conversation it has opened, the current one included, while it runs, idle too. So a
-conversation whose lock is missing or free still counts as open in a terminal while an `agy` the node did not start (the
-companion's own `agy acp` runs under the node and opens brain directories too) has its brain directory open, and also
-when the node cannot read the agy processes' open files: a message is refused (`agy_in_terminal`), never handed to the
-companion, whose second agy would fork the conversation (#13603). The session list reads those open files at most every
-3 seconds; a send reads them again. A terminal that switched away from a conversation keeps its brain directory open
+conversation whose lock is missing or free (or unreadable) still counts as open in a terminal while an `agy` other than
+an `agy acp` has its brain directory open (a companion's `agy acp`, under the node or an external one, opens brain
+directories too), and a missing or free one also when the node cannot read the agy processes' open files: a message, a
+side chat or a routed call is refused (`agy_in_terminal`), never handed to the companion, whose second agy would fork
+the conversation (#13603). The session list and the checks on each companion event reuse a read of those open files for
+up to 3 seconds; a call that drives the conversation reads them again. A terminal that switched away from a conversation keeps its brain directory open
 too, so that conversation stays view only until that agy exits; the cost is a refused message, never a forked one. Linux
 is read from `/proc/<pid>/fd`; whether agy there keeps a descriptor on `brain/<id>` (it watches it, and Linux watches
 take none) is not yet checked.
