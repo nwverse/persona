@@ -1,14 +1,14 @@
 import UIKit
 import XCTest
 
-/// A picture on the clipboard is offered over the focused composer and attached with one tap (#4573, `PasteImageChip`);
-/// the same copy is not offered again.
+/// Clipboard content (an image or text) is offered inline inside the focused empty composer's placeholder slot
+/// (`ComposerPastePlaceholder`) and disappears immediately once typing begins.
 final class PasteImageTests: XCTestCase {
     override func setUp() {
         continueAfterFailure = false
     }
 
-    @MainActor func testAClipboardPictureAttachesFromTheChip() {
+    @MainActor func testAClipboardPictureOffersInlinePromptAndHidesWhileTyping() {
         // The simulator's clipboard is shared with the app under test.
         UIPasteboard.general.image = UIGraphicsImageRenderer(size: CGSize(width: 40, height: 30)).image { ctx in
             UIColor.systemTeal.setFill()
@@ -20,16 +20,13 @@ final class PasteImageTests: XCTestCase {
 
         let field = app.descendants(matching: .any)["shell-composer-field"].firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 15), "no composer")
-        // The system's PasteButton may not carry the identifier through; its title is 「粘贴」.
-        let chip = app.buttons.matching(NSPredicate(format: "identifier == %@ OR label IN %@", "composer-paste-image", ["粘贴", "Paste"])).firstMatch
-        XCTAssertFalse(chip.exists, "offered before the composer is focused")
+        let prompt = app.buttons["composer-paste-image"].firstMatch
+        XCTAssertFalse(prompt.exists, "offered before the composer is focused")
         field.tap()
-        XCTAssertTrue(chip.waitForExistence(timeout: 5), "no 粘贴 over the focused composer")
-        chip.tap() // a PasteButton tap is the consent: no Allow Paste prompt
-        let attached = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "图片 1")).firstMatch
-        XCTAssertTrue(attached.waitForExistence(timeout: 5), "the picture is not in the composer")
-        XCTAssertTrue(chip.waitForNonExistence(timeout: 3), "the same copy is offered again")
+        XCTAssertTrue(prompt.waitForExistence(timeout: 5), "no inline image paste prompt in the focused composer")
+        field.typeText("hello")
+        XCTAssertTrue(prompt.waitForNonExistence(timeout: 3), "inline paste prompt stayed visible while typing")
         let shot = XCTAttachment(screenshot: app.screenshot())
-        shot.name = "pasted"; shot.lifetime = .keepAlways; add(shot)
+        shot.name = "inline-paste-hidden"; shot.lifetime = .keepAlways; add(shot)
     }
 }

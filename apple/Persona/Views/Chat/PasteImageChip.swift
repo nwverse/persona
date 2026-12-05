@@ -1,25 +1,37 @@
 import SwiftUI
 import UIKit
-import UniformTypeIdentifiers
 
-/// Whether the clipboard holds pictures the composer has not offered yet (#4573): asked with
-/// `hasImages`, which reads no content and so shows no Allow Paste prompt. Pasteboard metadata is read off the main
-/// actor, and a copy made while the app is in the background is seen when it comes back.
+/// Whether the clipboard holds unconsumed content the composer can offer inline: queried solely with prompt-free
+/// metadata (`hasImages`, `hasStrings`, `hasURLs`, `changeCount`) off the main actor so iOS never shows an "Allow
+/// Paste" alert passively. A copy made while the app is in the background is seen when it comes back.
 @MainActor @Observable final class PasteboardImages {
+    nonisolated enum Offer: Equatable, Sendable {
+        case image
+        case text
+    }
+
     nonisolated struct Snapshot: Sendable {
         var hasImages: Bool
+        var hasText: Bool = false
         var changeCount: Int?
         var retry = false
+
+        var offer: Offer? {
+            if hasImages { return .image }
+            if hasText { return .text }
+            return nil
+        }
     }
     typealias Reader = @Sendable () -> Snapshot
     typealias ChangeCountReader = @Sendable () -> Int
 
     static let shared = PasteboardImages(center: .default, read: PasteboardImages.readSnapshot)
 
-    private(set) var offered = false
+    private(set) var offer: Offer?
+    var offered: Bool { offer != nil }
     /// The clipboard's `changeCount` taken or dismissed: the same copy is offered once.
     @ObservationIgnored private var handled = -1
-    /// The copy which produced the current offer. It is observable so Close captures the identity from its own render.
+    /// The copy which produced the current offer.
     private(set) var offerCount: Int?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     @ObservationIgnored private let reader: Reader
@@ -48,22 +60,21 @@ import UniformTypeIdentifiers
         startRead()
     }
 
-    /// The system PasteButton already handed over the current copy. Keep the existing synchronous metadata read on this
-    /// explicit paste action so a delayed observer read cannot consume a different copy. Get Clipboard never calls this.
+    /// Marks the clipboard's current copy as handled on an explicit paste action so a delayed observer read cannot
+    /// consume a newer copy that arrived afterwards.
     func take() {
         handled = changeCountReader()
+        offer = nil
         offerCount = nil
-        offered = false
         refresh()
     }
 
-    /// Close carries the count captured by its own SwiftUI presentation. If a newer offer arrived before the queued
-    /// action ran, leave that offer alone rather than consuming a copy the user never saw.
+    /// Dismisses a specific presented offer without consuming a newer copy that arrived before the action ran.
     func dismiss(_ presentedCount: Int? = nil) {
         guard let presentedCount = presentedCount ?? offerCount, presentedCount == offerCount else { return }
         handled = presentedCount
+        offer = nil
         offerCount = nil
-        offered = false
         refresh()
     }
 
@@ -74,11 +85,24 @@ import UniformTypeIdentifiers
     }
     #endif
 
-    /// Taken or dismissed: the same copy is not offered again.
-    nonisolated static func image(_ provider: NSItemProvider) async -> UIImage? {
-        await withCheckedContinuation { c in
-            _ = provider.loadDataRepresentation(for: .image) { @Sendable data, _ in c.resume(returning: data.flatMap(UIImage.init(data:))) }
+    /// Reads clipboard text (or URL string) off the main actor after an explicit tap on the inline paste prompt.
+    nonisolated static func readText() -> String? {
+        let board = UIPasteboard.general
+        if let text = board.string, !text.isEmpty { return text }
+        if let url = board.url { return url.absoluteString }
+        return nil
+    }
+
+    /// Reads up to `limit` clipboard images off the main actor after an explicit tap on the inline paste prompt.
+    nonisolated static func readImages(limit: Int) -> [UIImage] {
+        let board = UIPasteboard.general
+        if let images = board.images, !images.isEmpty {
+            return Array(images.prefix(limit))
         }
+        if let image = board.image {
+            return [image]
+        }
+        return []
     }
 
     private func startRead() {
@@ -96,71 +120,116 @@ import UniformTypeIdentifiers
             startRead()
             return
         }
-        if snapshot.hasImages, let changeCount = snapshot.changeCount, changeCount != handled {
+        if let kind = snapshot.offer, let changeCount = snapshot.changeCount, changeCount != handled {
+            offer = kind
             offerCount = changeCount
-            offered = true
         } else {
+            offer = nil
             offerCount = nil
-            offered = false
         }
     }
 
     nonisolated static func readSnapshot() -> Snapshot {
         let board = UIPasteboard.general
-        // A single count before and after hasImages keeps a concurrent text/image replacement from becoming a false
-        // image offer. Retry off-main if the pasteboard changed between the two metadata calls.
+        // A single count before and after metadata calls keeps a concurrent replacement from becoming a stale offer.
+        // Only prompt-free metadata is queried here; content is never read until the user taps the prompt.
         for _ in 0..<3 {
             let before = board.changeCount
             let hasImages = board.hasImages
+            let hasText = !hasImages && (board.hasStrings || board.hasURLs)
             let after = board.changeCount
             if before == after {
-                return Snapshot(hasImages: hasImages, changeCount: hasImages ? after : nil)
+                let hasOffer = hasImages || hasText
+                return Snapshot(hasImages: hasImages, hasText: hasText, changeCount: hasOffer ? after : nil)
             }
         }
-        return Snapshot(hasImages: false, changeCount: nil, retry: true)
+        return Snapshot(hasImages: false, hasText: false, changeCount: nil, retry: true)
     }
 }
 
-/// Paste over a focused composer while the clipboard holds a picture (copied in Safari, Photos, Lark, or a screenshot's
-/// Copy): one tap attaches it, as Signal and Telegram offer. The text field itself only pastes text.
-struct PasteImageChip: View {
+/// Inline placeholder for an empty composer text field: draws the ordinary placeholder normally, and while the field
+/// is focused with unconsumed clipboard content replaces it with a single-line muted prompt that pastes on tap and
+/// disappears the moment typing starts.
+struct ComposerPastePlaceholder: View {
+    var placeholder: String
     var focused: Bool
-    var attach: (UIImage) -> Void
+    var pasteText: (String) -> Void
+    var pasteImage: ((UIImage) -> Void)?
     @State private var board = PasteboardImages.shared
 
+    private var activeOffer: PasteboardImages.Offer? {
+        guard focused, let offer = board.offer else { return nil }
+        if offer == .image, pasteImage == nil { return nil }
+        return offer
+    }
+
     var body: some View {
-        if focused && board.offered, let offerCount = board.offerCount {
-            HStack(spacing: Theme.Space.s) {
-                // The system's paste button: a tap is the consent, so iOS shows no Allow Paste prompt.
-                PasteButton(supportedContentTypes: [.image]) { providers in
-                    // Handle the copy at the button callback, before loading providers can yield to a newer copy.
-                    board.take()
-                    Task { @MainActor in
-                        // each goes to `attach`, which holds it to the hub's pictures and sends the rest as files (#12973):
-                        // no more are read than a message and its files can take
-                        for p in providers.prefix(ImageLimits.standard.perMessage + FileAttachments.most) {
-                            if let img = await PasteboardImages.image(p) { attach(img) }
-                        }
-                    }
-                }
-                .labelStyle(.titleAndIcon)
-                .buttonBorderShape(.capsule)
-                .tint(Theme.accent)
-                .accessibilityIdentifier("composer-paste-image")
-                Spacer(minLength: 4)
-                Button {
-                    board.dismiss(offerCount)
-                } label: {
-                    ThemedIcon(Theme.Icon.close).font(Theme.Font.label).foregroundStyle(.secondary)
-                        .scaledFrame(minWidth: Theme.Size.wellXS, minHeight: Theme.Size.wellXS).contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Don't paste")
+        if let offer = activeOffer {
+            Button {
+                paste(offer)
+            } label: {
+                promptLabel(offer)
+                    .tapTargetHeight(alignment: .leading)
+                    .contentShape(.rect)
             }
-            .padding(.horizontal, Theme.Space.m)
-            .padding(.vertical, Theme.Space.s)
-            .surface(tint: Theme.accent.opacity(0.06), interactive: true, in: .capsule)
-            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .buttonStyle(.plain)
+            .accessibilityIdentifier(offer == .image ? "composer-paste-image" : "composer-paste-text")
+        } else {
+            Text(placeholder)
+                .font(Theme.Font.body)
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.5)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+
+    @ViewBuilder private func promptLabel(_ offer: PasteboardImages.Offer) -> some View {
+        switch offer {
+        case .text:
+            Text("Tap to paste clipboard")
+                .font(Theme.Font.body)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .minimumScaleFactor(0.75)
+        case .image:
+            HStack(spacing: Theme.Space.sm) {
+                ThemedIcon(Theme.Icon.photo)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.secondary)
+                    .scaledFrame(width: Theme.Size.iconS, height: Theme.Size.iconS)
+                    .background(Theme.Fill.chip, in: .rect(cornerRadius: Theme.Radius.badge, style: .continuous))
+                    .accessibilityHidden(true)
+                Text("Tap to paste image")
+                    .font(Theme.Font.body)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .minimumScaleFactor(0.75)
+            }
+            .padding(.leading, Theme.Space.xxs)
+        }
+    }
+
+    private func paste(_ offer: PasteboardImages.Offer) {
+        Haptics.tap()
+        board.take()
+        switch offer {
+        case .text:
+            Task { @MainActor in
+                if let pasted = await Task.detached(operation: PasteboardImages.readText).value {
+                    pasteText(pasted)
+                }
+            }
+        case .image:
+            guard let pasteImage else { return }
+            let limit = ImageLimits.standard.perMessage + FileAttachments.most
+            Task { @MainActor in
+                let images = await Task.detached { PasteboardImages.readImages(limit: limit) }.value
+                for img in images { pasteImage(img) }
+            }
         }
     }
 }
