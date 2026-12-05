@@ -27,8 +27,7 @@ import {
 } from "../../lib/extensions";
 import { ago } from "../../lib/format";
 import { useRoster } from "../../lib/managers";
-import { ownedAssistant, type ScopedAssistantClient } from "../../lib/scoped-assistant-api";
-import { useStore } from "../../lib/store";
+import { ownedAssistant } from "../../lib/scoped-assistant-api";
 import { Button, cx, Dialog, Loading, Pill, toast } from "../../ui/atoms";
 import { ExtensionLogo } from "../../ui/ExtensionLogo";
 import { Icon } from "../../ui/icons";
@@ -767,101 +766,75 @@ type ExtensionCapabilityProps = {
   onOpenChannel?: (id: string, manager: string) => void;
 };
 
-/** The browser's IANA zone, read the same way Routines does for scheduled tasks. It is the zone the row's time
- *  would use when no authoritative owner zone is known (an older hub or a snapshot that has not loaded). */
-function browserTimeZone(): string {
-  return Intl.DateTimeFormat().resolvedOptions().timeZone;
+/** Format a UTC offset expressed as minutes east of UTC as the server's short zone label shape: `GMT+8`,
+ *  `GMT-5`, `GMT+5:30` and `GMT+0` for UTC. The same shape the server's `scheduleZoneLabel` writes into
+ *  `next_text`, so the older-hub fallback carries the same kind of unambiguous zone marker. */
+export function scheduleGmtLabel(eastMinutes: number): string {
+  const sign = eastMinutes < 0 ? "-" : "+";
+  const abs = Math.abs(eastMinutes);
+  const hours = Math.floor(abs / 60);
+  const minutes = abs % 60;
+  return minutes === 0 ? `GMT${sign}${hours}` : `GMT${sign}${hours}:${String(minutes).padStart(2, "0")}`;
 }
 
-/** The zone the server reads cron rules in: the owner's assistant timezone, the same effective settings value the
- *  extension schedule planner uses (the extmgr `Timezone` option is `assistant.Service.userTZ`). The server words
- *  `rule_text` from the cron's wall fields in that zone and stamps `next_run` as an absolute UTC instant, so the next
- *  run must be wall-formatted in this zone too; formatting it in the browser zone instead shows a different clock
- *  time for the same run whenever the device is elsewhere (PR #23142 round 1). Undefined when no zone is known, when
- *  the browser zone remains the best available label. */
-function scheduleOwnerZone(assistantTimezone: string | undefined): string | undefined {
-  const zone = assistantTimezone?.trim();
-  return zone ? zone : undefined;
+/** The short GMT label for an instant in the device/run-time zone (DST-aware via the date's own offset). Used only
+ *  by the older-hub fallback, so it labels the zone the fallback formatted in (the viewer's device zone), never the
+ *  extension owner's zone. */
+function deviceGmtLabel(at: Date): string {
+  // getTimezoneOffset() is minutes west of UTC for the runtime/device zone at that instant.
+  return scheduleGmtLabel(-at.getTimezoneOffset());
 }
 
-/** Resolve the Automatic runs zone through the SAME manager-scoped assistant that owns this extension detail. The
- *  page is opened for `client.managerId` (the `props.manager` deep link, e.g. a `work` assistant while the sidebar's
- *  current profile is `home`), so the global store's `assistant.timezone` is the CURRENT profile's zone and can be the
- *  wrong owner; the scoped `GET /assistant` carries the detail's manager header and is fenced by the binding's
- *  credential/scope lifecycle (the same read `integrations/model.ts` uses for routing). When the scoped profile is
- *  unavailable — an older hub, a transient failure, or no timezone field — fall back to the current store zone and then
- *  the browser zone (undefined timeZone), preserving the round-1 behavior. The binding is remade (and this section
- *  remounted via the resource key) on manager or credential change. */
-function useOwnerTimezone(client: ScopedAssistantClient): string | undefined {
-  const currentZone = scheduleOwnerZone(useStore((s) => s.assistant?.timezone));
-  const [scopedZone, setScopedZone] = useState<string | undefined>(undefined);
-  useEffect(() => {
-    let alive = true;
-    const controller = new AbortController();
-    setScopedZone(undefined);
-    client
-      .read<{ manager?: string; timezone?: string }>("/assistant", { signal: controller.signal })
-      .then((info) => {
-        // Only the opened owner's profile may set the zone; a late or mismatched answer is ignored.
-        if (alive && info?.manager === client.managerId) setScopedZone(scheduleOwnerZone(info.timezone));
-      })
-      .catch(() => {
-        // Abort on scope change/unmount is expected; any other failure keeps the store/browser fallback.
-      });
-    return () => {
-      alive = false;
-      controller.abort();
-    };
-  }, [client]);
-  return scopedZone ?? currentZone;
+/** The next-run segment of an Automatic runs row (#13402; controller re-plan after round 3). When the hub sends the
+ *  server-worded `next_text` (slice T13402-10b: the next phrase written in the owner's time zone and the request
+ *  language with a GMT offset label) it is shown verbatim. The client never derives the owner zone — no store
+ *  assistant timezone and no manager-scoped `/assistant` read — so opening a Work extension while Home stays the
+ *  current profile, a rejected read, a mismatched manager answer or a missing timezone can never present another
+ *  assistant's zone as the owner's. Only an older hub that sends `next_run` without `next_text` falls back to
+ *  formatting the RFC 3339 UTC instant in the device zone (the page formatter's default zone) with an explicit GMT
+ *  label, so the zone actually used is named. */
+function scheduleNextSegment(s: ExtensionScheduleView): string | undefined {
+  const nextText = s.next_text?.trim();
+  if (nextText) return nextText;
+  if (!s.next_run) return undefined;
+  const at = new Date(s.next_run);
+  if (Number.isNaN(at.getTime())) return undefined;
+  const when = formatDate(s.next_run, {
+    month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+  });
+  return t("settings-extensions.schedule_next", { time: `${when} ${deviceGmtLabel(at)}` });
 }
 
 /** The second line of an Automatic runs row (#13402): the server's rule words, the server-computed off/held word
- *  when the job is not runnable, then the next run formatted in the owner/schedule zone (so it agrees with the cron
- *  rule words) and the newest run's status words in the UI language. The client never formats the rule, computes the
- *  state or maps the status enum; absent optional fields simply leave a segment out (an on job before its first run
- *  has no last run; a live lease or an unavailable skip may carry no status text). */
-function scheduleRowHint(s: ExtensionScheduleView, ownerZone?: string): string {
+ *  when the job is not runnable, the next-run phrase (the server `next_text` verbatim, or the labelled device-zone
+ *  fallback for an older hub) and the newest run's status words in the UI language. The client never formats the
+ *  rule, computes the state, maps the status enum or derives the owner zone; absent optional fields simply leave a
+ *  segment out (an on job before its first run has no last run; a live lease or an unavailable skip may carry no
+ *  status text). */
+function scheduleRowHint(s: ExtensionScheduleView): string {
   const parts = [s.rule_text];
   if (s.state === "off") parts.push(t("settings-extensions.schedule_off"));
   else if (s.state === "held") parts.push(t("settings-extensions.schedule_held"));
-  if (s.next_run) {
-    const when = formatDate(s.next_run, {
-      month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
-      ...(ownerZone ? { timeZone: ownerZone } : {}),
-    });
-    parts.push(t("settings-extensions.schedule_next", { time: when }));
-  }
+  const next = scheduleNextSegment(s);
+  if (next) parts.push(next);
   if (s.last_run?.status_text) parts.push(t("settings-extensions.schedule_last", { status: s.last_run.status_text }));
   return parts.join(" · ");
 }
 
-/** The zone note under the rows: name the owner zone the rule and next-run times use, and when the browser is in a
- *  different zone name both so a remote viewer is never left comparing two unexplained clocks (the Routines footer
- *  uses the same two-zone wording). Empty when the owner zone is unknown. */
-function scheduleZoneNote(ownerZone?: string, browserZone = browserTimeZone()): string {
-  if (!ownerZone) return "";
-  return ownerZone === browserZone
-    ? t("settings-extensions.schedules_zone", { zone: ownerZone })
-    : t("settings-extensions.schedules_zone_browser", { zone: ownerZone, browser: browserZone });
-}
-
 /** Automatic runs (#13402): one row per job of the extension's full manifest, including switched-off jobs, right
  *  after the Contributions list whose per-job switches are the `schedules/<id>` contribution toggles above. The
- *  section is omitted entirely when the details answer has no `schedules` field (an older hub/manager). The zone used
- *  for `next_run` is resolved from the extension's own scoped assistant (`client`), not the global current profile. */
-function ExtensionSchedulesSection({ schedules, client }: { schedules?: ExtensionScheduleView[]; client: ScopedAssistantClient }) {
-  const ownerZone = useOwnerTimezone(client);
+ *  section is omitted entirely when the details answer has no `schedules` field (an older hub/manager). Time words
+ *  are the server's `next_text`; the only client formatting is the explicitly labelled device-zone fallback for a
+ *  hub that predates `next_text`. */
+function ExtensionSchedulesSection({ schedules }: { schedules?: ExtensionScheduleView[] }) {
   if (!schedules?.length) return null;
-  const zoneNote = scheduleZoneNote(ownerZone);
   return (
     <DisclosureRow icon="clock" anchor="schedules" title={t("settings-extensions.schedules_title")} defaultOpen>
       <div className="divide-y divide-line">
         {schedules.map((s) => (
-          <Row key={s.id} label={s.title} hint={scheduleRowHint(s, ownerZone)} wrapHint />
+          <Row key={s.id} label={s.title} hint={scheduleRowHint(s)} wrapHint />
         ))}
         <SettingsHint>{t("settings-extensions.schedules_footer")}</SettingsHint>
-        {zoneNote ? <SettingsHint id="schedules-zone-note">{zoneNote}</SettingsHint> : null}
       </div>
     </DisclosureRow>
   );
@@ -1817,7 +1790,7 @@ function ExtensionCapabilityResource({
           </DisclosureRow>
         )}
 
-        <ExtensionSchedulesSection schedules={p.schedules} client={binding.client} />
+        <ExtensionSchedulesSection schedules={p.schedules} />
 
         {!!p.depends?.length && (() => {
           const badDeps = p.depends.filter((d) => d.state !== "ok").length;
