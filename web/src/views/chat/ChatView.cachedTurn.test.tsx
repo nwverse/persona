@@ -106,7 +106,7 @@ async function settle(ms = 0) {
 async function connectHub(lines: Item[]) {
   hub = new SyncHub(chat(lines), "a");
   FakeSocket.hub = hub;
-  vi.stubGlobal("fetch", hub.fetch);
+  vi.stubGlobal("fetch", vi.fn(hub.fetch));
   store.connect();
   await settle();
 }
@@ -138,11 +138,16 @@ describe("opening the first-screen gate", () => {
     expect(onFirstItemsRead).not.toHaveBeenCalled();
     expect(hub.truth.latest(2).has_more).toBe(true);
     vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(4_000);
-    const requests = vi.spyOn(globalThis, "fetch");
     await act(async () => hub.release("/items"));
     await settle();
     expect(onFirstItemsRead).toHaveBeenCalledOnce();
-    expect(requests.mock.calls.filter(([input]) => String(input).includes("before_seq="))).toEqual([]);
+    // The lazy input index can also read /items. Only transcript requests can satisfy this gate or page earlier.
+    const transcriptReads = vi.mocked(fetch).mock.calls.map(([input]) =>
+      new URL(input instanceof Request ? input.url : String(input), location.origin),
+    ).filter((url) => url.pathname.endsWith("/items") && !url.searchParams.has("user_inputs"));
+    expect(transcriptReads).toHaveLength(1);
+    expect(transcriptReads[0].searchParams.has("before_seq")).toBe(false);
+    expect(transcriptReads[0].searchParams.has("after_seq")).toBe(false);
   });
 
   it.each(["work steps", "background round", "work steps with an error banner"])("waits for an older message after folded %s", async (kind) => {
