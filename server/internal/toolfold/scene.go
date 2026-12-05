@@ -1,5 +1,7 @@
 package toolfold
 
+import "slices"
+
 // Scene is the conversation role a folding decision is made for. The manager derives it from session facts it
 // already holds (role, guest, supervise/aside tool set, caller space, Agent leader tools); the scene never crosses
 // the wire as a protocol value.
@@ -44,7 +46,7 @@ func AllScenes() []Scene {
 	}
 }
 
-// The declared scenes, matching the design's role table (section 4.3).
+// The declared scenes, matching the role table in the #23568 design.
 var (
 	// SceneMain is the owner's main assistant conversation (toolVisibilityRole == main).
 	SceneMain = Scene{name: "main"}
@@ -66,7 +68,7 @@ var (
 	SceneGuest = Scene{name: "guest"}
 )
 
-// Scene byte budgets for the fixed core sets (design section 4.3). The budget test measures the real compact
+// Scene byte budgets for the fixed core sets (the #23568 design). The budget test measures the real compact
 // definitions with prompts.Tool and fails if a core grows past its cap. Caps are in bytes (KiB).
 const (
 	MainCoreBudget        = 40 * 1024
@@ -99,7 +101,55 @@ func SceneBudget(scene Scene) int {
 }
 
 // foldingScene reports whether the ST1 folding policy owns the scene's core set. Background and Aside keep their
-// existing narrow-list semantics and Guest is never folded (design section 4.9).
+// existing narrow-list semantics and Guest is never folded (design #23568).
 func foldingScene(scene Scene) bool {
 	return SceneBudget(scene) > 0
+}
+
+// Stable role/tool-set string values shared with the assistant adapter (the wire role constants live in
+// assistantwire; the adapter passes their string form so this package stays standard-library only).
+const (
+	roleMain         = "main"
+	roleLeader       = "leader"
+	roleBackground   = "background"
+	toolSetSupervise = "supervise"
+	toolSetAside     = "aside"
+)
+
+// ResolveScene is the pure scene classification for one mcp.tools reply. The assistant adapter gathers the facts
+// from Service state: guest (caller or manager record), assistant (the query flag), asideListing (the aside
+// policy), toolSet (the narrowed tool set context), role (the visibility role string, "" when unknown), space (the
+// caller Space id, "" outside a Space) and names (the permitted tool names, used to detect a leader Agent's
+// plan/review pair). It never reads sessions or imports a contract package.
+func ResolveScene(guest, assistant, asideListing bool, toolSet, role, space string, names []string) Scene {
+	if guest {
+		return SceneGuest
+	}
+	if !assistant {
+		if slices.Contains(names, "task_plan") && slices.Contains(names, "task_review") {
+			return SceneAgentLeader
+		}
+		return SceneAgent
+	}
+	switch toolSet {
+	case toolSetSupervise:
+		return SceneBackground
+	case toolSetAside:
+		return SceneAside
+	}
+	if asideListing {
+		return SceneAside
+	}
+	switch role {
+	case roleLeader:
+		return SceneLeader
+	case roleBackground:
+		return SceneBackground
+	case roleMain:
+		return SceneMain
+	}
+	if space != "" {
+		return SceneSpace
+	}
+	return SceneOrdinary
 }

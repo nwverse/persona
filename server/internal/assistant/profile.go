@@ -355,15 +355,9 @@ type Settings struct {
 	// LoadAllTools: every Persona tool of an assistant conversation is loaded up front, as before #7317. nil is off
 	// (the default): only the frequently used ones are, the rest wait behind ToolSearch (tool_loading.go).
 	LoadAllTools *bool `json:"load_all_tools,omitempty"`
-	// ToolFolding is the ST1 unified MCP tool-folding switch (design docs/designs/mcp-tool-folding-20261205.md,
-	// #23568). nil/false is off (the default): the manager marks tools with the migrated legacy rule and the reply
-	// carries no folding flag, so behavior is byte-identical to before ST1. When on, the manager decides per Scene
-	// with server/internal/toolfold (the fixed scene core sets; Agents are marked too) and sets reply "folding":
-	// true when the fold engages; the personad mcp protocol meta-tools arrive in ST2.
+	// ToolFolding is the ST1 MCP tool-folding switch (#23568); nil/false is off (default, legacy marks byte-identical).
 	ToolFolding *bool `json:"tool_folding,omitempty"`
-	// ToolFoldingSensitive selects how the S2 high-sensitivity table (toolfold, exact names only) is treated once
-	// the ST4 visibility wiring lands: "exclude" (the default) removes S2 from unrelated scenes' lists, search and
-	// calls; "fold" keeps S2 folded behind the meta-tools but discoverable. ST1 stores and validates the value only.
+	// ToolFoldingSensitive selects S2 treatment at ST4: "exclude" (default) or "fold"; ST1 stores/validates only.
 	ToolFoldingSensitive string `json:"tool_folding_sensitive,omitempty"`
 	// NextSuggestions: chats that have no suggestion of their own (Persona's conversations, Codex and the other
 	// runtimes) get the next message suggested by the suggest.next model after a turn (#4644, suggest_next.go). nil is

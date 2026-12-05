@@ -44,9 +44,9 @@ func namesOf(entries []Entry) []string {
 func TestSearchRankingOrder(t *testing.T) {
 	// Single word "todo": one entry per rank tier, plus a no-match entry.
 	single := []Entry{
-		NewEntry("mail_send", "mail", "send email to someone", nil), // no match
+		NewEntry("mail_send", "mail", "send email to someone", nil),   // no match
 		NewEntry("zzz_desc_tool", "other", "handles todo items", nil), // rank 3: description only
-		NewEntry("my_todo_tool", "todo", "a custom tool", nil),       // rank 2: word in name, not prefix
+		NewEntry("my_todo_tool", "todo", "a custom tool", nil),        // rank 2: word in name, not prefix
 		NewEntry("todo_beta", "todo", "beta helper", nil),             // rank 1: prefix
 		NewEntry("todo_alpha", "todo", "alpha helper", nil),           // rank 1: prefix (tie, name order)
 		NewEntry("todo", "todo", "the canonical todo tool", nil),      // rank 0: exact
@@ -59,11 +59,11 @@ func TestSearchRankingOrder(t *testing.T) {
 
 	// Multi-word "todo list": rank 2 needs every word in the name; rank 3 is a description hit.
 	multi := []Entry{
-		NewEntry("mail_send", "mail", "send email", nil),                          // no match
-		NewEntry("todo_only", "todo", "single todo word in description", nil),      // rank 3
-		NewEntry("calendar_x", "calendar", "todo and list planning", nil),         // rank 3
-		NewEntry("list_todo", "todo", "list todo entries", nil),                    // rank 2
-		NewEntry("todo_list", "todo", "list todos", nil),                           // rank 2
+		NewEntry("mail_send", "mail", "send email", nil),                      // no match
+		NewEntry("todo_only", "todo", "single todo word in description", nil), // rank 3
+		NewEntry("calendar_x", "calendar", "todo and list planning", nil),     // rank 3
+		NewEntry("list_todo", "todo", "list todo entries", nil),               // rank 2
+		NewEntry("todo_list", "todo", "list todos", nil),                      // rank 2
 	}
 	got = namesOf(Search(multi, "todo list", nil, 10))
 	want = []string{"list_todo", "todo_list", "calendar_x", "todo_only"}
@@ -130,7 +130,7 @@ func TestSearchEmptyQueryGroupIndex(t *testing.T) {
 	if len(raw) > GroupIndexMaxBytes {
 		t.Fatalf("built-in group index is %d bytes, over %d", len(raw), GroupIndexMaxBytes)
 	}
-	var idx GroupIndex
+	var idx map[string][]string
 	if err := json.Unmarshal(raw, &idx); err != nil {
 		t.Fatal(err)
 	}

@@ -1,5 +1,5 @@
 // Package toolfold decides which Persona MCP tools a conversation keeps direct and which it reaches through the
-// folding meta-tools (design: docs/designs/mcp-tool-folding-20261205.md, stage ST1; tracking issue #23568).
+// folding meta-tools (ST1 of the design tracked in issue #23568).
 //
 // It is a pure, standard-library decision library: callers (the assistant manager today, the MCP server in later
 // stages) supply the ordered tool names and per-tool sizes and apply the returned marks. The package imports no

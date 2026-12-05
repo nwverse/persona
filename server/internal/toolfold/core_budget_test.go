@@ -9,7 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-// TestSceneCoreListsPinned pins the exact ST1 core sets from design section 4.3.
+// TestSceneCoreListsPinned pins the exact ST1 core sets from the #23568 design.
 func TestSceneCoreListsPinned(t *testing.T) {
 	want := map[Scene][]string{
 		SceneMain: {
@@ -77,8 +77,8 @@ func toolDefinitionBytes(t *testing.T, name string) int {
 // definitions. A growth past the cap fails the PR that grows a core silently.
 func TestSceneCoreByteBudgets(t *testing.T) {
 	cases := []struct {
-		scene  Scene
-		budget int
+		scene   Scene
+		budget  int
 		wantMax int // loose design-measured sanity bound (bytes); the hard assertion is the budget cap
 	}{
 		{SceneMain, MainCoreBudget, 38_000},

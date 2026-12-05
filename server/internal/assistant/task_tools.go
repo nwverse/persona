@@ -15,10 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-// taskKernelToolNames is the alias to toolfold.TaskKernelToolNames (ST1, #23568): the Task Kernel tools join the
-// ordinary assistant catalog while the experiment is on; existing planning, review and legacy to-do tools are
-// registered independently.
-
 type taskToolTarget struct {
 	ID assistantwire.TaskID `json:"id"`
 }

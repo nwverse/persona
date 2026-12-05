@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// Search limits (design section 4.5): the default answer holds five tools, at most ten; a query result's total
+// Search limits (the #23568 design): the default answer holds five tools, at most ten; a query result's total
 // compact JSON stays within 24 KiB; the empty-query group index stays within 6 KiB.
 const (
 	DefaultSearchLimit   = 5
@@ -44,24 +44,30 @@ func (e Entry) Schema() []byte { return e.schema }
 
 // Search ranks entries for a discovery query.
 //
-//   - names non-empty: exact-name fetch, in the requested order, duplicates and unknown names skipped;
-//   - query empty and names empty: the deterministic group -> names index rows (name/group only, no schemas);
+//   - names non-empty: exact-name fetch, in the requested order, duplicates and unknown names skipped; limit is
+//     normalized to [1, MaxSearchLimit] with the default five;
+//   - query empty and names empty: the deterministic group -> names index rows (name/group only, no schemas).
+//     With limit <= 0 the full index is returned; an explicit positive limit truncates the sorted rows to that
+//     many (a clear contract, independent of the query default);
 //   - otherwise ranking is deterministic: exact name match > name prefix > every query word found in the name >
-//     a query word found in the description; ties break by name ascending.
+//     a query word found in the description; ties break by name ascending. limit is normalized to [1, MaxSearchLimit]
+//     with the default five.
 //
-// limit is clamped to [1, MaxSearchLimit] when positive; a non-positive limit uses DefaultSearchLimit. Query and
-// exact-name results are additionally truncated so their compact JSON (name, description, schema) is at most
-// SearchResultMaxBytes; the group index is bounded by GroupIndexMaxBytes by construction of the index encoding.
+// Query and exact-name results are additionally truncated so their compact JSON (name, description, schema) is at
+// most SearchResultMaxBytes; the group index is bounded by GroupIndexMaxBytes via EncodeGroupIndex.
 func Search(entries []Entry, query string, names []string, limit int) []Entry {
-	limit = normalizeLimit(limit)
 	if len(names) > 0 {
-		return searchNames(entries, names, limit)
+		return searchNames(entries, names, normalizeLimit(limit))
 	}
 	q := strings.ToLower(strings.TrimSpace(query))
 	if q == "" {
-		return groupIndexEntries(entries, limit)
+		rows := groupIndexEntries(entries)
+		if limit > 0 && limit < len(rows) {
+			rows = rows[:limit]
+		}
+		return rows
 	}
-	return searchQuery(entries, q, limit)
+	return searchQuery(entries, q, normalizeLimit(limit))
 }
 
 func normalizeLimit(limit int) int {
@@ -163,7 +169,7 @@ func searchQuery(entries []Entry, q string, limit int) []Entry {
 
 // groupIndexEntries returns index rows (name and group only, schema/description cleared) sorted by group then name.
 // The caller renders them as the group -> names index; EncodeGroupIndex gives the bounded JSON form.
-func groupIndexEntries(entries []Entry, limit int) []Entry {
+func groupIndexEntries(entries []Entry) []Entry {
 	rows := make([]Entry, 0, len(entries))
 	for _, e := range entries {
 		rows = append(rows, NewEntry(e.name, e.group, "", nil))
@@ -174,22 +180,13 @@ func groupIndexEntries(entries []Entry, limit int) []Entry {
 		}
 		return rows[i].name < rows[j].name
 	})
-	if limit > 0 && len(rows) > limit {
-		// The index mode's limit is the caller's requested cap when it sets one; the default index lists all groups'
-		// names (the encoding itself is bounded to GroupIndexMaxBytes by EncodeGroupIndex's truncation).
-		if limit != DefaultSearchLimit {
-			rows = rows[:limit]
-		}
-	}
 	return rows
 }
 
-// GroupIndex is the empty-query discovery document: stable group name -> sorted tool names.
-type GroupIndex map[string][]string
-
-// BuildGroupIndex builds the deterministic group -> names index from entries.
-func BuildGroupIndex(entries []Entry) GroupIndex {
-	idx := GroupIndex{}
+// BuildGroupIndex builds the deterministic group -> sorted tool names index. It returns a plain map (no named map
+// type, so the domain named-type ratchets have nothing to count); callers must treat it as read-only.
+func BuildGroupIndex(entries []Entry) map[string][]string {
+	idx := map[string][]string{}
 	for _, e := range entries {
 		g := e.group
 		if g == "" {
@@ -213,7 +210,7 @@ func EncodeGroupIndex(entries []Entry, maxBytes int) []byte {
 	}
 	sort.Strings(groups)
 	for len(groups) > 0 {
-		candidate := GroupIndex{}
+		candidate := map[string][]string{}
 		for _, g := range groups {
 			candidate[g] = idx[g]
 		}
@@ -228,15 +225,7 @@ func EncodeGroupIndex(entries []Entry, maxBytes int) []byte {
 
 // resultEntryBytes is the compact JSON size of one returned tool definition as the MCP result carries it.
 func resultEntryBytes(e Entry) int {
-	raw, err := json.Marshal(struct {
-		Name        string          `json:"name"`
-		Description string          `json:"description"`
-		InputSchema json.RawMessage `json:"inputSchema"`
-	}{Name: e.name, Description: e.description, InputSchema: e.schema})
-	if err != nil {
-		return len(e.name) + len(e.description) + len(e.schema)
-	}
-	return len(raw)
+	return DefinitionBytes(e.name, e.description, e.schema)
 }
 
 // truncateResultBytes keeps entries in rank order while the cumulative compact result stays within

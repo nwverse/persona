@@ -1,7 +1,7 @@
 package toolfold
 
-// Settings values for assistant.tool_folding_sensitive (design section 6.1). They are plain string constants so the
-// settings wire stays a closed enum validated by the assistant setter.
+// Settings values for assistant.tool_folding_sensitive (design #23568, section 6.1 in the tracking design). They
+// are plain string constants so the settings wire stays a closed enum validated by the assistant setter.
 const (
 	// SensitiveModeExclude (default): S2 tools are excluded by default in unrelated scenes (wired in ST4).
 	SensitiveModeExclude = "exclude"
@@ -9,7 +9,29 @@ const (
 	SensitiveModeFold = "fold"
 )
 
-// Sensitivity is the exposure class of a tool definition (design section 4.2/4.7). It is a closed set of values,
+// NormalizeSensitiveMode validates the assistant.tool_folding_sensitive value. An empty value means the default
+// (exclude); only "exclude" and "fold" are accepted. It is pure so the assistant setter stays a thin adapter.
+func NormalizeSensitiveMode(raw string) (string, bool) {
+	switch raw {
+	case "", SensitiveModeExclude:
+		return SensitiveModeExclude, true
+	case SensitiveModeFold:
+		return SensitiveModeFold, true
+	default:
+		return "", false
+	}
+}
+
+// SensitiveModeOrDefault returns the effective mode for a stored setting value: empty or anything other than
+// "fold" resolves to the default "exclude".
+func SensitiveModeOrDefault(raw string) string {
+	if raw == SensitiveModeFold {
+		return SensitiveModeFold
+	}
+	return SensitiveModeExclude
+}
+
+// Sensitivity is the exposure class of a tool definition (the #23568 design). It is a closed set of values,
 // not a numeric alias, so the domain ratchets count no named primitive in this new library.
 type Sensitivity struct{ level uint8 }
 
@@ -50,7 +72,7 @@ var (
 	SensitivityHigh = Sensitivity{level: sensitivityHigh}
 )
 
-// HighSensitivityTools is the built-in S2 table for the first stage (design section 4.2). It is an exact-name table:
+// HighSensitivityTools is the built-in S2 table for ST1 (the #23568 design). It is an exact-name table:
 // there is deliberately no name-prefix or substring heuristic, because a heuristic would either miss a real
 // high-sensitivity tool or misclassify an unrelated one. Extension and connector tools declare their class through
 // the manifest field contributes.mcp_tools[].sensitivity (parsed in ST4); the declared callback supplies those.
@@ -91,7 +113,7 @@ func SensitivityOf(name string, declared func(string) Sensitivity) Sensitivity {
 
 // DefaultExcluded reports whether an S2 tool is excluded by default for a scene under the
 // assistant.tool_folding_sensitive=exclude policy (the default; ST4 wires this into visibility). The matrix is the
-// design's section 4.7: Ordinary, Space, Agent, AgentLeader and Aside never expose S2 by default; Main and Leader
+// The #23568 design matrix: Ordinary, Space, Agent, AgentLeader and Aside never expose S2 by default; Main and Leader
 // fold S2 but keep it discoverable; Background and Guest keep their existing narrow/guest semantics and are not
 // changed by this rule. Non-high classes are never excluded here. Explicit allowlists may override the exclusion at
 // the hub visibility layer (ST4); an overridden S2 tool still never enters Core(scene).

@@ -1,6 +1,9 @@
 package toolfold
 
-import "slices"
+import (
+	"encoding/json"
+	"slices"
+)
 
 // Protocol tool names that carry the existing loading special cases. They are stable wire names; the page feature's
 // own constant stays in the assistant package, while the loading policy's copy lives here with the rule.
@@ -63,7 +66,7 @@ var GrantSafeTools = map[string]bool{
 	"machines_list": true, "repositories_list": true, "repository_get": true, "todo_repositories_get": true, "notify_user": true,
 }
 
-// sceneCores are the ST1 fixed core sets from design section 4.3, in the design's listed order. Core returns a sorted
+// sceneCores are the ST1 fixed core sets from the #23568 design, in the design's listed order. Core returns a sorted
 // copy so the advertised list is stable regardless of map/input order (prompt-cache prefix stability, section 3.2).
 var sceneCores = map[Scene][]string{
 	SceneMain: {
@@ -243,8 +246,10 @@ func Decide(in Input) Plan {
 		}
 		return p
 	}
-	if totalSizes(in.names, in.sizes) <= SceneBudget(in.scene) {
-		// A permitted list that already fits the scene core budget needs no fold: output it direct (design 4.3).
+	if total, covered := coveredSizes(in.names, in.sizes); covered && total <= SceneBudget(in.scene) {
+		// A permitted list whose every definition size is known and whose total fits the scene core budget needs no
+		// fold: output it direct (design #23568). Missing sizes mean the gate cannot prove the list fits, so the
+		// policy folds instead of silently skipping the budget.
 		for i, name := range in.names {
 			p.record(i, name, false, workGuideMark(name, in))
 		}
@@ -254,6 +259,11 @@ func Decide(in Input) Plan {
 	for i, name := range in.names {
 		eager := core[name] || (in.pageRoutine && name == PageToolName)
 		eager = applySpecialCases(name, eager, in, true)
+		// Hard invariant: an S2 high-sensitivity tool is never direct in a folding core, even if an experiment
+		// switch's override would otherwise mark it eager. S2 exclusion from the list entirely is ST4.
+		if SensitivityOf(name, in.sensitivity) == SensitivityHigh {
+			eager = false
+		}
 		p.record(i, name, !eager, workGuideMark(name, in))
 	}
 	p.fold = true
@@ -307,12 +317,36 @@ func workGuideMark(name string, in Input) bool {
 		!(in.cleanRound && (name == "task_plan" || GrantSafeTools[name]))
 }
 
-func totalSizes(names []string, sizes map[string]int) int {
-	total := 0
-	for _, name := range names {
-		total += sizes[name]
+// coveredSizes sums per-tool definition bytes and reports whether every name has a positive measured size. The
+// folding budget gate only exempts a list when coverage is complete, so a caller that omits sizes cannot accidentally
+// disable folding.
+func coveredSizes(names []string, sizes map[string]int) (total int, covered bool) {
+	if len(sizes) == 0 {
+		return 0, false
 	}
-	return total
+	for _, name := range names {
+		sz, ok := sizes[name]
+		if !ok || sz <= 0 {
+			return total, false
+		}
+		total += sz
+	}
+	return total, true
+}
+
+// DefinitionBytes is the compact {"name","description","inputSchema"} JSON size of one tool definition, the same
+// unit the scene core byte budgets and the manager's folding budget gate use (the budget tests measure the real
+// prompts.Tool definitions with it).
+func DefinitionBytes(name, description string, schema []byte) int {
+	raw, err := json.Marshal(struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		InputSchema json.RawMessage `json:"inputSchema"`
+	}{Name: name, Description: description, InputSchema: schema})
+	if err != nil {
+		return len(name) + len(description) + len(schema)
+	}
+	return len(raw)
 }
 
 func toSet(names []string) map[string]bool {

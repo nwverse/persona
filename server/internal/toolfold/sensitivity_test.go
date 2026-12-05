@@ -55,7 +55,7 @@ func TestSensitivityOfDeclarationPrecedence(t *testing.T) {
 	}
 }
 
-// TestDefaultExcludedMatrix pins design section 4.7's scene x sensitivity matrix.
+// TestDefaultExcludedMatrix pins the #23568 design's scene x sensitivity matrix.
 func TestDefaultExcludedMatrix(t *testing.T) {
 	excludedScenes := []Scene{SceneOrdinary, SceneSpace, SceneAgent, SceneAgentLeader, SceneAside}
 	keptScenes := []Scene{SceneMain, SceneLeader, SceneBackground, SceneGuest}
@@ -75,6 +75,28 @@ func TestDefaultExcludedMatrix(t *testing.T) {
 	for _, scene := range keptScenes {
 		if DefaultExcluded(scene, SensitivityHigh) {
 			t.Errorf("%s: S2 is folded-but-discoverable, not excluded by default", scene.Name())
+		}
+	}
+}
+
+// TestNormalizeSensitiveMode pins the settings enum validation the assistant setter delegates to.
+func TestNormalizeSensitiveMode(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+		ok   bool
+	}{
+		{"", SensitiveModeExclude, true},
+		{"exclude", SensitiveModeExclude, true},
+		{"fold", SensitiveModeFold, true},
+		{"EXCLUDE", "", false},
+		{"off", "", false},
+		{"anything", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := NormalizeSensitiveMode(tc.raw)
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("NormalizeSensitiveMode(%q) = (%q,%v), want (%q,%v)", tc.raw, got, ok, tc.want, tc.ok)
 		}
 	}
 }
