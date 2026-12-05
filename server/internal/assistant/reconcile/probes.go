@@ -76,6 +76,10 @@ func (r *Reconciler) completePRFacts(ctx context.Context, todoID string, memory 
 
 func normalizePRURL(raw string) string { return strings.TrimRight(strings.TrimSpace(raw), "/") }
 
+func barePRRef(f PRFact) bool {
+	return strings.TrimSpace(string(f.State)) == "" && !f.Merged && f.ObservedAt.IsZero()
+}
+
 func mergePRFact(byURL map[string]PRFact, fact PRFact) {
 	fact.URL = normalizePRURL(fact.URL)
 	if fact.URL == "" {
@@ -84,6 +88,13 @@ func mergePRFact(byURL map[string]PRFact, fact PRFact) {
 	key := strings.ToLower(fact.URL)
 	previous, exists := byURL[key]
 	if !exists {
+		byURL[key] = fact
+		return
+	}
+	if barePRRef(fact) {
+		return // a bare binding never downgrades a real observation
+	}
+	if barePRRef(previous) {
 		byURL[key] = fact
 		return
 	}

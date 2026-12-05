@@ -96,7 +96,7 @@ func (s *Service) reconcileSnapshot(ctx context.Context, row db.TodoRow) (reconc
 	}
 	for _, ref := range append(slices.Clone(t.PRs), t.PRURL) {
 		fact := reconcile.PRFact{URL: ref}
-		if cached, found := s.blockerReconcile.prs.lookup(ref, time.Now()); found {
+		if cached, found := s.blockerReconcile.prs.lookup(normalizeTodoBlockerPRRef(ref), time.Now()); found {
 			fact.State, fact.Merged, fact.ObservedAt = assistantwire.ReconcilePRState(cached.State), cached.merged(), cached.CheckedAt
 		}
 		out.PR = append(out.PR, fact)

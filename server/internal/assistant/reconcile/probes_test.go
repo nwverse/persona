@@ -67,6 +67,47 @@ func TestPRProbeRequiresCompleteMergedUnion(t *testing.T) {
 			t.Fatalf("not deduplicated: %+v", p)
 		}
 	})
+	t.Run("merged PR status survives its bare PR URL placeholder", func(t *testing.T) {
+		h := newHarness(db.TodoRow{ID: "todo_1", CreatedAt: now.Add(-2 * time.Hour)}, now)
+		h.snapshot.PR = []PRFact{{URL: "https://forge.example/pr/1", State: "merged", Merged: true, ObservedAt: now},
+			{URL: "https://forge.example/pr/1"}}
+		if err := h.reconciler.Reconcile(context.Background(), h.store.todos["todo_1"], ModeRepair, false); err != nil {
+			t.Fatal(err)
+		}
+		if got := h.store.proposal(t).EvidenceKind; got != KindPRMerged {
+			t.Fatalf("kind=%q, want pr_merged", got)
+		}
+	})
+	t.Run("bare PR URL is completed by persisted follow-up", func(t *testing.T) {
+		h := newHarness(db.TodoRow{ID: "todo_1", CreatedAt: now.Add(-2 * time.Hour)}, now)
+		h.snapshot.PR = []PRFact{{URL: "https://forge.example/pr/1"}}
+		h.store.observations["todo_1"] = []db.TodoPRMergeObservation{{TodoID: "todo_1", URL: "https://forge.example/pr/1",
+			State: "merged", ObservedAt: timePointer(now)}}
+		if err := h.reconciler.Reconcile(context.Background(), h.store.todos["todo_1"], ModeRepair, false); err != nil {
+			t.Fatal(err)
+		}
+		if got := h.store.proposal(t).EvidenceKind; got != KindPRMerged {
+			t.Fatalf("kind=%q, want pr_merged", got)
+		}
+	})
+	t.Run("second unobserved bare PR keeps complete set inconclusive", func(t *testing.T) {
+		h := newHarness(db.TodoRow{ID: "todo_1", CreatedAt: now.Add(-2 * time.Hour)}, now)
+		h.snapshot.PR = []PRFact{{URL: "https://forge.example/pr/1", Merged: true, ObservedAt: now},
+			{URL: "https://forge.example/pr/1"}, {URL: "https://forge.example/pr/2"}}
+		if err := h.reconciler.Reconcile(context.Background(), h.store.todos["todo_1"], ModeAuto, true); err != nil {
+			t.Fatal(err)
+		}
+		h.assertNoAction(t)
+	})
+	t.Run("nonempty open state without timestamp still poisons merged evidence", func(t *testing.T) {
+		h := newHarness(db.TodoRow{ID: "todo_1", CreatedAt: now.Add(-2 * time.Hour)}, now)
+		h.snapshot.PR = []PRFact{{URL: "https://forge.example/pr/1", Merged: true, ObservedAt: now},
+			{URL: "https://forge.example/pr/1", State: "open"}}
+		if err := h.reconciler.Reconcile(context.Background(), h.store.todos["todo_1"], ModeAuto, true); err != nil {
+			t.Fatal(err)
+		}
+		h.assertNoAction(t)
+	})
 	for _, tc := range []struct {
 		name     string
 		snapshot Snapshot
