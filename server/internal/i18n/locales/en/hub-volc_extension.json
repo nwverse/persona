@@ -40,6 +40,7 @@
   "setup_meetings_title": "Transcribe meetings with Volcengine",
   "setup_meetings_use_summary": "Volcengine is set up. Turn it on to transcribe meetings with it.",
   "setup_needs_key": "Paste the API key first.",
+  "setup_old_console": "Volcengine Speech uses the old console's App ID. Clear App ID (old console) in its settings, then add a new-console API key here.",
   "setup_starting": "Volcengine Speech is still starting. Try again in a moment.",
   "setup_step_key_description": "On the API keys page, copy the default key.",
   "setup_step_key_link": "Open",

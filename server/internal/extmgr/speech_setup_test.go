@@ -186,4 +186,14 @@ func TestSpeechSetupCallsOffer(t *testing.T) {
 	if code, out := call(t, mux, "POST", post, tok, `{}`); code != http.StatusOK || !enabled(voiceExtensionID) {
 		t.Fatalf("use: %d %v", code, out)
 	}
+	// The old console's App ID: its token is no realtime key, so the button says to clear it first and sets nothing up.
+	if code, out := putTestExtensionConfig(t, mux, "/api/v1/extensions/volc/-/config", tok, `{"config": {"advanced": {"app_id": "1234567"}}}`); code != 200 {
+		t.Fatalf("app id: %d %v", code, out)
+	}
+	if o := speechSetupIn(t, mux, i18n.En, tok).Calls.Offer; o == nil || !o.AsksKey {
+		t.Fatalf("old console: %+v", o)
+	}
+	if code, out := call(t, mux, "POST", post, tok, `{"key": "test-key-0123456789"}`); code != http.StatusConflict || out["code"] != "old_console" {
+		t.Fatalf("old console: %d %v", code, out)
+	}
 }

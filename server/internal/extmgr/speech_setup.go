@@ -234,6 +234,12 @@ func (h *Manager) setUpCallsSpeech(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	secret := volcSecretKey(ps.modules())
+	// The old console's App ID makes the key its Access Token, which the realtime dialogue does not take (#1229): the
+	// owner clears it in the extension's settings first, which this route does not do for them.
+	if volcOldConsole(ps.reg.Config(p)) {
+		writeExtensionResponseError(w, r, http.StatusConflict, "old_console", i18n.Err("hub-volc_extension.setup_old_console"))
+		return
+	}
 	if in.Key == "" && !ps.reg.SecretsSet(ctx, p)[secret] {
 		writeExtensionResponseError(w, r, http.StatusBadRequest, "needs_key", i18n.Err("hub-volc_extension.setup_needs_key"))
 		return

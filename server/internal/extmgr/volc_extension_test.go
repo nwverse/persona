@@ -340,6 +340,10 @@ func TestVoiceGetsTheVolcengineUpstream(t *testing.T) {
 	if strings.Contains(string(h.extensions.voiceVolcSpec(ctx, false)), "test-key") {
 		t.Fatal("the state shows the key")
 	}
+	// Only the built-in is given that upstream: its official package is not offered over it.
+	if !h.extensions.voiceStaysBuiltin(ctx, vp) {
+		t.Fatal("the voice extension would move to its package and lose the Volcengine upstream")
+	}
 
 	// The old console: no upstream for calls.
 	if code, out := putTestExtensionConfig(t, mux, base+"config", tok, `{"config": {"advanced": {"app_id": "1234567"}}}`); code != 200 {
@@ -357,5 +361,8 @@ func TestVoiceGetsTheVolcengineUpstream(t *testing.T) {
 	}
 	if raw := h.extensions.voiceVolcSpec(ctx, true); raw != nil {
 		t.Fatalf("switched off: %s", raw)
+	}
+	if h.extensions.voiceStaysBuiltin(ctx, vp) {
+		t.Fatal("kept built-in with nothing only it is given")
 	}
 }

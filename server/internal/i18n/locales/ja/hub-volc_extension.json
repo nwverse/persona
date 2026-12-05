@@ -40,6 +40,7 @@
   "setup_meetings_title": "Volcengine で会議を文字起こし",
   "setup_meetings_use_summary": "Volcengine は設定済みです。オンにすると会議の文字起こしに使えます。",
   "setup_needs_key": "先に API Key を貼り付けてください。",
+  "setup_old_console": "Volcengine 音声は旧コンソールの App ID を使っています。設定で「App ID（旧コンソール）」を消してから、ここで新コンソールの API Key を入力してください。",
   "setup_starting": "Volcengine 音声はまだ起動中です。少し待ってからもう一度お試しください。",
   "setup_step_key_description": "API Key のページで既定のキーをコピー。",
   "setup_step_key_link": "開く",

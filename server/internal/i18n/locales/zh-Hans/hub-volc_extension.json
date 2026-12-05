@@ -40,6 +40,7 @@
   "setup_meetings_title": "用火山引擎转写会议",
   "setup_meetings_use_summary": "火山引擎已经配好，打开就能用它转写会议。",
   "setup_needs_key": "请先粘贴 API Key。",
+  "setup_old_console": "火山语音现在用的是旧版控制台的 App ID。先到火山语音的设置里清空「App ID（旧版控制台）」，再在这里填新版控制台的 API Key。",
   "setup_starting": "火山语音还在启动，稍等一下再试。",
   "setup_step_key_description": "在 API Key 页面复制默认的那把 Key。",
   "setup_step_key_link": "打开",

@@ -105,7 +105,8 @@ steps and one button. The hub decides it (`server/internal/extmgr/speech_setup.g
   (the third says calls work right away) and key while this extension has no new-console key; a button that asks for nothing while
   it has one and either it or the voice extension is off; nothing once both are on with it. Its button posts
   `POST /api/v1/extensions/-/speech-setup/calls` `{key?}`: this extension on, the key saved with its check, then the built-in voice
-  extension on, which takes the key as its upstream ("Relation to #1229"); it waits at most 5 s for the voice extension to run. The
+  extension on, which takes the key as its upstream ("Relation to #1229"); it waits at most 5 s for the voice extension to run. With
+  the old console's App ID set it refuses (409 `old_console`, saying to clear App ID first): that token is not a realtime key. The
   note says what is said in a call goes to Volcengine; switching this extension off ends that.
 - The words come in the request's language (`hub-volc_extension.setup_*`). The console links open Volcengine's pages directly, so the
   steps do not depend on its menu names.
