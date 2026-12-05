@@ -6,7 +6,7 @@ import { initI18n } from "../../i18n";
 import { applyView, setHub } from "../../lib/assistant-views";
 import type { AssistantView, View } from "../../lib/extension-wire";
 import { withoutLeadingStatus, type UIView } from "../../lib/extension-ui";
-import { endRoom, leaveRoom, pinnedCounts, pinnedStatus, snappedHeight } from "./PinnedCard";
+import { coverFrom, endRoom, leaveRoom, pinnedCounts, pinnedStatus, snappedHeight } from "./PinnedCard";
 import { PinnedCardSlot, pinnedCard, usePinnedCardShown } from "./PinnedCardSlot";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -93,6 +93,15 @@ describe("a card pinned to the top of its conversation (#23000)", () => {
     expect(leaveRoom(540, -80)).toBe(540);
     expect(leaveRoom(540, 137)).toBe(403);
     expect(leaveRoom(540, 400)).toBe(270);
+  });
+
+  it("resting, hides what crosses the conversation's top edge down to the gap under it", () => {
+    // nothing crosses the edge (488): nothing hidden
+    expect(coverFrom(488, 124, [{ top: 500, bottom: 520 }, { top: 440, bottom: 480 }])).toBe(0);
+    // a reminder card (465-528) and its first line cross it: hidden to the card's bottom, and a pixel
+    expect(coverFrom(488, 124, [{ top: 465, bottom: 528 }, { top: 479, bottom: 495 }, { top: 505, bottom: 520 }])).toBe(41);
+    // a box reaching more than half of the conversation below the edge is left to the fade; its crossing line is not
+    expect(coverFrom(488, 124, [{ top: 300, bottom: 700 }, { top: 480, bottom: 500 }])).toBe(13);
   });
 
   it("open and scrolled to its end, rests with a whole section or row under the count row", () => {
@@ -273,6 +282,43 @@ describe("a card pinned to the top of its conversation (#23000)", () => {
       await act(async () => panel.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 120 })));
       expect(panel.hasAttribute("data-pinned-scroll")).toBe(true);
       act(() => pageRoot.unmount());
+    });
+
+    it("hides what crosses the conversation's top edge once it rests, and only fades it while it scrolls", async () => {
+      const page = document.createElement("div");
+      host.appendChild(page);
+      const pageRoot = createRoot(page);
+      await act(async () =>
+        pageRoot.render(
+          <>
+            <PinnedCardSlot conversation="main" />
+            <div data-chat-scroll>
+              <div data-chat-content>
+                <div data-item="reminder" style={{ backgroundColor: "rgb(240, 240, 242)" }}>Reminder added</div>
+                <section data-item="newest">Newest turn</section>
+              </div>
+            </div>
+          </>,
+        ),
+      );
+      // what the browser would lay out: the conversation's top edge at 488, 249 px tall, a reminder card crossing it
+      const chat = page.querySelector<HTMLElement>("[data-chat-scroll]")!;
+      Object.defineProperties(chat, {
+        clientHeight: { get: () => 249, configurable: true },
+        getBoundingClientRect: { value: () => ({ top: 488, bottom: 737, height: 249 }) },
+      });
+      Object.defineProperty(page.querySelector('[data-item="reminder"]')!, "getBoundingClientRect", { value: () => ({ top: 465, bottom: 528, height: 63 }) });
+      Object.defineProperty(page.querySelector('[data-item="newest"]')!, "getBoundingClientRect", { value: () => ({ top: 542, bottom: 697, height: 155 }) });
+      await act(async () => applyView("main", card("view_progress_run_6", "2026-12-04T14:00:00Z", "top")));
+      await vi.waitFor(() => expect(chat.style.getPropertyValue("--pinned-cover")).toBe("41px"));
+      expect(chat.style.getPropertyValue("--pinned-fade")).toBe("0px");
+      // scrolling: the edge only fades; resting again: hidden again
+      await act(async () => chat.dispatchEvent(new Event("scroll")));
+      expect(chat.style.getPropertyValue("--pinned-cover")).toBe("");
+      await vi.waitFor(() => expect(chat.style.getPropertyValue("--pinned-cover")).toBe("41px"));
+      // no pinned card: nothing hidden
+      act(() => pageRoot.unmount());
+      expect(chat.style.getPropertyValue("--pinned-cover")).toBe("");
     });
   });
 });

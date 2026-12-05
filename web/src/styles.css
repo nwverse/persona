@@ -92,12 +92,12 @@
   mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent 100%);
 }
 
-/* Under a conversation's pinned card (#23000, views/chat/PinnedCard.tsx) the conversation's top edge fades over
-   CONVERSATION_FADE, clear for its first 8 px, so a line half under the card dims or goes rather than shows cut, as
-   under the iPhone's card. */
+/* Under a conversation's pinned card (#23000, views/chat/PinnedCard.tsx) the conversation shows nothing drawn in part
+   at its top: while it scrolls its top edge fades over CONVERSATION_FADE, clear for its first 8 px; once it rests,
+   PinnedCard.tsx hides what crosses the edge down to the gap under it (`--pinned-cover`, `--pinned-fade` 0). */
 :has(> [data-pinned-card]) [data-chat-scroll] {
-  -webkit-mask-image: linear-gradient(to bottom, transparent 8px, #000 24px);
-  mask-image: linear-gradient(to bottom, transparent 8px, #000 24px);
+  -webkit-mask-image: linear-gradient(to bottom, transparent var(--pinned-cover, 8px), #000 calc(var(--pinned-cover, 8px) + var(--pinned-fade, 16px)));
+  mask-image: linear-gradient(to bottom, transparent var(--pinned-cover, 8px), #000 calc(var(--pinned-cover, 8px) + var(--pinned-fade, 16px)));
 }
 
 /* The open pinned card's own scroll rests at its start, a section's or a row's, never with a line cut under its count

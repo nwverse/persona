@@ -3984,8 +3984,9 @@ conversation, while what it summarizes stays relevant until the next one. Its lo
   web the same once a hand scrolls it (`[data-pinned-scroll]` snapping to a section's or a row's start, `endRoom`).
   The open height also leaves the conversation its newest turn whole above the composer (web `leaveRoom`: at most
   60vh, less what the conversation lacks for that turn, never under half of 60vh), and while the card is drawn the
-  conversation's top edge fades (web 24 px, clear for its first 8 px), so a line half under the card dims rather
-  than shows cut. Drawn by the shared card renderer with its pages and actions, it leaves out on its first page the title
+  conversation under it shows nothing drawn in part at its top: once it rests, what crosses its top edge (a line, a
+  card's ground, an icon) is hidden down to the gap under it (web `coverFrom`, `--pinned-cover`); while it scrolls,
+  the edge fades (24 px, clear for its first 8 px). Drawn by the shared card renderer with its pages and actions, it leaves out on its first page the title
   and the status section, and its own card frame. Inside the pinned card only: a section's title takes its icon's
   named color (gray reads as the secondary ink; the darker text hues, so it holds its contrast on the gray), rows are a
   size smaller (`Theme.Font.secondary` over `caption`), a row's badge leads its second line as words in its color

@@ -5,10 +5,11 @@
 // as its index; the card is in the page's flow, so the conversation under it moves down and nothing is drawn over it
 // (no dim, no shadow, no line, no fade). The body takes at most 60% of the page's height, less what the conversation
 // needs to keep its newest turn whole above the composer, and ends between two of its blocks, so no row is cut in half;
-// past that it scrolls, coming to rest with a whole section or row under the count row, at its end too. While the card is drawn the conversation's top edge fades (styles.css), so a line half under it
-// dims rather than shows cut. Loaded by PinnedCardSlot.tsx only when there is one. The iPhone's is
-// apple/Persona/Views/Chat/PinnedCard.swift.
-import { useLayoutEffect, useRef, useState, type RefObject } from "react";
+// past that it scrolls, coming to rest with a whole section or row under the count row, at its end too. While the card
+// is drawn, the conversation under it shows nothing drawn in part at its top once it rests: what crosses its top edge is
+// hidden down to the gap under it (styles.css); while it scrolls the edge fades. Loaded by PinnedCardSlot.tsx only when
+// there is one. The iPhone's is apple/Persona/Views/Chat/PinnedCard.swift.
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { formatList, formatNumber, t } from "../../i18n";
 import type { AssistantView, View, ViewCount } from "../../lib/extension-wire";
 import { LiveCard } from "../../ui/AssistantCard";
@@ -83,6 +84,92 @@ function conversationLack(panel: HTMLElement): number {
   return newest.getBoundingClientRect().height + under + CONVERSATION_FADE - chat.clientHeight;
 }
 
+/**
+ * How far down from the conversation's top edge to hide, once it rests, so nothing there is drawn in part: to the bottom of
+ * the lowest box that crosses the edge (`boxes`: its text's lines and its painted boxes, a card's ground, an icon), plus
+ * a pixel; 0 when nothing crosses it. A box reaching more than `most` below the edge is left to the fade.
+ */
+export function coverFrom(edge: number, most: number, boxes: { top: number; bottom: number }[]): number {
+  let bottom = edge;
+  for (const b of boxes) if (b.top < edge - 0.5 && b.bottom > edge + 0.5 && b.bottom - edge <= most) bottom = Math.max(bottom, b.bottom);
+  return bottom > edge ? Math.ceil(bottom - edge) + 1 : 0;
+}
+
+/** Whether an element draws something of its own a cut would show: a ground, a border, a shadow, a picture. */
+function paints(el: Element): boolean {
+  if (el.tagName.toLowerCase() === "svg" || el.tagName === "IMG" || el.tagName === "CANVAS" || el.tagName === "VIDEO") return true;
+  const s = getComputedStyle(el);
+  const ground = s.backgroundColor && s.backgroundColor !== "transparent" && s.backgroundColor !== "rgba(0, 0, 0, 0)";
+  return Boolean(ground) || parseFloat(s.borderTopWidth) > 0 || (!!s.boxShadow && s.boxShadow !== "none");
+}
+
+/** The laid-out blocks of the chat's content, in order (a wrapper with `display: contents` is looked into). */
+function blocks(el: Element, out: HTMLElement[] = []): HTMLElement[] {
+  for (const child of Array.from(el.children) as HTMLElement[]) {
+    if (getComputedStyle(child).display === "contents") blocks(child, out);
+    else out.push(child);
+  }
+  return out;
+}
+
+/** The boxes of the conversation's blocks that cross its top edge: their text's lines and their painted boxes. */
+function edgeBoxes(content: HTMLElement, edge: number): { top: number; bottom: number }[] {
+  const boxes: { top: number; bottom: number }[] = [];
+  for (const block of blocks(content)) {
+    const r = block.getBoundingClientRect();
+    if (r.top >= edge || r.bottom <= edge) continue;
+    for (const el of [block, ...Array.from(block.querySelectorAll("*"))]) if (paints(el)) boxes.push(el.getBoundingClientRect());
+    const text = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+    for (let n = text.nextNode(); n; n = text.nextNode()) {
+      if (!n.textContent?.trim()) continue;
+      const range = document.createRange();
+      range.selectNodeContents(n);
+      if (typeof range.getClientRects === "function") boxes.push(...Array.from(range.getClientRects()));
+    }
+  }
+  return boxes;
+}
+
+/**
+ * While the card is drawn, the conversation under it shows nothing drawn in part at its top once it rests: what crosses
+ * its top edge is hidden down to the gap under it (`coverFrom`, styles.css `--pinned-cover`), as under the iPhone's card.
+ * While it scrolls, the edge only fades.
+ */
+function useConversationCover(section: RefObject<HTMLElement | null>) {
+  useEffect(() => {
+    const chat = section.current?.parentElement?.querySelector<HTMLElement>("[data-chat-scroll]");
+    const content = chat?.querySelector<HTMLElement>("[data-chat-content]");
+    if (!chat || !content) return;
+    let timer = 0;
+    const cover = () => {
+      const edge = chat.getBoundingClientRect().top;
+      chat.style.setProperty("--pinned-cover", `${coverFrom(edge, chat.clientHeight / 2, edgeBoxes(content, edge))}px`);
+      chat.style.setProperty("--pinned-fade", "0px");
+    };
+    const later = (ms: number) => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(cover, ms);
+    };
+    const moving = () => {
+      chat.style.removeProperty("--pinned-cover");
+      chat.style.removeProperty("--pinned-fade");
+      later(150);
+    };
+    later(0);
+    chat.addEventListener("scroll", moving, { passive: true });
+    const sizes = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(() => later(50));
+    sizes?.observe(chat);
+    sizes?.observe(content);
+    return () => {
+      window.clearTimeout(timer);
+      chat.removeEventListener("scroll", moving);
+      sizes?.disconnect();
+      chat.style.removeProperty("--pinned-cover");
+      chat.style.removeProperty("--pinned-fade");
+    };
+  }, [section]);
+}
+
 /** Where an element starts inside a box around it (positioned), by layout alone: a transform (a block fading in) never
  *  moves it, and the box's scrolling neither. */
 function topIn(el: HTMLElement, box: HTMLElement): number {
@@ -149,7 +236,9 @@ export default function PinnedCard({ conversation, card }: { conversation: strin
   const rest = () => setResting(true);
   const scroller = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
+  const section = useRef<HTMLElement>(null);
   useSnappedHeight(scroller, content, open);
+  useConversationCover(section);
   const title = card.view.title || t("chat-pinnedcard.title_fallback");
   const status = pinnedStatus(card.view);
   const counts = pinnedCounts(card.view);
@@ -160,7 +249,7 @@ export default function PinnedCard({ conversation, card }: { conversation: strin
     { type: "conjunction", style: "narrow" },
   );
   return (
-    <section aria-label={title} data-testid="pinned-card" data-pinned-card className="shrink-0 py-2">
+    <section ref={section} aria-label={title} data-testid="pinned-card" data-pinned-card className="shrink-0 py-2">
       <div className="mx-auto w-full max-w-[880px] px-5 sm:px-8">
         <div className="overflow-hidden rounded-card bg-neutral-bubble">
           <button

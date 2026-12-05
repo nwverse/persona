@@ -1958,4 +1958,7 @@ opened: the browser re-snaps whenever layout changes, and the sections were stil
 target and the card's lower edge then cut the next row. Turn snapping on only once a hand scrolls the card (wheel,
 touch, pointer, key), and leave its opening position alone. An open card that pushes the conversation down must also
 leave the conversation room for its newest turn: at phone width 60vh of card left 83 px of conversation, less than one
-turn, and its first line sat cut under the card.
+turn, and its first line sat cut under the card. A fade at the conversation's top edge only dims what crosses it, and at
+a card's contrast a half bell icon still reads as cut: once the conversation rests, mask it out down to the bottom of
+the lowest box crossing the edge (its text's line boxes from `Range.getClientRects`, elements with a ground, a border
+or a picture), so the mask's hard edge falls in the gap under it; keep the fade only while it scrolls.
