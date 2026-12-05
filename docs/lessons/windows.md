@@ -120,6 +120,7 @@ Measured 2026-11-07 with Claude Code 2.1.308 / 2.1.291; see [claude-integration.
 - **`entrypoint` is not always `claude-desktop`**: one desktop build writes `claude-desktop-3p`. Match the prefix.
 - **`procStart` on Windows is a FILETIME** (100 ns since 1601) of the process's creation, not a Linux clock tick count; compare it with `GetProcessTimes` to tell a reused pid apart.
 - **An interactive claude under a pseudo console needs its std handles to be the console's**: a `CreatePseudoConsole` child that inherits the parent's redirected stdout decides it is not on a terminal and runs as `--print` ("Input must be provided … when using --print"). Set `STARTF_USESTDHANDLES` with null handles.
+- **A throwaway claude needs no account** (#23155, 2.1.337): `ANTHROPIC_BASE_URL` at a local stand-in for the Messages API and `ANTHROPIC_AUTH_TOKEN` set start it without signing in, inbox included. It starts in auto mode, whose classifier sends each tool call to the model: pass `--permission-mode default`. Its ready footer then reads "? for shortcuts" (auto mode: "shift+tab to cycle"). Claude Code may keep an interrupted prompt or an earlier inbox message in the same user turn as the next one, so a stand-in decides on the turn's newest text block. It draws a streamed reply only once the reply ends (a token count meanwhile), so a test waits on what the stand-in has sent, not on the screen; and a terminal emulator may draw the input box's spaces as its border, so look for the typed text's first word.
 - **Testing on a dev machine**: start a throwaway `claude` with its own `CLAUDE_CONFIG_DIR` (copy `settings.json`, write a `.claude.json` with `hasCompletedOnboarding` and the test directory trusted) and an empty working directory; never send into a session the user has open. The first failed start renamed the test `.claude.json` into `backups/`: write it again before the next try.
 
 ## Desktop projects and session creation
@@ -194,6 +195,9 @@ See [windows.md](../operations/windows.md) ("Codex") and [codex.md](../integrati
 - **Orca's terminals run Windows PowerShell 5.1 unless the user changed Orca's `terminalWindowsShell`**. A POSIX line typed there (`cd -- '…' && …`, `'\''` quoting) leaves no error in any log: PowerShell rejects `&&`, or an odd count of quotes leaves it at its `>>` continuation prompt, and the node waits for an Agent that never starts (#9810).
   Open the terminal in the shell you type for instead of translating the quoting: `terminal.create` takes `shell` (`git-bash`, `powershell.exe`, `pwsh.exe`, `cmd.exe`, `wsl.exe`), and only a runtime that advertises `terminal.create-shell-selection.v1` in `status.get` honours it; an older one ignores the field and starts its default.
   The fake runtime (`orcarttest`) has no shell, so unit tests cannot show this: check a change to what the node types into Orca against the real Orca on Windows.
+- **What a Windows process says it is comes from its command line's first word, not its image** (#23170, 2026-12-04): codex-start runs npm's `codex.exe` but keeps the launcher's word as `argv[0]`, so with a launcher naming `codex.cmd` the scan's `agentOfCmd` read `codex.cmd`, the pane listed no agent, and a resume that worked waited out its 60 s and failed. Compare a program name with every Windows launcher suffix in mind (`.exe`, `.cmd`, `.bat`), or pass the resolved program as `argv[0]`.
+- **A node run inside a test sees no Codex in an Orca pane until its Codex discovery runs** (#23155): the resident node ties a pane to its thread from `runCodex`'s process scan (every 30 s) and home index (every 5 s). A live test that builds a `Node` itself runs those for its own home only; `ensureCodexHooks` and the app-server attaches write to homes and stay out.
+- **Give a test Codex its `CODEX_HOME` in the launcher's words, not the terminal's environment** (#23155): given through the start tab's environment (`startShellEnv`), it did not reach the Codex, which then ran in the user's `~/.codex` (where it stopped at the sign-in screen).
 
 ## herdr
 
@@ -264,6 +268,20 @@ Codex in that pane: remove them and give each test console its own key. Git Bash
 with its own quoting, so `bash -c` with single quotes can arrive broken; source a file, as Orca's start does. Fake
 herdr panes that wait for a typed `codex-start` line never see it on Windows, where the node types the PowerShell to
 Git Bash line and the command is in the start file.
+
+## A timed Enter after a paste is not a submit on Windows (#19710)
+
+ConPTY hands a TUI a paste as key presses, and Codex gathers keys that come fast into one paste: an Enter among them
+goes into the paste. A fixed gap after the paste (150 ms plus 10 ms a line) was enough for 4 lines and not for 15
+(about 800 characters). Checked live with Orca 1.4.287 and Codex 0.164.0-alpha.11.1: when the Enter went, the box still
+showed its placeholder; the text came a moment later and stayed there unsent. Press Enter only once two looks in a row
+show the paste in the box, never on a timer: all of it, or, where Codex's box is too short for the message (it then
+shows its last rows: 40 short lines showed lines 5 to 40), its end over at least 8 rows. A paste's end shows only once
+all of it is in. Orca hands the screen back without blank rows, and Codex hides `? for shortcuts` while its box holds
+text, so its status row reads as the draft's last row: set it aside only when everything above it is the message, and
+only rows whose first holds the model and its ` ·` separator. To reproduce, `go test -tags orcacodexlive` runs
+`server/internal/node/codex_orca_multiline_live_test.go` against the running Orca; a scratch `CODEX_HOME` whose model
+provider is a local stand-in leaves the user's own Codex login and history alone.
 
 Desktop launch instructions are not a first message. When combining automatic platform instructions with a
 desktop start, keep a blank user prompt blank: Claude may import an empty session, while Codex must refuse before
