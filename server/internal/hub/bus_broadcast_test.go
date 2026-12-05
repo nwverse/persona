@@ -191,7 +191,7 @@ func managerSentTypes(t *testing.T) []string {
 		}
 		return "", false
 	}
-	for _, pkg := range []string{"assistant", "assistant/saved", "assistant/knowledge", "modules/recording", "modules/health", "extmgr", "devices"} {
+	for _, pkg := range []string{"assistant", "assistant/saved", "assistant/knowledge", "assistant/settings", "modules/recording", "modules/health", "extmgr", "devices"} {
 		for name, f := range goFiles(t, filepath.Join("..", pkg)) {
 			for _, d := range f.Decls {
 				fn, ok := d.(*ast.FuncDecl)
