@@ -289,5 +289,24 @@ struct IntegrationsAdapterTests {
         #expect(merged["nested"]?["b"] == .string("remote"))
         #expect(merged["drop"] == nil)
         #expect(merged["added"] == .number(7))
+
+        // Entry lists and object arrays are never treated as destructive string lists.
+        let stringArrayField = ExtensionField(name: "tags", type: "array", items: ExtensionItems(type: "string"))
+        #expect(IntegrationsPresentation.isEditableStringList(stringArrayField, value: .array([.string("a")])))
+        #expect(!IntegrationsPresentation.isEditableStringList(stringArrayField, value: .array([.object(["id": .string("1")])])))
+
+        let entryListField = ExtensionField(
+            name: "accounts",
+            type: "array",
+            items: ExtensionItems(type: "object", fields: [ExtensionField(name: "host", type: "string")]),
+            secret: ExtensionEntrySecret(name: "token", title: "Token")
+        )
+        let savedEntries: JSONValue = .array([.object(["id": .string("acc-1"), "host": .string("example.com")])])
+        #expect(entryListField.isEntryList)
+        #expect(!IntegrationsPresentation.isEditableStringList(entryListField, value: savedEntries))
+
+        let configWithEntries: [String: JSONValue] = ["title": .string("Old"), "accounts": savedEntries]
+        let updatedConfig = ExtensionConfigMerge.setting(configWithEntries, at: ["title"], to: .string("New"))
+        #expect(updatedConfig["accounts"] == savedEntries)
     }
 }

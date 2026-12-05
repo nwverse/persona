@@ -441,7 +441,7 @@ private struct ChannelRoutingEditorContent: View {
                                     next.threadIdleHours = hours == snapshot.threadIdleHours ? nil : hours
                                     commit(next)
                                 }
-                            ), in: 0...720) {
+                            ), in: 0...87600) {
                                 LabeledContent(String(localized: "Thread Idle Hours [Integrations Channel]")) {
                                     Text(verbatim: "\(effectiveIdleHours)")
                                         .font(Theme.Font.body.monospacedDigit())
@@ -710,13 +710,20 @@ private struct ExtensionConfigFieldSlice: View {
                     )
                 }
 
-            case "array":
+            case "array" where IntegrationsPresentation.isEditableStringList(field, value: currentValue):
                 ExtensionStringListControl(
                     field: field,
                     value: currentValue,
                     disabled: disabled,
                     fieldID: fieldID,
                     onUpdate: { onUpdate(path, $0) }
+                )
+
+            case "array":
+                ExtensionPreservedEntryListRow(
+                    field: field,
+                    value: currentValue,
+                    fieldID: fieldID
                 )
 
             default:
@@ -854,6 +861,30 @@ private struct ExtensionNumericFieldControl: View {
         case nil, .null: text = ""; invalid = false
         default: break
         }
+    }
+}
+
+private struct ExtensionPreservedEntryListRow: View {
+    let field: ExtensionField
+    let value: JSONValue?
+    let fieldID: String
+
+    private var entryCount: Int {
+        value?.array?.count ?? 0
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+            LabeledContent(field.label) {
+                Text(verbatim: "\(entryCount)")
+                    .font(Theme.Font.body.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Text("Structured entries and their secrets are preserved as saved. Manage individual entries in the extension's own settings. [Integrations Editor]")
+                .font(Theme.Font.label)
+                .foregroundStyle(.secondary)
+        }
+        .accessibilityIdentifier(fieldID)
     }
 }
 

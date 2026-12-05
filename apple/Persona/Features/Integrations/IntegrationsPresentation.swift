@@ -78,6 +78,15 @@ nonisolated enum IntegrationsPresentation {
         ref.kind == .channel && ref.id.rawValue == "apps"
     }
 
+    /// True only for plain string arrays; entry lists and object arrays keep their structured entries intact.
+    static func isEditableStringList(_ field: ExtensionField, value: JSONValue?) -> Bool {
+        guard field.type == "array" else { return false }
+        if field.isEntryList { return false }
+        if let itemType = field.items?.type, itemType != "string" { return false }
+        if let array = value?.array, array.contains(where: { $0.string == nil }) { return false }
+        return true
+    }
+
     static func filteredItems(
         from catalog: IntegrationCatalog,
         filter: IntegrationCatalogFilter
