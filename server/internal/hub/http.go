@@ -564,12 +564,19 @@ func conversationWriter(w http.ResponseWriter, m *Machine, sid string) *conversa
 }
 
 func callErr(w http.ResponseWriter, r *http.Request, err error) {
-	// A 499 requires cancellation of the original request, even if a downstream operation was canceled.
-	if r != nil && errors.Is(r.Context().Err(), context.Canceled) {
-		w.WriteHeader(statusClientClosedRequest)
+	if writeClientClosedRequest(w, r) {
 		return
 	}
 	callErrNoRequest(w, err)
+}
+
+func writeClientClosedRequest(w http.ResponseWriter, r *http.Request) bool {
+	// A 499 requires cancellation of the original request, even if a downstream operation was canceled.
+	if r != nil && errors.Is(r.Context().Err(), context.Canceled) {
+		w.WriteHeader(statusClientClosedRequest)
+		return true
+	}
+	return false
 }
 
 func callErrNoRequest(w http.ResponseWriter, err error) {
@@ -1022,6 +1029,8 @@ type sessionStartRequest struct {
 	// Runtime and Channel are the requested execution dimensions; the manager resolves their legacy launcher.
 	Runtime          string             `json:"runtime,omitempty"`
 	Channel          string             `json:"channel,omitempty"`
+	Tier             string             `json:"tier,omitempty"`
+	Capability       string             `json:"capability,omitempty"`
 	ModelAliases     proto.ModelAliases `json:"model_aliases,omitempty"`
 	MachineID        string             `json:"machine_id"`
 	Cwd              string             `json:"cwd"`
@@ -1407,6 +1416,8 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		params["require_launcher"] = true
 	}
 	note, err := h.agentStartParams(ctx, m, params, name)
+	delete(params, "tier")
+	delete(params, "capability")
 	cancel()
 	if err != nil {
 		var refused *startRefused
