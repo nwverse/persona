@@ -43,6 +43,7 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 	for _, ix := range p.Interactions {
 		// Display-copy, approval-batch, decision-class and outbound-sender fields are manager-owned at every node-controlled ingress.
 		ix.MirrorOf, ix.MirrorMain = "", false
+		ix.TodoID = ""
 		ix.AnswerState = proto.AnswerDelivery{}
 		ix.Delegating, ix.Delegate, ix.PushLevel = false, nil, ""
 		ix.ApprovalBatchID, ix.ApprovalItemID = "", ""
@@ -70,6 +71,7 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 		// Node-listed cards do not pass through waitInteractionPrepared, so apply
 		// the turn's privacy before either display or direct-chat routing reads it.
 		ix.Private = ix.Private || s.justMeNow(ix.MachineID, ix.SessionID)
+		ix = s.resolveInteractionSessionTitle(context.Background(), ix)
 		// Codex cards do not pass through waitInteractionPrepared. Restore the
 		// same pending occurrence's intent after a restart; only a new occurrence
 		// uses the current preference. Record it before history and publication.
@@ -78,7 +80,7 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 		} else if _, ok := s.mainApprovalMirror(context.Background(), ix); ok {
 			ix.MirrorMain = true
 		}
-		listed[ix.ID] = ix
+		listed[ix.ID] = s.bindInteractionTodo(context.Background(), ix)
 	}
 	s.fleet.mu.Lock()
 	m := s.ixMapLocked()
@@ -196,6 +198,7 @@ func (s *Service) codexPending(machine string, ix proto.Interaction) *pending {
 			delete(s.fleet.codexAnnounced, ix.ID)
 			delete(s.fleet.codexEnded, ix.ID)
 			s.fleet.mu.Unlock()
+			s.cardBurstTracker().ResetPattern(s.cardBurstScope(answerCtx, ix), ix)
 		}
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(answerCtx), codexAnswerTimeout)
 		defer cancel()

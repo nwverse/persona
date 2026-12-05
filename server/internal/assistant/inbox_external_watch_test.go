@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -10,31 +12,7 @@ import (
 
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func addExternalWatch(t *testing.T, f externalRoutingFixture, id w.ExternalWatchID, input w.ExternalWatchInput) w.ExternalWatch {
-	t.Helper()
-	got, err := f.store.CreateExternalWatch(t.Context(), id, input, time.Now().UTC())
-	if err != nil {
-		t.Fatalf("CreateExternalWatch(%s): %v", id, err)
-	}
-	return got
-}
-
-func registerWatchSession(f externalRoutingFixture, session string) {
-	f.hub.mu.Lock()
-	defer f.hub.mu.Unlock()
-	if f.hub.known == nil {
-		f.hub.known = map[string]bool{}
-	}
-	f.hub.known[session] = true
-	f.hub.sessions["server"] = append(f.hub.sessions["server"], proto.Session{
-		SessionID: session,
-		Assistant: true,
-		Status:    proto.StatusIdle,
-	})
-}
 
 func TestExternalWatchDirectPushMatchesDeterministicallyWithZeroModelCalls(t *testing.T) {
 	f := newExternalRoutingFixture(t)
@@ -286,6 +264,7 @@ func TestExternalWatchWakeDeliversToOriginatingOrNewConversation(t *testing.T) {
 	f.hub.mu.Unlock()
 
 	var wokeOrigin, wokeNew bool
+	var newWakeSession string
 	for _, s := range sends {
 		sid, _ := s["session_id"].(string)
 		text, _ := s["text"].(string)
@@ -294,6 +273,7 @@ func TestExternalWatchWakeDeliversToOriginatingOrNewConversation(t *testing.T) {
 		}
 		if sid != "side_trip" && sid != "side_new" && strings.Contains(text, "Release v2.0 ready") && strings.Contains(text, "Inspect release notes") {
 			wokeNew = true
+			newWakeSession = sid
 		}
 	}
 	if !wokeOrigin {
@@ -301,6 +281,9 @@ func TestExternalWatchWakeDeliversToOriginatingOrNewConversation(t *testing.T) {
 	}
 	if !wokeNew {
 		t.Fatalf("expected wake delivery into a new conversation, got sends: %+v", sends)
+	}
+	if mark, live := f.Service.activeExternalWatchWake("server", newWakeSession, now); !live || mark.watchID != gotNew.ID || mark.machine != "server" {
+		t.Fatalf("new conversation wake = %+v/live=%v, want %q/live=true on server", mark, live, gotNew.ID)
 	}
 
 	// When the originating conversation is gone, wake falls back to starting a new conversation.
@@ -488,9 +471,9 @@ func TestExternalWatchCoexistsWithDirectionRoutingWithoutCallingTriage(t *testin
 		return nil, nil
 	}
 
-	now := f.collect(t, w.InboxSource{ID: "push", Things: []connector.InboxThing{
-		externalPush("alerts", "c1", "Critical database alert"),
-	}})
+	alert := externalPush("alerts", "c1", "Critical database alert")
+	alert.Tier = connector.TierAction
+	now := f.collect(t, w.InboxSource{ID: "push", Things: []connector.InboxThing{alert}})
 	// Watch fires immediately even while direction digest waits 60m.
 	f.sweep(t, now)
 	f.hub.mu.Lock()

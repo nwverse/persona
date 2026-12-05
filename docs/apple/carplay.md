@@ -16,16 +16,23 @@ Talk with Persona in the car (full duplex, interrupt at any time). Siri is only 
 
 A read-only, driving-safe version of the web Overview (#22022), under the voice screen:
 
-- **Structure.** The root is a `CPTabBarTemplate` with three `CPListTemplate` tabs: **Overview** (follow-ups due today or overdue, overdue first; what was done since yesterday, what did not go through first; Inbox and to-do counts), **Computers** (online first, CPU / memory / disk) and **Usage** (tokens today and yesterday against the days before; the subscription windows with the least headroom). On connect the voice screen is pushed over the tab bar and starts listening as before, so voice stays the launch modality. The ended state's **Overview** button (or Back) pops to the tab bar.
+- **Structure.** The root is a `CPTabBarTemplate` with three `CPListTemplate` tabs: **Overview** (the Inbox and to-do counts, then follow-ups due today or overdue, overdue first; what was done since yesterday, what did not go through first), **Computers** (online first, CPU / memory / disk) and **Usage** (tokens today and yesterday against the days before; the subscription windows with the least headroom). On connect the voice screen is pushed over the tab bar and starts listening as before, so voice stays the launch modality. The ended state's **Overview** button (or Back) pops to the tab bar.
 - **Details and Ask Persona.** A row opens a `CPInformationTemplate` with its facts and **Ask Persona**, which starts a new car call (`VoiceCalls.start(..., fresh: true)`) with the row as one `recent` user line, and pushes the voice screen over the detail: tab bar → detail → voice is the third and deepest level the category allows. **Talk** in each tab's navigation bar starts a call about nothing in particular.
-- **Rules kept.** Only list, tab bar, information and voice control templates (`CarPlayOverviewWiringTests`); at most five rows a section, within `CPListTemplate.maximumItemCount`; nothing is drawn by the app. A call that becomes active while the Overview is showing (Siri's Talk to Persona) pushes the voice screen, and leaving the voice screen by Back ends the call: the voice-control interface is on screen whenever voice is active. Coming back to Persona while the Overview is showing does not open the microphone.
+- **Rules kept.** Only list, tab bar, information and voice control templates (`CarPlayOverviewWiringTests`); at most two sections a tab (`CarPlayOverview.sectionsShown`: CarPlay drops further sections without a word, so the counts row leads the first section instead of having a third) and five rows a section, within `CPListTemplate.maximumItemCount`; nothing is drawn by the app. A call that becomes active while the Overview is showing (Siri's Talk to Persona) pushes the voice screen, and leaving the voice screen by Back ends the call: the voice-control interface is on screen whenever voice is active. Coming back to Persona while the Overview is showing does not open the microphone.
 - **Data.** Nothing new on the hub. `CarPlayOverviewLoader` reads what the app already reads: `TodoStore`, the main chat's Today card (`today(conversation:)`), the Machines page's `MachineMetricsLoader`, `usageDays(8)`, `UsageWindowsStore` and `InboxStore`'s counts. The rules (order, limits, wording, what Ask Persona says) are the pure `CarPlayOverview` (`CarPlayOverviewTests`). It is read when a tab appears, at most once a minute.
 - **Screenshots.** A Debug build launched with `-carPlayOverviewDemo` shows made-up data without a hub.
 - **App Review.** The guide's voice-based conversational rules ask not to show text or imagery *in response to queries*; the Overview shows status the user opens, not answers, and answers stay audio-only. If review reads it otherwise, the Overview is the part to drop.
 
 ## Full-duplex entry
 
-CarPlay is a thin shell around the shared engine (`CarPlayVoiceSession`):
+CarPlay is a thin shell around the shared engine (`CarPlayVoiceSession`). It is the voice module's
+(`apple/Modules/Voice/CarPlay`, #13431, `docs/apple/ios.md` "Modules"): the core's `CarPlaySceneDelegate`, the class
+Info.plist names, hands its scene to the module's `CarPlayVoiceScene` through `CarVoice`, and `TalkToPersonaIntent` asks
+`CarVoiceEntry.siriTalk`. Without the module (a core-only build, or a hub whose hello has `modules` and no
+`module.voice`) the car's screen is a list with one line saying voice chats are not available, and Talk to Persona calls
+Persona on the phone.
+
+
 
 1. Ensure the paired hub route (including configured SSH tunnels, local proxies, in-app tunnels, and fallback addresses) is ready through `AppModel.ensureRoute` / `keepingTunnels`, then resolve the assistant's main chat (`AppModel.assistantMain` or `assistant()` on that routed client) and the first `running` voice extension (`VoiceAvailability.pick`).
 2. `VoiceCalls.start(..., surface: .carPlay, deps: VoiceDeps.live`, with `mic` replaced by the non-prompting `CarPlayMicPermission`).

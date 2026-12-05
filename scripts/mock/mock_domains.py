@@ -66,6 +66,7 @@ DOMAINS = [
     "mail_mock",  # mail accounts and write paths (/api/v1/mail/…, GET /mock/mail), MOCK_MAIL, MOCK_GOOGLE, MOCK_OUTLOOK
     "hub_update_mock",  # the hub's own update (/api/v1/hub/update…, GET /mock/hub_update), MOCK_HUB_UPDATE
     "imessage_mock",  # Messages' reader (/api/v1/imessage…), MOCK_IMESSAGE; the connector stays in mock_hub.py
+    "integrations_projection_mock",  # Per-manager Integrations reads and mixed rollout, MOCK_INTEGRATIONS_MATRIX
     "saved_prompts_mock",  # Settings › Saved Prompts (/api/v1/assistant/saved-prompts…), MOCK_SAVED_PROMPTS
     "urgent_ring_mock",  # an urgent call ringing the web (GET /mock/urgent_ring, call_ring), MOCK_URGENT_RING
     "link_switch_mock",  # SSH to Persona Link scenarios (/api/v1/machines/{mid}/link-switch), MOCK_LINK_SWITCH
@@ -79,6 +80,7 @@ DOMAINS = [
     "dock_mock",  # more of the main conversation's tasks waiting in the To Decide pager (#12831), MOCK_DOCK
     "meeting_finishing_mock",  # a meeting's final pass in progress for shots of the minutes line (#13461), MOCK_MEETING_FINISHING
     "recordings_now_mock",  # meetings recorded now (GET /api/v1/recordings?now=1, #21156), MOCK_RECORDING_NOW
+    "recording_stop_mock",  # stopping a meeting from any device (…/stop, #22551) and its reminders (…/keep, #22603), MOCK_STOP_GRACE
     "weekly_review_mock",  # a ready weekly review with its meeting booked and its call (#19127), MOCK_WEEKLY_REVIEW
     "live_calls_mock",  # the calls going on now on the owner's devices (#21320), MOCK_LIVE_CALLS
     "extension_scene_mock",  # UI version 11's scene on a made-up Home page (#12544), MOCK_EXTENSION_SCENE
@@ -116,6 +118,13 @@ DOMAINS = [
     "quiet_run_mock",  # a scheduled run that ended as nothing to report (#20495), MOCK_QUIET_RUN
     "inbox_scopes_mock",  # connector items with channels and an extension's Inbox scopes (#21259), MOCK_INBOX_SCOPES
     "model_groups_mock",  # a gateway's own model IDs for the user's model groups (#21262), MOCK_MODEL_GROUP_RULES (with MOCK_MODEL_PICK)
+    "watches_mock",  # Watching for You: list, pause, resume and delete (/api/v1/assistant/watches…, #21594), MOCK_WATCHES
+    "usage_models_mock",  # Resources › usage from a hub before By model (#23284), MOCK_USAGE_MODELS=none
+    "usage_today_mock",  # Resources › today's usage: no pace (MOCK_PACE=none) and a fixed hour (MOCK_USAGE_HOUR) (#23628)
+    "answered_via_mock",  # answered cards saying where each was answered, in the card history (#22663), MOCK_ANSWERED_VIA
+    "turn_changes_mock",  # the Changed files card's switch, GET / PUT /api/v1/agents/turn-changes/settings (#23287), MOCK_TURN_CHANGES
+    "message_pictures_mock",  # a message of yours with n pictures, drawn as one block (#23286), MOCK_MESSAGE_PICTURES
+    "conversation_order_mock",  # the Assistant's own conversation order on GET / PUT /api/v1/assistant (#23285), MOCK_CONVERSATION_ORDER
 ]
 
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")

@@ -13,13 +13,17 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/execpoolhost"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolfold"
 	"github.com/nwverse/persona/server/internal/update"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -297,21 +301,16 @@ func (s *Service) loadModules(mods []modapi.Module, off []string) {
 		mods = kernel.Builtin()
 	}
 	coreTools := reservedCoreToolNames()
-	coreRoutes := slices.Concat(s.routes, s.routeFallbacks)
-	var acceptedRoutes []string
-	check := func(routes, tools []string) error {
+	routes := &moduleRouteCheck{core: slices.Concat(s.routes, s.routeFallbacks)}
+	check := func(proposed, tools []string) error {
 		for _, name := range tools {
 			if coreTools[name] || compat.Tool(name) != name {
 				return fmt.Errorf("tool %q is a core tool's", name)
 			}
 		}
-		if err := checkModuleRoutes(coreRoutes, acceptedRoutes, routes); err != nil {
-			return err
-		}
-		// The kernel commits this module immediately after a nil result, so these routes belong to the next check's
-		// accepted set. A failed tool or route check returns before this append and reserves nothing.
-		acceptedRoutes = append(acceptedRoutes, routes...)
-		return nil
+		// The kernel commits this module immediately after a nil result, so a passed check keeps its routes for the
+		// next one. A failed tool or route check reserves nothing.
+		return routes.check(proposed)
 	}
 	s.modulesOff = slices.Clone(off)
 	s.modules = kernel.NewWithOptions(mods, kernel.LoadOptions{
@@ -334,41 +333,66 @@ func (s *Service) loadModules(mods []modapi.Module, off []string) {
 // reservedCoreToolNames are names a module may not take, whether a conditional core tool is enabled now or later.
 func reservedCoreToolNames() map[string]bool {
 	out := map[string]bool{}
-	for _, name := range slices.Concat(agentKnowledgeToolNames, taskKernelToolNames) {
+	for _, name := range slices.Concat(agentKnowledgeToolNames, toolfold.TaskKernelToolNames) {
 		out[name] = true
 	}
 	for _, name := range append(slices.Clone(toolNames), ownerActionPrepareTool, "todo_split", "todo_merge", "todo_external_run", "health_intake", "health_strength", "urgent_call", knowledgeSearchTool, knowledgeReadTool, spaceStateTool, externalSourcesReadTool, externalSourcesWriteTool,
-		"resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel") {
+		"resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel", expandEventTool) {
+		out[name] = true
+	}
+	// Names a provider seam serves are not a kernel module's to take: the knowledge-history module's four
+	// kb_history_* tools are declared in its module.json mcp_tools and listed through knowledgeuihost.Tools. In a
+	// build without the seam the list is empty.
+	for _, name := range knowledgeuihost.Tools(moduleswitch.Set{}) {
 		out[name] = true
 	}
 	return out
 }
 
-// checkModuleRoutes applies the real ServeMux registration rules without changing the live mux. The core and accepted
-// patterns are already valid; a proposed conflict or malformed pattern returns an error for the whole module.
-func checkModuleRoutes(core, accepted, proposed []string) error {
-	mux := http.NewServeMux()
-	register := func(pattern string) (err error) {
-		defer func() {
-			if r := recover(); r != nil {
-				err = fmt.Errorf("%v", r)
-			}
-		}()
-		mux.HandleFunc(pattern, func(http.ResponseWriter, *http.Request) {})
-		return nil
-	}
-	for _, patterns := range [][]string{core, accepted} {
-		for _, pattern := range patterns {
-			if err := register(pattern); err != nil {
-				return fmt.Errorf("existing route %q: %v", pattern, err)
+// moduleRouteCheck applies the real ServeMux registration rules to each module's routes without changing the live
+// mux. Its own mux holds the core's patterns and those of the modules accepted so far, which are valid; a proposed
+// conflict or malformed pattern refuses the whole module.
+//
+// The mux is built once per loadModules and each accepted module's patterns stay in it. Building a new one for every
+// module registered the whole core namespace again each time, about 580 patterns for each of 18 modules: 85-90% of
+// New's time, which every assistant test pays (#22060). A refused module may leave some of its patterns behind, so
+// the next check builds the mux again from the core and the accepted modules.
+type moduleRouteCheck struct {
+	core, accepted []string
+	mux            *http.ServeMux
+}
+
+func (c *moduleRouteCheck) check(proposed []string) error {
+	if c.mux == nil {
+		mux := http.NewServeMux()
+		for _, patterns := range [][]string{c.core, c.accepted} {
+			for _, pattern := range patterns {
+				if err := registerRoutePattern(mux, pattern); err != nil {
+					return fmt.Errorf("existing route %q: %v", pattern, err)
+				}
 			}
 		}
+		c.mux = mux
 	}
 	for _, pattern := range proposed {
-		if err := register(pattern); err != nil {
+		if err := registerRoutePattern(c.mux, pattern); err != nil {
+			c.mux = nil
 			return fmt.Errorf("route %q conflicts with a core or loaded module route: %v", pattern, err)
 		}
 	}
+	c.accepted = append(c.accepted, proposed...)
+	return nil
+}
+
+// registerRoutePattern adds pattern to mux, returning ServeMux's panic (a conflict or a malformed pattern) as an
+// error. A pattern that fails leaves mux as it was.
+func registerRoutePattern(mux *http.ServeMux, pattern string) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%v", r)
+		}
+	}()
+	mux.HandleFunc(pattern, func(http.ResponseWriter, *http.Request) {})
 	return nil
 }
 
@@ -449,52 +473,40 @@ func (s *Service) runModuleJob(ctx context.Context, job modapi.BackgroundJob) {
 	}
 }
 
-// moduleValue is a module setting's value as the assistant's settings keep it: the JSON as stored, nil when never set.
-// A stored null reads as never set, so it is left out when the settings are written again, as the typed pointer it
-// replaces was.
-type moduleValue json.RawMessage
+type moduleValue = settings.ModuleValue
 
-func (v moduleValue) MarshalJSON() ([]byte, error) {
-	if len(v) == 0 {
-		return []byte("null"), nil
+// moduleField locates the stored value shared by reads and writes, including while its module is off.
+func moduleField(v *Settings, key string) *moduleValue {
+	switch key {
+	case "assistant.briefing_waits":
+		return &v.BriefingWaits
+	case weeklyReviewSettingKey:
+		return &v.WeeklyReview
+	case modapi.OwnerWordsProgressAwayKey:
+		return &v.ProgressAway
+	case modapi.OwnerWordsTriageEnabledKey:
+		return &v.OwnerWordsTriageEnabled
 	}
-	return json.RawMessage(v).MarshalJSON()
-}
-
-func (v *moduleValue) UnmarshalJSON(data []byte) error {
-	if string(bytes.TrimSpace(data)) == "null" {
-		*v = nil
-		return nil
-	}
-	*v = append(moduleValue(nil), data...) // a copy: never the backing array of a value another copy holds
 	return nil
 }
 
-// moduleStored is what is stored for a module setting key (nil: never set). Each module key the assistant keeps in
-// its own settings has its field here, so a switched-off module's value stays as it was.
 func moduleStored(v Settings, key string) json.RawMessage {
-	switch key {
-	case "assistant.briefing_waits":
-		return json.RawMessage(v.BriefingWaits)
-	case weeklyReviewSettingKey:
-		return json.RawMessage(v.WeeklyReview)
+	if field := moduleField(&v, key); field != nil {
+		return json.RawMessage(*field)
 	}
 	return nil
 }
 
 func moduleStore(v *Settings, key string, raw json.RawMessage) error {
+	field := moduleField(v, key)
+	if field == nil {
+		return errors.New(key + " has no place in the assistant's settings")
+	}
 	if string(bytes.TrimSpace(raw)) == "null" {
 		raw = nil
 	}
-	switch key {
-	case "assistant.briefing_waits":
-		v.BriefingWaits = moduleValue(raw)
-		return nil
-	case weeklyReviewSettingKey:
-		v.WeeklyReview = moduleValue(raw)
-		return nil
-	}
-	return errors.New(key + " has no place in the assistant's settings")
+	*field = moduleValue(raw)
+	return nil
 }
 
 func unavailableModuleSetting(key string) error {
@@ -512,10 +524,8 @@ func (s *Service) moduleSettingGet(key string) func(ctx context.Context) (string
 	}
 }
 
-// moduleSettingSet is an ordinary persona_settings change of a module setting: the tool only prepares a before/after
-// card (cardKey, in the settings tool's namespace, with before and after), and the existing approval path calls apply.
-// null restores the module's defaults. The allowlisted briefing setting also carries its raw state for the audited
-// automatic path; switch-off keeps the module's effective-value no-op behavior.
+// moduleSettingSet prepares the approval card and its save operation. Null restores the module's default.
+// The briefing setting also carries its raw state for audited automatic approval.
 func (s *Service) moduleSettingSet(key, cardKey, applied string) func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 	return func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 		m, ok := s.modules.Setting(key)
@@ -547,7 +557,7 @@ func (s *Service) moduleSettingSet(key, cardKey, applied string) func(ctx contex
 			},
 			proposalDigest: settingProposalDigest(key, "set", string(beforeRaw), string(afterRaw)),
 			cardText: func(l i18n.Lang) string {
-				return i18n.T(l, "assistant-settings_tool."+cardKey, i18n.Args{"before": m.Describe(before), "after": m.Describe(after)})
+				return settings.ModuleChangeText(l, cardKey, m, before, after)
 			}, apply: func(ctx context.Context) (string, error) {
 				if _, err := s.updateSettings(ctx, func(v *Settings) error { return moduleStore(v, key, next) }); err != nil {
 					return "", err

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -10,13 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-const fallbackRouteError = "API Error: 404 model fallback-model not available at the upstream"
-
-func refusalFallback() *proto.ModelRefusal {
-	return &proto.ModelRefusal{Subtype: "model_refusal_fallback", OriginalModel: "primary-model",
-		FallbackModel: "fallback-model", Category: "synthetic-policy", Scope: "session"}
-}
 
 func TestRefusalFallbackSessionClassification(t *testing.T) {
 	ft := newFleetTestNoStore(t)
@@ -118,7 +113,7 @@ func TestRefusalFallbackCancelsEarlierContinue(t *testing.T) {
 	f.setSessions("box", c)
 	ctx := context.Background()
 	s.workTick(ctx, e.WakeAt.Add(time.Second))
-	if got := entryOf(t, s, c.SessionID); got.WakeAt != nil || got.Work.WakeAt != nil {
+	if got := entryOf(t, s, c.SessionID); got.WakeAt != nil || !got.Work.WakeAt.IsZero() {
 		t.Fatalf("old continuation still queued: %+v", got)
 	}
 	s.workTick(ctx, time.Now().Add(time.Hour))

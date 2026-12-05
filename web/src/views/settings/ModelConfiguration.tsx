@@ -20,9 +20,11 @@ import { ALL_EFFORTS } from "../../lib/launcher-models";
 import { useStore } from "../../lib/store";
 import { formatTokens } from "../../lib/tokens";
 import { FAILURE_TONE_CLASS, failureRateText, failureTone, hidesUnverified, liveHealth, suggestsLowerEffort } from "../../lib/model-purpose-health";
+import { onDemand } from "../../lib/on-demand";
 import { formatNumber, t } from "../../i18n";
 import { Button, Dialog, IconButton, Loading, toast } from "../../ui/atoms";
 import { Segmented } from "../assistant/parts";
+import { DisclosureBody, DisclosureHeader, DisclosureSection } from "../../ui/DisclosureSection";
 import { Icon } from "../../ui/icons";
 import { LauncherEffortSelect } from "../../ui/LauncherEffortSelect";
 import { Group, Pill, Row } from "./SettingsParts";
@@ -63,6 +65,8 @@ function jumpActionLabel(target?: string): string {
   const names: Record<string, string> = { codex: "Codex", claude: "Claude Code", agy: "Antigravity", omp: "omp" };
   return t("settings-modelconfiguration.jump_agent", { agent: names[parsed.tab] ?? parsed.tab });
 }
+
+const twinNotice = onDemand(() => import("../inbox/InboxTwinNotice"));
 
 export function ModelConfiguration({ open, onOpen, onProviders, onJump }: { open: string | null; onOpen: (id: string | null) => void; onProviders: () => void; onJump?: (target: string) => void }) {
   return <ConfigurationManager>{(manager) => <ModelConfigurationForManager manager={manager} open={open} onOpen={onOpen} onProviders={onProviders} onJump={onJump} />}</ConfigurationManager>;
@@ -235,7 +239,7 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
       <div className="mb-4 flex items-center gap-2">
         <label className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-control bg-surface px-3 shadow-btn focus-within:shadow-[inset_0_0_0_1px_var(--accent)]">
           <Icon name="search" size={13} stroke={2} className="text-ink-3" />
-          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("settings-modelconfiguration.search_placeholder")} aria-label={t("settings-modelconfiguration.search_label")}
+          <input value={query} onChange={(e) => { if (e.target.value && !query) setAdvancedOpen(true); setQuery(e.target.value); }} placeholder={t("settings-modelconfiguration.search_placeholder")} aria-label={t("settings-modelconfiguration.search_label")}
             className="min-w-0 flex-1 bg-transparent text-[13px] text-ink outline-none placeholder:text-ink-3" />
           {query && <IconButton icon="x" label={t("settings-modelconfiguration.clear")} size={22} iconSize={12} onClick={() => setQuery("")} />}
         </label>
@@ -248,20 +252,18 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
         <p className="py-10 text-center text-[13px] text-ink-3">{query ? t("settings-modelconfiguration.no_match", { query }) : t("settings-modelconfiguration.no_purposes")}</p>
       )}
       {advancedGroups.length > 0 && (
-        <details
-          data-testid="model-config-advanced-overrides"
-          open={advancedOpen || Boolean(query)}
-          onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}
-          className="mb-5 rounded-card bg-surface px-3.5 py-2.5 shadow-card"
-        >
-          <summary className="flex cursor-pointer select-none items-center gap-2 text-label font-medium text-ink-2 pointer-coarse:min-h-11">
+        // a search opens the overrides as it starts (the input above), so what it finds shows; they close as asked
+        <div data-testid="model-config-advanced-overrides" className="mb-5 rounded-card bg-surface px-3.5 py-2.5 shadow-card">
+          <DisclosureHeader open={advancedOpen} onToggle={() => setAdvancedOpen(!advancedOpen)}
+            className="flex w-full min-w-0 select-none items-center gap-2 text-label font-medium text-ink-2 pointer-coarse:min-h-11">
             <span className="min-w-0 flex-1">{t("settings-modelconfiguration.advanced_overrides")}</span>
             <span data-testid="advanced-configured-count" className="shrink-0 text-submeta font-normal text-ink-3">
               {configuredCount > 0
                 ? t("settings-modelconfiguration.advanced_configured", { count: configuredCount })
                 : t("settings-modelconfiguration.advanced_not_configured")}
             </span>
-          </summary>
+          </DisclosureHeader>
+          <DisclosureBody open={advancedOpen}>
           <p className="mb-3 text-submeta leading-relaxed text-ink-3">{t("settings-modelconfiguration.advanced_overrides_hint")}</p>
           <div>
             {advancedGroups.map(([group, purposes]) => (
@@ -283,17 +285,14 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
               </Group>
             ))}
           </div>
-        </details>
+          </DisclosureBody>
+        </div>
       )}
       <SafetyApprovalsSettings manager={manager} />
-      <details data-testid="model-config-advanced" className="mt-4 rounded-card bg-surface px-3.5 py-2.5 shadow-card">
-        <summary className="cursor-pointer select-none text-label font-medium text-ink-2">
-          {t("settings-modelconfiguration.advanced_section")}
-        </summary>
-        <div className="pt-2.5">
-          <Button tone="quiet" onClick={onProviders}>{t("settings-modelconfiguration.manage_providers")}</Button>
-        </div>
-      </details>
+      <DisclosureSection testId="model-config-advanced" className="mt-4 rounded-card bg-surface px-3.5 py-2.5 shadow-card" bodyClassName="pt-2.5"
+        headerClassName="flex w-full min-w-0 select-none items-center gap-2 text-label font-medium text-ink-2" header={t("settings-modelconfiguration.advanced_section")}>
+        <Button tone="quiet" onClick={onProviders}>{t("settings-modelconfiguration.manage_providers")}</Button>
+      </DisclosureSection>
       <PurposeEditor manager={manager} key={open} id={open} sourceName={sourceName} catalog={data?.purposes} onOpen={onOpen} onProviders={onProviders} onJump={onJump} onClose={() => onOpen(null)} onSaved={() => void load()} />
     </>
   );
@@ -482,6 +481,7 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
   }, [id]);
 
   const p = data?.purpose;
+  const Notice = twinNotice.useModule(p?.id === "inbox.agent")?.InboxTwinNotice;
   const candidates = p ? providersFor(p, data.providers) : [];
   const directCandidates = p && candidateEdits ? candidateProviders(p, data.providers) : [];
   const candidateChange = p?.candidates && candidateEdits && candidateUpdate(p.candidates, candidateEdits);
@@ -704,6 +704,7 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
       {p && <div className="flex flex-col gap-4">
         {followsAgents && <p className="text-[12px] text-ink-3">{agentsOverrideStatus(p.override)}</p>}
         {category && <p className="text-label text-ink-3">{categoryStatus(p.override, category)}</p>}
+        {p.id === "inbox.agent" && Notice && <Notice manager={manager} />}
         {p.candidates && candidateEdits && <ExtensionCandidates setting={p.candidates} draft={candidateEdits} providers={directCandidates}
           busy={busy} problem={candidateError} onChange={setCandidateEdits} />}
         <Group title={t("settings-modelconfiguration.effective")} footer={p.inherited_from ? t("settings-modelconfiguration.inherited_from", { name: sourceName(p.inherited_from) ?? "" }) : t("settings-modelconfiguration.effective_footer")}>

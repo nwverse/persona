@@ -9,6 +9,9 @@ import SwiftUI
 /// rows…): `.assistant` / `.chats` pick the page, `.mail` opens the inbox on Assistant, `.settings` the sheet.
 struct ShellView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.foldNavigation) private var foldNav
+    @Environment(\.builtTree) private var builtTree
+    @Environment(\.shownTree) private var shownTree
     /// Opens on the app's tab: the page behind is built when it is first selected or dragged in. `selectedTabNow`: this
     /// runs each time `RootView`'s body builds the struct, and reading the observed tab there made that body follow it.
     @State private var shell = ShellState(page: ShellState.index(for: AppModel.shared.selectedTabNow),
@@ -41,6 +44,15 @@ struct ShellView: View {
             // and then (docs/apple/shell.md).
             .onAppear {
                 shell.attach(to: model)
+                if let agent = foldNav?.consumeSidebarAgent(tree: builtTree, shown: shownTree),
+                   model.openChat == nil, model.openPersonalAgent == nil {
+                    shell.select(1, animated: false)
+                    model.openChat = agent
+                } else if MessagesPreference.shared.shows,
+                          foldNav?.pendingMessagesPlace(tree: builtTree, shown: shownTree) == true {
+                    foldNav?.claimAssistantWithoutRestore(tree: builtTree, shown: shownTree)
+                    shell.select(2, animated: false)
+                }
                 #if DEBUG
                 // `-showToasts "<at>:<info|success|error>:<words>;…"`: toasts at those seconds after launch (UI tests of the
                 // status row: one after another, over the link's state).
@@ -110,14 +122,14 @@ struct ShellView: View {
                          drawer: shell.drawer,
                          openInbox: { go(.inbox) },
                          openTodos: { go(.todos) },
+                         onOverview: { go(.overview) },
                          onMachines: { go(.machines) },
                          onOpenExtension: { go(.extensionPage($0)) },
                          openHealth: { go(.health) },
                          openSpace: { go(.space($0)) },
                          openNewSpace: { go(.newSpace) },
                          openRecordingsPage: openRecordingsPage,
-                         openStarred: openStarredPage,
-                         openNotifications: openNotificationsPage)
+                         openStarred: openStarredPage)
             // Keep the drawer's route closures out of the page strip's opaque type (#6735, #12249).
             .stackSegment()
     }
@@ -130,13 +142,6 @@ struct ShellView: View {
         #endif
     }
 
-    private var openNotificationsPage: (() -> Void)? {
-        #if os(iOS)
-        { go(.notifications) }
-        #else
-        nil
-        #endif
-    }
 
     /// The drawer's Recordings: the page, which shows the recording running, else Record to start one.
     private var openRecordingsPage: (() -> Void)? {

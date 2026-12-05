@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -261,10 +262,11 @@ func runtimeModesUnsupported(ctx context.Context) error {
 type runtimeCallParams struct {
 	MessageSource     *proto.MessageSource      `json:"message_source"`
 	A2AWakeOnSend     bool                      `json:"a2a_wake_on_send"`
+	Steer             bool                      `json:"steer"`
 	Force             bool                      `json:"force"`
 	SessionID         string                    `json:"session_id"`
 	Text              string                    `json:"text"`
-	Images            []proto.Image             `json:"images"`
+	Images            []proto.Image             `json:"images,omitempty"`
 	SinceSeq          int                       `json:"since_seq"`
 	History           string                    `json:"history"`
 	FoldWork          bool                      `json:"fold_work"`
@@ -277,6 +279,9 @@ type runtimeCallParams struct {
 	StarredItemIDs    []string                  `json:"starred_item_ids,omitempty"`
 	AfterSeq          *int                      `json:"after_seq"`
 	ThroughSeq        int                       `json:"through_seq"`
+	Limit             int                       `json:"limit"`
+	Turns             int                       `json:"turns"`
+	StrictRead        bool                      `json:"strict_read"`
 	Title             *string                   `json:"title"`
 	ItemID            string                    `json:"item_id"`
 	PermissionMode    string                    `json:"permission_mode"`
@@ -332,10 +337,12 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 	readItems := func(params any) (json.RawMessage, error) { return call("session.items", params) }
 	switch method {
 	case proto.MethodSessionInputPreviews, proto.MethodSessionItemsWindow:
+		defer n.enterRuntimeForeground(h)()
 		res, err := serveSessionNavigation(ctx, runtimeNavigation{node: n, read: readItems}, method, params)
 		return res, err, true
 	case "session.items":
 		if p.UserInputs {
+			defer n.enterRuntimeForeground(h)()
 			if p.Highlights {
 				index, err := n.runtimeUserInputsWithHighlights(ctx, p.SessionID, p.BeforeSeq, p.MetaOnly, p.PendingToolUseIDs, p.StarredItemIDs, readItems)
 				return index, err, true
@@ -349,12 +356,14 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		}
 		return out, nil, true
 	case "session.image", "session.item", "session.visualization":
+		defer n.enterRuntimeForeground(h)()
 		out, err := call(method, params)
 		if method == "session.item" && err == nil {
 			out = n.toolViews.attachItemRaw(p.SessionID, out)
 		}
 		return out, err, true
 	case "session.watch":
+		defer n.enterRuntimeForeground(h)()
 		attempt := n.runtimes.watch(h, p.SessionID, p.SinceSeq, p.History, rpc.ConnContext(ctx))
 		params := map[string]any{"session_id": p.SessionID, "since_seq": p.SinceSeq}
 		if p.History != "" {
@@ -366,6 +375,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		}
 		return okResult(err), err, true
 	case "session.unwatch":
+		defer n.enterRuntimeForeground(h)()
 		n.runtimes.unwatch(p.SessionID)
 		if n.runtimes.clearLive(p.SessionID) {
 			n.pushLive(p.SessionID, nil)
@@ -416,7 +426,10 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 						return err
 					}
 				}
-				input := map[string]any{"session_id": p.SessionID, "text": p.Text, "images": p.Images}
+				input := map[string]any{"session_id": p.SessionID, "text": p.Text}
+				if len(p.Images) > 0 {
+					input["images"] = p.Images
+				}
 				if !syntheticSegment {
 					input["client_msg_id"] = opts.ClientMsgID
 				}
@@ -432,7 +445,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				}
 				if h.agent() == agyAgent && !n.runtimeAssistant(p.SessionID) && n.state != nil {
 					if st, ok := n.state.get(p.SessionID); ok && st.Launcher != "" {
-						ch, err := n.agyChannelFor(ctx, st.Launcher)
+						ch, err := n.agyChannelForRuntime(ctx, h, st.Launcher)
 						if err != nil {
 							return err
 						}
@@ -444,11 +457,20 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				if p.A2AWakeOnSend {
 					input["a2a_wake_on_send"] = true
 				}
+				if p.Steer && h.agent() == agyAgent {
+					input["steer"] = true
+				}
+				if h.agent() == agyAgent && p.SessionID != "" && !n.isAssistantSession(p.SessionID) {
+					n.prewarmMCPDiscovery(p.SessionID, false)
+				}
 				sentAt := time.Now()
 				n.ttft.arm(p.SessionID, sentAt, "")
 				finishAgy := n.runtimes.agyWorkBegin(h, method, p.SessionID)
 				out, err := call(method, input)
 				finishAgy(err, false)
+				if err != nil {
+					n.logRuntimeSendErr(h, method, p.SessionID, err)
+				}
 				said = out
 				if err == nil && h.agent() == agyAgent && n.clearAgyStopped(p.SessionID, sentAt) {
 					n.publishSessionsSoon()
@@ -565,6 +587,15 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		for _, s := range h.sessionsCopy() {
 			if s.SessionID == p.SessionID {
 				info["cwd"], info["model"], info["agent"], info["last_activity"] = s.Cwd, s.Model, s.Agent, s.UpdatedAt
+				if s.Title != "" {
+					info["title"] = s.Title
+				}
+				if s.Status != "" {
+					info["status"] = s.Status
+				}
+				if s.State != "" {
+					info["state"] = s.State
+				}
 				mode := s.PermissionMode
 				if h.agent() == agyAgent && !n.runtimeAssistant(p.SessionID) {
 					mode = agyShownMode(mode, n.agyRuntimeMode(p.SessionID))
@@ -655,6 +686,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			}
 		}
 		if err == nil && h.agent() == agyAgent && p.PermissionMode != "" {
+			h.clearPendingPlanMode(p.SessionID)
 			effectiveMode := p.PermissionMode
 			if res.PermissionMode != "" && slices.Contains(permissionModes, res.PermissionMode) {
 				if !isInbox || (res.PermissionMode != "auto" && res.PermissionMode != proto.ModePlan && (p.PermissionMode == proto.ModeBypass || res.PermissionMode != proto.ModeBypass)) {
@@ -685,7 +717,11 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if err := json.Unmarshal(params, &edit); err != nil {
 			return nil, err, true
 		}
-		out, err := call(method, map[string]any{"session_id": p.SessionID, "keep": edit.Keep})
+		editParams := map[string]any{"session_id": p.SessionID}
+		if keep := bytes.TrimSpace(edit.Keep); len(keep) > 0 && !bytes.Equal(keep, []byte("null")) {
+			editParams["keep"] = edit.Keep
+		}
+		out, err := call(method, editParams)
 		return out, err, true
 	case "session.queue.send_now":
 		if !caps.QueueSendNow || strings.Contains(p.SessionID, subagentSep) {
@@ -856,6 +892,27 @@ func isRPCError(err error) bool {
 	return errors.As(err, &e)
 }
 
+// unexpectedRuntimeSendErr reports whether a runtime session.send failure is an unexpected companion exception or
+// transport error rather than a coded RPC refusal or caller cancellation.
+func unexpectedRuntimeSendErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var re *rpc.Error
+	if !errors.As(err, &re) {
+		return !errors.Is(err, context.Canceled)
+	}
+	return re.Code == "" || re.Code == "internal"
+}
+
+func (n *Node) logRuntimeSendErr(h *runtimeConn, method, sessionID string, err error) {
+	if h == nil || !unexpectedRuntimeSendErr(err) {
+		return
+	}
+	msg := textfmt.Clip(textfmt.OneLine(redactSecrets(err.Error())), 400)
+	n.logf("runtime %s %s failed (session=%s): %s", h.id(), method, sessionID, msg)
+}
+
 type runtimeItemsFlightKey struct {
 	conn       *runtimeConn
 	sessionID  string
@@ -974,7 +1031,18 @@ func (g *runtimeItemsFlightGroup) do(ctx context.Context, key runtimeItemsFlight
 }
 
 func (n *Node) callRuntimeSessionItems(ctx context.Context, h *runtimeConn, label string, p runtimeCallParams, params json.RawMessage) (json.RawMessage, error) {
+	backfill := isRuntimeBackfillItems(p)
+	if !backfill && !isRuntimeGenerationProbe(p) {
+		defer n.enterRuntimeForeground(h)()
+	}
 	run := func(callCtx context.Context) (json.RawMessage, error) {
+		if backfill {
+			release, err := n.acquireRuntimeBackfill(callCtx, h)
+			if err != nil {
+				return nil, err
+			}
+			defer release()
+		}
 		var out json.RawMessage
 		err := h.peer.Call(callCtx, "session.items", params, &out)
 		if err != nil {

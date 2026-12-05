@@ -93,6 +93,9 @@ private val TabbedChatScrollEdgeStyle = ScrollEdgeStyle.Gradient.copy(overlap = 
 /** Guidance supplied by the Assistant host for its main conversation's composer. */
 val LocalMainChatGuidance = androidx.compose.runtime.compositionLocalOf<(@Composable () -> Unit)?> { null }
 
+/** Optional composer placeholder override supplied by the Assistant host (e.g. a pinned leader conversation). */
+val LocalAssistantChatPlaceholder = androidx.compose.runtime.compositionLocalOf<String?> { null }
+
 /** The shell supplies repositories and optional terminal/navigation affordances, never wire clients. */
 @OptIn(ExperimentalMaterial3Api::class, FlowPreview::class)
 @Composable
@@ -122,6 +125,8 @@ fun ChatScreen(
     /** The host already knows this is Health; do not briefly route its files as ordinary attachments while the row loads. */
     healthChat: Boolean = false,
     composerUpload: ComposerAttachmentUpload? = null,
+    /** The host reads only the newest item's role/kind for Persona's face; no second transcript subscription. */
+    onLatestItemChanged: ((Item?) -> Unit)? = null,
 ) {
     PersonaTheme(darkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f) {
         LaunchedEffect(sessionKey, chrome.childSessionId) {
@@ -149,10 +154,18 @@ fun ChatScreen(
                     statusBindings = statusBindings, embedded = embedded, showTopBar = showTopBar,
                     historyReadOnly = historyReadOnly, historyFooter = historyFooter,
                     historySession = historySession, healthChat = healthChat,
+                    onLatestItemChanged = onLatestItemChanged,
                 ),
             )
         }
     }
+}
+
+@Composable
+private fun ChatLatestItemEffect(items: List<Item>, onLatestItemChanged: ((Item?) -> Unit)?) {
+    val latestItemChanged by rememberUpdatedState(onLatestItemChanged)
+    LaunchedEffect(items) { latestItemChanged?.invoke(items.lastOrNull()) }
+    DisposableEffect(Unit) { onDispose { latestItemChanged?.invoke(null) } }
 }
 
 @Stable
@@ -182,6 +195,7 @@ private class ChatPageInputs(
     val historyFooter: (@Composable () -> Unit)?,
     val historySession: Session?,
     val healthChat: Boolean,
+    val onLatestItemChanged: ((Item?) -> Unit)?,
 )
 
 @Stable
@@ -662,6 +676,7 @@ private fun ChatPage(inputs: ChatPageInputs) {
         else emptyList()
     }
     val snapshot = remember(sourceSnapshot, windows) { currentEngineSnapshot(sourceSnapshot, windows) }
+    ChatLatestItemEffect(snapshot.items, inputs.onLatestItemChanged)
     val liveItems = rememberChatLiveItems(snapshot.items, snapshot.liveText, snapshot.streamingItemIds)
     val codexThread = session?.takeIf { it.awaitingFirstMessage && !historyOnly }?.let {
         pageSources.startedThreads.value[key] ?: codexThreadOf(sessionList, it)
@@ -752,9 +767,12 @@ private fun ChatPage(inputs: ChatPageInputs) {
     val pageAwait = rememberChatPageAwait(snapshot, sendReceipts, readOnly, session, messages)
     val waitingOnYou = turnWaitsOnYou(session, key, pageRequests.requests)
     val sending = interactionController.sending.value
+    val rewindSending = sending || flags.rewindBusy.value
+    val rewindQueued = remember(messages) { Rewind.outgoing(messages.map { it.state }) }
+    val rewindAssistant = renderStyle == ChatRenderStyle.Assistant || session?.assistant == true
     val rewindEdit = rememberChatPageFeedAndBranches(
         key, pageRequests.tasks, repository, chrome.actions, session, snapshot, readOnly,
-        sending || Rewind.outgoing(messages.map { it.state }), composer, res, scope, sessions::refresh,
+        rewindSending, rewindQueued, rewindAssistant, composer, res, scope, sessions::refresh,
     )
     val viewSnapshot = rewindEdit.displayedSnapshot
     val pageProjection = rememberChatPageProjection(
@@ -765,8 +783,9 @@ private fun ChatPage(inputs: ChatPageInputs) {
     val pageModeChanges = rememberChatPageModeChanges(
         key, repository, scope, session, renderStyle, pageAwait.timeline, pageAwait.timelineVersion, pageProjection.projection,
     )
+    // The lines present the snapshot window the projection was built from (atomic pairing, see rememberChatPageProjection).
     val pageLines = rememberChatPageLines(
-        key, renderStyle, viewSnapshot, session, pageTrays.foldsBackground, pageTrays.supervisingConversation,
+        key, renderStyle, pageProjection.projectedSnapshot, session, pageTrays.foldsBackground, pageTrays.supervisingConversation,
         pageRequests.tasks, pageRequests.taskTodos.value, pageHeaderFold.search, pageHeaderFold.openWork,
         pageProjection.projection, rewindEdit.displayedFeed, rewindEdit.taskPlans, rewindEdit.taskCards,
         childCards.list, modeChanges = pageModeChanges.changes, modeChangesUntil = pageModeChanges.until,
@@ -784,7 +803,8 @@ private fun ChatPage(inputs: ChatPageInputs) {
     val window = LocalWindowLayout.current
     val compactGlassAgent = glass && agentChat && !inputs.embedded && !LocalLargeWindowInput.current &&
         !window.expanded && !window.tabletop && LocalSplitDetail.current == null
-    val errorLine = snapshot.error?.takeIf { glass && agentChat }
+    val showsItemsErrorBanner = snapshot.showsItemsErrorBanner()
+    val errorLine = snapshot.error?.takeIf { glass && agentChat && !showsItemsErrorBanner }
     val taps = pageRequests.taps.value
     val status = chatStatusState(
         res, snapshot, session, pageRequests.machine, messages, pageRequests.requests,
@@ -795,7 +815,10 @@ private fun ChatPage(inputs: ChatPageInputs) {
         receipts = sendReceipts,
     )
     val assistantFooterStatus = if (renderStyle == ChatRenderStyle.Assistant) {
-        assistantChatFooterStatus(status, messages, pageRequests.composerDeliveries.value, sendReceipts, keptMessages, glass)
+        assistantListTailStatus(
+            status, renderStyle, pageLines.lines, glass, messages,
+            pageRequests.composerDeliveries.value, sendReceipts, keptMessages,
+        )
     } else null
     val footerShowsSendProgress = assistantFooterStatus != null
     val personaName = persona.core.designsystem.LocalPersonaName.current
@@ -803,7 +826,11 @@ private fun ChatPage(inputs: ChatPageInputs) {
         res, session, messages, liveWork = pageProjection.liveWorkLines.isNotEmpty(),
         name = if (agentChat) chatAgentName(session) else personaName,
     )
-    val tailRows = listOfNotNull(ERROR_ROW.takeIf { errorLine != null }, READY_ROW.takeIf { readyLine != null })
+    val tailRows = listOfNotNull(
+        ERROR_ROW.takeIf { errorLine != null },
+        READY_ROW.takeIf { readyLine != null },
+        STATUS_ROW.takeIf { assistantFooterStatus != null },
+    )
     val pageRecap = rememberChatPageRecap(key, composer, readOnly, pageLines.lines, glass, agentChat)
     val pageReader = rememberChatPageReader(key, repository, viewSnapshot, pageHeaderFold.chatList, pageLines.lines, liveItems)
     val imageLimits = rememberSessionImageLimits(chrome.connection, session?.agent)
@@ -832,8 +859,8 @@ private fun ChatPage(inputs: ChatPageInputs) {
     val messageMenuState = remember(key) { MessageMenuState() }
     val forkRewind = rememberChatPageForkRewind(
         key, chrome, renderStyle, session, readOnly, historyReadOnly, pageSession.managerOffline,
-        child == null && workflowAgent == null, canSend, sending, messages, snapshot.items, composer, flags,
-        interactionController.notice, res, scope, sessions, snapshot.history, rewindEdit.branchView.viewingHistory,
+        child == null && workflowAgent == null, canSend, rewindSending, rewindQueued, snapshot.items, composer, flags,
+        interactionController.notice, res, scope, sessions, snapshot.history, rewindEdit.branchView.viewingHistory, viewSnapshot.canonicalItemIds,
     )
     val pageSubagents = rememberChatPageSubagents(key, chrome, readOnly, session, openBackground)
     val messageActions = rememberChatRowActionPreparation(
@@ -884,7 +911,7 @@ private fun ChatPage(inputs: ChatPageInputs) {
         viewSnapshot.items, pageProjection.projection.lines,
         persona = renderStyle == ChatRenderStyle.Assistant, hideAnswerId = liveAnswerId, catalog = chrome.actions,
     )
-    val starredChat = rememberStarredChat(key, renderStyle, session, personaName)
+    val starredChat = rememberStarredChat(key, renderStyle, session, personaName, viewSnapshot.canonicalItemIds)
     val ctx = ChatPageContext(
         inputs = inputs, actions = actions, saveables = saveables, flags = flags, pageSources = pageSources, pageSession = pageSession,
         snapshot = snapshot, liveItems = liveItems, pageCloseout = pageCloseout, canSend = canSend,
@@ -940,7 +967,7 @@ private fun ChatPage(inputs: ChatPageInputs) {
             pageHeaderFold.chatList.programmaticScroll || overlay || chromeOverlay || fullText != null ||
             linkVisible || statusSheet || terminalHelp || taskPageVisible || pushedDetail != null ||
             lifecycle != Lifecycle.State.RESUMED || !snapshot.verified,
-        currentLinesByKey = pageReader.currentLinesByKey, reportedSeen = pageReader.reportedSeen,
+        currentLinesByKey = pageReader.currentLinesByKey, reportedSeen = pageReader.reportedSeen, canonicalItemIds = viewSnapshot.canonicalItemIds,
     )
     ChatPageBodyHost(ctx)
 }
@@ -995,11 +1022,15 @@ private fun ChatPageBodyHost(ctx: ChatPageContext) {
         LocalSubagentFolds provides pageSubagents.subagentFolds,
         LocalChatWorkflows provides pageSubagents.workflowCards,
         LocalChatTaskIndex provides ctx.projection.tasks,
+        // Pair running foreground subagent calls with the tool results in the displayed snapshot;
+        // ChatContent reads this local for the working-count label and its announcement.
+        LocalChatAnsweredCalls provides chatAnsweredCalls(ctx.viewSnapshot.items),
         LocalChatJumpToCall provides jumpToCall,
         LocalToolNames provides pageLinks.toolNames,
         LocalReplyUsage provides ctx.replyUsage,
         LocalLiveAnswerId provides ctx.liveAnswerId,
         LocalChatChildren provides ctx.childCards,
+        LocalCanonicalItemIds provides ctx.viewSnapshot.canonicalItemIds,
         LocalStarredChatContext provides ctx.starredChat,
         LocalChatSendFlight provides ctx.sendFlight,
         LocalInPlaceEdit provides rewindEdit.inPlaceEdit,
@@ -1139,14 +1170,18 @@ private fun ChatPagePendingCards(
             }
         }
     }
-    val resize = if (canResize && resizeRange != null) {
-        CardResize(
-            id = lone.id,
-            height = { with(density) { flags.stackHeight.intValue.toDp() } },
-            range = resizeRange!!,
-            store = cardHeight,
-        )
-    } else null
+    // Keep the same CardResize while the lone card, its range and store hold, so the grabber's pointer input is not
+    // restarted mid-drag every time the stack's measured height changes.
+    val resize = remember(canResize, lone?.id, resizeRange, cardHeight, density) {
+        if (canResize && lone != null && resizeRange != null) {
+            CardResize(
+                id = lone.id,
+                height = { with(density) { flags.stackHeight.intValue.toDp() } },
+                range = resizeRange!!,
+                store = cardHeight,
+            )
+        } else null
+    }
     val cap = if (cards.isEmpty()) Tokens.Space.flush else {
         val computedCap by remember(keyboard, density, above, windowHeightPx, resize, cardHeight) {
             derivedStateOf {
@@ -1306,9 +1341,6 @@ private fun ChatPageBottomBar(
         footerMeasure.trayFooterBudget,
         Modifier.onSizeChanged { flags.footerHeight.intValue = it.height },
     ) {
-        if (renderStyle == ChatRenderStyle.Assistant) {
-            ctx.assistantFooterStatus?.let { StatusLine(it) }
-        }
         if (renderStyle != ChatRenderStyle.Assistant) ChatSessionStatusLine(
             ctx.status, session, ctx.snapshot.turnDurationSeconds,
             ctx.projection.turns.lastOrNull()?.toolCount ?: 0,
@@ -1348,7 +1380,7 @@ private fun ChatPageBottomBar(
             )
         }
         val notice = ctx.interactionController.notice.value
-        val composerError = ctx.snapshot.error.takeIf { ctx.errorLine == null }
+        val composerError = ctx.snapshot.error.takeIf { ctx.errorLine == null && !ctx.snapshot.showsItemsErrorBanner() }
         (if (ctx.feedback == null) notice ?: composerError else composerError)?.let {
             Text(it, Modifier.padding(horizontal = Tokens.Space.m), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
         }
@@ -1430,7 +1462,7 @@ private fun ChatPageActiveFooter(
     var linkContexts by saveables.linkContexts
     if (renderStyle != ChatRenderStyle.Assistant && SlashCommand.suggestions(composer.value.text, clear = true).isEmpty()) {
         ChatQueueStrip(
-            session, chrome.actions, composer, actions.onNotice, inputs.sessions::refresh,
+            session, chrome.actions, composer, actions.onNotice, { refreshQueueState(inputs.sessions, ctx.pageSession.refreshDetail) },
             imageLimits = ctx.imageLimits,
             onRestoreContexts = { restored -> linkContexts = restored.fold(linkContexts, ::withQuote) },
         )
@@ -1552,7 +1584,7 @@ private fun ChatPageActiveFooter(
             resources = ctx.res,
         ).isEmpty()) {
         ChatQueueStrip(
-            session, chrome.actions, composer, actions.onNotice, inputs.sessions::refresh,
+            session, chrome.actions, composer, actions.onNotice, { refreshQueueState(inputs.sessions, ctx.pageSession.refreshDetail) },
             imageLimits = ctx.imageLimits,
             onRestoreContexts = { restored -> linkContexts = restored.fold(linkContexts, ::withQuote) },
         )
@@ -1586,7 +1618,8 @@ private fun ChatPageActiveFooter(
         enabled = ctx.canSend, wrapPlaceholder = offlineHint != null,
         placeholder = when {
             !ctx.canSend -> READ_ONLY.text()
-            !ctx.agentChat -> stringResource(R.string.chat_placeholder_ask, persona.core.designsystem.LocalPersonaName.current)
+            !ctx.agentChat -> LocalAssistantChatPlaceholder.current?.takeIf(String::isNotBlank)
+                ?: stringResource(R.string.chat_placeholder_ask, persona.core.designsystem.LocalPersonaName.current)
             else -> offlineHint ?: agentPlaceholder(ctx.res, session)
         },
         leading = when {
@@ -1726,7 +1759,8 @@ private fun ChatPageReaderHost(ctx: ChatPageContext, pagePaddingValues: PaddingV
         terminal = pageFolds.terminal, composerService = inputs.composerService,
         composer = inputs.composer, repository = inputs.repository, feedback = ctx.feedback,
         onNotice = actions.onNotice,
-        errorLine = ctx.errorLine, readyLine = ctx.readyLine, projectedFrom = flags.projectedFrom.value,
+        errorLine = ctx.errorLine, readyLine = ctx.readyLine,
+        assistantStatus = ctx.assistantFooterStatus, projectedFrom = flags.projectedFrom.value,
         messages = ctx.messages, textUpdates = inputs.textUpdates,
         contentUserImages = pageContent.contentUserImages, contentHiddenImages = pageContent.contentHiddenImages,
         contentWorkGroups = pageContent.contentWorkGroups, contentLastSteps = pageContent.contentLastSteps,
@@ -1936,5 +1970,14 @@ internal fun ComposerContextCards(contexts: List<ChatLinkContext>, compact: Bool
 /** The rows at the chat's newest end, under your unsent messages: a load error (Glass), then "Claude is getting ready…". */
 internal const val ERROR_ROW = "load-error"
 internal const val READY_ROW = "getting-ready"
+/** The assistant send/processing status line rendered as the transcript's newest tail row. */
+internal const val STATUS_ROW = "send-status"
 /** The day over a first message not in the transcript yet (Glass, Persona's conversation). */
 internal const val PENDING_DAY_ROW = "pending-day"
+
+private suspend fun refreshQueueState(sessions: SessionsRepository, refreshDetail: suspend () -> Unit) {
+    try { refreshDetail() }
+    catch (cancelled: CancellationException) { throw cancelled }
+    catch (_: Exception) { /* List refresh still runs below. */ }
+    sessions.refresh()
+}

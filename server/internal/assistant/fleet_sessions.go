@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
+	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -88,6 +89,9 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 			// or recovering from a transient Unknown blip during the same turn (wasWorking) starts a new
 			// clarification answer turn, including reaped/stopped/reopened StatusOffline sessions.
 			approvalStart := prev != proto.StatusBlocked && !wasWorking
+			if approvalStart {
+				s.onAutopullTurnWorking(machine, sess.SessionID, sess.WokeByTask)
+			}
 			s.inOrder(func() {
 				if approvalStart {
 					s.approvalAnswerTurnStarted(ref)
@@ -127,9 +131,17 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 			}
 		}
 		if sess.Status != prev && sess.Status != proto.StatusWorking && !(wasWorking && (sess.Status == proto.StatusDone || sess.Status == proto.StatusIdle)) {
+			// An interruption can stop the node without a done edge.
+			if wasWorking && sess.Status == proto.StatusInterrupted {
+				s.endSupervisionTurn(context.Background(), sess.SessionID, now, false)
+			}
 			// Stopped with no end seen (a restart, an interrupt, a card): a meeting turn there is over (meeting_turns.go).
 			s.deliveryFollowupTurnEnded(sess.SessionID)
 			s.meetingTurnStopped(machine, sess.SessionID, sess, prev == "")
+			if sess.Status == proto.StatusInterrupted || sess.Status == proto.StatusOffline {
+				s.clearAutopullQuietTurn(machine, sess.SessionID)
+				s.clearAutopullReplenishTurn(machine, sess.SessionID)
+			}
 			if id := sess.SessionID; prev == proto.StatusWorking { // by id: a closure over sess would put every row on the heap
 				s.inOrder(func() { s.availStopped(machine, id, now) }) // its round is over (availability.go)
 			}
@@ -141,6 +153,7 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 	s.availSweep(machine, list, now) // the waits of conversations no longer listed (availability.go)
 	s.pruneGoneQuiet(machine)        // the verdicts and Stops of task Agents no longer listed (silent_turns.go)
 	s.pruneGoneUpstream(machine, list)
+	s.pruneAutopullGoneTurns(machine, list)
 	s.observeIdleSessions(machine, list, connected)
 	if !connected.IsZero() {
 		s.reconcileAgentSendReplyWaits(machine, list, now)
@@ -186,6 +199,7 @@ func (s *Service) turnEndSeen(machine string, sess proto.Session, now time.Time)
 	}
 	ctx := context.Background()
 	background := backgroundRunning(sess)
+	s.onAutopullTurnEndSeen(machine, sess.SessionID, background)
 	end := s.endSupervisionTurn(ctx, sess.SessionID, now, background || limitTakenUp(sess, now))
 	s.notifyFinished(machine, sess.SessionID, s.turnsBook().ended(machine+"/"+sess.SessionID, now, background), end)
 	s.suggestTurnEnded(machine, sess) // the next message, when nothing else suggests it (suggest_next.go)
@@ -408,9 +422,16 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) []pr
 		// Before the list: a session just archived is never in neither of them on the hub.
 		s.tellArchived(machine, archived, hide)
 	}
-	// Whether told now or the same as told last: when its first Just finished row runs out (republishFinished).
+	// Whether told now or the same as told last: when its first Just finished row runs out (republishFinished), and
+	// the filtered awaiting-reply cache (shownList) in case hub deletion visibility changed while the wire payload did not.
 	s.noteFinishedDue(machine, finishedDue(list, justFinishedFor(s.triageCfg(context.Background()))))
 	s.attachViews(machine, list) // Session.view (fleet_views.go)
+	f.shownMu.Lock()
+	if f.shown == nil {
+		f.shown = map[string][]proto.Session{}
+	}
+	f.shown[machine] = awaitingReply(s.withoutHubDeleted(machine, list))
+	f.shownMu.Unlock()
 	msg := s.toldList(machine, list, &f.spaces)
 	// json.Marshal's bytes, encoded into the one buffer and compared with the list told last by length and SHA-256: a
 	// list that is the same (most of them) is not told again, and none of them is kept (#3197: 3.6 MB at 20 computers
@@ -431,18 +452,15 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) []pr
 		f.sent = map[string]sentList{}
 	}
 	f.sent[machine] = told
-	f.shownMu.Lock()
-	if f.shown == nil {
-		f.shown = map[string][]proto.Session{}
-	}
-	f.shown[machine] = awaitingReply(list)
-	f.shownMu.Unlock()
 	// As json.Marshal wrote them (rpc.Marshaled): the bus puts them into its line as they are. As json.RawMessage its
 	// encoder checked and copied the whole list twice more to write the same line. Nil (the list does not encode) is
 	// told as null either way.
+	if s.directionTreeMachine(machine) && !s.todoRunsOn(machine) {
+		s.directionTreeSoon()
+	}
+	s.todoRunsChanged(machine) // a card, a seen turn: a to-do's view may file it elsewhere (todo_view_push.go)
 	s.hub.Tell(assistantwire.EventFleetSessions, rpc.Marshaled(b))
 	s.liveChanged(false)
-	s.todoRunsChanged(machine) // a card, a seen turn: a to-do's view may file it elsewhere (todo_view_push.go)
 	return list
 }
 
@@ -455,7 +473,7 @@ func (s *Service) toldList(machine string, list []proto.Session, orders *spaceor
 		MachineID: wireids.MachineID(machine),
 		Sessions:  list,
 		Muted:     s.mutedSessions(machine, list),
-		Spaces:    orders.FleetSpaces(machine, list, s.pinsNow()),
+		Spaces:    orders.FleetSpaces(machine, s.withoutHubDeleted(machine, list), s.pinsNow()),
 	}
 }
 
@@ -707,6 +725,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		if !list[i].BackgroundWorking && !stalledAfterTurn(list[i]) || backgroundIsWork(list[i]) {
 			list[i].BackgroundStalledSince = 0 // only background commands that are all there is to the work can have stalled
 		}
+		list[i].UnseenResult = s.pendingUnseenResult(&list[i], quiet)
 		list[i].TurnError, list[i].TurnErrorKind = turnError(list[i])
 		// A task Agent's turn with no output: interrupted or stopped, not done (silent_turns.go, #10187).
 		putQuietTurn(&list[i], quiet, lang)
@@ -728,7 +747,8 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		}
 		s.decorateWork(machine, &list[i], asking, finishedSince)
 		decorateAwaits(&list[i], asks)
-		if list[i].SessionID == mainSession && list[i].MachineID == mainMachine && mainConversationAttentionCandidate(list[i].Assistant, list[i].Status, list[i].State, list[i].Starting, list[i].PendingInteractions) {
+		if list[i].SessionID == mainSession && list[i].MachineID == mainMachine &&
+			(list[i].UnseenResult || mainConversationAttentionCandidate(list[i].Assistant, list[i].Status, list[i].State, list[i].Starting, list[i].PendingInteractions)) {
 			s.applyMainConversationAttention(&list[i], mainSession, mainMachine)
 		}
 		decorateSuggestion(&list[i], suggested)
@@ -738,6 +758,9 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	s.applySupervisedQuietUnread(machine, list)
 	s.applyQuietRunUnread(list) // a scheduled run with nothing to report (schedule_quiet.go)
 	for i := range list {
+		if list[i].ForegroundStalledSince != 0 && taskprojection.ForegroundStallSince(&list[i], time.Now()).IsZero() {
+			list[i].ForegroundStalledSince = 0
+		}
 		// The todos' alone, stripped before push to client (#762).
 		list[i].SpawnFrom, list[i].Chat, list[i].Topic, list[i].Dispatched = "", "", "", nil
 	}
@@ -774,6 +797,9 @@ func (s *Service) decoratedSession(machine, sid string) (proto.Session, bool) {
 		return s.deletedRow(context.Background(), row), true
 	}
 	if row, ok := s.listedSession(machine, sid); ok {
+		if s.sessionHiddenByHubDeletion(machine, row) {
+			return proto.Session{}, false
+		}
 		return row, true
 	}
 	row, ok, err := s.archivedRow(context.Background(), machine, sid)
@@ -781,6 +807,9 @@ func (s *Service) decoratedSession(machine, sid string) (proto.Session, bool) {
 		s.logf("load agent archives: %v", err)
 	}
 	if !ok {
+		return proto.Session{}, false
+	}
+	if s.sessionHiddenByHubDeletion(machine, row) {
 		return proto.Session{}, false
 	}
 	row.SetHiddenByDirectory(s.hiddenByDirectory(machine, row))

@@ -1,17 +1,16 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -20,48 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// viaDevs answers model.http as a node would, or with err.
-type viaDevs struct {
-	Devices
-	calls atomic.Int32
-	err   error
-	saw   proto.ModelHTTPParams
-}
-
-func (d *viaDevs) Has(id string) bool         { return id == "server" }
-func (d *viaDevs) Canonical(id string) string { return id }
-func (d *viaDevs) List() []devices.Summary    { return nil }
-func (d *viaDevs) ConnectedAt(string) time.Time {
-	return time.Time{}
-}
-
-func (d *viaDevs) CallNode(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
-	d.calls.Add(1)
-	if method != proto.MethodModelHTTP || id != "server" {
-		return nil, fmt.Errorf("unexpected %s on %s", method, id)
-	}
-	if d.err != nil {
-		return nil, d.err
-	}
-	if err := json.Unmarshal(params, &d.saw); err != nil {
-		return nil, err
-	}
-	wireMethod := d.saw.Method
-	if wireMethod == "" {
-		wireMethod = http.MethodPost
-	}
-	req, _ := http.NewRequestWithContext(ctx, wireMethod, d.saw.URL, bytes.NewReader(d.saw.Body))
-	req.Header = d.saw.Header
-	req.Header.Set("X-Sent-By", "node")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	return json.Marshal(proto.ModelHTTPAnswer{Status: resp.StatusCode, Header: resp.Header, Body: body})
-}
 
 const viaTestKey = "sk-via-test-0123456789"
 
@@ -200,4 +157,89 @@ func TestAPIConnectionSendsThroughAComputer(t *testing.T) {
 	if code, _ := save("POST", "/api/v1/launchers", map[string]any{"name": "cli", "base_url": upstream.URL, "model": "m", "api_key": "k", "via_machine": "server"}); code != 400 {
 		t.Fatalf("launcher with via_machine: %d", code)
 	}
+}
+
+// A routed API call or probe authenticates as the computer that sends it, not as the provider's global account or
+// another computer (#23745). The sentinel values are synthetic and are never included in test output.
+func TestViaMachineRoutedMachineKeyAndProbeOverrides(t *testing.T) {
+	const (
+		globalKey   = "sk-test-via-global-sentinel"
+		routedKey   = "sk-test-via-routed-sentinel"
+		otherKey    = "sk-test-via-other-sentinel"
+		headerName  = "X-Route-Sentinel"
+		headerValue = "synthetic-header"
+	)
+	s, _, _ := modelService(t)
+	direct := storedLauncher{
+		ManagedLauncher: proto.ManagedLauncher{
+			Name: "direct", Kind: "api", API: "messages", BaseURL: "https://gateway.invalid", Model: "m",
+		},
+		KeySealed:     sealedKey(t, s, globalKey),
+		HeadersSealed: sealedKey(t, s, headerName+": "+headerValue),
+		ViaMachine:    " server ",
+	}
+	putLaunchers(t, s, direct)
+	putMachineKeys(t, s, machineKey{Launcher: "direct", Machine: "other", KeySealed: sealedKey(t, s, otherKey)},
+		machineKey{Launcher: "direct", Machine: "server", KeySealed: sealedKey(t, s, routedKey)})
+	check := func(name, gotKey, gotVia, wantKey, wantVia string) {
+		t.Helper()
+		if gotKey != wantKey {
+			t.Fatalf("%s selected the wrong credential source", name)
+		}
+		if gotVia != wantVia {
+			t.Fatalf("%s selected the wrong destination", name)
+		}
+	}
+
+	cfg, err := s.apiConfig(context.Background(), ModelBinding{Provider: "launcher.direct"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("API config", cfg.APIKey, cfg.ViaMachine, routedKey, "server")
+	if cfg.Headers[headerName] != headerValue {
+		t.Fatal("routed API config did not preserve the provider headers")
+	}
+	target, err := s.probeTarget(context.Background(), probeInput{Name: "direct"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("stored-route probe", target.key, target.via, routedKey, "server")
+	if target.headers != headerName+": "+headerValue {
+		t.Fatal("stored-route probe did not preserve the provider headers")
+	}
+
+	here := ""
+	target, err = s.probeTarget(context.Background(), probeInput{Name: "direct", ViaMachine: &here})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("explicit-manager probe", target.key, target.via, globalKey, "")
+	other := " other "
+	target, err = s.probeTarget(context.Background(), probeInput{Name: "direct", ViaMachine: &other})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("form-override probe", target.key, target.via, otherKey, "other")
+
+	// With no override for the routed computer, both paths use the global key rather than another computer's key.
+	putMachineKeys(t, s, machineKey{Launcher: "direct", Machine: "other", KeySealed: sealedKey(t, s, otherKey)})
+	cfg, err = s.apiConfig(context.Background(), ModelBinding{Provider: "launcher.direct"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("API config global fallback", cfg.APIKey, cfg.ViaMachine, globalKey, "server")
+	target, err = s.probeTarget(context.Background(), probeInput{Name: "direct"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("probe global fallback", target.key, target.via, globalKey, "server")
+
+	// Unrouted launchers keep the manager's global-key path even when a per-computer key exists (#23745).
+	direct.ViaMachine = ""
+	putLaunchers(t, s, direct)
+	cfg, err = s.apiConfig(context.Background(), ModelBinding{Provider: "launcher.direct"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("unrouted API config", cfg.APIKey, cfg.ViaMachine, globalKey, "")
 }

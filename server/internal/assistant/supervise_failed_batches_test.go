@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -317,7 +319,7 @@ func TestFailedStartSettingsWordingKeepsWordBoundaries(t *testing.T) {
 
 func TestFailedStartBatchStoreFailureFailsOpen(t *testing.T) {
 	st := &memStore{}
-	st.failKey(failedStartBatchesKey, errors.New("synthetic batch store outage"))
+	st.FailKey(failedStartBatchesKey, errors.New("synthetic batch store outage"))
 	s, f, todos := newFailedBatchService(t, st)
 	now := time.Now().UTC()
 	ctx := context.Background()

@@ -959,6 +959,103 @@ func (h *Hub) pinsSettle(c *busConn) {
 	}()
 }
 
+// deletedSessionsChanged tells every manager the hub's session deletion notes (settings sessions.deleted)
+// after a deletion or machine ownership change, mirroring pinsChanged (#21216).
+func (h *Hub) deletedSessionsChanged() {
+	h.deletedSend.Lock()
+	defer h.deletedSend.Unlock()
+	d, ok := h.deletedSessionsEvent()
+	if !ok {
+		return
+	}
+	for _, peer := range h.busRoster() {
+		if peer.Role == bus.RoleManager {
+			_ = h.notifyBus(peer.ID, assistantwire.EventDeletedSessions, h.deletedSessionsFor(peer.ID, d))
+		}
+	}
+}
+
+// deletedSessionsFor scopes d to manager id's own machines.
+func (h *Hub) deletedSessionsFor(id string, d assistantwire.FleetDeletedSessions) assistantwire.FleetDeletedSessions {
+	if d.Deleted == nil {
+		return d
+	}
+	out := make([]assistantwire.DeletedSession, 0, len(d.Deleted.Sessions))
+	for _, entry := range d.Deleted.Sessions {
+		if h.machineOwner(string(entry.MachineID)) == id {
+			out = append(out, entry)
+		}
+	}
+	return assistantwire.FleetDeletedSessions{Deleted: &assistantwire.DeletedSessions{Sessions: out}}
+}
+
+// deletedSessionsRetry hands manager id the deletion notes once they can be read, mirroring pinsRetry.
+func (h *Hub) deletedSessionsRetry(id string) {
+	h.retryPreferenceSync(id, "deleted_sessions", &h.deletedSend, func() bool {
+		d, ok := h.deletedSessionsEvent()
+		if ok {
+			_ = h.notifyBus(id, assistantwire.EventDeletedSessions, h.deletedSessionsFor(id, d))
+		}
+		return ok
+	})
+}
+
+func (h *Hub) deletedSessionsEvent() (assistantwire.FleetDeletedSessions, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	snap, ok := h.deletedSnapshot(ctx)
+	if !ok {
+		return assistantwire.FleetDeletedSessions{}, false
+	}
+	var slashMachines []string
+	for _, m := range h.machinesNow() {
+		if strings.Contains(m.cfg.ID, "/") {
+			slashMachines = append(slashMachines, m.cfg.ID)
+		}
+	}
+	slices.SortFunc(slashMachines, func(a, b string) int { return cmp.Compare(len(b), len(a)) })
+	sessions := make([]assistantwire.DeletedSession, 0, len(snap))
+	for k, at := range snap {
+		mid, sid, found := "", "", false
+		for _, candidate := range slashMachines {
+			if rest, ok := strings.CutPrefix(k, candidate+"/"); ok && rest != "" {
+				mid, sid, found = candidate, rest, true
+				break
+			}
+		}
+		if !found {
+			mid, sid, found = strings.Cut(k, "/")
+		}
+		if !found || mid == "" || sid == "" {
+			continue
+		}
+		sessions = append(sessions, assistantwire.DeletedSession{
+			MachineID: wireids.MachineID(mid),
+			SessionID: wireids.SessionID(sid),
+			DeletedAt: at,
+		})
+	}
+	slices.SortFunc(sessions, func(a, b assistantwire.DeletedSession) int {
+		return cmp.Or(cmp.Compare(a.MachineID, b.MachineID), cmp.Compare(a.SessionID, b.SessionID))
+	})
+	return assistantwire.FleetDeletedSessions{Deleted: &assistantwire.DeletedSessions{Sessions: sessions}}, true
+}
+
+// deletedSessionsSettle runs on a manager connection's first word after its handshake and sends it the
+// deletion notes once more, resolving any race between Hello.DeletedSessions and a concurrent event.
+func (h *Hub) deletedSessionsSettle(c *busConn) {
+	if c == nil || c.ident.Role != bus.RoleManager || !c.deletedSettled.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		h.deletedSend.Lock()
+		defer h.deletedSend.Unlock()
+		if d, ok := h.deletedSessionsEvent(); ok && h.busCurrent(c) {
+			_ = c.peer.Notify(assistantwire.EventDeletedSessions, h.deletedSessionsFor(c.managerID(), d))
+		}
+	}()
+}
+
 // fleetRoutesRelayed relays the apps' requests on the manager's routes on the interactions and the sessions' states
 // (it answers them as the hub did); while it is not connected they are answered 503 assistant_offline. A device
 // that may only answer is held to a card's own choices first, here.
@@ -1160,6 +1257,34 @@ func relatedTodoID(key string, allowAsk bool) string {
 	return ""
 }
 
+// mutedPushRef applies the session and space mute rules to the same full or session-only references
+// ownsRef accepts. A session-only reference is checked against its recorded machine and every own
+// machine currently listing it; any matching muted session suppresses the push. An Allowed entry is
+// evaluated by mutedAs with that machine's real space, never under an empty machine ID.
+func (h *Hub) mutedPushRef(owner, machineID, sessionID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	if machineID != "" {
+		return h.muted(machineID, sessionID)
+	}
+	if id, view := h.conversation(sessionID); id == owner && view.MachineID != "" {
+		if h.muted(view.MachineID, sessionID) {
+			return true
+		}
+	}
+	for _, m := range h.machinesNow() {
+		s, ok := m.session(sessionID)
+		if !ok || h.machineOwner(m.cfg.ID) != owner {
+			continue
+		}
+		if h.mutedAs(m.cfg.ID, sessionID, s.SpaceName) {
+			return true
+		}
+	}
+	return false
+}
+
 // deliverPushFrom delivers what manager from asks (notify.request): an assistant's push, an agent's finished turn, a
 // card. Only the center has apps and devices. Only about its own (ownership.go): a card's push is for a card it
 // reported that is pending, and the hub pushes its own copy of it; any other push names a machine and session of its
@@ -1167,10 +1292,10 @@ func relatedTodoID(key string, allowAsk bool) string {
 // devices that muted from (NotifyPrefs.MutedManagers) get none of it.
 //
 // It returns where an assistant's push, a finished turn or a card went (nil for a reply reminder or a decision when it
-// was not held; when held, held carries the intercept reason so notify.request reports held/reason consistently): the
-// devices it was handed to, the offline ones that keep it, and the ln-mode reason it was held. A card's outcome lets
-// the manager explain an unanswered card (a secret hand-off's expiry names whether any device could take its push). The assistant's notify_user tool tells the model from it whether the notice reached a
-// device, the briefing or nothing, and counts it as an interruption only when a device took it.
+// was not held): selected device routes, offline devices that keep it, a grading/dedup hold, or a delivery-drop reason.
+// A card's outcome lets the manager explain an unanswered card (a secret hand-off's expiry names whether any device
+// could take its push). The assistant's notify_user tool tells the model whether the notice reached a device route,
+// was held or dropped, and counts it as an interruption only when a device took it.
 func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *pushOutcome, err error) {
 	switch n.Kind {
 	case assistantwire.NotifyInput:
@@ -1191,6 +1316,24 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 	}
 	switch n.Kind {
 	case assistantwire.NotifyPush: // one with an id shows once, sent again however late (a day recap's push)
+		if n.SessionID != "" && h.mutedPushRef(from, n.DeviceID, n.SessionID) {
+			// Match POST /api/v1/notify's mute answer. This is not a grading intercept and spends
+			// no dedup reservation, so notify_user must not describe it as entering Held pushes.
+			return &pushOutcome{dropped: interceptReasonMuted}, nil
+		}
+		if n.Asked && strings.TrimSpace(n.RelatedKey) == "" {
+			// Reserve before grading so concurrent identical keyless alerts cannot all pass. The
+			// deferred settlement keeps the reservation only after a device route was selected;
+			// an error, grading hold, or no-device/filtered outcome releases exactly this token.
+			reservation, ok := h.push.reserveKeylessNotify(keylessNotifyKey(from, n.DeviceID, n.SessionID, n.Title, n.Body))
+			if !ok {
+				return &pushOutcome{dropped: interceptReasonNotifyCooldown}, nil
+			}
+			defer func() {
+				delivered := err == nil && out != nil && out.held == "" && out.dropped == "" && out.devices > 0
+				h.push.settleKeylessNotify(reservation, delivered)
+			}()
+		}
 		if !h.push.claimTodoPushCard(n.RelatedKey, n.CardID) {
 			// The same to-do's or concern's push about the same reason/state rang and still waits on the owner.
 			return &pushOutcome{held: interceptReasonDedup}, nil

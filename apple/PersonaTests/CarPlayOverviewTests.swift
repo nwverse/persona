@@ -27,30 +27,53 @@ struct CarPlayOverviewTests {
         ], openTodos: 7)
         let today = CarPlayOverview.build(input, now: Self.now, calendar: Self.calendar).today
         let follow = today[0]
-        #expect(follow.rows.map(\.id) == ["follow.old", "follow.soon", "follow.later"])
-        #expect(follow.rows[0].icon == Theme.Icon.error)
-        #expect(follow.rows[1].icon == Theme.Icon.todoToday)
+        #expect(follow.rows.map(\.id) == ["counts", "follow.old", "follow.soon", "follow.later"])
+        #expect(follow.rows[1].icon == Theme.Icon.error)
+        #expect(follow.rows[2].icon == Theme.Icon.todoToday)
         #expect(follow.header.contains("3") && follow.header.contains("1"))
         #expect(follow.rows.allSatisfy { $0.opensDetail && !$0.facts.isEmpty })
-        #expect(follow.rows[0].ask.contains("Old"))
+        #expect(follow.rows[1].ask.contains("Old"))
     }
 
     @Test func atMostFiveRowsPerSection() {
         let many = (0..<9).map { CarPlayOverviewInput.FollowUp(id: "\($0)", title: "T\($0)", dueBy: nil, overdue: false) }
         let done = (0..<9).map { CarPlayOverviewInput.Done(id: "\($0)", title: "D\($0)") }
         let today = CarPlayOverview.build(.init(followUps: many, done: done), now: Self.now, calendar: Self.calendar).today
-        #expect(today[0].rows.count == CarPlayOverview.rowsShown)
+        // The counts row leads the first section, on top of its five follow-ups.
+        #expect(today[0].rows.count == CarPlayOverview.rowsShown + 1)
         #expect(today[1].rows.count == CarPlayOverview.rowsShown)
         #expect(today[0].header.contains("9"), "the header counts all of them")
     }
 
     @Test func nothingDueIsARowThatOpensNothing() {
         let today = CarPlayOverview.build(.init(), now: Self.now, calendar: Self.calendar).today
-        #expect(today[0].rows.count == 1)
-        #expect(!today[0].rows[0].opensDetail)
+        #expect(today[0].rows.map(\.id) == ["counts", "follow.none"])
+        #expect(!today[0].rows[1].opensDetail)
         // No Today card read yet: no "done" section, only follow-ups and the counts.
-        #expect(today.count == 2)
-        #expect(today.last?.rows.map(\.id) == ["counts"])
+        #expect(today.count == 1)
+    }
+
+    /// CarPlay shows at most two sections of a list and drops the rest without a word: once the Today card is read
+    /// (the steady state), the Inbox and to-do counts must still be within them.
+    @Test func theTodayTabKeepsItsCountsWithinTwoSectionsOnceTheTodayCardIsRead() throws {
+        let input = CarPlayOverviewInput(
+            followUps: (0..<9).map { .init(id: "\($0)", title: "T\($0)", dueBy: nil, overdue: $0 < 2) },
+            openTodos: 12,
+            done: [.init(id: "a", title: "Backup done"), .init(id: "b", title: "Sync", failed: true, why: "Disk full")],
+            inboxNeedsYou: 3, inboxUnread: 8)
+        let overview = CarPlayOverview.build(input, now: Self.now, calendar: Self.calendar)
+        #expect(CarPlayOverview.sectionsShown == 2)
+        for tab in [overview.today, overview.computers, overview.usage] {
+            #expect(tab.count <= CarPlayOverview.sectionsShown)
+        }
+        #expect(overview.today.count == 2, "follow-ups and what was done since yesterday")
+        let shown = overview.today.prefix(CarPlayOverview.sectionsShown).flatMap(\.rows)
+        let counts = try #require(shown.first { $0.id == "counts" })
+        #expect(overview.today[0].rows.first?.id == "counts", "first, so no item limit cuts it either")
+        #expect(counts.title.contains("3") && counts.title.contains("8"))
+        #expect(counts.detail.contains("12"))
+        #expect(counts.opensDetail)
+        #expect(overview.today[1].rows.map(\.id) == ["failed.b", "done.a"])
     }
 
     @Test func whatDidNotGoThroughComesBeforeWhatWasDone() {
@@ -152,7 +175,7 @@ struct CarPlayOverviewTests {
     }
 }
 
-/// The scene delegate's Overview wiring needs a car, so these read the source, as CarPlayWiringSourceTests does.
+/// The voice scene's Overview wiring needs a car, so these read the source, as CarPlayWiringSourceTests does.
 struct CarPlayOverviewWiringTests {
     private static let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
 
@@ -162,7 +185,7 @@ struct CarPlayOverviewWiringTests {
 
     /// Voice stays the launch modality: the tab bar is the root, the voice screen is pushed over it, never made the root.
     @Test func voiceIsPushedOverTheOverview() throws {
-        let delegate = try Self.source("Persona/CarPlay/CarPlaySceneDelegate.swift")
+        let delegate = try Self.source("Modules/Voice/CarPlay/CarPlayVoiceScene.swift")
         #expect(delegate.contains("setRootTemplate(overview.tabBar"))
         #expect(!delegate.contains("setRootTemplate(template"))
         #expect(delegate.contains("pushTemplate(template, animated: false)"))
@@ -170,7 +193,8 @@ struct CarPlayOverviewWiringTests {
 
     /// Only the templates the voice-based conversational category may use (CarPlay Developer Guide, "Templates").
     @Test func onlyAllowedTemplates() throws {
-        let files = ["Persona/CarPlay/CarPlaySceneDelegate.swift", "Persona/CarPlay/CarPlayOverviewScreen.swift"]
+        let files = ["Persona/App/CarPlaySceneDelegate.swift", "Modules/Voice/CarPlay/CarPlayVoiceScene.swift",
+                     "Modules/Voice/CarPlay/CarPlayOverviewScreen.swift"]
         let allowed: Set<String> = ["CPTabBarTemplate", "CPListTemplate", "CPInformationTemplate", "CPVoiceControlTemplate",
                                     "CPTemplate", "CPTemplateApplicationScene", "CPTemplateApplicationSceneDelegate"]
         for file in files {
@@ -182,10 +206,11 @@ struct CarPlayOverviewWiringTests {
 
     /// Ask Persona starts a new call with the row as its context.
     @Test func askStartsAFreshCallWithTheRow() throws {
-        let session = try Self.source("Persona/CarPlay/CarPlayVoiceSession.swift")
+        let session = try Self.source("Modules/Voice/CarPlay/CarPlayVoiceSession.swift")
         #expect(session.contains("recent: recent"))
         #expect(session.contains("fresh: !recent.isEmpty"))
         let calls = try Self.source("Persona/Voice/VoiceCalls.swift")
-        #expect(calls.contains("surface != .call, !fresh"))
+        #expect(calls.contains("fresh: Bool = false"))
+        #expect(calls.contains("!fresh {"))
     }
 }

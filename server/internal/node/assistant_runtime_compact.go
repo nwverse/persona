@@ -90,7 +90,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	var agyChannel *agyChannelSpec
 	if host != nil && host.agent() == agyAgent && st.Launcher != "" {
 		var err error
-		agyChannel, err = n.agyChannelFor(ctx, st.Launcher)
+		agyChannel, err = n.agyChannelForRuntime(ctx, host, st.Launcher)
 		if err != nil {
 			return nil, err
 		}
@@ -143,6 +143,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 		compactToken = ""
 	}
 	if err != nil {
+		n.logRuntimeSendErr(host, "session.send", id, err)
 		n.finishRuntimeCompaction(id, compaction, err.Error())
 		return nil, err
 	}

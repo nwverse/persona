@@ -69,6 +69,30 @@ func (s *Service) mainPendingPlans(ctx context.Context) ([]*TaskPlan, error) {
 	if err != nil {
 		return nil, err
 	}
+	return s.filterMainPendingPlans(ctx, plans)
+}
+
+func (s *Service) feedMainPendingPlans(ctx context.Context, tail bool, ids []string) ([]*TaskPlan, error) {
+	if !tail {
+		return s.mainPendingPlans(ctx)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := s.store().TaskPlansByID(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	plans := make([]*TaskPlan, 0, len(rows))
+	for _, row := range rows {
+		if row.State == planOpen {
+			plans = append(plans, planFromRow(row))
+		}
+	}
+	return s.filterMainPendingPlans(ctx, plans)
+}
+
+func (s *Service) filterMainPendingPlans(ctx context.Context, plans []*TaskPlan) ([]*TaskPlan, error) {
 	ids := make([]string, 0, len(plans))
 	for _, p := range plans {
 		ids = append(ids, p.Conversation)
@@ -170,7 +194,7 @@ func (s *Service) planStartPresentation(ctx context.Context, p *TaskPlan) *assis
 			confirmedOverlap[ov.TaskIndex] = true
 		}
 	}
-	orchestrates := s.isLeader(ctx, p.Conversation) || (s.isMain(ctx, p.Conversation) && !s.mainPlansWait)
+	orchestrates := s.planSupervisorOrchestrates(ctx, "", p.Conversation, p.Tasks)
 	outbound := s.trackPolicy(ctx, p.Space).ConfirmOutbound || slices.ContainsFunc(p.Tasks, func(task PlanTask) bool {
 		return !task.Skipped && len(task.MemoryTopic) > 0
 	})

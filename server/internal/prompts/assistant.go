@@ -82,6 +82,9 @@ type AssistantClaudeMD struct {
 	// FullViewGuide retains the complete rich-view procedure for older nodes and nodes where the managed
 	// persona-views skill is not ready. The default is the compact, on-demand form.
 	FullViewGuide bool
+	// VisualAnswersDensity controls how proactively the assistant renders inline visual cards:
+	// "" or "auto" (default), "compact", or "text_only".
+	VisualAnswersDensity string
 	// UrgentCall: the owner turned urgent calls on (docs/assistant/urgent-call.md): when to call and the "what counts
 	// as urgent" rules. nil adds nothing.
 	UrgentCall *UrgentCall
@@ -684,12 +687,15 @@ type SpawnNotice struct {
 
 func RenderSpawnNotice(n SpawnNotice) string { return render("assistant/spawn_notice", n) }
 
-// TaskEnded tells a conversation that is not the main one that a task it handed out with task_plan, supervised by the
-// main conversation, ended (#4669): accepted or cancelled, with the task's link (or its id without one).
+// TaskEnded tells a conversation that a task it handed out with task_plan, supervised by another conversation, ended
+// (#4669): accepted or cancelled, with the task's link (or its id without one). Supervisor is that conversation's name
+// ("" for the main conversation, which the text names itself); Language is the owner's.
 type TaskEnded struct {
 	ID, Title, Link string
 	Verdict         string // accepted | cancelled
 	Note            string
+	Supervisor      string
+	Language        string
 }
 
 func RenderTaskEnded(n TaskEnded) string { return render("assistant/task_ended", n) }
@@ -725,9 +731,11 @@ type RelayLater struct {
 	Items    []RelayLaterItem
 }
 
-// RelayLaterItem is one kept message: the sending conversation, when it was sent (the owner's local time) and its words.
+// RelayLaterItem is one kept message: the sending conversation (or external source when External is true),
+// when it was sent (the owner's local time) and its words.
 type RelayLaterItem struct {
 	FromID, FromTitle, At, Text string
+	External                    bool
 }
 
 func RenderRelayLater(d RelayLater) string { return render("assistant/relay_later", d) }

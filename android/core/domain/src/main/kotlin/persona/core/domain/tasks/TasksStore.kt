@@ -23,6 +23,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import persona.core.contracts.AgentState
 import persona.core.contracts.Interaction
 import persona.core.contracts.AssistantFeedEvent
+import persona.core.contracts.AssistantSurfaceStreamEvent
 import persona.core.contracts.AssistantViewActionEvent
 import persona.core.contracts.AssistantViewBlockEvent
 import persona.core.contracts.AssistantViewEvent
@@ -225,8 +226,8 @@ class TasksStore(
     val cards = AssistantViewStore()
     val cardActions = AssistantCardActions(api, cards, reload = { load(it, whole = true) })
 
-    private val _lnModeEnabled = MutableStateFlow(false)
-    val lnModeEnabled: StateFlow<Boolean> = _lnModeEnabled.asStateFlow()
+    private val _lnModeEnabled = MutableStateFlow<Boolean?>(null)
+    val lnModeEnabled: StateFlow<Boolean?> = _lnModeEnabled.asStateFlow()
     private val _heldPushes = MutableStateFlow(HeldPushGroups())
     val heldPushes: StateFlow<HeldPushGroups> = _heldPushes.asStateFlow()
     private val _heldPushesLoading = MutableStateFlow(false)
@@ -252,6 +253,7 @@ class TasksStore(
                     is AssistantViewEvent -> cards.view(e.conversation, e.view)
                     is AssistantViewActionEvent -> cards.answer(e.conversation, e.action)
                     is AssistantViewBlockEvent -> cards.block(e.conversation, e.key)
+                    is AssistantSurfaceStreamEvent -> cards.surfaceStream(e)
                     else -> Unit
                 }
             }
@@ -279,8 +281,8 @@ class TasksStore(
             try {
                 val mode = api.lnMode()
                 if (ticket != heldPushesRevision.get()) return@launch
-                _lnModeEnabled.value = mode.enabled
-                if (!mode.enabled) {
+                _lnModeEnabled.value = mode?.enabled
+                if (mode?.enabled != true) {
                     _heldPushes.value = HeldPushGroups()
                     _heldPushesFailed.value = false
                     return@launch
@@ -296,7 +298,7 @@ class TasksStore(
                 if (ticket != heldPushesRevision.get()) return@launch
                 _heldPushesFailed.value = true
                 val status = error::class.java.methods.firstOrNull { it.name == "getStatus" }?.invoke(error) as? Int
-                if (status == 404 || error.message?.contains("404") == true) {
+                if (status == 404 || status == 405 || error.message?.contains("404") == true) {
                     _lnModeEnabled.value = false
                     _heldPushes.value = HeldPushGroups()
                 }

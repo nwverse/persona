@@ -31,6 +31,11 @@ let root: Root;
 let fetchMock: ReturnType<typeof vi.fn>;
 const render = async (todo: Todo) => act(async () => { root.render(<TaskWaitInfo todo={todo} expanded />); });
 const text = (selector: string) => host.querySelector<HTMLElement>(selector)?.textContent ?? "";
+/** Opens a watch's Details fold and the Original fold inside it (the command), each mounted when it opens. */
+const openWatchDetails = async () => {
+  await act(async () => host.querySelector<HTMLButtonElement>("[data-watch-details] > button[aria-expanded]")!.click());
+  await act(async () => host.querySelector<HTMLButtonElement>("[data-watch-details] button[aria-expanded='false']")!.click());
+};
 
 beforeAll(() => loadPages(), 60_000);
 
@@ -49,6 +54,22 @@ afterEach(async () => {
 });
 
 describe("task wait information", () => {
+  it("shows the computer wait with a manual retry and a reversible close", async () => {
+    const reason = "Waiting for the computer to come online. The task will start automatically.";
+    const todo = makeTodo(undefined, { supervision: undefined, start_waiting: true, wait: { kind: "external_event", reason } });
+    fetchMock.mockImplementation((_url, request?: RequestInit) => Promise.resolve(Response.json({
+      todo: request?.method === "PATCH" ? { ...todo, done_at: new Date(NOW).toISOString() } : todo, todos: [],
+    })));
+    await render(todo);
+    expect(text('[role="status"]')).toBe(reason);
+    const button = (label: string) => [...host.querySelectorAll("button")].find((b) => b.textContent === label);
+    await act(async () => button(t("assistant-tasks.retry"))!.click());
+    expect(fetchMock.mock.calls.some(([url, request]) => String(url).endsWith("/todos/wait-1/retry") && request.method === "POST")).toBe(true);
+    await act(async () => button(t("assistant-tasks.cancel_start"))!.click());
+    expect(fetchMock.mock.calls.some(([url, request]) => String(url).endsWith("/todos/wait-1") &&
+      request.method === "PATCH" && request.body === JSON.stringify({ done: true }))).toBe(true);
+  });
+
   it("shows both confirmed handoffs in the tray and the same receiving to-do in the detail", async () => {
     const at = new Date(NOW - 61 * 60_000).toISOString();
     const until = new Date(NOW + 60 * 60_000).toISOString();
@@ -665,9 +686,11 @@ describe("watch evidence", () => {
     await render(todo);
     expect(text("[data-watch-summary]")).toContain("Still building");
     expect(text("[data-watch-summary]")).toContain("The build completes");
-    expect(text("[data-watch-details]")).toContain("check-build");
     expect(text("[data-watch-summary]")).toContain("computer");
-    expect(host.querySelector("[data-watch-details]")?.hasAttribute("open")).toBe(false);
+    expect(host.querySelector("[data-watch-details] > button")?.getAttribute("aria-expanded")).toBe("false");
+    expect(text("[data-watch-details]")).not.toContain("check-build");
+    await openWatchDetails();
+    expect(text("[data-watch-details]")).toContain("check-build");
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
@@ -698,6 +721,7 @@ describe("watch controls", () => {
     expect(host.querySelector('[data-testid="watch-check"]')).toBeNull();
     expect(host.querySelector('[data-testid="watch-stop"]')).toBeNull();
     expect(text("[data-watch-summary]")).toContain("The build completes");
+    await openWatchDetails();
     expect(text("[data-watch-details]")).toContain(watch.command);
     await act(async () => root.unmount());
     root = createRoot(host);

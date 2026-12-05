@@ -14,12 +14,14 @@ import (
 	"unicode/utf8"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -88,9 +90,6 @@ type pending struct {
 	pushed bool
 	// handedToOwner blocks assistant answers that were in flight during an explicit standalone handoff.
 	handedToOwner bool
-	// standingFallback: the owner's standing-authorization judge could not decide on this card (unavailable, too slow,
-	// or no usable verdict), so it goes back to the owner as an escalated card, past the internal-card hold (#21546).
-	standingFallback bool
 	// route: on its way up to the user through its task's supervisors (ask_route.go); nil once it is the user's.
 	route *askRoute
 	// seenTTL and deadlineChanged govern owner-only timed cards whose short countdown starts only
@@ -157,58 +156,44 @@ func orcaOwnerItemCard(ix proto.Interaction) bool {
 // supervising conversation first (ask_route.go); a question the assistant may answer for the user goes to it first
 // (fleet_delegate.go).
 func (s *Service) announce(ix proto.Interaction) {
-	// The owner answers this in Orca. Do not delegate it, route it to a supervisor, or fold a quiet task's
-	// copy into the main conversation: an answer from there cannot be written back.
-	if orcaOwnerItemCard(ix) {
-		if s.directoryHiddenSession(ix.MachineID, ix.SessionID) {
-			s.tellApps(ix)
-			return
-		}
-		s.tellUser(s.tellApps(ix), true)
+	s.noteCardBurstTripped(ix, s.cardBurstTracker().Observe(s.cardBurstScope(context.Background(), ix), ix))
+	s.routeCard(ix) // card_route.go
+}
+
+func (s *Service) cardBurstTracker() *cardburst.Tracker {
+	s.fleet.mu.Lock()
+	if s.fleet.cardBurst == nil {
+		s.fleet.cardBurst = cardburst.New()
+	}
+	t := s.fleet.cardBurst
+	s.fleet.mu.Unlock()
+	return t
+}
+func (s *Service) cardBurstScope(ctx context.Context, ix proto.Interaction) string {
+	if ix.SessionID == "" {
+		return ""
+	}
+	machine := s.canonical(ix.MachineID)
+	if t, found := s.taskOf(ctx, machine, ix.SessionID); found && t.DoneAt == nil {
+		return "task:" + t.ID
+	}
+	return "session:" + machine + "\x00" + ix.SessionID
+}
+func (s *Service) noteCardBurstCoalesced(ix proto.Interaction, v cardburst.Verdict, surface string) {
+	s.workEvent(ix.MachineID, ix.SessionID, "card_burst_coalesced", map[string]any{"id": ix.ID, "kind": ix.Kind, "surface": surface, "count": v.Count(), "suppressed": v.Suppressed(), "pattern": v.Label(), "sample": v.Sample()})
+}
+func (s *Service) noteCardBurstTripped(ix proto.Interaction, v cardburst.Verdict) {
+	if !v.JustTripped() {
 		return
 	}
-	// Standing authorizations answer first, as for any session: hiding a folder changes what is shown, not what the
-	// user already approved.
-	if s.approveStandingInteraction(ix) {
-		return
-	}
-	if s.directoryHiddenSession(ix.MachineID, ix.SessionID) {
-		s.tellApps(ix) // Retain the card for explicit inspection without routing it into Assistant context.
-		return
-	}
-	// The owner is in this turn and no task supervises the agent. Do not relay the question, and do not let a
-	// word list call it an outward send. The source stamped here is what the ledger records.
-	if s.claimOwnerTurnQuestion(ix) {
-		s.tell(ix)
-		return
-	}
-	// The owner switched on "Agents' cards come straight to me" (#20354): announce an ordinary Agent's
-	// non-private card to the owner at once, stamping its subscribed ledger source for non-six-class cards.
-	if !ix.Private && s.ownerKeepsAgentCard(context.Background(), ix) {
-		s.stampOwnerAgentCard(ix)
-		s.tell(ix)
-		return
-	}
-	if s.routeAsk(ix) {
-		return
-	}
-	if forget := s.delegable(ix); forget != nil {
-		s.delegate(ix, forget)
-		return
-	}
-	if s.handNonOwnerCard(ix) {
-		return
-	}
-	if !s.wasEscalated(context.Background(), ix) && s.holdUnroutedInternalAgentCard(ix, "route_unavailable") {
-		return
-	}
-	s.tell(ix)
+	s.logf("card burst circuit breaker tripped (%s): %d similar requests (%s)", v.Scope(), v.Count(), v.Label())
+	s.workEvent(ix.MachineID, ix.SessionID, "card_burst_tripped", map[string]any{"id": ix.ID, "kind": ix.Kind, "count": v.Count(), "suppressed": v.Suppressed(), "pattern": v.Label(), "sample": v.Sample(), "cooldown_sec": int(v.CooldownRemaining().Seconds())})
 }
 
 // holdUnroutedInternalAgentCard keeps a non-six-class Agent card on the apps when no supervisor route can hold it.
 // Explicit owner-facing routes bypass this guard. A stale internal announcement also never becomes owner work.
 func (s *Service) holdUnroutedInternalAgentCard(ix proto.Interaction, reason string) bool {
-	if !s.unroutedInternalAgentCard(ix) || s.standingFallbackCard(ix) {
+	if !s.unroutedInternalAgentCard(ix) {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -232,14 +217,6 @@ func (s *Service) holdUnroutedInternalAgentCard(ix proto.Interaction, reason str
 		"id": ix.ID, "source": src, "reason": reason,
 	})
 	return true
-}
-
-// standingFallbackCard reports whether the standing-authorization judge handed card ix back to the owner.
-func (s *Service) standingFallbackCard(ix proto.Interaction) bool {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	p := s.fleet.interactions[ix.ID]
-	return p != nil && p.standingFallback && p.ix.CreatedAt.Equal(ix.CreatedAt)
 }
 
 // ownerQuestionRingFor is how long a pushed owner-turn question still counts as that session's open ask after its
@@ -332,7 +309,7 @@ func (s *Service) takeOwnerQuestionPush(ix proto.Interaction) bool {
 }
 
 func newOwnerQuestionRing(ix proto.Interaction, now time.Time) ownerQuestionRing {
-	return ownerQuestionRing{id: ix.ID, toolUse: ix.ToolUseID, texts: questionTexts(ix), at: now}
+	return ownerQuestionRing{id: ix.ID, toolUse: ix.ToolUseID, texts: cardburst.QuestionTexts(ix), at: now}
 }
 
 // takenBy keeps the remembered wording and moves the ring onto ix, the card now open for that ask.
@@ -351,7 +328,7 @@ func ownerAskRelationOf(ring ownerQuestionRing, ix proto.Interaction, now time.T
 		return ownerAskPush()
 	}
 	sameTool := ring.toolUse != "" && ring.toolUse == ix.ToolUseID
-	if !sameTool && !questionTextsOverlap(ring.texts, questionTexts(ix)) {
+	if !sameTool && !cardburst.QuestionTextsOverlap(ring.texts, cardburst.QuestionTexts(ix)) {
 		return ownerAskPush()
 	}
 	if sameTool || now.Sub(ring.at) <= ownerQuestionRingFor {
@@ -416,6 +393,10 @@ func (s *Service) tellApps(ix proto.Interaction) proto.Interaction {
 // and the topic of the agent's todo unless the agent is muted, and the Feishu bot and the channels.
 func (s *Service) tellUser(ix proto.Interaction, push bool) {
 	if s.directoryHiddenSession(ix.MachineID, ix.SessionID) {
+		return
+	}
+	if v, suppressed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID); suppressed {
+		s.noteCardBurstCoalesced(ix, v, "user_push")
 		return
 	}
 	s.recordConfirmationNotification(ix)
@@ -561,6 +542,7 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	// Display-copy and exact-proposal identity are manager-owned. A runtime
 	// cannot redirect its waiter, forge an owner-action proposal or waive expiry.
 	ix.MirrorOf, ix.MirrorMain = "", false
+	ix.TodoID = ""
 	ix.Delegating, ix.Delegate, ix.PushLevel = false, nil, ""
 	ix.ApprovalBatchID, ix.ApprovalItemID = "", ""
 	ix.OwnerProposal, ix.NoExpiry = false, false
@@ -579,42 +561,12 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	if ix.Kind == proto.IxQuestion && proto.HasDuplicateQuestionText(ix.Questions) {
 		return proto.Resolution{}, i18n.Err("hub-hub.duplicate_question")
 	}
-	// Plan mode enforces a read-only task's launch constraint. Its supervisor report and strictly read-only
-	// inspection Bash commands may run once without a card, while exiting plan mode stays denied and any write,
-	// ambiguous, credential-touching or inbox-origin Bash command still asks. Neither path registers a card or grants permissions.
-	report := ix.Kind == proto.IxPermission && slices.Contains(compat.MCPToolNames([]string{"report_to_supervisor"}), ix.ToolName)
-	safeReadonlyBash := ix.Kind == proto.IxPermission && ix.ToolName == "Bash" &&
-		!s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, false) &&
-		readonlyTaskSafeBash(ix.ToolInput, ix.Cwd)
-	if ix.Kind == proto.IxPlan && ix.ToolName == "ExitPlanMode" || report || safeReadonlyBash {
-		if todo, ok := s.taskOf(ctx, ix.MachineID, ix.SessionID); ok {
-			plans, err := s.conversationPlans(ctx, todo.Origin)
-			if err != nil {
-				return proto.Resolution{}, err
-			}
-			for _, plan := range plans {
-				if plan.State != planStarted {
-					continue
-				}
-				for _, task := range plan.Tasks {
-					if task.TodoID == todo.ID && task.Readonly {
-						if report {
-							if todo.Supervision == nil || todo.Supervision.Supervisor == "" {
-								continue
-							}
-							allow := true
-							return proto.Resolution{Allow: &allow}, nil
-						}
-						if safeReadonlyBash {
-							allow := true
-							return proto.Resolution{Allow: &allow}, nil
-						}
-						approve := false
-						return proto.Resolution{Approve: &approve, Feedback: prompts.RenderReadonlyTaskPlanExit()}, nil
-					}
-				}
-			}
-		}
+	// Step 1 of a card's route (card_route.go): the level of the session that raised it decides first. Within it a
+	// report, a read, a web read and a strictly read-only inspection command run without a card; past a read-only
+	// level a write or leaving plan mode is refused with the reason. Neither registers a card or grants permissions;
+	// an ambiguous, credential-touching or inbox-origin command still asks.
+	if r, decided, err := s.capabilityDecide(ctx, ix); decided || err != nil {
+		return r, err
 	}
 	inAssistant := s.ixInAssistant(ctx, ix)
 	inboxWholeBash := s.isInboxWholeBashAlways(ctx, ix)
@@ -796,6 +748,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 	// A Just me turn's card, the node's or the manager's own (ask_user, a confirmation): pushed without its content,
 	// never to Lark or a channel (meeting_justme.go).
 	ix.Private = ix.Private || s.justMeNow(ix.MachineID, ix.SessionID)
+	ix = s.resolveInteractionSessionTitle(ctx, ix)
 	if ix.CreatedAt.IsZero() && prepared != nil {
 		ix.CreatedAt = time.Now().UTC()
 	}
@@ -825,6 +778,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 	if !ownerActionProposal(ix) {
 		ix.NoExpiry = false
 	}
+	ix = s.bindInteractionTodo(ctx, ix)
 	freshLogical, err := s.logicalPublishInteraction(ctx, ix)
 	if err != nil {
 		return proto.Resolution{}, err
@@ -957,6 +911,20 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 	}
 	if ix.Kind == proto.IxElicitation && !s.elicitationReachable(ix) {
 		return proto.Resolution{Dismiss: true}, nil
+	}
+	if !again && restoredHandoff == nil {
+		if burst := s.cardBurstTracker().Observe(s.cardBurstScope(ctx, ix), ix); burst.Tripped() {
+			if res, ok := burst.FailClosedResolution(ix); ok {
+				s.noteCardBurstTripped(ix, burst)
+				if prepared != nil {
+					prepared.result, prepared.outcome = res, approvalops.Outcome{Text: res.Message}
+				}
+				releaseAdmission()
+				return res, nil
+			}
+		} else if note := burst.CoalesceNote(); note != "" {
+			ix.Reason = strings.TrimSpace(ix.Reason + " " + note)
+		}
 	}
 	if !again && prepared != nil && prepared.op.Durable != nil {
 		if durable, ok := s.persistPreparedApproval(ctx, ix, prepared.op); ok {
@@ -1257,27 +1225,16 @@ func (s *Service) checkRecordedInteractionOccurrence(ctx context.Context, ix pro
 }
 
 func (s *Service) recordedInteractionOccurrence(ctx context.Context, ix proto.Interaction) (*db.InteractionRecord, error) {
-	if !ix.Detachable && ix.CreatedAt.IsZero() {
-		return nil, nil
-	}
-	st, ok := s.store().(interactionRecorder)
+	recorder, ok := s.store().(interactionRecorder)
 	if !ok {
 		return nil, nil
 	}
-	readCtx, cancel := context.WithTimeout(ctx, historyTimeout)
-	defer cancel()
-	rec, err := st.InteractionRecord(readCtx, ix.ID)
-	if err != nil {
-		return nil, err
-	}
-	if rec != nil && !sameApprovalOccurrence(ix, rec.Interaction) {
-		return nil, fmt.Errorf("%w: %s", errInteractionIDReused, ix.ID)
-	}
-	return rec, nil
+	return askround.RecordedInteraction(ctx, recorder, ix, historyTimeout)
 }
 
-// restoreStandaloneHandoff copies only the display metadata written together by the explicit handoff.
+// restoreStandaloneHandoff copies the manager-owned binding and display metadata written for this occurrence.
 func (p *pending) restoreStandaloneHandoff(stored proto.Interaction) {
+	p.ix.TodoID = stored.TodoID
 	if stored.Delegate != nil && stored.PushLevel != "" {
 		p.handedToOwner = true
 		p.ix.Delegating, p.ix.Delegate, p.ix.PushLevel = false, stored.Delegate, stored.PushLevel
@@ -1403,7 +1360,7 @@ func (s *Service) recordEndOccurrenceStrictBy(ix proto.Interaction, status, by s
 	return nil
 }
 
-var errInteractionIDReused = errors.New("interaction id belongs to a different occurrence")
+var errInteractionIDReused = askround.ErrInteractionIDReused
 
 // endedByOf is who or what ended a card, as far as its history's status and the answer kept on it tell: someone who
 // answered for the user (AnsweredBy), a kept "Always allow", its time running out, its asker going away, or a newer
@@ -1877,6 +1834,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		if err := s.recordEndOccurrenceStrictBy(p.ix, status, by, &kept); err != nil {
 			s.logf("record local interaction occurrence outcome: %v", err)
 		}
+		s.cardBurstTracker().OnResolved(s.cardBurstScope(ctx, p.ix), p.ix, told, status)
 		s.finished(p)
 		s.interactionResolvedSoon(context.Background(), InteractionResolved{Interaction: p.ix, Resolution: told, Status: status})
 		return err
@@ -1898,6 +1856,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 	if ownerOnlyTimedCard(p.ix) {
 		s.clearOwnerActionCardWait(p.ix)
 	}
+	s.cardBurstTracker().OnResolved(s.cardBurstScope(ctx, p.ix), p.ix, told, status)
 	s.interactionResolvedSoon(context.Background(), InteractionResolved{Interaction: p.ix, Resolution: told, Status: status})
 	if remember {
 		s.keepAlways(p.ix, r) // kept before the hook hears: its next card may follow at once
@@ -2095,6 +2054,7 @@ func (s *Service) finished(p *pending) {
 	if p.claimed || p.expired || p.answeredBy != "" {
 		s.clearOwnerQuestionRing(ix)
 	}
+	s.cardBurstTracker().OnFinished(ix.ID)
 	if v, ok := s.cardAsks.Load(ix.ID); ok {
 		if src, _ := v.(string); src == cardOwnerTurnQuestion || src == cardAgentCardsToOwner {
 			s.cardAsks.Delete(ix.ID)
@@ -2357,9 +2317,6 @@ func (s *Service) cardStateChanged(ix proto.Interaction) {
 			return
 		}
 		s.todoRunsChanged(machine)
-		if s.todoRunsOn(machine) {
-			s.directionTreeSoon()
-		}
 	}
 	notify(mid)
 	if under != "" {
@@ -2405,6 +2362,7 @@ func (s *Service) expireLoop(ctx context.Context) {
 			s.syncPlanInteractions(m) // also converge after a lost rev/status event
 		}
 		s.expireLocalInteractions(time.Now())
+		s.questionTimeoutTick(time.Now()) // Agents' questions nobody answered in time go on (ask_timeout.go)
 	}
 }
 
@@ -2533,15 +2491,25 @@ func honest(ix proto.Interaction, r proto.Resolution) proto.Resolution {
 	return r
 }
 
-// ownCard is a permission card the manager asks itself (its tools', the extensions', the hub's persona_settings): its
-// Always is kept only where the card says what it keeps (AlwaysLabel: the apps a computer may use, LCU's own scopes),
-// nowhere else, and the tool gets its name for people when the catalog has one. Manager-owned permission cards have no
-// computer terminal to hand back to, so NoHandBack is always set.
+// ownCard is a card the manager asks itself (its tools', the extensions', the hub's persona_settings, ask_user): a
+// permission's Always is kept only where the card says what it keeps (AlwaysLabel: the apps a computer may use, LCU's own
+// scopes), nowhere else, and the tool gets its name for people when the catalog has one. No card the manager asks itself
+// has a computer terminal to hand back to, a question no more than a permission (#23250), so NoHandBack is always set.
 func (s *Service) ownCard(ctx context.Context, ix proto.Interaction) proto.Interaction {
+	ix = s.resolveInteractionSessionTitle(ctx, ix)
+	ix.NoHandBack = true
 	if ix.Kind != proto.IxPermission {
 		return ix
 	}
-	ix.NoHandBack = true
+	if devicecontrol.IsTool(ix.ToolName) && !ix.DecisionClass.Valid() && !secretOrForm(ix) && !ix.OutwardWrite {
+		class := devicecontrol.OwnerDecisionClass(ix)
+		if !devicecontrol.IsReadOnlyTool(ix.ToolName) {
+			class = proto.HigherDecisionClass(class, permissionDecisionClass(ix))
+		}
+		if class.Valid() {
+			ix.DecisionClass, ix.OutwardWrite = class, class == proto.DecisionOutward
+		}
+	}
 	kept := strings.TrimSpace(ix.AlwaysLabel) != ""
 	ix.AlwaysHonored = &kept
 	if ix.ToolTitle == "" {
@@ -2562,13 +2530,8 @@ func (s *Service) permissionNoHandBack(ix proto.Interaction, inAssistant bool) b
 		return true
 	}
 	if row, ok := s.nodeSession(ix.MachineID, ix.SessionID); ok {
-		if row.PaneID == "" {
-			if row.Assistant {
-				return true
-			}
-			if m, ok := s.fleetMachine(ix.MachineID); ok && m.isAssistant(row) {
-				return true
-			}
+		if row.PaneID == "" && s.listedAssistant(ix.MachineID, ix.SessionID) {
+			return true
 		}
 		if row.SourceKind == proto.SourceRuntime && row.SourceInstanceID != "" {
 			if interactivePermissionRuntimeHost(row.SourceInstanceID) {
@@ -2780,6 +2743,7 @@ func (s *Service) keepAlways(ix proto.Interaction, r proto.Resolution) {
 // NodeDetached: a machine's node connection ended (devices.Options.Detached): the cards waiting on it that cannot be
 // claimed again end (resumable ones wait for their hook through the next connection), its list shows it.
 func (s *Service) NodeDetached(machine string) {
+	s.invalidateDevicesList()
 	s.invalidateLauncherListCache(machine)
 	s.noteNodeOffline(machine, time.Now())
 	if !s.fleetOn() {
@@ -3099,6 +3063,9 @@ var errCardHandedToOwner = errors.New("this interaction was handed to the user")
 // restart is not kept: a question that may have rung then only goes back on the apps when its time is up, while an
 // approval rings (ringAsks). True when it was routed.
 func (s *Service) restoreRoute(ctx context.Context, ix proto.Interaction) bool {
+	if s.restoreOnChain(ctx, ix) {
+		return true // a dispatched agent's card climbs its custody chain again (card_route.go)
+	}
 	if s.activeInternalCard(ix) {
 		return s.handNonOwnerCard(ix)
 	}

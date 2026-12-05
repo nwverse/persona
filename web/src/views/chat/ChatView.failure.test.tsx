@@ -7,6 +7,7 @@ import { act, useEffect, useReducer } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Outgoing } from "./Composer";
+import { openFirstScreenGateForRoute } from "../../lib/first-screen-gate";
 import type { Item, Machine, Session } from "../../lib/types";
 
 vi.hoisted(() => {
@@ -65,9 +66,10 @@ vi.mock("../../lib/panel", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../lib/panel")>(),
   usePanel: () => null,
 }));
+const sessionRoute = { name: "session", mid: "hub", sid: "c1" } as const;
 vi.mock("../../lib/router", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../lib/router")>(),
-  useRoute: () => ({ name: "session", mid: "hub", id: "c1" }),
+  useRoute: () => sessionRoute,
 }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }) }));
 vi.mock("../assistant/AssistantChat", () => ({
@@ -137,6 +139,7 @@ const flush = async () => {
 };
 
 beforeEach(() => {
+  openFirstScreenGateForRoute(sessionRoute);
   searchRenders.count = 0;
   localStorage.clear();
   resetMessageFeedback();
@@ -364,7 +367,14 @@ describe("the working chat's outgoing queue", () => {
     if (first === "push") await finish(0, sent);
     await pushQueue([]);
     expect(rows()).toEqual([]);
-    expect(host.querySelector('[data-user-bubble]')).toBeNull();
+    expect(host.querySelectorAll('[data-user-bubble]')).toHaveLength(1);
+    expect(host.querySelector('[data-user-bubble]')?.textContent).toContain(text);
+    expect(host.querySelector('[data-message-feedback="processing"]')).not.toBeNull();
+    transcript.items = [{ id: "u-echo#0", seq: 1, role: "user", kind: "text", text, client_msg_id: bodies[0].client_msg_id, ts: new Date().toISOString() }];
+    act(() => root.render(<ChatView mid="hub" sid="c1" />)); await flush();
+    expect(host.querySelectorAll('[data-user-bubble]')).toHaveLength(1);
+    expect(host.querySelector('[data-user-bubble][data-items="u-echo#0"]')).not.toBeNull();
+    transcript.items = [];
   });
 
   it.each(["codex_app_server", "codex_history"])("uses a queued receipt for %s and restores the native queue after remount", async (source_kind) => {
@@ -793,7 +803,9 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
   });
 
   it("shows a lookup failure, then offers a same-ID retry when the hub confirms no operation", async () => {
-    act(() => root.render(<ChatView mid="hub" sid="c1" />));
+    await act(async () => root.render(<ChatView mid="hub" sid="c1" />));
+    // Let the lazy status line start its initial usage read before swapping in the lookup responses.
+    await act(async () => { await vi.dynamicImportSettled(); });
     await flush();
     let sending!: Promise<boolean>;
     act(() => { sending = captured.onSend!({ text: "A message interrupted during reconnect", images: [] }); });

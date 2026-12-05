@@ -74,6 +74,7 @@ export interface QuickCommandLabels {
   readonly allChats?: string;
   readonly openSpaces?: string;
   readonly openDirections?: string;
+  readonly openNotifications?: string;
   readonly openPushIntercepts?: string;
   readonly openOwnerApproval?: string;
   readonly openStorageMap?: string;
@@ -100,6 +101,8 @@ export interface QuickCommandBuildOptions {
   readonly showAllChats?: boolean;
   readonly showSpaces?: boolean;
   readonly showDirections?: boolean;
+  readonly showNotifications?: boolean;
+  readonly unhandledNotificationCount?: number;
   readonly showPushIntercepts?: boolean;
   readonly showOwnerApproval?: boolean;
   readonly showStorageMap?: boolean;
@@ -566,6 +569,20 @@ function buildActionEntries(
       iconKey: 'directions',
       actionId: 'open_directions',
       keywords: ['directions', 'pinned', 'tree', 'filed', '方向', '常驻', 'ディレクション']
+    });
+  }
+
+  if (options.showNotifications === true) {
+    candidates.push({
+      id: 'action:open_notifications',
+      category: 'actions',
+      title: labels?.openNotifications || 'Inbox › History',
+      subtitle: '',
+      badge: '',
+      tone: 'accent',
+      iconKey: 'notifications',
+      actionId: 'open_notifications',
+      keywords: ['notifications', 'alerts', 'briefing', 'silent', 'held', 'history', 'inbox', '通知', '提醒', '记录', '收件箱', '通知センター', '履歴']
     });
   }
 

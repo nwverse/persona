@@ -12,6 +12,8 @@ registerHooks({
       return { url: 'persona-todo:repository', shortCircuit: true };
     if (specifier === '../platform/HubTransport' && context.parentURL?.endsWith('/TodoWorkspace.ets'))
       return { url: 'persona-todo:transport', shortCircuit: true };
+    if (specifier === '../core/TodoScopeFilter' && context.parentURL?.endsWith('/TodoWorkspace.ets'))
+      return { url: new URL('../core/TodoScopeFilter.ts', context.parentURL).href, shortCircuit: true };
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.'))
       return { url: new URL(specifier + '.ets', context.parentURL).href, shortCircuit: true };
     return next(specifier, context);
@@ -228,7 +230,8 @@ test('Got It files an eligible phone row immediately, preserves its list fields 
     assert.equal(method,'DELETE');return {todo:{id:'report'}};
   };
   const first=workspace.markSeen(workspace.items[0]);
-  assert.equal(section(),'done');
+  // #21726: Got It moves an unsupervised seen finished task to Check and close ('check'), still open.
+  assert.equal(section(),'check');
   assert.equal(await workspace.markSeen(workspace.items[0]),false);
   const undo=workspace.undoSeen();
   gate.resolve();

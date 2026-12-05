@@ -10,7 +10,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
+	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -47,6 +49,7 @@ type fleetBook struct {
 	mu               sync.Mutex
 	interactions     map[string]*pending
 	admissions       map[string]*interactionAdmission
+	cardBurst        *cardburst.Tracker
 	seen             map[[2]string]time.Time            // (machine, session) -> when the user last looked at it
 	seenLoaded       bool                               // seen holds the table's times (loadSeen succeeded once)
 	engagement       map[[2]string]db.SessionEngagement // (machine, session) -> user opens & messages (#18806)
@@ -159,6 +162,10 @@ type fleetBook struct {
 	pins   *assistantwire.Pins
 	// pins are the hub's, as fleet.pins handed them over last (nil: not yet).
 
+	deletedMu  sync.RWMutex
+	hubDeleted map[string]map[string]time.Time
+	// hubDeleted are the hub's sessions.deleted notes by machine → conversation id → deleted_at (#21216).
+
 	askMu sync.Mutex
 	asked map[string]*askedOne // the assistant's own questions and cards on the phone (by interaction id)
 	// preparedEnded: when each prepared approval's card last left the pending map (under mu). A snapshot taken before
@@ -166,8 +173,8 @@ type fleetBook struct {
 	// (reconcilePhoneAsks, #21671).
 	preparedEnded map[string]time.Time
 
-	// reanswered: the "Change answer" messages sent to agents, by interaction and answers (fleet_delegate.go): each goes once.
-	reanswered map[string]bool
+	// reanswered: "Change answer" deliveries reserved or sent, by interaction and answers (fleet_delegate.go): each goes once.
+	reanswered reanswerReservations
 
 	undelivered heldActs // answers the manager's own Action did not take yet
 
@@ -182,6 +189,7 @@ type fleetBook struct {
 	follows  map[[2]string]bool // the conversations the channels follow (fleet_follow.go)
 	// unsettled: follows the devices did not take (fleet_follow.go): the next follow asks them again
 	unsettled map[[2]string]bool
+	mcpOps    mcpdedup.Deduper
 }
 
 // fleetReport is what the session lists are decorated with from the assistant's snapshot.
@@ -431,7 +439,7 @@ func agentState(sess proto.Session, seenAt time.Time) string {
 		return proto.StateWorking
 	case proto.StatusDone:
 		// The transcript stops changing when the turn ends, so updated_at is when it finished.
-		if !seenAt.IsZero() && !seenAt.Before(sess.UpdatedAt.Add(-2*time.Second)) {
+		if seenFinishedTurn(sess.UpdatedAt, seenAt) {
 			return proto.StateIdle
 		}
 		return proto.StateUnread
@@ -441,6 +449,25 @@ func agentState(sess proto.Session, seenAt time.Time) string {
 		return proto.StateOffline
 	}
 	return proto.StateUnknown
+}
+
+func seenFinishedTurn(updated, seen time.Time) bool {
+	return !seen.IsZero() && !seen.Before(updated.Add(-2*time.Second))
+}
+
+// A pending card can outlive its turn. Inspect the node's reply before the primary
+// needs-you state masks its turn error. A blocked tool may still carry earlier text.
+func (s *Service) pendingUnseenResult(sess *proto.Session, quiet map[string]quietMark) bool {
+	if sess.PendingInteractions == 0 || sess.Status != proto.StatusDone || sess.UpdatedAt.IsZero() ||
+		seenFinishedTurn(sess.UpdatedAt, sess.SeenAt) || sess.Starting || sess.StartError != "" ||
+		sess.StartErrorCode != "" || sess.TurnErrorCode != "" || strings.TrimSpace(assistantwire.FinishedText(*sess)) == "" {
+		return false
+	}
+	if mark, ok := quiet[sess.SessionID]; ok && mark.holds(*sess) {
+		return false
+	}
+	return assistantwire.NormalFinish(*sess) && backgroundState(proto.StateUnread, *sess) == proto.StateUnread &&
+		!(sess.Assistant && s.quietRuns.holds(*sess))
 }
 
 // backgroundState is an agent's state once its background work counts (#2228): a Claude whose turn ended while its

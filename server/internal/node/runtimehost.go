@@ -55,6 +55,7 @@ type RuntimeHost struct {
 	leaseDisconnectGrace time.Duration                   // zero: runtimeLeaseDisconnectGrace (tests shorten it)
 	pendingReleases      map[string]*pendingLeaseRelease // runtime id -> deferred disconnect release while same instance may reconnect
 	closed               bool                            // Listen context ended; no new deferred timers are armed
+	hubGate              hubGate                         // when the hub went away, for mcp.call to wait out a switch (runtimehost_hubwait.go)
 
 	// The daemons it dials (daemons.go), by id: their ids are reserved against runtimes on the socket.
 	dmu        sync.Mutex
@@ -123,6 +124,7 @@ func (rh *RuntimeHost) attach(n *Node) {
 		rh.reg.clearAssistantPIDs()
 	}
 	rh.node = n
+	rh.hubGate.upLocked()
 	rh.hubSeq++
 	rh.hubEpoch++
 	seq, epoch := rh.hubSeq, rh.hubEpoch
@@ -146,6 +148,7 @@ func (rh *RuntimeHost) detach(n *Node) {
 		rh.gp = gp
 	}
 	rh.node = nil
+	rh.hubGate.downLocked(time.Now())
 	rh.hubSeq++
 	seq, epoch := rh.hubSeq, rh.hubEpoch
 	rh.reg.clearAssistantPIDs()
@@ -517,7 +520,7 @@ func (rh *RuntimeHost) serveConn(ctx context.Context, c io.ReadWriteCloser, daem
 	defer c.Close()
 	peer := rpc.New("r", c)
 	peer.TrackReplies = true
-	peer.Cancels = map[string]bool{"session.start": true}
+	peer.Cancels = map[string]bool{"session.start": true, "session.items": true, "session.item": true, "session.image": true}
 	pid := 0
 	var procID osproc.ProcIdentity
 	if nc, ok := c.(net.Conn); ok {
@@ -806,11 +809,13 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 		// runtime with caps.modes; resume: a runtime with caps.resume that is the machine's engine is asked to take
 		// sessions over (runtimecontrol.go). workspaces: runtime.workspaces is kept and, for a runtime with
 		// caps.workspaces that is the machine's engine, listed as its catalog and asked to make worktrees
-		// (runtimeworkspaces.go). codex_claims: hello's codex_claims name Codex app-server instances the node leaves
+		// (runtimeworkspaces.go). runtime_pools: a runtime on the socket's runtime.pools is kept and sent with the metrics
+		// (runtime_pools.go); a daemon's pools are another computer's.
+		// codex_claims: hello's codex_claims name Codex app-server instances the node leaves
 		// to the runtime (codex_instance_claims.go), a runtime on the socket's only.
 		features := []string{"prefer_running", "resume_argv", "handover", "transcript", "launchers", "start_params", "modes", "resume", "codex_thread", "unlisted_transcripts", "workspaces", "usage", "session_live"}
 		if !h.isDaemon() {
-			features = append(features, "usage_windows", "leader_tools", "supervision_policy", "a2a_mcp", "remote_agent", "memory_tools", "codex_claims", "input")
+			features = append(features, "usage_windows", "leader_tools", "supervision_policy", "a2a_mcp", "remote_agent", "memory_tools", "codex_claims", "input", "runtime_pools")
 			if hello.Caps.Assistant {
 				features = append(features, "assistant_pids")
 				if hello.Caps.AssistantEnvironment && !hello.Caps.RemoteAgent {
@@ -925,7 +930,9 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 			})
 		}
 		if h.isDaemon() {
-			res.Tools = slices.DeleteFunc(res.Tools, func(tool proto.Tool) bool { return !assistantwire.IsA2ATool(tool.Name) })
+			res.Tools = slices.DeleteFunc(res.Tools, func(tool proto.Tool) bool {
+				return !assistantwire.IsA2ATool(tool.Name) && tool.Name != assistantwire.ExpandEventTool
+			})
 		}
 		if res.Tools == nil {
 			res.Tools = []proto.Tool{}
@@ -934,25 +941,32 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 			Tools []proto.Tool `json:"tools"`
 		}{res.Tools}, nil
 	case "mcp.call":
-		n := rh.current()
-		if n == nil || n.peer == nil {
-			return proto.TextResult("Persona hub is not connected", true), nil
-		}
 		var p struct {
 			Name      string          `json:"name"`
 			Args      json.RawMessage `json:"args"`
 			SessionID string          `json:"session_id"`
 			Assistant bool            `json:"assistant"`
+			OpID      string          `json:"op_id"` // the caller's; one is made when it sends none
 		}
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, fmt.Errorf("bad mcp.call: %w", err)
 		}
+		// A hub that went away moments ago is switching (a planned restart or a slot switch): the call waits for the
+		// next one instead of failing at once (awaitHub). Nothing was sent yet, so it cannot run twice.
+		n := rh.awaitHub(ctx)
+		if n == nil || n.peer == nil {
+			return proto.TextResult("Persona hub is not connected", true), nil
+		}
+		p.OpID = mcpOpID(p.OpID)
 		p.Name = compat.MCPToolIdentity(p.Name)
-		if h.isDaemon() && !assistantwire.IsA2ATool(p.Name) {
+		if h.isDaemon() && !assistantwire.IsA2ATool(p.Name) && p.Name != assistantwire.ExpandEventTool {
 			return nil, errUnsupportedForDaemons("non-A2A tools")
 		}
 		// As the assistant only for one of the assistant's conversations that this runtime runs.
 		owned := rh.reg.owns(h, p.SessionID)
+		if p.Name == assistantwire.ExpandEventTool && (!owned || p.SessionID == "") {
+			return proto.TextResult(verifiedSessionRequiredMsg(p.Name), true), nil
+		}
 		assistant := p.Assistant && h.assistant() && owned && n.isAssistantSession(p.SessionID)
 		guestTools := n.guestOf(p.SessionID)
 		isGuest := p.SessionID != "" && guestTools != nil
@@ -992,7 +1006,11 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 		if isGuest {
 			mcpSID = n.guestMCPSessionID(p.SessionID)
 		}
-		params := map[string]any{"name": p.Name, "args": p.Args, "session_id": mcpSID, "assistant": assistant, "guest": isGuest}
+		params := map[string]any{"name": p.Name, "args": p.Args, "session_id": mcpSID, "assistant": assistant, "guest": isGuest,
+			"op_id": p.OpID}
+		if p.Name == assistantwire.ExpandEventTool {
+			params["verified_event_caller"] = true
+		}
 		if p.SessionID != "" && !owned {
 			params["visibility_unattributed"] = true
 		}
@@ -1063,6 +1081,15 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 		}
 		if json.Unmarshal(params, &p) == nil && p.SessionID != "" {
 			rh.reg.settleCompaction(h, p.SessionID, p.Error)
+		}
+		return
+	}
+	if event == "runtime.pools" { // its worker pools' limit and occupancy (runtime_pools.go)
+		var p struct {
+			Pools []runtimePoolReport `json:"pools"`
+		}
+		if !h.isDaemon() && json.Unmarshal(params, &p) == nil {
+			h.setPools(cleanRuntimePools(p.Pools))
 		}
 		return
 	}

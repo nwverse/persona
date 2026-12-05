@@ -124,9 +124,9 @@ private fun NeedsYouAutoOpenEffect(isMain: Boolean, state: AssistantTrayState, n
     }
 }
 
-/** Only policy-valid one-shot approvals are eligible; drafts and field-bearing permissions never are. */
+/** Only policy-valid one-shot approvals are eligible; drafts, field-bearing, and sender-choice permissions never are. */
 internal fun trayApproval(request: Interaction, session: Session?): Resolution? {
-    if (session?.canApprove != true || request.needsFieldValues) return null
+    if (session?.canApprove != true || request.blocksQuickAllow) return null
     val action = when (request.kind) {
         "permission" -> AnswerAction.Allow
         "plan" -> AnswerAction.ApproveEdits
@@ -336,7 +336,7 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
     val heldLoading by host.tasks.heldPushesLoading.collectAsStateWithLifecycle()
     val heldFailed by host.tasks.heldPushesFailed.collectAsStateWithLifecycle()
     val feed = feeds[host.conversation].orEmpty()
-    val showHeldEntry = main != null && main == host.conversation && lnModeEnabled
+    val showHeldEntry = main != null && main == host.conversation && lnModeEnabled == true
     var p2Open by remember { mutableStateOf(false) }
     val runningOverviewState = rememberRunningOverviewUiState()
     val parkedTrayState = remember { ParkedTrayUiState() }
