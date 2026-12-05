@@ -1884,6 +1884,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if c.HubFeatures != nil || c.MachineID != "" {
 			n.hubPersonaContracts.Store(c.HubFeatures != nil && slices.Contains(*c.HubFeatures, nodeproto.PersonaContracts))
 			n.hubMCPWait.Store(c.HubFeatures != nil && slices.Contains(*c.HubFeatures, nodeproto.MCPWait))
+			// Node startup wrote the dual legacy mcp.json before the handshake. Once the capability snapshot is
+			// known, narrow (or restore) just that shared file so a herdr resume or the Paseo bridge that reads it
+			// before the next startOnce sees the same namespace policy as the --allowedTools lists. A write
+			// failure is logged and never blocks applying the configuration.
+			if err := n.writeAgentMCPConfig(); err != nil {
+				n.logf("write agent mcp config after hub features: %v", err)
+			}
 		}
 		if c.ManagerFeatures != nil || c.MachineID != "" {
 			n.managerOwnerLines.Store(c.ManagerFeatures != nil && slices.Contains(*c.ManagerFeatures, assistantwire.ManagerFeatureOwnerLines))

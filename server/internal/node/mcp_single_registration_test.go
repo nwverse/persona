@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -260,6 +261,83 @@ func TestAgentStartBoundaryNegotiatesSingleNamespace(t *testing.T) {
 	servers := readMCPServers(t, filepath.Join(n.dir, "mcp.json"))
 	if len(servers) != 1 || servers["persona"] == nil || servers[compat.MCPServer] != nil {
 		t.Fatalf("start boundary mcp.json = %v, want exactly persona", servers)
+	}
+}
+
+// TestConfigureHubFeaturesNarrowsSharedMCPConfig covers the lifecycle closure: node startup writes the dual file
+// before the hub handshake, but the node.configure push carrying persona_contracts_v1 must narrow the shared
+// mcp.json on disk by itself (so a herdr resume or the Paseo bridge reading the file before the next startOnce
+// sees the single namespace). A later empty feature list (old hub reconnect) restores the dual file.
+func TestConfigureHubFeaturesNarrowsSharedMCPConfig(t *testing.T) {
+	n, home := testNode(t)
+	n.dir = filepath.Join(home, ".persona")
+	n.bin = filepath.Join(home, "personad")
+	if err := os.MkdirAll(n.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.writeClaudeConfig(); err != nil {
+		t.Fatal(err)
+	}
+	if servers := readMCPServers(t, n.agentMCPConfig()); len(servers) != 2 {
+		t.Fatalf("startup default before the handshake must be dual, got %v", servers)
+	}
+
+	if _, err := nodeCall(t, n, "node.configure", map[string]any{
+		"machine_id":   "computer-test",
+		"hub_features": []string{nodeproto.PersonaContracts},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !n.hubSupportsPersonaContracts() {
+		t.Fatal("the contracts snapshot was not stored")
+	}
+	servers := readMCPServers(t, n.agentMCPConfig())
+	if len(servers) != 1 || servers["persona"] == nil || servers[compat.MCPServer] != nil {
+		t.Fatalf("configure with persona_contracts_v1 must narrow mcp.json to persona, got %v", servers)
+	}
+
+	if _, err := nodeCall(t, n, "node.configure", map[string]any{
+		"machine_id":   "computer-test",
+		"hub_features": []string{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n.hubSupportsPersonaContracts() {
+		t.Fatal("an empty feature list must clear the contracts snapshot")
+	}
+	servers = readMCPServers(t, n.agentMCPConfig())
+	if len(servers) != 2 || servers["persona"] == nil || servers[compat.MCPServer] == nil {
+		t.Fatalf("an old-hub configuration must restore the dual mcp.json, got %v", servers)
+	}
+}
+
+// TestHerdrResumeCommandAlignsMCPConfigWithSnapshot covers the resume entry: building herdr's resume_argv through
+// claudeResumeArgv (which constructs the --mcp-config/--allowedTools line in herdrresume.go) must refresh the
+// shared mcp.json from the same snapshot, so the resumed Agent's file and permission list are both the single
+// persona namespace.
+func TestHerdrResumeCommandAlignsMCPConfigWithSnapshot(t *testing.T) {
+	n, home := testNode(t)
+	n.dir = filepath.Join(home, ".persona")
+	n.bin = filepath.Join(home, "personad")
+	n.hubPersonaContracts.Store(true)
+
+	argv, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "claude"}, sidA)
+	if !ok {
+		t.Fatal("claudeResumeArgv refused the resume command")
+	}
+	cmd := strings.Join(argv, " ")
+
+	servers := readMCPServers(t, n.agentMCPConfig())
+	if len(servers) != 1 || servers["persona"] == nil || servers[compat.MCPServer] != nil {
+		t.Fatalf("the resume builder must narrow the shared mcp.json to persona, got %v", servers)
+	}
+	for _, tool := range assistantwire.AgentOwnTools {
+		if !strings.Contains(cmd, "mcp__persona__"+tool) {
+			t.Errorf("resume command missing canonical rule mcp__persona__%s:\n%s", tool, cmd)
+		}
+		if strings.Contains(cmd, "mcp__"+compat.MCPServer+"__") {
+			t.Errorf("resume command must not carry legacy namespace rules:\n%s", cmd)
+		}
 	}
 }
 

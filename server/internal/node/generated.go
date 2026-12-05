@@ -173,13 +173,13 @@ func agentMCPGeneratedFile(bin, dir string, legacy bool) (generatedFile, error) 
 }
 
 // writeAgentMCPConfig rewrites only the shared mcp.json from the node's current hub-capability snapshot. Every
-// Claude Agent start calls it at the start boundary, immediately before building the command line whose
-// --allowedTools reads the same snapshot (agentAllowedToolsWith): the file Claude Code loads and the permission
-// list then agree on one namespace policy. It deliberately does not rewrite the reusable settings, hooks or the
-// skills plugin, which node startup (writeClaudeConfig) and doctor own. A Node without a directory is a test-only
-// construct and has no shared file to write.
+// Claude Agent start and resume command builds call it at the command boundary, so the file Claude Code loads and
+// the permission list in the same command line then agree on one namespace policy; the hub-feature configuration
+// handler also calls it when the snapshot arrives. It deliberately does not rewrite the reusable settings, hooks
+// or the skills plugin, which node startup (writeClaudeConfig) and doctor own. A Node without an absolute
+// directory is a test-only command-line fixture and has no shared file to write.
 func (n *Node) writeAgentMCPConfig() error {
-	if n.dir == "" {
+	if n.dir == "" || !filepath.IsAbs(n.dir) {
 		return nil
 	}
 	f, err := agentMCPGeneratedFile(n.bin, n.dir, !n.hubSupportsPersonaContracts())
