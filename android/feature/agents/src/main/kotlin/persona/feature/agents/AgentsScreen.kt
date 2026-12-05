@@ -57,6 +57,7 @@ import persona.feature.chat.CodexTakeoverDialogs
 import persona.feature.chat.codexTakeoverMenuActions
 import persona.feature.chat.rememberCodexTakeoverCoordinator
 import kotlinx.coroutines.delay
+import java.time.Clock
 import java.time.Instant
 
 private const val AGENTS_PREFETCH_ROWS = 6
@@ -136,6 +137,7 @@ internal fun AgentsScreen(
     cardRequests: CardOpenRequests = AgentsCardOpen,
     sidebar: AgentsSidebarLayout? = null,
     providedListState: androidx.compose.foundation.lazy.LazyListState? = null,
+    clock: Clock = Clock.systemUTC(),
 ) {
     val latestPage by model.page.collectAsStateWithLifecycle()
     val listState = providedListState ?: rememberLazyListState()
@@ -203,9 +205,9 @@ internal fun AgentsScreen(
     var confirmRead by overlays.confirmRead
     var pickingTodoForSpace by overlays.pickingTodoForSpace
     val todos by (model.tasks?.todos ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsStateWithLifecycle()
-    val sessionsByKey = remember(page.sessions) { page.sessions.associateBy { it.key } }
+    val sessionsByKey = AgentsSessionsByKey(page)
     // Visible (post-local-seen, pre-foldRows) sessions, so rows can tell whether a parent is Unread only via folded sides (#13524).
-    val visibleSessions = remember(page.sessions, page.preferences) { page.sessions.map { it.listSession(page.preferences).session } }
+    val visibleSessions = VisibleAgentSessions(page)
     val visibleSessionsByKey = remember(visibleSessions) { visibleSessions.associateBy { it.key } }
     // By To-do only when the hub has to-dos, as iOS offers it (`DevGrouping.offered(supportsTodos:)`, #4338 A5).
     val todosSupported by (model.tasks?.todosSupported ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsStateWithLifecycle()
@@ -242,13 +244,13 @@ internal fun AgentsScreen(
     val requestsInMenu = PersonaTheme.style == AppStyle.Glass
     val requestDetailState = remember(model) { mutableStateOf<Interaction?>(null) }
     var requestDetail by requestDetailState
-    val nowState = remember { mutableStateOf(Instant.now()) }
+    val nowState = remember(clock) { mutableStateOf(clock.instant()) }
     val now by nowState
     AgentsScreenEffects(model, navigator, creationModel, creation, newAgentState, historyMachineState, historySessionState,
         cardRequests, everyRequest, allRequestsState, requestDetailState, nowState, page.machines, connection, feedback, toast,
-        archives, archiveState, showArchives, notice)
+        archives, archiveState, showArchives, notice, clock)
     val nameWithGroup = stringResource(R.string.agents_machine_with_group)
-    val names = remember(page.machines, groups, nameWithGroup) { groups.machineNames(page.machines, nameWithGroup) }
+    val names = AgentMachineNames(page, groups, nameWithGroup)
     val requests = remember(pending, page.sessions, page.preferences, page.settings, operations.sessions) {
         visibleAgentRequests(pending, page.sessions.map { it.listSession(page.preferences).session }, page.preferences.mutes, page.settings)
             .filter { operations.sessions[it.sessionKey]?.closed != true }
@@ -277,13 +279,11 @@ internal fun AgentsScreen(
         needsYouBadgeRows(actionableRows, sessionsByKey, AgentPreferences()).size
     }
     val quickCounts = page.list.counts + (AgentQuickFilter.NeedsYou to countedNeedsYou)
-    val messagesBySession = remember(outbox) { outbox.groupBy { it.session } }
+    val messagesBySession = AgentMessagesBySession(outbox)
     // Each row's own card (the one that came first) and how many it has, as on the space page (#3964).
-    val requestCards = remember(pending) { pending.firstBySession() }
-    val cardCounts = remember(pending) { pending.distinctBy { it.id }.groupingBy { it.homeKey }.eachCount() }
-    val unknownRequests = remember(pending, delivery) {
-        pending.filter { delivery[it.id] == RequestDelivery.Unknown }.map { it.sessionKey }.toSet()
-    }
+    val requestCards = AgentRequestCards(pending)
+    val cardCounts = AgentCardCounts(pending)
+    val unknownRequests = UnknownAgentRequests(pending, delivery)
     /** Whether a request can be answered now: through its own group's connection when there are several groups. */
     fun reachable(request: Interaction) = groups.stateFor(request.machineId, connection) == ConnectionState.Online
     fun open(session: SessionKey, openSubagents: Boolean = false) {
@@ -398,58 +398,36 @@ internal fun AgentsScreen(
     }
     // In the list the space menu also opens the space page; the space page itself puts it in its bar.
     val spaceMenu: @Composable (AgentSpace, Boolean) -> Unit = { space, inList ->
-        val session = space.members.first().session
+        val terminal = space.terminalSession
+        val session = terminal ?: space.members.first().session.copy(spaceName = space.name)
         // Mark all as read: the finished ones nobody has seen, Just finished ones too (#9786)
         val markAll = markAllSeenBatch(space.members)
         // A whole project on a to-do (#1616, iOS SpaceTodoMenu): only a herdr space the hub can name, on a hub that knows projects.
-        val todoSpace = session.todoSpaceName?.takeIf { model.tasks?.spacesSupported == true }
+        val todoSpace = terminal?.todoSpaceName?.takeIf { model.tasks?.spacesSupported == true }
         val linked = todoSpace?.let { todos.forSpace(session.machineId, it) }
         // An Orca space is its worktree: New worktree… from it, as the web's space menu (#17054).
-        val worktreeAction = worktrees?.let { w -> w.targetOf(space.members.map { it.session })?.let { w.newWorktreeAction(it) } }
+        val worktreeAction = worktrees?.let { w -> w.targetOf(space.members.map { it.session }.filter { it.projectGroupId() != null })?.let { w.newWorktreeAction(it) } }
         AgentSpaceMenu(session, space.preferenceKey in page.preferences.pins.spaces, space.preferenceKey in page.preferences.mutes.spaces,
             operations.busy, onPin = { model.spacePin(session) }, onMute = { model.spaceMute(session) },
             onRename = { operationDialog = AgentOperationDialog.RenameSpace(session) },
             onMarkRead = markAll.takeIf { it.unread.isNotEmpty() }?.let { batch -> { confirmRead = batch } },
-            onOpen = if (inList) ({ navigator.navigate(SpaceRoute(space.id, space.name)) }) else null, compact = inList,
+            onOpen = if (inList && terminal != null) ({ navigator.navigate(SpaceRoute(space.id, space.name)) }) else null, compact = inList,
             todo = todoSpace?.let { name ->
                 SpaceTodoActions(linked != null, onLink = { pickingTodoForSpace = session.machineId to name },
                     onUnlink = linked?.let { todo -> { model.unlinkSpace(todo.id, session.machineId, name) } })
             }, extra = listOfNotNull(worktreeAction))
     }
-    // A repository header's long press on Glass (iOS `repoMenu`): the actions of the one space its agents are in and its
-    // to-do; agents in several spaces, Mark all as read.
-    val repoActions: @Composable (AgentListGroup) -> List<JAction> = { repo ->
-        val space = page.spacesById[repo.id]
-        val actions = if (space != null) {
-            val session = space.members.first().session
-            val markAll = markAllSeenBatch(space.members)
-            val todoSpace = session.todoSpaceName?.takeIf { model.tasks?.spacesSupported == true }
-            val linked = todoSpace?.let { todos.forSpace(session.machineId, it) }
-            agentSpaceActions(session, space.preferenceKey in page.preferences.pins.spaces, space.preferenceKey in page.preferences.mutes.spaces,
-                operations.busy, onPin = { model.spacePin(session) }, onMute = { model.spaceMute(session) },
-                onRename = { operationDialog = AgentOperationDialog.RenameSpace(session) },
-                onMarkRead = markAll.takeIf { it.unread.isNotEmpty() }?.let { batch -> { confirmRead = batch } },
-                onOpen = { navigator.navigate(SpaceRoute(space.id, space.name)) },
-                todo = todoSpace?.let { name ->
-                    SpaceTodoActions(linked != null, onLink = { pickingTodoForSpace = session.machineId to name },
-                        onUnlink = linked?.let { todo -> { model.unlinkSpace(todo.id, session.machineId, name) } })
-                }) + listOfNotNull(linked?.let { todo ->
-                    JAction(stringResource(R.string.agents_flag_space_todo, todo.title), PersonaIcons.todo,
-                        onClick = { navigator.navigate(persona.core.navigation.TodoDetailRoute(todo.id)) })
-                })
-        } else {
-            val markAll = markAllSeenBatch(repo.rows + page.list.groups.filter { it.under == repo.id }.flatMap { it.rows })
-            listOfNotNull(JAction(stringResource(R.string.agents_mark_all_read), PhIcons.Check, onClick = { confirmRead = markAll })
-                .takeIf { markAll.unread.isNotEmpty() })
-        }
-        // A repository drawn as one Orca worktree carries that worktree's actions (#17054).
-        val worktree = worktrees?.let { w -> w.targetOf(repo.rows.map { it.session })?.let { w.menuActions(it, section = true) } }
-        actions + listOfNotNull(workspaceCopyPathAction(repo.workspace)) + worktree.orEmpty()
-    }
-    // Why that worktree's actions are off, under the repository's actions.
-    val repoNote: @Composable (AgentListGroup) -> String? = { repo ->
-        worktrees?.let { w -> w.targetOf(repo.rows.map { it.session })?.let { w.note(it) } }
-    }
+    val repositoryMenus = AgentsRepositoryMenus(
+        page = page,
+        todos = todos,
+        model = model,
+        navigator = navigator,
+        worktrees = worktrees,
+        busy = operations.busy,
+        onConfirmRead = { confirmRead = it },
+        onOperationDialog = { operationDialog = it },
+        onPickTodoSpace = { pickingTodoForSpace = it },
+    )
     // "By machine" shows a herdr tab's agents as a group (#2320), as the web's sidebar; the other groupings list one agent a row
     val tabs = page.preferences.grouping == AgentGrouping.MachineSpace
     var expandedTasks by remember { mutableStateOf(emptySet<String>()) }
@@ -499,10 +477,8 @@ internal fun AgentsScreen(
     // Rows outside the tree name their computer while the list mixes computers, By To-do's their host while it mixes
     // hosts (iOS `rowMachine`, `mixedHosts`; #4338 A9). By Machine's sections are the computers, so rows omit the name
     // (iOS `rowMachine` skips `.machine`).
-    val mixesComputers = remember(page.list, page.settings.machineFilter, page.preferences.grouping) {
-        page.preferences.grouping != AgentGrouping.Machine && page.list.mixesComputers(page.settings.machineFilter)
-    }
-    val showHost = remember(page.list, page.preferences.grouping) { page.preferences.grouping == AgentGrouping.Todo && page.list.mixesHosts() }
+    val mixesComputers = AgentsMixComputers(page)
+    val showHost = AgentsShowHost(page)
     val spacesById = page.spacesById
     val detail = LocalDetailKey.current
     val selectedEntry = if (sidebar == null || detail == null) null else remember(tree, detail) {
@@ -512,7 +488,7 @@ internal fun AgentsScreen(
             else -> false
         } }?.key
     }
-    val repoSlots = remember(tree, repoTree) { if (repoTree) repoCardSlots(tree) else emptyMap() }
+    val repoSlots = AgentRepoSlots(tree, repoTree)
 
     val working = page.list.counts[AgentQuickFilter.Working] ?: 0
     val unread = page.list.counts[AgentQuickFilter.Unread] ?: 0
@@ -531,18 +507,10 @@ internal fun AgentsScreen(
         1 -> stringResource(R.string.agents_subtitle_one, parts[0])
         else -> stringResource(R.string.agents_subtitle_two, parts[0], parts[1])
     }
-    val searchPull = remember(listState, homeChrome) {
-        object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {
-            override fun onPreScroll(available: androidx.compose.ui.geometry.Offset,
-                source: androidx.compose.ui.input.nestedscroll.NestedScrollSource): androidx.compose.ui.geometry.Offset {
-                if (homeChrome && available.y > 0 && !listState.canScrollBackward) searchVisible = true
-                return androidx.compose.ui.geometry.Offset.Zero
-            }
-        }
-    }
+    val searchPull = AgentsSearchPull(listState, homeChrome) { searchVisible = true }
     val listContent: LazyListScope.() -> Unit = {
-            val tapScope = ListTapLazyScope(this, listTapMotion, listState, page.tapEpoch)
-            with(tapScope) {
+        val tapScope = ListTapLazyScope(this, listTapMotion, listState, page.tapEpoch)
+        with(tapScope) {
             if (sidebar == null) item("search") {
                 val settings by model.listSettings.collectAsStateWithLifecycle()
                 androidx.compose.animation.AnimatedVisibility(!homeChrome || searchVisible || settings.query.isNotBlank()) {
@@ -701,6 +669,12 @@ internal fun AgentsScreen(
             if (!requestsInMenu && page.preferences.range != AgentRange.History) item("request-history") {
                 JRow(stringResource(R.string.agents_requests_history), onClick = { allRequests = true })
             }
+            if (page.settings.quick == AgentQuickFilter.Unread && page.list.agentIntroducedUnreadCount > 0) item("agent-introduced-unread") {
+                AgentIntroducedUnreadBanner(page.list.agentIntroducedUnreadCount, page.list.hiddenAgentIntroducedUnreadCount,
+                    page.preferences.agentIntroducedUnreadSupportedHubs.isNotEmpty(), page.preferences.agentIntroducedUnreadHintDismissed,
+                    page.settings.revealAgentIntroducedUnread, model::toggleRevealAgentIntroducedUnread, model::enableHideAgentIntroducedUnread,
+                    model::dismissAgentIntroducedUnreadHint)
+            }
             if (page.settings.quick == AgentQuickFilter.Unread && page.list.unreadShown.isNotEmpty()) item("mark-read") {
                 // The same set iOS counts and marks: the list's unread ids, whichever groups (or none) draw them.
                 val markAll = remember(page.list, page.sessions) {
@@ -778,7 +752,7 @@ internal fun AgentsScreen(
                     }
                     is TreeGroupEntry -> item(entry.key, contentType = if (entry.space) "space" else "section") {
                         val group = entry.group
-                        LaunchedEffect(entry.key, page.pagination.counts.revision, page.settings.query, page.settings.quick, page.settings.grouping) {
+                        LaunchedEffect(entry.key, page.pagination.counts.revision, page.settings.query, page.settings.quick, page.settings.grouping, group.projectCountGroupId) {
                             model.countGroup(group)
                         }
                         val space = spacesById[group.id]
@@ -789,16 +763,16 @@ internal fun AgentsScreen(
                         if (slot != null && group.isIdleRepository) {
                             // A row of its computer's Idle Repositories (iOS `QuietSpaceRow`, #4338 A8); the long press keeps
                             // what its card's header offered.
-                            val actions = repoActions(group)
+                            val actions = repositoryMenus.actions(group)
                             var sheet by remember { mutableStateOf(false) }
                             val line = idleRepoLine(group)
                             AgentIdleRepoRow(groupTitle, line.agents, line.tabs, relativeTime(agentResources(), line.updatedAt, now),
                                 group.folded, { model.fold(group) }, Modifier.repoCard(slot.first, slot.last, spaced = false),
                                 onLongClick = if (actions.isEmpty()) null else ({ sheet = true }),
                                 actionsLabel = stringResource(R.string.agents_repo_actions))
-                            if (sheet) JActionSheet(actions, { sheet = false }, title = groupTitle, note = repoNote(group))
+                            if (sheet) JActionSheet(actions, { sheet = false }, title = groupTitle, note = repositoryMenus.note(group))
                         } else if (slot != null && group.repo == RepoLevel.Repository) {
-                            val actions = repoActions(group)
+                            val actions = repositoryMenus.actions(group)
                             var sheet by remember { mutableStateOf(false) }
                             AgentRepoHeader(groupTitle, group.folded, { model.fold(group) }, Modifier.repoCard(slot.first, slot.last),
                                 onLongClick = if (actions.isEmpty()) null else ({ sheet = true }),
@@ -806,7 +780,7 @@ internal fun AgentsScreen(
                                 main = group.worktree?.main == true,
                                 offline = group.worktree?.offline == true,
                                 pinned = group.worktree?.pinned == true)
-                            if (sheet) JActionSheet(actions, { sheet = false }, title = groupTitle, note = repoNote(group))
+                            if (sheet) JActionSheet(actions, { sheet = false }, title = groupTitle, note = repositoryMenus.note(group))
                         } else if (slot != null && group.repo != null) {
                             val line = group.worktree
                             // An Orca worktree's long press is its actions (#17054, the web's worktree menu).
@@ -836,7 +810,7 @@ internal fun AgentsScreen(
                                 if (space != null && space.preferenceKey in page.preferences.pins.spaces) add(RowFlag(stringResource(R.string.agents_flag_space_pinned), PhIcons.PushPin))
                                 if (space != null && space.preferenceKey in page.preferences.mutes.spaces) add(RowFlag(stringResource(R.string.agents_flag_space_muted), PhIcons.Prohibit))
                                 // iOS TodoSpaceTag: the project is on a to-do.
-                                space?.members?.first()?.session?.let { s -> s.todoSpaceName?.let { name -> todos.forSpace(s.machineId, name) } }
+                                space?.terminalSession?.let { s -> s.todoSpaceName?.let { name -> todos.forSpace(s.machineId, name) } }
                                     ?.let { todo -> add(RowFlag(stringResource(R.string.agents_flag_space_todo, todo.title), PhIcons.ListChecks)) }
                             }, menu = {
                                 if (project != null && creationModel != null && connection == ConnectionState.Online &&
@@ -846,7 +820,7 @@ internal fun AgentsScreen(
                                         onClick = { newSession(project = project) })
                                 }
                                 if (group.workspace != null) {
-                                    val actions = repoActions(group)
+                                    val actions = repositoryMenus.actions(group)
                                     var sheet by remember { mutableStateOf(false) }
                                     if (actions.isNotEmpty()) {
                                         HeadingAction(PersonaIcons.moreMenu, stringResource(R.string.agents_repo_actions), { sheet = true })
@@ -862,7 +836,7 @@ internal fun AgentsScreen(
                                 }
                                 if (space != null) spaceMenu(space, true)
                             }, icon = group.repo?.icon, kind = group.repo?.kind ?: stringResource(R.string.agents_kind_space),
-                            qualifier = project?.qualifier)
+                            qualifier = group.projectFolder?.qualifier)
                         else if (group.id.startsWith("todo/") && group.id != TodoNoneGroup && group.id != TodoManualGroup) {
                             // "By to-do" as iOS (#4338 A5): the to-do's title, its agents' count in the to-do's state, and
                             // the arrow to the to-do.
@@ -1045,26 +1019,24 @@ internal fun AgentsScreen(
                 }
                 sidebar.footer()
             }
-        } else JListPage(
+        } else AgentsListPage(
             title = if (connection == ConnectionState.Online) names[page.settings.machineFilter] ?: "Agents" else connection.title,
             // The list holds text fields (search, a password card's password, #1581): it ends above the keyboard so the
             // focused one scrolls into view; the root leaves keyboard padding to each page (#867).
-            modifier = Modifier.imePadding().then(Modifier.nestedScroll(searchPull)),
+            modifier = Modifier.imePadding().nestedScroll(searchPull),
             state = listState,
-            scrollEdgeStyle = ScrollEdgeStyle.Gradient,
-            summary = summary, subtitle = subtitle, greet = true, largeTitle = LocalHomeChrome.current == null,
-            titleBusy = connection in setOf(ConnectionState.Connecting, ConnectionState.Updating),
-            onTitleClick = if (connection != ConnectionState.Online) connectionDetails else ({ menu = true }), refreshing = refreshing, onRefresh = model::refresh,
-            listScroll = listTapScroll(listTapMotion),
-            actions = {
-                if (LocalHomeChrome.current == null) JIconButton(PhIcons.ListChecks, stringResource(R.string.agents_action_todos), { navigator.navigate(persona.core.navigation.TodosRoute) })
-                JIconButton(if (homeChrome) PhIcons.NotePencil else PhIcons.Plus, stringResource(R.string.agents_action_new_session), { newSession() },
-                    expandOnHomePress = optionsInSelectedTab)
-                if (LocalHomeChrome.current == null) JIconButton(PhIcons.SlidersHorizontal, stringResource(R.string.agents_action_list_settings), { menu = true })
-                // On the compact Glass home the selected tab opens list settings. While offline the tab explains the connection.
-                else if (!optionsInSelectedTab) JIconButton(PersonaIcons.moreMenu, stringResource(R.string.agents_action_list_settings), { menu = true },
-                    expandOnHomePress = false)
-            },
+            summary = summary,
+            subtitle = subtitle,
+            connection = connection,
+            connectionDetails = connectionDetails,
+            onMenu = { menu = true },
+            refreshing = refreshing,
+            onRefresh = model::refresh,
+            listTapMotion = listTapMotion,
+            navigator = navigator,
+            homeChrome = homeChrome,
+            optionsInSelectedTab = optionsInSelectedTab,
+            newSession = ::newSession,
             content = listContent,
         )
         Column(
@@ -1088,6 +1060,155 @@ internal fun AgentsScreen(
     OrcaWorktreeDialogs(worktrees)
 }
 
+@Composable
+private fun AgentRepoSlots(tree: List<AgentTreeEntry>, repoTree: Boolean) = remember(tree, repoTree) {
+    if (repoTree) repoCardSlots(tree) else emptyMap()
+}
+
+@Composable
+private fun AgentMachineNames(page: AgentsPageState, groups: List<persona.core.contracts.api.HubGroupInfo>, nameWithGroup: String) =
+    remember(page.machines, groups, nameWithGroup) { groups.machineNames(page.machines, nameWithGroup) }
+
+@Composable
+private fun AgentsMixComputers(page: AgentsPageState) = remember(page.list, page.settings.machineFilter, page.preferences.grouping) {
+    page.preferences.grouping != AgentGrouping.Machine && page.list.mixesComputers(page.settings.machineFilter)
+}
+
+@Composable
+private fun AgentsShowHost(page: AgentsPageState) = remember(page.list, page.preferences.grouping) {
+    page.preferences.grouping == AgentGrouping.Todo && page.list.mixesHosts()
+}
+
+@Composable
+private fun AgentsSessionsByKey(page: AgentsPageState) = remember(page.sessions) { page.sessions.associateBy { it.key } }
+
+@Composable
+private fun VisibleAgentSessions(page: AgentsPageState) = remember(page.sessions, page.preferences) {
+    page.sessions.map { it.listSession(page.preferences).session }
+}
+
+@Composable
+private fun AgentMessagesBySession(outbox: List<OutboxMessage>) = remember(outbox) { outbox.groupBy { it.session } }
+
+@Composable
+private fun AgentRequestCards(pending: List<Interaction>) = remember(pending) { pending.firstBySession() }
+
+@Composable
+private fun AgentCardCounts(pending: List<Interaction>) = remember(pending) {
+    pending.distinctBy { it.id }.groupingBy { it.homeKey }.eachCount()
+}
+
+@Composable
+private fun UnknownAgentRequests(pending: List<Interaction>, delivery: Map<String, RequestDelivery>) = remember(pending, delivery) {
+    pending.filter { delivery[it.id] == RequestDelivery.Unknown }.map { it.sessionKey }.toSet()
+}
+
+private class AgentsRepositoryMenus(
+    val actions: @Composable (AgentListGroup) -> List<JAction>,
+    val note: @Composable (AgentListGroup) -> String?,
+)
+
+@Composable
+private fun AgentsRepositoryMenus(
+    page: AgentsPageState,
+    todos: List<Todo>,
+    model: AgentsViewModel,
+    navigator: Navigator,
+    worktrees: OrcaWorktreeActions?,
+    busy: Boolean,
+    onConfirmRead: (MarkAllSeenBatch) -> Unit,
+    onOperationDialog: (AgentOperationDialog) -> Unit,
+    onPickTodoSpace: (Pair<String, String>) -> Unit,
+): AgentsRepositoryMenus {
+    // A repository header's long press on Glass (iOS `repoMenu`): the actions of the one space its agents are in and its
+    // to-do; agents in several spaces, Mark all as read.
+    val actions: @Composable (AgentListGroup) -> List<JAction> = { repo ->
+        val space = page.spacesById[repo.id]
+        val actions = if (space != null) {
+            val session = space.members.first().session
+            val markAll = markAllSeenBatch(space.members)
+            val todoSpace = session.todoSpaceName?.takeIf { model.tasks?.spacesSupported == true }
+            val linked = todoSpace?.let { todos.forSpace(session.machineId, it) }
+            agentSpaceActions(session, space.preferenceKey in page.preferences.pins.spaces, space.preferenceKey in page.preferences.mutes.spaces,
+                busy, onPin = { model.spacePin(session) }, onMute = { model.spaceMute(session) },
+                onRename = { onOperationDialog(AgentOperationDialog.RenameSpace(session)) },
+                onMarkRead = markAll.takeIf { it.unread.isNotEmpty() }?.let { batch -> { onConfirmRead(batch) } },
+                onOpen = { navigator.navigate(SpaceRoute(space.id, space.name)) },
+                todo = todoSpace?.let { name ->
+                    SpaceTodoActions(linked != null, onLink = { onPickTodoSpace(session.machineId to name) },
+                        onUnlink = linked?.let { todo -> { model.unlinkSpace(todo.id, session.machineId, name) } })
+                }) + listOfNotNull(linked?.let { todo ->
+                    JAction(stringResource(R.string.agents_flag_space_todo, todo.title), PersonaIcons.todo,
+                        onClick = { navigator.navigate(persona.core.navigation.TodoDetailRoute(todo.id)) })
+                })
+        } else {
+            val markAll = markAllSeenBatch(repo.rows + page.list.groups.filter { it.under == repo.id }.flatMap { it.rows })
+            listOfNotNull(JAction(stringResource(R.string.agents_mark_all_read), PhIcons.Check, onClick = { onConfirmRead(markAll) })
+                .takeIf { markAll.unread.isNotEmpty() })
+        }
+        // A repository drawn as one Orca worktree carries that worktree's actions (#17054).
+        val worktree = worktrees?.let { w -> w.targetOf(repo.rows.map { it.session })?.let { w.menuActions(it, section = true) } }
+        actions + listOfNotNull(workspaceCopyPathAction(repo.workspace)) + worktree.orEmpty()
+    }
+    // Why that worktree's actions are off, under the repository's actions.
+    val note: @Composable (AgentListGroup) -> String? = { repo ->
+        worktrees?.let { w -> w.targetOf(repo.rows.map { it.session })?.let { w.note(it) } }
+    }
+    return remember(actions, note) { AgentsRepositoryMenus(actions, note) }
+}
+
+@Composable
+private fun AgentsSearchPull(listState: LazyListState, homeChrome: Boolean, onReveal: () -> Unit) = remember(listState, homeChrome) {
+    object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {
+        override fun onPreScroll(available: androidx.compose.ui.geometry.Offset,
+            source: androidx.compose.ui.input.nestedscroll.NestedScrollSource): androidx.compose.ui.geometry.Offset {
+            if (homeChrome && available.y > 0 && !listState.canScrollBackward) onReveal()
+            return androidx.compose.ui.geometry.Offset.Zero
+        }
+    }
+}
+
+@Composable
+private fun AgentsListPage(
+    title: String,
+    modifier: Modifier,
+    state: LazyListState,
+    summary: String,
+    subtitle: String?,
+    connection: ConnectionState,
+    connectionDetails: () -> Unit,
+    onMenu: () -> Unit,
+    refreshing: Boolean,
+    onRefresh: () -> Unit,
+    listTapMotion: ListTapMotion,
+    navigator: Navigator,
+    homeChrome: Boolean,
+    optionsInSelectedTab: Boolean,
+    newSession: () -> Unit,
+    content: LazyListScope.() -> Unit,
+) {
+    JListPage(
+        title = title,
+        modifier = modifier,
+        state = state,
+        scrollEdgeStyle = ScrollEdgeStyle.Gradient,
+        summary = summary, subtitle = subtitle, greet = true, largeTitle = LocalHomeChrome.current == null,
+        titleBusy = connection in setOf(ConnectionState.Connecting, ConnectionState.Updating),
+        onTitleClick = if (connection != ConnectionState.Online) connectionDetails else onMenu,
+        refreshing = refreshing, onRefresh = onRefresh,
+        listScroll = listTapScroll(listTapMotion),
+        actions = {
+            if (LocalHomeChrome.current == null) JIconButton(PhIcons.ListChecks, stringResource(R.string.agents_action_todos), { navigator.navigate(persona.core.navigation.TodosRoute) })
+            JIconButton(if (homeChrome) PhIcons.NotePencil else PhIcons.Plus, stringResource(R.string.agents_action_new_session), newSession,
+                expandOnHomePress = optionsInSelectedTab)
+            if (LocalHomeChrome.current == null) JIconButton(PhIcons.SlidersHorizontal, stringResource(R.string.agents_action_list_settings), onMenu)
+            // On the compact Glass home the selected tab opens list settings. While offline the tab explains the connection.
+            else if (!optionsInSelectedTab) JIconButton(PersonaIcons.moreMenu, stringResource(R.string.agents_action_list_settings), onMenu,
+                expandOnHomePress = false)
+        },
+        content = content,
+    )
+}
 
 /** The list settings sheet (⋯): search, the computer, archives, range, grouping, sort, display, folding and the pages
  * behind it. Drawn by [AgentsOverlaysHost] while [menuState] is up. */
@@ -1103,8 +1224,14 @@ internal fun AgentsListSettingsMenu(
     var searchVisible by searchVisibleState
     var allRequests by allRequestsState
     val glassRows = PersonaTheme.style == AppStyle.Glass
+    val compareHost = persona.feature.agents.compareruns.LocalCompareRunsHost.current
+    val compareGroups = compareHost?.store?.groups?.collectAsStateWithLifecycle()?.value.orEmpty()
     AgentsListSettingsSheet {
         JActionSheet(buildList {
+        if (compareGroups.isNotEmpty()) {
+            add(JAction(stringResource(R.string.agents_compare_menu_action), PersonaIcons.pullRequest,
+                onClick = { navigator.navigate(CompareRunsRoute(compareGroups.first().id)) }))
+        }
         if (homeChrome) {
             add(JAction(stringResource(R.string.agents_action_search), PhIcons.MagnifyingGlass, onClick = sidebar?.onSearch ?: { searchVisible = true }))
             add(JAction(stringResource(R.string.agents_chip_all_machines), PhIcons.Desktop,
@@ -1476,6 +1603,12 @@ internal fun AgentSessionMenuItems(
 ): List<JAction> {
     val copy = rememberCopy()
     val session = row.session
+    val compareHost = persona.feature.agents.compareruns.LocalCompareRunsHost.current
+    val compareGroups = compareHost?.store?.groups?.collectAsStateWithLifecycle()?.value.orEmpty()
+    val compareGroup = remember(compareGroups, session) {
+        persona.core.domain.compareruns.groupOfSession(compareGroups, session)
+    }
+    val openCompare = persona.feature.agents.compareruns.LocalCompareRunsOpen.current
     return buildList {
         if (pinned || !nested) add(JAction(stringResource(if (pinned) R.string.agents_action_unpin else R.string.agents_action_pin), PhIcons.PushPin, enabled = !busy, onClick = onPin))
         if (onInterrupt != null && (row.state == AgentState.Working || row.state == AgentState.NeedsYou) && session.canInterrupt)
@@ -1509,6 +1642,10 @@ internal fun AgentSessionMenuItems(
         session.resumeCommand()?.let { command -> add(JAction(stringResource(R.string.agents_action_copy_resume), onClick = { copy(command, null) })) }
         if (takeoverActions.isNotEmpty()) addAll(takeoverActions)
         add(JAction(stringResource(R.string.agents_action_copy_directory), enabled = session.cwd.isNotBlank(), onClick = { copy(session.cwd, null) }))
+        if (compareGroup != null && openCompare != null) {
+            add(JAction(stringResource(R.string.agents_compare_menu_action), PersonaIcons.pullRequest,
+                onClick = { openCompare(compareGroup.id) }))
+        }
         add(JAction(stringResource(R.string.agents_action_open_session), onClick = onOpen))
         // Its pane quits, or a runtime's session ends where its node says it can (#6294).
         if (session.isLive && session.canClose) add(JAction(stringResource(R.string.agents_action_close_agent), destructive = true, enabled = !busy, onClick = onClose))
@@ -1576,10 +1713,12 @@ private val AgentQuickFilter.label: String @Composable get() = stringResource(wh
 internal val AgentSort.label: String @Composable get() = stringResource(when (this) {
     AgentSort.State -> R.string.agents_sort_state
     AgentSort.Updated -> R.string.agents_sort_updated
+    AgentSort.Structural -> R.string.agents_sort_structural
 })
 internal val AgentSort.icon get() = when (this) {
     AgentSort.State -> PhIcons.FunnelSimple
     AgentSort.Updated -> PhIcons.Clock
+    AgentSort.Structural -> PersonaIcons.fixedOrder
 }
 internal val AgentRange.label: String @Composable get() = stringResource(when (this) {
     AgentRange.Running -> R.string.agents_range_running
@@ -1620,10 +1759,22 @@ internal fun StateDot(state: AgentState, breathe: Boolean = false) {
     JStatusMark(state.designStatus, animated = breathe)
 }
 
-/** The space shown for each group heading: the herdr space itself, or the one space a repository's sessions are all in. */
+/** The space menu for each heading: the By Project group, or the one terminal space a repository's sessions share. */
 internal fun spacesByGroup(list: AgentListResult, grouping: AgentGrouping, spaces: List<AgentSpace>): Map<String, AgentSpace> =
     when (grouping) {
-        AgentGrouping.MachineSpace -> spaces.associateBy { it.id }
+        AgentGrouping.MachineSpace -> {
+            val terminals = spaces.filter { it.terminalSession != null }.associateBy { it.id }
+            list.groups.filter { it.id != "pinned" }.mapNotNull { group ->
+                val loose = group.rows.filter { it.session.projectGroupId() == null }
+                val terminal = terminals[group.id]
+                val space = when {
+                    terminal != null -> if (loose.isEmpty()) terminal else terminal.copy(members = terminal.members + loose)
+                    loose.isNotEmpty() && loose.size == group.rows.size -> AgentSpace(group.id, group.title.shown, loose)
+                    else -> return@mapNotNull null
+                }
+                group.id to space
+            }.toMap()
+        }
         // A repository whose sessions are all in one herdr space (the usual case) takes that space's marks and ⋯ (iOS).
         AgentGrouping.Repo -> {
             val byId = spaces.associateBy { it.id }

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -6,22 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func dbTodoDoneEdit(done bool) db.TodoEdit {
-	return db.TodoEdit{Done: &done}
-}
-
-func pendingParentCloseout(s *Service, parentID string) (superviseSignal, bool) {
-	b := &s.supervise
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	g, ok := b.pending[(superviseSignal{Todo: parentID, Kind: sigParentCloseout}).id()]
-	return g, ok
-}
 
 func TestGoldenParentCloseoutWakeLanguages(t *testing.T) {
 	children := []prompts.ParentCloseoutChild{
@@ -123,7 +113,7 @@ func TestParentCloseoutHooksAndPartialCompletion(t *testing.T) {
 			if !ok {
 				t.Fatal("completing last part_of child did not queue sigParentCloseout")
 			}
-			if !g.urgent() || !supervisionBatchImmediate(g) {
+			if !g.immediate() {
 				t.Fatalf("sigParentCloseout should be urgent and batch-immediate: %+v", g)
 			}
 
@@ -132,7 +122,7 @@ func TestParentCloseoutHooksAndPartialCompletion(t *testing.T) {
 				t.Fatal("parent to-do was silently auto-completed")
 			}
 
-			sendPendingPRConflicts(s)
+			sendPendingPRConflicts(t, s)
 			notices := sendsToConversation(f, "conv1")
 			if len(notices) != 1 {
 				t.Fatalf("got %d notices to main, want 1: %q", len(notices), notices)
@@ -242,7 +232,7 @@ func TestParentCloseoutRoutingAndPersonalTodoBoundary(t *testing.T) {
 		if _, err := s.editTodo(ctx, child.ID, dbTodoDoneEdit(true)); err != nil {
 			t.Fatal(err)
 		}
-		sendPendingPRConflicts(s)
+		sendPendingPRConflicts(t, s)
 		if got := sendsToConversation(f, "lead1"); len(got) != 1 || !strings.Contains(got[0], "signal="+sigParentCloseout) {
 			t.Fatalf("leader did not receive parent_closeout wake: %q", got)
 		}
@@ -271,7 +261,7 @@ func TestParentCloseoutRoutingAndPersonalTodoBoundary(t *testing.T) {
 			t.Fatal("plain personal parent to-do was silently auto-completed")
 		}
 
-		sendPendingPRConflicts(s)
+		sendPendingPRConflicts(t, s)
 		notices := sendsToConversation(f, "conv1")
 		if len(notices) != 1 {
 			t.Fatalf("main did not receive personal parent closeout wake: %q", notices)
@@ -296,20 +286,17 @@ func TestParentCloseoutIdempotentAcrossSweepsAndRestart(t *testing.T) {
 	if _, err := s1.editTodo(ctx, c1.ID, dbTodoDoneEdit(true)); err != nil {
 		t.Fatal(err)
 	}
-	sendPendingPRConflicts(s1)
+	sendPendingPRConflicts(t, s1)
 	if got := sendsToConversation(f1, "conv1"); len(got) != 1 || !strings.Contains(got[0], "signal="+sigParentCloseout) {
 		t.Fatalf("expected 1 parent_closeout wake, got %q", got)
 	}
 
-	// Verify durable wake marker was persisted to the store.
-	markers := map[string]parentCloseoutWakeMarker{}
-	if found, err := st.Setting(ctx, parentCloseoutWakesKey, &markers); err != nil || !found || markers[parent.ID].Key == "" {
-		t.Fatalf("expected persisted parent_closeout_wakes marker: found=%v err=%v markers=%+v", found, err, markers)
-	}
+	key := wakeDeliveryKey(superviseSignal{Todo: parent.ID, Kind: sigParentCloseout, Key: parentCloseoutKey(parent, []Todo{c1})})
+	requireTodoDeliveryState(t, s1, key, todoruntime.Acked())
 
 	// Repeated sweep on the same service must not duplicate.
 	s1.sweepParentCloseout(ctx)
-	sendPendingPRConflicts(s1)
+	sendPendingPRConflicts(t, s1)
 	if got := sendsToConversation(f1, "conv1"); len(got) != 1 {
 		t.Fatalf("repeated sweep duplicated parent_closeout wake: %d", len(got))
 	}
@@ -326,7 +313,7 @@ func TestParentCloseoutIdempotentAcrossSweepsAndRestart(t *testing.T) {
 	}
 	s2.todos.mu.Unlock()
 	s2.sweepParentCloseout(ctx)
-	sendPendingPRConflicts(s2)
+	sendPendingPRConflicts(t, s2)
 	if got := sendsToConversation(f2, "conv1"); len(got) != 0 {
 		t.Fatalf("restarted service re-emitted duplicate parent_closeout wake: %q", got)
 	}
@@ -336,21 +323,18 @@ func TestParentCloseoutIdempotentAcrossSweepsAndRestart(t *testing.T) {
 	if _, err := s2.editTodo(ctx, c2.ID, dbTodoDoneEdit(true)); err != nil {
 		t.Fatal(err)
 	}
-	sendPendingPRConflicts(s2)
+	sendPendingPRConflicts(t, s2)
 	if got := sendsToConversation(f2, "conv1"); len(got) != 1 || !strings.Contains(got[0], c2.Title) {
 		t.Fatalf("new completed child set did not trigger fresh parent_closeout wake: %q", got)
 	}
 
-	// Closing and reopening parent resets the persisted marker so a subsequent sweep can wake if needed.
+	// Closing the parent retires future wakeups for this child set.
 	if _, err := s2.editTodo(ctx, parent.ID, dbTodoDoneEdit(true)); err != nil {
 		t.Fatal(err)
 	}
-	s2.pruneParentCloseoutWakes(ctx)
-	markers = map[string]parentCloseoutWakeMarker{}
-	if _, err := st.Setting(ctx, parentCloseoutWakesKey, &markers); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := markers[parent.ID]; ok {
-		t.Fatalf("closed parent marker was not pruned: %+v", markers)
+	s2.sweepParentCloseout(ctx)
+	sendPendingPRConflicts(t, s2)
+	if got := sendsToConversation(f2, "conv1"); len(got) != 1 {
+		t.Fatalf("closed parent woke again: %q", got)
 	}
 }

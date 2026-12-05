@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -61,6 +63,7 @@ func TestUserCheckRecoversMissingPassAsk(t *testing.T) {
 }
 
 func TestUserCheckReopenRollsBackWithLedgerFailure(t *testing.T) {
+	freshDatabases(t) // adds a trigger that refuses a write
 	for _, path := range []string{"edit", "reopen"} {
 		t.Run(path, func(t *testing.T) {
 			ctx := t.Context()
@@ -207,9 +210,9 @@ func TestUserCheckPassWaitsForItsOwnRound(t *testing.T) {
 	}
 }
 
-func (d *userCheckPassStore) ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *db.TodoSupervisionRow, notice *db.FeedRow, guard func() error) (*db.TodoRow, bool, error) {
+func (d *userCheckPassStore) ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *db.TodoSupervisionRow, notice *db.FeedRow, expected db.TodoReviewGuard, guard func() error) (*db.TodoRow, bool, error) {
 	d.closeCalls.Add(1)
-	return d.DB.ReviewTodo(ctx, id, reason, accepted, at, ledger, notice, guard)
+	return d.DB.ReviewTodo(ctx, id, reason, accepted, at, ledger, notice, expected, guard)
 }
 
 func (d *userCheckPassStore) PutTodoSupervision(ctx context.Context, row db.TodoSupervisionRow) error {

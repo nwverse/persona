@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -28,106 +30,6 @@ import (
 
 // The cards the manager makes itself: a TUI dialog read off the screen (fleet_ix_screen.go), the Codex cards a node
 // lists (fleet_ix_codex.go), a plan answered in the terminal (fleet_ix_terminal.go). Moved from the hub's tests with them.
-
-// Screens with a dialog the manager can read (screen.ParseDialog). Raw node UI
-// questions run before Assistant setup; permission fixtures explicitly require the owner.
-const (
-	pickModel    = "  Pick a model\n\n› 1. gpt-6\n  2. gpt-6-mini\n\n  Press enter to confirm or esc to go back\n"
-	pickEffort   = "  Pick a reasoning level\n\n› 1. low\n  2. high\n\n  Press enter to confirm or esc to go back\n"
-	dialogScreen = "────────────────────\n Do you want to proceed?\n ❯ 1. Yes\n   2. Type something.\n   3. No\n"
-)
-
-// cardNode is a node that shows a screen (session.screen) and takes Codex answers (codex.answer). Like a current
-// node it says the revision of the dialog on the screen it gives (dialog_rev), unless dialogRev says otherwise: ""
-// is a node from before #5538 that says none, anything else the revision a node of another build parses.
-type cardNode struct {
-	mu        sync.Mutex
-	answers   []map[string]any
-	err       error
-	screen    string
-	dialogRev *string
-	keysErr   error // what session.keys answers
-}
-
-func (c *cardNode) setScreen(s string) {
-	c.mu.Lock()
-	c.screen = s
-	c.mu.Unlock()
-}
-
-// newCardFleet is a manager whose machine "mac" has a cardNode.
-func newCardFleet(t *testing.T, store bool) (*fleetTest, *cardNode) {
-	t.Helper()
-	ft := newFleetTestNoStore(t)
-	if store {
-		ft = newFleetTest(t)
-	}
-	setSettings(t, ft.s, func(v *Settings) { v.Main = "" }) // raw node UI protocol, before Assistant setup
-	c := &cardNode{}
-	ft.d.mu.Lock()
-	ft.d.machines["mac"].call = func(method string, params json.RawMessage) (any, error) {
-		var p map[string]any
-		_ = json.Unmarshal(params, &p)
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		switch method {
-		case "session.screen":
-			if c.screen == "node-error" {
-				return nil, errNode
-			}
-			res := map[string]any{"text": c.screen}
-			if c.dialogRev != nil {
-				if *c.dialogRev != "" {
-					res["dialog_rev"] = *c.dialogRev
-				}
-			} else if d := screen.ParseDialog(c.screen); d != nil && p["lines"] == float64(screen.DialogLines) {
-				res["dialog_rev"] = d.Rev
-			}
-			return res, nil
-		case "session.keys":
-			if c.keysErr != nil {
-				return nil, c.keysErr
-			}
-		case "codex.answer":
-			c.answers = append(c.answers, p)
-			if c.err != nil {
-				return nil, c.err
-			}
-			return map[string]any{"ok": true}, nil
-		}
-		return map[string]any{}, nil
-	}
-	ft.d.mu.Unlock()
-	return ft, c
-}
-
-func pendingIDs(s *Service) map[string]string {
-	out := map[string]string{}
-	for _, ix := range s.pendingInteractions() {
-		out[ix.ID] = ix.Kind
-	}
-	return out
-}
-
-// waitCards waits up to d for n interactions and says how long it took.
-func waitCards(s *Service, n int, d time.Duration) (map[string]string, time.Duration) {
-	start := time.Now()
-	for len(pendingIDs(s)) < n && time.Since(start) < d {
-		time.Sleep(10 * time.Millisecond)
-	}
-	return pendingIDs(s), time.Since(start)
-}
-
-func blockSession(ft *fleetTest, sess proto.Session) {
-	sess.Status = proto.StatusBlocked
-	ft.d.setSessions("mac", []proto.Session{sess})
-	ft.s.syncScreenInteractions("mac", []proto.Session{sess})
-}
-
-func listCodex(s *Service, ixs ...proto.Interaction) {
-	b, _ := json.Marshal(map[string]any{"interactions": ixs})
-	s.syncCodexInteractions("mac", b)
-}
 
 // endedCards records the cards the channels are told are over, for a test to ask about.
 func endedCards(s *Service) func(id string) bool {
@@ -162,6 +64,7 @@ func TestScreenCardWaitsOnlyForHooks(t *testing.T) {
 		{"started by Persona", proto.Session{SessionID: "s1", Agent: "claude", StartedByPersona: true}, false, 1400 * time.Millisecond, 3 * time.Second},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			productionWait(t, &screenCardHookWait)
 			ft, n := newCardFleet(t, false)
 			n.setScreen(pickModel)
 			if c.event {
@@ -177,6 +80,8 @@ func TestScreenCardWaitsOnlyForHooks(t *testing.T) {
 }
 
 func TestScreenCardWait(t *testing.T) {
+	productionWait(t, &screenCardCodexWait)
+	productionWait(t, &screenCardHookWait)
 	claude, codex := proto.Session{Agent: "claude"}, proto.Session{Agent: "codex"}
 	if screenCardWait(claude, false) != 0 || screenCardWait(claude, true) != 1500*time.Millisecond ||
 		screenCardWait(codex, false) != 3*time.Second {
@@ -447,13 +352,7 @@ func noDialogPlaceholder(t *testing.T, screenText string, poll, window time.Dura
 // A card made while its dialog is not drawn yet goes to the apps but does not ring (#4450: it used to ring twice).
 func TestScreenCardWithoutDialogShowsWithoutAPush(t *testing.T) {
 	ft, n := noDialogPlaceholder(t, "  ✢ Percolating… (running PreToolUse hooks… 1/2 · 3s)\n", 20*time.Millisecond, 600*time.Millisecond)
-	told := ""
-	for _, params := range ft.toldOf(assistantwire.EventFleetInteraction) {
-		told += string(params)
-	}
-	if !strings.Contains(told, `"id":"scr_mac_s1"`) {
-		t.Fatal("the placeholder was not put on the apps")
-	}
+	ft.waitShown("scr_mac_s1", 2*time.Second)
 	// Persona Link's summary lists it, but notifies only the real card, which the phone is pushed for.
 	summary := func() link.Attention {
 		agents, ixs, told := ft.s.fleetInputs()
@@ -770,15 +669,17 @@ func TestNoScreenCardWithoutATerminal(t *testing.T) {
 	n.setScreen(pickModel)
 	runtime := proto.Session{SessionID: "session-dsh", Status: proto.StatusBlocked, Agent: "dsh", SourceKind: proto.SourceRuntime,
 		Capabilities: &proto.SessionCapabilities{Read: true, Send: true, Approve: true}}
-	ft.d.setSessions("mac", []proto.Session{runtime})
-	ft.s.syncScreenInteractions("mac", []proto.Session{runtime})
+	appServer := proto.Session{SessionID: "session-codex", Status: proto.StatusBlocked, Agent: "codex", SourceKind: "codex_app_server",
+		Capabilities: &proto.SessionCapabilities{Read: true, Send: true, Approve: true}}
+	ft.d.setSessions("mac", []proto.Session{runtime, appServer})
+	ft.s.syncScreenInteractions("mac", []proto.Session{runtime, appServer})
 	time.Sleep(500 * time.Millisecond)
 	if got := pendingIDs(ft.s); len(got) != 0 {
 		t.Fatalf("a screen card for a session without a terminal: %v", got)
 	}
 	terminal := proto.Session{SessionID: "s1", Status: proto.StatusBlocked}
-	ft.d.setSessions("mac", []proto.Session{runtime, terminal})
-	ft.s.syncScreenInteractions("mac", []proto.Session{runtime, terminal})
+	ft.d.setSessions("mac", []proto.Session{runtime, appServer, terminal})
+	ft.s.syncScreenInteractions("mac", []proto.Session{runtime, appServer, terminal})
 	got, _ := waitCards(ft.s, 1, 5*time.Second)
 	if len(got) != 1 || got["scr_mac_s1_"+screen.ParseDialog(pickModel).Rev] != proto.IxScreen {
 		t.Fatalf("want one screen card, for the terminal session: %v", got)
@@ -844,6 +745,69 @@ func TestScreenCardRebuiltAfterPromptChanged(t *testing.T) {
 	}
 	if got, _ := waitCards(ft.s, 1, 5*time.Second); len(got) != 1 || got["scr_mac_s1_"+second] != proto.IxScreen {
 		t.Fatalf("after prompt_changed: %v", got)
+	}
+}
+
+func TestCodexScreenCardDoesNotReopenAfterReadOnly(t *testing.T) {
+	shortScreenQuiet(t, 0)
+	ft, n := newCardFleet(t, true)
+	s := ft.s
+	n.setScreen("  Update available\n\n› 1. Update now\n  2. Skip\n  3. Skip until next version\n\n  enter continue · esc skip\n")
+	n.keysErr = &rpc.Error{Code: "codex_read_only", Data: json.RawMessage(`{"delivered":"none"}`)}
+	row := proto.Session{
+		SessionID: "s1", Agent: "codex", Status: proto.StatusBlocked, PaneID: "w1:p1",
+		Capabilities: &proto.SessionCapabilities{Read: true, Send: true, Terminal: true},
+	}
+	ft.d.setSessions("mac", []proto.Session{row})
+	s.createScreenInteraction("mac", row)
+	id := onlyCard(t, s)
+	ended := endedCards(s)
+	keysStarted := make(chan struct{})
+	waitForReply, reply := context.WithCancel(t.Context())
+	defer reply()
+	ft.d.mu.Lock()
+	call := ft.d.machines["mac"].call
+	ft.d.machines["mac"].call = func(method string, params json.RawMessage) (any, error) {
+		if method == "session.keys" {
+			close(keysStarted)
+			<-waitForReply.Done()
+		}
+		return call(method, params)
+	}
+	ft.d.mu.Unlock()
+	answer := make(chan error, 1)
+	go func() { answer <- s.resolve(id, proto.Resolution{Option: "2"}) }()
+	select {
+	case <-keysStarted:
+	case err := <-answer:
+		t.Fatalf("answer did not reach session.keys: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("no session.keys call")
+	}
+	s.createScreenInteraction("mac", row)
+	if got := pendingIDs(s); len(got) != 0 {
+		t.Errorf("the dialog reopened while the answer was in flight: %v", got)
+	}
+	reply()
+	var refused *rpc.Error
+	if err := <-answer; !errors.As(err, &refused) || refused.Code != "codex_read_only" {
+		t.Fatalf("the caller should see the node's refusal: %v", err)
+	}
+	if !ended(id) || len(pendingIDs(s)) != 0 {
+		t.Fatalf("the failed card was not withdrawn: %v", pendingIDs(s))
+	}
+	status, _, err := ft.st.InteractionOutcome(t.Context(), id)
+	if err != nil || status != "failed" {
+		t.Fatalf("history should record delivery failure: status=%q, error=%v", status, err)
+	}
+	s.createScreenInteraction("mac", row) // same blocked pane and dialog on the next snapshot
+	if got := pendingIDs(s); len(got) != 0 {
+		t.Fatalf("the permanently refused dialog reopened: %v", got)
+	}
+	n.setScreen(pickModel)
+	s.createScreenInteraction("mac", row)
+	if next := onlyCard(t, s); next == id {
+		t.Fatalf("the next dialog reused the refused card %q", id)
 	}
 }
 
@@ -1199,38 +1163,6 @@ func TestPlanCallFinishedRequiresTheMatchingToolResult(t *testing.T) {
 	if !planCallFinished(proto.Interaction{CreatedAt: at}, valid) {
 		t.Fatal("an ended, rejected call must not leave an approval card")
 	}
-}
-
-// planFleet is a manager whose machine's node reads its transcript pages with read.
-func planFleet(t *testing.T, store bool, read func(int) ([]proto.Item, bool, error)) *fleetTest {
-	t.Helper()
-	ft := newFleetTestNoStore(t)
-	if store {
-		ft = newFleetTest(t)
-	}
-	ft.d.mu.Lock()
-	ft.d.machines["mac"].call = func(method string, params json.RawMessage) (any, error) {
-		if method != "session.items" {
-			return nil, fmt.Errorf("unexpected %s", method)
-		}
-		var p struct {
-			Before int `json:"before_seq"`
-		}
-		_ = json.Unmarshal(params, &p)
-		items, more, err := read(p.Before)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"items": items, "has_more": more}, nil
-	}
-	ft.d.mu.Unlock()
-	return ft
-}
-
-func putPending(s *Service, p *pending) {
-	s.fleet.mu.Lock()
-	s.ixMapLocked()[p.ix.ID] = p
-	s.fleet.mu.Unlock()
 }
 
 func TestTerminalDismissalHistoryNamesTerminal(t *testing.T) {
@@ -1807,12 +1739,6 @@ func TestCodexEndedPrunedOnItsOwn(t *testing.T) {
 	if old || !fresh {
 		t.Fatalf("pruned wrong: old kept %v, new kept %v", old, fresh)
 	}
-}
-
-// shortScreenUpgrade has s's screen cards made without a dialog look again every 50 ms for a second
-// (upgradeScreenCard). Call it before s gets a session list: each loop reads it as it starts.
-func shortScreenUpgrade(s *Service) {
-	s.fleet.upgradeEvery, s.fleet.upgradeFor = 50*time.Millisecond, time.Second
 }
 
 // shortScreenQuiet makes screenAnsweredQuiet short for a test, and waits its look after the quiet time out before the

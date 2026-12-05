@@ -391,6 +391,80 @@ class MainWatchTests(unittest.TestCase):
         with mock.patch("main_watch.gh_json", return_value={"comments": [old, abandoned, mine]}):
             self.assertFalse(self.watch.claim_conflict(123, branch))
 
+    def test_claim_conflict_ignores_expired_claims_and_honors_progress_renewal(self):
+        branch = "fix/123-main-" + self.head[:12] + "-abc"
+        stale = {
+            "id": "IC_stale",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "body": "Claim: stale\nAgent: yes (other / fix/123-old)",
+            "author": {"login": "other-worker"},
+        }
+        mine = {
+            "id": "IC_mine",
+            "url": "https://github.com/owner/repository/issues/123#issuecomment-999111",
+            "createdAt": "2026-01-03T06:00:00Z",
+            "body": "Claim: mine\nAgent: yes (test-machine / " + branch + ")",
+            "author": {"login": "me"},
+        }
+        with mock.patch("main_watch.gh_json", return_value={"comments": [stale, mine]}):
+            self.assertFalse(self.watch.claim_conflict(123, branch))
+
+        renewed = {
+            "id": "IC_prog",
+            "createdAt": "2026-01-03T05:00:00Z",
+            "body": "Progress: still working",
+            "author": {"login": "other-worker"},
+        }
+        with mock.patch("main_watch.gh_json", return_value={"comments": [stale, renewed, mine]}):
+            self.assertTrue(self.watch.claim_conflict(123, branch))
+
+    def test_claim_conflict_ignores_own_machine_claim_from_previous_main_head(self):
+        old_branch = "fix/123-main-000000000000-abc"
+        new_branch = "fix/123-main-" + self.head[:12] + "-abc"
+        comments = [
+            {
+                "id": "IC_old_self",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "body": "Claim: previous head\nAgent: yes (test-machine / " + old_branch + ")",
+                "author": {"login": "maintainer"},
+            },
+            {
+                "id": "IC_new_self",
+                "createdAt": "2026-01-01T01:00:00Z",
+                "body": "Claim: newer head\nAgent: yes (test-machine / " + new_branch + ")",
+                "author": {"login": "maintainer"},
+            },
+        ]
+        with mock.patch("main_watch.gh_json", return_value={"comments": comments}):
+            self.assertFalse(self.watch.claim_conflict(123, new_branch))
+
+    def test_claim_conflict_withdraws_graphql_comment_using_url_rest_id(self):
+        branch = "fix/123-main-" + self.head[:12] + "-abc"
+        comments = [
+            {
+                "id": "IC_kwDO_other",
+                "url": "https://github.com/owner/repository/issues/123#issuecomment-7336000001",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "body": "Claim: first\nAgent: yes (other / fix/123-other)",
+                "author": {"login": "first-worker"},
+            },
+            {
+                "id": "IC_kwDO_mine",
+                "url": "https://github.com/owner/repository/issues/123#issuecomment-7336000002",
+                "createdAt": "2026-01-01T00:00:05Z",
+                "body": "Claim: second\nAgent: yes (test-machine / " + branch + ")",
+                "author": {"login": "second-worker"},
+            },
+        ]
+        self.watch.config["publish"] = True
+        with mock.patch("main_watch.gh_json", return_value={"comments": comments}), \
+                mock.patch("main_watch.run") as remove:
+            self.assertTrue(self.watch.claim_conflict(123, branch))
+        remove.assert_called_once_with(
+            ["gh", "api", "--method", "DELETE", "repos/owner/repository/issues/comments/7336000002"],
+            timeout=90,
+        )
+
     def test_protected_check_or_existing_test_change_cannot_fake_green(self):
         self.assertFalse(main_watch.allowed_repair_path("scripts/ci/guards.sh", False))
         self.assertFalse(main_watch.allowed_repair_path("docs/SUPER_RULES.md", False))
@@ -448,6 +522,29 @@ class MainWatchTests(unittest.TestCase):
             self.watch.record_failure(self.head, [check()])
         post.assert_called_once()
         self.assertTrue(post.call_args.args[-1].startswith("Abandon:"))
+
+    def test_verify_cleans_up_ephemeral_verification_home(self):
+        import main_watch_verify
+
+        seen_homes = []
+
+        def fake_run_check(name, argv, worktree, timeout, environ=None, cwd=None):
+            seen_homes.append(Path(environ["HOME"]))
+            self.assertTrue(Path(environ["HOME"]).is_dir())
+            return check(name=name, ok=True)
+
+        with mock.patch("main_watch_verify.run_check", side_effect=fake_run_check):
+            results = self.watch.verify(self.root / "checkout")
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(seen_homes), 1)
+        self.assertFalse(seen_homes[0].exists())
+
+        seen_homes.clear()
+        with mock.patch("main_watch_verify.run_check", side_effect=fake_run_check):
+            results = main_watch_verify.verify(str(self.root / "checkout"), self.config["verify"])
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(seen_homes), 1)
+        self.assertFalse(seen_homes[0].exists())
 
     @staticmethod
     def checked_without_public_scanner(argv, **kwargs):

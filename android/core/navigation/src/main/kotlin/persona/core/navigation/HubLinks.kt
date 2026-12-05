@@ -5,6 +5,7 @@ import java.net.URI
 import java.net.URLDecoder
 import persona.core.contracts.ProtocolCompatibility
 import persona.core.contracts.api.KnowledgeKind
+import persona.core.contracts.api.SUBSCRIPTIONS_UI
 
 /** A page of the hub's web app that Android can show itself (docs/protocol/deep-links.md). */
 sealed interface HubPage {
@@ -71,10 +72,14 @@ object HubLinks {
             "open" -> openPage(link, parts, query) ?: return openFailure(link, parts, query)
             "session" -> if (parts.size == 2) agent(parts[0], parts[1], query) else null
             "task" -> if (parts.size == 1) HubPage.Screen(TodoDetailRoute(parts[0])) else null
-            "kb" -> if (parts.size >= 2 && knowledgeKind(parts[0]) != null)
-                HubPage.KnowledgeEntry(parts[0], parts.drop(1).joinToString("/")) else null
+            "kb" -> when {
+                parts.size == 1 && knowledgeKind(parts[0]) != null -> HubPage.Knowledge(parts[0])
+                parts.size >= 2 && knowledgeKind(parts[0]) != null -> HubPage.KnowledgeEntry(parts[0], parts.drop(1).joinToString("/"))
+                else -> null
+            }
             "settings" -> when (parts) {
                 listOf("sent") -> HubPage.Screen(SettingsPageRoute(SettingsPage.Sent))
+                listOf("labs") -> HubPage.Screen(SettingsPageRoute(SettingsPage.Labs))
                 else -> if (parts.size == 2 && parts[0] == "extensions")
                     HubPage.Screen(ExtensionRoute(parts[1])) else null
             }
@@ -157,6 +162,7 @@ object HubLinks {
                 else -> null
             }
             "agents", "a" -> if (p.size == 1) HubPage.Screen(AgentsRoute) else null
+            "compare" -> if (p.size == 2) HubPage.Screen(CompareRunsRoute(p[1])) else null
             "inbox" -> when (p.size) {
                 1 -> HubPage.Screen(InboxRoute)
                 2 -> HubPage.Screen(InboxItemRoute(p[1], manager = query.value("manager")))
@@ -180,6 +186,10 @@ object HubLinks {
             }
             "settings" -> when {
                 p == listOf("settings", "sent") -> HubPage.Screen(SettingsPageRoute(SettingsPage.Sent))
+                p == listOf("settings", "labs") -> HubPage.Screen(SettingsPageRoute(SettingsPage.Labs))
+                p == listOf("settings", "integrations") -> integrationSetting(query.value("integration"), query, fromPath = false)
+                p.size >= 3 && p[1] == "integrations" -> integrationSetting(p.drop(2).joinToString("/"), query, fromPath = true)
+                p == listOf("settings", "sources") -> HubPage.Screen(ExtensionUiRoute(SUBSCRIPTIONS_UI, "pages", "", state = query.value("state"), manager = query.value("manager")))
                 p.size == 1 -> settings(query)
                 else -> null
             }
@@ -201,6 +211,13 @@ object HubLinks {
             "sent" -> HubPage.Screen(SettingsPageRoute(SettingsPage.Sent))
             "models" -> HubPage.Screen(query.value("purpose")?.let { ModelPurposeRoute(it, manager) }
                 ?: SettingsPageRoute(SettingsPage.ModelConfig))
+            "prompts" -> HubPage.Screen(SavedPromptsRoute)
+            "general" -> HubPage.Screen(SettingsPageRoute(SettingsPage.General))
+            "appearance" -> HubPage.Screen(SettingsPageRoute(SettingsPage.Appearance))
+            "advanced" -> HubPage.Screen(SettingsPageRoute(SettingsPage.Advanced))
+            "labs" -> HubPage.Screen(SettingsPageRoute(SettingsPage.Labs))
+            "integrations" -> integrationSetting(query.value("integration"), query, fromPath = false)
+            "sources" -> HubPage.Screen(ExtensionUiRoute(SUBSCRIPTIONS_UI, "pages", "", state = query.value("state"), manager = manager))
             "extensions" -> HubPage.Screen(query.value("extension")?.let { ExtensionRoute(it, manager = manager) }
                 ?: SettingsPageRoute(SettingsPage.Extensions))
             "connectors" -> when (query.value("connector")) {
@@ -218,6 +235,78 @@ object HubLinks {
             "managers" -> HubPage.Screen(SettingsPageRoute(SettingsPage.Managers))
             "knowledge" -> HubPage.Screen(SettingsPageRoute(SettingsPage.KnowledgeSelection))
             else -> HubPage.Screen(SettingsRoute)
+        }
+    }
+
+    private fun integrationSetting(sub: String?, query: Query, fromPath: Boolean): HubPage {
+        val queryManager = query.value("manager")
+        if (sub.isNullOrBlank()) return HubPage.Screen(SettingsPageRoute(SettingsPage.Integrations))
+        fun splitOwner(raw: String): Pair<String, String?> {
+            val idx = raw.lastIndexOf("@")
+            return if (idx > 0 && idx < raw.lastIndex) raw.substring(0, idx) to raw.substring(idx + 1)
+            else raw to null
+        }
+        val (head, headOwner) = splitOwner(sub.substringBefore("/"))
+        val rest = sub.substringAfter("/", "").takeIf { "/" in sub }
+        val owner = headOwner ?: queryManager
+        return when {
+            sub == "-market" -> HubPage.Screen(ExtensionMarketRoute)
+            sub == "-markets" -> HubPage.Screen(ExtensionMarketsRoute)
+            sub.startsWith("-market/") -> {
+                val parts = sub.removePrefix("-market/").split("/", limit = 2)
+                val market = parts.getOrNull(0)?.takeIf(String::isNotBlank)
+                val rawExt = parts.getOrNull(1)?.takeIf(String::isNotBlank)
+                if (market != null && rawExt != null) {
+                    val (extId, extOwner) = splitOwner(rawExt)
+                    HubPage.Screen(ExtensionCatalogRoute(market, extId, manager = extOwner ?: queryManager))
+                } else HubPage.Screen(ExtensionMarketRoute)
+            }
+            head == "-sent" && rest == null -> HubPage.Screen(SettingsPageRoute(SettingsPage.Sent))
+            head == "-sources" -> {
+                val decodedRest = rest?.takeIf(String::isNotBlank)?.let { raw ->
+                    if (fromPath) raw else try { URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8") } catch (_: IllegalArgumentException) { raw }
+                }
+                val state = decodedRest ?: query.value("state")
+                HubPage.Screen(ExtensionUiRoute(SUBSCRIPTIONS_UI, "pages", "", state = state, manager = owner))
+            }
+            sub.startsWith("ext:") -> {
+                val body = sub.removePrefix("ext:")
+                val uiIdx = body.indexOf("/ui/")
+                if (uiIdx > 0) {
+                    val (extId, extOwner) = splitOwner(body.substring(0, uiIdx))
+                    val uiId = body.substring(uiIdx + 4).takeIf(String::isNotBlank)
+                    if (extId.isNotBlank() && uiId != null) {
+                        HubPage.Screen(ExtensionUiRoute(extId, uiId, "", state = query.value("state"), manager = extOwner ?: queryManager))
+                    } else HubPage.Screen(SettingsPageRoute(SettingsPage.Integrations))
+                } else {
+                    val (extId, extOwner) = splitOwner(body)
+                    if (extId.isNotBlank()) HubPage.Screen(ExtensionRoute(extId, manager = extOwner ?: queryManager))
+                    else HubPage.Screen(SettingsPageRoute(SettingsPage.Integrations))
+                }
+            }
+            sub.startsWith("channel:") -> {
+                val (id, _) = splitOwner(sub.removePrefix("channel:"))
+                if (id.isNotBlank()) HubPage.Screen(ChannelRoute(id))
+                else HubPage.Screen(SettingsPageRoute(SettingsPage.Integrations))
+            }
+            sub.startsWith("connector:") -> {
+                val (id, connOwner) = splitOwner(sub.removePrefix("connector:"))
+                if (id.isNotBlank()) HubPage.Screen(ConnectorRoute(id, connOwner ?: queryManager))
+                else HubPage.Screen(SettingsPageRoute(SettingsPage.Integrations))
+            }
+            sub.startsWith("builtin:") -> {
+                val (id, builtinOwner) = splitOwner(sub.removePrefix("builtin:"))
+                when (id) {
+                    "mail" -> HubPage.Screen(SettingsPageRoute(SettingsPage.Mail))
+                    "feishu", "lark" -> HubPage.Screen(SettingsPageRoute(SettingsPage.Feishu))
+                    "feishu-bot", "feishu_bot" -> HubPage.Screen(SettingsPageRoute(SettingsPage.FeishuBot))
+                    "imessage" -> HubPage.Screen(ConnectorRoute("imessage", builtinOwner ?: queryManager))
+                    "github" -> HubPage.Screen(ConnectorRoute("github", builtinOwner ?: queryManager))
+                    "phone" -> HubPage.Screen(SettingsPageRoute(SettingsPage.PhoneData))
+                    else -> HubPage.Screen(SettingsPageRoute(SettingsPage.Integrations))
+                }
+            }
+            else -> HubPage.Screen(SettingsPageRoute(SettingsPage.Integrations))
         }
     }
 

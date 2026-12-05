@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"testing"
 	"time"
 
@@ -338,40 +339,156 @@ func TestLongDrainPreservesAdoptInstalledWithoutBackupOrWatchdog(t *testing.T) {
 	assertInstalledUntouched(t, m.exe, installed, target.SHA256)
 }
 
-func TestPreflightFailedStopsDrainAndArmsRollback(t *testing.T) {
+func TestPreflightFailedStopsDrainAndRollsBackWithoutSIGKILL(t *testing.T) {
 	m, data, _ := testManager(t)
 	oldHash := hash(t, m.exe)
-	m.SetTimeoutForTest(500 * time.Millisecond)
+	m.SetTimeoutForTest(250 * time.Millisecond)
 	id := receive(t, m, data, spec(data, "next"))
 	if _, err := m.Commit(t.Context(), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	holder := startHolder(t)
+	start, err := processStart(holder.PID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := locked(m.exe, func() error {
+		p, err := loadPending(markerPath(m.exe))
+		if err != nil {
+			return err
+		}
+		p.PID = holder.PID
+		p.ProcessStart = start
+		p.ProcessPrecise = osproc.Identify(holder.PID).Start
+		return savePending(p)
+	}); err != nil {
 		t.Fatal(err)
 	}
 	m.ResponseWritten(id)
 	if err := m.BeginDrain(id); err != nil {
 		t.Fatal(err)
 	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	watchDone := make(chan error, 1)
+	go func() { watchDone <- Watch(ctx, markerPath(m.exe), id, nil) }()
+
 	reason := errors.New("exit status 23")
 	m.PreflightFailed(id, reason)
 
-	p, err := loadPending(markerPath(m.exe))
-	if err != nil {
+	if _, err := os.Stat(markerPath(m.exe)); !os.IsNotExist(err) {
+		t.Fatalf("PreflightFailed left pending marker: %v", err)
+	}
+	if _, err := os.Stat(backupPath(m.exe, id)); !os.IsNotExist(err) {
+		t.Fatalf("PreflightFailed left backup binary: %v", err)
+	}
+	if hash(t, m.exe) != oldHash {
+		t.Fatal("PreflightFailed did not restore previous executable")
+	}
+	select {
+	case err := <-watchDone:
+		if err != nil {
+			t.Fatalf("watchdog after PreflightFailed: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatalf("watchdog did not exit cleanly after PreflightFailed: %v", ctx.Err())
+	}
+	// Wait past the shortened watchdog deadline and verify the healthy holder was never killed.
+	if err := waitDrainDuration(ctx, 400*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
-	if p.Draining {
-		t.Fatal("PreflightFailed left Draining=true, which would stall watchdog rollback")
-	}
-	if hash(t, p.Backup) != oldHash {
-		t.Fatal("PreflightFailed disturbed backup")
+	select {
+	case err := <-holder.Done:
+		t.Fatalf("watchdog killed healthy resident after refused handover: %v", err)
+	default:
 	}
 	if _, err := m.Commit(t.Context(), id, nil); !errors.Is(err, reason) {
 		t.Fatalf("retry commit = %v, want %v", err, reason)
 	}
 }
 
+func TestRollbackKeepCurrentEdgeCases(t *testing.T) {
+	t.Run("adopted-binary-untouched", func(t *testing.T) {
+		m, data, _ := testManager(t)
+		refuseWatch(t, m)
+		target := spec(data, "next")
+		id := receive(t, m, data, target)
+		installed := installExternally(t, m, data)
+		if _, err := m.Commit(t.Context(), id, nil); err != nil {
+			t.Fatal(err)
+		}
+		m.ResponseWritten(id)
+		if err := m.BeginDrain(id); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.RollbackKeepCurrent(id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(markerPath(m.exe)); !os.IsNotExist(err) {
+			t.Fatalf("adopted marker remained after RollbackKeepCurrent: %v", err)
+		}
+		assertInstalledUntouched(t, m.exe, installed, target.SHA256)
+	})
+
+	t.Run("superseded-disk-binary-untouched", func(t *testing.T) {
+		m, data, _ := testManager(t)
+		id := receive(t, m, data, spec(data, "next"))
+		if _, err := m.Commit(t.Context(), id, nil); err != nil {
+			t.Fatal(err)
+		}
+		m.ResponseWritten(id)
+		inter := intermediateFixture(t)
+		interHash := spec(inter, "intermediate").SHA256
+		replaceExternally(t, m.exe, inter)
+		if err := m.RollbackKeepCurrent(id); err != nil {
+			t.Fatal(err)
+		}
+		if hash(t, m.exe) != interHash {
+			t.Fatal("RollbackKeepCurrent overwrote an externally superseded binary")
+		}
+		if _, err := os.Stat(markerPath(m.exe)); !os.IsNotExist(err) {
+			t.Fatalf("marker remained after superseded rollback: %v", err)
+		}
+	})
+
+	t.Run("refreshes-identity-for-next-commit", func(t *testing.T) {
+		m, data, _ := testManager(t)
+		info, err := executableInfo(m.exe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.identity = info
+		target := spec(data, "next")
+		id := receive(t, m, data, target)
+		if _, err := m.Commit(t.Context(), id, nil); err != nil {
+			t.Fatal(err)
+		}
+		m.ResponseWritten(id)
+		m.PreflightFailed(id, errors.New("handover rejected"))
+
+		// Restoring backup gives m.exe a new inode; m.identity must follow it so the next commit is not treated as drift.
+		again := receive(t, m, data, target)
+		if _, err := m.Commit(t.Context(), again, nil); err != nil {
+			t.Fatalf("commit after identity refresh failed: %v", err)
+		}
+		p, err := loadPending(markerPath(m.exe))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.From != "old" {
+			t.Fatalf("p.From = %q, want old", p.From)
+		}
+	})
+}
+
 func TestDeclaredSupervisorLongDrainConfirmsAndPostExecCrashRollsBack(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("a declared supervisor counts on Linux and macOS only")
 	}
+	// The fixture's confirmation window. After the handover, next has to start, write its proof and take the test's
+	// confirm inside it: real processes, which a loaded runner can take well over 600ms for (#18986). The drain is held
+	// 2.5x the window either way, so it still outlasts what the watchdog would allow an undrained update.
+	const window = 2 * time.Second
 	old, next := fixtures(t)
 	data, err := os.ReadFile(next)
 	if err != nil {
@@ -407,7 +524,7 @@ func TestDeclaredSupervisorLongDrainConfirmsAndPostExecCrashRollsBack(t *testing
 				"INVOCATION_ID=",
 				"XPC_SERVICE_NAME=",
 				"FIXTURE_PROOF="+proof,
-				"FIXTURE_TIMEOUT_MS=600",
+				"FIXTURE_TIMEOUT_MS="+strconv.FormatInt(window.Milliseconds(), 10),
 				"FIXTURE_DRAIN_GATE="+gate,
 			)
 			if crash {
@@ -438,9 +555,9 @@ func TestDeclaredSupervisorLongDrainConfirmsAndPostExecCrashRollsBack(t *testing
 			_ = c.Close()
 			peer.Close(io.EOF)
 
-			// Wait for the resident to enter drain, then hold the drain 2.5x longer than the 600ms timeout.
-			waitFor(t, 5*time.Second, func() bool { _, err := os.Stat(gate + ".draining"); return err == nil })
-			if err := waitDrainDuration(t.Context(), 1500*time.Millisecond); err != nil {
+			// Wait for the resident to enter drain, then hold the drain 2.5x longer than the confirmation window.
+			waitFor(t, 15*time.Second, func() bool { _, err := os.Stat(gate + ".draining"); return err == nil })
+			if err := waitDrainDuration(t.Context(), window*5/2); err != nil {
 				t.Fatal(err)
 			}
 			if got, ok := proofOf(proof); !ok || got.Version != "old" || got.PID != firstPID {
@@ -458,7 +575,7 @@ func TestDeclaredSupervisorLongDrainConfirmsAndPostExecCrashRollsBack(t *testing
 				t.Fatal(err)
 			}
 			if !crash {
-				waitFor(t, 8*time.Second, func() bool { p, ok := proofOf(proof); return ok && p.Version == "next" && p.PID == firstPID })
+				waitFor(t, 15*time.Second, func() bool { p, ok := proofOf(proof); return ok && p.Version == "next" && p.PID == firstPID })
 				peer, c := fixturePeer(t, filepath.Join(dir, "fixture.sock"))
 				call(t, peer, "confirm", proto.NodeUpdateConfirmParams{Version: "next"}, nil)
 				_ = c.Close()
@@ -473,8 +590,8 @@ func TestDeclaredSupervisorLongDrainConfirmsAndPostExecCrashRollsBack(t *testing
 					t.Fatalf("unexpected supervisor restart: pid=%d starts=%d", pid, starts)
 				}
 			} else {
-				// Next crashes on startup; watchdog rolls back after the fresh 600ms post-exec deadline.
-				waitFor(t, 10*time.Second, func() bool {
+				// Next crashes on startup; watchdog rolls back after the fresh post-exec deadline.
+				waitFor(t, window+15*time.Second, func() bool {
 					p, ok := proofOf(proof)
 					pid, _ := s.current()
 					return ok && p.Version == "old" && p.PID == pid && pid != firstPID

@@ -125,6 +125,8 @@ The parts (the hub, the managers, the node on each computer, extensions) talk on
 | `aiwire` | A model setting (`aiwire.Config`) |
 | `dialogwire` | A terminal dialog read off a screen, as the node and the apps see it |
 | `repositorywire` | A task's requested refs, repository layouts and the preparation snapshot a manager hands to a node, with the alias and ref rules both apply; `assistant/repository` aliases them |
+| `noderunner/runnerproto` | Local `runner_v1` handshake, output/control frames, runtime metadata and the reserved off-by-default runner configuration; no business state (`docs/operations/node-update.md` "Internal runner foundation") |
+| `sessionhost` | The session host contract: the `Host` interface both host kinds (stdio, pty) implement, what a host reports about a session, the input sequence that makes a replay idempotent, and the frozen `persona.handover/v2` snapshot with its digest; the hot-handover state machine that uses them is `sessionhost/handover` (application) |
 | `nodeproto` | The node protocol handshake: the protocol version and capability names a node announces (`docs/protocol/protocol.md` "Node handshake") |
 | `proto`, `rpc`, `relayproto` | The client API and node protocol types, the JSON-RPC framing, the push relay |
 | `githubwire` | What the extension manager and the GitHub connector module pass (manager.json's `github` section, the token source, the CI-check snapshot the assistant reads) and the `Connector` the manager drives (`docs/architecture/core-and-modules.md` "Provider seams") |
@@ -288,7 +290,9 @@ its parameters. The exceptions are `ID()` (the package's own `<X>ID` type, or a 
 aggregates and stores refer to it by), `Wire()`, `Build()` on a builder (an outcome of the package's type), a builder
 stage's next stage and `Accept`. A computation that yields another type is a domain service, a package-level function
 taking core values, never a method. No exported function or method but `ID` and `Wire` hands a field out as it is: a
-body that is only `return n.title` is a getter whatever it is named, a `NewX` or a domain service included. Receivers
+body that returns an input's field — directly (`return n.title`), through a local variable or named return, on every
+branch of an `if`/`switch`, through a type conversion or `Clone`, or through a same-package forwarding helper — is a
+getter whatever it is named, a `NewX` or a domain service included. Receivers
 are values, and a method writes no slice or map it shares with the receiver: it clones first. Ask ahead of an action
 with a `CanX` beside `X`. A change that removes a getter adds, in the same change, the behaviour that answers the
 caller's question.
@@ -548,30 +552,32 @@ log call; a pointer, slice, map or channel of them holds only them, a map's keys
 `prompts`' type is plain data only in what it holds: what can be called on it is read from its declaration, and the
 methods of an interface (those it embeds included), a func type, and the func- and interface-typed exported fields of
 a struct, through the types of those packages it holds, take and return only what an adapter may hand out, or the type
-is a getter one layer out (`kbwire.ItemSource`, whose `DocTitle` returns a `string`). It hands out nothing else
-through its parameters either: what it writes through a pointer, slice, map or channel, passes to a callback, writes
-into what a callback returns, or passes to an interface it declares or to a contract's, `db`'s or `prompts`'
-interface, func or func field, or to what those return, is one of those (`Act`'s `save func(Record) error` passes;
-`mailwire.Store`, whose `PutSetting` takes `any`, does not, and neither does `connectorwire.Items`, whose `ItemSource`
-returns a `kbwire.ItemSource` whose `DocTitle` takes text). It takes no parameter of type `any`, `interface{}` or a
-type parameter, which can carry a pointer to anything, and no parameter of another package's type but one it may hand
-out: a named map or slice (`http.Header`, `url.Values`), a struct with a map inside (`*http.Request`) or an interface
-whose methods take what the adapter passes them (`context.Context`'s `Value`) all reach the caller, and the rule does
-not read other packages' declarations. No exported struct of its own but `Record` has an exported field, and it has no
-exported variable (a getter any caller can also replace) or constant, and no exported alias or named slice, map,
-array, func or chan type; its named basic types are counted as application code's. It exports no type named like one
-of its core's.
+is a getter one layer out (`kbwire.ItemSource`, whose `DocTitle` returns a `string`). A field or element of type `any`
+or `interface{}` in a contract's, `db`'s or `prompts`' type (including an embedded `any` or `interface{}` in an
+interface) is refused too, as it can carry a pointer or callback; structured raw JSON passes as `json.RawMessage`. It
+hands out nothing else through its parameters either: what it writes through a pointer, slice, map or channel, passes
+to a callback, writes into what a callback returns, or passes to an interface it declares or to a contract's, `db`'s or
+`prompts`' interface, func or func field, or to what those return, is one of those (`Act`'s `save func(Record) error`
+passes; `mailwire.Store`, whose `PutSetting` takes `any`, does not, and neither does `connectorwire.Items`, whose
+`ItemSource` returns a `kbwire.ItemSource` whose `DocTitle` takes text). It takes no parameter of type `any`,
+`interface{}` or a type parameter, which can carry a pointer to anything, and no parameter of another package's type but
+one it may hand out: a named map or slice (`http.Header`, `url.Values`), a struct with a map inside (`*http.Request`) or
+an interface whose methods take what the adapter passes them (`context.Context`'s `Value`) all reach the caller, and the
+rule does not read other packages' declarations. No exported struct of its own but `Record` has an exported field, and
+it has no exported variable (a getter any caller can also replace) or constant, and no exported alias or named slice,
+map, array, func or chan type; its named basic types are counted as application code's. It exports no type named like
+one of its core's.
 
 What the rule does not read is a review's to check, and the adapter's signature still names the domain value it starts
 from: `io.Writer` and `http.ResponseWriter`, which an answer is written to (`sinks` in
 `server/internal/archguard/domainrules/outside.go`); a contract of another module that `server/go.mod` does not replace
 locally (contracts in locally replaced modules such as `sdk/go/wire` are resolved through `server/go.mod`'s `replace`
 directives and read like in-tree contracts); and, inside a contract's, `db`'s or `prompts`' type, a field or element of
-type `any` or `interface{}`, or of a type from an external package outside the tree and local `replace` directives, read
-as data (`time.Time`) unless `knownInterfaces` in `server/internal/archguard/domainrules/core.go` lists it by full
-import path (`io.Reader`, `io/fs.FS`, `net/http.RoundTripper`, …; `TestContractExternalInterfacesListed` pins that every
-external interface named by a real contract, `db` or `prompts` type is listed there), in which case it is refused (types
-from other in-tree or locally replaced packages are read like contracts). #15088 tracks reading the remaining ones.
+a type from an external package outside the tree and local `replace` directives, read as data (`time.Time`) unless
+`knownInterfaces` in `server/internal/archguard/domainrules/core.go` lists it by full import path (`io.Reader`,
+`io/fs.FS`, `net/http.RoundTripper`, …; `TestContractExternalInterfacesListed` pins that every external interface named
+by a real contract, `db` or `prompts` type is listed there), in which case it is refused (types from other in-tree or
+locally replaced packages are read like contracts). #15088 tracks reading the remaining ones.
 
 ```go
 // FromWire is the session a wire reference names.
@@ -615,7 +621,10 @@ Contexts meet in the application.
 
 Where application modules meet, the seam is an `application seam` package: it exports no field or variable and takes
 no `any`, `interface{}` or map of them, so a wrong port is a compile error, never a nil branch at run time. Hooks
-receive domain values. An exported method on an exported seam struct keeps its receiver's fields private.
+receive domain values. Exported seam structs (and non-alias defined types over local structs) also follow
+`core-field-name` and `core-distinct-shape`: a one-field struct names its field for the type (`ModuleName{moduleName}`
+or `ModuleID{module}`) and no two exported structs share a field list, so callers cannot convert one seam value into
+another across packages. An exported method on an exported seam struct keeps its receiver's fields private.
 For example, a loop name can answer whether it matches a name, and a registry can run its loops. Returning
 the name's text or the registry's loop list lets another module read that state directly.
 The check follows local type definitions and receiver aliases. When build variants declare the same type,
@@ -742,13 +751,13 @@ stated above; #15088 lists the ones known.
 | `core-tag` | no struct tags in a core or the kit | the package |
 | `core-bare-type` | no exported type over a basic, slice, map, array, func or chan type | the package |
 | `core-alias` | no exported alias | the package |
-| `core-field-name` | a one-field struct's field is named for its type | the package |
-| `core-distinct-shape` | no two exported structs of a package share a field list | the package |
+| `core-field-name` | in a core or seam, an exported one-field struct's field is named for its type | the package |
+| `core-distinct-shape` | in a core or seam, no two exported structs (including non-alias defined types over a local struct) share a field list | the package |
 | `core-primitive-field` | a struct with more than one field holds no primitive, a kit type's argument, a name of the package's own and a computing standard-library named primitive type (`sort.StringSlice`, `strings.Builder`, `bytes.Buffer`, …) included | the package |
 | `core-primitive-signature` | primitives, a kit type's argument, a name of the package's own and a computing standard-library named primitive type included, only as `ParseX` parameters, `bool` results and `Wire`'s result | the package |
 | `core-collection` | slices and maps in exported signatures, a kit type's argument, a name of the package's own and a computing standard-library named slice type (`sort.StringSlice`, `bytes.Buffer`, …) included, only as `NewX` and `RestoreX` parameters | the package |
 | `core-interface-param` | no func or interface parameter, a func type of the package's own included, but the package's own visitors and sealed interfaces | the package |
-| `core-accessor` | in a core, every exported method returns nothing, a bool, its receiver's type or an outcome of it, and no exported function or method but `ID` and `Wire` has a body that is one `return` of its inputs' fields. On an exported seam struct, an exported method whose body is one `return` cannot return a field declared on its receiver directly | the package |
+| `core-accessor` | in a core, every exported method returns nothing, a bool, its receiver's type or an outcome of it, and no exported function or method but `ID` and `Wire` has a body whose returns only hand out its inputs' fields (directly, via local variables or named returns, across `if`/`switch` branches, through type conversions or `Clone`, or through same-package forwarding helpers). On an exported seam struct, an exported method cannot hand out a field declared on its receiver in the same ways | the package |
 | `core-pointer-receiver` | no pointer receivers | the package |
 | `core-receiver-write` | no write through a receiver's slice or map | the package |
 | `core-codec-method` | no codec method | the package |
@@ -773,7 +782,7 @@ stated above; #15088 lists the ones known.
 | `out-literal` | no literal of a core's or the kit's type outside it, tests and the zero literal included | the core |
 | `out-conversion` | no conversion to a core's or the kit's type outside it | the core |
 | `out-wire-ref` | no `.Wire` outside adapters and testkit, called or not | the package it is in |
-| `out-parse-call` | a core's `Parse` and `Restore` only from it, its tests, adapters and testkit | the core |
+| `out-parse-call` | a core's `Parse` and `Restore` (direct calls, calls through a core's package variables or aliases to them, and method expressions on a core's types) only from it, its tests, adapters and testkit | the core |
 | `out-visitor-impl` | a `Visit` method that takes a core's or the kit's type, a parameterless `Visit` method matching an imported core's or the kit's visitor interface, or any `Visit` method of a generic type in a package that imports a core or the kit, only in adapters, testkit and the core's own tests | the core |
 | `out-clock-read` | `instant.ReadClock` only in `domainkit/clock` and its testkit | `domainkit/instant` |
 | `out-slot-mint` | `slot.NewSlot` only in adapters and testkit | `domainkit/slot` |
@@ -1092,9 +1101,9 @@ of entry goes through the same design. The central lists keep the entries they h
 ### One registry per Service
 
 - **The registry**: package `seam`, under `server/internal/assistant/kernel`, holds one registry per assistant
-  `Service`, with a slot for each kind of entry. Routes (installed through `Service.handle`), bus methods, the hooks
-  for a settled turn and a new connection, and snapshot parts are there; tools (each placed after a named anchor
-  tool) and loops come with the steps below. `Kernel.Bus` is where any domain adds a new bus method, not only the
+  `Service`, with a slot for each kind of entry. Routes (installed through `Service.handle`), bus methods, the answers
+  to tools, the hooks for a settled turn and a new connection, and snapshot parts are there; listing a tool (each
+  placed after a named anchor tool) and loops come with the steps below. `Kernel.Bus` is where any domain adds a new bus method, not only the
   Inbox.
   Package `kernel` itself hosts the built-in feature modules (`docs/architecture/core-and-modules.md`), which a build
   may leave out and the owner may switch off; the modules registered here are part of Persona Core.
@@ -1158,7 +1167,7 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   registered. Only their constructors make a `ModuleName` or a `Route`: a zero one is a defect wherever it is used.
 - **The Kernel.** Only `Registry.Register` makes one, for the module it registers, and any method of a zero `Kernel`
   is a defect. It offers the services every module uses (`Route`, `Full` and `BodyError`) and the slots that replace
-  central lines (`Bus`, `TurnSettled`, `Connected` and `Snapshot` below; tools and loops with later steps); never a
+  central lines (`Bus`, `Tool`, `TurnSettled`, `Connected` and `Snapshot` below; loops with later steps); never a
   store, an untyped event or a domain method. `Kernel.Publish(ctx, assistantwire.Event)`, the service that publishes
   contract events to the apps, comes with its first user, saved's events (#15222, with `assistantwire.Event` and a
   golden per event kind): no module of the kernel builds a `map[string]any` event yet. A module takes its own
@@ -1183,6 +1192,13 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   whose name is not a string literal or constant. `TestTheCentralSwitchLeavesTheKernelsBusMethods`
   (`server/internal/assistant/inbox_module_test.go`) sends each listed name through `BusHub.request` with a kernel
   that has no module.
+- **Tools.** `seam.NewTool(name, fn)` refuses an empty name, one that is not lower-case words of `[a-z0-9]` joined by
+  single underscores (`owner_messages`), and a nil `fn`; `Kernel.Tool` refuses a name another module registered.
+  `Service.runTool` asks `Registry.RunTool` after its own cases and before the feature modules' tools, so a call has
+  passed every check `Service.tool` runs first (availability, visibility, guards, the caller in the context). Only
+  the answer moves: the tool's description stays in `internal/prompts` and its place in the assistant's list in
+  `toolNames`. The component holds its state in its registration's closure, so the `Service` keeps no field for it;
+  the first is owner_messages (`server/internal/assistant/owner_agent_words.go`, #22324).
 - **Settled turn.** `Kernel.TurnSettled(func(ctx, agentref.Ref))`: `turnEnded` parses the session once with
   `agentrefadapt.FromWire` and, inside its `!meeting` branch, runs the hooks after the settle delay
   (`server/internal/assistant/seam_slots.go`). Ids that name no session run no hook and are logged as they came: that
@@ -1198,9 +1214,10 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   with each `Service.handle` in them registering through `k`, so the Inbox's `inboxRoutes` stays as it was; a new
   module calls `Kernel.Route` itself. archguard's `TestCentralFilesNameNoInboxCode` keeps the Inbox's names out of
   `bus.go` and `handler.go`, and in `service.go` to a shrink-only list.
-- **Sealed.** `New` seals the registry before it returns. `Register`, any slot (`Route`, `Bus`, `TurnSettled`,
+- **Sealed.** `New` seals the registry before it returns. `Register`, any slot (`Route`, `Bus`, `Tool`, `TurnSettled`,
   `Connected`, `Snapshot`) or `Seal` after that is a defect; `Full` and `BodyError` stay open, because requests use
-  them, and so do the `Registry` methods that run the slots (`Answer`, `TurnSettled`, `Connected`, `Snapshot`).
+  them, and so do the `Registry` methods that run the slots (`Answer`, `RunTool`, `TurnSettled`, `Connected`,
+  `Snapshot`).
 - **One catch site.** Each route registered through the kernel is served under `defer defect.Catch(…)` in
   `server/internal/assistant/kernel/seam/dispatch.go`: a defect raised while serving is reported (the assistant logs it
   with its stack) and answered with 500 (`internal`), so that request fails alone and the manager goes on. Any other
@@ -1286,7 +1303,8 @@ A central list with a seam takes no new name. `server/internal/archguard/central
   - the `assistantwire.Routes` literal, by each entry's source text (`"GET /api/v1/todos"`, `"GET " + StarredImportPath`);
   - the top-level declarations of `prompts/assistant.go`, a method as `Type.Method`;
   - the `proto.Features` literal, by each entry's source text (`"locale"`, `FeatureTodoSendState`);
-  - the keys of the `extwire.RouteScopes` literal in `extwire/scopes.go`, by their source text (`"GET /api/v1/kb/{kind}"`).
+  - the keys of the `extwire.RouteScopes` literal in `extwire/scopes.go`, by their source text (`"GET /api/v1/kb/{kind}"`);
+  - the `toolNames` literal in `internal/assistant/tools.go`, by each entry's source text (`"kb_search"`, the bare `pageToolName`), the `assistant_tool_names` row (#13401): the literal takes no new name, and a new assistant tool goes to its module's `mcp_tools` (served with `modapi.Host.AddMCPTool`, or listed through the module's provider seam as `knowledgeuihost.Tools` does for the knowledge-history module's `kb_history_*` tools) or to an extension's `contributes.mcp_tools` (`docs/architecture/core-and-modules.md` "Slots").
 
   Each later seam's PR adds its own list's row. That PR shows a planted entry failing and a registered one passing.
 - **Pending names**: `python3 scripts/test/name_freezes.py pending` lists the names that open PRs add, read from their
@@ -1302,12 +1320,89 @@ A central list with a seam takes no new name. `server/internal/archguard/central
 - **The mock hub too**: `scripts/mock/mock_hub_switches.py` uses the same module for the mock hub's switch freeze
   (`docs/operations/testing.md` "Mock hub domains").
 
+## The assistant root package
+
+Package `assistant`, `server/internal/assistant` without its subpackages, held 1,055 source files and 1,941 test
+files in December 2026: 0.41M source lines and 0.66M test lines, up from about 38,000 lines in early November, mostly
+through new files. Go compiles a package's tests as one binary, so every change there, and every `go test -run` of a
+single test, compiles all 1.07M lines: about a minute and 17 GiB of memory each time on a 32-core Linux machine,
+half of it single-threaded, and a few Agent lanes on one machine run out of memory. The way out is components with
+packages of their own (#22545); meanwhile the root package only shrinks.
+
+- **The platform base** (`server/internal/assistant/platform`, #22547) is what every component reaches the assistant
+  through: `platform.Base`, sixteen methods a component needs of the assistant as a whole (the store, the request's
+  language and the user's time zone, the hub's hello, a device or app call, the sessions and devices, publishing an
+  event, a push, the run context, logging, the web base), and `platform.Store`, the store interface the root once
+  declared itself. The root's `platform_host.go` forwards each one from `*Service`, so a component's `Host` interface
+  embeds `platform.Base` and declares only what it needs of the *other parts* on top of it. Its testkit,
+  `platform/platformtest`, is `MemStore` and `FakeBase` (with the calls, events, pushes and log lines it recorded), so
+  a component's tests need no fake of the root package. The root keeps `type Store = platform.Store` in
+  `aliases_platform.go`, whose alias list only shrinks: nothing new goes there, and a type a component needs is named
+  from its own package.
+- **The first component** is `assistant/knowledge` (#22547): the knowledge base, 27 files moved out of the root with
+  the codemod `server/scripts/assistant_extract` (a `report`, `host` and `rewrite` mode over `go/types`; its doc
+  comment says how to replay a move). It is built with `knowledge.New(host, options)` and registers its routes
+  through the kernel as `knowledge.Module` (`server/internal/assistant/kernel/seam`); `knowledge_wire.go` is its
+  `Host` in the root, one line per method. What it still takes centrally, and why, is in its `module.go`.
+  A component's test hooks, the entry points only the root's integration tests still use, live in one `hooks.go` and
+  only shrink: `TestComponentTestHooksOnlyShrink` holds their number and
+  `TestComponentTestHooksAreNotCalledInProduction` keeps production code off them.
+
+- **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
+  package from its source, every file whatever its build constraints, against
+  `server/internal/archguard/testdata/assistant_root.txt`. Source files, test files and `Service` fields may not rise.
+  Source and test lines may not rise either, since the platform base and the knowledge component landed (#22547).
+  The `Service` fields are the ones declared in `type Service struct` (an embedded type counts once); fields of the
+  state structs it holds (the books) are not counted, and the line counts hold those. When a line count turned hard,
+  its baseline took the merge base's count, no more. `Service` methods are printed only, and turn hard when the
+  components take `Service`'s methods. `scripts/hooks/merge-pr.sh` runs it on the merge result
+  (`scripts/ci/merge_assistant_root.py`) and refuses a PR that adds what no row admits. With `CI_BASE_SHA`, which
+  check-fast's diff mode sets, the counts are held to the
+  merge base's too, the message names the new files or fields, and the baseline may rise only by the allowances that
+  landed (a fold). A line count has no allowance rows. A
+  count that falls passes with a notice: `python3 scripts/ci/lower_baselines.py --only assistant-root` lowers the
+  baseline ("Count ratchets" in `docs/operations/testing.md`).
+- **Where new code goes**, in this order:
+  1. a module, when it passes #13430's membership test (`docs/architecture/core-and-modules.md`: the owner can say "I
+     never use this" and the core still works);
+  2. else its component package, `server/internal/assistant/<component>`. A component owns its state and declares the
+     `Host` interface it needs from the rest; the root implements it and registers the component's entries through
+     `server/internal/assistant/kernel/seam` ("Registering a domain's entries"). Its `Host` embeds `platform.Base`
+     (above) and its tests build on `platform/platformtest`, so it declares only what it needs of the other parts;
+     `assistant/knowledge` is the worked example;
+  3. else open an issue for a new component. Never the root.
+
+  A test of code that stays in the root goes into the existing test file of what it tests. Wiring a new component
+  takes a root file (`<component>_wire.go`) and a `Service` field holding it; the PR that adds them moves at least as
+  many root files and fields into the component, so the counts do not rise, unless an `issue-N` row reserved the room
+  the day the ratchet landed.
+- **Components on their way**: `assistant/ownerwords`, the owner's words (#22393): its wiring file
+  `ownerwords_wire.go` and its `Service` field `ownerwords` (another package's type, such as `*ownerwords.Component`,
+  so its own fields are not counted) are reserved as `issue-22393` rows, and those exact names are the room; the Task
+  Kernel's application code under `assistant/task/taskapp` (the name is being confirmed in #19908).
+  `assistant/knowledge` landed with the platform base (#22547).
+- **Allowances**: the PRs open the day the ratchet landed keep their room.
+  `server/internal/archguard/testdata/assistant_root_pending.txt` has a row `<key> <ref> <name>` for each file or
+  `Service` field one adds, ref the PR's number, or `issue-N` for room an issue reserved (#22393's wiring file and
+  field). A row raises its key's limit by one only while its name is in the tree. Rows come off:
+  `python3 scripts/test/assistant_root_pending.py fold --write`, on `main`, moves a landed row into the baseline (the
+  limit stays) and drops one whose PR closed without it. The file's `cutoff` line is the highest issue or PR number
+  the day the ratchet landed. A PR numbered at most the cutoff that has no row asks for one in #7891 with its number
+  and the file or field names; once granted there, the PR adds the rows itself, with its number as the ref and a link
+  to the grant, and the ratchet takes a new row only for such a PR and a name the merge base lacks. A later PR gets
+  none: its new code goes into a component. The one exception is a row the owner granted in an issue comment, named in
+  the row's fourth column as `grant-<issue>-<comment id>` (`src_files 22626 owner_messages_wire.go grant-22545-7410414641`):
+  it passes after the cutoff, for an issue, and for a file that landed before the rows caught it.
+- **Landing it**: `python3 scripts/test/assistant_root_pending.py pending --write` writes the rows and the baseline;
+  it refuses unless the checkout's root package is `main`'s. A root file or field that lands on `main` between that
+  run and the ratchet's merge is in neither, and fails `main`: run it again on the rebased branch right before merging.
+
 ## Key flows
 
 ### Starting a session
 1. App: pick a machine → pick a folder (recent projects / browse) → pick a launcher → optional first message.
 2. hub → node `session.start`: in the herdr workspace `persona` (created if missing), create a tab (cwd=folder, label=folder name),
-   `pane run "<launcher> --session-id <uuid> --mcp-config ~/.persona/mcp.json --plugin-dir ~/.persona/agent-plugin --plugin-dir ~/.persona/claude-hooks --plugin-dir ~/.persona/claude-live-replies"`
+   `pane run "<launcher> --session-id <uuid> --mcp-config ~/.persona/mcp.json --plugin-dir ~/.persona/agent-plugin/<version> --plugin-dir ~/.persona/claude-hooks --plugin-dir ~/.persona/claude-live-replies"`
    (the last one, the live replies `MessageDisplay` hook, only while the machine's Settings › Claude Code › Live replies is on; older Claude Code: `--settings ~/.persona/claude-settings.json` instead of the plugins).
 3. The node waits for the agent to be ready (`agent wait`); if it is blocked (trust folder, etc.), the screen is pushed to the phone as a `screen` interaction. Once ready, the first message is sent.
 4. The node starts tailing the transcript, and events are pushed through the hub to subscribed apps.
@@ -1341,3 +1436,16 @@ When no iPhone is connected, the hub wakes the newest iOS registration that offe
 `catalog=1` on the paged runtime list (`docs/protocol/protocol.md`, "Projects and spaces"; `server/internal/hub/sessions_catalog.go`) names the filtered list's projects and spaces, and says each space's folder, read off the space's kept rows as its name is. The index counts the rows by machine and project and by machine and group (`sessionlist.PlaceCounts`, a scan at request time); the hub's adapter turns each directory into a project. What repository a directory holds is not on the row: the adapter asks the directory's computer (`git.status` with `identity_only`), remembers the answer in memory for 30 minutes, and falls back to the folder's name. `place` and `space` are the matching filters, sets of machine and project (or group) pairs.
 
 Why not a field on the row: `proto.Session` has no word left in its size class and `sessionlist.Item` none in a 150-row batch (`docs/lessons/server.md`, "A field that pushes a row past its size class"), and a repository's remote is a fact about a directory, the same for every row in it. Asked per directory when a client opens the view, it costs nothing on a list update, a push or a page, works with the nodes already deployed, and is lost with nothing else when the hub restarts.
+
+### Database transaction & pool boundary rules (#18578)
+
+Every database caller in the hub and managers follows four structural rules enforced by `server/internal/archguard` (`db_tx_boundary_test.go`), `server/internal/db/guardedpool.go`, and `MaxConns=1` tests:
+
+- **R1 (No I/O or same-pool re-entry under a held handle)**: Never run node/hub/bus RPCs, HTTP requests, model calls, human approval waits, or same-pool queries while holding a `pgx.Tx`, an explicit `*pgxpool.Conn`, or an open `pgx.Rows`. Session-level advisory locks (`LockKeyRotation`, `LockManagerMove`) dial a dedicated non-pooled connection.
+- **R2 (No transaction callbacks without `pgx.Tx`)**: `server/internal/db` and store adapters must never export `With*` wrappers that hold a transaction without passing `pgx.Tx` to their callback; pure in-memory commit-boundary callbacks invoked inside a transaction must never accept `context.Context` or call back into the pool.
+- **R3 (Compile-time I/O boundary & durable leases)**: Logical conversation RPCs enter `logicalPhysical` exclusively via `PhysicalCtx` (`server/internal/assistant/physical_ctx.go`) and coordinate via short-transaction `conversation_execution_leases` / `manager_background_leases` rather than held row locks.
+- **R4 (Bounded waits, pool isolation, and O(1) read loops)**: Managers isolate `:fg`, `:bg`, and `:ctl` pools with per-pool `statement_timeout`, `idle_in_transaction_session_timeout` / `lock_timeout` (kill switch `PERSONA_DB_SESSION_TIMEOUTS=off`) and bounded acquire waits (`PERSONA_DB_GUARD=off`). Node event handling runs on a per-machine ordered asynchronous queue (`PERSONA_DEVICES_ASYNC_EVENT_QUEUE=0` kill switch) with a `state.load` flush barrier so `Peer.Serve` stays O(1). `/api/v1/health` remains pure in-memory 200 for the self-update watchdog; readiness and deep diagnostics live on `/api/v1/ready` and `/api/v1/health/deep`.
+
+`statement_timeout` defaults to 30s on `:fg`, 5m on `:bg`, 10s on `:ctl`, and 2m on a single primary pool. `PERSONA_DB_STATEMENT_TIMEOUT` changes every role and `PERSONA_DB_STATEMENT_TIMEOUT_FG`, `_BG`, or `_CTL` overrides one; values are milliseconds or Go duration strings, and `0` or `off` disables the bound. An explicit `statement_timeout` in `database_url` wins over defaults and environment values; `WithStatementTimeout` is the explicit code override. Migration transactions, manager data-move `COPY` transactions (`CopyTables`), and key-rotation `ResealSecrets`/`SealingKeySettled` transactions use `SET LOCAL statement_timeout = '0'`, so intentionally long operations are not cut off by the pool default while pooled connections keep their default timeout once each transaction ends. These bounds are a backstop, not a substitute for ending transactions before I/O.
+
+Deep health exposes each pool's maximum, total, acquired, idle and waiting connections. `db_lock_waiting` counts this process's backends currently waiting for a Postgres lock, with bounded per-backend rows; `db_lock_not_available_total` counts SQLSTATE `55P03` from both `lock_timeout` and `NOWAIT`. They are telemetry only: they add no alert, restart, or other private operational policy.

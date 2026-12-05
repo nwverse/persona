@@ -59,6 +59,7 @@ const pillEffort = () => pill().querySelector("[data-pill-effort]")?.textContent
 const row = (key: string) => [...document.body.querySelectorAll<HTMLElement>("[data-panel-row]")].find((r) => r.dataset.panelRow === key)!;
 async function openPanel() {
   act(() => pill().click());
+  await act(async () => { await vi.dynamicImportSettled(); }); for (let i = 0; i < 8; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-view="models"] [data-panel-view-toggle]')?.click()); // four-dimension picker: New Agent opens on model + effort; these checks are of the engine & channel view
   await act(async () => vi.dynamicImportSettled());
   await flush();
   // These caller tests inspect model actions; disclose the catalog first.
@@ -118,9 +119,16 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+/** Advanced options are a fold whose fields mount when it opens: these tests reach into it, so open() opens it. */
+async function openAdvanced() {
+  const header = document.querySelector<HTMLButtonElement>('[data-testid="new-agent-advanced"] > button[aria-expanded]');
+  if (header?.getAttribute("aria-expanded") === "false") await act(async () => header.click());
+}
+
 async function open(key = "a", preset?: { machineId?: string; cwd?: string }) {
   act(() => root.render(<NewAgent key={key} open preset={preset} onClose={() => {}} />));
   await flush();
+  await openAdvanced();
 }
 
 describe("New agent's first message for Codex (#4961)", () => {
@@ -128,14 +136,14 @@ describe("New agent's first message for Codex (#4961)", () => {
     codexOptional = false;
     await open();
     await pick("model:codex\ngpt-5.5");
-    expect(document.body.textContent).toContain("第一条消息");
-    expect(document.body.textContent).not.toContain("第一条消息（可选）");
+    expect(document.body.textContent).toContain("你想让它做什么？");
+    expect(document.body.textContent).not.toContain("你想让它做什么？（可选）");
     expect(button("启动")!.disabled).toBe(true);
 
     codexOptional = true;
     await open("b");
     await pick("model:codex\ngpt-5.5");
-    expect(document.body.textContent).toContain("第一条消息（可选）");
+    expect(document.body.textContent).toContain("你想让它做什么？（可选）");
     expect(button("启动")!.disabled).toBe(false);
     act(() => button("启动")!.click());
     expect(launched).toEqual([expect.objectContaining({ launcher: "codex", agentType: "codex", inlinePrompt: true, text: "" })]);
@@ -167,6 +175,7 @@ describe("New agent's recent setups (#2134)", () => {
     for (const k of ["ArrowRight", "ArrowRight", "ArrowRight"]) await slide(k);
     expect(pillEffort()).toBe("High");
     act(() => pill().click());
+    await act(async () => { await vi.dynamicImportSettled(); }); for (let i = 0; i < 8; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-view="models"] [data-panel-view-toggle]')?.click()); // four-dimension picker: New Agent opens on model + effort; these checks are of the engine & channel view
     act(() => radio("计划模式")!.click());
     act(() => button("启动")!.click());
     expect(launched).toHaveLength(1);
@@ -203,6 +212,7 @@ describe("New agent's recent setups (#2134)", () => {
     await openPanel();
     expect(row("model:work\nsonnet").getAttribute("aria-pressed")).toBe("true");
     act(() => pill().click());
+    await act(async () => { await vi.dynamicImportSettled(); }); for (let i = 0; i < 8; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-view="models"] [data-panel-view-toggle]')?.click()); // four-dimension picker: New Agent opens on model + effort; these checks are of the engine & channel view
     // the form changed by hand: no longer that card
     await customizeCurrent();
     await slide("ArrowLeft");
@@ -211,6 +221,7 @@ describe("New agent's recent setups (#2134)", () => {
     // Start is the user's: it starts what the form holds
     await slide("ArrowRight");
     act(() => pill().click());
+    await act(async () => { await vi.dynamicImportSettled(); }); for (let i = 0; i < 8; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-view="models"] [data-panel-view-toggle]')?.click()); // four-dimension picker: New Agent opens on model + effort; these checks are of the engine & channel view
     act(() => button("启动")!.click());
     expect(launched[0]).toMatchObject({ machineId: "studio", cwd: "/code/notes-app", launcher: "work", model: "sonnet", effort: "xhigh", permissionMode: "bypassPermissions" });
   });

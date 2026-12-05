@@ -51,6 +51,21 @@ func TestSingle5xxStaysUnmarkedAndRetriesQuietly(t *testing.T) {
 	}
 }
 
+func TestRepeatedGatewayTimeoutSurfacesInFleet(t *testing.T) {
+	ft := newUpstreamFleetTest(t)
+	t0 := time.Now().Add(-time.Minute)
+	row := proto.Session{SessionID: "s1", Status: proto.StatusDone, UpdatedAt: t0, Rev: 1, TurnError: "Request timed out"}
+	ft.sessions("mac", row)
+	if sess := listed(t, ft.s, "mac", "s1"); sess.TurnErrorCode != "" {
+		t.Fatalf("single timeout marked as %q", sess.TurnErrorCode)
+	}
+	row.UpdatedAt, row.Rev = t0.Add(30*time.Second), 2
+	ft.sessions("mac", row)
+	if sess := listed(t, ft.s, "mac", "s1"); sess.TurnErrorCode != proto.TurnErrorUpstreamUnavailable {
+		t.Fatalf("second timeout did not surface as upstream unavailable: %+v", sess)
+	}
+}
+
 func TestAccountExhaustionSurfacesImmediatelyForExternalLoopSession(t *testing.T) {
 	ft := newUpstreamFleetTest(t)
 	ctx := context.Background()
@@ -193,7 +208,7 @@ func TestUpstreamUnavailableReadinessStaysNonBlockingInAllLocales(t *testing.T) 
 	if readinessBlocks(ReadinessStep{State: StepProblem, Code: proto.TurnErrorUpstreamUnavailable}) {
 		t.Fatal("upstream_unavailable must not put readiness into setup mode or block sending")
 	}
-	s := &Service{}
+	s := withKnowledge(&Service{})
 	titles := map[string]bool{}
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		st := s.readinessStep(lang, StepModel, StepProblem, proto.TurnErrorUpstreamUnavailable, "mac", "gw", "test_assistant")

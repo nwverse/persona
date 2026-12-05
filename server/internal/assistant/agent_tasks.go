@@ -23,9 +23,10 @@ func (s *Service) agentTasks(ctx context.Context) bool {
 	return v != nil && *v
 }
 
-// liveSideSupervisor reports whether id is a live, unarchived main-space assistant side conversation that can
-// supervise the work it dispatches (not main, a leader, the background supervisor, a task-leader agent ref, a
-// reporting conversation, a guest, or a runtime without supervision_policy).
+// liveSideSupervisor reports whether id is a live, unarchived assistant side conversation (a space's included) that can
+// supervise the work it dispatches (not main, a leader, the background supervisor, a task-leader agent ref, an Inbox
+// handling conversation, a side chat, a reporting conversation, a guest, or a runtime without supervision_policy). An unreadable
+// origin book does not establish side-supervision eligibility.
 func (s *Service) liveSideSupervisor(ctx context.Context, id string) bool {
 	if id == "" || s.isMain(ctx, id) || s.isLeader(ctx, id) || s.isBackground(ctx, id) || s.isLeaderRef(id) {
 		return false
@@ -37,17 +38,25 @@ func (s *Service) liveSideSupervisor(ctx context.Context, id string) bool {
 		return false
 	}
 	cfg := s.settings(ctx)
-	if cfg.MachineID == "" {
+	machine := s.directionMachine(ctx, cfg, id)
+	if machine == "" {
 		return false
 	}
-	c, ok := s.session(ctx, cfg.MachineID, id)
-	if !ok || !c.Assistant || c.IsDeleted() || c.Archived || c.Space != "" {
+	inbox, known := s.inboxOrigin(ctx, machine, id)
+	if !known || inbox {
+		return false
+	}
+	if aside, known := s.asideOrigin(ctx, machine, id); !known || aside {
+		return false // a side chat never supervises anything (aside_policy.go)
+	}
+	c, ok := s.session(ctx, machine, id)
+	if !ok || !c.Assistant || c.IsDeleted() || c.Archived {
 		return false
 	}
 	if runtimeSessionLacksSupervisionPolicy(c) {
 		return false
 	}
-	if _, guest, err := s.guestOf(ctx, cfg.MachineID, id); err != nil || guest {
+	if _, guest, err := s.guestOf(ctx, machine, id); err != nil || guest {
 		return false
 	}
 	return true
@@ -153,7 +162,8 @@ func (s *Service) assistantsConversation(ctx context.Context, machine string, c 
 	// Each on the machine it was recorded on: a session ID is only unique on its own computer.
 	if cfg := s.settings(ctx); c.SessionID != "" &&
 		(c.SessionID == cfg.Main && s.sameMachine(machine, cfg.mainRouteMachine()) ||
-			c.SessionID == cfg.BackgroundSupervisor && s.sameMachine(machine, cfg.BackgroundSupervisorMachineID)) {
+			c.SessionID == cfg.BackgroundSupervisor && s.sameMachine(machine, cfg.BackgroundSupervisorMachineID) ||
+			s.isLeader(ctx, c.SessionID) && s.sameMachine(machine, s.directionMachine(ctx, cfg, c.SessionID))) {
 		return true
 	}
 	return s.originNoted(ctx, machine, c.SessionID)

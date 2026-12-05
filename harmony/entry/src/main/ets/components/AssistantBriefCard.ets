@@ -1,5 +1,14 @@
 import { i18n } from '@kit.LocalizationKit';
+import { LengthMetrics } from '@kit.ArkUI';
+import { interactionIsDelegated } from '../models/InteractionDecision';
 import { briefWaitDuration } from '../core/PhoneBrief';
+import {
+  NeedsYouTimePart,
+  NeedsYouTimeStrings,
+  NeedsYouTimeTone,
+  formatNeedsYouTimeLine,
+  isValidWaitIso
+} from '../core/NeedsYouTime';
 import { Colors } from '../design/Colors';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { Symbols } from '../design/Symbols';
@@ -8,8 +17,18 @@ import { tr } from '../design/Strings';
 import { AssistantFeedModel } from '../models/AssistantFeed';
 import { BriefOpenButton, BriefRowActions } from './BriefRowActions';
 import { ClientModel } from '../models/ClientModel';
+import { toastCenter } from '../models/ToastCenter';
 import { ResourceRow, Wire } from '../models/Wire';
-import { nativeEnvironment } from '../platform/NativeEnvironment';
+import { Haptics } from '../platform/Haptics';
+import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import {
+  AcceptVerificationItem,
+  acceptAllItems,
+  acceptVerificationErrorKey,
+  isAcceptAllEligibleCount,
+  summarizeAcceptVerificationCounts,
+  VerificationCandidate
+} from '../core/AcceptVerifications';
 
 const STAGES: string[] = ['plan', 'develop', 'review', 'merge', 'deploy', 'verify'];
 
@@ -23,6 +42,31 @@ export struct AssistantBriefCard {
   @Event onOpenTriage: () => void = () => {};
   @Local pastOpen: boolean = false;
   @Local stageWidth: number = 0;
+  @Local private env: NativeEnvironment = nativeEnvironment;
+  @Local private needsTimeNow: number = Date.now();
+  private lastItemId: string = '';
+  private needsTickTimer: number = -1;
+
+  aboutToAppear(): void {
+    this.lastItemId = Wire.text(this.item, 'id');
+    this.needsTimeNow = Date.now();
+    this.needsTickTimer = setInterval(() => { this.needsTimeNow = Date.now(); }, 60000);
+  }
+
+  aboutToDisappear(): void {
+    if (this.needsTickTimer !== -1) {
+      clearInterval(this.needsTickTimer);
+      this.needsTickTimer = -1;
+    }
+  }
+
+  @Monitor('item') onItemChanged(): void {
+    const nextId = Wire.text(this.item, 'id');
+    if (nextId !== this.lastItemId) {
+      this.lastItemId = nextId;
+      this.pastOpen = false;
+    }
+  }
 
   @Computed get body(): Record<string, Object> { return Wire.object(this.item, 'body'); }
   @Computed get hasPastRows(): boolean { return this.rows('failed').length + this.rows('done').length > 0; }
@@ -92,6 +136,45 @@ export struct AssistantBriefCard {
     return this.model.language && this.model.language !== 'default' ? this.model.language : i18n.getSystemLanguage();
   }
 
+  private needsTimeStrings(): NeedsYouTimeStrings {
+    return {
+      justNow: tr('agent_time_just_now'),
+      minutesAgo: tr('needs_time_minutes_ago'),
+      hoursAgo: tr('needs_time_hours_ago'),
+      askedPrefix: tr('needs_time_asked'),
+      dueAt: tr('needs_time_due'),
+      leftUnderMin: tr('needs_time_left_under_min'),
+      leftSpan: tr('needs_time_left_span'),
+      justOverdue: tr('needs_time_just_overdue'),
+      overdueSpan: tr('needs_time_overdue_span'),
+      stillWaiting: tr('needs_time_still_waiting'),
+      unitMinutes: tr('needs_time_unit_minutes'),
+      unitHours: tr('needs_time_unit_hours'),
+      unitDays: tr('needs_time_unit_days')
+    };
+  }
+
+  private briefDeadlineInfo(row: Record<string, Object>): NeedsYouTimePart {
+    const deadline = Wire.text(row, 'deadline') || Wire.text(row, 'deadline_at') || undefined;
+    const askedAt = Wire.text(row, 'asked_at') || Wire.text(row, 'created_at') || undefined;
+    if (!isValidWaitIso(deadline) && !isValidWaitIso(askedAt)) {
+      const empty: NeedsYouTimePart = { text: '', tone: 'normal' };
+      return empty;
+    }
+    return formatNeedsYouTimeLine({
+      since: askedAt,
+      asked: Boolean(Wire.text(row, 'asked_at')),
+      deadline,
+      holds: Wire.bool(row, 'holds', false) || Wire.text(row, 'default') === 'never'
+    }, this.needsTimeNow, this.needsTimeStrings());
+  }
+
+  private briefDeadlineTint(tone: NeedsYouTimeTone): ResourceColor {
+    if (tone === 'overdue') return Colors.danger;
+    if (tone === 'soon') return Colors.working;
+    return Colors.secondary;
+  }
+
   private meta(row: Record<string, Object>): string {
     const wait = briefWaitDuration(Wire.number(row, 'waited_s'), this.language(),
       tr('session_brief_days'), tr('session_brief_hours'), tr('session_brief_minutes'));
@@ -121,8 +204,123 @@ export struct AssistantBriefCard {
       .replace('{step}', String(index + 1)).replace('{total}', String(STAGES.length));
   }
 
+  private briefTodoAsks(row: Record<string, Object>, rawTodo: Record<string, Object>): number {
+    let asks = Array.isArray(row['asks'])
+      ? (row['asks'] as Object[]).length
+      : Wire.number(row, 'asks', 0);
+    asks += Array.isArray(rawTodo['asks'])
+      ? (rawTodo['asks'] as Object[]).length
+      : Wire.number(rawTodo, 'asks', 0);
+    const id = Wire.text(rawTodo, 'id');
+    const agents = Wire.rows(rawTodo, 'agents').filter((a: Record<string, Object>) =>
+      !Wire.text(a, 'released_at') && !Wire.text(a, 'dismissed_at')
+    );
+    const decisions = this.model.pendingDecisions.length
+      ? this.model.pendingDecisions
+      : this.model.decision ? [this.model.decision] : [];
+    for (const d of decisions) {
+      if (interactionIsDelegated(d)) continue;
+      const parsed = Wire.parse(d.raw);
+      const matchesId = id && (Wire.text(Wire.object(parsed, 'todo'), 'id') === id || Wire.text(parsed, 'todo_id') === id);
+      const matchesAgent = agents.some((a: Record<string, Object>) =>
+        Wire.text(a, 'machine_id') === d.machine && Wire.text(a, 'session_id') === d.session
+      );
+      if (matchesId || matchesAgent) asks++;
+    }
+    if (asks === 0 && agents.length > 0) {
+      const hasAskingSession = this.model.sessions.some((s: ResourceRow) =>
+        s.manager === this.feed.owner &&
+        s.state === 'needs_you' &&
+        agents.some((a: Record<string, Object>) =>
+          Wire.text(a, 'machine_id') === s.machine && Wire.text(a, 'session_id') === (s.session || s.id)
+        )
+      );
+      if (hasAskingSession) asks++;
+    }
+    return asks;
+  }
+
+  private briefScope(): string {
+    return JSON.stringify([this.model.scope(), this.model.connectionGeneration(), this.feed.conversationId]);
+  }
+
+  private briefAcceptAllCandidates(): AcceptVerificationItem[] {
+    if (!this.owned() || !this.model.mainId || this.feed.conversationId !== this.model.mainId) return [];
+    const candidates: VerificationCandidate[] = [];
+    for (const row of this.rows('accept')) {
+      if (this.feed.briefOutcome('accept', row) === 'completed') continue;
+      const id = Wire.text(row, 'id');
+      const rawTodo = this.feed.directoryTodos.find((t: Record<string, Object>) => Wire.text(t, 'id') === id);
+      if (rawTodo) {
+        candidates.push({ todo: rawTodo, asks: this.briefTodoAsks(row, rawTodo) });
+      }
+    }
+    return acceptAllItems(candidates);
+  }
+
+  private promptBriefAcceptAll(items: AcceptVerificationItem[]): void {
+    if (!this.owned() || !items.length || this.feed.acceptingVerifications) return;
+    Haptics.tap();
+    const count = items.length;
+    const scope = this.briefScope();
+    const titleKey = count === 1 ? 'accept_all_title_one' : 'accept_all_title_other';
+    this.getUIContext().showAlertDialog({
+      title: tr(titleKey).replace('{count}', String(count)),
+      message: tr('accept_all_message'),
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: {
+        value: tr('accept_all_confirm'),
+        action: () => {
+          if (!this.owned() || this.briefScope() !== scope) return;
+          void this.executeBriefAcceptAll(items);
+        }
+      }
+    });
+  }
+
+  private async executeBriefAcceptAll(items: AcceptVerificationItem[]): Promise<void> {
+    const scope = this.briefScope();
+    try {
+      const reply = await this.feed.acceptVerifications(items);
+      if (!reply || !this.owned() || this.briefScope() !== scope) return;
+      const summary = summarizeAcceptVerificationCounts(
+        reply.accepted,
+        reply.handled,
+        reply.skipped,
+        reply.failed,
+        reply.detailCode || ''
+      );
+      if (summary.kind === 'success') {
+        Haptics.success();
+        toastCenter.success(tr(summary.messageKey).replace('{count}', String(summary.acceptedCount)));
+      } else if (summary.kind === 'partial') {
+        Haptics.warning();
+        toastCenter.info(
+          tr(summary.messageKey)
+            .replace('{count}', String(summary.acceptedCount))
+            .replace('{left}', String(summary.leftCount))
+        );
+      } else {
+        Haptics.error();
+        toastCenter.error(tr(summary.messageKey));
+      }
+    } catch (error) {
+      if (!this.owned() || this.briefScope() !== scope) return;
+      Haptics.error();
+      const rec = error as Object as Record<string, Object>;
+      const status = typeof rec['status'] === 'number' ? rec['status'] as number : 0;
+      const code = typeof rec['code'] === 'string' ? rec['code'] as string : '';
+      toastCenter.error(tr(acceptVerificationErrorKey(status, code)));
+    }
+  }
+
   @Builder note(value: string) {
-    Text(value).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
+    Text(value)
+      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('caption'))
+      .maxFontScale(Tokens.typeMaxScale('caption'))
+      .fontFeature(Tokens.tabularNumerals)
+      .fontColor(Colors.secondary)
       .wordBreak(WordBreak.BREAK_WORD)
   }
 
@@ -134,9 +332,14 @@ export struct AssistantBriefCard {
     Row({ space: 8 }) {
       Stack() {
         Rect().fill(tint).opacity(0.14).radius(6).width('100%').height('100%')
-        SymbolGlyph(icon).fontSize(Tokens.interfaceFontVp(14, nativeEnvironment.fontScale)).fontColor([tint])
-      }.width(PhoneStyle.formSize(24, 32, nativeEnvironment.fontScale)).aspectRatio(1)
-      Text(label).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontWeight(600).fontColor(Colors.secondary)
+        SymbolGlyph(icon).fontSize(Tokens.cappedFontVp('caption', this.env.fontScale, this.env.isCompactSlab)).fontColor([tint])
+      }.width(PhoneStyle.formSize(24, 32, this.env.fontScale)).aspectRatio(1)
+      Text(label)
+        .fontSize(Tokens.typeSize('sectionHeader', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('sectionHeader'))
+        .maxFontScale(Tokens.typeMaxScale('sectionHeader'))
+        .fontFeature(Tokens.tabularNumerals)
+        .fontWeight(600).fontColor(Colors.secondary)
     }.padding({top: 4}).accessibilityGroup(true)
   }
 
@@ -146,13 +349,13 @@ export struct AssistantBriefCard {
         Divider().strokeWidth(1).color(index === 0 ? Color.Transparent : index <= current ? Colors.positive : Colors.divider).layoutWeight(1)
         Divider().strokeWidth(1).color(index === STAGES.length - 1 ? Color.Transparent : index < current ? Colors.positive : Colors.divider).layoutWeight(1)
       }.width('100%')
-      Circle().width(PhoneStyle.formSize(16, 21, nativeEnvironment.fontScale)).aspectRatio(1)
+      Circle().width(PhoneStyle.formSize(16, 21, this.env.fontScale)).aspectRatio(1)
         .fill(index < current ? Colors.positive : index === current ? Colors.link : Colors.surface)
         .stroke(index > current ? Colors.divider : Color.Transparent).strokeWidth(1)
       if (index < current) SymbolGlyph(Symbols.check).fontSize('12vp').fontColor([Colors.onAction])
-      if (index === current) Circle().width(PhoneStyle.formSize(18, 24, nativeEnvironment.fontScale)).aspectRatio(1)
+      if (index === current) Circle().width(PhoneStyle.formSize(18, 24, this.env.fontScale)).aspectRatio(1)
         .fill(Color.Transparent).stroke(Colors.link).strokeWidth(1).opacity(0.35)
-    }.width('100%').height(PhoneStyle.formSize(18, 24, nativeEnvironment.fontScale))
+    }.width('100%').height(PhoneStyle.formSize(18, 24, this.env.fontScale))
   }
 
   @Builder stages(stage: string) {
@@ -161,7 +364,10 @@ export struct AssistantBriefCard {
         ForEach(STAGES, (name: string, index: number) => {
           Column({ space: 4 }) {
             this.stageDot(index, STAGES.indexOf(stage))
-            if (this.stageNamesFit) Text(tr('session_brief_stage_' + name)).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13))
+            if (this.stageNamesFit) Text(tr('session_brief_stage_' + name))
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontColor(name === stage ? Colors.link : index < STAGES.indexOf(stage) ? Colors.ink : Colors.secondary)
               .fontWeight(name === stage ? 600 : FontWeight.Normal).textAlign(TextAlign.Center).maxLines(1)
           }.layoutWeight(1).accessibilityGroup(!this.stageNamesFit)
@@ -170,7 +376,11 @@ export struct AssistantBriefCard {
         }, (name: string) => name)
       }.width('100%')
       if (!this.stageNamesFit) Text(this.stageText('session_brief_stage_summary', stage))
-        .fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontWeight(600).fontColor(Colors.link)
+        .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontFeature(Tokens.tabularNumerals)
+        .fontWeight(600).fontColor(Colors.link)
     }.width('100%').onAreaChange((_: Area, area: Area) => { this.stageWidth = Number(area.width); })
       .alignItems(HorizontalAlign.Start).accessibilityGroup(this.stageNamesFit)
       .accessibilityText(this.stageNamesFit ? this.stageText('session_brief_stage_accessibility', stage) : '')
@@ -183,15 +393,19 @@ export struct AssistantBriefCard {
   }
 
   @Builder title(row: Record<string, Object>) {
-    Text(Wire.text(row, 'title') || Wire.text(row, 'why')).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15))
-      .fontWeight(FontWeight.Medium).lineHeight(PhoneStyle.settingsExampleLineHeight(18, 25.33, nativeEnvironment.fontScale))
+    Text(Wire.text(row, 'title') || Wire.text(row, 'why'))
+      .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('secondary'))
+      .maxFontScale(Tokens.typeMaxScale('secondary'))
+      .fontWeight(FontWeight.Medium)
+      .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
       .fontColor(Colors.ink).wordBreak(WordBreak.BREAK_WORD)
   }
 
   @Builder pastRow(section: string, row: Record<string, Object>) {
     Row({space: 8}) {
       SymbolGlyph(section === 'done' ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.exclamationmark_circle_fill'))
-        .fontSize(Tokens.interfaceFontVp(14, nativeEnvironment.fontScale)).fontColor([section === 'done' ? Colors.positive : Colors.danger])
+        .fontSize(Tokens.cappedFontVp('caption', this.env.fontScale, this.env.isCompactSlab)).fontColor([section === 'done' ? Colors.positive : Colors.danger])
       Column({space: 2}) {
         this.title(row)
         if (this.pastDetail(section, row)) this.note(this.pastDetail(section, row))
@@ -208,6 +422,14 @@ export struct AssistantBriefCard {
         Column({space: 2}) {
           this.title(row)
           if (section === 'waiting') this.note(this.meta(row))
+          if (section === 'waiting' && this.briefDeadlineInfo(row).text) {
+            Text(this.briefDeadlineInfo(row).text)
+              .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
+              .fontFeature(Tokens.tabularNumerals)
+              .fontColor(this.briefDeadlineTint(this.briefDeadlineInfo(row).tone))
+          }
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         if ((section === 'waiting' || section === 'progress') && this.destination(section, row)) {
           BriefOpenButton({title: Wire.text(row, 'title'), identity: 'assistant.brief.' + section + '.' + Wire.text(row, 'id'),
@@ -215,7 +437,11 @@ export struct AssistantBriefCard {
         }
       }.width('100%')
       if (section === 'accept' && Wire.text(row, 'verdict')) {
-        Text(Wire.text(row, 'verdict')).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.ink)
+        Text(Wire.text(row, 'verdict'))
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.ink)
       }
       if (section === 'accept' && Wire.text(row, 'detail')) this.note(Wire.text(row, 'detail'))
       if (section === 'accept' && Wire.text(row, 'recommend')) {
@@ -223,6 +449,14 @@ export struct AssistantBriefCard {
       }
       if (section === 'later' || section === 'accept') {
         this.note(this.meta(row))
+        if (this.briefDeadlineInfo(row).text) {
+          Text(this.briefDeadlineInfo(row).text)
+            .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
+            .fontFeature(Tokens.tabularNumerals)
+            .fontColor(this.briefDeadlineTint(this.briefDeadlineInfo(row).tone))
+        }
         BriefRowActions({feed: this.feed, item: this.item, row: row, section: section, active: this.owned(),
           showsOpen: !!this.destination(section, row), onOpen: () => this.openRow(section, row)})
       }
@@ -233,12 +467,38 @@ export struct AssistantBriefCard {
 
   @Builder section(section: string, icon: Resource, tint: ResourceColor) {
     Column({ space: 4 }) {
-      this.heading(tr('session_brief_' + section + '_count').replace('{count}', String(this.count(section))), icon, tint)
+      Flex({
+        wrap: FlexWrap.Wrap,
+        alignItems: ItemAlign.Center,
+        alignContent: FlexAlign.Center,
+        justifyContent: FlexAlign.SpaceBetween,
+        space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) }
+      }) {
+        Row() {
+          this.heading(tr('session_brief_' + section + '_count').replace('{count}', String(this.count(section))), icon, tint)
+        }
+        .flexShrink(1)
+        if (section === 'accept' && isAcceptAllEligibleCount(this.briefAcceptAllCandidates().length)) {
+          Button(tr('accept_all_button').replace('{count}', String(this.briefAcceptAllCandidates().length)), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: 32 })
+            .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
+            .padding({ left: 10, right: 10 })
+            .backgroundColor(Colors.action)
+            .fontColor(Colors.onAction)
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .enabled(!this.feed.acceptingVerifications && this.model.connected)
+            .onClick(() => { this.promptBriefAcceptAll(this.briefAcceptAllCandidates()); })
+            .id('assistant.brief.accept_all')
+        }
+      }
+      .width('100%')
       if (!this.rows(section).length && (section === 'waiting' || section === 'accept')) this.note(tr('session_brief_empty'))
       ForEach(this.rows(section), (row: Record<string, Object>) => {
         if (section !== 'accept' || this.feed.briefOutcome(section, row) !== 'completed') this.itemRow(section, row)
       },
-        (row: Record<string, Object>, index: number) => JSON.stringify([section, index, row]))
+        (row: Record<string, Object>, index: number) => section + ':' + String(index) + ':' + Wire.text(row, 'id') + ':' + Wire.text(row, 'title') + ':' + Wire.text(row, 'verdict') + ':' + Wire.text(row, 'detail'))
       this.more(this.count(section) - this.rows(section).length)
     }.width('100%').alignItems(HorizontalAlign.Start).id('assistant.brief.' + section)
   }
@@ -259,9 +519,9 @@ export struct AssistantBriefCard {
       }
       if (!this.hasPastRows || this.pastOpen) {
         ForEach(this.rows('failed'), (row: Record<string, Object>) => { this.pastRow('failed', row) },
-          (row: Record<string, Object>, index: number) => JSON.stringify([index, row]))
+          (row: Record<string, Object>, index: number) => String(index) + ':' + Wire.text(row, 'id') + ':' + Wire.text(row, 'title') + ':' + Wire.text(row, 'detail'))
         ForEach(this.rows('done'), (row: Record<string, Object>) => { this.pastRow('done', row) },
-          (row: Record<string, Object>, index: number) => JSON.stringify([index, row]))
+          (row: Record<string, Object>, index: number) => String(index) + ':' + Wire.text(row, 'id') + ':' + Wire.text(row, 'title') + ':' + Wire.text(row, 'detail'))
         this.more(this.count('failed') + this.count('done') - this.rows('failed').length - this.rows('done').length)
       }
     }.width('100%').alignItems(HorizontalAlign.Start)
@@ -273,9 +533,18 @@ export struct AssistantBriefCard {
       this.note(tr('session_brief_setup_note'))
       ForEach(this.setupRows, (line: Record<string, Object>) => {
         Row({ space: 12 }) {
-          Text(Wire.text(line, 'text')).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.ink).layoutWeight(1)
+          Text(Wire.text(line, 'text'))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.ink).layoutWeight(1)
           if (['triage_decide', 'triage_auto_continue', 'triage_wake'].includes(Wire.text(line, 'id')) && this.owned()) {
-            Button(tr('open_settings'), {type: ButtonType.Capsule}).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13))
+            Button(tr('open_settings'), {type: ButtonType.Capsule})
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .labelStyle({maxLines: 1, overflow: TextOverflow.Ellipsis})
+              .constraintSize({minHeight: Tokens.controlBar})
               .fontWeight(600).padding({left: 12, right: 12}).backgroundColor(Colors.control).fontColor(Colors.link)
               .onClick(() => { if (this.owned()) this.onOpenTriage(); }).id('assistant.brief.setup.' + Wire.text(line, 'id'))
           }
@@ -287,8 +556,11 @@ export struct AssistantBriefCard {
   build() {
     Column({ space: 8 }) {
       Row({ space: 8 }) {
-        SymbolGlyph($r('sys.symbol.sun_max_fill')).fontSize(Tokens.interfaceFontVp(13, nativeEnvironment.fontScale)).fontColor([Colors.secondary])
-        Text(Wire.text(this.body, 'title') || tr('assistant_detail_brief')).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13))
+        SymbolGlyph($r('sys.symbol.sun_max_fill')).fontSize(Tokens.cappedFontVp('caption', this.env.fontScale, this.env.isCompactSlab)).fontColor([Colors.secondary])
+        Text(Wire.text(this.body, 'title') || tr('assistant_detail_brief'))
+          .fontSize(Tokens.typeSize('sectionHeader', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('sectionHeader'))
+          .maxFontScale(Tokens.typeMaxScale('sectionHeader'))
           .maxLines(1).fontWeight(600).fontColor(Colors.secondary)
       }
       if (Wire.bool(this.body, 'waiting_unknown')) {

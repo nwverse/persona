@@ -136,8 +136,8 @@ func (n *Node) worktreeDelete(ctx context.Context, kind, id string, raw json.Raw
 		if err != nil {
 			return nil, err
 		}
-		return proto.WorktreeDeletePreview{WorkspaceID: id, Kind: kind, HostID: "local", InstanceID: w.InstanceID,
-			Path: w.Path, Branch: strings.TrimPrefix(w.Branch, "refs/heads/"), Dirty: dirty,
+		return proto.WorktreeDeletePreview{WorkspaceID: proto.PaneWorkspaceID(id), Kind: proto.WorktreeDeletePreviewKind(kind), HostID: "local",
+			InstanceID: proto.WorktreeInstanceID(w.InstanceID), Path: w.Path, Branch: strings.TrimPrefix(w.Branch, "refs/heads/"), Dirty: dirty,
 			Folder: folderComposerWorkspace(w), PreviewToken: key}, nil
 	}
 	if time.Since(prior.created) > 10*time.Minute || !os.SameFile(prior.pathInfo, current.pathInfo) ||
@@ -167,6 +167,14 @@ func (n *Node) worktreeDelete(ctx context.Context, kind, id string, raw json.Raw
 	if folderComposerWorkspace(w) && strings.HasPrefix(id, "folder:") {
 		err = o.c.Call(ctx, 2*time.Minute, "folderWorkspace.delete", map[string]any{
 			"folderWorkspaceId": strings.TrimPrefix(id, "folder:"), "requireUniqueId": true}, &result)
+	} else if o.orcaProjectRootAt(ctx, &w) != "" {
+		// A project's own folder (a folder project's worktree Persona made with Git, #13363): Orca's worktree.rm
+		// refuses it, so it goes the way worktree.remove takes it (git, then Orca forgets the project).
+		removed, rerr := n.worktreeRemove(ctx, kind, w.Path, in.DeleteBranch, in.Force)
+		if rerr != nil {
+			return nil, rerr
+		}
+		result.Removed, result.BranchDeleted = removed.Removed, removed.BranchDeleted
 	} else {
 		err = o.c.Call(ctx, 2*time.Minute, "worktree.rm", map[string]any{"worktree": "id:" + id, "hostId": "local",
 			"deleteBranch": in.DeleteBranch, "force": in.Force, "runHooks": true, "waitForBackgroundRemoval": true}, &result)
@@ -177,18 +185,18 @@ func (n *Node) worktreeDelete(ctx context.Context, kind, id string, raw json.Raw
 		if errors.As(err, &rpcErr) && rpcErr.Code != "runtime_timeout" {
 			return nil, orcaErr(err)
 		}
-		return proto.WorktreeDeleteResult{WorkspaceID: id, State: "unknown"}, nil
+		return proto.WorktreeDeleteResult{WorkspaceID: proto.PaneWorkspaceID(id), State: proto.WorktreeDeleteResultStateUnknown}, nil
 	}
 	if result.Removing || !result.Removed {
-		state := "unknown"
+		state := proto.WorktreeDeleteResultStateUnknown
 		if result.Removing {
-			state = "removing"
+			state = proto.WorktreeDeleteResultStateRemoving
 		}
 		// Folder unregister replies may omit removed; catalog reconciliation is authoritative for folders.
 		if folderComposerWorkspace(w) {
 			return n.reconcileComposerDeletion(ctx, prior), nil
 		}
-		return proto.WorktreeDeleteResult{WorkspaceID: id, State: state}, nil
+		return proto.WorktreeDeleteResult{WorkspaceID: proto.PaneWorkspaceID(id), State: state}, nil
 	}
 	// Even a runtime completion acknowledgement must agree with the host-owned catalog and checkout disappearance.
 	completed := n.reconcileComposerDeletion(ctx, prior)
@@ -222,7 +230,7 @@ func sameComposerWorkspace(a, b orcart.Worktree) bool {
 
 func (n *Node) reconcileComposerDeletion(ctx context.Context, prior *composerDeletion) proto.WorktreeDeleteResult {
 	w := prior.workspace
-	res := proto.WorktreeDeleteResult{WorkspaceID: w.WorktreeID, State: "unknown"}
+	res := proto.WorktreeDeleteResult{WorkspaceID: proto.PaneWorkspaceID(w.WorktreeID), State: proto.WorktreeDeleteResultStateUnknown}
 	h, err := n.hostOfKind("orca")
 	if err != nil {
 		return res
@@ -246,9 +254,9 @@ func (n *Node) reconcileComposerDeletion(ctx context.Context, prior *composerDel
 		if !sameComposerWorkspace(w, current) {
 			return res
 		}
-		res.State = "present"
+		res.State = proto.WorktreeDeleteResultStatePresent
 		if current.Removing {
-			res.State = "removing"
+			res.State = proto.WorktreeDeleteResultStateRemoving
 		}
 		return res
 	}
@@ -257,7 +265,7 @@ func (n *Node) reconcileComposerDeletion(ctx context.Context, prior *composerDel
 			return res
 		}
 	}
-	res.Removed, res.State = true, "removed"
+	res.Removed, res.State = true, proto.WorktreeDeleteResultStateRemoved
 	return res
 }
 

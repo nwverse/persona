@@ -53,7 +53,7 @@
   "mail_client_id_empty": "请输入 Entra 应用的「应用程序(客户端) ID」",
   "mail_client_id_invalid": "客户端 ID 格式不正确，应为 xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
   "setting_awaySummaryEnabled": "返回时总结进展",
-  "setting_awaySummaryEnabled_detail": "离开 5 分钟及以上后返回时，Claude 会先为你汇总期间的进展。",
+  "setting_awaySummaryEnabled_detail": "离开 5 分钟及以上后返回时，Persona 会先为你汇总期间的进展。",
   "setting_alwaysThinkingEnabled": "回答前始终先思考",
   "setting_alwaysThinkingEnabled_detail": "Claude 每次回答前都会先深入思考：结果更准确，但响应较慢且消耗更多额度。",
   "setting_effortLevel": "思考强度",
@@ -105,5 +105,11 @@
   "setting_agentMode_detail": "auto 模式会自动批准安全操作，必要时仍会询问你。完全跳过审批由工具权限控制。",
   "setting_service_tier": "速度",
   "setting_service_tier_detail": "Fast 模式会增加用量或费用，适用于支持该模式的新建 Codex 会话。",
-  "speed_standard": "标准"
+  "speed_standard": "标准",
+  "setting_model_ignored": "config.toml 中保存的模型「{value}」格式无效，Codex 无法发送该名称。请选择有效模型或恢复默认以清除。",
+  "setting_model_ignored_suggest": "config.toml 中保存的模型「{value}」格式无效，Codex 无法发送该名称。请改为「{suggestion}」，或恢复默认。",
+  "setting_orchestrator.planner": "Orchestrator 思考模型 (Planner)",
+  "setting_orchestrator.planner_detail": "使用 Antigravity Orchestrator 混合模型时的默认思考（规划）模型；留空则沿用 Antigravity 内置默认。",
+  "setting_orchestrator.executor": "Orchestrator 执行模型 (Executor)",
+  "setting_orchestrator.executor_detail": "使用 Antigravity Orchestrator 混合模型时的默认执行模型；留空则沿用 Antigravity 内置默认。"
 }

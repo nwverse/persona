@@ -1,5 +1,5 @@
 // Settings › Connectors › Lark bot (docs/extensions/bots.md, the app's FeishuBotModel): GET / PUT /api/v1/bots/feishu, pairing with a
-// code sent to the bot from Feishu, and what the bot may do. Pure helpers here; the page is views/settings/FeishuBot.tsx.
+// code sent to the bot from Feishu, and what the bot may do. Pure helpers here; Settings uses views/settings/integrations/FeishuBotSection.tsx.
 import { t } from "../i18n";
 import { api } from "./api";
 import type { ScopedAssistantClient } from "./scoped-assistant-api";
@@ -9,6 +9,8 @@ export interface BotFeatures {
   cards: boolean;
   all_cards: boolean;
   pushes: boolean;
+  /** Routine normal background-agent completions also post a digest card to the Lark DM; off by default so only failed, blocked, or needs-reply turns interrupt. A hub from before leaves it out. */
+  agent_done?: boolean;
   sync: boolean;
   agents: boolean;
   /** The main conversation's tasks are told in the chat (#2768); a hub from before leaves it out. */
@@ -102,7 +104,7 @@ export interface FeishuBotUpdate {
   larkcli_profile?: string;
 }
 
-export const DEFAULT_FEATURES: BotFeatures = { main: true, cards: true, all_cards: false, pushes: false, sync: false, agents: false, reports: true, board: false, only_conclusions: false, workbench: false, report_steps: false, answer_new_card: false, topic_cot: true, dm_cot: false, cot_answer: false, read_group: false, read_group_direct: false };
+export const DEFAULT_FEATURES: BotFeatures = { main: true, cards: true, all_cards: false, pushes: false, agent_done: false, sync: false, agents: false, reports: true, board: false, only_conclusions: false, workbench: false, report_steps: false, answer_new_card: false, topic_cot: true, dm_cot: false, cot_answer: false, read_group: false, read_group_direct: false };
 
 /** What a hub from before the setting does: nudge after an hour. */
 export const DEFAULT_NUDGE_AFTER = 60;

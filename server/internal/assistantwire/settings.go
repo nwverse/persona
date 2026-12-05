@@ -8,6 +8,10 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
+const RoutePatchAssistantSettings = "PATCH /api/v1/assistant"
+
+func init() { Routes = append(Routes, RoutePatchAssistantSettings) }
+
 // ---- the assistant's settings, and the conversations the hub's features start (docs/assistant/assistant.md "Boundary with hub") ----
 
 // Profile is the assistant's settings (settings `assistant`, its own) as the hub's own features need them, in every
@@ -32,6 +36,9 @@ type Profile struct {
 	// Attention is the attention mode the user set (attention.go, #13503), which the hub's push filter reads; nil (an
 	// older manager, or never set) is normal. The hub reads its end itself (Attention.Effective).
 	Attention *Attention `json:"attention,omitempty"`
+	// SupervisedTasksQuietUnread opts supervised task Agent sessions (agent_start / task_plan) out of Unread and
+	// agent_done notifications unless escalated (needs_you) or personally replied to by the owner. Default false.
+	SupervisedTasksQuietUnread bool `json:"supervised_tasks_quiet_unread,omitempty"`
 }
 
 // LabsEventType is the client event discriminator for Labs receipts.
@@ -136,7 +143,7 @@ const (
 	DeviceAssistantWarm = "assistant.warm"
 	// DeviceAssistantMemory: {op, cwd, name?, content?} → the memory files (op list) or {}.
 	DeviceAssistantMemory = "assistant.memory"
-	// DeviceAssistantCompact: {session_id, only_running?} → {}; only_running refuses not_running instead of starting a
+	// DeviceAssistantCompact: {session_id, only_running?, lang?} → {}; only_running refuses not_running instead of starting a
 	// process that is not running (an older node ignores it and starts one).
 	DeviceAssistantCompact = "assistant.compact"
 	// DeviceAssistantHandoff: {session_id} → {summary, recent}: what a main conversation leaves for the next one.
@@ -164,14 +171,17 @@ type StartParams struct {
 	Text                string        `json:"text"`
 	Images              []proto.Image `json:"images,omitempty"`
 	Launcher            string        `json:"launcher,omitempty"`
+	Runtime             string        `json:"runtime,omitempty"` // explicit execution identity; Launcher is a legacy boundary hint
+	Channel             string        `json:"channel,omitempty"`
 	Model               string        `json:"model,omitempty"`      // the first message's model, picked as a message's is (#5033)
 	ConfigDir           string        `json:"config_dir,omitempty"` // Claude profile on the target machine; "" private, "legacy" old resolution, "default" unset
 	PermissionMode      string        `json:"permission_mode,omitempty"`
 	Effort              string        `json:"effort,omitempty"`
 	// ServiceTier: the native speed for a new Codex conversation, acknowledged before its first turn. Independent of Effort.
-	ServiceTier string `json:"service_tier,omitempty"`
-	Purpose     string `json:"purpose,omitempty"`    // the model configuration's purpose; "" is the main chat's
-	MachineID   string `json:"machine_id,omitempty"` // "" is the assistant's machine
+	ServiceTier  string                    `json:"service_tier,omitempty"`
+	Orchestrator *proto.OrchestratorConfig `json:"orchestrator,omitempty"`
+	Purpose      string                    `json:"purpose,omitempty"`    // the model configuration's purpose; "" is the main chat's
+	MachineID    string                    `json:"machine_id,omitempty"` // "" is the assistant's machine
 	// Space: "health" starts it in the health space (its own directory, instructions and memory, docs/assistant/health.md);
 	// "" is the assistant's own.
 	Space string `json:"space,omitempty"`
@@ -308,6 +318,9 @@ const (
 	// SettingsList: {} → {settings: [Setting]}: the hub's own settings persona_settings offers; app.tool persona_settings
 	// runs get / set / add / remove on them (a change waits for the user's approval on the phone).
 	SettingsList = "settings.list"
+	// SettingsListFiltered: SettingsFilter → SettingsCatalog: only the hub's own settings, as they are: the assistant
+	// matches and trims them with the filter (settingscatalog), as it does its local owners', which it asks separately.
+	SettingsListFiltered = "settings.list_filtered"
 )
 
 // Setting is one of the hub's settings persona_settings offers.
@@ -317,4 +330,19 @@ type Setting struct {
 	About   string   `json:"about"`
 	Value   string   `json:"value,omitempty"` // what set / add take, for the model
 	Actions []string `json:"actions"`
+	// Category is the owner's open category for filtered discovery. Legacy catalogs omit it.
+	Category string `json:"category,omitempty"`
+}
+
+// SettingsFilter selects entries in an owner's catalog by category and search text.
+type SettingsFilter struct {
+	Category string `json:"category,omitempty"`
+	Query    string `json:"query,omitempty"`
+}
+
+// SettingsCatalog is one owner's answer. Categories includes the matching categories even when entries were capped.
+type SettingsCatalog struct {
+	Settings   []Setting `json:"settings"`
+	Categories []string  `json:"categories,omitempty"`
+	Truncated  bool      `json:"truncated,omitempty"`
 }

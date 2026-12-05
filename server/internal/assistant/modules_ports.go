@@ -7,7 +7,9 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -27,6 +29,9 @@ func (s *Service) modulePorts() modapi.Ports {
 		Delivery: briefDeliveryPort{s: s},
 		DayRecap: briefDayRecapPort{s: s},
 		Prompts:  briefPromptPort{},
+
+		WeeklyReview:    weeklyReviewPort{s: s},
+		OwnerUtterances: ownerwords.NewPort(ownerWordsHost{s}), // with its triage, which the Task Workspace runs
 	}
 }
 
@@ -85,7 +90,7 @@ func (p briefTaskPort) AskCopy(todoID, lang string) (modapi.BriefAsk, bool) {
 		Conclusion:    a.Conclusion,
 		Outcome:       a.Outcome,
 		Recommend:     a.Recommend,
-		Verdict:       verdictText(l, &a, delivery),
+		Verdict:       clip(oneLine(verdictText(l, &a, delivery)), decisionSummaryMaxRunes),
 		RecommendText: recommendText(l, &a),
 		Decide:        decideAsk(&a),
 	}, true
@@ -105,7 +110,7 @@ func (p briefTaskPort) TodayFailures(ctx context.Context, since time.Time, loc *
 	out := make([]modapi.BriefFailure, len(rows))
 	for i, x := range rows {
 		out[i] = modapi.BriefFailure{
-			Kind: x.Kind, ID: x.ID, Ref: x.Ref, Title: x.Title, At: x.At, Why: x.Why, Skipped: x.Skipped,
+			Kind: string(x.Kind), ID: string(x.ID), Ref: x.Ref, Title: x.Title, At: x.At, Why: x.Why, Skipped: x.Skipped,
 		}
 	}
 	return out, total
@@ -116,6 +121,10 @@ func (p briefTaskPort) NorthStar(ctx context.Context, now time.Time, loc *time.L
 	lines := ns.lines(i18n.Lang(lang))
 	b := ns.body(lines)
 	_, hasStore := p.s.store().(northStarStore)
+	today := ns.Today
+	attention := ns.Unknown || !ns.yesterdayOK || today.Interruptions.Total != 0 || ns.Yesterday.Interruptions.Total != 0 ||
+		today.Interruptions.RepeatedItems != 0 || today.Interruptions.PendingAuthorization.Count != 0 ||
+		len(today.Availability.Failures) != 0 || today.ProactiveSync != nil && today.ProactiveSync.Directions > 0
 	return modapi.BriefNorthStar{
 		Lines:                  b.Lines,
 		Interruptions:          b.Interruptions,
@@ -126,6 +135,7 @@ func (p briefTaskPort) NorthStar(ctx context.Context, now time.Time, loc *time.L
 		Attempts:               b.Attempts,
 		OK:                     b.OK,
 		HasStore:               hasStore,
+		Attention:              attention,
 	}
 }
 
@@ -140,6 +150,10 @@ func (p briefTaskPort) Confirmations(ctx context.Context, now time.Time, loc *ti
 			UserNotified: row.UserNotified, AutoAuthorized: row.AutoAuthorized,
 		}
 	}
+	lines := p.s.confirmationLines(l, c)
+	if extra := p.s.selfCheckBriefLines(ctx, l, now, loc); len(extra) > 0 {
+		lines = append(lines, extra...)
+	}
 	return modapi.BriefConfirmations{
 		Unknown:        c.Unknown,
 		Since:          c.Since,
@@ -147,7 +161,7 @@ func (p briefTaskPort) Confirmations(ctx context.Context, now time.Time, loc *ti
 		AutoAuthorized: c.AutoAuthorized,
 		Sources:        sources,
 		Summary:        c.summary(l),
-		Lines:          p.s.confirmationLines(l, c),
+		Lines:          lines,
 	}
 }
 
@@ -214,6 +228,14 @@ func fromBriefSetup(b *modapi.BriefSetup) *setupBlock {
 // ---- TodoPort ----
 
 type briefTodoPort struct{ s *Service }
+
+func (p briefTodoPort) InventoryLoaded() bool { return p.s.todosLoaded() }
+
+func (p briefTodoPort) Personal() modapi.PersonalTodoPort { return personalTodoPort{s: p.s} }
+
+func (p briefTodoPort) WorkspaceConfig() modapi.WorkspaceConfigPort {
+	return workspaceConfigPort{s: p.s}
+}
 
 func (p briefTodoPort) OpenProgressTodos(ctx context.Context) []modapi.BriefTodoProgress {
 	var out []modapi.BriefTodoProgress
@@ -307,6 +329,10 @@ func (p briefInboxPort) FollowingSignals(ctx context.Context) []modapi.BriefInbo
 	return toBriefInboxSignals(p.s.followingInboxItems(ctx))
 }
 
+func (p briefInboxPort) SourceSyncFacts(ctx context.Context, now time.Time, lang string) []string {
+	return p.s.sourceSyncFacts(ctx, now, i18n.Lang(lang), true)
+}
+
 func toBriefInboxSignals(items []InboxItem) []modapi.BriefInboxSignal {
 	out := make([]modapi.BriefInboxSignal, len(items))
 	for i, it := range items {
@@ -345,7 +371,7 @@ func (p briefLaterPort) Rows(ctx context.Context, lang, web string, now time.Tim
 type briefDayRecapPort struct{ s *Service }
 
 func (p briefDayRecapPort) TodaysRecordings(ctx context.Context, now time.Time, loc *time.Location) []modapi.BriefDayRecording {
-	e, err := p.s.kbGet(ctx)
+	e, err := p.s.knowledge.Get(ctx)
 	if err != nil {
 		return nil
 	}
@@ -358,8 +384,8 @@ func (p briefDayRecapPort) TodaysRecordings(ctx context.Context, now time.Time, 
 		rec := &recs[i]
 		start, end := e.DaySpan(rec, now)
 		row := modapi.BriefDayRecording{
-			ID: rec.ID, Part: rec.Part, StartedAt: rec.StartedAt, Duration: rec.Duration,
-			Chars: rec.Chars, RecapState: rec.RecapState, SpanStart: start, SpanEnd: end,
+			ID: string(rec.ID), Part: rec.Part, StartedAt: rec.StartedAt, Duration: rec.Duration,
+			Chars: rec.Chars, RecapState: string(rec.RecapState), SpanStart: start, SpanEnd: end,
 		}
 		if rec.Coverage != nil {
 			row.HasCoverage = true
@@ -369,7 +395,7 @@ func (p briefDayRecapPort) TodaysRecordings(ctx context.Context, now time.Time, 
 				row.Gaps[j] = modapi.BriefDayCoverageGap{From: g.From, To: g.To, Reason: g.Reason}
 			}
 		}
-		if rc, err := e.ReadDayRecap(rec.ID); err == nil {
+		if rc, err := e.ReadDayRecap(string(rec.ID)); err == nil {
 			dr := &modapi.BriefDayRecap{
 				GeneratedAt: rc.GeneratedAt, CoversTo: rc.Covers.To,
 				Final: rc.Final, Partial: rc.Partial, Summary: rc.Summary,
@@ -425,15 +451,51 @@ func (p briefSchedulePort) ClaimFallbackReceipt(ctx context.Context, key string)
 	if _, ok := sc.briefFallbacks[key]; ok {
 		return false
 	}
+	now := time.Now().UTC()
 	next := maps.Clone(sc.briefFallbacks)
 	if next == nil {
 		next = map[string]time.Time{}
 	}
-	next[key] = time.Now().UTC()
+	next[key] = now
 	if st := s.store(); st != nil {
 		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
+		if cas, ok := st.(settingRevisionCAS); ok {
+			cur := next
+			for range maxSettingCASAttempts {
+				newRev, saved, err := cas.CompareSettingRevision(wctx, briefFallbacksKey, sc.fallbacksRev, cur)
+				if err != nil {
+					s.observeStoreWriteErr(err)
+					s.logf("briefing fallback receipt %s: %v", key, err)
+					return false
+				}
+				if saved {
+					sc.fallbacksRev = newRev
+					sc.briefFallbacks = cur
+					return true
+				}
+				var fresh map[string]time.Time
+				freshRev, _, err := cas.SettingWithRevision(wctx, briefFallbacksKey, &fresh)
+				if err != nil {
+					s.logf("reload briefing fallback receipts after conflict: %v", err)
+					return false
+				}
+				if fresh == nil {
+					fresh = map[string]time.Time{}
+				}
+				sc.fallbacksRev = freshRev
+				if _, exists := fresh[key]; exists {
+					sc.briefFallbacks = fresh
+					return false
+				}
+				cur = maps.Clone(fresh)
+				cur[key] = now
+			}
+			s.logf("briefing fallback receipt %s: %v", key, errScheduleCASConflict)
+			return false
+		}
 		if err := st.PutSetting(wctx, briefFallbacksKey, next); err != nil {
+			s.observeStoreWriteErr(err)
 			s.logf("briefing fallback receipt %s: %v", key, err)
 			return false
 		}
@@ -513,6 +575,14 @@ func (p briefFeedPort) AppendOnce(ctx context.Context, id, session, kind, ref st
 
 type briefDeliveryPort struct{ s *Service }
 
+func (p briefDeliveryPort) PostMirror(ctx context.Context, to assistantwire.LarkMirror, lang string, cards []*assistantwire.BotCard, fallbacks []string, key string, sent func()) {
+	drawings := make([]*botcard.Card, len(cards))
+	for i, card := range cards {
+		drawings[i] = (*botcard.Card)(card)
+	}
+	p.s.larkModule().MirrorPost(ctx, to, i18n.Lang(lang), drawings, fallbacks, key, sent)
+}
+
 func (p briefDeliveryPort) SendFallback(ctx context.Context, req modapi.BriefFallbackSend) {
 	s := p.s
 	l := i18n.Lang(req.Facts.Lang)
@@ -527,19 +597,45 @@ func (p briefDeliveryPort) SendFallback(ctx context.Context, req modapi.BriefFal
 		// Feishu failure can retry, but a newer answer still makes this old occurrence too late to post.
 		_, answer, turn, _ := s.channelLastTurnOf(ctx, req.Device.ID, req.Run.SessionID)
 		to := s.larkMirror(req.Device.ID, req.Run.SessionID, req.Label, false, answer, turn, delivery)
-		s.postBriefMirror(ctx, to, l, cards, "f"+req.ID, func() { s.briefAsked(req.Facts, shown) })
+		if r, ok := s.briefingRunner(); ok {
+			r.PostMirror(ctx, to, string(l), cards, "f"+req.ID, func() { s.briefAsked(req.Facts, shown) })
+		}
 	}
 
 	// deliver preserves this stable notification ID (push/pushResult would replace it with a random one).
 	s.noteAsked(req.Run.SessionID)
-	s.deliverCard(cardBriefFallback, Notification{
-		ID:        "ntf_brief_fallback_" + req.ID,
+	space, spaceKnown := s.scheduledTaskSpace(ctx, req.Run.RefID)
+	entry := notificationEntry{
+		id:         "ntf_brief_fallback_" + req.ID,
+		kind:       assistantwire.NotificationKindRoutinePush,
+		source:     cardBriefFallback,
+		title:      req.Label,
+		body:       plain,
+		at:         time.Now(),
+		machineID:  req.Device.ID,
+		sessionID:  req.Run.SessionID,
+		taskID:     req.Run.RefID,
+		taskTitle:  req.Label,
+		runID:      req.Run.ID,
+		runStatus:  assistantwire.NotificationRunStatusFailed,
+		space:      space,
+		spaceKnown: spaceKnown,
+	}
+	// Recorded with what the hub answered: a push it refused or never got told nobody (see deliverCardThen).
+	s.deliverCardThen(cardBriefFallback, Notification{
+		ID:        entry.id,
 		Kind:      assistantwire.NotifyDone,
 		DeviceID:  req.Device.ID,
 		Subtitle:  req.Device.Name,
 		SessionID: req.Run.SessionID,
 		Title:     req.Label,
 		Body:      plain,
+	}, func(ctx context.Context, res NotifyResult, err error) {
+		entry.held, entry.heldReason = res.Held, res.Reason
+		if err != nil {
+			entry.deliveryFailed, entry.deliveryReason = true, err.Error()
+		}
+		s.recordNotification(ctx, entry)
 	})
 	s.briefListed(req.Facts)
 }
@@ -551,6 +647,11 @@ func (p briefDeliveryPort) MarkListed(f *modapi.BriefSnapshot) {
 // ---- PromptPort ----
 
 type briefPromptPort struct{}
+
+func (briefPromptPort) ToolPrompt(name string) (string, modapi.ToolSchema) {
+	tool := prompts.Tool(name)
+	return tool.Description, modapi.ToolSchema(tool.InputSchema)
+}
 
 func (briefPromptPort) RenderBriefFacts(b modapi.BriefFacts) string {
 	return prompts.RenderBriefFacts(b)
@@ -579,4 +680,17 @@ func (briefPromptPort) Translate(lang, key string, args map[string]any) string {
 		return i18n.T(i18n.Lang(lang), key)
 	}
 	return i18n.T(i18n.Lang(lang), key, i18n.Args(args))
+}
+
+// scheduledTaskSpace is the space of scheduled task id ("" the main one) and whether the task is known.
+func (s *Service) scheduledTaskSpace(ctx context.Context, id string) (string, bool) {
+	sc, err := s.lockedSchedule(ctx)
+	if err != nil {
+		return "", false
+	}
+	defer sc.mu.Unlock()
+	if i := sc.indexLocked(id); i >= 0 {
+		return sc.tasks[i].Space, true
+	}
+	return "", false
 }

@@ -70,3 +70,19 @@ type TextEnvelope struct {
 type Timestamped struct {
 	At time.Time
 }
+
+// AnyPayload holds an exported any field inside a contract struct.
+type AnyPayload struct {
+	Payload any
+}
+
+// ExtraBag holds an exported map whose value is an empty interface inside a contract struct.
+type ExtraBag struct {
+	Extra map[string]interface{}
+}
+
+// OpaqueNote holds only plain exported data; an unexported any field is unreachable from an adapter.
+type OpaqueNote struct {
+	Label  string
+	hidden any
+}

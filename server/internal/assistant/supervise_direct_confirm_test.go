@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -198,6 +200,7 @@ func TestDirectSpecialDigestUnconfirmedStaysQueued(t *testing.T) {
 		if !s.deliverDigest(ctx, s.settings(ctx), "conv1", []superviseSignal{g}, "", time.Now(), time.Time{}) {
 			t.Fatal("unconfirmed special digest was not retained in durable queue")
 		}
+		waitForTodoRelayDrain(t, s)
 		stopRelayTimer(s, "conv1")
 
 		queued := queuedRelays(s, "conv1")

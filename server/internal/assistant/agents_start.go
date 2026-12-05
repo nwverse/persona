@@ -8,8 +8,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/webbundlereview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -48,9 +50,15 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 		params = map[string]any{}
 	}
 	delete(params, "external")
+	if resume, _ := params["resume_session_id"].(string); resume == "" {
+		if err := s.projectStartSpec(ctx, p.MachineID, params); err != nil {
+			return nil, badRequest(err, s.appLang(ctx, p.Lang))
+		}
+	}
 	if launcher, _ := params["launcher"].(string); proto.IsExternalLauncher(launcher) {
 		return nil, badRequest(i18n.Err("external-adapter.purpose_unsupported"), s.appLang(ctx, p.Lang))
 	}
+	inDesktopApp := false // the launcher starts it in Claude's desktop app, which has no tab to name
 	if resume, _ := params["resume_session_id"].(string); resume != "" {
 		if err := checkStartSpeed(params, startAgent{}, resume); err != nil {
 			return nil, badRequest(err, s.appLang(ctx, p.Lang))
@@ -109,9 +117,17 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 				delete(params, "permission_mode")
 			}
 			leaveLauncherNote(ctx, note) // the app says so (agents_bus.go launcher_note, #4661)
+			inDesktopApp = startsInDesktopApp(agent, params)
 			// AGY returns a session only after startup, including for a launcher resolved from Model settings.
 			if declared, _ := params["agent_type"].(string); declared == "" && agent.agent == "agy" {
 				params["agent_type"] = agent.agent
+			}
+			if rawOrch, ok := params["orchestrator"]; ok && rawOrch != nil && agent.agent != "" && agent.agent != "agy" {
+				if orch, err := parseOrchestratorParam(rawOrch); err != nil {
+					return nil, badRequest(err, s.appLang(ctx, p.Lang))
+				} else if orch != nil {
+					return nil, badRequest(fmt.Errorf("orchestrator settings require an Antigravity launcher"), s.appLang(ctx, p.Lang))
+				}
 			}
 		}
 		if name, _ := params["launcher"].(string); name != "" {
@@ -123,7 +139,9 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 	delete(params, "launcher_default_effort")
 	clearStandardSpeed(params)
 	s.setPlanThen(ctx, p.MachineID, params)
-	if name, _ := params["tab_name"].(string); strings.TrimSpace(name) == "" && p.NameFrom != "" {
+	// A session in Claude's desktop app has no tab: its manager names it from its first message with the model once the
+	// start has ended, off the start's path (desktop_start_naming.go).
+	if name, _ := params["tab_name"].(string); strings.TrimSpace(name) == "" && p.NameFrom != "" && !inDesktopApp {
 		// Start locally; agents.tab_name_started asks the model after the hub has the session identity.
 		params["tab_name"] = localTabName(p.NameFrom)
 	}
@@ -134,6 +152,9 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 // machine says its launcher) goes on Model Settings › Agents' launcher and model rather than plain claude, which may not be
 // signed in there (node/sendsafe.go resumeLauncher). When that cannot run as a launcher the message goes as it was.
 func (s *Service) AgentResumeParams(ctx context.Context, p AgentResumeParams) (map[string]any, error) {
+	if err := webbundlereview.CheckSessions(p.SessionID); err != nil {
+		return nil, badRequest(err, s.requestCtxLang(ctx))
+	}
 	params := p.Params
 	if params == nil {
 		params = map[string]any{}
@@ -161,7 +182,7 @@ func (s *Service) AgentResumeParams(ctx context.Context, p AgentResumeParams) (m
 	if name, _ := q["launcher"].(string); s.launcherScopeErr(ctx, p.MachineID, name) != nil {
 		return params, nil // out of this computer's scope: the message goes as it was
 	}
-	for _, k := range []string{"launcher", "model", "effort", "model_fingerprint", "proc_fingerprint"} {
+	for _, k := range []string{"launcher", "model", "effort", "orchestrator", "model_fingerprint", "proc_fingerprint"} {
 		if v, ok := q[k]; ok {
 			params[k] = v
 		}
@@ -233,15 +254,37 @@ func (s *Service) nameStartedAgent(ctx context.Context, machine string, c proto.
 	return title
 }
 
-// localTabName starts an Agent without a model call. The existing fixed placeholder covers prompts with no ASCII
-// words and, unlike a meaningful local slug, remains eligible for the ordinary background naming pass if a late event is lost.
-func localTabName(prompt string) string { return cmp.Or(tabSlug(prompt), "persona") }
+// localTabWord recognizes a word of at least three ASCII letters. Digits adjoining
+// the letters are part of the same token, as in PR123 or P1.
+var localTabWord = lazyre.New(`(?:^|[^a-zA-Z0-9])[a-zA-Z]{3,}(?:[^a-zA-Z0-9]|$)`)
+
+// localTabName starts an Agent without a model call. If the first line has text
+// outside ASCII or the slug would leave only fragments, use the placeholder so
+// the ordinary background naming pass can still name the tab.
+func localTabName(prompt string) string {
+	line := tabNameFirstLine(prompt)
+	if strings.ContainsFunc(line, func(r rune) bool {
+		return r > unicode.MaxASCII && (unicode.IsLetter(r) || unicode.IsMark(r) || unicode.IsNumber(r))
+	}) {
+		return "persona"
+	}
+	slug := tabSlug(line)
+	// Check the source as well as the result. Stripping punctuation can join
+	// short fragments into a word, and truncation can cut off the useful text.
+	if localTabWord.MatchString(line) && localTabWord.MatchString(slug) {
+		return slug
+	}
+	return "persona"
+}
+
+func tabNameFirstLine(s string) string {
+	line, _, _ := strings.Cut(strings.TrimSpace(s), "\n")
+	return line
+}
 
 // tabSlug keeps what a tab name may be: lowercase ASCII letters and digits, single hyphens, at most 24 characters.
 func tabSlug(s string) string {
-	if i := strings.IndexByte(strings.TrimSpace(s), '\n'); i > 0 {
-		s = strings.TrimSpace(s)[:i]
-	}
+	s = tabNameFirstLine(s)
 	var b strings.Builder
 	dash := false
 	for _, r := range strings.ToLower(s) {

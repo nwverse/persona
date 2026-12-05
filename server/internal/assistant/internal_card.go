@@ -3,64 +3,22 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"encoding/json"
+	"errors"
 	"slices"
-	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/devicecontrol"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// askUserDecisionClass maps validated ask_user owner arguments to their trusted DecisionClass.
 func askUserDecisionClass(whyOwner, ownerAction string) proto.DecisionClass {
-	switch ownerAction {
-	case "personal_unlock", "login", "second_factor", "experience_check":
-		return proto.DecisionInPerson
-	case "spending":
-		return proto.DecisionMoney
-	}
-	switch whyOwner {
-	case whyPriority, whyAcceptance:
-		return proto.DecisionDirection
-	case whyOnlyOwnerKnow:
-		return proto.DecisionOwnerKnows
-	case whyVisible:
-		return proto.DecisionOutward
-	case whyIrreversible:
-		return proto.DecisionIrreversible
-	default:
-		return ""
-	}
+	return cardpolicy.AskUserDecisionClass(whyOwner, ownerAction)
 }
 
-// questionOwnerSource reads decision rights at the ask_user source. The metadata is
-// kept in ToolInput, so asynchronous questions retain it across manager restarts.
 func questionOwnerSource(ix proto.Interaction) string {
-	var rights struct {
-		DecisionScope string `json:"decision_scope"`
-		WhyOwner      string `json:"why_owner"`
-		OwnerAction   string `json:"owner_action"`
-	}
-	_ = json.Unmarshal(ix.ToolInput, &rights)
-	switch rights.OwnerAction {
-	case "personal_unlock", "login", "second_factor", "experience_check":
-		return cardSecretForm
-	case "spending":
-		return cardPlanMoney
-	}
-	if slices.Contains(whyOwners, rights.WhyOwner) {
-		return decisionCardSource(rights.WhyOwner)
-	}
-	if rights.DecisionScope == "internal" {
-		return "" // a credential constraint is not itself a request to unlock or disclose it
-	}
-	// Older callers cannot label personal unlocks. Keep this narrow safety fallback
-	// while the updated tool contract asks for a typed action; never request a key.
-	text := strings.ToLower(string(ix.ToolInput))
-	if strings.Contains(text, "1password") || strings.Contains(text, "private key") || strings.Contains(text, "私钥") { // i18n-ignore: legacy question safety boundary
-		return cardSecretForm
-	}
-	return ""
+	return cardpolicy.QuestionOwnerSource(ix)
 }
 
 // internalCard admits only decisions within the supervisor's authority. A source
@@ -78,6 +36,9 @@ func (s *Service) internalCard(ix proto.Interaction) bool {
 		// operation may charge money or change data. Match the execution gate.
 		return proto.InternalMaintenanceApproval(ix)
 	}
+	if src == cardDeviceControl {
+		return devicecontrol.EligibleForSupervisor(ix) && devicecontrol.OwnerRefusalRequired(ix, userApproval(ix)) == ""
+	}
 	if src == cardConfirmOutbound {
 		// Only the owned-Agent path opts in, after the track boundary was checked.
 		return ix.ToolName == "agent_send"
@@ -93,14 +54,144 @@ func (s *Service) internalCard(ix proto.Interaction) bool {
 }
 
 // activeInternalCard needs the manager-owned reviewer entry rather than the
-// existing task ladder or a node's ordinary answer lookup.
+// existing task ladder or a node's ordinary answer lookup. An unavailable
+// unattended turn enters this route to close unanswered, not to grant authority;
+// toolInteractionAnswer separately requires current proof before allowing it.
 func (s *Service) activeInternalCard(ix proto.Interaction) bool {
 	if !s.internalCard(ix) {
 		return false
 	}
 	src := s.inputCardSource(ix, false)
-	return ix.ToolName == "ask_user" || src == cardConfirmOutbound || src == cardExtensionApproval ||
-		s.settings(context.Background()).supervisorConversation(ix.SessionID)
+	if ix.ToolName == "ask_user" || src == cardConfirmOutbound || src == cardExtensionApproval || src == cardDeviceControl {
+		return true
+	}
+	if s.settings(context.Background()).supervisorConversation(ix.SessionID) {
+		return !s.ownerStartedSupervisorPermission(context.Background(), ix)
+	}
+	unattended, _ := s.unattendedAssistantPermission(context.Background(), ix)
+	return unattended
+}
+
+// unattendedAssistantPermission uses origin only to select conversations to inspect.
+// A later owner input, including one queued into a background round, keeps its
+// immediate side-chat approval. Missing turn evidence closes a new internal route
+// unanswered; an origin alone never grants permission to review a new card.
+func (s *Service) unattendedAssistantPermission(ctx context.Context, ix proto.Interaction) (bool, error) {
+	if ix.Kind != proto.IxPermission || s.inputCardSource(ix, false) != cardAgentPermission ||
+		!s.unattendedAssistantConversation(ctx, ix.MachineID, ix.SessionID) {
+		return false, nil
+	}
+	in := s.permissionTurnInput(ctx, ix)
+	if in.err != nil {
+		return true, in.err
+	}
+	return !in.owner, nil
+}
+
+// turnInput is who started the turn a permission was raised in, read from that conversation's latest turn: the
+// owner's own message (owner, including one queued into a background round), only hub-made input (a patrol, follow-up,
+// supervision, extension or inbox round; owner false), or err when that cannot be told.
+type turnInput struct {
+	owner bool
+	err   error
+}
+
+func isHubDispatchedClientMsgID(id string) bool {
+	return cardpolicy.IsHubDispatchedClientMsgID(id)
+}
+
+// permissionTurnInput reads who started the latest turn of the conversation that raised ix. The first owner message
+// decides it even after background notices, as an owner keeps an interactive approval for what they asked for.
+func (s *Service) permissionTurnInput(ctx context.Context, ix proto.Interaction) turnInput {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	// Always read live turn items from the runtime: an active first turn (for example an Antigravity session whose
+	// rev stays 1 between empty start and turn 1) or a newly queued owner input must not read a stale DB snapshot.
+	items, read := s.lastTurnItems(withLiveHistoryRead(ctx), s.canonical(ix.MachineID), ix.SessionID)
+	if !read || len(items) == 0 {
+		return turnInput{err: errors.New("unattended permission turn unavailable")}
+	}
+	background := false
+	for _, it := range items {
+		if it.Role != "user" || it.ToolUseID != "" || (it.Kind != proto.KindText && it.Kind != proto.KindImage) {
+			continue
+		}
+		if source := prompts.ItemSource(it); source != nil {
+			switch source.Kind {
+			case proto.SourcePatrol, proto.SourceFollowup, proto.SourceConversation, proto.SourceSupervision, proto.SourceExtension, proto.SourceNotice:
+				background = true
+				continue
+			}
+		}
+		// Inbox follow-up notices predate MessageSource. Keep
+		// its exact injected template, while protected owner messages stay owner input.
+		if it.ClientMsgID == "" && !prompts.UserAuthoredContext(it.Text) {
+			if in := prompts.ParseInjected(it.Text); in != nil && in.Kind == proto.InjectedSystem && in.State == "inbox" {
+				background = true
+				continue
+			}
+		}
+		if it.ClientMsgID != "" && !isHubDispatchedClientMsgID(it.ClientMsgID) || prompts.UserAuthoredContext(it.Text) {
+			return turnInput{owner: true}
+		}
+		return turnInput{err: errors.New("unattended permission input provenance unavailable")}
+	}
+	if !background {
+		return turnInput{err: errors.New("unattended permission has no current input")}
+	}
+	return turnInput{}
+}
+
+// ownerStartedSupervisorPermission: a supervising conversation (main, background supervisor, leader) asks for a tool
+// permission in a turn the owner started. The owner is the one waiting for it, so it is theirs to allow at once, as a
+// side conversation's is (#17771): its reviewer could only decline it and has no to-do to escalate it to (#18719).
+func (s *Service) ownerStartedSupervisorPermission(ctx context.Context, ix proto.Interaction) bool {
+	if ix.Kind != proto.IxPermission || s.inputCardSource(ix, false) != cardAgentPermission ||
+		!s.settings(ctx).supervisorConversation(ix.SessionID) {
+		return false
+	}
+	in := s.permissionTurnInput(ctx, ix)
+	return in.err == nil && in.owner
+}
+
+// unattendedAssistantConversation distinguishes hub-started work from the owner's
+// interactive side chats. Only manager-owned origins and schedule bindings count;
+// a runtime title or Assistant flag does not grant another conversation authority.
+// Load origins here too so restoration and deleted schedules retain their boundary.
+func (s *Service) unattendedAssistantConversation(ctx context.Context, machine, sid string) bool {
+	if machine == "" || sid == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	machine = s.canonical(machine)
+	cfg := s.settings(ctx)
+	if sc, err := s.lockedSchedule(ctx); err == nil {
+		found := slices.ContainsFunc(sc.tasks, func(task Task) bool {
+			return task.RunSessionID == sid && s.canonical(task.RunMachineID) == machine ||
+				task.SessionID == sid && s.canonical(cmp.Or(task.MachineID, cfg.MachineID)) == machine
+		})
+		sc.mu.Unlock()
+		if found {
+			return true
+		}
+	}
+	b := &s.origins
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !s.originsLocked(ctx) {
+		return false
+	}
+	o := b.m[sid]
+	if o == nil || o.MachineID != "" && s.canonical(o.MachineID) != machine {
+		return false
+	}
+	switch o.Origin {
+	case OriginTask, OriginInbox, OriginSpawned, OriginExtension:
+		return true
+	default:
+		return false
+	}
 }
 
 // internalReviewer never sends an approval back to the conversation that raised
@@ -142,8 +233,5 @@ func (s *Service) internalReviewer(ctx context.Context, ix proto.Interaction) (s
 }
 
 func validInternalAnswer(ix proto.Interaction, r proto.Resolution) bool {
-	if r.Allow == nil || !*r.Allow || r.Cancel || r.Dismiss || r.Late || r.Remembered || !time.Now().Before(ix.ExpiresAt) {
-		return false
-	}
-	return r.UserAllowed() || r.AnsweredBy == proto.AnsweredByAssistant && ix.ToolName == "agent_send" && !ix.OwnerProposal
+	return cardpolicy.ValidInternalAnswer(ix, r, time.Now())
 }

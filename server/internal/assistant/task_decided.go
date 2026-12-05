@@ -13,6 +13,15 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
+// A relayed answer must retain its Agent/conversation provenance even when it
+// takes the same option path as an owner pressing a card.
+type relayedDecisionContextKey struct{}
+
+func relayedDecisionRef(ctx context.Context) SessionRef {
+	ref, _ := ctx.Value(relayedDecisionContextKey{}).(SessionRef)
+	return ref
+}
+
 // An owner's answer to a task's decision given in a conversation (#6470, docs/assistant/todos.md "Decisions the owner
 // can answer"). The owner often answers a needs_user decision in the chat, in their own words, instead of on its card;
 // the conversation passing that on with agent_send alone leaves the decision waiting (in Needs you, raised again every
@@ -28,6 +37,7 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 		TodoID    string `json:"todo_id"`
 		Option    string `json:"option"`
 		Said      string `json:"said"`
+		Quote     string `json:"quote"`
 		ToldAgent bool   `json:"told_agent"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
@@ -52,6 +62,20 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 	if supervisor != self && !s.isMain(ctx, self) && !s.backgroundSupervises(ctx, self, t) {
 		return "", fmt.Errorf("task %s is supervised by another conversation: record the owner's answer from the main conversation or its supervisor", t.ID)
 	}
+	ctx = context.WithValue(ctx, ownerChatDecisionContextKey{}, db.TodoDecisionRow{Reason: decisionText(a.Said)})
+	if strings.TrimSpace(a.Quote) != "" {
+		quote, err := s.resolveQuote(ctx, self, a.Quote)
+		if err != nil {
+			return "", err
+		}
+		if quote == nil || quoteExcerpt(quote.Text, oneLine(a.Said)) == "" {
+			return "", errors.New("said must quote the owner's verified message")
+		}
+		s.keepQuote(ctx, self, *quote)
+		ctx = context.WithValue(ctx, ownerChatDecisionContextKey{}, db.TodoDecisionRow{
+			Reason: decisionText(a.Said), SourceMessage: ownerChatDecisionPrefix + quote.reference(),
+		})
+	}
 	// The decision it answers: a recurring check's goes to the supervisor, not the Agent (checkDecided), and the reply
 	// says so, so neither conversation takes the choice for one the Agent has. An open personal verification (user_check)
 	// has no multi-option decision ask; when the owner explicitly passes it in chat, settle it through acceptTry.
@@ -69,7 +93,8 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 		taken, err = s.decisionTold(ctx, t.ID, a.Option, machine, self, a.Said)
 		result.taken = taken
 	} else {
-		result, err = s.chooseOption(ctx, t.ID, "", a.Option)
+		// AI tool settlement never mints a composite one-shot outbound send grant.
+		result, err = s.chooseOption(context.WithValue(withoutCompositeOneShot(ctx), relayedDecisionContextKey{}, SessionRef{MachineID: machine, SessionID: self}), t.ID, "", a.Option)
 	}
 	if ask, ok := s.askCopy(t.ID); errors.Is(err, errDecisionOption) && ok {
 		labels := make([]string, 0, len(ask.Options))
@@ -128,7 +153,7 @@ func (s *Service) toolTaskDecidedUserCheck(ctx context.Context, machine, self, i
 		question := cmp.Or(verdictText(l, &asked, currentDelivery(t)), i18n.T(l, "assistant-reports.verdict_verify"))
 		if inserted, err := s.insertDecision(ctx, st, db.TodoDecisionRow{
 			ID: dec, TodoID: id, Question: question, Choice: decisionText(option), Reason: decisionText(said),
-			Source: db.DecisionManual, SourceMachine: machine, SourceSession: self, CreatedAt: at,
+			Source: db.DecisionManual, SourceMachine: machine, SourceSession: self, SourceMessage: ownerChatDecisionProof(ctx).SourceMessage, CreatedAt: at,
 		}); err != nil {
 			s.logf("task %s: record oral user_check pass decision: %v", id, err)
 		} else if inserted {
@@ -151,9 +176,12 @@ func (s *Service) decisionTold(ctx context.Context, id, label, machine, session,
 
 // decisionToldLocked also serves exact owner replies observed under the task's action lock.
 func (s *Service) decisionToldLocked(ctx context.Context, id, label, machine, session, said string) (bool, error) {
-	a, err := s.askRound(id, "")
+	a, err := s.askRound(ctx, id, "")
 	if err != nil || a == nil {
 		return false, err
+	}
+	if _, findingDrop := findingDropID(a.Reason); findingDrop {
+		return false, errFindingDropOwnerRequired
 	}
 	label = strings.TrimSpace(label)
 	if !slices.ContainsFunc(a.Options, func(o DecisionOption) bool { return o.Label == label }) {
@@ -169,9 +197,12 @@ func (s *Service) decisionToldLocked(ctx context.Context, id, label, machine, se
 		return false, err
 	}
 	if a.Check != "" { // a recurring check's decision goes to the supervisor, as from its card (#11747)
-		s.checkDecided(ctx, t, a, label, true)
+		err = s.checkDecided(ctx, t, a, label, true)
 	} else {
-		s.userDecided(ctx, id)
+		err = s.userDecided(ctx, id, a.AskedAt)
+	}
+	if err != nil {
+		return false, err
 	}
 	chosen := label
 	if label == a.Recommend && a.Check == "" {
@@ -188,7 +219,7 @@ func (s *Service) recordToldDecision(ctx context.Context, id string, a *acceptAs
 		at, dec := decisionNow(), "dec_"+randomHex(8)
 		if ok, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: dec, TodoID: id,
 			Question: cmp.Or(a.Reason, i18n.T(s.botLang(ctx), "assistant-reports.verdict_decide")), Choice: decisionText(label),
-			Reason: decisionText(said), Source: db.DecisionManual, SourceMachine: machine, SourceSession: session,
+			Reason: decisionText(said), Source: db.DecisionManual, SourceMachine: machine, SourceSession: session, SourceMessage: ownerChatDecisionProof(ctx).SourceMessage,
 			CreatedAt: at}); err != nil {
 			return err
 		} else if ok {

@@ -780,48 +780,22 @@ export function createOpencodeCompanion(options = {}) {
         break
       }
       case 'tool_call': {
-        rt.streamEnd(id)
-        flushLiveText(s)
-        const callId = upd.toolCallId || `call_${now()}`
-        const rawName = acpToolRawName(upd)
-        const item = appendLiveItem(s, {
-          role: 'assistant',
-          kind: 'tool_use',
-          tool_name: toolName(rawName),
-          tool_use_id: callId,
-          tool_input: toolInput(rawName, upd.rawInput),
-        })
-        s.activeTools.set(callId, { item, rawName })
-        pushLiveSnapshot(s)
-        break
+        rt.streamEnd(id); flushLiveText(s)
+        const cid = upd.toolCallId || `call_${now()}`, name = acpToolRawName(upd)
+        const item = appendLiveItem(s, { role: 'assistant', kind: 'tool_use', tool_name: toolName(name), tool_use_id: cid, tool_input: toolInput(name, upd.rawInput) })
+        s.activeTools.set(cid, { item, name, c: Array.isArray(upd.content) ? upd.content : [], r: upd.rawOutput })
+        pushLiveSnapshot(s); break
       }
       case 'tool_call_update': {
-        const callId = upd.toolCallId
-        const tracked = callId ? s.activeTools.get(callId) : undefined
-        if (tracked && upd.rawInput && typeof upd.rawInput === 'object') {
-          tracked.item.tool_input = toolInput(tracked.rawName, upd.rawInput)
-          pushLiveUpdate(s, tracked.item)
-        }
-        if (upd.status === 'completed' || upd.status === 'failed' || upd.status === 'error') {
-          let resultStr = ''
-          if (Array.isArray(upd.content)) {
-            resultStr = upd.content
-              .map((c) => c?.content?.text ?? c?.text ?? '')
-              .filter(Boolean)
-              .join('\n')
-          } else if (typeof upd.rawOutput?.output === 'string') {
-            resultStr = upd.rawOutput.output
-          } else if (typeof upd.rawOutput === 'string') {
-            resultStr = upd.rawOutput
-          }
-          appendLiveItem(s, {
-            role: 'user',
-            kind: 'tool_result',
-            tool_use_id: callId || `call_${now()}`,
-            is_error: upd.status === 'failed' || upd.status === 'error',
-            text: resultStr,
-          })
-          if (callId) s.activeTools.delete(callId)
+        const cid = upd.toolCallId, t = (cid && s.activeTools.get(cid)) || { c: [] }
+        if (t.item && upd.rawInput && typeof upd.rawInput === 'object') { t.item.tool_input = toolInput(t.name, upd.rawInput); pushLiveUpdate(s, t.item) }
+        if (Array.isArray(upd.content) && upd.content.length) t.c = upd.content
+        if (upd.rawOutput != null) t.r = upd.rawOutput
+        const err = upd.status === 'failed' || upd.status === 'error'
+        if (upd.status === 'completed' || err) {
+          const r = t.r?.output ?? t.r, text = t.c.map((c) => c?.content?.text ?? c?.text ?? '').filter(Boolean).join('\n') || (typeof r === 'string' ? r : '')
+          appendLiveItem(s, { role: 'user', kind: 'tool_result', tool_use_id: cid || `call_${now()}`, is_error: err, text })
+          if (cid) s.activeTools.delete(cid)
           pushLiveSnapshot(s)
         }
         break
@@ -1109,25 +1083,28 @@ export function createOpencodeCompanion(options = {}) {
     const allowAlways = pickOption(options, 'allow_always') ?? allowOnce
     const rejectOnce = pickOption(options, 'reject_once') ?? pickOption(options, 'reject_always')
     const card = acpPermissionCard(params)
-    const rawInput = params?.toolCall?.rawInput && typeof params.toolCall.rawInput === 'object' ? params.toolCall.rawInput : {}
-    const rawCommand = typeof rawInput.command === 'string'
-      ? rawInput.command
-      : (typeof rawInput.cmd === 'string'
-        ? rawInput.cmd
-        : (typeof card.tool_input?.command === 'string' ? card.tool_input.command : ''))
-    const isShell = card.raw_name === 'bash' || card.raw_name === 'shell'
+    const rawInput = params?.toolCall?.rawInput && typeof params.toolCall.rawInput === 'object' && !Array.isArray(params.toolCall.rawInput)
+      ? params.toolCall.rawInput
+      : {}
+    const shellCommands = []
+    for (const candidate of [rawInput.command, rawInput.cmd, card.tool_input?.command, card.tool_input?.cmd]) {
+      if (typeof candidate === 'string' && candidate.trim()) shellCommands.push(candidate)
+    }
+    const toolKind = String(params?.toolCall?.kind ?? '').trim().toLowerCase()
+    const isShell = card.raw_name === 'bash' || card.raw_name === 'shell' || toolKind === 'execute' || shellCommands.length > 0
 
     // 1. Assistant command gates are never auto-approved, even in bypassPermissions.
-    // Match against the full, unclipped raw command and fail closed if gate rules could not be loaded.
+    // Match against all unclipped command fields and fail closed if gate rules or command text are unavailable.
     if (s.assistant && isShell) {
       if (!gateShellRulesReady) await refreshGateRules()
-      const gate = matchShellGate(rawCommand, gateShellRules)
-      if (gate) {
-        return rejectOnce
-          ? { outcome: { outcome: 'selected', optionId: rejectOnce.optionId } }
-          : { outcome: { outcome: 'cancelled' } }
+      for (const cmd of shellCommands) {
+        if (matchShellGate(cmd, gateShellRules)) {
+          return rejectOnce
+            ? { outcome: { outcome: 'selected', optionId: rejectOnce.optionId } }
+            : { outcome: { outcome: 'cancelled' } }
+        }
       }
-      if (!gateShellRulesReady || !rt.hubConnected) {
+      if (!gateShellRulesReady || !rt.hubConnected || shellCommands.length === 0) {
         return rejectOnce
           ? { outcome: { outcome: 'selected', optionId: rejectOnce.optionId } }
           : { outcome: { outcome: 'cancelled' } }
@@ -1135,7 +1112,7 @@ export function createOpencodeCompanion(options = {}) {
     }
 
     // 2. Plan mode rejects writes and shell execution.
-    if (s.mode === 'plan' && ['write', 'edit', 'bash', 'shell'].includes(card.raw_name)) {
+    if (s.mode === 'plan' && (isShell || card.raw_name === 'write' || card.raw_name === 'edit')) {
       return rejectOnce
         ? { outcome: { outcome: 'selected', optionId: rejectOnce.optionId } }
         : { outcome: { outcome: 'cancelled' } }

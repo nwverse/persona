@@ -24,31 +24,39 @@ func confirmationArchiveSafe(row proto.Session) bool {
 	return !agentCloseBusy(row)
 }
 
-func (s *Service) forceArchiveConfirmation(ctx context.Context, mid, sid string) error {
+func (s *Service) forceArchivePrecheck(ctx context.Context, mid, sid string) (proto.Session, error) {
 	row, err := s.agentArchiveTarget(ctx, mid, sid)
 	if err != nil {
-		return err
+		return proto.Session{}, err
 	}
 	raw, listed := s.nodeSession(row.MachineID, sid)
 	if !confirmationArchiveSafe(row) {
-		return forceArchiveRefusal(row)
+		return proto.Session{}, forceArchiveRefusal(row)
 	}
 	if !listed {
-		return archiveRefusal(http.StatusConflict, "agent_busy", i18n.ErrEnglish("hub-agent_archives.force_unverified"))
+		return proto.Session{}, archiveRefusal(http.StatusConflict, "agent_busy", i18n.ErrEnglish("hub-agent_archives.force_unverified"))
 	}
 	if !confirmationArchiveSafe(raw) {
 		// The decorated target is blocked even if the raw row no longer is.
 		// Do not suggest plain archive from that less restrictive snapshot.
 		if agentArchiveBusy(raw) {
-			return archiveBusyRefusal(raw, false)
+			return proto.Session{}, archiveBusyRefusal(raw, false)
 		}
-		return archiveRefusal(http.StatusConflict, "agent_busy", i18n.ErrEnglish("hub-agent_archives.force_unverified"))
+		return proto.Session{}, archiveRefusal(http.StatusConflict, "agent_busy", i18n.ErrEnglish("hub-agent_archives.force_unverified"))
 	}
 	for _, ix := range s.pendingInteractions() {
 		if ix.MachineID == row.MachineID && ix.SessionID == sid &&
 			ix.Kind != proto.IxPermission && ix.Kind != proto.IxPlan && ix.Kind != proto.IxScreen {
-			return archiveRefusal(http.StatusConflict, "agent_busy", i18n.ErrEnglish("hub-agent_archives.force_question"))
+			return proto.Session{}, archiveRefusal(http.StatusConflict, "agent_busy", i18n.ErrEnglish("hub-agent_archives.force_question"))
 		}
+	}
+	return row, nil
+}
+
+func (s *Service) forceArchiveConfirmation(ctx context.Context, mid, sid string) error {
+	row, err := s.forceArchivePrecheck(ctx, mid, sid)
+	if err != nil {
+		return err
 	}
 	// Persist the archive and close fence together before the node can cancel its runtime.
 	provisional, err := s.confirmationArchiveFenceAt(ctx, row, true)
@@ -116,8 +124,13 @@ func (s *Service) confirmationArchiveFenceAt(ctx context.Context, row proto.Sess
 	next := maps.Clone(b.records)
 	if closing {
 		changedAt := nextAgentArchiveChangedAt(b.records[key].ChangedAt)
-		next[key] = agentArchive{Session: snapshot, Archived: true, ChangedAt: changedAt,
-			ClosedAt: time.Now().UTC().Add(agentArchiveCloseTimeout + agentArchiveTimeout)}
+		next[key] = agentArchive{
+			Session:   snapshot,
+			Archived:  true,
+			ChangedAt: changedAt,
+			ClosedAt:  time.Now().UTC().Add(agentArchiveCloseTimeout + agentArchiveTimeout),
+			Source:    archiveSourceFrom(ctx),
+		}
 	} else {
 		rec, ok := b.records[key]
 		if !ok || row.ArchiveChangedAt == nil || !rec.ChangedAt.Equal(*row.ArchiveChangedAt) {
@@ -125,6 +138,7 @@ func (s *Service) confirmationArchiveFenceAt(ctx context.Context, row proto.Sess
 		}
 		rec.Archived = false
 		rec.ClosedAt = time.Time{}
+		rec.Source = nil
 		rec.ChangedAt = nextAgentArchiveChangedAt(rec.ChangedAt)
 		next[key] = rec
 	}

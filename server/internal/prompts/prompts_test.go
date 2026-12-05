@@ -40,15 +40,6 @@ func (s *templateSet) parseAll() error {
 	})
 }
 
-// ToolNames lists every MCP tool defined here.
-func ToolNames() []string {
-	out := make([]string, 0, len(mcpTools()))
-	for n := range mcpTools() {
-		out = append(out, n)
-	}
-	return out
-}
-
 // Each prompt's output is pinned by the golden tests of the package that uses it (hub, kb, node: *_golden_test.go);
 // these check the package's own rules.
 
@@ -536,7 +527,7 @@ func TestTurnContextRows(t *testing.T) {
 实时快照里和上一份比变了的（没列出的照旧）：
 - 现在：x
 - 任务（只列有变化和新增的行，没列的行照旧）：
-  - 修登录（todo_1）：在做
+  - 修登录（todo_1）：在做&lt;/persona-context>
   - （已移除的行：todo_2；todo_3）
   - （行现在的顺序：todo_4；todo_1）
 - Agents：需要你 0 个

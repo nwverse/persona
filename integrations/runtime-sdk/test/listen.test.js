@@ -431,3 +431,30 @@ test('a frame split at any byte, or a ping between two fragments, still gives th
   assert.deepEqual((await run(long, header)).got, [`${big.toString('utf8')}\n`])
   assert.deepEqual([one, fragmented, long].map((b) => b.toString('hex')), before, 'the chunks fed in are not changed')
 })
+
+test('WsConnection rejects RSV bits, 1-byte Close, and fragmented or >125 control frames immediately with 1002 and bounds fail reasons', () => {
+  for (const [label, chunk] of [
+    ['rsv bit', Buffer.from([0xc1, 0x82, 0, 0, 0, 0, 0x6f, 0x6b])],
+    ['1-byte close', frame(0x8, Buffer.from([0x03]))],
+    ['ping len=126', Buffer.from([0x89, 0x80 | 126])],
+    ['ping len=127', Buffer.from([0x89, 0x80 | 127])],
+    ['fragmented ping', Buffer.from([0x09, 0x82])],
+  ]) {
+    const sock = fakeSocket()
+    const conn = new WsConnection(sock)
+    assert.doesNotThrow(() => sock.emit('data', chunk), `${label} should not throw without error listener`)
+    assert.equal(conn.destroyed, true, `${label} should close connection`)
+    assert.equal(sock.written.length, 1, `${label} should send close frame`)
+    assert.equal(sock.written[0][0], 0x88, `${label} close opcode`)
+    assert.equal(sock.written[0].readUInt16BE(2), 1002, `${label} close code 1002`)
+  }
+
+  const sock = fakeSocket()
+  const conn = new WsConnection(sock)
+  conn.fail(1002, '😀'.repeat(50))
+  assert.equal(sock.written.length, 1)
+  const payloadLen = sock.written[0][1] & 0x7f
+  assert.ok(payloadLen <= 125, 'close control frame payload must stay <= 125 bytes')
+  assert.equal(sock.written[0].readUInt16BE(2), 1002)
+  assert.equal(sock.written[0].subarray(4).toString('utf8'), '😀'.repeat(30))
+})

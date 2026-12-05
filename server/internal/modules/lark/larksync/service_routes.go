@@ -52,6 +52,8 @@ type botView struct {
 	HasSecret bool   `json:"has_secret"`
 	// Registering: a registration is under way (its QR step is asked again with the register route).
 	Registering bool `json:"registering,omitempty"`
+	// MissingScopes is the deduplicated union of missing user scopes across this bot's authorized bindings.
+	MissingScopes []string `json:"missing_scopes,omitempty"`
 }
 
 type bindingView struct {
@@ -64,6 +66,7 @@ type bindingView struct {
 	Health        string    `json:"health"`
 	Error         string    `json:"error,omitempty"`
 	GrantedScopes []string  `json:"granted_scopes,omitempty"`
+	MissingScopes []string  `json:"missing_scopes,omitempty"`
 	AuthorizedAt  time.Time `json:"authorized_at,omitzero"`
 	ReauthDueDays *int      `json:"reauth_due_days,omitempty"`
 	LastRunAt     time.Time `json:"last_run_at,omitzero"`
@@ -71,6 +74,43 @@ type bindingView struct {
 	LastMessages  int       `json:"last_messages"`
 	LastDocs      int       `json:"last_docs"`
 	Running       bool      `json:"running"`
+}
+
+// bindingMissingScopes returns the canonical preferred scopes required by tier that b is known to lack:
+// for an authorized binding with recorded GrantedScopes, every requirement in ScopesFor(tier) not satisfied
+// directly or via a verified equivalent read-only scope (larksyncwire.MissingScopes); when health is
+// HealthScopeMissing, any required scope named in LastError (directly or via a legacy equivalent scope) is
+// included too (covering legacy tokens without recorded GrantedScopes or scopes revoked after issuance).
+// SkippedScopes (one kind of document refused while the rest synced) are included whatever the health.
+// Unauthorized bindings and healthy legacy bindings without recorded GrantedScopes return nil to avoid false positives.
+func bindingMissingScopes(tier string, b syncBinding, health string) []string {
+	if !b.authorized() {
+		return nil
+	}
+	missingSet := map[string]bool{}
+	if len(b.GrantedScopes) > 0 {
+		for _, s := range larksyncwire.MissingScopes(tier, b.GrantedScopes) {
+			missingSet[s] = true
+		}
+	}
+	if health == larksyncwire.HealthScopeMissing && b.LastError != "" {
+		for _, s := range larksyncwire.MissingScopesFromError(tier, b.LastError, b.GrantedScopes) {
+			missingSet[s] = true
+		}
+	}
+	for _, s := range b.SkippedScopes {
+		missingSet[s] = true
+	}
+	if len(missingSet) == 0 {
+		return nil
+	}
+	var out []string
+	for _, s := range larksyncwire.ScopesFor(tier) {
+		if missingSet[s] {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // view is the view of the sync's settings.
@@ -96,6 +136,7 @@ func (s *Service) view(ctx context.Context) (syncView, error) {
 			Role: larksyncwire.RoleSyncOnly, Tier: st.tierOf(b.BotID), Approval: b.Approval, HasSecret: b.SecretEnc != "",
 			Registering: b.Registration != nil})
 	}
+	botMissing := map[string]map[string]bool{}
 	for _, b := range st.bindings {
 		if b.pending() {
 			continue
@@ -125,11 +166,37 @@ func (s *Service) view(ctx context.Context) (syncView, error) {
 		if bv.Tier == "" {
 			bv.Tier = st.tierOf(b.BotID)
 		}
+		bv.MissingScopes = bindingMissingScopes(bv.Tier, b, health)
+		if len(bv.MissingScopes) > 0 {
+			if botMissing[b.BotID] == nil {
+				botMissing[b.BotID] = map[string]bool{}
+			}
+			for _, scope := range bv.MissingScopes {
+				botMissing[b.BotID][scope] = true
+			}
+		}
 		if b.authorized() {
 			days := max(daysLeft(b, now), 0)
 			bv.ReauthDueDays = &days
 		}
 		v.Bindings = append(v.Bindings, bv)
+	}
+	allScopes := larksyncwire.ScopesFor(larksyncwire.TierFull)
+	for i := range v.Bots {
+		if v.Bots[i].Approval == larksyncwire.ApprovalDegraded && st.botScopesVerified(v.Bots[i].BotID) {
+			v.Bots[i].Approval = larksyncwire.ApprovalReady
+		}
+		set := botMissing[v.Bots[i].BotID]
+		if len(set) == 0 {
+			continue
+		}
+		var out []string
+		for _, scope := range allScopes {
+			if set[scope] {
+				out = append(out, scope)
+			}
+		}
+		v.Bots[i].MissingScopes = out
 	}
 	return v, nil
 }
@@ -305,13 +372,17 @@ func (s *Service) Routes(api *http.ServeMux) {
 		if !decodeBody(w, r, &in) {
 			return
 		}
-		if !larksyncwire.ValidTier(in.Tier) {
-			in.Tier = larksyncwire.TierDocs
-		}
 		bot := r.PathValue("bot")
 		st, err := s.load(r.Context())
 		if err != nil {
 			writeSyncErr(w, r, err)
+			return
+		}
+		tier := strings.TrimSpace(in.Tier)
+		if tier == "" {
+			tier = st.tierOf(bot)
+		} else if !larksyncwire.ValidTier(tier) {
+			apierr.WriteCode(w, http.StatusBadRequest, "bad_tier", errors.New("unknown tier"))
 			return
 		}
 		app, err := s.app(r.Context(), &st, bot)
@@ -320,7 +391,7 @@ func (s *Service) Routes(api *http.ServeMux) {
 			return
 		}
 		region := brand(app.Domain)
-		p, err := s.beginRegistration(r.Context(), bot, in.Tier, region, app.AppID)
+		p, err := s.beginRegistration(r.Context(), bot, tier, region, app.AppID)
 		if err != nil {
 			writeSyncErr(w, r, err)
 			return
@@ -337,11 +408,13 @@ func (s *Service) Routes(api *http.ServeMux) {
 			return
 		}
 		var dropped []string
-		if _, err := s.change(r.Context(), func(st *syncState) error {
+		var cancels []context.CancelFunc
+		if _, err := s.changeAnd(r.Context(), func(st *syncState) error {
 			if st.bot(bot) == nil {
 				return errNoBot
 			}
 			st.bots = slices.DeleteFunc(st.bots, func(b syncBot) bool { return b.BotID == bot })
+			dropped = dropped[:0]
 			st.bindings = slices.DeleteFunc(st.bindings, func(b syncBinding) bool {
 				if b.BotID == bot && !b.pending() {
 					dropped = append(dropped, b.Key)
@@ -349,9 +422,14 @@ func (s *Service) Routes(api *http.ServeMux) {
 				return b.BotID == bot
 			})
 			return nil
+		}, func() {
+			cancels = s.markRevokedLocked(dropped...)
 		}); err != nil {
 			writeSyncErr(w, r, err)
 			return
+		}
+		for _, cancel := range cancels {
+			cancel()
 		}
 		s.forget(r.Context(), dropped...)
 		s.host.Audit(r.Context(), auditRevoke, map[string]any{"bot_id": bot})
@@ -450,15 +528,21 @@ func (s *Service) Routes(api *http.ServeMux) {
 			return
 		}
 		key := r.PathValue("key")
-		if _, err := s.change(r.Context(), func(st *syncState) error {
+		var cancels []context.CancelFunc
+		if _, err := s.changeAnd(r.Context(), func(st *syncState) error {
 			if b := st.binding(key); b == nil || b.pending() {
 				return errNoBinding
 			}
 			st.bindings = slices.DeleteFunc(st.bindings, func(b syncBinding) bool { return b.Key == key })
 			return nil
+		}, func() {
+			cancels = s.markRevokedLocked(key)
 		}); err != nil {
 			writeSyncErr(w, r, err)
 			return
+		}
+		for _, cancel := range cancels {
+			cancel()
 		}
 		s.forget(r.Context(), key)
 		s.host.Audit(r.Context(), auditRevoke, map[string]any{"binding": key})
@@ -491,17 +575,15 @@ func (s *Service) Routes(api *http.ServeMux) {
 	})
 }
 
-// forget drops what the sync kept for removed bindings: their cursors and runtimes. What they read stays
-// in the knowledge base.
+// forget drops what the sync kept for removed bindings: their pending cursor deletion and, once idle, their runtimes.
+// What they already read stays in the knowledge base.
 func (s *Service) forget(ctx context.Context, keys ...string) {
-	store := s.host.SyncStore()
 	for _, k := range keys {
-		if store != nil {
-			if err := store.DeleteLarkSyncCursors(context.WithoutCancel(ctx), k); err != nil {
-				s.host.Logf("lark sync: %s: drop cursors: %v", k, err)
-			}
-		}
-		s.dropRuntime(k)
+		rt := s.runtime(k)
+		rt.commitMu.Lock()
+		s.flushPendingCursorDelete(ctx, k, rt)
+		rt.commitMu.Unlock()
+		s.tryDropRuntime(k, rt)
 	}
 }
 

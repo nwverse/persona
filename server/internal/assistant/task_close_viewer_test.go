@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -44,9 +46,36 @@ func TestMainConversationCancelIgnoresAnOpenPage(t *testing.T) {
 	}
 }
 
-// What the owner actually did with the Agent still holds the cancellation, open page or not.
-func TestMainConversationCancelKeepsRecentOwnerActivity(t *testing.T) {
-	for _, activity := range []string{"message", "view in the last 10 minutes"} {
+// A to-do without a supervision ledger, which the main conversation may still review, is cancelled the same way. Its
+// first check made the open-page exemption like any other, but its write boundary rechecked without it until #18538
+// handed the close the review's own exemption: the page the first check had let through refused the commit.
+func TestMainConversationCancelOfALedgerlessTodoIgnoresAnOpenPage(t *testing.T) {
+	s, f := newTaskService(t)
+	todo := startedTask(t, s, f)
+	if todo.Supervision != nil {
+		t.Fatal("the fixture unexpectedly has a supervision ledger")
+	}
+	setSettings(t, s, func(v *Settings) { v.Main = "conv1" }) // the main conversation reviews a task without a ledger
+	f.setItems(untouchedDispatchPrompt(t, s, todo),
+		proto.Item{ID: "answer", Role: "assistant", Kind: proto.KindText, Text: "Here is what I found."})
+	agent := todo.Agents[0]
+	setTaskViewer(t, s, agent.MachineID, agent.SessionID, true)
+	got, err := runJSON(t, s, "conv1", "task_review", map[string]any{"todo_id": todo.ID, "verdict": reviewCancelled})
+	if err != nil || !strings.Contains(got, "cancelled and closed") {
+		t.Fatalf("cancellation with an open page: %q, %v", got, err)
+	}
+	if after := todoNow(s, todo.ID); after.DoneAt == nil || after.DoneBy != db.DoneByCancelled {
+		t.Fatalf("to-do not cancelled: %+v", after)
+	}
+	if len(f.retires()) != 0 {
+		t.Fatalf("the cancellation retired the Agent: %v", f.retires())
+	}
+	// What the owner did still holds it at the write boundary: TestTaskReviewLateOwnerActivityCommitsNothing
+	// (no ledger/cancelled/message/closure).
+}
+
+func TestMainConversationCancelOnlyHoldsForRecentOwnerInput(t *testing.T) {
+	for _, activity := range []string{"message", "read"} {
 		t.Run(activity, func(t *testing.T) {
 			s, f, todo := workedTask(t)
 			ctx := context.Background()
@@ -57,8 +86,15 @@ func TestMainConversationCancelKeepsRecentOwnerActivity(t *testing.T) {
 				s.markSeen(ctx, "box", "s1")
 			}
 			_, err := runJSON(t, s, "conv1", "task_review", map[string]any{"todo_id": todo.ID, "verdict": reviewCancelled})
-			if err == nil || !strings.Contains(err.Error(), "cannot be closed") || todoNow(s, todo.ID).DoneAt != nil || len(f.retires()) != 0 {
-				t.Fatalf("recent owner activity did not hold the cancellation: %v", err)
+			if activity == "message" {
+				if err == nil || !strings.Contains(err.Error(), "cannot be closed") || todoNow(s, todo.ID).DoneAt != nil {
+					t.Fatalf("owner input did not hold the cancellation: %v", err)
+				}
+			} else if err != nil || todoNow(s, todo.ID).DoneBy != db.DoneByCancelled {
+				t.Fatalf("reading the Agent held the cancellation: %v", err)
+			}
+			if len(f.retires()) != 0 {
+				t.Fatalf("cancellation retired the Agent: %v", f.retires())
 			}
 		})
 	}

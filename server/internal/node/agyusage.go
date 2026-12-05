@@ -21,6 +21,13 @@ import (
 
 const agyMinCatalogWindow = 1024
 
+// agyMetaCacheMax bounds agyMetas. Every list rebuild (once a second) looks up the metadata of every Antigravity row:
+// the Desktop companion lists up to 256 conversations and the CLI companion up to 80, from two data directories,
+// plus the parents of sub-agents. The cache must hold a whole rebuild's worth: an LRU swept in order by more keys
+// than it holds misses on every lookup, and each miss reads and parses a whole transcript (a few hundred
+// conversations kept a node at two cores). An entry is the transcript's summary, not its steps.
+const agyMetaCacheMax = 1024
+
 var agyModelWindowCache = struct {
 	sync.Mutex
 	byID map[string]int
@@ -164,25 +171,43 @@ func (u *agyTranscriptUsage) observePlanner(step agyStep) (proto.TokenUsage, boo
 }
 
 // extractAgyUsage summarizes session-level and per-step token usage from parsed agy steps without building items, and
-// keeps the first message the user typed.
+// keeps the first message the user typed (plus leading workspace context / subagent metadata for Desktop rows).
 func extractAgyUsage(steps []agyStep) agyTranscriptUsage {
 	var u agyTranscriptUsage
+	explicitCompact := false
 	for _, step := range steps {
 		u.observeContextStep(step)
 		switch step.Type {
 		case "USER_INPUT":
 			if step.Source == "" || step.Source == "USER_EXPLICIT" {
+				if u.cwd == "" {
+					u.cwd = agyWorkspaceCwd(step.Content)
+				}
 				text := agyUserText(step.Content)
-				if isAgyCompactCommand(text) {
+				explicitCompact = isAgyCompactCommand(text)
+				if explicitCompact {
 					break
 				}
+				u.lastInput = step.key
 				u.turns++
 				if u.first == "" {
 					u.first = text
 				}
 			}
+		case "SYSTEM_MESSAGE", "CORTEX_STEP_TYPE_SYSTEM_MESSAGE":
+			if u.turns == 0 && (u.parentID == "" || u.systemPrompt == "") {
+				parentID, prompt := agySystemMessageMeta(step.Content)
+				if u.parentID == "" {
+					u.parentID = parentID
+				}
+				if u.systemPrompt == "" {
+					u.systemPrompt = prompt
+				}
+			}
 		case "CHECKPOINT":
 			u.observeCheckpoint()
+			u.checkpoints = append(u.checkpoints, agyCheckpoint{key: step.key, afterInput: u.lastInput, explicit: explicitCompact})
+			explicitCompact = false
 		case "PLANNER_RESPONSE":
 			u.observePlanner(step)
 		}
@@ -440,7 +465,20 @@ func (n *Node) agyTranscriptMetaAt(conversation string, now time.Time) (agySessi
 	if n == nil || conversation == "" || !uuidRe.MatchString(conversation) {
 		return agySessionMeta{}, false
 	}
-	dir := n.agyRootKnownFor(conversation)
+	return n.agyTranscriptMetaIn(n.agyRootKnownFor(conversation), conversation, now)
+}
+
+func (n *Node) agyDesktopTranscriptMeta(conversation string) (agySessionMeta, bool) {
+	if n == nil || conversation == "" || !uuidRe.MatchString(conversation) {
+		return agySessionMeta{}, false
+	}
+	return n.agyTranscriptMetaIn(n.agyDesktopDataRoot(), conversation, time.Now().UTC())
+}
+
+func (n *Node) agyTranscriptMetaIn(dir, conversation string, now time.Time) (agySessionMeta, bool) {
+	if n == nil || dir == "" || conversation == "" || !uuidRe.MatchString(conversation) {
+		return agySessionMeta{}, false
+	}
 	root, err := agyBrain(dir, conversation)
 	if err != nil {
 		return agySessionMeta{}, false
@@ -478,14 +516,24 @@ func (n *Node) agyTranscriptMetaAt(conversation string, now time.Time) (agySessi
 	usage.modTime = info.ModTime().UTC()
 	usage.size = info.Size()
 	meta := agySessionMeta{agyTranscriptUsage: usage, background: agyBackgroundAt(steps, conversation, dir, root, now)}
+	meta.ownStrings()
 
 	n.mu.Lock()
 	if n.agyMetas == nil {
-		n.agyMetas = newLRU[string, agyMetaEntry](256)
+		n.agyMetas = newLRU[string, agyMetaEntry](agyMetaCacheMax)
 	}
 	n.agyMetas.put(key, agyMetaEntry{file: info, path: rel, meta: meta})
 	n.mu.Unlock()
 	return meta, true
+}
+
+// ownStrings copies the text the cache keeps out of the parsed steps, so a cached entry holds its own few bytes
+// rather than a whole step's content.
+func (m *agySessionMeta) ownStrings() {
+	m.first = strings.Clone(m.first)
+	m.systemPrompt = strings.Clone(m.systemPrompt)
+	m.turn.lastText = strings.Clone(m.turn.lastText)
+	m.turn.turnError = strings.Clone(m.turn.turnError)
 }
 
 // mergeAgyTranscript populates a standalone agy pane row from its local transcript.

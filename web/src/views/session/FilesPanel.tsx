@@ -13,12 +13,12 @@ import { api, enc, errorText, isAbort } from "../../lib/api";
 import { t } from "../../i18n";
 import { FILES_TREE_WIDTH_KEY, TREE_PANE_DEFAULT, TREE_PANE_MAX, TREE_PANE_MIN, TREE_PANE_VIEWER_MIN } from "../../lib/layout";
 import { entryPayload, ENTRY_DRAG_TYPE } from "../../lib/entry-drag";
-import { aheadBehind, dirName, fileName, gitMark, joinPath, type FsEntry, type FsListing, type GitStatus } from "../../lib/files";
+import { aheadBehind, dirName, fileName, gitMark, isImagePath, joinPath, type FsEntry, type FsListing, type GitStatus } from "../../lib/files";
 import { revealDirs } from "../../lib/files-tree";
 import { historyBack, historyForward, historyGo, parentPath, pathSegments, writableHere, type FilesHistory } from "../../lib/files-nav";
 import { hitFolder, hitName, nameEntries, searchNames, type NameHit } from "../../lib/files-find-name";
 import { ago, bytes, shortPath } from "../../lib/format";
-import { openPanel } from "../../lib/panel";
+import { openPanel, useSidePanelBack } from "../../lib/panel";
 import { navigate } from "../../lib/router";
 import { notePlace } from "../../lib/panel-memory";
 import { FILE_MKDIR_FEATURE, FILE_WRITE_FEATURE } from "../../lib/file-ops";
@@ -83,6 +83,7 @@ export function FilesPanel({
   onBrowse?: (path: string) => void;
   onClose: () => void;
 }) {
+  const backToPanel = useSidePanelBack();
   // Where it starts: `path` (a folder to open at) or the session's folder; Back / Forward walk what was shown since.
   const startDir = path || cwd;
   const [history, setHistory] = useState<FilesHistory>({ current: startDir, back: [], forward: [] });
@@ -117,8 +118,9 @@ export function FilesPanel({
   const [gitTick, setGitTick] = useState(0); // the folder's Git status did
   const [git, setGit] = useState<GitStatus | null>(null);
   const [open, setOpen] = useState<OpenFile[]>(file ? [{ path: file, line, to }] : []); // files opened in the workbench, newest last
-  // Collapsible directory tree in the split workbench: open by default on wide panels, collapsed on narrow panels/viewports.
   const [treePref, setTreePref] = useState<boolean | null>(null);
+  // Opening a picture starts with the tree hidden. Expanding it for that picture leaves the regular file preference intact.
+  const [imageWithTree, setImageWithTree] = useState<OpenFile | null>(null);
   const splitContainerRef = useRef<HTMLDivElement>(null);
   const [panelWidth, setPanelWidth] = useState<number | null>(null);
   useLayoutEffect(() => {
@@ -135,7 +137,6 @@ export function FilesPanel({
     return () => ro.disconnect();
   }, []);
   const compact = narrow || (panelWidth !== null && panelWidth < TREE_PANE_DEFAULT + TREE_PANE_VIEWER_MIN);
-  const treeOpen = treePref ?? !compact;
   // where it is, kept when the page leaves the session so coming back opens it here again (#5150)
   useEffect(() => notePlace({ mid, sid, cwd }, { path: dir === cwd ? undefined : dir, file: open.at(-1)?.path }), [mid, sid, cwd, dir, open]);
   const menu = useMenu();
@@ -195,6 +196,12 @@ export function FilesPanel({
   }, [selecting, onSelectEscape]);
 
   const viewing = open[open.length - 1];
+  const viewingImage = Boolean(viewing && isImagePath(viewing.path));
+  const workbenchTreePref = viewingImage ? imageWithTree === viewing : treePref;
+  const setWorkbenchTree = (expanded: boolean) => {
+    if (viewingImage) setImageWithTree(expanded ? viewing : null);
+    else setTreePref(expanded);
+  };
   const treeRoot = dir === "~" && home ? home : dir.startsWith("~/") && home ? home + dir.slice(1) : dir;
   const reveal = useMemo(() => revealDirs(treeRoot, viewing?.path), [treeRoot, viewing?.path]);
 
@@ -251,7 +258,7 @@ export function FilesPanel({
   const selectFile = useCallback(
     (p: string) => {
       setOpen([{ path: p }]);
-      if (compact) setTreePref(false);
+      if (compact && !isImagePath(p)) setTreePref(false);
     },
     [compact],
   );
@@ -276,7 +283,7 @@ export function FilesPanel({
   const sync = aheadBehind(git);
   const canGoBackInViewer = open.length > 1 || (!file && open.length > 0);
   const canShowTree = Boolean(dir && !readOnly);
-  const showWorkbenchTree = Boolean(viewing && canShowTree && treeOpen && (tree || compact || treePref === true));
+  const showWorkbenchTree = Boolean(viewing && canShowTree && (workbenchTreePref ?? !compact) && (tree || compact || workbenchTreePref === true));
   const splitWorkbench = Boolean(showWorkbenchTree && !compact);
   const overlayTree = Boolean(showWorkbenchTree && compact);
   const showBrowserPane = !viewing || showWorkbenchTree;
@@ -293,6 +300,34 @@ export function FilesPanel({
   // where an upload goes when no folder row is meant: the folder shown (the tree's root)
   const here_dir = writable ? dir : "";
   const finding = query.trim() !== "";
+  const newItems: MenuItem[] = here_dir ? [
+    ...(hubHas(features, FILE_MKDIR_FEATURE) ? [{ key: "folder", label: t("files-new.new_folder"), icon: "folder" as const, onSelect: () => setNewKind("folder") }] : []),
+    ...(hubHas(features, FILE_WRITE_FEATURE) ? [{ key: "text", label: t("files-new.new_text"), icon: "file" as const, onSelect: () => setNewKind("text") }] : []),
+  ] : [];
+  const uploadItem: MenuItem | undefined = ops.canUpload && here_dir
+    ? { key: "upload", label: t("files-ops.upload"), icon: "upload", onSelect: () => ops.choose(here_dir) }
+    : undefined;
+  const fileActions = [...(showWorkbenchTree ? newItems : []), ...(uploadItem ? [uploadItem] : [])];
+  const gitLabel = (changes ? t("session-filespanel.git_changes", { count: changes }) : "Git") + (sync ? ` ${sync}` : "");
+  const gitDetails = showWorkbenchTree && "hidden @3xs/file-tree:inline-block";
+  const gitButton = (
+    <button
+      type="button"
+      title={showWorkbenchTree ? gitLabel : "Git"}
+      aria-label={gitLabel}
+      onClick={() => openPanel({ kind: "git", mid, sid, cwd })}
+      className={cx(
+        "flex h-7 items-center gap-1.5 rounded-[8px] px-2 text-xs font-medium whitespace-nowrap text-ink-2 transition-colors hover:bg-hover hover:text-ink",
+        showWorkbenchTree ? "min-w-0 max-w-1/2" : "shrink-0",
+      )}
+    >
+      <Icon name="git" size={14} className="shrink-0" />
+      <span className="shrink-0">Git</span>
+      {sync && <span className={cx("truncate text-xs text-ink-3 tabular-nums", gitDetails)}>{sync}</span>}
+      {changes > 0 && <span className={cx("truncate rounded-full bg-field px-1.5 text-xs text-ink-2 tabular-nums", gitDetails)}>{changes}</span>}
+    </button>
+  );
+  const moreButton = <IconButton icon="more" label={t("session-filespanel.more")} onClick={menu.open} active={Boolean(menu.anchor)} />;
 
   return (
     <div
@@ -310,13 +345,14 @@ export function FilesPanel({
       })}
       className={cx("relative flex min-h-0 flex-1 overflow-hidden", splitWorkbench ? "flex-row" : "flex-col")}
     >
-      {overlayTree && <div className="absolute inset-0 z-10 bg-black/20" onClick={() => setTreePref(false)} />}
+      {overlayTree && <div className="absolute inset-0 z-10 bg-black/20" onClick={() => setWorkbenchTree(false)} />}
       {showBrowserPane && (
       <div
         id={treePaneId}
         data-testid={showWorkbenchTree ? "file-workbench-tree" : undefined}
         className={cx(
           "flex min-h-0 flex-col",
+          showWorkbenchTree && "@container/file-tree",
           splitWorkbench
             ? "shrink-0 w-(--files-tree-w)"
             : overlayTree
@@ -325,39 +361,36 @@ export function FilesPanel({
         )}
         style={splitWorkbench ? ({ "--files-tree-w": `${treePane.width}px` } as React.CSSProperties) : undefined}
       >
-        <PanelHeader
-          icon="folder"
-          title={t("session-filespanel.title")}
-          subtitle={shortPath(shown)}
-          onClose={onClose}
-          actions={
-            <>
-              <button
-                type="button"
-                title="Git"
-                aria-label={(changes ? t("session-filespanel.git_changes", { count: changes }) : "Git") + (sync ? ` ${sync}` : "")}
-                onClick={() => openPanel({ kind: "git", mid, sid, cwd })}
-                className="flex h-7 shrink-0 items-center gap-1.5 rounded-[8px] px-2 text-xs font-medium whitespace-nowrap text-ink-2 transition-colors hover:bg-hover hover:text-ink"
-              >
-                <Icon name="git" size={14} />
-                Git
-                {sync && <span className="text-xs text-ink-3 tabular-nums">{sync}</span>}
-                {changes > 0 && <span className="rounded-full bg-field px-1.5 text-xs text-ink-2 tabular-nums">{changes}</span>}
-              </button>
-              {here_dir && (hubHas(features, FILE_MKDIR_FEATURE) || hubHas(features, FILE_WRITE_FEATURE)) && (
-                <IconButton icon="plus" label={t("files-new.new")} onClick={newMenu.open} active={Boolean(newMenu.anchor)} />
-              )}
-              {ops.canUpload && here_dir && <IconButton icon="upload" label={t("files-ops.upload")} onClick={() => ops.choose(here_dir)} />}
-              <IconButton icon="more" label={t("session-filespanel.more")} onClick={menu.open} active={Boolean(menu.anchor)} />
-            </>
-          }
-        />
+        {showWorkbenchTree ? (
+          <header className="flex h-14 shrink-0 items-center gap-1 border-b border-line px-3">
+            <span className="min-w-0 flex-1 truncate text-label font-semibold text-ink">{t("session-filespanel.title")}</span>
+            {gitButton}
+            {moreButton}
+            {overlayTree && <IconButton icon="x" label={t("files-tree.hideTree")} onClick={() => setWorkbenchTree(false)} />}
+          </header>
+        ) : (
+          <PanelHeader
+            icon="folder"
+            title={t("session-filespanel.title")}
+            subtitle={shortPath(shown)}
+            onClose={onClose}
+            actions={
+              <>
+                {gitButton}
+                {newItems.length > 0 && <IconButton icon="plus" label={t("files-new.new")} onClick={newMenu.open} active={Boolean(newMenu.anchor)} />}
+                {uploadItem && <IconButton icon="upload" label={uploadItem.label} onClick={() => ops.choose(here_dir)} />}
+                {moreButton}
+              </>
+            }
+          />
+        )}
         {menu.anchor && (
           <Menu
             anchor={menu.anchor}
             onClose={menu.close}
             align="right"
             items={[
+              ...(showWorkbenchTree && canGoBackInViewer && backToPanel ? [{ key: "back", label: t("sidepanel.back"), icon: "arrowLeft" as const, onSelect: backToPanel }] : []),
               { key: "tree", label: t("files-tree.treeView"), checked: tree, onSelect: () => chooseView(tree ? "drill" : "tree") },
               { key: "hidden", label: t("session-filespanel.show_hidden"), checked: showHidden, onSelect: () => setShowHidden(!showHidden) },
               ...(canTerminal ? [{ key: "terminal", label: t("files-nav.open_terminal"), icon: "terminal" as const, onSelect: () => void openTerminal(shown) }] : []),
@@ -365,8 +398,8 @@ export function FilesPanel({
               { key: "copy", label: t("session-filespanel.copy_path"), icon: "copy", onSelect: () => copyText(shown) },
               ...(sessionFolder && shown !== sessionFolder ? [{ key: "session", label: t("files-nav.session_folder"), icon: "folder" as const, onSelect: () => go(sessionFolder) }] : []),
               { key: "reload", label: t("session-filespanel.reload"), icon: "retry", onSelect: () => setReloads((n) => n + 1) },
-              ...(ops.canUpload && here_dir ? [{ key: "upload", label: t("files-ops.upload"), icon: "upload" as const, divider: true, onSelect: () => ops.choose(here_dir) }] : []),
-              { key: "select", label: t("files-ops.select"), checked: selecting, divider: !(ops.canUpload && here_dir), onSelect: () => (selecting ? endSelect() : setSelection({ scope: ops.scope, items: new Map() })) },
+              ...fileActions.map((item, index) => ({ ...item, divider: index === 0 })),
+              { key: "select", label: t("files-ops.select"), checked: selecting, divider: fileActions.length === 0, onSelect: () => (selecting ? endSelect() : setSelection({ scope: ops.scope, items: new Map() })) },
             ]}
           />
         )}
@@ -376,9 +409,8 @@ export function FilesPanel({
             onClose={newMenu.close}
             align="right"
             items={[
-              ...(hubHas(features, FILE_MKDIR_FEATURE) ? [{ key: "folder", label: t("files-new.new_folder"), icon: "folder" as const, onSelect: () => setNewKind("folder") }] : []),
-              ...(hubHas(features, FILE_WRITE_FEATURE) ? [{ key: "text", label: t("files-new.new_text"), icon: "file" as const, onSelect: () => setNewKind("text") }] : []),
-              ...(ops.canUpload ? [{ key: "upload", label: t("files-ops.upload"), icon: "upload" as const, divider: true, onSelect: () => ops.choose(here_dir) }] : []),
+              ...newItems,
+              ...(uploadItem ? [{ ...uploadItem, divider: true }] : []),
             ]}
           />
         )}
@@ -388,6 +420,7 @@ export function FilesPanel({
           home={home}
           session={sessionFolder}
           writable={writable || !here?.listing}
+          stacked={showWorkbenchTree}
           history={history}
           onBack={() => setHistory(historyBack)}
           onForward={() => setHistory(historyForward)}
@@ -532,7 +565,7 @@ export function FilesPanel({
                 <IconButton
                   icon="sidebar"
                   label={showWorkbenchTree ? t("files-tree.hideTree") : t("files-tree.showTree")}
-                  onClick={() => setTreePref(!showWorkbenchTree)}
+                  onClick={() => setWorkbenchTree(!showWorkbenchTree)}
                   pressed={showWorkbenchTree}
                 />
               ) : undefined
@@ -555,11 +588,12 @@ function beforeTrash(items: MenuItem[], extra: MenuItem[]): MenuItem[] {
 }
 
 /** Back, Forward, Up and the path from the home (a house) or "/", every folder a button; the session's folder marked. */
-function PathBar({ shown, home, session, writable, history, onBack, onForward, go }: {
+function PathBar({ shown, home, session, writable, stacked, history, onBack, onForward, go }: {
   shown: string;
   home?: string;
   session: string | null;
   writable: boolean;
+  stacked: boolean;
   history: FilesHistory;
   onBack: () => void;
   onForward: () => void;
@@ -569,19 +603,39 @@ function PathBar({ shown, home, session, writable, history, onBack, onForward, g
   const segments = pathSegments(shown, home);
   const up = parentPath(shown);
   useLayoutEffect(() => {
-    bar.current?.scrollTo?.({ left: bar.current.scrollWidth, behavior: scrollBehavior() });
-  }, [shown]);
+    const viewport = bar.current;
+    if (!viewport) return;
+    if (!stacked) {
+      viewport.scrollTo?.({ left: viewport.scrollWidth, behavior: scrollBehavior() });
+      return;
+    }
+    const revealCurrent = () => { viewport.scrollLeft = viewport.scrollWidth; };
+    revealCurrent();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(revealCurrent);
+    observer.observe(viewport);
+    return () => observer.disconnect();
+  }, [shown, home, session, stacked, writable]);
+  const readOnlyChip = !writable && (
+    <span className="ml-1 flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-field px-2 py-0.5 text-xs text-ink-2">
+      <Icon name="lock" size={11} />
+      {t("files-nav.read_only")}
+    </span>
+  );
   return (
-    <div className="flex h-10 shrink-0 items-center gap-0.5 border-b border-line px-2">
-      <IconButton icon="chevronLeft" label={t("files-nav.back")} onClick={onBack} disabled={!history.back.length} iconSize={16} />
-      <IconButton icon="chevronRight" label={t("files-nav.forward")} onClick={onForward} disabled={!history.forward.length} iconSize={16} />
-      <IconButton icon="up" label={t("session-filespanel.up")} onClick={() => up && go(up)} disabled={!up} iconSize={16} />
-      <div ref={bar} className="ml-1 flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto scrollbar-none" aria-label={t("session-filespanel.location")}>
+    <div className={cx("flex shrink-0 border-b border-line px-2", stacked ? "flex-col pb-2" : "h-10 items-center gap-1.5")}>
+      <div className={cx("flex shrink-0 items-center gap-0.5", stacked && "min-h-9 flex-wrap")}>
+        <IconButton icon="chevronLeft" label={t("files-nav.back")} onClick={onBack} disabled={!history.back.length} iconSize={16} />
+        <IconButton icon="chevronRight" label={t("files-nav.forward")} onClick={onForward} disabled={!history.forward.length} iconSize={16} />
+        <IconButton icon="up" label={t("session-filespanel.up")} onClick={() => up && go(up)} disabled={!up} iconSize={16} />
+        {stacked && readOnlyChip}
+      </div>
+      <div ref={bar} className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto scrollbar-none" aria-label={t("session-filespanel.location")}>
         {segments.map((s, i) => {
           const current = i === segments.length - 1;
           return (
-            <span key={s.path} className="flex shrink-0 items-center gap-0.5">
-              {i > 0 && <Icon name="chevronRight" size={11} stroke={2.2} className="text-ink-3" />}
+            <span key={s.path} className={cx("flex shrink-0 items-center gap-0.5", stacked && current && "max-w-full")}>
+              {i > 0 && <Icon name="chevronRight" size={11} stroke={2.2} className="shrink-0 text-ink-3" />}
               <button
                 type="button"
                 onClick={() => !current && go(s.path)}
@@ -589,22 +643,17 @@ function PathBar({ shown, home, session, writable, history, onBack, onForward, g
                 aria-label={s.home ? t("files-nav.home") : undefined}
                 title={s.path}
                 className={cx(
-                  "flex h-6 items-center gap-1 rounded-full px-2 text-xs whitespace-nowrap transition-colors",
+                  "flex h-6 min-w-0 items-center gap-1 rounded-full px-2 text-xs whitespace-nowrap transition-colors",
                   current ? "bg-field font-semibold text-ink" : "text-ink-2 hover:bg-hover hover:text-ink",
                 )}
               >
-                {s.home ? <Icon name="home" size={13} /> : s.title}
-                {session === s.path && <span className="rounded-full bg-accent/15 px-1.5 text-xs font-medium text-accent">{t("files-nav.session")}</span>}
+                {s.home ? <Icon name="home" size={13} /> : <span className="truncate">{s.title}</span>}
+                {session === s.path && <span className="shrink-0 rounded-full bg-accent/15 px-1.5 text-xs font-medium text-accent">{t("files-nav.session")}</span>}
               </button>
             </span>
           );
         })}
-        {!writable && (
-          <span className="ml-1 flex shrink-0 items-center gap-1 rounded-full bg-field px-2 py-0.5 text-xs text-ink-2">
-            <Icon name="lock" size={11} />
-            {t("files-nav.read_only")}
-          </span>
-        )}
+        {!stacked && readOnlyChip}
       </div>
     </div>
   );

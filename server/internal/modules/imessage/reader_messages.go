@@ -11,6 +11,7 @@ import (
 // msgRow is one message as the queries select it.
 type msgRow struct {
 	Conv        int     `json:"conv"`
+	SortDate    *int64  `json:"sort_date"`    // chat_message_join.message_date (Messages)
 	ChatRow     int64   `json:"chat"`         // the chat's ROWID (Changes, Search)
 	ChatPresent int     `json:"chat_present"` // the chat existed in the Changes snapshot
 	HasMore     int     `json:"has_more"`     // another distinct message exists (Changes)
@@ -100,16 +101,23 @@ func (r *Reader) Messages(ctx context.Context, id string, limit int, before, kee
 	where := ""
 	if before != "" {
 		at, row, ok := strings.Cut(before, ".")
-		d, err1 := strconv.ParseInt(at, 10, 64)
 		n, err2 := strconv.ParseInt(row, 10, 64)
-		if !ok || err1 != nil || err2 != nil {
+		if !ok || err2 != nil {
 			return MessagesPage{}, fmt.Errorf("bad cursor")
 		}
-		where = fmt.Sprintf(" AND (j.message_date < %d OR j.message_date = %d AND j.message_id < %d)", d, d, n)
+		if at == "null" {
+			where = fmt.Sprintf(" AND (j.message_date IS NULL AND j.message_id < %d)", n)
+		} else {
+			d, err1 := strconv.ParseInt(at, 10, 64)
+			if err1 != nil {
+				return MessagesPage{}, fmt.Errorf("bad cursor")
+			}
+			where = fmt.Sprintf(" AND (j.message_date < %d OR j.message_date = %d AND j.message_id < %d OR j.message_date IS NULL)", d, d, n)
+		}
 	}
 	var sql string
 	if len(cv.chats) == 1 {
-		sql = fmt.Sprintf(`SELECT 0 AS conv, %s FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
+		sql = fmt.Sprintf(`SELECT 0 AS conv, j.message_date AS sort_date, %s FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
 WHERE j.chat_id = %d AND m.associated_message_type = 0%s ORDER BY j.message_date DESC, j.message_id DESC LIMIT %d`,
 			msgColumns, cv.chats[0], where, limit+1)
 	} else {
@@ -142,7 +150,11 @@ WHERE j.chat_id = %d AND m.associated_message_type = 0%s ORDER BY j.message_date
 	}
 	if page.More {
 		oldest := rows[len(rows)-1]
-		page.Before = fmt.Sprintf("%d.%d", oldest.Date, oldest.RowID)
+		if oldest.SortDate == nil {
+			page.Before = fmt.Sprintf("null.%d", oldest.RowID)
+		} else {
+			page.Before = fmt.Sprintf("%d.%d", *oldest.SortDate, oldest.RowID)
+		}
 	}
 	var ids []int64
 	var withFiles []int64
@@ -196,7 +208,7 @@ func message(m msgRow, names *contacts, handles map[int64]string, files []Attach
 	}
 	who := "你"
 	if out.Sender != nil {
-		who = out.Sender.shown()
+		who = shown(*out.Sender)
 	} else if !out.FromMe {
 		who = "有人"
 	}
@@ -206,7 +218,7 @@ func message(m msgRow, names *contacts, handles map[int64]string, files []Attach
 		out.Kind = "event"
 		other := "有人"
 		if h, ok := handles[m.Other]; ok {
-			other = Person{Handle: h, Name: names.name(h)}.shown()
+			other = shown(Person{Handle: h, Name: names.name(h)})
 		}
 		if m.Action == 1 {
 			out.Text = who + "把" + other + "移出了群聊"
@@ -320,6 +332,9 @@ func (r *Reader) replied(ctx context.Context, guids []string) (map[string]string
 		return nil, err
 	}
 	for _, m := range rows {
+		if m.Retracted != 0 {
+			continue
+		}
 		text, ok := m.text()
 		if !ok || text == "" {
 			continue

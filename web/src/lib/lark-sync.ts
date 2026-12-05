@@ -44,6 +44,8 @@ export interface LarkSyncBot {
   has_secret?: boolean;
   /** A registration (its QR step) is under way: asked again with the register route. */
   registering?: boolean;
+  /** Deduplicated union of user scopes missing across this bot's authorized bindings. */
+  missing_scopes?: string[];
 }
 
 export interface LarkSyncBinding {
@@ -57,6 +59,8 @@ export interface LarkSyncBinding {
   health: string;
   error?: string;
   granted_scopes?: string[];
+  /** User scopes required by this binding's tier that are missing from the current authorization. */
+  missing_scopes?: string[];
   authorized_at?: string;
   /** Days left of the authorization; absent when unknown. */
   reauth_due_days?: number;
@@ -218,6 +222,37 @@ export function tierText(tier?: string): string {
   return tier === TIER_FULL ? t("settings-larksync.tier_full") : t("settings-larksync.tier_docs");
 }
 
+/** Effective scope tier of a bot (defaults to docs_standard when absent or unknown). */
+export function botTierOf(b: Pick<LarkSyncBot, "tier">): string {
+  return b.tier === TIER_FULL ? TIER_FULL : TIER_DOCS;
+}
+
+/** Effective scope tier of a binding, preserving docs_standard rather than forcing full_with_im. */
+export function bindingTierOf(b: Pick<LarkSyncBinding, "tier">, botTier?: string): string {
+  if (b.tier === TIER_FULL || b.tier === TIER_DOCS) return b.tier;
+  return botTier === TIER_FULL ? TIER_FULL : TIER_DOCS;
+}
+
+/** Trimmed, deduplicated missing user scopes reported by the hub for a bot or binding. */
+export function missingScopesOf(x: Pick<LarkSyncBinding | LarkSyncBot, "missing_scopes">): string[] {
+  if (!Array.isArray(x.missing_scopes)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of x.missing_scopes) {
+    if (typeof raw !== "string") continue;
+    const s = raw.trim();
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+  }
+  return out;
+}
+
+/** Whether a binding is known to lack permissions for its current tier and should offer adding scopes. */
+export function needsAddScopes(b: Pick<LarkSyncBinding, "health" | "missing_scopes">): boolean {
+  return b.health === "scope_missing" || missingScopesOf(b).length > 0;
+}
+
 /** The binding has to be authorized (again) before it can sync. */
 export function needsAuthorize(b: LarkSyncBinding): boolean {
   return b.health === "needs_reauth" || b.health === "unauthorized" || b.health === "scope_missing";
@@ -239,9 +274,6 @@ export function oauthReturn(search: string): { code: string; state: string; erro
 // Where the return page goes back to, and which manager the authorization began on: kept in this tab's session storage
 // across the trip to the open platform (another tab, or none kept, goes to the Lark settings on the default manager).
 const RETURN_KEY = `persona.larkSyncReturn${BASE ? `:${BASE}` : ""}`;
-/** The Lark settings, on either settings layout (nav.ts redirects the legacy address to the integration page). */
-export const LARK_SETTINGS_PATH = "/settings?tab=connectors&connector=feishu-bot";
-
 export function rememberReturn(back = stripBase(location.pathname) + location.search, manager = managerHeaderFor(SYNC)) {
   try {
     sessionStorage.setItem(RETURN_KEY, JSON.stringify({ back, manager: manager ?? "" }));
@@ -252,7 +284,7 @@ export function rememberReturn(back = stripBase(location.pathname) + location.se
 
 /** What rememberReturn kept: the page to go back to (an app path, never another origin) and the manager. Reading
  *  leaves it in place (a page may draw twice); forgetReturn drops it once the authorization is through. */
-export function readReturn(): { back: string; manager?: string } {
+export function readReturn(): { back?: string; manager?: string } {
   let raw: string | null = null;
   try {
     raw = sessionStorage.getItem(RETURN_KEY);
@@ -261,10 +293,11 @@ export function readReturn(): { back: string; manager?: string } {
   }
   try {
     const v = raw ? (JSON.parse(raw) as { back?: unknown; manager?: unknown }) : {};
-    const back = typeof v.back === "string" && v.back.startsWith("/") && !v.back.startsWith("//") ? v.back : LARK_SETTINGS_PATH;
-    return typeof v.manager === "string" && v.manager ? { back, manager: v.manager } : { back };
+    const back = typeof v.back === "string" && v.back.startsWith("/") && !v.back.startsWith("//") && !/[\\\t\r\n]/.test(v.back)
+      ? v.back : undefined;
+    return { back, manager: typeof v.manager === "string" && v.manager ? v.manager : undefined };
   } catch {
-    return { back: LARK_SETTINGS_PATH };
+    return {};
   }
 }
 

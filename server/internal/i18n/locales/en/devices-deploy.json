@@ -20,6 +20,7 @@
   "not_back": "Installed, but this computer did not reconnect to the hub within {wait}.",
   "not_back_why": "Installed, but this computer did not reconnect to the hub within {wait}: {why}",
   "still_old": "Installed, but this computer still runs {version}. Restart personad on that computer.",
+  "not_restarted": "Installed, but the running node process on this computer was not replaced (still {version}). Restart personad on that computer.",
   "save_progress_failed": "Could not save update progress: {err}",
   "save_task_failed": "Could not save the update task: {err}",
   "save_result_failed": "Update confirmed, but its result could not be saved: {err}",
@@ -47,5 +48,6 @@
   "node_no_restart": "The resident node has no process restart entry point.",
   "node_recovery_pending": "The previous update has not recovered safely: {err}",
   "node_unwritable": "The resident node’s executable directory is not writable.",
+  "node_mac_app_bundle": "The resident node runs inside a macOS .app bundle and cannot be replaced in place as a single binary. Update or reinstall the full Persona Link.app bundle instead.",
   "node_busy": "node_update_busy: An agent is still working or waiting for input. Try again later."
 }

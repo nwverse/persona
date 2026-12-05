@@ -52,6 +52,14 @@ export function standalonePages(dir = fileURLToPath(new URL("./modules/", import
     });
 }
 
+/** Keep the hub's <base> verbatim and run the classic script before any stylesheet can block it. */
+export function preloadAfterBase(html: string, script: string): string {
+  const base = /<base(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>/i.exec(html);
+  if (!base) throw new Error("startup-preload: index.html is missing a <base> tag");
+  const end = base.index + base[0].length;
+  return `${html.slice(0, end)}\n    <script>${script}</script>${html.slice(end)}`;
+}
+
 /** The script: it adds a modulepreload (or style preload) link for the preferred language's catalog and the page's files. */
 export function preloadScript(files: PreloadFiles): string {
   return `(function () {
@@ -651,7 +659,17 @@ export async function brotliCopies(dir: string, files: string[]): Promise<{ file
 // SidebarRail.tsx, preloaded root counts in PagedSessionList.tsx) adds 140 B to the ja first screen, measured in
 // one environment against main at 2443320510 (ja 488,035 B to 488,175 B; en 485,565 B to 485,705 B, zh-Hans
 // 486,567 B to 486,707 B). That main already measured over budget (tracked in #17695); the budget moves by these 140 B only.
-export const FIRST_SCREEN_BUDGET = 487_867;
+// #18618: the source label on Assistant task rows opened by another conversation (ProgressTaskRow's row-width container,
+// the lazy TaskSourceLabel and lib/task-source.ts's rule) adds 360 B to the ja first screen, measured in one environment
+// against main at b77bee8111 (ja 488,068 B to 488,428 B; en 485,685 B to 486,045 B, zh-Hans 486,728 B to 487,088 B). The
+// label itself and its words load with the trays. That main already measured over the budget there; the budget moves by
+// these 360 B only.
+// #18753–#18756: Model pickers, scheme profiles, local CLI default hints, and Antigravity Orchestrator role pickers live
+// in lazy Settings/NewAgent views (`OrchestratorPickers.tsx`, `orchestrator-models.ts`, `model-id-input.ts`) with zero
+// eager UI or startup i18n strings; origin/main left 15 B under 488,227 B, and the new lazy chunk preload entry in App's
+// `__vite__mapDeps` plus brotli chunk-hash shifts measure en 485,943 B, ja 488,295 B, zh-Hans 486,930 B. Raise the budget
+// by 68 B to the measured ja size plus 10 B of room.
+export const FIRST_SCREEN_BUDGET = 488_305;
 // The hash in a built file's name: the 8 characters of Rollup's [hash] (url-safe base64) between "-" and the
 // extension, as vite.config.ts names every chunk and asset ("assets/[name]-[hash].js", "[name]-[hash][extname]").
 const NAME_HASH = /-([A-Za-z0-9_-]{8})\.[^./]+$/;
@@ -899,7 +917,11 @@ export function firstScreenOverBudget(bytes: [string, number][], budget = FIRST_
 // And +124 B in the core-only build (#18508): zero idle-tier source changes (normal build sends 46,186 B <= 46,206 B),
 // while PERSONA_WEB_MODULES=none splits modules-standalone's shared imports across idle chunks, measuring 46,330 B;
 // 31 B of room on top of the measured 46,330 B.
-export const IDLE_TIER_BUDGET = 46_361;
+// And +54 B normal / +204 B core-only chunk-hash gzip drift (#20483): zero idle-tier source changes (overlap UI and
+// copy live strictly in intent-loaded AssistantPlanCard/PlanEdit and lazy assistant-tasks locales), while lazy chunk
+// updates shifted shared chunk hashes imported by idle chunks, measuring 46,415 B (normal) and 46,565 B (core-only);
+// 31 B of room on top of the measured 46,565 B.
+export const IDLE_TIER_BUDGET = 46_596;
 
 const gzip = promisify(gzipCompress);
 
@@ -982,4 +1004,37 @@ export function startupGaps(code: string[], keys: Iterable<string>, startup: rea
   // An entry another one already takes ("ns" over "ns.a", "ns.a" over "ns.ab") is left out.
   const covers = (wider: string, entry: string) => wider !== entry && (wider.includes(".") ? entry.startsWith(wider) : entry.startsWith(`${wider}.`));
   return [...gaps].filter((entry) => ![...gaps].some((wider) => covers(wider, entry))).sort();
+}
+
+/**
+ * The mirror of startupGaps (#23435): the entries of the startup list that hold no key the first screen's chunks
+ * (`code`) could read, by the same rule (a key literal reads every key that begins with it), so that the first screen
+ * carries their words for nothing: the code that reads them runs only after the rest of the catalog is in. A bare
+ * namespace literal ("ns") counts as reading the whole namespace, since code could put a name after it at run time
+ * (client keys begin with a literal namespace, src/i18n/key-literals.test.ts, so nothing else can). An entry whose
+ * namespace has no key among `keys` (a module's, which loads with its code) is not judged. Build time only.
+ */
+export function startupSurplus(code: string[], keys: Iterable<string>, startup: readonly string[]): string[] {
+  const byNamespace = new Map<string, string[]>();
+  for (const key of keys) {
+    const ns = key.slice(0, key.indexOf("."));
+    const list = byNamespace.get(ns);
+    if (list) list.push(key);
+    else byNamespace.set(ns, [key]);
+  }
+  const read = new Set<string>();
+  const whole = new Set<string>();
+  for (const c of code) {
+    for (const [, ns, name] of c.matchAll(/["'`]([a-z0-9][a-z0-9-]*)\.(\w*)/g)) {
+      for (const key of byNamespace.get(ns) ?? []) if (key.startsWith(`${ns}.${name}`)) read.add(key);
+    }
+    for (const [, ns] of c.matchAll(/["'`]([a-z0-9][a-z0-9-]*)["'`]/g)) if (byNamespace.has(ns)) whole.add(ns);
+  }
+  return startup.filter((entry) => {
+    const ns = entry.includes(".") ? entry.slice(0, entry.indexOf(".")) : entry;
+    const own = byNamespace.get(ns);
+    if (!own || whole.has(ns)) return false;
+    const holds = startupMatcher([entry]);
+    return !own.some((key) => holds(key) && read.has(key));
+  });
 }

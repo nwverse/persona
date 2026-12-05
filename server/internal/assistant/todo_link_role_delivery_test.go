@@ -1,14 +1,19 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -17,42 +22,117 @@ const (
 	foreignPR     = "https://github.com/o/r/pull/6206"
 )
 
-// linkRoleTask is a supervised, merge-criterion task on a real Postgres store with the merged delivery gate.
-func linkRoleTask(t *testing.T) (*Service, Todo, *fakeForge) {
-	t.Helper()
-	st := repositorystore.New(todoTestDB(t))
-	s, _, todo := newSupervisedServiceOn(t, st)
-	setDeliveryGate(t, s, deliveryGateMerged)
-	forge := &fakeForge{} // nothing is merged or owned by default
-	s.deploy.forge = forge
-	s.deploy.hubBuild = func(context.Context) (string, string, error) { return "dev", "", nil }
-	s.deploy.listPaths = []string{}
-	return s, todo, forge
+func TestAcceptanceRejectsRepositoryLinksChangedDuringVerification(t *testing.T) {
+	for _, edit := range []string{"add delivery", "promote reference"} {
+		t.Run(edit, func(t *testing.T) {
+			s, todo, forge := linkRoleTask(t)
+			st := s.store().(*repositorystore.Store)
+			links := []repository.LinkInput{{URL: ownDeliveryPR, Role: repository.LinkRoleDelivery}}
+			if edit == "promote reference" {
+				links = append(links, repository.LinkInput{URL: foreignPR, Role: repository.LinkRoleReference})
+			}
+			if _, _, err := st.ImportTodoRepositoryLinkDetails(t.Context(), todo.ID, links, "explicit"); err != nil {
+				t.Fatal(err)
+			}
+			forge.merged = true
+			var changed bool
+			s.deploy.forge = scopeChangeForge{forge, func() {
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				var err error
+				if edit == "add delivery" {
+					_, _, err = st.ImportTodoRepositoryLinkDetails(ctx, todo.ID,
+						[]repository.LinkInput{{URL: foreignPR, Role: repository.LinkRoleDelivery}}, "explicit")
+				} else {
+					_, err = st.SetTodoRepositoryLinkRole(ctx, todo.ID, foreignPR, repository.LinkRoleDelivery)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				changed = true
+			}}
+			_, err := acceptReview(s, todo.ID, nil)
+			if !changed || err == nil || !strings.Contains(err.Error(), "retry the review") {
+				t.Fatalf("acceptance used stale proof: edited=%v, err=%v", changed, err)
+			}
+			row, err := st.GetTodo(t.Context(), todo.ID)
+			if err != nil || row.DoneAt != nil || todoNow(s, todo.ID).Supervision.State == reviewAccepted {
+				t.Fatalf("stale proof committed acceptance: row=%+v, err=%v", row, err)
+			}
+
+			s.deploy.forge = forge
+			if _, err := acceptReview(s, todo.ID, nil); err != nil {
+				t.Fatalf("acceptance with fresh verification: %v", err)
+			}
+		})
+	}
 }
 
-func linkRoles(t *testing.T, s *Service, todoID string) map[string]string {
-	t.Helper()
-	set, err := s.savedTodoRepositories(context.Background(), todoID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := map[string]string{}
-	for _, row := range set.Repositories {
-		for _, l := range row.Links {
-			role := l.Role
-			if role == "" {
-				role = repository.LinkRoleDelivery
+func TestAcceptanceRejectsPersistedDeliveryChangesDuringVerification(t *testing.T) {
+	for _, change := range []string{"legacy stage", "completion mode"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := t.Context()
+			s, todo, forge := linkRoleTask(t)
+			st := s.store().(*repositorystore.Store)
+			s.setTaskStage(ctx, todo.ID, "review", ownDeliveryPR)
+			brief, ok := s.committedBriefOfTodo(todo.ID)
+			if !ok {
+				t.Fatal("the task has no saved brief")
 			}
-			got[l.CanonicalURL] = role
+			forge.merged = true
+			var changed bool
+			s.deploy.forge = scopeChangeForge{forge, func() {
+				var err error
+				if change == "legacy stage" {
+					err = st.PutSetting(ctx, reportStagesKey, map[string]todoStage{todo.ID: {PR: foreignPR, PRs: []string{ownDeliveryPR}}})
+					changed = err == nil
+				} else {
+					at := time.Now().UTC()
+					log := append(brief.Log, BriefEvent{Kind: briefEventScope, At: at, taskContract: taskContract{CompletionMode: assistantwire.CompletionModeVerified}})
+					raw, _ := json.Marshal(briefState{Log: log})
+					changed, err = st.PutTaskBriefState(ctx, brief.ID, raw, at)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}}
+			if _, err := acceptReview(s, todo.ID, nil); !changed || !errors.Is(err, db.ErrTodoDeliveryChanged) {
+				t.Fatalf("review used stale %s: changed=%t, error=%v", change, changed, err)
+			}
+			if row, err := st.GetTodo(ctx, todo.ID); err != nil || row.DoneAt != nil {
+				t.Fatalf("stale verification closed the task: %+v, %v", row, err)
+			}
+		})
+	}
+}
+
+func TestUserCheckPassRejectsChangedDeliveryLinks(t *testing.T) {
+	ctx := t.Context()
+	s, todo, forge := linkRoleTask(t)
+	forge.merged = true
+	st := s.store().(*repositorystore.Store)
+	for _, link := range []repository.LinkInput{{URL: ownDeliveryPR, Role: repository.LinkRoleDelivery}, {URL: foreignPR, Role: repository.LinkRoleReference}} {
+		if _, _, err := st.ImportTodoRepositoryLinkDetails(ctx, todo.ID, []repository.LinkInput{link}, "explicit"); err != nil {
+			t.Fatal(err)
 		}
 	}
-	return got
-}
-
-func setTestTodoLinkRole(t *testing.T, s *Service, todoID, u, role string) {
-	t.Helper()
-	if _, err := s.store().(*repositorystore.Store).SetTodoRepositoryLinkRole(t.Context(), todoID, u, role); err != nil {
-		t.Fatal(err)
+	verify := func() {
+		t.Helper()
+		if _, err := acceptReview(s, todo.ID, map[string]any{"user_check": true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	verify()
+	setTestTodoLinkRole(t, s, todo.ID, foreignPR, repository.LinkRoleDelivery)
+	if result, err := s.acceptTry(ctx, todo.ID, ""); result.taken || !errors.Is(err, db.ErrTodoRepositoryRevision) {
+		t.Fatalf("owner Pass used stale delivery evidence: %+v, %v", result, err)
+	}
+	if row, err := st.GetTodo(ctx, todo.ID); err != nil || row.DoneAt != nil {
+		t.Fatalf("stale evidence closed the task: %+v, %v", row, err)
+	}
+	verify()
+	if result, err := s.acceptTry(ctx, todo.ID, ""); err != nil || !result.taken {
+		t.Fatalf("owner Pass after a fresh review: %+v, %v", result, err)
 	}
 }
 
@@ -172,70 +252,6 @@ func TestBoundDeliveryEqualToStagePR(t *testing.T) {
 			}
 			if got := linkRoles(t, s, todo.ID)[ownDeliveryPR]; got != repository.LinkRoleDelivery {
 				t.Fatalf("bound PR has role %q, want delivery", got)
-			}
-		})
-	}
-}
-
-// stageMirrorLink saves the default-role link a stage PR carried before #18206: setTaskStage no longer writes it,
-// but rows saved earlier and a verified report of the same PR still do.
-func stageMirrorLink(t *testing.T, s *Service, todoID, pr string) {
-	t.Helper()
-	if err := s.importTodoRepositoryLinks(t.Context(), todoID, []string{pr}, repositorystore.VerifiedReportSource); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestDeliveryBindingAfterStageMirror(t *testing.T) {
-	s, todo, _ := linkRoleTask(t)
-	ctx := t.Context()
-	s.setTaskStage(ctx, todo.ID, "review", ownDeliveryPR)
-	stageMirrorLink(t, s, todo.ID, ownDeliveryPR)
-	args := fmt.Appendf(nil, `{"id":%q,"urls":[%q]}`, todo.ID, ownDeliveryPR)
-	if _, err := s.toolTodoRepositoryLinksAdd(ctx, "", "", "todo_repository_links_add", args); err != nil {
-		t.Fatal(err)
-	}
-	s.setTaskStage(ctx, todo.ID, "merge", ownDeliveryPR)
-	s.hub.(*fakeHub).setItems(proto.Item{Role: "assistant", Kind: proto.KindText, Text: researchNoPRCloseout})
-	if _, err := acceptReview(s, todo.ID, nil); err == nil || !strings.Contains(err.Error(), "not merged yet") {
-		t.Fatalf("binding a mirrored PR did not hold acceptance: %v", err)
-	}
-	if got := linkRoles(t, s, todo.ID)[ownDeliveryPR]; got != repository.LinkRoleDelivery {
-		t.Fatalf("later stage report lost the bound PR: role=%q", got)
-	}
-}
-
-func TestStageMirrorDeliveryFallback(t *testing.T) {
-	const relatedIssue = "https://github.com/o/r/issues/4"
-	for _, name := range []string{"recorded mirror", "historical link"} {
-		t.Run(name, func(t *testing.T) {
-			s, todo, _ := linkRoleTask(t)
-			ctx := t.Context()
-			s.setTaskStage(ctx, todo.ID, "review", ownDeliveryPR)
-			stageMirrorLink(t, s, todo.ID, ownDeliveryPR)
-			st := s.store().(*repositorystore.Store)
-			if name == "historical link" {
-				var revision int64
-				if err := st.QueryRow(ctx, `UPDATE todo_repository_sets
-					SET repositories = repositories #- '{0,links,0,provenance}'
-					WHERE todo_id = $1 RETURNING revision`, todo.ID).Scan(&revision); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if _, _, err := st.ImportTodoRepositoryLinkDetails(ctx, todo.ID, []repository.LinkInput{
-				{URL: relatedIssue, Role: repository.LinkRoleReference},
-			}, "explicit"); err != nil {
-				t.Fatal(err)
-			}
-			s.hub.(*fakeHub).setItems(proto.Item{Role: "assistant", Kind: proto.KindText, Text: researchNoPRCloseout})
-			if _, err := acceptReview(s, todo.ID, nil); err != nil {
-				t.Fatalf("a stage mirror blocked non-PR closeout: %v", err)
-			}
-			if got := todoNow(s, todo.ID); got.DoneAt == nil || got.PRURL != "" {
-				t.Fatalf("non-PR closeout left stage delivery: done=%v PR=%q", got.DoneAt, got.PRURL)
-			}
-			if roles := linkRoles(t, s, todo.ID); len(roles) != 1 || roles[relatedIssue] != repository.LinkRoleReference {
-				t.Fatalf("non-PR closeout should leave only the reference issue: %v", roles)
 			}
 		})
 	}

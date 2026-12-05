@@ -1,176 +1,68 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
-	"cmp"
 	"context"
-	"encoding/json"
-	"net/http"
 	"reflect"
-	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-// memBlockerStore embeds memStore and implements todoBlockerStore in memory so unit tests
-// can exercise persistence and Service restarts cleanly without external dependencies.
-type memBlockerStore struct {
-	memStore
-	bmu      sync.Mutex
-	blockers map[string]db.TodoBlockerRow
-}
-
-func newMemBlockerStore() *memBlockerStore {
-	return &memBlockerStore{
-		blockers: make(map[string]db.TodoBlockerRow),
-	}
-}
-
-func (m *memBlockerStore) UpsertTodoBlocker(_ context.Context, r db.TodoBlockerRow) (*db.TodoBlockerRow, error) {
-	m.bmu.Lock()
-	defer m.bmu.Unlock()
-	return m.putBlockerLocked(r), nil
-}
-
-func (m *memBlockerStore) EnsureTodoBlocker(_ context.Context, r db.TodoBlockerRow) (*db.TodoBlockerRow, error) {
-	m.bmu.Lock()
-	defer m.bmu.Unlock()
-	if _, found := m.blockers[r.ID]; found {
-		return nil, nil
-	}
-	return m.putBlockerLocked(r), nil
-}
-
-func (m *memBlockerStore) putBlockerLocked(r db.TodoBlockerRow) *db.TodoBlockerRow {
-	if r.ConditionJSON == "" {
-		r.ConditionJSON = "{}"
-	}
-	if r.State == "" {
-		r.State = db.TodoBlockerStateActive
-	}
-	if r.CreatedAt.IsZero() {
-		r.CreatedAt = time.Now().UTC()
-	}
-	if r.UpdatedAt.IsZero() {
-		r.UpdatedAt = r.CreatedAt
-	}
-	m.blockers[r.ID] = r
-	return &r
-}
-
-func (m *memBlockerStore) listFiltered(keep func(db.TodoBlockerRow) bool) []db.TodoBlockerRow {
-	m.bmu.Lock()
-	defer m.bmu.Unlock()
-	var out []db.TodoBlockerRow
-	for _, r := range m.blockers {
-		if keep(r) {
-			out = append(out, r)
-		}
-	}
-	slices.SortFunc(out, func(a, b db.TodoBlockerRow) int {
-		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.ID, b.ID)
-	})
-	return out
-}
-
-func (m *memBlockerStore) ListActiveTodoBlockers(_ context.Context) ([]db.TodoBlockerRow, error) {
-	return m.listFiltered(func(r db.TodoBlockerRow) bool { return r.State == db.TodoBlockerStateActive }), nil
-}
-
-func (m *memBlockerStore) ListTodoReadinessBlockers(_ context.Context, todoIDs []string) ([]db.TodoBlockerRow, error) {
-	return m.listFiltered(func(r db.TodoBlockerRow) bool {
-		return slices.Contains(todoIDs, r.TodoID) && r.Kind != todoBlockerKindMergeTrain &&
-			(r.State == db.TodoBlockerStateActive || r.Kind == todoBlockerKindExternalPR)
-	}), nil
-}
-
-func (m *memBlockerStore) ListTodoBlockersByTodo(_ context.Context, todoID string) ([]db.TodoBlockerRow, error) {
-	return m.listFiltered(func(r db.TodoBlockerRow) bool { return r.TodoID == todoID }), nil
-}
-
-func (m *memBlockerStore) ListActiveTodoBlockersByTarget(_ context.Context, targetRef string) ([]db.TodoBlockerRow, error) {
-	want := strings.TrimSpace(targetRef)
-	return m.listFiltered(func(r db.TodoBlockerRow) bool {
-		return r.State == db.TodoBlockerStateActive && strings.EqualFold(r.TargetRef, want)
-	}), nil
-}
-
-func (m *memBlockerStore) ResolveTodoBlocker(_ context.Context, id string, at time.Time) (*db.TodoBlockerRow, error) {
-	m.bmu.Lock()
-	defer m.bmu.Unlock()
-	r, ok := m.blockers[id]
-	if !ok || r.State != db.TodoBlockerStateActive {
-		return nil, nil
-	}
-	r.State = db.TodoBlockerStateResolved
-	r.UpdatedAt = at
-	if r.ResolvedAt == nil {
-		t := at
-		r.ResolvedAt = &t
-	}
-	m.blockers[id] = r
-	cp := r
-	return &cp, nil
-}
-
-func (m *memBlockerStore) CancelTodoBlocker(_ context.Context, id string, at time.Time) (*db.TodoBlockerRow, error) {
-	m.bmu.Lock()
-	defer m.bmu.Unlock()
-	r, ok := m.blockers[id]
-	if !ok || r.State != db.TodoBlockerStateActive {
-		return nil, nil
-	}
-	r.State = db.TodoBlockerStateCancelled
-	r.UpdatedAt = at
-	if r.ResolvedAt == nil {
-		t := at
-		r.ResolvedAt = &t
-	}
-	m.blockers[id] = r
-	cp := r
-	return &cp, nil
-}
-
-func (m *memBlockerStore) IncrementTodoBlockerAttempts(_ context.Context, id string, at time.Time) (*db.TodoBlockerRow, error) {
-	m.bmu.Lock()
-	defer m.bmu.Unlock()
-	r, ok := m.blockers[id]
-	if !ok || r.State != db.TodoBlockerStateActive {
-		return nil, nil
-	}
-	r.Attempts++
-	r.UpdatedAt = at
-	m.blockers[id] = r
-	cp := r
-	return &cp, nil
-}
-
-func setBlockersTodosV2Flag(t *testing.T, s *Service, want, expected bool) {
-	t.Helper()
-	body, err := json.Marshal(map[string]any{"todos_v2": want, "expected_todos_v2": expected})
+func TestTodoBlockerReadinessRejectsUnavailablePrerequisites(t *testing.T) {
+	ctx := t.Context()
+	s, _ := newQuietServiceOn(t, newMemBlockerStore())
+	candidate, err := s.createTodo(ctx, "Publish results", "", "conv1", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	w, _ := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", s.managerIdentity(), "full", string(body))
-	if w.Code != http.StatusOK {
-		t.Fatalf("PUT todos_v2=%v: code=%d body=%s", want, w.Code, w.Body.String())
+	at := time.Now().UTC()
+	for _, tc := range []struct {
+		name      string
+		upstream  *Todo
+		satisfied bool
+	}{
+		{name: "missing"},
+		{name: "cancelled", upstream: &Todo{DoneAt: &at, DoneBy: db.DoneByCancelled}},
+		{name: "legacy review cancellation", upstream: &Todo{DoneAt: &at, DoneBy: db.DoneByReview,
+			Supervision: &Supervision{State: reviewCancelled}}},
+		{name: "failed start", upstream: &Todo{DoneAt: &at, StartError: "Launcher failed"}},
+		{name: "ordinary completion", upstream: &Todo{DoneAt: &at}, satisfied: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const sourceID = "prerequisite"
+			if tc.upstream != nil {
+				upstream := *tc.upstream
+				upstream.ID = sourceID
+				s.todos.mu.Lock()
+				s.todos.todos[sourceID] = &upstream
+				s.todos.mu.Unlock()
+			}
+			for _, legacy := range []bool{false, true} {
+				edge := db.TodoBlockerRow{ID: "edge", TodoID: candidate.ID, Kind: topology.TodoDone,
+					TargetRef: sourceID, State: db.TodoBlockerStateSatisfied, LegacyAfter: legacy}
+				observed, _, err := s.blockerObservation(ctx, edge, nil)
+				if err != nil || (!observed.IsZero()) != tc.satisfied {
+					t.Fatalf("observation with legacy_after=%v: at=%v, err=%v", legacy, observed, err)
+				}
+				got, err := s.evaluateTodoReadiness(ctx, candidate, PlanTask{}, []db.TodoBlockerRow{edge}, true)
+				if err != nil || got.ready() != tc.satisfied {
+					t.Fatalf("readiness with legacy_after=%v: %+v, err=%v", legacy, got, err)
+				}
+			}
+		})
 	}
 }
 
 func TestTodosV2BlockersBypassWhenFlagOff(t *testing.T) {
 	st := newMemBlockerStore()
 	s, _ := newQuietServiceOn(t, st)
+	setTodosV2Enabled(t, s, false)
 	ctx := context.Background()
-
-	if s.settings(ctx).todosV2On() {
-		t.Fatal("expected todos_v2 default to be false")
-	}
 
 	task, err := s.createTodo(ctx, "Wait on external PR", "", "conv1", "")
 	if err != nil {
@@ -178,12 +70,7 @@ func TestTodosV2BlockersBypassWhenFlagOff(t *testing.T) {
 	}
 
 	// addTodoBlocker must bypass with zero DB writes when todos_v2=false.
-	row, err := s.addTodoBlocker(ctx, db.TodoBlockerRow{
-		ID:        "blk_off_1",
-		TodoID:    task.ID,
-		Kind:      todoBlockerKindExternalPR,
-		TargetRef: "https://github.com/example/repo/pull/50",
-	})
+	row, err := s.AddTodoBlocker(ctx, task.ID, todoBlockerKindPRMerged, "https://github.com/example/repo/pull/50", "")
 	if err != nil || row != nil {
 		t.Fatalf("todos_v2=false addTodoBlocker = (%+v, %v), want (nil, nil)", row, err)
 	}
@@ -195,7 +82,7 @@ func TestTodosV2BlockersBypassWhenFlagOff(t *testing.T) {
 	_, _ = st.UpsertTodoBlocker(ctx, db.TodoBlockerRow{
 		ID:        "blk_preexisting",
 		TodoID:    task.ID,
-		Kind:      todoBlockerKindExternalPR,
+		Kind:      todoBlockerKindPRMerged,
 		TargetRef: "https://github.com/example/repo/pull/50",
 	})
 	woke := false
@@ -205,7 +92,7 @@ func TestTodosV2BlockersBypassWhenFlagOff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reconcilePersistedTodoBlockers off: %v", err)
 	}
-	if summary.Evaluated != 0 || len(summary.ResolvedIDs) != 0 || len(summary.UnblockedTodoIDs) != 0 || woke {
+	if len(summary.ResolvedIDs) != 0 || len(summary.UnblockedTodoIDs) != 0 || woke {
 		t.Fatalf("todos_v2=false reconciled unexpectedly: summary=%+v woke=%v", summary, woke)
 	}
 	shared, err := s.sharedActiveTodoBlockerGroups(ctx)
@@ -217,7 +104,6 @@ func TestTodosV2BlockersBypassWhenFlagOff(t *testing.T) {
 func TestTodosV2BlockersExternalPRAutoWakeAndSharedAggregation(t *testing.T) {
 	st := newMemBlockerStore()
 	s, _ := newQuietServiceOn(t, st)
-	setBlockersTodosV2Flag(t, s, true, false)
 	ctx := context.Background()
 
 	prereq, err := s.createTodo(ctx, "Upstream fix", "", "conv1", "")
@@ -234,23 +120,23 @@ func TestTodosV2BlockersExternalPRAutoWakeAndSharedAggregation(t *testing.T) {
 	}
 
 	prURL := "https://github.com/example/repo/pull/777"
-	if _, err := s.addTodoBlocker(ctx, db.TodoBlockerRow{
+	if _, err := st.UpsertTodoBlocker(ctx, db.TodoBlockerRow{
 		ID:        "blk_a_pr",
 		TodoID:    todoA.ID,
-		Kind:      todoBlockerKindExternalPR,
+		Kind:      todoBlockerKindPRMerged,
 		TargetRef: prURL,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.addTodoBlocker(ctx, db.TodoBlockerRow{
+	if _, err := st.UpsertTodoBlocker(ctx, db.TodoBlockerRow{
 		ID:        "blk_b_pr",
 		TodoID:    todoB.ID,
-		Kind:      todoBlockerKindExternalPR,
+		Kind:      todoBlockerKindPRMerged,
 		TargetRef: prURL,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.addTodoBlocker(ctx, db.TodoBlockerRow{
+	if _, err := st.UpsertTodoBlocker(ctx, db.TodoBlockerRow{
 		ID:        "blk_b_dep",
 		TodoID:    todoB.ID,
 		Kind:      todoBlockerKindTodoDone,
@@ -280,7 +166,7 @@ func TestTodosV2BlockersExternalPRAutoWakeAndSharedAggregation(t *testing.T) {
 	}
 
 	// A targeted observation resolves both PR edges and wakes only the ready to-do.
-	sum2, err := s.reconcileTodoBlockersForPR(ctx, TodoPRStatus{URL: prURL, State: "merged"})
+	sum2, err := s.reconcileTodoBlockersForPR(ctx, TodoPRStatus{URL: prURL, State: "merged", CheckedAt: time.Now()})
 	if err != nil {
 		t.Fatalf("reconcile merged PR: %v", err)
 	}

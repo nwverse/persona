@@ -2,13 +2,17 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A turn whose end the node never saw (#14351). A conversation's row says working while its process works
@@ -31,9 +35,75 @@ import (
 // assistantStaleTurn is how long a working Claude Code process prints nothing before its turn is checked against
 // Claude Code's own record; assistantStaleRecheck how often it is looked at again. Variables so tests can shorten them.
 var (
-	assistantStaleTurn    = 2 * time.Minute
-	assistantStaleRecheck = 30 * time.Second
+	assistantStaleTurn     = 2 * time.Minute
+	assistantStaleRecheck  = 30 * time.Second
+	codexStaleTurnTimeout  = 10 * time.Minute
+	codexStaleProbeTimeout = 5 * time.Second
 )
+
+// codexRuntimeTurn queries p's Codex app-server for whether its thread still has an inProgress turn.
+// A variable so tests can stub thread/read without spawning a live app-server.
+var codexRuntimeTurn = func(ctx context.Context, p *assistantProc) (inProgress bool, err error) {
+	return codexThreadInProgress(ctx, p)
+}
+
+func codexThreadInProgress(ctx context.Context, p *assistantProc) (bool, error) {
+	if p == nil || p.cx == nil {
+		return false, errors.New("no codex connection")
+	}
+	p.cx.mu.Lock()
+	thread, turnID := p.cx.threadID, p.cx.turnID
+	p.cx.mu.Unlock()
+	if thread == "" {
+		return false, errors.New("no Codex thread to read")
+	}
+	var reply struct {
+		Thread struct {
+			remoteThreadData
+			Status json.RawMessage `json:"status"`
+		} `json:"thread"`
+	}
+	if err := p.cx.call(ctx, "thread/read", map[string]any{"threadId": thread, "includeTurns": true}, &reply); err != nil {
+		return false, err
+	}
+	if reply.Thread.ID != thread || reply.Thread.Turns == nil {
+		return false, errors.New("incomplete or mismatched Codex thread/read response")
+	}
+	if reply.Thread.Status != nil {
+		var status remoteThreadStatus
+		if err := json.Unmarshal(reply.Thread.Status, &status); err != nil {
+			return false, err
+		}
+		switch status.Type {
+		case "active", "notLoaded", "systemError":
+			return true, nil
+		case "idle":
+			if len(status.ActiveFlags) != 0 {
+				return true, nil
+			}
+		default:
+			return false, errors.New("Codex thread/read returned an unknown thread status")
+		}
+	}
+	inProgress, localTurnEnded := false, false
+	for _, turn := range reply.Thread.Turns {
+		if turn.ID == "" {
+			return false, errors.New("Codex thread/read returned a turn without an ID")
+		}
+		switch turn.Status {
+		case "inProgress":
+			inProgress = true
+		case "completed", "interrupted", "failed":
+			localTurnEnded = localTurnEnded || turn.ID == turnID
+		default:
+			return false, errors.New("Codex thread/read returned an unknown turn status")
+		}
+	}
+	if reply.Thread.Status == nil && !inProgress && !localTurnEnded {
+		return false, errors.New("Codex thread/read omitted thread status and the tracked terminal turn")
+	}
+	return inProgress, nil
+}
 
 // assistantStaleTail is how much of a transcript's end is read for its last message line.
 const assistantStaleTail = 1 << 20
@@ -125,7 +195,14 @@ func (p *assistantProc) staleWorkingLocked() bool {
 
 // reconcileStaleTurn ends p's turn when the node missed its end (see above): true when it did.
 func (n *Node) reconcileStaleTurn(p *assistantProc) bool {
-	if p == nil || p.agent != "claude" || !p.alive() {
+	if p == nil || !p.alive() {
+		return false
+	}
+	if p.agent == "codex" && p.cx != nil {
+		n.maybeProbeStaleCodexTurn(p)
+		return false
+	}
+	if p.agent != "claude" {
 		return false
 	}
 	n.mu.Lock()
@@ -168,4 +245,134 @@ func (n *Node) reconcileStaleTurn(p *assistantProc) bool {
 	n.logf("assistant %s: working (busy %v, %d messages held) with nothing printed for %s, but Claude Code says %s since %s and the transcript's turn ended: the turn is over",
 		short(p.id), busy, held, quiet.Round(time.Second), status, since.UTC().Format(time.RFC3339))
 	return true
+}
+
+type staleCodexTurn struct {
+	id  string
+	out int64
+}
+
+// maybeProbeStaleCodexTurn schedules read-only reconciliation. A separate
+// recovery step can recycle a timed-out process once its inventory is known empty.
+func (n *Node) maybeProbeStaleCodexTurn(p *assistantProc) {
+	n.mu.Lock()
+	p.mu.Lock()
+	p.cx.mu.Lock()
+	now := time.Now()
+	due := n.canReconcileCodexTurnLocked(p) && !p.staleProbing && n.typing.inputIdle(p.id, 0) &&
+		p.quiet() >= assistantStaleTurn && now.Sub(p.staleLooked) >= assistantStaleRecheck
+	turn := staleCodexTurn{id: p.cx.turnID, out: p.lastOut.Load()}
+	if due {
+		p.staleLooked = now
+		p.staleProbing = true
+	}
+	p.cx.mu.Unlock()
+	p.mu.Unlock()
+	n.mu.Unlock()
+	if due {
+		go n.probeStaleCodexTurn(p, turn)
+	}
+}
+
+func (n *Node) canReconcileCodexTurnLocked(p *assistantProc) bool {
+	return n.procs[p.id] == p && n.recoveries[p.id] == nil && p.alive() && !p.stopped.Load() &&
+		p.busy && !p.compacting && !p.manual && len(p.cx.asks) == 0 &&
+		p.reading.Load() == 0 && !slices.ContainsFunc(p.written, p.holdsLocked)
+}
+
+func (n *Node) probeStaleCodexTurn(p *assistantProc, turn staleCodexTurn) {
+	defer func() {
+		p.mu.Lock()
+		p.staleProbing = false
+		p.mu.Unlock()
+	}()
+	probeCtx, cancel := context.WithTimeout(context.Background(), codexStaleProbeTimeout)
+	inProgress, err := codexRuntimeTurn(probeCtx, p)
+	cancel()
+
+	switch {
+	case err == nil:
+		if !inProgress {
+			n.reconcileQuietCodexTurn(p, turn)
+		}
+	case errors.Is(err, context.DeadlineExceeded):
+		if p.quiet() >= codexStaleTurnTimeout {
+			n.recycleQuietCodexTurn(p, turn)
+		}
+	default:
+		n.logf("assistant codex %s: thread/read failed during stale-turn probe: %s", short(p.id), redactCheck(err.Error()))
+	}
+}
+
+func (n *Node) reconcileQuietCodexTurn(p *assistantProc, turn staleCodexTurn) {
+	unlock, ok := n.typing.tryLock(p.id)
+	if !ok {
+		return
+	}
+	defer unlock()
+	if !n.withQuietCodexTurn(p, turn, func() bool {
+		p.finishQuietCodexTurnLocked()
+		return true
+	}) {
+		return
+	}
+	p.cx.requestTaskSync()
+	n.logf("assistant codex %s: thread/read confirmed the quiet turn ended", short(p.id))
+	n.emitDelta(p.id, "")
+	n.notifySessions()
+}
+
+func (n *Node) recycleQuietCodexTurn(p *assistantProc, turn staleCodexTurn) {
+	const timeoutText = "Codex turn timed out after inactivity"
+	ctx, cancel := context.WithTimeout(context.Background(), codexStaleProbeTimeout)
+	defer cancel()
+	if !p.cx.syncTasks(ctx) {
+		return
+	}
+	unlock, ok := n.typing.tryLock(p.id)
+	if !ok {
+		return
+	}
+	defer unlock()
+	if !n.withQuietCodexTurn(p, turn, func() bool {
+		if p.quiet() < codexStaleTurnTimeout || !p.tasksEmptyLocked() {
+			return false
+		}
+		p.finishQuietCodexTurnLocked()
+		p.invalidateUpdateTasksLocked()
+		n.takeAssistantLocked(p.id)
+		return true
+	}) {
+		return
+	}
+	p.stop()
+	n.rememberAssistantExitError(p.id, timeoutText, proto.TurnErrorTransient, nil)
+	n.rememberTasks(p.id, nil)
+	n.logf("assistant codex %s: thread/read timed out after %s of inactivity; recycled process with empty background inventory",
+		short(p.id), p.quiet().Round(time.Second))
+	n.emitDelta(p.id, "")
+	n.notifySessions()
+}
+
+func (n *Node) withQuietCodexTurn(p *assistantProc, turn staleCodexTurn, commit func() bool) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.cx.mu.Lock()
+	defer p.cx.mu.Unlock()
+	n.typing.mu.Lock()
+	defer n.typing.mu.Unlock()
+	return n.canReconcileCodexTurnLocked(p) && p.cx.turnID == turn.id && p.lastOut.Load() == turn.out &&
+		p.quiet() >= assistantStaleTurn && n.typing.inputs[p.id].pending == 0 && commit()
+}
+
+func (p *assistantProc) finishQuietCodexTurnLocked() {
+	if p.cx.turnID != "" {
+		p.cx.endedTurnID = p.cx.turnID
+		p.cx.turnID = ""
+	}
+	p.busy, p.written = false, nil
+	p.partial.Reset()
+	p.lastActive = time.Now()
 }

@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -99,10 +100,16 @@ func spreadOf(values []float64) spread {
 // readProcess reads the samples of the process run as `personad <role>` and cuts them into the window's first
 // minutes whole minutes, from start. Of several processes of a role (a short-lived helper), the longest-lived counts.
 func readProcess(stats, role string, start time.Time, minutes int) (*processReport, error) {
-	files, _ := filepath.Glob(filepath.Join(stats, role+"-*.jsonl"))
+	entries, _ := os.ReadDir(stats)
+	prefix := role + "-"
 	var samples []soakSampleLine
 	var file string
-	for _, f := range files {
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".jsonl") {
+			continue
+		}
+		f := filepath.Join(stats, name)
 		if s := readSamples(f); len(s) > len(samples) {
 			samples, file = s, strings.TrimSuffix(f, ".jsonl")
 		}
@@ -112,9 +119,14 @@ func readProcess(stats, role string, start time.Time, minutes int) (*processRepo
 	}
 	p := &processReport{file: file}
 	var alloc, objects, cpu, gc, live []float64
+	first := time.UnixMilli(samples[0].UnixMilli)
+	last := time.UnixMilli(samples[len(samples)-1].UnixMilli)
 	for m := 0; m < minutes; m++ {
 		from, to := start.Add(time.Duration(m)*time.Minute), start.Add(time.Duration(m+1)*time.Minute)
-		if time.UnixMilli(samples[len(samples)-1].UnixMilli).Before(to) {
+		if first.After(from) {
+			continue // not sampled from this minute's start
+		}
+		if last.Before(to) {
 			break // not sampled to this minute's end yet
 		}
 		a, b := sampleAt(samples, from), sampleAt(samples, to)
@@ -123,6 +135,9 @@ func readProcess(stats, role string, start time.Time, minutes int) (*processRepo
 		p.PerMinute = append(p.PerMinute, minute)
 		alloc, objects, cpu = append(alloc, minute.AllocMB), append(objects, minute.Objects), append(cpu, minute.CPUMs)
 		gc, live = append(gc, minute.GCCPUMs), append(live, minute.LiveMB)
+	}
+	if minutes <= 0 || len(p.PerMinute) == 0 {
+		return nil, fmt.Errorf("no measured minutes of `personad %s` in %s", role, stats)
 	}
 	p.AllocMB, p.Objects, p.CPUMs, p.GCCPUMs, p.LiveMB = spreadOf(alloc), spreadOf(objects), spreadOf(cpu), spreadOf(gc), spreadOf(live)
 	return p, nil
@@ -142,6 +157,9 @@ func readSamples(path string) []soakSampleLine {
 			out = append(out, s)
 		}
 	}
+	slices.SortStableFunc(out, func(a, b soakSampleLine) int {
+		return cmp.Compare(a.UnixMilli, b.UnixMilli)
+	})
 	return out
 }
 
@@ -150,11 +168,16 @@ type counters struct{ alloc, objects, cpu, gc float64 }
 
 // sampleAt is the totals at t, between the samples either side of it (they come every five seconds).
 func sampleAt(samples []soakSampleLine, t time.Time) counters {
+	if len(samples) == 0 {
+		return counters{}
+	}
 	at := float64(t.UnixMilli())
 	of := func(s soakSampleLine) counters {
 		return counters{float64(s.AllocBytes), float64(s.AllocObjects), s.CPUSeconds, s.GCCPUSeconds}
 	}
-	i, _ := slices.BinarySearchFunc(samples, t.UnixMilli(), func(s soakSampleLine, ms int64) int { return int(s.UnixMilli - ms) })
+	i, _ := slices.BinarySearchFunc(samples, t.UnixMilli(), func(s soakSampleLine, ms int64) int {
+		return cmp.Compare(s.UnixMilli, ms)
+	})
 	switch {
 	case i == 0:
 		return of(samples[0])
@@ -162,6 +185,9 @@ func sampleAt(samples []soakSampleLine, t time.Time) counters {
 		return of(samples[len(samples)-1])
 	}
 	a, b := samples[i-1], samples[i]
+	if b.UnixMilli <= a.UnixMilli {
+		return of(b)
+	}
 	f := (at - float64(a.UnixMilli)) / float64(b.UnixMilli-a.UnixMilli)
 	ca, cb := of(a), of(b)
 	mix := func(x, y float64) float64 { return x + (y-x)*f }

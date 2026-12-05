@@ -69,6 +69,12 @@ class ShellSession(
     /** Latest reported host abilities from `GET /machines/{mid}/panes` (#17053). */
     val hostAbilities: StateFlow<persona.core.domain.engines.HostAbilitiesSnapshot> =
         MutableStateFlow(persona.core.domain.engines.HostAbilitiesSnapshot.EMPTY),
+    /** Hub-synced sidebar page arrangement (`/api/v1/navigation`), cached per hub group. */
+    val sidebarNavigation: SidebarNavigationStore? = null,
+    /** Hub-relayed canonical counts views (`counts_view`), scoped to the selected hub group. */
+    val countsViews: CountsViewStore? = null,
+    /** Selected hub group assistant management API (`GET`/`PUT /api/v1/assistant`); null in demo mode. */
+    val assistantManagement: AssistantManagement? = null,
 ) {
     val agents = object : AgentsDependencies {
         override fun sessions() = this@ShellSession.sessions
@@ -145,15 +151,8 @@ class AppServices @Inject constructor(
                 val knowledgeConnection = object : KnowledgeConnection { override val current = knowledgeState.asStateFlow() }
                 fun current() = app.hub.value === hub
                 // Each carried module's part of this pairing (Modules.kt); its calls follow the live route with the pairing's
-                // pinned client and token, like metrics.
-                val moduleServices = persona.android.Modules.carried.services(object : persona.core.moduleapi.ModuleHub {
-                    override val identity = data.scope.path
-                    override val features = socket.serverFeatures
-                    override val token = hub.api.token
-                    override val http = socket.http.client
-                    override fun address() = socket.route.value?.endpoint?.url
-                    override fun isCurrent() = current()
-                })
+                // pinned client and active route's token, like metrics.
+                val moduleServices = persona.android.Modules.carried.services(moduleHubFor(data.scope.path, hub, ::current))
                 val phoneTransport = data.credentials.deviceId?.let { HubPhoneToolsTransport(socket) }
                 val phone = phoneTransport?.let {
                     PhoneToolsRuntime(app, data.scope, requireNotNull(data.credentials.deviceId), socket, it, data.coroutineScope,
@@ -167,11 +166,16 @@ class AppServices @Inject constructor(
                     override suspend fun resolveOutcome(id: String, resolution: Resolution, handoffCard: Boolean) =
                         try { interactions.resolveOutcome(id, resolution, handoffCard) }
                         catch (cancelled: CancellationException) { throw cancelled }
-                        catch (error: Exception) { feedback.failure(error, true); throw error }
+                        catch (error: Exception) { answerFailure(error); throw error }
                     override suspend fun resolveOccurrence(interaction: Interaction, resolution: Resolution, handoffCard: Boolean) =
                         try { interactions.resolveOccurrence(interaction, resolution, handoffCard) }
                         catch (cancelled: CancellationException) { throw cancelled }
-                        catch (error: Exception) { feedback.failure(error, true); throw error }
+                        catch (error: Exception) { answerFailure(error); throw error }
+
+                    private fun answerFailure(error: Exception) {
+                        // Codex delivery has its own card status and a closure notice from the center.
+                        if (error !is CodexAnswerGoneException && error !is CodexAnswerUnconfirmedException) feedback.failure(error, true)
+                    }
                 }
                 // Share the group stack's single TasksStore so shell badges, To-dos and chat cards never run
                 // duplicate concurrent /api/v1/todos reads for the same hub. A new hub builds a new GroupStack
@@ -186,7 +190,8 @@ class AppServices @Inject constructor(
                     modules = moduleServices, features = socket.serverFeatures, groups = hubGroups, tasks = tasksStore, hubUpdates = hubUpdates,
                     hubAddresses = { listOf(data.credentials.hubAddress) + data.credentials.candidateAddresses + socket.knownAddresses() },
                     computers = computers, listAdapter = app.agentListAdapter, knowledgeNamespace = stack.namespace,
-                    savedPromptsConnection = socket, hostAbilities = shell.hostAbilities)
+                    savedPromptsConnection = socket, hostAbilities = shell.hostAbilities, sidebarNavigation = stack.sidebarNavigation,
+                    countsViews = stack.countsViews, assistantManagement = stack.bindings.assistantManagement)
                 try {
                     coroutineScope {
                         launch {
@@ -262,7 +267,8 @@ class AppServices @Inject constructor(
         val conversations = RealAssistantRepository(demo.inboxConnection, local.sessions, scope, snapshots, localPreferences)
         mode.edit().putBoolean("demo", true).apply()
         mutableSession.value = ShellSession(demo.hubScope.path, demo, local.sessions, local.chats, local.interactions,
-            messages, conversations, localInbox.forPages(), AgentsPreferences(listPreferences, localPreferences), demo = demo)
+            messages, conversations, localInbox.forPages(), AgentsPreferences(listPreferences, localPreferences), demo = demo,
+            sidebarNavigation = SidebarNavigationRepository(api = null, connection = null, scope = scope, snapshots = snapshots))
         scope.launch { demo.notices.collect { feedback.notice(it) } }
         scope.launch {
             try { awaitCancellation() }
@@ -296,6 +302,8 @@ class AppServices @Inject constructor(
         override val events = runtime.events
         override fun subscribe(key: SessionKey, epoch: String?, after: Int, size: TerminalSize?, takeover: Boolean) =
             routed(key).let { (terminal, plain) -> terminal.subscribe(plain, epoch, after, size, takeover) }
+        override fun subscribeFit(key: SessionKey, epoch: String?, after: Int, size: TerminalSize, takeover: Boolean) =
+            routed(key).let { (terminal, plain) -> terminal.subscribeFit(plain, epoch, after, size, takeover) }
         override fun unsubscribe(key: SessionKey) {
             runCatching { routed(key) }.getOrNull()?.let { (terminal, plain) -> terminal.unsubscribe(plain) }
         }
@@ -304,6 +312,23 @@ class AppServices @Inject constructor(
         override suspend fun screen(key: SessionKey) = routed(key).let { (terminal, plain) -> terminal.screen(plain) }
         override suspend fun keys(key: SessionKey, keys: List<String>, text: String) =
             routed(key).let { (terminal, plain) -> terminal.keys(plain, keys, text) }
+    }
+}
+
+/** Builds the [persona.core.moduleapi.ModuleHub] view passed to carried modules for a hub pairing. */
+internal fun moduleHubFor(
+    identity: String,
+    hub: persona.android.data.Hub,
+    isCurrent: () -> Boolean,
+): persona.core.moduleapi.ModuleHub {
+    val socket = hub.connection
+    return object : persona.core.moduleapi.ModuleHub {
+        override val identity = identity
+        override val features = socket.serverFeatures
+        override val token: String get() = socket.token
+        override val http = socket.http.client
+        override fun address() = socket.route.value?.endpoint?.url
+        override fun isCurrent() = isCurrent()
     }
 }
 
@@ -326,6 +351,8 @@ internal class OnlyWithRoute(private val delegate: KnowledgeRepository, private 
     override suspend fun entry(kind: KnowledgeKind, id: String) = routed { delegate }.entry(kind, id)
     override suspend fun update(kind: KnowledgeKind, id: String, update: KnowledgeUpdate) = routed { delegate }.update(kind, id, update)
     override suspend fun handOff(id: String, request: MeetingHandoffRequest) = routed { delegate }.handOff(id, request)
+    override suspend fun topicsCurationEnabled() = routed { delegate }.topicsCurationEnabled()
+    override suspend fun setTopicsCurationEnabled(enabled: Boolean) = routed { delegate }.setTopicsCurationEnabled(enabled)
 }
 
 @Module

@@ -539,6 +539,7 @@ class ChatRepositoriesTest {
         event(DeltaEvent(key.machineId, key.sessionId))
         assertEquals(draftId, snapshot.items.last().id)
         assertTrue(snapshot.streamingItemIds.isEmpty())
+        assertEquals(emptyMap<String, String>(), snapshot.canonicalItemIds)
 
         val args = buildJsonObject { put("query", "示例参数") }
         event(ToolCallEvent("call", "phone_example", args))
@@ -548,6 +549,7 @@ class ChatRepositoriesTest {
         transcript = listOf(user, tool, reply)
         event(ItemsEvent(key.machineId, key.sessionId, listOf(tool, reply), "h", 1, 3))
         assertEquals(listOf(user.id, tool.id, draftId), snapshot.items.map { it.id })
+        assertEquals(mapOf(draftId to reply.id), snapshot.canonicalItemIds)
         assertEquals(reply.text, snapshot.items.last().text)
         assertEquals("phone_example", snapshot.items[1].toolName)
         assertEquals(args, snapshot.items[1].toolInput)
@@ -557,6 +559,8 @@ class ChatRepositoriesTest {
         assertEquals(draftId, repository.observe(key).first().lastSeenMessageId)
         repository.fullText(key, draftId)
         assertEquals(reply.id, transport.fullItemId)
+        repository.loadImage(key, draftId)
+        assertEquals(reply.id, transport.imageItemId)
         // #5305: forking the shown reply sends the node its transcript id.
         var forkedAt: String? = null
         repository.trackActions(object : ChatActions {
@@ -595,11 +599,13 @@ class ChatRepositoriesTest {
         assertEquals(nextReply.text, snapshot.items.last().text)
         event(DeltaEvent(key.machineId, key.sessionId))
         assertEquals(nextDraftId, snapshot.items.last().id)
+        assertEquals(mapOf(draftId to reply.id, nextDraftId to nextReply.id), snapshot.canonicalItemIds)
         assertEquals(2, snapshot.items.count { it.role == "assistant" && it.kind == "text" })
 
         event(DeltaEvent(key.machineId, key.sessionId, "尚未落盘"))
         event(ItemsEvent(key.machineId, key.sessionId, listOf(user), "new-history", 0, 1))
         assertEquals(listOf(user), snapshot.items)
+        assertEquals(emptyMap<String, String>(), snapshot.canonicalItemIds)
         assertFalse(snapshot.ended)
     }
 
@@ -836,6 +842,43 @@ class ChatRepositoriesTest {
         event(SessionsEvent(key.machineId, listOf(replacement, working)))
         assertFalse(snapshot.ended)
         assertFalse(snapshot.replaced)
+    }
+
+    @Test fun tailBranchesPropagateAcrossHttpAndSocketEventsAndBranchDelegatesToTransport() = runTest {
+        val tail1 = TailBranch(branchId = "br_1", groupId = "bg_1", anchorItemId = "a1#0", kind = "rewind", itemCount = 2)
+        val tail2 = TailBranch(branchId = "br_2", groupId = "bg_2", anchorItemId = "a2#0", kind = "rewind", itemCount = 3)
+        val branchPayload = ConversationBranch(branchId = "br_1", groupId = "bg_1", items = listOf(item(2)))
+        val connection = FakeConnection()
+        val fetched = mutableListOf<Pair<SessionKey, String>>()
+        val transport = FakeChatTransport().apply {
+            fetch = {
+                ItemsResponse(
+                    items = listOf(item(1)),
+                    history = "h1",
+                    fromSeq = it.afterSeq,
+                    toSeq = 1,
+                    tailBranches = listOf(tail1),
+                )
+            }
+            branchFetch = { s, id -> fetched += s to id; branchPayload }
+        }
+        val repository = HubChatRepository(transport, connection, FakeItemsCache(CachedChat()), FakeSessions(), backgroundScope)
+        var snapshot = ChatSnapshot()
+        backgroundScope.launch { repository.observe(key).collect { snapshot = it } }
+        runCurrent()
+        assertEquals(listOf(tail1), snapshot.tailBranches)
+
+        // Socket ItemsEvent updates tailBranches on same history, and clears them cleanly on history reset when omitted.
+        connection.events.emit(ItemsEvent(key.machineId, key.sessionId, listOf(item(2)), fromSeq = 1, toSeq = 2, history = "h1", tailBranches = listOf(tail1, tail2)))
+        runCurrent()
+        assertEquals(listOf(tail1, tail2), snapshot.tailBranches)
+
+        connection.events.emit(ItemsEvent(key.machineId, key.sessionId, listOf(item(1)), fromSeq = 0, toSeq = 1, history = "h2", tailBranches = null))
+        runCurrent()
+        assertEquals("History switch without tail_branches clears stale tails", emptyList<TailBranch>(), snapshot.tailBranches)
+
+        assertEquals(branchPayload, repository.branch(key, "br_1"))
+        assertEquals(listOf(key to "br_1"), fetched)
     }
 
     private fun JsonObject.type() = getValue("type").jsonPrimitive.content

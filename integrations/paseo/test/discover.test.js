@@ -22,3 +22,31 @@ test("the daemon is where its home's paseo.pid says, never a default port", (t) 
   assert.equal(localCredential(home), 'abcdefghijklmnopqrstuvwxyz0123456789_-ABCDE')
   assert.equal(paseoHome({ PASEO_HOME: '/x/y' }), '/x/y')
 })
+
+test('daemonTarget rejects non-object pid files and invalid pid/serverId; parseListen rejects bracket whitespace and paseoHome expands ~', (t) => {
+  const home = mkdtempSync('/tmp/ppd-bad-')
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  for (const raw of ['null', '[]', '123', '"str"']) {
+    writeFileSync(join(home, 'paseo.pid'), raw)
+    assert.deepEqual(
+      daemonTarget(home),
+      { target: undefined, listen: undefined, pid: undefined, serverId: undefined, running: false },
+      `non-object pid file ${raw} must not report running`,
+    )
+  }
+  writeFileSync(join(home, 'paseo.pid'), JSON.stringify({ pid: -5, listen: '127.0.0.1:7001', serverId: 123 }))
+  assert.deepEqual(daemonTarget(home), {
+    target: { host: '127.0.0.1', port: 7001 },
+    listen: '127.0.0.1:7001',
+    pid: undefined,
+    serverId: undefined,
+    running: true,
+  })
+  writeFileSync(join(home, 'paseo.pid'), JSON.stringify({ pid: 1.5, listen: '127.0.0.1:7001', serverId: '' }))
+  assert.equal(daemonTarget(home).pid, undefined)
+  assert.equal(daemonTarget(home).serverId, undefined)
+
+  assert.equal(parseListen('[ ]:8080'), null)
+  assert.equal(parseListen('[::1 ]:8080'), null)
+  assert.notEqual(paseoHome({ PASEO_HOME: '~' }), '~')
+})

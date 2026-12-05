@@ -6,20 +6,18 @@
 // The pure parts (filters, sections, labels, the "Hand to AI" message) are plain functions so the tests can run them
 // without a DOM.
 
-import { itemHeaders, otherManager, sameManager, stampedHeaders } from "./manager-choice";
+import { defaultManager, itemHeaders, otherManager, sameManager, stampedHeaders } from "./manager-choice";
 import { scoped, useScope } from "./current-assistant";
 import { t } from "../i18n";
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import { api, ApiError, enc, errorText } from "./api";
 import type { AgentMutes } from "./agent-groups";
 import { agentName } from "./agent-kind";
-import { connectorOpenTitle } from "./connector-profiles";
-import { contextBody } from "./context-body";
 import type { Route } from "./router";
 import { isResumed } from "./reconnect";
 import { sameValue } from "./stable-lines";
 import { onHubEvent } from "./store";
-import type { Interaction, Session } from "./types";
+import type { GatedCommandSummary, Interaction, Session } from "./types";
 import { toast } from "../ui/atoms";
 import { byTime } from "./times";
 import { homeKey } from "./folded-rows";
@@ -29,7 +27,9 @@ import type { ChainEntry, InboxHandling, InboxRelated, InboxStatus, InboxSuggest
 import { actedText, actOnSuggestion, statusOf } from "./inbox-suggestion"; // not inbox-events.ts: that one is the Inbox page's
 import type { MailAccount } from "./agent-settings";
 import type { ExternalRef } from "../features/external-sources/api";
+import type { CoreTaskPhase, TaskID, TaskTitle } from "./task-core-wire";
 import type { InboxStoredSources } from "./inbox-sources-wire";
+import type { InboxHandoffOffers, InboxItemOffers } from "./inbox-offers-wire";
 
 // Not the Inbox's: re-exported from their own modules until their importers import them from there (#11538).
 export { withToken } from "./media-url";
@@ -104,7 +104,32 @@ export interface InboxTodoForward {
   forwarded_at?: string;
 }
 
-export interface InboxItem {
+export interface InboxLinkedTask {
+  id: TaskID;
+  title: TaskTitle;
+  phase: CoreTaskPhase;
+  via: "link" | "entity" | "forward" | "agent";
+  binding_id?: string;
+  following?: boolean;
+}
+
+export interface InboxLinkedPersonalTodo {
+  id: string;
+  title: string;
+  done: boolean;
+}
+
+export interface InboxExternalEntity {
+  ref: ExternalRef;
+  kind: string;
+  label: string;
+  default_bind: boolean;
+  delivery_route: "agent_if_live" | "supervisor_first";
+}
+
+/** `can_reply` / `can_draft` (InboxItemOffers): what its manager offers now (#19151); absent from an older hub, whose
+ *  items keep the clients' own rules (lib/inbox-handoff.ts). */
+export interface InboxItem extends InboxItemOffers {
   id: string;
   /** The manager whose inbox it is, in the hub's merged list (docs/protocol/protocol.md "Per-manager routing"); none: the default.
    *  Two managers may list the same id (one account in both): an item is its id and its manager (itemKey). */
@@ -153,9 +178,16 @@ export interface InboxItem {
   mail_body_truncated?: boolean;
   /** Only in GET /inbox/{id}: the knowledge base chat it came from, when there is one (#15356). */
   kb_chat?: { id: string; path?: string } | null;
+  /** Only in GET /inbox/{id}, for the user's own devices: the one-tap hand-off asks in this page's language and the
+   *  Agents it can go to now (#19151); absent from an older hub. */
+  handoff?: InboxHandoffOffers;
   agent?: InboxAgent;
   /** Deterministic PR/Issue auto-forward status and linked to-do metadata (#12492). */
   todo_forward?: InboxTodoForward;
+  /** Live association and binding projections from the item's manager. */
+  linked_tasks?: InboxLinkedTask[];
+  linked_personal_todos?: InboxLinkedPersonalTodo[];
+  external_entities?: InboxExternalEntity[];
   /** New foreign mail translated by the hub as it came in (for a device whose Settings › Translation asks), by target language. */
   translations?: Record<string, { subject: string; preview: string }>;
   /** What it grew out of (docs/assistant/inbox.md "Relationships: parents and children"): another item, a todo, a
@@ -235,6 +267,7 @@ export function itemRoute(it: { id: string; manager?: string }): Extract<Route, 
 }
 
 export interface InboxConnector {
+  preview_media?: import("./connectors").ThreadMedia[];
   thread: string;
   /** The row's tag: "review requested". */
   label?: string;
@@ -250,7 +283,12 @@ export interface InboxConnector {
    *  hub, a connector that sends none), the initial. */
   avatar_url?: string;
   rule_tier?: string;
+  /** The connector's conversation the thread is in (docs/assistant/inbox.md "Channels and scopes"); none unless it names one. */
+  channel?: { id: string; kind: InboxChannelKind; name?: string };
 }
+
+/** What kind of conversation a connector channel is (#21259): a closed set; the hub records any other kind as "other". */
+export type InboxChannelKind = "direct" | "group" | "topic" | "mail" | "webhook" | "schedule" | "repo" | "doc" | "other";
 
 // ── one item ─────────────────────────────────────────────
 
@@ -289,30 +327,6 @@ export function connectorReference(it: InboxItem): string | undefined {
   return t && t.includes("#") ? t : undefined;
 }
 
-/** The button that opens a connector item's `open_url`, where the user answers it. */
-export function openTitle(it: InboxItem): string {
-  const url = it.connector?.open_url;
-  if (url?.startsWith("sms:")) return t("lib-inbox.reply_in_messages");
-  return connectorOpenTitle(it.source) ?? (url ? tightCJK(t("lib-inbox.open_in", { name: it.account_name || it.source })) : t("lib-inbox.open"));
-}
-
-/**
- * Drops template spaces between adjacent Chinese characters. Spaces around Latin product names remain;
- * other scripts are left alone.
- */
-export function tightCJK(text: string): string {
-  return text.replace(/(?<=\p{Script=Han}) (?=\p{Script=Han})/gu, "");
-}
-
-/** A connector item's `open_url` as the browser opens it; an sms: one carries the reply as its body (the kept edit, or
- *  the AI twin's draft). */
-export function openURL(it: InboxItem): string | undefined {
-  const raw = it.connector?.open_url;
-  if (!raw) return undefined;
-  const draft = unsentReplies.get(itemKey(it)) ?? agentDraft(it);
-  return raw.startsWith("sms:") && draft ? `${raw}&body=${encodeURIComponent(draft)}` : raw;
-}
-
 const AT_ME = t("lib-inbox.kind_at_me");
 
 /** The short tag next to the title. */
@@ -332,11 +346,6 @@ export function kindLabel(it: InboxItem): string | undefined {
     default:
       return undefined;
   }
-}
-
-/** @me is red (it is about you); every other tag is neutral. */
-export function labelIsUrgent(it: InboxItem): boolean {
-  return it.kind === "mention" || kindLabel(it) === AT_ME;
 }
 
 export function docTypeName(type?: string): string {
@@ -380,20 +389,6 @@ export function agentDraft(it: InboxItem): string | undefined {
   return it.agent?.state === "drafted" && it.agent.draft ? it.agent.draft : undefined;
 }
 
-/** A proposed status move's key: its row and field. */
-export const docChangeKey = (c: DocChange) => `${c.ref}|${c.field}`;
-
-/** The AI twin's proposed status moves the user left ticked (`dropped`: the unticked ones' docChangeKey): what goes
- *  with the reply. */
-export function keptChanges(it: InboxItem, dropped: readonly string[]): DocChange[] {
-  const changes = agentDraft(it) ? it.agent?.changes ?? [] : [];
-  return dropped.length ? changes.filter((c) => !dropped.includes(docChangeKey(c))) : changes;
-}
-
-export function agentWorking(it: InboxItem): boolean {
-  return it.agent?.state === "queued" || it.agent?.state === "running";
-}
-
 /** Item ids are `lark:<feed>:<pos>` / `mail:<acc>:<thread>:<uid>`: the colons stay as they are in the path. */
 export function itemPath(id: string): string {
   return `/inbox/${enc(id).replace(/%3A/gi, ":")}`;
@@ -410,6 +405,11 @@ export function sameItem(a: { id: string; manager?: string }, b: { id: string; m
   return a.id === b.id && sameManager(a.manager, b.manager);
 }
 
+/** A by-id read can be unstamped even when the full list stamps the default manager. */
+function inboxLookupKey({ id, manager }: { id: string; manager?: string }): string {
+  return `${manager || defaultManager()}\u0000${id}`;
+}
+
 /** The header naming an item's manager on a request about it (none for the default's). */
 export const itemRequest = (it: { manager?: string }) => itemHeaders(it.manager);
 
@@ -423,16 +423,6 @@ export interface InboxFilter {
   query: string;
   folder?: string;
 }
-
-export const KIND_FILTERS: { key: string; label: string }[] = [
-  { key: "mention", label: AT_ME },
-  { key: "dm", label: t("lib-inbox.kind_dm") },
-  { key: "group", label: t("lib-inbox.kind_group") },
-  { key: "bot", label: t("lib-inbox.kind_bot") },
-  { key: "doc", label: t("lib-inbox.filter_doc") },
-  { key: "mail", label: t("lib-inbox.kind_mail") },
-  { key: "agent", label: "Agent" },
-];
 
 function hasText(fields: (string | undefined)[], query: string): boolean {
   const q = query.trim().toLowerCase();
@@ -478,21 +468,6 @@ export function badgeCount(items: InboxItem[]): number {
   return items.filter((it) => !isDone(it) && !it.read && statusOf(it) === "action").length;
 }
 
-/** The connectors with items in the list (GitHub…), one filter chip each, in the order they first come. */
-export function connectorSources(items: InboxItem[]): { id: string; name: string }[] {
-  const seen = new Map<string, string>();
-  for (const it of items) if (it.connector && !isLarkSource(it) && !seen.has(it.account)) seen.set(it.account, it.account_name || it.source);
-  return [...seen].map(([id, name]) => ({ id, name }));
-}
-
-/** Mail accounts for the filter chips: the hub's list, else the ones the items name. */
-export function mailAccounts(accounts: MailAccount[], items: InboxItem[]): MailAccount[] {
-  if (accounts.length) return accounts;
-  const seen = new Map<string, MailAccount>();
-  for (const it of items) if (it.source === "mail" && !seen.has(it.account)) seen.set(it.account, { id: it.account, email: it.account_name || it.account });
-  return [...seen.values()];
-}
-
 // ── agents waiting on the user (they head "Needs you") ────────
 
 /** Muted: the agent itself, or its space unless the agent was turned back on there (the hub's rule). A child session's
@@ -507,15 +482,24 @@ export function interactionMuted(ix: Interaction, sessions: Record<string, Sessi
   return Boolean(space && mutes.spaces.includes(`${ix.machine_id}/${space}`));
 }
 
-/** What it waits for: "Claude is asking you", "Plan waiting for your approval"…; Persona's ask_user and other agents by
- *  name: the card's own name for an agent the app doesn't know (a Paseo provider's label, "Grok", #8142), never its id. */
+/** What it waits for: "Persona is asking you", "Plan waiting for your approval"…; ask_user and other agents by name:
+ *  the card's own name for an agent the app doesn't know (a Paseo provider's label, "Grok", #8142), never its id. */
 export function interactionTitle(ix: Interaction): string {
   if (ix.tool_name === "ask_user") return t("lib-inbox.ix_persona_asks");
   const name = ix.agent && ix.agent !== "claude" ? agentName(ix.agent, ix.agent_label) : "";
   if (name && ix.kind === "question") return t("lib-inbox.ix_named_asks", { name });
   if (name && ix.kind === "permission") return t("lib-inbox.ix_named_permission", { name });
   if (ix.kind === "elicitation") return ix.elicitation?.mode === "url" ? t("lib-inbox.ix_elicitation_url") : t("lib-inbox.ix_elicitation_form");
-  return { question: t("lib-inbox.ix_claude_asks"), plan: t("lib-inbox.ix_plan"), permission: t("lib-inbox.ix_permission"), screen: t("lib-inbox.ix_screen") }[ix.kind];
+  if (ix.agent === "claude" && ix.kind === "question") return t("lib-inbox.ix_named_asks", { name: "Claude" });
+  return { question: t("lib-inbox.ix_persona_asks"), plan: t("lib-inbox.ix_plan"), permission: t("lib-inbox.ix_permission"), screen: t("lib-inbox.ix_screen") }[ix.kind];
+}
+
+export function gatedCommandRiskLabel(risk: GatedCommandSummary["risk"]): string {
+  switch (risk) {
+    case "read": return t("lib-inbox.gated_read");
+    case "write": return t("lib-inbox.gated_write");
+    default: return t("lib-inbox.gated_unknown");
+  }
 }
 
 /** What it asks, in a line. */
@@ -526,6 +510,11 @@ export function interactionAsk(ix: Interaction): string {
     case "question":
       return ix.questions?.[0]?.question || ix.summary || "";
     case "permission":
+      if (ix.gated_command) {
+        const risk = gatedCommandRiskLabel(ix.gated_command.risk);
+        const reference = ix.gated_command.references?.[0];
+        return reference ? `${risk} · ${reference}` : risk;
+      }
       return ix.summary || str(input?.description) || str(input?.command) || ix.tool_title || ix.tool_name || "";
     case "screen":
       return ix.dialog?.question || ix.summary || "";
@@ -554,15 +543,6 @@ function withChildCardsUnderParents(cards: Interaction[]): Interaction[] {
   const at = new Map<string, number>();
   for (const ix of cards) if (!at.has(group(ix))) at.set(group(ix), at.size);
   return [...cards].sort((a, b) => at.get(group(a))! - at.get(group(b))!);
-}
-
-function escAttr(s: string) {
-  return s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
-/** `<persona-context kind="…" title="…" url="…">` the way the app writes it (ContextRef.xml). */
-export function contextXML(kind: string, title: string, url: string, text: string): string {
-  return `<persona-context kind="${kind}" title="${escAttr(title)}" url="${escAttr(url)}">\n${contextBody(text)}\n</persona-context>`;
 }
 
 /** "Hand to AI" to Persona's main conversation (docs/assistant/inbox.md "Item actions"): the item's manager sends text there
@@ -643,32 +623,6 @@ export interface InboxTriageSource {
   read_reason?: string;
 }
 
-/** What a state says when the hub gives no reason (the same words on iOS and Android). */
-export const TRIAGE_REASONS: Record<string, string> = {
-  unconfigured: t("lib-inbox.triage_unconfigured"),
-  paused: t("lib-inbox.triage_paused"),
-  error: t("lib-inbox.triage_error"),
-  timeout: t("lib-inbox.triage_timeout"),
-  behind: t("lib-inbox.triage_behind"),
-};
-
-/**
- * The banner over the list while new items wait for triage; null when none wait, triage is ok, or the hub is older.
- * One source waiting names it ("3 Lark messages waiting to be sorted: …"), several do not; the reason is the hub's, else the
- * state's words (an unknown state without a reason says only how many wait). `configure`: "Set up", only for a model
- * not set up.
- */
-export function triageBanner(tr: InboxTriage | null | undefined): { text: string; configure: boolean } | null {
-  if (!tr || typeof tr !== "object" || !tr.state || tr.state === "ok" || !(Number(tr.waiting) > 0)) return null;
-  const sources = (Array.isArray(tr.sources) ? tr.sources : []).filter((x) => x && Number(x.waiting) > 0);
-  const name = sources.length === 1 ? (sources[0].name ?? "").trim() : "";
-  const reason = (tr.reason ?? "").trim() || TRIAGE_REASONS[tr.state] || "";
-  const count = Number(tr.waiting);
-  const waiting = name ? t("lib-inbox.triage_waiting_named", { count, name }) : t("lib-inbox.triage_waiting", { count });
-  const text = reason ? t("lib-inbox.triage_waiting_reason", { waiting, reason }) : waiting;
-  return { text, configure: tr.state === "unconfigured" };
-}
-
 // ── the list, shared by the page and the sidebar badge ───
 
 interface InboxState {
@@ -679,6 +633,8 @@ interface InboxState {
   storedSources: InboxStoredSources | null;
   loaded: boolean;
   loading: boolean;
+  /** The full list is due and the displayed rows may still be from attention. */
+  fullPending: boolean;
   error: string;
   /** Items whose reply is being sent (the row shows a spinner, a second tap does nothing). */
   sending: string[];
@@ -686,7 +642,7 @@ interface InboxState {
   uncertainReplies: Record<string, InboxSuggestionAttempt>;
   /** Status moves being written, by "<item>|<row>|<field>". */
   moving: string[];
-  /** Done items older than the list's few days, from the hub's history (GET /api/v1/inbox/done, #2200), newest first. */
+  /** Older Done items and items read by id outside the list. */
   history: InboxItem[];
   /** The managers ("" for the only one) with more history to give, or not asked yet. */
   historyMore: string[];
@@ -705,7 +661,7 @@ interface InboxState {
   routing: string[];
 }
 
-const EMPTY: InboxState = { items: [], triage: null, storedSources: null, loaded: false, loading: false, error: "", sending: [], uncertainReplies: {}, moving: [], history: [], historyMore: [""], historyLoading: false, historyError: {}, doneDays: {}, groupLoading: [], groupComplete: [], routing: [] };
+const EMPTY: InboxState = { items: [], triage: null, storedSources: null, loaded: false, loading: false, fullPending: false, error: "", sending: [], uncertainReplies: {}, moving: [], history: [], historyMore: [""], historyLoading: false, historyError: {}, doneDays: {}, groupLoading: [], groupComplete: [], routing: [] };
 let state: InboxState = EMPTY;
 const listeners = new Set<() => void>();
 /** A Map that tells its watchers when it changes. The unsent replies live outside InboxState: a keystroke in the draft
@@ -774,13 +730,21 @@ export function getInbox(): InboxState {
   return state;
 }
 
+function patchItems(fn: (it: InboxItem) => InboxItem) {
+  set({ items: state.items.map(fn), history: state.history.map(fn) });
+}
+
 function patchItem(ref: { id: string; manager?: string }, fn: (it: InboxItem) => InboxItem) {
-  set({ items: state.items.map((it) => (sameItem(it, ref) ? fn(it) : it)) });
+  patchItems((it) => sameItem(it, ref) ? fn(it) : it);
 }
 
 /** The list's copy of an item (by id and manager), if it has it. */
 function listed(ref: { id: string; manager?: string }): InboxItem | undefined {
   return state.items.find((x) => sameItem(x, ref));
+}
+
+function storedItem(ref: { id: string; manager?: string }): InboxItem | undefined {
+  return listed(ref) ?? state.history.find((x) => sameItem(x, ref));
 }
 
 /** The hub's copy of an item in place of the one shown. An answer about one item comes from its manager alone, which
@@ -792,7 +756,15 @@ function keepStamp(fresh: InboxItem, before: InboxItem): InboxItem {
 /** Puts the hub's copy of one item in place (a fresh read after a status move, a reply). An answer is its manager's,
  *  unstamped: `manager` says whose (the item's the request was about); none: the default's. */
 export function replaceItem(item: InboxItem, manager?: string) {
-  if (item?.id) patchItem({ id: item.id, manager: item.manager ?? manager }, (before) => keepStamp(item, before));
+  if (!item?.id) return;
+  const ref = { id: item.id, manager: item.manager ?? manager };
+  patchItem(ref, (before) => keepStamp(item, before));
+}
+
+/** Re-reads a changed item's projection, including when it was opened from older Done history. */
+export async function refreshInboxItem(item: InboxItem): Promise<void> {
+  const fresh = await api<InboxItem>(itemPath(item.id), { headers: stampedHeaders(item.manager) });
+  replaceItem(fresh, item.manager);
 }
 
 /** Rows the hub changed or took out of the list (a merge, a to-do): its copies replace ours (`manager` says whose answer it is:
@@ -849,7 +821,7 @@ function markOut(id: string): boolean {
 function withPending(items: InboxItem[], seq?: number): InboxItem[] {
   if (!pendingDone.size) return items;
   return items.map((it) => {
-    const e = pendingDone.get(itemKey(it));
+    const e = pendingDone.get(inboxLookupKey(it));
     if (!e) return it;
     const lay = e.tookAt === undefined || (seq !== undefined && seq <= e.tookAt);
     return lay ? { ...it, ...e.mark } : it;
@@ -863,7 +835,7 @@ function putMark(id: string, mark: DoneMark) {
 
 /** Ends a mark's request unless a newer mark of the same item replaced it meanwhile. Taken: it stays over the lists
  * that left before now, with the hub's done fields when it answered the item. Not taken: it is dropped (those lists
- * have the item as the hub still has it). `key` is the item's itemKey; `hub` the hub's answer about it. */
+ * have the item as the hub still has it). `hub` is the hub's answer about it. */
 function settleMark(key: string, mark: DoneMark, taken: boolean, hub?: InboxItem) {
   const e = pendingDone.get(key);
   if (e?.mark !== mark) return;
@@ -874,23 +846,22 @@ function settleMark(key: string, mark: DoneMark, taken: boolean, hub?: InboxItem
   pruneMarks();
 }
 
-/** Marks that did not go through, by item (itemKey): the current copies (maybe fresher than when they were marked) take
+/** Marks that did not go through: the current copies (maybe fresher than when they were marked) take
  * back the done state they had (and the reason, for a mark that set one), except those with a newer mark still out. */
 function undoMarks(was: Map<string, DoneMark>, withReason = false) {
-  set({
-    items: state.items.map((it) => {
-      const k = itemKey(it);
-      const w = was.get(k);
-      if (!w || markOut(k)) return it;
-      const back = { ...it, done_at: w.done_at, done_by: w.done_by };
-      return withReason ? { ...back, reason: w.reason } : back;
-    }),
+  patchItems((it) => {
+    const k = inboxLookupKey(it);
+    const w = was.get(k);
+    if (!w || markOut(k)) return it;
+    const back = { ...it, done_at: w.done_at, done_by: w.done_by };
+    return withReason ? { ...back, reason: w.reason } : back;
   });
 }
 
 let started = false;
 let inFlight: Promise<void> | null = null;
 let again = false;
+let fullInbox = false;
 
 /** The hub's last list as it came (before the marks were laid over it) and what names it: its cursor, so a reload asks
  * only for what changed since (docs/protocol/protocol.md "Inbox delta"), and its validator, sent as If-None-Match: a
@@ -908,6 +879,17 @@ function start() {
   onHubEvent("inbox", () => void reloadInbox());
   onHubEvent("hello", (msg) => !isResumed(msg) && void reloadInbox()); // resumed: the missed inbox pushes are replayed
   void reloadInbox();
+}
+
+/** Keep the full list once a surface needs folded rows. */
+export function needFullInbox() {
+  if (fullInbox) return;
+  fullInbox = true;
+  lastList = null;
+  deltasOff = 0;
+  set({ fullPending: true });
+  if (started) void reloadInbox();
+  else start();
 }
 
 /** `next` with every item that reads the same as the one of that id we have kept as our object, and our array when
@@ -936,6 +918,7 @@ export function reloadInbox(): Promise<void> {
       do {
         again = false;
         const seq = beginList();
+        const full = fullInbox;
         try {
           let status = 0;
           let etag = "";
@@ -944,13 +927,14 @@ export function reloadInbox(): Promise<void> {
           // "0" until a list is held: one no list has, so the hub answers the whole list and its cursor
           const since = Date.now() < deltasOff ? "" : held?.cursor || "0";
           // If-None-Match too: a hub that knows no `since` still answers a list it has with a 304
-          const r = await api<{ items?: InboxItem[]; triage?: InboxTriage; stored_sources?: InboxStoredSources | null; cursor?: string; delta?: boolean; removed?: { id: string; manager?: string }[] }>(`/inbox?sources=all${since && `&since=${enc(since)}`}`, {
+          const r = await api<{ items?: InboxItem[]; triage?: InboxTriage; stored_sources?: InboxStoredSources | null; cursor?: string; delta?: boolean; removed?: { id: string; manager?: string }[] }>(`/inbox?sources=all${full ? "" : "&folded=omit"}${since && `&since=${enc(since)}`}`, {
             headers: { "If-None-Match": held?.etag || NO_LIST_TAG },
             onResponse: (headers, code) => {
               status = code;
               etag = headers?.get("ETag") ?? "";
             },
           });
+          if (full !== fullInbox) continue;
           // 304: the list is still the one kept, and the marks are laid over it again as over any list of this seq
           let list = held;
           if (status !== 304) {
@@ -960,8 +944,10 @@ export function reloadInbox(): Promise<void> {
             list = { etag, cursor, items: r.delta && held ? applyInboxDelta(held.items, r.items ?? [], r.removed ?? []) : r.items ?? [], triage: r.triage ?? null, storedSources: r.stored_sources ?? null };
             lastList = etag || cursor ? list : null;
           }
-          if (list) set({ items: keepSameItems(state.items, withPending(list.items, seq)), triage: list.triage, storedSources: list.storedSources, loaded: true, error: "",
+          if (list) set({ items: keepSameItems(state.items, withPending(list.items, seq)), triage: list.triage, storedSources: list.storedSources, loaded: true, fullPending: false, error: "",
             uncertainReplies: replyHintsAfterRead(status === 304 ? [] : r.items ?? [], observed) });
+        } catch (e) {
+          if (full === fullInbox) throw e;
         } finally {
           endList(seq);
         }
@@ -1001,7 +987,7 @@ export async function refreshInbox(): Promise<void> {
   const observed = state.uncertainReplies;
   try {
     const r = await api<{ items?: InboxItem[]; triage?: InboxTriage; stored_sources?: InboxStoredSources | null }>("/inbox/refresh?sources=all", { method: "POST" });
-    set({ items: keepSameItems(state.items, withPending(r.items ?? [], seq)), triage: r.triage ?? null, storedSources: r.stored_sources ?? null, loaded: true, error: "",
+    set({ items: keepSameItems(state.items, withPending(r.items ?? [], seq)), triage: r.triage ?? null, storedSources: r.stored_sources ?? null, loaded: true, fullPending: false, error: "",
       uncertainReplies: replyHintsAfterRead(r.items ?? [], observed) });
   } catch (e) {
     toast(t("lib-inbox.refresh_failed", { error: errorText(e) }), "error");
@@ -1014,9 +1000,9 @@ export async function refreshInbox(): Promise<void> {
 /** "Done" / "Move back": shown at once, sent in the background; a failure puts the item back. */
 /** Marks an item done or open; resolves to whether the hub took it. */
 export async function setDone(item: InboxItem, done: boolean): Promise<boolean> {
-  const before = listed(item);
-  if (!before) return done ? false : reopenFromHistory(item);
-  const key = itemKey(before);
+  const before = storedItem(item);
+  if (!before) return false;
+  const key = inboxLookupKey(before);
   const mark: DoneMark = { done_at: done ? new Date().toISOString() : null, done_by: done ? "user" : null };
   putMark(key, mark);
   patchItem(before, (it) => ({ ...it, ...mark }));
@@ -1026,6 +1012,7 @@ export async function setDone(item: InboxItem, done: boolean): Promise<boolean> 
     settleMark(key, mark, true, hub);
     // The hub answers the item as it has it now; a newer mark still out stays on top.
     if (hub) replaceItem(withPending([hub])[0]);
+    if (!done && !listed(before)) void reloadInbox();
     return true;
   } catch (e) {
     settleMark(key, mark, false);
@@ -1041,6 +1028,13 @@ export async function setDone(item: InboxItem, done: boolean): Promise<boolean> 
 type DoneCursor = { before: string; before_id: string };
 /** Each manager's next page ("" for the only one): undefined not asked yet, null at its end or on a hub without it. */
 const historyNext = new Map<string, DoneCursor | null>();
+
+function appendDoneHistory(got: InboxItem[]): InboxItem[] {
+  const seen = new Set(state.history.filter(isDone).map(inboxLookupKey));
+  const fresh = got.filter((it) => !seen.has(inboxLookupKey(it)));
+  const replaced = new Set(fresh.map(inboxLookupKey));
+  return [...state.history.filter((it) => !replaced.has(inboxLookupKey(it))), ...fresh];
+}
 
 /**
  * One more page of done items from each manager that has more (the list holds only the last few days), appended to
@@ -1079,9 +1073,8 @@ export async function loadOlderDone(managers: (string | undefined)[]): Promise<v
     if (p.status === "rejected" && !quiet) errors[m] = errorText(p.reason);
     else delete errors[m];
   });
-  const seen = new Set(state.history.map(itemKey));
   set({
-    history: [...state.history, ...got.filter((it) => !seen.has(itemKey(it)))],
+    history: appendDoneHistory(got),
     historyMore: managers.map((m) => m ?? "").filter((m) => historyNext.get(m) !== null),
     historyLoading: false,
     historyError: errors,
@@ -1139,10 +1132,9 @@ export async function loadDoneGroup(manager: string | undefined, key: string, ra
     const complete = !r.next || !last || Date.parse(last) < range.start;
     if (complete) groupNext.delete(id);
     else groupNext.set(id, r.next!);
-    const seen = new Set(state.history.map(itemKey));
     const { [m]: _, ...errors } = state.historyError;
     set({
-      history: [...state.history, ...got.filter((it) => !seen.has(itemKey(it)))],
+      history: appendDoneHistory(got),
       groupLoading: state.groupLoading.filter((x) => x !== id),
       groupComplete: complete ? [...state.groupComplete, id] : state.groupComplete,
       historyError: errors,
@@ -1165,7 +1157,7 @@ function pastListed(manager: string | undefined, range: { start: number; end: nu
   let oldest: InboxItem | undefined;
   let at = Infinity;
   for (const it of state.items) {
-    if (!it.done_at || !sameManager(it.manager, manager) || pendingDone.has(itemKey(it))) continue;
+    if (!it.done_at || !sameManager(it.manager, manager) || pendingDone.has(inboxLookupKey(it))) continue;
     const t = Date.parse(it.done_at);
     if (t < at || (t === at && oldest && it.id < oldest.id)) [oldest, at] = [it, t];
   }
@@ -1173,53 +1165,37 @@ function pastListed(manager: string | undefined, range: { start: number; end: nu
 }
 
 /** Done as the list shows it: the list's done items, then the history's it doesn't have (the list's copy is newer). */
-export function doneWithHistory(done: InboxItem[], history: InboxItem[], f: InboxFilter): InboxItem[] {
-  const listedKeys = new Set(done.map(itemKey));
-  const older = history.filter((it) => isDone(it) && matches(it, f) && !listedKeys.has(itemKey(it)));
+export function doneWithHistory(done: InboxItem[], history: InboxItem[], f: InboxFilter, items: InboxItem[]): InboxItem[] {
+  if (!history.length) return done;
+  const listedKeys = new Set(items.map(inboxLookupKey));
+  const older = history.filter((it) => isDone(it) && matches(it, f) && !listedKeys.has(inboxLookupKey(it)));
   return older.length ? [...done, ...older].sort(byDoneAt) : done;
 }
 
-/** The routes asked for an item neither the list nor the loaded history had (loadRoutedItem): each once. */
-const routesAsked = new Set<string>();
+/** Share reads for the same reference, including one already in flight. */
+const routesAsked = new Map<string, Promise<void>>();
 
-/**
- * An item a route names that neither the list nor the loaded history has, such as a link to one done past what the
- * list carries (only the newest done items, #5549): the hub's copy joins `history`, where the route finds it. Asked
- * once per item; an open one comes with the list, and one the hub doesn't have stays gone. `routing` holds it meanwhile.
- */
-export function loadRoutedItem(id: string, manager: string | undefined): void {
-  const key = `${manager ?? ""}\u0000${id}`;
-  if (routesAsked.has(key)) return;
-  routesAsked.add(key);
+/** Keep a named item outside the list's cursor, including folded rows and older Done items. */
+export function loadRoutedItem(id: string, manager: string | undefined): Promise<void> {
+  const key = inboxLookupKey({ id, manager });
+  const asked = routesAsked.get(key);
+  if (asked) return asked;
   set({ routing: [...state.routing, key] });
-  void api<InboxItem>(itemPath(id), { headers: itemHeaders(manager) })
+  const read = api<InboxItem>(itemPath(id), { headers: stampedHeaders(manager), skipManagerSelection: true })
     .then((r) => {
-      const it = r?.id === id && isDone(r) ? (manager && !r.manager ? { ...r, manager } : r) : undefined;
+      const it = r?.id === id ? (manager && !r.manager ? { ...r, manager } : r) : undefined;
       if (it && !state.history.some((x) => sameItem(x, it)) && !listed(it)) set({ history: [...state.history, it] });
     })
     .catch(() => undefined)
     .finally(() => set({ routing: state.routing.filter((x) => x !== key) }));
-}
-
-/** Move back on an item only the history has (done before the list's days): the hub takes it back into its list. */
-async function reopenFromHistory(item: InboxItem): Promise<boolean> {
-  const old = state.history.find((x) => sameItem(x, item));
-  if (!old) return false;
-  try {
-    await api<InboxItem>(`${itemPath(item.id)}/done`, { method: "POST", json: { done: false }, headers: itemHeaders(old.manager) });
-    set({ history: state.history.filter((x) => !sameItem(x, item)) });
-    void reloadInbox();
-    return true;
-  } catch (e) {
-    toast(t("lib-inbox.undone_failed", { error: errorText(e) }), "error");
-    return false;
-  }
+  routesAsked.set(key, read);
+  return read;
 }
 
 /** "Move to folder…": files the item under `folder` by hand ("" in no folder), or hands it back to the model (null).
  *  Shown at once; a failure puts it back. Resolves to whether the hub took it. */
 export async function moveToFolder(item: InboxItem, folder: string | null): Promise<boolean> {
-  const before = listed(item);
+  const before = storedItem(item);
   if (!before) return false;
   patchItem(before, (it) => ({ ...it, folder: folder || undefined, folder_by: folder === null ? undefined : "user" }));
   try {
@@ -1246,11 +1222,13 @@ export function muteCovers(source: string, o: InboxMuteOption, it: InboxItem, ma
 export async function muteItem(item: InboxItem, o: InboxMuteOption): Promise<void> {
   // Only the covered items are put back: a reload during the request (every hub inbox event reloads) keeps its items.
   // The mute is the item's manager's: it covers that manager's items only.
-  const before = new Map(state.items.filter((it) => muteCovers(item.source, o, it, item)).map((it) => [itemKey(it), it]));
+  // A listed copy wins even if its history copy still matches the mute.
+  const before = new Map([...state.history, ...state.items].map((it) => [inboxLookupKey(it), it]));
+  for (const [key, it] of before) if (!muteCovers(item.source, o, it, item)) before.delete(key);
   // A mark like setDone's: a list that left before the hub filed them does not put them back open.
   const mark: DoneMark = { done_at: new Date().toISOString(), done_by: "read", reason: t("lib-inbox.muted_reason", { name: o.name }) };
   for (const key of before.keys()) putMark(key, mark);
-  set({ items: state.items.map((it) => (before.has(itemKey(it)) ? { ...it, ...mark } : it)) });
+  patchItems((it) => before.has(inboxLookupKey(it)) ? { ...it, ...mark } : it);
   try {
     await api("/inbox/mutes", { method: "POST", json: { item_id: item.id, tag: o.tag }, headers: itemRequest(item) });
     before.forEach((_, key) => settleMark(key, mark, true));
@@ -1398,21 +1376,25 @@ export async function setAllDone(items: InboxItem[], action: BulkAction | boolea
     .map((it) => listed(it) ?? (!done && !undoable ? it : undefined))
     .filter((it): it is InboxItem => !!it && isDone(it) !== done && !seen.has(itemKey(it)) && !!seen.add(itemKey(it)));
   if (!targets.length) return;
-  const before = new Map(targets.map((it) => [itemKey(it), it]));
+  const before = new Map(targets.map((it) => [inboxLookupKey(it), it]));
   const now = new Date().toISOString();
   const by = a === "dismiss" ? "dismissed" : "user";
   const mark: DoneMark = { done_at: done ? now : null, done_by: done ? by : null };
   for (const key of before.keys()) putMark(key, mark);
-  set({ items: state.items.map((it) => (before.has(itemKey(it)) ? { ...it, ...mark } : it)) });
+  patchItems((it) => before.has(inboxLookupKey(it)) ? { ...it, ...mark } : it);
   try {
     const { result: r, failed } = await bulkRequest(a, targets);
     // The ones the hub left (new messages, gone), and those of a manager that did not answer, are not laid over earlier
     // lists; they take back their done state on the current copy below.
-    const lost = new Set(failed.flatMap((f) => f.items.map(itemKey)));
-    const left = new Set([...(r.skipped ?? []).map((x) => itemKey(x)), ...lost]);
-    const fresh = new Map((r.changed ?? []).map((it) => [itemKey(it), it]));
+    const lost = new Set(failed.flatMap((f) => f.items.map(inboxLookupKey)));
+    const left = new Set([...(r.skipped ?? []).map(inboxLookupKey), ...lost]);
+    const fresh = new Map((r.changed ?? []).map((it) => [inboxLookupKey(it), it]));
     before.forEach((_, key) => settleMark(key, mark, !left.has(key), fresh.get(key)));
-    set({ items: withPending(state.items.map((it) => (fresh.has(itemKey(it)) ? keepStamp(fresh.get(itemKey(it))!, it) : it))) });
+    const replace = (it: InboxItem) => {
+      const updated = fresh.get(inboxLookupKey(it));
+      return updated ? keepStamp(updated, it) : it;
+    };
+    set({ items: withPending(state.items.map(replace)), history: withPending(state.history.map(replace)) });
     if (left.size) undoMarks(new Map([...before].filter(([key]) => left.has(key))));
     if ((r.skipped ?? []).some((s) => s.reason === "changed")) void reloadInbox();
     const moved = r.changed ?? [];
@@ -1429,31 +1411,41 @@ export async function setAllDone(items: InboxItem[], action: BulkAction | boolea
 /** "Send": the hub replies in the chat / by mail / in the document (moving the rows' status in `changes` first) and
  * files the item as done. Filed at once; a failure puts the item back and keeps the text and the unticked changes for
  * the draft card and dialog. */
-export async function sendReply(item: InboxItem, text: string, changes: DocChange[] = [], expectedSender?: "bot" | "user"): Promise<boolean> {
+export async function sendReply(item: InboxItem, text: string, changes: DocChange[] = [], expectedSender?: "bot" | "user", selectedSender?: string, onError?: (code?: string) => void): Promise<boolean> {
   const key = itemKey(item);
   if (state.sending.includes(key)) return false;
-  const before = listed(item);
+  const before = storedItem(item);
+  const markKey = inboxLookupKey(item);
   set({ sending: [...state.sending, key] });
   // A mark like setDone's: a list that left before the hub filed it does not put it back open.
   const mark: DoneMark = { done_at: new Date().toISOString(), done_by: "replied" };
   // (Also for an item the list does not have yet: a list that left before the send must not bring it in open.)
-  putMark(key, mark);
+  putMark(markKey, mark);
   patchItem(item, (it) => ({ ...it, ...mark }));
   const dropped = droppedChanges.get(key);
   unsentReplies.delete(key);
   droppedChanges.delete(key);
   try {
-    const r = await api<InboxItem>(`${itemPath(item.id)}/reply`, { method: "POST", json: { text, changes: changes.length ? changes : undefined, expected_sender_identity: expectedSender }, headers: itemRequest(item) });
+    const r = await api<InboxItem>(`${itemPath(item.id)}/reply`, {
+      method: "POST",
+      json: {
+        text,
+        changes: changes.length ? changes : undefined,
+        ...(selectedSender ? { selected_sender: selectedSender } : expectedSender ? { expected_sender_identity: expectedSender } : {}),
+      },
+      headers: itemRequest(item),
+    });
     const hub = r?.id === item.id ? keepStamp(r, item) : undefined;
-    settleMark(key, mark, true, hub);
+    settleMark(markKey, mark, true, hub);
     if (hub) replaceItem(withPending([hub])[0]);
     toast(t("lib-inbox.sent_done"), "ok");
     return true;
   } catch (e) {
-    settleMark(key, mark, false);
-    undoMarks(new Map([[key, before ?? item]]));
+    settleMark(markKey, mark, false);
+    undoMarks(new Map([[markKey, before ?? item]]));
     if (text) unsentReplies.set(key, text);
     if (dropped) droppedChanges.set(key, dropped);
+    onError?.(e instanceof ApiError && typeof e.body?.code === "string" ? e.body.code : undefined);
     toast(t("lib-inbox.reply_failed", { error: errorText(e) }), "error");
     return false;
   } finally {
@@ -1467,7 +1459,7 @@ export function uncertainReplyKey(item: InboxItem, version: number, conversation
 }
 
 function suggestionSnapshot(item: InboxItem): InboxItem {
-  return listed(item) ?? state.history.find((x) => sameItem(x, item)) ?? item;
+  return storedItem(item) ?? item;
 }
 
 /** Only receipts returned by this read clear hints it already knew about; held delta rows are not fresh receipts. */
@@ -1483,7 +1475,7 @@ function replyHintsAfterRead(items: InboxItem[], observed: InboxState["uncertain
 /** Keep a store update that arrived during this request; only merge its reply receipts into that current item. */
 function reconcileSuggestionItem(ref: InboxItem, fresh: InboxItem, observed = state.uncertainReplies): boolean {
   if (fresh.id !== ref.id || fresh.manager && !sameManager(fresh.manager, ref.manager)) return false;
-  const before = listed(ref) ?? state.history.find((x) => sameItem(x, ref));
+  const before = storedItem(ref);
   const attempts = new Map<number, InboxSuggestionAttempt>();
   for (const a of before?.suggestion_attempts ?? []) attempts.set(a.version, a);
   for (const a of fresh.suggestion_attempts ?? []) {
@@ -1493,9 +1485,13 @@ function reconcileSuggestionItem(ref: InboxItem, fresh: InboxItem, observed = st
   }
   const latest = (it: InboxItem | undefined) => Math.max(it?.suggestion?.version ?? 0, ...(it?.suggestion_attempts ?? []).map((a) => a.version));
   const kept = before && (before !== ref || latest(before) > Math.max(latest(fresh), ref.suggestion?.version ?? 0)) ? before : fresh;
+  // A target conflict can arrive after a newer copy of the same draft. Keep that copy and apply the Hub's send block.
+  const suggestion = fresh.suggestion?.target_stale && kept.suggestion?.version === fresh.suggestion.version
+    ? { ...kept.suggestion, target_stale: true }
+    : kept.suggestion;
   // Match the server's existing bounded handling-chain history; missing older receipts stay unknown to the UI.
   const receipts = [...attempts.values()].sort((a, b) => a.version - b.version).slice(-50);
-  const next = { ...kept, ...(receipts.length ? { suggestion_attempts: receipts } : {}) };
+  const next = { ...kept, suggestion, ...(receipts.length ? { suggestion_attempts: receipts } : {}) };
   const uncertain = replyHintsAfterRead([keepStamp(fresh, ref)], observed);
   const replace = (it: InboxItem) => sameItem(it, ref) ? keepStamp(next, it) : it;
   set({ items: state.items.map(replace), history: state.history.map(replace), uncertainReplies: uncertain });
@@ -1512,7 +1508,7 @@ async function readSuggestionItem(item: InboxItem): Promise<void> {
 }
 
 /** Run only the displayed suggestion version; reconcile its outcome with updates received while it was in flight. */
-export async function suggestionAct(item: InboxItem, action: SuggestionAction, text?: string, due?: string, expectedVersion = item.suggestion?.version): Promise<boolean> {
+export async function suggestionAct(item: InboxItem, action: SuggestionAction, text?: string, due?: string, expectedVersion = item.suggestion?.version, selectedSender?: string, onError?: (code?: string) => void): Promise<boolean> {
   const current = suggestionSnapshot(item);
   const s = current.suggestion;
   const key = itemKey(current);
@@ -1520,14 +1516,14 @@ export async function suggestionAct(item: InboxItem, action: SuggestionAction, t
   const attempt = current.suggestion_attempts?.find((a) => a.version === s.version);
   const confirmation = action === "confirm" && s.kind === "reply" && !s.handback;
   const uncertainKey = uncertainReplyKey(current, s.version);
-  if (confirmation && (state.uncertainReplies[uncertainKey] || attempt && (attempt.status !== "failed" || !attempt.retryable))) return false;
+  if (confirmation && (s.target_stale || state.uncertainReplies[uncertainKey] || attempt && (attempt.status !== "failed" || !attempt.retryable))) return false;
   // A stale editor must not silently confirm different words from the frozen attempt.
   if (confirmation && attempt && text !== undefined && text !== attempt.text) return false;
   const sentText = attempt?.text ?? text ?? s.text;
   set({ sending: [...state.sending, key] });
   try {
     // A Retry confirms the frozen server payload; it never submits the current editor's draft as a new send.
-    const r = await actOnSuggestion(itemPath(current.id), s.version, action, confirmation && attempt ? undefined : text, undefined, current.manager, due);
+    const r = await actOnSuggestion(itemPath(current.id), s.version, action, confirmation && attempt ? undefined : text, undefined, current.manager, due, confirmation ? selectedSender : undefined);
     if (r.ok) {
       if (r.item?.id === current.id) reconcileSuggestionItem(current, r.item);
       toast(actedText(s, action), "ok");
@@ -1537,17 +1533,25 @@ export async function suggestionAct(item: InboxItem, action: SuggestionAction, t
       if (r.item) reconcileSuggestionItem(current, r.item);
       else void reloadInbox();
       toast(r.error, "info");
+    } else if (confirmation && r.code === "reply_target_changed") {
+      if (r.item) reconcileSuggestionItem(current, r.item);
+      else await readSuggestionItem(current);
     } else if (s.kind === "handoff" && r.code === "handoff_target_unavailable") {
       if (r.item) reconcileSuggestionItem(current, r.item);
       toast(t("lib-inbox-events.handoff_unavailable"), "error");
     } else {
       if (confirmation) {
-        set({ uncertainReplies: { ...state.uncertainReplies, [uncertainKey]: {
-          version: s.version, status: "unknown", retryable: false, text: sentText, at: new Date().toISOString(), conversation: s.conversation,
-        } } });
-        if (!r.item || !reconcileSuggestionItem(current, r.item)) await readSuggestionItem(current);
+        if (r.delivered === "none" && (r.code === "invalid_sender_selection" || r.code === "outbound_sender_changed")) {
+          if (r.item) reconcileSuggestionItem(current, r.item);
+        } else {
+          set({ uncertainReplies: { ...state.uncertainReplies, [uncertainKey]: {
+            version: s.version, status: "unknown", retryable: false, text: sentText, at: new Date().toISOString(), conversation: s.conversation,
+          } } });
+          if (!r.item || !reconcileSuggestionItem(current, r.item)) await readSuggestionItem(current);
+        }
       }
       if (r.code === "inbox_item_done") void reloadInbox();
+      onError?.(r.code);
       toast(t("lib-inbox.suggestion_failed", { error: r.error }), "error");
     }
     return false;
@@ -1565,21 +1569,25 @@ export function movingKey(item: InboxItem, row: DocRow, status: DocStatus) {
 export async function setDocStatus(item: InboxItem, row: DocRow, status: DocStatus, value: string): Promise<void> {
   const key = movingKey(item, row, status);
   if (value === status.value || state.moving.includes(key)) return;
-  const before = listed(item);
-  set({ moving: [...state.moving, key] });
-  patchItem(item, (it) => ({
+  const previous = storedItem(item)?.doc?.rows?.find((r) => r.ref === row.ref)?.status?.find((s) => s.field === status.field)?.value;
+  const patchStatus = (next: string, expected?: string) => patchItem(item, (it) => ({
     ...it,
     doc: it.doc && {
       ...it.doc,
-      rows: it.doc.rows?.map((r) => (r.ref !== row.ref ? r : { ...r, status: r.status?.map((s) => (s.field === status.field ? { ...s, value } : s)) })),
+      rows: it.doc.rows?.map((r) => r.ref !== row.ref ? r : {
+        ...r,
+        status: r.status?.map((s) => s.field === status.field && (expected === undefined || s.value === expected) ? { ...s, value: next } : s),
+      }),
     },
   }));
+  set({ moving: [...state.moving, key] });
+  patchStatus(value);
   try {
     const fresh = await api<InboxItem>(`${itemPath(item.id)}/doc/status`, { method: "POST", json: { ref: row.ref, field: status.field, value }, headers: itemRequest(item) });
     if (fresh?.id === item.id) replaceItem(fresh, item.manager);
     toast(t("lib-inbox.status_changed", { name: status.name, value }), "ok");
   } catch (e) {
-    if (before) patchItem(item, () => before);
+    if (previous !== undefined) patchStatus(previous, value);
     toast(t("lib-inbox.status_failed", { error: errorText(e) }), "error");
   } finally {
     set({ moving: state.moving.filter((x) => x !== key) });
@@ -1627,6 +1635,7 @@ export function resetInboxForTests() {
   groupNext.clear();
   routesAsked.clear();
   started = false;
+  fullInbox = false;
   inFlight = null;
   again = false;
   lastList = null;

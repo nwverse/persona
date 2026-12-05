@@ -1,7 +1,8 @@
 // The sidebar and Overview need extension slot metadata before a page renders.
-import { api } from "./api";
+import { api, CLIENT_PLATFORM } from "./api";
 import { extRoot } from "./extension-api";
-import { itemHeaders } from "./manager-choice";
+import { stampedHeaders } from "./manager-choice";
+import type { WebBundleTier } from "./extension-web-bundle";
 
 export type UITone = "neutral" | "positive" | "caution" | "danger";
 
@@ -29,6 +30,8 @@ export interface UIPlace {
   icon_color?: string;
   /** Optional versioned URL of the installed extension's monochrome template nav icon (`assets/nav-icon.png`), when present (#18267). */
   nav_icon_url?: string;
+  web_bundle?: { tier: WebBundleTier; entry: string };
+  fallback_ui?: string;
 }
 
 export interface UIBadge {
@@ -51,7 +54,11 @@ export function uiPlaces(placement: string, launcher?: string, machine?: string,
   if (!placement || placement === "overview_card") q.set("pages_overview", "1");
   if (launcher) q.set("launcher", launcher);
   if (machine) q.set("machine", machine);
-  return api<{ ui?: UIPlace[] }>(`${extRoot()}/-/ui${q.size ? `?${q}` : ""}`, { headers: itemHeaders(manager) }).then((r) => (Array.isArray(r.ui) ? r.ui.map(placeOf) : []));
+  q.set("platform", CLIENT_PLATFORM);
+  // A slot refresh must start a new read even while the previous list is in flight.
+  return api<{ ui?: UIPlace[] }>(`${extRoot()}/-/ui?${q}`, {
+    headers: stampedHeaders(manager), dedupe: !!placement,
+  }).then((r) => (Array.isArray(r.ui) ? r.ui.map(placeOf) : []));
 }
 
 /** A place as either kind of hub lists it: the extension's id and name under the new keys (an older hub says plugin,

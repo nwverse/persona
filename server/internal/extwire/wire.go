@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Routes are the routes the manager answers (net/http patterns): the hub relays each request on them to the manager
@@ -20,6 +21,16 @@ import (
 var Routes = []string{
 	"/api/v1/extensions",
 	"/api/v1/extensions/",
+	"GET " + webBundlePath,
+	"POST " + webBundlePath + "/review",
+	"POST " + webBundlePath + "/authorize",
+	"POST " + webBundlePath + "/revoke",
+	"GET " + webBundleRuntimePath + "/payload",
+	"POST " + webBundleRuntimePath + "/actions/{action}",
+	"/api/v1/extensions/-/web-shells",
+	RouteThemeTokens,
+	RouteWebSurfaces,
+	RouteWebSurfacePayload,
 	"/api/v1/admin/extensions",
 	"/api/v1/admin/extensions/",
 	"/api/v1/plugins",
@@ -29,6 +40,8 @@ var Routes = []string{
 	"/api/v1/bots/",
 	"/api/v1/channels/{id}/bind",
 	"/api/v1/mail/",
+	"GET /api/v1/settings/inbox-twin",
+	"PUT /api/v1/settings/inbox-twin",
 	"/api/v1/imessage",
 	"/api/v1/imessage/",
 	"/api/v1/agents",
@@ -53,6 +66,9 @@ var Routes = []string{
 	"/api/v1/machines/{mid}/iphone/",
 	"/api/v1/machines/{mid}/cloud",
 	"/api/v1/machines/{mid}/cloud/",
+	"/api/v1/machines/{mid}/code-intel",
+	"/api/v1/machines/{mid}/code-intel/",
+	"/api/v1/machines/{mid}/desktop", // a Linux desktop's VNC (#18142)
 	"/api/v1/iphone",
 	"/api/v1/iphone/",
 	"/api/v1/error-reports",
@@ -60,7 +76,12 @@ var Routes = []string{
 	"/api/v1/subscriptions/",
 	"/api/v1/text-lookup",
 	"/api/v1/text-lookup/",
-	"/api/v1/avatars/", // AvatarsRoute
+	"/api/v1/avatars/",   // AvatarsRoute
+	"/api/v1/map-tiles",  // MapTilesRoute
+	"/api/v1/map-tiles/", // MapTileRoute
+	// A Feishu document for the native reader, read through the manager's lark-cli (feature lark_docs, #22873). A Lark
+	// gateway extension that takes the lark prefix answers it instead (migratablePrefixes).
+	"GET /api/v1/lark/raw/documents/read",
 }
 
 // KeptRoutes are GET routes whose last answer the hub keeps and gives while the manager is away, so the apps keep
@@ -73,11 +94,15 @@ var KeptRoutes = []string{
 	"/api/v1/extensions/-/widgets",
 	"/api/v1/extensions/-/shortcuts",
 	"/api/v1/extensions/-/triage-templates",
+	"/api/v1/extensions/-/web-shells",
+	"/api/v1/extensions/-/notification-categories",
 }
 
 // Headers the hub sets on a relayed request: who asked, as its auth found it. Any the client sent are dropped.
 const (
 	HeaderHub            = "X-Persona-Hub"
+	HeaderClient         = "X-Persona-Client"          // sanitized client platform/version ("web/1", "ios-app/3.0+400", …)
+	HeaderUIPlatform     = "X-Persona-UI-Platform"     // the platform in the hub's kept UI list key
 	HeaderDevice         = "X-Persona-Device"          // the device token's id ("" for the master token)
 	HeaderDeviceName     = "X-Persona-Device-Name"     // its name
 	HeaderRole           = wire.HeaderRole             // full | answer | extension | … (the Go SDK has it too)
@@ -238,6 +263,9 @@ type Report struct {
 	// Looks are the looks of the extensions that are on (docs/extensions/extensions.md "Avatars"), with their files: the hub serves
 	// them as persona packages beside its own.
 	Looks []LookPackage `json:"looks,omitempty"`
+	// WebShells are lightweight descriptors of enabled extensions' static Web/Desktop shells (docs/extensions/extensions.md "Web shells", #15396).
+	// File bytes stay out of Report to remain well below bus.MaxMessage; the hub fetches a bundle on demand via HubWebShellBundle.
+	WebShells []WebShellRef `json:"web_shells,omitempty"`
 	// BotIdentities identify enabled bots for cross-manager conflict warnings. Never include credentials.
 	BotIdentities []BotIdentity `json:"bot_identities,omitempty"`
 	// EventsDeclared: APIs carry the types each extension declares for api.broadcast (APIPrefix.Events), and the hub
@@ -255,6 +283,20 @@ type Report struct {
 	// and its hello carries the modules marker: On adds module.<id> to the features, !On removes the built-in module's
 	// flag of the same id (the installed provider decides). An older manager sends none, and an older hub ignores them.
 	Modules []ModuleProvider `json:"modules,omitempty"`
+	// InboxAgentPrefixesDeclared: InboxAgentPrefixes lists the active trigger prefixes configured on this manager's
+	// Lark extension (empty falls back to "/agent"). InboxAgentPrefixesUnreadable means extension settings could not
+	// be loaded or parsed, so restricted inbox replies targeting this manager fail closed. Older managers omit
+	// InboxAgentPrefixesDeclared and fall back to "/agent" at the hub.
+	InboxAgentPrefixesDeclared   bool     `json:"inbox_agent_prefixes_declared,omitempty"`
+	InboxAgentPrefixes           []string `json:"inbox_agent_prefixes,omitempty"`
+	InboxAgentPrefixesUnreadable bool     `json:"inbox_agent_prefixes_unreadable,omitempty"`
+	// NotifyCategoriesDeclared: NotifyCategories lists every enabled extension's declared notification categories
+	// (contributes.notification_categories, #13402) with the owner's current contribution switch and the category's
+	// priority, titles in the manager's default language. The hub resolves POST /api/v1/notify's `category` against
+	// the report of the caller's manager: a switched-off category is muted, and the priority is the alert's default
+	// push level. An older manager omits both fields, so the hub checks categories neither and accepts them as today.
+	NotifyCategoriesDeclared bool                     `json:"notify_categories_declared,omitempty"`
+	NotifyCategories         []ExtensionAlertCategory `json:"notify_categories,omitempty"`
 }
 
 // ModuleID is a module's id (module.<id> is its flag).
@@ -283,6 +325,42 @@ type LookPackage struct {
 	Files         map[string][]byte `json:"files"`
 }
 
+// WebShellRef is one extension's validated static Web/Desktop shell descriptor (metadata + content digest only).
+type WebShellRef struct {
+	Extension     string            `json:"extension"`
+	ExtensionName string            `json:"extension_name"`
+	Version       string            `json:"version"`
+	Item          wire.WebShellItem `json:"item"`
+	Digest        string            `json:"digest"`
+}
+
+// WebShellBundle is HubWebShellBundle's answer: the validated static files of one web shell.
+type WebShellBundle struct {
+	Extension     string            `json:"extension"`
+	ExtensionName string            `json:"extension_name"`
+	Version       string            `json:"version"`
+	Item          wire.WebShellItem `json:"item"`
+	Digest        string            `json:"digest"`
+	Files         map[string][]byte `json:"files"`
+}
+
+// WebShellView is an installed Web/Desktop shell entry as Web Settings lists it.
+type WebShellView struct {
+	Extension     string          `json:"extension"`
+	ExtensionName string          `json:"extension_name"`
+	Version       string          `json:"version"`
+	ID            wire.WebShellID `json:"id"`
+	Key           string          `json:"key"`
+	Name          string          `json:"name"`
+	Description   string          `json:"description,omitempty"`
+	Manager       string          `json:"manager,omitempty"`
+}
+
+// WebShellsResponse is the JSON answer of GET /api/v1/extensions/-/web-shells.
+type WebShellsResponse struct {
+	WebShells []WebShellView `json:"web_shells"`
+}
+
 // APIPrefix is one extension's part of the API. Receipts: the sends under it the hub keeps a receipt for, as for its
 // own (GET /api/v1/ops/{id}).
 type APIPrefix struct {
@@ -293,12 +371,16 @@ type APIPrefix struct {
 	Events []string `json:"events,omitempty"`
 }
 
-// MachineExtras is one machine's computer (Cua), browser (ego) and paired iPhones' (iphone) state, nil when not on.
+// MachineExtras is one machine's computer (Cua), browser (ego), paired iPhones' (iphone) and Linux desktop state, nil
+// when not on.
 type MachineExtras struct {
 	Computer json.RawMessage `json:"computer,omitempty"`
 	Browser  json.RawMessage `json:"browser,omitempty"`
 	IPhone   json.RawMessage `json:"iphone,omitempty"`
-	// ScreenPort: the computer's screen may be opened (the plugin cua or ego is on for it).
+	// Desktop: a Linux computer's VNC (#18142), while the screen-share module is on.
+	Desktop *proto.Desktop `json:"desktop,omitempty"`
+	// ScreenPort: the computer's screen may be opened (the plugin cua or ego is on for it, or it is a Linux computer
+	// whose loopback VNC answered while the screen-share module is on).
 	ScreenPort bool `json:"screen_port,omitempty"`
 }
 
@@ -325,6 +407,8 @@ const (
 	// HubAudit: Audit → {}: a request of an extension's token the hub refused, for that extension's audit in its manager
 	// (plugin_audit). The manager takes the actions below only.
 	HubAudit = "audit"
+	// HubWebShellBundle: {extension, id} → WebShellBundle: read one validated web shell's static bundle on demand.
+	HubWebShellBundle = "web_shell.bundle"
 )
 
 // What the hub records with HubAudit (Audit.Action).
@@ -368,6 +452,9 @@ const (
 	// HubMachinesStatus: {extension, request} → wire.MachinesStatusResult: returns the current connection and
 	// confirmation status of a computer.
 	HubMachinesStatus = "machines.status"
+	// HubViewLinkMint: {ttl_seconds?} → {token, expires_at}: mints a short-lived read-only view link token
+	// (jv_...) for owner-only private channel links; cannot be exchanged for a permanent credential.
+	HubViewLinkMint = "auth.view_link"
 )
 
 // MethodAccept: {id} → {}: the hub holds a request for the manager (a relayed route): it dials the relay with the id.

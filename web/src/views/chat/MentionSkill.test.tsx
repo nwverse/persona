@@ -29,6 +29,10 @@ const skills = [
 ];
 const api = vi.fn(async (_path: string, _init?: unknown): Promise<unknown> => ({ catalog_version: 1, complete: true, skills }));
 vi.mock("../../lib/api", async (orig) => ({ ...(await orig<typeof import("../../lib/api")>()), api: (path: string, init?: unknown) => api(path, init) }));
+// The Composer also starts its saved-prompt catalog when focused (Composer.tsx useSavedPromptRows), which reads
+// /assistant/saved-prompts through the same mocked api. This test counts only the skill-catalog reads: the point is one
+// catalog fetch when the @ palette opens, with the "@security" refinement filtered locally (no per-keystroke request).
+const skillApiCalls = () => api.mock.calls.filter(([path]) => typeof path === "string" && path.includes("/skills"));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let host: HTMLDivElement;
 let root: Root;
@@ -84,8 +88,8 @@ it("searches name/description locally, disambiguates equal names, selects with k
   expect(host.querySelector("[data-picker-detail]")?.textContent).toContain("project · .");
   await type("Check @security please", { caret: "Check @security".length });
   expect(options()).toHaveLength(1);
-  expect(api).toHaveBeenCalledTimes(1);
-  expect(api.mock.calls[0][1]).toMatchObject({ headers: { "X-Persona-Manager": "helper-a" } });
+  expect(skillApiCalls()).toHaveLength(1);
+  expect(skillApiCalls()[0]?.[1]).toMatchObject({ headers: { "X-Persona-Manager": "helper-a" } });
   key("Enter");
   expect(text()).toBe("Check review please");
   expect(tokens()[0].title).toBe("project · .");
@@ -97,7 +101,10 @@ it("searches name/description locally, disambiguates equal names, selects with k
   expect(localStorage.getItem("draft:skill-test") ?? "").toBe("");
   key("ArrowUp");
   expect(text()).toBe("Check review please");
-  expect(picked()[0].attrs?.ref).toBe("a");
+  // #21880 makes a pure ArrowUp recall a transient recall state that is not persisted to the draft storage until the
+  // user edits; the skill identity is still restored in the live editor as the atomic inline token.
+  await vi.waitFor(() => expect(tokens()).toHaveLength(1));
+  expect(tokens()[0]!.title).toBe("project · .");
   key("ArrowDown");
   expect(text()).toBe("");
   expect(getContexts("skill-test")).toHaveLength(0);
@@ -328,7 +335,9 @@ it("selects a slash skill with the keyboard and retains its identity through ret
   expect(onSend.mock.calls[1][0].text).toBe(attempted);
   key("ArrowUp");
   expect(text()).toBe("review Check this");
-  expect(picked()[0].attrs?.ref).toBe("a");
+  // #21880 recall is a transient history state (not persisted as the draft); the skill identity is restored live.
+  await vi.waitFor(() => expect(tokens()).toHaveLength(1));
+  expect(tokens()[0]!.title).toBe("project · .");
 });
 
 it.each([{ name: "Ctrl", modifier: { ctrlKey: true } }, { name: "Cmd", modifier: { metaKey: true } }])("sends the draft on $name+Enter instead of picking the highlighted slash skill", async ({ modifier }) => {
@@ -434,13 +443,13 @@ it("keeps commands and the highlighted row stable while the slash catalog loads,
   expect(focused()?.textContent).toBe("beta");
   act(() => options()[0].dispatchEvent(new MouseEvent("mouseover", { bubbles: true })));
   expect(focused()?.textContent).toBe("beta"); // a shifted command under a resting pointer is not a hover either
-  act(() => options()[0].dispatchEvent(new MouseEvent("mousemove", { bubbles: true })));
+  act(() => options()[0].dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientY: 20 })));
   expect(focused()?.textContent).toBe("echo");
   key("ArrowDown");
   expect(focused()?.textContent).toBe("beta");
   act(() => options()[2].dispatchEvent(new MouseEvent("mouseover", { bubbles: true })));
   expect(focused()?.textContent).toBe("beta"); // appearing under a resting pointer does not steal the row
-  act(() => options()[2].dispatchEvent(new MouseEvent("mousemove", { bubbles: true })));
+  act(() => options()[2].dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientY: 92 })));
   expect(focused()?.textContent).toContain("Inspect security boundaries");
   key("ArrowUp");
   expect(focused()?.textContent).toBe("beta");

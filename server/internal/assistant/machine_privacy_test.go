@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -10,90 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-type privacyHub struct {
-	*fakeHub
-	phoneCalls int
-}
-
-func (f *privacyHub) AppCall(ctx context.Context, p AppCall) (json.RawMessage, error) {
-	if p.AppID == assistantwire.AppPhone {
-		f.phoneCalls++
-		if p.Method == assistantwire.PhoneTools {
-			return json.Marshal(map[string]any{"tools": []proto.Tool{{Name: "phone_contacts"}}})
-		}
-		return json.Marshal(proto.TextResult("phone result", false))
-	}
-	return f.fakeHub.AppCall(ctx, p)
-}
-
-type privacyExt struct {
-	guestExt
-	lark proto.AssistantLark
-}
-
-func (e *privacyExt) AgentTools(_ context.Context, assistant bool) ([]proto.Tool, []proto.Tool) {
-	agents := []proto.Tool{{Name: "mail_search"}}
-	if assistant {
-		return agents, []proto.Tool{{Name: "lark_chats"}, {Name: "computer_run"}}
-	}
-	return agents, nil
-}
-func (e *privacyExt) CallTool(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool) (proto.ToolResult, bool) {
-	if name == "mail_search" {
-		e.called = append(e.called, name)
-		return proto.TextResult("mail result", false), true
-	}
-	if !assistant {
-		return proto.ToolResult{}, false
-	}
-	return e.guestExt.CallTool(ctx, machine, session, name, args, assistant)
-}
-func (e *privacyExt) AssistantLark(context.Context) (proto.AssistantLark, error) {
-	e.called = append(e.called, "assistant.lark")
-	return e.lark, nil
-}
-
-func privacyService(t *testing.T) (*Service, *fleetDevs, *privacyHub, *privacyExt) {
-	t.Helper()
-	f := &privacyHub{fakeHub: newFakeHub().withMachine()}
-	f.hello.Assistant.Machines = []string{"server", "twin", "other", "work"}
-	f.hello.Models.InboxAgentMachine = "twin"
-	d := newFleetDevs()
-	for _, id := range f.hello.Assistant.Machines {
-		d.add(id, id)
-	}
-	d.machines["work"].trust = "work"
-	s := New(Options{Hub: f, Devices: d, Logf: t.Logf})
-	e := &privacyExt{}
-	s.SetExtensions(e)
-	return s, d, f, e
-}
-func privacyRequest(t *testing.T, s *Service, machine, method string, p any) any {
-	t.Helper()
-	raw, _ := json.Marshal(p)
-	out, handled, err := s.NodeRequest(context.Background(), machine, method, raw)
-	if err != nil || !handled {
-		t.Fatalf("%s: %v handled=%v", method, err, handled)
-	}
-	return out
-}
-func privacyTools(t *testing.T, s *Service, machine, session string, assistant bool) []string {
-	t.Helper()
-	out := privacyRequest(t, s, machine, "mcp.tools", map[string]any{"session_id": session, "assistant": assistant})
-	var names []string
-	for _, tool := range out.(map[string]any)["tools"].([]proto.Tool) {
-		names = append(names, tool.Name)
-	}
-	return names
-}
-func privacyCall(t *testing.T, s *Service, machine, session, name string, assistant bool) proto.ToolResult {
-	t.Helper()
-	return privacyRequest(t, s, machine, "mcp.call", map[string]any{"session_id": session, "name": name, "assistant": assistant, "args": map[string]any{}}).(proto.ToolResult)
-}
 
 func TestAssistantMachineAuthorization(t *testing.T) {
 	s, d, _, ext := privacyService(t)
@@ -161,6 +81,61 @@ func TestAssistantMachineAuthorization(t *testing.T) {
 	wantWork := proto.AssistantLark{Rules: ext.lark.Rules, CLI: &proto.LarkCLI{}}
 	if got, err := s.assistantLark(ctx, "work"); err != nil || !reflect.DeepEqual(got, wantWork) {
 		t.Fatalf("legacy work machine: %+v %v", got, err)
+	}
+}
+
+func TestOtherMachineLarkRelaysWithoutCredentials(t *testing.T) {
+	s, _, _, ext := privacyService(t)
+	relay := proto.CommandGate{
+		Command:   "relay-cli",
+		Script:    "example/scripts/cli.sh",
+		Title:     "Example",
+		BaseEnv:   "EXAMPLE_BASE",
+		Secret:    []string{"EXAMPLE_TOKEN"},
+		Relay:     true,
+		SocketEnv: "EXAMPLE_SOCKET",
+		Rules:     []proto.LarkRule{{Method: "GET", Path: "/v1/items/*", Action: "allow"}},
+		Env: map[string]string{
+			"EXAMPLE_BASE":   "https://manager.invalid",
+			"EXAMPLE_SOCKET": "/run/example/manager.sock",
+			"EXAMPLE_TOKEN":  "manager-secret",
+		},
+	}
+	direct := proto.CommandGate{
+		Command: "direct-cli",
+		BaseEnv: "DIRECT_BASE",
+		Auth:    &proto.GateAuth{Header: "Authorization", Value: "${DIRECT_TOKEN}"},
+		Env:     map[string]string{"DIRECT_TOKEN": "direct-secret"},
+	}
+	incomplete := proto.CommandGate{
+		Command:   "incomplete-relay-cli",
+		Relay:     true,
+		SocketEnv: "EXAMPLE_SOCKET",
+		Env:       map[string]string{"EXAMPLE_TOKEN": "incomplete-secret"},
+	}
+	ext.lark = proto.AssistantLark{Gates: []proto.CommandGate{direct, relay, incomplete}}
+	before, _ := json.Marshal(ext.lark)
+
+	got, err := s.assistantLark(context.Background(), "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRelay := relay
+	wantRelay.Env = nil
+	wantRelay.Auth = nil
+	want := proto.AssistantLark{Gates: []proto.CommandGate{wantRelay}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("other machine:\n got: %+v\nwant: %+v", got, want)
+	}
+	wire, _ := json.Marshal(got)
+	for _, secret := range []string{"manager-secret", "/run/example/manager.sock", "https://manager.invalid", "direct-secret", "incomplete-secret"} {
+		if strings.Contains(string(wire), secret) {
+			t.Fatalf("other machine received %q: %s", secret, wire)
+		}
+	}
+	after, _ := json.Marshal(ext.lark)
+	if string(after) != string(before) {
+		t.Fatalf("other-machine projection mutated the full config:\nbefore: %s\n after: %s", before, after)
 	}
 }
 

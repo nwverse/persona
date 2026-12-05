@@ -58,7 +58,7 @@
   "mail_client_id_empty": "Enter your Entra app's Application (client) ID",
   "mail_client_id_invalid": "That doesn't look like a client ID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)",
   "setting_awaySummaryEnabled": "Recap when you return",
-  "setting_awaySummaryEnabled_detail": "After you have been away 5 minutes or more, Claude first sums up what happened",
+  "setting_awaySummaryEnabled_detail": "After you have been away 5 minutes or more, Persona first sums up what happened",
   "setting_alwaysThinkingEnabled": "Always think first",
   "setting_alwaysThinkingEnabled_detail": "Claude thinks carefully before every answer: better, but slower and uses more of your quota",
   "setting_effortLevel": "Thinking effort",
@@ -110,5 +110,11 @@
   "setting_agentMode_detail": "Auto approves safe operations and asks when needed. Full bypass is controlled by tool permission.",
   "setting_service_tier": "Speed",
   "setting_service_tier_detail": "Fast increases usage or cost. Applies to new Codex sessions on supported models.",
-  "speed_standard": "Standard"
+  "speed_standard": "Standard",
+  "setting_model_ignored": "Saved model “{value}” in config.toml is invalid and cannot be sent by Codex. Choose a valid model or reset to default to clear it.",
+  "setting_model_ignored_suggest": "Saved model “{value}” in config.toml is invalid and cannot be sent by Codex. Use the slug “{suggestion}” instead, or reset to default.",
+  "setting_orchestrator.planner": "Orchestrator planner model",
+  "setting_orchestrator.planner_detail": "Default planning model used when Antigravity runs an Orchestrator model. Leave unset to use Antigravity's built-in default.",
+  "setting_orchestrator.executor": "Orchestrator executor model",
+  "setting_orchestrator.executor_detail": "Default execution model used when Antigravity runs an Orchestrator model. Leave unset to use Antigravity's built-in default."
 }

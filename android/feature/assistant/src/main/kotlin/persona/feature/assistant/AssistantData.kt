@@ -45,6 +45,8 @@ internal data class ConversationGroups(
     val background: String? = null,
     /** Presentation-only outside rows by opaque direction id; none is a real Persona conversation. */
     val externalDirections: Map<String, ExternalDirection> = emptyMap(),
+    /** Active leader session ids before query filtering on [directions], so search rows know leader state too. */
+    val leaderIds: Set<String> = directions.mapTo(HashSet()) { it.sessionId },
 )
 
 /** How many chats the drawer's Recent lists (#4922, the web's `RECENT_LIMIT`, iOS). */
@@ -151,6 +153,7 @@ internal fun conversationGroups(
             (it.sessionId in externalDirections && it.conversationTitle(words).contains(query.trim(), ignoreCase = true))
     }
     val shownExternal = externalDirections.filterKeys { id -> directions.any { it.sessionId == id } }
+    val leaderIds = filtered.leaders.filterTo(HashSet()) { it != background }
     val listed = directions.mapTo(HashSet()) { it.key }
     val others = orderConversations(
         matches.filter { it.key != filtered.mainSession && it.key !in listed }, filtered.conversationOrder,
@@ -162,6 +165,7 @@ internal fun conversationGroups(
         recent = if (query.isBlank()) recentConversations(filtered) else emptyList(),
         background = background,
         externalDirections = shownExternal,
+        leaderIds = leaderIds,
     )
 }
 
@@ -316,8 +320,8 @@ internal suspend fun sendAssistantMessage(
 }
 
 internal fun DeliveryState.pendingStatus(): PendingStatus? = when (this) {
-    DeliveryState.Queued, DeliveryState.WaitingForNetwork -> PendingStatus.Waiting
-    DeliveryState.Sending -> PendingStatus.Sending
+    DeliveryState.Queued, DeliveryState.Sending -> PendingStatus.Sending
+    DeliveryState.WaitingForNetwork -> PendingStatus.Waiting
     DeliveryState.Unknown -> PendingStatus.Unconfirmed
     DeliveryState.Verifying -> PendingStatus.Verifying
     DeliveryState.NeedsConfirmation -> PendingStatus.NeedsReview
@@ -330,7 +334,7 @@ internal fun assistantStatus(session: Session?, messages: List<OutboxMessage>,
     ended = session?.agentState == AgentState.Offline,
     submitting = (submittingId != null && receipts.none { it.clientMessageId == submittingId && it.state != "sending" }) ||
         receipts.any { it.state == "sending" } ||
-        messages.any { message -> message.state == DeliveryState.Sending && receipts.none { it.clientMessageId == message.clientMessageId && it.state != "sending" } },
+        messages.any { message -> (message.state == DeliveryState.Queued || message.state == DeliveryState.Sending) && receipts.none { it.clientMessageId == message.clientMessageId && it.state != "sending" } },
     processing = receipts.any { it.processing },
     unconfirmed = messages.any { it.state in setOf(DeliveryState.Unknown, DeliveryState.Verifying, DeliveryState.NeedsConfirmation) } ||
         receipts.any { it.state == "unknown" },

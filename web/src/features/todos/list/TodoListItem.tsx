@@ -1,8 +1,10 @@
-import { memo, useContext, useLayoutEffect, type ReactNode } from "react";
+import { memo, useContext, useId, useLayoutEffect, useState, type MouseEvent, type ReactNode } from "react";
 import { formatDate, t } from "../../../i18n";
 import { useStore } from "../../../lib/store";
+import { reviewBadge } from "../../../lib/supervision";
 import { cancellationReason, seenCanFile } from "../../../lib/todo-details";
 import {
+  isDeliveredUnseen,
   isPersonalSlimRow,
   repoCountOf,
   selectSlimLine2Badges,
@@ -42,7 +44,9 @@ import { formatRowRepoGate, formatRowRepoGateTitle, repoGatePRLook, repoGateTone
 
 import { ReorganizeVisibilityContext } from "../dialogs/useTodoReorganize";
 import { mergeTrainBadgeText } from "../merge-train-labels";
+import { TodoBulkContext, useBulkRow } from "./bulk-store";
 import type { TodoRowMenuOpener } from "./list-types";
+import { BulkBox, BulkError } from "./TodoBulkParts";
 import type { TodoRowView } from "./todo-row-view";
 import { OwnerMark } from "./TodoRowMarks";
 
@@ -57,7 +61,7 @@ interface TodoGoalRowControl {
 }
 
 const SLIM_CUE_TONE: Record<SlimCueTone, string> = {
-  attention: "text-attention font-medium",
+  attention: "text-status-needs-ink font-medium",
   red: "text-red",
   green: "text-green",
   orange: "text-orange",
@@ -71,6 +75,10 @@ function slimMergeTrainBadgeText(badge: MergeTrainTodoBadge): string {
   return mergeTrainBadgeText(badge);
 }
 
+function normalizeBadgeLabel(label?: string): string {
+  return label?.trim().toLowerCase() ?? "";
+}
+
 export const TodoListItem = memo(function TodoListItem({
   todo,
   view,
@@ -79,6 +87,8 @@ export const TodoListItem = memo(function TodoListItem({
   onToggleReorganize,
   slim,
   hideDirectionBadge,
+  hideProjectBadge,
+  contextGroupLabel,
   todosById,
   onSelect,
   onToggleDone,
@@ -100,6 +110,10 @@ export const TodoListItem = memo(function TodoListItem({
   slim?: boolean;
   /** Under todos_v2 (#17938), omit redundant inline direction tag when rows sit inside a direction group. */
   hideDirectionBadge?: boolean;
+  /** Under todos_v2 (#18706), omit redundant inline project tag when rows sit inside a named project group. */
+  hideProjectBadge?: boolean;
+  /** Under todos_v2 (#18706), outer group/filter header label used to suppress matching project/direction badges. */
+  contextGroupLabel?: string;
   /** Optional lookup map passed for waiting slim rows so raw `todo_...` wait targets resolve cleanly. */
   todosById?: ReadonlyMap<string, Todo>;
   onSelect: (id: string) => void;
@@ -121,12 +135,13 @@ export const TodoListItem = memo(function TodoListItem({
   const effectiveSection = section ?? view.section;
   const parkedRow = effectiveSection === "parked";
   // the PR it waits on: its current one, or an earlier one still open (#7935)
-  const legacyMerges = todo.wait == null && parkedRow ? openMergePRs(todo, Date.now()) : [];
-  const openPR = todo.wait?.kind === "pr_merge" || legacyMerges.length > 0;
+  const wait = (slim ? todo.primary_wait : undefined) ?? todo.wait;
+  const legacyMerges = wait == null && parkedRow ? openMergePRs(todo, Date.now()) : [];
+  const openPR = wait?.kind === "pr_merge" || legacyMerges.length > 0;
   // its state word and tone; a waiting one's say what it waits on, attention only on the owner (#11090)
   const repoGateLook = slim ? repoGatePRLook : undefined;
   const look = todoLook(todo, status, view.wait, undefined, undefined, repoGateLook);
-  const hasRestStatus = todo.wait != null || Boolean(todoRestLook(todo, status, undefined, repoGateLook));
+  const hasRestStatus = wait != null || Boolean(todoRestLook(todo, status, undefined, repoGateLook));
   // its steps as the hub counts them (#11858, lib/todo-steps.ts): in place of Not started, or after its Agent count
   const steps = goalSummary ? undefined : stepsWords(todo, status);
   const held = heldDelivery(todo);
@@ -134,10 +149,47 @@ export const TodoListItem = memo(function TodoListItem({
   const thread = useStore((s) => todoThreadsOn(s.features)) ? boundThread(todo) : undefined;
   // a failed start still waiting on the owner reads open, not done, with why it did not start (#3713), in every grouping
   const open = checksAsOpen(todo, effectiveSection);
+  const executionLabel = open && !hasRestStatus && (status === "queued" || status === "not_started" || status === "working")
+    ? <span data-testid="todo-status" className="shrink-0 whitespace-nowrap">{look.label}</span>
+    : null;
   const completeLabel = todo.kind === "concern" ? t("todos.report_concern_action") : t("todos.complete_todo");
   const failedOpen = open && Boolean(todo.start_error);
-  // Its menu (#4429): a right click opens it at the pointer, the menu key and Shift+F10 on the row
-  const menu = onMenu ? contextMenuProps((at) => onMenu(todo, at, open)) : undefined;
+  // Selecting several (2026-12-01): a check box in place of the tick ring, and a click, Space or Shift+click picks the
+  // row instead of opening it; its menu waits until selecting ends
+  const bulk = useBulkRow(todo.id);
+  const bulkStore = useContext(TodoBulkContext);
+  const highlighted = bulk ? bulk.selected : selected;
+  const activate = (e: MouseEvent) => (bulk ? bulkStore?.toggle(todo.id, e.shiftKey) : onSelect(todo.id));
+  const onRowClick = (e: MouseEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest("button, a, input, select, textarea, summary")) return;
+    activate(e);
+  };
+  const cueId = useId();
+  const completionDescription = slim && isDeliveredUnseen(todo) ? cueId : undefined;
+  // the row's own button: opens the to-do, or while selecting is the row's checkbox
+  const openButton = (
+    <button
+      type="button"
+      data-testid="todo-row-open"
+      aria-label={todo.title}
+      aria-describedby={completionDescription}
+      role={bulk ? "checkbox" : undefined}
+      aria-checked={bulk ? bulk.selected : undefined}
+      aria-current={!bulk && selected ? "true" : undefined}
+      // a Shift+click picks a range, not the page's text
+      onMouseDown={bulk ? (e) => e.shiftKey && e.preventDefault() : undefined}
+      onClick={activate}
+      className="absolute inset-0 cursor-pointer rounded-[inherit] focus-visible:outline-2 focus-visible:outline-accent"
+    />
+  );
+  // Its menu (#4429): a right click opens it at the pointer, the menu key and Shift+F10 on the row; while selecting
+  // (the owner, 2026-12-03), a right click picks the row and opens what the selection bar does, for all picked
+  const menu = bulk
+    ? contextMenuProps((at) => {
+      if (!bulk.selected) bulkStore?.toggle(todo.id);
+      bulkStore?.openMenu?.(at);
+    })
+    : onMenu ? contextMenuProps((at) => onMenu(todo, at, open)) : undefined;
   const reorganizeRegistry = useContext(ReorganizeVisibilityContext);
   useLayoutEffect(() => {
     if (!onToggleReorganize || !reorganizeRegistry) return;
@@ -150,6 +202,18 @@ export const TodoListItem = memo(function TodoListItem({
     const highPriority = todo.priority === "high" && !todo.done_at;
     const remind = Boolean(todo.remind_at && !todo.reminded_at && !todo.done_at);
     const childSummary = todo.child_summary && todo.child_summary.total > 0 ? todo.child_summary : undefined;
+    const normalizedContextLabel = normalizeBadgeLabel(contextGroupLabel);
+    const normalizedDirectionLabel = normalizeBadgeLabel(view.directionLabel);
+    const normalizedProjectLabel = normalizeBadgeLabel(view.projectLabel);
+    const showDirectionBadge =
+      !hideDirectionBadge &&
+      Boolean(normalizedDirectionLabel) &&
+      normalizedDirectionLabel !== normalizedContextLabel;
+    const showProjectBadge =
+      !hideProjectBadge &&
+      Boolean(normalizedProjectLabel) &&
+      normalizedProjectLabel !== normalizedContextLabel &&
+      !(showDirectionBadge && normalizedProjectLabel === normalizedDirectionLabel);
     const personalSlim = isPersonalSlimRow(todo, {
       hasGoalSummary: Boolean(goalSummary) || Boolean(childSummary) || Boolean(mergeTrainBadge),
       hasParentGoal: Boolean(parentGoalTitle),
@@ -161,10 +225,7 @@ export const TodoListItem = memo(function TodoListItem({
         <div
           data-todo={todo.id}
           data-todo-row-layout="personal-slim"
-          onClick={(e) => {
-            if ((e.target as HTMLElement).closest("button, a, input, select, textarea, summary")) return;
-            onSelect(todo.id);
-          }}
+          onClick={onRowClick}
           onContextMenu={menu && ((e) => {
             if (!(e.target as HTMLElement).closest("a[href]")) menu.onContextMenu(e);
           })}
@@ -173,8 +234,9 @@ export const TodoListItem = memo(function TodoListItem({
           }}
           className={cx(
             "group/item relative flex cursor-pointer items-center gap-2 rounded-control px-2.5 py-2 transition-colors",
-            selected ? "bg-accent-tint/70" : "hover:bg-hover",
+            highlighted ? "bg-accent-tint/70" : "hover:bg-hover",
           )}
+          title={bulk?.error}
         >
           {onToggleReorganize && (
             <input
@@ -189,30 +251,25 @@ export const TodoListItem = memo(function TodoListItem({
               className="relative z-10 size-4 shrink-0 cursor-pointer accent-accent"
             />
           )}
-          <button
-            type="button"
-            aria-label={open ? completeLabel : t("todos.reopen_todo")}
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleDone(todo, open);
-            }}
-            className={cx(
-              "touch-hit relative z-10 flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
-              !open
-                ? "border-accent-ink bg-accent-ink text-surface"
-                : "border-line-strong text-transparent hover:border-accent-ink hover:text-accent-ink",
-            )}
-          >
-            <Icon name="check" size={10} stroke={2.6} />
-          </button>
-          <button
-            type="button"
-            data-testid="todo-row-open"
-            aria-label={todo.title}
-            aria-current={selected ? "true" : undefined}
-            onClick={() => onSelect(todo.id)}
-            className="absolute inset-0 cursor-pointer rounded-[inherit] focus-visible:outline-2 focus-visible:outline-accent"
-          />
+          {bulk ? <BulkBox checked={bulk.selected} failed={Boolean(bulk.error)} /> : (
+            <button
+              type="button"
+              aria-label={open ? completeLabel : t("todos.reopen_todo")}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleDone(todo, open);
+              }}
+              className={cx(
+                "touch-hit relative z-10 flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
+                !open
+                  ? "border-accent-ink bg-accent-ink text-surface"
+                  : cx(overdue ? "border-red" : "border-line-strong", "text-transparent hover:border-accent-ink hover:text-accent-ink"),
+              )}
+            >
+              <Icon name="check" size={10} stroke={2.6} />
+            </button>
+          )}
+          {openButton}
           <span className="flex min-w-0 flex-1 items-center gap-1.5">
             <span
               title={todo.title}
@@ -225,7 +282,7 @@ export const TodoListItem = memo(function TodoListItem({
             >
               {todo.title}
             </span>
-            {!hideDirectionBadge && view.directionLabel && (
+            {showDirectionBadge && view.directionLabel && (
               <span
                 data-testid="todo-direction-tag"
                 className="max-w-28 shrink-0 truncate rounded-chip bg-field px-1.5 py-0.5 text-submeta text-ink-2"
@@ -233,7 +290,7 @@ export const TodoListItem = memo(function TodoListItem({
                 {view.directionLabel}
               </span>
             )}
-            {view.projectLabel && (
+            {showProjectBadge && view.projectLabel && (
               <span
                 data-testid="todo-project-tag"
                 title={view.projectLabel}
@@ -244,6 +301,7 @@ export const TodoListItem = memo(function TodoListItem({
             )}
           </span>
           <span className="flex shrink-0 items-center gap-1.5 text-submeta text-ink-3 tabular-nums">
+            {executionLabel}
             {highPriority && (
               <span
                 data-testid="todo-priority-subtle"
@@ -274,7 +332,7 @@ export const TodoListItem = memo(function TodoListItem({
                 <SeenButton onClick={() => onSeen(todo.id)} />
               </span>
             )}
-            {onMenu && (
+            {onMenu && !bulk && (
               <button
                 type="button"
                 data-testid="todo-row-menu-btn"
@@ -307,7 +365,7 @@ export const TodoListItem = memo(function TodoListItem({
       due,
       overdue,
       hideOverdueDue: showLine1Overdue,
-      line1PrText: hasLine1PR ? pr?.text : undefined,
+      line1PrURL: hasLine1PR ? pr?.url : undefined,
       todosById,
     });
     const rowRepoGate = shouldShowRowRepoGate(todo.repo_gate, {
@@ -340,8 +398,8 @@ export const TodoListItem = memo(function TodoListItem({
         mergeTrain: Boolean(mergeTrainBadge),
         parentGoal: Boolean(parentGoalTitle),
         childWorking: Boolean(childSummary && childSummary.working > 0),
-        direction: !hideDirectionBadge && Boolean(view.directionLabel),
-        project: Boolean(view.projectLabel),
+        direction: showDirectionBadge,
+        project: showProjectBadge,
         repoCount: Boolean(!rowRepoGate && repoCount > 0),
       },
       { hasCue: Boolean(cue), hasAction: showSeenAction || showRestoreAction },
@@ -358,13 +416,13 @@ export const TodoListItem = memo(function TodoListItem({
           ) : null;
         case "goal_blocked":
           return goalSummary && goalSummary.blockedCount > 0 ? (
-            <span key="goal_blocked" data-testid="todo-goal-blocked" className={cx("shrink-0 truncate whitespace-nowrap font-medium text-attention", badgeMaxClass)}>
+            <span key="goal_blocked" data-testid="todo-goal-blocked" className={cx("shrink-0 truncate whitespace-nowrap font-medium text-status-needs-ink", badgeMaxClass)}>
               {t("todos.goal_blocked", { count: goalSummary.blockedCount })}
             </span>
           ) : null;
         case "child_needs_you":
           return !goalSummary && childSummary && childSummary.needs_you > 0 ? (
-            <span key="child_needs_you" data-testid="todo-child-summary-needs-you" className={cx("shrink-0 truncate whitespace-nowrap font-medium text-attention", badgeMaxClass)}>
+            <span key="child_needs_you" data-testid="todo-child-summary-needs-you" className={cx("shrink-0 truncate whitespace-nowrap font-medium text-status-needs-ink", badgeMaxClass)}>
               {t("todos.goal_blocked", { count: childSummary.needs_you })}
             </span>
           ) : null;
@@ -394,13 +452,13 @@ export const TodoListItem = memo(function TodoListItem({
             </span>
           ) : null;
         case "direction":
-          return !hideDirectionBadge && view.directionLabel ? (
+          return showDirectionBadge && view.directionLabel ? (
             <span key="direction" data-testid="todo-direction-tag" className={cx("max-w-28 shrink-0 truncate text-ink-2", cue && "max-w-[42%]")}>
               {view.directionLabel}
             </span>
           ) : null;
         case "project":
-          return view.projectLabel ? (
+          return showProjectBadge && view.projectLabel ? (
             <span key="project" data-testid="todo-project-tag" className={cx("max-w-24 shrink-0 truncate rounded-chip bg-field px-1.5 text-ink-3", cue && "max-w-[42%]")}>
               {view.projectLabel}
             </span>
@@ -436,10 +494,7 @@ export const TodoListItem = memo(function TodoListItem({
       <div
         data-todo={todo.id}
         data-todo-row-layout="task-slim"
-        onClick={(e) => {
-          if ((e.target as HTMLElement).closest("button, a, input, select, textarea, summary")) return;
-          onSelect(todo.id);
-        }}
+        onClick={onRowClick}
         onContextMenu={menu && ((e) => {
           if (!(e.target as HTMLElement).closest("a[href]")) menu.onContextMenu(e);
         })}
@@ -448,8 +503,9 @@ export const TodoListItem = memo(function TodoListItem({
         }}
         className={cx(
           "group/item relative flex cursor-pointer gap-2 rounded-control px-2.5 py-2 transition-colors",
-          selected ? "bg-accent-tint/70" : "hover:bg-hover",
+          highlighted ? "bg-accent-tint/70" : "hover:bg-hover",
         )}
+        title={bulk?.error}
       >
         {onToggleReorganize && (
           <input
@@ -464,35 +520,30 @@ export const TodoListItem = memo(function TodoListItem({
             className="relative z-10 mt-0.5 size-4 shrink-0 cursor-pointer accent-accent"
           />
         )}
-        <button
-          type="button"
-          aria-label={open ? completeLabel : t("todos.reopen_todo")}
-          onClick={(e) => {
-            e.stopPropagation();
-            onToggleDone(todo, open);
-          }}
-          className={cx(
-            "touch-hit relative z-10 mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
-            !open
-              ? "border-accent-ink bg-accent-ink text-surface"
-              : "border-line-strong text-transparent hover:border-accent-ink hover:text-accent-ink",
-          )}
-        >
-          <Icon name="check" size={10} stroke={2.6} />
-        </button>
-        <button
-          type="button"
-          data-testid="todo-row-open"
-          aria-label={todo.title}
-          aria-current={selected ? "true" : undefined}
-          onClick={() => onSelect(todo.id)}
-          className="absolute inset-0 cursor-pointer rounded-[inherit] focus-visible:outline-2 focus-visible:outline-accent"
-        />
+        {bulk ? <BulkBox checked={bulk.selected} failed={Boolean(bulk.error)} className="mt-0.5" /> : (
+          <button
+            type="button"
+            aria-label={open ? completeLabel : t("todos.reopen_todo")}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleDone(todo, open);
+            }}
+            className={cx(
+              "touch-hit relative z-10 mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
+              !open
+                ? "border-accent-ink bg-accent-ink text-surface"
+                : cx(overdue ? "border-red" : "border-line-strong", "text-transparent hover:border-accent-ink hover:text-accent-ink"),
+            )}
+          >
+            <Icon name="check" size={10} stroke={2.6} />
+          </button>
+        )}
+        {openButton}
 
         <div className="min-w-0 flex-1">
           {/* Line 1: status dot + truncated title + compact right anchor */}
           <div className="flex min-w-0 items-center gap-1.5" data-testid="todo-slim-line1">
-            {open && <StatusMark state={dotState} size="sm" />}
+            {open && <StatusMark state={dotState} size="sm" label={!executionLabel} />}
             <span
               title={todo.title}
               className={cx(
@@ -506,6 +557,7 @@ export const TodoListItem = memo(function TodoListItem({
             </span>
             {view.ultracode && <UltraMark size={11} />}
             <span className="flex shrink-0 items-center gap-1.5 text-submeta text-ink-3 tabular-nums">
+              {executionLabel}
               {highPriority && (
                 <span
                   data-testid="todo-priority-subtle"
@@ -563,7 +615,7 @@ export const TodoListItem = memo(function TodoListItem({
                   {view.age}
                 </span>
               )}
-              {onMenu && (
+              {onMenu && !bulk && (
                 <button
                   type="button"
                   data-testid="todo-row-menu-btn"
@@ -593,6 +645,7 @@ export const TodoListItem = memo(function TodoListItem({
               {line2Budget.shown.map(renderLine2Badge)}
               {cue && (
                 <span
+                  id={completionDescription}
                   data-testid={cue.testId}
                   data-ask={cue.askOutcome}
                   title={cue.text}
@@ -620,18 +673,81 @@ export const TodoListItem = memo(function TodoListItem({
               )}
             </div>
           )}
+          {bulk?.error && <BulkError error={bulk.error} />}
         </div>
       </div>
     );
   }
 
+  // The default row (D-5, as Apple's Reminders): line 1 its tick ring (red while it is overdue), its title and the flag of
+  // high priority; line 2 only what is an exception (a state someone acts on, its due date, what its Agent asks or does),
+  // so a to-do nobody has to act on and with no date is one line. What line 2 leaves out (Not started, its Agents, its
+  // steps, who is responsible, not handed over yet) a screen reader still hears.
+  const due = todoDueText(todo);
+  const overdue = open && isOverdue(todo);
+  const high = todo.priority === "high" && !todo.done_at;
+  const remind = Boolean(todo.remind_at && !todo.reminded_at && !todo.done_at);
+  const stateShown = open && !parkedRow && (look.tone !== "off" || (status === "not_started" && todo.view?.reason === "rest"));
+  // bold where the row asks for the user: the sidebar's To-dos badge counts it, it needs them, its work is unread
+  const emphasis = open && (Boolean(view.owner) || dotState === "needs_you" || dotState === "unread");
+  const urgent = view.urgentLine && !parkedRow && todo.wait == null;
+  const seenAction = effectiveSection === "just_done" && seenCanFile(todo) && !todo.view?.seen && Boolean(onSeen);
+  const review = !todo.done_at && Boolean(reviewBadge(todo));
+  const dueWords = due && t(overdue ? "todos.was_due" : "todos.due", { when: due });
+  const statusLine = !parkedRow && (
+    <span key="state" className={stateShown ? "shrink-0 whitespace-nowrap" : "sr-only"} data-testid="todo-status-line">
+      <span className={cx("font-medium", TONE_CLASS[look.tone])} data-testid="todo-status">{steps?.label ?? view.supervisorLabel ?? look.label}</span>
+      <span className="sr-only">
+        {!todo.done_at && activeCount > 0 && <>·{t("todos.agent_count", { count: activeCount })}</>}
+        {steps?.after && <>·<span data-testid="todo-steps">{steps.after}</span></>}
+        {responsible && (
+          <>
+            ·
+            <span data-testid="todo-responsible" data-kind={responsible.kind} title={t("todos.responsible_label", { name: responsible.name })}>
+              {responsible.name}
+            </span>
+          </>
+        )}
+        {/* its steps were handed out: what is next once they are all closed, else nothing about handing it over */}
+        {!todo.done_at && activeCount === 0 && (steps?.tail !== undefined ? (
+          steps.tail && <span data-testid="todo-steps-next">· {steps.tail}</span>
+        ) : !responsible && !hasRestStatus ? (
+          <span>· {t("todos.not_handed")}</span>
+        ) : null)}
+      </span>
+    </span>
+  );
+  const parts = [
+    stateShown && statusLine,
+    (due || remind) && (
+      <span key="due" className="flex shrink-0 items-center gap-1">
+        {due && (
+          <span data-testid="todo-due" data-overdue={overdue || undefined} title={dueWords} className={cx("whitespace-nowrap tabular-nums", overdue && "text-red")}>
+            <span aria-hidden>{due}</span>
+            <span className="sr-only">{dueWords}</span>
+          </span>
+        )}
+        {remind && todo.remind_at && (
+          <span role="img" aria-label={t("todos.reminder_at", { when: formatDate(todo.remind_at, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) })} className="inline-flex">
+            <Icon name="bell" size={11} stroke={2} />
+          </span>
+        )}
+      </span>
+    ),
+    urgent && (
+      // what its Agent asks or does, else what it last reported; nobody on it (#3618) leads in the caution color
+      <span key="urgent" className="min-w-0 truncate" data-testid="todo-urgent" data-orphaned={view.orphaned || undefined}>
+        {view.urgentLead && <span className={cx("font-medium", view.orphaned ? "text-orange" : "text-ink-2")}>{view.urgentLead}</span>}
+        {view.urgentText}
+      </span>
+    ),
+  ].filter(Boolean);
+  const line2 = parts.length > 0 || seenAction || review;
+
   return (
     <div
       data-todo={todo.id}
-      onClick={(e) => {
-        if ((e.target as HTMLElement).closest("button, a, input, select, textarea, summary")) return;
-        onSelect(todo.id);
-      }}
+      onClick={onRowClick}
       // a right click on its PR link keeps the browser's menu (Copy link, open in a new tab)
       onContextMenu={menu && ((e) => {
         if (!(e.target as HTMLElement).closest("a[href]")) menu.onContextMenu(e);
@@ -641,9 +757,10 @@ export const TodoListItem = memo(function TodoListItem({
         menu?.onKeyDown(e);
       }}
       className={cx(
-        "group/item relative flex cursor-pointer gap-2.5 rounded-control p-2.5 transition-colors",
-        selected ? "bg-accent-tint/70" : "hover:bg-hover",
+        "group/item relative flex cursor-pointer gap-2.5 rounded-control px-2.5 pt-1.5 transition-colors",
+        highlighted ? "bg-accent/10" : "hover:bg-hover",
       )}
+      title={bulk?.error}
     >
       {/* Batch reorganize selection checkbox under todos_v2 (#14758) */}
       {onToggleReorganize && (
@@ -659,57 +776,80 @@ export const TodoListItem = memo(function TodoListItem({
           className="relative z-10 mt-0.5 size-4 shrink-0 cursor-pointer accent-accent"
         />
       )}
-      {/* Checkbox button: touch-hit makes the 16px circle a 44px target on touch, its own (no row underneath) */}
-      <button
-        type="button"
-        aria-label={open ? completeLabel : t("todos.reopen_todo")}
-        onClick={(e) => {
-          e.stopPropagation();
-          onToggleDone(todo, open);
-        }}
-        className={cx(
-          "touch-hit relative z-10 mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
-          !open
-            ? "border-accent-ink bg-accent-ink text-surface"
-            : "border-line-strong hover:border-accent-ink hover:text-accent-ink text-transparent",
-        )}
-      >
-        <Icon name="check" size={10} stroke={2.6} />
-      </button>
-      <button
-        type="button"
-        data-testid="todo-row-open"
-        aria-label={todo.title}
-        aria-current={selected ? "true" : undefined}
-        onClick={() => onSelect(todo.id)}
-        className="absolute inset-0 cursor-pointer rounded-[inherit] focus-visible:outline-2 focus-visible:outline-accent"
-      />
+      {/* Checkbox button: touch-hit makes the 16px circle a 44px target on touch, its own (no row underneath); its ring
+          is red while the to-do is overdue */}
+      {bulk ? <BulkBox checked={bulk.selected} failed={Boolean(bulk.error)} className="mt-0.5" /> : (
+        <button
+          type="button"
+          aria-label={open ? completeLabel : t("todos.reopen_todo")}
+          data-overdue={overdue || undefined}
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleDone(todo, open);
+          }}
+          className={cx(
+            "touch-hit relative z-10 mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
+            !open
+              ? "border-accent-ink bg-accent-ink text-surface"
+              : cx(overdue ? "border-red" : "border-line-strong", "text-transparent hover:border-accent-ink hover:text-accent-ink"),
+          )}
+        >
+          <Icon name="check" size={10} stroke={2.6} />
+        </button>
+      )}
+      {openButton}
 
-      {/* Body */}
-      <div className="min-w-0 flex-1">
-        <div className="flex items-baseline justify-between gap-2">
-          {view.ultracode || todo.kind === "concern" || view.owner || view.projectLabel ? (
-            <span className="flex min-w-0 items-center gap-1">
-              <span title={todo.title} className={cx("truncate text-[13.5px] font-semibold text-ink", !view.ultracode && !open && "text-ink-3 font-normal", !view.ultracode && strikesThrough(todo, open) && "line-through")} data-testid="todo-title">{todo.title}</span>
-              {view.ultracode && <UltraMark size={11} />}
-              {todo.kind === "concern" && <Tag><span data-testid="todo-concern">{t("todos.concern")}</span></Tag>}
-              {view.projectLabel && <Tag><span data-testid="todo-project-tag">{view.projectLabel}</span></Tag>}
-              {view.owner && <OwnerMark need={view.owner} />}
-            </span>
-          ) : (
-            <span title={todo.title} className={cx("truncate text-[13.5px] font-semibold text-ink", !open && "text-ink-3 font-normal", strikesThrough(todo, open) && "line-through")} data-testid="todo-title">
-              {todo.title}
+      {/* Body: a hairline under it, inset to the text, between this row and the next */}
+      <div className={cx("min-w-0 flex-1 border-b pb-1.5", highlighted ? "border-transparent" : "border-line")}>
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span
+            title={todo.title}
+            className={cx(
+              "min-w-0 truncate text-meta",
+              !view.ultracode && !open ? "text-ink-3" : "text-ink",
+              emphasis ? "font-semibold" : "font-normal",
+              !view.ultracode && strikesThrough(todo, open) && "line-through",
+            )}
+            data-testid="todo-title"
+          >
+            {todo.title}
+          </span>
+          {view.ultracode && <UltraMark size={11} />}
+          {todo.kind === "concern" && <Tag><span data-testid="todo-concern">{t("todos.concern")}</span></Tag>}
+          {view.projectLabel && <Tag><span data-testid="todo-project-tag">{view.projectLabel}</span></Tag>}
+          {view.owner && <OwnerMark need={view.owner} />}
+          {(thread || high) && (
+            <span className="ml-auto flex shrink-0 items-center gap-1.5 text-ink-3">
+              {thread && (
+                <span data-testid="todo-thread-mark" role="img" aria-label={t("todos.thread_mark")} title={threadLine(thread)} className="inline-flex">
+                  <Icon name="chat" size={12} stroke={2} />
+                </span>
+              )}
+              {high && (
+                <span data-testid="todo-priority-high" role="img" aria-label={t("todos.priority_high")} title={t("todos.priority_high")} className="inline-flex text-orange">
+                  <Icon name="flag" size={12} stroke={2} />
+                </span>
+              )}
             </span>
           )}
-          <span className="flex shrink-0 items-center gap-1.5 text-[11px] text-ink-3" data-testid="todo-age">
-            {thread && (
-              <span data-testid="todo-thread-mark" role="img" aria-label={t("todos.thread_mark")} title={threadLine(thread)} className="inline-flex">
-                <Icon name="chat" size={12} stroke={2} />
-              </span>
-            )}
-            {view.age}
-          </span>
         </div>
+
+        {/* Line 2: only the exceptions, each once; a row with none keeps its words for a screen reader only */}
+        <div className={line2 ? "mt-0.5 flex min-w-0 items-center gap-1.5 text-label text-ink-3" : "sr-only"} data-testid="todo-row-line2">
+          {!stateShown && statusLine}
+          {parts.flatMap((part, i) => (i === 0 ? [part] : [<span key={`dot${i}`} aria-hidden className="shrink-0">·</span>, part]))}
+          {seenAction && onSeen ? (
+            <span className="relative z-10 ml-auto flex shrink-0 items-center gap-1.5">
+              {!todo.done_at && <ReviewBadge todo={todo} />}
+              <SeenButton onClick={() => onSeen(todo.id)} />
+            </span>
+          ) : (
+            !todo.done_at && <ReviewBadge todo={todo} className="ml-auto" />
+          )}
+        </div>
+
+        {/* Why its last call failed while several were acted on at once */}
+        {bulk?.error && <BulkError error={bulk.error} />}
 
         {/* Surfaced blocker parent goal context under todos_v2 (#14661) */}
         {parentGoalTitle && (
@@ -754,95 +894,37 @@ export const TodoListItem = memo(function TodoListItem({
           </div>
         )}
 
-        {/* Status Line (parked rows collapse to title + concise TaskWaitInfo summary line) */}
-        {!parkedRow && (
-          <div className="mt-1 flex min-w-0 items-center gap-1.5 text-[12px]" data-testid="todo-status-line">
-            {open && <StatusMark state={dotState} size="sm" />}
-            <span className={cx("shrink-0 whitespace-nowrap font-medium", TONE_CLASS[look.tone])} data-testid="todo-status">{steps?.label ?? view.supervisorLabel ?? look.label}</span>
-            {!todo.done_at && activeCount > 0 && (
-              <>
-                <span className="text-ink-3">·</span>
-                <span className="text-ink-3">{t("todos.agent_count", { count: activeCount })}</span>
-              </>
-            )}
-            {steps?.after && (
-              <>
-                <span className="text-ink-3">·</span>
-                <span className="shrink-0 whitespace-nowrap text-ink-3" data-testid="todo-steps">{steps.after}</span>
-              </>
-            )}
-            {responsible && (
-              <>
-                <span className="text-ink-3">·</span>
-                <span
-                  data-testid="todo-responsible"
-                  data-kind={responsible.kind}
-                  title={t("todos.responsible_label", { name: responsible.name })}
-                  className="inline-flex min-w-0 items-center gap-1 truncate text-ink-2"
-                >
-                  <Icon name={responsible.kind === "person" ? "person" : "terminal"} size={11} stroke={2} className="shrink-0 text-ink-3" />
-                  <span className="truncate">{responsible.name}</span>
-                </span>
-              </>
-            )}
-            {/* its steps were handed out: what is next once they are all closed, else nothing about handing it over */}
-            {!todo.done_at && activeCount === 0 && (steps?.tail !== undefined ? (
-              steps.tail && <span className="truncate text-ink-3" data-testid="todo-steps-next">· {steps.tail}</span>
-            ) : !responsible && !hasRestStatus ? (
-              <span className="truncate text-ink-3">· {t("todos.not_handed")}</span>
-            ) : null)}
-            {(section ?? view.section) === "just_done" && seenCanFile(todo) && !todo.view?.seen && onSeen ? (
-              <span className="relative z-10 ml-auto flex shrink-0 items-center gap-1.5">
-                {!todo.done_at && <ReviewBadge todo={todo} />}
-                <SeenButton onClick={() => onSeen(todo.id)} />
-              </span>
-            ) : (
-              !todo.done_at && <ReviewBadge todo={todo} className="ml-auto" />
-            )}
-          </div>
-        )}
-
         {/* What it waits on from the user, with the one tap that answers it (#2056) */}
         <div className="relative z-10">
           <TodoAskLine todo={todo} className="mt-1" />
         </div>
 
-        {/* Due date, a reminder still to push, high priority (#1683) */}
-        <TodoPlanLine todo={todo} />
         {(todo.wait != null || parkedRow) && <div className="relative z-10 mt-1" data-testid={openPR ? "todo-pr-line" : undefined}><TaskWaitInfo todo={todo} merges={legacyMerges} /></div>}
 
         {/* Why its agent did not start, while it waits on the owner (DESIGN_SYSTEM 5.6: what failed, in red) */}
-        {failedOpen && <div className="mt-1 truncate text-[11.5px] text-red" data-testid="todo-start-failed">{t("todos.start_failed", { error: todo.start_error ?? "" })}</div>}
+        {failedOpen && <div className="mt-0.5 truncate text-submeta text-red" data-testid="todo-start-failed">{t("todos.start_failed", { error: todo.start_error ?? "" })}</div>}
 
         {/* Why it was cancelled, or why the legacy hub auto-closed it */}
         {isCancelled(todo) && cancellationReason(todo) && (
-          <div className="mt-1 truncate text-xs text-ink-3" data-testid="todo-cancelled-reason">{cancellationReason(todo)}</div>
+          <div className="mt-0.5 truncate text-xs text-ink-3" data-testid="todo-cancelled-reason">{cancellationReason(todo)}</div>
         )}
         {isAutoDone(todo) && todo.done_reason && (
-          <div className="mt-1 truncate text-[11.5px] text-ink-3">{todo.done_reason}</div>
+          <div className="mt-0.5 truncate text-submeta text-ink-3">{todo.done_reason}</div>
         )}
 
         {/* Where its finished work is held short of live */}
         {held && (
-          <div className="mt-1 truncate text-[11.5px] text-ink-3">
+          <div className="mt-0.5 truncate text-submeta text-ink-3">
             <span className="font-medium text-orange">{t(`todos.delivery_${held.state}`)}</span>
             {held.gate && <> · {t("todos.delivery_gate", { gate: held.gate })}</>}
             {held.unblock && ["user", "agent", "other", "supervisor"].includes(held.unblock) && <> · {t(`todos.unblock_${held.unblock}`)}</>}
           </div>
         )}
 
-        {/* Most Urgent Agent Line */}
-        {view.urgentLine && !parkedRow && todo.wait == null && (
-          <div className="mt-1 truncate text-[11.5px] text-ink-3" data-orphaned={view.orphaned || undefined}>
-            {view.urgentLead && <span className={cx("font-medium", view.orphaned ? "text-orange" : "text-attention")}>{view.urgentLead}</span>}
-            {view.urgentText}
-          </div>
-        )}
-
         {/* Shelved: one tap brings it back (#3156); nothing is deleted */}
         {section === "shelved" && onRestore && (
           <div className="relative z-10 mt-1.5" onClick={(e) => e.stopPropagation()}>
-            <Button tone="secondary" icon="undo" onClick={() => onRestore(todo.id)} className="h-7 text-[12px] whitespace-nowrap">
+            <Button tone="secondary" icon="undo" onClick={() => onRestore(todo.id)} className="h-7 text-label whitespace-nowrap">
               {t("todos.restore")}
             </Button>
           </div>
@@ -856,48 +938,27 @@ export const TodoListItem = memo(function TodoListItem({
  * capsule at the end of the status line, under the time (#6578), so the row is as tall as any other: its 20 px hang
  * over the 18 px line (the negative margin keeps them out of the line's height), and `touch-hit` gives a finger 44 px.
  * Its press stays its own and never opens the row. Supervised work and unaccepted deliveries get no such receipt. */
-function SeenButton({ onClick }: { onClick: () => void }) {
+function SeenButton({ onClick }: { onClick: () => void | Promise<void> }) {
+  const [pending, setPending] = useState(false);
   return (
     <button
       type="button"
       data-testid="todo-seen"
-      onClick={(e) => {
+      disabled={pending}
+      aria-busy={pending}
+      onClick={async (e) => {
         e.stopPropagation();
-        onClick();
+        setPending(true);
+        try {
+          await onClick();
+        } finally {
+          setPending(false);
+        }
       }}
       className="touch-hit -my-1 inline-flex h-5 shrink-0 items-center gap-1 rounded-full bg-surface px-2 text-[11.5px] font-medium whitespace-nowrap text-ink-2 shadow-btn transition-colors hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
     >
       <Icon name="check" size={11} stroke={2.2} />
       {t("todos.seen")}
     </button>
-  );
-}
-
-/** A to-do's due date, a reminder still to push and high priority under its status (#1683); nothing without them. */
-function TodoPlanLine({ todo }: { todo: Todo }) {
-  const due = todoDueText(todo);
-  const remind = Boolean(todo.remind_at && !todo.reminded_at && !todo.done_at);
-  const high = todo.priority === "high" && !todo.done_at;
-  if (!due && !remind && !high) return null;
-  const overdue = isOverdue(todo);
-  return (
-    <div className="mt-1 flex min-w-0 items-center gap-1.5 text-[11.5px] text-ink-3" data-testid="todo-plan-line">
-      {high && (
-        <span role="img" aria-label={t("todos.priority_high")} title={t("todos.priority_high")} className="inline-flex text-orange">
-          <Icon name="flag" size={12} stroke={2} />
-        </span>
-      )}
-      {due && (
-        <span className={cx("inline-flex min-w-0 items-center gap-1", overdue && "text-red")}>
-          <Icon name="calendar" size={12} stroke={2} />
-          <span className="truncate">{t(overdue ? "todos.was_due" : "todos.due", { when: due })}</span>
-        </span>
-      )}
-      {remind && todo.remind_at && (
-        <span role="img" aria-label={t("todos.reminder_at", { when: formatDate(todo.remind_at, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) })} className="inline-flex">
-          <Icon name="bell" size={12} stroke={2} />
-        </span>
-      )}
-    </div>
   );
 }

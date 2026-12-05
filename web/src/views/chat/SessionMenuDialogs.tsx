@@ -3,19 +3,22 @@
 // The menu that offers one starts the chunk when it opens (preloadSessionDialogs), so the click draws the dialog at once.
 import { useEffect, useState } from "react";
 import { isUntouchedStart } from "../../lib/agent-archives";
+import { agentId, sessionAgent } from "../../lib/agent-kind";
 import { api, enc, errorText, sessionPath } from "../../lib/api";
-import { herdrTabName, sessionCan, sessionTitle } from "../../lib/format";
 import { sessionEngineName } from "../../lib/engine-names";
+import { herdrTabName, sessionCan, sessionCanRename, sessionHasRenameTab, sessionHasRenameTitle, sessionTitle } from "../../lib/format";
 import { useHerdrTabName } from "../../lib/agents-display";
 import { renameBody } from "../../lib/session-actions";
 import { href, navigate } from "../../lib/router";
+import { askOnTheSide, SIDE_TEXT_MAX, sideParentOf } from "../../lib/side-chat";
+import { showSide } from "../../lib/side-panel";
 import { dropSession, getSession, refresh, refreshAssistant, upsertSession } from "../../lib/store";
 import type { Session } from "../../lib/types";
 import { Button, Dialog, toast } from "../../ui/atoms";
-import { t } from "../../i18n";
+import { currentLanguage, t } from "../../i18n";
 import { cleanupReady, KEEP, runCleanup, useAgentWorktree, WorktreeCleanup, type Cleanup } from "./SessionWorktreeCleanup";
 
-// "Rename": the terminal tab and the session's name (Claude's /rename), each only when changed (iOS RenameSessionAlert).
+// "Rename": edit the tab and session names the Agent supports, and submit only changes.
 export function RenameDialog({ session, open, onClose }: { session: Session; open: boolean; onClose: () => void }) {
   const [tab, setTab] = useState("");
   const [title, setTitle] = useState("");
@@ -28,11 +31,25 @@ export function RenameDialog({ session, open, onClose }: { session: Session; ope
     // only when it opens: a push while typing must not overwrite the field
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
-  const hasTab = !session.assistant && Boolean(session.slot_id);
+  const hasTab = sessionHasRenameTab(session);
+  const hasTitle = sessionHasRenameTitle(session);
   const unified = preferTab && Boolean(herdrTabName(session));
   // the tab is in the session's own engine: Orca's, Tern's, herdr's (#17053)
   const engine = sessionEngineName(session);
   const body = renameBody(session, tab, title, unified);
+  const agent = agentId(sessionAgent(session).agent);
+  let renameHint;
+  if (session.assistant) {
+    renameHint = t("chat-sessiondialogs.rename_hint_assistant");
+  } else if (sessionCan(session, "terminal")) {
+    if (hasTab && (!hasTitle || (unified && session.source_kind === "runtime"))) {
+      renameHint = t("chat-sessiondialogs.rename_hint_tab_only", { engine });
+    } else if (unified) {
+      renameHint = t("chat-sessiondialogs.rename_hint_unified", { engine });
+    } else if (hasTitle && session.source_kind !== "runtime") {
+      renameHint = t(agent === "codex" ? "chat-sessiondialogs.rename_hint_codex" : "chat-sessiondialogs.rename_hint_agent", { engine });
+    }
+  }
   const save = async () => {
     // the form submits on Enter while the field stays editable: a second Enter would rename (type /rename) twice
     if (busy) return;
@@ -54,7 +71,7 @@ export function RenameDialog({ session, open, onClose }: { session: Session; ope
   };
   return (
     <Dialog
-      open={open}
+      open={open && sessionCanRename(session)}
       onClose={onClose}
       title={t("chat-sessiondialogs.rename")}
       footer={
@@ -77,10 +94,9 @@ export function RenameDialog({ session, open, onClose }: { session: Session; ope
       >
         {unified ? <Field label={t("chat-sessiondialogs.name")} value={tab} onChange={setTab} autoFocus /> : <>
           {hasTab && <Field label={t("chat-sessiondialogs.tab_name", { engine })} value={tab} onChange={setTab} autoFocus />}
-          <Field label={t("chat-sessiondialogs.session_name")} value={title} onChange={setTitle} autoFocus={!hasTab} />
+          {hasTitle && <Field label={t("chat-sessiondialogs.session_name")} value={title} onChange={setTitle} autoFocus={!hasTab} />}
         </>}
-        {/* the agent's hint is about herdr's tab and Claude's /rename: a session without a terminal (a runtime's) has neither */}
-        {(session.assistant || sessionCan(session, "terminal")) && <p className="text-label leading-relaxed text-ink-3">{unified ? t("chat-sessiondialogs.rename_hint_unified", { engine }) : session.assistant ? t("chat-sessiondialogs.rename_hint_assistant") : t("chat-sessiondialogs.rename_hint_agent", { engine })}</p>}
+        {renameHint && <p className="text-label leading-relaxed text-ink-3">{renameHint}</p>}
         <button type="submit" hidden />
       </form>
     </Dialog>
@@ -154,6 +170,76 @@ function Field({ label, value, onChange, autoFocus }: { label: string; value: st
         className="h-9 rounded-control bg-surface px-3 text-meta text-ink shadow-btn outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)]"
       />
     </label>
+  );
+}
+
+// "Ask on the side…" (#19005, lib/side-chat.ts): a question to a side chat of this Agent session, which shares its
+// conversation, folder and tools and leaves it alone. Sending keeps the dialog (and the question) until the hub answers,
+// then opens the new side in the Side sessions panel; a refusal keeps the question to try again.
+export function SideChatDialog({ session, open, onClose }: { session: Session; open: boolean; onClose: () => void }) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (open) setText("");
+  }, [open]);
+  const question = text.trim();
+  const ask = async () => {
+    if (busy || !question) return;
+    setBusy(true);
+    try {
+      const res = await askOnTheSide(session, question, currentLanguage());
+      showSide(session.machine_id, sideParentOf(session), res.session_id);
+      if (res.send_error) toast(t("chat-sessiondialogs.side_not_sent", { error: res.send_error }), "error");
+      else toast(t("chat-sessiondialogs.side_started"), "ok");
+      onClose();
+    } catch (e) {
+      toast(t("chat-sessiondialogs.side_failed", { error: errorText(e) }), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Dialog
+      open={open}
+      onClose={onClose}
+      title={t("chat-sessiondialogs.side_title")}
+      footer={
+        <>
+          <Button tone="quiet" onClick={onClose}>
+            {t("common.cancel")}
+          </Button>
+          <Button tone="primary" busy={busy} disabled={!question} onClick={() => void ask()}>
+            {t("chat-sessiondialogs.side_ask")}
+          </Button>
+        </>
+      }
+    >
+      <form
+        className="flex flex-col gap-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void ask();
+        }}
+      >
+        <p className="text-label leading-relaxed text-ink-3">{t("chat-sessiondialogs.side_hint")}</p>
+        <textarea
+          value={text}
+          autoFocus
+          rows={4}
+          maxLength={SIDE_TEXT_MAX}
+          aria-label={t("chat-sessiondialogs.side_title")}
+          placeholder={t("chat-sessiondialogs.side_placeholder")}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+              e.preventDefault();
+              void ask();
+            }
+          }}
+          className="min-h-24 resize-y rounded-control bg-surface px-3 py-2 text-meta text-ink shadow-btn outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)]"
+        />
+      </form>
+    </Dialog>
   );
 }
 

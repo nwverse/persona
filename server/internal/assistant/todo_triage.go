@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -18,12 +19,13 @@ import (
 // second definition: it reads the to-dos and sessions as the apps get them (GET /api/v1/todos, the decorated session
 // lists) and passes the clients' shared cases (spec/fixtures/triage, todo_triage_test.go).
 
-// The SOP's sections, in the page's order: what the owner has to act on, the unfinished work, what just finished, then
-// the folded ones, Done last (#5707).
+// The SOP's sections, in the page's order: what the owner has to act on, the unfinished work, what just finished, what
+// finished and was seen but nobody closed (Check and close, #19378), then the folded ones, Done last (#5707).
 const (
 	triageWaiting   = "waiting"
 	triageWorking   = "working"
 	triageJustDone  = "just_done"
+	triageCheck     = "check"
 	triagePR        = "pr"
 	triageOther     = "other"
 	triageShelved   = "shelved"
@@ -31,7 +33,7 @@ const (
 	triageCancelled = "cancelled"
 )
 
-var triageSections = []string{triageWaiting, triageWorking, triagePR, triageOther, triageJustDone, triageShelved, triageDone, triageCancelled}
+var triageSections = []string{triageWaiting, triageWorking, triagePR, triageOther, triageJustDone, triageCheck, triageShelved, triageDone, triageCancelled}
 
 // The SOP's rules, by name.
 const (
@@ -115,15 +117,16 @@ func triageUsageLimit(s proto.Session, now time.Time) bool {
 		return false
 	}
 	reset := s.TurnErrorResetsAt
-	if reset == nil && s.Work != nil {
-		reset = s.Work.ResetsAt
+	if reset == nil && s.Work != nil && !s.Work.ResetsAt.IsZero() {
+		workReset := s.Work.ResetsAt
+		reset = &workReset
 	}
 	return reset == nil || !now.After(reset.Add(triageLimitGrace))
 }
 
 // triageInterrupted: cut off by a model error, not a usage limit (the web's interruptedAgent).
 func triageInterrupted(s proto.Session, now time.Time) bool {
-	if s.TurnError == "" || triageUsageLimit(s, now) {
+	if s.TurnError == "" || (s.Work != nil && s.Work.Deferred) || triageUsageLimit(s, now) {
 		return false
 	}
 	st := triageStateOf(s)
@@ -144,6 +147,7 @@ func triageAgentWaits(s proto.Session) bool {
 
 // triageStatus is the to-do's status as the apps work it out (the web's todoStatus): failed, done, needs_you,
 // interrupted, usage_limit, unread, working, waiting, follow_up, not_started.
+// The legacy triage runs only when todos_v2 is off; external runs are projected by todo/projection.
 func triageStatus(t Todo, look triageLookup, now time.Time) string {
 	if t.StartError != "" {
 		return "failed"
@@ -269,7 +273,7 @@ func later(a time.Time, b *time.Time) time.Time {
 
 // triageLastActivity is the last moment the to-do or any of its agents moved (the web's lastActivity); a restore from
 // Shelved counts as one.
-func triageLastActivity(t listedTodo, look triageLookup, restoredAt time.Time) time.Time {
+func triageLastActivity(t listedTodo, look triageLookup, restoredAt time.Time, todosV2 bool) time.Time {
 	last := later(t.UpdatedAt, &t.CreatedAt)
 	last = later(last, t.ReopenedAt)
 	last = later(last, t.DoneAt)
@@ -287,6 +291,9 @@ func triageLastActivity(t listedTodo, look triageLookup, restoredAt time.Time) t
 	}
 	if t.Ask != nil {
 		last = later(last, &t.Ask.AskedAt)
+	}
+	if todosV2 && t.ExternalRun != nil {
+		last = later(last, &t.ExternalRun.UpdatedAt)
 	}
 	last = later(last, &restoredAt)
 	for _, a := range triageAgents(t.Todo) {
@@ -332,7 +339,7 @@ func triageOpenPRs(t Todo, now time.Time) []TodoPRStatus {
 
 // openPRSnapshotState maps fresh open non-draft PR facts (or a non-draft target repo gate) to a snapshot status key.
 // Empty when no open non-draft PR applies.
-func openPRSnapshotState(prs []TodoPRStatus, gate *repoGate) string {
+func openPRSnapshotState(prs []TodoPRStatus, gate *assistantwire.RepoGate) string {
 	if len(prs) > 0 {
 		for _, p := range prs {
 			if p.Conflicts {
@@ -432,7 +439,8 @@ func triageShelvable(t Todo, now time.Time, loc *time.Location) bool {
 }
 
 // triageTodo places one to-do by the SOP's decision table, first match wins (docs/assistant/todo-status-sop.md). Seen
-// can file an unsupervised finished turn (#5707); a supervised or unaccepted delivery stays awaiting review (#5732).
+// can file an unsupervised finished turn (#5707), in Check and close and still open, never in Done (#19378); a supervised
+// or unaccepted delivery stays awaiting review (#5732).
 // restoredAt is a restore from Shelved (zero on the hub: restores are kept on each device); loc is the user's zone, for
 // a due day; superseded: a failed start whose row's work really finished (triageSupersededFailedStarts, #3713).
 func triageExecuting(t Todo, look triageLookup) bool {
@@ -454,7 +462,7 @@ func triageExecuting(t Todo, look triageLookup) bool {
 }
 
 func triageTodo(t listedTodo, look triageLookup, now, restoredAt time.Time, loc *time.Location, superseded bool) todoTriage {
-	last := triageLastActivity(t, look, restoredAt)
+	last := triageLastActivity(t, look, restoredAt, false)
 	status := triageStatus(t.Todo, look, now)
 	// Seen files an unsupervised finished turn (#5707), never a task that still needs its supervisor's acceptance (#5732).
 	// Explicit closure and acceptance are already Done; Seen does not move them through awaiting review.
@@ -513,10 +521,13 @@ func triageTodo(t listedTodo, look triageLookup, now, restoredAt time.Time, loc 
 		return at(triageJustDone, ruleFinishedUnseen)
 	case finished && (!seen(last) || acceptanceRequired):
 		return at(triageJustDone, ruleFinishedUnseen)
-	case finished && !concern: // seen since it last moved, and no PR waits on the owner (a concern is never Done open)
-		return at(triageDone, ruleSeen)
 	case triageShelvable(t.Todo, now, loc) && now.Sub(last) >= triageShelveAfter:
+		// rule 10 before 9a: a seen finished turn nobody closed shelves after 48 h without a move, as any task does
 		return at(triageShelved, ruleStale)
+	case finished && !concern:
+		// rule 9a: seen since it last moved, no PR waits on the owner, and nobody closed it, so it stays open for the
+		// owner to check and tick (#19378); an open concern waits for its report in Other open instead
+		return at(triageCheck, ruleSeen)
 	}
 	return at(triageOther, ruleRest)
 }

@@ -7,9 +7,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
+	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
+	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -42,15 +46,18 @@ type interactionAdmission struct {
 
 // fleetBook is what the manager keeps of it.
 type fleetBook struct {
-	mu           sync.Mutex
-	interactions map[string]*pending
-	admissions   map[string]*interactionAdmission
-	seen         map[[2]string]time.Time      // (machine, session) -> when the user last looked at it
-	seenLoaded   bool                         // seen holds the table's times (loadSeen succeeded once)
-	stateSince   map[[2]string]stateMark      // (machine, session) -> its state and when it entered it
-	stateListed  map[string]bool              // scratch ids for pruning stateSince, cleared and reused under mu
-	upstream     map[[2]string]upstreamStreak // (machine, session) -> consecutive no-work upstream 5xx turns (fleet_upstream.go)
-	notified     map[string]time.Time         // assistant conversation -> when it last pushed with notify_user
+	mu               sync.Mutex
+	interactions     map[string]*pending
+	admissions       map[string]*interactionAdmission
+	cardBurst        *cardburst.Tracker
+	seen             map[[2]string]time.Time            // (machine, session) -> when the user last looked at it
+	seenLoaded       bool                               // seen holds the table's times (loadSeen succeeded once)
+	engagement       map[[2]string]db.SessionEngagement // (machine, session) -> user opens & messages (#18806)
+	engagementLoaded bool                               // engagement holds the table's rows (loadEngagement succeeded once)
+	stateSince       map[[2]string]stateMark            // (machine, session) -> its state and when it entered it
+	stateListed      map[string]bool                    // scratch ids for pruning stateSince, cleared and reused under mu
+	upstream         map[[2]string]upstreamStreak       // (machine, session) -> consecutive no-work upstream 5xx turns (fleet_upstream.go)
+	notified         map[string]time.Time               // assistant conversation -> when it last pushed with notify_user
 	// reportSent: assistant conversation -> when a scheduled run or a task notice was sent into it (noteReportTurn):
 	// the turn it starts is pushed however short it is.
 	reportSent map[string]time.Time
@@ -76,6 +83,9 @@ type fleetBook struct {
 	// handoffBy: hand-off card id -> the approval that claimed it, with the device the hub vouched for (secret_handoff.go:
 	// only such an approval counts).
 	handoffBy map[string]handoffClaim
+	// handoffPush: hand-off card id -> where the hub said its push went (secret_handoff.go), so an expired hand-off
+	// can say whether the user's devices could have been alerted.
+	handoffPush map[string]handoffPushOutcome
 	// upgradeEvery / upgradeFor override screenUpgradeEvery / screenUpgradeFor (0: those; upgradeScreenCard). Tests
 	// shorten them on their own Service before any session list comes, so an upgrade loop another test left running
 	// never reads what this one writes (#4554).
@@ -110,6 +120,8 @@ type fleetBook struct {
 	// views and archViews: the arrays the views of each list and of its archived rows told apart are decided in
 	// (fleet_views.go), under sentMu.
 	views, archViews fleetcountadapt.Views
+	// spaces: the arrays the order of each list's spaces is worked out in (toldList), under sentMu.
+	spaces spaceorderadapt.Orders
 	// shown: the rows awaiting a reply of the list last told the hub for each machine, decorated (the reminders of
 	// agents awaiting a reply read them instead of decorating every list each minute, agents_reply.go).
 	shownMu sync.Mutex
@@ -135,6 +147,9 @@ type fleetBook struct {
 	subagents             map[[2]string]subagentLink
 	subagentsChecked      map[string]map[string]struct{} // machine -> checked sessionIDs
 	subagentsByTask       map[string][2]string
+	// hideAgentIntro packs (generation << 2) | state (0=unloaded, 1=off, 2=on) for lock-free reads (#19545).
+	hideAgentIntro   atomic.Uint64
+	hideAgentIntroAt atomic.Int64
 
 	// rep is the last snapshot's parts the session lists show (fleetTakeSnapshot).
 	rep fleetReport
@@ -143,8 +158,16 @@ type fleetBook struct {
 	mutes   *Pins
 	// mutes are the hub's, as fleet.mutes handed them over last (nil: not yet).
 
+	pinsMu sync.Mutex
+	pins   *assistantwire.Pins
+	// pins are the hub's, as fleet.pins handed them over last (nil: not yet).
+
 	askMu sync.Mutex
 	asked map[string]*askedOne // the assistant's own questions and cards on the phone (by interaction id)
+	// preparedEnded: when each prepared approval's card last left the pending map (under mu). A snapshot taken before
+	// the owner answered can still list the card; within askAgainAfter it must not put the answered card back
+	// (reconcilePhoneAsks, #21671).
+	preparedEnded map[string]time.Time
 
 	// reanswered: the "Change answer" messages sent to agents, by interaction and answers (fleet_delegate.go): each goes once.
 	reanswered map[string]bool
@@ -162,6 +185,7 @@ type fleetBook struct {
 	follows  map[[2]string]bool // the conversations the channels follow (fleet_follow.go)
 	// unsettled: follows the devices did not take (fleet_follow.go): the next follow asks them again
 	unsettled map[[2]string]bool
+	mcpOps    mcpdedup.Deduper
 }
 
 // fleetReport is what the session lists are decorated with from the assistant's snapshot.
@@ -336,6 +360,40 @@ func (g guardedStore) SeenTimes(ctx context.Context) (out map[[2]string]time.Tim
 	return g.st.SeenTimes(ctx)
 }
 
+// sessionEngagementStore is the optional durable backing for session engagement tracking (#18806).
+type sessionEngagementStore interface {
+	RecordSessionOpened(ctx context.Context, machine, session string, at time.Time, openEMA float64) error
+	RecordSessionUserMessage(ctx context.Context, machine, session string, at time.Time) error
+	SessionEngagements(ctx context.Context) (map[[2]string]db.SessionEngagement, error)
+}
+
+func (g guardedStore) RecordSessionOpened(ctx context.Context, machine, session string, at time.Time, openEMA float64) (err error) {
+	defer guard(&err)
+	st, ok := g.st.(sessionEngagementStore)
+	if !ok {
+		return errNoTable
+	}
+	return st.RecordSessionOpened(ctx, machine, session, at, openEMA)
+}
+
+func (g guardedStore) RecordSessionUserMessage(ctx context.Context, machine, session string, at time.Time) (err error) {
+	defer guard(&err)
+	st, ok := g.st.(sessionEngagementStore)
+	if !ok {
+		return errNoTable
+	}
+	return st.RecordSessionUserMessage(ctx, machine, session, at)
+}
+
+func (g guardedStore) SessionEngagements(ctx context.Context) (out map[[2]string]db.SessionEngagement, err error) {
+	defer guard(&err)
+	st, ok := g.st.(sessionEngagementStore)
+	if !ok {
+		return nil, errNoTable
+	}
+	return st.SessionEngagements(ctx)
+}
+
 // fleetOn: the manager carries the machines (its process has the devices; unit tests without them have no fleet).
 func (s *Service) fleetOn() bool { return s.devs != nil }
 
@@ -357,6 +415,7 @@ func (s *Service) fleetStart(ctx context.Context) {
 		go s.liveLoop(ctx)
 	})
 	s.loadSeen(once)
+	s.loadEngagement(once)
 }
 
 // ---- the states (docs/protocol/agent-states.md) ----
@@ -376,7 +435,7 @@ func agentState(sess proto.Session, seenAt time.Time) string {
 		return proto.StateWorking
 	case proto.StatusDone:
 		// The transcript stops changing when the turn ends, so updated_at is when it finished.
-		if !seenAt.IsZero() && !seenAt.Before(sess.UpdatedAt.Add(-2*time.Second)) {
+		if seenFinishedTurn(sess.UpdatedAt, seenAt) {
 			return proto.StateIdle
 		}
 		return proto.StateUnread
@@ -386,6 +445,25 @@ func agentState(sess proto.Session, seenAt time.Time) string {
 		return proto.StateOffline
 	}
 	return proto.StateUnknown
+}
+
+func seenFinishedTurn(updated, seen time.Time) bool {
+	return !seen.IsZero() && !seen.Before(updated.Add(-2*time.Second))
+}
+
+// A pending card can outlive its turn. Inspect the node's reply before the primary
+// needs-you state masks its turn error. A blocked tool may still carry earlier text.
+func (s *Service) pendingUnseenResult(sess *proto.Session, quiet map[string]quietMark) bool {
+	if sess.PendingInteractions == 0 || sess.Status != proto.StatusDone || sess.UpdatedAt.IsZero() ||
+		seenFinishedTurn(sess.UpdatedAt, sess.SeenAt) || sess.Starting || sess.StartError != "" ||
+		sess.StartErrorCode != "" || sess.TurnErrorCode != "" || strings.TrimSpace(assistantwire.FinishedText(*sess)) == "" {
+		return false
+	}
+	if mark, ok := quiet[sess.SessionID]; ok && mark.holds(*sess) {
+		return false
+	}
+	return assistantwire.NormalFinish(*sess) && backgroundState(proto.StateUnread, *sess) == proto.StateUnread &&
+		!(sess.Assistant && s.quietRuns.holds(*sess))
 }
 
 // backgroundState is an agent's state once its background work counts (#2228): a Claude whose turn ended while its
@@ -426,7 +504,7 @@ func backgroundStalledShellOnly(sess proto.Session) bool {
 	if sess.BackgroundStalledSince == 0 || len(sess.Background) == 0 || backgroundIsWork(sess) {
 		return false
 	}
-	return !slices.ContainsFunc(sess.Background, func(t proto.BackgroundTask) bool { return t.Kind != "shell" })
+	return !slices.ContainsFunc(sess.Background, func(t proto.BackgroundTask) bool { return t.Kind != proto.BackgroundTaskKindShell })
 }
 
 // stateWithBackground is backgroundState, and whether the background work is all that makes it working
@@ -447,13 +525,18 @@ func turnError(sess proto.Session) (text, kind string) {
 	return latestTurnError(sess)
 }
 
-// latestTurnError is turnError whatever sess's state now: the node's word, else its last words when they are the error.
+// latestTurnError is turnError whatever sess's state now: the node's word (including a structured kind even without
+// error prose), else its last words when they are the error.
 func latestTurnError(sess proto.Session) (text, kind string) {
+	kind = strings.TrimSpace(sess.TurnErrorKind)
 	if text := strings.TrimSpace(sess.TurnError); text != "" {
-		return text, sess.TurnErrorKind
+		return text, kind
 	}
 	if text := strings.TrimSpace(sess.LastText); assistantwire.CutOff(text) {
-		return text, ""
+		return text, kind
+	}
+	if kind != "" {
+		return "", kind
 	}
 	return "", ""
 }
@@ -505,14 +588,14 @@ var fallbackModelMissing = lazyre.New(`(?i)\b404\b|\bmodel_not_found\b`)
 // sessionTurnErrorCode uses the active refusal fallback only for a model-route failure. A notice in another
 // session, or a fallback the runtime has since cleared, cannot change the meaning of an ordinary model error.
 func sessionTurnErrorCode(c proto.Session) string {
-	if c.TurnError == "" {
+	if c.TurnError == "" && c.TurnErrorCode != proto.TurnErrorRateLimited {
 		return ""
 	}
 	code := turnErrorCode(c.TurnError)
 	if proto.UnrecoverableTurnErrorCode(c.TurnError) != "" {
 		return code
 	}
-	if c.TurnErrorKind == proto.TurnErrorUsageLimit {
+	if c.TurnErrorKind == proto.TurnErrorUsageLimit || code == "" && c.TurnErrorCode == proto.TurnErrorRateLimited {
 		return proto.TurnErrorRateLimited
 	}
 	if f := c.ModelFallback; f != nil && f.Subtype == "model_refusal_fallback" && f.FallbackModel != "" {
@@ -619,7 +702,9 @@ func backgroundIsWork(sess proto.Session) bool {
 			return true
 		}
 	}
-	return slices.ContainsFunc(sess.Background, func(t proto.BackgroundTask) bool { return t.Kind == "agent" || t.Kind == "workflow" })
+	return slices.ContainsFunc(sess.Background, func(t proto.BackgroundTask) bool {
+		return t.Kind == proto.BackgroundTaskKindAgent || t.Kind == proto.BackgroundTaskKindWorkflow
+	})
 }
 
 func backgroundRunning(sess proto.Session) bool {

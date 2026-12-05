@@ -84,6 +84,13 @@ A correct worktree creation result and a successful Agent reply do not prove tha
   went into `rev`, and every answer was refused once the phone had opened the terminal (#5265). Claude Code also redraws its dialogs differently between builds (2.1.322 puts a `│` before each row of
   the command, as before the warning). Check a parser change against real captures at several widths (120, 100, 57, 40) and a few seconds apart. Capture them from a throwaway `claude` in a private pty
   with a VT emulator (pyte), with no Persona hooks and outside herdr: no card reaches anyone's phone, and the screen can be resized at will.
+- A dialog can be taller than the 40 rows it is read from (a long command), and Claude Code clips one taller than the pane itself ("↑ 18 more
+  lines"): the read starts inside the command's box, and its closing dashed rule is the first one in view. Taken for an opening rule, it made the
+  command's rows the warning (not in `rev`) and the countdown a command row (in `rev`): every answer was refused for 3 weeks, and without a
+  countdown another command with the same description passed for this one (#23309). Test a parser change on reads cut at the top too, and
+  test both directions: what moves by itself keeps `rev`, and every row of what is asked (each command row in view, the question, the
+  options) changes it. A test that only checks the first can pass on a parser that compares nothing. The hub keeps every card's screen
+  (`interactions.payload`), and a chain of `prompt_changed` lines in its log with the same question is the sign to look for.
 
 ## Orca's screen read lifts the input box's text out of the rows (#17042)
 
@@ -96,6 +103,18 @@ own emulator skips dim cells for its internal "typed text" checks; no method on 
 what an engine's read returns against a real Agent on an isolated runtime (its own HOME and profile, a throwaway repo,
 a stand-in Messages API) before trusting a plain-text rule, and capture the empty box, a typed draft and the grey
 suggestion separately.
+
+When colors are out of reach, behaviour can still tell: Claude's suggestion gives way to a typed character and a draft
+keeps its text, so one sentinel typed and erased tells them apart (the box probe, [orca.md](../integrations/orca.md),
+"The box probe (#17042)"). A probe that types must check every step before the next and never erase on a guess: the
+box read twice before typing, the sentinel erased only when the box shows exactly the expected change, the box read
+again after. Claude Code shows its suggestion only from the second assistant reply on (`early_conversation`), so a
+stand-in API needs two turns before one appears; its request's last message starts `[SUGGESTION MODE`.
+
+Clearing a draft has the same trap one level down: ctrl+k and ctrl+u clear one row of Claude's box, not the draft, so
+a wrapped line or pasted lines keep their other rows. Offer a clear only for a draft the read shows on one row (Orca's
+draft gives each row, a wrapped one's too, a line of its own), and confirm the box empty or showing only the suggestion
+before typing after it (#19340, [orca.md](../integrations/orca.md), "Clearing a draft (#19340)").
 
 ## Orca's schema is not its behavior: fences, folders and tab names (#17043)
 
@@ -124,3 +143,15 @@ Codex can draw an empty input box before its folder-trust dialog arrives. A take
 ## A daemonized tmux server cuts a process off from whoever started it (#10058)
 
 `tmux new-session` forks a server that daemonizes: its panes descend from init, not from the process that ran tmux. The node tells the assistant's MCP server and hooks from an Agent's by their ancestry (`mcpAssistantOf`), so interactive Claude Code in such a pane got an Agent's four tools in the main conversation. Run the server in the foreground as a child (`tmux -D`, tmux 3.2 or later), create the session detached with `-N` (without it, a `new-session` that comes before the server listens starts a daemon of its own, and `tmux -D` then finds a server there, acts as a client and exits with "open terminal failed: not a terminal": 1 start in 4 in tests), and set `destroy-unattached` only once a client is attached (a detached session goes at once otherwise). tmux also sets the pane's `PWD` to the `-c` folder as written, and Claude Code takes its working directory from `PWD`: a symlinked home's other spelling became a second working directory. Give the pane the `PWD` the print-mode process gets; `exec.Cmd` with no `Env` adds `PWD=Dir` the same way.
+
+## A stopped Agent's terminal can hold someone else's conversation (#22965)
+
+The pane the node recorded for a stopped Agent is not proof of what runs there now. In one case Persona's restart for
+Allow All resumed the same session id on a signed-out launcher; that Claude exited, and a new conversation was started
+by hand in the same pane under another profile. The node correctly refused Stop and Close, but its refusal named
+nothing, so the user could neither tell what was there nor close it from the phone. A refusal on a terminal should say
+what it holds (another conversation, a program, an idle shell) and, where the node can fingerprint exactly that, offer a
+confirmed close that rechecks the fingerprint (`node/close_occupant.go`). Treat a pane's conversation as "the same" only
+by its own process's `sessions/<pid>.json`, never by the engine's report alone: herdr keeps the last reported session.
+Every pane close stays in a function listed in `terminal_guard_test.go`'s `paneClosers`; a helper that decides
+(refuse, quit first, already gone) and leaves the close to the listed caller needs no new entry.

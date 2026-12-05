@@ -2,8 +2,6 @@ package db
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +21,11 @@ import (
 
 // TestMain runs the tests on a database of their own (dbtest, #583): other runs on the same machine do not touch it.
 func TestMain(m *testing.M) { os.Exit(dbtest.Main(m)) }
+
+// The external test fixture binds the same machine as the assistant without adding a DB import cycle.
+var testTodoState TodoStateMachine
+
+func SetTestTodoStateMachine(machine TodoStateMachine) { testTodoState = machine }
 
 // open connects to PERSONA_TEST_DATABASE_URL (a throwaway database; scripts/test/test-server.sh creates it on the hub machine)
 // and wipes every table so each test starts clean.
@@ -46,6 +49,7 @@ func connectTestDB(t testing.TB) *DB {
 	if err != nil {
 		t.Fatal(err)
 	}
+	d.UseTodoState(testTodoState)
 	t.Cleanup(d.Close)
 	return d
 }
@@ -85,9 +89,7 @@ func migratedDatabase(t *testing.T, sets Sets) string {
 		templates.dbs[sets] = tpl
 	}
 	templates.Unlock()
-	b := make([]byte, 4)
-	_, _ = rand.Read(b)
-	name := "persona_split_t_" + hex.EncodeToString(b)
+	name := dbtest.Scratch(base) // under the run's name: swept with it when the run is killed (#18958)
 	url, err := dbtest.Clone(ctx, base, tpl, name)
 	if err != nil {
 		t.Fatal(err)
@@ -857,6 +859,62 @@ func TestNodeSessions(t *testing.T) {
 	}
 }
 
+func TestNodeSessionPartialPutPreservesLaunchMetadata(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	const machine, id = "machine-1", "conv-1"
+	start := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	put := func(state NodeSession) {
+		t.Helper()
+		if err := d.PutNodeSession(ctx, machine, id, state); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() NodeSession {
+		t.Helper()
+		rows, err := d.NodeSessions(ctx, machine)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows[id]
+	}
+
+	put(NodeSession{Pane: "pane-1", Launcher: "codex", Cwd: "/path/to/assistant", StartedAt: start})
+	put(NodeSession{Tasks: []string{"watch a build"}, UltracodeProcess: json.RawMessage(`{}`)})
+	row := read()
+	if row.Cwd != "/path/to/assistant" || row.Launcher != "codex" || !row.StartedAt.Equal(start) {
+		t.Fatalf("partial put changed launch metadata: %+v", row)
+	}
+	if row.Pane != "" || !slices.Equal(row.Tasks, []string{"watch a build"}) {
+		t.Fatalf("partial put did not clear pane and set tasks: %+v", row)
+	}
+
+	nextStart := start.Add(time.Minute)
+	put(NodeSession{Pane: "pane-2", Launcher: "claude", Cwd: "/path/to/project", StartedAt: nextStart})
+	row = read()
+	if row.Cwd != "/path/to/project" || row.Launcher != "claude" || !row.StartedAt.Equal(nextStart) ||
+		row.Pane != "pane-2" || len(row.Tasks) != 0 {
+		t.Fatalf("explicit replacement did not take effect: %+v", row)
+	}
+}
+
+func TestNodeSessionPartialPutKeepsLegacyStartUnknown(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	const machine, id = "machine-1", "conv-1"
+	observation := NodeSession{UltracodeProcess: json.RawMessage(`{}`)}
+	for range 2 {
+		if err := d.PutNodeSession(ctx, machine, id, observation); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := d.NodeSessions(ctx, machine)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row, ok := rows[id]; !ok || !row.StartedAt.IsZero() {
+			t.Fatalf("observation's start should still be unknown: %+v", rows)
+		}
+	}
+}
+
 func TestNodeSessionLaunchProvenance(t *testing.T) {
 	d, ctx := open(t), t.Context()
 	const machine = "server"
@@ -1020,6 +1078,24 @@ func TestNodeSessionsModelRow(t *testing.T) {
 	wo, ok := got["without"]
 	if !ok || wo.Launcher != "claude" || wo.Model != "" || wo.ModelFingerprint != "" || wo.ModelEffort != "" || wo.AppMode != "" || wo.AppEffort != "" {
 		t.Fatalf("without = %+v, %v", wo, ok)
+	}
+}
+
+func TestNodeSessionClearTitleRoundTrip(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	initial := NodeSession{Launcher: "claude", Cwd: "/work", InheritedTitle: "My Agent"}
+	if err := d.PutNodeSession(ctx, "computer", "session", initial); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PutNodeSession(ctx, "computer", "session", NodeSession{AppMode: "plan"}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := d.NodeSessions(ctx, "computer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rows["session"].InheritedTitle; got != initial.InheritedTitle {
+		t.Fatalf("got title %q, want %q", got, initial.InheritedTitle)
 	}
 }
 
@@ -1606,6 +1682,79 @@ func TestInteractionLaterOccurrenceReplacesTerminalRow(t *testing.T) {
 	}
 }
 
+// Who answered a card (#22663): kept once, on the occurrence named, whether the finishing write came first or not;
+// never on a card something else ended; cleared when a later occurrence takes the id; read back by every history reader.
+func TestInteractionAnswerer(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	at := time.Unix(2000, 0).UTC()
+	web := CardAnswerer{Kind: AnsweredOnDevice, DeviceID: "dev_web", Device: "Work browser", Platform: "web", Role: "full", Owner: true}
+	for _, id := range []string{"ix_answered", "ix_finished_first", "ix_expired"} {
+		if err := d.InsertInteraction(ctx, proto.Interaction{ID: id, MachineID: "m1", SessionID: "s1", Kind: proto.IxPermission, CreatedAt: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := at.Add(time.Second)
+	if err := d.RecordInteractionAnswerer(ctx, "ix_answered", &other, web); err != nil {
+		t.Fatal(err)
+	}
+	if rec, _ := d.InteractionRecord(ctx, "ix_answered"); rec == nil || rec.AnsweredVia != nil {
+		t.Fatalf("kept on another occurrence: %+v", rec)
+	}
+	if err := d.RecordInteractionAnswerer(ctx, "ix_answered", &at, web); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RecordInteractionAnswerer(ctx, "ix_answered", &at, CardAnswerer{Kind: AnsweredWithToken}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.FinishInteraction(WithEndedBy(ctx, EndedByDevice), "ix_answered", "resolved", &proto.Resolution{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.FinishInteraction(WithEndedBy(ctx, EndedByDevice), "ix_finished_first", "resolved", &proto.Resolution{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RecordInteractionAnswerer(ctx, "ix_finished_first", nil, CardAnswerer{Kind: AnsweredInChannel, Channel: "lark"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.FinishInteraction(WithEndedBy(ctx, EndedByExpired), "ix_expired", "expired", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RecordInteractionAnswerer(ctx, "ix_expired", nil, web); err != nil {
+		t.Fatal(err)
+	}
+
+	recs, err := d.Interactions(ctx, "m1", "s1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := d.InteractionsPage(ctx, InteractionQuery{Machine: "m1", Session: "s1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, rows := range map[string][]InteractionRecord{"Interactions": recs, "InteractionsPage": page.Records} {
+		got := map[string]InteractionRecord{}
+		for _, r := range rows {
+			got[r.Interaction.ID] = r
+		}
+		if r := got["ix_answered"]; r.EndedBy != EndedByDevice || r.AnsweredVia == nil || *r.AnsweredVia != web {
+			t.Fatalf("%s: answered: %q %+v", name, r.EndedBy, r.AnsweredVia)
+		}
+		if r := got["ix_finished_first"]; r.AnsweredVia == nil || r.AnsweredVia.Channel != "lark" {
+			t.Fatalf("%s: finished before its answerer was kept: %+v", name, r.AnsweredVia)
+		}
+		if r := got["ix_expired"]; r.EndedBy != EndedByExpired || r.AnsweredVia != nil {
+			t.Fatalf("%s: expired: %q %+v", name, r.EndedBy, r.AnsweredVia)
+		}
+	}
+
+	later := proto.Interaction{ID: "ix_answered", MachineID: "m1", SessionID: "s1", Kind: proto.IxPermission, CreatedAt: at.Add(time.Minute)}
+	if err := d.InsertInteraction(ctx, later); err != nil {
+		t.Fatal(err)
+	}
+	if rec, _ := d.InteractionRecord(ctx, "ix_answered"); rec == nil || rec.Status != "pending" || rec.EndedBy != "" || rec.AnsweredVia != nil {
+		t.Fatalf("a later occurrence kept the earlier answerer: %+v", rec)
+	}
+}
+
 // Each combination of filters returns the same rows the single OR statement did: newest first, limited, and a
 // session alone matches that session id on every machine.
 // LateAnswer records answers given after a card expired: one question at a time, added up, the status kept; a card
@@ -1813,7 +1962,7 @@ func TestInteractionsNotCached(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer one.Close()
-	d = &DB{pool: one}
+	d = &DB{pool: wrapPool(one)}
 	for range 7 {
 		if _, err := d.Interactions(ctx, "m1", "", 10); err != nil {
 			t.Fatal(err)

@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -165,17 +166,26 @@ func (c *conversation) message(task string, recent []prompts.VoiceLine) string {
 	return prompts.RenderVoiceDelegated(prompts.VoiceDelegated{Lang: l, Task: task, History: recent})
 }
 
-// cardsWaiting says whether a card of one of kinds waits in the bound conversation (false when the hub cannot say).
-func (c *conversation) cardsWaiting(ctx context.Context, kinds ...string) bool {
+// waitingCards returns pending interactions of kinds in the bound conversation (nil when the hub cannot say).
+func (c *conversation) waitingCards(ctx context.Context, kinds ...string) []proto.Interaction {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	ixs, err := c.pl.hub.interactions(ctx)
 	if err != nil {
-		return false
+		return nil
 	}
-	return slices.ContainsFunc(ixs, func(ix proto.Interaction) bool {
-		return ix.MachineID == c.target.MachineID && ix.SessionID == c.target.SessionID && slices.Contains(kinds, ix.Kind)
-	})
+	var out []proto.Interaction
+	for _, ix := range ixs {
+		if ix.MachineID == c.target.MachineID && ix.SessionID == c.target.SessionID && slices.Contains(kinds, ix.Kind) {
+			out = append(out, ix)
+		}
+	}
+	return out
+}
+
+// cardsWaiting says whether a card of one of kinds waits in the bound conversation (false when the hub cannot say).
+func (c *conversation) cardsWaiting(ctx context.Context, kinds ...string) bool {
+	return len(c.waitingCards(ctx, kinds...)) > 0
 }
 
 // sendFail is why a run was not sent: its run frame's state and code, the hub's words, a 409's details; prompt is
@@ -258,11 +268,22 @@ func (t *tracker) sendBound(r *voiceRun, opts sendOpts, approval bool) {
 			}
 		}()
 		ctx := c.ctx
-		if approval && channel.IsApprovalWord(r.task) && c.cardsWaiting(ctx, approvalCards...) {
-			c.logf("run %s: only an approval word while a card waits: not sent", r.ID)
-			r.State = "" // a resend's run was refused already: the app is told it is now on_screen
-			t.notSent(r, sendFail{state: runRefused, code: "on_screen", prompt: "on_screen"})
-			return
+		if approval && channel.IsApprovalWord(r.task) {
+			if waiting := c.waitingCards(ctx, approvalCards...); len(waiting) > 0 {
+				c.logf("run %s: only an approval word while a card waits: not sent", r.ID)
+				r.State = "" // a resend's run was refused already: the app is told it is now on_screen
+				if slices.ContainsFunc(waiting, requiresScreenConfirm) {
+					t.notSent(r, sendFail{
+						state:  runRefused,
+						code:   "on_screen",
+						reason: i18n.T(c.language(), "voice-session.outbound_approval_on_screen"),
+						prompt: "failed",
+					})
+					return
+				}
+				t.notSent(r, sendFail{state: runRefused, code: "on_screen", prompt: "on_screen"})
+				return
+			}
 		}
 		r.Code, r.Message, r.Draft, r.Clearable, r.resendable = "", "", "", "", false
 		r.State = "" // a resend is sending again
@@ -273,6 +294,9 @@ func (t *tracker) sendBound(r *voiceRun, opts sendOpts, approval bool) {
 				return
 			}
 			f := boundFailure(err)
+			if f.reason != "" {
+				f.reason, _ = localizeVoiceHubError(c.language(), f.reason)
+			}
 			if f.prompt == "dialog_open" {
 				f.plan = c.cardsWaiting(ctx, proto.IxPlan)
 			}
@@ -314,14 +338,18 @@ func (t *tracker) sendTo(ctx context.Context, r *voiceRun, opts sendOpts) error 
 	if sess != nil {
 		r.rev = sess.Rev
 	}
+	watch := r.Base
 	if r.Base == 0 {
-		base, err := hub.lastSeq(ctx, r.MachineID, r.SessionID)
+		base, tail, history, committed, err := hub.lastBase(ctx, r.MachineID, r.SessionID)
 		if err != nil {
 			t.c.logf("run %s: the conversation's last line: %s (its message is found from the start)", r.ID, hubOutcome(err))
 		}
-		r.Base = base
+		r.Base, r.BaseHistory, watch = base, history, tail
+		if committed && len(r.MsgIDs) > 0 {
+			r.Probe = ""
+		}
 	}
-	t.link.watch(key, r.Base)
+	t.link.watch(key, watch)
 	sctx, cancel := context.WithTimeout(ctx, sendTimeout(sess))
 	defer cancel()
 	err := t.sendLogged(sctx, r, opts)

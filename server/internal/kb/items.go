@@ -41,15 +41,25 @@ func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...st
 	for _, w := range items {
 		it := ItemFromWire(w)
 		it.Source = source
-		if it.Kind == KindDoc && sel != nil && !sel.DocSelected(ret, DocFacts{Source: source, ID: it.ID, Signals: it.Signals}) {
-			continue
-		}
 		old, ok := e.Store.Item(it.Kind, it.ID)
 		if it.CanonicalKey != "" {
 			// The same content from several sources (the Lark user sync's bindings, the Lark gateway): one item, kept
 			// under the ID and owner it was first stored with (items_canonical.go).
 			if !ok {
 				old, ok = aligned.find(e.Store, &it)
+			}
+			if it.Kind == KindDoc && sel != nil {
+				if x := sel.Item(source, ItemDoc, it.ID); x != nil && !x.Read {
+					continue
+				}
+				checkSource, checkID, checkSignals := source, it.ID, it.Signals
+				if ok {
+					checkSource, checkID = e.itemSource(old), old.ID
+					checkSignals = kbwire.CanonicalSignals(append(slices.Clone(old.Signals), it.Signals...))
+				}
+				if !sel.DocSelected(ret, DocFacts{Source: checkSource, ID: checkID, Signals: checkSignals}) {
+					continue
+				}
 			}
 			if ok {
 				merged, err := e.mergeCanonical(old, &it, source)
@@ -69,6 +79,9 @@ func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...st
 				return err
 			}
 			aligned.add(&it)
+			continue
+		}
+		if it.Kind == KindDoc && sel != nil && !sel.DocSelected(ret, DocFacts{Source: source, ID: it.ID, Signals: it.Signals}) {
 			continue
 		}
 		if ok {
@@ -126,6 +139,60 @@ func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...st
 		_ = e.Store.PutItem(it)
 	}
 	return nil
+}
+
+// BodylessItems returns stored items of kinds that carry a URL but have no body content yet (Content and BodyHash are
+// both empty), excluding items owned by excludeSource (when non-empty) and items marked read=false by the selection.
+// Unlike List, untitled stubs (such as link stubs written by noteDoc) are included. Results are ordered newest first
+// (At, falling back to Seen) and capped at limit.
+func (e *Engine) BodylessItems(kinds []string, excludeSource string, limit int) []*Item {
+	if limit <= 0 {
+		return nil
+	}
+	sel := e.selection()
+	var out []*Item
+	for _, k := range kinds {
+		switch k {
+		case KindDoc, KindMeeting, KindEvent:
+		default:
+			continue
+		}
+		for _, it := range e.Store.Items(k) {
+			if strings.TrimSpace(it.URL) == "" || strings.TrimSpace(it.Content) != "" || it.BodyHash != "" {
+				continue
+			}
+			owner := e.itemSource(it)
+			if excludeSource != "" && owner == excludeSource {
+				continue
+			}
+			if sel != nil {
+				if x := sel.Item(owner, ItemDoc, it.ID); x != nil && !x.Read {
+					continue
+				}
+			}
+			out = append(out, it)
+		}
+	}
+	itemOrderTime := func(it *Item) time.Time {
+		if !it.At.IsZero() {
+			return it.At
+		}
+		return it.Seen
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		ti, tj := itemOrderTime(out[i]), itemOrderTime(out[j])
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
+		}
+		return out[i].ID < out[j].ID
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
 }
 
 // itemSource recovers legacy attribution only from an existing source chat.
@@ -270,18 +337,15 @@ type (
 	Hit   = kbwire.Hit
 )
 
-// Search finds lines containing every word of the query (case-insensitive) in summaries, metadata, timelines, the
-// Markdown of the ExtraDirs and (when messages is set) the message archive; newest message days first. At most limit
-// hits. A line skip says yes to is passed over (not a hit, and not counted against limit).
-func (e *Engine) Search(query string, messages bool, limit int, skip ...func(line string) bool) []Hit {
+// SearchFiltered is Search with an optional path predicate; files for which skipPath returns true are skipped before
+// being read and never consume limit.
+func (e *Engine) SearchFiltered(query string, messages bool, limit int, skipPath func(rel string) bool, skip ...func(line string) bool) []Hit {
 	s := e.newSearcher(query, limit, true)
 	if s == nil {
 		return nil
 	}
 	s.skip = skip
-	// The data dir's files come from Find's walk (searchFiles), kept while no directory changed: profile files, the
-	// ExtraDirs, the message days newest first, then the Moments archive (moments.go), thousands of posts read after
-	// everything else so they never crowd it out.
+	s.skipPath = skipPath
 	o := e.searchFiles()
 	s.scanAll(o.files)
 	for _, dir := range e.ExtraDirs {
@@ -308,15 +372,22 @@ func (e *Engine) Search(query string, messages bool, limit int, skip ...func(lin
 	return s.hits
 }
 
-// SearchRanked is Search ordered by distilled-knowledge tier (projects, topics, recordings, docs/meetings/events,
-// people, then chats; summary.md before log.md before meta.json) so high-volume chat profiles do not exhaust the
-// hit cap before summaries are scanned.
-func (e *Engine) SearchRanked(query string, messages bool, limit int, skip ...func(line string) bool) []Hit {
+// Search finds lines containing every word of the query (case-insensitive) in summaries, metadata, timelines, the
+// Markdown of the ExtraDirs and (when messages is set) the message archive; newest message days first. At most limit
+// hits. A line skip says yes to is passed over (not a hit, and not counted against limit).
+func (e *Engine) Search(query string, messages bool, limit int, skip ...func(line string) bool) []Hit {
+	return e.SearchFiltered(query, messages, limit, nil, skip...)
+}
+
+// SearchRankedFiltered is SearchRanked with an optional path predicate; files for which skipPath returns true are
+// skipped before being read and never consume limit.
+func (e *Engine) SearchRankedFiltered(query string, messages bool, limit int, skipPath func(rel string) bool, skip ...func(line string) bool) []Hit {
 	s := e.newSearcher(query, limit, true)
 	if s == nil {
 		return nil
 	}
 	s.skip = skip
+	s.skipPath = skipPath
 	o := e.searchFiles()
 	ordered := slices.Clone(o.files)
 	sort.SliceStable(ordered, func(i, j int) bool { return searchFileTier(ordered[i].rel) < searchFileTier(ordered[j].rel) })
@@ -345,12 +416,16 @@ func (e *Engine) SearchRanked(query string, messages bool, limit int, skip ...fu
 	return s.hits
 }
 
-// SearchKind is Search within one kind of entry (projects, chats, people, docs, meetings, events, recordings): the
-// files under that kind's directory, by entry, those whose name has every word of the query first, then as List ranks
-// them (the walk alone goes by id, and a recording's id is random, so "last week's" one could come after older ones);
-// with messages, the chats' message days after them, newest first. Never the ExtraDirs or the Moments posts. Nil for
-// any other kind. skip as for Search.
-func (e *Engine) SearchKind(query, kind string, messages bool, limit int, skip ...func(line string) bool) []Hit {
+// SearchRanked is Search ordered by distilled-knowledge tier (projects, topics, recordings, docs/meetings/events,
+// people, then chats; summary.md before log.md before meta.json) so high-volume chat profiles do not exhaust the
+// hit cap before summaries are scanned.
+func (e *Engine) SearchRanked(query string, messages bool, limit int, skip ...func(line string) bool) []Hit {
+	return e.SearchRankedFiltered(query, messages, limit, nil, skip...)
+}
+
+// SearchKindFiltered is SearchKind with an optional path predicate; files for which skipPath returns true are skipped
+// before being read and never consume limit.
+func (e *Engine) SearchKindFiltered(query, kind string, messages bool, limit int, skipPath func(rel string) bool, skip ...func(line string) bool) []Hit {
 	switch kind {
 	case KindProject, KindChat, KindPerson, KindDoc, KindMeeting, KindEvent, KindRecording, KindTopic:
 	default:
@@ -361,11 +436,12 @@ func (e *Engine) SearchKind(query, kind string, messages bool, limit int, skip .
 		return nil
 	}
 	s.skip = skip
+	s.skipPath = skipPath
 	list := e.List(kind, "")
 	if kind == KindRecording { // kb_list's order for recordings, newest first (List ranks them by the model's importance)
 		start := map[string]time.Time{}
 		for _, r := range e.Store.Recordings() {
-			start[SafeID(r.ID)] = r.StartedAt
+			start[SafeID(string(r.ID))] = r.StartedAt
 		}
 		sort.SliceStable(list, func(i, j int) bool { return start[SafeID(list[i].ID)].After(start[SafeID(list[j].ID)]) })
 	}
@@ -408,6 +484,15 @@ func (e *Engine) SearchKind(query, kind string, messages bool, limit int, skip .
 	return s.hits
 }
 
+// SearchKind is Search within one kind of entry (projects, chats, people, docs, meetings, events, recordings): the
+// files under that kind's directory, by entry, those whose name has every word of the query first, then as List ranks
+// them (the walk alone goes by id, and a recording's id is random, so "last week's" one could come after older ones);
+// with messages, the chats' message days after them, newest first. Never the ExtraDirs or the Moments posts. Nil for
+// any other kind. skip as for Search.
+func (e *Engine) SearchKind(query, kind string, messages bool, limit int, skip ...func(line string) bool) []Hit {
+	return e.SearchKindFiltered(query, kind, messages, limit, nil, skip...)
+}
+
 // searcher gathers the hits of Search and SearchKind: the lines with every word of the query, at most limit.
 type searcher struct {
 	e         *Engine
@@ -418,6 +503,7 @@ type searcher struct {
 	limit     int
 	hits      []Hit
 	skip      []func(line string) bool // lines never to give (Search's skip)
+	skipPath  func(rel string) bool    // archive-relative paths skipped before reading
 	// filter is the search index asked this query (search_index.go); nil without one, and every file is read.
 	filter *searchFilter
 }
@@ -446,7 +532,12 @@ func (e *Engine) newSearcher(query string, limit int, recordings bool) *searcher
 // time is looked at (a stat each, in parallel), a short one first and longer ones as the search goes on without
 // filling the limit, then the files left of it are scanned in order. A query no file has costs the stats alone.
 func (s *searcher) scanAll(l []*dirEnt, keep ...func(*dirEnt) bool) {
-	want := func(d *dirEnt) bool { return len(keep) == 0 || keep[0](d) }
+	want := func(d *dirEnt) bool {
+		if s.skipPath != nil && s.skipPath(d.rel) {
+			return false
+		}
+		return len(keep) == 0 || keep[0](d)
+	}
 	if s.filter == nil {
 		for _, d := range l {
 			if s.full() {
@@ -603,17 +694,46 @@ func (e *Engine) List(kind, tag string) []Entry {
 // itemEntry is a document, meeting or event of kind as lists and links show it: Extra is its link, Source the connector
 // that supplied it (#8872).
 func itemEntry(kind string, it *Item) Entry {
-	return Entry{Kind: kind, ID: it.ID, Name: it.Title, OneLine: it.Note, Importance: it.Importance,
-		Relevance: it.Relevance, Tags: it.Tags, Updated: it.At, Extra: it.URL, Source: it.Source}
+	return Entry{
+		Kind:       kind,
+		ID:         it.ID,
+		Name:       it.Title,
+		OneLine:    it.Note,
+		Importance: it.Importance,
+		Relevance:  it.Relevance,
+		Tags:       it.Tags,
+		Updated:    it.At,
+		ModifiedAt: it.ModifiedAt,
+		Revision:   it.Revision,
+		Category:   it.Category,
+		Sensitive:  it.Sensitive,
+		Extra:      it.URL,
+		Source:     it.Source,
+	}
 }
 
 // recordingEntry is a recording as lists show it: Extra is the device it was made on, RecordingKind its kind (a
 // recording stored before kinds is a note, as an upload without one is), MeetingID its imported meeting's id (#8872).
+// Updated keeps r.StartedAt for backward-compatible default ordering; ModifiedAt carries r.Updated (when the recording
+// or its minutes/summary were last modified) alongside Revision and MinutesVersion.
 func recordingEntry(r *Recording) Entry {
-	e := Entry{Kind: KindRecording, ID: r.ID, Name: r.Name, OneLine: r.OneLine, Importance: r.Importance,
-		Relevance: r.Relevance, Tags: r.Tags, Updated: r.StartedAt, Extra: r.Device, RecordingKind: cmp.Or(r.Kind, RecordingNote)}
+	e := Entry{
+		Kind:           KindRecording,
+		ID:             string(r.ID),
+		Name:           r.Name,
+		OneLine:        r.OneLine,
+		Importance:     r.Importance,
+		Relevance:      r.Relevance,
+		Tags:           r.Tags,
+		Updated:        r.StartedAt,
+		ModifiedAt:     r.Updated,
+		Revision:       r.Revision,
+		MinutesVersion: r.MinutesVersion,
+		Extra:          r.Device,
+		RecordingKind:  string(cmp.Or(r.Kind, RecordingNote)),
+	}
 	if r.ImportedMeeting != nil {
-		e.MeetingID = r.ImportedMeeting.ID
+		e.MeetingID = string(r.ImportedMeeting.ID)
 	}
 	return e
 }

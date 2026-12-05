@@ -58,8 +58,9 @@ export function readDirectory(dir: Uint8Array, count: number): ZipEntry[] {
   return out;
 }
 
-async function inflate(data: Uint8Array, maxSize: number): Promise<Uint8Array | null> {
-  const stream = new Blob([data as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+export async function inflatePreviewEntry(data: Uint8Array, maxSize: number, signal?: AbortSignal): Promise<Uint8Array | null> {
+  signal?.throwIfAborted();
+  const stream = new Blob([data as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new DecompressionStream("deflate-raw"), { signal });
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -83,6 +84,7 @@ async function inflate(data: Uint8Array, maxSize: number): Promise<Uint8Array | 
     return result;
   } catch {
     await reader.cancel().catch(() => undefined);
+    signal?.throwIfAborted();
     return null;
   } finally {
     reader.releaseLock();
@@ -93,7 +95,7 @@ async function inflate(data: Uint8Array, maxSize: number): Promise<Uint8Array | 
  * The first of `wanted` (names, compared without case) that the zip holds, read with three ranges at most: its tail,
  * its central directory (when not in the tail), and the entry. null when it has none of them or is no zip.
  */
-export async function readZipEntry(read: ReadRange, fileSize: number, wanted: string[], maxSize = 64 << 20): Promise<{ name: string; data: Uint8Array } | null> {
+export async function readZipEntry(read: ReadRange, fileSize: number, wanted: string[], maxSize = 64 << 20, signal?: AbortSignal): Promise<{ name: string; data: Uint8Array } | null> {
   const tailStart = Math.max(0, fileSize - TAIL);
   const tail = await read(tailStart, fileSize);
   const where = findDirectory(tail);
@@ -105,15 +107,17 @@ export async function readZipEntry(read: ReadRange, fileSize: number, wanted: st
     const i = lower.indexOf(name.toLowerCase());
     if (i < 0) continue;
     const e = entries[i];
-    if (e.encrypted || e.compSize > maxSize || e.size > maxSize || (e.method !== 0 && e.method !== 8)) return null;
+    if (e.encrypted || e.compSize > maxSize || e.size > maxSize || (e.method !== 0 && e.method !== 8)) continue;
     // the local header's name and extra field may differ in length from the directory's: read some room for them
     const chunk = await read(e.offset, Math.min(fileSize, e.offset + 30 + 1024 + e.compSize));
-    if (chunk.length < 30 || u32(chunk, 0) !== 0x04034b50 || (u16(chunk, 6) & 1) !== 0) return null;
+    if (chunk.length < 30 || u32(chunk, 0) !== 0x04034b50 || (u16(chunk, 6) & 1) !== 0) continue;
     const start = 30 + u16(chunk, 26) + u16(chunk, 28);
-    const raw = chunk.subarray(start, start + e.compSize);
-    if (raw.length !== e.compSize) return null;
-    const data = e.method === 8 ? await inflate(raw, maxSize) : raw;
-    return data ? { name: e.name, data } : null;
+    const dataEnd = e.offset + start + e.compSize;
+    if (dataEnd > fileSize) continue;
+    const raw = start + e.compSize <= chunk.length ? chunk.subarray(start, start + e.compSize) : await read(e.offset + start, dataEnd);
+    if (raw.length !== e.compSize) continue;
+    const data = e.method === 8 ? await inflatePreviewEntry(raw, maxSize, signal) : raw;
+    if (data) return { name: e.name, data };
   }
   return null;
 }

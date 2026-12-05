@@ -241,7 +241,11 @@ func validWorkspacePreference(v string) bool {
 }
 
 func (s *Service) taskWorkspacePreference(ctx context.Context) string {
-	if s.settings(ctx).TaskWorkspacePreference == preferNew {
+	return workspacePreferenceOf(s.settings(ctx))
+}
+
+func workspacePreferenceOf(cfg Settings) string {
+	if cfg.TaskWorkspacePreference == preferNew {
 		return preferNew
 	}
 	return preferExisting
@@ -673,7 +677,7 @@ func (s *Service) admitTaskWorkspace(ctx context.Context, t *PlanTask) error {
 				return i18n.ErrEnglish("assistant-tasks_workspace.engine_path")
 			}
 			t.WorkspaceResolved = &TaskWorkspaceResolved{Machine: t.Machine, Path: proto.NodeClean(wt.Path),
-				Branch: firstNonEmpty(wt.Branch, t.WorkspaceResolved.Branch), WorkspaceID: wt.WorkspaceID, Created: !reused, Reused: reused}
+				Branch: firstNonEmpty(wt.Branch, t.WorkspaceResolved.Branch), WorkspaceID: string(wt.WorkspaceID), Created: !reused, Reused: reused}
 			// Once allocated it is machine-local, including automatic and explicit retries.
 			t.MachinePolicy = machineFixed
 		}

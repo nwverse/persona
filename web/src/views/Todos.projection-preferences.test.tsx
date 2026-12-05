@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
+import { conversationID, todoID } from "../lib/ids-wire";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Todo, TodoBoardProjection } from "../lib/todos";
+import { todoAskID, type TodoBoardProjection } from "../lib/todo-board-wire";
+import type { Todo } from "../lib/todos";
 
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
@@ -29,7 +31,7 @@ await DecisionQueuePanel.preload();
 const at = "2026-11-28T08:00:00Z";
 const ask = {
   outcome: "decide", asked_at: at, verdict: "Choose how to proceed",
-  options: [{ label: "Proceed" }, { label: "Wait" }],
+  options: [{ label: "Proceed", leads_to: "" }, { label: "Wait", leads_to: "" }],
 };
 const todo = (id: string, patch: Partial<Todo> = {}): Todo => ({
   id, title: id, created_at: at, updated_at: at, project: "sample", item_type: "task", ...patch,
@@ -44,8 +46,8 @@ const todos = [
   todo("finished", { done_at: at }),
   todo("abandoned", { done_at: at, cancelled_at: at }),
 ];
-const group = (key: string, ...ids: string[]) => ({
-  key, total_count: ids.length, visible_count: ids.length, entries: ids.map((todo_id) => ({ todo_id })),
+const group = (key: TodoBoardProjection["status_groups"][number]["key"], ...ids: string[]) => ({
+  key, total_count: ids.length, visible_count: ids.length, entries: ids.map((id) => ({ todo_id: todoID(id) })),
 });
 const board: TodoBoardProjection = {
   status_groups: [
@@ -56,11 +58,17 @@ const board: TodoBoardProjection = {
     group("cancelled", "abandoned"),
   ],
   direction_groups: [{
-    direction_id: "product",
+    direction_id: conversationID("product"),
     label: "Product",
     counts: { needs_you: 2, in_progress: 0, pending_review: 0, waiting: 0, done: 1, total: todos.length },
-    todo_ids: todos.map(({ id }) => id),
+    todo_ids: todos.map(({ id }) => todoID(id)),
   }],
+  pending_decisions: ["parent", "todo_od_independent"].map((id) => ({
+    todo_id: todoID(id),
+    ask_id: todoAskID("decision:" + id),
+    asked_at: at,
+    ask: { ...ask, options: ask.options.map(({ label }) => ({ label, leads_to: "" })) },
+  })),
   sidebar_tree: [],
   counts: { needs_you: 2, can_wait: 1, in_progress: 0, pending_review: 0, waiting: 0, todo: 1, someday: 0, done: 1, cancelled: 1, open_total: 5 },
 };
@@ -90,6 +98,22 @@ const view = async (name: "list" | "board" | "calendar") => click(control("radio
 const grouping = async (name: "status" | "folder" | "direction") => {
   await click(find("todos-grouping-trigger"));
   await click(control("menuitemradio", t(`todos.grouping_v2_${name}`)));
+};
+// #18023: the to-do type choice lives in the filter menu's first section, between its heading and the next heading.
+const kindOption = (label: string) => {
+  const menu = document.querySelector<HTMLElement>("[data-menu]");
+  const heading = menu && [...menu.querySelectorAll<HTMLElement>('[role="presentation"]')]
+    .find((el) => el.textContent?.trim() === t("todos.kind_filter_label"));
+  let node: Element | null = heading ? heading.nextElementSibling : null;
+  while (node && node.getAttribute("role") !== "presentation") {
+    if (node.matches("button") && node.textContent?.trim() === label) return node as HTMLElement;
+    node = node.nextElementSibling;
+  }
+  return null;
+};
+const chooseKind = async (label: string) => {
+  await click(find("todos-filter")?.querySelector("button"));
+  await click(kindOption(label));
 };
 
 async function mount() {
@@ -141,8 +165,8 @@ describe("the Web To-dos projection and saved views", () => {
     expect(ids(section("done"))).toEqual(["finished"]);
     expect(ids(section("cancelled"))).toEqual(["abandoned"]);
 
-    // Filters narrow the list only. Batch Decide counts rows with a decision the user can answer.
-    await click(control("radio", t("todos.kind_filter_todos")));
+    // List filters leave the server-selected batch rounds and Needs you total intact.
+    await chooseKind(t("todos.kind_filter_todos"));
     expect(ids(section("todo"))).toEqual(["ordinary"]);
     expect(find("todos-header-attention")?.dataset.count).toBe(String(count));
     const queueButton = find("todos-decision-queue-open");
@@ -168,7 +192,7 @@ describe("the Web To-dos projection and saved views", () => {
 
   it("restores List filters after a delayed read and keeps each grouping through remounts and URL changes", async () => {
     await mount();
-    await click(control("radio", t("todos.kind_filter_tasks")));
+    await chooseKind(t("todos.kind_filter_tasks"));
     await click(find("shared-blocker-chip"));
     await grouping("folder");
     expect(find("todos-grouping-menu")?.dataset.grouping).toBe("folder");
@@ -176,7 +200,8 @@ describe("the Web To-dos projection and saved views", () => {
 
     Object.assign(getState(), { sharedBlockers: [], todosLoaded: false });
     await remount();
-    expect(control("radio", t("todos.kind_filter_tasks"))?.getAttribute("aria-checked")).toBe("true");
+    await click(find("todos-filter")?.querySelector("button"));
+    expect(kindOption(t("todos.kind_filter_tasks"))?.getAttribute("aria-checked")).toBe("true");
     expect(find("todos-grouping-menu")?.dataset.grouping).toBe("folder");
     expect(find("shared-blocker-chip")).toBeNull();
     api.mockImplementation(async (path) => path === "/todos" ? { todos, board, shared_blockers: blockers } : {});
@@ -194,7 +219,7 @@ describe("the Web To-dos projection and saved views", () => {
     await remount();
     expect(completed()?.getAttribute("aria-pressed")).toBe("true");
 
-    await view("board");
+    await act(async () => navigate({ name: "todos", view: "board" }));
     await click(host.querySelector<HTMLElement>('[data-board-grouping="direction"]'));
     await remount();
     expect(host.querySelector('[data-board-grouping="direction"]')?.getAttribute("aria-checked")).toBe("true");
@@ -217,11 +242,12 @@ describe("the Web To-dos projection and saved views", () => {
 
     await act(async () => patchAssistant({ todos_v2: false }));
     expect(find("todos-summary")).toBeTruthy();
-    expect(find("todos-kind-filter")).toBeNull();
+    expect(find("todos-v2-overflow")).toBeNull();
     expect(find("shared-blocker-chip")).toBeNull();
     expect(find("todos-decision-queue-open")).toBeNull();
     await act(async () => patchAssistant({ todos_v2: true }));
     expect(completed()?.getAttribute("aria-pressed")).toBe("true");
+    expect(find("todos-v2-overflow")).toBeTruthy();
   });
 
   it("uses the selected assistant's hub counts instead of the merged board's counts", async () => {

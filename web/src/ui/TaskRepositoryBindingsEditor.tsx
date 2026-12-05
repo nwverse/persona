@@ -1,12 +1,12 @@
 // Repositories and their Issue/PR links: the to-do detail shows them as rows (the Agent keeps this store), and editing
 // opens a dialog. The store is metadata only: nothing here creates folders or moves a task's stage.
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useRepositoryRequestContext as useRequestContext } from "../lib/use-repository-request-context";
 import { t } from "../i18n";
 import { ApiError, errorText } from "../lib/api";
 import { safeWebURL } from "../lib/format";
 import {
-  cleanRepositoryDraft, formatRequestedRef, isExtensionProvider, isReferenceRepositoryLink, loadRepositoryCatalog, loadTaskRepositories,
+  cleanRepositoryDraft, formatRequestedRef, isCustomProvider, isReferenceRepositoryLink, loadRepositoryCatalog, loadTaskRepositories,
   partitionTaskRepositories, repositoryDraft, repositoryLinkKindLabel, repositoryLinkView, repositoryProviderName,
   saveTaskRepositories, validRepositoryAlias, validRepositoryDraft, validRequestedRef, repositoryDuplicateLink,
   type CreateRepositoryBindings, type RepositoryCatalog, type RepositoryRequestContext, type RepositoryLinkInput, type RequestedRef,
@@ -19,20 +19,23 @@ import { repoGatePRLabel, repoGateReasonLabel, repoGateTone, type RepoGateTone }
 import type { RepositoryIdentity } from "../lib/repository-identity";
 import { Group, Pill, Row, RowFailed, settingsInputClass } from "../views/settings/SettingsParts";
 import { Button, Collapse, Dialog, IconButton, Loading, Menu, toast, useMenu } from "./atoms";
+import { DisclosureSection } from "./DisclosureSection";
 import { Icon } from "./icons";
 import { RepositoryMark } from "./RepositoryMark";
 import { SearchField } from "./SearchField";
 
 const hostOf = (identity: RepositoryIdentity) => { try { return new URL(identity.instance_url).host; } catch { return identity.instance_url; } };
-const linkTag = (identity: RepositoryIdentity, view: RepositoryLinkView) => `${identity.provider === "gitlab" && view.kind === "pull_request" ? "!" : "#"}${view.number}`;
+const isMergeRequest = (identity: RepositoryIdentity, view: RepositoryLinkView) =>
+  view.kind === "pull_request" && (identity.provider === "gitlab" || view.url.includes("/merge_requests/"));
+const linkTag = (identity: RepositoryIdentity, view: RepositoryLinkView) => `${isMergeRequest(identity, view) ? "!" : "#"}${view.number}`;
 /** The address a person recognises as the project, without the scheme every row shares. */
 const repositoryAddress = (identity: RepositoryIdentity) => identity.canonical_url.replace(/^https?:\/\//, "");
 /**
- * An extension's source as a row names it (the name saved with the repository, never its raw id), and whether it is
+ * A custom source as a row names it (the name saved with the repository, never its raw id), and whether it is
  * unavailable; nothing for GitHub and GitLab, whose own marks say it.
  */
-function extensionSource(identity: RepositoryIdentity, saved?: string, state?: TaskRepository["provider_state"]) {
-  if (!isExtensionProvider(identity.provider)) return undefined;
+function customSource(identity: RepositoryIdentity, saved?: string, state?: TaskRepository["provider_state"]) {
+  if (!isCustomProvider(identity.provider)) return undefined;
   return { name: repositoryProviderName(identity.provider, undefined, saved) ?? t("task-repositories.another_source"), unavailable: state === "off" || state === "missing" };
 }
 /** Why an extension row can't take new links, beneath it in the note style of the catalog's states. */
@@ -93,9 +96,9 @@ function LinkRow({ identity, view, labels, pr, referenceBadge, onRemove, disable
       {onRemove && <IconButton icon="x" size={24} iconSize={12} className="-mt-0.5" label={t("task-repositories.remove_link", { link: view.url })} onClick={onRemove} disabled={disabled} />}
     </div>;
   }
-  const kind = (isExtensionProvider(identity.provider) ? repositoryLinkKindLabel(view.kind, labels) : undefined)
+  const kind = (isCustomProvider(identity.provider) ? repositoryLinkKindLabel(view.kind, labels) : undefined)
     ?? t(view.kind === "issue" ? "task-repositories.issue" : "task-repositories.pull_request");
-  const icon = view.kind === "issue" ? "target" : identity.provider === "gitlab" ? "merge" : "pullRequest";
+  const icon = view.kind === "issue" ? "target" : isMergeRequest(identity, view) ? "merge" : "pullRequest";
   const tag = linkTag(identity, view);
   const title = view.title || pr?.title?.trim();
   const state = pr?.state === "open" && pr.draft ? "draft" : pr?.state;
@@ -173,7 +176,7 @@ function RepositoryDraftRow({ row, entry, saved, pending, duplicateAlias, onChan
   const refValid = validRequestedRef(ref);
   if (!identity) return null;
   const name = entry && entry.canonical_url === identity.canonical_url ? entry.name || identity.path : identity.path;
-  const source = extensionSource(identity, saved?.source_snapshot.provider_name ?? entry?.provider_name, saved?.provider_state);
+  const source = customSource(identity, saved?.source_snapshot.provider_name ?? entry?.provider_name, saved?.provider_state);
   return <Group>
     <RepositoryRow identity={identity} name={name === identity.path ? undefined : name} source={source?.name}>
       {source?.unavailable && <Pill>{t("task-repositories.unavailable")}</Pill>}
@@ -190,19 +193,17 @@ function RepositoryDraftRow({ row, entry, saved, pending, duplicateAlias, onChan
           onRemove={() => onChange({ links: links.filter((_, i) => i !== index) })} /> : null;
       })}
     </div>
-    <div className="py-2 pr-4 pl-10"><AddLink identity={identity} links={links} saved={saved?.links} pending={pending} unavailable={source?.unavailable} onAdd={(link) => onChange({ links: [...links, link] })} /></div>
+    {identity.provider !== "reference" && <div className="py-2 pr-4 pl-10"><AddLink identity={identity} links={links} saved={saved?.links} pending={pending} unavailable={source?.unavailable} onAdd={(link) => onChange({ links: [...links, link] })} /></div>}
     {source?.unavailable && <SourceNote name={source.name} />}
     {!!saved?.catalog_state && saved.catalog_state !== "current" && <p role="status" data-repository-note className="py-2 pr-4 pl-10 text-submeta leading-snug text-ink-3">
       {t(saved.catalog_state === "removed" ? "task-repositories.catalog_removed" : saved.catalog_state === "identity_changed" ? "task-repositories.identity_changed" : "task-repositories.unlisted")}
     </p>}
-    <details className="pr-4 pl-10 text-submeta text-ink-3">
-      <summary className="flex min-h-11 cursor-pointer items-center gap-2">
+    <DisclosureSection data-repository-source-options="" className="pr-4 pl-10 text-submeta text-ink-3" chevron="end" chevronSize={11} bodyClassName="space-y-3 pt-1 pb-4"
+      headerClassName="flex min-h-11 w-full min-w-0 items-center gap-2" header={<>
         <Icon name="branch" size={13} />
         <span className="min-w-0 flex-1 truncate">{t("task-repositories.source_options")}</span>
         <span className="truncate" style={{ maxWidth: "50%" }}>{ref.kind === "default" ? t("task-repositories.default") : ref.value}</span>
-        <Icon name="chevron" size={11} />
-      </summary>
-      <div className="space-y-3 pt-1 pb-4">
+      </>}>
         <label className="block">{t("task-repositories.alias")}
           <input className={`${settingsInputClass} mt-1 min-h-11`} maxLength={64} value={row.directory_alias ?? ""} aria-invalid={!aliasValid} disabled={pending}
             onChange={(e) => onChange({ directory_alias: e.target.value })} />
@@ -222,8 +223,7 @@ function RepositoryDraftRow({ row, entry, saved, pending, duplicateAlias, onChan
             onChange={(e) => onChange({ requested_ref: { kind: ref.kind, value: e.target.value } as RequestedRef })} />
         </label>}
         {ref.kind !== "default" && !refValid && <p role="alert" className="text-red">{t("task-repositories.ref_invalid")}</p>}
-      </div>
-    </details>
+    </DisclosureSection>
   </Group>;
 }
 
@@ -233,8 +233,8 @@ function RepositoryPicker({ catalog, selected, disabled, onPick }: { catalog: Re
   const [query, setQuery] = useState("");
   const box = useRef<HTMLDivElement | null>(null);
   const available = catalog.repositories.filter((r) => !selected.some((s) => s.repo_id === r.id));
-  const sourceOf = (r: RepositoryCatalog["repositories"][number]) => extensionSource(r, r.provider_name)?.name;
-  const rows = available.filter((r) => `${r.name ?? ""} ${r.path} ${hostOf(r)}${isExtensionProvider(r.provider) ? ` ${sourceOf(r)}` : ""}`.toLowerCase().includes(query.trim().toLowerCase()));
+  const sourceOf = (r: RepositoryCatalog["repositories"][number]) => customSource(r, r.provider_name)?.name;
+  const rows = available.filter((r) => `${r.name ?? ""} ${r.path} ${hostOf(r)}${isCustomProvider(r.provider) ? ` ${sourceOf(r)}` : ""}`.toLowerCase().includes(query.trim().toLowerCase()));
   // Closing hands the focus back to the button that opened this, not to the page.
   const close = () => { setOpen(false); setQuery(""); box.current?.querySelector("button")?.focus(); };
   const pick = (id: string) => { onPick(id); setOpen(false); setQuery(""); };
@@ -264,7 +264,7 @@ function RepositoryPicker({ catalog, selected, disabled, onPick }: { catalog: Re
             <RepositoryMark provider={row.provider} />
             <span className="min-w-0 flex-1">
               <span className="block truncate text-meta font-medium text-ink">{row.name || row.path}</span>
-              <span className="block truncate text-submeta text-ink-3">{row.path} · {hostOf(row)}{isExtensionProvider(row.provider) && ` · ${sourceOf(row)}`}</span>
+              <span className="block truncate text-submeta text-ink-3">{row.path} · {hostOf(row)}{isCustomProvider(row.provider) && ` · ${sourceOf(row)}`}</span>
             </span>
             <Icon name="plus" size={13} className="shrink-0 text-ink-3" />
           </button>)}
@@ -332,6 +332,9 @@ type TodoRepositoryBindingsProps = {
   hideRepoGateBanner?: boolean;
   compactEmpty?: boolean;
   hideWhenEmpty?: boolean;
+  /** While nothing is linked, no section: what to draw instead, given Add repository's action (the classic to-do page's
+   *  "+" chip); nothing until the store has answered. A failed read or a hub without the route draws the section. */
+  emptyAs?: (add: () => void) => ReactNode;
 };
 
 function hasNewPRLinkTitle(previous: Map<string, PRFacts>, current: Map<string, PRFacts>, saved?: TaskRepositorySet) {
@@ -348,7 +351,7 @@ function hasNewPRLinkTitle(previous: Map<string, PRFacts>, current: Map<string, 
 export function TodoRepositoryBindings(props: TodoRepositoryBindingsProps) {
   return <TodoRepositoryBindingsSession key={`${props.owner}:${props.manager}:${props.todoId}`} {...props} />;
 }
-function TodoRepositoryBindingsSession({ manager, owner, todoId, legacyPRs = [], prStatus, otherPRs, version, todosV2, repoGate, hideRepoGateBanner, compactEmpty = false, hideWhenEmpty = false }: TodoRepositoryBindingsProps) {
+function TodoRepositoryBindingsSession({ manager, owner, todoId, legacyPRs = [], prStatus, otherPRs, version, todosV2, repoGate, hideRepoGateBanner, compactEmpty = false, hideWhenEmpty = false, emptyAs }: TodoRepositoryBindingsProps) {
   const prByURL = useMemo(() => {
     const facts = new Map<string, PRFacts>();
     if (prStatus) facts.set(normalizedPR(prStatus.url), prStatus);
@@ -461,7 +464,7 @@ function TodoRepositoryBindingsSession({ manager, owner, todoId, legacyPRs = [],
     const load = startRead(versionAtStart);
     let opened = false;
     try {
-      const [nextCatalog, latest] = await Promise.all([loadRepositoryCatalog(context), load.promise]);
+      const [nextCatalog, latest] = await Promise.all([loadRepositoryCatalog(context, true), load.promise]);
       if (!context.isCurrent() || !latest) return;
       // A version change while this load was pending is newer than what it answered: keep it for the close refresh.
       pendingRefresh.current = versionNow.current !== versionAtStart;
@@ -487,7 +490,7 @@ function TodoRepositoryBindingsSession({ manager, owner, todoId, legacyPRs = [],
     inFlight.current = undefined;
     const load = startRead(versionAtStart);
     try {
-      const [nextCatalog, latest] = await Promise.all([loadRepositoryCatalog(context), load.promise]);
+      const [nextCatalog, latest] = await Promise.all([loadRepositoryCatalog(context, true), load.promise]);
       if (!context.isCurrent() || !latest) return;
       pendingRefresh.current = versionNow.current !== versionAtStart;
       setCatalog(nextCatalog); setSaved(latest); setDraft(repositoryDraft(latest.repositories));
@@ -639,7 +642,7 @@ function TodoRepositoryBindingsSession({ manager, owner, todoId, legacyPRs = [],
         <span>{t(isTarget ? "task-repositories.role_target_hint" : "task-repositories.role_reference_hint")}</span>
       </div>
       {rows.map((repository) => {
-        const source = extensionSource(repository.source_snapshot.identity, repository.source_snapshot.provider_name, repository.provider_state);
+        const source = customSource(repository.source_snapshot.identity, repository.source_snapshot.provider_name, repository.provider_state);
         const refLabel = formatRequestedRef(repository.requested_ref);
         return <Fragment key={repository.repo_id}>
           <RepositoryRow identity={repository.source_snapshot.identity} source={source?.name} role={role}>
@@ -742,7 +745,25 @@ function TodoRepositoryBindingsSession({ manager, owner, todoId, legacyPRs = [],
     );
   };
   const compactEmptyView = compactEmpty && !unsupported && !error && (!saved || repositories.length === 0);
-  return <section className={compactEmptyView ? "mt-4" : "mt-6"} data-todo-repositories>
+  const editorDialog = <Dialog open={editing} onClose={() => { if (!busy) setEditing(false); }} title={t("task-repositories.manage")} width={480}
+    footer={<>
+      <Button disabled={busy} onClick={() => setEditing(false)}>{t("common.cancel")}</Button>
+      <Button tone="primary" busy={busy} disabled={!catalog || !dirty || !validRepositoryDraft(cleanDraft, identities, saved?.repositories)} onClick={() => void save()}>{t("common.save")}</Button>
+    </>}>
+    <p className="mb-4 text-submeta leading-relaxed text-ink-3">{t("task-repositories.hint")}</p>
+    {catalog && <TaskRepositoryBindingsEditor catalog={catalog} value={draft} snapshots={saved?.repositories} pending={busy} onChange={setDraft} />}
+    {!validRepositoryDraft(cleanDraft, identities, saved?.repositories) && <p role="alert" className="mt-3 text-submeta text-red">{t(duplicateLinks ? "task-repositories.duplicate_link" : "task-repositories.save_invalid")}</p>}
+    {busy && !catalog && <Loading />}
+    {error && <div className="mt-3 space-y-2">
+      <p role="alert" className="text-submeta text-red">{error}</p>
+      <Button tone="quiet" disabled={busy} onClick={() => void reloadForEdit()}>{t("task-repositories.reload")}</Button>
+    </div>}
+  </Dialog>;
+  // The dialog stays in one place whichever is drawn: a failed save turning the chip into the section keeps it open.
+  if (emptyAs && !unsupported && !error && (!saved || repositories.length === 0)) {
+    return <>{saved && emptyAs(() => void openEditor())}{editorDialog}</>;
+  }
+  return <><section className={compactEmptyView ? "mt-4" : "mt-6"} data-todo-repositories>
     {compactEmptyView ? (
       <div
         data-testid="todo-repo-compact-empty"
@@ -774,7 +795,7 @@ function TodoRepositoryBindingsSession({ manager, owner, todoId, legacyPRs = [],
                   {renderMatrixGroup("reference", matrix.reference)}
                 </div>
               : repositories.map((repository) => {
-                  const source = extensionSource(repository.source_snapshot.identity, repository.source_snapshot.provider_name, repository.provider_state);
+                  const source = customSource(repository.source_snapshot.identity, repository.source_snapshot.provider_name, repository.provider_state);
                   return <Fragment key={repository.repo_id}>
                     <RepositoryRow identity={repository.source_snapshot.identity} source={source?.name}>
                       {source?.unavailable && <Pill>{t("task-repositories.unavailable")}</Pill>}
@@ -800,21 +821,7 @@ function TodoRepositoryBindingsSession({ manager, owner, todoId, legacyPRs = [],
           </>}
       </Group>
     )}
-    <Dialog open={editing} onClose={() => { if (!busy) setEditing(false); }} title={t("task-repositories.manage")} width={480}
-      footer={<>
-        <Button disabled={busy} onClick={() => setEditing(false)}>{t("common.cancel")}</Button>
-        <Button tone="primary" busy={busy} disabled={!catalog || !dirty || !validRepositoryDraft(cleanDraft, identities, saved?.repositories)} onClick={() => void save()}>{t("common.save")}</Button>
-      </>}>
-      <p className="mb-4 text-submeta leading-relaxed text-ink-3">{t("task-repositories.hint")}</p>
-      {catalog && <TaskRepositoryBindingsEditor catalog={catalog} value={draft} snapshots={saved?.repositories} pending={busy} onChange={setDraft} />}
-      {!validRepositoryDraft(cleanDraft, identities, saved?.repositories) && <p role="alert" className="mt-3 text-submeta text-red">{t(duplicateLinks ? "task-repositories.duplicate_link" : "task-repositories.save_invalid")}</p>}
-      {busy && !catalog && <Loading />}
-      {error && <div className="mt-3 space-y-2">
-        <p role="alert" className="text-submeta text-red">{error}</p>
-        <Button tone="quiet" disabled={busy} onClick={() => void reloadForEdit()}>{t("task-repositories.reload")}</Button>
-      </div>}
-    </Dialog>
-  </section>;
+  </section>{editorDialog}</>;
 }
 
 /** Creation remains one POST: the parent sends this optional controlled draft. */
@@ -830,7 +837,7 @@ export function NewTodoRepositoryBindings({ context, value, onChange, pending, o
     if (busy || !context.isCurrent()) return;
     setBusy(true); setError("");
     try {
-      const result = await loadRepositoryCatalog(context);
+      const result = await loadRepositoryCatalog(context, true);
       if (context.isCurrent()) { setCatalog(result); onCatalog?.(result); }
     } catch { if (context.isCurrent()) setError(t("task-repositories.failed")); }
     finally { if (context.isCurrent()) setBusy(false); }

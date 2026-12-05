@@ -34,6 +34,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import persona.core.contracts.SessionKey
 import persona.core.contracts.Todo
+import persona.core.contracts.generated.TodoReason
 import persona.core.designsystem.AssistantTrayMark
 import persona.core.designsystem.AssistantTrayTone
 import persona.core.designsystem.JButton
@@ -49,13 +50,20 @@ import persona.core.designsystem.JSegmented
 import persona.core.designsystem.JSpinner
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.Tokens
+import java.time.Instant
 import persona.core.designsystem.assistantTrayColor
 import persona.core.designsystem.icons.PersonaIcons
+import persona.core.designsystem.naturalWaitSummary
+import persona.core.domain.tasks.RunningEntry
 import persona.core.domain.tasks.OverviewItem
 import persona.core.domain.tasks.OverviewStep
 import persona.core.domain.tasks.OverviewSummary
 import persona.core.domain.tasks.TodoRestStatus
 import persona.core.domain.tasks.TriageStatus
+
+internal fun Todo.isUndispatchedRunningTodo(status: TriageStatus): Boolean =
+    status == TriageStatus.NotStarted && agents.isEmpty() && planId.isNullOrBlank() &&
+        startError.isNullOrBlank() && orphaned == null && view?.reason != TodoReason.StepsProposed
 
 internal enum class RunningTrayMode(val wire: String) {
     Overview("overview"),
@@ -119,18 +127,17 @@ internal fun RunningModeToggleBar(
 @Composable
 internal fun OverviewSummaryStrip(
     activeCount: Int,
-    externalCount: Int,
+    queuedCount: Int = 0,
+    externalCount: Int = 0,
     modifier: Modifier = Modifier,
 ) {
-    val text = when {
-        activeCount > 0 && externalCount > 0 ->
-            stringResource(R.string.chat_tray_overview_summary_both, activeCount, externalCount)
-        activeCount > 0 ->
-            stringResource(R.string.chat_tray_overview_summary_active, activeCount)
-        externalCount > 0 ->
-            stringResource(R.string.chat_tray_overview_summary_external, externalCount)
-        else -> return
+    val parts = buildList {
+        if (activeCount > 0) add(stringResource(R.string.chat_tray_overview_summary_active, activeCount))
+        if (queuedCount > 0) add(stringResource(R.string.chat_tray_overview_summary_queued, queuedCount))
+        if (externalCount > 0) add(stringResource(R.string.chat_tray_overview_summary_external, externalCount))
     }
+    if (parts.isEmpty()) return
+    val text = parts.joinToString(" · ")
     Text(
         text = text,
         modifier = modifier
@@ -155,6 +162,10 @@ internal fun OverviewItemCard(
 ) {
     val palette = PersonaTheme.palette
     val summaryText = formatOverviewSummary(item.summary)
+    val singleNotStarted = !item.active && !item.queued && !item.passiveExternal && item.steps.singleOrNull()?.let { step ->
+        step.todo.id == item.id && !step.waiting && step.restStatus == null &&
+            step.todo.isUndispatchedRunningTodo(step.status)
+    } == true
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -173,7 +184,7 @@ internal fun OverviewItemCard(
             Box(Modifier.size(Tokens.Size.iconXS), contentAlignment = Alignment.Center) {
                 when {
                     item.active -> JSpinner(Modifier.testTag("assistant-overview-spinner-${item.id}"))
-                    item.passiveExternal -> JIcon(
+                    item.queued || item.passiveExternal -> JIcon(
                         PersonaIcons.backgroundWaiting,
                         decorative = true,
                         size = Tokens.Size.markS,
@@ -200,15 +211,20 @@ internal fun OverviewItemCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = stringResource(R.string.chat_tray_overview_progress, item.doneCount, item.totalCount),
+                        text = when {
+                            item.queued && item.totalCount <= 1 -> stringResource(R.string.chat_tray_queued)
+                            singleNotStarted -> stringResource(persona.core.designsystem.R.string.designsystem_core_todo_not_started)
+                            else -> stringResource(R.string.chat_tray_overview_progress, item.doneCount, item.totalCount)
+                        },
                         style = PersonaTheme.type.micro,
                         color = palette.ink3,
                         maxLines = 1,
                     )
                 }
-                if (!summaryText.isNullOrBlank()) {
+                val displaySummary = summaryText ?: if (item.queued && item.totalCount > 1) stringResource(R.string.chat_tray_queued) else null
+                if (!displaySummary.isNullOrBlank()) {
                     Text(
-                        text = summaryText,
+                        text = displaySummary,
                         style = PersonaTheme.type.caption,
                         color = palette.ink2,
                         maxLines = 1,
@@ -278,7 +294,7 @@ private fun OverviewStepRow(
                 step.done -> JIcon(PersonaIcons.done, decorative = true, size = Tokens.Size.markS, tint = palette.positive)
                 step.activity != null || (step.status == TriageStatus.Working && !step.waiting) ->
                     JSpinner(Modifier.testTag("assistant-overview-step-spinner-${step.todo.id}"))
-                step.waiting || step.restStatus != null ->
+                step.queued || step.waiting || step.restStatus != null ->
                     JIcon(PersonaIcons.backgroundWaiting, decorative = true, size = Tokens.Size.markS, tint = palette.ink3)
                 else -> AssistantTrayMark(AssistantTrayTone.Progress)
             }
@@ -357,8 +373,14 @@ internal fun formatOverviewSummary(summary: OverviewSummary?): String? = when (s
             summary.titles.joinToString(stringResource(R.string.chat_tasks_list_separator)),
         )
     is OverviewSummary.ExternalPr -> formatPrRestStatus(summary.status)
-    is OverviewSummary.ExternalWait ->
-        summary.reason?.takeIf(String::isNotBlank) ?: stringResource(R.string.chat_tray_overview_external_wait)
+    is OverviewSummary.ExternalWait -> {
+        val wait = summary.wait
+        when {
+            wait != null -> naturalWaitSummary(wait, Instant.now())
+            !summary.reason.isNullOrBlank() -> summary.reason
+            else -> stringResource(R.string.chat_tray_overview_external_wait)
+        }
+    }
     is OverviewSummary.NoteLine -> summary.text
 }
 
@@ -380,9 +402,18 @@ private fun formatOverviewStepStatus(step: OverviewStep): String = when {
     step.activity != null -> trayBackgroundLine(step.activity) ?: stringResource(R.string.chat_tray_working)
     step.supervisorHandling -> stringResource(R.string.chat_tray_supervisor_handling)
     step.supervisorReview -> stringResource(R.string.chat_tray_supervisor_review)
+    step.queued -> if (step.waitingOnTitles.isNotEmpty()) {
+        stringResource(
+            R.string.chat_tray_queued_after,
+            step.waitingOnTitles.take(2).joinToString(stringResource(R.string.chat_tasks_list_separator)),
+        )
+    } else {
+        stringResource(R.string.chat_tray_queued)
+    }
     step.waiting -> stringResource(R.string.chat_tray_waiting)
     step.status == TriageStatus.Working -> stringResource(R.string.chat_tray_working)
     step.restStatus != null -> step.restStatus?.let { formatPrRestStatus(it) }.orEmpty()
+    step.todo.isUndispatchedRunningTodo(step.status) -> stringResource(persona.core.designsystem.R.string.designsystem_core_todo_not_started)
     else -> stringResource(R.string.chat_tray_in_progress)
 }
 
@@ -393,6 +424,8 @@ internal class RunningOverviewUiState(private val store: RunningTrayModeStore) {
     var expandedIds by androidx.compose.runtime.mutableStateOf(emptySet<String>())
         private set
     var externalOpen by androidx.compose.runtime.mutableStateOf(false)
+        private set
+    var notStartedOpen by androidx.compose.runtime.mutableStateOf(false)
         private set
 
     fun selectMode(next: RunningTrayMode) {
@@ -406,6 +439,10 @@ internal class RunningOverviewUiState(private val store: RunningTrayModeStore) {
 
     fun toggleExternal() {
         externalOpen = !externalOpen
+    }
+
+    fun toggleNotStarted() {
+        notStartedOpen = !notStartedOpen
     }
 }
 
@@ -424,6 +461,7 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.runningOverviewItems
         item(key = "overview:summary") {
             OverviewSummaryStrip(
                 activeCount = overview.activeCount,
+                queuedCount = overview.queuedCount,
                 externalCount = overview.externalCount,
             )
         }
@@ -493,6 +531,26 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.runningOverviewItems
             }
         }
     }
+    if (overview.queuedItems.isNotEmpty()) {
+        item(key = "overview:queued-header") {
+            JSectionHeader(
+                title = stringResource(R.string.chat_tray_overview_queued_group, overview.queuedItems.size),
+                modifier = Modifier.testTag("assistant-overview-queued-header"),
+            )
+        }
+        items(
+            items = overview.queuedItems,
+            key = { "overview:queued:${it.id}" },
+        ) { item ->
+            OverviewItemCard(
+                item = item,
+                expanded = item.id in uiState.expandedIds,
+                onToggle = { uiState.toggleItem(item.id) },
+                onOpenTask = { openTask(host, it) },
+                onOpenAgent = { host.onOpen(it) },
+            )
+        }
+    }
     if (overview.externalItems.isNotEmpty()) {
         item(key = "overview:external-header") {
             OverviewExternalGroupHeader(
@@ -514,6 +572,61 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.runningOverviewItems
                     onOpenAgent = { host.onOpen(it) },
                 )
             }
+        }
+    }
+    runningNotStartedItems(
+        notStarted = overview.notStarted,
+        expanded = uiState.notStartedOpen,
+        onToggle = uiState::toggleNotStarted,
+        host = host,
+    )
+}
+
+internal fun androidx.compose.foundation.lazy.LazyListScope.runningNotStartedItems(
+    notStarted: List<RunningEntry.Task>,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    host: AssistantTaskHost,
+) {
+    if (notStarted.isEmpty()) return
+    item(key = "running:not-started-header") {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("assistant-running-not-started-header"),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            JSectionHeader(
+                title = stringResource(R.string.chat_tray_not_started, notStarted.size),
+                modifier = Modifier.weight(1f),
+            )
+            JDisclosureButton(
+                open = expanded,
+                onToggle = onToggle,
+                label = stringResource(R.string.chat_tray_not_started_toggle),
+                modifier = Modifier.testTag("assistant-running-not-started-toggle"),
+            )
+        }
+    }
+    if (expanded) {
+        items(
+            items = notStarted,
+            key = { "running:not-started:${it.key}" },
+        ) { entry ->
+            val palette = PersonaTheme.palette
+            persona.core.designsystem.JRow(
+                title = entry.todo.title,
+                onClick = { openTask(host, entry.todo) },
+                modifier = Modifier.testTag("assistant-not-started-${entry.todo.id}"),
+                trailing = {
+                    Text(
+                        text = stringResource(persona.core.designsystem.R.string.designsystem_core_todo_not_started),
+                        style = PersonaTheme.type.micro,
+                        color = palette.ink3,
+                        maxLines = 1,
+                    )
+                },
+            )
         }
     }
 }

@@ -46,12 +46,11 @@ class InboxLanding {
     /**
      * [land] replaced an [enter] the list has not taken yet. The list applies the landing on top of a fresh entry
      * (Needs you), so a list left on All still moves to the item. iOS builds that fresh page, then lands
-     * (`InboxView.swift:209–212`, `land` at 977–981). A landing that did not follow [enter] leaves All alone
-     * (`InboxBar.landed`).
+     * (`InboxView.swift:209–212`, `land` at 977–981). Otherwise [InboxBar.landed] decides whether the list moves.
      */
     internal var overEntry = false
 
-    /** [record] was opened from outside the list: Done for a done item, All with Collapsed open for a collapsed one. */
+    /** [record] was opened from outside the list: Done for a done item, otherwise its own section's choice. */
     fun land(record: InboxRecord) {
         lastLanded = record
         land(InboxBar.landing(record.item, working = record.agentWorking))
@@ -113,7 +112,7 @@ class InboxLanding {
 
     companion object {
         /** [enter]'s landing: no choice of its own, the list opens as on entry ("": [InboxBar.entered]). */
-        internal val ENTERED = InboxBar.Landing("", false)
+        internal val ENTERED = InboxBar.Landing("")
     }
 }
 
@@ -126,3 +125,6 @@ val LocalInboxLanding = staticCompositionLocalOf<InboxLanding?> { null }
  * for the list under an item on the host in front. True when there is a single list (another tab, a test).
  */
 val LocalInboxListActive = staticCompositionLocalOf { true }
+
+/** Whether this list itself is in front, or beside the open item in a two-pane layout. */
+val LocalInboxListVisible = staticCompositionLocalOf { false }

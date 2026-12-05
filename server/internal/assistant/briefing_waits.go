@@ -42,7 +42,7 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 	dirs := make([]prompts.BriefDirection, len(ids))
 	byID := make(map[string]int, len(ids))
 	for i, id := range ids {
-		dirs[i] = prompts.BriefDirection{ID: id, Name: names[id], Owner: id == cfg.Main, Link: sessionLink(web, cfg.MachineID, id, true)}
+		dirs[i] = prompts.BriefDirection{ID: id, Name: names[id], Owner: id == cfg.Main, Link: sessionLink(web, s.directionMachine(ctx, cfg, id), id, true)}
 		byID[id] = i
 	}
 	directionOf := func(t Todo) (int, bool) {
@@ -103,7 +103,7 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 		d := &dirs[i]
 		d.Open++
 		queue := queued[t.ID]
-		if len(t.Agents) == 0 && queue == nil {
+		if len(t.Agents) == 0 && queue == nil && !parkDueExhausted(todoParking(t), now) {
 			d.Undispatched++
 			continue
 		}
@@ -167,6 +167,14 @@ func (s *Service) briefTaskWait(ctx context.Context, t Todo, agents []proto.Sess
 		case reviewParked:
 			if p := v.parking(); p != nil {
 				base.Kind, base.WaitingOn, base.Since, base.Until, base.Reason = "parked", p.WaitingOn, p.At, p.Until, clip(oneLine(p.Reason), 120)
+				if parkDueExhausted(p, now) {
+					base.Kind, base.WaitingOn, base.Until = "park_follow_up", "supervisor", time.Time{}
+					key := "assistant-briefing.park_reminder_unconfirmed"
+					if !p.DueDeliveredAt.IsZero() {
+						key = "assistant-briefing.park_reminder_delivered"
+					}
+					base.Reason = i18n.T(s.botLang(ctx), key) + " " + base.Reason
+				}
 				return base, true
 			}
 		}

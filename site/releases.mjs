@@ -200,7 +200,9 @@ async function cached(cache) {
   if (!cache) return null;
   try {
     const hit = await cache.match(CACHE_KEY);
-    return hit ? await hit.json() : null;
+    if (!hit) return null;
+    const data = await hit.json();
+    return Array.isArray(data?.releases) && Number.isFinite(Date.parse(data.fetched_at)) ? data : null;
   } catch {
     return null;
   }
@@ -211,7 +213,10 @@ async function upstream() {
     headers: { accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", "user-agent": "persona-site" },
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
-  if (!res.ok) throw new Error(`GitHub answered ${res.status}`);
+  if (!res.ok) {
+    await res.body?.cancel?.().catch(() => {});
+    throw new Error(`GitHub answered ${res.status}`);
+  }
   return slimReleases(await res.json());
 }
 

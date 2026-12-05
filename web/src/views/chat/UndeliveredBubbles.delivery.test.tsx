@@ -14,8 +14,8 @@ const actions = vi.hoisted(() => ({
 }));
 vi.mock("../../lib/undelivered-actions", () => ({ retryUndelivered: actions.retry, deleteUndelivered: actions.remove }));
 vi.mock("./SegmentView", () => ({
-  UserBubble: ({ msg, onDelete }: { msg: { text: string }; onDelete?: () => void }) => (
-    <div data-bubble={msg.text} data-deletable={onDelete ? "" : undefined} />
+  UserBubble: ({ msg, dimmed, gutterState, onDelete }: { msg: { text: string }; dimmed?: boolean; gutterState?: string; onDelete?: () => void }) => (
+    <div data-bubble={msg.text} data-dimmed={dimmed ? "" : undefined} data-gutter={gutterState} data-deletable={onDelete ? "" : undefined} />
   ),
 }));
 vi.mock("../../ui/atoms", () => ({ toast: vi.fn() }));
@@ -59,6 +59,8 @@ describe("logical delivery queue in the chat", () => {
     expect(line).toContain(t("chat-undeliveredbubbles.time_left", { seconds: 90 }));
     expect(buttons()).toEqual([]);
     expect(host.querySelector("[data-deletable]")).toBeNull();
+    expect(host.querySelector("[data-dimmed]")).not.toBeNull();
+    expect(host.querySelector('[data-gutter="inDoubt"]')).not.toBeNull();
     act(() => vi.advanceTimersByTime(30_000));
     expect(host.querySelector('[role="status"]')!.textContent).toContain(t("chat-undeliveredbubbles.time_left", { seconds: 60 }));
     act(() => root.render(<UndeliveredBubble mid="m" sid="s" m={behind} />));
@@ -72,6 +74,8 @@ describe("logical delivery queue in the chat", () => {
     actions.remove.mockResolvedValue();
     act(() => root.render(<UndeliveredBubble mid="m" sid="s" m={expired} />));
     expect(host.querySelector('[role="alert"]')!.textContent).toContain("expired line");
+    expect(host.querySelector("[data-dimmed]")).not.toBeNull();
+    expect(host.querySelector('[data-gutter="failed"]')).not.toBeNull();
     expect(buttons()).toEqual([t("chat-undeliveredbubbles.resend"), t("chat-undeliveredbubbles.ignore")]);
     const resend = button(t("chat-undeliveredbubbles.resend"));
     act(() => { resend.click(); resend.click(); resend.click(); });
@@ -104,5 +108,46 @@ describe("logical delivery queue in the chat", () => {
     expect(host.innerHTML).toBe("");
     act(() => root.render(<DeliveryBanner mid="m" sid="s" list={[{ ...behind, blocked_by: undefined, reason: "queued" }]} />));
     expect(host.querySelector('[data-delivery-status="queued"]')!.textContent).toBe(t("chat-undeliveredbubbles.banner_queued", { count: 1 }));
+  });
+
+  it("keeps receipt uncertainty and expired-message actions visible during compaction", () => {
+    act(() => root.render(<DeliveryBanner mid="m" sid="s" list={[head, behind, expired]} compacting />));
+    expect(host.querySelector('[data-delivery-status="awaiting"]')?.textContent).toContain(
+      t("chat-undeliveredbubbles.banner_awaiting", { seconds: 90 }),
+    );
+    expect(button(t("chat-undeliveredbubbles.resend"))).toBeDefined();
+    expect(button(t("chat-undeliveredbubbles.ignore"))).toBeDefined();
+  });
+
+  it("renders a busy/compacting queued kept message in neutral style without Not delivered wrapper and keeps Delete", () => {
+    const queued: UndeliveredMessage = {
+      id: "q-busy",
+      text: "follow up",
+      at,
+      state: "waiting",
+      queued: true,
+      error: "Queued — will send when the current work finishes",
+    };
+    act(() => root.render(<UndeliveredBubble mid="m" sid="s" m={queued} />));
+    const wrap = host.querySelector('[data-undelivered="q-busy"]')!;
+    expect(wrap.hasAttribute("data-undelivered-queued")).toBe(true);
+    expect(host.querySelector('[data-gutter="waiting"]')).not.toBeNull();
+    const status = host.querySelector('[role="status"] span')!;
+    expect(status.className).toContain("text-ink-2");
+    expect(status.className).not.toContain("text-orange");
+    expect(status.textContent).toBe("Queued — will send when the current work finishes");
+    expect(buttons()).toEqual([t("chat-outboxbubbles.delete")]);
+    expect(host.querySelector("[data-deletable]")).not.toBeNull();
+
+    // Without server error text, falls back to localized queued copy.
+    act(() => root.render(<UndeliveredBubble mid="m" sid="s" m={{ ...queued, error: undefined }} />));
+    expect(host.querySelector('[role="status"] span')!.textContent).toBe(t("chat-undeliveredbubbles.queued_default"));
+
+    // Legacy / offline waiting (queued omitted) keeps caution warning styling and Not delivered copy.
+    act(() => root.render(<UndeliveredBubble mid="m" sid="s" m={{ id: "off", text: "offline", at, state: "waiting", error: "The assistant could not start" }} />));
+    expect(host.querySelector('[data-gutter="inDoubt"]')).not.toBeNull();
+    const warn = host.querySelector('[role="status"] span')!;
+    expect(warn.className).toContain("text-orange");
+    expect(warn.textContent).toBe(t("chat-undeliveredbubbles.waiting", { reason: "The assistant could not start" }));
   });
 });

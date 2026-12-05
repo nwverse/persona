@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -115,6 +117,7 @@ func TestDirectionReadSupervisedTaskPrecedesManualFiling(t *testing.T) {
 		Status: proto.StatusWorking, State: proto.StateWorking, Title: "Task agent"})
 	directionFilingMustPut(t, e.s, "box", "agent-joins-task", "conv_lead_b")
 	taskID := e.task("Task takes precedence", func(todo *Todo) {
+		todo.DirectionID = "conv_lead_a"
 		todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
 		todo.Agents = []TodoAgent{{MachineID: "box", SessionID: "agent-joins-task"}}
 	})
@@ -204,21 +207,20 @@ func TestDirectionReadEndedTaskKeepsOpenOwnership(t *testing.T) {
 
 func TestDirectionReadTodosV2SharesBoardAttribution(t *testing.T) {
 	e := directionFilingEnv(t, nil)
-	on := true
-	setSettings(t, e.s, func(cfg *Settings) { cfg.TodosV2 = &on })
 	at := time.Now().UTC()
+	// These rows predate persisted direction ownership, so their blank direction still uses the inference rules.
 	parent := e.task("Task from a historical direction", func(todo *Todo) {
-		todo.Origin = "conv_lead_a"
+		todo.Origin, todo.directionStored = "conv_lead_a", false
 	})
 	closedChild := e.task("Closed step keeps its inherited direction", func(todo *Todo) {
-		todo.PartOf, todo.DoneAt = parent, &at
+		todo.PartOf, todo.DoneAt, todo.directionStored = parent, &at, false
 	})
 	explicit := e.task("Explicit attribution wins in history", func(todo *Todo) {
 		todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
 		todo.DirectionID, todo.DoneAt = "conv_lead_b", &at
 	})
 	openChild := e.task("Open step of a historical direction", func(todo *Todo) {
-		todo.PartOf = parent
+		todo.PartOf, todo.directionStored = parent, false
 	})
 	if code, _ := doRoute(t, e.s, http.MethodPost, "/api/v1/assistant/directions/conv_lead_a/end", "", roleFull); code != http.StatusOK {
 		t.Fatalf("end direction: %d", code)
@@ -236,8 +238,8 @@ func TestDirectionReadTodosV2SharesBoardAttribution(t *testing.T) {
 		if group.DirectionID == "conv_lead_a" {
 			historicalLabel = group.Label
 		}
-		for _, id := range group.TodoIDs {
-			groupOf[id] = group.DirectionID
+		for _, id := range group.TodoIds {
+			groupOf[string(id)] = string(group.DirectionID)
 		}
 	}
 	for id, want := range map[string]string{parent: "conv_lead_a", openChild: "conv_lead_a", closedChild: "conv_lead_a", explicit: "conv_lead_b"} {
@@ -268,6 +270,7 @@ func TestDirectionReadEndedTaskUsesStoredCancellation(t *testing.T) {
 	e := directionFilingEnv(t, nil)
 	now := time.Now().UTC()
 	taskID := e.task("Cancelled in review", func(todo *Todo) {
+		todo.DirectionID = "conv_lead_a"
 		todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
 		todo.DoneAt = &now
 		todo.DoneBy = "cancelled"
@@ -285,6 +288,7 @@ func TestDirectionReadEndedTaskPagingAndTitleFilter(t *testing.T) {
 	for i := range 22 {
 		at := base.Add(time.Duration(i) * time.Minute)
 		id := e.task(fmt.Sprintf("Release %02d", i), func(todo *Todo) {
+			todo.DirectionID = "conv_lead_a"
 			todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
 			todo.CreatedAt, todo.UpdatedAt = at, at
 			if i%2 == 0 {
@@ -298,6 +302,7 @@ func TestDirectionReadEndedTaskPagingAndTitleFilter(t *testing.T) {
 	}
 	at := base.Add(23 * time.Minute)
 	e.task("Unrelated title", func(todo *Todo) {
+		todo.DirectionID = "conv_lead_a"
 		todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
 		todo.CreatedAt, todo.UpdatedAt, todo.DoneAt = at, at, &at
 	})

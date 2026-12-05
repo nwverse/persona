@@ -1,16 +1,18 @@
-import { memo, useEffect, useId, useState } from "react";
-import { handOffToMain, itemRoute, itemKey, getInbox, loadRoutedItem, suggestionAct, uncertainReplyKey, useInbox, type InboxItem } from "../../lib/inbox";
+import { memo, useEffect, useId, useRef, useState } from "react";
+import { handOffToMain, isDone, itemRoute, itemKey, getInbox, loadRoutedItem, sameItem, suggestionAct, uncertainReplyKey, useInbox, type InboxItem } from "../../lib/inbox";
 import { chainTime, suggestionButtons } from "../../lib/inbox-events";
 import { handoffCardBody, handoffCardState, wrapUpItems, wrapUpWait, type HandoffCardBody, type HandoffCardState } from "../../lib/handoff-card";
 import { later, useFeed, type FeedItem } from "../../lib/feed";
 import { navigate } from "../../lib/router";
 import { errorText } from "../../lib/api";
 import { uuid } from "../../lib/format";
-import { Button, cx, toast } from "../../ui/atoms";
+import { Button, cx, IconButton, Menu, toast, useMenu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { t } from "../../i18n";
 import { useScope, scoped } from "../../lib/current-assistant";
 import { sameManager } from "../../lib/manager-choice";
+import { OutboundSenderPicker, useOutboundSenderSelection, useOutboundToneAdapt } from "../chat/outbound-sender";
+import { invalidateInboxSenders, isEligibleInboxSenderItem, isSenderInvalidationCode, useInboxSenders } from "../inbox/outbound-senders";
 import { BoundMentions, ReplyRichText } from "../inbox/ReplyBody";
 
 // A hand-off conversation's write-back as a card in the chat (#5932, docs/assistant/inbox.md "Item actions"): the
@@ -24,7 +26,7 @@ function useCardItem(id: string): { item?: InboxItem; asking: boolean } {
   const loaded = useInbox((s) => s.loaded);
   const asking = useInbox((s) => s.routing.some((k) => k.endsWith(`\u0000${id}`)));
   useEffect(() => {
-    if (!item && loaded) loadRoutedItem(id, scope.several ? scope.id : undefined);
+    if (id && !item && loaded) void loadRoutedItem(id, scope.several ? scope.id : undefined);
   }, [id, item, loaded, scope.several, scope.id]);
   return { item, asking: !item && (asking || !loaded) };
 }
@@ -49,6 +51,7 @@ function sourceName(card: HandoffCardBody): string {
 }
 
 export const HandoffCard = memo(function HandoffCard({ item: feed }: { item: FeedItem }) {
+  const menu = useMenu();
   const card = handoffCardBody(feed);
   const id = feed.ref ?? "";
   const { item } = useCardItem(id);
@@ -63,21 +66,72 @@ export const HandoffCard = memo(function HandoffCard({ item: feed }: { item: Fee
   const [open, setOpen] = useState(false);
   const headingId = useId();
   const uncertain = useInbox((s) => card && item ? s.uncertainReplies?.[uncertainReplyKey(item, card.version, feed.conversation)] : undefined);
-  if (!card || !id) return null;
-  const st: HandoffCardState = uncertain
-    ? { state: "uncertain", attempt: uncertain } : handoffCardState(card, feed.conversation, item, newest);
+  const st: HandoffCardState | undefined = card && id
+    ? (uncertain ? { state: "uncertain", attempt: uncertain } : handoffCardState(card, feed.conversation, item, newest))
+    : undefined;
+  const live = st?.state === "live" && !!item;
+  const reply = card?.kind === "reply";
+  const targetStale = Boolean((live || st?.state === "failed") && reply && item?.suggestion?.target_stale &&
+    item.suggestion.version === card?.version && item.suggestion.conversation?.session_id === feed.conversation);
+  const retryable = Boolean(!targetStale && st?.state === "failed" && st.retryable && reply && item);
+  const lockedAttempt = Boolean((st?.state === "sending" || st?.state === "uncertain") && reply && item);
+  const showSenderPicker = Boolean(
+    card && id && reply && item && !deferred && !targetStale
+    && isEligibleInboxSenderItem(item)
+    && !(item.suggestion?.changes?.length)
+    && (live || retryable || lockedAttempt),
+  );
+  const senders = useInboxSenders({
+    itemId: item?.id,
+    manager: item?.manager,
+    version: card?.version,
+    enabled: showSenderPicker,
+  });
+  const { refresh: refreshSenders } = senders;
+  const prevRetryableRef = useRef(retryable);
+  useEffect(() => {
+    const was = prevRetryableRef.current;
+    prevRetryableRef.current = retryable;
+    if (!was && retryable && showSenderPicker) {
+      refreshSenders();
+    }
+  }, [retryable, showSenderPicker, refreshSenders]);
+  const senderScope = `${item ? itemKey(item) : id}\0${card?.version ?? ""}\0${feed.conversation}`;
+  const sender = useOutboundSenderSelection({
+    scopeKey: senderScope,
+    options: senders.options,
+    defaultSender: senders.defaultSender,
+    busy: sending || lockedAttempt,
+    loading: showSenderPicker && senders.loading,
+  });
+  const toneAdapt = useOutboundToneAdapt(sender, {
+    scopeKey: senderScope,
+    enabled: Boolean(showSenderPicker && live && reply && !targetStale),
+    text: text ?? card?.text ?? "",
+    onApplyText: setText,
+    manager: item?.manager,
+    disabled: sending || lockedAttempt,
+  });
+  if (!card || !id || !st) return null;
   const attempt = "attempt" in st ? st.attempt : undefined;
-  const live = st.state === "live" && !!item;
-  const reply = card.kind === "reply";
   const draft = text ?? card.text;
   const bodyText = st.state === "sent" ? st.text : attempt?.text ?? card.text;
   const mentions = attempt?.mentions ?? (live ? item?.suggestion?.mentions : undefined) ?? card.mentions;
+  const onSendError = (code?: string) => {
+    if (item && isSenderInvalidationCode(code)) invalidateInboxSenders(item.id, item.manager);
+  };
   const confirm = async () => {
-    if (!item) return;
-    await suggestionAct(item, "confirm", reply && draft !== card.text ? draft : undefined);
+    if (!item || (reply && (!sender.canSend || toneAdapt.converting))) return;
+    const body = reply && draft !== card.text ? draft : undefined;
+    const sel = reply ? sender.effectiveSelected : undefined;
+    if (sel || showSenderPicker) await suggestionAct(item, "confirm", body, undefined, card.version, sel, onSendError);
+    else await suggestionAct(item, "confirm", body);
   };
   const retry = async () => {
-    if (item) await suggestionAct(item, "confirm", undefined, undefined, card.version);
+    if (!item || !sender.canSend) return;
+    const sel = sender.effectiveSelected;
+    if (sel || showSenderPicker) await suggestionAct(item, "confirm", undefined, undefined, card.version, sel, onSendError);
+    else await suggestionAct(item, "confirm", undefined, undefined, card.version);
   };
   const heading = (() => {
     switch (st.state) {
@@ -118,7 +172,7 @@ export const HandoffCard = memo(function HandoffCard({ item: feed }: { item: Fee
         <Icon name={card.source === "mail" ? "mail" : "inbox"} size={13} className="shrink-0 text-accent" />
         <span className="min-w-0 truncate">{[card.title, sourceName(card)].filter(Boolean).join(" · ")}</span>
         <span className="flex-1" />
-        {item && (
+        {item && !targetStale && (
           <button type="button" onClick={() => navigate(itemRoute(item))} className="shrink-0 rounded-control px-1.5 py-0.5 hover:bg-hover hover:text-ink">
             {t("assistant-handoffcard.open_in_inbox")}
           </button>
@@ -140,6 +194,7 @@ export const HandoffCard = memo(function HandoffCard({ item: feed }: { item: Fee
             <textarea
               value={draft}
               onChange={(e) => setText(e.target.value)}
+              readOnly={targetStale}
               aria-labelledby={headingId}
               rows={Math.min(6, Math.max(2, draft.split("\n").length))}
               className="-mx-1.5 resize-none rounded-control bg-transparent px-1.5 text-sm outline-none focus-visible:ring-2 focus-visible:ring-accent"
@@ -156,23 +211,34 @@ export const HandoffCard = memo(function HandoffCard({ item: feed }: { item: Fee
       {attempt && Number.isFinite(Date.parse(attempt.at)) && <time dateTime={attempt.at} className="text-xs text-ink-3" data-testid="handoff-attempt-time">{chainTime(attempt.at)}</time>}
       {st.state === "uncertain" && <div className="text-sm text-ink-2" role="status">{t("assistant-handoffcard.uncertain_hint")}</div>}
       {st.state === "sending" && <div className="text-sm text-ink-2" role="status">{t("assistant-handoffcard.sending_hint")}</div>}
-      {st.state === "failed" && <div className="text-sm text-ink-2" role="status">
+      {st.state === "failed" && !targetStale && <div className="text-sm text-ink-2" role="status">
         {t(st.retryable ? "assistant-handoffcard.retry_hint" : "assistant-handoffcard.failed_hint")}
         {st.retryable && attempt?.retry_after ? " " + t("assistant-handoffcard.retry_after", { seconds: Math.ceil(attempt.retry_after) }) : ""}
       </div>}
-      {(st.state === "failed" && st.retryable || hasNewer) && <div className="flex flex-col gap-2 sm:flex-row">
-        {st.state === "failed" && st.retryable && <Button tone="accent" className="min-h-11" busy={sending} disabled={sending} onClick={() => void retry()} testId="handoff-card-retry">{t("assistant-handoffcard.retry")}</Button>}
+      {showSenderPicker && <OutboundSenderPicker selection={sender} tone={toneAdapt} className="mt-0" />}
+      {(retryable || hasNewer) && <div className="flex flex-col gap-2 sm:flex-row">
+        {retryable && <Button tone="accent" className="min-h-11" busy={sending} disabled={sending || !sender.canSend} onClick={() => void retry()} testId="handoff-card-retry">{t("assistant-handoffcard.retry")}</Button>}
         {hasNewer && item && <Button className="min-h-11" onClick={() => revealCurrentSuggestion(item)} testId="handoff-card-current">{t("assistant-handoffcard.current_suggestion")}</Button>}
       </div>}
       {card.note && !resolved && <div className="text-xs text-ink-2 [overflow-wrap:anywhere]">{card.note}</div>}
-      {live && (
-        <div className="flex flex-col gap-2 sm:flex-row">
-          <Button tone="accent" busy={sending} disabled={reply && !draft.trim()} onClick={() => void confirm()} className="min-h-11 flex-1" testId="handoff-card-confirm">
+      {targetStale && item && (
+        <>
+          <p role="status" className="text-sm text-ink-2">{t("inbox-inboxevent.reply_target_changed")}</p>
+          <Button className="min-h-11 self-start" onClick={() => navigate(itemRoute(item))} testId="handoff-card-review">{t("assistant-handoffcard.open_in_inbox")}</Button>
+        </>
+      )}
+      {live && !targetStale && (
+        <div className="flex items-center gap-2">
+          <Button tone="accent" busy={sending} disabled={reply && (!draft.trim() || !sender.canSend || toneAdapt.converting)} onClick={() => void confirm()} className="min-h-11 flex-1" testId="handoff-card-confirm">
             {suggestionButtons({ version: card.version, kind: card.kind, text: card.text }).confirm}
           </Button>
-          <Button disabled={sending} onClick={() => later(feed.id)} className="min-h-11">
-            {t("assistant-task-actions.later")}
-          </Button>
+          {/* Later is in ⋯, as on a decision and a draft (#23314) */}
+          <IconButton icon="more" label={t("assistant-task-actions.more_actions")} onClick={menu.open} active={Boolean(menu.anchor)} disabled={sending} size={44} />
+          {menu.anchor && (
+            <Menu anchor={menu.anchor} onClose={menu.close} side="top" align="right" width={264} items={[
+              { key: "later", label: t("assistant-task-actions.later"), detail: t("assistant-task-actions.later_detail"), onSelect: () => later(feed.id) },
+            ]} />
+          )}
         </div>
       )}
     </div>
@@ -185,7 +251,10 @@ export const HandoffCard = memo(function HandoffCard({ item: feed }: { item: Fee
  *  gone (wrapUpItems). */
 export const WrapUpChips = memo(function WrapUpChips({ conversation }: { conversation: string }) {
   const scope = useScope();
-  const items = useInbox((s) => wrapUpItems(scoped(s.items, scope), conversation));
+  const items = useInbox((s) => {
+    const routed = s.history.filter((it) => !isDone(it) && !s.items.some((row) => sameItem(row, it)));
+    return wrapUpItems(scoped(routed.length ? [...s.items, ...routed] : s.items, scope), conversation);
+  });
   const [busy, setBusy] = useState<string | null>(null);
   if (!items.length) return null;
   const wrapUp = async (it: InboxItem) => {
@@ -196,7 +265,8 @@ export const WrapUpChips = memo(function WrapUpChips({ conversation }: { convers
     setBusy(it.id);
     try {
       await handOffToMain(it, t("assistant-handoffcard.wrap_up_ask"), uuid(), true);
-      const current = getInbox().items.find((x) => itemKey(x) === itemKey(it));
+      const { items, history } = getInbox();
+      const current = items.find((row) => sameItem(row, it)) ?? history.find((row) => sameItem(row, it));
       if (current?.suggestion) revealCurrentSuggestion(current);
     } catch (e) {
       toast(t("assistant-handoffcard.wrap_up_failed", { error: errorText(e) }), "error");

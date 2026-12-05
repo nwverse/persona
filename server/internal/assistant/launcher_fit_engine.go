@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -69,6 +70,11 @@ func (s *Service) fitEngineLauncher(ctx context.Context, m Device, host string, 
 	}
 	if slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == name }) {
 		return "", agentOf(name), nil, true
+	}
+	if params["require_launcher"] == true {
+		return "", startAgent{}, i18n.Err("apierr-apierr.launcher_missing", i18n.Args{
+			"machine": firstNonEmpty(m.Name, m.ID), "launcher": name,
+		}), true
 	}
 	engine := proto.EngineNames[host]
 	kind := s.launcherKindOn(ctx, m.ID, name)
@@ -133,7 +139,7 @@ func ranLauncher(asked string, in *proto.StartInstead, ran proto.Session) string
 // launchersHereOn is launchersHere for a new Agent's start in host (machineLaunchersOn), and whether the node answered
 // that every start there goes to an engine runtime that runs only its own launchers.
 func (s *Service) launchersHereOn(ctx context.Context, machine, host string) (list []proto.Launcher, hostRuntime, known bool) {
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	cctx, cancel := launcherlist.WithBudget(ctx, 10*time.Second, launcherSyncTimeout)
 	defer cancel()
 	list, hostRuntime, _, err := s.machineLaunchersOn(cctx, machine, host)
 	if err != nil || !slices.ContainsFunc(list, func(l proto.Launcher) bool {

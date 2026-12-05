@@ -113,7 +113,7 @@ func (w *nodeStateWriter) enqueue(session string, state db.NodeSession) bool {
 	}
 	w.seq++
 	if p := w.pending[session]; p != nil {
-		mergeCreationReceipt(&state, p.state)
+		mergePendingNodeState(&state, p.state)
 		p.state = state
 		p.version = w.seq
 		if p.inflight != 0 && p.after == 0 {
@@ -195,14 +195,12 @@ func (w *nodeStateWriter) flushed(ctx context.Context) bool {
 	}
 }
 
-// mergeCreationReceipt copies a creation receipt older held that newer omits. Each half is preserved independently.
-func mergeCreationReceipt(newer *db.NodeSession, older db.NodeSession) {
-	if newer.CreationID == "" && older.CreationID != "" {
-		newer.CreationID = older.CreationID
-	}
-	if newer.Incarnation == "" && older.Incarnation != "" {
-		newer.Incarnation = older.Incarnation
-	}
+func mergePendingNodeState(newer *db.NodeSession, older db.NodeSession) {
+	db.MergeNodeSession(newer, older)
+}
+
+func hasCreationReceiptField(state db.NodeSession) bool {
+	return state.CreationID != "" || state.Incarnation != ""
 }
 
 func creationCommittedResult(state db.NodeSession) string {
@@ -258,7 +256,9 @@ func (w *nodeStateWriter) writeHead(failures *int) (stop bool) {
 	if err == nil {
 		*failures = 0
 		w.committed(session, version)
-		devicewire.ShareCreationLog(w.logf, session, "manager_persist", creationCommittedResult(state))
+		if hasCreationReceiptField(state) {
+			devicewire.ShareCreationLog(w.logf, session, "manager_persist", creationCommittedResult(state))
+		}
 		return false
 	}
 	devicewire.ShareCreationLog(w.logf, session, "manager_persist", "store_error")
@@ -342,6 +342,7 @@ func (w *nodeStateWriter) callContext(parent context.Context) (context.Context, 
 	if parent == nil {
 		parent = context.Background()
 	}
+	parent = db.Background(parent) // the background pool: node states never take a request's connection (#18578)
 	wait := w.storeWait
 	if wait <= 0 {
 		wait = nodeStoreWait
@@ -375,7 +376,9 @@ func (w *nodeStateWriter) drain() {
 		callCancel()
 		if err == nil {
 			w.committed(session, version)
-			devicewire.ShareCreationLog(w.logf, session, "manager_persist", creationCommittedResult(state))
+			if hasCreationReceiptField(state) {
+				devicewire.ShareCreationLog(w.logf, session, "manager_persist", creationCommittedResult(state))
+			}
 			continue
 		}
 		devicewire.ShareCreationLog(w.logf, session, "manager_persist", "store_error")
@@ -447,7 +450,9 @@ func (m *Machine) putNodeStateNow(s nodeStateStore, session string, state db.Nod
 		devicewire.ShareCreationLog(m.d.logf, session, "manager_persist", "store_error")
 		return
 	}
-	devicewire.ShareCreationLog(m.d.logf, session, "manager_persist", creationCommittedResult(state))
+	if hasCreationReceiptField(state) {
+		devicewire.ShareCreationLog(m.d.logf, session, "manager_persist", creationCommittedResult(state))
+	}
 }
 
 // awaitQueuedStates holds a state.load until this Machine's writer has written every state.put admitted before it, for

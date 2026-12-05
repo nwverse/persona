@@ -167,7 +167,7 @@ class ChatDeliveryStateTest {
         val snapshot = ChatSnapshot(loading = false, turnDurationSeconds = 42)
         val message = FakeSender().message
         val expected = mapOf(
-            DeliveryState.Queued to PendingStatus.Waiting,
+            DeliveryState.Queued to PendingStatus.Sending,
             DeliveryState.WaitingForNetwork to PendingStatus.Waiting,
             DeliveryState.Sending to PendingStatus.Sending,
             DeliveryState.Unknown to PendingStatus.Unconfirmed,
@@ -250,20 +250,29 @@ class ChatDeliveryStateTest {
         val sendingMsg = OutboxMessage("m1", key, "hello", DeliveryState.Sending)
         val sentMsg = OutboxMessage("m1", key, "hello", DeliveryState.Sent)
         val queuedMsg = OutboxMessage("m1", key, "hello", DeliveryState.Queued)
+        val waitingMsg = OutboxMessage("m1", key, "hello", DeliveryState.WaitingForNetwork)
         val refusedMsg = OutboxMessage("m1", key, "hello", DeliveryState.Refused)
         val sendingReceipt = MessageSendReceipt(key, "m1", "sending", java.time.Instant.parse("2026-11-29T10:00:00Z"))
         val processingReceipt = MessageSendReceipt(key, "m2", "processing", java.time.Instant.parse("2026-11-29T10:00:01Z"))
         val unknownReceipt = MessageSendReceipt(key, "m2", "unknown", java.time.Instant.parse("2026-11-29T10:00:02Z"))
         val submittingOnly = persona.core.designsystem.StatusLineState(submitting = true)
 
-        // Visible Sending bubble hides footer Submitting in both Glass and Brief/Board.
-        for (glass in listOf(true, false)) {
-            assertTrue("glass=$glass", outboxShowsSendingIndicator(DeliveryState.Sending, null, glass))
-            assertNull(
-                "glass=$glass",
-                assistantChatFooterStatus(submittingOnly, listOf(sendingMsg), emptyMap(), emptyList(), emptyList(), glass),
-            )
-        }
+        // Brief/Board show PendingBadge(Sending) immediately and suppress footer Submitting; Glass delays its outer
+        // clock 500ms so footer Submitting remains the single immediate progress home.
+        assertFalse(outboxShowsSendingIndicator(DeliveryState.Queued, null, glass = true))
+        assertFalse(outboxShowsSendingIndicator(DeliveryState.Sending, null, glass = true))
+        assertEquals(
+            StatusLineKind.Submitting,
+            resolveStatusLine(assistantChatFooterStatus(submittingOnly, listOf(queuedMsg), emptyMap(), emptyList(), emptyList(), glass = true)!!)?.kind,
+        )
+        assertEquals(
+            StatusLineKind.Submitting,
+            resolveStatusLine(assistantChatFooterStatus(submittingOnly, listOf(sendingMsg), emptyMap(), emptyList(), emptyList(), glass = true)!!)?.kind,
+        )
+        assertTrue(outboxShowsSendingIndicator(DeliveryState.Queued, null, glass = false))
+        assertTrue(outboxShowsSendingIndicator(DeliveryState.Sending, null, glass = false))
+        assertNull(assistantChatFooterStatus(submittingOnly, listOf(queuedMsg), emptyMap(), emptyList(), emptyList(), glass = false))
+        assertNull(assistantChatFooterStatus(submittingOnly, listOf(sendingMsg), emptyMap(), emptyList(), emptyList(), glass = false))
         // Sent + "sending" receipt shows PendingBadge in Brief/Board (suppresses footer), but no mark in Glass (keeps fallback).
         assertNull(
             assistantChatFooterStatus(submittingOnly, listOf(sentMsg), emptyMap(), listOf(sendingReceipt), emptyList(), glass = false),
@@ -274,23 +283,23 @@ class ChatDeliveryStateTest {
                 assistantChatFooterStatus(submittingOnly, listOf(sentMsg), emptyMap(), listOf(sendingReceipt), emptyList(), glass = true)!!,
             )?.kind,
         )
-        // Refused outbox overlaid with active Sending retry via composerDeliveries counts as a visible sending bubble.
+        // Refused outbox overlaid with active Sending retry via composerDeliveries suppresses footer in Brief/Board, keeps it on Glass.
         val retryOverlay = mapOf("m1" to ComposerDelivery(DeliveryState.Sending))
+        assertNull(assistantChatFooterStatus(submittingOnly, listOf(refusedMsg), retryOverlay, emptyList(), emptyList(), glass = false))
+        assertEquals(
+            StatusLineKind.Submitting,
+            resolveStatusLine(assistantChatFooterStatus(submittingOnly, listOf(refusedMsg), retryOverlay, emptyList(), emptyList(), glass = true)!!)?.kind,
+        )
+        // No visible sending bubble (empty outbox or only WaitingForNetwork) keeps the Submitting fallback.
         for (glass in listOf(true, false)) {
-            assertNull(
-                "retry overlay glass=$glass",
-                assistantChatFooterStatus(submittingOnly, listOf(refusedMsg), retryOverlay, emptyList(), emptyList(), glass),
-            )
-        }
-        // No visible sending bubble (empty outbox or only Queued) keeps the Submitting fallback.
-        for (glass in listOf(true, false)) {
+            assertFalse("waiting glass=$glass", outboxShowsSendingIndicator(DeliveryState.WaitingForNetwork, null, glass))
             assertEquals(
                 StatusLineKind.Submitting,
                 resolveStatusLine(assistantChatFooterStatus(submittingOnly, emptyList(), emptyMap(), emptyList(), emptyList(), glass)!!)?.kind,
             )
             assertEquals(
                 StatusLineKind.Submitting,
-                resolveStatusLine(assistantChatFooterStatus(submittingOnly, listOf(queuedMsg), emptyMap(), emptyList(), emptyList(), glass)!!)?.kind,
+                resolveStatusLine(assistantChatFooterStatus(submittingOnly, listOf(waitingMsg), emptyMap(), emptyList(), emptyList(), glass)!!)?.kind,
             )
         }
         // Unconfirmed and Processing states are never hidden when Submitting is suppressed by a sending bubble.

@@ -1,3 +1,5 @@
+import { CriterionReviewActions } from "./assistant/CriterionReviewActions";
+import { GoalReturn } from "./assistant/TaskGoal";
 // What a to-do waits on from the user (#2056, docs/assistant/todos.md "Waiting for the owner"), where the to-do is shown:
 // the verdict line its Lark card says, the option a decision recommends, and one button that answers it through
 // POST /todos/{id}/accept, the route the briefing's Accept takes (Brief.tsx) — OK takes a decision's recommendation, Got it
@@ -10,7 +12,7 @@ import { t } from "../i18n";
 import { errorText } from "../lib/api";
 import { acceptBrief } from "../lib/feed";
 import { stateName } from "../lib/state-labels";
-import { refreshTodos } from "../lib/store";
+import { hubHas, refreshTodos, useStore } from "../lib/store";
 import { askOptions, askTake, askTone, openAsk, type AskTake, type Todo, type TodoAsk } from "../lib/todos";
 import { Button, cx, toast, type ToastAction } from "../ui/atoms";
 import { Icon, type IconName } from "../ui/icons";
@@ -44,7 +46,7 @@ export interface TodoAskPanelProps extends TodoAskControls {
   hideBriefingMark?: boolean;
 }
 
-const TONE: Record<ReturnType<typeof askTone>, string> = { attention: "text-attention", red: "text-red", green: "text-green" };
+const TONE: Record<ReturnType<typeof askTone>, string> = { attention: "text-status-needs-ink", red: "text-red", green: "text-green" };
 const ICON: Record<ReturnType<typeof askTone>, IconName> = { attention: "hand", red: "info", green: "check" };
 
 /** The button's word: short on a row or a card, the whole action on the to-do's page. */
@@ -80,12 +82,14 @@ export function useTakeAsk(
   todo: Pick<Todo, "id">,
   ask: TodoAsk,
   { onAccept = acceptBrief, onRefresh = refreshTodos, onNotice = toast, onAnswered }: TodoAskControls = {},
+  admission?: { current: boolean },
 ): { taking: AskTaking; take: () => void } {
   const [state, setState] = useState<{ round: string; taking: AskTaking }>({ round: "", taking: "idle" });
   const taking = state.round === ask.asked_at ? state.taking : "idle";
   const what = askTake(ask);
   // One answer on its way at a time, from the button or the failure's Resend alike: never two for one round.
-  const running = useRef(false);
+  const ownRunning = useRef(false);
+  const running = admission ?? ownRunning;
   const current = useRef(ask.asked_at);
   current.current = ask.asked_at;
   const failed = (e: unknown, resend?: ToastAction) => {
@@ -200,7 +204,7 @@ export function TodoAskPanel({ todo, todosV2, hideBriefingMark, ...controls }: T
         aria-label={stateName("needs_you")}
         data-testid="todo-ask-panel"
         data-ask="decide"
-        className="mt-4 min-w-0 rounded-control bg-inset p-3.5 shadow-hairline ring-1 ring-attention/40"
+        className="mt-4 min-w-0 rounded-control bg-inset p-3.5 shadow-hairline ring-1 ring-status-needs/40"
       >
         <div className="flex items-center gap-2">
           <Icon name={ICON.attention} size={13} stroke={2.2} className={TONE.attention} />
@@ -224,21 +228,28 @@ export function TodoAskPanel({ todo, todosV2, hideBriefingMark, ...controls }: T
 }
 
 function AskPanel({ todo, ask, onOpenConversation, ...controls }: TodoAskPanelProps & { ask: TodoAsk }) {
-  const { taking, take } = useTakeAsk(todo, ask, controls);
-  const [replyOpen, setReplyOpen] = useState(false);
+  const admission = useRef(false);
+  const { taking, take } = useTakeAsk(todo, ask, controls, admission);
+  const [replyBusyRound, setReplyBusyRound] = useState<string | null>(null);
+  const [replyUncertainRound, setReplyUncertainRound] = useState<string | null>(null);
+  const [replyDoneRound, setReplyDoneRound] = useState<string | null>(null);
+  const replyBusy = replyBusyRound === ask.asked_at;
+  const replyUncertain = replyUncertainRound === ask.asked_at;
+  const replyDone = replyDoneRound === ask.asked_at;
   const replyId = useId();
-  const replyButton = useRef<HTMLButtonElement>(null);
+  const todoAsks = useStore((s) => hubHas(s.features, "todo_asks"));
   const what = askTake(ask);
   const tone = askTone(ask);
   const decide = ask.outcome === "decide";
-  const target = decide ? decisionReplyTarget(todo, ask) : undefined;
+  const target = decide ? decisionReplyTarget(todo, ask, todoAsks) : undefined;
   const controlledConversation = decide && todo.origin && onOpenConversation;
+  const settled = taking === "taken" || taking === "recorded" || taking === "handled";
   return (
     <section
       aria-label={stateName("needs_you")}
       data-testid="todo-ask-panel"
       data-ask={ask.outcome || "deployed"}
-      className={cx("mt-4 min-w-0 rounded-control bg-inset p-3.5 shadow-hairline", decide && "ring-1 ring-attention/40")}
+      className={cx("mt-4 min-w-0 rounded-control bg-inset p-3.5 shadow-hairline", decide && "ring-1 ring-status-needs/40")}
     >
       <div className="flex items-center gap-2">
         <Icon name={ICON[tone]} size={13} stroke={2.2} className={TONE[tone]} />
@@ -248,38 +259,47 @@ function AskPanel({ todo, ask, onOpenConversation, ...controls }: TodoAskPanelPr
       {!ask.outcome && ask.summary && <p className="mt-1 whitespace-pre-wrap text-sm leading-relaxed text-ink-2 select-text [overflow-wrap:anywhere]" title={ask.summary}>{ask.summary}</p>}
       {!ask.outcome && <EvidenceLink verification link={ask.link} todoId={todo.id} />}
       {ask.recommend && <p className="mt-1 text-[13px] leading-[1.55] text-ink select-text [overflow-wrap:anywhere]">{t("assistant-brief.recommend", { option: ask.recommend })}</p>}
-      {(what || target || controlledConversation) && (
-        <div className="mt-3 flex flex-wrap items-center gap-2">
+      {!ask.outcome && !settled && <div className="mt-2"><VerificationFollowUp todo={todo} textLink /></div>}
+      {(what || controlledConversation) && !replyDone && (
+        <div data-acceptance-footer={!ask.outcome || undefined} className={cx("mt-3 flex flex-wrap items-center gap-2", !ask.outcome && "justify-end border-t border-line pt-3")}>
           {what &&
-            (taking === "taken" || taking === "recorded" || taking === "handled" ? (
+            (settled ? (
               <span data-ask-done={taking} className="text-[12.5px] text-ink-2">
                 {takenText(what, taking)}
               </span>
             ) : (
-              <Button tone="primary" icon="check" busy={taking === "busy"} disabled={replyOpen} title={takeTitle(what, todo.title)} onClick={take}>
+              <Button tone="primary" icon="check" busy={taking === "busy"} disabled={replyBusy || replyUncertain} title={takeTitle(what, todo.title)} onClick={take}>
                 {takeLabel(what, false)}
               </Button>
             ))}
-          {taking === "idle" && <VerificationFollowUp todo={todo} />}
-          {controlledConversation ? (
+          {taking === "idle" && (todo.goal_review ? <GoalReturn todo={todo} disabled={replyBusy || replyUncertain} /> : !ask.outcome ? <CriterionReviewActions todo={todo} disabled={replyBusy || replyUncertain || taking !== "idle"} admission={admission} onBusyChange={(busy) => setReplyBusyRound(busy ? ask.asked_at : null)} /> : <VerificationFollowUp todo={todo} />)}
+          {controlledConversation && (
             <Button icon="chat" onClick={() => controlledConversation(todo, ask)}>{t("todos.ask_answer")}</Button>
-          ) : target && taking === "idle" && (
-            <Button ref={replyButton} className="touch-hit" disabled={replyOpen} expanded={replyOpen} aria-controls={replyOpen ? replyId : undefined} onClick={() => setReplyOpen(true)}>{t("assistant-decisionrow.another")}</Button>
           )}
         </div>
       )}
-      {replyOpen && target && (
-        <DecisionReply
-          id={replyId}
-          todo={todo}
-          ask={ask}
-          target={target}
-          onAnswered={() => controls.onAnswered?.(ask.asked_at)}
-          onCancel={() => {
-            setReplyOpen(false);
-            requestAnimationFrame(() => replyButton.current?.focus());
-          }}
-        />
+      {!controlledConversation && target && !settled && (
+        <div className="mt-2.5">
+          <DecisionReply
+            key={`${todo.id}:${ask.asked_at}`}
+            id={replyId}
+            todo={todo}
+            ask={ask}
+            target={target}
+            admission={admission}
+            disabled={taking === "busy"}
+            onBusyChange={(next) =>
+              setReplyBusyRound((prev) => (next ? ask.asked_at : prev === ask.asked_at ? null : prev))
+            }
+            onUncertainChange={(next) =>
+              setReplyUncertainRound((prev) => (next ? ask.asked_at : prev === ask.asked_at ? null : prev))
+            }
+            onAnswered={() => {
+              setReplyDoneRound(ask.asked_at);
+              controls.onAnswered?.(ask.asked_at);
+            }}
+          />
+        </div>
       )}
     </section>
   );

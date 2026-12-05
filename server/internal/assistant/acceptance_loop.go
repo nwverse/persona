@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
 	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -26,6 +27,7 @@ func (s *Service) acceptLoop(ctx context.Context) {
 	deploys := time.NewTicker(time.Minute)
 	defer deploys.Stop()
 	s.verifySupervisedAsks(ctx) // the asks its supervisor passed while this hub was older (#3240)
+	go lifecycle.RunRootLoop(ctx, s.store(), func(ctx context.Context) bool { return s.hello(ctx).Assistant.Standby }, s.askTodoDecided, s.logf)
 	for {
 		select {
 		case <-ctx.Done():
@@ -121,19 +123,33 @@ func (s *Service) retryAcceptance(now time.Time) {
 			s.logf("task %s: acceptance: save before retry: %v", id, err)
 			continue
 		}
-		cp := *a
+		cp := copyAcceptAsk(a)
 		b.mu.Unlock()
+		visualUpdated := s.prepareVisualEvidence(ctx, t, &cp)
 		mid, err := s.chat().Post(ctx, larkhost.Target{}, "", s.acceptCard(ctx, t, cp, false), askSummary(s.botLang(ctx), &cp), acceptCardKey(id, cp.AskedAt))
 		if err != nil {
+			if visualUpdated {
+				// Persist newly uploaded img_keys even when card post fails transiently so the
+				// next retry tick reuses them instead of re-uploading to Feishu.
+				b.mu.Lock()
+				if cur := b.asks[id]; cur != nil && cur.AskedAt.Equal(cp.AskedAt) {
+					cur.VisualEvidence = cp.VisualEvidence.Clone()
+					s.saveAcceptLocked(ctx)
+				}
+				b.mu.Unlock()
+			}
 			s.logf("task %s: acceptance: %v (tried again on the next tick)", id, err)
 			continue
 		}
 		b.mu.Lock()
 		var done *acceptAsk
 		if a := b.asks[id]; a != nil && a.AskedAt.Equal(cp.AskedAt) {
+			if visualUpdated {
+				a.VisualEvidence = cp.VisualEvidence.Clone()
+			}
 			a.MessageID, a.Messages = mid, append(a.Messages, mid)
 			if cp.AcceptedAt.IsZero() && !a.AcceptedAt.IsZero() {
-				c := *a // passed while the card went out: it says so too (one passed before says so already)
+				c := copyAcceptAsk(a) // passed while the card went out: it says so too (one passed before says so already)
 				done = &c
 			}
 		} else if a != nil {

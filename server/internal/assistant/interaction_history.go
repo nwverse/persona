@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -22,7 +23,7 @@ import (
 //
 // An extension's token (agents.read) is never shown a private card (a Just me turn's), a card of a space hidden from
 // extensions, or one whose space cannot be told; the values filled into a card's fields (a password a permission asked for) are left
-// out of its resolution.
+// out of its resolution, and the answering device's id and name out of answered_via (#22663).
 
 // historyRecord is a record as the history answers it: Reanswerable says the user may still change the answer (one
 // the assistant gave on their behalf: POST /api/v1/interactions/{id}/reanswer).
@@ -94,6 +95,9 @@ func (s *Service) serveInteractionHistory(w http.ResponseWriter, r *http.Request
 			res.Values = nil
 			rec.Resolution = &res
 		}
+		if ext {
+			rec.AnsweredVia = cardanswer.ForExtension(rec.AnsweredVia)
+		}
 		list = append(list, historyRecord{InteractionRecord: rec, Reanswerable: reanswerable(rec)})
 	}
 	out["interactions"] = list
@@ -112,6 +116,21 @@ func historyTime(v string) (time.Time, error) {
 func reanswerable(rec db.InteractionRecord) bool {
 	return rec.Status == "resolved" && rec.Resolution != nil && rec.Resolution.AnsweredBy == proto.AnsweredByAssistant &&
 		len(rec.Interaction.Questions) > 0
+}
+
+// extensionHidesInteraction reports whether an extension token is barred from seeing or acting on rec:
+// anything extensionHiddenCards hides (private, health directory, listed health session, or empty-cwd
+// unlisted session), plus a conversation noted in a hidden space even when its computer no longer lists it (#12216).
+func (s *Service) extensionHidesInteraction(ctx context.Context, rec db.InteractionRecord) bool {
+	if s.extensionHiddenCards(ctx, true, []db.InteractionRecord{rec})[0] {
+		return true
+	}
+	if sid := rec.Interaction.SessionID; sid != "" {
+		if space, ok := s.notedSpaces(ctx, []string{sid})[sid]; ok && s.extensionHides(ctx, space) {
+			return true
+		}
+	}
+	return false
 }
 
 // extensionHiddenCards says which of recs an extension's token is not shown (none for anyone else): a private card, a

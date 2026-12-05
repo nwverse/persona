@@ -1,5 +1,6 @@
 {
   "back": "集成与扩展",
+  "back_to_assistant": "返回「{name}」",
   "close_detail": "关闭详情",
   "refresh": "刷新",
   "list_title": "集成与扩展",
@@ -96,6 +97,7 @@
   "thread_idle_examples_label": "常用参考",
   "thread_idle_examples_value": "24 = 1 天 · 72 = 3 天 · 168 = 7 天",
   "routing_hub_unsupported": "请更新当前助手，以配置群聊/话题路由与静默超时。",
+  "routing_unconfirmed": "尚未确认此助手支持会话路由。请重新加载此页面后再试。",
   "routing_saved": "已保存，后续新收到的消息将立即按此规则路由。",
   "connector_status_title": "连接状态",
   "link_conflict": "此链接指定了两个不同的助手。请返回并重新选择集成。",
@@ -105,7 +107,7 @@
   "lark_gateway_description": "查看飞书连接状态，并设置消息的显示方式。",
   "feishu_bot_description": "在飞书或 Lark 中与 Persona 对话，完成账号配对并管理通知与话题群设置。",
   "saved_repositories_title": "常用仓库",
-  "saved_repositories_hint": "前往「设置 › 助手资料」管理已保存的仓库绑定与别名。",
+  "saved_repositories_hint": "前往「设置 › 助手偏好」管理已保存的仓库绑定与别名。",
   "saved_repositories_count_other": "{count} 个已保存",
   "saved_repositories_empty": "未绑定",
   "knowledge_scope_title": "知识库同步范围",

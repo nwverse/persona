@@ -2,17 +2,30 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const calls = vi.hoisted(() => ({ list: [] as { path: string; token?: string; json?: Record<string, string> }[], good: "" }));
 vi.mock("./api", () => ({
+  ApiError: class ApiError extends Error {
+    status: number;
+    body: Record<string, unknown>;
+    constructor(status: number, message: string, body: Record<string, unknown> = {}) {
+      super(message);
+      this.status = status;
+      this.body = body;
+    }
+  },
   api: vi.fn(async (path: string, init?: { token?: string; json?: Record<string, string> }) => {
     calls.list.push({ path, token: init?.token, json: init?.json });
     if (init?.token !== calls.good) throw new Error("invalid token");
     return path === "/auth/tokens" ? { token: "jd_browser", id: "dev1" } : { machines: [] };
   }),
+  clearTemporaryViewToken: vi.fn(),
+  isViewLinkToken: (tok: string) => tok.trim().startsWith("jv_"),
   setPairedToken: vi.fn(),
+  setTemporaryViewToken: vi.fn(),
+  setToken: vi.fn(),
 }));
 
-import { setPairedToken } from "./api";
+import { setPairedToken, setTemporaryViewToken } from "./api";
 import { storeCredentials } from "./compatibility";
-import { deviceName, forgetUnrevoked, keepUnrevoked, pair, pairToken, takeToken, unrevokedTokenId } from "./auth";
+import { deviceName, enterTemporaryView, forgetUnrevoked, isViewLinkToken, keepUnrevoked, pair, pairToken, takeToken, unrevokedTokenId } from "./auth";
 
 describe("pairToken", () => {
   it("keeps bare tokens as they are", () => {
@@ -83,6 +96,33 @@ describe("pair", () => {
   });
 });
 
+describe("enterTemporaryView", () => {
+  beforeEach(() => {
+    calls.list = [];
+    calls.good = "";
+    vi.mocked(setPairedToken).mockClear();
+    vi.mocked(setTemporaryViewToken).mockClear();
+  });
+
+  it("validates a jv_ view link without exchanging for a permanent device token", async () => {
+    calls.good = "jv_readonly123";
+    expect(isViewLinkToken("jv_readonly123")).toBe(true);
+    expect(isViewLinkToken("jp_pair123")).toBe(false);
+    await enterTemporaryView("https://hub.example/persona/c1#token=jv_readonly123");
+    expect(calls.list).toEqual([{ path: "/machines", token: "jv_readonly123", json: undefined }]);
+    expect(setTemporaryViewToken).toHaveBeenCalledWith("jv_readonly123");
+    expect(setPairedToken).not.toHaveBeenCalled();
+  });
+
+  it("rejects non-view tokens without calling the hub or storing anything", async () => {
+    calls.good = "jp_pair123";
+    await expect(enterTemporaryView("jp_pair123")).rejects.toThrow("invalid token");
+    expect(calls.list).toEqual([]);
+    expect(setTemporaryViewToken).not.toHaveBeenCalled();
+    expect(setPairedToken).not.toHaveBeenCalled();
+  });
+});
+
 describe("deviceName", () => {
   it("names the browser and the day it signed in", () => {
     vi.stubGlobal("navigator", { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/130.0 Safari/537.36" });
@@ -96,6 +136,9 @@ describe("takeToken", () => {
   it("takes the token from the query and keeps the rest of the link", () => {
     expect(takeToken("http://hub.example:18660/s/m1/abc?token=t0k&tab=x#top")).toEqual({ token: "t0k", rest: "/s/m1/abc?tab=x#top" });
     expect(takeToken("http://hub.example:18660/?token=t0k")).toEqual({ token: "t0k", rest: "/" });
+  });
+  it("keeps recovery on a sign-in link after consuming its token", () => {
+    expect(takeToken("http://hub.example:18660/persona?token=t0k&safe_ui=1#top")).toEqual({ token: "t0k", rest: "/persona?safe_ui=1#top" });
   });
   it("takes it from the fragment too", () => {
     expect(takeToken("http://hub.example:18660/persona#token=t0k")).toEqual({ token: "t0k", rest: "/persona" });

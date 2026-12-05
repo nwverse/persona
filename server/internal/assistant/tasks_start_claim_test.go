@@ -1,9 +1,10 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -16,9 +17,6 @@ import (
 // failed row's Retry and "Use <launcher> instead", and task_retry may act on the same start. A Retry, task_retry and a
 // plan taking the to-do over share one claim (claimTaskStart), so whichever comes first is the one start; the others
 // start nothing and say so when they asked for a launcher. Machine and launcher names are placeholders.
-
-// errDiskFull fails a start for a reason that is not its launcher's: no health record keeps work off box after it.
-var errDiskFull = errors.New("the disk is full")
 
 // waitingTodoIDPlan plans, from conv1, a task on to-do id that waits for the owner's Start (not read-only), and
 // answers the plan's id.
@@ -34,13 +32,15 @@ func waitingTodoIDPlan(t *testing.T, s *Service, id string) string {
 }
 
 // holdLaunchers makes every launchers.list wait until release (or the test's end), so a start that fits its launcher
-// (work) stays on its way meanwhile.
-func holdLaunchers(t *testing.T, f *fakeHub) (release func()) {
+// (work) stays on its way meanwhile. It also drops the lists the manager keeps for a minute (assistant/launcherlist,
+// #13939): the failed start's list would otherwise answer the next start, which then never waits on the gate.
+func holdLaunchers(t *testing.T, s *Service, f *fakeHub) (release func()) {
 	t.Helper()
 	gate := make(chan struct{})
 	f.mu.Lock()
 	f.launcherGate = gate
 	f.mu.Unlock()
+	s.models.launcherLists.Invalidate("")
 	var once sync.Once
 	release = func() { once.Do(func() { close(gate) }) }
 	t.Cleanup(release)
@@ -77,7 +77,7 @@ func TestTodoIDPlanWhileARetryIsStarting(t *testing.T) {
 	s, f := launcherRetryHub(t)
 	todo, _ := failOnWork(t, s, f, errDiskFull)
 	plan := waitingTodoIDPlan(t, s, todo.ID)
-	release := holdLaunchers(t, f)
+	release := holdLaunchers(t, s, f)
 	if _, err := s.retryTask(context.Background(), todo.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestRetryWhileATodoIDPlanIsStarting(t *testing.T) {
 	s, f := launcherRetryHub(t)
 	todo, _ := failOnWork(t, s, f, errDiskFull)
 	plan := waitingTodoIDPlan(t, s, todo.ID)
-	release := holdLaunchers(t, f)
+	release := holdLaunchers(t, s, f)
 	if p := startPlanBounded(t, s, plan); p.Tasks[0].Error != "" {
 		t.Fatalf("the plan's task: %+v", p.Tasks[0])
 	}
@@ -147,8 +147,8 @@ func TestTodoIDPlanAfterAnotherReopenedTheFailedStart(t *testing.T) {
 	s := newServiceOn(t, f, database)
 	todo, _ := failOnWork(t, s, f, errDiskFull)
 	plan := waitingTodoIDPlan(t, s, todo.ID)
-	if _, ok, err := database.RetryTodo(context.Background(), todo.ID, time.Now()); err != nil || !ok {
-		t.Fatalf("the other assistant's reopen: %v %v", ok, err)
+	if _, run, err := database.RetryTodo(context.Background(), todo.ID, time.Now()); err != nil || run == nil {
+		t.Fatalf("the other assistant's reopen: run = %+v, error = %v", run, err)
 	}
 	p := startPlanBounded(t, s, plan)
 	if task := p.Tasks[0]; !strings.Contains(task.Error, "starting again") {

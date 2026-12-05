@@ -113,18 +113,18 @@ describe("To verify (user_check) visual layering and one-click Pass", () => {
     act(() => root.render(<StrictMode><AssistantActionBar conversation={conversation} /></StrictMode>));
 
     // Red Needs you has 0 items; To verify has 2 items in calm non-attention styling.
-    expect(entry("needs")?.textContent).toBe(t("assistant-tasks.tray_needs_you"));
+    expect(entry("needs")?.textContent).toBe(t("lib-state-labels.needs_you"));
     const verifyBtn = entry("verify");
     expect(verifyBtn).not.toBeNull();
     expect(verifyBtn!.textContent).toBe(`${t("assistant-tasks.tray_verify")}2`);
-    expect(verifyBtn!.querySelector(".bg-attention")).toBeNull();
+    expect(verifyBtn!.querySelector(".bg-status-needs")).toBeNull();
     expect(verifyBtn!.querySelector(".bg-orange")).not.toBeNull();
 
     // Opening To verify shows both rows cleanly without red attention text, and expanding exposes one-click actions.
     act(() => verifyBtn!.click());
     const tray = host.querySelector("[data-tray-verify]")!;
     expect(tray).not.toBeNull();
-    expect(tray.querySelector(".text-attention")).toBeNull();
+    expect(tray.querySelector(".text-status-needs-ink")).toBeNull();
     const rows = [...tray.querySelectorAll<HTMLButtonElement>("button[data-needs-row]")];
     expect(rows).toHaveLength(2);
 
@@ -155,10 +155,10 @@ describe("To verify (user_check) visual layering and one-click Pass", () => {
     const verifyOnly = host.querySelector('[data-case="verify-only"]')!;
     expect(verifyOnly.textContent).toContain(t("sidebar.leader_user_check", { count: 6 }));
     expect(verifyOnly.textContent).not.toContain(t("sidebar.leader_needs_you", { count: 1 }));
-    expect(verifyOnly.querySelector(".text-attention")).toBeNull();
+    expect(verifyOnly.querySelector(".text-status-needs-ink")).toBeNull();
 
     const mixed = host.querySelector('[data-case="mixed"]')!;
-    expect(mixed.querySelector(".text-attention")?.textContent).toBe(t("sidebar.leader_needs_you", { count: 1 }));
+    expect(mixed.querySelector(".text-status-needs-ink")?.textContent).toBe(t("sidebar.leader_needs_you", { count: 1 }));
     expect(mixed.querySelector("[data-direction-user-check]")?.textContent).toBe(t("sidebar.leader_user_check", { count: 6 }));
   });
 });

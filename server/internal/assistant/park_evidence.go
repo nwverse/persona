@@ -23,14 +23,16 @@ const nextActorExternal = "external"
 // fetched by the hub: the supervisor must inspect the linked source before recording it. nil means a legacy park
 // without recorded evidence, not a verified contact. RecordedBy is set by task_review, never trusted from its input.
 type ParkEvidence struct {
-	Kind   string `json:"kind"`
-	Target string `json:"target"`
-	URL    string `json:"url,omitempty"`
-	Wake   string `json:"wake"`
+	Kind   string     `json:"kind"`
+	Watch  *parkWatch `json:"watch,omitempty"`
+	Target string     `json:"target"`
+	URL    string     `json:"url,omitempty"`
+	Wake   string     `json:"wake"`
 	// NextActor is required on admission. Old reviews can have typed evidence without it.
 	NextActor string `json:"next_actor,omitempty"`
 	// InteractionID is an external_event's existing pending owner request, verified against this task's worker.
 	InteractionID string                        `json:"interaction_id,omitempty"`
+	Deploy        *parkDeployment               `json:"deploy_contains,omitempty"`
 	PREvent       string                        `json:"pr_event,omitempty"`
 	Contact       *ParkContact                  `json:"contact,omitempty"`
 	Ready         bool                          `json:"ready,omitempty"`
@@ -53,9 +55,21 @@ func (e *ParkEvidence) clone() *ParkEvidence {
 		return nil
 	}
 	out := *e
+	if e.Watch != nil {
+		w := *e.Watch
+		out.Watch = &w
+	}
+	if e.Watch != nil {
+		w := *e.Watch
+		out.Watch = &w
+	}
 	if e.Contact != nil {
 		c := *e.Contact
 		out.Contact = &c
+	}
+	if e.Deploy != nil {
+		d := *e.Deploy
+		out.Deploy = &d
 	}
 	if e.Reply != nil {
 		w := *e.Reply
@@ -88,6 +102,9 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 		missing = append(missing, "evidence.next_actor: only the owner can take the next step: use needs_user with why_owner, reason, recommend, options and cost_of_waiting")
 	default:
 		missing = append(missing, "evidence.next_actor (external for a third party, a system or a date that needs no owner action; use needs_user for owner action)")
+	}
+	if e.Watch != nil && e.Kind != "watch" {
+		missing = append(missing, "evidence.watch applies only to watch")
 	}
 	want := ""
 	switch e.Kind {
@@ -124,8 +141,16 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 		}
 	case "external_event":
 		want = parkExternalEvent
-		if !parkSourceURL(e.URL) {
+		if e.Deploy == nil && !parkSourceURL(e.URL) {
 			missing = append(missing, "evidence.url (the observable external object)")
+		}
+	case "watch":
+		want = parkExternalEvent
+		if err := readParkWatch(e.Watch); err != nil {
+			missing = append(missing, err.Error())
+		}
+		if e.URL != "" || e.PREvent != "" || e.Deploy != nil || e.Reply != nil || e.InteractionID != "" {
+			missing = append(missing, "watch must be the sole external binding")
 		}
 	case "date":
 		want = parkDate
@@ -147,8 +172,15 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 	if e.Reply != nil && (e.Kind != "person_reply" || !parkReplyBinding(e)) {
 		missing = append(missing, "evidence.reply (person_reply only: larkcli source, brand, app_id, account_open_id, person_open_id, chat_id, thread_id and request_message_id matching the sent topic link)")
 	}
-	if e.PREvent != "" && (e.Kind != "external_event" || !externalPREvent(e.PREvent) || githubParkPRURL(e.URL) == "") {
-		missing = append(missing, "evidence.pr_event (external_event with a GitHub PR URL: terminal or terminal_or_review)")
+	if e.PREvent != "" && (!(e.Kind == parkExternalEvent && externalPREvent(e.PREvent) ||
+		e.Kind == "merge_review" && e.PREvent == prEventMerged) || githubParkPRURL(e.URL) == "" && (!otherReviewLink(e.URL) || e.PREvent == prEventTerminalOrReview)) {
+		missing = append(missing, "evidence.pr_event (PR/MR URL: merged or terminal states; terminal_or_review requires GitHub, otherwise use watch)")
+	}
+	if d := e.Deploy; d != nil {
+		d.Commit = strings.ToLower(strings.TrimSpace(d.Commit))
+		if !d.valid() || e.Kind != parkExternalEvent || e.URL != "" || e.PREvent != "" || e.InteractionID != "" {
+			missing = append(missing, "evidence.deploy_contains (external_event only, with local_hub, nwverse/persona and a full commit SHA; use it as the sole external binding)")
+		}
 	}
 	return e, missing
 }

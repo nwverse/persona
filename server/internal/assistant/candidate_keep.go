@@ -109,7 +109,7 @@ func (s *Service) keepTierCandidate(ctx context.Context, p *ModelProfile, machin
 	if keep == nil {
 		return false
 	}
-	if name, ok := p.lookupTier(keep.Prev.Tier); !ok || name != pick.Name {
+	if name, ok := p.LookupTier(keep.Prev.Tier); !ok || name != pick.Name {
 		return false
 	}
 	i := keepIndex(list, keep.Prev)
@@ -117,12 +117,15 @@ func (s *Service) keepTierCandidate(ctx context.Context, p *ModelProfile, machin
 		return false
 	}
 	c := list[i]
+	scope := ""
 	if len(list) > 1 {
-		if ok, _, _ := s.availabilityOn(machine).check(ctx, c.Launcher); !ok {
+		status := s.availabilityOn(machine).checkQuota(ctx, c.Launcher)
+		if !status.available {
 			return false
 		}
+		scope = status.scope
 		if c.Model != "" {
-			resolved, offered := s.resolveLauncherModel(ctx, machine, c.Launcher, c.Model)
+			resolved, offered := s.resolveCandidateModel(ctx, machine, c.Launcher, c.Model)
 			if !offered {
 				return false
 			}
@@ -132,7 +135,7 @@ func (s *Service) keepTierCandidate(ctx context.Context, p *ModelProfile, machin
 	}
 	now := time.Now()
 	facts := keepFacts{ReworkRounds: keep.Rework, FailStreak: keep.Prev.Failed,
-		Headroom: s.candidateHeadroomAt(ctx, s.usageAccounts(ctx), machine, c.Launcher, c.Model, now)}
+		Headroom: s.dispatchHeadroom(ctx, c, scope, s.usageAccounts(ctx), machine, now, pick.Policy)}
 	rule, args := keepSwitch(facts, now)
 	if rule == "" || len(list) == 1 {
 		pick.Candidate, pick.Reason = i, dispatchKept
@@ -210,8 +213,8 @@ func keepsTier(p *ModelProfile, params map[string]any, prev TaskDispatch) bool {
 	if p == nil {
 		return tier == prev.Tier
 	}
-	a, okA := p.lookupTier(tier)
-	b, okB := p.lookupTier(prev.Tier)
+	a, okA := p.LookupTier(tier)
+	b, okB := p.LookupTier(prev.Tier)
 	return okA && okB && a == b
 }
 

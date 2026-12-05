@@ -34,6 +34,15 @@ const (
 	progressLinksMost = 5
 )
 
+const (
+	// briefLeaderProgressFresh is how long a leader_progress reads as the current summary in the
+	// Leaders line; an older one only contributes its last-update timestamp and stale marker.
+	briefLeaderProgressFresh = 24 * time.Hour
+	// briefLeaderParkLong is the park age at which an explicit external wait earns a compact mention
+	// in the Leaders line (the same "over a day" bar as the inbox's long-wait list).
+	briefLeaderParkLong = 24 * time.Hour
+)
+
 // leaderProgress is a leader's summary of its direction.
 type leaderProgress struct {
 	Reached  string    `json:"reached,omitempty"`
@@ -143,6 +152,7 @@ func (s *Service) toolLeaderProgress(ctx context.Context, self string, args json
 // leaderProgressReport keeps p as leader lead's latest and tells the extensions that subscribe (false: this hub tells
 // none).
 func (s *Service) leaderProgressReport(ctx context.Context, lead string, p leaderProgress) (bool, error) {
+	leadMachine := s.directionMachine(ctx, s.settings(ctx), lead)
 	b := &s.directions
 	b.mu.Lock()
 	if !s.directionsLocked(ctx) {
@@ -152,8 +162,10 @@ func (s *Service) leaderProgressReport(ctx context.Context, lead string, p leade
 	d := b.m[lead]
 	created := d == nil
 	if created { // a leader the sync has not recorded yet
-		d = &direction{MachineID: s.settings(ctx).MachineID, By: directionByAssistant, At: p.At}
+		d = &direction{MachineID: leadMachine, By: directionByAssistant, At: p.At}
 		b.m[lead] = d
+	} else if d.Outside == nil && d.MachineID == "" && leadMachine != "" {
+		d.MachineID = leadMachine
 	}
 	previous := d.Progress
 	cp := p
@@ -238,7 +250,10 @@ func (s *Service) directionSessionNames(ctx context.Context, cfg Settings, title
 
 // todoDirectionLabels includes recorded directions even after they stop receiving new work.
 func (s *Service) todoDirectionLabels(ctx context.Context, cfg Settings) map[string]string {
-	titles, _ := s.conversationTitles()
+	titles, ok := s.conversationTitles()
+	if !ok {
+		rejectTodoListCache(ctx)
+	}
 	return s.directionNames(ctx, cfg, titles, true)
 }
 
@@ -247,6 +262,9 @@ func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[s
 	b := &s.directions
 	b.mu.Lock()
 	loaded := s.directionsLocked(ctx)
+	if !loaded {
+		rejectTodoListCache(ctx)
+	}
 	if !loaded && !includeEnded {
 		b.mu.Unlock()
 		return nil
@@ -272,14 +290,14 @@ func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[s
 	b.mu.Unlock()
 
 	// A list validator needs only projects that supply a direction's fallback name.
-	opened := s.kb.cur.Load()
-	available := opened != nil && s.kbOn(ctx)
+	opened := s.knowledge.Current()
+	available := opened != nil && s.knowledge.On(ctx)
 	projects := map[string]string{}
 	names := make(map[string]string, len(records))
 	for id, d := range records {
 		if _, known := projects[d.Project]; available && d.Name == "" && d.Project != "" && !known {
 			projects[d.Project] = ""
-			if project, ok := opened.eng.Store.Project(d.Project); ok {
+			if project, ok := opened.Store.Project(d.Project); ok {
 				projects[d.Project] = project.Name
 			}
 		}
@@ -292,11 +310,18 @@ func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[s
 // leader with no name at all is called by its id.
 func (s *Service) leaderNames(ctx context.Context, ids []string) map[string]string {
 	titles, _ := s.conversationTitles()
-	pn, ok := s.projectNames(ctx)
+	ds := make(map[string]*direction, len(ids))
+	slugs := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if d := s.directionOf(id); d != nil {
+			ds[id], slugs = d, append(slugs, d.Project)
+		}
+	}
+	pn, ok := s.projectNames(ctx, slugs...)
 	out := make(map[string]string, len(ids))
 	for _, id := range ids {
 		var name string
-		if d := s.directionOf(id); d != nil {
+		if d := ds[id]; d != nil {
 			name = nameOf(d, titles[id].title, pn, ok)
 		} else {
 			name = directionName(nil, titles[id].title, "")
@@ -308,9 +333,13 @@ func (s *Service) leaderNames(ctx context.Context, ids []string) map[string]stri
 
 // briefLeaders are the current leaders as the briefings list them, one line each (#3609): the direction's name, its
 // open tasks, how many wait for the owner (a review that needs the owner's decision, a plan waiting for Start counts
-// with the plans) and how many were reported stuck in the last day, and its leader's latest summary of the day.
+// with the plans) and how many were reported stuck in the last day, with the longest current inactivity, plus tasks
+// parked for over a day, and its leader's latest summary. The summary keeps its owner-zone timestamp: a fresh one
+// shows its parts, an older one only the stale marker with that timestamp, so last night's closeout is never called
+// today's missing summary.
 func (s *Service) briefLeaders(ctx context.Context, now time.Time) []prompts.BriefLeader {
 	cfg := s.settings(ctx)
+	l, loc := s.lang(ctx), s.location(ctx)
 	var out []prompts.BriefLeader
 	stuck := map[string]time.Time{}
 	b := &s.lreports
@@ -333,6 +362,7 @@ func (s *Service) briefLeaders(ctx context.Context, now time.Time) []prompts.Bri
 			continue
 		}
 		bl := prompts.BriefLeader{Name: names[id]}
+		var stuckOldest, parkOldest time.Time
 		for _, t := range todos {
 			if t.DoneAt != nil || t.Supervision == nil || t.Supervision.Supervisor != id {
 				continue
@@ -343,11 +373,34 @@ func (s *Service) briefLeaders(ctx context.Context, now time.Time) []prompts.Bri
 				bl.Waiting++ // counted once: waiting on the owner, whether or not it was also reported stuck
 			case ok && now.Sub(at) < 24*time.Hour:
 				bl.Stuck++
+				// The stall clock is the same last-activity source taskStuck uses, without live
+				// session lookups: the compact line names the longest inactivity, not a reason.
+				if last := triageLastActivity(listedTodo{Todo: t}, triageLookup(nil), time.Time{}, false); !last.IsZero() &&
+					(stuckOldest.IsZero() || last.Before(stuckOldest)) {
+					stuckOldest = last
+				}
+			}
+			if r := t.Supervision.parking(); r != nil && !r.At.IsZero() && now.Sub(r.At) >= briefLeaderParkLong {
+				bl.ParkedLong++
+				if parkOldest.IsZero() || r.At.Before(parkOldest) {
+					parkOldest = r.At
+				}
 			}
 		}
-		if d := s.directionOf(id); d != nil && d.Progress != nil && now.Sub(d.Progress.At) < 24*time.Hour {
+		if bl.Stuck > 0 && !stuckOldest.IsZero() {
+			bl.StuckWait = boardWait(l, boardWaited(now, stuckOldest))
+		}
+		if bl.ParkedLong > 0 {
+			bl.ParkedWait = boardWait(l, boardWaited(now, parkOldest))
+		}
+		if d := s.directionOf(id); d != nil && d.Progress != nil {
 			p := d.Progress
-			bl.Reached, bl.Doing, bl.NeedsYou = clip(p.Reached, 120), clip(p.Doing, 120), clip(p.NeedsYou, 120)
+			bl.UpdatedAt = p.At.In(loc).Format("01-02 15:04")
+			if now.Sub(p.At) < briefLeaderProgressFresh {
+				bl.Reached, bl.Doing, bl.NeedsYou = clip(p.Reached, 120), clip(p.Doing, 120), clip(p.NeedsYou, 120)
+			} else {
+				bl.Stale = true
+			}
 		}
 		out = append(out, bl)
 	}

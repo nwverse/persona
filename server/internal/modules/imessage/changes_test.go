@@ -125,6 +125,52 @@ func TestSearch(t *testing.T) {
 	}
 }
 
+func TestSearchDoesNotMatchMaskedCodeDigits(t *testing.T) {
+	ctx := context.Background()
+	since := time.Date(2016, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	r := fixture(t)
+	for _, query := range []string{"123456", "1234"} {
+		hits, err := r.Search(ctx, query, 10, since, KeepAll)
+		if err != nil {
+			t.Fatalf("Search(%q): %v", query, err)
+		}
+		if len(hits) != 0 {
+			t.Fatalf("Search(%q) matched masked verification code: %+v", query, hits)
+		}
+	}
+
+	mc := multiChatFixture(t)
+	modifyMultiChatFixture(t, mc, `
+UPDATE message SET text = 'Your verification code is 482913' WHERE ROWID = 3;
+UPDATE message SET text = 'Room 482913 confirmed' WHERE ROWID = 7;
+`)
+
+	hits, err := mc.Search(ctx, "654321", 10, fixtureSince, KeepContacts)
+	if err != nil {
+		t.Fatalf("Search(654321): %v", err)
+	}
+	if len(hits) != 0 {
+		t.Fatalf("Search(654321) matched masked verification code: %+v", hits)
+	}
+
+	hits, err = mc.Search(ctx, "482913", 10, fixtureSince, KeepContacts)
+	if err != nil {
+		t.Fatalf("Search(482913): %v", err)
+	}
+	if len(hits) != 1 || hits[0].Message.Text != "Room 482913 confirmed" {
+		t.Fatalf("Search(482913) = %+v, want only non-code message", hits)
+	}
+
+	hits, err = mc.Search(ctx, "verification code", 10, fixtureSince, KeepContacts)
+	if err != nil {
+		t.Fatalf("Search(verification code): %v", err)
+	}
+	if len(hits) != 1 || hits[0].Message.Text != "Your verification code is ••••" {
+		t.Fatalf("Search(verification code) = %+v, want masked verification message", hits)
+	}
+}
+
 func TestMaskCodes(t *testing.T) {
 	for in, want := range map[string]string{
 		"【示例】验证码 123456，5 分钟内有效":            "【示例】验证码 ••••，5 分钟内有效",

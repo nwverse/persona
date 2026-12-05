@@ -13,7 +13,11 @@ import (
 )
 
 // hasPending: a card of the conversation's turn waits for an answer. A question asked without waiting is no such
-// card: its turn ended when it went up, and that turn's closing words are the answer to send (ask_later.go).
+// card: its turn ended when it went up, and that turn's closing words are the answer to send (ask_later.go). Nor is
+// a detachable command card whose initial wait has already released its tool call (approval_detached.go, keepWaiting):
+// the card stays up for a day while the turn has ended. While its initial hook still blocks, or while local coordinator
+// state is absent/unprepared (e.g. during a restart or handover before journal restoration completes), the card holds
+// the run conservatively.
 func (s *Service) hasPending(ctx context.Context, machine, session string) bool {
 	var res struct {
 		Interactions []proto.Interaction `json:"interactions"`
@@ -22,8 +26,22 @@ func (s *Service) hasPending(ctx context.Context, machine, session string) bool 
 		return false
 	}
 	return slices.ContainsFunc(res.Interactions, func(ix proto.Interaction) bool {
-		return ix.MachineID == machine && ix.SessionID == session && !ix.AskedWithoutWaiting()
+		return ix.MachineID == machine && ix.SessionID == session && !ix.AskedWithoutWaiting() &&
+			!s.detachedCommandCard(ix)
 	})
+}
+
+func (s *Service) detachedCommandCard(ix proto.Interaction) bool {
+	if ix.Kind != proto.IxPermission || !ix.Detachable {
+		return false
+	}
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	p := s.fleet.interactions[ix.ID]
+	if p == nil || p.prepared == nil {
+		return false
+	}
+	return p.prepared.waiting || p.prepared.terminal
 }
 
 // pendingIDs maps each waiting card's ID to its occurrence timestamp (nil when the hub could not be asked).
@@ -155,7 +173,7 @@ func (s *Service) checkChannelRun(id string) (unrelated bool) {
 			return
 		}
 		if empty && res.Stopped == "" {
-			if !snap.Asked() && s.askAgain(ctx, r, prog, rd.Last) {
+			if !snap.Asked() && s.askAgain(ctx, r, prog, rd.Last, rd.History, rd.Rescanned) {
 				return
 			}
 			reason := s.noAnswerReason(look.Lang, res.Answer)
@@ -169,7 +187,7 @@ func (s *Service) checkChannelRun(id string) (unrelated bool) {
 // askAgain sends the conversation of a turn that ended without an answer (nothing, or a placeholder like "No
 // response requested.") a message asking for it, once; the run then waits for that turn. False when it was not
 // sent (a coding agent's conversation is not asked: the message would land in its work).
-func (s *Service) askAgain(ctx context.Context, r *channel.Run, prog *chanLive, last int) bool {
+func (s *Service) askAgain(ctx context.Context, r *channel.Run, prog *chanLive, last int, history string, renumbered bool) bool {
 	if r.TargetKind == channel.TargetAgent {
 		return false
 	}
@@ -199,7 +217,7 @@ func (s *Service) askAgain(ctx context.Context, r *channel.Run, prog *chanLive, 
 	s.logf("channels: %s: no answer this turn; asked the conversation again", r.ID)
 	c := &s.chans
 	c.mu.Lock()
-	r.AskAgain(last, id, channel.Probe(body), c.clock().UTC())
+	r.AskAgainIn(last, history, renumbered, id, channel.Probe(body), c.clock().UTC())
 	prog.unsettled, prog.checked, prog.notFound = time.Time{}, time.Time{}, false
 	s.saveChannelStateLocked()
 	c.mu.Unlock()
@@ -220,14 +238,15 @@ type busTranscript struct {
 	machine, session string
 }
 
-func (b busTranscript) ItemsAfter(ctx context.Context, after int) ([]proto.Item, bool, int, error) {
+func (b busTranscript) ItemsAfter(ctx context.Context, after int) ([]proto.Item, bool, int, string, error) {
 	var res struct {
 		Items     []proto.Item `json:"items"`
 		MoreAfter bool         `json:"more_after"`
 		ToSeq     int          `json:"to_seq"`
+		History   string       `json:"history"`
 	}
 	err := b.s.call(ctx, b.machine, DeviceSessionItems, map[string]any{"session_id": b.session, "after_seq": after, "lazy_images": true}, &res)
-	return res.Items, res.MoreAfter, res.ToSeq, err
+	return res.Items, res.MoreAfter, res.ToSeq, res.History, err
 }
 
 func (b busTranscript) Full(ctx context.Context, id string) (proto.Item, error) {
@@ -311,7 +330,7 @@ func (s *Service) finishChannelRun(r *channel.Run, res *channel.Result) (unrelat
 	c.mu.Lock()
 	prog.failing = time.Time{}
 	if res.Held {
-		r.Hold(res.Last, now.UTC())
+		r.HoldIn(res.Last, res.History, res.Rescanned, now.UTC())
 		prog.unsettled = time.Time{}
 		delete(r.Ext, "card") // the next turn gets its own progress message
 		for _, k := range []string{"cot", "cot_msg", "cot_para", "cot_calls", "cot_done", "cot_off", "cot_answer"} {
@@ -440,8 +459,8 @@ func (s *Service) channelTurnEnded(ctx context.Context, machine, session string)
 	// An old held wait can end during these checks. Reconsider the new turn only for that confirmed unrelated end;
 	// a remaining run or an answer actually sent still suppresses its mirrors through channelAnswered.
 	if (len(ids) == 0 || unrelated) && !s.quietTaskTurn(ctx, machine, session) && !s.channelAnswered(ctx, machine, session) {
-		s.feishuMirror(ctx, machine, session)
-		s.extensionMirror(ctx, machine, session)
+		s.feishuMirrorChecked(ctx, machine, session, true)
+		s.extensionMirrorChecked(ctx, machine, session, true)
 	}
 }
 

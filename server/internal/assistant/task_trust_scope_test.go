@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -102,14 +104,6 @@ func TestTrustCoversTreeSpellingsAndBreadth(t *testing.T) {
 	}
 }
 
-func trustFixture(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.devices = []Device{{ID: "box", Name: "Box", Home: "/home/me", HomeReal: "/data/home/me", Online: true, Reachable: true},
-		{ID: "server", Name: "Server", Home: "/root", Online: true, Reachable: true}}
-	return newServiceOn(t, f, &memStore{}), f
-}
-
 // The plan card's "Start these directly" on a task in a folder lets the next writable tasks in that folder's subfolders
 // and in its other spellings start without a card; one elsewhere still waits for Start.
 func TestPlanStartsAtOnceInARememberedFolderTree(t *testing.T) {
@@ -161,7 +155,7 @@ func TestTaskTrustSettingsTool(t *testing.T) {
 				t.Error("no card appeared")
 				return
 			}
-			if q.Summary != card {
+			if cardChange(q.Summary) != card {
 				t.Errorf("card %+v, want %q", q, card)
 			}
 			allow := true
@@ -233,7 +227,7 @@ func TestTaskTrustSettingsToolWindows(t *testing.T) {
 				t.Error("no card appeared")
 				return
 			}
-			if q.Summary != card {
+			if cardChange(q.Summary) != card {
 				t.Errorf("card %+v, want %q", q, card)
 			}
 			allow := true

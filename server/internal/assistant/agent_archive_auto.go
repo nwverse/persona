@@ -111,7 +111,7 @@ func sessionClosed(c proto.Session) bool {
 // wakePending: the manager is to act on c by itself (a wake to check, a "Continue"), or c waits on something the
 // manager follows for it (the user's answer, another agent, CI, a moment's model failure).
 func wakePending(c proto.Session) bool {
-	return c.Work != nil && (c.Work.Phase == proto.WorkBlocked || c.Work.WakeAt != nil)
+	return c.Work != nil && (c.Work.Phase == proto.WorkBlocked || !c.Work.WakeAt.IsZero())
 }
 
 // autoArchivable says whether c may be archived by itself now: closed, idle for `idle` since its last step, since its
@@ -201,7 +201,11 @@ func (s *Service) archiveClosedSessions(ctx context.Context, now time.Time) int 
 		if !autoArchivable(row, now, idle, open, filed[[2]string{s.canonical(key[0]), key[1]}], onTodo, reviewer, lastDone) {
 			continue
 		}
-		if err := s.noteAgentArchive(ctx, row, true); err != nil {
+		actx := withArchiveSource(ctx, &proto.ArchiveSource{
+			Kind:   proto.ArchiveSourceAutoClosed,
+			Action: proto.ArchiveActionAutoClosed,
+		})
+		if err := s.noteAgentArchive(actx, row, true); err != nil {
 			s.logf("auto archive %s/%s: %v", row.MachineID, short(row.SessionID), err)
 			break // the records could not be written: the next pass tries again
 		}

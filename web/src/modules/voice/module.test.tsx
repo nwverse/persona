@@ -91,7 +91,7 @@ describe("the voice module", () => {
       await flush();
       expect(seen.action).toBeDefined();
     }, { timeout: 5000 });
-    expect(seen.action).toMatchObject({ icon: "voice", primary: true, attributes: { "data-testid": "composer-voice", "data-voice-mode": "start" } });
+    expect(seen.action).toMatchObject({ icon: "call", primary: true, attributes: { "data-testid": "composer-voice", "data-voice-mode": "start" } });
     expect(seen.taken).toBe(false);
     expect(host.querySelector('[data-testid="voice-asking"]')).toBeNull();
     expect(load).toHaveBeenCalledTimes(1);

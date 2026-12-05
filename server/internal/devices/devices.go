@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"slices"
@@ -21,8 +22,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
+	"github.com/coder/websocket"
+
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -85,7 +90,9 @@ type Options struct {
 	// OnEvent sees each of the node's events before the hub does (handled: not passed on).
 	Own         func(ctx context.Context, machine string) map[string]json.RawMessage
 	OnConnected func(machine string)
-	OnEvent     func(machine, event string, params json.RawMessage) (handled bool)
+	// OnResumed is told when a previously lost transport becomes usable again.
+	OnResumed func(machine string)
+	OnEvent   func(machine, event string, params json.RawMessage) (handled bool)
 	// DialNode replaces every way to a machine's node with a connection to an in-process one (tests; nil for a
 	// machine: its own ways).
 	DialNode func(machine string) func(context.Context) (net.Conn, error)
@@ -125,6 +132,9 @@ type Options struct {
 	// HeldChanged: what is held for a machine's Agents changed (held.go): its rows are published again, with
 	// HeldMessages' read anew (the assistant's publishSessions). nil: nobody draws them.
 	HeldChanged func(machine string)
+	// DoctorChecks returns manager-side self-check entries appended to a machine's node.doctor / node.doctor.fix
+	// report (for example, mismatches between selectable picker launchers and the execution catalog). nil: none.
+	DoctorChecks func(ctx context.Context, machine string, lang i18n.Lang, fix bool) []devicewire.DoctorCheck
 }
 
 // Devices is every computer the manager carries.
@@ -136,6 +146,7 @@ type Devices struct {
 	net        netBridge     // tunnels between computers bridged in memory (net_bridge.go)
 	held       heldBook      // the owner's messages held for Agents whose computer is away (held.go)
 	heldStarts heldStartBook // the owner's new-Agent starts held while their computer is away (held_starts.go)
+	replay     replayBook    // where the nodes' events were read, handed to the next manager (replay.go)
 
 	mu    sync.Mutex
 	cfg   devicewire.Config
@@ -206,13 +217,15 @@ type Devices struct {
 	metricWrites chan db.MachineSample
 	metricsWait  time.Duration
 
-	usageWin usageWindowsHub // subscription rate-limit windows across machines (usagewindows.go, #2432)
-	usageGW  usageGateways   // the account-pool gateways that add accounts to it (usagegateways.go, #2595)
-	usageBal usageBalances   // the launchers' prepaid balances that add accounts to it (usagebalance.go, #11825)
+	usageWin    usageWindowsHub // subscription rate-limit windows across machines (usagewindows.go, #2432)
+	routeEpochs routeEpochGen   // process-start-scoped session route lease epochs (route_leases.go, #12604)
+	usageGW     usageGateways   // the account-pool gateways that add accounts to it (usagegateways.go, #2595)
+	usageBal    usageBalances   // the launchers' prepaid balances that add accounts to it (usagebalance.go, #11825)
 
 	// reqPrefix and reqSeq make the nodes' requests' keys for the hub (devices.request), unique across managers.
-	reqPrefix string
-	reqSeq    atomic.Uint64
+	reqPrefix    string
+	reqSeq       atomic.Uint64
+	backfillGate readPriorityGate // yields bulk history backfills to foreground reads/watches (read_priority.go)
 }
 
 // New makes the manager's devices; Run connects them once the hub handed over its config.
@@ -305,6 +318,11 @@ func (d *Devices) Run(ctx context.Context) error {
 	d.links.closeAll("manager stopping")
 	stopMachines()
 	d.workers.Wait()
+	// Every machine's connection ended now (Machine.detach noted where each was read): the next manager asks the
+	// nodes for what came after (replay.go).
+	rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	d.saveReplay(rctx)
+	rcancel()
 	d.closeTailcat()
 	return ctx.Err()
 }
@@ -718,6 +736,9 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 	if strings.HasPrefix(p.Method, "session.codex.takeover.") {
 		return nil, &rpc.Error{Code: "user_confirmation_required", Message: i18n.Err("codex-takeover.user_only").Error()}
 	}
+	if strings.HasPrefix(p.Method, "session.claude.takeover.") {
+		return nil, &rpc.Error{Code: "user_confirmation_required", Message: i18n.Err("claude-takeover.user_only").Error()}
+	}
 	if strings.HasPrefix(p.Method, "net.") {
 		return nil, errReservedNetMethod
 	}
@@ -788,7 +809,19 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 		snapshot = new(sessionSnapshot)
 	}
 	modeSID, modeFrom, modeTo, recordMode := m.modeSetFrom(p, params) // the record of mode changes (mode_changes.go)
-	var nodeParams any = params
+	var out json.RawMessage
+	var err error
+	var routeMeta routeWriteMeta
+	invoked := false
+	if p.Method == "session.items" && isBackfillItemsParams(params) {
+		release, acqErr := d.acquireBackfillRead(ctx, m)
+		if acqErr != nil {
+			return nil, acqErr
+		}
+		defer release()
+	} else if isForegroundRelayMethod(p.Method, params) {
+		defer d.enterForegroundRead(m)()
+	}
 	if p.Method == devicewire.MethodPortDial {
 		var dial devicewire.PortDial
 		if err := json.Unmarshal(params, &dial); err != nil {
@@ -798,12 +831,20 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 		if p.StreamVersion == devicewire.PortStreamHalfCloseV1 {
 			dial.StreamVersion = p.StreamVersion
 		}
-		nodeParams = dial
+		invoked = true
+		err = m.callWithSnapshot(ctx, p.Method, dial, &out, snapshot)
+	} else {
+		params, routeMeta, err = m.callWithSessionLane(ctx, p.Method, params, func(callParams json.RawMessage) error {
+			invoked = true
+			out = nil
+			return m.callWithSnapshot(ctx, p.Method, callParams, &out, snapshot)
+		})
 	}
-	var out json.RawMessage
-	err := m.callWithSnapshot(ctx, p.Method, nodeParams, &out, snapshot)
 	if try, ok := ctx.Value(heldDeliveryKey{}).(*heldTry); ok {
-		try.called, try.err = true, err // a held delivery is judged on this call alone (held.go)
+		try.called, try.err = invoked, err // a held delivery is judged on this call alone (held.go)
+	}
+	if err == nil && routeMeta.route.Valid() {
+		m.recordRouteWriteSuccess(routeMeta.sessionID, routeMeta.route)
 	}
 	if recordMode && err == nil {
 		m.recordModeSet(p.Actor, modeSID, modeFrom, modeTo, out)
@@ -827,8 +868,16 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 			Sessions []proto.Session `json:"sessions"`
 		}
 		if json.Unmarshal(out, &list) == nil && list.Sessions != nil {
-			m.acceptSessionsList(snapshot, list.Sessions, true)
+			sessions, accepted := m.acceptSessionsList(snapshot, list.Sessions, true)
+			if accepted && m.hasRouteLeaseAnnotations() {
+				if raw, merr := json.Marshal(map[string]any{"sessions": sessions}); merr == nil {
+					out = raw
+				}
+			}
 		}
+	}
+	if p.Method == "node.doctor" || p.Method == "node.doctor.fix" {
+		out = m.enrichDoctor(ctx, p.Method, params, out)
 	}
 	if out == nil {
 		out = json.RawMessage(`{}`)
@@ -839,20 +888,60 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 	return out, nil
 }
 
+// isTransportError reports whether err is a raw stream/socket/WebSocket I/O failure whose Go type would be lost
+// across the manager–hub bus if left uncoded.
+func isTransportError(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.ErrClosedPipe) || errors.Is(err, io.ErrShortWrite) ||
+		errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return true
+	}
+	var ce websocket.CloseError
+	return errors.As(err, &ce)
+}
+
 // wireError codes an error for the bus: what the hub turns back into its own. What may have reached the node (its
-// connection dropped with the call out, the time ran out) is coded apart from what never left (offline).
+// connection dropped with the call out, the time ran out) is coded apart from what never left (offline or reconnecting).
 func wireError(err error) error {
 	var re *rpc.Error
 	switch {
 	case errors.As(err, &re):
 		return re
-	case errors.Is(err, rpc.ErrDropped), errors.Is(err, context.Canceled): // the request had gone out (cut short: the
-		// manager stopping, its bus connection going)
+	case errors.Is(err, apierr.ErrReconnecting), errors.Is(err, rpc.ErrSuspended):
+		return &rpc.Error{
+			Code:    devicewire.CodeNodeReconnecting,
+			Message: err.Error(),
+			Data:    json.RawMessage(`{"delivered":"none","retryable":true}`),
+		}
+	case errors.Is(err, rpc.ErrDropped): // the request had gone out (or writing started before the link failed)
+		return &rpc.Error{Code: devicewire.CodeNodeClosed, Message: err.Error()}
+	case errors.Is(err, rpc.ErrNotSent):
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error()}
+		case errors.Is(err, context.Canceled):
+			return &rpc.Error{Code: devicewire.CodeNodeClosed, Message: err.Error()}
+		case errors.Is(err, errOffline), errors.Is(err, rpc.ErrClosed), isTransportError(err):
+			return &rpc.Error{Code: devicewire.CodeMachineOffline, Message: err.Error()}
+		}
+	case errors.Is(err, context.Canceled): // cut short (manager stopping, bus connection going)
 		return &rpc.Error{Code: devicewire.CodeNodeClosed, Message: err.Error()}
 	case errors.Is(err, errOffline), errors.Is(err, rpc.ErrClosed): // closed before it went out
 		return &rpc.Error{Code: devicewire.CodeMachineOffline, Message: err.Error()}
 	case errors.Is(err, context.DeadlineExceeded):
 		return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error()}
+	case isTransportError(err):
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error()}
+		}
+		// Any raw transport write/stream failure not marked ErrNotSent may have partially reached the node.
+		return &rpc.Error{Code: devicewire.CodeNodeClosed, Message: err.Error()}
 	}
 	return err
 }
@@ -866,7 +955,7 @@ func (d *Devices) Notify(p devicewire.NodeEvent) {
 			return // correlation is optional, but an invalid id must never consume the machine's note budget
 		}
 	}
-	if strings.HasPrefix(p.Event, "session.codex.takeover.") {
+	if strings.HasPrefix(p.Event, "session.codex.takeover.") || strings.HasPrefix(p.Event, "session.claude.takeover.") {
 		return
 	}
 	if hubEventBlocked(p.Event, p.Params) {
@@ -925,7 +1014,9 @@ func (d *Devices) summaryOf(m *Machine) Summary {
 	m.mu.Lock()
 	s := Summary{ID: m.cfg.ID, Name: m.name(), Kind: m.cfg.Kind, SSHHost: m.cfg.SSHHost, Home: m.info.Home,
 		HomeReal: m.info.HomeReal, DataDir: m.info.DataDir, Executable: m.info.Executable,
-		Online: m.online || m.warmLocked(time.Now())}
+		Online:                m.online || m.warmLocked(time.Now()),
+		RepoAdapters:          m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.RepoAdapters),
+		WebBundleReviewModels: m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.WebBundleReviewModels)}
 	m.mu.Unlock()
 	s.Reachable = m.reachable()
 	return s
@@ -1029,8 +1120,10 @@ type Summary struct {
 	// Executable is the file its node runs from (proto.NodeInfo.Executable), as the node.info its connection began with
 	// said: the same for as long as that connection lasts. "" from a node that does not say. The assistant names it to
 	// the Agents there without asking the node again (assistant/task_handoff.go, nodeExecutable).
-	Executable        string
-	Online, Reachable bool
+	Executable            string
+	Online, Reachable     bool
+	RepoAdapters          bool // the online node advertised a local repository adapter
+	WebBundleReviewModels bool
 }
 
 // Shown is how a machine's sessions are shown now, for a reader that takes them as the computer's word (the assistant's
@@ -1132,12 +1225,31 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	}
 	actor := devicewire.ModeActorOf(ctx)
 	sid, from, to, record := m.modeSetFrom(devicewire.NodeCall{Method: method, Actor: actor}, params)
+	if method == "session.items" && isBackfillItemsParams(params) {
+		release, err := d.acquireBackfillRead(ctx, m)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	} else if isForegroundCallNodeRead(method, params) {
+		defer d.enterForegroundRead(m)()
+	}
 	var out json.RawMessage
-	if err := m.call(ctx, method, params, &out); err != nil {
+	_, routeMeta, err := m.callWithSessionLane(ctx, method, params, func(callParams json.RawMessage) error {
+		out = nil
+		return m.call(ctx, method, callParams, &out)
+	})
+	if err != nil {
 		return nil, err
+	}
+	if routeMeta.route.Valid() {
+		m.recordRouteWriteSuccess(routeMeta.sessionID, routeMeta.route)
 	}
 	if record {
 		m.recordModeSet(actor, sid, from, to, out)
+	}
+	if method == "node.doctor" || method == "node.doctor.fix" {
+		out = m.enrichDoctor(ctx, method, params, out)
 	}
 	return out, nil
 }

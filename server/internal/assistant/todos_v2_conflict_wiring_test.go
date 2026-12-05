@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -8,8 +10,9 @@ import (
 
 func TestTodosV2ConflictOffBypass(t *testing.T) {
 	s, _ := transferEnv(t)
+	setTodosV2Enabled(t, s, false)
 
-	// Default todos_v2=false: dispatch two same-repo tasks with overlapping write_prefixes and changed_files.
+	// With Labs off, dispatch two same-repo tasks with overlapping write prefixes and changed files.
 	out1, bad := dispatchToolFrom(t, s, "lead0001", "task_plan", dispatchTaskArgs("Off task A", map[string]any{
 		"cwd":            "/code/app",
 		"write_prefixes": []string{"server/internal/assistant"},
@@ -37,7 +40,6 @@ func TestTodosV2ConflictOffBypass(t *testing.T) {
 
 func TestTodosV2ConflictSameRepoStaticOverlap(t *testing.T) {
 	s, _ := transferEnv(t)
-	setTodosV2ForTest(t, s, true, false)
 
 	// 1. Dispatch an active task declaring write_prefixes via JSON field.
 	firstTodo := dispatchNewTodo(t, s, "lead0001", dispatchTaskArgs("Active assistant refactor", map[string]any{
@@ -82,7 +84,6 @@ func TestTodosV2ConflictSameRepoStaticOverlap(t *testing.T) {
 
 func TestTodosV2ConflictCrossRepoNoConflict(t *testing.T) {
 	s, _ := transferEnv(t)
-	setTodosV2ForTest(t, s, true, false)
 
 	_ = dispatchNewTodo(t, s, "lead0001", dispatchTaskArgs("Repo A task", map[string]any{
 		"cwd":            "/code/repo-a",
@@ -107,7 +108,6 @@ func TestTodosV2ConflictCrossRepoNoConflict(t *testing.T) {
 
 func TestTodosV2ConflictForceParallelOverridesStatic(t *testing.T) {
 	s, _ := transferEnv(t)
-	setTodosV2ForTest(t, s, true, false)
 
 	firstTodo := dispatchNewTodo(t, s, "lead0001", dispatchTaskArgs("Web components task", map[string]any{
 		"cwd":            "/code/app",
@@ -139,7 +139,6 @@ func TestTodosV2ConflictForceParallelOverridesStatic(t *testing.T) {
 
 func TestTodosV2ConflictDeclaredFileIntersectionAdvisory(t *testing.T) {
 	s, f := transferEnv(t)
-	setTodosV2ForTest(t, s, true, false)
 
 	// The active task declares its scope and the files it changed through structured fields.
 	activeTodo := dispatchNewTodo(t, s, "lead0001", dispatchTaskArgs("Active runtime editor", map[string]any{
@@ -180,7 +179,6 @@ func TestTodosV2ConflictDeclaredFileIntersectionAdvisory(t *testing.T) {
 
 func TestTodosV2ConflictRollbackToOff(t *testing.T) {
 	s, _ := transferEnv(t)
-	setTodosV2ForTest(t, s, true, false)
 
 	// 1. With todos_v2=true, static overlap emits conflict advisory.
 	_ = dispatchNewTodo(t, s, "lead0001", dispatchTaskArgs("Rollback base task", map[string]any{
@@ -256,4 +254,18 @@ func TestTodosV2WriteScopesRebuiltFromCurrentPlanAfterRestart(t *testing.T) {
 	if got := restarted.planWriteScopeConflicts(ctx, candidate); got != "" {
 		t.Fatalf("retired execution binding still owns a write scope: %q", got)
 	}
+}
+func newRestartedMergeTrainService(t *testing.T, st Store) *Service {
+	t.Helper()
+	f := newFakeHub()
+	f.inbox = newFakeInbox()
+	f.sessions["box"] = nil
+	f.hello.Assistant.MachineID = "server"
+	f.known["conv1"] = true
+	// Leave f.settings == nil so the restarted Service loads persisted Settings (including todos_v2=true) from st.
+	s := newServiceOn(t, f, st)
+	t.Cleanup(s.stopQuietTimers)
+	s.stopSuperviseTimers()
+	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
+	return s
 }

@@ -1,6 +1,7 @@
 package volc
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -237,7 +239,7 @@ func TestInfo(t *testing.T) {
 	v = nil
 	_ = json.NewDecoder(res.Body).Decode(&v)
 	res.Body.Close()
-	if _, ok := v["setup"]; ok || !slices.Contains(toStrings(v["features"]), "interim") {
+	if _, ok := v["setup"]; ok || !slices.Contains(toStrings(v["features"]), "interim") || !slices.Contains(toStrings(v["features"]), "exact_times") {
 		t.Errorf("transcription with a key: %v", v)
 	}
 
@@ -271,7 +273,7 @@ func TestLiveJob(t *testing.T) {
 	m.send(extwire.TranscriptionFrame{Type: extwire.TFStart, Mode: "live", Language: "zh-CN", At: extwire.F(100.0),
 		Glossary: []string{"季度复盘会议（销售部）", "张三", "Persona", "张三"}})
 	_, ready := m.until(extwire.TFReady)
-	if !slices.Equal(ready.Features, []string{"live", "interim"}) {
+	if !slices.Equal(ready.Features, []string{"live", "interim", "exact_times"}) {
 		t.Errorf("ready features %v", ready.Features)
 	}
 	m.audio(volctest.PCM(line(1, 1.0, 0.6), line(2, 0.8, 0.6)))
@@ -633,7 +635,7 @@ func TestReplayJob(t *testing.T) {
 	m := dialJob(t, testPlugin(t, Form{}, "k"))
 	m.send(extwire.TranscriptionFrame{Type: extwire.TFStart, Mode: "replay", Speed: 1000, At: extwire.F(10.0), Glossary: []string{"张三"}}) // i18n-ignore: test data
 	_, ready := m.until(extwire.TFReady)
-	if !slices.Equal(ready.Features, []string{"replay"}) {
+	if !slices.Equal(ready.Features, []string{"replay", "exact_times"}) {
 		t.Errorf("ready %v", ready.Features)
 	}
 	m.send(extwire.TranscriptionFrame{Type: extwire.TFReference, From: extwire.F(13.5), To: extwire.F(14.5), Text: extwire.F("这一段在实时里有字幕")}) // i18n-ignore: test data
@@ -738,6 +740,104 @@ func TestFrames(t *testing.T) {
 	if b := clientFrame(msgFullClient, 1, []byte(`{}`)); b[1] != msgFullClient<<4|flagPosSeq || b[2] != serJSON<<4|compGzip || b[7] != 1 {
 		t.Errorf("request frame header %x", b[:8])
 	}
+	zErr := gzipBytes([]byte("quota exceeded"))
+	errRaw := []byte{0x11, 0xf0, 0x11, 0, 0x02, 0xae, 0xa5, 0x40, byte(len(zErr) >> 24), byte(len(zErr) >> 16), byte(len(zErr) >> 8), byte(len(zErr))}
+	errRaw = append(errRaw, zErr...)
+	f, err = parseServerFrame(errRaw)
+	if err != nil || f.msgType != msgError || f.code != 45000000 || string(f.payload) != "quota exceeded" {
+		t.Errorf("gzipped error frame = %+v, %v", f, err)
+	}
+	if _, err := parseServerFrame([]byte{0x11, 0x92, 0x12, 0, 0, 0, 0, 2, '{', '}'}); err == nil {
+		t.Error("unknown compression accepted")
+	}
+}
+
+func TestFinishingSessionClosedBeforeFinalResult(t *testing.T) {
+	fast(t)
+	var sessions atomic.Int32
+	var dropFirst atomic.Bool
+	dropFirst.Store(true)
+
+	serverResult := func(seq int32, last bool, payload []byte) []byte {
+		var b bytes.Buffer
+		flags := byte(flagPosSeq)
+		if last {
+			flags, seq = flagNegSeq, -seq
+		}
+		z := gzipBytes(payload)
+		b.Write([]byte{0x11, msgFullServer<<4 | flags, serJSON<<4 | compGzip, 0})
+		_ = binary.Write(&b, binary.BigEndian, seq)
+		_ = binary.Write(&b, binary.BigEndian, uint32(len(z)))
+		b.Write(z)
+		return b.Bytes()
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		ctx := r.Context()
+		n := sessions.Add(1)
+		if _, _, err := c.Read(ctx); err != nil {
+			return
+		}
+		_ = c.Write(ctx, websocket.MessageBinary, serverResult(1, false, []byte(`{"result":{"text":""}}`)))
+		for seq := int32(2); ; seq++ {
+			_, raw, err := c.Read(ctx)
+			if err != nil {
+				return
+			}
+			if len(raw) >= 8 && int32(binary.BigEndian.Uint32(raw[4:8])) < 0 {
+				if dropFirst.CompareAndSwap(true, false) {
+					_ = c.Close(websocket.StatusInternalError, "upstream restart")
+					return
+				}
+				_ = c.Write(ctx, websocket.MessageBinary, serverResult(seq, true, []byte(fmt.Sprintf(`{"audio_info":{"duration":1000},"result":{"text":"session-%d"}}`, n))))
+				_ = c.Close(websocket.StatusNormalClosure, "")
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	oldASR := asrBase
+	asrBase = "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v3/sauc/"
+	t.Cleanup(func() { asrBase = oldASR })
+
+	// Replay: closing the socket after the finish packet but before the final result retries the window instead of silently emitting done with 0 windows.
+	m := dialJob(t, testPlugin(t, Form{}, "k"))
+	m.send(extwire.TranscriptionFrame{Type: extwire.TFStart, Mode: "replay", Speed: 1000, At: extwire.F(0.0)})
+	m.until(extwire.TFReady)
+	m.audio(volctest.PCM(line(1, 1.0, 0.2)))
+	m.send(extwire.TranscriptionFrame{Type: extwire.TFEnd})
+	got, _ := m.until(extwire.TFDone)
+	var windows int
+	for _, f := range got {
+		if f.Type == extwire.TFWindow {
+			windows++
+		}
+	}
+	if windows != 1 || !slices.Equal(texts(got), []string{"session-2"}) {
+		t.Errorf("replay frames = %s (sessions=%d)", frameList(got), sessions.Load())
+	}
+
+	// Live: closing the socket while finishing without a final result reports session_dropped.
+	dropFirst.Store(true)
+	m2 := dialJob(t, testPlugin(t, Form{}, "k"))
+	m2.send(extwire.TranscriptionFrame{Type: extwire.TFStart, Mode: "live", At: extwire.F(0.0)})
+	m2.until(extwire.TFReady)
+	m2.audio(volctest.PCM(line(1, 1.0, 0.2)))
+	m2.send(extwire.TranscriptionFrame{Type: extwire.TFEnd})
+	liveGot, _ := m2.until(extwire.TFDone)
+	var warned bool
+	for _, f := range liveGot {
+		warned = warned || (f.Type == extwire.TFWarning && f.Code == extwire.TWSessionDropped)
+	}
+	if !warned {
+		t.Errorf("live frames missing session_dropped warning: %s", frameList(liveGot))
+	}
 }
 
 func TestClassify(t *testing.T) {
@@ -779,5 +879,96 @@ func TestTranscriptionCodeKeepsTheKind(t *testing.T) {
 	}
 	if got := transcriptionCode(io.EOF); got != extwire.TEUpstreamFailed {
 		t.Errorf("an error that is no failure: %s", got)
+	}
+}
+
+func TestHolePreservesUnsentPreHoleAudio(t *testing.T) {
+	t.Run("replay window dialing across a forward seek keeps pre-hole audio", func(t *testing.T) {
+		fast(t)
+		fake(t)
+		m := dialJob(t, testPlugin(t, Form{}, "k"))
+		m.send(extwire.TranscriptionFrame{Type: extwire.TFStart, Mode: "replay", Speed: 1000, At: extwire.F(0.0)})
+		m.until(extwire.TFReady)
+		m.audio(volctest.PCM(line(1, 1.0, 0.6)))
+		m.send(extwire.TranscriptionFrame{Type: extwire.TFSeek, At: extwire.F(60.0)})
+		m.audio(volctest.PCM(line(2, 1.0, 0.6)))
+		m.send(extwire.TranscriptionFrame{Type: extwire.TFEnd})
+		got, _ := m.until(extwire.TFDone)
+
+		for _, f := range got {
+			if f.Type == extwire.TFWarning && f.Code == extwire.TWBehind {
+				t.Fatalf("unexpected behind warning across hole: %s", frameList(got))
+			}
+		}
+		want := []string{volctest.Sentence(1), volctest.Sentence(2)}
+		if !slices.Equal(texts(got), want) {
+			t.Fatalf("sentences = %v, want %v; frames: %s", texts(got), want, frameList(got))
+		}
+		s := sentencesOf(got)
+		if !near(*s[0].Start, 0) || !near(*s[0].End, 1.0) || !near(*s[1].Start, 60.0) || !near(*s[1].End, 61.0) {
+			t.Fatalf("sentence times = %s", frameList(s))
+		}
+	})
+
+	t.Run("live paced backlog across a forward seek drains without false behind warning", func(t *testing.T) {
+		fast(t)
+		liveSpeed = 8.0 // 2.8 s burst exceeds 1.0 s paceAhead at seek time, then drains in ~225 ms
+		fake(t)
+		m := dialJob(t, testPlugin(t, Form{}, "k"))
+		m.send(extwire.TranscriptionFrame{Type: extwire.TFStart, Mode: "live", At: extwire.F(0.0)})
+		m.until(extwire.TFReady)
+		m.audio(volctest.PCM(line(1, 0.8, 0.6), line(2, 0.8, 0.6)))
+		m.send(extwire.TranscriptionFrame{Type: extwire.TFSeek, At: extwire.F(60.0)})
+		m.send(extwire.TranscriptionFrame{Type: extwire.TFEnd})
+		got, _ := m.until(extwire.TFDone)
+
+		for _, f := range got {
+			if f.Type == extwire.TFWarning && f.Code == extwire.TWBehind {
+				t.Fatalf("unexpected behind warning across hole: %s", frameList(got))
+			}
+			if f.Type == extwire.TFAck && f.At != nil && *f.At > 3.0 {
+				t.Fatalf("ack jumped past pre-hole audio with no post-hole audio sent: %v (%s)", *f.At, frameList(got))
+			}
+		}
+		want := []string{volctest.Sentence(1), volctest.Sentence(2)}
+		if !slices.Equal(texts(got), want) {
+			t.Fatalf("sentences = %v, want %v; frames: %s", texts(got), want, frameList(got))
+		}
+	})
+}
+
+// A session's times are the service's, mapped to recording seconds: audio it skipped (fallen out of the ring before it
+// was sent) moves the two clocks apart, and an utterance that runs across a skip ends where its audio did.
+func TestSessionClockAcrossSkips(t *testing.T) {
+	ss := &sess{at: 10, sentTo: 10}
+	ss.moved(1, 11)     // heard 10–11
+	ss.moved(0, 15)     // 11–15 skipped
+	ss.moved(0.5, 15.5) // heard 15–15.5
+	ss.moved(0.1, 15.7) // a packet cut short: 15.6–15.7 not sent
+	cases := []struct {
+		ms   int
+		end  bool
+		want float64
+	}{
+		{500, false, 10.5}, {1000, false, 15}, {1000, true, 11}, {1200, false, 15.2}, {1500, true, 15.5},
+		{1600, false, 15.7}, {1600, true, 15.6}, {1700, false, 15.8},
+	}
+	for _, c := range cases {
+		if got := ss.rec(c.ms, c.end); !near(got, c.want) {
+			t.Errorf("rec(%d, %v) = %.3f, want %.3f", c.ms, c.end, got, c.want)
+		}
+	}
+	if a, b := ss.span(800, 1200); !near(a, 10.8) || !near(b, 11) {
+		t.Errorf("across the skip: %.3f–%.3f", a, b)
+	}
+	if a, b := ss.span(1100, 1400); !near(a, 15.1) || !near(b, 15.4) {
+		t.Errorf("after the skip: %.3f–%.3f", a, b)
+	}
+	if len(ss.anchors) != 2 {
+		t.Errorf("anchors %+v", ss.anchors)
+	}
+	plain := &sess{at: 3}
+	if a, b := plain.span(250, 1250); !near(a, 3.25) || !near(b, 4.25) {
+		t.Errorf("no skip: %.3f–%.3f", a, b)
 	}
 }

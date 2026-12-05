@@ -36,7 +36,7 @@ func sessionReviewInteraction(e sessionReview) proto.Interaction {
 	return proto.Interaction{
 		ID: e.ID, MachineID: e.MachineID, SessionID: e.SessionID, SessionTitle: e.SessionTitle, Cwd: e.Cwd,
 		Kind: proto.IxQuestion, ToolName: sessionReviewTool, Summary: sessionReviewSummary(e),
-		CreatedAt: created, ExpiresAt: created.Add(sessionReviewCardTTL), Resumable: true,
+		CreatedAt: created, ExpiresAt: created.Add(sessionReviewCardTTL), Resumable: true, NoHandBack: true,
 		Questions: []proto.Question{{
 			Question: sessionReviewT(lang, "card_title"), Header: sessionReviewT(lang, "review_complete"),
 			Options: []proto.QuestionOption{{Label: sessionReviewT(lang, "send_to_agent")},
@@ -335,6 +335,12 @@ func (s *Service) sessionReviewResolve(ctx context.Context, id string, r proto.R
 	if e.State != sessionReviewPending {
 		return true, s.resolveAnswer(ctx, id, r, true, nil, approver)
 	}
+	if r.EditedText != "" {
+		return true, errInvalidEditedAnswer
+	}
+	if r.SelectedSender != "" {
+		return true, errInvalidSenderSelection
+	}
 	action := sessionReviewAnswerKind(ix, r)
 	if action == "" {
 		return true, &rpc.Error{Code: "bad_request", Message: "a review card takes Send to agent or Dismiss"}
@@ -371,6 +377,12 @@ func (s *Service) sessionReviewAction(ctx context.Context, id string, r proto.Re
 	}
 	if e.State != sessionReviewPending {
 		return true, nil
+	}
+	if r.EditedText != "" {
+		return true, errInvalidEditedAnswer
+	}
+	if r.SelectedSender != "" {
+		return true, errInvalidSenderSelection
 	}
 	action := sessionReviewAnswerKind(ix, r)
 	if action == "" {

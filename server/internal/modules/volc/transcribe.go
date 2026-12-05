@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -23,7 +25,9 @@ import (
 // its socket drops (the next one replays the audio since its last sentence from the job's buffer). A replay job (the
 // final pass, an extension's own audio) sends windows of about five minutes, cut at a pause, each to one session of
 // the streaming-input endpoint, which answers once the window's audio ended; a window that fails is tried once more.
-// Sentences go out in order: those of a session wait while an earlier one is still open.
+// Sentences go out in order: those of a session wait while an earlier one is still open. A sentence's times are the
+// service's own (exact_times): session milliseconds mapped to recording seconds (sess.span), also past audio the
+// session skipped.
 
 // replayGapTries: a window of a replay job with no transcript of record is tried this often before it is a gap (#8887).
 const replayGapTries = 3
@@ -61,7 +65,7 @@ func (pl *Plugin) serveTranscriptionInfo(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	info := extwire.TranscriptionInfo{Protocol: extwire.TranscriptionProtocol,
-		Features: []string{extwire.TranscriptionLive, extwire.TranscriptionReplay, extwire.TranscriptionInterim}}
+		Features: []string{extwire.TranscriptionLive, extwire.TranscriptionReplay, extwire.TranscriptionInterim, extwire.TranscriptionExactTimes}}
 	if !pl.cred.set() {
 		info.Setup = setupKey
 	}
@@ -107,12 +111,16 @@ type sess struct {
 	why     string
 	at      float64 // recording second of its first sample
 	sentTo  float64 // audio sent up to here
+	svc     float64 // seconds of audio the service was sent: its clock
+	anchors []anchor
 	until   float64 // its audio ends here (negative: the session audio goes to now)
 	paceAt  float64 // sentTo when its pace began
 	paceT   time.Time
 	lastDef int // ms: the end of its last sentence handed on
 	dur     int // ms the service says it heard
+	sent    bool
 	finish  bool
+	done    bool
 	closed  bool
 	failed  bool
 	tries   int
@@ -127,6 +135,49 @@ func (ss *sess) end(pos float64) float64 {
 		return ss.until
 	}
 	return pos
+}
+
+// anchor: from the session's second svc on, its audio is recording second rec on. Audio the session skips without
+// sending it (fallen out of the ring before it was sent) moves the two clocks apart; each skip adds one.
+type anchor struct{ svc, rec float64 }
+
+// moved records that the session was sent sent seconds of audio and its position is now to: a stretch not sent is a
+// skip, an anchor.
+func (ss *sess) moved(sent, to float64) {
+	skipped := to - ss.sentTo - sent
+	ss.svc += sent
+	ss.sentTo = to
+	if skipped > 0.0005 {
+		ss.anchors = append(ss.anchors, anchor{svc: ss.svc, rec: to})
+	}
+}
+
+// rec is the recording second of the session's millisecond ms. An anchor at ms belongs to what follows it, except for
+// an end (end: the audio before the skip ends there).
+func (ss *sess) rec(ms int, end bool) float64 {
+	t := float64(ms) / 1000
+	base, from := ss.at, 0.0
+	for _, a := range ss.anchors {
+		if a.svc > t || end && a.svc >= t {
+			break
+		}
+		base, from = a.rec, a.svc
+	}
+	return base + t - from
+}
+
+// span is an utterance's start and end in recording seconds; one that runs across a skip ends where the audio it
+// began in does (never over the skipped stretch).
+func (ss *sess) span(startMS, endMS int) (float64, float64) {
+	start, end := ss.rec(startMS, false), ss.rec(endMS, true)
+	t := float64(startMS) / 1000
+	for _, a := range ss.anchors {
+		if a.svc > t && a.svc < float64(endMS)/1000 {
+			end = ss.rec(int(math.Round(a.svc*1000)), true)
+			break
+		}
+	}
+	return start, max(end, start)
 }
 
 type sessEv struct {
@@ -151,6 +202,7 @@ type job struct {
 	in     chan inMsg
 	evs    chan sessEv
 	ups    chan dialed
+	dialWG sync.WaitGroup
 
 	mode    string
 	speed   float64
@@ -188,8 +240,10 @@ type ref struct {
 // run is the job: one loop over the manager's frames, the sessions' results and a ticker. It writes every frame to
 // the manager itself.
 func (j *job) run() {
-	defer j.cancel()
+	// LIFO: cancel first so any in-flight dial exits, close opened sessions, then wait for dial goroutines.
+	defer j.dialWG.Wait()
 	defer j.closeAll()
+	defer j.cancel()
 	go j.read()
 	tick := time.NewTicker(jobTick)
 	defer tick.Stop()
@@ -353,7 +407,7 @@ func (j *job) onStart(f extwire.TranscriptionFrame) {
 	}
 	if !j.live() {
 		j.ready = true
-		_ = j.send(extwire.TranscriptionFrame{Type: extwire.TFReady, Features: []string{extwire.TranscriptionReplay}})
+		_ = j.send(extwire.TranscriptionFrame{Type: extwire.TFReady, Features: []string{extwire.TranscriptionReplay, extwire.TranscriptionExactTimes}})
 		return
 	}
 	// Live: the first session is opened now, so a refused key or a model not turned on is known before ready.
@@ -369,6 +423,7 @@ func (j *job) onSeek(at float64) {
 	// A hole: the session ends where the audio does; the next one starts after the hole.
 	j.endCurrent()
 	j.ring.reset(at)
+	j.q = quiet{}
 	j.inPos = at
 }
 
@@ -414,7 +469,7 @@ func (j *job) onAudio(pcm []byte) {
 				}
 			}
 			if open && start <= from+0.001 {
-				from = max(start, j.ring.at)
+				from = max(start, j.ring.from(start))
 			} else {
 				open = false
 			}
@@ -455,9 +510,12 @@ func (j *job) open(ss *sess, first bool) {
 	if !j.live() {
 		endpoint = endpointReplay
 	}
+	base := j.pl.asrBase
 	cred, model, hot := j.pl.cred, j.pl.form.asrModel(), j.hot
+	j.dialWG.Add(1)
 	go func() {
-		s, err := dialASR(j.ctx, cred, model, endpoint, hot)
+		defer j.dialWG.Done()
+		s, err := dialASRAt(j.ctx, base, cred, model, endpoint, hot)
 		select {
 		case j.ups <- dialed{ss: ss, s: s, err: err}:
 		case <-j.ctx.Done():
@@ -501,7 +559,8 @@ func (j *job) onDialed(d dialed) {
 	go j.forward(ss)
 	if !j.ready {
 		j.ready = true
-		_ = j.send(extwire.TranscriptionFrame{Type: extwire.TFReady, Features: []string{extwire.TranscriptionLive, extwire.TranscriptionInterim}})
+		_ = j.send(extwire.TranscriptionFrame{Type: extwire.TFReady, Features: []string{extwire.TranscriptionLive, extwire.TranscriptionInterim,
+			extwire.TranscriptionExactTimes}})
 	}
 	j.pump()
 }
@@ -534,10 +593,14 @@ func (j *job) again(ss *sess, err error) {
 	}
 	next := &sess{at: ss.at, until: ss.until, why: "again", tries: ss.tries + 1}
 	if j.live() {
-		next.at = max(ss.at+float64(ss.lastDef)/1000, j.ring.at)
+		next.at = ss.rec(ss.lastDef, true)
 	}
-	if next.at < j.ring.at { // the ring lost the start of a window: what is left of it
-		next.at = j.ring.at
+	if at := j.ring.from(next.at); next.at < at { // the ring lost the start of a window: what is left of it
+		if next.until >= 0 && at > next.until {
+			next.at = next.until
+		} else {
+			next.at = at
+		}
 	}
 	next.due = time.Now().Add(retryDelays[min(j.fails-1, len(retryDelays)-1)])
 	j.retry = append(j.retry, next) // never in place of another: two windows can fail at once
@@ -618,11 +681,15 @@ func (j *job) pump() {
 		if ss.s == nil || ss.finish {
 			continue
 		}
-		if ss.sentTo < j.ring.at { // fell further behind than the ring holds: that audio is lost to this session
-			j.warn(extwire.TWBehind, fmt.Sprintf("session %d skipped %.1f s it could not be sent in time", ss.n, j.ring.at-ss.sentTo))
-			ss.sentTo = j.ring.at
-		}
 		stop := ss.end(end)
+		if ss.sentTo < stop {
+			if at := j.ring.from(ss.sentTo); ss.sentTo < at { // fell further behind than the ring holds: that audio is lost to this session
+				if lost := min(at, stop) - ss.sentTo; lost > 0 {
+					j.warn(extwire.TWBehind, fmt.Sprintf("session %d skipped %.1f s it could not be sent in time", ss.n, lost))
+				}
+				ss.moved(0, min(at, stop))
+			}
+		}
 		pace := ss.paceAt + j.speed*now.Sub(ss.paceT).Seconds() + paceAhead
 		for ss.sentTo < stop {
 			next := ss.sentTo + bytesToSec(packetBytes)
@@ -635,14 +702,18 @@ func (j *job) pump() {
 			if next > pace {
 				break
 			}
-			if err := ss.s.send(j.ctx, j.ring.slice(ss.sentTo, next)); err != nil {
-				break // the session's reader says how it ended
+			pcm := j.ring.slice(ss.sentTo, next)
+			if len(pcm) > 0 {
+				if err := ss.s.send(j.ctx, pcm); err != nil {
+					break // the session's reader says how it ended
+				}
+				ss.sent = true
 			}
-			ss.sentTo = next
+			ss.moved(bytesToSec(int64(len(pcm))), next)
 		}
 		if ss.until >= 0 && ss.sentTo >= ss.until-0.0001 {
 			ss.finish = true
-			if ss.sentTo-ss.at < 0.05 { // it was sent no audio: closed, not finished (nothing to hear, nothing billed)
+			if !ss.sent || ss.sentTo-ss.at < 0.05 { // it was sent no audio: closed, not finished (nothing to hear, nothing billed)
 				ss.failed = true
 				ss.s.close()
 				continue
@@ -674,8 +745,14 @@ func (j *job) onEvent(e sessEv) {
 			if !ss.failed {
 				j.dropped(ss, errors.New("the session ended without its final result"))
 			}
-		} else if !ss.finish && !ss.failed && ss.until >= 0 {
-			j.dropped(ss, errors.New("the session ended before its audio was sent"))
+		} else if !ss.done && !ss.failed && ss.until >= 0 {
+			if ss.finish && j.live() {
+				j.warn(extwire.TWSessionDropped, fmt.Sprintf("session %d dropped while finishing", ss.n))
+			} else if ss.finish {
+				j.dropped(ss, errors.New("the session ended without its final result"))
+			} else {
+				j.dropped(ss, errors.New("the session ended before its audio was sent"))
+			}
 		}
 		j.release()
 		return
@@ -701,6 +778,9 @@ func (j *job) onEvent(e sessEv) {
 	}
 	r := e.ev.res
 	ss.dur = max(ss.dur, r.AudioInfo.Duration)
+	if e.ev.last {
+		ss.done = true
+	}
 	if j.live() {
 		j.fails = 0
 		j.takeLive(ss, r, e.ev.last)
@@ -724,7 +804,7 @@ func (j *job) dropped(ss *sess, err error) {
 		j.cur, until = nil, -1
 	}
 	j.warn(extwire.TWSessionDropped, fmt.Sprintf("session %d dropped", ss.n))
-	j.again(&sess{at: ss.at, until: until, lastDef: ss.lastDef, tries: ss.tries}, err)
+	j.again(&sess{at: ss.at, until: until, lastDef: ss.lastDef, anchors: ss.anchors, tries: ss.tries}, err)
 }
 
 // takeLive reads a live session's result: each definite utterance not handed on yet is a sentence; the last one not
@@ -742,8 +822,9 @@ func (j *job) takeLive(ss *sess, r *asrResult, last bool) {
 		if text == "" {
 			continue
 		}
+		start, end := ss.span(u.Start, u.End)
 		ss.queue = append(ss.queue, extwire.TranscriptionFrame{Type: extwire.TFSentence,
-			Start: extwire.F(round3(ss.at + float64(u.Start)/1000)), End: extwire.F(round3(ss.at + float64(u.End)/1000)), Text: extwire.F(text)})
+			Start: extwire.F(round3(start)), End: extwire.F(round3(end)), Text: extwire.F(text)})
 		j.interim = ""
 	}
 	if ss != j.cur || last {
@@ -756,7 +837,7 @@ func (j *job) takeLive(ss *sess, r *asrResult, last bool) {
 		}
 		if text := strings.TrimSpace(u.Text); text != "" && text != j.interim {
 			j.interim = text
-			_ = j.send(extwire.TranscriptionFrame{Type: extwire.TFInterim, Start: extwire.F(round3(ss.at + float64(u.Start)/1000)), Text: extwire.F(text)})
+			_ = j.send(extwire.TranscriptionFrame{Type: extwire.TFInterim, Start: extwire.F(round3(ss.rec(u.Start, false))), Text: extwire.F(text)})
 		}
 		break
 	}
@@ -773,8 +854,9 @@ func (j *job) takeWindow(ss *sess) {
 			continue
 		}
 		chars += len([]rune(text))
+		start, end := ss.span(u.Start, u.End)
 		ss.queue = append(ss.queue, extwire.TranscriptionFrame{Type: extwire.TFSentence,
-			Start: extwire.F(round3(ss.at + float64(u.Start)/1000)), End: extwire.F(round3(min(ss.at+float64(u.End)/1000, to))), Text: extwire.F(text)})
+			Start: extwire.F(round3(start)), End: extwire.F(round3(max(min(end, to), start))), Text: extwire.F(text)})
 	}
 	if chars == 0 { // no utterances: the result's whole text, over the window
 		if text := strings.TrimSpace(ss.final.Result.Text); text != "" {

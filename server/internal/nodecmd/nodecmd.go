@@ -1,5 +1,5 @@
 // Package nodecmd is the device's command line: what a computer runs for its node and its Agents (`node --stdio`,
-// `node --attach`, `hook`, `mcp`, `ask`, `notify`, `create-direction`, `write-progress`, `launch`, …). The device's own
+// `node --attach`, `hook`, `mcp`, `ask`, `notify`, `create-direction`, `write-progress`, `file-session`, `quiet-send`, `launch`, …). The device's own
 // program `persona-node` is this alone;
 // `personad` dispatches the same commands here and adds the hub's and the manager's. It must
 // not link the hub, the manager or the database (cmd/persona-node/main_test.go guards that).
@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodecmd/commandport"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/procs"
@@ -66,6 +67,8 @@ const deviceUsage = `  personad resource status [resource]  shared runner status
   personad claude-plugin status|install|uninstall|on|off
                            the Persona plugin for Claude Code on this computer, as JSON (persona-link plugin says it in
                            words; docs/operations/link.md "Claude Code plugin")
+  personad agy [agy args…]  agy with a token for its language server, so a message from the phone reaches it in any
+                           terminal (alias agy='personad agy'; docs/integrations/runtimes.md "agy in your own terminal")
   personad codex-start <file>
                            run the Codex launcher in file (written by the node, removed once read) with the first
                            message as its last argument, no shell in between (docs/integrations/codex.md "Starting from the phone")
@@ -100,6 +103,10 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 		os.Exit(netCommand(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
 	case "hook":
 		nodeclient.RunHook(ctx, rest, os.Stdin, os.Stdout)
+	case "agy": // agy with a language-server token the node can read, for a terminal no engine runs (agy.go)
+		return true, runAgy(stop, rest)
+	case node.CodexHookCommand:
+		node.RunCodexHook(ctx, rest, os.Stdin, os.Getenv)
 	case "launch": // a launcher kept in Settings › Models: its settings from the local node, then claude (docs/integrations/launchers.md)
 		ticket, rest, err := launchTicket(rest) // --ticket: a hand-off's values too (node/secretenv.go)
 		if err != nil || len(rest) < 1 {
@@ -127,6 +134,10 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 		os.Exit(scriptcli.CreateDirection(ctx, rest, os.Stdout, os.Stderr))
 	case "write-progress":
 		os.Exit(scriptcli.WriteProgress(ctx, rest, os.Stdout, os.Stderr))
+	case "file-session":
+		os.Exit(scriptcli.FileSession(ctx, rest, os.Stdout, os.Stderr))
+	case "quiet-send":
+		os.Exit(scriptcli.QuietSend(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
 	case "decision":
 		os.Exit(scriptcli.Decision(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
 	case "ops":
@@ -143,9 +154,12 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 		return true, json.NewEncoder(os.Stdout).Encode(nodeupdate.Check{
 			Version: b.Version, OS: runtime.GOOS, Arch: runtime.GOARCH, Program: b.Program,
 			ResidentHandover: node.ResidentHandoverSupported, SocketHandover: node.SocketHandoverSupported, AdoptionMarker: true,
+			PTYHandover: node.PTYHandoverSupported,
 		})
 	case "node-update-watch":
 		return true, runNodeUpdateWatch(ctx, rest)
+	case "runner": // detached headless assistant runner (internal/noderunner; invoked via os.Executable())
+		return true, noderunner.Command(ctx, rest, b.Version)
 	default:
 		run, ok := commandport.LookupCommand(args[0]) // a module's command (internal/modules/all/node)
 		if !ok {
@@ -154,6 +168,13 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 		os.Exit(run(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
 	}
 	return true, nil
+}
+
+// stdioEndedClean: err is how a node serving stdin / stdout ends when nothing failed. The hub went away (EOF), or the
+// node was told to stop (SIGTERM cancels ctx) and ended its connection for that: exit 0, as a resident node told to
+// stop (node.Attach).
+func stdioEndedClean(ctx context.Context, err error) bool {
+	return errors.Is(err, io.EOF) || ctx.Err() != nil && errors.Is(err, context.Cause(ctx))
 }
 
 // runNode is `node …`: the node protocol on stdin / stdout (relayed to a resident node when one runs), the resident
@@ -166,7 +187,7 @@ func runNode(ctx context.Context, args []string, b Build) error {
 	if len(args) > 0 {
 		switch args[0] {
 		case "--attach":
-			supervised, err := residentArgs(args[1:])
+			supervised, macService, err := residentArgs(args[1:])
 			if err != nil {
 				exitNodeUsage(err)
 			}
@@ -175,7 +196,7 @@ func runNode(ctx context.Context, args []string, b Build) error {
 			// update watchdog, the herdr server, bridges) is this one's child now, and only this reaps it.
 			osproc.ReapInherited()
 			procs.AtStart()
-			return runResident(ctx, b, supervised)
+			return runResident(ctx, b, supervised, macService)
 		case "tailcat":
 			return runNodeTailcat(ctx, args[1:])
 		case "doctor":
@@ -216,7 +237,7 @@ func runNode(ctx context.Context, args []string, b Build) error {
 	}
 	n.Program = b.Program
 	n.Edition = b.Edition
-	if err = n.ServeStdio(ctx); errors.Is(err, io.EOF) {
+	if err = n.ServeStdio(ctx); stdioEndedClean(ctx, err) {
 		err = nil
 	}
 	stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)

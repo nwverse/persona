@@ -54,7 +54,7 @@ final class DemoHub {
     private var made = 0
 
     private static let history = "demo-1"
-    static let reply = String(localized: "This is demo mode: your message didn't actually reach a computer, and the agents here are sample data. Once you connect your own hub, Claude carries on on that computer.")
+    static let reply = String(localized: "This is demo mode: your message didn't actually reach a computer, and the agents here are sample data. Once you connect your own hub, Persona carries on on that computer.")
 
     /// The demo's agents and conversations (drafts typed into them go with the demo).
     var sessionKeys: Set<SessionKey> {
@@ -321,6 +321,8 @@ final class DemoHub {
         case ["model-config"]: return DemoModelCatalog.configuration(tasks: tasks, overrides: modelBindings)
         case ["assistant", "tasks"]: return ["tasks": .array(tasks)]
         case ["assistant", "places"]: return ["places": .array([])] // Saved Places, empty in the demo
+        case ["assistant", "watches"]: // Watching for You (#21594), empty in the demo
+            return ["watches": .array([]), "counts": ["active": 0, "paused": 0, "completed": 0, "total": 0]]
         case ["assistant", "runs"]:
             let runs = data["runs"]?.array ?? []
             return ["runs": .array(q["ref"].map { ref in runs.filter { $0["ref_id"]?.string == ref } } ?? runs)]
@@ -480,11 +482,15 @@ final class DemoHub {
             guard case .object(var t) = body else { throw refuse() }
             made += 1
             t["id"] = .string("task_demo\(made)")
+            if t["push"] == nil, (t["repeat"]?.string ?? "once") != "once" {
+                t["push"] = .string(APIClient.ScheduledTask.pushAsked)
+            }
+            if t["push"]?.string == APIClient.ScheduledTask.pushAsked { t["session_id"] = .null }
             t["next_run"] = t["at"] ?? .null
             tasks.append(.object(t))
             return ["task": .object(t)]
         case ["inbox", "refresh"]: return ["items": .array(inbox)]
-        case ["translate"], ["translate", "mail"]:
+        case ["translate"], ["translate", "mail"], ["translate", "message"]:
             throw APIError(status: 403, message: String(localized: "Translation isn't available in demo mode. Connect your own hub and try again."))
         case ["todos"]:
             made += 1
@@ -1142,8 +1148,10 @@ final class DemoHub {
     private func usageHours(_ n: Int) -> JSONValue {
         let cal = Calendar.current
         let start = cal.date(byAdding: .day, value: -(n - 1), to: cal.startOfDay(for: .now)) ?? .now
+        let todayKey = TokenCalendarLayout.key(.now, cal)
         var hours: [JSONValue] = []
         var total = UsageTokens()
+        var todayTotal: Int64 = 0
         var t = start
         while t <= .now {
             let hour = cal.component(.hour, from: t)
@@ -1154,9 +1162,11 @@ final class DemoHub {
                                   cacheRead: Int64(Double(w.cacheRead) * f), output: Int64(Double(w.output) * f),
                                   requests: Int(Double(w.requests) * f))
             total = total + row
+            let dateKey = TokenCalendarLayout.key(t, cal)
+            if dateKey == todayKey { todayTotal += row.total }
             var o = Self.json(row)
             o["t"] = .number(t.timeIntervalSince1970)
-            o["date"] = .string(TokenCalendarLayout.key(t, cal))
+            o["date"] = .string(dateKey)
             o["hour"] = .number(Double(hour))
             hours.append(.object(o))
             t = t.addingTimeInterval(3600)
@@ -1181,8 +1191,28 @@ final class DemoHub {
             o["agent"] = .string(agent)
             return .object(o)
         }
+        var usualHours = Array(repeating: 0.0, count: 24)
+        let todaySample = Self.usageDay(cal.startOfDay(for: .now))
+        for h in 0..<24 {
+            let shape = (8...23).contains(h) ? max(0, sin(Double.pi * Double(h - 8) / 16)) : 0.03
+            usualHours[h] = Double(todaySample.total) * shape / 11
+        }
+        let nowHour = cal.component(.hour, from: .now)
+        let nowFrac = Double(cal.component(.minute, from: .now)) / 60.0
+        let usualDay = usualHours.reduce(0, +)
+        let usualBefore = usualHours.prefix(nowHour).reduce(0, +)
+        let usualByNow = usualBefore + (nowHour < 24 ? usualHours[nowHour] * nowFrac : 0)
+        let projected = usualByNow > 0 ? Int64((Double(todayTotal) * usualDay / usualByNow).rounded()) : todayTotal
+        let pace: JSONValue = [
+            "today": .number(Double(todayTotal)),
+            "usual_by_now": .number(usualByNow.rounded()),
+            "usual_day": .number(usualDay.rounded()),
+            "projected": .number(Double(projected)),
+            "days": .number(14),
+            "usual_hours": .array(usualHours.map { .number($0.rounded()) }),
+        ]
         return ["usage": ["zone": .string(TimeZone.current.identifier), "hours": .array(hours), "machines": .array(shares),
-                          "agents": .array(agents), "total": .object(Self.json(total)), "stored": true]]
+                          "agents": .array(agents), "total": .object(Self.json(total)), "pace": pace, "stored": true]]
     }
 
     /// The agents' shares of the demo's usage, largest first.

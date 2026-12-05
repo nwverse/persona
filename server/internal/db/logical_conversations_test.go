@@ -84,8 +84,8 @@ func TestLogicalConversationActivationCASAcrossDatabaseConnections(t *testing.T)
 	if c.Segments[0].ClosePending {
 		t.Fatal("source closed before the first accepted turn")
 	}
-	if err := d.WithConversationEpoch(t.Context(), c.MachineID, c.SessionID, 1, func(*LogicalConversation) error { t.Fatal("stale writer executed"); return nil }); !(errors.Is(err, ErrConversationEpoch) || errors.Is(err, ErrConversationSwitchBusy)) {
-		t.Fatal(err)
+	if l, _, err := d.AcquireConversationLease(t.Context(), ConversationLeaseRequest{Machine: c.MachineID, Session: c.SessionID, Epoch: 1, Kind: LeaseSend, Holder: "test", TTL: time.Minute}); l != nil || !(errors.Is(err, ErrConversationEpoch) || errors.Is(err, ErrConversationSwitchBusy)) {
+		t.Fatalf("stale writer got a lease: %+v %v", l, err)
 	}
 	if err := d.ResolveConversationSwitch(t.Context(), c.MachineID, c.SessionID, op.OperationID, "accepted", ""); err != nil {
 		t.Fatal(err)
@@ -402,9 +402,10 @@ func TestLogicalInteractionReservationSurvivesRestartWithoutBlockingForever(t *t
 		t.Fatal(err)
 	}
 	ix := proto.Interaction{ID: "reserved-card", MachineID: "physical", SessionID: "private", Kind: "permission", CreatedAt: time.Now(), Summary: "raw title", NoExpiry: true}
-	if err := d.WithConversationEpoch(ctx, "m", "s", 1, func(*LogicalConversation) error {
-		return d.ReserveConversationInteraction(ctx, ix, "m", "s", "m", "s", 1)
-	}); err != nil {
+	if _, err := d.CheckConversationEpoch(ctx, "m", "s", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ReserveConversationInteraction(ctx, ix, "m", "s", "m", "s", 1); err != nil {
 		t.Fatal(err)
 	}
 	stored, err := d.InteractionRecord(ctx, ix.ID)
@@ -461,6 +462,38 @@ func TestLogicalUnpublishedApprovalDoesNotRemainPending(t *testing.T) {
 	}
 	if err = d.BeginConversationSwitch(ctx, "m", "s", ConversationSwitch{OperationID: "switch", ExpectedEpoch: 1, SourceSegment: "one", Request: json.RawMessage(`{}`)}); err != nil {
 		t.Fatalf("unpublished reservation blocked switching: %v", err)
+	}
+}
+
+func TestPutConversationInteractionReactivatesMatchingRouteAndFencesConflict(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	if err := d.AdoptConversation(ctx, "m", "s", "one", "claude", "h"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PutConversationInteraction(ctx, "card", "m", "s", "m", "s", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.FinishConversationInteraction(ctx, "card"); err != nil {
+		t.Fatal(err)
+	}
+	var pending bool
+	if err := d.pool.QueryRow(ctx, `SELECT pending FROM conversation_interaction_routes WHERE interaction_id=$1`, "card").Scan(&pending); err != nil || pending {
+		t.Fatalf("after finish: pending=%v err=%v, want false", pending, err)
+	}
+	// A mismatched epoch/segment conflict must fail without flipping pending back to true.
+	if err := d.PutConversationInteraction(ctx, "card", "m", "s", "m", "other-seg", 2); !errors.Is(err, ErrConversationEpoch) {
+		t.Fatalf("conflicting route err = %v, want ErrConversationEpoch", err)
+	}
+	if err := d.pool.QueryRow(ctx, `SELECT pending FROM conversation_interaction_routes WHERE interaction_id=$1`, "card").Scan(&pending); err != nil || pending {
+		t.Fatalf("after conflicting upsert: pending=%v err=%v, want false", pending, err)
+	}
+	// Re-reserving the exact same route and epoch reactivates pending = true.
+	if err := d.PutConversationInteraction(ctx, "card", "m", "s", "m", "s", 1); err != nil {
+		t.Fatalf("matching route re-reserve err = %v", err)
+	}
+	if err := d.pool.QueryRow(ctx, `SELECT pending FROM conversation_interaction_routes WHERE interaction_id=$1`, "card").Scan(&pending); err != nil || !pending {
+		t.Fatalf("after matching re-reserve: pending=%v err=%v, want true", pending, err)
 	}
 }
 

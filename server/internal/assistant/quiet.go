@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -189,8 +190,12 @@ func (s *Service) sendQuietNotice(id string) {
 			return
 		}
 		s.publish(ctx) // shown waiting above the composer
-		if ok && c.Status != proto.StatusWorking && !c.Starting {
-			s.drainRelays(machine, []proto.Session{c})
+		if ok {
+			if c.Status != proto.StatusWorking && !c.Starting {
+				s.drainRelays(machine, []proto.Session{c})
+			} else {
+				s.drainIfIdle(ctx, machine, to)
+			}
 		}
 		return
 	}
@@ -201,6 +206,7 @@ func (s *Service) sendQuietNotice(id string) {
 		s.logf("task %s: quiet notice: %v; queued", id, err)
 		if s.queueNotice(id, n, to, msg) {
 			s.publish(ctx)
+			s.scheduleQueuedRetry(machine, to, err)
 		}
 	}
 }
@@ -336,7 +342,7 @@ func (s *Service) dropQueuedNeeds(todoID string) bool {
 // stays its origin; a calling lead or live assistant side conversation supervises its own work, otherwise main does.
 // Quiet controls notification behavior, never whether the work is tracked. The supervisor also gets a card when it differs
 // from the origin.
-func (s *Service) prepareAgentTask(ctx context.Context, conversation string, m Device, cwd, prompt string, tab any) (Todo, string, bool) {
+func (s *Service) prepareAgentTask(ctx context.Context, conversation string, m Device, cwd, prompt string, tab any, origin briefRecord, distinct []TaskDistinctFrom) (Todo, string, bool) {
 	supervisor := s.settings(ctx).Main
 	source := ""
 	if s.isLeader(ctx, conversation) || s.liveSideSupervisor(ctx, conversation) {
@@ -361,7 +367,15 @@ func (s *Service) prepareAgentTask(ctx context.Context, conversation string, m D
 			return Todo{}, "", false
 		}
 	}
-	s.briefFor(ctx, s.callerOrigin(ctx, conversation), todo, nil, 0)
+	if len(distinct) == 0 {
+		s.briefFor(ctx, origin, todo, nil, 0)
+	} else {
+		origin.DistinctFrom, origin.Goal = distinct, todo.Title
+		if _, err := s.putTaskBrief(ctx, origin, todo.ID); err != nil {
+			s.dropAdoption(ctx, todo.ID, err)
+			return Todo{}, "", false
+		}
+	}
 	if _, err := s.appendFeed(ctx, conversation, feedTask, todo.ID, nil); err != nil {
 		s.logf("task %s: feed: %v", todo.ID, err)
 	}
@@ -379,11 +393,12 @@ func (s *Service) prepareAgentTask(ctx context.Context, conversation string, m D
 }
 
 // linkPreparedAgentTask attaches the node's answered session and its actual agent kind to the task made before its start.
-func (s *Service) linkPreparedAgentTask(ctx context.Context, todo Todo, m Device, cwd, sid, agent string) error {
+func (s *Service) linkPreparedAgentTask(ctx context.Context, todo Todo, m Device, cwd, sid, agent string, runs ...*db.TodoRun) error {
 	if sid == "" {
 		return fmt.Errorf("empty session id")
 	}
-	if err := s.linkTodoAgent(ctx, todo.ID, m.ID, sid, todo.Title, cwd, agent); err != nil {
+	s.recordAgentIntroduced(m.ID, sid)
+	if err := s.linkTodoAgent(ctx, todo.ID, m.ID, sid, todo.Title, cwd, agent, runs...); err != nil {
 		s.logf("agent_start %s: link %s: %v", short(sid), todo.ID, err)
 		return err
 	}
@@ -433,13 +448,13 @@ func noticeAsk(ix proto.Interaction) string {
 	switch {
 	case len(ix.Questions) > 0:
 		for _, q := range ix.Questions {
-			fmt.Fprintf(&b, "- %s", clip(oneLine(q.Question), 300))
+			fmt.Fprintf(&b, "- %s", q.Question)
 			if len(q.Options) > 0 {
 				labels := make([]string, 0, len(q.Options))
 				for _, o := range q.Options {
 					labels = append(labels, o.Label)
 				}
-				fmt.Fprintf(&b, "（选项：%s）", clip(strings.Join(labels, " / "), 300))
+				fmt.Fprintf(&b, "（选项：%s）", strings.Join(labels, " / "))
 			}
 			b.WriteByte('\n')
 		}

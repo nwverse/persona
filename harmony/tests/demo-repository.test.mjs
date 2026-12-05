@@ -39,6 +39,9 @@ registerHooks({
     if (specifier === '../platform/LocalStore') return { url: 'demo-stub:local-store', shortCircuit: true };
     if (specifier === './MutationStore') return { url: 'demo-stub:mutation-store', shortCircuit: true };
     if (specifier === '@kit.ArkTS') return { url: 'demo-stub:arkts', shortCircuit: true };
+    if (specifier === '../core/DemoRichMediaFixtures') return { url: new URL('../core/DemoRichMediaFixtures.ts', context.parentURL).href, shortCircuit: true };
+    if (context.parentURL?.endsWith('.ets') && (specifier === '../core/OutboundSenders' || specifier === '../core/ClientLocale' || specifier === '../core/SupervisionFleet'))
+      return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.'))
       return { url: new URL(specifier.endsWith('.ets') ? specifier : specifier + '.ets', context.parentURL).href, shortCircuit: true };
     return next(specifier, context);
@@ -291,6 +294,24 @@ test('unsupported actions and rejected admission do not mutate or touch transpor
   await assert.rejects(repo.call('/api/v1/mail/send?manager=demo', 'POST', { text: 'No real send.' }), { code: 'demo_unsupported' });
   await assert.rejects(repo.call('/api/v1/extensions?manager=demo'), { code: 'demo_unsupported' });
   assert.equal(globalThis.__demoTransportCalls, 0);
+});
+
+test('both phone launchers create a writable chat, accept a follow-up, and interrupt the same session', async () => {
+  const repo = new DemoRepository(), [machine] = await repo.machines();
+  const launchers = await repo.sessionLaunchers(machine.id);
+  for (const family of ['codex','claude']) {
+    const launcher = launchers.find(entry => entry.agent === family);
+    const catalog = await repo.call('/api/v1/machines/' + machine.id + '/launchers/' + launcher.name + '/models');
+    const chosen = catalog.models[0].id;
+    const chat = await repo.createAgent('First message',machine,'',launcher.name,'start-'+family,'',undefined,'','',chosen,'','',family);
+    assert.equal(chat.data().agent,family); assert.equal(chat.data().model,chosen);
+    assert.equal(chat.data().capabilities.send,true); assert.equal(chat.data().capabilities.interrupt,true);
+    await repo.send(chat,'Follow-up while working','followup-'+family,'');
+    assert.ok(repo.historyItems(chat).some(item => item.client_msg_id === 'followup-'+family));
+    await repo.stop(chat);
+    const final = (await repo.sessions()).find(row => row.id === chat.id && row.machine === chat.machine);
+    assert.equal(final.data().status,'interrupted');
+  }
 });
 
 test('demo manager permissions, new conversations and the independent AI twin stay local and separate',async()=>{

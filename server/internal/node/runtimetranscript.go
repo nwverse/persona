@@ -93,6 +93,25 @@ func (b *runtimeRegistry) transcriptOf(id string) string {
 	return h.transcripts[id]
 }
 
+// runsTranscript is h's session whose conversation is Claude session t, as h lists it: ok is false when none of its
+// rows names t. Of two that do, the one used last.
+func (h *runtimeConn) runsTranscript(t string) (s proto.Session, ok bool) {
+	if t == "" {
+		return proto.Session{}, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for id, named := range h.transcripts {
+		if named != t {
+			continue
+		}
+		if row, listed := h.rowLocked(id); listed && (!ok || row.UpdatedAt.After(s.UpdatedAt)) {
+			s, ok = row, true
+		}
+	}
+	return s, ok
+}
+
 // runtimeTranscript is the transcript the node serves session id's content from: its runtime names one and this
 // machine has it. A subagent ("<session>@<agent>") goes with its session.
 func (n *Node) runtimeTranscript(id string) string {
@@ -250,7 +269,7 @@ func (n *Node) mergeRuntimeTranscript(s *proto.Session) string {
 	n.setBackground(s, m) // as for a pane's session: its workflows, and the background tasks not shown as them
 	// Paseo's native inventory can name the same Claude task as the transcript. Keep the transcript's richer
 	// details (including its local output file), and add only work it does not already describe.
-	seen := make(map[string]bool, len(s.Background)+len(own))
+	seen := make(map[proto.BackgroundTaskID]bool, len(s.Background)+len(own))
 	for _, task := range s.Background {
 		seen[task.ID] = true
 	}

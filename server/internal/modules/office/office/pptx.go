@@ -263,7 +263,11 @@ func (w *slideWriter) body(blocks []block, size int) string {
 			}
 			b.WriteString(`<a:p>` + pPr + w.runs(bl.runs, sz, "") + `</a:p>`)
 		case bCode:
-			for _, l := range bl.lines {
+			lines := bl.lines
+			if len(lines) == 0 {
+				lines = []string{""}
+			}
+			for _, l := range lines {
 				b.WriteString(`<a:p><a:pPr marL="0" indent="0"><a:spcBef><a:spcPts val="0"/></a:spcBef><a:buNone/></a:pPr>` +
 					w.runs([]run{{text: l, code: true}}, max(size-600, 1200), "") + `</a:p>`)
 			}

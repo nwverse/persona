@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -239,7 +241,7 @@ func TestContinuesTakeClearsTheOrphanedAgyLink(t *testing.T) {
 	putTodo(e.s, todo)
 
 	if _, err := e.s.takeTodoForTask(context.Background(), "plan_next", "m1",
-		PlanTask{ReuseTodo: todo.ID, Continues: todo.ID}); err != nil {
+		&PlanTask{ReuseTodo: todo.ID, Continues: todo.ID}); err != nil {
 		t.Fatalf("continues takeover must clear the gone link and proceed, got: %v", err)
 	}
 	var released bool
@@ -278,7 +280,7 @@ func TestContinuesTakeStopsALiveAgent(t *testing.T) {
 	putTodo(e.s, todo)
 
 	if _, err := e.s.takeTodoForTask(context.Background(), "plan_next", "m1",
-		PlanTask{ReuseTodo: todo.ID, Continues: todo.ID}); err != nil {
+		&PlanTask{ReuseTodo: todo.ID, Continues: todo.ID}); err != nil {
 		t.Fatalf("a live agent's continues takeover should stop it and proceed, got: %v", err)
 	}
 	assertOneStopFor(t, e, liveID)

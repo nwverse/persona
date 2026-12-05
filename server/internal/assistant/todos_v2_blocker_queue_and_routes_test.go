@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -61,9 +63,22 @@ func (m *memBlockerQueueStore) TaskPlansQueuedForTodo(_ context.Context, todoID 
 func (m *memBlockerQueueStore) UpsertTodoBlocker(ctx context.Context, r db.TodoBlockerRow) (*db.TodoBlockerRow, error) {
 	return m.b.UpsertTodoBlocker(ctx, r)
 }
-func (m *memBlockerQueueStore) EnsureTodoBlocker(ctx context.Context, r db.TodoBlockerRow) (*db.TodoBlockerRow, error) {
-	return m.b.EnsureTodoBlocker(ctx, r)
+func (m *memBlockerQueueStore) Blockers(ctx context.Context, id string) ([]db.TodoBlockerRow, error) {
+	return m.b.Blockers(ctx, id)
 }
+
+func (m *memBlockerQueueStore) Bind(ctx context.Context, r db.TodoBlockerRow) (*db.TodoBlockerRow, error) {
+	return m.b.Bind(ctx, r)
+}
+
+func (m *memBlockerQueueStore) Remove(ctx context.Context, r db.TodoBlockerRow, wake bool) (*db.TodoBlockerRow, error) {
+	return m.b.Remove(ctx, r, wake)
+}
+
+func (m *memBlockerQueueStore) Observe(ctx context.Context, r db.TodoBlockerRow, at time.Time, basis *db.TodoRow) (*db.TodoBlockerRow, error) {
+	return m.b.Observe(ctx, r, at, basis)
+}
+
 func (m *memBlockerQueueStore) ListActiveTodoBlockers(ctx context.Context) ([]db.TodoBlockerRow, error) {
 	return m.b.ListActiveTodoBlockers(ctx)
 }
@@ -93,9 +108,7 @@ func newBlockerQueueTestEnv(t *testing.T, todosV2 bool) (*Service, *fakeHub, *me
 	s := newServiceOn(t, f, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	s.briefsOptional = true
-	if todosV2 {
-		setBlockersTodosV2Flag(t, s, true, false)
-	}
+	setTodosV2Enabled(t, s, todosV2)
 	return s, f, st
 }
 
@@ -143,27 +156,6 @@ func createAndStartBlockedPlan(t *testing.T, s *Service, st *memBlockerQueueStor
 	return plan
 }
 
-func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
-	t.Helper()
-	if cond() {
-		return
-	}
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-deadline.C:
-			t.Fatalf("timed out waiting for %s", desc)
-		case <-ticker.C:
-			if cond() {
-				return
-			}
-		}
-	}
-}
-
 func doBlockerHTTP(s *Service, method, path, role, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.Header.Set(assistantwire.RoleHeader, role)
@@ -203,7 +195,7 @@ func TestTodosV2BlockerQueueDefersStartAndAutoStartsOnPRMerge(t *testing.T) {
 
 	// Once the external PR merges, ReconcileTodoBlockers resolves the blocker and triggers sweepAdmissionQueue
 	// which automatically launches the deferred agent.
-	summary, err := s.reconcileTodoBlockersForPR(ctx, TodoPRStatus{URL: prURL, State: "merged"})
+	summary, err := s.reconcileTodoBlockersForPR(ctx, TodoPRStatus{URL: prURL, State: "merged", CheckedAt: time.Now()})
 	if err != nil {
 		t.Fatalf("ReconcileTodoBlockers: %v", err)
 	}
@@ -316,6 +308,7 @@ func TestTodosV2AttentionPrefsExplicitSettingsTargetGuard(t *testing.T) {
 func TestTodosV2BlockersHTTPRoutes(t *testing.T) {
 	st := newMemBlockerQueueStore()
 	s, _ := newQuietServiceOn(t, st)
+	setTodosV2Enabled(t, s, false)
 	ctx := context.Background()
 
 	openTodo, err := s.createTodo(ctx, "Open task", "", "conv1", "")
@@ -387,7 +380,7 @@ func TestTodosV2BlockersHTTPRoutes(t *testing.T) {
 	if err := json.Unmarshal(wAdd.Body.Bytes(), &addResp); err != nil {
 		t.Fatalf("decode POST response: %v body=%s", err, wAdd.Body.String())
 	}
-	if addResp.Blocker.ID == "" || addResp.Blocker.Kind != todoBlockerKindExternalPR ||
+	if addResp.Blocker.ID == "" || addResp.Blocker.Kind != "external_pr" ||
 		addResp.Blocker.TargetRef != "https://github.com/example/repo/pull/404" ||
 		addResp.Blocker.State != db.TodoBlockerStateActive || addResp.Blocker.Attempts != 0 {
 		t.Fatalf("unexpected POST blocker response: %+v", addResp.Blocker)

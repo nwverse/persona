@@ -20,11 +20,12 @@ import { inSendOrder, outboxKey } from "../../lib/outbox";
 import { keepAllBut, moved, movedTo, parseQueued, queuedMarks, type QueuedParts } from "../../lib/queue";
 import { relayedFrom } from "../../lib/queue-relayed";
 import { useStore } from "../../lib/store";
-import type { Session } from "../../lib/types";
+import type { BackgroundTask, Session } from "../../lib/types";
 import { hasFinePointer } from "../../lib/viewport";
 import { Collapse, cx, Spinner, toast } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { t } from "../../i18n";
+import { AmbientBackgroundWaitBar, CompactBackgroundWaitLabel, QueueWaitCausePill, QueueWaitInspector } from "./QueueBackgroundWait";
 import { useQueueEntries, type QueueCandidate, type QueueEntry, type QueueSnapshot } from "./queue-entries";
 import { restoreQueued, type QueuedImage } from "./queue-restore";
 
@@ -43,6 +44,8 @@ export interface QueuePanelProps {
   optimistic?: QueueEntry[];
   memory?: RefObject<QueueSnapshot | undefined>;
   onAccepted?: (ids: string[]) => void;
+  onQueueRemoving?: (id: string, active: boolean) => void;
+  onQueueRemoved?: (ids: string[]) => void;
   cancelQueued?: (id: string) => boolean;
   /** A phone on its side: one line, "N queued", in the line of the run's status (outside the composer), that opens the
    *  same rows under it. */
@@ -63,6 +66,16 @@ export interface QueuePanelProps {
   getSendFeedback?: (id: string) => SendFeedback | undefined;
   /** Explicit offline connection state replacing default `useStore((s) => s.conn === "offline")`. */
   offline?: boolean;
+  /** Running shell/monitor background tasks still holding an open turn after the reply was written (#21108). */
+  waitTasks?: BackgroundTask[];
+  /** Interrupt the foreground turn / stop waiting on the active background tasks. */
+  onStopWait?: () => Promise<void> | void;
+  /** True while a foreground/wait stop request is in flight. */
+  stoppingWait?: boolean;
+  /** Opens a background task's output detail in the side panel. */
+  onOpenBackgroundTask?: (task: BackgroundTask) => void;
+  /** Controlled clipboard copy handler for background task commands. */
+  onCopyCommand?: (command: string) => void | Promise<void>;
 }
 
 /** cindy's: four rows or fewer show in full; past that the first three and "N more". */
@@ -127,6 +140,8 @@ function QueuePanelBody({
   optimistic: local = [],
   memory,
   onAccepted,
+  onQueueRemoving,
+  onQueueRemoved,
   cancelQueued,
   compact,
   onEditQueue,
@@ -137,6 +152,11 @@ function QueuePanelBody({
   resolveDownloadURL,
   getSendFeedback,
   offline,
+  waitTasks,
+  onStopWait,
+  stoppingWait,
+  onOpenBackgroundTask,
+  onCopyCommand,
   sessionGen,
 }: QueuePanelProps & { sessionGen: RefObject<number> }) {
   const queued = useMemo(() => session.queued ?? [], [session.queued]);
@@ -148,15 +168,19 @@ function QueuePanelBody({
   const runtimeSource = session.source_kind === "runtime";
   const runtime = persona === undefined && runtimeSource;
   const editable = canEdit && (session.capabilities?.queue_edit ?? (!runtime && session.agent !== "agy"));
-  // a Claude or agy takes queued messages at its next step, and can be given them now (#6088, #14871); so does a Persona chat's (#4342)
-  const takesNow = canEdit && (session.capabilities?.queue_send_now ?? (!runtime && (session.agent === "claude" || session.agent === "agy" || (persona !== undefined && own > 0))));
+  // a Claude or agy takes queued messages at its next step, and can be given them now (#6088, #14871); so can a
+  // pane-driven Codex with a live app-server route (#21867); so does a Persona chat's (#4342). An explicit
+  // queue_send_now:false (external Codex owner, Codex Desktop) overrides this fallback.
+  const takesNow = canEdit && (session.capabilities?.queue_send_now ?? (!runtime && (session.agent === "claude" || session.agent === "agy" || session.agent === "codex" || (persona !== undefined && own > 0))));
   const listId = useId();
   const explainId = useId();
+  const inspectorId = useId();
   const region = useRef<HTMLDivElement>(null);
   const composerEl = useRef<HTMLElement | null>(null);
   const list = useRef<HTMLDivElement>(null);
   const rowEls = useRef(new Map<string, HTMLElement>());
   const handles = useRef(new Map<string, HTMLButtonElement>());
+  const waitToggleRef = useRef<HTMLButtonElement>(null);
 
   const [busy, setBusy] = useState<string | null>(null);
   const [withdraw, setWithdraw] = useState<{ id: string; del: boolean } | null>(null);
@@ -171,6 +195,8 @@ function QueuePanelBody({
   const [relayedOpen, setRelayedOpen] = useState(false);
   // compact: the rows under its one line, opened
   const [open, setOpen] = useState(false);
+  // inline background task inspector drawer (#21108), collapsed by default
+  const [waitOpen, setWaitOpen] = useState(false);
   const [drag, setDrag] = useState<Drag | null>(null);
   // the drag as the window's pointer listeners see it, and how to stop them (the row moves in the page as it is
   // dragged down, which would take a pointer capture away from its handle)
@@ -338,22 +364,31 @@ function QueuePanelBody({
     const targetDraftKey = draftKey;
     const targetRestore = onRestoreQueued;
     const targetEdit = onEditQueue;
+    const targetQueueRemoving = onQueueRemoving;
+    const targetQueueRemoved = onQueueRemoved;
     const targetIndex = row.i;
     const targetRaw = row.raw;
     const targetImages = row.images;
     const keep = !local ? keepAllBut(own, targetIndex) : null;
     const mine = keep ? { order: keep, queue: queueKey } : null;
     if (del && mine) setHeld(mine);
+    let removed = false;
+    if (!local && keep) targetQueueRemoving?.(row.id, true);
     void run(row.id, async (ctx) => {
       let r: QueueEditResult | undefined;
       if (!local && keep) {
         const edited = await editQueue(keep, ctx.isMountedRun);
         if (!edited.sent) return false;
+        removed = true;
+        targetQueueRemoved?.([row.id]);
         r = edited.result;
         if (!del && mine && ctx.isMountedRun()) {
           setHeld(mine);
           holdFor(mine);
         }
+      } else if (local) {
+        removed = true;
+        targetQueueRemoved?.([row.id]);
       }
       const raw = local
         ? targetRaw
@@ -376,6 +411,8 @@ function QueuePanelBody({
         else setHeld((h) => (h === mine ? null : h));
       }
       if (ok) toBox(!del);
+    }).finally(() => {
+      if (!removed && !local && keep) targetQueueRemoving?.(row.id, false);
     });
   };
   useEffect(() => {
@@ -474,9 +511,19 @@ function QueuePanelBody({
     setDrag(dragging.current.drag);
   };
 
+  const activeWaitTasks = waitTasks ?? [];
+  const hasWait = activeWaitTasks.length > 0;
+  useEffect(() => {
+    if (!hasWait) setWaitOpen(false);
+  }, [hasWait]);
+
   const total = queued.length + optimistic.length;
   const shownTotal = shown.length + relayedRows.length;
-  if (!total || !shownTotal) return null;
+  const hasQueue = total > 0 && shownTotal > 0;
+  useEffect(() => {
+    if (shownTotal === 0) setOpen(false);
+  }, [shownTotal]);
+  if (!hasQueue && !hasWait) return null;
   const hidden = shown.length - visible.length;
   const rowFor = (row: Row, pos: number) => (
     <QueueRow
@@ -488,7 +535,13 @@ function QueuePanelBody({
       cwd={session.cwd}
       editable={editable}
       movable={editable && own > 1 && row.i >= 0}
-      takesNow={takesNow && row.i >= 0}
+      // A default /t Codex keeps the row optimistic until the session push
+      // projects session.queued; the POST has already answered {queued:true}
+      // and the app-server holds the entry (#21867 real-UI round 4). Let that
+      // Codex optimistic row offer Send now too; the node resolves the first
+      // queue entry itself when the click carries no projected text. Other
+      // agents keep the confirmed-row-only behaviour.
+      takesNow={takesNow && (row.i >= 0 || session.agent === "codex")}
       sendNowTip={sendNowTip}
       explain={explain}
       explainId={explainId}
@@ -517,22 +570,25 @@ function QueuePanelBody({
   // The messages other conversations sent in: one line while collapsed, their read-only rows when opened (#6394).
   // Its hairline only parts it from the owner's rows above: with none of those it is the card's first thing, and a line
   // over it (and the empty list's padding) would stand alone at the card's top.
+  const compacting = session.compaction?.state === "running";
+  const showRelayTiming = !compacting && !mixedRelays;
   const relayedLine = relayedRows.length > 0 && (
-    <div data-queue-relayed-group className={cx(shown.length > 0 && "border-t border-line")}>
+    <div data-queue-relayed-group className={cx((shown.length > 0 || hasWait) && "border-t border-line")}>
       <button
         type="button"
         aria-expanded={relayedOpen}
         data-queue-relayed-summary
         onClick={() => setRelayedOpen((o) => !o)}
-        className="touch-hit flex h-8 w-full items-center gap-1.5 px-3 text-label leading-none whitespace-nowrap text-ink-3 transition-colors hover:bg-hover hover:text-ink"
+        className={cx("touch-hit flex h-8 w-full items-center gap-1.5 px-3 leading-none whitespace-nowrap text-ink-3 transition-colors hover:bg-hover hover:text-ink",
+          compacting ? "text-submeta" : "text-label")}
       >
         {/* in the rows' 20 px handle column, so the summary's words line up with every row's */}
         <span aria-hidden className="flex size-5 shrink-0 items-center justify-center">
           <Icon name="chat" size={13} stroke={2} />
         </span>
         <span className="min-w-0 flex-1 truncate text-left">
-          <span className="font-medium text-ink-2">{t("chat-queuepanel.relayed_summary", { count: relayedRows.length })}</span>
-          {!mixedRelays && <span data-queue-relayed-when> · {relayNote(noWakeCount > 0)}</span>}
+          <span className={compacting ? undefined : "font-medium text-ink-2"}>{t("chat-queuepanel.relayed_summary", { count: relayedRows.length })}</span>
+          {showRelayTiming && <span data-queue-relayed-when> · {relayNote(noWakeCount > 0)}</span>}
         </span>
         <Icon name="chevron" size={13} className={cx("shrink-0 transition-transform duration-200", relayedOpen && "rotate-180")} />
       </button>
@@ -544,7 +600,7 @@ function QueuePanelBody({
               raw={source?.text ?? row.raw}
               from={source?.from}
               note={relayNote(source?.noWake ?? false)}
-              showNote={mixedRelays}
+              showNote={!showRelayTiming}
               n={own + pos + 1}
               mid={session.machine_id}
               cwd={session.cwd}
@@ -556,14 +612,66 @@ function QueuePanelBody({
       )}
     </div>
   );
+  const stalledSince = session.background_waiting ? undefined : session.background_stalled_since;
+  const waitInspector = hasWait ? (
+    <QueueWaitInspector
+      waitTasks={activeWaitTasks}
+      stalledSince={stalledSince}
+      offline={offline}
+      open={waitOpen}
+      inspectorId={inspectorId}
+      toggleRef={waitToggleRef}
+      hasBelow={shown.length > 0}
+      onClose={() => setWaitOpen(false)}
+      onStopWait={onStopWait}
+      stoppingWait={stoppingWait}
+      onOpenBackgroundTask={onOpenBackgroundTask}
+      onCopyCommand={onCopyCommand}
+      onNotify={onNotify}
+    />
+  ) : null;
   const rowsAndFold = (
     <>
-      {!compact && shown.length > 0 && (
-        <div data-queue-header className="flex items-center gap-1.5 px-3 pt-2 pb-0.5 text-submeta leading-none text-ink-2">
+      {shown.length > 0 && (hasWait || (!compact && !compacting)) && (
+        <div
+          data-queue-header
+          className={cx(
+            "flex min-w-0 items-center gap-1.5 px-3 pt-2 text-submeta leading-none text-ink-2",
+            hasWait && waitOpen ? "pb-2" : "pb-0.5",
+          )}
+        >
           <Icon name="clock" size={12} stroke={2} className="shrink-0 text-ink-3" />
-          <span className="font-medium">{t("chat-queuepanel.status")}</span>
+          <span className="shrink-0 font-medium whitespace-nowrap">
+            {hasWait ? t("chat-queuepanel.status_short") : t("chat-queuepanel.status")}
+          </span>
+          {hasWait && (
+            <>
+              <span aria-hidden className="shrink-0 text-ink-3">·</span>
+              <QueueWaitCausePill
+                waitTasks={activeWaitTasks}
+                stalledSince={stalledSince}
+                offline={offline}
+                open={waitOpen}
+                inspectorId={inspectorId}
+                toggleRef={waitToggleRef}
+                onToggle={() => setWaitOpen((o) => !o)}
+              />
+            </>
+          )}
         </div>
       )}
+      {shown.length === 0 && hasWait && !(compact && shownTotal === 0) && (
+        <AmbientBackgroundWaitBar
+          waitTasks={activeWaitTasks}
+          stalledSince={stalledSince}
+          offline={offline}
+          open={waitOpen}
+          inspectorId={inspectorId}
+          toggleRef={waitToggleRef}
+          onToggle={() => setWaitOpen((o) => !o)}
+        />
+      )}
+      {!(compact && shownTotal === 0) && waitInspector}
       {shown.length > 0 && (
         <div ref={list} id={listId} role="list" className="flex max-h-[196px] flex-col overflow-y-auto overscroll-contain px-1 pt-1.5 pb-1">
           {visible.map((row, pos) => rowFor(row, pos))}
@@ -591,36 +699,58 @@ function QueuePanelBody({
     <div
       ref={region}
       role="region"
-      aria-label={t("chat-queuepanel.region")}
+      aria-label={hasQueue ? t("chat-queuepanel.region") : t("chat-queuepanel.wait_region")}
       data-queue-panel
       data-queue-strip={compact || undefined}
-      className={cx("w-full", compact ? "rounded-[12px] bg-surface p-1 shadow-card" : "border-b border-line")}
+      className={cx("w-full", compact && "rounded-[12px] bg-surface p-1 shadow-card")}
       style={{ animation: "fade-in 160ms ease-out both" }}
     >
       {compact ? (
-        <>
-          <button
-            type="button"
-            aria-expanded={open}
-            aria-controls={shown.length > 0 ? listId : undefined}
-            onClick={() => setOpen((o) => !o)}
-            className="flex h-7 w-full min-w-0 items-center gap-1.5 rounded-[8px] px-1.5 text-left text-[11.5px] font-medium text-ink-3 transition-colors hover:bg-hover"
-          >
-            <Icon name="inbox" size={13} />
-            <span className="min-w-0 flex-1 truncate">{t("chat-queuepanel.summary", { count: shownTotal })}</span>
-            {optimistic.length > 0 ? (
-              <QueueSendStatus
-                mid={session.machine_id}
-                sid={session.session_id}
-                id={optimistic[0].id}
-                getSendFeedback={getSendFeedback}
+        shownTotal === 0 && hasWait ? (
+          <>
+            <button
+              ref={waitToggleRef}
+              type="button"
+              data-queue-wait-toggle
+              aria-expanded={waitOpen}
+              aria-controls={waitOpen ? inspectorId : undefined}
+              onClick={() => setWaitOpen((o) => !o)}
+              className="flex h-7 w-full min-w-0 items-center gap-1.5 rounded-[8px] px-1.5 text-left text-submeta font-medium text-ink-3 transition-colors hover:bg-hover"
+            >
+              <CompactBackgroundWaitLabel
+                waitTasks={activeWaitTasks}
+                stalledSince={stalledSince}
                 offline={offline}
               />
-            ) : busy !== null && <Spinner />}
-            <Icon name="chevron" size={12} stroke={2.2} className={cx("shrink-0 transition-transform duration-200", open && "rotate-180")} />
-          </button>
-          <Collapse open={open}>{rowsAndFold}</Collapse>
-        </>
+              <Icon name="chevron" size={12} stroke={2.2} className={cx("shrink-0 transition-transform duration-200", waitOpen && "rotate-180")} />
+            </button>
+            {waitInspector}
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              aria-expanded={open}
+              aria-controls={shown.length > 0 ? listId : undefined}
+              onClick={() => setOpen((o) => !o)}
+              className="flex h-7 w-full min-w-0 items-center gap-1.5 rounded-[8px] px-1.5 text-left text-[11.5px] font-medium text-ink-3 transition-colors hover:bg-hover"
+            >
+              <Icon name="inbox" size={13} />
+              <span className="min-w-0 flex-1 truncate">{t("chat-queuepanel.summary", { count: shownTotal })}</span>
+              {optimistic.length > 0 ? (
+                <QueueSendStatus
+                  mid={session.machine_id}
+                  sid={session.session_id}
+                  id={optimistic[0].id}
+                  getSendFeedback={getSendFeedback}
+                  offline={offline}
+                />
+              ) : busy !== null && <Spinner />}
+              <Icon name="chevron" size={12} stroke={2.2} className={cx("shrink-0 transition-transform duration-200", open && "rotate-180")} />
+            </button>
+            <Collapse open={open}>{rowsAndFold}</Collapse>
+          </>
+        )
       ) : (
         rowsAndFold
       )}

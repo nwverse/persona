@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/closedtasks"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -63,11 +64,16 @@ type doneSeenAgent struct {
 }
 
 func (s *Service) taskCloseLoop(ctx context.Context) {
+	// A slow or disconnected node must not delay agent retirement.
+	cleanupDone := make(chan struct{})
+	go func() { defer close(cleanupDone); closedtasks.Run(ctx, closedTasksHost{s}, taskCloseEvery) }() // checkouts, hourly
+	defer func() { <-cleanupDone }()
 	t := time.NewTicker(taskCloseEvery)
 	defer t.Stop()
 	refused := taskCloseRefused{}
 	doneAgents := doneSeen{}
 	spawnedAgents := doneSeen{}
+	a2aDoneAgents := doneSeen{}
 	idleSeen := idleSeen{}
 	endedSeen := endedSeen{}
 	var archived time.Time
@@ -79,12 +85,35 @@ func (s *Service) taskCloseLoop(ctx context.Context) {
 		}
 		s.closeDoneTaskAgents(ctx, refused, doneAgents)
 		s.closeDoneSpawnedAgents(ctx, refused, spawnedAgents)
+		s.closeDoneA2ASubagents(ctx, refused, a2aDoneAgents)
 		s.closeIdleAgents(ctx, refused, doneAgents, idleSeen)
 		s.closeEndedAgentTerminals(ctx, endedSeen) // Agents that quit, with close_ended_terminals on (agent_terminal_close.go)
 		s.orphanWatch(ctx, time.Now())             // open to-dos whose agents are all gone (tasks_orphan.go)
 		if now := time.Now(); now.Sub(archived) >= autoArchiveEvery {
 			archived = now
 			s.archiveClosedSessions(ctx, now) // closed sessions idle for days (agent_archive_auto.go)
+		}
+	}
+}
+
+// closedTasksHost is closedtasks' Host (internal/assistant/closedtasks): the to-dos' Agents and the Service.
+type closedTasksHost struct{ *Service }
+
+func (h closedTasksHost) ManagerIdentity() string { return h.managerIdentity() }
+
+func (h closedTasksHost) EachTaskFolder(fn func(todo string, closed time.Time, machine, folder string)) {
+	if !h.todosLoaded() {
+		return
+	}
+	h.todos.mu.RLock()
+	defer h.todos.mu.RUnlock()
+	for _, t := range h.todos.todos {
+		var closed time.Time
+		if t.DoneAt != nil {
+			closed = *t.DoneAt
+		}
+		for _, a := range t.Agents {
+			fn(t.ID, closed, h.canonical(a.MachineID), a.Cwd)
 		}
 	}
 }
@@ -475,7 +504,12 @@ func (s *Service) archiveRetiredTaskAgent(ctx context.Context, a doneTaskAgent, 
 		return
 	}
 	c.ReadOnlyReason = i18n.T(s.lang(ctx), "hub-agent_archives.task_closed")
-	changedAt, err := s.noteAgentArchiveAt(ctx, c, true)
+	rctx := withArchiveSource(ctx, &proto.ArchiveSource{
+		Kind:   proto.ArchiveSourceTaskRetired,
+		Action: proto.ArchiveActionTaskRetired,
+		TodoID: proto.ArchiveTodoID(a.todo),
+	})
+	changedAt, err := s.noteAgentArchiveAt(rctx, c, true)
 	if err != nil {
 		s.logf("closed task agent %s/%s: archive: %v", c.MachineID, short(c.SessionID), err)
 		return

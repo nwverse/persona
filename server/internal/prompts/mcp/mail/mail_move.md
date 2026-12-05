@@ -1,4 +1,4 @@
-Move one email after owner approval. Use uid_validity from mail_search for its account. On partial or unknown results, check both mailboxes before retrying. Undo using the returned mailbox, uid and uid_validity.{{template "shared/mcp_language" .}}
+Move mail after one approval. Set uid or uids (max 500, not both), to/to_mailbox, uid_validity from mail_search. Check both mailboxes on partial/unknown; undo via returned mailbox/dest UIDs.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -7,12 +7,12 @@ Move one email after owner approval. Use uid_validity from mail_search for its a
     "account_id": {"type": "string"},
     "mailbox": {"type": "string"},
     "uid": {"type": "integer", "minimum": 1},
+    "uids": {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 1, "maxItems": 500},
     "uid_validity": {"type": "integer", "minimum": 1},
     "to": {"type": "string", "enum": ["archive", "junk", "trash", "inbox"]},
     "to_mailbox": {"type": "string"}
   },
-  "required": ["account_id", "mailbox", "uid", "uid_validity"],
-  "oneOf": [{"required": ["to"]}, {"required": ["to_mailbox"]}],
+  "required": ["account_id", "mailbox", "uid_validity"],
   "additionalProperties": false
 }
 ```

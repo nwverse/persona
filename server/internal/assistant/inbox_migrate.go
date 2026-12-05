@@ -247,8 +247,20 @@ func (b *inboxBook) applyMigrated(id string, things []connector.InboxThing, now 
 		}
 		open, done := index.openFor(source + "\x00" + t.Thread)
 		if t.Done != "" {
+			if open != nil {
+				// The user's reply is evidence for the settle pass, not a filing (inbox_owner_response.go).
+				if deferred, moved := b.deferOwnerReply(open, t); deferred {
+					if moved && !containsItem(changed, open) {
+						changed = append(changed, open)
+					}
+					continue
+				}
+			}
 			if open != nil && b.settleThing(open, t, now) {
-				changed = append(changed, open)
+				index.note(open)
+				if !containsItem(changed, open) {
+					changed = append(changed, open)
+				}
 			}
 			continue
 		}
@@ -291,6 +303,10 @@ func (b *inboxBook) applyMigrated(id string, things []connector.InboxThing, now 
 				}
 			}
 			index.note(open) // its blocks may be another thread's now
+			// The user's reaction (or its absence) is evidence about the item's newest move only.
+			if (t.At.IsZero() || !t.At.Before(open.UpdatedAt)) && b.takeOwnerResponse(open, t) && !containsItem(changed, open) {
+				changed = append(changed, open)
+			}
 			if t.Read && !open.Read {
 				b.roundWrite(open)
 				open.Read, open.Count = true, t.Extra.Count
@@ -317,6 +333,7 @@ func (b *inboxBook) applyMigrated(id string, things []connector.InboxThing, now 
 		}
 		fillMigrated(it, t)
 		b.setConnectorExternalPath(it, t)
+		initOwnerResponse(it, t.OwnerResponse)
 		b.noteReceived(it, inboxSeen{}, nil)
 		if t.Tier != "" {
 			b.noteTriaged(it)
@@ -493,8 +510,11 @@ func (s *Service) replyMigrated(ctx context.Context, r inboxReplyReq) (bool, err
 	if len(changes) > 0 && it.Doc == nil {
 		return false, i18n.ErrEnglish("inbox-errors.document_only")
 	}
-	if _, err := s.connectorReply(ctx, migratedConnectorID, connector.InboxReply{Thread: migratedThread(&it), ItemID: it.ID, Last: it.Last,
-		Text: r.text, Mentions: r.mentions, ClientID: clientID, Changes: changes}, r.sendID); err != nil {
+	if err := s.deliverInboxReply(ctx, r, func(ctx context.Context) error {
+		_, err := s.connectorReply(ctx, migratedConnectorID, connector.InboxReply{Thread: migratedThread(&it), ItemID: it.ID, Last: it.Last,
+			Text: r.text, Mentions: r.mentions, ClientID: clientID, Changes: changes}, r.sendID)
+		return err
+	}); err != nil {
 		return false, err
 	}
 	if clientID != "" {

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -12,6 +14,7 @@ import (
 )
 
 func TestTodoCreateBlockerBindingsPostgres(t *testing.T) {
+	freshDatabases(t) // adds a constraint that refuses a write
 	ctx := t.Context()
 	dsn := newMigratedDatabase(t, db.ManagerSet)
 	st, err := db.Open(ctx, dsn, db.ManagerSet)
@@ -20,7 +23,6 @@ func TestTodoCreateBlockerBindingsPostgres(t *testing.T) {
 	}
 	t.Cleanup(st.Close)
 	s, _ := newQuietServiceTimed(t, st, heldSuperviseTimings())
-	setBlockersTodosV2Flag(t, s, true, false)
 	root := createRequestAndPiece(t, s, "", "Release", "", "", nil)
 	prereq := createRequestAndPiece(t, s, "", "Build", "", root.ID, nil)
 	const title, pr = "Ship", "https://github.com/example/app/pull/100"
@@ -32,11 +34,11 @@ func TestTodoCreateBlockerBindingsPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close(ctx)
-	if _, err := conn.Exec(ctx, "ALTER TABLE todo_blockers ADD CONSTRAINT test_no_mirror CHECK (kind <> 'todo_done')"); err != nil {
+	if _, err := conn.Exec(ctx, "ALTER TABLE todo_blockers ADD CONSTRAINT test_no_dependency CHECK (kind <> 'todo_done')"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.toolTodoCreate(ctx, "server", "conv1", args); err == nil {
-		t.Fatal("a rejected mirror insert must fail creation")
+		t.Fatal("a rejected dependency insert must fail creation")
 	}
 	var rows int
 	if err := conn.QueryRow(ctx, "SELECT count(*) FROM todos WHERE title = $1", title).Scan(&rows); err != nil || rows != 0 {
@@ -45,7 +47,7 @@ func TestTodoCreateBlockerBindingsPostgres(t *testing.T) {
 	if got := findTodoByTitleForTest(s, title); got.ID != "" {
 		t.Fatalf("an uncommitted to-do was published: %s", got.ID)
 	}
-	if _, err := conn.Exec(ctx, "ALTER TABLE todo_blockers DROP CONSTRAINT test_no_mirror"); err != nil {
+	if _, err := conn.Exec(ctx, "ALTER TABLE todo_blockers DROP CONSTRAINT test_no_dependency"); err != nil {
 		t.Fatal(err)
 	}
 	var callers sync.WaitGroup
@@ -65,8 +67,7 @@ func TestTodoCreateBlockerBindingsPostgres(t *testing.T) {
 	if err != nil || len(blockers) != 2 {
 		t.Fatalf("expected both declared blocker bindings, got %+v, err=%v", blockers, err)
 	}
-	prID := todoBlockerID(item.ID, todoBlockerKindExternalPR, pr)
-	if _, err := st.ResolveTodoBlocker(ctx, prID, time.Now()); err != nil {
+	if _, err := s.reconcileTodoBlockersForPR(ctx, TodoPRStatus{URL: pr, State: "merged", CheckedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	if out, err := s.toolTodoCreate(ctx, "server", "conv1", args); err != nil || !strings.Contains(out, "Already there") {

@@ -1,13 +1,11 @@
 import { api, credentialOwner, errorText } from "../../lib/api";
-import { stampedHeaders } from "../../lib/manager-choice";
-import { appendClosedTodos, getState, setClosedHistoryLoading, type TodoClosedCursor } from "../../lib/store";
+import { noteItemManager, stampedHeaders } from "../../lib/manager-choice";
+import { getState, setClosedHistoryLoading, updateTodoCache } from "../../lib/store";
 import { isClosedForHistory, type Todo } from "../../lib/todos";
 
-type TodoPageAnswer = {
-  todos: Todo[];
-  next_cursor?: string;
-  has_more: boolean;
-};
+import type { TodoClosedCursor, TodoPageMetadata } from "../../lib/todo-board-wire";
+
+type TodoPageAnswer = TodoPageMetadata & { todos: Todo[] };
 
 /** Walk a bounded number of pages per manager. A page with only duplicates may lead to an older one. */
 async function readOlderClosed(
@@ -21,7 +19,7 @@ async function readOlderClosed(
     let cursor = start.next_cursor;
     for (let page = 0; cursor && page < 3; page++) {
       try {
-        const query = new URLSearchParams({ limit: "50", cursor });
+        const query = new URLSearchParams({ limit: "50", cursor, fields: "list" });
         const answer = await api<TodoPageAnswer>(`/todos?${query}`, { headers: stampedHeaders(manager) });
         const known = currentIds();
         if (!known) return;
@@ -56,7 +54,17 @@ export async function loadOlderClosed(manager?: string) {
   setClosedHistoryLoading(true, null);
   try {
     const history = await readOlderClosed(starts, () => current() ? new Set(getState().todos.map((todo) => todo.id)) : undefined);
-    if (history && current()) appendClosedTodos(history.rows, history.cursors, history.error);
+    if (!history || !current()) return;
+    for (const todo of history.rows) {
+      if (todo.manager) noteItemManager(`/todos/${encodeURIComponent(todo.id)}`, todo.manager);
+    }
+    updateTodoCache(({ todos, olderClosedTodos }) => ({
+      todos: [...todos, ...history.rows],
+      olderClosedTodos: [...olderClosedTodos, ...history.rows],
+      closedCursors: { ...closedCursors, ...history.cursors },
+      closedLoading: false,
+      closedError: history.error,
+    }));
   } catch (reason) {
     if (current()) setClosedHistoryLoading(false, errorText(reason));
   }

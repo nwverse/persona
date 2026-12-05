@@ -103,10 +103,11 @@ func otherAgentCommand(launcher, resume, prompt string, shells ...string) string
 // typedArg is text to quote on a command line that may be typed into the shell (typedstart.go), whose line editor acts
 // on keys inside quotes too: its controls inert (^U or ^C would edit the line), a tab as a space (it completes the
 // quoted word, closes the quote and leaves the rest to the shell), and outside the sh family (takesAssign) a line
-// break as a space (csh ends the command at one, quote open or not).
+// break as a space (csh ends the command at one, quote open or not). The classic Windows Git Bash mode also writes
+// its argument into a Bash-readable start file, where line breaks stay literal.
 func typedArg(text string, shells ...string) string {
 	text = strings.ReplaceAll(inertControls(text), "\t", " ")
-	if !takesAssign(startCommandShells(shells)...) {
+	if !windowsGitBashPane(shells...) && !takesAssign(startCommandShells(shells)...) {
 		text = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ").Replace(text)
 	}
 	return text
@@ -172,11 +173,11 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 	cmd := withHerdrAgent(typedHerdrAgent(launch, kind, shells...), otherAgentCommand(command, resume, prompt, argShells...))
 	// Not in the agent sandbox (agentsandbox.go).
 	n.notePaneStart(launcher)
-	done, err := n.runAgentCommand(ctx, launch, created, ws, "", n.agentStartCommand(cmd, shellQuote, shells...), shells...) // typedstart.go
+	typed, err := n.runAgentCommand(ctx, launch, created, ws, "", n.agentStartCommand(cmd, shellQuote, shells...), shells...) // typedstart.go
 	if err != nil {
 		return nil, err
 	}
-	defer done()
+	defer typed.done()
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	var grace time.Time // when a family start gives up on the extension reporting the session (pifamily.go)
@@ -185,9 +186,15 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 	for {
 		select {
 		case <-ctx.Done():
-			shown, _ := n.readPane(context.Background(), pane, "recent-unwrapped", 30)
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			shown, _ := n.readPane(cleanupCtx, pane, "recent-unwrapped", 30)
 			if strings.TrimSpace(shown) == "" { // A dialog at the top of a tall pane leaves the recent rows blank (#2351).
-				shown, _ = n.readPane(context.Background(), pane, "visible", 30)
+				shown, _ = n.readPane(cleanupCtx, pane, "visible", 30)
+			}
+			reclaim := n.canReclaimTimedOutStartPane(cleanupCtx, pane, kind, resume, existing)
+			cancel()
+			if reclaim {
+				n.closeFailedStartTab(ctx, launch, created, ws, resume)
 			}
 			return nil, fmt.Errorf("wait for %s session: %w\n%s", kind, ctx.Err(), lastLines(shown, 12))
 		case <-ticker.C:
@@ -224,7 +231,7 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 			}
 			var keys []string
 			if strings.HasPrefix(d.Question, "Do you trust the contents of this directory?") {
-				_, keys = matchStartDialog(codexStartDialogs, text, false)
+				_, keys = matchStartDialog(codexStartDialogs, text, startDialogPolicy{})
 			}
 			if keys != nil {
 				dialogLooks = 0
@@ -267,9 +274,34 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 			n.noteModes(id, "", effort)
 		}
 		n.bindPane(pane, id)
+		n.namePersonaTab(ctx, pane, id) // the tab was marked before the session was known (personatab.go)
 		session := n.sessionFor(id, agent)
 		session.Agent = kind
 		n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, ID: id, Model: model, Effort: effort})
 		return session, nil
 	}
+}
+
+func (n *Node) canReclaimTimedOutStartPane(ctx context.Context, pane, kind, resume string, existing map[string]bool) bool {
+	_ = n.refreshHosts(ctx)
+	confirmed := ""
+	if kind == traexAgent {
+		confirmed = n.traexLiveThread(pane, resume)
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if _, bound := n.panes[pane]; bound {
+		return false
+	}
+	if _, kept := n.keptStarts[pane]; kept {
+		return false
+	}
+	for candidate, a := range n.agents {
+		if a.PaneID == pane && candidate != "" &&
+			(kind != traexAgent || candidate == confirmed) &&
+			((resume == "" && !existing[candidate]) || candidate == resume) {
+			return false
+		}
+	}
+	return true
 }

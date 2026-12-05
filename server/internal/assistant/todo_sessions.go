@@ -7,7 +7,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -59,6 +61,7 @@ type pendingAutoLink struct {
 	source     string
 	via        string
 	linkedAt   time.Time
+	run        *db.TodoRun
 	released   []string // the done todos it took part in, whose links it released
 }
 
@@ -126,7 +129,7 @@ func (b *todoBook) linkedNow(key [2]string) bool {
 // delayedDoneCreationStore is the database's guarded automatic link for an exact done creation-id. Stores without it
 // must not fall back to the manual upsert, which could override a newer manual membership.
 type delayedDoneCreationStore interface {
-	AutoLinkUnlinkedTodoAgentOfDoneTask(ctx context.Context, todoID, machineID, sessionID, title, cwd, agent, startError, source, via string, linkedAt time.Time) (bool, []string, error)
+	AutoLinkUnlinkedTodoAgentOfDoneTask(ctx context.Context, todoID, machineID, sessionID, title, cwd, agent, startError, source, via string, linkedAt time.Time, run *db.TodoRun) (bool, []string, error)
 }
 
 // linkDelayedDoneCreation handles a session whose persisted creation id names a card closed after its start outcome
@@ -134,7 +137,7 @@ type delayedDoneCreationStore interface {
 // left alone, and the session does not fall through to workspace or chat adoption. handled means the done identity was
 // recognized (including an already linked session), so the ordinary open-todo passes must skip it; linked reports a new
 // retained link whose change notifications the outer autoLinkTodos caller publishes with the others.
-func (s *Service) linkDelayedDoneCreation(machine string, c proto.Session, creationID, startError string) (handled, linked bool) {
+func (s *Service) linkDelayedDoneCreation(machine string, c proto.Session, creationID, startError string, run *db.TodoRun) (handled, linked bool) {
 	key := [2]string{machine, c.SessionID}
 	s.todos.writing.Lock()
 	s.todos.mu.RLock()
@@ -158,13 +161,16 @@ func (s *Service) linkDelayedDoneCreation(machine string, c proto.Session, creat
 	defer cancel()
 	if !eligible {
 		s.todos.writing.Unlock()
+		s.confirmPendingPlacement(ctx, creationID, machine, c.SessionID)
 		s.retractStartUnknown(ctx, creationID)
 		return true, false
 	}
-	linked, err := s.writeDelayedDoneCreation(ctx, creationID, machine, c, startError, time.Now().UTC())
+	linked, err := s.writeDelayedDoneCreation(ctx, creationID, machine, c, startError, time.Now().UTC(), run)
 	s.todos.writing.Unlock()
 	if err != nil {
 		s.logf("todos: delayed creation-id link %s on %s/%s: %v", creationID, machine, c.SessionID, err)
+	} else {
+		s.confirmPendingPlacement(ctx, creationID, machine, c.SessionID)
 	}
 	// The exact done identity is confirmed on every handled path, not only after insertion. The provisional unknown
 	// result is stale even when membership was already present, dismissed, or guarded by a newer manual choice (#5732).
@@ -175,7 +181,7 @@ func (s *Service) linkDelayedDoneCreation(machine string, c proto.Session, creat
 // writeDelayedDoneCreation persists an exact done creation-id with the same guards as every other automatic link.
 // todoBook.writing is held. The database commits first; memory mirrors only an actual insert and its released ids, so a
 // newer manual membership that made the guarded insert a no-op is never overridden locally either.
-func (s *Service) writeDelayedDoneCreation(ctx context.Context, todoID, machine string, c proto.Session, startError string, linkedAt time.Time) (bool, error) {
+func (s *Service) writeDelayedDoneCreation(ctx context.Context, todoID, machine string, c proto.Session, startError string, linkedAt time.Time, run *db.TodoRun) (bool, error) {
 	st := s.todoDB()
 	if st == nil {
 		if err := s.writeTodoAgentLink(ctx, todoID, machine, c.SessionID, c.Title, c.Cwd, c.Agent, startError, "assistant_start", todoID, true); err != nil {
@@ -187,7 +193,7 @@ func (s *Service) writeDelayedDoneCreation(ctx context.Context, todoID, machine 
 	if !ok {
 		return false, fmt.Errorf("store lacks guarded done creation-id auto-link")
 	}
-	inserted, released, err := safe.AutoLinkUnlinkedTodoAgentOfDoneTask(ctx, todoID, machine, c.SessionID, c.Title, c.Cwd, c.Agent, startError, "assistant_start", todoID, linkedAt)
+	inserted, released, err := safe.AutoLinkUnlinkedTodoAgentOfDoneTask(ctx, todoID, machine, c.SessionID, c.Title, c.Cwd, c.Agent, startError, "assistant_start", todoID, linkedAt, run)
 	if err != nil || !inserted {
 		return false, err
 	}
@@ -230,14 +236,21 @@ func (s *Service) writeDelayedDoneCreation(ctx context.Context, todoID, machine 
 func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 	startErrors := s.startErrorsOf(machine, sessions)
 	doneCreations := map[[2]string]bool{}
+	creationRuns := map[[2]string]*db.TodoRun{}
 	doneLinked := false
 	for _, c := range sessions {
 		if c.Status == proto.StatusOffline {
 			continue
 		}
 		if creationID := c.CreationID(); creationID != "" {
-			handled, linked := s.linkDelayedDoneCreation(machine, c, creationID, startErrors.of(c))
-			doneCreations[[2]string{machine, c.SessionID}] = handled
+			key := [2]string{machine, c.SessionID}
+			run, loaded := s.creationLinkRun(creationID)
+			if !loaded {
+				doneCreations[key] = true // retry this identity once its saved proof can be read
+				continue
+			}
+			handled, linked := s.linkDelayedDoneCreation(machine, c, creationID, startErrors.of(c), run)
+			doneCreations[key], creationRuns[key] = handled, run
 			doneLinked = doneLinked || linked
 		}
 	}
@@ -247,7 +260,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 	var pending []pendingAutoLink
 
 	s.todos.mu.Lock()
-	link := func(c proto.Session, target *Todo, source, via string) {
+	link := func(c proto.Session, target *Todo, source, via string, run *db.TodoRun) {
 		for _, a := range target.Agents {
 			if a.MachineID == machine && a.SessionID == c.SessionID {
 				return // it was on this todo before (active, released or dismissed): not again
@@ -271,7 +284,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 		s.todos.activeBySession[[2]string{machine, c.SessionID}] = target.ID
 		target.UpdatedAt = now
 		pending = append(pending, pendingAutoLink{todoID: target.ID, machineID: machine, sessionID: c.SessionID, title: c.Title,
-			cwd: c.Cwd, agent: c.Agent, startError: startError, source: source, via: via, linkedAt: now, released: released})
+			cwd: c.Cwd, agent: c.Agent, startError: startError, source: source, via: via, linkedAt: now, run: run, released: released})
 	}
 	s.todos.seeBotmux(machine, sessions, now)
 	byChat := s.todos.chatTodos(now)
@@ -288,14 +301,14 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 		// unanswered start without guessing from cwd or adopting a manually opened session (#5732).
 		if creationID := c.CreationID(); creationID != "" && s.todos.activeBySession[key] == "" {
 			if target, ok := s.todos.todos[creationID]; ok && target.DoneAt == nil {
-				link(c, target, "assistant_start", creationID)
+				link(c, target, "assistant_start", creationID, creationRuns[key])
 			}
 		}
 
 		// 2. Spawned derivation: <todo_id>@<parent machine>/<parent session>
 		if todoID, parent, ok := strings.Cut(c.SpawnFrom, "@"); ok && s.todos.activeBySession[key] == "" {
 			if target, ok := s.todos.todos[todoID]; ok && target.DoneAt == nil {
-				link(c, target, "spawned", parent)
+				link(c, target, "spawned", parent, nil)
 			}
 		}
 
@@ -304,7 +317,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 			if spKey := sessionSpaceKey(machine, c); spKey != "" {
 				if targetID, ok := s.todos.spacesByKey[spKey]; ok {
 					if target, ok := s.todos.todos[targetID]; ok && target.DoneAt == nil {
-						link(c, target, "space", spKey)
+						link(c, target, "space", spKey, nil)
 					}
 				}
 			}
@@ -314,7 +327,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 		if c.Topic != "" && s.todos.activeBySession[key] == "" {
 			if parent, ok := s.todos.dispatcherOf(c.Topic); ok && parent != key {
 				if target, ok := s.todos.todos[s.todos.activeBySession[parent]]; ok && target.DoneAt == nil {
-					link(c, target, "spawned", parent[0]+"/"+parent[1])
+					link(c, target, "spawned", parent[0]+"/"+parent[1], nil)
 				}
 			}
 		}
@@ -323,7 +336,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 		if c.Chat != "" && s.todos.activeBySession[key] == "" {
 			if targetID := chatMajority(byChat[c.Chat], key); targetID != "" {
 				if target, ok := s.todos.todos[targetID]; ok && target.DoneAt == nil {
-					link(c, target, "chat", c.Chat)
+					link(c, target, "chat", c.Chat, nil)
 				}
 			}
 		}
@@ -363,10 +376,11 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 						}
 					}
 					inserted, _, err := st.AutoLinkUnlinkedTodoAgent(ctx, item.todoID, item.machineID, item.sessionID, item.title, item.cwd,
-						item.agent, item.startError, item.source, item.via, item.linkedAt)
+						item.agent, item.startError, item.source, item.via, item.linkedAt, item.run)
 					if err == nil && inserted {
 						s.todos.writing.Unlock()
 						if item.source == "assistant_start" {
+							s.confirmPendingPlacement(ctx, item.todoID, item.machineID, item.sessionID)
 							s.retractStartUnknown(ctx, item.todoID)
 						}
 						continue
@@ -390,12 +404,40 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 			defer cancel()
 			for _, item := range pending {
 				if item.source == "assistant_start" {
+					s.confirmPendingPlacement(ctx, item.todoID, item.machineID, item.sessionID)
 					s.retractStartUnknown(ctx, item.todoID)
 				}
 			}
 		}
 	}
 	return doneLinked || len(pending) > 0
+}
+
+func (s *Service) creationLinkRun(id string) (*db.TodoRun, bool) {
+	b := &s.reports
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.loaded {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if !s.loadStagesLocked(ctx) {
+			return nil, false
+		}
+	}
+	return b.stages[id].CreationRun, true
+}
+
+// todoAgentTitle is a session's title as a to-do's agent snapshot keeps it: without the status mark a terminal
+// title starts with while the agent works or waits (Claude Code's turning quarter circle or braille dot, ✳). Nodes
+// strip it from the panes they list (stripSpinner in internal/node), but an older node or another engine may not:
+// compared as sent, every frame of the animation was a new title, so a working agent rewrote its todo_agents row
+// and pushed {"type":"todos"} on every session list, and every app read the whole list again each time.
+func todoAgentTitle(title string) string {
+	r := []rune(strings.TrimSpace(title))
+	if len(r) >= 2 && r[1] == ' ' && r[0] > unicode.MaxASCII && !unicode.IsLetter(r[0]) && !unicode.IsDigit(r[0]) {
+		return strings.TrimSpace(string(r[2:]))
+	}
+	return string(r)
 }
 
 // updateTodoAgentSnapshots keeps the title and start error of the agents that work for todos as their sessions now
@@ -416,11 +458,12 @@ func (s *Service) updateTodoAgentSnapshots(ctx context.Context, machine string, 
 		}
 		for _, a := range t.Agents {
 			if a.MachineID == machine && a.SessionID == c.SessionID && a.ReleasedAt == nil {
-				titleChanged := c.Title != "" && c.Title != a.Title
+				title := todoAgentTitle(c.Title)
+				titleChanged := title != "" && title != a.Title
 				if startError := startErrors.of(c); titleChanged || startError != a.StartError {
 					newTitle := a.Title
 					if titleChanged {
-						newTitle = c.Title
+						newTitle = title
 					}
 					s.todos.snapshotSyncing[key] = true
 					needUpdate = append(needUpdate, update{c.SessionID, newTitle, startError})
@@ -710,10 +753,32 @@ func (s *Service) todoReport(ctx context.Context) *TodoReport {
 	now := time.Now()
 	s.todos.mu.RLock()
 	defer s.todos.mu.RUnlock()
+	supervisedTask := func(t *Todo) bool {
+		return t != nil && t.Origin != "" && t.Supervision != nil && t.Supervision.Supervisor != ""
+	}
+	linkedAtOf := func(t *Todo, mid, sid string) time.Time {
+		var latest time.Time
+		for _, a := range t.Agents {
+			if a.MachineID == mid && a.SessionID == sid && a.DismissedAt == nil {
+				if at := a.LinkedAt.UTC().Round(0); at.After(latest) {
+					latest = at
+				}
+			}
+		}
+		if latest.IsZero() && !t.CreatedAt.IsZero() {
+			latest = t.CreatedAt.UTC().Round(0)
+		}
+		return latest
+	}
 	r := &TodoReport{Links: []TodoLink{}}
 	for key, id := range s.todos.activeBySession {
 		if t := s.todos.todos[id]; t != nil && t.DoneAt == nil {
-			r.Links = append(r.Links, TodoLink{MachineID: key[0], SessionID: key[1], TodoID: t.ID, Title: t.Title, Task: t.Origin != ""})
+			link := TodoLink{MachineID: key[0], SessionID: key[1], TodoID: t.ID, Title: t.Title, Task: t.Origin != ""}
+			if supervisedTask(t) {
+				link.Supervised = true
+				link.LinkedAt = linkedAtOf(t, key[0], key[1])
+			}
+			r.Links = append(r.Links, link)
 		}
 	}
 	completed := map[[2]string]*Todo{}
@@ -734,7 +799,12 @@ func (s *Service) todoReport(ctx context.Context) *TodoReport {
 		}
 	}
 	for key, t := range completed {
-		r.Completed = append(r.Completed, TodoLink{MachineID: key[0], SessionID: key[1], TodoID: t.ID, Title: t.Title, Cancelled: t.Cancelled()})
+		link := TodoLink{MachineID: key[0], SessionID: key[1], TodoID: t.ID, Title: t.Title, Cancelled: t.Cancelled()}
+		if supervisedTask(t) && t.DoneAt != nil && now.Sub(*t.DoneAt) <= quietKeep {
+			link.Supervised = true
+			link.LinkedAt = linkedAtOf(t, key[0], key[1])
+		}
+		r.Completed = append(r.Completed, link)
 	}
 	for key := range s.quietSessionsLocked(now) {
 		r.Quiet = append(r.Quiet, SessionRef{MachineID: key[0], SessionID: key[1]})

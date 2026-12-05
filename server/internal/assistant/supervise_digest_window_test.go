@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -33,26 +35,6 @@ func heldDigest(t *testing.T, s *Service, raise func()) (let func()) {
 		t.Fatal("no digest took the signal")
 	}
 	return let
-}
-
-// settledDigests waits until nothing waits in s's gather and no digest is running, and checks that no digest left a
-// key marked taken behind it.
-func settledDigests(t *testing.T, s *Service) {
-	t.Helper()
-	b := &s.supervise
-	waitFor(t, "the gather to empty", func() bool {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		return len(b.pending) == 0
-	})
-	// The digest that took the last signal holds digestMu until it is done.
-	b.digestMu.Lock()
-	defer b.digestMu.Unlock()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if len(b.taken) != 0 {
-		t.Fatalf("still taken after every digest finished: %v", b.taken)
-	}
 }
 
 // withMainConversation gives s the quiet fixture's main conversation (conv1 on machine server, idle): without one,
@@ -157,7 +139,7 @@ func TestDigestTakenKeyIsToldAfterARestartOrAPutBack(t *testing.T) {
 		if !waiting || cur.Detail != g.Detail || taken != 0 {
 			t.Fatalf("after the restart the key was not taken up again: %+v (waiting %v, %d taken)", cur, waiting, taken)
 		}
-		flushSuperviseDigest(context.Background(), next)
+		flushSuperviseDigest(t, context.Background(), next)
 		settledDigests(t, next)
 		if n := f.notices(); len(n) != 1 || !strings.Contains(n[0], "PR 也更新了") {
 			t.Fatalf("after the restart told %d times:\n%q", len(n), n)
@@ -239,7 +221,7 @@ func TestDigestTakenKeyIsToldAfterARestartOrAPutBack(t *testing.T) {
 		took := 0
 		s.digestTakenHook = func() { took++ } // the flush below runs the digest on this goroutine
 		s.signal(idle)
-		flushSuperviseDigest(context.Background(), s)
+		flushSuperviseDigest(t, context.Background(), s)
 		if took != 1 {
 			t.Fatalf("the digest took its batch %d times, want once", took)
 		}
@@ -276,7 +258,7 @@ func TestDigestTakenKeyIsToldAfterARestartOrAPutBack(t *testing.T) {
 		took := 0
 		s.digestTakenHook = func() { took++ } // the flush below runs the digest on this goroutine
 		s.signal(idle)
-		flushSuperviseDigest(context.Background(), s)
+		flushSuperviseDigest(t, context.Background(), s)
 		if took != 1 {
 			t.Fatalf("the digest took its batch %d times, want once", took)
 		}

@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/operations/backup"
 	"github.com/nwverse/persona/server/internal/outboxcli"
 	"github.com/nwverse/persona/server/internal/recordingcli"
+	"github.com/nwverse/persona/server/internal/selfprofile"
 
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/extension/sourcevalidate"
@@ -66,6 +67,9 @@ var usage = `usage:
                            read the interruption and availability north star from the databases, read-only
   personad assistant search-reindex  empty the built-in manager's chat search index: it reads its chats again from
                            the start (personad manager search-reindex for a manager made in the app)
+  personad assistant owner-utterances backfill --since RFC3339 --until RFC3339 [--dry-run] [--sample N]
+                           fill the queue of the owner's own words for a window from what the manager stores;
+                           --dry-run: read-only, print the counts (docs/assistant/owner-utterances.md)
   personad manager join|run|install|uninstall|status|search-reindex
                            another manager made in the app: trade its install code, run it, install it as a service
                            (docs/assistant/managers.md; personad manager for the details)
@@ -92,6 +96,7 @@ var usage = `usage:
                            the publisher's release manifest and checks (scripts/release/publish.sh, docs/operations/hub-update.md "Public publishing")
   personad update-watch <pending>
                            the watchdog the hub starts over its own update (docs/operations/hub-update.md "Updating")
+  personad upgrade check   check this build against the local Hub databases (read only)
   personad version [-v]     the version; -v adds the channel and build number`
 
 // usageText is usage with the lines of the built-in modules' programs this build has (internal/builtinext), before
@@ -102,13 +107,21 @@ func usageText() string {
 	return head + builtinext.ProgramUsage("personad") + at + tail
 }
 
+func isHelpArg(a string) bool {
+	return nodecmd.IsHelpArg(a) || a == "-help" || a == "help"
+}
+
 func main() {
 	modelhttp.SetVersion(version)
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, named(usageText()))
 		os.Exit(2)
 	}
-	if nodecmd.IsHelpArg(os.Args[1]) || os.Args[1] == "help" { // asked for: stdout and exit 0, as persona-hub and persona-manager
+	if isHelpArg(os.Args[1]) { // asked for: stdout and exit 0, as persona-hub and persona-manager
+		if len(os.Args) > 2 {
+			fmt.Fprintln(os.Stderr, named(usageText()))
+			os.Exit(2)
+		}
 		fmt.Println(named(usageText()))
 		return
 	}
@@ -124,6 +137,11 @@ func main() {
 		stop()
 		os.Exit(sandbox.Run(os.Args[2:], os.Stderr))
 	}
+	if os.Args[1] == "upgrade" { // a read-only command must also stay clear of the profile writer
+		finish(hubcli.Upgrade(ctx, os.Args[2:], os.Stdout))
+		return
+	}
+	selfprofile.Start(os.Args[1]) // only with PERSONA_PROFILE_DIR (docs/operations/profiling.md)
 	var err error
 	if handled, nerr := nodecmd.Run(ctx, stop, os.Args[1:], nodecmd.Build{Version: version, Program: nodeproto.ProgramPersonad, Edition: update.ThisEdition}); handled {
 		finish(nerr)
@@ -131,11 +149,22 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "version", "--version", "-v":
-		fmt.Println(version)
-		if len(os.Args) > 2 && os.Args[2] == "-v" {
+		versionUsage := "usage: " + commandName() + " version [-v]"
+		if os.Args[1] == "version" && len(os.Args) == 3 && isHelpArg(os.Args[2]) {
+			fmt.Println(versionUsage)
+			break
+		}
+		if len(os.Args) == 2 {
+			fmt.Println(version)
+			break
+		}
+		if os.Args[1] == "version" && len(os.Args) == 3 && os.Args[2] == "-v" {
+			fmt.Println(version)
 			b := buildInfo()
 			fmt.Printf("channel %s, build %d\n", b.Channel, b.Number)
+			break
 		}
+		err = usageError(versionUsage)
 	case "outbox":
 		err = outboxcli.Run(ctx, os.Args[2:], os.Stdout)
 	case "agent":
@@ -163,8 +192,13 @@ func main() {
 	case "share-http":
 		err = shareproxy.Run(ctx, os.Args[2:], os.Stderr)
 	case "relay":
-		if len(os.Args) > 3 { // only the config path: anything after it would be ignored
-			err = usageError("usage: " + commandName() + " relay [config]")
+		relayUsage := "usage: " + commandName() + " relay [config]"
+		if len(os.Args) == 3 && (nodecmd.IsHelpArg(os.Args[2]) || os.Args[2] == "-help" || os.Args[2] == "help") {
+			fmt.Println(relayUsage)
+			break
+		}
+		if len(os.Args) > 3 || (len(os.Args) == 3 && strings.HasPrefix(os.Args[2], "-")) { // only the config path: flags or anything after it would be ignored
+			err = usageError(relayUsage)
 			break
 		}
 		path := filepath.Join(identity.HomeDir(), "relay.json")
@@ -182,6 +216,14 @@ func main() {
 		// A built-in module's extension program (`personad volc`), when this build has the module
 		// (internal/builtinext; docs/architecture/core-and-modules.md "Provider seams").
 		if run, ok := builtinext.LookupProgram(os.Args[1]); ok {
+			if len(os.Args) == 3 && isHelpArg(os.Args[2]) {
+				fmt.Println("usage: " + commandName() + " " + os.Args[1])
+				break
+			}
+			if len(os.Args) > 2 {
+				err = usageError(commandName() + " " + os.Args[1] + " takes no arguments")
+				break
+			}
 			err = run(ctx, version)
 			break
 		}
@@ -193,7 +235,7 @@ func main() {
 
 // finish reports how a command ended: a usage mistake with exit 2, -h with 0, any other error fatally.
 func finish(err error) {
-	if errors.Is(err, agentsend.ErrUnconfirmed) {
+	if errors.Is(err, agentsend.ErrUnconfirmed) || errors.Is(err, hubcli.ErrUpgradeCheck) {
 		os.Exit(1) // the command already printed its result
 	}
 	var ue usageError

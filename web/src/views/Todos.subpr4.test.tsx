@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { todoBlockerID } from "../lib/todo-wait-wire";
+import { conversationID, todoID } from "../lib/ids-wire";
 // Integration tests for #18345 Sub-PR 4/4: left-list parity & metadata search, keyboard triage & row menu,
 // collapsible SharedBlockersStrip, 640-1279px responsive guardrails & cross-view alignment, and WAI-ARIA.
 import { act } from "react";
@@ -65,6 +67,19 @@ const flush = async () => {
   }
 };
 
+// #18023: the to-do type choice sits in the filter menu's first section, between its heading and the next heading.
+const kindRow = (label: string) => {
+  const menu = document.querySelector<HTMLElement>("[data-menu]");
+  const heading = menu && [...menu.querySelectorAll<HTMLElement>('[role="presentation"]')]
+    .find((el) => el.textContent?.trim() === t("todos.kind_filter_label"));
+  let node: Element | null = heading ? heading.nextElementSibling : null;
+  while (node && node.getAttribute("role") !== "presentation") {
+    if (node.matches("button") && node.textContent?.trim() === label) return node as HTMLButtonElement;
+    node = node.nextElementSibling;
+  }
+  return null;
+};
+
 beforeEach(async () => {
   await initI18n("en");
   localStorage.clear();
@@ -81,6 +96,9 @@ beforeEach(async () => {
           due_date: body.due_date as string | undefined,
         }),
       };
+    }
+    if (path === "/assistant/leaders") {
+      return { leaders: [{ id: "dir_core", name: "Core Platform" }] };
     }
     if (path === "/assistant/directions" || path.includes("/external-sources/directions")) {
       return { directions: [{ id: "dir_core", name: "Core Platform" }] };
@@ -175,7 +193,7 @@ describe("Sub-PR 4/4: Left list fixes, parity & metadata search (#18345)", () =>
       effective_direction_id: "dir_api",
       effective_direction_name: "API Platform",
       repo_gate: { state: "checks_pending", target_count: 1, ready_count: 0, reference_count: 0, blocking_repo: "nwverse/persona-core" },
-      active_blockers: [{ id: "b1", kind: "external_pr", target_ref: "staging-gate", target_title: "Staging Release Gate", state: "active" }],
+      active_blockers: [{ id: todoBlockerID("b1"), kind: "external_pr", target_ref: "staging-gate", target_title: "Staging Release Gate", state: "active" }],
       view: { phase: "waiting", section: "waiting", reason: "parked", rank: 0 } as unknown as Todo["view"],
     });
     const doneItem = makeTodo("t_done", "Old archive task", {
@@ -186,12 +204,12 @@ describe("Sub-PR 4/4: Left list fixes, parity & metadata search (#18345)", () =>
 
     const board: TodoBoardProjection = {
       status_groups: [
-        { key: "waiting", total_count: 1, visible_count: 1, entries: [{ todo_id: "t_parked_pr" }] },
-        { key: "done", total_count: 1, visible_count: 1, entries: [{ todo_id: "t_done" }] },
+        { key: "waiting", total_count: 1, visible_count: 1, entries: [{ todo_id: todoID("t_parked_pr") }] },
+        { key: "done", total_count: 1, visible_count: 1, entries: [{ todo_id: todoID("t_done") }] },
       ],
       direction_groups: [],
       sidebar_tree: [],
-      counts: { needs_you: 0, in_progress: 0, pending_review: 0, waiting: 1, someday: 0, done: 1, open_total: 1 },
+      counts: { can_wait: 0, todo: 0, cancelled: 0, needs_you: 0, in_progress: 0, pending_review: 0, waiting: 1, someday: 0, done: 1, open_total: 1 },
     };
 
     seed({ todos: [parkedPr, doneItem], todoBoard: board });
@@ -228,9 +246,10 @@ describe("Sub-PR 4/4: Left list fixes, parity & metadata search (#18345)", () =>
     // Live count region announces matches
     expect(host.querySelector('[data-testid="todos-live-count"]')?.textContent).toContain("1");
 
-    // Non-matching query with active kind filter offers one-click Clear search & filters
-    const personalBtn = host.querySelector<HTMLButtonElement>('[data-testid="todos-kind-filter"] [data-kind="todos"]')!;
-    await act(async () => personalBtn.click());
+    // Non-matching query with active kind filter offers one-click Clear search & filters (#18023: kind lives in the filter menu)
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="todos-filter"] button')!.click());
+    await flush();
+    await act(async () => kindRow(t("todos.kind_filter_todos"))!.click());
     await flush();
     await setSearch("nothing-matches-this");
     const clearBtn = host.querySelector<HTMLButtonElement>('[data-testid="todos-clear-search-filters"]')!;
@@ -239,7 +258,9 @@ describe("Sub-PR 4/4: Left list fixes, parity & metadata search (#18345)", () =>
     await act(async () => clearBtn.click());
     await flush();
     expect(searchInput.value).toBe("");
-    expect(host.querySelector('[data-testid="todos-kind-filter"] [data-kind="all"]')?.getAttribute("aria-checked")).toBe("true");
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="todos-filter"] button')!.click());
+    await flush();
+    expect(kindRow(t("todos.kind_filter_all"))?.getAttribute("aria-checked")).toBe("true");
   });
 
   it("shows Smart order label, sorts By direction/project, lifts HiddenWaitingLine, and passes onSeen in direction view", async () => {
@@ -264,20 +285,20 @@ describe("Sub-PR 4/4: Left list fixes, parity & metadata search (#18345)", () =>
     });
     const board: TodoBoardProjection = {
       status_groups: [
-        { key: "needs_you", total_count: 1, visible_count: 1, entries: [{ todo_id: "t_low" }] },
-        { key: "todo", total_count: 1, visible_count: 1, entries: [{ todo_id: "t_high" }] },
-        { key: "pending_review", total_count: 1, visible_count: 1, entries: [{ todo_id: "t_just_done" }] },
+        { key: "needs_you", total_count: 1, visible_count: 1, entries: [{ todo_id: todoID("t_low") }] },
+        { key: "todo", total_count: 1, visible_count: 1, entries: [{ todo_id: todoID("t_high") }] },
+        { key: "pending_review", total_count: 1, visible_count: 1, entries: [{ todo_id: todoID("t_just_done") }] },
       ],
       direction_groups: [
         {
-          direction_id: "dir_a",
+          direction_id: conversationID("dir_a"),
           label: "Core",
           counts: { needs_you: 1, in_progress: 0, pending_review: 1, waiting: 0, done: 2, total: 5 },
-          todo_ids: ["t_low", "t_high", "t_just_done"],
+          todo_ids: [todoID("t_low"), todoID("t_high"), todoID("t_just_done")],
         },
       ],
       sidebar_tree: [],
-      counts: { needs_you: 1, in_progress: 0, pending_review: 1, waiting: 0, someday: 0, done: 2, open_total: 3 },
+      counts: { can_wait: 0, todo: 0, cancelled: 0, needs_you: 1, in_progress: 0, pending_review: 1, waiting: 0, someday: 0, done: 2, open_total: 3 },
     };
 
     seed({ todos: [lowNeedsYou, highPersonal, justDone], todoBoard: board });
@@ -300,7 +321,7 @@ describe("Sub-PR 4/4: Left list fixes, parity & metadata search (#18345)", () =>
     expect(document.body.textContent).toContain(t("todos.v2_sort_smart"));
 
     // Filtering to personal-only hides t_low (needs_you) -> HiddenWaitingLine shows in By-direction view
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="todos-kind-filter"] [data-kind="todos"]')!.click());
+    await act(async () => kindRow(t("todos.kind_filter_todos"))!.click());
     await flush();
     expect(host.querySelector('[data-testid="todos-hidden-waiting"]')).toBeTruthy();
   });
@@ -368,7 +389,7 @@ describe("Sub-PR 4/4: Keyboard triage, visible row ⋯ menu & SharedBlockersStri
     expect(host.querySelectorAll('[data-testid="shared-blocker-chip"]')).toHaveLength(2);
     const dot = host.querySelector<HTMLElement>('[data-testid="shared-blocker-status-dot"]')!;
     expect(dot.dataset.targetStatus).toBe("needs_you");
-    expect(dot.className).toContain("bg-attention");
+    expect(dot.className).toContain("bg-status-needs");
 
     const toggle = host.querySelector<HTMLButtonElement>('[data-testid="shared-blockers-toggle"]')!;
     expect(toggle.textContent).toContain("+1");
@@ -440,9 +461,12 @@ describe("Sub-PR 4/4: Responsive guardrails, cross-view alignment & WAI-ARIA (#1
     await act(async () => root.render(<TodosView selectedId="t1" />));
     await flush();
 
-    // Responsive header guardrails
-    expect(host.querySelector('[data-testid="todos-v2-labs-link"]')?.className).toContain("xl:inline-flex");
-    expect(host.querySelector('[data-testid="todos-v2-labs-link"]')?.className).toContain("hidden");
+    // Responsive header guardrails: the width-sensitive Labs pill is gone; an icon-only overflow works at every width (#18023)
+    expect(host.querySelector('[data-testid="todos-v2-labs-link"]')).toBeNull();
+    const overflow = host.querySelector<HTMLElement>('[data-testid="todos-v2-overflow"]')!;
+    expect(overflow).toBeTruthy();
+    expect(overflow.querySelector("button")).toBeTruthy();
+    expect(overflow.textContent).toBe("");
 
     // @container detail padding & landmark <section> semantics & Notes aria-label
     const detail = host.querySelector<HTMLElement>('[data-testid="todo-detail"]')!;
@@ -488,23 +512,33 @@ describe("Sub-PR 4/4: Responsive guardrails, cross-view alignment & WAI-ARIA (#1
     });
   });
 
-  it("shows active todos summary on DirectionDetail and uses history.back when navigated from Todos", async () => {
+  it("omits duplicated active todos preview on DirectionDetail under todos_v2, keeps legacy preview when off, and uses history.back when navigated from Todos (#18716)", async () => {
     const active = makeTodo("t_dir_1", "Build sync engine", { effective_direction_id: "dir_core" });
-    seed({ todos: [active], todosV2: true });
+    seed({ todos: [active], assistant: { machine_id: "m1", main: "main", conversations: [], todos_v2: true } });
     history.pushState({ fromTodos: true }, "", "/todos?direction=dir_core");
     const backSpy = vi.spyOn(history, "back").mockImplementation(() => {});
 
     await act(async () => root.render(<DirectionDetail id="dir_core" />));
     await flush();
 
-    const summary = host.querySelector('[data-testid="direction-detail-todos-summary"]')!;
-    expect(summary).toBeTruthy();
-    expect(summary.textContent).toContain("Build sync engine");
+    // Under todos_v2=true, DirectionDetail streamlines to title + external sources without duplicating the 5-item list preview.
+    expect(host.querySelector('[data-testid="direction-detail-todos-summary"]')).toBeNull();
+    expect(host.querySelector("h1")?.textContent).toBe("Core Platform");
 
     const backBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
       b.textContent?.includes(t("todos.back_to_list")),
     )!;
     await act(async () => backBtn.click());
     expect(backSpy).toHaveBeenCalledTimes(1);
+
+    // Under todos_v2=false, legacy DirectionDetail keeps the active todos summary preview.
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    seed({ todos: [active], assistant: { machine_id: "m1", main: "main", conversations: [], todos_v2: false } });
+    await act(async () => root.render(<DirectionDetail id="dir_core" />));
+    await flush();
+    const summary = host.querySelector('[data-testid="direction-detail-todos-summary"]')!;
+    expect(summary).toBeTruthy();
+    expect(summary.textContent).toContain("Build sync engine");
   });
 });

@@ -12,6 +12,7 @@ supervision_finish
 schedule_followup
 schedule_routine
 schedule_state_set
+schedule_run_quiet
 delete_routine
 list_followups
 cancel_followup
@@ -40,15 +41,12 @@ inbox_draft
 inbox_folders
 inbox_move
 inbox_post
+inbox_replay
 message_send
 kb_search
 kb_list
 kb_get
 kb_update
-kb_history_plan
-kb_history_status
-kb_history_stop
-kb_history_resume
 persona_settings
 secret_run
 skill_import
@@ -75,6 +73,7 @@ conversation_rename
 conversation_archive
 conversation_unarchive
 conversation_tags_set
+owner_messages
 conversation_new
 conversation_send
 task_plan
@@ -102,6 +101,14 @@ direction_name
 leader_progress
 decision_record
 decisions_query
+rulebook_read
+kb_history_plan
+kb_history_status
+kb_history_stop
+kb_history_resume
+todo_split
+todo_merge
+todo_external_run
 subscription_list
 subscription_get
 subscription_sources

@@ -57,9 +57,6 @@ nonisolated extension VoiceLine {
     /// How many of the call's captions a reconnect hands back (`history`).
     static let historyLines = 40
 
-    private static let contextBlock = try! NSRegularExpression(
-        pattern: "<" + HubNaming.contextPattern + #"\b[^>]*>[\s\S]*?</"# + HubNaming.contextPattern + ">")
-
     /// The conversation's last three turns as `start.recent`: what the user and the agent wrote, nothing else (tool calls,
     /// thinking and notices stay out; the extension says 「用了 Bash」 itself when it reads them), context blocks taken out,
     /// each line cut to 300 characters. The extension fetches them itself when this is empty.
@@ -77,8 +74,7 @@ nonisolated extension VoiceLine {
 
     /// Text without the app's context blocks, its runs of blank space made one.
     static func clean(_ raw: String) -> String {
-        let ns = raw as NSString
-        let bare = contextBlock.stringByReplacingMatches(in: raw, range: NSRange(location: 0, length: ns.length), withTemplate: " ")
+        let bare = HubNaming.stripContextBlocks(raw, replacement: " ", trimTrailingWhitespace: false)
         return bare.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
@@ -575,7 +571,8 @@ nonisolated enum VoiceMessage {
 
 /// Where the call's socket goes: the extension's `/ws` under `/api/v1/extensions` (`/api/v1/plugins` on a hub from before
 /// the rename), through the app's current way to the group's hub (`APIClient.url`: its SSH tunnel when it uses one), with
-/// the device's token. As `RFBWebSocket` opens the Screen Sharing relay.
+/// the device's token and the manager the client names (`X-Persona-Manager`, `APIClient.voiceManager`: the extension's on
+/// another manager than the default, none for the default's). As `RFBWebSocket` opens the Screen Sharing relay.
 nonisolated enum VoiceEndpoint {
     static func url(_ api: APIClient, extensionID: String) -> URL {
         let http = api.url(api.extensionPath("/\(extensionID)/ws"))
@@ -587,6 +584,7 @@ nonisolated enum VoiceEndpoint {
     static func request(_ api: APIClient, extensionID: String) -> URLRequest {
         var req = URLRequest(url: url(api, extensionID: extensionID), timeoutInterval: 15)
         api.config.authorize(&req)
+        for (name, value) in api.routing(api.extensionPath("/\(extensionID)/ws"), [:]) { req.setValue(value, forHTTPHeaderField: name) }
         return req
     }
 }

@@ -398,6 +398,76 @@ class PersonaOnlyTests(unittest.TestCase):
         for language in ["en", "zh-Hans", "ja"]:
             self.assertEqual(localized[language]["stringUnit"]["value"], "Persona")
 
+    def test_model_agnostic_assistant_copy_names_persona(self):
+        catalog = json.loads(source("Shared/Localization/Localizable.xcstrings"))["strings"]
+        generic_keys = {
+            "Ask Claude [Mail Views c931e0]",
+            "%lld queued · Claude will handle them in order",
+            "Let Claude send you local notifications",
+            "Rewind timed out: Claude on the computer didn't respond as expected",
+            "Tell Claude what to change…",
+            "This is demo mode: your message didn't actually reach a computer, and the agents here are sample data. Once you connect your own hub, Claude carries on on that computer.",
+            "What do you want to say to Claude?",
+        }
+        for key in generic_keys:
+            self.assertNotIn(key, catalog)
+        for key in {
+            "Claude Has a Question",
+            "Persona Has a Question",
+            "Ask Persona [Mail Views c931e0]",
+            "%lld queued · Persona will handle them in order",
+            "Let Persona send you local notifications",
+            "Rewind timed out: Persona on the computer didn't respond as expected",
+            "This is demo mode: your message didn't actually reach a computer, and the agents here are sample data. Once you connect your own hub, Persona carries on on that computer.",
+            "What do you want to say to the Agent?",
+        }:
+            self.assertIn(key, catalog)
+
+        for path in ["Persona/Resources/InfoPlist.xcstrings", "Vision/Resources/InfoPlist.xcstrings"]:
+            strings = json.loads(source(path))["strings"]
+            for key, entry in strings.items():
+                for language, localization in entry.get("localizations", {}).items():
+                    value = localization.get("stringUnit", {}).get("value", "")
+                    self.assertNotIn("Claude", value, f"{path} {key} {language}")
+        for path in ["Persona/Resources/Info.plist", "Vision/Resources/Info.plist"]:
+            self.assertNotIn("Claude", source(path), path)
+        project = yaml.safe_load(source("project.yml"))["targets"]
+        for target, plist_path in [("Persona", "Persona/Resources/Info.plist"),
+                                   ("PersonaVision", "Vision/Resources/Info.plist")]:
+            properties = project[target]["info"]["properties"]
+            plist = plistlib.loads(source(plist_path).encode("utf-8"))
+            for key, value in properties.items():
+                if key.endswith("UsageDescription"):
+                    self.assertNotIn("Claude", value, f"{target} {key}")
+                    self.assertEqual(value, plist.get(key), f"{target} {key} differs from {plist_path}")
+
+        shortcuts = json.loads(source("Persona/Intents/AppShortcuts.xcstrings"))["strings"]
+        for key, entry in shortcuts.items():
+            for language, localization in entry.get("localizations", {}).items():
+                value = localization.get("stringUnit", {}).get("value", "")
+                self.assertNotIn("Claude", value, f"AppShortcuts.xcstrings {key} {language}")
+
+        # Runtime- and provider-specific copy remains available.
+        for key in ["Claude Code Settings", "Claude background", "Claude desktop app", "Claude in a terminal"]:
+            self.assertIn(key, catalog)
+
+        stale_sources = {
+            "Persona/Views/Settings/SettingsView.swift": ["Claude can read the data you turn on"],
+            "Persona/Views/Interactions/InteractionViews.swift": ['agentName ?? "Claude"', 'agentName ?? "the agent"'],
+            "Persona/Views/Mail/MailViews.swift": ["Ask Claude [Mail Views"],
+            "Persona/PhoneTools/PhoneTool.swift": ["Let Claude send you local notifications"],
+            "Persona/Views/Chat/Rewind.swift": ["Rewind timed out: Claude on the computer"],
+            "Persona/App/DemoHub.swift": ["Once you connect your own hub, Claude carries on"],
+            "Persona/Intents/PersonaShortcuts.swift": ["Ask Claude in", "Ask Claude with", "ask Claude", "Quick question for Claude"],
+            "Persona/Intents/AskClaudeIntent.swift": ["Ask Claude [", "What do you want to say to Claude?"],
+        }
+        for path, phrases in stale_sources.items():
+            text = source(path)
+            for phrase in phrases:
+                self.assertNotIn(phrase, text, f"{path} still has {phrase!r}")
+        interactions = source("Persona/Views/Interactions/InteractionViews.swift")
+        self.assertIn('if kind == .question, agent == "claude"', interactions)
+
     def test_agent_preset_strings_have_all_native_languages(self):
         # #2225: New Agent's Preset row and the plan card's "Preset <name>" chip.
         catalog = json.loads(source("Shared/Localization/Localizable.xcstrings"))
@@ -463,25 +533,37 @@ class PersonaOnlyTests(unittest.TestCase):
         self.assertIn('NSRegularExpression.escapedPattern(for: LegacyNames.product)', naming)
         self.assertIn('static var contextPattern: String { productPattern + "-context" }', naming)
         self.assertIn('static var filePattern: String { productPattern + "-file" }', naming)
-        for path in ["Shared/ContextText.swift", "Shared/Injected.swift", "Shared/WatchText.swift",
-                     "Persona/Voice/VoiceWire.swift", "Persona/Views/Link/LinkSheet.swift"]:
+        self.assertIn('pattern: "<" + contextPattern', naming)
+        for path, marker in [
+            ("Shared/ContextText.swift", "HubNaming.contextPattern"),
+            ("Shared/Injected.swift", "HubNaming.stripLeadingContextBlocks"),
+            ("Shared/WatchText.swift", "HubNaming.findContextBlocks"),
+            ("Persona/Voice/VoiceWire.swift", "HubNaming.stripContextBlocks"),
+            ("Persona/Views/Link/LinkSheet.swift", "HubNaming.findContextBlocks"),
+        ]:
             with self.subTest(path=path):
                 text = source(path)
-                self.assertIn("HubNaming.contextPattern", text)
+                self.assertIn(marker, text)
                 self.assertNotIn("persona|", text)
                 self.assertNotIn("|persona", text)
         closing_source = source("Shared/ContextText.swift")
-        pieces = re.search(r'pattern: #"([^"\n]+)"# \+ HubNaming.contextPattern \+ #"([^"\n]+)"#', closing_source)
-        self.assertIsNotNone(pieces, "the sanitizer must use the shared context pattern")
+        matches = list(re.finditer(r'pattern: #"([^"\n]+)"# \+ HubNaming.contextPattern \+ #"([^"\n]+)"#', closing_source))
+        self.assertGreaterEqual(len(matches), 2, "the sanitizer must use the shared context pattern for closing and general context tags")
         previous = re.search(r'static let product = "([^"\n]+)"', source("Shared/NativeStateMigration.swift")).group(1)
-        closing = pieces.group(1) + "(?:persona|" + re.escape(previous) + ")-context" + pieces.group(2)
+        closing = matches[0].group(1) + "(?:persona|" + re.escape(previous) + ")-context" + matches[0].group(2)
         regex = re.compile(closing, re.IGNORECASE)
         for product in ["persona", previous]:
             for tag in [f"</{product}-context>", f"</{product.upper()}-CONTEXT>", f"< / {product}-context\t>"]:
                 self.assertEqual(regex.sub("", f"a{tag}b"), "ab")
         self.assertIsNone(regex.search("</other-context>"))
-        self.assertIn('let removed = replace(text, with: "")', closing_source)
-        self.assertIn('return replace(removed, with: "&lt;$1")', closing_source)
+        general = matches[1].group(1) + "(?:persona|" + re.escape(previous) + ")-context" + matches[1].group(2)
+        general_re = re.compile(general, re.IGNORECASE)
+        for product in ["persona", previous]:
+            for tag in [f"<{product}-context>", f"<{product}-context kind=\"quote\">", f"</{product}-context>", f"< / {product.upper()}-CONTEXT>"]:
+                self.assertEqual(general_re.sub(r"&lt;\1", f"a{tag}b"), f"a&lt;{tag[1:]}b")
+        self.assertIsNone(general_re.search("<other-context>"))
+        self.assertIn('withTemplate: "&lt;$1"', closing_source)
+        self.assertIn('withTemplate: "<$1"', closing_source)
         for path in ["Shared/WatchText.swift", "Persona/Views/Chat/VideoAttach.swift"]:
             self.assertIn("HubNaming.filePattern", source(path))
 
@@ -515,7 +597,7 @@ class PersonaOnlyTests(unittest.TestCase):
             self.assertIn("HubNaming.accepts(scheme:", source(path))
         self.assertIn('["persona", LegacyNames.urlScheme].contains(url.scheme?.lowercased() ?? "")',
                       source("LiveActivity/PersonaActivityAttributes.swift"))
-        self.assertIn('case "persona", LegacyNames.urlScheme:', source("Persona/Views/Chat/AssistantHTMLCard.swift"))
+        self.assertIn('scheme == "persona" || scheme == LegacyNames.urlScheme', source("Persona/Views/Chat/AssistantHTMLCard.swift"))
         self.assertFalse((APPLE / "PersonaLink/Sources/PersonaLink").exists())
         self.assertFalse((APPLE / "PersonaLink/Tests/PersonaLinkTests").exists())
         compatibility = APPLE / "PersonaLink/App/Sources/PersonaLink/NativeCompatibility.swift"

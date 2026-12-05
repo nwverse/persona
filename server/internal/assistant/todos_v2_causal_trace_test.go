@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -18,8 +20,9 @@ import (
 
 type memCausalTraceStore struct {
 	*memBlockerQueueStore
-	decMu     sync.Mutex
-	decisions map[string][]db.TodoDecisionRow
+	decMu      sync.Mutex
+	decisions  map[string][]db.TodoDecisionRow
+	checkpoint db.TodoRecoveryState
 }
 
 func newMemCausalTraceStore() *memCausalTraceStore {
@@ -48,6 +51,10 @@ func (m *memCausalTraceStore) FeedByRef(_ context.Context, _ string, _ []string,
 	return nil, nil
 }
 
+func (m *memCausalTraceStore) GetTodoRecoveryState(_ context.Context, todoID string) (db.TodoRecoveryState, bool, error) {
+	return m.checkpoint, m.checkpoint.TodoID == todoID, nil
+}
+
 func newCausalTraceTestEnv(t *testing.T, todosV2 bool) (*Service, *fakeHub, *memCausalTraceStore) {
 	t.Helper()
 	st := newMemCausalTraceStore()
@@ -55,9 +62,7 @@ func newCausalTraceTestEnv(t *testing.T, todosV2 bool) (*Service, *fakeHub, *mem
 	s := newServiceOn(t, f, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	s.briefsOptional = true
-	if todosV2 {
-		setBlockersTodosV2Flag(t, s, true, false)
-	}
+	setTodosV2Enabled(t, s, todosV2)
 	return s, f, st
 }
 
@@ -190,9 +195,9 @@ func TestTodosV2CausalTrace_EndToEndChronologicalSynthesis(t *testing.T) {
 	if _, err := st.UpsertTodoBlocker(ctx, db.TodoBlockerRow{
 		ID:         "blk_resolved",
 		TodoID:     todo.ID,
-		Kind:       todoBlockerKindExternalPR,
+		Kind:       todoBlockerKindPRMerged,
 		TargetRef:  "https://github.com/org/repo/pull/10",
-		State:      db.TodoBlockerStateResolved,
+		State:      db.TodoBlockerStateSatisfied,
 		Attempts:   2,
 		CreatedAt:  blockerAddedAt,
 		UpdatedAt:  blockerResolvedAt,
@@ -203,7 +208,7 @@ func TestTodosV2CausalTrace_EndToEndChronologicalSynthesis(t *testing.T) {
 	if _, err := st.UpsertTodoBlocker(ctx, db.TodoBlockerRow{
 		ID:         "blk_cancelled",
 		TodoID:     todo.ID,
-		Kind:       todoBlockerKindExternalPR,
+		Kind:       todoBlockerKindPRMerged,
 		TargetRef:  "https://github.com/org/repo/pull/11",
 		State:      db.TodoBlockerStateCancelled,
 		Attempts:   1,
@@ -215,7 +220,7 @@ func TestTodosV2CausalTrace_EndToEndChronologicalSynthesis(t *testing.T) {
 	}
 
 	// Seed restart recovery checkpoint + attempt.
-	if err := s.todoRecoveryStore().RecordTodoActiveCheckpoint(ctx, db.TodoRecoveryState{
+	st.checkpoint = db.TodoRecoveryState{
 		TodoID:              todo.ID,
 		MachineID:           "server",
 		SessionID:           "sess-1",
@@ -223,8 +228,6 @@ func TestTodosV2CausalTrace_EndToEndChronologicalSynthesis(t *testing.T) {
 		RecoveryAttempts:    1,
 		LastRecoveredAt:     &recoveredAt,
 		UpdatedAt:           checkpointAt,
-	}); err != nil {
-		t.Fatal(err)
 	}
 
 	// Seed persisted decision.

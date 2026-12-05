@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -70,7 +71,7 @@ func (s *Service) routeAgent(ctx context.Context, machine, cwd, prompt string) a
 		return agentRoute{Supervisor: main, Main: true, By: agentRouteDefault}
 	}
 	var slugs []string
-	if e, err := s.kbGet(ctx); err == nil && e != nil && cwd != "" {
+	if e, err := s.knowledge.Get(ctx); err == nil && e != nil && cwd != "" {
 		for _, p := range e.ProjectsForDir(machine, cwd) {
 			slugs = append(slugs, p.Slug)
 		}
@@ -122,9 +123,16 @@ func (s *Service) assignAgentUnder(ctx context.Context, mid, sid, lead, title st
 	if !ok {
 		return Todo{}, false, fmt.Errorf("%w: no machine %q", errAgentNotFound, mid)
 	}
-	c, ok := s.session(ctx, am.ID, sid)
-	if !ok {
+	c, presence, err := s.sessionState(ctx, am.ID, sid)
+	switch presence {
+	case sessionPresencePresent:
+	case sessionPresenceMissing:
 		return Todo{}, false, fmt.Errorf("%w: no session %s on %s", errAgentNotFound, sid, am.Name)
+	default:
+		if err != nil {
+			return Todo{}, false, agentListUnavailableErr(am.Name, sid, err)
+		}
+		return Todo{}, false, agentStateUnknownErr(am.Name, sid)
 	}
 	if c.Assistant {
 		return Todo{}, false, errors.New("that is an assistant conversation, not a coding agent")
@@ -172,7 +180,7 @@ func (s *Service) transferTarget(ctx context.Context, cfg Settings, lead string)
 	if err := s.validateSupervisorLead(ctx, lead); err != nil {
 		return err
 	}
-	if s.runtimeWithoutSupervisionPolicy(ctx, cfg.MachineID, lead) {
+	if s.runtimeWithoutSupervisionPolicy(ctx, s.directionMachine(ctx, cfg, lead), lead) {
 		return errors.New("the target lead's runtime cannot receive supervision policy")
 	}
 	return nil
@@ -185,7 +193,14 @@ func (s *Service) transferTarget(ctx context.Context, cfg Settings, lead string)
 // while that conversation supervises it; blockedBy then names the one that does. routingMu is held by the caller.
 func (s *Service) transferTaskLocked(ctx context.Context, t Todo, lead, requireSupervisor string) (
 	moved Todo, blockedBy string, err error) {
-	v, changed, err := s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
+	direction := lead
+	if !s.isLeader(ctx, lead) {
+		direction = ""
+	}
+	v, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(live Todo) bool {
+		t = live
+		return !live.closedForGood()
+	}, func(v *Supervision) bool {
 		if requireSupervisor != "" {
 			cur := cmp.Or(v.Supervisor, t.Origin)
 			if cur != requireSupervisor {
@@ -193,12 +208,12 @@ func (s *Service) transferTaskLocked(ctx context.Context, t Todo, lead, requireS
 				return false
 			}
 		}
-		if v.Supervisor == lead && v.SupervisorSource == "explicit" {
+		if v.Supervisor == lead && v.SupervisorSource == "explicit" && t.directionStored && t.DirectionID == direction {
 			return false
 		}
 		v.Supervisor, v.SupervisorSource = lead, "explicit"
 		return true
-	})
+	}, db.TodoSupervisionGuard{DirectionID: &direction})
 	if err != nil {
 		return Todo{}, "", err
 	}
@@ -206,6 +221,7 @@ func (s *Service) transferTaskLocked(ctx context.Context, t Todo, lead, requireS
 		return t, blockedBy, nil
 	}
 	if changed {
+		t.DirectionID, t.directionStored = direction, true
 		s.taskCard(ctx, lead, t.ID, wakeActive)
 	}
 	t.Supervision = &v
@@ -317,7 +333,7 @@ func (s *Service) agentRouteRoutes() {
 			switch {
 			case errors.Is(err, errAgentNotFound):
 				status = http.StatusNotFound
-			case errors.Is(err, errDirectionUnavailable):
+			case errors.Is(err, errDirectionUnavailable), errors.Is(err, errAgentStateUnknown):
 				status = http.StatusServiceUnavailable
 			}
 			apierr.Write(w, status, err)

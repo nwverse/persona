@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -13,24 +15,11 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-func agentHub(t *testing.T) *inboxHub {
-	h := newInboxHub(t)
-	if err := h.inboxReady(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	waitNeedsYouIdle(t, h.Service)
-	return h
-}
-
-func actionItem(id string, at time.Time) *InboxItem {
-	return &InboxItem{ID: id, Kind: KindDM, Tier: TierAction, Last: "12", TriagedAt: "12", Context: "张三：1013 合了吗？",
-		UpdatedAt: at, Lark: &InboxLark{FeedID: "f1"}}
-}
 
 // Every newly triaged Needs you item is escalated to the manager (no judge filters it): queued, In progress; new content goes
 // to the same conversation; old, untriaged, not Needs you, done ones are not.
@@ -193,6 +182,7 @@ func TestInboxAgentDoneWithoutADraft(t *testing.T) {
 
 func TestInboxAgentNoMachineFails(t *testing.T) {
 	h := agentHub(t)
+	h.enableTwin()
 	h.f.mu.Lock()
 	h.f.hello.Assistant.MachineID = ""
 	delete(h.f.sessions, "server")
@@ -216,10 +206,12 @@ func TestInboxDefiniteStartError(t *testing.T) {
 	}{
 		{"no inbox machine", errNoInboxMachine, true},
 		{"no device", ErrNoDevice, true},
+		{"inbox launcher incompatible sentinel", errInboxLauncherIncompatible, true},
 		{"no machine code", &rpc.Error{Code: proto.CodeNoMachine}, true},
 		{"machine pending", &rpc.Error{Code: proto.CodeMachinePending}, true},
 		{"claude missing", &rpc.Error{Code: proto.CodeClaudeMissing}, true},
 		{"launcher missing", &rpc.Error{Code: proto.CodeLauncherMissing}, true},
+		{"launcher incompatible code", &rpc.Error{Code: proto.CodeLauncherIncompatible}, true},
 		{"node outdated", &rpc.Error{Code: proto.CodeNodeOutdated}, true},
 		{"deadline", context.DeadlineExceeded, false},
 		{"dropped", rpc.ErrDropped, false},
@@ -241,6 +233,7 @@ func TestInboxDefiniteStartError(t *testing.T) {
 // no error text for the wait.
 func TestInboxAgentStartUnknownResultRetries(t *testing.T) {
 	h := agentHub(t)
+	h.enableTwin()
 	h.f.failAssistant = context.DeadlineExceeded
 	it := actionItem("x", time.Now())
 	it.Agent = &InboxAgent{State: AgentQueued, Task: "t"}
@@ -260,6 +253,7 @@ func TestInboxAgentStartUnknownResultRetries(t *testing.T) {
 // the backoff.
 func TestInboxAgentRetryWaitsForBackoff(t *testing.T) {
 	h := agentHub(t)
+	h.enableTwin()
 	it := actionItem("x", time.Now())
 	future := time.Now().Add(time.Hour)
 	it.Agent = &InboxAgent{State: AgentQueued, Task: "t", Attempts: 1, RetryAfter: &future}
@@ -280,6 +274,7 @@ func TestInboxAgentRetryWaitsForBackoff(t *testing.T) {
 // transport error's words.
 func TestInboxAgentStartGivesUpAfterThreeAttempts(t *testing.T) {
 	h := agentHub(t)
+	h.enableTwin()
 	h.f.failAssistant = rpc.ErrDropped
 	it := actionItem("x", time.Now())
 	it.Agent = &InboxAgent{State: AgentQueued, Task: "t"}
@@ -311,6 +306,7 @@ func TestInboxAgentStartGivesUpAfterThreeAttempts(t *testing.T) {
 // A coded setup refusal (the launcher is missing) fails immediately instead of burning retries, in plain words.
 func TestInboxAgentStartRefusalFails(t *testing.T) {
 	h := agentHub(t)
+	h.enableTwin()
 	h.f.failAssistant = &rpc.Error{Code: proto.CodeLauncherMissing, Message: "launcher foo not found in zshrc"}
 	it := actionItem("x", time.Now())
 	it.Agent = &InboxAgent{State: AgentQueued, Task: "t"}
@@ -322,6 +318,49 @@ func TestInboxAgentStartRefusalFails(t *testing.T) {
 	if it.Agent.Error != "没能启动，未开始处理" {
 		t.Fatalf("error = %q", it.Agent.Error)
 	}
+}
+
+// An incompatible launcher refusal (either from manager pre-check or node RPC) fails immediately with zero retries
+// and an actionable localized reason instead of looping through backoff retries and reporting start_gave_up.
+func TestInboxAgentStartLauncherIncompatibleFailsFastWithoutRetry(t *testing.T) {
+	t.Run("manager fail-fast on inherited incompatible launcher", func(t *testing.T) {
+		h := agentHub(t)
+		h.enableTwin()
+		h.f.mu.Lock()
+		h.f.zshrc = map[string][]proto.Launcher{
+			"server": {
+				{Name: "claude", Source: "zshrc", Agent: "claude"},
+				{Name: "agy", Source: "agy", Agent: "agy", Assistant: true, BuiltinCompanion: true, InboxPolicy: false},
+			},
+		}
+		h.f.mu.Unlock()
+		setModel(t, h.Service, "agent.new", ModelBinding{Provider: "launcher.agy"})
+		it := actionItem("x-incompat-mgr", time.Now())
+		it.Agent = &InboxAgent{State: AgentQueued, Task: "t"}
+		h.inbox.items[it.ID] = it
+		h.startInboxAgents(context.Background(), InboxAgentConfig{Enabled: true})
+		want := i18n.T(h.lang(context.Background()), "assistant-inbox_agent.launcher_incompatible")
+		if it.Agent.State != AgentFailed || it.Agent.Attempts != 1 || it.Agent.RetryAfter != nil || it.Agent.Error != want {
+			t.Fatalf("agent = %+v, want failed attempts=1 retryAfter=nil error=%q", it.Agent, want)
+		}
+		if h.f.sent() != 0 {
+			t.Fatalf("manager sent %d RPCs to node for incompatible launcher", h.f.sent())
+		}
+	})
+
+	t.Run("node CodeLauncherIncompatible refusal fails without retry", func(t *testing.T) {
+		h := agentHub(t)
+		h.enableTwin()
+		h.f.failAssistant = &rpc.Error{Code: proto.CodeLauncherIncompatible, Message: "inbox handling requires compatible launcher"}
+		it := actionItem("x-incompat-node", time.Now())
+		it.Agent = &InboxAgent{State: AgentQueued, Task: "t"}
+		h.inbox.items[it.ID] = it
+		h.startInboxAgents(context.Background(), InboxAgentConfig{Enabled: true})
+		want := i18n.T(h.lang(context.Background()), "assistant-inbox_agent.launcher_incompatible")
+		if it.Agent.State != AgentFailed || it.Agent.Attempts != 1 || it.Agent.RetryAfter != nil || it.Agent.Error != want {
+			t.Fatalf("agent = %+v, want failed attempts=1 retryAfter=nil error=%q", it.Agent, want)
+		}
+	})
 }
 
 // An item filed (replied or done) while its start was in flight never comes back queued: the failed start marks it
@@ -364,6 +403,7 @@ func TestInboxAgentRetryFieldsPersist(t *testing.T) {
 // assistant's machine; the hub learns it is the AI twin's from the next snapshot.
 func TestInboxAgentStarts(t *testing.T) {
 	h := agentHub(t)
+	h.enableTwin()
 	it := actionItem("x", time.Now())
 	it.Agent = &InboxAgent{State: AgentQueued, Task: "查 1013 是否合入"}
 	h.inbox.items[it.ID] = it
@@ -500,12 +540,13 @@ func TestInboxItemAboutATask(t *testing.T) {
 func TestInboxAgentPromptNamesTheKnowledgeDir(t *testing.T) {
 	ctx := context.Background()
 	h, e := newInboxHubKB(t)
+	h.enableTwin()
 	if err := h.inboxReady(ctx); err != nil {
 		t.Fatal(err)
 	}
 	waitNeedsYouIdle(t, h.Service)
 	goldenKB(t, e)
-	dir := h.kb.dir
+	dir := h.knowledge.Dir()
 	if dir == "" || strings.Contains(dir, ".persona") {
 		t.Fatalf("the test needs a custom knowledge directory: %q", dir)
 	}

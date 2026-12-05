@@ -16,7 +16,10 @@ import (
 // the resident node's separate com.persona.node agent. Its executable is the stable ~/.persona/bin/persona-link that
 // the desktop's fixed setup IPC may invoke; a running agent's old inode can finish while an upgrade replaces the file.
 
-const linkLabel = "com.persona.link"
+const (
+	linkLabel             = "com.persona.link"
+	smAppServiceLinkLabel = "com.persona.link.connector"
+)
 
 func (e *env) linkPlistPath() string {
 	return filepath.Join(e.home, "Library", "LaunchAgents", linkLabel+".plist")
@@ -53,6 +56,23 @@ func installMac(e *env, withNode bool, personad string, nodeBinAny bool, invite 
 	text := func(key string, args ...i18n.Args) string {
 		return i18n.T(i18n.Terminal(), key, args...)
 	}
+	if e.smAppServiceLoaded(smAppServiceLinkLabel) {
+		if withNode {
+			if err := lockedNodeCommand(e, true, func() error { return nodeInstall(e, personad, nodeBinAny) }); err != nil {
+				fmt.Fprintln(e.stdout, text("link-service.node_install_failed", i18n.Args{"error": err}))
+			}
+		}
+		bin, copied, err := e.installBinary()
+		if err != nil {
+			return fmt.Errorf("%s", text("link-service.binary_install_failed", i18n.Args{"path": e.binPath(), "error": err}))
+		}
+		if copied {
+			fmt.Fprintln(e.stdout, text("link-service.binary_installed", i18n.Args{"path": bin}))
+		}
+		fmt.Fprintln(e.stdout, text("link-service.smappservice_active", i18n.Args{"label": smAppServiceLinkLabel}))
+		printInvite(e, invite)
+		return nil
+	}
 	var oldPID int
 	if st, err := link.ReadStatus(e.configPath()); err == nil && link.Running(e.configPath()) {
 		oldPID = st.PID
@@ -81,11 +101,12 @@ func installMac(e *env, withNode bool, personad string, nodeBinAny bool, invite 
 	}
 	domain := e.linkLaunchdDomain()
 	_, _ = e.command("launchctl", "bootout", domain+"/"+linkLabel)
+	started := e.now()
 	if out, err := e.bootstrapLaunchd(domain, file); err != nil {
 		return fmt.Errorf("%s", text("link-service.bootstrap_failed", i18n.Args{"detail": orErr(out, err)}))
 	}
 	fmt.Fprintln(e.stdout, text("link-service.installed", i18n.Args{"label": linkLabel, "path": file}))
-	return waitStarted(e, e.now(), oldPID, invite)
+	return waitStarted(e, started, oldPID, invite)
 }
 
 func uninstallMac(e *env) error {
@@ -94,6 +115,10 @@ func uninstallMac(e *env) error {
 	}
 	file := e.linkPlistPath()
 	if !fileExists(file) {
+		if e.smAppServiceLoaded(smAppServiceLinkLabel) {
+			fmt.Fprintln(e.stdout, text("link-service.smappservice_uninstall_hint", i18n.Args{"label": smAppServiceLinkLabel}))
+			return nil
+		}
 		fmt.Fprintln(e.stdout, text("link-service.not_installed", i18n.Args{"label": linkLabel}))
 		return nil
 	}
@@ -106,6 +131,9 @@ func uninstallMac(e *env) error {
 }
 
 func (e *env) macServiceState() *serviceState {
+	if !fileExists(e.linkPlistPath()) && e.smAppServiceLoaded(smAppServiceLinkLabel) {
+		return &serviceState{Manager: "launchd", Unit: smAppServiceLinkLabel, File: smAppServiceLinkLabel, Installed: true, Active: "loaded"}
+	}
 	s := &serviceState{Manager: "launchd", Unit: linkLabel, File: e.linkPlistPath(), Installed: fileExists(e.linkPlistPath())}
 	if s.Installed {
 		if _, err := e.command("launchctl", "print", e.linkLaunchdDomain()+"/"+linkLabel); err == nil {

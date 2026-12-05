@@ -21,9 +21,11 @@ func (h *Hub) sessionNavigation(w http.ResponseWriter, r *http.Request, m *Machi
 		return true
 	}
 	preview, around := q.Has("preview"), q.Has("around_seq")
+	badHighlights := q.Has("highlights") && (len(q["highlights"]) != 1 || q.Get("highlights") != "1" ||
+		(!preview && (len(q["user_inputs"]) != 1 || q.Get("user_inputs") != "1")))
 	if q.Has("meta_only") && (len(q["meta_only"]) != 1 || q.Get("meta_only") != "1" ||
 		len(q["user_inputs"]) != 1 || q.Get("user_inputs") != "1") ||
-		q.Has("radius") && !around || preview && around {
+		badHighlights || q.Has("radius") && !around || preview && around {
 		writeErr(w, http.StatusBadRequest, i18n.Err("chat-navigation.invalid"))
 		return true
 	}
@@ -36,6 +38,10 @@ func (h *Hub) sessionNavigation(w http.ResponseWriter, r *http.Request, m *Machi
 			return true
 		}
 	}
+	if around && q.Has("highlights") {
+		writeErr(w, http.StatusBadRequest, i18n.Err("chat-navigation.invalid"))
+		return true
+	}
 	history := q.Get("history")
 	if len(q["history"]) > 1 || (q.Has("history") && history == "") || len(history) > proto.MaxNavigationHistory {
 		writeErr(w, http.StatusBadRequest, i18n.Err("chat-navigation.invalid"))
@@ -46,7 +52,7 @@ func (h *Hub) sessionNavigation(w http.ResponseWriter, r *http.Request, m *Machi
 	w.Header().Set("Cache-Control", "no-store")
 	session := proto.NavigationSessionID(r.PathValue("sid"))
 	if preview {
-		p := proto.InputPreviewRequest{SessionID: session, History: history}
+		p := proto.InputPreviewRequest{SessionID: session, History: history, Highlights: q.Get("highlights") == "1"}
 		if len(q["preview"]) > proto.MaxInputPreviews {
 			writeErr(w, http.StatusBadRequest, i18n.Err("chat-navigation.invalid"))
 			return true
@@ -82,7 +88,7 @@ func hasNavigationQuery(raw string) bool {
 		key, _, _ := strings.Cut(part, "=")
 		key, _ = url.QueryUnescape(key)
 		switch key {
-		case "meta_only", "preview", "around_seq", "radius":
+		case "meta_only", "highlights", "preview", "around_seq", "radius":
 			return true
 		}
 	}
@@ -98,6 +104,7 @@ func navigationNumber(s string) int {
 }
 
 func (h *Hub) sessionInputPreviews(ctx context.Context, w http.ResponseWriter, r *http.Request, m *Machine, p proto.InputPreviewRequest) {
+	defer h.enterForegroundRead(m)()
 	var out proto.InputPreviews
 	if err := m.call(ctx, proto.MethodSessionInputPreviews, p, &out); err != nil {
 		h.sessionNavigationError(w, r, err)
@@ -115,6 +122,7 @@ func (h *Hub) sessionInputPreviews(ctx context.Context, w http.ResponseWriter, r
 }
 
 func (h *Hub) sessionItemsWindow(ctx context.Context, w http.ResponseWriter, r *http.Request, m *Machine, p proto.ItemsWindowRequest, target int) {
+	defer h.enterForegroundRead(m)()
 	var out proto.ItemsWindow
 	if err := m.call(ctx, proto.MethodSessionItemsWindow, p, &out); err != nil {
 		h.sessionNavigationError(w, r, err)
@@ -132,6 +140,7 @@ func (h *Hub) sessionItemsWindow(ctx context.Context, w http.ResponseWriter, r *
 		writeErr(w, http.StatusNotFound, i18n.Err("chat-navigation.target_missing"))
 		return
 	}
+	h.noteInlineViewPage(m.cfg.ID, string(p.SessionID), out.Items, out.History, out.MoreAfter || p.BeforeSeq > 0)
 	lang := h.requestLang(r)
 	out.Items = clientItemsCompat(lang, h.requestWants(r, featureCardRing), h.requestWants(r, featureMarkdownCloseout), h.requestWants(r, proto.FeatureToolViews), localizedItems(lang, h.withInjected(out.Items)))
 	h.ttft.annotate(m.cfg.ID, string(p.SessionID), out.Items, false)
@@ -154,5 +163,5 @@ func (h *Hub) sessionNavigationError(w http.ResponseWriter, r *http.Request, err
 			return
 		}
 	}
-	callErr(w, err)
+	callErr(w, r, err)
 }

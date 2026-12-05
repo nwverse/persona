@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/todo/state"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/domainkit/instant"
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
 )
@@ -28,6 +29,23 @@ func Store(snapshot state.Snapshot) Record {
 	var r writer
 	snapshot.Accept(&r)
 	return r.Record
+}
+
+// DisplayOf classifies a restored snapshot with the canonical section table.
+func DisplayOf(snapshot state.Snapshot) assistantwire.TodoDisplayState {
+	var axes reader
+	snapshot.Accept(&axes)
+	r := Store(snapshot)
+	out := assistantwire.TodoDisplayState{
+		Section:   assistantwire.TodoDisplaySection(state.SectionOf(axes.lifecycle, axes.execution).Wire()),
+		Lifecycle: assistantwire.TodoLifecycleCode(r.Lifecycle), ExecutionState: assistantwire.TodoExecutionCode(r.ExecutionState),
+		CloseReason: assistantwire.TodoCloseReasonCode(r.CloseReason),
+		AskID:       assistantwire.TodoAskID(r.AskID), WaitSource: r.WaitSource, WaitReference: r.WaitReference,
+	}
+	if r.WakeAt != nil {
+		out.WakeAt = time.Unix(0, *r.WakeAt).UTC()
+	}
+	return out
 }
 
 type writer struct{ Record }
@@ -100,14 +118,14 @@ func Restore(r Record, completion state.LegacyCompletion, activity state.LegacyA
 	}
 	var err error
 	if r.Lifecycle != "" {
-		axes.lifecycle, err = restoreLifecycle(r)
+		axes.lifecycle, err = RestoreLifecycle(r)
 		if err != nil {
 			var zero state.Snapshot
 			return zero, err
 		}
 	}
 	if r.ExecutionState != "" {
-		axes.execution, err = restoreExecution(r)
+		axes.execution, err = RestoreExecution(r)
 		if err != nil {
 			var zero state.Snapshot
 			return zero, err
@@ -129,7 +147,8 @@ func (r *reader) VisitSnapshot(lifecycle state.TodoLifecycle, execution state.Ex
 	r.lifecycle, r.execution = lifecycle, execution
 }
 
-func restoreLifecycle(r Record) (state.TodoLifecycle, error) {
+// RestoreLifecycle reads the lifecycle in a stored record or a write command.
+func RestoreLifecycle(r Record) (state.TodoLifecycle, error) {
 	switch r.Lifecycle {
 	case "open":
 		return state.TodoLifecycleOpen(), nil
@@ -157,7 +176,8 @@ func restoreLifecycle(r Record) (state.TodoLifecycle, error) {
 	}
 }
 
-func restoreExecution(r Record) (state.ExecutionState, error) {
+// RestoreExecution reads the execution state in a stored record or a write command.
+func RestoreExecution(r Record) (state.ExecutionState, error) {
 	switch r.ExecutionState {
 	case "idle":
 		return state.ExecutionStateIdle(), nil
@@ -244,4 +264,9 @@ func externalWait(source, reference, when string, at *int64) (state.ExecutionSta
 		return nil, errors.New("invalid external wait")
 	}
 	return wait, nil
+}
+
+// RestoreAskID reads the ask ID carried by an answer command.
+func RestoreAskID(id string) (state.AskID, state.Fail) {
+	return outcome.Unpack(state.ParseAskID(id))
 }

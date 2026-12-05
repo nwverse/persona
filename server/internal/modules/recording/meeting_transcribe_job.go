@@ -50,10 +50,11 @@ type liveJob struct {
 	jc     *transcribejob.Conn // under jmu; set once dialed
 	closed bool                // under jmu
 
-	choice     string // the contribution it was dialed for (transcriptionChoice), "" until then
-	startS     int64  // the start's at, in samples
-	sentS      int64  // the end of the audio queued
-	ackedS     int64  // the extension's last ack
+	choice     string     // the contribution it was dialed for (transcriptionChoice), "" until then
+	startS     int64      // the start's at, in samples
+	sentS      int64      // the end of the audio queued
+	ackedS     int64      // the extension's last ack
+	holes      [][2]int64 // empty gaps skipped via seek, excluded from unacknowledged audio ahead
 	ready      bool
 	ending     bool
 	behind     bool      // audio was skipped: the next frame is a seek
@@ -170,6 +171,7 @@ func (r *hubRun) runJob(j *liveJob) {
 			if f.At != nil {
 				r.mu.Lock()
 				j.ackedS, j.ackAt = max(j.ackedS, int64(*f.At*recordingwire.AudioRate)), time.Now()
+				j.holes = pruneHoles(j.holes, j.ackedS)
 				r.mu.Unlock()
 			}
 		case extwire.TFFlushed:
@@ -239,7 +241,7 @@ func (j *liveJob) feedLocked(from int64, pcm []byte) {
 	if j.ending {
 		return
 	}
-	if j.ready && j.sentS-j.ackedS > int64(j.run.s.tm().liveAhead.Seconds()*recordingwire.AudioRate) {
+	if j.ready && unackedSamples(j.ackedS, j.sentS, j.holes) > int64(j.run.s.tm().liveAhead.Seconds()*recordingwire.AudioRate) {
 		if !j.behind {
 			j.run.s.logf("recording %s: transcription job behind, audio skipped", j.run.id)
 		}
@@ -250,6 +252,10 @@ func (j *liveJob) feedLocked(from int64, pcm []byte) {
 		if !j.queueLocked(jobOut{f: &extwire.TranscriptionFrame{Type: extwire.TFSeek, At: extwire.F(float64(from) / recordingwire.AudioRate)}}) {
 			j.setBehindLocked(true)
 			return
+		}
+		if from > j.sentS {
+			j.holes = append(j.holes, [2]int64{j.sentS, from})
+			j.sentS = from
 		}
 		j.setBehindLocked(false)
 	}
@@ -348,6 +354,12 @@ func (r *hubRun) jobReady(j *liveJob, features []string) {
 	defer r.mu.Unlock()
 	j.ready, j.ackAt = true, time.Now()
 	r.dropped = false
+	switch {
+	case !slices.Contains(features, extwire.TranscriptionExactTimes):
+		r.timing = recordingwire.TimingSpread
+	case r.timing == "":
+		r.timing = recordingwire.TimingExact
+	}
 	if !slices.Contains(features, extwire.TranscriptionInterim) {
 		r.noInterim = true
 		r.tellProblemLocked()

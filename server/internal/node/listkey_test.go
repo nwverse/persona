@@ -53,10 +53,13 @@ func listKeyFmt(list []proto.Session) string {
 		}
 		fmt.Fprintf(&b, "source:%s/%s/%s/%s/%v/%v/%s/%s\n", s.SourceKind, s.SourceThreadID, s.SourceInstanceID, s.ReadOnlyReason, capsFmt(s.Capabilities), s.Attached, s.CodexRoute, s.CodexRouteNote)
 		for _, t := range s.Background {
-			b.WriteString(t.ID + ",")
+			b.WriteString(string(t.ID) + ",")
 		}
 		b.WriteString(fmt.Sprint(s.BackgroundWaiting) + ",")
 		b.WriteString(fmt.Sprint(uint32(s.BackgroundStalledSince)) + "\n")
+		if s.ForegroundStalledSince != 0 {
+			fmt.Fprintf(&b, "foreground-stalled:%d\n", s.ForegroundStalledSince)
+		}
 		for _, t := range s.BackgroundEnded() {
 			fmt.Fprintf(&b, "ended:%s/%s/%d\n", t.ID, t.Status, unixOf(t.EndedAt))
 		}
@@ -77,7 +80,14 @@ func listKeyFmt(list []proto.Session) string {
 			fmt.Fprintf(&b, "goal:%s/%q/%q\n", g.Status, g.Objective, g.Reason)
 		}
 		if p := s.Plan; p != nil {
-			fmt.Fprintf(&b, "plan:%d/%d/%q\n", p.Done, p.Total, p.Current)
+			fmt.Fprintf(&b, "plan:%d/%d/%q", p.Done, p.Total, p.Current)
+			if len(p.Items) > 0 {
+				b.WriteByte('/')
+				for _, it := range p.Items {
+					fmt.Fprintf(&b, "%s:%q,", it.Status, it.Text)
+				}
+			}
+			b.WriteByte('\n')
 		}
 		for _, a := range s.Subagents {
 			tool := ""
@@ -117,6 +127,9 @@ func capsFmt(c *proto.SessionCapabilities) string {
 	}
 	if c.RewindCode != nil {
 		key += fmt.Sprintf(" rewind_code=%v", *c.RewindCode)
+	}
+	if c.EditInPlace {
+		key += " edit_in_place=true"
 	}
 	if c.PluginInput {
 		key += " plugin_input=true"
@@ -259,6 +272,7 @@ func listKeyVariants() (proto.Session, map[string]proto.Session) {
 		"caps_modes":              func(s *proto.Session) { s.Capabilities = &proto.SessionCapabilities{Modes: proto.CanModes(false)} },
 		"caps_rewind":             func(s *proto.Session) { s.Capabilities = &proto.SessionCapabilities{Rewind: proto.CanModes(true)} },
 		"caps_rewind_code":        func(s *proto.Session) { s.Capabilities = &proto.SessionCapabilities{RewindCode: proto.CanModes(true)} },
+		"caps_edit_in_place":      func(s *proto.Session) { s.Capabilities = &proto.SessionCapabilities{EditInPlace: true} },
 		"caps_model":              func(s *proto.Session) { s.Capabilities = &proto.SessionCapabilities{Model: proto.CanModes(false)} },
 		"caps_close":              func(s *proto.Session) { s.Capabilities = &proto.SessionCapabilities{Close: proto.CanModes(true)} },
 		"caps_rename":             func(s *proto.Session) { s.Capabilities = &proto.SessionCapabilities{Rename: proto.CanModes(true)} },
@@ -283,6 +297,9 @@ func listKeyVariants() (proto.Session, map[string]proto.Session) {
 			s.Plan = &proto.PlanInfo{Done: 3, Total: 6, Current: "Reproducing the crash", At: at}
 		},
 		"plan_current": func(s *proto.Session) { s.Plan = &proto.PlanInfo{Done: 3, Total: 5, Current: "Fixing it", At: at} },
+		"plan_items": func(s *proto.Session) {
+			s.Plan = &proto.PlanInfo{Done: 3, Total: 5, Current: "Reproducing the crash", At: at, Items: []proto.PlanStep{{Text: "Fix", Status: proto.PlanStepFailed}}}
+		},
 		"plan_at_churn": func(s *proto.Session) {
 			s.Plan = &proto.PlanInfo{Done: 3, Total: 5, Current: "Reproducing the crash", At: act}
 		},
@@ -294,6 +311,7 @@ func listKeyVariants() (proto.Session, map[string]proto.Session) {
 		"subagent_new":       func(s *proto.Session) { s.Subagents = append(s.Subagents, proto.Subagent{ID: "a2"}) },
 		"background_waiting": func(s *proto.Session) { s.BackgroundWaiting = !s.BackgroundWaiting },        // #6045
 		"background_stalled": func(s *proto.Session) { s.BackgroundStalledSince = proto.UnixTime32Of(at) }, // #13744
+		"foreground_stalled": func(s *proto.Session) { s.ForegroundStalledSince = proto.UnixTime32Of(at) },
 		// a new call shows at once (#5602), not with the next 10 s of updated_at
 		"subagent_step": func(s *proto.Session) {
 			s.Subagents = []proto.Subagent{{ID: "a1", Running: true, UpdatedAt: at, Steps: 1, LastTool: &proto.WorkflowTool{ID: "toolu_1", Name: "Read"}}}

@@ -99,6 +99,7 @@ func (n *Node) worktreeAdd(ctx context.Context, kind, cwd, branch, nameHint stri
 		if err := n.addWorktree(ctx, repo.root, dest, args...); err != nil {
 			return res, refusal("worktree_failed", gitFailure(err), nil)
 		}
+		n.worktreeLocalFiles(ctx, repo.root, dest)
 		return proto.WorktreeAdded{Path: dest, Branch: b, Root: repo.root}, nil
 	}
 	return res, noAgentBranch(ctx)
@@ -190,6 +191,12 @@ func (n *Node) worktreeStatusOn(ctx context.Context, kind, cwd string, rt *runti
 				break
 			}
 		}
+		// the ports its start tabs get for dev servers (worktree_ports.go); a runtime's tabs get no such environment
+		if !runtime {
+			if base, ok := worktreePortFor(parseWorktreeList(out), st.Path); ok {
+				st.Port, st.PortRange = base, worktreePortRange(base)
+			}
+		}
 	}
 	if st.Root != "" {
 		if b, err := git(ctx, st.Root, "branch", "--show-current"); err == nil {
@@ -260,11 +267,24 @@ func (n *Node) worktreeRemove(ctx context.Context, kind, path string, deleteBran
 	if runtime { // ours: a worktree workspace the runtime made
 		return n.runtimeAgentWorktreeRemove(ctx, rt, st, deleteBranch, force)
 	}
-	// One of Orca's worktrees goes through Orca, which then drops it from its sidebar (hostorca_agentworktree.go).
+	// One of Orca's worktrees goes through Orca, which then drops it from its sidebar (hostorca_agentworktree.go). One
+	// Orca holds as a project of its own (a folder project's, made with Git, #13363) goes the git way, and Orca then
+	// forgets the project.
+	var forget func()
 	if h, _ := n.hostOfKind(kind); h != nil {
 		if o, ok := h.(*orcaHost); ok {
 			if w := o.agentWorktreeAt(ctx, st.Path); w != nil {
-				if res, done, err := n.orcaAgentWorktreeRemove(ctx, o, w, deleteBranch, force); done {
+				if project := o.orcaProjectRootAt(ctx, w); project != "" {
+					if len(w.ChildWorktreeIDs) > 0 {
+						return res, refusal("worktree_failed", composerError(ctx, "children").Error(), nil)
+					}
+					forget = func() {
+						if err := o.c.RepoRemove(ctx, project); err != nil {
+							n.logf("worktree %s: removed, but Orca still lists its project: %v", st.Path, err)
+						}
+						_ = n.refreshHosts(ctx, o) // the worktree leaves the workspaces
+					}
+				} else if res, done, err := n.orcaAgentWorktreeRemove(ctx, o, w, deleteBranch, force); done {
 					return res, err
 				}
 			}
@@ -278,6 +298,9 @@ func (n *Node) worktreeRemove(ctx context.Context, kind, path string, deleteBran
 		return res, refusal("worktree_failed", gitFailure(err), nil)
 	}
 	res.Removed = true
+	if forget != nil {
+		forget()
+	}
 	if deleteBranch && st.Branch != "" {
 		flag := "-d"
 		if force {
@@ -297,8 +320,13 @@ func (n *Node) agentRunsIn(dir string) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for _, a := range n.agents {
-		if a.Cwd != "" && within(realPath(filepath.Clean(a.Cwd)), d) && a.AgentStatus != proto.StatusOffline {
-			return true
+		if a.AgentStatus == proto.StatusOffline {
+			continue
+		}
+		for _, cwd := range []string{a.Cwd, a.ForegroundCwd} {
+			if cwd != "" && within(realPath(filepath.Clean(cwd)), d) {
+				return true
+			}
 		}
 	}
 	return false

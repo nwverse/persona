@@ -2,7 +2,6 @@
   "one_more_step": "还差一步",
   "chat_only": "当前仅支持对话。连接你的电脑后，Persona 就能在电脑上为你执行任务。",
   "request_id": "请求 ID：{id}",
-  "copy_details": "复制详情",
   "copy": "复制",
   "that_computer": "那台电脑",
   "got_it": "知道了",
@@ -35,5 +34,6 @@
   "probe_failed": "测试失败：{error}",
   "help_model_computer": "无论选择哪种方式，目前主对话仍需在你的电脑上运行。仅粘贴 API Key 而未连接电脑时，暂时无法开始使用。",
   "help_model_no_computer": "当前尚未连接电脑，请先添加一台。",
-  "help_model_computer_not_ready": "你的电脑尚未就绪，请先完成这一步：{step}"
+  "help_model_computer_not_ready": "你的电脑尚未就绪，请先完成这一步：{step}",
+  "action_retry": "重试"
 }

@@ -13,14 +13,17 @@ const api = vi.hoisted(() => vi.fn());
 vi.mock("../../lib/api", async (orig) => ({ ...(await orig<typeof import("../../lib/api")>()), api }));
 const toast = vi.hoisted(() => vi.fn());
 vi.mock("../../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../../ui/atoms")>()), toast }));
-import { FeedLineView, NeedsYouBody } from "./Tasks";
+import { FeedLineView } from "./Tasks";
+import { NeedsYouBody } from "./TaskRows";
 import { AcceptRow, meta } from "./Brief";
-import { getState, reset } from "../../lib/store";
+import { getState, putTodo, reset, updateTodoCache } from "../../lib/store";
+import { defaultManager, noteConversation } from "../../lib/manager-choice";
 import { loadPages } from "../../lib/lazy-page";
 import { setAgentOpenMode } from "../../lib/agent-open";
 import { handoffFrom } from "../../lib/handoff";
 import { closePanel, getPanel } from "../../lib/panel";
 import { t } from "../../i18n";
+import { conversationID, machineID } from "../../lib/ids-wire";
 
 // the week's setup block is its own chunk (BriefSetup.tsx): in before any test draws it
 await loadPages();
@@ -70,6 +73,42 @@ function drawDecision(row: BriefRow) {
 const rows = (kind: string) => [...host.querySelectorAll(`[data-brief-row=${kind}]`)];
 
 describe("a brief item", () => {
+  it("puts the only pass and return pair below read-only criteria in the acceptance card", async () => {
+    const prior = getState().features;
+    getState().features = [...prior, "todo_criterion_review"];
+    const task: Todo = { id: "todo_v1", title: "Report", created_at: ASKED, updated_at: ASKED,
+      ask: { verdict: "Verify", asked_at: ASKED }, supervision: { supervisor: "main", state: "user_check", done_when: ["Report opens", "Screenshot attached"], criteria: [
+        { criterion: "Report opens", state: "met", review: { revision: "report-1", actions: ["pass", "return"] } },
+        { criterion: "Screenshot attached", state: "pending", review: { revision: "image-1", actions: ["pass", "return"] } },
+      ] } };
+    try {
+      await act(async () => root.render(<NeedsYouBody item={{ kind: "task", key: "task:todo_v1", todo: task, status: "needs_you", asks: [], countsOpen: true }} />));
+      await vi.waitFor(() => expect(host.querySelector("[data-acceptance-footer]")).toBeTruthy());
+      const footer = host.querySelector("[data-acceptance-footer]")!;
+      expect(footer).toBeTruthy();
+      expect([...footer.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["通过", "打回"]);
+      const summary = host.querySelector("[data-criterion-summary]")!;
+      expect(summary.querySelectorAll("button")).toHaveLength(0);
+      expect(summary.compareDocumentPosition(footer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(host.textContent).not.toContain("通过此条");
+      expect(host.textContent).not.toContain("打回此条");
+    } finally { getState().features = prior; }
+  });
+
+  it("shows core products only for the same manager and current acceptance round", () => {
+    const before=getState().todos;
+    const task:Todo={id:"todo_v1",title:"Report",created_at:ASKED,updated_at:ASKED,ask:{verdict:"Verify",asked_at:ASKED},agents:[{machine_id:"box",session_id:"worker",linked_at:ASKED}],supervision:{supervisor:"main",criteria:[{criterion:"Report opens",state:"met",artifacts:[{kind:"file",machine_id: machineID("box"),path:"/tmp/report.html",label:"Report preview"},{kind:"image",machine_id: machineID("box"),path:"/tmp/preview.png",label:"Screenshot"}]}]}};
+    try {
+      getState().todos=[task]; draw(item());
+      expect(host.querySelectorAll("[data-task-deliverables]")).toHaveLength(1);
+      expect(host.textContent).toContain("Report preview");
+      draw(item(body({accept:[{id:task.id,title:task.title,asked_at:"older-round",waited_s:0}]})));
+      expect(host.querySelectorAll("[data-task-deliverables]")).toHaveLength(0);
+      getState().todos=[{...task,manager:"another-manager"}];draw(item());
+      expect(host.querySelectorAll("[data-task-deliverables]")).toHaveLength(0);
+    } finally {getState().todos=before;}
+  });
+
   it("shows the provider's facts and report as text and skips unreadable contributions", () => {
     const provider = { extension_id: "example", contribution_id: "library", title: "Library" };
     draw(item(body({ contributions: [
@@ -91,7 +130,7 @@ describe("a brief item", () => {
   it("draws the sections: what waits, the last hours (failed first), what is to be verified", () => {
     draw(item());
     const text = host.textContent ?? "";
-    for (const want of ["早报", "待你处理（1）", "先发预发还是直接上线？", "已等待 1 小时 20 分", "已催促", "过去 12 小时：已完成 4 · 未成功 2", "修登录崩溃", "未能启动", "machine offline", "巡检", "已跳过", "整理周报", "待验收（1）", "改设置页", "设置页多了一个开关"]) {
+    for (const want of ["早报", "需要你（1）", "先发预发还是直接上线？", "已等待 1 小时 20 分", "已催促", "过去 12 小时：已完成 4 · 未成功 2", "修登录崩溃", "未能启动", "machine offline", "巡检", "已跳过", "整理周报", "待验收（1）", "改设置页", "设置页多了一个开关"]) {
       expect(text, want).toContain(want);
     }
     expect(text.indexOf("修登录崩溃")).toBeLessThan(text.indexOf("整理周报"));
@@ -127,12 +166,12 @@ describe("a brief item", () => {
 
   it("says so when nothing is there, and does not say that nothing waits when the cards were not read", () => {
     draw(item(body({ waiting: [], failed: [], failed_total: 0, done: [], done_total: 0, accept: [] })));
-    expect(host.textContent).toContain("待你处理（0）");
+    expect(host.textContent).toContain("需要你（0）");
     expect(host.querySelectorAll("[data-brief-section]")).toHaveLength(3);
     expect(host.textContent).not.toContain("还有");
     draw(item(body({ waiting: [], waiting_unknown: true })));
     expect(host.textContent).toContain("暂未读取待你处理的卡片");
-    expect(host.textContent).not.toContain("待你处理（0）");
+    expect(host.textContent).not.toContain("需要你（0）");
   });
 
   it("draws the questions that can wait after what is to be verified and before what is in progress, with how many more", () => {
@@ -236,6 +275,69 @@ describe("a brief item", () => {
     expect(api).toHaveBeenCalledWith("/todos/todo_v1/accept", { method: "POST", json: { asked_at: ASKED } });
     expect(host.querySelector("[data-brief-accepted=accepted]")?.textContent).toBe("已验收");
     expect([...host.querySelectorAll("button")].some((b) => b.textContent === "通过")).toBe(false);
+  });
+
+  it.each([200, 409])("keeps a settled round off a fresh mount after HTTP %i, outside the loaded to-dos", async (status) => {
+    const row = { id: "archived", title: "Example", asked_at: ASKED };
+    expect(getState().todos.some((todo) => todo.id === row.id)).toBe(false);
+    draw(item(body({ accept: [row] })));
+    if (status === 409) api.mockRejectedValueOnce(new ApiError(status, "Already handled", {}));
+    await act(async () => [...rows("accept")[0].querySelectorAll("button")].find((b) => b.textContent === t("assistant-brief.accept"))!.click());
+    expect(host.querySelector(`[data-brief-accepted=${status === 200 ? "accepted" : "handled"}]`)).not.toBeNull();
+
+    act(() => root.unmount());
+    root = createRoot(host);
+    draw(item(body({ accept: [{ ...row, handled: true }] })));
+    expect(host.querySelector("[data-brief-accepted=handled]")).not.toBeNull();
+    expect(rows("accept")[0].querySelectorAll("button")).toHaveLength(1);
+    expect(api.mock.calls.filter(([path, opts]) => path.endsWith("/accept") && opts.method === "POST")).toHaveLength(1);
+  });
+
+  it("follows only this manager's current ask and keeps a fresh round on a reopened task actionable", () => {
+    const next = "2026-11-06T01:02:03.123456790Z";
+    const row = { id: "rounds", title: "Example", asked_at: ASKED };
+    const todo: Todo = { ...row, created_at: ASKED, updated_at: ASKED, ask: { asked_at: ASKED, verdict: "Verify" } };
+    const before = getState().todos;
+    const pass = () => rows("accept").map((r) => [...r.querySelectorAll("button")].some((b) => b.textContent === "通过" && !b.disabled));
+    try {
+      act(() => updateTodoCache(() => ({ todos: [{ ...todo, manager: "other", ask: { asked_at: next, verdict: "Verify" } }, todo] })));
+      draw(item(body({ accept: [row, { ...row, asked_at: next }] })));
+      expect(pass()).toEqual([true, true]); // An older list cannot settle the fresh ask.
+      act(() => putTodo({ ...todo, manager: defaultManager(), ask: undefined }));
+      expect(pass()).toEqual([false, true]);
+      act(() => putTodo({ ...todo, manager: defaultManager(), reopened_at: next, ask: { asked_at: next, verdict: "Verify" } }));
+      expect(pass()).toEqual([false, true]);
+    } finally {
+      act(() => updateTodoCache(() => ({ todos: before })));
+    }
+  });
+
+  it("keeps a personal Pass retryable while the final verification write is pending", () => {
+    const row = { id: "verify", title: "Example", asked_at: ASKED };
+    const todo: Todo = { ...row, created_at: ASKED, updated_at: ASKED, supervision: { supervisor: "example", state: "user_check" }, ask: { asked_at: ASKED, verdict: "Verify" } };
+    const before = getState().todos;
+    try {
+      act(() => putTodo(todo, true));
+      draw(item(body({ accept: [row] })));
+      act(() => putTodo({ ...todo, ask: undefined }));
+      expect(host.querySelector("[data-brief-accepted]")).toBeNull();
+    } finally {
+      act(() => updateTodoCache(() => ({ todos: before })));
+    }
+  });
+
+  it("posts a historical round to the manager that supplied its conversation", async () => {
+    const conversation = "other-brief";
+    noteConversation(conversation, "other");
+    try {
+      draw({ ...item(), conversation });
+      await act(async () => [...rows("accept")[0].querySelectorAll("button")].find((b) => b.textContent === t("assistant-brief.accept"))!.click());
+      expect(api).toHaveBeenCalledWith("/todos/todo_v1/accept", {
+        method: "POST", headers: { "X-Persona-Manager": "other" }, json: { asked_at: ASKED },
+      });
+    } finally {
+      noteConversation(conversation, undefined);
+    }
   });
 
   it("says when the decision is recorded for the supervisor because no Agent can take it", async () => {
@@ -403,7 +505,7 @@ describe("a brief item", () => {
 describe("a row's meta line", () => {
   const ASK: TodoAsk = {
     outcome: "decide", verdict: "🤔 要你拍板：旧接口留不留", recommend: "先合入", asked_at: ASKED,
-    from: { conversation: "c1", title: "发版群", main: true, at: ASKED, message: "今天能发吗", by_assistant: false, started_by: "me" },
+    from: { conversation: conversationID("c1"), title: "发版群", main: true, at: ASKED, message: "今天能发吗", by_assistant: false, started_by: "me" },
   };
 
   it("never carries a to-do's ask.from into its accept row", () => {
@@ -497,4 +599,31 @@ describe("NeedsYouBody open acceptance ask", () => {
     expect(api).toHaveBeenCalledWith("/todos/todo_lazy_ask/accept", { method: "POST", json: { asked_at: ASKED } });
     expect(wrap.querySelector("[data-brief-accepted=accepted]")?.textContent).toBe("已验收");
   });
+});
+
+it("keeps live-round evidence beside historical brief guards without exposing another round", async () => {
+  const row = { id: "live-proof", title: "Review delivery", asked_at: ASKED };
+  const url = "https://github.com/example/demo/pull/12";
+  const todo: Todo = { ...row, created_at: ASKED, updated_at: ASKED,
+    ask: { asked_at: ASKED, verdict: "Verify" },
+    agents: [{ machine_id: "box", session_id: "worker", linked_at: ASKED }],
+    pr_status: { url, state: "merged", draft: false, review: "approved", checks: "success", conflicts: false, checked_at: ASKED },
+    supervision: { supervisor: "main", criteria: [{ criterion: "Delivery", state: "met", artifacts: [
+      { kind: "file", machine_id: machineID("box"), path: "/tmp/report.html", label: "Report" },
+      { kind: "image", machine_id: machineID("box"), path: "/tmp/screenshot.png", label: "Screenshot" },
+      { kind: "pr", url },
+    ] }] },
+  };
+  const before = getState().todos;
+  try {
+    act(() => updateTodoCache(() => ({ todos: [todo] })));
+    await act(async () => root.render(<FeedLineView item={item(body({ accept: [row] }))} />));
+    expect(host.querySelectorAll('[data-task-deliverables] [data-testid="acceptance-pr"]')).toHaveLength(1);
+    expect(host.querySelector('[data-task-deliverables]')?.textContent).toContain("已合入");
+    act(() => putTodo({ ...todo, ask: { asked_at: "2026-11-06T01:02:03.123456790Z", verdict: "New round" } }));
+    expect(host.querySelector('[data-task-deliverables]')).toBeNull();
+    expect(host.querySelector('[data-brief-accepted="handled"]')).not.toBeNull();
+  } finally {
+    act(() => updateTodoCache(() => ({ todos: before })));
+  }
 });

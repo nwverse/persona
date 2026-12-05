@@ -1,5 +1,5 @@
 // Unified capability-composed Integration Detail shell (integrations_v2, #17762 / Refs #14802).
-// Shared framing (top navigation bar, owning assistant context, header card, projection issues)
+// Shared framing (top navigation bar, owning assistant context, header card, read issues)
 // and canonical capability mounting slots consumed by built-in services, extensions, standalone
 // channels/connectors, and standalone push/subscription sources.
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
@@ -18,12 +18,11 @@ import { BrandMark } from "../../../ui/BrandMark";
 import { ChannelMark } from "../../../ui/ChannelMark";
 import { Icon } from "../../../ui/icons";
 import { countsText } from "../../subscriptions/SubscriptionsEntry";
-import { settingsHref } from "../href";
+import { settingsHref } from "../../../lib/settings-href";
 import { Group, Row, SettingsHint } from "../SettingsParts";
 import type { IntegrationSectionId } from "./model";
 import { CrossAssistantBanner, IntegrationHero, ReadOnlyBanner, SectionHeading } from "./primitives";
-import { projectionStatus } from "./projectedCatalog";
-import { ProjectionDetailIssues, type ProjectedDetail } from "./projectedDetail";
+import { IntegrationReadProblem, type IntegrationDetailModel } from "./detailModel";
 import { useScopedAssistant } from "./useScopedAssistant";
 
 const CONN_DOT: Record<ConnectorTone, string> = {
@@ -55,20 +54,32 @@ const DEFAULT_SLOT_ORDER: readonly IntegrationOrderedSlot[] = [
 ];
 
 const IntegrationDetailCloseContext = createContext<(() => void) | undefined>(undefined);
+const IntegrationDetailBackLabelContext = createContext<string | undefined>(undefined);
 
-/** Supplies a split-pane close handler to any nested IntegrationDetailShell without threading props through built-in details. */
+/** Reads the inherited detail Back button label supplied by an outer Integrations host. */
+export function useIntegrationDetailBackLabel(): string | undefined {
+  return useContext(IntegrationDetailBackLabelContext);
+}
+
+/** Supplies a split-pane close handler and optional Back label to any nested IntegrationDetailShell without threading props through built-in details. */
 export function IntegrationDetailCloseProvider({
   onClose,
+  backLabel,
   children,
 }: {
   onClose?: () => void;
+  backLabel?: string;
   children: ReactNode;
 }) {
-  const inherited = useContext(IntegrationDetailCloseContext);
-  const value = onClose ?? inherited;
+  const inheritedClose = useContext(IntegrationDetailCloseContext);
+  const inheritedBackLabel = useContext(IntegrationDetailBackLabelContext);
+  const closeValue = onClose ?? inheritedClose;
+  const backLabelValue = backLabel ?? inheritedBackLabel;
   return (
-    <IntegrationDetailCloseContext.Provider value={value}>
-      {children}
+    <IntegrationDetailCloseContext.Provider value={closeValue}>
+      <IntegrationDetailBackLabelContext.Provider value={backLabelValue}>
+        {children}
+      </IntegrationDetailBackLabelContext.Provider>
     </IntegrationDetailCloseContext.Provider>
   );
 }
@@ -97,7 +108,7 @@ export interface IntegrationDetailShellProps {
   readOnlyNotice?: ReactNode;
   readOnlyAction?: ReactNode;
   hideHeaderCard?: boolean;
-  projection?: ProjectedDetail;
+  model?: IntegrationDetailModel;
   banner?: ReactNode;
   slots: IntegrationDetailSlots;
   /** Optional custom slot ordering for dynamic priority (e.g. GitHub connected vs disconnected). */
@@ -195,7 +206,7 @@ export function IntegrationDetailShell({
   readOnlyNotice,
   readOnlyAction,
   hideHeaderCard = false,
-  projection,
+  model,
   banner,
   slots,
   slotOrder = DEFAULT_SLOT_ORDER,
@@ -206,7 +217,9 @@ export function IntegrationDetailShell({
   const roster = useRoster();
   const shown = useShownManager();
   const contextClose = useContext(IntegrationDetailCloseContext);
+  const contextBackLabel = useContext(IntegrationDetailBackLabelContext);
   const closeHandler = onClose ?? contextClose;
+  const resolvedBackLabel = backLabel ?? contextBackLabel ?? t("settings-integrations.back");
   const crossAssistant = manager !== shown;
   const ownerName = managerOf(roster, manager)?.name ?? manager;
   const headerActions = (onRefresh || closeHandler) ? (
@@ -303,8 +316,8 @@ export function IntegrationDetailShell({
       {showTopBar && (
         <div data-integration-detail-bar className="mb-3 flex flex-wrap items-center gap-2">
           {onBack && (
-            <Button tone="quiet" icon="chevronLeft" onClick={onBack} className="touch-hit -ml-2">
-              {backLabel ?? t("settings-integrations.back")}
+            <Button tone="quiet" icon="chevronLeft" onClick={onBack} className="touch-hit -ml-2 whitespace-nowrap">
+              {resolvedBackLabel}
             </Button>
           )}
           {hideHeaderCard && headerActions && (
@@ -341,7 +354,7 @@ export function IntegrationDetailShell({
 
       {readOnlyNotice && <ReadOnlyBanner reason={readOnlyNotice} action={readOnlyAction} />}
 
-      <ProjectionDetailIssues projection={projection} />
+      {model?.issue && <IntegrationReadProblem {...model.issue} retry={model.refresh} busy={model.loading} />}
       {banner}
 
       {slotOrder.map(renderOrderedSlot)}
@@ -354,20 +367,19 @@ export function IntegrationDetailShell({
         >
           {managementTitle && <SectionHeading title={managementTitle} />}
           {(slots.informationAccess || slots.lifecycle) && (
-            <div
-              data-integration-maintenance
-              className="mb-6 divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card"
-            >
-              {slots.informationAccess && (
-                <div data-integration-slot="information_access" className="divide-y divide-line empty:hidden">
-                  {slots.informationAccess}
-                </div>
-              )}
-              {slots.lifecycle && (
-                <div data-integration-slot="lifecycle" className="divide-y divide-line empty:hidden">
-                  {slots.lifecycle}
-                </div>
-              )}
+            <div data-integration-maintenance>
+              <Group>
+                {slots.informationAccess && (
+                  <div data-integration-slot="information_access" className="divide-y divide-line empty:hidden">
+                    {slots.informationAccess}
+                  </div>
+                )}
+                {slots.lifecycle && (
+                  <div data-integration-slot="lifecycle" className="divide-y divide-line empty:hidden">
+                    {slots.lifecycle}
+                  </div>
+                )}
+              </Group>
             </div>
           )}
           {slots.danger}
@@ -386,8 +398,8 @@ export function LastChannelEvent({ detail }: { detail: ChannelDetail | null }) {
     : null;
 }
 
-export function ProjectedStatus({ projection, channel }: { projection: ProjectedDetail; channel?: ChannelDetail | null }) {
-  const status = projectionStatus(projection.detail.item.availability, projection.detail.item.ref);
+export function IntegrationStatus({ status, channel }: { status: IntegrationDetailModel["status"]; channel?: ChannelDetail | null }) {
+  if (!status) return null;
   return (
     <>
       <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", CONN_DOT[status.tone])} />
@@ -467,6 +479,7 @@ export function openSettingsTarget(
     onSettings(url, manager);
     return;
   }
+  if (url.startsWith("/settings?")) return navigate(url);
   const parsed = settingsTarget(url);
   if (!parsed) return;
   navigate(settingsHref(parsed.tab, parsed.sub, false, manager) + (parsed.anchor ? `#${parsed.anchor}` : ""));

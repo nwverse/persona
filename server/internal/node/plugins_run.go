@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -44,13 +45,14 @@ func (ph *pluginHost) start(ctx context.Context, s proto.PluginNodeStart) (proto
 	ph.lifecycle.Lock()
 	defer ph.lifecycle.Unlock()
 	state := proto.PluginNodeState{ID: s.ID, Version: s.Version, Revision: s.Revision}
-	if err := ph.checkIdentity(s.ID, s.StorageKey(), s.Revision); err != nil {
+	id := s.ID.String()
+	if err := ph.checkIdentity(id, s.StorageKey(), s.Revision); err != nil {
 		return state, err
 	}
 	if err := checkProgram(proto.PluginNodeProgram{ID: s.ID, Version: s.Version}); err != nil {
 		return state, err
 	}
-	if _, ok := builtinPrograms[s.ID]; ok { // never a package: it is this process (builtin.go)
+	if _, ok := builtinPrograms[id]; ok && !builtinHandoffs[id] { // never a package: it is this process (builtin.go); a hand-off id may be replaced by an installed package (#16271)
 		return state, fmt.Errorf("plugin %s is built into personad", s.ID)
 	}
 	if s.Keep != extension.KeepLease && s.Keep != extension.KeepAlways {
@@ -63,7 +65,7 @@ func (ph *pluginHost) start(ctx context.Context, s proto.PluginNodeStart) (proto
 	}
 	sum := specSum(s)
 	ph.mu.Lock()
-	cur := ph.running[s.ID]
+	cur := ph.running[id]
 	if cur != nil && cur.sum == sum && !cur.expired {
 		cur.leaseUntil = ph.lease(s)
 		st, why := cur.proc.Status()
@@ -78,7 +80,7 @@ func (ph *pluginHost) start(ctx context.Context, s proto.PluginNodeStart) (proto
 			prev := cur.spec
 			before = &prev
 		}
-		ph.stop(s.ID)
+		ph.stop(id)
 	}
 	run, err := ph.run(s, sum)
 	if err != nil {
@@ -92,7 +94,7 @@ func (ph *pluginHost) start(ctx context.Context, s proto.PluginNodeStart) (proto
 	state.State, state.Error = st, why
 	if err != nil && before != nil {
 		// The new version did not come up: back to the one that ran (its package is still here).
-		ph.stop(s.ID)
+		ph.stop(id)
 		if _, rerr := ph.run(*before, specSum(*before)); rerr == nil {
 			ph.logf("plugin %s: %s did not come up (%v); running %s again", s.ID, s.Version, err, before.Version)
 			return state, fmt.Errorf("%s 没有起来，退回了 %s：%v", s.Version, before.Version, err)
@@ -121,9 +123,9 @@ func (ph *pluginHost) run(s proto.PluginNodeStart, sum string) (*pluginRun, erro
 			return nil, fmt.Errorf("plugin %s: initialize: %w", s.ID, err)
 		}
 	}
-	params.Extension.ID, params.Extension.Version = s.ID, s.Version
+	id := s.ID.String()
+	params.Extension.ID, params.Extension.Version = id, s.Version
 	params.Extension.Dir, params.Extension.DataDir = dir, data
-	id := s.ID
 	spec := host.Spec{ID: id, Name: s.Name, Command: filepath.Join(dir, rel), Args: s.Args, Dir: dir, CleanEnv: true,
 		RPC: s.RPC, HTTP: s.HTTP, Startup: true, Logf: ph.logf,
 		Env: []string{"PERSONA_PLUGIN_ID=" + id, "PERSONA_PLUGIN_DIR=" + dir, "PERSONA_PLUGIN_DATA=" + data,
@@ -137,6 +139,11 @@ func (ph *pluginHost) run(s proto.PluginNodeStart, sum string) (*pluginRun, erro
 		}
 		spec.Env = append(spec.Env, k+"="+v)
 	}
+	// The macOS privacy attribution the node itself runs under, so a package that takes over a built-in program
+	// (#16271) names the same Full Disk Access program in its denial guide. Empty off darwin / when unknown. These
+	// PERSONA_* names are reserved (compat.ReservedEnv), so no manifest env can set or override them.
+	privacy := nodePrivacyValues()
+	spec.Env = append(spec.Env, nodePrivacyEnv(runtime.GOOS, privacy.via, privacy.program)...)
 	if s.HTTP {
 		spec.Socket = filepath.Join(ph.dir, s.StorageKey(), "run.sock")
 		spec.Env = append(spec.Env, "PERSONA_PLUGIN_SOCKET="+spec.Socket, "PERSONA_EXTENSION_SOCKET="+spec.Socket)
@@ -147,10 +154,10 @@ func (ph *pluginHost) run(s proto.PluginNodeStart, sum string) (*pluginRun, erro
 	// proto.PluginNodeHubMethod lists, which the hub answers with its extension's own scopes (plugin.node.hub_call).
 	spec.Handle = ph.programCalls(r)
 	spec.OnEvent = func(event string, params json.RawMessage) {
-		ph.sendRun(r, "plugin.node.event", proto.PluginNodeEvent{ID: id, Revision: s.Revision, Event: event, Params: params})
+		ph.sendRun(r, "plugin.node.event", proto.PluginNodeEvent{ID: s.ID, Revision: s.Revision, Event: event, Params: proto.PluginNodeEventParams(params)})
 	}
 	spec.OnUp = func() {
-		ph.sendRun(r, "plugin.node.state", proto.PluginNodeState{ID: id, Version: s.Version, Revision: s.Revision, State: host.StateRunning})
+		ph.sendRun(r, "plugin.node.state", proto.PluginNodeState{ID: s.ID, Version: s.Version, Revision: s.Revision, State: host.StateRunning})
 	}
 	r.proc = host.Start(context.Background(), spec) // the process's, not this call's
 	ph.mu.Lock()
@@ -161,7 +168,7 @@ func (ph *pluginHost) run(s proto.PluginNodeStart, sum string) (*pluginRun, erro
 
 func (ph *pluginHost) sendRun(r *pluginRun, event string, params any) {
 	ph.mu.Lock()
-	active := ph.running[r.spec.ID] == r && !r.expired
+	active := ph.running[r.spec.ID.String()] == r && !r.expired
 	notify := ph.notify
 	ph.mu.Unlock()
 	if active && notify != nil {
@@ -176,14 +183,14 @@ func (ph *pluginHost) programCalls(r *pluginRun) func(context.Context, string, j
 		if !proto.PluginNodeHubMethod(method) {
 			return nil, &rpc.Error{Code: extension.CodeUnknownMethod, Message: "unknown method " + method + " (not one a program on a computer may call)"}
 		}
-		return ph.hubCall(ctx, r, proto.PluginNodeHubCall{ID: proto.PluginNodeExtensionID(r.spec.ID), Revision: r.spec.Revision, Method: method, Params: proto.PluginNodeHubCallParams(params)})
+		return ph.hubCall(ctx, r, proto.PluginNodeHubCall{ID: r.spec.ID, Revision: r.spec.Revision, Method: method, Params: proto.PluginNodeHubCallParams(params)})
 	}
 }
 
 // hubCall asks the hub on behalf of r's program, while it is the one running and its lease holds.
 func (ph *pluginHost) hubCall(ctx context.Context, r *pluginRun, p proto.PluginNodeHubCall) (any, error) {
 	ph.mu.Lock()
-	active := ph.running[r.spec.ID] == r && !r.expired
+	active := ph.running[r.spec.ID.String()] == r && !r.expired
 	call := ph.hubCaller
 	ph.mu.Unlock()
 	if !active {
@@ -222,7 +229,7 @@ func (ph *pluginHost) renew(p proto.PluginNodeRenew) {
 	ph.mu.Lock()
 	defer ph.mu.Unlock()
 	for _, id := range p.IDs {
-		if r := ph.running[id]; r != nil && !r.expired {
+		if r := ph.running[id.String()]; r != nil && !r.expired {
 			r.spec.LeaseSeconds = p.LeaseSeconds
 			r.leaseUntil = ph.lease(r.spec)
 		}
@@ -234,7 +241,7 @@ func (ph *pluginHost) status() proto.PluginNodeStates {
 	defer ph.mu.Unlock()
 	out := proto.PluginNodeStates{Programs: []proto.PluginNodeState{}}
 	for id, r := range ph.running {
-		st := proto.PluginNodeState{ID: id, Version: r.spec.Version, Revision: r.spec.Revision}
+		st := proto.PluginNodeState{ID: proto.PluginNodeExtensionID(id), Version: r.spec.Version, Revision: r.spec.Revision}
 		if r.expired {
 			st.State = pluginLeaseExpired
 		} else {
@@ -242,22 +249,54 @@ func (ph *pluginHost) status() proto.PluginNodeStates {
 		}
 		out.Programs = append(out.Programs, st)
 	}
-	slices.SortFunc(out.Programs, func(a, b proto.PluginNodeState) int { return strings.Compare(a.ID, b.ID) })
+	slices.SortFunc(out.Programs, func(a, b proto.PluginNodeState) int { return strings.Compare(a.ID.String(), b.ID.String()) })
 	return out
 }
 
+// callHandoff asks an installed package that has taken over a built-in program's id (#16271). ok is false when no
+// package of that id is running with a live lease, so the caller falls back to the built-in answer. When a package
+// is running, its raw answer and its error are returned exactly as the ordinary package path does, including RPC
+// error codes the package produced.
+func (ph *pluginHost) callHandoff(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, bool, error) {
+	ph.mu.Lock()
+	r := ph.running[id]
+	// Snapshot the expiration flag under the same lock expireLeases writes it under; reading it after unlocking is a
+	// data race and can call a package that is being stopped instead of falling back to the built-in reader (#22643
+	// follow-up, Refs #16271).
+	expired := r == nil || r.expired
+	ph.mu.Unlock()
+	if expired {
+		return nil, false, nil
+	}
+	var out json.RawMessage
+	var callParams any
+	if len(params) > 0 {
+		callParams = params
+	}
+	if err := r.proc.Call(ctx, method, callParams, &out); err != nil {
+		return nil, true, err
+	}
+	return out, true, nil
+}
+
 func (ph *pluginHost) call(ctx context.Context, p proto.PluginNodeCall) (json.RawMessage, error) {
-	if _, ok := builtinPrograms[p.ID]; ok { // cua, ego, imessage, iphone: in this process, always there (builtin.go)
+	id := p.ID.String()
+	if builtinHandoffs[id] { // an installed package may take over this built-in id while it runs (#16271)
+		if out, ok, err := ph.callHandoff(ctx, id, p.Method, json.RawMessage(p.Params)); ok {
+			return out, err
+		}
+	}
+	if _, ok := builtinPrograms[id]; ok { // cua, ego, imessage, iphone: in this process, always there (builtin.go)
 		ph.mu.Lock()
 		lcu := ph.lcu
 		ph.mu.Unlock()
-		return callBuiltin(ctx, p.ID, p.Method, p.Params, lcu)
+		return callBuiltin(ctx, id, p.Method, json.RawMessage(p.Params), lcu)
 	}
 	ph.mu.Lock()
-	r := ph.running[p.ID]
+	r := ph.running[id]
 	ph.mu.Unlock()
 	if r == nil || r.expired {
-		return nil, &rpc.Error{Code: pluginNotRunning, Message: "plugin " + p.ID + " is not running on this computer"}
+		return nil, &rpc.Error{Code: pluginNotRunning, Message: "plugin " + id + " is not running on this computer"}
 	}
 	var out json.RawMessage
 	var params any

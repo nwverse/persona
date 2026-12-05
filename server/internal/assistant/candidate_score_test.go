@@ -59,7 +59,7 @@ func TestScoreCandidates(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := scoreCandidates(tc.in, tc.prior)
+			got := scoreCandidates(tc.in, tc.prior, candidatePolicyPace)
 			if got.Index != tc.index || got.Reason != tc.reason {
 				t.Fatalf("chose %d (%s), want %d (%s): %+v", got.Index, got.Reason, tc.index, tc.reason, got.Scores)
 			}
@@ -120,7 +120,7 @@ func (f *fakeRoutingStore) ModelRoutingSamples(_ context.Context, tier string, s
 func TestCandidateTierStatsReadsFourteenDays(t *testing.T) {
 	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
 	store := &fakeRoutingStore{samples: []db.ModelRoutingSample{{Tier: "dev", Launcher: "a", Model: "m", ActualMinutes: 12, FirstPass: true}}}
-	s := &Service{logf: func(string, ...any) {}}
+	s := withKnowledge(&Service{logf: func(string, ...any) {}})
 	s.setStore(func() Store { return store })
 	got := s.candidateTierStats(context.Background(), "dev", now)
 	if store.asked != "dev" || !store.since.Equal(now.AddDate(0, 0, -14)) {
@@ -133,7 +133,7 @@ func TestCandidateTierStatsReadsFourteenDays(t *testing.T) {
 	if got := s.candidateTierStats(context.Background(), "dev", now); got.Prior.N != 0 {
 		t.Fatalf("a failed read is no data, got %+v", got)
 	}
-	emptySvc := &Service{}
+	emptySvc := withKnowledge(&Service{})
 	emptySvc.setStore(func() Store { return nil })
 	if got := emptySvc.candidateTierStats(context.Background(), "dev", now); got.Prior.N != 0 {
 		t.Fatalf("no store is no data, got %+v", got)

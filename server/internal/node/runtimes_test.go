@@ -52,6 +52,12 @@ func (b *runtimeHub) lastList() []proto.Session {
 	return b.lists[len(b.lists)-1]
 }
 
+func (b *runtimeHub) listCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.lists)
+}
+
 // runtimeNode is a node with a runtime socket in a short temp dir (unix socket paths are short on macOS) and a fake hub.
 func runtimeNode(t *testing.T) (*Node, *runtimeHub) {
 	t.Helper()
@@ -73,6 +79,10 @@ func runtimeNodeTapped(t *testing.T, shared *RuntimeHost, tap io.Writer) (*Node,
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	// A launchers.list here fills the package's launcher cache from this test's home, where no claude is: a later test
+	// in the process would be answered that list for its own home until the cache expires, and refused its claude
+	// launcher (TestScheduledPromptDeliveryThroughNode after TestRuntimeLaunchers). The next list reads its own.
+	t.Cleanup(invalidateLauncherCache)
 	n, _ := testNode(t)
 	n.logger = log.New(io.Discard, "", 0)
 	n.runtimes = newRuntimeRegistry()
@@ -151,13 +161,23 @@ func runtimeNodeTapped(t *testing.T, shared *RuntimeHost, tap io.Writer) (*Node,
 	}
 	go func() { _ = hub.Serve(ctx, n2hR) }()
 	go func() { _ = peer.Serve(ctx, h2nR) }()
+	var ownRH *RuntimeHost
 	if shared != nil {
 		n.runtimeSock = shared.path
 		shared.attach(n)
-	} else if _, err := n.listenRuntimeSocket(ctx); err != nil {
-		t.Fatal(err)
+	} else {
+		rh, err := n.listenRuntimeSocket(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ownRH = rh
 	}
-	t.Cleanup(func() { cancel(); _ = n2hW.Close(); _ = h2nW.Close() })
+	t.Cleanup(func() {
+		cancel()
+		_ = n2hW.Close()
+		_ = h2nW.Close()
+		ownRH.waitDone()
+	})
 	// Runs first, while the hub still reads: an engine switch's list, still being built, goes to it and reads package
 	// state (botmuxBin) that later tests swap.
 	t.Cleanup(n.engLists.Wait)
@@ -166,17 +186,18 @@ func runtimeNodeTapped(t *testing.T, shared *RuntimeHost, tap io.Writer) (*Node,
 
 // fakeRuntime is a runtime: what it was asked, and how it answers.
 type fakeRuntime struct {
-	peer   *rpc.Peer
-	conn   net.Conn
-	mu     sync.Mutex
-	calls  []string
-	params map[string][]json.RawMessage
-	answer func(method string, params json.RawMessage) (any, error)
-	events []string       // event names the node pushed, in order
-	hubs   []bool         // runtime.hub pushes: whether a hub is connected
-	driven []string       // runtime.driven pushes: the sessions the hub started through another runtime
-	helloR map[string]any // what runtime.hello answered
-	closed chan struct{}  // closed when the connection ends (helloAt)
+	answerCtx rpc.Handler
+	peer      *rpc.Peer
+	conn      net.Conn
+	mu        sync.Mutex
+	calls     []string
+	params    map[string][]json.RawMessage
+	answer    func(method string, params json.RawMessage) (any, error)
+	events    []string       // event names the node pushed, in order
+	hubs      []bool         // runtime.hub pushes: whether a hub is connected
+	driven    []string       // runtime.driven pushes: the sessions the hub started through another runtime
+	helloR    map[string]any // what runtime.hello answered
+	closed    chan struct{}  // closed when the connection ends (helloAt)
 }
 
 func (f *fakeRuntime) got(method string) []json.RawMessage {
@@ -209,8 +230,11 @@ func runtimeOn(t *testing.T, c net.Conn, hello map[string]any) *fakeRuntime {
 		f.mu.Lock()
 		f.calls = append(f.calls, method)
 		f.params[method] = append(f.params[method], params)
-		answer := f.answer
+		answer, answerCtx := f.answer, f.answerCtx
 		f.mu.Unlock()
+		if answerCtx != nil {
+			return answerCtx(ctx, method, params)
+		}
 		if answer != nil {
 			return answer(method, params)
 		}
@@ -495,7 +519,7 @@ func TestRuntimeLeavingTakesItsSessions(t *testing.T) {
 				return false
 			}
 		}
-		return len(hub.lists) > 1
+		return hub.listCount() > 1
 	})
 	if _, ok := listed(t, n)["session-1"]; ok {
 		t.Fatal("still listed after its host left")
@@ -587,6 +611,23 @@ func TestRuntimeSendRefusedWithoutTheCap(t *testing.T) {
 	}
 	if s := listed(t, n)["session-3"]; s.Capabilities == nil || s.Capabilities.Send || s.ReadOnlyReason == "" {
 		t.Fatalf("a runtime without send is listed read-only with a reason: %+v %q", s.Capabilities, s.ReadOnlyReason)
+	}
+}
+
+func TestRuntimeRowCanNarrowSendCapability(t *testing.T) {
+	n, _ := runtimeNode(t)
+	host := dialRuntime(t, n, map[string]any{"runtime": "dsh", "caps": map[string]any{"send": true}})
+	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{
+		{"session_id": "session-1", "capabilities": map[string]any{"read": true, "send": false}, "read_only_reason": "not_ready"},
+		{"session_id": "session-2", "capabilities": map[string]any{"read": true, "modes": false}},
+	}})
+	waitFor(t, "listed", func() bool { return len(listed(t, n)) == 2 })
+	rows := listed(t, n)
+	if s := rows["session-1"]; s.Capabilities == nil || s.Capabilities.Send || s.ReadOnlyReason == "" {
+		t.Fatalf("explicitly read-only row: %+v %q", s.Capabilities, s.ReadOnlyReason)
+	}
+	if s := rows["session-2"]; s.Capabilities == nil || !s.Capabilities.Send || s.ReadOnlyReason != "" {
+		t.Fatalf("row that only declares another cap: %+v %q", s.Capabilities, s.ReadOnlyReason)
 	}
 }
 
@@ -995,8 +1036,17 @@ func TestRuntimeStartFromTheLauncher(t *testing.T) {
 }
 
 func TestRuntimeStartForwardsAntigravityImageOnlyPrompt(t *testing.T) {
+	testRuntimeStartForwardsAgyImageOnlyPrompt(t, agyAgent)
+}
+
+func TestAgyDesktopStartForwardsImageOnlyPrompt(t *testing.T) {
+	testRuntimeStartForwardsAgyImageOnlyPrompt(t, agyDesktopRuntimeID)
+}
+
+func testRuntimeStartForwardsAgyImageOnlyPrompt(t *testing.T, runtimeID string) {
+	t.Helper()
 	node, _ := runtimeNode(t)
-	hello := map[string]any{"runtime": "agy", "launcher": "agy", "version": "test", "caps": map[string]any{"start": true}}
+	hello := map[string]any{"runtime": runtimeID, "launcher": runtimeID, "version": "test", "caps": map[string]any{"start": true}}
 	host := dialRuntime(t, node, hello)
 	host.answer = func(method string, params json.RawMessage) (any, error) {
 		if method == "session.start" {
@@ -1006,7 +1056,7 @@ func TestRuntimeStartForwardsAntigravityImageOnlyPrompt(t *testing.T) {
 	}
 	images := []proto.Image{{Mime: "image/png", Data: "aW1hZ2U="}}
 	_, err := nodeCall(t, node, "session.start", map[string]any{"cwd": "/work", "host": proto.EngineOrca,
-		"launcher": "agy", "client_msg_id": "start-photo", "images": images})
+		"launcher": runtimeID, "client_msg_id": "start-photo", "images": images})
 	if err != nil {
 		t.Fatal(err)
 	}

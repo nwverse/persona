@@ -141,8 +141,7 @@ struct SidebarWaitingBadge: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        let waiting = model.agentsWaiting
-        if waiting > 0 {
+        if let waiting = model.agentsWaiting, waiting > 0 {
             CountBadge(count: waiting, look: .needs, label: StateName.count(.needsYou, waiting))
                 .offset(x: Theme.Space.xs, y: -Theme.Space.xs)
                 .allowsHitTesting(false)
@@ -296,8 +295,7 @@ struct SidebarNeedsJump: View {
     let state: UnifiedSidebar
 
     var body: some View {
-        let waiting = model.agentsWaiting
-        if waiting > 0 {
+        if let waiting = model.agentsWaiting, waiting > 0 {
             Button {
                 Haptics.tap()
                 state.scrollToNeeds?()
@@ -383,6 +381,7 @@ struct SidebarRouteDestinations<Page: View>: ViewModifier {
     func body(content: Content) -> some View {
         if enabled {
             content.navigationDestination(for: SidebarRoute.self) { route in page(route).splitDetailPage() }
+                .navigationDestination(for: AssistantProfileRoute.self) { $0.destination.splitDetailPage() }
                 // A task's detail opened from inside the page (#13156), pushed as `detailPresentation` pushed it by view.
                 .navigationDestination(for: TaskDetailRoute.self) { r in
                     Group {

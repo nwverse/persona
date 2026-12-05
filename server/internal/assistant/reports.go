@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/closeout"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -248,7 +249,7 @@ func (s *Service) advanceTaskReplyAt(ctx context.Context, t Todo, machine, sessi
 	var accepted []acceptedReportLink
 	if len(ownedCandidates) != 0 {
 		var err error
-		accepted, err = s.importOwnedTaskRepositoryLinks(ctx, t, machine, session, ownedCandidates, text, at,
+		accepted, err = s.importOwnedTaskRepositoryLinks(ctx, t, machine, session, ownedCandidates, "", text, at,
 			func(ctx context.Context, accepted []acceptedReportLink) {
 				link := taskReplyAcceptedPR(pr, accepted)
 				if link.canonical == "" || len(s.taskRepositoryReportTurn(ctx, t, machine, session, text, at)) == 0 {
@@ -378,6 +379,8 @@ type reportBook struct {
 type todoStage struct {
 	Stage string `json:"stage"`
 	Kind  string `json:"stage_kind,omitempty"`
+	// CreationRun is the attempt that sent the task's creation ID to the node.
+	CreationRun *db.TodoRun `json:"creation_run,omitempty"`
 	// Readonly: its latest start handed it out read-only; Change: a reply showed a change made without its PR's link (a
 	// closeout's commit or branch, a delivery held at a PR or a merge). What taskStageKind keeps reading (restage).
 	Readonly bool          `json:"readonly,omitempty"`
@@ -397,6 +400,7 @@ type todoStage struct {
 	RuntimeAt       time.Time                    `json:"runtime_at,omitzero"` // most recent report or observed start
 	MergeTrain      map[string]mergeTrainTiming  `json:"merge_train,omitempty"`
 	ObservedWait    bool                         `json:"observed_wait,omitempty"` // wait supplied by a provider
+	BlockedReport   *taskRuntimeBlock            `json:"blocked_report,omitempty"`
 }
 
 // otherPRFacts are st's facts for its earlier PRs, newest first: what Todo.OtherPRs carries.
@@ -410,12 +414,12 @@ func (st todoStage) otherPRFacts() []TodoPRStatus {
 	return out
 }
 
-const reportStagesKey = "assistant.todo_stages"
+const reportStagesKey = db.TodoStagesKey
 
 // empty: st keeps nothing (its row can go).
 func (st todoStage) empty() bool {
 	return st.Stage == "" && st.Kind == "" && !st.Readonly && !st.Change && st.PR == "" && len(st.PRs) == 0 && st.Delivery == nil &&
-		st.Deploy == nil && !st.Verified && st.Check == nil && st.PRStatus == nil && len(st.EarlierPRStatus) == 0 && !st.hasTaskRuntime()
+		st.Deploy == nil && !st.Verified && st.Check == nil && st.PRStatus == nil && len(st.EarlierPRStatus) == 0 && st.CreationRun == nil && !st.hasTaskRuntime()
 }
 
 // stagePRsKept bounds a task's earlier PRs (todoStage.PRs).
@@ -538,7 +542,7 @@ func (s *Service) forgetReportedPRLinks(ctx context.Context, id string, stage to
 				continue
 			}
 			in := repository.LinkInput{URL: link.CanonicalURL, Title: link.Title, Role: link.Role}
-			if repository.IsExtensionProvider(row.SourceSnapshot.Identity.Provider) {
+			if repository.IsCustomProvider(row.SourceSnapshot.Identity.Provider) {
 				in.Resolved = &repository.ResolvedLink{Source: row.SourceSnapshot, Link: link}
 			}
 			kept = append(kept, in)
@@ -616,7 +620,10 @@ func (s *Service) writeTaskStage(ctx context.Context, id, stage, pr, kind string
 		}
 	}
 	var completionMode assistantwire.CompletionMode
+	var excluded map[string]bool
+	var roleErr error
 	if pr != "" {
+		excluded, roleErr = s.stagePRExclusions(ctx, id)
 		brief, _ := s.committedBriefOfTodo(id)
 		completionMode = brief.CompletionModeNow
 	}
@@ -681,7 +688,11 @@ func (s *Service) writeTaskStage(ctx context.Context, id, stage, pr, kind string
 	if cur.bindPR(pr) {
 		changed = true
 		if cur.hasTaskRuntime() {
-			cur.refreshRuntimeDelivery(time.Now(), completionMode)
+			if roleErr != nil {
+				s.logf("task %s: deferred runtime delivery refresh while PR roles are unavailable: %v", id, roleErr)
+			} else {
+				cur.refreshRuntimeDelivery(time.Now(), completionMode, excluded)
+			}
 		}
 	}
 	if changed {
@@ -831,6 +842,12 @@ func (s *Service) sendReports() {
 			}
 			continue
 		}
+		if f.OnlyConclusions && !reportConclusion(it.state) {
+			if it.state == reportNeeds && it.ix != nil {
+				asks = append(asks, it) // the decision itself still reaches the owner
+			}
+			continue
+		}
 		if !f.ReportSteps {
 			if it.state == reportNeeds && it.ix != nil {
 				asks = append(asks, it) // the decision is the push: its own answerable card
@@ -838,11 +855,6 @@ func (s *Service) sendReports() {
 			if !it.stuck() {
 				continue // an execution step: a turn ended, was cut off once, or the judge closed it (#3218)
 			}
-		} else if f.OnlyConclusions && !reportConclusion(it.state) {
-			if it.state == reportNeeds && it.ix != nil {
-				asks = append(asks, it) // the decision itself still reaches the owner
-			}
-			continue
 		}
 		keep = append(keep, it)
 	}

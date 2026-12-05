@@ -28,6 +28,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.internal.tls.OkHostnameVerifier
 import java.io.IOException
@@ -71,8 +72,10 @@ class SpkiTrustManager(
     override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
 
     private companion object {
+        private val PinPattern = Regex("[A-Za-z0-9_-]{43}")
+
         fun decodePin(pin: String): ByteArray {
-            require(pin.matches(Regex("[A-Za-z0-9_-]{43}"))) { "Invalid SPKI fingerprint" }
+            require(PinPattern.matches(pin)) { "Invalid SPKI fingerprint" }
             return Base64.getUrlDecoder().decode(pin).also { bytes ->
                 require(bytes.size == 32 && Base64.getUrlEncoder().withoutPadding().encodeToString(bytes) == pin)
             }
@@ -231,10 +234,14 @@ class HubHttpClient(
     val systemOrigins: Set<String> = emptySet(),
     /** Keep-alive for health-probe connections; shorter than the hub's 120 s IdleTimeout to avoid CLOSE-WAIT buildup. */
     healthKeepAliveMillis: Long = HEALTH_KEEP_ALIVE_MILLIS,
+    /** Keep-alive for main API connections; shorter than the hub's 120 s IdleTimeout so Android closes idle sockets first. */
+    keepAliveMillis: Long = MAIN_KEEP_ALIVE_MILLIS,
 ) : AutoCloseable {
     val client: OkHttpClient
-    internal val healthConnectionPool = ConnectionPool(5, healthKeepAliveMillis, TimeUnit.MILLISECONDS)
+    internal val mainConnectionPool = ConnectionPool(MAIN_MAX_IDLE_CONNECTIONS, keepAliveMillis, TimeUnit.MILLISECONDS)
+    internal val healthConnectionPool = ConnectionPool(HEALTH_MAX_IDLE_CONNECTIONS, healthKeepAliveMillis, TimeUnit.MILLISECONDS)
     private val healthClient: OkHttpClient
+    private val clientHeaderValue = "android/$version"
     /** No fingerprint from pairing: HTTPS endpoints are checked against the system CAs and the host name. */
     val systemTrusted: Boolean = fingerprint == null
     private val trust = SpkiTrustManager(fingerprint, pins, if (systemTrusted || systemOrigins.isNotEmpty()) systemTrust() else null)
@@ -273,6 +280,7 @@ class HubHttpClient(
     init {
         val tls = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }
         client = OkHttpClient.Builder()
+            .connectionPool(mainConnectionPool)
             .sslSocketFactory(tls.socketFactory, trust)
             .hostnameVerifier { host, session ->
                 val leaf = session.peerCertificates.firstOrNull() as? X509Certificate
@@ -305,7 +313,7 @@ class HubHttpClient(
                 }
                 // The language the app shows, so the hub answers in it (docs/protocol/i18n.md); also on WebSocket upgrades.
                 val builder = request.newBuilder().header("Accept-Language", persona.core.contracts.ClientLanguage.tag)
-                ProtocolCompatibility.clientHeaders.forEach { builder.header(it, "android/$version") }
+                ProtocolCompatibility.clientHeaders.forEach { builder.header(it, clientHeaderValue) }
                 ProtocolCompatibility.operationHeaders.firstNotNullOfOrNull { request.header(it) }?.let { id ->
                     ProtocolCompatibility.operationHeaders.forEach { builder.header(it, id) }
                 }
@@ -429,6 +437,15 @@ class HubHttpClient(
     }
 
     companion object {
+        /** Max idle connections kept in the main API pool. */
+        const val MAIN_MAX_IDLE_CONNECTIONS = 5
+
+        /** Keep-alive for main API connections; shorter than the hub's 120 s IdleTimeout to prevent CLOSE-WAIT buildup. */
+        const val MAIN_KEEP_ALIVE_MILLIS = 60_000L
+
+        /** Max idle connections kept in the health-probe pool. */
+        const val HEALTH_MAX_IDLE_CONNECTIONS = 5
+
         /** Keep-alive for health-probe connections; shorter than the hub's 120 s IdleTimeout to prevent CLOSE-WAIT buildup. */
         const val HEALTH_KEEP_ALIVE_MILLIS = 30_000L
     }
@@ -496,7 +513,7 @@ suspend fun Call.awaitResponse(buffered: Boolean = true): Response = suspendCanc
         }
 
         override fun onResponse(call: Call, response: Response) {
-            val ready = if (!buffered) response else try {
+            val ready = if (!buffered) response.cancelCallOnConcurrentClose(call) else try {
                 val body = response.body
                 if (body == null) response
                 else response.newBuilder().body(body.use { it.bytes() }.toResponseBody(body.contentType())).build()
@@ -508,6 +525,27 @@ suspend fun Call.awaitResponse(buffered: Boolean = true): Response = suspendCanc
             continuation.resume(ready) { _, value, _ -> value.close() }
         }
     })
+}
+
+private fun Response.cancelCallOnConcurrentClose(call: Call): Response {
+    val delegate = body ?: return this
+    return newBuilder().body(object : ResponseBody() {
+        override fun contentType() = delegate.contentType()
+        override fun contentLength() = delegate.contentLength()
+        override fun source() = delegate.source()
+        override fun close() {
+            try {
+                delegate.close()
+            } catch (error: RuntimeException) {
+                // Closing an unbuffered HTTP/1.1 body from another thread while source().read() is parked in Okio's
+                // SocketAsyncTimeout throws IllegalStateException("Unbalanced enter/exit") (or NetworkOnMainThreadException
+                // if close attempts a 100 ms socket drain on Android's main thread) before tearing down the socket;
+                // Call.cancel() closes the raw socket or resets the HTTP/2 stream safely from any thread.
+                call.cancel()
+                throw error
+            }
+        }
+    }).build()
 }
 
 /** Consume a bounded response on OkHttp's thread while the awaiting coroutine still owns Call.cancel. */

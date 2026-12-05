@@ -121,10 +121,10 @@ checks; none of them is ever written by the hub's link builder.
 | `persona://pair?url=&token=` | pairs the app with a hub | asks "Connect to <host>?" first (#9929) |
 | `persona://link?…`, `persona://peer?…`, `persona://connector?…` | a computer's, a linked hub's, a connector's pairing | not for this device; pasted where they belong |
 | `persona://password-login?state=&code=` | finishes a sign-in | its `state` |
-| `persona://browser-login?hub=&request=` | a browser asks to sign in (the web sign-in page's code) | read only by the app's own scanner in Settings › Devices; opened as a link it signs nothing in ([protocol.md](protocol.md) "Browser QR sign-in") |
+| `persona://browser-login?hub=&request=` | a browser asks to sign in (the web sign-in page's code) | read only by the app's own scanner in device settings (Settings › Advanced › Devices & Pairing › Devices on Apple; Settings › Devices on Android); opened as a link it signs nothing in ([protocol.md](protocol.md) "Browser QR sign-in") |
 | `persona://shortcut-callback/…` | a Shortcut Persona ran came back | its token |
 | `persona://ask?text=`, `persona://sources-graph` | the subscriptions pages' actions | only from those pages |
-| `persona://compose?prompt=&text=` | an extension page's own quick prompt, into the assistant's composer without sending | only that extension's declared quick prompt; id and text must match it exactly (Web and Android today; iOS not yet) |
+| `persona://compose?prompt=&text=` | an extension page's own quick prompt, into the assistant's composer without sending (Web, iOS, Android and HarmonyOS) | only that extension's declared quick prompt; id and text must match it exactly |
 | `persona://widget/<kind>`, `persona://record…`, `persona://allday?action=` | Home Screen widgets, Live Activities, watch complications | Persona's own surfaces |
 | `persona://inbox/<id>/source` | an extension's link back to the Inbox item it is drawn for | only that item (`checkOpenURL`) |
 | `persona://tracks/<machine>/<space>/<session>` | the `space-conversations` extension opens an existing assistant conversation | only that extension; bounded ASCII path segments, no query, fragment or credentials; Health and arbitrary internal routes refused |
@@ -150,7 +150,7 @@ checks; none of them is ever written by the hub's link builder.
 - **iPhone**: one parser for the three inputs (a paired hub's web link, an app link, an older form) and one entry that
   every surface opens links with: chats, the Inbox (an item's source link and its Timeline), knowledge, to-dos, mail and
   extension pages, and links from outside the app. A page in the table opens natively; anything else opens in the web
-  card as before (#9928). The web sign-in page's `persona://browser-login` code, read by the Camera app, only says where to scan it (Settings › Devices › Scan Browser Sign-in Code, #10293); approving a browser happens only in that scanner.
+  card as before (#9928). The web sign-in page's `persona://browser-login` code, read by the Camera app, only says where to scan it (Settings › Advanced › Devices & Pairing › Devices › Scan Browser Sign-in Code, #10293); approving a browser happens only in that scanner.
 - **Web**: links to its own hub go through the router's own `parse` and open in place; app links and older forms in
   messages and cards open the same pages (#9930).
 - **Desktop**: the packaged app registers `persona://`. An app link's path is handed to the web app in the window,

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -13,9 +15,10 @@ import (
 
 func TestTodoViewRoutesKeepCloseoutAndAcceptanceSeparate(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
+		setTodosV2Enabled(t, e.s, false)
 		ctx := context.Background()
 		old := time.Now().UTC().Add(-2 * time.Hour)
-		for _, status := range []string{proto.CloseoutNotDone, proto.CloseoutDone} {
+		for _, status := range []string{string(proto.CloseoutNotDone), string(proto.CloseoutDone)} {
 			id := "closeout-" + status
 			if _, err := e.s.insertTodo(ctx, db.TodoRow{ID: id, Title: "Example " + status,
 				CreatedAt: old, UpdatedAt: old}); err != nil {
@@ -30,10 +33,10 @@ func TestTodoViewRoutesKeepCloseoutAndAcceptanceSeparate(t *testing.T) {
 			}
 		}
 		e.sessions("server",
-			proto.Session{SessionID: proto.CloseoutNotDone, State: proto.StateUnread, Status: proto.StatusIdle,
+			proto.Session{SessionID: string(proto.CloseoutNotDone), State: proto.StateUnread, Status: proto.StatusIdle,
 				StateSince: old, UpdatedAt: old, Work: &proto.WorkState{TurnAt: old,
 					Closeout: &proto.Closeout{Status: proto.CloseoutNotDone}}},
-			proto.Session{SessionID: proto.CloseoutDone, State: proto.StateUnread, Status: proto.StatusIdle,
+			proto.Session{SessionID: string(proto.CloseoutDone), State: proto.StateUnread, Status: proto.StatusIdle,
 				StateSince: old, UpdatedAt: old, Work: &proto.WorkState{TurnAt: old,
 					Closeout: &proto.Closeout{Status: proto.CloseoutDone}}})
 		read := func() map[string]listedTodo {

@@ -96,7 +96,7 @@ func newID() string {
 // to16k resamples mono PCM16 to 16 kHz (linear: enough for speech the service reads back).
 func to16k(pcm []byte, rate int) []byte {
 	if rate == 16000 || rate <= 0 {
-		return pcm
+		return pcm[:len(pcm)&^1]
 	}
 	n := len(pcm) / 2
 	in := make([]float64, n)
@@ -127,6 +127,9 @@ func trim(pcm []byte) []byte {
 	}
 	for b > a && !loud(b-1) {
 		b--
+	}
+	if a >= b {
+		return nil
 	}
 	return pcm[2*max(0, a-1600) : 2*min(n, b+1600)]
 }
@@ -237,7 +240,7 @@ func synthesize(c *client, m *meeting, voices map[string]string, out string) []b
 			body["voice"] = v
 		}
 		var pcm []byte
-		for try := 0; try < 3 && pcm == nil; try++ {
+		for try := 0; try < 3 && len(pcm) == 0; try++ {
 			st, b, h := c.do("POST", "/api/v1/extensions/voice/speak", body)
 			if st != http.StatusOK || len(b) < 16000 {
 				log.Printf("speak line %d: %d %s", i, st, string(b[:min(len(b), 200)]))
@@ -247,7 +250,7 @@ func synthesize(c *client, m *meeting, voices map[string]string, out string) []b
 			fmt.Sscan(h.Get("X-Persona-Audio-Rate"), &rate)
 			pcm = trim(to16k(b, rate))
 		}
-		if pcm == nil {
+		if len(pcm) == 0 {
 			fail("could not have line %d read aloud", i)
 		}
 		l.Start = float64(buf.Len()) / 32000
@@ -426,6 +429,7 @@ func run(c *client, m *meeting, pcm []byte, lang, role, kbDir, out string, keep 
 		}
 		fail("audio socket: %v (%d)", err, code)
 	}
+	defer ws.CloseNow()
 	ws.SetReadLimit(1 << 20)
 	send := func(v any) { b, _ := json.Marshal(v); ws.Write(ctx, websocket.MessageText, b) }
 	send(map[string]any{"type": "start", "at": 0.0, "timeline": timeline()})
@@ -459,7 +463,10 @@ func run(c *client, m *meeting, pcm []byte, lang, role, kbDir, out string, keep 
 			fmu.Unlock()
 			switch f["type"] {
 			case "ready":
-				ready <- f
+				select {
+				case ready <- f:
+				default:
+				}
 			case "line":
 				end, _ := f["end"].(float64)
 				log.Printf("line %v [%.1f-%.1f] +%.1fs %v", f["n"], f["start"], end, at-end, f["text"])
@@ -475,7 +482,10 @@ func run(c *client, m *meeting, pcm []byte, lang, role, kbDir, out string, keep 
 		fail("no ready frame in 30 s")
 	}
 	// Real time, as the phone sends it: 100 ms frames on a monotonic clock, an upload every 15 s with the timeline.
-	t0 = time.Now()
+	start := time.Now()
+	fmu.Lock()
+	t0 = start
+	fmu.Unlock()
 	const frameBytes = 3200
 	nextUpload := 15.0
 	for off, k := 0, 0; off < len(pcm); off, k = off+frameBytes, k+1 {
@@ -502,13 +512,16 @@ func run(c *client, m *meeting, pcm []byte, lang, role, kbDir, out string, keep 
 			nextUpload += 15
 			go upload(map[string]any{"duration": sec})
 		}
-		time.Sleep(time.Until(t0.Add(time.Duration(k+1) * 100 * time.Millisecond)))
+		time.Sleep(time.Until(start.Add(time.Duration(k+1) * 100 * time.Millisecond)))
 	}
 	send(map[string]any{"type": "end", "at": dur})
 	select {
 	case <-closed:
 	case <-time.After(30 * time.Second):
 		log.Print("the socket is still open 30 s after end")
+		cancel()
+		ws.CloseNow()
+		<-closed
 	}
 	completeAt := time.Now()
 	upload(map[string]any{"duration": dur, "complete": true, "ended_at": started.Add(time.Duration(dur * float64(time.Second))).Format(time.RFC3339)})

@@ -5,19 +5,9 @@ import PersonaWire
 
 extension APIClient {
     struct AccountsResponse: Decodable { var accounts: [MailAccount] }
-    struct MessagesResponse: Decodable {
-        var messages: [MailSummary]
-        var hasMore: Bool
-        enum CodingKeys: String, CodingKey { case messages; case hasMore = "has_more" }
-    }
     struct MessageResponse: Decodable { var message: MailMessage }
-    struct MailboxesResponse: Decodable { var mailboxes: [Mailbox] }
 
     func mailAccounts() async throws -> [MailAccount] { try await get("/api/v1/mail/accounts", as: AccountsResponse.self).accounts }
-    func mailMessages(account: String?, mailbox: String = "INBOX", beforeUID: UInt32? = nil, query: String = "") async throws -> MessagesResponse {
-        try await get("/api/v1/mail/messages", query: ["account_id": account ?? "", "mailbox": mailbox, "limit": "40",
-                                                         "before_uid": beforeUID.map { String($0) } ?? "", "q": query])
-    }
     func mailMessage(account: String, uid: UInt32, mailbox: String) async throws -> MailMessage {
         try await get("/api/v1/mail/messages/\(account)/\(uid)", query: ["mailbox": mailbox], as: MessageResponse.self).message
     }
@@ -185,7 +175,7 @@ struct MailDetailView: View {
         }
         .pageToolbar {
             ToolbarItemGroup(placement: .bottomBar) {
-                Button { askClaude = true } label: { Label("Ask Claude [Mail Views c931e0]", systemImage: Theme.Icon.ai) }
+                Button { askClaude = true } label: { Label("Ask Persona [Mail Views c931e0]", systemImage: Theme.Icon.ai) }
                 Spacer()
                 Button {
                     reply = ComposeDraft.reply(to: summary, message: message)
@@ -268,7 +258,7 @@ nonisolated enum MailText {
     }
 }
 
-/// New chat sheet with the first message filled in (used by mail's "Ask Claude").
+/// New chat sheet with the first message filled in (used by mail's "Ask Persona").
 struct NewChatPrefilled: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss

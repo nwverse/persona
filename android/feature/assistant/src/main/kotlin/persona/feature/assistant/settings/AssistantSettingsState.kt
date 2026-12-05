@@ -8,6 +8,7 @@ import persona.core.contracts.Machine
 import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantConfigUpdate
 import persona.core.contracts.api.AutoSupervisionMode
+import persona.core.contracts.api.OrchestrationPolicy
 import persona.core.contracts.api.StandingMemoryBytes
 import persona.core.contracts.api.AssistantManagement
 import persona.core.contracts.api.AssistantRefused
@@ -325,6 +326,40 @@ internal class AssistantSettingsState(
         if (!ok) set { copy(config = this.config?.copy(mainBackgroundFolded = !on)) }
     }
 
+    /** "Follow-up messages while replying" (#3278, #23266): moves at once, confirms echo, and rolls back on failure or mismatch. */
+    suspend fun setInterjectBackground(on: Boolean) {
+        val config = state.value.config ?: return
+        val was = config.interjectBackground ?: return
+        if (state.value.busy || was == on) return
+        val revision = configRevision
+        set { copy(config = config.copy(interjectBackground = on)) }
+        var confirmed = true
+        val ok = try {
+            perform(SettingsText(R.string.assistant_settings_save_failed), preferMessage = true) {
+                val updated = api.updateConfig(AssistantConfigUpdate(interjectBackground = on))
+                currentCoroutineContext().ensureActive()
+                if (revision != configRevision) return@perform
+                val ownerMatches = config.manager == null || updated.manager == config.manager
+                if (!ownerMatches || updated.interjectBackground != on) {
+                    confirmed = false
+                    return@perform
+                }
+                set { copy(config = updated) }
+            }
+        } catch (cancelled: CancellationException) {
+            if (revision == configRevision) set { copy(config = this.config?.copy(interjectBackground = was)) }
+            throw cancelled
+        }
+        if ((!ok || !confirmed) && revision == configRevision) {
+            set {
+                copy(
+                    config = this.config?.copy(interjectBackground = was),
+                    notice = if (ok && !confirmed) SettingsNotice(SettingsText(R.string.assistant_settings_follow_up_behavior_unconfirmed), error = true) else notice,
+                )
+            }
+        }
+    }
+
     /** Show scheduled task chats in Recent: bind one snapshot updater for the write and every later outcome. */
     suspend fun setRecentTaskChats(on: Boolean) = recentTaskChatsLock.withLock {
         val config = state.value.config ?: return@withLock
@@ -381,6 +416,17 @@ internal class AssistantSettingsState(
             set { copy(config = updated) }
         }
         if (!ok) set { copy(config = this.config?.copy(mainSupervisesOwnTasks = !on)) }
+    }
+
+    /** Task orchestration policy (#18766): confirmed by hub echo. */
+    suspend fun setOrchestrationPolicy(policy: OrchestrationPolicy) {
+        val config = state.value.config ?: return
+        val current = config.effectiveOrchestrationPolicy ?: return
+        if (state.value.busy || current == policy || policy !in OrchestrationPolicy.OPTIONS) return
+        confirmConfigUpdate(
+            AssistantConfigUpdate(orchestrationPolicy = policy),
+            SettingsText(R.string.assistant_settings_orchestration_policy_unconfirmed),
+        ) { it.effectiveOrchestrationPolicy == policy }
     }
 
     /** Automatic supervision messages (#16475): confirmed by hub echo; older hubs write the boolean switch. */

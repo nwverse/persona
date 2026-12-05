@@ -52,11 +52,21 @@ redrawn.
 | `copilot.svg` and `brand-copilot` | GitHub Copilot, agent mark | Simple Icons 16.36.0 `githubcopilot.svg` (CC0 for the file) | GitHub's logo usage terms |
 | `web/src/ui/brands/trae.svg`, `brand-trae`, `brand_trae.xml` | TRAE, agent mark | Simple Icons `trae.svg` (CC0) in official green (`trae-color.svg`, Lobe Icons; light/dark paired) | TRAE's trademark |
 | `web/src/ui/engines/orca.svg`, `OrcaGlyph` in `CodingAgentAvatar.swift`, `engine_orca*.xml` | Orca hosting-engine badge | `github.com/stablyai/orca` (`docs/site/public/docs/logo.svg`, MIT license below) | Orca's trademark |
+| `web/src/ui/engines/herdr.svg`, `HerdrGlyph` in `CodingAgentAvatar.swift` | herdr hosting-engine badge | `github.com/herdrdev/herdr` (`assets/logo.svg`, Apache-2.0 license notice below; viewBox cropped to the mark) | Herdr's trademark |
+| `web/src/ui/engines/herdr-core.svg`, `HerdrAppRamGlyph` in `CodingAgentAvatar.swift` | Herdr App hosting-engine badge | `github.com/herdrdev/herdr-app` (`assets/icons/herdr-ui-icon-clean.svg`, Apache-2.0 license notice below; ram path from `github.com/herdrdev/herdr`, monochrome cutout framing) | Herdr's trademark |
 | `web/src/ui/engines/paseo.svg`, `PaseoGlyph` in `CodingAgentAvatar.swift`, `engine_paseo*.xml` | Paseo hosting-engine badge | `github.com/getpaseo/paseo` (`assets/brand/marks/paseo-green.svg`, Apache-2.0 license notice below) | Paseo's trademark |
 | `web/src/ui/engines/t3code.svg`, `T3CodeGlyph` in `CodingAgentAvatar.swift`, `engine_t3code*.xml` | T3 Code hosting-engine badge | `github.com/pingdotgg/t3code` (`assets/prod/logo.svg`, MIT license below) | T3 Code's trademark |
+| `web/src/ui/engines/cindy.svg`, `CindyGlyph` in `CodingAgentAvatar.swift` | Cindy hosting-engine badge | `github.com/makecindy/cindy` (`apps/mobile/plugins/usage-widgets/Assets.xcassets/logo-cindy.imageset/logo-cindy.svg`, Apache-2.0 license notice below; viewBox cropped to the mark) | Cindy's trademark |
+| `web/src/ui/engines/tern.svg`, `TernGlyph` in `CodingAgentAvatar.swift` | Tern hosting-engine badge | `stencil.so/tern` (`tn-mark` inline SVG, no separate asset license text found; viewBox cropped to the mark) | Stencil / Tern's trademark |
 | `web/src/ui/brands/github.svg` | GitHub mark in the web client | Same file as `brand-github` | GitHub's logo usage terms |
 | `web/src/ui/brands/telegram.svg` | Telegram in the web client | Same file as `brand-telegram` | Telegram's trademark |
 | `os-*` | Ubuntu, Debian, Fedora, Red Hat, CentOS, Rocky Linux, AlmaLinux, Arch Linux, Alpine Linux, openSUSE, NixOS, Linux (Tux) | Simple Icons (CC0 for the files) | Debian CC-BY-SA-3.0, NixOS CC-BY-4.0, Rocky Linux CC-BY-SA-4.0; the others under each project's trademark policy |
+
+The HarmonyOS conversation uses the same Primer GitHub mark for links and the Figma, Google Drive, Linear and Notion marks from [Simple Icons 16.38.1](https://github.com/simple-icons/simple-icons/tree/16.38.1/icons) (CC0 for the files) as `reference_*.svg`. The marks identify links to their respective services. Its `agent_brand_*.svg` files are the same files as the web client's Claude, Codex, Gemini and OpenCode agent marks above.
+
+The HarmonyOS device directory identifies the signing-in browser with the single-color Google Chrome, Firefox and Safari marks from Simple Icons 16.38.1 (`googlechrome.svg`, `firefoxbrowser.svg`, `safari.svg`; CC0 for the files), used under each owner's trademark terms. Microsoft Edge is no longer in Simple Icons and is shown with a generic glyph.
+
+The Apple, Android and Windows system glyphs come from [Bootstrap Icons 1.13.1](https://github.com/twbs/icons/tree/v1.13.1). The Linux distribution marks are shared with the iOS app. The HAP includes attribution and the Bootstrap Icons license in `rawfile/device-mark-notices.txt`.
 
 ## Lobe Icons
 
@@ -253,9 +263,9 @@ beside it.
 ## KaTeX, Mermaid and Phosphor Icons
 
 The apps draw formulas and diagrams offline with copies of KaTeX 0.16.22 (`katex.min.js`, `katex.min.css`) and Mermaid
-12.3.0 (`mermaid.min.js`) in `apple/Persona/Resources/Render` and `android/core/designsystem/src/main/assets/render`
-(the same files), each with its license beside it (`KaTeX-LICENSE.txt`, `mermaid-LICENSE.txt`). The web client takes
-the npm packages instead (see "Web client").
+12.3.0 (`mermaid.min.js`) in `apple/Persona/Resources/Render`, `android/core/designsystem/src/main/assets/render`, and
+`harmony/entry/src/main/resources/rawfile/render` (the same files), each with its license beside it (`KaTeX-LICENSE.txt`,
+`mermaid-LICENSE.txt`). The web client takes the npm packages instead (see "Web client").
 
 `mermaid.min.js` is Mermaid's own bundle and carries its dependencies, among them DOMPurify, used under Apache-2.0, and
 elkjs, used under EPL-2.0 (source at https://github.com/kieler/elkjs). The web client's generated notices list the same
@@ -661,4 +671,4 @@ governing permissions and limitations under the License.
 
 ## Orca and T3 Code
 
-The hosting-engine badge vector shapes derived from Orca (`github.com/stablyai/orca`) and T3 Code (`github.com/pingdotgg/t3code`) are used under the MIT License (same terms as "Lobe Icons" above). Paseo (`github.com/getpaseo/paseo`) artwork is used under the Apache License, Version 2.0 (terms under "cindy" above).
+The hosting-engine badge vector shapes derived from Orca (`github.com/stablyai/orca`) and T3 Code (`github.com/pingdotgg/t3code`) are used under the MIT License (same terms as "Lobe Icons" above). Paseo (`github.com/getpaseo/paseo`), herdr (`github.com/herdrdev/herdr`), Herdr App (`github.com/herdrdev/herdr-app`), and Cindy (`github.com/makecindy/cindy`) artwork are used under the Apache License, Version 2.0 (terms under "cindy" above). Tern (`stencil.so/tern`) artwork remains subject to Stencil's trademark terms.

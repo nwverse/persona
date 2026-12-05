@@ -36,8 +36,6 @@ vi.mock("../assistant/Tasks", () => ({
   QuickResultCard: () => null,
   RouteChip: () => null,
   AssistantActionBar: () => null,
-  TaskDock: () => null,
-  TaskQuestions: () => null,
 }));
 
 const store = await import("../../lib/store");
@@ -181,6 +179,50 @@ describe("ChatView empty-response guard while waiting for user input", () => {
     await settle(100);
     await act(async () => { await vi.dynamicImportSettled(); });
 
+    expect(noReply()).toBe(true);
+    expect(retryButton()).toBeDefined();
+  });
+
+  it("suppresses No response returned and Retry and shows NotLivePill when /items returns a partial durable fallback", async () => {
+    let returnPartial = true;
+    hub = new SyncHub(makeCase({ state: "idle", status: "idle", pending_interactions: 0 }, [], true), "a");
+    const origPush = hub.push.bind(hub);
+    hub.push = (frame) => origPush(returnPartial && frame.type === "items" ? { ...frame, partial: true, fallback: true } : frame);
+    FakeSocket.hub = hub;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await hub.fetch(input, init);
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (returnPartial && url.includes("/items?") && res.ok) {
+        const body = await res.json();
+        return new Response(JSON.stringify({ ...body, partial: true, fallback: true }), {
+          status: res.status,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return res;
+    });
+    store.connect();
+    await settle();
+    root = createRoot(host);
+    await act(async () => root.render(<ChatView mid={MID} sid={SID} assistant />));
+    await settle(100);
+    await act(async () => { await vi.dynamicImportSettled(); });
+
+    // Even though the session is idle with no answer text yet, a partial fallback snapshot must
+    // surface NotLivePill and suppress the misleading "No response returned / Retry" fallback.
+    expect(noReply()).toBe(false);
+    expect(retryButton()).toBeUndefined();
+    const notLivePill = host.querySelector('[data-testid="chat-not-live"]');
+    expect(notLivePill).not.toBeNull();
+
+    // Once the live source recovers and Reload returns a complete (non-partial) page, NotLivePill clears.
+    returnPartial = false;
+    const reloadBtn = notLivePill!.querySelector("button")!;
+    await act(async () => { reloadBtn.click(); });
+    await settle(100);
+    await act(async () => { await vi.dynamicImportSettled(); });
+
+    expect(host.querySelector('[data-testid="chat-not-live"]')).toBeNull();
     expect(noReply()).toBe(true);
     expect(retryButton()).toBeDefined();
   });

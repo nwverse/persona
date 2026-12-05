@@ -5,13 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/db"
@@ -202,9 +206,22 @@ func TestCallCodesErrorsForTheHub(t *testing.T) {
 		t.Fatalf("offline, from the manager itself: %v", err)
 	}
 	// What may have reached the node (its connection dropped with the call out, the time ran out) is coded apart
-	// from what never left.
-	for err, code := range map[error]string{rpc.ErrDropped: devicewire.CodeNodeClosed, context.DeadlineExceeded: devicewire.CodeDeadline,
-		context.Canceled: devicewire.CodeNodeClosed, rpc.ErrClosed: devicewire.CodeMachineOffline} {
+	// from what never left (offline or reconnecting).
+	for err, code := range map[error]string{
+		rpc.ErrDropped:           devicewire.CodeNodeClosed,
+		context.DeadlineExceeded: devicewire.CodeDeadline,
+		context.Canceled:         devicewire.CodeNodeClosed,
+		rpc.ErrClosed:            devicewire.CodeMachineOffline,
+		rpc.ErrSuspended:         devicewire.CodeNodeReconnecting,
+		apierr.ErrReconnecting:   devicewire.CodeNodeReconnecting,
+		reconnectingNotSent(context.DeadlineExceeded): devicewire.CodeNodeReconnecting,
+		io.EOF:        devicewire.CodeNodeClosed,
+		net.ErrClosed: devicewire.CodeNodeClosed,
+		syscall.EPIPE: devicewire.CodeNodeClosed,
+		websocket.CloseError{Code: websocket.StatusAbnormalClosure, Reason: "dropped"}: devicewire.CodeNodeClosed,
+		rpc.NotSent(io.EOF):        devicewire.CodeMachineOffline,
+		rpc.NotSent(net.ErrClosed): devicewire.CodeMachineOffline,
+	} {
 		if !errors.As(wireError(fmt.Errorf("box: %w", err)), &re) || re.Code != code {
 			t.Fatalf("%v coded %v, want %s", err, wireError(err), code)
 		}
@@ -554,6 +571,38 @@ func TestNothingOfTheManagersOnAnotherManagersMachine(t *testing.T) {
 	if got := mine.seen("launchers.managed"); len(got) != 1 || !strings.Contains(got[0], "MY KEY") ||
 		!strings.Contains(strings.Join(mine.seen("node.configure"), ""), "MINE") {
 		t.Fatalf("its own machine: %v", mine.seen(""))
+	}
+}
+
+// A BusUp rehook must not skip the node configuration when devices.connected answers CodeNoDevice: the same node that
+// was configured with this manager's id on its initial connection is told, on the rehook, that the machine is another
+// manager's now (manager_id null) instead of keeping the stale manager id.
+func TestBusUpRehookClearsManagerIDWhenTheHubSaysAnotherManagers(t *testing.T) {
+	d := newTestDevices(t)
+	d.opts.ManagerID = "manager-a"
+	f := d.host()
+	n := &testNode{}
+	connectedMachine(t, d, "box", n)
+	configs := n.seen("node.configure")
+	if len(configs) == 0 || !strings.Contains(configs[0], `"manager_id":"manager-a"`) {
+		t.Fatalf("initial configuration did not attest this manager: %v", configs)
+	}
+
+	f.mu.Lock()
+	f.theirs = map[string]bool{"box": true}
+	connectedBefore := len(f.connected)
+	f.mu.Unlock()
+	configuredBefore := len(n.seen("node.configure"))
+	d.BusUp()
+	eventually(t, 3*time.Second, "the rehook after devices.connected refused the machine", func() bool {
+		configs := n.seen("node.configure")
+		return len(configs) > configuredBefore && strings.Contains(configs[len(configs)-1], `"manager_id":null`)
+	})
+	f.mu.Lock()
+	connected := len(f.connected)
+	f.mu.Unlock()
+	if connected != connectedBefore+1 {
+		t.Fatalf("rehook made %d devices.connected calls, want 1", connected-connectedBefore)
 	}
 }
 

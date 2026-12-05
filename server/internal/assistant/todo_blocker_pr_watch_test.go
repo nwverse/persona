@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -13,7 +15,6 @@ import (
 func TestTodoBlockerPRWatchDoesNotWaitForForge(t *testing.T) {
 	st := newMemBlockerStore()
 	s, _ := newQuietServiceOn(t, st)
-	setBlockersTodosV2Flag(t, s, true, false)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	const slowPR, fastPR = "https://github.com/example/repo/pull/103", "https://github.com/example/repo/pull/104"
@@ -22,7 +23,7 @@ func TestTodoBlockerPRWatchDoesNotWaitForForge(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.AddTodoBlocker(ctx, item.ID, todoBlockerKindExternalPR, pr, ""); err != nil {
+		if _, err := s.AddTodoBlocker(ctx, item.ID, todoBlockerKindPRMerged, pr, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -36,7 +37,7 @@ func TestTodoBlockerPRWatchDoesNotWaitForForge(t *testing.T) {
 				return todoBlockerPRFact{}, false
 			}
 		}
-		return todoBlockerPRFact{URL: ref, State: "merged"}, true
+		return todoBlockerPRFact{URL: ref, State: "merged", CheckedAt: time.Now()}, true
 	})
 	go func() {
 		s.superviseWatch(ctx, time.Now())
@@ -63,14 +64,13 @@ func TestTodoBlockerPRWatchDoesNotWaitForForge(t *testing.T) {
 func TestTodoBlockerReconcilePostgresConcurrentObservationsWakeOnce(t *testing.T) {
 	st := todoTestDB(t)
 	s, _ := newQuietServiceOn(t, st)
-	setBlockersTodosV2Flag(t, s, true, false)
 	ctx := t.Context()
 	const pr = "https://github.com/example/repo/pull/105"
 	todo, err := s.createTodo(ctx, "Wait for upstream", "", "conv1", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	row, err := s.AddTodoBlocker(ctx, todo.ID, todoBlockerKindExternalPR, pr, "")
+	row, err := s.AddTodoBlocker(ctx, todo.ID, todoBlockerKindPRMerged, pr, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +79,7 @@ func TestTodoBlockerReconcilePostgresConcurrentObservationsWakeOnce(t *testing.T
 	var observers sync.WaitGroup
 	for range 8 {
 		observers.Go(func() {
-			sum, err := s.reconcileTodoBlockersForPR(ctx, TodoPRStatus{URL: pr, State: "merged"})
+			sum, err := s.reconcileTodoBlockersForPR(ctx, TodoPRStatus{URL: pr, State: "merged", CheckedAt: time.Now()})
 			if err != nil {
 				t.Error(err)
 			}
@@ -88,21 +88,20 @@ func TestTodoBlockerReconcilePostgresConcurrentObservationsWakeOnce(t *testing.T
 	}
 	observers.Wait()
 	got, err := st.ListTodoBlockersByTodo(ctx, todo.ID)
-	if err != nil || len(got) != 1 || got[0].ID != row.ID || got[0].State != db.TodoBlockerStateResolved || resolved.Load() != 1 || wakes.Load() != 1 {
+	if err != nil || len(got) != 1 || got[0].ID != row.ID || got[0].State != db.TodoBlockerStateSatisfied || resolved.Load() != 1 || wakes.Load() != 1 {
 		t.Fatalf("expected one committed resolution and one wake: rows=%+v resolved=%d wakes=%d err=%v", got, resolved.Load(), wakes.Load(), err)
 	}
 }
 
-func TestTodoBlockerNewWaitIgnoresEarlierClosedObservationPostgres(t *testing.T) {
+func TestTodoBlockerNewWaitIgnoresEarlierMergeObservationPostgres(t *testing.T) {
 	ctx := t.Context()
 	st := todoTestDB(t)
 	s, _ := newQuietServiceTimed(t, st, heldSuperviseTimings())
-	setBlockersTodosV2Flag(t, s, true, false)
 	item := createRequestAndPiece(t, s, "conv1", "Wait for a fresh close", "", "", nil)
 	const pr = "https://github.com/example/app/pull/104"
 	add := func() *db.TodoBlockerRow {
 		t.Helper()
-		row, err := s.AddTodoBlocker(ctx, item.ID, todoBlockerKindExternalPR, pr, "")
+		row, err := s.AddTodoBlocker(ctx, item.ID, todoBlockerKindPRMerged, pr, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -116,13 +115,11 @@ func TestTodoBlockerNewWaitIgnoresEarlierClosedObservationPostgres(t *testing.T)
 		}
 	}
 	first := add()
-	observe("closed", first.CreatedAt.Add(-time.Microsecond), 0)
-	observe("open", first.CreatedAt.Add(2*time.Microsecond), 0)
-	observe("closed", first.CreatedAt.Add(time.Microsecond), 0) // arrives later with an older source time
-	observe("closed", first.CreatedAt.Add(3*time.Microsecond), 1)
-	second := add()
-	observe("closed", second.UpdatedAt.Add(-time.Microsecond), 0)
-	observe("merged", first.CreatedAt.Add(-time.Second), 1)
-	add()
-	observe("open", time.Now(), 1) // a late mutable observation cannot replace known merged evidence
+	observe("merged", first.CreatedAt.Add(-time.Microsecond), 0)
+	observe("closed", first.CreatedAt.Add(time.Microsecond), 0)
+	observe("merged", first.CreatedAt.Add(2*time.Microsecond), 1)
+	if _, err := s.finishExplicitBlocker(ctx, first.TodoID, first.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	observe("open", first.CreatedAt.Add(3*time.Microsecond), 0)
 }

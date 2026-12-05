@@ -10,7 +10,7 @@ import { LegacyExtensionUI } from "../settings/ExtensionView";
 import { NativeExtensionUI } from "../settings/NativeExtensionUI";
 import { ExtensionNavPage } from "./ExtensionSlots";
 
-vi.mock("../../lib/extension-slots", () => ({ useExtensionPlace: () => undefined, useExtensionSlot: () => [] }));
+vi.mock("../../lib/extension-slots", () => ({ useExtensionPlaceLookup: () => () => undefined, useExtensionSlot: () => [] }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -81,9 +81,29 @@ afterEach(() => {
 });
 
 describe("opening a page for an extension awaiting setup", () => {
-  it("explains the default installation's missing settings and opens that same copy", async () => {
+  it("explains the selected assistant installation's missing settings and opens that same copy", async () => {
     setRosterDefault("home");
     chooseManager("work");
+    await openPage();
+    expect(host.textContent).toContain("Work account credential");
+    expect(host.textContent).not.toContain("Calendar token");
+    expect(host.textContent).not.toContain(t("settings-extensionview.draw_failed"));
+    expect(drawRequests()).toHaveLength(1);
+    expect(drawRequests()[0].manager).toBe("work");
+    expect(detailRequests()).toHaveLength(1);
+    expect(detailRequests()[0].manager).toBe("work");
+    const control = settingsControl();
+    expect(control).toBeDefined();
+    await act(async () => control!.click());
+    expect(location.pathname).toBe("/settings");
+    const query = new URLSearchParams(location.search);
+    expect(query.get("tab")).toBe("integrations");
+    expect(query.get("integration")).toBe(`ext:${extension}@work`);
+    expect(query.get("manager")).toBe("work");
+  });
+
+  it("explains the default installation's missing settings and opens that same copy when default is selected", async () => {
+    setRosterDefault("home");
     await openPage();
     expect(host.textContent).toContain("Calendar token");
     expect(host.textContent).toContain("Notes folder");
@@ -91,14 +111,15 @@ describe("opening a page for an extension awaiting setup", () => {
     expect(host.textContent).not.toContain(t("settings-extensionview.draw_failed"));
     expect(drawRequests()).toHaveLength(1);
     expect(detailRequests()).toHaveLength(1);
-    expect(detailRequests()[0].manager).not.toBe("work");
+    expect(detailRequests()[0].manager).toBe("home");
     const control = settingsControl();
     expect(control).toBeDefined();
     await act(async () => control!.click());
     expect(location.pathname).toBe("/settings");
     const query = new URLSearchParams(location.search);
-    expect(query.get("tab")).toBe("extensions");
-    expect(query.get("extension")).toBe(`${extension}@home`);
+    expect(query.get("tab")).toBe("integrations");
+    expect(query.get("integration")).toBe(`ext:${extension}@home`);
+    expect(query.get("manager")).toBe("home");
   });
 
   it("opens a healthy page directly, with no installation lookup", async () => {
@@ -190,12 +211,14 @@ describe("opening a page for an extension awaiting setup", () => {
     { name: "different extension", status: 200, body: { ...required, id: "another" } },
     { name: "different installation owner", status: 200, body: { ...required, manager: "work" } },
     { name: "running installation with a missing page", status: 200, body: { ...required, status: "running" } },
-  ])("keeps the page error for a $name", async ({ status, body }) => {
+  ])("shows the unavailable-page empty state for a $name", async ({ status, body }) => {
     detail = { status, body };
     setRosterDefault("home");
     await openPage();
     expect(detailRequests()).toHaveLength(1);
-    expect(host.textContent).toContain(t("settings-extensionview.draw_failed"));
+    expect(host.textContent).toContain(t("extensions-extensionslots.page_unavailable"));
+    expect(host.textContent).toContain(t("extensions-extensionslots.back_to_main"));
+    expect(host.textContent).not.toContain(t("settings-extensionview.draw_failed"));
     expect(settingsControl()).toBeUndefined();
     expect(host.textContent).not.toContain("Calendar token");
   });

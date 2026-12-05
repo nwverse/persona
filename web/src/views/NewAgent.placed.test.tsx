@@ -1,7 +1,5 @@
 // @vitest-environment jsdom
-// "New agent" opened on a place (a project's + in By project, a space's or a board card's New agent, #13523): the
-// computer and the folder are filled in, so with a fine pointer the caret is in the first message, ready for it; on a
-// touch screen the sheet keeps the keyboard down, and an opening on no place leaves the focus where the sheet puts it.
+// Every New agent opening puts the caret in the task prompt, with or without a preset and on fine or coarse pointers.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -32,6 +30,10 @@ async function open(preset: NewAgentPreset | null) {
   await act(async () => { await vi.advanceTimersByTimeAsync(0); });
 }
 
+// Advanced options are a fold (DisclosureHeader) whose fields mount when it opens; a click on it moves no focus here
+const advancedHeader = () => host.querySelector<HTMLButtonElement>('[data-testid="new-agent-advanced"] > button[aria-expanded]')!;
+const openAdvanced = () => { if (advancedHeader().getAttribute("aria-expanded") === "false") act(() => advancedHeader().click()); };
+
 beforeEach(() => {
   vi.useFakeTimers();
   state.machines = [{ id: "laptop", name: "Laptop", online: true }, { id: "server", name: "Server", online: true }];
@@ -59,6 +61,7 @@ afterEach(() => {
 describe("New agent opened on a place (#13523)", () => {
   it("fills in the computer and the folder and puts the caret in the first message", async () => {
     await open({ machineId: "server", cwd: "/srv/site" });
+    openAdvanced();
     expect(folderField().value).toBe("/srv/site");
     // the computer picked is the one drawn chosen
     const chip = (name: string) => [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes(name))!;
@@ -67,17 +70,41 @@ describe("New agent opened on a place (#13523)", () => {
     expect(document.activeElement).toBe(firstMessage());
   });
 
-  it("leaves the keyboard down on a touch screen", async () => {
+  it("focuses the task on a touch screen too", async () => {
     state.fine = false;
     await open({ machineId: "server", cwd: "/srv/site" });
+    openAdvanced();
     expect(folderField().value).toBe("/srv/site");
-    expect(document.activeElement).not.toBe(firstMessage());
+    expect(document.activeElement).toBe(firstMessage());
   });
 
-  it("leaves the caret alone when it opens on no place", async () => {
+  it("focuses the task when it opens on no place", async () => {
     await open(null);
-    expect(document.activeElement).not.toBe(firstMessage());
+    expect(document.activeElement).toBe(firstMessage());
     await open({ prompt: "Summarize the notes" });
-    expect(document.activeElement).not.toBe(firstMessage());
+    expect(document.activeElement).toBe(firstMessage());
+  });
+
+  it("resets Advanced options when reopened during the close animation", async () => {
+    await open(null);
+    const details = host.querySelector<HTMLElement>('[data-testid="new-agent-advanced"]')!;
+    act(() => advancedHeader().click());
+    expect(advancedHeader().getAttribute("aria-expanded")).toBe("true");
+    const animate = Object.getOwnPropertyDescriptor(Element.prototype, "animate");
+    Object.defineProperty(Element.prototype, "animate", {
+      configurable: true,
+      value: () => ({ finished: new Promise(() => {}), cancel: () => {} }),
+    });
+    try {
+      act(() => root.render(<NewAgent open={false} onClose={() => {}} />));
+      expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+      expect(details.isConnected).toBe(true);
+      await open(null);
+      expect(advancedHeader().getAttribute("aria-expanded")).toBe("false");
+      expect(document.activeElement).toBe(firstMessage());
+    } finally {
+      if (animate) Object.defineProperty(Element.prototype, "animate", animate);
+      else Reflect.deleteProperty(Element.prototype, "animate");
+    }
   });
 });

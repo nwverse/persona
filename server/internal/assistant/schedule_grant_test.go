@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -25,6 +26,7 @@ type grantFixture struct {
 	f     *fakeHub
 	mu    sync.Mutex
 	items []proto.Item
+	plans int // task_plan calls so far: each after the first is a task of its own (see plan)
 }
 
 func newGrantFixture(t *testing.T, tasks ...Task) *grantFixture {
@@ -109,7 +111,14 @@ func numberItems(items []proto.Item) {
 // and what the tool said.
 func (g *grantFixture) plan(machine, session, cwd string, extra ...map[string]any) (string, string) {
 	g.t.Helper()
-	task := map[string]any{"title": "Update dependencies", "prompt": "Update and open a PR", "role": "worker",
+	// Each plan is its own task: the same title in the same repository while an earlier one still runs is that task
+	// again (#20861), which is not what these rounds are about.
+	g.plans++
+	title := "Update dependencies"
+	if g.plans > 1 {
+		title = fmt.Sprintf("Update dependencies (%d)", g.plans)
+	}
+	task := map[string]any{"title": title, "prompt": "Update and open a PR", "role": "worker",
 		"machine": "box", "cwd": cwd, "permission": "bypassPermissions", "why": "the repository is on box", "schedule": "other",
 		"schedule_title": "Forged", "schedule_basis": "forged"}
 	for _, e := range extra {
@@ -190,30 +199,31 @@ func TestScheduledRoundStartsTheKindItsOwnerGranted(t *testing.T) {
 	}
 }
 
-// With the opt-in guide, a granted round gets its planning steps inline. File reads
+// With the work guide on, a granted round gets its planning steps inline. File reads
 // or a native skill call still require the owner's Start, even for a covered kind.
 func TestWorkGuideScheduledGrant(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		enabled   bool
-		tool      string
-		automatic bool
+		name       string
+		guide      *bool
+		tool       string
+		wantInline bool
+		automatic  bool
 	}{
-		{"default", false, "ToolSearch", true},
-		{"enabled", true, "ToolSearch", true},
-		{"native skill read", true, "Skill", false},
-		{"reference file read", true, "Read", false},
+		{"default", nil, "ToolSearch", true, true},
+		{"opted out", ptr(false), "ToolSearch", false, true},
+		{"native skill read", nil, "Skill", true, false},
+		{"reference file read", nil, "Read", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := newGrantFixture(t, granted(depsTask()))
-			setSettings(t, g.s, func(v *Settings) { v.WorkGuide = ptr(tc.enabled) })
+			setSettings(t, g.s, func(v *Settings) { v.WorkGuide = tc.guide })
 			machine, session := g.round("deps", nil, toolUse(tc.tool), toolResult())
 			if !g.s.cleanRoundSession(session) {
 				t.Fatal("expected the scheduler to start a separate granted round")
 			}
 			const inline = "Leave user_requested false"
 			round := g.s.Context(t.Context(), ContextParams{SessionID: session})
-			if strings.Contains(round.Text, inline) != tc.enabled {
+			if strings.Contains(round.Text, inline) != tc.wantInline {
 				t.Fatalf("unexpected scheduled instructions: %q", round.Text)
 			}
 			if other := g.s.Context(t.Context(), ContextParams{SessionID: "ordinary-chat"}); strings.Contains(other.Text, inline) {
@@ -348,9 +358,13 @@ func TestScheduledRoundThatReadOutsideContentWaits(t *testing.T) {
 		extra   []proto.Item
 		noOffer bool
 	}{
-		"web page":   {task: granted(depsTask()), extra: []proto.Item{toolUse("WebFetch"), toolResult()}},
-		"mail":       {task: granted(depsTask()), extra: []proto.Item{toolUse("mcp__persona__mail_search"), toolResult()}},
-		"inbox":      {task: granted(depsTask()), extra: []proto.Item{toolUse("mcp__persona__inbox_list"), toolResult()}},
+		"web page":  {task: granted(depsTask()), extra: []proto.Item{toolUse("WebFetch"), toolResult()}},
+		"mail":      {task: granted(depsTask()), extra: []proto.Item{toolUse("mcp__persona__mail_search"), toolResult()}},
+		"inbox":     {task: granted(depsTask()), extra: []proto.Item{toolUse("mcp__persona__inbox_list"), toolResult()}},
+		"todo list": {task: granted(depsTask()), extra: []proto.Item{toolUse("mcp__persona__todo_list"), toolResult()}},
+		"todo create": {task: granted(depsTask()), extra: []proto.Item{
+			toolUse("mcp__persona__todo_create"), toolResult(),
+		}},
 		"shell":      {task: granted(depsTask()), extra: []proto.Item{toolUse("Bash"), toolResult()}},
 		"agent read": {task: granted(depsTask()), extra: []proto.Item{toolUse("mcp__persona__agent_read"), toolResult()}},
 		"a picture":  {task: granted(depsTask()), extra: []proto.Item{{Role: "user", Kind: proto.KindImage}}},

@@ -26,11 +26,11 @@ if [ "$lane" = all ] || [ "$lane" = build ]; then
   ci_run 'Builds without each module' 900 bash -c 'cd server && for m in internal/modules/*/module.json; do id="$(basename "$(dirname "$m")")" && t="persona_without_${id//-/_}" && go build -tags "$t" ./... && go test -tags "$t" -count=1 -timeout=4m ./internal/modules/all/... ./internal/archguard/... || exit 1; done'
   ci_run 'Extension schema and SDK bundle' 300 bash -c 'python3 scripts/test/test_extension_schema.py && python3 scripts/test/test_module_schema.py && python3 scripts/test/test_sdk_bundle.py'
   ci_run 'Go SDK tests' 300 bash -c 'cd sdk/go && go test -count=1 -timeout=4m ./...'
-  # A feature added to Persona Core without changing Core (docs/extensions/core-only-features.md, #16244): the sample
-  # extension's own tests, then the document's steps on a persona_core_only hub with a disposable Postgres: absent,
-  # installed (flag, navigation entry, route, stored value), switched off (entry points gone, stored file unchanged),
-  # on again and uninstalled (entry points gone, data directory explicitly deleted).
-  ci_run 'Sample extension tests' 300 bash -c 'test -z "$(gofmt -l sdk/examples)" && cd sdk/examples/quicknotes && go vet ./... && go test -count=1 -timeout=4m ./...'
+  # The sample extensions' own tests: gofmt over every sample, then go vet and go test in each sample module
+  # (quicknotes: a page/route/flag sample; reminders: scheduled jobs and a switchable alert category, #13402).
+  ci_run 'Sample extension tests' 300 bash -c 'test -z "$(gofmt -l sdk/examples)" && for d in quicknotes reminders; do (cd "sdk/examples/$d" && go vet ./... && go test -count=1 -timeout=4m ./...) || exit 1; done'
+  # The Quick notes sample on a persona_core_only hub with a disposable Postgres: absent, installed (flag, navigation
+  # entry, route, stored value), switched off (entry points gone, stored file unchanged), on again and uninstalled.
   ci_run 'Core-only sample extension' 900 python3 scripts/ci/core-sample.py
 fi
 if [ "$lane" = build ]; then exit 0; fi
@@ -44,7 +44,7 @@ if [ "$lane" = build ]; then exit 0; fi
 # internal/node's test binaries, about two minutes each on a hosted runner, for tests those lanes already ran in full.
 if [ "$lane" = all ] || [ "$lane" = node ]; then
   if [ -d server/internal/modules/office ]; then
-    ci_run 'Builds without the node modules' 900 bash -c 'cd server && go build -tags persona_core_only ./... && GOOS=windows go build -tags persona_core_only ./cmd/persona-node ./cmd/personad && for t in persona_without_office persona_without_screen_share persona_without_phone_extra; do GOOS=windows go build -tags "$t" ./cmd/persona-node ./cmd/personad && go test -tags "$t" -count=1 -timeout=6m ./internal/nodecmd/commandport/... ./internal/node/screenport/... ./internal/node/iphoneport/... ./cmd/persona-node/... && go test -tags "$t" -count=1 -timeout=8m -run "Builtin|IPhone|PortDial|Link" ./internal/node/ || exit 1; done'
+    ci_run 'Builds without the node modules' 900 bash -c 'cd server && go build -tags persona_core_only ./... && GOOS=windows go build -tags persona_core_only ./cmd/persona-node ./cmd/personad && for t in persona_without_office persona_without_screen_share persona_without_phone_extra persona_without_engines_extra; do GOOS=windows go build -tags "$t" ./cmd/persona-node ./cmd/personad && go test -tags "$t" -count=1 -timeout=6m ./internal/nodecmd/commandport/... ./internal/node/screenport/... ./internal/node/iphoneport/... ./internal/node/engineport/... ./cmd/persona-node/... && go test -tags "$t" -count=1 -timeout=8m -run "Builtin|IPhone|PortDial|Link|EnginesExtra" ./internal/node/ || exit 1; done'
   fi
   # Persona Core without its feature modules (docs/architecture/core-and-modules.md "The switch"): the core builds, and
   # the module list, the kernel and the assistant's tests of the briefing's paths (they skip what needs the module and
@@ -113,7 +113,7 @@ trap cleanup EXIT
 ci_run 'Postgres 18 fixture' 180 docker run --detach --name "$container" \
   -e POSTGRES_USER=persona -e POSTGRES_PASSWORD=ci-only -e POSTGRES_DB=persona_test \
   -p 127.0.0.1::5432 postgres:18-alpine \
-  -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+  -c max_connections=500 -c fsync=off -c synchronous_commit=off -c full_page_writes=off
 ci_run 'Postgres readiness' 90 python3 scripts/ci/postgres.py "$container" "$fixture/database.json"
 if [ "$lane" = all ] || [ "$lane" = node ] || [ "$lane" = core-node ]; then
   # The real-browser package has its own hosted runner, without build or other-package contention.

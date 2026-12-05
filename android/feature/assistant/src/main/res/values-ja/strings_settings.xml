@@ -161,6 +161,13 @@
     <string name="assistant_settings_quiet_caption">メインチャットが送り出したタスクはライブアクティビティ、プッシュ、バッジに出ません。完了・回答待ち・エラーのときは Persona がメインチャットで知らせます。これから送るタスクにだけ適用されます。</string>
     <string name="assistant_settings_background_folded">バックグラウンドのラウンドを折りたたむ</string>
     <string name="assistant_settings_background_folded_caption">メインチャットとリーダー会話で、別の会話・定期タスク・フォローアップが始めたラウンドを1行にまとめ、開くと全体を表示します。質問や通知をしたラウンドはそのまま表示します。</string>
+    <string name="assistant_settings_follow_up_behavior">返信中の新しいメッセージ</string>
+    <string name="assistant_settings_follow_up_behavior_queue">順番待ち（既定）</string>
+    <string name="assistant_settings_follow_up_behavior_queue_subtitle">現在の返信が終わるまで待ってから処理します</string>
+    <string name="assistant_settings_follow_up_behavior_immediate">すぐ送信</string>
+    <string name="assistant_settings_follow_up_behavior_immediate_subtitle">対応している場合は現在の返信へそのまま送ります</string>
+    <string name="assistant_settings_follow_up_behavior_caption">Persona が返信している間に新しいメッセージを送ったときの動作を選びます。待機中のメッセージはキューからいつでも今すぐ送信できます。</string>
+    <string name="assistant_settings_follow_up_behavior_unconfirmed">返信中の新しいメッセージの設定を確認できませんでした。再読み込みしてからもう一度お試しください。</string>
     <string name="assistant_settings_recent_task_chats_title">サイドバーの「最近」</string>
     <string name="assistant_settings_recent_task_chats">定期タスクのチャットを表示</string>
     <string name="assistant_settings_recent_task_chats_caption">定期タスクとバックグラウンド監督が始めたチャットも、時間順にサイドバーの「最近」に並びます。すべてのデバイスに反映されます。</string>
@@ -205,4 +212,9 @@
     <string name="assistant_settings_memory_dreaming_hint">個人用コンピューターのメインチャットが待機中のときに、継続的な好みや訂正内容を編集可能なメモリノートにまとめます。</string>
     <string name="assistant_settings_memory_dreaming_footer">既定ではオフです。「情報処理」モデルを使って1日最大1回実行し、メインチャットであなたが最近入力した文章のみを対象にします（ヘルスケア、ほかのチャット、ツール出力は対象外です）。作成されたメモリはいつでもここで編集・削除できます。</string>
     <string name="assistant_settings_memory_dreaming_unconfirmed">ハブがメモリ整理の設定を確認できませんでした。再読み込みしてからもう一度お試しください。</string>
+    <string name="assistant_settings_orchestration_policy">タスク編成スタイル</string>
+    <string name="assistant_settings_orchestration_policy_caption">安全・承認ガードレールを維持したまま細かい手順を原則へ簡素化し、完了後に未着手タスクを提示します。高性能モデル向けです。</string>
+    <string name="assistant_settings_orchestration_policy_guided">ガイド付き（既定）</string>
+    <string name="assistant_settings_orchestration_policy_model_led">原則ベース</string>
+    <string name="assistant_settings_orchestration_policy_unconfirmed">タスク編成スタイルの設定を確認できませんでした。再読み込みして再試行してください。</string>
 </resources>

@@ -41,8 +41,20 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 	listed := map[string]proto.Interaction{}
 	lang := s.commandInputLang(p.Interactions)
 	for _, ix := range p.Interactions {
-		// Display-copy identity is manager-owned at every node-controlled ingress.
-		ix.MirrorOf, ix.MirrorMain, ix.AnswerDelivery = "", false, ""
+		// Display-copy, approval-batch, decision-class and outbound-sender fields are manager-owned at every node-controlled ingress.
+		ix.MirrorOf, ix.MirrorMain = "", false
+		ix.AnswerState = proto.AnswerDelivery{}
+		ix.Delegating, ix.Delegate, ix.PushLevel = false, nil, ""
+		ix.ApprovalBatchID, ix.ApprovalItemID = "", ""
+		ix.OwnerProposal, ix.NoExpiry = false, false
+		ix.OwnerApprovalPhrases = nil
+		ix.NoHandBack = false
+		ix.OutwardWrite = ix.OutwardWrite && ix.Kind == proto.IxPermission
+		if ix.Kind != proto.IxPermission {
+			ix.GatedCommand = nil
+		}
+		ix.DecisionClass = ""
+		ix.SenderOptions, ix.DefaultSender = nil, ""
 		// A command-input card comes only from this list, in its own shape (fleet_ix_command.go).
 		input := proto.IsCommandInputCard(ix)
 		if reservedCard(ix) && !input {
@@ -54,9 +66,11 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 		if input {
 			ix = commandInputCard(lang, ix)
 		}
+		ix.DecisionClass = permissionDecisionClass(ix)
 		// Node-listed cards do not pass through waitInteractionPrepared, so apply
 		// the turn's privacy before either display or direct-chat routing reads it.
 		ix.Private = ix.Private || s.justMeNow(ix.MachineID, ix.SessionID)
+		ix = s.resolveInteractionSessionTitle(context.Background(), ix)
 		// Codex cards do not pass through waitInteractionPrepared. Restore the
 		// same pending occurrence's intent after a restart; only a new occurrence
 		// uses the current preference. Record it before history and publication.
@@ -82,7 +96,7 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 		}
 		if _, ok := listed[id]; ok {
 			replaced[id] = true
-		} else if pd.answerDelivery == proto.AnswerQueued {
+		} else if pd.answerDelivery.IsQueued() {
 			// A rollout receipt may withdraw the card before the in-flight node
 			// call returns. Let that call decide whether our answer delivered.
 			continue
@@ -183,6 +197,7 @@ func (s *Service) codexPending(machine string, ix proto.Interaction) *pending {
 			delete(s.fleet.codexAnnounced, ix.ID)
 			delete(s.fleet.codexEnded, ix.ID)
 			s.fleet.mu.Unlock()
+			s.cardBurstTracker().ResetPattern(s.cardBurstScope(answerCtx, ix), ix)
 		}
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(answerCtx), codexAnswerTimeout)
 		defer cancel()

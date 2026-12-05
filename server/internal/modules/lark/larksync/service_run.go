@@ -44,16 +44,84 @@ type bindingRuntime struct {
 	// unsaved is a rotated token pair the settings could not take yet: the old refresh token no longer works, so it
 	// is kept here and saved before anything else is asked of the binding.
 	unsaved *larksyncwire.Token
-	running atomic.Bool
+	// refreshActive counts callers holding or waiting on refreshMu (protected by s.rtMu), so tryDropRuntime never
+	// detaches a runtime while an accessToken refresh or adopt shares its refreshMu.
+	refreshActive int
+	running       atomic.Bool
+
+	// runMu protects gen, revoked, cursorsPendingDelete and runCancel (innermost leaf lock; never held across I/O).
+	runMu                sync.Mutex
+	gen                  uint64
+	revoked              bool
+	cursorsPendingDelete bool
+	runCancel            context.CancelFunc
+
+	// commitMu serializes CommitLarkSyncRun against DeleteLarkSyncCursors for this key so a revoked run never
+	// writes stale cursors after deletion and a delayed forget never wipes a re-authorized binding's cursors.
+	commitMu sync.Mutex
 
 	syncerMu sync.Mutex
 	syncer   larksyncwire.Syncer
+}
+
+func (rt *bindingRuntime) beginRun(cancel context.CancelFunc) uint64 {
+	rt.runMu.Lock()
+	defer rt.runMu.Unlock()
+	rt.runCancel = cancel
+	return rt.gen
+}
+
+func (rt *bindingRuntime) endRun(gen uint64) {
+	rt.runMu.Lock()
+	if rt.gen == gen {
+		rt.runCancel = nil
+	}
+	rt.runMu.Unlock()
+}
+
+func (rt *bindingRuntime) isRevoked(gen uint64) bool {
+	rt.runMu.Lock()
+	defer rt.runMu.Unlock()
+	return rt.gen != gen
+}
+
+func (rt *bindingRuntime) markRevoked() context.CancelFunc {
+	rt.runMu.Lock()
+	defer rt.runMu.Unlock()
+	rt.gen++
+	rt.revoked = true
+	rt.cursorsPendingDelete = true
+	cancel := rt.runCancel
+	rt.runCancel = nil
+	return cancel
+}
+
+func (rt *bindingRuntime) clearRevoked() {
+	rt.runMu.Lock()
+	rt.revoked = false
+	rt.runMu.Unlock()
+}
+
+func (rt *bindingRuntime) hasPendingCursorDelete() bool {
+	rt.runMu.Lock()
+	defer rt.runMu.Unlock()
+	return rt.cursorsPendingDelete
+}
+
+func (rt *bindingRuntime) clearPendingCursorDelete() {
+	rt.runMu.Lock()
+	rt.cursorsPendingDelete = false
+	rt.runMu.Unlock()
 }
 
 // runtime is key's runtime, made on first use.
 func (s *Service) runtime(key string) *bindingRuntime {
 	s.rtMu.Lock()
 	defer s.rtMu.Unlock()
+	return s.runtimeLocked(key)
+}
+
+func (s *Service) runtimeLocked(key string) *bindingRuntime {
 	if s.runtimes == nil {
 		s.runtimes = map[string]*bindingRuntime{}
 	}
@@ -65,11 +133,86 @@ func (s *Service) runtime(key string) *bindingRuntime {
 	return rt
 }
 
-// dropRuntime forgets key's runtime (the binding was removed).
-func (s *Service) dropRuntime(key string) {
+// acquireRefreshRuntime pins key's runtime while a caller uses rt.refreshMu so deleting the binding cannot detach
+// the runtime and split refreshMu across a concurrent re-authorization.
+func (s *Service) acquireRefreshRuntime(key string) (*bindingRuntime, func()) {
 	s.rtMu.Lock()
-	delete(s.runtimes, key)
+	rt := s.runtimeLocked(key)
+	rt.refreshActive++
 	s.rtMu.Unlock()
+	return rt, func() {
+		s.rtMu.Lock()
+		rt.refreshActive--
+		s.tryDropRuntimeLocked(key, rt)
+		s.rtMu.Unlock()
+	}
+}
+
+// claimRun acquires key's runtime and marks it running under s.rtMu so deletion cannot detach it before running is
+// observed. Returns nil when a run is already under way on key.
+func (s *Service) claimRun(key string) *bindingRuntime {
+	s.rtMu.Lock()
+	defer s.rtMu.Unlock()
+	rt := s.runtimeLocked(key)
+	if !rt.running.CompareAndSwap(false, true) {
+		return nil
+	}
+	return rt
+}
+
+func (s *Service) releaseRun(key string, rt *bindingRuntime) {
+	s.rtMu.Lock()
+	rt.running.Store(false)
+	s.tryDropRuntimeLocked(key, rt)
+	s.rtMu.Unlock()
+}
+
+// tryDropRuntime removes rt from s.runtimes once it is revoked, has flushed its pending cursor deletion, and has no
+// active run or token refresh referencing it.
+func (s *Service) tryDropRuntime(key string, rt *bindingRuntime) {
+	s.rtMu.Lock()
+	s.tryDropRuntimeLocked(key, rt)
+	s.rtMu.Unlock()
+}
+
+func (s *Service) tryDropRuntimeLocked(key string, rt *bindingRuntime) {
+	if s.runtimes[key] != rt || rt.running.Load() || rt.refreshActive != 0 {
+		return
+	}
+	rt.runMu.Lock()
+	drop := rt.revoked && !rt.cursorsPendingDelete
+	rt.runMu.Unlock()
+	if drop {
+		delete(s.runtimes, key)
+	}
+}
+
+// markRevokedLocked marks each deleted binding's runtime revoked and returns any active run cancel functions for the
+// caller to invoke after releasing s.mu.
+func (s *Service) markRevokedLocked(keys ...string) []context.CancelFunc {
+	var cancels []context.CancelFunc
+	s.rtMu.Lock()
+	for _, k := range keys {
+		if cancel := s.runtimeLocked(k).markRevoked(); cancel != nil {
+			cancels = append(cancels, cancel)
+		}
+	}
+	s.rtMu.Unlock()
+	return cancels
+}
+
+// flushPendingCursorDelete removes deleted cursors once under rt.commitMu. cursorsPendingDelete stays true until
+// DeleteLarkSyncCursors completes so tryDropRuntime cannot detach rt while cursor deletion is in flight.
+func (s *Service) flushPendingCursorDelete(ctx context.Context, key string, rt *bindingRuntime) {
+	if !rt.hasPendingCursorDelete() {
+		return
+	}
+	if store := s.host.SyncStore(); store != nil {
+		if err := store.DeleteLarkSyncCursors(context.WithoutCancel(ctx), key); err != nil {
+			s.host.Logf("lark sync: %s: drop cursors: %v", key, err)
+		}
+	}
+	rt.clearPendingCursorDelete()
 }
 
 // readerOf is the runtime's reader, made on first use.
@@ -120,11 +263,15 @@ func (s *Service) tokenFunc(key string) (token func(ctx context.Context) (string
 // saved and does not refresh again. The rotated pair is saved, sealed, before it is handed out; an invalid grant marks
 // the binding needs_reauth, and nothing tries again until the owner authorizes again.
 func (s *Service) accessToken(ctx context.Context, key, refused string) (string, error) {
-	rt := s.runtime(key)
+	rt, release := s.acquireRefreshRuntime(key)
+	defer release()
 	rt.refreshMu.Lock()
 	defer rt.refreshMu.Unlock()
 	if rt.unsaved != nil {
 		if err := s.saveToken(ctx, key, *rt.unsaved); err != nil {
+			if errors.Is(err, errNoBinding) {
+				rt.unsaved = nil
+			}
 			return "", err
 		}
 		rt.unsaved = nil
@@ -169,6 +316,7 @@ func (s *Service) accessToken(ctx context.Context, key, refused string) (string,
 			_, _ = s.change(ctx, func(st *syncState) error {
 				if b := st.binding(key); b != nil {
 					b.Health, b.LastError = larksyncwire.HealthNeedsReauth, errorDetail(err)
+					b.FullSync = b.FullSync.Observe(now, 0, connectorwire.SyncReadLoginRefused)
 				}
 				return nil
 			})
@@ -179,7 +327,9 @@ func (s *Service) accessToken(ctx context.Context, key, refused string) (string,
 		tok.RefreshToken = refresh // a platform that did not rotate it
 	}
 	if err := s.saveToken(ctx, key, tok); err != nil {
-		rt.unsaved = &tok
+		if !errors.Is(err, errNoBinding) {
+			rt.unsaved = &tok
+		}
 		return "", err
 	}
 	return tok.AccessToken, nil
@@ -206,6 +356,7 @@ func (s *Service) saveToken(ctx context.Context, key string, tok larksyncwire.To
 		}
 		if len(tok.Scopes) > 0 {
 			b.GrantedScopes = slices.Clone(tok.Scopes)
+			st.clearDegradedIfVerified(b.BotID)
 		}
 		return nil
 	})
@@ -226,12 +377,12 @@ func errorDetail(err error) string {
 
 // startRun starts a full run of key unless one is running; false when one is.
 func (s *Service) startRun(ctx context.Context, key string) bool {
-	rt := s.runtime(key)
-	if !rt.running.CompareAndSwap(false, true) {
+	rt := s.claimRun(key)
+	if rt == nil {
 		return false
 	}
 	go func() {
-		defer rt.running.Store(false)
+		defer s.releaseRun(key, rt)
 		if err := s.runHeld(ctx, key, larksyncwire.ModeFull, rt); err != nil {
 			s.host.Logf("lark sync: %s: %v", key, err)
 		}
@@ -247,11 +398,11 @@ func (s *Service) runSync(ctx context.Context, key string) error {
 // runMode runs key in mode (ModeFull or ModeIM) and waits for it; errRunning when a run of either mode
 // is already under way on this binding (full and IM incremental runs share rt.running and never overlap).
 func (s *Service) runMode(ctx context.Context, key, mode string) error {
-	rt := s.runtime(key)
-	if !rt.running.CompareAndSwap(false, true) {
+	rt := s.claimRun(key)
+	if rt == nil {
 		return errRunning
 	}
-	defer rt.running.Store(false)
+	defer s.releaseRun(key, rt)
 	return s.runHeld(ctx, key, mode, rt)
 }
 
@@ -264,16 +415,28 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 	if store == nil {
 		return errUnavailable
 	}
-	st, err := s.load(ctx)
+	runCtx, cancelRun := context.WithCancel(ctx)
+	runGen := rt.beginRun(cancelRun)
+	defer func() {
+		rt.endRun(runGen)
+		cancelRun()
+	}()
+	st, err := s.load(runCtx)
 	if err != nil {
+		if rt.isRevoked(runGen) {
+			return errNoBinding
+		}
 		return err
 	}
 	b := st.binding(key)
 	if b == nil || b.pending() {
 		return errNoBinding
 	}
-	app, err := s.app(ctx, &st, b.BotID)
+	app, err := s.app(runCtx, &st, b.BotID)
 	if err != nil {
+		if rt.isRevoked(runGen) {
+			return errNoBinding
+		}
 		s.finishRun(ctx, key, mode, larksyncwire.Result{}, err, nil, false, 0, 0, b.AuthorizedAt, namesRound{})
 		return err
 	}
@@ -295,8 +458,11 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 	}
 	binding := larksyncwire.Binding{Key: key, BotID: b.BotID, AccountID: b.AccountID, Label: label, Tier: tier, Mode: mode,
 		App: app, Backfill: backfillWindow, Budget: budget, AuthorizedAt: b.AuthorizedAt, GrantedScopes: slices.Clone(b.GrantedScopes)}
-	cursors, err := store.LarkSyncCursors(ctx, key)
+	cursors, err := store.LarkSyncCursors(runCtx, key)
 	if err != nil {
+		if rt.isRevoked(runGen) {
+			return errNoBinding
+		}
 		s.finishRun(ctx, key, mode, larksyncwire.Result{}, nil, err, false, 0, 0, b.AuthorizedAt, namesRound{})
 		return err
 	}
@@ -304,7 +470,7 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 	remediatedQueue := ""
 	runCursors := cursors
 	if tier == larksyncwire.TierFull && b.LinksBackfillVersion < linksBackfillVersion {
-		if updated, done := s.prepareDroppedLinksBackfill(ctx, store, binding, &st, reader, cursors); done {
+		if updated, done := s.prepareDroppedLinksBackfill(runCtx, store, binding, &st, reader, cursors); done {
 			linksBackfillVer = linksBackfillVersion
 			if updated != "" {
 				remediatedQueue = updated
@@ -316,10 +482,29 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 			}
 		}
 	}
-	token, handed := s.tokenFunc(key)
+	if mode == larksyncwire.ModeFull {
+		if updated := s.prepareExternalLinksBackfill(runCtx, store, binding, runCursors); updated != "" {
+			remediatedQueue = updated
+			runCursors = maps.Clone(runCursors)
+			if runCursors == nil {
+				runCursors = map[string]string{}
+			}
+			runCursors[larksyncwire.PendingLinksCursor] = updated
+		}
+	}
+	rawToken, handed := s.tokenFunc(key)
+	token := func(tctx context.Context) (string, error) {
+		if rt.isRevoked(runGen) {
+			return "", errNoBinding
+		}
+		return rawToken(tctx)
+	}
 	idx := &runStagingIndex{store: store}
-	res, runErr := reader.Run(ctx, binding, token, runCursors, idx)
-	if errorKindOf(runErr) == larksyncwire.ErrKindAuth && ctx.Err() == nil {
+	res, runErr := reader.Run(runCtx, binding, token, runCursors, idx)
+	if rt.isRevoked(runGen) {
+		return errNoBinding
+	}
+	if errorKindOf(runErr) == larksyncwire.ErrKindAuth && runCtx.Err() == nil {
 		// The access token was refused before it ran out (revoked, or the app's secret changed): refresh once and
 		// read again from the same cursors, with nothing of the first try kept. A refused refresh is an invalid grant
 		// (needs_reauth); refused again after a good refresh, the run ends as auth (needs_reauth too).
@@ -327,12 +512,25 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 			// No token was ever handed: the token func itself failed (the settings, the seal), which the reader
 			// reports as auth. That is not the owner's to fix by authorizing again.
 			runErr = &larksyncwire.Error{Kind: larksyncwire.ErrKindTransient, Op: "token", Msg: errorDetail(runErr)}
-		} else if _, err := s.accessToken(ctx, key, refused); err != nil {
+		} else if _, err := s.accessToken(runCtx, key, refused); err != nil {
 			runErr = err
+		} else if rt.isRevoked(runGen) {
+			return errNoBinding
 		} else {
 			idx = &runStagingIndex{store: store}
-			res, runErr = reader.Run(ctx, binding, token, runCursors, idx)
+			res, runErr = reader.Run(runCtx, binding, token, runCursors, idx)
 		}
+	}
+	if rt.isRevoked(runGen) {
+		return errNoBinding
+	}
+	commitRun := func(cctx context.Context, moved map[string]string, recs []larksyncwire.IndexRecord, rows []larksyncwire.OutboxRow) (bool, error) {
+		rt.commitMu.Lock()
+		defer rt.commitMu.Unlock()
+		if rt.isRevoked(runGen) {
+			return true, nil
+		}
+		return false, store.CommitLarkSyncRun(cctx, key, moved, recs, rows)
 	}
 	var commitErr error
 	var chats, docs int
@@ -350,10 +548,18 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 		progress = madeProgress(cursors, res, moved)
 		var rows []larksyncwire.OutboxRow
 		rows, chats, docs = outboxRows(binding, res, s.clock())
-		commitErr = store.CommitLarkSyncRun(ctx, key, moved, idx.records(), rows)
+		var revoked bool
+		revoked, commitErr = commitRun(runCtx, moved, idx.records(), rows)
+		if revoked {
+			return errNoBinding
+		}
 		if commitErr == nil {
 			s.logUnreadable(key, res)
+			s.logSearchOutcome(key, moved, res.Errors)
 			committedLinksBackfillVer = linksBackfillVer
+			if rt.isRevoked(runGen) {
+				return errNoBinding
+			}
 			if len(res.Messages) > 0 {
 				s.host.EmitLarkMessages(binding.Key, res.Messages)
 			}
@@ -363,7 +569,10 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 					book = v
 				}
 				prog := cursors[larksyncwire.SenderNamesProgressCursor]
-				repaired, done, repairErr := s.backfillSenderNames(ctx, store, binding, &st, reader, token, handed, book, prog)
+				repaired, done, repairErr := s.backfillSenderNames(runCtx, store, binding, &st, reader, token, handed, book, prog, commitRun)
+				if rt.isRevoked(runGen) {
+					return errNoBinding
+				}
 				chats += repaired
 				names.ran = true
 				if repairErr != nil {
@@ -385,9 +594,21 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 			}
 		}
 	}
+	if rt.isRevoked(runGen) {
+		return errNoBinding
+	}
 	if gone := s.finishRun(ctx, key, mode, res, runErr, commitErr, progress, backfillVer, committedLinksBackfillVer, b.AuthorizedAt, names); gone {
-		// The binding was removed while it ran: what the run committed stays in the knowledge base, its cursors go.
-		s.forget(ctx, key)
+		// The binding was removed while it ran without going through the delete route: drop its cursors only if it is
+		// still absent so a concurrent re-authorization's cursors are never wiped.
+		rt.commitMu.Lock()
+		if cur, err := s.load(context.WithoutCancel(ctx)); err == nil {
+			if curBinding := cur.binding(key); curBinding == nil || curBinding.pending() {
+				if derr := store.DeleteLarkSyncCursors(context.WithoutCancel(ctx), key); derr != nil {
+					s.host.Logf("lark sync: %s: drop cursors: %v", key, derr)
+				}
+			}
+		}
+		rt.commitMu.Unlock()
 		return errNoBinding
 	}
 	if runErr == nil && commitErr == nil {
@@ -439,6 +660,7 @@ func (s *Service) backfillSenderNames(
 	handed func() string,
 	nameBook string,
 	progress string,
+	commitRun func(ctx context.Context, moved map[string]string, recs []larksyncwire.IndexRecord, rows []larksyncwire.OutboxRow) (bool, error),
 ) (repairedChats int, done bool, repairErr error) {
 	chatResolver, hasChatResolver := reader.(larksyncwire.ChatNameResolver)
 	legacyResolver, hasLegacyResolver := reader.(larksyncwire.NameResolver)
@@ -698,7 +920,11 @@ func (s *Service) backfillSenderNames(
 	}
 	if len(res.UserNames) == 0 && len(res.P2PChatNames) == 0 {
 		if len(cursorUpdates) > 0 {
-			if cerr := store.CommitLarkSyncRun(ctx, binding.Key, cursorUpdates, nil, nil); cerr != nil {
+			revoked, cerr := commitRun(ctx, cursorUpdates, nil, nil)
+			if revoked {
+				return 0, false, errNoBinding
+			}
+			if cerr != nil {
 				s.host.Logf("lark sync: %s: sender-name backfill progress: %v", binding.Key, cerr)
 				return 0, false, cerr
 			}
@@ -789,7 +1015,11 @@ func (s *Service) backfillSenderNames(
 		}
 	}
 	if len(repairRows) > 0 || len(cursorUpdates) > 0 {
-		if cerr := store.CommitLarkSyncRun(ctx, binding.Key, cursorUpdates, nil, repairRows); cerr != nil {
+		revoked, cerr := commitRun(ctx, cursorUpdates, nil, repairRows)
+		if revoked {
+			return 0, false, errNoBinding
+		}
+		if cerr != nil {
 			s.host.Logf("lark sync: %s: sender-name backfill commit: %v", binding.Key, cerr)
 			return 0, false, cerr
 		}
@@ -1036,6 +1266,131 @@ func (s *Service) logUnreadable(key string, res larksyncwire.Result) {
 	}
 }
 
+// logSearchOutcome makes zero-hit and failed docs_search / minutes_search passes visible in the hub's log alongside
+// their cursor telemetry and ResourceError health updates.
+func (s *Service) logSearchOutcome(key string, moved map[string]string, errs []larksyncwire.ResourceError) {
+	for _, e := range errs {
+		if e.Resource == larksyncwire.ResDocSearch || e.Resource == larksyncwire.ResMinuteSearch {
+			s.host.Logf("lark sync: %s: %s failed (%s): %s", key, e.Resource, e.Kind, e.Detail)
+		}
+	}
+	if raw := strings.TrimSpace(moved[larksyncwire.ResDocSearch]); raw != "" {
+		var prog docSearchProgress
+		if err := json.Unmarshal([]byte(raw), &prog); err == nil && prog.Done && prog.LastHits == 0 {
+			s.host.Logf("lark sync: %s: %s completed with 0 hits (windows=%d, zero_runs=%d)", key, larksyncwire.ResDocSearch, prog.WindowsChecked, prog.ZeroRuns)
+		}
+	}
+	if raw := strings.TrimSpace(moved[larksyncwire.ResMinuteSearch]); raw != "" {
+		var prog minuteSearchProgress
+		if err := json.Unmarshal([]byte(raw), &prog); err == nil && prog.Done && prog.LastHits == 0 {
+			s.host.Logf("lark sync: %s: %s completed with 0 hits (windows=%d, zero_runs=%d)", key, larksyncwire.ResMinuteSearch, prog.WindowsChecked, prog.ZeroRuns)
+		}
+	}
+}
+
+// externalKBLinkLimit caps how many bodyless KB items one run inspects for external Feishu/Lark link backfill.
+const externalKBLinkLimit = 1000
+
+// prepareExternalLinksBackfill reads link-only Feishu/Lark document, wiki, and minutes stubs recorded in the knowledge
+// base by other connectors (when Host supports BodylessKBItems) and merges any missing ones into PendingLinksCursor so
+// docs_standard bindings (which do not read IM) and full_with_im bindings alike backfill their bodies cleanly.
+func (s *Service) prepareExternalLinksBackfill(
+	ctx context.Context,
+	store larksyncwire.Store,
+	binding larksyncwire.Binding,
+	cursors map[string]string,
+) string {
+	reader, ok := s.host.(interface {
+		BodylessKBItems(ctx context.Context, excludeSource string, limit int) ([]kbwire.Item, error)
+	})
+	if !ok {
+		return ""
+	}
+	kbItems, err := reader.BodylessKBItems(ctx, larksyncwire.ConnectorID, externalKBLinkLimit)
+	if err != nil {
+		s.host.Logf("lark sync: %s: external KB link scan: %v", binding.Key, err)
+		return ""
+	}
+	if len(kbItems) == 0 {
+		return ""
+	}
+	var keys []string
+	keySeen := map[string]bool{}
+	hasWiki := false
+	for _, it := range kbItems {
+		objType, tok, ok := docLinkFromURL(it.URL)
+		if !ok || tok == "" {
+			continue
+		}
+		if objType == "wiki" {
+			hasWiki = true
+		}
+		k := larksyncwire.KeyDoc + tok
+		if objType == "minutes" {
+			k = larksyncwire.KeyMinute + tok
+		}
+		if !keySeen[k] {
+			keySeen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	haveBody := map[string]bool{}
+	for start := 0; start < len(keys); start += 100 {
+		end := min(start+100, len(keys))
+		got, err := store.LarkSyncIndex(ctx, keys[start:end])
+		if err != nil {
+			s.host.Logf("lark sync: %s: external KB link index: %v", binding.Key, err)
+			return ""
+		}
+		for k, rec := range got {
+			if rec.BodyHash != "" {
+				haveBody[k] = true
+			}
+		}
+	}
+	aliasHasBody := map[string]bool{}
+	if hasWiki {
+		var docAfter int64
+		for {
+			rows, err := store.LarkSyncOutboxAfter(ctx, larksyncwire.OutboxDoc, docAfter, 100)
+			if err != nil {
+				s.host.Logf("lark sync: %s: external KB link doc outbox: %v", binding.Key, err)
+				return ""
+			}
+			for _, row := range rows {
+				docAfter = row.Seq
+				var it kbwire.Item
+				if err := json.Unmarshal(row.Payload, &it); err != nil {
+					continue
+				}
+				if it.BodyHash == "" && strings.TrimSpace(it.Content) == "" {
+					continue
+				}
+				for _, al := range it.Aliases {
+					if al != "" {
+						aliasHasBody[al] = true
+					}
+				}
+			}
+			if len(rows) < 100 {
+				break
+			}
+		}
+	}
+	existing := ""
+	if cursors != nil {
+		existing = cursors[larksyncwire.PendingLinksCursor]
+	}
+	updated, added := mergeExternalKBLinks(existing, kbItems, haveBody, aliasHasBody, s.clock())
+	if added == 0 {
+		return ""
+	}
+	return updated
+}
+
 // movedCursors are the cursors of res to save: none of a resource that failed (the reader should not have
 // moved them; this holds it to that).
 func movedCursors(res larksyncwire.Result) map[string]string {
@@ -1098,8 +1453,12 @@ func outboxRows(b larksyncwire.Binding, res larksyncwire.Result, now time.Time) 
 		if len(sources) == 0 {
 			sources = []kbwire.SourceRef{{Channel: larksyncwire.ConnectorID, Binding: b.Key, Account: b.AccountID, SeenAt: now}}
 		}
+		var signals []string
+		if kind == "docs" {
+			signals = kbwire.CanonicalSignals(d.Signals)
+		}
 		it := kbwire.Item{Kind: kind, Source: larksyncwire.ConnectorID, ID: safeID(token), Title: d.Title, URL: d.URL, At: d.At,
-			Note: d.Note, Seen: now, CanonicalKey: d.Key, Aliases: d.Aliases, Revision: d.Revision, BodyHash: d.BodyHash, Content: d.Body,
+			Note: d.Note, Seen: now, Signals: signals, CanonicalKey: d.Key, Aliases: d.Aliases, Revision: d.Revision, BodyHash: d.BodyHash, Content: d.Body,
 			Sources: sources}
 		raw, err := json.Marshal(it)
 		if err != nil {
@@ -1156,6 +1515,7 @@ func (s *Service) finishRun(ctx context.Context, key, mode string, res larksyncw
 				break
 			}
 		}
+		errs, skipped := splitScopeGaps(st.effectiveTier(*b), b.GrantedScopes, res.Errors)
 		health, detail := larksyncwire.HealthOK, ""
 		failed := false
 		switch {
@@ -1163,9 +1523,9 @@ func (s *Service) finishRun(ctx context.Context, key, mode string, res larksyncw
 			health, detail, failed = healthOf(errorKindOf(runErr)), errorDetail(runErr), true
 		case commitErr != nil:
 			health, detail, failed = larksyncwire.HealthFailing, errorDetail(commitErr), true
-		case len(res.Errors) > 0:
+		case len(errs) > 0:
 			worst := ""
-			for _, e := range res.Errors {
+			for _, e := range errs {
 				if severityOf(e.Kind) > severityOf(worst) {
 					worst = e.Kind
 					detail = strings.TrimSpace(e.Resource + " " + e.Kind + " " + e.Detail)
@@ -1176,12 +1536,27 @@ func (s *Service) finishRun(ctx context.Context, key, mode string, res larksyncw
 		if health == larksyncwire.HealthNeedsReauth || b.Health == larksyncwire.HealthNeedsReauth && runErr != nil {
 			health = larksyncwire.HealthNeedsReauth
 		}
+		if code := syncHealthCode(health); code != "" || !res.Partial {
+			if imOnly {
+				b.IncrementalSync = b.IncrementalSync.Observe(now, imEvery, code)
+			} else {
+				first := !b.FullSync.ActiveFailure()
+				b.FullSync = b.FullSync.Observe(now, 0, code)
+				if code != "" && code != connectorwire.SyncReadLoginRefused && first && b.NextRunAt.After(now) {
+					b.FullSync.FailureSince = b.NextRunAt // a manual failure cannot make the daily slot overdue early
+				}
+				if code == "" && st.effectiveTier(*b) == larksyncwire.TierFull && b.IncrementalSync.State != "" {
+					b.IncrementalSync = b.IncrementalSync.Observe(now, imEvery, "")
+				}
+			}
+		}
 		if imOnly && health == larksyncwire.HealthOK && b.Health == larksyncwire.HealthScopeMissing {
 			// Keep a full run's missing-scope status (e.g. Drive/Wiki) until the next full run clears it.
 		} else {
 			b.Health, b.LastError = health, cutUTF8(detail, 300)
 		}
 		if runErr == nil && commitErr == nil {
+			b.SkippedScopes = skipped
 			if !imOnly {
 				b.LastMessages, b.LastDocs = len(res.Messages), len(res.Docs)
 			} else if len(res.Messages) > 0 || len(res.Docs) > 0 {
@@ -1241,6 +1616,30 @@ func (s *Service) finishRun(ctx context.Context, key, mode string, res larksyncw
 		s.host.Logf("lark sync: %s: keep the run: %v", key, err)
 	}
 	return errors.Is(err, errNoBinding)
+}
+
+// splitScopeGaps separates a run's scope gaps (one kind of document refused for a missing scope, isScopeGap) from its
+// errors: the gaps become the tier's scopes they name, in tier order, and never reach the binding's health. A gap
+// naming no scope of the tier stays an error, so a refusal is never dropped unexplained.
+func splitScopeGaps(tier string, granted []string, all []larksyncwire.ResourceError) (errs []larksyncwire.ResourceError, skipped []string) {
+	named := map[string]bool{}
+	for _, e := range all {
+		if isScopeGap(e) {
+			if found := larksyncwire.MissingScopesFromError(tier, e.Detail, granted); len(found) > 0 {
+				for _, sc := range found {
+					named[sc] = true
+				}
+				continue
+			}
+		}
+		errs = append(errs, e)
+	}
+	for _, sc := range larksyncwire.ScopesFor(tier) {
+		if named[sc] {
+			skipped = append(skipped, sc)
+		}
+	}
+	return errs, skipped
 }
 
 // healthOf is the health an error kind leaves a binding in.
@@ -1432,6 +1831,7 @@ func (s *Service) remind(ctx context.Context) {
 			days := daysLeft(*b, now)
 			if days <= 0 {
 				b.Health, b.LastError = larksyncwire.HealthNeedsReauth, "authorization ended"
+				b.FullSync = b.FullSync.Observe(now, 0, connectorwire.SyncReadLoginRefused)
 				continue
 			}
 			fresh := false

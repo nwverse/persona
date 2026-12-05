@@ -3,7 +3,7 @@ import { expect, it, vi } from "vitest";
 import fixture from "../../../spec/fixtures/task-repositories/contract.json";
 import linkValidation from "../../../spec/fixtures/task-repositories/link-validation.json";
 import { parseRepository } from "./repository-identity";
-import { classifyTaskRepositoryRole, cleanRepositoryDraft, createTodoWithRepositories, formatRequestedRef, isReferenceRepositoryLink, partitionTaskRepositories, repositoryDraft, repositoryDuplicateLink, repositoryLinkKindLabel, repositoryLinkTitle, repositoryLinkView, repositoryProviderName, repositoryRelativePath, repositoryRequestContext, repositorySource, validRepositoryAlias, validRepositoryDraft, validRepositoryIdentity, validRepositorySet, validRequestedRef, validTaskRepositoryLink, type RequestedRef, type TaskRepository, type TaskRepositorySet } from "./task-repositories";
+import { classifyTaskRepositoryRole, cleanRepositoryDraft, createTodoWithRepositories, formatRequestedRef, isCustomProvider, isExtensionProvider, isNodeAdapterProvider, isReferenceRepositoryLink, loadRepositoryCatalog, loadRepositoryProviders, partitionTaskRepositories, previewRepository, repositoryDraft, repositoryDuplicateLink, repositoryLinkKindLabel, repositoryLinkTitle, repositoryLinkView, repositoryProviderName, repositoryRelativePath, repositoryRequestContext, repositorySource, saveRepository, validRepositoryAlias, validRepositoryBinding, validRepositoryDraft, validRepositoryIdentity, validRepositorySet, validRequestedRef, validTaskRepositoryLink, type RepositoryBinding, type RepositoryProvider, type RepositorySaveInput, type RequestedRef, type TaskRepository, type TaskRepositorySet } from "./task-repositories";
 import { credentialOwner } from "./api";
 
 it("shares alias, layout and typed-ref fixtures with the manager", () => {
@@ -23,6 +23,69 @@ it("preserves typed refs and numeric string links when round-tripping a saved re
 
 const github = { provider: "github", instance_url: "https://github.com", path: "example/web", canonical_url: "https://github.com/example/web" };
 const gitlab = { provider: "gitlab", instance_url: "https://gitlab.example.com", path: "team/api", canonical_url: "https://gitlab.example.com/team/api" };
+const referenceIdentity = {
+  provider: "reference", instance_url: "https://code.example.test", path: "Team/App", canonical_url: "https://code.example.test/Team/App",
+};
+const legacyBinding = { ...gitlab, id: "repo_legacy", verified_at: "2026-11-12T00:00:00Z" };
+const referenceBinding: RepositoryBinding = {
+  ...referenceIdentity, id: "repo_ref", name: "App", verification_status: "unverified", agent_check_url: "https://checks.example.test/runs/7#result",
+};
+
+it("loads legacy catalogs and accepts mixed catalogs only in the advertised reference view", async () => {
+  const legacy = { manager: "assistant", catalog_revision: 1, repositories: [legacyBinding] };
+  const mixed = {
+    ...legacy, supports_repository_references: true,
+    repositories: [{ ...legacyBinding, verification_status: "verified" }, referenceBinding],
+  };
+  const response = (body: unknown) => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
+  const fetchMock = vi.fn().mockResolvedValueOnce(response(legacy)).mockResolvedValueOnce(response(mixed)).mockResolvedValueOnce(response(mixed));
+  vi.stubGlobal("fetch", fetchMock);
+  try {
+    const context = repositoryRequestContext("assistant", credentialOwner(), () => true);
+    await expect(loadRepositoryCatalog(context, true)).resolves.toEqual(legacy);
+    await expect(loadRepositoryCatalog(context, true)).resolves.toEqual(mixed);
+    await expect(loadRepositoryCatalog(context)).rejects.toThrow("Invalid repository catalog response");
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/api/v1/assistant/repositories?include_references=true", "/api/v1/assistant/repositories?include_references=true", "/api/v1/assistant/repositories",
+    ]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("validates one repository verification state and a safe evidence link", () => {
+  expect(validRepositoryBinding(legacyBinding)).toBe(true);
+  expect(validRepositoryBinding(referenceBinding, true)).toBe(true);
+  expect(validRepositoryBinding(referenceBinding)).toBe(false);
+  expect(validRepositoryBinding({ ...referenceBinding, verified_at: legacyBinding.verified_at }, true)).toBe(false);
+  expect(validRepositoryBinding({ ...legacyBinding, verification_status: "verified", verified_at: undefined }, true)).toBe(false);
+  expect(validRepositoryBinding({ ...referenceBinding, verification_status: undefined }, true)).toBe(false);
+  for (const link of ["javascript:alert(1)", "https://user:secret@checks.example.test/runs/7", "//checks.example.test/"]) {
+    expect(validRepositoryBinding({ ...referenceBinding, agent_check_url: link }, true)).toBe(false);
+  }
+});
+
+it("passes explicit reference mode and optional Agent evidence to preview and ID-scoped save", async () => {
+  const input: RepositorySaveInput = {
+    url: "ssh://git@code.example.test:2222/Team/App.git", save_mode: "reference", agent_check_url: referenceBinding.agent_check_url,
+  };
+  const preview = { identity: referenceIdentity, name: "App", agent_check_url: referenceBinding.agent_check_url };
+  const fetchMock = vi.fn().mockImplementation((path: string) => Promise.resolve(new Response(JSON.stringify({
+    manager: "assistant", ...(path.endsWith("/preview") ? preview : { repository: referenceBinding }),
+  }), { headers: { "Content-Type": "application/json" } })));
+  vi.stubGlobal("fetch", fetchMock);
+  try {
+    const context = repositoryRequestContext("assistant", credentialOwner(), () => true);
+    await expect(previewRepository(context, input)).resolves.toMatchObject(preview);
+    await expect(saveRepository(context, input, referenceBinding.id)).resolves.toEqual(referenceBinding);
+    expect(fetchMock.mock.calls.map(([path, init]) => [path, init.method, JSON.parse(init.body)])).toEqual([
+      ["/api/v1/assistant/repositories/preview", "POST", input],
+      ["/api/v1/assistant/repositories/repo_ref", "PUT", input],
+    ]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
 
 it("reads a pasted issue or PR URL only when it belongs to the saved repository", () => {
   expect(repositoryLinkView(github, { url: "https://github.com/example/web/pull/7" })).toEqual({ kind: "pull_request", number: "7", url: "https://github.com/example/web/pull/7", label: "PR #7" });
@@ -249,7 +312,7 @@ it("validates a saved response's link against the repository it claims", () => {
   expect(validRepositorySet(envelope([{ ...link, title: " padded " }]), "assistant", "todo")).toBe(false);
 });
 
-// An extension's repository (docs/extensions/repository-providers.md) on a placeholder host.
+// An extension repository on a placeholder host.
 const acme = { provider: "ext:acme-code/acme", instance_url: "https://code.acme.test", path: "acme-code/acme", canonical_url: "https://code.acme.test/acme-code/acme" };
 const acmeLink = { kind: "pull_request" as const, number: "12", canonical_url: "https://code.acme.test/acme-code/acme/reviews/12", title: "Fix the build" };
 const acmeEnvelope = (row: Omit<Partial<TaskRepository>, "source_snapshot"> & { source_snapshot?: Partial<TaskRepository["source_snapshot"]> }): TaskRepositorySet => ({ schema_version: 1, manager: "assistant", todo_id: "todo", revision: 1,
@@ -289,6 +352,18 @@ it("accepts an extension's identity only as an https instance with a well-formed
   expect(validRepositoryIdentity({ ...acme, canonical_url: "https://code.acme.test/acme-code/other" })).toBe(false);
   // GitHub and GitLab keep today's rule, self-hosted http included.
   expect(validRepositoryIdentity({ ...gitlab, instance_url: "http://gitlab.example.com", canonical_url: "http://gitlab.example.com/team/api" })).toBe(true);
+  // Generic Git forge identities validate for self-hosted MR/PR links.
+  const generic = { provider: "git", instance_url: "https://git.example.com", path: "team/app", canonical_url: "https://git.example.com/team/app" };
+  expect(validRepositoryIdentity(generic)).toBe(true);
+  const mrLink = { kind: "pull_request" as const, number: "881", canonical_url: "https://git.example.com/team/app/merge_requests/881", title: "Fix parser" };
+  const pullsLink = { kind: "pull_request" as const, number: "42", canonical_url: "https://git.example.com/team/app/pulls/42" };
+  expect(validTaskRepositoryLink(generic, mrLink)).toBe(true);
+  expect(validTaskRepositoryLink(generic, pullsLink)).toBe(true);
+  expect(validTaskRepositoryLink(generic, { ...mrLink, canonical_url: "https://git.example.com/team/app/merge_requests/881?tab=diff" })).toBe(false);
+  expect(validTaskRepositoryLink(generic, { ...mrLink, canonical_url: "https://git.example.com/team/other/merge_requests/881" })).toBe(false);
+  expect(repositoryLinkView(generic, mrLink)).toEqual({ kind: "pull_request", number: "881", url: mrLink.canonical_url, label: "MR !881", title: "Fix parser" });
+  expect(repositoryLinkView(generic, pullsLink)).toEqual({ kind: "pull_request", number: "42", url: pullsLink.canonical_url, label: "PR #42" });
+  expect(repositoryLinkView(generic, { kind: "pull_request", number: "881" }, [mrLink])).toEqual({ kind: "pull_request", number: "881", url: mrLink.canonical_url, label: "MR !881", title: "Fix parser" });
 });
 
 it("reads an extension's saved link by its stored address only, strictly under the repository's", () => {
@@ -358,6 +433,116 @@ it("names a source by its live name, else its saved name, never by its raw id", 
   expect(repositoryProviderName("github")).toBe("GitHub");
   expect(repositoryLinkKindLabel("pull_request", [{ kind: "pull_request", label: "MR" }])).toBe("MR");
   expect(repositoryLinkKindLabel("issue", [{ kind: "pull_request", label: "MR" }])).toBeUndefined();
+});
+
+it("recognizes node adapter providers and validates their metadata, identities, links and sets", async () => {
+  for (const id of ["node:acme-code", "node:a", "node:code_1", `node:${"a".repeat(32)}`]) {
+    expect(isNodeAdapterProvider(id), id).toBe(true);
+    expect(isCustomProvider(id), id).toBe(true);
+    expect(isExtensionProvider(id), id).toBe(false);
+  }
+  for (const id of ["node:", "node:Acme", "node:-acme", "node:_acme", "node:acme/code", `node:${"a".repeat(33)}`, "github", "ext:acme-code/acme"]) {
+    expect(isNodeAdapterProvider(id), id).toBe(false);
+  }
+  expect(isCustomProvider("ext:acme-code/acme")).toBe(true);
+  expect(isCustomProvider("github")).toBe(false);
+
+  const nodeProvider: RepositoryProvider = {
+    id: "node:acme-code",
+    name: "Acme Code",
+    builtin: false,
+    hosts: ["code.example.com"],
+    state: "available",
+    source_kind: "node_adapter",
+    machines: ["workstation-a", "workstation-b"],
+    link_kinds: [{ kind: "pull_request", label: "MR" }, { kind: "issue", label: "Issue" }],
+  };
+  const nodeIdentity = {
+    provider: "node:acme-code",
+    instance_url: "https://code.example.com",
+    path: "team/app",
+    canonical_url: "https://code.example.com/team/app",
+  };
+  const nodeLink = {
+    kind: "pull_request" as const,
+    number: "42",
+    canonical_url: "https://code.example.com/team/app/merge_requests/42",
+    title: "Fix worker timeout",
+  };
+  const nodeBinding: RepositoryBinding = {
+    ...nodeIdentity,
+    id: "repo_node_acme",
+    name: "Team App",
+    provider_name: "Acme Code",
+    verification_status: "verified",
+    verified_at: "2026-12-04T08:00:00Z",
+  };
+
+  expect(validRepositoryIdentity(nodeIdentity)).toBe(true);
+  expect(validRepositoryIdentity({ ...nodeIdentity, instance_url: "http://code.example.com", canonical_url: "http://code.example.com/team/app" })).toBe(false);
+  expect(validRepositoryBinding(nodeBinding)).toBe(true);
+  expect(validTaskRepositoryLink(nodeIdentity, nodeLink)).toBe(true);
+  expect(repositoryLinkView(nodeIdentity, nodeLink)).toEqual({
+    kind: "pull_request", number: "42", url: nodeLink.canonical_url, label: "#42", title: "Fix worker timeout",
+  });
+  expect(repositoryLinkView(nodeIdentity, { url: `${nodeIdentity.canonical_url}/merge_requests/99` }, [nodeLink])).toEqual({
+    pending: true, url: `${nodeIdentity.canonical_url}/merge_requests/99`, label: `${nodeIdentity.canonical_url}/merge_requests/99`,
+  });
+  expect(repositoryLinkView(nodeIdentity, { kind: "pull_request", number: "42" }, [nodeLink])).toEqual({
+    kind: "pull_request", number: "42", url: nodeLink.canonical_url, label: "#42", title: "Fix worker timeout",
+  });
+
+  const nodeSet: TaskRepositorySet = {
+    schema_version: 1,
+    manager: "assistant",
+    todo_id: "todo",
+    revision: 1,
+    repositories: [{
+      repo_id: "repo_node_acme",
+      requested_ref: { kind: "default" },
+      source_snapshot: {
+        identity: nodeIdentity,
+        clone_url: "ssh://git@code.example.com/team/app.git",
+        transport_origin: "provider",
+        catalog_revision: 2,
+        provider_name: "Acme Code",
+      },
+      links: [nodeLink],
+      provider_state: "available",
+      link_kinds: [{ kind: "pull_request", label: "Review" }],
+    }],
+  };
+  expect(validRepositorySet(nodeSet, "assistant", "todo")).toBe(true);
+  expect(repositorySource(nodeIdentity, [nodeProvider])).toBe(nodeProvider);
+  expect(repositorySource(nodeIdentity, [])).toBeUndefined();
+  expect(repositoryProviderName(nodeIdentity.provider, [nodeProvider], "Old Name")).toBe("Acme Code");
+  expect(repositoryProviderName(nodeIdentity.provider, [], "Old Name")).toBe("Old Name");
+  expect(repositoryProviderName(nodeIdentity.provider)).toBeUndefined();
+  expect(repositoryLinkKindLabel("pull_request", nodeSet.repositories[0].link_kinds)).toBe("Review");
+
+  const identities = new Map([["repo_node_acme", nodeIdentity]]);
+  const draftRows = repositoryDraft(nodeSet.repositories);
+  expect(validRepositoryDraft(draftRows, identities, nodeSet.repositories)).toBe(true);
+  draftRows[0].links!.push({ url: nodeLink.canonical_url });
+  expect(repositoryDuplicateLink(draftRows, identities, nodeSet.repositories)).toBe(true);
+  expect(validRepositoryDraft(draftRows, identities, nodeSet.repositories)).toBe(false);
+
+  const response = (body: unknown) => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
+  const builtin = { id: "github", name: "GitHub", builtin: true, hosts: ["github.com"], state: "available", source_kind: "builtin" };
+  const extProvider = { id: "ext:acme-code/acme", name: "Acme Ext", builtin: false, hosts: ["ext.example.com"], state: "available", source_kind: "extension" };
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(response({ manager: "assistant", providers: [builtin, nodeProvider, extProvider] }))
+    .mockResolvedValueOnce(response({ manager: "assistant", providers: [builtin, { ...nodeProvider, source_kind: "unknown" }] }))
+    .mockResolvedValueOnce(response({ manager: "assistant", providers: [builtin, { ...nodeProvider, machines: ["workstation-a", ""] }] }));
+  vi.stubGlobal("fetch", fetchMock);
+  try {
+    const context = repositoryRequestContext("assistant", credentialOwner(), () => true);
+    await expect(loadRepositoryProviders(context)).resolves.toEqual([builtin, nodeProvider, extProvider]);
+    await expect(loadRepositoryProviders(context)).rejects.toThrow("Invalid repository providers response");
+    await expect(loadRepositoryProviders(context)).rejects.toThrow("Invalid repository providers response");
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 it("classifies and partitions Target Repos before Reference Repos with stable intra-group order", () => {

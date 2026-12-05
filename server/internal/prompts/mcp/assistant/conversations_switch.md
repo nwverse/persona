@@ -1,4 +1,4 @@
-Switch Assistant chats' runtime/channel/model (or launcher); preview unless confirmed. Busy chats switch at turn end. Returns a batch ID: `restore_batch_id` restores it, `batch_id` reads status.{{template "shared/mcp_language" .}}
+Preview switches. `fresh_segment` needs idle (else `busy`); busy chats wait. Returns batch/restore IDs. Handoff switches run asynchronously: `switching`/`queued` (`settled: false`) is not done—poll `batch_id` until `outcome: "switched"` (`settled: true`, `phase: "accepted"`); report `refused` (`phase: "rejected"`) with `reason`.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -12,12 +12,14 @@ Switch Assistant chats' runtime/channel/model (or launcher); preview unless conf
       "uniqueItems": true
     },
     "machine_id": {"type": "string"},
+    "target_machine_id": {"type": "string"},
     "runtime": {"type": "string"},
     "channel": {"type": "string"},
     "launcher": {"type": "string"},
     "model": {"type": "string"},
     "effort": {"type": "string"},
     "permission_mode": {"type": "string"},
+    "fresh_segment": {"type": "boolean"},
     "preview": {"type": "boolean"},
     "restore_batch_id": {"type": "string"},
     "batch_id": {"type": "string"}

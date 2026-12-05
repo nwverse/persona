@@ -71,6 +71,25 @@ describe("supervision rounds", () => {
     expect(chatLines([user(1, raw.replace('level="triage"', 'level="user"'))])[0].kind).toBe("segment");
   });
 
+  it("folds a hub-marked logical supervision relay between ordinary messages", () => {
+    const digest = user(2, raw, {
+      client_msg_id: "segment-once:relay-000000000000000000000001",
+      source: { kind: "supervision" },
+      injected: { kind: "system", state: "supervise", level: "triage", line: "Supervision" },
+    });
+    const finish = call(3, "mcp__persona__supervision_finish", { visibility: "silent" });
+    const lines = chatLines([
+      user(1, "Earlier owner request"),
+      digest,
+      finish,
+      result(4, finish, receipt("silent")),
+      answer(5),
+      user(6, raw, { client_msg_id: "example-owner-input" }),
+    ]);
+    expect(lines.map((line) => line.kind)).toEqual(["segment", "supervision", "segment"]);
+    expect(lines[1].kind === "supervision" && lineOfItem(lines[1].lines, [], digest.id)).toBeDefined();
+  });
+
   it("preserves every original input block and its images before display parsing", () => {
     const original = `<persona-context kind="context">Fictional snapshot</persona-context>\n${raw}`;
     const image: Item = { id: "u1#1", seq: 1, role: "user", kind: "image", image: { mime: "image/png", lazy: true } };
@@ -156,14 +175,15 @@ describe("supervision rounds", () => {
 
     const finish = call(2, "mcp_persona_supervision_finish", { visibility: "silent" });
     const silentLines = chatLines([user(1), finish, result(3, finish, headers + receipt("silent")), answer(4, "OK")], { main: true });
-    expect(silentLines[0]).toMatchObject({ kind: "supervision", completedSilent: true });
+    expect(silentLines[0]).toMatchObject({ kind: "supervision", activity: true });
 
     const userLines = chatLines([user(1), finish, result(3, finish, headers + receipt("user")), answer(4, "Needs decision.")], { main: true });
     expect(userLines[0].kind).toBe("segment");
 
-    // Plain text Created At: is never stripped, so a malformed receipt fails open for the reply.
-    const malformedLines = chatLines([user(1), finish, result(3, finish, "Created At: yesterday\n" + receipt("silent")), answer(4, "Real reply")], { main: true });
-    expect(malformedLines[0].kind).toBe("segment");
+    const malformed = "Created At: yesterday\n" + receipt("user");
+    expect(stripToolResultTimestampHeaders(malformed)).toBe(malformed);
+    const malformedLines = chatLines([user(1), finish, result(3, finish, malformed), answer(4)], { main: true });
+    expect(malformedLines[0]).toMatchObject({ kind: "supervision", activity: true });
   });
 
   it.each(["accepted", "needs_user", "rework", "cancelled"])("keeps successful task_review %s consistent with fold promotion", (verdict) => {

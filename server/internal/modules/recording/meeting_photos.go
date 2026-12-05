@@ -58,7 +58,7 @@ const photoSendTries = 3
 func (s *Recordings) meetingPhotoRoutes() {
 	s.handle("POST /api/v1/recordings/{id}/photos", s.photoAddRoute)
 	// GET …/photos, the list, and GET …/photos/{n}, the stored image, are the knowledge base's own routes
-	// (assistant/kb_recording_media.go): they answer with the module off too.
+	// (assistant/knowledge/kb_recording_media.go): they answer with the module off too.
 	s.handle("DELETE /api/v1/recordings/{id}/photos/{n}", func(w http.ResponseWriter, r *http.Request) {
 		if !meetingCaller(w, r) {
 			return
@@ -115,8 +115,8 @@ func (s *Recordings) photoAddRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if created {
-		s.meetingKick(rec.ID) // into the room, once it is ready
-		s.kbWake()            // minutes already written are made again
+		s.meetingKick(string(rec.ID)) // into the room, once it is ready
+		s.kbWake()                    // minutes already written are made again
 	}
 	apierr.WriteJSON(w, map[string]any{"photo": p})
 }

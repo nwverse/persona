@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -5,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -54,16 +55,6 @@ func newQuietTasks(t *testing.T, e *todoEnv) quietTasks {
 	e.s.superviseTodo(ctx, q.led.ID, "conv_lead", nil, 0)
 	q.own = e.create("Water the plants")
 	return q
-}
-
-// extensionDo is a request of an extension's token, the hub naming the extension.
-func extensionDo(e *todoEnv, method, path, body string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(method, path, strings.NewReader(body))
-	r.Header.Set(RoleHeader, roleExtension)
-	r.Header.Set(ExtensionHeader, "example-mover")
-	w := httptest.NewRecorder()
-	e.s.ServeHTTP(w, r)
-	return w
 }
 
 // extensionSees says which of ids GET /api/v1/todos answers an extension's token.
@@ -244,33 +235,6 @@ func TestQuietConversationsEventsAreTold(t *testing.T) {
 		e.clock.advance(todoRetryMost)
 		told("nothing more", e.told())
 	})
-}
-
-// outcomeTimers holds the judgements again of s's held outcome lines (holdOutcomeLine) for the test to run.
-type outcomeTimers struct {
-	mu  sync.Mutex
-	due []func()
-}
-
-func fakeOutcomeTimers(s *Service) *outcomeTimers {
-	c := &outcomeTimers{}
-	h := &s.outcomeLines
-	h.mu.Lock()
-	h.after = func(_ time.Duration, f func()) { c.mu.Lock(); c.due = append(c.due, f); c.mu.Unlock() }
-	h.mu.Unlock()
-	return c
-}
-
-// fire runs the judgements due now; it says how many there were.
-func (c *outcomeTimers) fire() int {
-	c.mu.Lock()
-	due := c.due
-	c.due = nil
-	c.mu.Unlock()
-	for _, f := range due {
-		f()
-	}
-	return len(due)
 }
 
 // A closed task's outcome line waits while its to-do's verdict cannot be told (the conversation that handed it out
@@ -675,6 +639,70 @@ func TestNeverNotedChatIsNotToldByASessionUnderItsID(t *testing.T) {
 		hidden("h0 listed in the space", false)
 		if v := e.s.todoVerdicts(ctx, []string{task.ID}, nil, nil)[task.ID]; v != todoHidden {
 			t.Fatalf("the task's verdict: %d, want hidden", v)
+		}
+	})
+}
+
+// #12216 item 11: a never-noted chat cannot be told as default/non-hidden space by an assistant row
+// another computer lists under its id, nor via a backfilled origin from that computer. A start-time
+// origin (originSet) on another computer still works, and a strict/hidden space from any computer still hides.
+func TestNeverNotedChatIsNotToldByAnotherComputersAssistantRow(t *testing.T) {
+	const title = "Book the sleep clinic"
+	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
+		ctx := context.Background()
+		setSettings(t, e.s, func(v *Settings) { v.Main = "conv1" })
+		main := scopeSession("conv1", "Persona", "")
+		main.Assistant = true
+		e.sessions("server", main)
+
+		task, err := e.s.createTaskTodo(ctx, title, "", "h0", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		farTask, err := e.s.createTaskTodo(ctx, "Order the prints", "", "conv_far", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.s.originSet(ctx, "studio", "conv_far", OriginLarkAgent, "", "")
+
+		// An unrelated computer lists an assistant row with default space "" under h0's id,
+		// and even runs origin backfill on its list.
+		spoof := scopeSession("h0", "Not health", "")
+		spoof.Assistant = true
+		e.sessions("other", spoof)
+		if _, err := e.s.backfillOrigins(ctx, "other", []proto.Session{spoof}, false); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "listed spaces settled", e.s.listedSpacesWritten)
+
+		if got := e.s.conversationSpaces(ctx, []string{"h0"})["h0"]; got.known {
+			t.Fatalf("unrelated computer told h0's default space: %+v", got)
+		}
+		wantUntold(t, e, "other computer listed assistant row for h0", task.ID, title)
+		noneOf(t, "other computer listed assistant row for h0", extensionDo(e, "GET", "/api/v1/todos", "").Body.Bytes(), title)
+
+		// A legitimate start-time origin computer (studio) still tells its conversation's default space.
+		far := scopeSession("conv_far", "Prints", "")
+		far.Assistant = true
+		e.sessions("studio", far)
+		waitFor(t, "studio space noted", e.s.listedSpacesWritten)
+		if got := e.s.conversationSpaces(ctx, []string{"conv_far"})["conv_far"]; !got.known || got.space != "" {
+			t.Fatalf("origin computer did not tell conv_far: %+v", got)
+		}
+		if w := extensionDo(e, "GET", "/api/v1/todos/"+farTask.ID, ""); w.Code != http.StatusOK {
+			t.Fatalf("farTask on origin computer: %d %s", w.Code, w.Body)
+		}
+
+		// Any computer listing a strict/hidden space still hides h0 (fail-closed).
+		strict := scopeSession("h0", "Sleep", identity.HealthDir("/home/owner"))
+		strict.Assistant = true
+		e.sessions("other", strict)
+		waitFor(t, "strict space noted", e.s.listedSpacesWritten)
+		if v := e.s.todoVerdicts(ctx, []string{task.ID}, nil, nil)[task.ID]; v != todoHidden {
+			t.Fatalf("h0 after strict space note: verdict %d, want hidden", v)
+		}
+		if w := extensionDo(e, "GET", "/api/v1/todos/"+task.ID, ""); w.Code != http.StatusNotFound {
+			t.Fatalf("h0 after strict space note: %d %s", w.Code, w.Body)
 		}
 	})
 }

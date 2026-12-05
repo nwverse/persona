@@ -9,10 +9,31 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/aiwire"
+	"github.com/nwverse/persona/server/internal/assistant/closedtasks"
+	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// defaultTrueBool decodes an optional JSON boolean that defaults to true when omitted or null.
+type defaultTrueBool struct {
+	set bool
+	val bool
+}
+
+func (b *defaultTrueBool) UnmarshalJSON(data []byte) error {
+	if strings.TrimSpace(string(data)) == "null" {
+		b.set, b.val = false, false
+		return nil
+	}
+	var v bool
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	b.set, b.val = true, v
+	return nil
+}
 
 // ownConfig is what the manager's manager.json says that the hub's hello used to (docs/operations/config.md "manager.json"):
 // whose assistant it is, where it runs by default, the Agents business's limits, the knowledge base, the models and how
@@ -21,17 +42,21 @@ import (
 type ownConfig struct {
 	ProjectReview projectReviewConfig `json:"project_review"`
 	Assistant     *struct {
-		Owner                         *string `json:"owner"`
-		Notes                         *string `json:"notes"`
-		Machine                       *string `json:"machine"`
-		Launcher                      *string `json:"launcher"`
-		MemoryDreaming                bool    `json:"memory_dreaming"`
-		CompleteAgentlessTodos        bool    `json:"complete_agentless_todos"`
-		AutoApproveReversibleSettings bool    `json:"auto_approve_reversible_settings"`
-		SupervisionBatchMinutes       *int    `json:"supervision_batch_minutes"`
-		TaskExecutionWaitSeconds      *int    `json:"task_execution_wait_seconds"`
-		TaskExecutionLegacyFallback   *bool   `json:"task_execution_legacy_fallback"`
-		NodeUpdateHandoffGraceSeconds *int    `json:"node_update_handoff_grace_seconds"`
+		Owner                         *string                  `json:"owner"`
+		Notes                         *string                  `json:"notes"`
+		Machine                       *string                  `json:"machine"`
+		Launcher                      *string                  `json:"launcher"`
+		MemoryDreaming                bool                     `json:"memory_dreaming"`
+		CompleteAgentlessTodos        bool                     `json:"complete_agentless_todos"`
+		AutoApproveReversibleSettings bool                     `json:"auto_approve_reversible_settings"`
+		SupervisionBatchMinutes       *int                     `json:"supervision_batch_minutes"`
+		TaskExecutionWaitSeconds      *int                     `json:"task_execution_wait_seconds"`
+		TaskExecutionLegacyFallback   *bool                    `json:"task_execution_legacy_fallback"`
+		NodeUpdateHandoffGraceSeconds *int                     `json:"node_update_handoff_grace_seconds"`
+		ClosedWorktreeTTLHours        *int                     `json:"closed_worktree_ttl_hours"`
+		AssistantRewindEnabled        defaultTrueBool          `json:"assistant_rewind_enabled"`
+		CommandGate                   *proto.CommandGatePolicy `json:"command_gate,omitempty"`
+		AutoFreshSegment              *segmentrotate.Config    `json:"auto_fresh_segment,omitempty"`
 	} `json:"assistant"`
 	Agents *assistantwire.AgentsConfig `json:"agents"`
 	KB     *struct {
@@ -52,6 +77,9 @@ type ownConfig struct {
 		// SpeakerTurnsImport: debug-only switch enabling PUT /api/v1/recordings/{id}/speakers/turns (#17674); off by
 		// default, read once at manager start, and never changeable from an app or PUT /api/v1/assistant.
 		SpeakerTurnsImport bool `json:"speaker_turns_import"`
+		// ProjectsExistingOnly: when true, automatic compression only attaches activity to existing projects and never
+		// creates new projects on the fly (#21812).
+		ProjectsExistingOnly bool `json:"projects_existing_only,omitempty"`
 	} `json:"kb"`
 	AI *aiwire.Config `json:"ai"`
 	// Inbox: of it the hello carried the models and the AI twin's machine, each replaced only when it is there (the
@@ -73,7 +101,8 @@ func readOwnConfig(file string) (ownConfig, error) {
 	if file == "" {
 		return c, nil
 	}
-	b, err := managerconf.Sections(file, "project_review")
+	b, err := managerconf.Sections(file, "project_review", "assistant.assistant_rewind_enabled", "assistant.command_gate", "assistant.auto_fresh_segment",
+		"assistant.closed_worktree_ttl_hours")
 	if err != nil {
 		if os.IsNotExist(err) {
 			return c, nil
@@ -94,6 +123,14 @@ func readOwnConfig(file string) (ownConfig, error) {
 		}
 		if a.NodeUpdateHandoffGraceSeconds != nil && (*a.NodeUpdateHandoffGraceSeconds < 0 || *a.NodeUpdateHandoffGraceSeconds > proto.MaxNodeUpdateHandoffGraceSeconds) {
 			return c, fmt.Errorf("assistant.node_update_handoff_grace_seconds must be between 0 and %d", proto.MaxNodeUpdateHandoffGraceSeconds)
+		}
+		if a.ClosedWorktreeTTLHours != nil && (*a.ClosedWorktreeTTLHours < 0 || *a.ClosedWorktreeTTLHours > closedtasks.MaxWorktreeTTLHours) {
+			return c, fmt.Errorf("assistant.closed_worktree_ttl_hours must be between 0 and %d", closedtasks.MaxWorktreeTTLHours)
+		}
+		if a.AutoFreshSegment != nil {
+			if err := a.AutoFreshSegment.Validate(); err != nil {
+				return c, err
+			}
 		}
 	}
 	return c, c.ProjectReview.validate()
@@ -119,6 +156,12 @@ func (c ownConfig) over(h Hello) Hello {
 		if a.NodeUpdateHandoffGraceSeconds != nil {
 			h.Assistant.NodeUpdateHandoffGraceSeconds = a.NodeUpdateHandoffGraceSeconds
 		}
+		if a.ClosedWorktreeTTLHours != nil {
+			h.Assistant.ClosedWorktreeTTLHours = a.ClosedWorktreeTTLHours
+		}
+		if a.AssistantRewindEnabled.set {
+			h.Assistant.AssistantRewindOff = !a.AssistantRewindEnabled.val
+		}
 		if a.Owner != nil {
 			h.Owner = strings.TrimSpace(*a.Owner)
 		}
@@ -138,7 +181,7 @@ func (c ownConfig) over(h Hello) Hello {
 	if k := c.KB; k != nil {
 		h.KB = &assistantwire.KBSettings{Off: k.Enabled != nil && !*k.Enabled, ReadOnly: k.ReadOnly, TextDays: k.TextDays,
 			AttachmentDays: k.AttachmentDays, ExtraDirs: k.ExtraDirs, RemoteFolders: k.RemoteFolders, AttachmentDaysBySource: positiveDays(k.AttachmentDaysBySource), History: k.History,
-			LarkMinutes: k.LarkMinutes, ImportProvider: k.ImportProvider}
+			LarkMinutes: k.LarkMinutes, ImportProvider: k.ImportProvider, ProjectsExistingOnly: k.ProjectsExistingOnly}
 		h.Models.KBAI = k.AI
 	}
 	if c.AI != nil {
@@ -170,6 +213,19 @@ func (c ownConfig) over(h Hello) Hello {
 		h.KB = &assistantwire.KBSettings{}
 	}
 	return h
+}
+
+// readCommandGatePolicy reads the file-only assistant.command_gate policy from manager.json.
+// A missing file or omitted section returns the zero policy (all flags false).
+func readCommandGatePolicy(file string) (proto.CommandGatePolicy, error) {
+	c, err := readOwnConfig(file)
+	if err != nil {
+		return proto.CommandGatePolicy{}, err
+	}
+	if c.Assistant == nil || c.Assistant.CommandGate == nil {
+		return proto.CommandGatePolicy{}, nil
+	}
+	return *c.Assistant.CommandGate, nil
 }
 
 // positiveDays is m without its non-positive values (a source with 0 days keeps attachment_days); nil when none is

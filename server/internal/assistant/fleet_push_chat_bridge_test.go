@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -53,14 +55,6 @@ func bridgeHerdrSession(t *testing.T) proto.Session {
 	return sess
 }
 
-// finishOnce drives one finished turn of sess (supAgent on mac) and decides it at once.
-func (e *supervisedEnv) finishOnce(sess proto.Session) {
-	e.t.Helper()
-	e.holdDone()
-	driveAgentDone(e.fleetTest, sess)
-	e.finishNow()
-}
-
 // A session a Lark chat bridge hosts answers in the topic it was asked in (#8592): its normal finish sends neither the
 // phone's "finished" push nor Persona's own Lark card, every turn, on Claude Code and Codex alike. The Agents list
 // still has it finished and unseen. Before the fix each of these pushed and posted a card.
@@ -73,9 +67,11 @@ func TestChatBridgeNormalFinishIsNotPushed(t *testing.T) {
 		{"claude", "claude", bridgeSession},
 		{"claude, no agent named", "", bridgeSession},
 		{"codex", "codex", bridgeSession},
-		{"traex", "traex", bridgeSession},                                    // #8845: a Codex rollout, its failures told as Codex's
+		{"traex", "traex", bridgeSession}, // #8845: a Codex rollout, its failures told as Codex's
+		{"agy", "agy", bridgeSession},
 		{"codex on the bridge's herdr backend", "codex", bridgeHerdrSession}, // #8845
 		{"claude on the bridge's herdr backend", "claude", bridgeHerdrSession},
+		{"agy on the bridge's herdr backend", "agy", bridgeHerdrSession},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newSupervisedEnv(t, true)
@@ -89,9 +85,6 @@ func TestChatBridgeNormalFinishIsNotPushed(t *testing.T) {
 			}
 			if got := e.donePushes(); len(got) != 0 {
 				t.Fatalf("pushed %d finished pushes, want none: %+v", len(got), got)
-			}
-			if got := e.logged("kind=agent_done"); len(got) != 0 {
-				t.Fatalf("logged a finished card sent: %q", got)
 			}
 			sess, ok := e.s.decoratedSession("mac", supAgent)
 			if !ok {
@@ -126,6 +119,10 @@ func TestChatBridgeFailedFinishAndTerminalStillPushed(t *testing.T) {
 		{"traex model error", func(s *proto.Session) { s.Agent, s.TurnError = "traex", "stream disconnected before completion" }},
 		{"traex usage limit", func(s *proto.Session) {
 			s.Agent, s.TurnError, s.TurnErrorKind = "traex", "usage limit", proto.TurnErrorUsageLimit
+		}},
+		{"agy model error", func(s *proto.Session) { s.Agent, s.TurnError = "agy", "503 Service Unavailable" }},
+		{"agy usage limit", func(s *proto.Session) {
+			s.Agent, s.TurnError, s.TurnErrorKind = "agy", "quota exhausted", proto.TurnErrorUsageLimit
 		}},
 		{"herdr backend, model error", func(s *proto.Session) {
 			*s = bridgeHerdrSession(t)

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // Unit & integration tests for the lazy-loaded unified Integrations & Extensions list view,
 // object deduplication, capability filter chips, Extension Market entry, IntegrationDetail mounting,
-// bidirectional legacy route redirects, and Settings navigation collapse under integrations_v2 (#14874).
+// legacy bookmark redirects and the Integrations Settings entry (#14874).
 import { registerTestMailbox } from "../../test/mailbox-fixture";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -59,6 +59,7 @@ vi.mock("./IntegrationDetail", () => ({
     prefill,
     onBack,
     onClose,
+    onSwitchAssistant,
     onUpgrade,
     onPage,
     onSettings,
@@ -68,6 +69,7 @@ vi.mock("./IntegrationDetail", () => ({
     prefill?: Record<string, unknown>;
     onBack?: () => void;
     onClose?: () => void;
+    onSwitchAssistant?: () => void;
     onUpgrade?: (market: string, id: string, manager?: string) => void;
     onPage?: (extId: string, uiId: string, manager?: string) => void;
     onSettings?: (url: string) => void;
@@ -90,6 +92,11 @@ vi.mock("./IntegrationDetail", () => ({
       {onClose && (
         <button type="button" data-mock-detail-close onClick={onClose}>
           Close
+        </button>
+      )}
+      {onSwitchAssistant && (
+        <button type="button" data-mock-detail-switch onClick={onSwitchAssistant}>
+          Switch
         </button>
       )}
       {onUpgrade && (
@@ -131,17 +138,15 @@ vi.mock("./ExtensionMarket", () => ({
     onBack,
     backLabel,
     onOpen,
-    onMarkets,
     onManageMarkets,
   }: {
     manager?: string;
     onBack?: () => void;
     backLabel?: string;
     onOpen: (it: { market: string; id: string }) => void;
-    onMarkets?: () => void;
     onManageMarkets?: () => void;
   }) => {
-    const manage = onManageMarkets ?? onMarkets;
+    const manage = onManageMarkets;
     return (
       <div data-mock-market-catalog data-back-label={backLabel ?? ""} data-manager={manager}>
         {onBack && <button type="button" data-mock-market-back onClick={onBack}>Back</button>}
@@ -207,18 +212,6 @@ vi.mock("./AssistantSettings", () => ({ AssistantSettings: () => <div data-page=
 vi.mock("./SidebarPages", () => ({ SidebarPagesGroup: () => <div data-page="sidebar-pages" /> }));
 vi.mock("./StartPage", () => ({ StartPageGroup: () => <div data-page="start-page" /> }));
 vi.mock("./AgentSettings", () => ({ AgentSettings: () => <div data-page="agent" /> }));
-vi.mock("./Extensions", () => ({
-  Extensions: ({ open }: { open: string | null }) => <div data-page="legacy-extensions" data-open={open ?? ""} />,
-}));
-vi.mock("./Connectors", () => ({
-  Connectors: ({ open }: { open: string | null }) => <div data-page="legacy-connectors" data-open={open ?? ""} />,
-}));
-vi.mock("./Channels", () => ({
-  ChannelList: () => <div data-page="legacy-channels-list" />,
-  ChannelPage: ({ id, manager }: { id: string; manager?: string }) => (
-    <div data-page="legacy-channel-detail" data-id={id} data-manager={manager ?? ""} />
-  ),
-}));
 vi.mock("./HubSettings", () => ({ HubSettings: () => <div data-page="hub" /> }));
 vi.mock("./AgentGroup", () => ({ AgentGroup: () => <div data-page="agent-group" /> }));
 vi.mock("../../lib/pwa", async (original) => ({ ...(await original<typeof import("../../lib/pwa")>()), useInstall: () => "installed" }));
@@ -247,7 +240,8 @@ import {
   orderFlatIntegrationItems,
   resolveIntegrationTarget,
 } from "./integrations/catalog";
-import { decodeIntegrationsRoute, integrationHref, integrationScope, type IntegrationsRoute } from "./integrations-route";
+import { integrationHref, integrationManager, integrationScope, type IntegrationsRoute } from "../../lib/settings-href";
+import { decodeIntegrationsRoute } from "./integrations/compat/legacy-routes";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -398,7 +392,7 @@ const flush = async () => {
 };
 
 const parseRoute = (sub: string | null) => decodeIntegrationsRoute("integrations", sub);
-const subOf = (route: IntegrationsRoute) => new URL(integrationHref(route), location.origin).searchParams.get("integration");
+const subOf = (route: IntegrationsRoute) => new URL(integrationHref(route.view, integrationManager(route.scope), route.filter), location.origin).searchParams.get("integration");
 const show = (sub: string | null, props: Partial<IntegrationsProps> = {}) =>
   <Integrations route={parseRoute(sub)} onOpen={() => {}} onBack={() => {}} {...props} />;
 
@@ -558,6 +552,7 @@ function stubFullHubFetch(overrides?: {
           ? Promise.resolve(json({ error: "not found" }, 404))
           : Promise.resolve(json({ enabled: true, has_secret: true, connected: true, bot_name: "Feishu Bot" }));
       }
+      if (path === "/api/v1/auth/tokens") return Promise.resolve(json({ current: "", tokens: [] }));
       if (path === "/api/v1/managers") {
         return Promise.resolve(json({ default: "assistant", managers: [{ id: "assistant", name: "助手", online: true, builtin: true }, { id: "work", name: "Work", online: true }] }));
       }
@@ -617,7 +612,7 @@ describe("Integrations server catalog", () => {
     expect(host.querySelector('[data-testid="integrations-market-entry"]')).not.toBeNull();
     expect(fetcher.mock.calls.every(([url]) => /\/managers$|\/integrations$|\/-\/markets$/.test(url))).toBe(true);
     await act(async () => row.click());
-    expect(onOpen).toHaveBeenCalledWith({ scope: { kind: "owned", manager: "assistant" }, view: { kind: "extension", id: "gateway" }, filter: "all" }, "push");
+    expect(onOpen).toHaveBeenCalledWith({ scope: { kind: "current" }, view: { kind: "extension", id: "gateway" }, filter: "all" }, "push");
   });
 
   it("keeps successful rows and lets the user retry a partial capability failure", async () => {
@@ -650,14 +645,32 @@ describe("Integrations server catalog", () => {
     await act(async () => root.render(<Integrations route={route} onOpen={() => {}} onBack={() => {}} />));
     await flush();
     expect(host.querySelector("[data-integrations-empty]")).toBeNull();
-    const alert = host.querySelector('[role="alert"]')!;
+    const alert = host.querySelector('[data-settings-group="integrations"] [role="alert"]')!;
     expect(alert).not.toBeNull();
     failed = false;
     await act(async () => alert.parentElement?.querySelector("button")?.click());
     await flush();
     expect(host.querySelector('[role="alert"]')).toBeNull();
-    expect(host.querySelector("[data-integrations-empty]")).not.toBeNull();
+    expect(host.querySelector('[data-settings-group="integrations"] [data-integrations-empty]')).not.toBeNull();
     expect(fetcher.mock.calls.every(([url]) => /\/managers$|\/integrations$|\/-\/markets$/.test(url))).toBe(true);
+  });
+
+  it("keeps cached catalog rows and shows read problem banner instead of replacing the list on transient refresh failure", async () => {
+    let failed = false;
+    serveProjection(() => failed ? json({ error: "temporarily unavailable", code: "unavailable" }, 503)
+      : json({ items: [gateway], counts: { all: 1, channels: 1, data: 0, tools: 1 }, availability: [] }));
+    await act(async () => root.render(<Integrations route={route} onOpen={() => {}} onBack={() => {}} />));
+    await flush();
+    expect(host.querySelector('[data-integration-id="gateway"]')).not.toBeNull();
+    failed = true;
+    const refreshBtn = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("settings-integrations.refresh")}"]`)!;
+    await act(async () => refreshBtn.click());
+    await flush();
+    expect(host.querySelector('[data-integration-id="gateway"]')).not.toBeNull();
+    expect(host.querySelector("[data-integrations-empty]")).toBeNull();
+    const alert = host.querySelector('[role="alert"]')!;
+    expect(alert).not.toBeNull();
+    expect(alert.closest('[data-settings-group="integrations"]')).toBeNull();
   });
 
   it("keeps the legacy catalog on a hub from before the roster", async () => {
@@ -685,7 +698,7 @@ describe("Integrations server catalog", () => {
     expect(row.closest('[data-integration-group="flat"]')).not.toBeNull();
     await act(async () => row.click());
     const opened = onOpen.mock.calls[0]![0];
-    expect(opened.scope).toEqual({ kind: "owned", manager: "assistant" });
+    expect(opened.scope).toEqual({ kind: "current" });
     await act(async () => root.render(<Integrations route={opened} onOpen={onOpen} onBack={() => {}} />));
     await flush();
     expect(host.querySelector('[data-integration-detail="standalone"] h1')?.textContent).toBe(item.name);
@@ -1038,7 +1051,7 @@ describe("Integrations unified list view", () => {
     const larkxRow = rows().find((r) => r.dataset.integrationId === "larkx")!;
     await act(async () => larkxRow.click());
     await flush();
-    expect(currentSub).toBe("ext:larkx@assistant");
+    expect(currentSub).toBe("ext:larkx");
     const split = host.querySelector<HTMLElement>("[data-integrations-split]")!;
     expect(split).not.toBeNull();
     expect(split.classList.contains("overflow-hidden")).toBe(true);
@@ -1381,7 +1394,7 @@ describe("Integrations unified list view", () => {
     expect(openSettingsBtn).not.toBeNull();
     await act(async () => openSettingsBtn.click());
     expect(onOpen).toHaveBeenCalledWith(
-      { scope: integrationScope("assistant"), view: { kind: "extension", id: "larkx" }, filter: "all" },
+      { scope: integrationScope(), view: { kind: "extension", id: "larkx" }, filter: "all" },
       undefined,
     );
     expect(onBack).not.toHaveBeenCalled();
@@ -1453,7 +1466,7 @@ describe("Integrations unified list view", () => {
   });
 });
 
-describe("Settings navigation collapse and bidirectional redirects under integrations_v2", () => {
+describe("Settings navigation and historical bookmarks", () => {
   it("retains the second channel's bookmark and selects its single extension row", async () => {
     vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(960);
     const second = { ...SAMPLE_CHANNELS.find((c) => c.id === "larkx-bot")!, id: "larkx-alerts", name: "Lark alerts" };
@@ -1483,29 +1496,8 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     expect(host.querySelector('[data-mock-integration-detail][data-id="larkx"]')?.getAttribute("data-prefill")).toBe(proposal);
   });
 
-  it("keeps legacy Channels/Connectors/Extensions tabs untouched when integrations_v2 is off and redirects /settings/integrations/*", async () => {
+  it("opens a legacy connector bookmark for its owner when that assistant has routing disabled", async () => {
     state.integrationsV2 = false;
-    stubFullHubFetch();
-    history.replaceState(null, "", "/settings/integrations/ext:larkx@work");
-    await act(async () => {
-      root.render(<Settings onToggleSidebar={() => {}} />);
-    });
-    await flush();
-
-    // Redirected cleanly back to legacy Extensions with @work preserved, zero 404/white screen.
-    expect(location.pathname + location.search).toBe("/settings?tab=extensions&manager=work&extension=larkx%40work");
-    const opens = [...host.querySelectorAll('[data-page="legacy-extensions"]')].map((el) => el.getAttribute("data-open"));
-    expect(opens).toContain("larkx@work");
-
-    const navText = host.querySelector("nav")?.textContent ?? "";
-    expect(navText).toContain(t("settings-nav.tab_channels"));
-    expect(navText).toContain(t("settings-nav.tab_connectors"));
-    expect(navText).toContain(t("settings-nav.tab_extensions"));
-    expect(navText).not.toContain(t("settings-nav.tab_integrations"));
-  });
-
-  it("collapses Channels/Connectors/Extensions into one Integrations entry when integrations_v2 is on and redirects legacy deep links", async () => {
-    state.integrationsV2 = true;
     stubFullHubFetch();
     history.replaceState(null, "", "/settings/connectors/github@work");
     await act(async () => {
@@ -1522,31 +1514,6 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     expect(navButtons).not.toContain(t("settings-nav.tab_channels"));
     expect(navButtons).not.toContain(t("settings-nav.tab_connectors"));
     expect(navButtons).not.toContain(t("settings-nav.tab_extensions"));
-  });
-
-  it("reconciles seamlessly when integrations_v2 toggles off while viewing an integration detail", async () => {
-    state.integrationsV2 = true;
-    stubFullHubFetch();
-    history.replaceState(null, "", "/settings?tab=integrations&integration=ext%3Alarkx");
-    await act(async () => {
-      root.render(<Settings onToggleSidebar={() => {}} />);
-    });
-    await flush();
-    expect(host.querySelector("[data-mock-integration-detail]")?.getAttribute("data-id")).toBe("larkx");
-
-    // Flip integrations_v2 off and re-render: smoothly redirects to legacy Extensions without white screen.
-    state.integrationsV2 = false;
-    await act(async () => {
-      root.render(<Settings onToggleSidebar={() => {}} />);
-    });
-    await flush();
-    expect(location.pathname + location.search).toBe("/settings?tab=extensions&extension=larkx");
-    const opens = [...host.querySelectorAll('[data-page="legacy-extensions"]')].map((el) => el.getAttribute("data-open"));
-    expect(opens).toContain("larkx");
-    // Legacy Extensions stays on the original single outer scroller (zero split-host change).
-    const region = host.querySelector<HTMLElement>('[role="region"]')!;
-    expect(region.hasAttribute("data-integrations-split-host")).toBe(false);
-    expect(region.classList.contains("overflow-y-auto")).toBe(true);
   });
 
   it("keeps chip selection, reloads and legacy in-app navigation in sync with the URL", async () => {
@@ -1609,11 +1576,13 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     stubFullHubFetch();
 
     let hostWidth = 920;
-    let resized!: () => void;
+    // every observer of the content host hears its resize (the long page's own, while it was shown, too)
+    const notifies: (() => void)[] = [];
+    const resized = () => { for (const notify of notifies) notify(); };
     vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(() => hostWidth);
     vi.stubGlobal("ResizeObserver", class {
       constructor(private notify: () => void) {}
-      observe(el: Element) { if (el.matches('[role="region"]')) resized = this.notify; }
+      observe(el: Element) { if (el.matches('[role="region"]')) notifies.push(this.notify); }
       disconnect() {}
     });
 
@@ -1842,7 +1811,7 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     }
   });
 
-  it("hides the Data Flow view switcher when hub lacks inbox_sources and redirects -sources to legacy sources when integrations_v2 is off", async () => {
+  it("hides Data flow without Inbox Sources and resolves old source bookmarks when the feature is offered", async () => {
     state.integrationsV2 = true;
     state.features = ["channels", "extension_manager", "connectors", "lark"];
     stubFullHubFetch();
@@ -1853,22 +1822,6 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     await flush();
     expect(host.querySelector("[data-integrations-view-switch]")).toBeNull();
 
-    // Flip integrations_v2 off while at -sources: redirects cleanly to legacy ?tab=sources and restores standalone nav.
-    state.integrationsV2 = false;
-    state.features = ["channels", "extension_manager", "connectors", "lark", "inbox_sources"];
-    history.replaceState(null, "", "/settings?tab=integrations&integration=-sources");
-    await act(async () => root.render(null));
-    await act(async () => {
-      root.render(<Settings onToggleSidebar={() => {}} />);
-    });
-    await flush();
-    expect(location.pathname + location.search).toBe("/settings?tab=sources");
-    const restoredNav = [...host.querySelectorAll<HTMLButtonElement>("nav button")].map((b) => b.textContent ?? "");
-    expect(restoredNav).toContain(t("settings-nav.tab_sources"));
-    expect(restoredNav).not.toContain(t("settings-nav.tab_integrations"));
-
-    // Flip back to integrations_v2=true from /settings?tab=sources: redirects straight into Data Flow view.
-    state.integrationsV2 = true;
     state.features = ["channels", "extension_manager", "connectors", "lark", "source_subscriptions", "inbox_sources", "inbox_sources_graph"];
     stubFullHubFetch({ subscriptions: SAMPLE_SUBSCRIPTIONS, inboxTodoForward: false });
     history.replaceState(null, "", "/settings?tab=sources");
@@ -1982,7 +1935,7 @@ describe("Settings navigation collapse and bidirectional redirects under integra
 
     await act(async () => host.querySelector<HTMLButtonElement>("[data-mock-detail-upgrade]")!.click());
     await flush();
-    expect(new URLSearchParams(location.search).get("integration")).toBe("-market/official/larkx@assistant");
+    expect(new URLSearchParams(location.search).get("integration")).toBe("-market/official/larkx");
     expect(host.querySelector("[data-mock-market-item]")?.getAttribute("data-id")).toBe("larkx");
 
     await waitPop(() => host.querySelector<HTMLButtonElement>("[data-mock-item-back]")!.click());
@@ -1990,7 +1943,7 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     expect(new URLSearchParams(location.search).get("integration")).toBe("ext:larkx");
     expect(host.querySelector("[data-mock-integration-detail]")?.getAttribute("data-id")).toBe("larkx");
 
-    // 2. Non-default assistant: ext:larkx@work -> Upgrade -> Back returns to ext:larkx@work.
+    // 2. A deep link to another assistant keeps that owner through Upgrade and Back.
     await act(async () => root.render(null));
     history.replaceState(null, "", "/settings?tab=integrations&integration=ext%3Alarkx%40work");
     await act(async () => {
@@ -2015,7 +1968,7 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     await flush();
     await act(async () => host.querySelector<HTMLButtonElement>("[data-mock-detail-upgrade]")!.click());
     await flush();
-    expect(new URLSearchParams(location.search).get("integration")).toBe("-market/official/larkx@assistant");
+    expect(new URLSearchParams(location.search).get("integration")).toBe("-market/official/larkx");
     await waitPop(() => host.querySelector<HTMLButtonElement>("header button")!.click());
     await flush();
     expect(new URLSearchParams(location.search).get("integration")).toBe("ext:larkx");
@@ -2030,7 +1983,7 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     await flush();
     await act(async () => host.querySelector<HTMLButtonElement>("[data-mock-market-open]")!.click());
     await flush();
-    expect(new URLSearchParams(location.search).get("integration")).toBe("-market/official/demo-ext@assistant");
+    expect(new URLSearchParams(location.search).get("integration")).toBe("-market/official/demo-ext");
     await waitPop(() => host.querySelector<HTMLButtonElement>("[data-mock-item-back]")!.click());
     await flush();
     expect(new URLSearchParams(location.search).get("integration")).toBe("-market");
@@ -2062,7 +2015,7 @@ describe("Settings navigation collapse and bidirectional redirects under integra
 
     await act(async () => host.querySelector<HTMLButtonElement>('[data-integration-id="larkx"]')!.click());
     await flush();
-    expect(new URLSearchParams(location.search).get("integration")).toBe("ext:larkx@assistant");
+    expect(new URLSearchParams(location.search).get("integration")).toBe("ext:larkx");
 
     await act(async () => host.querySelector<HTMLButtonElement>("[data-mock-detail-sources]")!.click());
     await flush();
@@ -2073,7 +2026,7 @@ describe("Settings navigation collapse and bidirectional redirects under integra
 
     await waitPop(() => pushBackBtn.click());
     await flush();
-    expect(new URLSearchParams(location.search).get("integration")).toBe("ext:larkx@assistant");
+    expect(new URLSearchParams(location.search).get("integration")).toBe("ext:larkx");
     expect(host.querySelector("[data-mock-integration-detail]")?.getAttribute("data-id")).toBe("larkx");
 
     // Back from ext:larkx returns cleanly to the Integrations list.
@@ -2113,6 +2066,50 @@ describe("assistant isolation across integration routes", () => {
   beforeEach(() => {
     state.features.push("source_subscriptions", "inbox_sources", "inbox_sources_graph");
     stubFullHubFetch();
+  });
+
+  it.each([["assistant", "work"], ["work", "assistant"]])(
+    "opens %s's items on the current scope and shows %s's list after switching", async (manager, nextManager) => {
+      chooseManager(manager);
+      state.assistant = manager;
+      const [first, second] = SAMPLE_EXTENSIONS;
+      stubFullHubFetch({ extensions: [{ ...first!, manager }, { ...second!, manager: nextManager }], channels: [], connectors: [] });
+      const row = (id: string) => host.querySelector<HTMLButtonElement>(`[data-integration-id="${id}"]`);
+
+      await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
+      await flush();
+      expect(row("wechat")).toBeNull();
+      await act(async () => row("larkx")!.click());
+      expect(location.search).toBe("?tab=integrations&integration=ext%3Alarkx");
+      expect(host.querySelector("[data-mock-integration-detail]")?.getAttribute("data-manager")).toBe(manager);
+
+      state.assistant = nextManager;
+      await act(async () => chooseManager(nextManager));
+      expect(location.search).toBe("?tab=integrations");
+      expect(host.querySelector("[data-mock-integration-detail]")).toBeNull();
+      await flush();
+      expect(row("larkx")).toBeNull();
+      expect(row("wechat")).not.toBeNull();
+    },
+  );
+
+  it("reads legacy integration lists from the current or explicitly linked assistant", async () => {
+    chooseManager("work");
+    const fetcher = vi.mocked(fetch);
+    await act(async () => root.render(show(null)));
+    await flush();
+    expect(headersFor("/plugins", "GET")).toEqual(["work"]);
+    expect(headersFor("/channels", "GET")).toEqual(["work"]);
+    expect(headersFor("/connectors", "GET")).toEqual(["work"]);
+    expect(headersFor("/subscriptions", "GET")).toEqual(["work"]);
+    expect(headersFor("/auth/tokens", "GET")).toEqual([]);
+
+    fetcher.mockClear();
+    await act(async () => root.render(show("ext:larkx@assistant")));
+    await flush();
+    expect(headersFor("/plugins", "GET")).toEqual(["assistant"]);
+    expect(headersFor("/channels", "GET")).toEqual(["assistant"]);
+    expect(headersFor("/connectors", "GET")).toEqual(["assistant"]);
   });
 
   it.each(["graph", "source"])("sends Set Up from the owned %s to its assistant's main conversation", async (view) => {
@@ -2161,7 +2158,7 @@ describe("assistant isolation across integration routes", () => {
     history.replaceState(null, "", "/settings?tab=integrations");
     await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
     await clickOption("[data-integrations-view-switch]", t("settings-integrations.view_sources"));
-    expect(new URLSearchParams(location.search).get("integration")).toBe("-sources@work");
+    expect(location.search).toBe("?tab=integrations&integration=-sources");
     expect(headersFor("/subscriptions/-/graph", "GET")).toEqual(["work"]);
     const returned = new Promise<void>((resolve) => addEventListener("popstate", () => resolve(), { once: true }));
     await clickOption("[data-integrations-view-switch]", t("settings-integrations.view_list"));
@@ -2185,32 +2182,27 @@ describe("assistant isolation across integration routes", () => {
     await flush();
     await act(async () => host.querySelector<HTMLButtonElement>("[data-mock-item-install]")!.click());
     expect(onOpen).toHaveBeenCalledWith({
-      scope: integrationScope("work"), view: { kind: "extension", id: "demo-ext" }, filter: "all",
+      scope: integrationScope(), view: { kind: "extension", id: "demo-ext" }, filter: "all",
     }, "replace");
   });
 
-  it.each([true, false])("reads and saves forwarding for the linked assistant with Labs enabled=%s", async (v2) => {
+  it.each([true, false])("reads and saves forwarding for the linked assistant with a legacy routing flag of %s", async (v2) => {
     state.integrationsV2 = v2;
     history.replaceState(null, "", v2 ? "/settings?tab=integrations&integration=-sources%40work" : "/settings?tab=sources&manager=work");
     await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
     await flush();
-    if (v2) {
-      await act(async () => host.querySelector<HTMLButtonElement>('[data-flow-tab="rules"]')!.click());
-      await flush();
-    }
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-flow-tab="rules"]')!.click());
+    await flush();
     expect(headersFor("/assistant", "GET").length).toBeGreaterThan(0);
     expect(new Set(headersFor("/assistant", "GET"))).toEqual(new Set(["work"]));
     const toggle = host.querySelector<HTMLButtonElement>('[data-settings-group="inbox-todo-forward"] [role="switch"]')!;
     await act(async () => toggle.click());
     expect(headersFor("/assistant", "PUT")).toEqual(["work"]);
     expect(toggle.getAttribute("aria-checked")).toBe("true");
-    if (v2) {
-      await act(async () => host.querySelector<HTMLButtonElement>('[data-flow-tab="sources"]')!.click());
-      await flush();
-    }
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-flow-tab="sources"]')!.click());
+    await flush();
     expect(headersFor("/subscriptions/-/ui", "POST")).toEqual(["work"]);
     expect(host.textContent).toContain("Sources for work");
-    if (!v2) await clickOption('[data-settings-group="inbox-sources"]', t("subscriptions.view_graph"));
     await act(async () => vi.dynamicImportSettled());
     await flush();
     expect(headersFor("/subscriptions/-/graph", "GET")).toEqual(["work"]);
@@ -2231,22 +2223,25 @@ describe("assistant isolation across integration routes", () => {
     await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
     await flush();
 
-    // Ambiguous "Integrations | Data flow" segmented toggle is hidden on cross-assistant deep links.
+    // Ambiguous "Integrations | Data flow" segmented toggle and foreign marketplace button are hidden on cross-assistant deep links.
     expect(host.querySelector("[data-integrations-view-switch]")).toBeNull();
+    expect(host.querySelector('[data-testid="integrations-market-entry"]')).toBeNull();
     const crossNav = host.querySelector<HTMLElement>("[data-integrations-cross-assistant-nav]")!;
     expect(crossNav).not.toBeNull();
+    expect(crossNav.querySelector('[data-owner-mark="work"]')).not.toBeNull();
     const backBtn = crossNav.querySelector<HTMLButtonElement>('[data-testid="integrations-cross-assistant-back"]')!;
     const switchBtn = crossNav.querySelector<HTMLButtonElement>('[data-testid="integrations-switch-assistant"]')!;
     expect(backBtn).not.toBeNull();
     expect(switchBtn).not.toBeNull();
     expect(switchBtn.textContent).toContain(t("settings-integrations.switch_assistant_integrations", { name: "Work" }));
 
-    // Back opens the linked assistant’s directory while the sidebar keeps its selection.
+    // Back returns to the current assistant's directory while the sidebar keeps its selection.
     await act(async () => backBtn.click());
     await flush();
     expect(chosenManager()).toBeNull();
     expect(host.querySelector("[data-integrations-list]")).not.toBeNull();
-    expect(new URLSearchParams(location.search).get("manager")).toBe("work");
+    expect(new URLSearchParams(location.search).get("manager")).toBeNull();
+    expect(new URLSearchParams(location.search).get("integration")).toBeNull();
 
     // Re-open -sources@work and explicitly click "Switch to Work": now global assistant switches intentionally.
     await act(async () => root.render(null));
@@ -2741,5 +2736,194 @@ describe("Track 1 PR 1 homepage redesign & navigation closure (#18332)", () => {
     await flush();
     expect(currentRoute.view).toEqual({ kind: "data-flow", tab: "rules" });
     expect(host.querySelector('[data-flow-panel="rules"]')).not.toBeNull();
+  });
+});
+
+describe("cross-assistant deep-link single-pane boundary (#18622)", () => {
+  beforeEach(() => {
+    state.features.push("source_subscriptions", "inbox_sources", "inbox_sources_graph");
+    stubFullHubFetch();
+  });
+
+  it("renders wide desktop cross-assistant detail as a focused single pane without the other assistant's list or toolbar", async () => {
+    chooseManager("work");
+    state.assistant = "work";
+    const [asunaExt, workExt] = SAMPLE_EXTENSIONS;
+    stubFullHubFetch({
+      extensions: [
+        { ...asunaExt!, id: "steam", name: "Steam", manager: "assistant" },
+        { ...workExt!, id: "wechat", name: "WeChat Bot", manager: "work" },
+      ],
+      channels: [],
+      connectors: [],
+    });
+    const measure = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(1100);
+    await act(async () => loadRoster());
+
+    try {
+      history.replaceState(null, "", "/settings?tab=integrations&integration=ext%3Asteam%40assistant");
+      await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
+      await flush();
+
+      // Never renders split-pane list, toolbar, or foreign marketplace beside Work's Settings sidebar.
+      const region = host.querySelector<HTMLElement>('[role="region"]')!;
+      expect(region.hasAttribute("data-integrations-split-host")).toBe(false);
+      expect(region.classList.contains("overflow-y-auto")).toBe(true);
+      expect(host.querySelector("[data-integrations-split]")).toBeNull();
+      expect(host.querySelector("[data-integrations-list]")).toBeNull();
+      expect(host.querySelector("[data-integrations-toolbar]")).toBeNull();
+      expect(host.querySelector('[data-testid="integrations-market-entry"]')).toBeNull();
+
+      const singlePane = host.querySelector<HTMLElement>('[data-integrations-cross-assistant-detail="assistant"]')!;
+      expect(singlePane).not.toBeNull();
+      expect(singlePane.innerHTML).toContain("max-w-[820px]");
+
+      const detail = host.querySelector<HTMLElement>('[data-mock-integration-detail][data-id="steam"]')!;
+      expect(detail).not.toBeNull();
+      expect(detail.getAttribute("data-manager")).toBe("assistant");
+      expect(detail.querySelector("[data-mock-detail-close]")).toBeNull();
+      expect(detail.querySelector("[data-mock-detail-back]")).not.toBeNull();
+      expect(detail.querySelector("[data-mock-detail-switch]")).not.toBeNull();
+
+      // Clicking Back returns to Work's own Integrations list (scope: current) without switching assistant.
+      await act(async () => detail.querySelector<HTMLButtonElement>("[data-mock-detail-back]")!.click());
+      await flush();
+      expect(chosenManager()).toBe("work");
+      expect(location.search).toBe("?tab=integrations");
+      expect(host.querySelector("[data-integrations-list]")).not.toBeNull();
+      expect(host.querySelector('[data-integration-id="wechat"]')).not.toBeNull();
+      expect(host.querySelector('[data-integration-id="steam"]')).toBeNull();
+
+      // Re-open cross-assistant deep link and verify Escape returns to Work's list (while respecting inputs/dialogs).
+      await act(async () => root.render(null));
+      history.replaceState(null, "", "/settings?tab=integrations&integration=ext%3Asteam%40assistant");
+      await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
+      await flush();
+      expect(host.querySelector('[data-mock-integration-detail][data-id="steam"]')).not.toBeNull();
+
+      const input = document.createElement("input");
+      host.append(input);
+      input.focus();
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      });
+      expect(host.querySelector('[data-mock-integration-detail][data-id="steam"]')).not.toBeNull();
+      input.blur();
+      input.remove();
+
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      });
+      await flush();
+      expect(location.search).toBe("?tab=integrations");
+      expect(chosenManager()).toBe("work");
+      expect(host.querySelector('[data-integration-id="wechat"]')).not.toBeNull();
+
+      // Re-open cross-assistant deep link and click Switch to Asuna -> switches global assistant and restores normal split-pane browsing.
+      await act(async () => root.render(null));
+      history.replaceState(null, "", "/settings?tab=integrations&integration=ext%3Asteam%40assistant");
+      await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
+      await flush();
+      await act(async () => host.querySelector<HTMLButtonElement>("[data-mock-detail-switch]")!.click());
+      await flush();
+      expect(chosenManager()).toBeNull();
+      expect(location.search).toBe("?tab=integrations");
+
+      state.assistant = "assistant";
+      await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
+      await flush();
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-integration-id="steam"]')!.click());
+      await flush();
+      expect(host.querySelector("[data-integrations-split]")).not.toBeNull();
+      expect(host.querySelector("[data-integrations-list]")).not.toBeNull();
+      expect(host.querySelector('[data-mock-integration-detail][data-id="steam"]')).not.toBeNull();
+    } finally {
+      measure.mockRestore();
+    }
+  });
+
+  it("frames direct cross-assistant list URLs consistently on desktop and phone and returns cleanly to the current assistant", async () => {
+    chooseManager("work");
+    state.assistant = "work";
+    const [asunaExt, workExt] = SAMPLE_EXTENSIONS;
+    stubFullHubFetch({
+      extensions: [
+        { ...asunaExt!, id: "steam", name: "Steam", manager: "assistant" },
+        { ...workExt!, id: "wechat", name: "WeChat Bot", manager: "work" },
+      ],
+      channels: [],
+      connectors: [],
+    });
+    await act(async () => loadRoster());
+
+    // Desktop direct cross-assistant list URL (?tab=integrations&manager=assistant while Work is selected).
+    history.replaceState(null, "", "/settings?tab=integrations&manager=assistant");
+    await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
+    await flush();
+
+    expect(host.querySelector("[data-integrations-view-switch]")).toBeNull();
+    expect(host.querySelector('[data-testid="integrations-market-entry"]')).toBeNull();
+    const nav = host.querySelector<HTMLElement>("[data-integrations-cross-assistant-nav]")!;
+    expect(nav).not.toBeNull();
+    expect(nav.querySelector('[data-owner-mark="assistant"]')).not.toBeNull();
+    const backBtn = nav.querySelector<HTMLButtonElement>('[data-testid="integrations-cross-assistant-back"]')!;
+    expect(backBtn.textContent).toContain(t("settings-integrations.back_to_assistant", { name: "Work" }));
+    expect(nav.querySelector<HTMLButtonElement>('[data-testid="integrations-switch-assistant"]')).not.toBeNull();
+
+    await act(async () => backBtn.click());
+    await flush();
+    expect(location.search).toBe("?tab=integrations");
+    expect(chosenManager()).toBe("work");
+    expect(host.querySelector("[data-integrations-cross-assistant-nav]")).toBeNull();
+    expect(host.querySelector('[data-integration-id="wechat"]')).not.toBeNull();
+    expect(host.querySelector('[data-integration-id="steam"]')).toBeNull();
+
+    // Phone cross-assistant list URL keeps CrossAssistantBanner visible, avoids duplicate Back, and header Back returns to Work's list.
+    state.phone = true;
+    state.twoCol = false;
+    await act(async () => root.render(null));
+    history.replaceState(null, "", "/settings?tab=integrations&manager=assistant");
+    await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
+    await flush();
+
+    const phoneNav = host.querySelector<HTMLElement>("[data-integrations-cross-assistant-nav]")!;
+    expect(phoneNav).not.toBeNull();
+    expect(phoneNav.querySelector('[data-owner-mark="assistant"]')).not.toBeNull();
+    expect(phoneNav.querySelector('[data-testid="integrations-cross-assistant-back"]')).toBeNull();
+    const headerBackBtn = host.querySelector<HTMLButtonElement>("header button")!;
+    await act(async () => headerBackBtn.click());
+    await flush();
+    expect(location.search).toBe("?tab=integrations");
+    expect(chosenManager()).toBe("work");
+    expect(host.querySelector("[data-integrations-cross-assistant-nav]")).toBeNull();
+  });
+
+  it("keeps same-assistant @current links on normal desktop split-pane without cross-assistant chrome", async () => {
+    chooseManager("work");
+    state.assistant = "work";
+    const [asunaExt, workExt] = SAMPLE_EXTENSIONS;
+    stubFullHubFetch({
+      extensions: [
+        { ...asunaExt!, id: "steam", name: "Steam", manager: "assistant" },
+        { ...workExt!, id: "wechat", name: "WeChat Bot", manager: "work" },
+      ],
+      channels: [],
+      connectors: [],
+    });
+    const measure = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(1100);
+    await act(async () => loadRoster());
+
+    try {
+      history.replaceState(null, "", "/settings?tab=integrations&integration=ext%3Awechat%40work");
+      await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
+      await flush();
+
+      expect(host.querySelector("[data-integrations-split]")).not.toBeNull();
+      expect(host.querySelector("[data-integrations-list]")).not.toBeNull();
+      expect(host.querySelector("[data-integrations-cross-assistant-detail]")).toBeNull();
+      expect(host.querySelector('[data-mock-integration-detail][data-id="wechat"] [data-mock-detail-close]')).not.toBeNull();
+    } finally {
+      measure.mockRestore();
+    }
   });
 });

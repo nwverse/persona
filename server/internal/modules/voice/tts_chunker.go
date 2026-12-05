@@ -35,7 +35,10 @@ type ttsChunkerConfig struct {
 	maxRunes int
 }
 
-const ttsChunkerHardBytes = 2048 // safety cap for malformed/unclosed Markdown links or huge tokens
+const (
+	ttsChunkerHardBytes         = 2048 // safety cap for malformed/unclosed Markdown links or huge tokens
+	ttsMaxPendingLinkLabelBytes = 256  // max unclosed "[..." bytes held while waiting for "]("
+)
 
 func defaultTTSChunkerConfig() ttsChunkerConfig {
 	return ttsChunkerConfig{
@@ -144,6 +147,7 @@ func (c *ttsChunker) findCut(s string, eof bool) int {
 	runes := 0
 	inWord := false
 	inLinkTarget := false
+	linkLabelEnd := -1
 	urlEnd := -1
 	lastSpace := -1
 	lastWeak := -1
@@ -158,6 +162,7 @@ func (c *ttsChunker) findCut(s string, eof bool) int {
 		if r == '\n' {
 			inWord = false
 			inLinkTarget = false
+			linkLabelEnd = -1
 			urlEnd = -1
 			atLineStart = true
 			lineStartIdx = next
@@ -178,15 +183,22 @@ func (c *ttsChunker) findCut(s string, eof bool) int {
 		}
 		if r == ']' && next < len(s) && s[next] == '(' {
 			inWord = false
+			linkLabelEnd = -1
 			inLinkTarget = true
 			i = next + 1
 			runes++
 			continue
 		}
+		if r == '[' && i > linkLabelEnd {
+			if end, ok := scanLinkLabelClose(s, i); ok {
+				linkLabelEnd = end
+			}
+		}
+		inLinkLabel := i <= linkLabelEnd
 
 		// Track bare URLs (http://, https://, ftp://, www.) so colons, dots, and query marks
 		// inside a URL never split the sentence.
-		if i >= urlEnd && isURLStart(s, i) {
+		if !inLinkLabel && i >= urlEnd && isURLStart(s, i) {
 			urlEnd = scanURLEnd(s, i)
 			// Count a bare URL as one word for weight tracking.
 			units += 2
@@ -240,6 +252,14 @@ func (c *ttsChunker) findCut(s string, eof bool) int {
 			inWord = false
 		}
 
+		if inLinkLabel {
+			if next >= ttsChunkerHardBytes {
+				return next
+			}
+			i = next
+			continue
+		}
+
 		if unicode.IsSpace(r) {
 			if (!first && units >= 10) || (first && units >= c.cfg.firstWeakMinUnits) {
 				lastSpace = next
@@ -251,13 +271,7 @@ func (c *ttsChunker) findCut(s string, eof bool) int {
 				i = next
 				continue
 			}
-			end := consumeClosers(s, next)
-			// Do not split if this punctuation is inside a Markdown link label right before "](".
-			if end < len(s) && s[end] == ']' && end+1 < len(s) && s[end+1] == '(' {
-				i = next
-				continue
-			}
-			return end
+			return consumeClosers(s, next)
 		}
 
 		if isWeakPunct(r) {
@@ -266,10 +280,6 @@ func (c *ttsChunker) findCut(s string, eof bool) int {
 				continue
 			}
 			end := consumeClosers(s, next)
-			if end < len(s) && s[end] == ']' && end+1 < len(s) && s[end+1] == '(' {
-				i = next
-				continue
-			}
 			if first && units >= c.cfg.firstWeakMinUnits {
 				return end
 			}
@@ -300,6 +310,30 @@ func (c *ttsChunker) findCut(s string, eof bool) int {
 		i = next
 	}
 	return 0
+}
+
+// scanLinkLabelClose reports whether '[' at openIdx starts a Markdown link or image label "[...]("
+// (or an in-progress streamed prefix of one near the end of s) and returns the inclusive byte index
+// through which splits and fallback cut points should be suppressed.
+func scanLinkLabelClose(s string, openIdx int) (int, bool) {
+	for k := openIdx + 1; k < len(s); k++ {
+		switch s[k] {
+		case '\n', '[':
+			return -1, false
+		case ']':
+			if k+1 < len(s) {
+				if s[k+1] == '(' {
+					return k, true
+				}
+				return -1, false
+			}
+			return k, true
+		}
+	}
+	if len(s)-openIdx <= ttsMaxPendingLinkLabelBytes {
+		return len(s), true
+	}
+	return -1, false
 }
 
 // shouldSkipDot reports whether '.' at index i (ending at next) should not end a sentence:

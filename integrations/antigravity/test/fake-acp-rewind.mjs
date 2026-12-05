@@ -204,6 +204,14 @@ input.on('line', (line) => {
     send({ id: req.id, error: { code: -32000, message: `Unsupported config option: ${req.params.configId}` } })
     return
   }
+  if (req.method === 'session/resume' && Array.isArray(snapshot.resumePlan) && snapshot.resumePlan.length) {
+    const step = snapshot.resumePlan.shift()
+    writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+    if (step?.error) {
+      send({ id: req.id, error: { code: -32603, message: step.error } })
+      return
+    }
+  }
   if (req.method === 'session/resume' && snapshot.resumeError) {
     send({ id: req.id, error: { code: -32603, message: snapshot.resumeError } })
     return
@@ -273,9 +281,10 @@ input.on('line', (line) => {
         append('PLANNER_RESPONSE', { content: plan.flushReply.reply })
       }
       if (plan.export) {
-        append('USER_INPUT', { content: (plan.planMode ? '/plan ' : '') + req.params.prompt[0].text })
+        if (!plan.skipInput) append('USER_INPUT', { content: (plan.planMode ? '/plan ' : '') + req.params.prompt[0].text })
         if (plan.undatedStep) appendFileSync(transcript,
           JSON.stringify({ type: 'SYSTEM_MESSAGE', content: 'System notice.', step_index: index++, status: 'DONE' }) + '\n')
+        if (plan.checkpoint) append('CHECKPOINT', { source: 'SYSTEM' })
         if (plan.error) append('ERROR_MESSAGE', { content: plan.error })
         if ((plan.reply !== undefined && !plan.streamOnly) || plan.thinking || plan.calls) {
           let content = plan.reply

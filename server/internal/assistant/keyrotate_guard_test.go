@@ -78,6 +78,7 @@ func TestPlacesThatSealAreKnown(t *testing.T) {
 		"internal/assistant/keyrotate.go":                     1, // the rotation itself
 		"internal/assistant/execution_channels.go":            1, // execution.channels (and its ledger): headers
 		"internal/assistant/execution_channel_credentials.go": 2, // execution.channels (and its ledger): key and its reference
+		"internal/assistant/execution_extension_channels.go":  1, // execution.channels: an adopted extension channel's headers
 		"internal/extmgr/manager.go":                          3, // its box, sealKey
 		"internal/extmgr/extensions.go":                       1, // hubSealer: the registry's plugin_secrets
 		"internal/extmgr/bots.go":                             1, // bots.feishu
@@ -93,7 +94,7 @@ func TestPlacesThatSealAreKnown(t *testing.T) {
 		"internal/modules/mail/oauth.go":                      1, // the OAuth state, in the sign-in URL only
 		"internal/modules/mail/microsoft.go":                  1, // mail.microsoft_client
 		// other keys
-		"internal/assistant/kb_owner.go":                       1, // handles.key's cipher for the owner record
+		"internal/assistant/knowledge/kb_owner.go":             1, // handles.key's cipher for the owner record
 		"internal/hub/secretkey.go":                            3, // the hub's own secret.key
 		"internal/hub/peer_pair.go":                            2, // the hub's key: linked hubs' tokens
 		"internal/hub/devices_service.go":                      1, // the hub's key: the computers' connector credentials

@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -140,7 +141,13 @@ func freshTaskDoneReport(t Todo, items []proto.Item, since time.Time) (text stri
 // not evidence that its work ended; raw runtime status also outranks a stale UI state.
 // A link another agent took over from (supersededAgents) is no longer the task's agent and is not waited for.
 func taskAgentsSettled(t Todo, agents []proto.Session) bool {
-	gone := supersededAgents(t, agents)
+	return taskAgentsSettledCurrent(t, agents, supersededAgents(t, agents))
+}
+
+// taskAgentsSettledCurrent uses the supersession decision made from the actual
+// live inventory. A caller may add independently proven archived rows afterwards;
+// those rows must not make an older live worker look superseded.
+func taskAgentsSettledCurrent(t Todo, agents []proto.Session, gone map[[2]string]bool) bool {
 	expected := 0
 	for _, a := range t.Agents {
 		if a.ReleasedAt == nil && a.DismissedAt == nil && !gone[[2]string{a.MachineID, a.SessionID}] {
@@ -189,7 +196,7 @@ func taskAgentSettledReported(c proto.Session, reportedDone bool, reportAt time.
 		return false
 	}
 	w := c.Work
-	return w == nil || w.Phase != proto.WorkBlocked || w.On != proto.WaitTransient || w.WakeAt == nil
+	return w == nil || w.Phase != proto.WorkBlocked || w.On != proto.WaitTransient || w.WakeAt.IsZero()
 }
 
 // stoppedOnPerson: c's current turn, as its work state has it, ended with a closeout that says it stopped on a person.
@@ -237,7 +244,7 @@ func backgroundLeftOver(c proto.Session, reportedDone bool, reportAt time.Time) 
 		return false
 	}
 	return !slices.ContainsFunc(c.Background, func(b proto.BackgroundTask) bool {
-		if b.Kind != "shell" {
+		if b.Kind != proto.BackgroundTaskKindShell {
 			return true
 		}
 		if !reportAt.IsZero() && !b.StartedAt.IsZero() && b.StartedAt.After(reportAt) {
@@ -266,36 +273,46 @@ func taskReportedDone(t Todo, c proto.Session) (time.Time, bool) {
 	return v.Progress.At, true
 }
 
-// supersededAgents are the links of t another agent took over from (#6483): an unreleased link whose session is
-// offline or no longer listed in agents, while a link made after it is listed and not offline. A takeover that did not
-// release the earlier link (made before takeovers released it, or by a path that does not) would otherwise keep the
-// task from ever settling, so the current agent's stop had no receipt and no judgment, and keep raising stalled from
-// the old agent's last update. A lone offline agent, with no later one, is no takeover: it stays the task's agent, and
-// the orphan and stall signals speak of it as before. Keyed by machine and session.
+// staleUnknownSession identifies an indeterminate row with no sign of execution or pending interaction. SourceKind
+// and Assistant describe the row's origin and role. The same check applies to runtime sessions and Assistant
+// conversations, with the link and update times supplying additional evidence in supersededAgents.
+func staleUnknownSession(c proto.Session) bool {
+	return c.Status == proto.StatusUnknown && (c.State == "" || c.State == proto.StateUnknown) &&
+		c.PaneID == "" && c.Host == "" && !c.Starting && c.PendingInteractions == 0 && !backgroundRunning(c)
+}
+
+// supersededAgents identifies active links taken over by a later live link (#6483), keyed by machine and session.
+// An earlier session is superseded if it is missing, offline, or indeterminate with its last update at or before
+// the latest live link. The links stay in the task's history while settlement and supervision follow current agents.
 func supersededAgents(t Todo, agents []proto.Session) map[[2]string]bool {
 	listed := make(map[[2]string]proto.Session, len(agents))
 	for _, c := range agents {
 		listed[[2]string{c.MachineID, c.SessionID}] = c
 	}
-	live := func(a TodoAgent) bool {
-		c, ok := listed[[2]string{a.MachineID, a.SessionID}]
-		return ok && c.Status != proto.StatusOffline && c.State != proto.StateOffline
-	}
 	var latest time.Time // when the newest link with a live session was made
 	for _, a := range t.Agents {
-		if a.ReleasedAt == nil && a.DismissedAt == nil && live(a) && a.LinkedAt.After(latest) {
+		if !a.active() || !a.LinkedAt.After(latest) {
+			continue
+		}
+		c, ok := listed[[2]string{a.MachineID, a.SessionID}]
+		if ok && c.Status != proto.StatusOffline && c.State != proto.StateOffline && !staleUnknownSession(c) {
 			latest = a.LinkedAt
 		}
 	}
 	var gone map[[2]string]bool
 	for _, a := range t.Agents {
-		if a.ReleasedAt != nil || a.DismissedAt != nil || live(a) || !a.LinkedAt.Before(latest) {
+		if !a.active() || !a.LinkedAt.Before(latest) {
 			continue
 		}
-		if gone == nil {
-			gone = map[[2]string]bool{}
+		key := [2]string{a.MachineID, a.SessionID}
+		c, ok := listed[key]
+		if !ok || c.Status == proto.StatusOffline || c.State == proto.StateOffline ||
+			staleUnknownSession(c) && !c.UpdatedAt.After(latest) {
+			if gone == nil {
+				gone = map[[2]string]bool{}
+			}
+			gone[key] = true
 		}
-		gone[[2]string{a.MachineID, a.SessionID}] = true
 	}
 	return gone
 }
@@ -383,11 +400,11 @@ func (s *Service) taskRuntimeSettled(ctx context.Context, t Todo) bool {
 
 // A turn that starts before this lock invalidates the judgment. One that starts
 // afterwards reopens the automatically closed task through taskWorking.
-func (s *Service) finishCurrentTask(ctx context.Context, id, reason string, work time.Time) (bool, error) {
+func (s *Service) finishCurrentTask(ctx context.Context, id, reason string, work time.Time, runs ...*db.TodoRun) (bool, error) {
 	s.tasks.completionMu.Lock()
 	defer s.tasks.completionMu.Unlock()
 	if !s.taskWorkCurrent(id, work) {
 		return false, nil
 	}
-	return s.autoDoneTodo(ctx, id, reason, work)
+	return s.autoDoneTodo(ctx, id, reason, work, runs...)
 }

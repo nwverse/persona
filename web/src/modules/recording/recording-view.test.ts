@@ -10,7 +10,9 @@ import {
   dayClock,
   dayPart,
   citedPhoto,
+  meetingConversation,
   meetingKind,
+  meetingRoom,
   minutesKeptUntil,
   recordingPhotos,
   recordingView,
@@ -210,5 +212,47 @@ describe("meeting photos", () => {
     expect(meetingKind({ kind: " Meeting " })).toBe(true);
     expect(meetingKind({ kind: "note", minutes_asked: true })).toBe(false);
     expect(meetingKind(undefined)).toBe(false);
+  });
+
+  it("guards clocks, offsets, dimensions, and conversation IDs against non-finite, negative, or blank values", () => {
+    const start = "2026-11-11T08:00:00+09:00";
+    expect(recordingClock(start, Number.NaN, "Asia/Tokyo")).toBe("08:00:00");
+    expect(recordingClock(start, Number.POSITIVE_INFINITY, "Asia/Tokyo")).toBe("08:00:00");
+    expect(recordingClock(undefined, Number.NaN)).toBe("0:00");
+    expect(dayClock(start, Number.NaN, "Asia/Tokyo")).toBe("08:00");
+    expect(dayPart(start, Number.NaN, "Asia/Tokyo")).toBeUndefined();
+    expect(dayPart(start, Number.POSITIVE_INFINITY, "Asia/Tokyo")).toBeUndefined();
+    expect(durationLabel(Number.NaN)).toBe(durationLabel(0));
+    expect(durationLabel(-15)).toBe(durationLabel(0));
+
+    const rec = recordingView(
+      "recordings",
+      {
+        kind: "day",
+        tz: "Asia/Tokyo",
+        started_at: start,
+        language: "   ",
+        attending_session: { machine_id: "   ", session_id: "s1" },
+        bookmarks: [{ at: -5, label: "mark" }],
+      },
+      [{ start: Number.POSITIVE_INFINITY, end: 10, text: "line" }],
+    )!;
+    expect(rec.lines.map((l) => [l.seconds, l.clock])).toEqual([
+      [0, "08:00:00"],
+      [0, "08:00:00"],
+    ]);
+    expect(rec.language).toBeUndefined();
+    expect(rec.attendingSession).toBeUndefined();
+
+    const photos = recordingPhotos({
+      photos: [{ n: 1, id: "  ", width: 800, height: 600 }, { n: 2, id: "p2", width: -100, height: Number.POSITIVE_INFINITY }],
+    });
+    expect(photos).toEqual([
+      { n: 2, id: "p2", at: 0, mime: "", width: 0, height: 0, cited: false, forwarded: false, added_at: "" },
+    ]);
+
+    expect(meetingConversation({ machine_id: "  ", session_id: "s1" })).toBeUndefined();
+    expect(meetingConversation({ machine_id: " m1 ", session_id: " s1 " })).toEqual({ machine_id: "m1", session_id: "s1" });
+    expect(meetingRoom({ state: "   " })).toBeUndefined();
   });
 });

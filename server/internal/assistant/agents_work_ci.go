@@ -46,7 +46,7 @@ func ciWaitIntent(w *proto.WorkState) bool {
 // can be checked only against the session directory's current branch.
 func startCIWatch(c proto.Session, e *db.SessionWork, now time.Time, ask, reply string) {
 	w := &e.Work
-	if e.WakeAt == nil || w.On != proto.WaitExternal || w.ResetsAt != nil {
+	if e.WakeAt == nil || w.On != proto.WaitExternal || !w.ResetsAt.IsZero() {
 		return
 	}
 	if !ciWaitIntent(w) {
@@ -54,11 +54,11 @@ func startCIWatch(c proto.Session, e *db.SessionWork, now time.Time, ask, reply 
 	}
 	texts := []string{w.Wait, w.Line, c.LastText, ask, reply}
 	for _, a := range w.Artifacts {
-		if a.Kind == "pr" || a.Kind == "url" {
+		if a.Kind == proto.WorkArtifactPR || a.Kind == proto.WorkArtifactURL {
 			ref := strings.TrimSpace(a.Ref)
-			if a.Kind == "pr" && ciArtifactNumber.MatchString(ref) {
+			if a.Kind == proto.WorkArtifactPR && ciArtifactNumber.MatchString(ref) {
 				ref = "PR #" + strings.TrimPrefix(ref, "#")
-			} else if match := ciArtifactRepo.FindStringSubmatch(ref); a.Kind == "pr" && len(match) == 3 {
+			} else if match := ciArtifactRepo.FindStringSubmatch(ref); a.Kind == proto.WorkArtifactPR && len(match) == 3 {
 				ref = "https://github.com/" + match[1] + "/pull/" + match[2]
 			}
 			texts = append(texts, ref)
@@ -94,13 +94,16 @@ func startCIWatch(c proto.Session, e *db.SessionWork, now time.Time, ask, reply 
 // and fresh pending checks on its current head.
 func startRuntimeCIWatch(t Todo, e *db.SessionWork, now, fallback time.Time) {
 	w := t.WaitState
-	if t.Phase != assistantwire.TaskPhaseWaiting || w == nil || w.WaitingOn != assistantwire.WaitExternal ||
-		w.Target.Kind != assistantwire.WaitTargetPR {
+	if t.Phase != assistantwire.TaskPhaseWaiting || w == nil || w.WaitingOn != assistantwire.WaitExternal {
+		return
+	}
+	ref, checksTab := runtimeWaitPR(w.Target.Ref)
+	if !checksTab && w.Target.Kind != assistantwire.WaitTargetPR {
 		return
 	}
 	for _, u := range polledPRs(t) {
 		p := prFacts(t, u)
-		if !sameReplyPR(u, w.Target.Ref) || p == nil || p.State != "open" || p.HeadOID == "" ||
+		if !sameReplyPR(u, ref) || p == nil || p.State != "open" || p.HeadOID == "" ||
 			p.Checks != "pending" || prNeedsWork(*p) || p.CheckedAt.After(now) || now.Sub(p.CheckedAt) > triagePRStatusFreshFor {
 			continue
 		}
@@ -123,7 +126,7 @@ func keepCIWatch(e *db.SessionWork, now time.Time, repo string, number int) {
 	if at.After(*e.WakeAt) {
 		at = *e.WakeAt
 	}
-	e.WakeAt, w.WakeAt = &at, &at
+	e.WakeAt, w.WakeAt = &at, at
 }
 
 // startCIPoll keeps slow providers from blocking unrelated work, while limiting
@@ -286,15 +289,15 @@ func (s *Service) pollCI(ctx context.Context, e db.SessionWork, c proto.Session,
 	if _, why := s.workGuard(s.newWorkView(ctx), current, false); why != "" {
 		if why == "offline" || why == "todo state unavailable" {
 			at := now.Add(time.Minute).UTC()
-			current.WakeAt, current.Work.WakeAt = &at, &at
+			current.WakeAt, current.Work.WakeAt = &at, at
 		} else {
-			current.WakeAt, current.Work.WakeAt, current.Work.CI = nil, nil, nil
+			current.WakeAt, current.Work.WakeAt, current.Work.CI = nil, time.Time{}, nil
 		}
 		s.replaceCI(e, current)
 		return "", true
 	}
 	if !s.triageSwitches(ctx).Wake {
-		current.WakeAt, current.Work.WakeAt, current.Work.CI = nil, nil, nil
+		current.WakeAt, current.Work.WakeAt, current.Work.CI = nil, time.Time{}, nil
 		s.replaceCI(e, current)
 		return "", true
 	}
@@ -308,7 +311,7 @@ func (s *Service) pollCI(ctx context.Context, e db.SessionWork, c proto.Session,
 		if at.Before(now) {
 			at = now
 		}
-		current.WakeAt, current.Work.WakeAt = &at, &at
+		current.WakeAt, current.Work.WakeAt = &at, at
 		s.replaceCI(e, current)
 		return "", true
 	}
@@ -323,11 +326,11 @@ func (s *Service) pollCI(ctx context.Context, e db.SessionWork, c proto.Session,
 			if at.Before(now) {
 				at = now.UTC()
 			}
-			current.WakeAt, current.Work.WakeAt = &at, &at
+			current.WakeAt, current.Work.WakeAt = &at, at
 		} else {
 			current.Work.CI = &ci
 			at := now.Add(time.Minute * time.Duration(1<<(ci.SourceErrors-1))).UTC()
-			current.WakeAt, current.Work.WakeAt = &at, &at
+			current.WakeAt, current.Work.WakeAt = &at, at
 		}
 		s.replaceCI(e, current)
 		return "", true
@@ -338,7 +341,7 @@ func (s *Service) pollCI(ctx context.Context, e db.SessionWork, c proto.Session,
 	if reset.IsZero() && result.count == 0 && !now.Before(ci.FallbackAt) {
 		current.Work.CI = nil
 		at := now.UTC()
-		current.WakeAt, current.Work.WakeAt = &at, &at
+		current.WakeAt, current.Work.WakeAt = &at, at
 		s.replaceCI(e, current)
 		return "", true
 	}
@@ -351,7 +354,7 @@ func (s *Service) pollCI(ctx context.Context, e db.SessionWork, c proto.Session,
 		if reset.After(at) {
 			at = reset.Add(time.Minute).UTC()
 		}
-		current.WakeAt, current.Work.WakeAt = &at, &at
+		current.WakeAt, current.Work.WakeAt = &at, at
 		s.replaceCI(e, current)
 		return "", true
 	}
@@ -363,7 +366,7 @@ func (s *Service) pollCI(ctx context.Context, e db.SessionWork, c proto.Session,
 		}
 		at := ci.ObservedAt.Add(2 * time.Minute).UTC()
 		current.Work.CI = &ci
-		current.WakeAt, current.Work.WakeAt = &at, &at
+		current.WakeAt, current.Work.WakeAt = &at, at
 		s.replaceCI(e, current)
 		return "", true
 	}
@@ -423,8 +426,8 @@ func (s *Service) ciClosedTodo(ctx context.Context, machine, sid, existingProof 
 	}
 	// RetiredAt and todo.DoneAt both come from the manager; the two turn
 	// timestamps both come from the node. Never compare across these clocks.
-	if prior.RetiredAt != nil && !prior.RetiredAt.Before(latest) && prior.RetiredTurnAt != nil &&
-		!turn.IsZero() && turn.After(*prior.RetiredTurnAt) && !sameTurn(proto.Session{UpdatedAt: turn}, *prior.RetiredTurnAt) {
+	if !prior.RetiredAt.IsZero() && !prior.RetiredAt.Before(latest) && !prior.RetiredTurnAt.IsZero() &&
+		!turn.IsZero() && turn.After(prior.RetiredTurnAt) && !sameTurn(proto.Session{UpdatedAt: turn}, prior.RetiredTurnAt) {
 		return false, proof, nil
 	}
 	return true, "", nil
@@ -551,9 +554,9 @@ func (s *Service) deliverCI(ctx context.Context, e db.SessionWork, now time.Time
 	}
 	if err != nil {
 		at := now.Add(2 * time.Minute).UTC()
-		current.WakeAt, current.Work.WakeAt = &at, &at
+		current.WakeAt, current.Work.WakeAt = &at, at
 	} else {
-		current.WakeAt, current.Work.WakeAt, current.Work.CI = nil, nil, nil
+		current.WakeAt, current.Work.WakeAt, current.Work.CI = nil, time.Time{}, nil
 	}
 	saved := *current
 	s.work.mu.Unlock()

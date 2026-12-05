@@ -116,15 +116,11 @@ func agentModelsToChannelModels(models []proto.AgentModel) []proto.ChannelModel 
 }
 
 // hydrateChannelModels fills missing Models (keeping passthrough policy) from cached node model rows.
-func (s *Service) hydrateChannelModels(ctx context.Context, ch proto.ChannelSupply, machine, launcher string) proto.ChannelSupply {
+func hydrateChannelModels(ch proto.ChannelSupply, rows []proto.AgentModel) proto.ChannelSupply {
 	if len(ch.Models) > 0 {
 		return ch
 	}
 	if ch.ModelPolicy != nil && ch.ModelPolicy.Mode == proto.ModelPolicyFixed {
-		return ch
-	}
-	rows := s.cachedLauncherModelRows(ctx, machine, launcher)
-	if len(rows) == 0 {
 		return ch
 	}
 	converted := agentModelsToChannelModels(rows)
@@ -161,10 +157,15 @@ func (s *Service) execDeclOf(ctx context.Context, computers bool, purpose string
 	ctx = withSettingsMemo(ctx)
 	modelCtx := withLauncherPurpose(ctx, purpose)
 	d := execDecl{
-		runtimes: mergeRuntimeCaps(builtinRuntimeCaps(), s.executionSettings(ctx).Runtimes),
-		channels: map[string]proto.ChannelSupply{},
-		machines: map[string]proto.MachineReadiness{},
-		purpose:  purpose,
+		runtimes:             mergeRuntimeCaps(builtinRuntimeCaps(), s.executionSettings(ctx).Runtimes),
+		channels:             map[string]proto.ChannelSupply{},
+		machines:             map[string]proto.MachineReadiness{},
+		purpose:              purpose,
+		modelAliases:         map[execModelScope]execModelAliases{},
+		noAliasContextMarker: map[string]bool{},
+		machineChannels:      map[string]map[string]proto.ChannelSupply{},
+		unhydratedChannels:   map[string]proto.ChannelSupply{},
+		skippedOwnService:    map[execModelScope]bool{},
 	}
 	addRuntime := func(r string) {
 		if _, ok := d.runtimes[r]; !ok && r != "" {
@@ -178,6 +179,16 @@ func (s *Service) execDeclOf(ctx context.Context, computers bool, purpose string
 	}
 	cfg := s.admissionSettings(ctx)
 	stored := s.storedLaunchers(ctx)
+	var mkeys []machineKey
+	if st := s.store(); st != nil {
+		_, _ = memoSetting(ctx, st, launchersMachineKeysKey, &mkeys)
+	}
+	hasMachineKey := map[string]bool{}
+	for _, k := range mkeys {
+		if k.KeySealed != "" {
+			hasMachineKey[k.Launcher] = true
+		}
+	}
 	storedByName := map[string]storedLauncher{}
 	for _, l := range stored {
 		if l.Kind == "api" && !messagesAPI(l.API) {
@@ -187,6 +198,20 @@ func (s *Service) execDeclOf(ctx context.Context, computers bool, purpose string
 		runtime := l.AgentType()
 		addRuntime(runtime)
 		channel := cmp.Or(l.Channel, l.Name)
+		if runtime == "claude" {
+			a := execModelAliases{}
+			for _, alias := range []string{"opus", "sonnet", "haiku", "fable"} {
+				a.add(alias, apiTierAliases[alias](l))
+			}
+			d.modelAliases[execModelScope{launcher: l.Name}] = a
+			d.noAliasContextMarker[l.Name] = l.DisableOneMillionSuffix
+		}
+		if runtime == "claude" && l.KeySealed == "" && l.APIKey == "" && l.EnvSealed == "" && l.Env == "" && !hasMachineKey[l.Name] {
+			if d.claudeOAuthManaged == nil {
+				d.claudeOAuthManaged = map[string]bool{}
+			}
+			d.claudeOAuthManaged[channel] = true
+		}
 		if _, ok := d.channels[channel]; !ok || l.Channel == "" {
 			// A Persona-managed launcher of its own (not yet folded into a channel) is a channel of one runtime:
 			// nothing else starts on it.
@@ -221,19 +246,43 @@ func (s *Service) execDeclOf(ctx context.Context, computers bool, purpose string
 		seen, _ = s.zshrcLaunchersLastSeen(ctx)
 		devs = s.devices(ctx)
 	}
+	_, managedClaude := storedByName["claude"]
 	for _, dev := range devs {
 		mr := proto.MachineReadiness{Machine: dev.ID, Name: dev.Name, Online: dev.Online}
+		localChannels := map[string]proto.ChannelSupply{}
+		d.machineChannels[dev.ID] = localChannels
+		learnModels := func(ch proto.ChannelSupply, runtime, launcher string) {
+			rows := s.cachedLauncherModelRows(modelCtx, dev.ID, launcher)
+			if runtime == "claude" && len(rows) > 0 {
+				a := execModelAliases{}
+				a.addRows(rows, d.noAliasContextMarker[launcher])
+				d.modelAliases[execModelScope{machine: dev.ID, launcher: launcher}] = a
+				for i, row := range rows {
+					if target, _ := d.modelAlias(dev.ID, launcher, row.ID); target != "" {
+						rows[i].ID = target
+					}
+				}
+			}
+			if len(localChannels[ch.Name].Models) == 0 {
+				localChannels[ch.Name] = hydrateChannelModels(ch, rows)
+			}
+		}
 		for _, l := range stored {
 			if l.Kind == "api" && !messagesAPI(l.API) || s.scopeReason(l, dev.ID) != "" {
+				continue
+			}
+			if !s.usableOnAsking(ctx, l, dev.ID, false) {
+				d.skippedOwnService[execModelScope{machine: dev.ID, launcher: l.Name}] = true
 				continue
 			}
 			channel := cmp.Or(l.Channel, l.Name)
 			mr.Channels = execAdd(mr.Channels, channel)
 			if ch, ok := d.channels[channel]; ok {
-				d.channels[channel] = s.hydrateChannelModels(modelCtx, ch, dev.ID, l.Name)
+				learnModels(ch, l.AgentType(), l.Name)
 			}
 		}
 		var devSeen []proto.Launcher
+		hasListedClaude := false
 		for _, z := range seen {
 			if z.MachineID != dev.ID {
 				continue
@@ -244,6 +293,12 @@ func (s *Service) execDeclOf(ctx context.Context, computers bool, purpose string
 				if l.Source == "persona" || proto.IsExternalLauncher(l.Name) {
 					continue // a managed one is listed above; an external adapter is not a runtime
 				}
+				if !s.isDiscoveredAllowed(ctx, dev.ID, l) {
+					continue
+				}
+				if l.Name == "claude" {
+					hasListedClaude = true
+				}
 				runtime := snapshotRuntime(l)
 				addRuntime(runtime)
 				channel, kind := snapshotChannel(l, runtime)
@@ -252,11 +307,28 @@ func (s *Service) execDeclOf(ctx context.Context, computers bool, purpose string
 				if !ok {
 					ch = proto.ChannelSupply{Name: channel, Kind: kind, Runtime: runtime}
 				}
-				d.channels[channel] = s.hydrateChannelModels(modelCtx, ch, dev.ID, l.Name)
+				d.channels[channel] = ch
+				learnModels(ch, runtime, l.Name)
 				if _, taken := aliases[l.Name]; !taken {
 					aliases[l.Name] = execAlias{name: l.Name, spec: proto.ExecutionSpec{Runtime: runtime, Channel: channel,
 						Model: l.Model}}
 				}
+			}
+		}
+		// Match #4660 (machineLaunchersFrom / builtinClaude): a node omits plain claude from launchers.list when the
+		// shell defines another Claude launcher, while node.info already reports claude_version.
+		if !managedClaude && !hasListedClaude && strings.TrimSpace(dev.ClaudeVersion) != "" {
+			channel := proto.NativeChannel("claude")
+			addRuntime("claude")
+			mr.Runtimes, mr.Channels = execAdd(mr.Runtimes, "claude"), execAdd(mr.Channels, channel)
+			ch, ok := d.channels[channel]
+			if !ok {
+				ch = proto.ChannelSupply{Name: channel, Kind: proto.ChannelNative, Runtime: "claude"}
+			}
+			d.channels[channel] = ch
+			learnModels(ch, "claude", "claude")
+			if _, taken := aliases["claude"]; !taken {
+				aliases["claude"] = execAlias{name: "claude", spec: proto.ExecutionSpec{Runtime: "claude", Channel: channel}}
 			}
 		}
 		d.machines[dev.ID] = mr
@@ -289,7 +361,32 @@ func (s *Service) execDeclOf(ctx context.Context, computers bool, purpose string
 	for _, name := range slices.Sorted(maps.Keys(aliases)) {
 		d.aliases = append(d.aliases, aliases[name])
 	}
+	if computers {
+		for _, rec := range s.healthRecordsFor(ctx, healthNotLoggedIn, "", "") {
+			if rec.ChannelKind != proto.ChannelNative || rec.Channel == "" {
+				continue
+			}
+			if d.channelNotLoggedIn == nil {
+				d.channelNotLoggedIn = map[string]map[string]bool{}
+			}
+			if d.channelNotLoggedIn[rec.Machine] == nil {
+				d.channelNotLoggedIn[rec.Machine] = map[string]bool{}
+			}
+			d.channelNotLoggedIn[rec.Machine][rec.Channel] = true
+		}
+	}
 	d.channels = runnableRuntimes(d.channels, d.runtimes)
+	// Keep the shared catalog hydrated for callers without a target machine. Machine-specific reads use their own rows.
+	for _, id := range slices.Sorted(maps.Keys(d.machineChannels)) {
+		for name, local := range d.machineChannels[id] {
+			ch := d.channels[name]
+			if len(ch.Models) == 0 && len(local.Models) > 0 {
+				d.unhydratedChannels[name] = ch
+				ch.Models, ch.ModelPolicy = local.Models, local.ModelPolicy
+				d.channels[name] = ch
+			}
+		}
+	}
 	return d
 }
 
@@ -314,16 +411,17 @@ func runnableRuntimes(channels map[string]proto.ChannelSupply, runtimes map[stri
 }
 
 // catalog is the declarations as GET /api/v1/execution/catalog shows them, each list in name order.
-func (d execDecl) catalog() proto.ExecutionCatalog {
+func (d execDecl) catalog(machine string) proto.ExecutionCatalog {
 	out := proto.ExecutionCatalog{Runtimes: []proto.RuntimeCapability{}, Channels: []proto.ChannelSupply{},
 		Machines: []proto.MachineReadiness{}, Aliases: []proto.LauncherAlias{}}
 	for _, name := range slices.Sorted(maps.Keys(d.runtimes)) {
 		out.Runtimes = append(out.Runtimes, d.runtimes[name])
 	}
+	machines := slices.Sorted(maps.Keys(d.machines))
 	for _, name := range slices.Sorted(maps.Keys(d.channels)) {
-		out.Channels = append(out.Channels, d.channels[name])
+		out.Channels = append(out.Channels, d.channelOn(name, machine))
 	}
-	for _, id := range slices.Sorted(maps.Keys(d.machines)) {
+	for _, id := range machines {
 		out.Machines = append(out.Machines, d.machines[id])
 	}
 	for _, a := range d.aliases {

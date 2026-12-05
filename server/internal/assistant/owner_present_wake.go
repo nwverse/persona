@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -161,6 +162,7 @@ func (s *Service) ownerAppeared(ctx context.Context, source, excludeConv string)
 	if ctx.Err() != nil {
 		return
 	}
+	s.modules.OwnerWordsProgress().Presence(time.Now().UTC(), modapi.OwnerPresence(source)) // ownerwords/progress
 	now := time.Now().UTC()
 
 	// 1. Expired owner-only cards waiting to be re-issued.
@@ -322,6 +324,8 @@ func (s *Service) nudgeSupervisorOwnerPresent(ctx context.Context, w ownerAction
 		s.publish(ctx)
 		if c.Status != proto.StatusWorking && !c.Starting {
 			s.drainRelays(machine, []proto.Session{c})
+		} else {
+			s.drainIfIdle(ctx, machine, to)
 		}
 		return true
 	}
@@ -334,6 +338,7 @@ func (s *Service) nudgeSupervisorOwnerPresent(ctx context.Context, w ownerAction
 			return false
 		}
 		s.publish(ctx)
+		s.scheduleQueuedRetry(machine, to, err)
 		return true
 	}
 	return true

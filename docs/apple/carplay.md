@@ -14,9 +14,16 @@ Talk with Persona in the car (full duplex, interrupt at any time). Siri is only 
 
 ## Full-duplex entry
 
-CarPlay is a thin shell around the shared engine (`CarPlayVoiceSession`):
+CarPlay is a thin shell around the shared engine (`CarPlayVoiceSession`). It is the voice module's
+(`apple/Modules/Voice/CarPlay`, #13431, `docs/apple/ios.md` "Modules"): the core's `CarPlaySceneDelegate`, the class
+Info.plist names, hands its scene to the module's `CarPlayVoiceScene` through `CarVoice`, and `TalkToPersonaIntent` asks
+`CarVoiceEntry.siriTalk`. Without the module (a core-only build, or a hub whose hello has `modules` and no
+`module.voice`) the car's screen is a list with one line saying voice chats are not available, and Talk to Persona calls
+Persona on the phone.
 
-1. Resolve the assistant's main chat (`AppModel` or `IntentSupport` + `assistant()`) and the first `running` voice extension (`VoiceAvailability.pick`).
+
+
+1. Ensure the paired hub route (including configured SSH tunnels, local proxies, in-app tunnels, and fallback addresses) is ready through `AppModel.ensureRoute` / `keepingTunnels`, then resolve the assistant's main chat (`AppModel.assistantMain` or `assistant()` on that routed client) and the first `running` voice extension (`VoiceAvailability.pick`).
 2. `VoiceCalls.start(..., surface: .carPlay, deps: VoiceDeps.live`, with `mic` replaced by the non-prompting `CarPlayMicPermission`).
 3. The engine connects to `/api/v1/extensions/<id>/ws` through `extensionPath` (old hubs still use `/api/v1/plugins`), sends protocol 2's `start`, receives `ready`, then `PhoneVoiceAudio` handles the microphone and playback.
 
@@ -63,7 +70,7 @@ When disabled, Persona does not appear in CarPlay; everything else is unchanged.
 
 - Simulator: Xcode › Open Developer Tool › Simulator, then I/O › External Displays › CarPlay (or the CarPlay Simulator app).
 - Without the entitlement, Persona does not appear in CarPlay.
-- Unit tests: `CarPlayVoiceScreenTests`, `CarPlayWiringSourceTests`, `CarPlayVoiceButtonsTests`; engine tests: `VoiceConversationTests` / `VoiceCallsTests`.
+- Unit tests: `CarPlayVoiceScreenTests`, `CarPlayVoiceSessionTests`, `CarPlayWiringSourceTests`, `CarPlayVoiceButtonsTests`; engine tests: `VoiceConversationTests` / `VoiceCallsTests`.
 
 ## Not implemented / deferred
 

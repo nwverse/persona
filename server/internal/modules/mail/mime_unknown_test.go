@@ -91,7 +91,7 @@ func checkUnknownMIME(t *testing.T, c unknownMIMECase, msg *MailMessage) {
 	}
 	for i, want := range c.attachments {
 		a := msg.Attachments[i]
-		if !strings.HasPrefix(a.ID, strconv.Itoa(want.index)+"-") || a.Filename != want.filename || a.Mime != want.mime ||
+		if !strings.HasPrefix(a.ID.String(), strconv.Itoa(want.index)+"-") || a.Filename != want.filename || a.Mime != want.mime ||
 			a.Size != int64(len(want.data)) {
 			t.Errorf("attachment %d = %+v, want %+v", i, a, want)
 		}
@@ -138,14 +138,14 @@ func TestUnknownCharsetOrEncodingListReadAndDownload(t *testing.T) {
 			path := "/api/v1/mail/messages/acc_test/" + itoa(uid) + "/attachments/"
 			for i, a := range msg.Attachments {
 				response := httptest.NewRecorder()
-				service.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, path+a.ID, nil))
+				service.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, path+a.ID.String(), nil))
 				if response.Code != http.StatusOK || response.Body.String() != c.attachments[i].data ||
-					response.Header().Get("ETag") != `"`+a.ID+`"` {
-					t.Fatalf("download %s: %d %q %v", a.ID, response.Code, response.Body.String(), response.Header())
+					response.Header().Get("ETag") != `"`+a.ID.String()+`"` {
+					t.Fatalf("download %s: %d %q %v", a.ID.String(), response.Code, response.Body.String(), response.Header())
 				}
-				metadata, data, err := service.FetchAttachment(ctx, "acc_test", uid, "INBOX", a.ID, MaxSavedAttachment)
+				metadata, data, err := service.FetchAttachment(ctx, "acc_test", uid, "INBOX", a.ID.String(), MaxSavedAttachment)
 				if err != nil || string(data) != c.attachments[i].data || metadata != a {
-					t.Fatalf("save handoff %s: %+v %q %v", a.ID, metadata, data, err)
+					t.Fatalf("save handoff %s: %+v %q %v", a.ID.String(), metadata, data, err)
 				}
 			}
 		})
@@ -213,15 +213,35 @@ func TestMixedCaseTextContentTypeWithUnparseableParams(t *testing.T) {
 			path := "/api/v1/mail/messages/acc_test/" + itoa(uid) + "/attachments/"
 			for i, a := range msg.Attachments {
 				response := httptest.NewRecorder()
-				service.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, path+a.ID, nil))
+				service.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, path+a.ID.String(), nil))
 				if response.Code != http.StatusOK || response.Body.String() != c.attachments[i].data ||
-					response.Header().Get("ETag") != `"`+a.ID+`"` {
-					t.Fatalf("download %s: %d %q %v", a.ID, response.Code, response.Body.String(), response.Header())
+					response.Header().Get("ETag") != `"`+a.ID.String()+`"` {
+					t.Fatalf("download %s: %d %q %v", a.ID.String(), response.Code, response.Body.String(), response.Header())
 				}
-				metadata, data, err := service.FetchAttachment(ctx, "acc_test", uid, "INBOX", a.ID, MaxSavedAttachment)
+				metadata, data, err := service.FetchAttachment(ctx, "acc_test", uid, "INBOX", a.ID.String(), MaxSavedAttachment)
 				if err != nil || string(data) != c.attachments[i].data || metadata != a {
-					t.Fatalf("save handoff %s: %+v %q %v", a.ID, metadata, data, err)
+					t.Fatalf("save handoff %s: %+v %q %v", a.ID.String(), metadata, data, err)
 				}
+			}
+		})
+	}
+}
+
+func TestSourceSyncMIMEBodyDiagnostic(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw string
+		degraded  bool
+	}{
+		{"invalid message", "broken header\r\n\r\nbody", true},
+		{"unknown encoding", "Content-Type: text/plain\r\nContent-Transfer-Encoding: x-unknown\r\n\r\nbody", true},
+		{"empty body", "Subject: Empty\r\n\r\n", false},
+		{"ordinary text", "Content-Type: text/plain\r\n\r\nbody", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var msg MailMessage
+			parseMessage([]byte(tc.raw), &msg)
+			if msg.BodyDegraded != tc.degraded {
+				t.Errorf("body degradation missing or incorrect, want %v", tc.degraded)
 			}
 		})
 	}

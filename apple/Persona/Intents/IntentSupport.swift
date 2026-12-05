@@ -77,7 +77,7 @@ nonisolated enum IntentText {
 /// Shortcut wording. The provider spells the same sentences out as `AppShortcutPhrase` interpolations (the system
 /// needs the `\(.applicationName)` token there); these templates keep the readable version testable.
 nonisolated enum IntentPhrases {
-    static let askClaude = "用 %@ 问 Claude" // i18n-ignore
+    static let askClaude = "用 %@ 问 Agent" // i18n-ignore
     static let status = "%@ 状态" // i18n-ignore
     static let approve = "用 %@ 批准第一个" // i18n-ignore
     static let addTodo = "用 %@ 新建待办" // i18n-ignore
@@ -118,11 +118,12 @@ nonisolated enum IntentFailure: LocalizedError {
     /// Maps anything thrown while talking to the hub onto a sentence Siri can read out.
     static func sentence(for error: Error, host: String? = nil) -> String {
         if let failure = error as? IntentFailure { return failure.sentence }
+        if let senderMessage = OutboundSenderError.localizedMessage(for: error) { return senderMessage }
         if let api = error as? APIError {
             switch api.status {
             case 401, 403: return String(localized: "The pairing has expired. Open Persona to pair again.")
             case 410: return String(localized: "This was already handled.")
-            default: return api.message
+            default: return api.userMessage ?? api.message
             }
         }
         let whereHub = host.map { String(localized: " (\($0))", comment: "Hub host appended to a connection error") } ?? ""

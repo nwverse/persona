@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -8,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -91,6 +94,7 @@ func TestHiddenDirectoryFoldDoesNotCountChildren(t *testing.T) {
 
 func TestHiddenDirectoryArchiveRowsRemainHidden(t *testing.T) {
 	ft, rows := archiveTestService(t)
+	useAgentDirs(ft.s)
 	for i := range rows {
 		rows[i].Cwd = "/code/hidden"
 	}
@@ -120,7 +124,7 @@ func TestHiddenDirectoryArchiveRowsRemainHidden(t *testing.T) {
 }
 
 func TestHiddenDirectorySupervisedTaskStillObserved(t *testing.T) {
-	e := newSupervisedEnv(t, false)
+	e := newSupervisedEnvWith(t, false, newMemAgentDirs())
 	todo := e.task("conv1", "conv1")
 	hideExposureDirectory(e.s, "mac", "/code/app")
 	c, ok := e.s.decoratedSession("mac", supAgent)
@@ -140,7 +144,7 @@ func TestHiddenDirectorySupervisedTaskStillObserved(t *testing.T) {
 }
 
 func TestHiddenDirectorySupervisionNoticeDelivered(t *testing.T) {
-	e := newSupervisedEnv(t, false)
+	e := newSupervisedEnvWith(t, false, newMemAgentDirs())
 	todo := e.task("conv1", "conv1")
 	hideExposureDirectory(e.s, "mac", "/code/app")
 	e.f.mu.Lock()
@@ -170,6 +174,7 @@ func TestHiddenDirectoryColdSupervision(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(database.Close)
+	database.UseTodoState(statestore.Machine{})
 	seedTodos(t, database, db.TodoRow{ID: "visibility-task", Title: "Check change"})
 	if err := database.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: "visibility-task", Supervisor: "main", UpdatedAt: time.Now()}); err != nil {
 		t.Fatal(err)
@@ -204,6 +209,10 @@ func (*visibilityTodoReadFailure) ListTodos(context.Context) ([]db.TodoRow, erro
 	return nil, errors.New("task inventory unavailable")
 }
 
+// setStore binds the to-do state machine on a store that has UseTodoState (#18538). This one stands for a database
+// that cannot be read and embeds no *db.DB to bind it on.
+func (*visibilityTodoReadFailure) UseTodoState(db.TodoStateMachine) {}
+
 func TestHiddenDirectoryKeepsUnknownSupervisionVisible(t *testing.T) {
 	ft := newFleetTest(t)
 	ft.s.setStore(func() Store { return &visibilityTodoReadFailure{} })
@@ -215,7 +224,8 @@ func TestHiddenDirectoryKeepsUnknownSupervisionVisible(t *testing.T) {
 // get counts only what each rule hides now: an assistant conversation and an active supervised task under the folder
 // are not hidden (hiddenByDirectory), and each rule keeps its own count.
 func TestHiddenDirectorySettingCountsOnlyHiddenSessions(t *testing.T) {
-	e := newSupervisedEnv(t, false)
+	f := newMemAgentDirs()
+	e := newSupervisedEnvWith(t, false, f)
 	e.task("conv1", "conv1")
 	sup := supAgentSession()
 	sup.MachineID, sup.Status = "mac", proto.StatusIdle
@@ -223,7 +233,6 @@ func TestHiddenDirectorySettingCountsOnlyHiddenSessions(t *testing.T) {
 		proto.Session{SessionID: "plain", MachineID: "mac", Cwd: "/code/app/x", Status: proto.StatusIdle},
 		proto.Session{SessionID: "plain2", MachineID: "mac", Cwd: "/code/other", Status: proto.StatusIdle},
 		proto.Session{SessionID: "talk", MachineID: "mac", Cwd: "/code/app", Assistant: true, Status: proto.StatusIdle})
-	f := useAgentDirs(e.s)
 	f.set(t, "mac", proto.HiddenAgentDir{Pattern: "/code/app", Enabled: true}, proto.HiddenAgentDir{Pattern: "/code", Enabled: true})
 	got := settingsTool(e.s, `{"action":"get","key":"agents.hidden_dirs"}`)
 	if got.IsError {
@@ -244,7 +253,7 @@ func TestHiddenDirectoryKeepsStandingApproval(t *testing.T) {
 	for _, covered := range []bool{true, false} {
 		t.Run(map[bool]string{true: "covered", false: "not_covered"}[covered], func(t *testing.T) {
 			database := taskRecoveryDatabase(t)
-			e := newRouteEnv(t, database, true)
+			e := newRouteEnvWithAgentDirs(t, database, true, newMemAgentDirs())
 			t.Cleanup(func() { settleService(t, e.s) })
 			grant := routeStandingGrant()
 			grant.Actions, grant.Reversible = []string{"merge"}, true

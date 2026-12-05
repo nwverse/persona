@@ -42,6 +42,8 @@ GET /api/v1/devices/{id}/sessions
 GET /api/v1/endpoints
 GET /api/v1/fleet
 GET /api/v1/health
+GET /api/v1/health/deep
+GET /api/v1/ready
 GET /api/v1/hub/recovery # hub installation administration: read-only whole-install inventory
 GET /api/v1/hub/update
 GET /api/v1/hub/update/backup-scope # hub installation administration: declared local backup metadata
@@ -107,6 +109,7 @@ GET /api/v1/sessions/{mid}/{sid}/items/{iid}/full
 GET /api/v1/sessions/{mid}/{sid}/items/{iid}/image
 GET /api/v1/sessions/{mid}/{sid}/items/{iid}/visualization
 GET /api/v1/sessions/{mid}/{sid}/screen
+GET /api/v1/settings/account-language # account-wide assistant/hub language, full credentials only (locale_http.go)
 GET /api/v1/skills
 GET /api/v1/ws
 GET {bus.Path}
@@ -125,6 +128,7 @@ POST /api/v1/admin/doctor
 POST /api/v1/admin/login
 POST /api/v1/admin/logout
 POST /api/v1/admin/machines
+POST /api/v1/admin/machines/ssh/test
 POST /api/v1/admin/machines/{id}/connector
 POST /api/v1/admin/machines/{id}/link-pair
 POST /api/v1/admin/machines/{id}/reconnect
@@ -158,6 +162,8 @@ POST /api/v1/interactions/{id}/reanswer
 POST /api/v1/interactions/{id}/resolve
 POST /api/v1/interactions/{id}/seen # owner-only card view receipt to start short countdown on owner-only timed cards
 POST /api/v1/looks/uploads # the hub keeps the looks: personas/ is its own directory (look_uploads.go)
+POST /api/v1/machines/ssh # setup: the carrier probes before the hub registers the entry
+POST /api/v1/machines/ssh/test
 POST /api/v1/machines/{id}/confirm
 POST /api/v1/machines/{id}/reject
 POST /api/v1/machines/{mid}/doctor/fix
@@ -209,12 +215,14 @@ POST /api/v1/machines/{mid}/worktree/status
 POST /api/v1/managers
 POST /api/v1/managers/{id}/code
 POST /api/v1/managers/{id}/machines
+POST /api/v1/managers/{id}/restart # hub owns its child supervisor and contacts the selected manager's supervisor path
 POST /api/v1/managers/{id}/sources
 POST /api/v1/notify
 POST /api/v1/phone/runtime-cli
 POST /api/v1/sessions
 POST /api/v1/sessions/{mid}/{sid}/agent-messages
 POST /api/v1/sessions/{mid}/{sid}/attach
+POST /api/v1/sessions/{mid}/{sid}/clear
 POST /api/v1/sessions/{mid}/{sid}/close
 POST /api/v1/sessions/{mid}/{sid}/continue-in-new-chat # starts a new chat from the computer's handoff, like POST /api/v1/sessions and .../fork (context_handoff.go, #12751)
 POST /api/v1/sessions/{mid}/{sid}/fork
@@ -249,6 +257,7 @@ PUT /api/v1/mutes
 PUT /api/v1/pins
 PUT /api/v1/push/ln-mode # push grading switch, legacy alias (push_grading.go)
 PUT /api/v1/push/grading # push grading switch, neutral alias of ln-mode (push_grading.go)
+PUT /api/v1/settings/account-language # account-wide assistant/hub language, full credentials only (locale_http.go)
 
 # Phone write delivery receipts (full credentials only).
 GET /api/v1/phone/write-queue

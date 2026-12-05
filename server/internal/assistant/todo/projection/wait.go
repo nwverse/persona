@@ -25,6 +25,22 @@ func cloneWait(w *assistantwire.TodoWait) *assistantwire.TodoWait {
 		return nil
 	}
 	out := *w
+	if w.Watch != nil {
+		watch := *w.Watch
+		if watch.Observation != nil {
+			observation := *watch.Observation
+			if observation.Result != nil {
+				result := *observation.Result
+				observation.Result = &result
+			}
+			if observation.Failure != nil {
+				failure := *observation.Failure
+				observation.Failure = &failure
+			}
+			watch.Observation = &observation
+		}
+		out.Watch = &watch
+	}
 	if w.Contact != nil {
 		c := *w.Contact
 		out.Contact = &c
@@ -58,6 +74,15 @@ func buildParkedWait(sv *Supervision) *assistantwire.TodoWait {
 		w.WaitingOn = strings.TrimSpace(ev.Target)
 		w.WakeCondition = strings.TrimSpace(ev.Wake)
 		w.URL = strings.TrimSpace(ev.URL)
+		if ev.Kind == "watch" && ev.Watch != nil {
+			watch := *ev.Watch
+			watch.Observation = pk.WatchObservation
+			watch.Stopped = pk.WatchStopped
+			if rv := latestReview(sv); rv != nil {
+				watch.ParkAt = utc(rv.At)
+			}
+			w.Watch = &watch
+		}
 		if c := ev.Contact; c != nil {
 			channel := strings.TrimSpace(c.Channel)
 			if channel != "" {
@@ -100,6 +125,8 @@ func parkedWaitKind(pk *Parked) assistantwire.TodoWaitKind {
 	}
 	if pk.Evidence != nil {
 		switch pk.Evidence.Kind {
+		case "watch":
+			return assistantwire.TodoWaitKindExternalEvent
 		case parkEvidencePersonReply:
 			return assistantwire.TodoWaitKindPersonReply
 		case parkEvidenceMergeReview:
@@ -204,6 +231,71 @@ func PrerequisiteWait(target BlockerTodo) assistantwire.TodoWait {
 	return w
 }
 
+// BlockerWait renders a persisted blocker edge.
+func BlockerWait(b assistantwire.TodoActiveBlocker) assistantwire.TodoWait {
+	if b.TargetTitle != "" {
+		return PrerequisiteWait(BlockerTodo{ID: wireids.TodoID(b.TargetRef), Title: b.TargetTitle, Status: b.TargetStatus})
+	}
+	label, u := ExternalBlockerDisplay(b.TargetRef)
+	kind := assistantwire.TodoWaitKindExternalEvent
+	if b.Kind == assistantwire.TodoActiveBlockerKindExternalPr {
+		kind = assistantwire.TodoWaitKindPrMerge
+	}
+	return assistantwire.TodoWait{Kind: kind, WaitingOn: label, URL: u}
+}
+
+// WaitTodoTarget returns the to-do identity carried by a stored external wait.
+func WaitTodoTarget(state assistantwire.TodoDisplayState) wireids.TodoID {
+	switch state.WaitSource {
+	case "todo", "todo_done", "todo_stage", "todo_handoff":
+		return wireids.TodoID(state.WaitReference)
+	}
+	return ""
+}
+
+func canonicalExternalWait(f *Facts) (*assistantwire.TodoWait, *assistantwire.TodoActiveBlocker) {
+	wait, blocker := canonicalWaitEvidence(f)
+	wait.WakeAt = f.Canonical.WakeAt
+	if !wait.WakeAt.IsZero() {
+		wait.Until = wait.WakeAt
+	}
+	return wait, blocker
+}
+
+func canonicalWaitEvidence(f *Facts) (*assistantwire.TodoWait, *assistantwire.TodoActiveBlocker) {
+	state := f.Canonical
+	ref := state.WaitReference
+	if i := slices.IndexFunc(f.ActiveBlockers, func(b assistantwire.TodoActiveBlocker) bool {
+		return b.State == assistantwire.TodoBlockerStateActive && b.TargetRef == ref
+	}); i >= 0 {
+		blocker := &f.ActiveBlockers[i]
+		return copyWait(BlockerWait(*blocker)), blocker
+	}
+	if f.CanonicalWaitTodo != nil {
+		return copyWait(PrerequisiteWait(*f.CanonicalWaitTodo)), nil
+	}
+	if sv := f.Supervision; sv != nil && sv.Parked != nil {
+		evidence := sv.Parked.Evidence
+		if state.WaitSource == "legacy_supervision" || evidence != nil && (evidence.Target == ref || evidence.URL == ref) {
+			return buildParkedWait(sv), nil
+		}
+	}
+	if w := f.WaitState; w != nil && w.Target.Ref == ref {
+		return buildRuntimeWait(w, f.RuntimeAt, f.ActiveBlockers), nil
+	}
+	label, url := ExternalBlockerDisplay(ref)
+	w := &assistantwire.TodoWait{Kind: assistantwire.TodoWaitKindExternalEvent, WaitingOn: label, URL: url}
+	switch state.WaitSource {
+	case "pull_request", "pr", "pr_merged", "merge_review":
+		w.Kind = assistantwire.TodoWaitKindPrMerge
+	case "person_reply":
+		w.Kind = assistantwire.TodoWaitKindPersonReply
+	case "date":
+		w.Kind = assistantwire.TodoWaitKindDate
+	}
+	return w, nil
+}
+
 // copyWait is a row's own copy of a wait the facts carry, so the row never shares the facts' value.
 func copyWait(w assistantwire.TodoWait) *assistantwire.TodoWait {
 	w.PrBlockers = slices.Clone(w.PrBlockers)
@@ -285,8 +377,8 @@ func buildUsageLimitWait(rn run) *assistantwire.TodoWait {
 		WaitingOn: strings.TrimSpace(rn.title()),
 		Since:     utc(rn.since()),
 	}
-	if rn.s.Work != nil && rn.s.Work.WakeAt != nil && !rn.s.Work.WakeAt.IsZero() {
-		w.WakeAt = utc(*rn.s.Work.WakeAt)
+	if rn.s.Work != nil && !rn.s.Work.WakeAt.IsZero() {
+		w.WakeAt = utc(rn.s.Work.WakeAt)
 	} else if reset := usageLimitReset(*rn.s); reset != nil && !reset.IsZero() {
 		w.WakeAt = utc(*reset)
 	}
@@ -316,8 +408,8 @@ func buildRunWaitsWait(rn run) *assistantwire.TodoWait {
 			w.Reason = strings.TrimSpace(work.Line)
 		}
 		w.WakeCondition = strings.TrimSpace(work.Then)
-		if work.WakeAt != nil && !work.WakeAt.IsZero() {
-			w.WakeAt = utc(*work.WakeAt)
+		if !work.WakeAt.IsZero() {
+			w.WakeAt = utc(work.WakeAt)
 		}
 		if work.CI != nil {
 			if !work.CI.FallbackAt.IsZero() {
