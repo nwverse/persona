@@ -40,7 +40,7 @@ struct AgentEngineSwitchTests {
         }
     }
 
-    private func fakeClient(handler: @escaping @Sendable (APIClient.LocalRequest) async throws -> Data) -> APIClient {
+    private func fakeClient(handler: @escaping @Sendable (LocalRequest) async throws -> Data) -> APIClient {
         APIClient(config: ServerConfig(url: URL(string: "http://127.0.0.1:9")!, token: "test"), transport: handler)
     }
 
@@ -111,7 +111,7 @@ struct AgentEngineSwitchTests {
           "id": "11111111-1111-1111-1111-111111111111",
           "text": "Continue",
           "images": [],
-          "state": "waiting"
+          "state": {"waiting": {}}
         }
         """
         let decoded = try JSON.decoder.decode(PendingMessage.self, from: Data(legacyJSON.utf8))
@@ -356,7 +356,7 @@ struct AgentEngineSwitchTests {
         #expect(AgentSwitchAdapter.activeSession(for: parkedKey, listed: [active]) == active.key)
         #expect(AgentSwitchAdapter.activeSession(for: active.key, listed: [active]) == nil)
 
-        // Stitch earlier leg with unavailable response (404 history_not_found).
+        // Stitch earlier leg with unavailable response (404 not_found).
         let controller = EngineHistoryController()
         controller.syncScope(key: active.key, history: active.engineHistory)
         let currentItems = [makeItem(1, id: "shared-1", role: "user", text: "codex prompt", ts: JSON.parseDate("2026-11-12T09:05:00Z"))]
@@ -376,7 +376,7 @@ struct AgentEngineSwitchTests {
         #expect(firstStitch.nextWindow?.session.sessionID == SessionID("s-claude"))
 
         let missingAPI = fakeClient { _ in
-            throw APIError(status: 404, message: "not found", fields: ["code": "history_not_found"])
+            throw APIError(status: 404, message: "not found", fields: ["code": "not_found"])
         }
         if let nextWindow = firstStitch.nextWindow {
             _ = await controller.loadNext(window: nextWindow, machineRef: active.machineRef, api: missingAPI)

@@ -231,7 +231,7 @@ final class EngineHistoryController {
         version &+= 1
         defer { loadingSessions.remove(sid) }
 
-        let legKey = SessionKey(machineRef: machineRef, sessionID: sid)
+        let legKey = SessionKey(group: machineRef.group, machineID: machineRef.id, sessionID: sid)
         do {
             let page = try await api.items(legKey, beforeSeq: beforeSeq, turns: 2)
             guard !Task.isCancelled, scope == currentScope, generation == currentGen else { return false }
@@ -276,7 +276,7 @@ final class EngineHistoryController {
         unfoldingFolds.insert(foldKey)
         defer { unfoldingFolds.remove(foldKey) }
 
-        let legKey = SessionKey(machineRef: machineRef, sessionID: sessionID)
+        let legKey = SessionKey(group: machineRef.group, machineID: machineRef.id, sessionID: sessionID)
         let unfolded = try await api.foldedWork(legKey, fold)
         guard !Task.isCancelled, scope == currentScope, generation == currentGen else { return }
         guard var leg = sources[sessionID] else { return }

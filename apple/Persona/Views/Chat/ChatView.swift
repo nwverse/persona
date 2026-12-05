@@ -1711,7 +1711,7 @@ struct ChatView: View {
             EngineSwitchDividerView(
                 handoff: handoff,
                 item: item,
-                sourceKey: SessionKey(machineRef: shownKey.machineRef, sessionID: sourceSessionID)
+                sourceKey: SessionKey(group: shownKey.group, machineID: shownKey.machineID, sessionID: sourceSessionID)
             ).equatable()
         case .engineHistoryNotice(_, let kind):
             EngineHistoryNoticeRow(kind: kind) {
@@ -3564,11 +3564,10 @@ struct ChatView: View {
                 // The assistant takes modes on Codex too (the node maps them to Codex's sandbox / approvals); a Codex thread
                 // on its app-server takes its effort alone (setsEffortOnly).
                 // In the shell the modes are in the composer's model menu (ShellComposerBar, #1091).
-                let canSwitchBar: Bool
                 #if canImport(PersonaAgentSwitch)
-                canSwitchBar = AgentSwitchAdapter.isEligible(session, hubFeatures: model.features(key.group))
+                let canSwitchBar = AgentSwitchAdapter.isEligible(session, hubFeatures: model.features(key.group))
                 #else
-                canSwitchBar = false
+                let canSwitchBar = false
                 #endif
                 let modes = viewing == nil && !usesShellComposer && session?.canSend == true && (session.map({ $0.canChangeModes || $0.setsEffortOnly || canSwitchBar }) ?? true)
                 if modes {
