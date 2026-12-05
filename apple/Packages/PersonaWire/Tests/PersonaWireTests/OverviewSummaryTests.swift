@@ -135,6 +135,43 @@ private func overviewUsage(_ amounts: [Int64]) -> UsageDays {
     #expect(quota.account.stale)
 }
 
+@Test func tightestWindowTieBreaksMatchWebUsageWindowsRule() throws {
+    let now = overviewDate("2026-12-08T09:00:00Z")
+    let firstReset = now.addingTimeInterval(3600)
+    let secondReset = now.addingTimeInterval(7200)
+
+    // Plan windows with equal headroom (h = 20): smaller remaining (r = 20 vs 30) must win.
+    let planRemainingTie = UsageAccount(id: "plan-r", provider: "a", name: "Plan", windows: [
+        .init(label: "protected", windowMinutes: 300, usedPercent: 70, resetsAt: firstReset, protectPercent: 90),
+        .init(label: "tighter-remaining", windowMinutes: 10_080, usedPercent: 80, resetsAt: secondReset, protectPercent: 100)
+    ], sampledAt: now)
+    let planQuota = try #require(OverviewSummary.Tokens.compute(days: nil, accounts: [planRemainingTie], now: now).tightestQuota)
+    #expect(planQuota.window.label == "tighter-remaining")
+    #expect(planQuota.remainingPercent == 20)
+    #expect(planQuota.window.resetsAt == secondReset)
+
+    // Plan windows with equal headroom and equal remaining (h = 0, r = 0): paused (protected) must win.
+    let planPausedTie = UsageAccount(id: "plan-p", provider: "a", name: "Plan", windows: [
+        .init(label: "unprotected", windowMinutes: 300, usedPercent: 100, resetsAt: firstReset),
+        .init(label: "paused", windowMinutes: 10_080, usedPercent: 100, resetsAt: secondReset, protectPercent: 100)
+    ], sampledAt: now)
+    #expect(UsageWindows.tightestWindow(planPausedTie)?.label == "paused")
+
+    // Per-model pools with equal headroom (h = 20): larger remaining (r = 30 vs 20) wins across pools.
+    let poolRemainingTie = UsageAccount(id: "pool-r", provider: "a", name: "Pools", windows: [
+        .init(label: "pool-a", windowMinutes: 300, usedPercent: 80, resetsAt: firstReset, model: "A", protectPercent: 100),
+        .init(label: "pool-b", windowMinutes: 300, usedPercent: 70, resetsAt: secondReset, model: "B", protectPercent: 90)
+    ], sampledAt: now)
+    #expect(UsageWindows.tightestWindow(poolRemainingTie)?.label == "pool-b")
+
+    // Per-model pools with equal headroom and equal remaining (h = 0, r = 0): unpaused wins over paused.
+    let poolPausedTie = UsageAccount(id: "pool-p", provider: "a", name: "Pools", windows: [
+        .init(label: "pool-paused", windowMinutes: 300, usedPercent: 100, resetsAt: firstReset, model: "A", protectPercent: 100),
+        .init(label: "pool-unpaused", windowMinutes: 300, usedPercent: 100, resetsAt: secondReset, model: "B")
+    ], sampledAt: now)
+    #expect(UsageWindows.tightestWindow(poolPausedTie)?.label == "pool-unpaused")
+}
+
 @Test func overviewCalendarFavorsAnOngoingMeetingAndSwitchesAtItsEnd() {
     let start = overviewDate("2026-12-04T23:30:00Z")
     let end = overviewDate("2026-12-05T00:30:00Z")

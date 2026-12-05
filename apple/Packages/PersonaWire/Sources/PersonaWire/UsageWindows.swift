@@ -239,22 +239,61 @@ public nonisolated enum UsageWindows {
         tightestWindow(a).map { headroom($0) } ?? 100
     }
 
-    /// Plan windows take precedence. With only per-model pools, use the tightest window of the least-constrained pool.
-    /// The original window order breaks equal headroom ties.
+    private struct WindowTightness {
+        let headroom: Double
+        let remaining: Double
+        let paused: Bool
+
+        init(_ window: UsageWindow) {
+            let remaining = Self.roundPct(UsageWindows.remainingPercent(window.usedPercent))
+            let reserve: Double? = if let protect = window.protectPercent, protect.isFinite, (0...100).contains(protect) {
+                Self.roundPct(100 - protect)
+            } else {
+                nil
+            }
+            let headroom = Self.roundPct(remaining - (reserve ?? 0))
+            self.headroom = headroom
+            self.remaining = remaining
+            self.paused = reserve != nil && headroom <= 0
+        }
+
+        private static func roundPct(_ value: Double) -> Double {
+            (value * 1_000_000).rounded() / 1_000_000
+        }
+
+        /// Mirrors `tightestOf` in `web/src/lib/usage-windows.ts`: smaller headroom, then smaller remaining, then paused.
+        func isTighter(than other: Self) -> Bool {
+            if headroom != other.headroom { return headroom < other.headroom }
+            if remaining != other.remaining { return remaining < other.remaining }
+            return paused && !other.paused
+        }
+
+        /// Mirrors the cross-pool selection in `tightestRemaining`: larger headroom, then larger remaining, then unpaused.
+        func isLooser(than other: Self) -> Bool {
+            if headroom != other.headroom { return headroom > other.headroom }
+            if remaining != other.remaining { return remaining > other.remaining }
+            return !paused && other.paused
+        }
+    }
+
+    /// Plan windows take precedence. Within a pool, ties on equal headroom select the smaller remaining percentage and
+    /// then paused over unpaused; across per-model pools the least-constrained pool wins by the reverse tie-break
+    /// (matching `tightestRemaining` in `web/src/lib/usage-windows.ts`).
     public static func tightestWindow(_ a: UsageAccount) -> UsageWindow? {
-        var pools: [String: Int] = [:]
+        var pools: [String: (index: Int, tightness: WindowTightness)] = [:]
         for (index, window) in a.windows.enumerated() {
             let pool = (window.model ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if let current = pools[pool], headroom(a.windows[current]) <= headroom(window) { continue }
-            pools[pool] = index
+            let candidate = WindowTightness(window)
+            if let current = pools[pool], !candidate.isTighter(than: current.tightness) { continue }
+            pools[pool] = (index, candidate)
         }
-        if let plan = pools[""] { return a.windows[plan] }
-        let best = pools.values.max {
-            let left = headroom(a.windows[$0])
-            let right = headroom(a.windows[$1])
-            return left == right ? $0 > $1 : left < right
+        if let plan = pools[""] { return a.windows[plan.index] }
+        let best = pools.values.max { left, right in
+            if right.tightness.isLooser(than: left.tightness) { return true }
+            if left.tightness.isLooser(than: right.tightness) { return false }
+            return left.index > right.index
         }
-        return best.map { a.windows[$0] }
+        return best.map { a.windows[$0.index] }
     }
 
     /// Whether the sidebar should surface this account: one of its plan windows (or only a model's when there is no
@@ -278,7 +317,8 @@ public nonisolated enum UsageWindows {
 
     /// Remaining percentage of a window, clamped to 0...100 (matching the web's `remainingPercent`).
     public static func remainingPercent(_ usedPercent: Double) -> Double {
-        min(100, max(0, 100 - usedPercent))
+        guard usedPercent.isFinite else { return 100 }
+        return min(100, max(0, 100 - usedPercent))
     }
 
     /// How one window's remaining bar reads on the Resources overview card (matching the web's `remainingTone`).
