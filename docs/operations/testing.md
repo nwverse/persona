@@ -499,8 +499,11 @@ Fuzz and Example functions, and accepts only the clusters above in that form (af
 prefix: `workspace_`, `decision_` and `plan_` files are todo tests, and some prefixes (`agent_`, `owner_`) are
 split between clusters. For a new test file, copy the tag of the existing test files that share the longest name
 prefix with it, or leave it untagged: every shard then compiles it, slower but complete. A shard build that fails because a test uses a helper from another
-cluster's file fails loudly at compile time; move the helper into that cluster's testkit file. One mistake does not
-fail to compile: an exported method that a tagged file declares on a type every shard compiles (the fake store
+cluster's file fails loudly at compile time; move the helper into that cluster's testkit file. CI compiles no shard,
+so `TestAssistantShardRefs` (`server/internal/archguard/assistant_shard_refs_test.go`) finds such a use from the
+source with go/parser, in well under a second: an untagged test file, or one of cluster X, that names a function,
+type, variable, constant, or unexported field or method only test files of other clusters declare. One mistake
+does not fail to compile: an exported method that a tagged file declares on a type every shard compiles (the fake store
 `memStore`, a source type, another cluster's type). The code type-asserts the store to optional interfaces at run
 time (`s.store().(placementAuditStore)`), so the other shards would run without the method and take another
 branch; such a method belongs in a testkit file, and `TestAssistantShardTags` refuses it in a tagged file. The tags
