@@ -219,10 +219,14 @@ final class MultiHubTests: XCTestCase {
             let id = try XCTUnwrap(seeded["id"] as? String, "could not seed approval on \(hub)")
             ids.append(id)
             addTeardownBlock {
-                let state = try Self.teardownFixture(hub, "/api/v1/interactions")
-                let pending = try XCTUnwrap(state["interactions"] as? [[String: Any]])
-                if pending.contains(where: { $0["id"] as? String == id }) {
-                    _ = try Self.teardownFixture(hub, "/api/v1/interactions/\(id)/resolve", body: ["allow": false])
+                do {
+                    let state = try Self.teardownFixture(hub, "/api/v1/interactions")
+                    let pending = try XCTUnwrap(state["interactions"] as? [[String: Any]])
+                    if pending.contains(where: { $0["id"] as? String == id }) {
+                        _ = try Self.teardownFixture(hub, "/api/v1/interactions/\(id)/resolve", body: ["allow": false])
+                    }
+                } catch {
+                    XCTFail("Could not clean up interaction \(id) on \(hub): \(error)")
                 }
             }
         }
@@ -371,8 +375,16 @@ final class MultiHubTests: XCTestCase {
         let workHubs = [h.b, h.c]
         for hub in workHubs {
             addTeardownBlock {
-                _ = try Self.teardownFixture(hub, "/mock/delay?s=0")
-                _ = try Self.teardownFixture(hub, "/mock/down?s=0")
+                do {
+                    _ = try Self.teardownFixture(hub, "/mock/delay?s=0")
+                } catch {
+                    XCTFail("Could not reset the mock delay on \(hub): \(error)")
+                }
+                do {
+                    _ = try Self.teardownFixture(hub, "/mock/down?s=0")
+                } catch {
+                    XCTFail("Could not bring the mock back up on \(hub): \(error)")
+                }
             }
         }
         let newChat = app.buttons["agents-new"].firstMatch
