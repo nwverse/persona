@@ -72,7 +72,6 @@
   "chat-botmux.external_trigger_notice",
   "chat-botmux.hidden",
   "chat-botmux.hide",
-  "chat-botmux.original",
   "chat-botmux.owner_unset_notice",
   "chat-botmux.quoted",
   "chat-botmux.raw",
@@ -533,5 +532,10 @@
   "todos.repo_gate_row_ready",
   "todos.slim_pr_changes",
   "todos.slim_pr_ci_failed",
-  "todos.slim_pr_conflicts"
+  "todos.slim_pr_conflicts",
+  "ui-markdown.copy",
+  "ui-markdown.quote_less",
+  "ui-markdown.quote_more",
+  "ui-markdown.toggle_wrap",
+  "ui-markdown.wrap"
 ]

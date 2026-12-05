@@ -6,7 +6,7 @@ import (
 )
 
 // TestSensitiveContentRejected reproduces the observed Feishu 230028 content-audit /
-// EMAIL_ADDRESS rejection class (jarvisd 2026-12-03 digest/board storm) in both the structured
+// EMAIL_ADDRESS rejection class (personad 2026-12-03 digest/board storm) in both the structured
 // APIError form and the canonical text form the error carries across the app bus.
 func TestSensitiveContentRejected(t *testing.T) {
 	productionMsg := "The messages do NOT pass the audit, ext=contain sensitive data: EMAIL_ADDRESS"
@@ -65,5 +65,40 @@ func TestSensitiveAuditIsDefinitiveAndNotCardRejected(t *testing.T) {
 	}
 	if !SensitiveContentRejected(cardMention) {
 		t.Fatal("230028 card-mention error must still be detected as sensitive")
+	}
+}
+
+func TestRecipientInvalid(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		code int
+	}{
+		{name: "inactive recipient", err: &APIError{Op: "send", Code: 311176}, code: 311176},
+		{name: "unreachable recipient", err: &APIError{Op: "send", Code: 230006}, code: 230006},
+		{name: "recipient refused", err: errors.New("feishu send: 230013 user unavailable"), code: 230013},
+		{name: "wrapped code", err: errors.New("upstream rejected code=230006"), code: 230006},
+		{name: "nil", err: nil},
+		{name: "rate limited", err: &APIError{Op: "send", Code: 429}},
+		{name: "feishu rate limited", err: &APIError{Op: "send", Code: 230020}},
+		{name: "server failure", err: &APIError{Op: "send", Code: 503}},
+		{name: "structured code overrides message digits", err: &APIError{Op: "send", Code: 503, Msg: "temporary upstream code=230006"}},
+		{name: "timeout", err: errors.New("context deadline exceeded")},
+		{name: "chat not person", err: &APIError{Op: "send", Code: 230002}},
+		{name: "dissolved chat not person", err: &APIError{Op: "send", Code: 232009}},
+		{name: "opaque id", err: errors.New("message om_230006_failed")},
+		{name: "longer number", err: errors.New("request 3111769")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RecipientInvalid(tc.err); got != (tc.code != 0) {
+				t.Fatalf("RecipientInvalid(%v) = %v, code=%d", tc.err, got, tc.code)
+			}
+			if got := RecipientInvalidCode(tc.err); got != tc.code {
+				t.Fatalf("RecipientInvalidCode(%v) = %d, want %d", tc.err, got, tc.code)
+			}
+			if tc.code != 0 && (!Refused(tc.err) || Transient(tc.err)) {
+				t.Fatalf("permanent recipient code %d must be refused, never transient", tc.code)
+			}
+		})
 	}
 }

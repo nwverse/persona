@@ -755,8 +755,9 @@ func classifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk lark
 				}
 			}
 			// A program whose code the command does not show may run lark-cli; inline code that runs nothing
-			// else is read by its own words above.
-			seg.opaque = (indirectLarkCommand(name) || sortExecutesProgram(words)) && !selfContainedCode(words) && !inert
+			// else is read by its own words above, provided no shell expansion, glob/brace, xargs, or unsafe env can alter it.
+			staticSeg := staticSelfContainedSegment(s.Text, s.Words, words)
+			seg.opaque = (indirectLarkCommand(name) || sortExecutesProgram(words)) && !(staticSeg && (selfContainedCode(words) || inert))
 			// Code the shell fills in at run time ("$CODE", "${CODE}") is not the code inertPythonCode read.
 			// The splitter's Words have quotes removed, so a character scan would also flag '$'/'`' that are
 			// literal inside a single-quoted Python string; inspect the parsed argument words instead.
@@ -850,7 +851,7 @@ func larkSubstitutionFilter(cmd string, inlineCode bool) bool {
 			return false
 		}
 		words, ok := unwrapCommand(s.Words)
-		if !ok || len(words) == 0 || len(words) != len(s.Words) || !isLarkFilter(words) && (!inlineCode || !selfContainedCode(words)) {
+		if !ok || len(words) == 0 || len(words) != len(s.Words) || !isLarkFilter(words) && (!inlineCode || !selfContainedSegment(words, s.Words, s.Text)) {
 			return false
 		}
 	}
@@ -945,7 +946,12 @@ func indirectLarkCommand(name string) bool {
 var larkExecutableEnv = map[string]bool{
 	"PATH": true, "NODE_OPTIONS": true, "NODE_PATH": true, "BASH_ENV": true, "ENV": true, "ZDOTDIR": true,
 	"LD_PRELOAD": true, "LD_LIBRARY_PATH": true, "DYLD_INSERT_LIBRARIES": true,
-	"PYTHONPATH": true, "PYTHONSTARTUP": true,
+	"PYTHONPATH": true, "PYTHONSTARTUP": true, "PYTHONUSERBASE": true, "PYTHONHOME": true,
+	"RUBYOPT": true, "RUBYLIB": true,
+	"PERL5OPT": true, "PERL5LIB": true, "PERL5DB": true,
+	"LUA_INIT": true, "LUA_INIT_5_3": true, "LUA_INIT_5_4": true, "LUA_PATH": true, "LUA_CPATH": true,
+	"AWKPATH": true, "AWKLIBPATH": true,
+	"PHPRC": true, "PHP_INI_SCAN_DIR": true,
 }
 
 var larkInterpreter = lazyre.New(`^(?:python|node|perl|ruby|lua|php)(?:[0-9]+(?:\.[0-9]+)*)?$`)
@@ -1771,7 +1777,8 @@ func parseGateCall(g proto.CommandGate, args []string, vars map[string]string, e
 	if len(rest) > 0 && (strings.HasPrefix(rest[0], "{") || strings.HasPrefix(rest[0], "[")) {
 		c.Body, rest, restAt, hasData, bodyArg = rest[0], rest[1:], 3, true, 2
 	} else if len(rest) > 0 && strings.HasPrefix(rest[0], "@") {
-		c.Body, c.fileBody, c.relFile, rest, restAt = readBodyFile(rest[0][1:], cwd), true, !filepath.IsAbs(rest[0][1:]), rest[1:], 3
+		c.Body, c.fileBodyTruncated, c.fileBodyAmbiguous = readBodyFileMeta(rest[0][1:], cwd)
+		c.fileBody, c.relFile, rest, restAt = true, !filepath.IsAbs(rest[0][1:]), rest[1:], 3
 		hasData, bodyArg = true, 2
 	}
 	for i := 0; i < len(rest); i++ {
@@ -2218,8 +2225,13 @@ func readSafeRegularBodyFile(p string) ([]byte, error) {
 }
 
 func readBodyFile(p, cwd string) string {
+	clipped, _, _ := readBodyFileMeta(p, cwd)
+	return clipped
+}
+
+func readBodyFileMeta(p, cwd string) (clipped string, truncated, ambiguous bool) {
 	if p == "" || p == "-" {
-		return "（读不到 " + p + "）"
+		return "（读不到 " + p + "）", false, false
 	}
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(cwd, p)
@@ -2227,9 +2239,15 @@ func readBodyFile(p, cwd string) string {
 	p = filepath.Clean(p)
 	b, err := readSafeRegularBodyFile(p)
 	if err != nil {
-		return "（读不到 " + p + "）"
+		return "（读不到 " + p + "）", false, false
 	}
-	return textfmt.Clip(string(b), 4000)
+	raw := string(b)
+	clipped = textfmt.Clip(raw, 4000)
+	truncated = clipped != raw
+	if _, ok := decodeGateJSON(b); !ok && isAmbiguousJSONPayload(b) {
+		ambiguous = true
+	}
+	return clipped, truncated, ambiguous
 }
 
 var httpMethod = lazyre.New(`^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$`)
