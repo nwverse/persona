@@ -202,6 +202,23 @@ On Apple failure, collect the simulator UDID log, boot command/status log, insta
 disk space, and any xcresult bundles before deleting the owned simulator. The workflow uploads the allowlisted diagnostics as
 `apple-<lane>-diagnostics-<run id>-<attempt>` artifacts for seven days. Source/configuration files, keys and result-bundle symlink targets
 are excluded. Do not infer a simulator boot timeout's cause without its diagnostics, add automatic retries, or extend the boot deadline.
+In a normal failure artifact, `readiness-context/` holds the input context for each attempted readiness probe.
+Each JSON contains the validated owned simulator UDID, synthetic bundle ID and UTC start time, or an explicit
+unavailable reason. These inputs survive a failed log query. The dedicated iPad diagnostic also retains its
+context at the artifact root.
+
+In `live-readiness/` (iPhone) and `live-regular-readiness/` (iPad), compare `host-first.json`,
+`host-polls.json` and `host-final.json`. The watcher queries the CI app's launch service on the owned
+simulator. It records the exit code or timeout and a sanitized reason on failure. The host fallback checks
+the installed executable and its bundle metadata. Poll counts and the last 32 observations help distinguish
+a service that was absent at observation time from a query that could not run.
+
+The simulator-side `log show` query covers Persona and bundle-associated SpringBoard events between the probe's
+UTC start and its readiness deadline, clipped at collection time. `simulator-log-query.json` records the
+latest live query status. The fallback writes its own `simulator-log-postmortem-query.json` so an in-window
+error remains visible after cleanup. Nonempty snapshots retain counts and timestamped categories by process.
+The filename marks partial results when collection stops early.
+
 The app-hosted readiness probes also have a bounded live observer. On both the ordinary iPhone probe and the separate
 regular-iPad TypeScaleTests probe it samples only an app executable under that probe's owned UDID, checks the disposable
 app/test-bundle architecture and ad-hoc signature, and captures scoped launchd/runtime-mount events before Xcode timeout

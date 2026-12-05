@@ -1,16 +1,20 @@
 """Observe one CI app-hosted test launch without changing its readiness contract."""
 
 import argparse
+from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import signal
 import subprocess
 import time
+from xml.parsers.expat import ExpatError
 
 import apple_launch_diagnostics as launch
+import apple_simulator_log_summary as simulator_logs
 
 COMMAND_TIMEOUT = 20
 POLL_SECONDS = 1
@@ -66,21 +70,82 @@ def bounded_file(command, path, timeout=COMMAND_TIMEOUT, limit=MAX_SAMPLE_BYTES)
             raise
 
 
-def host_pids(udid, runner=subprocess.run):
-    """Match executable paths, never command arguments or another device's app."""
+def _pid_query(command, runner):
+    """Return command status and private stdout. Only fixed stderr categories leave here."""
     try:
-        result = runner(["ps", "-axo", "pid=,comm="], capture_output=True, text=True, timeout=5)
+        result = runner(command, capture_output=True, text=True, errors="replace", timeout=5)
     except subprocess.TimeoutExpired:
-        return {"query_status": "query-timeout", "host_pids": []}
+        return {"query_status": "query-timeout", "exit_code": None, "failure_reason": "timed-out"}, ""
     except (OSError, subprocess.SubprocessError):
-        return {"query_status": "query-failed", "host_pids": []}
-    if result.returncode:
-        return {"query_status": "query-failed", "host_pids": []}
-    pattern = re.compile(r"^\s*(\d+)\s+(.*/CoreSimulator/Devices/" + re.escape(udid) +
-                         r"/[^\n]*/Persona\.app/Persona)\s*$")
-    pids = sorted({int(match.group(1)) for line in result.stdout.splitlines()
-                   if (match := pattern.match(line))})
-    return {"query_status": "completed", "host_pids": pids}
+        return {"query_status": "query-failed", "exit_code": None, "failure_reason": "command-unavailable"}, ""
+    if result.returncode == 0:
+        return {"query_status": "completed", "exit_code": 0}, result.stdout
+    stderr = (result.stderr or "")[:4096].lower()
+    for phrase, reason in (("current state: shutdown", "device-shutdown"),
+                           ("device is not booted", "device-not-booted"),
+                           ("invalid device", "invalid-device"),
+                           ("unable to boot", "boot-unavailable"),
+                           ("operation timed out", "operation-timed-out"),
+                           ("no such process", "no-such-process"),
+                           ("connection refused", "connection-refused"),
+                           ("connection invalid", "connection-invalid"),
+                           ("no such file or directory", "file-not-found"),
+                           ("permission denied", "permission-denied")):
+        if phrase in stderr:
+            break
+    else:
+        reason = "unrecognized-stderr" if stderr.strip() else "no-stderr"
+    status = {"query_status": "query-failed", "exit_code": result.returncode, "failure_reason": reason}
+    error = re.search(r"\(domain=(com\.apple\.CoreSimulator\.SimError|NSPOSIXErrorDomain|NSMachErrorDomain), code=(-?\d{1,9})\)",
+                      (result.stderr or "")[:4096])
+    if error:
+        status.update(error_domain=error[1], error_code=int(error[2]))
+    return status, ""
+
+
+def _executable_pids(udid, runner, pid=None):
+    """Match only the owned installed CI executable, including for a PID about to be sampled."""
+    selection = ["-p", str(pid)] if pid is not None else ["-ax"]
+    status, output = _pid_query(["ps", *selection, "-o", "pid=,comm="], runner)
+    pattern = re.compile(r"\s*([1-9][0-9]*)\s+(/.*/CoreSimulator/Devices/" + re.escape(udid) +
+                         r"/data/Containers/Bundle/Application/[^/]+/Persona\.app/Persona)")
+    pids = set()
+    for line in output.splitlines():
+        match = pattern.fullmatch(line)
+        if not match or (pid is not None and int(match[1]) != pid):
+            continue
+        # Different apps can install a binary with the same product name.
+        try:
+            with Path(match[2]).with_name("Info.plist").open("rb") as stream:
+                info = plistlib.load(stream)
+        except (OSError, ValueError, plistlib.InvalidFileException, ExpatError):
+            status["verification_error"] = "unreadable-bundle-identity"
+            continue
+        if (isinstance(info, dict) and info.get("CFBundleIdentifier") == launch.BUNDLE
+                and info.get("CFBundleExecutable") == "Persona"):
+            pids.add(int(match[1]))
+    return status, sorted(pids)
+
+
+def host_pids(udid, runner=subprocess.run):
+    """Keep the owned service-list result even when the host executable fallback succeeds."""
+    launch.identity(udid, launch.BUNDLE)
+    status, output = _pid_query(["xcrun", "simctl", "spawn", udid, "launchctl", "list"], runner)
+    bundle = re.escape(launch.BUNDLE)
+    service = re.compile(r"\s*(-|[1-9][0-9]*)\s+-?[0-9]+\s+(?:" + bundle + r"|UIKitApplication:" +
+                         bundle + r"(?:\[[^\[\]\s]+\])*)\s*")
+    state = "not-listed" if status["query_status"] == "completed" else "unavailable"
+    pids = set()
+    for line in output.splitlines():
+        match = service.fullmatch(line)
+        if match:
+            state = "listed-without-pid"
+            if match[1] != "-":
+                pids.add(int(match[1]))
+    if pids:
+        return {**status, "service_state": "running", "host_pids": sorted(pids)}
+    fallback, pids = _executable_pids(udid, runner)
+    return {**status, "service_state": state, "host_pids": pids, "host_fallback": fallback}
 
 
 def start_live_log(scope_root, destination, deadline=None):
@@ -114,16 +179,22 @@ def correlate_live(live, observation):
         live.correlate(observation["host_pids"])
 
 
-def sample_host(udid, destination, label, runner=subprocess.run):
-    observation = host_pids(udid, runner)
+def sample_host(udid, destination, label, runner=subprocess.run, *, observation=None):
+    if observation is None:
+        observation = host_pids(udid, runner)
     pids = observation["host_pids"]
     destination.mkdir(parents=True, exist_ok=True)
     launch.publish(destination / (label + ".json"), json.dumps({
         "captured_at": datetime.now(timezone.utc).isoformat(), **observation,
         "note": "Process presence is not test-bundle or readiness evidence."}, indent=2) + "\n")
     for pid in pids:
-        bounded_file(["sample", str(pid), "2", "-file", "/dev/stdout"],
-                     destination / (label + f"-pid-{pid}.sample.txt"), timeout=10)
+        path = destination / (label + f"-pid-{pid}.sample.txt")
+        status, verified = _executable_pids(udid, runner, pid)
+        if pid not in verified:
+            reason = status.get("failure_reason") or status.get("verification_error", "unverified-executable")
+            launch.publish(path.with_suffix(path.suffix + ".status.txt"), f"unavailable: {reason}\n")
+            continue
+        bounded_file(["sample", str(pid), "2", "-file", "/dev/stdout"], path, timeout=10)
     return observation
 
 
@@ -163,8 +234,11 @@ def observe(udid, bundle, app, test_bundle, destination, seconds, runner=subproc
     sampled = False
     host_seen_at = None
     deadline = monotonic() + seconds
+    log_cutoff = deadline - FINISH_BEFORE
+    log_checks = deque(sorted({deadline - seconds / 2, log_cutoff - SAMPLE_AFTER}))
     live = None
-    first = None
+    poll_counts = Counter()
+    recent_polls = deque(maxlen=32)
     stopped = (destination / "observer.stop").exists()
     try:
         try:
@@ -173,6 +247,8 @@ def observe(udid, bundle, app, test_bundle, destination, seconds, runner=subproc
                                       deadline=datetime.now(timezone.utc) + timedelta(seconds=seconds))
                 first = sample_host(udid, destination, "host-first", runner)
                 correlate_live(live, first)
+                if first["host_pids"]:
+                    host_seen_at = monotonic()
             product_evidence(app, test_bundle, destination)
             launch.publish(destination / "product-ready", "bounded product phase finished\n")
             if (destination / "observer.stop").exists():
@@ -189,20 +265,32 @@ def observe(udid, bundle, app, test_bundle, destination, seconds, runner=subproc
                     stopped = True
                     break
                 now = monotonic()
+                if scope_root is not None and log_checks and now >= log_checks[0]:
+                    log_checks.popleft()
+                    simulator_logs.collect(scope_root, destination, regular=destination.name == "live-regular-readiness",
+                                           deadline=log_cutoff)
                 if host_seen_at is not None and not sampled and now - host_seen_at >= SAMPLE_AFTER:
                     observation = sample_host(udid, destination, "host-after-30s", runner)
                     correlate_live(live, observation)
                     sampled = True
                 elif host_seen_at is None:
-                    observation = first if first is not None else sample_host(
-                        udid, destination, "host-first", runner)
-                    first = None
-                    correlate_live(live, observation)
+                    observation = host_pids(udid, runner)
+                    outcome = (observation["service_state"] if observation["query_status"] == "completed"
+                               else observation["query_status"])
+                    poll_counts[outcome] += 1
+                    recent_polls.append({"captured_at": datetime.now(timezone.utc).isoformat(), **observation})
+                    launch.publish(destination / "host-polls.json", json.dumps({
+                        "counts": poll_counts, "recent": list(recent_polls)}) + "\n")
                     if observation["host_pids"]:
+                        correlate_live(live, observation)
+                        sample_host(udid, destination, "host-detected", runner, observation=observation)
                         host_seen_at = now
                 sleep(min(POLL_SECONDS, max(0, deadline - FINISH_BEFORE - monotonic())))
         except KeyboardInterrupt:
             stopped = True
+        if stopped and scope_root is not None and log_checks and monotonic() < log_cutoff:
+            simulator_logs.collect(scope_root, destination, regular=destination.name == "live-regular-readiness",
+                                   deadline=log_cutoff)
         final_observation = sample_host(udid, destination, "host-final", runner)
         correlate_live(live, final_observation)
         # Sample before Xcode timeout cleanup can shut down the device. If Xcode

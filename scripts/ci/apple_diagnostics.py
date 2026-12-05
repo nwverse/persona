@@ -1,12 +1,14 @@
 """Collect only Apple failure diagnostics, never source/configuration or keys."""
 
 import argparse
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import shutil
 import subprocess
 
 import apple_launch_diagnostics
+import apple_simulator_log_summary
 
 
 LOGS = ("simulator.log", "simulator-boot.log", "simulator-readiness.log",
@@ -16,8 +18,34 @@ LOGS = ("simulator.log", "simulator-boot.log", "simulator-readiness.log",
         "vision-build.log", "vision-simulator.log", "vision-launch.log")
 
 
+def artifact_directory(path):
+    if path.is_symlink():
+        raise ValueError("artifact directory must not be a symlink")
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def publish_probe_context(output, destination, regular):
+    name = "regular-readiness-context.json" if regular else apple_launch_diagnostics.CONTEXT
+    try:
+        data, _, _ = apple_launch_diagnostics.observation_scope(
+            output, datetime.now(timezone.utc), regular=regular, allow_current_start=True)
+    except apple_launch_diagnostics.ScopeValidationError:
+        device = "regular iPad" if regular else "iPhone"
+        data = {"unavailable": f"{device} probe did not publish an owned regular-file context"}
+    apple_launch_diagnostics.publish(artifact_directory(destination) / name, json.dumps(data) + "\n")
+
+
 def collect(output, destination, runner=subprocess.run, scope="all"):
-    destination.mkdir(parents=True, exist_ok=True)
+    artifact_directory(destination)
+    if scope == "regular":
+        publish_probe_context(output, destination, regular=True)
+    else:
+        for regular, name in ((False, "simulator"), (True, "regular")):
+            context_name = name + "-readiness-context.json"
+            if ((output / context_name).exists() or (output / context_name).is_symlink()
+                    or (output / (name + "-readiness.log")).exists()):
+                publish_probe_context(output, destination / "readiness-context", regular)
     logs = LOGS if scope != "regular" else (
         "regular-simulator.log", "regular-simulator-boot.log", "regular-readiness.log")
     for path in [output / name for name in logs] + sorted(output.glob("runtimes-*.json")):
@@ -54,31 +82,27 @@ def collect(output, destination, runner=subprocess.run, scope="all"):
         if scope == "regular" and name != "live-regular-readiness":
             continue
         source = output / "diagnostics" / name
-        for path in sorted(source.glob("*")) if source.is_dir() else []:
+        for path in sorted(source.glob("*")) if source.is_dir() and not source.is_symlink() else []:
             # The observer writes only bounded, allowlisted launch evidence. Copy
             # flat files without following links; no DerivedData or source enters.
             if path.is_file() and not path.is_symlink() and path.suffix in {".json", ".txt"}:
-                live = destination / name
-                live.mkdir(exist_ok=True)
-                shutil.copyfile(path, live / path.name)
+                live = artifact_directory(destination / name)
+                if path != live / path.name:
+                    shutil.copyfile(path, live / path.name)
+    for regular, context, folder in ((False, apple_launch_diagnostics.CONTEXT, "live-readiness"),
+                                     (True, "regular-readiness-context.json", "live-regular-readiness")):
+        if (scope != "regular" or regular) and (output / context).exists():
+            live = artifact_directory(destination / folder)
+            apple_simulator_log_summary.collect(output, live, regular=regular, postmortem=True)
     for path in sorted((output / "diagnostics").glob("build-resources/*")) if (output / "diagnostics").is_dir() and scope != "regular" else []:
         # Bounded compiler metadata and resource samples only, never compiler
         # arguments, source files or private configuration.
         if path.is_file() and not path.is_symlink() and path.suffix in {".json", ".txt"}:
-            resources = destination / "build-resources"
-            resources.mkdir(exist_ok=True)
-            shutil.copyfile(path, resources / path.name)
+            resources = artifact_directory(destination / "build-resources")
+            if path != resources / path.name:
+                shutil.copyfile(path, resources / path.name)
     if scope != "regular":
         apple_launch_diagnostics.collect(output, destination)
-    else:
-        # The regular observer already retained its own scoped launch collection.
-        # Never read the earlier iPhone's root context in this shared job output.
-        try:
-            context = apple_launch_diagnostics.read_scope_file(output / "regular-readiness-context.json")
-            json.loads(context)
-        except (ValueError, TypeError):
-            context = '{"unavailable":"regular iPad probe did not publish an owned regular-file context"}\n'
-        apple_launch_diagnostics.publish(destination / "regular-readiness-context.json", context)
     commands = [
         ("simctl-list", ["xcrun", "simctl", "list", "--json"], 120, "json"),
         ("disk-space", ["df", "-h", str(output)], 30, "txt"),
