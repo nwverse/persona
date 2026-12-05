@@ -7240,6 +7240,7 @@ struct Composer: View, Equatable {
                                    return true
                                },
                                quotes: contexts,
+                               pasteImage: { add($0) },
                                send: { // the bar clears the draft right after
                                    let t = text
                                    if startDirectionClear(t) { return }

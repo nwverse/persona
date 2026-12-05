@@ -489,9 +489,11 @@ on-demand model panel, not the everyday Assistant home (#6887).
   four together. A video waits above the field as a row with the video mark, its name and, once on the computer, "size ·
   length", and ✕. On iOS (#23470), there is no standalone paste banner above the composer: while the focused input field is
   empty and the clipboard holds unconsumed content (detected solely through prompt-free `hasImages` / `hasStrings` / `hasURLs`
-  metadata off the main actor, with no passive content reads), the placeholder position shows a single muted line — "Tap to
-  paste clipboard" for text/URLs, or a miniature photo badge + "Tap to paste image" for images — with no background bar or
-  close button. Tapping it fills the text or attaches the image(s) and consumes that copy; typing dismisses it immediately.
+  metadata off the main actor, with no passive content reads), the placeholder position shows a single muted inline row backed
+  by a surface-tinted system `PasteButton` (so one tap grants OS paste consent with no "Allow Paste?" alert) — "Paste
+  clipboard" for text/URLs, or a miniature photo badge + "Paste image" for images — with no background bar or close button,
+  across `ShellComposerBar`, `ComposerRow`, and `PromptComposer` (all styles including BeautifulUI). Tapping fills the text
+  or attaches the image(s) and consumes that copy; typing dismisses it immediately.
   On Android, while the clipboard holds a picture not yet offered, the focused composer offers **Paste** (a Secondary button)
   and ✕ **Don't paste** at its top, once per copy, and hardware `Ctrl+V` / `Meta+V` pastes a clipboard picture when present
   and otherwise passes through to text paste (`ComposerPaste.kt`).

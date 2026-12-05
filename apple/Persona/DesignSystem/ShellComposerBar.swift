@@ -296,8 +296,13 @@ struct ShellComposerBar<Attach: View, Modes: View, Top: View>: View {
             #if os(iOS)
             .overlay { ComposerTalkHoldBarOverlay(model: talkCapsule, meter: dictation.meter, queued: stop != nil) }
             #endif
-            .contentShape(.rect(cornerRadius: Theme.Shell.composerRadius))
-            .onTapGesture { if !barOn && !talkMode { focused.wrappedValue = true } }
+            .background {
+                // Keep the card's focus tap behind the composer controls so it never steals touches from UIKit-backed
+                // controls inside the field (e.g. `PasteButton` in `ComposerPastePlaceholder`).
+                Color.clear
+                    .contentShape(.rect(cornerRadius: Theme.Shell.composerRadius))
+                    .onTapGesture { if !barOn && !talkMode { focused.wrappedValue = true } }
+            }
         VStack(alignment: .leading, spacing: 0) {
             top()
                 .clipShape(

@@ -2131,6 +2131,7 @@ struct BeautifulStarterComposer: View {
                            quotes: quotesBinding,
                            dictationRequest: uploadDest == nil && space == nil ? model.dictationRequest : nil,
                            takeDictation: { request in model.takeDictationRequest(request, uploadDest: uploadDest) },
+                           pasteImage: { add($0) },
                            send: {
                                let typed = text
                                let t = typed.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -57,18 +57,34 @@ import XCTest
         await model.idle()
         XCTAssertTrue(model.offered)
         XCTAssertEqual(model.offer, .image)
-        XCTAssertEqual(PasteboardImages.readImages(limit: 4).count, 1)
 
         PhonePasteboard.live.write(.text("synthetic clipboard text"))
         await model.idle()
         XCTAssertTrue(model.offered)
         XCTAssertEqual(model.offer, .text)
-        XCTAssertEqual(PasteboardImages.readText(), "synthetic clipboard text")
 
         board.items = []
         await model.idle()
         XCTAssertFalse(model.offered)
         XCTAssertNil(model.offer)
+    }
+
+    func testProviderHelpersDecodeTextURLAndImage() async {
+        let textProvider = NSItemProvider(object: "hello clipboard" as NSString)
+        let loadedText = await PasteboardImages.text([textProvider])
+        XCTAssertEqual(loadedText, "hello clipboard")
+
+        let urlProvider = NSItemProvider()
+        urlProvider.registerDataRepresentation(forTypeIdentifier: UTType.url.identifier, visibility: .all) { handler in
+            handler(Data("https://example.com/docs".utf8), nil)
+            return nil
+        }
+        let loadedURL = await PasteboardImages.text([urlProvider])
+        XCTAssertEqual(loadedURL, "https://example.com/docs")
+
+        let imageProvider = NSItemProvider(object: SyntheticClipboardImage.image())
+        let loadedImage = await PasteboardImages.image(imageProvider)
+        XCTAssertEqual(loadedImage?.size, CGSize(width: 2, height: 2))
     }
 
     func testTakenOrDismissedCopyIsNotOfferedAgain() async {
