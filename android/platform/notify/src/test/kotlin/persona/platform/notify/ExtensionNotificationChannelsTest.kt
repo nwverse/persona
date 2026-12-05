@@ -23,6 +23,7 @@ import persona.core.contracts.generated.ExtensionAlertCategoryID
 import persona.core.contracts.generated.ExtensionAlertPriority
 import persona.core.contracts.generated.ExtensionID
 import java.io.IOException
+import java.util.concurrent.CopyOnWriteArrayList
 
 /** Pure mapping and reconciliation rules for per-extension channels (#13402). No Android framework calls. */
 class ExtensionNotificationChannelsPlanTest {
@@ -217,7 +218,8 @@ class ExtensionNotificationChannelsAndroidTest {
                         else -> ExtensionAlertCategories(emptyList())
                     }
                 },
-                applyUnion = { union -> ExtensionNotificationChannels.sync(app, union) },
+                applyUpsert = { categories -> ExtensionNotificationChannels.upsert(app, categories) },
+                applyReconcile = { union -> ExtensionNotificationChannels.sync(app, union) },
             )
         }
 
@@ -265,5 +267,169 @@ class ExtensionNotificationChannelsAndroidTest {
         val b = manager.getNotificationChannel("ext.hub-b-ext.b-cat")
         assertNotNull(b)
         assertEquals("B alerts", b!!.name.toString())
+    }
+
+    // --- Round-4 deletion-safety findings (#23066): existing channels must survive the unsafe sources ----------
+
+    @Test fun upsertCreatesAndRenamesButNeverDeletesExistingChannels() {
+        ExtensionNotificationChannels.ensure(app, "keep-ext", "keep-cat")
+        ExtensionNotificationChannels.ensure(app, "drop-ext", "drop-cat")
+
+        // An empty list through the non-destructive applier is a no-op for deletion.
+        ExtensionNotificationChannels.upsert(app, emptyList())
+        assertNotNull(manager.getNotificationChannel("ext.keep-ext.keep-cat"))
+        assertNotNull(manager.getNotificationChannel("ext.drop-ext.drop-cat"))
+
+        // A list naming only keep renames/importance-updates it but leaves drop in place.
+        ExtensionNotificationChannels.upsert(app, listOf(
+            category(extension = "keep-ext", id = "keep-cat", title = "Keep", priority = ExtensionAlertPriority.P2),
+        ))
+        val keep = manager.getNotificationChannel("ext.keep-ext.keep-cat")
+        assertNotNull(keep)
+        assertEquals("Keep", keep!!.name.toString())
+        assertEquals(NotificationManager.IMPORTANCE_LOW, keep.importance)
+        assertNotNull("upsert must never delete a channel absent from the list",
+            manager.getNotificationChannel("ext.drop-ext.drop-cat"))
+    }
+
+    @Test fun collectorEmptyAndFeaturelessOnlySourcesLeaveExistingChannelsUntouched() = runBlocking {
+        ExtensionNotificationChannels.ensure(app, "existing-ext", "existing-cat")
+        val keys = MutableStateFlow<List<ExtensionChannelConnection>>(emptyList())
+        var fetches = 0
+        val job = launch {
+            collectExtensionChannelUnions(
+                connections = keys,
+                fetchCategories = { key ->
+                    fetches++
+                    ExtensionAlertCategories(listOf(category(key.connectionId, "cat")))
+                },
+                applyUpsert = { cats -> ExtensionNotificationChannels.upsert(app, cats) },
+                applyReconcile = { union -> ExtensionNotificationChannels.sync(app, union) },
+            )
+        }
+
+        // Startup / no-group empty emission: no callback may delete the pre-existing channel.
+        delay(300)
+        assertNotNull(manager.getNotificationChannel("ext.existing-ext.existing-cat"))
+        assertEquals("existing-ext · existing-cat",
+            manager.getNotificationChannel("ext.existing-ext.existing-cat")!!.name.toString())
+
+        // A set of only featureless old hubs is likewise a complete no-op and is never fetched.
+        keys.value = listOf(ExtensionChannelConnection("old-hub", 1, emptySet()))
+        delay(300)
+        assertEquals(0, fetches)
+        assertNotNull(manager.getNotificationChannel("ext.existing-ext.existing-cat"))
+        assertEquals("existing-ext · existing-cat",
+            manager.getNotificationChannel("ext.existing-ext.existing-cat")!!.name.toString())
+
+        job.cancel()
+    }
+
+    @Test fun collectorFailedRefetchWithStaleSnapshotDoesNotDeleteLazyNewCategory() = runBlocking {
+        val generations = CopyOnWriteArrayList<Long>()
+        val keys = MutableStateFlow<List<ExtensionChannelConnection>>(
+            listOf(ExtensionChannelConnection("hub-a", socketGeneration = 1, setOf(ExtensionNotificationChannels.FEATURE))),
+        )
+        val job = launch {
+            collectExtensionChannelUnions(
+                connections = keys,
+                fetchCategories = { key ->
+                    generations.add(key.socketGeneration)
+                    if (key.socketGeneration == 1L) {
+                        ExtensionAlertCategories(listOf(
+                            category(extension = "ext-a", id = "a-cat", title = "A cat", priority = ExtensionAlertPriority.P1),
+                        ))
+                    } else {
+                        throw IOException("refetch unavailable")
+                    }
+                },
+                applyUpsert = { cats -> ExtensionNotificationChannels.upsert(app, cats) },
+                applyReconcile = { union -> ExtensionNotificationChannels.sync(app, union) },
+            )
+        }
+
+        // Gen 1 succeeds and fully reconciles: A is named from the server list.
+        withTimeout(5_000) {
+            while (manager.getNotificationChannel("ext.ext-a.a-cat")?.name?.toString() != "A cat") delay(5)
+        }
+
+        // A new category B appears after the last good list: an alert lazily creates its temp HIGH channel.
+        val lazyB = ExtensionNotificationChannels.ensure(app, "ext-b", "b-new")
+        assertEquals("ext.ext-b.b-new", lazyB)
+        assertNotNull(manager.getNotificationChannel("ext.ext-b.b-new"))
+
+        // The replacement socket's gen-2 refetch fails. The stale gen-1 union is upserted but deletion is withheld.
+        keys.value = listOf(ExtensionChannelConnection("hub-a", socketGeneration = 2, setOf(ExtensionNotificationChannels.FEATURE)))
+        withTimeout(5_000) { while (!generations.contains(2L)) delay(5) }
+        delay(300)
+
+        val a = manager.getNotificationChannel("ext.ext-a.a-cat")
+        assertNotNull("retained snapshot channel stays named", a)
+        assertEquals("A cat", a!!.name.toString())
+        val b = manager.getNotificationChannel("ext.ext-b.b-new")
+        assertNotNull("the lazy category absent from the stale snapshot must survive the failed refetch", b)
+        assertEquals("ext-b · b-new", b!!.name.toString())
+
+        job.cancel()
+    }
+
+    @Test fun collectorHealthyHubUpsertsP2ImmediatelyWhileFailingGroupBlocksDeletion() = runBlocking {
+        // A pre-existing channel that only a deleting reconcile could remove.
+        ExtensionNotificationChannels.ensure(app, "stale-ext", "old-cat")
+        val badCalls = CopyOnWriteArrayList<String>()
+        val keys = MutableStateFlow<List<ExtensionChannelConnection>>(emptyList())
+        val job = launch {
+            collectExtensionChannelUnions(
+                connections = keys,
+                fetchCategories = { key ->
+                    when (key.connectionId) {
+                        "good-hub" -> ExtensionAlertCategories(listOf(
+                            category(extension = "good-ext", id = "p2", title = "P2 digest",
+                                priority = ExtensionAlertPriority.P2, extensionName = "Good"),
+                        ))
+                        "bad-hub" -> {
+                            badCalls.add(key.connectionId)
+                            throw IOException("offline")
+                        }
+                        else -> ExtensionAlertCategories(emptyList())
+                    }
+                },
+                applyUpsert = { cats -> ExtensionNotificationChannels.upsert(app, cats) },
+                applyReconcile = { union -> ExtensionNotificationChannels.sync(app, union) },
+            )
+        }
+
+        keys.value = listOf(
+            ExtensionChannelConnection("good-hub", 1, setOf(ExtensionNotificationChannels.FEATURE)),
+            ExtensionChannelConnection("bad-hub", 1, setOf(ExtensionNotificationChannels.FEATURE)),
+        )
+
+        // The healthy hub's P2 channel is created with the server name and LOW importance immediately, without
+        // waiting for the failing group or any deleting reconcile.
+        withTimeout(5_000) {
+            while (true) {
+                val channel = manager.getNotificationChannel("ext.good-ext.p2")
+                if (channel?.name?.toString() == "P2 digest" &&
+                    channel.importance == NotificationManager.IMPORTANCE_LOW
+                ) break
+                delay(10)
+            }
+        }
+        awaitBadCall(badCalls)
+        delay(300)
+
+        val good = manager.getNotificationChannel("ext.good-ext.p2")
+        assertNotNull(good)
+        assertEquals("P2 digest", good!!.name.toString())
+        assertEquals(NotificationManager.IMPORTANCE_LOW, good.importance)
+        assertEquals("ext.good-ext", good.group)
+        // The first-contact failure on bad-hub withholds the deleting sync, so the pre-existing stale channel lives.
+        assertNotNull(manager.getNotificationChannel("ext.stale-ext.old-cat"))
+
+        job.cancel()
+    }
+
+    private suspend fun awaitBadCall(calls: CopyOnWriteArrayList<String>) {
+        withTimeout(5_000) { while (!calls.contains("bad-hub")) delay(5) }
     }
 }

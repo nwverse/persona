@@ -114,7 +114,6 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
     val desktops: StateFlow<List<HubDesktop>> = groupDesktops.selected
     override val lastHello: Hello? get() = selected.value?.hello?.value
     override val latestCountsViews get() = selected.value?.connectionOrNull?.latestCountsViews.orEmpty()
-
     private var started = false
     @Volatile private var startup: Job? = null
     /** Live cadence: the app is in front, or the floating capsule is usable on an unlocked screen. */

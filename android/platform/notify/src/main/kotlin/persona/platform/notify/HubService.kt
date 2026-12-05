@@ -148,15 +148,19 @@ open class HubService : Service() {
                 // #13402: reconcile the per-extension alert channels across EVERY connected hub group. Alerts arrive
                 // from all groups (ConnectionRuntime.events merges them) and each hub owns its category list; the app
                 // source emits one hello-generation key per open group and fetches each list on that group's own
-                // connection. The coordinator keeps the last good snapshot per connection, reconciles their union and
-                // deletes only after the whole live set is authoritative, so a category-empty selected hub can never
-                // erase another connected hub's ext.* channels. A failed/null list retains the prior snapshot; the
-                // first categorized alert also creates its channel lazily through Notifier.
+                // connection. The coordinator applies non-destructive create/rename upserts from each hub as soon as
+                // its list succeeds (so one offline group never blocks healthy hubs' naming/importance), and runs the
+                // deleting sync only once the complete live set has a CURRENT successful list. A zero-group startup
+                // emission, featureless old hubs, or a failed refetch with a stale snapshot therefore never delete
+                // channels; the first categorized alert also creates its channel lazily through Notifier.
                 scope.launch {
                     collectExtensionChannelUnions(
                         connections = extensionChannelSyncSource.connections,
                         fetchCategories = { key -> extensionChannelSyncSource.fetchCategories(key) },
-                        applyUnion = { union ->
+                        applyUpsert = { categories ->
+                            ExtensionNotificationChannels.upsert(this@HubService, categories)
+                        },
+                        applyReconcile = { union ->
                             ExtensionNotificationChannels.sync(this@HubService, union)
                         },
                     )

@@ -21,8 +21,14 @@ import persona.core.contracts.generated.ExtensionAlertPriority
  * matching the shared alert channel. A channel an alert names before the first successful sync is created lazily
  * with an id-derived temporary name and HIGH importance; the next sync renames it and applies the priority.
  *
- * Reconciliation deletes only channel ids with the `ext.` prefix that the successful list no longer names; a null
- * list (the call failed or an older hub answered 404) is a complete no-op, so a failed fetch can never remove channels.
+ * Reconciliation is split into two safe steps. [upsert] only creates/renames groups and channels and is applied
+ * from each successful hub immediately (and from retained snapshots after a failed refetch), so one offline hub
+ * never blocks healthy hubs' naming or importance. [sync] additionally deletes `ext.*` channel ids the current
+ * authoritative union no longer names; the multi-hub tracker authorizes that destructive step only after every
+ * live feature-advertising group has returned a SUCCESSFUL list for its current hello generation. A zero-group
+ * emission (startup/no groups), a set of featureless old hubs, or a failed current refetch (even with a stale
+ * snapshot) therefore never deletes: a null list is a complete no-op, and a stale retained snapshot drives upserts
+ * only, so a category a lazy alert just created cannot be erased by an out-of-date list.
  */
 object ExtensionNotificationChannels {
     /** Hub hello feature that advertises the category list and hub-side category enforcement (#13402). */
@@ -126,14 +132,33 @@ object ExtensionNotificationChannels {
     }
 
     /**
-     * Applies a successful category list to the system NotificationManager: ensure groups, create/rename channels,
-     * then delete channels the list no longer names. Callers pass only a non-null answer; [sync] itself also treats
-     * null as a no-op so the deletion safety rule lives in one place.
+     * Applies the non-destructive half of a reconciliation: ensure groups and create/rename channels with the
+     * server name and mapped importance. It NEVER deletes a channel, so it is safe to call from a single hub's
+     * successful list as soon as that hub settles (even while another live group is still offline) and to re-apply
+     * a retained last-good snapshot after a failed refetch. Deletion lives only in [sync], which the collector
+     * invokes solely under the tracker's deletion authority.
+     */
+    fun upsert(context: Context, categories: List<ExtensionAlertCategory>?) {
+        if (categories == null) return
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        applyUpserts(manager, plan(manager.notificationChannels.map { it.id }, categories))
+    }
+
+    /**
+     * Applies a fully authorized current union: ensure groups, create/rename channels, then delete channels the
+     * list no longer names. Callers pass only a union whose deletion authority is established by
+     * [ExtensionChannelUnionTracker]; [sync] itself also treats null as a no-op so the deletion rule has one
+     * implementation. A non-null EMPTY list is a successful empty answer and deletes every `ext.*` channel.
      */
     fun sync(context: Context, categories: List<ExtensionAlertCategory>?) {
         if (categories == null) return
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         val plan = plan(manager.notificationChannels.map { it.id }, categories)
+        applyUpserts(manager, plan)
+        plan.delete.forEach { id -> manager.deleteNotificationChannel(id) }
+    }
+
+    private fun applyUpserts(manager: NotificationManager, plan: Plan) {
         plan.groups.forEach { group ->
             manager.createNotificationChannelGroup(NotificationChannelGroup(group.id, group.name))
         }
@@ -144,7 +169,6 @@ object ExtensionNotificationChannels {
                 },
             )
         }
-        plan.delete.forEach { id -> manager.deleteNotificationChannel(id) }
     }
 
     /**
@@ -208,20 +232,31 @@ interface ExtensionChannelSyncSource {
 }
 
 /**
- * Per-connection last-good snapshots and the global authority gate for union reconciliation. The collector is
- * the only caller and drives the tracker from one coroutine; the state machine is extracted so the deletion
- * safety rules are unit-tested without Android or coroutines.
+ * Per-connection last-good snapshots and the deletion-authority gate for union reconciliation. The collector is
+ * the only caller and drives the tracker from one coroutine; the state machine is extracted so the safety rules
+ * are unit-tested without Android or coroutines.
  *
- * Safety rules (the multi-hub blocking finding on #23066):
- *  - Every live feature-advertising connection must settle its CURRENT hello generation before a union is
- *    applied: a successful fetch for that generation, or a failed fetch after which a retained earlier snapshot
- *    exists. A fetch still in flight (or never attempted for the current key) keeps the set non-authoritative.
- *  - A failed/null fetch keeps the connection's previous successful list in the union; it never clears it.
- *  - A connection that has never succeeded blocks the first reconciliation, so a fast empty answer from Hub A
- *    cannot delete Hub B's channels before Hub B's list is known.
+ * The reconciliation is deliberately split in two, and the two halves have different authority requirements:
+ *  - [union] (the retained last-good union) is applied NON-DESTRUCTIVELY through
+ *    [ExtensionNotificationChannels.upsert] after every settled fetch, including a failed refetch that keeps a
+ *    stale snapshot. Create/rename/importance are additive and idempotent, so a healthy hub is named immediately
+ *    even while another group is offline, and a stale snapshot re-asserts its own channels without touching any
+ *    channel the stale list does not know (for example a category a lazy alert just created).
+ *  - [deletionUnionIfAuthorized] is the only payload allowed to reach
+ *    [ExtensionNotificationChannels.sync] (which deletes `ext.*` ids absent from the union). Deletion authority
+ *    requires a COMPLETE, CURRENT, SUCCESSFUL picture:
+ *      1. the live key set is non-empty (a startup/no-group `emptyList()` emission is a no-op, never an empty
+ *         authoritative answer);
+ *      2. every live group has a known hello (`helloKnown`; a replacement socket opening stays listed and blocks);
+ *      3. every feature-advertising group's CURRENT hello generation has a successful (non-null) list. A fetch in
+ *         flight, never attempted, or FAILED for the current generation withholds deletion even when an older
+ *         retained snapshot exists — that stale union may miss a newly contributed/lazy category;
+ *      4. at least one live group advertises the feature and has succeeded. A set of only featureless/old hubs has
+ *         no category list at all and is a complete no-op (those hubs keep the shared alert channel).
+ *  - A failed/null fetch keeps the connection's previous successful list in [union]; it never clears it.
  *  - A group removed from the live key set leaves the union; its channels become deletable once the remaining
- *    live set is authoritative. A momentary hello-less reconnect keeps the group in the key set as
- *    [ExtensionChannelConnection.helloKnown] `false`, so it cannot silently drop its snapshot.
+ *    live set satisfies the rules above. A momentary hello-less reconnect keeps the group in the key set as
+ *    [ExtensionChannelConnection.helloKnown] `false`, so it cannot silently drop its snapshot or authorize deletion.
  */
 internal class ExtensionChannelUnionTracker {
     private class Connection(
@@ -235,8 +270,8 @@ internal class ExtensionChannelUnionTracker {
 
     /**
      * Replaces the live key set and returns the keys whose current generation still needs a fetch. A generation or
-     * feature change resets the per-generation settlement flags; a result for a superseded key is fenced in
-     * [recordResult].
+     * feature change resets the per-generation settlement flags (but keeps [Connection.lastGood]); a result for a
+     * superseded key is fenced in [recordResult].
      */
     fun updateKeys(keys: List<ExtensionChannelConnection>): List<ExtensionChannelConnection> {
         val liveIds = keys.mapTo(HashSet(keys.size)) { it.connectionId }
@@ -258,13 +293,13 @@ internal class ExtensionChannelUnionTracker {
     }
 
     /**
-     * Records one fetch outcome. Returns the union categories to apply when the whole live set is authoritative,
-     * otherwise null (no reconciliation, hence no deletion). A result for a key superseded by a newer emission is
-     * ignored without touching the retained snapshot.
+     * Records one fetch outcome. A result for a key superseded by a newer emission is ignored without touching the
+     * retained snapshot. A null/failed outcome retains the previous successful list and marks the CURRENT generation
+     * failed, which withholds deletion authority until that generation succeeds again.
      */
-    fun recordResult(key: ExtensionChannelConnection, categories: List<ExtensionAlertCategory>?): List<ExtensionAlertCategory>? {
-        val conn = connections[key.connectionId] ?: return null
-        if (conn.key != key) return null
+    fun recordResult(key: ExtensionChannelConnection, categories: List<ExtensionAlertCategory>?) {
+        val conn = connections[key.connectionId] ?: return
+        if (conn.key != key) return
         if (categories != null) {
             conn.lastGood = categories
             conn.currentGenerationSucceeded = true
@@ -274,26 +309,39 @@ internal class ExtensionChannelUnionTracker {
             conn.currentGenerationSucceeded = false
             conn.currentGenerationFailed = true
         }
-        return unionIfAuthoritative()
     }
 
-    /** The union of every retained last-good snapshot, deduplicated by channel id. */
+    /** The union of every retained last-good snapshot, deduplicated by channel id. Safe to upsert at any time. */
     fun union(): List<ExtensionAlertCategory> =
         ExtensionNotificationChannels.unionCategories(connections.values.mapNotNull { it.lastGood })
 
-    /** The union when every live connection is globally authoritative; null while any connection is unsettled. */
-    fun unionIfAuthoritative(): List<ExtensionAlertCategory>? = if (isAuthoritative()) union() else null
+    /**
+     * The complete live union safe to fully reconcile (including deletion), or null when deletion is not authorized
+     * by [isDeletionAuthorized]. The returned list is the same retained union used for non-destructive upserts.
+     */
+    fun deletionUnionIfAuthorized(): List<ExtensionAlertCategory>? =
+        if (isDeletionAuthorized()) union() else null
 
-    fun isAuthoritative(): Boolean = connections.values.all { conn ->
-        val key = conn.key
-        when {
-            !key.helloKnown -> false
-            !key.supportsCategories -> true
-            conn.currentGenerationSucceeded -> true
-            // A failed refetch keeps the last successful snapshot, so the union stays complete and safe.
-            conn.currentGenerationFailed && conn.lastGood != null -> true
-            else -> false
+    /**
+     * True only when deleting absent `ext.*` channels is provably safe: a non-empty live set, every hello known,
+     * every feature-advertising group's current generation fetched successfully, and at least one such successful
+     * category source. Featureless (older) hubs neither fetch nor block, but a featureless-only set is not authoritative.
+     */
+    fun isDeletionAuthorized(): Boolean {
+        if (connections.isEmpty()) return false
+        var hasSuccessfulCategorySource = false
+        for (conn in connections.values) {
+            val key = conn.key
+            if (!key.helloKnown) return false
+            if (!key.supportsCategories) continue
+            if (conn.currentGenerationSucceeded) {
+                hasSuccessfulCategorySource = true
+            } else {
+                // In flight, never attempted, or the current generation's fetch failed — even with a stale snapshot.
+                return false
+            }
         }
+        return hasSuccessfulCategorySource
     }
 }
 
@@ -303,8 +351,12 @@ internal class ExtensionChannelUnionTracker {
  * Each emission of [connections] is the full live group-key set. The tracker decides which current generations
  * need a fetch; each is fetched through [fetchCategories] (production: that group's own
  * `HttpExtensionManagement.notificationCategories()`), failures are contained per key and keep the retained
- * snapshot, and once the whole live set is authoritative the union is applied through [applyUnion] (production:
- * [ExtensionNotificationChannels.sync], whose `plan` deletes only `ext.*` ids absent from the union).
+ * snapshot. After EACH settled key the retained union is applied non-destructively through [applyUpsert]
+ * (production: [ExtensionNotificationChannels.upsert]), so a healthy hub's creates/renames/importance land
+ * immediately and are not blocked by another group that is still offline or failing. After the whole sweep, only
+ * when [ExtensionChannelUnionTracker.deletionUnionIfAuthorized] holds is the complete union applied through
+ * [applyReconcile] (production: [ExtensionNotificationChannels.sync]), whose `plan` deletes only `ext.*` ids
+ * absent from a CURRENT successful union.
  *
  * `collectLatest` cancels a sweep superseded by a newer key set; the tracker fences late results by key equality.
  * Fetch/apply failures are contained because the resident service's other collectors must keep running;
@@ -313,7 +365,8 @@ internal class ExtensionChannelUnionTracker {
 internal suspend fun collectExtensionChannelUnions(
     connections: Flow<List<ExtensionChannelConnection>>,
     fetchCategories: suspend (ExtensionChannelConnection) -> ExtensionAlertCategories?,
-    applyUnion: suspend (List<ExtensionAlertCategory>) -> Unit,
+    applyUpsert: suspend (List<ExtensionAlertCategory>) -> Unit,
+    applyReconcile: suspend (List<ExtensionAlertCategory>) -> Unit,
 ) {
     val tracker = ExtensionChannelUnionTracker()
     connections.collectLatest { keys ->
@@ -327,14 +380,22 @@ internal suspend fun collectExtensionChannelUnions(
                 null
             }
             tracker.recordResult(key, answer?.categories)
+            // Non-destructive naming as soon as this hub settles; never gated on the other groups.
+            applySafely { applyUpsert(tracker.union()) }
         }
-        val union = tracker.unionIfAuthoritative() ?: return@collectLatest
-        try {
-            applyUnion(union)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            // The next key/generation emission retries the reconciliation; lazy ensure() keeps arriving alerts posted.
-        }
+        // Destructive reconciliation waits for the complete current successful live union.
+        val deletable = tracker.deletionUnionIfAuthorized() ?: return@collectLatest
+        applySafely { applyReconcile(deletable) }
+    }
+}
+
+/** Runs one reconciliation applier, containing its failure so the resident collector keeps observing. */
+private suspend inline fun applySafely(action: suspend () -> Unit) {
+    try {
+        action()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        // The next key/generation emission retries; lazy ensure() keeps arriving alerts posted meanwhile.
     }
 }

@@ -23,16 +23,23 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /**
- * Round-3 GPT finding for PR #23066: alerts arrive from EVERY connected hub group (`ConnectionRuntime.events`
- * merges all groups), but the previous coordinator reconciled only the selected group's hello generation and the
- * selected hub's list; `ExtensionNotificationChannels.plan` then deleted every absent `ext.*` channel. Selecting a
- * category-empty Hub A deleted Hub B's channels even though B stayed connected and could alert.
+ * Round-4 GPT findings for PR #23066 (slice T13402-16). The round-3 all-groups union coordinator still let
+ * deletion be authorized by a vacuous/featureless/stale authority:
+ *  - an initial `emptyList()` key emission (startup / no groups) made `isAuthoritative()` vacuously true and the
+ *    collector applied an empty union, so `sync` deleted every `ext.*` channel (hosted job 145464326553 saw the
+ *    PR-owned union test receive the premature `[]` instead of `[ext.hub-b.alerts]`);
+ *  - a featureless-only (old hub) set was treated as authoritative with an empty union and could delete channels;
+ *  - a failed current refetch with a retained stale snapshot was authoritative and could delete a category a lazy
+ *    alert had just created that the stale list lacks;
+ *  - and the collector applied nothing until EVERY group settled, so one offline/first-contact-failing group blocked
+ *    healthy hubs' create/rename/importance.
  *
- * These tests hold the replacement design: [ExtensionChannelUnionTracker] keeps the last successful snapshot per
- * live connection, gates any union apply (and therefore any deletion) on global authority, retains snapshots on
- * fetch failure, fences superseded generations, and [collectExtensionChannelUnions] drives it from the full key
- * list. The tracker tests are pure JVM; the collector tests use the same StateFlow/latch style as the old trigger
- * test so a slow fetch can be driven deterministically.
+ * The replacement design splits reconciliation: [ExtensionChannelUnionTracker.union] (retained last-good
+ * snapshots) is applied NON-DESTRUCTIVELY via `applyUpsert` after each settled hub; deletion-grade
+ * [ExtensionChannelUnionTracker.deletionUnionIfAuthorized] requires a non-empty live set, every hello known, every
+ * feature-advertising group's CURRENT generation to have a SUCCESSFUL list, and at least one such source. These
+ * tests hold that state machine and the collector's two-callback drive; the real NotificationManager consequences
+ * (existing channels survive, P2 becomes LOW immediately) are in `ExtensionNotificationChannelsTest`.
  */
 class ExtensionChannelUnionReconciliationTest {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -41,13 +48,14 @@ class ExtensionChannelUnionReconciliationTest {
         scope.cancel()
     }
 
-    private fun category(extension: String, id: String = "cat", title: String = id) = ExtensionAlertCategory(
-        extension = ExtensionID(extension),
-        extensionName = extension,
-        id = ExtensionAlertCategoryID(id),
-        title = title,
-        priority = ExtensionAlertPriority.P1,
-    )
+    private fun category(extension: String, id: String = "cat", title: String = id, priority: ExtensionAlertPriority = ExtensionAlertPriority.P1) =
+        ExtensionAlertCategory(
+            extension = ExtensionID(extension),
+            extensionName = extension,
+            id = ExtensionAlertCategoryID(id),
+            title = title,
+            priority = priority,
+        )
 
     private fun key(
         connectionId: String,
@@ -55,6 +63,9 @@ class ExtensionChannelUnionReconciliationTest {
         features: Set<String> = setOf(ExtensionNotificationChannels.FEATURE),
         helloKnown: Boolean = true,
     ) = ExtensionChannelConnection(connectionId, generation, features, helloKnown)
+
+    private fun ids(categories: List<ExtensionAlertCategory>): List<String> =
+        categories.map { ExtensionNotificationChannels.channelId(it.extension.raw, it.id.raw) }
 
     private fun awaitUntil(timeoutMs: Long = 5_000, condition: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
@@ -72,25 +83,25 @@ class ExtensionChannelUnionReconciliationTest {
         val toFetch = tracker.updateKeys(listOf(key("hub-a"), key("hub-b")))
         assertEquals(setOf("hub-a", "hub-b"), toFetch.map { it.connectionId }.toSet())
 
-        assertNull("no union before every live connection settles", tracker.recordResult(key("hub-a"), listOf(category("ext-a", "a-cat"))))
-        val union = tracker.recordResult(key("hub-b"), listOf(category("ext-b", "b-cat")))
-        requireNotNull(union)
-        assertEquals(
-            setOf("ext.ext-a.a-cat", "ext.ext-b.b-cat"),
-            union.map { ExtensionNotificationChannels.channelId(it.extension.raw, it.id.raw) }.toSet(),
-        )
-        assertTrue(tracker.isAuthoritative())
+        tracker.recordResult(key("hub-a"), listOf(category("ext-a", "a-cat")))
+        assertNull("no deletion union before every live connection settles", tracker.deletionUnionIfAuthorized())
+        tracker.recordResult(key("hub-b"), listOf(category("ext-b", "b-cat")))
+        val union = requireNotNull(tracker.deletionUnionIfAuthorized())
+        assertEquals(setOf("ext.ext-a.a-cat", "ext.ext-b.b-cat"), ids(union).toSet())
+        assertTrue(tracker.isDeletionAuthorized())
     }
 
-    @Test fun categoryEmptySelectedHubDoesNotDeleteOtherConnectedHubChannels() {
-        // The exact blocking scenario: Hub A is selected and answers a successful EMPTY list; Hub B is connected
-        // with its own categories. Reconciling A's list alone would delete B's channels; the union must keep them.
+    @Test fun categoryEmptySuccessfulHubDoesNotDeleteOtherConnectedHubChannels() {
+        // The exact multi-hub scenario: Hub A answers a successful EMPTY list; Hub B has its own categories. The
+        // authorized union is B's list; A's own stale channel is deletable, B's channel survives.
         val tracker = ExtensionChannelUnionTracker()
         tracker.updateKeys(listOf(key("hub-a"), key("hub-b")))
-        // A's empty 2xx list is authoritative for A (its own stale channels may go), but B has not reported yet.
-        assertNull(tracker.recordResult(key("hub-a"), emptyList()))
-        val union = requireNotNull(tracker.recordResult(key("hub-b"), listOf(category("ext-b", "b-cat"))))
+        // A's empty 2xx list is a successful answer for A, but B has not reported yet.
+        tracker.recordResult(key("hub-a"), emptyList())
+        assertNull(tracker.deletionUnionIfAuthorized())
+        tracker.recordResult(key("hub-b"), listOf(category("ext-b", "b-cat")))
 
+        val union = requireNotNull(tracker.deletionUnionIfAuthorized())
         val existingDeviceChannels = listOf(
             "ext.ext-a.old-cat",   // A no longer lists any category: A's own channel is deletable.
             "ext.ext-b.b-cat",     // B still lists it: must survive.
@@ -101,34 +112,99 @@ class ExtensionChannelUnionReconciliationTest {
         assertEquals(listOf("ext.ext-b.b-cat"), plan.rename.map { it.id })
     }
 
-    @Test fun failedRefetchRetainsThePriorSnapshotAndStillReconcilesTheUnion() {
+    @Test fun successfulEmptyListFromTheOnlyFeatureHubIsAuthoritativeAndMayDelete() {
+        // Contrast with the no-source cases below: a real successful empty 2xx answer from the sole feature
+        // hub IS a complete current list, so deletion authority holds and plan deletes every ext.* channel.
         val tracker = ExtensionChannelUnionTracker()
-        tracker.updateKeys(listOf(key("hub-a", generation = 1)))
-        val first = requireNotNull(tracker.recordResult(key("hub-a", generation = 1), listOf(category("ext-a", "a-cat"))))
-        assertEquals(listOf("ext.ext-a.a-cat"), first.map { ExtensionNotificationChannels.channelId(it.extension.raw, it.id.raw) })
-
-        // A replacement socket gets generation 2; its fetch fails (network/500). The generation is unsettled but
-        // the last good snapshot is retained, so the union stays complete and reconciliation (incl. deletion) may run.
-        tracker.updateKeys(listOf(key("hub-a", generation = 2)))
-        val retained = tracker.recordResult(key("hub-a", generation = 2), null)
-        requireNotNull(retained)
-        assertEquals(listOf("ext.ext-a.a-cat"), retained.map { ExtensionNotificationChannels.channelId(it.extension.raw, it.id.raw) })
-        assertTrue(tracker.isAuthoritative())
+        tracker.updateKeys(listOf(key("hub-a")))
+        tracker.recordResult(key("hub-a"), emptyList())
+        assertTrue(tracker.isDeletionAuthorized())
+        val union = requireNotNull(tracker.deletionUnionIfAuthorized())
+        assertTrue(union.isEmpty())
+        val plan = ExtensionNotificationChannels.plan(listOf("ext.a.b", "alert"), union)
+        assertEquals(listOf("ext.a.b"), plan.delete)
     }
 
-    @Test fun firstContactFailureBlocksReconciliationUntilThatHubSucceeds() {
-        // Startup ordering: A fails its first fetch (no retained snapshot) while B succeeds. Applying now would
-        // reconcile against an incomplete union and could delete A's pre-existing channels from an earlier process.
+    @Test fun emptyKeySetAtStartupIsNotAuthoritativeAndHasNoUnion() {
+        // Finding 1 (hosted 145464326553): the flow's initial emptyList() emission (before groups load / no
+        // groups) used to be vacuously authoritative and applied an empty union that deleted every ext.* channel.
+        val tracker = ExtensionChannelUnionTracker()
+        val toFetch = tracker.updateKeys(emptyList())
+        assertTrue(toFetch.isEmpty())
+        assertFalse(tracker.isDeletionAuthorized())
+        assertNull(tracker.deletionUnionIfAuthorized())
+        assertTrue(tracker.union().isEmpty())
+    }
+
+    @Test fun featurelessOnlyOldHubsAreANoOpEvenWhenHelloIsKnown() {
+        // Finding 1: a set of only old/featureless hubs has no category list. The old `all { !supports -> true }`
+        // rule made this authoritative with an empty union and could delete channels; it must be a complete no-op.
+        val tracker = ExtensionChannelUnionTracker()
+        val toFetch = tracker.updateKeys(listOf(key("old-hub", features = emptySet())))
+        assertTrue(toFetch.isEmpty())
+        assertFalse(tracker.isDeletionAuthorized())
+        assertNull(tracker.deletionUnionIfAuthorized())
+        assertTrue(tracker.union().isEmpty())
+    }
+
+    @Test fun featureLessOldHubAlongsideSuccessfulNewHubDoesNotBlockTheUnion() {
+        // A featureless old hub is skipped (never fetched) but a successful feature hub still authorizes the union.
+        val tracker = ExtensionChannelUnionTracker()
+        val toFetch = tracker.updateKeys(listOf(
+            key("old-hub", features = emptySet()),
+            key("new-hub"),
+        ))
+        assertEquals(listOf("new-hub"), toFetch.map { it.connectionId })
+        tracker.recordResult(key("new-hub"), listOf(category("ext-new", "c")))
+        val union = requireNotNull(tracker.deletionUnionIfAuthorized())
+        assertEquals(listOf("ext.ext-new.c"), ids(union))
+        assertTrue(tracker.isDeletionAuthorized())
+    }
+
+    @Test fun failedRefetchWithRetainedSnapshotKeepsUnionForUpsertButWithholdsDeletion() {
+        // Finding 1: gen 1 succeeded with [ext-a.a-cat]. A replacement socket's gen-2 fetch fails. The retained
+        // snapshot is still safe to UPSERT (re-assert names), but deletion must wait for a successful CURRENT list:
+        // the stale snapshot may miss a category a lazy alert created after gen 1.
+        val tracker = ExtensionChannelUnionTracker()
+        tracker.updateKeys(listOf(key("hub-a", generation = 1)))
+        tracker.recordResult(key("hub-a", generation = 1), listOf(category("ext-a", "a-cat")))
+        assertEquals(listOf("ext.ext-a.a-cat"), ids(requireNotNull(tracker.deletionUnionIfAuthorized())))
+
+        tracker.updateKeys(listOf(key("hub-a", generation = 2)))
+        tracker.recordResult(key("hub-a", generation = 2), null)
+
+        // The retained union remains available for the non-destructive upsert...
+        assertEquals(listOf("ext.ext-a.a-cat"), ids(tracker.union()))
+        // ...but deletion authority is gone until gen 2 succeeds again.
+        assertFalse(tracker.isDeletionAuthorized())
+        assertNull(tracker.deletionUnionIfAuthorized())
+
+        // A newly lazy-created category absent from the stale snapshot must not be deletable from this union:
+        // the collector simply never runs sync/delete in this state.
+        val stalePlan = ExtensionNotificationChannels.plan(
+            existing = listOf("ext.ext-a.a-cat", "ext.ext-b.b-new", "alert"),
+            categories = tracker.union(),
+        )
+        assertEquals(listOf("ext.ext-b.b-new"), stalePlan.delete)
+        // The plan WOULD delete it only if applied destructively; the authority gate is what prevents that apply.
+    }
+
+    @Test fun firstContactFailureBlocksDeletionUntilThatHubSucceeds() {
+        // Startup ordering: A fails its first fetch (no retained snapshot) while B succeeds. Applying deletion now
+        // would reconcile against an incomplete union and could delete A's pre-existing channels from an earlier process.
         val tracker = ExtensionChannelUnionTracker()
         tracker.updateKeys(listOf(key("hub-a"), key("hub-b")))
-        assertNull(tracker.recordResult(key("hub-a"), null))
-        assertNull(tracker.recordResult(key("hub-b"), listOf(category("ext-b", "b-cat"))))
-        assertFalse(tracker.isAuthoritative())
-        assertNull(tracker.unionIfAuthoritative())
+        tracker.recordResult(key("hub-a"), null)
+        tracker.recordResult(key("hub-b"), listOf(category("ext-b", "b-cat")))
+        assertFalse(tracker.isDeletionAuthorized())
+        assertNull(tracker.deletionUnionIfAuthorized())
+        // B's snapshot is still available for immediate non-destructive upsert.
+        assertEquals(listOf("ext.ext-b.b-cat"), ids(tracker.union()))
 
-        // A later generation (reconnect/hello) retries and succeeds; the union becomes authoritative.
+        // A later generation (reconnect/hello) retries and succeeds; the union becomes deletion-authoritative.
         tracker.updateKeys(listOf(key("hub-a", generation = 2), key("hub-b", generation = 1)))
-        val union = requireNotNull(tracker.recordResult(key("hub-a", generation = 2), listOf(category("ext-a", "a-cat"))))
+        tracker.recordResult(key("hub-a", generation = 2), listOf(category("ext-a", "a-cat")))
+        val union = requireNotNull(tracker.deletionUnionIfAuthorized())
         assertEquals(2, union.size)
     }
 
@@ -138,33 +214,26 @@ class ExtensionChannelUnionReconciliationTest {
         // A newer key set (socket replacement) supersedes generation 1 while its fetch is still in flight.
         tracker.updateKeys(listOf(key("hub-a", generation = 2)))
         // The stale gen-1 answer must be ignored entirely.
-        assertNull(tracker.recordResult(key("hub-a", generation = 1), listOf(category("stale", "old"))))
+        tracker.recordResult(key("hub-a", generation = 1), listOf(category("stale", "old")))
         assertFalse(tracker.union().any { it.extension.raw == "stale" })
-        val union = requireNotNull(tracker.recordResult(key("hub-a", generation = 2), listOf(category("ext-a", "fresh"))))
-        assertEquals(listOf("ext.ext-a.fresh"), union.map { ExtensionNotificationChannels.channelId(it.extension.raw, it.id.raw) })
+        // Gen 2 has not settled yet, so no deletion union even though the stale result was fenced.
+        assertNull(tracker.deletionUnionIfAuthorized())
+        tracker.recordResult(key("hub-a", generation = 2), listOf(category("ext-a", "fresh")))
+        assertEquals(listOf("ext.ext-a.fresh"), ids(requireNotNull(tracker.deletionUnionIfAuthorized())))
     }
 
-    @Test fun helloLessReconnectingConnectionBlocksAuthorityUntilItsHelloReturns() {
+    @Test fun helloLessReconnectingConnectionBlocksDeletionUntilItsHelloReturns() {
         val tracker = ExtensionChannelUnionTracker()
         // A's socket is reopening: the app still lists the group but with helloKnown=false.
         tracker.updateKeys(listOf(key("hub-a", helloKnown = false), key("hub-b")))
-        assertNull(tracker.recordResult(key("hub-b"), listOf(category("ext-b", "b-cat"))))
-        assertFalse(tracker.isAuthoritative())
+        tracker.recordResult(key("hub-b"), listOf(category("ext-b", "b-cat")))
+        assertFalse(tracker.isDeletionAuthorized())
+        assertNull(tracker.deletionUnionIfAuthorized())
 
         tracker.updateKeys(listOf(key("hub-a", generation = 3), key("hub-b")))
-        val union = requireNotNull(tracker.recordResult(key("hub-a", generation = 3), listOf(category("ext-a", "a-cat"))))
-        assertEquals(setOf("ext.ext-a.a-cat", "ext.ext-b.b-cat"), union.map { ExtensionNotificationChannels.channelId(it.extension.raw, it.id.raw) }.toSet())
-    }
-
-    @Test fun featureLessOldHubDoesNotBlockTheUnion() {
-        val tracker = ExtensionChannelUnionTracker()
-        val toFetch = tracker.updateKeys(listOf(
-            key("old-hub", features = emptySet()),
-            key("new-hub"),
-        ))
-        assertEquals(listOf("new-hub"), toFetch.map { it.connectionId })
-        val union = requireNotNull(tracker.recordResult(key("new-hub"), listOf(category("ext-new", "c"))))
-        assertEquals(listOf("ext.ext-new.c"), union.map { ExtensionNotificationChannels.channelId(it.extension.raw, it.id.raw) })
+        tracker.recordResult(key("hub-a", generation = 3), listOf(category("ext-a", "a-cat")))
+        val union = requireNotNull(tracker.deletionUnionIfAuthorized())
+        assertEquals(setOf("ext.ext-a.a-cat", "ext.ext-b.b-cat"), ids(union).toSet())
     }
 
     @Test fun removedGroupLeavesTheUnionAndItsChannelsBecomeDeletable() {
@@ -174,10 +243,10 @@ class ExtensionChannelUnionReconciliationTest {
         tracker.recordResult(key("hub-b"), listOf(category("ext-b", "b-cat")))
         assertEquals(2, tracker.union().size)
 
-        // Hub B's group is forgotten/closed and leaves the live set.
+        // Hub B's group is forgotten/closed and leaves the live set; A's current generation stays succeeded.
         tracker.updateKeys(listOf(key("hub-a")))
-        val union = requireNotNull(tracker.unionIfAuthoritative())
-        assertEquals(listOf("ext.ext-a.a-cat"), union.map { ExtensionNotificationChannels.channelId(it.extension.raw, it.id.raw) })
+        val union = requireNotNull(tracker.deletionUnionIfAuthorized())
+        assertEquals(listOf("ext.ext-a.a-cat"), ids(union))
         val plan = ExtensionNotificationChannels.plan(listOf("ext.ext-a.a-cat", "ext.ext-b.b-cat"), union)
         assertEquals(listOf("ext.ext-b.b-cat"), plan.delete)
     }
@@ -188,66 +257,92 @@ class ExtensionChannelUnionReconciliationTest {
             listOf(category("shared", "digest", title = "Second name")),
             listOf(category("other", "x")),
         ))
-        assertEquals(listOf("ext.shared.digest", "ext.other.x"),
-            union.map { ExtensionNotificationChannels.channelId(it.extension.raw, it.id.raw) })
+        assertEquals(listOf("ext.shared.digest", "ext.other.x"), ids(union))
         assertEquals("First name", union.first().title)
     }
 
-    // --- Collector integration ---------------------------------------------------------------
+    // --- Collector integration: split upsert / reconcile callbacks -------------------------------
+
+    private class Recording {
+        val upserts = CopyOnWriteArrayList<List<String>>()
+        val reconciles = CopyOnWriteArrayList<List<String>>()
+    }
 
     private fun startCollector(
         keys: MutableStateFlow<List<ExtensionChannelConnection>>,
-        appliedUnions: CopyOnWriteArrayList<List<String>> = CopyOnWriteArrayList(),
+        recording: Recording,
         fetch: suspend (ExtensionChannelConnection) -> ExtensionAlertCategories?,
     ) {
         scope.launch {
             collectExtensionChannelUnions(
                 connections = keys,
                 fetchCategories = { key -> fetch(key) },
-                applyUnion = { union ->
-                    appliedUnions.add(union.map { ExtensionNotificationChannels.channelId(it.extension.raw, it.id.raw) })
-                },
+                applyUpsert = { categories -> recording.upserts.add(ids(categories)) },
+                applyReconcile = { union -> recording.reconciles.add(ids(union)) },
             )
         }
     }
 
-    @Test fun collectorReconcilesTheUnionOfEveryLiveHubInOneApply() {
+    @Test fun collectorReconcilesTheUnionOfEveryLiveHubInOneReconcile() {
         val keys = MutableStateFlow<List<ExtensionChannelConnection>>(emptyList())
-        val applied = CopyOnWriteArrayList<List<String>>()
-        startCollector(keys, applied) { key ->
+        val recording = Recording()
+        startCollector(keys, recording) { key ->
             ExtensionAlertCategories(listOf(category(key.connectionId, "cat")))
         }
 
         keys.value = listOf(key("hub-a"), key("hub-b"))
-        awaitUntil { applied.size == 1 }
+        awaitUntil { recording.reconciles.size == 1 }
         assertEquals(
             setOf("ext.hub-a.cat", "ext.hub-b.cat"),
-            applied.single().toSet(),
+            recording.reconciles.single().toSet(),
         )
+        // Each settled hub also produced a non-destructive upsert.
+        assertTrue(recording.upserts.any { it.toSet() == setOf("ext.hub-a.cat") })
+        assertTrue(recording.upserts.any { it.toSet() == setOf("ext.hub-a.cat", "ext.hub-b.cat") })
+    }
+
+    @Test fun collectorEmptyInitialEmissionIsANoOpAndNeverAppliesAnEmptyReconcile() {
+        // Deterministic hold for hosted job 145464326553: the StateFlow's initial empty value used to reach
+        // applyUnion as `[]` and the test latched onto that premature apply. With the split gate the empty emission
+        // invokes neither callback.
+        val keys = MutableStateFlow<List<ExtensionChannelConnection>>(emptyList())
+        val recording = Recording()
+        startCollector(keys, recording) { key ->
+            ExtensionAlertCategories(listOf(category(key.connectionId, "cat")))
+        }
+        Thread.sleep(300)
+        assertTrue("empty startup emission must not upsert", recording.upserts.isEmpty())
+        assertTrue("empty startup emission must not reconcile/delete", recording.reconciles.isEmpty())
+
+        keys.value = listOf(key("hub-a"), key("hub-b"))
+        awaitUntil { recording.reconciles.size == 1 }
+        assertEquals(setOf("ext.hub-a.cat", "ext.hub-b.cat"), recording.reconciles.single().toSet())
+        assertTrue(recording.reconciles.none { it.isEmpty() })
     }
 
     @Test fun collectorAppliesTheUnionThatKeepsTheConnectedNonSelectedHub() {
+        // The exact PR-owned regression from the hosted failure: Hub A answers a successful EMPTY list, Hub B
+        // answers its alerts category. The single reconcile payload is the union containing B; the initial empty
+        // flow value no longer produces a premature `[]` reconcile.
         val keys = MutableStateFlow<List<ExtensionChannelConnection>>(emptyList())
-        val applied = CopyOnWriteArrayList<List<String>>()
-        startCollector(keys, applied) { key ->
+        val recording = Recording()
+        startCollector(keys, recording) { key ->
             when (key.connectionId) {
-                // The selected hub in the finding's scenario answers a successful empty list.
                 "hub-a" -> ExtensionAlertCategories(emptyList())
                 else -> ExtensionAlertCategories(listOf(category("hub-b", "alerts")))
             }
         }
 
         keys.value = listOf(key("hub-a"), key("hub-b"))
-        awaitUntil { applied.size == 1 }
-        // The apply payload is the union: Hub B's channel id is present and Hub A contributes nothing.
-        assertEquals(listOf("ext.hub-b.alerts"), applied.single())
+        awaitUntil { recording.reconciles.size == 1 }
+        assertEquals(listOf("ext.hub-b.alerts"), recording.reconciles.single())
     }
 
-    @Test fun collectorFailureIsContainedAndARetryingGenerationAppliesTheRetainedUnion() {
+    @Test fun collectorFailedRefetchReappliesRetainedUnionViaUpsertButWithholdsReconcile() {
         val keys = MutableStateFlow<List<ExtensionChannelConnection>>(listOf(key("hub-a", generation = 1)))
-        val applied = CopyOnWriteArrayList<List<String>>()
+        val recording = Recording()
         val calls = CopyOnWriteArrayList<Long>()
-        startCollector(keys, applied) { key ->
+        startCollector(keys, recording) { key ->
             calls.add(key.socketGeneration)
             if (key.socketGeneration == 1L) {
                 ExtensionAlertCategories(listOf(category("ext-a", "a-cat")))
@@ -256,21 +351,60 @@ class ExtensionChannelUnionReconciliationTest {
             }
         }
 
-        awaitUntil { applied.size == 1 }
-        assertEquals(listOf("ext.ext-a.a-cat"), applied.first())
+        awaitUntil { recording.reconciles.size == 1 }
+        assertEquals(listOf("ext.ext-a.a-cat"), recording.reconciles.first())
 
-        // Generation 2's fetch fails; the tracker retains gen 1's snapshot and the collector still reconciles it.
+        // Generation 2's fetch fails; the tracker retains gen 1's snapshot and the collector re-upserts it, but the
+        // deletion-grade reconcile is withheld for the failed current generation.
         keys.value = listOf(key("hub-a", generation = 2))
-        awaitUntil { applied.size == 2 }
-        assertEquals(listOf("ext.ext-a.a-cat"), applied.last())
+        awaitUntil { calls.contains(2L) }
+        Thread.sleep(200)
         assertEquals(listOf(1L, 2L), calls)
+        assertEquals("the failed refetch must not trigger a deleting reconcile", 1, recording.reconciles.size)
+        assertTrue(
+            "the retained snapshot must still be applied non-destructively after the failure",
+            recording.upserts.count { it == listOf("ext.ext-a.a-cat") } >= 2,
+        )
     }
 
-    @Test fun collectorWaitsForGlobalAuthorityBeforeAnyApply() {
+    @Test fun collectorUpsertsHealthyHubImmediatelyWhileFirstContactFailingGroupBlocksOnlyDeletion() {
+        // Finding 2: an online successful hub must get its create/rename/importance applied as soon as its own
+        // fetch settles, even though the other group fails its first contact and keeps deletion authority false.
         val keys = MutableStateFlow<List<ExtensionChannelConnection>>(emptyList())
-        val applied = CopyOnWriteArrayList<List<String>>()
+        val recording = Recording()
+        val badCalls = CopyOnWriteArrayList<String>()
+        startCollector(keys, recording) { key ->
+            when (key.connectionId) {
+                "good-hub" -> ExtensionAlertCategories(listOf(
+                    category("good-ext", "p2", title = "P2 digest", priority = ExtensionAlertPriority.P2),
+                ))
+                "bad-hub" -> {
+                    badCalls.add(key.connectionId)
+                    throw IOException("offline")
+                }
+                else -> error("unexpected key $key")
+            }
+        }
+
+        keys.value = listOf(key("good-hub"), key("bad-hub"))
+        awaitUntil { recording.upserts.any { it == listOf("ext.good-ext.p2") } }
+        awaitUntil { badCalls.contains("bad-hub") }
+        Thread.sleep(200)
+        assertTrue(
+            "the healthy hub's channel is upserted immediately",
+            recording.upserts.any { it == listOf("ext.good-ext.p2") },
+        )
+        assertTrue(
+            "the failing first-contact group must withhold the deleting reconcile for every hub",
+            recording.reconciles.isEmpty(),
+        )
+    }
+
+    @Test fun collectorWaitsForGlobalAuthorityBeforeAnyReconcile() {
+        val keys = MutableStateFlow<List<ExtensionChannelConnection>>(emptyList())
+        val recording = Recording()
         val releaseB = CountDownLatch(1)
-        startCollector(keys, applied) { key ->
+        startCollector(keys, recording) { key ->
             when (key.connectionId) {
                 "hub-a" -> ExtensionAlertCategories(emptyList())
                 "hub-b" -> {
@@ -282,36 +416,54 @@ class ExtensionChannelUnionReconciliationTest {
         }
 
         keys.value = listOf(key("hub-a"), key("hub-b"))
-        // A's empty answer alone must not trigger an apply while B is in flight.
+        // A's empty answer alone must not trigger a reconcile while B is in flight.
         Thread.sleep(300)
-        assertTrue("no union may be applied before every live hub settles", applied.isEmpty())
+        assertTrue("no reconcile may run before every live hub settles", recording.reconciles.isEmpty())
 
         releaseB.countDown()
-        awaitUntil { applied.size == 1 }
-        assertEquals(listOf("ext.hub-b.b-cat"), applied.single())
+        awaitUntil { recording.reconciles.size == 1 }
+        assertEquals(listOf("ext.hub-b.b-cat"), recording.reconciles.single())
     }
 
-    @Test fun collectorKeepsRunningAfterAnUnexpectedApplyFailure() {
+    @Test fun collectorFeaturelessOnlyEmitsNoCallbacksAndDoesNotFetch() {
+        val keys = MutableStateFlow<List<ExtensionChannelConnection>>(
+            listOf(ExtensionChannelConnection("old-hub", 1, emptySet())),
+        )
+        val recording = Recording()
+        val fetches = CopyOnWriteArrayList<String>()
+        startCollector(keys, recording) { key ->
+            fetches.add(key.connectionId)
+            ExtensionAlertCategories(emptyList())
+        }
+        Thread.sleep(300)
+        assertTrue("a featureless hub must never be fetched", fetches.isEmpty())
+        assertTrue(recording.upserts.isEmpty())
+        assertTrue(recording.reconciles.isEmpty())
+    }
+
+    @Test fun collectorKeepsRunningAfterAnUnexpectedReconcileFailure() {
         val keys = MutableStateFlow<List<ExtensionChannelConnection>>(key("hub-a", generation = 1).let { listOf(it) })
-        val applied = CopyOnWriteArrayList<Int>()
-        var failApply = true
+        val recording = Recording()
+        var failReconcile = true
         scope.launch {
             collectExtensionChannelUnions(
                 connections = keys,
                 fetchCategories = { ExtensionAlertCategories(listOf(category("ext-a", "a-cat"))) },
-                applyUnion = {
-                    if (failApply) {
-                        failApply = false
+                applyUpsert = { },
+                applyReconcile = {
+                    if (failReconcile) {
+                        failReconcile = false
                         throw RuntimeException("NotificationManager unavailable")
                     }
-                    applied.add(1)
+                    recording.reconciles.add(listOf("ext.ext-a.a-cat"))
                 },
             )
         }
-        // The first apply throws and is contained; a new generation retries and applies.
+        // The first reconcile throws and is contained; a new generation retries and reconciles.
         Thread.sleep(300)
-        assertTrue(applied.isEmpty())
+        assertTrue(recording.reconciles.isEmpty())
         keys.value = listOf(key("hub-a", generation = 2))
-        awaitUntil { applied.size == 1 }
+        awaitUntil { recording.reconciles.size == 1 }
+        assertEquals(listOf("ext.ext-a.a-cat"), recording.reconciles.single())
     }
 }

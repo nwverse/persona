@@ -108,7 +108,18 @@ class ExtensionAlertCategoriesWiringTest {
         assertTrue(
             "HubService must collect the multi-connection union coordinator",
             service.contains("collectExtensionChannelUnions(") &&
-                service.contains("connections = extensionChannelSyncSource.connections") &&
+                service.contains("connections = extensionChannelSyncSource.connections"),
+        )
+        // Round-4 deletion-safety split (#23066): per-hub non-destructive upserts are applied immediately, and
+        // the deleting sync is wired only as the authorized reconcile callback.
+        assertTrue(
+            "the coordinator must wire the non-destructive upsert applier",
+            service.contains("applyUpsert = { categories ->") &&
+                service.contains("ExtensionNotificationChannels.upsert(this@HubService, categories)"),
+        )
+        assertTrue(
+            "the deleting sync must be wired as the gated reconcile callback, not as the unconditional apply",
+            service.contains("applyReconcile = { union ->") &&
                 service.contains("ExtensionNotificationChannels.sync(this@HubService, union)"),
         )
         assertFalse(

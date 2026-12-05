@@ -15,7 +15,6 @@ enum class ConnectionState {
 
 /** Local authenticated socket identity, distinct even when two hellos have equal payloads. */
 data class SocketHello(val generation: Long, val hello: Hello)
-
 private val noCurrentHello = MutableStateFlow<SocketHello?>(null).asStateFlow()
 
 interface HubConnection {
