@@ -919,7 +919,7 @@ struct OverviewDeps {
         let isOngoing: Bool
         switch item.timing {
         case .allDay:
-            timeText = String(localized: "All-Day")
+            timeText = String(localized: "All Day")
             endText = nil
             isPast = false
             isOngoing = false
