@@ -89,6 +89,7 @@ openInboxFirst
 openInboxItem
 openInboxRule
 openInboxSources
+openIntegrations
 openIslandDiagnostics
 openIslandSettings
 openKnowledgeSelection
@@ -164,6 +165,7 @@ openRecapsFresh
 openRecording
 openReportRecord
 openRescheduleTitled
+openResourcesSection
 openSSHTunnel
 openScreenDemo
 openScreenFresh

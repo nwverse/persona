@@ -72,7 +72,7 @@ struct IntegrationDetailView: View {
                                 section: section,
                                 managerRoute: model.settingsRoute(section.ref.manager.rawValue),
                                 onOpenEditor: { targetRef in
-                                    Task { await store.send(.openEditor(targetRef)) }
+                                    Task { await store.send(.showEditor(targetRef)) }
                                 },
                                 onRetry: {
                                     Task { await store.send(.openDetail(ref)) }

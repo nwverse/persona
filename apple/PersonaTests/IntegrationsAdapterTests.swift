@@ -180,7 +180,7 @@ struct IntegrationsAdapterTests {
 
         // Channel 409 conflict -> keep draft -> refresh -> merge -> save.
         let channelRef = IntegrationRef(manager: IntegrationManagerID("assistant"), kind: .channel, id: IntegrationResourceID("wechat"))
-        await store.send(.openEditor(channelRef))
+        await store.send(.showEditor(channelRef))
         let baseSnapshot = try #require(store.viewState.editor?.base.map(ChannelSettingsSnapshot.init))
         #expect(baseSnapshot.savedTarget == .main)
         #expect(baseSnapshot.targetOverrideMode == "topics")
@@ -203,7 +203,7 @@ struct IntegrationsAdapterTests {
 
         // Extension 409 conflict -> keep draft -> refresh -> 3-way merge preserves remote + hidden fields -> save.
         let extRef = IntegrationRef(manager: IntegrationManagerID("assistant"), kind: .extension, id: IntegrationResourceID("notes"))
-        await store.send(.openEditor(extRef))
+        await store.send(.showEditor(extRef))
         let originalConfig = try #require(store.viewState.editor?.base?.configuration)
         let editedConfig = ExtensionConfigMerge.setting(originalConfig, at: ["title"], to: .string("Renamed"))
         await store.send(.edit(extRef, .extensionConfiguration(editedConfig)))

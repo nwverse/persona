@@ -153,7 +153,7 @@ private struct IntegrationsCatalogContent: View {
                         }
                     },
                     onOpenEditor: { ref in
-                        Task { await store.send(.openEditor(ref)) }
+                        Task { await store.send(.showEditor(ref)) }
                     }
                 )
             }
