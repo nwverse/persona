@@ -11,6 +11,13 @@ func (it *InboxItem) noiseCanAgeOut(cutoff time.Time) bool {
 	if it.UpdatedAt.IsZero() || !it.UpdatedAt.Before(cutoff) || it.status() != StatusNoise || it.nowKey() != NowFolded {
 		return false
 	}
+	// Reopening clears the done fields but keeps the filing event. Trimming it takes about 50 later
+	// chain events, more than inactive noise normally accumulates.
+	for _, e := range it.Chain {
+		if e.Kind == ChainDone && e.By == doneByAgedOut {
+			return false
+		}
+	}
 	// A folded row can still belong to someone's work.
 	return !(it.Folder != "" && it.FolderBy != FolderByModel) &&
 		len(it.Handoffs) == 0 && it.Follow == nil && !it.handled() &&

@@ -84,6 +84,12 @@ func TestInboxNoiseAgeOutPersistsAndCanBeUndone(t *testing.T) {
 	if err != nil || !it.open() || it.DoneBy != "" || it.Now != NowFolded {
 		t.Fatalf("undo age-out: %+v, %v", it, err)
 	}
+	restarted.ageOutInboxNoise(ctx, now.Add(time.Hour))
+	if got := restarted.inboxList(false); !slices.ContainsFunc(got, func(it InboxItem) bool {
+		return it.ID == ids[0] && it.open() && it.DoneBy == "" && it.Now == NowFolded && it.UpdatedAt.Equal(old)
+	}) {
+		t.Fatalf("reopened row should stay folded and keep its activity time after the next sweep: %+v", got)
+	}
 }
 
 func TestInboxNoiseAgeOutKeepsIneligibleItems(t *testing.T) {
