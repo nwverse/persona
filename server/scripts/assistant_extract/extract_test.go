@@ -67,7 +67,7 @@ func TestReportNamesWhatTheSetNeedsAndGives(t *testing.T) {
 	copyToy(t)
 	report := mustRun(t, "report")
 	for _, want := range []string{
-		"set: 6 source files (108 lines), 0 test files (0 lines); rest: 2 files",
+		"set: 6 source files (111 lines), 0 test files (0 lines); rest: 2 files",
 		"state (Service fields that become the component's): kb, kbMu",
 		"- method language -> Base.Lang func() string: 1 uses in kb.go",
 		"- field logf -> Base.Logf func(format string, args ...any): 2 uses in kb.go, kb_feed.go",
@@ -75,6 +75,7 @@ func TestReportNamesWhatTheSetNeedsAndGives(t *testing.T) {
 		// a host line renames the Host method, an ident line sends a root helper to another package, and an export
 		// line names what the rest of the package reads it under (map.txt)
 		"- method zoneName -> Host.Zone func() string: 1 uses in kb_zone.go",
+		"- method Sorted -> Host.Sorted func() string: 1 uses in kb_zone.go",
 		"- func clip (service.go): 1 uses in kb_zone.go; map: textx.Clip",
 		"- Service method kbStamp (kb_zone.go) -> s.knowledge.Mark: 1 uses in other.go",
 		"- var oneLine (service.go): 1 uses in kb.go; forwarder: textx.OneLine",
@@ -147,7 +148,8 @@ func TestRewriteMovesTheSetAndTheResultBuilds(t *testing.T) {
 		// Left out on this platform: moved, with only its package clause rewritten.
 		"svc/knowledge/kb_other.go": {"//go:build toyother\n\npackage knowledge\n", "func kbOther() string"},
 		"svc/knowledge/host.go":     {"\tplatform.Base\n", "RecordingDays(n int) []string", "kb   kbState", "kbMu sync.Mutex"},
-		"svc/knowledge_wire.go":     {"var _ knowledge.Host = knowledgeHost{}", "func (h knowledgeHost) RecordingDays(n int) []string { return h.recordingDays(n) }"},
+		"svc/knowledge_wire.go": {"var _ knowledge.Host = knowledgeHost{}", "func (h knowledgeHost) RecordingDays(n int) []string { return h.recordingDays(n) }",
+			"func (h knowledgeHost) Sorted() string { return h.Service.Sorted() }"},
 		"svc/other.go": {"s.knowledge.Add(note)", `h.knowledge.Add("from the harness")`, "knowledge.Days([]string{oneLine(\"a\\nb\")})", "return s.knowledge.Notes()",
 			"n := e.At + e.Meta.At + e.Hidden", `return e.Label() + " " + e.Text`,
 			`&knowledge.Entry{Text: "t", Source: "s", Meta: knowledge.Meta{At: 1}}`, "return r.Seen + r.Day.N", "return s.knowledge.Meta().At"},

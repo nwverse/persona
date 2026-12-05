@@ -38,3 +38,6 @@ func newEntry() *kbEntry { return &kbEntry{text: "t", source: "s", kbMeta: kbMet
 func recordSeen(r kbRecord) int { return r.seen + r.Day.n }
 
 func nextAt(s *Service) int { return s.kbMeta().at }
+
+// Sorted is an exported Service method the set calls: the adapter's Sorted calls the Service's, not itself.
+func (s *Service) Sorted() string { return "sorted" }

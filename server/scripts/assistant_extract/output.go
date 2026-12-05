@@ -365,7 +365,12 @@ func (pl *plan) hostFiles() (comp, wire string) {
 		if results == "" {
 			ret = ""
 		}
-		fmt.Fprintf(&wb, "\nfunc (h %s) %s(%s)%s { %sh.%s(%s) }\n", adapter, e.name, params, results, ret, e.member, args)
+		// An exported Service method keeps its name as a Host method: the adapter's own would call itself.
+		recv := "h"
+		if e.member == e.name {
+			recv = "h.Service"
+		}
+		fmt.Fprintf(&wb, "\nfunc (h %s) %s(%s)%s { %s%s.%s(%s) }\n", adapter, e.name, params, results, ret, recv, e.member, args)
 	}
 	wire = fmt.Sprintf("package %s\n\n%s\n%s", pl.p.types.Name(), rim.block(), wb.String())
 	return c.String(), wire
