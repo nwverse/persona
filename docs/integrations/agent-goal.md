@@ -146,6 +146,34 @@ stay log-only, and a fallback that cannot be delivered or read back is logged to
 The confirmation recheck and the text send are not atomic: a native goal recorded in the small gap between them leaves
 both the goal and the same condition as a message, never two commands, which does not change what the Agent is asked.
 
+## Stopping continuations while an Agent waits
+
+With a Codex thread goal active, Codex starts the next turn by itself each time one ends. Codex's own rules let the
+model mark the goal blocked only after the same blocker has held for three goal turns, and never let it pause the goal
+on its own, so an Agent that waits on something outside (an observation window, CI, an approval, a quota reset) keeps
+being continued only to report the same wait again; each of those turns re-reads the whole context.
+
+The node therefore pauses such a goal itself (`server/internal/node/codex_goal_guard.go`). Whenever the session list
+sees a listed Codex session with an active or paused goal whose rollout has grown, it reads the rollout's last finished
+turns (`task_started` with its `turn_attribution.turn_trigger`, and `task_complete` or `turn_aborted` with the last
+agent message) and decides from the turn's Persona work report:
+
+- **Pause** (`/goal pause`) when the last finished turn, whatever started it, reports `Status: blocked` or names what it
+  waits on in a `Waiting:` line (`none`, `n/a` and an empty line wait on nothing), or when the last three turns were all
+  Codex's own continuations reporting `not_done` with the same Missing and Waiting lines (numbers ignored).
+- **Resume** (`/goal resume`) a goal the guard itself paused once a turn that was not a continuation, such as the wake
+  the Agent waited for (the hub's `wait_state` wake, supervision or a message), ends `not_done` and waits on nothing.
+  Continuations then go on as before.
+- **Nothing** otherwise. A turn without a Persona work report never pauses anything, so a goal typed by hand in one's
+  own Codex is left alone; a goal paused by the user or blocked or completed by Codex is never resumed by the guard;
+  a `done` report is left to Codex's own completion audit.
+
+The command is typed the way a start's goal is: under the session's typing lock (skipped, not waited for, while a
+send holds it), never onto a draft or into an open approval, and confirmed submitted. One step is typed per finished
+turn; a step that could not be typed is tried again when the rollout grows. Only a Codex whose rollout names 0.172 or
+later gets the commands (its usage line is `/goal [<objective>|clear|edit|pause|resume]`); an older one is left alone
+and the decision is logged.
+
 ## Screenshots
 
 Mock hub with `MOCK_GOAL=1`: on the MacBook, "Add a home screen widget to the weather app" has an active goal (with the reason from the latest check), and the goal of "Review the changes in PR #42" is achieved;

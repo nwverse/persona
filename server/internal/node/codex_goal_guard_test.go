@@ -1,0 +1,190 @@
+package node
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+// goalTurnLines are the rollout lines of one finished Codex turn: its task_started with trigger, and its
+// task_complete with the agent's last message.
+func goalTurnLines(id, trigger, message string) []byte {
+	start, _ := json.Marshal(map[string]any{"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "type": "event_msg",
+		"payload": map[string]any{"type": "task_started", "turn_id": id,
+			"turn_attribution": map[string]any{"turn_id": id, "turn_trigger": trigger}}})
+	done, _ := json.Marshal(map[string]any{"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "type": "event_msg",
+		"payload": map[string]any{"type": "task_complete", "turn_id": id, "last_agent_message": message}})
+	return append(append(start, '\n'), append(done, '\n')...)
+}
+
+func goalReport(status, missing, waiting string) string {
+	out := "Did some work.\n\n### Persona 工作报告\n\n- Status: " + status + "\n- Merged: n/a\n" // i18n-ignore: Agent report fixture.
+	if missing != "" {
+		out += "- Missing: " + missing + "\n"
+	}
+	if waiting != "" {
+		out += "- Waiting: " + waiting + "\n"
+	}
+	return out + "---\n"
+}
+
+func goalTurns(t *testing.T, lines ...[]byte) []codexGoalTurn {
+	t.Helper()
+	var data []byte
+	for _, l := range lines {
+		data = append(data, l...)
+	}
+	return parseCodexGoalTurns(data)
+}
+
+func TestReadGoalReport(t *testing.T) {
+	for _, c := range []struct {
+		message string
+		status  string
+		waiting bool
+	}{
+		{goalReport("blocked", "", "CI on the PR"), "blocked", true},
+		{goalReport("not_done", "the 60-minute observation window", ""), "not_done", false},
+		{goalReport("not_done", "", "the observation window ends at 03:00"), "not_done", true},
+		{goalReport("not_done", "", "无"), "not_done", false}, // i18n-ignore: Agent report fixture.
+		{goalReport("done", "", "none"), "done", false},
+		{"No report at all.", "", false},
+		// The last report wins when a message quotes an earlier one.
+		{"- Status: blocked\nlater:\n- Status: not_done\n", "not_done", false},
+	} {
+		status, waiting, _ := readGoalReport(c.message)
+		if status != c.status || waiting != c.waiting {
+			t.Errorf("readGoalReport(%q) = %q, %v; want %q, %v", c.message, status, waiting, c.status, c.waiting)
+		}
+	}
+	_, _, a := readGoalReport(goalReport("not_done", "page 12 of 200", ""))
+	_, _, b := readGoalReport(goalReport("not_done", "page 13 of 200", ""))
+	if a != b {
+		t.Errorf("a count that only moved is the same report: %q vs %q", a, b)
+	}
+}
+
+func TestParseCodexGoalTurns(t *testing.T) {
+	aborted, _ := json.Marshal(map[string]any{"type": "event_msg", "payload": map[string]any{"type": "turn_aborted", "turn_id": "t3"}})
+	turns := goalTurns(t,
+		[]byte(`{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t0","last_agent_message":"- Status: done"}}`+"\n"),
+		goalTurnLines("t1", "user", goalReport("not_done", "a", "")),
+		[]byte("not json\n"),
+		goalTurnLines("t2", "goal", goalReport("blocked", "", "approval")),
+		append(aborted, '\n'))
+	if len(turns) != 4 {
+		t.Fatalf("turns %+v", turns)
+	}
+	if turns[0].trigger != "" || turns[1].trigger != "user" || !turns[2].continuation() || turns[2].status != "blocked" || !turns[2].waiting {
+		t.Fatalf("turns %+v", turns)
+	}
+	if turns[3].id != "t3" || turns[3].status != "" {
+		t.Fatalf("aborted turn %+v", turns[3])
+	}
+}
+
+func TestCodexGoalVerdict(t *testing.T) {
+	blocked := goalTurnLines("b", "goal", goalReport("blocked", "", "the PR's CI"))
+	waitingUser := goalTurnLines("w", "user", goalReport("not_done", "", "the observation window until 03:00"))
+	same := func(id string) []byte { return goalTurnLines(id, "goal", goalReport("not_done", "page 12 of 200", "")) }
+	moved := goalTurnLines("m", "goal", goalReport("not_done", "the review of batch 3", ""))
+	woken := goalTurnLines("u", "user", goalReport("not_done", "page 40 of 200", ""))
+	wokenWaiting := goalTurnLines("u2", "user", goalReport("not_done", "", "CI"))
+	plain := func(id string) []byte { return goalTurnLines(id, "goal", "Still working on it.") }
+	done := goalTurnLines("d", "goal", goalReport("done", "", ""))
+	for _, c := range []struct {
+		name          string
+		lines         [][]byte
+		status        string
+		pausedByGuard bool
+		want          string
+	}{
+		{"blocked pauses", [][]byte{blocked}, proto.GoalActive, false, goalGuardPause},
+		{"waiting pauses, whoever started the turn", [][]byte{waitingUser}, proto.GoalActive, false, goalGuardPause},
+		{"three unchanged continuations pause", [][]byte{same("1"), same("2"), same("3")}, proto.GoalActive, false, goalGuardPause},
+		{"two are not enough", [][]byte{same("1"), same("2")}, proto.GoalActive, false, goalGuardNone},
+		{"a changed not_done goes on", [][]byte{same("1"), same("2"), moved}, proto.GoalActive, false, goalGuardNone},
+		{"a woken turn breaks the run", [][]byte{same("1"), goalTurnLines("u", "user", goalReport("not_done", "page 12 of 200", "")), same("3")},
+			proto.GoalActive, false, goalGuardNone},
+		{"turns without a report never pause", [][]byte{plain("1"), plain("2"), plain("3"), plain("4")}, proto.GoalActive, false, goalGuardNone},
+		{"done is left to Codex", [][]byte{done}, proto.GoalActive, false, goalGuardNone},
+		{"a woken turn that moves resumes the guard's pause", [][]byte{blocked, woken}, proto.GoalPaused, true, goalGuardResume},
+		{"a woken turn still waiting stays paused", [][]byte{blocked, wokenWaiting}, proto.GoalPaused, true, goalGuardNone},
+		{"a continuation never resumes", [][]byte{blocked, moved}, proto.GoalPaused, true, goalGuardNone},
+		{"someone else's pause is left alone", [][]byte{blocked, woken}, proto.GoalPaused, false, goalGuardNone},
+		{"a blocked or complete goal is Codex's", [][]byte{blocked}, proto.GoalBlocked, false, goalGuardNone},
+	} {
+		got, reason := codexGoalVerdict(goalTurns(t, c.lines...), c.status, c.pausedByGuard, 3)
+		if got != c.want {
+			t.Errorf("%s: got %q (%s), want %q", c.name, got, reason, c.want)
+		}
+	}
+	if got, _ := codexGoalVerdict(nil, proto.GoalActive, false, 3); got != goalGuardNone {
+		t.Errorf("no turns: %q", got)
+	}
+}
+
+// A Codex task Agent whose goal turn reports blocked gets Codex's own /goal pause typed once for that turn; a turn
+// woken later that moves the work again gets /goal resume.
+func TestCodexGoalGuardPausesAndResumes(t *testing.T) {
+	withStartRolloutVersion(t, "0.172.0")
+	n, f, _, _ := codexStartHerdr(t, 100*time.Millisecond)
+	f.setScreen("w1:p2", cxEmpty)
+	codexGoalAnswers(t, n, f, true, nil)
+	startCodexWithGoal(t, n, "the report is written")
+	path := n.codexPath(startThread)
+	if path == "" {
+		t.Fatal("no rollout")
+	}
+	goalCommands := func() []string {
+		var out []string
+		for _, c := range f.trace("agent.prompt") {
+			if strings.Contains(c, `"/goal pause"`) || strings.Contains(c, `"/goal resume"`) {
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+	ctx := context.Background()
+
+	appendGoalTurn(t, n, "g1", "goal", goalReport("blocked", "", "the PR's CI"))
+	n.stepCodexGoalGuard(ctx, startThread, "w1:p2", path, proto.GoalActive)
+	n.stepCodexGoalGuard(ctx, startThread, "w1:p2", path, proto.GoalActive) // the same turn: nothing more
+	if got := goalCommands(); len(got) != 1 || !strings.Contains(got[0], `"/goal pause"`) {
+		t.Fatalf("typed %v", got)
+	}
+
+	appendGoalTurn(t, n, "u1", "user", goalReport("not_done", "page 40 of 200", ""))
+	n.stepCodexGoalGuard(ctx, startThread, "w1:p2", path, proto.GoalPaused)
+	if got := goalCommands(); len(got) != 2 || !strings.Contains(got[1], `"/goal resume"`) {
+		t.Fatalf("typed %v", got)
+	}
+}
+
+// An older Codex has no /goal pause: nothing is typed.
+func TestCodexGoalGuardLeavesOlderCodexAlone(t *testing.T) {
+	withStartRolloutVersion(t, "0.169.0")
+	n, f, _, _ := codexStartHerdr(t, 100*time.Millisecond)
+	f.setScreen("w1:p2", cxEmpty)
+	codexGoalAnswers(t, n, f, true, nil)
+	startCodexWithGoal(t, n, "the report is written")
+	appendGoalTurn(t, n, "g1", "goal", goalReport("blocked", "", "CI"))
+	n.stepCodexGoalGuard(context.Background(), startThread, "w1:p2", n.codexPath(startThread), proto.GoalActive)
+	for _, c := range f.trace("agent.prompt") {
+		if strings.Contains(c, `"/goal pause"`) {
+			t.Fatalf("typed %v", f.trace("agent.prompt"))
+		}
+	}
+}
+
+// appendGoalTurn appends one finished turn to the started thread's rollout.
+func appendGoalTurn(t *testing.T, n *Node, id, trigger, message string) {
+	t.Helper()
+	for _, l := range strings.Split(strings.TrimSpace(string(goalTurnLines(id, trigger, message))), "\n") {
+		appendCodexRollout(t, n, []byte(l))
+	}
+}
