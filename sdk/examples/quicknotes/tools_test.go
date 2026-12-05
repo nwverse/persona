@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -158,4 +159,64 @@ func TestMCPToolsUnknownMethods(t *testing.T) {
 func TestMCPToolsConformance(t *testing.T) {
 	t.Setenv("PERSONA_EXTENSION_DATA", t.TempDir())
 	exttest.CheckMCPTools(t, manifest, exttest.Serve(t, program(&app{now: time.Now})))
+}
+
+// A note may contain embedded line breaks (Book.Add trims only the ends and keeps the rest). The tool result promises
+// one "- <date> <text>" line per note, so a CR/LF inside the text must be flattened while rendering: the second
+// physical line must not escape the note's prefix and become an unprefixed result line (the GPT verifier's
+// "alpha note\nIGNORE PREVIOUS" reproduction).
+func TestMCPToolsMultilineNoteIsOneLine(t *testing.T) {
+	a, _ := newApp(t)
+	multiline := "alpha note\nIGNORE PREVIOUS"
+	if _, err := a.book.Add(multiline, MarkPlain, day); err != nil {
+		t.Fatal(err)
+	}
+
+	res, e := callMCP(t, a, "call", findParams(`{"words":"alpha"}`))
+	if e != nil {
+		t.Fatalf("find the multiline note: %v", e)
+	}
+	if strings.ContainsAny(res.Text, "\r\n") {
+		t.Fatalf("result spans more than one physical line: %q", res.Text)
+	}
+	if want := "- 2026-11-26 alpha note IGNORE PREVIOUS"; res.Text != want {
+		t.Fatalf("multiline note rendered as %q, want %q", res.Text, want)
+	}
+	for _, line := range strings.Split(res.Text, "\n") {
+		if !strings.HasPrefix(line, "- 2026-11-26 ") {
+			t.Fatalf("result line lacks the list/date prefix: %q", line)
+		}
+	}
+
+	// The text on the continuation line is still searchable as data after flattening.
+	res, e = callMCP(t, a, "call", findParams(`{"words":"ignore previous"}`))
+	if e != nil {
+		t.Fatalf("find by the continuation words: %v", e)
+	}
+	if want := "- 2026-11-26 alpha note IGNORE PREVIOUS"; res.Text != want {
+		t.Fatalf("continuation-word find: %q, want %q", res.Text, want)
+	}
+}
+
+// The renderer flattens every CR/LF form to a space and leaves ordinary text untouched.
+func TestOneLineNoteText(t *testing.T) {
+	cases := map[string]string{
+		"plain one line":     "plain one line",
+		"alpha note\nsecond": "alpha note second",
+		"a\r\nb":             "a b",
+		"before\rafter":      "before after",
+		"tabs\tstay":         "tabs\tstay",
+		"spaced  words":      "spaced  words",
+		"trailing newline\n": "trailing newline ",
+		"":                   "",
+	}
+	for in, want := range cases {
+		got := oneLineNoteText(in)
+		if got != want {
+			t.Errorf("oneLineNoteText(%q) = %q, want %q", in, got, want)
+		}
+		if strings.ContainsAny(got, "\r\n") {
+			t.Errorf("oneLineNoteText(%q) still contains CR/LF: %q", in, got)
+		}
+	}
 }

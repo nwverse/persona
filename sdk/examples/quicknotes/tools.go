@@ -76,11 +76,19 @@ func (a *app) mcpTools(ctx context.Context, method string, params json.RawMessag
 			}
 		}
 		if matches {
-			lines = append(lines, "- "+n.Created.Format("2006-01-02")+" "+n.Text)
+			lines = append(lines, "- "+n.Created.Format("2006-01-02")+" "+oneLineNoteText(n.Text))
 		}
 	}
 	if len(lines) == 0 {
 		return wire.MCPToolCallResult{Text: "No quick note has all of these words."}, nil
 	}
 	return wire.MCPToolCallResult{Text: strings.Join(lines, "\n")}, nil
+}
+
+// oneLineNoteText renders one stored note as a single physical result line. Book.Add keeps embedded CR/LF (a note can
+// be multiline in the file and on the page), but the find result's contract is one "- <date> <text>" line per note:
+// a raw line break would push the continuation onto an unprefixed line. Every CR/LF form becomes one space; all other
+// characters, including tabs and repeated spaces, are preserved.
+func oneLineNoteText(text string) string {
+	return strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ").Replace(text)
 }
