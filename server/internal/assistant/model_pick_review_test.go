@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -13,20 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// startConv is an app's POST /api/v1/assistant/conversations in English: its status, the new session, and its pick.
-func startConv(t *testing.T, s *Service, body string) (int, proto.Session) {
-	t.Helper()
-	r := appRequest(t, s, "POST", "/api/v1/assistant/conversations", body, "en")
-	var out struct {
-		Session proto.Session `json:"session"`
-	}
-	_ = json.Unmarshal(r.Body.Bytes(), &out)
-	if r.Code != 200 {
-		t.Logf("start: %d %s", r.Code, r.Body.String())
-	}
-	return r.Code, out.Session
-}
 
 // A start that names only an effort (iOS sends its last effort with every start) keeps no pick: the conversation, a
 // new main one too, follows Model configuration as before.

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -14,21 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-const fakeKey = "sk-test-probe-0123456789"
-
-// launcherTestService is the manager with its launcher routes (it is the handler too).
-func launcherTestService(t *testing.T) (*Service, http.Handler) {
-	s, _, _ := modelService(t)
-	return s, s
-}
-
-func launcherCall(t *testing.T, mux http.Handler, method, path, body string) (int, string) {
-	t.Helper()
-	r := httptest.NewRecorder()
-	mux.ServeHTTP(r, httptest.NewRequest(method, path, strings.NewReader(body)))
-	return r.Code, r.Body.String()
-}
 
 func probeResult(t *testing.T, mux http.Handler, path, body string) map[string]any {
 	t.Helper()
@@ -451,8 +438,6 @@ func TestCatalogLookup(t *testing.T) {
 		}
 	}
 }
-
-func ptr[T any](v T) *T { return &v }
 
 // A redirect is not followed: Go would carry x-api-key and the custom headers to the other host.
 func TestProviderProbeDoesNotFollowRedirects(t *testing.T) {

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -126,14 +128,6 @@ func (r *secretRig) wantNoRun() {
 	if _, runs, _ := r.counts(); runs != 0 {
 		r.t.Fatalf("the node ran %d times", runs)
 	}
-}
-
-// resultText is a tool result's text.
-func resultText(res proto.ToolResult) string {
-	if len(res.Content) == 0 {
-		return ""
-	}
-	return res.Content[0].Text
 }
 
 // call runs secret_run as the main conversation on "server" calls it; its result comes on the channel.

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -44,66 +46,6 @@ func TestBusHelloNamesAssistantStartServiceTier(t *testing.T) {
 	if !slices.Contains(caps, assistantwire.CapabilityAssistantStartServiceTier) {
 		t.Fatalf("manager does not advertise first-message Fast: %v", caps)
 	}
-}
-
-// pickFixture is mainChatFixture with the main conversation "main" and a side conversation "side" (on cx) on "server",
-// Model configuration › Main chat on gw, and two more providers: "far", kept off every computer, and "own", which
-// skips computers with their own Claude Code sign-in (as "server" has).
-func pickFixture(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	s, f := mainChatFixture(t)
-	putLaunchers(t, s,
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: "https://gw.example", Model: "m1"}},
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "codex-gw", Agent: "codex", BaseURL: "https://gw.example/v1", Model: "gpt"}},
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "far", BaseURL: "https://far.example", Model: "m2"}, Share: shareNone},
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "own", BaseURL: "https://own.example", Model: "m3", OwnService: proto.OwnServiceSkip}})
-	f.ownServices = map[string]proto.OwnServiceState{"server/claude": {Agent: "claude", Known: true, Own: true}}
-	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.gw"})
-	setSettings(t, s, func(v *Settings) { v.Main = "main" })
-	f.setSessions("server", proto.Session{SessionID: "main", Assistant: true, Launcher: "gw"},
-		proto.Session{SessionID: "side", Assistant: true, Launcher: "cx", Model: "gpt-5"},
-		proto.Session{SessionID: "agent", Launcher: "claude"})
-	return s, f
-}
-
-// appRequest is an app's request as the hub relays it (http.request), in lang.
-func appRequest(t *testing.T, s *Service, method, path, body, lang string) *httptest.ResponseRecorder {
-	t.Helper()
-	path, query, _ := strings.Cut(path, "?")
-	res, err := serveHTTP(context.Background(), s, assistantwire.HTTPRequest{Method: method, Path: path, Query: query, Body: []byte(body),
-		Header: map[string][]string{"Accept-Language": {lang}}}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	w := httptest.NewRecorder()
-	w.Code = res.Status
-	w.Body.Write(res.Body)
-	return w
-}
-
-// putPick is an app's PUT …/model in English.
-func putPick(t *testing.T, s *Service, sid, body string) *httptest.ResponseRecorder {
-	t.Helper()
-	return appRequest(t, s, "PUT", "/api/v1/assistant/conversations/"+sid+"/model", body, "en")
-}
-
-// errorBody is an error answer's code and words.
-func errorBody(t *testing.T, r *httptest.ResponseRecorder) (code, msg string) {
-	t.Helper()
-	var b struct {
-		Code  string `json:"code"`
-		Error string `json:"error"`
-	}
-	if err := json.Unmarshal(r.Body.Bytes(), &b); err != nil {
-		t.Fatalf("%d %s: %v", r.Code, r.Body.String(), err)
-	}
-	return b.Code, b.Error
-}
-
-func send(t *testing.T, s *Service, sid string, params map[string]any) (map[string]any, error) {
-	t.Helper()
-	params["text"] = "hi"
-	return s.SendParams(context.Background(), SendParams{MachineID: "server", SessionID: sid, Lang: "en", Params: params})
 }
 
 // A pick is kept with the conversation: the route answers it, the snapshot carries it to every device as model_pick,

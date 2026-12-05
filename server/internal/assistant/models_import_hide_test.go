@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -8,7 +10,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -17,67 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// The alias every hide case imports from m1 ("Laptop"): its own gateway and key.
-var hideAlias = zshrcAlias{Alias: "acc", Command: "claude", File: "~/.bashrc", Env: map[string]string{
-	"ANTHROPIC_BASE_URL": "https://a.example.com", "ANTHROPIC_API_KEY": importKeyA, "ANTHROPIC_MODEL": "a1"}}
-
-// hideRemote is what another computer's node answers for its own aliases (err: no answer).
-type hideRemote struct {
-	aliases []zshrcAlias
-	err     error
-}
-
-// hideTestHub is an import hub with three computers: the assistant's (server), m1 (Laptop, imported from)
-// and m2 (Studio); rc are their rc-file launchers.
-func hideTestHub(t *testing.T, aliases []zshrcAlias, rc map[string][]proto.Launcher) (*Service, http.Handler) {
-	t.Helper()
-	s, mux, _ := hideTestHubOn(t, &downStore{memStore: &memStore{}}, aliases, rc, nil)
-	return s, mux
-}
-
-// hideTestHubOn is hideTestHub on store st, the other computers answering their own aliases from remote (none: they
-// have none); asked are the computers other than m1 asked for theirs.
-func hideTestHubOn(t *testing.T, st Store, aliases []zshrcAlias, rc map[string][]proto.Launcher, remote map[string]hideRemote) (*Service, http.Handler, *[]string) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.ownModels = true
-	s := newServiceOn(t, f, st)
-	f.devices = []Device{{ID: "server", Name: "server", Online: true, Reachable: true}, {ID: "m1", Name: "Laptop", Online: true, Reachable: true},
-		{ID: "m2", Name: "Studio", Online: true, Reachable: true}}
-	for _, d := range f.devices {
-		f.sessions[d.ID] = nil // a node answers there
-	}
-	f.zshrc = rc
-	var mu sync.Mutex
-	asked := []string{}
-	old := zshrcAliases
-	underLock := 0
-	zshrcAliases = func(_ context.Context, _ *Service, machine string) ([]zshrcAlias, error) {
-		if machine == "m1" {
-			return aliases, nil
-		}
-		// No node is asked while the configuration lock is held (the import asks before it takes the lock).
-		free := s.models.mu.TryLock()
-		if free {
-			s.models.mu.Unlock()
-		}
-		mu.Lock()
-		asked = append(asked, machine)
-		if !free {
-			underLock++
-		}
-		mu.Unlock()
-		return remote[machine].aliases, remote[machine].err
-	}
-	t.Cleanup(func() {
-		zshrcAliases = old
-		if underLock > 0 {
-			t.Errorf("%d computers were asked for their aliases under the configuration lock", underLock)
-		}
-	})
-	return s, s, &asked
-}
 
 // previewProviders is the preview's providers.
 func previewProviders(t *testing.T, mux http.Handler) []importedProvider {
@@ -112,15 +52,6 @@ func importAnswer(t *testing.T, mux http.Handler, body string) importResult {
 		t.Fatal(err)
 	}
 	return res
-}
-
-func sealedKey(t *testing.T, s *Service, key string) string {
-	t.Helper()
-	sealed, err := s.sealKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return sealed
 }
 
 // One question decides whether an imported alias is hidden: the preview's hide and the import's agree, and an alias

@@ -1,7 +1,8 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,29 +20,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// runDevs answers model.run as a node would, or with err.
-type runDevs struct {
-	viaDevs
-	saw   []proto.ModelRunParams
-	usage ai.Usage
-	text  string // the run's answer, "": "answer to <prompt>"
-}
-
-func (d *runDevs) CallNode(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
-	if method != proto.MethodModelRun || id != "server" {
-		return nil, fmt.Errorf("unexpected %s on %s", method, id)
-	}
-	var p proto.ModelRunParams
-	if err := json.Unmarshal(params, &p); err != nil {
-		return nil, err
-	}
-	d.saw = append(d.saw, p)
-	if d.err != nil {
-		return nil, d.err
-	}
-	return json.Marshal(proto.ModelRunAnswer{Text: cmp.Or(d.text, "answer to "+p.Prompt), Model: "m-run", Usage: d.usage})
-}
 
 type modelRunErrHub struct {
 	Hub

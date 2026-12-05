@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -14,13 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-)
-
-// Fake aliases only: no real gateway, key or header.
-const (
-	importKeyA   = "sk-test-import-a"
-	importKeyB   = "sk-test-import-b"
-	importHeader = "X-Test-Secret: hdr-test-value"
 )
 
 func TestMergeZshrcAliases(t *testing.T) {
@@ -147,23 +142,6 @@ func importRequest(mux http.Handler, method, body string) *httptest.ResponseReco
 	r := httptest.NewRecorder()
 	mux.ServeHTTP(r, httptest.NewRequest(method, "/api/v1/launchers/import?machine=m1", strings.NewReader(body)))
 	return r
-}
-
-// Values only an import's secrets hold: none may reach a preview or an answer.
-const (
-	importEnvSecret   = "env-test-secret-value"
-	importProxySecret = "proxy-test-password"
-)
-
-var importAliases = []zshrcAlias{
-	{Alias: "gcc", Command: "claude", File: "~/.bashrc", Env: map[string]string{"ANTHROPIC_BASE_URL": "https://gw.example.com", "ANTHROPIC_API_KEY": importKeyA,
-		"ANTHROPIC_MODEL": "glm-5", "ANTHROPIC_CUSTOM_HEADERS": importHeader, "DISABLE_TELEMETRY": "1",
-		"CLAUDE_CODE_MAX_OUTPUT_TOKENS": "64000", "GATEWAY_LABEL": "team blue", "AWS_SECRET_ACCESS_KEY": importEnvSecret,
-		"HTTPS_PROXY": "http://user:" + importProxySecret + "@proxy.example.com:8080", "EXTRA_MARK": importEnvSecret + "-kept"}},
-	{Alias: "gcc2", Command: "claude", Env: map[string]string{"ANTHROPIC_BASE_URL": "https://gw.example.com", "ANTHROPIC_API_KEY": importKeyA,
-		"ANTHROPIC_MODEL": "glm-air"}},
-	{Alias: "kcc", Command: "claude", Env: map[string]string{"ANTHROPIC_BASE_URL": "https://k.example.com", "ANTHROPIC_AUTH_TOKEN": importKeyB,
-		"ANTHROPIC_MODEL": "kimi-k3[1m]"}},
 }
 
 func TestLauncherImportPreviewHasNoSecrets(t *testing.T) {
