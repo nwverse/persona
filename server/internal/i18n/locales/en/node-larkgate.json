@@ -13,5 +13,7 @@
   "script_write": "This script includes a write operation.",
   "script_unknown": "This script references a tool that needs approval. Persona can’t tell whether the script makes changes.",
   "command_unknown": "Persona can’t tell whether this command makes changes.",
-  "refresh_unavailable": "The latest extension permissions could not be loaded, so this action was blocked. Try again shortly."
+  "refresh_unavailable": "The latest extension permissions could not be loaded, so this action was blocked. Try again shortly.",
+  "runtime_denied": "This operation is not allowed by the configured rule.",
+  "shell_env_unavailable": "Persona could not prepare the command environment. Restart this conversation before running tools."
 }
