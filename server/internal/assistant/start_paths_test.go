@@ -41,6 +41,9 @@ var startWrappers = map[string]string{
 	"launchAppConversation": "an app's new conversation start (start.go), called by startRoutes, executeInteractiveTurn and deliverQueuedInboxHandoff",
 	// The single unified resolved launch executor (launch_catalog.go): every dispatch entry resolves via launch.Resolve and executes through it.
 	"startResolved": "unified resolved launch executor (launch_catalog.go), called by dispatch entry points",
+	// startResolved with only the custody's origin (start_host.go, #23574), which the models component reaches as
+	// Host.StartResolvedFrom: its caller, the launcher repair, is the entry.
+	"startResolvedFrom": "the resolved launch executor named by its origin (start_host.go), called by the models' launcher repair",
 }
 
 // supervisedStarts are the entry points that give their work a ledger, and the function that does it: it must call
@@ -203,6 +206,12 @@ func parsePackageFuncs(t *testing.T, dir string) map[string]pkgFunc {
 					case *ast.SelectorExpr: // the Service's own methods only (s.start, not a timer's or a process's)
 						if recv, ok := fn.X.(*ast.Ident); ok && recv.Name == "s" {
 							f.calls[fn.Sel.Name] = true
+						}
+						// A component starts through its Host (c.host.StartResolvedFrom): the Host method only
+						// forwards to the root function of that name, so the call counts as that one (#23574).
+						if sel, ok := fn.X.(*ast.SelectorExpr); ok && sel.Sel.Name == "host" {
+							f.calls[fn.Sel.Name] = true
+							f.calls[strings.ToLower(fn.Sel.Name[:1])+fn.Sel.Name[1:]] = true
 						}
 					}
 				case *ast.Ident:
