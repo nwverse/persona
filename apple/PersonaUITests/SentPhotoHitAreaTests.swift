@@ -12,9 +12,14 @@ import XCTest
 /// middle (`SENT_SHAPE_COLORS` in the mock), which is what the viewer shows at the middle of the screen.
 ///   PORT=18831 MOCK_SENT_SHAPES=1 python3 scripts/mock/mock_hub.py &
 ///   TEST_RUNNER_PERSONA_MOCK_HUB=http://127.0.0.1:18831 xcodebuild test … -only-testing:PersonaUITests/SentPhotoHitAreaTests
-/// `TEST_RUNNER_PERSONA_SHOTS=<dir>` also writes the screenshots there.
+/// `TEST_RUNNER_PERSONA_SHOTS=<dir>` also writes the screenshots there; for dark ones, `xcrun simctl ui <udid> appearance
+/// dark` and `TEST_RUNNER_PERSONA_LOOK=dark`.
 final class SentPhotoHitAreaTests: XCTestCase {
     private var hub = ""
+    /// The simulator's look (`TEST_RUNNER_PERSONA_LOOK`, set with `simctl ui <udid> appearance` before the run): the app
+    /// follows it (`-ui.scheme system`), so it keeps its icon and the system's "You have changed the icon" alert never
+    /// comes up over the chat (a `-ui.scheme light|dark` launch switches the icon).
+    private let look = ProcessInfo.processInfo.environment["PERSONA_LOOK"] ?? "light"
     private let blog = "studio/a1f3c2d4-0000-4000-8000-000000000003"
     /// The photos in the order they were sent, with the color at each picture's middle and the box it is drawn in: its
     /// shape held at 1:2, at 2:1, and the square, in 240 pt.
@@ -41,7 +46,7 @@ final class SentPhotoHitAreaTests: XCTestCase {
     /// Each photo's button is as large as its box; a tap anywhere on a box opens that photo and no other; a tap beside a
     /// box, where a tall or wide picture's thumbnail used to reach, opens none.
     @MainActor func testATapOpensThePhotoUnderTheFinger() throws {
-        let app = open(scheme: "light")
+        let app = open()
         var wrong: [String] = []
         for (i, photo) in Self.photos.enumerated() {
             let tile = try photoTile(app, i)
@@ -64,27 +69,25 @@ final class SentPhotoHitAreaTests: XCTestCase {
     }
 
     /// The chat with the tall photo, then what a tap on the message under it and one on the middle of the wide photo bring
-    /// up (nothing; the wide photo), light and dark.
+    /// up (nothing; the wide photo), in the simulator's look (run it light and dark).
     @MainActor func testShots() throws {
-        for scheme in ["light", "dark"] {
-            let app = open(scheme: scheme)
-            let tall = try photoTile(app, 0)
-            shot(app, "sent-photos-\(scheme)")
-            let under = tapAndSee(app, CGPoint(x: tall.midX, y: tall.maxY + 24), wait: 3, shot: "tap-message-under-tall-photo-\(scheme)")
-            XCTAssertNil(under, "a tap on the message under the tall photo (\(scheme))")
-            let wide = try photoTile(app, 1)
-            let opened = tapAndSee(app, CGPoint(x: wide.midX, y: wide.midY), shot: "tap-wide-photo-\(scheme)")
-            XCTAssertEqual(opened, "wide", "a tap on the middle of the wide photo (\(scheme))")
-            app.terminate()
-        }
+        let app = open()
+        let tall = try photoTile(app, 0)
+        shot(app, "sent-photos-\(look)")
+        let under = tapAndSee(app, CGPoint(x: tall.midX, y: tall.maxY + 24), wait: 3, shot: "tap-message-under-tall-photo-\(look)")
+        XCTAssertNil(under, "a tap on the message under the tall photo (\(look))")
+        let wide = try photoTile(app, 1)
+        let opened = tapAndSee(app, CGPoint(x: wide.midX, y: wide.midY), shot: "tap-wide-photo-\(look)")
+        XCTAssertEqual(opened, "wide", "a tap on the middle of the wide photo (\(look))")
+        app.terminate()
     }
 
     // MARK: Helpers
 
-    @MainActor private func open(scheme: String) -> XCUIApplication {
+    @MainActor private func open() -> XCUIApplication {
         let app = XCUIApplication()
         let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
-        app.launchArguments = ["-pairURL", pair, "-tab", "dev", "-openSession", blog, "-ui.scheme", scheme]
+        app.launchArguments = ["-pairURL", pair, "-tab", "dev", "-openSession", blog, "-ui.scheme", "system"]
         app.launchPinned()
         return app
     }
