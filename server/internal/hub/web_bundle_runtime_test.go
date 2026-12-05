@@ -53,26 +53,41 @@ func TestWebBundlePrivilegedBackendProcess(t *testing.T) {
 }
 
 func TestWebBundlePrivilegedActionRoutesBindBackendAndRate(t *testing.T) {
+	testWebBundlePrivilegedActionRoutes(t, false)
+}
+
+func TestWebBundleSingleOwnerPrivilegedActions(t *testing.T) {
+	testWebBundlePrivilegedActionRoutes(t, true)
+}
+
+func testWebBundlePrivilegedActionRoutes(t *testing.T, personal bool) {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("the fixture uses a shell launcher")
 	}
 	h, srv, store := newBusHub(t)
 	ctx := t.Context()
 	h.cfg.Token = "fixture-master-token"
-	if err := h.initHubID(ctx); err != nil {
+	if personal {
+		h.public.mu.Lock()
+		h.public.id = randomToken()
+		h.public.mu.Unlock()
+	} else if err := h.initHubID(ctx); err != nil {
 		t.Fatal(err)
 	}
 	registerMachine(h, newMachine(h, MachineConfig{ID: "fixture-computer", Name: "Fixture computer"}))
-	owner, err := store.CreateOwnerSubject(ctx, h.hubID(), "Fixture owner", "fixture-admin", "Test enrollment")
-	if err != nil {
-		t.Fatal(err)
-	}
 	ownerToken, device := randomToken(), randomToken()
 	if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: device, Role: roleFull, Name: "Fixture device", Kind: "ios"}, hashToken(ownerToken)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.EnrollOwner(ctx, h.hubID(), device, owner.Subject, "fixture-admin", "Test enrollment", 0); err != nil {
-		t.Fatal(err)
+	if !personal {
+		owner, err := store.CreateOwnerSubject(ctx, h.hubID(), "Fixture owner", "fixture-admin", "Test enrollment")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.EnrollOwner(ctx, h.hubID(), device, owner.Subject, "fixture-admin", "Test enrollment", 0); err != nil {
+			t.Fatal(err)
+		}
 	}
 	webBundleManager(t, h, srv, assistantwire.AssistantID, func(context.Context, extwire.WebBundleReviewRun) extwire.WebBundleReviewResult {
 		return extwire.WebBundleReviewResult{Verdict: extwire.WebBundlePass, Summary: "Reviewed all files.", Findings: []string{}}
@@ -182,7 +197,7 @@ func TestWebBundlePrivilegedActionRoutesBindBackendAndRate(t *testing.T) {
 		!strings.Contains(body, `"id":"standard"`) || strings.Contains(body, `"id":"page"`) {
 		t.Fatalf("sidebar discovery: %d %s", code, body)
 	}
-	if code, body := request(http.MethodPost, base+"/-/ui/standard?platform=web", map[string]int{"ui_version": 3}); code != http.StatusOK ||
+	if code, body := request(http.MethodPost, base+"/-/ui/standard?platform=web", json.RawMessage(`{"context":{"ui_version":3}}`)); code != http.StatusOK ||
 		!strings.Contains(body, `"push":{"ui":"page"}`) {
 		t.Fatalf("parent view pushing a custom subpage: %d %s", code, body)
 	}
@@ -247,6 +262,14 @@ func TestWebBundlePrivilegedActionRoutesBindBackendAndRate(t *testing.T) {
 	if code, body := request(http.MethodPost, actionPath+"reset", approved); code != http.StatusOK ||
 		!strings.Contains(body, `"toast":"reset"`) || !strings.Contains(body, `"state":"example input"`) {
 		t.Fatalf("RPC action dispatch: %d %s", code, body)
+	}
+	if personal {
+		browser := ownerToken
+		ownerToken = h.cfg.Token
+		if code, body := request(http.MethodPost, actionPath+"solve", valid); code != http.StatusOK || !strings.Contains(body, `"toast":"solve"`) {
+			t.Fatalf("Hub token using the same personal grant: %d %s", code, body)
+		}
+		ownerToken = browser
 	}
 	write(extension.ManifestFile, strings.Replace(manifest, `,"action_metadata":{"reset":{"destructive":true}}`, "", 1), 0o600)
 	addDev()
