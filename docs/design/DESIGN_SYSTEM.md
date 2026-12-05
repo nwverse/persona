@@ -3892,36 +3892,41 @@ a page's title is "Ownership line (#15017)" below. What the iPhone and iPad do o
 The progress summary ("While you were away", `docs/assistant/owner-utterances.md` "Progress") is a live card the hub
 pins to the top of the main chat (`AssistantView.pin`, `docs/assistant/assistant-views.md`). The owner chose this
 layout: a summary that lands at the bottom of a chat as a full card takes a whole screen and scrolls away with the
-conversation, while what it summarizes stays relevant until the next one.
+conversation, while what it summarizes stays relevant until the next one. Its look is the owner's choice of three
+(option B, 12-05): a card of four numbers read at a glance, which opens in place.
 
-- **Where**: one bar under the conversation's top bar, in the slot row the conversation topics bar uses (web), under the
-  top bar and a space's categories (iPhone, the categories' pattern: the conversation leaves the bar's height free under
-  its fog). At most one, the newest pinned card; a newer one replaces it.
-- **Folded** (the default): one line, a tap target: a list icon, the card's title (semibold), the rest of its plain-text
-  fallback in caption type, secondary color, cut at the line's end, and a chevron. The words are the hub's (the card's
-  own fallback), never worked out by the client.
-- **Open**: the card is drawn over the conversation, which keeps its place (the conversation leaves only the folded line
-  free): an opaque surface with the bar's hairline under it and a shadow, at most `pinnedCardShare` of the page under
-  the top bar (iPhone `Theme.Size.pinnedCardShare`, web `max-h-[60vh]`), scrolling inside past that, so the card's last
-  action can always be reached. It is the page's top layer: inside its frame nothing of the conversation is drawn over
-  it or answers a press, and while it is open the conversation under it is out of VoiceOver's reach (iPhone), as it is
-  out of a tap's (a tap there folds the card), so touch exploration never finds the conversation through the card's
-  gaps; the top bar stays. While more of the card is below, a row cut by its lower edge fades out before the edge
-  (iPhone `edgeFade(.vertical, clear:)`, its last `Theme.Space.m` plain; web the fold fade, `useFoldScroll`), so the
-  card's end reads as its end and never as cut off by the message under it. The bar then says the card's status (the
-  first line of its fallback after the title) in place of the summary, and the card, drawn by the shared card renderer
-  with its pages and actions, leaves out on its first page the title and a leading section keyed `status`, and its own
-  card frame: it starts with its first section. The chevron, a tap anywhere else on the page, or Escape (web) folds it.
-  Open or folded is the page's own state: a new card starts folded.
-- **The transcript** leaves a pinned card out wherever the bar draws it; anywhere else (an embedded chat, a client
-  without the bar) the card stays where it was shown, which is also how an older hub's cards look.
-- **Tokens and components**: the topics bar's surface and line (web `bg-surface`, `border-line`, open `shadow-overlay`);
-  iPhone `.bar` material over `Theme.pageBackground` (opaque), open an inline shadow (black 0.1, 0.4 in dark, radius 12,
-  y 4; Apple has no shadow tokens, 2.6), `Theme.Size.fadeEdge`, `Theme.Font.secondary` and `caption`,
-  `Theme.Space.page`, `Theme.Icon.list`, `expand` / `collapse`, a `tapTargetHeight` row, `Theme.Motion.standard`.
-  Accessibility: one button named for the card with the summary (open, the status) as its value (iPhone) or in its label
-  (web), `aria-expanded` / the hint saying whether it opens or folds; VoiceOver's escape gesture (iPhone) and Escape
-  (web) fold an open card.
+- **Where**: under the conversation's top bar, in the slot row the conversation topics bar uses (web), under the top bar
+  and a space's categories (iPhone, the categories' pattern: the conversation leaves the card's height free under it,
+  folded or open, on the page's own color with a short fade under it, as the top bar's fog). At most one, the newest
+  pinned card; a newer one replaces it and arrives folded.
+- **Folded** (the default): a card in the assistant's bubble gray (iPhone `Theme.ChatBox.persona`) with the cards'
+  radius (`Theme.Radius.card`), inset by the page margin. Left, the card's title (semibold) and under it the card's
+  status (the text of its leading section keyed `status`, small, secondary), in a column `Theme.Size.pinnedCardLead`
+  wide (two lines for a long title); right, its counts (`View.counts`, at most four), each a large semibold tabular
+  number in its named color over its short label, evenly spaced; then a chevron. The counts and their words are the
+  hub's: the progress card counts Your call (blue), No reply (orange), Done (green) and To sort (purple), never In
+  progress (it asks nothing of the owner, and the chips over the composer count it by another rule, #23240). The whole
+  row is one button.
+- **Open**: the card grows in place under its count row, which stays on top as the index; nothing is drawn over the
+  conversation (no dim, no shadow, no line, no fade over the card): the conversation leaves the card's new height free,
+  so its newest message stays over the composer. The card takes at most `pinnedCardShare` of the page under the top bar
+  (iPhone `Theme.Size.pinnedCardShare`, web `max-h-[60vh]`) and its height ends between two of its rows (iPhone
+  `pinnedCardBreak()`), so none is cut in half; past that it scrolls inside, with a thin scroll indicator that flashes
+  as it opens. Drawn by the shared card renderer with its pages and actions, it leaves out on its first page the title
+  and the status section, and its own card frame. Inside the pinned card only: a section's title takes its icon's
+  named color (gray reads as the secondary ink; the darker text hues, so it holds its contrast on the gray), rows are a
+  size smaller (`Theme.Font.secondary` over `caption`), a row's badge leads its second line as words in its color
+  before a " · " (Stuck in `Theme.cautionText`), or, without one, its title as a tag on a 14% wash of its color (New
+  task in purple), and a button is a large tinted capsule the card's width (Review and confirm). The count row or the
+  chevron folds it.
+- **The transcript** leaves a pinned card out wherever the page draws it; anywhere else (an embedded chat, a client
+  without it) the card stays where it was shown, which is also how an older hub's cards look.
+- **Tokens and components**: `Theme.ChatBox.persona`, `Theme.Radius.card`, `Theme.Space.page`, `Theme.Size.pinnedCardLead`
+  and `pinnedCardShare`, `Theme.Font.secondaryStrong` and `label` (title and status), `title` (numbers),
+  `sectionHeader`, `secondary`, `caption`, `Theme.Hue` through `pinnedInk`, `Theme.Icon.expand` / `collapse`,
+  `Theme.Motion.standard`, the bordered capsule button at `.large`. Accessibility: the count row is one button named
+  for the card, with the status and each count ("1 Your call") as its value (iPhone) or in its name (web), and a hint /
+  `aria-expanded` saying whether it opens or folds; the conversation stays in reach while the card is open.
 
 ## Presenting a weekly review (#19125)
 

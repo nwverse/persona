@@ -501,10 +501,21 @@ pinned card takes it from the one before in the same write (the old card's next 
 
 | Pair | What happens |
 | --- | --- |
-| New client, new manager | The client draws the pinned card in a bar under the conversation's top bar and leaves it out of the transcript. |
+| New client, new manager | The client draws the pinned card under the conversation's top bar and leaves it out of the transcript. |
 | New client, older manager | No card carries `pin`; every card stays where it was shown. |
 | Older client, new manager | The older client ignores the field and draws the card in the transcript, where it was shown, as before. |
 | Any client that does not draw the bar | The card stays in the transcript: that is the fallback, not an error. A `pin` value a client does not know is no pin. |
+
+`counts` is a new optional field of the card itself (`View.counts`, a list of at most four `ViewCount`s: `label`,
+`count`, a named `color`), on the card's root only: what the pinned card shows folded, in the hub's words. It travels
+inside the stored card, so it needs no column, route or capability; `wire.StripAssistantFields` takes it out of an
+extension's View with the card's other fields.
+
+| Pair | What happens |
+| --- | --- |
+| New client, new manager | The pinned card shows the counts beside its title; the open card keeps them on top. |
+| New client, older manager | No card carries `counts`: the pinned card shows its title and status with no numbers. |
+| Older client, new manager | The older client ignores the field (unknown fields decode as absent) and draws the card as before. |
 
 ### A reply's language (#21695)
 

@@ -485,7 +485,7 @@ struct FeedLine: View {
     var item: FeedItem
     var group: String = ""
     @Environment(\.chatLayout) private var layout
-    @Environment(\.pinnedCardBarShown) private var pinnedBarShown
+    @Environment(\.pinnedCardShown) private var pinnedCardShown
     private var store: TasksStore { .shared }
 
     var body: some View {
@@ -527,10 +527,10 @@ struct FeedLine: View {
             }
         case .view:
             // Until the shared interactive renderer is connected, show the current card's plain-text fallback. A card
-            // pinned to the top is drawn in the bar there instead, where the page has one (PinnedCardBar, #23000).
+            // pinned to the top is drawn under the top bar instead, where the page has one (PinnedCard, #23000).
             if let id = item.ref,
                let view = AssistantViewsStore.shared.view(id, conversation: item.conversation, group: group) ?? item.assistantView,
-               view.id == id, view.conversation == item.conversation, !(pinnedBarShown && view.pin == .top) {
+               view.id == id, view.conversation == item.conversation, !(pinnedCardShown && view.pin == .top) {
                 let location = AssistantCardLocation(key: id, scope: AssistantViewScope(group: group, conversation: item.conversation))
                 InteractiveAssistantViewCard(view: view.view, version: view.version,
                     registered: AppModel.shared.features(group).contains("assistant_views"),

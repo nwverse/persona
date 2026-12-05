@@ -163,9 +163,11 @@ enum ExtensionSectionHeadPlace {
 }
 
 /// A section's title with UI version 8's icon before it, in its named color (the row icons' set and colors; the color
-/// never goes on the words), and its link at the end ("Calendar ›"). A section with neither keeps the plain title its
-/// place always drew; this is drawn only for one that has them, or for a card's head.
+/// never goes on the words, except in the hub's own pinned card, #23000, where the title takes it too: `pinnedInk`), and
+/// its link at the end ("Calendar ›"). A section with neither keeps the plain title its place always drew; this is drawn
+/// only for one that has them, or for a card's head.
 struct ExtensionSectionHead: View {
+    @Environment(\.assistantCardPinned) private var pinned
     var section: ExtensionSection
     /// The title drawn: the section's, or the heading it stands in for (a launcher's section).
     var title: String?
@@ -199,7 +201,7 @@ struct ExtensionSectionHead: View {
     @ViewBuilder private func words(_ title: String) -> some View {
         switch place {
         case .list: SettingsHeading(title)
-        case .stack: Text(title).foregroundStyle(.secondary).lineLimit(1).accessibilityAddTraits(.isHeader)
+        case .stack: Text(title).foregroundStyle(pinned ? pinnedInk(section.iconColor) : .secondary).lineLimit(1).accessibilityAddTraits(.isHeader)
         case .card: Text(title).foregroundStyle(Color.primary).lineLimit(2).accessibilityAddTraits(.isHeader)
         }
     }
@@ -290,6 +292,8 @@ struct ExtensionSectionItems: View {
                     }
                 }
                 .transition(.opacity)
+                // In an open pinned card, the card may end below this block (#23000).
+                .pinnedCardBreak()
             }
             if let more = section.more, let model { ExtensionMoreRow(more: more, model: model, link: $link) }
         }

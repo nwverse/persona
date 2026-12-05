@@ -82,9 +82,8 @@ struct AssistantView: View {
     @State private var openedSpace: DomainSpacePage?
     /// What a space conversation's category chips take under the top bar (#13500): the conversation leaves it free.
     @State private var categoriesHeight: CGFloat = 0
+    /// The conversation's pinned card's height under the bar, folded or open (#23000): the conversation leaves it free.
     @State private var pinnedHeight: CGFloat = 0
-    /// The pinned card is open over the conversation (#23000): the conversation is out of VoiceOver's reach meanwhile.
-    @State private var pinnedOpen = false
     @State private var showRecordings = false
     /// The sidebar (Chat History, or a drag to the right anywhere on the page): docs/apple/ios.md「Persona top bar and sidebar」.
     @State private var drawer = AssistantDrawer()
@@ -381,9 +380,6 @@ struct AssistantView: View {
     /// The conversation with its top bar and the lift layer.
     private var conversationPage: some View {
         AnyView(root)
-        // Under the open pinned card a tap folds it, so VoiceOver does not reach the conversation either; the top bar
-        // stays (#23000).
-        .accessibilityHidden(pinnedOpen)
         // No system bar: the top bar floats over the conversation with a fog under it (it scrolls beneath).
         .toolbarVisibility(.hidden, for: .navigationBar)
         .background { RootBarHidden(atRoot: atRoot, roots: embedded ? unified : nil) }
@@ -407,10 +403,10 @@ struct AssistantView: View {
         // A space conversation's categories under the bar (#13500); the conversation leaves their height free.
         .overlay(alignment: .top) { spaceCategories }
         // The conversation's pinned card under the bar (#23000), and under the categories when there are any; the
-        // conversation leaves its folded line free and leaves the card out of the transcript.
+        // conversation leaves its height free, folded or open, and leaves the card out of the transcript.
         .overlay(alignment: .top) { pinnedCard }
         .environment(\.assistantTopExtra, (currentSpace == nil ? 0 : categoriesHeight) + pinnedHeight)
-        .environment(\.pinnedCardBarShown, true)
+        .environment(\.pinnedCardShown, true)
         #if os(iOS)
         // A message pressed in the conversation, over the bar too: the whole page dims (#3188).
         .overlay { MessageLiftHostLayer(host: liftHost) }
@@ -1009,11 +1005,11 @@ struct AssistantView: View {
     }
 
     /// The conversation's pinned card, under the bar (and the categories): nothing while it has none (#23000). The
-    /// conversation leaves its folded line free; open, the card is drawn over the conversation.
+    /// conversation leaves its height free, folded or open: the card never covers it.
     @ViewBuilder private var pinnedCard: some View {
         if let key = current, pending == nil {
             GeometryReader { g in
-                PinnedCardBar(conversation: key, page: g.size.height, room: $pinnedHeight, open: $pinnedOpen)
+                PinnedCard(conversation: key, page: g.size.height, room: $pinnedHeight)
             }
             .padding(.top, AssistantTopBar.room(railEdge) + (currentSpace == nil ? 0 : categoriesHeight))
         }

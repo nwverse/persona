@@ -300,6 +300,7 @@ struct ExtensionItemRow: View {
     var item: ExtensionComponent
     @Environment(\.assistantHTMLRendering) private var htmlContext
     @Environment(\.extensionPicture) private var picture
+    @Environment(\.assistantCardPinned) private var pinned
     var model: (any ExtensionViewControlling)?
     @Binding var link: LinkTarget?
 
@@ -342,7 +343,10 @@ struct ExtensionItemRow: View {
                         Text(b.title).lineLimit(1).minimumScaleFactor(0.8)
                         if model.running == b.action.id { ProgressView().controlSize(.small) }
                     }
+                    // In an open pinned card, the whole width (#23000).
+                    .frame(maxWidth: pinned ? .infinity : nil)
                 }
+                .pinnedCardButton()
             } else if picture {
                 ExtensionPictureButton(title: b.title, destructive: b.role == "destructive")
             }

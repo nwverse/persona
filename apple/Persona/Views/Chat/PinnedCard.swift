@@ -1,0 +1,233 @@
+import PersonaWire
+import SwiftUI
+
+extension EnvironmentValues {
+    /// The page draws its conversation's pinned card under its top bar (#23000): the transcript leaves it out.
+    @Entry var pinnedCardShown: Bool = false
+}
+
+/// The conversation's pinned card: the newest card the hub marks pinned to the top (it keeps at most one).
+func pinnedAssistantView(_ views: [String: ExtensionAssistantView]) -> ExtensionAssistantView? {
+    views.values.filter { $0.pin == .top }.max { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+}
+
+/// What a pinned card says under its title: the text of its leading section keyed `status` (the progress card's update
+/// time), which its open body leaves out (`withoutLeadingStatus`); "" without one. The hub's words, never the fallback's.
+func pinnedCardStatus(_ view: ExtensionView) -> String {
+    guard let s = view.sections.first, s.key == "status" else { return "" }
+    for item in s.items {
+        if case .text(let t) = item, !t.text.isEmpty { return t.text }
+    }
+    return ""
+}
+
+/// A count's or a pinned section title's ink: its named color, or the quiet ink for gray and a name this app does not
+/// know. The named colors here are the darker text hues (`Theme.Hue`), which hold their contrast on the card's gray.
+func pinnedInk(_ name: String?) -> Color {
+    name == "gray" ? .secondary : ExtensionUIStyle.color(name) ?? .secondary
+}
+
+/// Where the open pinned card's body may stop: below each block of its card (`pinnedCardBreak()`), in the body's own
+/// coordinates, so the open card's height ends between two rows and never cuts one in half.
+struct PinnedCardBreaks: PreferenceKey {
+    static let space = "pinned-card-body"
+    static let defaultValue: [CGFloat] = []
+    static func reduce(value: inout [CGFloat], nextValue: () -> [CGFloat]) { value += nextValue() }
+}
+
+extension View {
+    /// Inside an open pinned card (`assistantCardPinned`), says where this block of the card ends (`PinnedCardBreaks`);
+    /// anywhere else nothing.
+    func pinnedCardBreak() -> some View { modifier(PinnedCardBreak()) }
+}
+
+private struct PinnedCardBreak: ViewModifier {
+    @Environment(\.assistantCardPinned) private var pinned
+
+    func body(content: Content) -> some View {
+        if pinned {
+            content.background {
+                GeometryReader { g in
+                    Color.clear.preference(key: PinnedCardBreaks.self, value: [g.frame(in: .named(PinnedCardBreaks.space)).maxY])
+                }
+            }
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    /// Inside an open pinned card (`assistantCardPinned`), a card's button as the owner chose it (#23000): a tinted
+    /// capsule the card's width (its label takes the width), large; anywhere else the button as it is.
+    func pinnedCardButton() -> some View { modifier(PinnedCardButton()) }
+}
+
+private struct PinnedCardButton: ViewModifier {
+    @Environment(\.assistantCardPinned) private var pinned
+
+    func body(content: Content) -> some View {
+        if pinned {
+            content
+                .font(Theme.Font.bodyStrong)
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+                .padding(.top, Theme.Space.xs)
+        } else {
+            content
+        }
+    }
+}
+
+/// The open pinned card's height: all of its body when that fits in `most`, else down to the lowest place between two
+/// of its blocks (`breaks`) that does, plus half the gap under it; `most` when no break fits.
+func pinnedCardBodyHeight(content: CGFloat, breaks: [CGFloat], most: CGFloat, gap: CGFloat) -> CGFloat {
+    guard content > most else { return content }
+    guard let stop = breaks.filter({ $0 + gap / 2 <= most }).max() else { return most }
+    return stop + gap / 2
+}
+
+/// A live card pinned to the top of its conversation (#23000, AssistantView.pin "top"), drawn as the owner chose it
+/// (option B, 12-05): a card under the top bar in the assistant's bubble gray and the cards' radius, the card's title
+/// with its status under it on the left, its counts on the right (the hub's `View.counts`, at most four, each a number in
+/// its color over its label), and a chevron. A tap opens it in place: the card grows, at most
+/// `Theme.Size.pinnedCardShare` of the page and ending between two rows, and the conversation leaves the room free (its
+/// newest message stays over the composer), so nothing is drawn over the conversation: no dim, no shadow, no line. The
+/// count row stays on top as the open card's index and the card scrolls under it. The count row or the chevron folds it;
+/// a newer card (a newer run's) starts folded. The progress summary ("While you were away",
+/// docs/assistant/owner-utterances.md "Progress") is the one the hub pins today. Without a pinned card it takes no room.
+struct PinnedCard: View {
+    var conversation: SessionKey
+    /// The page's height under the top bar: the open card takes at most `Theme.Size.pinnedCardShare` of it.
+    var page: CGFloat
+    /// The room the conversation leaves free under the top bar: the card's, folded or open; 0 without one.
+    @Binding var room: CGFloat
+    @State private var open = false
+    @State private var bodyHeight: CGFloat = 0
+    @State private var breaks: [CGFloat] = []
+    @State private var headHeight: CGFloat = 0
+    @Environment(AppModel.self) private var app
+
+    private var scope: AssistantViewScope { AssistantViewScope(group: conversation.group, conversation: conversation.sessionID) }
+
+    var body: some View {
+        let card = pinnedAssistantView(AssistantViewsStore.shared.snapshots[scope] ?? [:])
+        // A stack, not a Group: it is there (and observes the store) while it shows nothing.
+        VStack(spacing: 0) {
+            if let card { framed(card) }
+        }
+        // A newer card (a newer run's) starts folded.
+        .onChange(of: card?.id) { open = false }
+    }
+
+    @ViewBuilder private func framed(_ card: ExtensionAssistantView) -> some View {
+        VStack(spacing: 0) {
+            head(card)
+            if open { openBody(card) }
+        }
+        .background(Theme.ChatBox.persona, in: .rect(cornerRadius: Theme.Radius.card))
+        .clipShape(.rect(cornerRadius: Theme.Radius.card))
+        .padding(.horizontal, Theme.Space.page)
+        .padding(.top, Theme.Space.xs)
+        .padding(.bottom, Theme.Space.s)
+        // The page under the card, so the conversation scrolling under it never shows beside it, fading out under it
+        // as the top bar's fog does (shorter: a line half under it dims rather than shows cut).
+        .background(alignment: .top) {
+            GeometryReader { g in
+                let total = g.size.height + Theme.Space.xl
+                Theme.pageBackground
+                    .mask(LinearGradient(stops: EasedFade.stops(.black, from: g.size.height / total, over: Theme.Space.xl / total),
+                                         startPoint: .top, endPoint: .bottom))
+                    .frame(height: total)
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { room = $0 }
+        .onDisappear { room = 0 }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("pinned-card")
+    }
+
+    /// The title and status, the counts and the chevron: one button that opens and folds the card.
+    private func head(_ card: ExtensionAssistantView) -> some View {
+        let title = card.view.title.flatMap { $0.isEmpty ? nil : $0 } ?? String(localized: "Pinned")
+        let status = pinnedCardStatus(card.view)
+        let counts = Array((card.view.counts ?? []).prefix(4))
+        return Button {
+            withAnimation(Theme.Motion.standard) { open.toggle() }
+        } label: {
+            HStack(spacing: Theme.Space.s) {
+                VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                    Text(title)
+                        .font(Theme.Font.secondaryStrong)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.8)
+                    if !status.isEmpty {
+                        Text(status)
+                            .font(Theme.Font.label.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                }
+                .multilineTextAlignment(.leading)
+                .scaledFrame(width: counts.isEmpty ? nil : Theme.Size.pinnedCardLead, alignment: .leading)
+                if counts.isEmpty { Spacer(minLength: 0) }
+                ForEach(Array(counts.enumerated()), id: \.offset) { _, c in
+                    VStack(spacing: Theme.Space.xxs) {
+                        Text(c.count, format: .number)
+                            .font(Theme.Font.title.monospacedDigit())
+                            .foregroundStyle(pinnedInk(c.color))
+                            .lineLimit(1)
+                        Text(c.label)
+                            .font(Theme.Font.label)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                ThemedIcon(open ? Theme.Icon.collapse : Theme.Icon.expand)
+                    .font(Theme.Font.labelStrong)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.leading, Theme.Space.m + Theme.Space.xxs)
+            .padding(.trailing, Theme.Space.m)
+            .padding(.vertical, Theme.Space.m)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { headHeight = $0 }
+        .accessibilityLabel(title)
+        .accessibilityValue(([status] + counts.map { "\($0.count) \($0.label)" }).filter { !$0.isEmpty }.joined(separator: ", "))
+        .accessibilityHint(open ? String(localized: "Fold") : String(localized: "Open"))
+        .accessibilityIdentifier("pinned-card-toggle")
+    }
+
+    /// The card itself under the count row, without the title and status the row says, scrolling inside past its
+    /// height.
+    private func openBody(_ card: ExtensionAssistantView) -> some View {
+        let location = AssistantCardLocation(key: card.id, scope: scope)
+        let most = max(page * Theme.Size.pinnedCardShare - headHeight, Theme.Size.tapTarget)
+        return ScrollView {
+            InteractiveAssistantViewCard(view: card.view, version: card.version,
+                registered: app.features(conversation.group).contains("assistant_views"),
+                location: location, deps: .live(location))
+                .environment(\.assistantCardPinned, true)
+                .padding(.horizontal, Theme.Space.m + Theme.Space.xxs)
+                .padding(.bottom, Theme.Space.m + Theme.Space.xxs)
+                .coordinateSpace(.named(PinnedCardBreaks.space))
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bodyHeight = $0 }
+                .onPreferenceChange(PinnedCardBreaks.self) { breaks = $0 }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        // A thin indicator says there is more below as it opens, as a list does.
+        .scrollIndicatorsFlash(onAppear: true)
+        .frame(height: pinnedCardBodyHeight(content: bodyHeight, breaks: breaks, most: most, gap: Theme.Space.m))
+        .accessibilityIdentifier("pinned-card-panel")
+    }
+}

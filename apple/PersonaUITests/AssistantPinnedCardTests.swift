@@ -1,8 +1,10 @@
 import XCTest
 
-/// A live card pinned to the top of its conversation (#23000): the local mock serves the shared progress card, then
-/// pins it; the real app moves it from the transcript into the bar under the top bar, folded, and opens it over the
-/// conversation without the title the bar says, scrolling to its end inside; a tap outside or the chevron folds it.
+/// A live card pinned to the top of its conversation (#23000), as the owner chose it (option B): the local mock serves
+/// the shared progress card, then pins it with a status line and counts; the real app moves it from the transcript into
+/// a count card under the top bar (the title, the status, the hub's counts), which opens in place: the card grows and the
+/// conversation keeps its newest lines in view under it, never under the card; the open card ends between two rows and
+/// scrolls inside under the count row; the count row folds it, and a newer card arrives folded.
 /// TEST_RUNNER_PERSONA_MOCK_HUB=http://127.0.0.1:<port> xcodebuild test … -only-testing:PersonaUITests/AssistantPinnedCardTests
 /// For dark, `xcrun simctl ui <udid> appearance dark` first and `TEST_RUNNER_PERSONA_LOOK=dark`.
 final class AssistantPinnedCardTests: XCTestCase {
@@ -45,108 +47,118 @@ final class AssistantPinnedCardTests: XCTestCase {
         add(attachment)
     }
 
-    @MainActor func testAPinnedCardIsAFoldedBarAtTheTopThatOpensInPlace() async throws {
+    @MainActor private func launch(_ hub: URL) {
+        app = XCUIApplication()
+        let paired = "persona://pair?url=" + hub.absoluteString.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
+        app.launchArguments = ["-pairURL", paired, "-openAssistant", "server/b2e4d6f8-0000-4000-8000-000000000001", "-app.tab", "assistant",
+                               "-ui.scheme", "system"]
+        app.launchPinned()
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let allow = springboard.buttons.matching(NSPredicate(format: "label IN %@", ["Allow", "允许"])).firstMatch
+        if allow.waitForExistence(timeout: 3) { allow.tap() }
+    }
+
+    @MainActor func testAPinnedCardIsACountCardThatOpensInPlace() async throws {
         let scheme = look
         let hub = try mock()
         try await post("mock/views/reset", at: hub)
-        app = XCUIApplication()
-        let paired = "persona://pair?url=" + hub.absoluteString.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
-        app.launchArguments = ["-pairURL", paired, "-openAssistant", "server/b2e4d6f8-0000-4000-8000-000000000001", "-app.tab", "assistant",
-                               "-ui.scheme", "system"]
-        app.launchPinned()
+        launch(hub)
         defer { app.terminate() }
-        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        let allow = springboard.buttons.matching(NSPredicate(format: "label IN %@", ["Allow", "允许"])).firstMatch
-        if allow.waitForExistence(timeout: 3) { allow.tap() }
 
-        // Before: the card in the transcript, where it was shown, and no bar.
-        let card = app.otherElements["assistant-view-card"]
-        XCTAssertTrue(card.waitForExistence(timeout: 30), "the live card was not shown")
-        XCTAssertFalse(app.otherElements["pinned-card-bar"].exists)
+        // Before: the card in the transcript, where it was shown, and no pinned card.
+        XCTAssertTrue(app.otherElements["assistant-view-card"].waitForExistence(timeout: 30), "the live card was not shown")
+        XCTAssertFalse(app.buttons["pinned-card-toggle"].exists)
         try await waitForSocket(at: hub)
         shot("before (in the transcript)", scheme)
 
-        // Pinned: one folded bar under the top bar, and the card leaves the transcript.
+        // Pinned: a count card under the top bar, folded, with the hub's counts; the card leaves the transcript.
         try await post("mock/views/pin", at: hub)
         let toggle = app.buttons["pinned-card-toggle"]
-        XCTAssertTrue(toggle.waitForExistence(timeout: 10), "the pinned card's bar did not appear")
+        XCTAssertTrue(toggle.waitForExistence(timeout: 10), "the pinned card did not appear")
         XCTAssertEqual(app.otherElements.matching(identifier: "assistant-view-card").count, 0, "the pinned card stayed in the transcript")
-        XCTAssertLessThan(toggle.frame.minY, app.windows.firstMatch.frame.height / 3, "the bar is not at the top")
+        XCTAssertLessThan(toggle.frame.minY, app.windows.firstMatch.frame.height / 3, "the pinned card is not at the top")
+        let value = toggle.value as? String ?? ""
+        for words in ["18:38 更新", "1 已完成", "2 剩余"] {
+            XCTAssertTrue(value.contains(words), "the folded card does not say \(words): \(value)")
+        }
+        XCTAssertFalse(app.descendants(matching: .any)["pinned-card-panel"].exists, "the pinned card arrived open")
+        let conversation = conversationLines()
+        let newest = try XCTUnwrap(conversation.max { $0.frame.maxY < $1.frame.maxY }, "no conversation on screen")
         shot("folded", scheme)
 
-        // Open: the card itself under the bar, without the title the bar already says, at most about 60% of the page.
-        let title = toggle.label
-        let conversation = conversationLines()
+        // Open: the card grows in place under its count row, at most about 60% of the page, and ends between two rows;
+        // the conversation leaves it the room: its newest line stays in view below the card (moved down if anything),
+        // never under it.
         toggle.tap()
         let panel = app.descendants(matching: .any)["pinned-card-panel"]
-        XCTAssertTrue(app.otherElements["assistant-view-card"].waitForExistence(timeout: 10), "the bar did not open to the card")
-        XCTAssertTrue(panel.exists)
-        XCTAssertEqual(panel.staticTexts.matching(NSPredicate(format: "label == %@", title)).count, 0, "the open card repeats the bar's title")
+        XCTAssertTrue(panel.waitForExistence(timeout: 10), "the count card did not open")
+        let frame = settled(panel)
         let window = app.windows.firstMatch.frame
-        XCTAssertLessThanOrEqual(panel.frame.height, window.height * 0.62, "the open card takes more than about 60% of the page")
-        assertOverTheConversation(panel, conversation, "open (top)")
+        XCTAssertGreaterThanOrEqual(frame.minY, toggle.frame.maxY - 1, "the count row is not on top of the open card")
+        XCTAssertLessThanOrEqual(frame.maxY - toggle.frame.minY, window.height * 0.62, "the open card takes more than about 60% of the page")
+        XCTAssertEqual(panel.staticTexts.matching(NSPredicate(format: "label == %@", toggle.label)).count, 0, "the open card repeats the title")
+        assertNoRowCut(panel, frame, "open (top)")
+        let after = app.staticTexts.matching(NSPredicate(format: "label == %@", newest.label)).allElementsBoundByIndex
+            .first { abs($0.frame.midX - newest.frame.midX) < 2 }
+        let moved = try XCTUnwrap(after, "the conversation's newest line (\(newest.label)) left the page when the card opened")
+        XCTAssertGreaterThanOrEqual(moved.frame.midY, newest.frame.midY - 2, "the conversation's newest line moved up when the card opened")
+        XCTAssertGreaterThan(moved.frame.minY, frame.maxY, "the open card covers the conversation's newest line")
+        XCTAssertTrue(moved.isHittable, "the conversation's newest line does not answer a tap with the card open")
         shot("open (top)", scheme)
 
-        // Its own scroll reaches the card's end: the last line sits inside the panel.
-        for _ in 0..<4 { panel.swipeUp() }
-        let lines = panel.staticTexts.allElementsBoundByIndex
-        let last = try XCTUnwrap(lines.max { $0.frame.maxY < $1.frame.maxY }, "the open card has no lines")
-        XCTAssertLessThanOrEqual(last.frame.maxY, panel.frame.maxY + 1, "the card's last line (\(last.label)) cannot be scrolled into the panel")
-        XCTAssertGreaterThanOrEqual(last.frame.minY, panel.frame.minY - 1, "the card's last line (\(last.label)) is above the panel")
+        // Its own scroll reaches the card's end under the count row, which stays.
+        let row = toggle.frame
+        for _ in 0..<4 where moreBelow(panel) { panel.swipeUp() }
+        XCTAssertFalse(moreBelow(panel), "the card's last line cannot be scrolled into the open card")
+        XCTAssertEqual(toggle.frame.minY, row.minY, accuracy: 1, "the count row moved with the card's scroll")
+        XCTAssertTrue(toggle.isHittable, "the count row is hidden at the card's end")
         shot("open (bottom)", scheme)
 
-        // A tap outside folds it, and so does the chevron.
-        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: window.midX, dy: min(panel.frame.maxY + 60, window.maxY - 120))).tap()
+        // The count row folds it.
+        toggle.tap()
         let folded = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: panel)
         await fulfillment(of: [folded], timeout: 5)
-        toggle.tap()
-        XCTAssertTrue(panel.waitForExistence(timeout: 5), "the bar did not open again")
-        toggle.tap()
-        let gone = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: panel)
-        await fulfillment(of: [gone], timeout: 5)
     }
 
-    /// A card longer than its share of the page (the mock's long card): open, it scrolls inside, over the conversation,
-    /// its lower edge plain while more of it is below, and its last line can be scrolled into it.
-    @MainActor func testALongPinnedCardScrollsInsideUnderAPlainEdge() async throws {
+    /// A card longer than its share of the page (the mock's long card): open, it ends between two rows, scrolls inside,
+    /// and its last line can be scrolled into it; a newer card (a newer run's) arrives folded.
+    @MainActor func testALongPinnedCardEndsBetweenRowsAndANewerOneArrivesFolded() async throws {
         let hub = try mock()
         try await post("mock/views/reset", at: hub)
-        app = XCUIApplication()
-        let paired = "persona://pair?url=" + hub.absoluteString.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
-        app.launchArguments = ["-pairURL", paired, "-openAssistant", "server/b2e4d6f8-0000-4000-8000-000000000001", "-app.tab", "assistant",
-                               "-ui.scheme", "system"]
-        app.launchPinned()
+        launch(hub)
         defer { app.terminate() }
-        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        let allow = springboard.buttons.matching(NSPredicate(format: "label IN %@", ["Allow", "允许"])).firstMatch
-        if allow.waitForExistence(timeout: 3) { allow.tap() }
 
         XCTAssertTrue(app.otherElements["assistant-view-card"].waitForExistence(timeout: 30), "the live card was not shown")
         try await waitForSocket(at: hub)
         try await post("mock/views/pin-long", at: hub)
         let toggle = app.buttons["pinned-card-toggle"]
-        XCTAssertTrue(toggle.waitForExistence(timeout: 10), "the pinned card's bar did not appear")
-        let conversation = conversationLines()
+        XCTAssertTrue(toggle.waitForExistence(timeout: 10), "the pinned card did not appear")
         toggle.tap()
         let panel = app.descendants(matching: .any)["pinned-card-panel"]
-        XCTAssertTrue(panel.waitForExistence(timeout: 10), "the bar did not open")
+        XCTAssertTrue(panel.waitForExistence(timeout: 10), "the count card did not open")
+        let frame = settled(panel)
         let window = app.windows.firstMatch.frame
-        XCTAssertLessThanOrEqual(settled(panel).height, window.height * 0.62, "the open card takes more than about 60% of the page")
+        XCTAssertLessThanOrEqual(frame.maxY - toggle.frame.minY, window.height * 0.62, "the open card takes more than about 60% of the page")
         XCTAssertTrue(moreBelow(panel), "the long card fits: nothing here scrolls")
-        assertOverTheConversation(panel, conversation, "long, open (top)")
+        assertNoRowCut(panel, frame, "long, open (top)")
         shot("long, open (top)", look)
 
         for _ in 0..<6 where moreBelow(panel) { panel.swipeUp() }
-        XCTAssertFalse(moreBelow(panel), "the long card's last line cannot be scrolled into the panel")
+        XCTAssertFalse(moreBelow(panel), "the long card's last line cannot be scrolled into the open card")
+
+        try await post("mock/views/pin-new", at: hub)
+        let gone = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: panel)
+        await fulfillment(of: [gone], timeout: 10)
+        XCTAssertTrue(toggle.waitForExistence(timeout: 5), "the newer card is not pinned")
+        XCTAssertEqual(app.buttons.matching(identifier: "pinned-card-toggle").count, 1, "more than one pinned card")
     }
 
-    /// The conversation's lines on screen, outside the pinned card's bar: taken folded, so the open card's check knows
-    /// what lies under it even when the open card takes the conversation out of the accessibility tree.
+    /// The conversation's lines on screen, outside the pinned card.
     @MainActor private func conversationLines() -> [(label: String, frame: CGRect)] {
         guard let root = try? app.windows.firstMatch.snapshot() else { return [] }
         var lines: [(label: String, frame: CGRect)] = []
         func walk(_ e: XCUIElementSnapshot) {
-            if e.identifier == "pinned-card-bar" { return }
+            if e.identifier == "pinned-card" { return }
             if e.elementType == .staticText, !e.label.isEmpty, e.frame.width > 1, e.frame.height > 1 { lines.append((e.label, e.frame)) }
             e.children.forEach(walk)
         }
@@ -154,7 +166,7 @@ final class AssistantPinnedCardTests: XCTestCase {
         return lines
     }
 
-    /// The panel's frame once it stops moving (it opens with an animation).
+    /// The open card's frame once it stops moving (it opens with an animation).
     @MainActor private func settled(_ panel: XCUIElement) -> CGRect {
         var frame = panel.frame
         for _ in 0..<20 {
@@ -166,59 +178,17 @@ final class AssistantPinnedCardTests: XCTestCase {
         return frame
     }
 
-    /// Whether a line of the open card is past the panel's lower edge: more of it to scroll to.
+    /// Whether a line of the open card is past its lower edge: more of it to scroll to.
     @MainActor private func moreBelow(_ panel: XCUIElement) -> Bool {
         let edge = panel.frame.maxY
         return panel.staticTexts.allElementsBoundByIndex.contains { $0.frame.maxY > edge + 1 }
     }
 
-    /// The open card is over the conversation (the owner's look at the shots, 12-05): inside the panel's frame no line of
-    /// the conversation under it answers a hit test (an accessibility hit test, VoiceOver's touch exploration), while the
-    /// card's own lines do, so the check tells the two apart; and while more of the card is below, the panel's last
-    /// points are its plain surface, so no row is cut against the conversation under its edge
-    /// (`edgeFade(.vertical, clear:)`). `conversation`: `conversationLines()`, taken folded.
-    @MainActor private func assertOverTheConversation(_ panel: XCUIElement, _ conversation: [(label: String, frame: CGRect)], _ step: String) {
-        let frame = settled(panel)
-        let under = conversation.filter { frame.contains(CGPoint(x: $0.frame.midX, y: $0.frame.midY)) }
-        let drawnOver = under.filter { line in
-            app.staticTexts.matching(NSPredicate(format: "label == %@", line.label)).allElementsBoundByIndex.contains {
-                abs($0.frame.midX - line.frame.midX) < 2 && abs($0.frame.midY - line.frame.midY) < 2 && $0.isHittable
-            }
-        }.map(\.label)
-        let own = panel.staticTexts.allElementsBoundByIndex.filter { frame.contains(CGPoint(x: $0.frame.midX, y: $0.frame.midY)) }
-        let ownHit = own.filter(\.isHittable).count
-        print("PINNED-OVER \(step): under \(under.map(\.label)) drawn over \(drawnOver); the card's own lines \(ownHit) of \(own.count) hit")
-        XCTAssertFalse(under.isEmpty, "no line of the conversation is under the open card (\(step)): nothing to check")
-        XCTAssertEqual(drawnOver, [], "lines of the conversation answer a hit test inside the open card (\(step))")
-        XCTAssertGreaterThan(ownHit, 0, "none of the open card's own lines answers a hit test (\(step)): the check tells nothing apart")
-        guard moreBelow(panel) else { return }
-        let shot = app.windows.firstMatch.screenshot()
-        guard let image = shot.image.cgImage else { return XCTFail("no screenshot (\(step))") }
-        let window = app.windows.firstMatch.frame
-        let scale = CGFloat(image.width) / window.width
-        // the panel's last points, above the bar's hairline under it
-        let edge = CGRect(x: frame.minX - window.minX, y: frame.maxY - window.minY - 10, width: frame.width, height: 9)
-        let spread = Self.spread(image, CGRect(x: edge.minX * scale, y: edge.minY * scale, width: edge.width * scale, height: edge.height * scale))
-        print("PINNED-EDGE \(step): \(String(format: "%.3f", spread))")
-        XCTAssertLessThan(spread, 0.08, "a row of the open card is cut by its lower edge, against the conversation under it (\(step))")
-    }
-
-    /// Lightest minus darkest luminance in `rect` (pixels).
-    private static func spread(_ image: CGImage, _ rect: CGRect) -> Double {
-        let bounds = rect.integral.intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        guard let crop = image.cropping(to: bounds) else { return 0 }
-        let w = crop.width, h = crop.height
-        var pixels = [UInt8](repeating: 0, count: w * h * 4)
-        guard let ctx = CGContext(data: &pixels, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
-                                  space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return 0 }
-        ctx.draw(crop, in: CGRect(x: 0, y: 0, width: w, height: h))
-        var lo = 1.0, hi = 0.0
-        for i in stride(from: 0, to: pixels.count, by: 4) {
-            let l = (0.299 * Double(pixels[i]) + 0.587 * Double(pixels[i + 1]) + 0.114 * Double(pixels[i + 2])) / 255
-            lo = min(lo, l)
-            hi = max(hi, l)
-        }
-        return hi - lo
+    /// The open card's lower edge runs between two rows: no line of it is cut there (part inside, part past it).
+    @MainActor private func assertNoRowCut(_ panel: XCUIElement, _ frame: CGRect, _ step: String) {
+        let cut = panel.staticTexts.allElementsBoundByIndex
+            .filter { $0.frame.minY < frame.maxY - 1 && $0.frame.maxY > frame.maxY + 1 }
+            .map(\.label)
+        XCTAssertEqual(cut, [], "the open card's lower edge cuts a line in half (\(step))")
     }
 }
