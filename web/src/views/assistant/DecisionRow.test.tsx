@@ -18,7 +18,7 @@ import type { Todo, TodoAsk } from "../../lib/todos";
 import { DecisionRow } from "./DecisionRow";
 import { AssistantActionBar } from "./Tasks";
 import * as atoms from "../../ui/atoms";
-import { machineID, sessionID } from "../../lib/ids-wire";
+import { conversationID, machineID, sessionID } from "../../lib/ids-wire";
 
 // where a click went as a page (set to Full page, #5096); the side panel says where it went otherwise (getPanel)
 const opened = () => location.pathname + location.search;
@@ -348,6 +348,73 @@ describe("a decision in the Needs you tray", () => {
     expect(field()).not.toBeNull();
     expect(field()!.value).toBe("Roll out on Thursday instead.");
     expect(posts).toEqual([]);
+  });
+
+  it("leads with the hub's headline and keeps the rest under Details, never drawing question as well (#23462)", async () => {
+    ask = {
+      ...decision,
+      headline: "Release to everyone now, or to 10% first…",
+      detail: "Release to everyone now, or to 10% first? The canary has been green for two hours.",
+      follow_up_preview: "Sends to the release channel: “Rolling out to 10% first.”",
+    };
+    await mount();
+    expect(row().querySelector("[data-decision-question]")!.textContent).toBe(ask.headline);
+    // the glued question is never drawn beside the pieces
+    expect(row().textContent).not.toContain(decision.question);
+    expect(row().querySelector("[data-decision-detail]")).toBeNull();
+    act(() => row().querySelector<HTMLButtonElement>('[data-testid="decision-expand"]')!.click());
+    expect(row().querySelector("[data-decision-detail]")!.textContent).toBe(ask.detail);
+    expect(row().querySelector("[data-decision-background]")!.textContent).toBe(decision.background);
+    expect(row().querySelector("[data-decision-follow-up]")!.textContent).toContain(ask.follow_up_preview!);
+    expect(row().querySelector("[data-decision-follow-up]")!.textContent).toContain(t("assistant-decisionrow.follow_up_head"));
+  });
+
+  it("keeps drawing the glued question on a manager that sends no headline (#23462)", async () => {
+    await mount();
+    expect(row().querySelector("[data-decision-question]")!.textContent).toBe(decision.question);
+    expect(row().querySelector("[data-decision-detail]")).toBeNull();
+    act(() => row().querySelector<HTMLButtonElement>('[data-testid="decision-expand"]')!.click());
+    expect(row().querySelector("[data-decision-detail]")).toBeNull();
+    expect(row().querySelector("[data-decision-background]")!.textContent).toBe(decision.background);
+  });
+
+  it("says where a decision came from, from the hub's fields, never beside the glued line (#23556)", async () => {
+    const open = () => act(() => row().querySelector<HTMLButtonElement>('[data-testid="decision-expand"]')!.click());
+    const source = () => row().querySelector("[data-decision-source]");
+    // a caller outside a supervisor: the kind and the name the hub authenticated
+    ask = { ...decision, outside: { kind: "extension", name: "Calendar" }, stands: "nothing booked yet", from: undefined };
+    await mount();
+    open();
+    expect(source()!.textContent).toContain(t("assistant-decisionrow.source_outside_extension", { name: "Calendar" }));
+    expect(source()!.textContent).toContain(t("assistant-decisionrow.source_stands", { stands: "nothing booked yet" }));
+    expect(row().querySelector("[data-decision-background]")).toBeNull();
+    act(() => root.unmount());
+    host.remove();
+
+    // a kind this build does not know: it says something outside raised it, and never prints the raw word
+    ask = { ...decision, outside: { kind: "watch-face", name: "Calendar" } as never, from: undefined };
+    await mount();
+    open();
+    expect(source()!.textContent).toContain(t("assistant-decisionrow.source_outside_other", { name: "Calendar" }));
+    expect(source()!.textContent).not.toContain("watch-face");
+    act(() => root.unmount());
+    host.remove();
+
+    // a supervisor's decision: the conversation it came out of, the date and the words
+    ask = { ...decision, from: { conversation: conversationID("c1"), title: "Release", at, message: "ship it when canary is green" }, stands: "canary is green" };
+    await mount();
+    open();
+    expect(source()!.textContent).toContain("Release");
+    expect(source()!.textContent).toContain("ship it when canary is green");
+    expect(row().querySelector("[data-decision-background]")).toBeNull();
+  });
+
+  it("keeps the glued source line on a manager that sends no fields (#23556)", async () => {
+    ask = { ...decision, outside: undefined, from: undefined, stands: undefined };
+    await mount();
+    act(() => row().querySelector<HTMLButtonElement>('[data-testid="decision-expand"]')!.click());
+    expect(row().querySelector("[data-decision-source]")).toBeNull();
+    expect(row().querySelector("[data-decision-background]")!.textContent).toBe(decision.background);
   });
 
   it("says an irreversible decision is never taken by default", async () => {

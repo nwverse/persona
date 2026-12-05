@@ -12,11 +12,12 @@ import { t } from "../../i18n";
 import { ApiError, errorText } from "../../lib/api";
 import { EvidenceLink } from "./EvidenceLink";
 import { DecisionReply, decisionReplyTarget } from "./DecisionReply";
-import { acceptBrief, type AskAnswer } from "../../lib/feed";
+import { acceptBrief, type AskAnswer } from "../../lib/accept-brief";
 import { clock } from "../../lib/format";
 import { navigate } from "../../lib/router";
 import { hubHas, refreshTodos, useStore } from "../../lib/store";
 import { askOptions, type AskResponse, type Todo, type TodoAsk } from "../../lib/todos";
+import { parseTodoDecisionOutsideKind } from "../../lib/todo-board-wire";
 import type { TodoDecisionOption } from "../../lib/todo-board-wire";
 import { Button, cx, IconButton, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -64,6 +65,33 @@ export function defaultLine(ask: Pick<TodoAsk, "default" | "deadline">): string 
   if (ask.default === "never") return t("assistant-decisionrow.default_never");
   const at = ask.default === "taken" ? clock(ask.deadline) : "";
   return at ? t("assistant-decisionrow.default_at", { time: at }) : "";
+}
+
+/** Where a decision came from, from the hub's fields (#23440): a caller outside a supervisor (an extension, a script, an
+ *  app, as the hub authenticated it) or the conversation a supervisor's decision came out of, then where it stands. An
+ *  older manager sends neither and keeps its glued line, which the card then shows instead — never both. */
+function sourceLines(ask: TodoAsk, loc: string): string[] {
+  const stands = ask.stands?.trim();
+  const tail = stands ? [t("assistant-decisionrow.source_stands", { stands })] : [];
+  const outside = ask.outside;
+  if (outside?.name) {
+    const kind = parseTodoDecisionOutsideKind(outside.kind);
+    // a kind this build does not know says only that something outside raised it, never the raw word
+    const key = typeof kind === "string" ? `assistant-decisionrow.source_outside_${kind}` : "assistant-decisionrow.source_outside_other";
+    return [t(key, { name: outside.name }), ...tail];
+  }
+  const from = ask.from;
+  if (from) {
+    const date = clock(from.at) || loc;
+    const head = from.main
+      ? t("assistant-decisionrow.source_from_main", { date })
+      : from.title
+        ? t("assistant-decisionrow.source_from_named", { title: from.title, date })
+        : t("assistant-decisionrow.source_from_other", { date });
+    const said = from.message?.trim();
+    return [said ? t("assistant-decisionrow.source_said", { head, said }) : head, ...tail];
+  }
+  return [];
 }
 
 /** Options shown as rows; any more go into the ⋯ menu (task_review sends at most four). */
@@ -151,7 +179,14 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
     ]
     : another;
   const fallback = defaultLine(ask);
-  const question = ask.question || ask.verdict;
+  // The hub sends the question in pieces (#23329): the headline is the one sentence the card leads with, detail the rest
+  // of it. An older manager sends neither and keeps everything glued in question, which is then what the card draws —
+  // never both, or the card would say the opening twice (the headline ends in "…", detail starts the sentence again).
+  const headline = ask.headline?.trim();
+  const question = headline || ask.question || ask.verdict;
+  const detail = headline ? ask.detail?.trim() : "";
+  const followUp = ask.follow_up_preview?.trim();
+  const source = sourceLines(ask, todo.title);
   const [expanded, setExpanded] = useState(false);
   // the custom answer opens on request (#23364) and stays open for the round, so nothing typed is ever put away
   const [writing, setWriting] = useState(false);
@@ -160,7 +195,7 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
     setWriting(false);
   }, [todo.id, ask.asked_at]);
   const questionClamp = useClamped<HTMLParagraphElement>(expanded, "y", question);
-  const canExpand = expanded || questionClamp.cut || Boolean(ask.background);
+  const canExpand = expanded || questionClamp.cut || Boolean(detail || source.length || ask.background || followUp);
   // what makes it the owner's call, in the decision queue's words (todos.decision_queue_*)
   const mark = ask.why_owner === "irreversible" ? t("assistant-decisionrow.irreversible") : ask.why_owner === "visible_to_others" ? t("assistant-decisionrow.visible_to_others") : "";
 
@@ -181,10 +216,34 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
       <p ref={questionClamp.ref} data-decision-question className={`text-card-title leading-snug font-semibold select-text whitespace-pre-wrap [overflow-wrap:anywhere]${expanded ? "" : " line-clamp-2"}`}>
         {question}
       </p>
-      {expanded && ask.background && (
+      {expanded && detail && (
+        <p data-decision-detail className="text-label leading-snug whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">
+          {detail}
+        </p>
+      )}
+      {expanded && source.length > 0 && (
+        <div data-decision-source className="flex min-w-0 flex-col gap-0.5">
+          <span className="text-submeta font-medium text-ink-3">{t("assistant-decisionrow.source_head")}</span>
+          {source.map((line, i) => (
+            <span key={i} className="text-label leading-snug text-ink-2 [overflow-wrap:anywhere]">{line}</span>
+          ))}
+        </div>
+      )}
+      {/* an older manager sends no fields, only the line it glued together */}
+      {expanded && source.length === 0 && ask.background && (
         <p data-decision-background className="text-label leading-snug whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">
           {ask.background}
         </p>
+      )}
+      {/* what an option would post to a group, and where: the very thing the "visible to others" chip warns about */}
+      {expanded && followUp && (
+        <div data-decision-follow-up className="flex min-w-0 flex-col gap-0.5 rounded-control bg-inset px-2.5 py-2 shadow-hairline">
+          <span className="flex items-center gap-1.5 text-submeta font-medium text-ink-3">
+            <Icon name="send" size={11} className="shrink-0" />
+            {t("assistant-decisionrow.follow_up_head")}
+          </span>
+          <span className="text-label leading-snug whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">{followUp}</span>
+        </div>
       )}
       {(ask.link || mark || canExpand) && (
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">

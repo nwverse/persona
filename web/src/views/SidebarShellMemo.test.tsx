@@ -5,6 +5,7 @@ import { openAgentMore } from "../test/agent-menu";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { openFirstScreenGateForRoute } from "../lib/first-screen-gate";
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
@@ -154,6 +155,7 @@ afterEach(() => {
 });
 
 async function mount() {
+  openFirstScreenGateForRoute({ name: "home" });
   await act(() => refresh());
   act(() => connect());
   act(() => { FakeSocket.last.readyState = 1; FakeSocket.last.onopen?.(); });
@@ -233,7 +235,10 @@ describe("the sidebar shell across store pushes", () => {
   it("opens and closes the memoized link dialog for the current row", async () => {
     await mount();
     const openLink = async () => {
-      act(() => row()!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })));
+      await act(async () => {
+        row()!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }));
+        await import("./AgentRowMenu");
+      });
       await flush();
       openAgentMore();
       const link = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((b) => b.textContent?.includes(t("agentmenus.link_to_todo")))!;

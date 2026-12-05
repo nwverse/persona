@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_approvals_asks
+
 package assistant
 
 import (
@@ -19,23 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-type detachedTestResult struct {
-	res proto.Resolution
-	err error
-}
-
-type relayWriteFailStore struct {
-	*fleetMem
-	fail atomic.Bool
-}
-
-func (s *relayWriteFailStore) PutSetting(ctx context.Context, key string, value any) error {
-	if key == relayKey && s.fail.Load() {
-		return errors.New("synthetic relay queue write failure")
-	}
-	return s.fleetMem.PutSetting(ctx, key, value)
-}
 
 type grantWriteFailStore struct {
 	*fleetMem
@@ -154,37 +139,6 @@ func putTerminalOccurrenceJournal(t *testing.T, ft *fleetTest, ix proto.Interact
 		t.Fatal(err)
 	}
 	return entry
-}
-
-// Detached transport fixtures exercise owner-only approval; internal command
-// routing has separate source and supervisor lifecycle regressions.
-func detachedTestCard(id string) proto.Interaction {
-	return proto.Interaction{ID: id, MachineID: "mac", SessionID: "s1", Cwd: "/home/u/.persona/assistant",
-		ExecutionCwd: "/home/u/.persona/assistant", Kind: proto.IxPermission, OutwardWrite: true,
-		ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"printf approved"}`), Detachable: true, Resumable: true,
-		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC()}
-}
-
-func startDetachedTest(t *testing.T, ft *fleetTest, ix proto.Interaction) <-chan detachedTestResult {
-	t.Helper()
-	done := make(chan detachedTestResult, 1)
-	go func() {
-		res, err := ft.s.nodeInteraction(context.Background(), ix)
-		done <- detachedTestResult{res: res, err: err}
-	}()
-	ft.waitPending(1)
-	return done
-}
-
-func awaitDetachedTest(t *testing.T, done <-chan detachedTestResult) detachedTestResult {
-	t.Helper()
-	select {
-	case got := <-done:
-		return got
-	case <-time.After(5 * time.Second):
-		t.Fatal("the detached command call did not return")
-		return detachedTestResult{}
-	}
 }
 
 func shortDetachedTimers(t *testing.T) {
@@ -350,11 +304,11 @@ func TestDetachedGrantConsumptionFailureDoesNotAllow(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitApprovalResult(t, ft, "ix_detached_durable")
-		ft.st.setFailPut(errors.New("synthetic write failure"))
+		ft.st.FailPuts(errors.New("synthetic write failure"))
 		if got, err := ft.s.nodeInteraction(context.Background(), detachedTestCard("ix_failed_consume")); err == nil || got.Allow != nil {
 			t.Fatalf("failed consumption = %+v, %v; want no execution", got, err)
 		}
-		ft.st.setFailPut(nil)
+		ft.st.FailPuts(nil)
 		got, err := ft.s.nodeInteraction(context.Background(), detachedTestCard("ix_successful_consume"))
 		if err != nil || got.Allow == nil || !*got.Allow {
 			t.Fatalf("retry after the durable write recovered = %+v, %v", got, err)
