@@ -25,7 +25,8 @@ nonisolated struct BriefBody: Decodable, Hashable, Sendable {
         var verdict: String?
         var outcome: String?
         var recommend: String?
-        var link: String?
+        /// accept: the round's deliverable URL; `link` on the same row is the card/to-do destination, not evidence.
+        var evidenceLink: String?
         var links: [TodoCardLink]?
         /// waiting, later: the chat it came from (#2320). A hub from before leaves them out.
         var machineID: String?
@@ -36,15 +37,16 @@ nonisolated struct BriefBody: Decodable, Hashable, Sendable {
         var suggestion: TodoDecisionRuleSuggestion?
 
         enum CodingKeys: String, CodingKey {
-            case id, title, detail, from, nudged, verdict, outcome, recommend, link, links
+            case id, title, detail, from, nudged, verdict, outcome, recommend, links
+            case evidenceLink = "evidence_link"
             case waitedS = "waited_s", askedAt = "asked_at", machineID = "machine_id", sessionID = "session_id"
         }
 
         init(id: String, title: String, detail: String? = nil, from: String? = nil, waitedS: Int = 0, nudged: Bool = false,
              askedAt: String? = nil, verdict: String? = nil, outcome: String? = nil, recommend: String? = nil,
              machineID: String? = nil, sessionID: String? = nil, forBriefing: Bool = false,
-             suggestion: TodoDecisionRuleSuggestion? = nil, link: String? = nil, links: [TodoCardLink]? = nil) {
-            self.link = link
+             suggestion: TodoDecisionRuleSuggestion? = nil, evidenceLink: String? = nil, links: [TodoCardLink]? = nil) {
+            self.evidenceLink = evidenceLink
             self.links = links
             self.id = id
             self.title = title
@@ -75,7 +77,7 @@ nonisolated struct BriefBody: Decodable, Hashable, Sendable {
             verdict = c.text(.verdict)
             outcome = c.text(.outcome)
             recommend = c.text(.recommend)
-            link = c.text(.link)
+            evidenceLink = c.text(.evidenceLink)
             links = try? c.decodeIfPresent([TodoCardLink].self, forKey: .links)
             machineID = c.text(.machineID)
             sessionID = c.text(.sessionID)

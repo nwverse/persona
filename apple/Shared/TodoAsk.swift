@@ -128,7 +128,7 @@ nonisolated struct TodoAsk: Codable, Hashable, Sendable {
         let waited = JSON.parseDate(askedAt).map { Int(max(0, Date.now.timeIntervalSince($0))) } ?? 0
         return BriefBody.Row(id: todo.id, title: todo.title, waitedS: waited, askedAt: askedAt,
                              verdict: verdict, outcome: outcome, recommend: recommend,
-                             forBriefing: isForBriefing, suggestion: suggestion, link: link, links: links)
+                             forBriefing: isForBriefing, suggestion: suggestion, evidenceLink: link, links: links)
     }
 }
 

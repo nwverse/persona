@@ -18,9 +18,19 @@ import UIKit
         #expect(try JSON.decoder.decode(TodoAsk.self, from: JSON.encoder.encode(ask)) == ask)
         let todo = try JSON.decoder.decode(TodoItem.self, from: Data(#"{"id":"todo_example","title":"Review"}"#.utf8))
         let row = ask.row(for: todo)
-        #expect(row.links == ask.links && row.link == ask.link)
-        let brief = try JSON.decoder.decode(BriefBody.Row.self, from: Data((#"{"id":"todo_example","title":"Review","# + String(payload.dropFirst())).utf8))
-        #expect(brief.links == ask.links && brief.link == ask.link)
+        #expect(row.links == ask.links && row.evidenceLink == ask.link)
+        let briefPayload = #"{"id":"todo_example","title":"Review","evidence_link":"https://example.com/old","links":[{"label":"Review","url":"https://example.com/pull/12","kind":"pr"},{"label":"Preview","url":"https://example.com/preview"}]}"#
+        let brief = try JSON.decoder.decode(BriefBody.Row.self, from: Data(briefPayload.utf8))
+        #expect(brief.links == ask.links && brief.evidenceLink == ask.link)
+    }
+
+    @Test func storedBriefLegacyDeliverableUsesEvidenceLinkNotTheTodoDestination() throws {
+        let row = try JSON.decoder.decode(BriefBody.Row.self, from: Data(#"{"id":"todo_example","title":"Review","link":"https://example.com/todos/todo_example","evidence_link":"https://example.com/old"}"#.utf8))
+        #expect(row.evidenceLink == "https://example.com/old")
+        #expect(TodoCardLinkTarget.targets(links: row.links, legacy: row.evidenceLink).map(\.url.absoluteString) == ["https://example.com/old"])
+        let destinationOnly = try JSON.decoder.decode(BriefBody.Row.self, from: Data(#"{"id":"todo_example","title":"Review","link":"https://example.com/todos/todo_example"}"#.utf8))
+        #expect(destinationOnly.evidenceLink == nil)
+        #expect(TodoCardLinkTarget.targets(links: destinationOnly.links, legacy: destinationOnly.evidenceLink).isEmpty)
     }
 
     @Test func olderAndMalformedOptionalFieldsKeepTheAskAvailable() throws {
