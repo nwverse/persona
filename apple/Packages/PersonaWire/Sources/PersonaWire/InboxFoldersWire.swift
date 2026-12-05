@@ -48,6 +48,12 @@ public nonisolated struct InboxFolder: Codable, Hashable, Sendable {
     public let path: String
     public let count: Int
     public let open: Int
+
+    public init(path: String, count: Int, open: Int) {
+        self.path = path
+        self.count = count
+        self.open = open
+    }
 }
 
 /// Response to GET and PUT /api/v1/inbox/folders. The hub orders folders by usage.
@@ -55,6 +61,12 @@ public nonisolated struct InboxFolderState: Codable, Hashable, Sendable {
     public let enabled: Bool
     public let rules: String
     public let folders: [InboxFolder]
+
+    public init(enabled: Bool, rules: String, folders: [InboxFolder]) {
+        self.enabled = enabled
+        self.rules = rules
+        self.folders = folders
+    }
 }
 
 /// Only supplied settings change. An empty rules string clears the rules.

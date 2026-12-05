@@ -5,16 +5,33 @@ public nonisolated struct FolderNode: Equatable, Sendable {
     public let name: String
     public fileprivate(set) var count: Int
     public fileprivate(set) var open: Int
+
+    public init(path: String, name: String, count: Int, open: Int) {
+        self.path = path
+        self.name = name
+        self.count = count
+        self.open = open
+    }
 }
 
 public nonisolated struct FolderCrumb: Equatable, Sendable {
     public let name: String
     public let path: String
+
+    public init(name: String, path: String) {
+        self.name = name
+        self.path = path
+    }
 }
 
 public nonisolated struct UnfiledSummary: Equatable, Sendable {
     public let count: Int
     public let open: Int
+
+    public init(count: Int, open: Int) {
+        self.count = count
+        self.open = open
+    }
 }
 
 /// Folder navigation and counts over the items in the client's current Inbox list.
