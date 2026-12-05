@@ -150,6 +150,8 @@ func (s *Service) todoJourneyInput(ctx context.Context, todo Todo, lifecycleAndG
 	}
 	if ask, ok := s.askCopy(todo.ID); ok && (decisionOpen(&ask, todo) || s.outsideBackingPending(todo.ID)) {
 		in.AskWaiting, in.AskAskedAt = true, ask.AskedAt
+	} else if a, ok := s.askTodoOf(ctx, todo.ID); ok && todo.DoneAt == nil && !a.ByDefault && a.AnsweredAt.IsZero() && a.DroppedAt.IsZero() && !a.held(time.Now()) {
+		in.AskWaiting, in.AskAskedAt = true, a.AskedAt
 	}
 	if st, ok := s.store().(interface {
 		GetTodo(context.Context, string) (*db.TodoRow, error)
