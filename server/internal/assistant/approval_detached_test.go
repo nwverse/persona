@@ -1839,10 +1839,10 @@ func TestAlwaysAllowClosesLateSiblingWithoutAnotherContinuation(t *testing.T) {
 		if got := len(ft.s.pendingInteractions()); got != 0 {
 			t.Fatalf("the covered sibling stayed actionable; pending = %d", got)
 		}
-		ft.s.detached.mu.Lock()
-		_, siblingGrant := ft.s.detached.grants[sibling.ID]
-		_, sourceGrant := ft.s.detached.grants[source.ID]
-		ft.s.detached.mu.Unlock()
+		ft.s.approvals.detached.mu.Lock()
+		_, siblingGrant := ft.s.approvals.detached.grants[sibling.ID]
+		_, sourceGrant := ft.s.approvals.detached.grants[source.ID]
+		ft.s.approvals.detached.mu.Unlock()
 		if siblingGrant || !sourceGrant {
 			t.Fatalf("grants after Always: sibling=%v source=%v, want no sibling grant and the source's one retry", siblingGrant, sourceGrant)
 		}
@@ -2300,9 +2300,9 @@ func TestDetachedApprovalEditedTextDualFingerprint(t *testing.T) {
 					t.Fatalf("tampered retry %s unexpectedly consumed grant: %+v ok=%v err=%v", tc.name, got, ok, err)
 				}
 				// Grant must still remain intact after rejected tamper probe.
-				ft.s.detached.mu.Lock()
-				_, stillPresent := ft.s.detached.grants[ix.ID]
-				ft.s.detached.mu.Unlock()
+				ft.s.approvals.detached.mu.Lock()
+				_, stillPresent := ft.s.approvals.detached.grants[ix.ID]
+				ft.s.approvals.detached.mu.Unlock()
 				if !stillPresent {
 					t.Fatalf("rejected tamper probe %s evicted unused grant", tc.name)
 				}
@@ -2319,9 +2319,9 @@ func TestDetachedApprovalEditedTextDualFingerprint(t *testing.T) {
 		if err := ft.s.putDetachedGrant(context.Background(), ix, proto.Resolution{Allow: &allow, EditedText: "edited body"}); err != nil {
 			t.Fatal(err)
 		}
-		ft.s.detached.mu.Lock()
-		grant := ft.s.detached.grants[ix.ID]
-		ft.s.detached.mu.Unlock()
+		ft.s.approvals.detached.mu.Lock()
+		grant := ft.s.approvals.detached.grants[ix.ID]
+		ft.s.approvals.detached.mu.Unlock()
 		if grant.EditedFingerprint != "" {
 			t.Fatalf("non-rewritable input unexpectedly populated EditedFingerprint=%q", grant.EditedFingerprint)
 		}

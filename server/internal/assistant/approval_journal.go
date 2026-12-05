@@ -614,8 +614,8 @@ func (s *Service) deliverApprovalResult(a approvalJournalEntry) error {
 		// Serialize with grant consumption through the actual conversation/queue
 		// handoff. If another call consumed first, the late result must not tell
 		// the model to execute that same call again (especially under Always).
-		s.detached.mu.Lock()
-		defer s.detached.mu.Unlock()
+		s.approvals.detached.mu.Lock()
+		defer s.approvals.detached.mu.Unlock()
 		pending, err := s.detachedContinuationPendingLocked(ctx, a.ID, a.Fingerprint, a.UpdatedAt)
 		if err != nil {
 			return fmt.Errorf("check detached continuation before delivery: %w", err)
@@ -707,8 +707,8 @@ func (s *Service) tryQueuedApprovalRelay(ctx context.Context, machine, to string
 		return s.tryQueuedRelay(ctx, machine, to, original)
 	}
 	msg := *original
-	s.detached.mu.Lock()
-	defer s.detached.mu.Unlock()
+	s.approvals.detached.mu.Lock()
+	defer s.approvals.detached.mu.Unlock()
 	id := strings.TrimPrefix(msg.From, approvalResultFrom)
 	pending, err := s.detachedContinuationPendingLocked(ctx, id, msg.ContinuationDigest, msg.At)
 	if err != nil {

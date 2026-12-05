@@ -151,7 +151,7 @@ func detachedFingerprintDigest(ix proto.Interaction) (string, error) {
 }
 
 func (s *Service) loadDetachedGrantsLocked(ctx context.Context) error {
-	b := &s.detached
+	b := &s.approvals.detached
 	if b.loaded {
 		return nil
 	}
@@ -203,7 +203,7 @@ func (s *Service) putDetachedGrant(ctx context.Context, ix proto.Interaction, r 
 			editedFrom = ix.EditableText
 		}
 	}
-	b := &s.detached
+	b := &s.approvals.detached
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := s.loadDetachedGrantsLocked(ctx); err != nil {
@@ -258,7 +258,7 @@ func (s *Service) consumeDetachedGrant(ctx context.Context, ix proto.Interaction
 	if err != nil {
 		return proto.Resolution{}, false, err
 	}
-	b := &s.detached
+	b := &s.approvals.detached
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := s.loadDetachedGrantsLocked(ctx); err != nil {
@@ -452,7 +452,7 @@ func (s *Service) detachedOriginalReplay(ctx context.Context, ix proto.Interacti
 	if !ix.Resumable {
 		return false, nil
 	}
-	b := &s.detached
+	b := &s.approvals.detached
 	b.mu.Lock()
 	if err := s.loadDetachedGrantsLocked(ctx); err != nil {
 		b.mu.Unlock()
@@ -507,7 +507,7 @@ func detachedGrantMatchesJournal(grant detachedGrant, entry approvalJournalEntry
 }
 
 func (s *Service) revokeDetachedGrant(ctx context.Context, entry approvalJournalEntry) error {
-	b := &s.detached
+	b := &s.approvals.detached
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	id := entry.ID
@@ -558,7 +558,7 @@ func (s *Service) revokeDetachedGrant(ctx context.Context, entry approvalJournal
 }
 
 // detachedContinuationPendingLocked reports whether the exact retry is still
-// available. s.detached.mu is held across the result handoff too, so a matching
+// available. s.approvals.detached.mu is held across the result handoff too, so a matching
 // call either consumes first (and the message becomes a no-retry notice) or the
 // continuation reaches the conversation first. New relays carry the journal's
 // canonical digest; legacy relays use their result timestamp as a conservative
@@ -567,7 +567,7 @@ func (s *Service) detachedContinuationPendingLocked(ctx context.Context, id, dig
 	if err := s.loadDetachedGrantsLocked(ctx); err != nil {
 		return false, err
 	}
-	grant, ok := s.detached.grants[id]
+	grant, ok := s.approvals.detached.grants[id]
 	if !ok || !grant.ExpiresAt.After(time.Now()) {
 		return false, nil
 	}
