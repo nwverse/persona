@@ -175,8 +175,9 @@ class DeviceSettingsState(internal val api: DeviceSettings?, private val unpair:
  * (`setContribution(extension, [POINT], id, on)`), stored on the hub and enforced for every device. The section is
  * shown only when the hub announces [ExtensionNotificationChannels.FEATURE] and the list is non-empty; the model never
  * derives switch state, titles or status words. The toggle is optimistic and reverts with the composed failure
- * message when the hub refuses. A successful list also invokes [onLoaded] so the T16 per-category channel sync runs
- * when Settings opens (the resident connection syncs on connect too).
+ * message when the hub refuses. A successful list also invokes [onLoaded] so the T16 per-category channels are
+ * non-destructively upserted from this one hub's list when Settings opens; deleting `ext.*` channels stays the
+ * exclusive job of the resident all-hub union coordinator (`ExtensionChannelUnionTracker.deletionUnionIfAuthorized`).
  */
 internal data class ExtensionAlertsUiState(
     val categories: List<ExtensionAlertCategory> = emptyList(),
@@ -192,7 +193,7 @@ internal class ExtensionAlertsState(
     private val res: Resources,
     /** The app's paired credential is the owner's full credential; a test or a scoped session can override. */
     private val fullCredentials: () -> Boolean = { true },
-    /** Called after a successful list answer; production wires [ExtensionNotificationChannels.sync]. */
+    /** Called after a successful list answer; production wires [ExtensionNotificationChannels.upsert] (never the deleting `sync`, which the all-hub coordinator owns). */
     private val onLoaded: (suspend (List<ExtensionAlertCategory>) -> Unit)? = null,
 ) {
     private val mutable = MutableStateFlow(ExtensionAlertsUiState())
@@ -211,9 +212,23 @@ internal class ExtensionAlertsState(
         featureAvailable(features) && category.canDisable && fullCredentials() &&
             key(category) !in mutable.value.changing
 
+    /**
+     * The plain-language reason a dimmed row's switch cannot be used, drawn on the row's secondary line after the
+     * extension name (#23289 controller review: a disabled alert must say whether it is required, saving or only
+     * owner-changeable). Returns null when the switch is usable. The feature gate and the page-level busy state are
+     * handled by the section visibility and the row's `enabled` flag; the in-flight word reuses the shared
+     * `settings_saving` string.
+     */
+    fun disabledReason(category: ExtensionAlertCategory): String? = when {
+        key(category) in mutable.value.changing -> res.getString(R.string.settings_saving)
+        !category.canDisable -> res.getString(R.string.settings_extension_alerts_reason_required)
+        !fullCredentials() -> res.getString(R.string.settings_extension_alerts_reason_owner_only)
+        else -> null
+    }
+
     /** Loads the categories once per page open. Behind the feature gate; a missing route or any failure leaves the
      *  list empty so the section hides rather than showing an error row. A null answer is not a successful list and
-     *  does not trigger the channel sync: a failed fetch must never reconcile or delete channels. */
+     *  does not trigger the channel upsert: a failed fetch must never reconcile channels. */
     suspend fun load(features: Set<String>) {
         if (!featureAvailable(features)) {
             mutable.value = ExtensionAlertsUiState()
@@ -225,7 +240,7 @@ internal class ExtensionAlertsState(
             val categories = answer?.categories.orEmpty()
             mutable.update { it.copy(categories = categories, loading = false) }
             if (answer != null) {
-                // Channel sync is best-effort side work: a NotificationManager failure must not hide the switches.
+                // Channel upsert is best-effort side work: a NotificationManager failure must not hide the switches.
                 try { onLoaded?.invoke(categories) }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { }

@@ -23,10 +23,14 @@
     <string name="settings_agent_icon_backdrop_circle">圆形底托</string>
     <string name="settings_agent_engine_badge">托管引擎角标</string>
     <string name="settings_agent_engine_badge_hint">在 Agent 图标右下角显示所属运行环境角标（如 Orca、herdr、Paseo、T3 Code）。</string>
-    <!-- #13402 扩展提醒与自动运行，文案与设计文档第 14 节一致。 -->
+    <!-- #13402 Extension alerts and Automatic runs; the client words follow design section 14, with the locked-row reason added by the #23289 review. -->
     <string name="settings_extension_alerts_title">扩展提醒</string>
     <string name="settings_extension_alerts_footer">关闭后，你的所有设备都不再收到这类提醒。</string>
     <string name="settings_extension_alerts_toggle_failed">无法更改这类提醒：%1$s</string>
+    <!-- Secondary line of an Extension alerts row: the extension name followed by the plain reason the switch is unavailable. -->
+    <string name="settings_extension_alerts_row_subtitle">%1$s · %2$s</string>
+    <string name="settings_extension_alerts_reason_required">这类提醒为必需项，无法关闭</string>
+    <string name="settings_extension_alerts_reason_owner_only">只有所有者可以更改这类提醒</string>
     <string name="settings_ext_schedules_title">自动运行</string>
     <string name="settings_ext_schedules_footer">这些会在 hub 所在的机器上自动运行。要停止某一项，在上方列表中把它关掉。</string>
     <string name="settings_ext_schedule_next">下次：%1$s</string>

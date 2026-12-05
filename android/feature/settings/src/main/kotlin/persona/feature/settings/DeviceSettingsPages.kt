@@ -146,13 +146,16 @@ internal fun NotificationPreferences(
     val resources = LocalResources.current
     val hubFeatures = LocalHubFeatures.current
     // Extension alerts (#13402): one owner-wide mute switch per declared category, gated by the hub feature and a
-    // non-empty list. A successful load also syncs the per-category notification channels (T16).
+    // non-empty list. This page loads ONE selected/paired hub's list, so the hook only UPSERTs that hub's channels
+    // (create/rename/importance, never delete). Deleting absent ext.* channels is reserved for the resident
+    // all-hub union coordinator (ExtensionChannelUnionTracker.deletionUnionIfAuthorized in HubService); calling
+    // sync here with one hub's list could delete another connected hub's channels when Settings opens (#23289).
     val alerts = remember(extensions) {
         ExtensionAlertsState(
             extensions = extensions,
             res = resources,
             onLoaded = { categories ->
-                ExtensionNotificationChannels.sync(context.applicationContext, categories)
+                ExtensionNotificationChannels.upsert(context.applicationContext, categories)
             },
         )
     }
@@ -252,9 +255,12 @@ internal fun NotificationPreferences(
  * Settings › Notifications › Extension alerts (#13402, design sections 9 and 14): the final section, after the
  * hub-wide push grading rows because the mute holds for every device. One [JSwitchRow] per category with the
  * server-localized title and the extension name beneath; the switch is enabled only when the category allows
- * disabling and this device has full owner credentials (plus the per-row in-flight guard). The section renders nothing
- * when the hub lacks `extension_notify_categories` or the loaded list is empty. A refused toggle is reverted by
- * [ExtensionAlertsState] and its composed message is drawn here as a failed inline status above the footer.
+ * disabling and this device has full owner credentials (plus the per-row in-flight guard). When a row is dimmed for
+ * a stable reason — a server-required `can_disable=false` category, a write in flight ("Saving…"), or a scoped
+ * credential — the same secondary line appends the shared localized plain-language reason so owners can tell why the
+ * switch cannot be used (#23289 controller review; the wording is shared with the web and Apple rows). The section
+ * renders nothing when the hub lacks `extension_notify_categories` or the loaded list is empty. A refused toggle is
+ * reverted by [ExtensionAlertsState] and its composed message is drawn here as a failed inline status above the footer.
  */
 private fun LazyListScope.extensionAlertsItems(
     alerts: ExtensionAlertsState,
@@ -274,11 +280,17 @@ private fun LazyListScope.extensionAlertsItems(
             val checked = ui.categories.firstOrNull {
                 it.extension == category.extension && it.id == category.id
             }?.enabled ?: category.enabled
+            val extensionLabel = category.extensionName.ifBlank { category.extension.raw }
+            // Keep the extension name and append the plain reason for a dimmed row; the reason must never ellipsize.
+            val reason = alerts.disabledReason(category)
+            val subtitle = if (reason == null) extensionLabel
+                else stringResource(R.string.settings_extension_alerts_row_subtitle, extensionLabel, reason)
             JSwitchRow(
                 title = category.title.ifBlank { category.id.raw },
                 checked = checked,
                 onCheckedChange = { on -> scope.launch { alerts.toggle(category, on, features) } },
-                subtitle = category.extensionName.ifBlank { category.extension.raw },
+                subtitle = subtitle,
+                subtitleLines = Int.MAX_VALUE,
                 enabled = pageEnabled && alerts.canToggle(category, features),
             )
         }

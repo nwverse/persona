@@ -42,8 +42,9 @@ private fun alertCategory(
 /**
  * T13402-17 / #13402: the Settings › Notifications "Extension alerts" model. The section is hidden without the hub
  * feature, loads the manager's category list behind that gate, flips a category's contribution switch optimistically,
- * and reverts with the failure message when the hub refuses. A successful load also runs the T16 channel-sync hook.
- * Robolectric supplies the module's (Simplified Chinese) string resources for the composed failure message.
+ * and reverts with the failure message when the hub refuses. A successful load also runs the T16 non-destructive
+ * channel-upsert hook (the production page wires `ExtensionNotificationChannels.upsert`; deletion stays with the
+ * all-hub union coordinator). Robolectric supplies the module's string resources for the composed messages.
  */
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [35])
@@ -102,7 +103,7 @@ class ExtensionAlertsStateTest {
         assertFalse(alerts.showsSection(emptySet()))
     }
 
-    @Test fun loadsCategoriesBehindTheFeatureAndRunsTheChannelSyncHook() = runBlocking {
+    @Test fun loadsCategoriesBehindTheFeatureAndRunsTheChannelUpsertHook() = runBlocking {
         val api = FakeAlertsApi()
         val synced = mutableListOf<List<ExtensionAlertCategory>>()
         val alerts = state(api, onLoaded = { synced += it })
@@ -112,14 +113,44 @@ class ExtensionAlertsStateTest {
         assertEquals(2, ui.categories.size)
         assertNull(ui.error)
         assertTrue(alerts.showsSection(feature))
-        // The T16 sync receives exactly the successful list (the production hook calls
-        // ExtensionNotificationChannels.sync with it).
+        // The load hook receives exactly the successful single-hub list. The production page passes it to
+        // ExtensionNotificationChannels.upsert (non-destructive); the sync/delete call site is pinned by
+        // ExtensionAlertsChannelWiringTest and the all-hub coordinator tests.
         assertEquals(ui.categories, synced.single())
         // A category the server marks cannot be disabled (a required/read-only one) has no usable switch.
         val locked = ui.categories.first { it.id.raw == "medication" }
         val mutable = ui.categories.first { it.id.raw == "hydration" }
         assertFalse(alerts.canToggle(locked, feature))
         assertTrue(alerts.canToggle(mutable, feature))
+        // The dimmed required row carries the shared plain-language reason; a usable row carries none.
+        assertEquals(res.getString(R.string.settings_extension_alerts_reason_required), alerts.disabledReason(locked))
+        assertNull(alerts.disabledReason(mutable))
+    }
+
+    @Test fun inFlightRowReasonIsTheSharedSavingWordAndClearsAfterSettlement() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val api = FakeAlertsApi(writeGate = gate)
+        val alerts = state(api)
+        alerts.load(feature)
+        val target = alerts.state.value.categories.first { it.id.raw == "hydration" }
+        val pending = launch { alerts.toggle(target, false, feature) }
+        yield()
+        assertEquals(res.getString(R.string.settings_saving), alerts.disabledReason(target))
+        gate.complete(Unit)
+        pending.join()
+        assertNull(alerts.disabledReason(target))
+    }
+
+    @Test fun scopedCredentialsRowExplainsThatOnlyTheOwnerCanChangeIt() = runBlocking {
+        val api = FakeAlertsApi()
+        val alerts = state(api, fullCredentials = { false })
+        alerts.load(feature)
+        val target = alerts.state.value.categories.first { it.id.raw == "hydration" }
+        assertFalse(alerts.canToggle(target, feature))
+        assertEquals(
+            res.getString(R.string.settings_extension_alerts_reason_owner_only),
+            alerts.disabledReason(target),
+        )
     }
 
     @Test fun optimisticToggleUpdatesAtOnceAndSendsTheContributionPut() = runBlocking {
