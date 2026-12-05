@@ -215,14 +215,18 @@ func TestARefusalHoldsUntilTheNextConnection(t *testing.T) {
 		a(w)
 	}))
 	defer hub.Close()
-	say := func(status int, code string) {
+	say := func(status int, code string, refused ...string) {
 		mu.Lock()
 		defer mu.Unlock()
 		answer = func(w http.ResponseWriter) {
 			if status != 200 {
 				switch { // the hub's auth layer says it is its own refusal
 				case status == 401 && code == "invalid_token":
-					w.Header().Set(extwire.HeaderAuthRefused, extwire.RefusedToken)
+					mark := extwire.RefusedToken
+					if len(refused) > 0 {
+						mark = refused[0]
+					}
+					w.Header().Set(extwire.HeaderAuthRefused, mark)
 				case status == 503 && code == extwire.CodeManagerOffline:
 					w.Header().Set(extwire.HeaderAuthRefused, extwire.RefusedManagerOffline)
 					w.Header().Set("Retry-After", hubRetryAfter)
@@ -257,12 +261,13 @@ func TestARefusalHoldsUntilTheNextConnection(t *testing.T) {
 	}
 
 	for _, c := range []struct {
-		status int
-		code   string
-	}{{401, "invalid_token"}, {503, extwire.CodeManagerOffline}} {
-		say(c.status, c.code)
+		status  int
+		code    string
+		refused string
+	}{{401, "invalid_token", extwire.RefusedManagerOffline}, {503, extwire.CodeManagerOffline, extwire.RefusedManagerOffline}} {
+		say(c.status, c.code, c.refused)
 		base := hitsNow()
-		header, code := expect("the hub refuses", http.StatusServiceUnavailable, base+1)
+		header, code := expect("the away manager's refusal", http.StatusServiceUnavailable, base+1)
 		wantRetryAfter := "5"
 		if c.status == http.StatusServiceUnavailable {
 			wantRetryAfter = hubRetryAfter
@@ -279,13 +284,26 @@ func TestARefusalHoldsUntilTheNextConnection(t *testing.T) {
 	}
 
 	// Past suspendMost, it tries again.
-	say(401, "invalid_token")
+	say(401, "invalid_token", extwire.RefusedManagerOffline)
 	base := hitsNow()
 	expect("refused once more", http.StatusServiceUnavailable, base+1)
 	say(200, "")
 	expect("held", http.StatusServiceUnavailable, base+1)
 	set(func() { now = now.Add(suspendMost) })
 	expect("tried again", 200, base+2)
+
+	// A plain token 401 is terminal (revocation), not a reason to rewrite it as 503. It still starts the hold on this
+	// connection, as the existing manager-lost suites expect.
+	say(401, "invalid_token", extwire.RefusedToken)
+	base = hitsNow()
+	header, code := expect("the token was revoked", http.StatusUnauthorized, base+1)
+	if code != "invalid_token" || header.Get("Retry-After") != "" {
+		t.Fatalf("a terminal token 401 became a retryable error: code %q, Retry-After %q", code, header.Get("Retry-After"))
+	}
+	say(200, "")
+	expect("the terminal refusal still held later requests", http.StatusServiceUnavailable, base+1)
+	set(func() { conn++ })
+	expect("another connection after the terminal refusal", 200, base+2)
 
 	// Another 503, a 403, a 401 of a token that went meanwhile (its extension stopped), or a 401 without the hub's
 	// word hold nothing.
@@ -311,8 +329,23 @@ func TestARefusalHoldsUntilTheNextConnection(t *testing.T) {
 	}
 }
 
-// A 401 refusal that comes back after a reconnect still gets 503, and holds nothing on the new connection.
+// A 401 refusal that comes back after a reconnect holds nothing on the new connection. An away-manager mark gets
+// 503; a plain token refusal (revocation) still passes through as 401.
 func TestARefusalFromBeforeAReconnectHoldsNothing(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		refused    string
+		wantStatus int
+	}{
+		{"away manager", extwire.RefusedManagerOffline, http.StatusServiceUnavailable},
+		{"terminal token", extwire.RefusedToken, http.StatusUnauthorized},
+	} {
+		t.Run(c.name, func(t *testing.T) { testARefusalFromBeforeAReconnect(t, c.refused, c.wantStatus) })
+	}
+}
+
+func testARefusalFromBeforeAReconnect(t *testing.T, refused string, wantStatus int) {
+	t.Helper()
 	var state sync.Mutex
 	conn := 1
 	var mu sync.Mutex
@@ -327,7 +360,7 @@ func TestARefusalFromBeforeAReconnectHoldsNothing(t *testing.T) {
 			state.Lock()
 			conn++
 			state.Unlock()
-			w.Header().Set(extwire.HeaderAuthRefused, extwire.RefusedToken)
+			w.Header().Set(extwire.HeaderAuthRefused, refused)
 			w.WriteHeader(http.StatusUnauthorized)
 		}
 	}))
@@ -341,9 +374,16 @@ func TestARefusalFromBeforeAReconnectHoldsNothing(t *testing.T) {
 	defer relay.Close()
 	res := relayResponse(t, relay.URL, "GET", "")
 	defer res.Body.Close()
-	code, retryAfter := codeOf(res), res.Header.Get("Retry-After")
-	if res.StatusCode != http.StatusServiceUnavailable || code != extwire.CodeManagerOffline || retryAfter != "5" {
-		t.Fatalf("the old connection's refusal: %d, code %q, Retry-After %q", res.StatusCode, code, retryAfter)
+	retryAfter := res.Header.Get("Retry-After")
+	if res.StatusCode != wantStatus {
+		t.Fatalf("the old connection's refusal: %d, want %d", res.StatusCode, wantStatus)
+	}
+	if wantStatus == http.StatusServiceUnavailable {
+		if code := codeOf(res); code != extwire.CodeManagerOffline || retryAfter != "5" {
+			t.Fatalf("the away-manager refusal: code %q, Retry-After %q", code, retryAfter)
+		}
+	} else if retryAfter != "" {
+		t.Fatalf("the terminal token refusal gained Retry-After %q", retryAfter)
 	}
 	if code, _ := relayDo(t, relay.URL, "GET", ""); code != 200 {
 		t.Fatalf("on the new connection: %d (held)", code)
