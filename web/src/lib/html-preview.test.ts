@@ -31,6 +31,10 @@ describe("HTML preview policy", () => {
 
   it("counts references to files beside the page", () => {
     expect(relativeRefs(`<img src="a.png"><link href='style.css'><a href="https://x.dev">x</a><img src="data:image/png;base64,AA"><a href="#top">t</a><script src=//cdn/x.js></script>`)).toBe(2);
+    expect(relativeRefs(`<style>@import "theme.css"; @import url("dark.css"); body{background:url('bg.png')}</style>`)).toBe(3);
+    expect(relativeRefs(`<div style="background-image: url(hero.png)"></div><video poster="cover.jpg" src="https://cdn.example.com/v.mp4"></video>`)).toBe(2);
+    expect(relativeRefs(`<a href="/about">about</a><img src="/logo.png">`)).toBe(0);
+    expect(relativeRefs(`<img src="my photo.png">`)).toBe(1);
   });
 });
 
@@ -45,7 +49,7 @@ describe("files beside the page", () => {
 
   it("rewrites url() and finds @import in style sheets", async () => {
     const { rewriteCssUrls, cssImports } = await import("./html-preview");
-    expect(rewriteCssUrls(`a{background:url('bg.png')} b{src:url(data:x)} c{x:url( "f.woff2" )}`, (u) => (u.startsWith("data:") ? null : `R(${u})`))).toBe(
+    expect(await rewriteCssUrls(`a{background:url('bg.png')} b{src:url(data:x)} c{x:url( "f.woff2" )}`, (u) => (u.startsWith("data:") ? null : `R(${u})`))).toBe(
       `a{background:url("R(bg.png)")} b{src:url(data:x)} c{x:url("R(f.woff2)")}`,
     );
     expect(cssImports(`@import "base.css"; @import url(theme.css); a{}`)).toEqual(["base.css", "theme.css"]);

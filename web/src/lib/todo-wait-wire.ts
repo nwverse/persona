@@ -123,4 +123,199 @@ export interface TodoWait {
    * Title of the child step whose wait rolled up onto this parent to-do; absent when the to-do itself is waiting.
    */
   step?: string;
+  /** Current parked watch, absent for other waits or older peers. */
+  watch?: TodoWaitWatch;
+}
+
+/**
+ * A bound repository ID, or the canonical host and path of an unbound repository.
+ */
+export type TodoRepositoryID = string & { readonly __brand: "TodoRepositoryID" };
+/** A TodoRepositoryID from its raw string. */
+export function todoRepositoryID(raw: string): TodoRepositoryID {
+  return raw as TodoRepositoryID;
+}
+
+/**
+ * One persisted blocker edge.
+ */
+export type TodoBlockerID = string & { readonly __brand: "TodoBlockerID" };
+/** A TodoBlockerID from its raw string. */
+export function todoBlockerID(raw: string): TodoBlockerID {
+  return raw as TodoBlockerID;
+}
+
+/**
+ * The identity selected for the primary wait.
+ */
+export type TodoWaitTargetKind = "pull_request" | "todo" | "blocker" | "external_target";
+export const TODO_WAIT_TARGET_KINDS: readonly TodoWaitTargetKind[] = ["pull_request", "todo", "blocker", "external_target"];
+
+/** A TodoWaitTargetKind this app does not know, kept as it came. */
+export interface UnknownTodoWaitTargetKind {
+  unknown: string;
+}
+
+/** A raw TodoWaitTargetKind: one this app knows, or UnknownTodoWaitTargetKind with the raw value. */
+export function parseTodoWaitTargetKind(raw: string): TodoWaitTargetKind | UnknownTodoWaitTargetKind {
+  const known = TODO_WAIT_TARGET_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownTodoWaitTargetKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * The manager-selected wait with its exact identity. The canonical repo_key and pr_number distinguish equal pull
+ * request numbers in different repositories.
+ */
+export interface TodoPrimaryWait {
+  /** What kind of wait holds the to-do. */
+  kind: TodoWaitKind;
+  /**
+   * Who or what target the to-do waits on (person or reviewer name, PR label, external target, another Agent, linked
+   * to-do title, or run title); absent when none is named.
+   */
+  waiting_on?: string;
+  /** Plain one-line description of what the to-do waits for; absent when kind and waiting_on say it alone. */
+  reason?: string;
+  /** Observable event, check, or follow-up trigger that wakes the to-do; absent when none is recorded. */
+  wake_condition?: string;
+  /**
+   * Absolute RFC 3339 UTC time when the hub or limit is next scheduled to wake the to-do; absent for purely
+   * event-driven waits with no scheduled wake before their deadline.
+   */
+  wake_at?: string;
+  /** Absolute RFC 3339 UTC deadline or fallback check-in time; absent when there is no deadline. */
+  until?: string;
+  /** Absolute RFC 3339 UTC time when the current wait began; absent when unknown. */
+  since?: string;
+  /** Link to the pull request, review, issue, or external source; absent when none. */
+  url?: string;
+  /** Linked to-do ID that this task waits on when kind is todo_handoff; absent otherwise. */
+  handoff_todo_id?: TodoID;
+  /** Sent request details backing a person_reply or merge_review wait; absent otherwise. */
+  contact?: TodoWaitContact;
+  /**
+   * Structured reasons an open PR is still waiting to merge (when kind is pr_merge); absent when none are reported.
+   */
+  pr_blockers?: TodoWaitPRBlocker[];
+  /**
+   * Title of the child step whose wait rolled up onto this parent to-do; absent when the to-do itself is waiting.
+   */
+  step?: string;
+  /** Current parked watch, absent for other waits or older peers. */
+  watch?: TodoWaitWatch;
+  target_kind: TodoWaitTargetKind;
+  repo_id?: TodoRepositoryID;
+  repo_key?: string;
+  pr_number?: number;
+  todo_id?: TodoID;
+  blocker_id?: TodoBlockerID;
+}
+
+export interface TodoWaitWatchResult {
+  exit_code: number;
+  output_hash?: string;
+  summary?: string;
+  matched?: boolean;
+}
+
+export interface TodoWaitWatchObservation {
+  checked_at?: string;
+  result?: TodoWaitWatchResult;
+  failures?: number;
+  hit?: boolean;
+  failure?: TodoWaitWatchFailure;
+}
+
+/**
+ * An admitted watch and its current observation. park_at is the latest review time and must be echoed unchanged to
+ * watch/check and watch/stop; never derive it on a client.
+ */
+export interface TodoWaitWatch {
+  park_at: string;
+  machine: string;
+  command: string;
+  interval_s: number;
+  timeout_s: number;
+  trigger: TodoWaitWatchTrigger;
+  exit_code: number;
+  match?: string;
+  risk: TodoWaitWatchRisk;
+  observation?: TodoWaitWatchObservation;
+  /** The owner stopped checks for this parking round; older hubs omit it. */
+  stopped?: boolean;
+}
+
+export type TodoWaitWatchTrigger = "exit_code" | "changed" | "match";
+export const TODO_WAIT_WATCH_TRIGGERS: readonly TodoWaitWatchTrigger[] = ["exit_code", "changed", "match"];
+
+/** A TodoWaitWatchTrigger this app does not know, kept as it came. */
+export interface UnknownTodoWaitWatchTrigger {
+  unknown: string;
+}
+
+/** A raw TodoWaitWatchTrigger: one this app knows, or UnknownTodoWaitWatchTrigger with the raw value. */
+export function parseTodoWaitWatchTrigger(raw: string): TodoWaitWatchTrigger | UnknownTodoWaitWatchTrigger {
+  const known = TODO_WAIT_WATCH_TRIGGERS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const hook = TodoWaitWireDefects.unknownEnum;
+  if (hook !== null) {
+    hook("TodoWaitWatchTrigger", raw);
+  }
+  const unknown: UnknownTodoWaitWatchTrigger = { unknown: raw };
+  return unknown;
+}
+
+export type TodoWaitWatchRisk = "low" | "high" | "forbidden";
+export const TODO_WAIT_WATCH_RISKS: readonly TodoWaitWatchRisk[] = ["low", "high", "forbidden"];
+
+/** A TodoWaitWatchRisk this app does not know, kept as it came. */
+export interface UnknownTodoWaitWatchRisk {
+  unknown: string;
+}
+
+/** A raw TodoWaitWatchRisk: one this app knows, or UnknownTodoWaitWatchRisk with the raw value. */
+export function parseTodoWaitWatchRisk(raw: string): TodoWaitWatchRisk | UnknownTodoWaitWatchRisk {
+  const known = TODO_WAIT_WATCH_RISKS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const hook = TodoWaitWireDefects.unknownEnum;
+  if (hook !== null) {
+    hook("TodoWaitWatchRisk", raw);
+  }
+  const unknown: UnknownTodoWaitWatchRisk = { unknown: raw };
+  return unknown;
+}
+
+export type TodoWaitWatchFailureCode = "unavailable" | "timeout" | "cancelled" | "invalid_result" | "execution_failed";
+export const TODO_WAIT_WATCH_FAILURE_CODES: readonly TodoWaitWatchFailureCode[] = ["unavailable", "timeout", "cancelled", "invalid_result", "execution_failed"];
+
+/** A TodoWaitWatchFailureCode this app does not know, kept as it came. */
+export interface UnknownTodoWaitWatchFailureCode {
+  unknown: string;
+}
+
+/** A raw TodoWaitWatchFailureCode: one this app knows, or UnknownTodoWaitWatchFailureCode with the raw value. */
+export function parseTodoWaitWatchFailureCode(raw: string): TodoWaitWatchFailureCode | UnknownTodoWaitWatchFailureCode {
+  const known = TODO_WAIT_WATCH_FAILURE_CODES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const hook = TodoWaitWireDefects.unknownEnum;
+  if (hook !== null) {
+    hook("TodoWaitWatchFailureCode", raw);
+  }
+  const unknown: UnknownTodoWaitWatchFailureCode = { unknown: raw };
+  return unknown;
+}
+
+export interface TodoWaitWatchFailure {
+  code: TodoWaitWatchFailureCode;
+  message: string;
 }

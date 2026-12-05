@@ -324,7 +324,7 @@ describe("a to-do's page", () => {
     })]);
     expect(host.querySelector('[data-section="parked"]')?.textContent).toContain("上线新登录页");
     expect(host.querySelector('[data-section="done"]')?.textContent ?? "").not.toContain("上线新登录页");
-    expect(host.querySelector("header")?.textContent).toContain("已搁置 1");
+    expect(host.querySelector("header")?.textContent).toContain("等待外部 1");
     expect(host.querySelector("header")?.textContent).toContain("暂无进展 0");
   });
 
@@ -550,9 +550,12 @@ describe("todos_v2 DecisionRow integration and HeldForBriefing dismissal (#18345
     });
     const panel = host.querySelector<HTMLElement>("[data-testid=todo-ask-panel]")!;
     expect(panel.className).toContain("bg-inset");
-    expect(panel.className).toContain("ring-attention/40");
+    expect(panel.className).toContain("ring-status-needs/40");
     const row = panel.querySelector<HTMLElement>("[data-decision-row=irreversible]")!;
     expect(row.querySelector('[data-decision-question]')?.textContent).toBe(richAsk.question);
+    // the background is under Details (#23243)
+    expect(row.querySelector('[data-decision-background]')).toBeNull();
+    act(() => row.querySelector<HTMLButtonElement>('[data-testid="decision-expand"]')!.click());
     expect(row.querySelector('[data-decision-background]')?.textContent).toBe(richAsk.background);
     expect(row.querySelector('[data-decision-cost]')?.textContent).toContain(richAsk.cost_of_waiting!);
     expect(row.querySelector('[data-decision-default="never"]')).not.toBeNull();
@@ -675,6 +678,7 @@ describe("todos_v2 DecisionRow integration and HeldForBriefing dismissal (#18345
 
     expect(host.querySelectorAll('[data-for-briefing="caption"]')).toHaveLength(1);
 
+    act(() => host.querySelector<HTMLButtonElement>("[data-decision-write]")!.click()); // opens on request (#23364)
     const textarea = host.querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
     expect(textarea).not.toBeNull();
     act(() => {
@@ -699,6 +703,7 @@ describe("todos_v2 DecisionRow integration and HeldForBriefing dismissal (#18345
     const row = host.querySelector<HTMLElement>("[data-decision-row]")!;
     expect(row.querySelector("[data-decision-option]")).toBeNull();
     expect(row.querySelector("div.overflow-hidden")).toBeNull();
+    act(() => row.querySelector<HTMLButtonElement>("[data-decision-write]")!.click()); // opens on request (#23364)
     const textarea = row.querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
     expect(textarea).not.toBeNull();
     expect(textarea.placeholder).toBe(t("assistant-decisionrow.reply_placeholder"));

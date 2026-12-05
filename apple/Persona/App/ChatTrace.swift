@@ -114,13 +114,6 @@ final class ChatTrace {
         }
     }
 
-    private static func seqOf(_ row: ChatRow) -> String {
-        switch row {
-        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .recap(let i): "\(i.seq)"
-        case .tools: "tools"
-        }
-    }
-
     private static func kindCode(_ item: Item) -> String {
         switch item.kind {
         case .text: item.role == "user" ? "u" : "a"

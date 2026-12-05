@@ -92,16 +92,9 @@ type askTodoBook struct {
 	making sync.Mutex
 }
 
-// askTodoPrefix starts the id of every to-do a question became.
-const askTodoPrefix = "todo_ask_"
-
-// askTodoID is the id of the to-do card ix becomes.
-func askTodoID(ix proto.Interaction) string {
-	return askTodoPrefix + strings.TrimPrefix(ix.ID, "ix_")
-}
-
-// isAskTodo: to-do id came from a question.
-func isAskTodo(id string) bool { return strings.HasPrefix(id, askTodoPrefix) }
+const askTodoPrefix = "todo_ask_"           // prefix of every to-do a question became; the lifecycle package owns the same convention
+func askTodoID(ix proto.Interaction) string { return askTodoPrefix + strings.TrimPrefix(ix.ID, "ix_") }
+func isAskTodo(id string) bool              { return strings.HasPrefix(id, askTodoPrefix) }
 
 // askExpiredResolution: r, the end of ask_user ix, is its card expiring unanswered. The manager says so
 // (proto.DismissedExpired, askOnPhone); a hub that keeps the cards itself sends a bare dismiss, which counts once the
@@ -163,7 +156,7 @@ func (s *Service) questionTodo(ctx context.Context, ix proto.Interaction, notes 
 		return t, nil
 	}
 	title := clip(oneLine(questions[0]), askTitleRunes)
-	t, err := s.newTodoAs(ctx, id, title, notes, "", "", false) // no origin: it is no task
+	t, err := s.insertTodo(ctx, db.TodoRow{ID: id, Title: title, Notes: notes, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), LifecycleProtected: ix.OutwardWrite || ix.DecisionClass == proto.DecisionIrreversible || ix.DecisionClass == proto.DecisionOutward || rec.CardSource == cardDecisionIrreversible || rec.CardSource == cardDecisionOutward || !rec.Deadline.IsZero() && !rec.Reversible}) // no origin: it is no task
 	var pg *pgconn.PgError
 	if errors.As(err, &pg) && pg.Code == "23505" { // another assistant on the store made it a moment ago
 		return Todo{ID: id, Title: title}, nil
@@ -335,6 +328,7 @@ func (s *Service) claimAskTodoChecked(ctx context.Context, id string, answered, 
 		return askTodo{}, false, err
 	}
 	s.snapshotStale() // the turn the answer starts must not read "still waiting for the user's call"
+	s.directionTreeSoon()
 	return prev, true, nil
 }
 
@@ -351,6 +345,7 @@ func (s *Service) settleAskClaim(ctx context.Context, id string, sent bool) {
 		if err := s.saveAskTodosLocked(ctx); err != nil {
 			s.logf("ask_user to-do %s: save: %v", id, err)
 		}
+		s.directionTreeSoon()
 	}
 }
 
@@ -412,19 +407,26 @@ func (s *Service) tellAsker(ctx context.Context, a askTodo, title, text string) 
 // no to-do to name (ask_later.go; a.TodoID is then its card's id). owner: text is the answer the owner just gave on
 // that card, which their presence in the conversation does not hold (relayMsg.Owner).
 func (s *Service) relayToAsker(ctx context.Context, a askTodo, from, text string, owner bool) error {
+	return s.relayToAskerMsg(ctx, a, relayMsg{From: a.TodoID, FromTitle: from, Tool: askAnswerTool, Text: text, At: time.Now().UTC(), Owner: owner})
+}
+
+func (s *Service) relayToAskerMsg(ctx context.Context, a askTodo, msg relayMsg) error {
 	machine, to, err := s.askTarget(ctx, a)
 	if err != nil {
 		return err
 	}
-	msg := relayMsg{From: a.TodoID, FromTitle: from, Tool: askAnswerTool, Text: text, At: time.Now().UTC(), Owner: owner}
 	c, ok := s.session(ctx, machine, to)
 	if !ok || c.Status == proto.StatusWorking || c.Starting || s.relayWaits(to, msg) {
 		if s.queueRelay(to, msg) == 0 {
 			return errors.New("the relay queue can't be read")
 		}
 		s.publish(ctx) // shown waiting above the composer
-		if ok && c.Status != proto.StatusWorking && !c.Starting {
-			s.drainRelays(machine, []proto.Session{c})
+		if ok {
+			if c.Status != proto.StatusWorking && !c.Starting {
+				s.drainRelays(machine, []proto.Session{c})
+			} else {
+				s.drainIfIdle(ctx, machine, to)
+			}
 		}
 		return nil
 	}
@@ -437,6 +439,7 @@ func (s *Service) relayToAsker(ctx context.Context, a askTodo, from, text string
 		}
 		s.logf("ask_user %s: %v; queued", a.TodoID, err)
 		s.publish(ctx)
+		s.scheduleQueuedRetry(machine, to, err)
 	}
 	return nil
 }

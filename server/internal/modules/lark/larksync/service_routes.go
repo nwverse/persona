@@ -81,6 +81,7 @@ type bindingView struct {
 // directly or via a verified equivalent read-only scope (larksyncwire.MissingScopes); when health is
 // HealthScopeMissing, any required scope named in LastError (directly or via a legacy equivalent scope) is
 // included too (covering legacy tokens without recorded GrantedScopes or scopes revoked after issuance).
+// SkippedScopes (one kind of document refused while the rest synced) are included whatever the health.
 // Unauthorized bindings and healthy legacy bindings without recorded GrantedScopes return nil to avoid false positives.
 func bindingMissingScopes(tier string, b syncBinding, health string) []string {
 	if !b.authorized() {
@@ -96,6 +97,9 @@ func bindingMissingScopes(tier string, b syncBinding, health string) []string {
 		for _, s := range larksyncwire.MissingScopesFromError(tier, b.LastError, b.GrantedScopes) {
 			missingSet[s] = true
 		}
+	}
+	for _, s := range b.SkippedScopes {
+		missingSet[s] = true
 	}
 	if len(missingSet) == 0 {
 		return nil
@@ -404,11 +408,13 @@ func (s *Service) Routes(api *http.ServeMux) {
 			return
 		}
 		var dropped []string
-		if _, err := s.change(r.Context(), func(st *syncState) error {
+		var cancels []context.CancelFunc
+		if _, err := s.changeAnd(r.Context(), func(st *syncState) error {
 			if st.bot(bot) == nil {
 				return errNoBot
 			}
 			st.bots = slices.DeleteFunc(st.bots, func(b syncBot) bool { return b.BotID == bot })
+			dropped = dropped[:0]
 			st.bindings = slices.DeleteFunc(st.bindings, func(b syncBinding) bool {
 				if b.BotID == bot && !b.pending() {
 					dropped = append(dropped, b.Key)
@@ -416,9 +422,14 @@ func (s *Service) Routes(api *http.ServeMux) {
 				return b.BotID == bot
 			})
 			return nil
+		}, func() {
+			cancels = s.markRevokedLocked(dropped...)
 		}); err != nil {
 			writeSyncErr(w, r, err)
 			return
+		}
+		for _, cancel := range cancels {
+			cancel()
 		}
 		s.forget(r.Context(), dropped...)
 		s.host.Audit(r.Context(), auditRevoke, map[string]any{"bot_id": bot})
@@ -517,15 +528,21 @@ func (s *Service) Routes(api *http.ServeMux) {
 			return
 		}
 		key := r.PathValue("key")
-		if _, err := s.change(r.Context(), func(st *syncState) error {
+		var cancels []context.CancelFunc
+		if _, err := s.changeAnd(r.Context(), func(st *syncState) error {
 			if b := st.binding(key); b == nil || b.pending() {
 				return errNoBinding
 			}
 			st.bindings = slices.DeleteFunc(st.bindings, func(b syncBinding) bool { return b.Key == key })
 			return nil
+		}, func() {
+			cancels = s.markRevokedLocked(key)
 		}); err != nil {
 			writeSyncErr(w, r, err)
 			return
+		}
+		for _, cancel := range cancels {
+			cancel()
 		}
 		s.forget(r.Context(), key)
 		s.host.Audit(r.Context(), auditRevoke, map[string]any{"binding": key})
@@ -558,17 +575,15 @@ func (s *Service) Routes(api *http.ServeMux) {
 	})
 }
 
-// forget drops what the sync kept for removed bindings: their cursors and runtimes. What they read stays
-// in the knowledge base.
+// forget drops what the sync kept for removed bindings: their pending cursor deletion and, once idle, their runtimes.
+// What they already read stays in the knowledge base.
 func (s *Service) forget(ctx context.Context, keys ...string) {
-	store := s.host.SyncStore()
 	for _, k := range keys {
-		if store != nil {
-			if err := store.DeleteLarkSyncCursors(context.WithoutCancel(ctx), k); err != nil {
-				s.host.Logf("lark sync: %s: drop cursors: %v", k, err)
-			}
-		}
-		s.dropRuntime(k)
+		rt := s.runtime(k)
+		rt.commitMu.Lock()
+		s.flushPendingCursorDelete(ctx, k, rt)
+		rt.commitMu.Unlock()
+		s.tryDropRuntime(k, rt)
 	}
 }
 

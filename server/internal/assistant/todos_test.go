@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -6,9 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
-	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,157 +15,12 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The todos (todos.go, todo_decisions.go, todo_sessions.go) as the apps reach them: their routes as the hub relays
 // them, the machines' session lists as sessions.changed, what the hub shows as the snapshot's report.
-
-// todoTestDB is a clean database for the tests that need Postgres; they skip without one.
-func todoTestDB(t testing.TB) *db.DB {
-	t.Helper()
-	url := os.Getenv("PERSONA_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PERSONA_TEST_DATABASE_URL not set (scripts/test/test-server.sh runs this on the hub machine)")
-	}
-	database, err := db.Open(context.Background(), url, db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(database.Close)
-	database.UseTodoState(statestore.Machine{})
-	if err := database.TruncateForTest(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	limitTestPool(t, database)
-	return database
-}
-
-// todoEnv is the assistant on a fake hub, with st as its store (nil: in memory).
-type todoEnv struct {
-	t *testing.T
-	s *Service
-	f *fakeHub
-}
-
-func newTodoEnv(t *testing.T, st Store) *todoEnv {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	s := newStorelessService(t, f)
-	if st != nil {
-		s = newServiceOn(t, f, st)
-	}
-	return &todoEnv{t: t, s: s, f: f}
-}
-
-// todoStores runs body in memory and, when there is a test database, on it.
-func todoStores(t *testing.T, body func(t *testing.T, e *todoEnv, database *db.DB)) {
-	t.Run("memory", func(t *testing.T) { body(t, newTodoEnv(t, nil), nil) })
-	t.Run("store", func(t *testing.T) {
-		database := todoTestDB(t)
-		body(t, newTodoEnv(t, database), database)
-	})
-}
-
-// do is an app's request as the hub relays it, from a device with role ("" a full one).
-func (e *todoEnv) doAs(role, method, path, body string) *httptest.ResponseRecorder {
-	return e.doAsContext(context.Background(), role, method, path, body)
-}
-
-func (e *todoEnv) doAsContext(ctx context.Context, role, method, path, body string) *httptest.ResponseRecorder {
-	r := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(body))
-	if role != "" {
-		r.Header.Set(RoleHeader, role)
-	}
-	w := httptest.NewRecorder()
-	e.s.ServeHTTP(w, r)
-	return w
-}
-
-func (e *todoEnv) do(method, path, body string) *httptest.ResponseRecorder {
-	return e.doAs("", method, path, body)
-}
-
-// must is do, failing the test on anything but 200.
-func (e *todoEnv) must(method, path, body string) *httptest.ResponseRecorder {
-	e.t.Helper()
-	w := e.do(method, path, body)
-	if w.Code != http.StatusOK {
-		e.t.Fatalf("%s %s: %d %s", method, path, w.Code, w.Body)
-	}
-	return w
-}
-
-// create makes a todo by hand.
-func (e *todoEnv) create(title string) Todo {
-	e.t.Helper()
-	var res struct{ Todo Todo }
-	_ = json.Unmarshal(e.must("POST", "/api/v1/todos", `{"title":"`+title+`"}`).Body.Bytes(), &res)
-	return res.Todo
-}
-
-// list is GET /api/v1/todos.
-func (e *todoEnv) list() []Todo {
-	e.t.Helper()
-	var res struct{ Todos []Todo }
-	_ = json.Unmarshal(e.must("GET", "/api/v1/todos", "").Body.Bytes(), &res)
-	return res.Todos
-}
-
-// get is todo id as the apps get it (nil when it is not listed).
-func (e *todoEnv) get(id string) *Todo {
-	for _, t := range e.list() {
-		if t.ID == id {
-			return &t
-		}
-	}
-	return nil
-}
-
-// sessions is machine's node sending its list (sessions.changed).
-func (e *todoEnv) sessions(machine string, list ...proto.Session) {
-	copied := make([]proto.Session, len(list))
-	for i, s := range list {
-		s.MachineID = machine
-		copied[i] = s
-	}
-	e.f.setSessions(machine, copied...)
-	e.s.SessionsChanged(context.Background(), DeviceSessions{MachineID: machine, Sessions: copied})
-	// The conversations' spaces it noted are in the store (conversation_space.go), as a while after a list.
-	waitFor(e.t, "the listed conversations' spaces written", e.s.listedSpacesWritten)
-}
-
-// todoOf is the todo the agent works for, as the hub is told (the report: what its session list shows); "" for none.
-func (e *todoEnv) todoOf(machine, sid string) string {
-	for _, l := range e.s.todoReport(context.Background()).Links {
-		if l.MachineID == machine && l.SessionID == sid {
-			return l.TodoID
-		}
-	}
-	return ""
-}
-
-// reload reads the todos from the store again (a restart).
-func reloadTodos(t *testing.T, s *Service) {
-	t.Helper()
-	s.todos.mu.Lock()
-	s.todos.loaded = false
-	s.todos.mu.Unlock()
-	if err := s.ensureTodosLoaded(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func agentOf(t Todo, sid string) *TodoAgent {
-	for i := range t.Agents {
-		if t.Agents[i].SessionID == sid {
-			return &t.Agents[i]
-		}
-	}
-	return nil
-}
 
 func TestTodosCRUDAndPatch(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
@@ -296,6 +150,58 @@ func TestTodoSnapshotAsyncUpdateAndDedupe(t *testing.T) {
 	agents, err := database.ListAllTodoAgents(context.Background())
 	if err != nil || len(agents) != 1 || agents[0].Title != "新 Agent 标题" || agents[0].StartError != "start failed reason" {
 		t.Fatalf("stored: %+v %v", agents, err)
+	}
+}
+
+// A working agent's terminal title turns its status mark several times a second. The frames are one title: the link
+// is written once, with the title without its mark, and the lists that follow neither write nor push the to-dos.
+func TestTodoSnapshotIgnoresTitleStatusMarks(t *testing.T) {
+	database := todoTestDB(t)
+	cStore := &countingStore{DB: database}
+	e := newTodoEnv(t, cStore)
+	e.f.setSessions("macbook", proto.Session{SessionID: "s1", Title: "Claude Code", Cwd: "/code", Agent: "claude"})
+	todo := e.create("Spinner")
+	e.must("PUT", "/api/v1/todos/"+todo.ID+"/agents/macbook/s1", "")
+	todosTold(t, e.s) // the link's own event is out
+	linked := todosSent(e)
+	e.sessions("macbook", proto.Session{SessionID: "s1", Title: "◐ Fix the build", Cwd: "/code", Agent: "claude"})
+	waitFor(t, "the title", func() bool {
+		a := agentOf(*e.get(todo.ID), "s1")
+		return a != nil && a.Title == "Fix the build"
+	})
+	waitFor(t, "the first write", func() bool { return cStore.snapshotCalls.Load() == 1 })
+	waitFor(t, "the first write's event", func() bool { return todosSent(e) > linked })
+	todosTold(t, e.s)
+	before := todosSent(e)
+	for _, frame := range []string{"◓ Fix the build", "◑ Fix the build", "◒ Fix the build", "⠋ Fix the build", "✳ Fix the build", "Fix the build"} {
+		e.sessions("macbook", proto.Session{SessionID: "s1", Title: frame, Cwd: "/code", Agent: "claude"})
+	}
+	// A session list decides at once whether a link's snapshot needs writing: a write it scheduled is either still
+	// marked syncing or has already reached the store, so nothing scheduled can be missed here.
+	e.s.todos.mu.Lock()
+	syncing := len(e.s.todos.snapshotSyncing)
+	e.s.todos.mu.Unlock()
+	if calls := cStore.snapshotCalls.Load(); calls != 1 || syncing != 0 {
+		t.Fatalf("%d title writes (%d under way) for one title's animation frames, want 1", calls, syncing)
+	}
+	todosTold(t, e.s) // any event the frames armed goes out before it is counted
+	if after := todosSent(e); after != before {
+		t.Fatalf("animation frames pushed %d to-do events, want none", after-before)
+	}
+	agents, err := database.ListAllTodoAgents(context.Background())
+	if err != nil || len(agents) != 1 || agents[0].Title != "Fix the build" {
+		t.Fatalf("stored: %+v %v", agents, err)
+	}
+}
+
+func TestTodoAgentTitleDropsStatusMark(t *testing.T) {
+	for in, want := range map[string]string{
+		"◐ Claude Code": "Claude Code", "⠙ fix": "fix", "✳ waiting": "waiting", " ◑  spaced ": "spaced",
+		"Claude Code": "Claude Code", "a fix": "a fix", "1 step": "1 step", "中 文": "中 文", "◐": "◐", "": "",
+	} {
+		if got := todoAgentTitle(in); got != want {
+			t.Errorf("todoAgentTitle(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
@@ -1027,22 +933,5 @@ func TestDelayedDoneCreationStoreKeepsManualChoice(t *testing.T) {
 	got := todoNow(s, "t_done")
 	if got.DoneAt == nil || len(got.Agents) != 1 || got.Agents[0].SessionID != "s_exact" {
 		t.Fatalf("done creation after the guarded store write = %+v", got)
-	}
-}
-
-// limitTestPool caps database's pool at PERSONA_TEST_DB_MAX_CONNS connections when it is set (#18578): with 1, any
-// path that holds a transaction across a node call or re-enters the store fails at once instead of only under load.
-func limitTestPool(t testing.TB, database *db.DB) {
-	t.Helper()
-	raw := os.Getenv("PERSONA_TEST_DB_MAX_CONNS")
-	if raw == "" {
-		return
-	}
-	n, err := strconv.Atoi(raw)
-	if err != nil || n < 1 {
-		t.Fatalf("PERSONA_TEST_DB_MAX_CONNS=%q", raw)
-	}
-	if err := database.LimitPoolForTest(context.Background(), int32(n)); err != nil {
-		t.Fatal(err)
 	}
 }

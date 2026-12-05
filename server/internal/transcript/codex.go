@@ -370,12 +370,28 @@ func parseCodexLine(seq int, line []byte, meta *Meta) []proto.Item {
 		return nil
 	case "token_count":
 		if p.Info != nil {
-			meta.ContextTokens, meta.OutputTokens = int(p.Info.Last.Input), int(p.Info.Total.Output)
+			meta.OutputTokens = int(p.Info.Total.Output)
 			if p.Info.ModelContextWindow > 0 {
 				meta.ContextWindow = p.Info.ModelContextWindow
 			}
-			meta.codexRequest(p.Info.Total.Total, p.Info.Last)
+			newRequest := meta.codexRequest(p.Info.Total.Total, p.Info.Last)
+			tokens := int(p.Info.Last.Input)
+			if newRequest && tokens > 0 && PlausibleContext(tokens, int64(meta.ContextWindow)) {
+				meta.ContextTokens, meta.ContextCompacted = tokens, false
+				meta.ContextAt = l.Timestamp
+				meta.CodexContextTotal = p.Info.Total.Total
+			} else if p.Info.Total.Total <= 0 {
+				// Preserve older records' context, without claiming a request time.
+				meta.ContextTokens = tokens
+				meta.ContextAt, meta.CodexContextTotal = time.Time{}, 0
+			} else if !meta.ContextCompacted && meta.CodexContextTotal == 0 {
+				// A window seed can report tokens without proving a new request.
+				meta.ContextTokens = tokens
+				meta.ContextAt = time.Time{}
+			}
+
 		}
+
 		if p.RateLimits != nil { // none: the provider gave none this time, the last ones stand
 			if until, ok := p.RateLimits.fullUntil(); ok {
 				meta.codexLimitFull = until
@@ -434,7 +450,7 @@ func parseCodexLine(seq int, line []byte, meta *Meta) []proto.Item {
 	case "thread_goal_updated":
 		return meta.codexGoalUpdated(p.Goal, l.Timestamp, func() proto.Item { return mk(0, "", "system", proto.KindNotice) })
 	case "context_compacted", "compacted":
-		meta.ContextTokens, meta.ContextCompacted = 0, true
+		meta.ContextTokens, meta.ContextCompacted, meta.ContextAt = 0, true, time.Time{}
 		meta.ContextStats.ResetCompacted()
 		return nil
 	case "item_completed":
@@ -533,6 +549,11 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 	}
 	switch it.Type {
 	case "UserMessage":
+		sameTurn := turnID == "" || meta.codexTurnID == "" || turnID == meta.codexTurnID
+		if !sameTurn && meta.TurnOpen {
+			meta.codexTurnID, meta.codexUserID = turnID, ""
+		}
+		midTurn := meta.TurnOpen && meta.codexUserID != "" && sameTurn
 		var parts, images []string
 		for _, c := range it.Content {
 			switch {
@@ -549,6 +570,7 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 				u := mk(0, it.ID, "user", proto.KindText)
 				u.Source = &proto.MessageSource{Kind: proto.SourceScheduledTask}
 				u.Text = clip(prompt)
+				u.Queued = midTurn
 				if meta.codexUserID == "" {
 					meta.codexUserID = u.ID
 				}
@@ -572,6 +594,13 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 			if len(images) > 0 {
 				meta.ContextStats.ConversationBytes += int64(len(images)) * imageTokenBytesEstimate
 			}
+			if midTurn {
+				for i := range items {
+					if items[i].Role == "user" {
+						items[i].Queued = true
+					}
+				}
+			}
 			if meta.codexUserID == "" && len(items) > 0 { // it started the turn: its notices woke the agent
 				markWake(items)
 				meta.codexUserID = items[0].ID
@@ -590,6 +619,7 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 			meta.ContextStats.ConversationBytes += int64(len(images)) * imageTokenBytesEstimate
 		}
 		u := mk(0, it.ID, "user", proto.KindText)
+		u.Queued = midTurn
 		clipUserText(&u, fullText)
 		if visibleParts == 1 {
 			u.QuestionReplies = quoted
@@ -729,7 +759,7 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 		return codexCollabCall(meta, mk, it)
 	case "ContextCompaction":
 		meta.Compactions++
-		meta.ContextTokens, meta.ContextCompacted = 0, true
+		meta.ContextTokens, meta.ContextCompacted, meta.ContextAt = 0, true, time.Time{}
 		meta.ContextStats.ResetCompacted()
 		n := mk(0, it.ID, "system", proto.KindNotice)
 		n.Text = CompactedNotice
@@ -899,7 +929,7 @@ func codexUserPart(s string) (string, []proto.QuestionReply) {
 	s = StripInterject(s)
 	s = codexAmbientRe.ReplaceAllString(s, "")
 	s = dropTagged(ViewErrorsRe, "<persona-view-errors", s)
-	s = strings.TrimSpace(legacyLarkAgent(strings.TrimSpace(ContextRe.ReplaceAllString(s, ""))))
+	s = strings.TrimSpace(legacyLarkAgent(strings.TrimSpace(StripSnapshot(s))))
 	var quotes []proto.QuestionReply
 	text := CodexReplyRe.ReplaceAllStringFunc(s, func(block string) string {
 		replies := codexReplies(CodexReplyRe.FindStringSubmatch(block)[1])

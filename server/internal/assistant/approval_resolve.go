@@ -33,6 +33,9 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 	if !editedAnswerAllowed(p.ix, r) {
 		return errInvalidEditedAnswer
 	}
+	if err := validateSenderSelection(p.ix, r); err != nil {
+		return err
+	}
 	for _, f := range p.ix.Fields {
 		if r.Allow != nil && *r.Allow && !f.Optional && strings.TrimSpace(r.Values[f.Key]) == "" {
 			return i18n.Err("hub-hub.fill_in", i18n.Args{"field": f.Label})
@@ -42,6 +45,10 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 	r = honest(p.ix, r)
 
 	s.fleet.mu.Lock()
+	if p.handedToOwner && r.AnsweredBy == proto.AnsweredByAssistant {
+		s.fleet.mu.Unlock()
+		return errCardHandedToOwner
+	}
 	if !expected.matches(p.ix) {
 		s.fleet.mu.Unlock()
 		return fmt.Errorf("interaction %s is %w", p.ix.ID, errNotPending)
@@ -79,12 +86,7 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 	a.terminal = true
 	clarified := a.clarified
 	caller := a.caller
-	if a.decisionTimer != nil {
-		a.decisionTimer.Stop()
-	}
-	if a.pauseTimer != nil {
-		a.pauseTimer.Stop()
-	}
+	stopPreparedTimersLocked(a)
 	s.fleet.mu.Unlock()
 
 	status := endStatus(r)
@@ -98,6 +100,7 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 		if note := sanitizeOwnerDenyNote(r.Message); note != "" {
 			text += " Owner note: " + note
 		}
+		s.finishPreparedApprovalStore(ctx, p.ix, a.durable, db.PreparedApprovalDenied)
 	case r.UserAllowed():
 		a.reportStatus = "resolved"
 		applyCtx := ctx
@@ -112,10 +115,17 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 				a.reportStatus = "cancelled"
 				r = proto.Resolution{Dismiss: true, Reason: "caller_gone"}
 				text = fmt.Sprintf("The change was approved after its caller stopped waiting: nothing changed (%v).", err)
+				s.finishPreparedApprovalStore(ctx, p.ix, a.durable, db.PreparedApprovalCancelled)
 				break
 			}
 		}
-		if clarified {
+		if a.durable != nil && (a.durable.Private() || p.ix.Private) && r.Remembered {
+			applyErr = fmt.Errorf("%w: private approval requires a fresh owner decision", approvalops.ErrNotApplied)
+		}
+		if applyErr == nil && a.durable != nil {
+			applyErr = s.claimPreparedApprovalExecution(ctx, p.ix, a.durable)
+		}
+		if applyErr == nil && clarified {
 			if err := s.approvalJournalApplying(ctx, p.ix); err != nil {
 				if errors.Is(err, errApprovalExecutionUncertain) {
 					// The earlier apply may already have executed. Preserve its honest
@@ -138,22 +148,30 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 			r = proto.Resolution{Dismiss: true, Reason: "stale"}
 			text = fmt.Sprintf("The setting or resource changed after this card was prepared. Nothing was applied; a fresh approval card is required. (%v)", applyErr)
 			applyErr = nil
+			s.finishPreparedApprovalStore(ctx, p.ix, a.durable, db.PreparedApprovalCancelled)
 		} else if errors.Is(applyErr, approvalops.ErrNotApplied) {
 			status = "cancelled"
 			a.reportStatus = "cancelled"
 			r = proto.Resolution{Dismiss: true, Reason: "not_applied"}
 			text = fmt.Sprintf("The approved change was not started: %v. Nothing was applied; correct the request or ask for a fresh approval before retrying.", applyErr)
 			applyErr = nil
+			s.finishPreparedApprovalStore(ctx, p.ix, a.durable, db.PreparedApprovalCancelled)
 		} else if applyErr != nil {
 			status = "failed"
 			a.reportStatus = "failed"
 			text = fmt.Sprintf("The owner allowed the change, but its execution outcome is uncertain: %v. Check the current state before retrying; do not assume it applied or that nothing changed.", applyErr)
+			s.finishPreparedApprovalStore(ctx, p.ix, a.durable, db.PreparedApprovalFailed)
+		} else {
+			s.finishPreparedApprovalStore(ctx, p.ix, a.durable, db.PreparedApprovalCompleted)
 		}
 	case r.Allow != nil:
 		// An assistant/supervisor-attributed Allow is neither an owner Allow nor
 		// an owner Deny. It ends without executing the retained operation.
 		a.reportStatus = "cancelled"
 		text = cmpOr(a.op.Unanswered, "The approval ended without a fresh owner Allow; nothing changed.")
+		s.finishPreparedApprovalStore(ctx, p.ix, a.durable, db.PreparedApprovalCancelled)
+	default:
+		s.finishPreparedApprovalStore(ctx, p.ix, a.durable, db.PreparedApprovalCancelled)
 	}
 
 	s.fleet.mu.Lock()
@@ -241,12 +259,7 @@ func (s *Service) endPreparedIfBy(p *pending, status, text string, guard func(*p
 		a.terminal = true
 		p.claimed = true
 		p.expired = status == "expired"
-		if a.decisionTimer != nil {
-			a.decisionTimer.Stop()
-		}
-		if a.pauseTimer != nil {
-			a.pauseTimer.Stop()
-		}
+		stopPreparedTimersLocked(a)
 		r := proto.Resolution{Dismiss: true}
 		a.result = r
 		p.resolution = &r
@@ -290,6 +303,9 @@ func (s *Service) finishPrepared(p *pending, status string) error {
 	if a.op.Discard != nil {
 		go a.op.Discard(context.Background(), journalStatus)
 	}
+	if a.durable != nil {
+		s.finishPreparedApprovalStore(context.Background(), p.ix, a.durable, durableTerminalState(journalStatus))
+	}
 	var kept *proto.Resolution
 	if status != "expired" {
 		told := redacted(p.ix, r)
@@ -315,6 +331,7 @@ func (s *Service) finishPrepared(p *pending, status string) error {
 	}
 	if kept != nil {
 		s.channelsEnded(p.ix, kept)
+		s.cardBurstTracker().OnResolved(s.cardBurstScope(context.Background(), p.ix), p.ix, *kept, status)
 		s.interactionResolvedSoon(context.Background(), InteractionResolved{Interaction: p.ix, Resolution: *kept, Status: status})
 	}
 	if p.resolved != nil {

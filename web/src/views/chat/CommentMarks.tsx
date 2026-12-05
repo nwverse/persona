@@ -2,18 +2,23 @@
 // the selection (pressing C focuses it immediately); Enter or ✓ saves (empty note allowed), Esc cancels. Saved comments
 // stay lit in the transcript with a numbered pin beside them; clicking a pin reopens the same floating bar anchored at
 // that pin to edit or delete in place without jumping focus down to the bottom composer.
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
+import { credentialOwner, getToken, subscribeCredentialOwner } from "../../lib/api";
 import { anchorOf, jumpToComment, onJumpToComment, rangeFor, readElementBounds, sameBounds } from "../../lib/comment-marks";
 import { textQuote, type TextAnchor } from "../../lib/comments";
-import { addQuote, cancelNote, removeQuote, setCommentImages, setNote, useQuotes, type CommentImage, type CommentImagePicker } from "../../lib/drafts";
+import { addQuote, cancelNote, getQuotes, removeQuote, setCommentImages, setNote, useQuotes, type CommentImage, type CommentImagePicker } from "../../lib/drafts";
+import { focusComposer } from "../../lib/card-keys";
+import { useLinkManager, useShownManager } from "../../lib/manager-choice";
+import { modelPurpose } from "../../lib/model-config";
 import { focusKind } from "../../lib/shortcuts";
+import { hasFinePointer } from "../../lib/viewport";
 import { cx } from "../../ui/atoms";
 import { scrollBehavior } from "../../ui/stream/motion";
 import type { CommentBarAnchor, CommentBarBounds } from "./CommentBar";
 import { CommentBarOverlay, preloadCommentBar } from "./CommentBarOverlay";
 import { NumberDot } from "./CommentCard";
 import { useChatActions } from "./chat-actions";
-import { t } from "../../i18n";
+import { currentLanguage, t } from "../../i18n";
 import { composing } from "../../lib/send-history";
 
 interface Box {
@@ -45,6 +50,7 @@ interface HighlightBucket {
 
 const DOT = 16;
 const FLASH_MS = 1400;
+const MAX_TRANSLATION_RUNES = 32_000; // POST /translate/message counts Unicode code points.
 const HIGHLIGHT_NAME = "persona-comment";
 const HIGHLIGHT_FLASH_NAME = "persona-comment-flash";
 const isCommentPin = (el: Element) => Boolean(el.closest("[data-comment-pin]"));
@@ -110,8 +116,11 @@ function rectInBounds(range: Range, bounds: DOMRect): CommentBarAnchor | null {
 
 /** `jump`: brings words into view `topOffset` px from the top and keeps them there while the exchanges around them are
  *  drawn (ChatView landRow); without it, the scroller's own smooth scroll. */
-export function CommentMarks({ scroller, jump, onAddImages }: {
-  scroller: RefObject<HTMLDivElement | null>; jump?: (words: Range, topOffset: number) => void; onAddImages?: CommentImagePicker;
+export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
+  scroller: RefObject<HTMLDivElement | null>;
+  jump?: (words: Range, topOffset: number) => void;
+  visitMessage?: (anchor: TextAnchor | undefined, flash: (range?: Range) => void, active: () => boolean, quote: string) => void;
+  onAddImages?: CommentImagePicker;
 }) {
   const chat = useChatActions();
   const key = chat?.draftKey ?? "";
@@ -125,6 +134,37 @@ export function CommentMarks({ scroller, jump, onAddImages }: {
   const draftNoteRef = useRef("");
   const barInputRef = useRef<HTMLTextAreaElement>(null);
   const dragging = useRef(false);
+
+  const linkManager = useLinkManager();
+  const shownManager = useShownManager();
+  const manager = linkManager ?? chat?.sourceManager ?? shownManager;
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, () => "");
+  const capabilityKey = JSON.stringify([key, owner, manager]);
+  const [translationAvailableFor, setTranslationAvailableFor] = useState<string>();
+  const selectionText = draft?.text;
+  const selection = draft?.quote;
+  const canCheckTranslation = Boolean(can && selectionText && (
+    selectionText.length <= MAX_TRANSLATION_RUNES ||
+    (selectionText.length <= MAX_TRANSLATION_RUNES * 2 && [...selectionText].length <= MAX_TRANSLATION_RUNES)
+  ));
+  useEffect(() => {
+    if (!canCheckTranslation || !getToken()) return;
+    let active = true;
+    void modelPurpose("translate", manager).then(({ purpose }) => {
+      if (active) setTranslationAvailableFor(purpose?.effective?.provider && !purpose.provider_incompatible ? capabilityKey : undefined);
+    }, () => {
+      if (active) setTranslationAvailableFor(undefined);
+    });
+    return () => { active = false; };
+  }, [canCheckTranslation, capabilityKey, manager]);
+
+  const translateSelection = useCallback(async (active: () => boolean) => {
+    const { translateSelectionText } = await import("../../lib/selection-translation");
+    const current = () => active() && draftRef.current?.quote === selection && credentialOwner() === owner;
+    if (!selectionText || !current()) return;
+    const text = await translateSelectionText(selectionText, currentLanguage(), manager);
+    return current() ? text : undefined;
+  }, [selectionText, selection, manager, owner]);
 
   // ── floating bar for editing an existing pin ──
   const [editingPin, setEditingPin] = useState<PinEdit | null>(null);
@@ -153,7 +193,7 @@ export function CommentMarks({ scroller, jump, onAddImages }: {
     const curDraft = draftRef.current;
     if (curDraft) {
       const active = curDraft.focused || draftNoteRef.current !== "" || Boolean(curDraft.quote.id);
-      const r = (curDraft.anchor ? rangeFor(el, curDraft.anchor) : null) ?? curDraft.range;
+      const r = curDraft.anchor ? rangeFor(el, curDraft.anchor) : curDraft.range;
       const nextRect = r ? rectInBounds(r, bounds) : null;
       if (!nextRect && !active) {
         closeDraft();
@@ -282,19 +322,13 @@ export function CommentMarks({ scroller, jump, onAddImages }: {
     (cur: SelectionDraft, note: string) => {
       if (!key || cur.quote.cancelled) return;
       if (cur.quote.id) return cur.quote.id;
-      const el = scroller.current;
-      // Re-resolve the live range before saving so streaming/re-renders never persist stale offsets or text.
-      const liveRange =
-        (el && cur.anchor ? rangeFor(el, cur.anchor) : null) ??
-        (cur.range.startContainer.isConnected && cur.range.endContainer.isConnected ? cur.range : null);
-      const liveAnchor = liveRange ? (anchorOf(liveRange) ?? cur.anchor) : cur.anchor;
-      const liveText = liveRange ? liveRange.toString() : cur.text;
-      const q = textQuote(liveText.trim() ? liveText : cur.text, liveAnchor ?? undefined);
+      // The selection is the user's quote even if translation or streaming replaced the DOM before Save.
+      const q = textQuote(cur.text, cur.anchor ?? undefined);
       if (note) q.comment!.body = note;
       // write = false: note was already written in the floating bar; focus never jumps to the bottom composer
       return cur.quote.id = addQuote(key, q, false);
     },
-    [key, scroller],
+    [key],
   );
 
   const saveDraft = (note: string) => {
@@ -304,6 +338,23 @@ export function CommentMarks({ scroller, jump, onAddImages }: {
     if (id) setNote(key, id, note, true);
     document.getSelection()?.removeAllRanges();
     closeDraft();
+  };
+
+  // Saved with Enter or ✓, the words go on in the message box (the owner, 2026-12-02): with a pointer the composer takes
+  // the focus once the bar has gone, its caret at the end. A touch screen keeps its keyboard down, and a comment left by
+  // clicking elsewhere (keepDraft) leaves the focus where that click put it.
+  const typeOn = () => {
+    if (!hasFinePointer()) return;
+    requestAnimationFrame(() => {
+      if (!focusComposer()) return;
+      const el = document.activeElement;
+      if (el instanceof HTMLTextAreaElement) el.setSelectionRange(el.value.length, el.value.length);
+      else if (el instanceof HTMLElement && el.isContentEditable) {
+        const selection = document.getSelection();
+        selection?.selectAllChildren(el);
+        selection?.collapseToEnd();
+      }
+    });
   };
 
   const keepDraft = () => {
@@ -342,8 +393,6 @@ export function CommentMarks({ scroller, jump, onAddImages }: {
     return selectionQuote ? comments.indexOf(selectionQuote) + 1 : comments.length + 1;
   }, [list, selectionQuote]);
   const [boxes, setBoxes] = useState<Box[]>([]);
-  const boxesNow = useRef(boxes);
-  boxesNow.current = boxes;
   const [flash, setFlash] = useState<string | null>(null);
   const flashNow = useRef(flash);
   flashNow.current = flash;
@@ -351,6 +400,7 @@ export function CommentMarks({ scroller, jump, onAddImages }: {
   const nativeHighlight = useMemo(() => supportsCustomHighlight(), []);
   const [highlightOwner] = useState(() => Symbol());
   const rangesNow = useRef(new Map<string, Range>());
+  const recoveredRange = useRef<Range | undefined>(undefined);
 
   const syncCustomHighlights = useCallback(
     (activeFlash: string | null) => {
@@ -361,9 +411,10 @@ export function CommentMarks({ scroller, jump, onAddImages }: {
         if (id === activeFlash) pulsed.push(range);
         else base.push(range);
       }
+      if (activeFlash && recoveredRange.current && getQuotes(key).list.some((q) => q.id === activeFlash)) pulsed.push(recoveredRange.current);
       setInstanceHighlights(highlightOwner, base, pulsed);
     },
-    [highlightOwner, nativeHighlight],
+    [highlightOwner, nativeHighlight, key],
   );
 
   // Close the pin editor if its comment was removed from elsewhere (e.g. composer popover).
@@ -447,31 +498,29 @@ export function CommentMarks({ scroller, jump, onAddImages }: {
     };
   }, [marks, measure, scroller, syncCustomHighlights]);
 
-  // the chip popover's click: scroll to the words and pulse them
-  const marksNow = useRef(marks);
-  marksNow.current = marks;
-  const jumpNow = useRef(jump);
-  jumpNow.current = jump;
+  // Find the message even if the transcript has only mounted its placeholder. Then resolve against the current text.
+  const navigationNow = useRef({ measure, jump });
+  navigationNow.current = { measure, jump };
   useEffect(
     () =>
       onJumpToComment((id) => {
-        const box = boxesNow.current.find((b) => b.id === id);
-        const el = scroller.current;
-        if (!box || !el) return false;
-        const anchor = marksNow.current.find((m) => m.id === id)?.anchor;
-        const jumpFn = jumpNow.current;
-        const words = jumpFn && anchor ? rangeFor(el, anchor) : null;
-        if (words && jumpFn) jumpFn(words, -el.clientHeight / 3);
-        else el.scrollTo({ top: Math.max(0, box.rects[0].y - el.clientHeight / 3), behavior: scrollBehavior() });
-        window.clearTimeout(flashTimer.current);
-        setFlash(id);
-        flashTimer.current = window.setTimeout(() => {
-          flashTimer.current = undefined;
-          setFlash((f) => (f === id ? null : f));
-        }, FLASH_MS);
+        const find = () => getQuotes(key).list.find((q) => q.id === id);
+        const quote = find();
+        if (!quote?.comment || !visitMessage) return false;
+        const anchor = quote.comment.anchor;
+        visitMessage(anchor, (range) => {
+          recoveredRange.current = anchor ? undefined : range;
+          navigationNow.current.measure();
+          window.clearTimeout(flashTimer.current);
+          setFlash(id);
+          flashTimer.current = window.setTimeout(() => {
+            recoveredRange.current = undefined;
+            setFlash(null);
+          }, FLASH_MS);
+        }, () => find()?.text === quote.text, quote.text);
         return true;
       }),
-    [scroller],
+    [key, visitMessage],
   );
 
   const openPin = (id: string, e: React.MouseEvent<HTMLButtonElement>) => {
@@ -492,8 +541,8 @@ export function CommentMarks({ scroller, jump, onAddImages }: {
       (cur.anchor ? rangeFor(el, cur.anchor) : null) ??
       (cur.range.startContainer.isConnected && cur.range.endContainer.isConnected ? cur.range : null);
     if (liveRange) {
-      if (jumpNow.current) {
-        jumpNow.current(liveRange, -el.clientHeight / 3);
+      if (navigationNow.current.jump) {
+        navigationNow.current.jump(liveRange, -el.clientHeight / 3);
       } else {
         const target =
           liveRange.startContainer.nodeType === Node.ELEMENT_NODE
@@ -559,6 +608,8 @@ export function CommentMarks({ scroller, jump, onAddImages }: {
           bounds={scrollerBounds}
           number={selectionNumber}
           context={draft.text}
+          selectionText={draft.text}
+          onTranslateSelection={canCheckTranslation && translationAvailableFor === capabilityKey ? translateSelection : undefined}
           inputRef={barInputRef}
           autoFocus={draft.focused}
           shortcutHint="C"
@@ -581,7 +632,10 @@ export function CommentMarks({ scroller, jump, onAddImages }: {
           onRemoveImage={(id) => {
             if (draft.quote.id) setCommentImages(key, draft.quote.id, (images) => images.filter((image) => image.id !== id));
           }}
-          onSave={saveDraft}
+          onSave={(note) => {
+            saveDraft(note);
+            typeOn();
+          }}
           onCancel={cancelDraft}
           onDismiss={keepDraft}
           onYield={keepDraft}
@@ -609,6 +663,7 @@ export function CommentMarks({ scroller, jump, onAddImages }: {
           onSave={(body) => {
             if (key) setNote(key, editingPin.id, body, true);
             setEditingPin(null);
+            typeOn();
           }}
           onCancel={() => {
             if (key) cancelNote(key, editingPin.id, editingPin.originalBody, editingPin.originalImages);

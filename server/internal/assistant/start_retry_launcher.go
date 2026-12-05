@@ -99,14 +99,34 @@ func (s *Service) retryLaunchers(ctx context.Context, m Device, t PlanTask, err 
 	if !launcherSpecificFailure(err) {
 		return nil
 	}
-	return s.launcherAlternatives(ctx, m, t)
+	alts := s.launcherAlternatives(ctx, m, t)
+	if modelRouteFailure(err) {
+		// The launcher ran, its model did not ("Unknown model ID"): the same launcher with its own default model
+		// (a launcher-only task_retry, retryOn) is the first way out, whatever family it runs (agy included).
+		if failed := s.ranLauncher(ctx, t); failed != "" && !slices.Contains(alts, failed) {
+			alts = append([]string{failed}, alts...)
+			if len(alts) > retryWithMax {
+				alts = alts[:retryWithMax]
+			}
+		}
+	}
+	return alts
 }
 
-// launcherAlternatives are the launchers other than t's (and except) that t may start with on m: plain claude first
-// when m has Claude Code (launcherInstead's order), then m's own and the managed ones in their list's order, each
-// running the agent t's launcher runs, never one the health records say cannot run there now, or a managed one while
-// the terminal could not run personad itself (personadMissing). A list that can't be read gives plain claude alone, when
-// m has it and t's launcher runs Claude Code.
+// modelRouteFailure: err is a start its launcher refused for the model it was given (errKindModelRoute).
+func modelRouteFailure(err error) bool {
+	kind := codedLauncherErrorKind(err)
+	if kind == "" {
+		kind = classifyLauncherError(err.Error())
+	}
+	return kind == errKindModelRoute
+}
+
+// launcherAlternatives are the launchers other than t's (and except) that t may start with on m:
+// ordered agy first, then Claude family (plain claude first when m has Claude Code), then other
+// non-Codex launchers, with Codex only as a last-resort fallback (or kept last for runbook/ops
+// tasks). Read-only tasks only receive read-only-capable launchers. Unusable launchers, an agy whose default model is
+// out of quota (agyDefaultModelExhausted) and managed launchers when personad is missing in the terminal are excluded.
 func (s *Service) launcherAlternatives(ctx context.Context, m Device, t PlanTask, except ...string) []string {
 	failed := s.ranLauncher(ctx, t)
 	list, known := s.launchersHere(withUnhidden(ctx, failed), m.ID)
@@ -117,35 +137,55 @@ func (s *Service) launcherAlternatives(ctx context.Context, m Device, t PlanTask
 		}
 		configured = sessionLaunchers(configured, s.hello(ctx).Models.Launchers[m.ID])
 	}
-	kind := "claude"
-	if i := slices.IndexFunc(configured, func(l ConfiguredLauncher) bool { return l.Name == failed }); i >= 0 {
-		kind = cmp.Or(configured[i].AgentType, kind)
-	} else {
-		for _, l := range s.storedLaunchers(ctx) {
-			if l.Name == failed {
-				kind = cmp.Or(l.AgentType(), kind)
+	tierDesc := ""
+	if strings.TrimSpace(t.Tier) != "" {
+		if p, _, err := s.activeModelProfile(ctx); err == nil && p != nil {
+			if own, ok := p.LookupTier(t.Tier); ok {
+				tierDesc = p.Tiers[own].Description
 			}
 		}
 	}
 	noManaged := s.personadMissing(ctx, t)
-	var out []string
-	add := func(name, agent string, managed bool) {
-		if len(out) >= retryWithMax || name == "" || name == failed || slices.Contains(except, name) || slices.Contains(out, name) ||
-			cmp.Or(agent, "claude") != kind || managed && noManaged {
+	type altCandidate struct {
+		name   string
+		agent  string
+		source string
+	}
+	var candidates []altCandidate
+	seen := map[string]bool{}
+	add := func(name, agent, source string, managed bool) {
+		if name == "" || name == failed || slices.Contains(except, name) || seen[name] || managed && noManaged {
+			return
+		}
+		if t.Readonly && !replacementReadonlyCompatible(name, agent, source) {
 			return
 		}
 		if _, bad := s.launcherUnusable(ctx, m.ID, name); bad {
 			return
 		}
-		out = append(out, name)
+		if s.agyDefaultModelExhausted(ctx, m.ID, name, agent) { // the start has no model: agy's default would fail again
+			return
+		}
+		seen[name] = true
+		candidates = append(candidates, altCandidate{name: name, agent: agent, source: source})
 	}
 	if m.ClaudeVersion != "" || slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == "claude" }) {
-		add("claude", "claude", false)
+		add("claude", "claude", "", false)
 	}
 	for _, l := range configured {
-		if startableLauncher(l.Launcher) {
-			add(l.Name, l.AgentType, compat.Source(l.Source) == "persona")
+		if startableLauncher(l.Launcher) && !l.RemoteAgent { // agy on remote agents runs only when someone picks it
+			add(l.Name, l.AgentType, l.Source, compat.Source(l.Source) == "persona")
 		}
+	}
+	ordered := selectReplacementCandidates(candidates, func(c altCandidate) (string, string) {
+		return c.name, c.agent
+	}, isRunbookOpsTask(t, tierDesc))
+	if len(ordered) > retryWithMax {
+		ordered = ordered[:retryWithMax]
+	}
+	out := make([]string, 0, len(ordered))
+	for _, c := range ordered {
+		out = append(out, c.name)
 	}
 	return out
 }

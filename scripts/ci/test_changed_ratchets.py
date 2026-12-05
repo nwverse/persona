@@ -13,6 +13,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import changed_ratchets  # noqa: E402
+import docs_english_ratchet  # noqa: E402
+import everyday_copy_ratchet  # noqa: E402
 import sleep_ratchet  # noqa: E402
 import web_font_ratchet  # noqa: E402
 import wire_types_ratchet  # noqa: E402
@@ -231,6 +233,31 @@ class CheckTests(RepositoryCase):
         self.commit("one more size, and a test with sizes")
         self.assertEqual(self.check(), (web_font_ratchet.violations({WEB: 3}, {WEB: 2}), []))
 
+    def test_everyday_copy_uses_its_own_counter_and_allowlist(self):
+        self.on_main(lambda: self.write(everyday_copy_ratchet.BASELINE_REL, everyday_copy_ratchet.render({})))
+        self.git("merge", "-q", "--no-edit", "main")
+        self.write(WEB, "export const Demo = () => <p>herdr</p>;\n")
+        self.write("web/src/views/chat/BotmuxMessages.tsx", "export const Raw = () => <p>botmux</p>;\n")
+        self.commit("new jargon, and an allowlisted diagnostic view")
+        self.assertEqual(self.check(), (everyday_copy_ratchet.violations({WEB: 1}, {}), []))
+        self.write(everyday_copy_ratchet.BASELINE_REL, everyday_copy_ratchet.render({WEB: 1}))
+        self.commit("attempt to admit the new jargon")
+        base = self.git("rev-parse", "main")
+        self.assertEqual(self.check(), (everyday_copy_ratchet.raised_against({WEB: 1}, {}, base[:12]), []))
+
+    def test_a_doc_with_more_cjk_lines_than_its_baseline_is_refused(self):
+        doc, archived = "docs/demo.md", "docs/archive/old.md"
+        self.on_main(lambda: (self.write(docs_english_ratchet.BASELINE_REL, docs_english_ratchet.render({doc: 1})),
+                              self.write(doc, "Intro\n\u4e2d\u6587\n")))
+        self.git("merge", "-q", "--no-edit", "main")
+        self.write(doc, "Intro\n\u4e2d\u6587\n\u53e6\u4e00\u884c\n<!-- i18n-ignore --> \u5f15\u7528\n")
+        self.write(archived, "\u65e7\u6587\u6863\n")
+        self.commit("one more CJK line, a marked quote and an archived doc")
+        self.assertEqual(self.check(), (docs_english_ratchet.violations({doc: 2}, {doc: 1}), []))
+        self.write(doc, "Intro\n\u4e2d\u6587\n")
+        self.commit("back to its baseline")
+        self.assertEqual(self.check(), ([], []))
+
     def test_font_sizes_that_move_to_a_new_file_with_the_baseline_pass(self):
         self.write(WEB, tsx(0))
         self.write(NEW_WEB, tsx(2))
@@ -254,6 +281,213 @@ class CheckTests(RepositoryCase):
         self.write(NEW_WEB, tsx(2))
         self.commit("sleeps and sizes")
         self.assertEqual(self.check(), ([], []))
+
+
+ROUND = "server/internal/demo/demo_review3_test.go"
+
+
+class RoundFileTests(RepositoryCase):
+    """New Go test files named for a review round are refused; the ones the tree has stay (#22918)."""
+
+    def check(self):
+        failures, notes, _ = changed_ratchets.check(self.repo, "main", "change")
+        return failures, notes
+
+    def refused(self, path, part):
+        return ("{0}: a new test file named for a review round ({1}): put its tests in the test file of the feature they "
+                "cover (docs/operations/testing.md, \"Test files by feature\")".format(path, part))
+
+    def test_a_new_round_file_is_refused(self):
+        self.write(ROUND, go(0))
+        self.commit("a review round's tests in a file of their own")
+        self.assertEqual(self.check(), ([self.refused(ROUND, "review3")], []))
+
+    def test_each_round_name_is_refused_and_a_features_name_is_not(self):
+        rounds = {"demo_adversarial_r4_test.go": "adversarial_r4", "demo_r6_fix_test.go": "r6_fix",
+                  "demo_final_audit_test.go": "final_audit", "demo_hardening_test.go": "hardening",
+                  "demo_review9_policy_test.go": "review9", "demo_regression_test.go": "regression"}
+        features = ["project_review_test.go", "supervise_review_cards_test.go", "r2_upload_test.go",
+                    "final_reply_test.go", "prefix_test.go"]
+        for name in [*rounds, *features]:
+            self.write("server/internal/demo/" + name, go(0))
+        self.commit("rounds and features")
+        failures, notes = self.check()
+        self.assertEqual(sorted(failures), sorted(self.refused("server/internal/demo/" + name, part)
+                                                  for name, part in rounds.items()))
+        self.assertEqual(notes, [])
+
+    def test_a_round_file_the_tree_has_may_change(self):
+        self.git("checkout", "-q", "main")
+        self.write(ROUND, go(0))
+        self.commit("an old round file")
+        self.git("checkout", "-q", "-B", "change", "main")
+        self.write(ROUND, go(0, note=True))
+        self.commit("edited")
+        self.assertEqual(self.check(), ([], []))
+
+    def test_a_file_renamed_to_a_round_name_is_refused(self):
+        self.git("mv", GO, "server/internal/demo/demo_r2_fix_test.go")
+        self.write(sleep_ratchet.BASELINE_REL, sleep_ratchet.render({"server/internal/demo/demo_r2_fix_test.go": 1}))
+        self.commit("renamed")
+        self.assertEqual(self.check(), ([self.refused("server/internal/demo/demo_r2_fix_test.go", "r2_fix")], []))
+
+
+TOKENS = "apple/PersonaTests/TokenBaseline.json"
+SHOTS = "scripts/test/committed_screenshots_baseline.txt"
+PROMPTS = changed_ratchets.PROMPT_SIZES
+
+
+class BaselineRaiseTests(RepositoryCase):
+    """Any count baseline the change edits never rises (#22564); lowering, moving and new ratchets merge."""
+
+    def setUp(self):
+        super().setUp()
+        self.git("checkout", "-q", "main")
+        self.write("apple/Persona/App/Signpost.swift", "// counted\n")
+        self.json(TOKENS, {"Persona/App/Signpost.swift": {"fixedFrame": 2, "padding": 1},
+                           "Persona/App/Other.swift": {"padding": 3}})
+        self.write(SHOTS, "# only shrinks\ndocs/a.png\ndocs/b.png\n")
+        self.json("scripts/ci/migration_enum_baseline.json", {"hub": ["devices.kind"]})
+        self.json("scripts/test/apple_module_refs_baseline.json", {})
+        self.json(PROMPTS, {"a#head": 100, "b#head": 50, "fixed_prefix.main": 400})
+        self.write("android/app/lint-baseline.xml", "<issues>\n<issue id=\"A\"/>\n</issues>\n")
+        self.write("android/app/src/main/baseline-prof.txt", "Lfoo;\n")
+        self.commit("baselines")
+        self.git("checkout", "-q", "change")
+        self.git("merge", "-q", "main")
+
+    def json(self, path, value):
+        self.write(path, __import__("json").dumps(value, indent=1) + "\n")
+
+    def raised(self):
+        failures, notes, _ = changed_ratchets.check(self.repo, "main", "change")
+        self.assertEqual(notes, [])
+        return failures[1:] if failures else []
+
+    def test_a_raised_count_fails_and_a_lowered_one_merges(self):
+        self.json(TOKENS, {"Persona/App/Signpost.swift": {"fixedFrame": 3, "padding": 0},
+                           "Persona/App/Other.swift": {"padding": 3}})
+        self.commit("raise one, lower another")
+        failures, _, _ = changed_ratchets.check(self.repo, "main", "change")
+        self.assertIn("baselines only go down", failures[0])
+        self.assertEqual(failures[1:], [TOKENS + ": Persona/App/Signpost.swift/fixedFrame: 2 -> 3"])
+        self.json(TOKENS, {"Persona/App/Signpost.swift": {"fixedFrame": 1}, "Persona/App/Other.swift": {"padding": 3}})
+        self.commit("only lower")
+        self.assertEqual(self.raised(), [])
+
+    def test_a_new_entry_needs_room_another_entry_gave_up(self):
+        self.json(TOKENS, {"Persona/App/Signpost.swift": {"fixedFrame": 2, "padding": 1},
+                           "Persona/App/Other.swift": {"padding": 3}, "Persona/App/New.swift": {"padding": 1}})
+        self.commit("a new file's entry")
+        self.assertEqual(self.raised(), [TOKENS + ": adds Persona/App/New.swift/padding = 1"])
+        self.json(TOKENS, {"Persona/App/Signpost.swift": {"fixedFrame": 2},
+                           "Persona/App/Other.swift": {"padding": 2}, "Persona/App/New.swift": {"padding": 2}})
+        self.commit("split: two paddings move to the new file")
+        self.assertEqual(self.raised(), [])
+
+    def test_a_renamed_file_keeps_its_entry(self):
+        (self.repo / "apple/Persona/Perf").mkdir()
+        self.git("mv", "apple/Persona/App/Signpost.swift", "apple/Persona/Perf/Signpost.swift")
+        self.json(TOKENS, {"Persona/Perf/Signpost.swift": {"fixedFrame": 2, "padding": 1},
+                           "Persona/App/Other.swift": {"padding": 3}})
+        self.commit("move")
+        self.assertEqual(self.raised(), [])
+        self.json(TOKENS, {"Persona/Perf/Signpost.swift": {"fixedFrame": 3, "padding": 1},
+                           "Persona/App/Other.swift": {"padding": 3}})
+        self.commit("moved and raised")
+        self.assertEqual(self.raised(), [TOKENS + ": Persona/Perf/Signpost.swift/fixedFrame: 2 -> 3"])
+
+    def test_a_new_metric_is_a_new_ratchet_but_an_empty_baseline_stays_empty(self):
+        self.json(TOKENS, {"Persona/App/Signpost.swift": {"fixedFrame": 2, "padding": 1, "glass": 4},
+                           "Persona/App/Other.swift": {"padding": 3}})
+        self.commit("a new metric")
+        self.assertEqual(self.raised(), [])
+        self.json("scripts/test/apple_module_refs_baseline.json", {"apple/Persona/App/Signpost.swift": 1})
+        self.commit("an entry in an empty baseline")
+        self.assertEqual(self.raised(), ["scripts/test/apple_module_refs_baseline.json: adds "
+                                         "apple/Persona/App/Signpost.swift = 1"])
+
+    def test_lines_list_items_and_lint_issues_never_grow(self):
+        self.write(SHOTS, "# only shrinks\ndocs/a.png\ndocs/c.png\n")
+        self.json("scripts/ci/migration_enum_baseline.json", {"hub": ["devices.kind", "devices.role"]})
+        self.write("android/app/lint-baseline.xml", "<issues>\n<issue id=\"A\"/>\n<issue id=\"B\"/>\n</issues>\n")
+        self.write("android/app/src/main/baseline-prof.txt", "Lfoo;\nLbar;\n")  # a baseline profile, no counts
+        self.commit("additions")
+        self.assertEqual(self.raised(), ["android/app/lint-baseline.xml: issues: 1 -> 2",
+                                         'scripts/ci/migration_enum_baseline.json: adds hub/"devices.role"',
+                                         'scripts/test/committed_screenshots_baseline.txt: adds "docs/c.png"'])
+        self.write(SHOTS, "# only shrinks\ndocs/a.png\n")
+        self.json("scripts/ci/migration_enum_baseline.json", {"hub": []})
+        self.write("android/app/lint-baseline.xml", "<issues>\n</issues>\n")
+        self.commit("only removals")
+        self.assertEqual(self.raised(), [])
+
+    def test_prompt_sizes_may_move_but_the_total_and_fixed_prefixes_never_grow(self):
+        self.json(PROMPTS, {"a#head": 120, "b#head": 20, "fixed_prefix.main": 400, "fixed_prefix.side": 900})
+        self.commit("text moves from b to a; a new role's prefix")
+        self.assertEqual(self.raised(), [])
+        self.json(PROMPTS, {"a#head": 120, "b#head": 50, "fixed_prefix.main": 401})
+        self.commit("growth")
+        self.assertEqual(self.raised(), [PROMPTS + ": total 150 -> 170", PROMPTS + ": fixed_prefix.main: 400 -> 401"])
+
+    def test_a_new_baseline_file_and_a_removed_one_merge(self):
+        self.json("scripts/ci/new_ratchet_baseline.json", {"web/src/a.ts": 9})
+        self.git("rm", "-q", SHOTS)
+        self.commit("a new ratchet; an old one done")
+        self.assertEqual(self.raised(), [])
+
+    def test_the_raise_is_judged_as_the_merge_leaves_the_baseline(self):
+        self.on_main(lambda: self.json(TOKENS, {"Persona/App/Signpost.swift": {"fixedFrame": 1, "padding": 1},
+                                                "Persona/App/Other.swift": {"padding": 3}}))
+        self.json(TOKENS, {"Persona/App/Signpost.swift": {"fixedFrame": 2, "padding": 1},
+                           "Persona/App/Other.swift": {"padding": 2}})
+        self.commit("lower Other on a branch that still has main's old fixedFrame")
+        self.assertEqual(self.raised(), [])  # the merge keeps main's 1 and the branch's 2: both lower
+
+    def test_a_merge_copy_that_is_not_counts_fails(self):
+        self.write(SHOTS.replace(".txt", ".json").replace("committed_screenshots", "apple_perf"), "{")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "a new broken file is a new ratchet: not compared")
+        self.write(TOKENS, "{")
+        self.commit("broken")
+        failures, _, _ = changed_ratchets.check(self.repo, "main", "change")
+        self.assertEqual(len(failures), 1)
+        self.assertIn(TOKENS + ": the merge's copy does not read as counts", failures[0])
+
+    def test_main_refuses_a_raise_with_exit_1(self):
+        self.write(SHOTS, "# only shrinks\ndocs/a.png\ndocs/b.png\ndocs/c.png\n")
+        self.commit("one more screenshot")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = changed_ratchets.main(["--root", str(self.repo), "--base", "main", "--head", "change"])
+        self.assertEqual(code, 1)
+        self.assertIn("the merge raises a baseline", err.getvalue())
+        self.assertIn('adds "docs/c.png"', err.getvalue())
+
+    def test_the_discovery_skips_files_that_hold_no_counts(self):
+        for path in ("android/app/src/main/baseline-prof.txt", "spec/fixtures/screen-tiers/signals/baseline_window.json",
+                     sleep_ratchet.BASELINE_REL, wire_types_ratchet.BASELINE_REL, everyday_copy_ratchet.BASELINE_REL,
+                     "android/core/designsystem/src/main/kotlin/persona/core/designsystem/BaselineAlignment.kt"):
+            self.assertFalse(changed_ratchets.is_baseline(path), path)
+        for path in (TOKENS, SHOTS, PROMPTS, "android/module-guard-baseline.txt", "android/app/lint-baseline.xml",
+                     "server/internal/archguard/testdata/domain_layers/baseline.txt", web_font_ratchet.BASELINE_REL,
+                     "server/internal/i18n/hardcoded-baseline.json", "scripts/ci/apple_stack_frames_baseline.json"):
+            self.assertTrue(changed_ratchets.is_baseline(path), path)
+
+    def test_domain_rules_count_their_allowances(self):
+        self.assertEqual(changed_ratchets.domain_counts("# c\ninternal/x core-y 2\ninternal/x core-y T #9\n"),
+                         {"internal/x core-y": 3, "internal/x core-y T": 1})
+        with self.assertRaises(ValueError):
+            changed_ratchets.domain_counts("internal/x core-y\n")
+
+    def test_renamed_keys_follow_the_move_relative_to_any_directory(self):
+        moved = {"apple/Persona/Perf/A.swift": "apple/Persona/App/A.swift",
+                 "android/feature/x/src/B.kt": "android/app/src/B.kt"}
+        self.assertEqual(changed_ratchets.renamed_key("Persona/Perf/A.swift", moved), "Persona/App/A.swift")
+        self.assertEqual(changed_ratchets.renamed_key("apple/Persona/Perf/A.swift", moved), "apple/Persona/App/A.swift")
+        self.assertEqual(changed_ratchets.renamed_key("android/feature/x/src/B.kt::Screen", moved),
+                         "android/app/src/B.kt::Screen")
+        self.assertIsNone(changed_ratchets.renamed_key("Persona/Perf/AB.swift", moved))
 
 
 class MainTests(RepositoryCase):

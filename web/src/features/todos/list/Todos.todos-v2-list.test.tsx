@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
+import { conversationID, todoID } from "../../../lib/ids-wire";
+import { todoRepositoryID } from "../../../lib/todo-wait-wire";
 import { act } from "react";
 import { describe, expect, it } from "vitest";
 import type { Todo, TodoBoardProjection } from "../../../lib/todos";
-import { api, clickKind, flush, host, HOUR, iso, kbProjects, NOW, patchAssistant, render, remountRoot, root, sampleTodos, seed, t, TodosView, view, visibleTodoIds } from "../testdata/render-todos-v2";
+import { api, clickKind, flush, host, HOUR, iso, kbProjects, kindMenuRows, menuRowByText, NOW, openFilterMenu, patchAssistant, render, remountRoot, root, sampleTodos, seed, t, testBoard, TodosView, view, visibleTodoIds } from "../testdata/render-todos-v2";
 
 describe("TodosView goal folding and blocker surfacing under todos_v2 (#14661)", () => {
   const goalTodos: Todo[] = [
@@ -364,6 +366,7 @@ describe("TodosView slim header & left pane under todos_v2 (#14830)", () => {
   it("keeps header, list width, toolbar, and rows 100% pixel-identical when todos_v2 is false or omitted", async () => {
     await render({ todos: slimTodos, todosV2: undefined, selectedId: "personal_due" });
     expect(host.querySelector("[data-testid=todos-header-attention]")).toBeNull();
+    expect(host.querySelector("[data-testid=todos-v2-overflow]")).toBeNull();
     expect(host.querySelector("[data-testid=todos-v2-labs-link]")).toBeNull();
     expect(host.querySelector("[data-testid=todos-v2-toolbar]")).toBeNull();
     expect(host.querySelector("[data-todo-row-layout]")).toBeNull();
@@ -379,7 +382,7 @@ describe("TodosView slim header & left pane under todos_v2 (#14830)", () => {
     expect(normalizeReactIds(host.querySelector("[data-testid=todos-list-column]")?.innerHTML)).toBe(legacyList);
   });
 
-  it("renders slim header with needs-you pill & Labs link, narrow single-row toolbar, 1–2 line rows preserving subtle priority & decisions, and folded parked/done sections", async () => {
+  it("renders slim header with needs-you pill & overflow Labs menu, narrow single-row toolbar, 1–2 line rows preserving subtle priority & decisions, and folded parked/done sections", async () => {
     await render({
       todos: slimTodos,
       todosV2: true,
@@ -387,25 +390,43 @@ describe("TodosView slim header & left pane under todos_v2 (#14830)", () => {
       conversations: [{ machine_id: "m1", session_id: "dir-platform", title: "Platform" }],
     });
 
-    // 1. De-duplicated header: no 5-part summary, concise needs-you pill, Labs · v2 link to Settings › Labs
+    // 1. De-duplicated header: no 5-part summary, concise needs-you pill, Labs · v2 folded into the header's ⋯ menu
     expect(host.querySelector("[data-testid=todos-summary]")).toBeNull();
     const attention = host.querySelector("[data-testid=todos-header-attention]");
     expect(attention?.getAttribute("data-count")).toBe("1");
     expect(attention?.textContent).toContain(t("todos.v2_header_needs_you", { count: 1 }));
-    const labsLink = host.querySelector<HTMLAnchorElement>("[data-testid=todos-v2-labs-link]")!;
-    expect(labsLink).toBeTruthy();
-    expect(labsLink.getAttribute("href")).toBe("/settings?tab=labs");
-    expect(labsLink.textContent).toContain(t("todos.v2_labs_badge"));
+    expect(host.querySelector("[data-testid=todos-v2-labs-link]")).toBeNull();
+    const overflow = host.querySelector("[data-testid=todos-v2-overflow]")!;
+    expect(overflow).toBeTruthy();
+    // The badge's permanent pill is gone; the Settings › Labs destination lives in the overflow menu (#18023).
+    expect(host.querySelector("header")?.textContent).not.toContain(t("todos.v2_labs_badge"));
+    await act(async () => overflow.querySelector("button")!.click());
+    await flush();
+    const labsItem = menuRowByText(t("todos.v2_labs_badge"))!;
+    expect(labsItem).toBeTruthy();
+    expect(labsItem.textContent).toContain(t("todos.v2_labs_badge"));
+    expect(labsItem.textContent).toContain(t("todos.v2_labs_badge_hint"));
+    await act(async () => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    await flush();
+    expect(menuRowByText(t("todos.v2_labs_badge"))).toBeNull();
 
-    // 2. Fluid narrowed left column & compact toolbar
+    // 2. Fluid narrowed left column & single-row compact toolbar (#18023: type filter folded into the filter menu)
     const listCol = host.querySelector<HTMLElement>("[data-testid=todos-list-column]")!;
     expect(listCol.className).toContain("md:w-[clamp(280px,34%,368px)]");
     const toolbar = host.querySelector("[data-testid=todos-v2-toolbar]")!;
     expect(toolbar).toBeTruthy();
-    expect(toolbar.querySelector("[data-testid=todos-kind-filter]")).toBeTruthy();
+    expect(toolbar.querySelector("[data-testid=todos-kind-filter]")).toBeNull();
+    await openFilterMenu();
+    expect(kindMenuRows().map((b) => b.textContent?.trim())).toEqual([
+      t("todos.kind_filter_all"),
+      t("todos.kind_filter_todos"),
+      t("todos.kind_filter_tasks"),
+    ]);
+    await clickKind(t("todos.kind_filter_todos"));
     expect(toolbar.querySelector("[data-testid=todos-grouping-menu]")).toBeTruthy();
     expect(toolbar.querySelector("[data-testid=todos-filter]")).toBeTruthy();
     expect(toolbar.querySelector("[data-testid=todos-reorganize-toggle]")).toBeTruthy();
+    await clickKind(t("todos.kind_filter_all"));
 
     // 3. Task rows: max 2 lines, no redundant status line, PR anchor, direction meta, icon-only subtle priority & pending decision preserved
     const workingRow = host.querySelector<HTMLElement>('[data-todo="task_pr_working"]')!;
@@ -453,10 +474,24 @@ describe("TodosView slim header & left pane under todos_v2 (#14830)", () => {
     // Turning todos_v2 off immediately restores legacy header, width, and rows
     await act(async () => patchAssistant({ todos_v2: false }));
     await flush();
+    expect(host.querySelector("[data-testid=todos-v2-overflow]")).toBeNull();
     expect(host.querySelector("[data-testid=todos-v2-labs-link]")).toBeNull();
     expect(host.querySelector("[data-testid=todos-v2-toolbar]")).toBeNull();
     expect(host.querySelector("[data-testid=todos-summary]")).toBeTruthy();
     expect(host.querySelector("[data-testid=todos-list-column]")?.className).toContain("md:w-[380px]");
+  });
+
+  it("routes the overflow menu's Labs · v2 entry to Settings › Labs (#18023)", async () => {
+    await render({ todos: slimTodos, todosV2: true });
+    const overflow = host.querySelector("[data-testid=todos-v2-overflow]")!;
+    expect(overflow).toBeTruthy();
+    await act(async () => overflow.querySelector("button")!.click());
+    await flush();
+    const labsItem = menuRowByText(t("todos.v2_labs_badge"))!;
+    expect(labsItem.textContent).toContain(t("todos.v2_labs_badge"));
+    await act(async () => labsItem.click());
+    await flush();
+    expect(`${location.pathname}${location.search}`).toBe("/settings?tab=labs");
   });
 
   it("enforces a strict slim-row line-2 badge quota so the primary decision/wait cue is never starved (#17696)", async () => {
@@ -572,7 +607,7 @@ describe("TodosView left-list density, direction header & readable shared blocke
       effective_direction_id: "dir-steam",
       effective_direction_name: "Steam Extension",
       pr_url: "https://github.com/nwverse/persona/pull/1446",
-      wait: { kind: "external_event", waiting_on: "PR #1446 (nwverse/persona)" },
+      primary_wait: { kind: "external_event", target_kind: "pull_request", repo_key: "github.com/nwverse/persona", pr_number: 1446, waiting_on: "PR #1446 (nwverse/persona)" },
       repo_gate: {
         state: "awaiting_review",
         target_count: 1,
@@ -624,43 +659,43 @@ describe("TodosView left-list density, direction header & readable shared blocke
         visible_count: 2,
         entries: [
           {
-            todo_id: "todo_e8acf635da201b7a",
-            folded_child_ids: ["todo_child_direct", "todo_grandchild"],
+            todo_id: todoID("todo_e8acf635da201b7a"),
+            folded_child_ids: [todoID("todo_child_direct"), todoID("todo_grandchild")],
             folded_count: 2,
           },
-          { todo_id: "todo_pr_dup" },
+          { todo_id: todoID("todo_pr_dup") },
         ],
       },
       {
         key: "pending_review",
         total_count: 1,
         visible_count: 1,
-        entries: [{ todo_id: "todo_delivered_ready" }],
+        entries: [{ todo_id: todoID("todo_delivered_ready") }],
       },
       {
         key: "done",
         total_count: 1,
         visible_count: 1,
-        entries: [{ todo_id: "todo_steam_done" }],
+        entries: [{ todo_id: todoID("todo_steam_done") }],
       },
     ],
     direction_groups: [
       {
-        direction_id: "dir-steam",
+        direction_id: conversationID("dir-steam"),
         label: "Steam Extension",
         counts: { needs_you: 0, in_progress: 3, pending_review: 1, waiting: 1, done: 1, total: 6 },
         todo_ids: [
-          "todo_e8acf635da201b7a",
-          "todo_child_direct",
-          "todo_grandchild",
-          "todo_pr_dup",
-          "todo_delivered_ready",
-          "todo_steam_done",
+          todoID("todo_e8acf635da201b7a"),
+          todoID("todo_child_direct"),
+          todoID("todo_grandchild"),
+          todoID("todo_pr_dup"),
+          todoID("todo_delivered_ready"),
+          todoID("todo_steam_done"),
         ],
       },
     ],
     sidebar_tree: [],
-    counts: {
+    counts: { can_wait: 0, todo: 0, cancelled: 0,
       needs_you: 0,
       in_progress: 3,
       pending_review: 1,
@@ -828,7 +863,7 @@ describe("TodosView left-list density, direction header & readable shared blocke
       verdict: "Ship?",
       question: "Ship now?",
       asked_at: iso(15 * 60_000),
-      options: [{ label: "Yes" }, { label: "Later" }],
+      options: [{ label: "Yes", leads_to: "" }, { label: "Later", leads_to: "" }],
     };
     const makeTodo = (id: string, title: string, patch: Partial<Todo> = {}): Todo => ({
       id,
@@ -862,21 +897,22 @@ describe("TodosView left-list density, direction header & readable shared blocke
       todosV2: true,
       grouping: "folder",
       todos: [parent, child, secondDecide, doneItem, cancelledItem],
+      todoBoard: testBoard([parent, child, secondDecide, doneItem, cancelledItem]),
       selectedId: "child",
       leaders: [dir],
       conversations: [{ machine_id: "m1", session_id: dir, title: "Core Platform" }],
     });
 
-    // Header needs-you pill and Decision Queue strip use neutral bg-field text-attention shadow-hairline (never bg-orange-tint)
+    // Header needs-you pill and Decision Queue strip use neutral bg-field text-status-needs-ink shadow-hairline (never bg-orange-tint)
     const headerPill = host.querySelector<HTMLElement>("[data-testid=todos-header-attention]")!;
     expect(headerPill.className).toContain("bg-field");
-    expect(headerPill.className).toContain("text-attention");
+    expect(headerPill.className).toContain("text-status-needs-ink");
     expect(headerPill.className).toContain("shadow-hairline");
     expect(headerPill.className).not.toContain("bg-orange-tint");
 
     const dqBtn = host.querySelector<HTMLElement>("[data-testid=todos-decision-queue-open]")!;
     expect(dqBtn.className).toContain("bg-field");
-    expect(dqBtn.className).toContain("text-attention");
+    expect(dqBtn.className).toContain("text-status-needs-ink");
     expect(dqBtn.className).toContain("shadow-hairline");
     expect(dqBtn.className).not.toContain("bg-orange-tint");
 
@@ -1026,19 +1062,19 @@ describe("TodosView badge deduplication across direction, project, status, and c
         total_count: 3,
         visible_count: 2,
         entries: [
-          { todo_id: "dir_same_task", folded_child_ids: ["dir_same_child"], folded_count: 1 },
-          { todo_id: "dir_diff_proj" },
+          { todo_id: todoID("dir_same_task"), folded_child_ids: [todoID("dir_same_child")], folded_count: 1 },
+          { todo_id: todoID("dir_diff_proj") },
         ],
       },
       {
-        key: "not_started",
+        key: "todo",
         total_count: 4,
         visible_count: 4,
         entries: [
-          { todo_id: "dir_same_personal" },
-          { todo_id: "diff_dir_and_proj" },
-          { todo_id: "unsorted_with_dir" },
-          { todo_id: "uncat_dir_with_proj" },
+          { todo_id: todoID("dir_same_personal") },
+          { todo_id: todoID("diff_dir_and_proj") },
+          { todo_id: todoID("unsorted_with_dir") },
+          { todo_id: todoID("uncat_dir_with_proj") },
         ],
       },
       {
@@ -1046,40 +1082,43 @@ describe("TodosView badge deduplication across direction, project, status, and c
         total_count: 3,
         visible_count: 3,
         entries: [
-          { todo_id: "done_same_proj" },
-          { todo_id: "done_diff_proj" },
-          { todo_id: "done_uncat_with_proj" },
+          { todo_id: todoID("done_same_proj") },
+          { todo_id: todoID("done_diff_proj") },
+          { todo_id: todoID("done_uncat_with_proj") },
         ],
       },
     ],
     direction_groups: [
       {
-        direction_id: "dir-persona",
+        direction_id: conversationID("dir-persona"),
         label: "Persona Core",
         counts: { needs_you: 0, in_progress: 3, pending_review: 0, waiting: 1, done: 2, total: 6 },
-        todo_ids: ["dir_same_task", "dir_same_child", "dir_same_personal", "dir_diff_proj", "done_same_proj", "done_diff_proj"],
+        todo_ids: ["dir_same_task", "dir_same_child", "dir_same_personal", "dir_diff_proj", "done_same_proj", "done_diff_proj"].map(todoID),
       },
       {
-        direction_id: "dir-growth",
+        direction_id: conversationID("dir-growth"),
         label: "Growth",
         counts: { needs_you: 0, in_progress: 0, pending_review: 0, waiting: 0, done: 0, total: 2 },
-        todo_ids: ["diff_dir_and_proj", "unsorted_with_dir"],
+        todo_ids: ["diff_dir_and_proj", "unsorted_with_dir"].map(todoID),
       },
       {
-        direction_id: "",
+        direction_id: conversationID(""),
         label: "",
         counts: { needs_you: 0, in_progress: 0, pending_review: 0, waiting: 0, done: 1, total: 2 },
-        todo_ids: ["uncat_dir_with_proj", "done_uncat_with_proj"],
+        todo_ids: ["uncat_dir_with_proj", "done_uncat_with_proj"].map(todoID),
       },
     ],
     sidebar_tree: [],
     counts: {
       needs_you: 0,
+      can_wait: 0,
       in_progress: 3,
       pending_review: 0,
       waiting: 1,
+      todo: 4,
       someday: 0,
       done: 3,
+      cancelled: 0,
       open_total: 7,
     },
   };
@@ -1187,29 +1226,35 @@ describe("TodosView badge deduplication across direction, project, status, and c
     expect(unsortedGroup).toBeTruthy();
     expect(unsortedGroup.querySelector('[data-todo="unsorted_with_dir"] [data-testid="todo-direction-tag"]')?.textContent).toBe("Growth");
 
-    // Repo-inferred named project group ("persona") hides matching direction badge ("Persona") case-insensitively
+    // The bound repository group hides the matching direction badge even when the Agent cwd names another repo.
     await act(async () => root.unmount());
     remountRoot();
+    const repoTodos: Todo[] = [{
+      id: "repo_same_dir",
+      title: "Repo task matching direction name",
+      direction_id: "dir-repo-persona",
+      effective_direction_id: "dir-repo-persona",
+      effective_direction_name: "Persona",
+      agents: [{ machine_id: "m1", session_id: "s-repo", cwd: "/work/unrelated", linked_at: iso(2 * HOUR) }],
+      created_at: iso(3 * HOUR),
+      updated_at: iso(1 * HOUR),
+      view: view("working", "agent_running", "working", 0),
+    }];
+    const projectKey = "direction:dir-repo-persona/repositories/persona";
+    const repoBoard = testBoard(repoTodos);
     await render({
-      todos: [
-        {
-          id: "repo_same_dir",
-          title: "Repo task matching direction name",
-          direction_id: "dir-repo-persona",
-          effective_direction_id: "dir-repo-persona",
-          effective_direction_name: "Persona",
-          agents: [{ machine_id: "m1", session_id: "s-repo", cwd: "/work/persona", linked_at: iso(2 * HOUR) }],
-          created_at: iso(3 * HOUR),
-          updated_at: iso(1 * HOUR),
-          view: view("working", "agent_running", "working", 0),
-        },
-      ],
+      todos: repoTodos,
+      todoBoard: { ...repoBoard, project_groups: [{
+        key: projectKey, direction_id: conversationID("dir-repo-persona"),
+        repositories: [{ repo_id: todoRepositoryID("persona"), label: "persona" }],
+        todo_ids: [todoID("repo_same_dir")], counts: { total: 1, open: 1, needs_you: 0 },
+      }] },
       todosV2: true,
       grouping: "folder",
       leaders: ["dir-repo-persona"],
       conversations: [{ machine_id: "m1", session_id: "dir-repo-persona", title: "Persona" }],
     });
-    const repoProjGroup = host.querySelector<HTMLElement>('[data-testid="todo-group"][data-group="todos-project:persona"]')!;
+    const repoProjGroup = host.querySelector<HTMLElement>(`[data-testid="todo-group"][data-group="${projectKey}"]`)!;
     expect(repoProjGroup).toBeTruthy();
     expect(repoProjGroup.querySelector('[data-todo="repo_same_dir"] [data-testid="todo-project-tag"]')).toBeNull();
     expect(repoProjGroup.querySelector('[data-todo="repo_same_dir"] [data-testid="todo-direction-tag"]')).toBeNull();

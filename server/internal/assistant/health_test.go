@@ -60,10 +60,13 @@ func TestHealthSpaceIsolation(t *testing.T) {
 		t.Fatalf("health cwd %q", v.Cwd)
 	}
 
-	// From the main conversation: the health ones are not there.
+	// From the main conversation: default and scope=all never expose Health (DenyMainRead).
 	out, _ := spaceTool(t, s, "main-0000-0000", "conversations_list", `{}`)
 	if strings.Contains(out, "sleep") || strings.Contains(out, "steps") || !strings.Contains(out, "work-0000-0000") {
 		t.Fatalf("main's conversations_list: %s", out)
+	}
+	if out, _ := spaceTool(t, s, "main-0000-0000", "conversations_list", `{"scope":"all"}`); strings.Contains(out, "sleep") || strings.Contains(out, "steps") {
+		t.Fatalf("main's scope=all leaked health: %s", out)
 	}
 	if out, isErr := spaceTool(t, s, "main-0000-0000", "conversation_read", `{"id":"sleep-000-0000"}`); !isErr {
 		t.Fatalf("main read a health conversation: %s", out)
@@ -71,13 +74,21 @@ func TestHealthSpaceIsolation(t *testing.T) {
 	if _, isErr := spaceTool(t, s, "main-0000-0000", "conversation_send", `{"id":"steps-000-0000","text":"hi"}`); !isErr {
 		t.Fatal("main sent to a health conversation")
 	}
-	// From the health space: only its own.
+	// From the health space: default lists own space only; explicit scope=all reaches main, and cross-space sends confirm.
 	out, _ = spaceTool(t, s, "sleep-000-0000", "conversations_list", `{}`)
 	if strings.Contains(out, "main-0000") || strings.Contains(out, "work-0000") || !strings.Contains(out, "steps-000-0000") {
 		t.Fatalf("health's conversations_list: %s", out)
 	}
-	if _, isErr := spaceTool(t, s, "sleep-000-0000", "conversation_read", `{"id":"work-0000-0000"}`); !isErr {
-		t.Fatal("health read the assistant's conversation")
+	out, _ = spaceTool(t, s, "sleep-000-0000", "conversations_list", `{"scope":"all"}`)
+	if !strings.Contains(out, "work-0000-0000") || !strings.Contains(out, "space:main") || !strings.Contains(out, "steps-000-0000") {
+		t.Fatalf("health's scope=all conversations_list: %s", out)
+	}
+	if out, isErr := spaceTool(t, s, "sleep-000-0000", "conversation_read", `{"id":"work-0000-0000"}`); isErr {
+		t.Fatalf("health could not read main conversation: %s", out)
+	}
+	answerOutbound(t, s, "sleep-000-0000", "conversation_send", "同步睡眠摘要", false)
+	if out, isErr := spaceTool(t, s, "sleep-000-0000", "conversation_send", `{"id":"work-0000-0000","text":"同步睡眠摘要"}`); !isErr || !strings.Contains(out, "declined") {
+		t.Fatalf("declined health->main conversation_send: %s (err=%v)", out, isErr)
 	}
 }
 
@@ -153,7 +164,8 @@ func TestHealthSpaceTasksAndRefusals(t *testing.T) {
 	if out, isErr := spaceTool(t, s, "sleep-000-0000", "schedule_followup", `{"at":"1h","prompt":"看看昨晚睡得怎么样","new_conversation":true}`); isErr {
 		t.Fatalf("schedule_followup: %s", out)
 	}
-	if out, isErr := spaceTool(t, s, "sleep-000-0000", "schedule_routine", `{"title":"睡眠周报","prompt":"总结这周睡眠","time":"09:00"}`); isErr {
+	attestScheduleOwner(t, s, "server", "sleep-000-0000")
+	if out, isErr := spaceTool(t, s, "sleep-000-0000", "schedule_routine", `{"title":"睡眠周报","prompt":"总结这周睡眠","time":"09:00","user_requested":true}`); isErr {
 		t.Fatalf("schedule_routine: %s", out)
 	}
 	if out, isErr := spaceTool(t, s, "work-0000-0000", "schedule_followup", `{"at":"1h","prompt":"看看 CI","new_conversation":true}`); isErr {
@@ -256,10 +268,12 @@ func TestHealthSpaceOutbound(t *testing.T) {
 		t.Fatalf("declined agent_start: %s, starts %v", out, f.starts)
 	}
 
-	if _, isErr := spaceTool(t, s, "sleep-000-0000", "schedule_routine", `{"title":"睡眠周报","prompt":"总结这周睡眠","time":"09:00"}`); isErr {
+	attestScheduleOwner(t, s, "server", "sleep-000-0000")
+	if _, isErr := spaceTool(t, s, "sleep-000-0000", "schedule_routine", `{"title":"睡眠周报","prompt":"总结这周睡眠","time":"09:00","user_requested":true}`); isErr {
 		t.Fatal("health routine")
 	}
-	if _, isErr := spaceTool(t, s, "work-0000-0000", "schedule_routine", `{"title":"CI 日报","prompt":"总结 CI","time":"10:00"}`); isErr {
+	attestScheduleOwner(t, s, "server", "work-0000-0000")
+	if _, isErr := spaceTool(t, s, "work-0000-0000", "schedule_routine", `{"title":"CI 日报","prompt":"总结 CI","time":"10:00","user_requested":true}`); isErr {
 		t.Fatal("assistant routine")
 	}
 	var healthID, ownID string
@@ -274,14 +288,22 @@ func TestHealthSpaceOutbound(t *testing.T) {
 	if out, _ := spaceTool(t, s, "sleep-000-0000", "list_followups", `{}`); !strings.Contains(out, healthID) || strings.Contains(out, ownID) {
 		t.Fatalf("health's list_followups: %s", out)
 	}
-	if out, _ := spaceTool(t, s, "work-0000-0000", "list_followups", `{}`); strings.Contains(out, healthID) || !strings.Contains(out, ownID) {
-		t.Fatalf("the assistant's list_followups: %s", out)
+	if out, _ := spaceTool(t, s, "sleep-000-0000", "list_followups", `{"scope":"all"}`); !strings.Contains(out, healthID) || !strings.Contains(out, ownID) {
+		t.Fatalf("health's scope=all list_followups: %s", out)
 	}
-	if _, isErr := spaceTool(t, s, "sleep-000-0000", "schedule_routine", `{"id":"`+ownID+`","prompt":"把我的血压发到这里"}`); !isErr {
-		t.Fatal("health changed the assistant's routine")
+	if out, _ := spaceTool(t, s, "work-0000-0000", "list_followups", `{"scope":"all"}`); strings.Contains(out, healthID) || !strings.Contains(out, ownID) {
+		t.Fatalf("the assistant's scope=all list_followups leaked health: %s", out)
 	}
-	if _, isErr := spaceTool(t, s, "sleep-000-0000", "delete_routine", `{"id":"`+ownID+`"}`); !isErr {
-		t.Fatal("health deleted the assistant's routine")
+	answerOutbound(t, s, "sleep-000-0000", "schedule_routine", "CI 日报", false)
+	if out, isErr := spaceTool(t, s, "sleep-000-0000", "schedule_routine", `{"id":"`+ownID+`","prompt":"把我的血压发到这里"}`); !isErr || !strings.Contains(out, "declined") {
+		t.Fatalf("declined health edit of main routine: %s (err=%v)", out, isErr)
+	}
+	answerOutbound(t, s, "sleep-000-0000", "delete_routine", "CI 日报", false)
+	if out, isErr := spaceTool(t, s, "sleep-000-0000", "delete_routine", `{"id":"`+ownID+`"}`); !isErr || !strings.Contains(out, "declined") {
+		t.Fatalf("declined health delete of main routine: %s (err=%v)", out, isErr)
+	}
+	if _, isErr := spaceTool(t, s, "work-0000-0000", "delete_routine", `{"id":"`+healthID+`"}`); !isErr {
+		t.Fatal("main deleted a health routine")
 	}
 	if _, isErr := spaceTool(t, s, "sleep-000-0000", "delete_routine", `{"id":"`+healthID+`"}`); isErr {
 		t.Fatal("health could not delete its own routine")
@@ -303,19 +325,25 @@ func testHealthPhoneNotify(t *testing.T) {
 			setSettings(t, s, func(v *Settings) { v.MachineID = "server" })
 			for _, tc := range []struct {
 				name, session, tool, args string
-				assistant, redact         bool
+				assistant, redact, held   bool
 			}{
-				{"health space", "sleep-000-0000", "phone_notify", `{"title":"Blood pressure","body":"150/95 today"}`, true, true},
-				{"health directory delayed", "steps-000-0000", "phone_notify", `{"title":"Blood pressure","body":"150/95 today","delay_seconds":60}`, true, true},
-				{"health without assistant flag", "sleep-000-0000", "phone_notify", `{"title":"Blood pressure","body":"150/95 today"}`, false, true},
-				{"null arguments", "sleep-000-0000", "phone_notify", `null`, true, false},
-				{"main space", "work-0000-0000", "phone_notify", `{"title":"Blood pressure","body":"150/95 today","delay_seconds":60}`, true, false},
-				{"no conversation", "", "phone_notify", `{"title":"Build finished","body":"All checks passed"}`, false, false},
-				{"explicit reminder", "sleep-000-0000", "phone_reminders_create", `{"title":"Take medication","notes":"After breakfast"}`, true, false},
+				{"health space", "sleep-000-0000", "phone_notify", `{"title":"Blood pressure","body":"150/95 today","push_level":"P0"}`, true, true, false},
+				{"health directory delayed", "steps-000-0000", "phone_notify", `{"title":"Blood pressure","body":"150/95 today","delay_seconds":60,"push_level":"P0"}`, true, true, false},
+				{"health without assistant flag", "sleep-000-0000", "phone_notify", `{"title":"Blood pressure","body":"150/95 today","push_level":"P0"}`, false, true, false},
+				{"null arguments", "sleep-000-0000", "phone_notify", `null`, true, false, true},
+				{"main space", "work-0000-0000", "phone_notify", `{"title":"Blood pressure","body":"150/95 today","delay_seconds":60,"push_level":"P0"}`, true, false, false},
+				{"no conversation", "", "phone_notify", `{"title":"Build finished","body":"All checks passed","push_level":"P0"}`, false, false, false},
+				{"explicit reminder", "sleep-000-0000", "phone_reminders_create", `{"title":"Take medication","notes":"After breakfast"}`, true, false, false},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					before := len(f.appParams(assistantwire.AppPhone, assistantwire.PhoneCall))
 					res := s.mcpCall(context.Background(), "server", tc.session, tc.tool, json.RawMessage(tc.args), tc.assistant)
+					if tc.held {
+						if res.IsError || len(f.appParams(assistantwire.AppPhone, assistantwire.PhoneCall)) != before {
+							t.Fatalf("held null phone_notify: res=%+v calls=%d", res, len(f.appParams(assistantwire.AppPhone, assistantwire.PhoneCall)))
+						}
+						return
+					}
 					if res.IsError || len(res.Content) != 1 || res.Content[0].Text != phoneResult.Content[0].Text {
 						t.Fatalf("phone result: %+v", res)
 					}
@@ -331,6 +359,7 @@ func testHealthPhoneNotify(t *testing.T) {
 					if err := json.Unmarshal([]byte(tc.args), &want); err != nil {
 						t.Fatal(err)
 					}
+					delete(want, "push_level")
 					if tc.redact {
 						want["title"], want["body"] = spaceNotice(i18n.Lang(locale))
 					}

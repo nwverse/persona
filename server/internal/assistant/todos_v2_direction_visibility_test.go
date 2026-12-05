@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -8,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 )
 
@@ -235,7 +238,7 @@ func TestTodosV2DirectionVisibilityPrecedenceAndInheritance(t *testing.T) {
 		}
 	}
 
-	s := &Service{}
+	s := withKnowledge(&Service{})
 	assertResolved("resolveEffectiveDirections", s.directionOwners(items).resolveEffectiveDirections(items, directions))
 
 	// Verify order-independence by reversing the input slice.
@@ -246,7 +249,6 @@ func TestTodosV2DirectionVisibilityPrecedenceAndInheritance(t *testing.T) {
 
 func TestTodosV2DetailInheritsDirectionOnlyFromVisibleAncestors(t *testing.T) {
 	e := treeEnv(t)
-	setBlockersTodosV2Flag(t, e.s, true, false)
 	parent := e.task("Parent from a private space", func(todo *Todo) {
 		todo.DirectionID = "conv_lead_a"
 		todo.Agents = append(todo.Agents, TodoAgent{
@@ -283,6 +285,7 @@ func TestTodosV2DetailInheritsDirectionOnlyFromVisibleAncestors(t *testing.T) {
 func TestTodosV2DirectionVisibilityHTTPListPaginatedAndSingle(t *testing.T) {
 	e := treeEnv(t)
 	s := e.s
+	setTodosV2Enabled(t, s, false)
 
 	// Seed parent/child topologies across two known directions (conv_lead_a="Android parity", conv_lead_b="Push relay").
 	explicitParentID := e.task("Explicit parent", func(todo *Todo) {
@@ -393,8 +396,8 @@ func TestTodosV2DirectionVisibilityHTTPListPaginatedAndSingle(t *testing.T) {
 		t.Fatalf("GET /api/v1/todos (on): %d %s", onList.Code, onList.Body.String())
 	}
 	var onListPayload struct {
-		Todos []listedTodo         `json:"todos"`
-		Board *todoBoardProjection `json:"board"`
+		Todos []listedTodo                       `json:"todos"`
+		Board *assistantwire.TodoBoardProjection `json:"board"`
 	}
 	if err := json.Unmarshal(onList.Body.Bytes(), &onListPayload); err != nil {
 		t.Fatalf("decode on list: %v", err)
@@ -419,8 +422,8 @@ func TestTodosV2DirectionVisibilityHTTPListPaginatedAndSingle(t *testing.T) {
 	// Verify board.direction_groups agrees with listedTodo.EffectiveDirectionID for every todo.
 	boardDirOf := make(map[string]string)
 	for _, g := range onListPayload.Board.DirectionGroups {
-		for _, tid := range g.TodoIDs {
-			boardDirOf[tid] = g.DirectionID
+		for _, tid := range g.TodoIds {
+			boardDirOf[string(tid)] = string(g.DirectionID)
 		}
 	}
 	for id, want := range wantByID {

@@ -10,9 +10,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -47,6 +49,9 @@ func (s *Service) mcpTools(ctx context.Context, assistant bool) []proto.Tool {
 	if assistant {
 		tools = append(tools, s.Tools(ctx)...)
 		tools = append(tools, assistantOnly...)
+		if s.externalRunSupervisionEnabled(ctx) {
+			tools = withClubAgentTodoArgs(tools) // todo_id / todo_title on club_agent_start and club_agent_send (club_agent_runs.go)
+		}
 	}
 	tools = append(tools, s.fileTransferTools(ctx)...) // file_transfer, unless agents.file_transfer is off (file_transfer.go)
 	return localizedMCPTools(tools, s.toolLanguage(ctx))
@@ -78,11 +83,12 @@ func (s *Service) phoneTools(ctx context.Context) []proto.Tool {
 			Tools []proto.Tool `json:"tools"`
 		}
 		if err = s.appCall(ctx, assistantwire.AppPhone, assistantwire.PhoneTools, map[string]any{}, &phone); err == nil {
+			tools := augmentPhoneNotifyTools(phone.Tools)
 			k := &s.phoneKept
 			k.mu.Lock()
-			k.tools, k.ok = slices.Clone(phone.Tools), true
+			k.tools, k.ok = slices.Clone(tools), true
 			k.mu.Unlock()
-			return phone.Tools
+			return tools
 		}
 		if try >= phoneToolTries || ctx.Err() != nil {
 			break
@@ -130,7 +136,7 @@ func (s *Service) sessionMCPToolsChecked(ctx context.Context, machine, session s
 }
 
 func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session string, assistant, guestHint bool, visibility assistantwire.ToolVisibilityDecision) (result []proto.Tool, resultErr error) {
-	if visibility.Mode == assistantwire.ToolVisibilityFailClosed {
+	if extwire.IsWebBundleReviewSession(session) || visibility.Mode == assistantwire.ToolVisibilityFailClosed {
 		return []proto.Tool{}, nil
 	}
 	defer func() {
@@ -180,10 +186,14 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 			}
 		}
 		tools := s.mcpTools(ctx, assistant)
+		if _, ok := s.store().(systemEventStore); ok && machine != "" && session != "" {
+			tools = append(tools, toolsNamed([]string{expandEventTool})...)
+		}
 		if assistant {
 			tools = append(tools, s.healthTools(ctx, machine, session)...)
 			tools = append(tools, s.externalSourceTools(ctx, machine, session)...)
-			tools = s.guardTools(ctx, machine, session, tools)
+			tools = append(tools, s.externalWatchTools(ctx, machine, session)...)
+			tools = exttools.FilterMainSpace(s.guardTools(ctx, machine, session, tools), s.ext, s.agentCallerSpace(ctx, machine, session))
 			tools = append(tools, s.spaceTools(ctx, machine, session)...) // space_state_update (track_space_md.go)
 		}
 		if !assistant {
@@ -202,14 +212,27 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 		if assistant && toolSetOf(ctx) == toolSetSupervise {
 			tools = roundTools(tools)
 		}
+		if assistant && s.asideListing(ctx, machine, session) {
+			tools = s.asideTools(tools) // a side chat's read-only tools (aside_policy.go)
+		}
 		return tools, nil
 	}
+	// A plain guest's persisted allowlist names connector tools as they were when the guest was created. Intersect
+	// the listed tools with the connectors that currently offer each name, so a connector removed or a name rebound
+	// to an extension mcp_tools tool after the grant is never listed to the guest (the call path and the manager's
+	// dispatch scope enforce the same boundary).
 	tools := guestTools(s.mcpTools(ctx, assistant), allowed)
+	if s.ext != nil {
+		tools = slices.DeleteFunc(tools, func(t proto.Tool) bool { return !s.ext.ConnectorTool(t.Name) })
+	}
 	return slices.DeleteFunc(tools, func(t proto.Tool) bool { return isPrivateKnowledgeTool(t.Name) }), nil
 }
 
 // guestRefuses refuses a guest conversation's call of a tool it was not given (and any call of one the hub cannot
-// tell about, or that the node says is a guest the hub does not know).
+// tell about, or that the node says is a guest the hub does not know). A plain guest's persisted allowlist is also
+// checked against the connector registry's CURRENT ownership: a granted name whose connector was removed and that
+// now resolves to an extension mcp_tools tool must be refused here; the manager's dispatch scope is the race-safe
+// backstop for a rebind between this check and dispatch.
 func (s *Service) guestRefuses(ctx context.Context, machine, session, name string, guestHint bool) (proto.ToolResult, bool) {
 	allowed, guest, err := s.guestOf(ctx, machine, session)
 	switch {
@@ -220,6 +243,12 @@ func (s *Service) guestRefuses(ctx context.Context, machine, session, name strin
 		return proto.TextResult("unknown tool "+name, true), true
 	case guest && (isPrivateKnowledgeTool(name) || !slices.Contains(allowed, name)):
 		return proto.TextResult("unknown tool "+name, true), true
+	}
+	if guest {
+		kind, _ := s.guestKindOf(ctx, machine, session)
+		if !exttools.PlainGuestConnectorOnly(s.ext, kind, name) {
+			return proto.TextResult("unknown tool "+name, true), true
+		}
 	}
 	return proto.ToolResult{}, false
 }
@@ -237,6 +266,9 @@ func (s *Service) mcpCall(ctx context.Context, machine, session, name string, ar
 // mcpCallWithOrigin also takes the node's attested conversation origin. It is needed before assistant.send returns:
 // the manager's origin book is written from the returned session afterwards.
 func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool, origin string) proto.ToolResult {
+	if extwire.IsWebBundleReviewSession(session) {
+		return proto.TextResult(i18n.T(s.lang(ctx), "web-bundle.restricted_session"), true)
+	}
 	if res, refused := s.meetingRefuses(ctx, machine, session, name, assistant); refused {
 		return res // a meeting's batch started this turn: only reading tools (meeting_turns.go)
 	}
@@ -247,10 +279,13 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	if res, refused := s.inboxModelRefusal(ctx, machine, session, origin, name); refused {
 		return res
 	}
+	if res, refused := s.asideModelRefusal(ctx, machine, session, origin, name, assistant); refused {
+		return res // a side chat reads only (aside_policy.go)
+	}
 	if res, refused := s.inboxVisibilityToolRefusal(ctx, machine, session, origin, name, args); refused {
 		return res
 	}
-	if isExternalSourceTool(name) {
+	if isExternalSourceTool(name) || isExternalWatchTool(name) {
 		if !assistant {
 			return proto.TextResult("unknown tool "+name, true)
 		}
@@ -260,13 +295,16 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		return s.resourceTool(ctx, machine, session, name, args)
 	}
 	if name == "secret_store" {
-		return s.toolSecretStore(ctx, machine, session, args)
+		return s.toolSecretStoreFor(ctx, machine, session, args, assistant)
 	}
 	if assistantwire.IsA2ATool(name) {
 		return s.a2aTool(ctx, a2aRef{s.canonical(machine), session}, name, args)
 	}
 	if name == fileTransferTool { // Agents' and assistant conversations' alike (file_transfer.go)
 		return s.fileTransferToolCall(ctx, machine, session, args, assistant)
+	}
+	if name == expandEventTool {
+		return s.Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
 	}
 	if isKnowledgeFolderTool(name) && !assistant {
 		return s.Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
@@ -277,18 +315,34 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		}
 		return s.agentKnowledgeCall(ctx, name, args)
 	}
+	callerSpace := s.agentCallerSpace(ctx, machine, session)
+	// Attach the conversation's caller-space/guest policy to the dispatch context. The manager enforces it against
+	// its own atomic offer resolution (extmgr/serve.go), so the assistant's discovery-time lookup and the manager's
+	// dispatch are not two independent authorization decisions a registry rebind can race.
+	_, callerGuest, _ := s.guestOf(ctx, machine, session)
+	ctx = connector.WithToolCallScope(ctx, callerSpace == "" && !callerGuest, callerGuest)
+	extTool, extResult, extRefused := exttools.BeforeCall(s.ext, assistant, name, callerSpace)
+	if extRefused {
+		return extResult // NotOfferedResult is already an error result with the exact sentence
+	}
 	if s.ext != nil { // the connectors', Cua's, ego's: ctx is the node's call (its caller going away withdraws a card)
-		if s.ext.ConnectorTool(name) { // a connector is told where the call comes from (connector_context.go)
-			ctx = connector.WithCallContext(ctx, s.connectorCallContext(ctx, session))
+		if s.ext.ConnectorTool(name) || extTool { // a connector or an extension mcp_tools call is told where it comes from (connector_context.go)
+			cc := s.connectorCallContext(ctx, session)
+			ownerCaller := false
 			if assistant && machine != "" && session != "" && !s.isRoom(session) {
 				if _, guest, err := s.guestOf(ctx, machine, session); err == nil && !guest {
-					ctx = connector.WithOwnerCaller(ctx)
-				} else {
-					ctx = connector.WithoutOwnerCaller(ctx)
+					ownerCaller = true
 				}
+			}
+			if ownerCaller {
+				if !s.isBackgroundSession(ctx, session) {
+					cc.ConversationID = session
+				}
+				ctx = connector.WithOwnerCaller(ctx)
 			} else {
 				ctx = connector.WithoutOwnerCaller(ctx)
 			}
+			ctx = connector.WithCallContext(ctx, cc)
 		}
 		callerMachine := machine
 		if name == "browser_fetch_download" {
@@ -298,7 +352,12 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 				callerMachine = caller.PhysicalMachine
 			}
 		}
-		if res, ok := s.ext.CallTool(ctx, callerMachine, session, name, args, assistant); ok {
+		binding, extArgs := takeClubAgentBinding(name, args) // Persona's to-do arguments never reach the connector
+		if res, ok := s.ext.CallTool(ctx, callerMachine, session, name, extArgs, assistant); ok {
+			res = s.inboxVisibilityToolResult(ctx, machine, session, origin, name, extArgs, res)
+			if assistant && isClubAgentWrite(name) && s.ext.ConnectorTool(name) {
+				return s.clubAgentTracked(context.WithoutCancel(ctx), session, name, extArgs, binding, res)
+			}
 			return res
 		}
 	}
@@ -331,23 +390,67 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	case name == runtimeCLITool:
 		return proto.TextResult("unknown tool "+name, true)
 	case strings.HasPrefix(name, "phone_"):
-		if name == "phone_notify" && s.justMeNow(machine, session) {
-			// A Just me turn (meeting_justme.go): a phone on the table shows its notifications to the room. As
-			// notify_user's: nothing goes out, the text stays in the conversation, which the meeting page shows.
-			return proto.TextResult(justMeNotice(s.lang(ctx)), false)
-		}
+		var phoneNotifyTitle, phoneNotifyBody, phoneNotifySpace string
+		var phoneNotifyDecision notifyGateDecision
 		if name == "phone_notify" {
-			// Local phone notifications follow the same privacy rule as notify_user: what they say decides.
+			if s.isPageRoutineConversation(ctx, machine, session) {
+				return proto.TextResult("phone_notify is not available to a dashboard routine; update the dashboard with page patch and Persona handles alerts", true)
+			}
+			if s.justMeNow(machine, session) {
+				// A Just me turn (meeting_justme.go): a phone on the table shows its notifications to the room. As
+				// notify_user's: nothing goes out, the text stays in the conversation, which the meeting page shows.
+				return proto.TextResult(justMeNotice(s.lang(ctx)), false)
+			}
+			// Local phone notifications follow the same privacy, push_cap, and decision-rights rules as notify_user.
 			var a map[string]any
-			decodeErr := json.Unmarshal(args, &a)
+			if err := json.Unmarshal(args, &a); err != nil {
+				return proto.TextResult(err.Error(), true)
+			}
 			title, _ := a["title"].(string)
 			body, _ := a["body"].(string)
-			if space, _ := s.selfSpace(ctx, session); s.exitPolicy(ctx, title+"\n"+body, session, space).Redact {
-				if decodeErr != nil {
-					return proto.TextResult(decodeErr.Error(), true)
-				}
+			pushLevel, _ := a["push_level"].(string)
+			ownerQuote, _ := a["owner_quote"].(string)
+			switch pushLevel {
+			case "", assistantwire.LevelP0, assistantwire.LevelP1:
+			default:
+				return proto.TextResult("push_level must be P0 or P1", true)
+			}
+			space, _ := s.selfSpace(ctx, session)
+			redacted := false
+			if s.exitPolicy(ctx, title+"\n"+body, session, space).Redact {
 				if a != nil {
-					a["title"], a["body"] = s.redactedNotice(ctx, s.lang(ctx), space)
+					title, body = s.redactedNotice(ctx, s.lang(ctx), space)
+					a["title"], a["body"] = title, body
+					redacted = true
+				}
+			}
+			phoneNotifyTitle, phoneNotifyBody, phoneNotifySpace = title, body, space
+			allow, heldReason, decision := s.evaluatePhoneNotifyGate(ctx, machine, session, space, pushLevel, ownerQuote, time.Now())
+			if !allow {
+				s.recordNotify(ctx, machine, session, missedHeld)
+				s.recordNotification(ctx, notificationEntry{
+					kind:       assistantwire.NotificationKindNotifyUser,
+					source:     "phone_notify",
+					title:      phoneNotifyTitle,
+					body:       phoneNotifyBody,
+					machineID:  machine,
+					sessionID:  session,
+					space:      phoneNotifySpace,
+					held:       true,
+					heldReason: heldReason,
+				})
+				return proto.TextResult(phoneNotifyHeldText(s.lang(ctx), heldReason), false)
+			}
+			phoneNotifyDecision = decision
+			stripped := false
+			if a != nil {
+				for _, key := range []string{"push_level", "owner_quote", "related_key"} {
+					if _, has := a[key]; has {
+						delete(a, key)
+						stripped = true
+					}
+				}
+				if redacted || stripped {
 					args, _ = json.Marshal(a)
 				}
 			}
@@ -357,6 +460,21 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		mcpWaitParams(ctx, params)
 		if err := s.appCall(ctx, assistantwire.AppPhone, assistantwire.PhoneCall, params, &res); err != nil {
 			return proto.TextResult(err.Error(), true)
+		}
+		if name == "phone_notify" && !res.IsError {
+			if phoneNotifyDecision.ConsumeQuoteKey != "" {
+				s.consumeOwnerNotifyQuote(ctx, phoneNotifyDecision.ConsumeQuoteKey, time.Now())
+			}
+			s.recordNotify(ctx, machine, session, "")
+			s.recordNotification(ctx, notificationEntry{
+				kind:      assistantwire.NotificationKindNotifyUser,
+				source:    "phone_notify",
+				title:     phoneNotifyTitle,
+				body:      phoneNotifyBody,
+				machineID: machine,
+				sessionID: session,
+				space:     phoneNotifySpace,
+			})
 		}
 		return phoneCreateResultWithSource(name, res)
 	}
@@ -449,26 +567,40 @@ func (s *Service) isOwnTool(ctx context.Context, name string) bool {
 }
 
 // assistantLark is what the assistant's machine gets for its skills' commands (proto.AssistantLark): lark-cli's
-// settings and rules, and the plugins' command gates (the hub's, app.call hub). The credentials go to the assistant's
-// machine only (its process runs them): another machine gets otherMachineLark.
+// settings and rules, and the plugins' command gates (the hub's, app.call hub). The default assistant machine gets the
+// full configuration; another machine gets otherMachineLark, which withholds credential-bearing configuration and
+// keeps only credential-free relay metadata.
 func (s *Service) assistantLark(ctx context.Context, machine string) (proto.AssistantLark, error) {
+	policy := s.commandGate.Policy()
 	if s.ext == nil {
-		return proto.AssistantLark{}, nil
+		return proto.AssistantLark{Policy: policy}, nil
 	}
 	cfg, err := s.ext.AssistantLark(ctx)
-	if err != nil || s.sameMachine(machine, s.settings(ctx).MachineID) {
+	if err != nil {
 		return cfg, err
+	}
+	cfg.Policy = policy
+	if s.sameMachine(machine, s.settings(ctx).MachineID) {
+		return cfg, nil
 	}
 	return otherMachineLark(cfg), nil
 }
 
 // otherMachineLark is what another personal machine's gate gets for the assistant conversations the manager starts
 // there (a Lark /agent placed on it, #5479): the rules and lark-cli's name, so its lark-cli calls go by lark-cli's own
-// risk levels instead of all being confirmed. Not the command gates (their credentials) nor the extensions' MCP
-// servers, and not the profile, which names one in the manager computer's lark-cli: that machine uses its lark-cli's
-// default profile, and an absolute bin is looked up there by its base name.
+// risk levels instead of all being confirmed. It also gets relayed command gates without their Env or Auth: the local
+// node generates their wrappers and proxy, and the manager retrieves the credentials when it answers gate.relay. Direct
+// command gates, the extensions' MCP servers and the manager computer's profile stay here; that machine uses its
+// lark-cli's default profile, and an absolute bin is looked up there by its base name.
 func otherMachineLark(cfg proto.AssistantLark) proto.AssistantLark {
-	out := proto.AssistantLark{Rules: cfg.Rules}
+	out := proto.AssistantLark{Rules: cfg.Rules, Policy: cfg.Policy}
+	for _, g := range cfg.Gates {
+		if !g.Relay || g.BaseEnv == "" || g.SocketEnv == "" {
+			continue
+		}
+		g.Env, g.Auth = nil, nil
+		out.Gates = append(out.Gates, g)
+	}
 	if cfg.CLI != nil {
 		out.CLI = &proto.LarkCLI{Bin: cfg.CLI.Bin}
 		if out.CLI.Bin != "" {

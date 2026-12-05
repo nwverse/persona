@@ -28,9 +28,15 @@ WKWebView ─ http://localhost:5173 ─▶ local 127.0.0.1:5173 (App listens)
   process table with the same parent, terminal and name, the last answer is used again, less any other process in it that exited or whose pid now names a different process (a reused pid could belong to another pane). A shell first (the Agent not started yet) is asked for on every scan,
   so claude starting under it is not taken for one of the pane's servers. Before this, every scan made one herdr call per pane (about 10 calls/s with 40 Agents at work).
 - **How it scans**: on Linux it reads `/proc` directly (`/proc/*/stat` for the process tree; LISTEN sockets in `/proc/net/tcp{,6}` are matched to process fds by inode),
-  with no child processes. On macOS it uses `ps -Ao pid=,ppid=,tty=,comm=` plus `lsof -a -p <these processes> -nP -iTCP -sTCP:LISTEN -Fpcn`.
+  with no child processes. On macOS it reads the process table in-process (#19101, `ports_sysctl_darwin.go`): pid, parent, terminal and start time from one
+  `kern.proc.all` sysctl, and each process's name as `ps -o comm` prints it, the base name of `argv[0]` from `kern.procargs2`. The name is read once per
+  process (pid + start time + kernel name) and again on each scan while the process is under 30 s old, the time a program has to rename itself; a
+  process whose arguments cannot be read (another user's) keeps the kernel's 16-byte name, and an unreaped one is `<defunct>`; terminal names come
+  from `/dev`. If the sysctl fails it runs `ps -Ao pid=,ppid=,tty=,comm=` as before. The listening sockets still come from
+  `lsof -a -p <these processes> -nP -iTCP -sTCP:LISTEN -Fpcn`.
   `lsof` exits 1 when one of the pids has exited / is a zombie but still prints results, so results are used as-is; when a scan really fails, the same error is logged only once.
-  On macOS one scan costs about 0.17 s CPU (on a machine with about 3,700 processes, `ps` is most of it).
+  On a Mac with about 1,700 processes the process table takes about 2 ms (`ps` took about 0.19 s of CPU, mostly reading every process's arguments in the kernel,
+  and ran every 4 s while agents were working) and `lsof` about 0.08 s.
   Windows (#2098) also spawns no child processes: the process tree comes from a Toolhelp snapshot (`CreateToolhelp32Snapshot`), listening sockets and their owning processes come from iphlpapi's
   `GetExtendedTcpTable` (`TCP_TABLE_OWNER_PID_LISTENER`, one table each for IPv4 and IPv6), in `server/internal/node/ports_windows.go`.
   Windows has no controlling terminal, so ownership is by process tree only. After a parent exits, Windows still reports its pid, and pids get reused, so when the parent started later than the child
@@ -41,6 +47,14 @@ WKWebView ─ http://localhost:5173 ─▶ local 127.0.0.1:5173 (App listens)
   Ones that don't answer with HTTP (ssh, databases) are not listed. Results are cached per `pid:port` and dropped when the process or port goes away.
 - **How often**: every 15 seconds while there is a live Agent. When an Agent's transcript changes (usually a tool ran; starting / stopping a server is one tool call)
   or a forward finds the port gone, an extra scan runs within 4 seconds. No Agents, no scanning.
+  On macOS a scan a transcript change asked for runs `lsof` only when a process the Agents own appeared in the last 30 seconds (#21939), or when the last
+  listing is 15 seconds old; otherwise it reuses the last listing, minus the processes that have exited. A dev server is a new process that starts listening
+  seconds later, so the scans in the 30 seconds after it appears still list. A reused listing is never 15 seconds old, so a port an older process opens later
+  (or closes without exiting) shows up within about 15 to 19 seconds, even while transcript changes keep the 15-second scan from running on time. The
+  15-second scan always runs `lsof`, and so does the next scan that gets as far as listing sockets after a forward finds its port gone. While no new process
+  appears this is about 6 listings a minute (the 15-second scan, plus one when the last listing is 15 seconds old), down from about 15. For 30 seconds after
+  each new process the Agents own, a command an Agent runs included, every scan lists as before, so Agents that keep starting builds, tests or other commands
+  save little.
 - **How it is pushed**: results go in `Session.ports` and travel with the session list. If the port set (port, pid, title) hasn't changed, nothing is pushed (`listKey` includes it),
   so scanning adds no extra pushes (the lesson of #178: don't push what hasn't changed, don't make the UI recompute).
 

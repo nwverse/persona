@@ -27,9 +27,12 @@ type handledStall struct {
 }
 
 type supervisionHold struct {
-	At      time.Time             `json:"at"`
-	Visible bool                  `json:"visible,omitempty"`
-	Stalled []supervisionStallRef `json:"stalled,omitempty"`
+	At           time.Time             `json:"at"`
+	Machine      string                `json:"machine,omitempty"`
+	RelayID      string                `json:"relay_id,omitempty"`
+	PushReleased bool                  `json:"push_released,omitempty"` // the next input may already have started
+	Visible      bool                  `json:"visible,omitempty"`
+	Stalled      []supervisionStallRef `json:"stalled,omitempty"`
 }
 
 // supervisionEnd carries a turn's hold to the push and channel decisions after the active hold has been cleared.
@@ -101,6 +104,11 @@ func (s *Service) expireSupervisionHolds(ctx context.Context, now time.Time) boo
 			delete(b.holds, id)
 			b.holdsDirty = true
 			changed = true
+		}
+	}
+	for id, pending := range b.pendingHolds {
+		if !pending.active(now) {
+			delete(b.pendingHolds, id)
 		}
 	}
 	_ = s.saveSupervisionHoldsLocked(ctx)
@@ -250,19 +258,31 @@ func (s *Service) pruneHandledStalls(ctx context.Context, openIDs map[string]boo
 
 // holdPushes records a supervision wake before dispatch so that even its first tool call can see the hold.
 func (s *Service) holdPushes(ctx context.Context, id string) error {
-	return s.holdPushesFor(ctx, id, relayMsg{})
+	_, err := s.holdPushesFor(ctx, id, supervisionHold{})
+	return err
 }
 
-// holdPushesFor records a supervision wake and any stalled/no_progress stretches carried by msg.
-func (s *Service) holdPushesFor(ctx context.Context, id string, msg relayMsg) error {
+// holdPushesFor records the supervision delivery and the stalled stretches that it covers.
+func (s *Service) holdPushesFor(ctx context.Context, id string, hold supervisionHold) (time.Time, error) {
 	b := &s.supervise
 	b.mu.Lock()
 	if err := s.loadSupervisionHoldsLocked(ctx); err != nil {
 		b.mu.Unlock()
-		return err
+		return time.Time{}, err
 	}
 	previous, existed := b.holds[id]
-	b.holds[id] = supervisionHold{At: time.Now().UTC(), Stalled: stallRefsOf(msg)}
+	hold.At = time.Now().UTC()
+	// A retry keeps the delivery ID even if a node already took the first send.
+	// Keep decisions made during that delivery while replacing its attempt timestamp.
+	if hold.RelayID != "" {
+		for _, prior := range [...]supervisionHold{previous, b.pendingHolds[id]} {
+			if prior.RelayID == hold.RelayID && prior.active(hold.At) {
+				hold.PushReleased = hold.PushReleased || prior.PushReleased
+				hold.Visible = hold.Visible || prior.Visible
+			}
+		}
+	}
+	b.holds[id] = hold
 	b.holdsDirty = true
 	if err := s.saveSupervisionHoldsLocked(ctx); err != nil {
 		if existed {
@@ -271,22 +291,61 @@ func (s *Service) holdPushesFor(ctx context.Context, id string, msg relayMsg) er
 			delete(b.holds, id)
 		}
 		b.mu.Unlock()
-		return err
+		return time.Time{}, err
 	}
 	delete(b.sideLinks, id)
+	delete(b.pendingHolds, id)
 	b.mu.Unlock()
 	s.publish(ctx)
-	return nil
+	return hold.At, nil
 }
 
-// releasePushes clears the hold when another message takes over the conversation.
+// releasePushes runs before a competing input reaches the node. Give up the
+// conversation-wide push hold while keeping the exact relay eligible to finish.
 func (s *Service) releasePushes(ctx context.Context, id string) error {
+	key := s.supervisionHoldKey(ctx, id)
+	b := &s.supervise
+	b.mu.Lock()
+	if err := s.loadSupervisionHoldsLocked(ctx); err != nil {
+		b.mu.Unlock()
+		return err
+	}
+	now := time.Now()
+	hold, held := b.holds[key]
+	changed := held && !hold.PushReleased
+	if changed {
+		if hold.RelayID != "" && hold.active(now) {
+			hold.PushReleased = true
+			b.holds[key] = hold
+		} else {
+			delete(b.holds, key) // older holds have no exact delivery identity
+		}
+		b.holdsDirty = true
+	}
+	if pending, ok := b.pendingHolds[key]; ok {
+		if pending.active(now) {
+			pending.PushReleased = true
+			b.pendingHolds[key] = pending
+		} else {
+			delete(b.pendingHolds, key)
+		}
+	}
+	delete(b.sideLinks, key)
+	err := s.saveSupervisionHoldsLocked(ctx)
+	b.mu.Unlock()
+	if changed {
+		s.publish(ctx)
+	}
+	return err
+}
+
+func (s *Service) discardSupervisionHold(ctx context.Context, id string) error {
 	_, err := s.clearSupervisionHold(ctx, s.supervisionHoldKey(ctx, id), time.Time{})
 	return err
 }
 
 // clearSupervisionHold takes the ended turn's hold, leaving any hold installed after its end.
-// A zero end time clears the conversation for a new input, including any side-supervision links.
+// A zero end time discards the whole hold, including any side-supervision links.
 func (s *Service) clearSupervisionHold(ctx context.Context, id string, endedAt time.Time) (supervisionHold, error) {
 	b := &s.supervise
 	b.mu.Lock()
@@ -295,6 +354,9 @@ func (s *Service) clearSupervisionHold(ctx context.Context, id string, endedAt t
 		return supervisionHold{}, err
 	}
 	h, held := b.holds[id]
+	if pending, ok := b.pendingHolds[id]; ok && (endedAt.IsZero() || !pending.At.After(endedAt)) {
+		delete(b.pendingHolds, id)
+	}
 	if endedAt.IsZero() {
 		delete(b.sideLinks, id)
 	} else if h.At.After(endedAt) {
@@ -330,12 +392,19 @@ func (s *Service) endSupervisionTurn(ctx context.Context, id string, at time.Tim
 	return supervisionEnd{}
 }
 
-// supervising reports whether a supervision message started the conversation's current turn.
+// endedSupervisionMatches verifies a released hold against the completion's
+// transcript. The node can run the queued input without reporting a stop in between.
+func (s *Service) endedSupervisionMatches(ctx context.Context, id string, end supervisionEnd) bool {
+	return !end.hold.At.IsZero() && (!end.hold.PushReleased || s.supervisionTurnIsCurrent(ctx, id, end.hold))
+}
+
+// supervising reports whether the current supervision round holds the conversation's pushes.
 func (s *Service) supervising(id string) bool {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.holds[id].active(time.Now())
+	hold := b.holds[id]
+	return !hold.PushReleased && hold.active(time.Now())
 }
 
 func (s *Service) heldConversations() []string {
@@ -345,7 +414,7 @@ func (s *Service) heldConversations() []string {
 	now := time.Now()
 	out := make([]string, 0, len(b.holds))
 	for id, hold := range b.holds {
-		if hold.active(now) {
+		if !hold.PushReleased && hold.active(now) {
 			out = append(out, id)
 		}
 	}

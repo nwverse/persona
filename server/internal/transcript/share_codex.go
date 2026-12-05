@@ -74,7 +74,7 @@ func projectCodexShare(ctx context.Context, data []byte, source, incarnation str
 		}
 		final := segments[len(segments)-1]
 		for _, clean := range segments[:len(segments)-1] {
-			current.work = append(current.work, devicewire.ShareExecution{Kind: "text", Text: ShareDisplayText(clean)})
+			current.work = append(current.work, devicewire.ShareExecution{Kind: devicewire.ShareExecutionKindText, Text: ShareDisplayText(clean)})
 		}
 		identity := shareDigest([]byte("turn:" + current.id))
 		first := current.first
@@ -83,7 +83,7 @@ func projectCodexShare(ctx context.Context, data []byte, source, incarnation str
 		} else {
 			f.FirstSeen[identity] = first
 		}
-		out.Messages = append(out.Messages, devicewire.ShareProjectionMessage{Identity: identity, FirstSeen: first, Timestamp: current.timestamp, Message: devicewire.PublicShareMessage{Role: "assistant", Text: ShareDisplayText(final), Execution: current.work}})
+		out.Messages = append(out.Messages, devicewire.ShareProjectionMessage{Identity: identity, FirstSeen: first, Timestamp: current.timestamp, Message: devicewire.PublicShareMessage{Role: devicewire.PublicShareRoleAssistant, Text: ShareDisplayText(final), Execution: current.work}})
 		return len(out.Messages) <= ShareLogicalLimit
 	}
 	for start := 0; start < boundary; {
@@ -191,7 +191,7 @@ func projectCodexShare(ctx context.Context, data []byte, source, incarnation str
 					current.bad = true
 					continue
 				}
-				current.work = append(current.work, devicewire.ShareExecution{Kind: "tool", ToolID: shareDigest([]byte(item.ID)), Name: "command", Arguments: ShareDisplayText(arguments), Results: []devicewire.ShareResult{{Text: ShareDisplayText(clean)}}})
+				current.work = append(current.work, devicewire.ShareExecution{Kind: devicewire.ShareExecutionKindTool, ToolID: devicewire.ShareToolID(shareDigest([]byte(item.ID))), Name: "command", Arguments: ShareDisplayText(arguments), Results: []devicewire.ShareResult{{Text: ShareDisplayText(clean)}}})
 			case "McpToolCall", "mcp_tool_call":
 				name, err := SanitizeShareText(item.Tool)
 				if err != nil {
@@ -217,7 +217,7 @@ func projectCodexShare(ctx context.Context, data []byte, source, incarnation str
 						results = append(results, devicewire.ShareResult{Text: ShareDisplayText(clean)})
 					}
 				}
-				current.work = append(current.work, devicewire.ShareExecution{Kind: "tool", ToolID: shareDigest([]byte(item.ID)), Name: ShareDisplayText(name), Arguments: ShareDisplayText(arguments), Results: results})
+				current.work = append(current.work, devicewire.ShareExecution{Kind: devicewire.ShareExecutionKindTool, ToolID: devicewire.ShareToolID(shareDigest([]byte(item.ID))), Name: ShareDisplayText(name), Arguments: ShareDisplayText(arguments), Results: results})
 			case "Reasoning", "reasoning", "ContextCompaction", "context_compaction":
 				// Never publish thinking or model context.
 			default:

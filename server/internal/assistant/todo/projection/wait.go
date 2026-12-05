@@ -25,6 +25,22 @@ func cloneWait(w *assistantwire.TodoWait) *assistantwire.TodoWait {
 		return nil
 	}
 	out := *w
+	if w.Watch != nil {
+		watch := *w.Watch
+		if watch.Observation != nil {
+			observation := *watch.Observation
+			if observation.Result != nil {
+				result := *observation.Result
+				observation.Result = &result
+			}
+			if observation.Failure != nil {
+				failure := *observation.Failure
+				observation.Failure = &failure
+			}
+			watch.Observation = &observation
+		}
+		out.Watch = &watch
+	}
 	if w.Contact != nil {
 		c := *w.Contact
 		out.Contact = &c
@@ -58,6 +74,15 @@ func buildParkedWait(sv *Supervision) *assistantwire.TodoWait {
 		w.WaitingOn = strings.TrimSpace(ev.Target)
 		w.WakeCondition = strings.TrimSpace(ev.Wake)
 		w.URL = strings.TrimSpace(ev.URL)
+		if ev.Kind == "watch" && ev.Watch != nil {
+			watch := *ev.Watch
+			watch.Observation = pk.WatchObservation
+			watch.Stopped = pk.WatchStopped
+			if rv := latestReview(sv); rv != nil {
+				watch.ParkAt = utc(rv.At)
+			}
+			w.Watch = &watch
+		}
 		if c := ev.Contact; c != nil {
 			channel := strings.TrimSpace(c.Channel)
 			if channel != "" {
@@ -100,6 +125,8 @@ func parkedWaitKind(pk *Parked) assistantwire.TodoWaitKind {
 	}
 	if pk.Evidence != nil {
 		switch pk.Evidence.Kind {
+		case "watch":
+			return assistantwire.TodoWaitKindExternalEvent
 		case parkEvidencePersonReply:
 			return assistantwire.TodoWaitKindPersonReply
 		case parkEvidenceMergeReview:
@@ -211,7 +238,7 @@ func BlockerWait(b assistantwire.TodoActiveBlocker) assistantwire.TodoWait {
 	}
 	label, u := ExternalBlockerDisplay(b.TargetRef)
 	kind := assistantwire.TodoWaitKindExternalEvent
-	if b.Kind == assistantwire.TodoActiveBlockerKindExternalPR {
+	if b.Kind == assistantwire.TodoActiveBlockerKindExternalPr {
 		kind = assistantwire.TodoWaitKindPrMerge
 	}
 	return assistantwire.TodoWait{Kind: kind, WaitingOn: label, URL: u}
@@ -350,8 +377,8 @@ func buildUsageLimitWait(rn run) *assistantwire.TodoWait {
 		WaitingOn: strings.TrimSpace(rn.title()),
 		Since:     utc(rn.since()),
 	}
-	if rn.s.Work != nil && rn.s.Work.WakeAt != nil && !rn.s.Work.WakeAt.IsZero() {
-		w.WakeAt = utc(*rn.s.Work.WakeAt)
+	if rn.s.Work != nil && !rn.s.Work.WakeAt.IsZero() {
+		w.WakeAt = utc(rn.s.Work.WakeAt)
 	} else if reset := usageLimitReset(*rn.s); reset != nil && !reset.IsZero() {
 		w.WakeAt = utc(*reset)
 	}
@@ -381,8 +408,8 @@ func buildRunWaitsWait(rn run) *assistantwire.TodoWait {
 			w.Reason = strings.TrimSpace(work.Line)
 		}
 		w.WakeCondition = strings.TrimSpace(work.Then)
-		if work.WakeAt != nil && !work.WakeAt.IsZero() {
-			w.WakeAt = utc(*work.WakeAt)
+		if !work.WakeAt.IsZero() {
+			w.WakeAt = utc(work.WakeAt)
 		}
 		if work.CI != nil {
 			if !work.CI.FallbackAt.IsZero() {

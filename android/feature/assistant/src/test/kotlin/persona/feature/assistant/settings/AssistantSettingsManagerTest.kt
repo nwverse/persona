@@ -59,6 +59,8 @@ class AssistantSettingsManagerTest {
                     else -> previous.autoSupervisionMessages
                 },
                 memoryExtensionStandingBytes = update.memoryExtensionStandingBytes ?: previous.memoryExtensionStandingBytes,
+                orchestrationPolicy = update.orchestrationPolicy ?: previous.orchestrationPolicy,
+                interjectBackground = update.interjectBackground ?: previous.interjectBackground,
             ).also { values[owner] = it }
         }
         override suspend fun memory() = emptyList<MemoryFile>()

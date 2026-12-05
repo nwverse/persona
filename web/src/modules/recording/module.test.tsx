@@ -245,6 +245,6 @@ describe("the recording module", () => {
 
   it("refuses a second module that claims the same knowledge kind", () => {
     registerModule(recording);
-    expect(() => registerModule({ ...recording, id: "recording-two" })).toThrow(/knowledge kind "recordings"/);
+    expect(() => registerModule({ ...recording, id: "recording-two", routes: [], navItems: [] })).toThrow(/knowledge kind "recordings"/);
   });
 });

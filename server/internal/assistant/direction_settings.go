@@ -9,27 +9,13 @@ import (
 	"strings"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// directionPromptSettingPrefix exposes the existing direction notes through persona_settings. "prompt" is the
-// assistant-facing name; the stored value and its delivery remain direction_notes.go's single source of truth.
-const (
-	directionPromptSettingPrefix = "direction."
-	directionPromptSettingSuffix = ".prompt"
-)
+func directionPromptSettingKey(id string) string { return settings.DirectionPromptKey(id) }
 
-func directionPromptSettingKey(id string) string {
-	return directionPromptSettingPrefix + id + directionPromptSettingSuffix
-}
-
-func directionPromptSettingID(key string) (string, bool) {
-	if !strings.HasPrefix(key, directionPromptSettingPrefix) || !strings.HasSuffix(key, directionPromptSettingSuffix) {
-		return "", false
-	}
-	id := strings.TrimSuffix(strings.TrimPrefix(key, directionPromptSettingPrefix), directionPromptSettingSuffix)
-	return id, id != ""
-}
+func directionPromptSettingID(key string) (string, bool) { return settings.DirectionPromptID(key) }
 
 // directionOwnSettings adds the current directions to the ordinary settings catalog. Reads stay available to every
 // assistant conversation; toolPersonaSettings enforces the main-only write boundary before dispatch.
@@ -107,29 +93,7 @@ func directionPromptEdit(before string, raw json.RawMessage) (string, error) {
 // directionPromptChanged returns the changed text with nearby context, so a late edit remains visible after the
 // card's display clip instead of showing the same unchanged prefix on both sides. Inputs are valid UTF-8.
 func directionPromptChanged(before, after string) (string, string) {
-	b, a := []rune(before), []rune(after)
-	prefix := 0
-	for prefix < len(b) && prefix < len(a) && b[prefix] == a[prefix] {
-		prefix++
-	}
-	suffix := 0
-	for suffix < len(b)-prefix && suffix < len(a)-prefix && b[len(b)-1-suffix] == a[len(a)-1-suffix] {
-		suffix++
-	}
-	const contextRunes = 40
-	start := max(0, prefix-contextRunes)
-	beforeEnd, afterEnd := min(len(b), len(b)-suffix+contextRunes), min(len(a), len(a)-suffix+contextRunes)
-	beforeText, afterText := string(b[start:beforeEnd]), string(a[start:afterEnd])
-	if start > 0 {
-		beforeText, afterText = "…"+beforeText, "…"+afterText
-	}
-	if beforeEnd < len(b) {
-		beforeText += "…"
-	}
-	if afterEnd < len(a) {
-		afterText += "…"
-	}
-	return beforeText, afterText
+	return changedExcerpt(before, after)
 }
 
 // setDirectionPromptSetting prepares a card against the exact notes_at read. Approval applies that same computed edit,
@@ -155,6 +119,8 @@ func (s *Service) setDirectionPromptSetting(ctx context.Context, id, name string
 	shownBefore, shownAfter := directionPromptChanged(before, after)
 	return &ownChange{
 		applyChecksProposal: true,
+		preview:             &settingChangePreview{before: before, after: after},
+		proposalDigest:      settingProposalDigest(key, "set", before, after),
 		cardText: func(l i18n.Lang) string {
 			return i18n.T(l, "assistant-settings_tool.change_direction_prompt", i18n.Args{
 				"name": name, "before": clipped(l, shownBefore), "after": clipped(l, shownAfter),

@@ -2,21 +2,26 @@
 import { lazy, Suspense, useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { COMPACT_FEATURE, NEW_MAIN_FEATURE } from "../lib/compaction";
 import { useCanDeleteConversation } from "../lib/conversation-delete";
+import { canFileSessionToDirection, useDirectionSessionsOn } from "../lib/direction-sessions-gate";
+import { useDirectionTree } from "../lib/direction-tree";
 import { CLEAR_MAIN_FEATURE, clearMainContext, useMainClearing } from "../lib/main-clear";
 import { navigate, routeAt, type Route } from "../lib/router";
 import { sameValue } from "../lib/stable-lines";
 import { getState, hubHas, useStore } from "../lib/store";
 import type { Session } from "../lib/types";
+import { useConversationArrange } from "../lib/use-conversation-arrange";
 import { Dialog, Loading, Menu, type MenuItem, type ToastAction } from "../ui/atoms";
 import type { MenuAt } from "../ui/menu-model";
 import { t } from "../i18n";
-import { ConversationDeleteConfirmation, conversationMenuDeps, conversationMenuItems, type ConversationMenuDeps, type ConversationMenuOptions } from "./ConversationMenu";
+import { conversationMenuDeps, type ConversationMenuDeps, type ConversationMenuOptions } from "./ConversationMenu";
+import { ConversationDeleteConfirmation, conversationMenuItems } from "./ConversationMenuItems";
 import type { DeleteConversationDialogDeps } from "./DeleteConversationDialog";
 import { lazyDialog } from "./LazyOverlay";
 import type { NewMainDialogDeps } from "./assistant/NewMainDialog";
 
 const LazyDeleteConversationDialog = lazy(() => import("./DeleteConversationDialog").then((m) => ({ default: m.DeleteConversationDialog })));
 const LazyNewMainDialog = lazyDialog(() => import("./assistant/NewMainDialog").then((m) => m.NewMainDialog));
+const LazyMoveToDirectionDialog = lazyDialog(() => import("./MoveToDirectionDialog").then((m) => m.MoveToDirectionDialog));
 
 export interface MainCapabilities {
   canCompact: boolean;
@@ -38,6 +43,7 @@ export interface ConversationRowMenuViewProps {
   items: MenuItem[];
   deleting: boolean;
   startingNewMain?: boolean;
+  movingToDirection?: boolean;
   onClose: () => void;
   onNewMainClose?: () => void;
   onNavigate?: () => void;
@@ -73,6 +79,8 @@ export interface ConversationRowMenuDeps {
   subscribeScopeKey?: (listener: () => void) => () => void;
   /** Controlled delete eligibility or reader (bypasses `useCanDeleteConversation` when supplied). */
   canDelete?: boolean | ((s: Session, options: { main: boolean; builtIn?: boolean }) => boolean);
+  /** Controlled direction-filing eligibility (bypasses `useDirectionSessionsOn` / `useDirectionTree` when supplied). */
+  canMoveToDirection?: boolean;
   /** Subscribe to delete eligibility updates when `canDelete` is a reader. */
   subscribeCanDelete?: (listener: () => void) => () => void;
   /** Controlled main-chat capabilities or reader (bypasses `useStore` when supplied). */
@@ -120,7 +128,10 @@ export interface ConversationRowMenuProps {
   anchor: HTMLElement;
   at?: MenuAt;
   onClose: () => void;
-  onArrange?: () => void;
+  /** The ordinary conversations this one is ordered among (the sidebar's Recent): Move up / Move down / Use activity
+   *  time, the keyboard's and a finger's way to what a press and hold does (hold-arrange.ts). */
+  order?: readonly Session[];
+  onEditTagGroups?: () => void;
   onNavigate?: () => void;
   deps?: ConversationRowMenuDeps;
 }
@@ -286,6 +297,7 @@ export function ConversationRowMenuView({
   items,
   deleting,
   startingNewMain,
+  movingToDirection,
   onClose,
   onNewMainClose,
   onNavigate,
@@ -329,6 +341,9 @@ export function ConversationRowMenuView({
       />
     );
   }
+  if (movingToDirection) {
+    return <LazyMoveToDirectionDialog key={menuKey} open session={s} onClose={onClose} />;
+  }
   if (renderMenu) {
     return <>{renderMenu({ anchor: at.anchor ?? null, point: at.point, onClose, items, menuKey })}</>;
   }
@@ -364,6 +379,20 @@ function DefaultMainCapabilitiesBridge({
   return <>{render({ canCompact, canClearMain, canNewMain, clearingMain })}</>;
 }
 
+function DefaultMoveDirectionBridge({
+  s,
+  render,
+}: {
+  s: Session;
+  render: (canMove: boolean) => ReactNode;
+}) {
+  const enabled = useDirectionSessionsOn();
+  const tree = useDirectionTree();
+  const assistant = useStore((st) => st.assistant);
+  const canMove = enabled && canFileSessionToDirection(s, { tree, assistant });
+  return <>{render(canMove)}</>;
+}
+
 interface ConversationRowMenuBodyProps {
   s: Session;
   main: boolean;
@@ -371,19 +400,22 @@ interface ConversationRowMenuBodyProps {
   builtIn?: boolean;
   at: MenuAt;
   canDelete: boolean;
+  canMoveToDirection: boolean;
   mainCaps: MainCapabilities;
   deleting: boolean;
   startingNewMain: boolean;
+  movingToDirection: boolean;
   hasCustomItems: boolean;
   controlledItems?: readonly MenuItem[];
-  hasArrange: boolean;
+  orderItems: MenuItem[];
+  hasEditTagGroups: boolean;
   effectiveEpoch: number;
   deletingGen: number;
   newMainGen: number;
   deps?: ConversationRowMenuDeps;
   depsRef: { current?: ConversationRowMenuDeps };
   onCloseRef: { current: () => void };
-  onArrangeRef: { current?: () => void };
+  onEditTagGroupsRef: { current?: () => void };
   onNavigateRef: { current?: () => void };
   canDeleteRef: { current: boolean };
   mainCapsRef: { current: MainCapabilities };
@@ -394,6 +426,7 @@ interface ConversationRowMenuBodyProps {
   scopeToken: string;
   openDelete: () => void;
   openNewMain: () => void;
+  openMoveToDirection: () => void;
   canSubmitNewMain: () => boolean;
 }
 
@@ -404,19 +437,22 @@ function ConversationRowMenuBody({
   builtIn,
   at,
   canDelete,
+  canMoveToDirection,
   mainCaps,
   deleting,
   startingNewMain,
+  movingToDirection,
   hasCustomItems,
   controlledItems,
-  hasArrange,
+  orderItems,
+  hasEditTagGroups,
   effectiveEpoch,
   deletingGen,
   newMainGen,
   deps,
   depsRef,
   onCloseRef,
-  onArrangeRef,
+  onEditTagGroupsRef,
   onNavigateRef,
   canDeleteRef,
   mainCapsRef,
@@ -427,6 +463,7 @@ function ConversationRowMenuBody({
   scopeToken,
   openDelete,
   openNewMain,
+  openMoveToDirection,
   canSubmitNewMain,
 }: ConversationRowMenuBodyProps) {
   useLayoutEffect(() => {
@@ -511,6 +548,7 @@ function ConversationRowMenuBody({
           builtIn,
           canDelete,
           onDelete: openDelete,
+          ...(canMoveToDirection ? { onMoveToDirection: openMoveToDirection } : {}),
           canCompact: mainCaps.canCompact,
           canClearMain: mainCaps.canClearMain,
           canNewMain: mainCaps.canNewMain,
@@ -531,16 +569,22 @@ function ConversationRowMenuBody({
       },
     });
   }
-  if (hasArrange && !builtIn) {
+  if (hasEditTagGroups && !builtIn) {
     baseItems.unshift({
-      key: "arrange",
-      label: t("conversation-menu.arrange_chats"),
-      icon: "menu",
+      key: "tag-groups",
+      label: t("sidebar.tag_groups_customize"),
+      icon: "tag",
       onSelect: () => {
         if (!isMenuCurrent()) return;
-        onArrangeRef.current?.();
+        onEditTagGroupsRef.current?.();
       },
     });
+  }
+  if (orderItems.length && !builtIn) {
+    // before the destructive end, set off by a hairline
+    const at = baseItems.findIndex((it) => it.danger);
+    const moves = orderItems.map((it, i) => ({ ...it, divider: i === 0, onSelect: () => (isMenuCurrent() ? it.onSelect() : undefined) }));
+    baseItems.splice(at < 0 ? baseItems.length : at, 0, ...moves);
   }
 
   const items = fenceMenuItems(baseItems, effectiveEpoch, pendingActionsRef.current, isMenuCurrent, isOpCurrent);
@@ -550,6 +594,7 @@ function ConversationRowMenuBody({
     items,
     deleting,
     startingNewMain: startingNewMain && mainCaps.canNewMain,
+    movingToDirection,
     onClose: () => {
       if (isMenuCurrent()) onCloseRef.current();
     },
@@ -574,7 +619,7 @@ function ConversationRowMenuBody({
 }
 
 /** The menu of a row (`at`: where a right click opened it; without it, beside `anchor`). */
-export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onClose, onArrange, onNavigate, deps }: ConversationRowMenuProps) {
+export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onClose, order, onEditTagGroups, onNavigate, deps }: ConversationRowMenuProps) {
   const trackedScope = useTrackedScope(deps?.scopeKey, deps?.subscribeScopeKey);
   const rowScope = JSON.stringify([trackedScope.token, s.machine_id, s.session_id, s.manager ?? "", main, Boolean(builtIn)]);
   const [scope, setScope] = useState<{ key: string; epoch: number }>(() => ({ key: rowScope, epoch: 1 }));
@@ -625,6 +670,12 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
     ? Boolean(deps?.startingNewMain)
     : (localNewMainState.epoch === effectiveEpoch && localNewMainState.gen === newMainGen && localNewMainState.open);
 
+  const [localMoveDirection, setLocalMoveDirection] = useState<{ epoch: number; open: boolean }>(() => ({
+    epoch: effectiveEpoch,
+    open: false,
+  }));
+  const movingToDirection = localMoveDirection.epoch === effectiveEpoch && localMoveDirection.open;
+
   const canDeleteDep = deps?.canDelete;
   const readControlledCanDelete = useCallback((): boolean | undefined => {
     if (canDeleteDep === undefined) return undefined;
@@ -659,7 +710,7 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
   const activeNewMainGenRef = useRef(newMainGen);
   const depsRef = useRef(deps);
   const onCloseRef = useRef(onClose);
-  const onArrangeRef = useRef(onArrange);
+  const onEditTagGroupsRef = useRef(onEditTagGroups);
   const onNavigateRef = useRef(onNavigate);
   const canDeleteRef = useRef(controlledCanDelete ?? false);
   const mainCapsRef = useRef<MainCapabilities>(controlledMainCaps ?? NO_MAIN_CAPABILITIES);
@@ -673,7 +724,7 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
   useLayoutEffect(() => {
     depsRef.current = deps;
     onCloseRef.current = onClose;
-    onArrangeRef.current = onArrange;
+    onEditTagGroupsRef.current = onEditTagGroups;
     onNavigateRef.current = onNavigate;
     sRef.current = s;
     mainRef.current = main;
@@ -750,10 +801,16 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
     depsRef.current?.onStartingNewMainChange?.(true);
   };
 
+  const openMoveToDirection = () => {
+    if (!isMenuCurrent() || mainRef.current || builtInRef.current || leader) return;
+    setLocalMoveDirection({ epoch: capturedEpoch, open: true });
+  };
+
   const p = at ?? { anchor };
   const hasCustomItems = deps?.items !== undefined;
-  const hasArrange = Boolean(onArrange);
-  const renderBody = (canDelete: boolean, mainCaps: MainCapabilities) => (
+  const orderItems = useOrderItems(s, order);
+  const hasEditTagGroups = Boolean(onEditTagGroups);
+  const renderBody = (canDelete: boolean, mainCaps: MainCapabilities, canMoveToDirection: boolean) => (
     <ConversationRowMenuBody
       s={s}
       main={main}
@@ -761,19 +818,22 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
       builtIn={builtIn}
       at={p}
       canDelete={canDelete}
+      canMoveToDirection={canMoveToDirection}
       mainCaps={mainCaps}
       deleting={deleting}
       startingNewMain={startingNewMain}
+      movingToDirection={movingToDirection}
       hasCustomItems={hasCustomItems}
       controlledItems={controlledItems}
-      hasArrange={hasArrange}
+      orderItems={orderItems}
+      hasEditTagGroups={hasEditTagGroups}
       effectiveEpoch={effectiveEpoch}
       deletingGen={capturedGen}
       newMainGen={capturedNewMainGen}
       deps={deps}
       depsRef={depsRef}
       onCloseRef={onCloseRef}
-      onArrangeRef={onArrangeRef}
+      onEditTagGroupsRef={onEditTagGroupsRef}
       onNavigateRef={onNavigateRef}
       canDeleteRef={canDeleteRef}
       mainCapsRef={mainCapsRef}
@@ -784,15 +844,23 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
       scopeToken={trackedScope.token}
       openDelete={openDelete}
       openNewMain={openNewMain}
+      openMoveToDirection={openMoveToDirection}
       canSubmitNewMain={() => isMenuCurrent() && mainRef.current && liveCanNewMain()}
     />
   );
 
+  const withMoveDirection = (canDelete: boolean, mainCaps: MainCapabilities) => {
+    if (!main && !builtIn && !leader && !hasCustomItems && deps?.canMoveToDirection === undefined) {
+      return <DefaultMoveDirectionBridge s={s} render={(canMove) => renderBody(canDelete, mainCaps, canMove)} />;
+    }
+    return renderBody(canDelete, mainCaps, Boolean(deps?.canMoveToDirection));
+  };
+
   const withMainCaps = (canDelete: boolean) => {
     if (main && !builtIn && !hasCustomItems && mainCapsDep === undefined) {
-      return <DefaultMainCapabilitiesBridge s={s} render={(caps) => renderBody(canDelete, caps)} />;
+      return <DefaultMainCapabilitiesBridge s={s} render={(caps) => withMoveDirection(canDelete, caps)} />;
     }
-    return renderBody(canDelete, controlledMainCaps ?? NO_MAIN_CAPABILITIES);
+    return withMoveDirection(canDelete, controlledMainCaps ?? NO_MAIN_CAPABILITIES);
   };
 
   if (canDeleteDep === undefined && !hasCustomItems) {
@@ -802,3 +870,20 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
 }
 
 export default ConversationRowMenu;
+
+/** Move up / Move down among `order` and, once the order is the user's own, Use activity time (#12017): what a press and
+ *  hold on a row does (hold-arrange.ts), for the keyboard and a finger. */
+function useOrderItems(s: Session, order: readonly Session[] | undefined): MenuItem[] {
+  const rows = order ?? NO_ROWS;
+  const { saved, step, reset } = useConversationArrange(rows);
+  const index = rows.findIndex((row) => row.session_id === s.session_id);
+  if (index < 0) return [];
+  const tip = t("conversation-order.hold_hint");
+  return [
+    { key: "move-up", label: t("conversation-order.menu_move_up"), icon: "up", tip, disabled: index === 0, onSelect: () => step(s.session_id, -1) },
+    { key: "move-down", label: t("conversation-order.menu_move_down"), icon: "arrowDown", tip, disabled: index === rows.length - 1, onSelect: () => step(s.session_id, 1) },
+    ...(saved?.length ? [{ key: "order-reset", label: t("conversation-order.order_reset"), icon: "clock" as const, onSelect: reset }] : []),
+  ];
+}
+
+const NO_ROWS: readonly Session[] = [];

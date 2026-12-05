@@ -30,6 +30,7 @@ type assistantNode struct {
 	sentItems     map[string][]proto.Item // user transcript items written by successful supervision assistant.send calls, by session_id
 	omitSentItems bool                    // suppress sentItems writes to simulate RPC success without a transcript item
 	itemReads     int                     // session.items calls handled
+	instructions  string                  // latest assistant.prepare text, written to both CLAUDE.md and AGENTS.md
 	// assistant.handoff answers handoff; assistant.compact notes the session and answers compactErr
 	// (assistant_main_test.go).
 	handoff    map[string]any
@@ -57,6 +58,7 @@ func newAssistantNode(t *testing.T, h *Hub) *assistantNode {
 				return map[string]any{"agent": agent}, nil
 			}
 		case "assistant.prepare":
+			n.instructions, _ = p["claude_md"].(string)
 			return map[string]any{"cwd": "/home/me/.persona/assistant"}, nil
 		case "node.configure":
 			n.kept = nil
@@ -141,8 +143,10 @@ func newAssistantNode(t *testing.T, h *Hub) *assistantNode {
 	t.Cleanup(func() { cancel(); _ = h2nW.Close(); _ = n2hW.Close() })
 	n.m = newMachine(h, MachineConfig{ID: "server", Name: "server", Kind: "local"})
 	n.m.peer = hubSide
+	h.fleet.mu.Lock()
 	h.machines = append(h.machines, n.m)
 	h.byID["server"] = n.m
+	h.fleet.mu.Unlock()
 	return n
 }
 

@@ -1,3 +1,4 @@
+import { registerSnapshotTaskpool } from './support/session-snapshot-taskpool.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
@@ -19,6 +20,7 @@ import {
   parseStoredHubModules,
   serializeStoredHubModules
 } from '../entry/src/main/ets/core/XiaoYiActions.ts';
+import { stopClientTimers, testFixture } from './support/test-resources.mjs';
 
 const liveState = {
   systemEnabled: true,
@@ -29,6 +31,7 @@ globalThis.__parityLiveViewState = liveState;
 
 registerHooks({
   resolve(specifier, context, next) {
+    if (specifier === '@kit.PerformanceAnalysisKit') return { url: 'parity:hilog', shortCircuit: true };
     if (specifier === '@kit.LiveViewKit') return { url: 'parity:liveview-kit', shortCircuit: true };
     if (specifier === '@kit.AbilityKit') return { url: 'parity:ability-kit', shortCircuit: true };
     if (specifier === '@ohos.wantAgent') return { url: 'parity:want-agent', shortCircuit: true };
@@ -37,11 +40,11 @@ registerHooks({
       if ([
         '../core/BackgroundActivity', '../core/ChatForwardWire', '../core/ChatSendFeedback',
         '../core/DictationLanguage', '../core/Markdown', '../core/PhoneInterfaceStyle',
-        './Wire', './AgentAttention', './AssistantView', './DemoRepository', './NavigationContext',
+        './Wire', './ClientBootstrap', './AgentAttention', './SessionArchive', './SessionRelations', './AssistantView', './DemoRepository', './NavigationContext',
         './ChatDraftStore', './HubRepository', './MutationStore', './Compatibility',
-        './InteractionDecision', '../core/ClientLocale', '../core/Domain', '../core/HubModules',
+        './InteractionDecision', '../core/ClientLocale', '../core/WorkPresentation', '../core/Domain', '../core/HubModules',
         '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent',
-        '../core/TranscriptCache', '../core/XiaoYiActions', '../core/NextSuggestions'
+        '../core/SessionSnapshot', '../core/HubAccess', '../core/HubCompat', '../core/TranscriptCache', '../core/XiaoYiActions', '../core/MessageImageGallery', '../core/ConversationPlan', '../core/AgentEvents', '../core/NextSuggestions', '../core/RewindEdit', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/LabsSettings', '../core/MultiComputerLaunch', '../core/ClaudeTakeover', '../core/MeshPairing', '../core/AssistantWatches', '../core/SupervisionFleet', '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue'
       ].includes(specifier)) {
         const base = new URL(specifier, context.parentURL);
         return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
@@ -59,7 +62,7 @@ registerHooks({
     if (specifier.endsWith('/core/HubModules')) {
       return { url: new URL('../core/HubModules.ts', context.parentURL).href, shortCircuit: true };
     }
-    if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.')) {
+    if (context.parentURL && /\.(?:ets|ts)$/.test(new URL(context.parentURL).pathname) && specifier.startsWith('.') && !/\.[a-z]+$/i.test(specifier)) {
       const base = new URL(specifier, context.parentURL);
       return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
     }
@@ -98,6 +101,7 @@ registerHooks({
         `
       };
     }
+    if (url === 'parity:hilog') return { format: 'module', shortCircuit: true, source: 'export const hilog = { info() {} };' };
     if (url === 'parity:want-agent' || url === 'parity:noop') return { format: 'module', shortCircuit: true, source: 'export {};' };
     if (url === 'parity:arkts') {
       return {
@@ -165,6 +169,18 @@ registerHooks({
           export const segment = encodeURIComponent;
           export const withSourceContext = text => text;
           export const messageDisplay = text => text;
+          export function decodeContinuationState() { return undefined; }
+          export async function clearWidgetSnapshot() {}
+          export function scheduleWidgetSnapshotSync() {}
+          export const conversationTopicsStore = { forgetHub(){}, invalidate(){}, reconnect(){} };
+          export function parseReplyTokenUsage() { return undefined; }
+          export class IndexedArchiveStore { allowHub(){} hubEpoch(){return 0;} scopeFor(h,m,e=0){return JSON.stringify([h,m,e]);} isOpen(){return false;} isScopeCurrent(){return true;} async open(){} async close(){} async purgeHub(){} async clearOnDemo(){} async search(){return [];} async indexConversations(){} async indexMessages(){} async indexKnowledge(){} }
+          export class LocalAiBridge { allowHub(){} async initialize(){} async release(){} async purgeHub(){} async indexImage(){return false;} async searchImages(){return [];} async answerFromArchive(){return {query:'',answer:'',engine:'extractive_fallback',citations:[],promptBytes:0,redactionCount:0,rejectedCrossScopeCount:0,truncated:false};} getDiagnostics(){return {localChatModelSupported:false,ragSupported:false,retrievalSupported:false,visionSearchSupported:false,activeRagEngine:'extractive_fallback',indexedImageCount:0,lastError:''};} }
+          export class ConfidentialVault { probeCapability(){return {capability:'SystemCapability.Security.ConfidentialSpace',capabilitySupported:false,enclaveAppConfigured:false,assetStoreReady:false,mode:'asset_store_fallback',lastProbeError:''};} async remove(){} async redactForLocalInference(_h,t){return {redactedText:t,redactionCount:0,categories:[],mode:'asset_store_fallback',enclaveUsed:false,fallbackReason:''};} }
+          export const nativePushKit = { diagnosticsSnapshot(){return {status:'idle',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, async inspectToken(){return {status:'unavailable',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, getTokenForCopy(){return '';} };
+          export const preferences = { async getPreferences(){ return { getSync:()=>'', putSync(){}, async flush(){} }; } };
+          export const replyTranslationStore = { pauseAll(){}, resumeAll(){}, resetAll(){}, async loadLocalPrefs(){}, toggle(){}, retry(){}, async setDefaultReplyMode(){}, async fetchRemotePrefs(){ return { enabled:false, target:'zh-Hans', mail:true }; }, async saveRemotePrefs(){ return true; } };
+          export class ReplyTranslationOwner { constructor(scopeKey='', callDirect=async()=>({}), deviceId=async()=>'') { this.scopeKey=scopeKey; this.callDirect=callDirect; this.deviceId=deviceId; } }
         `
       };
     }
@@ -178,6 +194,7 @@ registerHooks({
   }
 });
 
+registerSnapshotTaskpool();
 const { NativeLiveView } = await import('../entry/src/main/ets/platform/NativeLiveView.ets');
 const {
   decodeInteractionDecision,
@@ -186,6 +203,7 @@ const {
   interactionResolution
 } = await import('../entry/src/main/ets/models/InteractionDecision.ets');
 const { ClientModel } = await import('../entry/src/main/ets/models/ClientModel.ets');
+const createClient = testFixture(ClientModel, stopClientTimers);
 
 test('HubModules constants and module flag checks align with iOS HubModules.allows', () => {
   assert.equal(HUB_MODULES_MARKER, 'modules');
@@ -241,10 +259,11 @@ test('hasRegisteredPushRoute and shouldEndLiveViewOnBackground mirror iOS #16783
   assert.equal(shouldEndLiveViewOnBackground(false, false, false), false);
 });
 
-test('NativeLiveView.setForeground ends active non-demo LiveView on background without push route', async () => {
+test('NativeLiveView.setForeground ends active non-demo LiveView on background without push route', async (t) => {
   liveState.started = 0;
   liveState.stopped = 0;
   const lv = new NativeLiveView();
+  t.after(() => lv.stopNow());
   const ok = await lv.publishSample('working', 1_700_000_000_000);
   assert.equal(ok, true);
   assert.equal(lv.active, true);
@@ -311,7 +330,7 @@ test('InteractionDecision enforces no_hand_back and can_hand_back=false on dismi
 });
 
 test('ClientModel exposes module, page visibility, push route helpers, and background() passes push route and demo', async () => {
-  const model = new ClientModel();
+  const model = createClient();
   // Default fail-open before hello
   assert.equal(model.mailModuleAllowed(), true);
   assert.equal(model.larkModuleAllowed(), true);

@@ -4,6 +4,12 @@
 import { t } from "../i18n";
 import { MANAGER_HEADER } from "./manager-choice";
 import { api } from "./api";
+import type { HubUpgradeStatus } from "./hub-upgrade-wire";
+
+export type {
+  HubUpgradeAffected, HubUpgradeAttempt, HubUpgradeAttemptID, HubUpgradeCandidateID, HubUpgradeCategory,
+  HubUpgradeCheck, HubUpgradeCode, HubUpgradeEpoch, HubUpgradeNextStep, HubUpgradePhase, HubUpgradeSeverity, HubUpgradeStatus,
+} from "./hub-upgrade-wire";
 
 export interface BusyItem {
   machine_id: string;
@@ -29,6 +35,10 @@ export interface HubDevelopmentProgress {
 }
 
 export interface HubUpdateStatus {
+  /** Present when the hub has a controlled update result, attempt, or a revision that clears them. */
+  upgrade?: HubUpgradeStatus;
+  /** The hub process (#19084): when it started and how many errors it logged in the last `errors_hours` hours. Absent from an older hub. */
+  process?: { started_at: string; errors: number; errors_hours: number };
   can_cancel?: boolean;
   cancelling?: boolean;
   supports_preview?: boolean;
@@ -88,6 +98,42 @@ export interface HubUpdateStatus {
   source_behind?: boolean;
 }
 
+/** The shared status event omits details that are available only from the authorized HTTP response. */
+export interface HubUpdateEvent {
+  type: "hub_update";
+  event_seq?: number;
+  /** Older hubs sent the full status and omit this marker. */
+  redacted?: boolean;
+  update: HubUpdateStatus;
+}
+
+/** Keep authorized details while this Hub's redacted push advances the shared state. */
+export function mergeRedactedHubUpdate(previous: HubUpdateStatus | undefined, update: HubUpdateStatus): HubUpdateStatus {
+  if (!previous || previous.build !== update.build || previous.version !== update.version ||
+      previous.channel !== update.channel || previous.process?.started_at !== update.process?.started_at) return update;
+
+  const sameSource = (previous.source ?? "release") === (update.source ?? "release");
+  const previousLatest = previous.latest;
+  const latest = update.latest;
+  const sameCandidate = sameSource && previousLatest && latest && previousLatest.version === latest.version &&
+    previousLatest.build === latest.build && previousLatest.commit === latest.commit && previousLatest.backup_id === latest.backup_id &&
+    previous.upgrade?.candidate_id === update.upgrade?.candidate_id;
+  const previousDevelopment = previous.development;
+  const development = update.development;
+  return {
+    ...update,
+    latest: sameCandidate ? { ...latest, notes: previousLatest.notes } : latest,
+    update_url: sameSource ? previous.update_url : undefined,
+    update_url_from: sameSource ? previous.update_url_from : undefined,
+    development: development && previousDevelopment ? {
+      ...development,
+      backup_directory: development.backup_directory_is_default === previousDevelopment.backup_directory_is_default
+        ? previousDevelopment.backup_directory : undefined,
+      backup_default_directory: previousDevelopment.backup_default_directory,
+    } : development,
+  };
+}
+
 export interface HubUpdateRecord {
   source?: string;
   commit?: string;
@@ -108,7 +154,7 @@ export interface Skill {
   source: string; // user | builtin
 }
 
-export const hubUpdate = () => api<HubUpdateStatus>("/hub/update");
+export const hubUpdate = (options?: { signal?: AbortSignal; dedupe?: boolean }) => api<HubUpdateStatus>("/hub/update", options);
 /** `now`: don't wait for the assistant and the agents to be idle. */
 export const startHubUpdate = (now: boolean) => api<HubUpdateStatus>("/hub/update", { method: "POST", json: now ? { now: true } : {} });
 export const setHubUpdateSettings = (s: {
@@ -245,10 +291,20 @@ export { hubNoticeText } from "./hub-notice-text";
 
 const DISMISSED_KEY = "persona.hubNotice.dismissed";
 
-/** The lines the user closed, the last few (like the app's `hubNotice.dismissed`). */
-export function dismissedHubNotices(store: Pick<Storage, "getItem"> = localStorage): string[] {
+function defaultNoticeStore(): Storage | null {
   try {
-    const v: unknown = JSON.parse(store.getItem(DISMISSED_KEY) ?? "[]");
+    return typeof localStorage === "undefined" ? null : localStorage;
+  } catch {
+    return null;
+  }
+}
+
+/** The lines the user closed, the last few (like the app's `hubNotice.dismissed`). */
+export function dismissedHubNotices(store?: Pick<Storage, "getItem">): string[] {
+  const s = store ?? defaultNoticeStore();
+  if (!s) return [];
+  try {
+    const v: unknown = JSON.parse(s.getItem(DISMISSED_KEY) ?? "[]");
     return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
   } catch {
     return [];
@@ -256,8 +312,13 @@ export function dismissedHubNotices(store: Pick<Storage, "getItem"> = localStora
 }
 
 /** Remembers `key` as closed and returns the new list (the last 8). */
-export function dismissHubNotice(key: string, store: Pick<Storage, "getItem" | "setItem"> = localStorage): string[] {
-  const next = [...dismissedHubNotices(store).filter((k) => k !== key), key].slice(-8);
-  store.setItem(DISMISSED_KEY, JSON.stringify(next));
+export function dismissHubNotice(key: string, store?: Pick<Storage, "getItem" | "setItem">): string[] {
+  const s = store ?? defaultNoticeStore();
+  const next = [...dismissedHubNotices(s ?? undefined).filter((k) => k !== key), key].slice(-8);
+  try {
+    s?.setItem(DISMISSED_KEY, JSON.stringify(next));
+  } catch {
+    // storage blocked or full
+  }
   return next;
 }

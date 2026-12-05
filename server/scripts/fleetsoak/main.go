@@ -82,6 +82,10 @@ func main() {
 		}
 		return
 	}
+	if err := o.validate(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	ctx, cancel := context.WithTimeout(ctx, o.warmup+time.Duration(o.minutes)*time.Minute+15*time.Minute)
 	rep, err := run(ctx, &o)
@@ -100,8 +104,31 @@ func main() {
 		rep.Label, m.AllocMB.Median, m.CPUMs.Median, rep.Minutes, filepath.Join(o.out, "report.md"))
 }
 
+func (o *options) validate() error {
+	switch {
+	case o.machines < 1:
+		return fmt.Errorf("-machines must be >= 1 (got %d)", o.machines)
+	case o.sessions < 1:
+		return fmt.Errorf("-sessions must be >= 1 (got %d)", o.sessions)
+	case o.minutes < 1:
+		return fmt.Errorf("-minutes must be >= 1 (got %d)", o.minutes)
+	case o.clients < 0:
+		return fmt.Errorf("-clients must be >= 0 (got %d)", o.clients)
+	case o.interval <= 0:
+		return fmt.Errorf("-interval must be > 0 (got %s)", o.interval)
+	case o.warmup < 0:
+		return fmt.Errorf("-warmup must be >= 0 (got %s)", o.warmup)
+	case o.memRate < 0:
+		return fmt.Errorf("-memprofilerate must be >= 0 (got %d)", o.memRate)
+	}
+	return nil
+}
+
 // run is one soak: build, start, warm up, measure, stop, report. Everything it started is gone when it returns.
 func run(ctx context.Context, o *options) (*report, error) {
+	if err := o.validate(); err != nil {
+		return nil, err
+	}
 	tree, err := filepath.Abs(o.tree)
 	if err != nil {
 		return nil, err
@@ -188,40 +215,47 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if err := hub.Start(); err != nil {
 		return nil, err
 	}
-	exited := make(chan error, 1)
-	go func() { exited <- hub.Wait() }()
+	hubCtx, cancelHub := context.WithCancel(ctx)
+	defer cancelHub()
+	hubDone := make(chan struct{})
+	var hubErr error
+	go func() {
+		hubErr = hub.Wait()
+		close(hubDone)
+		cancelHub()
+	}()
 	defer func() {
+		cancelHub()
 		_ = syscall.Kill(-hub.Process.Pid, syscall.SIGTERM)
 		select {
-		case <-exited:
+		case <-hubDone:
 		case <-time.After(15 * time.Second):
 			_ = syscall.Kill(-hub.Process.Pid, syscall.SIGKILL)
-			<-exited
+			<-hubDone
 		}
 		_ = syscall.Kill(-hub.Process.Pid, syscall.SIGKILL) // whatever of its group is left
 	}()
 	alive := func() error {
 		select {
-		case err := <-exited:
-			exited <- err
-			return fmt.Errorf("the hub exited (%v): see hub.log", err)
+		case <-hubDone:
+			return fmt.Errorf("the hub exited (%v): see hub.log", hubErr)
 		default:
 			return ctx.Err()
 		}
 	}
 
-	if err := waitFor(ctx, alive, 90*time.Second, "the hub's health", func() bool {
-		return o.get(ctx, "/api/v1/health", nil) == nil
+	if err := waitFor(hubCtx, alive, 90*time.Second, "the hub's health", func() bool {
+		return o.get(hubCtx, "/api/v1/health", nil) == nil
 	}); err != nil {
 		return nil, err
 	}
-	if err := waitFor(ctx, alive, 3*time.Minute, "every computer online", func() bool {
+	if err := waitFor(hubCtx, alive, 3*time.Minute, "every computer online", func() bool {
 		var res struct {
 			Machines []struct {
 				Online bool `json:"online"`
 			} `json:"machines"`
 		}
-		if o.get(ctx, "/api/v1/machines", &res) != nil || len(res.Machines) != o.machines {
+		if o.get(hubCtx, "/api/v1/machines", &res) != nil || len(res.Machines) != o.machines {
 			return false
 		}
 		for _, m := range res.Machines {
@@ -233,7 +267,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 	}); err != nil {
 		return nil, err
 	}
-	rep.Catalog = o.loadMarket(ctx)
+	rep.Catalog = o.loadMarket(hubCtx)
 	say("market catalog: %d entries, %d with a channel; the channel list has %d from the market",
 		rep.Catalog.Entries, rep.Catalog.WithChannels, rep.Catalog.MarketChannels)
 
@@ -242,10 +276,10 @@ func run(ctx context.Context, o *options) (*report, error) {
 	for m := 1; m <= o.machines; m++ {
 		subscribed = append(subscribed, [2]string{machineID(m), sessionID(m, m%o.sessions)})
 	}
-	apps.run(ctx, o.hub, o.token, o.clients, subscribed)
+	apps.run(hubCtx, o.hub, o.token, o.clients, subscribed)
 
 	say("warming up for %s", o.warmup)
-	if err := sleep(ctx, alive, o.warmup); err != nil {
+	if err := sleep(hubCtx, alive, o.warmup); err != nil {
 		return nil, err
 	}
 	rep.LoadBefore = loadAverage(ctx)
@@ -258,7 +292,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 	say("measuring for %d minutes (load %s)", o.minutes, rep.LoadBefore)
 	for minute := 1; minute <= o.minutes; minute++ {
 		// A sample past the minute's end is there six seconds later: they come every five.
-		if err := sleep(ctx, alive, time.Until(start.Add(time.Duration(minute)*time.Minute+6*time.Second))); err != nil {
+		if err := sleep(hubCtx, alive, time.Until(start.Add(time.Duration(minute)*time.Minute+6*time.Second))); err != nil {
 			return nil, err
 		}
 		if p, err := readProcess(o.stats, "assistant", start, minute); err == nil && len(p.PerMinute) == minute {
@@ -272,7 +306,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if err := os.WriteFile(filepath.Join(o.stats, soakStopFile), nil, 0o600); err != nil {
 		return nil, err
 	}
-	if err := sleep(ctx, alive, 3*time.Second); err != nil { // the samplers look once a second, then write their profiles
+	if err := sleep(hubCtx, alive, 3*time.Second); err != nil { // the samplers look once a second, then write their profiles
 		return nil, err
 	}
 
@@ -478,6 +512,8 @@ func (o *options) loadMarket(ctx context.Context) catalogReport {
 // waitFor polls ok until it holds, the hub is gone or the time is up.
 func waitFor(ctx context.Context, alive func() error, within time.Duration, what string, ok func() bool) error {
 	deadline := time.Now().Add(within)
+	t := time.NewTicker(500 * time.Millisecond)
+	defer t.Stop()
 	for !ok() {
 		if err := alive(); err != nil {
 			return err
@@ -485,7 +521,14 @@ func waitFor(ctx context.Context, alive func() error, within time.Duration, what
 		if time.Now().After(deadline) {
 			return fmt.Errorf("no %s after %s", what, within)
 		}
-		time.Sleep(500 * time.Millisecond) // sleep-ok: polling another process
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			if err := alive(); err != nil {
+				return err
+			}
+			return ctx.Err()
+		}
 	}
 	return nil
 }

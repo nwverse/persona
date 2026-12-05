@@ -59,6 +59,52 @@ func (r *Registry) hasYielded(id string) bool {
 	return r.yielded[id] != nil
 }
 
+// RollbackTargetFor is the server-computed rollback affordance for a detail response: it reports
+// whether Rollback would accept the request for the snapshot p and which version it restores. It
+// returns the restored version, builtin=true when that target is the build's compiled-in built-in
+// predecessor (the anchored and anchor-less hand-off paths, #16263) and builtin=false for the
+// previous package, and ok=false when Rollback would refuse. Clients gate their Roll back control
+// on this instead of inferring it from PreviousVersion, which is empty in the anchor-less state
+// even though Rollback succeeds (#21926).
+//
+// The branch decision is a line-for-line mirror of Registry.Rollback's routing and
+// rollbackBuiltin's acceptance. An anchored built-in-predecessor row (PreviousOrigin names the
+// compiled-in built-in) routes exclusively to rollbackBuiltin even though PreviousVersion holds
+// that built-in's version; when this build does not yield the built-in, or the predecessor is not
+// verified, Rollback returns ErrIdentity and the affordance must say unavailable instead of
+// falling through to the PreviousVersion proxy (#21937). Like the action itself, the answer is
+// advisory and re-checked under the operation lock.
+func (r *Registry) RollbackTargetFor(p *Extension) (version string, builtin bool, ok bool) {
+	if p == nil || p.Record.Source != SourceInstalled || errors.Is(p.problemErr, ErrIdentity) || p.Record.AttachedPackage() {
+		return "", false, false
+	}
+	id := p.Record.ID
+	anchored := p.Record.PreviousOrigin == builtinOrigin(id)
+	anchorlessWithYield := p.Record.PreviousVersion == "" && r.hasYielded(id)
+	if p.Record.BuiltinPredecessor && (anchored || anchorlessWithYield) {
+		// Exactly Registry.Rollback's built-in branch: rollbackBuiltin accepts only a verified
+		// predecessor with a yielded snapshot of this build; otherwise it returns ErrIdentity.
+		if p.Record.VerifiedBuiltinPredecessor() {
+			if back := r.yieldedSnapshot(id); back != nil {
+				return back.Record.Version, true, true
+			}
+		}
+		return "", false, false
+	}
+	prev := p.Record.PreviousVersion
+	if prev == "" || p.Record.Remote != nil {
+		return "", false, false
+	}
+	return prev, false, true
+}
+
+// yieldedSnapshot returns a stable copy of the built-in put aside for id, or nil.
+func (r *Registry) yieldedSnapshot(id string) *Extension {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return snapshotExtension(r.yielded[id])
+}
+
 // Rollback goes back to the version installed before the last upgrade.
 func (r *Registry) Rollback(ctx context.Context, id, actor string) (*Extension, error) {
 	unlock, err := r.beginOperation()
@@ -100,6 +146,10 @@ func (r *Registry) Rollback(ctx context.Context, id, actor string) (*Extension, 
 	}
 	if m.ID != previousID || m.Version != prev {
 		return nil, ErrIdentity
+	}
+	sealed, err := verifyWebPackage(ctx, m, r.installedDir(old.Record.StorageKey(), prev), r.platform)
+	if err != nil {
+		return nil, err
 	}
 	var p *Extension
 	mutation := r.settingsWrite(id)
@@ -164,6 +214,7 @@ func (r *Registry) Rollback(ctx context.Context, id, actor string) (*Extension, 
 		}
 		row.Manifest, _ = json.Marshal(m)
 		row.Granted, row.GrantedDigest = m.Permissions, Digest(m)
+		row.WebBundleLineage = nextWebBundleLineage(old, row.MarketKey, sealed)
 		if err := r.store.PutExtension(ctx, row); err != nil {
 			var unknown *CommitUnknownError
 			if errors.As(err, &unknown) {
@@ -172,6 +223,7 @@ func (r *Registry) Rollback(ctx context.Context, id, actor string) (*Extension, 
 			return err
 		}
 		p = r.fromRow(row)
+		p.webBundles = sealed
 		delete(r.extensions, id)
 		r.extensions[row.ID] = p
 		r.prune(row.StorageKey(), prev)

@@ -44,7 +44,7 @@ func TestFitScalesDownToTheLargestSizeThatFits(t *testing.T) {
 	if img.Width > 2048 || img.Width != 2*img.Height {
 		t.Fatalf("drawn %d×%d", img.Width, img.Height)
 	}
-	if bigger, err := encode(mustDecode(t, src), Pictures.Snap(img.Width+1)); err == nil && img.Width < 2048 && len(bigger.Data) <= most {
+	if bigger, err := encode(mustDecode(t, src), Pictures.Snap(img.Width+1), false); err == nil && img.Width < 2048 && len(bigger.Data) <= most {
 		t.Fatalf("drawn at %d although %d fits too", img.Width, bigger.Width)
 	}
 }

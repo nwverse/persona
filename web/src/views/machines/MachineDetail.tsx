@@ -7,7 +7,7 @@
 // module's page of its own (core/module-host.ts `standalonePages`): while that module is off there is no button.
 import { MoveToManager } from "../ManagerParts";
 import { hostedManagersForMachine, offlineManagerOf, useRoster } from "../../lib/managers";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type ComponentProps } from "react";
 import { api, ApiError, enc, errorText, isAbort } from "../../lib/api";
 import { ago, byAttention, stateOf } from "../../lib/format";
 import { openUsageMap } from "../../lib/usage-map-link";
@@ -34,14 +34,17 @@ import {
   usedOfTotal,
   type DetailMachine,
   type DetailMetrics,
+  type GPUMetric,
   type Level,
   type MetricRange,
 } from "../../lib/machine-detail";
-import { alertLabel, machineAlerts, loadDefinition, perCoreLabel } from "../../lib/machine-alerts";
+import { alertLabel, launcherFailing, launcherNotLoggedIn, loadDefinition, machineAlerts, perCoreLabel, type LauncherHealthRecord } from "../../lib/machine-alerts";
+import { channelLabel, executionHealth } from "../../lib/execution";
 import { hubLabel, routeText } from "../../lib/mesh";
 import { machineDeployment } from "../../lib/machine-deploy";
 import { classifyConnection } from "../../lib/node-health";
 import { SCREEN_PAGE, screenPath, showsScreen } from "../../lib/computer";
+import { openRemoteScreenSpatialWindow, useSpatialActive } from "../../lib/spatial";
 import { standaloneOn, useModuleStates } from "../../core/module-host";
 import { osFamily } from "../../lib/machine-capabilities";
 import { MachineToolView, MachineViewLinks } from "./MachineViews";
@@ -51,7 +54,7 @@ import { href, navigate, onLinkClick, routeAt, useRoute, type Route } from "../.
 import { getState, refresh, useStore } from "../../lib/store";
 import { useFullAgentSessions } from "../../lib/sessions";
 import type { Launcher, MachineLinkSwitch } from "../../lib/types";
-import { Button, cx, EASE, IconButton, Loading, toast } from "../../ui/atoms";
+import { Button, cx, EASE, IconButton, Loading, Pill, toast } from "../../ui/atoms";
 import { AgentRow } from "./AgentRow";
 import { Icon } from "../../ui/icons";
 import { ProviderName } from "../../ui/ProviderName";
@@ -73,7 +76,7 @@ import { PersonaSessionFilter } from "./PersonaSessionFilter";
 import { ENGINE_HOSTS } from "../../lib/engines";
 import { NodeHealth } from "./NodeHealth";
 import { UsageSection } from "./UsageSection";
-import { MachineExtensionSections } from "../extensions/ExtensionSlots";
+import { MachineExtensionSections } from "../extensions/ExtensionPlaces";
 import { t } from "../../i18n";
 
 // MACHINE_RENAME_FEATURE: the hub renames computers (PUT /api/v1/machines/{id}/name, docs/server/machines.md
@@ -160,6 +163,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   const [failure, setFailure] = useState("");
   const [launchers, setLaunchers] = useState<MachineLauncher[] | null>(null);
   const [launcherError, setLauncherError] = useState("");
+  const [channelHealth, setChannelHealth] = useState<LauncherHealthRecord[]>([]);
   const [reconnecting, setReconnecting] = useState(false);
   const alive = useRef(true);
   useEffect(() => () => void (alive.current = false), []);
@@ -201,16 +205,20 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
     };
   }, [mid, range, readMetrics]);
 
-  // Launchers: an offline computer has none to list; again once it comes online.
+  // Launchers & channel health: an offline computer has none to list; again once it comes online.
   useEffect(() => {
     if (!online || !management) {
       setLaunchers(null);
+      setChannelHealth([]);
       return;
     }
     let dead = false;
     api<{ launchers: MachineLauncher[] }>(`/machines/${enc(mid)}/launchers`)
       .then((r) => !dead && (setLaunchers(r.launchers ?? []), setLauncherError("")))
       .catch((e) => !dead && setLauncherError(errorText(e)));
+    executionHealth({ machine: mid })
+      .then((r) => !dead && setChannelHealth(r.records ?? []))
+      .catch(() => !dead && setChannelHealth([]));
     return () => {
       dead = true;
     };
@@ -270,6 +278,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   // a hub that renames computers, and one of its own (a linked hub's is renamed there)
   const canRename = useStore((s) => s.features.includes(MACHINE_RENAME_FEATURE)) && m?.kind !== "hub" && ownHub;
   const [renaming, setRenaming] = useState(false);
+  const spatial = useSpatialActive();
 
   if (!m) {
     return (
@@ -298,7 +307,12 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
       right={
         <>
           {showsScreen(m) && standaloneOn(SCREEN_PAGE) && (
-            <Button icon="monitor" href={screenPath(mid)} title={t("machines-machinedetail.screen_hint")}>
+            <Button
+              icon="monitor"
+              href={screenPath(mid)}
+              title={t(spatial ? "machines-machinedetail.screen_spatial_hint" : "machines-machinedetail.screen_hint")}
+              onClick={spatial ? (e) => { e.preventDefault(); void openRemoteScreenSpatialWindow(mid); } : undefined}
+            >
               {t("machines-machinedetail.screen")}
             </Button>
           )}
@@ -460,7 +474,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
                     aria-checked={range === k}
                     onClick={() => setRange(k)}
                     className={cx(
-                      "flex h-7 items-center whitespace-nowrap rounded-[7px] px-2.5 text-[12px] transition-[background-color,color] duration-150",
+                      "flex h-7 items-center whitespace-nowrap rounded-[6px] px-2.5 text-[12px] transition-[background-color,color] duration-150",
                       range === k ? "bg-surface font-medium text-ink shadow-btn" : "text-ink-3 hover:text-ink-2",
                     )}
                   >
@@ -543,6 +557,53 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
         {m.computer && <ComputerSection mid={mid} computer={m.computer} online={online} manager={m.manager} />}
         {m.browser && <BrowserSection mid={mid} browser={m.browser} online={online} />}
         {m.iphone && <IPhoneSection mid={mid} iphone={m.iphone} online={online} mac={osFamily(m) === "macos"} />}
+
+        {/* channel health (channel × computer) */}
+        {online && channelHealth.length > 0 && (
+          <section data-testid="machine-channel-health">
+            <Heading title={t("machines-machinedetail.channel_health")} count={channelHealth.length} />
+            <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
+              {channelHealth.map((r) => {
+                const name = r.channel || r.launcher;
+                const label = r.channel_kind === "native" ? channelLabel(undefined, name) : name;
+                const notLoggedIn = launcherNotLoggedIn(r);
+                const failing = launcherFailing(r);
+                const tone = r.state === "ok" ? "green" : failing ? "red" : r.state === "repairing" ? "orange" : undefined;
+                const badge = r.state === "ok"
+                  ? t("machines-machinedetail.channel_ok")
+                  : notLoggedIn
+                    ? t("machines-machinedetail.channel_not_logged_in")
+                    : r.state === "repairing"
+                      ? t("machines-machinedetail.channel_repairing")
+                      : t("machines-machinedetail.channel_failing");
+                return (
+                  <div key={name} data-channel-health={name} data-state={r.state} className="flex flex-col gap-1 px-4 py-2.5">
+                    <div className="flex items-center gap-2">
+                      <span className="min-w-0 flex-1 truncate text-meta font-medium text-ink">{label}</span>
+                      {label !== name && <span className="shrink-0 font-mono text-submeta text-ink-3">{name}</span>}
+                      <Pill size="sm" tone={tone}>{badge}</Pill>
+                    </div>
+                    {notLoggedIn && (
+                      <p className="text-submeta text-ink-3">{t("machines-machinedetail.channel_not_logged_in_hint")}</p>
+                    )}
+                    {failing && r.error && (
+                      <p className="line-clamp-2 break-words font-mono text-submeta text-ink-3" title={r.error}>{r.error}</p>
+                    )}
+                    {(r.endpoints?.length ?? 0) > 0 && (
+                      <div className="flex flex-wrap gap-1 pt-0.5">
+                        {r.endpoints!.map((ep) => (
+                          <Pill key={ep.protocol} size="sm" tone={ep.state === "ok" ? "green" : launcherFailing(ep) ? "red" : undefined}>
+                            {ep.protocol} · {ep.state === "ok" ? t("machines-machinedetail.channel_ok") : t("machines-machinedetail.channel_failing")}
+                          </Pill>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
 
         {/* launchers */}
         <section>
@@ -666,13 +727,19 @@ function Monitor({
   const { metrics } = data;
   const live = online ? (metrics.latest ?? undefined) : undefined;
   const perCore = coresNow(metrics.latest, online);
+  const current = live && (
+    <>
+      <NowTiles s={live} cores={system?.cores} machine={machine} />
+      {live.gpus && live.gpus.length > 0 && <GPUReadings gpus={live.gpus} />}
+    </>
+  );
 
   // Nothing in the whole range (offline all along, or just started): one line instead of three empty charts.
   if (isEmpty(metrics.points))
     return (
       <>
-        {live && <NowTiles s={live} cores={system?.cores} machine={machine} />}
-        {coresNow(metrics.latest, online) && <CoreBars cores={coresNow(metrics.latest, online)!} />}
+        {current}
+        {perCore && <CoreBars cores={perCore} />}
         <div className={cx("flex flex-col items-center gap-2.5 rounded-card bg-surface px-4 py-7 text-center shadow-card transition-opacity duration-200", data.range !== range && "opacity-60")}>
           <p className="text-[12.5px] text-ink-2">
             {online ? t("machines-machinedetail.just_started") : t("machines-machinedetail.offline_range", { range: RANGES[data.range].label })}
@@ -688,10 +755,45 @@ function Monitor({
 
   return (
     <>
-      {live && <NowTiles s={live} cores={system?.cores} machine={machine} />}
+      {current}
       <Charts data={data} range={range} live={live} system={system} />
       {perCore && <CoreBars cores={perCore} />}
     </>
+  );
+}
+
+function GPUReadings({ gpus }: { gpus: GPUMetric[] }) {
+  const heading = useId();
+  return (
+    <section aria-labelledby={heading} className="mb-3">
+      <h3 id={heading} className="mb-2 text-meta font-medium text-ink">
+        {t("machines-machinedetail.gpu")}
+      </h3>
+      <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        {gpus.map((gpu) => (
+          <li key={gpu.index} className="min-w-0 rounded-card bg-surface p-3 shadow-card">
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+              <span className="text-label text-ink-2">{t("machines-machinedetail.gpu_index", { index: gpu.index })}</span>
+              <span className="min-w-0 break-words text-card-title font-medium text-ink">{gpu.name}</span>
+            </div>
+            <dl className="mt-2 grid grid-cols-2 gap-2">
+              <div>
+                <dt className="text-label text-ink-2">{t("machines-machinedetail.gpu_utilization")}</dt>
+                <dd className="text-meta font-medium tabular-nums text-ink">{percent(gpu.utilization_percent)}</dd>
+              </div>
+              <div>
+                <dt className="text-label text-ink-2">{t("machines-machinedetail.gpu_memory")}</dt>
+                <dd className="text-meta font-medium tabular-nums text-ink">
+                  {gpu.memory_used_bytes === undefined && gpu.memory_total_bytes === undefined
+                    ? bytesBin(undefined)
+                    : usedOfTotal(gpu.memory_used_bytes, gpu.memory_total_bytes)}
+                </dd>
+              </div>
+            </dl>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }
 

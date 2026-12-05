@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"slices"
@@ -8,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -38,46 +41,23 @@ const (
 	modelProfileRolling = "rollback" // not an id: POST /api/v1/model-profiles/rollback
 	legacyRollbackID    = "previous" // fallback rollback id for legacy single-slot Previous images
 
-	candidatePolicyPace    = "pace"    // the default: linear weekly/short-window pacing
-	candidatePolicyOrdered = "ordered" // strict declared order until a window reaches its reserve
+	candidatePolicyPace    = assistantwire.CandidatePolicyPace
+	candidatePolicyOrdered = assistantwire.CandidatePolicyOrdered
 )
 
 var (
 	modelProfileID = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
-	modelTierName  = lazyre.New(`^[a-z][a-z0-9_-]{0,23}$`)
 )
 
-// ModelProfile is one profile: what it sets, and nothing else (a category or field it leaves out stays as it is).
-type ModelProfile struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
-	// Purposes: a category's choice (its record in the model configuration) by category id; an empty binding is
-	// "follow the default". The profile the main chat's new conversations start in is not a profile's.
-	Purposes map[string]ModelBinding `json:"purposes,omitempty"`
-	// Launchers: model fields of providers added in Persona, by provider name.
-	Launchers map[string]LauncherModels `json:"launchers,omitempty"`
-	// Tiers: what an Agent started on a tier runs on (agent_start's and task_plan's tier).
-	Tiers     map[string]ModelTier `json:"tiers,omitempty"`
-	UpdatedAt time.Time            `json:"updated_at"`
-}
+// Model profiles share these REST records with the Settings component.
+type ModelProfile = assistantwire.ModelProfile
+type LauncherModels = assistantwire.LauncherModels
+type ModelTier = assistantwire.ModelTier
+type TierCandidate = assistantwire.TierCandidate
 
-// LauncherModels are the model fields of a managed launcher a profile sets: nil leaves a field as it is, "" clears it
-// (the launcher's own default then applies; the main model cannot be cleared).
-type LauncherModels struct {
-	Model         *string `json:"model,omitempty"`
-	SmallModel    *string `json:"small_model,omitempty"`
-	SubagentModel *string `json:"subagent_model,omitempty"`
-	OpusModel     *string `json:"opus_model,omitempty"`
-	SonnetModel   *string `json:"sonnet_model,omitempty"`
-	HaikuModel    *string `json:"haiku_model,omitempty"`
-	FableModel    *string `json:"fable_model,omitempty"`
-	Effort        *string `json:"effort,omitempty"`
-}
-
-// fields pairs each model field of a managed launcher a profile can set (by its JSON name) with its value in m and
+// launcherModelFields pairs each model field of a managed launcher a profile can set (by its JSON name) with its value in m and
 // the field of l it sets (nil: only m's).
-func (m *LauncherModels) fields(l *proto.ManagedLauncher) []launcherField {
+func launcherModelFields(m *LauncherModels, l *proto.ManagedLauncher) []launcherField {
 	if l == nil {
 		l = &proto.ManagedLauncher{}
 	}
@@ -94,184 +74,6 @@ type launcherField struct {
 }
 
 func profileValue(v string) *string { return &v }
-
-// ModelTier is what an Agent started on a tier (an Agent preset) runs on: a launcher, and its model, effort, start
-// speed and permission mode ("" for its defaults). Description says when to use it (Paseo's "When to use"): the
-// assistant reads it to pick a tier, the New Agent form shows it. Host applies to the whole tier.
-//
-// A tier may list several ordered candidates (#14700): the hub picks one at dispatch (pickTierCandidate), in the
-// user's order. The flat fields are always candidate 0, so an older client that reads or writes only them keeps
-// working; Candidates is empty for a tier with one candidate, which behaves exactly as a tier did before. Aliases are
-// older names the tier still answers to (strong for core, standard for dev): a stored plan task, a start-defaults
-// preset or an older client naming one resolves to this tier.
-type ModelTier struct {
-	Launcher       string `json:"launcher"`
-	Model          string `json:"model,omitempty"`
-	Effort         string `json:"effort,omitempty"`
-	Speed          string `json:"speed,omitempty"`
-	PermissionMode string `json:"permission_mode,omitempty"`
-	// CandidatePolicy is "ordered" to prefer this tier's candidates strictly in declared order while every
-	// applicable window remains above its reserve. The default pace policy is stored as "".
-	CandidatePolicy string          `json:"candidate_policy,omitempty"`
-	Host            *string         `json:"host,omitempty"` // tier-wide start host. A profile edit can omit it to keep it or send "" to clear it.
-	Description     string          `json:"description,omitempty"`
-	Candidates      []TierCandidate `json:"candidates,omitempty"`
-	Aliases         []string        `json:"aliases,omitempty"`
-	// Runtime and Channel are candidate 0's runtime and channel (docs/assistant/execution-spec.md): given with no
-	// launcher, a save fills the launcher alias that runs them. The launcher is what runs.
-	Runtime string `json:"runtime,omitempty"`
-	// Channel: see Runtime.
-	Channel string `json:"channel,omitempty"`
-}
-
-// TierCandidate is one launcher a tier may run on, with its model, effort, start speed and permission mode.
-type TierCandidate struct {
-	Launcher       string `json:"launcher"`
-	Model          string `json:"model,omitempty"`
-	Effort         string `json:"effort,omitempty"`
-	Speed          string `json:"speed,omitempty"`
-	PermissionMode string `json:"permission_mode,omitempty"`
-	// Runtime and Channel are the candidate's runtime and channel, as ModelTier's.
-	Runtime string `json:"runtime,omitempty"`
-	// Channel: see Runtime.
-	Channel string `json:"channel,omitempty"`
-}
-
-// first is candidate 0: the flat fields.
-func (t ModelTier) first() TierCandidate {
-	return TierCandidate{Launcher: t.Launcher, Model: t.Model, Effort: t.Effort, Speed: t.Speed, PermissionMode: t.PermissionMode,
-		Runtime: t.Runtime, Channel: t.Channel}
-}
-
-// list is every candidate in the user's order; one (the flat fields) for a tier that lists none.
-func (t ModelTier) list() []TierCandidate {
-	if len(t.Candidates) == 0 {
-		return []TierCandidate{t.first()}
-	}
-	return t.Candidates
-}
-
-// on is t run on candidate c alone: c's fields with t's description, no other candidate and no alias. A start uses it,
-// so the code after the pick sees the one-candidate tier it always did.
-func (t ModelTier) on(c TierCandidate) ModelTier {
-	return ModelTier{Launcher: c.Launcher, Model: c.Model, Effort: c.Effort, Speed: c.Speed, PermissionMode: c.PermissionMode, Host: t.Host, Description: t.Description,
-		Runtime: c.Runtime, Channel: c.Channel}
-}
-
-// setFirst replaces candidate 0 with c and keeps the others.
-func (t *ModelTier) setFirst(c TierCandidate) {
-	t.Launcher, t.Model, t.Effort, t.Speed, t.PermissionMode = c.Launcher, c.Model, c.Effort, c.Speed, c.PermissionMode
-	t.Runtime, t.Channel = c.Runtime, c.Channel
-	if len(t.Candidates) > 0 {
-		t.Candidates = slices.Clone(t.Candidates)
-		t.Candidates[0] = c
-	}
-}
-
-// normalize makes the flat fields candidate 0 and drops a list of one (the flat fields say it all), so a tier with
-// one candidate is stored exactly as before. Aliases are trimmed, in order, without repeats.
-func (t *ModelTier) normalize() {
-	if policy, ok := canonicalCandidatePolicy(t.CandidatePolicy); ok {
-		t.CandidatePolicy = policy
-	}
-	if t.Host != nil {
-		if host := strings.TrimSpace(*t.Host); host != "" {
-			t.Host = &host
-		} else {
-			t.Host = nil
-		}
-	}
-	switch len(t.Candidates) {
-	case 0:
-		t.Candidates = nil
-	case 1:
-		c := t.Candidates[0]
-		t.Candidates = nil
-		t.setFirst(c)
-	default:
-		t.Candidates = slices.Clone(t.Candidates)
-		t.setFirst(t.Candidates[0])
-	}
-	var aliases []string
-	for _, a := range t.Aliases {
-		if a = strings.TrimSpace(a); a != "" && !slices.Contains(aliases, a) {
-			aliases = append(aliases, a)
-		}
-	}
-	t.Aliases = aliases
-}
-
-// equal: the same candidates, policy, description and aliases.
-func (t ModelTier) equal(o ModelTier) bool {
-	return t.first() == o.first() && t.startHost() == o.startHost() && t.Description == o.Description && slices.Equal(t.Candidates, o.Candidates) &&
-		slices.Equal(t.Aliases, o.Aliases) && t.CandidatePolicy == o.CandidatePolicy
-}
-
-// canonicalCandidatePolicy is the stored spelling: "pace" and "" are the default and stored as "". Ordered is the
-// only opt-in policy.
-func canonicalCandidatePolicy(v string) (string, bool) {
-	switch strings.TrimSpace(v) {
-	case "", candidatePolicyPace:
-		return "", true
-	case candidatePolicyOrdered:
-		return candidatePolicyOrdered, true
-	default:
-		return "", false
-	}
-}
-
-// policy is the behaviour the tier asks for; an absent value is the default pace policy.
-func (t ModelTier) policy() string {
-	if t.CandidatePolicy == candidatePolicyOrdered {
-		return candidatePolicyOrdered
-	}
-	return candidatePolicyPace
-}
-
-func (t ModelTier) startHost() string {
-	if t.Host == nil {
-		return ""
-	}
-	return *t.Host
-}
-
-// answersTo: name is t's alias.
-func (t ModelTier) answersTo(name string) bool { return slices.Contains(t.Aliases, name) }
-
-// runs is what the tier runs on, in a line: candidate 0's launch settings followed by the tier's host, when set.
-func (t ModelTier) runs() string { return t.withHostLabel(t.first().runs()) }
-
-// allRuns is every candidate in a line, in order (one candidate: runs).
-func (t ModelTier) allRuns() string {
-	parts := make([]string, 0, len(t.list()))
-	for _, c := range t.list() {
-		parts = append(parts, c.runs())
-	}
-	return t.withHostLabel(strings.Join(parts, " / "))
-}
-
-func (t ModelTier) withHostLabel(run string) string {
-	if host := t.startHost(); host != "" {
-		return run + " · " + host
-	}
-	return run
-}
-
-func (c TierCandidate) runs() string {
-	parts := []string{c.Launcher}
-	for _, v := range []string{c.Model, c.Effort} {
-		if v != "" {
-			parts = append(parts, v)
-		}
-	}
-	if proto.FasterSpeed(c.Speed) {
-		parts = append(parts, c.Speed)
-	}
-	if c.PermissionMode != "" {
-		parts = append(parts, c.PermissionMode)
-	}
-	return strings.Join(parts, " · ")
-}
 
 // ProfileActor is who switched or edited a profile: a device (its name, from the hub), the hub's own token, the
 // assistant (a conversation's tool call), or the manager itself (system: the templates' first use).
@@ -318,8 +120,8 @@ type modelProfileImage struct {
 
 func cloneLauncherModels(m LauncherModels) LauncherModels {
 	var out LauncherModels
-	dst := out.fields(nil)
-	for i, f := range m.fields(nil) {
+	dst := launcherModelFields(&out, nil)
+	for i, f := range launcherModelFields(&m, nil) {
 		if *f.set != nil {
 			*dst[i].set = profileValue(**f.set)
 		}
@@ -447,8 +249,8 @@ func composeRollbackImage(stack []modelProfileImage, targetIdx int) modelProfile
 		}
 		for name, m := range stack[i].Launchers {
 			cur := out.Launchers[name]
-			dst := cur.fields(nil)
-			for k, f := range m.fields(nil) {
+			dst := launcherModelFields(&cur, nil)
+			for k, f := range launcherModelFields(&m, nil) {
 				if *f.set != nil {
 					*dst[k].set = profileValue(**f.set)
 				}
@@ -612,7 +414,7 @@ func (st *modelProfileState) record(e ModelProfileEvent) {
 
 var (
 	errModelProfileNotFound    = i18n.Err("assistant-model_profiles.err_not_found")
-	errModelProfileEmpty       = i18n.Err("assistant-model_profiles.err_no_profiles")
+	errModelProfileEmpty       = settings.ErrNoModelProfiles
 	errModelProfileConflict    = i18n.Err("assistant-model_profiles.err_conflict")
 	errModelProfileNoRollback  = i18n.Err("assistant-model_profiles.err_no_rollback")
 	errModelProfileAtomicStore = i18n.Err("assistant-model_profiles.err_atomic_store")
@@ -671,30 +473,16 @@ func migrateSeededTiers(p *ModelProfile) {
 		if !ok {
 			continue
 		}
-		if _, taken := p.lookupTier(to); taken {
+		if _, taken := p.LookupTier(to); taken {
 			continue
 		}
 		tiers := maps.Clone(p.Tiers)
 		delete(tiers, from)
 		t.Aliases = append(slices.Clone(t.Aliases), from)
-		t.normalize()
+		t.Normalize()
 		tiers[to] = t
 		p.Tiers = tiers
 	}
-}
-
-// lookupTier is tier name of p, by its name, else by one of its aliases; with the tier's own name.
-func (p *ModelProfile) lookupTier(name string) (string, bool) {
-	name = strings.TrimSpace(name)
-	if _, ok := p.Tiers[name]; ok {
-		return name, true
-	}
-	for _, own := range slices.Sorted(maps.Keys(p.Tiers)) {
-		if p.Tiers[own].answersTo(name) {
-			return own, true
-		}
-	}
-	return "", false
 }
 
 func (s *Service) readModelProfileState(ctx context.Context) (modelProfileState, error) {
@@ -752,11 +540,19 @@ func (s *Service) modelProfilesLocked(ctx context.Context) (modelProfiles, error
 // choice, for core design and implementation; dev: the Agents', for development, debugging and research), each
 // answering to its older name too (strong, standard), as a migrated one does.
 func (s *Service) captureModels(ctx context.Context) (map[string]ModelBinding, map[string]LauncherModels, map[string]ModelTier, error) {
+	return s.captureModelsWithOptions(ctx, false)
+}
+
+func (s *Service) captureModelsWithOptions(ctx context.Context, pinResolved bool) (map[string]ModelBinding, map[string]LauncherModels, map[string]ModelTier, error) {
 	stored, err := s.readStoredLaunchers(ctx)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	ctx = withManagedSnapshot(ctx, stored)
+	var providers []ModelProvider
+	if pinResolved {
+		providers = s.modelProviders(ctx)
+	}
 	purposes := map[string]ModelBinding{}
 	used := map[string]bool{}
 	tiers := map[string]ModelTier{}
@@ -777,6 +573,44 @@ func (s *Service) captureModels(ctx context.Context) (map[string]ModelBinding, m
 				b.Provider = provider
 			}
 		}
+		var resolvedModel, resolvedEffort string
+		if pinResolved {
+			resolvedModel, resolvedEffort = s.resolveConcreteModelAndEffort(ctx, effective, true, stored)
+			if b.Provider == "" && effective.Provider != "" {
+				b.Provider = effective.Provider
+			}
+			if b.Model == "" && resolvedModel != "" {
+				b.Model = resolvedModel
+			}
+			kind := ""
+			for _, purpose := range modelPurposes {
+				if purpose.ID == id {
+					kind = purpose.Kind
+					break
+				}
+			}
+			var effProv *ModelProvider
+			for i := range providers {
+				if providers[i].ID == effective.Provider {
+					effProv = &providers[i]
+					break
+				}
+			}
+			allowedEfforts := effortLevelsForPurpose(kind, effProv, "")
+			if b.Effort == "" && resolvedEffort != "" && slices.Contains(allowedEfforts, resolvedEffort) {
+				b.Effort = resolvedEffort
+			}
+			if proto.IsOrchestratorModelID(b.Model) {
+				b.Effort = ""
+				if p, err := s.modelPurposeDef(ctx, id); err == nil {
+					if rb := s.resolveBindingFacts(ctx, l, p.ID, p.Name, p.Kind, p.Parent, p.MachineID, b, effective, "", false, providers, stored); rb != nil && rb.Orchestrator != nil {
+						b.Orchestrator = rb.Orchestrator.Value()
+					}
+				}
+			} else {
+				b.Orchestrator = proto.OrchestratorConfig{}
+			}
+		}
 		purposes[id] = b
 		name, ok := strings.CutPrefix(effective.Provider, "launcher.")
 		if !ok {
@@ -786,10 +620,21 @@ func (s *Service) captureModels(ctx context.Context) (map[string]ModelBinding, m
 		tier := map[string]string{"assistant": "core", "agent.new": "dev"}[id]
 		if tier != "" {
 			model := effective.Model
-			if !proto.ValidModelID(model) {
+			effort := effective.Effort
+			orch := effective.Orchestrator
+			if pinResolved {
+				model = resolvedModel
+				effort = cmp.Or(effective.Effort, resolvedEffort)
+				orch = b.Orchestrator
+			} else if !proto.ValidModelID(model) {
 				model = "" // configured before #1644 held models to the rule: the launcher's default, as applyModel runs it
 			}
-			tiers[tier] = ModelTier{Launcher: name, Model: model, Effort: effective.Effort,
+			if proto.IsOrchestratorModelID(model) {
+				effort = ""
+			} else if model != "" {
+				orch = proto.OrchestratorConfig{}
+			}
+			tiers[tier] = ModelTier{Launcher: name, Model: model, Effort: effort, Orchestrator: orch,
 				Description: i18n.T(l, "assistant-model_profiles.tier_"+tier), Aliases: seededTierAliases(tier)}
 		}
 	}
@@ -799,7 +644,7 @@ func (s *Service) captureModels(ctx context.Context) (map[string]ModelBinding, m
 			continue
 		}
 		var m LauncherModels
-		for _, f := range m.fields(&l.ManagedLauncher) {
+		for _, f := range launcherModelFields(&m, &l.ManagedLauncher) {
 			if l.Kind == "api" && f.name != "model" {
 				continue
 			}

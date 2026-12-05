@@ -68,7 +68,7 @@ func (t Task) continuesSource() bool {
 func taskExecutionNeedsOwnChat(t Task, override ModelBinding) bool {
 	// Legacy launcher/effort fields were inert when continuing a source conversation.
 	// New changes to those fields are refused at save time; unchanged old records may still continue it.
-	return t.continuesSource() && (t.ExecutionMachineID != "" || t.Cwd != "" || override.Model != "" || override.ConfigDir != "")
+	return t.continuesSource() && (t.ExecutionMachineID != "" || t.Cwd != "" || t.Tier != "" || override.Model != "" || override.ConfigDir != "")
 }
 
 // Schedule tools cannot clear the user's execution choices when restoring a task's source conversation.
@@ -134,7 +134,10 @@ func (s *Service) resolvedTaskCwd(ctx context.Context, machine, cwd string) stri
 }
 
 func (s *Service) taskExecution(ctx context.Context, t Task, validate bool, binding ...ModelBinding) (TaskExecution, error) {
-	machine := s.taskMachine(ctx, t)
+	return s.taskExecutionOn(ctx, t, s.taskMachine(ctx, t), validate, binding...)
+}
+
+func (s *Service) taskExecutionOn(ctx context.Context, t Task, machine string, validate bool, binding ...ModelBinding) (TaskExecution, error) {
 	ex := TaskExecution{MachineID: machine, Cwd: t.Cwd, PermissionMode: cmp.Or(t.PermissionMode, s.settings(ctx).DefaultPermissionMode, "bypassPermissions")}
 	if err := checkTaskExecutionSpace(t); err != nil {
 		return ex, err
@@ -144,7 +147,7 @@ func (s *Service) taskExecution(ctx context.Context, t Task, validate bool, bind
 		b = binding[0]
 	} else {
 		var err error
-		b, err = s.resolveModel(ctx, "task."+t.ID)
+		b, err = s.taskBinding(ctx, t, machine)
 		if err != nil {
 			return ex, err
 		}
@@ -243,6 +246,11 @@ func (s *Service) patchTaskExecution(ctx context.Context, t *Task, raw map[strin
 	if err := checkTaskExecutionSpace(*t); err != nil {
 		return nil, err
 	}
+	tierChanged, err := patchTaskTier(t, raw)
+	if err != nil {
+		return nil, err
+	}
+	changed = changed || tierChanged
 	patch := modelPatch{}
 	for key, dst := range map[string]*json.RawMessage{"launcher": &patch.Provider, "model": &patch.Model, "effort": &patch.Effort} {
 		if v, ok := raw[key]; ok {
@@ -287,7 +295,10 @@ func (s *Service) patchTaskExecution(ctx context.Context, t *Task, raw map[strin
 				b = old.Binding
 			}
 		}
-		changed = b != old.Binding
+		changed = tierChanged || b != old.Binding
+	}
+	if t.Tier != "" {
+		b = ModelBinding{} // the tier decides the launcher, model and effort (schedule_tier.go)
 	}
 	source := t.continuesSource()
 	if taskExecutionNeedsOwnChat(*t, b) || source && b != (ModelBinding{}) && (wasFresh || b != old.Binding) {
@@ -295,7 +306,7 @@ func (s *Service) patchTaskExecution(ctx context.Context, t *Task, raw map[strin
 	}
 	// Echoing the stored execution fields with a selected prompt leaves its
 	// destination and model unchanged, even if the computer is offline.
-	if !changed || (t.PromptSelections && !destinationChanged && b == old.Binding) {
+	if (!changed && !(t.Tier != "" && raw["tier"] != nil)) || (t.PromptSelections && !destinationChanged && !tierChanged && b == old.Binding) {
 		return nil, nil
 	}
 	if source {
@@ -315,6 +326,12 @@ func (s *Service) patchTaskExecution(ctx context.Context, t *Task, raw map[strin
 		b.Provider = base.Provider
 	}
 	effective := mergeModel(base, b)
+	if t.Tier != "" {
+		// Checked as its next run would resolve it: on this computer, in the profile in use now.
+		if effective, err = s.resolveTaskTier(ctx, t.Tier, p.MachineID, true); err != nil {
+			return nil, err
+		}
+	}
 	if err := checkModelID(effective.Model); err != nil {
 		return nil, err
 	}
@@ -379,18 +396,8 @@ func (s *Service) validateTaskExecutionModel(ctx context.Context, p ModelPurpose
 // treats an empty list as unknown; tasks must not silently retain a removed choice or substitute another launcher.
 // Configured wrappers and managed providers are merged before checking. Failed discovery remains unknown.
 func (s *Service) checkTaskLauncher(ctx context.Context, machine, name string, previous ...*TaskExecution) (known bool, err error) {
-	stored, known := s.storedLaunchersKnown(ctx)
+	picker, fits, known := s.taskLauncherCatalog(ctx, machine, name)
 	if !known {
-		return false, nil
-	}
-	ctx, cancel := context.WithTimeout(withUnhidden(withManagedSnapshot(ctx, stored), name), 10*time.Second)
-	defer cancel()
-	picker, known, err := s.pickerLaunchersKnown(ctx, machine, "")
-	if err != nil || !known {
-		return false, nil
-	}
-	fits, err := s.assistantLaunchersOf(ctx, machine, picker)
-	if err != nil {
 		return false, nil
 	}
 	named := func(l ConfiguredLauncher) bool { return l.Name == name }
@@ -409,6 +416,26 @@ func (s *Service) checkTaskLauncher(ctx context.Context, machine, name string, p
 		return true, s.mainChatRefusal(ctx, machine, name, "")
 	}
 	return true, i18n.Err("assistant-models.err_provider_missing")
+}
+
+// taskLauncherCatalog takes one authoritative snapshot for a direct launcher or all candidates
+// of a tier, including hidden launchers that the saved configuration explicitly names.
+func (s *Service) taskLauncherCatalog(ctx context.Context, machine string, names ...string) (picker, fits []ConfiguredLauncher, known bool) {
+	stored, known := s.storedLaunchersKnown(ctx)
+	if !known {
+		return nil, nil, false
+	}
+	ctx, cancel := context.WithTimeout(withUnhidden(withManagedSnapshot(ctx, stored), names...), 10*time.Second)
+	defer cancel()
+	picker, known, err := s.pickerLaunchersKnown(ctx, machine, "")
+	if err != nil || !known {
+		return nil, nil, false
+	}
+	fits, err = s.assistantLaunchersOf(ctx, machine, picker)
+	if err != nil {
+		return nil, nil, false
+	}
+	return picker, fits, true
 }
 
 var errTaskEditGone = i18n.Err("assistant-schedule.gone")
@@ -521,17 +548,48 @@ func (s *Service) saveTaskConfiguredLocked(ctx context.Context, sc *schedule, ta
 	if record == nil {
 		return s.saveLocked(sc, tasks)
 	}
+	dropEditedTaskGrants(sc.tasks, tasks)
+	if cas, ok := s.store().(settingBatchRevisionCAS); ok {
+		baseTasks := sc.persistedTasks
+		targetTasks := cloneTasks(tasks)
+		curTasks := targetTasks
+		modelKey := modelRecordKey("task." + id)
+		for range maxSettingCASAttempts {
+			revs, saved, err := cas.CompareSettingsRevisions(ctx,
+				map[string]int64{tasksKey: sc.tasksRev, modelKey: -1},
+				map[string]any{tasksKey: curTasks, modelKey: *record})
+			if err != nil {
+				s.observeStoreWriteErr(err)
+				return err
+			}
+			if saved {
+				sc.tasksRev = revs[tasksKey]
+				sc.tasks = curTasks
+				sc.persistedTasks = cloneTasks(curTasks)
+				return nil
+			}
+			var freshTasks []Task
+			freshRev, _, err := cas.SettingWithRevision(ctx, tasksKey, &freshTasks)
+			if err != nil {
+				return err
+			}
+			curTasks = mergeTasksDelta(baseTasks, targetTasks, freshTasks)
+			sc.tasksRev = freshRev
+		}
+		return errScheduleCASConflict
+	}
 	batch, ok := s.store().(interface {
 		PutSettings(context.Context, map[string]any) error
 	})
 	if !ok {
 		return errors.New("atomic task configuration storage is unavailable")
 	}
-	dropEditedTaskGrants(sc.tasks, tasks)
 	if err := batch.PutSettings(ctx, map[string]any{tasksKey: tasks, modelRecordKey("task." + id): *record}); err != nil {
+		s.observeStoreWriteErr(err)
 		return err
 	}
 	sc.tasks = tasks
+	sc.persistedTasks = cloneTasks(tasks)
 	return nil
 }
 
@@ -561,8 +619,19 @@ type taskRunModel struct {
 	override  ModelBinding
 }
 
-// taskRunSnapshot pairs the task's directory/computer with its model record under the writers' lock order.
+// taskRunSnapshot pairs the task's directory/computer with its model record under the writers' lock order. A task
+// on a tier resolves it after the locks are released: a tier with several candidates asks the computer which one can
+// start (tier_pick.go), and the tier's pick stands as the run's own choice.
 func (s *Service) taskRunSnapshot(ctx context.Context, t Task) (Task, taskRunModel, error) {
+	t, model, err := s.taskRecordSnapshot(ctx, t)
+	if err != nil || t.Tier == "" {
+		return t, model, err
+	}
+	b, err := s.taskTierBinding(ctx, t.Tier, s.taskMachine(ctx, t))
+	return t, taskRunModel{effective: b, override: b}, err
+}
+
+func (s *Service) taskRecordSnapshot(ctx context.Context, t Task) (Task, taskRunModel, error) {
 	s.models.mu.Lock()
 	defer s.models.mu.Unlock()
 	sc, err := s.lockedSchedule(ctx)
@@ -582,6 +651,10 @@ func (s *Service) taskRunSnapshot(ctx context.Context, t Task) (Task, taskRunMod
 	}
 	if taskExecutionNeedsOwnChat(t, r.Binding) {
 		return t, taskRunModel{}, i18n.Err("assistant-schedule.execution_own_chat")
+	}
+	if t.Tier != "" {
+		t.runGrantBasis = t.grantBasis() // a grant given under the tier, which grantBasis names
+		return t, taskRunModel{}, nil
 	}
 	b, err := s.resolveModelRecord(ctx, "task."+t.ID, &r)
 	t.runGrantBasis = t.grantBasis()

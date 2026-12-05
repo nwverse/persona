@@ -605,7 +605,11 @@ func (c *Connector) describe(ctx context.Context, n notification, me string) (co
 		}
 	}
 
-	t.Tier, t.Why = tierOf(n.Reason, it.User, moves)
+	var latest *move
+	if len(moves) > 0 {
+		latest = &last
+	}
+	t.Tier, t.Why = tierOfMove(n.Reason, it.User, latest)
 
 	var b strings.Builder
 	state := it.State
@@ -720,6 +724,10 @@ func tierOf(reason string, author user, moves []move) (tier connectorwire.Tier, 
 	if len(moves) > 0 {
 		last = &moves[len(moves)-1]
 	}
+	return tierOfMove(reason, author, last)
+}
+
+func tierOfMove(reason string, author user, last *move) (tier connectorwire.Tier, why string) {
 	byBot := isBot(author)
 	if last != nil {
 		byBot = last.bot

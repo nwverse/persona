@@ -78,7 +78,7 @@ func (r run) since() time.Time {
 	return r.s.UpdatedAt
 }
 
-func (r run) reportStatus() string {
+func (r run) reportStatus() proto.CloseoutStatus {
 	if r.s.Work != nil && r.s.Work.Closeout != nil {
 		switch status := r.s.Work.Closeout.Status; status {
 		case proto.CloseoutDone, proto.CloseoutNotDone, proto.CloseoutBlocked:
@@ -129,9 +129,8 @@ func linkedParkCard(f *Facts, a Agent) *proto.Interaction {
 	return nil
 }
 
-// activeRuns are the to-do's runs that still work for it (not released, not dismissed, started), in the list's order
-// (the newest link first), each read off its session. A released worker with the park's exact pending card remains,
-// because releasing the worker did not answer its owner request.
+// activeRuns are the to-do's runs that still work for it, in the list's order (the newest link first), each read off
+// its session. A released, archived or deleted worker with the park's exact pending card remains for that request.
 func activeRuns(f *Facts, now time.Time) []run {
 	var out []run
 	for _, a := range f.Agents {
@@ -145,6 +144,9 @@ func activeRuns(f *Facts, now time.Time) []run {
 				r.s, r.found = s, true
 				break
 			}
+		}
+		if linked == nil && r.found && (r.s.Archived || r.s.IsDeleted()) {
+			continue
 		}
 		if f.Canonical != nil {
 			if f.Canonical.ExecutionState == "waiting_agent_input" {
@@ -191,7 +193,7 @@ func activeRuns(f *Facts, now time.Time) []run {
 			// Every pending card on this run (direct or folded) went to its supervising conversation (or Persona
 			// decides whether to answer it): Persona's work until that conversation passes it up, not the owner's.
 			r.kind = runPersona
-		} else if r.card == nil && r.kind == runAsks && r.s.Work != nil && r.s.Work.InteractionID == parkInteractionID(f, a) {
+		} else if r.card == nil && r.kind == runAsks && r.s.Work != nil && string(r.s.Work.InteractionID) == parkInteractionID(f, a) {
 			// The exact linked card is gone; this is its stale session state, not a new owner question.
 			r.kind = runIdle
 		}
@@ -327,8 +329,9 @@ func usageLimitReset(s proto.Session) *time.Time {
 	if s.TurnErrorResetsAt != nil {
 		return s.TurnErrorResetsAt
 	}
-	if s.Work != nil {
-		return s.Work.ResetsAt
+	if s.Work != nil && !s.Work.ResetsAt.IsZero() {
+		reset := s.Work.ResetsAt
+		return &reset
 	}
 	return nil
 }
@@ -343,8 +346,9 @@ func usageLimited(s proto.Session, now time.Time) bool {
 }
 
 // interrupted: cut off by a model error that is not a usage limit, and that the hub does not retry by itself.
+// A deferred work-card decision settles that turn's failure for the owner.
 func interrupted(s proto.Session, now time.Time) bool {
-	if s.TurnError == "" || usageLimited(s, now) || retrying(s, now) {
+	if s.TurnError == "" || (s.Work != nil && s.Work.Deferred) || usageLimited(s, now) || retrying(s, now) {
 		return false
 	}
 	st := stateOf(s)
@@ -368,7 +372,7 @@ func waitsOn(s proto.Session) string {
 	switch on := blockedOn(s); {
 	case on == proto.WaitAgent:
 		return on
-	case on == proto.WaitExternal && !wakesItself(s) && s.Work.ResetsAt == nil:
+	case on == proto.WaitExternal && !wakesItself(s) && s.Work.ResetsAt.IsZero():
 		return on
 	}
 	return ""
@@ -386,7 +390,7 @@ func wakesItself(s proto.Session) bool {
 // drops it from the list (retryGrace). The session keeps its turn_error meanwhile, but the hub writes no Interrupted
 // receipt until its retries run out, and neither does the view.
 func retrying(s proto.Session, now time.Time) bool {
-	return blockedOn(s) == proto.WaitTransient && s.Work.WakeAt != nil && now.Before(s.Work.WakeAt.Add(retryGrace))
+	return blockedOn(s) == proto.WaitTransient && !s.Work.WakeAt.IsZero() && now.Before(s.Work.WakeAt.Add(retryGrace))
 }
 
 // waitsByItself: something brings it back without the owner and with nothing named to wait for: background work
@@ -404,6 +408,36 @@ func firstRun(runs []run, k runKind) (run, bool) {
 	for _, r := range runs {
 		if r.kind == k {
 			return r, true
+		}
+	}
+	return run{}, false
+}
+
+// activeInterruptedRun reads newest links first. A newer clean run supersedes an interruption only if its
+// link or progress came strictly later, so a failure after a parallel worker finished still surfaces.
+func activeInterruptedRun(runs []run) (run, bool) {
+	var newerActivityAt time.Time
+	for _, rn := range runs {
+		if !rn.found {
+			continue
+		}
+		switch rn.kind {
+		case runInterrupted:
+			interruptedAt := rn.since()
+			if rn.s.TurnErrorKind == proto.TurnErrorUsageLimit {
+				// Use the grace boundary for supersession so progress during the limit
+				// leaves the interruption visible when the grace ends.
+				if reset := usageLimitReset(*rn.s); reset != nil {
+					interruptedAt = latest(interruptedAt, reset.Add(usageLimitGrace))
+				}
+			}
+			if !newerActivityAt.After(interruptedAt) {
+				return rn, true
+			}
+		case runLimited, runOffline:
+			continue
+		default:
+			newerActivityAt = later(latest(newerActivityAt, rn.since()), rn.link.LinkedAt)
 		}
 	}
 	return run{}, false

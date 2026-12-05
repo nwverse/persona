@@ -22,6 +22,7 @@ import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantManagement
 import persona.core.contracts.api.AutoSupervisionMode
+import persona.core.contracts.api.OrchestrationPolicy
 import persona.core.contracts.api.StandingMemoryBytes
 import persona.core.contracts.api.AssistantPagesFeature
 import persona.core.contracts.api.AssistantRepository
@@ -189,11 +190,13 @@ private fun AssistantSettingsDetails(
             open = { part = it }, sheet = { sheet = it }, follow = { scope.launch { controller.setFollowPhone(it) } },
             quietTasks = { scope.launch { controller.setMainTasksQuiet(it) } },
             foldBackground = { scope.launch { controller.setMainBackgroundFolded(it) } },
+            followUpBehavior = { scope.launch { controller.setInterjectBackground(it) } },
             recentTaskChats = { scope.launch { controller.setRecentTaskChats(it) } },
             nextSuggestions = { scope.launch { controller.setNextSuggestions(it) } },
             dashboards = { scope.launch { controller.setDashboards(it) } },
             showDashboards = dashboardsShown(LocalHubFeatures.current, owner, LocalManagerRoster.current?.defaultManagerId),
             superviseOwn = { scope.launch { controller.setMainSupervisesOwnTasks(it) } },
+            orchestrationPolicy = { scope.launch { controller.setOrchestrationPolicy(it) } },
             autoSupervisionMode = { scope.launch { controller.setAutoSupervisionMode(it) } },
             standingMemory = { scope.launch { controller.setStandingMemoryBytes(it) } },
             closeEndedTerminals = { scope.launch { controller.setCloseEndedTerminals(it) } },
@@ -307,12 +310,14 @@ private fun SettingsHome(
     follow: (Boolean) -> Unit,
     quietTasks: (Boolean) -> Unit = {},
     foldBackground: (Boolean) -> Unit = {},
+    followUpBehavior: (Boolean) -> Unit = {},
     recentTaskChats: (Boolean) -> Unit = {},
     nextSuggestions: (Boolean) -> Unit = {},
     dashboards: (Boolean) -> Unit = {},
     /** The hub says `assistant_pages` and this page is the default assistant's (#15017): the Dashboards switch shows. */
     showDashboards: Boolean = false,
     superviseOwn: (Boolean) -> Unit = {},
+    orchestrationPolicy: (OrchestrationPolicy) -> Unit = {},
     autoSupervisionMode: (AutoSupervisionMode) -> Unit = {},
     standingMemory: (StandingMemoryBytes) -> Unit = {},
     closeEndedTerminals: (Boolean) -> Unit = {},
@@ -469,6 +474,14 @@ private fun SettingsHome(
                 item("background-caption") { Caption(stringResource(R.string.assistant_settings_background_folded_caption)) }
             }
 
+            // #3278 / #23266: Queue (default, false) or Send immediately (true); hidden on older hubs omitting interject_background.
+            config.interjectBackground?.let { immediate ->
+                rows("follow-up-behavior", listOf(
+                    { AssistantFollowUpBehaviorRow(immediate, enabled = !state.busy, onPick = followUpBehavior) },
+                ))
+                item("follow-up-behavior-caption") { Caption(stringResource(R.string.assistant_settings_follow_up_behavior_caption)) }
+            }
+
             config.recentTaskChats?.let { recent ->
                 item("recent-chats-header") { JSectionHeader(stringResource(R.string.assistant_settings_recent_task_chats_title)) }
                 rows("recent-chats", listOf(
@@ -496,15 +509,21 @@ private fun SettingsHome(
                 item("dashboards-caption") { Caption(stringResource(R.string.assistant_settings_dashboards_caption)) }
             }
 
-            // #4927 / #5084 / #16475: task follow-up (main supervises own tasks, automatic supervision mode, background supervisor model).
+            // #4927 / #5084 / #16475 / #18766: task follow-up (main supervises own tasks, orchestration policy, automatic supervision mode, background supervisor model).
             val supervisionMode = config.effectiveSupervisionMode
-            if (config.mainSupervisesOwnTasks != null || supervisionMode != null) {
+            val policy = config.effectiveOrchestrationPolicy
+            if (config.mainSupervisesOwnTasks != null || supervisionMode != null || policy != null) {
                 item("supervise") { JSectionHeader(stringResource(R.string.assistant_settings_supervise_header)) }
                 val superviseRows = mutableListOf<@Composable () -> Unit>()
                 config.mainSupervisesOwnTasks?.let { own ->
                     superviseRows += {
                         JSwitchRow(stringResource(R.string.assistant_settings_supervise_own), own, superviseOwn,
                             leadingIcon = PersonaIcons.todo, enabled = !state.busy)
+                    }
+                }
+                if (policy != null) {
+                    superviseRows += {
+                        AssistantOrchestrationPolicyRow(policy, ownerReady, orchestrationPolicy)
                     }
                 }
                 if (supervisionMode != null) {
@@ -521,6 +540,9 @@ private fun SettingsHome(
                 rows("supervise", superviseRows)
                 if (config.mainSupervisesOwnTasks != null) {
                     item("supervise-caption") { Caption(stringResource(R.string.assistant_settings_supervise_caption)) }
+                }
+                if (policy != null) {
+                    item("orchestration-policy-caption") { Caption(stringResource(R.string.assistant_settings_orchestration_policy_caption)) }
                 }
                 if (supervisionMode != null) {
                     item("supervision-mode-caption") { Caption(stringResource(R.string.assistant_settings_auto_supervision_mode_caption)) }

@@ -2,9 +2,10 @@ package shareproxy
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/clitext"
 	"github.com/nwverse/persona/server/internal/shareproof"
 )
 
@@ -39,9 +41,7 @@ func testProxy(t *testing.T, upstream http.Handler) http.Handler {
 	s := httptest.NewServer(acknowledged(t, upstream))
 	t.Cleanup(s.Close)
 	h, err := Handler(Config{Listen: ":18081", Upstream: s.URL, PublicOrigin: testOrigin, IngressKey: testIngressKey})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	return h
 }
 
@@ -125,25 +125,17 @@ func TestNonPublicRoutesAndForgedHostNeverReachHub(t *testing.T) {
 		}
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
-		if w.Code != 404 {
-			t.Error("body or upgrade accepted")
-		}
+		checkf(t, w.Code == 404, "body or upgrade accepted")
 	}
 }
 
 func TestExactPathsPinHostAndStripAllCredentials(t *testing.T) {
 	h := testProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Host != "share.example.test:18081" || r.Method != "GET" {
-			t.Error("upstream not pinned")
-		}
+		checkf(t, r.Host == "share.example.test:18081" && r.Method == "GET", "upstream not pinned")
 		for _, k := range []string{"Authorization", "Proxy-Authorization", "Cookie", "X-Persona-Manager", "X-Jarvis-CSRF", "X-Persona-CSRF", "X-Forwarded-For", "X-Forwarded-Host", "Forwarded", "X-Private"} {
-			if r.Header.Get(k) != "" {
-				t.Errorf("credential or forwarded header %s leaked", k)
-			}
+			checkf(t, r.Header.Get(k) == "", "credential or forwarded header %s leaked", k)
 		}
-		if r.Header.Get("Accept-Language") != "ja" {
-			t.Error("language lost")
-		}
+		checkf(t, r.Header.Get("Accept-Language") == "ja", "language lost")
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Private", "secret")
 		w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -212,9 +204,7 @@ func TestPublicErrorsStayProtected(t *testing.T) {
 			_, _ = io.WriteString(w, "{\"code\":\"not_found\"}")
 		}))
 		w := request(h, "GET", "/api/public/agent-shares/"+testToken, "share.example.test:18081")
-		if w.Code != status || w.Header().Get("Retry-After") != "15" {
-			t.Errorf("status %d not retained", status)
-		}
+		checkf(t, w.Code == status && w.Header().Get("Retry-After") == "15", "status %d not retained", status)
 		assertHeaders(t, w.Header())
 	}
 }
@@ -259,13 +249,7 @@ func TestRealListenerCancellationLeavesUpstreamAlive(t *testing.T) {
 		_, _ = io.WriteString(w, "{}")
 	})))
 	defer up.Close()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	address := listener.Addr().String()
-	_ = listener.Close()
-	_, port, _ := net.SplitHostPort(address)
+	address, port := freeLoopbackAddr(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
@@ -273,40 +257,11 @@ func TestRealListenerCancellationLeavesUpstreamAlive(t *testing.T) {
 		done <- Serve(ctx, Config{Listen: address, Upstream: up.URL, PublicOrigin: "http://share.example.test:" + port, IngressKey: testIngressKey})
 	}()
 	client := &http.Client{Timeout: time.Second}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		r, _ := http.NewRequest("GET", "http://"+address+"/share/"+testToken, nil)
-		r.Host = "share.example.test:" + port
-		response, e := client.Do(r)
-		if e == nil {
-			_ = response.Body.Close()
-			if response.StatusCode != 200 {
-				t.Fatal(response.StatusCode)
-			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("listener not ready")
-		}
-		select {
-		case e := <-done:
-			t.Fatal(e)
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
+	waitProxyReady(t, client, address, port, done)
 	cancel()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("shutdown timed out")
-	}
+	requireNoError(t, awaitResult(t, done, 10*time.Second, "listener shutdown"))
 	response, err := client.Get(up.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	_ = response.Body.Close()
 	if response.StatusCode != 200 {
 		t.Fatal("upstream was affected")
@@ -318,5 +273,94 @@ func TestRunHelpDoesNotListen(t *testing.T) {
 	err := Run(t.Context(), []string{"-h"}, &output)
 	if err == nil || !strings.Contains(output.String(), "public-origin") {
 		t.Fatal(fmt.Sprint(err))
+	}
+}
+
+func TestPortIndependenceMultiValueHeadersAndCLIUsage(t *testing.T) {
+	for _, c := range []Config{
+		{Listen: ":18081", Upstream: "http://127.0.0.1:18081", PublicOrigin: testOrigin, IngressKey: testIngressKey},
+		{Listen: "127.0.0.1:18081", Upstream: "http://[::1]:18081", PublicOrigin: testOrigin, IngressKey: testIngressKey},
+		{Listen: ":018081", Upstream: "http://127.0.0.1:18080", PublicOrigin: "http://share.example.test:018081", IngressKey: testIngressKey},
+		{Listen: ":18081", Upstream: "http://127.0.0.1:+18080", PublicOrigin: testOrigin, IngressKey: testIngressKey},
+	} {
+		if _, err := Handler(c); err == nil {
+			t.Fatalf("accepted invalid port config: %+v", c)
+		}
+	}
+
+	// Client Upgrade via multi-value header or Connection: upgrade must never reach upstream.
+	blocked := testProxy(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("upgrade request reached upstream")
+	}))
+	for _, mutate := range []func(*http.Request){
+		func(r *http.Request) { r.Header["Upgrade"] = []string{"", "websocket"} },
+		func(r *http.Request) { r.Header.Set("Connection", "keep-alive, Upgrade") },
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/share/"+testToken, nil)
+		r.Host = "share.example.test:18081"
+		mutate(r)
+		w := httptest.NewRecorder()
+		blocked.ServeHTTP(w, r)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("upgrade request status = %d, want 404", w.Code)
+		}
+	}
+
+	// Upstream multi-value / empty-first forbidden headers and ambiguous Content-Type must fail closed with 502.
+	for _, tc := range []struct {
+		name string
+		set  func(http.Header)
+	}{
+		{"empty-first-cookie", func(h http.Header) { h["Set-Cookie"] = []string{"", "admin=secret"} }},
+		{"empty-first-location", func(h http.Header) { h["Location"] = []string{"", "http://app.example.test/login"} }},
+		{"empty-first-auth", func(h http.Header) { h["WWW-Authenticate"] = []string{"", "Bearer"} }},
+		{"empty-first-encoding", func(h http.Header) { h["Content-Encoding"] = []string{"", "gzip"} }},
+		{"duplicate-content-type", func(h http.Header) { h["Content-Type"] = []string{"application/json", "text/html"} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := testProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				tc.set(w.Header())
+				_, _ = io.WriteString(w, "synthetic-private-body")
+			}))
+			w := request(h, http.MethodGet, "/api/public/agent-shares/"+testToken, "share.example.test:18081")
+			if w.Code != http.StatusBadGateway || strings.Contains(w.Body.String(), "private") {
+				t.Fatalf("%s: status=%d body=%q", tc.name, w.Code, w.Body.String())
+			}
+			assertHeaders(t, w.Header())
+		})
+	}
+
+	// CLI contract: "help" returns flag.ErrHelp; invalid flags, positional args, and missing required flags return clitext.UsageError.
+	var helpOut strings.Builder
+	if err := Run(t.Context(), []string{"help"}, &helpOut); !errors.Is(err, flag.ErrHelp) || !strings.Contains(helpOut.String(), "public-origin") {
+		t.Fatalf("Run(help) = %v, out=%q", err, helpOut.String())
+	}
+	for _, badArgs := range [][]string{
+		{"--unknown-flag"},
+		{"extra-positional"},
+		nil,
+		{"--listen", ":18081", "--upstream", "http://127.0.0.1:18080"},
+	} {
+		var out strings.Builder
+		err := Run(t.Context(), badArgs, &out)
+		var ue clitext.UsageError
+		if !errors.As(err, &ue) {
+			t.Fatalf("Run(%v) = %T (%v), want clitext.UsageError", badArgs, err, err)
+		}
+	}
+}
+
+func requireNoError(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkf(t *testing.T, ok bool, format string, args ...any) {
+	t.Helper()
+	if !ok {
+		t.Errorf(format, args...)
 	}
 }

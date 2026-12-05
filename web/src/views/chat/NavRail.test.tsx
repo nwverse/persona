@@ -97,14 +97,14 @@ describe("NavRail", () => {
     expect(marks.length).toBeGreaterThan(28);
     expect(marks.length).toBeLessThan(120);
     expect(marks.at(-1)?.getAttribute("aria-label")).toContain("678");
-    expect(marks[0].style.height).toBe("7px");
+    expect(marks[0].style.height).toBe(`${M.minTickPitch}px`);
     const rail = host.querySelector<HTMLElement>("[data-nav-rail]")!;
     act(() => rail.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true })));
     expect(host.querySelector('[data-tick="0"]')?.getAttribute("aria-label")).toContain("1");
     expect(host.querySelector('[aria-live="polite"]')?.textContent).toContain("678");
   });
 
-  it("uses the natural left gutter and removes the rail and its tab stop when the pane shrinks", async () => {
+  it("uses the natural right gutter clear of the scrollbar and removes the rail and its tab stop when the pane shrinks", async () => {
     const sc = scrollerWith(1200, 600, 880);
     let width = 1200;
     Object.defineProperty(sc, "clientWidth", { get: () => width });
@@ -112,7 +112,8 @@ describe("NavRail", () => {
     act(() => root.render(<NavRail ticks={[tick(1), tick(2)]} scroller={sc} onJump={() => {}} reset="example/gutter" />));
     await settle();
     const rail = host.querySelector<HTMLElement>("[data-nav-rail]")!;
-    expect(rail.style.left).toBe(`${M.edgeGap}px`);
+    expect(rail.style.right).toBe(`${M.edgeGap + 10}px`); // offsetWidth − clientWidth: a 10 px scrollbar
+    expect(rail.style.left).toBe("");
     act(() => rail.focus());
     expect(host.querySelector("[data-nav-preview]")).not.toBeNull();
     width = 1000;
@@ -329,6 +330,28 @@ describe("NavRail", () => {
     expect(host.querySelector("[data-nav-preview-excerpt]")).toBeNull();
   });
 
+  it.each([
+    // a pointer's overlay scrollbar takes no width but shows over the pane's edge: keep the ordinary gap
+    { name: "a pointer over an overlay scrollbar", fine: true, scrollbar: 0, right: M.edgeGap, inset: M.edgeGap },
+    { name: "a pointer beside a classic scrollbar", fine: true, scrollbar: 15, right: M.compactEdge + 15, inset: M.compactEdge },
+    { name: "a touch screen", fine: false, scrollbar: 0, right: M.compactEdge, inset: M.compactEdge },
+  ])("gives a phone-width pane's rail its own room at the transcript's right edge ($name)", async ({ fine, scrollbar, right, inset }) => {
+    finePointer.matches = fine;
+    const sc = scrollerWith(400, 600, 400);
+    Object.defineProperty(sc, "offsetWidth", { value: 400 + scrollbar });
+    const ticks = Array.from({ length: M.compactMinTicks }, (_, i) => tick(i));
+    act(() => root.render(<NavRail ticks={ticks} scroller={sc} onJump={() => {}} reset="example/compact" marks={new Map()} />));
+    await settle();
+    const rail = host.querySelector<HTMLElement>("[data-nav-rail]")!;
+    expect(rail.dataset.navCompact).toBe("true");
+    expect(rail.style.right).toBe(`${right}px`);
+    expect(sc.hasAttribute("data-nav-compact")).toBe(true);
+    expect(sc.style.getPropertyValue("--nav-compact-inset")).toBe(`${inset + M.width + M.previewGap}px`);
+    act(() => root.unmount());
+    root = createRoot(host);
+    expect(sc.hasAttribute("data-nav-compact")).toBe(false);
+  });
+
   it("keeps a preview across the rail/card hit zones but closes immediately when both are left", async () => {
     const sc = scrollerWith(700, 600);
     const jump = vi.fn();
@@ -339,8 +362,10 @@ describe("NavRail", () => {
     const card = host.querySelector<HTMLElement>("[data-nav-preview]")!;
     act(() => button.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: card })));
     expect(host.querySelector("[data-nav-preview]")).toBe(card);
-    expect(card.style.left).toBe(`${M.width}px`);
-    expect(card.style.paddingLeft).toBe(`${M.previewGap}px`);
+    // the card opens leftward, toward the transcript, its padding bridging back to the rail
+    expect(card.style.right).toBe(`${M.width}px`);
+    expect(card.style.paddingRight).toBe(`${M.previewGap}px`);
+    expect(card.style.left).toBe("");
     const rail = host.querySelector<HTMLElement>("[data-nav-rail]")!;
     rail.setPointerCapture = vi.fn();
     const press = new MouseEvent("pointerdown", { bubbles: true, cancelable: true, button: 0 });
@@ -440,12 +465,12 @@ describe("NavRail", () => {
       el.scrollTop += deltaY;
       el.dispatchEvent(new Event("scroll"));
     });
-    wheel(-14);
+    wheel(-2 * M.minTickPitch);
     expect(first()).toBe(tail - 2);
     wheel(-el.scrollTop);
     expect(first()).toBe(0);
     wheel(800);
-    expect(first()).toBe(110);
+    expect(first()).toBe(Math.floor(800 / M.minTickPitch) - M.overscan);
     expect(el.querySelectorAll("button").length).toBeLessThan(100);
     expect(sc.scrollBy).not.toHaveBeenCalled();
     expect(sc.scrollTop).toBe(0);
@@ -801,5 +826,142 @@ describe("NavRail", () => {
     expect(boxes[2].getBoundingClientRect).not.toHaveBeenCalled();
     act(() => { vi.advanceTimersByTime(NAV_RAIL_OBSERVER_MS); });
     expect(boxes[2].getBoundingClientRect).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders comment-only, multi-comment, comment+query, and lazy-preview cards cleanly with 12px spacing", async () => {
+    const ticks: NavRailTick[] = [
+      { id: "seg:plain", ordinal: 1, preview: "Plain question", answerExcerpt: "Plain answer." },
+      { id: "seg:c1", ordinal: 2, preview: "", comments: ["Use exponential backoff with jitter"], answerExcerpt: "Added backoff." },
+      {
+        id: "seg:c3", ordinal: 3, preview: "",
+        comments: ["Tighten the intro", "Widen tick pitch to 12px", "Verify dark contrast"],
+        answerExcerpt: "Updated all three spots.",
+      },
+      {
+        id: "seg:cq", ordinal: 4, preview: "Please update tests too",
+        comments: ["Keep preview bridge seamless", "Preserve plain turn look"],
+        answerExcerpt: "Tests updated and passing.",
+      },
+      { id: "seg:lazy", ordinal: 5, preview: "", loadPreview: true },
+    ];
+    const previewAt = (idx: number) => idx === 4
+      ? { loading: false, excerpt: { id: "u5#0", seq: 9, preview: "Apply fixes · Use 12px pitch", answer: "Applied lazily." } }
+      : undefined;
+    act(() => root.render(<NavRail ticks={ticks} scroller={scrollerWith(1000, 600)} onJump={() => {}} previewAt={previewAt} reset="example/comments" />));
+    await settle();
+
+    const buttons = [...host.querySelectorAll<HTMLButtonElement>("button[data-tick]")];
+    expect(buttons[0].style.height).toBe("12px");
+    const hover = (i: number) => act(() => buttons[i].dispatchEvent(new MouseEvent("mouseover", { bubbles: true, relatedTarget: document.body })));
+
+    // Plain turn keeps exact existing structure (no comment badge or block).
+    hover(0);
+    // the card opens leftward from the right-gutter rail: its bridge to the rail is on its right
+    expect(host.querySelector<HTMLElement>("[data-nav-preview]")?.style.paddingRight).toBe("12px");
+    expect(host.querySelector("[data-nav-preview-title]")?.textContent).toBe("Plain question");
+    expect(host.querySelector("[data-nav-preview-comment-badge]")).toBeNull();
+    expect(host.querySelector("[data-nav-preview-comments]")).toBeNull();
+
+    // Single comment-only turn surfaces concrete comment note prominently with localized comment badge.
+    hover(1);
+    expect(host.querySelector("[data-nav-preview-comment-badge]")?.textContent).toBe(t("chat-navrail.comment_count", { count: 1 }));
+    expect(host.querySelector("[data-nav-preview-title]")?.textContent).toBe("Use exponential backoff with jitter");
+    expect(host.querySelector("[data-nav-preview-excerpt]")?.textContent).toBe("Added backoff.");
+    expect(buttons[1].getAttribute("aria-label")).toContain("Use exponential backoff with jitter");
+
+    // Multi-comment-only turn renders numbered notes plus overflow count.
+    hover(2);
+    expect(host.querySelector("[data-nav-preview-comment-badge]")?.textContent).toBe(t("chat-navrail.comment_count", { count: 3 }));
+    expect([...host.querySelectorAll("[data-nav-preview-comment-item]")].map((el) => el.textContent)).toEqual([
+      "1Tighten the intro",
+      "2Widen tick pitch to 12px",
+    ]);
+    expect(host.querySelector("[data-nav-preview-comment-more]")?.textContent).toBe(t("chat-navrail.comment_more", { count: 1 }));
+    expect(host.querySelector("[data-nav-preview-excerpt]")?.textContent).toBe("Updated all three spots.");
+
+    // Comment + query turn shows query as primary title and concrete comments in secondary block above answer excerpt.
+    hover(3);
+    expect(host.querySelector("[data-nav-preview-title]")?.textContent).toBe("Please update tests too");
+    expect(host.querySelector("[data-nav-preview-comment-badge]")?.textContent).toBe(t("chat-navrail.comment_count", { count: 2 }));
+    expect([...host.querySelectorAll("[data-nav-preview-comment-item]")].map((el) => el.textContent)).toEqual([
+      "1Keep preview bridge seamless",
+      "2Preserve plain turn look",
+    ]);
+    expect(host.querySelector("[data-nav-preview-excerpt]")?.textContent).toBe("Tests updated and passing.");
+
+    // Unloaded lazy-preview turn renders server-provided comment+query preview cleanly.
+    hover(4);
+    expect(host.querySelector("[data-nav-preview-title]")?.textContent).toBe("Apply fixes · Use 12px pitch");
+    expect(host.querySelector("[data-nav-preview-excerpt]")?.textContent).toBe("Applied lazily.");
+  });
+
+  it("mirrors positioning, marks, preview card, loading badge, and compact inset cleanly between right (default) and left", async () => {
+    const ticks = Array.from({ length: 20 }, (_, i) => ({ ...tick(i + 1), answerExcerpt: `Answer ${i + 1}` }));
+    const marks = new Map<string, QuestionMark>([["seg:1", { key: "seg:1", state: "unread" }]]);
+    let resolveJump!: () => void;
+    const onJump = () => new Promise<void>((resolve) => { resolveJump = resolve; });
+
+    // Wide pane with a 12 px classic scrollbar on the right.
+    const wide = scrollerWith(1200, 600, 880);
+    Object.defineProperty(wide, "offsetWidth", { value: 1212, configurable: true });
+
+    // Default ("right"): preserves PR #21154 right-gutter geometry and scrollbar clearance.
+    act(() => root.render(<NavRail ticks={ticks} scroller={wide} marks={marks} onJump={onJump} reset="example/side-right" />));
+    await settle();
+    const rightRail = host.querySelector<HTMLElement>("[data-nav-rail]")!;
+    expect(rightRail.dataset.navSide).toBe("right");
+    expect(rightRail.style.right).toBe(`${M.edgeGap + 12}px`);
+    expect(rightRail.style.left).toBe("");
+    const rightBtn = host.querySelector<HTMLButtonElement>('button[data-tick="0"]')!;
+    expect(rightBtn.className).toContain("flex-row-reverse");
+    expect(rightBtn.style.paddingRight).toBe(`${M.tickInset}px`);
+    expect(rightBtn.style.paddingLeft).toBe("");
+    expect(rightBtn.querySelector("[data-question-dot]")?.className).toContain("right-0");
+    act(() => rightBtn.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, relatedTarget: document.body })));
+    const rightPreview = host.querySelector<HTMLElement>("[data-nav-preview]")!;
+    expect(rightPreview.style.right).toBe(`${M.width}px`);
+    expect(rightPreview.style.paddingRight).toBe(`${M.previewGap}px`);
+    expect(rightPreview.style.left).toBe("");
+    act(() => rightBtn.click());
+    expect(host.querySelector<HTMLElement>("[data-nav-loading]")?.className).toContain("right-full");
+    await act(async () => resolveJump());
+
+    // Switched to "left": anchors on left edge without adding right scrollbar width, marks & preview open rightward.
+    act(() => root.render(<NavRail ticks={ticks} scroller={wide} marks={marks} onJump={onJump} reset="example/side-left" side="left" />));
+    await settle();
+    const leftRail = host.querySelector<HTMLElement>("[data-nav-rail]")!;
+    expect(leftRail.dataset.navSide).toBe("left");
+    expect(leftRail.style.left).toBe(`${M.edgeGap}px`);
+    expect(leftRail.style.right).toBe("");
+    const leftBtn = host.querySelector<HTMLButtonElement>('button[data-tick="0"]')!;
+    expect(leftBtn.className).not.toContain("flex-row-reverse");
+    expect(leftBtn.style.paddingLeft).toBe(`${M.tickInset}px`);
+    expect(leftBtn.style.paddingRight).toBe("");
+    expect(leftBtn.querySelector("[data-question-dot]")?.className).toContain("left-0");
+    act(() => leftBtn.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, relatedTarget: document.body })));
+    const leftPreview = host.querySelector<HTMLElement>("[data-nav-preview]")!;
+    expect(leftPreview.style.left).toBe(`${M.width}px`);
+    expect(leftPreview.style.paddingLeft).toBe(`${M.previewGap}px`);
+    expect(leftPreview.style.right).toBe("");
+    act(() => leftBtn.click());
+    expect(host.querySelector<HTMLElement>("[data-nav-loading]")?.className).toContain("left-full");
+    await act(async () => resolveJump());
+
+    // Compact pane with overlay scrollbar (scrollbar === 0) and fine pointer:
+    // Right stays at M.edgeGap to clear the overlay scrollbar; Left hugs M.compactEdge since no scrollbar sits there.
+    const compact = scrollerWith(390, 700, 390);
+    Object.defineProperty(compact, "offsetWidth", { value: 390, configurable: true });
+    act(() => root.render(<NavRail ticks={ticks} scroller={compact} onJump={() => {}} reset="example/compact-right" side="right" />));
+    await settle();
+    expect(compact.getAttribute("data-nav-compact")).toBe("right");
+    expect(compact.style.getPropertyValue("--nav-compact-inset")).toBe(`${M.edgeGap + M.width + M.previewGap}px`);
+    expect(host.querySelector<HTMLElement>("[data-nav-rail]")?.style.right).toBe(`${M.edgeGap}px`);
+
+    act(() => root.render(<NavRail ticks={ticks} scroller={compact} onJump={() => {}} reset="example/compact-left" side="left" />));
+    await settle();
+    expect(compact.getAttribute("data-nav-compact")).toBe("left");
+    expect(compact.style.getPropertyValue("--nav-compact-inset")).toBe(`${M.compactEdge + M.width + M.previewGap}px`);
+    expect(host.querySelector<HTMLElement>("[data-nav-rail]")?.style.left).toBe(`${M.compactEdge}px`);
+    expect(host.querySelector<HTMLElement>("[data-nav-rail]")?.style.right).toBe("");
   });
 });

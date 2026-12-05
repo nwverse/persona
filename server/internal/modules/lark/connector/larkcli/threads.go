@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -69,7 +68,10 @@ func (c *Connector) Thread(ctx context.Context, thread, before string, limit int
 		if m.MsgType == "post" || m.MsgType == "interactive" {
 			format = "markdown"
 		}
-		out := connectorwire.ThreadMessage{ID: m.MessageID, At: conversationTime(m.CreateTime), Sender: connectorwire.ThreadPerson{ID: m.Sender.ID, Name: m.Sender.Name}, Mine: mine, Text: text, Format: format, Edited: m.Updated}
+		out := connectorwire.ThreadMessage{ID: m.MessageID, At: conversationTime(m.CreateTime), Sender: connectorwire.ThreadPerson{ID: m.Sender.ID, Name: m.Sender.Name}, Mine: mine, Text: text, Format: format, Edited: m.Updated, Media: messageImage(m)}
+		if len(out.Media) > 0 {
+			out.Text = ""
+		}
 		// Existing Inbox items may predate stored AppLinks. Their loaded original
 		// message can still supply its source link without recollecting history.
 		link, linkErr := url.Parse(m.MessageAppLink)
@@ -233,13 +235,8 @@ func validChatID(chatID string) bool {
 	return true
 }
 
-// Media is deliberately unavailable until the CLI attachment contract is wired.
-// No media references are advertised by these text/card pages.
-func (c *Connector) Media(context.Context, string) (connectorwire.Media, error) {
-	return connectorwire.Media{}, errors.New("lark-cli conversation attachments are not available")
-}
-
 func conversationIDs(thread string) (chat, topic string, err error) {
+	thread, _, _ = strings.Cut(thread, ":handoff:")
 	rest, ok := strings.CutPrefix(thread, "larkcli:chat:")
 	if !ok {
 		return "", "", fmt.Errorf("invalid lark-cli conversation")

@@ -9,7 +9,9 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 var (
@@ -59,6 +61,29 @@ func planRepositoryReferences(t PlanTask) (map[string]bool, error) {
 // checkPlanRepositoryDuplicates uses saved associations only, never the legacy
 // import-on-read path, title similarity, agent activity or bare issue numbers.
 func (s *Service) checkPlanRepositoryDuplicates(ctx context.Context, tasks []PlanTask) error {
+	_, err := s.checkPlanRepositoryDuplicatesForPolicy(ctx, tasks, false)
+	return err
+}
+
+func (s *Service) checkPlanRepositoryDuplicatesForPolicy(ctx context.Context, tasks []PlanTask, modelLed bool) ([]string, error) {
+	warnings, conflicts, err := s.scanPlanRepositoryDuplicates(ctx, tasks, nil, modelLed, false)
+	if err != nil {
+		return nil, err
+	}
+	if len(conflicts) > 0 {
+		return nil, conflicts[0].err
+	}
+	return warnings, nil
+}
+
+func (s *Service) checkPlanRepositoryDuplicatesAll(ctx context.Context, tasks []PlanTask, skip map[int]bool, modelLed bool) ([]planOverlapConflict, []string, error) {
+	warnings, conflicts, err := s.scanPlanRepositoryDuplicates(ctx, tasks, skip, modelLed, true)
+	return conflicts, warnings, err
+}
+
+func (s *Service) scanPlanRepositoryDuplicates(ctx context.Context, tasks []PlanTask, skip map[int]bool, modelLed, collectAll bool) ([]string, []planOverlapConflict, error) {
+	var warnings []string
+	var foundConflicts []planOverlapConflict
 	type linkedTodo struct {
 		todo Todo
 		refs []string
@@ -67,13 +92,16 @@ func (s *Service) checkPlanRepositoryDuplicates(ctx context.Context, tasks []Pla
 	loaded := false
 	for i := range tasks {
 		t := &tasks[i]
+		if (skip != nil && skip[i]) || t.Skipped {
+			continue
+		}
 		refs, err := planRepositoryReferences(*t)
 		if err != nil {
-			return fmt.Errorf("task %d: %w", i+1, err)
+			return nil, nil, fmt.Errorf("task %d: %w", i+1, err)
 		}
 		if strings.TrimSpace(t.Continues) != "" || t.ReuseTodo != "" {
 			if len(t.DistinctFrom) != 0 {
-				return fmt.Errorf("task %d: distinct_from is only for new tasks without continues or todo_id", i+1)
+				return nil, nil, fmt.Errorf("task %d: distinct_from is only for new tasks without continues or todo_id", i+1)
 			}
 			continue
 		}
@@ -82,7 +110,7 @@ func (s *Service) checkPlanRepositoryDuplicates(ctx context.Context, tasks []Pla
 			d := &t.DistinctFrom[j]
 			d.TodoID, d.Reason = strings.TrimSpace(d.TodoID), strings.TrimSpace(d.Reason)
 			if d.TodoID == "" || d.Reason == "" || distinct[d.TodoID] {
-				return fmt.Errorf("task %d: each distinct_from entry needs a unique todo_id and a nonempty reason", i+1)
+				return nil, nil, fmt.Errorf("task %d: each distinct_from entry needs a unique todo_id and a nonempty reason", i+1)
 			}
 			distinct[d.TodoID] = true
 		}
@@ -102,11 +130,11 @@ func (s *Service) checkPlanRepositoryDuplicates(ctx context.Context, tasks []Pla
 			for _, todo := range open {
 				st, ok := s.store().(todoRepositoryStore)
 				if !ok {
-					return fmt.Errorf("task %d: repository links are unavailable; nothing was dispatched", i+1)
+					return nil, nil, fmt.Errorf("task %d: repository links are unavailable; nothing was dispatched", i+1)
 				}
 				set, err := st.TodoRepositories(ctx, todo.ID)
 				if err != nil {
-					return fmt.Errorf("task %d: read repository links for to-do %s: %w; nothing was dispatched", i+1, todo.ID, err)
+					return nil, nil, fmt.Errorf("task %d: read repository links for to-do %s: %w; nothing was dispatched", i+1, todo.ID, err)
 				}
 				row := linkedTodo{todo: todo}
 				for _, repo := range set.Repositories {
@@ -119,6 +147,8 @@ func (s *Service) checkPlanRepositoryDuplicates(ctx context.Context, tasks []Pla
 			loaded = true
 		}
 		var conflicts []string
+		var firstConflict Todo
+		var extraConflictIDs []wireids.TodoID
 		for _, row := range linked {
 			var shared []string
 			for _, ref := range row.refs {
@@ -133,15 +163,56 @@ func (s *Service) checkPlanRepositoryDuplicates(ctx context.Context, tasks []Pla
 				delete(distinct, row.todo.ID)
 				continue
 			}
+			if firstConflict.ID == "" {
+				firstConflict = row.todo
+			} else {
+				extraConflictIDs = append(extraConflictIDs, wireids.TodoID(row.todo.ID))
+			}
 			conflicts = append(conflicts, fmt.Sprintf("to-do %s (%q): %s", row.todo.ID, row.todo.Title, strings.Join(shared, ", ")))
 		}
 		if len(conflicts) != 0 {
-			return fmt.Errorf("task %d (%s): repository references already belong to open %s. For the same work, use continues "+
-				"with continues_why, or todo_id, naming that to-do; do not create another one. For different work, give "+
-				"distinct_from: [{\"todo_id\":\"<existing to-do>\",\"reason\":\"<why this is separate work>\"}] for every "+
-				"conflicting to-do; the reasons are kept in the new task's brief. Nothing was dispatched",
-				i+1, t.Title, strings.Join(conflicts, "; "))
+			if modelLed {
+				label := fmt.Sprintf("task %d (%s)", i+1, t.Title)
+				if strings.TrimSpace(t.Title) == "" {
+					label = fmt.Sprintf("task %d", i+1)
+				}
+				warn := fmt.Sprintf("Advisory: %s references repository links already bound to open %s.",
+					label, strings.Join(conflicts, "; "))
+				for _, c := range conflicts {
+					if !slices.Contains(t.RepositoryDuplicateWarnings, c) {
+						t.RepositoryDuplicateWarnings = append(t.RepositoryDuplicateWarnings, c)
+					}
+				}
+				warnings = append(warnings, warn)
+				continue
+			}
+			ovErr := dispatchOverlap{
+				error: fmt.Errorf("task %d (%s): repository references already belong to open %s. For the same work, send to its Agent with agent_send if available, or use continues "+
+					"with continues_why, or todo_id, naming that to-do; do not create another one. For different work, give "+
+					"distinct_from: [{\"todo_id\":\"<existing to-do>\",\"reason\":\"<why this is separate work>\"}] for every "+
+					"conflicting to-do; the reasons are kept in the new task's brief. Nothing was dispatched",
+					i+1, t.Title, strings.Join(conflicts, "; ")),
+				todoID:    firstConflict.ID,
+				todoTitle: firstConflict.Title,
+				taskIndex: i,
+				certainty: assistantwire.PlanOverlapCertaintySuspected,
+				todoState: s.todoOverlapState(ctx, firstConflict),
+			}
+			conflict := planOverlapConflict{
+				taskIndex:  i,
+				certainty:  assistantwire.PlanOverlapCertaintySuspected,
+				todo:       wireids.TodoID(firstConflict.ID),
+				extraTodos: extraConflictIDs,
+				todoTitle:  firstConflict.Title,
+				todoURL:    s.planOverlapTodoURL(ctx, firstConflict.ID),
+				todoState:  ovErr.todoState,
+				err:        ovErr,
+			}
+			if !collectAll {
+				return nil, []planOverlapConflict{conflict}, nil
+			}
+			foundConflicts = append(foundConflicts, conflict)
 		}
 	}
-	return nil
+	return warnings, foundConflicts, nil
 }

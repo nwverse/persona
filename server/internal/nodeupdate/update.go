@@ -47,6 +47,9 @@ type Check struct {
 	// SocketHandover says this image also adopts node.sock's and runtime.sock's listeners from such an exec
 	// (PERSONA_NODE_HANDOVER_SOCKETS, node/sockkeep.go). An image without it is never handed them: it binds both anew.
 	SocketHandover bool `json:"socket_handover,omitempty"`
+	// PTYHandover says this image lists herdr panes in its handover snapshots and takes them over from one
+	// (node/sessionhost_herdr.go). A hot exit to an image without it writes no pane: that image has no host for one.
+	PTYHandover bool `json:"pty_handover,omitempty"`
 	// AdoptionMarker says startup understands a confirmation record for an executable installed externally.
 	AdoptionMarker bool `json:"adoption_marker,omitempty"`
 }
@@ -241,10 +244,6 @@ func newManager(version, exe string, restart func(string), opts Options) *Manage
 		m.reason = "上次更新尚未安全恢复：" + err.Error()
 		return m
 	}
-	if reason := macLaunchdUpdateReason(context.Background(), runtime.GOOS, launchd, exe, m.signer, os.Getenv(allowAdHocMacUpdateEnv) == "1", func(_ context.Context, p string) bool { return isOfficialSigned(p) }); reason != "" {
-		m.reason = reason
-		return m
-	}
 	f, err := os.CreateTemp(filepath.Dir(exe), ".node-update-probe-*")
 	if err != nil {
 		m.reason = "常驻 node 的执行文件目录不可写"
@@ -399,9 +398,6 @@ func (m *Manager) Commit(ctx context.Context, id string, idle func() error) (pro
 	// rollback compare the installed program with that file's sha256, not the upload's (the hub compares versions).
 	stage, newHash := m.signedStage(ctx, u)
 	defer dropCopy(stage, u.Path)
-	if err := macLaunchdStageAllowed(ctx, runtime.GOOS, m.launchd, m.signer, os.Getenv(allowAdHocMacUpdateEnv) == "1", stage, OfficialSigned); err != nil {
-		return proto.NodeUpdateCommitResult{}, err
-	}
 	if err := ctx.Err(); err != nil {
 		return proto.NodeUpdateCommitResult{}, err
 	}

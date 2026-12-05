@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -48,6 +50,8 @@ func TestRelayFailureClassification(t *testing.T) {
 		{"not sent before link closed", rpc.NotSent(rpc.ErrClosed), relayFailedNotNow},
 		{"not written before deadline", errors.Join(rpc.ErrNotWritten, context.DeadlineExceeded), relayFailedNotNow},
 		{"node_closed", coded(CodeNodeClosed), relayFailedNotNow},
+		{"node_reconnecting", coded(devicewire.CodeNodeReconnecting), relayFailedNotNow},
+		{"node_reconnecting from the bus", busError(coded(devicewire.CodeNodeReconnecting)), relayFailedNotNow},
 
 		{"no_device from the bus", busError(coded(assistantwire.CodeNoDevice)), relayFailedSetup},
 
@@ -114,36 +118,6 @@ func TestEveryExternalAdapterRefusalWaits(t *testing.T) {
 			t.Errorf("%s ends a message (%d): list it in relayBusyCodes or relayAdapterSetupCodes", m[1], f)
 		}
 	}
-}
-
-// refuseSendsTo has the fake node refuse every assistant.send into conversation id with err, and take the others.
-func refuseSendsTo(f *fakeHub, id string, err error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	prev := f.onAssistantSend
-	f.onAssistantSend = func(f *fakeHub, p map[string]any) {
-		if prev != nil {
-			prev(f, p)
-		}
-		f.failAssistant = nil
-		if p["session_id"] == id {
-			f.failAssistant = err
-		}
-	}
-}
-
-// sentTexts are the texts of the sends that went into conversation id.
-func (f *fakeHub) sentTexts(id string) []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []string
-	for _, a := range f.sends {
-		if a["session_id"] == id {
-			text, _ := a["text"].(string)
-			out = append(out, text)
-		}
-	}
-	return out
 }
 
 func (f *fakeHub) pushList() []Notification {
@@ -791,18 +765,19 @@ func TestRefusedChatReplyPushesOncePerConversation(t *testing.T) {
 // that the owner's update or setup would let in. A new code there fails this until it is placed.
 func TestEveryDevicesLayerRefusalWaits(t *testing.T) {
 	known := map[string]string{
-		"proto.CodeNodeOutdated":         proto.CodeNodeOutdated,
-		"proto.CodeStartGoalUnsupported": proto.CodeStartGoalUnsupported,
-		"nodeproto.CodeRestarting":       nodeproto.CodeRestarting,
-		"devicewire.CodeNoDevice":        devicewire.CodeNoDevice,
-		"devicewire.CodeDeadline":        devicewire.CodeDeadline,
-		"devicewire.CodeMachineOffline":  devicewire.CodeMachineOffline,
-		"devicewire.CodeNodeClosed":      devicewire.CodeNodeClosed,
+		"proto.CodeNodeOutdated":          proto.CodeNodeOutdated,
+		"proto.CodeStartGoalUnsupported":  proto.CodeStartGoalUnsupported,
+		"nodeproto.CodeRestarting":        nodeproto.CodeRestarting,
+		"devicewire.CodeNoDevice":         devicewire.CodeNoDevice,
+		"devicewire.CodeDeadline":         devicewire.CodeDeadline,
+		"devicewire.CodeMachineOffline":   devicewire.CodeMachineOffline,
+		"devicewire.CodeNodeClosed":       devicewire.CodeNodeClosed,
+		"devicewire.CodeNodeReconnecting": devicewire.CodeNodeReconnecting,
 	}
 	notOnSend := map[string]string{ // the methods they answer; assistant.send is none of them
 		proto.CodeStartGoalUnsupported: "session.start with a goal",
 		"forbidden":                    "session.send_unseen",
-		"user_confirmation_required":   "session.codex.takeover.*",
+		"user_confirmation_required":   "session.codex.takeover.* and session.claude.takeover.*",
 		"invalid_params":               "port.dial",
 	}
 	code := regexp.MustCompile(`Code:\s*([A-Za-z.]+|"[a-z_]+")`)

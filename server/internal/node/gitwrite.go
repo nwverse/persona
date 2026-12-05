@@ -66,6 +66,8 @@ func (n *Node) gitWrite(ctx context.Context, method string, params json.RawMessa
 		Auto        bool     `json:"auto"`
 		AutoOff     bool     `json:"auto_off"`
 		Ownership   bool     `json:"ownership"`
+		URLOnly     bool     `json:"url_only"`
+		PRURL       string   `json:"pr_url"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, err
@@ -89,7 +91,10 @@ func (n *Node) gitWrite(ctx context.Context, method string, params json.RawMessa
 		return n.gitStash(ctx, p.Cwd, p.Op, index, p.Message, p.Untracked, p.OID)
 	case methodGitPR:
 		if p.Ownership {
-			return n.gitPROwnership(ctx, p.Cwd)
+			if p.URLOnly {
+				return n.gitPRURLIdentity(ctx, p.PRURL)
+			}
+			return n.gitPROwnership(ctx, p.Cwd, p.PRURL)
 		}
 		return n.gitPR(ctx, p.Cwd)
 	case methodGitPRCreate:

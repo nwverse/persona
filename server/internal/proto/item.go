@@ -1,6 +1,7 @@
 package proto
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"image"
@@ -100,16 +101,18 @@ type FoldChange struct {
 // carried (ItemID, fetched from GET …/items/{item id}/image), or a picture file Read opened whose result carried none
 // (only Path; the file's thumbnail is GET /machines/{mid}/file/thumb).
 type FoldImage struct {
-	ItemID    string `json:"item_id,omitempty"`
-	ToolUseID string `json:"tool_use_id"`
-	Tool      string `json:"tool"`              // the call's tool as written (Read, mcp__persona__computer_state)
-	Source    string `json:"source"`            // read, screenshot (computer_*), browser (browser_*), mcp (another MCP tool), tool
-	Path      string `json:"path,omitempty"`    // the picture file Read opened (a Codex view_image too)
-	Machine   string `json:"machine,omitempty"` // screenshot / browser: the machine the call named (an id or a name)
-	Mime      string `json:"mime,omitempty"`
-	Size      int    `json:"size,omitempty"` // bytes, about (the base64's length × 3 / 4, like Image.Placeholder)
-	Width     int    `json:"width,omitempty"`
-	Height    int    `json:"height,omitempty"`
+	ItemID        string `json:"item_id,omitempty"`
+	ToolUseID     string `json:"tool_use_id"`
+	Tool          string `json:"tool"`              // the call's tool as written (Read, mcp__persona__computer_state)
+	Source        string `json:"source"`            // read, screenshot (computer_*), browser (browser_*), mcp (another MCP tool), tool
+	Path          string `json:"path,omitempty"`    // the picture file Read opened (a Codex view_image too)
+	Machine       string `json:"machine,omitempty"` // screenshot / browser: the machine the call named (an id or a name)
+	Mime          string `json:"mime,omitempty"`
+	Size          int    `json:"size,omitempty"` // bytes, about (the base64's length × 3 / 4, like Image.Placeholder)
+	Width         int    `json:"width,omitempty"`
+	Height        int    `json:"height,omitempty"`
+	Version       string `json:"version,omitempty"`
+	SourceMachine string `json:"source_machine,omitempty"` // transcript owner for ItemID
 }
 
 // FoldToolViewsMax bounds Fold.ToolViews.
@@ -147,10 +150,19 @@ type Image struct {
 	// Lazy: the hub left Data out (clients that asked for lazy_images); fetch it from
 	// GET /api/v1/sessions/{mid}/{sid}/items/{item id}/image when the image is shown. Size is the byte count.
 	// Width / Height (pixels) let the app reserve the image's space before the bytes arrive.
-	Lazy   bool `json:"lazy,omitempty"`
-	Size   int  `json:"size,omitempty"`
-	Width  int  `json:"width,omitempty"`
-	Height int  `json:"height,omitempty"`
+	Lazy          bool   `json:"lazy,omitempty"`
+	Size          int    `json:"size,omitempty"`
+	Width         int    `json:"width,omitempty"`
+	Height        int    `json:"height,omitempty"`
+	Version       string `json:"version,omitempty"`        // content version of the original
+	SourceMachine string `json:"source_machine,omitempty"` // physical owner in a logical conversation
+	Preview       int    `json:"preview,omitempty"`        // response-only: the long edge requested by session.image
+}
+
+// ContentVersion identifies the source bytes, before any preview processing.
+func (img *Image) ContentVersion() string {
+	sum := sha256.Sum256([]byte(img.Data))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
 // Placeholder is the image without its data: what a page carries, fetched on demand when shown.
@@ -158,7 +170,7 @@ func (img *Image) Placeholder() *Image {
 	if img.Data == "" {
 		return img
 	}
-	lazy := &Image{Mime: img.Mime, Lazy: true, Size: len(img.Data) * 3 / 4}
+	lazy := &Image{Mime: img.Mime, Lazy: true, Size: len(img.Data) * 3 / 4, SourceMachine: img.SourceMachine, Version: img.ContentVersion()}
 	// Only the header is read: the decoder stops once it knows the size.
 	if c, _, err := image.DecodeConfig(base64.NewDecoder(base64.StdEncoding, strings.NewReader(img.Data))); err == nil {
 		lazy.Width, lazy.Height = c.Width, c.Height
@@ -231,7 +243,7 @@ type Item struct {
 	Stored    *StoredItem     `json:"stored,omitempty"`
 	ID        string          `json:"id"`
 	Seq       int             `json:"seq"`
-	TS        time.Time       `json:"ts"`
+	TS        time.Time       `json:"ts,omitzero"`
 	Role      string          `json:"role"`
 	Kind      string          `json:"kind"`
 	Text      string          `json:"text,omitempty"`
@@ -277,6 +289,14 @@ type Item struct {
 	// SupervisionUser is a user's visible action folded into this work item. Ordinary items retain it across pages
 	// and cache restores, matching the iOS model; old items without the field stay unmarked.
 	SupervisionUser bool `json:"supervision_user,omitempty"`
+	// BeforeCompact marks items earlier than the latest active compact_boundary, which cannot be rewound (#18238).
+	BeforeCompact bool `json:"before_compact,omitempty"`
+	// RetiredSegment marks items belonging to a retired logical segment before an engine/machine switch (#18238).
+	RetiredSegment bool `json:"retired_segment,omitempty"`
+	// BranchGroup is overlaid by the Assistant Manager on edited user items to drive the read-only version switcher (#18238).
+	BranchGroup *BranchGroup `json:"branch_group,omitempty"`
+	// BranchRef is attached when session.item falls back to an archived historical branch item (#18238).
+	BranchRef *BranchRef `json:"branch_ref,omitempty"`
 	// Task: a background task notice, or a subagent tool result associated with its launching call.
 	Task         *TaskNote     `json:"task,omitempty"`
 	TurnDuration *TurnDuration `json:"turn_duration,omitempty"`
@@ -291,6 +311,11 @@ type Item struct {
 	// (never its "<synthetic>" placeholder), a Codex turn's turn_context model. Absent when the transcript does not
 	// say, on other roles, and from older nodes. Clients draw a divider where the model of the replies changes.
 	Model string `json:"model,omitempty"`
+	// TextLang is the language an assistant text item is written in: "zh", "ja" or "en" (textlang.Of). Set by the
+	// node on every path that hands items to the hub, which forwards it to the apps; they offer Translate under a reply
+	// only when it is not in their language (#21695). Absent when the node can't tell, on other items, and from older
+	// nodes and hubs: the apps then offer it.
+	TextLang string `json:"text_lang,omitempty"`
 	// Usage: the tokens of the model requests this item stands for, one entry per model and speed (TokenUsage, #5426).
 	// Claude Code: a request's usage once, on the first item its lines made. Codex: the turn's total, on its
 	// turn_duration item (on its interrupted notice when the user stopped it). A finished subagent's result or
@@ -530,7 +555,8 @@ type MessageSource struct {
 }
 
 const (
-	A2ADeliveryPrefix   = "persona-a2a-" // Manager-assigned client message IDs for A2A deliveries.
+	SegmentOnceIDPrefix = "segment-once:" // Manager-assigned client message IDs for logical once-only delivery.
+	A2ADeliveryPrefix   = "persona-a2a-"  // Manager-assigned client message IDs for A2A deliveries.
 	SourceConversation  = "conversation"
 	SourcePatrol        = "patrol"
 	SourceFollowup      = "followup"
@@ -546,6 +572,12 @@ const (
 	// SourceSideConversation is an agent_send request wrapped by RenderSideConversation: another conversation's
 	// request to an Agent that already holds a task, never the owner answering that task (prompts/assistant/side_conversation.md).
 	SourceSideConversation = "side_conversation"
+	// SourceWeeklyReview is a weekly review meeting's first message (#19127): the review the call walks through, written
+	// by Persona, never the owner's words.
+	SourceWeeklyReview = "weekly_review"
+	// SourceOwnerWordsProgress is a progress run's brief, the first message of the conversation it starts
+	// (docs/assistant/owner-utterances.md "Progress"): written by Persona, never the owner's words.
+	SourceOwnerWordsProgress = "owner_words_progress"
 )
 
 // SourceFromInjected upgrades existing metadata without guessing from ordinary text.

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -21,48 +23,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func openObservedTestDB(t *testing.T, opts ...db.OpenOption) (*db.DB, *pgx.Conn, string) {
-	t.Helper()
-	base := os.Getenv("PERSONA_TEST_DATABASE_URL")
-	if base == "" {
-		t.Skip("PERSONA_TEST_DATABASE_URL not set")
-	}
-	ctx := t.Context()
-	url, cleanup, err := dbtest.Own(ctx, base)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(cleanup)
-	allOpts := append([]db.OpenOption{db.WithStrictReentrant(), db.WithLogf(t.Logf)}, opts...)
-	database, err := db.Open(ctx, url, db.ManagerSet, allOpts...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(database.Close)
-	obs, err := pgx.Connect(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = obs.Close(context.Background()) })
-	return database, obs, url
-}
-
-func countIdleInTx(t *testing.T, ctx context.Context, obs *pgx.Conn, pids []int32) int {
-	t.Helper()
-	var n int
-	err := obs.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
-		WHERE datname = current_database()
-		  AND pid = ANY($1::int4[])
-		  AND state IN ('idle in transaction', 'idle in transaction (aborted)')`, pids).Scan(&n)
-	if err != nil {
-		t.Fatalf("observer pg_stat_activity: %v", err)
-	}
-	return n
-}
 
 func countLiveExecutionLeases(t *testing.T, ctx context.Context, obs *pgx.Conn, machine, session string) int {
 	t.Helper()
@@ -575,7 +537,7 @@ func TestLogicalLeaseDualServiceConcurrentStress(t *testing.T) {
 		}
 		nodeCall := func(_ context.Context, p DeviceCall) (json.RawMessage, bool, error) {
 			if p.Method == DeviceAssistantSend || p.Method == "session.modes" {
-				time.Sleep(2 * time.Millisecond)
+				time.Sleep(2 * time.Millisecond) // sleep-ok: simulated 2ms node RPC latency in the dual-service stress mock to overlap concurrent lease calls
 				return json.RawMessage(`{"ok":true}`), true, nil
 			}
 			return nil, false, nil
@@ -687,7 +649,7 @@ func TestLogicalLeaseDualServiceConcurrentStress(t *testing.T) {
 					OperationID: opID, ExpectedEpoch: c.Epoch, SourceSegment: active.ID, Request: json.RawMessage(`{}`),
 				})
 				if errors.Is(err, db.ErrConversationSwitchBusy) || errors.Is(err, db.ErrConversationEpoch) {
-					time.Sleep(2 * time.Millisecond)
+					time.Sleep(2 * time.Millisecond) // sleep-ok: bounded 2ms poll backoff after a busy/epoch conflict; the switch loop enforces an explicit deadline
 					continue
 				}
 				if err != nil {
@@ -712,7 +674,7 @@ func TestLogicalLeaseDualServiceConcurrentStress(t *testing.T) {
 							wg.Wait()
 							t.Fatalf("PrepareConversationSegment(%s) timed out waiting for lock", opID)
 						}
-						time.Sleep(2 * time.Millisecond)
+						time.Sleep(2 * time.Millisecond) // sleep-ok: bounded 2ms poll interval while waiting for the Postgres lock/lease; each retry loop enforces its deadline
 						continue
 					}
 					if perr != nil {
@@ -730,7 +692,7 @@ func TestLogicalLeaseDualServiceConcurrentStress(t *testing.T) {
 							wg.Wait()
 							t.Fatalf("ActivateConversationSegment(%s) timed out waiting for lease", opID)
 						}
-						time.Sleep(2 * time.Millisecond)
+						time.Sleep(2 * time.Millisecond) // sleep-ok: bounded 2ms poll interval while waiting for the Postgres lock/lease; each retry loop enforces its deadline
 						continue
 					}
 					if aerr != nil {
@@ -748,7 +710,7 @@ func TestLogicalLeaseDualServiceConcurrentStress(t *testing.T) {
 							wg.Wait()
 							t.Fatalf("ResolveConversationSwitch(%s) timed out waiting for lock", opID)
 						}
-						time.Sleep(2 * time.Millisecond)
+						time.Sleep(2 * time.Millisecond) // sleep-ok: bounded 2ms poll interval while waiting for the Postgres lock/lease; each retry loop enforces its deadline
 						continue
 					}
 					if rerr != nil {

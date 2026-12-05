@@ -7,111 +7,29 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Server-owned board projection tree for todos_v2 (#15774): computes status groups (with top-level
 // goal folding and blocked/needs-you child surfacing), direction groups (preferring explicit
 // direction_id), the By-to-do sidebar folded tree, and unified summary counts in one deterministic
 // pass so clients stay thin renderers.
-//
-// All types here are intentionally unexported and all constants are untyped strings to respect
-// internal/archguard domain layer baselines.
 
 const (
-	boardSectionNeedsYou      = assistantwire.TodoListSectionNeedsYou
-	boardSectionCanWait       = assistantwire.TodoListSectionCanWait
-	boardSectionInProgress    = "in_progress"
-	boardSectionPendingReview = "pending_review"
-	boardSectionWaiting       = assistantwire.TodoListSectionWaiting
-	boardSectionTodo          = assistantwire.TodoListSectionTodo
-	boardSectionSomeday       = assistantwire.TodoListSectionSomeday
-	boardSectionDone          = assistantwire.TodoListSectionDone
-	boardSectionCancelled     = "cancelled"
+	boardSectionNeedsYou      = assistantwire.TodoBoardSectionKeyNeedsYou
+	boardSectionCanWait       = assistantwire.TodoBoardSectionKeyCanWait
+	boardSectionInProgress    = assistantwire.TodoBoardSectionKeyInProgress
+	boardSectionPendingReview = assistantwire.TodoBoardSectionKeyPendingReview
+	boardSectionWaiting       = assistantwire.TodoBoardSectionKeyWaiting
+	boardSectionTodo          = assistantwire.TodoBoardSectionKeyTodo
+	boardSectionSomeday       = assistantwire.TodoBoardSectionKeySomeday
+	boardSectionDone          = assistantwire.TodoBoardSectionKeyDone
+	boardSectionCancelled     = assistantwire.TodoBoardSectionKeyCancelled
 )
-
-var boardSectionOrder = [...]string{
-	boardSectionNeedsYou,
-	boardSectionCanWait,
-	boardSectionInProgress,
-	boardSectionPendingReview,
-	boardSectionWaiting,
-	boardSectionTodo,
-	boardSectionSomeday,
-	boardSectionDone,
-	boardSectionCancelled,
-}
-
-type todoBoardProjection struct {
-	StatusGroups     []todoBoardStatusGroup    `json:"status_groups"`
-	DirectionGroups  []todoBoardDirectionGroup `json:"direction_groups"`
-	ProjectGroups    []todoBoardProjectGroup   `json:"project_groups"`
-	PendingDecisions []todoPendingDecision     `json:"pending_decisions"`
-	SidebarTree      []todoBoardSidebarNode    `json:"sidebar_tree"`
-	Counts           todoBoardCounts           `json:"counts"`
-}
-
-type todoBoardStatusGroup struct {
-	Key          string           `json:"key"`
-	TotalCount   int              `json:"total_count"`
-	VisibleCount int              `json:"visible_count"`
-	Entries      []todoBoardEntry `json:"entries"`
-}
-
-type todoBoardEntry struct {
-	TodoID           string            `json:"todo_id"`
-	FoldedChildIDs   []string          `json:"folded_child_ids,omitempty"`
-	SurfacedChildIDs []string          `json:"surfaced_child_ids,omitempty"`
-	FoldedCount      int               `json:"folded_count,omitempty"`
-	ChildSummary     *todoChildSummary `json:"child_summary,omitempty"`
-	ParentTitle      string            `json:"parent_title,omitempty"`
-}
-
-type todoBoardDirectionGroup struct {
-	DirectionID string                   `json:"direction_id"`
-	Label       string                   `json:"label,omitempty"`
-	Counts      todoBoardDirectionCounts `json:"counts"`
-	TodoIDs     []string                 `json:"todo_ids"`
-}
-
-type todoBoardDirectionCounts struct {
-	NeedsYou      int `json:"needs_you"`
-	InProgress    int `json:"in_progress"`
-	PendingReview int `json:"pending_review"`
-	Waiting       int `json:"waiting"`
-	Done          int `json:"done"`
-	Total         int `json:"total"`
-}
-
-type todoBoardSidebarNode struct {
-	TodoID           string            `json:"todo_id"`
-	Section          string            `json:"section"`
-	ItemType         string            `json:"item_type"`
-	DirectionID      string            `json:"direction_id,omitempty"`
-	ChildIDs         []string          `json:"child_ids,omitempty"`
-	SurfacedChildIDs []string          `json:"surfaced_child_ids,omitempty"`
-	FoldedCount      int               `json:"folded_count"`
-	NeedsYouCount    int               `json:"needs_you_count"`
-	ActiveCount      int               `json:"active_count"`
-	ChildSummary     *todoChildSummary `json:"child_summary,omitempty"`
-	ParentTitle      string            `json:"parent_title,omitempty"`
-}
-
-type todoBoardCounts struct {
-	NeedsYou      int `json:"needs_you"`
-	CanWait       int `json:"can_wait"`
-	InProgress    int `json:"in_progress"`
-	PendingReview int `json:"pending_review"`
-	Waiting       int `json:"waiting"`
-	Todo          int `json:"todo"`
-	Someday       int `json:"someday"`
-	Done          int `json:"done"`
-	Cancelled     int `json:"cancelled"`
-	OpenTotal     int `json:"open_total"`
-}
 
 type todoBoardItemMeta struct {
 	item        listedTodo
-	section     string
+	section     assistantwire.TodoBoardSectionKey
 	subOrder    int
 	viewRank    int
 	rootGoalID  string
@@ -122,11 +40,22 @@ type todoBoardItemMeta struct {
 	itemType    string
 }
 
+type todoBoardOptions struct {
+	foldChildren        bool
+	includeOpenChildren bool
+	listCounts          *assistantwire.TodoCounts // Legacy rollup. When nil, count all tasks in their own buckets.
+}
+
 // buildTodoBoardProjectionWithOptions deterministically computes the complete server-owned board projection tree
 // for GET /api/v1/todos under todos_v2=true from the projected rows and their list counts.
-func buildTodoBoardProjectionWithOptions(items []listedTodo, directions map[string]string, foldChildren bool, listCounts assistantwire.TodoCounts) *todoBoardProjection {
+func buildTodoBoardProjectionWithOptions(items []listedTodo, directions map[string]string, foldChildren bool, listCounts assistantwire.TodoCounts) *assistantwire.TodoBoardProjection {
+	return projectTodoBoard(items, directions, todoBoardOptions{foldChildren: foldChildren, listCounts: &listCounts})
+}
+
+func projectTodoBoard(items []listedTodo, directions map[string]string, options todoBoardOptions) *assistantwire.TodoBoardProjection {
 	metaByID := make(map[string]*todoBoardItemMeta, len(items))
 	orderedIDs := make([]string, 0, len(items))
+	legacy := options.listCounts != nil
 
 	for _, item := range items {
 		if item.ID == "" {
@@ -137,10 +66,15 @@ func buildTodoBoardProjectionWithOptions(items []listedTodo, directions map[stri
 		}
 		sec, sub := classifyBoardSection(item)
 		rank := math.MaxInt
-		needsYou := sec == boardSectionNeedsYou && !item.Quiet
+		needsYou := sec == boardSectionNeedsYou
 		if item.View != nil {
 			rank = item.View.Rank
-			needsYou = projectionViewNeedsYou(*item.View, item.Quiet)
+		}
+		if legacy {
+			needsYou = needsYou && !item.Quiet
+			if item.View != nil {
+				needsYou = projectionViewNeedsYou(*item.View, item.Quiet)
+			}
 		}
 		itemType := strings.TrimSpace(item.ItemType)
 		if itemType == "" {
@@ -158,12 +92,17 @@ func buildTodoBoardProjectionWithOptions(items []listedTodo, directions map[stri
 		orderedIDs = append(orderedIDs, item.ID)
 	}
 
-	// Board section totals for display include folded rows. Summary counts follow the list's direct-parent rollup,
-	// independently of whether the user folds children on the board.
-	countedBySection := make(map[string]int, len(boardSectionOrder))
+	// The legacy board summary follows the list's direct-parent rollup even when folding is disabled.
+	countedBySection := make(map[assistantwire.TodoBoardSectionKey]int, len(assistantwire.TodoBoardSectionKeys))
 	for _, id := range orderedIDs {
 		m := metaByID[id]
 		parent := metaByID[m.item.PartOf]
+		if !legacy {
+			if parent != nil && parent != m {
+				addBoardChildSummary(parent, m)
+			}
+			continue
+		}
 		if parent != nil {
 			m.carried = todoBoardCarried(m.item, parent.item, parent.section)
 		}
@@ -177,13 +116,16 @@ func buildTodoBoardProjectionWithOptions(items []listedTodo, directions map[stri
 		return compareBoardMeta(metaByID[a], metaByID[b])
 	})
 
-	// Resolve cycle-safe top-level ancestor goal and whether each child surfaces as a blocker.
-	foldedChildren := make(map[string][]string)
-	surfacedChildren := make(map[string][]string)
-	if foldChildren {
+	// Resolve the ancestor that carries hidden descendants and the children that surface as blockers.
+	foldedChildren := make(map[string][]wireids.TodoID)
+	surfacedChildren := make(map[string][]wireids.TodoID)
+	if options.foldChildren {
 		for _, id := range orderedIDs {
 			m := metaByID[id]
-			rootID := resolveBoardRootGoalID(id, metaByID)
+			if options.includeOpenChildren && !isBoardClosedSection(m.section) {
+				continue
+			}
+			rootID := resolveBoardFoldTarget(id, metaByID, options.includeOpenChildren)
 			if rootID == "" {
 				continue
 			}
@@ -194,46 +136,52 @@ func buildTodoBoardProjectionWithOptions(items []listedTodo, directions map[stri
 			m.rootGoalID = rootID
 			if m.section == boardSectionNeedsYou {
 				m.surfaced = true
-				surfacedChildren[rootID] = append(surfacedChildren[rootID], id)
+				surfacedChildren[rootID] = append(surfacedChildren[rootID], wireids.TodoID(id))
 			} else {
-				foldedChildren[rootID] = append(foldedChildren[rootID], id)
+				foldedChildren[rootID] = append(foldedChildren[rootID], wireids.TodoID(id))
 			}
 		}
 	}
 
 	// 1. Build status_groups.
-	rawBySection := make(map[string]int, len(boardSectionOrder))
-	entriesBySection := make(map[string][]todoBoardEntry, len(boardSectionOrder))
-	for _, key := range boardSectionOrder {
-		entriesBySection[key] = []todoBoardEntry{}
+	rawBySection := make(map[assistantwire.TodoBoardSectionKey]int, len(assistantwire.TodoBoardSectionKeys))
+	entriesBySection := make(map[assistantwire.TodoBoardSectionKey][]assistantwire.TodoBoardEntry, len(assistantwire.TodoBoardSectionKeys))
+	for _, key := range assistantwire.TodoBoardSectionKeys {
+		entriesBySection[key] = []assistantwire.TodoBoardEntry{}
 	}
 
 	for _, id := range orderedIDs {
 		m := metaByID[id]
 		rawBySection[m.section]++
-		// Folded non-surfaced children live inside their top-level parent entry.
+		// Folded non-surfaced children live inside their ancestor's entry.
 		if m.rootGoalID != "" && !m.surfaced {
 			continue
 		}
-		entry := todoBoardEntry{
-			TodoID:       id,
+		entry := assistantwire.TodoBoardEntry{
+			TodoID:       wireids.TodoID(id),
 			ChildSummary: m.item.ChildSummary,
 			ParentTitle:  m.item.ParentTitle,
 		}
+		if options.includeOpenChildren && isBoardOpenSection(m.section) {
+			parent := metaByID[m.item.PartOf]
+			if parent != nil && parent != m && parent.directionID == m.directionID && isBoardOpenSection(parent.section) {
+				entry.PartOf = wireids.TodoID(parent.item.ID)
+			}
+		}
 		if fc := foldedChildren[id]; len(fc) > 0 {
-			entry.FoldedChildIDs = fc
+			entry.FoldedChildIds = fc
 			entry.FoldedCount = len(fc)
 		}
 		if sc := surfacedChildren[id]; len(sc) > 0 {
-			entry.SurfacedChildIDs = sc
+			entry.SurfacedChildIds = sc
 		}
 		entriesBySection[m.section] = append(entriesBySection[m.section], entry)
 	}
 
-	statusGroups := make([]todoBoardStatusGroup, 0, len(boardSectionOrder))
-	for _, key := range boardSectionOrder {
+	statusGroups := make([]assistantwire.TodoBoardStatusGroup, 0, len(assistantwire.TodoBoardSectionKeys))
+	for _, key := range assistantwire.TodoBoardSectionKeys {
 		entries := entriesBySection[key]
-		statusGroups = append(statusGroups, todoBoardStatusGroup{
+		statusGroups = append(statusGroups, assistantwire.TodoBoardStatusGroup{
 			Key:          key,
 			TotalCount:   rawBySection[key],
 			VisibleCount: len(entries),
@@ -241,7 +189,18 @@ func buildTodoBoardProjectionWithOptions(items []listedTodo, directions map[stri
 		})
 	}
 
-	counts := boardCountsFromSections(countedBySection, listCounts)
+	var counts assistantwire.TodoBoardCounts
+	if legacy {
+		counts = boardCountsFromSections(countedBySection, *options.listCounts)
+	} else {
+		listCounts := assistantwire.TodoCounts{NeedsYou: rawBySection[boardSectionNeedsYou]}
+		for _, group := range statusGroups {
+			if isBoardOpenSection(group.Key) {
+				listCounts.Open += group.TotalCount
+			}
+		}
+		counts = boardCountsFromSections(rawBySection, listCounts)
+	}
 
 	// 2. Build direction_groups.
 	dirBuckets := make(map[string][]*todoBoardItemMeta)
@@ -250,13 +209,13 @@ func buildTodoBoardProjectionWithOptions(items []listedTodo, directions map[stri
 		dirBuckets[m.directionID] = append(dirBuckets[m.directionID], m)
 	}
 
-	directionGroups := make([]todoBoardDirectionGroup, 0, len(dirBuckets))
+	directionGroups := make([]assistantwire.TodoBoardDirectionGroup, 0, len(dirBuckets))
 	for dirID, bucket := range dirBuckets {
 		slices.SortFunc(bucket, compareBoardDirectionMember)
-		var dc todoBoardDirectionCounts
-		todoIDs := make([]string, 0, len(bucket))
+		var dc assistantwire.TodoBoardDirectionCounts
+		todoIDs := make([]wireids.TodoID, 0, len(bucket))
 		for _, m := range bucket {
-			todoIDs = append(todoIDs, m.item.ID)
+			todoIDs = append(todoIDs, wireids.TodoID(m.item.ID))
 			dc.Total++
 			if m.needsYou && !m.carried {
 				dc.NeedsYou++
@@ -276,18 +235,18 @@ func buildTodoBoardProjectionWithOptions(items []listedTodo, directions map[stri
 		if dirID != "" && directions != nil {
 			label = strings.TrimSpace(directions[dirID])
 		}
-		directionGroups = append(directionGroups, todoBoardDirectionGroup{
-			DirectionID: dirID,
+		directionGroups = append(directionGroups, assistantwire.TodoBoardDirectionGroup{
+			DirectionID: wireids.ConversationID(dirID),
 			Label:       label,
 			Counts:      dc,
-			TodoIDs:     todoIDs,
+			TodoIds:     todoIDs,
 		})
 	}
 
 	slices.SortFunc(directionGroups, compareBoardDirectionGroup)
 
 	// 3. Build sidebar_tree (open top-level items + surfaced blockers, ordered by urgency).
-	sidebarTree := make([]todoBoardSidebarNode, 0)
+	sidebarTree := make([]assistantwire.TodoBoardSidebarNode, 0)
 	for _, id := range orderedIDs {
 		m := metaByID[id]
 		if !isBoardOpenSection(m.section) {
@@ -307,7 +266,7 @@ func buildTodoBoardProjectionWithOptions(items []listedTodo, directions map[stri
 			activeCount++
 		}
 		for _, cid := range fc {
-			cm := metaByID[cid]
+			cm := metaByID[string(cid)]
 			if cm.needsYou && !(cm.carried && m.needsYou) {
 				needsYouCount++
 			}
@@ -316,7 +275,7 @@ func buildTodoBoardProjectionWithOptions(items []listedTodo, directions map[stri
 			}
 		}
 		for _, cid := range sc {
-			cm := metaByID[cid]
+			cm := metaByID[string(cid)]
 			if cm.needsYou && !(cm.carried && m.needsYou) {
 				needsYouCount++
 			}
@@ -324,11 +283,11 @@ func buildTodoBoardProjectionWithOptions(items []listedTodo, directions map[stri
 				activeCount++
 			}
 		}
-		node := todoBoardSidebarNode{
-			TodoID:        id,
+		node := assistantwire.TodoBoardSidebarNode{
+			TodoID:        wireids.TodoID(id),
 			Section:       m.section,
-			ItemType:      m.itemType,
-			DirectionID:   m.directionID,
+			ItemType:      assistantwire.TodoBoardItemType(m.itemType),
+			DirectionID:   wireids.ConversationID(m.directionID),
 			FoldedCount:   len(fc),
 			NeedsYouCount: needsYouCount,
 			ActiveCount:   activeCount,
@@ -336,15 +295,15 @@ func buildTodoBoardProjectionWithOptions(items []listedTodo, directions map[stri
 			ParentTitle:   m.item.ParentTitle,
 		}
 		if len(fc) > 0 {
-			node.ChildIDs = fc
+			node.ChildIds = fc
 		}
 		if len(sc) > 0 {
-			node.SurfacedChildIDs = sc
+			node.SurfacedChildIds = sc
 		}
 		sidebarTree = append(sidebarTree, node)
 	}
 
-	return &todoBoardProjection{
+	return &assistantwire.TodoBoardProjection{
 		StatusGroups:    statusGroups,
 		DirectionGroups: directionGroups,
 		SidebarTree:     sidebarTree,
@@ -352,8 +311,8 @@ func buildTodoBoardProjectionWithOptions(items []listedTodo, directions map[stri
 	}
 }
 
-func boardCountsFromSections(sections map[string]int, list assistantwire.TodoCounts) todoBoardCounts {
-	return todoBoardCounts{
+func boardCountsFromSections(sections map[assistantwire.TodoBoardSectionKey]int, list assistantwire.TodoCounts) assistantwire.TodoBoardCounts {
+	return assistantwire.TodoBoardCounts{
 		NeedsYou:      list.NeedsYou,
 		CanWait:       sections[boardSectionCanWait],
 		InProgress:    sections[boardSectionInProgress],
@@ -367,24 +326,44 @@ func boardCountsFromSections(sections map[string]int, list assistantwire.TodoCou
 	}
 }
 
-func todoBoardCarried(row, parent listedTodo, parentSection string) bool {
+func addBoardChildSummary(parent, child *todoBoardItemMeta) {
+	if parent.item.ChildSummary == nil {
+		parent.item.ChildSummary = &assistantwire.TodoChildSummary{}
+	}
+	sum := parent.item.ChildSummary
+	sum.Total++
+	if isBoardClosedSection(child.section) {
+		sum.Done++
+	}
+	if isBoardOpenSection(child.section) {
+		sum.Open++
+	}
+	switch child.section {
+	case boardSectionNeedsYou:
+		sum.NeedsYou++
+	case boardSectionInProgress, boardSectionPendingReview:
+		sum.Working++
+	}
+}
+
+func todoBoardCarried(row, parent listedTodo, parentSection assistantwire.TodoBoardSectionKey) bool {
 	// A canonical parent does not carry its step's own action.
 	return todoCarriedByParent(row.Todo, !isBoardClosedSection(parentSection)) &&
 		(parent.stateSection == "" || row.View.Section != assistantwire.TodoListSectionNeedsYou)
 }
 
-func boardSectionPriority(section string) int {
-	if i := slices.Index(boardSectionOrder[:], section); i >= 0 {
+func boardSectionPriority(section assistantwire.TodoBoardSectionKey) int {
+	if i := slices.Index(assistantwire.TodoBoardSectionKeys[:], section); i >= 0 {
 		return i
 	}
-	return len(boardSectionOrder)
+	return len(assistantwire.TodoBoardSectionKeys)
 }
 
-func isBoardClosedSection(section string) bool {
+func isBoardClosedSection(section assistantwire.TodoBoardSectionKey) bool {
 	return section == boardSectionDone || section == boardSectionCancelled
 }
 
-func isBoardOpenSection(section string) bool {
+func isBoardOpenSection(section assistantwire.TodoBoardSectionKey) bool {
 	switch section {
 	case boardSectionNeedsYou, boardSectionCanWait, boardSectionInProgress, boardSectionPendingReview, boardSectionWaiting, boardSectionTodo:
 		return true
@@ -395,12 +374,12 @@ func isBoardOpenSection(section string) bool {
 
 // classifyBoardSection maps a listedTodo to a board section and a deterministic
 // sub-section priority, respecting the server-computed todo_view when present.
-func classifyBoardSection(t listedTodo) (section string, subOrder int) {
+func classifyBoardSection(t listedTodo) (section assistantwire.TodoBoardSectionKey, subOrder int) {
 	if t.stateSection != "" {
-		if t.stateSection == assistantwire.TodoListSectionWorking {
+		if t.stateSection == string(assistantwire.TodoListSectionWorking) {
 			return boardSectionInProgress, 0
 		}
-		return t.stateSection, 0
+		return assistantwire.TodoBoardSectionKey(t.stateSection), 0
 	}
 	if v := t.View; v != nil {
 		switch {
@@ -456,9 +435,9 @@ func classifyBoardSection(t listedTodo) (section string, subOrder int) {
 	}
 }
 
-// resolveBoardRootGoalID walks part_of to the highest ancestor present in metaByID.
-// Returns "" for top-level items, orphan children, self-references, or cycles.
-func resolveBoardRootGoalID(id string, metaByID map[string]*todoBoardItemMeta) string {
+// resolveBoardFoldTarget walks part_of to the root of the folded group. In the direction tree the group ends
+// at the first nonterminal ancestor or direction boundary.
+func resolveBoardFoldTarget(id string, metaByID map[string]*todoBoardItemMeta, directionTree bool) string {
 	start := metaByID[id]
 	if start == nil {
 		return ""
@@ -478,8 +457,15 @@ func resolveBoardRootGoalID(id string, metaByID map[string]*todoBoardItemMeta) s
 		if node == nil {
 			return ""
 		}
+		if directionTree && node.directionID != start.directionID {
+			return ""
+		}
 		next := strings.TrimSpace(node.item.PartOf)
-		if next == "" || next == cur || metaByID[next] == nil {
+		ancestor := metaByID[next]
+		if next == "" || next == cur || ancestor == nil {
+			return cur
+		}
+		if directionTree && (!isBoardClosedSection(node.section) || ancestor.directionID != node.directionID) {
 			return cur
 		}
 		cur = next
@@ -689,7 +675,7 @@ func compareBoardDirectionMember(a, b *todoBoardItemMeta) int {
 	)
 }
 
-func compareBoardDirectionGroup(a, b todoBoardDirectionGroup) int {
+func compareBoardDirectionGroup(a, b assistantwire.TodoBoardDirectionGroup) int {
 	// Ungrouped ("") is always sorted last.
 	if a.DirectionID == "" && b.DirectionID != "" {
 		return 1
@@ -721,6 +707,6 @@ func compareBoardDirectionGroup(a, b todoBoardDirectionGroup) int {
 	}
 	return cmp.Or(
 		cmp.Compare(b.Counts.Total, a.Counts.Total),
-		strings.Compare(a.DirectionID, b.DirectionID),
+		cmp.Compare(a.DirectionID, b.DirectionID),
 	)
 }

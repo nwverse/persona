@@ -68,6 +68,63 @@ When mainline hides the send button for an empty composer, attachment drafts sti
 
 ## Messages and documents
 
+- Lark CLI message-search results can mention an application by its `cli_` app ID, while `--at-chatter-ids` accepts
+  only `ou_` user IDs. Compare the bound app ID in unfiltered results; neither its name nor group membership proves
+  it was addressed. Responsibility cards may contain only labeled names, even in a raw message read, so structured
+  `at`/`person` checks alone do not cover them.
+- An owner's bot handoff is not a reply to the incoming source request. Check both grouping and the later
+  history-based settlement pass; otherwise an on-call card followed by a bot handoff silently becomes done.
+  Exact-ID recovery must leave the live cursor and deduplication state alone, and must not promote unselected
+  context into activity. Test the card and handoff together, including source positions used by topic replies.
+- Validate precise source times against the exact half-open replay bounds. A CLI wall-clock minute represents
+  the whole minute, so require that minute to overlap the requested search window.
+- A thread list can omit its root and identify bot mentions by open ID while search uses app ID. Do not assume a
+  synthetic thread fixture containing the root proves real handoff context. Resolve the bot's open ID from its
+  binding and the root's ID from the source reply, then read that root explicitly as the user.
+- Explicit recovery must propagate failed Inbox writes, not return success after the save layer rolls them back.
+  Log paired request begin/end records without private selectors; zero retained rows and a client timeout are not
+  a request-level terminal receipt. Keep an uncertain attempt locked until execution and deduplication evidence
+  justify a separately reviewed retry.
+- Recovery shares the normal collection lock: detach its admitted handoff from client cancellation with the same
+  five-minute bound, cancel it on return, and release the lock on failure. A selected replay cannot discharge an
+  owed full round or be retained for automatic retry with unrelated polling.
+- A failed persisted-state read must remain retryable in the shared loader. Test both replay and polling as the
+  next caller, including restored topics and seen IDs; changing how a caller unlocks is not a state-load fix.
+- A historical bot mention may have a later completion reply from the bot even when the owner never replied.
+  Inspect the full topic and the processing conclusion before calling its automatic completion a bug or treating
+  initial Needs You admission as proof that an unresolved request remains there.
+- Context is not source identity: an owner's explicit bot request must not inherit the alert sender's mute tag,
+  and exact-ID recovery must not inherit a newer, unselected context sender. Test source tags together with the
+  manager's existing mutes, not only the connector's tier. A muted card and an incorrectly muted owner request
+  need different diagnoses; do not clear mutes or reopen real handled rows to make acceptance pass.
+- A responsibility-card exception must be narrower than ordinary mentions. Carry the selected card's verified
+  assignment through the wire and retained connector block; bypass only sender mutes for that built-in source.
+  Test ordinary cards, unrelated card mentions, other assignees, context-only assignments and chat mutes as negatives.
+  Apply the same empty-label boundary to containers and sibling rows: a field already assigning somebody else
+  must not lend its role to an unrelated nested mention.
+  An explicit `at` can still be an ordinary mention without an assignment; an unrelated `person` must not inherit
+  another person's completed role field. Test the emitted assignment flag, not just the actionable tier.
+  Keep rendered-name fallback separate from structured identities: a peer's ID must not match the owner through
+  display text. Use labeled-name fallback only for identity-free projections, and never inherit a multiline
+  completed field as an empty role label.
+- A selected historical recovery must finish and persist normal triage before bypassing the twin's age limit.
+  Run triage only for the selected rows, even when twins are disabled; queue afterwards only when the normal verdict,
+  policies and current twin configuration allow it. Do not force every recovered request into Needs You.
+- Equal source timestamps do not order different message IDs. Keep an explicitly recovered equal-time move
+  separately instead of dropping it or overwriting an unselected row. Keep older/undated move and completed-thread
+  guards. Select only open rows for replay follow-up, checking again after mutes; `handled()` means active handling,
+  not completion, and must not exclude an open conversation from continuation.
+- Exact-ID recovery still needs the normal bound-app feedback filter: selecting our own bot's output must not
+  turn it into new work. Filter only a verified app sender matching the binding, not an owner's user ID carrying
+  app metadata or another bot. Do not update the seen ledger or cursor when excluding a selected bot message.
+- Structured card identities must use `user_id` or `open_id` with a nonempty `ou_` ID and no conflicting declared
+  ID type. A generic element `id` is not a user identity and must not grant admission or a sender-mute exception.
+- Check bot-info fixtures against the CLI's output, not just an HTTP response example: the CLI can flatten the bot
+  object into `data.open_id`. Accept that projection and a nested `bot.open_id`; when a bot object is present,
+  require its own valid identity rather than falling back to an unrelated outer ID. Test both shapes and missing
+  or invalid bot identities. Reject empty `ou_` suffixes and invalid characters before caching, so unresolved
+  identity remains retryable and cannot silently settle a possible handoff.
+
 - An all-account mail search must fail when any account fails, even if another supplies results; otherwise older HTTP, tool and subscription clients accept an incomplete page as complete. Keep cancellation distinct, and do not put upstream error details or credentials into the aggregate error (#4462). Verify the actual callers with two independent loopback IMAP servers, including retry after repair and a healthy empty result.
 
 - Lark message rendering copies the Lark gateway's web client (`docs/apple/ios.md` ("Lark message rendering")): the hub forwards `parts` unchanged and only rewrites media URLs to `/api/v1/lark/media/`;
@@ -100,6 +157,9 @@ When mainline hides the send button for an empty composer, attachment drafts sti
 - Check the capabilities the server advertises before using IMAP extensions: QQ Mail doesn't advertise LIST-EXTENDED and simply never answers a `LIST` with `RETURN`, so you can only wait for the timeout (`docs/extensions/mail.md` ("Known limitations")).
 - A server answering "search succeeded, 0 results" doesn't mean there really are none: 163 returns 0 for any keyword `SEARCH` (`TEXT`, `BODY`, `SUBJECT`, `FROM`, Chinese or English, with or without `CHARSET UTF-8`); only conditions like `ALL` and dates work (tested 2026-11-03). So when a keyword search returns 0, match headers locally (`docs/extensions/mail.md` ("Known limitations")); tests simulate this kind of server with `blindSearch`.
 - 163 is also slow to fetch, slower and more erratic the older the mail: 200 summaries per page, 4 seconds for the newest page, 6 to 20 seconds after that, over 20 seconds for the page around message 1000 (tested 2026-11-03). One IMAP operation gets only 20 seconds (`withConn`), so finding headers and fetching summaries must be done in small batches, with time counted from the start of the operation, connecting included (#858); batches of 500 with time counted from the start of the scan time out.
+- A malformed IMAP `BODYSTRUCTURE` can close the connection mid-batch (#19436). Resume the summary page on a new
+  connection within the original deadline. Attachment metadata is optional for a page, and a top-level MIME type
+  such as `multipart/mixed` can describe text and inline images alone. Opening a message reads its full MIME content.
 - Wait for each UIDPLUS move command in order. The go-imap `Move` fallback pipelines COPY, STORE and EXPUNGE, so use
   it only with native MOVE. Once the first write may have reached the server, even a dropped tagged reply must not
   trigger a replay. A native MOVE can also end in tagged `NO` after applying the move (RFC 6851 §3.3); only `BAD`
@@ -137,6 +197,7 @@ Review follow-up: the optional projection isn't a required field for a whole pag
 - A claimed to-do reminder and delivery of each channel copy are separate outcomes (#12609). Retrying the whole reminder would repeat the phone notification; recover only the failed Feishu copy with the existing finite retry policy. Key every card by the original reminder occurrence and index, so replaying a long reminder also covers an accepted continuation whose receipt was lost. Treat unknown status as temporary without sending, and stop on a confirmed disabled channel, refusal or obsolete reminder. Process-local retries do not survive restart; the durable reminder claim remains consumed.
 - A settings setter must return a failed write before reporting success or recording an audit. Restore only its own previous field while holding the same settings lock; this preserves an unset default and other successful saves. A fake store must reject the intended write, since one settings request can make several separate commits (#12666).
 - Inbound rich-text `code_block.text` can itself be a Markdown document (#12667). When flattening it for the bot's model context, use a backtick wrapper longer than every run in the body; a fixed three-backtick wrapper lets a literal fence become a closing delimiter and can turn following post nodes into code. Verify synthetic events through the public event/content parsers and check the resulting Markdown AST, alongside exact ordinary-output and adjacent-media controls. This is separate from escaping or folding outbound answer cards.
+- Folding an outbound finished card (`leadAndRest`) must track the fence the way CommonMark does (#12498): a block closes only on a line with its opener's character, a run at least as long and nothing but whitespace after it. Remembering only the first three characters of the opener closed a four-backtick sample on its own inner three-backtick line, so the fold landed inside the code: the open part had an unclosed block and the folded detail rendered code as prose.
 
 - With card JSON 2.0, **one unknown extra field rejects the whole card** (1.0 ignores it): 2.0 has no `action` module and no `note` (lay buttons out horizontally with `column_set` + `flex_mode: flow`,
   small text with `div` + `text_size: notation`), and button callbacks go in `behaviors`; a new card returned from a card callback must also be 2.0, otherwise you get 200830. Before writing, check every field against the 2.0 component docs.
@@ -148,6 +209,11 @@ Review follow-up: the optional projection isn't a required field for a whole pag
 
 - The Lark gateway's 201 receipt for a file send may contain only `fileKey/name/size`; `messageId` is optional, so don't report a sent file as failed because of it and invite a resend. In image JSON, the slashes in base64 may also all be escaped; the HTTP body limit must cover this legal encoding, while the actual image size is still limited to 7.5 MiB after decoding.
 - Unsent attachments are user data: put the private copies made after picking in Application Support, excluded from backup; not in tmp/uploads or tmp/lark-drafts, which clearing the cache deletes.
+- A card press takes its card off the chat's records before it resolves, so that the interaction's ended update does not
+  close it a second time. Every outcome that leaves the interaction unanswered must then put the card back or close it
+  itself, in both the branch that answers within the callback and the late one (#12499). The late branch did this since
+  #4123, but the fast one answered "already handled" with only a toast. The ended update then found no card to close,
+  and the old buttons stayed live. A test of one branch says nothing about the other.
 
 ## Progress-card actions need current ownership (#12702)
 

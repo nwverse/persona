@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -6,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -65,13 +68,6 @@ func TestQuietAgents(t *testing.T) {
 	if len(got) != 1 || got[0].SessionID != "s2" {
 		t.Fatalf("pushes %+v", got)
 	}
-}
-
-// fastDone shortens the finished push's delay for a test.
-func fastDone(ft *fleetTest) {
-	ft.f.mu.Lock()
-	ft.f.hello.Notify = assistantwire.NotifyTimings{DoneDelayMS: 50, LongTurnMS: 60_000}
-	ft.f.mu.Unlock()
 }
 
 // A turn that ends (working → done) and is left alone is pushed once, with how long it took; the same completion
@@ -371,50 +367,36 @@ func TestFinishedPushAfterBackgroundGoneBeforeWake(t *testing.T) {
 	}
 }
 
-// A turn with no background work whose woken flag turns on while it works (a /loop firing seen late) is no held
-// work: its end is not pushed.
+// A turn with no background work whose woken flag turns on while it works (a /loop firing seen late) is no held work:
+// its end is not pushed; nor is one a background task started after the user looked at the stop (it was seen, the
+// hold dropped).
 func TestNoPushForWakeWithoutBackground(t *testing.T) {
-	ft := newFleetTestNoStore(t)
-	ft.f.mu.Lock()
-	ft.f.hello.Notify = assistantwire.NotifyTimings{DoneDelayMS: 200, LongTurnMS: 60_000}
-	ft.f.mu.Unlock()
-	work := proto.Session{SessionID: "s1", Title: "跑测试", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, PaneID: "p1",
-		UpdatedAt: time.Now()}
-	ft.sessions("mac", work)
-	woken := work
-	woken.WokeByTask = true
-	ft.sessions("mac", woken)
-	finished := woken
-	finished.Status, finished.LastText = proto.StatusDone, "又跑了一次"
-	ft.sessions("mac", finished)
-	time.Sleep(500 * time.Millisecond)
-	if got := ft.pushesOf(assistantwire.NotifyDone, 1, 0); len(got) != 0 {
-		t.Fatalf("pushes %+v", got)
-	}
-}
-
-// A turn a background task started after the user looked at the stop (it was seen, the hold dropped) is still no push.
-func TestNoPushForWakeAfterSeenStop(t *testing.T) {
-	ft := newFleetTestNoStore(t)
-	ft.f.mu.Lock()
-	ft.f.hello.Notify = assistantwire.NotifyTimings{DoneDelayMS: 200, LongTurnMS: 60_000}
-	ft.f.mu.Unlock()
-	work := proto.Session{SessionID: "s1", Title: "跑测试", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, PaneID: "p1",
-		UpdatedAt: time.Now()}
-	ft.sessions("mac", work)
-	idle := work
-	idle.Status = proto.StatusIdle // looked at in herdr
-	ft.sessions("mac", idle)
-	time.Sleep(400 * time.Millisecond)
-	woken := work
-	woken.WokeByTask = true
-	ft.sessions("mac", woken)
-	finished := woken
-	finished.Status, finished.LastText = proto.StatusDone, "又跑了一次"
-	ft.sessions("mac", finished)
-	time.Sleep(500 * time.Millisecond)
-	if got := ft.pushesOf(assistantwire.NotifyDone, 1, 0); len(got) != 0 {
-		t.Fatalf("pushes %+v", got)
+	for _, seen := range []bool{false, true} {
+		t.Run(map[bool]string{false: "woken while working", true: "after a seen stop"}[seen], func(t *testing.T) {
+			ft := newFleetTestNoStore(t)
+			ft.f.mu.Lock()
+			ft.f.hello.Notify = assistantwire.NotifyTimings{DoneDelayMS: 200, LongTurnMS: 60_000}
+			ft.f.mu.Unlock()
+			work := proto.Session{SessionID: "s1", Title: "跑测试", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, PaneID: "p1",
+				UpdatedAt: time.Now()}
+			ft.sessions("mac", work)
+			if seen {
+				idle := work
+				idle.Status = proto.StatusIdle // looked at in herdr
+				ft.sessions("mac", idle)
+				time.Sleep(400 * time.Millisecond)
+			}
+			woken := work
+			woken.WokeByTask = true
+			ft.sessions("mac", woken)
+			finished := woken
+			finished.Status, finished.LastText = proto.StatusDone, "又跑了一次"
+			ft.sessions("mac", finished)
+			time.Sleep(500 * time.Millisecond)
+			if got := ft.pushesOf(assistantwire.NotifyDone, 1, 0); len(got) != 0 {
+				t.Fatalf("pushes %+v", got)
+			}
+		})
 	}
 }
 
@@ -456,22 +438,34 @@ func TestQuietTaskFinish(t *testing.T) {
 	if !s.quietTaskFinish(codex) {
 		t.Fatal("a quiet task's normal finish on a headless Codex is not pushed (#2571 reports its failures)")
 	}
+	agy := done
+	agy.Agent = "agy"
+	if !s.quietTaskFinish(agy) {
+		t.Fatal("a quiet task's normal finish on agy is not pushed (agy reports TurnError)")
+	}
 	codexFailed := codex
 	codexFailed.TurnError, codexFailed.TurnErrorKind = "unexpected status 503 Service Unavailable", proto.TurnErrorTransient
+	agyFailed := agy
+	agyFailed.TurnError, agyFailed.TurnErrorKind = "quota exhausted", proto.TurnErrorUsageLimit
 	runtime := done
 	runtime.Agent = "dsh"
 	cut := done
 	cut.LastText = "API Error: 529 overloaded"
 	other := done
 	other.SessionID = "main-1"
-	for name, sess := range map[string]proto.Session{"headless codex, failed turn": codexFailed, "a runtime": runtime, "cut off": cut,
-		"another conversation": other} {
+	for name, sess := range map[string]proto.Session{
+		"headless codex, failed turn": codexFailed,
+		"agy, failed turn":            agyFailed,
+		"a runtime":                   runtime,
+		"cut off":                     cut,
+		"another conversation":        other,
+	} {
 		if s.quietTaskFinish(sess) {
 			t.Errorf("%s is pushed as ever", name)
 		}
 	}
 	s.fleetTakeSnapshot(Snapshot{Tasks: tasks, Profile: &Profile{MachineID: "server", Main: "own-q"}})
-	if s.quietTaskFinish(done) {
+	if s.quietTaskFinish(done) || s.quietTaskFinish(agy) {
 		t.Fatal("the main conversation is never quiet, even when it was the task's")
 	}
 }
@@ -636,4 +630,80 @@ func TestDoneAlertBodyStartsWithTheReport(t *testing.T) {
 	if !strings.HasPrefix(text, "今天的进展") || !strings.HasSuffix(text, "已经发给它了。") {
 		t.Fatalf("body %q", text)
 	}
+}
+
+func waitInputPush(t *testing.T, ft *fleetTest, before int) Notification {
+	t.Helper()
+	got := ft.pushesOf(assistantwire.NotifyInput, before+1, time.Second)
+	if len(got) != before+1 {
+		t.Fatalf("NotifyInput pushes = %d, want %d", len(got), before+1)
+	}
+	return got[before]
+}
+
+// notifyInteractionAt fills levels only when the caller did not explicitly name one, so escalation levels survive.
+func TestNotifyInteractionAtDerivesAndPreservesLevel(t *testing.T) {
+	ft := newFleetTestNoStore(t)
+	internalAsk := proto.Interaction{ID: "ix_internal", MachineID: "mac", SessionID: "s1", Kind: proto.IxQuestion,
+		ToolName: cardAskUser, ToolInput: json.RawMessage(`{"decision_scope":"internal"}`)}
+	cases := []struct {
+		name  string
+		ix    proto.Interaction
+		level string
+		want  string
+	}{
+		{"internal ask_user derives P1", internalAsk, "", assistantwire.LevelP1},
+		{"agent permission derives P1", proto.Interaction{ID: "ix_perm", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, ToolName: "Bash"}, "", assistantwire.LevelP1},
+		{"a secret form derives P0", proto.Interaction{ID: "ix_secret", MachineID: "mac", SessionID: "s1", Kind: proto.IxQuestion, Secret: true}, "", assistantwire.LevelP0},
+		{"an explicit escalation P1 is preserved", proto.Interaction{ID: "ix_escalation", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, ToolName: "Bash"}, escalateLevel(whyPriority, false), assistantwire.LevelP1},
+		{"an explicit escalation P0 is preserved", proto.Interaction{ID: "ix_escalation_p0", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, ToolName: "Bash"}, escalateLevel(whyIrreversible, false), assistantwire.LevelP0},
+		{"an explicit P2 is preserved", proto.Interaction{ID: "ix_p2", MachineID: "mac", SessionID: "s1", Kind: proto.IxQuestion}, assistantwire.LevelP2, assistantwire.LevelP2},
+	}
+	for i, tc := range cases {
+		ft.s.notifyInteractionAt(tc.ix, "Mac", false, tc.level, "", "")
+		if got := waitInputPush(t, ft, i); got.Level != tc.want {
+			t.Fatalf("%s: level = %q, want %q", tc.name, got.Level, tc.want)
+		}
+	}
+
+	// The owner-turn ledger source is Service-owned runtime state; it must stay an owner P0 even though a static
+	// question interaction would classify as a non-owner card.
+	ownerTurn := proto.Interaction{ID: "ix_owner_turn", MachineID: "mac", SessionID: "s1", Kind: proto.IxQuestion, ToolName: "work_card"}
+	ft.s.cardAsks.Store(ownerTurn.ID, cardOwnerTurnQuestion)
+	t.Cleanup(func() { ft.s.cardAsks.Delete(ownerTurn.ID) })
+	ft.s.notifyInteractionAt(ownerTurn, "Mac", false, "", "", "")
+	if got := waitInputPush(t, ft, len(cases)); got.Level != assistantwire.LevelP0 {
+		t.Fatalf("owner-turn level = %q, want P0", got.Level)
+	}
+}
+
+// The 30-minute reminder goes through the same level derivation, so a P1 non-owner card cannot become P0 on its second push.
+func TestPendingReminderKeepsDerivedCardPushLevel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ft := newFleetTestNoStore(t)
+		ix := proto.Interaction{
+			ID:        "ix_remind_p1",
+			MachineID: "mac",
+			SessionID: "s1",
+			Kind:      proto.IxQuestion,
+			ToolName:  cardAskUser,
+			ToolInput: json.RawMessage(`{"decision_scope":"internal"}`),
+			ExpiresAt: time.Now().Add(2 * time.Hour).UTC(),
+		}
+		ft.s.fleet.mu.Lock()
+		ft.s.ixMapLocked()[ix.ID] = &pending{ix: ix, told: true}
+		ft.s.fleet.mu.Unlock()
+		ft.s.notifyInteraction(ix, "Mac", false)
+		ft.s.armPendingReminder(ix)
+
+		first := waitInputPush(t, ft, 0)
+		if first.Level != assistantwire.LevelP1 {
+			t.Fatalf("initial level = %q, want P1", first.Level)
+		}
+		elapse(pendingReminderDelay + time.Second)
+		second := waitInputPush(t, ft, 1)
+		if second.Level != assistantwire.LevelP1 {
+			t.Fatalf("reminder level = %q, want P1", second.Level)
+		}
+	})
 }

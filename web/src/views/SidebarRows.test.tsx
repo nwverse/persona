@@ -4,11 +4,15 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { t } from "../i18n";
 import { Icon } from "../ui/icons";
 import type { AgentSession } from "../lib/agents";
+import { chooseAgentRowStyle } from "../lib/agents-display";
 import type { Session } from "../lib/types";
 import { setAgentDetails } from "../lib/context-usage";
+import { when } from "../lib/format";
+import { stateCount, stateName } from "../lib/state-labels";
+import type { RowHoverDetail } from "./SidebarRowHover";
 import { AgentRow, PersonaRow, SessionRow } from "./Sidebar";
-import { unreadShown } from "./SidebarRows";
-import { conversationMenuItems } from "./ConversationMenu";
+import { InSidebarRoot, unreadShown } from "./SidebarRows";
+import { conversationMenuItems } from "./ConversationMenuItems";
 
 // the sidebar's modules read the colour scheme and this browser's settings when they load
 vi.hoisted(() => {
@@ -20,6 +24,17 @@ vi.hoisted(() => {
 
 // the avatar reads the persona store, which has no server snapshot
 vi.mock("./assistant/Persona", async (importOriginal) => ({ ...(await importOriginal<typeof import("./assistant/Persona")>()), PersonaAvatar: () => null }));
+// a row's hover card reads its details when it opens: the last row drawn keeps its reader here, so a test can say what
+// the card would show without a pointer
+const hoverCard = vi.hoisted(() => ({ read: undefined as undefined | (() => RowHoverDetail) }));
+vi.mock("./SidebarRowHover", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./SidebarRowHover")>();
+  return { ...real, sidebarRowHover: (read: () => RowHoverDetail) => { hoverCard.read = read; return real.sidebarRowHover(read); } };
+});
+const hoverTab = () => {
+  const detail = hoverCard.read?.();
+  return detail && "session" in detail ? detail.tab : undefined;
+};
 
 const session: Session = { machine_id: "mac", session_id: "s1", title: "整理文档", cwd: "/code", status: "idle", state: "idle" };
 const rowProps = { s: session, k: "s:mac/s1", reg: () => () => {}, hover: () => {}, to: { name: "session", mid: "mac", sid: "s1" } as const, go: () => () => {}, onMenu: () => {} };
@@ -44,11 +59,41 @@ describe("unread shown in sidebar counts", () => {
 });
 
 describe("an agent's row", () => {
+  const waiting: Session = { ...session, status: "done", state: "needs_you", pending_interactions: 2,
+    view: { phase: "needs_you", reason: { kind: "cards", n: 2 }, counted: true, rank: 10 } };
   it("is aria-current with the open row's fill when it is open", () => {
     const html = renderToStaticMarkup(<SessionRow {...rowProps} active />);
     expect(link(html)).toContain('aria-current="page"');
     expect(link(html)).toMatch(/class="[^"]*\bbg-hover-2\b/);
   });
+  it("keeps the needs-you mark and count beside an unread result", () => {
+    const render = (s: Session) => renderToStaticMarkup(<SessionRow {...rowProps} s={s} active={false} />);
+    const both = render({ ...waiting, unseen_result: true });
+    expect(both).toContain("data-unseen-result");
+    expect(both).toContain('data-state="needs_you"');
+    expect(both).toMatch(/text-status-needs-ink[^>]*><span aria-hidden="true">2<\/span>/);
+    expect(both).toContain(`<span class="sr-only">${stateCount("needs_you", 2)}</span>`);
+    expect(render(waiting)).not.toContain("data-unseen-result");
+    expect(render({ ...waiting, status: "blocked" })).not.toContain("data-unseen-result");
+    expect(render({ ...waiting, unseen_result: true,
+      view: { phase: "needs_you", reason: { kind: "cards", n: 2, held: true }, rank: 11 } })).not.toContain("data-unseen-result");
+    expect(unreadShown({ ...waiting, unseen_result: true })).toBe(false);
+  });
+
+  it.each(["list", "compact", "cards", "avatar"] as const)("keeps the unread result at the trailing count in %s rows", (style) => {
+    chooseAgentRowStyle(style);
+    try {
+      const html = renderToStaticMarkup(<SessionRow {...rowProps} s={{ ...waiting, unseen_result: true }} active={false} />);
+      const title = html.indexOf(`>${session.title}</span>`);
+      expect(title).toBeGreaterThan(html.indexOf('data-state="needs_you"'));
+      const afterTitle = html.slice(title);
+      expect(afterTitle).toMatch(/group-hover\/row:invisible[^>]*><span data-unseen-result/);
+      expect(afterTitle.indexOf("text-status-needs-ink")).toBeGreaterThan(afterTitle.indexOf("data-unseen-result"));
+    } finally {
+      chooseAgentRowStyle("list");
+    }
+  });
+
   it("draws an error phase with the error mark, not the Seen dot its activity folds it into (#16873)", () => {
     const mark = (s: Session) => renderToStaticMarkup(<SessionRow {...rowProps} s={s} showState active={false} />).match(/class="status-mark[^"]*"[^>]*data-state="([^"]+)"/)?.[1];
     expect(mark({ ...session, view: { phase: "error", reason: { kind: "start_refused" }, rank: 10 } } as Session)).toBe("error");
@@ -66,17 +111,20 @@ describe("an agent's row", () => {
   });
 });
 
+// the row's end is <When> (#23321): its words in an aria-hidden span, the exact time for screen readers after it
+const time = (html: string) => html.match(/<time [^>]*><span aria-hidden="true">([^<]*)<\/span>/)?.[1];
+
 describe("where an agent was opened, as a mark at its row's end (#2526)", () => {
   const render = (patch: Partial<Session>, extra = {}) => renderToStaticMarkup(<SessionRow {...rowProps} s={{ ...session, ...patch }} active={false} {...extra} />);
   const mark = (html: string) => html.match(/<span data-source="[^"]*"[^>]*>.*?<\/span>/)?.[0];
-  it("draws a terminal pane's as the terminal icon, named but without words", () => {
-    const html = render({ pane_id: "w1:p1" });
-    expect(mark(html)).toMatch(/aria-label="在标签页中"/);
-    expect(mark(html)).toMatch(/title="在标签页中"/);
-    expect(mark(html)).toContain("text-ink-3");
-    expect(mark(html)).toContain('<rect x="2" y="4" width="20" height="16" rx="2.5"');
-    expect(mark(html)).toContain("m6 9 3 3-3 3M12 15h5");
-    expect(mark(html)).not.toMatch(/>终端</); // no visible word any more
+  const at = "2026-11-20T08:00:00Z";
+  it("draws no mark for a terminal pane, most rows being one: its row ends in when it last moved", () => {
+    const html = render({ pane_id: "w1:p1", updated_at: at });
+    expect(mark(html)).toBeUndefined();
+    expect(html).not.toContain("在标签页中");
+    expect(html).not.toMatch(/>终端</);
+    expect(time(html)).toBe(when(at));
+    expect(html).toMatch(/<time [^>]*>(?:<span[^>]*>[^<]*<\/span>)+<\/time><\/a>/); // the row's last thing
     expect(link(html)).not.toContain(" title=");
   });
   it("draws a desktop app's own chat as a window, in its own color", () => {
@@ -96,11 +144,22 @@ describe("where an agent was opened, as a mark at its row's end (#2526)", () => 
       expect(mark(render({ pane_id: "botmux:oc_1/t1", external_url: bad })), bad).toMatch(/^<span data-source="feishu" role="img"/);
     }
   });
-  it("keeps the source mark and pending count without trailing age", () => {
-    const timed = render({ pane_id: "botmux:oc_1/t1", external_url: "https://example.com/topic",
-      updated_at: "2026-11-20T08:00:00Z", pending_interactions: 2 });
-    expect(timed).not.toContain("data-row-age");
-    expect(timed).toMatch(/data-source="feishu"[\s\S]*role="link"[\s\S]*>2<\/span><\/a>/);
+  it("ends in one thing: what waits on you when something does, else its Lark mark and when it last moved", () => {
+    const lark = { pane_id: "botmux:oc_1/t1", external_url: "https://example.com/topic", updated_at: at };
+    // cards waiting on you: their count alone, the mark and the time step back
+    const pending = render({ ...lark, pending_interactions: 2 });
+    expect(pending).not.toContain("data-row-age");
+    expect(mark(pending)).toBeUndefined();
+    expect(time(pending)).toBeUndefined();
+    expect(pending).toContain("text-status-needs-ink tabular-nums");
+    expect(pending).toContain('title="2 个需要你"');
+    expect(pending).toContain("<span aria-hidden=\"true\">2</span><span class=\"sr-only\">2 个需要你</span>");
+    // a question you have seen and not answered: Awaiting reply in green, no time
+    const awaiting = render({ ...lark, view: { phase: "done", reason: { kind: "asks" }, rank: 31 } });
+    expect(awaiting).toMatch(new RegExp(`text-green[^"]*">${stateName("awaits_reply")}</span></a>`));
+    expect(time(awaiting)).toBeUndefined();
+    // nothing waits: the Lark group keeps its mark, a link to its topic, then the time
+    expect(render(lark)).toMatch(/data-source="feishu" role="link"[\s\S]*<time [^>]*>(?:<span[^>]*>[^<]+<\/span>)+<\/time><\/a>/);
     expect(render({ pane_id: "w1:p1" })).not.toContain("data-row-age");
   });
   it("draws none for other sources, Persona's conversations and a tab with several panes", () => {
@@ -111,16 +170,21 @@ describe("where an agent was opened, as a mark at its row's end (#2526)", () => 
     expect(link(render({ pane_id: "w1:p1" }, { endRoom: true }))).not.toMatch(/\n终端/);
   });
   it("steps aside for the hover ⋯ like the rest of the row's end, and stays on the open row", () => {
-    expect(mark(render({ pane_id: "w1:p1" }))).toContain("group-hover/row:invisible");
-    expect(mark(renderToStaticMarkup(<SessionRow {...rowProps} s={{ ...session, pane_id: "w1:p1" }} active />))).not.toContain("invisible");
+    const desktop = { space_kind: "codex_app", source_kind: "codex_history", updated_at: at };
+    const resting = render(desktop);
+    expect(mark(resting)).toContain("group-hover/row:invisible");
+    expect(resting).toMatch(/<time [^>]*class="[^"]*group-hover\/row:invisible/);
+    const open = renderToStaticMarkup(<SessionRow {...rowProps} s={{ ...session, ...desktop }} active />);
+    expect(mark(open)).not.toContain("invisible");
+    expect(open).not.toContain("invisible");
   });
-  it("tells a framed terminal prompt and a desktop window apart by shape", () => {
-    const svg = (html: string) => mark(html)!.match(/<svg[^>]*>(.*?)<\/svg>/)![1];
-    const terminal = svg(render({ pane_id: "w1:p1" }));
-    const desktop = svg(render({ space_kind: "codex_app", source_kind: "codex_history" }));
-    expect(terminal).toContain("<rect");
-    expect(desktop).toContain("<rect");
-    expect(terminal).not.toBe(desktop);
+  it("tells a desktop window and Lark's mark apart by shape, not colour alone", () => {
+    const desktop = mark(render({ space_kind: "codex_app", source_kind: "codex_history" }))!;
+    const lark = mark(render({ pane_id: "botmux:oc_1/t1" }))!;
+    expect(desktop).toMatch(/<svg[^>]*>.*<rect/);
+    expect(desktop).not.toContain("<img");
+    expect(lark).toContain("<img");
+    expect(lark).not.toContain("<svg");
   });
   it("leaves a runtime's name out of the visible tail whether or not it can send", () => {
     const paseo = { host: "paseo", source_kind: "runtime", source_instance_id: "paseo", agent_label: "Paseo" };
@@ -152,12 +216,12 @@ describe("an agent's row with 「Agent 行显示详情」 (#2430)", () => {
   });
   it("is byte for byte the same as before while the setting is off", () => {
     expect(render(detailed)).toBe(render(session)); // the model and context change nothing
-    expect(render(detailed)).not.toContain("opus 5.5");
+    expect(render(detailed)).not.toContain("Opus 5.5");
   });
   it("adds a second line with folder, model and labelled context used when on", () => {
     setAgentDetails(true);
     const html = render(detailed);
-    expect(html).toContain("opus 5.5");
+    expect(html).toContain("Opus 5.5");
     expect(html).toContain("上下文 39%");
     expect(html).toContain("code");
   });
@@ -182,7 +246,7 @@ describe("an agent's row with 「Agent 行显示详情」 (#2430)", () => {
     setAgentDetails(true);
     const plain = { ...session, cwd: "" };
     expect(render(plain)).not.toContain("flex-col");
-    expect(render(detailed, { showState: false })).not.toContain("opus 5.5");
+    expect(render(detailed, { showState: false })).not.toContain("Opus 5.5");
   });
 });
 
@@ -213,18 +277,40 @@ describe("a personal agent's row", () => {
 
 describe("Persona's main row", () => {
   const main: Session = { machine_id: "hub", session_id: "main", title: "Persona", cwd: "/", status: "idle", state: "idle", assistant: true };
-  const props = { reg: () => () => {}, hover: () => {}, go: () => () => {}, main };
-  it("uses the existing home symbol and one Main chat line, without the assistant name or face", () => {
+  const props = { go: () => () => {}, main };
+  it("is the home symbol at the sidebar's head, named Main chat, without words, the assistant's name or face", () => {
     const html = renderToStaticMarkup(<PersonaRow {...props} active />);
-    const home = renderToStaticMarkup(<Icon name="home" size={14} stroke={1.8} className="shrink-0 text-ink" />);
+    const home = renderToStaticMarkup(<Icon name="home" size={16} stroke={1.8} />);
     expect(html).toContain(home);
-    expect(html).toContain(t("sidebar.main_chat"));
-    expect(html).not.toContain("flex-col\"><span class=\"truncate text-[13.5px] font-semibold text-ink\">Persona");
-    expect(html.replace(/<[^>]+>/g, "").match(new RegExp(t("sidebar.main_chat"), "g"))).toHaveLength(1);
+    expect(link(html)).toContain('aria-current="page"');
+    expect(link(html)).toContain(`aria-label="${t("sidebar.main_chat")}"`);
+    expect(link(html)).toContain(`title="${t("sidebar.main_chat")}"`);
+    expect(link(html)).toContain(`aria-description="${t("sidebar.persona_main")}"`);
+    // an icon: nothing written beside it, so neither the name "Persona" nor a face
+    expect(html.replace(/<[^>]+>/g, "")).toBe("");
+    expect(html).not.toContain("<img");
   });
-  it("has a ⋯ for the conversation's menu when the main conversation is there", () => {
+  it("carries its waiting count as a badge on the icon and in its name", () => {
+    const html = renderToStaticMarkup(<PersonaRow {...props} active={false} waiting={2} />);
+    expect(link(html)).toContain(`aria-label="${t("sidebar.main_waiting_badge_title", { count: 2 })}"`);
+    expect(link(html)).toContain('data-main-waiting="2"');
+    expect(html).toMatch(/<span aria-hidden="true" class="[^"]*text-status-needs-ink[^"]*">2<\/span>/);
+  });
+  it.each([true, false])("keeps the direct waiting badge and describes its unread result (row: %s)", (row) => {
+    const main: Session = { ...session, assistant: true, status: "done", state: "needs_you", unseen_result: true };
+    const html = renderToStaticMarkup(<PersonaRow {...props} main={main} row={row} active={false} waiting={2} />);
+    expect(link(html)).toContain('data-main-waiting="2"');
+    const waitingLabel = t("sidebar.main_waiting_badge_title", { count: 2 });
+    expect(link(html)).toContain(`aria-label="${waitingLabel}"`);
+    expect(link(html)).toContain(`title="${waitingLabel}"`);
+    expect(link(html)).toContain(t("sidebar.unseen_result"));
+    expect(html).toContain("data-unseen-result");
+  });
+  it("has no ⋯ of its own when the main conversation is there: its menu is a right click or the menu key", () => {
     const html = renderToStaticMarkup(<PersonaRow {...props} active={false} onMenu={() => {}} />);
-    expect(html).toMatch(/<button [^>]*aria-label="对话操作"[^>]*aria-haspopup="menu"/);
+    expect(html).not.toContain("<button");
+    expect(html).not.toContain("对话操作");
+    expect(html).toBe(renderToStaticMarkup(<PersonaRow {...props} active={false} />));
   });
   it("draws no ⋯ without it", () => {
     expect(renderToStaticMarkup(<PersonaRow {...props} main={undefined} active={false} />)).not.toContain("对话操作");
@@ -236,13 +322,13 @@ describe("Persona's main row", () => {
 
 describe("a 常驻 lead row (#6214 keepTrailing)", () => {
   const lead: Session = { machine_id: "hub", session_id: "lead-a", title: "增长", cwd: "/", status: "idle", state: "idle", assistant: true };
-  const props = { s: lead, k: "j:lead-a", reg: () => () => {}, hover: () => {}, to: { name: "session", mid: "hub", sid: "lead-a" } as const, go: () => () => {}, onMenu: () => {}, hint: "在做 1 · 等你 1", hintFull: true, showState: false, keepTrailing: true };
+  const props = { s: lead, k: "j:lead-a", reg: () => () => {}, hover: () => {}, to: { name: "session", mid: "hub", sid: "lead-a" } as const, go: () => () => {}, onMenu: () => {}, hint: "进行中 1 · 需要你 1", hintFull: true, showState: false, keepTrailing: true };
   it("keeps its counts visible on hover and gives the ⋯ an in-flow slot instead of an overlay", () => {
     const html = renderToStaticMarkup(<SessionRow {...props} active={false} />);
     // the direction's name stays in the row even with no second line; the menu never replaces it
     expect(html).toContain("增长");
     // the counts never carry the hover-hiding class
-    const counts = html.match(/<span[^>]*>在做 1 · 等你 1<\/span>/)![0];
+    const counts = html.match(/<span[^>]*>进行中 1 · 需要你 1<\/span>/)![0];
     expect(counts).not.toContain("group-hover/row:invisible");
     // the ⋯ is an in-flow fader, not an absolute overlay covering the words
     const button = html.match(/<button [^>]*aria-label="Agent 操作"[^>]*>/)![0];
@@ -268,39 +354,53 @@ describe("a 常驻 lead row (#6214 keepTrailing)", () => {
 
 describe("a session's associated tab name (#7595)", () => {
   const named: Session = { ...session, slot_id: "w1:t2", slot_name: "Release Review", pane_id: "w1:p1", updated_at: "2026-11-14T09:00:00Z" };
-  const render = (patch: Partial<Session>, extra = {}) => renderToStaticMarkup(<SessionRow {...rowProps} s={{ ...session, ...patch }} hint="Project" active={false} {...extra} />);
+  // in the sidebar (data-sidebar-root), where a pointer's hover card is
+  const render = (patch: Partial<Session>, extra = {}) => renderToStaticMarkup(<InSidebarRoot.Provider value><SessionRow {...rowProps} s={{ ...session, ...patch }} hint="Project" active={false} {...extra} /></InSidebarRoot.Provider>);
   const tabName = (label: string) => t("sidebar.tab_named", { label });
 
-  it("stays visible on a terminal row and follows a rename", () => {
-    const first = render(named);
-    expect(first).toContain(tabName("Release Review"));
-    expect(first).not.toMatch(/>[^<]*Project[^<]*</);
+  // the Agents page has no hover card: its rows name the tab at their end
+  it("is named at the row's end outside the sidebar", () => {
+    const html = renderToStaticMarkup(<SessionRow {...rowProps} s={{ ...session, ...named }} active={false} />);
+    expect(html).toContain(tabName("Release Review"));
+  });
 
-    const renamed = render({ ...named, slot_name: "Triage" });
-    expect(renamed).toContain(tabName("Triage"));
-    expect(renamed).not.toContain(tabName("Release Review"));
+  // capped beside the row's end it read as one character and an ellipsis ("标…"): the row ends in its time, and the tab
+  // is named in the row's hover card
+  it("is named in the row's hover card, not at the row's end, and follows a rename", () => {
+    const first = render(named);
+    expect(first).not.toContain(tabName("Release Review"));
+    expect(first).not.toContain("Release Review");
+    expect(time(first)).toBe(when(named.updated_at));
+    expect(first).not.toMatch(/>[^<]*Project[^<]*</);
+    expect(hoverTab()).toBe("Release Review");
+
+    render({ ...named, slot_name: "Triage" });
+    expect(hoverTab()).toBe("Triage");
   });
 
   it("keeps the session title and the existing fallbacks", () => {
     const numeric = render({ ...named, slot_name: "2" });
     expect(numeric).toContain("整理文档");
-    expect(numeric).toContain(tabName("#2"));
+    expect(hoverTab()).toBe("#2");
 
     const missing = render({ ...named, slot_id: undefined, slot_name: undefined, pane_id: undefined });
-    expect(missing).not.toContain(tabName("Release Review"));
+    expect(hoverTab()).toBeFalsy();
     expect(missing).toContain("整理文档");
 
     const unassociated = render({ ...named, slot_id: undefined, tab_id: undefined, slot_name: "Workspace name" });
-    expect(unassociated).not.toContain(tabName("Workspace name"));
+    expect(hoverTab()).toBeFalsy();
+    expect(unassociated).not.toContain("Workspace name");
     expect(unassociated).toContain("整理文档");
 
-    expect(render(named, { endRoom: true })).toContain(tabName("Release Review"));
-    expect(render({ ...named, status: "offline", state: "offline" })).toContain(tabName("Release Review"));
+    render(named, { endRoom: true });
+    expect(hoverTab()).toBe("Release Review");
+    render({ ...named, status: "offline", state: "offline" });
+    expect(hoverTab()).toBe("Release Review");
   });
 
   it("keeps the index-only fallback with a real association", () => {
     const indexOnly = render({ ...named, slot_name: undefined, slot_index: 2 });
-    expect(indexOnly).toContain(tabName("#2"));
+    expect(hoverTab()).toBe("#2");
     expect(indexOnly).toContain("整理文档");
   });
 
@@ -308,6 +408,7 @@ describe("a session's associated tab name (#7595)", () => {
     const html = render({ ...named, slot_id: undefined, tab_id: undefined, slot_name: "Workspace name", updated_at: undefined }, { tab: true, hint: undefined });
     expect(html).toContain("Workspace name");
     expect(html).not.toContain(tabName("Workspace name"));
+    expect(hoverTab()).toBe("Workspace name");
   });
 });
 

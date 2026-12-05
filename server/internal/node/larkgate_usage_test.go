@@ -21,10 +21,10 @@ import (
 func commandGateUsageNode(t *testing.T) (*Node, *fakeHub, string) {
 	t.Helper()
 	n := codexTestNode(t)
-	n.dir = t.TempDir()
+	n.dir = filepath.Join(n.home, ".persona")
 	fh := withFakeHub(t, n)
 	fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: proto.Bool(false)} }
-	cwd := filepath.Join(t.TempDir(), ".persona", "assistant")
+	cwd := filepath.Join(n.dir, "assistant")
 	n.procs[testThread] = &assistantProc{id: testThread, agent: "claude", cwd: cwd, exited: make(chan struct{})}
 	n.noteModes(testThread, proto.ModeBypass, "")
 	n.larkCfg, n.larkCfgAt = proto.AssistantLark{Gates: []proto.CommandGate{
@@ -191,7 +191,7 @@ func TestCommandGateUsageRuntimeBash(t *testing.T) {
 		SessionID: testThread, ToolName: "Bash", ExpiresAt: time.Now().Add(time.Minute),
 		ToolInput: json.RawMessage(`{"command":"ats --help"}`),
 	}
-	res, handled, err := n.runtimeAssistantCommandGate(context.Background(), ix, testThread, cwd, t.TempDir(), false, proto.Session{})
+	res, handled, err := n.runtimeAssistantCommandGate(context.Background(), ix, testThread, cwd, t.TempDir(), false, proto.Session{}, "")
 	decision, ok := res.(proto.Resolution)
 	if err != nil || !handled || !ok || decision.Allow == nil || !*decision.Allow || len(fh.interactions()) != 0 {
 		t.Fatalf("resolution=%+v handled=%v err=%v cards=%d, want a card-free allow", res, handled, err, len(fh.interactions()))

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -97,6 +99,10 @@ func TestTodoUntoldToAnExtensionIsRetryable(t *testing.T) {
 		// Its computer lists the runs: s9 outside the space, h9 in it.
 		e.sessions("server", append(scopeListed(), scopeSession("s9", "Letters", "/home/owner/letters"),
 			scopeSession("h9", "Diary", health))...)
+		waitFor(t, "s9 agent title backfilled", func() bool {
+			agents := todoNow(e.s, letters).Agents
+			return len(agents) == 1 && agents[0].Title == "Letters"
+		})
 		ids, partial, body = extList(t, e)
 		noneOf(t, "an extension's list", []byte(body), words...)
 		if !ids[plain] || !ids[letters] || ids[hidden] || ids[diary] || partial {

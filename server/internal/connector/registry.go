@@ -10,8 +10,10 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -32,6 +34,9 @@ type Registry struct {
 	// from the ledger (SetUserRules), which can change while it runs and come after them.
 	rules []Rule
 	user  []Rule
+	uses  map[string]*userRuleUse
+	// ruleUsed is notified when a bounded user rule consumes a turn.
+	ruleUsed func(ctx context.Context, id string, used int)
 	// autoConfirm are the hub-side guarded conditional auto-confirm policies (manager.json connector_auto_confirm).
 	autoConfirm []AutoConfirmPolicy
 	off         map[string]bool // switched off by the user (SetEnabled)
@@ -45,6 +50,10 @@ type Registry struct {
 	workers   sync.WaitGroup
 	// sent is told of every gated write that went out (SetSent).
 	sent func(ctx context.Context, s Sent)
+	// ledgerGuard authorizes writes of declared ledger policies (SetLedgerGuard); batches are the write batches the
+	// user allowed with one card (write_policy_gate.go).
+	ledgerGuard LedgerGuard
+	batches     batchGrants
 }
 
 type starter struct {
@@ -66,11 +75,39 @@ func NewRegistry(rules []Rule) *Registry {
 // allow (UserRule.Validate) is left out and named in the error, the rest are set all the same: a rule left out can only
 // make the gate ask more. nil or empty leaves the gate as the hand-written rules alone make it.
 func (r *Registry) SetUserRules(list []UserRule) error {
-	rules, err := userRuleSet(list)
 	r.mu.Lock()
+	rules, uses, err := userRuleSetWithUses(list, r.uses)
 	r.user = rules
+	r.uses = uses
 	r.mu.Unlock()
 	return err
+}
+
+// SetUserRuleUsed registers a callback invoked whenever a user rule with a turn limit or TTL consumes a turn.
+func (r *Registry) SetUserRuleUsed(f func(ctx context.Context, id string, used int)) {
+	r.mu.Lock()
+	r.ruleUsed = f
+	r.mu.Unlock()
+}
+
+func (r *Registry) userRuleUsed() func(ctx context.Context, id string, used int) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.ruleUsed
+}
+
+// UserRuleUsedCount returns the current atomic used count for the user rule with id (0 if none is tracked).
+func (r *Registry) UserRuleUsedCount(id string) int {
+	if r == nil {
+		return 0
+	}
+	r.mu.RLock()
+	use := r.uses[id]
+	r.mu.RUnlock()
+	if use == nil {
+		return 0
+	}
+	return int(use.used.Load())
 }
 
 // UserRules are the rules SetUserRules set, as the gate runs them (do not change them): what the node's Lark gate is
@@ -296,6 +333,44 @@ func (r *Registry) Remove(id string) {
 	}
 }
 
+// Replace atomically swaps the connector holding c.ID() for c. The replacement is validated (the id pattern and
+// Check) before the registry is touched, so an invalid replacement leaves the incumbent serving; the incumbent's
+// removal and the replacement's insertion happen under one lock, so All/Get readers never observe the id missing or
+// registered twice during a hand-off (#16271, T16271-5 follow-up). The incumbent's run is cancelled after the lock
+// is released and the replacement starts with the same switched-off state Add applies. It returns the replaced
+// connector, or nil when no connector of the id was registered (then the call behaves like Add).
+func (r *Registry) Replace(c Connector) (Connector, error) {
+	id := c.ID()
+	if !validID.MatchString(id) {
+		return nil, fmt.Errorf("connector id %q: lowercase letters and digits only", id)
+	}
+	if err := Check(c); err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	old := r.currentLocked(id)
+	var oldCancel context.CancelFunc
+	if old != nil {
+		i := slices.IndexFunc(r.list, func(o Connector) bool { return o.ID() == id })
+		r.list = slices.Delete(r.list, i, i+1)
+		if comparableConnector(old) {
+			switchedOff.Delete(old)
+		}
+		oldCancel = r.stop[id]
+		delete(r.stop, id)
+	}
+	r.list = append(r.list, c)
+	if r.off[id] && comparableConnector(c) {
+		switchedOff.Store(c, true)
+	}
+	r.startOneLocked(c) // the replacement is added after Start: it runs at once, unless switched off
+	r.mu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
+	return old, nil
+}
+
 // All are the connectors in the order added.
 func (r *Registry) All() []Connector {
 	if r == nil {
@@ -362,7 +437,8 @@ func (r *Registry) ReadOnly(name string) bool {
 }
 
 // InboxVisibilityPreflight says whether the tool's provider positively declares the manager's source-visibility
-// enforcement. Absence is not evidence of enforcement: the assistant's fallback must fail closed for unverifiable reads.
+// enforcement. Absence is not evidence of enforcement: the assistant refuses unverifiable reads, and repeats this
+// declaration check before accepting a global search or chat-list result for its independent per-row filter.
 func (r *Registry) InboxVisibilityPreflight(name string) bool {
 	c := r.Owner(name)
 	return c != nil && c.Manifest().Has(CapInboxVisibility)
@@ -422,6 +498,267 @@ func has(tools []proto.Tool, name string) bool {
 	return slices.ContainsFunc(tools, func(t proto.Tool) bool { return t.Name == name })
 }
 
+// ErrPrecheckFailed reports that a prepared connector write failed pre-execution validation
+// (for example the connector was disabled/unavailable or a gate Deny rule now blocks it), so
+// nothing was executed.
+var ErrPrecheckFailed = errors.New("connector action pre-execution check failed")
+
+// ErrAlreadyApplied reports that a prepared connector write was already executed once.
+var ErrAlreadyApplied = errors.New("connector action was already applied")
+
+// PreparedAction is a gated connector action ready for owner confirmation. Callers present
+// Summary and Input on an approval card, then invoke Apply once on owner approval, Detach when
+// the calling turn releases while the card stays pending, or Discard if the card ends without approval.
+type PreparedAction struct {
+	connectorID string
+	action      string
+	summary     string
+	input       json.RawMessage
+
+	r       *Registry
+	through LetThrough
+	batch   *batchKey
+	batchMu sync.Mutex
+	settled bool
+	applied atomic.Bool
+}
+
+// ConnectorID returns the owning connector's ID.
+func (p *PreparedAction) ConnectorID() string { return p.connectorID }
+
+// Action returns the connector action tool name.
+func (p *PreparedAction) Action() string { return p.action }
+
+// Summary returns the card summary prepared by the connector and gate.
+func (p *PreparedAction) Summary() string { return p.summary }
+
+// Input returns the exact JSON arguments approved by the card.
+func (p *PreparedAction) Input() json.RawMessage { return p.input }
+
+// ThroughSummary returns the gate summary recorded in the sent ledger on apply.
+func (p *PreparedAction) ThroughSummary() string { return p.through.Summary }
+
+// Detach releases any concurrent calls waiting on an open batch card while keeping the card
+// eligible to grant the batch once the owner later approves it.
+func (p *PreparedAction) Detach() {
+	if p == nil || p.batch == nil {
+		return
+	}
+	p.batchMu.Lock()
+	defer p.batchMu.Unlock()
+	if p.settled {
+		return
+	}
+	p.r.batches.detach(*p.batch)
+}
+
+// Discard closes any open batch without granting it when the card ends without approval.
+func (p *PreparedAction) Discard() {
+	if p == nil || p.batch == nil {
+		return
+	}
+	p.batchMu.Lock()
+	defer p.batchMu.Unlock()
+	if p.settled {
+		return
+	}
+	p.settled = true
+	p.r.batches.settle(*p.batch, false, "", batchNow())
+}
+
+// Apply re-verifies connector availability and gate policy, settles any batch, executes the action
+// at most once, and records the sent ledger entry on success.
+func (p *PreparedAction) Apply(ctx context.Context, cardID string) (proto.ToolResult, error) {
+	if p == nil || p.r == nil {
+		return proto.TextResult("invalid prepared connector action", true), ErrPrecheckFailed
+	}
+	if !p.applied.CompareAndSwap(false, true) {
+		return proto.TextResult(p.action+" was already applied", true), ErrAlreadyApplied
+	}
+	c := p.r.Owner(p.action)
+	if c == nil || c.ID() != p.connectorID || !p.r.Enabled(c.ID()) {
+		p.Discard()
+		res := proto.ErrorResult(proto.ToolErrorUnavailable, fmt.Sprintf("%s is not available", p.action), 0)
+		return res, fmt.Errorf("%w: connector %s is unavailable or disabled", ErrPrecheckFailed, p.connectorID)
+	}
+	if st := StatusOf(ctx, c); st.State != StateOK {
+		p.Discard()
+		why := st.Error
+		if why == "" {
+			why = st.State
+		}
+		kind := proto.ToolErrorUnavailable
+		if st.State == StateRateLimited {
+			kind = proto.ToolErrorRateLimited
+		}
+		res := proto.ErrorResult(kind, fmt.Sprintf("%s is not available: %s", c.Name(), why), 0)
+		return res, fmt.Errorf("%w: %s is not available: %s", ErrPrecheckFailed, c.Name(), why)
+	}
+	a, ok := As[Actions](c)
+	if !ok || !has(a.Actions(), p.action) {
+		p.Discard()
+		res := proto.TextResult("unknown tool "+p.action, true)
+		return res, fmt.Errorf("%w: unknown tool %s", ErrPrecheckFailed, p.action)
+	}
+	if d, rule, _ := decide(p.r.gateRules(), c.Manifest(), c.ID(), p.action, p.input, false); d == Deny {
+		p.Discard()
+		text := "The hub's rules (connector_gate) do not allow " + p.action + "."
+		if rule == nil {
+			field, _ := repeatedField(p.input)
+			text = repeatedText(p.action, field)
+		}
+		res := proto.ErrorResult(proto.ToolErrorDeclined, text, 0)
+		return res, fmt.Errorf("%w: %s", ErrPrecheckFailed, text)
+	}
+	if p.batch != nil {
+		p.batchMu.Lock()
+		if !p.settled {
+			p.settled = true
+			p.r.batches.settle(*p.batch, true, cardID, batchNow())
+		}
+		p.batchMu.Unlock()
+	}
+	done, err := Write(ctx, a, p.action, p.input)
+	if err == nil {
+		p.r.recordSent(ctx, c.ID(), p.action, p.input, done, p.through)
+	}
+	return result(done.Text, err), err
+}
+
+// ApplyApproved executes a previously prepared connector action after a manager
+// restart from its persisted descriptor. It re-verifies connector presence,
+// enabled state, status, action availability and Deny gate rules before running
+// Write and recording the sent ledger entry.
+func (r *Registry) ApplyApproved(ctx context.Context, connectorID, action string, args json.RawMessage, through LetThrough) (proto.ToolResult, error) {
+	if r == nil {
+		return proto.TextResult("connector registry is unavailable", true), ErrPrecheckFailed
+	}
+	if len(args) == 0 {
+		args = json.RawMessage(`{}`)
+	}
+	c := r.Owner(action)
+	if c == nil || c.ID() != connectorID || !r.Enabled(c.ID()) {
+		res := proto.ErrorResult(proto.ToolErrorUnavailable, fmt.Sprintf("%s is not available", action), 0)
+		return res, fmt.Errorf("%w: connector %s is unavailable or disabled", ErrPrecheckFailed, connectorID)
+	}
+	if st := StatusOf(ctx, c); st.State != StateOK {
+		why := st.Error
+		if why == "" {
+			why = st.State
+		}
+		kind := proto.ToolErrorUnavailable
+		if st.State == StateRateLimited {
+			kind = proto.ToolErrorRateLimited
+		}
+		res := proto.ErrorResult(kind, fmt.Sprintf("%s is not available: %s", c.Name(), why), 0)
+		return res, fmt.Errorf("%w: %s is not available: %s", ErrPrecheckFailed, c.Name(), why)
+	}
+	a, ok := As[Actions](c)
+	if !ok || !has(a.Actions(), action) {
+		res := proto.TextResult("unknown tool "+action, true)
+		return res, fmt.Errorf("%w: unknown tool %s", ErrPrecheckFailed, action)
+	}
+	if d, rule, _ := decide(r.gateRules(), c.Manifest(), c.ID(), action, args, false); d == Deny {
+		text := "The hub's rules (connector_gate) do not allow " + action + "."
+		if rule == nil {
+			field, _ := repeatedField(args)
+			text = repeatedText(action, field)
+		}
+		res := proto.ErrorResult(proto.ToolErrorDeclined, text, 0)
+		return res, fmt.Errorf("%w: %s", ErrPrecheckFailed, text)
+	}
+	done, err := Write(ctx, a, action, args)
+	if err == nil {
+		r.recordSent(ctx, c.ID(), action, args, done, through)
+	}
+	return result(done.Text, err), err
+}
+
+// PrepareCall runs read tools and already-authorized writes (Allow rule, ledger guard, live batch,
+// guarded auto-confirm) immediately, returning (nil, &result). When owner confirmation is required,
+// it returns a PreparedAction without executing the write yet.
+func (r *Registry) PrepareCall(ctx context.Context, name string, args json.RawMessage) (*PreparedAction, *proto.ToolResult) {
+	c := r.Owner(name)
+	if c == nil {
+		res := proto.TextResult("unknown tool "+name, true)
+		return nil, &res
+	}
+	if len(args) == 0 {
+		args = json.RawMessage(`{}`)
+	}
+	if st := StatusOf(ctx, c); st.State != StateOK {
+		why := st.Error
+		if why == "" {
+			why = st.State
+		}
+		kind := proto.ToolErrorUnavailable
+		if st.State == StateRateLimited {
+			kind = proto.ToolErrorRateLimited
+		}
+		res := proto.ErrorResult(kind, fmt.Sprintf("%s is not available: %s", c.Name(), why), 0)
+		return nil, &res
+	}
+	if t, ok := As[ReadTools](c); ok && has(t.Tools(), name) {
+		if it, ok := t.(ImageTools); ok { // its answer may carry pictures for the model (#8484)
+			a, err := it.CallImages(ctx, name, args)
+			if err != nil {
+				res := result(a.Text, err)
+				return nil, &res
+			}
+			res := ToolResult(a)
+			return nil, &res
+		}
+		res := result(t.Call(ctx, name, args))
+		return nil, &res
+	}
+	a, ok := As[Actions](c)
+	if !ok || !has(a.Actions(), name) {
+		res := proto.TextResult("unknown tool "+name, true)
+		return nil, &res
+	}
+	plan := prepareGate(ctx, r.gateRules(), r.autoConfirmPolicies(), gatePolicy{ledger: r.ledger(), batches: &r.batches}, c, a, name, args, r.userRuleUsed())
+	if plan.result != nil {
+		return nil, plan.result
+	}
+	if plan.needsCard {
+		return &PreparedAction{
+			connectorID: c.ID(),
+			action:      name,
+			summary:     plan.summary,
+			input:       args,
+			r:           r,
+			through:     plan.through,
+			batch:       plan.batch,
+		}, nil
+	}
+	var done DoResult
+	var err error
+	if plan.autoConfirm != nil {
+		if !plan.autoConfirm.ExpiresAt.After(autoConfirmNow()) {
+			res := proto.TextResult("guarded auto-confirm credential expired before execution", true)
+			return nil, &res
+		}
+		done, err = WriteWithApproval(ctx, a, name, args, *plan.autoConfirm)
+	} else {
+		done, err = Write(ctx, a, name, args)
+	}
+	if err == nil {
+		r.recordSent(ctx, c.ID(), name, args, done, plan.through)
+	}
+	res := result(done.Text, err)
+	return nil, &res
+}
+
+func (r *Registry) recordSent(ctx context.Context, connectorID, name string, args json.RawMessage, done DoResult, through LetThrough) {
+	r.mu.RLock()
+	sent := r.sent
+	r.mu.RUnlock()
+	if sent != nil {
+		sent(ctx, Sent{At: time.Now(), Connector: connectorID, Action: name, Args: args, Text: writtenText(args), Result: done.Text,
+			MessageRef: done.MessageRef, Through: through})
+	}
+}
+
 // Call runs the tool name for the AI: a read tool right away, an action only when the gate lets it through — Allow
 // runs it, Deny refuses, Confirm runs it once ask says the user allowed it on the phone.
 func (r *Registry) Call(ctx context.Context, name string, args json.RawMessage, ask Ask) proto.ToolResult {
@@ -435,6 +772,26 @@ func (r *Registry) Run(ctx context.Context, name string, args json.RawMessage) p
 }
 
 func (r *Registry) call(ctx context.Context, name string, args json.RawMessage, ask Ask, gated bool) proto.ToolResult {
+	if gated {
+		prep, immediate := r.PrepareCall(ctx, name, args)
+		if immediate != nil {
+			return *immediate
+		}
+		askCtx, told := withAskOutcome(ctx)
+		askCtx, shown := withAskCard(askCtx)
+		allowed := ask != nil && ask(askCtx, prep.Summary(), prep.Input())
+		if !allowed {
+			prep.Discard()
+			if outcome := *told; ask != nil && outcome != "" && outcome != proto.OutcomeDeclined {
+				// Nobody answered the card (TellAskOutcome): not the user's decline, and never told as one.
+				return proto.ErrorResult(proto.ToolErrorUnanswered, prompts.RenderOutboundUnanswered(prompts.OutboundUnanswered{
+					Outcome: outcome, Nothing: name + " did not run"}), 0)
+			}
+			return proto.ErrorResult(proto.ToolErrorDeclined, "The user declined "+name+".", 0)
+		}
+		res, _ := prep.Apply(ctx, *shown)
+		return res
+	}
 	c := r.Owner(name)
 	if c == nil {
 		return proto.TextResult("unknown tool "+name, true)
@@ -467,34 +824,7 @@ func (r *Registry) call(ctx context.Context, name string, args json.RawMessage, 
 	if !ok || !has(a.Actions(), name) {
 		return proto.TextResult("unknown tool "+name, true)
 	}
-	var through LetThrough
-	var approval *AutoConfirmApproval
-	if gated {
-		res, how, appr := gate(ctx, r.gateRules(), r.autoConfirmPolicies(), c, a, name, args, ask)
-		if res != nil {
-			return *res
-		}
-		through, approval = how, appr
-	}
-	var done DoResult
-	var err error
-	if approval != nil {
-		if !approval.ExpiresAt.After(autoConfirmNow()) {
-			return proto.TextResult("guarded auto-confirm credential expired before execution", true)
-		}
-		done, err = WriteWithApproval(ctx, a, name, args, *approval)
-	} else {
-		done, err = Write(ctx, a, name, args)
-	}
-	if gated && err == nil {
-		r.mu.RLock()
-		sent := r.sent
-		r.mu.RUnlock()
-		if sent != nil {
-			sent(ctx, Sent{At: time.Now(), Connector: c.ID(), Action: name, Args: args, Text: writtenText(args), Result: done.Text,
-				MessageRef: done.MessageRef, Through: through})
-		}
-	}
+	done, err := Write(ctx, a, name, args)
 	return result(done.Text, err)
 }
 
@@ -555,7 +885,8 @@ type Info struct {
 	// ConfigSource reports where this connector is configured ("hub_config" or "extension"). Omitted by older hubs.
 	ConfigSource string `json:"config_source,omitempty"`
 	// AuthMode reports whether this connector uses account sign-in ("account") or runs accountless ("none"). Omitted by older hubs.
-	AuthMode string `json:"auth_mode,omitempty"`
+	AuthMode   string                     `json:"auth_mode,omitempty"`
+	SyncHealth []connectorwire.SyncHealth `json:"sync_health,omitempty"`
 }
 
 // MachineOnline tells every connector that depends on a computer that machine id just connected.
@@ -575,7 +906,7 @@ func (r *Registry) Infos(ctx context.Context) []Info {
 		configSource, authMode := connectorMetadata(c, st)
 		info := Info{ID: c.ID(), Name: DisplayName(ctx, c), Status: st.State, Account: st.Account, Via: st.Via, Error: st.Error, Guide: st.Guide, GuideURL: st.GuideURL, MissingScopes: st.MissingScopes,
 			LastSync: when(st.LastSync), LastEvent: when(st.LastEvent), Capabilities: Capabilities(c), Enabled: r.Enabled(c.ID()),
-			ConfigSource: configSource, AuthMode: authMode}
+			ConfigSource: configSource, AuthMode: authMode, SyncHealth: st.SyncHealth}
 		if hosts := c.Manifest().Hosts; len(hosts) > 0 {
 			info.Hosts = hosts
 		}

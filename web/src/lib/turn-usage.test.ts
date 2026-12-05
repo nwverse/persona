@@ -12,7 +12,7 @@ import type { ModelTokens, UsageSummary } from "./turn-cost";
 const ask = vi.hoisted(() => vi.fn());
 vi.mock("./api", async (original) => ({ ...(await original<typeof import("./api")>()), api: ask }));
 
-const { formatCost, formatPercent, forgetPrices, lowCache, modelCost, modelTokens, parseUsage, personaLines, priceOf, requestPrices, summarize, turnCost, usageLines, usageTotals } = await import("./turn-cost");
+const { formatCost, formatPercent, forgetPrices, lowCache, modelCost, modelTokens, parseUsage, priceOf, requestPrices, summarize, turnCost, usageLines, usageTotals } = await import("./turn-cost");
 
 const OPUS = "claude-opus-5-5";
 const SONNET = "claude-sonnet-5-5";
@@ -220,16 +220,16 @@ describe("the card's lines", () => {
     expect(usageLines(one, { total: 0.1234, models: [{ model: OPUS, cost: 0.1234 }] }, 65_000)).toEqual([
       "Request details",
       "Token value this turn: $0.12",
-      "Tokens: 1.2M total · input 2 · output 3.4k",
-      "Cache breakdown: read 1.2M · write 9.0k · hit rate 99.3%",
+      "Tokens: 1.21M total · input 2 · output 3.4K",
+      "Cache breakdown: read 1.2M · write 9K · hit rate 99.3%",
       "Time 1m 5s",
       "Model: Opus 5.5",
     ]);
     expect(usageLines(one, { total: 0.1234, models: [{ model: OPUS, cost: 0.1234 }] }, 65_000, 342)).toEqual([
       "Request details",
       "Token value this turn: $0.12",
-      "Tokens: 1.2M total · input 2 · output 3.4k",
-      "Cache breakdown: read 1.2M · write 9.0k · hit rate 99.3%",
+      "Tokens: 1.21M total · input 2 · output 3.4K",
+      "Cache breakdown: read 1.2M · write 9K · hit rate 99.3%",
       "Time 1m 5s",
       "First token 342 ms",
       "Model: Opus 5.5",
@@ -254,7 +254,7 @@ describe("the card's lines", () => {
       "By model:",
       "· Opus 5.5 $0.10",
       "· Sonnet 5.5 $0.02",
-      "Tokens: 7.0k total · input 0 · output 7.0k",
+      "Tokens: 7K total · input 0 · output 7K",
       "Cache breakdown: read 0 · write 0",
     ]);
   });
@@ -262,7 +262,7 @@ describe("the card's lines", () => {
   it("without a cost: the tokens, how many models, and why there is no cost", () => {
     const two = usage([tokens({ in: 100, out: 23_300 }), tokens({ model: "claude-haiku-5-5", out: 10 })]);
     expect(usageLines(two, null)).toEqual([
-      "Tokens: 23.4k total · input 100 · output 23.3k",
+      "Tokens: 23.4K total · input 100 · output 23.3K",
       "Cache breakdown: read 0 · write 0 · hit rate 0%",
       "Model: 2 models",
       "Cost unavailable for this turn; showing usage only",
@@ -278,14 +278,21 @@ describe("the card's lines", () => {
     expect(usageLines(usage(missed), null).at(-2)).toBe("Suggestion: Cache hit rate is low; more context was billed again this turn");
   });
 
-  it("in a Persona conversation: the cost in plain words, each model's share when there were several", () => {
-    expect(personaLines({ total: 0.12, models: [{ model: OPUS, cost: 0.12 }] })).toEqual(["About $0.12 for this reply, estimated at list prices"]);
-    expect(personaLines({ total: 0.12, models: [{ model: OPUS, cost: 0.1 }, { model: SONNET, cost: 0.02 }] })).toEqual([
-      "About $0.12 for this reply, estimated at list prices",
-      "By model:",
-      "· Opus 5.5 $0.10",
-      "· Sonnet 5.5 $0.02",
-    ]);
+  // #22903: a Persona reply's card is an Agent's (the owner, 2026-12-05), its value an estimate at list prices
+  it("in a Persona conversation: the same lines, the value estimated at list prices", () => {
+    const u = usage([tokens({ model: OPUS, in: 1000, out: 200, cache_read: 9000 })]);
+    const cost = { total: 0.12, models: [{ model: OPUS, cost: 0.12 }] };
+    const agent = usageLines(u, cost, 65_000);
+    const persona = usageLines(u, cost, 65_000, undefined, true);
+    expect(persona[0]).toBe(agent[0]);
+    expect(agent[1]).toBe("Token value this turn: $0.12");
+    expect(persona[1]).toBe("About $0.12 for this reply, estimated at list prices");
+    expect(persona.slice(2)).toEqual(agent.slice(2));
+  });
+
+  it("has no token or cache line for an exchange that reported no tokens", () => {
+    const lines = usageLines({ models: [] }, { total: 0.12, models: [{ model: OPUS, cost: 0.12 }] });
+    expect(lines.some((l) => l.startsWith("Tokens:") || l.startsWith("Cache"))).toBe(false);
   });
 });
 

@@ -28,41 +28,19 @@ import (
 // to-do's own /todos/<id> page.
 //
 // A decision also carries what makes it answerable where it is listed (#3804, decision.go): question, what is to be
-// decided; why_owner, why only the owner can decide; options, the recommended first, each with what it leads to;
-// cost_of_waiting; from and stands, where the task came from and where it stands, as the hub knows them, and background,
-// both in one line in the request's language; deadline, and default: "taken" when the recommendation is taken at the
-// deadline, "never" when it never is; responses, the fixed answers the accept route takes besides an option. A
-// decision from before #3804 has none of them.
+// decided, in one text for older clients, and the same apart: headline (one sentence), detail (the rest) and
+// follow_up_preview (what an option sends, #23229); why_owner, why only the owner can decide; options, the recommended
+// first, each with what it leads to; cost_of_waiting; from and stands, where the task came from and where it stands, as
+// the hub knows them, and background, both in one line in the request's language; deadline, and default: "taken" when
+// the recommendation is taken at the deadline, "never" when it never is; responses, the fixed answers the accept route
+// takes besides an option. A decision from before #3804 has none of them.
 type todoAsk struct {
-	Outcome   string    `json:"outcome,omitempty"`
-	Verdict   string    `json:"verdict"`
-	Summary   string    `json:"summary,omitempty"`
-	Recommend string    `json:"recommend,omitempty"`
-	Link      string    `json:"link,omitempty"`
-	AskedAt   time.Time `json:"asked_at"`
-	Risk      string    `json:"risk,omitempty"`
-
-	Terminal       *SessionRef      `json:"resume_terminal,omitempty"`
-	TerminalOption string           `json:"terminal_option,omitempty"`
-	Question       string           `json:"question,omitempty"`
-	WhyOwner       string           `json:"why_owner,omitempty"`
-	Options        []DecisionOption `json:"options,omitempty"`
-	CostOfWaiting  string           `json:"cost_of_waiting,omitempty"`
-	From           *askFrom         `json:"from,omitempty"`
-	Stands         string           `json:"stands,omitempty"`
-	Background     string           `json:"background,omitempty"`
-	Deadline       *time.Time       `json:"deadline,omitempty"`
-	Default        string           `json:"default,omitempty"`
-	Responses      []string         `json:"responses,omitempty"`
-	// Response: the fixed answer the owner already gave it while it still waits (explain_first).
-	Response string `json:"response,omitempty"`
-	// Suggestion: the owner gave this go-ahead for this directory three times; the decision offers a standing
-	// authorization for it (rule_suggest.go, #4929).
-	Suggestion *proto.RuleSuggestion `json:"suggestion,omitempty"`
-	// ForBriefing: it can wait and nothing was pushed for it yet: the next briefing lists it (decision_wait.go).
-	ForBriefing bool `json:"for_briefing,omitempty"`
+	assistantwire.TodoDecisionAsk
 	// Questions retains an expired ask_user card's original form, including multiple questions/selections.
 	Questions []proto.Question `json:"questions,omitempty"`
+	// VisualEvidence carries sanitized, client-ready visual acceptance evidence (metrics, links, and
+	// screenshot preview metadata without local filesystem paths) for Web/App renderers.
+	VisualEvidence *todoVisualEvidence `json:"visual_evidence,omitempty"`
 }
 
 // How a decision's default reads on its to-do (todoAsk.Default).
@@ -77,9 +55,15 @@ const (
 type listedTodo struct {
 	Todo
 	stateSection           string
+	taskSummary            *assistantwire.TaskSummary
+	hasChildren            bool
 	blockerReadFailed      bool
+	cachedPlan             *TaskPlan
+	cachedPlanKnown        bool
 	PrimaryWait            *assistantwire.TodoPrimaryWait `json:"primary_wait,omitempty"`
 	readinessWaits         []assistantwire.TodoWait
+	startWait              *assistantwire.TodoWait
+	StartWaiting           bool                              `json:"start_waiting,omitempty"`
 	PrerequisiteBlockers   []string                          `json:"prerequisite_blockers,omitzero"`
 	ActiveBlockers         []assistantwire.TodoActiveBlocker `json:"active_blockers,omitempty"`
 	Ask                    *todoAsk                          `json:"ask,omitempty"`
@@ -87,9 +71,9 @@ type listedTodo struct {
 	Orphaned               *TodoOrphan                       `json:"orphaned,omitempty"`
 	View                   *assistantwire.TodoSummary        `json:"view,omitempty"`
 	Wait                   *assistantwire.TodoWait           `json:"wait,omitempty"`
-	RepoGate               *repoGate                         `json:"repo_gate,omitempty"`
+	RepoGate               *assistantwire.RepoGate           `json:"repo_gate,omitempty"`
 	ItemType               string                            `json:"item_type,omitempty"`
-	ChildSummary           *todoChildSummary                 `json:"child_summary,omitempty"`
+	ChildSummary           *assistantwire.TodoChildSummary   `json:"child_summary,omitempty"`
 	ParentTitle            string                            `json:"parent_title,omitempty"`
 	EffectiveDirectionID   string                            `json:"effective_direction_id,omitempty"`
 	EffectiveDirectionName string                            `json:"effective_direction_name,omitempty"`
@@ -162,10 +146,19 @@ func (s *Service) todoAsks(ctx context.Context) map[string]todoAsk {
 }
 
 func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids map[string]bool) map[string]todoAsk {
-	l, web := s.botLang(ctx), s.webBase(ctx)
 	out := map[string]todoAsk{}
-	for _, w := range s.acceptanceRoundsOf(ctx, false, ids) {
-		a := todoAsk{Outcome: w.ask.Outcome, Verdict: verdictText(l, &w.ask, w.delivery), AskedAt: w.ask.AskedAt}
+	rounds := s.acceptanceRoundsOf(ctx, false, ids)
+	if len(rounds) == 0 {
+		s.addExpiredQuestionAsks(ctx, ids, out)
+		return out
+	}
+	l, web := s.botLang(ctx), s.webBase(ctx)
+	for _, w := range rounds {
+		a := todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{
+			Outcome: w.ask.Outcome,
+			Verdict: clip(oneLine(verdictText(l, &w.ask, w.delivery)), decisionSummaryMaxRunes),
+			AskedAt: w.ask.AskedAt,
+		}}
 		var agents []TodoAgent
 		if !w.ask.Conclusion {
 			a.Summary, a.Link = w.verificationDetails(web, a.Verdict)
@@ -179,33 +172,52 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 					agents = task.Agents
 					for _, option := range w.ask.Options {
 						if target := decisionTerminal(task, option.Label, w.ask.AskedAt); target != nil {
-							a.Terminal, a.TerminalOption = target, option.Label
+							a.ResumeTerminal, a.TerminalOption = decisionAskTerminal(*target), option.Label
 							break
 						}
 					}
-					if ref := w.ask.ResumeTerminal; a.Terminal == nil && ref != nil {
+					if ref := w.ask.ResumeTerminal; a.ResumeTerminal == nil && ref != nil {
 						if ag, bound := findActiveLinkedAgent(task, ref.MachineID, ref.SessionID); bound && !ag.LinkedAt.After(w.ask.AskedAt) {
-							target := *ref
-							a.Terminal = &target
+							a.ResumeTerminal = decisionAskTerminal(*ref)
 						}
 					}
 				}
 			}
-			a.Question, a.Responses, a.Response = w.ask.Reason, ownerResponses, w.ask.Response
+			a.Question, a.Responses, a.Response = decisionFullQuestion(&w.ask), ownerResponses, w.ask.Response
+			a.Headline, a.Detail = decisionHeadlineAndDetail(&w.ask)
+			// question goes on with the follow-up preview and the visual evidence, which the parts leave to their own fields.
+			a.FollowUpPreview = formatCompositeFollowUpsSection(l, &w.ask, nil, false)
+			if a.FollowUpPreview != "" {
+				a.Question = strings.TrimPrefix(a.Question+"\n\n"+a.FollowUpPreview, "\n\n")
+			}
+			if w.ask.VisualEvidence.HasAny() {
+				a.VisualEvidence = w.ask.VisualEvidence.ToTodoView()
+				if plain := formatVisualEvidencePlain(l, w.ask.VisualEvidence); plain != "" {
+					a.Question = strings.TrimPrefix(a.Question+"\n\n"+plain, "\n\n")
+				}
+			}
 			a.ForBriefing = w.ask.ForBriefing
-			a.WhyOwner, a.Options, a.CostOfWaiting = w.ask.WhyOwner, w.ask.Options, w.ask.CostOfWaiting
+			a.WhyOwner, a.Options, a.CostOfWaiting = w.ask.WhyOwner, fullDecisionOptions(&w.ask), fullCostOfWaiting(&w.ask)
 			a.From, a.Stands, a.Background = w.ask.From, w.ask.Stands, backgroundText(l, loc, &w.ask)
-			a.Suggestion = s.askSuggestion(ctx, w.todo, &w.ask, l)
+			if w.ask.OutsideID != "" { // raised outside a supervisor: who raised it, and its caller's background as where it stands (#23241)
+				a.From, a.Stands, a.Outside = nil, w.ask.OutsideBackground, &assistantwire.TodoDecisionOutside{Kind: outsideKind(&w.ask), Name: w.ask.OutsideSource}
+			}
+			if suggestion := s.askSuggestion(ctx, w.todo, &w.ask, l); suggestion != nil {
+				a.Suggestion = decisionAskSuggestion(*suggestion)
+			}
 			switch {
 			case !w.ask.Deadline.IsZero() && w.ask.Reversible && w.ask.DueAt.IsZero() && a.Recommend != "" && !w.ask.manualTerminalRecommendation(agents):
-				d := w.ask.Deadline
-				a.Deadline, a.Default = &d, defaultTaken
+				a.Deadline, a.Default = w.ask.Deadline, defaultTaken
 			case w.ask.WhyOwner != "" || !w.ask.Deadline.IsZero():
 				// Never taken: it cannot be undone, others will see it, the owner asked for the background first, or its
 				// default did not reach the agent.
 				a.Default = defaultNever
-				if d := w.ask.Deadline; !d.IsZero() && w.ask.DueAt.IsZero() {
-					a.Deadline = &d
+				// Kept once handled at or after it (the reminder, a default that failed there): the decision still waits and
+				// its row says by how long (#18758). One handled before it (the owner answered, asked for the background) has
+				// nothing more to happen at it and stays unlisted. By the record, not the clock, so the list stays the same
+				// bytes while nothing changes.
+				if d := w.ask.Deadline; !d.IsZero() && (w.ask.DueAt.IsZero() || !w.ask.DueAt.Before(d)) {
+					a.Deadline = d
 				}
 			}
 		}
@@ -216,11 +228,12 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 	return out
 }
 
-// askRisk is open when answering requires the owner's terminal, cannot be undone, or is visible to others.
+// askRisk is open when answering requires the owner's terminal, cannot be undone, is visible to others,
+// triggers a composite follow-up send, or attaches visual evidence requiring visual inspection.
 // cannotUndo uses the raw deadline, including after the list stops showing it. The list's ask carries it and the view's decision reads it from there (todo/projection), so whatever answers a
 // decision, a row or a push about it, can keep this one rule.
 func askRisk(a *acceptAsk, agents []TodoAgent) string {
-	if a.manualTerminalRecommendation(agents) || a.OutsideID != "" && !a.Reversible || cannotUndo(a.WhyOwner, a.Deadline, a.Reversible) {
+	if a.manualTerminalRecommendation(agents) || a.OutsideID != "" && !a.Reversible || cannotUndo(a.WhyOwner, a.Deadline, a.Reversible) || hasOptionFollowUps(a) || a.VisualEvidence.HasAny() {
 		return assistantwire.OwnerAskRiskOpen
 	}
 	return assistantwire.OwnerAskRiskSafe
@@ -277,8 +290,8 @@ func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound
 	}
 	l := s.lang(ctx)
 	n := Notification{ID: "ntf_" + randomHex(8), Kind: assistantwire.NotifyDecide, Subtitle: "Persona", DeviceID: here, SessionID: sessionID,
-		Title: i18n.T(l, "assistant-reports.verdict_title", i18n.Args{"task": clip(oneLine(t.Title), 30)}),
-		Body:  verdictText(l, &a, nil) + "\n" + recommendText(l, &a),
+		Title: i18n.T(l, "assistant-reports.decision_title", i18n.Args{"task": clipWordSafe(oneLine(t.Title), 30)}),
+		Body:  clip(oneLine(verdictText(l, &a, nil)), decisionSummaryMaxRunes) + "\n" + recommendText(l, &a),
 		// The level goes by why it is the owner's (decisionPushLevel): one that cannot wait interrupts even with the
 		// hub's push tiering on, every time it is pushed (its reminders too); the hub keys it by to-do and round.
 		Level: decisionPushLevel(a.WhyOwner),

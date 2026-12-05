@@ -568,9 +568,10 @@ func (s *Service) deliverToLeaderAgent(ctx context.Context, lead TodoAgent, list
 		return false
 	}
 	s.logf("supervise: %d signal(s) to task leader %s", len(entries), short(lead.SessionID))
-	s.ackTopicFollowupDedup(ctx, kept)
+	s.ackLeaderSourceDedup(ctx, kept)
 	s.ackSupervisePending(batch)
 	s.parkedDueTold(ctx, kept)
+	s.parkedDueDelivered(ctx, kept)
 	s.topicFollowupsTold(ctx, holds)
 	s.estimateDueTold(ctx, kept)
 	s.todoReadyTold(ctx, holds)
@@ -647,10 +648,11 @@ func (s *Service) leaderDelivered(ctx context.Context, lead TodoAgent, entries [
 	if _, _, _, err := s.reserveSupervision(ctx, entries, sent, time.Now()); err != nil {
 		s.logf("supervise: task leader %s took the message; deduplication not recorded: %v", short(lead.SessionID), err)
 	}
-	s.ackTopicFollowupDedup(ctx, sent)
+	s.ackLeaderSourceDedup(ctx, sent)
 	s.topicFollowupsTold(ctx, receipts)
 	s.ackSupervisePending(all)
 	s.parkedDueTold(ctx, sent)
+	s.parkedDueDelivered(ctx, sent)
 	s.estimateDueTold(ctx, sent)
 	s.todoReadyTold(ctx, receipts)
 	s.prMergeWakeTold(ctx, sent)
@@ -672,6 +674,15 @@ func (s *Service) sendToLeaderNow(ctx context.Context, lead TodoAgent, text stri
 }
 
 func (s *Service) sendLeaderSupervision(ctx context.Context, lead TodoAgent, text string, list []superviseSignal) error {
+	if len(text) > eventSupervisionBytes {
+		header, _, _ := strings.Cut(text, "\n")
+		msg := relayMsg{Tool: superviseTool, Text: text, Signals: encodeDigestSignals(list)}
+		inline, _, err := s.budgetSupervisionEvent(ctx, lead.MachineID, lead.SessionID, "task leader supervision", msg, text, header)
+		if err != nil {
+			return beforeNodeWrite(DeviceSessionSend, err)
+		}
+		text = inline
+	}
 	id, attempts, err := s.beginTodoLeaderDelivery(ctx, lead, list)
 	if err != nil {
 		return err
@@ -728,6 +739,7 @@ func (s *Service) escalateLeaderMessage(lead TodoAgent, all, sent, receipts []su
 				} else {
 					s.ackSupervisePending(all)
 					s.parkedDueTold(ctx, sent)
+					s.parkedDueDelivered(ctx, sent)
 					s.turnsTold(ctx, receipts)
 				}
 				return
@@ -796,6 +808,13 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	if cur, supervised, reachable := s.leaderSupervisor(t); !supervised || !reachable || cur.MachineID != lead.MachineID || cur.SessionID != lead.SessionID {
 		return "", fmt.Errorf("task %s is not one of your workers: you review the workers you handed out with task_plan, nothing else", t.ID)
 	}
+	for i := range a.Checks {
+		artifacts, err := cleanCriterionArtifacts(t, a.Checks[i].Artifacts)
+		if err != nil {
+			return "", err
+		}
+		a.Checks[i].Artifacts = artifacts
+	}
 	if a.Verdict == reviewFindings {
 		return s.reviewInvestigationFindings(ctx, t, a.Findings, a.Checks, lead.SessionID, func(cur Todo) bool {
 			supervisor, supervised, reachable := s.leaderSupervisor(cur)
@@ -815,7 +834,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	}
 	if a.Verdict == reviewAccepted || a.Verdict == reviewCancelled {
 		if err := s.taskCloseActivityError(ctx, t, time.Now()); err != nil {
-			return "", s.taskCloseToolError(ctx, s.deferTaskReview(ctx, t.ID, err))
+			return "", s.taskCloseToolError(ctx, err, taskCloseGuideLeader)
 		}
 	}
 	var up string // the conversation a needs_user goes to: whoever handed the leader its task
@@ -845,14 +864,18 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	}
 	var cancelCheckedAgents []TodoAgent
 	cancelWorkersGone := false
+	var staleCheckedAgents []TodoAgent
+	staleWorkersGone := false
 	if verdict == reviewCancelled {
 		cancelCheckedAgents, cancelWorkersGone = s.checkStaleInvestigationCancelWorkers(ctx, t)
+	} else if verdict == reviewAccepted && t.DoneAt == nil {
+		staleCheckedAgents, staleWorkersGone = s.probeConfirmedStaleWorkers(ctx, t)
 	}
 	var guard func(Todo) bool
 	if verdict == reviewAccepted || verdict == reviewCancelled {
 		guard = func(cur Todo) bool {
 			if !(verdict == reviewCancelled && staleInvestigationCancelAllowed(cur, cancelCheckedAgents, cancelWorkersGone)) {
-				findingErr = s.investigationTransitionError(ctx, cur, cur.Supervision, nil)
+				findingErr = s.investigationTransitionErrorWithProbe(ctx, cur, cur.Supervision, nil, staleCheckedAgents, staleWorkersGone)
 			}
 			if findingErr == nil {
 				var acceptedChecks []ReviewCheck
@@ -864,14 +887,21 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 			return findingErr == nil
 		}
 	}
+	modelLed := s.modelLedOrchestration(ctx)
+	reworkCap := s.maxReworkRounds(ctx)
 	v, _, err := s.updateSupervisionGuardedWithClose(ctx, t.ID, guard, func(v *Supervision) bool {
 		if verdict == reviewAccepted {
-			if criteriaErr = completeReviewCriteriaError(v.DoneWhen, a.Checks); criteriaErr != nil {
+			if modelLed {
+				criteriaErr = modelLedReviewCriteriaError(v.DoneWhen, note, a.Checks)
+			} else {
+				criteriaErr = completeReviewCriteriaError(v.DoneWhen, a.Checks)
+			}
+			if criteriaErr != nil {
 				return false
 			}
 		}
 		if verdict == reviewRework {
-			if blocked, safetyCap, count := v.reworkBlocked(a.ReworkKind); blocked {
+			if blocked, safetyCap, count := v.reworkBlockedWithLimit(a.ReworkKind, modelLed, reworkCap); blocked {
 				verdict, over, overSafetyCap, overCount = reviewNeedsUser, true, safetyCap, count
 			}
 		}
@@ -894,7 +924,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 		return true
 	}, closing)
 	if err != nil {
-		return "", s.taskCloseToolError(ctx, s.deferTaskReview(ctx, t.ID, err))
+		return "", s.taskCloseToolError(ctx, err, taskCloseGuideLeader)
 	}
 	if findingErr != nil {
 		return "", findingErr
@@ -922,6 +952,9 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	}
 	s.forgetSupervisePending(keys...)
 	b.mu.Unlock()
+	if verdict == reviewAccepted || verdict == reviewCancelled {
+		s.dismissAgentSendReplyWaitsForTodo("", t.ID, time.Now(), t.Agents...)
+	}
 	switch verdict {
 	case reviewAccepted, reviewCancelled:
 		if t.DoneAt == nil || t.StartError != "" {
@@ -940,7 +973,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 		return fmt.Sprintf("Worker task %s is accepted and closed; its agent is stopped once it stays still (its terminal stays).", t.ID), nil
 	case reviewNeedsUser:
 		why := cmp.Or(clip(oneLine(a.Reason), 200), clip(oneLine(note), 200))
-		n := cmp.Or(overCount, maxReworkRounds)
+		n := cmp.Or(overCount, reworkCap)
 		if over && a.Reason == "" {
 			why = fmt.Sprintf("sent back %d times already, still short: %s", n, clip(oneLine(note), 160))
 		}
@@ -958,8 +991,8 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 			"they decide; no card went to the user.", t.ID), nil
 	}
 	displayMax := maxTotalReworkRounds
-	if isStalledReworkKind(a.ReworkKind) && v.Round <= maxReworkRounds {
-		displayMax = maxReworkRounds
+	if isStalledReworkKind(a.ReworkKind) && v.Round <= reworkCap {
+		displayMax = reworkCap
 	}
 	text := prompts.RenderSuperviseRework(prompts.SuperviseRework{Round: v.Round, Max: displayMax, Checks: reworkChecks(checks), Note: note})
 	sent, err := s.sendToTask(ctx, t, text)
@@ -967,15 +1000,18 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 		return "", fmt.Errorf("recorded rework round %d, but sending it to the worker failed: %v", v.Round, err)
 	}
 	stalled := v.stalledReworkRounds()
+	if modelLed && v.Round > reworkCap {
+		return fmt.Sprintf("Rework round %d of %d: %s. Its next stop comes back to you as a supervision message.", v.Round, maxTotalReworkRounds, sent), nil
+	}
 	if isStalledReworkKind(a.ReworkKind) && v.Round == stalled {
-		return fmt.Sprintf("Rework round %d of %d: %s. Its next stop comes back to you as a supervision message.", v.Round, maxReworkRounds, sent), nil
+		return fmt.Sprintf("Rework round %d of %d: %s. Its next stop comes back to you as a supervision message.", v.Round, reworkCap, sent), nil
 	}
 	if a.ReworkKind != "" {
 		return fmt.Sprintf("Rework round %d of %d (%s; stalled/low-ROI %d of %d): %s. Its next stop comes back to you as a supervision message.",
-			v.Round, maxTotalReworkRounds, a.ReworkKind, stalled, maxReworkRounds, sent), nil
+			v.Round, maxTotalReworkRounds, a.ReworkKind, stalled, reworkCap, sent), nil
 	}
 	return fmt.Sprintf("Rework round %d of %d (stalled/low-ROI %d of %d): %s. Its next stop comes back to you as a supervision message.",
-		v.Round, maxTotalReworkRounds, stalled, maxReworkRounds, sent), nil
+		v.Round, maxTotalReworkRounds, stalled, reworkCap, sent), nil
 }
 
 // agentSupervisedSession: the open task agent machine/session works for is supervised by a task leader's agent.

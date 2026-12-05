@@ -43,6 +43,38 @@ func (r *Registry) editableSnapshot(id string) (*Extension, error) {
 	return p, nil
 }
 
+// CheckEnable reports whether extension id may be switched to on now, without modifying state.
+func (r *Registry) CheckEnable(ctx context.Context, id string, on bool) error {
+	p, err := r.editableSnapshot(id)
+	if err != nil {
+		return err
+	}
+	if !on {
+		return nil
+	}
+	r.mu.Lock()
+	held := r.keptOff[p.Record.ID]
+	r.mu.Unlock()
+	if held != nil {
+		return held.why
+	}
+	if !p.Record.Enabled {
+		_, err := r.prepareEnable(ctx, p)
+		return err
+	}
+	return nil
+}
+
+func (r *Registry) prepareEnable(ctx context.Context, p *Extension) (webBundleSnapshots, error) {
+	if err := r.canEnable(ctx, p.Record.Source, p.Manifest); err != nil {
+		return nil, err
+	}
+	if p.Record.Source == SourceInstalled && p.Dir != "" {
+		return verifyWebPackage(ctx, p.Full, p.Dir, r.platform)
+	}
+	return p.webBundles, nil
+}
+
 // SetEnabled switches a plugin on or off; on only when CanEnable lets it.
 func (r *Registry) SetEnabled(ctx context.Context, id string, on bool, actor string) error {
 	return r.setEnabled(ctx, id, on, nil, actor)
@@ -75,14 +107,18 @@ func (r *Registry) setEnabled(ctx context.Context, id string, on bool, packOff [
 	if on && held != nil {
 		return held.why
 	}
+	sealed := p.webBundles
 	if on && !p.Record.Enabled {
-		if err := r.canEnable(ctx, p.Record.Source, p.Manifest); err != nil {
+		if sealed, err = r.prepareEnable(ctx, p); err != nil {
 			return err
 		}
 	}
 	r.mu.Lock()
 	row := p.Record
 	row.Enabled = on
+	if on && !p.Record.Enabled {
+		row.WebBundleLineage = nextWebBundleLineage(p, row.MarketKey, sealed)
+	}
 	if packOff != nil {
 		row.PackOff = slices.Clone(packOff)
 		if len(row.PackOff) == 0 {
@@ -98,6 +134,8 @@ func (r *Registry) setEnabled(ctx context.Context, id string, on bool, packOff [
 	}
 	r.mu.Lock()
 	p.Record.Enabled = on
+	p.Record.WebBundleLineage = row.WebBundleLineage
+	p.webBundles = sealed
 	p.Record.PackOff = row.PackOff
 	p.Record.UpdatedAt = revision
 	if held != nil {

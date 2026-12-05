@@ -1,15 +1,15 @@
-// Token usage (#10042, the iPhone's TokenUsagePage; docs/web/web.md): what the token calendar's line opens, in a
-// dialog (a sheet on a phone; TokenCalendar.tsx). Today's, the last 7 and the last 30 days' tokens; the calendar again
+// Token usage (#10042, the iPhone's TokenUsagePage; docs/web/web.md): the Resources page's token section (#21789,
+// machines/TokenSection.tsx; the token calendar's line opens it). Today's, the last 7 and the last 30 days' tokens; the calendar again
 // (only a picked day's line over it); the last 7 days by the hour; by computer, by agent and by kind over those 7
 // days; the line that says what the count is: input, output, cache write and cache read added up, the same count as
 // today's tokens on the Machines page; under the totals, by project (#16530, TokenProjects.tsx), whose picked project
 // replaces the page. Read when it opens and when the tab comes back to the front, never on a timer.
-// In the calendar's lazy chunk (no route and no chunk of its own: the first screen has no room for either); its strings
+// Each section says where it goes on the page's wide layout (`data-tu`, machines/ResourcesSummary.css); its strings
 // are the calendar's namespace.
 import { useEffect, useMemo, useRef, useState } from "react";
 import { formatDate, formatNumber, t } from "../../i18n";
 import { agentName } from "../../lib/agent-kind";
-import { USAGE_COLOR, type UsageKind } from "../../lib/tokens";
+import { formatTokens, USAGE_COLOR, type UsageKind } from "../../lib/tokens";
 import {
   dayTotal,
   fetchUsageDays,
@@ -41,7 +41,6 @@ function fill(level: number): string {
   return level >= STEPS.length ? "var(--accent)" : `color-mix(in srgb, var(--accent) ${STEPS[level - 1]}%, transparent)`;
 }
 
-const short = (n: number) => formatNumber(n, { notation: "compact", maximumSignificantDigits: 3 });
 const utc = (date: string) => new Date(`${date}T00:00:00Z`);
 const hourName = (h: number) => formatDate(Date.UTC(2024, 0, 1, h), { hour: "numeric", timeZone: "UTC" });
 
@@ -77,9 +76,10 @@ function useUsage(): { days: UsageDays | null; hours: UsageHours | null; project
   return { days, hours, projects, failed };
 }
 
-function Section({ title, children }: { title: string; children: React.ReactNode }) {
+/** area: where the section goes on the Resources page's wide layout (ResourcesSummary.css, `data-tu`). */
+function Section({ title, area, children }: { title: string; area: string; children: React.ReactNode }) {
   return (
-    <section className="mt-5">
+    <section className="mt-5" data-tu={area}>
       <h2 className="mb-1.5 px-1 text-label font-medium text-ink-3">{title}</h2>
       <div className="rounded-card bg-surface px-4 py-3 shadow-card">{children}</div>
     </section>
@@ -97,7 +97,7 @@ function Shares({ rows }: { rows: { key: string; name: React.ReactNode; total: n
           <div className="h-1 rounded-full bg-inset">
             <div className="h-1 rounded-full bg-accent" style={{ width: `${(100 * r.total) / top}%` }} />
           </div>
-          <span className="text-right text-label text-ink-3 tabular-nums">{short(r.total)}</span>
+          <span className="text-right text-label text-ink-3 tabular-nums">{formatTokens(r.total)}</span>
         </div>
       ))}
     </div>
@@ -132,7 +132,7 @@ function HourGrid({ hours }: { hours: UsageHours }) {
     <div>
       <div className="mb-2 text-meta text-ink-2" aria-live="polite" style={{ minHeight: "1.25em" }}>
         {picked &&
-          t("tokencalendar.hour_line", { day: dayName(picked[0]), hour: hourName(picked[1]), tokens: short(layout.tokens[picked[0]][picked[1]]) })}
+          t("tokencalendar.hour_line", { day: dayName(picked[0]), hour: hourName(picked[1]), tokens: formatTokens(layout.tokens[picked[0]][picked[1]]) })}
       </div>
       <div className="flex gap-2 text-submeta text-ink-3">
         <div aria-hidden className="grid shrink-0 text-right" style={{ gridTemplateRows: `repeat(${layout.dates.length}, ${CELL}px)`, rowGap: GAP }}>
@@ -160,7 +160,7 @@ function HourGrid({ hours }: { hours: UsageHours }) {
               row.map((level, c) => (
                 <span
                   key={`${r}-${c}`}
-                  title={level < 0 ? undefined : `${dayName(r)} ${hourName(c)} · ${short(layout.tokens[r][c])}`}
+                  title={level < 0 ? undefined : `${dayName(r)} ${hourName(c)} · ${formatTokens(layout.tokens[r][c])}`}
                   onClick={() => level >= 0 && setPicked(picked && picked[0] === r && picked[1] === c ? null : [r, c])}
                   style={{
                     background: fill(level),
@@ -216,7 +216,7 @@ function Kinds({ total }: { total: UsageHours["total"] }) {
               <span aria-hidden className="inline-block h-2 w-2 shrink-0 rounded-full" style={{ background: USAGE_COLOR[k] }} />
               {t(`machines-usage.kind_${k}`)}
             </span>
-            <span className="text-right text-label text-ink-3 tabular-nums">{short(value(k))}</span>
+            <span className="text-right text-label text-ink-3 tabular-nums">{formatTokens(value(k))}</span>
             <span className="text-right text-label text-ink-3 tabular-nums">
               {formatNumber(value(k) / all, { style: "percent", maximumSignificantDigits: 3 })}
             </span>
@@ -252,7 +252,7 @@ export default function TokenUsage({ project, onProject }: { project?: UsageProj
     <div ref={top} data-token-usage-page>
           {days && (
             <>
-              <div className="grid grid-cols-3 gap-3 rounded-card bg-surface px-4 py-3 shadow-card">
+              <div className="grid grid-cols-3 gap-3 rounded-card bg-surface px-4 py-3 shadow-card" data-tu="tiles">
                 {(
                   [
                     ["today", 1],
@@ -262,12 +262,12 @@ export default function TokenUsage({ project, onProject }: { project?: UsageProj
                 ).map(([key, n]) => (
                   <div key={key} className="min-w-0">
                     <div className="truncate text-label text-ink-3">{t(`tokencalendar.${key}`)}</div>
-                    <div className="truncate text-card-title font-semibold text-ink tabular-nums">{short(lastDays(days.days, n))}</div>
+                    <div className="truncate text-card-title font-semibold text-ink tabular-nums">{formatTokens(lastDays(days.days, n))}</div>
                   </div>
                 ))}
               </div>
-              {projects && onProject && <ProjectsSection data={projects} range={range} onRange={setRange} onOpen={onProject} />}
-              <Section title={t("tokencalendar.each_day")}>
+              {projects && onProject && <div data-tu="projects"><ProjectsSection data={projects} range={range} onRange={setRange} onOpen={onProject} /></div>}
+              <Section title={t("tokencalendar.each_day")} area="days">
                 <TokenCalendar days={days} page />
                 <Legend />
               </Section>
@@ -275,11 +275,11 @@ export default function TokenUsage({ project, onProject }: { project?: UsageProj
           )}
           {hours && (
             <>
-              <Section title={t("tokencalendar.by_hour")}>
+              <Section title={t("tokencalendar.by_hour")} area="hours">
                 <HourGrid hours={hours} />
               </Section>
               {machines.length > 0 && (
-                <Section title={t("tokencalendar.by_computer")}>
+                <Section title={t("tokencalendar.by_computer")} area="computers">
                   <Shares
                     rows={machines.map((m) => ({
                       key: m.id,
@@ -290,14 +290,14 @@ export default function TokenUsage({ project, onProject }: { project?: UsageProj
                 </Section>
               )}
               {agents.length > 0 && (
-                <Section title={t("tokencalendar.by_agent")}>
+                <Section title={t("tokencalendar.by_agent")} area="agents">
                   <Shares rows={agents.map((a) => ({ key: a.agent || "-", name: agentRowName(a), total: dayTotal({ ...a, date: "" }) }))} />
                 </Section>
               )}
-              <Section title={t("tokencalendar.by_kind")}>
+              <Section title={t("tokencalendar.by_kind")} area="kinds">
                 <Kinds total={hours.total} />
               </Section>
-              <p className="mt-3 px-1 text-label text-ink-3">{t("tokencalendar.count_note")}</p>
+              <p className="mt-3 px-1 text-label text-ink-3" data-tu="note">{t("tokencalendar.count_note")}</p>
             </>
           )}
           {!days && !hours && (failed ? <p className="py-10 text-center text-meta text-ink-3">{t("tokencalendar.failed")}</p> : <Loading />)}

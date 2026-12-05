@@ -81,7 +81,8 @@ func (h *Hub) sessionModes(w http.ResponseWriter, r *http.Request, m *Machine) {
 		writeCode(w, http.StatusConflict, proto.CodeNodeOutdated, i18n.T(h.requestLang(r), "hub-machine.node_no_launcher_switch"), nil)
 		return
 	}
-	p["session_id"] = r.PathValue("sid")
+	sid := r.PathValue("sid")
+	p["session_id"] = sid
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
 	// Both node calls share the original 90-second deadline.
@@ -89,7 +90,11 @@ func (h *Hub) sessionModes(w http.ResponseWriter, r *http.Request, m *Machine) {
 	var out json.RawMessage
 	modesApplied := false
 	if len(p) > 1 || len(ultra) == 1 {
-		sid := r.PathValue("sid")
+		if s, ok := m.session(sid); ok && sessionModesRejectedByRow(s, p) {
+			writeCode(w, http.StatusConflict, proto.CodeModesUnsupported, i18n.T(h.requestLang(r), "rpc-errors.session_modes_unavailable"),
+				map[string]any{"delivered": "none"})
+			return
+		}
 		var ok bool
 		out, ok = h.callNode(w, r, m, "session.modes", p, 90*time.Second, "", nil, func(err error) bool {
 			if m.oldEngineRefusal(sid, p, err) {
@@ -132,6 +137,25 @@ func (h *Hub) sessionModes(w http.ResponseWriter, r *http.Request, m *Machine) {
 	writeRawJSON(w, out)
 }
 
+// sessionModesRejectedByRow follows the per-field capability rules in assistant/agent_modes.go (#21852).
+// The node validates specific values and handles requests that include a launcher.
+func sessionModesRejectedByRow(s proto.Session, p map[string]any) bool {
+	caps := s.Capabilities
+	if _, hasLauncher := p["launcher"]; hasLauncher || caps == nil || caps.Modes == nil {
+		return false
+	}
+	permission, _ := p["permission_mode"].(string)
+	model, _ := p["model"].(string)
+	effort, _ := p["effort"].(string)
+	permissionDenied := !*caps.Modes && caps.PermissionModes == 0
+	modelDenied := caps.Model != nil && !*caps.Model
+	effortDenied := !*caps.Modes && len(s.Efforts) == 0 && (caps.Model == nil || !*caps.Model)
+	return (permission != "" || model != "" || effort != "") &&
+		(permission == "" || permissionDenied) &&
+		(model == "" || modelDenied) &&
+		(effort == "" || effortDenied)
+}
+
 // writePartialModesError answers a failed second RPC (session.ultracode) after session.modes already succeeded in the
 // same /modes request: it preserves the refusal's code and details while marking delivered="unknown" and partial=true
 // so client_ops records the combined request as "unknown" instead of "failed" and users are not told nothing changed.
@@ -149,12 +173,15 @@ func (h *Hub) writePartialModesError(w http.ResponseWriter, r *http.Request, err
 	}
 	if errors.Is(err, errManagerOffline) {
 		lang := h.requestLang(r)
-		writeCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, i18n.T(lang, "rpc-errors.modes_partial_failed"), map[string]any{
+		lw := routeLanguageWriter{ResponseWriter: w, language: lang}
+		extra := map[string]any{
 			"delivered": "unknown",
 			"partial":   true,
 			"retryable": false,
 			"detail":    i18n.Localize(errAssistantOffline, lang),
-		})
+		}
+		apierr.AttachMachineUserMessage(lw, extra, "apierr-apierr.computer_partial_failed", "apierr-apierr.computer_partial_failed_here")
+		writeCode(lw, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, i18n.T(lang, "rpc-errors.modes_partial_failed"), extra)
 		return true
 	}
 	lw := routeLanguageWriter{ResponseWriter: w, language: h.requestLang(r)}
@@ -165,6 +192,8 @@ func (h *Hub) writePartialModesError(w http.ResponseWriter, r *http.Request, err
 		}
 		body["error"] = i18n.T(lw.language, "rpc-errors.modes_partial_failed")
 		body["delivered"], body["partial"], body["retryable"] = "unknown", true, false
+		delete(body, "user_message")
+		apierr.AttachMachineUserMessage(lw, body, "apierr-apierr.computer_partial_failed", "apierr-apierr.computer_partial_failed_here")
 		apierr.WriteBody(lw, http.StatusServiceUnavailable, body)
 		return true
 	}
@@ -176,6 +205,8 @@ func (h *Hub) writePartialModesError(w http.ResponseWriter, r *http.Request, err
 		}
 		body["error"] = i18n.T(lw.language, "rpc-errors.modes_partial_failed")
 		body["delivered"], body["partial"], body["retryable"] = "unknown", true, false
+		delete(body, "user_message")
+		apierr.AttachMachineUserMessage(lw, body, "apierr-apierr.computer_partial_failed", "apierr-apierr.computer_partial_failed_here")
 		apierr.WriteBody(lw, status, body)
 		return true
 	}
@@ -208,7 +239,7 @@ func (h *Hub) writePartialModesError(w http.ResponseWriter, r *http.Request, err
 		msg = i18n.T(i18n.Default, partialKey)
 	}
 	b, _ := json.Marshal(data)
-	callErr(lw, &rpc.Error{Code: re.Code, Message: msg, Data: b})
+	callErr(lw, r, &rpc.Error{Code: re.Code, Message: msg, Data: b})
 	return true
 }
 

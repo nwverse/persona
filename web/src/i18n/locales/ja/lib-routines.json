@@ -66,5 +66,6 @@
   "cron_example_weekdays": "平日 9:00",
   "cron_example_monthly": "毎月 1 日 10:00",
   "skip_next_pending": "{when} の実行をスキップします",
-  "status_owner_skipped": "自分でスキップ"
+  "status_owner_skipped": "自分でスキップ",
+  "status_quiet": "報告なし"
 }

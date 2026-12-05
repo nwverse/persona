@@ -172,7 +172,7 @@ func TestGoogleOAuthSignIn(t *testing.T) {
 		t.Fatalf("reload: %v", err)
 	}
 	defer s2.Close()
-	got, err := s2.account(a.ID)
+	got, err := s2.account(a.ID.String())
 	if err != nil || got.OAuth == nil || got.OAuth.RefreshToken != "rt-secret" || got.OAuth.ClientID != testClientID {
 		t.Fatalf("reloaded = %+v, %v", got, err)
 	}
@@ -199,8 +199,8 @@ func TestGoogleOAuthSignInAgainKeepsAccount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.ID != second.ID {
-		t.Fatalf("signing in again created a new account: %s vs %s", first.ID, second.ID)
+	if first.ID.String() != second.ID.String() {
+		t.Fatalf("signing in again created a new account: %s vs %s", first.ID.String(), second.ID.String())
 	}
 	if accts, _ := s.ListAccounts(); len(accts) != 1 {
 		t.Fatalf("accounts = %d", len(accts))
@@ -317,7 +317,7 @@ func TestGmailAPISendAndCheck(t *testing.T) {
 		t.Fatalf("check: %v", err)
 	}
 	s.mu.Lock()
-	s.accts[a.ID] = a
+	s.accts[a.ID.String()] = a
 	s.mu.Unlock()
 	err := s.Send(context.Background(), SendRequest{AccountID: a.ID, To: []Address{{Email: "you@example.com"}},
 		Bcc: []Address{{Name: "Hidden", Email: "bcc@example.com"}}, Subject: "hi", Text: "hello"})
@@ -331,5 +331,61 @@ func TestGmailAPISendAndCheck(t *testing.T) {
 	a.Email = "other@gmail.com"
 	if err := s.gmailAPICheck(context.Background(), a); err == nil {
 		t.Fatal("profile of another address accepted")
+	}
+}
+
+func TestGmailAPISendRejectsBccHeaderInjection(t *testing.T) {
+	s, _ := newOAuthService(t)
+	s.refreshAccess = func(*OAuthCreds) (string, error) { return "tok", nil }
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Write([]byte(`{"id":"1"}`))
+	}))
+	defer srv.Close()
+	old := gmailAPIBase
+	gmailAPIBase = srv.URL
+	defer func() { gmailAPIBase = old }()
+
+	a := &MailAccount{
+		ID: "acc_g", Email: "me@gmail.com", Username: "me@gmail.com",
+		Provider: ProviderGmail, Auth: AuthOAuth2,
+		OAuth: &OAuthCreds{ClientID: testClientID, RefreshToken: "r"},
+	}
+	s.mu.Lock()
+	s.accts[a.ID.String()] = a
+	s.mu.Unlock()
+
+	cases := []struct {
+		name string
+		bcc  Address
+	}{
+		{name: "crlf in email domain", bcc: Address{Email: "bcc@example.com>\r\nCc: other@example.org\r\nX-Injected: yes"}},
+		{name: "lf in email", bcc: Address{Email: "bcc@example.com\nX-Injected: yes"}},
+		{name: "cr in email", bcc: Address{Email: "bcc@example.com\rX-Injected: yes"}},
+		{name: "crlf in name", bcc: Address{Name: "Hidden\r\nCc: other@example.org", Email: "bcc@example.com"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := SendRequest{
+				AccountID: a.ID,
+				To:        []Address{{Email: "you@example.com"}},
+				Bcc:       []Address{tc.bcc},
+				Subject:   "hi",
+				Text:      "hello",
+			}
+			if _, err := RenderMessage(req, Address{Email: a.Email}); err == nil {
+				t.Fatalf("RenderMessage accepted injected Bcc %+v", tc.bcc)
+			}
+			if err := s.Send(context.Background(), req); err == nil {
+				t.Fatalf("Send accepted injected Bcc %+v", tc.bcc)
+			}
+			if err := s.gmailAPISend(context.Background(), a, []Address{tc.bcc}, []byte("Subject: hi\r\n\r\nhello")); err == nil {
+				t.Fatalf("gmailAPISend accepted injected Bcc %+v", tc.bcc)
+			}
+		})
+	}
+	if calls != 0 {
+		t.Fatalf("Gmail API was called %d times for injected Bcc headers, want 0", calls)
 	}
 }

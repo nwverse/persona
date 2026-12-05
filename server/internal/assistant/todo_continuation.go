@@ -89,6 +89,9 @@ func (s *Service) prepareOwnerTodoHandoff(ctx context.Context, todo Todo, req to
 	if err != nil {
 		return ownerTodoHandoffPlan{}, http.StatusConflict, "launcher_unavailable", err
 	}
+	if _, bare := bareModelFamily(req.Model); bare {
+		req.Model, _ = fitParams["model"].(string) // the launcher's model of that family, or "" for its default
+	}
 	targetAgent := cmp.Or(fit.agent, s.launcherAgent(ctx, m.ID, req.Launcher))
 	if effectivePerm == "plan" {
 		if err := s.readonlyLauncherRefusal(ctx, m, fitParams, fit); err != nil {
@@ -380,7 +383,7 @@ func (s *Service) recheckContinuationSnapshot(ctx context.Context, task *PlanTas
 	}
 	pred, ok := s.todoPredecessor(ctx, todo)
 	if !ok || pred.agent.MachineID != snapshot.SourceMachine || pred.agent.SessionID != snapshot.SourceSession {
-		return Todo{}, handoffBlockerError{"source_changed", i18n.Err("assistant-machine_handoff.agent_changed").Error()}
+		return Todo{}, handoffBlockerError{code: "source_changed", msg: i18n.Err("assistant-machine_handoff.agent_changed").Error()}
 	}
 	if err := s.checkContinuationScope(task); err != nil {
 		return Todo{}, err

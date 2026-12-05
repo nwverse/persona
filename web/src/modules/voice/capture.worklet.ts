@@ -3,7 +3,7 @@
 // while muted, so the extension's clock never stops. Loaded by audio.ts as `?worker&url`: Vite bundles it into one
 // self-contained file of the page's own origin (the hub serves /web with no Content-Security-Policy; one that allows
 // the page's own scripts allows this too), and serves it as a module in development.
-import { meterLevel, Resampler, rms } from "./resample";
+import { frameSamples, meterLevel, Resampler, rms } from "./resample";
 
 /** Messages the page sends: mute, or a new input rate (`ready` named another one). */
 export type CaptureCommand = { type: "mute"; on: boolean } | { type: "rate"; rate: number };
@@ -34,7 +34,9 @@ class VoiceCapture extends scope.AudioWorkletProcessor {
     this.port.onmessage = (e: MessageEvent<CaptureCommand>) => {
       const c = e.data;
       if (c.type === "mute") this.muted = c.on;
-      else if (c.type === "rate" && c.rate > 0 && c.rate !== this.resampler.to) this.resampler = new Resampler(scope.sampleRate, c.rate);
+      else if (c.type === "rate" && Number.isFinite(c.rate) && frameSamples(c.rate) >= 1 && c.rate !== this.resampler.to) {
+        this.resampler = new Resampler(scope.sampleRate, c.rate);
+      }
     };
   }
 

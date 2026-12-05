@@ -252,6 +252,29 @@ describe("cache recovery on a computer without a usage map", () => {
   });
 });
 
+describe("the limits sheet (#20496)", () => {
+  it("shows processes against their limit, the program holding ended ones, why, and that new Agents are refused", async () => {
+    render({ kind: "processes", alerts: [{ kind: "processes", severity: "critical", used: 2666, limit: 2666, culprit: "Helper", culpritCount: 900 }] });
+    await flush();
+    expect($$("[data-part]").map((p) => p.getAttribute("data-part"))).toEqual(["what", "why", "do"]);
+    expect($("[data-testid=limit-figures]")?.textContent).toContain("2,666 / 2,666");
+    expect($("[data-testid=limit-culprit]")?.textContent).toContain("Helper");
+    expect($("[data-testid=limit-culprit]")?.textContent).toContain("900");
+    expect($("[data-testid=limit-refused]")).not.toBeNull();
+    expect($("[data-part=do]")?.textContent).toContain("Helper");
+    expect(calls.filter((c) => c.path.includes("/diagnosis"))).toEqual([]);
+  });
+
+  it("says nothing is refused yet on a warning, and points open files at restarting Persona", async () => {
+    render({ kind: "open_files", alerts: [{ kind: "open_files", severity: "warning", used: 9300, limit: 10240 }] });
+    await flush();
+    expect($("[data-testid=limit-figures]")?.textContent).toContain("9,300 / 10,240");
+    expect($("[data-testid=limit-refused]")).toBeNull();
+    expect($("[data-testid=limit-culprit]")).toBeNull();
+    expect($("[data-part=do]")?.textContent).toContain("重启 Persona");
+  });
+});
+
 describe("the version sheet", () => {
   const studio: Machine = { id: "studio", name: "Studio Mac", online: true, kind: "ssh", can_deploy: true, node_mismatch: true, node_version: "v1-202611110815" };
 
@@ -331,6 +354,22 @@ describe("the version sheet", () => {
     await flush();
     expect($("[data-testid=deploy-reason]")?.textContent).toBe("Update this computer's Persona Link first.");
     expect($("[data-testid=redeploy]")).toBeNull();
+  });
+
+  it("uses the switching stepper and omits the wait-for-idle note during a hot update", async () => {
+    render({
+      machine: { ...studio, kind: "link", deploying: true, deploy_phase: "switching", online: false },
+      kind: "mismatch",
+      alerts: [{ kind: "mismatch", severity: "info" }],
+      agents: [agent("w1", "Build", "working", { machine_id: "studio" })],
+    });
+    await flush();
+    expect($("[data-testid=working-count]")).toBeNull();
+    expect($("[data-testid=deploy-stepper] [data-step=transferring]")?.getAttribute("data-state")).toBe("done");
+    expect($("[data-testid=deploy-stepper] [data-step=switching]")?.getAttribute("data-state")).toBe("current");
+    expect($("[data-testid=deploy-stepper] [data-step=done]")?.getAttribute("data-state")).toBe("todo");
+    expect($("[data-testid=deploy-stepper] [data-step=waiting_idle]")).toBeNull();
+    expect($("[data-testid=deploy-switching-note]")?.textContent).toContain("当前对话将继续运行");
   });
 
   it("says when the hub's build isn't known", async () => {

@@ -40,8 +40,11 @@ export struct PersonalAgentsSheet {
   @Local private replyDraft: string = '';
   @Local private sending: boolean = false;
   @Local private busySessionId: string = '';
+  @Local private paneWidth: number = 0;
   private loadSerial: number = 0;
   private detailSerial: number = 0;
+
+  @Computed get isCompact(): boolean { return this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth); }
 
   aboutToAppear(): void {
     this.loadAll().catch(() => undefined);
@@ -192,7 +195,9 @@ export struct PersonalAgentsSheet {
     Row({ space: Tokens.spaceM }) {
       Stack({ alignContent: Alignment.Center }) {
         Text(this.sessionTitle(session).slice(0, 1).toUpperCase())
-          .fontSize(Tokens.typeSecondary)
+          .fontSize('15vp')
+          .minFontScale(1)
+          .maxFontScale(1)
           .fontWeight(FontWeight.Bold)
           .fontColor(Colors.ai)
       }
@@ -205,8 +210,9 @@ export struct PersonalAgentsSheet {
       Column({ space: Tokens.spaceXxs }) {
         Row({ space: Tokens.spaceS }) {
           Text(this.sessionTitle(session))
-            .fontSize(Tokens.typeSecondary)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.ink)
             .maxLines(1)
@@ -220,8 +226,9 @@ export struct PersonalAgentsSheet {
 
         if (session.previewText) {
           Text(session.previewText)
-            .fontSize(Tokens.typeCaption)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+            .fontSize(Tokens.typeSize('caption', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
             .fontColor(Colors.secondary)
             .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -239,13 +246,14 @@ export struct PersonalAgentsSheet {
 
       if (hidden) {
         Button(tr('personal_agents_restore'), { type: ButtonType.Capsule })
-          .height(32)
-          .constraintSize({ minWidth: Tokens.controlBar })
+          .constraintSize({ minWidth: Tokens.controlBar, minHeight: 32 })
           .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
           .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
           .backgroundColor(Colors.control)
           .fontColor(Colors.link)
-          .fontSize(Tokens.typeLabel)
+          .fontSize(Tokens.typeSize('label', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
           .enabled(!this.busySessionId)
           .onClick(() => {
             Haptics.tap();
@@ -255,7 +263,9 @@ export struct PersonalAgentsSheet {
       } else {
         Button(tr('personal_agents_hide'), { type: ButtonType.Normal })
           .buttonStyle(ButtonStyleMode.TEXTUAL)
-          .fontSize(Tokens.typeLabel)
+          .fontSize(Tokens.typeSize('label', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
           .fontColor(Colors.secondary)
           .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
           .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
@@ -307,7 +317,9 @@ export struct PersonalAgentsSheet {
           Column({ space: Tokens.spaceM }) {
             if (this.messages.length === 0) {
               Text(tr('empty'))
-                .fontSize(Tokens.typeSecondary)
+                .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
                 .fontColor(Colors.secondary)
                 .width('100%')
                 .textAlign(TextAlign.Center)
@@ -316,13 +328,15 @@ export struct PersonalAgentsSheet {
               ForEach(this.messages, (msg: PersonalAgentMessage) => {
                 Column({ space: Tokens.spaceXs }) {
                   Text(msg.role === 'user' ? tr('you') : this.sessionTitle(session))
-                    .fontSize(Tokens.typeLabel)
-                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+                    .fontSize(Tokens.typeSize('label', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
                     .fontWeight(FontWeight.Medium)
                     .fontColor(Colors.secondary)
                   Text(msg.plainText)
-                    .fontSize(Tokens.typeSecondary)
-                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+                    .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('secondary'))
+                    .maxFontScale(Tokens.typeMaxScale('secondary'))
                     .fontColor(Colors.ink)
                     .copyOption(CopyOptions.LocalDevice)
                 }
@@ -347,8 +361,10 @@ export struct PersonalAgentsSheet {
         Row({ space: Tokens.spaceS }) {
           TextInput({ text: this.replyDraft, placeholder: tr('reply') })
             .layoutWeight(1)
-            .height(Tokens.controlBar)
-            .fontSize(Tokens.typeSecondary)
+            .constraintSize({ minHeight: Tokens.controlBar })
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .backgroundColor(Colors.surface)
             .borderRadius(Tokens.radiusCapsule)
             .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
@@ -360,6 +376,7 @@ export struct PersonalAgentsSheet {
           .width(Tokens.controlBar)
           .height(Tokens.controlBar)
           .backgroundColor(Colors.action)
+          .accessibilityText(tr('send'))
           .enabled(!!this.replyDraft.trim() && !this.sending)
           .onClick(() => {
             Haptics.tap();
@@ -394,8 +411,10 @@ export struct PersonalAgentsSheet {
             .fontColor([Colors.secondary])
           TextInput({ text: this.query, placeholder: tr('search') })
             .layoutWeight(1)
-            .height(Tokens.controlBar - Tokens.spaceSm)
-            .fontSize(Tokens.typeSecondary)
+            .constraintSize({ minHeight: Tokens.controlBar - Tokens.spaceSm })
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontColor(Colors.ink)
             .backgroundColor(Color.Transparent)
             .padding({ left: 0, right: 0 })
@@ -420,10 +439,15 @@ export struct PersonalAgentsSheet {
         } else if (this.loadError && this.sessions.length === 0) {
           Column({ space: Tokens.spaceM }) {
             Text(tr(this.loadError))
-              .fontSize(Tokens.typeSecondary)
+              .fontSize(Tokens.typeSize('secondary', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
               .fontColor(Colors.secondary)
             Button(tr('retry'), { type: ButtonType.Capsule })
-              .height(Tokens.controlCompact)
+              .constraintSize({ minHeight: Tokens.controlCompact })
+              .fontSize(Tokens.typeSize('buttonSecondary', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
               .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
               .backgroundColor(Colors.action)
               .fontColor(Colors.onAction)
@@ -438,7 +462,9 @@ export struct PersonalAgentsSheet {
             Column({ space: Tokens.spaceL }) {
               if (this.filteredSessions().length === 0) {
                 Text(tr(this.query.trim() ? 'no_results' : 'empty'))
-                  .fontSize(Tokens.typeSecondary)
+                  .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
                   .fontColor(Colors.secondary)
                   .width('100%')
                   .textAlign(TextAlign.Center)
@@ -465,7 +491,10 @@ export struct PersonalAgentsSheet {
                   Button({ type: ButtonType.Normal }) {
                     Row({ space: Tokens.spaceS }) {
                       Text(tr('personal_agents_removed').replace('{count}', String(this.hiddenSessions.length)))
-                        .fontSize(Tokens.typeSectionHeader)
+                        .fontSize(Tokens.typeSize('sectionHeader', this.isCompact))
+                        .minFontScale(Tokens.typeMinScale('sectionHeader'))
+                        .maxFontScale(Tokens.typeMaxScale('sectionHeader'))
+                        .fontFeature(Tokens.tabularNumerals)
                         .fontWeight(600)
                         .fontColor(Colors.secondary)
                         .layoutWeight(1)
@@ -518,6 +547,10 @@ export struct PersonalAgentsSheet {
     .width('100%')
     .height('100%')
     .backgroundColor(Colors.sheetBackground)
+    .onAreaChange((_old: Area, area: Area) => {
+      const w = Number(area.width);
+      if (Number.isFinite(w) && w > 0 && Math.abs(w - this.paneWidth) > 0.5) this.paneWidth = w;
+    })
     .id('personal.agents.sheet')
   }
 }

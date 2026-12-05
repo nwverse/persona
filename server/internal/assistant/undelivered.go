@@ -109,9 +109,11 @@ type keptMessage struct {
 	// WaitCompaction: the latest try was refused because the conversation was compacting its context
 	// (assistantwire.CodeConversationCompacting). A session list that shows it still compacting does not wake it;
 	// one that shows compaction ended (done, failed, or cleared) wakes it at once.
-	WaitCompaction bool   `json:"wait_compaction,omitempty"`
-	Error          string `json:"error,omitempty"`
-	SignedOut      bool   `json:"signed_out,omitempty"`
+	WaitCompaction bool `json:"wait_compaction,omitempty"`
+	// WaitBehind: never tried yet because earlier messages were already queued ahead of it (CodeUndeliveredAhead).
+	WaitBehind bool   `json:"wait_behind,omitempty"`
+	Error      string `json:"error,omitempty"`
+	SignedOut  bool   `json:"signed_out,omitempty"`
 }
 
 // inDoubt: the latest try may have gone in and nobody said to send it again, so it is only looked for (undeliveredLook).
@@ -141,8 +143,12 @@ type undeliveredBook struct {
 	sending         map[string]bool          // conversations a pass is sending into
 	revoked         map[string]bool          // credentials this manager was told were signed out
 	revocationDirty bool                     // the failed rows still need to be saved
-	wake            chan struct{}
-	start           sync.Once
+	// seen: the status each conversation with kept messages last had in its computer's session list, and whether it
+	// was compacting (by machine and conversation). A list wakes the kept messages only when it shows a change, not
+	// every time it comes (#17094); a compaction that settles while the status stays idle is a change (#18881).
+	seen  map[string]string
+	wake  chan struct{}
+	start sync.Once
 }
 
 func (s *Service) undeliveredLocked(ctx context.Context) bool {
@@ -229,7 +235,7 @@ func (s *Service) KeepUndelivered(ctx context.Context, p assistantwire.KeepUndel
 	}
 	if p.Code == assistantwire.CodeUndeliveredAhead {
 		// never tried: it goes right after the ones ahead of it, and says so
-		k.Attempts, k.NextAt, k.Error = 0, now, i18n.T(lang, "assistant-undelivered.behind")
+		k.Attempts, k.NextAt, k.WaitBehind, k.Error = 0, now, true, i18n.T(lang, "assistant-undelivered.behind")
 	}
 	if p.Code == assistantwire.CodeDeliveryUnknown {
 		// The first attempt may have typed it: only looked for, never sent again by itself (undeliveredLook), even if
@@ -271,8 +277,12 @@ func undeliveredReason(lang i18n.Lang, code string) string {
 	return i18n.T(lang, "assistant-undelivered.not_started")
 }
 
+func (k keptMessage) queued() bool {
+	return k.State == proto.UndeliveredWaiting && !k.inDoubt() && (k.WaitIdle || k.WaitCompaction || k.WaitBehind)
+}
+
 func (k keptMessage) wire() proto.UndeliveredMessage {
-	m := proto.UndeliveredMessage{ID: k.ID, Text: k.text(), Images: k.images(), At: k.At, State: k.State, Attempts: k.Attempts, Error: k.Error, DeleteOnly: k.SignedOut}
+	m := proto.UndeliveredMessage{ID: k.ID, Text: k.text(), Images: k.images(), At: k.At, State: k.State, Attempts: k.Attempts, Error: k.Error, DeleteOnly: k.SignedOut, Queued: k.queued()}
 	if k.State == proto.UndeliveredWaiting && !k.NextAt.IsZero() {
 		next := k.NextAt
 		m.NextAt = &next
@@ -466,22 +476,46 @@ func (s *Service) undeliveredLoop(ctx context.Context) {
 }
 
 // undeliveredSeen: a session list came in. A conversation with kept messages that runs again (its process is up, or
-// it works) gets them now rather than at the next backoff step.
+// it works) gets them now rather than at the next backoff step. Only a change wakes them: a computer sends its list
+// every few seconds, and a conversation that is idle all along yet refuses every try (its runtime cannot read it any
+// more) would otherwise be tried on each list instead of on the backoff steps (#17094).
 func (s *Service) undeliveredSeen(d DeviceSessions) {
 	b := &s.undelivered
 	b.mu.Lock()
 	if !b.loaded || len(b.st) == 0 {
+		clear(b.seen)
 		b.mu.Unlock()
 		return
+	}
+	if b.seen == nil {
+		b.seen = map[string]string{}
+	}
+	for key := range b.seen {
+		if _, sid, _ := strings.Cut(key, "\x00"); len(b.st[sid]) == 0 {
+			delete(b.seen, key)
+		}
 	}
 	now := time.Now().UTC()
 	woke := false
 	for _, row := range d.Sessions {
 		q := b.st[row.SessionID]
-		if len(q) == 0 || row.Status == proto.StatusOffline || row.Status == "" {
+		if len(q) == 0 {
 			continue
 		}
+		key := d.MachineID + "\x00" + row.SessionID
 		compacting := row.Compaction != nil && row.Compaction.State == proto.CompactionRunning
+		state := row.Status
+		if compacting {
+			state += "\x00compacting"
+		}
+		was, known := b.seen[key]
+		b.seen[key] = state
+		if known && was == state {
+			continue // as on the list before: the backoff decides
+		}
+		if row.Status == proto.StatusOffline || row.Status == "" {
+			continue
+		}
 		for i := range q {
 			// A try in doubt is only looked for, on its own steps (undeliveredLook).
 			// One refused while the conversation was at work waits until the list shows it settled.
@@ -703,6 +737,7 @@ func (s *Service) undeliveredSend(ctx context.Context, id string) string {
 				m.Error = undeliveredReason(i18n.Lang(m.Lang), code)
 				m.WaitIdle = code == assistantwire.CodeConversationBusy
 				m.WaitCompaction = compacting
+				m.WaitBehind = false
 				// Nothing typed: the mark is as before the try. A first try's is cleared (the next need not look
 				// first); an owner's Retry after a try in doubt still has that try to look for, and stays a Retry.
 				m.TriedAt, m.OwnerRetry = k.TriedAt, k.OwnerRetry
@@ -1004,7 +1039,7 @@ func (s *Service) undeliveredRoutes() {
 					// A new day of tries from now, sent even after a try in doubt: the owner looked and said so.
 					// The line it may have written is still looked for first.
 					m.State, m.At, m.NextAt, m.Attempts, m.OwnerRetry = proto.UndeliveredWaiting, now, now, 0, true
-					m.LookUntil, m.Looks, m.WaitIdle, m.WaitCompaction = time.Time{}, 0, false, false
+					m.LookUntil, m.Looks, m.WaitIdle, m.WaitCompaction, m.WaitBehind = time.Time{}, 0, false, false, false
 				})
 			}
 		}

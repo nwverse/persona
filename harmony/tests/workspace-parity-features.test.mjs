@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
+import { testFixture } from './support/test-resources.mjs';
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -15,6 +16,10 @@ registerHooks({
       return { url: 'wp:repo', shortCircuit: true };
     }
     if (specifier === '@kit.ArkTS') return { url: 'wp:arkts', shortCircuit: true };
+    if (specifier === '../core/DemoRichMediaFixtures') return { url: new URL('../core/DemoRichMediaFixtures.ts', context.parentURL).href, shortCircuit: true };
+    if (context.parentURL?.endsWith('.ets') && (specifier === '../core/OutboundSenders' || specifier === '../core/ClientLocale' || specifier === '../core/SupervisionFleet' || specifier === '../core/TodoScopeFilter')) {
+      return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
+    }
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.')) {
       return { url: new URL(specifier.endsWith('.ets') ? specifier : specifier + '.ets', context.parentURL).href, shortCircuit: true };
     }
@@ -81,6 +86,7 @@ const { isHubPageHidden } = await import('../entry/src/main/ets/core/HubModules.
 const { buildQuickCommandGroups } = await import('../entry/src/main/ets/core/QuickCommandPalette.ts');
 
 const { TodoWorkspace, TodoWorkspaceItem } = await import('../entry/src/main/ets/models/TodoWorkspace.ets');
+const createTodoWorkspace = testFixture(TodoWorkspace, workspace => workspace.close());
 const { DemoRepository } = await import('../entry/src/main/ets/models/DemoRepository.ets');
 
 test('TokenFormat.count matches iOS TokenUsage.swift formatting and rollover rules', () => {
@@ -238,10 +244,25 @@ test('TodoWaitText handles all wait kinds, PR blockers, overdue highlight, and s
   assert.equal(parked.kindTitle, 'Parked');
   assert.equal(parked.sourceURL, undefined, 'deduplicates sourceURL matching contact.url');
   assert.equal(parked.contact.url, 'https://example.com/msg/1');
+
+  const satNowMs = new Date(2026, 10, 28, 10, 0, 0).getTime();
+  const friSinceIso = new Date(2026, 10, 27, 16, 0, 0).toISOString();
+  const zhSince = rowSummary(
+    { kind: 'person_reply', waiting_on: 'Alex', since: friSinceIso },
+    satNowMs,
+    { sinceAt: '始于 {time}', waitingOnTarget: '等待 {target}' },
+    'zh-CN'
+  );
+  assert.equal(zhSince.timing, '始于 周五 16:00');
+  const enSince = rowSummary(
+    { kind: 'person_reply', waiting_on: 'Alex', since: friSinceIso },
+    satNowMs
+  );
+  assert.equal(enSince.timing, 'Since Fri 16:00');
 });
 
 test('TodoWorkspace decodes wait payloads and surfaces matching Done to-dos under a distinct Done section during search', () => {
-  const ws = new TodoWorkspace();
+  const ws = createTodoWorkspace();
   const openItem = new TodoWorkspaceItem({
     id: 't1',
     title: 'Ship release notes',

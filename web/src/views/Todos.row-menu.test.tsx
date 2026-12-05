@@ -27,7 +27,8 @@ vi.mock("../lib/api", async (orig) => ({
   api: (path: string, init?: unknown) => api(path, init),
 }));
 
-const { dropTodo, getState } = await import("../lib/store");
+const { dropTodo } = await import("../features/todos/todo-actions");
+const { getState } = await import("../lib/store");
 const { TodosView } = await import("./Todos");
 const { HandoverDialog } = await import("../features/todos/dialogs/lazy-dialogs");
 await HandoverDialog.preload();
@@ -104,7 +105,7 @@ describe("a to-do row's menu", () => {
     await act(async () => void row("deploy web")!.dispatchEvent(ev));
     await flush();
     expect(ev.defaultPrevented).toBe(true);
-    expect(menuItems().map((m) => m.textContent?.trim())).toEqual(["完成待办", "优先级", "截止日期", "提醒", "交给 Agent…", "删除待办…"]);
+    expect(menuItems().map((m) => m.textContent?.trim())).toEqual(["完成待办", "优先级", "截止日期", "提醒", "交给 Agent…", "选择", "删除待办…"]);
   });
 
   it("opens from the keyboard with Shift+F10 on a focused row", async () => {

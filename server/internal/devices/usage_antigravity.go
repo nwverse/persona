@@ -46,12 +46,71 @@ func antigravityAccountIdentity(a proto.UsageAccount) string {
 	return ""
 }
 
+func sameAntigravityAccountIdentity(a, b proto.UsageAccount) bool {
+	id := antigravityAccountIdentity(a)
+	return id != "" && id == antigravityAccountIdentity(b)
+}
+
+// isIdentifiedAntigravitySample reports whether a is a local Antigravity sample carrying a verified
+// account key. External gateway rows (Sources or Ref set) remain separate for per-window display reconciliation.
+func isIdentifiedAntigravitySample(a proto.UsageAccount) bool {
+	return canonicalUsageProvider(a.Provider) == antigravityUsageProvider &&
+		a.Local && a.CodexAccountKey != "" && len(a.Sources) == 0 && a.Ref == ""
+}
+
+// isFailedEmptyAntigravitySample reports an error reading with no live windows so it cannot displace
+// an older healthy windowed reading for the same account.
+func isFailedEmptyAntigravitySample(a proto.UsageAccount) bool {
+	return a.Problem != "" && len(a.Windows) == 0
+}
+
+// antigravitySampleBefore orders Antigravity samples within one merged account deterministically:
+// non-failed-empty readings first, then newest SampledAt, verified account key, explicit signed-in identity,
+// known plan, window count, and source tie-breakers so merged readings never depend on machine map order.
+func antigravitySampleBefore(a, b proto.UsageAccount) bool {
+	if failA, failB := isFailedEmptyAntigravitySample(a), isFailedEmptyAntigravitySample(b); failA != failB {
+		return !failA
+	}
+	if !a.SampledAt.Equal(b.SampledAt) {
+		return a.SampledAt.After(b.SampledAt)
+	}
+	if hasA, hasB := a.CodexAccountKey != "", b.CodexAccountKey != ""; hasA != hasB {
+		return hasA
+	}
+	if hasA, hasB := antigravityAccountIdentity(a) != "", antigravityAccountIdentity(b) != ""; hasA != hasB {
+		return hasA
+	}
+	if hasA, hasB := a.Plan != "", b.Plan != ""; hasA != hasB {
+		return hasA
+	}
+	if len(a.Windows) != len(b.Windows) {
+		return len(a.Windows) > len(b.Windows)
+	}
+	if a.Origin != b.Origin {
+		return a.Origin < b.Origin
+	}
+	if a.Provider != b.Provider {
+		return a.Provider < b.Provider
+	}
+	if a.Name != b.Name {
+		return a.Name < b.Name
+	}
+	if a.Plan != b.Plan {
+		return a.Plan < b.Plan
+	}
+	return slices.Compare(a.Machines, b.Machines) < 0
+}
+
 // sameProviderAccountConflict reports whether two samples of the same provider carry distinct explicit account
-// identities (either distinct cryptographic node AccountKeys, or distinct signed-in Antigravity emails/names of the
-// same kind). An unnamed/generic sample never conflicts here so rolling upgrades and generic external pools still reconcile.
+// identities (distinct cryptographic node AccountKeys, distinct emails a local collector reported, or distinct
+// signed-in Antigravity emails/names of the same kind). An unnamed/generic sample never conflicts here so rolling
+// upgrades and generic external pools still reconcile.
 func sameProviderAccountConflict(a, b proto.UsageAccount) bool {
 	if a.CodexAccountKey != "" && b.CodexAccountKey != "" && a.CodexAccountKey != b.CodexAccountKey {
 		return true
+	}
+	if ea, eb := usageDetailsEmail(a), usageDetailsEmail(b); ea != "" && eb != "" && ea != eb {
+		return true // two accounts a local collector named, even with a reset second in common
 	}
 	idA, idB := antigravityAccountIdentity(a), antigravityAccountIdentity(b)
 	if idA == "" || idB == "" || idA == idB {
@@ -267,6 +326,7 @@ func reconcileAntigravityUsage(accounts []proto.UsageAccount, now time.Time) []p
 				remote.Windows = slices.Clone(remote.Windows)
 			}
 			remote.Machines = uniqueSorted(slices.Concat(remote.Machines, a.Machines))
+			remote.MachineIDs = uniqueSortedMachineIDs(slices.Concat(remote.MachineIDs, a.MachineIDs))
 			if to.window < 0 {
 				remote.Windows = append(remote.Windows, w)
 			} else if reading.preferredTo(usageAccountReading(accounts[to.account], now)) {

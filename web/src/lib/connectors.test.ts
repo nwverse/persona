@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   canSendStep, chatHeadline, connectorBrand, connectorOpenTitle, connectorState, connectorSummary, connectorTone, deletedLine, feedsFooter, fieldInput, githubInboxFooter, githubMachineLine,
-  githubOptions, githubScopeAdvice, deleteIMessageData, imessageAIFooter, setIMessageAI, isPolledStep, isStarting, labelColor, listConnectors, logoutMessage, mediaLine, mergeNewest, mergeOlder, mutableRepo,
-  otherConnectors, reachMessage, setGitHubAuth, signInFooter, signsInHere, startsGroup, stepView, storesData, switchFooter, switchLabel, undescribed,
+  githubOptions, githubScopeAdvice, deleteIMessageData, imessageAIFooter, setIMessageAI, isPolledStep, isSignedIn, isStarting, labelColor, listConnectors, logoutMessage, mediaLine, mergeNewest, mergeOlder, mutableRepo,
+  otherConnectors, reachMessage, setGitHubAuth, signInFooter, signsInHere, needsSignIn, startsGroup, stepView, storesData, switchFooter, switchLabel, undescribed,
   type HubConnector, type ThreadMessage, type ThreadPage,
 } from "./connectors";
-import { connectorHasAccountAuth, connectorViaLabel, showConnectorHubSideNote } from "../views/settings/HubConnector";
+import { connectorHasAccountAuth, connectorViaLabel, showConnectorHubSideNote } from "../views/settings/integrations/ConnectorControls";
 
 const conn = (status: string, extra: Partial<HubConnector> = {}): HubConnector => ({ id: "github", name: "GitHub", status, ...extra });
 
@@ -35,6 +35,28 @@ describe("连接器的状态", () => {
     expect(undescribed(conn("ok"))).toBe(false); // an older hub without capabilities
     expect(isStarting(conn("error", { capabilities: [], enabled: true }))).toBe(true);
     expect(isStarting(conn("disabled", { capabilities: [], enabled: false }))).toBe(false);
+  });
+
+  it("surfaces the sign-in flow for a login connector whose ok payload contradicts a signed-out error (#20212)", () => {
+    // lark-bridge with a secondary host integration reports status "ok" while its chat login is expired and puts
+    // the not-signed-in sentence in error plus a guide; account is empty. The plain status gate hid SignInSteps.
+    const contradictory = conn("ok", {
+      id: "lark-bridge", name: "Lark Bridge", capabilities: ["status", "login"],
+      account: "", error: "还没登录飞书", guide: ["在主机上运行 lark-cli login"],
+    });
+    expect(isSignedIn(contradictory)).toBe(true); // protocol status is still ok
+    expect(needsSignIn(contradictory)).toBe(true);
+    // A healthy logged-in login connector (account present) needs no sign-in.
+    const healthy = conn("ok", { id: "github", name: "GitHub", capabilities: ["status", "login"], account: "alice" });
+    expect(needsSignIn(healthy)).toBe(false);
+    // An ok login connector without account/error/guide (older hub, status-only) keeps the old behaviour.
+    const legacy = conn("ok", { id: "legacy", name: "Legacy", capabilities: ["status", "login"] });
+    expect(needsSignIn(legacy)).toBe(false);
+    // A non-login connector with an error/guide is not offered the interactive sign-in flow.
+    const noLoginCap = conn("ok", { id: "catalog", name: "Catalog", capabilities: ["status", "tools"], error: "x", guide: ["g"] });
+    expect(needsSignIn(noLoginCap)).toBe(false);
+    // The ordinary not_signed_in status already needs sign-in regardless of the contradiction heuristic.
+    expect(needsSignIn(conn("not_signed_in", { capabilities: ["login"] }))).toBe(true);
   });
 
   it("leaves mail and Feishu to their own groups", () => {

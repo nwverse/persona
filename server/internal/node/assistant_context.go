@@ -87,10 +87,11 @@ var rowIDs = map[string]func(row string) string{
 	"- 飞书未读会话":       rowLabel,
 }
 
-// rowTodoID is the id a task's row gives after its title: "（todo_1）：" or "（todo_1，链接 …）：".
-var rowTodoID = lazyre.New(`（(todo_[0-9A-Za-z_]+)(?:，链接 [^）]*)?）：`)
+// rowTodoID reads the task ID after its title. The source conversation can contain its own full-width parentheses.
+var rowTodoID = lazyre.New(`（(todo_[0-9A-Za-z_]+)(?:，链接 [^）\r\n]*)?(?:，来源对话：[^\r\n]*)?）：`)
 
 func rowTodo(row string) string {
+	row, _, _ = strings.Cut(row, "\n")
 	if m := rowTodoID.FindStringSubmatch(row); m != nil {
 		return m[1]
 	}
@@ -389,6 +390,14 @@ func (n *Node) turnContext(id string, c contextAnswer) (block string, commit fun
 		if len(c.Receipts) > 0 {
 			n.ackViewErrors(id, c.Receipts)
 		}
+		if c.Revision > 0 {
+			n.mu.Lock()
+			if n.ctxRev == nil {
+				n.ctxRev = map[string]int64{}
+			}
+			n.ctxRev[id] = c.Revision
+			n.mu.Unlock()
+		}
 		if !snapshot {
 			return
 		}
@@ -407,6 +416,20 @@ func (n *Node) turnContext(id string, c contextAnswer) (block string, commit fun
 		}
 		n.mu.Unlock()
 	}
+}
+
+// contextOlder says whether answer was read by the hub before the snapshot the last message to conversation id carried.
+// Sends to one conversation overlap (each asks for its context before it waits for the conversation's turn), so the
+// answer for the one that goes second can be the one read first: sent as it is, it would bring back what the first
+// already took away (a notification aged out of the recently notified line) and the next message would remove it
+// again. The caller asks the hub once more instead, which the hub numbers later than anything it answered before.
+func (n *Node) contextOlder(id string, answer contextAnswer) bool {
+	if answer.Revision <= 0 {
+		return false
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return answer.Revision < n.ctxRev[id]
 }
 
 // contextCompacted forgets what conversation id has seen: its old blocks were summarized away.
@@ -467,6 +490,7 @@ type contextAnswer struct {
 	Recovery            string          `json:"recovery,omitempty"`
 	CompactInstructions string          `json:"compact_instructions,omitempty"`
 	Text                string          `json:"text"`
+	Revision            int64           `json:"revision,omitempty"` // the hub's order of its snapshots (assistantwire.ContextResult)
 	ViewErrors          string          `json:"view_errors"`
 	Receipts            json.RawMessage `json:"view_error_receipts"`
 }

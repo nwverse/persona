@@ -1,11 +1,21 @@
+import type { TodoGoalReview } from "./criterion-evidence-wire";
 import { formatDate, t } from "../i18n";
 import { currentHeaders, noteItemManager, stampedHeaders } from "./manager-choice";
 import { acceptanceStands, decisionDismissed, linkedParkInteraction, linkedParkOwnerAsk, parkInteractionID, reviewState, type Supervision } from "./supervision";
 import type { LineageStep, TaskBrief } from "./brief";
-import type { RuleSuggestion } from "./rule-suggestion";
-import type { TodoWait } from "./todo-wait-wire";
+import type { TodoPrimaryWait, TodoWait } from "./todo-wait-wire";
 import type { TodoSummary } from "./todo-view-wire";
-import { api, ApiError, enc } from "./api";
+import type {
+  RepoGate as TodoRepoGate,
+  TodoActiveBlocker,
+  TodoBoardItemType,
+  TodoChildSummary,
+  TodoDecisionAsk,
+  TodoDecisionOption,
+  TodoWriteDelta,
+} from "./todo-board-wire";
+import { api, ApiError, credentialOwner, enc } from "./api";
+import { acceptTodoWrite } from "./store";
 import { parseAPIError, retryable, unrecoverableError } from "./api-errors";
 import { activityOf, stateOf } from "./format";
 import { foldedState } from "./child-sessions";
@@ -41,6 +51,23 @@ export interface TodoSpace {
 }
 
 export type TodoResponsibleKind = "session" | "person";
+
+export type {
+  RepoGate as TodoRepoGate,
+  TodoActiveBlocker,
+  TodoBoardItemType,
+  TodoBoardCounts,
+  TodoBoardDirectionCounts,
+  TodoBoardDirectionGroup,
+  TodoBoardEntry,
+  TodoBoardProjection,
+  TodoBoardSectionKey,
+  TodoBoardSidebarNode,
+  TodoBoardStatusGroup,
+  TodoChildSummary,
+  TodoDecisionGroup,
+  TodoDecisionGroupsResponse,
+} from "./todo-board-wire";
 
 /** A responsible party that is not a Persona-started agent (#12712). */
 export interface TodoResponsible {
@@ -92,136 +119,31 @@ export interface TodoCreateOptions {
 /** What the hub last read of a PR on GitHub (pr_status.go). */
 export interface PRFacts { url: string; title?: string; head_oid?: string; state: "open" | "merged" | "closed"; draft: boolean; review: "required" | "approved" | "changes_requested" | "pending"; checks: "failure" | "pending" | "success" | "none"; conflicts: boolean; checked_at: string }
 
-/** Server-computed weakest-link ("barrel rule") Target Repo delivery gate summary under todos_v2 (#15699). */
-export interface TodoRepoGate {
-  state:
-    | "blocked_ci"
-    | "blocked_conflict"
-    | "blocked_changes"
-    | "awaiting_review"
-    | "checks_pending"
-    | "missing_pr"
-    | "ready"
-    | "reference_only"
-    | (string & {});
-  target_count: number;
-  ready_count: number;
-  reference_count: number;
-  blocking_repo?: string;
-  blocking_pr?: string;
+export interface TaskResultReport {
+  id: string;
+  state: "waiting" | "sending" | "delivered" | "retryable" | "unconfirmed";
+  conversation?: string;
+  can_send?: boolean;
   reason?: string;
 }
 
-/** Active persistent blocker edge projected on a to-do under todos_v2 (#16135, #16138). */
-export interface TodoActiveBlocker {
-  id: string;
-  kind: string;
-  target_ref: string;
-  /** Optional server-resolved human-readable title for internal todo blockers. */
-  target_title?: string;
-  state: string;
-  attempts?: number;
-}
-
-/** Server-computed read-only direct child progress summary on parent goals under todos_v2 (#16432). */
-export interface TodoChildSummary {
-  total: number;
-  open: number;
-  needs_you: number;
-  working: number;
-  done: number;
-}
-
-/** Server-owned board projection section keys returned under todos_v2 (#15774, #15800). */
-export type TodoBoardSectionKey =
-  | "needs_you"
-  | "can_wait"
-  | "in_progress"
-  | "pending_review"
-  | "waiting"
-  | "todo"
-  | "someday"
-  | "done"
-  | "cancelled"
-  | (string & {});
-
-/** One top-level entry in a server-computed status group, with optional folded/surfaced child IDs (#15774). */
-export interface TodoBoardEntry {
-  todo_id: string;
-  folded_child_ids?: string[];
-  surfaced_child_ids?: string[];
-  folded_count?: number;
-  child_summary?: TodoChildSummary;
-}
-
-/** One server-computed status group in `board.status_groups` (#15774). */
-export interface TodoBoardStatusGroup {
-  key: TodoBoardSectionKey;
-  total_count: number;
-  visible_count: number;
-  entries: TodoBoardEntry[];
-}
-
-/** Per-direction counts in `board.direction_groups` (#15774). */
-export interface TodoBoardDirectionCounts {
-  needs_you: number;
-  in_progress: number;
-  pending_review: number;
-  waiting: number;
-  done: number;
-  total: number;
-}
-
-/** One server-computed direction group in `board.direction_groups` (#15774). */
-export interface TodoBoardDirectionGroup {
-  direction_id: string;
-  label?: string;
-  counts: TodoBoardDirectionCounts;
-  todo_ids: string[];
-}
-
-/** One node in the server-computed By-to-do sidebar tree (`board.sidebar_tree`, #15774). */
-export interface TodoBoardSidebarNode {
-  todo_id: string;
-  section: TodoBoardSectionKey;
-  item_type: "personal" | "task" | (string & {});
-  direction_id?: string;
-  child_ids?: string[];
-  surfaced_child_ids?: string[];
-  folded_count: number;
-  needs_you_count: number;
-  active_count: number;
-  child_summary?: TodoChildSummary;
-}
-
-/** Global section and open totals in `board.counts` (#15774). */
-export interface TodoBoardCounts {
-  needs_you: number;
-  can_wait?: number;
-  in_progress: number;
-  pending_review: number;
-  waiting: number;
-  todo?: number;
-  someday: number;
-  done: number;
-  cancelled?: number;
-  open_total: number;
-}
-
-/** Complete server-owned board projection tree returned by GET /api/v1/todos under todos_v2=true (#15774, #15800). */
-export interface TodoBoardProjection {
-  status_groups: TodoBoardStatusGroup[];
-  direction_groups: TodoBoardDirectionGroup[];
-  sidebar_tree: TodoBoardSidebarNode[];
-  counts: TodoBoardCounts;
-}
-
 export interface Todo {
+  start_waiting?: boolean;
+  /** Server-classified goal review; null clears it after a formal scope change. Older hubs omit it. */
+  goal_review?: TodoGoalReview | null;
+  category_id?: string;
+  category_source?: "auto_rule" | "auto_ai" | "manual";
+  /** The current Agent result's reporting status, supplied by the hub. */
+  result_report?: TaskResultReport;
   /** Hub projection on list and detail reads. Older hubs omit it. */
   wait?: TodoWait | null;
+  /** The manager-selected wait with its exact target identity. */
+  primary_wait?: TodoPrimaryWait;
   id: string;
   title: string;
   notes?: string;
+  /** First nonblank line on the list projection. */
+  notes_preview?: string;
   /** The manager that owns this to-do on a multi-manager hub. */
   manager?: string;
   /** When it is due (#1683, docs/assistant/todos.md "Due date, reminder, priority"): a moment, or a day ("YYYY-MM-DD",
@@ -266,7 +188,7 @@ export interface Todo {
   /** Additive audience metadata (#14619): "human" (personal to-do), "autonomous" (agent task), or unset for legacy rows. */
   audience?: string;
   /** Server-derived item classification (#15758): "personal" or "task"; unset on older hubs. */
-  item_type?: "personal" | "task" | (string & {});
+  item_type?: TodoBoardItemType;
   /** "auto" when the hub marked the task done because its work was judged finished, with why (docs/assistant/todos.md "Automatic completion"). */
   done_by?: string;
   done_reason?: string;
@@ -335,6 +257,28 @@ export interface Todo {
   child_summary?: TodoChildSummary;
 }
 
+/** The Web's two item types, including explicit aliases accepted on reads. */
+export function explicitTodoItemType(itemType: Todo["item_type"]): "personal" | "task" | undefined {
+  switch (itemType) {
+    case "personal":
+    case "quick":
+    case "concern":
+      return "personal";
+    case "task":
+    case "goal":
+      return "task";
+  }
+}
+
+/** The hub's item type wins, followed by its audience and the task fields sent by older hubs. */
+export function isAgentTask(todo: Pick<Todo, "item_type" | "audience" | "agents" | "supervision" | "origin" | "plan_id" | "brief" | "start_error">): boolean {
+  const explicit = explicitTodoItemType(todo.item_type);
+  if (explicit) return explicit === "task";
+  if (todo.audience === "autonomous") return true;
+  if (todo.audience === "human") return false;
+  return Boolean(todo.agents?.length || todo.supervision || todo.origin || todo.plan_id || todo.brief || todo.start_error);
+}
+
 /** Whether this closed to-do was cancelled, including the legacy supervision-only representation. */
 export function isCancelled(todo: Pick<Todo, "cancelled_at" | "done_at" | "done_by" | "supervision">): boolean {
   return Boolean(todo.cancelled_at) || todo.done_by === "cancelled" || (todo.done_by === "review" && reviewState(todo) === "cancelled");
@@ -359,51 +303,9 @@ export function orphanedLine(todo: Pick<Todo, "orphaned" | "done_at">): { lead: 
  * supervisor recommends when it has one). `verdict` is the line its Lark card says, in the request's language;
  * `asked_at` is the round, which POST /todos/{id}/accept takes back (an earlier round's is 409).
  */
-export interface TodoAsk {
+export interface TodoAsk extends TodoDecisionAsk {
   /** An expired ask_user's original form. Answer it on the to-do, not its expired interaction. */
   questions?: Question[];
-  outcome?: "done" | "cannot" | "decide" | string;
-  verdict: string;
-  summary?: string;
-  recommend?: string;
-  /** Direct evidence/PR/MR URL when present and not merely the to-do's own page (#14659). */
-  link?: string;
-  asked_at: string;
-  /** An owner-only terminal action on this task. Older decision cards can still name it as an option. */
-  resume_terminal?: { machine_id: string; session_id: string };
-  terminal_option?: string;
-  /** A decision's own fields (#3804), absent from an older hub and from an ask that is no decision: what is to be
-   *  decided in one sentence, why only the owner can, the options (2 to 4, the recommended one first) with what each
-   *  leads to, and what waiting costs. */
-  question?: string;
-  why_owner?: "irreversible" | "visible_to_others" | "priority" | "acceptance" | "only_owner_knows" | string;
-  options?: AskOption[];
-  cost_of_waiting?: string;
-  /** Where the task came from and where it stands, as one line the hub wrote in the request's language; `from` and
-   *  `stands` are its parts. */
-  background?: string;
-  from?: { conversation?: string; title?: string; main?: boolean; at?: string; message?: string; by_assistant?: boolean; started_by?: string };
-  stands?: string;
-  /** `default` "taken": the recommendation is taken at `deadline` when nobody answers; "never": it never is. */
-  deadline?: string;
-  default?: "taken" | "never" | string;
-  /** The fixed answers besides the options: the owner cannot answer this as asked (lib/feed `acceptBrief`). */
-  responses?: string[];
-  /** The fixed answer already given while the decision still waits (`explain_first`: Persona is to ask again with the
-   *  background; the options stay answerable meanwhile). */
-  response?: string;
-  /** `true` while a decision that can wait is held for the next briefing: nothing was pushed for it (#4930, #5803;
-   *  views/assistant/BriefingMark). Absent otherwise, and from an older hub. */
-  for_briefing?: boolean;
-  /** The rule the hub suggests once the owner gave this go-ahead for this directory three times (#4929,
-   *  lib/rule-suggestion.ts). Absent otherwise. */
-  suggestion?: RuleSuggestion;
-}
-
-/** One option of a decision: its label, which is the answer, and what choosing it leads to. */
-export interface AskOption {
-  label: string;
-  leads_to?: string;
 }
 
 /** The fixed answers of a decision the web app knows (`TodoAsk.responses`); views/assistant/DecisionRow lists them. */
@@ -411,7 +313,7 @@ export type AskResponse = "decide_yourself" | "not_what_i_asked" | "explain_firs
 
 /** The options of a decision that can be answered on its row: a decision with at least two of them, each with a label.
  *  None for any other ask, which keeps its one button (askTake). */
-export function askOptions(ask: TodoAsk): AskOption[] {
+export function askOptions(ask: TodoAsk): TodoDecisionOption[] {
   if (ask.outcome !== "decide" || !Array.isArray(ask.options)) return [];
   const list = ask.options.filter((o) => o && typeof o.label === "string" && o.label.trim());
   return list.length >= 2 ? list : [];
@@ -503,7 +405,7 @@ export function heldForSupervisor(todo: Todo): boolean {
   return heldDelivery(todo)?.unblock === "supervisor";
 }
 
-export type TodoStatus = "done" | "needs_you" | "interrupted" | "usage_limit" | "unread" | "working" | "waiting" | "follow_up" | "not_started" | "failed";
+export type TodoStatus = "done" | "needs_you" | "interrupted" | "usage_limit" | "unread" | "working" | "waiting" | "follow_up" | "not_started" | "queued" | "failed";
 
 /** Where a status sorts, as the task board orders its sections (lib/task-board.ts): what the user must act on first —
  *  Needs you, Awaiting review (rank 2, see todoRank), Failed to start — then Working, Finished, Stopped, Done (#4896). */
@@ -514,14 +416,15 @@ export const TODO_STATUS_RANK: Record<TodoStatus, number> = {
   failed: 3,
   working: 4,
   waiting: 4.5, // under way like Working, its agent between rounds (#3274)
+  queued: 4.75,
   not_started: 5,
   unread: 6,
   follow_up: 7,
   done: 8,
 };
 
-/** A status's tone. `attention` is the accessible amber for items that need the owner (`needs_you` and owner waits
- *  in lib/todo-wait-reason.ts todoLook, #11090). */
+/** A status's tone. `attention` is the cross-client Needs-you blue for items that need the owner (`needs_you` and owner
+ *  waits in lib/todo-wait-reason.ts todoLook, #11090). */
 export type TodoTone = "red" | "green" | "amber" | "idle" | "off" | "attention";
 
 /** The text color of a status's tone (TODO_STATUS_INFO, todoLook), as the Tasks page and the overview draw it. */
@@ -531,7 +434,7 @@ export const TODO_TONE_CLASS: Record<TodoTone, string> = {
   amber: "text-orange",
   idle: "text-ink-3",
   off: "text-ink-3",
-  attention: "text-attention",
+  attention: "text-status-needs-ink",
 };
 
 /** A task that waits for the user's review while nothing of it runs or asks, so it is the user's rather than just stopped
@@ -560,6 +463,7 @@ export const TODO_STATUS_INFO: Record<TodoStatus, { label: string; tone: TodoTon
   waiting: { label: waitName("unknown"), tone: "idle" },
   follow_up: { label: stateName("follow_up"), tone: "idle" },
   not_started: { label: stateName("not_started"), tone: "off" },
+  queued: { label: stateName("queued"), tone: "idle" },
   failed: { label: stateName("failed"), tone: "red" },
 };
 
@@ -697,7 +601,7 @@ export function todoStatusLabel(todo: Todo, status: TodoStatus, now = Date.now()
   if (isCancelled(todo)) return t("lib-todos.review_cancelled");
   if (!todo.done_at && todo.supervision?.state === "user_check") return t("assistant-tasks.review_user_check");
   if (acceptedAtRest(todo, status)) return t("lib-todos.review_done");
-  if (waitsForOwner(todo)) return t("work-entry.pending");
+  if (waitsForOwner(todo)) return stateName("needs_you");
   if (awaitsReview(todo, status)) return t("assistant-tasks.review_pending");
   if (status === "done" && isReviewDone(todo)) return todo.supervision?.state === "cancelled" ? t("lib-todos.review_cancelled") : t("lib-todos.review_done");
   if (!todo.done_at && todo.wait != null && (status === "not_started" || status === "follow_up")) {
@@ -807,8 +711,16 @@ export function todoStatus(todo: Todo, lookup?: SessionLookup): TodoStatus {
   if (linked) return "needs_you";
   // With no pending-card list, use the manager's view; a supplied list, including an empty one after resolution, wins.
   if (linkedID && !lookup?.interaction && ownerAsk) return "needs_you";
+  if (todo.view?.reason === "queued") return "queued";
   const active = (todo.agents ?? []).filter((a) => !a.released_at);
-  if (active.length === 0) return responsibleOf(todo) ? "follow_up" : "not_started";
+  if (active.length === 0) {
+    if (todo.child_summary && todo.child_summary.working > 0) return "working";
+    if (todo.view?.section === "working" && todo.view.reason !== "starting") return "working";
+    if (todo.view?.steps && todo.view.steps.total > 0) {
+      if (todo.view.section === "waiting" || todo.view.phase === "waiting") return "waiting";
+    }
+    return responsibleOf(todo) ? "follow_up" : "not_started";
+  }
 
   let hasSupervisorWork = false;
   let hasInterrupted = false;
@@ -857,6 +769,18 @@ export function todoStatus(todo: Todo, lookup?: SessionLookup): TodoStatus {
   return "follow_up";
 }
 
+/** Active status rolled up from open direct `part_of` children when a parent to-do has no direct agents yet. */
+export function activeSubtaskStatus(parentId: string, todos: readonly Todo[], lookup?: SessionLookup): "working" | "waiting" | undefined {
+  let rolled: "working" | "waiting" | undefined;
+  for (const child of todos) {
+    if (child.part_of !== parentId || child.id === parentId || child.done_at || isCancelled(child) || child.id.startsWith("todo_od_")) continue;
+    const st = todoStatus(child, lookup);
+    if (st === "working") return "working";
+    if (st === "waiting") rolled = "waiting";
+  }
+  return rolled;
+}
+
 /** The agent ended its turn, yet something brings it back, so its task waits rather than stopped (#3274; the hub's
  *  agentWaits): only its background commands, subagents, Monitors or workflows run and will report back
  *  (background_working), or the hub waits out another agent, a deploy / CI / a time, or a moment's model failure
@@ -880,9 +804,10 @@ export function waitingLine(todo: Todo, lookup?: SessionLookup): string | undefi
   return undefined;
 }
 
-/** The agent stopped on a model API error (the hub's turn_error): cut off, not finished (#1516). */
+/** The agent stopped on a model API error (the hub's turn_error): cut off, not finished (#1516).
+ *  A deferred work-card decision settles that turn's failure for the owner. */
 export function interruptedAgent(s?: Session): boolean {
-  if (!s?.turn_error || usageLimitAgent(s)) return false;
+  if (!s?.turn_error || s.work?.deferred || usageLimitAgent(s)) return false;
   const st = activityOf(s);
   return st === "unread" || st === "idle";
 }
@@ -1146,57 +1071,6 @@ export interface TodoDecision {
   phase_completed_at?: string;
 }
 
-/** How a to-do's Decisions list is shown (#6447, docs/assistant/todos.md "Decision records"): the first few, the
- *  default each time a to-do opens; every one; or none, folded under its title. */
-export type DecisionsView = "first" | "all" | "folded";
-/** How many decisions the list shows before Show all. */
-export const DECISIONS_FIRST = 5;
-
-/** What `view` shows of `list` (the current decisions, or the full history), in its order. */
-export function shownDecisions<T>(list: readonly T[], view: DecisionsView): T[] {
-  if (view === "folded") return [];
-  return view === "first" ? list.slice(0, DECISIONS_FIRST) : [...list];
-}
-
-/** The decisions d may be marked as replacing: earlier ones (list order) that are in effect, not d itself. */
-export function supersedeCandidates(d: TodoDecision, all: TodoDecision[]): TodoDecision[] {
-  const at = all.findIndex((x) => x.id === d.id);
-  return all.slice(0, Math.max(at, 0)).filter((x) => !x.superseded_by && x.id !== d.supersedes_id);
-}
-
-/** Every decision of a todo, oldest first, superseded ones included (`superseded_by` set). */
-export async function fetchTodoDecisions(todoId: string): Promise<TodoDecision[]> {
-  const r = await api<{ decisions: TodoDecision[] }>(`/todos/${enc(todoId)}/decisions?all=1`);
-  return r.decisions ?? [];
-}
-
-export async function addTodoDecision(
-  todoId: string,
-  d: { question: string; choice: string; reason?: string; supersedes_id?: string },
-): Promise<TodoDecision> {
-  const r = await api<{ decision: TodoDecision }>(`/todos/${enc(todoId)}/decisions`, {
-    method: "POST",
-    json: { question: d.question.trim(), choice: d.choice.trim(), reason: d.reason?.trim() || undefined, supersedes_id: d.supersedes_id || undefined },
-  });
-  return r.decision;
-}
-
-export function reportConcern(todoId: string, report: string): Promise<{ todo: Todo; closed: boolean }> {
-  return api(`/todos/${enc(todoId)}/decisions`, {
-    method: "POST",
-    json: { source: "reported", choice: report.trim() },
-  });
-}
-
-/** Marks decision `id` as replacing the earlier `supersedesId` ("" undoes it). */
-export async function setDecisionSupersedes(todoId: string, id: string, supersedesId: string): Promise<TodoDecision> {
-  const r = await api<{ decision: TodoDecision }>(`/todos/${enc(todoId)}/decisions/${enc(id)}`, {
-    method: "PATCH",
-    json: { supersedes_id: supersedesId },
-  });
-  return r.decision;
-}
-
 /** One explicit item sent to POST /api/v1/todos/decisions/batch (#15698). */
 export interface TodoDecisionBatchItem {
   todo_id: string;
@@ -1219,55 +1093,6 @@ export interface TodoDecisionBatchResponse {
   results: TodoDecisionBatchResult[];
   succeeded: number;
   failed: number;
-}
-
-/** Submit explicit per-item options or custom replies for multiple pending decisions in one request (#15698). */
-export async function submitTodoDecisionsBatch(
-  items: readonly TodoDecisionBatchItem[],
-): Promise<TodoDecisionBatchResponse> {
-  const res = await api<TodoDecisionBatchResponse>("/todos/decisions/batch", {
-    method: "POST",
-    headers: currentHeaders(),
-    json: { items },
-  });
-  const results = Array.isArray(res?.results) ? res.results : [];
-  return {
-    results,
-    succeeded: typeof res?.succeeded === "number" ? res.succeeded : results.filter((r) => r.ok).length,
-    failed: typeof res?.failed === "number" ? res.failed : results.filter((r) => !r.ok).length,
-  };
-}
-
-/** One same-cause pending decision cluster returned by GET /api/v1/todos/decisions/groups (#16433). */
-export interface TodoDecisionGroup {
-  key: string;
-  cause_kind: string;
-  label: string;
-  url?: string;
-  todo_ids: string[];
-  count: number;
-}
-
-/** Response returned by GET /api/v1/todos/decisions/groups (#16433). */
-export interface TodoDecisionGroupsResponse {
-  groups: TodoDecisionGroup[];
-  total_pending: number;
-}
-
-/** Fetch server-computed same-cause decision groups; only call when todos_v2 === true (#16433). */
-export async function fetchTodoDecisionGroups(signal?: AbortSignal): Promise<TodoDecisionGroupsResponse> {
-  const res = await api<TodoDecisionGroupsResponse>("/todos/decisions/groups", {
-    headers: currentHeaders(),
-    signal,
-  });
-  const groups = Array.isArray(res?.groups) ? res.groups : [];
-  return {
-    groups,
-    total_pending:
-      typeof res?.total_pending === "number"
-        ? res.total_pending
-        : groups.reduce((acc, g) => acc + (g.count || g.todo_ids?.length || 0), 0),
-  };
 }
 
 /** One queued PR entry in GET /api/v1/todos/mergetrain (#16432, #16433). */
@@ -1334,21 +1159,6 @@ export interface TodoCausalTraceResponse {
   title: string;
   events: TodoCausalTraceEvent[];
   count: number;
-}
-
-/** Fetch on-demand read-only causal audit trace for a to-do; only call when todos_v2 === true (#16433). */
-export async function fetchTodoCausalTrace(id: string, signal?: AbortSignal): Promise<TodoCausalTraceResponse> {
-  const res = await api<TodoCausalTraceResponse>(`/todos/${enc(id)}/trace`, {
-    headers: currentHeaders(),
-    signal,
-  });
-  const events = Array.isArray(res?.events) ? res.events : [];
-  return {
-    todo_id: typeof res?.todo_id === "string" ? res.todo_id : id,
-    title: typeof res?.title === "string" ? res.title : "",
-    events,
-    count: typeof res?.count === "number" ? res.count : events.length,
-  };
 }
 
 // ── API helpers ──────────────────────────────────────────────
@@ -1419,44 +1229,39 @@ export interface TodoPatch {
   item_type?: "personal" | "task";
 }
 
+export function confirmedTodoWrite<T extends TodoWriteDelta & { todo?: Todo }>(reply: T, owner: string, manager?: string): T["todo"] {
+  const applied = reply && owner === credentialOwner() && acceptTodoWrite(reply, manager);
+  const summary = applied && reply.summary;
+  return reply?.todo && summary
+    ? { ...reply.todo, view: summary.view, primary_wait: summary.primary_wait, wait: summary.primary_wait }
+    : reply?.todo;
+}
+
 export async function updateTodo(id: string, patch: TodoPatch, manager?: string): Promise<Todo> {
-  const r = await api<{ todo: Todo }>(`/todos/${enc(id)}`, {
+  const owner = credentialOwner();
+  const r = await api<TodoWriteDelta & { todo: Todo }>(`/todos/${enc(id)}`, {
     method: "PATCH",
     ...(manager && { headers: stampedHeaders(manager) }),
     json: patch,
   });
-  return r.todo;
+  return confirmedTodoWrite(r, owner, manager);
 }
 
 /** Clears `seen_at` and persists server-side `AutoSeenUndone` anti-rebound protection (#14658, #16100). */
-export async function unseeTodo(id: string): Promise<Todo | undefined> {
-  const r = await api<{ todo?: Todo }>(`/todos/${enc(id)}/seen`, {
+export async function unseeTodo(id: string, manager?: string): Promise<Todo | undefined> {
+  const owner = credentialOwner();
+  const r = await api<TodoWriteDelta & { todo?: Todo }>(`/todos/${enc(id)}/seen`, {
     method: "DELETE",
-    headers: currentHeaders(),
+    headers: manager ? stampedHeaders(manager) : currentHeaders(),
   });
-  return r?.todo;
-}
-
-/** Adds an external PR blocker edge to an open to-do under todos_v2 (#16198, #16199). */
-export async function addTodoExternalPRBlocker(id: string, targetRef: string): Promise<TodoActiveBlocker> {
-  const r = await api<{ blocker: TodoActiveBlocker }>(`/todos/${enc(id)}/blockers`, {
-    method: "POST",
-    headers: currentHeaders(),
-    json: { kind: "external_pr", target_ref: targetRef.trim() },
-  });
-  return r.blocker;
-}
-
-/** Cancels an active blocker edge on a to-do under todos_v2 (#16198, #16199). */
-export async function cancelTodoBlocker(id: string, blockerId: string): Promise<void> {
-  await api<{ ok?: boolean }>(`/todos/${enc(id)}/blockers/${enc(blockerId)}`, {
-    method: "DELETE",
-    headers: currentHeaders(),
-  });
+  return confirmedTodoWrite(r, owner, manager);
 }
 
 export async function deleteTodo(id: string, manager?: string): Promise<void> {
-  await api(`/todos/${enc(id)}`, { method: "DELETE", ...(manager && { headers: stampedHeaders(manager) }) });
+  const owner = credentialOwner();
+  const reply = await api<TodoWriteDelta & { ok: boolean }>(`/todos/${enc(id)}`, { method: "DELETE", ...(manager && { headers: stampedHeaders(manager) }) });
+  if (owner !== credentialOwner()) return;
+  if (reply) acceptTodoWrite(reply, manager);
   noteItemManager(`/todos/${encodeURIComponent(id)}`, undefined);
 }
 

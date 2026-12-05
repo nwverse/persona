@@ -30,7 +30,6 @@ import persona.core.contracts.api.SUBSCRIPTIONS_UI
 import persona.core.navigation.ConnectionSettingsRoute
 import persona.core.navigation.Navigator
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import persona.core.inbox.*
 import persona.core.moduleapi.HubModule
@@ -91,14 +90,12 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
             }
         }
     }
-    // The landing taken: the list shows the item's choice, All with Collapsed open (a fold kept with the others, read from
-    // the stored ones so an early landing never writes the defaults over them); Back from the item returns here. A list
-    // already showing the item stays. One moved beside the item it opened goes back when that page closes. An entry
-    // ([InboxLanding.enter]) puts the list back as it opens.
+    // An outside landing takes the list to the item's choice when needed. A list moved beside the item it opened goes
+    // back when that page closes. An entry ([InboxLanding.enter]) puts the list back as it opens.
     val listActive = LocalInboxListActive.current
     // A hidden host stays composed and shares this landing. It must not take one meant for the list in front.
     // [overEntry]: a sidebar return entered (Needs you) and then landed, in one turn. Apply the landing on that
-    // fresh bar, or a list left on All would stay there (InboxBar.landed). iOS lands on a new page
+    // fresh bar, even if the list left on All already shows the item. iOS lands on a new page
     // (InboxView.swift:209–212, land at 977–981).
     LaunchedEffect(landing?.pending, listActive) {
         if (!listActive) return@LaunchedEffect
@@ -107,14 +104,14 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
         val to = landing?.take() ?: return@LaunchedEffect
         if (to == InboxLanding.ENTERED) { barChosen = ""; barSaved = ""; return@LaunchedEffect }
         // overEntry follows enter: the fresh bar is Needs you (All only while a search is kept), then the
-        // item's choice is picked. landed() would leave All in place, which a new iOS page does not.
-        val moved = if (overEntry) InboxBar.picked(InboxBar.entered(query), to.choice) else InboxBar.landed(bar, to)
+        // item's choice is picked.
+        val moved = if (overEntry) {
+            InboxBar.picked(InboxBar.entered(query), to.choice)
+        } else {
+            InboxBar.landed(bar, to, collapsedOpenOnAll = InboxBar.NOISE in expanded)
+        }
         if (page != null && moved != bar) landing?.moved(page, bar)
         moveBar(moved)
-        if (to.openCollapsed) {
-            val stored = filters ?: repository.preferences.first()
-            if (InboxBar.NOISE !in stored.expanded) filter(stored.copy(expanded = stored.expanded + InboxBar.NOISE))
-        }
     }
     // The page that moved this list beside it closed: the choice it had comes back.
     LaunchedEffect(landing?.restore) { landing?.takeRestore()?.let(::moveBar) }
@@ -442,39 +439,24 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
             onRules = { showRules = true },
         )
     }
-    // One picked row: what its long-press offered before the selection took it (Hand to AI, mutes, rules).
-    if (pickedMenu) picked.singleOrNull()?.let { one ->
-        val record = records[one]
-        JActionSheet(title = record?.item?.title.orEmpty(), onDismiss = { pickedMenu = false }, actions = buildList {
-            if (record?.isAssistantRow != true) {
-                add(JAction(res.getString(R.string.inbox_hand_to_ai), PhIcons.Robot) { handingOff = one; endSelection() })
-            }
-            if (record != null) addAll(muteAndRuleActions(res, record, { mute(record, it); endSelection() },
-                { ruleTarget = InboxPolicyTarget.of(record, it); endSelection() }))
-        })
-    }
-    jumpMenu?.let { menu ->
-        JActionSheet(title = stringResource(R.string.inbox_jump_to), onDismiss = { jumpMenu = null }, actions = menu.groups.map { group ->
-            JAction("${group.title} · ${group.count}") {
-                if (!InboxGroups.isOpen(menu.section, group.key, folds)) setFolds(InboxGroups.toggle(menu.section, group.key, folds))
-                jumpTo = "group:${menu.prefix}${menu.section}/${group.key}"
-            }
-        } + listOf(
-            JAction(res.getString(R.string.inbox_fold_all), PhIcons.CaretUp, separatorBefore = true) {
-                setFolds(InboxGroups.setAll(menu.section, menu.groups.map { it.key }, open = false, flipped = folds)) },
-            JAction(res.getString(R.string.inbox_unfold_all), PhIcons.CaretDown) {
-                setFolds(InboxGroups.setAll(menu.section, menu.groups.map { it.key }, open = true, flipped = folds)) },
-        ))
-    }
-    confirmBulk?.let { targets ->
-        JDialog(onDismiss = { confirmBulk = null },
-            title = stringResource(R.string.inbox_bulk_confirm_clean_title),
-            text = bulkConfirmText(res, targets.size, scopeText),
-            confirm = res.getQuantityString(R.plurals.inbox_bulk_confirm_clean, targets.size, targets.size) to {
-                confirmBulk = null
-                markAll(targets, InboxBulkAction.Dismiss, animate = true) // InboxView.swift:703, after the ask
-            })
-    }
+    InboxSelectionSheets(
+        pickedMenu = pickedMenu,
+        pickedId = picked.singleOrNull(),
+        record = picked.singleOrNull()?.let { records[it] },
+        onPickedDismiss = { pickedMenu = false },
+        onHandOff = { handingOff = it; endSelection() },
+        onMute = { record, option -> mute(record, option); endSelection() },
+        onRule = { record, option -> ruleTarget = InboxPolicyTarget.of(record, option); endSelection() },
+        jumpMenu = jumpMenu,
+        folds = folds,
+        onJumpDismiss = { jumpMenu = null },
+        onJump = { jumpTo = it },
+        onFolds = ::setFolds,
+        confirmBulk = confirmBulk,
+        scopeText = scopeText,
+        onBulkDismiss = { confirmBulk = null },
+        onBulkConfirm = { markAll(it, InboxBulkAction.Dismiss, animate = true) },
+    )
     InboxFilterSheets(showFilters = showFilters, filterPage = filterPage, source = source, kind = kind,
         sources = sources, kindOptions = kindFilterOptions,
         onDismissFilters = { showFilters = false },
@@ -507,6 +489,7 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
         }
         BindListTapMotion(listTapMotion)
         JListPage(
+            modifier = Modifier.inboxToastDock(LocalToastDock.current, LocalInboxListVisible.current),
             title = if (selecting) androidx.compose.ui.res.pluralStringResource(R.plurals.inbox_selected_count, picked.size, picked.size)
                 else stringResource(R.string.inbox_title),
             // An offline assistant's nothing is not "all caught up": the empty state says it is offline instead.
@@ -746,6 +729,59 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
 }
 
 @Composable
+private fun InboxSelectionSheets(
+    pickedMenu: Boolean,
+    pickedId: String?,
+    record: InboxRecord?,
+    onPickedDismiss: () -> Unit,
+    onHandOff: (String) -> Unit,
+    onMute: (InboxRecord, InboxMuteOption) -> Unit,
+    onRule: (InboxRecord, InboxMuteOption) -> Unit,
+    jumpMenu: InboxJumpMenu?,
+    folds: List<String>,
+    onJumpDismiss: () -> Unit,
+    onJump: (String) -> Unit,
+    onFolds: (List<String>) -> Unit,
+    confirmBulk: List<persona.core.contracts.api.InboxDoneTarget>?,
+    scopeText: String?,
+    onBulkDismiss: () -> Unit,
+    onBulkConfirm: (List<persona.core.contracts.api.InboxDoneTarget>) -> Unit,
+) {
+    val res = LocalResources.current
+    // One picked row: what its long-press offered before the selection took it (Hand to AI, mutes, rules).
+    if (pickedMenu && pickedId != null) {
+        JActionSheet(title = record?.item?.title.orEmpty(), onDismiss = onPickedDismiss, actions = buildList {
+            if (record?.isAssistantRow != true) {
+                add(JAction(res.getString(R.string.inbox_hand_to_ai), PhIcons.Robot) { onHandOff(pickedId) })
+            }
+            if (record != null) addAll(muteAndRuleActions(res, record, { onMute(record, it) }, { onRule(record, it) }))
+        })
+    }
+    jumpMenu?.let { menu ->
+        JActionSheet(title = stringResource(R.string.inbox_jump_to), onDismiss = onJumpDismiss, actions = menu.groups.map { group ->
+            JAction("${group.title} · ${group.count}") {
+                if (!InboxGroups.isOpen(menu.section, group.key, folds)) onFolds(InboxGroups.toggle(menu.section, group.key, folds))
+                onJump("group:${menu.prefix}${menu.section}/${group.key}")
+            }
+        } + listOf(
+            JAction(res.getString(R.string.inbox_fold_all), PhIcons.CaretUp, separatorBefore = true) {
+                onFolds(InboxGroups.setAll(menu.section, menu.groups.map { it.key }, open = false, flipped = folds)) },
+            JAction(res.getString(R.string.inbox_unfold_all), PhIcons.CaretDown) {
+                onFolds(InboxGroups.setAll(menu.section, menu.groups.map { it.key }, open = true, flipped = folds)) },
+        ))
+    }
+    confirmBulk?.let { targets ->
+        JDialog(onDismiss = onBulkDismiss,
+            title = stringResource(R.string.inbox_bulk_confirm_clean_title),
+            text = bulkConfirmText(res, targets.size, scopeText),
+            confirm = res.getQuantityString(R.plurals.inbox_bulk_confirm_clean, targets.size, targets.size) to {
+                onBulkDismiss()
+                onBulkConfirm(targets) // InboxView.swift:703, after the ask
+            })
+    }
+}
+
+@Composable
 private fun InboxMoreSheet(
     chosen: String,
     grouping: String,
@@ -762,7 +798,7 @@ private fun InboxMoreSheet(
 ) {
     val res = LocalResources.current
     // By source / By time (#2576) sits here rather than in a row of its own over the list (#9053): QuickFilterBar has
-    // no trailing control (only the Agents tab's home capsule has one), its five choices already run past a phone's
+    // no trailing control (only the Agents tab's home capsule has one), its choices already run past a phone's
     // width, and "List controls" puts grouping in a grouping control or the ⋯, where the Agents list's QuickFilterBar
     // form keeps its own. Only where it applies: Done is always by time and In progress never grouped.
     val groupings = if (chosen == InboxBar.DONE || chosen == InboxBar.WORKING) emptyList() else listOf(
@@ -860,7 +896,7 @@ private fun InboxListControls(
     onQuery: (String) -> Unit,
 ) {
     val res = LocalResources.current
-    // The section bar (#9053): Needs you's rows in its tone, In progress and FYI's in the neutral one, Done and All none.
+    // Needs you uses its own tone, In progress, FYI and Collapsed use the neutral tone, and Done and All have no count.
     val bays = choices.map { choice ->
         Bay(inboxChoiceTitle(choice.id), choice.count, Status.NeedsYou.takeIf { choice.id == InboxBar.ACTION },
             countTone = when (choice.tone) { InboxBar.Tone.Needs -> Status.NeedsYou; InboxBar.Tone.Neutral -> Status.Idle; null -> null })
@@ -881,7 +917,7 @@ private fun InboxListControls(
         GlassInboxFilterStrip(sources = sources, kinds = kinds, activeSource = activeSource, activeKind = activeKind,
             onSelectSource = onSelectSource, onSelectKind = onSelectKind, onClearAll = onClearAll)
     } else {
-        // A search or a link can choose All or Done past the edge of a narrow bar: it scrolls them into sight, while
+        // A search or a link can choose a section past the edge of a narrow bar: it scrolls into sight, while
         // Needs you stays at the start so its count is in sight from every choice (DESIGN_SYSTEM 3.4), and the edge
         // that cuts choices off fades so the strip reads as one that scrolls.
         QuickFilterBar(bays, selected = selected, onSelect = onSelect,
@@ -982,6 +1018,7 @@ private fun inboxChoiceTitle(id: String): String = stringResource(when (id) {
     InboxBar.ACTION -> R.string.inbox_bay_needs_you
     InboxBar.WORKING -> R.string.inbox_section_working
     InboxBar.FYI -> R.string.inbox_group_fyi
+    InboxBar.NOISE -> R.string.inbox_section_folded
     InboxBar.DONE -> R.string.inbox_done
     else -> R.string.inbox_bay_all
 })
@@ -992,6 +1029,7 @@ private fun InboxSectionEmpty(chosen: String) {
     val (title, text) = when (chosen) {
         InboxBar.WORKING -> R.string.inbox_empty_working_title to R.string.inbox_empty_section_text
         InboxBar.FYI -> R.string.inbox_empty_fyi_title to R.string.inbox_empty_section_text
+        InboxBar.NOISE -> R.string.inbox_empty_noise_title to R.string.inbox_empty_section_text
         InboxBar.DONE -> R.string.inbox_empty_done_title to R.string.inbox_empty_done_text
         else -> R.string.inbox_empty_action_title to R.string.inbox_empty_section_text
     }

@@ -101,7 +101,7 @@ describe("translation of hub-paged answers", () => {
     }).toEqual({ fullItemCalls: 1, sentCharacters: 11_525, sentWholeReply: true });
     expect(fullItem).toHaveBeenCalledWith("m", "s", item.id);
     expect(request).toHaveBeenCalledExactlyOnceWith("/translate/message", expect.objectContaining({
-      json: { text: whole, target: "en" },
+      json: { text: whole, target: "en", stream: true },
       headers: { "X-Persona-Manager": "chosen-assistant" },
     }));
     expect(host.querySelector("[data-reply-translation] strong")?.textContent).toBe("whole");
@@ -238,7 +238,7 @@ describe("translation of hub-paged answers", () => {
     expect(request).not.toHaveBeenCalled();
     await settle(async () => next.resolve({ ...replacement, text: complete }));
     expect(request).toHaveBeenCalledExactlyOnceWith("/translate/message", expect.objectContaining({
-      json: { text: complete, target: "en" },
+      json: { text: complete, target: "en", stream: true },
     }));
     await settle(async () => translate().click());
     expectOriginal(complete);

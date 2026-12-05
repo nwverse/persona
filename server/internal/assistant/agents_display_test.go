@@ -1,15 +1,18 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/db"
 	"net/http"
 	"os"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 type agentsDisplayStore struct {
@@ -261,5 +264,73 @@ func TestAgentsDisplaySortAndFilterSwitches(t *testing.T) {
 	}
 	if code, got := call(c, "GET", "", roleAnswer); code != 200 || got.SortByActivity || !got.ShowFilter {
 		t.Fatalf("explicit off after reload: %d %+v", code, got)
+	}
+}
+
+func TestAgentsDisplayKeepSeenUnread(t *testing.T) {
+	st := &agentsDisplayStore{settingsBoardStore: newSettingsBoardStore()}
+	s, _ := navigationService(t, st)
+	call := func(s *Service, method, body, role string) (int, agentsDisplay) {
+		t.Helper()
+		w := boardCall(s, method, "/api/v1/agents/display-settings", body, role)
+		var got agentsDisplay
+		_ = json.Unmarshal(w.Body.Bytes(), &got)
+		return w.Code, got
+	}
+	// Default off for fresh hubs and answer-only readers.
+	if code, got := call(s, "GET", "", roleAnswer); code != 200 || got.KeepSeenUnread {
+		t.Fatalf("default: %d %+v", code, got)
+	}
+	// Only full access may change it.
+	if code, _ := call(s, "PUT", `{"keep_seen_unread":true}`, roleAnswer); code != http.StatusForbidden {
+		t.Fatalf("answer role PUT: %d", code)
+	}
+	// Invalid payloads and multi-field writes are rejected.
+	for _, body := range []string{
+		`{"keep_seen_unread":"yes"}`,
+		`{"keep_seen_unread":null}`,
+		`{"keep_seen_unread":true,"show_botmux":true}`,
+		`{"keep_seen_unread":true,"only_if_unset":true}`,
+	} {
+		if code, _ := call(s, "PUT", body, roleFull); code != http.StatusBadRequest {
+			t.Fatalf("%s: %d", body, code)
+		}
+	}
+	// Turning on persists across services without mutating unrelated fields.
+	if code, got := call(s, "PUT", `{"keep_seen_unread":true}`, roleFull); code != 200 || !got.KeepSeenUnread || got.Configured || !got.ShowBotmux {
+		t.Fatalf("enable: %d %+v", code, got)
+	}
+	other, _ := navigationService(t, st)
+	if got, err := other.readAgentsDisplay(context.Background()); err != nil || !got.KeepSeenUnread {
+		t.Fatalf("other service read: %+v %v", got, err)
+	}
+	// Turning back off persists cleanly.
+	if code, got := call(s, "PUT", `{"keep_seen_unread":false}`, roleFull); code != 200 || got.KeepSeenUnread {
+		t.Fatalf("disable: %d %+v", code, got)
+	}
+}
+
+// The externally visible contract works without a browser's legacy storage.
+func TestAgentsDisplayRouteContract(t *testing.T) {
+	s, _ := navigationService(t, newSettingsBoardStore())
+	w := boardCall(s, "GET", "/api/v1/agents/display-settings", "", roleAnswer)
+	if w.Code != 200 {
+		t.Fatalf("authenticated display read = %d, want 200: %s", w.Code, w.Body)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["show_botmux"] != true || out["configured"] != false {
+		t.Fatalf("unset = %v", out)
+	}
+	w = boardCall(s, "PUT", "/api/v1/agents/display-settings", `{"show_botmux":false}`, roleFull)
+	if w.Code != 200 {
+		t.Fatalf("full display write = %d: %s", w.Code, w.Body)
+	}
+	w = boardCall(s, "GET", "/api/v1/agents/display-settings", "", roleAnswer)
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	if w.Code != 200 || out["show_botmux"] != false || out["configured"] != true {
+		t.Fatalf("saved = %d %v", w.Code, out)
 	}
 }

@@ -27,8 +27,26 @@ final class HubLink: Identifiable {
     @ObservationIgnored let agentsDisplay: AgentsDisplayStore
     /// The last good workspace snapshot for this group's @ menus; replaced, never accumulated, and dropped with the link.
     @ObservationIgnored let workspaceMentions = MentionWorkspaceCache()
+    #if os(iOS)
+    private(set) var questionReads: ChatQuestionReads?
+    @ObservationIgnored private var questionReadPairings: [QuestionReadPairing] = []
+
+    private struct QuestionReadPairing: Equatable {
+        let id: String
+        let config: ServerConfig
+    }
+
+    func updateQuestionReadPairings(_ members: [PairedHub]) {
+        let pairings = members.map { QuestionReadPairing(id: $0.id, config: $0.config) }
+        guard pairings != questionReadPairings else { return }
+        questionReadPairings = pairings
+        questionReads?.retire()
+        questionReads = pairings.isEmpty ? nil : ChatQuestionReads { [weak self] in self?.api }
+    }
+    #endif
     /// Where requests go when the socket has not picked a hub yet: the group's first hub.
     @ObservationIgnored var fallback: ServerConfig
+    @ObservationIgnored var countsHello: (generation: Int, key: String)?
     #if DEBUG
     /// Unit tests: what answers this link's requests instead of the network or `APIClient.local`
     /// (`AppModel.linkHooksForTests`).
@@ -284,9 +302,34 @@ extension AppModel {
             // No mesh in its hello (a hub before the mesh, or one that left it): it lists nobody now. A mesh kept from
             // an earlier hello would show its old peers (and itself, under an old hub_id) as hubs of the group.
             if hello.mesh == nil { r.hubs[i].mesh = nil }
+        } else if let id = hello.hubID, !id.isEmpty, r.hubs[i].hubID == id, let name = hello.hubName, !name.isEmpty {
+            // Reached the paired hub through a member: keep its own name in sync too (#19592).
+            r.hubs[i].hubName = name
         }
         if let mesh = hello.mesh {
-            r.hubs[i].mesh = mesh
+            if !paired, let on, let centerID = r.hubs[i].hubID, !centerID.isEmpty {
+                let onKey = HubRoute.key(on.url)
+                let listed = mesh.contains { m in
+                    m.endpoints?.contains { URL(string: $0).map(HubRoute.key) == onKey } == true
+                }
+                if listed {
+                    r.hubs[i].mesh = mesh
+                } else {
+                    let prior = r.hubs[i].mesh?.first { m in
+                        m.endpoints?.contains { URL(string: $0).map(HubRoute.key) == onKey } == true
+                    }
+                    r.hubs[i].mesh = HubRoute.meshWithMember(
+                        mesh,
+                        centerID: centerID,
+                        centerName: r.hubs[i].hubName,
+                        memberID: prior?.hubID,
+                        memberName: prior?.name,
+                        memberURL: on.url
+                    )
+                }
+            } else {
+                r.hubs[i].mesh = mesh
+            }
             // Paired hubs the socket was never on: who they are, from the address the mesh lists for them.
             for j in r.hubs.indices where r.hubs[j].hubID == nil || r.hubs[j].hubName == nil {
                 let url = r.hubs[j].config.url.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -370,7 +413,7 @@ extension AppModel {
     private func preferred(_ group: String) -> [HubRoute.Candidate] {
         guard let link = link(group), !link.isDemo, let on = link.live.currentConfig else { return [] }
         let candidates = HubRoute.candidates(registry, group: group)
-        guard let current = candidates.first(where: { $0.url == on.url }) else {
+        guard let current = candidates.first(where: { HubRoute.key($0.url) == HubRoute.key(on.url) }) else {
             return candidates.filter(\.center) // on an address no candidate has (the center known only now)
         }
         return candidates.filter { $0.rank < current.rank }

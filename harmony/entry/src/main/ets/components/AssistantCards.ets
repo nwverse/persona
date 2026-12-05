@@ -4,6 +4,7 @@ import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
 import { Symbols } from '../design/Symbols';
 import { AgentDecisionQueue, AgentDecisionCard } from '../models/AgentDecisionQueue';
 import { InteractionDecisionForm } from './InteractionDecisionForm';
+import { OutboundSenderPicker } from './OutboundSenderPicker';
 import { RuleSuggestionBar } from './RuleSuggestionBar';
 import { util } from '@kit.ArkTS';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
@@ -27,11 +28,30 @@ import { Colors } from '../design/Colors';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { Motion } from '../design/Motion';
 import { MotionTokens } from '../core/MotionTokens';
+import {
+  AcceptVerificationItem,
+  acceptAllItems,
+  acceptVerificationErrorKey,
+  isAcceptAllEligibleCount,
+  summarizeAcceptVerificationCounts,
+  VerificationCandidate
+} from '../core/AcceptVerifications';
 import { Haptics } from '../platform/Haptics';
+import { toastCenter } from '../models/ToastCenter';
 import { assistantBoardRows, assistantTrayRows, TaskTrayRow, TrayRequest } from '../models/AssistantTrays';
 import { ButtonStyles } from '../design/Controls';
 import { tr } from '../design/Strings';
 import { projectAssistantReceipt, AssistantReceiptProjection, AssistantReceiptCriterion } from '../models/AssistantReceipt';
+import { fastTextHash } from '../core/StreamMarkdown';
+import {
+  NeedsYouTimePart,
+  NeedsYouTimeStrings,
+  NeedsYouTimeTone,
+  formatNeedsYouTimeLine,
+  interactionNeedsYouTime,
+  sessionNeedsYouTime,
+  todoAskNeedsYouTime
+} from '../core/NeedsYouTime';
 
 // The Hub accepts bypassPermissions for writable task plans; read-only tasks
 // are locked to plan mode and cannot be upgraded from this editor.
@@ -272,6 +292,49 @@ export struct AssistantCards {
     return tr(bucket==='needs' ? 'needs_you' : bucket==='working' ? 'working' : bucket==='failed' ? 'tray_did_not_start' :
       bucket==='done' ? 'done' : bucket==='unread' ? 'agent_task_state_unread' : 'todo_state_followup');
   }
+  private needsYouTimeStrings(): NeedsYouTimeStrings {
+    return {
+      justNow: tr('agent_time_just_now'),
+      minutesAgo: tr('needs_time_minutes_ago'),
+      hoursAgo: tr('needs_time_hours_ago'),
+      askedPrefix: tr('needs_time_asked'),
+      dueAt: tr('needs_time_due'),
+      leftUnderMin: tr('needs_time_left_under_min'),
+      leftSpan: tr('needs_time_left_span'),
+      justOverdue: tr('needs_time_just_overdue'),
+      overdueSpan: tr('needs_time_overdue_span'),
+      stillWaiting: tr('needs_time_still_waiting'),
+      unitMinutes: tr('needs_time_unit_minutes'),
+      unitHours: tr('needs_time_unit_hours'),
+      unitDays: tr('needs_time_unit_days')
+    };
+  }
+  private needsTimeInfo(entry: TaskTrayRow): NeedsYouTimePart {
+    if (entry.bucket !== 'needs' && entry.status !== 'needs_you') {
+      const empty: NeedsYouTimePart = { text: '', tone: 'normal' };
+      return empty;
+    }
+    let model = entry.kind === 'todo' ? todoAskNeedsYouTime(entry.data) : undefined;
+    if (!model && entry.kind === 'question') {
+      const card = this.requests.cards.find((c: AgentDecisionCard) => c.request.id === entry.id);
+      if (card) model = interactionNeedsYouTime(Wire.parse(card.request.raw));
+    }
+    if (!model && entry.kind === 'agent') model = sessionNeedsYouTime(entry.data);
+    if (!model && entry.kind === 'plan') {
+      const created = Wire.text(entry.data, 'created_at');
+      if (created) model = { since: created, asked: false, holds: false };
+    }
+    if (!model && entry.kind === 'message') {
+      const at = Wire.text(entry.data, 'at');
+      if (at) model = { since: at, asked: false, holds: false };
+    }
+    return formatNeedsYouTimeLine(model, this.needsTimeNow, this.needsYouTimeStrings());
+  }
+  private needsTimeTint(tone: NeedsYouTimeTone): ResourceColor {
+    if (tone === 'overdue') return Colors.danger;
+    if (tone === 'soon') return Colors.working;
+    return Colors.secondary;
+  }
   private rowNote(entry: TaskTrayRow): string { return entry.waitingForOwner ? tr('tray_waiting_answer') : entry.note; }
   private trayDetail(entry: TaskTrayRow): string {
     const state=entry.kind==='message' ? tr('tray_draft_reply') : entry.status==='needs_you' ? tr('needs_you') : this.rowState(entry);
@@ -344,6 +407,85 @@ export struct AssistantCards {
   private trayLabel(bucket: string): string { return tr(bucket === 'needs' ? 'chat_tray_needs' : bucket === 'done' ? 'done' : 'chat_tray_progress'); }
   private trayColor(bucket: string): ResourceColor { return bucket === 'needs' ? Colors.needs : bucket === 'done' ? Colors.positive : Colors.working; }
 
+  private acceptAllCandidates(): AcceptVerificationItem[] {
+    if (!this.model.mainId || this.feed.conversationId !== this.model.mainId) return [];
+    const candidates: VerificationCandidate[] = [];
+    for (const row of this.trayRows) {
+      if (row.bucket !== 'needs' || row.kind !== 'todo') continue;
+      const agents = Wire.rows(row.data, 'agents').filter((a: Record<string, Object>) =>
+        !Wire.text(a, 'released_at') && !Wire.text(a, 'dismissed_at')
+      );
+      const asks = this.requests.cards.filter((c: AgentDecisionCard) => {
+        if (interactionIsDelegated(c.request)) return false;
+        const raw = Wire.parse(c.request.raw);
+        if (Wire.text(Wire.object(raw, 'todo'), 'id') === row.id || Wire.text(raw, 'todo_id') === row.id) {
+          return true;
+        }
+        return agents.some((a: Record<string, Object>) =>
+          Wire.text(a, 'machine_id') === c.machine && Wire.text(a, 'session_id') === c.session
+        );
+      }).length;
+      candidates.push({ todo: row.data, asks: asks });
+    }
+    return acceptAllItems(candidates);
+  }
+
+  private promptAcceptAll(items: AcceptVerificationItem[]): void {
+    if (!this.active || !items.length || this.feed.acceptingVerifications) return;
+    Haptics.tap();
+    const count = items.length;
+    const scope = this.trayScope();
+    const titleKey = count === 1 ? 'accept_all_title_one' : 'accept_all_title_other';
+    this.getUIContext().showAlertDialog({
+      title: tr(titleKey).replace('{count}', String(count)),
+      message: tr('accept_all_message'),
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: {
+        value: tr('accept_all_confirm'),
+        action: () => {
+          if (!this.active || this.trayScope() !== scope) return;
+          void this.executeAcceptAll(items);
+        }
+      }
+    });
+  }
+
+  private async executeAcceptAll(items: AcceptVerificationItem[]): Promise<void> {
+    const scope = this.trayScope();
+    try {
+      const reply = await this.feed.acceptVerifications(items);
+      if (!reply || !this.active || this.trayScope() !== scope) return;
+      const summary = summarizeAcceptVerificationCounts(
+        reply.accepted,
+        reply.handled,
+        reply.skipped,
+        reply.failed,
+        reply.detailCode || ''
+      );
+      if (summary.kind === 'success') {
+        Haptics.success();
+        toastCenter.success(tr(summary.messageKey).replace('{count}', String(summary.acceptedCount)));
+      } else if (summary.kind === 'partial') {
+        Haptics.warning();
+        toastCenter.info(
+          tr(summary.messageKey)
+            .replace('{count}', String(summary.acceptedCount))
+            .replace('{left}', String(summary.leftCount))
+        );
+      } else {
+        Haptics.error();
+        toastCenter.error(tr(summary.messageKey));
+      }
+    } catch (error) {
+      if (!this.active || this.trayScope() !== scope) return;
+      Haptics.error();
+      const rec = error as Object as Record<string, Object>;
+      const status = typeof rec['status'] === 'number' ? rec['status'] as number : 0;
+      const code = typeof rec['code'] === 'string' ? rec['code'] as string : '';
+      toastCenter.error(tr(acceptVerificationErrorKey(status, code)));
+    }
+  }
+
   private editorReady: boolean = false;
   private editorNodeId: string = 'assistant.editor.' + util.generateRandomUUID();
   @Monitor('environment.safeBottomPx') editorBoundaryChanged(): void { this.measureEditor(); }
@@ -354,8 +496,18 @@ export struct AssistantCards {
   }
   @Local receiptView: AssistantReceiptProjection = projectAssistantReceipt({}, {}, false);
   @Local receiptViewStamp: string = '';
-  aboutToAppear(): void { this.updateReceiptView(); this.syncRequests(); }
-  aboutToDisappear():void { this.hideFailure(); if (this.dockOnly) this.onDockVisibility(false); this.offRequests?.(); this.offRequests=undefined; this.requests.clear(); this.subscribedOwner=''; this.requestModel=undefined; }
+  @Local private needsTimeNow: number = Date.now();
+  private needsTickTimer: number = -1;
+  aboutToAppear(): void {
+    this.updateReceiptView();
+    this.syncRequests();
+    this.needsTimeNow = Date.now();
+    this.needsTickTimer = setInterval(() => { this.needsTimeNow = Date.now(); }, 60000);
+  }
+  aboutToDisappear():void {
+    if (this.needsTickTimer !== -1) { clearInterval(this.needsTickTimer); this.needsTickTimer = -1; }
+    this.hideFailure(); if (this.dockOnly) this.onDockVisibility(false); this.offRequests?.(); this.offRequests=undefined; this.requests.clear(); this.subscribedOwner=''; this.requestModel=undefined;
+  }
   @Monitor('item', 'feed.items', 'feed.todos', 'feed.todosReady', 'feed.todoError', 'feed.busyKeys', 'feed.uncertainKeys', 'model.sessions', 'model.machines', 'model.unresolvedWrites', 'model.selected', 'model.profile', 'model.pendingDecisions', 'model.decision', 'model.connected')
   receiptFactsChanged(): void { this.updateReceiptView(); }
   private updateReceiptView(): void {
@@ -472,11 +624,24 @@ export struct AssistantCards {
           .width(34).height(34).borderRadius(Tokens.radiusControl)
           .backgroundColor(Colors.aiWash)
         Column({ space: Tokens.fine }) {
-          Text(tr('assistant_feed_plan')).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontWeight(FontWeight.Medium).fontColor(Colors.ai).width('100%')
-          Text(this.planSummaryTitle(item)).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontWeight(FontWeight.Medium).fontColor(Colors.ink).width('100%')
-          if (this.planTasks(item).length > 1) Text(this.planSummaryMore(item)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary).width('100%')
+          Text(tr('assistant_feed_plan'))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontWeight(FontWeight.Medium).fontColor(Colors.ai).width('100%')
+          Text(this.planSummaryTitle(item))
+            .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('cardTitle'))
+            .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+            .fontWeight(FontWeight.Medium).fontColor(Colors.ink).width('100%')
+          if (this.planTasks(item).length > 1) Text(this.planSummaryMore(item))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontFeature(Tokens.tabularNumerals)
+            .fontColor(Colors.secondary).width('100%')
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        SymbolGlyph(Symbols.expand).fontSize(Tokens.meta).fontColor([Colors.secondary])
+        SymbolGlyph(Symbols.expand).fontSize(Tokens.cappedFontVp('secondary', this.environment.fontScale, this.environment.isCompactSlab)).fontColor([Colors.secondary])
       }.width('100%').alignItems(VerticalAlign.Center)
     }.buttonStyle(ButtonStyleMode.NORMAL).backgroundColor(Colors.styleCard || Colors.sheetBackground).borderRadius(Tokens.card)
       .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: Tokens.card })
@@ -496,25 +661,39 @@ export struct AssistantCards {
   @Builder planCard(item: Record<string, Object>, actionsPinned:boolean = false) {
     Column({ space: Tokens.page }) {
       if (!Object.keys(this.plan(item)).length) {
-        Text(tr('assistant_feed_plan_unavailable')).fontSize(Tokens.body).fontColor($r('sys.color.font_secondary'))
+        Text(tr('assistant_feed_plan_unavailable'))
+          .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .fontColor($r('sys.color.font_secondary'))
       } else {
         if (!this.feed.planIsFresh(this.planId(item))) {
           if (this.feed.planLoading(this.planId(item))) LoadingProgress().width(Tokens.touch).height(Tokens.touch)
           else Row({ space: Tokens.gap }) {
             Text(tr(this.feed.planActionError(this.planId(item)) || this.feed.error || 'assistant_detail_plan_refresh'))
-              .fontSize(Tokens.meta).fontColor(Colors.secondary).layoutWeight(1)
+              .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontColor(Colors.secondary).layoutWeight(1)
             Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick(() => this.feed.refreshPlan(this.planId(item)))
           }.width('100%')
         }
         Row({ space: Tokens.gap }) {
-          if (!this.detailOnly) Text(tr('assistant_feed_plan')).fontSize(Tokens.body).fontWeight(FontWeight.Medium).layoutWeight(1)
+          if (!this.detailOnly) Text(tr('assistant_feed_plan'))
+            .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('cardTitle'))
+            .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+            .fontWeight(FontWeight.Medium).layoutWeight(1)
           else Blank().layoutWeight(1)
           Text(tr('assistant_feed_plan_' + (['open', 'started', 'dismissed'].includes(this.planState(item)) ? this.planState(item) : 'unknown')))
-            .fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary'))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor($r('sys.color.font_secondary'))
         }.width('100%')
         ForEach(this.planTasks(item), (task: Record<string, Object>, index: number) => {
           this.plannedTask(task, index)
-        }, (task: Record<string, Object>, index: number) => String(index) + ':' + JSON.stringify(task))
+        }, (task: Record<string, Object>, index: number) => this.planTaskKey(task, index))
         if (this.planState(item) === 'open') {
           ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('assistant_feed_remember') }),
             operateItemV2: new OperateItemV2({ checkbox: new OperateCheckV2({ isCheck: this.feed.rememberPlan(this.planId(item)),
@@ -543,54 +722,143 @@ export struct AssistantCards {
           }
         }
         if (this.feed.planActionError(this.planId(item)) && this.feed.planIsFresh(this.planId(item))) Row({ space: Tokens.gap }) {
-          Text(tr(this.feed.planActionError(this.planId(item)))).fontSize(Tokens.meta).fontColor(Colors.needs).layoutWeight(1)
-          Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('refresh')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('refresh', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('refresh')).bindTips(tr('refresh')).enabled(!this.feed.planLoading(this.planId(item)))
-            .onClick(() => this.feed.refreshPlan(this.planId(item))).accessibilityText(tr('refresh'))
+          Text(this.feed.planActionMessage(this.planId(item)) || tr(this.feed.planActionError(this.planId(item))))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.needs).layoutWeight(1)
+          if (this.feed.planActionTodoId(this.planId(item))) {
+            Button(tr('assistant_detail_open_task'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+              .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+              .fontColor(Colors.link)
+              .onClick(() => this.openTodo(this.feed.planActionTodoId(this.planId(item))))
+              .id('assistant.plan.overlap.open')
+          } else {
+            Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('refresh')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('refresh', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('refresh')).bindTips(tr('refresh')).enabled(!this.feed.planLoading(this.planId(item)))
+              .onClick(() => this.feed.refreshPlan(this.planId(item))).accessibilityText(tr('refresh'))
+          }
         }.width('100%')
       }
     }.width('100%').padding(Tokens.page).alignItems(HorizontalAlign.Start)
       .backgroundColor(Colors.canvas)
   }
 
+  private planTaskKey(task: Record<string, Object>, index: number): string {
+    return String(index) + ':' + Wire.text(task, 'id') + ':' + fastTextHash([
+      Wire.text(task, 'title'),
+      Wire.text(task, 'machine'),
+      Wire.text(task, 'cwd'),
+      String(Wire.bool(task, 'readonly')),
+      Wire.text(task, 'permission'),
+      Wire.text(task, 'why'),
+      this.taskGoal(task),
+      this.taskOutOfBounds(task).join('\u001f'),
+      this.taskDoneWhen(task).join('\u001f'),
+      this.taskBriefSource(task).join('\u001f'),
+      Wire.text(task, 'launcher'),
+      Wire.text(task, 'prompt'),
+      Wire.text(task, 'error')
+    ].join('\u001e'));
+  }
+
   @Builder plannedTask(task: Record<string, Object>, index: number) {
     Column({ space: Tokens.page }) {
       Text((index + 1).toString() + '. ' + Wire.text(task, 'title', tr('assistant_feed_task')))
-        .fontSize(Tokens.title).fontWeight(FontWeight.Medium).fontColor(Colors.ink).width('100%')
+        .fontSize(Tokens.typeSize('pageTitle', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('pageTitle'))
+        .maxFontScale(Tokens.typeMaxScale('pageTitle'))
+        .fontFeature(Tokens.tabularNumerals)
+        .fontWeight(FontWeight.Medium).fontColor(Colors.ink).width('100%')
       Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.gap) } }) {
         if (Wire.text(task, 'machine')) Text(this.machineLabel(Wire.text(task, 'machine')))
-          .fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).constraintSize({ maxWidth: '100%' })
-        if (Wire.text(task, 'cwd')) Text(Wire.text(task, 'cwd')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).constraintSize({ maxWidth: '100%' })
-        if (Wire.bool(task, 'readonly')) Text(tr('read_only')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).constraintSize({ maxWidth: '100%' })
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor($r('sys.color.font_secondary')).constraintSize({ maxWidth: '100%' })
+        if (Wire.text(task, 'cwd')) Text(Wire.text(task, 'cwd'))
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor($r('sys.color.font_secondary')).constraintSize({ maxWidth: '100%' })
+        if (Wire.bool(task, 'readonly')) Text(tr('read_only'))
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor($r('sys.color.font_secondary')).constraintSize({ maxWidth: '100%' })
         else if (Wire.text(task, 'permission')) Text(tr('assistant_feed_permission_' + Wire.text(task, 'permission')))
-          .fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).constraintSize({ maxWidth: '100%' })
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor($r('sys.color.font_secondary')).constraintSize({ maxWidth: '100%' })
       }.width('100%')
-      if (Wire.text(task, 'why')) Text(Wire.text(task, 'why')).fontSize(Tokens.meta)
+      if (Wire.text(task, 'why')) Text(Wire.text(task, 'why'))
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('sys.color.font_secondary')).width('100%')
       if (this.taskGoal(task) || this.taskOutOfBounds(task).length || this.taskDoneWhen(task).length || this.taskBriefSource(task).length)
         Divider().strokeWidth(Tokens.hairline).color(Colors.divider)
       if (this.taskGoal(task)) Column({ space: Tokens.fine }) {
-        Text(tr('assistant_detail_goal')).fontSize(Tokens.meta).fontWeight(FontWeight.Medium).fontColor(Colors.ai).width('100%')
-        Text(this.taskGoal(task)).fontSize(Tokens.body).width('100%')
+        Text(tr('assistant_detail_goal'))
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontWeight(FontWeight.Medium).fontColor(Colors.ai).width('100%')
+        Text(this.taskGoal(task))
+          .fontSize(Tokens.typeSize('bodyReading', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyReading'))
+          .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+          .width('100%')
       }.width('100%').alignItems(HorizontalAlign.Start)
       if (this.taskOutOfBounds(task).length > 0) Column({ space: Tokens.fine }) {
-        Text(tr('assistant_detail_out_of_bounds')).fontSize(Tokens.meta).fontWeight(FontWeight.Medium).fontColor(Colors.ink).width('100%')
+        Text(tr('assistant_detail_out_of_bounds'))
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontWeight(FontWeight.Medium).fontColor(Colors.ink).width('100%')
         ForEach(this.taskOutOfBounds(task), (value: string, valueIndex: number) =>
-          Text(value).fontSize(Tokens.body).width('100%'), (_value: string, valueIndex: number) => String(valueIndex))
+          Text(value)
+            .fontSize(Tokens.typeSize('bodyReading', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyReading'))
+            .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+            .width('100%'), (_value: string, valueIndex: number) => String(valueIndex))
       }.width('100%').alignItems(HorizontalAlign.Start)
       if (this.taskDoneWhen(task).length > 0) Column({ space: Tokens.fine }) {
-        Text(tr('assistant_detail_done_when')).fontSize(Tokens.meta).fontWeight(FontWeight.Medium).fontColor(Colors.ink).width('100%')
+        Text(tr('assistant_detail_done_when'))
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontWeight(FontWeight.Medium).fontColor(Colors.ink).width('100%')
         ForEach(this.taskDoneWhen(task), (value: string, valueIndex: number) =>
-          Text(value).fontSize(Tokens.body).width('100%'), (_value: string, valueIndex: number) => String(valueIndex))
+          Text(value)
+            .fontSize(Tokens.typeSize('bodyReading', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyReading'))
+            .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+            .width('100%'), (_value: string, valueIndex: number) => String(valueIndex))
       }.width('100%').alignItems(HorizontalAlign.Start)
       if (this.taskBriefSource(task).length > 0) Column({ space: Tokens.fine }) {
-        Text(tr('assistant_detail_brief')).fontSize(Tokens.meta).fontColor(Colors.secondary).width('100%')
+        Text(tr('assistant_detail_brief'))
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.secondary).width('100%')
         ForEach(this.taskBriefSource(task), (value: string, valueIndex: number) =>
-          Text(value).fontSize(Tokens.body).width('100%'), (_value: string, valueIndex: number) => String(valueIndex))
+          Text(value)
+            .fontSize(Tokens.typeSize('bodyReading', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyReading'))
+            .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+            .width('100%'), (_value: string, valueIndex: number) => String(valueIndex))
       }.width('100%').alignItems(HorizontalAlign.Start)
       if (Wire.text(task, 'prompt') && (this.taskGoal(task) || this.taskOutOfBounds(task).length || this.taskDoneWhen(task).length || this.taskBriefSource(task).length))
         Divider().strokeWidth(Tokens.hairline).color(Colors.divider)
       if (Wire.text(task, 'prompt')) MarkdownText({ text: Wire.text(task, 'prompt'), onLink: (address: string) => this.onLink(address) })
-      if (Wire.text(task, 'error')) Text(Wire.text(task, 'error')).fontSize(Tokens.meta).fontColor($r('app.color.persona_danger'))
+      if (Wire.text(task, 'error')) Text(Wire.text(task, 'error'))
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('app.color.persona_danger'))
     }.width('100%').alignItems(HorizontalAlign.Start).padding({ top: Tokens.gap, bottom: Tokens.gap })
   }
 
@@ -620,7 +888,7 @@ export struct AssistantCards {
     Stack({alignContent:Alignment.Center}) {
       if (entry.kind==='message') {
         SymbolGlyph(Wire.text(Wire.object(entry.data,'body'),'source')==='mail' ? $r('sys.symbol.envelope') : Symbols.persona)
-          .fontSize(14).fontColor([Colors.link])
+          .fontSize(Tokens.cappedFontVp('secondary', this.environment.fontScale, this.environment.isCompactSlab)).fontColor([Colors.link])
       } else {
         Circle().width(9).height(9).fill(this.trayColor(entry.bucket))
       }
@@ -634,14 +902,38 @@ export struct AssistantCards {
           this.taskMark(entry)
           Column({space:2}) {
             Row({space:8}) {
-              Text(entry.title || this.rowState(entry)).fontSize(Tokens.typeHeading).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeHeading)).fontColor(Colors.ink)
+              Text(entry.title || this.rowState(entry))
+                .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('cardTitle'))
+                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                .fontColor(Colors.ink)
                 .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
-              Text(this.trayDetail(entry)).fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontColor(this.trayColor(entry.bucket)).maxLines(1)
+              Text(this.trayDetail(entry))
+                .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontColor(this.trayColor(entry.bucket)).maxLines(1)
             }.width('100%')
-            if (this.rowNote(entry)) Text(this.rowNote(entry)).fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+            if (this.rowNote(entry)) Text(this.rowNote(entry))
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontColor(Colors.secondary).textAlign(TextAlign.Start).width('100%').maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+            if (this.needsTimeInfo(entry).text) {
+              Text(this.needsTimeInfo(entry).text)
+                .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontColor(this.needsTimeTint(this.needsTimeInfo(entry).tone))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+                .id('chat.tasks.time.' + entry.kind + '.' + entry.id)
+            }
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          SymbolGlyph(this.expandedEntry===entry.key() ? Symbols.down : Symbols.expand).fontSize(11).fontColor([Colors.tertiary])
+          SymbolGlyph(this.expandedEntry===entry.key() ? Symbols.down : Symbols.expand).fontSize('11vp').fontColor([Colors.tertiary])
         }.width('100%').padding({left:12,right:12,top:7,bottom:7}).constraintSize({minHeight:this.rowNote(entry) ? 54 : 40})
       }.width('100%').padding(0).backgroundColor(Color.Transparent)
         .id('chat.tasks.'+entry.kind+'.'+entry.id).accessibilityText([entry.title,this.trayDetail(entry),this.rowNote(entry)].filter((v:string) => !!v).join('、'))
@@ -658,7 +950,7 @@ export struct AssistantCards {
     Stack({alignContent:Alignment.Center}) {
       if (row.bucket==='failed' || row.bucket==='done' || row.bucket==='unread') {
         SymbolGlyph(row.bucket==='failed' ? $r('sys.symbol.exclamationmark_circle_fill') : $r('sys.symbol.checkmark_circle_fill'))
-          .fontSize(13).fontColor([row.bucket==='failed' ? Colors.danger : row.bucket==='done' ? Colors.secondary : Colors.positive])
+          .fontSize('13vp').fontColor([row.bucket==='failed' ? Colors.danger : row.bucket==='done' ? Colors.secondary : Colors.positive])
       } else {
         Circle().width(9).height(9).fill(row.bucket==='needs' ? Colors.needsMark : row.bucket==='working' ? Colors.workingMark : Colors.tertiary)
       }
@@ -669,17 +961,29 @@ export struct AssistantCards {
     Column() {
       Row().width(36).height(5).borderRadius(Tokens.radiusCapsule).backgroundColor(Colors.tertiary).margin({top:5,bottom:6}).accessibilityLevel('no')
       Stack({alignContent:Alignment.Center}) {
-        Text(tr('task')).fontSize(Tokens.typeHeading).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeHeading)).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
+        Text(tr('task'))
+          .fontSize(Tokens.typeSize('navTitle', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('navTitle'))
+          .maxFontScale(Tokens.typeMaxScale('navTitle'))
+          .fontWeight(FontWeight.Medium).fontColor(Colors.ink)
         Row() {
-          Button({type:ButtonType.Circle}) { SymbolGlyph($r('sys.symbol.xmark')).fontSize(16).fontColor([Colors.ink]) }
-            .width(36).height(36).backgroundColor(Colors.sheetControl).accessibilityText(tr('close')).onClick(() => this.boardOpen=false).id('tasks-board-close')
+          Button({type:ButtonType.Circle}) { SymbolGlyph($r('sys.symbol.xmark')).fontSize('16vp').fontColor([Colors.ink]) }
+            .width(36).height(36).responseRegion(ButtonStyles.touchRegion(36)).backgroundColor(Colors.sheetControl).accessibilityText(tr('close')).onClick(() => this.boardOpen=false).id('tasks-board-close')
           Blank()
         }.width('100%')
-      }.width('100%').height(56).padding({left:20,right:20})
+      }.width('100%').constraintSize({minHeight:56}).padding({left:20,right:20,top:8,bottom:8})
       if (!this.boardRows.length) {
         Blank()
-        Text(tr('tray_empty_tasks')).fontSize(19).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
-        Text(tr('tray_empty_tasks_detail')).fontSize(Tokens.typeSecondary).fontColor(Colors.secondary).textAlign(TextAlign.Center).padding(12)
+        Text(tr('tray_empty_tasks'))
+          .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('cardTitle'))
+          .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+          .fontWeight(FontWeight.Medium).fontColor(Colors.ink)
+        Text(tr('tray_empty_tasks_detail'))
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.secondary).textAlign(TextAlign.Center).padding(12)
         Blank()
       } else {
         Scroll() {
@@ -688,7 +992,11 @@ export struct AssistantCards {
               if (this.boardRows.some((row:TaskTrayRow) => row.bucket===bucket)) {
                 Column() {
                   Text(this.boardSectionTitle(bucket)+' · '+this.boardRows.filter((row:TaskTrayRow) => row.bucket===bucket).length)
-                    .fontSize(Tokens.typeSectionHeader).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSectionHeader)).fontWeight(FontWeight.Medium).fontColor(Colors.secondary)
+                    .fontSize(Tokens.typeSize('sectionHeader', this.environment.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('sectionHeader'))
+                    .maxFontScale(Tokens.typeMaxScale('sectionHeader'))
+                    .fontFeature(Tokens.tabularNumerals)
+                    .fontWeight(FontWeight.Medium).fontColor(Colors.secondary)
                     .padding({left:20,top:12,bottom:10}).constraintSize({minHeight:40}).id('tasks-board.section.'+bucket)
                   Column() {
                     ForEach(this.boardRows.filter((row:TaskTrayRow) => row.bucket===bucket),(row:TaskTrayRow,index:number) => {
@@ -697,13 +1005,31 @@ export struct AssistantCards {
                         Row({space:12}) {
                           this.boardMark(row)
                           Column({space:2}) {
-                            Text(row.title).fontColor(Colors.ink).fontSize(Tokens.typeBody).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeBody)).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+                            Text(row.title).fontColor(Colors.ink)
+                              .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
+                              .minFontScale(Tokens.typeMinScale('bodyUi'))
+                              .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                              .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
                             Row({space:5}) {
-                              if (row.kind==='agent') SymbolGlyph(Symbols.agents).fontSize(13).fontColor([Colors.secondary])
-                              Text(row.note).fontColor(Colors.secondary).fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+                              if (row.kind==='agent') SymbolGlyph(Symbols.agents).fontSize('13vp').fontColor([Colors.secondary])
+                              Text(row.note).fontColor(Colors.secondary)
+                                .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                                .minFontScale(Tokens.typeMinScale('caption'))
+                                .maxFontScale(Tokens.typeMaxScale('caption'))
+                                .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
                             }.constraintSize({minHeight:14})
+                            if (this.needsTimeInfo(row).text) {
+                              Text(this.needsTimeInfo(row).text)
+                                .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+                                .minFontScale(Tokens.typeMinScale('label'))
+                                .maxFontScale(Tokens.typeMaxScale('label'))
+                                .fontFeature(Tokens.tabularNumerals)
+                                .fontColor(this.needsTimeTint(this.needsTimeInfo(row).tone))
+                                .maxLines(1)
+                                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            }
                           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-                          SymbolGlyph(Symbols.expand).fontSize(11).fontColor([Colors.tertiary])
+                          SymbolGlyph(Symbols.expand).fontSize('11vp').fontColor([Colors.tertiary])
                         }.width('100%').padding({left:20,right:20,top:14,bottom:14}).constraintSize({minHeight:row.note ? 67.5 : 66})
                       }.width('100%').padding(0).backgroundColor(Color.Transparent).onClick(() => this.openBoardRow(row)).id('tasks-board.'+row.kind+'.'+row.id)
                     },(row:TaskTrayRow,index:number) => JSON.stringify([index,row.key(),row.title,row.note,row.status]))
@@ -720,7 +1046,7 @@ export struct AssistantCards {
   @Builder pinnedPlanActions(entry:TaskTrayRow, owner:string) {
     Column() {
       Divider().strokeWidth(Tokens.hairline).color(Colors.divider).padding({left:12,right:12})
-      Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,space:{main:LengthMetrics.vp(8),cross:LengthMetrics.vp(8)}}) {
+      Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center,space:{main:LengthMetrics.vp(8),cross:LengthMetrics.vp(8)}}) {
         Button(Wire.rows(entry.data,'tasks').length>1 ? tr('tray_plan_start_many').replace('{count}',String(Wire.rows(entry.data,'tasks').length)) : tr('tray_plan_start'))
           .attributeModifier(ButtonStyles.primary).flexGrow(1).flexShrink(0).id('assistant.plan.start')
           .enabled(this.feed.planCanStart(entry.id) && Wire.rows(entry.data,'tasks').length>0)
@@ -739,27 +1065,76 @@ export struct AssistantCards {
   }
   @Builder trayList() {
     Column() {
-      Row({space:8}) {
-        Text(this.trayLabel(this.trayBucket)).fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontWeight(FontWeight.Medium)
-          .fontColor(Colors.secondary).layoutWeight(1)
+      Flex({
+        wrap: FlexWrap.Wrap,
+        alignItems: ItemAlign.Center,
+        alignContent: FlexAlign.Center,
+        space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(4) }
+      }) {
+        Text(this.trayLabel(this.trayBucket))
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Colors.secondary)
+          .flexGrow(1)
+          .flexShrink(1)
+        if (this.trayBucket === 'needs' && isAcceptAllEligibleCount(this.acceptAllCandidates().length)) {
+          Button({ type: ButtonType.Capsule }) {
+            if (this.feed.acceptingVerifications) {
+              LoadingProgress().width(16).height(16).color(Colors.onAction)
+            } else {
+              Text(tr('accept_all_button').replace('{count}', String(this.acceptAllCandidates().length)))
+                .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.onAction)
+                .maxLines(1)
+            }
+          }
+            .constraintSize({ minHeight: 32 })
+            .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
+            .padding({ left: 10, right: 10 })
+            .backgroundColor(Colors.action)
+            .enabled(!this.feed.acceptingVerifications && this.model.connected)
+            .onClick(() => { this.promptAcceptAll(this.acceptAllCandidates()); })
+            .id('tray-accept-all')
+        }
         Button({type:ButtonType.Normal}) {
-          Text(tr('all')).fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontColor(Colors.secondary)
+          Text(tr('all'))
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary)
             .padding({left:12,right:12,top:3,bottom:3}).backgroundColor(Colors.control).borderRadius(Tokens.radiusCard)
-        }.constraintSize({minWidth:50}).height(44).padding(0).backgroundColor(Color.Transparent)
+        }.constraintSize({minWidth:50,minHeight:44}).padding(0).backgroundColor(Color.Transparent)
           .onClick(() => { this.trayOpen=false; this.boardOpen=true; }).id('action-tray.board')
-        Button({type:ButtonType.Circle}) { SymbolGlyph($r('sys.symbol.xmark')).fontSize(15).fontColor([Colors.secondary]) }
+        Button({type:ButtonType.Circle}) { SymbolGlyph($r('sys.symbol.xmark')).fontSize('15vp').fontColor([Colors.secondary]) }
           .width(44).height(44).padding(0).backgroundColor(Color.Transparent).accessibilityText(tr('close')).onClick(() => this.trayOpen=false).id('action-tray.close')
       }.width('100%').padding({left:12}).constraintSize({minHeight:44})
       Scroll(this.trayScroller) {
         Column() {
           ForEach(this.trayRows.filter((row:TaskTrayRow) => row.bucket===this.trayBucket),(row:TaskTrayRow) => {
-            if (row.groupHeading) Text(this.trayGroupTitle(row.groupHeading)).fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+            if (row.groupHeading) Text(this.trayGroupTitle(row.groupHeading))
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontWeight(FontWeight.Medium).fontColor(Colors.secondary).textAlign(TextAlign.Start)
               .padding({left:12,top:6,bottom:2}).width('100%').constraintSize({minHeight:24}).id('chat.tasks.group.'+row.groupHeading)
             this.taskRow(row)
-          },(row:TaskTrayRow) => JSON.stringify([row.key(),row.title,row.status,row.note,row.groupHeading,row.agentCount,row.waitingForOwner]))
-          if (!this.trayRows.some((row:TaskTrayRow) => row.bucket===this.trayBucket)) Text(tr('empty')).fontSize(Tokens.typeCaption).fontColor(Colors.secondary).padding(16)
-          if (this.feed.todoError) Text(tr(this.feed.todoError)).fontSize(Tokens.typeCaption).fontColor(Colors.danger)
+          },(row:TaskTrayRow) => row.key() + ':' + row.title + ':' + row.status + ':' + row.note + ':' + row.groupHeading + ':' + String(row.agentCount) + ':' + String(row.waitingForOwner))
+          if (!this.trayRows.some((row:TaskTrayRow) => row.bucket===this.trayBucket)) Text(tr('empty'))
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary).padding(16)
+          if (this.feed.todoError) Text(tr(this.feed.todoError))
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.danger)
         }.width('100%').onAreaChange((_old:Area,area:Area) => {this.trayContentHeight=Number(area.height);})
       }.width('100%').height(this.trayHeight()).align(Alignment.TopStart).scrollBar(BarState.Auto).id('action-tray.rows')
       if (this.pinnedTrayPlan) this.pinnedPlanActions(this.pinnedTrayPlan!,this.trayOwner)
@@ -782,6 +1157,10 @@ export struct AssistantCards {
     // its line limit follow the preceding layout when the outer scroll viewport resized.
     const below = this.actionBarHeight + Tokens.page + 2 * Tokens.fine;
     const free = Math.max(44,this.mainDockSpace-below-Tokens.gap-(Tokens.gap+1));
+    if (this.dockRoom < 680) {
+      if (this.environment && this.environment.fontScale >= 1.30) return free;
+      return Math.min(free, Math.min(Math.round(this.dockRoom * 0.44), Math.max(180, free - 156)));
+    }
     return Math.min(free,Math.max(this.dockRoom/2,free-72));
   }
   private dockHeightLimit():number {
@@ -789,7 +1168,10 @@ export struct AssistantCards {
     // and a strip of conversation visible as the keyboard and the real window change size.
     const rest=Math.max(0,this.composerHeight)+this.actionBarHeight+20+Tokens.gap*3;
     const free=Math.max(44,this.dockRoom-rest-Tokens.gap-1);
-    const fallback=this.environment.keyboardHeightPx>0 ? free : Math.min(free,Math.max(this.dockRoom/2,free-72));
+    const compactCap = this.dockRoom < 680
+      ? ((this.environment && this.environment.fontScale >= 1.30) ? free : Math.min(Math.round(this.dockRoom * 0.44), Math.max(180, free - 156)))
+      : Math.max(this.dockRoom / 2, free - 72);
+    const fallback=this.environment.keyboardHeightPx>0 ? free : Math.min(free,compactCap);
     if (this.environment.keyboardHeightPx>0) return fallback;
     if (deviceFeatures.boundTo(this.model) && deviceFeatures.voiceActive) return Math.min(free,Math.max(44,this.dockRoom/2));
     const tallest=this.tallestDock(), shortest=Math.min(150,tallest);
@@ -853,7 +1235,11 @@ export struct AssistantCards {
         },(at:number) => String(at))
       }
       Text(String(this.decisionPager!.position(this.decisionIds)+1)+' / '+String(this.decisionIds.length))
-        .fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary).id('chat.decisions.position')
+        .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontFeature(Tokens.tabularNumerals)
+        .fontColor(Colors.secondary).id('chat.decisions.position')
       Blank().layoutWeight(1)
       this.decisionArrow(false)
       this.decisionArrow(true)
@@ -890,14 +1276,28 @@ export struct AssistantCards {
     Button({type:ButtonType.Capsule}) {
       Row({space:6}) {
         Circle().width(7.5).height(7.5).fill(this.shownDecisions.length ? Colors.onAction : Colors.needsMark).accessibilityLevel('no')
-        Text(tr('decision_to_decide')).fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontWeight(FontWeight.Medium)
+        Text(tr('decision_to_decide'))
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontWeight(FontWeight.Medium)
           .fontColor(this.shownDecisions.length ? Colors.onAction : Colors.ink)
-        Text(String(this.decisionIds.length)).fontSize(Tokens.typeLabel).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel)).fontWeight(FontWeight.Bold)
+        Text(String(this.decisionIds.length))
+          .fontSize(Tokens.typeSize('badge', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('badge'))
+          .maxFontScale(Tokens.typeMaxScale('badge'))
+          .fontFeature(Tokens.tabularNumerals)
+          .fontWeight(FontWeight.Bold)
           .fontColor(this.shownDecisions.length ? Colors.onAction : Colors.needs)
           .padding({left:6,right:6,top:1,bottom:1}).borderRadius(Tokens.radiusCapsule)
           .backgroundColor(this.shownDecisions.length ? Colors.onActionWash : Colors.accentWell)
         SymbolGlyph(this.shownDecisions.length ? Symbols.down : Symbols.up).fontSize('11vp').fontColor([this.shownDecisions.length ? Colors.onAction : Colors.needs])
-        if (this.decisionPager!.arrived(this.decisionIds)>0) Text('+'+String(this.decisionPager!.arrived(this.decisionIds))).fontSize(Tokens.typeLabel).fontWeight(FontWeight.Medium).fontColor(this.shownDecisions.length ? Colors.onAction : Colors.needs)
+        if (this.decisionPager!.arrived(this.decisionIds)>0) Text('+'+String(this.decisionPager!.arrived(this.decisionIds)))
+          .fontSize(Tokens.typeSize('badge', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('badge'))
+          .maxFontScale(Tokens.typeMaxScale('badge'))
+          .fontFeature(Tokens.tabularNumerals)
+          .fontWeight(FontWeight.Medium).fontColor(this.shownDecisions.length ? Colors.onAction : Colors.needs)
       }
     }.constraintSize({minHeight:32}).padding({left:11,right:11,top:5,bottom:5})
       .fontColor(this.shownDecisions.length ? Colors.onAction : Colors.ink)
@@ -929,7 +1329,7 @@ export struct AssistantCards {
       if (this.shownDecisions.length && this.decisionIds.length > 1) this.decisionNavigation()
       ForEach(this.shownDecisions,(request:Decision) => {
         this.questionCard(request,this.supervised(request),this.trayScope())
-      },(request:Decision) => JSON.stringify([this.trayScope(),request.id,request.raw]))
+      },(request:Decision) => this.trayScope() + ':' + request.id + ':' + request.revision + ':' + request.status + ':' + fastTextHash(request.raw))
       Stack({ alignContent: Alignment.End }) {
         Scroll() {
           Row({space:8}) {
@@ -943,9 +1343,18 @@ export struct AssistantCards {
                     .fill(this.trayOpen && this.trayBucket===bucket ? Colors.onAction : this.trayDotColor(bucket))
                     .opacity(this.trayOpen && this.trayBucket===bucket || this.trayCount(bucket) > 0 ? 1 : 0.45)
                     .accessibilityLevel('no')
-                  Text(this.trayLabel(bucket)).fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontWeight(FontWeight.Medium)
+                  Text(this.trayLabel(bucket))
+                    .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
+                    .fontWeight(FontWeight.Medium)
                     .fontColor(this.trayOpen && this.trayBucket===bucket ? Colors.onAction : this.trayCount(bucket) > 0 ? Colors.ink : Colors.secondary)
-                  Text(String(this.trayCount(bucket))).fontSize(Tokens.typeLabel).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel)).fontWeight(FontWeight.Bold)
+                  Text(String(this.trayCount(bucket)))
+                    .fontSize(Tokens.typeSize('badge', this.environment.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('badge'))
+                    .maxFontScale(Tokens.typeMaxScale('badge'))
+                    .fontFeature(Tokens.tabularNumerals)
+                    .fontWeight(FontWeight.Bold)
                     .fontColor(this.trayOpen && this.trayBucket===bucket ? Colors.onAction : this.trayCount(bucket) > 0 ? this.trayColor(bucket) : Colors.secondary)
                     .padding({left:6,right:6,top:1,bottom:1}).borderRadius(Tokens.radiusCapsule)
                     .backgroundColor(this.trayOpen && this.trayBucket===bucket
@@ -1025,12 +1434,24 @@ export struct AssistantCards {
           .fontColor([this.receiptTone(projection)])
         Column({ space: Tokens.fine }) {
           Row({ space: Tokens.gap }) {
-            Text(projection.title || tr('assistant_feed_receipt')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontWeight(FontWeight.Medium).fontColor(Colors.ink).layoutWeight(1)
-            Text(tr('assistant_detail_receipt_' + projection.outcome)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(this.receiptTone(projection))
+            Text(projection.title || tr('assistant_feed_receipt'))
+              .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('cardTitle'))
+              .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+              .fontWeight(FontWeight.Medium).fontColor(Colors.ink).layoutWeight(1)
+            Text(tr('assistant_detail_receipt_' + projection.outcome))
+              .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontColor(this.receiptTone(projection))
           }.width('100%')
-          if (projection.summary) Text(projection.summary).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.secondary).width('100%').maxLines(3)
+          if (projection.summary) Text(projection.summary)
+            .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyUi'))
+            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .fontColor(Colors.secondary).width('100%').maxLines(3)
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        SymbolGlyph(Symbols.expand).fontSize(Tokens.meta).fontColor([Colors.secondary])
+        SymbolGlyph(Symbols.expand).fontSize(Tokens.cappedFontVp('secondary', this.environment.fontScale, this.environment.isCompactSlab)).fontColor([Colors.secondary])
       }.width('100%')
     }.buttonStyle(ButtonStyleMode.NORMAL).backgroundColor(Colors.styleCard || Colors.sheetBackground).borderRadius(Tokens.card)
       .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: Tokens.card })
@@ -1042,12 +1463,27 @@ export struct AssistantCards {
   @Builder receiptCriteriaRow(criterion: AssistantReceiptCriterion) {
     Column({ space: Tokens.fine }) {
       Row({ space: Tokens.gap }) {
-        Text(criterion.criterion).fontSize(Tokens.body).layoutWeight(1)
-        Text(tr('assistant_detail_criterion_' + criterion.state)).fontSize(Tokens.meta)
+        Text(criterion.criterion)
+          .fontSize(Tokens.typeSize('bodyReading', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyReading'))
+          .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+          .layoutWeight(1)
+        Text(tr('assistant_detail_criterion_' + criterion.state))
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(criterion.state === 'met' ? Colors.positive : Colors.secondary)
       }.width('100%')
-      if (criterion.evidence) Text(criterion.evidence).fontSize(Tokens.meta).fontColor(Colors.secondary).width('100%')
-      if (criterion.change) Text(criterion.change).fontSize(Tokens.meta).fontColor(Colors.secondary).width('100%')
+      if (criterion.evidence) Text(criterion.evidence)
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor(Colors.secondary).width('100%')
+      if (criterion.change) Text(criterion.change)
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor(Colors.secondary).width('100%')
     }.width('100%').alignItems(HorizontalAlign.Start).padding({ top: Tokens.gap, bottom: Tokens.gap })
   }
 
@@ -1058,30 +1494,68 @@ export struct AssistantCards {
   @Builder receiptContent(item: Record<string, Object>, projection: AssistantReceiptProjection, todoId: string,
     todo: Record<string, Object>) {
     Column({ space: Tokens.gap }) {
-      Text(projection.title || tr('assistant_feed_receipt')).fontSize(Tokens.body).fontWeight(FontWeight.Medium).width('100%')
-      Text(tr('assistant_detail_receipt_' + projection.outcome)).fontSize(Tokens.meta)
+      Text(projection.title || tr('assistant_feed_receipt'))
+        .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('cardTitle'))
+        .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+        .fontWeight(FontWeight.Medium).width('100%')
+      Text(tr('assistant_detail_receipt_' + projection.outcome))
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor(projection.outcome === 'done' ? Colors.positive : Colors.secondary)
-      if (projection.continued) Text(tr('assistant_detail_continued')).fontSize(Tokens.meta).fontColor(Colors.secondary).width('100%')
+      if (projection.continued) Text(tr('assistant_detail_continued'))
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor(Colors.secondary).width('100%')
       if (projection.modelServiceInterruption) Text(tr('assistant_detail_model_service_interruption'))
-        .fontSize(Tokens.meta).fontColor(Colors.secondary).width('100%')
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor(Colors.secondary).width('100%')
       if (projection.summary) MarkdownText({ text: projection.summary, onLink: (address: string) => this.onLink(address) })
-      if (projection.error && projection.error !== projection.summary) Text(projection.error).fontSize(Tokens.meta).fontColor(Colors.secondary).width('100%')
+      if (projection.error && projection.error !== projection.summary) Text(projection.error)
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor(Colors.secondary).width('100%')
       if (projection.pullRequest) MarkdownText({ text: projection.pullRequest, onLink: (address: string) => this.onLink(address) })
       if (projection.criteria.length > 0) {
-        Text(tr('assistant_detail_criteria')).fontSize(Tokens.body).fontWeight(FontWeight.Medium).width('100%')
+        Text(tr('assistant_detail_criteria'))
+          .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('cardTitle'))
+          .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+          .fontWeight(FontWeight.Medium).width('100%')
         Text(tr('assistant_detail_criteria_met') + ' ' + String(projection.metCount) + ' / ' + String(projection.criteria.length))
-          .fontSize(Tokens.meta).fontColor(Colors.secondary).width('100%')
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontFeature(Tokens.tabularNumerals)
+          .fontColor(Colors.secondary).width('100%')
         ForEach(projection.criteria, (criterion: AssistantReceiptCriterion) => this.receiptCriteriaRow(criterion),
-          (criterion: AssistantReceiptCriterion) => JSON.stringify(criterion))
+          (criterion: AssistantReceiptCriterion) => criterion.criterion + ':' + criterion.state + ':' + criterion.evidence + ':' + criterion.change)
       }
       if (projection.criteriaMore > 0) Text(tr('assistant_detail_criteria_more') + ' ' + String(projection.criteriaMore))
-        .fontSize(Tokens.meta).fontColor(Colors.secondary).width('100%')
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontFeature(Tokens.tabularNumerals)
+        .fontColor(Colors.secondary).width('100%')
       if (this.feed.todoError) {
-        Text(tr(this.feed.todoError)).fontSize(Tokens.meta).fontColor(Colors.secondary).width('100%')
+        Text(tr(this.feed.todoError))
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.secondary).width('100%')
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick(() => this.feed.refresh())
       }
       if (this.feed.error) Row({ space: Tokens.gap }) {
-        Text(tr(this.feed.error)).fontSize(Tokens.meta).fontColor(Colors.needs).layoutWeight(1)
+        Text(tr(this.feed.error))
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.needs).layoutWeight(1)
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('refresh')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('refresh', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('refresh')).bindTips(tr('refresh')).onClick(() =>
           this.feed.locateItem(Wire.text(item, 'id'), 'receipt'))
       }.width('100%')
@@ -1104,16 +1578,37 @@ export struct AssistantCards {
 
   @Builder answered(item: Record<string, Object>) {
     Column({ space: Tokens.gap }) {
-      Text(tr('assistant_feed_answered')).fontSize(Tokens.body).fontWeight(FontWeight.Medium)
-      if (Wire.text(this.itemBody(item), 'summary')) Text(Wire.text(this.itemBody(item), 'summary')).fontSize(Tokens.body)
+      Text(tr('assistant_feed_answered'))
+        .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('cardTitle'))
+        .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+        .fontWeight(FontWeight.Medium)
+      if (Wire.text(this.itemBody(item), 'summary')) Text(Wire.text(this.itemBody(item), 'summary'))
+        .fontSize(Tokens.typeSize('bodyReading', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyReading'))
+        .maxFontScale(Tokens.typeMaxScale('bodyReading'))
       if (Wire.rows(this.itemBody(item), 'items').length === 0) {
-        if (Wire.text(this.itemBody(item), 'question')) Text(Wire.text(this.itemBody(item), 'question')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary'))
-        if (Wire.text(this.itemBody(item), 'answer')) Text(Wire.text(this.itemBody(item), 'answer')).fontSize(Tokens.body)
+        if (Wire.text(this.itemBody(item), 'question')) Text(Wire.text(this.itemBody(item), 'question'))
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor($r('sys.color.font_secondary'))
+        if (Wire.text(this.itemBody(item), 'answer')) Text(Wire.text(this.itemBody(item), 'answer'))
+          .fontSize(Tokens.typeSize('bodyReading', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyReading'))
+          .maxFontScale(Tokens.typeMaxScale('bodyReading'))
       }
       ForEach(Wire.rows(this.itemBody(item), 'items'), (entry: Record<string, Object>, index: number) => {
         Column({ space: Tokens.fine }) {
-          if (Wire.text(entry, 'question')) Text(Wire.text(entry, 'question')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary'))
-          if (Wire.text(entry, 'answer')) Text(Wire.text(entry, 'answer')).fontSize(Tokens.body)
+          if (Wire.text(entry, 'question')) Text(Wire.text(entry, 'question'))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor($r('sys.color.font_secondary'))
+          if (Wire.text(entry, 'answer')) Text(Wire.text(entry, 'answer'))
+            .fontSize(Tokens.typeSize('bodyReading', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyReading'))
+            .maxFontScale(Tokens.typeMaxScale('bodyReading'))
         }.width('100%').alignItems(HorizontalAlign.Start)
       }, (_entry: Record<string, Object>, index: number) => String(index))
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
@@ -1122,14 +1617,29 @@ export struct AssistantCards {
 
   @Builder review(item: Record<string, Object>) {
     Column({ space: Tokens.gap }) {
-      Text(Wire.text(this.itemBody(item), 'title', tr('assistant_feed_review'))).fontSize(Tokens.body).fontWeight(FontWeight.Medium)
-      Text(tr('assistant_feed_review_' + Wire.text(this.itemBody(item), 'verdict', 'unknown'))).fontSize(Tokens.meta)
+      Text(Wire.text(this.itemBody(item), 'title', tr('assistant_feed_review')))
+        .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('cardTitle'))
+        .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+        .fontWeight(FontWeight.Medium)
+      Text(tr('assistant_feed_review_' + Wire.text(this.itemBody(item), 'verdict', 'unknown')))
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('sys.color.font_secondary'))
       if (Wire.text(this.itemBody(item), 'note')) MarkdownText({ text: Wire.text(this.itemBody(item), 'note'), onLink: (address: string) => this.onLink(address) })
       ForEach(Wire.rows(this.itemBody(item), 'checks'), (check: Record<string, Object>, index: number) => {
         Row({ space: Tokens.gap }) {
-          Text(Wire.text(check, 'criterion')).layoutWeight(1)
-          Text(tr('assistant_feed_check_' + (Wire.bool(check, 'met') ? 'met' : 'not_met'))).fontColor($r('sys.color.font_secondary'))
+          Text(Wire.text(check, 'criterion'))
+            .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyUi'))
+            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .layoutWeight(1)
+          Text(tr('assistant_feed_check_' + (Wire.bool(check, 'met') ? 'met' : 'not_met')))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor($r('sys.color.font_secondary'))
         }.width('100%')
       }, (_check: Record<string, Object>, index: number) => String(index))
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
@@ -1139,18 +1649,33 @@ export struct AssistantCards {
   @Builder routed(item: Record<string, Object>) {
     Column({ space: Tokens.gap }) {
       Text(Wire.text(this.itemBody(item), 'from') === 'assistant' ? tr('assistant_feed_persona_message') : tr('assistant_feed_task_message'))
-        .fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary'))
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('sys.color.font_secondary'))
       if (Wire.text(this.itemBody(item), 'text')) MarkdownText({ text: Wire.text(this.itemBody(item), 'text'), onLink: (address: string) => this.onLink(address) })
-      if (Wire.bool(this.itemBody(item), 'interrupted')) Text(tr('assistant_feed_interrupted')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary'))
+      if (Wire.bool(this.itemBody(item), 'interrupted')) Text(tr('assistant_feed_interrupted'))
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('sys.color.font_secondary'))
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
       .backgroundColor($r('sys.color.comp_background_tertiary'))
   }
 
   @Builder report(item: Record<string, Object>) {
     Column({ space: Tokens.gap }) {
-      Text(tr('assistant_feed_report')).fontSize(Tokens.body).fontWeight(FontWeight.Medium)
+      Text(tr('assistant_feed_report'))
+        .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('cardTitle'))
+        .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+        .fontWeight(FontWeight.Medium)
       if (this.reportText(item)) MarkdownText({ text: this.reportText(item), onLink: (address: string) => this.onLink(address) })
-      else Text(tr('assistant_feed_report_unavailable')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary'))
+      else Text(tr('assistant_feed_report_unavailable'))
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('sys.color.font_secondary'))
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
       .backgroundColor($r('sys.color.comp_background_tertiary'))
   }
@@ -1158,21 +1683,47 @@ export struct AssistantCards {
   @Builder message(item: Record<string, Object>) {
     Column({ space: Tokens.gap }) {
       Text([Wire.text(this.itemBody(item), 'sender'), Wire.text(this.itemBody(item), 'chat')].filter((value: string) => !!value).join(' · ') || tr('assistant_feed_message'))
-        .fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).width('100%')
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('sys.color.font_secondary')).width('100%')
       if (Wire.text(this.itemBody(item), 'text')) MarkdownText({ text: Wire.text(this.itemBody(item), 'text'), onLink: (address: string) => this.onLink(address) })
       if (this.messageTodoId(item) && Object.keys(this.messageTodo(item)).length > 0) {
         ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: Wire.text(this.messageTodo(item), 'title'),
           secondaryText: this.stateLabel(this.todoState(this.messageTodoId(item))) }) }).onClick(() => this.openMessageTodo(item))
       }
-      Text(tr('assistant_feed_message_' + this.messageState(item))).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary'))
+      Text(tr('assistant_feed_message_' + this.messageState(item)))
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('sys.color.font_secondary'))
       if (this.messageState(item) === 'sent') {
-        Text(Wire.text(this.itemBody(item), 'sent', Wire.text(this.itemBody(item), 'draft'))).fontSize(Tokens.body).width('100%')
+        Text(Wire.text(this.itemBody(item), 'sent', Wire.text(this.itemBody(item), 'draft')))
+          .fontSize(Tokens.typeSize('bodyReading', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyReading'))
+          .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+          .width('100%')
       } else {
         TextArea({ text: this.feed.messageDraft(item), placeholder: tr('assistant_feed_draft') })
+          .fontSize(Tokens.typeSize('bodyReading', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyReading'))
+          .maxFontScale(Tokens.typeMaxScale('bodyReading'))
           .height(Tokens.inputExpanded).enabled(this.messageState(item) === 'open' && !this.feed.busyKeys.includes('message:' + this.messageId(item)))
           .onChange((value: string) => this.feed.setMessageDraft(this.messageId(item), value)).id('assistant-feed.draft.' + this.messageId(item))
       }
       if (this.messageState(item) === 'open') {
+        if (this.feed.messageSenderState(item).hasOptions || this.feed.messageSenderState(item).loading || this.feed.messageSenderState(item).loadFailed) {
+          OutboundSenderPicker({
+            state: this.feed.messageSenderState(item),
+            forApproval: false,
+            disabled: this.feed.busyKeys.includes('message:' + this.messageId(item)),
+            compact: this.environment.isCompactSlab,
+            canRetry: true,
+            identityPrefix: 'assistant.message.sender.' + this.messageId(item),
+            onSelect: (key: string) => this.feed.selectMessageSender(this.messageId(item), key),
+            onRetry: () => { void this.feed.loadMessageSenders(item, true); }
+          })
+        }
         Row({ space: Tokens.gap }) {
           Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('assistant_feed_send')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('assistant_feed_send', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('assistant_feed_send')).bindTips(tr('assistant_feed_send')).enabled(this.feed.messageCanSend(item)).onClick(() => this.confirmSend(item))
           Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('assistant_feed_dismiss')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('assistant_feed_dismiss', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('assistant_feed_dismiss')).bindTips(tr('assistant_feed_dismiss')).enabled(this.feed.messageCanDismiss(item))
@@ -1183,8 +1734,19 @@ export struct AssistantCards {
       } else if (this.messageState(item) === 'dismissed' && this.feed.messageCanUndo(item)) {
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('assistant_feed_undo_dismiss')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('assistant_feed_undo_dismiss', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('assistant_feed_undo_dismiss')).bindTips(tr('assistant_feed_undo_dismiss')).onClick(() => this.feed.undoDismissMessage(this.messageId(item)))
       }
-      if (Wire.text(this.itemBody(item), 'filed_at')) Text(tr('assistant_feed_filed_elsewhere')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary'))
-      if (Wire.text(item, 'ref')) Button({ type: ButtonType.Normal }) { Row({ space: Tokens.inset }) { Text(tr('assistant_feed_open_inbox')).fontSize(Tokens.body).fontColor(Colors.ink).layoutWeight(1); SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(Tokens.meta).fontColor([Colors.secondary]) }.width('100%').constraintSize({ minHeight: Tokens.touch }) }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).width('100%').padding({ left: Tokens.page, right: Tokens.page }).onClick(() => this.openInbox(item))
+      if (Wire.text(this.itemBody(item), 'filed_at')) Text(tr('assistant_feed_filed_elsewhere'))
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('sys.color.font_secondary'))
+      if (Wire.text(item, 'ref')) Button({ type: ButtonType.Normal }) { Row({ space: Tokens.inset }) {
+        Text(tr('assistant_feed_open_inbox'))
+          .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .fontColor(Colors.ink).layoutWeight(1)
+        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize('14vp').fontColor([Colors.secondary])
+      }.width('100%').constraintSize({ minHeight: Tokens.touch }) }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).width('100%').padding({ left: Tokens.page, right: Tokens.page }).onClick(() => this.openInbox(item))
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
       .backgroundColor($r('sys.color.comp_background_tertiary'))
   }
@@ -1196,8 +1758,11 @@ export struct AssistantCards {
 
   private confirmSend(item: Record<string, Object>): void {
     const id = Wire.text(item, 'id'), body = Wire.object(item, 'body'), draft = this.feed.messageDraft(item);
+    const senderState = this.feed.messageSenderState(item);
+    if (!this.feed.messageCanSend(item) || !senderState.canSend) return;
+    const senderLine = senderState.effectiveSelected ? tr('outbound_send_as') + ': ' + senderState.effectiveSelected.label : '';
     const destination = [Wire.text(body, 'source'), Wire.text(body, 'sender'), Wire.text(body, 'chat')].filter((value: string) => !!value).join(' · ');
-    const details = [destination, Wire.text(body, 'text'), draft].filter((value: string) => !!value).join('\n\n');
+    const details = [destination, senderLine, Wire.text(body, 'text'), draft].filter((value: string) => !!value).join('\n\n');
     this.getUIContext().showAlertDialog({ title: tr('assistant_feed_confirm_send'), message: details,
       primaryButton: { value: tr('cancel'), action: () => {} },
       secondaryButton: { value: tr('assistant_feed_send'), action: () => this.feed.sendMessage(id, draft) } });
@@ -1222,7 +1787,10 @@ export struct AssistantCards {
 
   @Builder unsupported(item: Record<string, Object>) {
     Column({ space: Tokens.gap }) {
-      Text(tr('assistant_feed_unsupported_activity')).fontSize(Tokens.body)
+      Text(tr('assistant_feed_unsupported_activity'))
+        .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
       .backgroundColor($r('sys.color.comp_background_tertiary'))
   }
@@ -1249,25 +1817,52 @@ export struct AssistantCards {
   @Builder editTask(task: PlanEditTask, index: number, ids: string[]) {
     Column({ space: Tokens.gap }) {
       if (this.feed.editTasks.length > 1) Text(tr('assistant_feed_task') + ' ' + String(index + 1))
-        .fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary'))
-      TextInput({ text: task.title, placeholder: tr('title') }).onChange((value: string) => this.feed.updateEditTask(index, 'title', value))
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontFeature(Tokens.tabularNumerals)
+        .fontColor($r('sys.color.font_secondary'))
+      TextInput({ text: task.title, placeholder: tr('title') })
+        .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .onChange((value: string) => this.feed.updateEditTask(index, 'title', value))
       if (ids.length > 0) {
-        if (!ids.includes(task.machine)) Text(this.machineLabel(task.machine)).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary'))
+        if (!ids.includes(task.machine)) Text(this.machineLabel(task.machine))
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor($r('sys.color.font_secondary'))
         Select(ids.map((id: string): SelectOption => ({ value: this.machineLabel(id) })))
           .value(ids.includes(task.machine) ? this.machineLabel(task.machine) : '').onSelect((choice: number) => {
             if (choice >= 0 && choice < ids.length) this.feed.updateEditTask(index, 'machine', ids[choice]);
           })
       } else {
         TextInput({ text: task.machine, placeholder: tr('assistant_feed_machine') })
+          .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
           .onChange((value: string) => this.feed.updateEditTask(index, 'machine', value))
       }
-      TextInput({ text: task.cwd, placeholder: tr('assistant_feed_folder') }).onChange((value: string) => this.feed.updateEditTask(index, 'cwd', value))
-      if (task.readonly) Text(tr('read_only')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary'))
+      TextInput({ text: task.cwd, placeholder: tr('assistant_feed_folder') })
+        .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .onChange((value: string) => this.feed.updateEditTask(index, 'cwd', value))
+      if (task.readonly) Text(tr('read_only'))
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('sys.color.font_secondary'))
       else Select(PLAN_PERMISSIONS.map((mode: string): SelectOption => ({ value: tr('assistant_feed_permission_' + mode) })))
         .value(tr('assistant_feed_permission_' + task.permission)).onSelect((choice: number) => {
           if (choice >= 0 && choice < PLAN_PERMISSIONS.length) this.feed.updateEditTask(index, 'permission', PLAN_PERMISSIONS[choice]);
         })
-      TextArea({ text: task.prompt, placeholder: tr('assistant_feed_prompt') }).height(Tokens.inputExpanded)
+      TextArea({ text: task.prompt, placeholder: tr('assistant_feed_prompt') })
+        .fontSize(Tokens.typeSize('bodyReading', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyReading'))
+        .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+        .height(Tokens.inputExpanded)
         .onChange((value: string) => this.feed.updateEditTask(index, 'prompt', value))
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
@@ -1280,7 +1875,11 @@ export struct AssistantCards {
             (_task: PlanEditTask, index: number) => String(index))
         }.width('100%').alignItems(HorizontalAlign.Start)
       }.layoutWeight(1).width('100%').align(Alignment.TopStart)
-      if (this.feed.error) Text(tr(this.feed.error)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('app.color.persona_danger'))
+      if (this.feed.error) Text(tr(this.feed.error))
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('app.color.persona_danger'))
       Row({ space: Tokens.gap }) {
         Blank().layoutWeight(1)
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('assistant_feed_start')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('assistant_feed_start', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('assistant_feed_start')).bindTips(tr('assistant_feed_start')).id('assistant.plan.editor.start')

@@ -63,7 +63,7 @@ struct SettingsView: View {
             }
             .accessibilityIdentifier("settings-list")
             .themedPage()
-            .pageSearchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: String(localized: "Search Settings"))
+            .modifier(SettingsSearchable(text: $search, prompt: String(localized: "Search Settings")))
             .onChange(of: search) { searchResults = SettingsCatalog.search(search, for: model) }
             .onChange(of: model.assistantManagerID) {
                 model.settingsPath = NavigationPath()
@@ -107,6 +107,15 @@ struct SettingsView: View {
                 .navigationBarTitleDisplayMode(.large)
                 #endif
         }
+    }
+
+    /// Under vertical side bars (iPhone Duo outer display / open landscape, including `PadRoutes` compact cover), use
+    /// automatic placement instead of forcing `.navigationBarDrawer(displayMode: .always)`: forcing an always-pinned
+    /// drawer search bar inside vertical side bars makes UIKit's `_UISearchBarVisualProviderIOS` re-enter safe-area
+    /// layout during interactive back-swipe parallax transitions (#12777). Horizontal bars keep `.always` so Settings
+    /// search stays immediately visible on standard iPhones and iPads.
+    static func searchPlacement(verticalBars: Bool) -> SearchFieldPlacement? {
+        verticalBars ? nil : .navigationBarDrawer(displayMode: .always)
     }
 
     // MARK: Settings home's rows: the registry's core entries only (#13395, `SettingsRegistryTests`)
@@ -242,6 +251,7 @@ struct SettingsView: View {
             }
         }
         else if d.bool(forKey: "openAdvancedSettings") { p.append(SettingsPage.advanced) } // Settings › Advanced (#13395)
+        else if d.bool(forKey: "openLabsSettings") { p.append(SettingsPage.advanced); p.append(SettingsPage.labs) } // Settings › Advanced › Labs (#18885)
         else if d.bool(forKey: "openStorage") { p.append(SettingsPage.storage) }
         else if d.bool(forKey: "openNotificationSettings") { p.append(SettingsPage.notifications) }
         else if let page = d.string(forKey: "openAssistantPage") {
@@ -380,7 +390,7 @@ enum SettingsPage: Hashable {
     /// Settings › Connectors › the chat connector; `manager`: whose (Messages' Settings names the default's, whose
     /// account its chats follow; nil: the current assistant's).
     case feishu(manager: String? = nil)
-    case models, agents, appearance, about, pairing, computers
+    case models, agents, labs, appearance, about, pairing, computers
     /// Settings › Advanced (#13395): the rows Settings home leaves out (`SettingsCatalog.advanced`).
     case advanced
     /// Settings › Templates (#17129): shared JSON/link preview and the opt-in native Agent console.
@@ -465,7 +475,7 @@ private struct SettingsDestinations: ViewModifier {
         content
             .navigationDestination(for: SettingsPage.self) { destination($0).splitDetailPage() }
             .navigationDestination(for: AssistantProfileRoute.self) { $0.destination.splitDetailPage() }
-            .navigationDestination(for: MachineListRoute.self) { _ in MachinesView(settingsScope: true).splitDetailPage() }
+            .navigationDestination(for: MachineListRoute.self) { r in MachinesView(settingsScope: true, initialSection: r.section).splitDetailPage() }
             .navigationDestination(for: ModelLaunchersRoute.self) { r in ModelLaunchersView(route: r).splitDetailPage() }
             .navigationDestination(for: ModelPurposeRoute.self) { r in ModelPurposeEditorView(purposeID: r.id).splitDetailPage() }
             .navigationDestination(for: ModelLauncherRoute.self) { r in ModelLauncherDetailView(name: r.name).splitDetailPage() }
@@ -496,6 +506,7 @@ private struct SettingsDestinations: ViewModifier {
         case .advanced: SettingsAdvancedPage()
         case .templates: NativeTemplatesView()
         case .agents: SettingsAgentView()
+        case .labs: LabsSettingsView()
         case .appearance: AppearanceSettingsPage()
         case .about: SettingsAboutPage()
         case .devExport: DevExportPage()
@@ -529,7 +540,7 @@ private struct SettingsDestinations: ViewModifier {
         case .phoneData: PhoneDataView()
         case .iphoneSetup:
             #if os(iOS)
-            IPhoneSetupView()
+            IPhoneSetupGate { IPhoneSetupView() }
             #else
             EmptyView()
             #endif
@@ -585,41 +596,6 @@ private struct SettingsDestinations: ViewModifier {
 
 }
 
-/// Settings in Demo Mode: what it is, and the two ways out.
-private struct DemoSection: View {
-    @Environment(AppModel.self) private var model
-    var pair: () -> Void
-
-    var body: some View {
-        Section {
-            Group {
-                Button(action: pair) {
-                    if AppStyle.current.usesBeautifulUI {
-                        SettingsRow(title: String(localized: "Connect My Hub"), symbol: Theme.Icon.scanCode, tint: Theme.accent)
-                    } else {
-                        Label("Connect My Hub", systemImage: Theme.Icon.scanCode).lineLimit(1)
-                    }
-                }
-                .modifier(SettingsButtonLook())
-                Button(role: .destructive) { model.unpair() } label: {
-                    if AppStyle.current.usesBeautifulUI {
-                        SettingsRow(title: String(localized: "Exit Demo Mode"), symbol: "rectangle.portrait.and.arrow.right", tint: Theme.danger)
-                    } else {
-                        Label("Exit Demo Mode", systemImage: "rectangle.portrait.and.arrow.right").lineLimit(1)
-                    }
-                }
-                .modifier(SettingsButtonLook())
-                .accessibilityIdentifier("settings.leaveDemo")
-            }
-            .bareListRow()
-        } header: {
-            SettingsHeading(String(localized: "Demo Mode"))
-        } footer: {
-            Text("The machines, agents, chats, and inbox you see are demo data. Nothing connects to a server, and messages, approvals, and other actions aren't actually sent. Connecting your own hub exits demo mode automatically.")
-        }
-    }
-}
-
 /// Settings › Connectors › This iPhone: which of the device's data Claude may use (phone_* tools). One switch per source, and
 /// the switch is the whole state: on = what the hub is offered (2026-11-01, no Allowed / Tap to Allow labels), that is turned
 /// on and allowed, or turned on and not asked yet for a source whose first use asks (`PhoneDataSource.asksWhenUsed`, #7659).
@@ -636,8 +612,8 @@ struct PhoneDataView: View {
         List {
             #if os(iOS)
             // Being operated by the assistant through a computer (docs/extensions/iphone.md): the guided setup, first,
-            // always offered on an iPhone (#8199).
-            IPhoneSetupEntry()
+            // offered on an iPhone (#8199) while the hub's phone-extra module is on (#13431).
+            if PhoneExtraModule.controlEntry.isOffered { IPhoneSetupEntry() }
             #endif
             Section {
                 ForEach(PhoneDataSource.onThisDevice) { s in
@@ -681,6 +657,8 @@ struct PhoneDataView: View {
             }
             // Reminders imported as to-dos (#4009): only while Persona may read Reminders (not while it is on but not asked yet).
             if isOn(.reminders) && status(.reminders).isUsable { RemindersImportSection() }
+            // The phone's calendar events on the to-dos calendar (#18857): read here only, asked for only here.
+            CalendarEventsSection()
             #endif
         }
         .themedPage()
@@ -728,6 +706,9 @@ struct PhoneDataView: View {
             s.isEnabled = true
             enabled[s] = true
             Haptics.tap()
+        } else if st == .unavailable {
+            s.isEnabled = false
+            enabled[s] = false
         } else {
             // Refused: iOS asks only once, so the rest is in its Settings; the switch stays off until it is allowed there.
             model.toast = Toast(String(localized: "Allow Persona to access \(s.title) in Settings"), style: .info)
@@ -819,6 +800,63 @@ private struct RemindersImportSection: View {
 }
 #endif
 
+#if os(iOS)
+/// Settings › Phone Data › Calendar: this iPhone's events on the to-dos calendar (#18857, `PhoneCalendarEvents`). Off by
+/// default. Turning it on asks for calendar access, the one place it is asked for (the calendar itself never asks);
+/// refused, it stays off and Settings opens where it can be allowed. Read on the phone only, never written back.
+private struct CalendarEventsSection: View {
+    @Environment(AppModel.self) private var model
+    @StoredValue(PhoneCalendarEvents.enabledKey) private var shown = false
+    @State private var asking = false
+
+    var body: some View {
+        Section {
+            HStack(spacing: Theme.Space.s) {
+                Toggle(isOn: Binding(get: { shown }, set: { on in Task { await set(on) } })) {
+                    Text("Show Events in the To-dos Calendar") // a switch's title: wraps at large sizes
+                }
+                .disabled(asking)
+                if asking { ProgressView() }
+            }
+            .accessibilityIdentifier("calendar-events-in-todos")
+        } header: {
+            Text("Calendar")
+        } footer: {
+            Text("This iPhone's calendar events appear in the to-dos calendar, read on this iPhone only: nothing goes to the hub, and nothing is written back to Calendar. iOS asks for calendar access when you turn this on. [Phone Events]")
+        }
+    }
+
+    private func set(_ on: Bool) async {
+        guard on else {
+            shown = false
+            return
+        }
+        #if DEBUG
+        // `-calendarSampleEvents YES`: made-up events, no access asked (the UI tests never meet the system's prompt)
+        if PhoneCalendarEvents.sampled {
+            shown = true
+            return
+        }
+        #endif
+        var status = await CalendarAccess.statusesOffMain().events
+        if status == .notDetermined {
+            asking = true
+            status = await CalendarAccess.requestEvents()
+            asking = false
+        }
+        if status == .granted {
+            shown = true
+            Haptics.tap()
+        } else {
+            // refused before, or only allowed to add events: the rest is in iOS Settings, and the switch stays off
+            shown = false
+            model.toast = Toast(String(localized: "Allow Persona to access \(String(localized: "Calendar")) in Settings"), style: .info)
+            if let url = URL(string: UIApplication.openSettingsURLString) { await UIApplication.shared.open(url) }
+        }
+    }
+}
+#endif
+
 /// A data source's icon: the iPhone app it comes from, else its symbol on a tile of the same size and shape.
 private struct SourceIcon: View {
     var source: PhoneDataSource
@@ -892,9 +930,15 @@ struct WelcomeView: View {
     @State private var pair: PairView.Start?
     @State private var guide: LinkTarget?
     @State private var showHelp = false
+    #if os(visionOS)
+    private static let pairTitle = String(localized: "Paste Pairing Link")
+    private static let pairIcon = Theme.Icon.pairing
+    fileprivate static let pairHint = String(localized: "Copy the pairing link from hub setup or from Devices › Connect a new device on a connected device.")
+    #else
     private static let pairTitle = String(localized: "Scan to connect a hub")
     private static let pairIcon = Theme.Icon.scanCode
-    private static let pairHint = String(localized: "Setting up the hub shows a QR code; or, on a device that's already connected, open Settings › Devices › Connect a new device")
+    private static let pairHint = String(localized: "Setting up the hub shows a QR code; or, on a device that's already connected, open Devices in Settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web) and choose Connect a new device.")
+    #endif
 
     var body: some View {
         GeometryReader { bounds in
@@ -996,19 +1040,34 @@ struct PairView: View {
     @State private var connecting = false
     @State private var passwordMode: Bool
     @State private var error: String?
+    #if os(visionOS)
+    @State private var pairingLink = ""
+    @State private var linkError: String?
+    #else
     @State private var scanning = DataScannerViewController.isSupported && DataScannerViewController.isAvailable
+    #endif
     /// The code was refused as expired or used (401 invalid_token): say so, and offer to scan again.
     @State private var expired = false
     @State private var showOther = false
     /// A scanned pairing link waiting for the user's Connect (#9929): a code read off a screen asks first, as a link
     /// from outside the app does.
     @State private var confirming: PairConfirmation?
+    /// Last scanned/picked pairing link so `hub`, `alt`, and `via` survive confirmation or adding Access fields (#19592).
+    @State private var scannedLink: PairingLink?
     #if os(iOS)
     @State private var pickedPhoto: PhotosPickerItem?
     @State private var readingPhoto = false
     #endif
 
-    init(start: Start = .password) {
+    init() {
+        #if os(visionOS)
+        self.init(start: .scan)
+        #else
+        self.init(start: .password)
+        #endif
+    }
+
+    init(start: Start) {
         self.start = start
         _passwordMode = State(initialValue: start == .password)
     }
@@ -1021,30 +1080,44 @@ struct PairView: View {
                 Section {
                     Picker("Connection method", selection: $passwordMode) {
                         Text("Password sign-in").tag(true)
+                        #if os(visionOS)
+                        Text("Persona pairing link").tag(false)
+                        #else
                         Text("Scan or token").tag(false)
+                        #endif
                     }.pickerStyle(.segmented)
                 }
                 if passwordMode {
                     Section("Password sign-in") {
                         TextField("HTTPS hub address", text: $url).autocorrectionDisabled()
+                        #if os(visionOS)
+                        Text("Enter the connection password set by your administrator in the system sign-in window. Use a pairing link for self-signed certificates.")
+                            .font(Theme.Font.caption).foregroundStyle(.secondary)
+                        #else
                         Text("Enter the connection password set by your administrator in the system sign-in window. Use QR pairing for self-signed certificates.")
                             .font(Theme.Font.caption).foregroundStyle(.secondary)
+                        #endif
                     }
                 }
                 if !passwordMode && expired {
                     Section {
                         Label("This code has expired or was already used; get a new one", systemImage: Theme.Icon.error)
                             .font(Theme.Font.secondaryStrong).foregroundStyle(Theme.danger)
+                        #if !os(visionOS)
                         Button {
                             expired = false
                             error = nil
                             scanning = DataScannerViewController.isSupported && DataScannerViewController.isAvailable
                         } label: { Label("Scan again", systemImage: Theme.Icon.scanCode).lineLimit(1) }
                         .accessibilityIdentifier("pair.rescan")
+                        #endif
                     } footer: {
-                        Text("Get a new code on the screen from setting up the hub, or on a connected device in Settings › Devices › Connect a new device.")
+                        Text("Get a new code from setting up the hub, or on a connected device under Devices › Connect a new device in Settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web).")
                     }
                 }
+                #if os(visionOS)
+                if !passwordMode && !other { linkSection }
+                #elseif os(iOS)
                 if !passwordMode && scanning && !other {
                     Section {
                         QRScanner { code in accept(code) }
@@ -1052,10 +1125,9 @@ struct PairView: View {
                         .clipShape(.rect(cornerRadius: Theme.Radius.card, style: .continuous))
                         .listRowInsets(EdgeInsets())
                     } footer: {
-                        Text("Scan the QR code shown when the hub was set up, or the one from Settings › Devices › Connect a new device on a connected device.")
+                        Text("Scan the QR code shown when the hub was set up, or the one from Devices › Connect a new device in Settings on a connected device (under Advanced › Devices & Pairing on Apple, or Advanced on Web).")
                     }
                 }
-                #if os(iOS)
                 if !passwordMode && !other && confirming == nil {
                     Section {
                         PhotosPicker(selection: $pickedPhoto, matching: .images) {
@@ -1085,7 +1157,7 @@ struct PairView: View {
                 if let error { Section { Text(error).foregroundStyle(Theme.danger).font(Theme.Font.caption) } }
             }
             .themedPage()
-            .pairConfirmation($confirming) { _ in Task { await connect() } }
+            .pairConfirmation($confirming) { confirmation in Task { await connect(link: confirmation.link) } }
             #if DEBUG
             // `-showPairAccess YES`: Cloudflare Access opened (screenshots), its fields from `-seedCloudflareAccess id:secret`;
             // `-showPairAccess <pairing link>` also pairs with it at once (the Access error, MOCK_CF_ACCESS).
@@ -1095,17 +1167,57 @@ struct PairView: View {
                 showAccess = true
                 let parts = (d.string(forKey: "seedCloudflareAccess") ?? "").split(separator: ":", maxSplits: 1).map(String.init)
                 if parts.count == 2 { accessID = parts[0]; accessSecret = parts[1] }
-                if let cfg = ServerConfig(pairURL: s) {
-                    url = cfg.url.absoluteString
-                    token = cfg.token
+                if let link = PairingLink(link: s) {
+                    scannedLink = link
+                    url = link.config.url.absoluteString
+                    token = link.config.token
                     passwordMode = false
-                    Task { await connect() }
+                    Task { await connect(link: link) }
                 }
             }
             #endif
             .modifier(PairSheetChrome(url: $url, token: $token, passwordMode: $passwordMode, connecting: connecting, connect: { await connect() }))
         }
     }
+
+    #if os(visionOS)
+    private var linkSection: some View {
+        Section {
+            TextField("Persona pairing link", text: $pairingLink)
+                .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                .privacySensitive()
+                .accessibilityIdentifier("pair.link")
+                .onChange(of: pairingLink) { _, _ in linkError = nil }
+            Button("Continue") { reviewLink() }
+                .disabled(pairingLink.isEmpty || connecting)
+                .accessibilityIdentifier("pair.link.confirm")
+            if let linkError {
+                Text(linkError).foregroundStyle(Theme.danger).font(Theme.Font.caption)
+            }
+        } footer: { Text(WelcomeView.pairHint) }
+    }
+
+    private func reviewLink() {
+        let link = pairingLink.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let url = URL(string: link), ServerConfig.isComputerLink(url) {
+            linkError = String(localized: "Open this link on the computer you're adding")
+            return
+        }
+        guard ServerConfig.isPairLink(link) else {
+            linkError = String(localized: "Invalid link")
+            return
+        }
+        guard let parsed = PairingLink(link: link),
+              let scheme = parsed.config.url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = parsed.config.url.host(), !host.isEmpty else {
+            linkError = String(localized: "The pairing link is incomplete. Copy it again.")
+            return
+        }
+        error = nil
+        expired = false
+        confirming = PairConfirmation(parsed, paired: model.registry.hubs)
+    }
+    #endif
 
     /// Other ways: the address and the one-time code typed in, an SSH tunnel, and how the hub prints a code on its machine.
     @ViewBuilder private var otherWays: some View {
@@ -1200,17 +1312,18 @@ extension AppModel {
 }
 
 extension PairView {
+    #if os(iOS)
     /// Camera and a picked photo use the same confirmation and connection path (#11057).
     private func accept(_ code: String) {
-        guard let cfg = ServerConfig(pairURL: code) else { return }
-        url = cfg.url.absoluteString
-        token = cfg.token
+        guard let link = PairingLink(link: code) else { return }
+        scannedLink = link
+        url = link.config.url.absoluteString
+        token = link.config.token
         passwordMode = false
         scanning = false
-        confirming = PairConfirmation(cfg, paired: model.registry.hubs.map(\.config))
+        confirming = PairConfirmation(link, paired: model.registry.hubs)
     }
 
-    #if os(iOS)
     private func choosePhoto(_ item: PhotosPickerItem?) {
         guard let item, !readingPhoto else { return }
         pickedPhoto = nil
@@ -1236,14 +1349,26 @@ extension PairView {
     }
     #endif
 
-    fileprivate func connect() async {
+    fileprivate func connect(link: PairingLink? = nil) async {
         if passwordMode { await passwordLogin(); return }
-        guard let u = URL(string: url.trimmingCharacters(in: .whitespaces)) else { return }
+        let trimmedURL = url.trimmingCharacters(in: .whitespaces)
+        let trimmedToken = link?.config.token ?? token.trimmingCharacters(in: .whitespaces)
+        guard let u = link?.config.url ?? URL(string: trimmedURL) else { return }
+        let config = ServerConfig(url: u, token: trimmedToken, access: HubAccess(clientID: accessID, clientSecret: accessSecret))
+        let effective: PairingLink
+        if var given = link {
+            given.config = config
+            effective = given
+        } else if var scanned = scannedLink, scanned.config.url == u, scanned.config.token == trimmedToken {
+            scanned.config = config
+            effective = scanned
+        } else {
+            effective = PairingLink(config: config)
+        }
         connecting = true
         defer { connecting = false }
         do {
-            try await model.pair(ServerConfig(url: u, token: token.trimmingCharacters(in: .whitespaces),
-                                              access: HubAccess(clientID: accessID, clientSecret: accessSecret)), ssh: ssh)
+            try await model.pair(effective, ssh: ssh)
             Haptics.success()
             dismiss()
         } catch {
@@ -1260,7 +1385,9 @@ extension PairView {
             } else {
             if !error.isCancellation { self.error = String(localized: "Couldn't connect: \(error.localizedDescription). Make sure your phone can reach the address (for example, on the same network or VPN), or connect through an SSH tunnel.") }
             }
+            #if os(iOS)
             if !expired { scanning = DataScannerViewController.isSupported && DataScannerViewController.isAvailable } // scan again
+            #endif
             Haptics.error()
         }
     }
@@ -1371,7 +1498,7 @@ struct MachinesSettingsRow: View {
     @State private var summary = ""
 
     var body: some View {
-        SettingsRow(title: String(localized: "Machines"), symbol: Theme.Icon.machines, tint: Theme.Hue.blue, value: summary)
+        SettingsRow(title: String(localized: "Resources"), symbol: Theme.Icon.machines, tint: Theme.Hue.blue, value: summary)
             .task { update() }
             .onChange(of: model.machines) { update() }
             .onChange(of: model.assistantManagerID) { update() }
@@ -1542,4 +1669,40 @@ struct SettingsButtonLook: ViewModifier {
 extension EnvironmentValues {
     /// Settings is a sheet of its own (the iPad's, docs/apple/ios.md「iPad」): its × closes it, as over the shell.
     @Entry var settingsSheet = false
+}
+
+/// Applies Settings' `.pageSearchable` with `.automatic` placement under vertical side bars (iPhone Duo) to prevent
+/// UIKit's collapsible drawer search bar from entering a safe-area layout loop during interactive back-swipes (#12777).
+private struct SettingsSearchable: ViewModifier {
+    @Binding var text: String
+    let prompt: String
+
+    #if compiler(>=6.4) && os(iOS)
+    @available(iOS 27.1, *)
+    private struct VerticalEdgeAware: ViewModifier {
+        @Environment(\.toolbarVerticalEdge) private var edge
+        @Binding var text: String
+        let prompt: String
+
+        func body(content: Content) -> some View {
+            content.pageSearchable(
+                text: $text,
+                placement: SettingsView.searchPlacement(verticalBars: edge != nil),
+                prompt: prompt
+            )
+        }
+    }
+    #endif
+
+    func body(content: Content) -> some View {
+        #if compiler(>=6.4) && os(iOS)
+        if #available(iOS 27.1, *) {
+            content.modifier(VerticalEdgeAware(text: $text, prompt: prompt))
+        } else {
+            content.pageSearchable(text: $text, placement: SettingsView.searchPlacement(verticalBars: false), prompt: prompt)
+        }
+        #else
+        content.pageSearchable(text: $text, placement: SettingsView.searchPlacement(verticalBars: false), prompt: prompt)
+        #endif
+    }
 }

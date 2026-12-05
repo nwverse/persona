@@ -535,18 +535,17 @@ func (s *Service) uploadBytesInto(ctx context.Context, machine, name string, dat
 // textChannels are the connected IM plugin channels with their settings: what asks, pushes and the mirror go to.
 // Mention channels stay out of this proactive fan-out; only their own request/answer run uses the unified pipeline.
 func (s *Service) textChannels(ctx context.Context) []channel.View {
+	if err := s.ensureSettingsReadable(ctx); err != nil {
+		return nil
+	}
 	list, err := s.channelsNow(ctx)
 	if err != nil {
 		return nil
 	}
 	var out []channel.View
-	v2, err := s.integrationsV2On(ctx)
-	if err != nil {
-		return nil
-	}
 	for _, v := range list {
 		if v.Source == channel.SourcePlugin && v.Kind == channel.KindIM && v.State == channel.StateConnected {
-			out = append(out, s.filledChannel(ctx, v, v2))
+			out = append(out, s.filledChannel(ctx, v))
 		}
 	}
 	return out
@@ -981,6 +980,10 @@ func (s *Service) channelPushTold(parent context.Context, machine, session, titl
 // extensionMirror sends a turn that ended without being asked for in a channel: the main conversation's to those
 // with sync on, a scheduled task's own conversation's to those with pushes on.
 func (s *Service) extensionMirror(ctx context.Context, machine, session string) {
+	s.extensionMirrorChecked(ctx, machine, session, false)
+}
+
+func (s *Service) extensionMirrorChecked(ctx context.Context, machine, session string, quietCleared bool) {
 	parent := ctx // what each channel's send gets its own time from (eachChannel)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -996,6 +999,9 @@ func (s *Service) extensionMirror(ctx context.Context, machine, session string) 
 	main := s.isMainOn(ctx, machine, session)
 	task := s.taskOfConversation(ctx, machine, session)
 	if !main && task == "" {
+		return
+	}
+	if !quietCleared && s.quietTaskTurn(ctx, machine, session) {
 		return
 	}
 	sess, ok := s.session(ctx, machine, session)
@@ -1089,18 +1095,16 @@ func (s *Service) taskOfConversation(ctx context.Context, machine, session strin
 	return ""
 }
 
-// stripContext leaves out the context blocks of a message (what the user wrote is after them); a block left open
-// ends it.
+// stripContext leaves out the context blocks of a message (what the user wrote is after them); a clipped block left
+// open at the start of a line ends it, while inline literal tag mentions in the user's own words stay intact.
 func stripContext(s string) string {
-	s = contextBlockRe.ReplaceAllString(s, "")
-	if loc := contextOpenRe.FindStringIndex(s); loc != nil {
+	s = compat.StripContextBlocks(s, "", false)
+	if loc := clippedContextOpenRe.FindStringIndex(s); loc != nil {
 		s = s[:loc[0]]
 	}
 	return strings.TrimSpace(s)
 }
 
-// contextBlockRe and contextOpenRe are a <persona-context> block.
-var (
-	contextBlockRe = lazyre.New(`(?s)<` + compat.ContextPattern() + `\b[^>]*>.*?</` + compat.ContextPattern() + `>`)
-	contextOpenRe  = lazyre.New(`<` + compat.ContextPattern() + `\b`)
-)
+// clippedContextOpenRe matches an unclosed context block truncated at line start (either followed immediately by
+// a newline after '>' or cut off before '>'), never inline user prose like "请修 <persona-context> 问题".
+var clippedContextOpenRe = lazyre.New(`(?:^|\n)<` + compat.ContextPattern() + `(?:\b[^<>]*(?:>\r?\n|$)|$)`)

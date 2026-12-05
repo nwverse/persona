@@ -524,3 +524,293 @@ func TestFormulaArgumentsTypedOrReferenced(t *testing.T) {
 		}
 	}
 }
+
+func makeZip(t *testing.T, entries map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, body := range entries {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestCheckOOXMLEdges(t *testing.T) {
+	docxBytes := makeZip(t, map[string]string{
+		"word/document.xml": `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+			`<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>` +
+			`<w:r><w:instrText>HYPERLINK "https://example.com"</w:instrText></w:r>` +
+			`<w:r><w:t>Clean</w:t><w:tab/><w:t>Title</w:t></w:r>` +
+			`<w:del><w:r><w:delText>removed</w:delText></w:r></w:del>` +
+			`</w:p>` +
+			`<w:p><w:pPr><w:numPr><w:numId w:val="0"/></w:numPr></w:pPr>` +
+			`<w:r><w:t>Before </w:t></w:r>` +
+			`<w:r><w:drawing><w:txbxContent><w:p><w:r><w:t>Box</w:t></w:r></w:p></w:txbxContent></w:drawing></w:r>` +
+			`<w:r><w:t>After</w:t></w:r>` +
+			`</w:p>` +
+			`</w:body></w:document>`,
+	})
+	docInfo := check(t, docxBytes, ".docx")
+	if fmt.Sprint(docInfo["headings"]) != "[Clean Title]" {
+		t.Errorf("docx headings = %v, want [Clean Title]", docInfo["headings"])
+	}
+	if docInfo["list_items"] != 0.0 || docInfo["paragraphs"] != 1.0 {
+		t.Errorf("docx list_items=%v paragraphs=%v, want 0 and 1", docInfo["list_items"], docInfo["paragraphs"])
+	}
+	// "Clean Title" (11) + "Before After" (12) + "Box" (3) = 26 visible runes (no HYPERLINK or delText).
+	if chars, _ := docInfo["characters"].(float64); chars > 30 {
+		t.Errorf("docx characters = %v, leaked instrText/delText", chars)
+	}
+
+	xlsxBytes := makeZip(t, map[string]string{
+		"xl/workbook.xml": `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ` +
+			`xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+			`<sheets><sheet name="OutOfOrder" r:id="rId1"/><sheet name="ImplicitRefs" r:id="rId2"/></sheets></workbook>`,
+		"xl/_rels/workbook.xml.rels": `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+			`<Relationship Id="rId1" Target="worksheets\sheet1.xml"/>` +
+			`<Relationship Id="rId2" Target="/xl//worksheets/sheet2.xml"/>` +
+			`</Relationships>`,
+		"xl/sharedStrings.xml": `<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+			`<si><t>Alpha</t></si><si><t>Gamma</t></si></sst>`,
+		"xl/worksheets/sheet1.xml": `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+			`<row r="1">` +
+			`<c r="C1" t="s"><v>1</v></c>` +
+			`<c r="$A$1" t="s"><v>0</v></c>` +
+			`<c r="B1" t="s"><v>99</v></c>` +
+			`</row></sheetData></worksheet>`,
+		"xl/worksheets/sheet2.xml": `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+			`<row><c t="inlineStr"><is><t>Col1</t></is></c><c><v>42</v></c></row>` +
+			`<row><c><v>7</v></c></row>` +
+			`</sheetData></worksheet>`,
+	})
+	xlsInfo := check(t, xlsxBytes, ".xlsx")
+	sheets, _ := xlsInfo["sheets"].([]any)
+	if len(sheets) != 2 {
+		t.Fatalf("xlsx sheets = %v", xlsInfo)
+	}
+	s1 := sheets[0].(map[string]any)
+	if fmt.Sprint(s1["first_row"]) != "[Alpha  Gamma]" || s1["range"] != "A1:C1" {
+		t.Errorf("sheet1 = %v, want first_row=[Alpha \"\" Gamma] and range=A1:C1", s1)
+	}
+	s2 := sheets[1].(map[string]any)
+	if fmt.Sprint(s2["first_row"]) != "[Col1 42]" || s2["range"] != "A1:B2" {
+		t.Errorf("sheet2 = %v, want first_row=[Col1 42] and range=A1:B2", s2)
+	}
+}
+
+func TestOfficeCLIAndOOXMLEdges(t *testing.T) {
+	dir := t.TempDir()
+	md := filepath.Join(dir, "notes.md")
+	if err := os.WriteFile(md, []byte("# Plan\n\nBody.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Uppercase -o extension strips extension cleanly from default coreProps title.
+	upperOut := filepath.Join(dir, "QuarterlyReport.DOCX")
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"docx", md, "-o", upperOut}, &out, &errOut); code != 0 {
+		t.Fatalf("uppercase -o exit %d: %s", code, errOut.String())
+	}
+	upperBytes, err := os.ReadFile(upperOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if core := parts(t, upperBytes)["docProps/core.xml"]; !strings.Contains(core, "<dc:title>QuarterlyReport</dc:title>") {
+		t.Fatalf("coreProps title = %s, want <dc:title>QuarterlyReport</dc:title>", core)
+	}
+
+	// Dotfile input without a second dot preserves its stem (.notes -> .notes.docx), while bare -o .docx is rejected.
+	dotIn := filepath.Join(dir, ".notes")
+	if err := os.WriteFile(dotIn, []byte("# Hidden\n\nBody.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := Main([]string{"docx", dotIn}, &out, &errOut); code != 0 {
+		t.Fatalf("dotfile exit %d: %s", code, errOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".notes.docx")); err != nil {
+		t.Fatalf("expected .notes.docx to be created: %v", err)
+	}
+	errOut.Reset()
+	if code := Main([]string{"docx", md, "-o", filepath.Join(dir, ".docx")}, io.Discard, &errOut); code != 2 {
+		t.Fatalf("bare -o .docx exit %d, want 2 (%s)", code, errOut.String())
+	}
+
+	// Empty ZIP archive (PK\x05\x06) is rejected as an archive/Office file rather than treated as Markdown.
+	emptyZip := filepath.Join(dir, "empty.bin")
+	if err := os.WriteFile(emptyZip, makeZip(t, nil), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	errOut.Reset()
+	if code := Main([]string{"docx", emptyZip, "-o", filepath.Join(dir, "empty-out.docx")}, io.Discard, &errOut); code != 2 {
+		t.Fatalf("empty zip input exit %d, want 2 (%s)", code, errOut.String())
+	}
+
+	// Break-only Markdown returns errEmpty in Docx (matching Pptx), and empty code blocks keep valid <w:p>/<a:p>.
+	if _, err := Docx([]byte("---\n\n---\n"), dir, ""); !errors.Is(err, errEmpty) {
+		t.Fatalf("Docx break-only err = %v, want errEmpty", err)
+	}
+	codeDocx, err := Docx([]byte("```\n```\n"), dir, "")
+	if err != nil {
+		t.Fatalf("Docx empty code block err = %v", err)
+	}
+	if !strings.Contains(parts(t, codeDocx)["word/document.xml"], `<w:pStyle w:val="Code"/>`) {
+		t.Fatalf("Docx empty code block missing Code paragraph: %s", parts(t, codeDocx)["word/document.xml"])
+	}
+	codePptx, err := Pptx([]byte("# Slide\n\n```\n```\n"), dir, "")
+	if err != nil {
+		t.Fatalf("Pptx empty code block err = %v", err)
+	}
+	if slide1 := parts(t, codePptx)["ppt/slides/slide1.xml"]; strings.Contains(slide1, `<a:lstStyle/></p:txBody>`) {
+		t.Fatalf("Pptx empty code block emitted <p:txBody> with zero <a:p>: %s", slide1)
+	}
+
+	// Xlsx rejects trailing JSON tokens, sanitizes sheet names, ignores quoted format literals, and caps widths at 255.
+	if _, err := Xlsx([]byte(`{"sheets":[{"rows":[[1]]}]}{"extra":true}`), ""); err == nil {
+		t.Fatal("expected trailing JSON tokens to fail")
+	}
+	wbSpec := `{"sheets":[` +
+		`{"name":"'Quoted'","rows":[["2026-01-31","=SUM(\"1_000\")","=ABS(\"0x1p4\")","=COUNT(\"1_000\",\"0x1p4\")"]],"formats":["0 \"added\"","","",""],"widths":[400]},` +
+		`{"name":"History","rows":[[1]]},` +
+		`{"name":"` + strings.Repeat("a", 30) + `'b","rows":[[1]]}` +
+		`]}`
+	wbBytes, err := Xlsx([]byte(wbSpec), "")
+	if err != nil {
+		t.Fatalf("Xlsx err = %v", err)
+	}
+	wbParts := parts(t, wbBytes)
+	wbXML := wbParts["xl/workbook.xml"]
+	if !strings.Contains(wbXML, `name="Quoted"`) || strings.Contains(wbXML, `name="History"`) || strings.Contains(wbXML, `'"`) {
+		t.Fatalf("unexpected sheet names in workbook.xml: %s", wbXML)
+	}
+	s1 := wbParts["xl/worksheets/sheet1.xml"]
+	for _, want := range []string{
+		`width="255.0"`,
+		`<c r="A1" s="2" t="inlineStr"><is><t xml:space="preserve">2026-01-31</t></is></c>`,
+		`<c r="B1" t="e"><f>SUM(&quot;1_000&quot;)</f><v>#VALUE!</v></c>`,
+		`<c r="C1" t="e"><f>ABS(&quot;0x1p4&quot;)</f><v>#VALUE!</v></c>`,
+		`<c r="D1"><f>COUNT(&quot;1_000&quot;,&quot;0x1p4&quot;)</f><v>0</v></c>`,
+	} {
+		if !strings.Contains(s1, want) {
+			t.Fatalf("sheet1 missing %s in:\n%s", want, s1)
+		}
+	}
+}
+
+func TestDocxNestedOrderedListStart(t *testing.T) {
+	md := "- Outer bullet\n\n" +
+		"  5. Fifth item\n" +
+		"  6. Sixth item\n\n" +
+		"     9. Ninth sub-item\n\n" +
+		"3. Top-level third\n\n" +
+		"   7. Nested seventh\n"
+
+	data, err := Docx([]byte(md), t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parts(t, data)
+
+	var numbering struct {
+		Abstract []struct {
+			ID     int `xml:"http://schemas.openxmlformats.org/wordprocessingml/2006/main abstractNumId,attr"`
+			Levels []struct {
+				Ilvl  int `xml:"http://schemas.openxmlformats.org/wordprocessingml/2006/main ilvl,attr"`
+				Start struct {
+					Val int `xml:"http://schemas.openxmlformats.org/wordprocessingml/2006/main val,attr"`
+				} `xml:"start"`
+			} `xml:"lvl"`
+		} `xml:"abstractNum"`
+		Nums []struct {
+			ID       int `xml:"http://schemas.openxmlformats.org/wordprocessingml/2006/main numId,attr"`
+			Abstract struct {
+				Val int `xml:"http://schemas.openxmlformats.org/wordprocessingml/2006/main val,attr"`
+			} `xml:"abstractNumId"`
+		} `xml:"num"`
+	}
+	if err := xml.Unmarshal([]byte(p["word/numbering.xml"]), &numbering); err != nil {
+		t.Fatalf("unmarshal numbering.xml: %v", err)
+	}
+
+	absByNum := map[int]int{}
+	for _, n := range numbering.Nums {
+		absByNum[n.ID] = n.Abstract.Val
+	}
+	startOf := map[[2]int]int{}
+	for _, a := range numbering.Abstract {
+		for _, lvl := range a.Levels {
+			startOf[[2]int{a.ID, lvl.Ilvl}] = lvl.Start.Val
+		}
+	}
+
+	var doc struct {
+		Body struct {
+			Paras []struct {
+				PPr struct {
+					NumPr *struct {
+						Ilvl struct {
+							Val int `xml:"http://schemas.openxmlformats.org/wordprocessingml/2006/main val,attr"`
+						} `xml:"ilvl"`
+						NumID struct {
+							Val int `xml:"http://schemas.openxmlformats.org/wordprocessingml/2006/main val,attr"`
+						} `xml:"numId"`
+					} `xml:"numPr"`
+				} `xml:"pPr"`
+				Runs []struct {
+					T string `xml:"t"`
+				} `xml:"r"`
+			} `xml:"p"`
+		} `xml:"body"`
+	}
+	if err := xml.Unmarshal([]byte(p["word/document.xml"]), &doc); err != nil {
+		t.Fatalf("unmarshal document.xml: %v", err)
+	}
+
+	want := map[string]struct{ ilvl, start int }{
+		"Fifth item":      {ilvl: 1, start: 5},
+		"Sixth item":      {ilvl: 1, start: 5},
+		"Ninth sub-item":  {ilvl: 2, start: 9},
+		"Top-level third": {ilvl: 0, start: 3},
+		"Nested seventh":  {ilvl: 1, start: 7},
+	}
+	seen := map[string]bool{}
+	for _, para := range doc.Body.Paras {
+		var text strings.Builder
+		for _, r := range para.Runs {
+			text.WriteString(r.T)
+		}
+		key := text.String()
+		w, ok := want[key]
+		if !ok {
+			continue
+		}
+		seen[key] = true
+		if para.PPr.NumPr == nil {
+			t.Fatalf("%q missing numPr", key)
+		}
+		if para.PPr.NumPr.Ilvl.Val != w.ilvl {
+			t.Fatalf("%q ilvl = %d, want %d", key, para.PPr.NumPr.Ilvl.Val, w.ilvl)
+		}
+		absID, ok := absByNum[para.PPr.NumPr.NumID.Val]
+		if !ok {
+			t.Fatalf("%q unknown numId %d", key, para.PPr.NumPr.NumID.Val)
+		}
+		if got := startOf[[2]int{absID, w.ilvl}]; got != w.start {
+			t.Fatalf("%q (numId=%d abstractNumId=%d ilvl=%d) start = %d, want %d",
+				key, para.PPr.NumPr.NumID.Val, absID, w.ilvl, got, w.start)
+		}
+	}
+	if len(seen) != len(want) {
+		t.Fatalf("matched %d/%d items: %v", len(seen), len(want), seen)
+	}
+}

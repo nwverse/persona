@@ -2,7 +2,7 @@ import { mcpToolNames } from '../../runtime-sdk/lib/compat.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
-import { answerOf, createDshRuntime } from '../lib/dsh.js'
+import { answerOf, createDshRuntime, launchersOfDshModels, parseDshModels, resolveDshModel } from '../lib/dsh.js'
 
 /** A Cordis-like event bus: emit for emit events, waterfall for the answerer chains (registration order, prepend first). */
 function bus() {
@@ -111,7 +111,8 @@ async function setup(t, opts = {}) {
     jobs: opts.jobs,
     models: opts.models,
   }, { socketPath: n.path, pushDelayMs: 5, retryMs: 20, interactions: opts.interactions, maxSessions: opts.maxSessions,
-    runtime: opts.runtime, name: opts.name, launcher: opts.launcher, assistant: opts.assistant, presets: opts.presets })
+    runtime: opts.runtime, name: opts.name, launcher: opts.launcher, assistant: opts.assistant, presets: opts.presets,
+    exposeProviderLaunchers: opts.exposeProviderLaunchers })
   t.after(() => rt.stop())
   return { n, ctl, ev, rt, answered }
 }
@@ -173,7 +174,26 @@ test('pages history back from the end, by turns, before a seq, after a seq and o
   assert.deepEqual(caughtUp.items, [])
   const range = await n.peer.call('session.items', { session_id: 'session-p', from_seq: 2, through_seq: 3 })
   assert.deepEqual(range.items.map((i) => i.text), ['a1', 'two'])
+  assert.deepEqual([range.history, range.from_seq, range.to_seq, range.more], ['dsh:session-p', 1, 3, false])
   await assert.rejects(n.peer.call('session.items', { session_id: 'nope' }), /没有会话/)
+})
+
+test('DSH fold pagination starts at the requested sequence even when the range exceeds the event read buffer', async (t) => {
+  const { n, ctl, rt } = await setup(t)
+  const events = Array.from({ length: 2501 }, (_, seq) => text(seq, 'assistant', `message ${seq}`))
+  ctl.add('session-long', {}, events)
+  rt.start()
+  await n.ready
+
+  const request = { session_id: 'session-long', through_seq: 3000 }
+  const first = await n.peer.call('session.items', { ...request, from_seq: 101 })
+  assert.deepEqual([first.history, first.from_seq, first.to_seq, first.more], ['dsh:session-long', 100, 1100, true])
+  assert.deepEqual(first.items.map(({ seq }) => seq), Array.from({ length: 1000 }, (_, i) => i + 101))
+  const second = await n.peer.call('session.items', { ...request, from_seq: first.to_seq + 1 })
+  assert.deepEqual([second.from_seq, second.to_seq, second.more], [1100, 2100, true])
+  const last = await n.peer.call('session.items', { ...request, from_seq: second.to_seq + 1 })
+  assert.deepEqual([last.from_seq, last.to_seq, last.more], [2100, 2501, false])
+  assert.deepEqual([...first.items, ...second.items, ...last.items].map(({ seq }) => seq), Array.from({ length: 2401 }, (_, i) => i + 101))
 })
 
 test('catch-up over more than 2,000 DSH events begins at the requested cursor', async (t) => {
@@ -1753,41 +1773,55 @@ test('an Agent leader and an assistant keep their own schemas for the same tool 
   assert.equal(agentTools.tools.size, 0)
 })
 
-test('advertises DSH configured models as launchers in hello and launchers.models (#5572)', async (t) => {
+test('advertises only the main DSH launcher by default and expands sub-provider launchers when exposeProviderLaunchers is true (#5572)', async (t) => {
   const dshModels = [
     {
-      provider: 'deepseek',
-      name: 'DeepSeek',
+      provider: 'provider-a',
+      name: 'Provider A',
       models: [
         { id: 'deepseek-chat', name: 'DeepSeek V3', default: true },
         { id: 'deepseek-reasoner', name: 'DeepSeek R1' },
       ],
     },
     {
-      provider: 'anthropic',
-      name: 'Anthropic',
+      provider: 'provider-b',
+      name: 'Provider B',
       models: [
         { id: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
       ],
     },
   ]
+  const parsed = parseDshModels(dshModels)
+  assert.deepEqual(launchersOfDshModels(parsed).map((l) => l.name), ['dsh'])
+  assert.deepEqual(
+    launchersOfDshModels(parsed, 'dsh', 'dsh', { exposeProviderLaunchers: true }).map((l) => l.name),
+    ['dsh', 'provider-a', 'provider-b'],
+  )
+
+  // Default (exposeProviderLaunchers omitted / false): only main dsh launcher is advertised with all models.
   const { n, rt } = await setup(t, { models: dshModels })
   rt.start()
   await n.ready
   assert.equal(n.hello.caps.models, true)
   assert.ok(Array.isArray(n.hello.launchers))
+  assert.deepEqual(n.hello.launchers.map((l) => l.name), ['dsh'])
   const dshLauncher = n.hello.launchers.find((l) => l.name === 'dsh')
   assert.ok(dshLauncher, 'main dsh launcher is advertised')
   assert.equal(dshLauncher.model, 'DeepSeek V3')
   assert.equal(dshLauncher.models.length, 3)
 
-  const anthropicLauncher = n.hello.launchers.find((l) => l.name === 'anthropic')
-  assert.ok(anthropicLauncher, 'provider group launcher is advertised')
-  assert.equal(anthropicLauncher.models.length, 1)
-
   const res = await n.peer.call('launchers.models', {})
   assert.equal(res.agent, 'dsh')
   assert.ok(res.models.some((m) => m.id === 'deepseek-chat'))
+
+  // Explicit opt-in: exposeProviderLaunchers: true expands provider group launchers.
+  const expanded = await setup(t, { models: dshModels, exposeProviderLaunchers: true })
+  expanded.rt.start()
+  await expanded.n.ready
+  assert.deepEqual(expanded.n.hello.launchers.map((l) => l.name), ['dsh', 'provider-a', 'provider-b'])
+  const groupLauncher = expanded.n.hello.launchers.find((l) => l.name === 'provider-b')
+  assert.ok(groupLauncher, 'provider group launcher is advertised when exposeProviderLaunchers is true')
+  assert.equal(groupLauncher.models.length, 1)
 })
 
 test('reads models from the session controller modelCatalog when nothing else provides them (#6451)', async (t) => {
@@ -2168,4 +2202,111 @@ test('answerOf preserves multiSelect options containing commas and keeps mixed c
       { id: 'q-db', selected: [], custom: 'pg, cockroach' },
     ],
   )
+})
+
+test('session.image and session.item reject malformed item_id values with bad_request', async (t) => {
+  const { n, ctl, rt } = await setup(t)
+  ctl.add('session-img', {}, [{
+    type: 'user/message',
+    seq: 0,
+    time: 1_790_000_000_000,
+    surfaceOp: 'append',
+    data: {
+      role: 'user',
+      id: 'u0',
+      source: { kind: 'user' },
+      content: [{ type: 'image', attachment: { attachmentId: 'att-1', mediaType: 'image/png' } }],
+    },
+  }])
+  rt.start()
+  await n.ready
+
+  const valid = await n.peer.call('session.image', { session_id: 'session-img', item_id: '1#0' })
+  assert.equal(valid.mime, 'image/png')
+  assert.equal((await n.peer.call('session.item', { session_id: 'session-img', item_id: '1#0' })).id, '1#0')
+
+  for (const badId of ['1#', '1#-1', '1#0#extra', '01#0', '0x1#0', '1# ', '0#0']) {
+    await assert.rejects(
+      n.peer.call('session.image', { session_id: 'session-img', item_id: badId }),
+      (err) => err.code === 'bad_request',
+      `session.image should reject ${JSON.stringify(badId)}`,
+    )
+    await assert.rejects(
+      n.peer.call('session.item', { session_id: 'session-img', item_id: badId }),
+      (err) => err.code === 'bad_request',
+      `session.item should reject ${JSON.stringify(badId)}`,
+    )
+  }
+})
+
+test('resolveDshModel resolves slash-bearing model IDs and rejects empty provider or model segments', () => {
+  const catalog = parseDshModels([
+    {
+      provider: 'openrouter',
+      name: 'OpenRouter',
+      models: [{ id: 'anthropic/claude-opus-4', name: 'Claude Opus 4' }],
+    },
+    {
+      provider: 'anthropic',
+      name: 'Anthropic',
+      models: [{ id: 'claude-sonnet-4', name: 'Claude Sonnet 4' }],
+    },
+  ])
+
+  assert.deepEqual(
+    resolveDshModel('anthropic/claude-opus-4', 'dsh', catalog),
+    { provider: 'openrouter', model: 'anthropic/claude-opus-4' },
+  )
+  assert.deepEqual(
+    resolveDshModel('openrouter:anthropic/claude-opus-4', 'dsh', catalog),
+    { provider: 'openrouter', model: 'anthropic/claude-opus-4' },
+  )
+  assert.deepEqual(
+    resolveDshModel('openrouter/anthropic/claude-opus-4', 'dsh', catalog),
+    { provider: 'openrouter', model: 'anthropic/claude-opus-4' },
+  )
+  assert.deepEqual(
+    resolveDshModel('anthropic/claude-sonnet-4', 'dsh', catalog),
+    { provider: 'anthropic', model: 'claude-sonnet-4' },
+  )
+  assert.deepEqual(
+    resolveDshModel('anthropic:claude-sonnet-4', 'dsh', catalog),
+    { provider: 'anthropic', model: 'claude-sonnet-4' },
+  )
+
+  for (const bad of ['/claude-sonnet-4', 'anthropic/', ':claude-sonnet-4', 'anthropic:']) {
+    assert.equal(resolveDshModel(bad, 'dsh', catalog), undefined, `catalog should reject ${bad}`)
+    assert.equal(resolveDshModel(bad, 'dsh', []), undefined, `empty catalog should reject ${bad}`)
+  }
+})
+
+test('listSessions handles non-finite and out-of-range timestamps without crashing', async (t) => {
+  const jobs = {
+    list: (id) => id === 'session-ts'
+      ? [{ id: 'job-bad', owner: 'session-ts', kind: 'bash', label: 'build', status: 'running', startedAt: 1e20 }]
+      : [],
+  }
+  const { n, ctl, rt } = await setup(t, { jobs })
+  ctl.add('session-ts', {
+    cwd: '/w/app',
+    updatedAt: 1e20,
+    projections: { kind: 'cached', asOfSeq: 1, values: { title: 'Bad TS', timeContext: { lastMessageTime: Number.NaN } } },
+  })
+  ctl.add('session-ts-child', {
+    cwd: '/w/app',
+    origin: 'subagent',
+    parentSessionId: 'session-ts',
+    running: true,
+    updatedAt: 1e20,
+    projections: { kind: 'cached', values: { subagentTiming: { active: { since: 1e20 } } } },
+  })
+  rt.start()
+  await n.ready
+  const { sessions } = await until('listed with bad timestamps', () => n.last('runtime.sessions'))
+  const row = sessions.find((s) => s.session_id === 'session-ts')
+  assert.ok(row, 'session should still be listed')
+  assert.ok(Number.isFinite(Date.parse(row.updated_at)), 'updated_at should be valid ISO')
+  assert.equal(row.subagents?.[0]?.started_at, undefined)
+  assert.equal(row.subagents?.[0]?.updated_at, undefined)
+  assert.equal(row.background?.[0]?.started_at, undefined)
 })

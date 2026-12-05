@@ -31,6 +31,7 @@ type wsHello struct {
 	Mesh             wsHelloMesh            `json:"mesh"`
 	MessageSendState int                    `json:"message_send_state"`
 	MinAppBuild      int                    `json:"min_app_build"`
+	NotifyReplay     bool                   `json:"notify_replay,omitempty"`
 	Protocol         int                    `json:"protocol"`
 	PublicURL        string                 `json:"public_url,omitempty"`
 	PushGrading      bool                   `json:"push_grading"`
@@ -49,6 +50,11 @@ type wsStreamHello struct {
 	Resumed     bool   `json:"resumed"`
 }
 
+// healthCenter is the primary hub reported by a mesh member on GET /api/v1/health.
+type healthCenter struct {
+	HubID string `json:"hub_id"`
+}
+
 // health answers GET /api/v1/health, the one route without authentication.
 func (h *Hub) health(w http.ResponseWriter, r *http.Request) {
 	h.healthWithSource(w, r, h.sourceOf)
@@ -57,6 +63,9 @@ func (h *Hub) health(w http.ResponseWriter, r *http.Request) {
 func (h *Hub) healthWithSource(w http.ResponseWriter, r *http.Request, sourceOf func(*http.Request) source) {
 	port, fp := h.tlsPin()
 	response := map[string]any{"ok": true, "hub_id": h.hubID(), "hub_name": h.hubName(), "tls_port": port, "fp": fp}
+	if center := h.centerID(); center != "" && center != h.hubID() {
+		response["center"] = healthCenter{HubID: center}
+	}
 	if sourceOf(r) != sourcePublic {
 		response["version"], response["features"] = h.version, h.features()
 		response["channel"], response["build"] = h.build.Channel, h.build.Number
@@ -115,6 +124,10 @@ func (h *Hub) hello() wsHello {
 // helloFor returns hello populated with optional read-only session metadata for roleReadOnly connections.
 func (h *Hub) helloFor(who principal) wsHello {
 	out := h.hello()
+	if who.Role == roleFull {
+		out.Features = append(out.Features, featureDevicePrefs)
+	}
+	out.NotifyReplay = ringable(who.ID) && who.Role != roleScoped && who.Role != roleReadOnly && !h.push.routed(who.ID)
 	if who.Role == roleReadOnly {
 		out.ReadOnly = true
 		if !who.ExpiresAt.IsZero() {

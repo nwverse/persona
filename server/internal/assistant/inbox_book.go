@@ -25,6 +25,7 @@ type inboxBook struct {
 	saving                sync.Mutex              // snapshots and writes in the same order
 	needsYouMu            sync.Mutex              // guards needsYou
 	needsYou              inboxTeller             // the "Needs you" count's teller (tellInboxNeedsYou)
+	scopes                inboxScopeCache         // the extensions' scopes and what each covers, as last read (inbox_scope.go)
 	mark                  map[string]uint64       // bumped on each user parent/done mutation of an id, under mu: a rollback's identity check
 	filing                map[string]*inboxFiling // pending filing ownership, independent of an unrelated parent change
 	epoch                 string                  // the hub's run and its last round applied (InboxRound.Epoch, Seq), under running
@@ -40,7 +41,9 @@ type inboxBook struct {
 	translating           sync.Mutex     // one translation pass at a time (inbox_translate.go)
 	replies               sync.Map       // item id -> *inboxReply: replies to one item, one at a time (inbox_triage.go)
 	handingOff            sync.Map       // item id -> *sync.Mutex: hand-offs of one item, one at a time (inbox_handoff.go)
+	botHandoff            sync.Mutex     // one pass forwarding explicit owner bot mentions to the main conversation
 	telling               sync.Map       // item id -> *sync.Mutex: deliveries to one item's conversation, one at a time (deliverNotes)
+	watchWakes            sync.Map       // session id -> externalWatchWakeMark: active same-chat external watch wake (inbox_external_watch.go)
 	snapshots             inboxSnapshots // the lists answered with a cursor, for GET /api/v1/inbox?since (inbox_delta.go)
 	mutes                 []InboxMute
 	mutesMu               sync.Mutex // one read-change-save of the kept mutes at a time
@@ -81,11 +84,13 @@ type inboxBook struct {
 	// retriaged: the stale "Needs you" items sorted again this run (retriageStale), tried once each. settling: one
 	// handled-elsewhere pass at a time; settleAsked: when each item was last looked at by one (inbox_settle.go). Memory
 	// only, under mu.
-	retriaged   map[string]bool
-	settling    sync.Mutex
-	settleAsked map[string]time.Time
-	settleSeen  map[string]string // the newest later position the settle model said "open" to, by item
-	settlePass  time.Time         // when the last handled-elsewhere pass started
+	retriaged     map[string]bool
+	settling      sync.Mutex
+	settleAsked   map[string]time.Time
+	settleSeen    map[string]string // the newest later position the settle model said "open" to, by item
+	settleNoGroup map[string]bool   // connector ids known to lack group.tool / messages_around support
+	settleGrouped map[string]bool   // connector ids last seen with Group capability enabled
+	settlePass    time.Time         // when the last handled-elsewhere pass started
 	// ruledFails / ruledRetryAt: the passes in a row whose retries of rule-tiered items (RuleOf) went out with no model
 	// answer since, and when the next may go out (retryRuled). Memory only, under mu.
 	ruledFails   int
@@ -135,6 +140,7 @@ func (b *inboxBook) init() {
 		b.extensions, b.builtin, b.kinds, b.names = map[string]bool{}, map[string]bool{}, map[string]string{}, map[string]string{}
 		b.vias = map[string]inboxVia{}
 		b.retriaged, b.settleAsked, b.settleSeen = map[string]bool{}, map[string]time.Time{}, map[string]string{}
+		b.settleNoGroup, b.settleGrouped = map[string]bool{}, map[string]bool{}
 	})
 }
 
@@ -313,9 +319,10 @@ func (b *inboxBook) has(id string) bool {
 }
 
 // add keeps an item a collection starts (from: the source it came from), under b.mu. A plugin connector's, while a
-// round runs, goes to the round's batch and enters the list once triaged (admitInbox); any other straight in.
+// normal round runs, goes to the round's batch and enters the list once triaged (admitInbox).
+// Explicit recovery saves its selected items first so the scoped triage and handoff can find them.
 func (b *inboxBook) add(from string, it *InboxItem) {
-	if b.batch == nil || !b.fromExtension(from) {
+	if b.batch == nil || b.batch.only != nil || !b.fromExtension(from) {
 		b.items[it.ID] = it
 		return
 	}

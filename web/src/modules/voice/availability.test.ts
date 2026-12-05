@@ -69,6 +69,27 @@ describe("whether a conversation offers voice", () => {
     expect(readInfo(null)).toEqual({ protocol: 1, features: [], setup: [] });
   });
 
+  it("ignores whitespace-only setup reasons in readInfo, evaluate, and unavailableNote", () => {
+    expect(readInfo({ protocol: 2, setup: "   " })).toEqual({ protocol: 2, features: [], setup: [] });
+    expect(readInfo({ protocol: 2, setup: ["  ", "  No key  "] })).toEqual({ protocol: 2, features: [], setup: ["No key"] });
+    expect(
+      evaluate({
+        session: session(),
+        extensions: [ext("voice", "running")],
+        info: { kind: "info", info: readInfo({ protocol: 2, setup: "   " }) },
+        browser: ok,
+      }),
+    ).toEqual({ kind: "available", extensionID: "voice" });
+    const waiting = evaluate({
+      session: session(),
+      extensions: [ext("voice", "needs_setup", { needs_setup: ["   "] })],
+      info: undefined,
+      browser: ok,
+    });
+    expect(waiting).toEqual({ kind: "needsSetup", extensionID: "voice", reasons: [] });
+    expect(unavailableNote({ kind: "needsSetup", extensionID: "voice", reasons: ["   "] }, null)?.message.trim()).not.toBe("");
+  });
+
   it("reads what the browser can do", () => {
     const fn = () => {};
     expect(browserVoice({ isSecureContext: true, navigator: { mediaDevices: { getUserMedia: fn } }, AudioWorkletNode: fn })).toEqual({ secure: true, audio: true });
@@ -94,14 +115,65 @@ describe("the hub's HTTPS address", () => {
     expect(httpsAddress({ public_url: "http://x", endpoints: "nope" }, here, "")).toBeNull();
     expect(httpsAddress({ public_url: "https://hub.example.com" }, { ...here, origin: "https://hub.example.com" }, "")).toBeNull();
   });
+
+  it("strips base only on path-segment boundaries and normalizes trailing slashes", () => {
+    expect(
+      httpsAddress(
+        { endpoints: [{ url: "https://hub.example.com", kind: "name" }] },
+        { ...here, pathname: "/apple/s/m/s" },
+        "/app",
+      ),
+    ).toBe("https://hub.example.com/apple/s/m/s?x=1");
+    expect(
+      httpsAddress(
+        { endpoints: [{ url: "https://hub.example.com", kind: "name" }] },
+        { ...here, pathname: "/persona/s/m/s" },
+        "/persona/",
+      ),
+    ).toBe("https://hub.example.com/s/m/s?x=1");
+  });
+
+  it("returns null when already on an advertised https origin/subpath and ignores credentialed URLs", () => {
+    expect(
+      httpsAddress(
+        { public_url: "https://hub.example.com", endpoints: [{ url: "https://[2001:db8::1]:18662", kind: "ipv6" }] },
+        { ...here, origin: "https://hub.example.com" },
+        "",
+      ),
+    ).toBeNull();
+    expect(
+      httpsAddress(
+        { public_url: "https://hub.example.com/persona/", endpoints: [{ url: "https://[2001:db8::1]:18662", kind: "ipv6" }] },
+        { ...here, origin: "https://hub.example.com", pathname: "/persona/s/m/s" },
+        "/persona",
+      ),
+    ).toBeNull();
+    expect(
+      httpsAddress(
+        { public_url: "https://user:pw@hub.example.com", endpoints: [{ url: "  https://hub.example.com:18662  ", kind: "name" }] },
+        here,
+        "",
+      ),
+    ).toBe("https://hub.example.com:18662/s/m/s?x=1");
+  });
 });
 
 describe("the words around a call", () => {
   it("explains HTTP with the hub's HTTPS address when it has one", () => {
     expect(unavailableNote({ kind: "insecure", extensionID: "voice" }, "https://hub.example.com/s/m/s")).toMatchObject({ title: "使用麦克风需要 HTTPS 连接", https: "https://hub.example.com/s/m/s" });
     expect(unavailableNote({ kind: "insecure", extensionID: "voice" }, null)?.https).toBeUndefined();
-    expect(unavailableNote({ kind: "needsSetup", extensionID: "voice", reasons: ["No key"] }, null)).toEqual({ title: "尚未配置实时语音服务", message: "No key", settings: "/settings?tab=extensions&extension=voice" });
+    expect(unavailableNote({ kind: "needsSetup", extensionID: "voice", reasons: ["No key"] }, null)).toEqual({ title: "尚未配置实时语音服务", message: "No key", settings: "/settings?tab=integrations&integration=ext%3Avoice" });
+    expect(unavailableNote({ kind: "needsSetup", extensionID: "voice", manager: "m-work", reasons: ["No key"] }, null)).toEqual({ title: "尚未配置实时语音服务", message: "No key", settings: "/settings?tab=integrations&manager=m-work&integration=ext%3Avoice%40m-work" });
     expect(unavailableNote({ kind: "available", extensionID: "voice" }, null)).toBeNull();
+  });
+
+  it("preserves non-default manager in evaluate and settings links", () => {
+    const a = evaluate({ session: session(), extensions: [ext("voice", "running", { manager: "m-work" })], info: info(2), browser: ok });
+    expect(a).toEqual({ kind: "available", extensionID: "voice", manager: "m-work" });
+    const setup = evaluate({ session: session(), extensions: [ext("voice", "needs_setup", { manager: "m-work", needs_setup: ["No key"] })], info: undefined, browser: ok });
+    expect(setup).toEqual({ kind: "needsSetup", extensionID: "voice", manager: "m-work", reasons: ["No key"] });
+    expect(endNote({ kind: "failed", code: "upstream_forbidden", message: "401" }, "voice", "m-work")?.settings).toBe("/settings?tab=integrations&manager=m-work&integration=ext%3Avoice%40m-work");
+    expect(endNote({ kind: "failed", code: "upstream_forbidden", message: "401" }, "voice", "assistant")?.settings).toBe("/settings?tab=integrations&integration=ext%3Avoice");
   });
 
   it("leaves nothing after the user's own endings, and Continue or Retry after the others", () => {
@@ -112,9 +184,11 @@ describe("the words around a call", () => {
     expect(endNote({ kind: "permissionDenied" }, "voice")).toMatchObject({ again: "retry" });
     expect(endNote({ kind: "rejected", status: 401 }, "voice")).toMatchObject({ again: null });
     expect(endNote({ kind: "failed", code: "upstream_forbidden", message: "401 from upstream" }, "voice")).toEqual({
-      text: "无法连接实时语音服务（Key 无效，或所在地区暂不支持）", again: "retry", settings: "/settings?tab=extensions&extension=voice", details: "401 from upstream",
+      text: "无法连接实时语音服务（Key 无效，或所在地区暂不支持）", again: "retry", settings: "/settings?tab=integrations&integration=ext%3Avoice", details: "401 from upstream",
     });
     expect(endNote({ kind: "modelUnavailable", why: "读不到插件模型列表" }, "voice")).toMatchObject({ settings: "/settings?tab=model-config&purpose=plugin.voice" });
     expect(endNote({ kind: "failed", message: "" }, "voice")).toEqual({ text: "语音服务出现异常", again: "retry", details: undefined });
+    // ended from another of the owner's devices (#21320): said so, nothing to retry
+    expect(endNote({ kind: "failed", code: "ended_elsewhere", message: "x" }, "voice")).toMatchObject({ text: "这通电话已在你的另一台设备上结束。", again: null });
   });
 });

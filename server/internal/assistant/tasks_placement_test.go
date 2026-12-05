@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -27,7 +29,7 @@ func TestUpdatePlanTaskKeepsNotesAddedAfterPlacement(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	task.Placement = &placement{Choice: task.Machine, Reason: task.Why}
+	task.Placement = &placement{Status: placementStatusChosen, Target: task.Machine, Choice: task.Machine, SessionID: "s1", Reason: task.Why}
 	task.noteWhy("The engine used its default launcher")
 	task.noteWhy("Ultracode was skipped")
 	s.updatePlanTask(ctx, plan.ID, 0, task)
@@ -40,7 +42,7 @@ func TestUpdatePlanTaskKeepsNotesAddedAfterPlacement(t *testing.T) {
 	if got.Why != task.Why {
 		t.Fatalf("stored why = %q, want %q", got.Why, task.Why)
 	}
-	if p := got.Placement; p == nil || p.Choice != task.Machine || p.Reason != task.Placement.Reason {
+	if p := got.Placement; p == nil || p.Status != placementStatusChosen || p.Choice != task.Machine || p.SessionID != "s1" || p.Reason != task.Placement.Reason {
 		t.Fatalf("stored placement = %+v, want %+v", p, task.Placement)
 	}
 }
@@ -73,18 +75,6 @@ func TestFixedTaskPreviewKeepsTheRequestedMachine(t *testing.T) {
 	if restored.Tasks[0].MachinePolicy != machineFixed || restored.Tasks[0].Machine != "l4" {
 		t.Fatalf("stored routing changed: %+v", restored)
 	}
-}
-
-func taskStartMachines(f *fakeHub) []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var machines []string
-	for _, call := range f.calls {
-		if call.Method == DeviceSessionStart {
-			machines = append(machines, call.Device)
-		}
-	}
-	return machines
 }
 
 func TestFixedTaskHealthChangesBetweenPreviewDispatchAndRetry(t *testing.T) {
@@ -161,23 +151,24 @@ func TestFixedTaskAsyncAuthenticationFailureIsNotMoved(t *testing.T) {
 	if todo.DoneAt == nil || len(todo.Agents) != 0 || !strings.Contains(todo.StartError, "Not logged in") {
 		t.Fatalf("failure hidden: %+v", todo)
 	}
-	items, _, err := s.feed(context.Background(), "conv9", time.Time{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, item := range items {
-		if item.Kind == feedReceipt {
-			var receipt receiptBody
-			if err := json.Unmarshal(item.Body, &receipt); err != nil {
-				t.Fatal(err)
-			}
-			found = found || receipt.State == "failed"
+	waitFor(t, "asynchronous failure receipt", func() bool {
+		items, _, err := s.feed(context.Background(), "conv9", time.Time{})
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if !found {
-		t.Fatal("missing asynchronous failure receipt")
-	}
+		for _, item := range items {
+			if item.Kind == feedReceipt {
+				var receipt receiptBody
+				if err := json.Unmarshal(item.Body, &receipt); err != nil {
+					t.Fatal(err)
+				}
+				if receipt.State == "failed" {
+					return true
+				}
+			}
+		}
+		return false
+	})
 }
 
 func TestFixedTaskRejectsUnknownPoliciesAndPreservesEdits(t *testing.T) {
@@ -395,32 +386,6 @@ func TestTaskPlanKeepsTheExplicitBypassWhateverTheDefaultsSay(t *testing.T) {
 				t.Fatalf("started permissions = %v, want %q", got, tc.want)
 			}
 		})
-	}
-}
-
-// A saved writable plan starts without a permission, with another mode, or with a card edit that took it away: no
-// permission is required. A read-only task still starts in plan mode.
-func TestStartTakesASavedWritablePlanWithoutPermission(t *testing.T) {
-	s, f := newTaskService(t)
-	ctx := context.Background()
-	for _, saved := range []string{"", "default", "acceptEdits"} {
-		res, err := s.toolTaskPlan(ctx, "conv1", json.RawMessage(`{"tasks":[{"title":"Fix","permission":"bypassPermissions","prompt":"Fix it","machine":"box","cwd":"/code/app"}]}`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		plan, err := s.loadPlan(ctx, regexp.MustCompile(`plan_[0-9a-f]+`).FindString(res))
-		if err != nil {
-			t.Fatal(err)
-		}
-		plan.Tasks[0].Permission = saved
-		if err := s.savePlan(ctx, plan); err != nil {
-			t.Fatal(err)
-		}
-		want := len(f.started()) + 1
-		if _, err := s.startPlan(ctx, plan.ID, []PlanTask{{Permission: ""}}, false); err != nil {
-			t.Fatalf("saved permission %q: %v", saved, err)
-		}
-		waitFor(t, "the start with permission "+saved, func() bool { return len(f.started()) == want })
 	}
 }
 

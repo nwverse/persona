@@ -1,6 +1,7 @@
 package persona.feature.files
 
 import android.content.res.Resources
+import persona.core.contracts.api.InlineFileTooLarge
 import persona.core.hub.HubError
 import persona.core.hub.HubFailure
 
@@ -9,8 +10,13 @@ import persona.core.hub.HubFailure
  * keeping Desktop / Documents / Downloads from personad explains what to allow, a missing file names it), the connection otherwise.
  */
 internal fun filesLoadError(resources: Resources, error: Throwable): String {
+    if (error is InlineFileTooLarge) return resources.getString(R.string.files_sheet_too_big)
     val failure = (error as? HubFailure) ?: generateSequence(error) { it.cause }.take(8).filterIsInstance<HubFailure>().firstOrNull()
         ?: return resources.getString(R.string.files_error_connection)
+    failure.userMessage?.takeIf { it.isNotBlank() }?.let { um ->
+        val status = failure.status
+        return if (status != null && status in 500..599) "$um (HTTP $status)" else um
+    }
     return when (failure.kind) {
         HubError.PairingExpired, HubError.HubMismatch -> resources.getString(R.string.files_error_pairing)
         HubError.AddressNotFound, HubError.ConnectionRefused, HubError.Unreachable, HubError.Timeout,

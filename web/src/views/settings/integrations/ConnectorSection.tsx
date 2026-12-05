@@ -1,7 +1,7 @@
 // Connector connection and inbox/sync sections shared by built-in connectors and extensions in IntegrationDetail (#14847).
 import { t } from "../../../i18n";
 import {
-  connectorState, connectorTone, githubOptions, isCalmConnectorNotice, isEnabled, isSignedIn, larkcliOptions,
+  connectorState, connectorTone, githubOptions, hasSignedOutContradiction, isCalmConnectorNotice, isEnabled, needsSignIn, larkcliOptions,
   signInFooter, signsInHere, undescribed,
   type ConnectorTone, type HubConnector,
 } from "../../../lib/connectors";
@@ -10,9 +10,10 @@ import { ownedAssistant } from "../../../lib/scoped-assistant-api";
 import { Button, cx } from "../../../ui/atoms";
 import {
   connectorViaLabel, DataGroup, FeedsGroup, GitHubInbox, GitHubSections,
-  LarkCLIDocuments, LarkCLITriage, showConnectorHubSideNote, SignInSteps, SwitchGroup, useActions,
+  LarkCLIDocuments, LarkCLITriage, showConnectorHubSideNote, SwitchGroup, useActions,
   type ConnectorPresentationContext,
-} from "../HubConnector";
+} from "./ConnectorControls";
+import { SignInSteps } from "./ConnectorSignIn";
 import { Group, Row, SettingsHint } from "../SettingsParts";
 import { useScopedAssistant } from "./useScopedAssistant";
 
@@ -73,7 +74,7 @@ export function ConnectorConnectionBlock({
   hideSignIn?: boolean;
 }) {
   const { client } = useScopedAssistant(ownedAssistant(manager), "connector", c.id);
-  const a = useActions(c.id, reload, client);
+  const a = useActions(reload, client);
   const calmNotice = isCalmConnectorNotice(c);
   const startingState = c.status === "starting";
   const presentationCtx: ConnectorPresentationContext = {
@@ -111,12 +112,12 @@ export function ConnectorConnectionBlock({
         </p>
       )}
 
-      {!readOnly && c.id === "github" && !startingState && signsInHere(c) && <GitHubSections c={c} reload={reload} hideFeeds client={client} />}
+      {!readOnly && c.id === "github" && !startingState && signsInHere(c) && <GitHubSections c={c} reload={reload} client={client} />}
 
       {!readOnly && c.id !== "github" && hasConnectorEnableSwitch(c) && (
         <>
           <SwitchGroup c={c} a={a} />
-          {isEnabled(c) && !isSignedIn(c) && (startingState ? (
+          {isEnabled(c) && needsSignIn(c) && (startingState ? (
             !c.error && (
               <Group>
                 <p className="px-4 py-3 text-meta text-ink-3">{t("settings-hubconnector.starting", { name: c.name })}</p>
@@ -133,7 +134,10 @@ export function ConnectorConnectionBlock({
         </>
       )}
 
-      {c.status !== "ok" && !startingState && !!c.guide?.length && (
+      {/* The guide group follows the legacy view: any non-ok status with a guide (including rate_limited, which
+          isSignedIn treats as connected) keeps its recovery steps; the #20212 contradictory ok+signed-out payload
+          is added via hasSignedOutContradiction. */}
+      {!startingState && !!c.guide?.length && (c.status !== "ok" || hasSignedOutContradiction(c)) && (
         <Group title={t("settings-hubconnector.fix_title")}>
           {c.guide.map((step, i) => (
             <div key={i} className="flex items-baseline gap-3 px-4 py-2.5">
@@ -166,22 +170,20 @@ export function ConnectorInboxBlock({
   manager,
   reload,
   onSaved,
-  hideDelete = false,
 }: {
   connector: HubConnector;
   manager: string;
   reload: () => Promise<void>;
   onSaved: (next: HubConnector) => void;
-  hideDelete?: boolean;
 }) {
   const { client } = useScopedAssistant(ownedAssistant(manager), "connector", c.id);
-  const a = useActions(c.id, reload, client);
+  const a = useActions(reload, client);
   const gh = c.id === "github" ? githubOptions(c.options) : null;
   const lc = c.id === "larkcli" ? larkcliOptions(c.options) : null;
 
   return (
     <>
-      <FeedsGroup c={c} a={a} hideDelete={hideDelete || c.id === "imessage"} />
+      <FeedsGroup c={c} a={a} />
       {gh && <GitHubInbox key={JSON.stringify(c.options)} options={gh} onSaved={onSaved} client={client} />}
       {lc && <LarkCLITriage key={`t:${JSON.stringify(c.options)}`} options={lc} onSaved={onSaved} client={client} />}
       {lc && <LarkCLIDocuments key={JSON.stringify(c.options)} options={lc} onSaved={onSaved} client={client} />}

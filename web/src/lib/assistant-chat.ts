@@ -39,9 +39,8 @@ export function runsAssistant(l: AssistantLauncher): boolean {
   return !agent || agent === "claude" || agent === "codex";
 }
 
-/** Whether the assistant's launcher list offers name. A list not loaded yet (null) offers everything: nothing is dropped
- *  on a guess. A loaded list, empty included, offers only its entries and plain claude: a pick it doesn't offer would be
- *  refused, and a conversation left on one moves to the main chat's. */
+/** Whether the Assistant picker offers a launcher for a new pick. Until the list loads, keep the pending pick.
+ *  A loaded list, empty included, offers its entries and plain Claude. */
 export function launcherOffered(list: AssistantLauncher[] | null | undefined, name?: string): boolean {
   return !name || name === "claude" || !list || list.some((l) => l.name === name);
 }
@@ -93,7 +92,18 @@ export function pickedLauncher(key: string): string | undefined {
 export function pickLauncher(key: string, name: string | undefined) {
   if (name) picks.set(key, name);
   else picks.delete(key);
+  executionRoutes.delete(key);
   models.delete(key); // another launcher: back to its default model
+  listeners.forEach((l) => l());
+}
+
+const executionRoutes = new Map<string, { runtime?: string; channel?: string }>();
+
+export const pickedExecutionRoute = (key: string) => executionRoutes.get(key);
+
+export function pickExecutionRoute(key: string, route: { runtime?: string; channel?: string } | undefined) {
+  if (route?.runtime || route?.channel) executionRoutes.set(key, { runtime: route.runtime, channel: route.channel });
+  else executionRoutes.delete(key);
   listeners.forEach((l) => l());
 }
 
@@ -132,6 +142,8 @@ export function usePickedEffort(key: string): string | undefined {
 
 /** Native tier picked for the new-conversation draft; absent means the runtime's default. */
 let startTier: string | undefined;
+/** Target computer picked for a new side conversation; absent means the assistant's default computer. */
+let startMachine: string | undefined;
 
 export function pickedServiceTier(): string | undefined {
   return startTier;
@@ -146,12 +158,37 @@ export function usePickedServiceTier(): string | undefined {
   return useSyncExternalStore(subscribe, pickedServiceTier);
 }
 
-// A speed was validated against one manager's catalog and start capability; never carry it to another, even with no pill mounted.
-onManagerChoice(() => pickServiceTier(undefined));
+export function pickedStartMachine(): string | undefined {
+  return startMachine;
+}
+
+export function pickStartMachine(machineId: string | undefined) {
+  const next = machineId?.trim() || undefined;
+  if (startMachine === next) return;
+  startMachine = next;
+  // Drop draft launcher/model/effort/speed validated against the previous computer's catalog.
+  executionRoutes.delete(NEW_CONVERSATION);
+  picks.delete(NEW_CONVERSATION);
+  models.delete(NEW_CONVERSATION);
+  efforts.delete(NEW_CONVERSATION);
+  startTier = undefined;
+  listeners.forEach((l) => l());
+}
+
+export function usePickedStartMachine(): string | undefined {
+  return useSyncExternalStore(subscribe, pickedStartMachine, pickedStartMachine);
+}
+
+// A speed or target computer was validated against one manager's catalog; never carry it to another, even with no pill mounted.
+onManagerChoice(() => {
+  pickServiceTier(undefined);
+  pickStartMachine(undefined);
+});
 
 /** Drop key's whole pick, launcher, model, effort and speed together: none of it outlives the others (the
  *  new-conversation page's would go with the start, and a hub that keeps picks would keep what nobody chose). */
 export function dropPick(key: string) {
+  executionRoutes.delete(key);
   picks.delete(key);
   models.delete(key);
   efforts.delete(key);

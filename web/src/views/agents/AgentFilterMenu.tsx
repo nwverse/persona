@@ -1,4 +1,5 @@
-// The Agents filter's click-open menu, loaded on demand; list state and filter chips stay in AgentChatListControls.tsx.
+// The Agents filter's click-open menu, loaded on demand; its entry is in AgentFilterEntry.tsx, the chips in
+// AgentChatListControls.tsx.
 import { useState } from "react";
 import { t } from "../../i18n";
 import {
@@ -39,6 +40,13 @@ export function AgentFilterMenu({ anchor, filters, onChange, facets, count, chat
           keepOpen: true,
           onSelect: () => onChange({ ...filters, scope: sc.key as SearchScope }),
         })),
+        {
+          key: "search-as-code",
+          label: t("lib-agent-filter.search_as_code"),
+          divider: true,
+          checked: filters.searchAsCode,
+          onSelect: () => onChange({ ...filters, searchAsCode: !filters.searchAsCode, customPlanCode: undefined }),
+        },
       ];
     }
     if (page !== "root") {
@@ -81,12 +89,6 @@ export function AgentFilterMenu({ anchor, filters, onChange, facets, count, chat
       },
       ...facetRows,
       { key: "chat-list", label: t("lib-agent-filter.chat_list_view"), divider: true, checked: chatList, onSelect: onToggleChatList },
-      {
-        key: "search-as-code",
-        label: t("lib-agent-filter.search_as_code"),
-        checked: filters.searchAsCode,
-        onSelect: () => onChange({ ...filters, searchAsCode: !filters.searchAsCode, customPlanCode: undefined }),
-      },
       ...(count > 0 ? [{ key: "reset", label: t("lib-agent-filter.reset_filters"), divider: true, onSelect: () => onChange(resetOf(filters)) }] : []),
     ];
   };

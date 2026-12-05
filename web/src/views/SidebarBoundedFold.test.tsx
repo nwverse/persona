@@ -13,6 +13,7 @@ import { SESSIONS_AGENTS_ONLY_FEATURE } from "../lib/runtime-list";
 import { connect, getState, reset } from "../lib/store";
 import type { Session } from "../lib/types";
 import { AgentsList, Sidebar } from "./Sidebar";
+import { checkedGrouping } from "./sidebar-grouping.testkit";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -86,7 +87,12 @@ const connectPagedHub = async () => {
 const agentsBlock = () => host.querySelector<HTMLElement>("[data-sidebar-agents]")!;
 const agentsFoldButton = () => [...agentsBlock().querySelectorAll<HTMLButtonElement>(":scope > div > button[aria-expanded]")].find((b) => b.textContent?.trim() === "Agents") ?? null;
 const pagedList = () => agentsBlock().querySelector("[data-paged-sessions]");
-const foldAllButton = () => agentsBlock().querySelector<HTMLButtonElement>("[data-testid=agents-fold-all]");
+/** The ⋯'s Collapse all / Expand all row (moved into the ⋯, 2026-12-02): opens the ⋯ and returns the row. */
+const foldAllRow = async () => {
+  act(() => agentsBlock().querySelector<HTMLButtonElement>("[data-testid=agents-list-menu]")!.click());
+  await flush();
+  return [...document.body.querySelectorAll<HTMLButtonElement>('[role="menu"] [role="menuitem"]')].find((r) => r.textContent === "全部折叠" || r.textContent === "全部展开") ?? null;
+};
 
 beforeEach(() => {
   localStorage.clear();
@@ -117,12 +123,13 @@ describe("BoundedAgentsBlock folding", () => {
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
 
+    // the grouping lives in the title row's ⋯ since #22669, which stays while the block is folded (it holds Expand all)
     const btn = agentsFoldButton()!;
     expect(btn).not.toBeNull();
     expect(btn.getAttribute("aria-expanded")).toBe("true");
     expect(btn.textContent?.trim()).toBe("Agents");
     expect(pagedList()).not.toBeNull();
-    expect(agentsBlock().querySelector('[role="radiogroup"][aria-label="Agent 分组"]')).not.toBeNull();
+    expect(await checkedGrouping(agentsBlock())).toBe("按机器");
     expect(agentsBlock().textContent).toContain("Demo computer");
     expect(agentsBlock().querySelector('[aria-label="新建 Agent"]')).not.toBeNull();
 
@@ -132,7 +139,7 @@ describe("BoundedAgentsBlock folding", () => {
     expect(agentsFoldButton()!.getAttribute("aria-expanded")).toBe("false");
     expect(localStorage.getItem("fold:agents")).toBe("1");
     expect(pagedList()).toBeNull();
-    expect(agentsBlock().querySelector('[role="radiogroup"][aria-label="Agent 分组"]')).toBeNull();
+    expect(await checkedGrouping(agentsBlock())).toBe("按机器");
     expect(agentsBlock().querySelector('[aria-label="新建 Agent"]')).not.toBeNull();
 
     // Unfold
@@ -141,7 +148,7 @@ describe("BoundedAgentsBlock folding", () => {
     expect(agentsFoldButton()!.getAttribute("aria-expanded")).toBe("true");
     expect(localStorage.getItem("fold:agents")).toBe("0");
     expect(pagedList()).not.toBeNull();
-    expect(agentsBlock().querySelector('[role="radiogroup"][aria-label="Agent 分组"]')).not.toBeNull();
+    expect(await checkedGrouping(agentsBlock())).toBe("按机器");
   });
 
   it("remembers folded state across remount and skips paged session fetches while folded", async () => {
@@ -158,9 +165,9 @@ describe("BoundedAgentsBlock folding", () => {
     const sessionCallsWhileFolded = fetchMock.mock.calls.filter(([u]) => new URL(u as string, "http://hub.example.com").pathname.endsWith("/sessions"));
     expect(sessionCallsWhileFolded).toHaveLength(0);
 
-    // Clicking the fold-all button while folded opens the block and loads sessions
-    const expandAll = foldAllButton()!;
-    expect(expandAll.getAttribute("aria-label")).toBe("全部展开");
+    // Choosing the ⋯'s Expand all while folded opens the block and loads sessions
+    const expandAll = (await foldAllRow())!;
+    expect(expandAll.textContent).toBe("全部展开");
     act(() => expandAll.click());
     await flush();
 

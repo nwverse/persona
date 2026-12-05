@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -6,7 +8,6 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -15,46 +16,11 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// shortSuperviseTimings are the supervision timings shortSupervise gives a test's Service.
-var shortSuperviseTimings = superviseTimings{gather: 20 * time.Millisecond, every: 150 * time.Millisecond, urgent: 60 * time.Millisecond}
-
-// shortSupervise makes s's supervision messages come at once and often, for a test. The timings are s's own, not the
-// package's: a digest timer still running after the test ends reads only them, never another test's. Pending and
-// in-flight digest timers are stopped and drained when the test ends.
-func shortSupervise(t testing.TB, s *Service) {
-	t.Helper()
-	superviseTimed(t, s, shortSuperviseTimings)
-}
-
-// heldSuperviseTimings are shortSuperviseTimings with an hour's gather: no digest goes out during the test.
-func heldSuperviseTimings() superviseTimings {
-	times := shortSuperviseTimings
-	times.gather = time.Hour
-	return times
-}
-
-// superviseTimed is shortSupervise with times as s's timings. Call it before anything of s can set a digest timer:
-// the timer reads the timings with no lock of their own.
-func superviseTimed(t testing.TB, s *Service, times superviseTimings) {
-	t.Helper()
-	s.superviseTimes = times
-	t.Cleanup(s.stopSuperviseTimers)
-}
-
-// stopSupervisionTimers lets a test drive watch and delivery explicitly. Once
-// stopped, neither scheduling path can arm another digest and any in-flight
-// timer callback finishes before this returns.
-func stopSupervisionTimers(s *Service) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	s.running.Store(&ctx)
-	s.stopSuperviseTimers()
-}
-
-// The first signal waits superviseGather; after a message, a signal waits superviseEvery (an urgent one
-// superviseUrgentEvery) from it.
+// The first signal waits superviseGather; after a message, a notice waits superviseEvery from it, and a signal that
+// hands work back or waits on a decision (custodyClass, #22427) only its gather.
 func TestDigestWait(t *testing.T) {
 	now := time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
+	stalled := superviseSignal{Kind: sigStalled, At: now}
 	review := superviseSignal{Kind: sigReview, At: now}
 	needs := superviseSignal{Kind: sigNeedsYou, At: now}
 	for _, c := range []struct {
@@ -65,14 +31,16 @@ func TestDigestWait(t *testing.T) {
 		ok      bool
 	}{
 		{"none", time.Time{}, nil, 0, false},
-		{"first", time.Time{}, []superviseSignal{review}, superviseGather, true},
-		{"gathered", time.Time{}, []superviseSignal{{Kind: sigReview, At: now.Add(-time.Minute)}}, 0, true},
-		{"review after a message", now.Add(-time.Minute), []superviseSignal{review}, superviseEvery - time.Minute, true},
+		{"first", time.Time{}, []superviseSignal{stalled}, superviseGather, true},
+		{"gathered", time.Time{}, []superviseSignal{{Kind: sigStalled, At: now.Add(-time.Minute)}}, 0, true},
+		{"notice after a message", now.Add(-time.Minute), []superviseSignal{stalled}, superviseEvery - time.Minute, true},
+		{"review after a message", now.Add(-time.Minute), []superviseSignal{review}, superviseGather, true},
+		{"done report after a message", now.Add(-time.Minute), []superviseSignal{{Kind: sigReport, Report: upReportDone, At: now}}, superviseGather, true},
 		{"decision after a message", now.Add(-time.Minute), []superviseSignal{needs}, superviseGather, true},
-		{"the soonest of them", now.Add(-time.Minute), []superviseSignal{review, needs}, superviseGather, true},
-		{"long after", now.Add(-time.Hour), []superviseSignal{review}, superviseGather, true},
+		{"the soonest of them", now.Add(-time.Minute), []superviseSignal{stalled, needs}, superviseGather, true},
+		{"long after", now.Add(-time.Hour), []superviseSignal{stalled}, superviseGather, true},
 	} {
-		got, ok := digestWait(now, c.last, c.pending, (&Service{}).superviseTimings())
+		got, ok := digestWait(now, c.last, c.pending, (withKnowledge(&Service{})).superviseTimings())
 		if got != c.want || ok != c.ok {
 			t.Errorf("%s: digestWait = %v, %v; want %v, %v", c.name, got, ok, c.want, c.ok)
 		}
@@ -82,16 +50,16 @@ func TestDigestWait(t *testing.T) {
 // A Service's own supervision timings take the place of the package's, each one it sets; the rest stay the package's.
 func TestSuperviseTimingsOnService(t *testing.T) {
 	want := superviseTimings{gather: superviseGather, every: superviseEvery, urgent: superviseUrgentEvery}
-	if got := (&Service{}).superviseTimings(); got != want {
+	if got := (withKnowledge(&Service{})).superviseTimings(); got != want {
 		t.Fatalf("defaults = %+v; want %+v", got, want)
 	}
-	s := &Service{superviseTimes: superviseTimings{every: time.Second}}
+	s := withKnowledge(&Service{superviseTimes: superviseTimings{every: time.Second}})
 	want.every = time.Second
 	if got := s.superviseTimings(); got != want {
 		t.Fatalf("with every set = %+v; want %+v", got, want)
 	}
 	now := time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
-	short := &Service{superviseTimes: shortSuperviseTimings}
+	short := withKnowledge(&Service{superviseTimes: shortSuperviseTimings})
 	got, ok := digestWait(now, now, []superviseSignal{{Kind: sigNeedsYou, At: now}}, short.superviseTimings())
 	if !ok || got != shortSuperviseTimings.gather {
 		t.Fatalf("digestWait with short timings = %v, %v; want %v, true", got, ok, shortSuperviseTimings.gather)
@@ -159,6 +127,52 @@ func TestWatchSignals(t *testing.T) {
 	}
 }
 
+func TestWatchSignalsSettledAgents(t *testing.T) {
+	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	todo := Todo{ID: "t", Supervision: &Supervision{Supervisor: "main"}}
+	old := now.Add(-silentAfter(todo.Supervision.ExpectMinutes) - time.Minute)
+	recent := now.Add(-time.Minute)
+	agents := []proto.Session{
+		{MachineID: "box", SessionID: "done", State: proto.StateIdle, Status: proto.StatusDone,
+			StateSince: old, UpdatedAt: old, Work: &proto.WorkState{Phase: proto.WorkDone, TurnAt: old}},
+		{MachineID: "box", SessionID: "idle", State: proto.StateIdle, Status: proto.StatusIdle,
+			StateSince: old, UpdatedAt: old},
+		{MachineID: "box", SessionID: "newer", State: proto.StateWorking, Status: proto.StatusWorking,
+			StateSince: recent, UpdatedAt: recent},
+	}
+	for _, c := range agents {
+		todo.Agents = append(todo.Agents, TodoAgent{MachineID: c.MachineID, SessionID: c.SessionID, LinkedAt: c.StateSince})
+	}
+
+	if got := watchSignals(todo, agents, now); len(got) != 0 {
+		t.Errorf("while the newer agent works, want no signals, got %+v", got)
+	}
+	for _, tc := range []struct {
+		name string
+		work proto.WorkState
+	}{
+		{"blocked", proto.WorkState{Phase: proto.WorkBlocked, TurnAt: old}},
+		{"missed wake", proto.WorkState{Phase: proto.WorkDone, TurnAt: old, WakeAt: old}},
+		{"work interaction", proto.WorkState{Phase: proto.WorkDone, TurnAt: old, InteractionID: "question"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sessions := slices.Clone(agents)
+			sessions[0].Work = &tc.work
+			if got := watchSignals(todo, sessions, now); len(got) != 1 || got[0].Kind != sigStalled || got[0].Session != sessions[0].SessionID {
+				t.Fatalf("want one stalled signal for %s, got %+v", sessions[0].SessionID, got)
+			}
+		})
+	}
+
+	agents[2].State, agents[2].Status, agents[2].UpdatedAt = proto.StateUnread, proto.StatusDone, old
+	if got := watchSignals(todo, agents, now); len(got) != 0 {
+		t.Errorf("before the all-stopped interval, want no signals, got %+v", got)
+	}
+	if got := watchSignals(todo, agents, recent.Add(superviseAllStoppedAfter)); len(got) != 1 || got[0].Kind != sigAllStopped {
+		t.Errorf("after the all-stopped interval, want one group signal, got %+v", got)
+	}
+}
+
 func TestWatchSignalsIgnoresAliveBackgroundWork(t *testing.T) {
 	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
 	old := now.Add(-2 * time.Hour)
@@ -213,34 +227,6 @@ func TestWatchSignalsIgnoresAliveBackgroundWork(t *testing.T) {
 	}
 }
 
-// newSupervisedService is newQuietService with a task handed out from the main conversation, its agent s1 on box
-// at work, and the criteria given.
-func newSupervisedService(t *testing.T) (*Service, *fakeHub, Todo) {
-	t.Helper()
-	return newSupervisedServiceOn(t, nil)
-}
-
-// newSupervisedServiceOn is newSupervisedService with st as its database (nil: none).
-func newSupervisedServiceOn(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
-	t.Helper()
-	s, f := newQuietServiceOn(t, st)
-	f.judge = `{"verdict":"done","reason":"PR 已合并"}`
-	raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
-		"title": "修登录崩溃", "prompt": "iPad 横屏时登录页崩溃，修好并补测试", "machine": "box", "cwd": "/code/app", "readonly": true,
-		"why": "这个仓库最近在 box 上", "done_when": []string{"PR 合并到 master", " ", "浅色 / 深色截图贴进 PR", "PR 合并到 master"},
-		"expect_minutes": 30,
-	}}})
-	if _, err := s.toolTaskPlan(context.Background(), "conv1", raw); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "the link", func() bool { return len(onlyTodo(s).Agents) == 1 })
-	todo := onlyTodo(s)
-	if v := todo.Supervision; v == nil || len(v.DoneWhen) != 2 || v.ExpectMinutes != 30 || v.Supervisor != "conv1" {
-		t.Fatalf("supervision = %+v", todo.Supervision)
-	}
-	return s, f, todo
-}
-
 func TestSupervisionRejectsStaleLedgerOnSameRun(t *testing.T) {
 	ctx := t.Context()
 	database := taskRecoveryDatabase(t)
@@ -265,17 +251,6 @@ func TestSupervisionRejectsStaleLedgerOnSameRun(t *testing.T) {
 	if got, _, err := peer.updateSupervision(ctx, todo.ID, update); err != nil || got.State != reviewPending || got.ExpectMinutes != todo.Supervision.ExpectMinutes+1 {
 		t.Fatalf("retry must keep the committed review round: %+v, %v", got, err)
 	}
-}
-
-func sentToAgent(f *fakeHub) []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []string
-	for _, a := range f.agentSent {
-		text, _ := a["text"].(string)
-		out = append(out, text)
-	}
-	return out
 }
 
 // The whole round: the agent is told the criteria; it stops asking which way to go and the main conversation hears
@@ -488,7 +463,7 @@ func TestDuplicateHints(t *testing.T) {
 		{MachineID: "mac", SessionID: "zzz", Cwd: "/code/app", Title: "无关的事", State: proto.StateWorking},
 		{MachineID: "mac", SessionID: "yyy", Cwd: "/code/app", Title: "侧边栏扩展页面", State: proto.StateIdle},
 	}
-	got := strings.Join(duplicateHints(task, todos, sessions), "\n")
+	got := strings.Join(duplicateHints(task, todos, sessions, nil), "\n")
 	for _, want := range []string{"任务「iPad 侧边栏」（t1）也提到 #2813", "任务「iOS 侧边栏显示扩展的页面」（t2）标题相近", "Agent「侧边栏扩展页面」"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("lacks %q:\n%s", want, got)
@@ -652,12 +627,41 @@ func TestGoldenSupervise(t *testing.T) {
 		{ID: "todo_1", Title: "修登录崩溃", State: "已交付·待看", Health: "已交付·待看", DoneWhen: 2},
 		{ID: "todo_3", Title: "跑 UI 测试", State: "在做", Health: "卡住 35 分钟"},
 		{ID: "todo_4", Title: "迁移数据库", State: "在做", Health: "正常", DoneWhen: 1,
-			Reported: &prompts.SnapshotReport{Kind: "progress", Step: 3, Steps: 5, Text: "在跑迁移脚本", Minutes: 4}},
+			Reported: &prompts.SnapshotReport{Kind: "progress", Step: 3, Steps: 5, Text: "在跑迁移脚本", At: now.Add(-4 * time.Minute)}},
 		{ID: "todo_5", Title: "整理文档", State: "停着", Health: "正常", Reported: &prompts.SnapshotReport{Kind: "question", Text: "放 docs 还是 wiki？"}},
 		{ID: "todo_6", Title: "升级依赖", State: "被打断了", Health: "没人在做", Orphan: orphanError, Machine: "box", Session: "c3d4e5f6", Last: "API Error: 400 prompt is too long"},
 		{ID: "todo_7", Title: "清理旧分支", State: "停着", Orphan: orphanClosed},
 		{ID: "todo_8", Title: "跑回归", State: "停着", Orphan: orphanOffline},
 	}}))
+}
+
+func TestSnapshotReportTimeIsStable(t *testing.T) {
+	loc := time.FixedZone("test", 9*60*60)
+	at := time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
+	row := func(now, reportedAt time.Time) string {
+		t.Helper()
+		task := prompts.SnapshotTask{ID: "todo_1", Title: "Publish notes", State: "done"}
+		reported(&task, &TaskProgress{Kind: "done", Text: "Notes published", At: reportedAt}, proto.Session{}, now.Location())
+		snapshot := prompts.RenderSnapshot(prompts.Snapshot{Now: now, Zone: "test", Tasks: []prompts.SnapshotTask{task}})
+		for line := range strings.SplitSeq(snapshot, "\n") {
+			if strings.Contains(line, "todo_1") {
+				return line
+			}
+		}
+		t.Fatal("snapshot has no task row")
+		return ""
+	}
+	first := row(at.Add(50*time.Second).In(loc), at)
+	next := row(at.Add(70*time.Second).In(loc), at)
+	if first != next {
+		t.Errorf("the same report changed across a minute:\n%s\n%s", first, next)
+	}
+	if !strings.Contains(first, "2026-11-05 19:00:00") {
+		t.Errorf("task row lacks the report's time in the owner's zone: %s", first)
+	}
+	if later := row(at.Add(2*time.Minute).In(loc), at.Add(time.Minute)); first == later {
+		t.Errorf("the next report must change the row even with identical words: %s", later)
+	}
 }
 
 func TestStalledTimeExcludesParkedIntervals(t *testing.T) {
@@ -694,33 +698,6 @@ func TestStalledTimeExcludesParkedIntervals(t *testing.T) {
 	if got := watchSignals(task, []proto.Session{c}, resumed.Add(17*time.Minute)); len(got) != 1 || got[0].Kind != sigStalled || got[0].Minutes != 22 {
 		t.Fatalf("want 22 active minutes, got %+v", got)
 	}
-}
-
-type blockingRelayStore struct {
-	*memStore
-	block   bool
-	mu      sync.Mutex
-	started chan struct{}
-	release chan struct{}
-	once    sync.Once
-	onDone  func()
-}
-
-func (b *blockingRelayStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == relayKey {
-		b.mu.Lock()
-		block := b.block
-		b.mu.Unlock()
-		if block {
-			b.once.Do(func() { close(b.started) })
-			<-b.release
-			if b.onDone != nil {
-				b.onDone()
-			}
-			return false, errors.New("injected relay read failure")
-		}
-	}
-	return b.memStore.Setting(ctx, key, out)
 }
 
 func TestStopSuperviseTimersDrainsInFlightRetryAndPreventsRearm(t *testing.T) {

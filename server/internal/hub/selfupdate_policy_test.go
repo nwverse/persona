@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"github.com/nwverse/persona/server/internal/hubedge"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"os"
 	"path/filepath"
@@ -38,7 +39,7 @@ func TestHubOnlyUpdateNeverFetchesOrInstallsNodePackages(t *testing.T) {
 	if pending.Nodes != "" {
 		t.Fatalf("staged nodes: %s", pending.Nodes)
 	}
-	h.upd.updateNodes(context.Background(), t.TempDir(), pending.FromVersion)
+	h.upd.updateNodes(update.Pending{Nodes: t.TempDir(), FromVersion: pending.FromVersion})
 	if _, err := os.Stat(nodes); !os.IsNotExist(err) {
 		t.Fatalf("node directory recreated: %v", err)
 	}
@@ -68,12 +69,12 @@ func TestHubOnlyUpdateSetsAsideOldNodeBuilds(t *testing.T) {
 	h := newTestHub(t)
 	h.version = "v2"
 
-	h.upd.updateNodes(context.Background(), "", "v2") // the same version again: still the hub's own
+	h.upd.updateNodes(update.Pending{FromVersion: "v2"}) // the same version again: still the hub's own
 	if _, err := os.Stat(filepath.Join(nodes, "personad-linux-arm64")); err != nil {
 		t.Fatalf("a reinstall of the same version moved the hub's own build: %v", err)
 	}
 
-	h.upd.updateNodes(context.Background(), "", "v1")
+	h.upd.updateNodes(update.Pending{FromVersion: "v1"})
 	if _, err := os.Stat(filepath.Join(nodes, "personad-linux-arm64")); !os.IsNotExist(err) {
 		t.Fatalf("the v1 build still passes for v2: %v", err)
 	}
@@ -92,7 +93,7 @@ func TestHubOnlyUpdateSetsAsideOldNodeBuilds(t *testing.T) {
 	h.cfg.AutoUpdateNodes = true
 	write("personad-linux-amd64", "v2 build")
 	h.version = "v3"
-	h.upd.updateNodes(context.Background(), "", "v2")
+	h.upd.updateNodes(update.Pending{FromVersion: "v2"})
 	if _, err := os.Stat(filepath.Join(nodes, "personad-linux-amd64")); !os.IsNotExist(err) {
 		t.Fatalf("the v2 build still passes for v3 with node updates on: %v", err)
 	}
@@ -213,5 +214,63 @@ func TestHubOnlySlotKeepsRemoteOrcaAgentsIndependent(t *testing.T) {
 	m.cfg.Kind = "local"
 	if len(h.updateBusy()) != 2 {
 		t.Fatal("local Orca agents were not protected")
+	}
+}
+
+func TestUpdateBusyRunnerCapabilityMatrix(t *testing.T) {
+	for _, capability := range []bool{false, true} {
+		for _, resident := range []bool{false, true} {
+			for _, local := range []bool{false, true} {
+				for _, slots := range []bool{false, true} {
+					for _, auto := range []bool{false, true} {
+						p := newPublisher(t, "v2-202611021700", 202611021700)
+						h, m, _, _ := updatingHub(t, p, "release")
+						h.cfg.AutoUpdateNodes = auto
+						if slots {
+							h.slot = &hubedge.Slot{}
+						} else {
+							h.slot = nil
+						}
+						if local {
+							m.cfg.Kind = "local"
+						}
+						m.info.NodeUpdate = resident
+						m.info.Protocol = nodeproto.Version
+						if capability {
+							m.info.Capabilities = []string{nodeproto.NodeRunner}
+						}
+						setSessions(m, proto.Session{SessionID: "conversation", Status: proto.StatusWorking}, proto.Session{SessionID: "approval", State: proto.StateNeedsYou})
+						wantBusy := !(slots && !local && resident && (capability || !auto))
+						got := h.updateBusy()
+						if (len(got) > 0) != wantBusy {
+							t.Fatalf("runner=%v resident=%v local=%v slot=%v auto=%v busy=%+v", capability, resident, local, slots, auto, got)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestUpdateBusyRunnerStillProtectsDeploymentAndLegacyHandshake(t *testing.T) {
+	p := newPublisher(t, "v2-202611021700", 202611021700)
+	h, m, _, _ := updatingHub(t, p, "release")
+	h.cfg.AutoUpdateNodes = true
+	h.slot = &hubedge.Slot{}
+	setSessions(m, proto.Session{SessionID: "conversation", Status: proto.StatusWorking})
+	m.mu.Lock()
+	m.info.NodeUpdate = true
+	m.info.Capabilities = []string{nodeproto.NodeRunner}
+	m.info.Protocol = 0
+	m.mu.Unlock()
+	if len(h.updateBusy()) != 1 {
+		t.Fatal("pre-handshake peer incorrectly trusted")
+	}
+	m.mu.Lock()
+	m.info.Protocol = nodeproto.Version
+	m.snap = &proto.Machine{Deploying: true}
+	m.mu.Unlock()
+	if got := h.updateBusy(); len(got) != 1 || got[0].SessionID != "" {
+		t.Fatalf("deploying computer not protected: %+v", got)
 	}
 }

@@ -6,10 +6,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -42,7 +47,7 @@ if [ "$1" = run ]; then exit 23; fi
 	t.Setenv("FLEETSOAK_TEST_DOCKER_CALLS", log)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	o := options{tree: root, out: filepath.Join(root, "out")}
+	o := options{tree: root, out: filepath.Join(root, "out"), machines: 1, sessions: 1, minutes: 1, interval: time.Second}
 	if _, err := run(ctx, &o); err == nil || !strings.Contains(err.Error(), "docker run:") {
 		t.Fatalf("run error = %v, want docker run failure", err)
 	}
@@ -53,6 +58,84 @@ if [ "$1" = run ]; then exit 23; fi
 	calls := strings.Split(strings.TrimSpace(string(data)), "\n")
 	if len(calls) != 2 || !strings.Contains(calls[0], "--name "+o.pgc) || calls[1] != "rm -fv "+o.pgc {
 		t.Fatalf("Docker calls = %q, want creation followed by rm -fv of the same container", calls)
+	}
+}
+
+func TestRunRejectsInvalidFlagBounds(t *testing.T) {
+	if args := os.Getenv("FLEETSOAK_TEST_MAIN_ARGS"); args != "" {
+		os.Args = append([]string{"fleetsoak"}, strings.Split(args, "\x1f")...)
+		main()
+		os.Exit(0)
+	}
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "cmd", "personad"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	callsLog := filepath.Join(root, "tool-calls")
+	for _, name := range []string{"go", "docker"} {
+		script := "#!/bin/sh\nprintf '%s %s\\n' \"" + name + "\" \"$*\" >> \"$FLEETSOAK_TEST_CALLS\"\nexit 19\n"
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FLEETSOAK_TEST_CALLS", callsLog)
+
+	base := options{
+		tree:     root,
+		out:      filepath.Join(root, "out"),
+		machines: 1,
+		sessions: 1,
+		minutes:  1,
+		clients:  0,
+		interval: time.Second,
+		warmup:   0,
+	}
+	for _, tc := range []struct {
+		name string
+		mod  func(*options)
+		want string
+	}{
+		{"zero machines", func(o *options) { o.machines = 0 }, "-machines"},
+		{"negative machines", func(o *options) { o.machines = -2 }, "-machines"},
+		{"zero sessions", func(o *options) { o.sessions = 0 }, "-sessions"},
+		{"zero minutes", func(o *options) { o.minutes = 0 }, "-minutes"},
+		{"negative clients", func(o *options) { o.clients = -1 }, "-clients"},
+		{"zero interval", func(o *options) { o.interval = 0 }, "-interval"},
+		{"negative interval", func(o *options) { o.interval = -time.Second }, "-interval"},
+		{"negative warmup", func(o *options) { o.warmup = -time.Second }, "-warmup"},
+		{"negative memprofilerate", func(o *options) { o.memRate = -1 }, "-memprofilerate"},
+	} {
+		o := base
+		o.out = filepath.Join(root, "out-"+strings.ReplaceAll(tc.name, " ", "-"))
+		tc.mod(&o)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err := run(ctx, &o)
+		cancel()
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: run error = %v, want %q", tc.name, err, tc.want)
+		}
+		if _, statErr := os.Stat(callsLog); statErr == nil {
+			data, _ := os.ReadFile(callsLog)
+			t.Fatalf("%s: invoked build or Docker before rejecting flags: %s", tc.name, data)
+		}
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRunRejectsInvalidFlagBounds$")
+	cmd.Env = append(os.Environ(), "FLEETSOAK_TEST_MAIN_ARGS="+strings.Join([]string{"-tree", root, "-sessions", "0"}, "\x1f"))
+	out, err := cmd.CombinedOutput()
+	code := 0
+	if ee, ok := err.(*exec.ExitError); ok {
+		code = ee.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	if code != 2 || !strings.Contains(string(out), "-sessions") {
+		t.Fatalf("CLI -sessions 0: exit %d, output %q, want exit 2 mentioning -sessions", code, out)
 	}
 }
 
@@ -210,6 +293,21 @@ func TestReadProcessCutsWholeMinutes(t *testing.T) {
 	if _, err := readProcess(dir, "hub", start, 5); err == nil {
 		t.Error("a role with no samples was read")
 	}
+	if _, err := readProcess(dir, "assistant", start, 0); err == nil {
+		t.Error("readProcess accepted a 0-minute window")
+	}
+	warmupOnlyDir := t.TempDir()
+	var wb bytes.Buffer
+	for i := range 18 { // 85 s of samples starting 60 s before start: stops 25 s into the first minute
+		at := start.Add(-time.Minute + time.Duration(i)*5*time.Second)
+		_ = json.NewEncoder(&wb).Encode(soakSampleLine{UnixMilli: at.UnixMilli(), AllocBytes: uint64(i+1) << 20})
+	}
+	if err := os.WriteFile(filepath.Join(warmupOnlyDir, "assistant-21.jsonl"), wb.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if pZero, err := readProcess(warmupOnlyDir, "assistant", start, 5); err == nil {
+		t.Errorf("readProcess passed with 0 measured minutes: %+v", pZero)
+	}
 	if s := spreadOf([]float64{4, 1, 3, 2}); s.Median != 2.5 || s.Mean != 2.5 || s.Min != 1 || s.Max != 4 {
 		t.Errorf("spread of 1..4: %+v", s)
 	}
@@ -251,5 +349,232 @@ func TestComparison(t *testing.T) {
 	}
 	if err := printComparison(io.Discard, filepath.Join(dir, "none.json"), filepath.Join(dir, "head.json")); err == nil {
 		t.Error("a report that is not there was compared")
+	}
+}
+
+func TestReadProcessHandlesGlobPathsOutOfOrderSamplesAndEmptySlice(t *testing.T) {
+	start := time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC)
+
+	writeSampleFile := func(t *testing.T, statsDir string) {
+		t.Helper()
+		if err := os.MkdirAll(statsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		var b bytes.Buffer
+		lines := []soakSampleLine{
+			{UnixMilli: start.Add(-5 * time.Second).UnixMilli(), AllocBytes: 0, LiveBytes: 8 << 20},
+			{UnixMilli: start.UnixMilli(), AllocBytes: 5 << 20, LiveBytes: 8 << 20},
+			{UnixMilli: start.Add(65 * time.Second).UnixMilli(), AllocBytes: 70 << 20, LiveBytes: 8 << 20},
+			// Trailing out-of-order wall-clock timestamp after an NTP backward step:
+			{UnixMilli: start.Add(50 * time.Second).UnixMilli(), AllocBytes: 55 << 20, LiveBytes: 8 << 20},
+		}
+		for _, line := range lines {
+			if err := json.NewEncoder(&b).Encode(line); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(statsDir, "assistant-99.jsonl"), b.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("out_of_order_samples", func(t *testing.T) {
+		outOfOrderDir := filepath.Join(t.TempDir(), "stats")
+		writeSampleFile(t, outOfOrderDir)
+		p, err := readProcess(outOfOrderDir, "assistant", start, 1)
+		if err != nil {
+			t.Fatalf("readProcess with out-of-order sample failed: %v", err)
+		}
+		if len(p.PerMinute) != 1 || p.PerMinute[0].AllocMB < 59.9 || p.PerMinute[0].AllocMB > 60.1 {
+			t.Fatalf("per_minute = %+v, want 1 minute near 60 MB", p.PerMinute)
+		}
+	})
+
+	t.Run("glob_metachar_stats_dir", func(t *testing.T) {
+		globDir := filepath.Join(t.TempDir(), "fleetsoak-exp[1-", "stats")
+		writeSampleFile(t, globDir)
+		pGlob, err := readProcess(globDir, "assistant", start, 1)
+		if err != nil || len(pGlob.PerMinute) != 1 {
+			t.Fatalf("readProcess on glob-metacharacter path = (%+v, %v), want 1 measured minute", pGlob, err)
+		}
+	})
+
+	t.Run("empty_samples", func(t *testing.T) {
+		if got := sampleAt(nil, start); got != (counters{}) {
+			t.Fatalf("sampleAt(nil) = %+v, want zero counters", got)
+		}
+	})
+}
+
+func TestReadProcessSkipsMinutesBeforeFirstSample(t *testing.T) {
+	start := time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC)
+
+	writeLinear := func(t *testing.T, statsDir string, firstOffset, lastOffset time.Duration) {
+		t.Helper()
+		var b bytes.Buffer
+		for off := firstOffset; off <= lastOffset; off += 5 * time.Second {
+			at := start.Add(off)
+			sec := (off - firstOffset).Seconds()
+			if err := json.NewEncoder(&b).Encode(soakSampleLine{
+				UnixMilli:    at.UnixMilli(),
+				AllocBytes:   uint64(sec * (1 << 20)),
+				AllocObjects: uint64(sec * 1000),
+				LiveBytes:    8 << 20,
+				CPUSeconds:   sec / 100,
+				GCCPUSeconds: sec / 1000,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(statsDir, "assistant-55.jsonl"), b.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("late_start_skips_zero_and_partial_minutes", func(t *testing.T) {
+		dir := t.TempDir()
+		// Samples begin 90s after start (skipping minute 0 completely and half of minute 1);
+		// only minute 2 ([120s, 180s]) is bracketed on both sides.
+		writeLinear(t, dir, 90*time.Second, 185*time.Second)
+		p, err := readProcess(dir, "assistant", start, 3)
+		if err != nil {
+			t.Fatalf("readProcess failed: %v", err)
+		}
+		if len(p.PerMinute) != 1 {
+			t.Fatalf("got %d minutes (%+v), want 1 fully bracketed minute", len(p.PerMinute), p.PerMinute)
+		}
+		got := p.PerMinute[0]
+		if got.AllocMB < 59.9 || got.AllocMB > 60.1 || got.CPUMs < 599 || got.CPUMs > 601 {
+			t.Fatalf("minute 0 = %+v, want ~60 MB and ~600 ms CPU", got)
+		}
+	})
+
+	t.Run("no_bracketed_minute_returns_error", func(t *testing.T) {
+		dir := t.TempDir()
+		// Minute 0 ([0s, 60s]) is only sampled from +30s to +65s.
+		writeLinear(t, dir, 30*time.Second, 65*time.Second)
+		if p, err := readProcess(dir, "assistant", start, 1); err == nil {
+			t.Fatalf("readProcess succeeded with unbracketed start minute: %+v", p)
+		}
+	})
+}
+
+func TestRunAbortsWarmupImmediatelyWhenHubExits(t *testing.T) {
+	if os.Getenv("FLEETSOAK_TEST_FAKE_HUB") == "1" {
+		raw, err := os.ReadFile(filepath.Join(os.Getenv("PERSONA_HOME"), "hub.json"))
+		if err != nil {
+			os.Exit(2)
+		}
+		var cfg struct {
+			Listen string `json:"listen"`
+		}
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			os.Exit(3)
+		}
+		ln, err := net.Listen("tcp", cfg.Listen)
+		if err != nil {
+			os.Exit(4)
+		}
+		exitCh := make(chan struct{})
+		var exitOnce sync.Once
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/v1/health", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		mux.HandleFunc("/api/v1/machines", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"machines":[{"online":true}]}`))
+		})
+		mux.HandleFunc("/api/v1/extensions/-/markets", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"markets":[]}`))
+		})
+		mux.HandleFunc("/api/v1/extensions/-/catalog", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"extensions":[]}`))
+		})
+		mux.HandleFunc("/api/v1/channels", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"channels":[]}`))
+			exitOnce.Do(func() { close(exitCh) })
+		})
+		srv := &http.Server{Handler: mux}
+		go func() { _ = srv.Serve(ln) }()
+		<-exitCh
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = srv.Shutdown(shutdownCtx)
+		cancel()
+		os.Exit(42)
+	}
+
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "cmd", "personad"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	goStub := `#!/bin/sh
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+cat > "$out" <<'EOF'
+#!/bin/sh
+FLEETSOAK_TEST_FAKE_HUB=1 exec "` + testBin + `" -test.run='^TestRunAbortsWarmupImmediatelyWhenHubExits$'
+EOF
+chmod +x "$out"
+`
+	dockerStub := "#!/bin/sh\nif [ \"$1\" = port ]; then printf '127.0.0.1:5432\\n'; fi\nexit 0\n"
+	for name, script := range map[string]string{"go": goStub, "docker": dockerStub} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	o := options{
+		tree:     root,
+		out:      filepath.Join(root, "out"),
+		machines: 1,
+		sessions: 1,
+		minutes:  1,
+		clients:  2,
+		interval: time.Second,
+		warmup:   30 * time.Second,
+	}
+	_, runErr := run(ctx, &o)
+	if ctx.Err() != nil {
+		t.Fatalf("run hung until parent context expired (%v) instead of aborting on hub exit; run err = %v", ctx.Err(), runErr)
+	}
+	if runErr == nil || !strings.Contains(runErr.Error(), "the hub exited") {
+		t.Fatalf("run error = %v, want hub exit error", runErr)
+	}
+}
+
+func TestWaitForWakesImmediatelyOnContextCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	start := time.Now()
+	err := waitFor(ctx, func() error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		cancel()
+		return nil
+	}, 10*time.Second, "ready", func() bool { return false })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("waitFor error = %v, want context.Canceled", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 250*time.Millisecond {
+		t.Fatalf("waitFor took %s after context cancel, want immediate wakeup (<250ms)", elapsed)
 	}
 }

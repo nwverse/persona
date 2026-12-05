@@ -61,7 +61,7 @@ func modelProfileChanges(p ModelProfile, records map[string]modelRecord, stored 
 			l = &stored[i].ManagedLauncher
 		}
 		m := p.Launchers[name]
-		for _, f := range m.fields(l) {
+		for _, f := range launcherModelFields(&m, l) {
 			if *f.set != nil && (l == nil || *f.launcher != **f.set) { // a launcher no longer there: all of it
 				changes = append(changes, name+"."+f.name)
 			}
@@ -80,6 +80,9 @@ type ModelProfileView struct {
 	Changes []string `json:"changes"`
 	// Trial: the last 7 days' dry-run counts for a profile not in use (#14702); omitted on the active profile.
 	Trial *ModelProfileTrial `json:"trial,omitempty"`
+	// PurposesResolved / TiersResolved carry concrete resolved defaults for display without changing stored bindings.
+	PurposesResolved map[string]ResolvedBinding `json:"purposes_resolved,omitempty"`
+	TiersResolved    map[string]ResolvedBinding `json:"tiers_resolved,omitempty"`
 }
 
 // ModelProfilesView is GET /api/v1/model-profiles.
@@ -109,7 +112,7 @@ func rollbackUndoPreview(stack []modelProfileImage, targetIdx int) ModelProfileU
 	changes = append(changes, slices.Sorted(maps.Keys(prev.Purposes))...)
 	for _, name := range slices.Sorted(maps.Keys(prev.Launchers)) {
 		m := prev.Launchers[name]
-		for _, f := range m.fields(nil) {
+		for _, f := range launcherModelFields(&m, nil) {
 			if *f.set != nil {
 				changes = append(changes, name+"."+f.name)
 			}
@@ -185,6 +188,9 @@ func (s *Service) modelProfileViewsLocked(ctx context.Context, profiles []ModelP
 		normalizedRecords[id] = r
 	}
 	trials, trialsKnown := s.modelProfileTrialSummaries(ctx, time.Now().UTC())
+	providers := s.modelProviders(ctx)
+	lang := s.requestCtxLang(ctx)
+	recordCache := maps.Clone(records)
 	for _, p := range profiles {
 		p.Purposes, err = s.normalizeProfilePurposes(ctx, p.Purposes, records, stored)
 		if err != nil {
@@ -192,6 +198,26 @@ func (s *Service) modelProfileViewsLocked(ctx context.Context, profiles []ModelP
 		}
 		active := p.ID == activeID
 		pv := ModelProfileView{ModelProfile: p, Active: active, Changes: modelProfileChanges(p, normalizedRecords, stored)}
+		if len(p.Purposes) > 0 {
+			resolved := make(map[string]ResolvedBinding, len(p.Purposes))
+			for id, b := range p.Purposes {
+				if rb, ok := s.resolveProfilePurposeBinding(ctx, lang, id, b, p.Purposes, recordCache, providers, stored); ok {
+					resolved[id] = rb
+				}
+			}
+			if len(resolved) > 0 {
+				pv.PurposesResolved = resolved
+			}
+		}
+		if len(p.Tiers) > 0 {
+			resolvedTiers := make(map[string]ResolvedBinding, len(p.Tiers))
+			for name, tier := range p.Tiers {
+				resolvedTiers[name] = s.resolveProfileTierBinding(ctx, lang, name, tier, providers, stored)
+			}
+			if len(resolvedTiers) > 0 {
+				pv.TiersResolved = resolvedTiers
+			}
+		}
 		if !active && trialsKnown {
 			t := trials[p.ID]
 			pv.Trial = &ModelProfileTrial{Days: modelProfileTrialDays, Dispatches: t.Dispatches, WouldSwitch: t.WouldSwitch}
@@ -226,6 +252,7 @@ func modelProfileDeleteRevision(r *http.Request) (*int64, error) {
 // modelProfileStatus is the HTTP status of err from the profiles' functions.
 func modelProfileStatus(err error) int {
 	var m *i18n.Message
+	var badInput modelProfileBadInputError
 	switch {
 	case errors.Is(err, errModelProfileAtomicStore):
 		return http.StatusInternalServerError
@@ -233,6 +260,8 @@ func modelProfileStatus(err error) int {
 		return http.StatusNotFound
 	case errors.Is(err, errModelProfileConflict), errors.Is(err, errModelProfileNoRollback):
 		return http.StatusConflict
+	case errors.As(err, &badInput):
+		return http.StatusBadRequest
 	case errors.As(err, &m) && (strings.HasPrefix(m.Key, "assistant-model_profiles.") ||
 		m.Key == "assistant-models.err_permission_mode_launcher_only" ||
 		m.Key == "assistant-models.err_permission_mode_unsupported"):
@@ -252,6 +281,7 @@ type modelProfileInput struct {
 	Launchers           map[string]LauncherModels `json:"launchers"`
 	Tiers               map[string]ModelTier      `json:"tiers"`
 	Capture             bool                      `json:"capture"`
+	PinResolved         bool                      `json:"pin_resolved"`
 	candidatePolicySent map[string]bool
 }
 
@@ -390,9 +420,9 @@ func mergeTierInput(was, in map[string]ModelTier, candidatePolicySent map[string
 			old, ok = was[f], true
 		}
 		if ok && t.Candidates == nil {
-			first := t.first()
+			first := t.First()
 			t.Candidates = slices.Clone(old.Candidates)
-			t.setFirst(first)
+			t.SetFirst(first)
 		}
 		if ok && t.Host == nil {
 			t.Host = old.Host
@@ -410,7 +440,7 @@ func mergeTierInput(was, in map[string]ModelTier, candidatePolicySent map[string
 				taken[strings.TrimSpace(a)] = true
 			}
 		}
-		t.normalize()
+		t.Normalize()
 		out[name] = t
 	}
 	slices.Sort(kept)
@@ -453,7 +483,7 @@ func renamedTiers(was, in map[string]ModelTier) map[string]string {
 	for _, a := range added {
 		var match []string
 		for _, g := range gone {
-			if !used[g] && was[g].first() == in[a].first() && about(was[g]) == about(in[a]) {
+			if !used[g] && was[g].First() == in[a].First() && about(was[g]) == about(in[a]) {
 				match = append(match, g)
 			}
 		}
@@ -515,7 +545,7 @@ func (s *Service) modelProfileRoutes() {
 				p.Purposes, p.Launchers, p.Tiers = in.Purposes, in.Launchers, mergeTierInput(p.Tiers, in.Tiers, in.candidatePolicySent)
 				return nil
 			}
-			purposes, launchers, tiers, err := s.captureModels(ctx)
+			purposes, launchers, tiers, err := s.captureModelsWithOptions(ctx, in.PinResolved)
 			if err != nil {
 				return err
 			}

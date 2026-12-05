@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/feishutier"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -17,12 +18,13 @@ func (s *Service) feishuPush(machine, session, title, body string) {
 	defer cancel()
 	_ = s.feishuPushKeyed(ctx, machine, session, title, body, "")
 }
-
 func (s *Service) feishuPushKeyed(ctx context.Context, machine, session, title, body, key string) error {
 	return s.feishuPushTold(ctx, machine, session, title, body, key, nil)
 }
-
 func (s *Service) feishuPushTold(ctx context.Context, machine, session, title, body, key string, r *copyReport) error {
+	return s.feishuPushToldFor(ctx, "", machine, session, title, body, key, r)
+}
+func (s *Service) feishuPushToldFor(ctx context.Context, notifID, machine, session, title, body, key string, r *copyReport) error {
 	if s.larkAbsent() {
 		r.skipped(channel.Feishu)
 		return nil
@@ -30,12 +32,10 @@ func (s *Service) feishuPushTold(ctx context.Context, machine, session, title, b
 	started := false
 	to := assistantwire.SessionRef{MachineID: machine, SessionID: session}
 	receipt := assistantwire.LarkPushCopy{
-		Started: func() {
-			started = true
-			r.going(pushCopy{channel: channel.Feishu})
-		},
+		Started: func() { started = true; r.going(pushCopy{channel: channel.Feishu}) },
 		Delivered: func() {
 			s.markPushed(channel.Feishu, machine, session)
+			s.markNotificationFeishuCopied(notifID)
 			r.went(channel.Feishu, nil)
 		},
 	}
@@ -48,8 +48,7 @@ func (s *Service) feishuPushTold(ctx context.Context, machine, session, title, b
 	return err
 }
 
-// larkReminder binds one claimed occurrence to Core's privacy policy and validity check. Once it
-// uses a generic notice, the same notice is kept for the remaining attempts.
+// larkReminder binds one claimed occurrence to Core's privacy policy and validity check; a generic notice stays for retries.
 func (s *Service) larkReminder(ctx context.Context, to assistantwire.SessionRef, todo Todo, title, body string, private, known bool, space string) assistantwire.LarkReminder {
 	var noticeTitle, noticeBody string
 	if !private && !known {
@@ -84,9 +83,11 @@ func (s *Service) larkReminder(ctx context.Context, to assistantwire.SessionRef,
 	return reminder
 }
 
-// feishuMirror selects a turn the Lark module may mirror. Core owns the conversation and privacy rules,
-// the live push ledger, the transcript and the claim that keeps a briefing to one card set.
+// feishuMirror selects a turn the Lark module may mirror; Core owns privacy, the push ledger and the briefing claim.
 func (s *Service) feishuMirror(ctx context.Context, machine, session string) {
+	s.feishuMirrorChecked(ctx, machine, session, false)
+}
+func (s *Service) feishuMirrorChecked(ctx context.Context, machine, session string, quietCleared bool) {
 	if s.justMeNow(machine, session) {
 		return
 	}
@@ -107,6 +108,11 @@ func (s *Service) feishuMirror(ctx context.Context, machine, session string) {
 		return
 	}
 	if !(main && f.Sync || task != "" && (f.Pushes || hasThreadDelivery)) || f.Pushes && !hasThreadDelivery && s.pushedLately(channel.Feishu, machine, session) {
+		return
+	}
+	// Enforce the push: "asked" zero-noise contract here as well as in channelTurnEnded so direct
+	// callers still suppress normal finishes of quiet routines without double-querying on the hot path.
+	if !quietCleared && s.quietTaskTurn(ctx, machine, session) {
 		return
 	}
 	sess, ok := s.session(ctx, machine, session)
@@ -135,9 +141,17 @@ func (s *Service) feishuMirror(ctx context.Context, machine, session string) {
 		}
 	}
 	to := s.larkMirror(machine, session, label, main, answer, turn, delivery)
-	layer.Mirror(ctx, to, lang, assistantwire.LarkMirrorTurn{
-		Asked: asked, Question: clip(oneLine(stripContext(asked)), 80), Answer: answer, Turn: turn,
-	})
+	mt := assistantwire.LarkMirrorTurn{Asked: asked, Question: clip(oneLine(stripContext(asked)), 80), Answer: answer, Turn: turn}
+	// Feishu-PR1: routine task results coalesce; decisions/errors and the kill switch stay on Mirror.
+	if !main && !isFeishuThreadDelivery(delivery) && s.taskDigestTier(ctx, sess, answer).Coalesce() {
+		layer.TaskDigestMirror(ctx, to, mt)
+		return
+	}
+	layer.Mirror(ctx, to, lang, mt)
+}
+func (s *Service) taskDigestTier(ctx context.Context, sess proto.Session, answer string) feishutier.Decision {
+	failed, blocked := doneAlertState(sess)
+	return feishutier.Classify(feishutier.WithEnabled(feishutier.Enabled(ctx, s.store())), feishutier.WithFailed(failed || cutOff(answer)), feishutier.WithBlocked(blocked), feishutier.WithAwaitingReply(sess.AwaitsReply), feishutier.WithAsk(sess.AwaitsReply))
 }
 
 // larkMirror carries the latest-turn and push-ledger checks into a retry without exposing either ledger to the module.
@@ -147,6 +161,9 @@ func (s *Service) larkMirror(machine, session, label string, main bool, answer, 
 		Main:       main,
 		Label:      label,
 		StillDue: func(ctx context.Context, pushes bool) bool {
+			if s.quietTaskTurn(ctx, machine, session) {
+				return false
+			}
 			if pushes && !isFeishuThreadDelivery(delivery) && s.pushedLately(channel.Feishu, machine, session) {
 				return false
 			}
@@ -174,24 +191,30 @@ func (s *Service) feishuAgentDone(machine string, sess proto.Session, head, text
 		if tab := sess.DisplayTabName(preferTab); tab != "" {
 			head = strings.Replace(head, pushTitle(sess), clip(oneLine(tab), 70), 1)
 		}
+		failed, blocked := doneAlertState(sess)
 		return assistantwire.LarkAgentDone{
-			Head: s.agentDoneHead(ctx, machine, session, head), Text: text, Place: place,
-			Secondary: secondary, ThreadTitle: label + " · " + s.machineName(machine), AwaitsReply: sess.AwaitsReply,
+			Head: s.agentDoneHead(ctx, machine, session, head, failed, blocked), Text: text, Place: place,
+			Secondary: secondary, ThreadTitle: label + " · " + s.machineName(machine),
+			AwaitsReply: sess.AwaitsReply, Failed: failed, Blocked: blocked,
 		}, true
 	})
 }
 
 // agentDoneHead includes the task's direction and title and keeps the status mark at the front.
-func (s *Service) agentDoneHead(ctx context.Context, machine, session, head string) string {
+func (s *Service) agentDoneHead(ctx context.Context, machine, session, head string, failed, blocked bool) string {
 	t, ok := s.taskOf(ctx, s.canonical(machine), session)
 	if !ok {
 		return head
 	}
 	mark := ""
-	for _, m := range []string{"⚠️", "⏳"} {
-		if rest, found := strings.CutPrefix(head, m); found {
-			mark, head = m+" ", strings.TrimSpace(rest)
-			break
+	switch {
+	case failed:
+		if rest, found := strings.CutPrefix(head, "⚠️"); found {
+			mark, head = "⚠️ ", strings.TrimSpace(rest)
+		}
+	case blocked:
+		if rest, found := strings.CutPrefix(head, "⏳"); found {
+			mark, head = "⏳ ", strings.TrimSpace(rest)
 		}
 	}
 	label := s.feishuDirection(ctx, t, s.feishuDirections(ctx)) + clip(oneLine(t.Title), 70)

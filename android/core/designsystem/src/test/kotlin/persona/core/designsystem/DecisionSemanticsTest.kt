@@ -24,9 +24,11 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -153,6 +155,54 @@ class DecisionSemanticsTest {
         for (full in listOf(false, true)) {
             val cut = listOf("$full $label", "$full $detail").map { overflows(it) }
             if (full) assertFalse("cut on the full page: $cut", cut.any { it }) else assertTrue("not cut in the card: $cut", cut.all { it })
+        }
+    }
+
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test fun longOptionCanExpandInlineWithoutSelectingOption() {
+        val label = "Keep the existing migration and add a backfill job that rewrites every stored row in batches overnight"
+        val detail = "This keeps the service online the whole time, but the job needs a lock on each batch, a retry budget, " +
+            "a way to resume after a restart and a report of the rows it could not rewrite, so it takes longer to ship."
+        var clicks = 0
+        rule.setContent {
+            PersonaTheme(darkTheme = false, reduceMotion = true, style = AppStyle.Glass) {
+                DecisionOption(label, { clicks++ }, Modifier.width(240.dp), detail = detail, fullText = false)
+            }
+        }
+        rule.waitForIdle()
+        assertTrue("expected detail to overflow initially", overflows(detail))
+        rule.onNodeWithTag("decision-option-expand", useUnmergedTree = true).assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        assertFalse("expected label to fit after inline expand", overflows(label))
+        assertFalse("expected detail to fit after inline expand", overflows(detail))
+        assertEquals("expanding inline should not select the option", 0, clicks)
+    }
+
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test fun dockExpandedHeaderKeepsLongToolHeadlineReadableAcrossAllStyles() {
+        val headline = "请求使用 device_relay_run_task"
+        var style by mutableStateOf(AppStyle.Glass)
+        rule.setContent {
+            PersonaTheme(darkTheme = true, reduceMotion = true, style = style) {
+                Box(Modifier.width(360.dp)) {
+                    DecisionDock(
+                        kind = DecisionKind.Tool,
+                        headline = headline,
+                        kicker = "在等你批准",
+                        expires = "12 分钟后过期",
+                        collapsed = false,
+                        onCollapsedChange = {},
+                        onExpand = {},
+                    ) {
+                        Text("正文内容")
+                    }
+                }
+            }
+        }
+        for (current in AppStyle.entries) {
+            style = current
+            rule.waitForIdle()
+            assertFalse("$current truncated long tool headline", overflows(headline))
         }
     }
 

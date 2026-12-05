@@ -151,6 +151,30 @@ func refusalOf(t *testing.T, err error) (string, map[string]any) {
 	return re.Code, data
 }
 
+type vanishedPaneReadHost struct{ bareHost }
+
+func (*vanishedPaneReadHost) Read(context.Context, host.PaneRef, host.ReadOpts) (string, error) {
+	return "", herdrPaneError(&herdr.Error{Code: "pane_not_found"})
+}
+
+func TestCheckPaneRefusesVanishedPane(t *testing.T) {
+	n := &Node{hosts: host.NewRegistry(&vanishedPaneReadHost{bareHost{kind: host.Herdr}})}
+	for _, tc := range []struct {
+		readBox bool
+		reason  string
+	}{
+		{reason: "terminal_finished"},
+		{readBox: true, reason: "screen_unreadable"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			err := n.checkPaneFor(t.Context(), "w1:p1", "claude", sendOpts{readBox: tc.readBox})
+			if code, data := refusalOf(t, err); code != notDelivered || data["reason"] != tc.reason || data["delivered"] != deliveredNone {
+				t.Fatalf("pane check = %v, data = %v, want %s", err, data, tc.reason)
+			}
+		})
+	}
+}
+
 func TestCheckPaneRefusesDraftAndClearsWhenAsked(t *testing.T) {
 	typed := screenFixture(t, "claude-2.1.312-typed-162.ansi")
 	f := &fakePane{screens: []string{typed, screenFixture(t, "claude-2.1.312-cleared-162.ansi")}}
@@ -421,6 +445,62 @@ func TestDialogKeysWhileTheCountdownRuns(t *testing.T) {
 	f.screens[0] = narrow[:at] + "omega_name" + narrow[at+len("epsilon_name"):]
 	if _, _, err := n.dialogKeys(ctx, "s1", rev, "1"); err == nil {
 		t.Fatal("answered another command")
+	} else if code, _ := refusalOf(t, err); code != screen.PromptChanged {
+		t.Fatal(code)
+	}
+	if len(f.keys) != 0 {
+		t.Fatalf("keys pressed: %v", f.keys)
+	}
+}
+
+// #23309: Claude Code 2.1.337's safety check on a command taller than the 40 rows a dialog is read from (the prompt's
+// title, its description and the top of the command above them). The card is made from that read with the countdown at
+// 1:58; the answer comes when it shows 1:17: the same dialog, so the key goes in (it was refused on every try until the
+// countdown blocked the request). Another command row in view, another question or other options are refused with
+// nothing pressed, with the countdown and without it (before, the command's rows were not compared at all).
+func TestDialogKeysOnACutPromptWhileTheCountdownRuns(t *testing.T) {
+	head := strings.Repeat("─", 127) + "\n Bash command\n Build the example pages and take one screenshot per section\n" +
+		strings.Repeat("╌", 127) + "\n │ cd ./example/site && python3 - <<'EOF'\n"
+	card := head + screenFixture(t, "claude-2.1.337-danger-cut-127.txt")
+	later := head + screenFixture(t, "claude-2.1.337-danger-cut-later-127.txt")
+	f := &fakePane{screens: []string{card}, plainCutOver: 1000} // reads are the pane's last rows
+	n := &Node{hosts: herdrHosts(f.serve(t)), agents: map[string]host.Agent{"s1": {PaneID: "w1:p1"}}}
+	ctx := context.Background()
+	text, _, err := n.screen(ctx, "s1", screen.DialogLines, "", false) // what session.screen gives the hub for its card
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev := dialogRev(text, screen.DialogLines, "", "")
+	if d := screen.ParseDialog(text); rev == "" || d == nil || d.DeadlineIn != 118 || strings.Contains(text, "Bash command") {
+		t.Fatalf("the card's read: rev %q, %+v", rev, d)
+	}
+	f.screens[0] = later
+	if keys, _, err := n.dialogKeys(ctx, "s1", rev, "1"); err != nil || strings.Join(keys, ",") != "1" {
+		t.Fatalf("41 seconds later: %v %v", keys, err)
+	}
+	for what, other := range map[string]string{
+		"a command row":   strings.Replace(later, `"SNAP: "`, `"SHOT: "`, 1),
+		"the question":    strings.Replace(later, "Do you want to proceed?", "Do you want to run it?", 1),
+		"one more option": strings.Replace(later, "   2. No", "   2. Yes, and don't ask again\n   3. No", 1),
+	} {
+		f.screens[0] = other
+		if _, _, err := n.dialogKeys(ctx, "s1", rev, "1"); err == nil {
+			t.Fatalf("%s changed: answered", what)
+		} else if code, _ := refusalOf(t, err); code != screen.PromptChanged {
+			t.Fatalf("%s changed: %s", what, code)
+		}
+	}
+	// Outside auto mode, no countdown: an answer goes in, and another command row is still refused.
+	plain := strings.Replace(card, " ⚠ Claude Code will automatically block this request in 1:58, to avoid holding up an unattended session\n", "", 1)
+	f.screens[0] = plain
+	text, _, _ = n.screen(ctx, "s1", screen.DialogLines, "", false)
+	plainRev := dialogRev(text, screen.DialogLines, "", "")
+	if keys, _, err := n.dialogKeys(ctx, "s1", plainRev, "2"); plain == card || err != nil || strings.Join(keys, ",") != "2" {
+		t.Fatalf("without the countdown: %v %v", keys, err)
+	}
+	f.screens[0] = strings.Replace(plain, " │ echo done", " │ echo finished", 1)
+	if _, _, err := n.dialogKeys(ctx, "s1", plainRev, "1"); err == nil {
+		t.Fatal("another command without the countdown: answered")
 	} else if code, _ := refusalOf(t, err); code != screen.PromptChanged {
 		t.Fatal(code)
 	}

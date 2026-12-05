@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import {
   MAC_BUNDLED_PERSONA_LINK,
   linkInstalled,
+  linkStatus,
   macServiceProfilePath,
   personaLinkDataDir,
   personaLinkEnvironment,
   personaLinkExecutable,
+  runPersonaLink,
 } from "../src/link.js";
 
 const name = process.platform === "win32" ? "persona-link.exe" : "persona-link";
@@ -147,5 +149,83 @@ test("invalid mac-service.json payloads fall back cleanly and bundled constant s
       personaLinkDataDir("/Users/example", { env: {}, platform: "darwin", readFile: () => bad }),
       posix.join("/Users/example", ".persona"),
     );
+  }
+});
+
+test("personaLinkDataDir expands backslash tilde PERSONA_HOME on win32", () => {
+  assert.equal(
+    personaLinkDataDir("C:\\Users\\example", { env: { PERSONA_HOME: "~\\custom-persona" }, platform: "win32" }),
+    "C:\\Users\\example\\custom-persona",
+  );
+  assert.equal(
+    personaLinkDataDir("C:\\Users\\example", { env: { PERSONA_HOME: "~/custom-persona" }, platform: "win32" }),
+    "C:\\Users\\example\\custom-persona",
+  );
+});
+
+test("runPersonaLink handles missing executables and early-closing helpers without unhandled stdin errors", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "persona-link-run-"));
+  try {
+    const missing = await runPersonaLink(
+      { action: "pair-active", value: "persona://link?token=example" },
+      join(tempDir, "missing-persona-link"),
+      {},
+    );
+    assert.equal(missing.ok, false);
+
+    if (process.platform !== "win32") {
+      const earlyExit = join(tempDir, "early-exit");
+      writeFileSync(earlyExit, "#!/bin/sh\nexec 0<&-\nsleep 0.05\nexit 1\n", "utf8");
+      chmodSync(earlyExit, 0o755);
+      const largeToken = "persona://link?token=" + "a".repeat(256 * 1024);
+      const result = await runPersonaLink({ action: "pair-active", value: largeToken }, earlyExit, {});
+      assert.equal(result.ok, false);
+    }
+    await new Promise<void>(resolve => setImmediate(resolve));
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("PERSONA_HOME trims whitespace and linkStatus checks installation and rejects non-object JSON", async () => {
+  assert.equal(
+    personaLinkDataDir("/Users/example", { env: { PERSONA_HOME: "   " }, platform: "linux" }),
+    "/Users/example/.persona",
+  );
+  assert.equal(
+    personaLinkDataDir("/Users/example", { env: { PERSONA_HOME: "  ~/custom-dir  " }, platform: "linux" }),
+    "/Users/example/custom-dir",
+  );
+  const serviceRoot = "/Users/example/.persona-service";
+  const profileFile = macServiceProfilePath("/Users/example", {});
+  const readFile = (p: string): string => {
+    if (p === profileFile) return JSON.stringify({ persona_home: serviceRoot });
+    throw new Error("ENOENT");
+  };
+  assert.deepEqual(
+    personaLinkEnvironment("/Users/example", { env: { PERSONA_HOME: "   " }, platform: "darwin", readFile }),
+    { PERSONA_HOME: serviceRoot },
+  );
+
+  if (process.platform !== "win32") {
+    const tempHome = mkdtempSync(join(tmpdir(), "persona-link-status-"));
+    try {
+      const binDir = join(tempHome, ".persona", "bin");
+      mkdirSync(binDir, { recursive: true });
+      const sentinel = join(tempHome, "spawned-sentinel");
+      const binPath = join(binDir, name);
+      writeFileSync(binPath, `#!/bin/sh\ntouch "${sentinel}"\nprintf 'null\\n'\n`, "utf8");
+      chmodSync(binPath, 0o755);
+
+      const uninStatus = await linkStatus(tempHome, { env: {}, exists: () => false, bundledExecutable: binPath });
+      assert.equal(uninStatus.available, false);
+      assert.equal(existsSync(sentinel), false);
+
+      const nullStatus = await linkStatus(tempHome, { env: {} });
+      assert.equal(nullStatus.available, false);
+      assert.equal(nullStatus.healthy, false);
+    } finally {
+      rmSync(tempHome, { recursive: true, force: true });
+    }
   }
 });

@@ -23,11 +23,12 @@ import (
 // mergedLists are the list routes whose answer the hub merges over every manager (route → the array that is the
 // list); each item gets "manager". The rest of the answer is the default manager's.
 var mergedLists = map[string]string{
-	"GET /api/v1/inbox":      "items",
-	"GET /api/v1/todos":      "todos",
-	"GET /api/v1/extensions": "extensions",
-	"GET /api/v1/plugins":    "plugins",
-	"GET /api/v1/connectors": "connectors",
+	"GET /api/v1/inbox":                   "items",
+	"GET /api/v1/todos":                   "todos",
+	"GET /api/v1/extensions":              "extensions",
+	"GET /api/v1/extensions/-/web-shells": "web_shells",
+	"GET /api/v1/plugins":                 "plugins",
+	"GET /api/v1/connectors":              "connectors",
 }
 
 // pagedLists are list routes paged by a cursor (route → the array that is the list): a cursor is one manager's, so
@@ -54,10 +55,11 @@ func (a listAnswer) ok() bool { return a.status >= 200 && a.status < 300 }
 
 // bufferedWriter keeps what a handler writes (a manager's answer to a list request).
 type bufferedWriter struct {
-	header   http.Header
-	status   int
-	body     bytes.Buffer
-	localize *inboxLocalize // what its listAnswer gets (forwardInboxList)
+	header          http.Header
+	status          int
+	body            bytes.Buffer
+	localize        *inboxLocalize // what its listAnswer gets (forwardInboxList)
+	busDecodeFailed bool
 }
 
 func newBufferedWriter() *bufferedWriter { return &bufferedWriter{header: http.Header{}} }
@@ -75,6 +77,17 @@ func (b *bufferedWriter) WriteHeader(code int) {
 	if b.status == 0 {
 		b.status = code
 	}
+}
+
+// writeBusDecodeFailure sends a malformed bus reply's 502 before it can be skipped as an unavailable manager.
+func (b *bufferedWriter) writeBusDecodeFailure(w http.ResponseWriter) bool {
+	if !b.busDecodeFailed {
+		return false
+	}
+	copyHeader(w.Header(), b.header)
+	w.WriteHeader(b.status)
+	_, _ = w.Write(b.body.Bytes())
+	return true
 }
 
 // listManagers are the managers a merged list asks: the default first, then the others connected now, by id.
@@ -190,6 +203,9 @@ func (h *Hub) mergeList(w http.ResponseWriter, r *http.Request, key string, ask 
 			asked.Header.Del("If-None-Match") // the merged list's validator is the hub's: a manager's 304 would leave its todos out
 		}
 		ask(bw, asked, id)
+		if bw.writeBusDecodeFailure(w) {
+			return
+		}
 		ans := listAnswer{id: id, status: cmp.Or(bw.status, http.StatusOK), header: bw.header, body: bw.body.Bytes(), localize: bw.localize}
 		if key == "todos" && ans.ok() {
 			h.noteTodoOwners(&ans)
@@ -198,6 +214,10 @@ func (h *Hub) mergeList(w http.ResponseWriter, r *http.Request, key string, ask 
 	}
 	if key == "todos" {
 		writeTaggedList(w, r, key, answers, todoListSums(answers)) // the counts added up (todo_view.go)
+		return
+	}
+	if key == "web_shells" {
+		writeMergedWebShells(w, answers)
 		return
 	}
 	writeMerged(w, key, answers)

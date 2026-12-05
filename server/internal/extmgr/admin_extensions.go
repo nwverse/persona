@@ -86,7 +86,7 @@ func (h *Manager) adminExtensionRoutes(mux *http.ServeMux) {
 			if s == nil {
 				return
 			}
-			p := s.reg.Get(r.PathValue("id"))
+			p := s.reg.Snapshot(r.PathValue("id"))
 			if p == nil {
 				writeErrCode(w, http.StatusNotFound, "not_found", i18n.Err("hub-admin_extensions.not_found"))
 				return
@@ -130,7 +130,7 @@ func (h *Manager) adminExtensionRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/admin/extensions", func(w http.ResponseWriter, r *http.Request) {
 		out := AdminExtensions{Extensions: []any{}, UploadMost: extension.PackageMost}
 		if h.extensions != nil {
-			for _, p := range h.extensions.reg.List() {
+			for _, p := range h.extensions.reg.Snapshots() {
 				out.Extensions = append(out.Extensions, detailOut(r, h.extensions.detail(r.Context(), p)))
 			}
 			out.CanInstall = h.extensions.reg.HasStore()
@@ -231,6 +231,18 @@ func (h *Manager) adminExtensionRoutes(mux *http.ServeMux) {
 		h.logf("admin: upgraded plugin %s %s → %s", np.Record.ID, np.Record.PreviousVersion, np.Record.Version)
 		writeJSON(w, detailOut(r, ps.detail(r.Context(), np)))
 	}))
+	mux.HandleFunc("POST /api/v1/admin/extensions/{id}/restart", one(func(w http.ResponseWriter, r *http.Request, ps *extensions, p *extension.Extension) {
+		if err := ps.restart(r.Context(), p, adminActor); err != nil {
+			writeExtensionResponseError(w, r, http.StatusConflict, "disabled", err)
+			return
+		}
+		d, ok := ps.detailSnapshot(r.Context(), p.Record.ID)
+		if !ok {
+			writeErrCode(w, http.StatusNotFound, "not_found", i18n.Err("hub-admin_extensions.not_found"))
+			return
+		}
+		writeJSON(w, detailOut(r, d))
+	}))
 	mux.HandleFunc("POST /api/v1/admin/extensions/{id}/rollback", one(func(w http.ResponseWriter, r *http.Request, ps *extensions, p *extension.Extension) {
 		ps.packageMu.Lock()
 		defer ps.packageMu.Unlock()
@@ -254,7 +266,12 @@ func (h *Manager) adminExtensionRoutes(mux *http.ServeMux) {
 		if !ok {
 			return
 		}
-		writeJSON(w, detailOut(r, ps.switched(r.Context(), p.Record.ID, warnings)))
+		d, ok := ps.switched(r.Context(), p.Record.ID, warnings)
+		if !ok {
+			writeErrCode(w, http.StatusNotFound, "not_found", i18n.Err("hub-admin_extensions.not_found"))
+			return
+		}
+		writeJSON(w, detailOut(r, d))
 	}))
 	mux.HandleFunc("PUT /api/v1/admin/extensions/{id}/sandbox", func(w http.ResponseWriter, r *http.Request) {
 		h.putSandbox(w, r, adminActor) // the admin session's checks are the mux's (extension_sandbox.go)
@@ -272,14 +289,24 @@ func (h *Manager) adminExtensionRoutes(mux *http.ServeMux) {
 			writeErrCode(w, http.StatusBadRequest, "invalid_host", err)
 			return
 		}
-		writeJSON(w, detailOut(r, ps.detail(r.Context(), ps.reg.Get(p.Record.ID))))
+		d, ok := ps.detailSnapshot(r.Context(), p.Record.ID)
+		if !ok {
+			writeErrCode(w, http.StatusNotFound, "not_found", i18n.Err("hub-admin_extensions.not_found"))
+			return
+		}
+		writeJSON(w, detailOut(r, d))
 	}))
 	mux.HandleFunc("DELETE /api/v1/admin/extensions/{id}/egress/allow", one(func(w http.ResponseWriter, r *http.Request, ps *extensions, p *extension.Extension) {
 		if err := ps.revokeHost(r.Context(), p, r.URL.Query().Get("host"), adminActor); err != nil {
 			writeErrCode(w, http.StatusBadRequest, "invalid_host", err)
 			return
 		}
-		writeJSON(w, detailOut(r, ps.detail(r.Context(), ps.reg.Get(p.Record.ID))))
+		d, ok := ps.detailSnapshot(r.Context(), p.Record.ID)
+		if !ok {
+			writeErrCode(w, http.StatusNotFound, "not_found", i18n.Err("hub-admin_extensions.not_found"))
+			return
+		}
+		writeJSON(w, detailOut(r, d))
 	}))
 	mux.HandleFunc("DELETE /api/v1/admin/extensions/{id}", one(func(w http.ResponseWriter, r *http.Request, ps *extensions, p *extension.Extension) {
 		var in struct {

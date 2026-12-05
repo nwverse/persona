@@ -11,6 +11,7 @@ enum AssistantProfileRoute: String, Hashable, CaseIterable, Sendable {
     case runs
     case taskTrust
     case standing
+    case watches
     case agentFollowUp
     case notes
     case memory
@@ -36,6 +37,8 @@ enum AssistantProfileRoute: String, Hashable, CaseIterable, Sendable {
             self = .taskTrust
         case "standing":
             self = .standing
+        case "watches", "watchDelete":
+            self = .watches
         case "agentFollowUp":
             self = .agentFollowUp
         case "memory", "memoryFile", "memoryEdit":
@@ -55,7 +58,7 @@ enum AssistantProfileRoute: String, Hashable, CaseIterable, Sendable {
         }
     }
 
-    /// Type-erased destination keeps `NavigationStack` / `MainPagesStackTests` frame sizes flat across all 12 subpages.
+    /// Type-erased destination keeps `NavigationStack` / `MainPagesStackTests` frame sizes flat across all 13 subpages.
     @MainActor var destination: AnyView {
         #if os(iOS)
         AnyView(page.dismissedWhenHidden(navigationPage))
@@ -70,6 +73,7 @@ enum AssistantProfileRoute: String, Hashable, CaseIterable, Sendable {
         case .runs: AnyView(AssistantRunsView())
         case .taskTrust: AnyView(TaskTrustView())
         case .standing: AnyView(StandingAuthorizationsView())
+        case .watches: AnyView(AssistantWatchesView())
         case .agentFollowUp: AnyView(AgentFollowUpView())
         case .notes: AnyView(AssistantNotesView())
         case .memory: AnyView(AssistantMemoryView())
@@ -93,6 +97,7 @@ enum AssistantProfileRoute: String, Hashable, CaseIterable, Sendable {
 struct AssistantProfileView: View {
     @Environment(AppModel.self) private var model
     @State private var savingRelayReplies = false
+    @State private var savingFollowUpBehavior = false
     @State private var tasks: [APIClient.ScheduledTask]?
     @State private var runs: [APIClient.ScheduleRun]?
     @State private var memoryCount: Int?
@@ -208,6 +213,8 @@ struct AssistantProfileView: View {
                     row("Standing Authorizations", Theme.Icon.standingAuthorization, detail: standingDetail)
                 }
                 .accessibilityIdentifier("assistant-standing-authorizations")
+                NavigationLink(value: AssistantProfileRoute.watches) { row("Watching for You", Theme.Icon.watching, detail: nil) }
+                    .accessibilityIdentifier("assistant-watches")
                 if AgentFollowUpModel.offered(model.assistantConfig) {
                     NavigationLink(value: AssistantProfileRoute.agentFollowUp) { row("Agent Follow-Up", Theme.Icon.supervised, detail: nil) }
                         .accessibilityIdentifier("assistant-agent-follow-up")
@@ -271,6 +278,21 @@ struct AssistantProfileView: View {
                     .accessibilityIdentifier("assistant-main-background-folded")
                 } footer: {
                     Text(Self.foldFooter)
+                }
+            }
+            if let followUp = followUpBehavior {
+                Section {
+                    Picker(selection: followUp) {
+                        Text(Self.followUpQueueLabel).lineLimit(1).tag(false)
+                        Text(Self.followUpImmediateLabel).lineLimit(1).tag(true)
+                    } label: {
+                        Label(Self.followUpTitle, systemImage: Theme.Icon.reported).lineLimit(1)
+                    }
+                    .pickerStyle(.menu)
+                    .disabled(savingFollowUpBehavior)
+                    .accessibilityIdentifier("assistant-follow-up-behavior")
+                } footer: {
+                    Text(Self.followUpFooter)
                 }
             }
             if let relay = routineRelayReplies {
@@ -378,6 +400,8 @@ struct AssistantProfileView: View {
                         buiRow("Standing Authorizations", Theme.Icon.standingAuthorization, detail: standingDetail)
                     }
                     .accessibilityIdentifier("assistant-standing-authorizations")
+                    NavigationLink(value: AssistantProfileRoute.watches) { buiRow("Watching for You", Theme.Icon.watching, detail: nil) }
+                        .accessibilityIdentifier("assistant-watches")
                     if AgentFollowUpModel.offered(model.assistantConfig) {
                         NavigationLink(value: AssistantProfileRoute.agentFollowUp) { buiRow("Agent Follow-Up", Theme.Icon.supervised, detail: nil) }
                             .accessibilityIdentifier("assistant-agent-follow-up")
@@ -421,6 +445,20 @@ struct AssistantProfileView: View {
                         BUIListRow(Self.foldTitle) { IconTile(Theme.Icon.collapseAll, tint: Theme.accent) } trailing: {
                             Toggle(Self.foldTitle, isOn: folded).labelsHidden()
                                 .accessibilityIdentifier("assistant-main-background-folded")
+                        }
+                    }
+                }
+                if let followUp = followUpBehavior {
+                    BUIListSection(footer: Self.followUpFooter) {
+                        BUIListRow(Self.followUpTitle) { IconTile(Theme.Icon.reported, tint: Theme.accent) } trailing: {
+                            Picker(Self.followUpTitle, selection: followUp) {
+                                Text(Self.followUpQueueLabel).lineLimit(1).tag(false)
+                                Text(Self.followUpImmediateLabel).lineLimit(1).tag(true)
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .disabled(savingFollowUpBehavior)
+                            .accessibilityIdentifier("assistant-follow-up-behavior")
                         }
                     }
                 }
@@ -558,6 +596,22 @@ struct AssistantProfileView: View {
         guard let on = model.assistantConfig?.mainBackgroundFolded else { return nil }
         return Binding(get: { on }, set: { v in Task { await model.setMainBackgroundFolded(v) } })
     }
+    /// How follow-up messages sent while Persona is still replying behave (#3278, #23266); nil (hidden) on older hubs.
+    private var followUpBehavior: Binding<Bool>? {
+        guard let on = model.assistantConfig?.interjectBackground else { return nil }
+        return Binding(get: { model.assistantConfig?.interjectBackground ?? on }, set: { value in
+            guard !savingFollowUpBehavior, value != (model.assistantConfig?.interjectBackground ?? on) else { return }
+            savingFollowUpBehavior = true
+            Task {
+                await model.setInterjectBackground(value)
+                savingFollowUpBehavior = false
+            }
+        })
+    }
+    private static let followUpTitle = String(localized: "Follow-up Messages")
+    private static let followUpQueueLabel = String(localized: "Queue (Default)")
+    private static let followUpImmediateLabel = String(localized: "Send Immediately")
+    private static let followUpFooter = String(localized: "Choose what happens when you send another message while Persona is still replying. Queue waits until the current reply finishes; Send immediately delivers it right away.")
     private var routineRelayReplies: Binding<Bool>? {
         guard let current = model.assistantConfig?.foldRoutineRelayReplies else { return nil }
         return Binding(get: { current }, set: { value in
@@ -662,7 +716,8 @@ struct AssistantProfileView: View {
         // The switch shows once the hub says it has the setting (#1731): a hub updated since the app read it, too.
         let held = model.assistantConfig
         if held?.mainTasksQuiet == nil || held?.mainBackgroundFolded == nil || held?.foldRoutineRelayReplies == nil || held?.mainSupervisesOwnTasks == nil || held?.recentTaskChats == nil ||
-            held?.ownerReplyApproval == nil || held?.persistentOwnerActionCards == nil || held?.ownerReplyApprovalPhrases == nil {
+            held?.ownerReplyApproval == nil || held?.persistentOwnerActionCards == nil || held?.ownerReplyApprovalPhrases == nil ||
+            held?.orchestrationPolicy == nil || held?.interjectBackground == nil {
             await model.refreshAssistant()
         }
         tasks = await r

@@ -53,6 +53,7 @@ const expired = (m: SeenMark, now: number) => now - m.markedAt > SEEN_KEEP_MS ||
 
 /** Finished and not seen yet: Unread, or Just finished (seen as far as its state goes, but nobody looked, #9751). */
 export function unseen(s: Session): boolean {
+  if (s.unseen_result && activityOf(s) === "needs_you") return true;
   if (s.view) {
     const reason = s.view.reason;
     return !s.locallySeen && s.view.phase === "done" && (reason?.kind === "unseen" || reason?.kind === "just_finished" || (reason?.kind === "asks" && reason.unseen === true));
@@ -63,6 +64,7 @@ export function unseen(s: Session): boolean {
 
 /** `s` as seen: no longer Unread, nor Just finished. */
 export function seenCopy(s: Session): Session {
+  if (s.unseen_result && activityOf(s) === "needs_you") return { ...s, unseen_result: false };
   return { ...s, state: "idle", ...(s.view ? { locallySeen: true } : {}), ...(s.work?.just_finished ? { work: { ...s.work, just_finished: false } } : {}) };
 }
 
@@ -82,7 +84,8 @@ export function markRecorded(s: Session, m: SeenMark): boolean {
 export function markEnded(s: Session, m: SeenMark, now: number): boolean {
   const newTurn = timeMs(s.updated_at) > m.updatedBefore + SEEN_SAME_TURN_MS;
   const st = activityOf(s);
-  return newTurn || st === "working" || st === "needs_you" || expired(m, now);
+  // A card that stayed open through this finished turn still needs an answer after the reply is read.
+  return newTurn || st === "working" || (st === "needs_you" && s.status !== "done") || expired(m, now);
 }
 
 /** The hub's row says the mark is over for this row: recorded, or the agent moved on (markEnded). */
@@ -122,7 +125,7 @@ export function settleMarks(rows: Iterable<Session>, marks: SeenMarks, now: numb
  *  none of them is, before the hub's next read says so. */
 export function heldCounts(counts: ListCounts, rows: readonly Session[], marks: SeenMarks, now: number,
   sidesOf?: (s: Session) => readonly Session[] | undefined): ListCounts {
-  let unread = 0, finished = 0;
+  let unread = 0, agentIntroducedUnread = 0, finished = 0;
   for (const s of rows) {
     const m = marks[runtimeIdentity(s)];
     const own = m ? heldSeen(s, m, now) : s;
@@ -130,8 +133,10 @@ export function heldCounts(counts: ListCounts, rows: readonly Session[], marks: 
     if (own === s && !sides) continue;
     // what the hub counted it as, and what the page shows
     const counted = foldedStateWith(s);
-    if (counted === "unread" && foldedStateWith(own, sides && countSides(sides)) !== "unread") unread++;
-    else if (own !== s && counted !== "unread" && s.work?.just_finished) finished++;
+    if (counted === "unread" && foldedStateWith(own, sides && countSides(sides)) !== "unread") {
+      unread++;
+      if (s.agent_introduced || s.is_subagent) agentIntroducedUnread++;
+    } else if (own !== s && counted !== "unread" && s.work?.just_finished) finished++;
   }
   if (!unread && !finished) return counts;
   const state = { ...counts.state };
@@ -141,7 +146,7 @@ export function heldCounts(counts: ListCounts, rows: readonly Session[], marks: 
     state.unread = was - held;
     state.idle = (state.idle ?? 0) + held;
   }
-  return { ...counts, state, ...(finished && counts.just_finished !== undefined ? { just_finished: Math.max(0, counts.just_finished - finished) } : {}) };
+  return { ...counts, state, ...(agentIntroducedUnread && counts.agent_introduced_unread !== undefined ? { agent_introduced_unread: Math.max(0, counts.agent_introduced_unread - agentIntroducedUnread) } : {}), ...(finished && counts.just_finished !== undefined ? { just_finished: Math.max(0, counts.just_finished - finished) } : {}) };
 }
 
 /** `rows` as the page shows them; the same array when no mark holds any of them. */

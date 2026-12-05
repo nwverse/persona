@@ -72,7 +72,7 @@ func (s *Service) childDeliveryPRs(ctx context.Context, child Todo) ([]string, e
 		seen[k] = true
 		out = append(out, u)
 	}
-	for _, u := range todoObservedMergedPRs(child, delivery) {
+	for _, u := range s.observedMergedPRs(ctx, child, delivery) {
 		add(u)
 	}
 	for _, u := range delivery {
@@ -151,8 +151,8 @@ func (s *Service) parentCloseoutSupervisor(ctx context.Context, cfg Settings, pa
 		if s.isLeader(ctx, id) {
 			return true
 		}
-		if cfg.MachineID != "" {
-			if c, ok := s.session(ctx, cfg.MachineID, id); ok && c.Assistant {
+		if m := s.directionMachine(ctx, cfg, id); m != "" {
+			if c, ok := s.session(ctx, m, id); ok && c.Assistant {
 				return true
 			}
 		}

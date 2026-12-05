@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -14,112 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-const investigationAnswer = "Both samples have the same checksum."
-
 var silentOwnerResultFinish = json.RawMessage(`{"visibility":"silent","summary":"Checked the samples."}`)
-
-func ownerDeliveryTask(t *testing.T, st Store) (*Service, *fakeHub, Todo, time.Time) {
-	t.Helper()
-	s, f := newQuietServiceTimed(t, st, heldSuperviseTimings())
-	todo := startOwnerDeliveryTask(t, s, PlanTask{Title: "Compare two samples", Prompt: "Check whether the samples match.", Cwd: "/code/app"})
-	f.mu.Lock()
-	f.judge = `{"verdict":"done","reason":"The read-only checks are complete."}`
-	f.mu.Unlock()
-	return s, f, todo, ownerDeliveryAgentTurn(t, s, f, todo.ID)
-}
-
-func startOwnerDeliveryTask(t *testing.T, s *Service, task PlanTask) Todo {
-	t.Helper()
-	ctx := t.Context()
-	task.Machine, task.Readonly, task.UserRequested = "box", true, true
-	raw, err := json.Marshal(map[string][]PlanTask{"tasks": {task}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.toolTaskPlan(ctx, "conv1", raw); err != nil {
-		t.Fatal(err)
-	}
-	plans, err := s.conversationPlans(ctx, "conv1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	index := slices.IndexFunc(plans, func(p *TaskPlan) bool { return len(p.Tasks) == 1 && p.Tasks[0].Title == task.Title })
-	if index < 0 {
-		t.Fatal("missing investigation plan")
-	}
-	plan := plans[index]
-	if plan.State == planOpen {
-		if _, err := s.startPlan(ctx, plan.ID, nil, false); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var todo Todo
-	waitFor(t, "task Agent", func() bool {
-		s.todos.mu.RLock()
-		defer s.todos.mu.RUnlock()
-		for _, td := range s.todos.todos {
-			if td.PlanID == plan.ID && len(td.Agents) == 1 {
-				todo = copyTodoLocked(td)
-				return true
-			}
-		}
-		return false
-	})
-	return todo
-}
-
-func ownerDeliveryAgentTurn(t *testing.T, s *Service, f *fakeHub, id string) time.Time {
-	t.Helper()
-	agent := todoNow(s, id).Agents[0]
-	ctx := t.Context()
-	setStatus := func(status, state, text string) {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		rows := slices.DeleteFunc(f.sessions[agent.MachineID], func(row proto.Session) bool { return row.SessionID == agent.SessionID })
-		f.sessions[agent.MachineID] = append(rows, proto.Session{
-			MachineID: agent.MachineID, SessionID: agent.SessionID, Cwd: agent.Cwd, Agent: "claude",
-			Status: status, State: state, LastText: text, UpdatedAt: time.Now(),
-		})
-	}
-	setStatus(proto.StatusWorking, proto.StateWorking, "")
-	s.taskWorking(ctx, agent.MachineID, agent.SessionID, startRow{})
-	now := time.Now().UTC()
-	items := ownerDeliveryReply(ownerDeliveryInput(now, false), now)
-	items[2].ID = now.Format(time.RFC3339Nano)
-	ownerDeliveryHistory(f, agent.SessionID, items...)
-	setStatus(proto.StatusDone, proto.StateUnread, investigationAnswer)
-	s.taskTurnEnded(ctx, agent.MachineID, agent.SessionID)
-	waitFor(t, "supervisor review", func() bool { return todoNow(s, id).Supervision.State == reviewPending })
-	turn, ok := s.turnOf(t.Context(), id)
-	if !ok || turn.Key != items[2].ID {
-		t.Fatalf("missing Agent turn: %+v", turn)
-	}
-	return items[2].TS
-}
-
-func ownerDeliveryHistory(f *fakeHub, conversation string, items ...proto.Item) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.sentItems == nil {
-		f.sentItems = make(map[string][]proto.Item)
-	}
-	f.sentItems[conversation] = items
-}
-
-func ownerDeliveryInput(at time.Time, supervision bool) proto.Item {
-	in := proto.Item{ID: "input", Seq: 1, TS: at, Role: "user", Kind: proto.KindText, Text: "What did you find?"}
-	if supervision {
-		in.Source = &proto.MessageSource{Kind: proto.SourceSupervision}
-	}
-	return in
-}
-
-func ownerDeliveryReply(input proto.Item, at time.Time, middle ...proto.Item) []proto.Item {
-	items := append([]proto.Item{input}, middle...)
-	return append(items,
-		proto.Item{ID: "result", Seq: 4, TS: at, Role: "assistant", Kind: proto.KindText, Text: investigationAnswer},
-		proto.Item{ID: "end", Seq: 5, TS: at.Add(time.Nanosecond), Kind: "turn_duration"})
-}
 
 func ownerDeliveryFinish(at time.Time, visibility string) []proto.Item {
 	return []proto.Item{
@@ -128,7 +25,7 @@ func ownerDeliveryFinish(at time.Time, visibility string) []proto.Item {
 	}
 }
 
-func assertOwnerResultClosed(t *testing.T, s *Service, id string) {
+func assertOwnerResultClosed(t *testing.T, s *Service, id string, phase assistantwire.TodoPhase) {
 	t.Helper()
 	cur := todoNow(s, id)
 	review := triageLatestReview(cur.Supervision)
@@ -139,8 +36,9 @@ func assertOwnerResultClosed(t *testing.T, s *Service, id string) {
 		t.Fatalf("a finished investigation is still in Needs you: %+v", a)
 	}
 	projection, err := s.todoViewsOf(t.Context(), map[string]bool{id: true}, time.Now())
-	if err != nil || projection.byID()[id].Phase != assistantwire.TodoPhaseDone || projection.counts().NeedsYou != 0 {
-		t.Fatalf("expected a finished investigation in the to-do projection: %+v, %v", projection.byID()[id], err)
+	view := projection.byID()[id]
+	if needsYou := projection.counts().NeedsYou; err != nil || view.Phase != phase || needsYou != 0 {
+		t.Fatalf("expected a finished investigation in phase %s and no attention count: view=%+v, count=%d, err=%v", phase, view, needsYou, err)
 	}
 }
 
@@ -209,7 +107,7 @@ func TestOwnerResultRequiresCurrentVisibleReply(t *testing.T) {
 				if err != nil {
 					t.Fatalf("visible reply should settle the task: %v", err)
 				}
-				assertOwnerResultClosed(t, s, todo.ID)
+				assertOwnerResultClosed(t, s, todo.ID, assistantwire.TodoPhaseDone)
 			} else {
 				assertOwnerResultRefused(t, s, todo.ID, err)
 			}
@@ -250,7 +148,7 @@ func TestOwnerResultDoesNotCrossInvestigationsInOneConversation(t *testing.T) {
 	if _, err := s.runTool(ctx, "server", first.Origin, "task_review", reviewRaw(t, first.ID, map[string]any{"verdict": reviewAccepted})); err != nil {
 		t.Fatalf("the reply should settle the task named by the wake: %v", err)
 	}
-	assertOwnerResultClosed(t, s, first.ID)
+	assertOwnerResultClosed(t, s, first.ID, assistantwire.TodoPhaseDone)
 }
 
 func TestOwnerResultIgnoresUnrelatedReplyAfterInvestigation(t *testing.T) {
@@ -333,7 +231,7 @@ func TestOwnerResultDeliveryDuringSupervision(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			assertOwnerResultClosed(t, s, todo.ID)
+			assertOwnerResultClosed(t, s, todo.ID, assistantwire.TodoPhaseDone)
 			assertOwnerResultNotice(t, s, todo, at)
 			if _, err := s.toolSupervisionFinish(ctx, self, silentOwnerResultFinish); err == nil {
 				t.Fatal("a promoted turn accepted a silent finish")
@@ -402,7 +300,13 @@ func TestOwnerResultDeliveryPersistsWithReview(t *testing.T) {
 	})); err != nil {
 		t.Fatal(err)
 	}
-	assertOwnerResultClosed(t, s, todo.ID)
+	// The V2 projection files the unseen delivery under Just finished (phase done) with no Pass or attention count (#21481).
+	assertOwnerResultClosed(t, s, todo.ID, assistantwire.TodoPhaseDone)
+	if projection, err := s.todoViewsOf(t.Context(), map[string]bool{todo.ID: true}, time.Now()); err != nil {
+		t.Fatal(err)
+	} else if view := projection.byID()[todo.ID]; view.Section != assistantwire.TodoListSectionJustFinished || view.Reason != assistantwire.TodoReasonClosedUnseen || view.Seen {
+		t.Fatalf("expected unseen delivery in just_finished/closed_unseen: view=%+v", view)
+	}
 	assertOwnerResultNotice(t, s, todo, at)
 	if row, err := database.GetTodo(t.Context(), todo.ID); err != nil || row.DoneAt == nil || row.DoneBy != db.DoneByReview {
 		t.Fatalf("review closure was not persisted: %+v, %v", row, err)

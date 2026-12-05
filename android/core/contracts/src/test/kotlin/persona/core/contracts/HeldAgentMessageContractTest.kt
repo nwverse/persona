@@ -96,5 +96,33 @@ class HeldAgentMessageContractTest {
         )
         assertTrue(deleteOnly.canDelete)
         assertFalse(deleteOnly.canRetry)
+        assertFalse(kept.queued)
+        assertFalse(kept.isQueued)
+
+        val queued = JsonCodec.decodeFromString<UndeliveredMessage>(
+            """{"id":"k3","text":"hi","at":"2026-11-28T10:00:00Z","state":"waiting","queued":true,"error":"Queued — will send when the current work finishes"}""",
+        )
+        assertTrue(queued.queued)
+        assertTrue(queued.isQueued)
+        assertTrue(queued.canDelete)
+        assertFalse(queued.canRetry)
+        assertFalse(queued.hasDeliveryReason)
+
+        val failedQueued = queued.copy(state = "failed")
+        assertFalse(failedQueued.isQueued)
+    }
+
+    @Test fun mergeUndeliveredMessagesDeduplicatesCaseInsensitivelyAndSkipsBlankIds() {
+        val existing = UndeliveredMessage("Msg-1", "first", state = "waiting", reason = UndeliveredReason.QUEUED)
+        val duplicateCase = UndeliveredMessage("msg-1", "first-dup", state = "waiting", reason = UndeliveredReason.QUEUED)
+        val second = UndeliveredMessage("msg-2", "second", images = 1, state = "waiting", reason = UndeliveredReason.QUEUED)
+        val blank = UndeliveredMessage("   ", "ignored", state = "waiting")
+
+        val merged = mergeUndeliveredMessages(listOf(existing), listOf(duplicateCase, blank, second))
+        assertEquals(listOf(existing, second), merged)
+
+        assertNull(mergeUndeliveredMessages(null, listOf(blank)))
+        assertNull(mergeUndeliveredMessages(emptyList(), emptyList()))
+        assertEquals(listOf(second), mergeUndeliveredMessages(null, listOf(second, second.copy(id = "MSG-2"))))
     }
 }

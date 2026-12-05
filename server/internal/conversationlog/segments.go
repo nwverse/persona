@@ -58,6 +58,11 @@ func (s Segment) Project(it proto.Item, machine, session, history string) (proto
 		return proto.Item{}, false, err
 	}
 	it.ID, it.Seq = s.ItemID(it.ID), seq
+	if it.Image != nil {
+		img := *it.Image
+		img.SourceMachine = s.MachineID
+		it.Image = &img
+	}
 	if s.Ordinal > 1 {
 		if it.ToolUseID != "" {
 			it.ToolUseID = s.ItemID(it.ToolUseID)
@@ -65,6 +70,27 @@ func (s Segment) Project(it proto.Item, machine, session, history string) (proto
 		if it.SourceFingerprint != "" {
 			it.SourceFingerprint = s.ItemID(it.SourceFingerprint)
 		}
+	}
+	// turn_duration.user_item_id references the input item that opened the
+	// round the duration closes. The round input's own id is projected above, so
+	// the link must be projected with it or supervision round closure compares
+	// a segment-prefixed start against a physical id and misses the close.
+	// ItemID is identity for the first segment, so this is safe for every ordinal.
+	if it.TurnDuration != nil && it.TurnDuration.UserItemID != "" {
+		turnDuration := *it.TurnDuration
+		turnDuration.UserItemID = s.ItemID(turnDuration.UserItemID)
+		it.TurnDuration = &turnDuration
+	}
+	if it.Task != nil {
+		task := *it.Task
+		if task.ToolUseID != "" {
+			task.ToolUseID = s.ItemID(task.ToolUseID)
+		}
+		if task.ExitCode != nil {
+			code := *task.ExitCode
+			task.ExitCode = &code
+		}
+		it.Task = &task
 	}
 	if it.Stored != nil {
 		copy := *it.Stored
@@ -85,6 +111,7 @@ func (s Segment) Project(it proto.Item, machine, session, history string) (proto
 		for i := range copy.Images {
 			if copy.Images[i].ItemID != "" {
 				copy.Images[i].ItemID = s.ItemID(copy.Images[i].ItemID)
+				copy.Images[i].SourceMachine = s.MachineID
 			}
 			if copy.Images[i].ToolUseID != "" {
 				copy.Images[i].ToolUseID = s.ItemID(copy.Images[i].ToolUseID)

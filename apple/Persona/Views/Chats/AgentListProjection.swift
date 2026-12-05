@@ -252,6 +252,12 @@ nonisolated struct AgentListProjection: Sendable {
         var listQuery = SessionListQuery()
         /// The hubs that fold side sessions into their parent's chat (`SideFold`, #7944).
         var sideFold = Set<String>()
+        /// Each hub's space order, from the hubs that send one (`RuntimeSessionLists.spaceOrders`, #19150): By Project
+        /// draws their spaces in it. Empty: every space in the app's own order (`SpaceGroup.build`).
+        var spaceOrders: [String: SpaceOrder] = [:]
+        var hideAgentIntroducedUnreadGroups: Set<String> = []
+        var revealAgentIntroducedUnread = false
+        func hidesAgentIntroducedUnread(_ session: Session) -> Bool { !revealAgentIntroducedUnread && hideAgentIntroducedUnreadGroups.contains(session.group) }
         func pinned(_ key: SessionKey) -> Bool {
             preferences[key.group]?.pins.sessions.contains("\(key.machineID)/\(key.sessionID)") == true
         }
@@ -270,7 +276,8 @@ nonisolated struct AgentListProjection: Sendable {
         }
 
         var order: AgentListOrder {
-            AgentListOrder(isPinned: pinned, isMuted: muted, byRank: filter == .all && sort == "state", held: held,
+            AgentListOrder(isPinned: pinned, isMuted: muted, byRank: filter == .all && sort == "state",
+                           inLayout: filter == .all && sort == "structural", held: held,
                            heldJustFinished: heldJustFinished, heldSeen: heldSeen)
         }
 
@@ -325,6 +332,7 @@ nonisolated struct AgentListProjection: Sendable {
     var tree: [RepoTree.Host] = []
     var byHost = false
     var filterCounts: [AgentFilter: Int] = [:]
+    var agentIntroducedUnreadCount = 0, hiddenAgentIntroducedUnreadCount = 0
     var sessionsByKey: [SessionKey: Session] = [:]
     var machinesByRef: [MachineRef: Machine] = [:]
     var scopes: [String: RuntimeSessionLists.Scope] = [:]
@@ -346,6 +354,11 @@ nonisolated struct AgentListProjection: Sendable {
     var searchPlan = AgentSearchPlan(code: "session.where(s => true)", parsed: .init())
     /// Searching can match an Agent-free worktree even when no session matches the query.
     var hasSearchResults: Bool { !base.isEmpty || !tree.isEmpty }
+
+    static func keptAfterMatchingChange(_ kept: Set<SessionKey>, matching: Set<SessionKey>,
+                                        batchSeenPending: Set<SessionKey>) -> Set<SessionKey> {
+        kept.union(matching.lazy.filter { !batchSeenPending.contains($0) })
+    }
 
     static func preparedSessions(_ input: Input) -> [Session] {
         let online = Set(input.machines.filter(\.online).map(\.ref))
@@ -445,16 +458,24 @@ nonisolated struct AgentListProjection: Sendable {
             if !settings.query.isEmpty { result.taskMatches[root.key] = CodexTasks.kept(tasks, passing: admits) }
             return true
         }
-        for filter in AgentFilter.allCases where filter != .all {
-            // A subtask whose parent is not drawn is a row of its own, not an agent counted (Android, the hub's Fleet counts).
-            result.filterCounts[filter] = result.base.count { !$0.isNestedSubtask && filter.matches($0, muted: settings.muted($0)) }
+        var counts = Dictionary(uniqueKeysWithValues: AgentFilter.allCases.filter { $0 != .all }.map { ($0, 0) })
+        result.filtered.reserveCapacity(result.base.count)
+        for session in result.base {
+            let muted = settings.muted(session), hides = settings.hidesAgentIntroducedUnread(session)
+            if !session.isNestedSubtask {
+                if session.isAgentIntroduced && AgentFilter.unread.matches(session, muted: muted) {
+                    result.agentIntroducedUnreadCount += 1
+                    if settings.hideAgentIntroducedUnreadGroups.contains(session.group) { result.hiddenAgentIntroducedUnreadCount += 1 }
+                }
+                for f in AgentFilter.allCases where f != .all && f.matches(session, muted: muted, hideAgentIntroducedUnread: hides) { counts[f, default: 0] += 1 }
+            }
+            if settings.filter == .all { result.filtered.append(session) } else {
+                let matched = settings.filter.matches(session, muted: muted, hideAgentIntroducedUnread: hides)
+                if matched { result.matching.insert(session.key) }
+                if matched || settings.kept.contains(session.key) { result.filtered.append(session) }
+            }
         }
-        if settings.filter != .all {
-            result.matching = Set(result.base.filter { settings.filter.matches($0, muted: settings.muted($0)) }.map(\.key))
-        }
-        result.filtered = settings.filter == .all ? result.base : result.base.filter {
-            result.matching.contains($0.key) || settings.kept.contains($0.key)
-        }
+        result.filterCounts = counts
         result.unpinned = result.filtered.filter { !settings.pinned($0.key) }
         result.pinnedAgents = result.filtered.filter { settings.pinned($0.key) }
             .map { (session: $0, rank: settings.preferences[$0.group]?.pins.sessions.firstIndex(of: "\($0.machineID)/\($0.sessionID)") ?? 0) }
@@ -479,12 +500,16 @@ nonisolated struct AgentListProjection: Sendable {
             let folders = complete.reduce(into: [String: AgentProjectFolder]()) { out, group in
                 if let folder = group.projectFolder { out[group.id] = folder }
             }
-            let groups = SpaceGroup.build(result.unpinned, byProject: true).map { group in
+            let built = SpaceGroup.build(result.unpinned, byProject: true)
+            let laidOut = settings.sort == "structural" ? inLayoutOrder(built, machines: input.machines) : inHubOrder(built, orders: settings.spaceOrders)
+            let groups = laidOut.map { group in
                 var group = group
-                group.projectFolder = folders[group.id]
+                // A folder's own group (`looseFolder`) is that folder's even where the complete rows joined it to a space.
+                group.projectFolder = folders[group.id] ?? group.looseFolder.map { AgentProjectFolder(machine: group.machineRef, cwd: $0, qualifier: nil) }
                 let scope = aggregateScope(group, settings: settings)
                 result.scopes[group.id] = scope
-                group.bounded = settings.pagedGroups.contains(group.group)
+                // A folder's own group has no hub scope of its own (its scope would count the whole computer): its rows.
+                group.bounded = settings.pagedGroups.contains(group.group) && group.looseFolder == nil
                 return group
             }
             let pinned = groups.filter { settings.pinned($0) && !settings.muted($0) }
@@ -590,6 +615,46 @@ nonisolated struct AgentListProjection: Sendable {
                                           forceExpanded: Bool) -> String? {
         guard let open, !forceExpanded, let selected = membership[open], !expandedQuiet.contains(selected) else { return nil }
         return selected
+    }
+
+    /// `groups`, in the app's own order (`SpaceGroup.build`), in the order their hub sends (#19150; docs/protocol/agent-states.md
+    /// "Space order"): the spaces it names first to last, then the ones it does not, in the app's order; By Project's
+    /// folder groups of one computer share its place for the agents in no space. Pinned and muted spaces, a quick filter
+    /// and Recently Updated reorder them after this as before. The spaces of several hubs each keep their hub's order,
+    /// the app's order choosing between their next ones; a hub with no order keeps the app's.
+    static func inHubOrder(_ groups: [SpaceGroup], orders: [String: SpaceOrder]) -> [SpaceGroup] {
+        guard !orders.isEmpty else { return groups }
+        var hubs: [String] = []
+        var queues: [String: [(index: Int, place: Int)]] = [:]
+        for (index, group) in groups.enumerated() {
+            if queues[group.group] == nil { hubs.append(group.group) }
+            let place = orders[group.group]?.place(machineID: group.machineID, id: group.orderID) ?? .max
+            queues[group.group, default: []].append((index, place))
+        }
+        var heads = hubs.map { hub in
+            queues[hub]!.sorted { $0.place != $1.place ? $0.place < $1.place : $0.index < $1.index }.map(\.index)[...]
+        }
+        var out: [SpaceGroup] = []
+        out.reserveCapacity(groups.count)
+        while let next = heads.indices.filter({ !heads[$0].isEmpty }).min(by: { heads[$0].first! < heads[$1].first! }) {
+            out.append(groups[heads[next].removeFirst()])
+        }
+        return out
+    }
+
+    /// Fixed Order's spaces (#21953): by their computer's place in the hub's list, then herdr's order of that
+    /// computer's spaces (`space_index`; its agents in no space after them), then by id, whatever their agents' state
+    /// or time. Pinned and muted spaces and the idle fold split them after this as they do in the other orders.
+    static func inLayoutOrder(_ groups: [SpaceGroup], machines: [Machine]) -> [SpaceGroup] {
+        var place: [MachineRef: Int] = [:]
+        for (index, machine) in machines.enumerated() where place[machine.ref] == nil { place[machine.ref] = index }
+        return groups.sorted { a, b in
+            let pa = place[a.machineRef] ?? .max, pb = place[b.machineRef] ?? .max
+            if pa != pb { return pa < pb }
+            let ia = a.spaceID == "-" ? Int.max : a.index, ib = b.spaceID == "-" ? Int.max : b.index
+            if ia != ib { return ia < ib }
+            return a.id < b.id
+        }
     }
 
     private static func latestFirst(_ groups: [SpaceGroup]) -> [SpaceGroup] {

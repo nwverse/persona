@@ -5,8 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../i18n";
 import {
   anyBlocked, channelLabel, channelOptions, choosePick, cleanSpec, conversationLastGood, deleteExecutionChannel, effortOptions,
-  executionCatalog, modelOptions, narrowSpec, pickEfforts, pickModels, pickOfSpec, recommendedPicks, reportBlocked,
-  restoreConversationLastGood, rollbackExecutionChannels, saveExecutionChannel, validateExecution, writableChannel,
+  executionCatalog, modelOptions, narrowSpec, passthroughModelProviders, pickEfforts, pickModels, pickOfSpec,
+  recommendedPicks, reportBlocked, restoreConversationLastGood, rollbackExecutionChannels,
+  saveExecutionChannel, validateExecution, writableChannel,
   type CombinationVerdict, type ExecutionCatalog,
 } from "./execution";
 
@@ -31,10 +32,6 @@ const sampleCatalog: ExecutionCatalog = {
     { name: "other", kind: "managed", runtimes: ["codex"], models: [{ canonical: "m3" }] },
   ],
   machines: [{ machine: "mac", name: "Mac", online: true, known: true, runtimes: ["claude", "codex"], channels: ["native:claude", "gw"] }],
-  aliases: [
-    { launcher: "claude", spec: { runtime: "claude", channel: "native:claude" } },
-    { launcher: "gw-codex", spec: { runtime: "codex", channel: "gw", model: "m1" } },
-  ],
   verdicts: [
     verdict({ runtime: "claude", channel: "native:claude", model: "opus", effort: "high" }),
     verdict({ runtime: "claude", channel: "gw", model: "opus", effort: "high" }), // same model + effort: once
@@ -91,19 +88,31 @@ describe("Advanced / route", () => {
 
   it("clears what no longer fits when an earlier dimension changes", () => {
     const now = { runtime: "claude", channel: "native:claude", model: "opus", effort: "medium" };
-    expect(narrowSpec(sampleCatalog, "mac", now, { runtime: "codex" })).toEqual({ runtime: "codex", channel: "", model: "opus", effort: "" });
-    expect(narrowSpec(sampleCatalog, "mac", { runtime: "codex", channel: "gw", model: "m3", effort: "high" }, { channel: "gw" })).toEqual({ runtime: "codex", channel: "gw", model: "", effort: "high" });
+    expect(narrowSpec(sampleCatalog, "mac", now, { runtime: "codex" })).toEqual({ runtime: "codex", channel: "", model: "", effort: "" });
+    expect(narrowSpec(sampleCatalog, "mac", { runtime: "codex", channel: "gw", model: "m3", effort: "high" }, { channel: "gw" })).toEqual({ runtime: "codex", channel: "gw", model: "", effort: "" });
     expect(narrowSpec(sampleCatalog, "mac", { runtime: "codex", channel: "gw", model: "m1", effort: "xhigh" }, { model: "m1" }).effort).toBe("");
   });
 
-  it("names channels in words and makes a pick of a spec, the hub's alias first", () => {
+  it("clears inherited dependents and keeps arbitrary passthrough IDs", () => {
+    const spec = { runtime: "codex", channel: "gw", model: "custom", effort: "high" };
+    expect(narrowSpec(sampleCatalog, "mac", spec, { runtime: "" })).toEqual({ runtime: "", channel: "", model: "", effort: "" });
+    expect(narrowSpec(sampleCatalog, "mac", spec, { channel: "" }).model).toBe("");
+    expect(narrowSpec(sampleCatalog, "mac", spec, { model: "" }).effort).toBe("");
+    const catalog = { ...sampleCatalog, channels: sampleCatalog.channels.map((c) => ({ ...c, model_policy: { mode: "passthrough" as const } })) };
+    expect(narrowSpec(catalog, "mac", spec, { channel: "gw" }).model).toBe("custom");
+    expect(narrowSpec(catalog, "mac", { ...spec, model: "default" }, { channel: "gw" })).toEqual({ runtime: "codex", channel: "gw", model: "", effort: "" });
+    const legacy = { ...sampleCatalog, channels: [{ name: "empty", kind: "managed" as const }] };
+    expect(narrowSpec(legacy, undefined, spec, { channel: "empty" }).model).toBe("custom");
+  });
+
+  it("names channels and carries explicit dimensions without catalog aliases", () => {
     expect(channelLabel(sampleCatalog, "gw")).toBe("Team gateway");
     expect(channelLabel(sampleCatalog, "native:claude")).toBe("Claude Code sign-in");
     expect(channelLabel(sampleCatalog, "shell:glm")).toBe("Computer launcher glm");
-    expect(pickOfSpec(sampleCatalog, { runtime: "codex", channel: "gw", model: "m1", effort: " " })).toEqual({ launcher: "gw-codex", runtime: "codex", channel: "gw", model: "m1" });
+    expect(pickOfSpec({ runtime: "codex", channel: "gw", model: "m1", effort: " " })).toEqual({ launcher: "", runtime: "codex", channel: "gw", model: "m1" });
     // no alias runs it: no launcher, never the one the chat ran before (the hub fills it or says why it cannot run)
-    expect(pickOfSpec(sampleCatalog, { runtime: "codex", channel: "other", model: "m3" })).toEqual({ launcher: "", runtime: "codex", channel: "other", model: "m3" });
-    expect(pickOfSpec(sampleCatalog, { model: "opus" })).toEqual({ launcher: "", model: "opus" });
+    expect(pickOfSpec({ runtime: "codex", channel: "other", model: "m3" })).toEqual({ launcher: "", runtime: "codex", channel: "other", model: "m3" });
+    expect(pickOfSpec({ model: "opus" })).toEqual({ launcher: "", model: "opus" });
     expect(cleanSpec({ runtime: " ", channel: "gw" })).toEqual({ channel: "gw" });
   });
 });
@@ -161,5 +170,88 @@ describe("a form that holds a blocked combination", () => {
     reportBlocked("form", "b", false);
     expect(anyBlocked("form")).toBe(false);
     expect(anyBlocked("other")).toBe(false);
+  });
+});
+
+describe("cross-protocol edge filtering and compatibility bridge tagging", () => {
+  const relayCatalog: ExecutionCatalog = {
+    runtimes: [
+      { runtime: "claude", protocols: ["anthropic_messages"], managed: true },
+      { runtime: "codex", protocols: ["openai_responses"], managed: true },
+      { runtime: "agy", protocols: ["gemini_native"], managed: true },
+    ],
+    channels: [
+      {
+        name: "relaygate",
+        display_name: "RelayGate",
+        kind: "managed",
+        runtimes: ["claude", "codex", "agy"],
+        endpoints: ["anthropic_messages", "openai_responses", "gemini_native"],
+        model_policy: { mode: "passthrough" },
+        models: [
+          { canonical: "claude-opus-5-5", name: "Claude Opus 5.5", family: "claude", edges: [{ protocol: "anthropic_messages", tier: "native" }] },
+          {
+            canonical: "claude-sonnet-5-5",
+            name: "Claude Sonnet 5.5",
+            family: "claude",
+            edges: [
+              { protocol: "anthropic_messages", tier: "native" },
+              { protocol: "openai_responses", tier: "bridged_experimental" },
+            ],
+          },
+          { canonical: "gpt-6.2-sol", name: "GPT-6.2 Sol", family: "gpt", edges: [{ protocol: "openai_responses", tier: "native" }] },
+          {
+            canonical: "gemini-4-neon",
+            name: "Gemini 4 Neon",
+            family: "gemini",
+            edges: [
+              { protocol: "gemini_native", tier: "native" },
+              { protocol: "anthropic_messages", tier: "bridged_stable" },
+            ],
+          },
+          { canonical: "gemini-4-argon", name: "Gemini 4 Argon", family: "gemini", edges: [{ protocol: "gemini_native", tier: "native" }] },
+        ],
+      },
+    ],
+    machines: [{ machine: "workstation", online: true, known: true, runtimes: ["claude", "codex", "agy"], channels: ["relaygate"] }],
+  };
+
+  it("filters incompatible models from passthroughModelProviders and tags bridged ones from declared edges", () => {
+    const providers = passthroughModelProviders(relayCatalog, "workstation");
+    const claude = providers.find((p) => p.runtime === "claude")!;
+    const codex = providers.find((p) => p.runtime === "codex")!;
+    const agy = providers.find((p) => p.runtime === "agy")!;
+
+    expect(claude.models?.map((m) => [m.id, m.edgeTier])).toEqual([
+      ["claude-opus-5-5", undefined],
+      ["claude-sonnet-5-5", undefined],
+      ["gemini-4-neon", "bridged_stable"],
+    ]);
+    expect(codex.models?.map((m) => [m.id, m.edgeTier])).toEqual([
+      ["claude-sonnet-5-5", "bridged_experimental"],
+      ["gpt-6.2-sol", undefined],
+    ]);
+    expect(agy.models?.map((m) => [m.id, m.edgeTier])).toEqual([
+      ["gemini-4-neon", undefined],
+      ["gemini-4-argon", undefined],
+    ]);
+  });
+
+  it("prefers hub-authoritative catalog.verdicts over raw channel edges when verdicts are present", () => {
+    const catalogWithVerdicts: ExecutionCatalog = {
+      ...relayCatalog,
+      verdicts: [
+        verdict({ runtime: "claude", channel: "relaygate", model: "claude-opus-5-5" }, { level: "allowed", tier: "native" }),
+        verdict({ runtime: "claude", channel: "relaygate", model: "claude-sonnet-5-5" }, { level: "blocked", recommended: false }),
+        verdict({ runtime: "claude", channel: "relaygate", model: "gpt-6.2-sol" }, { level: "blocked", recommended: false }),
+        verdict({ runtime: "claude", channel: "relaygate", model: "gemini-4-neon" }, { level: "notice", tier: "bridged_experimental", recommended: false }),
+        verdict({ runtime: "claude", channel: "relaygate", model: "gemini-4-argon" }, { level: "blocked", recommended: false }),
+      ],
+    };
+    const claude = passthroughModelProviders(catalogWithVerdicts, "workstation").find((p) => p.runtime === "claude")!;
+    expect(claude.models?.map((m) => [m.id, m.edgeTier])).toEqual([
+      ["claude-opus-5-5", undefined],
+      ["gemini-4-neon", "bridged_experimental"],
+    ]);
   });
 });

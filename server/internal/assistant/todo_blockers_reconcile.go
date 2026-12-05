@@ -116,6 +116,10 @@ func (s *Service) AddTodoBlocker(ctx context.Context, todoID, kind, targetRef, c
 	if !s.settings(ctx).todosV2On() {
 		return nil, nil
 	}
+	return s.bindTodoBlocker(ctx, todoID, kind, targetRef, conditionJSON)
+}
+
+func (s *Service) bindTodoBlocker(ctx context.Context, todoID, kind, targetRef, conditionJSON string) (*db.TodoBlockerRow, error) {
 	todoID, targetRef = strings.TrimSpace(todoID), strings.TrimSpace(targetRef)
 	if todoID == "" || targetRef == "" {
 		return nil, topologyBadRequestError{errors.New("todo_id and target_ref are required")}
@@ -365,8 +369,8 @@ func (s *Service) blockerObservation(ctx context.Context, edge db.TodoBlockerRow
 	at := time.Now().UTC()
 	switch edge.Kind {
 	case topology.TodoDone:
-		dep, ok := s.todoNow(edge.TargetRef)
-		if !ok || dep.StartError != "" || dep.Cancelled() {
+		dep, available := s.todoBlockerPrerequisite(edge.TargetRef)
+		if !available {
 			break
 		}
 		ready := dep.DoneAt != nil
@@ -396,6 +400,11 @@ func (s *Service) blockerObservation(ctx context.Context, edge db.TodoBlockerRow
 		}
 	}
 	return time.Time{}, nil, nil
+}
+
+func (s *Service) todoBlockerPrerequisite(id string) (Todo, bool) {
+	todo, ok := s.todoNow(id)
+	return todo, ok && todo.StartError == "" && !todo.Cancelled()
 }
 
 func (s *Service) observeBlocker(ctx context.Context, edge db.TodoBlockerRow, at time.Time, basis *db.TodoRow) (*db.TodoBlockerRow, error) {
@@ -451,15 +460,24 @@ func (s *Service) collectUpstreamPRURLs(ctx context.Context, todoID string, extr
 		if !ok {
 			return
 		}
-		if dep.PRStatus != nil {
-			addURL(dep.PRStatus.URL)
+		excluded, err := s.stagePRExclusions(ctx, depID)
+		if err != nil {
+			return
 		}
-		addURL(dep.PRURL)
+		addDelivery := func(raw string) {
+			if !excluded[normalizePRKey(raw)] {
+				addURL(raw)
+			}
+		}
+		if dep.PRStatus != nil {
+			addDelivery(dep.PRStatus.URL)
+		}
+		addDelivery(dep.PRURL)
 		for _, u := range dep.PRs {
-			addURL(u)
+			addDelivery(u)
 		}
 		for _, other := range dep.OtherPRs {
-			addURL(other.URL)
+			addDelivery(other.URL)
 		}
 	}
 
@@ -692,7 +710,7 @@ func (s *Service) fetchExternalPRBlockerFact(ctx context.Context, targetRef stri
 	}
 
 	if otherReviewLink(targetRef) {
-		other, _ := s.codeHostFor(targetRef)
+		other, _ := s.codeHostFor(fetchCtx, targetRef)
 		if other == nil {
 			return todoBlockerPRFact{}, false
 		}

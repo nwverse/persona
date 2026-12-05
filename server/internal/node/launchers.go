@@ -2,10 +2,12 @@ package node
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"fmt"
 	"log"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -19,9 +21,26 @@ import (
 	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
+// How long a launcher list read from the login shell is answered (#19132). Reading it starts a login shell, which
+// sources the user's rc files (~0.1-0.5 s of CPU), and the list changes only when the user edits their shell setup, so
+// it is kept launcherListTTL. The startup files the shell reads itself (launcherRCFiles) are looked at every
+// launcherRCCheck at most, and an edit to one of them reads the list again at once; an edit anywhere else (a file they
+// source, a program newly on PATH) shows within launcherListTTL, or at once when the app asks for a fresh list
+// (launchers.list refresh) or the node's extra PATH changes (invalidateLauncherCache). After a failed read the last
+// list is answered launcherRetry before the next try.
+const (
+	launcherListTTL = 10 * time.Minute
+	launcherRCCheck = time.Minute
+	launcherRetry   = time.Minute
+)
+
 var launcherCache struct {
 	sync.Mutex
 	at          time.Time
+	failed      bool      // at is when a read failed and the last list was kept (lastLaunchers): fresh launcherRetry
+	rc          string    // launcherRCStamp when the list read at rcAt was read
+	rcAt        time.Time // the read rc belongs to: compared only while at is still that read's
+	rcChecked   time.Time // when rc was last compared with the files
 	list        []proto.Launcher
 	generation  uint64             // incremented whenever a discovery publishes a new list
 	invalidated uint64             // incremented when local PATH/config changes invalidate cached discovery
@@ -31,7 +50,7 @@ var launcherCache struct {
 	codex map[string][]string
 	// codexAliases distinguishes configured aliases from the plain PATH/bundled launchers, even when their argv matches.
 	codexAliases map[string]bool
-	// settings: the --settings a claude alias brings itself, as its words give it (launcher_settings.go).
+	// settings: the --settings a Claude alias or wrapper script supplies (launcher_settings.go).
 	settings map[string]string
 	// scripts: where each wrapper script on PATH is (pathlaunchers.go).
 	scripts map[string]string
@@ -42,6 +61,7 @@ var launcherCache struct {
 func invalidateLauncherCache() {
 	launcherCache.Lock()
 	launcherCache.at = time.Time{}
+	launcherCache.failed = false
 	launcherCache.invalidated++
 	launcherCache.Unlock()
 	lastPathScan.Lock()
@@ -123,7 +143,7 @@ func (n *Node) launchers(ctx context.Context, refresh ...bool) ([]proto.Launcher
 	launcherCache.Lock()
 	observed := launcherCache.generation
 	cached := launcherCache.list
-	fresh := time.Since(launcherCache.at) < time.Minute
+	fresh := launcherListFreshLocked(time.Now())
 	launcherCache.Unlock()
 	if !forced && fresh && cached != nil {
 		return cached, nil
@@ -145,7 +165,7 @@ func (n *Node) launchers(ctx context.Context, refresh ...bool) ([]proto.Launcher
 			invalidated: inv,
 			published:   true,
 		}
-		fresh := time.Since(launcherCache.at) < time.Minute
+		fresh := launcherListFreshLocked(time.Now())
 		launcherCache.Unlock()
 		if current.list != nil && fresh && (current.generation != observed || !forced) {
 			return current, nil
@@ -156,6 +176,7 @@ func (n *Node) launchers(ctx context.Context, refresh ...bool) ([]proto.Launcher
 		// Only a scan that has started outlives its caller. It can still populate the cache for a later ask.
 		scanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 		defer cancel()
+		rc := launcherRCStamp() // before the read: an edit during it reads again
 		out, err := scanLaunchersFunc(scanCtx)
 		if err != nil {
 			return nil, err
@@ -165,6 +186,8 @@ func (n *Node) launchers(ctx context.Context, refresh ...bool) ([]proto.Launcher
 		launcherCache.Lock()
 		if launcherCache.invalidated == inv {
 			launcherCache.at, launcherCache.list, launcherCache.codex, launcherCache.settings = time.Now(), list, codex, settings
+			launcherCache.failed, launcherCache.rc = false, rc
+			launcherCache.rcAt, launcherCache.rcChecked = launcherCache.at, launcherCache.at
 			launcherCache.codexAliases = aliases
 			launcherCache.scripts = scripts
 			launcherCache.generation++
@@ -250,7 +273,7 @@ func launcherShellOutput(ctx context.Context, script string, env ...string) ([]b
 	return cmd.Output()
 }
 
-// lastLaunchers answers a failed read of the login shell (launchers): the last list, kept for another minute so the
+// lastLaunchers answers a failed read of the login shell (launchers): the last list, kept for launcherRetry so the
 // next try is not on every ask while a slow shell stays slow; the error only when there has been no list yet.
 func lastLaunchers(failed error) ([]proto.Launcher, error) {
 	launcherCache.Lock()
@@ -259,17 +282,63 @@ func lastLaunchers(failed error) ([]proto.Launcher, error) {
 		return nil, failed
 	}
 	log.Printf("node: %v; keeping the last %d launchers", failed, len(launcherCache.list))
-	launcherCache.at = time.Now()
+	launcherCache.at, launcherCache.failed = time.Now(), true
 	return launcherCache.list, nil
+}
+
+// launcherListFreshLocked: the cached list may be answered at now without reading the login shell (launcherListTTL,
+// launcherRetry after a failed read), and none of the shell's startup files changed since it was read (compared every
+// launcherRCCheck at most; a changed one expires the list). Called with launcherCache held.
+func launcherListFreshLocked(now time.Time) bool {
+	ttl := launcherListTTL
+	if launcherCache.failed {
+		ttl = launcherRetry
+	}
+	if now.Sub(launcherCache.at) >= ttl {
+		return false
+	}
+	if !launcherCache.rcAt.Equal(launcherCache.at) || now.Sub(launcherCache.rcChecked) < launcherRCCheck {
+		return true
+	}
+	launcherCache.rcChecked = now
+	if launcherRCStamp() != launcherCache.rc {
+		launcherCache.at = time.Time{}
+		return false
+	}
+	return true
+}
+
+// launcherRCFiles are the startup files the login shell reads itself (loginShellProgram: zsh -ic / -lic, or bash):
+// zsh's in $ZDOTDIR (else home), bash's and the profile in home. A file they source is not followed.
+func launcherRCFiles() []string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	zdot := cmp.Or(os.Getenv("ZDOTDIR"), home)
+	return []string{
+		filepath.Join(zdot, ".zshenv"), filepath.Join(zdot, ".zprofile"), filepath.Join(zdot, ".zshrc"),
+		filepath.Join(zdot, ".zlogin"), filepath.Join(home, ".bash_profile"), filepath.Join(home, ".bash_login"),
+		filepath.Join(home, ".profile"), filepath.Join(home, ".bashrc"),
+	}
+}
+
+// launcherRCStamp says each startup file's size and time, through links ("-" for one that is not there); never "".
+func launcherRCStamp() string {
+	stamp := "rc:"
+	for _, f := range launcherRCFiles() {
+		stamp += fileStamp(f)
+	}
+	return stamp
 }
 
 // mergeLaunchers is launcherScript's output as the launcher list: the helper's, then the aliases it does not name,
 // then the wrapper scripts on PATH no function or alias shadows (otherwise plain claude, when installed), then Codex's — plain
 // codex when it is on the PATH (else the ChatGPT app's bundled one, bundledCodexCLI), and the aliases that run it (how each runs: codex) — then plain traex and plain omp when
-// they are on the PATH, then pi, the Cursor CLI and the Antigravity CLI when their programs are (workagent.go: started in
-// a herdr pane with the model the start names). settings: the claude aliases' and scripts' own --settings, by
-// name (launcher_settings.go); an alias is what the shell runs for its name even when the helper lists the name too.
-// scripts: where each PATH launcher is. A helper row can learn its config directory from an unshadowed PATH file.
+// they are on the PATH, then pi, the Cursor CLI, the Antigravity CLI and its aliases (workagent.go).
+// settings holds the Claude aliases' and scripts' own --settings by name (launcher_settings.go).
+// The shell runs an alias even when the helper lists that name too.
+// scripts: where each standalone PATH launcher is. The probe resolves helper names through the shell.
 func mergeLaunchers(out string) (list []proto.Launcher, codex map[string][]string, settings, scripts map[string]string) {
 	body, _ := launcherOutput(out)
 	helper, rest, _ := strings.Cut(body, "\x1d")
@@ -292,10 +361,15 @@ func mergeLaunchers(out string) (list []proto.Launcher, codex map[string][]strin
 	helperRows := map[string]int{}
 	for i, l := range list {
 		helperRows[l.Name] = i
+		list[i].ShellKind = proto.LauncherShellFunction // the helper names the rc file's claude wrapper functions
 	}
 	claudeAliases, settings := parseAliasLaunchers(aliases)
 	for _, l := range claudeAliases {
-		if _, listed := helperRows[l.Name]; !listed {
+		if i, listed := helperRows[l.Name]; listed {
+			list[i].ConfigDir = l.ConfigDir
+			list[i].ShellKind = proto.LauncherShellAlias // the shell runs the alias even when the helper names it
+		} else {
+			l.ShellKind = proto.LauncherShellAlias
 			list = append(list, l)
 		}
 	}
@@ -311,16 +385,17 @@ func mergeLaunchers(out string) (list []proto.Launcher, codex map[string][]strin
 	pathList, pathSettings, scripts := pathLaunchers(pathVar, taken)
 	for _, l := range pathList {
 		if i, listed := helperRows[l.Name]; listed {
-			// A name printed by the helper can still resolve to the file on PATH.
+			// Keep the helper's public identity for saved opt-ins. The PATH file can still supply its settings.
 			list[i].ConfigDir = l.ConfigDir
-			delete(pathSettings, l.Name)
+			list[i].QuotaScope = l.QuotaScope
 			delete(scripts, l.Name)
 			continue
 		}
+		l.Path = scriptShown(scripts[l.Name], userHome())
 		list = append(list, l)
 	}
 	maps.Copy(settings, pathSettings)
-	if len(list) == 0 && strings.TrimSpace(claudePath) != "" {
+	if strings.TrimSpace(claudePath) != "" && !slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Agent != agyAgent }) {
 		list = append(list, proto.Launcher{Name: "claude", DisplayName: "Claude Code"})
 	}
 	codex = map[string][]string{}
@@ -343,7 +418,7 @@ func mergeLaunchers(out string) (list []proto.Launcher, codex map[string][]strin
 		}
 	}
 	if _, listed := helperRows[traexAgent]; strings.TrimSpace(traexPath) != "" && !listed && codex[traexAgent] == nil {
-		list = append(list, proto.Launcher{Name: traexAgent, Agent: traexAgent, Source: "zshrc", DisplayName: "TRAE CLI"})
+		list = append(list, proto.Launcher{Name: traexAgent, Agent: traexAgent, Source: "zshrc", DisplayName: "TRAE CLI", Assistant: true})
 	}
 	if _, listed := helperRows["omp"]; strings.TrimSpace(ompPath) != "" && !listed && codex["omp"] == nil {
 		list = append(list, proto.Launcher{Name: "omp", Agent: "omp", Source: "zshrc", DisplayName: "Oh My Pi"})
@@ -357,6 +432,22 @@ func mergeLaunchers(out string) (list []proto.Launcher, codex map[string][]strin
 			list = append(list, proto.Launcher{Name: bin.name, Agent: bin.agent, Source: "zshrc",
 				DisplayName: bin.displayName, RuntimeFallback: bin.agent == agyAgent && !taken[bin.name]})
 		}
+	}
+	for _, l := range parseAgyAliases(aliases) {
+		if !slices.ContainsFunc(list, func(existing proto.Launcher) bool { return existing.Name == l.Name }) {
+			list = append(list, l)
+		}
+	}
+	// The same agy, its conversations on remote agents, in a pane only (agyRemoteCLILauncher): listed last, so any
+	// launcher of the user's own with that name (a function, an alias, a script) keeps it, and never a runtime fallback.
+	// Only beside the built-in agy row, and only when agy is no function or alias of the user's (taken), whatever agent
+	// it starts: an interactive pane would run `agy --remote-agent` through it.
+	if !taken[agyAgent] &&
+		slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == agyAgent && l.Agent == agyAgent && l.Source == "zshrc" }) &&
+		codex[agyRemoteCLILauncher] == nil &&
+		!slices.ContainsFunc(list, func(existing proto.Launcher) bool { return existing.Name == agyRemoteCLILauncher }) {
+		list = append(list, proto.Launcher{Name: agyRemoteCLILauncher, Agent: agyAgent, Source: "zshrc",
+			DisplayName: agyRemoteCLIDisplayName, RemoteAgent: true})
 	}
 	return list, codex, settings, scripts
 }
@@ -381,9 +472,14 @@ func codexAliasNames(out string) map[string]bool {
 // cachedLaunchers never waits for the login shell: it returns the last list (possibly stale, nil before the first
 // one) and starts a refresh in the background when the list is missing or old.
 func (n *Node) cachedLaunchers() []proto.Launcher {
+	list, _ := n.cachedLaunchersWithSettings()
+	return list
+}
+
+func (n *Node) cachedLaunchersWithSettings() ([]proto.Launcher, map[string]string) {
 	launcherCache.Lock()
 	defer launcherCache.Unlock()
-	if (launcherCache.list == nil || time.Since(launcherCache.at) >= time.Minute) && !launcherCache.fetching {
+	if (launcherCache.list == nil || !launcherListFreshLocked(time.Now())) && !launcherCache.fetching {
 		launcherCache.fetching = true
 		go func() {
 			_, _ = n.launchers(context.Background())
@@ -392,18 +488,23 @@ func (n *Node) cachedLaunchers() []proto.Launcher {
 			launcherCache.Unlock()
 		}()
 	}
-	return launcherCache.list
+	return launcherCache.list, maps.Clone(launcherCache.settings)
 }
 
-// inferLauncher names the launcher of a claude Persona did not start (typed in a terminal), from the
-// endpoint and model the scan saw in its environment. The config directory breaks ties only after neither
-// launcher list yields a match by endpoint and model. It returns "" when the launcher is unknown.
+// inferLauncher names the launcher of a claude Persona did not start (typed in a terminal), from its canonical
+// --settings file path (when uniquely matched to a discovered wrapper launcher) or from the endpoint, model, and
+// config directory the scan saw in its environment. It returns "" when the launcher is unknown or ambiguous.
 func (n *Node) inferLauncher(id string) string {
 	env, ok := n.sessionEnv(id)
 	if !ok {
 		return ""
 	}
-	cached := n.cachedLaunchers()
+	cached, cachedSettings := n.cachedLaunchersWithSettings()
+	if env.Settings != "" {
+		if name := matchLauncherBySettings(cached, cachedSettings, env.Settings, n.home); name != "" {
+			return name
+		}
+	}
 	if name := matchLauncher(cached, env.BaseURL, env.Model); name != "" {
 		return name
 	}
@@ -453,7 +554,7 @@ func buildManagedInferLaunchers(byID map[string]proto.ManagedLauncher) []proto.L
 		out = append(out, proto.Launcher{
 			Name:      l.Name,
 			BaseURL:   managedBaseURL(l),
-			Model:     sdkModel(l.Model, pm),
+			Model:     sdkModel(l, l.Model, pm),
 			ConfigDir: literalConfigDir(providerEnv(l, "", "", false)["CLAUDE_CONFIG_DIR"], home),
 		})
 	}
@@ -498,6 +599,55 @@ func normalizeConfigDir(dir, home string) string {
 		return real
 	}
 	return dir
+}
+
+// canonicalSettingsPath canonicalizes a Claude --settings file path for comparison: trims whitespace, ignores inline
+// JSON objects, expands leading ~ / $HOME, cleans the path, and resolves symlinks on a best-effort basis without
+// reading file contents.
+func canonicalSettingsPath(p, home string) string {
+	p = strings.TrimSpace(p)
+	if p == "" || strings.HasPrefix(p, "{") {
+		return ""
+	}
+	if home == "" {
+		home = userHome()
+	}
+	p = shellPath(p, home)
+	if p == "" {
+		return ""
+	}
+	p = filepath.Clean(p)
+	if real, err := filepath.EvalSymlinks(p); err == nil {
+		return real
+	}
+	return p
+}
+
+// matchLauncherBySettings picks the unique discovered Claude launcher whose configured --settings path canonicalizes
+// to the same path as procSettings. Returns "" when zero or multiple launchers match.
+func matchLauncherBySettings(list []proto.Launcher, settings map[string]string, procSettings, home string) string {
+	want := canonicalSettingsPath(procSettings, home)
+	if want == "" || len(settings) == 0 {
+		return ""
+	}
+	var matched string
+	for _, l := range list {
+		if l.Agent != "" && l.Agent != "claude" {
+			continue
+		}
+		raw := settings[l.Name]
+		if raw == "" {
+			continue
+		}
+		if canonicalSettingsPath(raw, home) != want {
+			continue
+		}
+		if matched != "" && matched != l.Name {
+			return "" // ambiguous: multiple launchers share the same --settings profile
+		}
+		matched = l.Name
+	}
+	return matched
 }
 
 // matchLauncher picks the launcher that exports this base URL and model (and optional CLAUDE_CONFIG_DIR).
@@ -606,11 +756,55 @@ func parseCodexAliases(out string) ([]proto.Launcher, map[string][]string) {
 		if !ok {
 			continue
 		}
-		list = append(list, proto.Launcher{Name: w[0], Model: model, Agent: "codex", Source: "zshrc", PromptOptional: true, RunHere: true})
+		scope := quotaProfileScope("codex", literalConfigDir(envValue(argv, "CODEX_HOME"), userHome()))
+		list = append(list, proto.Launcher{Name: w[0], Model: model, Agent: "codex", Source: "zshrc", PromptOptional: true, RunHere: true, QuotaScope: scope})
 		words[w[0]] = argv
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
 	return list, words
+}
+
+// parseAgyAliases lists aliases that expand to an interactive agy command, optionally preceded by exports.
+func parseAgyAliases(out string) []proto.Launcher {
+	var list []proto.Launcher
+	for _, rec := range strings.Split(out, "\x1e") {
+		fields := strings.Split(rec, "\x1f")
+		name := fields[0]
+		if len(fields) < 2 || name == agyAgent || !shellcmd.NameRe.MatchString(name) {
+			continue
+		}
+		args, ok := agyAliasArgs(fields[1 : len(fields)-1])
+		if ok {
+			w := wrapper{agent: agyAgent, args: args}
+			list = append(list, proto.Launcher{Name: name, Agent: agyAgent, Model: w.model(), Source: "zshrc",
+				RemoteAgent: slices.Contains(args, agyRemoteAgentFlag)})
+		}
+	}
+	slices.SortFunc(list, func(a, b proto.Launcher) int { return strings.Compare(a.Name, b.Name) })
+	return list
+}
+
+// agyAliasArgs accepts exports followed by a single agy command so arguments appended to the alias reach agy.
+func agyAliasArgs(words []string) ([]string, bool) {
+	for len(words) > 0 && words[0] == "export" {
+		end := slices.Index(words, ";")
+		if end < 2 || slices.ContainsFunc(words[1:end], func(w string) bool {
+			return !shellcmd.AssignRe.MatchString(w) && !shellcmd.NameRe.MatchString(w)
+		}) {
+			return nil, false
+		}
+		words = words[end+1:]
+	}
+	if slices.ContainsFunc(words, func(w string) bool {
+		return slices.Contains([]string{";", "&&", "||", "|", "|&", "&"}, w)
+	}) {
+		return nil, false
+	}
+	i := shellcmd.CommandIndex(normalizeWrapperEnv(words), map[string]string{})
+	if i < 0 || filepath.Base(words[i]) != agyAgent || !fixedAgyArgs(words[i+1:], false) {
+		return nil, false
+	}
+	return words[i+1:], true
 }
 
 // codexAliasArgv reads an alias's words as one codex command; ok false when it is anything else.

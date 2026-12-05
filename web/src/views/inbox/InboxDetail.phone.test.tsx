@@ -45,7 +45,7 @@ describe("收件箱详情在手机宽度", () => {
     expect(host.querySelector('button[aria-label="静音"]')).toBeNull();
     act(() => host.querySelector<HTMLButtonElement>('button[aria-label="更多"]')!.click());
     const rows = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((r) => r.textContent);
-    expect(rows).toEqual([expect.stringContaining("加入待办"), expect.stringContaining("Pin 消息"), expect.stringContaining("静音此会话示例群"), expect.stringContaining("为此会话设置规则…示例群"), expect.stringContaining("关联为同一件事…")]);
+    expect(rows).toEqual([expect.stringContaining("加入待办"), expect.stringContaining("交给 AI…"), expect.stringContaining("Pin 消息"), expect.stringContaining("静音此会话示例群"), expect.stringContaining("为此会话设置规则…示例群"), expect.stringContaining("关联为同一件事…")]);
   });
 
   it("folds a lone Pin 消息 with 是同一件事… into 更多", () => {
@@ -53,7 +53,7 @@ describe("收件箱详情在手机宽度", () => {
     expect(host.querySelector('button[aria-label="Pin 消息"]')).toBeNull();
     act(() => host.querySelector<HTMLButtonElement>('button[aria-label="更多"]')!.click());
     const rows = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((r) => r.textContent);
-    expect(rows).toEqual([expect.stringContaining("加入待办"), expect.stringContaining("Pin 消息"), expect.stringContaining("关联为同一件事…")]);
+    expect(rows).toEqual([expect.stringContaining("加入待办"), expect.stringContaining("交给 AI…"), expect.stringContaining("Pin 消息"), expect.stringContaining("关联为同一件事…")]);
   });
 
   // only a Feishu item's title wrapped: a review or a mail subject was cut to a few letters beside Done (#11511)
@@ -85,7 +85,7 @@ describe("收件箱详情在手机宽度", () => {
 
   it("keeps the time whole in its own span", () => {
     act(() => root.render(<InboxDetail item={item()} loaded />));
-    const time = [...host.querySelectorAll("p span")].find((s) => /· \d\d:\d\d$/.test(s.textContent ?? ""));
+    const time = host.querySelector("[data-detail-meta] time")?.parentElement;
     expect(time?.className).toContain("shrink-0");
   });
 
@@ -97,7 +97,9 @@ describe("收件箱详情在手机宽度", () => {
     const [words, time] = [...meta.children];
     expect(words.className).toContain("truncate");
     expect(words.className).not.toContain("flex-1");
-    expect(time.textContent).toMatch(/^ · \d\d:\d\d$/);
+    // the one time rule (#23234): a moment of today in words, the exact time for hover and screen readers
+    expect(time.textContent).toMatch(/^ · /);
+    expect(time.querySelector("time [aria-hidden]")?.textContent).toBe("刚刚");
     expect(time.previousElementSibling).toBe(words);
     act(() => root.render(<InboxDetail item={item({ lark: undefined, chain: [{ id: "c1", kind: "received", text: "看一下" }] } as Partial<InboxItem>)} loaded />));
     expect(host.querySelector("[data-detail-meta] button")?.className).toContain("ml-auto");

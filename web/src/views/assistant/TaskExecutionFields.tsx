@@ -1,5 +1,5 @@
 // Task-local execution choices. Discovery uses the selected computer and the same launcher/model APIs as chat.
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { errorText } from "../../lib/api";
 import { modelPurpose, type ModelPurpose } from "../../lib/model-config";
 import { launcherBindingState, useCanonicalLauncherBinding } from "../../lib/launcher-model-binding";
@@ -10,8 +10,9 @@ import { taskExecutionNeedsOwnChat, taskExecutionSummary, taskStartsFresh, type 
 import { useStore } from "../../lib/store";
 import { LauncherEffortSelect } from "../../ui/LauncherEffortSelect";
 import { ModelPicker, type ModelList } from "../../ui/ModelPicker";
+import { RouteAxisFields } from "../../ui/RouteAxisFields";
 import { Button } from "../../ui/atoms";
-import { Icon } from "../../ui/icons";
+import { DisclosureBody, DisclosureHeader } from "../../ui/DisclosureSection";
 import { Field, inputClass } from "./parts";
 import { t } from "../../i18n";
 
@@ -73,6 +74,7 @@ export function TaskExecutionFields({ draft, saved, disabled, onChange }: { draf
     return () => controller.abort();
   }, [expanded, manager, machine, launcher, reload, modelKey]);
   const known = launchers?.launchers ?? [];
+  const axisSources = useMemo(() => known.map((l) => ({ id: l.name, name: launcherTitle(l.name, known), engine: l.agent_type || l.agent })), [known]);
   const knownLauncher = known.find((l) => l.name === launcher);
   const agent = knownLauncher?.agent_type || knownLauncher?.agent || models.list?.agent || (draft.execution?.launcher === launcher ? draft.execution.agent : "");
   const binding = launcherBindingState(models.list, draft, inherited, {
@@ -83,13 +85,12 @@ export function TaskExecutionFields({ draft, saved, disabled, onChange }: { draf
   const defaultLabel = t(inheritsAssistant ? "assistant-taskeditor.follow_assistant" : "assistant-taskeditor.follow_launcher");
   const summary = taskExecutionSummary({ launcher, agent, model: binding.effectiveModel, effort: binding.value || binding.defaultEffort }, known, defaultLabel);
   const incompatibleOrigin = taskExecutionNeedsOwnChat(draft, saved);
-  return <details onToggle={(e) => setExpanded(e.currentTarget.open)} className="rounded-card bg-inset p-3 shadow-hairline">
-    <summary className="flex cursor-pointer list-none items-center gap-2 text-meta font-medium text-ink [&::-webkit-details-marker]:hidden">
-      <Icon name="chevron" size={13} className={expanded ? "shrink-0" : "shrink-0 -rotate-90"} />
+  return <div data-task-execution className="rounded-card bg-inset p-3 shadow-hairline">
+    <DisclosureHeader open={expanded} onToggle={() => setExpanded(!expanded)} chevronSize={13} className="flex w-full min-w-0 items-center gap-2 text-meta font-medium text-ink">
       <span className="shrink-0">{t("assistant-taskeditor.execution_options")}</span>
       <span className="min-w-0 flex-1 truncate text-label font-normal text-ink-2" title={summary}>{summary}</span>
-    </summary>
-    <div className="mt-3 flex flex-col gap-3">
+    </DisclosureHeader>
+    <DisclosureBody open={expanded} className="mt-3 flex flex-col gap-3">
       <p className="text-submeta leading-relaxed text-ink-3">{t("assistant-taskeditor.execution_inheritance")}</p>
       <Field label={t("assistant-taskeditor.execution_computer")}>
         <select className={inputClass} value={draft.execution_machine_id ?? ""} disabled={disabled} onChange={(e) => onChange({ execution_machine_id: e.target.value })}>
@@ -98,13 +99,13 @@ export function TaskExecutionFields({ draft, saved, disabled, onChange }: { draf
           {availableMachines.map((m) => <option key={m.id} value={m.id}>{m.name}{m.online ? "" : ` · ${t("assistant-taskeditor.computer_offline")}`}</option>)}
         </select>
       </Field>
-      <Field label={t("assistant-taskeditor.execution_agent")}>
-        <select className={inputClass} value={draft.launcher ?? ""} disabled={disabled} onChange={(e) => onChange({ launcher: e.target.value, model: "", effort: "" })}>
-          <option value="">{t("assistant-taskeditor.agent_default", { name: launcherTitle(inheritedLauncher, known) || "…" })}</option>
-          {draft.launcher && !known.some((l) => l.name === draft.launcher) && <option value={draft.launcher}>{draft.launcher} · {t("assistant-taskeditor.execution_unavailable")}</option>}
-          {known.map((l) => <option key={l.name} value={l.name}>{launcherTitle(l.name, known)}{l.agent ? ` · ${l.agent}` : ""}</option>)}
-        </select>
-      </Field>
+      {/* four-dimension picker: the launcher as engine × channel; the model and effort below are the other two dimensions */}
+      <div role="group" aria-label={t("assistant-taskeditor.execution_agent")}>
+        <span className="mb-1 block text-label font-medium text-ink-2">{t("assistant-taskeditor.execution_agent")}</span>
+        <RouteAxisFields sources={axisSources} value={draft.launcher ?? ""} disabled={disabled} autoLabel={t("assistant-taskeditor.agent_default", { name: launcherTitle(inheritedLauncher, known) || "…" })}
+          onChange={(name) => onChange({ launcher: name, model: "", effort: "" })} />
+        {draft.launcher && !known.some((l) => l.name === draft.launcher) && <p className="mt-1 text-submeta text-ink-3">{draft.launcher} · {t("assistant-taskeditor.execution_unavailable")}</p>}
+      </div>
       <div>
         <span className="mb-1 block text-label font-medium text-ink-2">{t("settings-modelconfiguration.specific_model")}</span>
         <fieldset className="min-w-0" disabled={disabled || modelsPending}><ModelPicker models={models} model={binding.model} followed={inherited} defaultLabel={defaultLabel} ariaLabel={t("settings-modelconfiguration.specific_model")} open={open} onToggle={() => setOpen((v) => !v)} query={query} onQuery={setQuery} search={search}
@@ -119,6 +120,6 @@ export function TaskExecutionFields({ draft, saved, disabled, onChange }: { draf
       <p className="text-submeta leading-relaxed text-ink-3">{t("assistant-taskeditor.execution_sessions")}</p>
       {incompatibleOrigin && <p role="alert" className="text-label text-red">{t("assistant-taskeditor.execution_own_chat")}</p>}
       {(problem || draft.execution_error) && <div role="alert" className="text-label text-red">{problem || draft.execution_error}<Button tone="quiet" onClick={() => setReload((v) => v + 1)}>{t("settings-modelconfiguration.retry")}</Button></div>}
-    </div>
-  </details>;
+    </DisclosureBody>
+  </div>;
 }

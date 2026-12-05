@@ -89,7 +89,7 @@ func TestModelProfilesCaptureCurrentConfiguration(t *testing.T) {
 			t.Fatalf("capture differs from the current model-only configuration: %+v", p)
 		}
 		m := p.Launchers["current"]
-		for _, field := range m.fields(&l.ManagedLauncher) {
+		for _, field := range launcherModelFields(&m, &l.ManagedLauncher) {
 			if *field.set == nil || **field.set != *field.launcher {
 				t.Fatalf("capture lost launcher field %s", field.name)
 			}
@@ -101,8 +101,8 @@ func TestModelProfilesCaptureCurrentConfiguration(t *testing.T) {
 		}
 		core.Description, dev.Description = "", ""
 		// Each answers to its older name too, as a migrated one does (#15010).
-		if !core.equal(ModelTier{Launcher: "current", Model: "test-chat", Aliases: []string{"strong"}}) ||
-			!dev.equal(ModelTier{Launcher: "current", Model: "test-agents", Aliases: []string{"standard"}}) {
+		if !core.Equal(ModelTier{Launcher: "current", Model: "test-chat", Aliases: []string{"strong"}}) ||
+			!dev.Equal(ModelTier{Launcher: "current", Model: "test-agents", Aliases: []string{"standard"}}) {
 			t.Fatalf("tiers are not the current configuration: %+v", p.Tiers)
 		}
 	}
@@ -1151,7 +1151,7 @@ func TestPresetHostProfileRoundTrip(t *testing.T) {
 			}
 			ps, _ := storedTiers(t, s)
 			tier, ok := tierOf(ps, "host-preset", "agy-work")
-			if !ok || tier.startHost() != tc.want {
+			if !ok || tier.StartHost() != tc.want {
 				t.Fatalf("stored tier = %+v, want host %q", tier, tc.want)
 			}
 		})
@@ -1384,3 +1384,206 @@ func TestModelProfileLegacyModelOnlyBindingMigration(t *testing.T) {
 		}
 	})
 }
+
+func TestModelProfileOrchestratorBuiltInClaudeAndMultiAgy(t *testing.T) {
+	s, _, _ := modelService(t)
+	putLaunchers(t, s,
+		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Kind: "launcher", Name: "agy-work", Agent: "agy", BaseURL: "https://agy.example.invalid"}},
+		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Kind: "api", Name: "api-provider", API: "messages", Model: "api-default", BaseURL: "https://api.example.invalid"}},
+	)
+
+	// Unmanaged built-in claude purpose rejects orchestrator with 400.
+	badPurpose := request(s, http.MethodPut, "/api/v1/model-profiles/bad-purpose",
+		`{"revision":0,"name":"Bad Purpose","purposes":{"agent.new":{"provider":"launcher.claude","model":"gemini-pro-orchestrator-neon","orchestrator":{"planner":"gemini-4-neon-xhigh"}}}}`)
+	if badPurpose.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on launcher.claude purpose orchestrator, got %d %s", badPurpose.Code, badPurpose.Body.String())
+	}
+
+	// API provider rejects orchestrator with 400 (never 500).
+	badAPI := request(s, http.MethodPut, "/api/v1/model-profiles/bad-api",
+		`{"revision":0,"name":"Bad API","purposes":{"kb":{"provider":"launcher.api-provider","model":"gemini-pro-orchestrator-neon","orchestrator":{"planner":"gemini-4-neon-xhigh"}}}}`)
+	if badAPI.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on API provider purpose orchestrator, got %d %s", badAPI.Code, badAPI.Body.String())
+	}
+
+	// Recursive orchestrator role rejects with 400 (never 500).
+	badRecursive := request(s, http.MethodPut, "/api/v1/model-profiles/bad-rec",
+		`{"revision":0,"name":"Bad Rec","purposes":{"agent.new":{"provider":"launcher.agy-work","model":"gemini-pro-orchestrator-neon","orchestrator":{"planner":"gemini-pro-orchestrator-neon"}}}}`)
+	if badRecursive.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on recursive orchestrator planner, got %d %s", badRecursive.Code, badRecursive.Body.String())
+	}
+
+	// Unmanaged built-in claude tier rejects orchestrator with 400.
+	badTier := request(s, http.MethodPut, "/api/v1/model-profiles/bad-tier",
+		`{"revision":0,"name":"Bad Tier","tiers":{"dev":{"launcher":"claude","model":"gemini-pro-orchestrator-neon","description":"Dev","orchestrator":{"planner":"gemini-4-neon-xhigh"}}}}`)
+	if badTier.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on claude tier orchestrator, got %d %s", badTier.Code, badTier.Body.String())
+	}
+
+	// Custom-named managed agy wrapper passes for both purpose and tier.
+	okProfile := request(s, http.MethodPut, "/api/v1/model-profiles/good-orch",
+		`{"revision":0,"name":"Good Orch","purposes":{"agent.new":{"provider":"launcher.agy-work","model":"gemini-pro-orchestrator-neon","orchestrator":{"planner":"gemini-4-neon-xhigh"}}},"tiers":{"orch":{"launcher":"agy-work","model":"gemini-pro-orchestrator-neon","description":"Orch","orchestrator":{"executor":"gemini-4-hydrogen-medium"}}}}`)
+	if okProfile.Code != http.StatusOK {
+		t.Fatalf("expected 200 on custom agy-work profile, got %d %s", okProfile.Code, okProfile.Body.String())
+	}
+}
+
+func TestPresetHostSettingsApproval(t *testing.T) {
+	f := newFakeHub().withMachine()
+	f.launcherList = companionLaunchers()
+	s := newTestService(t, f)
+	putTierProfiles(t, s, "economy", map[string]ModelTier{"agy-work": {Launcher: "agy"}}, nil)
+	call := ToolCall{Name: "persona_settings", MachineID: "server", SessionID: "c1",
+		Arguments: json.RawMessage(`{"action":"set","key":"model_profiles.tiers","value":{"tier":"agy-work","host":"herdr","profiles":["economy"]}}`)}
+	out := runSpeedTool11141(t, s, f, call, true)
+	if out.result.IsError || out.card == nil || !strings.Contains(out.card.Summary, "agy · herdr") {
+		t.Fatalf("host edit approval: %+v, card %+v", out.result, out.card)
+	}
+	ps, _ := storedTiers(t, s)
+	tier, ok := tierOf(ps, "economy", "agy-work")
+	if !ok || tier.StartHost() != "herdr" {
+		t.Fatalf("saved tier = %+v, want host herdr", tier)
+	}
+}
+
+// A tier's model goes to the agent as --model and its description is in every snapshot: both are checked on save.
+func TestCheckModelTiers(t *testing.T) {
+	if checkTierModel("review", ModelTier{Launcher: "claude", Model: "x;rm"}, nil) == nil || checkTierModel("review", ModelTier{Launcher: "claude", Model: "gw/model-x[1m]"}, nil) != nil {
+		t.Error("checkTierModel")
+	}
+	for name, tier := range map[string]ModelTier{
+		"long description":     {Launcher: "claude", Description: strings.Repeat("长", modelTierAbout+1)},
+		"two-line description": {Launcher: "claude", Description: "one\ntwo"},
+	} {
+		if err := checkModelTiers(map[string]ModelTier{"review": tier}); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	tiers := map[string]ModelTier{"review": {Launcher: "claude", Model: "gw/model-x[1m]", Description: "  Code review  "}}
+	if err := checkModelTiers(tiers); err != nil || tiers["review"].Description != "Code review" {
+		t.Fatalf("a good tier: %v %+v", err, tiers)
+	}
+}
+
+func TestStoredSeededProfileStaysActive(t *testing.T) {
+	s, _, store := modelService(t)
+	ctx := context.Background()
+	putTierProfiles(t, s, "performance", nil, map[string]ModelTier{"strong": {Launcher: "claude", Model: "test-model"}})
+	at := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	by := ProfileActor{Kind: "system"}
+	state := modelProfileState{Active: "performance", At: at, By: by,
+		Previous: &modelProfileImage{Profile: "economy", At: at},
+		Events:   []ModelProfileEvent{{Action: "seed", To: "performance", At: at, By: by}}}
+	if err := store.PutSetting(ctx, modelProfileStateKey, state); err != nil {
+		t.Fatal(err)
+	}
+	before, puts := profileStoreSnapshot(store.memStore)
+	v := profilesOf(t, s)
+	if v.Revision != 1 || len(v.Profiles) != 2 || v.Active != "performance" || v.At == nil || !v.At.Equal(at) ||
+		v.By == nil || *v.By != by || len(v.Events) != 1 || v.Events[0].Action != "seed" ||
+		v.Rollback == nil || v.Rollback.To != "economy" {
+		t.Fatalf("stored profiles and state: %+v", v)
+	}
+	tier, err := s.pickTierCandidate(ctx, "strong", tierFacts{})
+	if err != nil || tier.Name != "core" || tier.Tier.Model != "test-model" {
+		t.Fatalf("legacy tier alias: %+v %v", tier, err)
+	}
+	requireProfileStoreUnchanged(t, store.memStore, before, puts)
+}
+
+// Editing or deleting a profile tells the apps, as a switch does.
+func TestProfileEditTellsTheApps(t *testing.T) {
+	s, f, _ := modelService(t)
+	ctx := context.Background()
+	if _, err := s.saveModelProfile(ctx, nil, "custom", ProfileActor{Kind: "hub"}, func(p *ModelProfile, _ bool) error {
+		p.Name = "Custom"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.eventTypes(); got != "model_profile" {
+		t.Fatalf("save: %q", got)
+	}
+	if err := s.deleteModelProfile(ctx, nil, "custom", ProfileActor{Kind: "hub"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.eventTypes(); got != "model_profile model_profile" {
+		t.Fatalf("delete: %q", got)
+	}
+}
+
+// The snapshot's model profile line lists the Agent presets with what each runs on and is for.
+func TestGoldenAssistantSnapshotTiers(t *testing.T) {
+	golden(t, "assistant_snapshot.tiers", prompts.RenderSnapshot(prompts.Snapshot{Now: time.Date(2026, 11, 9, 10, 0, 0, 0, time.UTC), Zone: "UTC",
+		ModelProfile: &prompts.SnapshotProfile{ID: "performance", Name: "Performance", Tiers: []prompts.SnapshotTier{
+			{Name: "review", Launcher: "gw", Model: "gw/model-x", Effort: "high", Speed: "fast", Description: "Code review and design"},
+			{Name: "dev", Launcher: "claude", More: 2, Aliases: []string{"standard", "bulk"}},
+		}}}))
+}
+
+// A model saved before tiers were held to the model id rule blocks nothing: capturing leaves it out, a switch and
+// an edit of something else pass over it, and a tier edit checks only the tier it edits.
+func TestLegacyTierModelBlocksNothing(t *testing.T) {
+	s, _, st := modelService(t)
+	ctx := context.Background()
+	for _, id := range []string{"assistant", "agent.new"} {
+		if err := st.PutSetting(ctx, modelRecordKey(id), modelRecord{Revision: 1, Binding: ModelBinding{Provider: "launcher.claude", Model: "old+model"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, _, tiers, err := s.captureModels(ctx)
+	if err != nil || len(tiers) != 2 || tiers["core"].Model != "" || tiers["dev"].Model != "" {
+		t.Fatalf("unexpected captured tiers: %+v, %v", tiers, err)
+	}
+	old := map[string]ModelTier{"strong": {Launcher: "claude", Model: "old+model"}, "standard": {Launcher: "claude", Model: "old+model"}}
+	storeProfiles(t, st, ModelProfile{ID: "economy", Name: "Economy", Tiers: old}, ModelProfile{ID: "performance", Name: "Performance"})
+	if _, err := s.applyModelProfile(ctx, "economy", ProfileActor{Kind: "hub"}); err != nil {
+		t.Fatalf("switch: %v", err)
+	}
+	if _, err := s.saveModelProfile(ctx, nil, "economy", ProfileActor{Kind: "hub"}, func(p *ModelProfile, _ bool) error {
+		p.Description = "edited"
+		return nil
+	}); err != nil {
+		t.Fatalf("an edit of something else: %v", err)
+	}
+	if _, err := s.saveModelProfile(ctx, nil, "economy", ProfileActor{Kind: "hub"}, func(p *ModelProfile, _ bool) error {
+		p.Tiers["bulk"] = ModelTier{Launcher: "claude", Model: "new+model"}
+		return nil
+	}); err == nil {
+		t.Fatal("a new tier with a model that is no model id was saved")
+	}
+	if _, err := s.setModelTiers(ctx, json.RawMessage(`{"tier":"strong","model":"good-model","profiles":["economy"]}`)); err != nil {
+		t.Fatalf("fixing one tier stopped on the other: %v", err)
+	}
+	if _, err := s.setModelTiers(ctx, json.RawMessage(`{"tier":"standard","model":"bad+model","profiles":["economy"]}`)); err == nil {
+		t.Fatal("an edit to a model that is no model id was accepted")
+	}
+}
+
+func TestProfileSettingsRequireSavedProfiles(t *testing.T) {
+	s, f, store := modelService(t)
+	ctx := context.Background()
+	before, puts := profileStoreSnapshot(store.memStore)
+	for _, get := range []func(context.Context) (string, error){s.getModelTiers, s.getModelProfileBindings} {
+		if _, err := get(ctx); !errors.Is(err, errModelProfileEmpty) {
+			t.Fatalf("reading profile settings: %v", err)
+		}
+	}
+	for _, set := range []struct {
+		apply func(context.Context, json.RawMessage) (*ownChange, error)
+		value string
+	}{
+		{s.setModelTiers, `{"tier":"dev","launcher":"missing"}`},
+		{s.setModelProfileBindings, `{"profile":"performance","purposes":{"agent.new":{}}}`},
+	} {
+		if _, err := set.apply(ctx, json.RawMessage(set.value)); !errors.Is(err, errModelProfileEmpty) {
+			t.Fatalf("writing profile settings: %v", err)
+		}
+	}
+	requireProfileStoreUnchanged(t, store.memStore, before, puts)
+	if f.eventTypes() != "" {
+		t.Fatal("empty profile settings published a change")
+	}
+}
+
+// A rollback can put a profile deleted since back in use: the snapshot and a start on a tier say so.

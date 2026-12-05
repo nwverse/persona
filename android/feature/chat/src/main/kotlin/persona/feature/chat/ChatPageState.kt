@@ -39,7 +39,7 @@ import persona.core.designsystem.*
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import persona.core.domain.ChatTaps
 import persona.core.domain.chatBubbles
-import persona.core.domain.shownUndelivered
+import persona.core.domain.KeptEchoBridge
 import persona.core.contracts.generated.AgentPhase
 import persona.core.domain.lines.ChatLine
 import persona.core.domain.lines.EmptyResponseGuards
@@ -57,6 +57,7 @@ import persona.core.domain.sort.canTerminal
 import persona.core.domain.sort.canTypeClaudeCommands
 import persona.core.domain.sort.fromSide
 import persona.core.domain.sort.isFoldedSide
+import persona.core.domain.sort.ownQueued
 import persona.core.domain.sort.sideHome
 import persona.core.domain.sort.shownCloseout
 import persona.feature.chat.media.ChatImageViewer
@@ -84,7 +85,8 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun rememberChatPageRequests(key: SessionKey, chrome: ChatChromeBindings, renderStyle: ChatRenderStyle,
     composerService: ChatComposerService?, snapshot: persona.core.contracts.api.ChatSnapshot, sessionList: List<Session>,
-    machines: List<Machine>, allRequests: List<Interaction>, allMessages: List<OutboxMessage>): ChatPageRequests {
+    machines: List<Machine>, allRequests: List<Interaction>, allMessages: List<OutboxMessage>,
+    session: Session? = sessionList.firstOrNull { it.key == key }): ChatPageRequests {
     val machine = machines.firstOrNull { it.id == key.machineId }
     // The cards' taps: the answer in flight, the cards answered here, the unconfirmed ones (persona.core.domain.ChatTaps).
     val tapsState = remember { mutableStateOf(ChatTaps()) }
@@ -128,8 +130,11 @@ internal fun rememberChatPageRequests(key: SessionKey, chrome: ChatChromeBinding
                 ?: sessionList.firstOrNull { it.key == card.sessionKey }?.displayTitle
         }
     }
-    val messages = remember(allMessages, key, snapshot.items) {
-        chatBubbles(allMessages, key, snapshot.items)
+    val queued = remember(session?.queued, session?.queuedRelayed) {
+        session?.queued?.take(session.ownQueued).orEmpty()
+    }
+    val messages = remember(allMessages, key, snapshot.items, queued) {
+        chatBubbles(allMessages, key, snapshot.items, queued)
     }
     val composerDeliveriesState = (composerService?.deliveries ?: remember {
         kotlinx.coroutines.flow.MutableStateFlow(emptyMap<String, ComposerDelivery>())
@@ -206,8 +211,16 @@ internal fun rememberChatPageLinks(key: SessionKey, chrome: ChatChromeBindings, 
     val mentions = if (readOnly || !canSend) null
         else ComposerMentions(mentionFiles, session?.cwd.orEmpty(), sessionList, key, taskMentions, mentionFolders)
     // An assistant conversation's cards answer through its hub's store (docs/assistant/assistant-views.md); elsewhere they only draw.
-    val cardsHost = remember(tasks, key.sessionId, readOnly, canSend) {
-        tasks?.let { persona.core.domain.views.AssistantCardsHost(key.sessionId, it.cards, it.cardActions, interactive = !readOnly && canSend) }
+    val cardsHost = remember(tasks, key.sessionId, readOnly, canSend, chrome.onOpenMachineFile) {
+        tasks?.let {
+            persona.core.domain.views.AssistantCardsHost(
+                key.sessionId,
+                it.cards,
+                it.cardActions,
+                interactive = !readOnly && canSend,
+                openFile = chrome.onOpenMachineFile,
+            )
+        }
     }
     // A task's notice jumps to the call that started it through the task bar's navigation (ChatTasks).
     val callJumps = remember(key) { ChatCallJumps() }
@@ -267,7 +280,7 @@ internal class ChatPageContent(
     val contentPlans: Map<String, LinePlan?>,
 )
 
-/** ChatPage's assistant trays and the background-fold setting, with their three effects (moved as is). */
+/** ChatPage's assistant trays and the background-fold setting, with their two effects (moved as is). */
 @Composable
 internal fun rememberChatPageTrays(key: SessionKey, chrome: ChatChromeBindings, renderStyle: ChatRenderStyle,
     connection: ConnectionState?): ChatPageTrays {
@@ -275,21 +288,11 @@ internal fun rememberChatPageTrays(key: SessionKey, chrome: ChatChromeBindings, 
     val trayApprovingState = remember(key) { mutableStateOf(false) }
     val traySendingState = remember(key) { mutableStateOf(false) }
     val trayPlanState = remember(key) { mutableStateOf<persona.core.contracts.TaskPlan?>(null) }
-    val trayScheduleState = remember(key) { mutableStateOf<ScheduledTask?>(null) }
     val traySendIds = remember(chrome.inboxScope, chrome.inboxTrays) { mutableMapOf<AssistantInboxDraft, String>() }
     val trayDraftSource = remember(chrome.inboxTrays, chrome.inboxScope) {
         chrome.inboxScope?.let { chrome.inboxTrays?.drafts(it) } ?: kotlinx.coroutines.flow.flowOf(emptyList())
     }
     val inboxDraftsState = trayDraftSource.collectAsStateWithLifecycle(emptyList())
-    val traySchedulesState = remember(chrome.assistantManagement) { mutableStateOf(emptyList<persona.core.contracts.api.ScheduledTask>()) }
-    var traySchedules by traySchedulesState
-    LaunchedEffect(chrome.assistantManagement, connection, assistantTrays.expanded) {
-        if (renderStyle == ChatRenderStyle.Assistant && assistantTrays.expanded == AssistantTray.Running) {
-            try { traySchedules = chrome.assistantManagement?.tasks().orEmpty() }
-            catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { /* A failed read retains the last confirmed schedule list. */ }
-        }
-    }
     // #4314 "Fold background rounds" (#6595 widens it to the leader conversations): the hub's switch (until read, the
     // value last read this run, else on; on for a hub without it), the main conversation and the hub's leader ids.
     var foldSetting by remember(chrome.assistantManagement, key) { mutableStateOf(BackgroundFoldSetting.lastKnown(key.sessionId)) }
@@ -319,8 +322,8 @@ internal fun rememberChatPageTrays(key: SessionKey, chrome: ChatChromeBindings, 
             catch (_: Exception) { /* Live or cached drafts remain visible. */ }
         }
     }
-    return ChatPageTrays(assistantTrays, trayApprovingState, traySendingState, trayPlanState, trayScheduleState, traySendIds,
-        inboxDraftsState, traySchedulesState, foldsBackground, supervisingConversation)
+    return ChatPageTrays(assistantTrays, trayApprovingState, traySendingState, trayPlanState, traySendIds,
+        inboxDraftsState, foldsBackground, supervisingConversation)
 }
 
 /** What [rememberChatPageTrays] hands back to ChatPage: plain values, and the state objects ChatPage reads and writes. */
@@ -329,10 +332,8 @@ internal class ChatPageTrays(
     val trayApproving: MutableState<Boolean>,
     val traySending: MutableState<Boolean>,
     val trayPlan: MutableState<persona.core.contracts.TaskPlan?>,
-    val traySchedule: MutableState<ScheduledTask?>,
     val traySendIds: MutableMap<AssistantInboxDraft, String>,
     val inboxDrafts: State<List<AssistantInboxDraft>>,
-    val traySchedules: MutableState<List<persona.core.contracts.api.ScheduledTask>>,
     val foldsBackground: Boolean,
     val supervisingConversation: Boolean,
 )
@@ -352,8 +353,9 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
     // Glass draws the hub's task records among the lines, as iOS does (#4339 C13), and folds a supervision round into one
     // line there rather than moving it to the background record; Brief and Board keep both behind the trays.
     val inlineRecords = PersonaTheme.style == AppStyle.Glass
+    val resolvedJumpItem = jumpItem?.let(snapshot.canonicalItemIds::displayItemId)
     val backgroundFolding = if (foldsBackground || ((inlineRecords || !supervisingConversation) && renderStyle.compactToolSummary))
-        persona.core.domain.tasks.BackgroundFolding(openWork, search.selected?.itemId ?: jumpItem, rounds = foldsBackground) else null
+        persona.core.domain.tasks.BackgroundFolding(openWork, search.selected?.itemId ?: resolvedJumpItem, rounds = foldsBackground) else null
     val assistantPresentation = remember(projection, snapshot.items, feed, renderStyle, backgroundFolding, inlineRecords, supervisingConversation) {
         if (renderStyle.compactToolSummary) {
             val presentation = persona.core.domain.tasks.AssistantConversation.project(projection.lines, snapshot.items, backgroundFolding,
@@ -373,9 +375,9 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
     val childPlaces = remember(key) { persona.core.domain.lines.ChildSessionPlaces() }
     val places = remember(children) { childPlaces.places(children) }
     val earliest = remember(snapshot.hasOlder, snapshot.items) { loadedEarliest(snapshot.items, snapshot.hasOlder) }
-    val baseLines = remember(assistantPresentation, search.selected, jumpItem, feed, tasks, taskPlans, taskTodos,
+    val baseLines = remember(assistantPresentation, search.selected, resolvedJumpItem, feed, tasks, taskPlans, taskTodos,
         taskCardProjection, renderStyle, inlineRecords, nestedSubagents, viewedStrips, modelChanges, places, snapshot.hasOlder, earliest, openWork) {
-        searchVisibleLines(assistantPresentation.foreground, search.selected?.itemId ?: jumpItem)
+        searchVisibleLines(assistantPresentation.foreground, search.selected?.itemId ?: resolvedJumpItem)
             .let {
                 when {
                     tasks == null -> it
@@ -615,7 +617,8 @@ internal class ChatPageAwait(
 internal fun rememberChatPageSession(key: SessionKey, chrome: ChatChromeBindings, renderStyle: ChatRenderStyle,
     historyReadOnly: Boolean, historyFooter: (@Composable () -> Unit)?, historySession: Session?,
     res: android.content.res.Resources, sessionList: List<Session>, listedSessions: List<Session>, adoptedSessions: List<Session>,
-    keptReceipts: List<persona.core.contracts.api.MessageSendReceipt>): ChatPageSession {
+    keptReceipts: List<persona.core.contracts.api.MessageSendReceipt>,
+    sessions: SessionsRepository? = null, optimisticUndelivered: List<HeldAgentMessage> = emptyList()): ChatPageSession {
     val (parent, child, workflowParent, workflowAgent, sessionRow) = remember(sessionList, key) {
         val foundParent = sessionList.firstOrNull {
             it.machineId == key.machineId && it.subagents.orEmpty().any { child -> child.sessionId == key.sessionId }
@@ -660,20 +663,38 @@ internal fun rememberChatPageSession(key: SessionKey, chrome: ChatChromeBindings
     val trackSwitch = !readOnly && renderStyle == ChatRenderStyle.Agent && PersonaTheme.style == AppStyle.Glass &&
         (AgentModelPanel.LAUNCHER_SWITCH in features || AgentModelPanel.ENGINE_SWITCH in features)
     val exact = "sessions_lookup" in features
+    val listed = remember(listedSessions, key) { listedSessions.firstOrNull { it.key == key && it.waiting == null } }
+    val needsSummaryDetail = !readOnly && row?.waiting != null
+    val needsOptimisticReconcile = !readOnly && exact && optimisticUndelivered.isNotEmpty() && listed == null
     val refreshDetail: suspend () -> Unit = {
         val actions = chrome.actions
         if (actions != null && row != null && exact &&
-            (trackSwitch || renderStyle == ChatRenderStyle.Assistant && row.waiting != null)) {
-            details.read(row, actions, trackSwitch)
+            (trackSwitch || needsSummaryDetail || needsOptimisticReconcile)) {
+            details.read(row, actions, trackSwitch, sessions)
         }
     }
     val refreshLatest by rememberUpdatedState(refreshDetail)
-    val observeComplete = trackSwitch || (!readOnly && renderStyle == ChatRenderStyle.Assistant && exact)
-    val listed = remember(listedSessions, key) { listedSessions.firstOrNull { it.key == key && it.waiting == null } }
+    val observeComplete = trackSwitch ||
+        (!readOnly && exact && (row?.waiting != null || renderStyle == ChatRenderStyle.Assistant || optimisticUndelivered.isNotEmpty()))
     LaunchedEffect(details, trackSwitch, exact, listed) {
-        if (trackSwitch && !exact && listed != null) details.pushed(listed, trackSwitch = true)
+        if (listed != null && (!exact || !trackSwitch)) details.pushed(listed, trackSwitch = trackSwitch && !exact)
     }
-    LaunchedEffect(details, row?.key, row?.waiting != null, row?.rev, exact, trackSwitch, keptReceipts) {
+    val lastReadProgress = remember(details) { arrayOfNulls<Pair<String?, String?>>(1) }
+    LaunchedEffect(
+        details, row?.key, row?.waiting != null, row?.rev, row?.status, row?.state, row?.queuedRelayed,
+        exact, trackSwitch, keptReceipts,
+    ) {
+        lastReadProgress[0] = row?.let { it.updatedAt to it.lastText }
+        try { refreshLatest() }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { /* Until a complete read arrives, keep what the chat last saw. */ }
+    }
+    LaunchedEffect(details, row?.updatedAt, row?.lastText) {
+        val progress = row?.takeIf { it.waiting != null }?.let { it.updatedAt to it.lastText } ?: return@LaunchedEffect
+        val previous = lastReadProgress[0]
+        lastReadProgress[0] = progress
+        if (previous == null || previous == progress) return@LaunchedEffect
+        if (details.completeRow?.queued.isNullOrEmpty() && lastSession?.queued.isNullOrEmpty()) return@LaunchedEffect
         try { refreshLatest() }
         catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { /* Until a complete read arrives, keep what the chat last saw. */ }
@@ -727,8 +748,12 @@ internal fun rememberChatPageSession(key: SessionKey, chrome: ChatChromeBindings
             queued = null, loop = null, background = null, workflows = null, pendingInteractions = 0,
             model = it.model?.takeIf(String::isNotBlank) ?: workflowParent.model)
     } ?: lastSession
+    val liveWithOptimistic = liveSession?.withOptimisticUndelivered(optimisticUndelivered)
     SideEffect { if (liveSession != null) lastSession = liveSession }
-    val session = liveSession ?: readOnlySessionMetadata(key, historyReadOnly, historySession)
+    val session = liveWithOptimistic ?: readOnlySessionMetadata(key, historyReadOnly, historySession)
+        ?: optimisticUndelivered.takeIf { it.isNotEmpty() && !readOnly }?.let {
+            Session(key.machineId, key.sessionId, assistant = renderStyle == ChatRenderStyle.Assistant, undelivered = it)
+        }
     return ChatPageSession(child, workflowAgent, historyOnly, footer, readOnly, row, session, switch?.version ?: 0L, refreshDetail, ownerOffline != null)
 }
 
@@ -826,6 +851,7 @@ internal fun rememberChatPageSources(key: SessionKey, repository: ChatRepository
     val allMessages by allMessagesState
     val adoptedSessionsState = sessions.adoptedSessions.collectAsStateWithLifecycle()
     val startedThreadsState = sessions.startedThreads.collectAsStateWithLifecycle()
+    val optimisticUndeliveredState = sessions.optimisticUndelivered.collectAsStateWithLifecycle()
     val writtenAtState = sender.writtenAt.collectAsStateWithLifecycle()
     val allSendReceipts by key(sender) { sender.sendReceipts.collectAsStateWithLifecycle() }
     val sendReceipts = remember(allSendReceipts, key, allMessages) {
@@ -835,7 +861,7 @@ internal fun rememberChatPageSources(key: SessionKey, repository: ChatRepository
     }
     return ChatPageSources(scope, haptics, res, recovery, snapshotState, renamer, sessionListState, listedSessionsState,
         managerChoiceState, machinesState, allRequestsState, allMessagesState, adoptedSessionsState, startedThreadsState,
-        writtenAtState, sendReceipts)
+        writtenAtState, sendReceipts, optimisticUndeliveredState)
 }
 
 /** What [rememberChatPageSources] hands back to ChatPage: plain values, and the state objects ChatPage reads and writes. */
@@ -856,6 +882,7 @@ internal class ChatPageSources(
     val startedThreads: State<Map<SessionKey, Session>>,
     val writtenAt: State<Map<String, Long>>,
     val sendReceipts: List<MessageSendReceipt>,
+    val optimisticUndelivered: State<Map<SessionKey, List<HeldAgentMessage>>>,
 )
 
 /** ChatPage's folds and terminal: Markdown readiness, folds being fetched, the terminal actions (moved as is). */
@@ -960,9 +987,11 @@ internal class ChatPageListKeys(
 @Composable
 internal fun rememberChatPageForkRewind(key: SessionKey, chrome: ChatChromeBindings, renderStyle: ChatRenderStyle,
     session: Session?, readOnly: Boolean, historyReadOnly: Boolean, managerOffline: Boolean, ownPage: Boolean,
-    canSend: Boolean, sending: Boolean, messages: List<OutboxMessage>, items: List<Item>, composer: ChatComposerState,
+    canSend: Boolean, localSending: Boolean, localQueued: Boolean, items: List<Item>, composer: ChatComposerState,
     flags: ChatPageFlags, notice: MutableState<String?>, res: android.content.res.Resources,
-    scope: kotlinx.coroutines.CoroutineScope, sessions: SessionsRepository): ChatPageForkRewind {
+    scope: kotlinx.coroutines.CoroutineScope, sessions: SessionsRepository,
+    history: String? = null, viewingHistory: Boolean = false,
+    canonicalItemIds: Map<String, String> = emptyMap()): ChatPageForkRewind {
     var forking by flags.forking
     var rewindBusy by flags.rewindBusy
     var shownNotice by notice
@@ -970,13 +999,13 @@ internal fun rememberChatPageForkRewind(key: SessionKey, chrome: ChatChromeBindi
     val forkService = actionsService ?: chrome.forkActions
     val openFork = chrome.forkOpener(renderStyle)
     val canForkHere = !readOnly || (historyReadOnly && !managerOffline && ownPage && !key.sessionId.contains('@'))
-    val onFork: ((String) -> Unit)? = if (forkService != null && openFork != null && session?.canFork == true && !session.archived && canForkHere) { itemId ->
+    val onFork: ((String) -> Unit)? = if (forkService != null && openFork != null && session?.canFork == true && !session.archived && canForkHere && !viewingHistory) { itemId ->
         val from = session
         if (!forking) {
             forking = true
             scope.launch {
                 try {
-                    val id = forkService.fork(from, itemId)
+                    val id = forkService.fork(from, canonicalItemIds.canonicalItemId(itemId))
                     shownNotice = res.getString(R.string.chat_menu_forked)
                     try { sessions.refresh() } catch (e: CancellationException) { throw e } catch (_: Exception) { }
                     openFork(SessionKey(from.machineId, id))
@@ -986,20 +1015,30 @@ internal fun rememberChatPageForkRewind(key: SessionKey, chrome: ChatChromeBindi
             }
         }
     } else null
-    val rewindBlock = Rewind.block(session, busy = sending || Rewind.outgoing(messages.map { it.state }) || rewindBusy)
-    val rewindMenu = if (actionsService != null && canSend && !readOnly && renderStyle != ChatRenderStyle.Assistant) RewindMenu(
+    val isAssistant = renderStyle == ChatRenderStyle.Assistant || session?.assistant == true
+    val rewindBlock = Rewind.block(session, busy = localSending, assistant = isAssistant, localQueued = localQueued)
+    val rewindMenu = if (actionsService != null && canSend && !readOnly && !viewingHistory) RewindMenu(
         block = rewindBlock?.let { res.getString(when (it) {
             Rewind.Block.ClaudeOnly -> R.string.chat_rewind_block_claude_only
             Rewind.Block.Unsupported -> R.string.chat_rewind_block_unsupported
             Rewind.Block.Offline -> R.string.chat_rewind_block_offline
+            Rewind.Block.Switching -> R.string.chat_rewind_block_switching
             Rewind.Block.NeedsYou -> R.string.chat_rewind_block_needs_you
             Rewind.Block.Working -> R.string.chat_rewind_block_working
+            Rewind.Block.Queued -> R.string.chat_rewind_block_queued
         }) },
-        // "Code and conversation" only where the node says it puts files back too (#6294), or says nothing (a Claude terminal).
-        code = Rewind.restoresCode(session),
+        // "Code and conversation" only where the node says it puts files back too (#6294), or says nothing (a Claude terminal); never on Assistant (#18238).
+        code = !isAssistant && Rewind.restoresCode(session),
+        assistant = isAssistant,
         run = { target, restore ->
-            val at = Rewind.target(items, target.id)
             val on = session
+            val at = Rewind.target(
+                items = items,
+                messageId = target.id,
+                expectedHistory = history,
+                reason = RewindReason.Rewind,
+                allowImageOnly = on?.capabilities?.editInPlace == true,
+            )
             if (at == null) shownNotice = res.getString(R.string.chat_rewind_no_text)
             else if (on != null && !rewindBusy) {
                 rewindBusy = true
@@ -1007,24 +1046,22 @@ internal fun rememberChatPageForkRewind(key: SessionKey, chrome: ChatChromeBindi
                 scope.launch {
                     try {
                         val done = actionsService.rewind(on, at, restore)
-                        // The message goes back into the composer, as Claude's own /rewind puts it back in its box.
-                        if (done.inputCleared) composer.edit(target.editText)
+                        // Legacy terminal Claude puts the message back into the composer; modern edit-in-place / Assistant
+                        // rewinds keep any unsent composer draft untouched and fold rewound turns into history (#18238).
+                        if (done.inputCleared && !isAssistant && on.capabilities?.editInPlace != true) {
+                            composer.edit(target.editText)
+                        }
                         shownNotice = res.getString(when {
                             // Claude's own box on the computer: only Claude's /rewind in its terminal (a session whose node
                             // declares no rewind of its own) has one to say this of; a runtime or Codex goes back itself (#6294).
-                            !done.inputCleared && on.capabilities?.rewind != true -> R.string.chat_rewind_input_kept
+                            !done.inputCleared && !isAssistant && on.capabilities?.rewind != true -> R.string.chat_rewind_input_kept
                             restore == RewindRestore.CodeAndConversation && !done.codeRestored -> R.string.chat_rewind_done_no_code_changes
                             done.codeRestored -> R.string.chat_rewind_done_code_and_conversation
                             else -> R.string.chat_rewind_done_conversation
                         })
                     } catch (e: CancellationException) { throw e }
                     catch (e: RewindFailure) {
-                        shownNotice = when (e.reason) {
-                            RewindFailure.Reason.HubUnsupported -> res.getString(R.string.chat_rewind_hub_unsupported)
-                            RewindFailure.Reason.NeedsFullDevice -> res.getString(R.string.chat_rewind_needs_full_device)
-                            RewindFailure.Reason.Refused -> res.getString(R.string.chat_rewind_failed,
-                                e.hubMessage ?: operationFeedback(e.cause ?: e).text.resolve(res))
-                        }
+                        shownNotice = rewindFailureMessage(e, res)
                     }
                     catch (e: Exception) { shownNotice = res.getString(R.string.chat_rewind_failed, operationFeedback(e).text.resolve(res)) }
                     finally {
@@ -1181,14 +1218,24 @@ internal fun rememberChatPageKeptMessages(session: Session?, renderStyle: ChatRe
     messages: List<OutboxMessage>, edits: MutableState<Map<String, UndeliveredEdit>>): List<UndeliveredMessage> {
     val keptSession = session.takeIf { renderStyle == ChatRenderStyle.Assistant || session?.assistant == true }
     var undeliveredEdits by edits
-    val keptMessages = remember(keptSession, items, messages, undeliveredEdits) {
-        shownUndelivered(keptSession, items, messages).mapNotNull { message ->
+    // A delivered input stays drawn until its transcript echo can be read (a new engine writes it seconds later).
+    val echoBridge = remember(keptSession?.key) { KeptEchoBridge() }
+    var echoHoldEnded by remember(echoBridge) { mutableIntStateOf(0) }
+    val keptMessages = remember(keptSession, items, messages, undeliveredEdits, echoHoldEnded) {
+        echoBridge.shown(keptSession, items, messages, System.currentTimeMillis()).mapNotNull { message ->
             val edit = undeliveredEdits[message.id]
             when {
                 edit == null -> message
                 edit.before == message -> edit.shown
                 else -> message
             }
+        }
+    }
+    val carrying = echoBridge.carrying
+    LaunchedEffect(echoBridge, carrying, echoHoldEnded) {
+        if (carrying) {
+            delay(KeptEchoBridge.DEFAULT_HOLD_MILLIS)
+            echoHoldEnded++
         }
     }
     // A successful action is visible while the row is unchanged; any newer authoritative value replaces it.

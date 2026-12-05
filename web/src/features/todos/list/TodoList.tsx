@@ -1,4 +1,5 @@
 import { lazy, Suspense, type RefObject } from "react";
+import type { DecisionQueueItem } from "../dialogs/DecisionQueuePanel";
 import { SharedBlockersStrip } from "../../../components/SharedBlockersStrip";
 import { t } from "../../../i18n";
 import type { SessionLookup, Todo } from "../../../lib/todos";
@@ -13,10 +14,13 @@ import { TodoReorganizeBar } from "../dialogs/TodoReorganizeBar";
 import { ReorganizeVisibilityContext, type useTodoReorganize } from "../dialogs/useTodoReorganize";
 import type { useTodoProjection } from "../useTodoProjection";
 import type { useTodoSeen } from "../useTodoSeen";
+import { TodoBulkContext, useBulkOn } from "./bulk-store";
 import type { TodoRowMenuOpener } from "./list-types";
+import { TodoBulkBar } from "./TodoBulkBar";
 import { TodoListScroller } from "./TodoListScroller";
 import { TodoListSections } from "./TodoListSections";
 import { HiddenWaitingLine, TodoListToolbar } from "./TodoListToolbar";
+import type { TodoBulk } from "./useTodoBulk";
 import type { useTodoList } from "./useTodoList";
 
 const TodoRequestGraph = lazy(() => import("../../../views/TodoRequestGraph"));
@@ -24,7 +28,7 @@ const TodoRequestGraph = lazy(() => import("../../../views/TodoRequestGraph"));
 export function TodoList({
   model, projection, reorganize, seen, todos, todosLoaded, todosError, todosV2, offline,
   boardOn, calendarOn, split, activeId, listBox, lookup, machines, decisionQueueItems,
-  setDecisionQueueOpen, openFromList, openPrerequisiteTodo, openDirectionSources, focusDetailPane, openRowMenu, toggleDone, onNew,
+  setDecisionQueueOpen, openFromList, openPrerequisiteTodo, openDirectionSources, focusDetailPane, openRowMenu, toggleDone, onNew, bulk, manageCategories,
 }: {
   model: ReturnType<typeof useTodoList>;
   projection: ReturnType<typeof useTodoProjection>;
@@ -42,7 +46,7 @@ export function TodoList({
   listBox: RefObject<HTMLDivElement | null>;
   lookup: SessionLookup;
   machines: Machine[];
-  decisionQueueItems: readonly Todo[];
+  decisionQueueItems: readonly DecisionQueueItem[];
   setDecisionQueueOpen: (open: boolean) => void;
   openFromList: (id: string) => void;
   openPrerequisiteTodo: (id: string) => void;
@@ -51,18 +55,24 @@ export function TodoList({
   openRowMenu: TodoRowMenuOpener;
   toggleDone: (todo: Todo, open?: boolean) => void;
   onNew: () => void;
+  /** Selecting several to-dos and acting on them at once (2026-12-01). */
+  bulk?: TodoBulk;
+  manageCategories?: () => void;
 }) {
   const {
     grouping, requestMode, directionPending, directionSections, directionUnlisted, directionRest,
-    search, listFilter, effectiveKindFilter, activeBlocker, setSelectedBlockerKey, visibleTodoIds, sharedBlockers,
+    search, listFilter, effectiveKindFilter, categoryFilter, setCategoryFilter, activeBlocker, setSelectedBlockerKey, visibleTodoIds, sharedBlockers,
     hiddenWaitingCount, activeFilterSummary, hasAnyFilter, hasNonSearchFilter, clearAllFilters, clearSearchAndFilters,
     filteredUncompleted, filteredCompleted, filteredCancelled, hasCompleted, hasOlderClosed, retrying, retryTodos,
   } = model;
-  const { boardProjection, serverBoard, projectedNeeds, projectName, tick, resolveDirection, reorganizeDirections } = projection;
+  const { boardProjection, serverBoard, sectionOf, projectedNeeds, projectName, tick, resolveDirection, reorganizeDirections } = projection;
   const { reorganizeMode, reorganizeRegistry, reorganizeProps } = reorganize;
+  // while selecting, moving through the rows with the keys only moves: nothing opens beside the list
+  const selecting = useBulkOn(bulk?.store ?? null);
 
   return (
-    <>
+    // the rows read whether the list is selecting several, and which (bulk-store.ts)
+    <TodoBulkContext.Provider value={bulk?.store ?? null}>
       {!boardOn && !requestMode && (
         <div className="sr-only" role="status" aria-live="polite" aria-atomic="true" data-testid="todos-live-count">
           {hasAnyFilter
@@ -73,7 +83,7 @@ export function TodoList({
         </div>
       )}
       {/* Search Bar / Compact Toolbar (List only; Board has no hidden filter) */}
-      {!boardOn && <TodoListToolbar model={model} todosV2={todosV2} todosLoaded={todosLoaded} reorganize={reorganize} />}
+      {!boardOn && <TodoListToolbar model={model} todosV2={todosV2} todosLoaded={todosLoaded} reorganize={reorganize} bulk={bulk} manageCategories={manageCategories} />}
       {!boardOn && todosV2 && !requestMode && decisionQueueItems.length >= 2 && (
         <TodoDecisionQueueTrigger decisionQueueItems={decisionQueueItems} setDecisionQueueOpen={setDecisionQueueOpen} />
       )}
@@ -111,6 +121,7 @@ export function TodoList({
               lookup={lookup}
               triages={boardProjection.triages}
               serverBoard={serverBoard}
+              sectionOf={sectionOf}
               projectedNeeds={projectedNeeds}
               projectName={projectName}
               tick={tick}
@@ -131,10 +142,10 @@ export function TodoList({
           <TodoListScroller
             box={listBox}
             activeId={activeId}
-            syncOnMove={split}
+            syncOnMove={split && !selecting}
             enableKeyboardTriage={!calendarOn && !boardOn && !requestMode}
             onNavigate={openFromList}
-            onFocusDetail={focusDetailPane}
+            onFocusDetail={selecting ? undefined : focusDetailPane}
           >
             {(!todosLoaded && todos.length === 0) || (grouping === "direction" && directionPending) ? (
               <div className="flex justify-center py-16" data-testid="todos-loading">
@@ -216,6 +227,13 @@ export function TodoList({
                     {t("todos.filter_empty_body")}
                   </Empty>
                 </>
+              ) : categoryFilter !== null ? (
+                <>
+                  {hiddenWaitingCount > 0 && <HiddenWaitingLine count={hiddenWaitingCount} filterLabelText={activeFilterSummary} onShowAll={clearAllFilters} />}
+                  <Empty icon="tag" title={t("todo-categories.empty")} action={
+                    <Button tone="secondary" onClick={() => setCategoryFilter(null)}>{t("todo-categories.all")}</Button>
+                  } />
+                </>
               ) : (
                 <Empty
                   icon="todo"
@@ -244,8 +262,9 @@ export function TodoList({
               />
             )}
           </TodoListScroller>
+          {bulk && <TodoBulkBar bulk={bulk} />}
         </ReorganizeVisibilityContext.Provider>
       )}
-    </>
+    </TodoBulkContext.Provider>
   );
 }

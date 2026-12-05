@@ -2,7 +2,9 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import type { Todo, TodoBoardProjection } from "../../../lib/todos";
+import { todoID } from "../../../lib/ids-wire";
+import { todoAskID, type TodoBoardProjection } from "../../../lib/todo-board-wire";
+import type { Todo } from "../../../lib/todos";
 import type { TodoSummary } from "../../../lib/todo-view-wire";
 
 vi.hoisted(() => {
@@ -124,6 +126,29 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
+export function testBoard(todos: readonly Todo[]): TodoBoardProjection {
+  const open = todos.filter((todo) => !todo.done_at);
+  const done = todos.filter((todo) => todo.done_at && !todo.cancelled_at);
+  const cancelled = todos.filter((todo) => todo.cancelled_at);
+  const decisions = open.filter((todo) => todo.ask?.outcome === "decide");
+  const group = (key: TodoBoardProjection["status_groups"][number]["key"], rows: readonly Todo[]) => ({
+    key, total_count: rows.length, visible_count: rows.length, entries: rows.map((row) => ({ todo_id: todoID(row.id) })),
+  });
+  return {
+    status_groups: [group("needs_you", decisions), group("todo", open.filter((todo) => !decisions.includes(todo))),
+      group("done", done), group("cancelled", cancelled)],
+    direction_groups: [],
+    sidebar_tree: [],
+    counts: { needs_you: decisions.length, todo: open.length - decisions.length, open_total: open.length,
+      in_progress: 0, pending_review: 0, waiting: 0, can_wait: 0, someday: 0, done: done.length, cancelled: cancelled.length },
+    pending_decisions: decisions.map(({ id, ask }) => ({
+      todo_id: todoID(id), ask_id: todoAskID("ask-" + id), asked_at: ask!.asked_at,
+      ask: { outcome: "decide", verdict: ask!.verdict, asked_at: ask!.asked_at, question: ask!.question,
+        recommend: ask!.recommend, options: ask!.options?.map(({ label, leads_to }) => ({ label, leads_to: leads_to ?? "" })) },
+    })),
+  };
+}
+
 const render = async ({
   todos = sampleTodos,
   sharedBlockers = [],
@@ -174,10 +199,41 @@ const render = async ({
 };
 
 const summary = () => host.querySelector("[data-testid=todos-summary]")?.textContent ?? "";
-const kindFilterEl = () => host.querySelector<HTMLElement>("[data-testid=todos-kind-filter]");
 const visibleTodoIds = () => [...host.querySelectorAll<HTMLElement>("[data-todo]")].map((el) => el.dataset.todo);
+const openFilterMenu = async () => {
+  const trigger = host.querySelector<HTMLElement>('[data-testid="todos-filter"] button');
+  expect(trigger, "expected the filter/sort menu trigger").toBeTruthy();
+  await act(async () => trigger!.click());
+  await flush();
+};
+// #18023: the type choice (All / Personal / Tasks) lives in the filter menu's first section, no longer a standalone
+// segmented control. The section's heading separates its three radio rows from the status filters (whose "All" label
+// otherwise collides), so rows are read between that heading and the next one.
+const menuEl = () => document.body.querySelector<HTMLElement>("[data-menu]");
+// A generic menu row by its visible text: menu rows carry no stable key attribute, and labels are localized anyway.
+const menuRowByText = (needle: string) =>
+  [...document.body.querySelectorAll<HTMLButtonElement>("[data-menu] button")].find((b) => b.textContent?.includes(needle)) ?? null;
+const kindMenuRows = (): HTMLButtonElement[] => {
+  const menu = menuEl();
+  if (!menu) return [];
+  const heading = [...menu.querySelectorAll<HTMLElement>('[role="presentation"]')]
+    .find((el) => el.textContent?.trim() === t("todos.kind_filter_label"));
+  if (!heading) return [];
+  const rows: HTMLButtonElement[] = [];
+  let node = heading.nextElementSibling;
+  while (node && node.getAttribute("role") !== "presentation") {
+    if (node.matches('button[role="menuitemradio"],button[role="menuitem"]')) rows.push(node as HTMLButtonElement);
+    node = node.nextElementSibling;
+  }
+  return rows;
+};
+const kindFilterEl = () => {
+  const rows = kindMenuRows();
+  return rows.length ? (rows[0]!.closest("[data-menu]") as HTMLElement | null) : null;
+};
 const clickKind = async (label: string) => {
-  const btn = [...(kindFilterEl()?.querySelectorAll<HTMLButtonElement>("button[role=radio]") ?? [])].find((b) => b.textContent === label);
+  if (!kindMenuRows().length) await openFilterMenu();
+  const btn = kindMenuRows().find((b) => b.textContent?.trim() === label);
   expect(btn, `expected kind filter option "${label}"`).toBeTruthy();
   await act(async () => btn!.click());
   await flush();
@@ -193,7 +249,10 @@ export {
   iso,
   kbProjects,
   kindFilterEl,
+  kindMenuRows,
+  menuRowByText,
   NOW,
+  openFilterMenu,
   patchAssistant,
   render,
   remountRoot,

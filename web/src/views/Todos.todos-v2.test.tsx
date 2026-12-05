@@ -1,12 +1,14 @@
 // @vitest-environment jsdom
+import { conversationID, todoID } from "../lib/ids-wire";
 import { act } from "react";
 import { describe, expect, it } from "vitest";
 import type { Todo, TodoBoardProjection } from "../lib/todos";
-import { clickKind, flush, host, HOUR, iso, kindFilterEl, patchAssistant, render, remountRoot, root, summary, t, view, visibleTodoIds } from "../features/todos/testdata/render-todos-v2";
+import { clickKind, flush, host, HOUR, iso, kindFilterEl, kindMenuRows, openFilterMenu, patchAssistant, render, remountRoot, root, summary, t, view, visibleTodoIds } from "../features/todos/testdata/render-todos-v2";
 
 describe("TodosView under todos_v2 Labs toggle (#14642)", () => {
   it("renders identically to legacy when todos_v2 is false or omitted by an older Hub", async () => {
     await render({ todosV2: undefined, selectedId: "personal_plain" });
+    expect(host.querySelector("[data-testid=todos-kind-filter]")).toBeNull();
     expect(kindFilterEl()).toBeNull();
     expect(host.querySelector("[data-testid=todo-project-tag]")).toBeNull();
     const legacyHtml = host.querySelector("[data-testid=todos-list-column]")?.innerHTML;
@@ -17,6 +19,7 @@ describe("TodosView under todos_v2 Labs toggle (#14642)", () => {
     await act(async () => root.unmount());
     remountRoot();
     await render({ todosV2: false, selectedId: "personal_plain" });
+    expect(host.querySelector("[data-testid=todos-kind-filter]")).toBeNull();
     expect(kindFilterEl()).toBeNull();
     expect(host.querySelector("[data-testid=todo-project-tag]")).toBeNull();
     expect(host.querySelector("[data-testid=todos-list-column]")?.innerHTML).toBe(legacyHtml);
@@ -25,7 +28,15 @@ describe("TodosView under todos_v2 Labs toggle (#14642)", () => {
 
   it("shows All / To-dos / Tasks filter under todos_v2=true with consistent counts before view placement", async () => {
     await render({ todosV2: true });
+    // The type choice sits in the filter menu's first section (#18023); no standalone segmented control remains.
+    expect(host.querySelector("[data-testid=todos-kind-filter]")).toBeNull();
+    await openFilterMenu();
     expect(kindFilterEl()).toBeTruthy();
+    expect(kindMenuRows().map((b) => b.textContent?.trim())).toEqual([
+      t("todos.kind_filter_all"),
+      t("todos.kind_filter_todos"),
+      t("todos.kind_filter_tasks"),
+    ]);
     // Under todos_v2 (#14830), redundant 5-part summary is replaced by concise needs-you pill; Done starts folded.
     expect(host.querySelector("[data-testid=todos-summary]")).toBeNull();
     expect(host.querySelector("[data-testid=todos-header-attention]")?.textContent).toContain(t("todos.v2_header_needs_you", { count: 1 }));
@@ -151,9 +162,9 @@ describe("TodosView server-owned board projection consumption (#15800)", () => {
         total_count: 3,
         visible_count: 3,
         entries: [
-          { todo_id: "order_second" },
-          { todo_id: "goal_child_surfaced" },
-          { todo_id: "order_first" },
+          { todo_id: todoID("order_second") },
+          { todo_id: todoID("goal_child_surfaced") },
+          { todo_id: todoID("order_first") },
         ],
       },
       {
@@ -162,9 +173,9 @@ describe("TodosView server-owned board projection consumption (#15800)", () => {
         visible_count: 1,
         entries: [
           {
-            todo_id: "goal_parent",
-            folded_child_ids: ["goal_child_folded"],
-            surfaced_child_ids: ["goal_child_surfaced"],
+            todo_id: todoID("goal_parent"),
+            folded_child_ids: [todoID("goal_child_folded")],
+            surfaced_child_ids: [todoID("goal_child_surfaced")],
             folded_count: 1,
           },
         ],
@@ -172,19 +183,19 @@ describe("TodosView server-owned board projection consumption (#15800)", () => {
     ],
     direction_groups: [
       {
-        direction_id: "dir-platform",
+        direction_id: conversationID("dir-platform"),
         label: "Platform Server Label",
         counts: { needs_you: 1, in_progress: 2, pending_review: 0, waiting: 0, done: 0, total: 3 },
-        todo_ids: ["goal_child_surfaced", "goal_parent", "goal_child_folded"],
+        todo_ids: [todoID("goal_child_surfaced"), todoID("goal_parent"), todoID("goal_child_folded")],
       },
       {
-        direction_id: "",
+        direction_id: conversationID(""),
         counts: { needs_you: 2, in_progress: 0, pending_review: 0, waiting: 0, done: 0, total: 2 },
-        todo_ids: ["order_second", "order_first"],
+        todo_ids: [todoID("order_second"), todoID("order_first")],
       },
     ],
     sidebar_tree: [],
-    counts: {
+    counts: { can_wait: 0, todo: 0, cancelled: 0,
       needs_you: 9,
       in_progress: 2,
       pending_review: 0,

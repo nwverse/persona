@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"slices"
@@ -23,7 +24,7 @@ import (
 func (s *Service) projectTiers(ctx context.Context, tiers map[string]ModelTier) error {
 	var d *execDecl
 	for name, t := range tiers {
-		list := slices.Clone(t.list())
+		list := slices.Clone(t.List())
 		changed := false
 		for i, c := range list {
 			if c.Runtime == "" && c.Channel == "" { // a preset that names only a launcher stays as its owner saved it
@@ -49,7 +50,7 @@ func (s *Service) projectTiers(ctx context.Context, tiers map[string]ModelTier) 
 		if len(t.Candidates) > 0 {
 			t.Candidates = list
 		}
-		t.setFirst(list[0])
+		t.SetFirst(list[0])
 		tiers[name] = t
 	}
 	return nil
@@ -90,10 +91,17 @@ func (d execDecl) projectSpec(launcher string, spec proto.ExecutionSpec, machine
 	if spec.Runtime == "" && spec.Channel == "" {
 		got, ok := d.specOfLauncher(launcher, spec.Model, spec.Effort)
 		if !ok {
+			if spec.Model == "default" {
+				spec.Model = ""
+			} // an unreported launcher has no declaration making this a real ID
 			return projected{spec: spec, launcher: launcher}, nil
 		}
 		if got.Model != "" {
-			got.Model = d.judge(got, "").spec.Model
+			v := d.judgeOn(got, machine, launcher, false)
+			if got.Runtime == "claude" && claudePickAlias(got.Model) != "" && len(v.reasons) != 0 && v.reasons[0].code == proto.ReasonModelNotOffered {
+				return projected{}, v.err()
+			}
+			got.Model = v.spec.Model
 		}
 		return projected{spec: got, launcher: launcher}, nil
 	}
@@ -110,14 +118,25 @@ func (d execDecl) projectSpec(launcher string, spec proto.ExecutionSpec, machine
 // projectPick is in as the spec it runs on the conversation's computer, with the alias that runs it there
 // (projectSpec): the model stays canonical, never the upstream's id.
 func (s *Service) projectPick(ctx context.Context, sid, machine string, in proto.ModelPick) (proto.ModelPick, error) {
-	if proto.IsExternalLauncher(in.Launcher) {
+	if proto.IsExternalLauncher(in.Launcher) && strings.TrimSpace(in.Runtime) == "" && strings.TrimSpace(in.Channel) == "" {
 		return in, nil
 	}
-	on := ""
-	if in.Runtime != "" || in.Channel != "" {
-		on = s.logicalExecutionMachine(ctx, s.conversationMachine(ctx, sid, machine), sid)
+	on := s.logicalExecutionMachine(ctx, s.conversationMachine(ctx, sid, machine), sid)
+	d := s.execDecl(withLauncherPurpose(ctx, "assistant"))
+	var launcher string
+	switch {
+	case in.Runtime == "" && in.Channel == "":
+		launcher = in.Launcher
+	case in.Channel != "":
+		runtime := cmp.Or(in.Runtime, d.channels[in.Channel].Runtime)
+		launcher = d.launcherFor(runtime, in.Channel)
 	}
-	p, err := s.execDecl(ctx).projectSpec(in.Launcher, proto.ExecutionSpec{Runtime: in.Runtime, Channel: in.Channel, Model: in.Model, Effort: in.Effort}, on)
+	if d.skippedOwnService[execModelScope{machine: on, launcher: launcher}] {
+		if l, ok := s.managedNamed(ctx, launcher); ok {
+			return in, s.ownServiceErr(ctx, s.lang(ctx), l, on)
+		}
+	}
+	p, err := d.projectSpec(in.Launcher, proto.ExecutionSpec{Runtime: in.Runtime, Channel: in.Channel, Model: in.Model, Effort: in.Effort}, on)
 	if err != nil {
 		return in, err
 	}
@@ -136,11 +155,15 @@ type execOut struct {
 // runtime gets, beside the spec itself (proto.ExecTurn). false when spec names no runtime and channel, no alias runs
 // it, or it no longer runs (the send's own checks then answer): the record's own launcher, model and effort go out.
 func (d execDecl) execTurnOf(spec proto.ExecutionSpec) (execOut, bool) {
+	return d.execTurnOn(spec, "")
+}
+
+func (d execDecl) execTurnOn(spec proto.ExecutionSpec, machine string) (execOut, bool) {
 	spec = spec.Trimmed()
 	if spec.Runtime == "" || spec.Channel == "" {
 		return execOut{}, false
 	}
-	v := d.judge(spec, "")
+	v := d.judgeOn(spec, machine, "", false)
 	launcher := d.launcherFor(spec.Runtime, spec.Channel)
 	if launcher == "" || v.blocked() {
 		return execOut{}, false
@@ -163,15 +186,25 @@ func (s *Service) withExecTurn(ctx context.Context, p map[string]any, pick model
 	}
 	effort, _ := p["effort"].(string)
 	spec := proto.ExecutionSpec{Runtime: pick.Runtime, Channel: pick.Channel, Model: pick.Model, Effort: effort}
-	out, ok := s.execDeclStored(ctx).execTurnOf(spec)
-	if !ok {
-		out, ok = s.execDecl(ctx).execTurnOf(spec) // a computer's own channel: its reported launchers
+	var out execOut
+	var ok bool
+	if spec.Runtime == "claude" && claudePickAlias(spec.Model) != "" && pick.MachineID != "" {
+		out, ok = s.execDecl(withLauncherPurpose(ctx, "assistant")).execTurnOn(spec, pick.MachineID)
+	} else {
+		out, ok = s.execDeclStored(ctx).execTurnOf(spec)
+		if !ok {
+			out, ok = s.execDecl(ctx).execTurnOn(spec, pick.MachineID) // a computer's own channel: its reported launchers
+		}
 	}
 	if !ok {
 		return pick
 	}
 	p["exec"] = out.turn
 	p["launcher"], pick.Launcher = out.launcher, out.launcher
+	if spec.Model == "default" && out.turn.Spec.Model == "" {
+		pick.Model = ""
+		delete(p, "model") // also clean a placeholder saved before normalization existed
+	}
 	if out.turn.WireModel != "" {
 		pick.Model = out.turn.WireModel
 	}
@@ -205,6 +238,9 @@ func (s *Service) withBindingTurn(ctx context.Context, p map[string]any, launche
 		return
 	}
 	p["exec"] = out.turn
+	if model == "default" && out.turn.Spec.Model == "" {
+		delete(p, "model")
+	}
 	if out.folded && out.turn.WireModel != "" {
 		p["model"] = out.turn.WireModel
 		delete(p, "effort")
@@ -216,7 +252,7 @@ func (s *Service) withBindingTurn(ctx context.Context, p map[string]any, launche
 // declaration stands for (an external adapter, a computer's own) is p as it is.
 func (s *Service) specSwitchRequest(ctx context.Context, p logicalSwitchRequest) (logicalSwitchRequest, error) {
 	p.Launcher, p.Runtime, p.Channel = strings.TrimSpace(p.Launcher), strings.TrimSpace(p.Runtime), strings.TrimSpace(p.Channel)
-	if proto.IsExternalLauncher(p.Launcher) || p.Launcher == "" && p.Runtime == "" && p.Channel == "" {
+	if (proto.IsExternalLauncher(p.Launcher) && p.Runtime == "" && p.Channel == "") || p.Launcher == "" && p.Runtime == "" && p.Channel == "" {
 		return p, nil
 	}
 	on := ""
@@ -234,7 +270,7 @@ func (s *Service) specSwitchRequest(ctx context.Context, p logicalSwitchRequest)
 // withSwitchExec puts the turn a switch's target segment runs into params (assistant.segment.prepare / receipt), as
 // withExecTurn does for a send: "exec", and the upstream's model and effort beside the alias.
 func (s *Service) withSwitchExec(ctx context.Context, params map[string]any, p logicalSwitchRequest) {
-	out, ok := s.execDecl(ctx).execTurnOf(proto.ExecutionSpec{Runtime: p.Runtime, Channel: p.Channel, Model: p.Model, Effort: p.Effort})
+	out, ok := s.execDecl(ctx).execTurnOn(proto.ExecutionSpec{Runtime: p.Runtime, Channel: p.Channel, Model: p.Model, Effort: p.Effort}, p.MachineID)
 	if !ok {
 		return
 	}
@@ -251,10 +287,18 @@ func (s *Service) withSwitchExec(ctx context.Context, params map[string]any, p l
 }
 
 // verdicts are the catalog's verdicts on machine (proto.ExecutionCatalog.Verdicts): every pair the declarations run,
-// once per model its channel lists, else once with the model and effort of the alias that runs it (none: the
-// runtime's own default), worded in lang.
+// once per model its channel lists and level it takes, else with the model and effort of the alias that runs it
+// (none: the runtime's own default), worded in lang. A model no one gave levels, listed or the alias's own, takes the
+// catalog's (catalogEfforts); one the catalog does not know either is judged once, at its default.
 func (d execDecl) verdicts(machine string, lang i18n.Lang) []proto.CombinationVerdict {
 	out := []proto.CombinationVerdict{}
+	judge := func(spec proto.ExecutionSpec) {
+		v := d.judge(spec, machine)
+		if v.blocked() {
+			v.alternatives = d.alternatives(v.spec, machine)
+		}
+		out = append(out, v.wire(lang))
+	}
 	for _, p := range d.pairs() {
 		base := proto.ExecutionSpec{Runtime: p.runtime, Channel: p.channel}
 		baseVerdict := d.judge(base, machine)
@@ -263,41 +307,62 @@ func (d execDecl) verdicts(machine string, lang i18n.Lang) []proto.CombinationVe
 			out = append(out, baseVerdict.wire(lang))
 			continue
 		}
-		models := d.channels[p.channel].Models
+		models := d.channelOn(p.channel, machine).Models
 		if len(models) == 0 {
 			spec := base
 			if a, ok := d.alias(d.launcherFor(p.runtime, p.channel)); ok {
 				spec.Model, spec.Effort = a.spec.Model, a.spec.Effort
 			}
-			v := d.judge(spec, machine)
-			if v.blocked() {
-				v.alternatives = d.alternatives(v.spec, machine)
+			efforts := []string{spec.Effort}
+			if spec.Effort == "" {
+				if known := d.catalogEfforts(p.runtime, spec.Model); len(known) > 0 {
+					efforts = known
+				}
 			}
-			out = append(out, v.wire(lang))
+			for _, e := range efforts {
+				spec.Effort = e
+				judge(spec)
+			}
 			continue
 		}
 		for _, m := range models {
+			if m.EffortWire != nil && m.EffortWire.Via == proto.EffortNone {
+				spec := base
+				spec.Model = m.Canonical
+				judge(spec)
+				continue
+			}
 			efforts := m.Efforts
+			if len(efforts) == 0 {
+				efforts = d.catalogEfforts(p.runtime, m.Canonical)
+			}
 			if len(efforts) == 0 {
 				efforts = []string{m.DefaultEffort}
 			}
 			for _, e := range efforts {
 				spec := base
 				spec.Model, spec.Effort = m.Canonical, e
-				v := d.judge(spec, machine)
-				if v.blocked() {
-					v.alternatives = d.alternatives(v.spec, machine)
-				}
-				out = append(out, v.wire(lang))
+				judge(spec)
 			}
 		}
 	}
 	return out
 }
 
+// catalogEfforts are the levels the catalog knows model takes (catalogClaudeEfforts) that runtime takes too; none for a
+// runtime that takes no level of its own.
+func (d execDecl) catalogEfforts(runtime, model string) []string {
+	rc := d.runtimes[runtime]
+	if rc.EffortVia == proto.EffortNone || len(rc.Efforts) == 0 {
+		return nil
+	}
+	return proto.ProjectEfforts(catalogClaudeEfforts(model), rc.Efforts)
+}
+
 // reportedLauncher says whether a computer's last reported launchers (the hub's copy, launchersZshrcKey) name one
-// called name. It lists no devices: a start or message on a launcher no computer reported and the hub does not
-// keep reads only the hub's own declarations (withBindingTurn), so the node calls a start makes stay as they were.
+// called name. Plain "claude" may be omitted from launchers.zshrc when another Claude shell launcher exists while a
+// computer still reports claude_version (#4660), so "claude" falls through once any launcher snapshot exists. For other
+// unknown names it lists no devices, so the node calls a start makes stay as they were.
 func (s *Service) reportedLauncher(ctx context.Context, name string) bool {
 	st := &s.models
 	st.zshrcMu.Lock()
@@ -313,5 +378,61 @@ func (s *Service) reportedLauncher(ctx context.Context, name string) bool {
 			return true
 		}
 	}
-	return false
+	return name == "claude" && len(seen) > 0
+}
+
+// projectStartSpec translates a new client's explicit dimensions at the start boundary. Clients need no alias
+// catalog. finishModel carries the resulting identity in exec and drops the old runtime hint for legacy nodes.
+func (s *Service) projectStartSpec(ctx context.Context, machine string, params map[string]any) error {
+	runtime, _ := params["runtime"].(string)
+	channel, _ := params["channel"].(string)
+	runtime, channel = strings.TrimSpace(runtime), strings.TrimSpace(channel)
+	if strings.TrimSpace(runtime) == "" && strings.TrimSpace(channel) == "" {
+		return nil
+	}
+	d := s.execDecl(ctx)
+	if channel == "" && (runtime == "agentsdk" || runtime == "cli") {
+		return nil
+	} // an older client's SDK/CLI runtime hint
+	launcher, _ := params["launcher"].(string)
+	model, _ := params["model"].(string)
+	effort, _ := params["effort"].(string)
+	pick, err := d.projectSpec(launcher, proto.ExecutionSpec{Runtime: runtime, Channel: channel, Model: model, Effort: effort}, machine)
+	if err != nil {
+		return err
+	}
+	if reqLauncher, _ := params["require_launcher"].(bool); reqLauncher && launcher != "" {
+		if a, ok := d.alias(launcher); ok && a.spec.Runtime == pick.spec.Runtime && a.spec.Channel == pick.spec.Channel {
+			pick.launcher = launcher
+		}
+	}
+	params["launcher"], params["runtime"], params["channel"] = pick.launcher, pick.spec.Runtime, pick.spec.Channel
+	params["agent_type"] = pick.spec.Runtime // a stale client launcher hint cannot select a different engine
+	if pick.spec.Model != "" {
+		params["model"] = pick.spec.Model
+	} else {
+		delete(params, "model")
+	}
+	if pick.spec.Effort != "" {
+		params["effort"] = pick.spec.Effort
+	} else {
+		delete(params, "effort")
+	}
+	return nil
+}
+
+// projectConversationStart resolves an explicit conversation route before launch defaults or recovery can replace it.
+func (s *Service) projectConversationStart(ctx context.Context, machine string, p StartParams) (StartParams, error) {
+	p.Runtime, p.Channel = strings.TrimSpace(p.Runtime), strings.TrimSpace(p.Channel)
+	if p.Runtime == "" && p.Channel == "" {
+		return p, nil
+	}
+	pick, err := s.execDecl(ctx).projectSpec(p.Launcher, proto.ExecutionSpec{Runtime: p.Runtime, Channel: p.Channel, Model: p.Model, Effort: p.Effort}, machine)
+	if err != nil {
+		return p, err
+	}
+	p.Launcher, p.Runtime, p.Channel = pick.launcher, pick.spec.Runtime, pick.spec.Channel
+	p.Model, p.Effort = pick.spec.Model, pick.spec.Effort
+	p.RequireLauncher = true
+	return p, nil
 }

@@ -113,6 +113,7 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
     /** The desktop apps (the Mac app) signed in to the selected group's hub now. */
     val desktops: StateFlow<List<HubDesktop>> = groupDesktops.selected
     override val lastHello: Hello? get() = selected.value?.hello?.value
+    override val latestCountsViews get() = selected.value?.connectionOrNull?.latestCountsViews.orEmpty()
     private var started = false
     @Volatile private var startup: Job? = null
     /** Live cadence: the app is in front, or the floating capsule is usable on an unlocked screen. */
@@ -775,6 +776,10 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
     }
 
     override fun send(message: JsonObject): Boolean = selected.value?.connectionOrNull?.send(message) ?: false
+
+    override fun acknowledgeNotify(deliveryId: String): Boolean = acknowledgeGroupNotify(deliveryId) { namespace ->
+        groups.value.firstOrNull { it.namespace == namespace }?.connectionOrNull
+    }
 
     override fun onStart(owner: LifecycleOwner) {
         appForeground = true

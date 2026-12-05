@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -23,13 +25,6 @@ type externalRunList struct {
 		View assistantwire.TodoSummary `json:"view"`
 	} `json:"todos"`
 	Counts assistantwire.TodoCounts `json:"counts"`
-}
-
-func externalRunBody(source string, id assistantwire.TodoExternalRunID, status assistantwire.TodoExternalRunStatus, at time.Time) string {
-	raw, _ := json.Marshal(assistantwire.TodoExternalRun{
-		Source: source, RunID: id, Status: status, Summary: "Release checks", UpdatedAt: at,
-	})
-	return string(raw)
 }
 
 func listForExternalRun(t *testing.T, s *Service) externalRunList {
@@ -300,6 +295,7 @@ func TestTodoExternalRunReviewRefreshesAfterStoredUnlink(t *testing.T) {
 
 func TestTodoExternalRunV2GateAndTool(t *testing.T) {
 	s, _, _ := briefService(t, "External run feature gate")
+	setTodosV2Enabled(t, s, false)
 	if out, bad := tool(t, s, "todo_create", map[string]any{"title": "Gated"}); bad {
 		t.Fatal(out)
 	}

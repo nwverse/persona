@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -416,7 +418,7 @@ func testExtension(ctx context.Context, dir string, stdout, stderr io.Writer) er
 	if rt.IsDeno() {
 		return errors.New(i18n.T(l, "extension-source.package_check_only"))
 	}
-	if rt == nil || !rt.SpeaksRPC() {
+	if rt == nil || (!rt.SpeaksRPC() && !rt.HTTP) {
 		fmt.Fprintln(stdout, "✓ "+i18n.T(l, "extmgr-cli.check_no_protocol"))
 		return nil
 	}
@@ -426,14 +428,49 @@ func testExtension(ctx context.Context, dir string, stdout, stderr io.Writer) er
 	data := filepath.Join(os.TempDir(), "persona-extension-test-"+p.manifest.ID)
 	_ = os.MkdirAll(data, 0o700)
 	cmd.Env = append(os.Environ(), "PERSONA_EXTENSION_ID="+p.manifest.ID, "PERSONA_EXTENSION_DIR="+p.dir, "PERSONA_EXTENSION_DATA="+data)
-	in, _ := cmd.StdinPipe()
-	out, _ := cmd.StdoutPipe()
+	var socketPath string
+	if rt.HTTP {
+		sockDir, sock, err := testSocketPath()
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(sockDir)
+		socketPath = sock
+		cmd.Env = append(cmd.Env, "PERSONA_EXTENSION_SOCKET="+socketPath)
+	}
+	var in io.WriteCloser
+	var out io.ReadCloser
+	if rt.SpeaksRPC() {
+		if in, err = cmd.StdinPipe(); err != nil {
+			return err
+		}
+		if out, err = cmd.StdoutPipe(); err != nil {
+			return err
+		}
+	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	defer func() { _ = cmd.Process.Kill() }()
 	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
+	done := make(chan struct{})
+	go func() {
+		exited <- cmd.Wait()
+		close(done)
+	}()
+	defer func() {
+		_ = cmd.Process.Kill()
+		<-done
+	}()
+	if socketPath != "" {
+		if err := waitExtensionHealth(ctx, socketPath, exited); err != nil {
+			return &buildError{"✗ " + i18n.T(l, "extmgr-cli.protocol_failed", i18n.Args{"error": err}), err}
+		}
+		fmt.Fprintln(stdout, "✓ "+i18n.T(l, "extmgr-cli.http_health_ok"))
+	}
+	if !rt.SpeaksRPC() {
+		fmt.Fprintln(stdout, "✓ "+i18n.T(l, "extmgr-cli.check_no_protocol"))
+		return nil
+	}
 	r := &reporter{}
 	err = r.run(func() {
 		conformance.Check(r, p.manifest, conformance.Run{ToProgram: in, FromProgram: out, Exited: exited},
@@ -444,6 +481,116 @@ func testExtension(ctx context.Context, dir string, stdout, stderr io.Writer) er
 	}
 	fmt.Fprintln(stdout, "✓ "+i18n.T(l, "extmgr-cli.protocol_ok"))
 	return nil
+}
+
+// testHealthTimeout and testHealthPoll govern the HTTP /health probe in testExtension; variables for tests.
+var (
+	testHealthTimeout = 10 * time.Second
+	testHealthPoll    = 50 * time.Millisecond
+)
+
+const testHealthBodyMost = 4 << 10
+
+// testSocketPath creates a short temporary directory for an extension's Unix socket during `extension test`,
+// staying under sockaddr_un's sun_path limit.
+func testSocketPath() (dir, sock string, err error) {
+	dir, err = os.MkdirTemp("", "pxt-*")
+	if err != nil {
+		return "", "", err
+	}
+	sock = filepath.Join(dir, "http.sock")
+	if len(sock) > maxSocketPath {
+		_ = os.RemoveAll(dir)
+		dir, err = os.MkdirTemp("/tmp", "pxt-*")
+		if err != nil {
+			return "", "", err
+		}
+		sock = filepath.Join(dir, "http.sock")
+	}
+	if err := checkSocketPath(sock); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", "", err
+	}
+	return dir, sock, nil
+}
+
+// waitExtensionHealth polls GET /health on the extension's Unix socket until it answers HTTP 200,
+// failing immediately if the process exits first.
+func waitExtensionHealth(ctx context.Context, socketPath string, exited <-chan error) error {
+	timeout := testHealthTimeout
+	pctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	transport := &http.Transport{
+		DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(dctx, "unix", socketPath)
+		},
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
+
+	ticker := time.NewTicker(testHealthPoll)
+	defer ticker.Stop()
+
+	var lastErr error
+	for {
+		select {
+		case exitErr := <-exited:
+			return extensionHealthExitError(exitErr)
+		case <-pctx.Done():
+			return extensionHealthTimeoutError(ctx, timeout, lastErr)
+		default:
+		}
+
+		reqCtx, reqCancel := context.WithTimeout(pctx, min(timeout, 2*time.Second))
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://localhost/health", nil)
+		if err != nil {
+			reqCancel()
+			return err
+		}
+		res, err := client.Do(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, testHealthBodyMost))
+			res.Body.Close()
+			reqCancel()
+			if res.StatusCode == http.StatusOK {
+				return nil
+			}
+			lastErr = fmt.Errorf("HTTP %d", res.StatusCode)
+		} else {
+			reqCancel()
+			lastErr = err
+		}
+
+		select {
+		case exitErr := <-exited:
+			return extensionHealthExitError(exitErr)
+		case <-pctx.Done():
+			return extensionHealthTimeoutError(ctx, timeout, lastErr)
+		case <-ticker.C:
+		}
+	}
+}
+
+func extensionHealthExitError(exitErr error) error {
+	if exitErr != nil {
+		return fmt.Errorf("HTTP /health: process exited before ready: %w", exitErr)
+	}
+	return errors.New("HTTP /health: process exited with status 0 before ready")
+}
+
+func extensionHealthTimeoutError(parent context.Context, timeout time.Duration, lastErr error) error {
+	if parent.Err() != nil {
+		if lastErr != nil {
+			return fmt.Errorf("HTTP /health: %w (last error: %w)", parent.Err(), lastErr)
+		}
+		return fmt.Errorf("HTTP /health: %w", parent.Err())
+	}
+	if lastErr != nil {
+		return fmt.Errorf("HTTP /health did not return 200 within %s: %w", timeout, lastErr)
+	}
+	return fmt.Errorf("HTTP /health did not return 200 within %s", timeout)
 }
 
 // reporter is conformance.T outside go test: the first failure ends the check.
@@ -547,7 +694,7 @@ func packExtension(ctx context.Context, dir string, opts map[string]string, stdo
 }
 
 // tarball packs the manifest, the programs of these platforms and the package's own files (skills, assistant,
-// assets, translations, README, LICENSE) under one top directory; source code and the SDK copy stay out.
+// assets, Web pages, translations, README, LICENSE) under one top directory; source code and the SDK copy stay out.
 func (p *devProject) tarball(platforms []string) ([]byte, error) {
 	// The manifest goes in under both names, without its tags (extension.PackagedManifest): hubs from before the
 	// rename (#1844) read only persona-plugin.json, and hubs from before tags refuse a manifest with them.
@@ -584,6 +731,59 @@ func (p *devProject) tarball(platforms []string) ([]byte, error) {
 			return nil
 		})
 	}
+	for _, ws := range p.manifest.WebShells() {
+		if err := extension.CheckWebShellFiles(ws, p.dir); err != nil {
+			return nil, err
+		}
+		wsRoot := filepath.Join(p.dir, filepath.FromSlash(ws.Dir))
+		if err := filepath.WalkDir(wsRoot, func(path string, e fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if e.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			if e.IsDir() {
+				if path != wsRoot && strings.HasPrefix(e.Name(), ".") {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if strings.HasPrefix(e.Name(), ".") || !e.Type().IsRegular() {
+				return nil
+			}
+			rel, err := filepath.Rel(p.dir, path)
+			if err != nil {
+				return err
+			}
+			paths = append(paths, rel)
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	for _, u := range p.manifest.WebBundleItems() {
+		for _, f := range u.WebBundle.Files {
+			paths = append(paths, filepath.FromSlash(u.WebBundleDir()+"/"+f.Path))
+		}
+	}
+	surfaceFiles := map[string][]byte{}
+	var surfaceBytes int
+	for _, item := range p.manifest.WebSurfaces() {
+		files, err := extension.ReadWebSurfaceFiles(item, p.dir)
+		if err != nil {
+			return nil, err
+		}
+		for name, data := range files {
+			rel := filepath.FromSlash(item.Dir + "/" + name)
+			surfaceBytes += len(data) - len(surfaceFiles[rel])
+			if surfaceBytes > extension.PackageMost {
+				return nil, i18n.Err("extension-source.package_too_big")
+			}
+			surfaceFiles[rel] = data
+			paths = append(paths, rel)
+		}
+	}
 	slices.Sort(paths)
 	paths = slices.Compact(paths)
 	var buf bytes.Buffer
@@ -608,8 +808,19 @@ func (p *devProject) tarball(platforms []string) ([]byte, error) {
 		if st.Mode()&0o111 != 0 {
 			mode = 0o755
 		}
-		if err := tw.WriteHeader(&tar.Header{Name: top + filepath.ToSlash(rel), Mode: mode, Size: st.Size(), ModTime: time.Unix(0, 0), Typeflag: tar.TypeReg}); err != nil {
+		size := st.Size()
+		data, surface := surfaceFiles[rel]
+		if surface {
+			size = int64(len(data))
+		}
+		if err := tw.WriteHeader(&tar.Header{Name: top + filepath.ToSlash(rel), Mode: mode, Size: size, ModTime: time.Unix(0, 0), Typeflag: tar.TypeReg}); err != nil {
 			return nil, err
+		}
+		if surface {
+			if _, err := tw.Write(data); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		f, err := os.Open(full)
 		if err != nil {

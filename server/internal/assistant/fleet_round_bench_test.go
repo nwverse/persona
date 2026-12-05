@@ -1,8 +1,9 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
 	"fmt"
-	"runtime"
 	"testing"
 	"time"
 
@@ -104,8 +105,8 @@ func BenchmarkRound(b *testing.B) {
 
 // roundTodos is the to-do list's counts a round's view carries once the manager has counted its to-dos.
 func roundTodos() opt.Option[assistantwire.TodoCounts] {
-	return opt.Some(assistantwire.TodoCounts{Open: 9, NeedsYou: 3, InProgress: 4, Sections: map[string]int{
-		assistantwire.TodoListSectionNeedsYou: 3, assistantwire.TodoListSectionWorking: 4}})
+	return opt.Some(assistantwire.TodoCounts{Open: 9, NeedsYou: 3, InProgress: 4, Sections: assistantwire.TodoCountsSections{
+		NeedsYou: 3, Working: 4}})
 }
 
 // coreValues is a round's agents and cards as fleetcount's values, built through its adapter.
@@ -130,20 +131,4 @@ func coreValues(tb testing.TB, agents []fleetInput, ixs []proto.Interaction) ([]
 		cards = append(cards, c)
 	}
 	return list, cards
-}
-
-// surfaceCopies is what the counting core's own copies of a round's agents and cards take on one surface, in bytes:
-// fleetcount.NewAgents and NewCards copy what they are handed, so that the core owns its arrays.
-func surfaceCopies(tb testing.TB, agents []fleetInput, ixs []proto.Interaction) uint64 {
-	tb.Helper()
-	list, cards := coreValues(tb, agents, ixs)
-	const runs = 20
-	runtime.GC()
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	for range runs {
-		keptAgents, keptCards = fleetcount.NewAgents(list), fleetcount.NewCards(cards)
-	}
-	runtime.ReadMemStats(&after)
-	return (after.TotalAlloc - before.TotalAlloc) / runs
 }

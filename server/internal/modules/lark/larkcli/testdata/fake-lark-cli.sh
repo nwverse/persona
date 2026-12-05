@@ -20,6 +20,20 @@ if [ "${1:-}" = "--profile" ]; then
 fi
 
 case "${1:-}" in
+  api)
+    if [ "${2:-}" = GET ] && [ "${3:-}" = /open-apis/bot/v3/info ]; then
+      if [ -n "${LARKCLI_FAKE_BOT_INFO:-}" ]; then
+        printf '%s\n' "$LARKCLI_FAKE_BOT_INFO"
+      else
+        printf '%s\n' '{"ok":true,"data":{"open_id":"ou_example_persona_bot"}}'
+      fi
+      exit 0
+    fi
+    if [ "${2:-}" = GET ] && [ "${3:-}" = /open-apis/im/v1/messages/om_example_request ]; then
+      printf '%s\n' '{"ok":true,"data":{"items":[{"message_id":"om_example_request","chat_id":"oc_example_chat","root_id":"om_example_root"}]}}'
+      exit 0
+    fi
+    ;;
   --version)
     if [ "$scenario" = "old" ]; then
       printf '%s\n' 'lark-cli version 1.0.71'
@@ -101,6 +115,22 @@ JSON
     esac
     ;;
   im)
+    if [ "${2:-}" = +messages-send ] || [ "${2:-}" = +messages-reply ]; then
+      prev=""
+      for arg in "$@"; do
+        if [ "$prev" = "--text" ]; then
+          case "$arg" in
+            @*) printf 'cannot read file "%s"\n' "${arg#@}" >&2; exit 2 ;;
+            -) printf '%s\n' 'cannot read stdin' >&2; exit 2 ;;
+          esac
+        fi
+        prev="$arg"
+      done
+    fi
+    if [ "${2:-}" = +messages-mget ] && [ -n "${LARKCLI_FAKE_ROOT:-}" ]; then
+      cat "$LARKCLI_FAKE_ROOT"
+      exit 0
+    fi
     case "$scenario" in
       timeout) sleep 5; exit 0 ;;
       missing_scope) cat "$base/error_missing_scope.json"; exit 3 ;;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { PERSONA_SERVERS } from "./compatibility";
-import { chatLines, freshWords, humanizeTool, insideFold, isLoopTick, mcpServerName, mergeItems, withoutFolded, parseUserText, pickSubject, segments, openRecap, personaToolVerb, supervisionTool, supervisionVisible, toolChip, toolDisplayName, toolLabel, formatDuration, withSessionTurnError } from "./turns";
+import { chatLines, freshWords, humanizeTool, insideFold, isLoopTick, mcpServerName, mergeItems, withoutFolded, withoutTrailingEmptyResponse, parseUserText, pickSubject, segments, openRecap, personaToolVerb, supervisionTool, supervisionVisible, toolChip, toolDisplayName, toolLabel, formatDuration, withSessionTurnError } from "./turns";
 import type { Item, Session } from "./types";
 
 const u = (seq: number, text: string, extra: Partial<Item> = {}): Item => ({ id: `u${seq}#0`, seq, role: "user", kind: "text", text, ...extra });
@@ -209,6 +209,26 @@ describe("chatLines", () => {
     expect(kinds(chatLines(items, { live: true }))).toEqual(["segment", "segment"]);
   });
 
+  it("keeps a queued five-comment interjection in its existing turn without an empty-response outcome", () => {
+    const quoted = Array.from({ length: 5 }, (_, i) => `> Comment ${i + 1}\n> Selected text:\n> > Synthetic quote ${i + 1}\n> Note: Synthetic note ${i + 1}`).join("\n\n") + "\n\nApply the changes";
+    const items = [u(1, "Review the proposal"), tool(2, "inspect"), res(3, "inspect"), u(4, quoted, { queued: true }), a(5, "Applied the changes")];
+    const lines = chatLines(items);
+    expect(lines).toHaveLength(2);
+    expect(lines.every((line) => line.kind === "segment" && !line.seg.emptyResponse)).toBe(true);
+    const unanswered = chatLines([u(1, quoted), u(2, "A separate request")]);
+    expect(unanswered[0].kind === "segment" && unanswered[0].seg.emptyResponse).toBe(true);
+  });
+
+  it("keeps a steered mid-turn follow-up (queued: true) from splitting a live or settled turn with false emptyResponse", () => {
+    const liveItems = [u(1, "Explain the diagram"), tool(2, "read"), res(3, "read"), u(4, "Add concrete examples", { queued: true })];
+    const liveLines = chatLines(liveItems, { live: true });
+    expect(liveLines.every((line) => line.kind === "segment" && !line.seg.emptyResponse)).toBe(true);
+
+    const settledLines = chatLines([...liveItems, a(5, "Here is the full walkthrough with examples.")]);
+    expect(settledLines).toHaveLength(2);
+    expect(settledLines.every((line) => line.kind === "segment" && !line.seg.emptyResponse)).toBe(true);
+  });
+
   it("keeps an interrupted notice after the exchange", () => {
     const ls = chatLines([u(1, "go"), tool(2, "x"), notice(3, "已中断")]);
     expect(kinds(ls)).toEqual(["segment", "notice"]);
@@ -267,6 +287,21 @@ describe("chatLines", () => {
 
     const settled = chatLines([...firstTurn, ...latestTurn], { statusUnknown: false });
     expect(settled[1].kind === "segment" && settled[1].seg.emptyResponse).toBe(true);
+  });
+
+  it("omits emptyResponse on the latest turn while confirmingEmpty or via withoutTrailingEmptyResponse", () => {
+    const firstTurn = [u(1, "Earlier question"), { id: "t2#0", seq: 2, role: "assistant", kind: "thinking", text: "Hmm" } as Item];
+    const latestTurn = [u(3, "Latest question"), { id: "t4#0", seq: 4, role: "assistant", kind: "thinking", text: "Thinking" } as Item];
+    const confirming = chatLines([...firstTurn, ...latestTurn], { confirmingEmpty: true });
+    expect(confirming).toHaveLength(2);
+    expect(confirming[0].kind === "segment" && confirming[0].seg.emptyResponse).toBe(true);
+    expect(confirming[1].kind === "segment" && confirming[1].seg.emptyResponse).toBeUndefined();
+
+    const settled = chatLines([...firstTurn, ...latestTurn]);
+    expect(settled[1].kind === "segment" && settled[1].seg.emptyResponse).toBe(true);
+    const masked = withoutTrailingEmptyResponse(settled);
+    expect(masked[0].kind === "segment" && masked[0].seg.emptyResponse).toBe(true);
+    expect(masked[1].kind === "segment" && masked[1].seg.emptyResponse).toBeUndefined();
   });
 
   it("omits the empty-response fallback after a silent supervision finish", () => {

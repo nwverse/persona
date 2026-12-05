@@ -40,11 +40,16 @@ func (r a2aRun) lay(params map[string]any) {
 			params[k] = v
 		}
 	}
+	if r.Model != "" {
+		// The tier names this model as concretely as a caller would (applyStartTier): a managed gateway node keeps
+		// an explicit Claude ID instead of replacing it with its non-Claude dispatch fallback (node control.go).
+		params["explicit_model"] = r.Model
+	}
 }
 
 // runs is r in a line, as a tier's is said (ModelTier.runs).
 func (r a2aRun) runs() string {
-	return ModelTier{Launcher: r.Launcher, Model: r.Model, Effort: r.Effort, Speed: r.Speed}.runs()
+	return ModelTier{Launcher: r.Launcher, Model: r.Model, Effort: r.Effort, Speed: r.Speed}.Runs()
 }
 
 // agentStartTier resolves the tier an Agent names when it starts another (a2a_send's new Agent, dispatch_start) as
@@ -77,9 +82,18 @@ func (s *Service) agentStartTier(ctx context.Context, m Device, tier, launcher s
 	if err := s.applyModel(ctx, "agent.new", probe); err != nil {
 		return a2aRun{}, err
 	}
-	_, fit, err := s.fitLauncher(ctx, m, startPick{launcher: launcher, tier: tier}, probe)
+	own := startPick{launcher: launcher, tier: tier}
+	_, fit, err := s.fitLauncher(ctx, m, own, probe)
 	if err != nil {
 		return a2aRun{}, err
+	}
+	// The tier's model as the launcher runs it: a bare family name ("gemini") becomes its model of that family, or is
+	// left out for its own default, or the start is refused here (fitStartModel); the stored run starts with that.
+	if _, bare := bareModelFamily(run.Model); bare {
+		if err := s.fitStartModel(ctx, m, own, fit, probe); err != nil {
+			return a2aRun{}, err
+		}
+		run.Model, _ = probe["model"].(string)
 	}
 	if err := checkStartSpeed(probe, fit, ""); err != nil {
 		return a2aRun{}, err
@@ -126,7 +140,7 @@ func (s *Service) presetsOn(ctx context.Context, machines []Device) map[string]c
 // runs is what preset p runs on, in a line (ModelTier.runs without a permission mode, which Agent-started Agents do
 // not take from a tier).
 func (p workerPreset) runs() string {
-	return ModelTier{Launcher: p.Launcher, Model: p.Model, Effort: p.Effort, Speed: p.Speed}.runs()
+	return ModelTier{Launcher: p.Launcher, Model: p.Model, Effort: p.Effort, Speed: p.Speed}.Runs()
 }
 
 // writePresets puts the presets read for machine under its line in dispatch_read's overview: one line each, with
@@ -152,19 +166,20 @@ func writePresets(b *strings.Builder, read map[string]computerPresets, machine s
 	}
 }
 
-// a2aComputer is one computer a2a_sessions lists with presets: where a2a_send can start an Agent, and the Agent
-// presets it can start there.
+// a2aComputer is one computer a2a_sessions lists with presets: where a2a_send can start an Agent, the Agent
+// presets it can start there, and its projected runnable runtimes/channels/models from launch.ProjectCatalog.
 type a2aComputer struct {
-	Machine string         `json:"machine_id"`
-	Name    string         `json:"name,omitempty"`
-	Online  bool           `json:"online"`
-	Presets []workerPreset `json:"presets,omitempty"`
+	Machine  string                               `json:"machine_id"`
+	Name     string                               `json:"name,omitempty"`
+	Online   bool                                 `json:"online"`
+	Presets  []workerPreset                       `json:"presets,omitempty"`
+	Runtimes []assistantwire.LaunchCatalogRuntime `json:"runtimes,omitempty"`
 	// Unread: the computer is online but its launcher list could not be read this time.
 	Unread bool `json:"presets_unread,omitempty"`
 }
 
 // a2aComputers are the computers an a2a_send launch can go to (machine: only that one), the caller's own included,
-// each with its presets; none while launching is switched off (agents.a2a.launch).
+// each with its presets and projected runnable runtimes; none while launching is switched off (agents.a2a.launch).
 func (s *Service) a2aComputers(ctx context.Context, cfg assistantwire.A2AConfig, machine string) []a2aComputer {
 	out := []a2aComputer{}
 	if !cfg.LaunchAllowed() {
@@ -181,10 +196,19 @@ func (s *Service) a2aComputers(ctx context.Context, cfg assistantwire.A2AConfig,
 		}
 	}
 	read := s.presetsOn(ctx, online)
+	runtimesByMachine := map[string][]assistantwire.LaunchCatalogRuntime{}
+	if len(online) > 0 {
+		for _, mc := range s.launchCatalog(ctx, machine) {
+			runtimesByMachine[string(mc.Machine)] = mc.Runtimes
+		}
+	}
 	for _, d := range listed {
 		c := a2aComputer{Machine: d.ID, Name: d.Name, Online: d.Online || d.Reachable}
 		if r, ok := read[d.ID]; ok {
 			c.Presets, c.Unread = r.presets, r.err != nil
+		}
+		if c.Online {
+			c.Runtimes = runtimesByMachine[d.ID]
 		}
 		out = append(out, c)
 	}

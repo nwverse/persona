@@ -8,6 +8,7 @@ internal/aiwire
 internal/assistantwire
 internal/buswire
 internal/cliwire
+internal/collabwire
 internal/connectorwire
 internal/devicewire
 internal/dialogwire
@@ -26,5 +27,6 @@ internal/recordingwire
 internal/relayproto
 internal/repositorywire
 internal/rpc
+internal/sessionhost
 internal/wireids
 github.com/nwverse/persona/sdk/go/wire

@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
@@ -38,10 +39,12 @@ export struct PushInterceptsSheet {
 
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private supported: boolean = true;
+  @Local private lnModeLoaded: boolean = false;
   @Local private lnModeEnabled: boolean = false;
   @Local private togglingMode: boolean = false;
   @Local private loading: boolean = false;
   @Local private refreshing: boolean = false;
+  @Local private pressedItemId: string = '';
   @Local private failed: boolean = false;
   @Local private failureMessage: string = '';
   @Local private groups: PushInterceptGroups = { p1: [], p2: [], total: 0 };
@@ -56,6 +59,7 @@ export struct PushInterceptsSheet {
   aboutToAppear(): void {
     this.mounted = true;
     this.togglingMode = false;
+    this.lnModeLoaded = false;
     this.lastScope = this.model.scope();
     void this.refreshAll();
     this.scheduleAutoRefresh();
@@ -75,6 +79,7 @@ export struct PushInterceptsSheet {
     this.togglingMode = false;
     if (scope !== this.lastScope) {
       this.lastScope = scope;
+      this.lnModeLoaded = false;
       this.groups = { p1: [], p2: [], total: 0 };
       this.failed = false;
       this.failureMessage = '';
@@ -104,6 +109,7 @@ export struct PushInterceptsSheet {
     if (!owner.connected && !owner.demo) {
       this.loading = false;
       this.refreshing = false;
+      this.lnModeLoaded = false;
       this.failed = true;
       this.failureMessage = tr('offline');
       return;
@@ -114,12 +120,15 @@ export struct PushInterceptsSheet {
     this.loading = true;
     this.failed = false;
     this.failureMessage = '';
+    let modeRead = false;
     try {
       const modeRes = await owner.repo().call(pushLnModePath());
       if (!current()) return;
       this.supported = true;
       const enabled = parseLnModeResponse(modeRes);
       this.lnModeEnabled = enabled;
+      this.lnModeLoaded = true;
+      modeRead = true;
       if (!enabled) {
         this.groups = { p1: [], p2: [], total: 0 };
         return;
@@ -130,8 +139,11 @@ export struct PushInterceptsSheet {
       this.groups = groupPushIntercepts(parsed, Date.now());
     } catch (err) {
       if (!current()) return;
+      if (!modeRead) {
+        this.lnModeLoaded = false;
+      }
       const status = err instanceof HttpFailure ? err.status : 0;
-      if (status === 404 || status === 405) {
+      if (!modeRead && (status === 404 || status === 405)) {
         this.supported = false;
         this.lnModeEnabled = false;
         this.groups = { p1: [], p2: [], total: 0 };
@@ -149,7 +161,7 @@ export struct PushInterceptsSheet {
 
   private async toggleLnMode(nextEnabled: boolean): Promise<void> {
     const owner = this.model;
-    if (this.togglingMode || nextEnabled === this.lnModeEnabled) return;
+    if (!this.lnModeLoaded || this.togglingMode || nextEnabled === this.lnModeEnabled) return;
     if (!owner.connected && !owner.demo) {
       toastCenter.error(tr('offline'));
       return;
@@ -231,20 +243,37 @@ export struct PushInterceptsSheet {
     }
   }
 
-  @Builder interceptRow(item: PushInterceptItem) {
+  private cardRim(): ResourceColor {
+    return this.env.dark ? (Colors.styleEdge || Colors.hairlineGlass) : PhoneStyle.cardBorder(this.env.dark);
+  }
+
+  @Builder interceptRow(item: PushInterceptItem, isP1: boolean = true) {
     Column({ space: Tokens.spaceXs }) {
       Row({ space: Tokens.spaceS }) {
+        Circle()
+          .width(7)
+          .height(7)
+          .fill(isP1 ? Colors.needsMark : Colors.secondary)
+          .margin({ top: 7 })
+          .flexShrink(0)
+          .accessibilityLevel('no')
+
         Column({ space: Tokens.spaceXxs }) {
           Text(item.summaries[0] || tr('push_intercepts_no_summary'))
-            .fontSize(Tokens.typeSecondary)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.ink)
             .maxLines(3)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
           ForEach(item.summaries.slice(1), (extra: string) => {
             Text(extra)
-              .fontSize(Tokens.typeCaption)
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
               .fontColor(Colors.secondary)
               .maxLines(2)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -254,23 +283,27 @@ export struct PushInterceptsSheet {
               .filter((part: string) => !!part)
               .join(' · ')
           )
-            .fontSize(Tokens.typeCaption)
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
             .fontColor(Colors.secondary)
             .maxLines(2)
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
 
-        Column({ space: Tokens.spaceXs }) {
-          Text(formatInterceptTime(item.timestampMs))
-            .fontSize(Tokens.typeCaption)
-            .fontFeature('tnum 1')
-            .fontColor(Colors.secondary)
-          if (this.destinationFor(item)) {
-            SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
-          }
+        Text(formatInterceptTime(item.timestampMs))
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontFeature(Tokens.tabularNumerals)
+          .fontColor(Colors.secondary)
+          .maxLines(1)
+          .flexShrink(0)
+        if (this.destinationFor(item)) {
+          SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary]).margin({ top: 3 }).flexShrink(0)
         }
-        .alignItems(HorizontalAlign.End)
       }
       .width('100%')
       .constraintSize({ minHeight: Tokens.controlBar })
@@ -278,14 +311,20 @@ export struct PushInterceptsSheet {
     }
     .width('100%')
     .padding(Tokens.spaceL)
-    .backgroundColor(Colors.sheetCard)
+    .backgroundColor(this.pressedItemId === item.id ? Colors.pressOverlay : Colors.sheetCard)
     .borderRadius(PhoneStyle.cardRadius)
     .border({
       width: PhoneStyle.surfaceEdgeWidth(0.5),
-      color: PhoneStyle.cardBorder(this.env.dark),
+      color: this.cardRim(),
       radius: PhoneStyle.cardRadius
     })
     .shadow(PhoneStyle.cardElevation(this.env.dark))
+    .onTouch((event: TouchEvent) => {
+      if (event.type === TouchType.Down) this.pressedItemId = item.id;
+      else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        if (this.pressedItemId === item.id) this.pressedItemId = '';
+      }
+    })
     .onClick(() => {
       const dest = this.destinationFor(item);
       if (dest) this.openDestination(dest);
@@ -297,7 +336,7 @@ export struct PushInterceptsSheet {
     Column({ space: 0 }) {
       PersonaSheetHeader({
         title: tr('push_intercepts_title'),
-        subtitle: this.groups.total > 0 ? String(this.groups.total) : '',
+        subtitle: this.groups.total > 0 ? tr('push_intercepts_count_held').replace('{count}', String(this.groups.total)) : '',
         closeIdentity: 'push.intercepts.close',
         trailingLabel: this.supported ? tr('refresh') : '',
         trailingIdentity: 'push.intercepts.refresh',
@@ -317,13 +356,19 @@ export struct PushInterceptsSheet {
           .backgroundColor(Colors.control)
 
           Text(tr('push_intercepts_unsupported_title'))
-            .fontSize(Tokens.typeHeading)
+            .fontSize(Tokens.typeSize('navTitle', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('navTitle'))
+            .maxFontScale(Tokens.typeMaxScale('navTitle'))
+            .lineHeight(Tokens.typeLineHeightVp('navTitle', this.env.fontScale, this.env.isCompactSlab))
             .fontWeight(600)
             .fontColor(Colors.ink)
             .textAlign(TextAlign.Center)
 
           Text(tr('push_intercepts_unsupported_message'))
-            .fontSize(Tokens.typeSecondary)
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
             .fontColor(Colors.secondary)
             .textAlign(TextAlign.Center)
             .constraintSize({ maxWidth: 320 })
@@ -343,21 +388,30 @@ export struct PushInterceptsSheet {
                 Row({ space: Tokens.spaceM }) {
                   Column({ space: Tokens.spaceXxs }) {
                     Text(tr('push_ln_mode_title'))
-                      .fontSize(Tokens.typeBody)
+                      .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('bodyUi'))
+                      .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                      .lineHeight(Tokens.typeLineHeightVp('bodyUi', this.env.fontScale, this.env.isCompactSlab))
                       .fontWeight(FontWeight.Medium)
                       .fontColor(Colors.ink)
                     Text(tr('push_ln_mode_subtitle'))
-                      .fontSize(Tokens.typeCaption)
+                      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
                       .fontColor(Colors.secondary)
                   }
                   .layoutWeight(1)
                   .alignItems(HorizontalAlign.Start)
 
-                  Toggle({ type: ToggleType.Switch, isOn: this.lnModeEnabled })
-                    .selectedColor(Colors.action)
-                    .enabled(!this.togglingMode)
-                    .onChange((val: boolean) => { void this.toggleLnMode(val); })
-                    .id('push.ln_mode.toggle')
+                  if (this.lnModeLoaded) {
+                    Toggle({ type: ToggleType.Switch, isOn: this.lnModeEnabled })
+                      .selectedColor(Colors.action)
+                      .enabled(!this.togglingMode)
+                      .accessibilityText(tr('push_ln_mode_title'))
+                      .onChange((val: boolean) => { Haptics.selection(); void this.toggleLnMode(val); })
+                      .id('push.ln_mode.toggle')
+                  }
                 }
                 .width('100%')
                 .constraintSize({ minHeight: Tokens.controlTouch })
@@ -368,38 +422,71 @@ export struct PushInterceptsSheet {
               .borderRadius(PhoneStyle.cardRadius)
               .border({
                 width: PhoneStyle.surfaceEdgeWidth(0.5),
-                color: PhoneStyle.cardBorder(this.env.dark),
+                color: this.cardRim(),
                 radius: PhoneStyle.cardRadius
               })
               .shadow(PhoneStyle.cardElevation(this.env.dark))
 
               if (this.failed) {
-                Row({ space: Tokens.spaceS }) {
+                Flex({
+                  wrap: FlexWrap.Wrap,
+                  alignItems: ItemAlign.Center,
+                  alignContent: FlexAlign.Center,
+                  space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXs) }
+                }) {
                   Text(this.failureMessage || tr('push_intercepts_failed'))
-                    .fontSize(Tokens.typeCaption)
+                    .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
+                    .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
                     .fontColor(Colors.danger)
-                    .layoutWeight(1)
+                    .flexGrow(1)
+                    .flexShrink(1)
                   Button(tr('retry'), { type: ButtonType.Normal })
                     .buttonStyle(ButtonStyleMode.TEXTUAL)
                     .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
+                    .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                    .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
                     .fontColor(Colors.link)
-                    .onClick(() => { void this.refreshAll(); })
+                    .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlBar))
+                    .onClick(() => { Haptics.tap(); void this.refreshAll(); })
                     .id('push.intercepts.retry')
                 }
                 .width('100%')
                 .padding(Tokens.spaceM)
                 .backgroundColor(Colors.dangerWash)
                 .borderRadius(PhoneStyle.cardRadius)
+                .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.danger, radius: PhoneStyle.cardRadius })
                 .id('push.intercepts.error')
               }
 
-              if (!this.lnModeEnabled) {
-                Text(tr('push_ln_mode_off_note'))
-                  .fontSize(Tokens.typeSecondary)
-                  .fontColor(Colors.secondary)
-                  .width('100%')
-                  .padding(Tokens.spaceM)
-                  .id('push.intercepts.disabled')
+              if (this.lnModeLoaded && !this.lnModeEnabled) {
+                Row({ space: Tokens.spaceM }) {
+                  SymbolGlyph($r('sys.symbol.bell'))
+                    .fontSize('18vp')
+                    .fontColor([Colors.secondary])
+                    .flexShrink(0)
+                  Text(tr('push_ln_mode_off_note'))
+                    .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('secondary'))
+                    .maxFontScale(Tokens.typeMaxScale('secondary'))
+                    .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
+                    .fontColor(Colors.secondary)
+                    .layoutWeight(1)
+                }
+                .width('100%')
+                .padding(Tokens.spaceL)
+                .alignItems(VerticalAlign.Top)
+                .backgroundColor(Colors.sheetCard)
+                .borderRadius(PhoneStyle.cardRadius)
+                .border({
+                  width: PhoneStyle.surfaceEdgeWidth(0.5),
+                  color: this.cardRim(),
+                  radius: PhoneStyle.cardRadius
+                })
+                .shadow(PhoneStyle.cardElevation(this.env.dark))
+                .id('push.intercepts.disabled')
               } else if (this.loading && this.groups.total === 0) {
                 Row() {
                   LoadingProgress().width(28).height(28).color(Colors.link)
@@ -412,7 +499,10 @@ export struct PushInterceptsSheet {
                 Column({ space: Tokens.spaceS }) {
                   SymbolGlyph($r('sys.symbol.bell_slash')).fontSize('26vp').fontColor([Colors.secondary])
                   Text(tr('push_intercepts_empty'))
-                    .fontSize(Tokens.typeSecondary)
+                    .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('secondary'))
+                    .maxFontScale(Tokens.typeMaxScale('secondary'))
+                    .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
                     .fontColor(Colors.secondary)
                     .textAlign(TextAlign.Center)
                 }
@@ -423,12 +513,20 @@ export struct PushInterceptsSheet {
               } else {
                 if (this.groups.p1.length > 0) {
                   Column({ space: Tokens.spaceS }) {
-                    PersonaSectionLabel({
-                      text: tr('push_intercepts_p1_header'),
-                      trailing: String(this.groups.p1.length)
-                    })
+                    Row({ space: Tokens.spaceS }) {
+                      PersonaSectionLabel({
+                        text: tr('push_intercepts_p1_header')
+                      }).layoutWeight(1)
+                      PersonaStatusPill({
+                        tone: 'needs',
+                        label: 'P1 · ' + String(this.groups.p1.length),
+                        showDot: true
+                      })
+                    }
+                    .width('100%')
+                    .alignItems(VerticalAlign.Center)
                     ForEach(this.groups.p1, (item: PushInterceptItem) => {
-                      this.interceptRow(item)
+                      this.interceptRow(item, true)
                     }, (item: PushInterceptItem) => item.id)
                   }
                   .width('100%')
@@ -439,9 +537,13 @@ export struct PushInterceptsSheet {
                     Button({ type: ButtonType.Normal }) {
                       Row({ space: Tokens.spaceS }) {
                         PersonaSectionLabel({
-                          text: tr('push_intercepts_p2_header'),
-                          trailing: String(this.groups.p2.length)
+                          text: tr('push_intercepts_p2_header')
                         }).layoutWeight(1)
+                        PersonaStatusPill({
+                          tone: 'neutral',
+                          label: 'P2 · ' + String(this.groups.p2.length),
+                          showDot: true
+                        })
                         SymbolGlyph(this.p2Open ? Symbols.down : Symbols.expand)
                           .fontSize('12vp')
                           .fontColor([Colors.secondary])
@@ -450,8 +552,10 @@ export struct PushInterceptsSheet {
                       .constraintSize({ minHeight: Tokens.controlBar })
                     }
                     .width('100%')
+                    .constraintSize({ minHeight: Tokens.controlBar })
                     .padding(0)
                     .backgroundColor(Color.Transparent)
+                    .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlBar))
                     .onClick(() => {
                       Haptics.selection();
                       this.p2Open = !this.p2Open;
@@ -460,7 +564,7 @@ export struct PushInterceptsSheet {
 
                     if (this.p2Open) {
                       ForEach(this.groups.p2, (item: PushInterceptItem) => {
-                        this.interceptRow(item)
+                        this.interceptRow(item, false)
                       }, (item: PushInterceptItem) => item.id)
                     }
                   }

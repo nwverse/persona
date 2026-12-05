@@ -5,18 +5,41 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import { initI18n } from "../i18n";
+import { initI18n, t } from "../i18n";
 import { chooseManager } from "../lib/manager-choice";
 import { onDraftEvent, type DraftEvent } from "../lib/drafts";
+import { openFirstScreenGateForRoute } from "../lib/first-screen-gate";
+import { closePanel } from "../lib/panel";
 import { timelinePosition } from "../lib/usage-popover";
 import { createUsageAliasStore, resetUsageTimelineOpen, resetUsageViewMode, USAGE_TIMELINE_OPEN_KEY, USAGE_VIEW_MODE_KEY } from "../lib/usage-popover-model";
-import { PINNED_USAGE_ACCOUNTS_KEY, remainingTone, resetPinnedUsageAccounts, usageWindowPinId, type UsageAccount } from "../lib/usage-windows";
+import { PINNED_USAGE_ACCOUNTS_KEY, remainingTone, resetPinnedUsageAccounts, usageWindowPinId, type UsageAccount, type UnconnectedProvider } from "../lib/usage-windows";
+import { SidePanel } from "./SidePanel";
 import { UsageBars } from "./UsageBars";
-import { compactResetText, computeUsagePopoverLayout, packedColumnHeight, POPOVER_HYSTERESIS_PX, providerHue, UsagePopover, visibleTimelineTickHours } from "./UsagePopover";
+import { compactResetText, computeUsagePopoverLayout, packedColumnHeight, POPOVER_HYSTERESIS_PX, providerHue, UsagePanel, UsagePopover, visibleTimelineTickHours } from "./UsagePopover";
 import { unconnectedUsageProviders } from "./UsageUnconnected";
+
+function UsageShell({ accounts, unconnected, now = NOW }: { accounts: UsageAccount[]; unconnected?: readonly UnconnectedProvider[]; now?: number }) {
+  return (
+    <>
+      <UsageBars accounts={accounts} unconnected={unconnected} now={now} />
+      <SidePanel
+        deps={{
+          renderPanel: (panel, { onClose }) =>
+            panel.kind === "usage" ? <UsagePanel accounts={accounts} unconnected={unconnected} now={now} onClose={onClose} /> : null,
+        }}
+      />
+    </>
+  );
+}
 
 const NOW = new Date(2026, 10, 5, 10, 0, 0).getTime();
 const H = 3600_000;
+// viewport.ts caches the first MediaQueryList returned for each query; share one mutable handle across tests.
+const narrowMedia = { matches: false, media: "(max-width: 1023px)", addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} };
+const stubNarrowMatchMedia = (matches: boolean) => {
+  narrowMedia.matches = matches;
+  vi.stubGlobal("matchMedia", (q: string) => (q === narrowMedia.media ? narrowMedia : { ...narrowMedia, matches: false, media: q }));
+};
 const iso = (ms: number) => new Date(NOW + ms).toISOString();
 const balanceAccount = (id: string, amount: string, o: Partial<UsageAccount> = {}): UsageAccount => ({
   id,
@@ -45,21 +68,26 @@ describe("the sidebar's usage strip", () => {
     // all samples older than three days
     expect(renderToStaticMarkup(<UsageBars accounts={[account("a", 10, 10, { sampled_at: iso(-80 * H) })]} now={NOW} />)).toBe("");
   });
-  it("shows the two lowest-headroom accounts with remaining width, remainingTone color, and explicit remaining prefix", () => {
+  it("shows the two lowest-headroom accounts as single-row circular progress rings with remainingTone color and localized tooltips", () => {
     // a: r=80 (green), b: r=15 (orange), c: r=40 (green), d: r=98 used -> r=2 (red)
     const html = renderToStaticMarkup(<UsageBars accounts={[account("a", 10, 20), account("b", 85, 30), account("c", 50, 60), account("d", 98, 10)]} now={NOW} />);
     expect(html.match(/role="progressbar"/g)).toHaveLength(2);
+    expect(html.match(/data-usage-ring="true"/g)).toHaveLength(2);
     expect(html).toContain("账号 d");
     expect(html).toContain("账号 b");
     expect(html).not.toContain("账号 a");
     expect(html).not.toContain("账号 c");
     expect(html).toContain("剩 2%");
     expect(html).toContain("剩 15%");
-    expect(html).toMatch(/bg-red[^>]*style="width:2%/);
-    expect(html).toMatch(/bg-orange[^>]*style="width:15%/);
+    expect(html).toContain(">2%<");
+    expect(html).toContain(">15%<");
+    expect(html).toMatch(/aria-valuenow="2"[^>]*data-tone="red"/);
+    expect(html).toMatch(/aria-valuenow="15"[^>]*data-tone="orange"/);
+    expect(html).toContain("text-red");
+    expect(html).toContain("text-orange");
     expect(html).toContain('aria-expanded="false"');
   });
-  it("ranks protected accounts by headroom h = r - R and localizes collapsed remaining prefixes across zh-Hans, en, ja", async () => {
+  it("ranks protected accounts by headroom h = r - R and localizes collapsed remaining tooltips across zh-Hans, en, ja", async () => {
     const prot = account("prot", 70, 20, { name: "Protected seat" });
     prot.windows[0].protect_percent = 80; // r=30, R=20, h=10 -> orange
     const low = account("low", 85, 10, { name: "Raw low" }); // r=15, R=0, h=15 -> orange
@@ -78,7 +106,7 @@ describe("the sidebar's usage strip", () => {
         expect(html.indexOf("Protected seat")).toBeLessThan(html.indexOf("Raw low"));
         expect(html).toContain(wantProt);
         expect(html).toContain(wantLow);
-        expect(html).toMatch(/bg-orange[^>]*style="width:30%/);
+        expect(html).toMatch(/aria-valuenow="30"[^>]*data-tone="orange"/);
       } finally {
         await initI18n("zh-Hans");
       }
@@ -112,7 +140,7 @@ describe("the sidebar's usage strip", () => {
     expect(html).toContain("Antigravity");
     expect(html).toContain("剩 62%");
     expect(html).not.toContain("剩 0%");
-    expect(html).toMatch(/bg-green[^>]*style="width:62%/);
+    expect(html).toMatch(/aria-valuenow="62"[^>]*data-tone="green"/);
 
     const allDepleted: UsageAccount = {
       ...multiPool,
@@ -124,33 +152,46 @@ describe("the sidebar's usage strip", () => {
     };
     const depletedHtml = renderToStaticMarkup(<UsageBars accounts={[allDepleted]} now={NOW} />);
     expect(depletedHtml).toContain("剩 0%");
-    expect(depletedHtml).toMatch(/bg-red[^>]*style="width:0%/);
+    expect(depletedHtml).toMatch(/aria-valuenow="0"[^>]*data-tone="red"/);
+    expect(depletedHtml).toContain("conic-gradient(currentColor 0%");
   });
-  it("opens a portaled popover on intent, keeps it open on inside clicks, and plays the close transition before unmounting", async () => {
+  it("opens the sidebar-flush usage popover on click, keeps it open on inside clicks, and closes on outside click or toggle", async () => {
     const host = document.createElement("div");
     document.body.appendChild(host);
     const root = createRoot(host);
     try {
       await act(async () => root.render(<UsageBars accounts={[account("a", 10, 20, { problem: "unreachable" })]} now={NOW} />));
-      expect(document.querySelector("[role=dialog]")).toBeNull();
-      await act(async () => host.querySelector<HTMLButtonElement>("[data-usage-bars] > button")!.click());
-      await vi.waitFor(() => expect(document.querySelector("[role=dialog]")?.textContent).toContain("5h"));
-      const dialog = document.querySelector<HTMLElement>("[role=dialog]")!;
-      expect(dialog.parentElement).toBe(document.body);
-      expect(dialog.getAttribute("data-state")).toBe("open");
-      expect(dialog.textContent).toContain("暂时无法连接网关，当前显示的是上次获取的数据。");
+      const trigger = host.querySelector<HTMLButtonElement>("[data-usage-bars] > button")!;
+      expect(document.querySelector('[data-usage-popover="open"]')).toBeNull();
+      expect(trigger.getAttribute("aria-expanded")).toBe("false");
 
-      // Clicking inside the portaled dialog must not dismiss it
+      await act(async () => trigger.click());
+      await vi.waitFor(() => expect(document.querySelector('[data-usage-popover="open"]')?.textContent).toContain("5h"));
+      const popover = document.querySelector<HTMLElement>('[data-usage-popover="open"]')!;
+      expect(popover.getAttribute("data-fit-anchor")).toBe("true");
+      expect(popover.getAttribute("data-cols")).toBe("1");
+      expect(trigger.getAttribute("aria-expanded")).toBe("true");
+      expect(popover.textContent).toContain("暂时无法连接网关，当前显示的是上次获取的数据。");
+
+      // Clicking inside the popover must not dismiss it
       await act(async () => {
-        dialog.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+        popover.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
       });
-      expect(document.querySelector<HTMLElement>("[role=dialog]")?.getAttribute("data-state")).toBe("open");
+      expect(document.querySelector('[data-usage-popover="open"]')).not.toBeNull();
 
-      // Toggling the trigger starts the 160ms closing animation and unmounts once animation finishes
-      await act(async () => host.querySelector<HTMLButtonElement>("[data-usage-bars] > button")!.click());
-      const closing = document.querySelector<HTMLElement>("[data-usage-popover]");
-      expect(closing?.getAttribute("data-state")).toBe("closing");
-      await vi.waitFor(() => expect(document.querySelector("[role=dialog]")).toBeNull(), { timeout: 500 });
+      // Clicking outside the popover closes it
+      await act(async () => {
+        document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      });
+      expect(document.querySelector('[data-usage-popover="open"]')).toBeNull();
+      expect(trigger.getAttribute("aria-expanded")).toBe("false");
+
+      // Reopening and toggling the trigger closes it again
+      await act(async () => trigger.click());
+      await vi.waitFor(() => expect(document.querySelector('[data-usage-popover="open"]')).not.toBeNull());
+      await act(async () => trigger.click());
+      expect(document.querySelector('[data-usage-popover="open"]')).toBeNull();
+      expect(trigger.getAttribute("aria-expanded")).toBe("false");
     } finally {
       await act(async () => root.unmount());
       host.remove();
@@ -455,11 +496,17 @@ describe("where the numbers came from (#2595)", () => {
       { id: "agy", title: "Antigravity", agent: "agy" },
     ]);
 
+    // When live quota accounts exist, the compact sidebar strip stays clean and omits unconnected rows (#19348);
+    // unconnected rows only appear in the sidebar strip when there are no live accounts at all.
     const strip = renderToStaticMarkup(<UsageBars accounts={live} unconnected={unconnected} now={NOW} />);
     expect(strip).toContain("Codex Pro");
-    expect(strip).toContain("Claude Code");
-    expect(strip).toContain("Antigravity");
-    expect(strip).toContain("未接入额度数据");
+    expect(strip).not.toContain("Claude Code");
+    expect(strip).not.toContain("未接入额度数据");
+
+    const unconnectedOnlyStrip = renderToStaticMarkup(<UsageBars accounts={[]} unconnected={unconnected} now={NOW} />);
+    expect(unconnectedOnlyStrip).toContain("Claude Code");
+    expect(unconnectedOnlyStrip).toContain("Antigravity");
+    expect(unconnectedOnlyStrip).toContain("未接入额度数据");
 
     const host = document.createElement("div");
     document.body.appendChild(host);
@@ -469,6 +516,12 @@ describe("where the numbers came from (#2595)", () => {
     let closed = false;
     try {
       act(() => root.render(<UsagePopover accounts={live} unconnected={unconnected} now={NOW} onClose={() => { closed = true; }} />));
+      const toggle = host.querySelector<HTMLButtonElement>("[data-usage-unconnected-toggle]")!;
+      expect(toggle).not.toBeNull();
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(host.querySelector("[data-usage-connect=claude]")).toBeNull();
+      act(() => toggle.click());
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
       expect(host.textContent).toContain("让助手接入");
       act(() => host.querySelector<HTMLButtonElement>("[data-usage-connect=claude]")!.click());
       expect(closed).toBe(true);
@@ -497,22 +550,22 @@ describe("user-selected pinned usage accounts (#12418)", () => {
   ];
   const sampleUnconnected = [{ id: "kimi", title: "Kimi", agent: "claude" }];
 
-  it("pins and unpins accounts from the popover, persists to localStorage, and resets to automatic", async () => {
+  it("pins and unpins accounts from the usage panel, persists to localStorage, and resets to automatic", async () => {
     const host = document.createElement("div");
     document.body.appendChild(host);
     const root = createRoot(host);
     try {
-      await act(async () => root.render(<UsageBars accounts={sampleAccounts()} unconnected={sampleUnconnected} now={NOW} />));
+      await act(async () => root.render(<UsageShell accounts={sampleAccounts()} unconnected={sampleUnconnected} />));
       const stripBtn = () => host.querySelector<HTMLButtonElement>("[data-usage-bars] > button")!;
 
-      // Default: lowest-headroom 2 window accounts (Codex Pro, Claude Max) + DeepSeek balance + unconnected row
+      // Default: lowest-headroom 2 window accounts (Codex Pro, Claude Max) + DeepSeek balance; unconnected stays in panel
       expect(stripBtn().textContent).toContain("Codex Pro");
       expect(stripBtn().textContent).toContain("Claude Max");
       expect(stripBtn().textContent).not.toContain("Antigravity");
       expect(stripBtn().textContent).toContain("CNY 12.34");
-      expect(stripBtn().textContent).toContain("Kimi");
+      expect(stripBtn().textContent).not.toContain("Kimi");
 
-      // Open portaled popover: all 4 accounts listed, none pinned, no reset bar
+      // Open side panel: all 4 accounts listed, none pinned, no reset bar
       await act(async () => stripBtn().click());
       await vi.waitFor(() => expect(document.querySelector("[data-usage-pin=agy]")).not.toBeNull());
       expect(document.querySelector("[data-usage-reset-pins]")).toBeNull();
@@ -527,8 +580,12 @@ describe("user-selected pinned usage accounts (#12418)", () => {
       expect(stripBtn().textContent).toContain("Antigravity");
       expect(stripBtn().textContent).not.toContain("Codex Pro");
       expect(stripBtn().textContent).not.toContain("Claude Max");
-      expect(stripBtn().textContent).toContain("Kimi");
+      expect(stripBtn().textContent).not.toContain("Kimi");
       expect(document.querySelectorAll("[data-usage-pin]")).toHaveLength(4);
+      const unconnectedToggle = document.querySelector<HTMLButtonElement>("[data-usage-unconnected-toggle]")!;
+      expect(unconnectedToggle).not.toBeNull();
+      expect(unconnectedToggle.getAttribute("aria-expanded")).toBe("false");
+      await act(async () => unconnectedToggle.click());
       expect(document.querySelectorAll("[data-usage-connect]")).toHaveLength(1);
 
       // Also pin Codex Pro and DeepSeek balance
@@ -556,6 +613,7 @@ describe("user-selected pinned usage accounts (#12418)", () => {
       expect(stripBtn().textContent).toContain("CNY 12.34");
       expect(stripBtn().textContent).not.toContain("Antigravity");
     } finally {
+      await act(async () => closePanel());
       await act(async () => root.unmount());
       host.remove();
     }
@@ -630,10 +688,10 @@ describe("user-selected pinned usage accounts (#12418)", () => {
     document.body.appendChild(host);
     const root = createRoot(host);
     try {
-      await act(async () => root.render(<UsageBars accounts={accountsWithAgy()} now={NOW} />));
+      await act(async () => root.render(<UsageShell accounts={accountsWithAgy()} />));
       const stripBtn = () => host.querySelector<HTMLButtonElement>("[data-usage-bars] > button")!;
 
-      // Open popover: every UsageWindow row has a pin button alongside account pin buttons
+      // Open usage panel: every UsageWindow row has a pin button alongside account pin buttons
       await act(async () => stripBtn().click());
       await vi.waitFor(() => expect(document.querySelector(`[data-usage-pin-window="${gemini7dPin}"]`)).not.toBeNull());
       expect(document.querySelectorAll("[data-usage-pin]")).toHaveLength(3);
@@ -648,12 +706,13 @@ describe("user-selected pinned usage accounts (#12418)", () => {
       expect(stripBtn().querySelectorAll('[role="progressbar"]')).toHaveLength(1);
       expect(stripBtn().textContent).toContain("Antigravity · Gemini Models");
       expect(stripBtn().textContent).toContain("7d");
-      expect(stripBtn().textContent).toContain("剩 75%");
+      expect(stripBtn().textContent).toContain("75%");
       expect(stripBtn().textContent).not.toContain("12%");
       expect(stripBtn().querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("75");
       expect(stripBtn().querySelector('[role="progressbar"]')?.getAttribute("aria-label")).toContain("Antigravity · Gemini Models 7d");
       expect(stripBtn().querySelector('[role="progressbar"]')?.getAttribute("aria-label")).toContain("剩余 75%");
       expect(stripBtn().querySelector(`[data-usage-window="${gemini7dPin}"]`)?.getAttribute("title")).toContain("MacBook");
+      expect(stripBtn().querySelector(`[data-usage-window="${gemini7dPin}"]`)?.getAttribute("title")).toContain("剩 75%");
 
       // Also pin DeepSeek balance and Codex Pro 7d (30% used -> 70% remaining): exact pinned order is preserved
       await act(async () => document.querySelector<HTMLButtonElement>('[data-usage-pin="ds"]')!.click());
@@ -663,7 +722,7 @@ describe("user-selected pinned usage accounts (#12418)", () => {
       expect(stripText.indexOf("Antigravity · Gemini Models")).toBeLessThan(stripText.indexOf("CNY 12.34"));
       expect(stripText.indexOf("CNY 12.34")).toBeLessThan(stripText.indexOf("Codex Pro"));
       expect(stripBtn().querySelectorAll('[role="progressbar"]')).toHaveLength(2);
-      expect(stripBtn().textContent).toContain("剩 70%");
+      expect(stripBtn().textContent).toContain("70%");
       expect(stripBtn().textContent).not.toContain("15%");
 
       // If Gemini Models 7d disappears from live data, surviving pins stay rendered; popover counts 2 live items
@@ -672,7 +731,7 @@ describe("user-selected pinned usage accounts (#12418)", () => {
         { ...agyAccount(), windows: [agy.windows[0], agy.windows[2]] },
         balanceAccount("ds", "12.34"),
       ];
-      await act(async () => root.render(<UsageBars accounts={withoutGemini7d} now={NOW} />));
+      await act(async () => root.render(<UsageShell accounts={withoutGemini7d} />));
       expect(stripBtn().textContent).not.toContain("Gemini Models");
       expect(stripBtn().textContent).toContain("CNY 12.34");
       expect(stripBtn().textContent).toContain("Codex Pro");
@@ -685,8 +744,8 @@ describe("user-selected pinned usage accounts (#12418)", () => {
       await act(async () => document.querySelector<HTMLButtonElement>(`[data-usage-pin-window="${codex7dPin}"]`)!.click());
       expect(localStorage.getItem(PINNED_USAGE_ACCOUNTS_KEY)).toBe(JSON.stringify([gemini7dPin]));
       expect(document.querySelector("[data-usage-pinned-bar]")?.textContent).toContain("固定项暂不可用");
-      expect(stripBtn().textContent).toContain("Codex Pro剩 15%");
-      expect(stripBtn().textContent).toContain("Antigravity剩 88%");
+      expect(stripBtn().textContent).toContain("Codex Pro15%");
+      expect(stripBtn().textContent).toContain("Antigravity88%");
       expect(stripBtn().textContent).not.toContain("Gemini Models");
 
       // Reset to automatic clears stored pins
@@ -694,6 +753,7 @@ describe("user-selected pinned usage accounts (#12418)", () => {
       expect(localStorage.getItem(PINNED_USAGE_ACCOUNTS_KEY)).toBeNull();
       expect(document.querySelector("[data-usage-pinned-bar]")).toBeNull();
     } finally {
+      await act(async () => closePanel());
       await act(async () => root.unmount());
       host.remove();
     }
@@ -714,7 +774,7 @@ describe("user-selected pinned usage accounts (#12418)", () => {
     try {
       const live = sampleAccounts();
       const agy7dPin = usageWindowPinId("agy", live[2].windows[1]);
-      await act(async () => root.render(<UsageBars accounts={live} now={NOW} />));
+      await act(async () => root.render(<UsageShell accounts={live} />));
       const stripBtn = () => host.querySelector<HTMLButtonElement>("[data-usage-bars] > button")!;
       expect(stripBtn().textContent).toContain("Codex Pro");
 
@@ -724,7 +784,8 @@ describe("user-selected pinned usage accounts (#12418)", () => {
       // Pin agy 7d (20% used -> 80% remaining) despite setItem throwing: UI updates and stays updated across further toggles
       await act(async () => document.querySelector<HTMLButtonElement>(`[data-usage-pin-window="${agy7dPin}"]`)!.click());
       expect(stripBtn().textContent).toContain("Antigravity");
-      expect(stripBtn().textContent).toContain("剩 80%");
+      expect(stripBtn().textContent).toContain("80%");
+      expect(stripBtn().querySelector(`[data-usage-window="${agy7dPin}"]`)?.getAttribute("title")).toContain("剩 80%");
 
       // Unpin codex: only agy 7d remains instead of reverting to stored '["codex"]'
       await act(async () => document.querySelector<HTMLButtonElement>('[data-usage-pin="codex"]')!.click());
@@ -737,6 +798,7 @@ describe("user-selected pinned usage accounts (#12418)", () => {
       expect(stripBtn().textContent).toContain("Codex Pro");
       expect(stripBtn().textContent).toContain("Claude Max");
     } finally {
+      await act(async () => closePanel());
       setSpy.mockRestore();
       removeSpy.mockRestore();
       await act(async () => root.unmount());
@@ -928,8 +990,7 @@ describe("provider cards and single unified reset timeline (V2)", () => {
 
       const card = host.querySelector('[data-usage-provider="claude"]')!;
       expect(card.classList.contains("@container")).toBe(true);
-      const dot = card.querySelector<HTMLElement>('[data-provider-dot="claude"]')!;
-      expect(dot.style.background).toBe("var(--hue-orange)");
+      expect(card.querySelector('[data-agent-mark="claude"]')).not.toBeNull();
       expect(providerHue("claude")).toBe("var(--hue-orange)");
       expect(providerHue("codex")).toBe("var(--hue-green)");
       expect(providerHue("agy")).toBe("var(--hue-blue)");
@@ -1058,7 +1119,7 @@ describe("provider cards and single unified reset timeline (V2)", () => {
     const host = document.createElement("div");
     host.innerHTML = renderToStaticMarkup(<UsagePopover accounts={[a]} now={NOW} />);
     const row = host.querySelector('[data-window-row="5h"]')!;
-    expect(row.className).toContain("grid-cols-[1.75rem_minmax(2.5rem,1fr)_2.25rem_3.75rem_0.75rem]");
+    expect(row.className).toContain("grid-cols-[1.5rem_minmax(1.5rem,1fr)_2.125rem_3rem_0.625rem]");
     expect(row.className).toContain("@[300px]:grid-cols-[1.75rem_minmax(2.5rem,1fr)_2.25rem_6.75rem_0.75rem]");
     const full = row.querySelector("[data-reset-full]")!;
     const short = row.querySelector("[data-reset-short]")!;
@@ -1443,8 +1504,8 @@ describe("height-first adaptive multi-column layout, hysteresis, scroll fallback
   });
 });
 
-describe("popover keyboard focus, Back on narrow screens, and a fresh clock on reopen", () => {
-  it("moves keyboard focus into the popover on open and back to the trigger on Escape", async () => {
+describe("usage popover keyboard focus, Back on narrow screens, and a fresh clock on reopen", () => {
+  it("closes the sidebar-flush popover on Escape from inside and returns focus to the sidebar trigger", async () => {
     const host = document.createElement("div");
     document.body.appendChild(host);
     const root = createRoot(host);
@@ -1453,14 +1514,14 @@ describe("popover keyboard focus, Back on narrow screens, and a fresh clock on r
       const trigger = host.querySelector<HTMLButtonElement>("[data-usage-bars] > button")!;
       trigger.focus();
       await act(async () => trigger.click());
-      await vi.waitFor(() => expect(document.querySelector("[role=dialog]")).not.toBeNull());
-      const dialog = document.querySelector<HTMLElement>("[role=dialog]")!;
-      expect(dialog.getAttribute("tabindex")).toBe("-1");
-      expect(dialog.contains(document.activeElement)).toBe(true);
+      await vi.waitFor(() => expect(document.querySelector('[data-usage-popover="open"]')).not.toBeNull());
+      const popEl = document.querySelector<HTMLElement>('[data-usage-popover="open"]')!;
+      expect(document.activeElement).toBe(popEl);
       await act(async () => {
-        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+        popEl.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
       });
-      expect(document.querySelector("[data-usage-popover]")?.getAttribute("data-state")).toBe("closing");
+      expect(document.querySelector('[data-usage-popover="open"]')).toBeNull();
+      expect(trigger.getAttribute("aria-expanded")).toBe("false");
       expect(document.activeElement).toBe(trigger);
     } finally {
       await act(async () => root.unmount());
@@ -1468,24 +1529,23 @@ describe("popover keyboard focus, Back on narrow screens, and a fresh clock on r
     }
   });
 
-  it("closes the popover on Back before anything under it on a narrow screen", async () => {
-    const narrow = { matches: true, media: "(max-width: 1023px)", addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} };
-    vi.stubGlobal("matchMedia", (q: string) => (q === narrow.media ? narrow : { ...narrow, matches: false, media: q }));
+  it("closes the sidebar-flush popover on Back before anything under it on a narrow screen", async () => {
+    stubNarrowMatchMedia(true);
     const host = document.createElement("div");
     document.body.appendChild(host);
     const root = createRoot(host);
     try {
       await act(async () => root.render(<UsageBars accounts={[account("a", 10, 20)]} now={NOW} />));
       await act(async () => host.querySelector<HTMLButtonElement>("[data-usage-bars] > button")!.click());
-      await vi.waitFor(() => expect(document.querySelector("[role=dialog]")).not.toBeNull());
+      await vi.waitFor(() => expect(document.querySelector('[data-usage-popover="open"]')).not.toBeNull());
       expect((history.state as Record<string, unknown> | null)?.personaOverlay).toEqual(expect.any(String));
       await act(async () => {
         history.back();
       });
-      await vi.waitFor(() => expect(document.querySelector("[data-usage-popover]")?.getAttribute("data-state") ?? "closed").not.toBe("open"));
+      await vi.waitFor(() => expect(document.querySelector('[data-usage-popover="open"]')).toBeNull());
       expect(host.querySelector("[data-usage-bars] > button")?.getAttribute("aria-expanded")).toBe("false");
     } finally {
-      narrow.matches = false;
+      narrowMedia.matches = false;
       await act(async () => root.unmount());
       host.remove();
       vi.unstubAllGlobals();
@@ -1841,10 +1901,10 @@ describe("grouped windows, extension metadata, compact views, and collapsible ti
     expect(rows).toHaveLength(3);
     // Every row keeps fixed column 1 span ("5h", "7d", "7d") and identical ruler-aligned grid columns
     expect(rows.map((r) => r.querySelector("[data-window-span]")?.textContent)).toEqual(["5h", "7d", "7d"]);
-    const expectedGrid = "grid-cols-[1.75rem_minmax(2.5rem,1fr)_2.25rem_3.75rem_0.75rem]";
+    const expectedGrid = "grid-cols-[1.5rem_minmax(1.5rem,1fr)_2.125rem_3rem_0.625rem]";
     for (const row of rows) {
       expect(row.className).toContain(expectedGrid);
-      expect(row.querySelector("[data-usage-percent]")?.className).toContain("w-9");
+      expect(row.querySelector("[data-usage-percent]")?.className).toContain("col-start-3");
     }
     // The 100% row without reset time still reserves fixed reset & chevron placeholders so its bar aligns with siblings
     expect(rows[1].querySelector("[data-window-reset-placeholder]")).not.toBeNull();
@@ -2013,28 +2073,33 @@ describe("Codex historical rollout readings", () => {
       count: host.querySelector('[data-usage-provider="codex"] > header')?.textContent?.match(/\d+ 个账号/)?.[0],
       resets: [...host.querySelectorAll("[data-timeline-row]")].map(row => row.getAttribute("data-timeline-row")),
     }).toEqual({ count: "1 个账号", resets: ["verified"] });
+    // the old sample is a fold (DisclosureSection) whose facts mount when it opens: drawn live to open it
     for (const mode of ["cards", "table"] as const) {
-      const view = panel([live, old], mode);
-      const source = view.querySelector("details")!;
-      expect(source.open).toBe(false);
-      source.querySelector("summary")!.click();
-      expect(source.open).toBe(true);
-      expect(source.textContent).toContain("Machine B");
+      const view = document.createElement("div");
+      const root = createRoot(view);
+      act(() => root.render(<UsagePopover accounts={[live, old]} defaultViewMode={mode} now={NOW} defaultTimelineOpen />));
+      const source = view.querySelector<HTMLElement>("[data-usage-historical-reading]")!;
+      const header = source.querySelector<HTMLButtonElement>(":scope > button[aria-expanded]")!;
+      expect(header.getAttribute("aria-expanded")).toBe("false");
+      expect(header.textContent).toContain("Machine B");
+      act(() => header.click());
+      expect(header.getAttribute("aria-expanded")).toBe("true");
       expect(source.querySelector("time")?.dateTime).toBe(iso(-H));
       expect(source.textContent).toContain("32%");
       expect(source.querySelector("dd time")?.getAttribute("datetime")).toBe(old.windows[0].resets_at);
       if (mode === "table") expect(view.querySelectorAll("[data-usage-table-row]")).toHaveLength(1);
+      act(() => root.unmount());
     }
   });
 
   it("keeps a source-only panel reachable without adding an account or a reset", () => {
     const sidebar = document.createElement("div");
     sidebar.innerHTML = renderToStaticMarkup(<UsageBars accounts={[old]} now={NOW} />);
-    expect(sidebar.querySelector('button[aria-haspopup="dialog"]')).not.toBeNull();
+    expect(sidebar.querySelector('[data-usage-bars] > button[aria-expanded]')).not.toBeNull();
     expect(sidebar.querySelector('[role="progressbar"]')).toBeNull();
     for (const mode of ["cards", "table"] as const) {
       const host = panel([old], mode);
-      expect(host.querySelector("details")?.textContent).toContain("Machine B");
+      expect(host.querySelector("[data-usage-historical-reading]")?.textContent).toContain("Machine B");
       expect(host.querySelector("[data-timeline-row], [data-usage-table-row]")).toBeNull();
     }
   });
@@ -2045,7 +2110,7 @@ describe("Codex historical rollout readings", () => {
       const host = panel([live, other]);
       expect(host.querySelector('[data-usage-provider="codex"] > header')?.textContent).toContain("2 个账号");
       expect(host.querySelectorAll("[data-timeline-row]")).toHaveLength(2);
-      expect(host.querySelector("details")).toBeNull();
+      expect(host.querySelector("[data-usage-historical-reading]")).toBeNull();
     }
   });
 });
@@ -2149,4 +2214,631 @@ describe("browser-local Codex account aliases", () => {
       act(() => root.unmount());
     }
   });
+});
+
+describe("the popover's account details and Refresh now (docs/server/usage-windows.md)", () => {
+  const claude = (id: string, used5: number, o: Partial<UsageAccount> = {}) =>
+    account(id, used5, 20, { provider: "claude", name: `Claude ${id}`, has_account_details: true, ...o });
+  const pathOf = (url: unknown) => String(url).slice(String(url).indexOf("/usage/"));
+
+  it("asks for the details only while open, names those accounts by them, and falls back to the usual names", async () => {
+    const shared = [claude("a", 10), claude("b", 30), account("c", 50, 50)];
+    const rows = shared.map((a, i) => (i < 2 ? { ...a, name: `seat-${a.id}@example.com`, plan: "max" } : a));
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ accounts: rows }));
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<UsagePopover open={false} accounts={shared} now={NOW} />));
+      expect(fetcher).not.toHaveBeenCalled();
+      await act(async () => root.render(<UsagePopover open accounts={shared} now={NOW} />));
+      await vi.waitFor(() => expect(host.textContent).toContain("seat-a@example.com"));
+      expect(fetcher.mock.calls.map(([url]) => pathOf(url))).toEqual(["/usage/windows/details"]);
+      expect(host.textContent).toContain("seat-b@example.com");
+      expect(host.textContent).toContain("账号 c");
+      expect(host.querySelector("[data-usage-details-unavailable]")).toBeNull();
+      // A new poll with the same accounts asks nothing again.
+      await act(async () => root.render(<UsagePopover open accounts={shared.map((a) => ({ ...a }))} now={NOW} />));
+      expect(fetcher).toHaveBeenCalledTimes(1);
+
+      await act(async () => root.render(<UsagePopover open={false} accounts={shared} now={NOW} />));
+      fetcher.mockImplementationOnce(async () => Response.json({ error: "forbidden" }, { status: 403 }));
+      await act(async () => root.render(<UsagePopover open accounts={shared} now={NOW} />));
+      await vi.waitFor(() => expect(host.querySelector("[data-usage-details-unavailable]")?.textContent).toBe("暂时无法读取账号资料，仍可查看额度"));
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(host.textContent).not.toContain("@example.com");
+      expect(host.textContent).toContain("Claude a");
+    } finally {
+      await act(async () => root.unmount());
+      fetcher.mockRestore();
+    }
+  });
+
+  it("shows the usual names, not the last details, once the accounts' IDs change, and asks again", async () => {
+    const before = [claude("x", 10), claude("y", 30)];
+    const answers: ((r: Response) => void)[] = [];
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise((resolve) => answers.push(resolve)));
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<UsagePopover open accounts={before} now={NOW} />));
+      await act(async () => answers[0](Response.json({ accounts: before.map((a) => ({ ...a, name: `seat-${a.id}@example.com` })) })));
+      await vi.waitFor(() => expect(host.textContent).toContain("seat-x@example.com"));
+      // y left; the seat that was x is numbered differently now and has y's old ID
+      const after = [claude("y", 12)];
+      await act(async () => root.render(<UsagePopover open accounts={after} now={NOW} />));
+      expect(host.textContent).not.toContain("@example.com");
+      expect(host.textContent).toContain("Claude y");
+      expect(answers).toHaveLength(2);
+      await act(async () => answers[1](Response.json({ accounts: [{ ...after[0], name: "seat-x@example.com" }] })));
+      await vi.waitFor(() => expect(host.textContent).toContain("seat-x@example.com"));
+      // a new sample of the same accounts asks again (it may bring a new plan) and keeps the names meanwhile
+      await act(async () => root.render(<UsagePopover open accounts={[{ ...after[0], sampled_at: iso(-1000) }]} now={NOW} />));
+      expect(answers).toHaveLength(3);
+      expect(host.textContent).toContain("seat-x@example.com");
+    } finally {
+      await act(async () => root.unmount());
+      fetcher.mockRestore();
+    }
+  });
+
+  it("does not ask when no account has details", async () => {
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ accounts: [] }));
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<UsagePopover open accounts={[account("a", 10, 10)]} now={NOW} />));
+      expect(fetcher).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => root.unmount());
+      fetcher.mockRestore();
+    }
+  });
+
+  it("refreshes once however often it is pressed, keeps a late details answer out, and keeps the numbers on failure", async () => {
+    const before = claude("a", 10);
+    const calls: { path: string; method: string; resolve: (response: Response) => void }[] = [];
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation((url, init) => new Promise((resolve) => {
+      calls.push({ path: pathOf(url), method: init?.method ?? "GET", resolve });
+    }));
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const status = () => host.querySelector("[data-usage-header] [role=status]")?.textContent;
+    try {
+      await act(async () => root.render(<UsagePopover open accounts={[before]} now={NOW} />));
+      expect(host.querySelector("[data-usage-refresh]")).toBeNull(); // the hub has not said it answers Refresh now
+      await act(async () => root.render(<UsagePopover open accounts={[before]} now={NOW} refreshable />));
+      const refresh = host.querySelector<HTMLButtonElement>("[data-usage-refresh] button")!;
+      expect(refresh.getAttribute("aria-label")).toBe("立即刷新");
+      await act(async () => { refresh.click(); refresh.click(); });
+      expect(calls.map((c) => [c.path, c.method])).toEqual([["/usage/windows/details", "GET"], ["/usage/windows/refresh", "POST"]]);
+      expect(status()).toBe("正在刷新…");
+
+      const after = claude("a", 60);
+      const seat = { ...after, name: "seat@example.com", plan: "max" };
+      await act(async () => calls[1].resolve(Response.json({ accounts: [after], details: [seat] })));
+      await vi.waitFor(() => expect(status()).toBe("已刷新"));
+      await act(async () => calls[0].resolve(Response.json({ accounts: [{ ...before, name: "old@example.com" }] })));
+      expect(host.textContent).toContain("seat@example.com");
+      expect(host.textContent).not.toContain("old@example.com");
+
+      await act(async () => refresh.click());
+      expect(calls[2]).toMatchObject({ path: "/usage/windows/refresh", method: "POST" });
+      await act(async () => calls[2].resolve(Response.json({ error: "no computer answered the usage refresh" }, { status: 503 })));
+      await vi.waitFor(() => expect(status()).toBe("刷新失败，仍显示上次的额度"));
+      expect(host.querySelector("[data-usage-refresh-status]")?.className).toContain("text-orange");
+      expect(host.textContent).toContain("seat@example.com");
+
+      // Closing forgets that the refresh brought details: opening again asks for them.
+      await act(async () => root.render(<UsagePopover open={false} accounts={[before]} now={NOW} refreshable />));
+      await act(async () => root.render(<UsagePopover open accounts={[before]} now={NOW} refreshable />));
+      expect(calls.at(-1)).toMatchObject({ path: "/usage/windows/details", method: "GET" });
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      fetcher.mockRestore();
+    }
+  });
+});
+
+describe("popover unconnected disclosure and aligned table cells", () => {
+  const relays = [
+    { id: "relay-a", title: "relay-a", agent: "claude", base_url: "https://a.example.com" },
+    { id: "relay-b", title: "relay-b", agent: "claude", base_url: "https://b.example.com" },
+    { id: "claude", title: "Claude Code", agent: "claude" },
+    { id: "relay-c", title: "relay-c", agent: "claude", base_url: "https://c.example.com" },
+  ];
+
+  it("folds unconnected providers by default when accounts exist, deduplicates shared relay hints, and stays open when no accounts exist", async () => {
+    const live = [account("codex-a", 15, 25, { provider: "codex", name: "Codex Pro", local: true })];
+
+    // With live accounts: collapsed by default into one disclosure row with count + built-in-first summary
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<UsagePopover accounts={live} unconnected={relays} now={NOW} />));
+      const toggle = host.querySelector<HTMLButtonElement>("[data-usage-unconnected-toggle]")!;
+      expect(toggle).not.toBeNull();
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(toggle.querySelector("[data-usage-unconnected-count]")?.textContent).toBe("4");
+      expect(toggle.querySelector("[data-usage-unconnected-summary]")?.textContent).toBe("Claude Code · relay-a +2");
+      expect(host.querySelector("[data-usage-unconnected-list]")).toBeNull();
+
+      // Expanding renders built-in provider before generic relays and emits the generic relay hint only once
+      await act(async () => toggle.click());
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      const cards = [...host.querySelectorAll("[data-usage-unconnected-card]")].map((el) => el.getAttribute("data-usage-unconnected-card"));
+      expect(cards).toEqual(["claude", "relay-a", "relay-b", "relay-c"]);
+      expect(host.textContent?.match(/无法直接读取此服务商的额度/g)).toHaveLength(1);
+      expect(host.textContent?.match(/尚未读取到 Claude Code 的额度数据/g)).toHaveLength(1);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+
+    // With zero connected accounts: expanded directly with header and deduplicated hint
+    const emptyOnly = renderToStaticMarkup(<UsagePopover accounts={[]} unconnected={relays} now={NOW} defaultViewMode="table" />);
+    expect(emptyOnly).toContain("data-usage-header");
+    expect(emptyOnly).not.toContain("data-usage-unconnected-toggle");
+    expect(emptyOnly.match(/无法直接读取此服务商的额度/g)).toHaveLength(1);
+    expect(emptyOnly.match(/data-usage-connect=/g)).toHaveLength(4);
+  });
+
+  it("keeps table percentages aligned at the trailing edge for both single-window and multi-pool rows, and keeps alias action next to the account name", () => {
+    const agy: UsageAccount = {
+      id: "agy-1",
+      provider: "antigravity",
+      name: "alex@example.com",
+      plan: "Google AI Ultra",
+      local: true,
+      machines: ["dev-server"],
+      sampled_at: iso(-180_000),
+      windows: [
+        { label: "7d", window_minutes: 10080, model: "Claude and GPT models", used_percent: 0 },
+        { label: "7d", window_minutes: 10080, model: "Gemini Models", used_percent: 53, resets_at: iso(50 * H) },
+      ],
+    };
+    const codex = account("codex-1", 10, 17, { provider: "codex", name: "Codex Prolite", local: true, machines: ["dev-server"] });
+    const host = document.createElement("div");
+    host.innerHTML = renderToStaticMarkup(<UsagePopover accounts={[agy, codex]} now={NOW} defaultViewMode="table" />);
+
+    const cells = [...host.querySelectorAll<HTMLElement>('[data-table-col="m:10080"] .usage-table-cell')];
+    expect(cells).toHaveLength(3);
+    for (const cell of cells) {
+      const header = cell.firstElementChild as HTMLElement;
+      const pct = header.querySelector("[data-usage-percent]")!;
+      const reset = header.querySelector("[data-usage-reset]");
+      expect(pct).not.toBeNull();
+      // Percentage stays as the trailing text element in every cell header (after any label/reset)
+      expect(header.firstElementChild?.contains(pct)).toBe(false);
+      if (reset) expect(header.firstElementChild?.contains(reset)).toBe(true);
+    }
+
+    // Alias action sits inside the account title row, never inside the metadata line with machine/source
+    const codexRow = host.querySelector('[data-usage-table-row="codex-1"]')!;
+    const aliasEl = codexRow.querySelector('[data-usage-alias="codex-1"]')!;
+    const sourceEl = codexRow.querySelector("[data-usage-source]")!;
+    expect(aliasEl.parentElement?.contains(sourceEl)).toBe(false);
+  });
+
+  it.each([
+    ["en", "Not connected", "Claude Code · relay-a +2"],
+    ["zh-Hans", "未接入额度", "Claude Code · relay-a +2"],
+    ["ja", "未連携", "Claude Code · relay-a +2"],
+  ])("localizes the collapsed unconnected disclosure row in %s", async (lang, title, summary) => {
+    const live = [account("codex-a", 15, 25, { provider: "codex", name: "Codex Pro" })];
+    await initI18n(lang);
+    try {
+      const html = renderToStaticMarkup(<UsagePopover accounts={live} unconnected={relays} now={NOW} />);
+      expect(html).toContain(title);
+      expect(html).toContain(summary);
+    } finally {
+      await initI18n("zh-Hans");
+    }
+  });
+});
+
+describe("UsagePanel in the right-hand SidePanel (#19348)", () => {
+  const relays = [
+    { id: "claude", title: "Claude Code", agent: "claude", connectHint: "Not read yet." },
+    { id: "relay-a", title: "relay-a", agent: "claude", connectHint: "Use relay API." },
+  ];
+
+  it("keeps the panel open on wide viewports and auto-closes on narrow viewports when handing setup to the assistant", async () => {
+    const live = [account("codex-a", 15, 25, { provider: "codex", name: "Codex Pro" })];
+    const events: DraftEvent[] = [];
+    const off = onDraftEvent("persona-new", (e) => events.push(e));
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    let closed = 0;
+
+    try {
+      // Wide desktop: connecting populates the assistant composer right beside the panel without closing it
+      stubNarrowMatchMedia(false);
+      await act(async () => root.render(<UsagePanel accounts={live} unconnected={relays} now={NOW} onClose={() => { closed += 1; }} />));
+      expect(host.querySelector("[data-usage-panel]")?.getAttribute("data-view")).toBe("cards");
+      await act(async () => host.querySelector<HTMLButtonElement>("[data-usage-unconnected-toggle]")!.click());
+      await act(async () => host.querySelector<HTMLButtonElement>("[data-usage-connect=claude]")!.click());
+      expect(closed).toBe(0);
+      expect(events).toHaveLength(1);
+      expect((events[0] as { text: string }).text).toContain("Claude Code");
+
+      // Narrow viewport: connecting closes the full-screen overlay so the user sees the composer immediately
+      narrowMedia.matches = true;
+      await act(async () => host.querySelector<HTMLButtonElement>("[data-usage-connect=relay-a]")!.click());
+      expect(closed).toBe(1);
+      expect(events).toHaveLength(2);
+      expect((events[1] as { text: string }).text).toContain("relay-a");
+    } finally {
+      narrowMedia.matches = false;
+      off();
+      await act(async () => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("switches between responsive Cards grid and Table view inside the panel", async () => {
+    const live = [account("codex-a", 15, 25, { provider: "codex", name: "Codex Pro" })];
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<UsagePanel accounts={live} unconnected={relays} now={NOW} defaultViewMode="cards" onClose={() => {}} />));
+      expect(host.querySelector("[data-usage-panel]")?.getAttribute("data-view")).toBe("cards");
+      expect(host.querySelector("[data-usage-provider=codex]")).not.toBeNull();
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-usage-view="table"]')!.click());
+      expect(host.querySelector("[data-usage-panel]")?.getAttribute("data-view")).toBe("table");
+      expect(host.querySelector("[data-usage-table]")).not.toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it("embeds provider and model marks inside dense circular rings and disambiguates identical icons (#20073)", () => {
+    const codex = account("codex-1", 18, 18, { provider: "codex", name: "Codex Prolite" });
+    const agy: UsageAccount = {
+      id: "agy-1",
+      provider: "antigravity",
+      name: "alex@example.com",
+      sampled_at: iso(-12_000),
+      windows: [
+        { label: "5h", window_minutes: 300, used_percent: 0, model: "Claude & GPT", resets_at: iso(12 * 60_000) },
+        { label: "7d", window_minutes: 10080, used_percent: 53, model: "Gemini", resets_at: iso(50 * H) },
+      ],
+    };
+    const ds = balanceAccount("ds-1", "42.5");
+    const agyClaudePin = usageWindowPinId(agy.id, agy.windows[0]);
+    const agyGeminiPin = usageWindowPinId(agy.id, agy.windows[1]);
+    localStorage.setItem(PINNED_USAGE_ACCOUNTS_KEY, JSON.stringify([codex.id, agyClaudePin, agyGeminiPin, ds.id]));
+    try {
+      const html = renderToStaticMarkup(<UsageBars accounts={[codex, agy, ds]} now={NOW} />);
+      expect(html).toContain('data-agent-mark="codex"');
+      expect(html).toContain('data-agent-mark="claude"');
+      expect(html).toContain('data-agent-mark="gemini"');
+      expect(html).toContain('data-agent-mark="dsh"');
+      expect(html).not.toContain("data-usage-subtag");
+
+      // Three same-provider accounts collide on icon -> short disambiguating subtags appear
+      const seats = [
+        account("cx-p", 9, 9, { provider: "codex", name: "Codex Personal" }),
+        account("cx-t", 86, 86, { provider: "codex", name: "Codex Team" }),
+        account("cx-b", 97, 97, { provider: "codex", name: "Codex Backup" }),
+      ];
+      localStorage.setItem(PINNED_USAGE_ACCOUNTS_KEY, JSON.stringify(seats.map((s) => s.id)));
+      const collided = renderToStaticMarkup(<UsageBars accounts={seats} now={NOW} />);
+      expect(collided.match(/data-usage-subtag="true"/g)).toHaveLength(3);
+      expect(collided).toContain("Pers");
+      expect(collided).toContain("Team");
+      expect(collided).toContain("Back");
+    } finally {
+      resetPinnedUsageAccounts();
+    }
+  });
+
+  it("pins fitAnchor Cards popover flush to the sidebar trigger width and centers Table view on demand (#20073)", () => {
+    const flush284 = computeUsagePopoverLayout({
+      naturalHeight: 900,
+      cardHeights: [320, 320, 320],
+      spanHeight: 160,
+      viewportWidth: 1440,
+      viewportHeight: 900,
+      anchorRect: { left: 10, top: 852, right: 274, bottom: 884, width: 264 },
+      fitAnchor: true,
+      providerCount: 3,
+      viewMode: "cards",
+    });
+    expect(flush284.cols).toBe(1);
+    expect(flush284.width).toBe(264);
+    expect(flush284.left).toBe(10);
+    expect(flush284.left + flush284.width).toBe(274);
+
+    const flushNarrow240 = computeUsagePopoverLayout({
+      naturalHeight: 500,
+      viewportWidth: 1280,
+      viewportHeight: 800,
+      anchorRect: { left: 10, top: 752, width: 220 },
+      fitAnchor: true,
+      providerCount: 2,
+      viewMode: "cards",
+    });
+    expect(flushNarrow240.cols).toBe(1);
+    expect(flushNarrow240.width).toBe(220);
+    expect(flushNarrow240.left).toBe(10);
+
+    const expandedTable = computeUsagePopoverLayout({
+      naturalHeight: 500,
+      viewportWidth: 1440,
+      viewportHeight: 900,
+      anchorRect: { left: 10, top: 852, width: 264 },
+      fitAnchor: true,
+      viewMode: "table",
+      tableColCount: 2,
+    });
+    expect(expandedTable.cols).toBe(1);
+    expect(expandedTable.width).toBeGreaterThanOrEqual(660);
+    expect(expandedTable.left).toBe(Math.round((1440 - expandedTable.width) / 2));
+  });
+
+  it("wraps dense and compact pinned items without compressing rings, stretching trailing rows, or leaving dangling dividers (#21634)", () => {
+    const host = document.createElement("div");
+
+    // 1-2 items (!dense): stay single-row with vertical divider and truncatable names
+    const twoAccounts = [
+      account("cx-1", 85, 30, { provider: "codex", name: "Codex Pro" }),
+      account("cl-1", 60, 40, { provider: "claude", name: "Claude Max" }),
+    ];
+    host.innerHTML = renderToStaticMarkup(<UsageBars accounts={twoAccounts} now={NOW} />);
+    const twoBtn = host.querySelector<HTMLButtonElement>("[data-usage-bars] > button")!;
+    expect(twoBtn.classList.contains("flex-wrap")).toBe(false);
+    expect(twoBtn.querySelectorAll(".w-px.bg-line")).toHaveLength(1);
+    const twoItems = [...twoBtn.querySelectorAll<HTMLElement>("[data-usage-item]")];
+    expect(twoItems).toHaveLength(2);
+    for (const item of twoItems) {
+      expect(item.classList.contains("flex-1")).toBe(true);
+      expect(item.classList.contains("min-w-0")).toBe(true);
+      expect(item.classList.contains("overflow-hidden")).toBe(true);
+    }
+
+    // 3 collided same-provider seats (dense, !compact): wrap-capable, shrink-0 atomic items, no dividers, subtags stay clean
+    const collidedSeats = [
+      account("cx-p", 9, 9, { provider: "codex", name: "Codex Personal" }),
+      account("cx-t", 86, 86, { provider: "codex", name: "Codex Team" }),
+      account("cx-b", 97, 97, { provider: "codex", name: "Codex Backup" }),
+    ];
+    localStorage.setItem(PINNED_USAGE_ACCOUNTS_KEY, JSON.stringify(collidedSeats.map((s) => s.id)));
+    try {
+      host.innerHTML = renderToStaticMarkup(<UsageBars accounts={collidedSeats} now={NOW} />);
+      const denseBtn = host.querySelector<HTMLButtonElement>("[data-usage-bars] > button")!;
+      expect(denseBtn.classList.contains("flex-wrap")).toBe(true);
+      expect(denseBtn.classList.contains("justify-between")).toBe(false);
+      expect(denseBtn.classList.contains("gap-x-2")).toBe(true);
+      expect(denseBtn.classList.contains("gap-y-1")).toBe(true);
+      expect(denseBtn.querySelectorAll(".w-px.bg-line")).toHaveLength(0);
+      const denseItems = [...denseBtn.querySelectorAll<HTMLElement>('[data-usage-item="quota"]')];
+      expect(denseItems).toHaveLength(3);
+      for (const item of denseItems) {
+        expect(item.classList.contains("shrink-0")).toBe(true);
+        expect(item.classList.contains("max-w-full")).toBe(true);
+        expect(item.classList.contains("flex-1")).toBe(false);
+        expect(item.classList.contains("justify-center")).toBe(false);
+      }
+      const subtags = [...denseBtn.querySelectorAll<HTMLElement>("[data-usage-subtag]")];
+      expect(subtags).toHaveLength(3);
+      for (const tag of subtags) {
+        expect(tag.classList.contains("truncate")).toBe(true);
+        expect(tag.classList.contains("whitespace-nowrap")).toBe(true);
+      }
+
+      // 6 pinned items (5 quota rings + 1 prepaid balance, compact): all atomic items stay shrink-0 with whitespace-nowrap values
+      const agy: UsageAccount = {
+        id: "ag-1",
+        provider: "antigravity",
+        name: "Antigravity Pro",
+        sampled_at: iso(-12_000),
+        windows: [
+          { label: "5h", window_minutes: 300, used_percent: 0, resets_at: iso(3 * H), model: "Claude Models" },
+          { label: "7d", window_minutes: 10080, used_percent: 0, resets_at: iso(72 * H), model: "Gemini Models" },
+        ],
+      };
+      const sixAccounts: UsageAccount[] = [
+        account("cx-1", 97, 97, { provider: "codex", name: "Codex Alpha" }),
+        account("cl-1", 94, 94, { provider: "claude", name: "Claude Beta" }),
+        account("gm-1", 91, 91, { provider: "gemini", name: "Gemini Gamma" }),
+        agy,
+        balanceAccount("ds-1", "12.34"),
+      ];
+      localStorage.setItem(
+        PINNED_USAGE_ACCOUNTS_KEY,
+        JSON.stringify([
+          "cx-1",
+          "cl-1",
+          "gm-1",
+          usageWindowPinId(agy.id, agy.windows[0]),
+          usageWindowPinId(agy.id, agy.windows[1]),
+          "ds-1",
+        ]),
+      );
+      host.innerHTML = renderToStaticMarkup(<UsageBars accounts={sixAccounts} now={NOW} />);
+      const compactBtn = host.querySelector<HTMLButtonElement>("[data-usage-bars] > button")!;
+      expect(compactBtn.classList.contains("flex-wrap")).toBe(true);
+      expect(compactBtn.classList.contains("justify-between")).toBe(false);
+      expect(compactBtn.classList.contains("gap-x-2")).toBe(true);
+      expect(compactBtn.classList.contains("gap-y-1")).toBe(true);
+      expect(compactBtn.querySelectorAll(".w-px.bg-line")).toHaveLength(0);
+      expect(compactBtn.querySelectorAll('[data-usage-item="quota"]')).toHaveLength(5);
+      expect(compactBtn.querySelectorAll('[data-usage-item="balance"]')).toHaveLength(1);
+      for (const item of compactBtn.querySelectorAll<HTMLElement>("[data-usage-item]")) {
+        expect(item.classList.contains("shrink-0")).toBe(true);
+        expect(item.classList.contains("max-w-full")).toBe(true);
+        expect(item.classList.contains("flex-1")).toBe(false);
+        expect(item.classList.contains("justify-center")).toBe(false);
+        expect(item.lastElementChild?.classList.contains("whitespace-nowrap")).toBe(true);
+      }
+      expect(compactBtn.textContent).toContain("3%");
+      expect(compactBtn.textContent).toContain("6%");
+      expect(compactBtn.textContent).toContain("9%");
+      expect(compactBtn.textContent).toContain("100%");
+      expect(compactBtn.textContent).toContain("CNY 12.34");
+
+      // Extension notices paired with dense quota items take their own full wrapped row instead of being crushed beside rings
+      const noticeAccount: UsageAccount = {
+        id: "cool-1",
+        provider: "claude",
+        name: "Cooldown Seat",
+        sampled_at: iso(-12_000),
+        windows: [],
+        notice: "Cooldown · resumes in 30m",
+      };
+      localStorage.setItem(PINNED_USAGE_ACCOUNTS_KEY, JSON.stringify(["cx-1", "cl-1", "gm-1"]));
+      host.innerHTML = renderToStaticMarkup(<UsageBars accounts={[...sixAccounts.slice(0, 3), noticeAccount]} now={NOW} />);
+      const noticeEl = host.querySelector<HTMLElement>('[data-usage-notice-strip="cool-1"]')!;
+      expect(noticeEl.classList.contains("basis-full")).toBe(true);
+      expect(noticeEl.classList.contains("flex-1")).toBe(false);
+    } finally {
+      resetPinnedUsageAccounts();
+    }
+
+    // Unconnected fallback truncates trailing status gracefully on ultra-narrow widths
+    host.innerHTML = renderToStaticMarkup(
+      <UsageBars accounts={[]} unconnected={[{ id: "claude", title: "Claude Code", agent: "claude" }]} now={NOW} />,
+    );
+    const unconnectedBtn = host.querySelector<HTMLButtonElement>("[data-usage-bars] > button")!;
+    expect(unconnectedBtn.querySelector(".truncate.text-ink-3")).not.toBeNull();
+  });
+
+  it("re-anchors fitAnchor UsagePopover flush above multi-row triggers across live resize transitions (#21634)", async () => {
+    const css = readFileSync(join(__dirname, "usage-popover.css"), "utf8");
+    expect(css).toContain('.usage-popover[data-fit-anchor="true"][data-ready="true"]');
+
+    // Pure geometry: a 2-row wrapped trigger (height 52px at 240px sidebar) shifts bottom up cleanly with 8px gap
+    const wrapped = computeUsagePopoverLayout({
+      naturalHeight: 600,
+      viewportWidth: 1280,
+      viewportHeight: 820,
+      anchorRect: { left: 10, top: 760, right: 230, bottom: 812, width: 220 },
+      fitAnchor: true,
+      providerCount: 4,
+      viewMode: "cards",
+    });
+    expect(wrapped.cols).toBe(1);
+    expect(wrapped.left).toBe(10);
+    expect(wrapped.width).toBe(220);
+    expect(wrapped.bottom).toBe(68); // 820 - 760 + 8 -> 8px above trigger top
+    expect(wrapped.availH).toBe(736); // 760 - 8 - 16
+
+    // Live DOM ResizeObserver: trigger transitions from 2 rows (220x52) -> 1 row (380x30) -> 2 rows (220x52)
+    const origRO = globalThis.ResizeObserver;
+    const origIH = window.innerHeight;
+    const origIW = window.innerWidth;
+    let anchorCb: (() => void) | undefined;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 820 });
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        private cb: ResizeObserverCallback;
+        constructor(cb: ResizeObserverCallback) {
+          this.cb = cb;
+        }
+        observe(el: Element) {
+          if (el.tagName === "BUTTON") anchorCb = () => this.cb([], this as unknown as ResizeObserver);
+        }
+        disconnect() {}
+      },
+    );
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    let rect = { left: 10, top: 760, right: 230, bottom: 812, width: 220, height: 52, x: 10, y: 760, toJSON() {} };
+    try {
+      const accounts = [
+        account("cx-1", 97, 97, { provider: "codex", name: "Codex Alpha" }),
+        account("cl-1", 94, 94, { provider: "claude", name: "Claude Beta" }),
+        account("gm-1", 91, 91, { provider: "gemini", name: "Gemini Gamma" }),
+        balanceAccount("ds-1", "12.34"),
+      ];
+      localStorage.setItem(PINNED_USAGE_ACCOUNTS_KEY, JSON.stringify(accounts.map((a) => a.id)));
+      await act(async () => root.render(<UsageBars accounts={accounts} now={NOW} />));
+      const trigger = host.querySelector<HTMLButtonElement>("[data-usage-bars] > button")!;
+      vi.spyOn(trigger, "getBoundingClientRect").mockImplementation(() => rect as DOMRect);
+
+      await act(async () => trigger.click());
+      await vi.waitFor(() => expect(document.querySelector('[data-usage-popover="open"]')).not.toBeNull());
+      const popover = document.querySelector<HTMLElement>('[data-usage-popover="open"]')!;
+      expect(popover.style.bottom).toBe("68px");
+      expect(popover.style.width).toBe("220px");
+
+      // Widen sidebar so trigger unwraps to 1 row (380x30, top drops to 782)
+      rect = { left: 10, top: 782, right: 390, bottom: 812, width: 380, height: 30, x: 10, y: 782, toJSON() {} };
+      await act(async () => anchorCb?.());
+      expect(popover.style.bottom).toBe("46px"); // 820 - 782 + 8
+      expect(popover.style.width).toBe("380px");
+
+      // Narrow sidebar back so trigger wraps to 2 rows (220x52, top rises to 760)
+      rect = { left: 10, top: 760, right: 230, bottom: 812, width: 220, height: 52, x: 10, y: 760, toJSON() {} };
+      await act(async () => anchorCb?.());
+      expect(popover.style.bottom).toBe("68px");
+      expect(popover.style.width).toBe("220px");
+    } finally {
+      resetPinnedUsageAccounts();
+      await act(async () => root.unmount());
+      host.remove();
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: origIW });
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: origIH });
+      if (origRO) vi.stubGlobal("ResizeObserver", origRO);
+      else Reflect.deleteProperty(globalThis, "ResizeObserver");
+    }
+  });
+});
+
+it("offers immediate AGY quota checks in subscription settings even without readings", () => {
+  const withAGY = renderToStaticMarkup(<UsagePanel accounts={[]} unconnected={[{ id: "agy", title: "Antigravity CLI", agent: "agy" }]} now={NOW} onClose={() => {}} />);
+  expect(withAGY).toContain("data-quota-recheck");
+  const withoutAGY = renderToStaticMarkup(<UsagePanel accounts={[]} unconnected={[]} now={NOW} onClose={() => {}} />);
+  expect(withoutAGY).not.toContain("data-quota-recheck");
+});
+
+
+it.each(["antigravity", "agy"])("keeps immediate quota checking visible for a connected %s account", (provider) => {
+  const connected: UsageAccount = { id: "native-quota", provider, name: "Native subscription", windows: [{ label: "5h", window_minutes: 300, used_percent: 20 }], sampled_at: new Date(NOW).toISOString() };
+  const markup = renderToStaticMarkup(<UsagePanel accounts={[connected]} unconnected={[]} now={NOW} onClose={() => {}} />);
+  expect(markup).toContain("data-quota-recheck");
+});
+
+it.each(["antigravity", "agy"])("offers quota checking for the unconnected %s runtime alias", (agent) => {
+  const markup = renderToStaticMarkup(<UsagePanel accounts={[]} unconnected={[{ id: "native-launcher", title: "Native subscription", agent }]} now={NOW} onClose={() => {}} />);
+  expect(markup).toContain("data-quota-recheck");
+});
+
+
+it.each([false, true])("rechecks only AGY, re-reads its windows, and reports readback failure=%s", async (failReadback) => {
+  openFirstScreenGateForRoute({ name: "settings" });
+  let checked = false;
+  const calls: { path: string; method: string }[] = [];
+  const before: UsageAccount = { id: "native-check", provider: "antigravity", name: "Native subscription", windows: [{ label: "5h", window_minutes: 300, used_percent: 20 }], sampled_at: new Date(NOW - 30 * 60_000).toISOString() };
+  const after = { ...before, windows: [{ ...before.windows[0], used_percent: 65 }], sampled_at: new Date(NOW).toISOString() };
+  const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+    const path = String(url).split("/api/v1")[1] ?? String(url);
+    calls.push({ path, method: init?.method ?? "GET" });
+    if (path.startsWith("/launchers/health/quota/check")) { checked = true; return Response.json({ records: [] }); }
+    if (path === "/usage/windows") return checked && failReadback ? Response.json({ error: "unavailable" }, { status: 503 }) : Response.json({ accounts: [checked ? after : before] });
+    if (path === "/usage/windows/refresh") return Response.json({ error: "unrelated collector unavailable" }, { status: 503 });
+    return Response.json({ accounts: [] });
+  });
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<UsagePanel unconnected={[]} now={NOW} onClose={() => {}} />));
+    expect(host.textContent).toContain("80%");
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-quota-recheck] button")!.click());
+    expect(calls.filter((c) => c.path.startsWith("/launchers/health/quota/check"))).toHaveLength(1);
+    expect(calls.some((c) => c.path === "/usage/windows/refresh")).toBe(false);
+    expect(host.textContent).toContain(t(failReadback ? "ui-modelpanel.quota_check_failed" : "ui-modelpanel.quota_check_done"));
+    expect(host.textContent).toContain(failReadback ? "80%" : "35%");
+  } finally { await act(async () => root.unmount()); fetcher.mockRestore(); }
 });
