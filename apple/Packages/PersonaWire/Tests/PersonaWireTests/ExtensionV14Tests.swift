@@ -580,4 +580,59 @@ struct ExtensionV14Tests {
         #expect(reducer.bindings.actionValues["rm_sec_act"] == nil)
         #expect(reducer.bindings.actionValues["keep_act"] != nil)
     }
+
+    @Test func validateDataModelDoesNotEscapeSlashesIn32KBBudget() throws {
+        // 20 keys x 1600-char slash-heavy path strings stays under 32,768 unescaped bytes,
+        // while default JSONEncoder slash escaping (`/` -> `\/`) inflates it well past 32,768 bytes.
+        let segment = String(repeating: "a/", count: 800) // 1600 chars, 800 slashes
+        var model: [String: JSONValue] = [:]
+        for i in 0..<20 {
+            model[String(format: "p%02d", i)] = .string(segment)
+        }
+        let unescapedEncoder = JSONEncoder()
+        unescapedEncoder.outputFormatting = [.withoutEscapingSlashes]
+        let unescapedBytes = try unescapedEncoder.encode(model).count
+        let escapedBytes = try JSON.encoder.encode(model).count
+        #expect(unescapedBytes <= ExtensionV14Expr.dataModelBytesMost)
+        #expect(escapedBytes > ExtensionV14Expr.dataModelBytesMost)
+
+        // Must pass since Go encoding/json does not escape '/'.
+        try ExtensionV14Expr.validateDataModel(model)
+
+        // Adding another key pushes unescaped bytes over 32,768 and must still fail with .modelTooLarge.
+        model["p20"] = .string(segment)
+        let overBytes = try unescapedEncoder.encode(model).count
+        #expect(overBytes > ExtensionV14Expr.dataModelBytesMost)
+        #expect(throws: ExtensionV14Error.modelTooLarge(bytes: overBytes)) {
+            try ExtensionV14Expr.validateDataModel(model)
+        }
+    }
+
+    @Test func exprStringFormatsFixedPointNumbersMatchingGoFormatFloat() throws {
+        #expect(ExtensionV14Expr.exprString(.number(0.0)) == "0")
+        #expect(ExtensionV14Expr.exprString(.number(-0.0)) == "-0")
+        #expect(ExtensionV14Expr.exprString(.number(42.0)) == "42")
+        #expect(ExtensionV14Expr.exprString(.number(3.5)) == "3.5")
+        #expect(ExtensionV14Expr.exprString(.number(1e-5)) == "0.00001")
+        #expect(ExtensionV14Expr.exprString(.number(-1.25e-5)) == "-0.0000125")
+        #expect(ExtensionV14Expr.exprString(.number(1e20)) == "100000000000000000000")
+        #expect(ExtensionV14Expr.exprString(.number(-1.25e20)) == "-125000000000000000000")
+
+        // Verify concat and fmt also use fixed-point output without scientific notation.
+        let model: [String: JSONValue] = [
+            "tiny": .number(1e-5),
+            "huge": .number(1e20),
+            "negZero": .number(-0.0),
+        ]
+        let expr: JSONValue = .object([
+            "$expr": .array([
+                .string("fmt"),
+                .string("{0}|{1}|{2}"),
+                .array([.string("get"), .string("tiny")]),
+                .array([.string("get"), .string("huge")]),
+                .array([.string("get"), .string("negZero")]),
+            ])
+        ])
+        #expect(ExtensionV14Expr.evalString(expr, model: model) == "0.00001|100000000000000000000|-0")
+    }
 }

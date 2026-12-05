@@ -86,9 +86,15 @@ public nonisolated enum ExtensionV14Expr {
 
     // MARK: - DataModel validation
 
+    private static func makeUnescapedSlashEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        return encoder
+    }
+
     /// Validates a UI v14 `DataModel` dictionary against all size, key, depth, array, primitive and prototype-key limits.
     public static func validateDataModel(_ model: [String: JSONValue]) throws(ExtensionV14Error) {
-        if let data = try? JSON.encoder.encode(model), data.count > dataModelBytesMost {
+        if let data = try? makeUnescapedSlashEncoder().encode(model), data.count > dataModelBytesMost {
             throw .modelTooLarge(bytes: data.count)
         }
         var totalKeys = 0
@@ -679,15 +685,63 @@ public nonisolated enum ExtensionV14Expr {
         case .string(let s): return s
         case .bool(let b): return b ? "true" : "false"
         case .number(let d):
-            guard d.isFinite else { return "" }
-            let clean = d == 0 ? 0.0 : d
-            if clean.rounded(.towardZero) == clean && abs(clean) < 9_007_199_254_740_992 {
-                return String(Int64(clean))
-            }
-            return String(clean)
+            return formatShortestFixed(d)
         case .array, .object:
             return (try? String(data: JSON.encoder.encode(v), encoding: .utf8)) ?? ""
         }
+    }
+
+    /// Formats a finite `Double` in shortest fixed-point decimal form (no scientific notation, preserving `-0`),
+    /// matching Go `strconv.FormatFloat(x, 'f', -1, 64)`.
+    private static func formatShortestFixed(_ d: Double) -> String {
+        guard d.isFinite else { return "" }
+        if d == 0 {
+            return d.sign == .minus ? "-0" : "0"
+        }
+        let prefix = d.sign == .minus ? "-" : ""
+        let raw = String(abs(d))
+
+        let mantissa: Substring
+        let exponent: Int
+        if let eIdx = raw.firstIndex(where: { $0 == "e" || $0 == "E" }) {
+            mantissa = raw[..<eIdx]
+            exponent = Int(raw[raw.index(after: eIdx)...]) ?? 0
+        } else {
+            mantissa = raw[...]
+            exponent = 0
+        }
+
+        let intPart: Substring
+        let fracPart: Substring
+        if let dotIdx = mantissa.firstIndex(of: ".") {
+            intPart = mantissa[..<dotIdx]
+            fracPart = mantissa[mantissa.index(after: dotIdx)...]
+        } else {
+            intPart = mantissa
+            fracPart = ""
+        }
+
+        var digits = String(intPart) + String(fracPart)
+        var pointPos = intPart.count + exponent
+
+        // Strip trailing fractional zeros strictly to the right of the decimal point (e.g. "42.0" -> "42").
+        while digits.count > max(pointPos, 0), digits.last == "0" {
+            digits.removeLast()
+        }
+        // Strip redundant leading integer zeros while keeping at least one integer digit.
+        while pointPos > 1, digits.first == "0" {
+            digits.removeFirst()
+            pointPos -= 1
+        }
+
+        if pointPos <= 0 {
+            return prefix + "0." + String(repeating: "0", count: -pointPos) + digits
+        }
+        if pointPos >= digits.count {
+            return prefix + digits + String(repeating: "0", count: pointPos - digits.count)
+        }
+        let splitIdx = digits.index(digits.startIndex, offsetBy: pointPos)
+        return prefix + digits[..<splitIdx] + "." + digits[splitIdx...]
     }
 
     /// Formats `value` with exact fixed decimal places in POSIX locale (matching Go `strconv.FormatFloat(n, 'f', digits, 64)`).
