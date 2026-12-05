@@ -21,9 +21,10 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-// The assistant's kb tools (tools_apps.go): kb_get's bounds on what it hands the model (#7316, the component's
-// kb_get_fit.go, whose own tests are in internal/assistant/knowledge), and what the tools say of the project tree, a
-// project's review state and sensitive documents. What the knowledge base does underneath is the component's (#22701).
+// The assistant's kb tools (tools_apps.go): that kb_get applies the component's bounds on what it hands the model
+// (#7316; what FoldPeople and FitKBGet themselves answer is tested in internal/assistant/knowledge, kb_get_fit_test.go),
+// and what the tools say of the project tree, a project's review state and sensitive documents. What the knowledge
+// base does underneath is the component's (#22701).
 
 func peopleIDs(n int) []string {
 	ids := make([]string, n)
@@ -103,10 +104,10 @@ func TestKBGetFoldsALargeProjectsPeople(t *testing.T) {
 	if err := json.Unmarshal(m["people"], &shown); err != nil {
 		t.Fatal(err)
 	}
-	want := append([]string{ids[1500], ids[2999], ids[7]}, ids[:7]...)
-	want = append(want, ids[8:18]...)
-	if strings.Join(shown, ",") != strings.Join(want, ",") {
-		t.Errorf("people shown:\n%v\nwant\n%v", shown, want)
+	// The entry's links reach the fold, so the people they rank come first; which 20 it then shows, in what order, is
+	// the component's (TestFoldPeopleRanksTwentyAndLeavesTheRestOfMetaJSON there).
+	if len(shown) != 20 || shown[0] != ids[1500] || shown[1] != ids[2999] {
+		t.Errorf("people shown:\n%v", shown)
 	}
 	note := prompts.RenderKBGetPeople(prompts.KBGetPeople{Shown: 20, Total: 3000, Meta: filepath.Join(path, "meta.json")})
 	if !strings.Contains(out, "\n}\n"+note+"\n\n") || !strings.Contains(note, "20 of the project's 3000 people") {

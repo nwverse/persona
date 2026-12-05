@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -239,6 +240,20 @@ func TestKBProjectPolicyAndSourceClosureLeaveCancelledTaskClosed(t *testing.T) {
 	after, ok, err := s.todo(ctx, before.ID)
 	if err != nil || !ok || !after.Cancelled() || after.DoneAt == nil || !after.DoneAt.Equal(*before.DoneAt) || len(e.Store.Log("garden", 10)) != 0 {
 		t.Fatalf("cancelled task or project timeline changed: %+v (%v)", after, err)
+	}
+}
+
+// The Service's run-time module switch reaches the knowledge base (ModuleSwitch), which asks it one thing: whether
+// lark-cli is there for the Lark minutes import (kb_lark.go). Switched off, the component finds no adapter and never
+// runs it; what it then does is the component's (TestKBLarkMinutesWithoutTheLarkModule there).
+func TestKBLarkMinutesFollowTheModuleSwitch(t *testing.T) {
+	off := New(Options{Hub: newFakeHub(), Logf: testLogf(t), ModulesOff: []string{"lark"}})
+	if cliport.Available(knowledgeHost{off}.ModuleSwitch()) {
+		t.Error("lark-cli is available to the knowledge base with the lark module switched off")
+	}
+	on := New(Options{Hub: newFakeHub(), Logf: testLogf(t)})
+	if got := cliport.Available(knowledgeHost{on}.ModuleSwitch()); got != cliport.InBuild() {
+		t.Errorf("lark-cli available %v with the module on, this build has the adapter %v", got, cliport.InBuild())
 	}
 }
 

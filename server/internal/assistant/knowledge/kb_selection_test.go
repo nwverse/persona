@@ -280,7 +280,7 @@ func TestKBSelectionSourcesUnavailableWithoutImporter(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
 	}
-	if out.Available || out.Reason != SelectionSourcesReasonHistoryUnavailable || len(out.Sources) != 0 {
+	if out.Available || out.Reason != selectionSourcesReasonHistoryUnavailable || len(out.Sources) != 0 {
 		t.Fatalf("expected an explicit unavailable advertisement: %+v", out)
 	}
 	if asked {

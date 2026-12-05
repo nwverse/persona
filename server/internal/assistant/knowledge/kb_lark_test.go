@@ -104,14 +104,13 @@ func TestKBLarkMinutesRespectsTheInterval(t *testing.T) {
 
 	r := &Rounds{}
 	s.LarkMinutes(context.Background(), e, r)
-	once := stub.ran()
 	s.LarkMinutes(context.Background(), e, r)
-	if once == 0 || stub.ran() != once {
-		t.Fatalf("ran %d then %d times, want once", once, stub.ran())
+	if stub.ran() != 1 {
+		t.Fatalf("ran %d times, want once (a round runs lark-cli once; a second round within the interval not at all)", stub.ran())
 	}
 	r.lark = time.Time{} // the interval passed
 	s.LarkMinutes(context.Background(), e, r)
-	if stub.ran() != 2*once {
+	if stub.ran() != 2 {
 		t.Fatalf("ran %d times, want twice after the interval passed", stub.ran())
 	}
 }

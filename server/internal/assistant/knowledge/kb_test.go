@@ -101,7 +101,7 @@ func TestKBOffAnswersTheHub(t *testing.T) {
 	if out, _, err := s.Request(ctx, assistantwire.MethodKBForget, json.RawMessage(`{"source":"x"}`)); err != nil || out.(assistantwire.KBForgotten) != (assistantwire.KBForgotten{}) {
 		t.Fatalf("forget: %v %v", out, err)
 	}
-	if _, _, err := s.Request(ctx, assistantwire.MethodKBPostsPut, json.RawMessage(`{"connector":"feed"}`)); !errors.Is(err, ErrKBNone) {
+	if _, _, err := s.Request(ctx, assistantwire.MethodKBPostsPut, json.RawMessage(`{"connector":"feed"}`)); !errors.Is(err, errKBNone) {
 		t.Fatalf("posts: %v", err)
 	}
 }
@@ -343,8 +343,8 @@ func TestKBKeptAsTheHubSays(t *testing.T) {
 	if e3 := kbEng(t, s); e3.AttachmentDaysBySource["chat"] != 3650 || e3.AttachmentDaysFor("chat") != 90 || e3.AttachmentDaysFor("other") != 30 || e3.Store != e.Store {
 		t.Fatalf("attachment days by source %+v", e3)
 	}
-	if !SameKBSettings(assistantwire.KBSettings{}, assistantwire.KBSettings{AttachmentDaysBySource: map[string]int{}}) ||
-		SameKBSettings(assistantwire.KBSettings{AttachmentDaysBySource: map[string]int{"a": 1}}, assistantwire.KBSettings{AttachmentDaysBySource: map[string]int{"a": 2}}) {
+	if !sameKBSettings(assistantwire.KBSettings{}, assistantwire.KBSettings{AttachmentDaysBySource: map[string]int{}}) ||
+		sameKBSettings(assistantwire.KBSettings{AttachmentDaysBySource: map[string]int{"a": 1}}, assistantwire.KBSettings{AttachmentDaysBySource: map[string]int{"a": 2}}) {
 		t.Fatal("sameKBSettings and attachment days by source")
 	}
 	f.mu.Lock()

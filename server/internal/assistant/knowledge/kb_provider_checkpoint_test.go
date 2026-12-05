@@ -91,8 +91,8 @@ func (h *kbCheckpointHarness) writeApprovedPlan(chats []connectorwire.HistoryCha
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	sel, ret := ConsentSelection(h.e)
-	reads := ConsentCurrentReads(rec, sel, ret, h.b.Connector.String())
+	sel, ret := consentSelection(h.e)
+	reads := consentCurrentReads(rec, sel, ret, h.b.Connector.String())
 	rec, err = historyconsentadapt.Apply(rec, historyconsentadapt.ApproveCommand(reads, instant.At(at)))
 	if err != nil {
 		h.t.Fatal(err)
@@ -205,19 +205,19 @@ func TestHistoryCheckpointProjectionGates(t *testing.T) {
 	h.writeApprovedPlan([]connectorwire.HistoryChat{{ID: "thread", Name: "Example", Kind: "dm"}}, time.Now().UTC())
 	cfg := h.f.hello.KB.History
 	now := time.Now()
-	if cp, ok := LookupHistoryCheckpoint(h.e, cfg, h.b, "", now); !ok || cp.State != "pending" || len(cp.Approval) != 64 {
+	if cp, ok := lookupHistoryCheckpoint(h.e, cfg, h.b, "", now); !ok || cp.State != "pending" || len(cp.Approval) != 64 {
 		t.Fatalf("pending projection %+v ok=%v", cp, ok)
 	}
 	if err := historyconsentadapt.WriteStop(h.data, assistantwire.KBHistoryStop{Code: "asked", By: "tool"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := LookupHistoryCheckpoint(h.e, cfg, h.b, "", now); ok {
+	if _, ok := lookupHistoryCheckpoint(h.e, cfg, h.b, "", now); ok {
 		t.Fatal("STOP must withdraw the projection")
 	}
 	if err := historyconsentadapt.RemoveStop(h.data); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := LookupHistoryCheckpoint(h.e, cfg, h.b, "1900-01-01", now); ok {
+	if _, ok := lookupHistoryCheckpoint(h.e, cfg, h.b, "1900-01-01", now); ok {
 		t.Fatal("a day outside retention must withhold the projection")
 	}
 	// A conflicting canonical archive identity withholds it.
@@ -225,7 +225,7 @@ func TestHistoryCheckpointProjectionGates(t *testing.T) {
 	if err := h.e.Store.PutChat(&kb.Chat{ID: chatID, Source: h.b.FiledAs, SourceID: "other-thread", Kind: "dm"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := LookupHistoryCheckpoint(h.e, cfg, h.b, "", now); ok {
+	if _, ok := lookupHistoryCheckpoint(h.e, cfg, h.b, "", now); ok {
 		t.Fatal("ambiguous archive identity must withhold the projection")
 	}
 }
