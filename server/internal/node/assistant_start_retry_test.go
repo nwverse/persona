@@ -33,6 +33,7 @@ func TestAssistantSendRetriesWhileClaudeIsMissing(t *testing.T) {
 	if err := os.Rename(claude, moved); err != nil {
 		t.Fatal(err)
 	}
+	onlyTheFakesFolderOnPath(t, filepath.Dir(claude))
 	back := make(chan error, 1)
 	go func() {
 		time.Sleep(500 * time.Millisecond) // npm writing the new install
@@ -64,25 +65,7 @@ func TestAssistantSendSaysTheCommandIsMissing(t *testing.T) {
 	if err := os.Remove(filepath.Join(bin, "claude")); err != nil {
 		t.Fatal(err)
 	}
-	// Nothing on PATH but the fake's emptied directory and the shells the launcher runs in. /usr/bin and /bin hold a
-	// claude wherever it is installed system-wide (npm install -g with the distribution's node), and macOS's login PATH
-	// may hold Homebrew's: this test would run that real one, with the machine's own credentials (#6257). So it fails,
-	// never skips or runs it, when a claude is still found, here or by the launcher's own shell.
-	shells := t.TempDir()
-	for _, name := range []string{"zsh", "bash", "sh"} {
-		if p, err := exec.LookPath(name); err == nil {
-			if err := os.Symlink(p, filepath.Join(shells, name)); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+shells)
-	if p, err := exec.LookPath("claude"); err == nil {
-		t.Fatalf("a claude is on the test's PATH (%s): this test must never run a real one", p)
-	}
-	if out, _ := loginShell(context.Background(), "command -v claude").Output(); len(strings.TrimSpace(string(out))) > 0 {
-		t.Fatalf("the launcher's shell finds a claude (%s): this test must never run a real one", strings.TrimSpace(string(out)))
-	}
+	onlyTheFakesFolderOnPath(t, bin)
 	n := codexTestNode(t)
 	withFakeHub(t, n)
 	start := time.Now()
@@ -152,5 +135,29 @@ func TestMissingFrom(t *testing.T) {
 		if got := missingFrom(tc.launcher, tc.lines, tc.notFound); got != tc.want {
 			t.Errorf("missingFrom(%s, %q, %v) = %q, want %q", tc.launcher, tc.lines, tc.notFound, got, tc.want)
 		}
+	}
+}
+
+// onlyTheFakesFolderOnPath leaves on PATH only the fake's folder and links to what the launcher and the fakes run (the
+// shells, sleep, cat), and fails the test if a claude is still found while the fake is away, by Go or by the launcher's
+// own shell. A claude in /usr/bin or /bin (a system-wide install, as on the test machine) or on macOS's login PATH
+// (Homebrew's) would otherwise answer instead, and the test would run that real one, with the machine's own credentials
+// (#6257, #23439). It fails rather than skips: a skip hid that the test never ran there.
+func onlyTheFakesFolderOnPath(t *testing.T, bin string) {
+	t.Helper()
+	tools := t.TempDir()
+	for _, name := range []string{"zsh", "bash", "sh", "sleep", "cat"} {
+		if p, err := exec.LookPath(name); err == nil {
+			if err := os.Symlink(p, filepath.Join(tools, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+tools)
+	if p, err := exec.LookPath("claude"); err == nil {
+		t.Fatalf("a claude is on the test's PATH (%s): this test must never run a real one", p)
+	}
+	if out, _ := loginShell(context.Background(), "command -v claude").Output(); len(strings.TrimSpace(string(out))) > 0 {
+		t.Fatalf("the launcher's shell finds a claude (%s): this test must never run a real one", strings.TrimSpace(string(out)))
 	}
 }
