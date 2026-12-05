@@ -24,8 +24,9 @@ func (p *testTaskPort) FleetReady() bool { return p.ready }
 
 type testTodoPort struct {
 	modapi.TodoPort
-	loaded bool
-	board  func(modapi.WorkspaceBoardQuery) (*modapi.WorkspaceBoard, error)
+	loaded  bool
+	board   func(modapi.WorkspaceBoardQuery) (*modapi.WorkspaceBoard, error)
+	history func(modapi.WorkspaceHistoryQuery) (modapi.WorkspaceHistoryPage, bool, error)
 }
 
 func (p *testTodoPort) InventoryLoaded() bool { return p.loaded }
@@ -40,6 +41,9 @@ func (p *testTodoPort) WorkspaceGovernance() modapi.WorkspaceGovernancePort {
 }
 func (p *testTodoPort) WorkspaceBoard(_ context.Context, q modapi.WorkspaceBoardQuery) (*modapi.WorkspaceBoard, error) {
 	return p.board(q)
+}
+func (p *testTodoPort) WorkspaceHistory(_ context.Context, q modapi.WorkspaceHistoryQuery) (modapi.WorkspaceHistoryPage, bool, error) {
+	return p.history(q)
 }
 
 type testHost struct {
