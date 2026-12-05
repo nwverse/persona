@@ -210,6 +210,9 @@ func (pl *plan) report(w io.Writer) {
 	if len(other) > 0 {
 		fmt.Fprintf(w, "left out on this platform (moved, package clause only): %s\n", strings.Join(other, ", "))
 	}
+	for _, e := range pl.embeds {
+		fmt.Fprintf(w, "embedded, moves with %s: %s\n", strings.Join(e.by, ", "), e.path)
+	}
 
 	im, roots := imports{}, map[string]bool{}
 	fmt.Fprintf(w, "\n## Service members the set uses from outside it (%d methods, %d fields)\n\n", len(pl.hostMethods), len(pl.hostFields))
@@ -249,13 +252,15 @@ func (pl *plan) report(w io.Writer) {
 	fmt.Fprintf(w, "\n## Export surface: what the rest of the package uses from the set (%d)\n\n", len(pl.exports))
 	for _, obj := range sortedObjs(pl.exports) {
 		u := pl.exports[obj]
-		to := pl.toName + "." + pl.exported[obj]
-		if pl.isServiceMethod(obj) {
-			to = "s." + pl.o.field + "." + pl.exported[obj]
-		}
+		name := pl.exported[obj]
 		if obj.Exported() {
-			to = pl.toName + "." + obj.Name()
-		} else if pl.exported[obj] == "" {
+			name = obj.Name()
+		}
+		to := pl.toName + "." + name
+		if pl.isServiceMethod(obj) {
+			to = "s." + pl.o.field + "." + name
+		}
+		if name == "" {
 			to = "TODO (name taken)"
 		}
 		kind := kindOf(obj)
@@ -274,7 +279,14 @@ func (pl *plan) report(w io.Writer) {
 		fmt.Fprintf(w, "\nunexported members of set types the rest uses:\n\n")
 		for _, obj := range sortedObjs(pl.restMembers) {
 			u := pl.restMembers[obj]
-			fmt.Fprintf(w, "- %s (%s): %d uses in %s\n", obj.Name(), p.fileOf(obj.Pos()), u.n, u.fileList())
+			kind, to := "field", "stays unexported"
+			if _, ok := obj.(*types.Func); ok {
+				kind = "method"
+			}
+			if n, ok := pl.members[obj]; ok {
+				to = "-> " + n
+			}
+			fmt.Fprintf(w, "- %s %s (%s) %s: %d uses in %s\n", kind, obj.Name(), p.fileOf(obj.Pos()), to, u.n, u.fileList())
 		}
 	}
 
