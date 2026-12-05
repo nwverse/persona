@@ -696,10 +696,10 @@ private fun SeamlessHtmlFooterControls(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        JIconButton(PersonaIcons.expandMessage, stringResource(R.string.settings_card_fullscreen), onExpand)
+        JIconButton(PersonaIcons.expandMessage, stringResource(R.string.settings_card_fullscreen), onExpand, tint = v35.ink3)
         if (!stopped) {
-            JIconButton(PersonaIcons.interrupt, stringResource(R.string.settings_card_html_stop), onStop)
+            JIconButton(PersonaIcons.interrupt, stringResource(R.string.settings_card_html_stop), onStop, tint = v35.ink3)
         }
-        JIconButton(PersonaIcons.retry, stringResource(R.string.settings_card_html_retry), onRetry)
+        JIconButton(PersonaIcons.retry, stringResource(R.string.settings_card_html_retry), onRetry, tint = v35.ink3)
     }
 }
