@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -13,41 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func todoProgressTask(todoID string) Task {
-	return Task{ID: "progress-check", Title: "Backfill check", Prompt: "Advance the backfill",
-		TodoID: todoID, Repeat: repeatInterval, EveryMinutes: 30, Enabled: true, Push: pushAsked}
-}
-
-func assessTodoRun(t *testing.T, s *Service, id string, change func()) (ScheduleRun, ScheduleTodoAssessment) {
-	t.Helper()
-	task, _ := taskByID(s, id)
-	before, _ := s.scheduledTodoSnapshot(t.Context(), task, ScheduleRun{})
-	task.todoBefore = &before
-	run := ScheduleRun{RefID: task.ID, At: time.Now().UTC(), Status: runOK, MachineID: "server", SessionID: "check",
-		TodoProgress: &ScheduleTodoAssessment{TodoID: task.TodoID, State: "pending"}}
-	run.ID = s.recordRun(run)
-	if change != nil {
-		change()
-	}
-	s.finishScheduledTodo(t.Context(), task, run)
-	_, runs := scheduleState(s)
-	for _, r := range runs {
-		if r.ID == run.ID && r.TodoProgress != nil {
-			return run, *r.TodoProgress
-		}
-	}
-	t.Fatal("missing assessment")
-	return run, ScheduleTodoAssessment{}
-}
-
-// assessTodoBaseline runs task id's first linked check, which only sets the baseline the next one compares with.
-func assessTodoBaseline(t *testing.T, s *Service, id string) {
-	t.Helper()
-	if _, result := assessTodoRun(t, s, id, nil); result.State != "baseline" || result.NoProgress != 0 {
-		t.Fatalf("the first linked run was more than a baseline: %+v", result)
-	}
-}
 
 func TestScheduledTodoEvidenceAndStreakReset(t *testing.T) {
 	for _, kind := range []string{"answer", "criterion", "explicit report"} {

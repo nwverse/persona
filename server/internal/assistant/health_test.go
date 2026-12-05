@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -7,33 +9,12 @@ import (
 	"regexp"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// healthHub is a fake hub with one machine: the main conversation and another of the assistant's own, and two of the
-// health space's (docs/assistant/health.md).
-func healthHub() *fakeHub {
-	f := claudeMDHub(Device{ID: "server", Name: "服务器", Kind: "local", Home: "/home/me"})
-	f.sessions["server"] = []proto.Session{
-		{SessionID: "main-0000-0000", Cwd: "/home/me/.persona/assistant", Assistant: true, Title: "Persona", LastText: "今天的会"},
-		{SessionID: "work-0000-0000", Cwd: "/home/me/.persona/assistant", Assistant: true, Title: "1105 | 研究 | 工作的事", LastText: "工作"},
-		{SessionID: "sleep-000-0000", Cwd: "/home/me/.persona/health", Assistant: true, Space: SpaceHealth, Title: "睡眠", LastText: "睡了 6 小时"},
-		{SessionID: "steps-000-0000", Cwd: "/home/me/.persona/health", Assistant: true, Title: "步数", LastText: "8000 步"}, // Space from its directory
-	}
-	return f
-}
-
-func spaceTool(t *testing.T, s *Service, self, name, args string) (string, bool) {
-	t.Helper()
-	res := s.Tool(context.Background(), ToolCall{MachineID: "server", SessionID: self, Name: name, Arguments: json.RawMessage(args)})
-	b, _ := json.Marshal(res)
-	return string(b), res.IsError
-}
 
 // Each space lists only its own conversations, in the app's list and to the conversation tools.
 func TestHealthSpaceIsolation(t *testing.T) {
@@ -191,39 +172,6 @@ func TestHealthSpaceTasksAndRefusals(t *testing.T) {
 	if out, _ := spaceTool(t, s, "gone-0000-0000", "conversations_list", `{}`); strings.Contains(out, "sleep-000") || strings.Contains(out, "steps-000") {
 		t.Fatalf("an unlisted caller saw the health conversations: %s", out)
 	}
-}
-
-// answerOutbound answers the next permission card on the phone (allow or not), checking it is tool's from conversation self
-// and says what goes out.
-func answerOutbound(t *testing.T, s *Service, self, tool, says string, allow bool) {
-	t.Helper()
-	answerOutboundIn(t, s, self, tool, says, "/home/me/.persona/health", allow)
-}
-
-// answerOutboundIn is answerOutbound for a conversation in directory cwd.
-func answerOutboundIn(t *testing.T, s *Service, self, tool, says, cwd string, allow bool) {
-	t.Helper()
-	go func() {
-		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-			if qs := s.pendingQuestions(); len(qs) == 1 {
-				ix := qs[0]
-				summaryMatches := strings.Contains(ix.Summary, says)
-				if s.inputCardSource(ix, false) == cardConfirmOutbound {
-					summaryMatches = summaryMatches || strings.Contains(string(ix.ToolInput), says)
-				}
-				if ix.Kind != proto.IxPermission || ix.ToolName != tool || ix.SessionID != self || !summaryMatches ||
-					ix.Cwd != cwd {
-					t.Errorf("card: %+v", ix)
-				}
-				raw, _ := json.Marshal(proto.Resolution{Allow: &allow})
-				if _, err := s.Action(context.Background(), Action{Op: "answer", InteractionID: ix.ID, Answer: raw}); err != nil {
-					t.Error(err)
-				}
-				return
-			}
-		}
-		t.Error("no card on the phone")
-	}()
 }
 
 // What leaves the health space leaves with the user knowing (docs/assistant/health.md "Outbound", #3194): notify_user says there is

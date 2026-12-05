@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -37,13 +39,6 @@ func northStarDBOn(t *testing.T, dsn string) (*Service, *db.DB, string) {
 	s, _ := newQuietServiceOn(t, database)
 	setSettings(t, s, func(v *Settings) { v.Main, v.Leaders = "main-chat", []string{"dot-chat"} })
 	return s, database, dsn
-}
-
-func mustDo(t *testing.T, err error) {
-	t.Helper()
-	if err != nil {
-		t.Fatal(err)
-	}
 }
 
 func shanghai(t *testing.T) *time.Location {
