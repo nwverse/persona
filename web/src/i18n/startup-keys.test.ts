@@ -79,8 +79,11 @@ describe("startupMatcher", () => {
 
   it("keeps the Inbox's task and personal to-do copy in the lazy catalog for all three languages", () => {
     const configured = startupMatcher(startup);
-    for (const key of ["linked_task", "legacy_linked_task", "linked_personal_todo", "following_task",
-      "unlink_task", "stop_following", "unlink_task_failed", "refresh_links_failed"] as const) {
+    for (const key of [
+      "linked_task", "suggested_task", "legacy_linked_task", "linked_personal_todo", "following_task",
+      "confirm_task_link", "dismiss_task_link", "rebind_task_link", "unlink_task", "stop_following",
+      "confirmed_task_toast", "confirm_task_failed", "dismiss_task_failed", "unlink_task_failed", "refresh_links_failed",
+    ] as const) {
       expect(configured(`inbox-inboxdetail.${key}`), key).toBe(false);
       for (const catalog of [inboxDetailEn, inboxDetailJa, inboxDetailZh]) expect(catalog[key], key).toMatch(/\S/);
     }
@@ -89,11 +92,15 @@ describe("startupMatcher", () => {
       for (const catalog of [inboxLineEn, inboxLineJa, inboxLineZh]) expect(catalog[key], key).toMatch(/\S/);
     }
     expect(inboxDetailZh.linked_task).toBe("关联任务");
+    expect(inboxDetailZh.suggested_task).toBe("可能相关");
     expect(inboxDetailZh.linked_personal_todo).toBe("已加入待办");
     for (const key of Object.keys(inboxTaskLinkEn)) {
       expect(configured(`inbox-task-link.${key}`), key).toBe(false);
     }
-    for (const key of ["action_short", "menu_link_existing", "menu_create_task", "route_agent_if_live", "route_supervisor_first"] as const) {
+    for (const key of [
+      "action_short", "menu_link_existing", "menu_create_task", "route_agent_if_live", "route_supervisor_first",
+      "rebind_title", "rebind_from_notice", "rebind_current", "submit_rebind", "rebound_toast", "rebind_failed", "no_other_active_tasks",
+    ] as const) {
       for (const catalog of [inboxTaskLinkEn, inboxTaskLinkJa, inboxTaskLinkZh]) expect(catalog[key], key).toMatch(/\S/);
     }
   });
@@ -124,15 +131,15 @@ describe("startupMatcher", () => {
     }
   });
 
-  it("keeps main-chat header feedback eager without loading the new-main dialog's words", () => {
+  it("keeps main-chat header feedback eager and defers clear and new-main action copy", () => {
     const configured = startupMatcher(startup);
     for (const key of [
       "back_to_main", "clear", "clear_failed", "close", "compact", "compacting", "compacted",
-      "compact_failed", "compact_start_failed", "copy_info", "details", "knowledge", "new_main_ellipsis", "new_main_elsewhere",
+      "compact_failed", "compact_start_failed", "copy_info", "details", "knowledge", "new_main_ellipsis",
     ]) expect(configured(`assistant-assistantchat.${key}`), key).toBe(true);
     for (const key of [
       "new_main_done_carried", "new_main_done", "new_main_failed", "new_main_title", "new_main", "new_main_body",
-      "carry_summary", "carry_summary_hint",
+      "carry_summary", "carry_summary_hint", "new_main_elsewhere", "open_archived",
     ]) expect(configured(`assistant-assistantchat.${key}`), key).toBe(false);
   });
 
@@ -151,7 +158,7 @@ describe("startupMatcher", () => {
     }
   });
 
-  it("keeps only the cold engine, workflow, attached-photo and side-panel words in startup", () => {
+  it("keeps only the cold engine, workflow and side-panel words in startup", () => {
     const configured = startupMatcher(startup);
     const catalogs: Record<string, Record<string, string>> = {
       "lib-engines": engineMessages,
@@ -166,7 +173,9 @@ describe("startupMatcher", () => {
         "untitled", "running_in_background", "line_name", "line_more", "agent", "agents_progress", "agent_failed",
         "phase_untitled", "expand_run", "collapse_run",
       ]),
-      "chat-attachedphotos": new Set(["photo", "more_one", "more_other"]),
+      // the photo blocks draw from a chunk of their own (views/chat/LazyPhotos.tsx), which waits for the rest of the
+      // catalog like every lazy import, so their words load with it (#23435)
+      "chat-attachedphotos": new Set(),
       sidepanel: new Set(["back", "background", "close", "conversation_tasks", "conversation_tasks_empty"]),
     };
     for (const [namespace, messages] of Object.entries(catalogs)) {
@@ -248,8 +257,6 @@ describe("startupMatcher", () => {
       "assistant-tasks.tray_empty_progress",
       "assistant-tasks.tray_empty_review",
       "assistant-tasks.tray_empty_verify",
-      "assistant-tasks.tray_expand",
-      "assistant-tasks.tray_restore",
       "assistant-tasks.tray_shelved_hint",
       "assistant-tasks.tray_shelved_one",
       "assistant-tasks.tray_shelved_other",

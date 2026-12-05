@@ -1357,7 +1357,7 @@ continue to answer the question waiting at submission.
 
 ### Decisions raised outside a supervisor
 
-(#8235, `assistant/outside_decisions.go`.) An authorized extension, or a script on a connected computer through `personad decision`, can raise a rich owner decision without holding an Agent session or a model turn open. It supplies the same question, why it is the owner's call, 2–4 options and outcomes, recommendation and cost of waiting, plus the background and whether the action is reversible. The manager derives the displayed source from the authenticated extension or computer, never from text the caller supplies. That source and the background appear in the existing decision background, so web, iOS and Android need no new field.
+(#8235, `assistant/outside_decisions.go`.) An authorized extension, or a script on a connected computer through `personad decision`, can raise a rich owner decision without holding an Agent session or a model turn open. It supplies the same question, why it is the owner's call, 2–4 options and outcomes, recommendation and cost of waiting, plus the background and whether the action is reversible. The manager derives the displayed source from the authenticated extension or computer, never from text the caller supplies. That source and the background appear in the existing decision background, so older clients need no new field; the to-do's ask also sends them apart (#23241): the source as `outside` (`kind`, `name`) in place of a `from`, the caller's background as `stands`.
 
 - **Its own backing row**: every outside decision has a durable `odc_…` caller id and a separate `todo_od_…` row carrying the ordinary Needs-you ask. An optional `todo_id` associates the backing row with an existing open to-do through `part_of`; it never replaces an ask already on that to-do. Without `todo_id` the decision stands alone and its push opens the main chat, respecting that chat's mute and health-conversation rules. The existing option buttons, one-tap recommendation, three fixed answers, text answers and decision push all answer this backing ask. The backing row is deliberately not quiet: standalone or attached, it is in the same Needs-you list, count and badges as a supervisor's decision. Its `part_of` association never rolls the ask onto the parent, so the backing row stays the request's one answer home and a quiet parent cannot hide its count. Its `NoCard` flag only stops the Lark retry from adding another card; it does not hide the ask or its explicit decision push. When the owner directly completes (`PATCH` with `done: true`) or deletes (`DELETE`) a pending backing row from the app, the manager atomically withdraws the pending decision first (`state: "withdrawn"`, no answer recorded, push/card cleared, and any bot handoff declined) before completing or deleting the row, preserving the caller's durable history so polling is never stranded. Non-owner callers (extensions with `todos.write` and assistant tools) are still refused (`outside_decision_pending`) while the decision is pending.
 - **Polling, not a second answer channel**: the caller polls its decision and gets `pending`, `answered` or `withdrawn`, the answer and its `answered_by` (`owner` or `default`). Only the authenticated caller that raised it can read or withdraw it; another caller gets the same 404 as an unknown id. A caller-stable optional `ref` makes a lost raise response safe to retry: the identical normalized request returns the original id without another card or push, while the same ref with different content is 409 `decision_ref_conflict`.
@@ -1917,6 +1917,18 @@ A row's right-click menu ends with **Select**, which starts selecting with that 
 a row picks it and opens the bar's actions there for all that is picked (the owner, 2026-12-03; `views/todo-row-menu.ts`,
 `features/todos/list/TodoBulkBar.tsx`).
 
+**Selecting several (iPhone and iPad, #23288)**, as the web's touch does it: a row's long-press menu starts with **Select**,
+which starts selecting with that row picked, and the list's menu (Filter and Sort) starts with **Select**, with none picked.
+While selecting, a tap picks or unpicks a row (its pick mark takes the tick's place, as the Inbox's rows do, #2059), the top
+bar says how many are picked with Done, which ends it, and the bar in place of the tabs has **Complete**, **Change Date**
+(Today, Tomorrow, Next Week, Pick a Date…, No Due Date; a to-do due at a time keeps its time on the new day, the web's
+`duePatch`) and **Delete**. Each ends selecting and says what it did with Undo in the toast (`Theme.Motion.todoUndo`, the
+single tick's): Complete closes the open ones and leaves concerns to their report, and Undo reopens those still closed;
+Change Date's Undo moves them back; Delete asks first with the count, then the rows leave at once while their DELETEs wait on
+the device until the toast is gone and the window is over, so Undo sends nothing (nothing undeletes a to-do on the hub; an
+app ended inside the window deletes nothing). The picks, the plans and the windows are `apple/Persona/Views/Todos/TodoBulk.swift`
+(`TodoBulkTests`); `TodosSelectUITests` walks it against the mock hub (`MOCK_TODO_LIST=1`).
+
 ## Restores and Someday
 
 #10226 (`assistant/todo_marks.go`), from stage 1 of the To-dos redesign (`docs/design/proposals/todos-redesign.md`,
@@ -2053,6 +2065,9 @@ A connected manager with the module off returns 404 for every route under `/api/
 | `GET /api/v1/modules/task-workspace/capabilities` | `200` with `["module.task-workspace"]` while loaded. |
 | `GET /api/v1/modules/task-workspace/health` | `204` once the shared to-do inventory and Fleet data are ready, or `503` while waiting for them. |
 | `POST /api/v1/modules/task-workspace/progress` | The Progress button: `202` with `{started, tasks, waiting}` (a progress run started, or the one under way and its counts), `503` while the progress conversation is not available. |
+| `POST /api/v1/modules/task-workspace/triage/window` | Starts a one-off triage of a past window of the owner's words, `{since, until, max_new}`: `202` with the run; `409` `window_running` (with the run) or `triage_busy`; `503` while the triage is unavailable ([owner-utterances.md](owner-utterances.md) "Sorting a past window"). |
+| `GET /api/v1/modules/task-workspace/triage/window` | `200` with the latest window run, and with `?rows=1` what each line became (the owner's words, masked and cut short); `404` `no_window_run` before the first. |
+| `POST /api/v1/modules/task-workspace/triage/corrections` | Records the owner's correction of a line, `{line, verdict, task}` (`task` or `not_task`; `new_task` naming the task it opened): `200`; `404` `no_line` or `no_task`; `400` for a correction the queue refuses. |
 
 The board is fetched on demand. Rows with execution work stay on the board even if they have personal reminder
 fields. It uses the v2 status buckets and the Core terminal phases. A task with a saved completion time and no

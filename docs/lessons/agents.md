@@ -174,6 +174,12 @@ Before continuing an approved plan, confirm that its completed turn is still the
   retain its matching snapshot and recheck competing task ownership before admission. Explicit source selection is
   a separate contract.
 
+## Rex status records can outlive their foreground process (#22900)
+
+Rex keeps a completed OSC 7501 record after the shell regains the foreground. Compare both the record owner's PID
+and process name to the current foreground before using a report. A status event can raise refresh priority while
+the new snapshot decides whether the record still belongs to the pane's Agent.
+
 ## Persona's own agy hooks: report only, own one key, prove the pane (#13729)
 
 - A herdr-core OSC 7501 blocked can outlive an AGY turn. Heal it only when matching hooks, an idle summary without
@@ -2236,6 +2242,11 @@ as the cwd in the key so `..` aliases cannot create two logical workspaces.
 defaults to an estimate from available system memory (1 resident worker per 2 GiB available memory, using
 `/proc/meminfo` `MemAvailable` capped by cgroup limits on Linux, free memory on Windows, and total memory on macOS,
 falling back to 4 when unreadable), always clamped to 1–64 with `PERSONA_AGY_SHARED_MAX` taking precedence (#21106).
+Memory alone let a computer with 64 GiB free and two cores run 32 workers, so the default is now the smaller of that
+estimate and two workers per usable core (`os.availableParallelism()`, narrowed by a cgroup v2 `cpu.max` quota on
+Linux); the explicit variable still overrides both (#23413). The pool reports its limit, busy and waiting counts to the
+node (`runtime.pools`), and the hub treats `agy_pool_full` / `agy_upgrading` / `agy_cold_start_timeout` as a wait, not a
+failure: a refused start queues until there is room, bounded by `runtime_busy_max_wait_minutes` (one hour).
 At capacity, retire the least recently used idle worker; active turns, permissions, exports and native background work
 pin only their own worker (never the default shared worker from unrelated directories). If every slot stays busy past
 `PERSONA_AGY_SHARED_ADMISSION_WAIT_MS` (default five seconds), `session.start` fails promptly with `agy_pool_full`

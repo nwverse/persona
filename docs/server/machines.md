@@ -168,6 +168,7 @@ The first sample lacks CPU and network rates (need two readings); fields are omi
 | Metric | Linux | macOS | Windows |
 | --- | --- | --- | --- |
 | Claude processes (`claude_procs`) | The node user's running claude command lines in the cached `/proc` walk (native binary and node/bun running a claude script, every config directory); omitted off Linux, so the hub skips its process cap rather than reading zero | Omitted | Omitted |
+| Runtime pools (`runtime_pools`) | Each connected runtime's bounded worker pools as it last reported them (`runtime.pools`, #23413): runtime id, pool name, its launchers, limit, busy and waiting; the latest sample only, not kept. Read by the admission gate | Same | Same |
 | CPU | Difference of `/proc/stat` readings: busy = total − idle − iowait (I/O wait is idle, like top id + wa; guest is already in user, not counted again); same per-core calculation, latest sample only (not stored) | Resident `iostat -n 0 -w 10`, latest line's 100 − id (past 10-second average; first line is since-boot average, discarded) | Difference of `GetSystemTimes`: busy = kernel + user − idle (kernel includes idle, DPC and interrupts); per-core via `NtQuerySystemInformation(SystemProcessorPerformanceInformation)`, latest sample only; no per-core above 64 logical processors (processor groups) |
 | GPU (`gpus`) | Current utilization and video memory for each NVIDIA GPU reported by `nvidia-smi`. The node reads its background collector without waiting for a GPU query. Utilization is the driver's busy percentage over its sampling period. Used and total video memory are in bytes. Unavailable or stale readings are omitted. | Omitted | Omitted |
 | Load | First column of `/proc/loadavg` | `sysctl vm.loadavg` (binary struct loadavg) | None (Windows has no load average), omitted |
@@ -506,6 +507,12 @@ removing the **Machine Monitoring** name and entry point.
 
 - **Entry points** (all open `MachinesView`): **Machines** in the new shell drawer; **Settings › Machines**; **Machines** at the bottom of the Agents list's top-left menu (`MachineListRoute`, opens in the right column on iPad);
   Mac sidebar **Machines** (⌘5). Top-right ⓘ on Projects / machine projects opens machine detail (`MachineDetailRoute`).
+- **Resources** (#21802, #23628; the Machines page renamed): three summary tiles side by side (today's tokens with their
+  pace against a usual day, the computers, the tightest subscription quota; `ResourcesSummaryViews.swift`, values from
+  `ResourcesSummary.swift` / `ResourcesTiles.swift` in PersonaWire), then a segmented control showing one section: **Usage**
+  (today's card, then the Token Usage cards), **Computers** (the page below) or **Quotas** (the subscription windows). A tile
+  opens its section. The sidebar opens Usage, and so does the new chat's token calendar; Settings, the Agents list's menu
+  and the readiness sheet open Computers (`MachineListRoute(section:)`, DEBUG `-openResourcesSection`).
 - **Machines page** (`MachinesView`): top line "N/M online · K with high readings · J Agents need you" (K counts machines with any alert, CPU, memory, disk or load, so it never says "load"; #12519). Under it **Today's Tokens** (`TodayTokensCard`, #4973): the total, every token per minute now,
   the cache hit rate, and each computer's share as a bar in shades of the text ink (not the kinds' colors). One card per machine (`MachineCard`): OS icon, name, OS · cores · memory (one line),
   online / offline (last online time and SSH error when offline); alert tags ("Alerts" below); Agent counts **Needs you / Working / Idle** (Idle = Unread + Seen + Unknown,

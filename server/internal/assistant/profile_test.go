@@ -10,11 +10,15 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -239,7 +243,7 @@ func TestRecordingDaysKeepsLastGoodOnReadFailure(t *testing.T) {
 
 	// Never successfully read, and the read fails: there is no good value to keep.
 	expire()
-	st.setFailSetting(errors.New("database locked"))
+	st.FailSettings(errors.New("database locked"))
 	if _, ok := s.settingsLastGood(ctx); ok {
 		t.Fatal("never read + failure: want !ok")
 	}
@@ -251,10 +255,10 @@ func TestRecordingDaysKeepsLastGoodOnReadFailure(t *testing.T) {
 	}
 
 	// The user picked 365; a failure past the 5s freshness keeps serving 365 instead of falling back to 14.
-	st.setFailSetting(nil)
+	st.FailSettings(nil)
 	setSettings(t, s, func(v *Settings) { v.RecordingDays = days(365) })
 	expire()
-	st.setFailSetting(errors.New("database locked"))
+	st.FailSettings(errors.New("database locked"))
 	if v, ok := s.settingsLastGood(ctx); !ok || v.RecordingDays == nil || *v.RecordingDays != 365 {
 		t.Fatalf("failure with last-good: ok=%v days=%v", ok, v.RecordingDays)
 	}
@@ -268,7 +272,7 @@ func TestRecordingDaysKeepsLastGoodOnReadFailure(t *testing.T) {
 	}
 
 	// A successful refresh still picks up a value another hub wrote (the 5s freshness behaviour is unchanged).
-	st.setFailSetting(nil)
+	st.FailSettings(nil)
 	if err := st.PutSetting(ctx, settingsKey, Settings{RecordingDays: days(30)}); err != nil {
 		t.Fatal(err)
 	}
@@ -279,11 +283,11 @@ func TestRecordingDaysKeepsLastGoodOnReadFailure(t *testing.T) {
 
 	// Failing again serves the new last-good value (30); once the database recovers the read works again.
 	expire()
-	st.setFailSetting(errors.New("database busy"))
+	st.FailSettings(errors.New("database busy"))
 	if d := s.recordingAudioDaysNow(); d != 30 {
 		t.Fatalf("failure after refresh: days=%d, want 30", d)
 	}
-	st.setFailSetting(nil)
+	st.FailSettings(nil)
 	expire()
 	if d := s.recordingAudioDaysNow(); d != 30 {
 		t.Fatalf("recovered: days=%d, want 30", d)
@@ -422,6 +426,18 @@ func TestSettingsTool(t *testing.T) {
 	}
 	if out := tool(`{"action":"get","key":"assistant.main_tasks_quiet"}`); out != "true" {
 		t.Fatalf("quiet: %s", out)
+	}
+	if key := modapi.OwnerWordsTriageEnabledKey; slices.Contains(ownSettingKeys(s), key) {
+		get := `{"action":"get","key":"` + key + `"}`
+		if out := tool(get); out != "false" {
+			t.Fatalf("triage default: %s", out)
+		}
+		for _, step := range []struct{ proposed, want string }{{"true", "true"}, {"null", "false"}} {
+			go answer(true)
+			if out := tool(`{"action":"set","key":"` + key + `","value":` + step.proposed + `}`); !strings.Contains(out, "updated") || tool(get) != step.want {
+				t.Fatalf("triage setting %s: %s", step.proposed, out)
+			}
+		}
 	}
 }
 
@@ -598,4 +614,107 @@ func TestProfileKeepsOpenTodoAgents(t *testing.T) {
 	if p == nil || !slices.Equal(p.Keep, want) {
 		t.Fatalf("keep: %+v", p)
 	}
+}
+
+type labsSeenHub struct {
+	*fakeHub
+	events chan json.RawMessage
+}
+
+func (h labsSeenHub) Broadcast(ctx context.Context, b Broadcast) {
+	h.fakeHub.Broadcast(ctx, b)
+	h.events <- b.Message
+}
+
+func readLabsSeen(t *testing.T, w *httptest.ResponseRecorder) []string {
+	t.Helper()
+	var view struct {
+		Seen []string `json:"labs_seen"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &view); w.Code != http.StatusOK || err != nil || view.Seen == nil {
+		t.Fatalf("want a successful view with a labs_seen array, got %d %s", w.Code, w.Body)
+	}
+	return view.Seen
+}
+
+func TestLabsSeenSettingsRouteAndBroadcast(t *testing.T) {
+	f := newFakeHub().withMachine()
+	h := labsSeenHub{f, make(chan json.RawMessage, 8)}
+	s := withSettings(t, f, New(Options{Hub: h, Logf: testLogf(t)}))
+	e := &todoEnv{t: t, s: s, f: f}
+	const path = "/api/v1/assistant"
+	w, view := permissionSettingsRequest(t, s, "GET", path, s.managerIdentity(), "full", "")
+	if seen := readLabsSeen(t, w); len(seen) != 0 {
+		t.Fatalf("initial seen IDs = %v", seen)
+	}
+	if !view.WorkGuide || !view.TodosV2 {
+		t.Fatalf("expected both graduated Labs on before any receipts: work guide=%t, to-dos=%t", view.WorkGuide, view.TodosV2)
+	}
+	if w := e.doAs(roleAnswer, "PUT", path, `{"labs_seen":["terminal"]}`); w.Code != http.StatusForbidden {
+		t.Fatalf("answer role: %d %s", w.Code, w.Body)
+	}
+	for _, body := range []string{`{"labs_seen":"terminal"}`, `{"labs_seen":[42]}`, `{"labs_seen":[null]}`} {
+		if w := e.do("PUT", path, body); w.Code != http.StatusBadRequest {
+			t.Fatalf("invalid receipt %s: %d %s", body, w.Code, w.Body)
+		}
+	}
+	want := []string{"terminal", "work_guide"}
+	for _, body := range []string{`{"labs_seen":[" work_guide ","terminal","work_guide"]}`, `{"labs_seen":["terminal"]}`, `{"labs_seen":[]}`} {
+		if got := readLabsSeen(t, e.doAs(roleFull, "PUT", path, body)); !slices.Equal(got, want) {
+			t.Fatalf("PUT %s: %v, want %v", body, got, want)
+		}
+	}
+	select {
+	case raw := <-h.events:
+		var event assistantwire.LabsSeenEvent
+		if err := json.Unmarshal(raw, &event); err != nil || event.Type != assistantwire.LabsSeenEventType || !slices.Equal(event.LabsSeen, want) {
+			t.Fatalf("broadcast = %s", raw)
+		}
+	default:
+		t.Fatal("receipt was not broadcast")
+	}
+	if len(h.events) != 0 || len(f.pushed()) != 0 || len(f.lastSnapshot().Interactions) != 0 {
+		t.Fatal("duplicate receipts broadcast or marking seen asked for approval")
+	}
+	want = []string{"terminal", "todos_v2", "work_guide"}
+	if got := readLabsSeen(t, e.do("PUT", path, `{"labs_seen":["todos_v2"],"recent_task_chats":true}`)); !slices.Equal(got, want) {
+		t.Fatalf("mixed settings update: %v, want %v", got, want)
+	}
+	if got := readLabsSeen(t, e.do("PUT", path, `{"main_tasks_quiet":false}`)); !slices.Equal(got, want) {
+		t.Fatalf("unrelated settings update lost receipts: %v, want %v", got, want)
+	}
+	if v := s.settings(context.Background()); v.RecentTaskChats == nil || !*v.RecentTaskChats {
+		t.Fatal("mixed update did not apply the other setting")
+	}
+}
+
+func TestLabsSeenConcurrentUnionAndPersistence(t *testing.T) {
+	todoStores(t, func(t *testing.T, e *todoEnv, database *db.DB) {
+		const path = "/api/v1/assistant"
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		var want []string
+		for i := range 12 {
+			id := fmt.Sprintf("trial-%02d", i)
+			want = append(want, id)
+			wg.Go(func() {
+				<-start
+				body := fmt.Sprintf(`{"labs_seen":[%q]}`, id)
+				if w := e.do("PUT", path, body); w.Code != http.StatusOK {
+					t.Errorf("PUT %s: %d %s", body, w.Code, w.Body)
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+		if got := readLabsSeen(t, e.do("GET", path, "")); !slices.Equal(got, want) {
+			t.Fatalf("concurrent writes: %v, want %v", got, want)
+		}
+		if database != nil {
+			reloaded := newTodoEnv(t, database)
+			if got := readLabsSeen(t, reloaded.do("GET", path, "")); !slices.Equal(got, want) {
+				t.Fatalf("on a restarted manager: %v, want %v", got, want)
+			}
+		}
+	})
 }

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -55,13 +57,11 @@ func (st *providerReadFailureStore) recover() {
 }
 
 func providerSettings(st *memStore) (map[string][]byte, int) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	result := maps.Clone(st.vals)
+	result := maps.Clone(st.RawPrefix(""))
 	for key, value := range result {
 		result[key] = bytes.Clone(value)
 	}
-	return result, st.puts
+	return result, st.Puts()
 }
 
 func providerPushes(f *fakeHub) []DeviceCall {
@@ -290,9 +290,7 @@ func TestProviderReadFailureMissingSettingAllowsFirstCreation(t *testing.T) {
 
 func TestProviderReadFailureInvalidJSONIsNotEmpty(t *testing.T) {
 	s, f, st := providerReadFixture(t)
-	st.mu.Lock()
-	st.vals[launchersManagedKey] = []byte(`[{"name":"partial"},`)
-	st.mu.Unlock()
+	st.SetRaw(launchersManagedKey, []byte(`[{"name":"partial"},`))
 	before, writes := providerSettings(st.memStore)
 	pushes := providerPushes(f)
 	for _, call := range []struct{ method, path, body string }{

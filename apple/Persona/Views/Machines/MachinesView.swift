@@ -5,7 +5,10 @@ import PersonaWire
 /// The machine pages are pushed by value (MachineListRoute, MachineDetailRoute) and so are the chats they open
 /// (SessionKey): a page pushed with `NavigationLink { … }` that pushes by value puts the new page *under* itself, so a
 /// tap seemed to do nothing (Settings › Machines › a card; Machine Details › an agent). Every stack that shows them registers both.
-struct MachineListRoute: Hashable {}
+struct MachineListRoute: Hashable, Sendable {
+    var section: ResourcesSection? = nil
+    init(section: ResourcesSection? = nil) { self.section = section }
+}
 struct MachineDetailRoute: Hashable {
     var ref: MachineRef
     init(_ ref: MachineRef) { self.ref = ref }
@@ -60,18 +63,26 @@ struct AgentTally: Equatable {
     }
 }
 
-/// Machines (docs/server/machines.md「App」): every machine on one screen, what needs a look first. A card each: online or not,
-/// the system, its agents (Needs You / Working / Idle), CPU / memory / network now and over the last hour, what is too high,
-/// a build unlike the hub's with Redeploy. The machine list is live; the metrics refresh every 10 s while the page is
-/// on screen and the app is in front. A tap opens the machine.
+/// Resources (#21802, docs/web/web.md "Resources"): computers, token usage and subscription quotas in one place. The
+/// phone layout picked for it (#23628): three summary tiles side by side (today's tokens with pace against a usual day,
+/// the computers, the tightest quota), then a segmented control showing one section at a time: Token Usage, Computers
+/// or Subscription Quotas. A tile's tap switches to its section.
 struct MachinesView: View {
-    var settingsScope = false
+    var settingsScope: Bool
+    var initialSection: ResourcesSection?
+    /// The section on show: the route's, else Computers in Settings (its computers are the assistant's own) and Token
+    /// Usage elsewhere. Kept while the page lives, however the route that pushed it was built.
+    @State private var section: ResourcesSection
     @State private var settingsContext: AssistantSettingsRequestScope?
     @State private var settingsMachines: [Machine] = []
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var phase
     @Environment(\.tabIsActive) private var inFront
     @State private var metricsLoader = MachineMetricsLoader()
+    @State private var tokenUsage = TokenUsageModel()
+    @State private var projectRange = 2
+    @State private var pickedDay: String?
+    @State private var pickedHour: HeatGrid.Cell?
     private var metrics: [MachineRef: MachineMetrics] { metricsLoader.metrics }
     /// The groups whose hub keeps no metrics (404: before machine monitoring): their cards have no CPU / memory / network.
     private var unmonitoredGroups: Set<String> { metricsLoader.unmonitoredGroups }
@@ -83,8 +94,15 @@ struct MachinesView: View {
     @State private var limitSheet: MachineLimitItem?
     #if DEBUG
     @State private var limitShotOpened = false
+    @State private var debugSectionRead = false
     #endif
     private var unmonitored: Bool { !unmonitoredGroups.isEmpty && unmonitoredGroups.count >= model.groupIDs.count }
+
+    init(settingsScope: Bool = false, initialSection: ResourcesSection? = nil) {
+        self.settingsScope = settingsScope
+        self.initialSection = initialSection
+        _section = State(initialValue: initialSection ?? (settingsScope ? .computers : .tokens))
+    }
 
     var body: some View {
         // Behind another section (the Mac keeps the page, `MacPageStack`): as they are now, not followed push by push.
@@ -93,51 +111,52 @@ struct MachinesView: View {
         let agents = MachineDetailView.agentsByMachine(model, inFront: inFront)
         let tallies = Dictionary(machines.map { ($0.ref, AgentTally(agents[$0.ref] ?? [])) }, uniquingKeysWith: { a, _ in a })
         let alerts = Dictionary(machines.map { ($0.ref, alertLevel($0)) }, uniquingKeysWith: { a, _ in a })
+        let fleet = ResourcesFleetSummary.compute(machines.map { m in
+            ResourcesFleetMachine(id: m.ref.path, name: m.name, online: m.online,
+                                  cores: m.system?.cores, memory: m.system?.memory, metrics: metrics[m.ref])
+        })
+        let usageCards = machines.compactMap { metrics[$0.ref]?.usage }
+
+        let today = ResourcesTodaySummary.compute(hours: tokenUsage.hours, cards: usageCards)
+        let curve = tokenUsage.hours.map { ResourcesTodayCurve.build(hours: $0, used: today.used) }
+
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.m) {
-                if !machines.isEmpty {
-                    summary(machines, alerts: alerts.values.filter { $0 > .normal }, waiting: tallies.values.reduce(0) { $0 + $1.needsYou })
-                }
                 #if DEBUG
                 // Simulator screenshots of the usage cards (#13173): the cards first, not below every computer.
                 if ProcessInfo.processInfo.arguments.contains("-showUsageCardsDemo") { UsageWindowsCard() }
                 #endif
-                // Today's tokens across the computers, from their cards' usage (#4973).
-                let shares = machines.compactMap { m in metrics[m.ref]?.usage.map { (name: m.name, usage: $0) } }
-                if !shares.isEmpty { TodayTokensCard(shares: shares) }
-                if model.isMultiHub {
-                    // Several groups of hubs: one block each, under its name (docs/protocol/multi-hub.md).
-                    ForEach(model.groupIDs, id: \.self) { g in
-                        let mine = machines.filter { $0.group == g }
-                        if !mine.isEmpty {
-                            groupHeader(g, machines: mine)
-                            grid(mine, tallies: tallies, alerts: alerts)
-                        }
+
+                ResourcesSummaryTiles(today: today, sparkline: curve?.sparkline() ?? [], fleet: fleet, section: section,
+                                      onSelect: { section = $0 })
+
+                SegmentedChoice(String(localized: "resources.sections", defaultValue: "Section", comment: "Resources page: the segmented control's spoken name"),
+                                [(value: ResourcesSection.tokens, label: String(localized: "Usage")), // no "token" in beginner copy (#23679)
+                                 (value: .computers, label: String(localized: "Computers")),
+                                 (value: .quotas, label: String(localized: "resources.segment.quotas", defaultValue: "Quotas", comment: "Resources segment: subscription quotas"))],
+                                selection: $section)
+                    .accessibilityIdentifier("resources.sections")
+                    .padding(.top, Theme.Space.xs)
+
+                switch section {
+                case .tokens:
+                    VStack(alignment: .leading, spacing: Theme.Space.l) {
+                        ResourcesTodayCard(summary: today, curve: curve)
+                        TokenUsageContent(usage: tokenUsage, projectRange: $projectRange,
+                                          pickedDay: $pickedDay, pickedHour: $pickedHour)
                     }
-                } else {
-                    grid(machines, tallies: tallies, alerts: alerts)
-                }
-                #if DEBUG
-                if !ProcessInfo.processInfo.arguments.contains("-showUsageCardsDemo") { UsageWindowsCard() }
-                #else
-                UsageWindowsCard()
-                #endif
-                if machines.isEmpty, model.canAddComputer {
-                    EmptyStateView(symbol: Theme.Icon.machines, title: String(localized: "No computers yet"),
-                                   message: String(localized: "Add one and Persona can work on it for you."),
-                                   action: (String(localized: "Add Computer"), { adding = .add }))
-                } else if machines.isEmpty {
-                    // A hub without machines_add: computers are added in its admin page, as before.
-                    EmptyStateView(symbol: Theme.Icon.machines, title: String(localized: "No machines yet"), message: String(localized: "Once the hub is connected, the hub machine and the computers it connects to appear here."))
-                } else if !unmonitored {
-                    // What load counts, under the cards that show it (#12519): the number alone read as a wrong one.
-                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                        Text("CPU, memory and network update every 10 seconds. Charts show the last hour.")
-                        Text(MachineCard.loadDefinition)
+                    .accessibilityIdentifier("resources.section.tokens")
+                case .computers:
+                    computersSection(machines, tallies: tallies, alerts: alerts)
+                        .accessibilityIdentifier("resources.section.computers")
+                case .quotas:
+                    #if DEBUG
+                    if !ProcessInfo.processInfo.arguments.contains("-showUsageCardsDemo") {
+                        ResourcesQuotasSection().accessibilityIdentifier("resources.section.quotas")
                     }
-                    .font(Theme.Font.label).foregroundStyle(.secondary)
-                    .padding(.horizontal, Theme.Space.xs)
-                    .accessibilityIdentifier("machines.footnote")
+                    #else
+                    ResourcesQuotasSection().accessibilityIdentifier("resources.section.quotas")
+                    #endif
                 }
             }
             .padding(Theme.Space.l)
@@ -145,6 +164,15 @@ struct MachinesView: View {
         #if DEBUG
         // `-openMachinesFootnote YES`: the page opens at its foot, where it says what load counts (screenshots, #12519).
         .defaultScrollAnchor(UserDefaults.standard.bool(forKey: "openMachinesFootnote") ? .bottom : nil)
+        .onAppear {
+            // `-openResourcesSection tokens|computers|quotas` (screenshots), read once: coming back from a computer
+            // keeps the section chosen since. The footnote's shot is on Computers.
+            guard !debugSectionRead else { return }
+            debugSectionRead = true
+            let d = UserDefaults.standard
+            if let raw = d.string(forKey: "openResourcesSection"), let s = ResourcesSection(rawValue: raw) { section = s }
+            else if d.bool(forKey: "openMachinesFootnote") { section = .computers }
+        }
         #endif
         .themedGroupedPage()
         .navigationDestination(item: $usageMap) { UsageMapView(route: $0) }
@@ -152,7 +180,7 @@ struct MachinesView: View {
             let mm = metrics[item.ref]
             MachineLimitSheet(machineName: item.name, alert: item.live(mm, cores: (mm?.system ?? model.machine(item.ref)?.system)?.cores))
         }
-        .navigationTitle("Machines")
+        .navigationTitle(String(localized: "Resources"))
         // Large wherever it is pushed (the Agents list's stack would make it inline, and the principal item below would
         // then hide the title); the bar's middle is only for Connecting… and the like.
         .navigationBarTitleDisplayMode(.large)
@@ -181,9 +209,11 @@ struct MachinesView: View {
             async let refreshed: Void = model.refresh()
             async let metricsLoaded: Void = loadMetrics()
             async let usageLoaded: Void = UsageWindowsStore.shared.load(model)
+            async let tokensLoaded: Void = tokenUsage.loadAll()
             await refreshed
             await metricsLoaded
             await usageLoaded
+            await tokensLoaded
         }
         .tabActiveTask(id: phase == .active) {
             guard phase == .active else { return } // in the background or another tab: nothing to draw, nothing to fetch
@@ -198,6 +228,53 @@ struct MachinesView: View {
         .tabActiveTask(id: phase == .active ? "usage" : "") {
             guard phase == .active else { return }
             await UsageWindowsStore.shared.poll(model)
+        }
+        .tabActiveTask(id: phase == .active ? "tokens" : "") {
+            guard phase == .active else { return }
+            await tokenUsage.loadAll()
+            await tokenUsage.pollHours()
+        }
+    }
+
+    /// The Computers section: how many are online and what needs a look, then the cards (most pressing first), each
+    /// opening its computer; or how to add the first one.
+    @ViewBuilder
+    private func computersSection(_ machines: [Machine], tallies: [MachineRef: AgentTally], alerts: [MachineRef: MetricLevel]) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.m) {
+            if !machines.isEmpty {
+                let activeAlerts = alerts.values.filter { $0 > .normal }
+                let waiting = tallies.values.reduce(0) { $0 + $1.needsYou }
+                summary(machines, alerts: activeAlerts, waiting: waiting)
+            }
+            if model.isMultiHub {
+                // Several groups of hubs: one block each, under its name (docs/protocol/multi-hub.md).
+                ForEach(model.groupIDs, id: \.self) { g in
+                    let mine = machines.filter { $0.group == g }
+                    if !mine.isEmpty {
+                        groupHeader(g, machines: mine)
+                        grid(mine, tallies: tallies, alerts: alerts)
+                    }
+                }
+            } else {
+                grid(machines, tallies: tallies, alerts: alerts)
+            }
+            if machines.isEmpty, model.canAddComputer {
+                EmptyStateView(symbol: Theme.Icon.machines, title: String(localized: "No computers yet"),
+                               message: String(localized: "Add one and Persona can work on it for you."),
+                               action: (String(localized: "Add Computer"), { adding = .add }))
+            } else if machines.isEmpty {
+                // A hub without machines_add: computers are added in its admin page, as before.
+                EmptyStateView(symbol: Theme.Icon.machines, title: String(localized: "No machines yet"), message: String(localized: "Once the hub is connected, the hub machine and the computers it connects to appear here."))
+            } else if !unmonitored {
+                // What load counts, under the cards that show it (#12519): the number alone read as a wrong one.
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    Text("CPU, memory and network update every 10 seconds. Charts show the last hour.")
+                    Text(MachineCard.loadDefinition)
+                }
+                .font(Theme.Font.label).foregroundStyle(.secondary)
+                .padding(.horizontal, Theme.Space.xs)
+                .accessibilityIdentifier("machines.footnote")
+            }
         }
     }
 
@@ -532,66 +609,6 @@ struct MachineCard: View {
             return MetricPoint(t: t)
         }
         return (points, values)
-    }
-}
-
-/// Today's tokens across the computers (#4973): the total, every token per minute now, the cache hit rate, and each
-/// computer's share as a bar in shades of the text ink (the four kinds' colors are the charts').
-struct TodayTokensCard: View {
-    var shares: [(name: String, usage: UsageCard)]
-
-    var body: some View {
-        let today = shares.reduce(UsageTokens()) { $0 + $1.usage.today }
-        let perMinute = shares.reduce(Int64(0)) { $0 + $1.usage.perMinute }
-        let ranked = shares.filter { $0.usage.today.total > 0 }.sorted { $0.usage.today.total > $1.usage.today.total }
-        VStack(alignment: .leading, spacing: Theme.Space.m) {
-            Text("Today's Tokens").font(Theme.Font.heading)
-            EqualColumns {
-                cell(String(localized: "Total [Token Usage]"), TokenFormat.count(today.total))
-                cell(String(localized: "Now [Token Usage]"), TokenFormat.perMinute(perMinute))
-                cell(String(localized: "Cache Hit Rate"), today.hitRate.map { $0.formatted(.percent.precision(.fractionLength(0))) } ?? "—")
-            }
-            if today.total > 0 {
-                GeometryReader { g in
-                    // A small share's minimum width comes out of the large ones, so the bar ends at the card's edge.
-                    let widths = ShareBar.widths(ranked.map { Double($0.usage.today.total) }, width: g.size.width,
-                                                 gap: Theme.Space.xxs, minimum: Theme.Size.dotXS)
-                    HStack(spacing: Theme.Space.xxs) {
-                        ForEach(Array(widths.enumerated()), id: \.offset) { i, w in
-                            Capsule().fill(Color.primary.opacity(Self.shade(i))).frame(width: w)
-                        }
-                    }
-                }
-                .scaledFrame(height: Theme.Size.dotS)
-                .accessibilityHidden(true)
-                FlowLayoutRow {
-                    ForEach(Array(ranked.enumerated()), id: \.offset) { i, s in
-                        HStack(spacing: Theme.Space.xs) {
-                            Circle().fill(Color.primary.opacity(Self.shade(i))).scaledFrame(width: Theme.Size.dotS, height: Theme.Size.dotS)
-                            Text(s.name).font(Theme.Font.label).lineLimit(1)
-                            Text(TokenFormat.count(s.usage.today.total)).font(Theme.Font.label.monospacedDigit()).foregroundStyle(.secondary)
-                        }
-                        .accessibilityElement(children: .combine)
-                    }
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .card(padding: 14)
-        .accessibilityIdentifier("machines.tokens")
-    }
-
-    /// The share bar's shade for the i-th largest: darkest first.
-    static func shade(_ i: Int) -> Double { max(0.85 - Double(i) * 0.2, 0.2) }
-
-    private func cell(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-            Text(title).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
-            Text(value).font(Theme.Font.bodyStrong.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.7)
-                .contentTransition(.numericText())
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
     }
 }
 
