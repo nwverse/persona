@@ -88,7 +88,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if (in.Permission != nil || in.WorkGuide != nil || in.TodosV2 != nil || in.RestartAutoResume != nil ||
-		in.TasksKernel.isSet() ||
+		in.TasksKernel.isSet() || in.SettingsV2.isSet() ||
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
 		in.TodosV2QuietHoursPatch != nil || in.TodosV2DigestWindowMinutes != nil ||
@@ -574,6 +574,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.TasksKernel.isSet() {
 			v.TasksKernel = in.TasksKernel
 		}
+		if in.SettingsV2.isSet() {
+			v.SettingsV2 = in.SettingsV2
+		}
 		if in.TodosV2 != nil {
 			v.TodosV2 = in.TodosV2
 		}
@@ -780,6 +783,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		saved.todosV2QuietHours() != beforeTodoSettings.todosV2QuietHours() ||
 		saved.todosV2DigestWindowMinutes() != beforeTodoSettings.todosV2DigestWindowMinutes() ||
 		saved.tasksKernelOn() != beforeTodoSettings.tasksKernelOn() ||
+		saved.SettingsV2.enabled() != beforeTodoSettings.SettingsV2.enabled() ||
 		saved.agentsHighlightsOn() != beforeTodoSettings.agentsHighlightsOn() ||
 		saved.timelineHighlightsOn() != beforeTodoSettings.timelineHighlightsOn() ||
 		saved.supervisedTasksQuietUnreadOn() != beforeTodoSettings.supervisedTasksQuietUnreadOn() {
