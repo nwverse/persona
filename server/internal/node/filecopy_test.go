@@ -266,4 +266,25 @@ func TestCopyOneDoesNotDestroyPreExistingDestinationOnCollision(t *testing.T) {
 		}
 	}
 	n.copyBeforeTreeHook = nil
+
+	// 8. Deeply nested directory tree copies in O(1) directory file descriptors without EMFILE.
+	if runtime.GOOS != "windows" {
+		deepRoot := filepath.Join(home, "proj", "deep")
+		cur := deepRoot
+		const depth = 150
+		for range depth {
+			cur = filepath.Join(cur, "d")
+		}
+		makeFile(t, filepath.Join(cur, "leaf.txt"), "deep-leaf")
+		if _, err := makeCall(t, n, "file.copy", map[string]any{"paths": []string{"~/proj/deep"}, "dir": "~/dest"}); err != nil {
+			t.Fatalf("deep directory copy failed: %v", err)
+		}
+		dstLeaf := filepath.Join(home, "dest", "deep")
+		for range depth {
+			dstLeaf = filepath.Join(dstLeaf, "d")
+		}
+		if got, rerr := os.ReadFile(filepath.Join(dstLeaf, "leaf.txt")); rerr != nil || string(got) != "deep-leaf" {
+			t.Fatalf("deep leaf content mismatch: got=%q err=%v", string(got), rerr)
+		}
+	}
 }

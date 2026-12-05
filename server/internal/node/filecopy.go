@@ -278,27 +278,42 @@ func relaxTreeModesInRoot(parent *os.Root, name string, expected os.FileInfo) {
 	if expected != nil && !os.SameFile(expected, info) {
 		return
 	}
-	sub, err := parent.OpenRoot(name)
+	top, err := parent.OpenRoot(name)
 	if err != nil {
 		return
 	}
-	defer sub.Close()
-	if st, err := sub.Stat("."); err != nil || !st.IsDir() || !os.SameFile(info, st) {
+	defer top.Close()
+	if st, err := top.Stat("."); err != nil || !st.IsDir() || !os.SameFile(info, st) {
 		return
 	}
-	_ = sub.Chmod(".", 0o700)
-	dirF, err := sub.Open(".")
-	if err != nil {
-		return
-	}
-	ents, err := dirF.ReadDir(-1)
-	_ = dirF.Close()
-	if err != nil {
-		return
-	}
-	for _, e := range ents {
-		if e.IsDir() {
-			relaxTreeModesInRoot(sub, e.Name(), nil)
+	queue := []string{"."}
+	for len(queue) > 0 {
+		rel := queue[0]
+		queue = queue[1:]
+		if rel != "." {
+			st, err := top.Lstat(rel)
+			if err != nil || !st.IsDir() {
+				continue
+			}
+		}
+		_ = top.Chmod(rel, 0o700)
+		dirF, err := openNoBlockInRoot(top, rel)
+		if err != nil {
+			continue
+		}
+		ents, err := dirF.ReadDir(-1)
+		_ = dirF.Close()
+		if err != nil {
+			continue
+		}
+		for _, e := range ents {
+			if e.IsDir() {
+				childRel := e.Name()
+				if rel != "." {
+					childRel = filepath.Join(rel, e.Name())
+				}
+				queue = append(queue, childRel)
+			}
 		}
 	}
 }
@@ -410,124 +425,149 @@ func (n *Node) copyTreeIntoRoot(ctx context.Context, from string, dstParent *os.
 	return nil, false, nil // sockets, devices, pipes: left out
 }
 
+type copyDirFrame struct {
+	rel     string
+	srcFull string
+	dstFull string
+	perm    fs.FileMode
+	ents    []string
+	loaded  bool
+	next    int
+}
+
+// copyDirRoot iteratively traverses srcRoot into dstRoot using only the two top-level pinned os.Root handles
+// (O(1) directory file descriptors regardless of nesting depth), preserving sorted order and post-order chmod.
 func (n *Node) copyDirRoot(ctx context.Context, srcRoot *os.Root, srcFull string, dstRoot *os.Root, dstFull string, report *fileOperationReporter) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	dirF, err := srcRoot.Open(".")
-	if err != nil {
-		return err
-	}
-	ents, err := dirF.ReadDir(-1)
-	_ = dirF.Close()
-	if err != nil {
-		return err
-	}
-	slices.SortFunc(ents, func(a, b fs.DirEntry) int {
-		return strings.Compare(a.Name(), b.Name())
-	})
-	for _, e := range ents {
-		if err := n.copyDirEntryRoot(ctx, srcRoot, srcFull, dstRoot, dstFull, e.Name(), report); err != nil {
+	stack := []copyDirFrame{{rel: ".", srcFull: srcFull, dstFull: dstFull}}
+	for len(stack) > 0 {
+		if err := ctx.Err(); err != nil {
 			return err
+		}
+		top := &stack[len(stack)-1]
+		if !top.loaded {
+			dirF, err := openNoBlockInRoot(srcRoot, top.rel)
+			if err != nil {
+				return err
+			}
+			ents, err := dirF.ReadDir(-1)
+			_ = dirF.Close()
+			if err != nil {
+				return err
+			}
+			slices.SortFunc(ents, func(a, b fs.DirEntry) int {
+				return strings.Compare(a.Name(), b.Name())
+			})
+			top.ents = make([]string, len(ents))
+			for i, e := range ents {
+				top.ents[i] = e.Name()
+			}
+			top.loaded = true
+		}
+		if top.next >= len(top.ents) {
+			done := *top
+			stack = stack[:len(stack)-1]
+			if done.rel != "." {
+				if st, err := dstRoot.Lstat(done.rel); err != nil {
+					return err
+				} else if !st.IsDir() {
+					return errFileChanged
+				}
+				if err := dstRoot.Chmod(done.rel, done.perm); err != nil {
+					return err
+				}
+				report.fileDone()
+			}
+			continue
+		}
+		name := top.ents[top.next]
+		top.next++
+		childRel := name
+		if top.rel != "." {
+			childRel = filepath.Join(top.rel, name)
+		}
+		srcPath := filepath.Join(top.srcFull, name)
+		if n.offLimitsResolved(srcPath) != nil {
+			continue
+		}
+		dstPath := filepath.Join(top.dstFull, name)
+		if err := n.writableTree(dstPath); err != nil {
+			return err
+		}
+		info, err := srcRoot.Lstat(childRel)
+		if err != nil {
+			return err
+		}
+		switch {
+		case info.Mode()&fs.ModeSymlink != 0:
+			target, err := srcRoot.Readlink(childRel)
+			if err != nil {
+				return err
+			}
+			if err := dstRoot.Symlink(target, childRel); err != nil {
+				return err
+			}
+			report.fileDone()
+		case info.IsDir():
+			childDirF, err := openNoBlockInRoot(srcRoot, childRel)
+			if err != nil {
+				return err
+			}
+			fst, serr := childDirF.Stat()
+			_ = childDirF.Close()
+			if serr != nil || !fst.IsDir() || !os.SameFile(info, fst) {
+				if serr != nil {
+					return serr
+				}
+				return errFileChanged
+			}
+			if err := dstRoot.Mkdir(childRel, info.Mode().Perm()|0o700); err != nil {
+				return err
+			}
+			stack = append(stack, copyDirFrame{
+				rel:     childRel,
+				srcFull: srcPath,
+				dstFull: dstPath,
+				perm:    info.Mode().Perm(),
+			})
+		case info.Mode().IsRegular():
+			if err := copyRegularFileInRoot(ctx, srcRoot, dstRoot, childRel, info, report); err != nil {
+				return err
+			}
+		default:
+			report.fileDone() // sockets, devices, pipes: left out
 		}
 	}
 	return nil
 }
 
-func (n *Node) copyDirEntryRoot(ctx context.Context, srcRoot *os.Root, srcFull string, dstRoot *os.Root, dstFull, name string, report *fileOperationReporter) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	srcPath := filepath.Join(srcFull, name)
-	if n.offLimitsResolved(srcPath) != nil {
-		return nil
-	}
-	dstPath := filepath.Join(dstFull, name)
-	if err := n.writableTree(dstPath); err != nil {
-		return err
-	}
-	info, err := srcRoot.Lstat(name)
+func copyRegularFileInRoot(ctx context.Context, srcRoot, dstRoot *os.Root, rel string, info os.FileInfo, report *fileOperationReporter) error {
+	src, err := openNoBlockInRoot(srcRoot, rel)
 	if err != nil {
 		return err
 	}
-	switch {
-	case info.Mode()&fs.ModeSymlink != 0:
-		target, err := srcRoot.Readlink(name)
-		if err != nil {
-			return err
-		}
-		if err := dstRoot.Symlink(target, name); err != nil {
-			return err
-		}
-		report.fileDone()
-		return nil
-	case info.IsDir():
-		childSrc, err := srcRoot.OpenRoot(name)
-		if err != nil {
-			return err
-		}
-		defer childSrc.Close()
-		if fst, serr := childSrc.Stat("."); serr != nil || !fst.IsDir() || !os.SameFile(info, fst) {
-			if serr != nil {
-				return serr
-			}
-			return errFileChanged
-		}
-		if err := dstRoot.Mkdir(name, info.Mode().Perm()|0o700); err != nil {
-			return err
-		}
-		childDst, err := dstRoot.OpenRoot(name)
-		if err != nil {
-			return err
-		}
-		defer childDst.Close()
-		if dstLstat, lerr := dstRoot.Lstat(name); lerr != nil {
-			return lerr
-		} else if dstSt, serr := childDst.Stat("."); serr != nil || !dstLstat.IsDir() || !os.SameFile(dstLstat, dstSt) {
-			if serr != nil {
-				return serr
-			}
-			return errFileChanged
-		}
-		if err := n.copyDirRoot(ctx, childSrc, srcPath, childDst, dstPath, report); err != nil {
-			return err
-		}
-		if err := childDst.Chmod(".", info.Mode().Perm()); err != nil {
-			return err
-		}
-		report.fileDone()
-		return nil
-	case info.Mode().IsRegular():
-		src, err := openNoBlockInRoot(srcRoot, name)
-		if err != nil {
-			return err
-		}
-		defer src.Close()
-		fst, err := src.Stat()
-		if err != nil {
-			return err
-		}
-		if !fst.Mode().IsRegular() || !os.SameFile(info, fst) {
-			return errFileChanged
-		}
-		dst, err := dstRoot.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm()|0o600)
-		if err != nil {
-			return err
-		}
-		if _, err := copyFileContents(ctx, dst, src, report); err != nil {
-			_ = dst.Close()
-			return err
-		}
-		if err := dst.Chmod(info.Mode().Perm()); err != nil {
-			_ = dst.Close()
-			return err
-		}
-		if err := dst.Close(); err != nil {
-			return err
-		}
-		report.fileDone()
-		return nil
+	defer src.Close()
+	fst, err := src.Stat()
+	if err != nil {
+		return err
+	}
+	if !fst.Mode().IsRegular() || !os.SameFile(info, fst) {
+		return errFileChanged
+	}
+	dst, err := dstRoot.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm()|0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := copyFileContents(ctx, dst, src, report); err != nil {
+		_ = dst.Close()
+		return err
+	}
+	if err := dst.Chmod(info.Mode().Perm()); err != nil {
+		_ = dst.Close()
+		return err
+	}
+	if err := dst.Close(); err != nil {
+		return err
 	}
 	report.fileDone()
-	return nil // sockets, devices, pipes: left out
+	return nil
 }
