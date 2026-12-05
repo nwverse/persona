@@ -570,6 +570,17 @@ Assistant-owned cards that can prepare their operation also offer **Have a quest
 
 ## Setting cards
 
+The Settings v2 Labs preference is off by default. When enabled, chats that support tool discovery load
+`persona_settings` when needed. The tool's `list` action accepts optional `category` and `query` strings and
+returns up to 24 concise entries within 8 KiB. Category names come from each owner's catalog and default to the
+setting key's namespace. Search matches words against keys, categories, titles, and descriptions.
+
+The assistant's settings component reads the manager and extension catalogs locally and requests the hub's own
+entries through `settings.list_filtered`. Each owner filters its own metadata before returning summaries.
+A disconnected or older hub can leave its catalog unavailable while the other entries remain usable. With Labs off,
+the tool uses the original `settings.list` route and full descriptions. Setting changes continue to use the
+existing owner and its approval flow.
+
 A `persona_settings` change of one of the assistant's own settings (set, add, remove) is a card on the phone. Under the
 change itself (before → after) the card's text says which setting it is (title and key), why the assistant asks and the
 owner's own words that asked for it, and whether it can be undone (`assistant/settingcard/settingcard.go`). The tool takes
@@ -693,8 +704,16 @@ tool boundary: behind a long foreground command (a download without a timeout, a
 merges such a message into the turn with `turn/steer` ("Codex" below); a Claude in a terminal pane has Send Now (#1097).
 
 - **Switch**: `interject_background` in the assistant's settings (`GET/PUT /api/v1/assistant`, `persona_settings` key
-  `assistant.interject_background`), **off by default**. The manager adds `interject_background: true` to `assistant.send` and to the
-  `session.send` parameters it fills in (`SendParams`) while it is on. It decides for rounds the owner started.
+  `assistant.interject_background`), **off by default** (**Queue**). All clients (Web, Android, and iPhone/iPad/Mac) show this as a
+  two-option **Follow-up messages** selector (**Queue (default)** vs **Send immediately**; hidden against older hubs that omit
+  `interject_background`). The manager adds `interject_background: true` to `assistant.send` and to the `session.send` parameters
+  it fills in (`SendParams`) while it is on (and node `assistant_runtime.go` translates `interject_background: true` into
+  `steer: true` on runtimes such as Antigravity). It decides for rounds the owner started: while off, Antigravity queues
+  follow-ups and Claude waits for the current foreground step; while on, Antigravity steers unchanged-option follow-ups into
+  the active turn immediately (marking steered user items `queued: true` so the active turn does not split) and Claude 2.1.139+
+  moves foreground work to the background. Users can also force immediate delivery on individual queued items via **Send now**
+  (`session.queue.send_now`), which prefers non-destructive steering on Antigravity when eligible and falls back to cancelling
+  the active turn when options change or an approval ask is open.
 - **A round the owner did not start is always preempted** (#4926, `assistant/owner_preempt.go`). The default in one sentence:
   Persona answers you first when you write into a round you did not start. On a round of the background supervisor
   ([unified-entry.md](unified-entry.md) "Each round starts clean"), your message first waits for the round's turn to end, up to
