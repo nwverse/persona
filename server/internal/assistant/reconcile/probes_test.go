@@ -10,13 +10,11 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-func TestBuiltInPRProbesUseOnlyDeterministicCachedFacts(t *testing.T) {
+func TestPRProbeRequiresCompleteMergedUnion(t *testing.T) {
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	t.Run("cached merged PR", func(t *testing.T) {
 		h := newHarness(db.TodoRow{ID: "todo_1", CreatedAt: now.Add(-2 * time.Hour)}, now)
-		h.pr = func(context.Context, db.TodoRow) ([]PRFact, bool, error) {
-			return []PRFact{{URL: "https://forge.example/pr/1", Merged: true, ObservedAt: now.Add(-time.Minute)}}, true, nil
-		}
+		h.snapshot.PR = []PRFact{{URL: "https://forge.example/pr/1", Merged: true, ObservedAt: now.Add(-time.Minute)}}
 		if err := h.reconciler.Reconcile(context.Background(), h.store.todos["todo_1"], ModeRepair, false); err != nil {
 			t.Fatal(err)
 		}
@@ -25,7 +23,7 @@ func TestBuiltInPRProbesUseOnlyDeterministicCachedFacts(t *testing.T) {
 			t.Fatalf("proposal=%+v closes=%d", p, len(h.closes))
 		}
 	})
-	t.Run("persisted follow-up cache", func(t *testing.T) {
+	t.Run("persisted follow-up only after cold start", func(t *testing.T) {
 		h := newHarness(db.TodoRow{ID: "todo_1", CreatedAt: now.Add(-2 * time.Hour)}, now)
 		h.store.observations["todo_1"] = []db.TodoPRMergeObservation{{TodoID: "todo_1", URL: "https://forge.example/pr/2",
 			State: "merged", ObservedAt: timePointer(now.Add(-time.Minute))}}
@@ -36,131 +34,141 @@ func TestBuiltInPRProbesUseOnlyDeterministicCachedFacts(t *testing.T) {
 			t.Fatalf("kind=%q", got)
 		}
 	})
-	t.Run("one of two still open", func(t *testing.T) {
+	t.Run("union has two merged PRs", func(t *testing.T) {
 		h := newHarness(db.TodoRow{ID: "todo_1", CreatedAt: now.Add(-2 * time.Hour)}, now)
-		h.pr = func(context.Context, db.TodoRow) ([]PRFact, bool, error) {
-			return []PRFact{{URL: "https://forge.example/pr/1", Merged: true, ObservedAt: now},
-				{URL: "https://forge.example/pr/2", State: "open", ObservedAt: now}}, true, nil
+		h.snapshot.PR = []PRFact{{URL: "https://forge.example/pr/1", Merged: true, ObservedAt: now}}
+		h.store.observations["todo_1"] = []db.TodoPRMergeObservation{{TodoID: "todo_1", URL: "https://forge.example/pr/2",
+			State: "merged", ObservedAt: timePointer(now)}}
+		if err := h.reconciler.Reconcile(context.Background(), h.store.todos["todo_1"], ModeRepair, false); err != nil {
+			t.Fatal(err)
 		}
+		if p := h.store.proposal(t); p.ExternalRef != "https://forge.example/pr/1,https://forge.example/pr/2" {
+			t.Fatalf("incomplete union: %+v", p)
+		}
+	})
+	t.Run("open persisted PR blocks merged memory PR", func(t *testing.T) {
+		h := newHarness(db.TodoRow{ID: "todo_1", CreatedAt: now.Add(-2 * time.Hour)}, now)
+		h.snapshot.PR = []PRFact{{URL: "https://forge.example/pr/1", Merged: true, ObservedAt: now}}
+		h.store.observations["todo_1"] = []db.TodoPRMergeObservation{{TodoID: "todo_1", URL: "https://forge.example/pr/2",
+			State: "open", ObservedAt: timePointer(now)}}
 		if err := h.reconciler.Reconcile(context.Background(), h.store.todos["todo_1"], ModeAuto, true); err != nil {
 			t.Fatal(err)
 		}
 		h.assertNoAction(t)
 	})
-	t.Run("stale persisted state without timestamp", func(t *testing.T) {
+	t.Run("duplicates dedup before all merged", func(t *testing.T) {
 		h := newHarness(db.TodoRow{ID: "todo_1", CreatedAt: now.Add(-2 * time.Hour)}, now)
-		h.store.observations["todo_1"] = []db.TodoPRMergeObservation{{TodoID: "todo_1", URL: "https://forge.example/pr/2", State: "merged"}}
-		if err := h.reconciler.Reconcile(context.Background(), h.store.todos["todo_1"], ModeAuto, true); err != nil {
+		fact := PRFact{URL: "https://forge.example/pr/1/", Merged: true, ObservedAt: now}
+		h.snapshot.PR = []PRFact{fact, fact}
+		if err := h.reconciler.Reconcile(context.Background(), h.store.todos["todo_1"], ModeRepair, false); err != nil {
 			t.Fatal(err)
 		}
-		h.assertNoAction(t)
+		if p := h.store.proposal(t); p.Summary != "All 1 associated PR(s) are merged in cached forge state" {
+			t.Fatalf("not deduplicated: %+v", p)
+		}
 	})
-}
-
-func TestBuiltInBlockerProbeRequiresEveryBindingResolved(t *testing.T) {
-	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name     string
-		blockers []db.TodoBlockerRow
-		want     bool
+		snapshot Snapshot
+		err      error
 	}{
-		{name: "all resolved", want: true, blockers: []db.TodoBlockerRow{
-			{ID: "b1", State: db.TodoBlockerStateSatisfied, ResolvedAt: timePointer(now.Add(-2 * time.Minute))},
-			{ID: "b2", State: db.TodoBlockerStateSatisfied, ResolvedAt: timePointer(now.Add(-time.Minute))},
-		}},
-		{name: "active", blockers: []db.TodoBlockerRow{{ID: "b1", State: db.TodoBlockerStateActive}}},
-		{name: "cancelled is not resolved", blockers: []db.TodoBlockerRow{{ID: "b1", State: db.TodoBlockerStateCancelled, ResolvedAt: timePointer(now)}}},
-		{name: "resolved without evidence time", blockers: []db.TodoBlockerRow{{ID: "b1", State: db.TodoBlockerStateSatisfied}}},
-		{name: "mixed", blockers: []db.TodoBlockerRow{{ID: "b1", State: db.TodoBlockerStateSatisfied, ResolvedAt: timePointer(now)}, {ID: "b2", State: db.TodoBlockerStateActive}}},
+		{name: "pending", snapshot: Snapshot{PR: []PRFact{{URL: "https://forge.example/pr/1", State: "pending", ObservedAt: now}}}},
+		{name: "unknown", snapshot: Snapshot{PR: []PRFact{{URL: "https://forge.example/pr/1", State: "unknown"}}}},
+		{name: "open", snapshot: Snapshot{PR: []PRFact{{URL: "https://forge.example/pr/1", State: "open", ObservedAt: now}}}},
+		{name: "snapshot error", err: errors.New("todo snapshot unavailable")},
+		{name: "newer open wins over older merged", snapshot: Snapshot{PR: []PRFact{
+			{URL: "https://forge.example/pr/1", Merged: true, ObservedAt: now.Add(-time.Minute)},
+			{URL: "https://forge.example/pr/1", State: "open", ObservedAt: now},
+		}}},
+		{name: "same time conflict stays open", snapshot: Snapshot{PR: []PRFact{
+			{URL: "https://forge.example/pr/1", Merged: true, ObservedAt: now},
+			{URL: "https://forge.example/pr/1", State: "open", ObservedAt: now},
+		}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(db.TodoRow{ID: "todo_1", CreatedAt: now.Add(-2 * time.Hour)}, now)
-			h.store.blockers["todo_1"] = tc.blockers
-			if err := h.reconciler.Reconcile(context.Background(), h.store.todos["todo_1"], ModeRepair, false); err != nil {
-				t.Fatal(err)
-			}
-			if !tc.want {
-				h.assertNoAction(t)
-				return
-			}
-			p := h.store.proposal(t)
-			if p.EvidenceKind != KindBlockerResolved || p.ExternalRef != "b1,b2" || !p.ObservedAt.Equal(now.Add(-time.Minute)) {
-				t.Fatalf("proposal=%+v", p)
-			}
-		})
-	}
-}
-
-func TestMachineOnlineProbeRequiresExplicitOfflineWatch(t *testing.T) {
-	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
-	bound := db.TodoRow{ID: "todo_1", CreatedAt: now.Add(-2 * time.Hour), WaitingKind: db.WaitingKindExternal, WaitingOn: "machine_offline",
-		Responsible: &db.TodoResponsible{Kind: db.ResponsibleSession, MachineID: "machine-a"}}
-	for _, tc := range []struct {
-		name    string
-		row     db.TodoRow
-		online  bool
-		err     error
-		want    bool
-		nilHook bool
-	}{
-		{name: "bound and online", row: bound, online: true, want: true},
-		{name: "bound but offline", row: bound},
-		{name: "bound but probe error", row: bound, online: true, err: errors.New("machine state unavailable")},
-		{name: "bound without reader", row: bound, online: true, nilHook: true},
-		{name: "responsible machine alone is not a watch", row: db.TodoRow{ID: "todo_1", CreatedAt: now.Add(-2 * time.Hour),
-			Responsible: &db.TodoResponsible{Kind: db.ResponsibleSession, MachineID: "machine-a"}}, online: true},
-		{name: "waiting text alone is not a binding", row: db.TodoRow{ID: "todo_1", CreatedAt: now.Add(-2 * time.Hour),
-			WaitingKind: db.WaitingKindExternal, WaitingOn: "machine_offline"}, online: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness(tc.row, now)
-			if !tc.nilHook {
-				h.machine = func(_ context.Context, id string) (bool, error) {
-					if id != "machine-a" {
-						t.Fatalf("machine id=%q", id)
-					}
-					return tc.online, tc.err
-				}
-			} else {
-				h.reconciler.machine = nil
-			}
-			if err := h.reconciler.Reconcile(context.Background(), tc.row, ModeRepair, false); err != nil {
-				t.Fatal(err)
-			}
-			if !tc.want {
-				h.assertNoAction(t)
-				return
-			}
-			if got := h.store.proposal(t).EvidenceKind; got != KindMachineOnline {
-				t.Fatalf("kind=%q", got)
-			}
-		})
-	}
-}
-
-func TestAnyApplicableProbeFailureSuppressesOtherGradeA(t *testing.T) {
-	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
-	for _, tc := range []struct {
-		name       string
-		blockerErr error
-		observeErr error
-		blockers   []db.TodoBlockerRow
-	}{
-		{name: "blocker read error", blockerErr: errors.New("blocker cache unavailable")},
-		{name: "follow-up read error", observeErr: errors.New("follow-up cache unavailable")},
-		{name: "active blocker", blockers: []db.TodoBlockerRow{{ID: "active", State: db.TodoBlockerStateActive}}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness(db.TodoRow{ID: "todo_1", CreatedAt: now.Add(-2 * time.Hour)}, now)
-			h.pr = func(context.Context, db.TodoRow) ([]PRFact, bool, error) {
-				return []PRFact{{URL: "https://forge.example/pr/1", Merged: true, ObservedAt: now}}, true, nil
-			}
-			h.store.blockerErr, h.store.observedErr, h.store.blockers["todo_1"] = tc.blockerErr, tc.observeErr, tc.blockers
+			h.snapshot, h.snapshotErr = tc.snapshot, tc.err
 			if err := h.reconciler.Reconcile(context.Background(), h.store.todos["todo_1"], ModeAuto, true); err != nil {
 				t.Fatal(err)
 			}
 			h.assertNoAction(t)
 		})
+	}
+	t.Run("newer merged supersedes older open", func(t *testing.T) {
+		h := newHarness(db.TodoRow{ID: "todo_1", CreatedAt: now.Add(-2 * time.Hour)}, now)
+		h.snapshot.PR = []PRFact{{URL: "https://forge.example/pr/1", State: "open", ObservedAt: now.Add(-time.Minute)},
+			{URL: "https://forge.example/pr/1", Merged: true, ObservedAt: now}}
+		if err := h.reconciler.Reconcile(context.Background(), h.store.todos["todo_1"], ModeRepair, false); err != nil {
+			t.Fatal(err)
+		}
+		if len(h.store.proposals) != 1 {
+			t.Fatal("newer merged observation was not used")
+		}
+	})
+}
+
+func TestPRCloseRequiresNoActiveBlockersOrOpenChildren(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name       string
+		snapshot   Snapshot
+		blockerErr error
+		blockers   []db.TodoBlockerRow
+	}{
+		{name: "active blocker", blockers: []db.TodoBlockerRow{{ID: "active", State: db.TodoBlockerStateActive}}},
+		{name: "unknown blocker", blockers: []db.TodoBlockerRow{{ID: "unknown", State: "unknown"}}},
+		{name: "unfinished child", snapshot: Snapshot{OpenChildren: true}},
+		{name: "blocker read failure", blockerErr: errors.New("blockers unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(db.TodoRow{ID: "todo_1", CreatedAt: now.Add(-2 * time.Hour)}, now)
+			h.snapshot = tc.snapshot
+			h.snapshot.PR = []PRFact{{URL: "https://forge.example/pr/1", Merged: true, ObservedAt: now}}
+			h.store.blockerErr, h.store.blockers["todo_1"] = tc.blockerErr, tc.blockers
+			if err := h.reconciler.Reconcile(context.Background(), h.store.todos["todo_1"], ModeAuto, true); err != nil {
+				t.Fatal(err)
+			}
+			h.assertNoAction(t)
+		})
+	}
+}
+
+func TestSatisfiedDependencyIsOnlyAWakeSignal(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	// B depends on A. Even when A is done and B's persisted todo_done edge is satisfied, B has not started or completed.
+	h := newHarness(db.TodoRow{ID: "todo_B", CreatedAt: now.Add(-time.Hour)}, now)
+	h.store.todos["todo_A"] = db.TodoRow{ID: "todo_A", CreatedAt: now.Add(-2 * time.Hour), DoneAt: &now}
+	h.store.blockers["todo_B"] = []db.TodoBlockerRow{{ID: "depends_A", TargetRef: "todo_A", State: db.TodoBlockerStateSatisfied,
+		ResolvedAt: timePointer(now)}}
+	if err := h.reconciler.Reconcile(context.Background(), h.store.todos["todo_B"], ModeAuto, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.store.proposals) != 0 || len(h.closes) != 0 || h.store.todos["todo_B"].DoneAt != nil {
+		t.Fatalf("dependency wake became B completion: proposals=%d closes=%+v", len(h.store.proposals), h.closes)
+	}
+	// Direct injection cannot resurrect the removed close evidence kind.
+	legacy := Evidence{Grade: GradeA, Kind: Kind("blocker_resolved"), Source: "todo_blockers", ExternalRef: "depends_A",
+		Summary: "dependency resolved", ObservedAt: now}
+	proposal, err := h.reconciler.apply(context.Background(), h.store.todos["todo_B"], legacy, ModeAuto, true, false)
+	if err != nil || proposal != nil || len(h.closes) != 0 {
+		t.Fatalf("legacy blocker evidence acted: proposal=%+v err=%v", proposal, err)
+	}
+}
+
+func TestMachineRecoveryNeverProducesCloseEvidence(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	row := db.TodoRow{ID: "todo_watch", CreatedAt: now.Add(-time.Hour), WaitingKind: db.WaitingKindExternal, WaitingOn: "machine_offline",
+		Responsible: &db.TodoResponsible{Kind: db.ResponsibleSession, MachineID: "machine-a"}}
+	h := newHarness(row, now)
+	if err := h.reconciler.Reconcile(context.Background(), row, ModeAuto, true); err != nil {
+		t.Fatal(err)
+	}
+	h.assertNoAction(t)
+	legacy := Evidence{Grade: GradeA, Kind: Kind("machine_online"), Source: "machines", ExternalRef: "machine-a",
+		Summary: "machine can resume work", ObservedAt: now}
+	proposal, err := h.reconciler.apply(context.Background(), row, legacy, ModeAuto, true, false)
+	if err != nil || proposal != nil || len(h.closes) != 0 {
+		t.Fatalf("machine recovery acted as completion: proposal=%+v err=%v", proposal, err)
 	}
 }
 

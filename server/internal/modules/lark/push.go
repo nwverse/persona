@@ -146,8 +146,10 @@ func (s core) postPush(ctx context.Context, to assistantwire.SessionRef, title, 
 		mid, err := s.botPostTo(ctx, feishuTarget{}, "", ac.card, ac.fallback, k)
 		if err != nil {
 			s.logf("bots: push: %v", err)
-			if reminder != nil && botcard.RecipientInvalid(err) {
-				s.h.ReportTodoRecipientInvalid(ctx, reminder.todo, botcard.RecipientInvalidCode(err))
+			// This is the owner's own DM: only 311176 proves that recipient invalid. 230006/230013 are
+			// attributed only by the explicit todo-topic send path, not as evidence about an external contact here.
+			if reminder != nil && botcard.RecipientInvalidCode(err) == 311176 {
+				s.h.ReportTodoRecipientInvalid(ctx, reminder.todo, 311176)
 			}
 			var refused *rpc.Error
 			if reminder != nil && errors.As(err, &refused) && refused.Code == assistantwire.CodeChatDenied {

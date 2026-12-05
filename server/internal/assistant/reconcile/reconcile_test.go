@@ -24,6 +24,7 @@ type fakeStore struct {
 	blockerErr    error
 	observedErr   error
 	proposalErr   error
+	decideErr     error
 	markErr       error
 	recipientMark []string
 }
@@ -100,6 +101,9 @@ func (f *fakeStore) CreateTodoReconcileProposal(_ context.Context, p db.TodoReco
 func (f *fakeStore) DecideTodoReconcileProposal(_ context.Context, todoID, id, from, to string, at time.Time) (*db.TodoReconcileProposal, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.decideErr != nil {
+		return nil, false, f.decideErr
+	}
 	key, ok := f.byID[todoID+"\x00"+id]
 	if !ok {
 		return nil, false, db.ErrTodoReconcileProposalNotFound
@@ -166,30 +170,23 @@ type closeCall struct {
 }
 
 type harness struct {
-	store      *fakeStore
-	reconciler *Reconciler
-	closes     []closeCall
-	protection Protection
-	protectErr error
-	pr         PRProbe
-	machine    MachineProbe
+	store       *fakeStore
+	reconciler  *Reconciler
+	closes      []closeCall
+	snapshot    Snapshot
+	snapshotErr error
+	closeErr    error
 }
 
 func newHarness(row db.TodoRow, now time.Time) *harness {
 	h := &harness{store: newFakeStore(row)}
-	h.reconciler = newReconciler(h.store, config{Now: func() time.Time { return now }, PR: func(ctx context.Context, row db.TodoRow) ([]PRFact, bool, error) {
-		if h.pr == nil {
-			return nil, false, nil
-		}
-		return h.pr(ctx, row)
-	}, Machine: func(ctx context.Context, id string) (bool, error) {
-		if h.machine == nil {
-			return false, nil
-		}
-		return h.machine(ctx, id)
-	}, Protect: func(context.Context, db.TodoRow) (Protection, error) { return h.protection, h.protectErr },
+	h.reconciler = newReconciler(h.store, config{Now: func() time.Time { return now },
+		Snapshot: func(context.Context, db.TodoRow) (Snapshot, error) { return h.snapshot, h.snapshotErr },
 		Close: func(_ context.Context, id, reason string, work time.Time) (bool, error) {
 			h.closes = append(h.closes, closeCall{todoID: id, reason: reason, work: work})
+			if h.closeErr != nil {
+				return false, h.closeErr
+			}
 			row := h.store.todos[id]
 			if row.DoneAt != nil || row.ReopenedAt != nil && !row.ReopenedAt.Before(work) {
 				return false, nil
@@ -247,7 +244,8 @@ func TestWeakAndInconclusiveEvidenceHasZeroChange(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(db.TodoRow{ID: "todo_1", CreatedAt: now.Add(-2 * time.Hour)}, now)
-			h.pr = func(context.Context, db.TodoRow) ([]PRFact, bool, error) { return []PRFact{tc.fact}, true, tc.err }
+			h.snapshotErr = tc.err
+			h.snapshot.PR = []PRFact{tc.fact}
 			if err := h.reconciler.Reconcile(context.Background(), h.store.todos["todo_1"], ModeAuto, true); err != nil {
 				t.Fatal(err)
 			}
@@ -279,23 +277,43 @@ func TestPR2ANeverAutoAssociatesConversationClaims(t *testing.T) {
 func TestProtectedGradeANeverAutoCloses(t *testing.T) {
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
-		name       string
-		lifecycle  bool
-		protection Protection
+		name        string
+		id          string
+		lifecycle   bool
+		snapshot    Snapshot
+		snapshotErr error
+		blockerErr  error
+		blockers    []db.TodoBlockerRow
 	}{
-		{name: "irreversible", protection: Protection{WhyOwner: "irreversible"}},
-		{name: "visible to others", protection: Protection{WhyOwner: "visible_to_others"}},
+		{name: "irreversible", snapshot: Snapshot{WhyOwner: "irreversible"}},
+		{name: "visible to others", snapshot: Snapshot{WhyOwner: "visible_to_others"}},
 		{name: "lifecycle protected", lifecycle: true},
-		{name: "protection probe protected", protection: Protection{Protected: true}},
+		{name: "ask todo", id: "todo_ask_1"},
+		{name: "outside decision prefix", id: "todo_od_1"},
+		{name: "outside backing pending", snapshot: Snapshot{OutsidePending: true}},
+		{name: "pending accept", snapshot: Snapshot{PendingAccept: true}},
+		{name: "review user check", snapshot: Snapshot{ReviewState: "user_check"}},
+		{name: "review needs user", snapshot: Snapshot{ReviewState: "needs_user"}},
+		{name: "unverified criteria", snapshot: Snapshot{UnverifiedCriteria: true}},
+		{name: "unfinished child", snapshot: Snapshot{OpenChildren: true}},
+		{name: "active blocker", blockers: []db.TodoBlockerRow{{ID: "active", State: db.TodoBlockerStateActive}}},
+		{name: "protection blocker read failure", blockerErr: errors.New("protection blockers unavailable")},
+		{name: "todo snapshot unreadable", snapshotErr: errors.New("todo snapshot unavailable")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness(db.TodoRow{ID: "todo_1", CreatedAt: now.Add(-2 * time.Hour), LifecycleProtected: tc.lifecycle}, now)
-			h.protection = tc.protection
-			proposal, err := h.reconciler.ExternalAttestation(context.Background(), ModeAuto, true, h.attestation("todo_1"))
+			id := tc.id
+			if id == "" {
+				id = "todo_1"
+			}
+			h := newHarness(db.TodoRow{ID: id, CreatedAt: now.Add(-2 * time.Hour), LifecycleProtected: tc.lifecycle}, now)
+			h.snapshot, h.snapshotErr = tc.snapshot, tc.snapshotErr
+			h.store.blockerErr = tc.blockerErr
+			h.store.blockers[id] = tc.blockers
+			proposal, err := h.reconciler.ExternalAttestation(context.Background(), ModeAuto, true, h.attestation(id))
 			if err != nil || proposal == nil || proposal.State != db.TodoReconcileProposalProposed {
 				t.Fatalf("proposal=%+v err=%v", proposal, err)
 			}
-			if len(h.closes) != 0 || h.store.todos["todo_1"].DoneAt != nil {
+			if len(h.closes) != 0 || h.store.todos[id].DoneAt != nil {
 				t.Fatalf("protected item auto-closed: %+v", h.closes)
 			}
 		})
@@ -360,15 +378,4 @@ func TestAutoGradeACloseEvidenceAndReopenAntiLoop(t *testing.T) {
 	if err != nil || again != nil || len(h.closes) != 1 || len(h.store.proposals) != 1 || h.store.todos[row.ID].DoneAt != nil {
 		t.Fatalf("same fingerprint re-closed: proposal=%+v err=%v closes=%d row=%+v", again, err, len(h.closes), h.store.todos[row.ID])
 	}
-}
-
-func TestProtectionReadFailureIsZeroChange(t *testing.T) {
-	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
-	h := newHarness(db.TodoRow{ID: "todo_1", CreatedAt: now.Add(-2 * time.Hour)}, now)
-	h.protectErr = errors.New("protection unavailable")
-	proposal, err := h.reconciler.ExternalAttestation(context.Background(), ModeAuto, true, h.attestation("todo_1"))
-	if err != nil || proposal != nil {
-		t.Fatalf("proposal=%+v err=%v", proposal, err)
-	}
-	h.assertNoAction(t)
 }

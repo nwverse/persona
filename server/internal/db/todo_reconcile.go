@@ -110,14 +110,6 @@ func (d *DB) MarkTodoRecipientInvalid(ctx context.Context, id string, at time.Ti
 	return tag.RowsAffected() == 1, err
 }
 
-// TodoPRCacheFact is one in-memory pr_status/todo_blockers_reconcile fact passed through the reconcile function port.
-type TodoPRCacheFact struct {
-	URL        string
-	State      string
-	Merged     bool
-	ObservedAt time.Time
-}
-
 // TodoPRMergeObservation is the cached forge state already persisted in todo_pr_followups. No forge call is implied.
 type TodoPRMergeObservation struct {
 	TodoID     string

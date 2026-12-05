@@ -44,8 +44,8 @@ func TestPostPushReportsOnlyBoundPermanentRecipientFailures(t *testing.T) {
 		code  int
 	}{
 		{name: "inactive", err: &botcard.APIError{Op: "send", Code: 311176}, bound: true, code: 311176},
-		{name: "wrapped unreachable", err: errors.New("upstream code=230006"), bound: true, code: 230006},
-		{name: "recipient refused", err: &botcard.APIError{Op: "send", Code: 230013}, bound: true, code: 230013},
+		{name: "owner DM unreachable is not external evidence", err: errors.New("upstream code=230006"), bound: true},
+		{name: "owner DM refusal is not external evidence", err: &botcard.APIError{Op: "send", Code: 230013}, bound: true},
 		{name: "rate limited", err: &botcard.APIError{Op: "send", Code: 429}, bound: true},
 		{name: "server failure", err: &botcard.APIError{Op: "send", Code: 503}, bound: true},
 		{name: "timeout", err: errors.New("context deadline exceeded"), bound: true},

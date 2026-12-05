@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // ModuleID is the lark module's id (its module.json).
@@ -46,6 +47,17 @@ const (
 	ThreadTodoDone      = assistantwire.ThreadTodoDone
 	ThreadTodoFailed    = assistantwire.ThreadTodoFailed
 )
+
+// ThreadClosing formats the existing done/failed topic event, with the same bounded one-line reason as before.
+func ThreadClosing(becameDone bool, startError, doneReason string) *ThreadEvent {
+	if !becameDone {
+		return nil
+	}
+	if startError != "" {
+		return &ThreadEvent{Kind: ThreadTodoFailed, Text: textfmt.Clip(textfmt.OneLine(startError), 80)}
+	}
+	return &ThreadEvent{Kind: ThreadTodoDone, Text: textfmt.Clip(textfmt.OneLine(doneReason), 80)}
+}
 
 // Outbound is the outbound channel port: how core code reaches the owner's chat. Status and Features say what the
 // channel supports now; Post, Note, Reply and UpdateCard send; ThreadPost queues a line for a to-do's chat thread (nothing

@@ -27,22 +27,18 @@ type Store interface {
 	MarkTodoRecipientInvalid(ctx context.Context, id string, at time.Time) (bool, error)
 }
 
-// config connects only cached read probes and existing close behavior. Nil Protect or Close fails closed in auto mode.
+// config connects a thin root snapshot and the existing auto-close behavior. Nil Snapshot or Close fails closed.
 type config struct {
-	PR      PRProbe
-	Machine MachineProbe
-	Protect ProtectProbe
-	Close   CloseFunc
-	Now     func() time.Time
+	Snapshot SnapshotProbe
+	Close    CloseFunc
+	Now      func() time.Time
 }
 
 type Reconciler struct {
-	store   Store
-	pr      PRProbe
-	machine MachineProbe
-	protect ProtectProbe
-	close   CloseFunc
-	clock   func() time.Time
+	store    Store
+	snapshot SnapshotProbe
+	close    CloseFunc
+	clock    func() time.Time
 }
 
 func newReconciler(store Store, cfg config) *Reconciler {
@@ -50,13 +46,13 @@ func newReconciler(store Store, cfg config) *Reconciler {
 	if clock == nil {
 		clock = time.Now
 	}
-	return &Reconciler{store: store, pr: cfg.PR, machine: cfg.Machine, protect: cfg.Protect, close: cfg.Close, clock: clock}
+	return &Reconciler{store: store, snapshot: cfg.Snapshot, close: cfg.Close, clock: clock}
 }
 
 // NewRoot is the one-call adapter used by the existing lifecycle startup line.
-func NewRoot(store any, pr PRProbe, machine MachineProbe, protect ProtectProbe, close CloseFunc) *Reconciler {
+func NewRoot(store any, snapshot SnapshotProbe, close CloseFunc) *Reconciler {
 	st, _ := store.(Store)
-	return newReconciler(st, config{PR: pr, Machine: machine, Protect: protect, Close: close})
+	return newReconciler(st, config{Snapshot: snapshot, Close: close})
 }
 
 func (r *Reconciler) now() time.Time {
@@ -178,13 +174,9 @@ func (r *Reconciler) apply(ctx context.Context, row db.TodoRow, evidence Evidenc
 		return nil, nil
 	}
 	fingerprint := evidenceFingerprint(evidence, row.ID)
-	var protection *Protection
+	protection := Protection{Protected: true}
 	if mode == ModeAuto && autoCloseGradeA && evidence.Grade == GradeA {
-		p, ok := r.autoProtection(ctx, row)
-		if !ok {
-			return nil, nil
-		}
-		protection = &p
+		protection = r.autoProtection(ctx, row)
 	}
 	existing, err := r.store.TodoReconcileProposalByFingerprint(ctx, row.ID, fingerprint)
 	if err != nil {
@@ -219,16 +211,8 @@ func (r *Reconciler) apply(ctx context.Context, row db.TodoRow, evidence Evidenc
 	return &p, nil
 }
 
-func (r *Reconciler) autoProtection(ctx context.Context, row db.TodoRow) (Protection, bool) {
-	if r.protect == nil {
-		return Protection{Protected: true}, true
-	}
-	protection, err := r.protect(ctx, row)
-	return protection, err == nil
-}
-
-func (r *Reconciler) maybeAutoClose(ctx context.Context, row db.TodoRow, p *Proposal, mode string, subSwitch bool, protection *Protection) error {
-	if p == nil || mode != ModeAuto || !subSwitch || p.EvidenceGrade != GradeA || r.close == nil || protection == nil {
+func (r *Reconciler) maybeAutoClose(ctx context.Context, row db.TodoRow, p *Proposal, mode string, subSwitch bool, protection Protection) error {
+	if p == nil || mode != ModeAuto || !subSwitch || p.EvidenceGrade != GradeA || !closeEvidenceKind(p.EvidenceKind) || r.close == nil {
 		return nil
 	}
 	why := strings.TrimSpace(protection.WhyOwner)

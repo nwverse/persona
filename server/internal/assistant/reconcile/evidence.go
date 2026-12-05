@@ -35,11 +35,11 @@ type Kind = assistantwire.ReconcileEvidenceKind
 
 const (
 	KindPRMerged         = assistantwire.ReconcileEvidencePRMerged
-	KindBlockerResolved  = assistantwire.ReconcileEvidenceBlockerResolved
-	KindMachineOnline    = assistantwire.ReconcileEvidenceMachineOnline
 	KindExternalComplete = assistantwire.ReconcileEvidenceExternalComplete
 	KindRecipientInvalid = assistantwire.ReconcileEvidenceRecipientInvalid
 )
+
+func closeEvidenceKind(kind Kind) bool { return kind == KindPRMerged || kind == KindExternalComplete }
 
 // Evidence is an alias to the contract shape; policy methods stay in this application package as free functions.
 // Fingerprint deliberately excludes ObservedAt and Summary so repeated sweeps retain the same dismissal/reopen guard.
@@ -93,7 +93,7 @@ func boundedText(s string, max int) bool { return s != "" && utf8.RuneCountInStr
 // actionableEvidence applies the time and evidence gates. Every failure is C-level, never a reason to try closing anyway.
 func actionableEvidence(e Evidence, row db.TodoRow, now time.Time, external bool) bool {
 	e = normalizeEvidence(e)
-	if row.DoneAt != nil || row.Kind == db.KindConcern || e.Grade != GradeA || !e.Kind.Valid() ||
+	if row.DoneAt != nil || row.Kind == db.KindConcern || e.Grade != GradeA || !closeEvidenceKind(e.Kind) ||
 		!boundedText(e.Source, 100) || !boundedText(e.ExternalRef, 512) || !boundedText(e.Summary, 2000) || e.ObservedAt.IsZero() {
 		return false
 	}

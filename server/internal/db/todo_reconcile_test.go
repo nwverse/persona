@@ -82,6 +82,11 @@ func TestTodoReconcileProposalPersistenceAndDismissalIdentity(t *testing.T) {
 	if _, err := d.pool.Exec(ctx, `UPDATE todos SET close_reason = 'reconcile_closed' WHERE id = 'todo_reconcile'`); err == nil {
 		t.Fatal("close_reason accepted a reconcile-specific value")
 	}
+	done, ownerReason := true, "owner confirmed https://proof.example/run-1"
+	edited, err := d.EditTodo(ctx, "todo_reconcile", TodoEdit{Done: &done, DoneReason: &ownerReason}, now.Add(6*time.Minute))
+	if err != nil || edited.DoneAt == nil || edited.DoneBy != "" || edited.DoneReason != ownerReason {
+		t.Fatalf("owner close with evidence=%+v err=%v", edited, err)
+	}
 	if err := d.DeleteTodo(ctx, "todo_reconcile"); err != nil {
 		t.Fatal(err)
 	}

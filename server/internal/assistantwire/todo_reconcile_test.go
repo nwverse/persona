@@ -8,10 +8,10 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-func TestTodoJourneyDetailReconcileProposalJSON(t *testing.T) {
+func TestTodoReconcileDetailReconcileProposalJSON(t *testing.T) {
 	at := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	total := 0
-	detail := TodoJourneyDetail{TodoItemDetail: TodoItemDetail{Rounds: []TodoRound{}, RoundsTotal: &total},
+	detail := TodoReconcileDetail{TodoItemDetail: TodoItemDetail{Rounds: []TodoRound{}, RoundsTotal: &total},
 		ReconcileProposals: []ReconcileProposal{{ID: "rcp_1", TodoID: wireids.TodoID("todo_1"), EvidenceGrade: ReconcileEvidenceGradeA,
 			EvidenceKind: ReconcileEvidenceExternalComplete, Summary: "done", ProofRef: "https://proof.example/run-1",
 			DeepLink: "https://hub.example/todos/todo_1", CreatedAt: at, State: ReconcileProposalProposed}}}

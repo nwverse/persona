@@ -25,16 +25,13 @@ type ReconcileEvidenceKind string
 
 const (
 	ReconcileEvidencePRMerged         ReconcileEvidenceKind = "pr_merged"
-	ReconcileEvidenceBlockerResolved  ReconcileEvidenceKind = "blocker_resolved"
-	ReconcileEvidenceMachineOnline    ReconcileEvidenceKind = "machine_online"
 	ReconcileEvidenceExternalComplete ReconcileEvidenceKind = "external_completed"
 	ReconcileEvidenceRecipientInvalid ReconcileEvidenceKind = "recipient_invalid"
 )
 
 func (k ReconcileEvidenceKind) Valid() bool {
 	switch k {
-	case ReconcileEvidencePRMerged, ReconcileEvidenceBlockerResolved, ReconcileEvidenceMachineOnline,
-		ReconcileEvidenceExternalComplete, ReconcileEvidenceRecipientInvalid:
+	case ReconcileEvidencePRMerged, ReconcileEvidenceExternalComplete, ReconcileEvidenceRecipientInvalid:
 		return true
 	}
 	return false
@@ -69,6 +66,71 @@ type ReconcileProtection struct {
 	WhyOwner  string `json:"why_owner,omitempty"`
 }
 
+// ReconcilePRState is the cached forge state used by the complete-set probe. Unknown values remain representable.
+type ReconcilePRState string
+
+const (
+	ReconcilePRUnknown ReconcilePRState = "unknown"
+	ReconcilePROpen    ReconcilePRState = "open"
+	ReconcilePRMerged  ReconcilePRState = "merged"
+	ReconcilePRClosed  ReconcilePRState = "closed"
+	ReconcilePRPending ReconcilePRState = "pending"
+)
+
+func (s ReconcilePRState) Valid() bool {
+	switch s {
+	case ReconcilePRUnknown, ReconcilePROpen, ReconcilePRMerged, ReconcilePRClosed, ReconcilePRPending:
+		return true
+	}
+	return false
+}
+
+// ReconcileReviewState is the existing supervision state copied into a root snapshot.
+type ReconcileReviewState string
+
+const (
+	ReconcileReviewNone      ReconcileReviewState = ""
+	ReconcileReviewUserCheck ReconcileReviewState = "user_check"
+	ReconcileReviewNeedsUser ReconcileReviewState = "needs_user"
+	ReconcileReviewPending   ReconcileReviewState = "pending_review"
+	ReconcileReviewAccepted  ReconcileReviewState = "accepted"
+	ReconcileReviewRework    ReconcileReviewState = "rework"
+	ReconcileReviewCancelled ReconcileReviewState = "cancelled"
+	ReconcileReviewTimedOut  ReconcileReviewState = "timed_out"
+	ReconcileReviewClosing   ReconcileReviewState = "timeout_closing"
+	ReconcileReviewParked    ReconcileReviewState = "parked"
+)
+
+func (s ReconcileReviewState) Valid() bool {
+	switch s {
+	case ReconcileReviewNone, ReconcileReviewUserCheck, ReconcileReviewNeedsUser, ReconcileReviewPending,
+		ReconcileReviewAccepted, ReconcileReviewRework, ReconcileReviewCancelled, ReconcileReviewTimedOut,
+		ReconcileReviewClosing, ReconcileReviewParked:
+		return true
+	}
+	return false
+}
+
+// ReconcilePRFact is one cached forge observation; reconcile, not the root adapter, merges and deduplicates them.
+type ReconcilePRFact struct {
+	URL        string           `json:"url"`
+	State      ReconcilePRState `json:"state"`
+	Merged     bool             `json:"merged"`
+	ObservedAt time.Time        `json:"observed_at"`
+}
+
+// ReconcileTodoSnapshot is the root's thin read-only adaptation of existing todo state. All close policy is downstream.
+type ReconcileTodoSnapshot struct {
+	PR                 []ReconcilePRFact    `json:"pr,omitempty"`
+	WhyOwner           string               `json:"why_owner,omitempty"`
+	ReviewState        ReconcileReviewState `json:"review_state,omitempty"`
+	LifecycleProtected bool                 `json:"lifecycle_protected"`
+	PendingAccept      bool                 `json:"pending_accept"`
+	OutsidePending     bool                 `json:"outside_pending"`
+	UnverifiedCriteria bool                 `json:"unverified_criteria"`
+	OpenChildren       bool                 `json:"open_children"`
+}
+
 type ReconcileProposalState string
 
 const (
@@ -101,8 +163,8 @@ type ReconcileProposal struct {
 	Evidence            ReconcileEvidence      `json:"-"`
 }
 
-// TodoJourneyDetail adds owner-only reconciliation proposals to the existing generated conversation/result detail.
-type TodoJourneyDetail struct {
+// TodoReconcileDetail adds owner-only reconciliation proposals to the existing generated conversation/result detail.
+type TodoReconcileDetail struct {
 	TodoItemDetail
 	ReconcileProposals []ReconcileProposal `json:"reconcile_proposals,omitempty"`
 }

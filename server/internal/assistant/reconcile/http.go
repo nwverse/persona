@@ -14,7 +14,7 @@ import (
 
 type FullCredentials func(*http.Request) bool
 type RecordDecisionFunc func(context.Context, db.TodoDecisionRow) error
-type CloseOwnerFunc func(context.Context, string)
+type CloseOwnerFunc func(context.Context, string, string) error
 
 type proposalRequest struct {
 	ProposalID string `json:"proposal_id"`
@@ -63,8 +63,8 @@ func writeProposalError(w http.ResponseWriter, err error) {
 	}
 }
 
-// ConfirmHandler marks the exact proposal confirmed before calling the root's existing owner-decision/close path. A
-// repeated confirmed request is a no-op, including after reopen; it can never drive another close with the same evidence.
+// ConfirmHandler runs the owner decision and error-returning close before persisting confirmation. Failures leave the
+// proposal proposed and retryable; a repeated confirmed request, including after reopen, never records or closes again.
 func ConfirmHandler(store Store, full FullCredentials, record RecordDecisionFunc, closeOwner CloseOwnerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		todoID, ok := actionAllowed(w, r, store, full)
@@ -89,8 +89,8 @@ func ConfirmHandler(store Store, full FullCredentials, record RecordDecisionFunc
 			apierr.WriteJSON(w, proposalAction{Proposal: *proposal})
 			return
 		}
-		if proposal.State != db.TodoReconcileProposalProposed || proposal.EvidenceGrade != GradeA {
-			apierr.Write(w, http.StatusConflict, errors.New("only a proposed grade-A reconciliation can be confirmed"))
+		if proposal.State != db.TodoReconcileProposalProposed || proposal.EvidenceGrade != GradeA || !closeEvidenceKind(proposal.EvidenceKind) {
+			apierr.Write(w, http.StatusConflict, errors.New("only proposed grade-A completion evidence can be confirmed"))
 			return
 		}
 		row, err := store.GetTodo(r.Context(), todoID)
@@ -107,6 +107,19 @@ func ConfirmHandler(store Store, full FullCredentials, record RecordDecisionFunc
 			apierr.Write(w, http.StatusServiceUnavailable, errors.New("owner confirmation is unavailable"))
 			return
 		}
+		if row.DoneAt == nil {
+			decision := OwnerDecision(*proposal, "dec_"+proposalID, time.Now().UTC())
+			if err := record(r.Context(), decision); err != nil {
+				writeProposalError(w, err)
+				return
+			}
+			if !isAsk {
+				if err := closeOwner(r.Context(), todoID, decision.Reason); err != nil {
+					writeProposalError(w, err)
+					return
+				}
+			}
+		}
 		stored, changed, err := store.DecideTodoReconcileProposal(r.Context(), todoID, proposalID,
 			db.TodoReconcileProposalProposed, db.TodoReconcileProposalConfirmed, time.Now().UTC())
 		if err != nil {
@@ -117,15 +130,6 @@ func ConfirmHandler(store Store, full FullCredentials, record RecordDecisionFunc
 		if err != nil {
 			writeProposalError(w, err)
 			return
-		}
-		if changed && row.DoneAt == nil {
-			if err := record(r.Context(), OwnerDecision(*proposal, "dec_"+proposalID, time.Now().UTC())); err != nil {
-				writeProposalError(w, err)
-				return
-			}
-			if !isAsk {
-				closeOwner(r.Context(), todoID)
-			}
 		}
 		apierr.WriteJSON(w, proposalAction{Proposal: *proposal, Changed: changed})
 	}
