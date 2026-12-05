@@ -301,8 +301,24 @@ export class SurfaceStreamReducer {
         return this.result(true);
       }
       if (idx >= 0) {
-        this.sections[idx].title = text(frame, 'title');
-        this.sections[idx].footer = text(frame, 'footer');
+        const sec = this.sections[idx];
+        const nextTitle = text(frame, 'title');
+        if (nextTitle) {
+          sec.title = nextTitle;
+        }
+        const nextFooter = text(frame, 'footer');
+        if (nextFooter) {
+          sec.footer = nextFooter;
+        }
+        const before = text(frame, 'before_section');
+        if (before && before !== sectionKey) {
+          const targetIdx = this.findSectionIndex(before);
+          if (targetIdx >= 0) {
+            this.sections.splice(idx, 1);
+            const pos = this.findSectionIndex(before);
+            this.sections.splice(pos, 0, sec);
+          }
+        }
       } else {
         if (this.sections.length >= SURFACE_STREAM_MAX_SECTIONS) {
           return this.result(false, 'surface stream: section limit exceeded');
@@ -369,6 +385,15 @@ export class SurfaceStreamReducer {
 
       if (itemIdx >= 0) {
         sec.items[itemIdx] = itemCopy;
+        const beforeItem = text(frame, 'before_item');
+        if (beforeItem && beforeItem !== itemKey) {
+          const targetIdx = sec.items.findIndex((it: Record<string, Object>) => text(it, 'key') === beforeItem);
+          if (targetIdx >= 0) {
+            sec.items.splice(itemIdx, 1);
+            const pos = sec.items.findIndex((it: Record<string, Object>) => text(it, 'key') === beforeItem);
+            sec.items.splice(pos, 0, itemCopy);
+          }
+        }
       } else {
         if (sec.items.length >= SURFACE_STREAM_MAX_ITEMS_PER_SECTION) {
           return this.result(false, 'surface stream: section item limit exceeded');

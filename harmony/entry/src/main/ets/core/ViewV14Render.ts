@@ -121,6 +121,11 @@ export interface SvgPathCommand {
   readonly args: number[];
 }
 
+export interface SvgPathSegment {
+  readonly op: 'moveTo' | 'lineTo' | 'quadraticCurveTo' | 'bezierCurveTo' | 'closePath';
+  readonly args: number[];
+}
+
 export interface MetricValueParts {
   readonly main: string;
   readonly sep: string;
@@ -605,6 +610,84 @@ export function parseSafeSvgPath(d: string): SvgPathCommand[] {
     commands.push({ cmd: currentCmd, args: currentArgs });
   }
   return commands;
+}
+
+/**
+ * Expands parsed SVG path commands into absolute Canvas 2D path operations per the SVG Path spec:
+ * - `M`/`m`: first coordinate pair emits `moveTo`; subsequent pairs emit implicit `L`/`l` (`lineTo`).
+ * - `L`/`l`: consumes all coordinate pairs (2 args per step).
+ * - `H`/`h` and `V`/`v`: consumes each coordinate individually (1 arg per step).
+ * - `Q`/`q`: consumes all 4-coordinate quadratic curve tuples (4 args per step).
+ * - `C`/`c`: consumes all 6-coordinate cubic Bezier tuples (6 args per step).
+ * - `Z`/`z`: emits `closePath` and resets the current point to the active subpath start.
+ */
+export function expandSvgPathSegments(commands: SvgPathCommand[]): SvgPathSegment[] {
+  const out: SvgPathSegment[] = [];
+  let cx = 0;
+  let cy = 0;
+  let sx = 0;
+  let sy = 0;
+  for (let i = 0; i < commands.length; i++) {
+    const c = commands[i];
+    const a = c.args;
+    if ((c.cmd === 'M' || c.cmd === 'm') && a.length >= 2) {
+      const rel = c.cmd === 'm';
+      cx = rel ? cx + a[0] : a[0];
+      cy = rel ? cy + a[1] : a[1];
+      sx = cx;
+      sy = cy;
+      out.push({ op: 'moveTo', args: [cx, cy] });
+      for (let k = 2; k + 1 < a.length; k += 2) {
+        cx = rel ? cx + a[k] : a[k];
+        cy = rel ? cy + a[k + 1] : a[k + 1];
+        out.push({ op: 'lineTo', args: [cx, cy] });
+      }
+    } else if ((c.cmd === 'L' || c.cmd === 'l') && a.length >= 2) {
+      const rel = c.cmd === 'l';
+      for (let k = 0; k + 1 < a.length; k += 2) {
+        cx = rel ? cx + a[k] : a[k];
+        cy = rel ? cy + a[k + 1] : a[k + 1];
+        out.push({ op: 'lineTo', args: [cx, cy] });
+      }
+    } else if ((c.cmd === 'H' || c.cmd === 'h') && a.length >= 1) {
+      const rel = c.cmd === 'h';
+      for (let k = 0; k < a.length; k++) {
+        cx = rel ? cx + a[k] : a[k];
+        out.push({ op: 'lineTo', args: [cx, cy] });
+      }
+    } else if ((c.cmd === 'V' || c.cmd === 'v') && a.length >= 1) {
+      const rel = c.cmd === 'v';
+      for (let k = 0; k < a.length; k++) {
+        cy = rel ? cy + a[k] : a[k];
+        out.push({ op: 'lineTo', args: [cx, cy] });
+      }
+    } else if ((c.cmd === 'Q' || c.cmd === 'q') && a.length >= 4) {
+      const rel = c.cmd === 'q';
+      for (let k = 0; k + 3 < a.length; k += 4) {
+        const qx = rel ? cx + a[k] : a[k];
+        const qy = rel ? cy + a[k + 1] : a[k + 1];
+        cx = rel ? cx + a[k + 2] : a[k + 2];
+        cy = rel ? cy + a[k + 3] : a[k + 3];
+        out.push({ op: 'quadraticCurveTo', args: [qx, qy, cx, cy] });
+      }
+    } else if ((c.cmd === 'C' || c.cmd === 'c') && a.length >= 6) {
+      const rel = c.cmd === 'c';
+      for (let k = 0; k + 5 < a.length; k += 6) {
+        const x1 = rel ? cx + a[k] : a[k];
+        const y1 = rel ? cy + a[k + 1] : a[k + 1];
+        const x2 = rel ? cx + a[k + 2] : a[k + 2];
+        const y2 = rel ? cy + a[k + 3] : a[k + 3];
+        cx = rel ? cx + a[k + 4] : a[k + 4];
+        cy = rel ? cy + a[k + 5] : a[k + 5];
+        out.push({ op: 'bezierCurveTo', args: [x1, y1, x2, y2, cx, cy] });
+      }
+    } else if (c.cmd === 'Z' || c.cmd === 'z') {
+      out.push({ op: 'closePath', args: [] });
+      cx = sx;
+      cy = sy;
+    }
+  }
+  return out;
 }
 
 const FORMULA_ALLOWED_KINDS: Set<string> = new Set<string>(['symbol', 'op', 'value', 'fraction', 'group']);

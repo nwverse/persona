@@ -2,6 +2,7 @@ import { LengthMetrics } from '@kit.ArkUI';
 import type { ExtensionPresentation } from '../core/ExtensionPresentation';
 import type { ExtensionViewRecord } from '../core/ExtensionViewTree';
 import {
+  expandSvgPathSegments,
   parseSafeSvgPath,
   resolveCellStrip,
   resolveControlBar,
@@ -356,42 +357,19 @@ export struct AssistantDiagramView {
 
   private traceSvgPath(commands: SvgPathCommand[]): void {
     this.ctx.beginPath();
-    let cx = 0;
-    let cy = 0;
-    for (let i = 0; i < commands.length; i++) {
-      const c = commands[i];
-      const a = c.args;
-      if ((c.cmd === 'M' || c.cmd === 'm') && a.length >= 2) {
-        cx = c.cmd === 'm' ? cx + a[0] : a[0];
-        cy = c.cmd === 'm' ? cy + a[1] : a[1];
-        this.ctx.moveTo(cx, cy);
-      } else if ((c.cmd === 'L' || c.cmd === 'l') && a.length >= 2) {
-        for (let k = 0; k + 1 < a.length; k += 2) {
-          cx = c.cmd === 'l' ? cx + a[k] : a[k];
-          cy = c.cmd === 'l' ? cy + a[k + 1] : a[k + 1];
-          this.ctx.lineTo(cx, cy);
-        }
-      } else if ((c.cmd === 'H' || c.cmd === 'h') && a.length >= 1) {
-        cx = c.cmd === 'h' ? cx + a[0] : a[0];
-        this.ctx.lineTo(cx, cy);
-      } else if ((c.cmd === 'V' || c.cmd === 'v') && a.length >= 1) {
-        cy = c.cmd === 'v' ? cy + a[0] : a[0];
-        this.ctx.lineTo(cx, cy);
-      } else if ((c.cmd === 'Q' || c.cmd === 'q') && a.length >= 4) {
-        const qx = c.cmd === 'q' ? cx + a[0] : a[0];
-        const qy = c.cmd === 'q' ? cy + a[1] : a[1];
-        cx = c.cmd === 'q' ? cx + a[2] : a[2];
-        cy = c.cmd === 'q' ? cy + a[3] : a[3];
-        this.ctx.quadraticCurveTo(qx, qy, cx, cy);
-      } else if ((c.cmd === 'C' || c.cmd === 'c') && a.length >= 6) {
-        const x1 = c.cmd === 'c' ? cx + a[0] : a[0];
-        const y1 = c.cmd === 'c' ? cy + a[1] : a[1];
-        const x2 = c.cmd === 'c' ? cx + a[2] : a[2];
-        const y2 = c.cmd === 'c' ? cy + a[3] : a[3];
-        cx = c.cmd === 'c' ? cx + a[4] : a[4];
-        cy = c.cmd === 'c' ? cy + a[5] : a[5];
-        this.ctx.bezierCurveTo(x1, y1, x2, y2, cx, cy);
-      } else if (c.cmd === 'Z' || c.cmd === 'z') {
+    const segments = expandSvgPathSegments(commands);
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      const a = seg.args;
+      if (seg.op === 'moveTo') {
+        this.ctx.moveTo(a[0], a[1]);
+      } else if (seg.op === 'lineTo') {
+        this.ctx.lineTo(a[0], a[1]);
+      } else if (seg.op === 'quadraticCurveTo') {
+        this.ctx.quadraticCurveTo(a[0], a[1], a[2], a[3]);
+      } else if (seg.op === 'bezierCurveTo') {
+        this.ctx.bezierCurveTo(a[0], a[1], a[2], a[3], a[4], a[5]);
+      } else if (seg.op === 'closePath') {
         this.ctx.closePath();
       }
     }

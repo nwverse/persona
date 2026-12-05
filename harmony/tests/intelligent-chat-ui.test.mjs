@@ -1015,3 +1015,119 @@ test('Phase 3: StreamingHTMLMorphBuffer throttles within 50-100ms, defers script
   assert.equal(buf.isFinalized(), true);
   assert.equal(buf.emittedFrames(), 3);
 });
+
+test('Phase 2: patch_section preserves omitted title/footer and reorders via before_section; patch_item reorders existing items via before_item', () => {
+  const sid = 'surf-patch-reorder';
+  const reducer = new surfaceStream.SurfaceStreamReducer(sid);
+  const apply = (frame) => reducer.applyFrame({ protocol: 2, surface_id: sid, ...frame });
+
+  assert.equal(apply({ op: 'surface_begin', seq: 1, ui_version: 14, fallback: 'Reorder fallback' }).ok, true);
+  assert.equal(apply({ op: 'patch_section', seq: 2, section_key: 's1', title: 'Alpha', footer: 'Alpha foot' }).ok, true);
+  assert.equal(apply({ op: 'patch_section', seq: 3, section_key: 's2', title: 'Beta', footer: 'Beta foot' }).ok, true);
+  assert.equal(apply({ op: 'patch_section', seq: 4, section_key: 's3', title: 'Gamma', footer: 'Gamma foot' }).ok, true);
+
+  // Partial patch_section with only footer preserves title
+  assert.equal(apply({ op: 'patch_section', seq: 5, section_key: 's1', footer: 'Alpha foot v2' }).ok, true);
+  // Partial patch_section with only title preserves footer
+  assert.equal(apply({ op: 'patch_section', seq: 6, section_key: 's2', title: 'Beta v2' }).ok, true);
+  // Reorder existing section earlier (s3 before s1) while omitting both title & footer preserves both
+  assert.equal(apply({ op: 'patch_section', seq: 7, section_key: 's3', before_section: 's1' }).ok, true);
+  // Order is now [s3, s1, s2]
+  let view = reducer.buildView();
+  assert.deepEqual(view.sections.map((s) => s.key), ['s3', 's1', 's2']);
+  assert.equal(view.sections[0].title, 'Gamma');
+  assert.equal(view.sections[0].footer, 'Gamma foot');
+  assert.equal(view.sections[1].title, 'Alpha');
+  assert.equal(view.sections[1].footer, 'Alpha foot v2');
+  assert.equal(view.sections[2].title, 'Beta v2');
+  assert.equal(view.sections[2].footer, 'Beta foot');
+
+  // Reorder existing section later (s3 before s2 -> [s1, s3, s2])
+  assert.equal(apply({ op: 'patch_section', seq: 8, section_key: 's3', before_section: 's2' }).ok, true);
+  assert.deepEqual(reducer.buildView().sections.map((s) => s.key), ['s1', 's3', 's2']);
+
+  // Self-referencing and unknown before_section leave order and metadata untouched
+  assert.equal(apply({ op: 'patch_section', seq: 9, section_key: 's3', before_section: 's3' }).ok, true);
+  assert.equal(apply({ op: 'patch_section', seq: 10, section_key: 's3', before_section: 'missing' }).ok, true);
+  view = reducer.buildView();
+  assert.deepEqual(view.sections.map((s) => s.key), ['s1', 's3', 's2']);
+  assert.equal(view.sections[1].title, 'Gamma');
+  assert.equal(view.sections[1].footer, 'Gamma foot');
+
+  // patch_item reordering on existing items (earlier, later, self-ref, unknown target)
+  const item = (k, label) => ({ type: 'text', key: k, text: label });
+  assert.equal(apply({ op: 'patch_item', seq: 11, section_key: 's1', item_key: 'i1', item: item('i1', 'One') }).ok, true);
+  assert.equal(apply({ op: 'patch_item', seq: 12, section_key: 's1', item_key: 'i2', item: item('i2', 'Two') }).ok, true);
+  assert.equal(apply({ op: 'patch_item', seq: 13, section_key: 's1', item_key: 'i3', item: item('i3', 'Three') }).ok, true);
+
+  // Move existing i3 before i1 -> [i3, i1, i2]
+  assert.equal(apply({
+    op: 'patch_item', seq: 14, section_key: 's1', item_key: 'i3', before_item: 'i1', item: item('i3', 'Three*')
+  }).ok, true);
+  assert.deepEqual(reducer.buildView().sections[0].items.map((it) => [it.key, it.text]), [
+    ['i3', 'Three*'], ['i1', 'One'], ['i2', 'Two']
+  ]);
+
+  // Move existing i3 later (before i2) -> [i1, i3, i2]
+  assert.equal(apply({
+    op: 'patch_item', seq: 15, section_key: 's1', item_key: 'i3', before_item: 'i2', item: item('i3', 'Three**')
+  }).ok, true);
+  assert.deepEqual(reducer.buildView().sections[0].items.map((it) => [it.key, it.text]), [
+    ['i1', 'One'], ['i3', 'Three**'], ['i2', 'Two']
+  ]);
+
+  // Self-referencing and unknown before_item keep position while updating item content
+  assert.equal(apply({
+    op: 'patch_item', seq: 16, section_key: 's1', item_key: 'i3', before_item: 'i3', item: item('i3', 'Three-self')
+  }).ok, true);
+  assert.equal(apply({
+    op: 'patch_item', seq: 17, section_key: 's1', item_key: 'i3', before_item: 'unknown-item', item: item('i3', 'Three-unk')
+  }).ok, true);
+  assert.deepEqual(reducer.buildView().sections[0].items.map((it) => [it.key, it.text]), [
+    ['i1', 'One'], ['i3', 'Three-unk'], ['i2', 'Two']
+  ]);
+});
+
+test('Phase 2: expandSvgPathSegments consumes all repeated implicit SVG coordinate tuples across M/m, L/l, H/h, V/v, Q/q, C/c, and Z/z', () => {
+  // Compact multi-segment absolute path: M (with implicit L pairs), H (2 coords), V (2 coords), Q (2 tuples), C (2 tuples), Z + relative l
+  const absPath = 'M 10 20 30 40 50 60 H 70 90 V 80 100 Q 95 110 100 120 110 130 120 140 C 125 145 130 150 135 155 140 160 145 165 150 170 Z l 5 5';
+  const absSegs = v14Render.expandSvgPathSegments(v14Render.parseSafeSvgPath(absPath));
+  assert.deepEqual(absSegs, [
+    { op: 'moveTo', args: [10, 20] },
+    { op: 'lineTo', args: [30, 40] },
+    { op: 'lineTo', args: [50, 60] },
+    { op: 'lineTo', args: [70, 60] },
+    { op: 'lineTo', args: [90, 60] },
+    { op: 'lineTo', args: [90, 80] },
+    { op: 'lineTo', args: [90, 100] },
+    { op: 'quadraticCurveTo', args: [95, 110, 100, 120] },
+    { op: 'quadraticCurveTo', args: [110, 130, 120, 140] },
+    { op: 'bezierCurveTo', args: [125, 145, 130, 150, 135, 155] },
+    { op: 'bezierCurveTo', args: [140, 160, 145, 165, 150, 170] },
+    { op: 'closePath', args: [] },
+    // Z resets current point back to subpath origin (10, 20), so relative l 5 5 lands at (15, 25)
+    { op: 'lineTo', args: [15, 25] }
+  ]);
+
+  // Compact multi-segment relative path: m (with implicit l pairs), h (2 coords), v (2 coords), q (2 tuples), c (2 tuples), z
+  const relPath = 'm 5 5 10 0 0 10 h 5 -2 v 8 4 q 2 2 4 0 2 -2 4 0 c 1 0 2 0 3 3 1 1 2 2 3 3 z';
+  const relSegs = v14Render.expandSvgPathSegments(v14Render.parseSafeSvgPath(relPath));
+  assert.deepEqual(relSegs, [
+    { op: 'moveTo', args: [5, 5] },
+    { op: 'lineTo', args: [15, 5] },
+    { op: 'lineTo', args: [15, 15] },
+    { op: 'lineTo', args: [20, 15] },
+    { op: 'lineTo', args: [18, 15] },
+    { op: 'lineTo', args: [18, 23] },
+    { op: 'lineTo', args: [18, 27] },
+    { op: 'quadraticCurveTo', args: [20, 29, 22, 27] },
+    { op: 'quadraticCurveTo', args: [24, 25, 26, 27] },
+    { op: 'bezierCurveTo', args: [27, 27, 28, 27, 29, 30] },
+    { op: 'bezierCurveTo', args: [30, 31, 31, 32, 32, 33] },
+    { op: 'closePath', args: [] }
+  ]);
+
+  // Verify AssistantV14Primitives.ets delegates traceSvgPath to expandSvgPathSegments
+  const primSrc = readFileSync(new URL('../entry/src/main/ets/components/AssistantV14Primitives.ets', import.meta.url), 'utf8');
+  assert.match(primSrc, /expandSvgPathSegments\(commands\)/);
+});
