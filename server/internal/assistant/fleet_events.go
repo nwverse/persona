@@ -461,11 +461,8 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if !p.WithVisibility {
 			delete(out, "tool_visibility")
 		}
-		// Legacy path defers only an assistant non-guest; with tool_folding on (ST1) toolfold decides per Scene
-		// (Agents too) and sets folding:true only when the plan engages.
+		// Legacy path defers only an assistant non-guest; with tool_folding on (ST1) toolfold decides per Scene (Agents too).
 		if tools, ok := out["tools"].([]proto.Tool); ok {
-			// The guest fact is the node's word or the manager's own record (guest.go); the legacy deferring rule
-			// and the ST1 scene resolution both consume this resolved value.
 			guest := p.Guest || s.isGuest(ctx, machine, session)
 			deferring := p.Assistant && !guest
 			if s.ToolFoldingOn(ctx) {

@@ -12,10 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/toolfold"
 )
 
-// ST1 MCP tool folding adapter (#23568): the pure decision policy is in server/internal/toolfold, the proto-aware
-// mark application in server/internal/assistant/foldadapt and the setting change builders in
-// server/internal/assistant/settings; this file wires Service facts and adapts approval changes. Switch off
-// (default) reproduces the legacy withToolLoading marks (golden tests in toolfold and root tests pin it).
+// ST1 MCP tool folding adapter (#23568): policy in server/internal/toolfold, proto-aware marks in
+// server/internal/assistant/foldadapt and setting builders in server/internal/assistant/settings. Switch off (default) reproduces the legacy marks.
 
 func (s *Service) withToolLoading(ctx context.Context, self string, tools []proto.Tool, deferring bool) []proto.Tool {
 	out, _ := s.loadToolPlan(ctx, self, tools, deferring, false, toolfold.SceneMain)
@@ -76,8 +74,6 @@ func (s *Service) SaveToolFoldingSensitive(ctx context.Context, mode string) err
 }
 func (s *Service) NotifyMCPChanges() { s.mcpChanges.Notify() }
 
-// adaptSettingsChange wraps the settings-subpackage tuple into the root approval change. A nil cardText means a
-// no-op summary change.
 func adaptSettingsChange(summary string, cardText func(i18n.Lang) string, apply func(context.Context) (string, error), err error) (*ownChange, error) {
 	if err != nil {
 		return nil, err
