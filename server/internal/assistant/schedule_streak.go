@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -90,7 +89,7 @@ func streakToldLocked(sc *schedule, i int, wasOK bool) (t Task, n int, tell bool
 // failure notice is all the user gets (#4785).
 func (s *Service) pushStreak(t Task, count int, last ScheduleRun) bool {
 	if t.PageID != "" {
-		s.viewsComp().PageChanged(t.PageID, views.PageStatus)
+		s.pageStatusChanged(t.PageID)
 		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -110,20 +109,14 @@ func (s *Service) pushStreak(t Task, count int, last ScheduleRun) bool {
 	if !t.Facts && !t.Report {
 		if to, ok := s.scheduleFailureTarget(ctx, t); ok {
 			text := fmt.Sprintf("%s (task=%s run=%s)\n%s", title, t.ID, last.ID, body)
-			if _, kept := s.keepRelayLater(to, relayMsg{
-				From:      cardScheduleStreak,
-				FromTitle: title,
-				Tool:      cardScheduleStreak,
-				Text:      text,
-				At:        time.Now().UTC(),
-			}); kept {
+			if _, kept := s.keepNoticeLater(to, cardScheduleStreak, title, text); kept {
 				s.publish(ctx)
 			}
 			return true
 		}
 	}
 	// the lock screen does not name a task whose push says something sensitive (usage.go, scene 4)
-	if s.exitPolicy(ctx, policyText, last.SessionID, t.Space).Redact {
+	if s.exitRedact(ctx, policyText, last.SessionID, t.Space) {
 		name, _ = s.redactedNotice(ctx, l, t.Space)
 	}
 	n := Notification{SessionID: last.SessionID, DeviceID: last.MachineID,
@@ -136,25 +129,6 @@ func (s *Service) pushStreak(t Task, count int, last ScheduleRun) bool {
 	}
 	notifID := "ntf_" + randomHex(8)
 	n.ID = notifID
-	res, err := s.pushResult(withCard(ctx, cardScheduleStreak), n)
-	if err == nil {
-		s.recordNotification(ctx, notificationEntry{
-			id:         notifID,
-			kind:       assistantwire.NotificationKindRoutinePush,
-			source:     cardScheduleStreak,
-			title:      n.Title,
-			body:       n.Body,
-			machineID:  n.DeviceID,
-			sessionID:  n.SessionID,
-			taskID:     t.ID,
-			taskTitle:  name,
-			runID:      last.ID,
-			runStatus:  assistantwire.NotificationRunStatusFailed,
-			space:      t.Space,
-			spaceKnown: true, // the task's own space: "" is the main one
-			held:       res.Held,
-			heldReason: res.Reason,
-		})
-	}
+	_ = s.pushRoutine(ctx, cardScheduleStreak, n, t.ID, name, last.ID, assistantwire.NotificationRunStatusFailed, t.Space, true) // the task's own space: "" is the main one
 	return true
 }

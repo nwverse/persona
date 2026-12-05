@@ -44,6 +44,9 @@ var startWrappers = map[string]string{
 	// startResolved with only the custody's origin (start_host.go, #23574), which the models component reaches as
 	// Host.StartResolvedFrom: its caller, the launcher repair, is the entry.
 	"startResolvedFrom": "the resolved launch executor named by its origin (start_host.go), called by the models' launcher repair",
+	// A scheduled task's run opens its conversation through the root (schedule_wire.go, #23799), which the schedule
+	// component reaches as Host.StartTaskConversation: its caller, runTaskTracked, is the entry.
+	"startTaskConversation": "a scheduled task's conversation start (schedule_wire.go), called by the schedule's runTaskTracked",
 }
 
 // supervisedStarts are the entry points that give their work a ledger, and the function that does it: it must call

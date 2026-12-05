@@ -83,32 +83,6 @@ var commonRoutineNouns = []string{
 	"巡检", // i18n-ignore: matches owner's Chinese routine noun
 }
 
-// hasFirst verifies the very first human message of a brand-new user-opened
-// conversation (recorded by Start under firstReplySendID because the first
-// transcript line has no client_msg_id; #5200). It succeeds only while no
-// subsequent SendParams has been recorded for the session, so a later turn can
-// never reuse the first message.
-func (h *humanSends) hasFirst(session, text, line string) bool {
-	if session == "" || line == "" {
-		return false
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	ids := h.m[session]
-	if len(ids) != 1 {
-		return false
-	}
-	sent, ok := ids[firstReplySendID]
-	if !ok || sent.words == "" || !sent.matches(text, false, line) {
-		return false
-	}
-	if sent.line == "" {
-		sent.line = line
-		ids[firstReplySendID] = sent
-	}
-	return true
-}
-
 // recurringCallUnattended reports whether the calling conversation is in an
 // unattended or non-owner execution context where direct cardless recurring
 // task creation/modification is never permitted.
@@ -178,7 +152,7 @@ func (s *Service) verifiedOwnerTurnTexts(ctx context.Context, machine, session s
 		}
 		line := handoffLine(it.ID)
 		if it.Kind == proto.KindImage {
-			if !s.humanSent.has(session, it.ClientMsgID, "", true, line) {
+			if !s.humanSentHas(session, it.ClientMsgID, "", true, line) {
 				return nil, false
 			}
 			continue
@@ -187,10 +161,10 @@ func (s *Service) verifiedOwnerTurnTexts(ctx context.Context, machine, session s
 			return nil, false
 		}
 		if it.ClientMsgID != "" {
-			if !s.humanSent.has(session, it.ClientMsgID, it.Text, false, line) {
+			if !s.humanSentHas(session, it.ClientMsgID, it.Text, false, line) {
 				return nil, false
 			}
-		} else if idx != 0 || !s.humanSent.hasFirst(session, it.Text, line) {
+		} else if idx != 0 || !s.humanSentFirst(session, it.Text, line) {
 			return nil, false
 		}
 		if cleaned := strings.TrimSpace(withoutContext(it.Text)); cleaned != "" {

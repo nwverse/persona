@@ -147,12 +147,8 @@ func scheduleGrants(ctx context.Context) bool {
 	return on
 }
 
-// grantScheduleKind adds t's kind (trustKey, now that admission fixed the folder that runs) to schedule id's grant.
-// Only startPlan's owner Start reaches here. A schedule that is gone or in the health space gets nothing.
-func (s *Service) grantScheduleKind(ctx context.Context, id string, t PlanTask) {
-	if t.ScheduleBasis == "" {
-		return
-	}
+// grantScheduleBasisKind adds kind to schedule id's grant when its basis is still basis.
+func (s *Service) grantScheduleBasisKind(ctx context.Context, id, scheduleBasis, kind string) {
 	s.models().LockModels()
 	defer s.models().UnlockModels()
 	sc, err := s.lockedSchedule(ctx)
@@ -166,7 +162,7 @@ func (s *Service) grantScheduleKind(ctx context.Context, id string, t PlanTask) 
 		return
 	}
 	basis, err := s.taskGrantBasis(ctx, sc.tasks[i])
-	if err != nil || basis != t.ScheduleBasis {
+	if err != nil || basis != scheduleBasis {
 		sc.mu.Unlock()
 		return
 	}
@@ -179,9 +175,8 @@ func (s *Service) grantScheduleKind(ctx context.Context, id string, t PlanTask) 
 		cp.Kinds = slices.Clone(g.Kinds)
 		g = &cp
 	}
-	key := trustKey(t)
-	if !slices.Contains(g.Kinds, key) {
-		g.Kinds = append(g.Kinds, key)
+	if !slices.Contains(g.Kinds, kind) {
+		g.Kinds = append(g.Kinds, kind)
 		sort.Strings(g.Kinds)
 	}
 	tasks[i].StartGrant = g
@@ -516,29 +511,26 @@ func scheduledTurn(items []proto.Item) bool {
 	return src != nil && (src.Kind == proto.SourcePatrol || src.Kind == proto.SourceFollowup)
 }
 
-// scheduleGrantCover is what the grant of t, whose round task_plan is called in, lets start without the card: nil when
-// t has no live grant or the round is not clean.
-func (s *Service) scheduleGrantCover(ctx context.Context, t Task, machine, session string) func(PlanTask) bool {
+// scheduleGrantKinds are the kinds the live grant of t, whose round task_plan is called in, lets start without the
+// card; false when t has no live grant or the round is not clean.
+func (s *Service) scheduleGrantKinds(ctx context.Context, t Task, machine, session string) (map[string]bool, bool) {
 	current, ok := s.scheduledTask(ctx, t.ID)
 	if !ok {
-		return nil
+		return nil, false
 	}
 	basis, err := s.taskGrantBasis(ctx, current)
 	if err != nil || basis != t.runGrantBasis {
-		return nil
+		return nil, false
 	}
 	g := current.liveGrant(basis)
 	if g == nil || !s.cleanRound(ctx, t, machine, session) {
-		return nil
+		return nil, false
 	}
 	have := map[string]bool{}
 	for _, k := range g.Kinds {
 		have[k] = true
 	}
-	homes := s.trustHomes(ctx)
-	return func(p PlanTask) bool {
-		return !p.Readonly && (trustCovers(have, homes, trustKey(p)) || trustCovers(have, homes, trustFolderKey(p)))
-	}
+	return have, true
 }
 
 // scheduledTask is task id as the schedule holds it now.

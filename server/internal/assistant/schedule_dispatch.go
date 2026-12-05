@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
-	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -266,7 +265,7 @@ func (s *Service) runScheduledDispatch(ctx context.Context, w delayedWait, taskH
 	if restored && !scheduledrun.WaitForDeadline(ctx, w.At) {
 		return
 	}
-	if ctx.Err() != nil || s.stopping.Load() {
+	if ctx.Err() != nil || s.isStopping() {
 		return
 	}
 	if !restored {
@@ -554,7 +553,7 @@ func (s *Service) recoverUnknownScheduledDispatch(ctx context.Context, w delayed
 		return false
 	}
 	if task.PageID != "" {
-		s.viewsComp().PageChanged(task.PageID, views.PageStatus)
+		s.pageStatusChanged(task.PageID)
 	} else if !streak {
 		s.notifyScheduleFailed(ctx, task, run, nil, body)
 	}

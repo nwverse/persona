@@ -7,18 +7,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 )
 
-// receiptRecheck binds a delayed look to the exact task-agent association that needed it. A session later linked to
-// another task, or the same task reopened for another stretch, must not inherit the old look.
-type receiptRecheck struct {
-	MachineID  string     `json:"machine_id"`
-	SessionID  string     `json:"session_id"`
-	TodoID     string     `json:"todo_id"`
-	LinkedAt   time.Time  `json:"linked_at"`
-	ReopenedAt *time.Time `json:"reopened_at,omitempty"`
-}
-
 func (s *Service) newReceiptRecheck(ctx context.Context, machine, sid string, at time.Time) delayedWait {
-	r := &receiptRecheck{MachineID: machine, SessionID: sid}
+	r := receiptRecheckFor(machine, sid)
 	if t, ok := s.taskOf(ctx, machine, sid); ok {
 		for _, a := range t.Agents {
 			if a.MachineID == machine && a.SessionID == sid && a.ReleasedAt == nil && a.DismissedAt == nil {
@@ -130,7 +120,7 @@ func (s *Service) runReceiptRecheck(ctx context.Context, w delayedWait, persiste
 	if !ok {
 		return
 	}
-	current, err := s.receiptRecheckCurrent(ctx, claimed.Receipt)
+	current, err := s.receiptRecheckCurrent(ctx, claimed)
 	if err != nil {
 		s.retryClaimedReceiptRecheck(ctx, claimed, token)
 		return
@@ -150,7 +140,8 @@ func (s *Service) runReceiptRecheck(ctx context.Context, w delayedWait, persiste
 	s.completeReceiptRecheck(claimed, token)
 }
 
-func (s *Service) receiptRecheckCurrent(ctx context.Context, r *receiptRecheck) (bool, error) {
+func (s *Service) receiptRecheckCurrent(ctx context.Context, w delayedWait) (bool, error) {
+	r := w.Receipt
 	if r == nil || r.TodoID == "" {
 		return true, nil
 	}

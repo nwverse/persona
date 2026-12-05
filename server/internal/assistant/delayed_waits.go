@@ -43,6 +43,33 @@ type delayedWaitDoc struct {
 func (d *delayedWaitDoc) RevisionNumber() int64     { return d.Revision }
 func (d *delayedWaitDoc) SetRevisionNumber(n int64) { d.Revision = n }
 
+// fanoutWake is the durable payload of a delayedFanoutWake wait in assistant.delayed_waits (#14352).
+type fanoutWake struct {
+	Sender    string `json:"sender"`
+	Target    string `json:"target"`
+	MachineID string `json:"machine_id,omitempty"`
+}
+
+// receiptRecheck binds a delayed look to the exact task-agent association that needed it. A session later linked to
+// another task, or the same task reopened for another stretch, must not inherit the old look.
+type receiptRecheck struct {
+	MachineID  string     `json:"machine_id"`
+	SessionID  string     `json:"session_id"`
+	TodoID     string     `json:"todo_id"`
+	LinkedAt   time.Time  `json:"linked_at"`
+	ReopenedAt *time.Time `json:"reopened_at,omitempty"`
+}
+
+// fanoutWakeFor is the payload of a fanout wake from sender to target on machine.
+func fanoutWakeFor(sender, target, machine string) *fanoutWake {
+	return &fanoutWake{Sender: sender, Target: target, MachineID: machine}
+}
+
+// receiptRecheckFor is the payload of a receipt recheck of machine's session sid, bound to no to-do yet.
+func receiptRecheckFor(machine, sid string) *receiptRecheck {
+	return &receiptRecheck{MachineID: machine, SessionID: sid}
+}
+
 var errDelayedWaitStore = scheduledrun.ErrStore
 
 type delayedWaitCAS = scheduledrun.CASStore
@@ -413,7 +440,7 @@ func (s *Service) persistFanoutWake(ctx context.Context, sender, target, machine
 				return false, nil
 			}
 		}
-		at := nextFanoutSlot(s.sendFanout.SenderWindow(sender, now), doc.Waits, sender, "", time.Time{}, now)
+		at := nextFanoutSlot(s.fanoutSenderWindow(sender, now), doc.Waits, sender, "", time.Time{}, now)
 		selected = delayedWait{
 			ID:     "fanout_" + randomHex(12),
 			Kind:   delayedFanoutWake,
@@ -458,7 +485,7 @@ func (s *Service) releaseFanoutWakeWait(ctx context.Context, w delayedWait, toke
 				targetAt := minAt.UTC()
 				if useQueue && cur.Fanout != nil {
 					now := time.Now().UTC()
-					slot := nextFanoutSlot(s.sendFanout.SenderWindow(cur.Fanout.Sender, now), doc.Waits, cur.Fanout.Sender, cur.ID, cur.At, now)
+					slot := nextFanoutSlot(s.fanoutSenderWindow(cur.Fanout.Sender, now), doc.Waits, cur.Fanout.Sender, cur.ID, cur.At, now)
 					if slot.After(targetAt) {
 						targetAt = slot
 					}
@@ -529,7 +556,7 @@ func (s *Service) releaseReceiptRecheck(ctx context.Context, w delayedWait, toke
 func (s *Service) restoreDelayedWaits(ctx context.Context) bool {
 	s.delayedRecoveryMu.Lock()
 	defer s.delayedRecoveryMu.Unlock()
-	if s.storeFn.Load() == nil {
+	if !s.storeInstalled() {
 		s.delayedRestoredDone.Store(true)
 		return true
 	}

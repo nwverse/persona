@@ -49,10 +49,7 @@ func (s *Service) quietBriefingPreflight(ctx context.Context, t Task, run Schedu
 }
 
 func (s *Service) otherBriefingInputsQuiet(ctx context.Context, t Task, at time.Time) bool {
-	s.accept.mu.Lock()
-	acceptReady := s.accept.loaded
-	s.accept.mu.Unlock()
-	if !acceptReady || !s.todosLoaded() || !s.inboxBookLoaded() {
+	if !s.acceptLoaded() || !s.todosLoaded() || !s.inboxBookLoaded() {
 		return false
 	}
 	if s.inboxHasBriefingUpdates(at.Add(-24 * time.Hour)) {

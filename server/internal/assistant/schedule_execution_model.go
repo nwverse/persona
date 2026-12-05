@@ -17,7 +17,7 @@ import (
 // Resolve inheritance before applying task overrides; an explicit task choice is never substituted.
 func (s *Service) taskModelBaseline(ctx context.Context, machine string) (ModelBinding, error) {
 	b, err := s.models().ResolveModel(ctx, "assistant")
-	if err != nil || machine == "" || machine == s.settings(ctx).MachineID {
+	if err != nil || machine == "" || machine == s.settingsMachineID(ctx) {
 		return b, err
 	}
 	name := strings.TrimPrefix(b.Provider, "launcher.")
@@ -46,7 +46,7 @@ func (s *Service) taskModelBaseline(ctx context.Context, machine string) (ModelB
 		return local, nil // unknown discovery is not proof that an exact launcher is absent
 	}
 	d, _ := s.device(ctx, machine)
-	kind := s.models().MainChatLauncherKind(ctx, s.settings(ctx).MachineID, name)
+	kind := s.models().MainChatLauncherKind(ctx, s.settingsMachineID(ctx), name)
 	if replacement := s.models().MainChatInstead(ctx, d, name, kind, r.Launchers, fallbacks); replacement != "" {
 		local.Provider = models.LauncherProvider(replacement)
 		return local, nil

@@ -308,6 +308,66 @@ func (t Task) lastShown() time.Time {
 	return t.LastRun
 }
 
+// A task's inbox setting: what of its runs goes into the Inbox.
+const (
+	inboxOff    = ""       // nothing (the default: a task from before this keeps behaving as it did)
+	inboxWorthy = "worthy" // a run puts a row there itself (inbox_post) when it finds something worth a look
+	inboxEvery  = "every"  // every run ends with a row, made by the manager
+)
+
+// inboxMode is the task's setting as stored.
+func (t Task) inboxEvery() bool  { return t.Inbox == inboxEvery }
+func (t Task) inboxWorthy() bool { return t.Inbox == inboxWorthy }
+
+// checkInbox says whether m is an inbox setting the app may save.
+func checkInbox(m string) error {
+	switch m {
+	case inboxOff, inboxWorthy, inboxEvery:
+		return nil
+	}
+	return fmt.Errorf("放进收件箱 %q 不认识（\"\" 不放 / \"worthy\" 有值得看的才放 / \"every\" 每次都放）", m) // i18n-ignore: an error for the app's log
+}
+
+// inboxArg is a scheduling tool's inbox argument: "off" (or empty), "worthy" or "every".
+func inboxArg(a string) (string, error) {
+	switch a {
+	case "", "off":
+		return inboxOff, nil
+	case inboxWorthy, inboxEvery:
+		return a, nil
+	}
+	return "", fmt.Errorf("inbox %q: use \"off\" (nothing goes into the Inbox), \"worthy\" (a run puts a row there with inbox_post only when it finds something worth a look) or \"every\" (every run ends with a row)", a)
+}
+
+// inboxIn reads inbox off a request body: has says it was there. null or anything but a string is refused (400).
+func inboxIn(raw map[string]json.RawMessage) (mode string, has bool, err error) {
+	v, ok := raw["inbox"]
+	if !ok {
+		return "", false, nil
+	}
+	if bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+		return "", true, errors.New(`放进收件箱不能是 null（"" 不放 / "worthy" / "every"）`) // i18n-ignore: an error for the app's log
+	}
+	if err := json.Unmarshal(v, &mode); err != nil {
+		return "", true, fmt.Errorf("放进收件箱要是字符串: %v", err) // i18n-ignore: an error for the app's log
+	}
+	if mode == "off" {
+		mode = inboxOff
+	}
+	return mode, true, checkInbox(mode)
+}
+
+// inboxModeText is how list_followups and the tools' answers say a task's inbox setting.
+func inboxModeText(t Task) string {
+	switch t.Inbox {
+	case inboxWorthy:
+		return "puts a row in the user's Inbox only when a run finds something worth a look (inbox_post)"
+	case inboxEvery:
+		return "every run ends with a row in the user's Inbox"
+	}
+	return "nothing goes into the Inbox"
+}
+
 // next is when the task's own rule runs next after `after`; zero when it is off.
 func (t Task) next(after time.Time, loc *time.Location) time.Time {
 	if !t.Enabled {
@@ -701,7 +761,7 @@ func (s *Service) loadSchedule(ctx context.Context) *schedule {
 	sc.briefFallbacks, sc.fallbacksRev = briefFallbacks, fallbacksRev
 	sc.failureNotices, sc.noticesRev, sc.persistedNotices = failureNotices, noticesRev, cloneFailureNoticeBook(failureNotices)
 	sc.loaded = true
-	s.quietRuns.restore(sc.runs) // quiet runs' conversations stay out of Unread across a restart
+	s.quietRuns.restore(sc.runs, s.quietRowAt) // quiet runs' conversations stay out of Unread across a restart
 	upgraded := slices.Clone(sc.tasks)
 	if upgradeDefaultRoutines(upgraded) {
 		if err := s.saveLocked(sc, upgraded); err == nil {
@@ -1653,6 +1713,14 @@ func (s *Service) describeScheduleScope(ctx context.Context, callerSpace string,
 	return b.String()
 }
 
+// routinePages is what schedule_routine does with a dashboard routine's page (the root's page store, pages_ui.go).
+type routinePages interface {
+	AssistantPage(context.Context, string) (*db.AssistantPageRow, error)
+	BindAssistantPageRoutine(context.Context, string, string, time.Time) (*db.AssistantPageRow, bool, error)
+	UnbindAssistantPageByRoutine(context.Context, string, time.Time) (*db.AssistantPageRow, error)
+	GrantAssistantPageData(context.Context, db.AssistantPageGrantRow) (*db.AssistantPageGrantRow, error)
+}
+
 // toolScheduleRoutine adds a daily task from a conversation ("give me a morning briefing at 9 every day"), or changes one by id.
 func (s *Service) toolScheduleRoutine(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
 	var a struct {
@@ -1724,9 +1792,9 @@ func (s *Service) toolScheduleRoutine(ctx context.Context, machine, self string,
 	if _, _, _, err := untilIn(a.Until, now, loc); err != nil {
 		return "", err
 	}
-	var pageCallerVal views.PageCaller
+	var pageGranter string
 	var pageTarget *db.AssistantPageRow
-	var pageSt views.PageStore
+	var pageSt routinePages
 	checkPageOptions := func() error {
 		if a.Report != nil && *a.Report {
 			return errors.New("report: a dashboard routine cannot be a daily report")
@@ -1744,12 +1812,7 @@ func (s *Service) toolScheduleRoutine(ctx context.Context, machine, self string,
 	}
 	if a.ID == "" && a.PageID != nil && strings.TrimSpace(*a.PageID) != "" {
 		pageID := strings.TrimSpace(*a.PageID)
-		pageCallerVal, err = s.viewsComp().PageCallerOf(ctx, machine, self, false)
-		if err != nil {
-			return "", err
-		}
-		pageSt, _ = s.viewsComp().PageStore()
-		pageTarget, err = s.viewsComp().WritablePage(ctx, pageSt, pageCallerVal, pageID)
+		pageSt, pageTarget, pageGranter, err = s.routinePage(ctx, machine, self, pageID)
 		if err != nil {
 			return "", err
 		}
@@ -1777,12 +1840,7 @@ func (s *Service) toolScheduleRoutine(ctx context.Context, machine, self string,
 				return "", errors.New("page_id: a routine's page_id cannot be changed")
 			}
 			if prev.PageID != "" {
-				pageCallerVal, err = s.viewsComp().PageCallerOf(ctx, machine, self, false)
-				if err != nil {
-					return "", err
-				}
-				pageSt, _ = s.viewsComp().PageStore()
-				pageTarget, err = s.viewsComp().WritablePage(ctx, pageSt, pageCallerVal, prev.PageID)
+				pageSt, pageTarget, pageGranter, err = s.routinePage(ctx, machine, self, prev.PageID)
 				if err != nil {
 					return "", err
 				}
@@ -2107,7 +2165,7 @@ func (s *Service) toolScheduleRoutine(ctx context.Context, machine, self string,
 						GranteeKind: db.AssistantPageGrantRoutine,
 						GranteeRef:  t.ID,
 						Rights:      db.AssistantPageRightData,
-						GrantedBy:   views.PageConversationGranter(pageCallerVal),
+						GrantedBy:   pageGranter,
 						CreatedAt:   applyNow,
 					}); gerr != nil {
 						_, _ = pageSt.UnbindAssistantPageByRoutine(context.WithoutCancel(applyCtx), t.ID, applyNow)
@@ -2118,12 +2176,12 @@ func (s *Service) toolScheduleRoutine(ctx context.Context, machine, self string,
 						s.armPageRoutine(applyCtx, bound.ID, t.ID, applyNow)
 						t.Enabled = true
 					}
-					s.viewsComp().PageChanged(bound.ID, views.PageContent)
+					s.pageContentChanged(bound.ID)
 				}
 			} else if curPageTarget.Status == db.AssistantPageDraft {
 				s.viewsComp().RedrawPageOffer(applyCtx, curPageTarget, nil)
 			} else {
-				s.viewsComp().PageChanged(curPageTarget.ID, views.PageContent)
+				s.pageContentChanged(curPageTarget.ID)
 			}
 		}
 		s.broadcastSchedule()
@@ -2438,7 +2496,7 @@ type dueTask struct {
 }
 
 func (s *Service) runDue(ctx context.Context, now time.Time) {
-	if s.stopping.Load() {
+	if s.isStopping() {
 		return
 	}
 	loc := s.location(ctx)
@@ -2969,7 +3027,7 @@ func (s *Service) runTaskTracked(t Task, due, now time.Time, manual, retried boo
 	}
 	machine := s.taskMachine(ctx, t)
 	binding := model.effective
-	if machine != "" && machine == s.settings(ctx).MachineID && t.SessionID == "" && t.Tier == "" && model.override == (ModelBinding{}) {
+	if machine != "" && machine == s.settingsMachineID(ctx) && t.SessionID == "" && t.Tier == "" && model.override == (ModelBinding{}) {
 		// Recover only an inherited launcher at dispatch, not when reading settings or continuing a source chat.
 		resolved, err := s.recoverTaskLauncher(ctx, machine, binding)
 		if err != nil {
@@ -3058,19 +3116,20 @@ func (s *Service) runTaskTracked(t Task, due, now time.Time, manual, retried boo
 			s.logf("task %s into its conversation %s: %v; starting a new one", t.ID, short(t.RunSessionID), err)
 		}
 	}
-	sp := taskStartParams(t, taskPrompt(t, due, now, loc, manual, kb, false), ex)
+	text := taskPrompt(t, due, now, loc, manual, kb, false)
+	var newID string
 	if clean {
-		sp.NewSessionID = newGuestSessionID()
+		newID = newGuestSessionID()
 		// Before it starts: its first message's context asks, and its turn may plan at once.
-		s.noteCleanRound(sp.NewSessionID, t.ID)
-		s.noteRound(here, sp.NewSessionID, t.ID, t.runGrantBasis, time.Now().Add(-roundEarly))
+		s.noteCleanRound(newID, t.ID)
+		s.noteRound(here, newID, t.ID, t.runGrantBasis, time.Now().Add(-roundEarly))
 	}
 	// A newly created conversation has no pre-send transcript. Its first terminal item therefore differs from this
 	// empty baseline even when the turn fails before startConversation returns.
 	dispatch.baseline = scheduledrun.NewConversationBaseline()
-	sess, err := s.startConversation(ctx, sp)
-	if clean && (err != nil || sess.SessionID != sp.NewSessionID || sess.MachineID != here) {
-		s.endRound(here, sp.NewSessionID, t.ID) // not started as asked: an ordinary round, its plans ask
+	sess, err := s.startTaskConversation(ctx, t, text, ex, newID)
+	if clean && (err != nil || sess.SessionID != newID || sess.MachineID != here) {
+		s.endRound(here, newID, t.ID) // not started as asked: an ordinary round, its plans ask
 	}
 	if err != nil {
 		s.logf("task %s: %v", t.ID, err)
@@ -3122,7 +3181,7 @@ func (s *Service) resumeOwn(ctx context.Context, machine, sid string, params map
 // supervisor or main conversation keep pushing to the owner.
 func (s *Service) notifyScheduleFailed(ctx context.Context, t Task, run ScheduleRun, m *Device, body string) {
 	if t.PageID != "" {
-		s.viewsComp().PageChanged(t.PageID, views.PageStatus)
+		s.pageStatusChanged(t.PageID)
 		return
 	}
 	l := s.lang(ctx)
@@ -3140,7 +3199,7 @@ func (s *Service) notifyScheduleFailed(ctx context.Context, t Task, run Schedule
 // failure-notice book (schedule_failure_notices.go). A page routine has no push; that is handled before this call.
 func (s *Service) deliverScheduleFailure(ctx context.Context, t Task, run ScheduleRun, m *Device, title, body, src string) (bool, error) {
 	if t.PageID != "" {
-		s.viewsComp().PageChanged(t.PageID, views.PageStatus)
+		s.pageStatusChanged(t.PageID)
 		return true, nil
 	}
 	if title == "" {
@@ -3154,13 +3213,7 @@ func (s *Service) deliverScheduleFailure(ctx context.Context, t Task, run Schedu
 	if !t.Facts && !t.Report {
 		if to, ok := s.scheduleFailureTarget(ctx, t); ok {
 			text := fmt.Sprintf("%s (task=%s run=%s)\n%s", title, t.ID, run.ID, body)
-			if _, kept := s.keepRelayLater(to, relayMsg{
-				From:      src,
-				FromTitle: title,
-				Tool:      src,
-				Text:      text,
-				At:        time.Now().UTC(),
-			}); kept {
+			if _, kept := s.keepNoticeLater(to, src, title, text); kept {
 				s.publish(ctx)
 				return true, nil
 			}
@@ -3168,7 +3221,7 @@ func (s *Service) deliverScheduleFailure(ctx context.Context, t Task, run Schedu
 		}
 	}
 	// the lock screen does not name a task whose push says something sensitive (usage.go, scene 4)
-	if s.exitPolicy(ctx, name+"\n"+body, run.SessionID, t.Space).Redact {
+	if s.exitRedact(ctx, name+"\n"+body, run.SessionID, t.Space) {
 		name, _ = s.redactedNotice(ctx, l, t.Space)
 		title = i18n.T(l, "assistant-schedule.run_failed", i18n.Args{"name": name})
 	}
@@ -3189,26 +3242,7 @@ func (s *Service) deliverScheduleFailure(ctx context.Context, t Task, run Schedu
 	}
 	notifID := "ntf_" + randomHex(8)
 	n.ID = notifID
-	res, err := s.pushResult(withCard(ctx, src), n)
-	if err == nil {
-		s.recordNotification(ctx, notificationEntry{
-			id:         notifID,
-			kind:       assistantwire.NotificationKindRoutinePush,
-			source:     src,
-			title:      n.Title,
-			body:       n.Body,
-			machineID:  n.DeviceID,
-			sessionID:  n.SessionID,
-			taskID:     t.ID,
-			taskTitle:  name,
-			runID:      run.ID,
-			runStatus:  assistantwire.NotificationRunStatus(run.Status),
-			space:      t.Space,
-			spaceKnown: true, // the task's own space: "" is the main one
-			held:       res.Held,
-			heldReason: res.Reason,
-		})
-	}
+	err := s.pushRoutine(ctx, src, n, t.ID, name, run.ID, assistantwire.NotificationRunStatus(run.Status), t.Space, true) // the task's own space: "" is the main one
 	return err == nil, err
 }
 
@@ -3248,7 +3282,7 @@ func (s *Service) oneOffNotStarted(ctx context.Context, t Task, run ScheduleRun,
 		cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		cur, ok := s.retryStillDue(cctx, t.ID, run)
 		cancel()
-		if !ok || s.stopping.Load() {
+		if !ok || s.isStopping() {
 			return
 		}
 		s.sched.startInflight()
@@ -3301,36 +3335,6 @@ func (s *Service) stateWithoutManagerCards(machine, id string) (state string, on
 	return logicalDeliveryState(d), true
 }
 
-// managerCardsOf is how many cards the fleet holds for machine's session id; only is false when one of them is not a
-// managerOwnedQuestion.
-func (s *Service) managerCardsOf(machine, id string) (n int, only bool) {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	for _, p := range s.fleet.interactions {
-		if p.ix.MachineID != machine || p.ix.SessionID != id {
-			continue
-		}
-		if !managerOwnedQuestion(p.ix) {
-			return 0, false
-		}
-		n++
-	}
-	return n, true
-}
-
-// ownQuestionOut: a card the conversation raised through the manager's own tools (ask_user, a confirmation) is out.
-// The snapshot puts it among the fleet's cards a moment later; one listed there already reads busy all the same.
-func (s *Service) ownQuestionOut(machine, id string) bool {
-	s.questions.mu.Lock()
-	defer s.questions.mu.Unlock()
-	for _, q := range s.questions.m {
-		if q != nil && q.ix.SessionID == id && (q.ix.MachineID == "" || q.ix.MachineID == machine) {
-			return true
-		}
-	}
-	return false
-}
-
 // tellWaitingSkip pushes that t's run was skipped because its last run waits on the user (an approval, a question):
 // only they can let it go on, and the morning brief not coming said nothing of why (#4499). Once per wait (waitKey). A last run
 // that is only still working is not told (it ends by itself) and clears the mark, as does one no longer waiting. A
@@ -3338,7 +3342,7 @@ func (s *Service) ownQuestionOut(machine, id string) bool {
 // (run_failed): this says it did not run, not what it found.
 func (s *Service) tellWaitingSkip(ctx context.Context, t Task, m Device) {
 	if t.PageID != "" {
-		s.viewsComp().PageChanged(t.PageID, views.PageStatus)
+		s.pageStatusChanged(t.PageID)
 		return
 	}
 	key := ""
@@ -3365,55 +3369,14 @@ func (s *Service) tellWaitingSkip(ctx context.Context, t Task, m Device) {
 	l := s.lang(ctx)
 	name := t.labelIn(l)
 	// the lock screen does not name a task whose name says something sensitive (usage.go, scene 4)
-	if s.exitPolicy(ctx, name, t.RunSessionID, t.Space).Redact {
+	if s.exitRedact(ctx, name, t.RunSessionID, t.Space) {
 		name, _ = s.redactedNotice(ctx, l, t.Space)
 	}
 	skipTitle := i18n.T(l, "assistant-schedule.waiting_skipped", i18n.Args{"name": name})
 	skipBody := i18n.T(l, "assistant-schedule.waiting_skipped_body")
 	notifID := "ntf_" + randomHex(8)
-	res, err := s.pushResult(withCard(ctx, cardScheduleSkipped), Notification{ID: notifID, Subtitle: m.Name, DeviceID: m.ID, SessionID: t.RunSessionID,
-		Title: skipTitle, Body: skipBody})
-	if err == nil {
-		s.recordNotification(ctx, notificationEntry{
-			id:         notifID,
-			kind:       assistantwire.NotificationKindRoutinePush,
-			source:     cardScheduleSkipped,
-			title:      skipTitle,
-			body:       skipBody,
-			machineID:  m.ID,
-			sessionID:  t.RunSessionID,
-			taskID:     t.ID,
-			taskTitle:  name,
-			runStatus:  assistantwire.NotificationRunStatusSkipped,
-			space:      t.Space,
-			spaceKnown: true, // the task's own space: "" is the main one
-			held:       res.Held,
-			heldReason: res.Reason,
-		})
-	}
-}
-
-// waitKey names the wait session is in: the cards it waits on (their ids), else when it entered the state it is in.
-// A card answered and a new one raised is another wait.
-func (s *Service) waitKey(machine, session string, c proto.Session) string {
-	s.fleet.mu.Lock()
-	var ids []string
-	for id, p := range s.fleet.interactions {
-		if p.ix.SessionID == session {
-			ids = append(ids, id)
-		}
-	}
-	mk, marked := s.fleet.stateSince[[2]string{machine, session}]
-	s.fleet.mu.Unlock()
-	if len(ids) > 0 {
-		slices.Sort(ids)
-		return session + "|" + strings.Join(ids, ",")
-	}
-	at := c.StateSince
-	if marked && !mk.at.IsZero() {
-		at = mk.at
-	}
-	return session + "|" + c.State + "@" + at.UTC().Format(time.RFC3339Nano)
+	_ = s.pushRoutine(ctx, cardScheduleSkipped, Notification{ID: notifID, Subtitle: m.Name, DeviceID: m.ID, SessionID: t.RunSessionID,
+		Title: skipTitle, Body: skipBody}, t.ID, name, "", assistantwire.NotificationRunStatusSkipped, t.Space, true) // the task's own space: "" is the main one
 }
 
 func (s *Service) skipRun(run ScheduleRun, why error) error {
@@ -3484,7 +3447,7 @@ func (s *Service) recordScheduledWatchUnknown(ctx context.Context, t Task, run S
 	s.finishScheduledTodo(ctx, t, run)
 	switch {
 	case t.PageID != "":
-		s.viewsComp().PageChanged(t.PageID, views.PageStatus)
+		s.pageStatusChanged(t.PageID)
 	case failureNoticeTracked(t, run):
 		s.settleFailureNoticeFailure(ctx, t, run, body, streak)
 	case !streak:
@@ -3551,7 +3514,7 @@ func (s *Service) watchScheduledRun(run ScheduleRun, t Task, m Device, opts ...s
 	if text == "" {
 		s.updateRun(run, runOK, "") // terminal success: the record path resets the deterministic backoff
 		if t.PageID != "" {
-			s.viewsComp().PageChanged(t.PageID, views.PageStatus)
+			s.pageStatusChanged(t.PageID)
 		}
 		if t.Facts {
 			s.briefReached(run.SessionID) // the briefing is in its conversation, whether or not a push follows
@@ -3592,7 +3555,7 @@ func (s *Service) watchScheduledRun(run ScheduleRun, t Task, m Device, opts ...s
 	s.finishScheduledTodo(ctx, t, run)
 	switch {
 	case t.PageID != "":
-		s.viewsComp().PageChanged(t.PageID, views.PageStatus)
+		s.pageStatusChanged(t.PageID)
 	case briefing:
 		s.briefFallback(ctx, run, t, m)
 	case failureNoticeTracked(t, run):
@@ -3670,7 +3633,7 @@ func (s *Service) watchScheduledRun(run ScheduleRun, t Task, m Device, opts ...s
 	rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
 	cur, ok := s.retryStillDue(rctx, t.ID, run)
 	rcancel()
-	if !ok || s.stopping.Load() {
+	if !ok || s.isStopping() {
 		return
 	}
 	s.sched.startInflight()
@@ -3874,7 +3837,7 @@ func (h scheduledRunTurnHost) MidTurnTail(ctx context.Context, machine, sid stri
 func (h scheduledRunTurnHost) TransientRetryPending(ctx context.Context, machine, sid string, c proto.Session) bool {
 	e, exists := h.s.workEntry([2]string{machine, sid})
 	wake := scheduledrun.NewTransientWake(e.WakeAt, string(e.Work.On), e.Work.RetiredAt)
-	return scheduledrun.TransientRetryPending(c, turnErrorTransient(c), h.s.triageSwitches(ctx).transientOn(), exists, wake)
+	return scheduledrun.TransientRetryPending(c, turnErrorTransient(c), h.s.transientTriageOn(ctx), exists, wake)
 }
 
 func (s *Service) waitTurnEndTracked(ctx context.Context, machine, sid string, onReady func(), rebuilt bool, baselines ...scheduledrun.Baseline) (ended, ran bool) {
@@ -4121,7 +4084,7 @@ func (s *Service) tasksView(ctx context.Context, keep func(Task) bool) []Task {
 	sc := s.loadSchedule(ctx)
 	ctx = withTaskViewMemo(ctx)
 	loc, lang := s.location(ctx), s.models().RequestCtxLang(ctx)
-	machine := s.settings(ctx).MachineID
+	machine := s.settingsMachineID(ctx)
 	now := time.Now()
 	_, supportsSkip := s.store().(scheduleSkipStore)
 	sc.mu.Lock()
@@ -4506,12 +4469,12 @@ func (s *Service) scheduleRoutes() {
 			return
 		}
 		if t.PageID != "" {
-			if st, ok := s.viewsComp().PageStore(); ok {
+			if st, ok := s.routinePages(); ok {
 				if p, err := st.AssistantPage(r.Context(), t.PageID); err == nil {
 					if p.Status == db.AssistantPageDraft {
 						s.viewsComp().RedrawPageOffer(r.Context(), p, nil)
 					} else {
-						s.viewsComp().PageChanged(p.ID, views.PageContent)
+						s.pageContentChanged(p.ID)
 					}
 				}
 			}

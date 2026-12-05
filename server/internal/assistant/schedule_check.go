@@ -78,7 +78,7 @@ func (s *Service) checkRoutine(ctx context.Context, t Task) (string, bool) {
 		machine = t.RunMachineID
 	}
 	if machine == "" {
-		machine = s.settings(ctx).MachineID
+		machine = s.settingsMachineID(ctx)
 		if t.SessionID != "" {
 			machine = t.MachineID
 		}
@@ -88,7 +88,7 @@ func (s *Service) checkRoutine(ctx context.Context, t Task) (string, bool) {
 	defer cancel()
 	result := proto.RoutineCheckResult{ExitCode: -1}
 	call := s.call
-	if s.devs != nil {
+	if s.nodeLayer() {
 		call = s.nodeCall
 	}
 	err := call(cctx, machine, proto.MethodRoutineCheck, t.RunIf.RoutineCheckParams, &result)

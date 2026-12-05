@@ -57,8 +57,7 @@ func (s *Service) taskSpaceAllowed(ctx context.Context, space string) bool {
 	if space == "" || space == SpaceHealth {
 		return true
 	}
-	_, ok := s.spaceTrack(ctx, space)
-	return ok
+	return s.spaceTracked(ctx, space)
 }
 
 // applyTaskSpace applies space from a task body to t. Absent keeps the task's track, so an app that does not know

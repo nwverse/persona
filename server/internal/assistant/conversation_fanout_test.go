@@ -359,7 +359,7 @@ func TestConversationSendExplicitWakeFalseNeverWakesLater(t *testing.T) {
 		ID:     "fanout_stale_quiet_only",
 		Kind:   delayedFanoutWake,
 		At:     time.Now().Add(-time.Second).UTC(),
-		Fanout: &fanoutWake{Sender: "main", Target: "lead3", MachineID: "server"},
+		Fanout: fanoutWakeFor("main", "lead3", "server"),
 	}
 	if err := s.updateDelayedWaits(ctx, func(doc *delayedWaitDoc) (bool, error) {
 		doc.Waits = append(doc.Waits, stale)
@@ -491,7 +491,7 @@ func TestConversationSendDeferredWakeCrashWhileClaimedRecovery(t *testing.T) {
 		if err := first.updateDelayedWaits(ctx1, func(doc *delayedWaitDoc) (bool, error) {
 			doc.Waits = append(doc.Waits, delayedWait{
 				ID: "fanout_crashed_1", Kind: delayedFanoutWake, At: time.Now().Add(-time.Second).UTC(),
-				Claim: "dead-manager", Fanout: &fanoutWake{Sender: "main", Target: "lead3", MachineID: "server"},
+				Claim: "dead-manager", Fanout: fanoutWakeFor("main", "lead3", "server"),
 			})
 			return true, nil
 		}); err != nil {
@@ -517,7 +517,7 @@ func TestConversationSendDeferredWakeCrashWhileClaimedRecovery(t *testing.T) {
 		if err := first.updateDelayedWaits(ctx1, func(doc *delayedWaitDoc) (bool, error) {
 			doc.Waits = append(doc.Waits, delayedWait{
 				ID: "fanout_crashed_2", Kind: delayedFanoutWake, At: time.Now().Add(-time.Second).UTC(),
-				Claim: "dead-manager", Fanout: &fanoutWake{Sender: "main", Target: "lead3", MachineID: "server"},
+				Claim: "dead-manager", Fanout: fanoutWakeFor("main", "lead3", "server"),
 			})
 			return true, nil
 		}); err != nil {

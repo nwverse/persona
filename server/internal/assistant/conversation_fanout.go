@@ -24,13 +24,6 @@ import (
 // tests can shorten it.
 var fanoutInFlightDelay = 2 * time.Second
 
-// fanoutWake is the durable payload of a delayedFanoutWake wait in assistant.delayed_waits (#14352).
-type fanoutWake struct {
-	Sender    string `json:"sender"`
-	Target    string `json:"target"`
-	MachineID string `json:"machine_id,omitempty"`
-}
-
 type fanoutTimer struct {
 	t       *time.Timer
 	stopCtx func() bool
@@ -133,7 +126,7 @@ func (s *Service) scheduleFanoutWake(ctx context.Context, sender, target, machin
 			ID:     "fanout_" + randomHex(12),
 			Kind:   delayedFanoutWake,
 			At:     at.UTC(),
-			Fanout: &fanoutWake{Sender: sender, Target: target, MachineID: machine},
+			Fanout: fanoutWakeFor(sender, target, machine),
 		}
 		s.armFanoutWake(fallback, false)
 		return fallback.At
@@ -160,7 +153,7 @@ func (s *Service) scheduleFanoutWake(ctx context.Context, sender, target, machin
 		ID:     "fanout_" + randomHex(12),
 		Kind:   delayedFanoutWake,
 		At:     at.UTC(),
-		Fanout: &fanoutWake{Sender: sender, Target: target, MachineID: machine},
+		Fanout: fanoutWakeFor(sender, target, machine),
 	}
 	f.pending[w.ID] = w
 	f.mu.Unlock()

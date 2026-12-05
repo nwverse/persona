@@ -3,10 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -76,29 +73,6 @@ type scheduleTodoProgress struct {
 	EscalationRun string `json:"escalation_run,omitempty"`
 }
 
-func (s *Service) validateScheduleTodo(ctx context.Context, self string, id *string) error {
-	if id == nil || strings.TrimSpace(*id) == "" {
-		return nil
-	}
-	if self == "" {
-		return errors.New("a supervising conversation is required for todo_id")
-	}
-	*id = strings.TrimSpace(*id)
-	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return err
-	}
-	t, ok := s.todoNow(*id)
-	t = s.withBrief(t)
-	if !ok || !scheduledTodoOpen(t) {
-		return errors.New("todo_id must name an open, supervised to-do")
-	}
-	if t.Origin != self && t.Supervision.Supervisor != self && !s.isMain(ctx, self) &&
-		!s.backgroundSupervises(ctx, self, t) && !s.mayReviewForLeader(ctx, self, t) {
-		return errors.New("this conversation does not supervise todo_id")
-	}
-	return nil
-}
-
 func bindScheduleTodo(t *Task, id *string) error {
 	if id == nil {
 		return nil
@@ -111,91 +85,6 @@ func bindScheduleTodo(t *Task, id *string) error {
 		t.TodoID, t.TodoProgress = value, nil
 	}
 	return nil
-}
-
-func scheduledTodoOpen(t Todo) bool {
-	if t.DoneAt != nil || t.CancelledAt != nil || t.Supervision == nil {
-		return false
-	}
-	for _, step := range t.Lineage {
-		if step.TodoID == t.ID && step.SupersededBy != "" {
-			return false
-		}
-	}
-	return true
-}
-
-func evidenceHash(v any) string {
-	b, _ := json.Marshal(v)
-	return fmt.Sprintf("%x", sha256.Sum256(b))
-}
-
-func (s *Service) scheduledTodoSnapshot(ctx context.Context, task Task, run ScheduleRun) (scheduleTodoSnapshot, bool) {
-	// Read before the turns are: a call made while they are read is in them, or comes after this time.
-	out := scheduleTodoSnapshot{Answers: map[string]string{}, Criteria: map[string]string{}, At: time.Now().UTC()}
-	if err := s.ensureTodosLoaded(ctx); err != nil {
-		out.Unknown, out.GlobalUnknown = true, true
-		return out, true
-	}
-	t, ok := s.todoNow(task.TodoID)
-	t = s.withBrief(t)
-	if !ok || !scheduledTodoOpen(t) {
-		return out, false
-	}
-	for _, c := range t.Supervision.Criteria {
-		out.Criteria[c.Criterion] = c.State
-	}
-	if p := t.Supervision.Progress; p != nil && p.Kind == upReportProgress {
-		out.Report = evidenceHash([]any{p.Text, p.Detail, p.Step, p.Steps})
-	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	var origins map[string]shownOrigin
-	if len(t.Agents) > 0 {
-		var read bool
-		origins, read = s.conversationOrigins()
-		if !read {
-			out.Unknown, out.GlobalUnknown = true, true
-			out.Unreadable = map[string]bool{}
-			for _, a := range t.Agents {
-				out.Unreadable[evidenceHash([2]string{a.MachineID, a.SessionID})] = true
-			}
-			return out, true
-		}
-	}
-	for _, a := range t.Agents {
-		if a.ReleasedAt != nil || a.DismissedAt != nil ||
-			a.MachineID == run.MachineID && a.SessionID == run.SessionID ||
-			a.MachineID == task.MachineID && a.SessionID == task.SessionID ||
-			a.MachineID == task.RunMachineID && a.SessionID == task.RunSessionID {
-			continue
-		}
-		if o := origins[a.SessionID]; o.machine == a.MachineID && o.origin == OriginTask && o.ref == task.ID {
-			continue // Origin ownership outlives rotation, bounded run history and manager restarts.
-		}
-		items, read := s.lastTurnItems(ctx, a.MachineID, a.SessionID)
-		key := evidenceHash([2]string{a.MachineID, a.SessionID})
-		if !read {
-			out.Unknown = true
-			if out.Unreadable == nil {
-				out.Unreadable = map[string]bool{}
-			}
-			out.Unreadable[key] = true
-			continue
-		}
-		_, answer := turnExchange(items)
-		if answer != "" && !apiErrorText(answer) {
-			// Hash the pair, not a NUL-delimited string that JSONB cannot store.
-			out.Answers[key] = evidenceHash(answer)
-		}
-		if calls := scheduleCalls(items); len(calls) > 0 {
-			if out.seen == nil {
-				out.seen, out.Calls = map[string][]scheduleToolCall{}, map[string][]string{}
-			}
-			out.seen[key], out.Calls[key] = calls, scheduleCallKeys(calls)
-		}
-	}
-	return out, true
 }
 
 func scheduledTodoAdvanced(before, after scheduleTodoSnapshot) bool {
@@ -237,6 +126,110 @@ func retainTodoEvidence(before, after scheduleTodoSnapshot) scheduleTodoSnapshot
 	}
 	maps.Copy(out.Calls, after.Calls)
 	return out
+}
+
+// scheduleCallsKept bounds the distinct calls a snapshot keeps for one Agent. A call older than these, seen again, is
+// only a repeat when its time says it came before the last check.
+const scheduleCallsKept = 64
+
+// scheduleToolCall is one tool call of an Agent's latest turn as a check reads it.
+type scheduleToolCall struct {
+	at   time.Time
+	key  string // its name and input, hashed: the same command again has the same key
+	wait bool   // it waits, polls or checks CI (activityCall)
+}
+
+// newScheduleToolCall is a call made at at, named key (scheduleCallKey); wait: it waits, polls or checks CI.
+func newScheduleToolCall(at time.Time, key string, wait bool) scheduleToolCall {
+	return scheduleToolCall{at: at, key: key, wait: wait}
+}
+
+// scheduleCallKeys are the distinct keys of calls, the latest last, at most scheduleCallsKept; nil for none.
+func scheduleCallKeys(calls []scheduleToolCall) []string {
+	var out []string
+	seen := map[string]bool{}
+	for i := len(calls) - 1; i >= 0 && len(out) < scheduleCallsKept; i-- {
+		if k := calls[i].key; !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	slices.Reverse(out)
+	return out
+}
+
+// scheduleWork is the tool work a check saw since its baseline: the calls made since (each one), how many of them were
+// work (not a wait, not a repeat), and when the latest one came.
+type scheduleWork struct {
+	calls, work int
+	latest      time.Time
+}
+
+// scheduledTodoWork is the tool work in after (its Agents' latest turns as read) since the baseline before was read at
+// since. A call without a time, or from before since, belongs to the baseline: it is no new call, and a call like it
+// later is a repeat. Without since nothing can be told apart, and nothing counts.
+func scheduledTodoWork(before, after scheduleTodoSnapshot, since time.Time) scheduleWork {
+	var w scheduleWork
+	if since.IsZero() {
+		return w
+	}
+	for agent, calls := range after.seen {
+		old := map[string]bool{}
+		for _, k := range before.Calls[agent] {
+			old[k] = true
+		}
+		for _, c := range calls {
+			if c.at.IsZero() || !c.at.After(since) {
+				old[c.key] = true
+				continue
+			}
+			w.calls++
+			if c.at.After(w.latest) {
+				w.latest = c.at
+			}
+			if !c.wait && !old[c.key] {
+				w.work++
+			}
+			old[c.key] = true
+		}
+	}
+	return w
+}
+
+// scheduleSince is when the evidence of baseline was read: its own time, or (written before snapshots kept one) the
+// time of the run that left it.
+func scheduleSince(baseline scheduleTodoSnapshot, run time.Time) time.Time {
+	if !baseline.At.IsZero() {
+		return baseline.At
+	}
+	return run
+}
+
+// scheduleWorkingReason is the reason of an assessment that found tool work and no visible progress.
+func scheduleWorkingReason(l i18n.Lang, loc *time.Location, since, now time.Time, w scheduleWork) string {
+	return i18n.T(l, "assistant-schedule.todo_working", i18n.Args{"count": w.calls,
+		"since": scheduleClock(loc, since, now), "at": scheduleClock(loc, w.latest, now)})
+}
+
+// scheduleEvidence is a no-progress assessment's reason: since when nothing new was seen, and whether its Agents made
+// no tool calls at all or only calls that waited or repeated. The owner's decision and the supervisor's signal
+// say the same, so neither quotes a run's summary (often "the work goes on fine") as the reason there is no progress.
+func scheduleEvidence(l i18n.Lang, loc *time.Location, since, now time.Time, calls int) string {
+	args := i18n.Args{"since": scheduleClock(loc, since, now)}
+	if calls == 0 {
+		return i18n.T(l, "assistant-schedule.todo_evidence_quiet", args)
+	}
+	args["count"] = calls
+	return i18n.T(l, "assistant-schedule.todo_evidence_waiting", args)
+}
+
+// scheduleClock is t on the owner's clock: the time alone on now's day, with its date on another.
+func scheduleClock(loc *time.Location, t, now time.Time) string {
+	t, now = t.In(loc), now.In(loc)
+	if t.Year() == now.Year() && t.YearDay() == now.YearDay() {
+		return t.Format("15:04")
+	}
+	return t.Format("01-02 15:04")
 }
 
 // scheduledRunReply is a linked run's own reply, its assessment's explanation (and so the reason of the owner decision a
@@ -481,87 +474,13 @@ func (s *Service) scheduledTodoSaveFailed(ctx context.Context, task Task, run Sc
 		sc.mu.Unlock()
 	}
 	s.broadcastSchedule()
-	// A failed write must reach supervision; a committed assessment keeps its evidence and count. It is the hub's
-	// check that failed, about the task's Agent, not the conversation the run went to (#11587).
-	g := superviseSignal{Todo: task.TodoID, Kind: sigCheck, Report: checkErrorReport,
-		Key: run.ID + ":progress_error", At: run.At, Detail: detail + "\n" + run.ID}
-	if t, ok := s.todoNow(task.TodoID); ok {
-		if ag := scheduleAgent(t); ag.SessionID != "" {
-			g.Machine, g.Session = ag.MachineID, ag.SessionID
-		}
-	}
-	s.signal(g)
+	s.signalScheduledTodoSaveFailed(task, run, detail)
 }
 
 func (s *Service) escalateScheduledTodo(ctx context.Context, task Task, run ScheduleRun, result ScheduleTodoAssessment) {
-	t, ok := s.todoNow(task.TodoID)
-	t = s.withBrief(t)
-	if !ok || !scheduledTodoOpen(t) {
+	progress, ok := s.raiseScheduledTodo(ctx, task, run, result)
+	if !ok {
 		return
-	}
-	progress := *task.TodoProgress
-	if result.NoProgress >= 2 && progress.EscalationRun == "" {
-		progress.EscalationRun = run.ID // replay a completed assessment from an older hub
-	}
-	lang := s.lang(ctx)
-	detail := i18n.T(lang, "assistant-schedule.todo_stalled", i18n.Args{
-		"name": task.labelIn(lang), "count": result.NoProgress, "reason": result.Reason,
-	})
-	// How long nothing new came: from the streak's baseline to this run's own read of the evidence. A run sent while
-	// the one before it was still being read (each in a new chat) starts before that baseline was read.
-	quiet := time.Duration(0)
-	if seen := cmp.Or(progress.Snapshot.At, run.At); !progress.Since.IsZero() && seen.After(progress.Since) {
-		quiet = seen.Sub(progress.Since)
-	}
-	if !progress.Signaled {
-		// The hub's check, about the task's Agent: its computer and session, not those of the conversation the run
-		// went to, and never worded as the Agent's own report (#11587).
-		g := superviseSignal{Todo: t.ID, Kind: sigCheck, Report: checkNoProgressReport, Key: run.ID, At: run.At,
-			Detail: detail + "\n" + run.ID, Minutes: int(quiet.Minutes())}
-		if ag := scheduleAgent(t); ag.SessionID != "" {
-			g.Machine, g.Session = ag.MachineID, ag.SessionID
-		}
-		s.signal(g)
-		progress.Signaled = true
-	}
-	// A committed review is the outcome; its marker may still need saving after a partial write or restart.
-	if result.NoProgress >= 2 && !progress.Escalated && t.Supervision.State == reviewNeedsUser {
-		if n := len(t.Supervision.Reviews); n > 0 {
-			review := t.Supervision.Reviews[n-1]
-			progress.Escalated = review.Verdict == reviewNeedsUser && strings.HasSuffix(review.Note, "\n"+progress.EscalationRun)
-		}
-	}
-	// Never overwrite another question already waiting for the owner, and ask only once the task went without progress
-	// for as long as the no_progress signal waits (scheduleAskAfter): two short windows are no reason on a long task.
-	due := quiet > 0 && quiet >= s.scheduleAskAfter(t)
-	if result.NoProgress >= 2 && due && !progress.Escalated && t.Supervision.State != reviewNeedsUser {
-		change := i18n.T(lang, "assistant-schedule.todo_change")
-		wait := i18n.T(lang, "assistant-schedule.todo_wait")
-		args, _ := json.Marshal(map[string]any{
-			"todo_id": t.ID, "verdict": reviewNeedsUser, "why_owner": whyPriority,
-			"note":      detail + "\n" + progress.EscalationRun,
-			"reason":    i18n.T(lang, "assistant-schedule.todo_decide", i18n.Args{"reason": result.Reason}),
-			"recommend": change, "cost_of_waiting": i18n.T(lang, "assistant-schedule.todo_wait_cost"),
-			"options": []DecisionOption{
-				{Label: change, LeadsTo: i18n.T(lang, "assistant-schedule.todo_change_result")},
-				{Label: wait, LeadsTo: i18n.T(lang, "assistant-schedule.todo_wait_result")},
-			},
-			// Revisit the decision, never silently change the owner's approved strategy.
-			"deadline": time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339), "reversible": false,
-		})
-		supervisor := t.Supervision.Supervisor
-		if s.agentSupervised(t) {
-			// A worker's Agent reference is not a conversation; use the authority above its leader.
-			supervisor, _ = s.supervisorAboveTask(ctx, t)
-		} else if supervisor == "" {
-			supervisor = t.Origin
-		}
-		// Marked as the check's: the owner's answer goes to the supervisor, not the Agent at work (checkDecided).
-		if _, err := s.toolTaskReview(withScheduledCheck(ctx, task.ID), supervisor, args); err != nil {
-			s.logf("task %s: no-progress decision: %v", task.ID, err)
-		} else {
-			progress.Escalated = true
-		}
 	}
 	sc, err := s.lockedSchedule(ctx)
 	if err != nil {

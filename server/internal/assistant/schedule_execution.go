@@ -51,7 +51,7 @@ func (s *Service) taskMachine(ctx context.Context, t Task) string {
 	if t.ExecutionMachineID != "" {
 		return t.ExecutionMachineID
 	}
-	def := s.settings(ctx).MachineID
+	def := s.settingsMachineID(ctx)
 	if t.Cwd == "" && !t.continuesSource() {
 		return s.machineFallbackScheduleMachine(ctx, def, time.Now())
 	}
@@ -139,7 +139,7 @@ func (s *Service) taskExecution(ctx context.Context, t Task, validate bool, bind
 }
 
 func (s *Service) taskExecutionOn(ctx context.Context, t Task, machine string, validate bool, binding ...ModelBinding) (TaskExecution, error) {
-	ex := TaskExecution{MachineID: machine, Cwd: t.Cwd, PermissionMode: cmp.Or(t.PermissionMode, s.settings(ctx).DefaultPermissionMode, "bypassPermissions")}
+	ex := TaskExecution{MachineID: machine, Cwd: t.Cwd, PermissionMode: cmp.Or(t.PermissionMode, s.defaultPermissionMode(ctx), "bypassPermissions")}
 	if err := checkTaskExecutionSpace(t); err != nil {
 		return ex, err
 	}
@@ -154,7 +154,7 @@ func (s *Service) taskExecutionOn(ctx context.Context, t Task, machine string, v
 		}
 	}
 	ex.Launcher, ex.Model, ex.Effort = strings.TrimPrefix(b.Provider, "launcher."), b.Model, b.Effort
-	ex.PermissionMode = cmp.Or(t.PermissionMode, b.PermissionMode, s.settings(ctx).DefaultPermissionMode, "bypassPermissions")
+	ex.PermissionMode = cmp.Or(t.PermissionMode, b.PermissionMode, s.defaultPermissionMode(ctx), "bypassPermissions")
 	ex.BindingFingerprint, ex.Fingerprint = s.taskExecutionFingerprints(ctx, machine, b)
 	if !validate {
 		ex.Agent = s.models().LauncherAgent(models.WithUnhidden(ctx, ex.Launcher), machine, ex.Launcher)

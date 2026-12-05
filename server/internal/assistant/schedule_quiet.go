@@ -48,14 +48,14 @@ type quietRunCall struct {
 }
 
 // quietRunBook holds the calls made in rounds under way, by conversation, and the conversations whose latest turn was
-// a quiet run's, at that turn (rowAt), by conversation. Assistant conversation ids are unique, so the conversation
+// a quiet run's, at that turn (the root's rowAt, as a test of a later row), by conversation. Assistant conversation ids are unique, so the conversation
 // alone keys them (as quietTaskConversation). mu is a leaf: nothing else is locked, and no I/O done, while it is held.
 // The calls are in memory only (a manager restart loses the turn's round too, and the turn is told as ever); the
 // marks are rebuilt from the run history when the schedule loads (restoreQuietRuns).
 type quietRunBook struct {
 	mu    sync.Mutex
 	calls map[string]quietRunCall
-	marks map[string]rowAt
+	marks map[string]func(proto.Session) bool
 }
 
 // noteCall records call in session, dropping calls older than a round lasts.
@@ -81,20 +81,20 @@ func (b *quietRunBook) call(session string) (quietRunCall, bool) {
 	return c, ok
 }
 
-// mark notes that session's latest turn, at row, was a quiet run's.
-func (b *quietRunBook) mark(session string, row rowAt) {
+// mark notes that session's latest turn, at row (a test that a later row is still at it), was a quiet run's.
+func (b *quietRunBook) mark(session string, row func(proto.Session) bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.marks == nil {
-		b.marks = map[string]rowAt{}
+		b.marks = map[string]func(proto.Session) bool{}
 	}
 	b.marks[session] = row
 }
 
 // restore rebuilds the marks from the run history (oldest first): the latest run of each conversation decides, so a
-// run that was not quiet ends the mark of one that was.
-func (b *quietRunBook) restore(runs []ScheduleRun) {
-	marks := map[string]rowAt{}
+// run that was not quiet ends the mark of one that was. rowAt is the row a run's revision and time name (quietRowAt).
+func (b *quietRunBook) restore(runs []ScheduleRun, rowAt func(rev int64, seen time.Time) func(proto.Session) bool) {
+	marks := map[string]func(proto.Session) bool{}
 	for _, r := range runs {
 		if r.SessionID == "" {
 			continue
@@ -103,7 +103,7 @@ func (b *quietRunBook) restore(runs []ScheduleRun) {
 			delete(marks, r.SessionID)
 			continue
 		}
-		marks[r.SessionID] = rowAt{rev: r.QuietRev, seen: r.QuietAt} // no words kept: textKnown false
+		marks[r.SessionID] = rowAt(r.QuietRev, r.QuietAt) // no words kept: textKnown false
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -115,7 +115,7 @@ func (b *quietRunBook) holds(row proto.Session) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	m, ok := b.marks[row.SessionID]
-	return ok && m.holds(row)
+	return ok && m(row)
 }
 
 // any: some conversation is marked (the decoration's fast path).
@@ -351,7 +351,7 @@ func (s *Service) recordQuietRun(run ScheduleRun, call quietRunCall, machine str
 		}
 		cancel()
 	}
-	s.quietRuns.mark(sess.SessionID, rowOf(sess))
+	s.quietRuns.mark(sess.SessionID, s.quietRow(sess))
 	sc.mu.Unlock()
 	s.logf("task %s run %s: nothing to report: %s", run.RefID, run.ID, call.summary)
 	s.broadcastSchedule()

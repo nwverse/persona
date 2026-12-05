@@ -142,11 +142,11 @@ func TestScheduleRunQuietEndsTheRunSilently(t *testing.T) {
 
 	// A restart rebuilds the mark from the history; a later run that was not quiet ends it.
 	fresh := &quietRunBook{}
-	fresh.restore([]ScheduleRun{got})
+	fresh.restore([]ScheduleRun{got}, s.quietRowAt)
 	if !fresh.holds(x.done) {
 		t.Fatal("the quiet mark survives a restart")
 	}
-	fresh.restore([]ScheduleRun{got, {ID: "r2", SessionID: "own-ci", Status: runOK}})
+	fresh.restore([]ScheduleRun{got, {ID: "r2", SessionID: "own-ci", Status: runOK}}, s.quietRowAt)
 	if fresh.holds(x.done) {
 		t.Fatal("a later ordinary run of that conversation ends the mark")
 	}

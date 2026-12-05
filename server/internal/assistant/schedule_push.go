@@ -140,29 +140,6 @@ func (s *Service) quietTaskOwnFinish(ctx context.Context, sess proto.Session) bo
 	return assistantwire.QuietTaskFinish(sess, main)
 }
 
-// quietTaskTurn: session is a quiet task's own conversation whose turn may go unpushed now
-// (assistantwire.QuietTaskFinish): the channels' mirror leaves it out, as the hub's finished push does.
-func (s *Service) quietTaskTurn(ctx context.Context, machine, session string) bool {
-	if s.meetingTurnNow(machine, session) { // a meeting's batch started it: a side exchange, mirrored nowhere (meeting_turns.go)
-		return true
-	}
-	if end, ok := ctx.Value(supervisionEndKey{}).(supervisionEnd); ok && !end.hold.At.IsZero() {
-		sess, ok := s.session(ctx, machine, session)
-		return ok && assistantwire.SupervisedFinish(sess, true) && s.endedSupervisionMatches(ctx, session, end)
-	}
-	sess, ok := s.session(ctx, machine, session)
-	if !ok {
-		return false
-	}
-	if s.quietScheduledInput(ctx, machine, sess) {
-		return true
-	}
-	if _, quiet := s.quietRunTurn(ctx, machine, sess); quiet { // nothing to report (schedule_quiet.go)
-		return true
-	}
-	return s.quietTaskOwnFinish(ctx, sess)
-}
-
 // quietScheduledInput: sess's turn that just ended normally was started by an asked scheduled input and carries
 // nothing of the user's (quietTurnItems). The mode lives in the native transcript, so manager or node restarts need no
 // in-memory conversation hold. Only conversations an asked task posts into are read.
@@ -275,16 +252,6 @@ func launchedIn(items []proto.Item, note *proto.TaskNote) bool {
 		}
 	}
 	return false
-}
-
-// knownMain is the main conversation's id, and whether the settings could be read to say: a read that failed is not
-// "no main conversation" (savedSettings' zero value is that).
-func (s *Service) knownMain(ctx context.Context) (string, bool) {
-	v, ok := s.savedSettings(ctx)
-	if !ok {
-		return "", false
-	}
-	return s.effective(ctx, v).Main, true
 }
 
 // mayBeMain: session is the main conversation, or the settings could not be read to tell. A quiet task does not go on

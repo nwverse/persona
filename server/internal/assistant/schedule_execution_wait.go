@@ -63,7 +63,7 @@ func (s *Service) callDevice(ctx context.Context, call DeviceCall) (json.RawMess
 			res, ok, err = s.localFleetDeviceCall(ctx, call)
 		}
 		if !ok {
-			res, err = s.hub.DeviceCall(ctx, call)
+			res, err = s.hubDeviceCall(ctx, call)
 		}
 		return res, err
 	}
