@@ -158,6 +158,8 @@ final class ConversationOrderUITests: XCTestCase {
     }
 
     /// All Chats lists by the same order, and a row held there moves the same way, without opening the conversation.
+    /// Its rows are high on the screen, so a row's menu opens below it and the drag goes up, away from the menu: a finger
+    /// that slides onto an open menu picks along its items, as any iOS menu does.
     @MainActor func testAllChatsFollowsTheOrderAndAHeldRowMoves() throws {
         launch()
         // Under Recent's five rows All Chats is below the fold, and the lazy list has not made its row yet: scroll to it.
@@ -175,17 +177,18 @@ final class ConversationOrderUITests: XCTestCase {
         XCTAssertGreaterThanOrEqual(shown.count, 4)
         let names = try titles()
         XCTAssertTrue(shown[0].label.hasPrefix(names[Chat.spanish] ?? "?"), "All Chats does not start with the order's first chat")
-        shown[0].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-            .press(forDuration: 0.7, thenDragTo: shown[2].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8)),
+        XCTAssertTrue(shown[3].label.hasPrefix(names[Chat.water] ?? "?"), "All Chats does not list the order's fourth chat fourth")
+        shown[3].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            .press(forDuration: 0.7, thenDragTo: shown[1].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)),
                    withVelocity: dragSpeed, thenHoldForDuration: 0.8)
         let end = Date().addingTimeInterval(10)
         var saved = try savedOrder()
-        while saved.first == Chat.spanish && Date() < end {
+        while Array(saved.prefix(4)) == seeded && Date() < end {
             usleep(300_000)
             saved = try savedOrder()
         }
-        XCTAssertEqual(Array(saved.prefix(4)), [Chat.repair, Chat.trip, Chat.spanish, Chat.water],
-                       "the held row did not land two rows down in All Chats")
+        XCTAssertEqual(Array(saved.prefix(4)), [Chat.spanish, Chat.water, Chat.repair, Chat.trip],
+                       "the held row did not land two rows up in All Chats")
         XCTAssertTrue(rows.firstMatch.exists, "the release opened a conversation: All Chats went away")
     }
 
