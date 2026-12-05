@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_repo_pr
+
 package assistant
 
 import (
@@ -6,7 +8,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -14,117 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-const acmeProviderID = "ext:acme-code/acme"
-
-// acmeProvider is a repository provider extension on code.acme.test (ssh.acme.test for git): it answers like the
-// extensions' manager does, re-checking its own answers, and records every call.
-type acmeProvider struct {
-	mu        sync.Mutex
-	installed bool
-	state     string
-	checkErr  error
-	calls     []string
-	lookups   int
-}
-
-func newAcmeProvider() *acmeProvider {
-	return &acmeProvider{installed: true, state: repository.ProviderAvailable}
-}
-
-func (f *acmeProvider) set(installed bool, state string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.installed, f.state = installed, state
-}
-
-// asked are the provider's calls since the last time, forgotten.
-func (f *acmeProvider) asked() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	out := f.calls
-	f.calls = nil
-	return out
-}
-
-func (f *acmeProvider) looked() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	n := f.lookups
-	f.lookups = 0
-	return n
-}
-
-func (f *acmeProvider) info() repository.ProviderInfo {
-	return repository.ProviderInfo{ID: acmeProviderID, Name: "Acme Code", Hosts: []string{"code.acme.test", "ssh.acme.test"}, State: f.state,
-		LinkKinds: []repository.LinkLabel{{Kind: "pull_request", Label: "Review"}}}
-}
-
-func (f *acmeProvider) RepositoryProviders() []repository.ProviderInfo {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if !f.installed {
-		return nil
-	}
-	archive := repository.ProviderInfo{ID: "ext:acme-code/archive", Name: "Acme Archive", Hosts: []string{"archive.acme.test"}, State: repository.ProviderOff}
-	return []repository.ProviderInfo{f.info(), archive}
-}
-
-func (f *acmeProvider) RepositoryProvider(id string) (repository.ProviderInfo, bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.lookups++
-	return f.info(), f.installed && id == acmeProviderID
-}
-
-func (f *acmeProvider) RepositoryProviderForHost(host string) (repository.ProviderInfo, bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.lookups++
-	return f.info(), f.installed && slices.Contains(f.info().Hosts, host)
-}
-
-func (f *acmeProvider) call(name string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.calls = append(f.calls, name)
-}
-
-func (f *acmeProvider) RepositoryParse(_ context.Context, provider, remote string) (repository.Parsed, error) {
-	f.call("parse")
-	path := strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(remote, "https://code.acme.test/"), "git@ssh.acme.test:"), ".git")
-	parts := strings.Split(path, "/")
-	if len(parts) < 2 {
-		return repository.Parsed{}, &repository.ProviderError{Code: "not_found", Provider: "Acme Code"}
-	}
-	path = parts[0] + "/" + parts[1]
-	return repository.CheckParseAnswer(f.info(), repository.ParseAnswer{InstanceURL: "https://code.acme.test", Path: path,
-		CanonicalURL: "https://code.acme.test/" + path, CloneURL: "git@ssh.acme.test:" + path + ".git", DisplayName: strings.ToUpper(parts[1][:1]) + parts[1][1:]})
-}
-
-func (f *acmeProvider) RepositoryCheck(context.Context, repository.Identity) error {
-	f.call("check")
-	return f.checkErr
-}
-
-func (f *acmeProvider) RepositoryLink(_ context.Context, repo repository.Identity, in repository.LinkInput) (repository.TaskLink, error) {
-	f.call("link")
-	kind, number := in.Kind, in.Number
-	if in.URL != "" {
-		rest := strings.Split(strings.TrimPrefix(in.URL, repo.CanonicalURL+"/"), "/")
-		if len(rest) < 2 || rest[0] != "reviews" && rest[0] != "issues" {
-			return repository.TaskLink{}, &repository.ProviderError{Code: "not_found", Provider: "Acme Code"}
-		}
-		kind, number = map[string]string{"reviews": "pull_request", "issues": "issue"}[rest[0]], rest[1]
-	}
-	segment := map[string]string{"pull_request": "reviews", "issue": "issues"}[kind]
-	return repository.CheckLinkAnswer(repo, in, repository.LinkAnswer{Kind: kind, Number: number, CanonicalURL: repo.CanonicalURL + "/" + segment + "/" + number})
-}
-
-func (f *acmeProvider) RepositoryDescribe(_ context.Context, _, canonicalURL string) (repository.Description, error) {
-	f.call("describe")
-	return repository.CheckDescribeAnswer("Title of "+canonicalURL[strings.LastIndex(canonicalURL, "/")+1:], "open"), nil
-}
 
 // acmeService is repositoryService with the Acme Code provider installed and on.
 func acmeService(t *testing.T, store Store) (*Service, *acmeProvider, *int) {
@@ -151,16 +41,6 @@ func repositoryReporter(t *testing.T, s *Service, id string) func(string, ...str
 		reply := artifactReportProof(f, todo, text, created...)
 		s.advanceTaskReplyAt(t.Context(), todo, machine, session, text, reply.TS)
 	}
-}
-
-func savedRepository(t *testing.T, s *Service, body string) RepositoryBinding {
-	t.Helper()
-	w := placeDo(s, "", "POST", repoBase, body)
-	var saved struct{ Repository RepositoryBinding }
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &saved) != nil {
-		t.Fatalf("save: %d %s", w.Code, w.Body)
-	}
-	return saved.Repository
 }
 
 func TestRepositoryCatalogThroughAProvider(t *testing.T) {
@@ -271,17 +151,6 @@ func TestRepositoryProvidersRoute(t *testing.T) {
 	if got := read(); len(got) != 2 || got[0].ID != "github" || got[1].ID != "gitlab" {
 		t.Fatalf("no extensions: %+v", got)
 	}
-}
-
-// todoRepositoriesOf is GET /todos/{id}/repositories.
-func todoRepositoriesOf(t *testing.T, s *Service, id string) repository.TaskSet {
-	t.Helper()
-	w := placeDo(s, "", "GET", "/api/v1/todos/"+id+"/repositories", "")
-	var set repository.TaskSet
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &set) != nil {
-		t.Fatalf("%d %s", w.Code, w.Body)
-	}
-	return set
 }
 
 func linkTitles(row repository.TaskRepository) map[string]string {
