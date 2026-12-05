@@ -466,6 +466,12 @@ internal fun StandaloneItem(item: ExtensionViewItem, state: ExtensionViewState, 
         "graph" -> ExtensionGraph(item, state, handle, top, compact = LocalExtensionCard.current || LocalExtensionPreviewCompact.current)
         "map" -> ExtensionMap(item, state, handle, top, compact = LocalExtensionCard.current || LocalExtensionPreviewCompact.current)
         "scene" -> ExtensionScene(item, state, handle, top, compact = LocalExtensionCard.current || LocalExtensionPreviewCompact.current)
+        // UI version 14: native reactive visual primitives and controls.
+        "cell_strip" -> ExtensionCellStrip(item, top)
+        "matrix_grid" -> ExtensionMatrixGrid(item, top)
+        "diagram" -> ExtensionDiagram(item, top)
+        "formula" -> ExtensionFormula(item, top)
+        "control_bar" -> ExtensionControlBar(item, top)
     }
 }
 
@@ -611,6 +617,12 @@ private fun CardItem(item: ExtensionViewItem, state: ExtensionViewState, handle:
         "graph" -> ExtensionGraph(item, state, handle, compact = true)
         "map" -> ExtensionMap(item, state, handle, compact = true)
         "scene" -> ExtensionScene(item, state, handle, compact = true)
+        // UI version 14: native reactive visual primitives and controls.
+        "cell_strip" -> ExtensionCellStrip(item, compact = true)
+        "matrix_grid" -> ExtensionMatrixGrid(item, compact = true)
+        "diagram" -> ExtensionDiagram(item, compact = true)
+        "formula" -> ExtensionFormula(item, compact = true)
+        "control_bar" -> ExtensionControlBar(item, compact = true)
     }
 }
 
