@@ -36,3 +36,5 @@ func entryLine(e *kbEntry) string {
 func newEntry() *kbEntry { return &kbEntry{text: "t", source: "s", kbMeta: kbMeta{at: 1}} }
 
 func recordSeen(r kbRecord) int { return r.seen + r.Day.n }
+
+func nextAt(s *Service) int { return s.kbMeta().at }

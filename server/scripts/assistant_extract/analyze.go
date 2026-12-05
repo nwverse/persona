@@ -478,15 +478,18 @@ func (pl *plan) scanRest(name string) {
 	})
 }
 
-// nameExports names what the rest uses (and Service methods of the set it calls), and reports a clash.
+// nameExports names what the rest uses (and Service methods of the set it calls), and reports a clash. Service
+// methods become Component methods, so they clash only with each other: a method may share a package-level name.
 func (pl *plan) nameExports() {
-	taken := map[string]types.Object{}
+	taken, methods := map[string]types.Object{}, map[string]types.Object{}
 	for _, n := range pl.set {
 		for _, d := range pl.p.files[n].Decls {
 			switch d := d.(type) {
 			case *ast.FuncDecl:
-				if obj := pl.p.info.Defs[d.Name]; obj != nil && (d.Recv == nil || pl.isServiceMethod(obj)) {
+				if obj := pl.p.info.Defs[d.Name]; obj != nil && d.Recv == nil {
 					taken[d.Name.Name] = obj
+				} else if obj != nil && pl.isServiceMethod(obj) {
+					methods[d.Name.Name] = obj
 				}
 			case *ast.GenDecl:
 				for _, s := range d.Specs {
@@ -511,12 +514,15 @@ func (pl *plan) nameExports() {
 		if obj.Exported() {
 			continue
 		}
-		name := pl.exportName(obj.Name())
-		if other := taken[name]; other != nil && other != obj {
+		name, names := pl.exportName(obj.Name()), taken
+		if pl.isServiceMethod(obj) {
+			names = methods
+		}
+		if other := names[name]; other != nil && other != obj {
 			pl.todof(obj.Pos(), "%s cannot be exported as %s: the name is taken (an export line in -map picks another)", obj.Name(), name)
 			continue
 		}
-		taken[name] = obj
+		names[name] = obj
 		pl.exported[obj] = name
 	}
 }

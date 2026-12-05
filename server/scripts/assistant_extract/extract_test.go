@@ -67,7 +67,7 @@ func TestReportNamesWhatTheSetNeedsAndGives(t *testing.T) {
 	copyToy(t)
 	report := mustRun(t, "report")
 	for _, want := range []string{
-		"set: 6 source files (104 lines), 0 test files (0 lines); rest: 2 files",
+		"set: 6 source files (108 lines), 0 test files (0 lines); rest: 2 files",
 		"state (Service fields that become the component's): kb, kbMu",
 		"- method language -> Base.Lang func() string: 1 uses in kb.go",
 		"- field logf -> Base.Logf func(format string, args ...any): 2 uses in kb.go, kb_feed.go",
@@ -87,6 +87,8 @@ func TestReportNamesWhatTheSetNeedsAndGives(t *testing.T) {
 		"- field text (kb_entry.go) -> Text: 2 uses in other.go",
 		"- method label (kb_entry.go) -> Label: 1 uses in other.go",
 		"- type kbMeta (kb_entry.go) -> knowledge.Meta: 3 uses in other.go",
+		// a Service method becomes a Component method, which may share its exported name with a package-level one
+		"- Service method kbMeta (kb_entry.go) -> s.knowledge.Meta: 1 uses in other.go",
 		"embedded, moves with kb_seed.go: kb_seed.txt\nembedded, moves with kb_seed.go: kbshelf\n",
 		"## TODO (0)",
 	} {
@@ -148,14 +150,15 @@ func TestRewriteMovesTheSetAndTheResultBuilds(t *testing.T) {
 		"svc/knowledge_wire.go":     {"var _ knowledge.Host = knowledgeHost{}", "func (h knowledgeHost) RecordingDays(n int) []string { return h.recordingDays(n) }"},
 		"svc/other.go": {"s.knowledge.Add(note)", `h.knowledge.Add("from the harness")`, "knowledge.Days([]string{oneLine(\"a\\nb\")})", "return s.knowledge.Notes()",
 			"n := e.At + e.Meta.At + e.Hidden", `return e.Label() + " " + e.Text`,
-			`&knowledge.Entry{Text: "t", Source: "s", Meta: knowledge.Meta{At: 1}}`, "return r.Seen + r.Day.N"},
+			`&knowledge.Entry{Text: "t", Source: "s", Meta: knowledge.Meta{At: 1}}`, "return r.Seen + r.Day.N", "return s.knowledge.Meta().At"},
 		// -export-members renames a member at its declaration, its doc comment and every use, and keeps a field out of
 		// the encoders that may see it now: json always, xml as the package hands kbRecord (holding kbDay) to it. A
 		// field embedding an exported type is named after it, in the set and out of it.
 		"svc/knowledge/kb_entry.go": {"\t// Text is the note.\n\tText   string     `json:\"-\"`\n", "Source string     `toy:\"src\" json:\"-\"`",
 			"Mu     sync.Mutex `json:\"-\"`", "\tMeta              // the rest names", "Hidden int        `json:\"-\"`\n",
 			"// Label is the entry on one line.\nfunc (e *Entry) Label() string {", "return e.Source + \": \" + e.Text",
-			"func (e *Entry) age() int { return e.Meta.At }", "Seen    int      `json:\"-\" xml:\"-\"`", "N int `json:\"-\" xml:\"-\"`"},
+			"func (e *Entry) age() int { return e.Meta.At }", "Seen    int      `json:\"-\" xml:\"-\"`", "N int `json:\"-\" xml:\"-\"`",
+			"func (c *Component) Meta() Meta { return Meta{At: len(c.kb.notes)} }"},
 		"svc/knowledge/kb_seed.go":        {"//go:embed kb_seed.txt\nvar kbSeed string", "//go:embed \"kbshelf\"\n"},
 		"svc/knowledge/kb_seed.txt":       {"seed"},
 		"svc/knowledge/kbshelf/first.txt": {"first"},

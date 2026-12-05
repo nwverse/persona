@@ -43,3 +43,7 @@ func kbRecordXML(r kbRecord) string {
 	b, _ := xml.Marshal(r)
 	return string(b)
 }
+
+// kbMeta is the next note's meta. Moved, it is a Component method, which may share a name with the package's type
+// kbMeta: both are exported as Meta.
+func (s *Service) kbMeta() kbMeta { return kbMeta{at: len(s.kb.notes)} }
