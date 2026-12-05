@@ -51,7 +51,7 @@ struct SpeechSetupSheet: View {
         .presentationDragIndicator(.visible)
         .interactiveDismissDisabled(busy)
         #if DEBUG
-        .onAppear { if UserDefaults.standard.string(forKey: "openSpeechSetup") == "key", asksKey { asking = true } }
+        .onAppear { if UserDefaults.standard.string(forKey: "openSpeechSetup")?.hasSuffix("key") == true, asksKey { asking = true } }
         #endif
         .accessibilityIdentifier("speech-setup")
     }
