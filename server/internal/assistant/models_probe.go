@@ -603,6 +603,7 @@ func (s *Service) providerTest(ctx context.Context, in probeInput) map[string]an
 	} else if messagesAPI(t.api) {
 		t.effort = ai.MessagesEffortForModel(t.models, t.model, t.effort)
 	}
+	t.effort = ai.ConnectionReasoningEffort(t.base, t.api, t.model, t.effort)
 	if out["model"] = t.model; t.model == "" {
 		out["error"] = i18n.T(i18n.From(ctx), "assistant-models_launchers.err_model_required")
 		return out
@@ -640,11 +641,20 @@ func (s *Service) providerTest(ctx context.Context, in probeInput) map[string]an
 	for {
 		body, _ := json.Marshal(payload)
 		res, err = t.send(ctx, http.MethodPost, t.endpoint(path), body)
-		if err != nil || res.StatusCode != http.StatusBadRequest || (t.api != "chat" && !messagesAPI(t.api)) {
+		if err != nil || res.StatusCode != http.StatusBadRequest || (t.api != "chat" && t.api != "responses" && !messagesAPI(t.api)) {
 			break
 		}
 		raw, readErr := io.ReadAll(io.LimitReader(res.Body, 4096))
 		res.Body.Close()
+		if t.api == "responses" {
+			if readErr == nil && ctx.Err() == nil && ai.ResponsesRejectsOff(raw, t.effort) {
+				delete(payload, "reasoning")
+				t.effort = ""
+				continue
+			}
+			res.Body = io.NopCloser(bytes.NewReader(raw))
+			break
+		}
 		// Recognized machine codes win over compatibility wording and keep their original response for failure().
 		if ai.HasRecognizedErrorCode(raw) {
 			res.Body = io.NopCloser(bytes.NewReader(raw))
