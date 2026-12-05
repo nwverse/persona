@@ -64,6 +64,8 @@ final class TasksKernelSession {
         let scopeChanged = currentScopeKey != scopeKey
         if scopeChanged {
             await teardownStoresOnly()
+            transport = nil
+            coreClient = nil
             currentScopeKey = scopeKey
             activeScope = scopeKey.scope
             discoveryLoaded = false
