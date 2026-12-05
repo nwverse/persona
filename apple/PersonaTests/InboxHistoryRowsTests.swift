@@ -83,7 +83,7 @@ struct InboxHistoryRowsTests {
         let days = InboxHistoryRows.days(items, now: now, calendar: shanghai)
         #expect(days.map { $0.items.map(\.id) } == [["today", "undated"], ["dec4"], ["dec3"]])
         #expect(days.map(\.isToday) == [true, false, false])
-        #expect(days[1].day == shanghai.startOfDay(for: try #require(items[2].date)))
+        #expect(days[1].day == shanghai.startOfDay(for: try #require(items.first { $0.id == "dec4" }?.date)))
         #expect(Set(days.map(\.id)).count == 3)
     }
 
