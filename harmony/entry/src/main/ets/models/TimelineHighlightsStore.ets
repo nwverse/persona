@@ -32,8 +32,8 @@ export interface HighlightSourceLine {
 
 export interface HighlightJumpHost {
   readonly model: ClientModel;
-  readonly active: boolean;
-  readonly mounted: boolean;
+  readonly isActive: () => boolean;
+  readonly isMounted: () => boolean;
   readonly lines: readonly HighlightSourceLine[];
   scrollToLine: (lineIndex: number, lineId: string) => void;
   syncTimeline: () => void;
@@ -57,11 +57,15 @@ export class TimelineHighlightsStore {
   private previewPending: Set<string> = new Set();
   private previewFailed: Set<string> = new Set();
   private fetchSeq: number = 0;
+  private fetchEpoch: number = 0;
+  private disposed: boolean = false;
   private scopeKey: string = '';
   private lastUserRev: string = '';
   private fetchTimer: number = -1;
 
   dispose(): void {
+    this.disposed = true;
+    this.fetchEpoch++;
     if (this.fetchTimer !== -1) {
       clearTimeout(this.fetchTimer);
       this.fetchTimer = -1;
@@ -70,7 +74,12 @@ export class TimelineHighlightsStore {
   }
 
   reset(): void {
-    this.dispose();
+    this.fetchEpoch++;
+    if (this.fetchTimer !== -1) {
+      clearTimeout(this.fetchTimer);
+      this.fetchTimer = -1;
+    }
+    this.fetchSeq++;
     this.scopeKey = '';
     this.lastUserRev = '';
     if (this.serverInputs.length > 0) this.serverInputs = [];
@@ -84,8 +93,8 @@ export class TimelineHighlightsStore {
     this.previewFailed.clear();
   }
 
-  refresh(model: ClientModel, active: boolean, mounted: () => boolean, soft: boolean = false): void {
-    if (!active || !model.connected || !model.isChat() || model.timelineHighlights !== true) {
+  refresh(model: ClientModel, isActive: () => boolean, isMounted: () => boolean, soft: boolean = false): void {
+    if (this.disposed || !isActive() || !model.connected || !model.isChat() || model.timelineHighlights !== true) {
       this.reset();
       return;
     }
@@ -95,6 +104,7 @@ export class TimelineHighlightsStore {
     if (!machine || !sid) return;
     const key = JSON.stringify([model.scope(), model.connectionGeneration(), model.target()]);
     if (key !== this.scopeKey) {
+      this.fetchEpoch++;
       this.scopeKey = key;
       this.serverInputs = [];
       this.history = '';
@@ -112,11 +122,13 @@ export class TimelineHighlightsStore {
     const scope = model.scope();
     const target = model.target();
     const seq = ++this.fetchSeq;
+    const reqScopeKey = this.scopeKey;
+    const reqEpoch = this.fetchEpoch;
     const path = timelineHighlightsIndexPath(machine, sid);
 
     model.repo().call(path, 'GET', {}, '', () => model.owns(generation, scope)).then((result: Record<string, Object>) => {
-      if (!mounted() || !active || !model.owns(generation, scope) ||
-        model.target() !== target || model.timelineHighlights !== true || seq !== this.fetchSeq) {
+      if (this.disposed || !isMounted() || !isActive() || this.scopeKey !== reqScopeKey || this.fetchEpoch !== reqEpoch ||
+        !model.owns(generation, scope) || model.target() !== target || model.timelineHighlights !== true || seq !== this.fetchSeq) {
         return;
       }
       const parsed = parseUserInputIndex(result);
@@ -133,8 +145,8 @@ export class TimelineHighlightsStore {
     }).catch(() => {});
   }
 
-  onActivityChanged(model: ClientModel, active: boolean, mounted: () => boolean): void {
-    if (!active || model.timelineHighlights !== true || !model.isChat()) return;
+  onActivityChanged(model: ClientModel, isActive: () => boolean, isMounted: () => boolean): void {
+    if (this.disposed || !isActive() || model.timelineHighlights !== true || !model.isChat()) return;
     const userMsg = model.messages.slice().reverse().find((m: ChatMessage) => m.role === 'user');
     const ixIds = model.pendingDecisions.map((d: Decision) => d.id + ':' + d.status).join(',');
     const rev = (userMsg ? (userMsg.itemId || userMsg.id) : '') + '|' + ixIds;
@@ -143,14 +155,14 @@ export class TimelineHighlightsStore {
     if (this.fetchTimer !== -1) clearTimeout(this.fetchTimer);
     this.fetchTimer = setTimeout(() => {
       this.fetchTimer = -1;
-      if (mounted() && active && model.timelineHighlights === true) {
-        this.refresh(model, active, mounted, true);
+      if (!this.disposed && isMounted() && isActive() && model.timelineHighlights === true) {
+        this.refresh(model, isActive, isMounted, true);
       }
     }, 250);
   }
 
-  requestPreviewFor(model: ClientModel, active: boolean, mounted: () => boolean, itemId: string, seq: number): void {
-    if (!active || !model.connected || !model.isChat() || model.timelineHighlights !== true) return;
+  requestPreviewFor(model: ClientModel, isActive: () => boolean, isMounted: () => boolean, itemId: string, seq: number): void {
+    if (this.disposed || !isActive() || !model.connected || !model.isChat() || model.timelineHighlights !== true) return;
     if (!itemId || seq <= 0) return;
     if (this.previewCache.has(itemId) || this.previewPending.has(itemId) || this.previewFailed.has(itemId)) {
       return;
@@ -180,11 +192,15 @@ export class TimelineHighlightsStore {
     const scope = model.scope();
     const target = model.target();
     const expectedHistory = this.history;
+    const reqScopeKey = this.scopeKey;
+    const reqEpoch = this.fetchEpoch;
     const path = timelineHighlightsPreviewPath(machine, sid, positions, expectedHistory);
 
+    const sameScope = (): boolean => !this.disposed && this.scopeKey === reqScopeKey && this.fetchEpoch === reqEpoch &&
+      model.owns(generation, scope) && model.target() === target;
+
     model.repo().call(path, 'GET', {}, '', () => model.owns(generation, scope)).then((result: Record<string, Object>) => {
-      if (!mounted() || !active || !model.owns(generation, scope) ||
-        model.target() !== target || model.timelineHighlights !== true) {
+      if (!sameScope() || !isMounted() || !isActive() || model.timelineHighlights !== true) {
         return;
       }
       const parsed = parseUserInputPreviews(result);
@@ -193,7 +209,7 @@ export class TimelineHighlightsStore {
         return;
       }
       if (expectedHistory && parsed.history && parsed.history !== expectedHistory) {
-        this.refresh(model, active, mounted, true);
+        this.refresh(model, isActive, isMounted, true);
         return;
       }
       for (const item of parsed.inputs) {
@@ -201,8 +217,10 @@ export class TimelineHighlightsStore {
       }
       this.previewRevision++;
     }).catch(() => {
+      if (!sameScope()) return;
       for (const pos of positions) this.previewFailed.add(pos.id);
     }).finally(() => {
+      if (!sameScope()) return;
       for (const pos of positions) this.previewPending.delete(pos.id);
     });
   }
@@ -433,7 +451,7 @@ export class TimelineHighlightsStore {
     this.jumpingTurnId = itemId;
     try {
       for (let page = 0; page < 25; page++) {
-        if (!host.mounted || !host.active || host.model !== owner || !owner.owns(generation, scope) || owner.target() !== target) return;
+        if (this.disposed || !host.isMounted() || !host.isActive() || host.model !== owner || !owner.owns(generation, scope) || owner.target() !== target) return;
         const foundIdx = this.findTurnLineIndex(host.lines, itemId);
         if (foundIdx >= 0) {
           const line = host.lines[foundIdx];
@@ -441,9 +459,9 @@ export class TimelineHighlightsStore {
           this.markQuestionRead(owner, line);
           return;
         }
-        if (!owner.hasMoreMessages || !owner.connected || (seqHint > 0 && owner.oldestTranscriptSeq > 0 && owner.oldestTranscriptSeq <= seqHint && page > 0)) break;
+        if (!owner.hasMoreMessages || !owner.connected || (seqHint > 0 && owner.oldestTranscriptSeq > 0 && owner.oldestTranscriptSeq <= seqHint)) break;
         if (!await owner.loadOlder()) break;
-        if (host.mounted && host.active && host.model === owner && owner.owns(generation, scope)) host.syncTimeline();
+        if (!this.disposed && host.isMounted() && host.isActive() && host.model === owner && owner.owns(generation, scope)) host.syncTimeline();
       }
     } finally {
       if (this.jumpingTurnId === itemId) this.jumpingTurnId = '';

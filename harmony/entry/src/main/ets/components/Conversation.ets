@@ -1867,18 +1867,18 @@ export struct Conversation {
   @Monitor('importantTurnsRequest') importantTurnsTriggered(): void {
     if (this.importantTurnsRequest <= this.handledImportantTurnsRequest) return;
     this.handledImportantTurnsRequest = this.importantTurnsRequest;
-    if (this.active && this.model.isChat() && this.model.timelineHighlights === true) { this.importantTurnsOpen = true; this.highlightsStore.refresh(this.model, this.active, () => this.mounted, true); }
+    if (this.active && this.model.isChat() && this.model.timelineHighlights === true) { this.importantTurnsOpen = true; this.highlightsStore.refresh(this.model, () => this.active, () => this.mounted, true); }
   }
   @Monitor('active', 'model.selected', 'model.connected', 'model.timelineHighlights') timelineHighlightsScopeChanged(): void {
     if (this.model.timelineHighlights !== true && this.importantTurnsOpen) this.importantTurnsOpen = false;
-    this.highlightsStore.refresh(this.model, this.active, () => this.mounted, false);
+    this.highlightsStore.refresh(this.model, () => this.active, () => this.mounted, false);
   }
-  @Monitor('model.starredRevision') timelineHighlightsStarredChanged(): void { this.highlightsStore.refresh(this.model, this.active, () => this.mounted, true); }
+  @Monitor('model.starredRevision') timelineHighlightsStarredChanged(): void { this.highlightsStore.refresh(this.model, () => this.active, () => this.mounted, true); }
   @Monitor('model.timelineHighlightsRevision') timelineHighlightsServerEvent(): void {
     const conv = this.model.timelineHighlightsEventConversation, sid = this.model.selected.session || this.model.selected.id;
-    if (!conv || conv === sid) this.highlightsStore.refresh(this.model, this.active, () => this.mounted, true);
+    if (!conv || conv === sid) this.highlightsStore.refresh(this.model, () => this.active, () => this.mounted, true);
   }
-  @Monitor('model.messages', 'model.pendingDecisions') timelineHighlightsActivityChanged(): void { this.highlightsStore.onActivityChanged(this.model, this.active, () => this.mounted); }
+  @Monitor('model.messages', 'model.pendingDecisions') timelineHighlightsActivityChanged(): void { this.highlightsStore.onActivityChanged(this.model, () => this.active, () => this.mounted); }
   @Monitor('model.sideLanding')
   sideLandingChanged(): void {
     this.consumeSideLanding();
@@ -3115,7 +3115,7 @@ export struct Conversation {
     this.syncHarmonyShare();
     this.syncWork();
     this.syncSpaceCategories();
-    this.highlightsStore.refresh(this.model, this.active, () => this.mounted, false);
+    this.highlightsStore.refresh(this.model, () => this.active, () => this.mounted, false);
   }
   aboutToDisappear(): void {
     this.highlightsStore.dispose();
@@ -4386,7 +4386,7 @@ export struct Conversation {
     return buildEdgeScrubMarks(sources);
   }
   private jumpHost(): HighlightJumpHost {
-    return { model: this.model, active: this.active, mounted: this.mounted, lines: this.lines, syncTimeline: () => this.syncTimeline(),
+    return { model: this.model, isActive: () => this.active, isMounted: () => this.mounted, lines: this.lines, syncTimeline: () => this.syncTimeline(),
       scrollToLine: (idx: number, lineId: string) => this.getUIContext().postFrameCallback(new ConversationFrame(() => {
         if (!this.mounted || !this.active || idx < 0 || idx >= this.lines.length) return;
         try {
@@ -5464,7 +5464,7 @@ export struct Conversation {
           ChatEdgeScrubOverlay({ marks: this.edgeScrubMarks, viewportHeight: this.transcriptHeight, side: this.handPref.effectiveSide,
             timelineHighlightsEnabled: this.model.timelineHighlights, activeLineIndex: Math.max(-1, this.firstVisibleIndex - this.readingPrefix()),
             onJump: (mark: EdgeScrubMark) => this.jumpToEdgeMark(mark),
-            onPreviewMark: (mark: EdgeScrubMark) => { if (this.model.timelineHighlights === true && mark.loadPreview && mark.itemId && mark.seq) this.highlightsStore.requestPreviewFor(this.model, this.active, () => this.mounted, mark.itemId, mark.seq); } })
+            onPreviewMark: (mark: EdgeScrubMark) => { if (this.model.timelineHighlights === true && mark.loadPreview && mark.itemId && mark.seq) this.highlightsStore.requestPreviewFor(this.model, () => this.active, () => this.mounted, mark.itemId, mark.seq); } })
         }
         if (!this.legacyInterface && !Colors.stylePage) {
           Row()
@@ -6908,7 +6908,7 @@ export struct Conversation {
     })
   }
 
-  @Builder importantTurnsSheetContent() { ImportantTurnsSheet({ turns: this.highlightTurns, pending: this.highlightsStore.pending, jumpingTurnId: this.highlightsStore.jumpingTurnId, onSelectTurn: (turn: HighlightTurnItem) => this.jumpToImportantTurn(turn), onRequestPreview: (turn: HighlightTurnItem) => { if (this.model.timelineHighlights === true && turn.loadPreview && turn.seq > 0) this.highlightsStore.requestPreviewFor(this.model, this.active, () => this.mounted, turn.id, turn.seq); }, onClose: () => { this.importantTurnsOpen = false; } }) }
+  @Builder importantTurnsSheetContent() { ImportantTurnsSheet({ turns: this.highlightTurns, pending: this.highlightsStore.pending, jumpingTurnId: this.highlightsStore.jumpingTurnId, onSelectTurn: (turn: HighlightTurnItem) => this.jumpToImportantTurn(turn), onRequestPreview: (turn: HighlightTurnItem) => { if (this.model.timelineHighlights === true && turn.loadPreview && turn.seq > 0) this.highlightsStore.requestPreviewFor(this.model, () => this.active, () => this.mounted, turn.id, turn.seq); }, onClose: () => { this.importantTurnsOpen = false; } }) }
 
   build() {
     Column() {

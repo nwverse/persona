@@ -32,6 +32,142 @@ import { Haptics } from '../platform/Haptics';
 import type { EffectiveHandSide } from '../core/HandPreference';
 
 /**
+ * Reactive single tick row for timeline-highlighted edge scrubbing so width, height,
+ * opacity, tint, micro-shape, and P0+star dot update smoothly as `pickedIndex` moves.
+ */
+@ComponentV2
+struct HighlightTickRow {
+  @Require @Param mark: EdgeScrubMark;
+  @Require @Param tickIndex: number;
+  @Require @Param slotPos: number;
+  @Require @Param pickedIndex: number;
+  @Require @Param activeLineIndex: number;
+  @Require @Param side: EffectiveHandSide;
+  @Require @Param tickY: number;
+  @Require @Param reduceMotion: boolean;
+
+  private isPicked(): boolean {
+    return this.tickIndex === this.pickedIndex;
+  }
+
+  private isCurrent(): boolean {
+    return this.activeLineIndex >= 0 && this.mark.lineIndex === this.activeLineIndex;
+  }
+
+  private geom(): HighlightEdgeScrubGeometry {
+    return highlightGeometryForTurn(this.mark, this.isPicked(), this.isCurrent());
+  }
+
+  private colorForMark(mark: HighlightMark | null, isPicked: boolean): ResourceColor {
+    if (mark === 'needs_you') return Colors.workingMark;
+    if (mark === 'starred') return Colors.working;
+    if (mark === 'decision') return Colors.link;
+    if (mark === 'conclusion') return Colors.unreadMark;
+    return isPicked ? Colors.link : Colors.tertiary;
+  }
+
+  private dashWidth(totalWidth: number): number {
+    return Math.max(2, Math.floor((totalWidth - 4) / 3));
+  }
+
+  private tailDashWidth(totalWidth: number): number {
+    const part = this.dashWidth(totalWidth);
+    return Math.max(2, totalWidth - 4 - 2 * part);
+  }
+
+  @Builder microShapeGlyph(shape: HighlightShape, tint: ResourceColor) {
+    if (shape === 'diamond') {
+      Rect()
+        .width(5)
+        .height(5)
+        .fill(tint)
+        .rotate({ angle: 45 })
+    } else if (shape === 'diamond-open') {
+      Rect()
+        .width(5)
+        .height(5)
+        .fill(Color.Transparent)
+        .stroke(tint)
+        .strokeWidth(1.4)
+        .rotate({ angle: 45 })
+    } else if (shape === 'star') {
+      SymbolGlyph($r('sys.symbol.star_fill'))
+        .fontSize('8vp')
+        .fontColor([tint])
+        .accessibilityLevel('no')
+    } else {
+      Rect()
+        .width(5)
+        .height(5)
+        .radius(1)
+        .fill(tint)
+    }
+  }
+
+  @Builder renderBar(g: HighlightEdgeScrubGeometry, tint: ResourceColor) {
+    Row({ space: 3 }) {
+      if (this.side === 'right' && g.starOverlay) {
+        Circle()
+          .width(3)
+          .height(3)
+          .fill(Colors.working)
+      }
+      if (this.side === 'right' && g.shape) {
+        this.microShapeGlyph(g.shape, tint)
+      }
+
+      if (g.dashed) {
+        Row({ space: 2 }) {
+          Row()
+            .width(this.dashWidth(g.width))
+            .height(g.height)
+            .borderRadius(2)
+            .backgroundColor(tint)
+          Row()
+            .width(this.dashWidth(g.width))
+            .height(g.height)
+            .borderRadius(2)
+            .backgroundColor(tint)
+          Row()
+            .width(this.tailDashWidth(g.width))
+            .height(g.height)
+            .borderRadius(2)
+            .backgroundColor(tint)
+        }
+        .width(g.width)
+        .height(g.height)
+        .opacity(g.opacity)
+      } else {
+        Row()
+          .width(g.width)
+          .height(g.height)
+          .borderRadius(2)
+          .backgroundColor(tint)
+          .opacity(g.opacity)
+      }
+
+      if (this.side === 'left' && g.shape) {
+        this.microShapeGlyph(g.shape, tint)
+      }
+      if (this.side === 'left' && g.starOverlay) {
+        Circle()
+          .width(3)
+          .height(3)
+          .fill(Colors.working)
+      }
+    }
+    .alignItems(VerticalAlign.Center)
+    .position({ x: this.side === 'left' ? 0 : '100%', y: this.tickY - 2 })
+    .translate({ x: this.side === 'left' ? 6 : -(g.width + 14) })
+    .animation(Motion.state(this.reduceMotion))
+  }
+
+  build() {
+    this.renderBar(this.geom(), this.colorForMark(this.geom().primary, this.isPicked()))
+  }
+}
+
+/**
  * Edge conversation scrubber overlay matching iOS `ChatEdgeScrub.swift` (#1666)
  * and adapting to active one-handed reach preference.
  * When `timelineHighlightsEnabled` is false, preserves the baseline uniform gray scrubber;
@@ -190,21 +326,6 @@ export struct ChatEdgeScrubOverlay {
     return list;
   }
 
-  private colorForMark(mark: HighlightMark | null, isPicked: boolean): ResourceColor {
-    if (mark === 'needs_you') return Colors.workingMark;
-    if (mark === 'starred') return Colors.working;
-    if (mark === 'decision') return Colors.link;
-    if (mark === 'conclusion') return Colors.unreadMark;
-    return isPicked ? Colors.link : Colors.tertiary;
-  }
-
-  private pillToneForMark(mark: HighlightMark): PersonaStatusTone {
-    if (mark === 'needs_you') return 'working';
-    if (mark === 'starred') return 'working';
-    if (mark === 'decision') return 'needs';
-    return 'unread';
-  }
-
   private pickedSlotY(): number {
     if (!this.column) return 0;
     if (this.timelineHighlightsEnabled && this.visibleMarkIndices.length > 0) {
@@ -214,116 +335,11 @@ export struct ChatEdgeScrubOverlay {
     return edgeScrubYOf(this.column, this.pickedIndex);
   }
 
-  @Builder microShapeGlyph(shape: HighlightShape, tint: ResourceColor) {
-    if (shape === 'diamond') {
-      Rect()
-        .width(5)
-        .height(5)
-        .fill(tint)
-        .rotate({ angle: 45 })
-    } else if (shape === 'diamond-open') {
-      Rect()
-        .width(5)
-        .height(5)
-        .fill(Color.Transparent)
-        .stroke(tint)
-        .strokeWidth(1.4)
-        .rotate({ angle: 45 })
-    } else if (shape === 'star') {
-      SymbolGlyph($r('sys.symbol.star_fill'))
-        .fontSize('8vp')
-        .fontColor([tint])
-        .accessibilityLevel('no')
-    } else {
-      Rect()
-        .width(5)
-        .height(5)
-        .radius(1)
-        .fill(tint)
-    }
-  }
-
-  private tickGeometry(idx: number): HighlightEdgeScrubGeometry {
-    const mark = this.marks[idx];
-    const isPicked = idx === this.pickedIndex;
-    const isCurrent = this.activeLineIndex >= 0 && mark.lineIndex === this.activeLineIndex;
-    return highlightGeometryForTurn(mark, isPicked, isCurrent);
-  }
-
-  private tickDashWidth(totalWidth: number): number {
-    return Math.max(2, Math.floor((totalWidth - 4) / 3));
-  }
-
-  private tickTailDashWidth(totalWidth: number): number {
-    const part = this.tickDashWidth(totalWidth);
-    return Math.max(2, totalWidth - 4 - 2 * part);
-  }
-
-  @Builder highlightTickRow(idx: number, slotPos: number, geom: HighlightEdgeScrubGeometry, tint: ResourceColor) {
-    Row({ space: 3 }) {
-      if (this.side === 'right' && geom.starOverlay) {
-        Circle()
-          .width(3)
-          .height(3)
-          .fill(Colors.working)
-      }
-      if (this.side === 'right' && geom.shape) {
-        this.microShapeGlyph(geom.shape, tint)
-      }
-
-      if (geom.dashed) {
-        Row({ space: 2 }) {
-          Row()
-            .width(this.tickDashWidth(geom.width))
-            .height(geom.height)
-            .borderRadius(2)
-            .backgroundColor(tint)
-          Row()
-            .width(this.tickDashWidth(geom.width))
-            .height(geom.height)
-            .borderRadius(2)
-            .backgroundColor(tint)
-          Row()
-            .width(this.tickTailDashWidth(geom.width))
-            .height(geom.height)
-            .borderRadius(2)
-            .backgroundColor(tint)
-        }
-        .width(geom.width)
-        .height(geom.height)
-        .opacity(geom.opacity)
-      } else {
-        Row()
-          .width(geom.width)
-          .height(geom.height)
-          .borderRadius(2)
-          .backgroundColor(tint)
-          .opacity(geom.opacity)
-      }
-
-      if (this.side === 'left' && geom.shape) {
-        this.microShapeGlyph(geom.shape, tint)
-      }
-      if (this.side === 'left' && geom.starOverlay) {
-        Circle()
-          .width(3)
-          .height(3)
-          .fill(Colors.working)
-      }
-    }
-    .alignItems(VerticalAlign.Center)
-    .position({ x: this.side === 'left' ? 0 : '100%', y: this.yOfMarkIndex(idx, slotPos) - 2 })
-    .translate({ x: this.side === 'left' ? 6 : -(geom.width + 14) })
-    .animation(Motion.state(this.env.reduceMotion))
-  }
-
-  @Builder highlightTickEntry(idx: number, slotPos: number) {
-    this.highlightTickRow(
-      idx,
-      slotPos,
-      this.tickGeometry(idx),
-      this.colorForMark(this.tickGeometry(idx).primary, idx === this.pickedIndex)
-    )
+  private pillToneForMark(mark: HighlightMark): PersonaStatusTone {
+    if (mark === 'needs_you') return 'working';
+    if (mark === 'starred') return 'working';
+    if (mark === 'decision') return 'needs';
+    return 'unread';
   }
 
   @Builder enrichedPreviewCard(
@@ -438,7 +454,16 @@ export struct ChatEdgeScrubOverlay {
           Stack({ alignContent: this.side === 'left' ? Alignment.TopStart : Alignment.TopEnd }) {
             if (this.timelineHighlightsEnabled) {
               ForEach(this.activeIndices(), (idx: number, slotPos: number) => {
-                this.highlightTickEntry(idx, slotPos)
+                HighlightTickRow({
+                  mark: this.marks[idx],
+                  tickIndex: idx,
+                  slotPos: slotPos,
+                  pickedIndex: this.pickedIndex,
+                  activeLineIndex: this.activeLineIndex,
+                  side: this.side,
+                  tickY: this.yOfMarkIndex(idx, slotPos),
+                  reduceMotion: this.env.reduceMotion
+                })
               }, (idx: number) => 'hl:' + String(idx))
             } else {
               ForEach(this.activeIndices(), (idx: number) => {

@@ -387,7 +387,7 @@ export struct ImportantTurnsSheet {
                 this.jumpingTurnId === turn.id
               )
             }
-          }, (turn: HighlightTurnItem) => turn.id + ':' + String(turn.seq) + ':' + (turn.marks ? turn.marks.join(',') : '') + ':' + (turn.preview || '') + ':' + (turn.answer || ''))
+          }, (turn: HighlightTurnItem) => turn.id + ':' + String(turn.seq) + ':' + (turn.marks ? turn.marks.join(',') : '') + ':' + (turn.origin || '') + ':' + String(turn.changedFiles || 0) + ':' + String(turn.attachments || 0) + ':' + (this.jumpingTurnId === turn.id ? '1' : '0') + ':' + (turn.preview || '') + ':' + (turn.answer || ''))
         }
         .cachedCount(5)
         .width('100%')

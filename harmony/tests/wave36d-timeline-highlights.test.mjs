@@ -293,15 +293,15 @@ test('7. Switch-off invariant, 4-Morph & design-system compliance, and 4-locale 
   const clientModelSrc = readText('harmony/entry/src/main/ets/models/ClientModel.ets');
 
   // Switch-off invariant: zero highlights=1 / user_inputs=1 when timelineHighlights !== true, uniform scrub preserved, menu hidden
-  assert.match(hlStoreSrc, /if \(!active \|\| !model\.connected \|\| !model\.isChat\(\) \|\| model\.timelineHighlights !== true\) \{\s*this\.reset\(\);\s*return;\s*\}/);
-  assert.match(hlStoreSrc, /if \(!active \|\| !model\.connected \|\| !model\.isChat\(\) \|\| model\.timelineHighlights !== true\) return;/);
+  assert.match(hlStoreSrc, /if \(this\.disposed \|\| !isActive\(\) \|\| !model\.connected \|\| !model\.isChat\(\) \|\| model\.timelineHighlights !== true\) \{\s*this\.reset\(\);\s*return;\s*\}/);
+  assert.match(hlStoreSrc, /if \(this\.disposed \|\| !isActive\(\) \|\| !model\.connected \|\| !model\.isChat\(\) \|\| model\.timelineHighlights !== true\) return;/);
   assert.match(convSrc, /if \(this\.model\.timelineHighlights === true\) return this\.highlightsStore\.toEdgeScrubMarks\(this\.highlightTurns\);/);
   assert.match(indexSrc, /if \(owner\.isChat\(\) && owner\.timelineHighlights\) \{\s*sheets\.push\(\{[\s\S]*?identity:\s*'chat\.actions\.important_turns'/);
   assert.match(scrubSrc, /if \(this\.timelineHighlightsEnabled\)/);
 
   // Assistant Labs wiring & optimistic locking
   assert.match(clientModelSrc, /@Trace timelineHighlights:\s*boolean\s*=\s*false/);
-  assert.match(clientModelSrc, /payload\['expected_timeline_highlights'\]\s*=\s*expected/);
+  assert.match(clientModelSrc, /buildTimelineHighlightsTogglePayload\(value,\s*expected\)/);
   assert.match(clientModelSrc, /else if \(type === 'timeline_highlights'\)/);
   assert.match(labsPageSrc, /\.id\('settings\.labs\.timeline_highlights'\)/);
   assert.match(labsPageSrc, /\.id\('settings\.labs\.timeline_highlights\.unsupported'\)/);
@@ -347,4 +347,138 @@ test('7. Switch-off invariant, 4-Morph & design-system compliance, and 4-locale 
   for (const [k, v] of tables.zh_CN.entries()) {
     assert.equal(/[\u3040-\u30ff]/.test(v), false, `zh_CN.${k} must not contain kana`);
   }
+});
+
+test('8. Review #23127 regressions: reactive HighlightTickRow, complete ForEach key, scoped preview catch/finally, live getters, seq stop, and Labs payload reuse', async () => {
+  const scrubSrc = readText('harmony/entry/src/main/ets/components/ChatEdgeScrubOverlay.ets');
+  const sheetSrc = readText('harmony/entry/src/main/ets/components/ImportantTurnsSheet.ets');
+  const hlStoreSrc = readText('harmony/entry/src/main/ets/models/TimelineHighlightsStore.ets');
+  const convSrc = readText('harmony/entry/src/main/ets/components/Conversation.ets');
+  const clientModelSrc = readText('harmony/entry/src/main/ets/models/ClientModel.ets');
+
+  // 1. Dynamic picked-tick updates via reactive @ComponentV2 HighlightTickRow
+  assert.match(scrubSrc, /@ComponentV2\s+struct HighlightTickRow\s*\{[\s\S]*?@Require @Param pickedIndex:\s*number;/);
+  assert.match(scrubSrc, /HighlightTickRow\(\{[\s\S]*?pickedIndex:\s*this\.pickedIndex/);
+  assert.doesNotMatch(scrubSrc, /highlightTickEntry\(/);
+
+  // 2. Complete ForEach key in ImportantTurnsSheet without JSON.stringify
+  const keyMatch = sheetSrc.match(/ForEach\(this\.filteredTurns[\s\S]*?\}\s*,\s*\(turn:\s*HighlightTurnItem\)\s*=>\s*([^\n]+)\)/);
+  assert.ok(keyMatch, 'ImportantTurnsSheet ForEach key found');
+  assert.match(keyMatch[1], /turn\.origin/);
+  assert.match(keyMatch[1], /turn\.changedFiles/);
+  assert.match(keyMatch[1], /turn\.attachments/);
+  assert.match(keyMatch[1], /this\.jumpingTurnId === turn\.id/);
+  assert.doesNotMatch(keyMatch[1], /JSON\.stringify/);
+
+  // 3. Scope/session-switch guard in TimelineHighlightsStore.requestPreviewFor .catch() & .finally()
+  assert.match(hlStoreSrc, /const sameScope = \(\): boolean => !this\.disposed && this\.scopeKey === reqScopeKey && this\.fetchEpoch === reqEpoch/);
+  assert.match(hlStoreSrc, /\.catch\(\(\)\s*=>\s*\{\s*if \(!sameScope\(\)\) return;/);
+  assert.match(hlStoreSrc, /\.finally\(\(\)\s*=>\s*\{\s*if \(!sameScope\(\)\) return;/);
+
+  // 4. Live isActive/isMounted getters, seq stop without page > 0, and buildTimelineHighlightsTogglePayload reuse
+  assert.match(convSrc, /isActive:\s*\(\)\s*=>\s*this\.active,\s*isMounted:\s*\(\)\s*=>\s*this\.mounted/);
+  assert.doesNotMatch(hlStoreSrc, /oldestTranscriptSeq <= seqHint && page > 0/);
+  assert.match(hlStoreSrc, /owner\.oldestTranscriptSeq <= seqHint/);
+  assert.match(clientModelSrc, /import \{ buildTimelineHighlightsTogglePayload \} from '\.\.\/core\/LabsSettings';/);
+  assert.match(clientModelSrc, /const payload = buildTimelineHighlightsTogglePayload\(value,\s*expected\);/);
+
+  // Behavioral check on TimelineHighlightsStore using ESM hooks to stub ArkTS/models
+  const { registerHooks, stripTypeScriptTypes } = await import('node:module');
+  registerHooks({
+    resolve(specifier, context, next) {
+      if (context.parentURL?.endsWith('/TimelineHighlightsStore.ets')) {
+        if (specifier === '../core/EdgeScrub' || specifier === '../core/TimelineHighlights' || specifier === '../core/QuestionReads') {
+          return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
+        }
+        return { url: 'w36d-hlstore-stub:' + specifier, shortCircuit: true };
+      }
+      return next(specifier, context);
+    },
+    load(url, context, next) {
+      if (url.startsWith('w36d-hlstore-stub:')) {
+        return {
+          format: 'module',
+          shortCircuit: true,
+          source: `
+            export function tr(k) { return k; }
+            export const Haptics = { tap() {} };
+            export class ChatMessage {}
+            export class Decision {}
+            export const Wire = { parse: () => ({}), object: () => ({}), text: () => '', bool: () => false };
+          `
+        };
+      }
+      if (url.endsWith('/TimelineHighlightsStore.ets')) {
+        const src = readText('harmony/entry/src/main/ets/models/TimelineHighlightsStore.ets')
+          .replace(/@ObservedV2\s*/g, '')
+          .replace(/@Trace\s+/g, '');
+        return { format: 'module', shortCircuit: true, source: stripTypeScriptTypes(src) };
+      }
+      return next(url, context);
+    }
+  });
+
+  const { TimelineHighlightsStore } = await import('../entry/src/main/ets/models/TimelineHighlightsStore.ets');
+  const store = new TimelineHighlightsStore();
+
+  // Behavioral A: requestPreviewFor rejects after session switch -> must NOT pollute new session's previewFailed/previewPending
+  let rejectReq;
+  const inflight = new Promise((_, rej) => { rejectReq = rej; });
+  let activeSession = 's1';
+  const makeModel = () => ({
+    connected: true,
+    timelineHighlights: true,
+    isChat: () => true,
+    selected: { machine: 'm1', session: activeSession, id: activeSession },
+    scope: () => 'scope-1',
+    connectionGeneration: () => 1,
+    target: () => 'm1:' + activeSession,
+    owns: () => true,
+    repo: () => ({ call: () => inflight })
+  });
+
+  store.refresh(makeModel(), () => true, () => true, false);
+  store.requestPreviewFor(makeModel(), () => true, () => true, 'u1#0', 1);
+  // Switch session before preview request finishes
+  activeSession = 's2';
+  store.refresh(makeModel(), () => true, () => true, false);
+  rejectReq(new Error('stale failure'));
+  await new Promise((r) => setTimeout(r, 10));
+  // Requesting 'u1#0' in the new session s2 must NOT be blocked by s1's late failure
+  let calledInNewSession = false;
+  const s2Model = {
+    ...makeModel(),
+    repo: () => ({
+      call: () => {
+        calledInNewSession = true;
+        return Promise.resolve({ inputs: [{ id: 'u1#0', seq: 1, preview: 'S2 turn' }], history: 'h2' });
+      }
+    })
+  };
+  store.requestPreviewFor(s2Model, () => true, () => true, 'u1#0', 1);
+  assert.equal(calledInNewSession, true, 'late rejection from s1 must not mark u1#0 failed in s2');
+
+  // Behavioral B: jumpToTurn stops immediately without loadOlder() when oldestTranscriptSeq <= seqHint
+  let loadOlderCalls = 0;
+  const jumpModel = {
+    connected: true,
+    hasMoreMessages: true,
+    oldestTranscriptSeq: 5,
+    isChat: () => true,
+    selected: { machine: 'm1', session: 's2', id: 's2' },
+    scope: () => 'scope-1',
+    connectionGeneration: () => 1,
+    target: () => 'm1:s2',
+    owns: () => true,
+    loadOlder: async () => { loadOlderCalls++; return true; }
+  };
+  await store.jumpToTurn({
+    model: jumpModel,
+    isActive: () => true,
+    isMounted: () => true,
+    lines: [],
+    scrollToLine: () => {},
+    syncTimeline: () => {}
+  }, 'u_missing#0', -1, 10);
+  assert.equal(loadOlderCalls, 0, 'jumpToTurn must stop immediately without calling loadOlder when oldestTranscriptSeq <= seqHint');
 });

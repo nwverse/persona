@@ -118,6 +118,7 @@ import {
   shouldUseIntegrationsV2,
   supportsIntegrationsProjectionFromRoster
 } from '../core/IntegrationsV2';
+import { buildTimelineHighlightsTogglePayload } from '../core/LabsSettings';
 import type { AssistantLaunchComputer, AssistantLeaderInfo, ConversationSwitchReport, ConversationSwitchesRequestOptions, RawMachineRecordLike } from '../core/MultiComputerLaunch';
 import {
   buildConversationSwitchesPayload,
@@ -3050,9 +3051,7 @@ export class ClientModel {
     const generation = this.generation, scope = this.scope(), repo = this.repository, manager = this.profile.manager || this.rosterDefaultId || '';
     const rev = ++this.assistantLabsRevision;
     const path = '/api/v1/assistant' + (manager ? '?manager=' + segment(manager) : '');
-    const payload: Record<string, Object> = {};
-    payload['timeline_highlights'] = value;
-    payload['expected_timeline_highlights'] = expected;
+    const payload = buildTimelineHighlightsTogglePayload(value, expected);
     this.timelineHighlightsSaving = true;
     this.timelineHighlightsError = '';
     this.timelineHighlightsConflict = false;
