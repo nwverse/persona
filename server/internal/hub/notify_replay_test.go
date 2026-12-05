@@ -68,6 +68,36 @@ func TestNotifyReplayUntilDeviceAck(t *testing.T) {
 	}
 }
 
+func TestNotifyReplayUsesCurrentPreferencesWhenRetainingOffline(t *testing.T) {
+	h := ringHub(t)
+	connect := func(device string) *client {
+		return ringConnect(t, h, device, "ws_notify", proto.FeatureNotifyReplay)
+	}
+	live := connect("live")
+	ringDisconnect(h, connect("away"))
+	h.notifyWSFrom("manager", kindAlert, func(i18n.Lang) map[string]any {
+		requireNoError(t, h.push.setPrefs("away", NotifyPrefs{MutedManagers: []string{"manager"}}))
+		return notifyPayload(notifyRequest{Title: "notice"}, "", "")
+	}, nil, quietNone)
+
+	frames := ringDecoded(t, ringSent(live))
+	if len(frames) != 1 {
+		t.Fatalf("expected one live delivery, got %v", frames)
+	}
+	deliveryID, _ := frames[0]["delivery_id"].(string)
+	if deliveryID == "" {
+		t.Fatal("missing live delivery ID")
+	}
+	if got := ringSent(connect("away")); len(got) != 0 {
+		t.Fatalf("muted offline device received %q", got)
+	}
+	ringDisconnect(h, live)
+	replayed := ringDecoded(t, ringSent(connect("live")))
+	if len(replayed) != 1 || replayed[0]["delivery_id"] != deliveryID {
+		t.Fatalf("unacknowledged live delivery was not preserved: %v", replayed)
+	}
+}
+
 func TestNotifyReplaySurvivesTwoFullQueues(t *testing.T) {
 	h := ringHub(t)
 	phone := ringConnect(t, h, "phone", "ws_notify", proto.FeatureNotifyReplay)

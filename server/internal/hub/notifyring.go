@@ -194,8 +194,7 @@ func (h *Hub) ackNotify(c *client, deliveryID string) {
 	}
 }
 
-func (h *Hub) notifyRingCandidates(capability string, replaySockets map[string]bool, wantsOn func(device string) (ok, quiet bool),
-	msgIn func(i18n.Lang) map[string]any, encoded func(l i18n.Lang, quiet bool) []byte) map[string]ringedNotify {
+func (h *Hub) notifyRingCandidates(capability string, replaySockets map[string]bool) map[string]ringedNotify {
 	r := &h.rings
 	pending := make(map[string]ringedNotify, len(r.devices))
 	now := r.clock()
@@ -217,22 +216,11 @@ func (h *Hub) notifyRingCandidates(capability string, replaySockets map[string]b
 		if device != "" && routed[device] {
 			continue
 		}
-		ok, quiet := wantsOn(device)
-		if !ok {
-			continue
-		}
 		var deliveryID string
 		if d.features[proto.FeatureNotifyReplay] || replaySockets[device] {
 			deliveryID = rand.Text()
 		}
-		msg := encoded(d.lang, quiet)
-		if msg == nil {
-			continue
-		}
-		payload := msgIn(d.lang)
-		card, _ := payload["interaction_id"].(string)
-		occurrence, _ := payload["interaction_created_at"].(string)
-		pending[device] = ringedNotify{at: now, card: card, occurrence: occurrence, msg: msg, deliveryID: deliveryID, required: capability}
+		pending[device] = ringedNotify{at: now, deliveryID: deliveryID, required: capability}
 	}
 	return pending
 }

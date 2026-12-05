@@ -266,7 +266,7 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 			replaySockets[c.device] = true
 		}
 	}
-	pending := h.notifyRingCandidates(capability, replaySockets, wantsOn, msgIn, msgFor)
+	pending := h.notifyRingCandidates(capability, replaySockets)
 	live := map[string]bool{} // devices whose ws_notify socket accepted this event
 	for c := range h.clients {
 		if !c.takesNotify(capability) {
@@ -292,9 +292,22 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 		reach.selected++
 	}
 	for device, event := range pending {
-		if !live[device] || event.deliveryID != "" && replaySockets[device] {
-			h.rings.devices[device].add(event)
+		if live[device] && (event.deliveryID == "" || !replaySockets[device]) {
+			continue
 		}
+		ok, quiet := wantsOn(device)
+		if !ok {
+			continue
+		}
+		ring := h.rings.devices[device]
+		event.msg = msgFor(ring.lang, quiet)
+		if event.msg == nil {
+			continue
+		}
+		payload := msgIn(ring.lang)
+		event.card, _ = payload["interaction_id"].(string)
+		event.occurrence, _ = payload["interaction_created_at"].(string)
+		ring.add(event)
 		if !live[device] {
 			reach.kept++
 		}
