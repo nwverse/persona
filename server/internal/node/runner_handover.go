@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionhost"
 	"github.com/nwverse/persona/server/internal/sessionhost/handover"
@@ -179,7 +180,7 @@ func writePrivateFile(path string, data []byte) error {
 // CLI that ended) keeps the existing behavior.
 func (p *assistantProc) handoverCapable() bool {
 	r := p.runner
-	if r == nil || runnerRuntimes[r.runtime] == nil || r.client == nil || r.handedOff.Load() || r.childFinished() || p.stopped.Load() || !p.attributable() {
+	if r == nil || runnerRuntimeOf(r.runtime) == nil || r.client == nil || r.handedOff.Load() || r.childFinished() || p.stopped.Load() || !p.attributable() {
 		return false
 	}
 	select {
@@ -207,12 +208,22 @@ func (p *assistantProc) registered() bool {
 	return o.keeper.procs[p.id] == p
 }
 
-// residentHandoverSupported mirrors ResidentHandoverSupported so tests on Unix can verify non-handover platforms.
-var residentHandoverSupported = ResidentHandoverSupported
+// handoverPlatformSupported says this platform hands sessions over at an update's exit: in place at the exec
+// (ResidentHandoverSupported, Unix) or through the supervisor's restart of the new program (SpawnHandoverSupported,
+// Windows). A variable so tests can stand for a platform with neither.
+var handoverPlatformSupported = ResidentHandoverSupported || SpawnHandoverSupported
 
-// runnerHandoverPossible: this process hands runner-hosted conversations over on a hot exit.
-// Only where the update execs in place (ResidentHandoverSupported), matching announcesHotUpdate.
-func runnerHandoverPossible() bool { return runnerHostingEnabled() && residentHandoverSupported }
+// runnerBreakaway fails closed where a runner would not outlive this process's supervisor: a Windows Job Object
+// whose limits forbid breakaway would end every runner with the node (osproc.CheckRunnerBreakaway; nil elsewhere). A
+// process never changes job, so it is checked once. A variable so tests can stand for an outdated supervisor.
+var runnerBreakaway = sync.OnceValue(osproc.CheckRunnerBreakaway)
+
+// runnerHandoverPossible: this process hands runner-hosted conversations over on a hot exit. It is the one gate of
+// the exit handover: the update commit (announcesHotUpdate), the capabilities that tell the hub (node_hot_update_v1,
+// session_host_v1), the exit itself (ArmRunnerHandover) and the startup adoption all read it.
+func runnerHandoverPossible() bool {
+	return runnerHostingEnabled() && handoverPlatformSupported && runnerBreakaway() == nil
+}
 
 // snapshot is p's record now, with cursor as its applied sequence.
 func (p *assistantProc) snapshot(cursor uint64, gp *gateProxy) runnerRecord {
@@ -710,6 +721,7 @@ func (h *runnerExitHost) List(ctx context.Context) ([]sessionhost.Hosted, error)
 			h.outcomes[p.id] = "stopped"
 		}
 	}
+	companions := handOffCompanions() // beside them (sessionhost_external.go)
 	// In parallel: each runner may take runnerHandoverWithin for its line readers to finish.
 	results := make([]handedOff, len(candidates))
 	var wg sync.WaitGroup
@@ -743,16 +755,17 @@ func (h *runnerExitHost) List(ctx context.Context) ([]sessionhost.Hosted, error)
 		p := x.p
 		h.handed[p] = true       // its reader stopped: this process never stops it
 		liveAssistants.Delete(p) // nothing of this process speaks for it any more
-		e, ok := byConv[sessionhost.ConvID(p.id)]
+		// By the runner's name: the session id, or an app-server conversation's process key (sessionhost_codex.go).
+		e, ok := byConv[sessionhost.ConvID(p.runner.conv)]
 		var blob []byte
 		err := fmt.Errorf("runner of %s not found", short(p.id))
 		if ok {
-			blob, err = runnerRuntimes[p.runner.runtime].handOff(h.dataDir, p, x.cursor, h.gp)
+			blob, err = runnerRuntimeOf(p.runner.runtime).handOff(h.dataDir, p, x.cursor, h.gp)
 		}
 		if err != nil {
 			log.Printf("node: runner conv=%s: not handed over: %v (it will be reclaimed)", short(p.id), err)
 			h.outcomes[p.id] = "stopped"
-			h.released = append(h.released, p.id)
+			h.released = append(h.released, p.runner.conv)
 			continue
 		}
 		cursor := sessionhost.Cursor{OutSeq: x.cursor, InSeq: runnerInputs.Written(e.Conv)}
@@ -763,7 +776,12 @@ func (h *runnerExitHost) List(ctx context.Context) ([]sessionhost.Hosted, error)
 		out = append(out, e)
 		log.Printf("node: runner conv=%s: handed over at seq %d", short(p.id), x.cursor)
 	}
-	return out, nil
+	entries, release := companions(byConv)
+	for _, e := range entries {
+		h.cursors[e.Conv] = e.Cursor()
+	}
+	h.released = append(h.released, release...)
+	return append(out, entries...), nil
 }
 
 func (h *runnerExitHost) Probe(ctx context.Context, ref sessionhost.Ref) (sessionhost.Health, error) {
@@ -1133,7 +1151,7 @@ func (n *Node) installRunnerAdoptions() {
 				continue
 			}
 			if n.restoreRunner(ctx, host, a.Entry, a.Stream) {
-				accounted[string(a.Entry.Conv)] = true
+				accounted[runnerEntrySession(a.Entry)] = true
 			} else {
 				report.Reattached--
 				report.Missing = append(report.Missing, a.Entry.Conv)
@@ -1159,7 +1177,7 @@ func (n *Node) installRunnerAdoptions() {
 			if held[e.Conv] || slices.Contains(report.Missing, e.Conv) || isPTYEntry(e) {
 				continue
 			}
-			accounted[string(e.Conv)] = true // finished with evidence
+			accounted[runnerEntrySession(e)] = true // finished with evidence
 			if s, err := host.Attach(ctx, e.Ref(), e.Cursor()); err == nil {
 				n.restoreRunner(ctx, host, e, s)
 				continue
@@ -1265,13 +1283,16 @@ func (n *Node) salvageRunnerHandover(ctx context.Context, c *handover.Coordinato
 // restoreRunner rebuilds one attached session through its runtime and puts it in the keeper. A session no runtime
 // can rebuild is released: nothing else would ever read it.
 func (n *Node) restoreRunner(ctx context.Context, host sessionhost.Host, e sessionhost.Hosted, s sessionhost.Stream) bool {
+	if e.Companion {
+		return n.restoreCompanion(ctx, host, e, s) // sessionhost_external.go
+	}
 	conv := string(e.Conv)
 	var p *assistantProc
 	err := fmt.Errorf("no runtime %q", e.Runtime)
 	rs, ok := s.(*runnerHostStream)
 	if !ok {
 		err = errors.New("not a runner stream")
-	} else if rt := runnerRuntimes[e.Runtime]; rt != nil {
+	} else if rt := runnerRuntimeOf(e.Runtime); rt != nil {
 		p, err = rt.restore(ctx, n, e, rs)
 	}
 	if err != nil {
@@ -1290,10 +1311,10 @@ func (n *Node) restoreRunner(ctx context.Context, host sessionhost.Host, e sessi
 	return true
 }
 
-// handoverReport is the report of the handover this image took its sessions over from (nil: none, or a node that
-// announces no runners). It is node.info's handover once proto.NodeInfo carries it.
+// handoverReport is node.info's handover: the report of the handover this image took its sessions over from (nil:
+// none, or a node that does not announce session_host_v1, which the hub then never asks for one).
 func (n *Node) handoverReport() *sessionhost.Report {
-	if !n.announcesRunners() {
+	if !n.announcesHotUpdate() {
 		return nil
 	}
 	runnerHandover.Lock()
@@ -1397,10 +1418,11 @@ func runnerHandoverConfirmed(version string) {
 // them (node_runner_v1).
 func (n *Node) announcesRunners() bool { return n.keeper != nil && runnerHostingEnabled() }
 
-// announcesHotUpdate: such a node that can take updates and hands its runners over at the exec (node_hot_update_v1).
-// Only where the update execs in place: a supervisor restart (Windows) is not verified to keep runners alive.
+// announcesHotUpdate: such a node that can take updates and hands its runners over at the update's exit
+// (runnerHandoverPossible): node_hot_update_v1, and session_host_v1 with node.info.handover for the hub's verified
+// deployment. On Windows only while its supervisor lets runners break away from its job.
 func (n *Node) announcesHotUpdate() bool {
-	if !n.announcesRunners() || !residentHandoverSupported || n.updater == nil {
+	if !n.announcesRunners() || !runnerHandoverPossible() || n.updater == nil {
 		return false
 	}
 	ok, _ := n.updater.Capability()

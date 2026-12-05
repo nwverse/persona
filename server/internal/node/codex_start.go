@@ -276,6 +276,9 @@ func codexExecutionArgs(argv []string, e modelExecution) []string {
 // given (adoptedPane: a switch from Claude Code, engine_switch.go) it starts there, and a start that fails leaves that
 // pane open: what it left in front is for the caller to clear.
 func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launcher string, argv []string, execution modelExecution, prompt, ws, tabName, mode string) (*proto.Session, error) {
+	if runtime.GOOS == "windows" && codexModeIsReadOnly(mode) && codexOnRemote(argv) {
+		return nil, fmt.Errorf("%s", i18n.T(i18n.From(ctx), "node-codex-start.readonly_remote"))
+	}
 	if execution.Source.Role == "" {
 		execution.Source.Role = "task_agent"
 	}
@@ -303,10 +306,12 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	}
 	runs := n.codexOwnEffort(ctx, argv, codexPaneEnv(launch), cwd, execution)
 	var prepared *codexPreparedThread
+	// Read-only Windows tools authenticate against the local Codex process.
+	// A prepared shared thread would put its tool descendants under a daemon.
 	dedicatedInstructions := execution.TaskInstructions != "" && slices.Contains(argv, codexTaskConfig(execution.TaskInstructions))
 	if execution.CodexEffortFallback == proto.CodexFallbackAnnounced {
 		runs.Effort = execution.Effort
-	} else if shouldPrepareCodexThread(argv, cwd, runs, dedicatedInstructions) {
+	} else if !(runtime.GOOS == "windows" && codexModeIsReadOnly(mode) && !codexOnRemote(argv)) && (clearingSession(ctx) != nil || shouldPrepareCodexThread(argv, cwd, runs, dedicatedInstructions)) {
 		var err error
 		prepared, err = n.prepareCodexEffort(ctx, launch, argv, cwd, execution)
 		if err != nil {
@@ -408,7 +413,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		err = n.waitCodexBox(ctx, pane, codexStartWait, &exited)
 	} else if waiting {
 		err = n.waitCodexBox(ctx, pane, codexStartWait, &exited)
-		if errors.Is(err, errCodexBoxLate) {
+		if errors.Is(err, errCodexBoxLate) && clearingSession(ctx) == nil {
 			// Codex runs but its box has not come up yet: the row all the same, and its tab stays. Nothing is queued in it
 			// that could run later; the first message waits for the box itself (codexBoxFor).
 			n.logf("codex %s: its input box did not come within %s; offering the row anyway", pane, codexStartWait)
@@ -516,8 +521,13 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	if dedicatedInstructions {
 		st.TaskInstructionChannel = "codex"
 	}
-	if codexModeIsReadOnly(mode) {
+	switch {
+	case codexModeIsReadOnly(mode):
 		st.AppMode, st.PlanThen = proto.ModePlan, proto.PlanAfterMode(execution.PlanThen)
+	case mode == proto.ModeBypass:
+		// Kept, so Clear Context restarts it the same way: the bypass flag is on Codex's command line
+		// (codexBypassArgv). Any other mode leaves the launcher's own permissions, so none is kept, as on a resume.
+		st.AppMode = mode
 	}
 	if legs, ok := engineHistoryOf(ctx); ok { // a switch from Claude Code starts it (engine_switch.go)
 		st.EngineHistory = legs
@@ -920,7 +930,8 @@ func runStartFile(f codexStartFile, codex bool) error {
 		return fmt.Errorf("%s %v", codexStartError, err)
 	}
 	argv := append([]string(nil), words...)
-	if f.IsolateHooks && !codexOnRemote(argv) && codexOwnProcess(argv) == "" {
+	readonlyWindows := runtime.GOOS == "windows" && codexHasReadOnlyNetworkArgs(argv)
+	if (f.IsolateHooks && codexOwnProcess(argv) == "" || readonlyWindows) && !codexOnRemote(argv) && !slices.Contains(argv, "--no-daemon") {
 		// Probe the executable in the new terminal, not the node's PATH. Older CLIs have no shared daemon or flag.
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		probe := exec.CommandContext(ctx, path, "--help")

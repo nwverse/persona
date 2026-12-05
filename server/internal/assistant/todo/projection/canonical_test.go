@@ -21,7 +21,7 @@ func TestCanonicalPlacementIgnoresConflictingRuntimeFacts(t *testing.T) {
 		phase   assistantwire.TodoPhase
 	}{
 		{stateadapt.Record{Lifecycle: "open", ExecutionState: "idle"}, "todo", "todo"},
-		{stateadapt.Record{Lifecycle: "open", ExecutionState: "queued"}, "working", "working"},
+		{stateadapt.Record{Lifecycle: "open", ExecutionState: "queued"}, "todo", "todo"},
 		{stateadapt.Record{Lifecycle: "open", ExecutionState: "running"}, "working", "working"},
 		{stateadapt.Record{Lifecycle: "open", ExecutionState: "waiting_agent_input", AskID: "card", WaitActor: "supervisor"}, "working", "working"},
 		{stateadapt.Record{Lifecycle: "open", ExecutionState: "waiting_agent_input", AskID: "card", WaitActor: "owner"}, "needs_you", "needs_you"},
@@ -53,6 +53,10 @@ func TestCanonicalPlacementIgnoresConflictingRuntimeFacts(t *testing.T) {
 			placement := place(&f, now)
 			if placement.boardSection != tc.section || view[0].Phase != tc.phase || len(view[0].Asks) != 0 {
 				t.Fatalf("board section = %q, view = %+v, want %q/%q with no stale action", placement.boardSection, view[0], tc.section, tc.phase)
+			}
+			if tc.record.Lifecycle == "open" && tc.record.ExecutionState == "queued" &&
+				(view[0].Reason != assistantwire.TodoReasonQueued || view[0].Section != assistantwire.TodoListSectionTodo || !view[0].Inactive.IsZero()) {
+				t.Fatalf("queued work must be distinct from idle and running: %+v", view[0])
 			}
 		})
 	}
@@ -401,6 +405,51 @@ func TestCanonicalStartFailedRespectsSupersededSupervisedAndExpiry(t *testing.T)
 		}
 		if views[1].Reason != assistantwire.TodoReasonSuperseded {
 			t.Fatalf("superseded child = %+v", views[1])
+		}
+	})
+
+	t.Run("superseded canonical start_failed deferred to someday renders as done", func(t *testing.T) {
+		failedAt := now.Add(-2 * time.Hour)
+		until := now.Add(24 * time.Hour)
+		somedayFailed := Facts{
+			ID: "todo_someday_fail", Title: "Deploy billing worker", Origin: "conv_main",
+			CreatedAt: failedAt, UpdatedAt: failedAt, DoneAt: &failedAt, StartError: "box offline",
+			SomedayUntil: &until, TodosV2: true,
+			Canonical: &assistantwire.TodoDisplayState{Section: "someday", Lifecycle: "someday", ExecutionState: "start_failed"},
+		}
+		finished := Facts{
+			ID: "todo_done_billing", Title: "Deploy billing worker",
+			CreatedAt: now.Add(-time.Hour), UpdatedAt: now, DoneAt: &now, DoneBy: "agent",
+			TodosV2: true, Canonical: &assistantwire.TodoDisplayState{Section: "done", Lifecycle: "closed", ExecutionState: "idle"},
+		}
+		var gotView assistantwire.TodoSummary
+		var gotSection string
+		VisitRows([]Facts{somedayFailed, finished}, now, func(i int, v assistantwire.TodoSummary, _ *assistantwire.TodoWait, section string, _ assistantwire.TodoBlockerID) {
+			if i == 0 {
+				gotView, gotSection = v, section
+			}
+		})
+		if gotSection != "done" || gotView.Phase != assistantwire.TodoPhaseDone ||
+			gotView.Section != assistantwire.TodoListSectionDone || gotView.Reason != assistantwire.TodoReasonSuperseded ||
+			gotView.Line == nil || gotView.Line.Key != string(assistantwire.TodoLineKeySuperseded) ||
+			gotView.Line.Args["todo_id"] != finished.ID || len(gotView.Asks) != 0 {
+			t.Fatalf("superseded someday start_failed (finished cover) = %s/%+v (line %+v)", gotSection, gotView, gotView.Line)
+		}
+
+		active := Facts{
+			ID: "todo_active_billing", Title: "Deploy billing worker",
+			CreatedAt: now.Add(-30 * time.Minute), UpdatedAt: now,
+			TodosV2: true, Canonical: runningCanonical,
+		}
+		VisitRows([]Facts{somedayFailed, active}, now, func(i int, v assistantwire.TodoSummary, _ *assistantwire.TodoWait, section string, _ assistantwire.TodoBlockerID) {
+			if i == 0 {
+				gotView, gotSection = v, section
+			}
+		})
+		if gotSection != "done" || gotView.Section != assistantwire.TodoListSectionDone ||
+			gotView.Reason != assistantwire.TodoReasonSuperseded || gotView.Line == nil ||
+			gotView.Line.Args["todo_id"] != active.ID {
+			t.Fatalf("superseded someday start_failed (active cover) = %s/%+v (line %+v)", gotSection, gotView, gotView.Line)
 		}
 	})
 }

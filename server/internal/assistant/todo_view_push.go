@@ -404,7 +404,7 @@ func (s *Service) todoViewsOf(ctx context.Context, ids map[string]bool, now time
 	}
 	var superseded map[string][2]string
 	if slices.ContainsFunc(list, func(row listedTodo) bool { return row.StartError != "" }) {
-		superseded = s.todoSupersededFor(list)
+		superseded = s.todoSupersededFor(list, now)
 	}
 	p := s.projectTodoRows(ctx, list, now, superseded, cfg, true)
 	return p, p.err

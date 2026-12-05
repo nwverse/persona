@@ -290,10 +290,12 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			}
 			instructionChannel = "claude"
 		default:
-			previous, _ := n.state.get(resume)
-			prompt, err = taskResumeFallback(ctx, prompt, execution.TaskInstructions, resume != "", previous.TaskInstructionChannel)
-			if err != nil {
-				return nil, err
+			if clearingSession(ctx) == nil {
+				previous, _ := n.state.get(resume)
+				prompt, err = taskResumeFallback(ctx, prompt, execution.TaskInstructions, resume != "", previous.TaskInstructionChannel)
+				if err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -363,6 +365,9 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		}
 		profile = []string{execution.ConfigDir}
 	}
+	if err := n.claudeStartSignInRefusal(ctx, launcher, execution); err != nil {
+		return nil, err
+	}
 	// Persona's hooks: a plugin, or in --settings for a claude that loads none (hooksplugin.go).
 	settings, hooks := n.claudeStartSettings(ctx, launcher, "claude", cwd, profile...)
 	if execution.RequireClaudeHooks && hooks == "" {
@@ -402,6 +407,14 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		if err != nil {
 			return nil, speedRefusal("agent_speed_unsupported", "Claude Code fast mode settings could not be prepared without replacing the launcher's settings; nothing started")
 		}
+	}
+	// Refresh the shared mcp.json from the same hub-capability snapshot the --allowedTools line below reads
+	// (agentAllowedToolsWith): the file this command passes with --mcp-config then registers exactly the
+	// namespace set the permission list names — one persona namespace after persona_contracts_v1 is announced,
+	// both persona and compat.MCPServer for an old or not-yet-negotiated hub. Only mcp.json is rewritten here; the reusable
+	// settings/hooks/plugin files stay owned by node startup and doctor (ST3a).
+	if err := n.writeAgentMCPConfig(); err != nil {
+		return nil, err
 	}
 	args := "--session-id " + id
 	if resumeWithTranscript {

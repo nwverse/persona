@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/dbpools"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/webbundlereview"
@@ -42,6 +43,7 @@ import (
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Main is `personad assistant`: the assistant as its own process, on the hub's bus. The hub starts one beside itself
@@ -299,6 +301,10 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	version := build.Version
 	hub, token, deploy, home := o.Hub, o.Token, o.Deploy, o.Dir
 	logf := o.Logf
+	poolLimits, err := dbpools.LoadManagerLimits()
+	if err != nil {
+		return err
+	}
 	if o.SecretKey == "" {
 		o.SecretKey = filepath.Join(home, managerconf.SecretKey)
 	}
@@ -338,7 +344,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 			share.Release()
 		}()
 	}
-	database, err := db.Open(ctx, o.DatabaseURL, db.ManagerSet, managerPools(logf)...)
+	database, err := db.Open(ctx, o.DatabaseURL, db.ManagerSet, poolLimits.Options(logf)...)
 	if err != nil {
 		return fmt.Errorf("database: %w", err)
 	}
@@ -348,7 +354,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		}
 		database.Close()
 	}()
-	checkPoolCapacity(ctx, database, logf)
+	poolLimits.CheckCapacity(ctx, database, logf)
 	// Acquire the single-writer manager lease with a strictly monotonic epoch before starting background loops or
 	// state writers; fence every manager setting write against this epoch and release it after in-flight work drains.
 	writerLease, err := acquireManagerWriterLease(ctx, database, writerLeaseHolderID(o.ID), defaultWriterLeaseTTL, defaultWriterLeaseRetry, logf)
@@ -481,8 +487,14 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 			return bh.Answer(ctx, method, params)
 		},
 		AssistantEvent: func(event string, params json.RawMessage) { bh.TellLocal(event, params) },
-		WebBundleReviewer: func(ctx context.Context) (string, func(context.Context, extwire.WebBundleReviewRun) extwire.WebBundleReviewResult, error) {
-			return webbundlereview.Select(ctx, devs, svc.id, svc.mainMachine(ctx), svc.resolveModel, svc.requestCtxLang(ctx))
+		WebBundleReviewOptions: func(ctx context.Context) []extwire.WebBundleReviewOption {
+			if !svc.hello(ctx).WebBundleReviewSelection {
+				return nil
+			}
+			return svc.webBundleReviewCatalog(ctx, devs).Options()
+		},
+		WebBundleReviewer: func(ctx context.Context, selection *extwire.WebBundleReviewerSelection) (wireids.MachineID, webbundlereview.Run, error) {
+			return svc.webBundleReviewCatalog(ctx, devs).Select(selection)
 		},
 		// A meeting's audio socket (assistantwire.SocketRoutes): svc is made below, before the extensions run.
 		AssistantSocket: func(w http.ResponseWriter, r *http.Request) { svc.ServeSocket(w, r) },

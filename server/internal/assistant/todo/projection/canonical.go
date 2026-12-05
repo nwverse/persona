@@ -65,6 +65,18 @@ func (r *reading) canonicalPlace() placement {
 			}
 		}
 	}
+	if state.ExecutionState == "start_failed" && f.Superseded && section != "cancelled" {
+		at := r.completionTime()
+		p.Phase = assistantwire.TodoPhaseDone
+		p.Section = assistantwire.TodoListSectionDone
+		p.boardSection = "done"
+		p.Reason = assistantwire.TodoReasonSuperseded
+		p.Line = line(assistantwire.TodoLineKeySuperseded, "todo_id", f.SupersededBy, "todo_title", f.SupersededByTitle)
+		p.Since = utc(at)
+		p.Seen = r.seenSince(at)
+		p.Asks = nil
+		return p
+	}
 	switch section {
 	case "waiting":
 		switch {
@@ -121,6 +133,9 @@ func (r *reading) canonicalPlace() placement {
 			p.NextChangeAt = utc(p.back)
 		}
 	case "todo":
+		if state.ExecutionState == "queued" || !f.StartQueuedAt.IsZero() {
+			return r.queued(p)
+		}
 		if r.canonicalStepRollup(&p) {
 			return p
 		}
@@ -207,17 +222,6 @@ func (r *reading) canonicalAttention(p *placement) {
 	switch {
 	case state.ExecutionState == "start_failed":
 		at := r.completionTime()
-		if f.Superseded {
-			p.Phase = assistantwire.TodoPhaseDone
-			p.Section = assistantwire.TodoListSectionDone
-			p.boardSection = "done"
-			p.Reason = assistantwire.TodoReasonSuperseded
-			p.Line = line(assistantwire.TodoLineKeySuperseded, "todo_id", f.SupersededBy, "todo_title", f.SupersededByTitle)
-			p.Since = utc(at)
-			p.Seen = r.seenSince(at)
-			p.Asks = nil
-			return
-		}
 		if !r.now.Before(at.Add(failedStartFor)) {
 			var expired placement
 			if sp, ok := r.someday(); ok {
@@ -278,8 +282,6 @@ func (r *reading) canonicalAttention(p *placement) {
 func (r *reading) canonicalWork(p *placement) {
 	f, state := r.f, r.f.Canonical
 	switch state.ExecutionState {
-	case "queued":
-		p.Reason, p.Line = assistantwire.TodoReasonStarting, line(assistantwire.TodoLineKeyStarting)
 	case "waiting_agent_input":
 		p.Reason, p.Line = assistantwire.TodoReasonPersonaWorking, line(assistantwire.TodoLineKeyPersonaWorking)
 	case "idle", "running":

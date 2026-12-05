@@ -31,6 +31,7 @@ import { OverviewBody, type OverviewSections } from "./OverviewBody";
 import { Rule } from "./overview/MorningParts";
 import { FollowUps, Today, Yesterday } from "./overview/MorningStory";
 import { Computers, Knowledge, PersonaRunning, Tokens } from "./overview/MorningSystem";
+import { OverviewDigest } from "./overview/digest/OverviewDigest";
 
 const OverviewNeedsYouDecisions = lazyPage(() => import("./OverviewNeedsYouDecisions").then((m) => m.default));
 
@@ -126,7 +127,7 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
             <div className="flex min-w-0 flex-col gap-10 lg:col-span-3">
               {decisionTodos.length > 0 && (
                 <section data-overview-needs-you>
-                  <Rule title={t("assistant-tasks.tray_needs_you")} count={decisionTodos.length} tone="text-status-needs-ink" link={{ to: { name: "todos" }, label: t("overview-morning.follow_all") }} />
+                  <Rule title={t("lib-state-labels.needs_you")} count={decisionTodos.length} tone="text-status-needs-ink" link={{ to: { name: "todos" }, label: t("overview-morning.follow_all") }} />
                   <div className="flex flex-col gap-1.5">
                     <Suspense fallback={null}>
                       <OverviewNeedsYouDecisions todos={decisionTodos} />
@@ -142,6 +143,7 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
               <OverviewBody editing={arranging} onDone={() => setArranging(false)} sections={sections} />
             </div>
           </div>
+          <OverviewDigest />
         </div>
       </div>
     </div>

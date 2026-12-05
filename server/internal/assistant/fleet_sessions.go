@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
+	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -130,6 +131,10 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 			}
 		}
 		if sess.Status != prev && sess.Status != proto.StatusWorking && !(wasWorking && (sess.Status == proto.StatusDone || sess.Status == proto.StatusIdle)) {
+			// An interruption can stop the node without a done edge.
+			if wasWorking && sess.Status == proto.StatusInterrupted {
+				s.endSupervisionTurn(context.Background(), sess.SessionID, now, false)
+			}
 			// Stopped with no end seen (a restart, an interrupt, a card): a meeting turn there is over (meeting_turns.go).
 			s.deliveryFollowupTurnEnded(sess.SessionID)
 			s.meetingTurnStopped(machine, sess.SessionID, sess, prev == "")
@@ -752,6 +757,9 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	s.applySupervisedQuietUnread(machine, list)
 	s.applyQuietRunUnread(list) // a scheduled run with nothing to report (schedule_quiet.go)
 	for i := range list {
+		if list[i].ForegroundStalledSince != 0 && taskprojection.ForegroundStallSince(&list[i], time.Now()).IsZero() {
+			list[i].ForegroundStalledSince = 0
+		}
 		// The todos' alone, stripped before push to client (#762).
 		list[i].SpawnFrom, list[i].Chat, list[i].Topic, list[i].Dispatched = "", "", "", nil
 	}

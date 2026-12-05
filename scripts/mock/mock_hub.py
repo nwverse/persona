@@ -856,7 +856,72 @@ def usage_projects():
                     for key, kind, group, name, host, _, machines in MOCK_PROJECTS if mock_tokens_total(per[key]) > 0]
         projects.sort(key=lambda x: -mock_tokens_total(x["tokens"]))
         ranges.append({"days": n, "total": total, "projects": projects, "not_split": not_split})
-    return {"zone": time.strftime("%Z") or "UTC", "ranges": ranges, "stored": True}
+    out = {"zone": time.strftime("%Z") or "UTC", "ranges": ranges, "stored": True}
+    if USAGE_MODELS:
+        usage_models(out, days)
+    return out
+
+
+# Token usage by model (#23284): the same days split into made-up models, the work moving from one model to another
+# over the week; the week's five largest named models have a slot (1-5), the rest and "" are Other (0).
+# usage_models_mock.py turns this off for a hub before them (By project alone).
+USAGE_MODELS = True
+MOCK_MODELS = [  # key, share of a day at the week's start, at its end
+    ("claude-opus-5-5", 0.62, 0.36),
+    ("gpt-5.5-codex", 0.14, 0.44),
+    ("claude-sonnet-5-5", 0.11, 0.09),
+    ("claude-haiku-5-5", 0.04, 0.04),
+    ("gemini-3-pro", 0.03, 0.02),
+    ("kimi-k3", 0.02, 0.02),
+    ("glm-5", 0.015, 0.01),
+    ("", 0.025, 0.02),
+]
+
+
+def mock_model_split(tokens, i):
+    """tokens (a day's or an hour's) by model, i: the day of the week, 0 oldest; Codex reads less from the cache."""
+    shares = {k: a + (b - a) * i / 6 for k, a, b in MOCK_MODELS}
+    whole = sum(shares.values())
+    per = {}
+    for k, f in shares.items():
+        t = mock_scaled(tokens, f / whole)
+        if k == "gpt-5.5-codex":
+            moved = int(t["cache_read"] * 0.08)
+            t["cache_read"] -= moved
+            t["in"] += moved
+        per[k] = t
+    return per
+
+
+def usage_models(out, days):
+    """Each range's models, the week's columns by slot and today's hours (#23284), into the projects' answer."""
+    per_day = [mock_model_split(day, i) for i, (_, day) in enumerate(days)]
+    week = {}
+    for per in per_day:
+        for k, t in per.items():
+            week[k] = mock_tokens_total(t) + week.get(k, 0)
+    named = sorted((k for k in week if k and week[k] > 0), key=lambda k: -week[k])
+    slot = {k: i + 1 for i, k in enumerate(named[:5])}
+    for r in out["ranges"]:
+        sums = {}
+        for per in per_day[7 - r["days"]:]:
+            for k, t in per.items():
+                sums[k] = mock_add(sums.get(k, {}), t)
+        all_ = max(1, sum(mock_tokens_total(t) for t in sums.values()))
+        r["models"] = sorted(({"key": k, "slot": slot.get(k, 0), "share": mock_tokens_total(t) / all_, "tokens": t}
+                              for k, t in sums.items() if mock_tokens_total(t) > 0), key=lambda m: -mock_tokens_total(m["tokens"]))
+
+    def by_slot(per):
+        slots = [0] * 6
+        for k, t in per.items():
+            slots[slot.get(k, 0)] += mock_tokens_total(t)
+        return slots
+
+    out["model_days"] = [{"date": date.isoformat(), "slots": by_slot(per)} for (date, _), per in zip(days, per_day)]
+    lt = time.localtime()
+    midnight = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+    out["model_hours"] = [{"t": midnight + hr * 3600, "hour": hr, "slots": by_slot(mock_model_split(usage_history_hour(midnight + hr * 3600), 6))}
+                          for hr in range(lt.tm_hour + 1)]
 
 
 def usage_project_detail(key):
@@ -2847,6 +2912,7 @@ SCHEDULE_RAN = []  # what "Run now" started (UI tests read it back at /mock/sche
 ASSISTANT_HUB_NOTES = "代码都在 ~/code 下，平时用 MacBook 开发。\n周报每周五下班前先给我草稿，不要直接发。\n服务器上的 /srv 目录不要动。"
 ASSISTANT_CONFIG = {"machine_id": "server", "launcher": "claude", "timezone": "Asia/Shanghai", "notes": None, "main": ASK1,
                     "main_tasks_quiet": True,  # Notify tasks dispatched from the main chat only in that chat (#1731), on by default
+                    "interject_background": False,  # Follow-up messages while replying (#3278, #23266): queue by default
                     # Every agent Persona starts is a supervised task (#3617), off by default; new Inbox messages on a
                     # supervised task reach its supervisor (#4293), off by default; closed sessions archive themselves
                     # after this many idle days (#3618), 0 is never. Left out with MOCK_LEGACY_HUB.
@@ -2928,6 +2994,7 @@ def assistant_state(space="", archived=False):
                    claude_interactive=cfg["claude_interactive"],
                    start_requested_tasks=cfg["start_requested_tasks"], task_workspace_preference=cfg["task_workspace_preference"],
                    default_permission_mode=cfg["default_permission_mode"],
+                   interject_background=cfg["interject_background"],
                    agent_auto_naming=cfg["agent_auto_naming"], agent_auto_naming_max=cfg["agent_auto_naming_max"],
                    agent_auto_naming_interval_hours=cfg["agent_auto_naming_interval_hours"],
                    **({} if os.environ.get("MOCK_RECENT_TASK_CHATS") == "absent" else {"recent_task_chats": cfg["recent_task_chats"]}))
@@ -10395,26 +10462,9 @@ INTERACTION_HISTORY = [  # GET /api/v1/interactions/history: requests already an
      "cwd": "/Users/me/code/blog", "kind": "permission", "created_at": ago(hours=6), "tool_name": "Bash",
      "tool_input": {"command": "npm run build", "description": "构建站点"}, "resolution": "allow", "resolved_at": ago(hours=6)},
 ]
-# MOCK_ANSWERED_VIA=1 (#22663): answered cards in the history's record shape, each saying where it was answered (a device,
-# a chat channel, an extension, no device), for the web's Notifications card history.
-ANSWERED_VIA_HISTORY = [
-    {"interaction": {"id": "ix_via_web", "machine_id": "studio", "session_id": BLOG, "kind": "permission", "created_at": ago(minutes=40),
-                     "tool_name": "Bash", "tool_input": {"command": "ol POST /calendar/events '{\"summary\":\"周会\"}'"}},
-     "status": "resolved", "resolved_at": ago(minutes=39), "resolution": {"allow": True}, "ended_by": "device",
-     "answered_via": {"kind": "device", "device_id": "dev_web", "device": "工作电脑上的浏览器", "platform": "web", "role": "full", "owner": True}},
-    {"interaction": {"id": "ix_via_watch", "machine_id": "studio", "session_id": BLOG, "kind": "permission", "created_at": ago(minutes=55),
-                     "tool_name": "Bash", "tool_input": {"command": "ol POST /conversations/oc_example/messages '{\"text\":\"今晚发版\"}'"}},
-     "status": "resolved", "resolved_at": ago(minutes=54), "resolution": {"allow": False}, "ended_by": "device",
-     "answered_via": {"kind": "device", "device_id": "dev_watch", "device": "Apple Watch", "platform": "watchos", "role": "answer", "owner": True}},
-    {"interaction": {"id": "ix_via_lark", "machine_id": "studio", "session_id": BLOG, "kind": "permission", "created_at": ago(hours=2),
-                     "tool_name": "Bash", "tool_input": {"command": "ol PATCH /todos/example '{\"done\":true}'"}},
-     "status": "resolved", "resolved_at": ago(hours=2), "resolution": {"allow": True},
-     "answered_via": {"kind": "channel", "channel": "lark"}},
-    {"interaction": {"id": "ix_via_ext", "machine_id": "studio", "session_id": BLOG, "kind": "permission", "created_at": ago(hours=3),
-                     "tool_name": "Bash", "tool_input": {"command": "npm run deploy"}},
-     "status": "resolved", "resolved_at": ago(hours=3), "resolution": {"allow": False}, "ended_by": "extension",
-     "answered_via": {"kind": "extension", "extension": "example-reviewer", "role": "extension"}},
-] if os.environ.get("MOCK_ANSWERED_VIA") == "1" else []
+# Answered cards saying where each was answered (#22663): answered_via_mock.py fills this for MOCK_ANSWERED_VIA=1;
+# GET /api/v1/interactions/history appends it.
+ANSWERED_VIA_HISTORY = []
 INTERACTIONS = [
     {"id": "ix_tests", "machine_id": "macbook", "session_id": TESTS, "session_title": "补齐网络层的单元测试",
      "cwd": "/Users/me/code/weather", "kind": "question", "created_at": ago(minutes=2), "expires_at": later(minutes=28),
@@ -25687,6 +25737,19 @@ def _widget_view(family):
     return {"sections": [{"items": items}]}
 
 
+def speech_setup_route(handler, p, method, req):
+    """MOCK_VOLC: the hub's speech setup (#23457) and its meetings button (volc_mock.py)."""
+    pl = PLUGINS.get(volc_mock.EXT)
+    calls = any(x.get("kind") == "voice" and x.get("enabled") and x.get("status") == "running" for x in PLUGINS.values())
+    if p == "/api/v1/extensions/-/speech-setup/meetings" and method == "POST" and pl is not None:
+        failed = volc_mock.setup_meetings(pl, ASSISTANT_CONFIG, str(req.get("key") or ""))
+        if failed:
+            handler.send_json({"error": failed[0], "code": failed[1]}, 400); return True
+    elif p != "/api/v1/extensions/-/speech-setup" or method != "GET":
+        handler.send_json({"error": "not found", "code": "not_found"}, 404); return True
+    handler.send_json(volc_mock.speech_setup(pl, ASSISTANT_CONFIG, transcription_ready(), calls)); return True
+
+
 def system_route(handler, p, req):
     """MOCK_EXTENSIONS: widgets and shortcuts under /api/v1/extensions/…, and the widgets each device has. False otherwise."""
     method = handler.command
@@ -25694,6 +25757,8 @@ def system_route(handler, p, req):
     parts = p.split("/")
     if p == "/api/v1/extensions/-/widgets" and method == "GET":
         handler.send_json({"widgets": _WIDGETS if on else []}); return True
+    if volc_mock.ENABLED and p.startswith("/api/v1/extensions/-/speech-setup"):
+        return speech_setup_route(handler, p, method, req)
     if p == "/api/v1/extensions/-/shortcuts" and method == "GET":
         handler.send_json({"shortcuts": _SHORTCUTS if on else []}); return True
     if len(parts) == 8 and parts[3] == "extensions" and parts[5] == "-" and parts[6] == "widget" and method == "POST":
@@ -26505,6 +26570,9 @@ def plugins_route(handler, p, body):
     if not PLUGINS_MODE: return False
     if (p.startswith("/api/v1/extensions/") or p.startswith("/api/v1/devices/") and p.endswith("/widgets")) and \
             system_route(handler, p, json.loads(body or b"{}") if body else {}): return True
+    if volc_mock.ENABLED and p.startswith("/api/v1/plugins/-/speech-setup"):  # as EXTENSIONS_API passes it on
+        return speech_setup_route(handler, "/api/v1/extensions" + p[len("/api/v1/plugins"):], handler.command,
+                                  json.loads(body or b"{}") if body else {})
     if not p.startswith("/api/v1/plugins"): return False
     if markets_route(handler, p, body): return True
     if p == "/api/v1/plugins":
@@ -29936,6 +30004,8 @@ class H(BaseHTTPRequestHandler):
                 ASSISTANT_CONFIG["main"] = "" if body["main"] == "-" else body["main"]
             if isinstance(body.get("main_tasks_quiet"), bool):
                 ASSISTANT_CONFIG["main_tasks_quiet"] = body["main_tasks_quiet"]
+            if isinstance(body.get("interject_background"), bool) and not os.environ.get("MOCK_LEGACY_HUB"):
+                ASSISTANT_CONFIG["interject_background"] = body["interject_background"]
             if isinstance(body.get("recent_task_chats"), bool) and not os.environ.get("MOCK_LEGACY_HUB") \
                     and os.environ.get("MOCK_RECENT_TASK_CHATS") != "absent":
                 ASSISTANT_CONFIG["recent_task_chats"] = body["recent_task_chats"]

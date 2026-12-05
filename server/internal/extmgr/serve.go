@@ -67,6 +67,7 @@ func (h *Manager) Run(ctx context.Context) error {
 	h.startSubscriptions(ctx)   // after the connectors it pulls from
 	go h.extensionUpgradeLoop(ctx)
 	go h.extensionMetricsLoop(ctx)
+	go h.scheduleLoop(ctx) // arm/pause extension jobs with the registry (#13402); waits for h.started itself
 	go h.pageLoop(ctx)
 	go h.sentLedgerLoop(ctx)
 	go h.larkSyncLoop(ctx) // the Lark user sync's daily runs (larksync_host.go)
@@ -76,6 +77,7 @@ func (h *Manager) Run(ctx context.Context) error {
 	h.sendReport()
 	go h.inboxManagerConnected() // the assistant is here: its inbox gets a full round now, as when it connected to the hub
 	<-ctx.Done()
+	h.stopIMessageProviderForShutdown() // the approved package's Messages bridge loop stops and clears with the manager
 	h.stopIPhoneFollowups()
 	if h.extensions != nil {
 		h.extensions.agentSkillsState.stop() // no round tried again by a manager that is going (agent_skills.go)
@@ -130,6 +132,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.extensionRoutes(api)
 	h.webBundleRoutes(api)
 	h.notificationCategoryRoutes(api)
+	h.speechSetupRoutes(api)
 	h.textLookupRoutes(api)
 	h.messagingRoutes(api)
 	h.adminExtensionRoutes(api) // with the old /api/v1/admin/plugins paths
@@ -137,6 +140,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.inboxTwinSettingsRoutes(api)
 	h.avatarRoutes(api)
 	h.mapTileRoutes(api)
+	h.larkDocsRoutes(api) // a Feishu document for the native reader, through lark-cli (lark_docs.go)
 	api.HandleFunc("POST /api/v1/error-reports", h.postErrorReports)
 	// The assistant's WebSocket routes, relayed like the extensions' (a relay stream), are the assistant's to answer.
 	for _, pattern := range assistantwire.SocketRoutes {
@@ -792,6 +796,7 @@ func (h *Manager) NodeConnected(machine string) {
 		return
 	}
 	h.connectors.MachineOnline(machine)
+	h.imessageProviderMachineOnline(machine) // the approved package's reader bridge pokes its status loop too
 	bg := context.Background()
 	h.reconcileNodePrograms(bg, m) // cua, ego and the extensions' programs on this computer (builtin_programs.go)
 }
@@ -873,19 +878,25 @@ func (h *Manager) CallTool(ctx context.Context, machine, session, name string, a
 		if !h.extensionCallAllowed(ctx, assistant) {
 			return proto.TextResult(name+" is not offered in this conversation", true), true
 		}
-		return h.callMCPTool(ctx, asker{machine, session}, t, args, assistant), true
+		by := asker{machine, session}
+		if t.item.Access == wire.MCPToolAccessWrite {
+			// A write tool always goes through describe → the owner's card → one-shot do (assistant main space only;
+			// offered never resolves a write for an Agent caller).
+			return h.callMCPWrite(ctx, by, t, args), true
+		}
+		return h.callMCPTool(ctx, by, t, args, assistant), true
 	}
 	switch {
 	case assistant && name == larkImageTool:
 		return h.callLarkImage(ctx, args), true
 	case assistant && isComputerTool(name):
-		return h.callComputerTool(ctx, session, name, args), true
+		return h.callComputerToolFrom(ctx, machine, session, name, args), true
 	case assistant && isBrowserTool(name):
 		return h.callBrowserTool(ctx, machine, session, name, args), true
 	case assistant && isCloudTool(name):
 		return h.callCloudTool(ctx, session, name, args), true
 	case assistant && isIPhoneTool(name):
-		return h.callIPhoneTool(ctx, session, name, args), true
+		return h.callIPhoneToolFrom(ctx, machine, session, name, args), true
 	case assistant && isSubscriptionTool(name):
 		return h.callSubscriptionTool(ctx, asker{machine, session}, name, args), true
 	case assistant && isOrcaBotTool(name):

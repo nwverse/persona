@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -323,6 +325,7 @@ func TestExternalLaunchersChangedDoesNotWaitForConversationReads(t *testing.T) {
 	// directory invalidation neither reads nor forwards a conversation's data.
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	defer st.Stall()()
 	s.models.zshrcRefreshing = true // the existing refresher owns the next inventory pass
 	done := make(chan bool, 1)
 	go func() {

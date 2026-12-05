@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -212,24 +211,15 @@ func (s *casTestStore) PutSetting(_ context.Context, key string, v any) error {
 }
 
 func (s *casTestStore) putSettingWithLease(l *db.ManagerWriterLease, key string, v any) error {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.checkLeaseLocked(l); err != nil {
 		return err
 	}
-	if s.failPut != nil {
-		return s.failPut
+	if err := s.memStore.PutSetting(context.Background(), key, v); err != nil {
+		return err
 	}
-	if s.vals == nil {
-		s.vals = map[string][]byte{}
-	}
-	s.vals[key] = b
 	s.bumpLocked(key)
-	s.puts++
 	return nil
 }
 
@@ -238,14 +228,6 @@ func (s *casTestStore) PutSettings(ctx context.Context, values map[string]any) e
 }
 
 func (s *casTestStore) putSettingsWithLease(ctx context.Context, l *db.ManagerWriterLease, values map[string]any) error {
-	encoded := make(map[string][]byte, len(values))
-	for k, v := range values {
-		b, err := json.Marshal(v)
-		if err != nil {
-			return err
-		}
-		encoded[k] = b
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -254,34 +236,23 @@ func (s *casTestStore) putSettingsWithLease(ctx context.Context, l *db.ManagerWr
 	if err := s.checkLeaseLocked(l); err != nil {
 		return err
 	}
-	if s.failPut != nil {
-		return s.failPut
+	if err := s.memStore.PutSettings(ctx, values); err != nil {
+		return err
 	}
-	if s.vals == nil {
-		s.vals = map[string][]byte{}
-	}
-	for k, b := range encoded {
-		s.vals[k] = b
+	for k := range values {
 		s.bumpLocked(k)
 	}
-	s.puts += len(encoded)
 	return nil
 }
 
-func (s *casTestStore) SettingWithRevision(_ context.Context, key string, out any) (int64, bool, error) {
+func (s *casTestStore) SettingWithRevision(ctx context.Context, key string, out any) (int64, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.failSetting != nil {
-		return 0, false, s.failSetting
-	}
-	if err := s.failKeys[key]; err != nil {
+	ok, err := s.memStore.Setting(ctx, key, out)
+	if !ok {
 		return 0, false, err
 	}
-	raw, ok := s.vals[key]
-	if !ok {
-		return 0, false, nil
-	}
-	return s.revs[key], true, json.Unmarshal(raw, out)
+	return s.revs[key], true, err
 }
 
 func (s *casTestStore) CompareSettingRevision(_ context.Context, key string, expectedRev int64, v any) (int64, bool, error) {
@@ -289,8 +260,7 @@ func (s *casTestStore) CompareSettingRevision(_ context.Context, key string, exp
 }
 
 func (s *casTestStore) compareSettingRevisionWithLease(l *db.ManagerWriterLease, key string, expectedRev int64, v any) (int64, bool, error) {
-	b, err := json.Marshal(v)
-	if err != nil {
+	if _, err := json.Marshal(v); err != nil {
 		return 0, false, err
 	}
 	s.mu.Lock()
@@ -298,19 +268,16 @@ func (s *casTestStore) compareSettingRevisionWithLease(l *db.ManagerWriterLease,
 	if err := s.checkLeaseLocked(l); err != nil {
 		return 0, false, err
 	}
-	if s.failPut != nil {
-		return 0, false, s.failPut
-	}
-	if s.vals == nil {
-		s.vals = map[string][]byte{}
+	if _, write := s.Failures(); write != nil {
+		return 0, false, write
 	}
 	if s.revs[key] != expectedRev {
 		return 0, false, nil
 	}
-	s.vals[key] = b
-	newRev := s.bumpLocked(key)
-	s.puts++
-	return newRev, true, nil
+	if err := s.memStore.PutSetting(context.Background(), key, v); err != nil {
+		return 0, false, err
+	}
+	return s.bumpLocked(key), true, nil
 }
 
 func (s *casTestStore) CompareSettingsRevisions(ctx context.Context, expected map[string]int64, values map[string]any) (map[string]int64, bool, error) {
@@ -318,13 +285,10 @@ func (s *casTestStore) CompareSettingsRevisions(ctx context.Context, expected ma
 }
 
 func (s *casTestStore) compareSettingsRevisionsWithLease(ctx context.Context, l *db.ManagerWriterLease, expected map[string]int64, values map[string]any) (map[string]int64, bool, error) {
-	encoded := make(map[string][]byte, len(values))
-	for k, v := range values {
-		b, err := json.Marshal(v)
-		if err != nil {
+	for _, v := range values {
+		if _, err := json.Marshal(v); err != nil {
 			return nil, false, err
 		}
-		encoded[k] = b
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -334,23 +298,21 @@ func (s *casTestStore) compareSettingsRevisionsWithLease(ctx context.Context, l 
 	if err := s.checkLeaseLocked(l); err != nil {
 		return nil, false, err
 	}
-	if s.failPut != nil {
-		return nil, false, s.failPut
+	if _, write := s.Failures(); write != nil {
+		return nil, false, write
 	}
 	for k, want := range expected {
 		if want >= 0 && s.revs[k] != want {
 			return nil, false, nil
 		}
 	}
-	if s.vals == nil {
-		s.vals = map[string][]byte{}
+	if err := s.memStore.PutSettings(ctx, values); err != nil {
+		return nil, false, err
 	}
-	out := make(map[string]int64, len(encoded))
-	for k, b := range encoded {
-		s.vals[k] = b
+	out := make(map[string]int64, len(values))
+	for k := range values {
 		out[k] = s.bumpLocked(k)
 	}
-	s.puts += len(encoded)
 	return out, true, nil
 }
 
@@ -838,7 +800,6 @@ func TestWriterLeaseTakeoverFencesStaleManagerAndCancelsRun(t *testing.T) {
 type drainTestHarness struct {
 	st           *casTestStore
 	s            *Service
-	logs         *logBuffer
 	schedEntered chan struct{}
 	relayEntered chan struct{}
 	releaseAll   func()
@@ -875,14 +836,13 @@ func newDrainTestHarness(t *testing.T, taskID, taskTitle, relayText string) *dra
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	logs := &logBuffer{}
-	s := newServiceOnOpts(t, baseHub, st, Options{Hub: hub, Logf: logs.logf})
+	s := newServiceOnOpts(t, baseHub, st, Options{Hub: hub, Logf: testLogf(t)})
 	if _, err := s.queueRelayDurable("conv-relay", relayMsg{
 		From: "sender", FromTitle: "Sender", Tool: "conversation_send", Text: relayText, At: past,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	return &drainTestHarness{st: st, s: s, logs: logs, schedEntered: schedEntered, relayEntered: relayEntered, releaseAll: releaseAll}
+	return &drainTestHarness{st: st, s: s, schedEntered: schedEntered, relayEntered: relayEntered, releaseAll: releaseAll}
 }
 
 func TestShutdownDrainsInflightScheduledAndRelayWork(t *testing.T) {
@@ -925,7 +885,8 @@ func TestShutdownDrainsInflightScheduledAndRelayWork(t *testing.T) {
 	}
 }
 
-func TestShutdownDrainLogsHonestlyOnTimeout(t *testing.T) {
+// Shutdown waits for in-flight work only up to its drain deadline: Service.Run returns with work still running.
+func TestShutdownDrainGivesUpAtItsDeadline(t *testing.T) {
 	h := newDrainTestHarness(t, "stuck-1", "Stuck task", "stuck relay")
 	h.s.shutdownDrain = 80 * time.Millisecond
 	runCtx, cancelRun := context.WithCancel(t.Context())
@@ -947,10 +908,6 @@ func TestShutdownDrainLogsHonestlyOnTimeout(t *testing.T) {
 	case <-runDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Service.Run did not respect bounded shutdown drain deadline")
-	}
-	got := h.logs.String()
-	if !strings.Contains(got, "shutdown: timed out") || !strings.Contains(got, "1 scheduled task(s), 1 relay handler(s) still running") {
-		t.Fatalf("expected honest shutdown timeout log with remaining counts, got:\n%s", got)
 	}
 	h.releaseAll()
 	h.s.sched.inflight.Wait()

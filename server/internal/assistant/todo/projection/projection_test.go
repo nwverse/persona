@@ -194,6 +194,24 @@ func TestSupersededByActiveReplacementAndPlanSiblingIsolation(t *testing.T) {
 	if got, ok := SupersededTargets([]Facts{failedPR, activePR})[failedPR.ID]; !ok || got[0] != activePR.ID {
 		t.Fatalf("PR active replacement target = %v (%v), want %s", got, ok, activePR.ID)
 	}
+
+	// Deferred legacy Someday to-do (future SomedayUntil) does not cover a failed start until deferral expires.
+	somedayFuture := hours(24)
+	somedayPast := hours(-1)
+	deferredPR := Facts{
+		ID: "todo_someday_pr", Title: "Retry billing rollout", PRURL: "https://github.com/org/repo/pull/99",
+		CreatedAt: hours(-4), UpdatedAt: hours(-1), SomedayUntil: &somedayFuture,
+	}
+	if got, ok := SupersededTargetsAt([]Facts{failedPR, deferredPR}, testNow)[failedPR.ID]; ok {
+		t.Fatalf("future someday row should not supersede failed start; got %v", got)
+	}
+	if v := Views([]Facts{failedPR, deferredPR}, testNow)[0]; v.Reason != assistantwire.TodoReasonFailedStart {
+		t.Fatalf("failed start next to future someday row = %+v, want failed_start", v)
+	}
+	deferredPR.SomedayUntil = &somedayPast
+	if got, ok := SupersededTargetsAt([]Facts{failedPR, deferredPR}, testNow)[failedPR.ID]; !ok || got[0] != deferredPR.ID {
+		t.Fatalf("expired someday row should supersede failed start; got %v (%v)", got, ok)
+	}
 }
 
 // A step that only waits or is To do does not lift a parent that needs the owner; the more urgent of the two wins.

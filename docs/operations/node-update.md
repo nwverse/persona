@@ -194,7 +194,7 @@ After reconnecting, the hub first confirms the node can read sessions normally, 
 A node with `PERSONA_NODE_RUNNER_HOST=1` updates without waiting for its headless Claude conversations to go idle: they run in runner processes outside the node's process tree, the node's control plane switches by the in-place exec above, and the new image takes the runners over ("Runner adoption" below). Without the switch nothing of this applies and deploys follow the drain described above.
 
 - Every node reports its process instance in `node.info` (`instance: {id, pid, started_at}`, capability `node_instance_v1`; [protocol.md](../protocol/protocol.md) "Node handshake"), and the machine shows it as `node_instance`. A new `id` after a deploy is evidence that the node process really restarted, even though an exec keeps the pid.
-- `node_runner_v1` (headless conversations hosted by runners) and `node_hot_update_v1` (switching without waiting for them) are defined in `server/internal/nodeproto` and never in its static `Announced` list. A resident node adds `node_runner_v1` while the switch is on, and `node_hot_update_v1` too where it can take updates and execs in place (Linux, macOS); Windows, whose supervisor starts a new process, does not announce it until runner survival there is verified natively.
+- `node_runner_v1` (headless conversations hosted by runners) and `node_hot_update_v1` (switching without waiting for them) are defined in `server/internal/nodeproto` and never in its static `Announced` list. A resident node adds `node_runner_v1` while the switch is on, and `node_hot_update_v1` with `session_host_v1` too where it can take updates and hands its sessions over at the update's exit: in place at the exec (Linux, macOS) or through the supervisor's restart of the new program (Windows). On Windows the gate fails closed while the supervisor's Job Object forbids breakaway (`osproc.CheckRunnerBreakaway`), since runners would end with the node; the node then announces neither and keeps the legacy deployment. A node announcing `session_host_v1` reports `node.info.handover` after every hot update, an empty generation included.
 ## Socket handover
 
 Hooks, `personad mcp` and runtimes reach the node on `node.sock` and `runtime.sock`, not on the attach socket. A resident node keeps each of them as one listening socket for its whole life (`server/internal/node/sockkeep.go`): standby, a connection's Node and the runtime host serve views of it in turn, so a connection that arrives between two owners waits in the socket's backlog instead of being refused, and the socket file at the path never changes.
@@ -298,7 +298,8 @@ Audience: maintainers operating nodes with `PERSONA_NODE_RUNNER_HOST=1`; nothing
 - **One state machine.** A hot exit and the takeover after it both go through `sessionhost/handover`'s
   `Coordinator` (Freeze, Snapshot, Spawn, Reattach & Verify, then Commit or Rollback) over the stdio session host
   (`runnerSessionHost`, built on `noderunner.List`, `Probe`, `Attach` and `Reclaim`); what a runtime adds (its
-  protocol state, rebuilding its conversation) is its runtime adapter (`runnerRuntime`; Claude only for now). There is
+  protocol state, rebuilding its conversation) is its runtime adapter (`runnerRuntime`: headless Claude, and the Codex
+  and TRAE CLI app-server in `sessionhost_codex.go`). There is
   no per-platform or per-runtime branch in the handover itself; "Session host handover" has the details.
 - **Handover records.** Each runner-hosted conversation the node owns has a record,
   `<DataDir>/run/runner-handover/<conv>.json` (directory 0700, file 0600, written atomically), refreshed at most once a
@@ -309,15 +310,16 @@ Audience: maintainers operating nodes with `PERSONA_NODE_RUNNER_HOST=1`; nothing
   confirmed) leaves no generation; the restarted image makes one of the records whose runner still runs
   (`importLegacyRunnerRecords`, the only transitional entry), re-reading at most about a second of output. A hot exit
   still writes the final record, for that path and for an image that predates generations.
-- **Hot exit.** `Prepare` and the commit check count a handover-capable runner-hosted Claude conversation (CLI running,
+- **Hot exit.** `Prepare` and the commit check count a handover-capable runner-hosted conversation (CLI running,
   runner read by this process, registered, not a warm spare) neither as busy nor as something to stop. When the
   handover is acknowledged the resident arms it (`ArmRunnerHandover`), and the keeper's `stopAll` runs the state
   machine before anything else: its snapshot stage closes each control connection, lets the line readers finish what
   they hold (3 s bound), takes the runtime's state at that exact cursor and writes generation N+1; its spawn stage is the
   exit itself, so `stopAll` goes on once it is there, and stops nothing of what was handed over; the gate socket's
-  listener goes with the process. Codex, external
-  adapters, direct spawning and every other process keep the existing `node_update_busy` / stop behavior, as does any
-  exit that is not armed.
+  listener goes with the process. The Antigravity companion and runner-hosted external adapter conversations
+  (runtime `external:<adapter id>`) are handed over the same way ("Session host handover"); direct spawning and every
+  other process keep the existing
+  `node_update_busy` / stop behavior, as does any exit that is not armed.
 - **Startup.** `AdoptOrReclaimRunners` keeps the sessions of the generation no node took over yet (or of the one made
   from the records), drops every other record, and reclaims every other runner name. The first connection's Node then
   takes the generation over: `Resume` when this image is the update's target, `TakeBack` otherwise. Each session is
@@ -355,9 +357,27 @@ Audience: maintainers of the node's handover (`server/internal/node/runner_hando
   replacement's `node-update-check` says `pty_handover`; a node includes the pty host in a take over only when the
   generation lists panes, so a generation from an image without it is verified on its headless sessions alone. A take
   back that fails drops the panes and retries the headless sessions alone.
+- **Companions and external adapters** (`server/internal/node/sessionhost_external.go`). The Antigravity companion
+  (`companion.mjs`) runs in a runner of its own (runtime `agy-companion`) and is listed under the snapshot's
+  `companions`; its adapter state (`persona.agy-companion/v1`) is its instance id, its `runtime.sock` path, the `agy`
+  it runs and its package hash. A node taking the generation over has its bridge wait for the take over instead of
+  launching another companion (one it launched would be a runner the generation does not list), and supervises the
+  companion under the same instance from then on. An external adapter conversation (`persona_ext_*`) launched through
+  `startExternalHosted` runs under runtime `external:<adapter id>`; its adapter state (`persona.external-adapter/v1`) is
+  the adapter protocol version, adapter and target ids and the target's revision around the conversation's handover
+  record, and an image that speaks another protocol, or a record bound to another launcher, releases it instead.
 - **Input sequence.** The node numbers each input of a runner-hosted conversation one above the last the runner wrote
   (`runnerInputs`), and a node that takes a session over starts from the higher of the generation's and the runner's
   own (`in_seq`), so an input replayed after a handover or a rollback never reaches the CLI twice.
+- **App-server conversations.** A Codex or TRAE CLI conversation's runner is named by its process key (`proc-<hex>`, the
+  session its persona MCP server reports), since a new conversation has no id until `thread/start` answers; its adapter
+  state carries the session id, the thread and turn ids, the last request id and the ids the app-server has not
+  answered, and every approval or question the node has not answered with its expiry (a ledger of what was read and
+  what was written). The node that takes it over numbers its requests above every earlier id, so a late answer to an
+  earlier request is dropped, and asks each unanswered approval again: its interaction id is derived from the request,
+  so the hub keeps the same card, waiting no longer than the original expiry. Its periodic handover record (written
+  under the session id) names no runner, so a node killed outright reclaims app-server runners instead of taking them
+  over.
 - **Failure.** A `Resume` that fails leaves the generation pending and refuses `node.update.confirm`; the update
   watchdog restores the previous image, which takes the same generation back. A `TakeBack` that fails is final: the
   sessions it could not account for are released, the rest written as the same generation again and taken back once

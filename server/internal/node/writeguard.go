@@ -17,9 +17,10 @@ import (
 // "Changing files"): inside the user's home only, once the read guard (pathguard.go) has followed every link, and never in
 // the folders that run Persona and the Mac itself. Outside the home everything stays read-only.
 
-// noWriteDirs are folders under the home that are never written to, whole: the hub's and the node's own state, and
-// the Mac's Library (preferences, keychains, app data) that nothing here should edit by hand.
-var noWriteDirs = []string{".persona", compat.StateDir, "Library"}
+// noWriteDirs are folders under the home that are never written to, whole: the hub's and the node's own state,
+// the Mac's Library (preferences, keychains, app data), and the system trash folders that nothing here should
+// relocate, replace, or edit by hand.
+var noWriteDirs = []string{".persona", compat.StateDir, "Library", ".Trash", ".local/share/Trash"}
 
 func errManagerReadOnly(path string) error {
 	return &rpc.Error{Code: proto.CodeReadOnly, Message: fmt.Sprintf("%s is in a manager's folder, which is read-only from the phone", path)}
@@ -71,8 +72,13 @@ func (n *Node) writable(real string) error {
 	// The data folder wherever PERSONA_HOME puts it (its extensions, knowledge base, managers), as the read guard
 	// finds it (#5694). With PERSONA_HOME=~ it is the home itself, which stays writable.
 	for _, dir := range n.dataDirs() {
-		if !isHome(dir, n.home) && (p == dir || strings.HasPrefix(p, dir+"/")) {
-			return errReadOnly(real)
+		if !isHome(dir, n.home) {
+			if p == dir || strings.HasPrefix(p, dir+"/") {
+				return errReadOnly(real)
+			}
+			if drel, ok := homeRel(dir, n.home); ok && (rel == drel || strings.HasPrefix(rel, drel+"/")) {
+				return errReadOnly(real)
+			}
 		}
 	}
 	return nil
@@ -106,7 +112,7 @@ func evalExistingPrefix(path string) string {
 	var tail []string
 	cur := path
 	for {
-		if real, err := filepath.EvalSymlinks(cur); err == nil {
+		if real, err := evalPathLinks(cur); err == nil {
 			for i := len(tail) - 1; i >= 0; i-- {
 				real = filepath.Join(real, tail[i])
 			}
@@ -195,11 +201,14 @@ func (n *Node) hasProtectedDescendant(real string) bool {
 
 // isHome: the folded path p is the home itself, as written or with its links followed.
 func isHome(p, home string) bool {
+	if home == "" {
+		return false
+	}
 	home = filepath.Clean(home)
 	if p == fold(home) {
 		return true
 	}
-	real, err := filepath.EvalSymlinks(home)
+	real, err := evalPathLinks(home)
 	return err == nil && p == fold(real)
 }
 
@@ -209,7 +218,7 @@ func realHome(home string) string {
 	if home == "" || !filepath.IsAbs(home) {
 		return ""
 	}
-	real, err := filepath.EvalSymlinks(home)
+	real, err := evalPathLinks(home)
 	if err != nil || real == filepath.Clean(home) {
 		return ""
 	}

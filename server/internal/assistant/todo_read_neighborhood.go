@@ -1,6 +1,10 @@
 package assistant
 
-import "github.com/nwverse/persona/server/internal/assistant/todo/projection"
+import (
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+)
 
 // Membership indexes follow the same lock and write order as the to-do book.
 type todoMembership map[string]map[string]struct{}
@@ -66,13 +70,13 @@ func todoRelatedKeys(t *Todo) []string {
 
 // todoSupersededFor finds each failed start in rows covered by a related active or finished to-do,
 // returning its covering to-do's [id, title].
-func (s *Service) todoSupersededFor(rows []listedTodo) map[string][2]string {
+func (s *Service) todoSupersededFor(rows []listedTodo, now time.Time) map[string][2]string {
 	s.todos.mu.RLock()
 	defer s.todos.mu.RUnlock()
 	out := make(map[string][2]string)
 	for i := range rows {
 		if row := &rows[i]; row.StartError != "" && !row.Cancelled() {
-			if target, ok := s.todos.supersededTargetLocked(&row.Todo); ok {
+			if target, ok := s.todos.supersededTargetLocked(&row.Todo, now); ok {
 				out[row.ID] = target
 			}
 		}
@@ -80,7 +84,7 @@ func (s *Service) todoSupersededFor(rows []listedTodo) map[string][2]string {
 	return out
 }
 
-func (b *todoBook) supersededTargetLocked(t *Todo) ([2]string, bool) {
+func (b *todoBook) supersededTargetLocked(t *Todo, now time.Time) ([2]string, bool) {
 	added := map[string]bool{t.ID: true}
 	facts := []projection.Facts{supersededFacts(*t)}
 	collect := func(idx todoMembership, keysOf func(*Todo) []string) {
@@ -111,6 +115,6 @@ func (b *todoBook) supersededTargetLocked(t *Todo) ([2]string, bool) {
 	if t.DoneAt != nil {
 		collect(b.closedByRelation, todoRelatedKeys)
 	}
-	target, ok := projection.SupersededTargets(facts)[t.ID]
+	target, ok := projection.SupersededTargetsAt(facts, now)[t.ID]
 	return target, ok
 }

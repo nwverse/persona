@@ -418,7 +418,12 @@ func TestTodoBookSupersededActiveReplacementAndPlanIsolation(t *testing.T) {
 	failedClosedPlan := &Todo{ID: "todo_fail_closed_plan", Title: "Deploy billing service", PlanID: "plan_done", CreatedAt: failedAt, UpdatedAt: failedAt, DoneAt: &failedAt, StartError: "no launcher"}
 	doneClosedPlan := &Todo{ID: "todo_done_closed_plan", Title: "Verify billing rollout", PlanID: "plan_done", CreatedAt: failedAt, UpdatedAt: cancelAt, DoneAt: &cancelAt, DoneBy: db.DoneByReview}
 
-	all := []*Todo{failedLogin, failedDocs, activeLogin, cancelledDocs, openConcernDocs, failedClosedPlan, doneClosedPlan}
+	somedayUntil := now.Add(24 * time.Hour)
+	somedayDocs := &Todo{
+		ID: "todo_someday_docs", Title: "Update docs", SomedayUntil: &somedayUntil,
+		CreatedAt: now.Add(-20 * time.Minute), UpdatedAt: now,
+	}
+	all := []*Todo{failedLogin, failedDocs, activeLogin, cancelledDocs, openConcernDocs, somedayDocs, failedClosedPlan, doneClosedPlan}
 	s.todos.mu.Lock()
 	s.todos.loaded = true
 	s.todos.todos = make(map[string]*Todo, len(all))
@@ -433,7 +438,7 @@ func TestTodoBookSupersededActiveReplacementAndPlanIsolation(t *testing.T) {
 	for i, td := range all {
 		rows[i] = listedTodo{Todo: *td}
 	}
-	gotBook := s.todoSupersededFor(rows)
+	gotBook := s.todoSupersededFor(rows, now)
 	if target, ok := gotBook[failedLogin.ID]; !ok || target[0] != activeLogin.ID || target[1] != activeLogin.Title {
 		t.Fatalf("todoSupersededFor[failedLogin] = %v (%v), want %s", target, ok, activeLogin.ID)
 	}
@@ -443,7 +448,7 @@ func TestTodoBookSupersededActiveReplacementAndPlanIsolation(t *testing.T) {
 	if target, ok := gotBook[failedClosedPlan.ID]; !ok || target[0] != doneClosedPlan.ID {
 		t.Fatalf("todoSupersededFor[failedClosedPlan] = %v (%v), want %s", target, ok, doneClosedPlan.ID)
 	}
-	gotTriage := triageSupersededFailedStarts(rows)
+	gotTriage := triageSupersededFailedStarts(rows, now)
 	if !gotTriage[failedLogin.ID] || gotTriage[failedDocs.ID] || !gotTriage[failedClosedPlan.ID] {
 		t.Fatalf("triageSupersededFailedStarts = %v", gotTriage)
 	}
@@ -452,7 +457,7 @@ func TestTodoBookSupersededActiveReplacementAndPlanIsolation(t *testing.T) {
 	activeLogin.Title = "Completely unrelated follow-up"
 	s.todos.indexTodoLocked(activeLogin, true)
 	s.todos.mu.Unlock()
-	if target, ok := s.todoSupersededFor([]listedTodo{{Todo: *failedLogin}})[failedLogin.ID]; ok {
+	if target, ok := s.todoSupersededFor([]listedTodo{{Todo: *failedLogin}}, now)[failedLogin.ID]; ok {
 		t.Fatalf("after retitling activeLogin, failedLogin should no longer be superseded; got %v", target)
 	}
 }

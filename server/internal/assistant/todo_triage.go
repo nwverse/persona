@@ -613,25 +613,25 @@ func triageRelatedRoots(list []listedTodo) func(string) string {
 func supersededFacts(t Todo) projection.Facts {
 	return projection.Facts{
 		ID: t.ID, Title: t.Title, PRURL: t.PRURL, PlanID: t.PlanID, Kind: t.Kind,
-		DoneAt: t.DoneAt, UpdatedAt: t.UpdatedAt, StartError: t.StartError,
+		DoneAt: t.DoneAt, UpdatedAt: t.UpdatedAt, StartError: t.StartError, SomedayUntil: t.SomedayUntil,
 		CancelledAt: t.CancelledAt, DoneBy: cond(t.Cancelled(), db.DoneByCancelled, t.DoneBy),
 	}
 }
 
-// triageSupersededFailedStarts delegates to projection.Superseded so legacy triage matches the projection's active
-// work-identity and closed-row supersession rules (#3713, #21809).
-func triageSupersededFailedStarts(list []listedTodo) map[string]bool {
+// triageSupersededFailedStarts delegates to projection.SupersededAt so legacy triage matches the projection's active
+// work-identity, Someday exclusion, and closed-row supersession rules (#3713, #21809).
+func triageSupersededFailedStarts(list []listedTodo, now time.Time) map[string]bool {
 	facts := make([]projection.Facts, len(list))
 	for i, t := range list {
 		facts[i] = supersededFacts(t.Todo)
 	}
-	return projection.Superseded(facts)
+	return projection.SupersededAt(facts, now)
 }
 
 // triagePlace places each to-do of list by id, as triageTodos does (a failed start superseded by its row's finished
 // work included); the direction tree reads the same places (direction_tree.go).
 func triagePlace(list []listedTodo, look triageLookup, now time.Time, loc *time.Location) map[string]todoTriage {
-	superseded := triageSupersededFailedStarts(list)
+	superseded := triageSupersededFailedStarts(list, now)
 	placed := make(map[string]todoTriage, len(list))
 	for _, t := range list {
 		placed[t.ID] = triageTodo(t, look, now, time.Time{}, loc, superseded[t.ID])
