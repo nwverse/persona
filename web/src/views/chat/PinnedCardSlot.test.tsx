@@ -6,7 +6,7 @@ import { initI18n } from "../../i18n";
 import { applyView, setHub } from "../../lib/assistant-views";
 import type { AssistantView, View } from "../../lib/extension-wire";
 import { withoutLeadingStatus, type UIView } from "../../lib/extension-ui";
-import { pinnedCounts, pinnedStatus, snappedHeight } from "./PinnedCard";
+import { endRoom, leaveRoom, pinnedCounts, pinnedStatus, snappedHeight } from "./PinnedCard";
 import { PinnedCardSlot, pinnedCard, usePinnedCardShown } from "./PinnedCardSlot";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -86,6 +86,22 @@ describe("a card pinned to the top of its conversation (#23000)", () => {
     expect(snappedHeight(900, 540, [300, 546, 900])).toBe(300);
     // not even the first block fits: the limit cuts it
     expect(snappedHeight(900, 540, [700, 900])).toBeUndefined();
+  });
+
+  it("open, leaves the conversation room for its newest turn, but keeps at least half of its own limit", () => {
+    expect(leaveRoom(540, 0)).toBe(540);
+    expect(leaveRoom(540, -80)).toBe(540);
+    expect(leaveRoom(540, 137)).toBe(403);
+    expect(leaveRoom(540, 400)).toBe(270);
+  });
+
+  it("open and scrolled to its end, rests with a whole section or row under the count row", () => {
+    // all of it fits: no room
+    expect(endRoom(300, 400, [0, 120])).toBe(0);
+    // its plain end (360) would cut the row starting at 340: blank room up to the next start, 480
+    expect(endRoom(900, 540, [0, 210, 340, 480, 860])).toBe(120);
+    // the next start past the plain end would leave more than half of it blank: it rests where it falls
+    expect(endRoom(900, 540, [0, 210, 340, 700])).toBe(0);
   });
 
   describe("the card", () => {
@@ -207,6 +223,56 @@ describe("a card pinned to the top of its conversation (#23000)", () => {
       most = 400;
       await act(async () => window.dispatchEvent(new Event("resize")));
       expect(panel.style.height).toBe("250px");
+    });
+
+    it("open, leaves the conversation under it room for its newest turn, and rests its own scroll once scrolled", async () => {
+      // the page as ChatView lays it out: the card's slot, then the conversation, its newest turn in a wrapper
+      const page = document.createElement("div");
+      host.appendChild(page);
+      const pageRoot = createRoot(page);
+      await act(async () =>
+        pageRoot.render(
+          <>
+            <PinnedCardSlot conversation="main" />
+            <div data-chat-scroll>
+              <div data-chat-content style={{ paddingBottom: "40px" }}>
+                <section data-turn="older" />
+                <div style={{ display: "contents" }}>
+                  <section data-turn="newest" />
+                </div>
+              </div>
+            </div>
+          </>,
+        ),
+      );
+      await act(async () => applyView("main", card("view_progress_run_5", "2026-12-04T13:00:00Z", "top")));
+      await vi.waitFor(() => expect(page.querySelector('[data-testid="pinned-card-toggle"]')).not.toBeNull());
+      // what the browser would lay out: the conversation 83 px tall with the card open, its newest turn 156 px
+      const chat = page.querySelector<HTMLElement>("[data-chat-scroll]")!;
+      Object.defineProperty(chat, "clientHeight", { get: () => 83, configurable: true });
+      for (const turn of page.querySelectorAll<HTMLElement>("[data-turn]"))
+        Object.defineProperty(turn, "getBoundingClientRect", { value: () => ({ top: 0, bottom: 156, height: 156 }) });
+      await act(async () => page.querySelector<HTMLButtonElement>('[data-testid="pinned-card-toggle"]')!.click());
+      const panel = page.querySelector<HTMLElement>('[data-testid="pinned-card-panel"]')!;
+      Object.defineProperties(panel, {
+        clientHeight: { get: () => 540, configurable: true },
+        scrollHeight: { value: 900, configurable: true },
+      });
+      const bottoms = [250, 520, 900];
+      for (const block of panel.querySelectorAll<HTMLElement>("[data-pinned-break]")) {
+        const bottom = bottoms[Number(block.dataset.block) - 1];
+        Object.defineProperties(block, { offsetParent: { value: panel }, offsetTop: { value: bottom - 40 }, offsetHeight: { value: 40 } });
+      }
+      await act(async () => window.dispatchEvent(new Event("resize")));
+      // the conversation lacks 156 + 40 + 24 - 83 = 137 px: the limit falls from 540 to 403, under the second block
+      expect(panel.style.height).toBe("250px");
+      // the end rests on the start that follows the plain end (360): the third block's, at 480
+      expect(panel.querySelector<HTMLElement>(":scope > div")!.style.paddingBottom).toBe("120px");
+      // its scroll rests on its stops only once a hand scrolls it, not while it opens
+      expect(panel.hasAttribute("data-pinned-scroll")).toBe(false);
+      await act(async () => panel.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 120 })));
+      expect(panel.hasAttribute("data-pinned-scroll")).toBe(true);
+      act(() => pageRoot.unmount());
     });
   });
 });

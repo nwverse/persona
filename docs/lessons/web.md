@@ -1952,3 +1952,10 @@ ran, and the card stopped through the wrong row. Sum `offsetTop` up the `offsetP
 `relative`) instead: layout alone, which neither a transform nor the scroller's own scrolling moves. Colored words on
 the card's gray are another trap: the named `--hue-*` colors are for marks (3:1) and read at about 3:1 as text there, so
 the card mixes them 70% toward `--ink` (`pinnedInk`, 4.5:1 or more in every theme, a test holds it).
+
+Mandatory scroll snapping (`scroll-snap-type: y mandatory`) on the same card moved its first page by about 12 px as it
+opened: the browser re-snaps whenever layout changes, and the sections were still fading up, so it settled on a moved
+target and the card's lower edge then cut the next row. Turn snapping on only once a hand scrolls the card (wheel,
+touch, pointer, key), and leave its opening position alone. An open card that pushes the conversation down must also
+leave the conversation room for its newest turn: at phone width 60vh of card left 83 px of conversation, less than one
+turn, and its first line sat cut under the card.

@@ -3,9 +3,11 @@
 // card's title with its status under it, its counts (the hub's `View.counts`, at most four, each a number in its color
 // over its label) and a chevron, all one button. Open, the card grows in place under the count row, which stays on top
 // as its index; the card is in the page's flow, so the conversation under it moves down and nothing is drawn over it
-// (no dim, no shadow, no line, no fade). The body takes at most 60% of the page's height and ends between two of its
-// blocks, so no row is cut in half; past that it scrolls. Loaded by PinnedCardSlot.tsx only when there is one. The
-// iPhone's is apple/Persona/Views/Chat/PinnedCard.swift.
+// (no dim, no shadow, no line, no fade). The body takes at most 60% of the page's height, less what the conversation
+// needs to keep its newest turn whole above the composer, and ends between two of its blocks, so no row is cut in half;
+// past that it scrolls, coming to rest with a whole section or row under the count row, at its end too. While the card is drawn the conversation's top edge fades (styles.css), so a line half under it
+// dims rather than shows cut. Loaded by PinnedCardSlot.tsx only when there is one. The iPhone's is
+// apple/Persona/Views/Chat/PinnedCard.swift.
 import { useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { formatList, formatNumber, t } from "../../i18n";
 import type { AssistantView, View, ViewCount } from "../../lib/extension-wire";
@@ -44,16 +46,72 @@ export function snappedHeight(full: number, most: number, breaks: number[]): num
   return best > 0 ? Math.min(best, most) : undefined;
 }
 
-/** Where an element ends inside a box around it (positioned), by layout alone: a transform (a block fading in) never
- *  moves it, and the box's scrolling neither. */
-function bottomIn(el: HTMLElement, box: HTMLElement): number {
-  let top = 0;
-  for (let at: HTMLElement | null = el; at && at !== box; at = at.offsetParent as HTMLElement | null) top += at.offsetTop;
-  return top + el.offsetHeight;
+/** How tall the conversation's top edge fades while a pinned card is drawn (styles.css, `[data-pinned-card]`), so a
+ *  line half under it dims rather than shows cut, as under the iPhone's card. */
+export const CONVERSATION_FADE = 24;
+
+/**
+ * The open body's limit once the conversation under the card keeps its newest turn whole above the composer: `most`
+ * less what the conversation lacks for that (`lack`), but never under half of `most` (a turn taller than the page then
+ * shows its end, its top under the conversation's faded edge).
+ */
+export function leaveRoom(most: number, lack: number): number {
+  return Math.max(most - Math.max(0, lack), most / 2);
 }
 
-/** While open, keeps the body's height at `snappedHeight` of what it holds: as it opens, as the card changes or its
- *  renderer loads (its size), and as the window does (the 60% limit). */
+/** The last laid-out block of the chat's content: its newest turn (a wrapper with `display: contents` is looked into). */
+function lastBlock(el: Element): HTMLElement | undefined {
+  for (let i = el.children.length - 1; i >= 0; i--) {
+    const child = el.children[i] as HTMLElement;
+    if (getComputedStyle(child).display === "contents") {
+      const inner = lastBlock(child);
+      if (inner) return inner;
+    } else if (child.getBoundingClientRect().height > 0) return child;
+  }
+  return undefined;
+}
+
+/** How much taller the conversation under the card must be to show its newest turn whole, with the padding under it and
+ *  clear of its faded top edge; 0 when it already does, or when the page has no conversation (ChatView's). */
+function conversationLack(panel: HTMLElement): number {
+  const page = panel.closest("[data-pinned-card]")?.parentElement;
+  const chat = page?.querySelector<HTMLElement>("[data-chat-scroll]");
+  const content = chat?.querySelector<HTMLElement>("[data-chat-content]");
+  const newest = content ? lastBlock(content) : undefined;
+  if (!chat || !content || !newest) return 0;
+  const under = parseFloat(getComputedStyle(content).paddingBottom) || 0;
+  return newest.getBoundingClientRect().height + under + CONVERSATION_FADE - chat.clientHeight;
+}
+
+/** Where an element starts inside a box around it (positioned), by layout alone: a transform (a block fading in) never
+ *  moves it, and the box's scrolling neither. */
+function topIn(el: HTMLElement, box: HTMLElement): number {
+  let top = 0;
+  for (let at: HTMLElement | null = el; at && at !== box; at = at.offsetParent as HTMLElement | null) top += at.offsetTop;
+  return top;
+}
+
+/** Where an element ends inside a box around it, by layout alone (`topIn`). */
+const bottomIn = (el: HTMLElement, box: HTMLElement) => topIn(el, box) + el.offsetHeight;
+
+/** Where the open body's own scroll may rest (styles.css, `[data-pinned-scroll]`): its start, a section's, a row's. */
+const SCROLL_STOPS = `section, [${PINNED_BREAK}]`;
+
+/**
+ * The blank room under the open body's end so its scroll can rest there with a whole section or row under the count row:
+ * up to the first stop (`starts`) from which the rest of the card fits in `visible`, or none when that would leave more
+ * than half of it blank (the end then rests where it falls) or when all of it fits. The iPhone's `pinnedCardScrollStops`.
+ */
+export function endRoom(full: number, visible: number, starts: number[]): number {
+  if (full <= visible + 1) return 0;
+  const end = full - visible;
+  const fits = starts.filter((s) => s >= end && s - end <= visible / 2);
+  return fits.length ? Math.ceil(Math.min(...fits) - end) : 0;
+}
+
+/** While open, keeps the body's height at `snappedHeight` of what it holds under its limit: 60% of the window, less what
+ *  the conversation under it needs to keep its newest turn whole (`leaveRoom`). Again as the card changes or its renderer
+ *  loads (its size), as the conversation's newest turn does, and as the window changes. */
 function useSnappedHeight(scroller: RefObject<HTMLDivElement | null>, content: RefObject<HTMLDivElement | null>, open: boolean) {
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -61,15 +119,21 @@ function useSnappedHeight(scroller: RefObject<HTMLDivElement | null>, content: R
     if (!open || !el || !inner) return;
     const snap = () => {
       el.style.height = "";
-      // without a height of its own the body is as tall as the limit (max-h-[60vh]) lets it be
-      const most = el.clientHeight;
+      inner.style.paddingBottom = "";
+      // without a height of its own the body is as tall as the limit (max-h-[60vh]) lets it be, and the conversation
+      // under it has what is left
+      const most = leaveRoom(el.clientHeight, conversationLack(el));
       const breaks = Array.from(inner.querySelectorAll<HTMLElement>(`[${PINNED_BREAK}]`), (b) => bottomIn(b, el));
-      const height = snappedHeight(el.scrollHeight, most, breaks);
+      const height = snappedHeight(el.scrollHeight, most, breaks) ?? (el.scrollHeight > most ? most : undefined);
       if (height !== undefined) el.style.height = `${Math.floor(height)}px`;
+      const room = endRoom(el.scrollHeight, el.clientHeight, Array.from(inner.querySelectorAll<HTMLElement>(SCROLL_STOPS), (b) => topIn(b, el)));
+      if (room > 0) inner.style.paddingBottom = `${room}px`;
     };
     snap();
     const sizes = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(snap);
     sizes?.observe(inner);
+    const chat = el.closest("[data-pinned-card]")?.parentElement?.querySelector("[data-chat-content]");
+    if (chat) sizes?.observe(chat);
     window.addEventListener("resize", snap);
     return () => {
       sizes?.disconnect();
@@ -80,6 +144,9 @@ function useSnappedHeight(scroller: RefObject<HTMLDivElement | null>, content: R
 
 export default function PinnedCard({ conversation, card }: { conversation: string; card: AssistantView }) {
   const [open, setOpen] = useState(false);
+  // its scroll rests on its stops once a hand scrolls it: not while it opens, as its sections fade up into place
+  const [resting, setResting] = useState(false);
+  const rest = () => setResting(true);
   const scroller = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   useSnappedHeight(scroller, content, open);
@@ -93,7 +160,7 @@ export default function PinnedCard({ conversation, card }: { conversation: strin
     { type: "conjunction", style: "narrow" },
   );
   return (
-    <section aria-label={title} data-testid="pinned-card" className="shrink-0 py-2">
+    <section aria-label={title} data-testid="pinned-card" data-pinned-card className="shrink-0 py-2">
       <div className="mx-auto w-full max-w-[880px] px-5 sm:px-8">
         <div className="overflow-hidden rounded-card bg-neutral-bubble">
           <button
@@ -102,7 +169,10 @@ export default function PinnedCard({ conversation, card }: { conversation: strin
             aria-controls={open ? panel : undefined}
             aria-label={name}
             data-testid="pinned-card-toggle"
-            onClick={() => setOpen((v) => !v)}
+            onClick={() => {
+              setOpen((v) => !v);
+              setResting(false);
+            }}
             className="flex w-full items-center gap-2 py-2.5 pr-3 pl-4 text-left transition-colors hover:bg-hover focus-visible:-outline-offset-2"
           >
             {/* narrow, the counts take what their words need and the title the rest; wide, the counts half the row,
@@ -125,7 +195,17 @@ export default function PinnedCard({ conversation, card }: { conversation: strin
           </button>
           {open && (
             // in the page's flow under the count row: the conversation under the card moves down to leave it room
-            <div id={panel} ref={scroller} data-testid="pinned-card-panel" className="relative max-h-[60vh] overflow-y-auto overscroll-contain scrollbar-thin">
+            <div
+              id={panel}
+              ref={scroller}
+              data-testid="pinned-card-panel"
+              data-pinned-scroll={resting || undefined}
+              onWheel={rest}
+              onTouchStart={rest}
+              onPointerDown={rest}
+              onKeyDown={rest}
+              className="relative max-h-[60vh] overflow-y-auto overscroll-contain scrollbar-thin"
+            >
               <div ref={content}>
                 <LiveCard conversation={conversation} id={card.id} first={card} pinned />
               </div>
