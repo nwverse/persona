@@ -69,7 +69,7 @@ import { inlineBody } from "../../lib/inline-message";
 import { skillContext } from "../../lib/skill-mentions";
 import { currentRoster, resetRoster, setRoster } from "../../lib/managers";
 import { resetManagerChoice } from "../../lib/manager-choice";
-import type { Item, Machine, Session } from "../../lib/types";
+import type { Interaction, Item, Machine, Session } from "../../lib/types";
 import type { Todo } from "../../lib/todos";
 import { t } from "../../i18n";
 import { ChatView } from "./ChatView";
@@ -188,6 +188,67 @@ it("shows and answers the linked task's current decision above the Agent compose
   expect(sends).toHaveLength(1);
   expect(JSON.parse((sends[0][1] as RequestInit).body as string)).toEqual({ asked_at: round, option: "Wait for verification" });
   await vi.waitFor(() => expect(card()).toBeNull());
+});
+
+it("offers no suggested reply while the linked task's decision waits above the composer (#23226)", async () => {
+  const round = "2026-11-24T09:00:00Z";
+  const task: Todo = {
+    id: "task1", title: "Release checks", created_at: round, updated_at: round,
+    agents: [{ machine_id: "mac", session_id: "s1", linked_at: round }],
+    ask: { outcome: "decide", asked_at: round, verdict: "Needs your decision", question: "How should the release proceed?",
+      recommend: "Try a staged rollout", options: [{ label: "Try a staged rollout", leads_to: "" }, { label: "Wait for verification", leads_to: "" }] },
+  };
+  let todos: Todo[] = [];
+  const fallback = fetcher.getMockImplementation() as typeof fetch;
+  fetcher.mockImplementation(async (url: string, init?: RequestInit) => {
+    const path = new URL(String(url), location.origin).pathname;
+    if (path.endsWith("/todos/task1/accept") && init?.method === "POST") {
+      todos = [{ ...task, ask: undefined }];
+      return Response.json({});
+    }
+    return path.endsWith("/todos") ? Response.json({ todos }) : fallback(url, init);
+  });
+  const pill = () => host.querySelector('[data-testid="composer-suggestion"]');
+  const card = () => host.querySelector("[data-chat-dock-above] [data-decision-row]");
+  const reload = () => act(async () => { await refreshTodos(); });
+
+  await open(<ChatView mid="mac" sid="s1" inPage />, row({ todo: { id: task.id, title: task.title }, status: "idle", state: "idle", suggestion: "Try a staged rollout" }));
+  await reload();
+  await vi.waitFor(() => expect(pill()).not.toBeNull()); // no card: the suggestion is offered as before
+
+  todos = [task];
+  await reload();
+  await act(async () => { await import("../assistant/TaskDecision"); });
+  await vi.waitFor(() => expect(card()).not.toBeNull());
+  expect(pill()).toBeNull(); // the card is the one place to answer it
+  // over the composer it is a raised card, as the pending cards there, and the box says what to do (#23243)
+  expect(card()!.className).toContain("bg-surface");
+  expect(card()!.className).toContain("shadow-card");
+  expect(host.querySelector<HTMLTextAreaElement>("textarea")!.placeholder).toBe(t("chat-chatview.card_waits_placeholder"));
+
+  const choice = [...card()!.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Wait for verification");
+  await act(async () => { choice!.click(); });
+  await vi.waitFor(() => expect(card()).toBeNull());
+  await vi.waitFor(() => expect(pill()).not.toBeNull());
+  expect(host.querySelector<HTMLTextAreaElement>("textarea")!.placeholder).not.toBe(t("chat-chatview.card_waits_placeholder"));
+});
+
+it("the composer says to answer a terminal question card, not that a message will be queued (#23314)", async () => {
+  const screenCard: Interaction = {
+    id: "scr_mac_s1_0001", machine_id: "mac", session_id: "s1", kind: "screen",
+    screen: " Bash command\n Do you want to proceed?\n ❯ 1. Yes\n   2. No",
+    dialog: {
+      question: "Do you want to proceed?", rev: "0001", command: "rm -rf ./dist",
+      options: [{ key: "1", label: "Yes" }, { key: "2", label: "No" }],
+    },
+  } as Interaction;
+  // the Agent waits on its own terminal dialog, so its state is needs_you as well
+  Object.assign(getState(), { interactions: [screenCard] });
+  await open(<ChatView mid="mac" sid="s1" inPage />, row({ status: "needs_you", state: "needs_you" }));
+  await vi.waitFor(() => expect(host.querySelector("[data-pending-card]")).not.toBeNull());
+  expect(host.querySelector<HTMLTextAreaElement>("textarea")!.placeholder).toBe(t("chat-chatview.card_waits_placeholder"));
+  // the queue line is what it said before (#23314): it stays for a busy Agent with no card waiting
+  expect(t("chat-chatview.queue_placeholder")).not.toBe(t("chat-chatview.card_waits_placeholder"));
 });
 
 it("a completed task remains a labelled, clickable owner, not a prompt to link it again", async () => {

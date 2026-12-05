@@ -24,7 +24,11 @@ import { NATIVE_UI_VERSION } from "../../lib/extension-view-cache";
 
 type Props = Parameters<typeof LegacyExtensionUI>[0];
 type Page = { key: string; ui: string; state?: string; title?: string; legacy?: boolean };
-export function NativeExtensionUI(props: Props & { legacy: (props: Props) => ReactNode; onLegacyFallback?: () => void }) {
+export function NativeExtensionUI({ openPage, readRememberedState, ...props }: Props & {
+  legacy: (props: Props) => ReactNode;
+  onLegacyFallback?: () => void;
+  readRememberedState?: (manager: string) => string | undefined;
+}) {
   const [manager, setManager] = useState<string | undefined>(() => props.manager ?? confirmedDefaultManager());
   const [unavailable, setUnavailable] = useState(false);
   const [stack, setStack] = useState<Page[]>(() => [{ key: uuid(), ui: props.ui, state: props.state, title: props.title }]);
@@ -64,6 +68,7 @@ export function NativeExtensionUI(props: Props & { legacy: (props: Props) => Rea
     const current = stackRef.current;
     const top = current[current.length - 1];
     if (top.key !== from) return;
+    if (openPage?.(p)) return;
     if (props.pages === "open") { navigate(pageHref(props.extension, p.ui || top.ui, p.state)); return; }
     const page = { ...p, ui: p.ui || top.ui, key: uuid(), legacy: legacy || top.legacy };
     const next = [...(current.length >= MAX_STACK ? current.slice(0, MAX_STACK - 1) : current), page];
@@ -73,23 +78,51 @@ export function NativeExtensionUI(props: Props & { legacy: (props: Props) => Rea
       else history.pushState(nextState, "", location.href);
     }
     stackRef.current = next; setStack(next);
-  }, [props.pages, props.extension, historied]);
+  }, [openPage, props.pages, props.extension, historied]);
   const pop = useCallback((from: string) => {
     if (stackRef.current.at(-1)?.key !== from || stackRef.current.length <= 1) return;
     if (historied) history.back();
     else { const next = stackRef.current.slice(0, -1); stackRef.current = next; setStack(next); }
   }, [historied]);
-  if (unavailable) return props.legacy(props);
+  if (unavailable) return props.legacy({ ...props, openPage });
   if (!manager) return props.placeholder ?? <Loading />;
   // only the first page has a last view (ExtensionUI's `remember`)
   return <>{stack.map((page, index) => <div key={page.key} hidden={index !== stack.length - 1}>
-    <ConnectedPage {...props} placeholder={index ? undefined : props.placeholder} onView={index ? undefined : props.onView} onLegacyFallback={index ? undefined : props.onLegacyFallback} page={page} manager={manager} active={index === stack.length - 1} push={(p, legacy) => push(page.key, p, legacy)} pop={() => pop(page.key)}
-      back={index > 0 ? stack[index - 1].title || t("settings-extensionview.back") : undefined} />
+    <ConnectedPage
+      {...props}
+      placeholder={index ? undefined : props.placeholder}
+      onView={index ? undefined : props.onView}
+      onLegacyFallback={index ? undefined : props.onLegacyFallback}
+      rememberedState={index ? undefined : props.rememberedState}
+      readRememberedState={index ? undefined : readRememberedState}
+      onRememberedStateFailed={index ? undefined : props.onRememberedStateFailed}
+      page={page}
+      manager={manager}
+      active={index === stack.length - 1}
+      push={(p, legacy) => push(page.key, p, legacy)}
+      pop={() => pop(page.key)}
+      back={index > 0 ? stack[index - 1].title || t("settings-extensionview.back") : undefined}
+    />
   </div>)}</>;
 }
-function ConnectedPage(props: Props & { legacy: (props: Props) => ReactNode; onLegacyFallback?: () => void; page: Page; manager: string; active: boolean; push: (p: UIPush, legacy?: boolean) => void; pop: () => void; back?: string }) {
+function ConnectedPage(props: Props & {
+  legacy: (props: Props) => ReactNode;
+  onLegacyFallback?: () => void;
+  readRememberedState?: (manager: string) => string | undefined;
+  page: Page;
+  manager: string;
+  active: boolean;
+  push: (p: UIPush, legacy?: boolean) => void;
+  pop: () => void;
+  back?: string;
+}) {
   const [adapter, setAdapter] = useState<AppUIStreamPage>();
   const [fallback, setFallback] = useState(!!props.page.legacy);
+  const [initialRemembered] = useState(() => (!props.page.state ? (props.rememberedState ?? props.readRememberedState?.(props.manager)) : undefined));
+  const [dropRemembered, setDropRemembered] = useState(false);
+  const hasSnapshot = useRef(false);
+  const effectiveRemembered = !dropRemembered && !props.page.state ? initialRemembered : undefined;
+  const openState = props.page.state ?? effectiveRemembered ?? "";
   const callbacks = useRef(props); callbacks.current = props;
   const [confirmation, setConfirmation] = useState<{ action: Action; finish: (allow: boolean) => void }>();
   const confirmationRef = useRef(confirmation); confirmationRef.current = confirmation;
@@ -99,7 +132,7 @@ function ConnectedPage(props: Props & { legacy: (props: Props) => ReactNode; onL
     if (props.page.legacy) return;
     setFallback(false);
     const page = appUIStreamPage({
-      identity, state: props.page.state ?? "",
+      identity, state: openState,
       context: {
         ...uiContext(props.context),
         // Electron uses the web renderer for protocol 1. HTTP dashboards have a separate desktop context.
@@ -124,12 +157,23 @@ function ConnectedPage(props: Props & { legacy: (props: Props) => ReactNode; onL
         if (result.push) callbacks.current.push(result.push);
         if (result.pop) callbacks.current.pop();
       },
-      (error, legacy) => { if (legacy) setFallback(true); else toast(t("settings-extensionview.action_failed", { error: error.message }), "error"); });
+      (error, legacy) => {
+        if (legacy) { setFallback(true); return; }
+        if (effectiveRemembered && !hasSnapshot.current) {
+          callbacks.current.onRememberedStateFailed?.(props.manager);
+          setDropRemembered(true);
+          return;
+        }
+        toast(t("settings-extensionview.action_failed", { error: error.message }), "error");
+      });
+    const offSnapshot = page.session.subscribe(() => {
+      if (page.session.getState().display) hasSnapshot.current = true;
+    });
     setAdapter(page);
-    return () => { confirmationRef.current?.finish(false); page.dispose(); };
+    return () => { offSnapshot(); confirmationRef.current?.finish(false); page.dispose(); };
     // The page's captured context and manager remain part of its authenticated navigation partition.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [identity, props.manager, contextKey]);
+  }, [identity, props.manager, contextKey, openState]);
   const revision = useRef(props.revision);
   useEffect(() => {
     if (revision.current === props.revision) return;
@@ -148,7 +192,7 @@ function ConnectedPage(props: Props & { legacy: (props: Props) => ReactNode; onL
   const fail = useCallback(() => setFallback(true), []);
   const error = useCallback((e: unknown) => toast(t("settings-extensionview.action_failed", { error: e instanceof Error ? e.message : String(e) }), "error"), []);
   const jump = useCallback((action: { push?: UIPush }) => { if (action.push) callbacks.current.push(action.push); }, []);
-  const legacy = props.legacy({ ...props, onDepth: undefined, ui: props.page.ui, state: props.page.state, title: props.page.title,
+  const legacy = props.legacy({ ...props, onDepth: undefined, ui: props.page.ui, state: props.page.state, rememberedState: effectiveRemembered, title: props.page.title,
     active: props.active, history: false, navigation: { push: (p) => callbacks.current.push(p, true), pop: props.pop } });
   return <>
     {props.back && <Button tone="quiet" icon="chevronLeft" onClick={props.pop}>{props.back}</Button>}
