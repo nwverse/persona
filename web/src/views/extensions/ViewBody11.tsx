@@ -173,7 +173,7 @@ function SceneView({ item, camera, interactive, busy, onPress, canPress, onCamer
         {placedPins.map(({ pin, at }) => {
           const color = pinColor(pin);
           const glyph = glyphOf(pin.icon, ROW_ICON);
-          const action = interactive ? pin.action : undefined;
+          const action = interactive ? (pin.action as UIAction | undefined) : undefined;
           const label = [pin.label, pin.state].filter(Boolean).join(t("extensions-viewbody.read_sep"));
           const content = <>
             {busy === action?.id ? <Spinner size={12} /> : glyph ? <Icon name={glyph} size={13} style={color ? { color } : undefined} /> : <span aria-hidden="true" className="size-1.5 rounded-full" style={{ background: color ?? "var(--ink-3)" }} />}

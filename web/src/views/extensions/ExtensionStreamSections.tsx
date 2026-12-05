@@ -2,7 +2,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore, type ReactNode } from "react";
 import type { Action, UIStreamEvent, UIStreamSnapshot, UIStreamValue } from "../../lib/extension-wire";
 import { ExtensionUIStreamSession, nativeStreamGap, nativeStreamSlots, same, streamPageKey, type StreamPageIdentity } from "../../lib/extension-ui-stream";
-import { fieldValues, type UIAction, type UIActionResult } from "../../lib/extension-ui";
+import { fieldValues, type UIAction, type UIActionResult, type UIItem } from "../../lib/extension-ui";
 import { INERT, ViewSections, type ViewHandlers } from "./ViewBody";
 import { scopeLocal, useNativeState, type NativeLocal } from "./native-state";
 import { nativeRenderGap, streamItemRenderer, type NativeMedia, type NativeNavigation, type DisplayedNativeAction } from "./NativeStreamItems";
@@ -74,7 +74,7 @@ function AvailableSections(props: ExtensionStreamSectionsProps & { session: Exte
     const before = state.snapshot;
     const defaults = new Map<string, string>();
     for (const section of before?.view.sections ?? []) for (const item of section.items) {
-      if (item.type === "field" || item.type === "segmented") defaults.set(item.key!, item.type === "field" && item.kind === "multichoice" ? item.value ?? "[]" : fieldValues({ sections: [{ items: [{ ...item, name: "value" }] }] }).value);
+      if (item.type === "field" || item.type === "segmented") defaults.set(item.key!, item.type === "field" && item.kind === "multichoice" ? item.value ?? "[]" : fieldValues({ sections: [{ items: [{ ...(item as unknown as UIItem), name: "value" }] }] }).value);
     }
     const initialValue = (item: { type: string; name: string; key?: string; value?: string }) => item.type === "composer" ? item.value ?? "" : defaults.get(item.key!) ?? "";
     const slots = before ? nativeStreamSlots(before) : [];
@@ -96,7 +96,10 @@ function AvailableSections(props: ExtensionStreamSectionsProps & { session: Exte
         // Freeze carried fields BEFORE asking for confirmation, never collect a newer draft after awaiting it.
         // Native SDK callbacks receive a string-value record, including an empty record for a
         // plain press. Protocol scalar/null values remain available only to explicit adapters.
-        const value: UIStreamValue = Object.freeze({ ...fields, ...extra, ...registered.action.values });
+        const actionValues = Object.fromEntries(
+          Object.entries(registered.action.values ?? {}).filter((e): e is [string, string] => typeof e[1] === "string"),
+        );
+        const value: UIStreamValue = Object.freeze({ ...fields, ...extra, ...actionValues });
         const secretNames = before.view.sections.flatMap((s) => s.items).filter((it) => it.type === "field" && it.kind === "secret").map((it) => (it as { name: string }).name);
         if (value && typeof value === "object" && secretNames.some((name) => Object.prototype.hasOwnProperty.call(value, name))) throw new Error("Secret action values forbidden");
         const displayed = Object.freeze({ session: before.session, epoch: before.epoch, version: before.version, key, action: action.id });
@@ -108,7 +111,7 @@ function AvailableSections(props: ExtensionStreamSectionsProps & { session: Exte
           finally { if (session.getState().snapshot?.root_key === before.root_key) local.set("confirming", false); }
           if (session.getState().snapshot !== before) throw new Error("Displayed version changed during confirmation");
         }
-        if (registered.action.push) { navigate?.(registered.action, displayed); return null; }
+        if (registered.action.push) { navigate?.(registered.action as unknown as UIAction, displayed); return null; }
         return await session.eventDisplayed(before, key, action.id, registered.event, value);
       } catch (error) { onError?.(error); return null; }
     };
