@@ -71,14 +71,41 @@ struct InteractiveAssistantViewCard: View {
             }
         )
     }
+    /// True when the card hosts a single seamless HTML component with no outer chrome (sub-page, reply record, or retry),
+    /// allowing `AssistantHTMLCard` to own a single borderless surface without nested padding.
+    nonisolated static func usesBareHTMLSurface(
+        view: ExtensionView,
+        intelligentUIV1: Bool,
+        density: VisualAnswersDensity,
+        onSubPage: Bool,
+        hasRecord: Bool,
+        hasAttempt: Bool
+    ) -> Bool {
+        guard intelligentUIV1, !onSubPage, !hasRecord, !hasAttempt, density != .textOnly else { return false }
+        let items = view.sections.flatMap(\.items)
+        guard items.count == 1, case .html = items[0] else { return false }
+        return true
+    }
+
+    private var isStandaloneSeamlessHTML: Bool {
+        Self.usesBareHTMLSurface(
+            view: model.view,
+            intelligentUIV1: app.intelligentUIV1Enabled,
+            density: app.visualAnswersDensity,
+            onSubPage: model.page != nil,
+            hasRecord: model.record != nil,
+            hasAttempt: model.attempt != nil
+        )
+    }
     var body: some View {
         let supported = AssistantRichMarkdown.supports(model.root)
         let density = app.visualAnswersDensity
         let textOnly = density == .textOnly
-        let compactCollapsed = density == .compact && hasRichVisuals && !compactExpanded
+        let standaloneHTML = supported && isStandaloneSeamlessHTML
+        let compactCollapsed = !standaloneHTML && density == .compact && hasRichVisuals && !compactExpanded
         let useEditorialV35 = app.intelligentUIV1Enabled || hasRichVisuals || model.root.model != nil
         VStack(alignment: .leading, spacing: useEditorialV35 ? EditorialV35.sectionGap : Theme.Space.m) {
-            if let title = model.view.title, !title.isEmpty {
+            if !standaloneHTML, let title = model.view.title, !title.isEmpty {
                 HStack(spacing: Theme.Space.s) {
                     if model.page != nil {
                         Button { model.back() } label: { ThemedIcon(Theme.Icon.back) }
@@ -165,7 +192,7 @@ struct InteractiveAssistantViewCard: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .modifier(AssistantCardSurface(editorial: useEditorialV35))
+        .modifier(AssistantCardSurface(editorial: useEditorialV35, bare: standaloneHTML))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("assistant-view-card")
         .accessibilityValue(model.pending != nil ? String(localized: "Waiting for confirmation") : model.record != nil ? String(localized: "Selected [Interactive Assistant View Card 3f4ebc]") : String(localized: "Ready [Interactive Assistant View Card 1ee890]"))
@@ -260,9 +287,12 @@ struct InteractiveAssistantViewCard: View {
 
 private struct AssistantCardSurface: ViewModifier {
     var editorial: Bool
+    var bare = false
 
     func body(content: Content) -> some View {
-        if editorial {
+        if bare {
+            content
+        } else if editorial {
             content.editorialCard()
         } else {
             content.card(padding: Theme.Space.m)

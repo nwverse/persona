@@ -10,6 +10,9 @@ struct AssistantRichMarkdown: View {
     var itemID: String
     var memo: AssistantRowText
     var memoKey: String
+    /// When true (boxed assistant layout), box prose segments individually so inline rich cards sit directly
+    /// on the chat page surface at full width without double-card nesting.
+    var boxed = false
     @Environment(\.assistantCardConversation) private var conversation
     @Environment(AppModel.self) private var app
 
@@ -25,14 +28,18 @@ struct AssistantRichMarkdown: View {
         let parts = pieces
         if conversation == nil || parts.isEmpty {
             LinkedMarkdown(plain: memo.markdown, paths: memo.paths, key: memoKey)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .chatBoxed(Theme.ChatBox.persona, on: boxed)
         } else {
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
                 ForEach(parts) { part in
                     if let block = part.block, let conversation {
                         card(block, conversation: conversation)
-                    } else if let markdown = part.markdown, !markdown.isEmpty {
+                    } else if let markdown = part.markdown?.trimmingCharacters(in: .whitespacesAndNewlines), !markdown.isEmpty {
                         let source = Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyBreaks.apply(markdown)))))
                         LinkedMarkdown(plain: MarkdownContent(source), paths: PathMarkdown(source), key: memoKey + "/" + part.id)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .chatBoxed(Theme.ChatBox.persona, on: boxed)
                     }
                 }
             }
