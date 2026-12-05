@@ -432,7 +432,9 @@ func SupersededAt(list []Facts, now time.Time) map[string]bool {
 //     matches on work identity (PR URL, issue number, or normalized title, chaining across work-identity keys only so
 //     unrelated siblings in a multi-task plan are never masked), or
 //  2. a closed, non-cancelled, non-failed-start to-do matches on RelatedKeys (including plan_id) in the closed side.
-func SupersededTargets(list []Facts) map[string][2]string { return SupersededTargetsAt(list, time.Time{}) }
+func SupersededTargets(list []Facts) map[string][2]string {
+	return SupersededTargetsAt(list, time.Time{})
+}
 
 // SupersededTargetsAt is SupersededTargets evaluated at now for legacy someday_until expiry.
 func SupersededTargetsAt(list []Facts, now time.Time) map[string][2]string {
