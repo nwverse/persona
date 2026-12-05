@@ -129,7 +129,8 @@ func (t *Triage) sortWindow(loop context.Context, st Store, lease *db.ManagerBac
 	j := judge{model: t.host.PurposeModel(Purpose), lang: t.host.Lang(ctx), spent: &spending{}, limit: &newLimit{left: w.MaxNew}}
 	var report modapi.OwnerUtteranceTriageReport
 	batches := 0
-	publish := func() {
+	// publish shows the caller what the run did so far, and with end how it ended, in one step.
+	publish := func(end func(r *modapi.OwnerUtteranceWindowRun)) {
 		rows := slices.Clone(g.rows)
 		slices.SortFunc(rows, func(a, b modapi.OwnerUtteranceWindowRow) int {
 			return cmp.Or(a.At.Compare(b.At), cmp.Compare(len(a.Line), len(b.Line)), cmp.Compare(a.Line, b.Line))
@@ -139,6 +140,9 @@ func (t *Triage) sortWindow(loop context.Context, st Store, lease *db.ManagerBac
 		win.run.Batches, win.run.Report, win.run.Opened, win.rows = batches, report, slices.Clone(g.opened), rows
 		win.run.Calls, win.run.InputTokens = j.spent.calls, j.spent.usage.InputTokens
 		win.run.CacheReadTokens, win.run.OutputTokens = j.spent.usage.CacheReadInputTokens, j.spent.usage.OutputTokens
+		if end != nil {
+			end(&win.run)
+		}
 	}
 	err := func() error {
 		if _, err := withTimeout(ctx, func(ctx context.Context) (struct{}, error) { return struct{}{}, st.PruneTaskWords(ctx) }); err != nil {
@@ -154,7 +158,7 @@ func (t *Triage) sortWindow(loop context.Context, st Store, lease *db.ManagerBac
 			got, err := sortBatch(ctx, g, j, lines)
 			add(&report, got)
 			batches++
-			publish()
+			publish(nil)
 			if err != nil || j.limit.reached {
 				return err
 			}
@@ -187,10 +191,9 @@ func (t *Triage) sortWindow(loop context.Context, st Store, lease *db.ManagerBac
 		t.host.Logf("assistant: owner words window triage: count what is left: %v", lerr)
 	}
 	report.Left = left
-	publish()
-	t.wmu.Lock()
-	win.run.State, win.run.Detail, win.run.Finished = state, detail, time.Now().UTC()
-	t.wmu.Unlock()
+	publish(func(r *modapi.OwnerUtteranceWindowRun) {
+		r.State, r.Detail, r.Finished = state, detail, time.Now().UTC()
+	})
 }
 
 // windowCursor is where a window run has read to: the last line it read, by (at, id); the zero cursor is the start.

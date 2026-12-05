@@ -144,6 +144,15 @@ func TestHowTheTriageCommandEnds(t *testing.T) {
 	if _, err := runWindow(t, hub); err == nil || !strings.Contains(err.Error(), "HTTP 409: busy") {
 		t.Errorf("a lease busy for too long: %v", err)
 	}
+	gone := hubAnswer{http.StatusBadGateway, `{"error":"the manager is reconnecting"}`}
+	hub = &fakeHub{answers: []hubAnswer{{http.StatusAccepted, runJSON("running", 0, "")}, gone, gone, {http.StatusOK, runJSON("done", 1, "")}}}
+	if out, err := runWindow(t, hub); err != nil || !strings.Contains(out, ": done") {
+		t.Errorf("two failed asks while following: %v\n%s", err, out)
+	}
+	hub = &fakeHub{answers: []hubAnswer{{http.StatusAccepted, runJSON("running", 0, "")}, gone}}
+	if out, err := runWindow(t, hub); err == nil || !strings.Contains(out, "run the same command again") || len(hub.calls) != 7 {
+		t.Errorf("the manager gone for good: %v, %d calls\n%s", err, len(hub.calls), out)
+	}
 	hub = &fakeHub{answers: []hubAnswer{{http.StatusNotFound, `404 page not found`}}}
 	if _, err := runWindow(t, hub); err == nil || !strings.Contains(err.Error(), "task-workspace module on") {
 		t.Errorf("no route: %v", err)

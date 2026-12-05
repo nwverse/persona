@@ -42,12 +42,14 @@ const (
 )
 
 // windowPoll is how often the command asks how the run goes; windowBusyWait how long it waits for a round that holds
-// the triage's lease, asking again every windowBusyPoll.
+// the triage's lease, asking again every windowBusyPoll; windowPollMisses how many failed asks in a row it rides out.
 var (
 	windowPoll     = 5 * time.Second
 	windowBusyWait = 10 * time.Minute
 	windowBusyPoll = 15 * time.Second
 )
+
+const windowPollMisses = 5
 
 // windowAnswer is a window run as the module's route answers it.
 type windowAnswer struct {
@@ -161,16 +163,23 @@ func windowCommand(ctx context.Context, hub Hub, manager string, since, until ti
 }
 
 // followWindow asks how the latest window run goes until it ends, printing a line for each batch it sorts, and
-// answers it as it ended (with its rows when rows is true).
+// answers it as it ended (with its rows when rows is true). It rides out up to windowPollMisses failed asks in a row
+// (the hub restarting, a relay timing out); the run goes on in the manager meanwhile.
 func followWindow(ctx context.Context, hub Hub, manager string, rows bool, stdout io.Writer) (windowAnswer, error) {
-	batches := 0
+	batches, misses := 0, 0
 	for {
 		if err := sleep(ctx, windowPoll); err != nil {
 			fmt.Fprintln(stdout, "stopped following: the window triage goes on in the manager; run the same command again to follow it")
 			return windowAnswer{}, err
 		}
 		run, err := latestWindowRun(ctx, hub, manager, false)
+		if err != nil && misses < windowPollMisses && ctx.Err() == nil {
+			misses++
+			continue
+		}
+		misses = 0
 		if err != nil {
+			fmt.Fprintln(stdout, "stopped following: the window triage may go on in the manager; run the same command again to follow it")
 			return run, err
 		}
 		if run.Batches != batches {
