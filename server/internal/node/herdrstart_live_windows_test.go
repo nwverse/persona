@@ -475,6 +475,47 @@ func TestLiveWindowsHerdrStart(t *testing.T) {
 		})
 	}
 
+	// 8c. Codex, with a first message of several lines, in a PowerShell 5.1 pane. codex-start finds codex on the PATH
+	// herdr gives its panes, which is the account's: a machine whose only codex.exe is the desktop app's stops there.
+	if want("codex") {
+		t.Run("codex", func(t *testing.T) {
+			setShell(t, "")
+			n := newLiveNode(t, mkdir(t, "case8c", ".persona"))
+			cwd := mkdir(t, "case8c", "work")
+			prompt := "This is an automated test of a two-line first message.\nReply with the single word OK and do nothing else."
+			before := log.count()
+			id, _, err := start(t, n, map[string]any{"cwd": cwd, "launcher": "codex", "prompt": prompt})
+			lines := log.sentSince(before)
+			if len(lines) == 0 {
+				t.Fatalf("nothing typed: %v", err)
+			}
+			t.Logf("typed into the PowerShell pane: %s", redact(lines[0]))
+			if !strings.Contains(lines[0], ": & "+powerShellQuote(bash)+" -ic ") {
+				t.Errorf("the Codex start is not the Git Bash handoff")
+			}
+			if err != nil && strings.Contains(err.Error(), "codex-start: codex not found in PATH") {
+				t.Skipf("the handoff ran personad codex-start, which found no codex on the PATH herdr gives its panes")
+			}
+			if err != nil {
+				t.Fatalf("codex start: %v\n%s", err, redact(readTail(c, log.lastPane())))
+			}
+			defer stop(t, n, id)
+			procs := winProcesses(t)
+			found := false
+			for _, p := range procs {
+				if strings.EqualFold(p.Name, "codex.exe") && descendsFromPane(procs, p) {
+					found = true
+					argv, _ := windows.DecomposeCommandLine(p.CommandLine)
+					t.Logf("codex.exe argv: %q (under %s)", redactAll(argv), chain(procs, p))
+				}
+			}
+			if !found {
+				t.Errorf("no codex.exe under the test herdr")
+			}
+			t.Logf("pane after the start:\n%s", redact(readTail(c, log.lastPane())))
+		})
+	}
+
 	// 9. herdr's own restore after its server restarts (#9853), in a pane of each shell herdr can restore into: a Claude
 	// with one finished turn, the resume_argv the node registered for that shell, herdr stopped and started again, a
 	// client attached, and the same conversation going on in the restored pane.
@@ -542,47 +583,6 @@ func TestLiveWindowsHerdrStart(t *testing.T) {
 				t.Errorf("the transcript's first message is %q, want %q", got, first)
 			}
 			t.Logf("restored pane after the second turn:\n%s", redact(readTail(c, pane)))
-		})
-	}
-
-	// 8c. Codex, with a first message of several lines, in a PowerShell 5.1 pane. codex-start finds codex on the PATH
-	// herdr gives its panes, which is the account's: a machine whose only codex.exe is the desktop app's stops there.
-	if want("codex") {
-		t.Run("codex", func(t *testing.T) {
-			setShell(t, "")
-			n := newLiveNode(t, mkdir(t, "case8c", ".persona"))
-			cwd := mkdir(t, "case8c", "work")
-			prompt := "This is an automated test of a two-line first message.\nReply with the single word OK and do nothing else."
-			before := log.count()
-			id, _, err := start(t, n, map[string]any{"cwd": cwd, "launcher": "codex", "prompt": prompt})
-			lines := log.sentSince(before)
-			if len(lines) == 0 {
-				t.Fatalf("nothing typed: %v", err)
-			}
-			t.Logf("typed into the PowerShell pane: %s", redact(lines[0]))
-			if !strings.Contains(lines[0], ": & "+powerShellQuote(bash)+" -ic ") {
-				t.Errorf("the Codex start is not the Git Bash handoff")
-			}
-			if err != nil && strings.Contains(err.Error(), "codex-start: codex not found in PATH") {
-				t.Skipf("the handoff ran personad codex-start, which found no codex on the PATH herdr gives its panes")
-			}
-			if err != nil {
-				t.Fatalf("codex start: %v\n%s", err, redact(readTail(c, log.lastPane())))
-			}
-			defer stop(t, n, id)
-			procs := winProcesses(t)
-			found := false
-			for _, p := range procs {
-				if strings.EqualFold(p.Name, "codex.exe") && descendsFromPane(procs, p) {
-					found = true
-					argv, _ := windows.DecomposeCommandLine(p.CommandLine)
-					t.Logf("codex.exe argv: %q (under %s)", redactAll(argv), chain(procs, p))
-				}
-			}
-			if !found {
-				t.Errorf("no codex.exe under the test herdr")
-			}
-			t.Logf("pane after the start:\n%s", redact(readTail(c, log.lastPane())))
 		})
 	}
 }
