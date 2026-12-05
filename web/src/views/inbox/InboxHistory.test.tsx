@@ -381,7 +381,7 @@ describe("Inbox History tab", () => {
           machine_id: "mac-1",
           session_id: "chat-main",
           tool_name: "todo_complete",
-          questions: [{ header: "Close the storage rollout to-do?" }],
+          questions: [{ header: "Close the storage rollout to-do?", question: "Mark the storage rollout to-do done?" }],
           tool_input: { id: "td_43" },
           created_at: ago(50 * MIN),
         },
@@ -414,8 +414,8 @@ describe("Inbox History tab", () => {
     expect(own.textContent).not.toContain(t("notifications.permission_todo_complete"));
 
     // the row whose details are on show stays marked while the panel is open
-    expect(host.querySelector('[data-notification-row="ix:ix_perm"]')!.dataset.notificationSelected).toBe("true");
-    expect(host.querySelector('[data-notification-row="ix:ix_own"]')!.dataset.notificationSelected).toBeUndefined();
+    expect(host.querySelector<HTMLElement>('[data-notification-row="ix:ix_perm"]')!.dataset.notificationSelected).toBe("true");
+    expect(host.querySelector<HTMLElement>('[data-notification-row="ix:ix_own"]')!.dataset.notificationSelected).toBeUndefined();
 
     const panel = host.querySelector<HTMLElement>("[data-history-details]")!;
     expect(panel.querySelector("[data-history-raw]")?.textContent).toBe('todo_complete\n{\n  "id": "td_42"\n}');
