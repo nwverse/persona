@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -327,9 +326,9 @@ read l4
 	}
 }
 
-// A home whose App's codex cannot list its models offers every effort level and is asked again after each TTL (#9845);
-// a read that works offers its model's own levels.
-func TestCodexAppModelListFailureOffersEveryLevelAndIsAskedAgain(t *testing.T) {
+// A home whose App's codex cannot list its models is asked again after each TTL, but the same failure is logged once
+// (#9845): again only when it changes, or after a read that worked.
+func TestCodexAppModelListFailureIsLoggedOnce(t *testing.T) {
 	home := t.TempDir()
 	defer func(f func(context.Context, string) (map[string]codexModelEfforts, error)) { readCodexAppModels = f }(readCodexAppModels)
 	var mu sync.Mutex
@@ -349,7 +348,8 @@ func TestCodexAppModelListFailureOffersEveryLevelAndIsAskedAgain(t *testing.T) {
 		codexAppModelLists.Unlock()
 	})
 	n := remoteTestNode(t)
-	n.logger = log.New(io.Discard, "", 0)
+	var logs syncBuffer
+	n.logger = log.New(&logs, "", 0)
 	read := func(want int, answering func() (map[string]codexModelEfforts, error)) {
 		t.Helper()
 		mu.Lock()
@@ -373,13 +373,20 @@ func TestCodexAppModelListFailureOffersEveryLevelAndIsAskedAgain(t *testing.T) {
 	failing := func(msg string) func() (map[string]codexModelEfforts, error) {
 		return func() (map[string]codexModelEfforts, error) { return nil, errors.New(msg) }
 	}
+	logged := func() int { return strings.Count(logs.String(), home) } // lines about this home, in whatever words
 	read(1, failing("codex not found in PATH"))
 	read(2, failing("codex not found in PATH"))
 	read(3, failing("codex not found in PATH"))
+	if got := logged(); got != 1 {
+		t.Fatalf("the same failure three times was logged %d times:\n%s", got, logs.String())
+	}
 	if got := n.codexAppEfforts(home, "gpt-x"); !slices.Equal(got, codexEffortLevels) {
 		t.Fatalf("levels while the list fails = %v, want every level %v", got, codexEffortLevels)
 	}
 	read(4, failing("timed out"))
+	if got := logged(); got != 2 {
+		t.Fatalf("a different failure was not logged (%d lines):\n%s", got, logs.String())
+	}
 	read(5, func() (map[string]codexModelEfforts, error) {
 		return map[string]codexModelEfforts{"gpt-x": {levels: []string{"low"}}}, nil
 	})
@@ -387,7 +394,7 @@ func TestCodexAppModelListFailureOffersEveryLevelAndIsAskedAgain(t *testing.T) {
 		t.Fatalf("levels after a read that worked = %v, want [low]", got)
 	}
 	read(6, failing("timed out"))
-	if got := n.codexAppEfforts(home, "gpt-x"); !slices.Equal(got, codexEffortLevels) {
-		t.Fatalf("levels when the list fails again = %v, want every level %v", got, codexEffortLevels)
+	if got := logged(); got != 3 {
+		t.Fatalf("a failure after a read that worked was not logged (%d lines):\n%s", got, logs.String())
 	}
 }

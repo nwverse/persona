@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"os"
@@ -257,12 +256,12 @@ func TestCodexClaimIsNotADaemons(t *testing.T) {
 	}
 }
 
-// A runtime's claim keeps the node from dialling the instance while the instance stays in the inventory; an instance
-// that left is no longer noted; a hello without claims ends the runtime's claims at once, with no keep, and the node
-// attaches the instance again.
-func TestCodexClaimEndsWithAHelloWithoutClaims(t *testing.T) {
+// The node logs when a runtime claims an instance, once while the instance stays in the inventory, and when that claim
+// ends; a hello without claims ends the runtime's claims at once, with no keep.
+func TestCodexClaimIsLoggedAndEndsWithAHelloWithoutClaims(t *testing.T) {
 	n := remoteTestNode(t)
-	n.logger = log.New(io.Discard, "", 0)
+	logs := &syncBuffer{}
+	n.logger = log.New(logs, "", 0)
 	n.runtimes = newRuntimeRegistry()
 	home := t.TempDir()
 	// An endpoint nothing listens on: once the claim ends the node dials it and fails, which is all this test needs.
@@ -274,30 +273,37 @@ func TestCodexClaimEndsWithAHelloWithoutClaims(t *testing.T) {
 	h.hello.Runtime = "codexd"
 	h.mu.Unlock()
 	n.runtimes.setCodexClaims(h, cleanCodexClaims([]runtimeCodexClaim{{Home: home}}))
-	claimedBy := func() (string, bool) {
-		n.codices.mu.Lock()
-		defer n.codices.mu.Unlock()
-		by, noted := n.codices.claimed["daemon"]
-		return by, noted
-	}
+	logged := func() int { return strings.Count(logs.String(), "codexd") } // lines naming the runtime, in whatever words
 	n.attachCodexServers(ctx, []proto.CodexServer{spec})
 	n.attachCodexServers(ctx, []proto.CodexServer{spec})
-	if by, _ := claimedBy(); by != "codexd" || remoteOf(n, "daemon") != nil {
-		t.Fatalf("claimed by %q, dialled %v", by, remoteOf(n, "daemon") != nil)
+	if got := logged(); got != 1 {
+		t.Fatalf("claim logged %d times:\n%s", got, logs)
 	}
-	// The instance leaves the inventory while claimed: it is no longer noted, and is noted again once it is back.
+	if remoteOf(n, "daemon") != nil {
+		t.Fatal("a claimed instance was dialled")
+	}
+	// The instance leaves the inventory while claimed: it is no longer noted, and is logged again once it is back.
 	n.attachCodexServers(ctx, nil)
-	if _, noted := claimedBy(); noted {
+	n.codices.mu.Lock()
+	_, noted := n.codices.claimed["daemon"]
+	n.codices.mu.Unlock()
+	if noted {
 		t.Fatal("an instance that left the inventory is still noted as claimed")
 	}
 	n.attachCodexServers(ctx, []proto.CodexServer{spec})
-	if by, _ := claimedBy(); by != "codexd" || remoteOf(n, "daemon") != nil {
-		t.Fatalf("back in the inventory: claimed by %q, dialled %v", by, remoteOf(n, "daemon") != nil)
+	if got := logged(); got != 2 {
+		t.Fatalf("claim logged %d times, want once more after the instance came back:\n%s", got, logs)
 	}
 	n.runtimes.setCodexClaims(h, nil) // its next hello claims nothing
 	n.attachCodexServers(ctx, []proto.CodexServer{spec})
-	if _, noted := claimedBy(); noted || remoteOf(n, "daemon") == nil {
+	n.codices.mu.Lock()
+	_, noted = n.codices.claimed["daemon"]
+	n.codices.mu.Unlock()
+	if noted || remoteOf(n, "daemon") == nil {
 		t.Fatalf("the claim did not end: noted %v, attached %v", noted, remoteOf(n, "daemon") != nil)
+	}
+	if got := logged(); got != 3 {
+		t.Fatalf("the end of the claim was not logged:\n%s", logs)
 	}
 }
 

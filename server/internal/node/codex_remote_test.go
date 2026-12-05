@@ -794,13 +794,14 @@ func (f *remoteFixture) readCount(thread string) int {
 	return n
 }
 
-// Threads whose thread/read never answers time out on their own: the other threads are still read and listed, a known
-// thread keeps its last copy, and a timed-out thread is not read again at once.
+// Threads whose thread/read never answers time out on their own: the other threads are still read and listed, the
+// refresh writes one log line, a known thread keeps its last copy, and a timed-out thread is not read again at once.
 func TestCodexRemoteSlowReadsTimeOutAlone(t *testing.T) {
 	n := remoteTestNode(t)
+	logs := &syncBuffer{}
 	home := t.TempDir()
 	f, c := connectRemoteFixture(t, n, home, "one", remoteRaw)
-	n.logger = log.New(io.Discard, "", 0)
+	n.logger = log.New(logs, "", 0)
 	c.mu.Lock()
 	c.readWait = time.Second
 	c.mu.Unlock()
@@ -831,6 +832,9 @@ func TestCodexRemoteSlowReadsTimeOutAlone(t *testing.T) {
 	if !kept || listed || len(missing) > 0 {
 		t.Fatalf("known slow kept %v, new slow listed %v, fast threads missing %v", kept, listed, missing)
 	}
+	if lines := strings.Count(logs.String(), "\n"); lines != 1 {
+		t.Fatalf("log = %q, want one summary line", logs.String())
+	}
 	c.mu.Lock()
 	at := c.slow[remoteRaw].at
 	c.mu.Unlock()
@@ -853,6 +857,9 @@ func TestCodexRemoteSlowReadsTimeOutAlone(t *testing.T) {
 	c.mu.Unlock()
 	if !kept {
 		t.Fatal("a known thread waiting after a timeout was dropped")
+	}
+	if lines := strings.Count(logs.String(), "\n"); lines != 1 {
+		t.Fatalf("log = %q, want nothing new while the slow threads wait", logs.String())
 	}
 }
 

@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"errors"
-	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -641,7 +640,8 @@ func TestPersonaClaudeResumeFollowsANewHerdrServer(t *testing.T) {
 // gives the command once the pane's server is a new one that keeps it (an upgrade).
 func TestResumeCommandOnAHerdrThatDropsIt(t *testing.T) {
 	n, f, home := herdrNode(t)
-	n.logger = log.New(io.Discard, "", 0)
+	var logs syncBuffer
+	n.logger = log.New(&logs, "", 0)
 	f.reply("ping", map[string]any{"version": "0.9.1"})
 	launch := n.hosts.Get(host.Herdr).(*herdrHost)
 	spec := claudeLaunch{Launcher: "work_claude", Settings: filepath.Join(personaDir(home), "claude-settings.json")}
@@ -649,6 +649,9 @@ func TestResumeCommandOnAHerdrThatDropsIt(t *testing.T) {
 	n.holdResume(context.Background(), launch, "w1:p3", sidB, spec)
 	if got := f.trace("pane.report_agent_session", "pane.clear_agent_authority", "pane.report_agent"); len(got) != 0 {
 		t.Fatalf("reported to a herdr that drops it: %v", got)
+	}
+	if got := strings.Count(logs.String(), "0.9.1"); got != 1 { // lines naming this herdr, in whatever words
+		t.Fatalf("warned %d times, want once for the server:\n%s", got, logs.String())
 	}
 	n.mu.Lock()
 	server := n.launches["w1:p2"].Server

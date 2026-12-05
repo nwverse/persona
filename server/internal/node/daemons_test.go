@@ -623,6 +623,9 @@ func TestDaemonTokenAndSubprotocolAreRequired(t *testing.T) {
 	if daemonConn(rh, "acme") != nil {
 		t.Fatal("connected with a wrong token")
 	}
+	if n := strings.Count(logs.String(), "refused the token"); n != 1 {
+		t.Fatalf("the same failure logged %d times", n)
+	}
 
 	d.mu.Lock()
 	d.subproto = "" // a WebSocket endpoint that does not speak the protocol

@@ -375,6 +375,32 @@ func TestLsofListenersWithAGonePid(t *testing.T) {
 	}
 }
 
+// A scan that keeps failing logs once, and once more when scans work again (#541: a line every 4 seconds).
+func TestScanPortsLogsAFailureOnce(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("on Linux the scan reads /proc and has no command to fail")
+	}
+	var logs strings.Builder
+	h := &procHost{bareHost: bareHost{kind: host.Herdr}, pids: []int{1 << 30, os.Getpid()}}
+	n := &Node{hosts: host.NewRegistry(h), agents: map[string]host.Agent{"s1": {Agent: "claude", PaneID: "w1:p1"}},
+		logger: log.New(&logs, "", 0)}
+	ctx := context.Background()
+	path := os.Getenv("PATH")
+	t.Setenv("PATH", t.TempDir()) // no ps, no lsof
+	for range 3 {
+		n.scanPorts(ctx, false)
+	}
+	if got := strings.Count(logs.String(), "\n"); got != 1 {
+		t.Fatalf("3 failed scans logged %d lines:\n%s", got, logs.String())
+	}
+	t.Setenv("PATH", path)
+	n.scanPorts(ctx, false)
+	n.scanPorts(ctx, false)
+	if lines := strings.Split(strings.TrimSpace(logs.String()), "\n"); len(lines) != 2 || lines[1] != "ports: scanning again" {
+		t.Fatalf("after recovering:\n%s", logs.String())
+	}
+}
+
 // On macOS a kicked scan lists the sockets only while a process the agents own is new (#21939): the sweep always
 // lists, a kick lists for portQuiet after a new process (a dev server about to listen) and once the last listing is
 // portSweep old, and otherwise the last listing does, minus the processes that exited.
