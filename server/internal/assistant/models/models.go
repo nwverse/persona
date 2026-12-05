@@ -155,19 +155,26 @@ func (c *Component) UnlockModels() { c.models.Mu.Unlock() }
 // SetModelsSecret is the key the models seal launcher keys and derive channel key fingerprints with (secret.key).
 func (c *Component) SetModelsSecret(k *secretkey.Box) { c.models.secret = k }
 
-// SettingsView is what the models read of the assistant's settings (the root's Settings, in effect): the root fills it
-// (modelSettings).
+// SettingsView is what the models read of the assistant's settings (the root's Settings, in effect): the root builds it
+// with NewSettingsView (modelSettings). Its fields are the models' own to read.
 type SettingsView struct {
-	// MachineID is the assistant's own computer.
-	MachineID string
-	// Main is the main conversation, and MainRouteMachine the computer it runs on.
-	Main, MainRouteMachine string
-	// Launcher is the main chat's launcher.
-	Launcher string
-	// DefaultPermissionMode is new conversations' permission mode ("": the built-in default).
-	DefaultPermissionMode string
-	// LimitFallbacks are the launchers a usage limit falls back to, as saved (cleanLimitFallbacks cleans them).
-	LimitFallbacks []string
+	// machineID is the assistant's own computer.
+	machineID string
+	// main is the main conversation, and mainRouteMachine the computer it runs on.
+	main, mainRouteMachine string
+	// launcher is the main chat's launcher.
+	launcher string
+	// defaultPermissionMode is new conversations' permission mode ("": the built-in default).
+	defaultPermissionMode string
+	// limitFallbacks are the launchers a usage limit falls back to, as saved (CleanLimitFallbacks cleans them).
+	limitFallbacks []string
+}
+
+// NewSettingsView is the settings the models read: the assistant's own computer, the main conversation and the
+// computer it runs on, the main chat's launcher, new conversations' permission mode and the usage-limit fallbacks.
+func NewSettingsView(machineID, main, mainRouteMachine, launcher, defaultPermissionMode string, limitFallbacks []string) SettingsView {
+	return SettingsView{machineID: machineID, main: main, mainRouteMachine: mainRouteMachine, launcher: launcher,
+		defaultPermissionMode: defaultPermissionMode, limitFallbacks: limitFallbacks}
 }
 
 // The purposes the rest of the assistant runs its models under, declared with the list that names them.
@@ -450,7 +457,7 @@ func (c *Component) ModelPurposeDef(ctx context.Context, id string) (ModelPurpos
 			p = p.Localized(l)
 			p.CategoryID = ModelCategoryID(id)
 			if p.Kind == "launcher" && p.ID != "agent.new" {
-				p.MachineID = c.host.Settings(ctx).MachineID
+				p.MachineID = c.host.Settings(ctx).machineID
 			}
 			if p.ID == "inbox.agent" {
 				h := c.host.Hello(ctx)
@@ -471,7 +478,7 @@ func (c *Component) ModelPurposeDef(ctx context.Context, id string) (ModelPurpos
 				// A task's own conversation starts on the assistant's machine (schedule.go runTask), so its override
 				// is held to that machine's launchers. A conversation it came from keeps its own launcher and does not
 				// use this purpose.
-				machine := cmp.Or(t.ExecutionMachineID, c.host.Settings(ctx).MachineID, t.MachineID)
+				machine := cmp.Or(t.ExecutionMachineID, c.host.Settings(ctx).machineID, t.MachineID)
 				return ModelPurpose{ID: id, CategoryID: "assistant", Name: t.Label, Group: Mc(l, "group_assistant"), Kind: "launcher", Parent: "assistant", MachineID: machine}, nil
 			}
 		}

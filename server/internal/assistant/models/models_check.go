@@ -45,7 +45,7 @@ func (c *Component) CheckModelProvider(ctx context.Context, provider ModelProvid
 		return "", proto.LauncherCheck{}, i18n.Err("external-adapter.scope_required")
 	}
 	if _, ok := c.host.Device(ctx, machine); !ok {
-		machine = c.host.Settings(ctx).MachineID
+		machine = c.host.Settings(ctx).machineID
 	}
 	if _, ok := c.host.Device(ctx, machine); !ok {
 		return "", proto.LauncherCheck{}, errNoLauncherCheckMachine

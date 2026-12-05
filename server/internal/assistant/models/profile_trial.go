@@ -189,7 +189,7 @@ func (s *Component) ModelProfileCandidates(ctx context.Context, id string) (Mode
 	tiersCopy := maps.Clone(ps.Profiles[idx].Tiers)
 	now := time.Now().UTC()
 	accounts := s.UsageAccounts(ctx)
-	machine := s.host.Settings(ctx).MachineID
+	machine := s.host.Settings(ctx).machineID
 	view := ModelProfileCandidatesView{
 		Days:  candidateStatsDays,
 		Tiers: make(map[string][]modelCandidateStatus, len(tiersCopy)),

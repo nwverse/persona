@@ -47,7 +47,7 @@ func (c *Component) ModelPurpose(ctx context.Context, id string, providers []Mod
 		p.Candidates = c.purposeCandidates(ctx, p.ID, r.Candidates, p.Effective)
 	}
 	if p.Kind == "api" {
-		p.MachineID = c.host.Settings(ctx).MachineID // where a launcher picked for it runs (models_run.go)
+		p.MachineID = c.host.Settings(ctx).machineID // where a launcher picked for it runs (models_run.go)
 	}
 	stored := c.StoredLaunchers(ctx)
 	var roomHere []assistantwire.ConfiguredLauncher // the assistant's computer's launchers as last seen: what each runs there
@@ -354,7 +354,7 @@ func (c *Component) ModelConfigRoutes() {
 		apierr.WriteJSON(w, map[string]any{
 			"purposes":                purposes,
 			"providers":               providers,
-			"default_permission_mode": c.host.Settings(ctx).DefaultPermissionMode,
+			"default_permission_mode": c.host.Settings(ctx).defaultPermissionMode,
 		})
 	})
 	detail := func(ctx context.Context, w http.ResponseWriter, r *http.Request) {
@@ -371,7 +371,7 @@ func (c *Component) ModelConfigRoutes() {
 		apierr.WriteJSON(w, map[string]any{
 			"purpose":                 p,
 			"providers":               providers,
-			"default_permission_mode": c.host.Settings(ctx).DefaultPermissionMode,
+			"default_permission_mode": c.host.Settings(ctx).defaultPermissionMode,
 		})
 	}
 	c.host.Handle("GET /api/v1/model-config/purposes/{id}", func(w http.ResponseWriter, r *http.Request) {

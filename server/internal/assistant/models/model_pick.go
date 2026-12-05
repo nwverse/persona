@@ -219,7 +219,7 @@ func (c *Component) evictModelPicks(ctx context.Context, picks map[string]ModelP
 	if len(picks) <= MaxModelPicks {
 		return
 	}
-	main := c.host.Settings(ctx).Main
+	main := c.host.Settings(ctx).main
 	for len(picks) > MaxModelPicks {
 		oldest := ""
 		for id, p := range picks {
@@ -444,8 +444,8 @@ func (c *Component) PickModel(ctx context.Context, sid, machine string, in proto
 // KeepsPickOn: sid on machine is a conversation that may keep a pick: the main one on its route machine, or any other
 // assistant conversation the computer has.
 func (s *Component) KeepsPickOn(ctx context.Context, sid, machine string) bool {
-	if cfg := s.host.Settings(ctx); cfg.Main != "" && cfg.Main == sid {
-		return cfg.MainRouteMachine == machine
+	if cfg := s.host.Settings(ctx); cfg.main != "" && cfg.main == sid {
+		return cfg.mainRouteMachine == machine
 	}
 	c, ok := s.host.Session(ctx, machine, sid)
 	return ok && c.Assistant

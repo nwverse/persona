@@ -55,8 +55,7 @@ const settingsFresh = 5 * time.Second
 // modelSettings are the settings in effect as the models read them (settingsView).
 func (s *Service) modelSettings(ctx context.Context) models.SettingsView {
 	v := s.settings(ctx)
-	return models.SettingsView{MachineID: v.MachineID, Main: v.Main, MainRouteMachine: v.mainRouteMachine(), Launcher: v.Launcher,
-		DefaultPermissionMode: v.DefaultPermissionMode, LimitFallbacks: v.LimitFallbacks}
+	return models.NewSettingsView(v.MachineID, v.Main, v.mainRouteMachine(), v.Launcher, v.DefaultPermissionMode, v.LimitFallbacks)
 }
 
 // savedLauncher is the main chat's launcher as saved ("": none); false while the settings cannot be read.

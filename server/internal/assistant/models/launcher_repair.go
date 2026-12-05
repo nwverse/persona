@@ -114,7 +114,7 @@ func (c *Component) RepairMachine(ctx context.Context, d assistantwire.Device, c
 func (c *Component) StartRepairAgent(ctx context.Context, broken assistantwire.Device, left []LauncherHealth, cfg HealthConfig) error {
 	where := cfg.Repair.Machine
 	if where == "" {
-		where = c.host.Settings(ctx).MachineID
+		where = c.host.Settings(ctx).machineID
 	}
 	am, ok := c.host.MachineByName(ctx, where)
 	if !ok || !am.Reachable {

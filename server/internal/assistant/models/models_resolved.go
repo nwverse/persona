@@ -403,7 +403,7 @@ func (c *Component) pickOnlineMachineForProvider(ctx context.Context, eff *Model
 	if len(online) == 0 {
 		return ""
 	}
-	preferred := c.host.Settings(ctx).MachineID
+	preferred := c.host.Settings(ctx).machineID
 	if eff != nil && len(eff.Machines) > 0 {
 		if preferred != "" && slices.Contains(eff.Machines, preferred) && slices.Contains(online, preferred) {
 			return preferred
@@ -779,7 +779,7 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 				BrokenParentName: brokenParentName,
 			}
 		}
-		if globalMode := s.host.Settings(ctx).DefaultPermissionMode; globalMode != "" {
+		if globalMode := s.host.Settings(ctx).defaultPermissionMode; globalMode != "" {
 			if PermissionModeSupportedForPurpose(p.ID, agent, listed, globalMode) {
 				return resolvedPermission{
 					Mode:             globalMode,
@@ -987,7 +987,7 @@ func (c *Component) ResolveConcreteModelAndEffort(ctx context.Context, effective
 	if !isManaged {
 		agent = cmp.Or(agent, InferAgentFromLauncherName(name))
 	}
-	machine := c.host.Settings(ctx).MachineID
+	machine := c.host.Settings(ctx).machineID
 	if machine == "" {
 		for _, d := range c.host.Devices(ctx) {
 			if d.Online {

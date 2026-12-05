@@ -814,11 +814,11 @@ func (c *Component) resolveHealthyPurposeFallback(ctx context.Context, purpose s
 	}
 
 	settings := c.host.Settings(ctx)
-	for _, name := range CleanLimitFallbacks(settings.LimitFallbacks) {
+	for _, name := range CleanLimitFallbacks(settings.limitFallbacks) {
 		candidates = append(candidates, assistantwire.ModelBinding{Provider: LauncherProvider(name)})
 	}
 	if primaryName, ok := strings.CutPrefix(primary.Provider, "launcher."); ok && primaryName != "" {
-		if rec, exists := c.host.Hello(ctx).Models.LauncherRecovery[settings.MachineID]; exists {
+		if rec, exists := c.host.Hello(ctx).Models.LauncherRecovery[settings.machineID]; exists {
 			for _, name := range rec.Fallbacks[primaryName] {
 				if name = strings.TrimSpace(name); name != "" {
 					candidates = append(candidates, assistantwire.ModelBinding{Provider: LauncherProvider(name)})
@@ -866,7 +866,7 @@ func (c *Component) resolveHealthyPurposeFallback(ctx context.Context, purpose s
 			continue
 		}
 		if isLauncher && launcherName != "" {
-			machine := cmp.Or(cfg.ViaMachine, settings.MachineID)
+			machine := cmp.Or(cfg.ViaMachine, settings.machineID)
 			if machine != "" {
 				if h, found := c.LauncherHealth(ctx, machine, launcherName); found && h.Unusable() {
 					continue

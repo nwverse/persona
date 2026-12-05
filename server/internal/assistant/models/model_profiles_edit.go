@@ -341,7 +341,7 @@ func (s *Component) checkProfilePermissionModes(ctx context.Context, p ModelProf
 		}
 		machine := ""
 		if id == "assistant" {
-			machine = s.host.Settings(ctx).MachineID
+			machine = s.host.Settings(ctx).machineID
 		}
 		agent, listed := s.launcherPermissionModeDetails(ctx, machine, name, nil)
 		if !PermissionModeSupportedForPurpose(id, agent, listed, b.PermissionMode) {
