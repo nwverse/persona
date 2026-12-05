@@ -163,9 +163,7 @@ func (s *Service) startRepairAgent(ctx context.Context, broken Device, left []La
 	params := map[string]any{"cwd": cwd, "prompt": prompt, "tab_name": "launcher-repair", "permission_mode": cfg.repair.Permission}
 	sctx, cancel := context.WithTimeout(ctx, taskStartTimeout)
 	defer cancel()
-	memo := &requestDeviceMemo{reply: devicesListReply{Devices: []Device{am}}}
-	memo.once.Do(func() {})
-	resolved, _, err := s.resolveLaunch(context.WithValue(sctx, requestDeviceMemoKey{}, memo), launchResolveReq{
+	resolved, _, err := s.resolveLaunch(withRequestDevices(sctx, am), launchResolveReq{
 		Draft: assistantwire.LaunchDraftInput{
 			Machine: am.ID, Workdir: cwd, Launcher: launcher, LegacyPermissionMode: cfg.repair.Permission,
 		},
@@ -175,7 +173,7 @@ func (s *Service) startRepairAgent(ctx context.Context, broken Device, left []La
 	if err != nil {
 		return err
 	}
-	started, err := s.startResolved(sctx, resolved, params, launchCustodyMeta{Origin: "launcher_repair"})
+	started, err := s.startResolvedFrom(sctx, resolved, params, "launcher_repair")
 	if err != nil {
 		s.recordStartFailure(ctx, am.ID, launcher, err)
 		return err

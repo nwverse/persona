@@ -1,9 +1,14 @@
 package assistant
 
 import (
+	"cmp"
+	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -37,4 +42,87 @@ func checkHostLauncher(params map[string]any, fit startAgent) error {
 // companion is connected there now; the start then goes to the computer's default host without the host.
 func companionAway(err error, chosen bool) bool {
 	return chosen && refusedWith(err, proto.CodeAgyCompanionOffline)
+}
+
+type launchCustodyMeta struct {
+	ParentKind, ParentMachine, ParentSession, Origin, A2ATaskID, TodoID string
+}
+
+func (s *Service) startResolved(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, custody launchCustodyMeta) (proto.Session, error) {
+	s.applyResolvedToParams(ctx, r, params)
+	mid, companion := string(r.Machine), r.Host == "companion"
+	if r.Runtime == "agy" && params["host"] == nil && s.hasAgyCompanion(ctx, mid) {
+		params["host"], companion = proto.HostAgy, true
+	}
+	var res struct {
+		Session proto.Session `json:"session"`
+	}
+	err := s.call(ctx, mid, DeviceSessionStart, params, &res)
+	if companionAway(err, companion) && params["permission_mode"] != "plan" {
+		delete(params, "host")
+		s.logf("startResolved: Antigravity companion offline on %s; retrying on default host", mid)
+		err = s.call(ctx, mid, DeviceSessionStart, params, &res)
+	}
+	if err == nil && res.Session.SessionID != "" {
+		s.recordCustodyResolvedLaunch(ctx, mid, res.Session.SessionID, r, custody)
+	}
+	return res.Session, err
+}
+
+// startResolvedFrom starts r with params as startResolved does, its custody naming only where the start came from.
+func (s *Service) startResolvedFrom(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, origin string) (proto.Session, error) {
+	return s.startResolved(ctx, r, params, launchCustodyMeta{Origin: origin})
+}
+
+func (s *Service) recordCustodyResolvedLaunch(ctx context.Context, machine, session string, r assistantwire.ResolvedLaunchWire, meta launchCustodyMeta) {
+	if machine == "" || session == "" {
+		return
+	}
+	machine, cp := s.canonical(machine), r
+	s.fleet.subagentsMu.Lock()
+	if s.fleet.subagents == nil {
+		s.fleet.subagents = map[[2]string]subagentLink{}
+	}
+	key := [2]string{machine, session}
+	cur := s.fleet.subagents[key]
+	cur.ResolvedLaunch, cur.Origin, cur.A2ATaskID = &cp, cmp.Or(cur.Origin, meta.Origin), cmp.Or(cur.A2ATaskID, meta.A2ATaskID)
+	if cur.ParentSession == "" && meta.ParentSession != "" {
+		cur.ParentMachine, cur.ParentSession = meta.ParentMachine, meta.ParentSession
+	}
+	s.fleet.subagents[key] = cur
+	s.fleet.subagentsMu.Unlock()
+	raw, err := json.Marshal(r)
+	if meta.ParentSession == "" || err != nil {
+		return
+	}
+	kind := cmp.Or(meta.ParentKind, db.CustodyParentConversation)
+	if meta.ParentKind == "" && meta.ParentMachine != "" {
+		kind = db.CustodyParentAgent
+	}
+	s.noteCustody(ctx, db.CustodyRow{
+		ChildMachine: machine, ChildSession: session, ParentKind: kind, ParentMachine: meta.ParentMachine,
+		ParentSession: meta.ParentSession, Origin: meta.Origin, A2ATaskID: meta.A2ATaskID, TodoID: meta.TodoID, ResolvedLaunch: raw,
+	})
+}
+
+func (s *Service) resolvedLaunchFor(ctx context.Context, machine, session string) (assistantwire.ResolvedLaunchWire, bool) {
+	if machine == "" || session == "" {
+		return assistantwire.ResolvedLaunchWire{}, false
+	}
+	machine = s.canonical(machine)
+	if st, ok := s.store().(custodyStore); ok && st != nil {
+		if row, err := st.Custody(ctx, machine, session); err == nil && row != nil && len(row.ResolvedLaunch) > 0 {
+			var out assistantwire.ResolvedLaunchWire
+			if json.Unmarshal(row.ResolvedLaunch, &out) == nil && out.Runtime != "" {
+				return out, true
+			}
+		}
+	}
+	s.fleet.subagentsMu.RLock()
+	link, ok := s.fleet.subagents[[2]string{machine, session}]
+	s.fleet.subagentsMu.RUnlock()
+	if ok && link.ResolvedLaunch != nil && link.ResolvedLaunch.Runtime != "" {
+		return *link.ResolvedLaunch, true
+	}
+	return assistantwire.ResolvedLaunchWire{}, false
 }

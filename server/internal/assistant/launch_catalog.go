@@ -3,8 +3,6 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -16,11 +14,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/db"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func (d execDecl) launchFacts() (launch.LaunchFacts, bool) {
@@ -153,22 +149,6 @@ type launchResolveReq struct {
 	OutAgent      *startAgent
 
 	SkipModelDefaults, IgnorePresetPermission, AllowUnlistedMachine, AllowUnlistedExplicitLauncher, AllowManagedAgyReadonly, RequireLauncher, LauncherDefaultEffort, SkipPresenceCheck bool
-}
-
-type launchCustodyMeta struct {
-	ParentKind, ParentMachine, ParentSession, Origin, A2ATaskID, TodoID string
-}
-
-func (s *Service) spaceDispatchDefaults(ctx context.Context, space string) assistantwire.LaunchDefaultsInput {
-	if t, ok := s.spaceTrack(ctx, strings.TrimSpace(space)); ok && t.Config.Dispatch != nil {
-		dp := t.Config.Dispatch
-		return assistantwire.LaunchDefaultsInput{
-			Machine: dp.Machine, Pool: dp.Pool, Workdir: dp.Workdir, Host: dp.Host,
-			Runtime: dp.Runtime, Channel: dp.Channel, Launcher: dp.Launcher,
-			Model: dp.Model, Effort: dp.Effort, Speed: dp.Speed, Capability: dp.Capability,
-		}
-	}
-	return assistantwire.LaunchDefaultsInput{}
 }
 
 func (s *Service) modelStartDefaults(ctx context.Context, skipModel bool) assistantwire.LaunchDefaultsInput {
@@ -531,7 +511,7 @@ func (s *Service) resolveLaunch(ctx context.Context, req launchResolveReq) (assi
 	}
 	if strict != "" && targetMachine != "" && !hostRuntime {
 		if scopeErr := s.launcherScopeErr(ctx, targetMachine, strict); scopeErr != nil {
-			placementOf(ctx).hit(targetMachine, "launcher_missing", i18n.Args{"launcher": strict})
+			s.placementHit(ctx, targetMachine, "launcher_missing", i18n.Args{"launcher": strict})
 			return assistantwire.ResolvedLaunchWire{}, pick, scopeErr
 		}
 		if mr, ok := d.machines[targetMachine]; ok && mr.Known && !launcherPresent(mr, strict) {
@@ -542,7 +522,7 @@ func (s *Service) resolveLaunch(ctx context.Context, req launchResolveReq) (assi
 					d.machines[targetMachine] = mr
 				}
 			} else {
-				placementOf(ctx).hit(targetMachine, "launcher_missing", i18n.Args{"launcher": strict})
+				s.placementHit(ctx, targetMachine, "launcher_missing", i18n.Args{"launcher": strict})
 				return assistantwire.ResolvedLaunchWire{}, pick, i18n.Err("assistant-tasks.launcher_not_on_machine", i18n.Args{
 					"machine": targetName, "launcher": strict, "launchers": strings.Join(launcherNamesOn(targetDev, list), ", "),
 				})
@@ -551,7 +531,7 @@ func (s *Service) resolveLaunch(ctx context.Context, req launchResolveReq) (assi
 	} else if defL := cmp.Or(spaceDefs.Launcher, modelDefs.Launcher); defL != "" && targetMachine != "" && !hostRuntime && len(swapNotes) == 0 {
 		if mr, ok := d.machines[targetMachine]; ok && (mr.Known || s.launcherScopeErr(ctx, targetMachine, defL) != nil) &&
 			(!launcherPresent(mr, defL) || s.launcherScopeErr(ctx, targetMachine, defL) != nil) {
-			placementOf(ctx).hit(targetMachine, "launcher_missing", i18n.Args{"launcher": defL})
+			s.placementHit(ctx, targetMachine, "launcher_missing", i18n.Args{"launcher": defL})
 			to := launcherInsteadForFamily(targetDev, list, s.preferredReplacementKind(ctx, targetMachine, defL))
 			spaceDefs, modelDefs = assistantwire.LaunchDefaultsInput{}, assistantwire.LaunchDefaultsInput{Launcher: to}
 			if targetDev.ClaudeVersion != "" && to == "claude" && !slices.Contains(mr.Channels, proto.NativeChannel("claude")) {
@@ -629,168 +609,12 @@ func (s *Service) applyResolvedToParams(ctx context.Context, r assistantwire.Res
 	s.stampBindingFingerprints(ctx, params, b)
 }
 
-func (s *Service) startResolved(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, custody launchCustodyMeta) (proto.Session, error) {
-	s.applyResolvedToParams(ctx, r, params)
-	mid, companion := string(r.Machine), r.Host == "companion"
-	if r.Runtime == "agy" && params["host"] == nil && s.hasAgyCompanion(ctx, mid) {
-		params["host"], companion = proto.HostAgy, true
+// isTerminalLauncherSource reports whether a launcher's provenance represents a terminal pane rather than a runtime
+// or desktop app. Empty is a legacy shell launcher (proto.Launcher).
+func isTerminalLauncherSource(source, agent string) bool {
+	source = compat.Source(source)
+	if source == "persona" && agent == "agy" {
+		return false // managed agy starts on its runtime (node/runtimes_start.go), not a pane
 	}
-	var res struct {
-		Session proto.Session `json:"session"`
-	}
-	err := s.call(ctx, mid, DeviceSessionStart, params, &res)
-	if companionAway(err, companion) && params["permission_mode"] != "plan" {
-		delete(params, "host")
-		s.logf("startResolved: Antigravity companion offline on %s; retrying on default host", mid)
-		err = s.call(ctx, mid, DeviceSessionStart, params, &res)
-	}
-	if err == nil && res.Session.SessionID != "" {
-		s.recordCustodyResolvedLaunch(ctx, mid, res.Session.SessionID, r, custody)
-	}
-	return res.Session, err
-}
-
-func (s *Service) recordCustodyResolvedLaunch(ctx context.Context, machine, session string, r assistantwire.ResolvedLaunchWire, meta launchCustodyMeta) {
-	if machine == "" || session == "" {
-		return
-	}
-	machine, cp := s.canonical(machine), r
-	s.fleet.subagentsMu.Lock()
-	if s.fleet.subagents == nil {
-		s.fleet.subagents = map[[2]string]subagentLink{}
-	}
-	key := [2]string{machine, session}
-	cur := s.fleet.subagents[key]
-	cur.ResolvedLaunch, cur.Origin, cur.A2ATaskID = &cp, cmp.Or(cur.Origin, meta.Origin), cmp.Or(cur.A2ATaskID, meta.A2ATaskID)
-	if cur.ParentSession == "" && meta.ParentSession != "" {
-		cur.ParentMachine, cur.ParentSession = meta.ParentMachine, meta.ParentSession
-	}
-	s.fleet.subagents[key] = cur
-	s.fleet.subagentsMu.Unlock()
-	raw, err := json.Marshal(r)
-	if meta.ParentSession == "" || err != nil {
-		return
-	}
-	kind := cmp.Or(meta.ParentKind, db.CustodyParentConversation)
-	if meta.ParentKind == "" && meta.ParentMachine != "" {
-		kind = db.CustodyParentAgent
-	}
-	s.noteCustody(ctx, db.CustodyRow{
-		ChildMachine: machine, ChildSession: session, ParentKind: kind, ParentMachine: meta.ParentMachine,
-		ParentSession: meta.ParentSession, Origin: meta.Origin, A2ATaskID: meta.A2ATaskID, TodoID: meta.TodoID, ResolvedLaunch: raw,
-	})
-}
-
-func (s *Service) resolvedLaunchFor(ctx context.Context, machine, session string) (assistantwire.ResolvedLaunchWire, bool) {
-	if machine == "" || session == "" {
-		return assistantwire.ResolvedLaunchWire{}, false
-	}
-	machine = s.canonical(machine)
-	if st, ok := s.store().(custodyStore); ok && st != nil {
-		if row, err := st.Custody(ctx, machine, session); err == nil && row != nil && len(row.ResolvedLaunch) > 0 {
-			var out assistantwire.ResolvedLaunchWire
-			if json.Unmarshal(row.ResolvedLaunch, &out) == nil && out.Runtime != "" {
-				return out, true
-			}
-		}
-	}
-	s.fleet.subagentsMu.RLock()
-	link, ok := s.fleet.subagents[[2]string{machine, session}]
-	s.fleet.subagentsMu.RUnlock()
-	if ok && link.ResolvedLaunch != nil && link.ResolvedLaunch.Runtime != "" {
-		return *link.ResolvedLaunch, true
-	}
-	return assistantwire.ResolvedLaunchWire{}, false
-}
-
-func (s *Service) resolveA2ALaunch(ctx context.Context, cfg assistantwire.A2AConfig, caller, to a2aRef, contextID string, launch *a2aLaunch) error {
-	dev, ok := s.machineByName(ctx, to.Machine)
-	if launch == nil || to.Session != "" || contextID != "" || !ok || dev.ID != to.Machine || !s.a2aMachineAllowed(ctx, cfg, to.Machine) || !cfg.LaunchAllowed() {
-		return nil
-	}
-	ceiling, reqPerm, reqCap := "readonly", strings.TrimSpace(launch.PermissionMode), strings.TrimSpace(launch.Capability)
-	if reqPerm != "" {
-		mode, err := s.a2aLaunchPermissionMode(ctx, caller, reqPerm)
-		if err != nil {
-			return err
-		}
-		launch.PermissionMode, reqPerm = mode, mode
-	}
-	if want := cmp.Or(reqCap, reqPerm); want != "" && want != "plan" && want != "readonly" {
-		if _, err := s.a2aLaunchPermissionMode(ctx, caller, want); err == nil {
-			ceiling = "full"
-		}
-	} else if _, err := s.a2aLaunchPermissionMode(ctx, caller, "bypassPermissions"); err == nil {
-		ceiling = "full"
-	} else if _, err := s.a2aLaunchPermissionMode(ctx, caller, "default"); err == nil {
-		ceiling = "workspace"
-	}
-	callerSpace := ""
-	if row, ok := s.a2aSessionRow(ctx, caller); ok {
-		callerSpace = runSpace(row)
-	}
-	resolved, _, err := s.resolveLaunch(ctx, launchResolveReq{
-		Draft: assistantwire.LaunchDraftInput{
-			Machine: to.Machine, Workdir: launch.CWD, Branch: launch.Branch, Preset: launch.Tier,
-			Runtime: launch.Runtime, Channel: launch.Channel, Launcher: launch.Launcher, Model: launch.Model,
-			Effort: launch.Effort, Speed: launch.Speed, Capability: launch.Capability, LegacyPermissionMode: launch.PermissionMode,
-		},
-		DraftFn: launchadapt.DraftFromA2ASend, Space: callerSpace, Target: &dev,
-		IgnorePresetPermission: true, AllowUnlistedExplicitLauncher: true, AllowManagedAgyReadonly: true,
-		Caller: assistantwire.LaunchCallerInput{Ceiling: ceiling, ParentMachine: caller.Machine, ParentSession: caller.Session, Outbound: "allowed"},
-	})
-	if err != nil {
-		var re *rpc.Error
-		if errors.As(err, &re) && re.Code == "readonly_unsupported" {
-			return err
-		}
-		return fmt.Errorf("%w; nothing was started", err)
-	}
-	launch.Resolved = &resolved
-	return nil
-}
-
-func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func(assistantwire.LaunchDraftInput) kitoutcome.Of[launch.LaunchDraft, launch.Fail], keep *tierKeep, target ...*Device) (assistantwire.ResolvedLaunchWire, *tierPick, startAgent, map[string]any, error) {
-	if draftFn == nil {
-		draftFn = launchadapt.DraftFromTaskPlan
-	}
-	space := ""
-	if t.Supervisor != "" && s.settings(ctx).Main != t.Supervisor {
-		space, _ = s.selfSpace(ctx, t.Supervisor)
-	}
-	launcher, model, perm := t.Launcher, t.Model, t.Permission
-	if t.defaulted {
-		launcher = ""
-		if t.callerPick != nil && t.callerPick.model == "" {
-			model = ""
-		}
-	}
-	if t.CallerPermission != nil && !t.preservePermission {
-		perm = *t.CallerPermission
-	}
-	var tgt *Device
-	if len(target) > 0 {
-		tgt = target[0]
-	}
-	var agent startAgent
-	resolved, pick, err := s.resolveLaunch(ctx, launchResolveReq{
-		Draft: assistantwire.LaunchDraftInput{
-			Machine: t.Machine, Pool: t.Pool, Workdir: t.Cwd, Host: t.Host, Preset: t.Tier, Runtime: t.Runtime, Channel: t.Channel,
-			Launcher: launcher, Model: model, Effort: t.Effort, Speed: t.Speed, Capability: t.Capability,
-			LegacyPermissionMode: perm, ReadonlyWork: t.Readonly, Todo: t.TodoID,
-		},
-		DraftFn: draftFn, Space: space, Keep: keep, Target: tgt, SkipModelDefaults: t.LauncherDefaultModel,
-		RequireLauncher: t.Pool != "", OutAgent: &agent,
-		Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
-	})
-	if err != nil {
-		return assistantwire.ResolvedLaunchWire{}, pick, startAgent{}, nil, err
-	}
-	if t.Resolved != nil && !t.Resolved.SameExplicitChoices(resolved) {
-		return assistantwire.ResolvedLaunchWire{}, pick, startAgent{}, nil, errors.New("resolved launch drifted from explicit preflight choices")
-	}
-	cp, params := resolved, map[string]any{}
-	t.Resolved = &cp
-	s.applyResolvedToParams(ctx, resolved, params)
-	return resolved, pick, agent, params, nil
+	return source == "" || source == "zshrc" || source == "path" || source == "persona" || source == "builtin" && agent == "claude"
 }

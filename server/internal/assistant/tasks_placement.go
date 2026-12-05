@@ -11,11 +11,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/assistant/launch"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -1294,4 +1296,49 @@ func (s *Service) taskKeep(ctx context.Context, t *PlanTask) *tierKeep {
 		}
 	}
 	return keep
+}
+
+func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func(assistantwire.LaunchDraftInput) kitoutcome.Of[launch.LaunchDraft, launch.Fail], keep *tierKeep, target ...*Device) (assistantwire.ResolvedLaunchWire, *tierPick, startAgent, map[string]any, error) {
+	if draftFn == nil {
+		draftFn = launchadapt.DraftFromTaskPlan
+	}
+	space := ""
+	if t.Supervisor != "" && s.settings(ctx).Main != t.Supervisor {
+		space, _ = s.selfSpace(ctx, t.Supervisor)
+	}
+	launcher, model, perm := t.Launcher, t.Model, t.Permission
+	if t.defaulted {
+		launcher = ""
+		if t.callerPick != nil && t.callerPick.model == "" {
+			model = ""
+		}
+	}
+	if t.CallerPermission != nil && !t.preservePermission {
+		perm = *t.CallerPermission
+	}
+	var tgt *Device
+	if len(target) > 0 {
+		tgt = target[0]
+	}
+	var agent startAgent
+	resolved, pick, err := s.resolveLaunch(ctx, launchResolveReq{
+		Draft: assistantwire.LaunchDraftInput{
+			Machine: t.Machine, Pool: t.Pool, Workdir: t.Cwd, Host: t.Host, Preset: t.Tier, Runtime: t.Runtime, Channel: t.Channel,
+			Launcher: launcher, Model: model, Effort: t.Effort, Speed: t.Speed, Capability: t.Capability,
+			LegacyPermissionMode: perm, ReadonlyWork: t.Readonly, Todo: t.TodoID,
+		},
+		DraftFn: draftFn, Space: space, Keep: keep, Target: tgt, SkipModelDefaults: t.LauncherDefaultModel,
+		RequireLauncher: t.Pool != "", OutAgent: &agent,
+		Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+	})
+	if err != nil {
+		return assistantwire.ResolvedLaunchWire{}, pick, startAgent{}, nil, err
+	}
+	if t.Resolved != nil && !t.Resolved.SameExplicitChoices(resolved) {
+		return assistantwire.ResolvedLaunchWire{}, pick, startAgent{}, nil, errors.New("resolved launch drifted from explicit preflight choices")
+	}
+	cp, params := resolved, map[string]any{}
+	t.Resolved = &cp
+	s.applyResolvedToParams(ctx, resolved, params)
+	return resolved, pick, agent, params, nil
 }

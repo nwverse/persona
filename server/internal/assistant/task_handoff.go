@@ -16,16 +16,6 @@ func (s *Service) taskHandoff(ctx context.Context, machine string, fit startAgen
 	return prompts.RenderTaskHandoff(s.taskEntry(ctx, machine, fit))
 }
 
-// isTerminalLauncherSource reports whether a launcher's provenance represents a terminal pane rather than a runtime
-// or desktop app. Empty is a legacy shell launcher (proto.Launcher).
-func isTerminalLauncherSource(source, agent string) bool {
-	source = compat.Source(source)
-	if source == "persona" && agent == "agy" {
-		return false // managed agy starts on its runtime (node/runtimes_start.go), not a pane
-	}
-	return source == "" || source == "zshrc" || source == "path" || source == "persona" || source == "builtin" && agent == "claude"
-}
-
 // taskEntry is the verified way the fitted Agent reaches its own Persona tools: the MCP tools, the terminal entry
 // (the node's executable), or none. The handoff note names it, and a task leader's note follows it (#12136).
 func (s *Service) taskEntry(ctx context.Context, machine string, fit startAgent) prompts.TaskHandoff {

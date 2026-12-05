@@ -53,6 +53,14 @@ func withRequestDeviceMemo(ctx context.Context) context.Context {
 	return context.WithValue(withSettingsMemo(ctx), requestDeviceMemoKey{}, &requestDeviceMemo{})
 }
 
+// withRequestDevices is ctx with a request's device memo that already holds devs: what reads the inventory under it
+// asks the hub for no list.
+func withRequestDevices(ctx context.Context, devs ...Device) context.Context {
+	memo := &requestDeviceMemo{reply: devicesListReply{Devices: devs}}
+	memo.once.Do(func() {})
+	return context.WithValue(ctx, requestDeviceMemoKey{}, memo)
+}
+
 // withTaskViewMemo lets a task view share its reads across rows: the hub's inventory, the settings and the
 // launchers' (#22219).
 func withTaskViewMemo(ctx context.Context) context.Context {
