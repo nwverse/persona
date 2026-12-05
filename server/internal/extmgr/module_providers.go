@@ -3,6 +3,7 @@ package extmgr
 import (
 	"context"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/extension"
@@ -35,9 +36,26 @@ func (h *Manager) reportModules() []extwire.ModuleProvider {
 		if !approvedModuleProvider(m, p.Record, h.marketSpec) {
 			continue
 		}
-		out = append(out, extwire.ModuleProvider{ID: extwire.ModuleID(m.ID), On: moduleProviderOn(m, p.Record, h.modules())})
+		out = append(out, extwire.ModuleProvider{ID: extwire.ModuleID(m.ID), On: h.moduleProviderOn(m, p.Record)})
 	}
 	return out
+}
+
+// moduleProviderOn is moduleProviderOn plus the switch of a connector-point contribution: a module whose only
+// contribution is a connector (imessage -> connectors/imessage) has that contribution's switch at the connector's
+// own toggle (extension/contributions.go redirects it there), so turning the Messages connector off reports
+// module.imessage off too. Non-connector contributions keep the stored DisabledContributions rule.
+func (h *Manager) moduleProviderOn(m modapi.ExtensionModule, rec extension.Record) bool {
+	if !moduleProviderOn(m, rec, h.modules()) {
+		return false
+	}
+	for _, c := range m.Contributions {
+		point, id, ok := strings.Cut(c, "/")
+		if ok && point == "connectors" && !h.connectorSwitchShown(id) {
+			return false
+		}
+	}
+	return true
 }
 
 // approvedModuleProvider: rec is the official installation of module m. It is the extension of m's id, a package
