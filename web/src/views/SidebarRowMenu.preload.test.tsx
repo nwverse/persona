@@ -10,7 +10,6 @@ vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
-import { t } from "../i18n";
 import { connect, refresh, reset } from "../lib/store";
 import type { Machine, Session } from "../lib/types";
 const fetched = vi.hoisted(() => ({ count: 0 }));
