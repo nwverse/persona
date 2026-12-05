@@ -13,8 +13,8 @@ import (
 
 // TestSpeechSetupRoundTrip reads every case of spec/fixtures/speech-setup/setup.json (#23457): expected.setup decodes
 // into the generated SpeechSetup with unknown fields refused, marshals back as the same JSON values, and holds to
-// schema/wire/speech-setup.schema.json. The cases pin an offer with steps that asks for a key and turns its extension
-// on first, an offer without steps or secret, and an answer with nothing to offer.
+// schema/wire/speech-setup.schema.json. The cases pin an offer with steps that asks for a key, an offer without steps
+// that asks for nothing, and an answer with nothing to offer.
 func TestSpeechSetupRoundTrip(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("..", "..", "..", "schema", "wire", "speech-setup.schema.json"))
 	if err != nil {
@@ -53,9 +53,9 @@ func TestSpeechSetupRoundTrip(t *testing.T) {
 		switch o := setup.Meetings.Offer; {
 		case o == nil:
 			seenNoOffer = true
-		case o.Secret != "" && o.EnableFirst && len(o.Steps) > 0:
+		case o.AsksKey && o.KeyTitle != "" && o.Note != "" && len(o.Steps) > 0:
 			seenKeyOffer = true
-		case o.Secret == "" && len(o.Steps) == 0:
+		case !o.AsksKey && len(o.Steps) == 0:
 			seenSettingsOffer = true
 		}
 		out, err := json.Marshal(setup)

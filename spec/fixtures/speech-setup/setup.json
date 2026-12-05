@@ -2,7 +2,7 @@
   "version": 1,
   "cases": [
     {
-      "name": "meetings_need_a_key_on_a_switched_off_extension",
+      "name": "meetings_need_a_key",
       "expected": {
         "setup": {
           "meetings": {
@@ -27,12 +27,13 @@
                 },
                 {
                   "title": "Paste it into Persona",
-                  "description": "Paste the key and save, then turn on Use for Meeting Transcription."
+                  "description": "Paste the key and save; meeting transcription turns on with it, and meeting audio then goes to Volcengine as it is recorded."
                 }
               ],
               "action": "Add API Key",
-              "secret": "key",
-              "enable_first": true
+              "asks_key": true,
+              "key_title": "Volcengine API Key",
+              "note": "Meeting audio goes to Volcengine as it is recorded; the hub deletes it once the minutes are written. You can turn it off in Volcengine Speech's settings."
             }
           },
           "calls": {
@@ -51,9 +52,10 @@
               "extension": "volc",
               "name": "Volcengine Speech",
               "title": "Transcribe meetings with Volcengine",
-              "summary": "Volcengine is set up. Turn on Use for Meeting Transcription to use it.",
+              "summary": "Volcengine is set up. Turn it on to transcribe meetings with it.",
               "steps": [],
-              "action": "Turn On"
+              "action": "Turn On",
+              "note": "Meeting audio goes to Volcengine as it is recorded; the hub deletes it once the minutes are written. You can turn it off in Volcengine Speech's settings."
             }
           },
           "calls": {
