@@ -53,7 +53,7 @@ function evidenceLink(raw: string | undefined, todoId: string): DecisionEvidence
   return { href: parsed.href, label, icon, external, route };
 }
 
-export function EvidenceLink({ link, todoId, verification = false, chip = false }: { link?: string; todoId: string; verification?: boolean; /** A filled capsule, as a decision card's meta line draws it (#23243). */ chip?: boolean }) {
+export function EvidenceLink({ link, todoId, verification = false, chip }: { link?: string; todoId: string; verification?: boolean; /** A capsule, as a decision card's meta line draws it (#23243), in the fill that stands out from what it sits on. */ chip?: "field" | "surface" }) {
   const evidence = evidenceLink(link, todoId);
   if (!evidence || (verification && evidence.route?.name === "session")) return null;
   return (
@@ -71,7 +71,7 @@ export function EvidenceLink({ link, todoId, verification = false, chip = false 
         title={evidence.href}
         aria-label={t("assistant-decisionrow.open_link_aria", { label: evidence.label })}
         className={chip
-          ? "touch-hit inline-flex min-w-0 max-w-full items-center gap-1 rounded-full bg-field px-2 py-0.5 text-label font-medium text-ink hover:bg-hover"
+          ? cx("touch-hit inline-flex min-w-0 max-w-full items-center gap-1 rounded-full px-2 py-0.5 text-label font-medium text-ink hover:bg-hover", chip === "field" ? "bg-field" : "bg-surface")
           : "touch-hit inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-control text-label font-medium text-accent-ink hover:underline"}
       >
         <Icon name={evidence.icon} size={12} className="shrink-0" />

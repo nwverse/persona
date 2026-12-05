@@ -237,7 +237,7 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
       )}
       {(ask.link || mark || canExpand) && (
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-          <EvidenceLink link={ask.link} todoId={todo.id} chip />
+          <EvidenceLink link={ask.link} todoId={todo.id} chip={dock ? "field" : "surface"} />
           {mark && (
             <span data-decision-mark={ask.why_owner} className="inline-flex shrink-0 items-center gap-1 rounded-full bg-orange-tint px-2 py-0.5 text-label font-medium text-orange">
               <Icon name={ask.why_owner === "irreversible" ? "warning" : "users"} size={12} className="shrink-0" />
