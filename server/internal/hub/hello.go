@@ -36,6 +36,7 @@ type wsHello struct {
 	PublicURL        string                 `json:"public_url,omitempty"`
 	PushGrading      bool                   `json:"push_grading"`
 	ReadOnly         bool                   `json:"read_only,omitempty"`
+	SandboxOrigin    string                 `json:"sandbox_origin,omitempty"`
 	ServerVersion    string                 `json:"server_version"`
 	TLSPort          int                    `json:"tls_port"`
 	TodoSendState    int                    `json:"todo_send_state"`
@@ -118,12 +119,18 @@ func (h *Hub) hello() wsHello {
 	if u := strings.TrimRight(strings.TrimSpace(h.cfg.PublicURL), "/"); u != "" {
 		out.PublicURL = u
 	}
+	if so := h.sandboxOrigin(); so != "" {
+		out.SandboxOrigin = so
+	}
 	return out
 }
 
 // helloFor returns hello populated with optional read-only session metadata for roleReadOnly connections.
 func (h *Hub) helloFor(who principal) wsHello {
 	out := h.hello()
+	if who.Role == roleFull {
+		out.Features = append(out.Features, featureDevicePrefs)
+	}
 	out.NotifyReplay = ringable(who.ID) && who.Role != roleScoped && who.Role != roleReadOnly && !h.push.routed(who.ID)
 	if who.Role == roleReadOnly {
 		out.ReadOnly = true
