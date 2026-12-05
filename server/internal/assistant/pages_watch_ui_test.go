@@ -503,10 +503,8 @@ func TestWatchManualRefreshLifecycleRateLimitAndTiming(t *testing.T) {
 		t.Fatalf("second tap while checking: %+v", busy)
 	}
 	waitFor(t, "refresh run started", func() bool {
-		s.pages.events.refresh.mu.Lock()
-		defer s.pages.events.refresh.mu.Unlock()
-		e := s.pages.events.refresh.active[p.ID]
-		return e != nil && !e.startAt.IsZero()
+		_, startAt, _, ok := s.pageRefreshOf(p.ID)
+		return ok && !startAt.IsZero()
 	})
 	// Reading lands -> clears "Checking now…" and DB RefreshAskedAt.
 	updated, _, err := database.AddAssistantPageReading(ctx, db.NewAssistantPageReading{
@@ -541,10 +539,8 @@ func TestWatchManualRefreshLifecycleRateLimitAndTiming(t *testing.T) {
 		t.Fatalf("second refresh: %+v", res)
 	}
 	waitFor(t, "second refresh watcher ready", func() bool {
-		s.pages.events.refresh.mu.Lock()
-		defer s.pages.events.refresh.mu.Unlock()
-		e := s.pages.events.refresh.active[p.ID]
-		return e != nil && !e.startAt.IsZero() && e.watching
+		_, startAt, watching, ok := s.pageRefreshOf(p.ID)
+		return ok && !startAt.IsZero() && watching
 	})
 	hub.fakeHub.mu.Lock()
 	hub.fakeHub.onAssistantSend = nil
@@ -585,10 +581,8 @@ func TestWatchManualRefreshLifecycleRateLimitAndTiming(t *testing.T) {
 			t.Fatalf("refresh #%d: %+v", i, res)
 		}
 		waitFor(t, fmt.Sprintf("refresh #%d settled", i), func() bool {
-			s.pages.events.refresh.mu.Lock()
-			defer s.pages.events.refresh.mu.Unlock()
-			e := s.pages.events.refresh.active[p.ID]
-			return e == nil || e.state != refreshStateChecking
+			state, _, _, ok := s.pageRefreshOf(p.ID)
+			return !ok || state != refreshStateChecking
 		})
 	}
 	limited := mustPage(t, s, p.ID, wire.UIRequest{Action: "persona.refresh"})

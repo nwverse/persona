@@ -40,7 +40,7 @@ func TestTimelineImportanceLiveEval(t *testing.T) {
 		API:     apiKind,
 	})
 	s := newServiceOn(t, newFakeHub().withMachine(), &highlightRichStore{memHistoryStore: newMemHistoryStore()})
-	s.timelineImportanceChat = client
+	s.setTimelineImportanceChat(client)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
 	defer cancel()

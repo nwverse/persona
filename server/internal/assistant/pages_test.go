@@ -460,7 +460,7 @@ func TestPageTapDelivery(t *testing.T) {
 		sends[0]["client_msg_id"] != tap.MessageID || sends[0]["interject_background"] != false {
 		t.Fatalf("sent as the owner's message, after the turn under way: %+v", sends)
 	}
-	if s.pages.preempted.Load() != 0 {
+	if s.pagesPreempted() != 0 {
 		t.Fatal("a tap preempted a turn")
 	}
 	footer := func() wire.Component {
@@ -479,10 +479,8 @@ func TestPageTapDelivery(t *testing.T) {
 	waitPending := func(ui string) {
 		t.Helper()
 		waitFor(t, "an invalidation of "+ui, func() bool {
-			s.pages.events.mu.Lock()
-			defer s.pages.events.mu.Unlock()
-			_, waiting := s.pages.events.queue.pending[ui]
-			return waiting || !s.pages.events.queue.last[ui].IsZero()
+			waiting, last := s.pageEventWaiting(ui)
+			return waiting || !last.IsZero()
 		})
 	}
 	waitPending(run.ID)
@@ -1254,9 +1252,7 @@ func TestPageWritesLimitedQuietAndUncounted(t *testing.T) {
 		t.Fatalf("written %d, limited %d", written, limited)
 	}
 	waitFor(t, "the last write told", func() bool {
-		s.pages.events.mu.Lock()
-		defer s.pages.events.mu.Unlock()
-		_, waiting := s.pages.events.queue.pending[id]
+		waiting, _ := s.pageEventWaiting(id)
 		return !waiting
 	})
 	var events int
@@ -1463,7 +1459,7 @@ func TestDashboardsEndToEnd(t *testing.T) {
 	if got := footer(); got.Type != "" {
 		t.Fatalf("the page answered, the line goes: %+v", got)
 	}
-	if s.pages.preempted.Load() != 0 {
+	if s.pagesPreempted() != 0 {
 		t.Fatal("a tap preempted a turn")
 	}
 }

@@ -380,7 +380,7 @@ func TestTimelineImportanceEvalScorerAndPipelineRoundTrip(t *testing.T) {
 
 	f := newFakeHub().withMachine()
 	s := newServiceOn(t, f, &highlightRichStore{memHistoryStore: newMemHistoryStore()})
-	s.timelineImportanceChat = &stubTimelineChatModel{
+	s.setTimelineImportanceChat(&stubTimelineChatModel{
 		fn: func(_ int, req ai.Request) (ai.Reply, error) {
 			if !req.DisableThinking || !req.BoundOutput {
 				return ai.Reply{}, fmt.Errorf("missing DisableThinking/BoundOutput")
@@ -408,7 +408,7 @@ func TestTimelineImportanceEvalScorerAndPipelineRoundTrip(t *testing.T) {
 			raw, _ := json.Marshal(timelineSingleOutput{Marks: expectedByAsk[in.Ask]})
 			return ai.Reply{Text: string(raw)}, nil
 		},
-	}
+	})
 
 	singlePreds := map[string]timelineEvalPrediction{}
 	batchPreds := map[string]timelineEvalPrediction{}

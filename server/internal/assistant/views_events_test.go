@@ -45,10 +45,7 @@ func TestViewNotificationsCoalesceLatestVersion(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("coalesced event timed out")
 	}
-	s.viewEvents.mu.Lock()
-	pending := len(s.viewEvents.pending)
-	s.viewEvents.mu.Unlock()
-	if pending != 0 {
+	if s.viewEventsWaiting() != 0 {
 		t.Fatal("event left queued")
 	}
 }

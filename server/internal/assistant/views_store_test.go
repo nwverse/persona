@@ -104,8 +104,8 @@ func TestViewsSnapshotFollowsAnotherProcess(t *testing.T) {
 		return card
 	}
 	before := snapshot()
-	if before.Version != 1 || before.View.Fallback != "Before" || len(blue.viewMemo.index) != 1 {
-		t.Fatalf("%+v, memo %d", before, len(blue.viewMemo.index))
+	if before.Version != 1 || before.View.Fallback != "Before" || blue.viewMemoConversations() != 1 {
+		t.Fatalf("%+v, memo %d", before, blue.viewMemoConversations())
 	}
 	if _, err := green.toolView(ctx, "server", conversation, "view_update", json.RawMessage(`{"id":"`+made.ID+`","view":{"fallback":"After","sections":[]}}`)); err != nil {
 		t.Fatal(err)

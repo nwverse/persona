@@ -163,11 +163,9 @@ func TestWatchAlertTextDeepLinkAndInvalidations(t *testing.T) {
 	}
 
 	// Verify invalidations queued for page, index, and Overview card g_<hex>.
-	s.pages.events.mu.Lock()
-	_, pagePending := s.pages.events.queue.pending[p.ID]
-	_, idxPending := s.pages.events.queue.pending[pagesIndex]
-	_, ovPending := s.pages.events.queue.pending[overviewCardID(p.ID)]
-	s.pages.events.mu.Unlock()
+	pagePending, _ := s.pageEventWaiting(p.ID)
+	idxPending, _ := s.pageEventWaiting(pagesIndex)
+	ovPending, _ := s.pageEventWaiting(overviewCardID(p.ID))
 	if !pagePending || !idxPending || !ovPending {
 		t.Fatalf("missing invalidations: page=%v index=%v overview=%v", pagePending, idxPending, ovPending)
 	}
