@@ -1339,7 +1339,8 @@ function AliasName({ account, name, children }: { account?: PopoverAccount; name
       validate={(text) => (Array.from(text.trim()).length > USAGE_ALIAS_MAX_LENGTH ? tr("usage.alias_too_long", { limit: USAGE_ALIAS_MAX_LENGTH }) : "")}
       onCommit={(alias) => edit.save(account, alias)}
       onCancel={edit.done}
-      className="min-w-0 flex-1"
+      // room for the row's pencil and pin, drawn over its end while the row has focus (usage-popover.css)
+      className="min-w-0 flex-1 pr-11"
     />
   );
 }
