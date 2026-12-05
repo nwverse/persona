@@ -219,6 +219,174 @@
       },
       "extractionState": "manual"
     },
+    "%lld to-dos [To-dos Select]": {
+      "comment": "Selecting several to-dos in the To-dos list (#23288): Over Pick a Date…'s calendar: how many picked to-dos it moves.",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld to-do"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld to-dos"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 件のToDo"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 项待办"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "%lld to-dos completed": {
+      "comment": "Selecting several to-dos in the To-dos list (#23288): Toast with Undo after completing picked to-dos.",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld to-do completed"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld to-dos completed"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 件のToDoを完了しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已完成 %lld 项待办"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "%lld to-dos completed. Concerns stay open until you report them.": {
+      "comment": "Selecting several to-dos in the To-dos list (#23288): Toast with Undo after completing picked to-dos when some picked ones are concerns, left open.",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld to-do completed. Concerns stay open until you report them."
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld to-dos completed. Concerns stay open until you report them."
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 件のToDoを完了しました。関心事は報告するまで開いたままです。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已完成 %lld 项待办。关注点要汇报后才会关闭。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "%lld to-dos deleted": {
+      "comment": "Selecting several to-dos in the To-dos list (#23288): Toast with Undo after deleting picked to-dos; the delete waits for the Undo.",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld to-do deleted"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld to-dos deleted"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 件のToDoを削除しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已删除 %lld 项待办"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "A newer chat order is already in place": {
+      "comment": "Toast when Undo after Use Activity Time comes after a newer order was saved (#23285)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A newer chat order is already in place"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新しい並べ替えがあるため、元に戻しませんでした"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "排序已有更新，本次撤销未生效"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "After each finished Agent reply, a card lists the files it changed, with Review. Syncs across your devices.": {
       "comment": "Settings › Agent: footer of the Changed files switch",
       "extractionState": "manual",
@@ -291,6 +459,30 @@
       },
       "extractionState": "manual"
     },
+    "Change Date [To-dos Select]": {
+      "comment": "Selecting several to-dos in the To-dos list (#23288): The bar while selecting to-dos: a menu of due dates for the picked ones.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Change Date"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "期限を変更"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "改日期"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Changed files after each reply": {
       "comment": "Settings › Agent switch: whether each finished Agent reply ends with the Changed files card",
       "extractionState": "manual",
@@ -314,6 +506,138 @@
           }
         }
       }
+    },
+    "Chats are ordered by activity time again": {
+      "comment": "Toast after Use Activity Time, with Undo (#23285)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chats are ordered by activity time again"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アクティビティ時刻順に戻しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已恢复按活动时间排序"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Complete [To-dos Select]": {
+      "comment": "Selecting several to-dos in the To-dos list (#23288): The bar while selecting to-dos: close the picked ones.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Complete"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完了にする"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完成"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Concerns stay open until you report them.": {
+      "comment": "Selecting several to-dos in the To-dos list (#23288): Toast when only concerns were picked and Complete was tapped.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Concerns stay open until you report them."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "関心事は報告するまで開いたままです。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关注点要汇报后才会关闭。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Couldn't save the chat order: %@": {
+      "comment": "Toast when moving a chat in the Assistant's list failed; the argument is why (#23285)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't save the chat order: %1$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "チャットの順序を保存できませんでした：%1$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法保存对话排序：%1$@"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Delete %lld To-dos?": {
+      "comment": "Selecting several to-dos in the To-dos list (#23288): Asked before deleting the picked to-dos.",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Delete %lld To-Do?"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Delete %lld To-dos?"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 件のToDoを削除しますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除 %lld 项待办？"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Disk almost full · %@ free": {
       "extractionState": "manual",
@@ -425,6 +749,102 @@
           }
         }
       }
+    },
+    "Done [To-dos Select]": {
+      "comment": "Selecting several to-dos in the To-dos list (#23288): Top bar while selecting to-dos: stop selecting. Not 完成 in Chinese: the bar's Complete is 完成.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Done"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キャンセル"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取消"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Due date changed on %lld to-dos": {
+      "comment": "Selecting several to-dos in the To-dos list (#23288): Toast with Undo after Change Date on picked to-dos.",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Due date changed on %lld to-do"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Due date changed on %lld to-dos"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 件のToDoの期限を変更しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已修改 %lld 项待办的截止时间"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Due date removed from %lld to-dos": {
+      "comment": "Selecting several to-dos in the To-dos list (#23288): Toast with Undo after No Due Date on picked to-dos.",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Due date removed from %lld to-do"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Due date removed from %lld to-dos"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 件のToDoの期限を削除しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已移除 %lld 项待办的截止时间"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Estimated at list prices": {
       "comment": "Beside a Persona reply's value on its cost card (#22903): the value is an estimate at the models' list prices.",
@@ -680,6 +1100,30 @@
       },
       "extractionState": "manual"
     },
+    "Next Week [To-dos Select]": {
+      "comment": "Selecting several to-dos in the To-dos list (#23288): Change Date's menu: due on next week's first day.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Next Week"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "来週"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下周"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Nothing here is waiting on you. [Notifications]": {
       "extractionState": "manual",
       "localizations": {
@@ -794,6 +1238,30 @@
           }
         }
       }
+    },
+    "Pick a Date… [To-dos Select]": {
+      "comment": "Selecting several to-dos in the To-dos list (#23288): Change Date's menu: opens a calendar to pick the day.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pick a Date…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "日付を選ぶ…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择日期…"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Processes": {
       "extractionState": "manual",
@@ -1115,6 +1583,30 @@
           }
         }
       }
+    },
+    "The hub is too old to keep a chat order. Update the hub and try again.": {
+      "comment": "Toast when the hub answers a chat move without keeping the order (#23285)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The hub is too old to keep a chat order. Update the hub and try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ハブのバージョンが古いため、チャットの順序を保存できません。ハブを更新してからもう一度お試しください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "hub 版本太旧，还不能保存对话顺序：更新 hub 后再试"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "The turn changed. Check the latest activity before trying again.": {
       "extractionState": "manual",
@@ -2228,6 +2720,30 @@
       },
       "extractionState": "manual"
     },
+    "Their linked agent sessions won't be deleted.": {
+      "comment": "Selecting several to-dos in the To-dos list (#23288): Under the question before deleting picked to-dos.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Their linked agent sessions won't be deleted."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リンクされたエージェントのセッションは削除されません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关联的 Agent 会话不会被删除。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "These go into the app “%@”:": {
       "comment": "An app fill card's lead without a computer name: the app's name.",
       "localizations": {
@@ -2341,6 +2857,30 @@
           }
         }
       }
+    },
+    "To-dos due at a time keep their time.": {
+      "comment": "Selecting several to-dos in the To-dos list (#23288): Under Pick a Date…'s calendar.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To-dos due at a time keep their time."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "時刻のあるToDoは元の時刻のままです。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有具体时间的待办保留原来的时刻。"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "token value this turn": {
       "comment": "Beside an Agent turn's value on its cost card (#22903), after the amount: \"$0.12 token value this turn\".",
@@ -2459,6 +2999,30 @@
           }
         }
       }
+    },
+    "Use Activity Time": {
+      "comment": "A conversation row's menu (#23285): lists the Assistant's chats by last activity again instead of the user's own order",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use Activity Time"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アクティビティ時刻順に戻す"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复按时间排序"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Weekly Review Meeting": {
       "comment": "Weekly review meeting call (#19127, docs/assistant/weekly-review.md \"On the iPhone\").",
@@ -18228,29 +18792,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "%1$lld 条未解决意见"
-          }
-        }
-      }
-    },
-    "%lld open · %lld shelved · %lld done": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$lld open · %2$lld shelved · %3$lld done"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "没完成 %1$lld · 搁置 %2$lld · 已完成 %3$lld"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "未完了%1$lld · 保留%2$lld · 完了%3$lld"
           }
         }
       }
@@ -178555,29 +179096,6 @@
         }
       }
     },
-    "Shelved": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Shelved"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "搁置"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "保留"
-          }
-        }
-      }
-    },
     "Short": {
       "comment": "Codex reasoning summary; also a verbosity",
       "localizations": {
@@ -272661,6 +273179,678 @@
           "stringUnit": {
             "state": "translated",
             "value": "例如 work/alerts/engine"
+          }
+        }
+      }
+    },
+    "Overview [Sidebar]": {
+      "comment": "Sidebar entry for the morning overview page",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Overview"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "概要"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "概览"
+          }
+        }
+      }
+    },
+    "overview.calendar.clear": {
+      "comment": "Overview Calendar tile: no ongoing or upcoming timed meetings",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear schedule"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "予定はありません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无后续会议"
+          }
+        }
+      }
+    },
+    "overview.calendar.endsIn": {
+      "comment": "Overview Calendar tile: countdown until active meeting ends",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ends in %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "あと %@ で終了"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@后结束"
+          }
+        }
+      }
+    },
+    "overview.calendar.startsIn": {
+      "comment": "Overview Calendar tile: countdown until upcoming meeting starts",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "あと %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@后开始"
+          }
+        }
+      }
+    },
+    "overview.calendar.title": {
+      "comment": "Overview Calendar tile title",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Calendar"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "カレンダー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "日程"
+          }
+        }
+      }
+    },
+    "overview.computers.cpu": {
+      "comment": "Overview Computers tile: CPU label",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CPU"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CPU"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CPU"
+          }
+        }
+      }
+    },
+    "overview.computers.memory": {
+      "comment": "Overview Computers tile: compact Memory label",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mem"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メモリ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内存"
+          }
+        }
+      }
+    },
+    "overview.computers.online": {
+      "comment": "Overview Computers tile: online over total count",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld/%2$lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld/%2$lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld/%2$lld"
+          }
+        }
+      }
+    },
+    "overview.duration.days": {
+      "comment": "Compact countdown duration in days",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lldd"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld日"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld天"
+          }
+        }
+      }
+    },
+    "overview.duration.daysHours": {
+      "comment": "Compact countdown duration in days and hours",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lldd %2$lldh"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld日%2$lld時間"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld天%2$lld小时"
+          }
+        }
+      }
+    },
+    "overview.duration.hours": {
+      "comment": "Compact countdown duration in hours",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lldh"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld時間"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld小时"
+          }
+        }
+      }
+    },
+    "overview.duration.hoursMinutes": {
+      "comment": "Compact countdown duration in hours and minutes",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lldh %2$lldm"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld時間%2$lld分"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld小时%2$lld分"
+          }
+        }
+      }
+    },
+    "overview.duration.minutes": {
+      "comment": "Compact countdown duration in minutes",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lldm"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld分"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld分钟"
+          }
+        }
+      }
+    },
+    "overview.greeting.afternoon": {
+      "comment": "Overview greeting in the afternoon",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Good afternoon"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "こんにちは"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下午好"
+          }
+        }
+      }
+    },
+    "overview.greeting.evening": {
+      "comment": "Overview greeting in the evening",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Good evening"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "こんばんは"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "晚上好"
+          }
+        }
+      }
+    },
+    "overview.greeting.late": {
+      "comment": "Overview greeting late at night",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Good evening"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "こんばんは"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "晚上好"
+          }
+        }
+      }
+    },
+    "overview.greeting.morning": {
+      "comment": "Overview greeting in the morning",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Good morning"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "おはようございます"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "早上好"
+          }
+        }
+      }
+    },
+    "overview.kb.changed24h": {
+      "comment": "Overview Knowledge tile: count of entries changed in last 24 hours",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld changed · 24h"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "24時間で %lld 件更新"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "24 小时变更 %lld 条"
+          }
+        }
+      }
+    },
+    "overview.kb.noChanges24h": {
+      "comment": "Overview Knowledge tile: zero entries changed in last 24 hours",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No changes · 24h"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "24時間の更新なし"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "24 小时无变更"
+          }
+        }
+      }
+    },
+    "overview.kb.unavailable": {
+      "comment": "Overview Knowledge tile: fallback when older hub lacks stats and lists",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Summary unavailable"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "概要を利用できません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无法获取统计"
+          }
+        }
+      }
+    },
+    "overview.today.emptyMessage": {
+      "comment": "Overview Today timeline empty state message",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Meetings, due to-dos, and routines for today will appear here."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今日の会議、期限付きのやること、定例タスクがここに表示されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今天的会议、到期事项和定时任务会显示在这里。"
+          }
+        }
+      }
+    },
+    "overview.today.emptyTitle": {
+      "comment": "Overview Today timeline empty state title",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nothing scheduled today"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今日の予定はありません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今天没有安排"
+          }
+        }
+      }
+    },
+    "overview.today.now": {
+      "comment": "VoiceOver label for the current time divider in Today timeline",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Now %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在 %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "现在 %@"
+          }
+        }
+      }
+    },
+    "overview.today.title": {
+      "comment": "Overview Today timeline section title",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Today"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今日"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今天"
+          }
+        }
+      }
+    },
+    "overview.tokens.deltaDown": {
+      "comment": "Overview Tokens tile: percent below 7-day average",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "-%lld%% vs 7d avg"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "7日平均比 -%lld%%"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "较 7 日均值 -%lld%%"
+          }
+        }
+      }
+    },
+    "overview.tokens.deltaFlat": {
+      "comment": "Overview Tokens tile: equal to 7-day average",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "0% vs 7d avg"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "7日平均比 0%"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "与 7 日均值持平"
+          }
+        }
+      }
+    },
+    "overview.tokens.deltaUp": {
+      "comment": "Overview Tokens tile: percent above 7-day average",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "+%lld%% vs 7d avg"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "7日平均比 +%lld%%"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "较 7 日均值 +%lld%%"
+          }
+        }
+      }
+    },
+    "overview.tokens.title": {
+      "comment": "Overview Tokens tile title",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tokens"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "トークン"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Token"
           }
         }
       }

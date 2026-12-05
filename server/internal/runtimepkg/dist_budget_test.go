@@ -220,7 +220,10 @@ func TestDistBudget(t *testing.T) {
 	// Preserving worker-local connection_changed without pausing pool-wide NativeOAuthRecovery (#23650) adds 93 B (412,096 B -> 412,189 B).
 	// Checking worker-isolation/channel constraints on mid-turn steer and send_now, preserving setupPending steers on send_now,
 	// bounding steeredPromises drain, and hardening ACP prompt/cancel ordering (#23668) add 1,019 B (412,189 B -> 413,208 B).
-	const budget = 413_208
+	// Including media items during Antigravity target_item_id rewind lookup, aligning rewind step/history with modeNotices,
+	// pruning stale auto-refusal notices on rewind, and clearing stale read flights (#23709) add 248 B (413,208 B -> 413,456 B).
+	// Guarding optional array defaults against null across Antigravity Desktop, ACP, DSH, OpenCode, Paseo, Pi, and runtime-sdk (#23821) adds 193 B (413,456 B -> 413,649 B).
+	const budget = 413_649
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

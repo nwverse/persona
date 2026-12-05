@@ -796,6 +796,7 @@ struct AssistantSidebar: View {
     /// so does the iPad's column (docs/apple/ios.md「iPad」), whose tab bar has no Inbox or Settings.
     var openInbox: (() -> Void)? = nil
     var openTodos: (() -> Void)? = nil
+    var onOverview: (() -> Void)? = nil
     var onMachines: (() -> Void)? = nil
     /// Opens an extension's main-navigation page (nav_page, #2961): listed after the places to go, with its badge.
     /// nil where they are listed elsewhere (the Mac's sections column).
@@ -886,6 +887,7 @@ struct AssistantSidebar: View {
                     if ui.query.isEmpty {
                         // The main conversation first, once, in every layout (#2004): never again under Pin or Recent.
                         mainItem(all)
+                        overviewItem
                         VStack { Divider() }.padding(.horizontal, Theme.Space.m).padding(.vertical, Theme.Space.s) // a row lays a bare Divider out upright
                         actions(all)
                         spacesSection
@@ -950,6 +952,7 @@ struct AssistantSidebar: View {
         let all = shownConversations
         return VStack(spacing: 0) {
             mainItem(all)
+            overviewItem
             Divider().padding(.horizontal, Theme.Space.m).padding(.top, Theme.Space.s)
         }
         // Where the list's rows start (`rowsLeading`): its mark on the places' symbol line, its shade as wide as theirs.
@@ -1641,6 +1644,19 @@ extension AssistantSidebar {
         }
     }
 
+    /// Morning Overview (#23301): pinned right below Main Chat in the sidebar.
+    @ViewBuilder private var overviewItem: some View {
+        if let onOverview {
+            action(
+                String(localized: "Overview [Sidebar]", defaultValue: "Overview", comment: "Sidebar entry for the morning overview page"),
+                Theme.Icon.overview,
+                id: "sidebar-overview",
+                place: .overview,
+                run: onOverview
+            )
+        }
+    }
+
     /// To-dos: on the V1 path (#10465) with its places folded under it (`TodoPlaceRows`), else the one row it always was.
     @ViewBuilder private func todosRow(run: @escaping () -> Void) -> some View {
         #if os(iOS)
@@ -1804,7 +1820,8 @@ extension AssistantSidebar {
         }
         let recent = AssistantSidebarGroups.recent(all, leaders: model.assistantLeaders, main: main,
                                                    background: model.assistantConfig?.backgroundSupervisor,
-                                                   tasks: taskChats.known(on: model.api), withTasks: model.recentTaskChats)
+                                                   tasks: taskChats.known(on: model.api), withTasks: model.recentTaskChats,
+                                                   order: model.conversationOrder)
         if !recent.isEmpty {
             recentHeading(recent)
         }
@@ -1928,7 +1945,8 @@ extension AssistantSidebar {
 
     /// The Recent heading and its rows (#6228): the heading folds them, like the web's and Android's, and the choice is
     /// kept on this device. The open conversation's row still shows while folded, so folding never hides where a
-    /// message lands.
+    /// message lands. A row pressed and held lifts and moves to another place in Recent (#23285): the system's reorder,
+    /// which a long press shares with the row's menu (the menu comes up; a finger that moves on drags the row instead).
     @ViewBuilder private func recentHeading(_ recent: [Session]) -> some View {
         let holdsCurrent = current.map { key in recent.contains { $0.key == key } } ?? false
         let open = !recentFolded || holdsCurrent
@@ -1959,7 +1977,9 @@ extension AssistantSidebar {
         }
         .accessibilityIdentifier("sidebar-recent-fold")
         if open {
-            ForEach(recent) { row($0) }
+            let shown = recent.map(\.sessionID)
+            ForEach(recent) { row($0, among: shown) }
+                .onMove { model.moveConversation(in: shown, from: $0, to: $1) }
         }
     }
 
@@ -1978,7 +1998,9 @@ extension AssistantSidebar {
     /// `named`: a direction's name, shown instead of its leader conversation's title.
     /// `drawsShade` false: a direction's row with its fold chevron beside it, which draws the shade across both (#4352).
     /// `said`: the message a search found it by (#6284), shown under its title and opened at.
-    private func row(_ s: Session, named: String? = nil, drawsShade: Bool = true, said: AssistantSearchAnswer.Hit? = nil) -> some View {
+    /// `among`: the ids of the list the user can arrange it in (Recent, #23285): its menu moves it up and down there.
+    private func row(_ s: Session, named: String? = nil, drawsShade: Bool = true, said: AssistantSearchAnswer.Hit? = nil,
+                     among: [String]? = nil) -> some View {
         let selected = s.key == current
         let isMain = s.key == model.assistantMain
         // The main conversation and the hub's built-in background supervisor (#5083) stay: no Archive, Pin or End.
@@ -2052,7 +2074,8 @@ extension AssistantSidebar {
             }
         }
         .background { if !kept { SwipeRowMark() } } // the drawer leaves a drag to the left on it to the row
-        .contextMenu {
+        .moveDisabled(kept) // the main conversation and the background supervisor keep their places (#23285)
+        .modifier(SidebarRowMenu(arranges: among != nil, menu: {
             if isMain { MainConversationMenu(key: s.key) } // Compact context, New Main Chat… (#1762)
             if !kept {
                 // A direction is the hub's, for every device (#4331): the long press makes a conversation one, or ends
@@ -2073,6 +2096,7 @@ extension AssistantSidebar {
                     Button { Task { await model.archiveConversation(s.key, true) } } label: { Label("Archive", systemImage: Theme.Icon.archive) }
                 }
             }
+            if !kept, let among { ConversationOrderMenu(id: s.sessionID, shown: among) }
             Button {
                 UIPasteboard.general.string = s.sessionID
                 model.toast = Toast(String(localized: "Session ID Copied"), style: .success)
@@ -2084,7 +2108,7 @@ extension AssistantSidebar {
             if s.status.isLive, !builtIn {
                 Button(role: .destructive) { ui.ending = s } label: { Label("End…", systemImage: Theme.Icon.end) }
             }
-        } preview: {
+        }, preview: {
             // The long-press preview: what it last said (the row itself shows only the title).
             VStack(alignment: .leading, spacing: Theme.Space.s) {
                 Text(title).font(Theme.Font.heading).lineLimit(2)
@@ -2093,7 +2117,7 @@ extension AssistantSidebar {
             }
             .padding(Theme.Space.l)
             .frame(width: Theme.Size.box280, alignment: .leading)
-        }
+        }))
     }
 
     /// The direction status shared by conversation-backed and outside rows. `state` is the row's own conversation state;
@@ -2392,14 +2416,16 @@ nonisolated enum AssistantSidebarGroups {
     /// stay in All Chats). `tasks` also catches a task chat a hub did not mark with `origin` (#2838). `sessions` are the
     /// open ones (no archived). `leaders`: the directions' session ids; `background`: the background supervisor's.
     /// `withTasks`: the user's Show Scheduled Task Chats (#8324) brings those last two back, by time with the rest.
+    /// `order`: the user's own order (#23285, `ConversationOrder`): the conversations it names first, in it, then the rest
+    /// by time; Recent is the first `recentLimit` of that, as on the web.
     static func recent(_ sessions: [Session], leaders: [String], main: SessionKey?, background: String?, tasks: AssistantTaskChats = .none,
-                       withTasks: Bool = false) -> [Session] {
+                       withTasks: Bool = false, order: [String] = []) -> [Session] {
         let lead = Set(leaders)
         let rest = sessions.filter {
             $0.key != main && !lead.contains($0.sessionID)
                 && (withTasks || ($0.sessionID != background && AutoConversations.source(of: $0, tasks: tasks) != .task))
         }
-        return Array(newestFirst(rest).prefix(recentLimit))
+        return Array(ConversationOrder.sorted(newestFirst(rest), by: order).prefix(recentLimit))
     }
 
     /// Newest first, a fixed order for equal times (the sidebar's Recent).
@@ -2442,6 +2468,24 @@ nonisolated enum AssistantSidebarSearch {
         return sessions.filter {
             $0.title.range(of: q, options: opts) != nil || ($0.lastText ?? "").range(of: q, options: opts) != nil
                 || (names[$0.sessionID] ?? "").range(of: q, options: opts) != nil
+        }
+    }
+}
+
+/// A conversation row's long-press menu. A row the user can arrange (`arranges`, Recent, #23285) lifts itself, as in
+/// Reminders and Files: the menu opens, and a finger that moves on drags the row instead. Its last message is then not
+/// shown in a preview of its own: with a custom preview the press stays in the menu once it has opened, and the row no
+/// longer drags. The other rows keep that preview.
+private struct SidebarRowMenu<Menu: View, Preview: View>: ViewModifier {
+    let arranges: Bool
+    @ViewBuilder let menu: () -> Menu
+    @ViewBuilder let preview: () -> Preview
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if arranges {
+            content.contextMenu { menu() }
+        } else {
+            content.contextMenu { menu() } preview: { preview() }
         }
     }
 }
