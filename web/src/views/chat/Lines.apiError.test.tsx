@@ -178,7 +178,8 @@ describe("a model error is cindy's error notice (#5157)", () => {
     expect(details.textContent).toContain("502");
     expect(details.textContent).toContain("连续 3 次");
     expect(details.querySelector("pre")!.textContent).toBe(gpu);
-    expect(details.textContent).toContain("复制原文");
+    // the original's well copies it (one Copy, in its corner)
+    expect(details.querySelectorAll("[data-copy-original]")).toHaveLength(1);
     act(() => root.unmount());
     host.remove();
   });
