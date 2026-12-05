@@ -3515,7 +3515,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const decisionAsk = decisionTodo && openAsk(decisionTodo);
   const swapRow = bothWait && (
     <FoldRow
-      label={t("chat-interactions.other_waiting", { count: 1 })}
+      // the same words the stack's own folded row uses, so one row shape says one thing
+      label={t("chat-interactions.pending", { count: 1 })}
       detail={decisionOpen
         ? [...stacked].map(cardLine).join(" · ")
         : `${t("assistant-tasks.review_needs_user")} · ${decisionAsk?.headline || decisionAsk?.question || decisionAsk?.verdict || ""}`}

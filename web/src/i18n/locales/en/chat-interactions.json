@@ -214,7 +214,5 @@
   "answer_wait_compacting": "The Agent is compacting its conversation.",
   "answer_wait_multiple": "Several questions are open; the native target cannot be identified safely.",
   "answer_wait_connection": "The Codex connection is not ready to accept an in-turn answer.",
-  "answer_wait_claude_hook": "This question has no confirmed in-turn reply channel. Sending through the available channel would interrupt the turn.",
-  "other_waiting_one": "{count} more",
-  "other_waiting_other": "{count} more"
+  "answer_wait_claude_hook": "This question has no confirmed in-turn reply channel. Sending through the available channel would interrupt the turn."
 }
