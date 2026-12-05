@@ -233,12 +233,24 @@ struct OverviewModelTests {
             Interaction.self,
             from: Data(#"{"id":"ix-1","machine_id":"mac-1","session_id":"sess-1","kind":"question","session_title":"Refactor","summary":"Pick API shape"}"#.utf8)
         )
+        let delegatingQuestion = try JSON.decoder.decode(
+            Interaction.self,
+            from: Data(#"{"id":"ix-q-del","machine_id":"mac-1","session_id":"sess-2","kind":"question","delegating":true,"session_title":"Clarify","summary":"Confirm copy"}"#.utf8)
+        )
+        let supervisorHeldPermission = try JSON.decoder.decode(
+            Interaction.self,
+            from: Data(#"{"id":"ix-held","machine_id":"mac-1","session_id":"sess-3","kind":"permission","delegating":true,"session_title":"Worker","summary":"Run bash"}"#.utf8)
+        )
+        let displayMirror = try JSON.decoder.decode(
+            Interaction.self,
+            from: Data(#"{"id":"ix-mirror","machine_id":"mac-1","session_id":"sess-1","kind":"question","mirror_of":"ix-1","session_title":"Refactor","summary":"Mirror copy"}"#.utf8)
+        )
 
         let deps = OverviewDeps(
             binding: { Self.binding("hub-c") },
             api: { hub.client },
             hubFeatures: { [KBStats.feature] },
-            scopedInteractions: { [interaction] },
+            scopedInteractions: { [interaction, delegatingQuestion, supervisorHeldPermission, displayMirror] },
             todos: { [allDayTodo, waitingTodo] },
             cachedTodayMeetings: { _, _ in [upcoming, ongoing] },
             now: { Self.fixedNow },
@@ -262,8 +274,8 @@ struct OverviewModelTests {
         #expect(model.today.timed.map(\.title) == ["Standup", "Architecture Review"])
         #expect(model.today.nowIndex == 1)
 
-        // Needs You renders existing Hub owner-waiting items directly.
-        #expect(model.needsYou.map(\.id) == ["interaction:ix-1", "todo:todo-wait"])
+        // Needs You renders owner-waiting items directly, excluding supervisor-held cards and display mirrors.
+        #expect(model.needsYou.map(\.id) == ["interaction:ix-1", "interaction:ix-q-del", "todo:todo-wait"])
     }
 
     @Test func navigationRoutingDispatchesDestinationsAndSidebarRootsCorrectly() throws {

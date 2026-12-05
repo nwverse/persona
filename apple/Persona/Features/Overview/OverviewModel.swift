@@ -1030,7 +1030,7 @@ nonisolated enum OverviewScheduleNormalizer {
     static func build(interactions: [Interaction], todos: [TodoItem]) -> [OverviewNeedsYouItem] {
         var items: [OverviewNeedsYouItem] = []
 
-        for ix in interactions where !ix.isDisplayMirror {
+        for ix in interactions where !ix.isDisplayMirror && !ix.supervisorHeld {
             let title = ix.sessionTitle?.isEmpty == false
                 ? ix.sessionTitle!
                 : (ix.cwd.map { URL(fileURLWithPath: $0).lastPathComponent } ?? String(localized: "Agent"))
