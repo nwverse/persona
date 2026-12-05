@@ -29,10 +29,17 @@ import PersonaWire
 
     @ObservationIgnored private let deps: AssistantDeps
     @ObservationIgnored private let knownTodoIDs: @MainActor () -> Set<String>
+    /// The to-dos, for the decisions already made (#23025); watched once History has loaded.
+    @ObservationIgnored private let currentTodos: @MainActor () -> [TodoItem]
     @ObservationIgnored private let now: () -> Date
     @ObservationIgnored private let calendar: Calendar
     @ObservationIgnored private var records: [AssistantNotification] = []
     @ObservationIgnored private var intercepts: [PushIntercept] = []
+    /// The cards that ended (`GET /api/v1/interactions/history`, #23025), as last read.
+    @ObservationIgnored private var answered: [InteractionRecord] = []
+    /// The cards still waiting (the page tells: `setPending`): Needs you's, never listed here.
+    @ObservationIgnored private var pending: Set<String> = []
+    @ObservationIgnored private var watchingTodos = false
     @ObservationIgnored private var manager: String?
     @ObservationIgnored private var defaultManager: String?
     @ObservationIgnored private var defaultMachineID: String?
@@ -44,10 +51,12 @@ import PersonaWire
 
     init(deps: AssistantDeps,
          knownTodoIDs: @escaping @MainActor () -> Set<String> = { Set(TasksStore.shared.todos.keys) },
+         todos: @escaping @MainActor () -> [TodoItem] = { Array(TasksStore.shared.todos.values) },
          now: @escaping () -> Date = { .now },
          calendar: Calendar = .current) {
         self.deps = deps
         self.knownTodoIDs = knownTodoIDs
+        self.currentTodos = todos
         self.now = now
         self.calendar = calendar
     }
@@ -77,6 +86,7 @@ import PersonaWire
             pendingReload = false
             records = []
             intercepts = []
+            answered = []
             lowDistractionEnabled = true // another hub's switch: its default until it answers
             busyIDs = []
             errorMessage = nil
@@ -145,6 +155,35 @@ import PersonaWire
         Task { await load() }
     }
 
+    /// The cards still waiting, from the page (`AppModel.aggregatePendingInteractions`): left out of History. A card
+    /// that stopped waiting is read again, so it comes in as answered.
+    func setPending(_ ids: Set<String>) {
+        guard ids != pending else { return }
+        let ended = !pending.subtracting(ids).isEmpty
+        pending = ids
+        applyRecords()
+        if ended { Task { await invalidateAndWait(manager: manager ?? defaultManager) } }
+    }
+
+    /// The cards answered as many as the web reads (`InboxHistory.tsx`).
+    private static let answeredLimit = 100
+
+    /// Decisions come and go with the to-dos: once History has loaded, a change to them rebuilds the lines.
+    private func watchTodos() {
+        guard !watchingTodos else { return }
+        watchingTodos = true
+        withObservationTracking {
+            _ = currentTodos()
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.watchingTodos = false
+                self.applyRecords()
+                self.watchTodos()
+            }
+        }
+    }
+
     func load(limit: Int = 150) async {
         guard let api = scopedClient else { return }
         readID += 1
@@ -170,9 +209,19 @@ import PersonaWire
         async let lnModeResult: Result<LnModeResponse, Error> = {
             do { return .success(try await api.pushLnMode()) } catch { return .failure(error) }
         }()
+        async let historyResult: Result<[InteractionRecord], Error> = {
+            do { return .success(try await api.interactionHistory(limit: Self.answeredLimit)) } catch { return .failure(error) }
+        }()
 
-        let (notifRes, modeRes) = await (notificationsResult, lnModeResult)
+        let (notifRes, modeRes, historyRes) = await (notificationsResult, lnModeResult, historyResult)
         guard current(owner, api), ticket == readID else { return }
+        watchTodos()
+        switch historyRes {
+        case .success(let rows): answered = rows
+        case .failure(let error):
+            // A hub without the history keeps none; a failed read keeps what was read before.
+            if isUnsupportedHub(error) { answered = [] }
+        }
 
         var nextLnEnabled = lowDistractionEnabled
         switch modeRes {
@@ -300,10 +349,11 @@ import PersonaWire
             shownManager: manager,
             defaultManager: defaultManager
         )
-        if entries != built {
-            entries = built
-            items = InboxHistoryRows.items(built)
-        }
+        let answers = InboxHistoryAnswered.answers(answered, pending: pending)
+        let decisions = InboxHistoryAnswered.decisions(currentTodos())
+        let lines = InboxHistoryRows.items(built, answers: answers, decisions: decisions)
+        if entries != built { entries = built }
+        if items != lines { items = lines }
     }
 }
 

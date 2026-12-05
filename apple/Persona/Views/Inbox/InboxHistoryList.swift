@@ -11,6 +11,7 @@ import SwiftUI
 /// it shows no handled state, has no filter and counts nothing (what needs you is in Needs you; a count of it comes
 /// from the hub). `focus`: a record a link named, scrolled to and picked out once it is listed.
 struct InboxHistoryList: View {
+    @Environment(AppModel.self) private var model
     var focus: String?
     /// The record landed on (a link's `focus`), picked out; once per record named.
     @State private var landed: String?
@@ -50,6 +51,10 @@ struct InboxHistoryList: View {
                             switch item {
                             case .record(let entry):
                                 row(entry)
+                            case .answer(let answer):
+                                InboxHistoryAnswerRow(answer: answer).id(answer.id)
+                            case .decision(let decision):
+                                InboxHistoryDecisionRow(decision: decision).id(decision.id)
                             case .runs(let runs):
                                 InboxHistoryRunsRow(runs: runs, opened: opened.contains(runs.id)) {
                                     withAnimation(Theme.Motion.standard) {
@@ -85,6 +90,10 @@ struct InboxHistoryList: View {
         }
         .onChange(of: TasksStore.shared.todos.count) { _, _ in
             store.refreshDestinations()
+        }
+        // A card still waiting is Needs you's (one home per request, #23025); one that stopped waiting is read again.
+        .onChange(of: model.interactions.count, initial: true) { _, _ in
+            store.setPending(Set(model.aggregatePendingInteractions.map(\.id)))
         }
         .accessibilityIdentifier("inbox.history")
     }
@@ -251,6 +260,22 @@ private struct InboxHistoryRow: View {
     }
 
     private func openLabel(for destination: AssistantNotificationDestination) -> String {
+        InboxHistoryOpen.label(for: destination)
+    }
+
+    private func open(_ destination: AssistantNotificationDestination) {
+        InboxHistoryOpen(model: model, openLink: openLink, pushChat: pushChat).open(destination)
+    }
+}
+
+/// Opening what a History line names: a Persona conversation as Persona's, an Agent's chat on its page, a to-do's
+/// page, a link.
+private struct InboxHistoryOpen {
+    let model: AppModel
+    let openLink: ((URL) -> Void)?
+    let pushChat: ((InboxChatRoute) -> Void)?
+
+    static func label(for destination: AssistantNotificationDestination) -> String {
         switch destination {
         case .conversation, .session: String(localized: "Open Chat [Notifications]")
         case .todo: String(localized: "Open To-do [Notifications]")
@@ -258,7 +283,7 @@ private struct InboxHistoryRow: View {
         }
     }
 
-    private func open(_ destination: AssistantNotificationDestination) {
+    func open(_ destination: AssistantNotificationDestination) {
         let defaultGroup = model.hub?.group ?? ""
         switch destination {
         case .conversation(let machineID, let sessionID):
@@ -276,6 +301,180 @@ private struct InboxHistoryRow: View {
         case .url(let url):
             openLink?(url)
         }
+    }
+}
+
+private extension InboxHistoryAnswer {
+    var statusText: String {
+        switch outcome {
+        case .answered: String(localized: "Answered [History]")
+        case .answeredByAssistant: String(localized: "Assistant answered [History]")
+        case .allowed: String(localized: "Allowed [History]")
+        case .declined: String(localized: "Declined [History]")
+        case .resolved: String(localized: "Resolved [History]")
+        case .expired: String(localized: "Expired [History]")
+        case .cancelled: String(localized: "Cancelled [History]")
+        case .dismissed: String(localized: "Dismissed [History]")
+        }
+    }
+
+    var viaText: String? {
+        switch via {
+        case .device(let name): String(localized: "On \(name) [History]")
+        case .extensionNamed(let name): String(localized: "By the extension \(name) [History]")
+        case .channel(let channel): String(localized: "In \(channel) [History]")
+        case .lark: String(localized: "In \(String(localized: "Lark")) [History]")
+        case nil: nil
+        }
+    }
+
+    /// A card answered or allowed is a success; one declined, put away or that ran out is quiet, not a failure.
+    var tone: InboxHistoryLook.Tone {
+        switch outcome {
+        case .answered, .answeredByAssistant, .allowed: .positive
+        case .declined, .resolved, .expired, .cancelled, .dismissed: .quiet
+        }
+    }
+
+    /// The second line: how it ended, the answer (or what it asked about), where it was answered.
+    var detail: String {
+        [statusText, answer ?? summary, viaText].compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
+private extension InboxHistoryDecision {
+    var statusText: String {
+        switch outcome {
+        case .accepted: String(localized: "Accepted [History]")
+        case .rework: String(localized: "Sent for rework [History]")
+        case .done: String(localized: "Done [History]")
+        case .cancelled: String(localized: "Cancelled [History]")
+        case .dismissed: String(localized: "Dismissed [History]")
+        case .ongoing: String(localized: "In progress [History]")
+        case .resolved: String(localized: "Resolved [History]")
+        }
+    }
+
+    var tone: InboxHistoryLook.Tone {
+        switch outcome {
+        case .accepted, .done: .positive
+        case .ongoing, .rework: .info
+        case .cancelled, .dismissed, .resolved: .quiet
+        }
+    }
+
+    var detail: String { [statusText, summary].compactMap { $0 }.joined(separator: " · ") }
+}
+
+/// A card answered (#23025): tile · what it asked over how it ended, the answer and where · time. Tapping opens its
+/// conversation; the long-press shows the exact time, the whole answer and Open Chat.
+private struct InboxHistoryAnswerRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.openLink) private var openLink
+    @Environment(\.pushInboxChat) private var pushChat
+    let answer: InboxHistoryAnswer
+
+    var body: some View {
+        let icon = answer.isQuestion ? Theme.Icon.question : Theme.Icon.permissions
+        let line = InboxHistoryLine(icon: icon, tint: answer.tone.color, title: answer.title, detail: answer.detail,
+                                    detailTint: nil, date: answer.date) { EmptyView() }
+        InboxHistoryOpenable(destination: answer.destination, open: opener.open) { line }
+            .contextMenu {
+                if let date = answer.date { Text(WhenText.exact(date)) }
+                if let destination = answer.destination {
+                    Button { opener.open(destination) } label: {
+                        Label(InboxHistoryOpen.label(for: destination), systemImage: Theme.Icon.open)
+                    }
+                }
+            } preview: {
+                InboxHistoryPreview(icon: icon, tint: answer.tone.color, date: answer.date, title: answer.title,
+                                    lines: [answer.summary, [answer.statusText, answer.answer].compactMap { $0 }
+                                        .joined(separator: " · "), answer.viaText].compactMap { $0 })
+            }
+            .accessibilityIdentifier("notifications.answer.\(answer.interactionID)")
+    }
+
+    private var opener: InboxHistoryOpen { InboxHistoryOpen(model: model, openLink: openLink, pushChat: pushChat) }
+}
+
+/// A decision made (#23025): tile · the to-do over how it went and why it was asked · time. Tapping opens the to-do.
+private struct InboxHistoryDecisionRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.openLink) private var openLink
+    @Environment(\.pushInboxChat) private var pushChat
+    let decision: InboxHistoryDecision
+
+    var body: some View {
+        let destination = AssistantNotificationDestination.todo(decision.todoID)
+        let line = InboxHistoryLine(icon: Theme.Icon.decision, tint: decision.tone.color, title: decision.title,
+                                    detail: decision.detail, detailTint: nil, date: decision.date) { EmptyView() }
+        InboxHistoryOpenable(destination: destination, open: opener.open) { line }
+            .contextMenu {
+                if let date = decision.date { Text(WhenText.exact(date)) }
+                Button { opener.open(destination) } label: {
+                    Label(InboxHistoryOpen.label(for: destination), systemImage: Theme.Icon.open)
+                }
+            } preview: {
+                InboxHistoryPreview(icon: Theme.Icon.decision, tint: decision.tone.color, date: decision.date,
+                                    title: decision.title, lines: [decision.statusText, decision.summary].compactMap { $0 })
+            }
+            .accessibilityIdentifier("notifications.decision.\(decision.todoID)")
+    }
+
+    private var opener: InboxHistoryOpen { InboxHistoryOpen(model: model, openLink: openLink, pushChat: pushChat) }
+}
+
+/// A line that opens what it names on a tap, or just the line when it names nothing.
+private struct InboxHistoryOpenable<Content: View>: View {
+    let destination: AssistantNotificationDestination?
+    let open: (AssistantNotificationDestination) -> Void
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        if let destination {
+            Button {
+                Haptics.tap()
+                open(destination)
+            } label: {
+                content
+            }
+            .buttonStyle(.plain)
+        } else {
+            content
+        }
+    }
+}
+
+/// A long-press preview: the tile and exact time, the title, then the lines the row cuts, each whole.
+private struct InboxHistoryPreview: View {
+    let icon: String
+    let tint: Color
+    let date: Date?
+    let title: String
+    let lines: [String]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            HStack(spacing: Theme.Space.s) {
+                IconTile(icon, tint: tint)
+                if let date {
+                    Text(WhenText.exact(date))
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text(title)
+                .font(Theme.Font.bodyStrong)
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                Text(line)
+                    .font(Theme.Font.secondary)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(Theme.Space.l)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

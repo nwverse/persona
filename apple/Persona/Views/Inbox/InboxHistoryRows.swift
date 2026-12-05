@@ -7,11 +7,26 @@ import PersonaWire
 nonisolated enum InboxHistoryItem: Identifiable, Equatable, Sendable {
     case record(AssistantNotificationEntry)
     case runs(InboxHistoryRuns)
+    /// A card answered (#23025).
+    case answer(InboxHistoryAnswer)
+    /// A to-do decision made (#23025).
+    case decision(InboxHistoryDecision)
 
     var id: String {
         switch self {
         case .record(let entry): entry.id
         case .runs(let runs): runs.id
+        case .answer(let answer): answer.id
+        case .decision(let decision): decision.id
+        }
+    }
+
+    var date: Date? {
+        switch self {
+        case .record(let entry): entry.date
+        case .runs(let runs): runs.date
+        case .answer(let answer): answer.date
+        case .decision(let decision): decision.date
         }
     }
 }
@@ -39,9 +54,13 @@ nonisolated struct InboxHistoryLook: Equatable, Sendable {
 }
 
 nonisolated enum InboxHistoryRows {
-    /// The list's lines, in the records' order: each record its own line, except that two or more successes of one
-    /// scheduled task in a row fold into one.
-    static func items(_ entries: [AssistantNotificationEntry]) -> [InboxHistoryItem] {
+    /// The list's lines, newest first: the records (in their order, which the store already sorts), the cards answered
+    /// and the decisions made, each its own line, except that two or more successes of one scheduled task in a row fold
+    /// into one. A tie keeps the records first (the sort is stable).
+    static func items(_ entries: [AssistantNotificationEntry], answers: [InboxHistoryAnswer] = [],
+                      decisions: [InboxHistoryDecision] = []) -> [InboxHistoryItem] {
+        let merged = (entries.map(InboxHistoryItem.record) + answers.map(InboxHistoryItem.answer)
+            + decisions.map(InboxHistoryItem.decision)).sorted { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
         var out: [InboxHistoryItem] = []
         var run: [AssistantNotificationEntry] = []
         var runKey: String?
@@ -58,10 +77,10 @@ nonisolated enum InboxHistoryRows {
             runKey = nil
         }
 
-        for entry in entries {
-            guard let key = foldKey(entry) else {
+        for item in merged {
+            guard case .record(let entry) = item, let key = foldKey(entry) else {
                 flush()
-                out.append(.record(entry))
+                out.append(item)
                 continue
             }
             if key != runKey { flush() }
