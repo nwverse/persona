@@ -797,7 +797,7 @@ on-demand model panel, not the everyday Assistant home (#6887).
   stays while it is open), or without a cost "23.4k tokens" with their lines in the dark tooltip (`--tooltip-bg`,
   13 px, at most 420 px, 500 ms into a hover, never pinned by a pointer). A Persona conversation's bar says "≈ $0.12"
   and nothing without a cost; its card is the Agent's, the value marked "Estimated at list prices" (#22903, the
-  owner, 2026-12-05: one card in both chats; the token detail is in the card, opened only on demand, super rule 4). The iPhone draws the same card in the sheet a tap on the cost under a reply opens (`ReplyUsageCardView`, #22903): the value in `Theme.Font.title` with "Estimated at list prices" or "token value this turn" beside it, the token bar the design system's `SegmentedShareBar` (a kind with any token keeps a 3 pt sliver), the cache hits as a 16 pt ring, the legend two to a row, the time and the model with their marks; VoiceOver reads its lines. On touch screens the text ends the copy + ⋯
+  owner, 2026-12-05: one card in both chats; the token detail is in the card, opened only on demand, super rule 4). The iPhone draws the same card in the sheet a tap on the cost under a reply opens (`ReplyUsageCardView`, #22903): the value in `Theme.Font.title` with "Estimated at list prices" or "token value this turn" beside it, the token bar the design system's `SegmentedShareBar` (a kind with any token keeps a 3 pt sliver), the cache hits as a 16 pt ring, the legend two to a row, the time and the model with their marks; VoiceOver reads its lines. The sheet is as tall as the card (measured, as `KBRemoveLinkSheet`), and where the token total and the cache hits do not fit side by side (the largest text sizes) they stack, never cut short. On touch screens the text ends the copy + ⋯
   row: a tap holds the card or the tooltip, and a second tap on the text or a press elsewhere closes it.
   Translate (#8650) loads a hub-paged reply's full text before requesting its translation: the original and its
   full-text loading/retry control stay visible until the complete translation succeeds. Show original restores
@@ -3161,6 +3161,13 @@ pieces as the computer page's install guides (`.card()`, `.themedButton(prominen
 - **The page the user comes back to** is the same page: its switches (turning it off there), a way to try it, and at
   most one optional switch.
 
+**A setup offered where it is needed** (#23457, the speech setup): when something the user starts needs a service that
+is not set up, the place they start it shows the hub's offer inline, not a banner: an icon tile, the offer's title and one
+sentence, at most five numbered steps (a step done on a provider's site links to that page, beside the words on a wide
+screen and under them on a phone), and one primary button that finishes it in Persona (a key asked for in a dialog with
+the note on where data goes). The start itself stays visible, not primary, until the hub says it can. Web:
+`components/SpeechSetupOffer.tsx`; iPhone: the same words from the same hub answer.
+
 ### 4.9 Sharing a conversation publicly
 
 Sharing an Agent session follows the user-control rules: everything that widens exposure (more messages, work
@@ -4064,8 +4071,10 @@ opening the row's menu, where **Move up / Move down** (with "Or press and hold a
 do the same for touch and keyboard users, and **Use activity time** (Reset with Undo) appears once the order is the
 user's own: in the row menu in Recent, in the display options in All chats. The main conversation, the built-in
 supervisor and the Directions group stay fixed; a new or not-yet-loaded conversation remains visible in a deterministic place rather than
-being discarded. Android uses its native long-press drag pattern. With no saved
-choice, the existing activity-time groups and rows are exactly as before. This is presentation only: it neither pins a
+being discarded. Android uses its native long-press drag pattern; the iPhone and iPad use the system list's (#23285):
+the long press opens the row's menu as before, and a finger that moves on lifts the row instead, the list opening a gap
+where it will land (`docs/apple/ios.md`, "The user's own order"); there Use activity time is in the row menu of All
+Chats too. With no saved choice, the existing activity-time groups and rows are exactly as before. This is presentation only: it neither pins a
 conversation nor changes supervision. The lifted row and the drop line add no color, spacing or elevation tokens.
 
 ## Choosing conversation tag filters (#12018)
