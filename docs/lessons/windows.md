@@ -252,15 +252,27 @@ disposable pane with a process-local read-only capture editor can measure that a
 Never relax the matcher to silently ignore missing characters. Process-boundary regressions must run the real
 private-file helper and receiver; on WSL, execute the Windows PE variant too, not only a fake composer.
 
+Measuring a real start on Windows (2026-12-04): the Codex App's bundled `codex.exe` is no terminal Agent (without
+`--no-daemon` it refuses to run outside the App), so a terminal start needs the Codex CLI on `PATH`. `codex login status`
+can say "Logged in" while the TUI still opens its sign-in screen: start it to check, and measure the transport in a
+disposable `CODEX_HOME` with a local model provider when no sign-in is available. A test started from an Agent's own
+Orca pane inherits that pane's `ORCA_PANE_KEY` and Orca hook variables, so the node's process scan would put a child
+Codex in that pane: remove them and give each test console its own key. Git Bash re-parses its Windows command line
+with its own quoting, so `bash -c` with single quotes can arrive broken; source a file, as Orca's start does. Fake
+herdr panes that wait for a typed `codex-start` line never see it on Windows, where the node types the PowerShell to
+Git Bash line and the command is in the start file.
+
 ## A timed Enter after a paste is not a submit on Windows (#19710)
 
 ConPTY hands a TUI a paste as key presses, and Codex gathers keys that come fast into one paste: an Enter among them
 goes into the paste. A fixed gap after the paste (150 ms plus 10 ms a line) was enough for 4 lines and not for 15
 (about 800 characters). Checked live with Orca 1.4.287 and Codex 0.164.0-alpha.11.1: when the Enter went, the box still
-showed its placeholder; the text came a moment later and stayed there unsent. Press Enter only once the box shows the
-whole paste on two looks in a row, never on a timer. Orca hands the screen back without blank rows, and Codex hides
-`? for shortcuts` while its box holds text, so its status row reads as the draft's last row: set it aside only when
-everything above it is the whole message. To reproduce, `go test -tags orcacodexlive` runs
+showed its placeholder; the text came a moment later and stayed there unsent. Press Enter only once two looks in a row
+show the paste in the box, never on a timer: all of it, or, where Codex's box is too short for the message (it then
+shows its last rows: 40 short lines showed lines 5 to 40), its end over at least 8 rows. A paste's end shows only once
+all of it is in. Orca hands the screen back without blank rows, and Codex hides `? for shortcuts` while its box holds
+text, so its status row reads as the draft's last row: set it aside only when everything above it is the message, and
+only rows whose first holds the model and its ` ·` separator. To reproduce, `go test -tags orcacodexlive` runs
 `server/internal/node/codex_orca_multiline_live_test.go` against the running Orca; a scratch `CODEX_HOME` whose model
 provider is a local stand-in leaves the user's own Codex login and history alone.
 

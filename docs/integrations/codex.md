@@ -698,12 +698,13 @@ On Windows the terminal (ConPTY, under Orca and herdr alike) hands Codex a paste
 them into one paste only once they stop coming: an Enter among them goes into the paste instead of submitting it. The
 hosts' prompt presses Enter on a timer (150 ms plus 10 ms a line, at most 1 s), which a long message outlasts: a
 15-line message sat in the box unsent (#19710). So there a message to a Codex in a terminal goes in as its first
-message does: one bracketed paste, then one Enter once two looks in a row show all of it in the box (the text, or
-`[Pasted Content N chars]` chips adding up to it). Orca's screen has no blank rows and Codex hides `? for shortcuts`
-while its box holds text, so the status row reads as the draft's last row; it is set aside only when everything above
-it is the whole message. A box that does not show the message within 2 seconds plus 2 ms a character (at most 30
-seconds) gets no Enter, and the send is `delivered: "unknown"`. The confirmation above follows as before. Elsewhere
-the host's prompt goes in unchanged (`server/internal/node/codex_windows_send.go`).
+message does: one bracketed paste, then one Enter once two looks in a row show it in the box: the text, or
+`[Pasted Content N chars]` chips adding up to it, or, in a box too short for it (Codex then shows its last rows), its
+end over at least 8 rows; a paste's end shows only once all of it is in. Orca's screen has no blank rows and Codex
+hides `? for shortcuts` while its box holds text, so the status row reads as the draft's last row; it is set aside only
+when everything above it is the message. A box that does not show the message within 2 seconds plus 2 ms a character
+(at most 30 seconds) gets no Enter, and the send is `delivered: "unknown"`. The confirmation above follows as before.
+Elsewhere the host's prompt goes in unchanged (`server/internal/node/codex_windows_send.go`).
 
 ### Tests
 
