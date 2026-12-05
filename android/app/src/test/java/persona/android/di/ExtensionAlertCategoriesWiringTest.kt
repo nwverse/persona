@@ -111,16 +111,18 @@ class ExtensionAlertCategoriesWiringTest {
                 service.contains("connections = extensionChannelSyncSource.connections"),
         )
         // Round-4 deletion-safety split (#23066): per-hub non-destructive upserts are applied immediately, and
-        // the deleting sync is wired only as the authorized reconcile callback.
+        // the deleting sync is wired only as the authorized reconcile callback. Round-6 freshness fix: the
+        // callback also receives the ids lazily created during the authorizing sweep and forwards them as
+        // sync's protectedIds, so a raced stale list cannot delete a channel a new alert just created.
         assertTrue(
             "the coordinator must wire the non-destructive upsert applier",
             service.contains("applyUpsert = { categories ->") &&
                 service.contains("ExtensionNotificationChannels.upsert(this@HubService, categories)"),
         )
         assertTrue(
-            "the deleting sync must be wired as the gated reconcile callback, not as the unconditional apply",
-            service.contains("applyReconcile = { union ->") &&
-                service.contains("ExtensionNotificationChannels.sync(this@HubService, union)"),
+            "the deleting sync must be wired as the gated reconcile callback with the lazy-protection ids",
+            service.contains("applyReconcile = { union, protectedIds ->") &&
+                service.contains("ExtensionNotificationChannels.sync(this@HubService, union, protectedIds)"),
         )
         assertFalse(
             "the superseded selected-only coordinator/key must no longer be wired",

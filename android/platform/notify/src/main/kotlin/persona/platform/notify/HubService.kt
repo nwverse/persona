@@ -148,10 +148,13 @@ open class HubService : Service() {
                 // #13402: reconcile the per-extension alert channels across EVERY connected hub group. Alerts arrive
                 // from all groups (ConnectionRuntime.events merges them) and each hub owns its category list; the app
                 // source emits one hello-generation key per open group and fetches each list on that group's own
-                // connection. The coordinator applies non-destructive create/rename upserts from each hub as soon as
-                // its list succeeds (so one offline group never blocks healthy hubs' naming/importance), and runs the
-                // deleting sync only once the complete live set has a CURRENT successful list. A zero-group startup
-                // emission, featureless old hubs, or a failed refetch with a stale snapshot therefore never delete
+                // connection. The coordinator opens a FRESH fetch sweep per key-set emission (category lists change
+                // on extension install/upgrade/removal without a hello change), applies non-destructive create/rename
+                // upserts from each hub as soon as its list succeeds (so one offline group never blocks healthy
+                // hubs' naming/importance), and runs the deleting sync only once the whole current sweep has a
+                // successful list. Ids lazily created by an alert during that sweep are passed as protected ids so a
+                // raced list cannot delete them; a later post-creation sweep adjudicates them. A zero-group startup
+                // emission, featureless old hubs, or a failed sweep with a stale snapshot therefore never delete
                 // channels; the first categorized alert also creates its channel lazily through Notifier.
                 scope.launch {
                     collectExtensionChannelUnions(
@@ -160,8 +163,8 @@ open class HubService : Service() {
                         applyUpsert = { categories ->
                             ExtensionNotificationChannels.upsert(this@HubService, categories)
                         },
-                        applyReconcile = { union ->
-                            ExtensionNotificationChannels.sync(this@HubService, union)
+                        applyReconcile = { union, protectedIds ->
+                            ExtensionNotificationChannels.sync(this@HubService, union, protectedIds)
                         },
                     )
                 }

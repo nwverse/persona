@@ -4,6 +4,7 @@ import android.app.Application
 import android.app.NotificationManager
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -14,6 +15,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
@@ -136,6 +138,12 @@ class ExtensionNotificationChannelsAndroidTest {
     private val app = ApplicationProvider.getApplicationContext<Application>()
     private val manager = app.getSystemService(NotificationManager::class.java)
 
+    @Before fun resetLazyClaims() {
+        // The lazy-claim registry is a process singleton shared with ExtensionNotificationChannels.ensure; Robolectric
+        // resets NotificationManager per method but not the JVM object, so isolate each case.
+        ExtensionLazyChannelClaims.resetForTest()
+    }
+
     private fun category(
         extension: String = "example-gateway",
         id: String = "digest",
@@ -219,7 +227,7 @@ class ExtensionNotificationChannelsAndroidTest {
                     }
                 },
                 applyUpsert = { categories -> ExtensionNotificationChannels.upsert(app, categories) },
-                applyReconcile = { union -> ExtensionNotificationChannels.sync(app, union) },
+                applyReconcile = { union, _ -> ExtensionNotificationChannels.sync(app, union) },
             )
         }
 
@@ -304,7 +312,7 @@ class ExtensionNotificationChannelsAndroidTest {
                     ExtensionAlertCategories(listOf(category(key.connectionId, "cat")))
                 },
                 applyUpsert = { cats -> ExtensionNotificationChannels.upsert(app, cats) },
-                applyReconcile = { union -> ExtensionNotificationChannels.sync(app, union) },
+                applyReconcile = { union, _ -> ExtensionNotificationChannels.sync(app, union) },
             )
         }
 
@@ -344,7 +352,7 @@ class ExtensionNotificationChannelsAndroidTest {
                     }
                 },
                 applyUpsert = { cats -> ExtensionNotificationChannels.upsert(app, cats) },
-                applyReconcile = { union -> ExtensionNotificationChannels.sync(app, union) },
+                applyReconcile = { union, _ -> ExtensionNotificationChannels.sync(app, union) },
             )
         }
 
@@ -395,7 +403,7 @@ class ExtensionNotificationChannelsAndroidTest {
                     }
                 },
                 applyUpsert = { cats -> ExtensionNotificationChannels.upsert(app, cats) },
-                applyReconcile = { union -> ExtensionNotificationChannels.sync(app, union) },
+                applyReconcile = { union, _ -> ExtensionNotificationChannels.sync(app, union) },
             )
         }
 
@@ -431,5 +439,145 @@ class ExtensionNotificationChannelsAndroidTest {
 
     private suspend fun awaitBadCall(calls: CopyOnWriteArrayList<String>) {
         withTimeout(5_000) { while (!calls.contains("bad-hub")) delay(5) }
+    }
+
+    private suspend fun awaitFetchCount(calls: CopyOnWriteArrayList<String>, connectionId: String, expected: Int) {
+        withTimeout(5_000) {
+            while (calls.count { it == connectionId } < expected) delay(5)
+        }
+    }
+
+    // --- Round-6 blocking finding (#23066): category freshness independent of socket generation -------------
+
+    @Test fun collectorFreshSweepAfterGroupRemovalRefetchesUnchangedHubAndKeepsLazyNewCategory() = runBlocking {
+        // The GPT blocking scenario through the REAL NotificationManager applier and the REAL lazy-claim registry
+        // that ensure() writes: hubs A and B complete a sync. A then adds a category and an alert lazily creates
+        // its channel; B is removed while A's socket key is unchanged (same generation/features/hello). The
+        // old generation-keyed coordinator did not refetch A and reconciled A's stale snapshot, so sync deleted
+        // ext.ext-a.a-new — the valid channel (and its active notification). The fresh per-sweep refetch returns
+        // the updated list and renames the lazy channel instead.
+        val answers = java.util.concurrent.ConcurrentHashMap<String, List<ExtensionAlertCategory>>()
+        answers["hub-a"] = listOf(category(extension = "ext-a", id = "a-cat", title = "A cat"))
+        answers["hub-b"] = listOf(category(extension = "ext-b", id = "b-cat", title = "B cat"))
+        val fetchCalls = CopyOnWriteArrayList<String>()
+        val keys = MutableStateFlow<List<ExtensionChannelConnection>>(emptyList())
+        val job = launch {
+            collectExtensionChannelUnions(
+                connections = keys,
+                fetchCategories = { key ->
+                    fetchCalls.add(key.connectionId)
+                    ExtensionAlertCategories(answers[key.connectionId] ?: emptyList())
+                },
+                applyUpsert = { cats -> ExtensionNotificationChannels.upsert(app, cats) },
+                applyReconcile = { union, protectedIds ->
+                    ExtensionNotificationChannels.sync(app, union, protectedIds)
+                },
+            )
+        }
+
+        keys.value = listOf(
+            ExtensionChannelConnection("hub-a", 1, setOf(ExtensionNotificationChannels.FEATURE)),
+            ExtensionChannelConnection("hub-b", 1, setOf(ExtensionNotificationChannels.FEATURE)),
+        )
+        withTimeout(5_000) {
+            while (manager.getNotificationChannel("ext.ext-a.a-cat")?.name?.toString() != "A cat") delay(5)
+        }
+        withTimeout(5_000) {
+            while (manager.getNotificationChannel("ext.ext-b.b-cat")?.name?.toString() != "B cat") delay(5)
+        }
+        awaitFetchCount(fetchCalls, "hub-a", 1)
+
+        // A installs/upgrades an extension: its list now declares the new category, and the next alert for it
+        // lazily creates the temporary HIGH channel (and records the lazy claim).
+        answers["hub-a"] = listOf(
+            category(extension = "ext-a", id = "a-cat", title = "A cat"),
+            category(extension = "ext-a", id = "a-new", title = "A new category"),
+        )
+        val lazyId = ExtensionNotificationChannels.ensure(app, "ext-a", "a-new")
+        assertEquals("ext.ext-a.a-new", lazyId)
+        val lazy = manager.getNotificationChannel(lazyId)
+        assertNotNull(lazy)
+        assertEquals("ext-a · a-new", lazy!!.name.toString())
+
+        // B is removed/disconnected; A's key is exactly unchanged.
+        keys.value = listOf(
+            ExtensionChannelConnection("hub-a", 1, setOf(ExtensionNotificationChannels.FEATURE)),
+        )
+
+        // The new sweep refetches A despite the unchanged socket key...
+        awaitFetchCount(fetchCalls, "hub-a", 2)
+        // ...and the fresh union names the new category: the lazy channel is renamed with the server title.
+        withTimeout(5_000) {
+            while (manager.getNotificationChannel("ext.ext-a.a-new")?.name?.toString() != "A new category") delay(5)
+        }
+        val kept = manager.getNotificationChannel("ext.ext-a.a-new")
+        assertNotNull("A's newly added lazily created channel must survive the B-removal reconciliation", kept)
+        assertEquals("A new category", kept!!.name.toString())
+        assertEquals(NotificationManager.IMPORTANCE_HIGH, kept.importance)
+        assertEquals("ext.ext-a", kept.group)
+        // The destructive reconcile did run with the fresh A-only union: removed group B's channel is deleted.
+        withTimeout(5_000) { while (manager.getNotificationChannel("ext.ext-b.b-cat") != null) delay(5) }
+
+        job.cancel()
+    }
+
+    @Test fun collectorLazyChannelCreatedDuringSweepIsProtectedFromThatSyncAndDeletedByLaterSweep() = runBlocking {
+        // The TOCTOU half of the finding with the real NotificationManager: S1's list fetch is suspended after
+        // its sweep start (a suspending deferred, so the coroutine thread is not blocked); the alert's lazy
+        // ensure() creates ext.ext-a.newcat DURING S1. S1's stale answer (without newcat) then reconciles with the
+        // protected id and keeps the temp channel. S2, a later sweep started after the creation, refetches the
+        // same absent list; the protection window has passed and the complete fresh sweep confirms absence, so the
+        // channel is deleted.
+        val keys = MutableStateFlow<List<ExtensionChannelConnection>>(emptyList())
+        val firstFetchStarted = CompletableDeferred<Unit>()
+        val releaseFirstFetch = CompletableDeferred<Unit>()
+        var firstFetch = true
+        val job = launch {
+            collectExtensionChannelUnions(
+                connections = keys,
+                fetchCategories = {
+                    if (firstFetch) {
+                        firstFetch = false
+                        firstFetchStarted.complete(Unit)
+                        releaseFirstFetch.await()
+                        ExtensionAlertCategories(listOf(category(extension = "ext-a", id = "a-cat", title = "A cat")))
+                    } else {
+                        ExtensionAlertCategories(listOf(category(extension = "ext-a", id = "a-cat", title = "A cat")))
+                    }
+                },
+                applyUpsert = { cats -> ExtensionNotificationChannels.upsert(app, cats) },
+                applyReconcile = { union, protectedIds ->
+                    ExtensionNotificationChannels.sync(app, union, protectedIds)
+                },
+            )
+        }
+
+        keys.value = listOf(ExtensionChannelConnection("hub-a", 1, setOf(ExtensionNotificationChannels.FEATURE)))
+        firstFetchStarted.await()
+
+        // The categorized alert arrives while S1's fetch is in flight: lazy creation + claim stamped after S1 start.
+        ExtensionNotificationChannels.ensure(app, "ext-a", "newcat")
+        assertNotNull(manager.getNotificationChannel("ext.ext-a.newcat"))
+        releaseFirstFetch.complete(Unit)
+
+        // S1 names a-cat from its list; its protected sync must leave the raced lazy channel with its temp name.
+        withTimeout(5_000) {
+            while (manager.getNotificationChannel("ext.ext-a.a-cat")?.name?.toString() != "A cat") delay(5)
+        }
+        delay(200)
+        val raced = manager.getNotificationChannel("ext.ext-a.newcat")
+        assertNotNull("a lazy channel created during the authorizing sweep must survive that sweep's sync", raced)
+        assertEquals("ext-a · newcat", raced!!.name.toString())
+
+        // A later emission (socket generation advance) starts S2 after the creation; its fresh successful list
+        // still omits newcat, so the protection window has passed and the channel is deleted.
+        keys.value = listOf(ExtensionChannelConnection("hub-a", 2, setOf(ExtensionNotificationChannels.FEATURE)))
+        withTimeout(5_000) {
+            while (manager.getNotificationChannel("ext.ext-a.newcat") != null) delay(5)
+        }
+        assertNull(manager.getNotificationChannel("ext.ext-a.newcat"))
+        assertEquals("A cat", manager.getNotificationChannel("ext.ext-a.a-cat")!!.name.toString())
+
+        job.cancel()
     }
 }
