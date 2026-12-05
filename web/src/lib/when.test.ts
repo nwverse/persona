@@ -1,5 +1,5 @@
-// The one time rule for past moments (#23234; docs/design/DESIGN_SYSTEM.md, its times section from #23227): the shared
-// case table spec/fixtures/time-rule/cases.json, which the iPhone tests too, gives each moment's form; the words in each
+// The one time rule for past moments (#23234; docs/design/DESIGN_SYSTEM.md "5.8 Times"): the shared case table
+// spec/fixtures/time-rule/cases.json, which the iPhone tests too, gives each moment's form; the words in each
 // language are this client's and are asserted here.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";

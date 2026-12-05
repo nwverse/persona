@@ -370,12 +370,12 @@ export function shortTime(iso?: string, now = new Date()): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
-/** How a past moment is written by the one time rule (#23234; docs/design/DESIGN_SYSTEM.md, its times section from
- *  #23227), before words: within today (the local calendar day) "just now" under 45 seconds, else whole minutes, else
- *  whole hours (each rounded to the nearest, a unit stepping up once it reaches the next, hours stopping at 23); before
- *  today its date, with the year when that is another year. A moment ahead of now (another computer's clock) is "just now". Days split by the
- *  calendar, not by 24 hours: yesterday afternoon and yesterday early morning read the same date. Future moments
- *  (deadlines, next runs) and durations are not this rule's. The cases are spec/fixtures/time-rule/cases.json. */
+/** How a past moment is written by the one time rule (docs/design/DESIGN_SYSTEM.md "5.8 Times", #23234), before
+ *  words: within today (the local calendar day) "just now" under 45 seconds, else whole minutes, else whole hours
+ *  (each rounded to the nearest, a unit stepping up once it reaches the next, hours stopping at 23); before today its
+ *  date, with the year when that is another year. A moment ahead of now (another computer's clock) is "just now". Days
+ *  split by the calendar, not by 24 hours: yesterday afternoon and yesterday early morning read the same date. Future
+ *  moments (deadlines, next runs) and durations are not this rule's. The cases are spec/fixtures/time-rule/cases.json. */
 export type WhenForm =
   | { form: "just_now" }
   | { form: "minutes" | "hours"; count: number }

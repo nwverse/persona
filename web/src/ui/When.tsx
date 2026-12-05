@@ -1,6 +1,6 @@
-// A past moment by the one time rule (lib/format.ts when, #23234; docs/design/DESIGN_SYSTEM.md, its times section from
-// #23227): the words shown ("3 hours ago", "Dec 4"), the exact time in the hover text and for screen readers. Every
-// <When> on a page reads one shared clock that moves every 15 seconds, so a long list keeps one timer, not one per row.
+// A past moment by the one time rule (lib/format.ts when, #23234; docs/design/DESIGN_SYSTEM.md "5.8 Times"): the words
+// shown ("3 hours ago", "Dec 4"), the exact time in the hover text and for screen readers. Every <When> on a page reads
+// one shared clock that moves every 15 seconds, so a long list keeps one timer, not one per row.
 import { useSyncExternalStore } from "react";
 import { cx } from "./atoms";
 import { when, whenExact } from "../lib/format";

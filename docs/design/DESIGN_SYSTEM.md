@@ -3431,8 +3431,10 @@ When something happened reads one way on every screen and client (the card audit
 - Not covered: times ahead (a deadline, a next run) and durations keep their own wording.
 
 `spec/fixtures/time-rule/cases.json` pins the rule (the audit's eight moments and the edges); Apple's `WhenText`
-(`apple/Persona/DesignSystem/WhenText.swift`, `PersonaTests/WhenTextTests`) replays it. The Inbox History list uses it
-first; the other time formats move over in batches, each with its own issue.
+(`apple/Persona/DesignSystem/WhenText.swift`, `PersonaTests/WhenTextTests`) replays it, and so does the web's `when()`
+(`web/src/lib/format.ts`, drawn by `web/src/ui/When.tsx`; `web/src/lib/when.test.ts`, #23234). The Inbox History list
+uses it first (on the web also the Inbox list and its detail); the other time formats move over in batches, each with
+its own issue.
 
 ## 6. Dark mode, Dynamic Type, accessibility baseline
 
