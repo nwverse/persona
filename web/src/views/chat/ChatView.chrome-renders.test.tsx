@@ -69,7 +69,7 @@ import { inlineBody } from "../../lib/inline-message";
 import { skillContext } from "../../lib/skill-mentions";
 import { currentRoster, resetRoster, setRoster } from "../../lib/managers";
 import { resetManagerChoice } from "../../lib/manager-choice";
-import type { Item, Machine, Session } from "../../lib/types";
+import type { Interaction, Item, Machine, Session } from "../../lib/types";
 import type { Todo } from "../../lib/todos";
 import { t } from "../../i18n";
 import { ChatView } from "./ChatView";
@@ -221,11 +221,74 @@ it("offers no suggested reply while the linked task's decision waits above the c
   await act(async () => { await import("../assistant/TaskDecision"); });
   await vi.waitFor(() => expect(card()).not.toBeNull());
   expect(pill()).toBeNull(); // the card is the one place to answer it
+  // over the composer it is a raised card, as the pending cards there, and the box says what to do (#23243)
+  expect(card()!.className).toContain("bg-surface");
+  expect(card()!.className).toContain("shadow-card");
+  expect(host.querySelector<HTMLTextAreaElement>("textarea")!.placeholder).toBe(t("chat-chatview.card_waits_placeholder"));
 
   const choice = [...card()!.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Wait for verification");
   await act(async () => { choice!.click(); });
   await vi.waitFor(() => expect(card()).toBeNull());
   await vi.waitFor(() => expect(pill()).not.toBeNull());
+  expect(host.querySelector<HTMLTextAreaElement>("textarea")!.placeholder).not.toBe(t("chat-chatview.card_waits_placeholder"));
+});
+
+it("the composer says to answer a terminal question card, not that a message will be queued (#23314)", async () => {
+  const screenCard: Interaction = {
+    id: "scr_mac_s1_0001", machine_id: "mac", session_id: "s1", kind: "screen",
+    screen: " Bash command\n Do you want to proceed?\n ❯ 1. Yes\n   2. No",
+    dialog: {
+      question: "Do you want to proceed?", rev: "0001", command: "rm -rf ./dist",
+      options: [{ key: "1", label: "Yes" }, { key: "2", label: "No" }],
+    },
+  } as Interaction;
+  // the Agent waits on its own terminal dialog, so its state is needs_you as well
+  Object.assign(getState(), { interactions: [screenCard] });
+  await open(<ChatView mid="mac" sid="s1" inPage />, row({ status: "needs_you", state: "needs_you" }));
+  await vi.waitFor(() => expect(host.querySelector("[data-pending-card]")).not.toBeNull());
+  expect(host.querySelector<HTMLTextAreaElement>("textarea")!.placeholder).toBe(t("chat-chatview.card_waits_placeholder"));
+  // the queue line is what it said before (#23314): it stays for a busy Agent with no card waiting
+  expect(t("chat-chatview.queue_placeholder")).not.toBe(t("chat-chatview.card_waits_placeholder"));
+});
+
+it("keeps one card slot: the Agent's own card leads and a row opens the task's decision (#23417)", async () => {
+  const round = "2026-11-24T09:00:00Z";
+  const task: Todo = {
+    id: "task1", title: "Release checks", created_at: round, updated_at: round,
+    agents: [{ machine_id: "mac", session_id: "s1", linked_at: round }],
+    ask: { outcome: "decide", asked_at: round, verdict: "Needs your decision", question: "How should the release proceed?",
+      recommend: "Try a staged rollout", options: [{ label: "Try a staged rollout", leads_to: "" }, { label: "Wait for verification", leads_to: "" }] },
+  };
+  let todos: Todo[] = [task];
+  const fallback = fetcher.getMockImplementation() as typeof fetch;
+  fetcher.mockImplementation(async (url: string, init?: RequestInit) => {
+    const path = new URL(String(url), location.origin).pathname;
+    return path.endsWith("/todos") ? Response.json({ todos }) : fallback(url, init);
+  });
+  const ownCard: Interaction = {
+    id: "scr_mac_s1_own", machine_id: "mac", session_id: "s1", kind: "screen",
+    screen: " Do you want to proceed?\n ❯ 1. Yes\n   2. No",
+    dialog: { question: "Do you want to proceed?", rev: "own", options: [{ key: "1", label: "Yes" }, { key: "2", label: "No" }] },
+  } as Interaction;
+  Object.assign(getState(), { interactions: [ownCard] });
+  const decision = () => host.querySelector("[data-chat-dock-above] [data-decision-row]");
+  const own = () => host.querySelector("[data-chat-dock-above] [data-pending-card]");
+  const swap = () => host.querySelector<HTMLButtonElement>("[data-chat-dock-above] [data-chat-cards-fold]");
+
+  await open(<ChatView mid="mac" sid="s1" inPage />, row({ todo: { id: task.id, title: task.title }, status: "needs_you", state: "needs_you" }));
+  await act(async () => { await refreshTodos(); await import("../assistant/TaskDecision"); });
+  // the Agent's own card leads, and the row says the decision is also waiting
+  await vi.waitFor(() => expect(own()).not.toBeNull());
+  expect(decision()).toBeNull();
+  await vi.waitFor(() => expect(swap()).not.toBeNull());
+  expect(swap()!.textContent).toContain(t("assistant-tasks.review_needs_user"));
+  expect(swap()!.textContent).toContain(task.ask!.question!);
+
+  // the row opens the decision in the same slot, and says what went back behind it
+  await act(async () => { swap()!.click(); });
+  await vi.waitFor(() => expect(decision()).not.toBeNull());
+  expect(own()).toBeNull();
+  expect(swap()!.textContent).toContain("Do you want to proceed?");
 });
 
 it("a completed task remains a labelled, clickable owner, not a prompt to link it again", async () => {
@@ -726,18 +789,19 @@ it("shows the native Antigravity Swarm status in the session overview", async ()
     { name: "Review", state: "waiting" },
   ] };
   await act(() => vi.advanceTimersByTimeAsync(3000));
-  const roster = overview.querySelector<HTMLDetailsElement>("[data-swarm-roster]")!;
-  expect(roster.open).toBe(false);
-  expect(roster.querySelector("summary")?.textContent).toContain(t("chat-sessionoverview.swarm_workers", { count: 2 }));
-  act(() => roster.querySelector("summary")!.click());
-  expect(roster.open).toBe(true);
+  const roster = overview.querySelector<HTMLElement>("[data-swarm-roster]")!;
+  const header = roster.querySelector<HTMLButtonElement>(":scope > button[aria-expanded]")!;
+  expect(header.getAttribute("aria-expanded")).toBe("false");
+  expect(header.textContent).toContain(t("chat-sessionoverview.swarm_workers", { count: 2 }));
+  act(() => header.click());
+  expect(header.getAttribute("aria-expanded")).toBe("true");
   expect([...roster.querySelectorAll("li")].map((li) => li.textContent)).toEqual([
     "Build" + t("lib-state-labels.working"),
     "Review" + t("chat-sessionoverview.swarm_waiting"),
   ]);
   info = { swarm_workers: [{ name: "Review", state: "stopped" }] };
   await act(() => vi.advanceTimersByTimeAsync(3000));
-  expect(roster.open).toBe(true);
+  expect(header.getAttribute("aria-expanded")).toBe("true");
   expect(roster.querySelector("li")?.textContent).toContain(t("chat-sessionoverview.swarm_stopped"));
 });
 

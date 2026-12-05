@@ -1931,6 +1931,8 @@ nonisolated struct APIClient: Sendable {
         var orchestrationPolicy: String?
         /// Experimental Agents Highlights tab switch (#18803, #18885); off by default, nil from an older hub.
         var agentsHighlights: Bool?
+        /// Follow-up messages sent while the assistant is replying (#3278, #23266): false = queue (default), true = send immediately; nil from an older hub.
+        var interjectBackground: Bool?
         enum CodingKeys: String, CodingKey {
             case launcher, cwd, conversations, timezone, main, leaders, manager, dashboards
             case defaultPermissionMode = "default_permission_mode"
@@ -1954,6 +1956,7 @@ nonisolated struct APIClient: Sendable {
             case memoryDreaming = "memory_dreaming"
             case orchestrationPolicy = "orchestration_policy"
             case agentsHighlights = "agents_highlights"
+            case interjectBackground = "interject_background"
         }
 
         /// Whether conversation `id` is the built-in background supervisor (#5083): listed with the scheduled tasks'
@@ -2119,6 +2122,8 @@ nonisolated struct APIClient: Sendable {
         /// Experimental Agents Highlights Labs switch with optimistic lock (#18803, #18885).
         var agentsHighlights: Bool?
         var expectedAgentsHighlights: Bool?
+        /// Follow-up messages sent while the assistant is replying (#3278, #23266): false = queue (default), true = send immediately.
+        var interjectBackground: Bool?
         enum CodingKeys: String, CodingKey {
             case launcher, timezone, notes, dashboards
             case machineID = "machine_id", mainTasksQuiet = "main_tasks_quiet", meetingAttendanceDefault = "meeting_attendance_default"
@@ -2140,6 +2145,7 @@ nonisolated struct APIClient: Sendable {
             case orchestrationPolicy = "orchestration_policy"
             case agentsHighlights = "agents_highlights"
             case expectedAgentsHighlights = "expected_agents_highlights"
+            case interjectBackground = "interject_background"
         }
     }
     /// Server-ranked Agents Highlights projection (`GET /api/v1/agents/highlights`, #18803, #18885).
