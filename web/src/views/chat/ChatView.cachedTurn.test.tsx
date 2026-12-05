@@ -138,10 +138,11 @@ describe("opening the first-screen gate", () => {
     expect(onFirstItemsRead).not.toHaveBeenCalled();
     expect(hub.truth.latest(2).has_more).toBe(true);
     vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(4_000);
+    const requests = vi.spyOn(globalThis, "fetch");
     await act(async () => hub.release("/items"));
     await settle();
     expect(onFirstItemsRead).toHaveBeenCalledOnce();
-    expect(hub.seen.filter((request) => request.get === "/items")).toHaveLength(1);
+    expect(requests.mock.calls.filter(([input]) => String(input).includes("before_seq="))).toEqual([]);
   });
 
   it.each(["work steps", "background round", "work steps with an error banner"])("waits for an older message after folded %s", async (kind) => {
@@ -173,7 +174,6 @@ describe("opening the first-screen gate", () => {
     const onFirstItemsRead = vi.fn(shown);
     root = createRoot(host);
     await act(async () => root.render(<ChatView mid={MID} sid={SID} assistant mainCache={{ scope: feedCacheScope()! }} onFirstItemsRead={onFirstItemsRead} />));
-    await settle();
     expect(shown()).toEqual([]);
     if (newest.includes(error)) expect(host.querySelector("[data-error-banner]")).not.toBeNull();
     expect(pageEarlier).toHaveBeenCalledOnce();
@@ -183,6 +183,85 @@ describe("opening the first-screen gate", () => {
     await settle();
     expect(onFirstItemsRead).toHaveBeenCalledOnce();
     expect(onFirstItemsRead.mock.results[0].value).toContainEqual({ from: "agent", text: reply.text });
+  });
+});
+
+describe("automatic older paging on open", () => {
+  const older: Item = { ...question, id: "older#0", seq: 8, text: "An earlier question" };
+
+  async function open(scrollHeight = 200, clientHeight = 800) {
+    hub = new SyncHub(chat([older, question, reply]), "a");
+    let resolveEarlier!: (response: Response) => void;
+    const pageEarlier = vi.fn((_sid: string, _before: string) => new Promise<Response>((resolve) => { resolveEarlier = resolve; }));
+    let releaseNextPage!: () => void;
+    const nextPage = new Promise<void>((resolve) => { releaseNextPage = resolve; });
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init: RequestInit) => {
+      const url = new URL(String(input), location.origin);
+      if (!url.pathname.endsWith("/items") || url.searchParams.has("after_seq")) return hub.fetch(input, init);
+      const sid = url.pathname.split("/").at(-2)!;
+      const before = url.searchParams.get("before_seq");
+      if (before) return pageEarlier(sid, before);
+      if (sid !== SID) await nextPage;
+      return Response.json({ items: [question, reply], history: "h1", has_more: true });
+    });
+    let top = 0;
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(clientHeight);
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(scrollHeight);
+    vi.spyOn(HTMLElement.prototype, "scrollTop", "get").mockImplementation(() => top);
+    vi.spyOn(HTMLElement.prototype, "scrollTop", "set").mockImplementation((value) => {
+      top = Math.max(0, Math.min(value, scrollHeight - clientHeight));
+    });
+    root = createRoot(host);
+    const renderChat = (sid: string) => act(async () => root.render(<ChatView mid={MID} sid={sid} assistant />));
+    await renderChat(SID);
+    const scroller = host.querySelector<HTMLElement>("[data-chat-scroll]")!;
+    const releaseEarlier = () => act(async () => resolveEarlier(Response.json({ items: [older], history: "h1", has_more: true })));
+    return { pageEarlier, renderChat, scroller, releaseEarlier, releaseNextPage };
+  }
+
+  it("waits for the first visible messages to paint before requesting the older page", async () => {
+    const { pageEarlier, scroller, releaseEarlier } = await open();
+    const messages = [question.text, reply.text];
+    expect(shown().map((m) => m.text)).toEqual(messages);
+    expect(pageEarlier).not.toHaveBeenCalled();
+
+    act(() => scroller.dispatchEvent(new Event("scroll"))); // the initial pin's scroll event
+    act(() => vi.advanceTimersToNextFrame());
+    expect(pageEarlier).not.toHaveBeenCalled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(pageEarlier.mock.calls).toEqual([[SID, "10"]]);
+    expect(shown().map((m) => m.text)).toEqual(messages);
+
+    await releaseEarlier();
+    expect(pageEarlier.mock.calls).toEqual([[SID, "10"], [SID, "8"]]);
+  });
+
+  it("reads immediately when the user scrolls up before the first paint", async () => {
+    const { pageEarlier, scroller, releaseEarlier } = await open(400, 320);
+    expect(scroller.scrollTop).toBe(80);
+    expect(pageEarlier).not.toHaveBeenCalled();
+    act(() => {
+      scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -80, bubbles: true }));
+      scroller.scrollTop = 0;
+      scroller.dispatchEvent(new Event("scroll"));
+    });
+    expect(pageEarlier.mock.calls).toEqual([[SID, "10"]]);
+    await releaseEarlier();
+    expect(pageEarlier.mock.calls).toEqual([[SID, "10"], [SID, "8"]]);
+  });
+
+  it.each(["frame", "task"])("cancels the deferred %s when switching conversations", async (stage) => {
+    const { pageEarlier, renderChat, releaseNextPage } = await open();
+    if (stage === "task") act(() => vi.advanceTimersToNextFrame());
+    await renderChat("s2");
+    if (stage === "frame") act(() => vi.advanceTimersToNextFrame());
+    await act(async () => releaseNextPage());
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(pageEarlier).not.toHaveBeenCalled();
+
+    act(() => vi.advanceTimersToNextFrame());
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(pageEarlier.mock.calls).toEqual([["s2", "10"]]);
   });
 });
 
